@@ -22,6 +22,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/v1/tools/{name}", post(call_tool).layer(DefaultBodyLimit::max(8 * MIB)))
         .route("/mcp", post(mcp).layer(DefaultBodyLimit::max(8 * MIB)))
         .route("/api/v1/site/bundle", post(site_bundle).layer(DefaultBodyLimit::max(crate::site::MAX_BUNDLE_BYTES)))
+        .route("/api/v1/ends/wrap", post(wrap_project).layer(DefaultBodyLimit::max(crate::site::MAX_BUNDLE_BYTES)))
         .route("/api/v1/content/{collection}", get(list).post(submit).layer(DefaultBodyLimit::max(crate::access::MAX_SUBMIT_BYTES + 1024)))
         .route("/api/v1/content/{collection}/{id}", get(one).patch(change).delete(remove).layer(DefaultBodyLimit::max(crate::access::MAX_SUBMIT_BYTES + 1024)))
         .route("/api/v1/search", get(search))
@@ -417,6 +418,26 @@ async fn site_bundle(State(app): State<Shared>, Query(p): Params, headers: Heade
     let hand = matches!(param("replace_hand_edits").as_str(), "1" | "true");
     let args = json!({ "zip_base64": base64::engine::general_purpose::STANDARD.encode(&body), "note": param("note"), "replace": replace, "replace_hand_edits": hand });
     match run_tool(&app, actor, "upload_site_bundle".into(), args).await {
+        Ok(result) => Json(json!({ "ok": true, "result": result })).into_response(),
+        Err(e) => error_response(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// `POST /api/v1/ends/wrap?end=…&title=…&note=…&replace=1`: a project's zip as the raw body, wrapped into an 端.
+/// The same tool, the same rules and scope check as `wrap_project`.
+async fn wrap_project(State(app): State<Shared>, Query(p): Params, headers: HeaderMap, body: Bytes) -> Response {
+    use base64::Engine;
+    let actor = match actor(&app, &headers).await {
+        Ok(a) => a,
+        Err(r) => return *r,
+    };
+    let param = |k: &str| p.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let yes = |k: &str| matches!(param(k).as_deref(), Some("1" | "true"));
+    let args = json!({
+        "end": param("end").unwrap_or_default(), "title": param("title"), "note": param("note").unwrap_or_default(),
+        "zip_base64": base64::engine::general_purpose::STANDARD.encode(&body), "replace": yes("replace"), "replace_hand_edits": yes("replace_hand_edits"),
+    });
+    match run_tool(&app, actor, "wrap_project".into(), args).await {
         Ok(result) => Json(json!({ "ok": true, "result": result })).into_response(),
         Err(e) => error_response(StatusCode::BAD_REQUEST, e),
     }

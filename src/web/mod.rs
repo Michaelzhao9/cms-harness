@@ -35,6 +35,8 @@ pub fn router(app: Shared) -> Router {
     Router::new()
         .route("/admin", get(chat::home))
         .route("/admin/env", get(admin::env))
+        .route("/admin/env/fit", get(admin::fit))
+        .route("/admin/env/wrap", post(admin::wrap).layer(DefaultBodyLimit::max(crate::site::MAX_BUNDLE_BYTES + (1 << 20))))
         .route("/_hc/shield.js", get(shield::script))
         .route("/admin/prefs", post(admin::prefs))
         .route("/admin/canvas/style", post(canvas::style))

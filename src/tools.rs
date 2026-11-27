@@ -73,7 +73,10 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<NoArgs>("list_site_files", Scope::Read, "列出网站的源文件：状态、字节数和行数（有草稿时按草稿）。不含内容，读内容用 get_site_file。"),
             spec::<PathArgs>("get_site_file", Scope::Read, "按路径读一个网站文件：内容（有草稿时返回草稿）和状态。"),
             spec::<WriteSiteFile>("write_site_file", Scope::Structure, "新建或替换一个网站文件的草稿，发布后上线。最多 2000 个文件。路径：相对路径，字母（区分大小写）、数字和 . _ / -，不能有 ..，最长 200 个字符，不能在 admin/ api/ uploads/ _hc/ 下，也不能叫 mcp。文本文件（html css js mjs jsx ts tsx json svg txt md xml webmanifest map）：content 是文字，最大 1 MB。二进制文件（png jpg jpeg gif webp avif ico woff woff2 ttf otf mp4 webm）：content 是标准 base64，解码后最大 5 MB。`.html` 是 minijinja 模板，按路径访问（/about 对应 about.html 或 about/index.html），可以 extends 或 include 其他文件，用 collection(名字, filter?, sort?, limit?, offset?) 和 record(集合, 编号) 读线上内容，还有 site、request、member。`.jsx/.ts/.tsx` 会转换后提供（去掉 TypeScript，JSX 走 react/jsx-runtime）。写入时检查语法。用户在画板上手动调整过的元素（get_site_file 返回的 hand_edits）要保留：改写会让它们对不上时，工具不写入，先问用户。"),
+            spec::<EditSiteFile>("edit_site_file", Scope::Structure, "改一个网站文件里的一处，不用把整个文件重写一遍（草稿，发布后上线）：find 是文件里现有的一段文字，要一字不差；replace 是换成什么。find 必须只对上一处，对上多处时多带一点前后的文字，或者传 all: true 全部替换。改完的文件和 write_site_file 一样检查语法。打包过的大脚本、只改一个地址或一个词的时候用它；check_end 的 near 就是可以拿来当 find 的原文。"),
             spec::<DeleteSiteFile>("delete_site_file", Scope::Structure, "删除一个网站文件：从没发布过的立刻消失，已上线的在发布删除后才消失。"),
+            spec::<WrapProject>("wrap_project", Scope::Structure, "把一个现成的项目整个包进一个端（草稿，发布后上线）：zip 里可以是构建好的网站，也可以是整个项目文件夹。它会自己找出要对外提供的那一层（有 dist、build、out 就用它），把写死从 / 开始的地址改到这个端的网址下，把脚本里调用它自己后端的地址（fetch(\"/api/…\") 这种）指到这个端的函数下（/<end>/_fn/api/…，之后在那里写函数来接，不用再动打包好的脚本），把写在页面里的脚本移成文件，带别的框架花括号的页面按原样输出，自己管网址的项目多放一份首页来回答它里面的所有地址；放不进来的文件（源码、服务器端代码、不认识的类型、太大的）不会让整个包失败，而是列在结果里。end 是端的名字（新的端要给 title；留空是网站本身，什么地址都不改）。replace: true 时，这个端里新包没有的旧文件标记为待删除（_fn 下的函数保留）。结果里的 check 就是 check_end 的结果：ok 不是 true 就照 problems 一条条补，再用 check_end 查，直到通过。大包可以把 zip 原样 POST 到 /api/v1/ends/wrap?end=...&title=...&note=...。"),
+            spec::<CheckEnd>("check_end", Scope::Read, "适配自检：把一个端（end 留空是网站本身）在草稿里的每个页面、样式和脚本查一遍，说出它现在还不能照原样工作的每一处，每一处带着在哪个文件（file）、是什么（what）、怎么补（fix），脚本里的问题还带着那一处的原文（near）：没有首页、渲染报错、链接和文件指向不存在的地方、页面要调用却没有东西接的后端地址（要写成 _fn 下的函数）、要连别的服务器、脚本和样式来自还没允许的网站、写在页面里不会执行的脚本和事件、浏览器找不到的 import。ok 为 true 才算包好了；unsure 里是分不清的（可能是后端地址，也可能是应用自己的页面地址），不挡 ok，看 near 自己判断。包进来一个项目之后、改完一个端之后都用它。它不开浏览器，运行起来才出的错看不到。"),
             spec::<UploadSiteBundle>("upload_site_bundle", Scope::Structure, "一次上传一个网站文件的 zip（比如 Vite、Next 导出的静态网站，图片和字体一起）作为草稿：每个文件都按 write_site_file 的规则检查，解压后最大 50 MB。有一个文件不合格，整个包都不收，并列出所有问题。replace: true 时，线上有而包里没有的文件会同时标记为待删除；否则保持不变。只有一层顶层文件夹且里面有 index.html 时会去掉这层；目录和 macOS 元数据会跳过。大包也可以把 zip 原样 POST 到 /api/v1/site/bundle?note=...&replace=1。"),
         ]
     })
@@ -229,8 +232,14 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
         "list_site_files" => parse::<NoArgs>(name, args).and_then(|_| list_site_files(conn)),
         "get_site_file" => get_site_file(conn, parse(name, args)?),
         "write_site_file" => write_site_file(conn, actor, parse(name, args)?),
+        "edit_site_file" => edit_site_file(conn, actor, parse(name, args)?),
         "delete_site_file" => delete_site_file(conn, actor, parse(name, args)?),
         "upload_site_bundle" => upload_site_bundle(conn, actor, parse(name, args)?),
+        "wrap_project" => wrap_project(app, conn, actor, parse(name, args)?),
+        "check_end" => {
+            let a: CheckEnd = parse(name, args)?;
+            crate::wrap::check(app, conn, a.end.trim())
+        }
         _ => Err(format!("工具“{name}”{NOT_IMPLEMENTED}：它出现在工具列表里却没有处理逻辑，请联系开发者。")),
     }
 }
@@ -1410,6 +1419,23 @@ struct WriteSiteFile {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct EditSiteFile {
+    path: String,
+    /// Text that is in the file now, exactly as it is written there.
+    find: String,
+    /// What it becomes.
+    replace: String,
+    /// Replace every place `find` is found. Without it, `find` must be found exactly once.
+    #[serde(default)]
+    all: bool,
+    note: String,
+    /// true only after the user agreed that hand edits from the canvas on elements this edit changes may be dropped.
+    #[serde(default)]
+    replace_hand_edits: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct DeleteSiteFile {
     path: String,
     note: String,
@@ -1426,6 +1452,32 @@ struct UploadSiteBundle {
     /// true only after the user agreed that hand edits from the canvas that no longer match may be dropped.
     #[serde(default)]
     replace_hand_edits: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WrapProject {
+    /// The 端 it goes into: its folder and address (/<end>/). Empty: the site itself.
+    #[serde(default)]
+    end: String,
+    /// The 端's title for people, needed when the 端 is new.
+    title: Option<String>,
+    zip_base64: String,
+    note: String,
+    /// Also delete this 端's files that the project no longer has (functions under _fn are kept).
+    #[serde(default)]
+    replace: bool,
+    /// true only after the user agreed that hand edits from the canvas that no longer match may be dropped.
+    #[serde(default)]
+    replace_hand_edits: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CheckEnd {
+    /// The 端's name; empty for the site itself.
+    #[serde(default)]
+    end: String,
 }
 
 /// (status, current content) of a site file that exists; the draft copy when there is one.
@@ -1484,12 +1536,44 @@ fn write_site_file(conn: &Connection, actor: &Actor, a: WriteSiteFile) -> Result
     let content = if crate::site::is_binary(&a.path) { a.content.split_whitespace().collect() } else { a.content };
     crate::site::check_file(&a.path, &content)?;
     changes::check_file_count(conn, std::slice::from_ref(&a.path))?;
-    let canvas = follow_hand_edits(conn, &[(a.path.clone(), content.clone())], a.replace_hand_edits)?;
-    changes::stage_file(conn, actor, &a.path, &content, note)?;
+    store_site_file(conn, actor, &a.path, content, note, a.replace_hand_edits)?;
+    Ok(json!({ "path": a.path, "status": file_status(conn, &a.path)? }))
+}
+
+/// Stages a checked file as a draft, hand edits from the canvas following their elements into it.
+fn store_site_file(conn: &Connection, actor: &Actor, path: &str, content: String, note: &str, replace_hand_edits: bool) -> Result<(), String> {
+    let files = [(path.to_string(), content)];
+    let canvas = follow_hand_edits(conn, &files, replace_hand_edits)?;
+    changes::stage_file(conn, actor, path, &files[0].1, note)?;
     if let Some(doc) = canvas {
         changes::save_draft(conn, actor, &Target::Setting(crate::canvas::KEY.into()), &doc, note)?;
     }
-    Ok(json!({ "path": a.path, "status": file_status(conn, &a.path)? }))
+    Ok(())
+}
+
+fn edit_site_file(conn: &Connection, actor: &Actor, a: EditSiteFile) -> Result<Value, String> {
+    let note = check_note(&a.note)?;
+    crate::site::check_path(&a.path)?;
+    if crate::site::is_binary(&a.path) {
+        return Err(format!("“{}”是二进制文件，不能改其中一段：用 write_site_file 整个换掉。", a.path));
+    }
+    let (_, old) = site_file(conn, &a.path)?.filter(|(status, _)| *status != "deleting").ok_or_else(|| no_file(&a.path))?;
+    if a.find.is_empty() {
+        return Err("find 不能为空：写上文件里现有的、要被换掉的那段文字。".into());
+    }
+    let places = old.matches(a.find.as_str()).count();
+    if places == 0 {
+        return Err(format!("没有在“{}”里找到 find 的这段文字：它要和文件里的一字不差，空格和引号也算。", a.path));
+    }
+    if places > 1 && !a.all {
+        return Err(format!("find 的这段文字在“{}”里有 {places} 处：多带一点前后的文字让它只对上一处，或者传 all: true 全部替换。什么都没有改。", a.path));
+    }
+    let new = old.replace(a.find.as_str(), &a.replace);
+    // A file that came in with a wrapped project may stay as large as it came.
+    crate::site::check_file_within(&a.path, &new, crate::site::MAX_BINARY_BYTES)?;
+    let bytes = new.len();
+    store_site_file(conn, actor, &a.path, new, note, a.replace_hand_edits)?;
+    Ok(json!({ "path": a.path, "replaced": places, "bytes": bytes, "status": file_status(conn, &a.path)? }))
 }
 
 /// Hand edits from the canvas follow their elements into new file contents; the AI may not drop them without
@@ -1525,15 +1609,8 @@ fn delete_site_file(conn: &Connection, actor: &Actor, a: DeleteSiteFile) -> Resu
 }
 
 fn upload_site_bundle(conn: &Connection, actor: &Actor, a: UploadSiteBundle) -> Result<Value, String> {
-    use base64::Engine;
     let note = check_note(&a.note)?;
-    let data: String = a.zip_base64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    // The archive itself can be no bigger than what it may unpack to.
-    if data.len() > crate::site::MAX_BUNDLE_BYTES / 3 * 4 + 8 {
-        return Err("压缩包太大：最多 50 MB。".into());
-    }
-    let bytes = base64::engine::general_purpose::STANDARD.decode(&data).map_err(|e| format!("zip_base64 不是有效的 base64：{e}。"))?;
-    let files = crate::site::read_bundle(&bytes)?;
+    let files = crate::site::read_bundle(&zip_bytes(&a.zip_base64)?)?;
     if files.is_empty() {
         return Err("压缩包里没有文件。".into());
     }
@@ -1562,4 +1639,60 @@ fn upload_site_bundle(conn: &Connection, actor: &Actor, a: UploadSiteBundle) -> 
     }
     tx.commit().map_err(fail)?;
     Ok(json!({ "files": files.len(), "written": written, "unchanged": files.len() - written, "deleted": deleted }))
+}
+
+/// The bytes of a zip sent as base64 in a tool call.
+fn zip_bytes(zip_base64: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    let data: String = zip_base64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    // The archive itself can be no bigger than what it may unpack to.
+    if data.len() > crate::site::MAX_BUNDLE_BYTES / 3 * 4 + 8 {
+        return Err("压缩包太大：最多 50 MB。".into());
+    }
+    base64::engine::general_purpose::STANDARD.decode(&data).map_err(|e| format!("zip_base64 不是有效的 base64：{e}。"))
+}
+
+fn wrap_project(app: &App, conn: &Connection, actor: &Actor, a: WrapProject) -> Result<Value, String> {
+    let note = check_note(&a.note)?;
+    let end = a.end.trim();
+    let wrapped = crate::wrap::prepare(end, &zip_bytes(&a.zip_base64)?)?;
+    if wrapped.files.is_empty() {
+        return Err(format!("这个项目里没有一个文件能放进来：{}", wrapped.report["skipped"]));
+    }
+    let paths: Vec<String> = wrapped.files.iter().map(|(p, _)| p.clone()).collect();
+    let canvas = follow_hand_edits(conn, &wrapped.files, a.replace_hand_edits)?;
+    let fail = |e: rusqlite::Error| format!("写入站点文件失败：{e}");
+    let tx = conn.unchecked_transaction().map_err(fail)?;
+    let ends = crate::ends::load(&tx, true);
+    if !end.is_empty() && (a.title.is_some() || !ends.iter().any(|e| e.name == end)) {
+        crate::ends::set(&tx, actor, end, a.title, None, note)?;
+    }
+    let mut deleted = 0;
+    if a.replace {
+        // What this 端 holds that the project no longer has; what was written here to serve it (functions) stays.
+        let now: Vec<String> = tx
+            .prepare("SELECT path FROM site_files WHERE draft_deleted = 0 AND (published IS NOT NULL OR draft IS NOT NULL)")
+            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+            .map_err(fail)?;
+        let mine = |p: &str| if end.is_empty() { crate::ends::of(&ends, p).is_none() } else { p.strip_prefix(end).is_some_and(|rest| rest.starts_with('/')) };
+        for path in now.into_iter().filter(|p| mine(p) && !paths.contains(p) && !crate::func::is_fn_path(p)) {
+            changes::mark_deleted_in(&tx, actor, &Target::File(path), note)?;
+            deleted += 1;
+        }
+    }
+    changes::check_file_count(&tx, &paths)?;
+    let mut written = 0;
+    for (path, content) in &wrapped.files {
+        written += changes::stage_file(&tx, actor, path, content, note)? as usize;
+    }
+    if let Some(doc) = canvas {
+        changes::save_draft(&tx, actor, &Target::Setting(crate::canvas::KEY.into()), &doc, note)?;
+    }
+    tx.commit().map_err(fail)?;
+    let mut out = wrapped.report;
+    out["written"] = json!(written);
+    out["unchanged"] = json!(paths.len() - written);
+    out["deleted"] = json!(deleted);
+    out["check"] = crate::wrap::check(app, conn, end)?;
+    Ok(out)
 }

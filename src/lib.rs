@@ -30,6 +30,7 @@ pub mod schedule;
 pub mod search;
 pub mod shield;
 pub mod web;
+pub mod wrap;
 
 use rusqlite::Connection;
 use std::path::PathBuf;

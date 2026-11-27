@@ -56,6 +56,9 @@ const LOG_ROWS: i64 = 500;
 pub const FAILED: &str = "这个功能出错了，请稍后再试。";
 
 /// Whether a site path (no leading slash) is inside a functions folder.
+/// How far above an address a function is looked for.
+const MAX_DEPTH: usize = 8;
+
 pub fn is_fn_path(rel: &str) -> bool {
     rel.split('/').any(|seg| seg == DIR)
 }
@@ -67,11 +70,24 @@ pub fn file_of(conn: &Connection, mode: Mode, path: &str) -> Option<(String, Str
     if !is_fn_path(rel) || rel.rsplit('/').next().is_none_or(|last| last.contains('.') || last == DIR) {
         return None;
     }
-    ["js", "mjs", "ts"].iter().find_map(|ext| {
-        let name = format!("{rel}.{ext}");
-        crate::site::check_path(&name).ok()?;
-        crate::site::file(conn, mode, &name).ok().flatten().map(|src| (name, src))
-    })
+    // The function at this address, else the nearest one above it: `_fn/api.js` answers `/_fn/api/todos/12` too,
+    // and reads the rest from `req.path`. A back end with addresses of its own shape moves in without renaming them.
+    let mut at = rel;
+    for _ in 0..MAX_DEPTH {
+        if at.rsplit('/').next() == Some(DIR) {
+            return None;
+        }
+        let found = ["js", "mjs", "ts"].iter().find_map(|ext| {
+            let name = format!("{at}.{ext}");
+            crate::site::check_path(&name).ok()?;
+            crate::site::file(conn, mode, &name).ok().flatten().map(|src| (name, src))
+        });
+        if found.is_some() {
+            return found;
+        }
+        at = at.rsplit_once('/')?.0;
+    }
+    None
 }
 
 /// One request to a function.

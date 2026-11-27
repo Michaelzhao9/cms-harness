@@ -24,7 +24,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal
 minijinja = { version = "2", features = ["fuel", "urlencode"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-oxc = { version = "=0.160.0", default-features = false, features = ["semantic", "transformer", "codegen"] }
+oxc = { version = "=0.160.0", default-features = false, features = ["semantic", "transformer", "codegen", "ast_visit"] }
 zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 tower = { version = "0.5", features = ["util"] }

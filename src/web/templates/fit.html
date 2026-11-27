@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}{{ "适配情况"|t }}{% endblock %}
+{% block main %}
+{%- set kinds = {
+  "entry": "没有首页", "render": "页面渲染出错", "broken_link": "链接指向不存在的页面", "missing_file": "引用的文件不存在",
+  "outside_script": "脚本来自还没允许的网站", "outside_style": "样式或字体来自别的网站", "outside_frame": "嵌了别的网站",
+  "outside_media": "音视频来自别的网站", "inline_script": "脚本直接写在页面里", "inline_handler": "事件写在标签里",
+  "base_tag": "页面用了 base 标签", "base": "它自己管网址，却不是为这个端的网址构建的", "backend": "要调用的后端地址没有东西接", "outside_call": "要连别的服务器",
+  "bare_import": "浏览器找不到这个 import", "missing_import": "import 的文件不存在", "not_script": "import 了样式或图片"} %}
+{%- set hints = {
+  "base": "对话补不了这一条：把项目按这个端的网址重新构建，再包一次；或者把它包成网站本身。",
+  "outside_frame": "现在做不到：这里的页面不能嵌入别的网站。可以改成一个指向它的链接。"} %}
+<div class="page env fit">
+<p class="by"><a href="/admin/env">{{ "环境"|t }}</a></p>
+<h1>{{ end.title if end.name else ("网站"|t) }}</h1>
+<p class="lede">{% if check.ok %}{{ "它在草稿里已经能照原样工作。"|t }}{% else %}{{ "它还有地方要补，补完才能照原样工作。"|t }}{% endif %} <code>{{ end.path }}</code></p>
+
+<section aria-labelledby="fit-left">
+<h2 id="fit-left">{{ "还差什么"|t }}</h2>
+{% if check.problems -%}
+<ul class="went">
+{% for p in check.problems -%}
+<li><span class="grow"><span class="name">{{ kinds[p.kind]|t }}</span><span class="by"><span class="mono">{{ p.at }}</span> · {{ p.file }}</span>{% if hints[p.kind] %}<span class="by hint">{{ hints[p.kind]|t }}</span>{% endif %}</span></li>
+{% endfor -%}
+</ul>
+{% if check.more %}<p class="by">{{ "还有没列出来的："|t }}{{ check.more }}</p>{% endif %}
+<div class="actions"><a class="btn" href="{{ end.href|safe }}{% if end.name %}&amp;{% else %}?{% endif %}ask={{ (("检查这个端的适配情况，把还差的一条条补上，补到 check_end 通过为止。端："|t) ~ (end.name or ("网站本身"|t)))|urlencode }}">{{ "让对话接着补"|t }}</a><span class="small">{{ "它会把要做的事放进对话框，你看一眼再发出去。"|t }}</span></div>
+{%- else -%}
+<p class="empty">{{ "没有要补的。"|t }}</p>
+{%- endif %}
+{% for n in check.notes %}<p class="by">{{ n|t }}</p>
+{% endfor -%}
+<p class="by">{{ check.not_checked|t }}</p>
+</section>
+
+{% if report -%}
+<section aria-labelledby="fit-in">
+<h2 id="fit-in">{{ "这次包进来的"|t }}</h2>
+<ul class="went">
+<li><span class="grow"><span class="name">{{ "放进来的文件"|t }}</span>{% if report.root %}<span class="by">{{ "取自"|t }} <span class="mono">{{ report.root }}</span></span>{% endif %}</span><span class="kind">{{ report.files }} {{ "个"|t }}</span></li>
+{% if report.adapted.paths %}<li><span class="grow"><span class="name">{{ "改到这个端网址下的地址"|t }}</span></span><span class="kind">{{ report.adapted.paths }} {{ "处"|t }}</span></li>{% endif %}
+{% if report.adapted.calls %}<li><span class="grow"><span class="name">{{ "指到这个端的函数下的后端调用"|t }}</span></span><span class="kind">{{ report.adapted.calls }} {{ "处"|t }}</span></li>{% endif %}
+{% if report.adapted.inline_scripts %}<li><span class="grow"><span class="name">{{ "从页面里移成文件的脚本"|t }}</span></span><span class="kind">{{ report.adapted.inline_scripts }} {{ "段"|t }}</span></li>{% endif %}
+{% if report.adapted.raw_pages %}<li><span class="grow"><span class="name">{{ "带别的框架花括号、按原样输出的页面"|t }}</span></span><span class="kind">{{ report.adapted.raw_pages }} {{ "个"|t }}</span></li>{% endif %}
+{% if report.adapted.fallback %}<li><span class="grow"><span class="name">{{ "它自己管网址：多放了一份首页来回答"|t }}</span></span><span class="kind mono">200.html</span></li>{% endif %}
+{% if report.left_out -%}
+<li><span class="grow"><span class="name">{{ "没放进来：不在对外提供的那一层"|t }}</span><span class="by mono">{% for l in report.left_out %}{{ l.path }}{% if not loop.last %} · {% endif %}{% endfor %}</span></span><span class="kind">{{ report.left_out|map(attribute="files")|sum }} {{ "个文件"|t }}</span></li>
+{%- endif %}
+{% for s in report.skipped -%}
+<li><span class="grow"><span class="name mono">{{ s.path }}</span><span class="by">{{ "没放进来："|t }}{{ s.why|t }}</span></span></li>
+{% endfor -%}
+</ul>
+{% for n in report.notes %}<p class="by">{{ n|t }}</p>
+{% endfor -%}
+</section>
+{%- endif %}
+
+</div>
+{% endblock %}

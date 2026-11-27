@@ -1131,3 +1131,74 @@ Webhook 地址要以 https:// 开头。	A webhook address starts with https://.
 对方返回 {}：{}	The other side answered {}: {}
 {}没有收下：{}	{} did not accept it: {}
 符合条件的会员才能进：	Only members who fit: 
+适配情况	Fit
+把现成的项目包进来	Bring in a project you already have
+上传 zip	Upload a zip
+已经有一个做好的网站或网页应用？把它的文件夹压成 zip 交过来。构建结果会放进一个端，写死的地址自动改到这个端的网址下，放不进来的会列出来。进来以后都是草稿。	Already have a website or web app? Zip its folder and hand it over. The built output goes into a surface, addresses written from the root are moved under the surface's own address, and whatever cannot come in is listed. Everything arrives as a draft.
+项目的 zip	The project's zip
+最大 50 MB	up to 50 MB
+放进哪个端	Which surface it goes into
+留空是网站本身	empty: the site itself
+这个端叫什么	What the surface is called
+新的端才要填	only for a new surface
+这个端里新包没有的旧文件一起删掉	Also delete this surface's old files that the new project no longer has
+包进来	Bring it in
+它在草稿里已经能照原样工作。	It already works as it is in the drafts.
+它还有地方要补，补完才能照原样工作。	Some things are still missing before it works as it did.
+这次包进来的	What just came in
+放进来的文件	Files brought in
+取自	from
+改到这个端网址下的地址	Addresses moved under this surface
+从页面里移成文件的脚本	Scripts moved out of pages into files
+段	
+带别的框架花括号、按原样输出的页面	Pages with another framework's braces, served as they are
+它自己管网址：多放了一份首页来回答	It routes itself: a copy of its home page answers
+没放进来：不在对外提供的那一层	Left out: not in the folder that is served
+没放进来：	Left out: 
+还差什么	What is still missing
+还有没列出来的：	Not listed: 
+让对话接着补	Let the chat mend the rest
+它会把要做的事放进对话框，你看一眼再发出去。	The request goes into the chat box. Read it, then send it.
+没有要补的。	Nothing to mend.
+检查这个端的适配情况，把还差的一条条补上，补到 check_end 通过为止。端：	Check how this surface fits and mend what is missing, one by one, until check_end passes. Surface: 
+网站本身	the site itself
+没有首页	No home page
+页面渲染出错	A page fails to render
+链接指向不存在的页面	A link leads to a page that does not exist
+引用的文件不存在	A file it points at does not exist
+脚本来自还没允许的网站	A script comes from a site not allowed yet
+样式或字体来自别的网站	Styles or fonts come from another site
+嵌了别的网站	It embeds another site
+音视频来自别的网站	Audio or video comes from another site
+脚本直接写在页面里	Script written into the page
+事件写在标签里	Events written into tags
+页面用了 base 标签	The page uses a base tag
+要调用的后端地址没有东西接	Nothing answers a back-end address it calls
+要连别的服务器	It connects to another server
+浏览器找不到这个 import	The browser cannot find this import
+import 的文件不存在	An imported file does not exist
+import 了样式或图片	It imports a stylesheet or a picture
+文件名里有空格、中文或别的符号（只能用字母、数字和 . _ / -）	the file name has spaces or other characters (only letters, digits and . _ / - are allowed)
+没有扩展名的文件放不进来	files without an extension cannot come in
+这种文件放不进来	this kind of file cannot come in
+_fn 文件夹留给这里的服务器端函数	the _fn folder is kept for server functions written here
+太大：一个文件最多 5 MB	too large: 5 MB a file at most
+不是 UTF-8 文本	not UTF-8 text
+项目里有 package.json，但没有找到构建结果（dist、build、out）。它如果要先构建才能在浏览器里跑，构建以后把结果再包进来。	The project has a package.json but no built output (dist, build, out) was found. If it has to be built before it runs in a browser, build it and bring the result in again.
+没放进来的是源码或服务器端的代码：这里运行的是浏览器里的页面和 _fn 下的函数。原来由服务器做的事，用函数和集合在这里重新搭。	What was left out is source or server code: what runs here is pages in the browser and the functions under _fn. What a server used to do is rebuilt here with functions and collections.
+这个端自己管网址：它里面找不到文件的地址都由它的 200.html 回答。	This surface routes itself: its 200.html answers every address in it that names no file.
+这是不开浏览器的检查：脚本运行起来才出的错、登录以后才看得到的内容、脚本里拼出来的地址，它看不到。	This check opens no browser: errors that only show when scripts run, content behind a login, and addresses a script puts together are beyond it.
+指到这个端的函数下的后端调用	Back-end calls pointed at this surface's functions
+这个项目自己管网址，所以多放了一份首页（200.html）来回答它里面所有找不到文件的地址。	This project routes itself, so a copy of its home page (200.html) answers every address in it that names no file.
+它自己管网址，却不是为这个端的网址构建的	It routes itself, but was not built for this surface's address
+对话补不了这一条：把项目按这个端的网址重新构建，再包一次；或者把它包成网站本身。	The chat cannot mend this one: build the project for this surface's address and bring it in again, or bring it in as the site itself.
+现在做不到：这里的页面不能嵌入别的网站。可以改成一个指向它的链接。	Not possible for now: pages here cannot embed another site. A link to it works.
+有人提交了内容、发布了修改时，往群里或手机上发一条消息。把地址贴进来就行，是哪一家从地址上认：飞书、企业微信、钉钉、Slack、Discord、Telegram、Teams、Google Chat，还有 Bark、ntfy、Server酱、PushPlus。别的服务填你自己的地址。	Sends a message to a group or a phone when someone submits content or a change is published. Paste the address and the service is recognised from it: Feishu (Lark), WeCom, DingTalk, Slack, Discord, Telegram, Teams, Google Chat, and the push services Bark, ntfy, ServerChan and PushPlus. For anything else, give an address of your own.
+飞书、钉钉的机器人开了签名（加签）才填	only when the Feishu or DingTalk robot has signing turned on
+钉钉：群设置 → 机器人 → 添加机器人 → 自定义，安全设置选「加签」，复制 Webhook 地址，密钥填在上面。	DingTalk: group settings → Robots → Add robot → Custom, choose "Sign" as the security setting, copy the webhook address and put the secret in the field above.
+Telegram：https://api.telegram.org/bot<机器人的 token>/sendMessage?chat_id=<群或人的编号>	Telegram: https://api.telegram.org/bot<the bot's token>/sendMessage?chat_id=<the chat's id>
+钉钉	DingTalk
+Server酱	ServerChan
+Slack、Discord、Google Chat：在频道或群的设置里添加 Incoming Webhook，复制它给的地址。	Slack, Discord, Google Chat: add an incoming webhook in the channel's or space's settings and copy the address it gives.
+Teams：在频道里用「工作流」新建「收到 Teams webhook 请求时」，复制它给的地址（旧的连接器地址已经停用）。	Teams: in the channel, use Workflows to create "When a Teams webhook request is received" and copy the address it gives (the old connector addresses have been retired).
+Bark、ntfy（ntfy.sh）、Server酱、PushPlus：填它们给你的推送地址（带着你的 key、主题或 token）。	Bark, ntfy (ntfy.sh), ServerChan, PushPlus: the push address they give you (with your key, topic or token in it).

@@ -75,23 +75,27 @@ pub fn page(app: &App, conn: &Connection, path: &str) -> Result<Value, String> {
         return Err("path 是页面的网址，以 / 开头：比如 / 是首页，/about 是 about.html。".into());
     }
     let (status, body) = crate::web::site::draft(app, conn, path);
-    let html = String::from_utf8_lossy(&body).into_owned();
+    Ok(inspect(app, conn, path, status, &String::from_utf8_lossy(&body)))
+}
+
+/// What `page` says of a page already rendered (`status`, `html`): for a caller that needs the render itself too.
+pub fn inspect(app: &App, conn: &Connection, path: &str, status: u16, html: &str) -> Value {
     if status == 500 {
-        return Ok(json!({ "path": path, "status": 500, "ok": false, "error": text(&html, 800) }));
+        return json!({ "path": path, "status": 500, "ok": false, "error": text(html, 800) });
     }
     if status == 404 {
-        return Ok(json!({ "path": path, "status": 404, "ok": false, "error": "草稿里没有这个页面：检查网址，或者先用 write_site_file 写出它的文件。" }));
+        return json!({ "path": path, "status": 404, "ok": false, "error": "草稿里没有这个页面：检查网址，或者先用 write_site_file 写出它的文件。" });
     }
     if (300..400).contains(&status) {
-        return Ok(json!({ "path": path, "status": status, "ok": true, "note": "这个网址会跳转到别处。" }));
+        return json!({ "path": path, "status": status, "ok": true, "note": "这个网址会跳转到别处。" });
     }
 
-    let all = tags(&html);
-    let attr = |tag: &Tag, name: &str| attrs(&html, tag).into_iter().find(|a| a.name.eq_ignore_ascii_case(name)).map(|a| a.value);
+    let all = tags(html);
+    let attr = |tag: &Tag, name: &str| attrs(html, tag).into_iter().find(|a| a.name.eq_ignore_ascii_case(name)).map(|a| a.value);
     let named = |name: &'static str| all.iter().filter(move |t| t.name == name);
 
-    let title = named("title").next().map(|t| text(inner(&html, t), 120)).unwrap_or_default();
-    let headings: Vec<String> = all.iter().filter(|t| matches!(t.name.as_str(), "h1" | "h2" | "h3")).map(|t| format!("{} {}", t.name, text(inner(&html, t), 80))).collect();
+    let title = named("title").next().map(|t| text(inner(html, t), 120)).unwrap_or_default();
+    let headings: Vec<String> = all.iter().filter(|t| matches!(t.name.as_str(), "h1" | "h2" | "h3")).map(|t| format!("{} {}", t.name, text(inner(html, t), 80))).collect();
     let h1 = named("h1").count();
     let images_without_alt = named("img").filter(|t| attr(t, "alt").is_none()).count();
     // An upload wider than a card, put on the page whole: every visitor downloads all of it.
@@ -144,9 +148,9 @@ pub fn page(app: &App, conn: &Connection, path: &str) -> Result<Value, String> {
     if images_sent_whole > 0 {
         warnings.push(format!("{images_sent_whole} 张上传的图片是整张原图直接放上去的：改用 {{{{ img(图片, alt=…) }}}}，或者只要网址时用 {{{{ 图片|thumb(640) }}}}，访客才不用下载整张大图。"));
     }
-    Ok(json!({
+    json!({
         "path": path, "status": status, "ok": broken.is_empty() && missing.is_empty(),
         "title": title, "headings": headings, "broken_links": broken, "missing_files": missing,
-        "images_without_alt": images_without_alt, "warnings": warnings, "bytes": body.len(),
-    }))
+        "images_without_alt": images_without_alt, "warnings": warnings, "bytes": html.len(),
+    })
 }

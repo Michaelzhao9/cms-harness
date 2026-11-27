@@ -440,6 +440,14 @@ figcaption code { padding: 0; background: none; font-size: 11px; color: var(--mu
 .env .went li > .kind.pending { color: var(--mark-ink); font-weight: 600; }
 .env .name { font-weight: 600; }
 .env .grow { display: flex; flex-direction: column; gap: 1px; }
+.env .handover { margin-top: 10px; border-bottom: 1px solid var(--hair); }
+.env input[type=file] { font-size: 13px; }
+.fit .went li { flex-wrap: nowrap; align-items: flex-start; }
+.fit .went li > .kind { white-space: nowrap; }
+.fit .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.fit .name.mono { font-weight: 500; }
+.fit .by.hint { color: var(--ink-2); }
+.fit section + section { margin-top: 10px; }
 .release { display: flex; flex-direction: column; gap: 6px; padding-top: 18px; }
 .release h2 { font-size: 16px; font-weight: 600; }
 .confirm { max-width: 520px; display: flex; flex-direction: column; gap: 16px; }

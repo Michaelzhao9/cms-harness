@@ -23,9 +23,21 @@
 
   const send = (msg) => { if (framed) window.parent.postMessage(msg, ORIGIN); };
 
+  // A project that routes itself reads its own address: it must see the one it will have when live, not the
+  // preview's. The server made the page's relative addresses absolute, and requests are kept in the preview below.
+  const LIVE = !!(script && script.dataset.hcLive != null && BASE && location.pathname.startsWith(BASE));
+  if (LIVE) {
+    try { history.replaceState(history.state, "", (location.pathname.slice(BASE.length) || "/") + location.search + location.hash); } catch (e) { /* it stays under the preview */ }
+  }
+
   // An absolute site path, moved under the preview; server routes and other hosts stay.
   const SITE_PATH = /^\/(?![\/\\]|(?:admin|api|uploads|_hc|mcp)(?:[\/?#]|$))/;
-  const inPreview = (u) => (typeof u === "string" && BASE && SITE_PATH.test(u) ? BASE + u : u);
+  // Once the frame's address is the live one, a request written relative to the page would leave the preview.
+  const fromPage = (u) => {
+    if (!LIVE || typeof u !== "string" || /^([a-z][a-z0-9+.-]*:|[\/#?])/i.test(u) || !u) return u;
+    try { const abs = new URL(u, location.href); return abs.pathname + abs.search; } catch (e) { return u; }
+  };
+  const inPreview = (v) => { const u = fromPage(v); return typeof u === "string" && BASE && SITE_PATH.test(u) ? BASE + u : u; };
   const realFetch = window.fetch;
   if (realFetch) window.fetch = function (input, init) { return realFetch.call(window, inPreview(input), init); };
   const realOpen = XMLHttpRequest.prototype.open;

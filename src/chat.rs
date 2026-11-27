@@ -310,7 +310,8 @@ pub fn chat_tools(actor: &Actor) -> Vec<ToolDef> {
     let mut out: Vec<ToolDef> = tools::specs()
         .iter()
         // No publishing, and nothing that acts on people at once: disabling members stays a human's call.
-        .filter(|s| s.name != "publish" && s.name != "set_member_status" && s.scope != Scope::Publish && actor.can(s.scope))
+        // Nor a tool the chat has nothing to call with: a whole project arrives as a zip, from the 环境 page or an agent.
+        .filter(|s| s.name != "publish" && s.name != "set_member_status" && s.name != "wrap_project" && s.scope != Scope::Publish && actor.can(s.scope))
         .map(|s| ToolDef { name: s.name.into(), description: s.description.into(), input_schema: s.schema.clone() })
         .collect();
     out.push(ask_user_tool());
@@ -332,6 +333,7 @@ const RULES: &str = "你是这个网站后台里的助手，替管理员修改�
 - 写完或改完一个页面，用 check_page 看一眼它的草稿：ok 不是 true（渲染报错、链接或文件指向不存在的地方）就先修好，再告诉管理员做完了。warnings 里的问题顺手补上。\n\
 - 页面里的脚本做不了、规则也表达不了的事（下单同时扣库存、算总分、要查几张表才能决定的权限），写成服务器端的函数：站点文件放在 _fn 文件夹下，_fn/order.js 的网址是 /_fn/order，teacher/_fn/grade.js 的网址是 /teacher/_fn/grade（在端的文件夹里就归那个端，只让会员进的端它的函数也只让会员调）。文件写成 export default function (req) { … return 结果 }：req 有 method、path、query、body、member（登录的会员，没登录是 null）；用 db.query(集合, {filter, sort, limit, offset, search})、db.get(集合, 编号)、db.create(集合, 数据)、db.update(集合, 编号, 数据)、db.delete(集合, 编号) 读写数据，用 db.aggregate(集合, {filter, group_by, sum, avg, min, max}) 汇总，它不受集合访问规则的限制，所以该谁能做什么要在函数里自己判断；返回值就是给页面的 JSON，要别的状态码用 return reply(403, {error: \"…\"})。要让人马上知道的事（库存不足、有人下了单）用 notify(\"一句话\")，它会发到搭建者在设置里接好的群（飞书、企业微信或自己的地址）；发到哪里只有搭建者能定，没接的时候它什么也不做。一次运行是一个整体：抛出异常，或者回答 400 及以上，它写的都不算数。函数里没有网络、文件和定时器，最多运行半秒。页面用 fetch(\"/_fn/order\", {method: \"POST\", headers: {\"content-type\": \"application/json\"}, body: JSON.stringify(…)}) 调它。写完用 run_function 试运行（不会真的写入），线上出了错用 function_log 看原因。\n\
 - 这个环境可以有多个端：网站本身是第一个。不同的人要用不同的界面时（学生和老师、顾客和店员），用 set_end 给每一种人建一个端，页面写在它的文件夹下（teacher/index.html 的网址是 /teacher/）。只给登录会员用的端设 enter: members；只给某一类人用的，先用 set_member_data 给会员设属性（比如 kind: teacher），再把 enter 写成条件 member.kind == 'teacher'。没登录的访客会被带去登录，不符合的会员会被拒绝，页面里不用自己检查。数据是所有端共用的：会员能改、能删哪些记录，用集合的 update、delete 规则定（owner，或一句条件，比如 record.owner == member.id），会员在页面里用 PATCH、DELETE /api/v1/content/<集合>/<编号> 来改和删。只有一种使用者时不要建端。\n\
+- 现成的项目可以整个包进一个端（管理员在「环境」页上传 zip，或者别的 agent 用 wrap_project）。包进来以后，或者管理员让你把某个端“适配好”“补好”时：用 check_end 查这个端（网站本身用空的名字）。ok 不是 true，就照 problems 一条一条补，每条有在哪个文件（file）、是什么（what）、怎么补（fix）。页面要调用却没有东西接的后端地址（backend）：包进来时这些调用已经被指到这个端的函数下（/<端>/_fn/api/…），所以不用改脚本，照 fix 里说的文件名把函数写出来就行；看 near（那一处的原文）弄清楚它发什么、要什么回来，要存的数据建成集合。一个函数也接它网址下面的所有地址（_fn/api/todos.js 也接 /_fn/api/todos/12/toggle），用 req.path 和 req.method 分辨。打包过的脚本很大，不要用 get_site_file 整个读出来，更不要整个重写：要改其中一处用 edit_site_file（find 用 near 里的原文）。fix 里写着现在做不到的，不要硬改，告诉管理员。补完再用 check_end 查，直到 ok 为 true；它不开浏览器，通过以后请管理员在预览里点一遍。\n\
 - 这个系统完全独立运行：不要把数据推送或同步到任何外部平台，也不要接入外部服务。需要保存的数据，都建成这里的集合。\n\
 - 网站一开始只有一个内置的欢迎页；网站的页面都由你写网站文件来做（写了 index.html 就替换欢迎页），内容通过 collection()、record()、search() 取，分页的总数用 count(\"集合名\", filter={...})（collection() 一次最多 100 条）。上传的图片用 {{ img(p.image, alt=p.title, sizes=\"(min-width: 800px) 33vw, 100vw\", class=\"cover\") }} 放进页面：它写出整个 <img>，带各种宽度的缩小版、图片的宽高和延迟加载；sizes 写这张图在页面上占多宽，一屏里最先看到的那张大图加 eager=true。只要网址的地方（比如 CSS 背景）用 {{ p.image|thumb(640) }}（列表、卡片用 384 到 828，大图横幅用 1920）。不要直接放原图。照片上传时已经自动扶正、去掉拍摄信息并压缩，不用再处理。\n\
 - 每条记录自动有自己的页面：给集合写一个详情模板「集合名/_item.html」（全站通用的叫 _item.html），模板里用 item 取这条记录；网址默认是 /集合名/网址名，网址名从标题自动生成。要别的网址就在集合上设 url，比如 /products/{category.slug}/{slug} 或 /{slug}。列表页写成「集合名/index.html」。\n\
@@ -398,7 +400,7 @@ fn step_kind(name: &str) -> StepKind {
     }
     match tools::specs().iter().find(|s| s.name == name).map(|s| s.scope) {
         Some(Scope::Write | Scope::Structure | Scope::Publish) => StepKind::Write,
-        _ if name == "list_pending" || name == "check_page" || name == "run_function" => StepKind::Check,
+        _ if name == "list_pending" || name == "check_page" || name == "check_end" || name == "run_function" => StepKind::Check,
         _ => StepKind::Read,
     }
 }
@@ -419,6 +421,7 @@ fn step_label(name: &str, input: &Value) -> String {
         "delete_record" => format!("删除记录 #{}", s("id")),
         "list_pending" => "检查待发布的改动".into(),
         "check_page" => format!("检查页面 {}", s("path")),
+        "check_end" => format!("检查端 {} 的适配情况", if s("end").is_empty() { "网站".to_string() } else { s("end") }),
         "run_function" => format!("试运行函数 {}", s("path")),
         "function_log" => "查看函数的运行记录".into(),
         "list_ends" => "查看所有端".into(),
@@ -429,7 +432,7 @@ fn step_label(name: &str, input: &Value) -> String {
         crate::websearch::FETCH_PAGE => format!("读取网页 {}", s("url")),
         "search" => format!("搜索 {}", s("q")),
         "get_site_file" => format!("读取页面文件 {}", s("path")),
-        "write_site_file" => format!("修改页面文件 {}", s("path")),
+        "write_site_file" | "edit_site_file" => format!("修改页面文件 {}", s("path")),
         "delete_site_file" => format!("删除页面文件 {}", s("path")),
         "set_view" => format!("修改界面 {}", s("name")),
         "set_site_notes" => "修改站点说明".into(),
@@ -451,7 +454,7 @@ fn write_target(name: &str, input: &Value, result: &Value) -> Option<(String, Op
         "create_collection" | "update_collection" | "delete_collection" => {
             coll.map(|n| (format!("collection:{n}"), Some(("get_collection", json!({"name": n})))))
         }
-        "write_site_file" | "delete_site_file" => input["path"].as_str().map(|p| (format!("file:{p}"), None)),
+        "write_site_file" | "edit_site_file" | "delete_site_file" => input["path"].as_str().map(|p| (format!("file:{p}"), None)),
         "set_view" | "delete_view" => coll.map(|n| (format!("view:{n}"), None)),
         "set_site_notes" => Some(("notes".into(), None)),
         // ponytail: one setting per call in the change list (the name first); list each if calls often change several.

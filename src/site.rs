@@ -24,6 +24,9 @@ pub const MAX_BINARY_BYTES: usize = 5 << 20;
 pub const MAX_FILES: usize = 2_000;
 /// Uncompressed total of one bundle.
 pub const MAX_BUNDLE_BYTES: usize = 50 << 20;
+/// The page of a folder that answers every address in it no file answers, with a 200: a project that routes
+/// itself in the browser (`/shop/orders/12` is drawn by `shop/index.html`'s script) keeps a copy of its home here.
+pub const FALLBACK: &str = "200.html";
 
 fn ext(path: &str) -> &str {
     path.rsplit_once('.').map_or("", |(_, e)| e)
@@ -99,6 +102,11 @@ pub fn check_path(path: &str) -> Result<(), String> {
 /// The checks every stored file passes: its path, its size, and that it parses as what its extension says.
 /// A binary file's content is its bytes in standard base64.
 pub fn check_file(path: &str, content: &str) -> Result<(), String> {
+    check_file_within(path, content, MAX_FILE_BYTES)
+}
+
+/// `check_file` with another ceiling for text files: a wrapped project's built scripts often pass 1 MB.
+pub fn check_file_within(path: &str, content: &str, max_text: usize) -> Result<(), String> {
     check_path(path)?;
     if crate::func::is_fn_path(path) && !matches!(ext(path), "js" | "mjs" | "ts") {
         return Err(format!("站点文件“{path}”不能放在 _fn 文件夹里：那里只放服务器端的函数（.js 或 .ts），页面和样式放在别处。"));
@@ -113,8 +121,8 @@ pub fn check_file(path: &str, content: &str) -> Result<(), String> {
         }
         return Ok(());
     }
-    if content.len() > MAX_FILE_BYTES {
-        return Err(format!("站点文件“{path}”太大：每个文件最多 1 MB（{MAX_FILE_BYTES} 字节），现在有 {} 字节。", content.len()));
+    if content.len() > max_text {
+        return Err(format!("站点文件“{path}”太大：每个文件最多 {} MB（{max_text} 字节），现在有 {} 字节。", max_text >> 20, content.len()));
     }
     match ext(path) {
         "html" => syntax_env().template_from_named_str(path, content).map(|_| ()).map_err(|e| format!("站点文件“{path}”的模板写错了：{}", template_error(&e))),
@@ -141,14 +149,19 @@ fn script_error(path: &str, source: &str, errors: &[oxc::diagnostics::OxcDiagnos
     format!("站点文件“{path}”的脚本写错了：{at}{}{more}。", first.message)
 }
 
+/// How a script file is read: by its extension. A `.js` file may be a classic script (a vendor library);
+/// everything else is a module.
+pub(crate) fn source_type(path: &str) -> Option<oxc::span::SourceType> {
+    let kind = oxc::span::SourceType::from_path(path).ok()?;
+    Some(if ext(path) == "js" { kind.with_unambiguous(true) } else { kind.with_module(true) })
+}
+
 /// A script as the browser runs it: TypeScript types stripped, JSX compiled for the automatic runtime
 /// (imports from `react/jsx-runtime`). `.js` and `.mjs` come back unchanged once they parse.
 pub fn transpile(path: &str, source: &str) -> Result<String, String> {
-    use oxc::{allocator::Allocator, codegen::Codegen, diagnostics::Severity, parser::Parser, semantic::SemanticBuilder, span::SourceType};
+    use oxc::{allocator::Allocator, codegen::Codegen, diagnostics::Severity, parser::Parser, semantic::SemanticBuilder};
     use oxc::transformer::{TransformOptions, Transformer};
-    let source_type = SourceType::from_path(path).map_err(|_| format!("“{path}”不是脚本文件。"))?;
-    // A `.js` file may be a classic script (a vendor library); everything else is served as a module.
-    let source_type = if ext(path) == "js" { source_type.with_unambiguous(true) } else { source_type.with_module(true) };
+    let source_type = source_type(path).ok_or_else(|| format!("“{path}”不是脚本文件。"))?;
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, source_type).parse();
     if !parsed.diagnostics.is_empty() {
@@ -307,7 +320,7 @@ pub fn public_paths(conn: &Connection) -> Result<Vec<(String, Option<String>)>, 
     let used: std::collections::HashSet<String> = files.iter().flat_map(|(_, src)| referenced(src)).collect();
     let mut urls: Vec<(String, Option<String>)> = vec![];
     for (path, _) in &files {
-        let hidden = path.split('/').any(|seg| seg.starts_with('_')) || path == "404.html" || path.starts_with("account/");
+        let hidden = path.split('/').any(|seg| seg.starts_with('_')) || path == "404.html" || path.rsplit('/').next() == Some(FALLBACK) || path.starts_with("account/");
         if hidden || used.contains(path) {
             continue;
         }
@@ -1065,7 +1078,7 @@ pub fn check_live(conn: &Connection, problems: &mut Vec<String>) -> Result<(), S
 // ---- bundles ----
 
 /// macOS archive metadata, dropped from bundles without comment.
-fn is_junk(name: &str) -> bool {
+pub(crate) fn is_junk(name: &str) -> bool {
     name.starts_with("__MACOSX/") || name.rsplit('/').next() == Some(".DS_Store")
 }
 

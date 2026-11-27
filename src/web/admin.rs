@@ -166,10 +166,60 @@ pub async fn env(State(app): State<Shared>, Extension(user): Extension<AdminUser
             let ends = ends_of(&conn, &app.name(&conn, true));
             (ends, nav_collections(&conn).map_err(|e| content::internal(format!("读取集合失败：{e}")))?)
         };
-        let ctx = json!({ "ends": ends, "collections": collections });
+        let ctx = json!({ "ends": ends, "collections": collections, "can_build": user.actor().can(crate::auth::Scope::Structure) });
         Ok(Out::Page(StatusCode::OK, "env.html", content::shell(&app, &user, "env", ctx)))
     })
     .await
+}
+
+#[derive(Deserialize)]
+pub struct FitQuery {
+    #[serde(default)]
+    end: String,
+}
+
+/// `GET /admin/env/fit?end=<name>`: whether an 端 works as it stands in the drafts (empty name: the site itself).
+pub async fn fit(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<FitQuery>) -> Response {
+    content::blocking(move || {
+        let check = content::tool(&app, &user, "check_end", json!({ "end": q.end })).map_err(|e| Out::Fail(StatusCode::NOT_FOUND, e))?;
+        Ok(fit_page(&app, &user, q.end.trim(), Value::Null, check))
+    })
+    .await
+}
+
+/// `POST /admin/env/wrap` (multipart: `csrf`, `file`, `end`, `title`, `replace`): a project the builder already
+/// has is brought into an 端; the answer is how it fits. The same tool and scope check as `wrap_project`.
+pub async fn wrap(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+    let posted = match content::checked(&user, req).await {
+        Ok(p) => p,
+        Err(o) => return o.into_response(),
+    };
+    content::blocking(move || {
+        use base64::Engine;
+        let Some((_, _, bytes)) = posted.files.iter().find(|(input, _, _)| input == "file") else {
+            return Err(Out::Fail(StatusCode::BAD_REQUEST, "请选择项目的 zip 压缩包。".into()));
+        };
+        let (end, title) = (posted.one("end").trim().to_string(), posted.one("title").trim());
+        let args = json!({
+            "end": end, "title": if title.is_empty() { Value::Null } else { json!(title) }, "replace": posted.one("replace") == "1",
+            "zip_base64": base64::engine::general_purpose::STANDARD.encode(bytes), "note": "在后台把现成的项目包进来",
+        });
+        let report = content::tool(&app, &user, "wrap_project", args).map_err(|e| Out::Fail(StatusCode::BAD_REQUEST, e))?;
+        let check = report["check"].clone();
+        Ok(fit_page(&app, &user, &end, report, check))
+    })
+    .await
+}
+
+/// The page that says how an 端 fits: what a hand-over did (`report`, when it just happened) and what is still
+/// missing (`check`).
+fn fit_page(app: &App, user: &AdminUser, end: &str, report: Value, check: Value) -> Out {
+    let this = {
+        let conn = app.conn();
+        ends_of(&conn, &app.name(&conn, true)).into_iter().find(|e| e["name"] == end).unwrap_or(Value::Null)
+    };
+    let ctx = json!({ "end": this, "report": report, "check": check });
+    Out::Page(StatusCode::OK, "fit.html", content::shell(app, user, "env", ctx))
 }
 
 #[derive(Deserialize)]

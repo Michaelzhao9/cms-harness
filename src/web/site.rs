@@ -184,7 +184,7 @@ pub fn account_page(app: &App, conn: &Connection, which: &str, form: Value, stat
 }
 
 /// Which site files a path may name, in order.
-fn candidates(rel: &str) -> Vec<String> {
+pub(crate) fn candidates(rel: &str) -> Vec<String> {
     let last = rel.rsplit('/').next().unwrap_or_default();
     if rel.is_empty() {
         vec!["index.html".into()]
@@ -315,7 +315,24 @@ impl Visit<'_> {
         if parts == [""] {
             return Ok(self.page("_hc/home.html", json!({}), StatusCode::OK));
         }
+        // A project that routes itself: an address that names no file (no extension) is its home page's to draw.
+        // The page is the `200.html` of the 端 the address is in, or the site's.
+        if !parts.last().is_some_and(|last| last.contains('.')) {
+            let own = self.fallback_of(rel);
+            if site::file(self.conn, self.mode, &own)?.is_some() {
+                return Ok(self.page(&own, json!({}), StatusCode::OK));
+            }
+        }
         Ok(self.not_found())
+    }
+
+    /// The page that answers every address without a file in the 端 `rel` is in (or in the site itself).
+    fn fallback_of(&self, rel: &str) -> String {
+        let ends = crate::ends::load(self.conn, self.mode == Mode::Preview);
+        match crate::ends::of(&ends, rel) {
+            Some(e) => format!("{}/{}", e.name, site::FALLBACK),
+            None => site::FALLBACK.to_string(),
+        }
     }
 
     /// The common headers of a site response.
@@ -449,10 +466,22 @@ impl Visit<'_> {
         }
         let mut inject = String::new();
         let map = if self.mode == Mode::Preview {
+            // A project that routes itself reads its own address, so in the preview it must see the one it will
+            // have when live: the preview's script moves the frame there before the page's scripts run. What the
+            // page wrote relative to itself is made absolute first, so it still loads from under the preview.
+            let live = !self.base.is_empty() && matches!(site::file(self.conn, self.mode, &self.fallback_of(self.path.trim_start_matches('/'))), Ok(Some(_)));
+            if live {
+                let dir = self.path.rsplit_once('/').map_or("", |(dir, _)| dir);
+                html = rebase_html(&html, &format!("{}{dir}/", self.base), &relative);
+            }
             html = rewrite_html(&html, self.base);
             let changes = rendered.page_changes.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
             // Not deferred: it wraps fetch() before the page's own scripts run; the rest waits for the DOM.
-            inject.push_str(&format!("<link rel=\"stylesheet\" href=\"/_hc/preview.css\"><script src=\"/_hc/preview.js\" data-hc-base=\"{}\" data-hc-page=\"{changes}\"></script>", self.base));
+            inject.push_str(&format!(
+                "<link rel=\"stylesheet\" href=\"/_hc/preview.css\"><script src=\"/_hc/preview.js\" data-hc-base=\"{}\" data-hc-page=\"{changes}\"{}></script>",
+                self.base,
+                if live { " data-hc-live" } else { "" }
+            ));
             Some(preview_map(self.conn, self.base))
         } else {
             import_map(self.conn)
@@ -538,7 +567,7 @@ fn setting(conn: &Connection, key: &str, preview: bool) -> Option<Value> {
     Some(crate::changes::setting(conn, key, preview)).filter(|v| !v.is_null())
 }
 
-fn saved_map(conn: &Connection, preview: bool) -> Option<Value> {
+pub(crate) fn saved_map(conn: &Connection, preview: bool) -> Option<Value> {
     setting(conn, "import_map", preview).filter(Value::is_object)
 }
 
@@ -652,10 +681,17 @@ fn localize_tag(tag: &str, attr: &str, prefix: &str, codes: &[&str]) -> String {
 
 /// An absolute path to a site page or file: `/x`, but not `//host/x`, and not a path the server answers itself
 /// (`/uploads/`, `/api/`, `/_hc/`, `/admin`, `/mcp`). Reads up to the end of the path in a longer text.
-fn site_path(url: &str) -> bool {
+pub(crate) fn site_path(url: &str) -> bool {
     let Some(rel) = url.strip_prefix('/') else { return false };
     let first = rel.split(|c: char| "/?#)'\"".contains(c) || c.is_whitespace()).next().unwrap_or_default();
     !rel.starts_with(['/', '\\']) && !reserved(first)
+}
+
+/// An address written relative to the page (`app.css`, `./logo.png`, `../x`): no scheme, and it does not start
+/// at the root, with a fragment or with a query. Reads up to the end of the address in a longer text.
+fn relative(url: &str) -> bool {
+    let first = url.split(|c: char| "/?#)'\"".contains(c) || c.is_whitespace()).next().unwrap_or_default();
+    !url.is_empty() && !url.starts_with(['/', '#', '?', '\\', ')', '\'', '"']) && !url.starts_with(char::is_whitespace) && !first.contains(':')
 }
 
 /// Attributes that hold a URL.
@@ -664,6 +700,11 @@ const URL_ATTRS: [&str; 6] = ["src", "href", "action", "formaction", "poster", "
 /// A page with its site paths moved under the preview: URL attributes in tags, and `url()` / `@import` in inline
 /// styles and `<style>`. Text and other attributes are left alone.
 fn rewrite_html(html: &str, base: &str) -> String {
+    rebase_html(html, base, &site_path)
+}
+
+/// `rewrite_html` with a say in which addresses move: `moves` is asked of the text starting at each address.
+pub(crate) fn rebase_html(html: &str, base: &str, moves: &dyn Fn(&str) -> bool) -> String {
     let mut out = String::with_capacity(html.len() + 512);
     let mut rest = html;
     while let Some(lt) = rest.find('<') {
@@ -689,15 +730,15 @@ fn rewrite_html(html: &str, base: &str) -> String {
                 _ => {}
             }
         }
-        out.push_str(&rewrite_tag(&rest[..end], base));
+        out.push_str(&rewrite_tag(&rest[..end], base, moves));
         rest = &rest[end..];
     }
     out.push_str(rest);
-    rewrite_css(&out, base)
+    rebase_css(&out, base, moves)
 }
 
 /// One tag with the values of its URL attributes moved under the preview.
-fn rewrite_tag(tag: &str, base: &str) -> String {
+fn rewrite_tag(tag: &str, base: &str, moves: &dyn Fn(&str) -> bool) -> String {
     let b = tag.as_bytes();
     let (mut out, mut copied, mut i) = (String::with_capacity(tag.len() + 64), 0, 0);
     while i < b.len() {
@@ -726,9 +767,9 @@ fn rewrite_tag(tag: &str, base: &str) -> String {
             let moved = if name.eq_ignore_ascii_case("srcset") {
                 value.split(',').map(|c| {
                     let lead = c.len() - c.trim_start().len();
-                    if site_path(c.trim_start()) { format!("{}{base}{}", &c[..lead], &c[lead..]) } else { c.to_string() }
+                    if moves(c.trim_start()) { format!("{}{base}{}", &c[..lead], &c[lead..]) } else { c.to_string() }
                 }).collect::<Vec<_>>().join(",")
-            } else if site_path(value) {
+            } else if moves(value) {
                 format!("{base}{value}")
             } else {
                 value.to_string()
@@ -745,6 +786,11 @@ fn rewrite_tag(tag: &str, base: &str) -> String {
 
 /// A stylesheet with the site paths in `url(…)` and `@import "…"` moved under the preview.
 fn rewrite_css(css: &str, base: &str) -> String {
+    rebase_css(css, base, &site_path)
+}
+
+/// `rewrite_css` with a say in which addresses move.
+pub(crate) fn rebase_css(css: &str, base: &str, moves: &dyn Fn(&str) -> bool) -> String {
     let lower = css.to_ascii_lowercase();
     let b = css.as_bytes();
     let mut at: Vec<usize> = vec![];
@@ -754,7 +800,7 @@ fn rewrite_css(css: &str, base: &str) -> String {
             while p < b.len() && (b[p].is_ascii_whitespace() || b[p] == b'"' || b[p] == b'\'') {
                 p += 1;
             }
-            if site_path(&css[p..]) {
+            if moves(&css[p..]) {
                 at.push(p);
             }
         }
@@ -778,7 +824,7 @@ fn valid_origin(s: &str) -> bool {
 }
 
 /// Where site scripts may come from besides the site: the `script_origins` setting, else `https://esm.sh`.
-fn script_origins(conn: &Connection, preview: bool) -> Vec<String> {
+pub(crate) fn script_origins(conn: &Connection, preview: bool) -> Vec<String> {
     match setting(conn, "script_origins", preview) {
         None => vec!["https://esm.sh".into()],
         Some(v) => serde_json::from_value::<Vec<String>>(v).unwrap_or_default().into_iter().filter(|o| valid_origin(o)).collect(),
