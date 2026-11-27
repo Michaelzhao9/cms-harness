@@ -1,4 +1,4 @@
-//! cms-harness: one binary, one SQLite file.
+//! cms-harness: one binary, one SQLite file (or a Postgres database).
 //!
 //!   cms-harness                                         serve on 127.0.0.1
 //!   cms-harness admin <email> [builder|editor]          create an admin or reset its password
@@ -9,6 +9,7 @@
 //!   cms-harness export <dir>                            write the live site as static files (set HC_ORIGIN to its address)
 //!
 //! Settings come from the environment: HC_PORT (4200), HC_DATA (data), HC_DB (<HC_DATA>/harness.db),
+//! HC_DATABASE_URL (postgres://user:password@host:port/database, instead of the SQLite file; not finished),
 //! HC_HOST (127.0.0.1; 0.0.0.0 in a container), HC_ORIGIN (http://127.0.0.1:<port>), HC_SITE_NAME (CMS Harness),
 //! HC_ADMIN_PASSWORD (for `admin`),
 //! HC_TRUST_PROXY (set to 1 behind a reverse proxy so login rate limits use X-Forwarded-For),
@@ -48,7 +49,15 @@ fn main() -> ExitCode {
     }
     let port = env("HC_PORT", "4200");
     let data = PathBuf::from(env("HC_DATA", "data"));
-    let db = env("HC_DB", &data.join("harness.db").to_string_lossy());
+    // The address holds a password: messages name the variable instead.
+    let url = std::env::var("HC_DATABASE_URL").ok().filter(|v| !v.trim().is_empty());
+    let (db, shown) = match url {
+        Some(url) => (url, "HC_DATABASE_URL".to_string()),
+        None => {
+            let file = env("HC_DB", &data.join("harness.db").to_string_lossy());
+            (file.clone(), file)
+        }
+    };
     if let Err(e) = std::fs::create_dir_all(&data) {
         eprintln!("无法创建数据目录 {}：{e}", data.display());
         return ExitCode::FAILURE;
@@ -56,10 +65,18 @@ fn main() -> ExitCode {
     let conn = match store::open(&db) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("无法打开数据库 {db}：{e}");
+            eprintln!("无法打开数据库 {shown}：{e}");
             return ExitCode::FAILURE;
         }
     };
+    if conn.engine() == cms_harness::db::Engine::Postgres {
+        eprintln!("注意：Postgres 还没有做完，搜索、页面缓存的更新、旧网址跳转、备份和恢复在它上面还不能用。");
+        // A restore swaps the SQLite file; there is no file here to swap.
+        if args.first().map(String::as_str) == Some("restore") {
+            eprintln!("Postgres 数据库还不能用备份恢复。");
+            return ExitCode::FAILURE;
+        }
+    }
 
     match args.first().map(String::as_str) {
         None => serve(conn, data, port),

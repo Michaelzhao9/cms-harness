@@ -1,4 +1,4 @@
-use crate::db::Connection;
+use crate::db::{Connection, Engine};
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
@@ -38,8 +38,17 @@ CREATE TABLE IF NOT EXISTS login_attempts(key TEXT NOT NULL, at TEXT NOT NULL DE
 CREATE INDEX IF NOT EXISTS login_attempts_key ON login_attempts(key, at);
 ";
 
-pub fn open(path: &str) -> anyhow::Result<Connection> {
-    let conn = Connection::open(path)?;
+/// Opens the database at `target` (a SQLite file, or `postgres://…`) and makes it a CMS Harness database.
+pub fn open(target: &str) -> anyhow::Result<Connection> {
+    setup(Connection::open(target)?)
+}
+
+/// Creates what is missing in an open database: the tables, and what older versions lacked.
+pub fn setup(conn: Connection) -> anyhow::Result<Connection> {
+    // ponytail: Postgres has no counterpart yet for SQLite's trigger syntax and FTS5, so there the triggers and the
+    // search index are left out: old addresses are not remembered, the page cache is not told of changes, and
+    // search fails. They come with the per-site SQL work.
+    let sqlite = conn.engine() == Engine::Sqlite;
     conn.enforce_foreign_keys()?;
     conn.use_wal();
     conn.execute_batch(SCHEMA)?;
@@ -69,13 +78,19 @@ pub fn open(path: &str) -> anyhow::Result<Connection> {
         conn.execute_batch("ALTER TABLE members ADD COLUMN data TEXT NOT NULL DEFAULT '{}'")?;
     }
     conn.execute_batch(crate::routes::SCHEMA)?;
-    // Full-text search: the functions its triggers call, then the index, filled for records published before it.
-    crate::search::register(&conn)?;
-    conn.execute_batch(crate::search::SCHEMA)?;
-    crate::search::backfill(&conn)?;
+    if sqlite {
+        conn.execute_batch(crate::routes::TRIGGERS)?;
+        // Full-text search: the functions its triggers call, then the index, filled for records published before it.
+        crate::search::register(&conn)?;
+        conn.execute_batch(crate::search::SCHEMA)?;
+        crate::search::backfill(&conn)?;
+    }
     conn.execute_batch(crate::schedule::SCHEMA)?;
     conn.execute_batch(crate::websearch::SCHEMA)?;
     conn.execute_batch(crate::cache::SCHEMA)?;
+    if sqlite {
+        conn.execute_batch(crate::cache::TRIGGERS)?;
+    }
     conn.execute_batch(crate::shield::SCHEMA)?;
     conn.execute_batch(crate::func::SCHEMA)?;
     conn.execute_batch(crate::hooks::SCHEMA)?;

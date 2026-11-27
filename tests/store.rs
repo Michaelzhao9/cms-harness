@@ -3,7 +3,7 @@ use cms_harness::store;
 
 #[test]
 fn creates_all_tables_and_is_idempotent() {
-    let conn = store::open(":memory:").unwrap();
+    let conn = common::store();
     let names: Vec<String> = conn
         .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").unwrap()
         .query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
@@ -13,7 +13,7 @@ fn creates_all_tables_and_is_idempotent() {
 
 #[test]
 fn record_ids_are_never_reused() {
-    let conn = store::open(":memory:").unwrap();
+    let conn = common::store();
     conn.execute("INSERT INTO records(collection, draft) VALUES('a', '{}')", []).unwrap();
     conn.execute("DELETE FROM records", []).unwrap();
     let id: i64 = conn.query_row("INSERT INTO records(collection, draft) VALUES('a', '{}') RETURNING id", [], |r| r.get(0)).unwrap();

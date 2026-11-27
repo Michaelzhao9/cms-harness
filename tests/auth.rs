@@ -1,4 +1,5 @@
-use cms_harness::{auth::*, store};
+mod common;
+use cms_harness::auth::*;
 
 #[test]
 fn roles_map_to_scopes() {
@@ -18,7 +19,7 @@ fn passwords_hash_and_verify() {
 
 #[test]
 fn admin_is_created_then_reset() {
-    let conn = store::open(":memory:").unwrap();
+    let conn = common::store();
     let first = create_admin(&conn, "a@example.com", "builder", None).unwrap();
     assert_eq!(first.len(), 20);
     assert!(first.chars().all(|c| c.is_ascii_alphanumeric()));
@@ -33,7 +34,7 @@ fn admin_is_created_then_reset() {
 
 #[test]
 fn keys_authenticate_until_revoked() {
-    let conn = store::open(":memory:").unwrap();
+    let conn = common::store();
     let key = create_key(&conn, "ci", &[Scope::Write]).unwrap();
     assert!(key.starts_with("hc_") && key.len() == 43);
     assert!(key[3..].chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));

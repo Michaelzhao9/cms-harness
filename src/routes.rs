@@ -13,11 +13,14 @@ use crate::site::Mode;
 use crate::db::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
-/// Tables and triggers; the slug columns are added to `records` by `store::open`.
+/// The tables; the slug columns are added to `records` by `store::setup`.
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS url_history(collection TEXT NOT NULL, slug TEXT NOT NULL, record_id INTEGER NOT NULL,
   PRIMARY KEY(collection, slug));
-CREATE INDEX IF NOT EXISTS records_slug ON records(collection, slug);
+CREATE INDEX IF NOT EXISTS records_slug ON records(collection, slug);";
+
+/// Remembers the address a published record had when its slug changes. In SQLite's trigger syntax.
+pub const TRIGGERS: &str = "
 CREATE TRIGGER IF NOT EXISTS records_slug_history AFTER UPDATE OF slug ON records
   WHEN old.slug IS NOT NULL AND new.slug IS NOT old.slug AND old.published IS NOT NULL BEGIN
   INSERT INTO url_history(collection, slug, record_id) VALUES (old.collection, old.slug, old.id)

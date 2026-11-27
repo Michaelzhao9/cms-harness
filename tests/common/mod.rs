@@ -2,11 +2,25 @@
 use cms_harness::{store, App, Shared};
 use rand::Rng;
 
+/// An empty database for one test: SQLite in memory, or, with `HC_TEST_DATABASE_URL` set, a schema of its own on
+/// that Postgres server.
+pub fn db() -> cms_harness::db::Connection {
+    match std::env::var("HC_TEST_DATABASE_URL") {
+        Ok(url) => cms_harness::db::Connection::open_scratch(&url).unwrap(),
+        Err(_) => cms_harness::db::Connection::open_in_memory().unwrap(),
+    }
+}
+
+/// `db()` with the tables in it.
+pub fn store() -> cms_harness::db::Connection {
+    store::setup(db()).unwrap()
+}
+
 pub fn app() -> Shared {
     let dir = std::env::temp_dir().join(format!("cms-harness-test-{:016x}", rand::thread_rng().gen::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
     App::new(
-        store::open(":memory:").unwrap(),
+        store(),
         dir,
         "http://127.0.0.1:4200".into(),
         "测试站".into(),

@@ -1,7 +1,7 @@
 mod common;
 use axum::http::{header, HeaderMap, StatusCode};
 use common::*;
-use cms_harness::{auth, store, web::session, App};
+use cms_harness::{auth, web::session, App};
 
 const ADMIN_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https: data:; connect-src 'self'; frame-src 'self'; form-action 'self'; frame-ancestors 'self'; base-uri 'none'";
 
@@ -42,7 +42,7 @@ async fn login_sets_a_strict_http_only_cookie_and_redirects() {
 async fn https_origin_adds_secure_and_hsts() {
     let dir = std::env::temp_dir().join(format!("cms-harness-test-https-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let app = App::new(store::open(":memory:").unwrap(), dir, "https://cms.example".into(), "站".into());
+    let app = App::new(common::store(), dir, "https://cms.example".into(), "站".into());
     assert!(app.secure_cookies);
     auth::create_admin(&app.conn(), "a@test", "builder", Some("secret-pass")).unwrap();
     let (status, h, _) = login(&app, "a@test", "secret-pass").await;
@@ -84,7 +84,7 @@ async fn five_failures_lock_the_email_for_fifteen_minutes() {
 
 #[test]
 fn the_client_key_is_locked_too_and_success_clears_only_the_email() {
-    let conn = store::open(":memory:").unwrap();
+    let conn = common::store();
     auth::create_admin(&conn, "a@test", "builder", Some("secret-pass")).unwrap();
     auth::create_admin(&conn, "b@test", "builder", Some("secret-pass")).unwrap();
     for _ in 0..4 {
@@ -246,7 +246,7 @@ async fn changing_the_password_ends_other_sessions() {
 
 #[test]
 fn csrf_check_compares_the_whole_token() {
-    let conn = store::open(":memory:").unwrap();
+    let conn = common::store();
     auth::create_admin(&conn, "a@test", "builder", Some("secret-pass")).unwrap();
     let token = session::login(&conn, "a@test", "secret-pass", "unknown").unwrap();
     let mut h = HeaderMap::new();

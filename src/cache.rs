@@ -9,7 +9,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
 pub const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS epochs(key TEXT PRIMARY KEY, n INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS epochs(key TEXT PRIMARY KEY, n INTEGER NOT NULL);";
+
+/// What bumps the counters. In SQLite's trigger syntax.
+pub const TRIGGERS: &str = "
 CREATE TRIGGER IF NOT EXISTS epochs_records_insert AFTER INSERT ON records WHEN new.published IS NOT NULL BEGIN
   INSERT INTO epochs VALUES ('c:' || new.collection, 1) ON CONFLICT(key) DO UPDATE SET n = n + 1;
   INSERT INTO epochs VALUES ('records', 1) ON CONFLICT(key) DO UPDATE SET n = n + 1;
