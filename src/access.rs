@@ -4,7 +4,7 @@
 use crate::changes;
 use crate::members::Member;
 use crate::schema::{fill_defaults, normalize, Access, CollectionDef, Create, FieldType, Read};
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,7 +82,7 @@ const PUBLIC_PER_HOUR: i64 = 20;
 const MEMBER_PER_HOUR: i64 = 60;
 pub const MAX_SUBMIT_BYTES: usize = 64 * 1024;
 
-fn db(e: rusqlite::Error) -> String {
+fn db(e: crate::db::Error) -> String {
     format!("读取数据库失败：{e}")
 }
 
@@ -122,12 +122,13 @@ pub fn submit(conn: &Connection, collection: &str, data: &Value, who: &Submitter
     check_live_relations(conn, &def, &doc)?;
     conn.execute("INSERT INTO member_attempts(key) VALUES (?1)", [&key]).map_err(db)?;
     let tx = conn.unchecked_transaction().map_err(db)?;
-    tx.execute(
-        "INSERT INTO records(collection, published, owner, submitted_at) VALUES (?1, ?2, ?3, datetime('now'))",
-        params![collection, doc.to_string(), owner],
-    )
-    .map_err(db)?;
-    let id = tx.last_insert_rowid();
+    let id: i64 = tx
+        .query_row(
+            "INSERT INTO records(collection, published, owner, submitted_at) VALUES (?1, ?2, ?3, datetime('now')) RETURNING id",
+            params![collection, doc.to_string(), owner],
+            |r| r.get(0),
+        )
+        .map_err(db)?;
     crate::routes::assign(&tx, &def, id, &doc)?;
     history(&tx, &actor, id, Some(&doc.to_string()), None, "访客提交")?;
     crate::hooks::fire(&tx, "submit", &crate::hooks::summary(&def, &doc), json!({ "collection": collection, "id": id, "record": doc }));
@@ -172,8 +173,7 @@ pub(crate) fn unique(conn: &Connection, def: &CollectionDef, id: Option<i64>, do
 
 /// One line of history for a record a visitor or member wrote: what it is now (none: removed) and what it was.
 pub(crate) fn history(conn: &Connection, actor: &str, id: i64, doc: Option<&str>, prev: Option<&str>, note: &str) -> Result<(), String> {
-    conn.execute("INSERT INTO releases(actor, note) VALUES (?1, ?2)", params![actor, note]).map_err(db)?;
-    let release = conn.last_insert_rowid();
+    let release: i64 = conn.query_row("INSERT INTO releases(actor, note) VALUES (?1, ?2) RETURNING id", params![actor, note], |r| r.get(0)).map_err(db)?;
     conn.execute(
         "INSERT INTO versions(release_id, target, doc, prev, actor, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![release, format!("record:{id}"), doc, prev, actor, note],

@@ -135,7 +135,7 @@ pub fn check(l: &Languages) -> Result<(), String> {
 }
 
 /// The site's languages as `draft` sees them; None for a single-language site that never set any.
-pub fn load(conn: &rusqlite::Connection, draft: bool) -> Option<Languages> {
+pub fn load(conn: &crate::db::Connection, draft: bool) -> Option<Languages> {
     let v = crate::changes::setting(conn, "languages", draft);
     serde_json::from_value::<Languages>(v).ok().filter(|l| !l.list.is_empty())
 }

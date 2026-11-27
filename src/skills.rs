@@ -2,7 +2,7 @@
 //! builder and stored in the database. The chat sees each enabled skill's name and description and reads the
 //! rest on demand. Nothing in a skill is ever executed: scripts are text the model may read.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::Read;

@@ -4,7 +4,7 @@
 
 use crate::auth::{Actor, Scope};
 use crate::changes::Target;
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 pub const SCHEMA: &str = "
@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS schedules(id INTEGER PRIMARY KEY AUTOINCREMENT, at TE
   result TEXT, release_id INTEGER, created_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE INDEX IF NOT EXISTS schedules_due ON schedules(status, at);";
 
-fn db(e: rusqlite::Error) -> String {
+fn db(e: crate::db::Error) -> String {
     format!("读写定时发布失败：{e}")
 }
 
@@ -52,8 +52,7 @@ pub fn create(conn: &Connection, actor: &Actor, at: &str, targets: Option<Vec<St
         }
     }
     let targets = targets.map(|t| json!(t).to_string());
-    conn.execute("INSERT INTO schedules(at, targets, note, actor) VALUES (?1, ?2, ?3, ?4)", params![at, targets, note, actor.name]).map_err(db)?;
-    Ok(conn.last_insert_rowid())
+    conn.query_row("INSERT INTO schedules(at, targets, note, actor) VALUES (?1, ?2, ?3, ?4) RETURNING id", params![at, targets, note, actor.name], |r| r.get(0)).map_err(db)
 }
 
 /// Waiting schedules, soonest first, then the 20 most recent that ran or were cancelled.

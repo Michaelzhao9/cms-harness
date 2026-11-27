@@ -218,7 +218,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn serve(conn: rusqlite::Connection, data: PathBuf, port: String) -> ExitCode {
+fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> ExitCode {
     if let Err(e) = changes::sync_all_indexes(&conn) {
         eprintln!("重建字段索引失败：{e}");
         return ExitCode::FAILURE;

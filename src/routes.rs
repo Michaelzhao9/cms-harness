@@ -10,7 +10,7 @@
 
 use crate::schema::{CollectionDef, FieldType};
 use crate::site::Mode;
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
 /// Tables and triggers; the slug columns are added to `records` by `store::open`.
@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS url_history(collection TEXT NOT NULL, slug TEXT NOT N
 CREATE INDEX IF NOT EXISTS records_slug ON records(collection, slug);
 CREATE TRIGGER IF NOT EXISTS records_slug_history AFTER UPDATE OF slug ON records
   WHEN old.slug IS NOT NULL AND new.slug IS NOT old.slug AND old.published IS NOT NULL BEGIN
-  INSERT OR REPLACE INTO url_history(collection, slug, record_id) VALUES (old.collection, old.slug, old.id);
+  INSERT INTO url_history(collection, slug, record_id) VALUES (old.collection, old.slug, old.id)
+    ON CONFLICT (collection, slug) DO UPDATE SET record_id = excluded.record_id;
 END;";
 
 /// A path segment from text: lowercase, letters and digits of any script kept, everything else a single `-`.

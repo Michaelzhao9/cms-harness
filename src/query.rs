@@ -3,7 +3,7 @@
 
 use crate::changes;
 use crate::schema::{normalize, project, valid_name, CollectionDef, FieldDef, FieldType};
-use rusqlite::{params_from_iter, types::Value as Sql, Connection};
+use crate::db::{params_from_iter, Value as Sql, Connection};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,7 +239,7 @@ pub fn run(conn: &Connection, def: &CollectionDef, q: &Query, live: bool) -> Res
     check_page(q)?;
     let (_, wh, params) = build(def, q, live)?;
     let (sql, page_params) = page_sql(def, q, live)?;
-    let err = |e: rusqlite::Error| format!("查询集合“{}”失败：{e}", def.name);
+    let err = |e: crate::db::Error| format!("查询集合“{}”失败：{e}", def.name);
     let total: i64 = conn
         .query_row(&format!("SELECT count(*) FROM {} WHERE {wh}", from(def, q, live)), params_from_iter(&params), |r| r.get(0))
         .map_err(err)?;
@@ -295,9 +295,9 @@ pub fn totals(conn: &Connection, def: &CollectionDef, q: &Query, live: bool, t: 
         Some(name) => return Err(format!("集合“{}”没有字段“{name}”：请检查字段名。", def.name)),
         None => None,
     };
-    let err = |e: rusqlite::Error| format!("汇总集合“{}”失败：{e}", def.name);
+    let err = |e: crate::db::Error| format!("汇总集合“{}”失败：{e}", def.name);
     let picks: String = wanted.iter().map(|(_, _, sql)| format!(", {sql}")).collect();
-    let line = |r: &rusqlite::Row<'_>, at: usize| -> rusqlite::Result<Value> {
+    let line = |r: &crate::db::Row, at: usize| -> crate::db::Result<Value> {
         let mut out = serde_json::Map::new();
         for (i, (key, name, _)) in wanted.iter().enumerate() {
             let v: Option<f64> = r.get(at + i)?;
@@ -322,11 +322,11 @@ pub fn totals(conn: &Connection, def: &CollectionDef, q: &Query, live: bool, t: 
         .query_map(params_from_iter(&params), |r| {
             let mut out = line(r, 2)?;
             out["value"] = match r.get_ref(0)? {
-                rusqlite::types::ValueRef::Null => Value::Null,
-                rusqlite::types::ValueRef::Integer(n) => serde_json::json!(n),
-                rusqlite::types::ValueRef::Real(n) => serde_json::json!(n),
-                rusqlite::types::ValueRef::Text(t) => serde_json::json!(String::from_utf8_lossy(t)),
-                rusqlite::types::ValueRef::Blob(_) => Value::Null,
+                Sql::Null => Value::Null,
+                Sql::Integer(n) => serde_json::json!(n),
+                Sql::Real(n) => serde_json::json!(n),
+                Sql::Text(t) => serde_json::json!(t),
+                Sql::Blob(_) => Value::Null,
             };
             out["count"] = serde_json::json!(r.get::<_, i64>(1)?);
             Ok(out)

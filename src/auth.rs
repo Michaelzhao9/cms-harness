@@ -1,7 +1,7 @@
 use argon2::password_hash::{rand_core::OsRng as SaltRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use rand::{rngs::OsRng, Rng, RngCore};
-use rusqlite::{params, Connection};
+use crate::db::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

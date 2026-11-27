@@ -3,7 +3,7 @@
 //! What comes back is quoted as data for the model, never as instructions. Pages on private or internal
 //! addresses are refused, at every redirect, and the connection goes to the address that was checked.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;

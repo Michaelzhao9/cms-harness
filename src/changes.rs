@@ -2,7 +2,7 @@
 
 use crate::auth::Actor;
 use crate::schema::CollectionDef;
-use rusqlite::{params, types::Value as Sql, Connection, OptionalExtension};
+use crate::db::{params, Value as Sql, Connection, OptionalExtension};
 use serde_json::Value;
 use std::fmt;
 
@@ -73,7 +73,7 @@ pub fn status(published: bool, draft: bool, draft_deleted: bool) -> &'static str
     }
 }
 
-fn db(target: &Target, e: rusqlite::Error) -> String {
+fn db(target: &Target, e: crate::db::Error) -> String {
     format!("读写“{target}”失败：{e}")
 }
 
@@ -119,7 +119,7 @@ fn liveness(conn: &Connection, target: &Target) -> Result<(bool, bool), String> 
     let live: bool = conn
         .query_row(&format!("SELECT published IS NOT NULL FROM {table} WHERE {key} = ?1"), [val], |r| r.get(0))
         .map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => missing(target),
+            crate::db::Error::QueryReturnedNoRows => missing(target),
             e => db(target, e),
         })?;
     let history: bool = conn
@@ -308,12 +308,12 @@ pub fn collection_view(conn: &Connection, name: &str) -> Result<Option<(Collecti
 
 /// Inserts a new record whose draft is `doc` (already normalized) and returns its id.
 pub fn insert_record(conn: &Connection, actor: &Actor, collection: &str, doc: &Value, note: &str) -> Result<i64, String> {
-    conn.execute(
-        "INSERT INTO records(collection, draft, draft_actor, draft_note) VALUES(?1, ?2, ?3, ?4)",
+    conn.query_row(
+        "INSERT INTO records(collection, draft, draft_actor, draft_note) VALUES(?1, ?2, ?3, ?4) RETURNING id",
         params![collection, doc.to_string(), actor.name, note],
+        |r| r.get(0),
     )
-    .map_err(|e| format!("新建集合“{collection}”的记录失败：{e}"))?;
-    Ok(conn.last_insert_rowid())
+    .map_err(|e| format!("新建集合“{collection}”的记录失败：{e}"))
 }
 
 /// Every `unique` field of `doc` must differ from the same field of all other records of the collection
@@ -378,7 +378,7 @@ fn current_def(conn: &Connection, name: &str) -> Result<Option<CollectionDef>, S
 /// Rewrites every record draft of a collection from one definition to another. Returns the ids that cannot
 /// follow; drafts of records that are being deleted are left alone.
 fn rewrite_drafts(conn: &Connection, name: &str, from: &CollectionDef, to: &CollectionDef) -> Result<Vec<i64>, String> {
-    let fail = |e: rusqlite::Error| format!("改写集合“{name}”的记录草稿失败：{e}");
+    let fail = |e: crate::db::Error| format!("改写集合“{name}”的记录草稿失败：{e}");
     let mut stmt = conn.prepare("SELECT id, draft, draft_deleted FROM records WHERE collection = ?1 AND draft IS NOT NULL ORDER BY id").map_err(fail)?;
     let rows: Vec<(i64, String, bool)> =
         stmt.query_map([name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
@@ -422,7 +422,7 @@ pub fn check_structure(conn: &Connection, name: &str, new: &CollectionDef) -> Re
         Some(j) => Some(parse_def(name, j)?),
         None => live.clone(),
     };
-    let fail = |e: rusqlite::Error| format!("检查集合“{name}”的记录失败：{e}");
+    let fail = |e: crate::db::Error| format!("检查集合“{name}”的记录失败：{e}");
     let mut stmt = conn
         .prepare("SELECT id, published, CASE WHEN draft_deleted THEN NULL ELSE draft END FROM records WHERE collection = ?1 AND (published IS NOT NULL OR draft IS NOT NULL) ORDER BY id")
         .map_err(fail)?;
@@ -676,7 +676,7 @@ fn rank(target: &Target, deleting: bool) -> u8 {
 /// Rewrites every record of a collection (both copies) from the old definition to the new one.
 /// Returns the records whose live copy changed, with the copy they had before.
 fn migrate_records(conn: &Connection, name: &str, old: &CollectionDef, new: &CollectionDef, doomed: &[i64], problems: &mut Vec<String>) -> Result<Vec<(i64, String)>, String> {
-    let fail = |e: rusqlite::Error| format!("改写集合“{name}”的记录失败：{e}");
+    let fail = |e: crate::db::Error| format!("改写集合“{name}”的记录失败：{e}");
     let mut stmt = conn
         .prepare("SELECT id, published, draft, draft_deleted FROM records WHERE collection = ?1 AND (published IS NOT NULL OR draft IS NOT NULL)")
         .map_err(fail)?;
@@ -726,7 +726,7 @@ fn verify(conn: &Connection, touched: &[String], released: &[(i64, String)], pro
     }
     for name in touched {
         let Some(def) = live_def_opt(conn, name)? else { continue };
-        let fail = |e: rusqlite::Error| format!("检查集合“{name}”的记录失败：{e}");
+        let fail = |e: crate::db::Error| format!("检查集合“{name}”的记录失败：{e}");
         let mut stmt = conn.prepare("SELECT id, published FROM records WHERE collection = ?1 AND published IS NOT NULL").map_err(fail)?;
         let rows: Vec<(i64, String)> =
             stmt.query_map([name], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
@@ -759,7 +759,7 @@ pub fn sync_all_indexes(conn: &Connection) -> Result<(), String> {
 
 /// (name, definition) of every collection that is live: published and not deleted.
 pub fn live_defs(conn: &Connection) -> Result<Vec<(String, CollectionDef)>, String> {
-    let fail = |e: rusqlite::Error| format!("读取线上的集合失败：{e}");
+    let fail = |e: crate::db::Error| format!("读取线上的集合失败：{e}");
     let mut stmt = conn.prepare("SELECT name, published FROM collections WHERE deleted = 0 AND published IS NOT NULL ORDER BY name").map_err(fail)?;
     let rows: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
     rows.into_iter().map(|(name, json)| Ok((name.clone(), parse_def(&name, &json)?))).collect()
@@ -785,7 +785,7 @@ pub fn check_relations(conn: &Connection, touched: &[String], problems: &mut Vec
         if relations.is_empty() || !in_scope {
             continue;
         }
-        let fail = |e: rusqlite::Error| format!("检查集合“{name}”的关联失败：{e}");
+        let fail = |e: crate::db::Error| format!("检查集合“{name}”的关联失败：{e}");
         let mut stmt = conn.prepare("SELECT id, published FROM records WHERE collection = ?1 AND published IS NOT NULL").map_err(fail)?;
         let rows: Vec<(i64, String)> = stmt.query_map([name], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
         for (id, json) in rows {
@@ -818,7 +818,7 @@ pub fn check_relations(conn: &Connection, touched: &[String], problems: &mut Vec
 /// After a release, every live view in scope must point at a live collection and fit its live definition.
 /// In scope: views released here, and views over a collection touched, published or deleted here.
 pub fn check_views(conn: &Connection, released: &[String], collections: &[String], problems: &mut Vec<String>) -> Result<(), String> {
-    let fail = |e: rusqlite::Error| format!("检查界面失败：{e}");
+    let fail = |e: crate::db::Error| format!("检查界面失败：{e}");
     let mut stmt = conn.prepare("SELECT name, published FROM views WHERE published IS NOT NULL ORDER BY name").map_err(fail)?;
     let rows: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
     for (name, json) in rows {
@@ -962,7 +962,7 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
     }
     let skipped: Vec<String> = no_right.into_iter().chain(held).collect();
 
-    let fail = |e: rusqlite::Error| format!("发布失败：{e}");
+    let fail = |e: crate::db::Error| format!("发布失败：{e}");
     let tx = conn.unchecked_transaction().map_err(fail)?;
     let mut items = vec![];
     for target in chosen {
@@ -1058,8 +1058,7 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
         return Err(format!("发布被拦下，什么都没有上线。{}{more}", problems.join("；")));
     }
 
-    tx.execute("INSERT INTO releases(actor, note) VALUES(?1, ?2)", params![actor.name, note]).map_err(fail)?;
-    let release = tx.last_insert_rowid();
+    let release: i64 = tx.query_row("INSERT INTO releases(actor, note) VALUES(?1, ?2) RETURNING id", params![actor.name, note], |r| r.get(0)).map_err(fail)?;
     let version = "INSERT INTO versions(release_id, target, doc, prev, actor, note) VALUES(?1, ?2, ?3, ?4, ?5, ?6)";
     // History stores what actually went live: read it back, since a definition change in the same release
     // may have rewritten a document after its draft was read.
@@ -1105,7 +1104,7 @@ pub struct Version {
 
 /// An object's publish history, newest first, at most 30.
 pub fn versions(conn: &Connection, target: &Target) -> Result<Vec<Version>, String> {
-    let fail = |e: rusqlite::Error| db(target, e);
+    let fail = |e: crate::db::Error| db(target, e);
     let mut stmt = conn
         .prepare(
             "SELECT v.id, v.release_id, v.actor, v.note, r.created_at, v.doc IS NULL FROM versions v \
@@ -1216,7 +1215,7 @@ fn refs_in(text: &str) -> Vec<i64> {
 /// No dead links: what this release puts live may only link (`/_r/<id>`) to records that are live after it, and
 /// a record it takes offline may not be linked from anything that stays live.
 fn check_links(conn: &Connection, released: &[(i64, String)], files: &[String], gone: &[i64], problems: &mut Vec<String>) -> Result<(), String> {
-    let fail = |e: rusqlite::Error| format!("检查链接失败：{e}");
+    let fail = |e: crate::db::Error| format!("检查链接失败：{e}");
     let live = |id: i64| -> Result<bool, String> {
         conn.query_row("SELECT published IS NOT NULL FROM records WHERE id = ?1", [id], |r| r.get::<_, bool>(0)).optional().map_err(fail).map(|v| v.unwrap_or(false))
     };

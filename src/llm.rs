@@ -701,7 +701,7 @@ pub fn default_model(provider: Provider, models: &[ModelInfo]) -> Option<String>
 
 // ---------- Settings saved from the admin ----------
 
-fn ensure_table(conn: &rusqlite::Connection) -> Result<(), String> {
+fn ensure_table(conn: &crate::db::Connection) -> Result<(), String> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS llm_settings (id INTEGER PRIMARY KEY CHECK (id = 1), preset TEXT NOT NULL, base_url TEXT NOT NULL,
          model TEXT NOT NULL, api_key TEXT, updated_at TEXT NOT NULL DEFAULT (datetime('now')))",
@@ -712,9 +712,9 @@ fn ensure_table(conn: &rusqlite::Connection) -> Result<(), String> {
 }
 
 /// What the admin saved, if anything: (preset id, settings).
-pub fn load_saved(conn: &rusqlite::Connection) -> Result<Option<(String, Settings)>, String> {
+pub fn load_saved(conn: &crate::db::Connection) -> Result<Option<(String, Settings)>, String> {
     ensure_table(conn)?;
-    use rusqlite::OptionalExtension;
+    use crate::db::OptionalExtension;
     conn.query_row("SELECT preset, base_url, model, api_key FROM llm_settings WHERE id = 1", [], |r| {
         let preset_id: String = r.get(0)?;
         let provider = preset(&preset_id).map(|p| p.provider).unwrap_or(Provider::OpenAi);
@@ -725,7 +725,7 @@ pub fn load_saved(conn: &rusqlite::Connection) -> Result<Option<(String, Setting
 }
 
 /// Saves the admin's choice. `api_key: None` keeps the key already saved (the form never shows it back).
-pub fn save(conn: &rusqlite::Connection, preset_id: &str, base_url: &str, model: &str, api_key: Option<&str>) -> Result<Settings, String> {
+pub fn save(conn: &crate::db::Connection, preset_id: &str, base_url: &str, model: &str, api_key: Option<&str>) -> Result<Settings, String> {
     let p = preset(preset_id).ok_or("不认识这个模型服务。")?;
     let base_url = if base_url.trim().is_empty() { p.base_url } else { base_url.trim() };
     if !(base_url.starts_with("https://") || base_url.starts_with("http://")) {
@@ -745,13 +745,13 @@ pub fn save(conn: &rusqlite::Connection, preset_id: &str, base_url: &str, model:
     conn.execute(
         "INSERT INTO llm_settings (id, preset, base_url, model, api_key) VALUES (1, ?1, ?2, ?3, ?4)
          ON CONFLICT(id) DO UPDATE SET preset = ?1, base_url = ?2, model = ?3, api_key = ?4, updated_at = datetime('now')",
-        rusqlite::params![preset_id, base_url.trim_end_matches('/'), model.trim(), key],
+        crate::db::params![preset_id, base_url.trim_end_matches('/'), model.trim(), key],
     )
     .map_err(|e| format!("保存模型设置失败：{e}"))?;
     Ok(Settings { provider: p.provider, base_url: base_url.trim_end_matches('/').to_string(), model: model.trim().to_string(), api_key: key })
 }
 
 /// Environment settings win (the server operator's choice); otherwise what the admin saved.
-pub fn effective(conn: &rusqlite::Connection) -> Option<Settings> {
+pub fn effective(conn: &crate::db::Connection) -> Option<Settings> {
     Settings::from_env().or_else(|| load_saved(conn).ok().flatten().map(|(_, s)| s))
 }

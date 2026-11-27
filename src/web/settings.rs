@@ -11,7 +11,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Extension;
-use rusqlite::OptionalExtension;
+use crate::db::OptionalExtension;
 use serde_json::{json, Value};
 
 const NOTES_NOTE: &str = "后台修改站点说明";
@@ -88,7 +88,7 @@ fn role_label(role: &str) -> &'static str {
     }
 }
 
-fn db(e: rusqlite::Error) -> Out {
+fn db(e: crate::db::Error) -> Out {
     content::internal(format!("读取数据库失败：{e}"))
 }
 
@@ -162,7 +162,7 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
                     "created": r.get::<_, String>(3)?.chars().take(10).collect::<String>(), "revoked": r.get::<_, bool>(4)? }))
             })
             .map_err(db)?
-            .collect::<rusqlite::Result<_>>()
+            .collect::<crate::db::Result<_>>()
             .map_err(db)?;
         let mut stmt = conn.prepare("SELECT id, email, role FROM admins ORDER BY id").map_err(db)?;
         let admins: Vec<Value> = stmt
@@ -172,7 +172,7 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
                 Ok(json!({ "id": id, "email": r.get::<_, String>(1)?, "role": if role == "builder" { "搭建者" } else { "编辑" }, "me": id == user.id }))
             })
             .map_err(db)?
-            .collect::<rusqlite::Result<_>>()
+            .collect::<crate::db::Result<_>>()
             .map_err(db)?;
         (keys, admins)
     };

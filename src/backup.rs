@@ -2,7 +2,7 @@
 //! `uploads/`, and `backup.json` saying when and from what. Restoring checks the archive first, keeps a backup
 //! of what it replaces under `<data>/backups/`, then swaps the database in.
 
-use rusqlite::Connection;
+use crate::db::Connection;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
@@ -14,7 +14,7 @@ const MAX_UNPACKED: u64 = 8 << 30;
 pub fn export(conn: &Connection, data_dir: &Path, out: impl Write + Seek) -> Result<(), String> {
     let tmp = data_dir.join(format!(".backup-{}.db", rand_suffix()));
     let _ = std::fs::remove_file(&tmp);
-    conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy()]).map_err(|e| format!("复制数据库失败：{e}"))?;
+    conn.copy_to(&tmp).map_err(|e| format!("复制数据库失败：{e}"))?;
     let result = write_zip(&tmp, &data_dir.join("uploads"), out);
     let _ = std::fs::remove_file(&tmp);
     result
@@ -112,7 +112,7 @@ pub fn unpack(bytes: &[u8], db_path: &Path, data_dir: &Path) -> Result<Unpacked,
         if builders == 0 {
             return Err("备份里没有搭建者账号，恢复后就没人能管理后台了：没有恢复。".into());
         }
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").map_err(|e| e.to_string())?;
+        conn.checkpoint().map_err(|e| e.to_string())?;
         Ok(())
     })();
     if let Err(e) = checked {

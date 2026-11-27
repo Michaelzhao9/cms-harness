@@ -9,12 +9,12 @@ use axum::extract::{Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Extension, Form};
-use rusqlite::Connection;
+use crate::db::Connection;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 /// Collections (with live record count and pending flag) and their views, newest data, one query each.
-fn nav_collections(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
+fn nav_collections(conn: &Connection) -> crate::db::Result<Vec<Value>> {
     // Pending: the definition has a draft or a pending deletion, or any of its records does.
     // Counted like `changes::record_count`: drafts count, tombstones do not.
     let mut stmt = conn.prepare(
@@ -39,7 +39,7 @@ fn nav_collections(conn: &Connection) -> rusqlite::Result<Vec<Value>> {
                 "pending": r.get::<_, bool>(3)?, "views": [], "group": r.get::<_, Option<String>>(4)?,
                 "position": r.get::<_, Option<i64>>(5)?, "single": r.get::<_, bool>(6)?, "href": href }))
         })?
-        .collect::<rusqlite::Result<_>>()?;
+        .collect::<crate::db::Result<_>>()?;
     let mut stmt = conn.prepare(
         "SELECT name, json_extract(coalesce(draft, published), '$.title'), json_extract(coalesce(draft, published), '$.collection')
          FROM views WHERE published IS NOT NULL OR draft IS NOT NULL ORDER BY name",
@@ -440,19 +440,19 @@ const VERSIONS_SHOWN: i64 = 20;
 
 /// Releases newest first (the latest 50, or just `only`), each with its versions.
 // ponytail: the latest 50 releases, no paging; add `?before=<id>` when history grows long.
-fn releases(conn: &Connection, actor: &crate::auth::Actor, only: Option<i64>) -> rusqlite::Result<Vec<Value>> {
+fn releases(conn: &Connection, actor: &crate::auth::Actor, only: Option<i64>) -> crate::db::Result<Vec<Value>> {
     // Visitor and member submissions are history too (versions keep them) but not releases a person made.
     let mut stmt = conn.prepare(
         "SELECT id, actor, note, created_at FROM releases WHERE (?1 IS NULL OR id = ?1) AND actor != '访客' AND actor NOT LIKE 'member:%' AND actor NOT LIKE 'public:%' AND actor NOT LIKE 'fn:%' ORDER BY id DESC LIMIT 50",
     )?;
-    let heads: Vec<(i64, String, String, String)> = stmt.query_map([only], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+    let heads: Vec<(i64, String, String, String)> = stmt.query_map([only], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<crate::db::Result<_>>()?;
     let mut versions = conn.prepare("SELECT id, target, doc, prev, actor, note FROM versions WHERE release_id = ?1 ORDER BY id LIMIT ?2")?;
     let mut out = vec![];
     for (id, who, note, at) in heads {
         let total: i64 = conn.query_row("SELECT count(*) FROM versions WHERE release_id = ?1", [id], |r| r.get(0))?;
         let parse = |j: &Option<String>| j.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok());
         let items: Vec<Value> = versions
-            .query_map(rusqlite::params![id, VERSIONS_SHOWN], |r| {
+            .query_map(crate::db::params![id, VERSIONS_SHOWN], |r| {
                 let (target, doc, prev): (String, Option<String>, Option<String>) = (r.get(1)?, r.get(2)?, r.get(3)?);
                 let Ok(t) = Target::parse(&target) else { return Ok(None) };
                 let shown = parse(&doc).or_else(|| parse(&prev)).unwrap_or(Value::Null);
@@ -462,7 +462,7 @@ fn releases(conn: &Connection, actor: &crate::auth::Actor, only: Option<i64>) ->
                     "actor": r.get::<_, String>(4)?, "note": r.get::<_, String>(5)?, "can_restore": can_restore })))
             })?
             .filter_map(Result::transpose)
-            .collect::<rusqlite::Result<_>>()?;
+            .collect::<crate::db::Result<_>>()?;
         out.push(json!({ "id": id, "actor": who, "note": note, "at": at, "versions": items, "more": (total - VERSIONS_SHOWN).max(0) }));
     }
     Ok(out)

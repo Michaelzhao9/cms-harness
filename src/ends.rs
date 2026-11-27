@@ -7,7 +7,7 @@
 
 use crate::auth::Actor;
 use crate::changes::{self, Target};
-use rusqlite::Connection;
+use crate::db::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -99,7 +99,7 @@ fn save(conn: &Connection, actor: &Actor, ends: &[End], note: &str) -> Result<()
 /// The site files of an 端 (`name` empty: the site itself, everything outside the others' folders), drafts
 /// included: (how many there are, whether any has a change waiting to be published).
 fn files(conn: &Connection, name: &str, others: &[End]) -> Result<(i64, bool), String> {
-    let fail = |e: rusqlite::Error| format!("读取站点文件失败：{e}");
+    let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
     let mut stmt = conn.prepare("SELECT path, draft IS NOT NULL OR draft_deleted, draft_deleted FROM site_files WHERE draft IS NOT NULL OR published IS NOT NULL").map_err(fail)?;
     let rows: Vec<(String, bool, bool)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
     let mine = |path: &str| match name {
@@ -173,7 +173,7 @@ pub fn delete(conn: &Connection, actor: &Actor, name: &str, note: &str) -> Resul
         return Err(format!("没有叫“{name}”的端。现有的端：{}。", if known.is_empty() { "只有网站本身".to_string() } else { known.join("、") }));
     };
     ends.remove(at);
-    let fail = |e: rusqlite::Error| format!("读取站点文件失败：{e}");
+    let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
     let mut stmt = conn
         .prepare("SELECT path FROM site_files WHERE path LIKE ?1 ESCAPE '\\' AND draft_deleted = 0 AND (draft IS NOT NULL OR published IS NOT NULL) ORDER BY path")
         .map_err(fail)?;

@@ -25,7 +25,7 @@ use crate::schema::{fill_defaults, normalize, project, CollectionDef};
 use crate::site::Mode;
 use crate::{access, changes, query, App};
 use rquickjs::{Context, Ctx, Function, Module, Promise, Runtime};
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -203,7 +203,7 @@ fn def_of(conn: &Connection, name: &str, dry: bool) -> Result<CollectionDef, Str
     if dry { changes::effective_def(conn, name) } else { changes::live_def(conn, name) }
 }
 
-fn db(e: rusqlite::Error) -> String {
+fn db(e: crate::db::Error) -> String {
     format!("读取数据库失败：{e}")
 }
 
@@ -277,8 +277,9 @@ fn data_call(conn: &Connection, op: &str, args: &Value, dry: bool, actor: &str, 
             let doc = access::clean(&def, fill_defaults(&def, normalize(&def, &json!({}), &args[1])?)?);
             access::unique(conn, &def, None, &doc)?;
             access::check_live_relations(conn, &def, &doc)?;
-            conn.execute("INSERT INTO records(collection, published, owner, submitted_at) VALUES (?1, ?2, ?3, datetime('now'))", params![def.name, doc.to_string(), owner]).map_err(db)?;
-            let id = conn.last_insert_rowid();
+            let id: i64 = conn
+                .query_row("INSERT INTO records(collection, published, owner, submitted_at) VALUES (?1, ?2, ?3, datetime('now')) RETURNING id", params![def.name, doc.to_string(), owner], |r| r.get(0))
+                .map_err(db)?;
             crate::routes::assign(conn, &def, id, &doc)?;
             access::history(conn, actor, id, Some(&doc.to_string()), None, "函数写入")?;
             Ok(json!(id))

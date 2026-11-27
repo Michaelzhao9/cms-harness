@@ -14,7 +14,7 @@
 
 use crate::members::Member;
 use crate::schema::CollectionDef;
-use rusqlite::{params_from_iter, types::Value as Sql, Connection, OptionalExtension};
+use crate::db::{params_from_iter, Value as Sql, Connection, OptionalExtension};
 use serde_json::Value;
 
 pub const MAX_LEN: usize = 500;

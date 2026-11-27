@@ -6,7 +6,7 @@
 
 use crate::canvas::{attrs, tags, Tag};
 use crate::App;
-use rusqlite::Connection;
+use crate::db::Connection;
 use serde_json::{json, Value};
 
 /// Addresses looked up for one page; a page with more is checked up to here and says so.

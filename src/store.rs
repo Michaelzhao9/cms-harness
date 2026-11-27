@@ -1,4 +1,4 @@
-use rusqlite::Connection;
+use crate::db::Connection;
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
@@ -40,32 +40,32 @@ CREATE INDEX IF NOT EXISTS login_attempts_key ON login_attempts(key, at);
 
 pub fn open(path: &str) -> anyhow::Result<Connection> {
     let conn = Connection::open(path)?;
-    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-    // In-memory databases cannot use WAL; ignore that failure.
-    let _ = conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()));
+    conn.enforce_foreign_keys()?;
+    conn.use_wal();
     conn.execute_batch(SCHEMA)?;
-    if !conn.prepare("SELECT 1 FROM pragma_table_info('preview_tokens') WHERE name = 'created_at'")?.exists([])? {
+    if !conn.has_column("preview_tokens", "created_at")? {
         conn.execute_batch("ALTER TABLE preview_tokens ADD COLUMN created_at TEXT")?;
     }
     // Records added by visitors or members carry their owner and when they came in.
-    if !conn.prepare("SELECT 1 FROM pragma_table_info('records') WHERE name = 'owner'")?.exists([])? {
+    if !conn.has_column("records", "owner")? {
         conn.execute_batch("ALTER TABLE records ADD COLUMN owner INTEGER; ALTER TABLE records ADD COLUMN submitted_at TEXT;")?;
     }
     // Site options used to change the live site at once; they are drafted options now. Keep what was live.
     conn.execute_batch(
-        "INSERT OR IGNORE INTO options(key, published) SELECT key, value FROM site_settings WHERE key IN ('import_map', 'script_origins');
+        "INSERT INTO options(key, published) SELECT key, value FROM site_settings WHERE key IN ('import_map', 'script_origins')
+           ON CONFLICT (key) DO NOTHING;
          DELETE FROM site_settings WHERE key IN ('import_map', 'script_origins');",
     )?;
     // Databases from before per-admin preferences lack the column.
-    if !conn.prepare("SELECT 1 FROM pragma_table_info('admins') WHERE name = 'prefs'")?.exists([])? {
+    if !conn.has_column("admins", "prefs")? {
         conn.execute_batch("ALTER TABLE admins ADD COLUMN prefs TEXT NOT NULL DEFAULT '{}'")?;
     }
     // Record pages: each record's slug (live, and a pending change), and the slugs records used to have.
-    if !conn.prepare("SELECT 1 FROM pragma_table_info('records') WHERE name = 'slug'")?.exists([])? {
+    if !conn.has_column("records", "slug")? {
         conn.execute_batch("ALTER TABLE records ADD COLUMN slug TEXT; ALTER TABLE records ADD COLUMN draft_slug TEXT;")?;
     }
     // Members carry attributes a builder defines.
-    if !conn.prepare("SELECT 1 FROM pragma_table_info('members') WHERE name = 'data'")?.exists([])? {
+    if !conn.has_column("members", "data")? {
         conn.execute_batch("ALTER TABLE members ADD COLUMN data TEXT NOT NULL DEFAULT '{}'")?;
     }
     conn.execute_batch(crate::routes::SCHEMA)?;

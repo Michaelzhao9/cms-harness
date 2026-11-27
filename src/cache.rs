@@ -4,7 +4,7 @@
 //! counter it depends on is unchanged. So a dynamic site answers at the speed of a static one, and a publish
 //! recomputes exactly the pages it touched, nothing more.
 
-use rusqlite::{params_from_iter, Connection};
+use crate::db::{params_from_iter, Connection};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 

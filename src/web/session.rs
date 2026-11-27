@@ -3,7 +3,7 @@
 use crate::auth::{self, Actor};
 use axum::http::{header, HeaderMap, StatusCode};
 use rand::{rngs::OsRng, RngCore};
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
@@ -47,7 +47,7 @@ fn constant_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn failures(conn: &Connection, key: &str) -> rusqlite::Result<i64> {
+fn failures(conn: &Connection, key: &str) -> crate::db::Result<i64> {
     conn.query_row("SELECT count(*) FROM login_attempts WHERE key = ?1 AND at > datetime('now', '-15 minutes')", [key], |r| r.get(0))
 }
 
@@ -62,7 +62,7 @@ pub struct Attempt {
 /// (`login_finish` removes the count when the password matches). Fails with `LOCKED` when the email or the client
 /// is rate limited. The caller verifies outside the database lock, then calls `login_finish`.
 pub fn login_begin(conn: &Connection, email: &str, client_key: &str) -> Result<Attempt, String> {
-    let db = |e: rusqlite::Error| format!("读取数据库失败：{e}");
+    let db = |e: crate::db::Error| format!("读取数据库失败：{e}");
     let email = auth::normalize_email(email);
     let (email_key, client_key) = (format!("email:{email}"), format!("ip:{client_key}"));
     conn.execute("DELETE FROM login_attempts WHERE at <= datetime('now', '-15 minutes')", []).map_err(db)?;
@@ -71,8 +71,7 @@ pub fn login_begin(conn: &Connection, email: &str, client_key: &str) -> Result<A
     }
     let mut rows = [0; 2];
     for (i, k) in [&email_key, &client_key].into_iter().enumerate() {
-        conn.execute("INSERT INTO login_attempts(key) VALUES(?1)", [k]).map_err(db)?;
-        rows[i] = conn.last_insert_rowid();
+        rows[i] = conn.query_row("INSERT INTO login_attempts(key) VALUES(?1) RETURNING rowid", [k], |r| r.get(0)).map_err(db)?;
     }
     let found = conn
         .query_row("SELECT id, password_hash FROM admins WHERE lower(email) = ?1 ORDER BY id LIMIT 1", [&email], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -91,7 +90,7 @@ pub fn dummy_hash() -> &'static str {
 /// stored. The error is `BAD_LOGIN` for both unknown emails and wrong passwords.
 /// `lang` becomes the admin's language when they have not chosen one (the browser's language at first login).
 pub fn login_finish(conn: &Connection, email: &str, attempt: Attempt, ok: bool, lang: &str) -> Result<String, String> {
-    let db = |e: rusqlite::Error| format!("读取数据库失败：{e}");
+    let db = |e: crate::db::Error| format!("读取数据库失败：{e}");
     let email = auth::normalize_email(email);
     // A failure was already counted by `login_begin`.
     let Some((admin_id, _)) = attempt.found.filter(|_| ok) else { return Err(BAD_LOGIN.into()) };
@@ -185,7 +184,7 @@ fn from_token(conn: &Connection, token: &str) -> Option<AdminUser> {
 
 /// A new preview token for the session with this token hash.
 pub fn issue_preview(conn: &Connection, token_hash: &str) -> Result<String, String> {
-    let db = |e: rusqlite::Error| format!("保存预览链接失败：{e}");
+    let db = |e: crate::db::Error| format!("保存预览链接失败：{e}");
     conn.execute("DELETE FROM preview_tokens WHERE expires_at <= datetime('now')", []).map_err(db)?;
     let mut bytes = [0u8; 16];
     OsRng.fill_bytes(&mut bytes);
@@ -249,7 +248,7 @@ pub fn check_csrf(user: &AdminUser, form_token: &str) -> Result<(), StatusCode> 
 
 /// Sets a new password and ends every other session of this admin.
 pub fn change_password(conn: &Connection, admin_id: i64, old: &str, new: &str, keep_token_hash: &str) -> Result<(), String> {
-    let db = |e: rusqlite::Error| format!("读取数据库失败：{e}");
+    let db = |e: crate::db::Error| format!("读取数据库失败：{e}");
     let hash: String = conn
         .query_row("SELECT password_hash FROM admins WHERE id = ?1", [admin_id], |r| r.get(0))
         .optional()

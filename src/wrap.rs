@@ -6,7 +6,7 @@ use crate::canvas::{attrs, tags, Tag};
 use crate::site::{self, Mode};
 use crate::web::site::{candidates, rebase_css, rebase_html, saved_map, script_origins, site_path};
 use crate::App;
-use rusqlite::Connection;
+use crate::db::Connection;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
@@ -475,7 +475,7 @@ pub fn check(app: &App, conn: &Connection, end: &str) -> Result<Value, String> {
         let known: Vec<&str> = ends.iter().map(|e| e.name.as_str()).collect();
         return Err(format!("没有叫“{end}”的端。现有的端：{}；网站本身用空的名字。", if known.is_empty() { "只有网站本身".to_string() } else { known.join("、") }));
     }
-    let fail = |e: rusqlite::Error| format!("读取站点文件失败：{e}");
+    let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
     let all: HashSet<String> = conn
         .prepare("SELECT path FROM site_files WHERE draft_deleted = 0 AND (draft IS NOT NULL OR published IS NOT NULL)")
         .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())

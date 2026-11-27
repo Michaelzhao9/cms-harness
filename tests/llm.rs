@@ -261,7 +261,7 @@ fn every_preset_is_usable_and_saved_settings_keep_the_key() {
     for p in PRESETS {
         assert!(p.id == "custom" || p.base_url.starts_with("https://") || p.base_url.starts_with("http://localhost"), "{}", p.id);
     }
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let conn = cms_harness::db::Connection::open_in_memory().unwrap();
     assert_eq!(load_saved(&conn).unwrap(), None);
     assert!(save(&conn, "deepseek", "", "deepseek-chat", None).unwrap_err().contains("密钥"));
     let s = save(&conn, "deepseek", "", "deepseek-chat", Some("sk-1")).unwrap();

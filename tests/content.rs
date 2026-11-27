@@ -90,7 +90,7 @@ fn filtered_reads_use_the_field_index() {
     let (q, _) = query::parse_params(&def, &[("date__gte".into(), "2026-11-10".into())]).unwrap();
     let (sql, params) = query::live_sql(&def, &q);
     let plan: Vec<String> = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap()
-        .query_map(rusqlite::params_from_iter(params), |r| r.get(3)).unwrap().map(Result::unwrap).collect();
+        .query_map(cms_harness::db::params_from_iter(params), |r| r.get(3)).unwrap().map(Result::unwrap).collect();
     assert!(plan.iter().any(|line| line.contains("hc:news:date")), "{plan:?}");
 }
 

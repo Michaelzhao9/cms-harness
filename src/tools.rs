@@ -6,7 +6,7 @@ use crate::changes::{self, Target};
 use crate::query::{self, Query};
 use crate::schema::{check_def, check_view, normalize, project, Action, CollectionDef, FieldDef, FieldType, ViewDef, MAX_NOTES};
 use crate::App;
-use rusqlite::{Connection, OptionalExtension};
+use crate::db::{Connection, OptionalExtension};
 use schemars::JsonSchema;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
@@ -678,7 +678,7 @@ fn own_links(conn: &Connection, origin: &str, def: &CollectionDef, mut doc: Valu
 fn lang_slug_taken(conn: &Connection, collection: &str, id: i64, lang: &str, slug: &str) -> Result<bool, String> {
     conn.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM records WHERE collection = ?1 AND id != ?2 AND json_extract(coalesce(draft, published), '$._i18n.\"{lang}\"._slug') = ?3)"),
-        rusqlite::params![collection, id, slug],
+        crate::db::params![collection, id, slug],
         |r| r.get(0),
     )
     .map_err(|e| format!("检查网址名失败：{e}"))
@@ -1238,7 +1238,7 @@ struct SetSiteNotes {
 }
 
 fn list_views(conn: &Connection) -> Result<Value, String> {
-    let fail = |e: rusqlite::Error| format!("读取界面失败：{e}");
+    let fail = |e: crate::db::Error| format!("读取界面失败：{e}");
     let mut stmt = conn
         .prepare("SELECT name, published, draft, draft_deleted FROM views WHERE published IS NOT NULL OR draft IS NOT NULL ORDER BY name")
         .map_err(fail)?;
@@ -1498,7 +1498,7 @@ fn no_file(path: &str) -> String {
 }
 
 fn list_site_files(conn: &Connection) -> Result<Value, String> {
-    let fail = |e: rusqlite::Error| format!("读取站点文件失败：{e}");
+    let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
     let mut stmt = conn.prepare("SELECT path FROM site_files WHERE published IS NOT NULL OR draft IS NOT NULL ORDER BY path").map_err(fail)?;
     let paths: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
     let mut out = vec![];
@@ -1616,7 +1616,7 @@ fn upload_site_bundle(conn: &Connection, actor: &Actor, a: UploadSiteBundle) -> 
     }
     let paths: Vec<String> = files.iter().map(|(p, _)| p.clone()).collect();
     let canvas = follow_hand_edits(conn, &files, a.replace_hand_edits)?;
-    let fail = |e: rusqlite::Error| format!("写入站点文件失败：{e}");
+    let fail = |e: crate::db::Error| format!("写入站点文件失败：{e}");
     let tx = conn.unchecked_transaction().map_err(fail)?;
     let mut deleted = 0;
     if a.replace {
@@ -1661,7 +1661,7 @@ fn wrap_project(app: &App, conn: &Connection, actor: &Actor, a: WrapProject) -> 
     }
     let paths: Vec<String> = wrapped.files.iter().map(|(p, _)| p.clone()).collect();
     let canvas = follow_hand_edits(conn, &wrapped.files, a.replace_hand_edits)?;
-    let fail = |e: rusqlite::Error| format!("写入站点文件失败：{e}");
+    let fail = |e: crate::db::Error| format!("写入站点文件失败：{e}");
     let tx = conn.unchecked_transaction().map_err(fail)?;
     let ends = crate::ends::load(&tx, true);
     if !end.is_empty() && (a.title.is_some() || !ends.iter().any(|e| e.name == end)) {

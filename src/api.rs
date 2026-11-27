@@ -8,7 +8,7 @@ use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{routing::{get, post}, Json, Router};
-use rusqlite::{Connection, OptionalExtension};
+use crate::db::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 type Params = Query<Vec<(String, String)>>;
@@ -257,7 +257,7 @@ fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(Stri
 
 /// Replaces relation values with the target's live record, one level deep.
 /// Targets in a private collection are only expanded for a request that carries a valid key.
-fn expand_item(conn: &Connection, def: &crate::schema::CollectionDef, item: &mut Value, expand: &[String], viewer: crate::access::Viewer) -> Result<(), rusqlite::Error> {
+fn expand_item(conn: &Connection, def: &crate::schema::CollectionDef, item: &mut Value, expand: &[String], viewer: crate::access::Viewer) -> Result<(), crate::db::Error> {
     for name in expand {
         let Some(target) = def.field(name).and_then(|f| f.target.as_deref()) else { continue };
         let Ok(tdef) = changes::live_def(conn, target) else { continue };
@@ -265,10 +265,10 @@ fn expand_item(conn: &Connection, def: &crate::schema::CollectionDef, item: &mut
         if crate::access::read_filter(&tdef.access, viewer) != Some(None) {
             continue;
         }
-        let mut fetch = |v: &Value| -> Result<Value, rusqlite::Error> {
+        let mut fetch = |v: &Value| -> Result<Value, crate::db::Error> {
             let Some(id) = v.as_i64() else { return Ok(v.clone()) };
             let doc: Option<String> = conn
-                .query_row("SELECT published FROM records WHERE id = ?1 AND collection = ?2 AND published IS NOT NULL", rusqlite::params![id, target], |r| r.get(0))
+                .query_row("SELECT published FROM records WHERE id = ?1 AND collection = ?2 AND published IS NOT NULL", crate::db::params![id, target], |r| r.get(0))
                 .optional()?;
             let Some(doc) = doc.and_then(|d| serde_json::from_str::<Value>(&d).ok()) else { return Ok(v.clone()) };
             let mut out = project(&tdef, &doc);

@@ -7,7 +7,7 @@
 
 use crate::{App, Shared};
 use base64::Engine;
-use rusqlite::{params, Connection};
+use crate::db::{params, Connection};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
@@ -32,7 +32,7 @@ const MAX_TEXT: usize = 2000;
 /// How often the server sends what waits. One message a round for each destination: 20 a minute, 企业微信's limit.
 pub const ROUND: Duration = Duration::from_secs(3);
 
-fn db(e: rusqlite::Error) -> String {
+fn db(e: crate::db::Error) -> String {
     format!("读写通知设置失败：{e}")
 }
 
@@ -111,12 +111,12 @@ pub fn add(conn: &Connection, url: &str, secret: &str, events: &[String]) -> Res
     if conn.query_row("SELECT COUNT(*) FROM hooks", [], |r| r.get::<_, i64>(0)).map_err(db)? >= MAX_HOOKS {
         return Err(format!("最多 {MAX_HOOKS} 个去处：先删掉不用的。"));
     }
-    conn.execute(
-        "INSERT INTO hooks(kind, url, secret, events) VALUES (?1, ?2, ?3, ?4)",
+    conn.query_row(
+        "INSERT INTO hooks(kind, url, secret, events) VALUES (?1, ?2, ?3, ?4) RETURNING id",
         params![kind_of(url), url, Some(secret).filter(|s| !s.is_empty()), json!(events).to_string()],
+        |r| r.get(0),
     )
-    .map_err(db)?;
-    Ok(conn.last_insert_rowid())
+    .map_err(db)
 }
 
 pub fn remove(conn: &Connection, id: i64) -> Result<(), String> {

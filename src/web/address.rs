@@ -12,7 +12,7 @@ use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Extension;
 use rand::{rngs::OsRng, RngCore};
-use rusqlite::{Connection, OptionalExtension};
+use crate::db::{Connection, OptionalExtension};
 use std::time::{Duration, Instant};
 
 /// How long the old address keeps answering for the admin after a switch.

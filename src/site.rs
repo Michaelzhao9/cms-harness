@@ -5,7 +5,7 @@ use crate::schema::{CollectionDef, FieldType};
 use base64::Engine;
 use minijinja::value::{Enumerator, Kwargs, Object, ObjectRepr};
 use minijinja::{Environment, ErrorKind, UndefinedBehavior};
-use rusqlite::{Connection, OptionalExtension};
+use crate::db::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
@@ -309,7 +309,7 @@ pub fn language_groups(conn: &Connection, langs: &crate::langs::Languages) -> Re
 /// Every public page of the live site, with the date it last changed: page files (not layouts or fragments) and
 /// record pages. The sitemap and the static export list these.
 pub fn public_paths(conn: &Connection) -> Result<Vec<(String, Option<String>)>, String> {
-    let fail = |e: rusqlite::Error| format!("读取站点文件失败：{e}");
+    let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
     let mut stmt = conn.prepare("SELECT path, published FROM site_files WHERE published IS NOT NULL AND path LIKE '%.html' ORDER BY path").map_err(fail)?;
     let files: Vec<(String, String)> = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -1054,7 +1054,7 @@ pub fn head_insert_at(html: &str) -> usize {
 // ponytail: renders and transpiles every live file on each publish and each review-page dry run; cache results by
 // content hash if sites grow to hundreds of large files.
 pub fn check_live(conn: &Connection, problems: &mut Vec<String>) -> Result<(), String> {
-    let fail = |e: rusqlite::Error| format!("读取站点文件失败：{e}");
+    let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
     let mut stmt = conn.prepare("SELECT path FROM site_files WHERE published IS NOT NULL ORDER BY path").map_err(fail)?;
     let paths: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
     for path in paths {

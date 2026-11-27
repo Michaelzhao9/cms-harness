@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod db;
 pub mod store;
 pub mod schema;
 pub mod changes;
@@ -32,7 +33,7 @@ pub mod shield;
 pub mod web;
 pub mod wrap;
 
-use rusqlite::Connection;
+use crate::db::Connection;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Instant;

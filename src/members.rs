@@ -4,7 +4,7 @@
 use crate::auth::{self, Actor};
 use crate::changes::{self, Target};
 use crate::schema::{CollectionDef, FieldDef, FieldType};
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::db::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
@@ -38,7 +38,7 @@ pub fn attribute_name(key: &str) -> bool {
     crate::schema::valid_name(key) && !NOT_ATTRIBUTES.contains(&key)
 }
 
-fn db(e: rusqlite::Error) -> String {
+fn db(e: crate::db::Error) -> String {
     format!("读取数据库失败：{e}")
 }
 
@@ -151,14 +151,13 @@ pub fn signup_begin(conn: &Connection, email: &str, password: &str, client: &str
 /// Stores the member with its hash (made outside the database lock) and opens a session.
 pub fn signup_finish(conn: &Connection, email: &str, password_hash: &str, name: &str) -> Result<String, String> {
     let name: String = name.trim().chars().take(80).collect();
-    match conn.execute("INSERT INTO members(email, password_hash, name) VALUES (?1, ?2, ?3)", params![email, password_hash, name]) {
-        Ok(_) => {
-            let id = conn.last_insert_rowid();
+    match conn.query_row("INSERT INTO members(email, password_hash, name) VALUES (?1, ?2, ?3) RETURNING id", params![email, password_hash, name], |r| r.get::<_, i64>(0)) {
+        Ok(id) => {
             crate::hooks::fire(conn, "member", &format!("新会员注册：{email}"), json!({ "id": id, "email": email, "name": name }));
             open_session(conn, id)
         }
         // Two sign-ups for one email raced past `signup_begin`.
-        Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => Err("这个邮箱已经注册过了，请直接登录。".into()),
+        Err(e) if e.is_constraint() => Err("这个邮箱已经注册过了，请直接登录。".into()),
         Err(e) => Err(db(e)),
     }
 }
@@ -181,8 +180,7 @@ pub fn login_begin(conn: &Connection, email: &str, client: &str) -> Result<Attem
     }
     let mut rows = [0; 2];
     for (i, k) in [&email_key, &client_key].into_iter().enumerate() {
-        conn.execute("INSERT INTO member_attempts(key) VALUES (?1)", [k]).map_err(db)?;
-        rows[i] = conn.last_insert_rowid();
+        rows[i] = conn.query_row("INSERT INTO member_attempts(key) VALUES (?1) RETURNING rowid", [k], |r| r.get(0)).map_err(db)?;
     }
     let found = conn
         .query_row("SELECT id, password_hash, status FROM members WHERE email = ?1", [&email], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -236,7 +234,7 @@ pub fn from_token(conn: &Connection, token: &str) -> Option<Member> {
     .flatten()
 }
 
-fn row_member(r: &rusqlite::Row<'_>) -> rusqlite::Result<Member> {
+fn row_member(r: &crate::db::Row) -> crate::db::Result<Member> {
     let data: String = r.get(3)?;
     Ok(Member { id: r.get(0)?, email: r.get(1)?, name: r.get(2)?, data: serde_json::from_str(&data).unwrap_or_else(|_| json!({})) })
 }

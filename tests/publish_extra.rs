@@ -278,8 +278,10 @@ fn a_bad_draft_outside_the_release_does_not_hold_up_a_definition_change() {
     publish_all(&app);
     ok(&app, &builder(), "update_collection", json!({ "name": "news", "note": "n", "change_fields": [{ "name": "tag", "multiple": true, "index": false }] }));
     // A draft written behind the tools' back, not part of the release.
-    app.conn().execute("INSERT INTO records(collection, draft) VALUES('news', '{\"title\":\"x\",\"slug\":\"q\",\"tag\":\"不存在的选项\"}')", []).unwrap();
-    let id = app.conn().last_insert_rowid();
+    let id: i64 = app
+        .conn()
+        .query_row("INSERT INTO records(collection, draft) VALUES('news', '{\"title\":\"x\",\"slug\":\"q\",\"tag\":\"不存在的选项\"}') RETURNING id", [], |r| r.get(0))
+        .unwrap();
     // Drafts already follow the definition being published, so publishing the definition alone goes through.
     ok(&app, &builder(), "publish", json!({ "note": "n", "targets": ["collection:news"] }));
     // The bad draft is caught when it is the one being published.

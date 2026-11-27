@@ -4,13 +4,12 @@
 //! Japanese and Korean runs become single characters and overlapping pairs, other text stays as words.
 //! Who may see a hit is decided when searching, by the same read rules as everything else.
 
-use rusqlite::{functions::FunctionFlags, Connection};
+use crate::db::Connection;
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// The schema, after `register` has added the functions the triggers call.
+/// The triggers, after `register` has added the functions they call and the `search` table.
 pub const SCHEMA: &str = "
-CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(terms, tokenize = 'unicode61');
 CREATE TRIGGER IF NOT EXISTS records_search_insert AFTER INSERT ON records WHEN new.published IS NOT NULL BEGIN
   INSERT INTO search(rowid, terms) VALUES (new.id, hc_terms(hc_text(new.published)));
 END;
@@ -22,15 +21,16 @@ CREATE TRIGGER IF NOT EXISTS records_search_delete AFTER DELETE ON records BEGIN
   DELETE FROM search WHERE rowid = old.id;
 END;";
 
-/// Adds `hc_text(json)` and `hc_terms(text)` to a connection; the triggers need them on every connection that writes.
-pub fn register(conn: &Connection) -> rusqlite::Result<()> {
-    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
-    conn.create_scalar_function("hc_text", 1, flags, |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|j| text_of(&j))))?;
-    conn.create_scalar_function("hc_terms", 1, flags, |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|t| terms(&t, false))))
+/// Adds `hc_text(json)` and `hc_terms(text)` to a connection (the triggers need them on every connection that
+/// writes), and the `search` table itself.
+pub fn register(conn: &Connection) -> crate::db::Result<()> {
+    conn.create_text_function("hc_text", text_of)?;
+    conn.create_text_function("hc_terms", |t| terms(t, false))?;
+    conn.create_fts_table("search", "terms")
 }
 
 /// Indexes the published records an older database already has.
-pub fn backfill(conn: &Connection) -> rusqlite::Result<()> {
+pub fn backfill(conn: &Connection) -> crate::db::Result<()> {
     conn.execute(
         "INSERT INTO search(rowid, terms) SELECT id, hc_terms(hc_text(published)) FROM records
          WHERE published IS NOT NULL AND id NOT IN (SELECT rowid FROM search)",
@@ -150,7 +150,7 @@ pub fn search(conn: &Connection, q: &str, only: Option<&str>, viewer: crate::acc
 /// language are left out.
 pub fn search_in(conn: &Connection, q: &str, only: Option<&str>, viewer: crate::access::Viewer, limit: usize, lang: Option<&crate::langs::Current>) -> Result<Vec<Hit>, String> {
     let Some(expr) = match_expr(q) else { return Ok(vec![]) };
-    let fail = |e: rusqlite::Error| format!("搜索失败：{e}");
+    let fail = |e: crate::db::Error| format!("搜索失败：{e}");
     // ponytail: reads up to 500 hits and filters by access in Rust; push the rules into SQL if sites get that big.
     let mut stmt = conn
         .prepare(
@@ -159,7 +159,7 @@ pub fn search_in(conn: &Connection, q: &str, only: Option<&str>, viewer: crate::
         )
         .map_err(fail)?;
     let rows = stmt
-        .query_map(rusqlite::params![expr, only], |r| {
+        .query_map(crate::db::params![expr, only], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<String>>(3)?))
         })
         .map_err(fail)?;

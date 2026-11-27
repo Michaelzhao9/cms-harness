@@ -13,7 +13,7 @@
 //! What it cannot do: a flood from thousands of addresses has to be stopped upstream (the host, a CDN), and a
 //! crawler driving real browsers through many addresses gets through, slower and at a cost.
 
-use rusqlite::{params, Connection};
+use crate::db::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -316,7 +316,7 @@ pub fn log(conn: &Connection, client: &str, kind: &str, path: &str, ua: &str) {
 
 /// The newest stopped requests.
 pub fn events(conn: &Connection, limit: i64) -> Result<Vec<Value>, String> {
-    let fail = |e: rusqlite::Error| format!("读取防护记录失败：{e}");
+    let fail = |e: crate::db::Error| format!("读取防护记录失败：{e}");
     let mut st = conn.prepare("SELECT at, client, kind, path, ua FROM shield_events ORDER BY id DESC LIMIT ?1").map_err(fail)?;
     let rows = st
         .query_map([limit], |r| Ok(json!({ "at": r.get::<_, String>(0)?, "client": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?, "path": r.get::<_, String>(3)?, "ua": r.get::<_, String>(4)? })))
@@ -326,7 +326,7 @@ pub fn events(conn: &Connection, limit: i64) -> Result<Vec<Value>, String> {
 
 /// How many requests of each kind were stopped in the last day.
 pub fn counts(conn: &Connection) -> Result<Value, String> {
-    let fail = |e: rusqlite::Error| format!("读取防护记录失败：{e}");
+    let fail = |e: crate::db::Error| format!("读取防护记录失败：{e}");
     let mut st = conn.prepare("SELECT kind, count(*) FROM shield_events WHERE at >= datetime('now', '-1 day') GROUP BY kind").map_err(fail)?;
     let rows: Vec<(String, i64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
     Ok(rows.into_iter().map(|(k, n)| (k, json!(n))).collect::<serde_json::Map<_, _>>().into())

@@ -6,7 +6,7 @@ use crate::{App, Shared};
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use rusqlite::Connection;
+use crate::db::Connection;
 use serde_json::{json, Value};
 
 fn answer(status: u16, body: &Value) -> Response {

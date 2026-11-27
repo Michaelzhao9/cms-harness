@@ -285,7 +285,7 @@ async fn richtext_never_renders_inline_in_the_admin() {
     // Straight into the draft, past the cleaner, as an attacker with database access would.
     let evil = "<img src=x onerror=1>";
     app.conn()
-        .execute("UPDATE records SET draft = json_set(published, '$.body', ?1, '$.title', ?1) WHERE id = ?2", rusqlite::params![evil, id])
+        .execute("UPDATE records SET draft = json_set(published, '$.body', ?1, '$.title', ?1) WHERE id = ?2", cms_harness::db::params![evil, id])
         .unwrap();
     let s = admin_session(&app, "builder").await;
     for path in [format!("/admin/r/{id}"), "/admin/c/news".to_string()] {

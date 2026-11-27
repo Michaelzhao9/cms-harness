@@ -5,7 +5,7 @@ use crate::auth::{Actor, Scope};
 use crate::llm::{Block, Message, Reply, Role, Stop, ToolDef};
 use crate::web::session::AdminUser;
 use crate::{tools, Shared};
-use rusqlite::OptionalExtension;
+use crate::db::OptionalExtension;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;

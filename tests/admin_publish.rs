@@ -480,7 +480,7 @@ fn an_old_database_gets_the_admin_prefs_column() {
     let path = std::env::temp_dir().join(format!("hc-old-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     {
-        let conn = rusqlite::Connection::open(&path).unwrap();
+        let conn = cms_harness::db::Connection::open(&path).unwrap();
         conn.execute_batch("CREATE TABLE admins(id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, role TEXT NOT NULL);
             INSERT INTO admins(email, password_hash, role) VALUES('old@test', 'x', 'builder');").unwrap();
     }

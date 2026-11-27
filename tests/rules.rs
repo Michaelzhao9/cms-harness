@@ -22,8 +22,8 @@ struct Site {
 
 fn member(app: &Shared, email: &str) -> Member {
     let conn = app.conn();
-    conn.execute("INSERT INTO members(email, password_hash, name) VALUES (?1, 'x', ?1)", [email]).unwrap();
-    Member { id: conn.last_insert_rowid(), email: email.into(), name: email.into(), data: json!({}) }
+    let id = conn.query_row("INSERT INTO members(email, password_hash, name) VALUES (?1, 'x', ?1) RETURNING id", [email], |r| r.get(0)).unwrap();
+    Member { id, email: email.into(), name: email.into(), data: json!({}) }
 }
 
 fn site() -> Site {
