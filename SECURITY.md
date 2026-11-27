@@ -137,7 +137,8 @@ wait for it: at most the 500 ms above.
 
 ## Notifications (webhooks)
 
-A builder can have the server send a message to a Feishu or WeCom group robot, or to an address of their own, when
+A builder can have the server send a message to a group robot or push service (Feishu, WeCom, DingTalk, Slack,
+Discord, Telegram, Teams, Google Chat, Bark, ntfy, ServerChan, PushPlus), or to an address of their own, when
 something happens. What keeps that from being turned against the server or the group:
 
 - **Only a builder adds a destination**, in the admin's settings. There is no tool for it: the chat and API keys
@@ -150,7 +151,7 @@ something happens. What keeps that from being turned against the server or the g
   a backup, like the chat model's key.
 - **A visitor cannot mention the whole group.** `<` is taken out of every message's text, so a form field cannot
   carry a robot's mention markup. An address of your own gets the untouched values in `data`.
-- **Signed.** With a secret, Feishu's own signature check is used; an address of your own gets
+- **Signed.** With a secret, Feishu's and DingTalk's own signature checks are used; an address of your own gets
   `HMAC-SHA256(secret, "<timestamp>.<body>")` and the timestamp, so an old request does not pass for a new one.
 - **Bounded.** One message a round (3 seconds) for each destination, at most 100 waiting for one; more are not
   written down. A flood of form posts is a trickle in the group.
@@ -163,6 +164,28 @@ A JPEG, PNG or WebP that carries EXIF (a phone's photo: where and when it was ta
 it, upright, so a published photo does not give away a location. The copy a chat attachment sends to the model
 provider is made the same way, at 1568 pixels at most. A PNG that is kept byte for byte (small, or see-through) keeps
 its text chunks. Files uploaded before this was added are as they were.
+
+## Wrapped projects
+
+A project that already exists can be brought into a surface whole (`wrap_project`, or the upload on the
+Environment page; builders only). What that does and does not let in:
+
+- **Nothing of the project runs on the server.** Its files are stored as site files and served to browsers. Its
+  own server code is left out and listed; what it did is rebuilt as server functions, which a person publishes.
+- **Every file passes the same checks as a single write** (path, type, size, templates parse, scripts parse). A
+  text file may be up to 5 MB here instead of 1 MB, since built scripts are large. Dot files and `node_modules`
+  are never read, so a `.env` in the archive is not stored. One archive unpacks to 50 MB at most.
+- **The site's policy is not loosened for it.** Script written into a page is moved into a file rather than
+  allowed inline; scripts, styles, frames and requests to other sites stay blocked, and the check (`check_end`)
+  names each one instead.
+- **Calls to its old back end** are pointed at `/<surface>/_fn/…`. Nothing answers there until a function is
+  written and published. A function answers its own address and the addresses below it (`_fn/api.js` answers
+  `/_fn/api/todos/12`), never its source.
+- It is a draft like everything else, behind the surface's door, and under the same protection.
+
+In the draft preview, a page of a surface that routes itself (it holds a `200.html`) has its frame's address
+moved to the one it will have when live, so its router finds its pages. This happens inside the same sandbox,
+on the same opaque origin, and its requests are still kept under the preview.
 
 ## Draft preview
 

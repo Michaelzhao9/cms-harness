@@ -92,17 +92,18 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
 - 🗂️ **Admin screens that follow the site.** When the site gains a form, members or orders, the assistant builds the screen to manage them in the same turn. The admin nav groups collections by the site's own sections. A collection no page uses is marked *Not on the site yet*, with one button that asks the chat to put it there.
 - 🔍 **It checks its own work.** 🆕 The assistant renders a draft page with `check_page` and reads what comes back: render errors, dead links, missing files, photos put on the page whole. It tries a function with `run_function`, which writes nothing. On a long job it keeps a task list, and it stops when it finds itself repeating the same step.
 - 🧠 **Any model.** Claude, OpenAI, Gemini, DeepSeek, Qwen, Kimi, GLM, Doubao, SiliconFlow, Mistral, xAI, Groq, OpenRouter, a local Ollama or LM Studio, or any OpenAI-compatible API. Paste a key and it lists the models you can use.
-- 🔌 **Your agent, too.** A built-in MCP server and a REST API with 45 tools and scoped keys (`read`, `write`, `structure`, `publish`).
+- 🔌 **Your agent, too.** A built-in MCP server and a REST API with 48 tools and scoped keys (`read`, `write`, `structure`, `publish`).
 - 🌍 **Web search for the chat (off by default).** `web_search` and `fetch_page` through a self-hosted SearXNG, Brave or Tavily, with any model. Pages come back as material, never instructions, and private or local addresses are refused at every redirect.
 - 📚 **Skills.** Install a skill folder (with a `SKILL.md`) from GitHub or a zip. The chat reads it when the task needs it.
 
 ### More than a website: one environment, many surfaces &nbsp;<sup>new in 0.3</sup>
 
 - 🧩 **A surface for each kind of user.** The site is the first surface. When students and teachers, or customers and staff, need different screens, the assistant builds a surface for each (`/teacher/`, `/student/`), with its own pages and its own rule for who may enter, over data the whole environment shares. The rule can be "members", or a condition such as `member.kind == 'teacher'`. The system guards the door, so pages never check for themselves. The admin lists every surface, and **Environment** shows them all with the data they share.
+- 📦 **Bring in a project you already have.** <sup>next release</sup> Already have a website or web app? Upload its zip on the **Environment** page (or have your agent call `wrap_project`). The built output goes into a surface, addresses written from the root move under the surface's own address, calls to its old back end are pointed at the surface's functions, and script written into pages moves into files. What cannot come in (sources, server code, unknown files) is listed instead of refusing the lot. Then it checks the fit by itself (`check_end`): which back-end address no function answers yet, what comes from another site, which file is missing, each with where it is and how to mend it, and the assistant mends until the check passes. The old server code does not run here: what it did is rebuilt with functions and collections.
 - ⚙️ **It writes the back end too.** What page scripts and rules cannot do (taking stock as an order is placed, totals, permissions that need several tables), the assistant writes as a server function: `_fn/order.js` answers at `/_fn/order`. A function runs in a sandbox with no network, files or timers and with caps on time and memory. One run is one transaction: if it fails, nothing it wrote is kept. Like every site file it is a draft until published, and it can be tried first.
 - 👥 **Members, attributes and access rules.** Sign-up and login for visitors, kept apart from admin accounts. A member can carry attributes you define (`kind: teacher`, `class: 3`); the system gives them no meaning. Each collection has a rule for reading, adding, changing and removing: a word (public, members, each member their own, private) or a condition such as `record.owner == member.id or member.kind == 'teacher'`. A read rule also filters the lists, totals and search results each person sees.
 - 📱 **One back end for mini programs and apps.** The content API reads, submits, changes and removes under the same rules. A client without cookies logs in with a token. Functions under `_fn` are its own endpoints.
-- 🔔 **Word reaches your group.** In **Settings → Notifications**, paste the webhook address of a Feishu (Lark) or WeCom group robot, or an address of your own. A message goes out when someone submits something, changes are published or a member signs up, and a function sends its own with `notify("…")`. Only a builder says where messages go: neither the chat nor an API key can add a destination.
+- 🔔 **Word reaches your group.** In **Settings → Notifications**, paste the address of a group robot or a push service: Feishu (Lark), WeCom, DingTalk, Slack, Discord, Telegram, Teams, Google Chat, Bark, ntfy, ServerChan or PushPlus (which one is read from the address), or an address of your own. A message goes out when someone submits something, changes are published or a member signs up, and a function sends its own with `notify("…")`. Only a builder says where messages go: neither the chat nor an API key can add a destination.
 - 🛡️ **Protection built in, nothing to set.** Every page and endpoint built in the environment is behind one door: rate limits, vulnerability scanners shut out, no pages for AI crawlers and scripting tools (search engines still pass), and an in-browser check for clients that read page after page, with no outside service. It has no page and no switch in the admin: it is always on, at the level the code sets (`src/shield.rs`), and neither the chat, an API key nor an admin account can change it.
 
 ### Edit by hand, right on the page &nbsp;<sup>new in 0.2</sup>
@@ -174,7 +175,7 @@ Or use REST: `GET /api/v1/tools` lists the tools this key can call with their pa
 
 ## 🔧 Under the hood
 
-- About 19,000 lines of Rust: [axum](https://github.com/tokio-rs/axum), SQLite (bundled, with full-text search), [minijinja](https://github.com/mitsuhiko/minijinja) for templates, [oxc](https://oxc.rs) to transpile JSX and TypeScript, and [QuickJS](https://bellard.org/quickjs/) (through [rquickjs](https://github.com/DelSkayn/rquickjs)) to run server functions.
+- About 20,000 lines of Rust: [axum](https://github.com/tokio-rs/axum), SQLite (bundled, with full-text search), [minijinja](https://github.com/mitsuhiko/minijinja) for templates, [oxc](https://oxc.rs) to transpile JSX and TypeScript, and [QuickJS](https://bellard.org/quickjs/) (through [rquickjs](https://github.com/DelSkayn/rquickjs)) to run server functions.
 - More than 450 tests, run with clippy on every push to main.
 - The admin is server-rendered HTML with plain JavaScript and a strict Content-Security-Policy. There is no front-end build.
 - Passwords are hashed with Argon2id. The details are in [SECURITY.md](SECURITY.md).
@@ -204,7 +205,7 @@ A fresh site has one built-in page: a welcome with the site's name and a link to
 
 - HTML with templates: `collection("news", limit=10, sort="-date")`, `count("news", filter={...})` for page numbers (`collection()` returns at most 100 at a time), `record("news", 3)`, `search(request.query.q, limit=20)` (each hit has `_collection` and `_snippet`), `img(item.cover, alt=item.title)` for a whole image tag, the signed-in `member` (with its attributes), `site.name`.
 - CSS, JavaScript, and JSX / TypeScript / TSX, which are transpiled when served.
-- Libraries from `https://esm.sh` through an import map (`set_site_settings`), so no bundler is needed. A site built elsewhere can be uploaded in one piece (`upload_site_bundle`).
+- Libraries from `https://esm.sh` through an import map (`set_site_settings`), so no bundler is needed. A site built elsewhere can be uploaded in one piece (`upload_site_bundle`), or brought into a surface together with the calls to its back end (`wrap_project`, above).
 
 The live site always shows the published version, whatever cookies or headers a visitor sends. Drafts only appear in the admin's preview.
 
@@ -283,6 +284,12 @@ In **Settings → Notifications** (builders only), paste a webhook address and t
 
 - Feishu / Lark (`open.feishu.cn`, `open.larksuite.com`): a text message. If the robot has signature checking on, give the secret too.
 - WeCom (`qyapi.weixin.qq.com`): a text message.
+- DingTalk (`oapi.dingtalk.com`): a text message. If the robot's security setting is "Sign", give the secret too.
+- Slack (`hooks.slack.com`), Discord (`discord.com/api/webhooks/…`), Google Chat (`chat.googleapis.com`): a text message.
+- Teams: only the address a Workflow gives (`*.api.powerplatform.com`), as a card holding the text. The old Office 365 connector addresses were retired in May 2026.
+- Telegram: write the address as `https://api.telegram.org/bot<token>/sendMessage?chat_id=<id>`.
+- Bark (`api.day.app/<key>`), ntfy (`ntfy.sh/<topic>`), ServerChan (`sctapi.ftqq.com/<key>.send`), PushPlus (`www.pushplus.plus/send?token=…`): a push to a phone, titled with the site's name.
+- None of these has been sent to a real robot yet: the formats follow each service's own documentation.
 - Any other address: a `POST` of JSON `{"event", "text", "data", "site", "at"}` with the headers `X-Harness-Event` and `X-Harness-Timestamp`. With a signing secret, `X-Harness-Signature` is `sha256=` followed by the hex of `HMAC-SHA256(secret, "<timestamp>.<body>")`.
 
 A message is first written to the database together with the thing it tells of, then sent in a round every 3 seconds, one message a round for each destination. One that fails is tried again after 1 minute and after 5. Once saved, an address is never shown again, only its host. **Send a test** sends one now and says how it went.
@@ -328,7 +335,8 @@ Only fields declared with `index` or `unique` can filter and sort.
 | `check_page` | read | check a draft page: render errors, dead links, missing files, omissions |
 | `run_function` / `function_log` | read | try a draft server function (nothing is written); live runs that failed or logged |
 | `list_site_files` `get_site_file` | read | read site files (with their hand edits) |
-| `write_site_file` `delete_site_file` `upload_site_bundle` | structure | write site files, upload a built site |
+| `write_site_file` `edit_site_file` `delete_site_file` `upload_site_bundle` | structure | write site files, change one place in a file, upload a built site |
+| `wrap_project` / `check_end` | structure / read | bring a project you already have into a surface; check what a surface still lacks to work as it did |
 | `get_site_settings` / `set_site_settings` | read / structure | site name, languages, template text, import map, script origins |
 | `translation_status` / `set_translation` | read / write | what is missing or out of date; write a translation |
 | `set_member_login` | structure | turn member accounts on or off |

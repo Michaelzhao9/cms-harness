@@ -92,17 +92,18 @@ cargo build --release
 - 🗂️ **后台跟着网站走。** 网站加了表单、会员、订单，助手在同一轮里就建好管理它们的界面。后台导航按网站自己的栏目分组。网站上没用到的集合会标成「网站上还没用到」，旁边一个按钮就能让对话把它做到网站上。
 - 🔍 **写完自己先查一遍。** 🆕 助手用 `check_page` 把草稿页面真的渲染一遍：有没有报错、死链、缺的文件、整张原图直接放上去的图片；函数用 `run_function` 先试运行，什么都不会真的写入。长任务它会列出任务清单，同一步原地打转就停下来。
 - 🧠 **什么模型都能用。** Claude、OpenAI、Gemini、DeepSeek、通义千问、Kimi、智谱 GLM、豆包、硅基流动、Mistral、xAI、Groq、OpenRouter，本机的 Ollama、LM Studio，或任何兼容 OpenAI 的接口。填好密钥就能列出可用的型号。
-- 🔌 **你的 agent 也能接。** 内置 MCP 服务和 REST 接口，45 个工具，密钥分权限（`read`、`write`、`structure`、`publish`）。
+- 🔌 **你的 agent 也能接。** 内置 MCP 服务和 REST 接口，48 个工具，密钥分权限（`read`、`write`、`structure`、`publish`）。
 - 🌍 **对话联网搜索（默认关闭）。** `web_search` 和 `fetch_page` 走自己部署的 SearXNG、Brave 或 Tavily，任何模型都能用。网页内容只当资料，不当指令；内网和本机地址每一次跳转都会检查，读不了。
 - 📚 **技能。** 从 GitHub 或 zip 安装技能文件夹（带 `SKILL.md`），对话遇到相关的事会自己去读。
 
 ### 不只是网站：一个环境，多个端 &nbsp;<sup>0.3 新增</sup>
 
 - 🧩 **每种使用者一个端。** 网站本身是第一个端；学生和老师、顾客和店员要用不同的界面时，助手给每一种人建一个端（`/teacher/`、`/student/`），各有自己的页面和进门规则，数据是整个环境共用的。进门规则可以是“登录会员”，也可以是一句条件，比如 `member.kind == 'teacher'`。门由系统把，页面不用自己检查。后台左边列出所有端，「环境」页一眼看到每个端和它们共用的数据。
+- 📦 **现成的项目整个包进来。** <sup>下个版本</sup> 已经有一个做好的网站或网页应用？在 **环境** 页上传它的 zip（或者让你的 agent 调 `wrap_project`）：构建结果放进一个端，写死的地址自动改到这个端的网址下，调用它原来后端的地址指到这个端的函数下，写在页面里的脚本移成文件；放不进来的（源码、服务器端代码、不认识的文件）列出来，而不是整包拒收。然后它自己查一遍适配情况（`check_end`）：哪个后端地址还没有函数接、哪些东西来自别的网站、哪个文件找不到，每一条带着在哪、怎么补，助手照着补到通过为止。原来的服务器代码不会在这里运行：它做的事用函数和集合重新搭。
 - ⚙️ **后端也是它写的。** 页面脚本和规则做不了的事（下单同时扣库存、算总分、要查几张表才能决定的权限），助手写成服务器端的函数：`_fn/order.js` 就是网址 `/_fn/order`。函数跑在沙箱里，没有网络、文件和定时器，时间和内存都有上限；一次运行是一个事务，出错就什么都不留。它和别的站点文件一样是草稿，发布后才生效，写完可以先试运行。
 - 👥 **会员、属性和访问规则。** 访客可以注册登录，和后台管理员是两套账号。会员可以带你自己定的属性（`kind: teacher`、`class: 3`），系统不给它们任何含义。每个集合的读、新增、修改、删除各有规则：一个词（所有人、登录会员、只看自己的、不公开），或一句条件，比如 `record.owner == member.id or member.kind == 'teacher'`。读的规则同时过滤每个人看到的列表、总数和搜索结果。
 - 📱 **小程序和 App 用同一个后端。** 内容接口按同一套规则读、提交、修改、删除；没有 cookie 的客户端用令牌登录；`_fn` 下的函数就是它们自己的接口。
-- 🔔 **有事发到群里。** 在 **设置 → 通知** 贴上飞书或企业微信群机器人的 Webhook 地址（也可以填你自己的地址），有人提交了内容、发布了修改、有新会员注册时就发一条消息；函数里用 `notify("…")` 发自己的消息。发到哪里只有搭建者能定，对话和密钥都加不了去处。
+- 🔔 **有事发到群里。** 在 **设置 → 通知** 贴上群机器人或推送服务的地址（飞书、企业微信、钉钉、Slack、Discord、Telegram、Teams、Google Chat、Bark、ntfy、Server酱、PushPlus，是哪一家从地址上认；别的服务填你自己的地址），有人提交了内容、发布了修改、有新会员注册时就发一条消息；函数里用 `notify("…")` 发自己的消息。发到哪里只有搭建者能定，对话和密钥都加不了去处。
 - 🛡️ **自带防护，不用设置。** 环境里建出来的每个页面和接口天生在同一道门后面：限速、拦下漏洞探测、不给 AI 爬虫和脚本工具看页面（搜索引擎照常放行）、翻页太快的访客要先在浏览器里通过一次验证，全程不依赖外部服务。后台里没有它的页面，也没有开关：它一直开着，级别写在代码里（`src/shield.rs`），对话、密钥和后台账号都改不了。
 
 ### 直接在页面上动手改 &nbsp;<sup>0.2 新增</sup>
@@ -174,7 +175,7 @@ cargo build --release
 
 ## 🔧 底层
 
-- 大约 19,000 行 Rust：[axum](https://github.com/tokio-rs/axum)、SQLite（内置，带全文搜索）、模板用 [minijinja](https://github.com/mitsuhiko/minijinja)，JSX 和 TypeScript 用 [oxc](https://oxc.rs) 转换，服务器端函数跑在 [QuickJS](https://bellard.org/quickjs/) 里（[rquickjs](https://github.com/DelSkayn/rquickjs)）。
+- 大约 20,000 行 Rust：[axum](https://github.com/tokio-rs/axum)、SQLite（内置，带全文搜索）、模板用 [minijinja](https://github.com/mitsuhiko/minijinja)，JSX 和 TypeScript 用 [oxc](https://oxc.rs) 转换，服务器端函数跑在 [QuickJS](https://bellard.org/quickjs/) 里（[rquickjs](https://github.com/DelSkayn/rquickjs)）。
 - 450 多个测试，每次推送到 main 都连同 clippy 一起跑。
 - 后台是服务端渲染的 HTML 加原生 JavaScript，配严格的 Content-Security-Policy，没有前端打包。
 - 密码用 Argon2id 哈希。细节见 [SECURITY.md](SECURITY.md)。
@@ -204,7 +205,7 @@ cargo build --release
 
 - HTML 模板：`collection("news", limit=10, sort="-date")`、算页码用的 `count("news", filter={...})`（`collection()` 一次最多返回 100 条）、`record("news", 3)`、`search(request.query.q, limit=20)`（每条结果带 `_collection` 和 `_snippet`）、写出整个图片标签的 `img(item.cover, alt=item.title)`、当前登录的会员 `member`（连同它的属性）、站点名 `site.name`。
 - CSS、JavaScript，以及 JSX / TypeScript / TSX（访问时自动转换）。
-- 第三方库通过 import map 从 `https://esm.sh` 加载（`set_site_settings`），不需要打包；别处打包好的网站可以整个上传（`upload_site_bundle`）。
+- 第三方库通过 import map 从 `https://esm.sh` 加载（`set_site_settings`），不需要打包；别处打包好的网站可以整个上传（`upload_site_bundle`），或者连同它的后端调用一起包进一个端（`wrap_project`，见上面）。
 
 线上网站永远只显示已发布的版本，不管访客带什么 cookie 或请求头。草稿只在后台的预览里看得到。
 
@@ -283,6 +284,12 @@ export default function (req) {
 
 - 飞书（`open.feishu.cn`、`open.larksuite.com`）：发一条文字消息；机器人开了“签名校验”就把密钥也填上。
 - 企业微信（`qyapi.weixin.qq.com`）：发一条文字消息。
+- 钉钉（`oapi.dingtalk.com`）：发一条文字消息；机器人的安全设置选了“加签”就把密钥也填上。
+- Slack（`hooks.slack.com`）、Discord（`discord.com/api/webhooks/…`）、Google Chat（`chat.googleapis.com`）：发一条文字消息。
+- Teams：只认「工作流」给的地址（`*.api.powerplatform.com`），发一张只有文字的卡片。旧的 Office 365 连接器地址已在 2026 年 5 月停用。
+- Telegram：地址写成 `https://api.telegram.org/bot<token>/sendMessage?chat_id=<编号>`。
+- Bark（`api.day.app/<key>`）、ntfy（`ntfy.sh/<主题>`）、Server酱（`sctapi.ftqq.com/<key>.send`）、PushPlus（`www.pushplus.plus/send?token=…`）：推到手机上，标题是站点名。
+- 这些去处的格式都是对照各家官方文档写的，还没有用真实的机器人发过。
 - 其他地址：`POST` 一个 JSON `{"event", "text", "data", "site", "at"}`，请求头有 `X-Harness-Event` 和 `X-Harness-Timestamp`；填了签名密钥，`X-Harness-Signature` 是 `sha256=` 加上 `HMAC-SHA256(密钥, "<时间戳>.<正文>")` 的十六进制。
 
 消息先和它说的那件事一起写进数据库，再每 3 秒发一轮，每个去处一轮一条；发不出去隔 1 分钟、5 分钟各再试一次。地址存下来之后不再显示，只显示主机名。「发送测试」马上发一条并告诉你结果。
@@ -328,7 +335,8 @@ export default function (req) {
 | `check_page` | read | 检查草稿里的一个页面：渲染报错、死链、缺的文件、该补的东西 |
 | `run_function` / `function_log` | read | 试运行草稿里的服务器端函数（不写入）；线上函数出错或写了日志的运行 |
 | `list_site_files` `get_site_file` | read | 读网站文件（连同上面的手动调整） |
-| `write_site_file` `delete_site_file` `upload_site_bundle` | structure | 写网站文件、上传打包好的网站 |
+| `write_site_file` `edit_site_file` `delete_site_file` `upload_site_bundle` | structure | 写网站文件、只改文件里的一处、上传打包好的网站 |
+| `wrap_project` / `check_end` | structure / read | 把现成的项目整个包进一个端；检查一个端还差什么才能照原样工作 |
 | `get_site_settings` / `set_site_settings` | read / structure | 站点名称、语言、模板文字翻译、import map、脚本来源 |
 | `translation_status` / `set_translation` | read / write | 缺翻译和过期的内容；写翻译 |
 | `set_member_login` | structure | 打开或关闭会员账号 |
