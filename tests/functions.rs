@@ -235,3 +235,49 @@ async fn a_function_file_is_checked_when_it_is_written() {
     let e = err(&app, &builder(), "write_site_file", json!({"path": "_fn/page.html", "content": "<p>x</p>", "note": "x"}));
     assert!(e.contains("_fn"), "only scripts live under _fn: {e}");
 }
+
+#[tokio::test]
+async fn a_function_does_not_take_away_what_the_admin_has_waiting_in_a_draft() {
+    let app = app();
+    ok(&app, &builder(), "create_collection", json!({"name": "products", "title": "商品", "read": "public", "note": "x",
+        "fields": [{"name": "name", "title": "名称", "type": "text", "required": true}, {"name": "stock", "title": "库存", "type": "number"}]}));
+    let id = |name: &str| ok(&app, &builder(), "create_record", json!({"collection": "products", "data": {"name": name, "stock": 26}, "note": "上架"}))["id"].as_i64().unwrap();
+    let (a, b) = (id("滤杯"), id("茶壶"));
+    file(&app, "_fn/buy.js", "export default function (req) { const p = db.get('products', req.body.id); db.update('products', p.id, { stock: p.stock - 1 }); return { left: p.stock - 1 }; }");
+    publish_all(&app);
+
+    // The admin restocks one product and renames the other, both still drafts, when an order comes in for each.
+    ok(&app, &builder(), "update_record", json!({"id": a, "data": {"stock": 100}, "note": "补货到 100"}));
+    ok(&app, &builder(), "update_record", json!({"id": b, "data": {"name": "紫砂茶壶"}, "note": "改名"}));
+    assert_eq!(post_fn(&app, "/_fn/buy", json!({"id": a})).await.1["left"], 25);
+    assert_eq!(post_fn(&app, "/_fn/buy", json!({"id": b})).await.1["left"], 25);
+
+    let draft = |id: i64| ok(&app, &reader(), "get_record", json!({"id": id}))["data"].clone();
+    assert_eq!(draft(a)["stock"], 100, "the restock the admin has waiting is still there");
+    assert_eq!((draft(b)["name"].as_str(), draft(b)["stock"].as_i64()), (Some("紫砂茶壶"), Some(25)), "a draft that left the stock alone follows the live stock");
+
+    // Publishing puts the admin's number live, and the review said so beforehand.
+    let pending = ok(&app, &reader(), "list_pending", json!({})).to_string();
+    assert!(pending.contains("stock") || pending.contains("库存"), "the pending change names the field: {pending}");
+    publish_all(&app);
+    let live = ok(&app, &reader(), "query_records", json!({"collection": "products", "status": ["published"], "sort": "id"}));
+    assert_eq!((live["items"][0]["data"]["stock"].as_i64(), live["items"][1]["data"]["stock"].as_i64()), (Some(100), Some(25)));
+}
+
+#[test]
+fn a_function_is_tried_as_a_member_who_does_not_exist_yet_and_meets_the_door() {
+    let app = app();
+    ok(&app, &builder(), "set_member_login", json!({"enabled": true, "note": "登录"}));
+    ok(&app, &builder(), "set_end", json!({"name": "teacher", "title": "老师端", "enter": "member.kind == 'teacher'", "note": "老师端"}));
+    file(&app, "teacher/_fn/who.js", "export default function (req) { return { kind: req.member.kind, cls: req.member.class, email: req.member.email }; }");
+
+    // Nobody has signed up (member login is not even published): the function is still tried as a teacher.
+    let r = ok(&app, &reader(), "run_function", json!({"path": "/teacher/_fn/who", "member": {"email": "t@example.com", "kind": "teacher", "class": 3}}));
+    assert_eq!((r["status"].as_i64(), r["body"]["kind"].as_str(), r["body"]["cls"].as_i64(), r["body"]["email"].as_str()), (Some(200), Some("teacher"), Some(3), Some("t@example.com")), "{r}");
+    // The door of the 端 answers before the function does, as it will when live.
+    let r = ok(&app, &reader(), "run_function", json!({"path": "/teacher/_fn/who", "member": {"kind": "student"}}));
+    assert_eq!(r["status"], 403, "{r}");
+    let r = ok(&app, &reader(), "run_function", json!({"path": "/teacher/_fn/who"}));
+    assert_eq!(r["status"], 401, "{r}");
+    assert!(err(&app, &reader(), "run_function", json!({"path": "/teacher/_fn/who", "member": {"kind": "teacher"}, "member_id": 1})).contains("member"));
+}

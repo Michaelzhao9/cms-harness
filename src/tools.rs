@@ -59,9 +59,9 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<SetSiteNotes>("set_site_notes", Scope::Structure, "修改站点说明草稿：一段给对话模型看的文字，最多 20000 个字符。发布后才生效。"),
             spec::<NoArgs>("get_site_settings", Scope::Read, "读取网站的前端设置：import_map（浏览器里 import 的包从哪个网址加载）和 script_origins（网站允许加载脚本的其他来源，默认 https://esm.sh）。"),
             spec::<SetSiteSettings>("set_site_settings", Scope::Structure, "修改网站的设置（草稿，发布后生效）：name 是站点名称（网页标题、内置页面和后台都用它），import_map、script_origins 管前端脚本。只传要改的项，传 null 恢复默认。例：用 React 时 import_map 设为 {\"imports\": {\"react\": \"https://esm.sh/react@19\", \"react/jsx-runtime\": \"https://esm.sh/react@19/jsx-runtime\", \"react-dom/client\": \"https://esm.sh/react-dom@19/client\"}}。"),
-            spec::<SetMemberLogin>("set_member_login", Scope::Structure, "打开或关闭网站的会员注册和登录（草稿，发布后生效）。打开后网站有 /account/signup、/account/login、/account/logout 页面和 /api/v1/members/* 接口，模板里 member 是当前登录的会员；后台左边会自动出现「用户管理」，关闭后它自动消失；要改它的样子，用 set_view 并写 collection: \"_members\"（字段 email、name、status、created_at、last_login）。网站要做登录功能时用它，不要自己建会员集合。"),
-            spec::<CheckPage>("check_page", Scope::Read, "检查草稿里的一个页面，就像预览会显示的那样：渲染有没有报错（带原因）、站内链接和引用的文件有没有指向不存在的地方、标题和各级小标题，以及该补的东西（没有 title、没有 viewport、图片没有 alt 等）。写完或改完页面后调用它，ok 不是 true 就先修好。path 是页面的网址，比如 / 或 /about。"),
-            spec::<RunFunction>("run_function", Scope::Read, "试运行草稿里的一个服务器端函数，什么都不会真的写入：返回它的回答（status、body）、console.log 的内容和出错原因。函数是 _fn 文件夹下的站点文件，网址去掉扩展名：_fn/add.js 是 /_fn/add，teacher/_fn/grade.js 是 /teacher/_fn/grade。写完函数先用它试一遍。method 默认 GET；body 是请求内容；member_id 让它以某个会员的身份运行。"),
+            spec::<SetMemberLogin>("set_member_login", Scope::Structure, "打开或关闭网站的会员注册和登录（草稿，发布后生效）。打开后网站有 /account/signup、/account/login 页面和 /api/v1/members/* 接口；退出登录是 POST /account/logout，页面里写成 <form method=\"post\" action=\"/account/logout\"><button>退出</button></form>，写成链接是打不开的；模板里 member 是当前登录的会员；后台左边会自动出现「用户管理」，关闭后它自动消失；要改它的样子，用 set_view 并写 collection: \"_members\"（字段 email、name、status、created_at、last_login）。网站要做登录功能时用它，不要自己建会员集合。"),
+            spec::<CheckPage>("check_page", Scope::Read, "检查草稿里的一个页面，就像预览会显示的那样：渲染有没有报错（带原因）、站内链接和引用的文件有没有指向不存在的地方、标题和各级小标题，以及该补的东西（没有 title、没有 viewport、图片没有 alt 等）。还有线上不会执行的东西（will_not_work：写在页面里的脚本、标签上的 onclick、来自没被允许的网站的脚本和样式，每条带着怎么改）。写完或改完页面后调用它，ok 不是 true 就先修好。path 是页面的网址，比如 / 或 /about。member 让它以某个会员的身份看这个页面，会员不必真的存在（{\"name\": \"王老师\", \"kind\": \"teacher\"}）；door 是这个人上线后在这个端门口会遇到什么：open、login（被带去登录）或 refused（被拒绝）。"),
+            spec::<RunFunction>("run_function", Scope::Read, "试运行草稿里的一个服务器端函数，什么都不会真的写入：返回它的回答（status、body）、console.log 的内容和出错原因。函数是 _fn 文件夹下的站点文件，网址去掉扩展名：_fn/add.js 是 /_fn/add，teacher/_fn/grade.js 是 /teacher/_fn/grade。写完函数先用它试一遍。method 默认 GET；body 是请求内容；member_id 让它以某个已有的会员的身份运行，member 给一个假想的会员（{\"email\": \"t@example.com\", \"kind\": \"teacher\"}），还没有人注册时就能试。函数在一个端里时，先过这个端的门：进不去的人得到的是门的回答（401 或 403），和线上一样。"),
             spec::<FunctionLog>("function_log", Scope::Read, "线上的函数最近出错或写了日志的运行：时间、网址、状态、用时、出错原因、console.log 的内容。path 只看某一个函数。"),
             spec::<NoArgs>("list_ends", Scope::Read, "列出这个环境里的端：第一个是网站本身（name 为空，网址 /），其余每个端是一个有名字的文件夹（文件写在 <name>/ 下，网址 /<name>/），带标题、谁能进（enter）、状态和文件数。"),
             spec::<SetEnd>("set_end", Scope::Structure, "新建或修改一个端（草稿，发布后生效）。不同的人要用不同的界面时（学生端、老师端、门店端），给每一种人建一个端：name 是它的文件夹名和网址（/<name>/），title 是给人看的名字，enter 是谁能进：public（默认）、members（登录的会员都能进）或一句只看会员的条件，比如 member.kind == 'teacher'（属性用 set_member_data 设）；没登录的访客会被带去登录，不符合条件的会员会被拒绝，端里的页面和函数不用自己检查。端的页面用 write_site_file 写在 <name>/ 下，比如 teacher/index.html。数据是整个环境共用的，各个端读写同一批集合。"),
@@ -193,11 +193,11 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
         }
         "check_page" => {
             let a: CheckPage = parse(name, args)?;
-            crate::check::page(app, conn, &a.path)
+            crate::check::page(app, conn, &a.path, a.member.as_ref())
         }
         "run_function" => {
             let a: RunFunction = parse(name, args)?;
-            crate::func::trial(app, conn, &a.path, a.method.as_deref(), a.query.as_ref(), a.body, a.member_id)
+            crate::func::trial(conn, &a.path, a.method.as_deref(), a.query.as_ref(), a.body, a.member_id, a.member)
         }
         "function_log" => {
             let a: FunctionLog = parse(name, args)?;
@@ -1049,6 +1049,9 @@ struct SetMemberLogin {
 struct CheckPage {
     /// The page's address: "/" is the home page, "/about" is about.html.
     path: String,
+    /// See the page as this member would (the `member` its template gets): any attributes you like, such as
+    /// {"name": "王老师", "kind": "teacher", "class": 3}. The member need not exist. Left out: a visitor.
+    member: Option<Value>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1064,6 +1067,9 @@ struct RunFunction {
     body: Option<Value>,
     /// Run as this member (req.member); leave out for a visitor.
     member_id: Option<i64>,
+    /// Run as a member who need not exist (req.member), with any attributes: {"email": "t@example.com",
+    /// "kind": "teacher"}. For trying things before anyone has signed up. Give this or member_id, not both.
+    member: Option<Value>,
 }
 
 #[derive(Deserialize, JsonSchema)]

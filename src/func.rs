@@ -23,7 +23,7 @@
 
 use crate::schema::{fill_defaults, normalize, project, CollectionDef};
 use crate::site::Mode;
-use crate::{access, changes, query, App};
+use crate::{access, changes, query};
 use rquickjs::{Context, Ctx, Function, Module, Promise, Runtime};
 use crate::db::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -291,10 +291,14 @@ fn data_call(conn: &Connection, op: &str, args: &Value, dry: bool, actor: &str, 
             let doc = access::clean(&def, normalize(&def, &old, &args[2])?);
             access::unique(conn, &def, Some(id), &doc)?;
             access::check_live_relations(conn, &def, &doc)?;
-            // A draft the admin has pending gets the same fields, so publishing it does not undo this.
+            // A draft the admin has pending follows this in the fields it left alone, so publishing it does not undo
+            // the write. A field the draft itself changed keeps the admin's value: it is theirs to publish, and the
+            // review shows it against what is live now.
             let pending = draft.and_then(|d| serde_json::from_str::<Value>(&d).ok()).map(|mut d| {
                 if let (Some(d), Some(sent)) = (d.as_object_mut(), args[2].as_object()) {
-                    d.extend(sent.keys().map(|k| (k.clone(), doc[k].clone())));
+                    for k in sent.keys().filter(|k| d.get(*k) == old.get(*k)).cloned().collect::<Vec<_>>() {
+                        d.insert(k.clone(), doc[&k].clone());
+                    }
                 }
                 d.to_string()
             });
@@ -437,17 +441,29 @@ pub fn log(conn: &Connection, path: Option<&str>, limit: i64) -> Result<Value, S
 }
 
 /// `run_function`: a trial run of the draft at `path`. Nothing it writes is kept.
-pub fn trial(_app: &App, conn: &Connection, path: &str, method: Option<&str>, query: Option<&Value>, body: Option<Value>, member_id: Option<i64>) -> Result<Value, String> {
+pub fn trial(conn: &Connection, path: &str, method: Option<&str>, query: Option<&Value>, body: Option<Value>, member_id: Option<i64>, as_member: Option<Value>) -> Result<Value, String> {
     if !path.starts_with('/') {
         return Err("path 是函数的网址，以 / 开头：_fn/add.js 的网址是 /_fn/add。".into());
     }
     let Some((name, source)) = file_of(conn, Mode::Preview, path) else {
         return Ok(json!({ "path": path, "status": 404, "dry_run": true, "error": "草稿里没有这个函数：网址 /_fn/add 对应文件 _fn/add.js，先用 write_site_file 写出它。" }));
     };
-    let member = match member_id {
-        Some(id) => Some(crate::members::by_id(conn, id).map(|m| crate::members::member_json(&m)).ok_or_else(|| format!("没有编号为 {id} 的会员（或者已停用）：用 list_members 看有哪些。"))?),
-        None => None,
+    let member = match (member_id, as_member) {
+        (Some(_), Some(_)) => return Err("member 和 member_id 只给一个：member_id 是已有的会员，member 是一个假想的会员。".into()),
+        (Some(id), None) => Some(crate::members::by_id(conn, id).map(|m| crate::members::member_json(&m)).ok_or_else(|| format!("没有编号为 {id} 的会员（或者已停用）：用 list_members 看有哪些；还没有会员时，用 member 给一个假想的会员，比如 {{\"kind\": \"teacher\"}}。"))?),
+        (None, Some(m)) if m.is_object() => Some(m),
+        (None, Some(_)) => return Err("member 是一个对象，写上这个会员的属性，比如 {\"email\": \"t@example.com\", \"kind\": \"teacher\"}。".into()),
+        (None, None) => None,
     };
+    // The door of the 端 the function is in answers first, as it will when live.
+    let refused = match crate::ends::door(conn, &crate::ends::load(conn, true), path.trim_start_matches('/'), member.as_ref()) {
+        crate::ends::Door::Open => None,
+        crate::ends::Door::Login => Some((401, "请先登录。")),
+        crate::ends::Door::Refused => Some((403, "你的账号不能用这个功能。")),
+    };
+    if let Some((status, say)) = refused {
+        return Ok(json!({ "path": path, "file": name, "status": status, "body": { "error": say }, "logs": [], "error": null, "dry_run": true, "door": "这是端的门的回答，函数没有运行。" }));
+    }
     let query = query.and_then(Value::as_object).map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), String::from))).collect()).unwrap_or_default();
     let call = Call { method: method.unwrap_or("GET").to_ascii_uppercase(), path: path.to_string(), query, body: body.unwrap_or(Value::Null), member };
     let out = run(conn, &name, &source, &call, true);

@@ -568,6 +568,14 @@ pub fn check(app: &App, conn: &Connection, end: &str) -> Result<Value, String> {
     }))
 }
 
+/// What a rendered page asks of the browser that the site's policy will not do, each with what to do about it:
+/// for `check_page`, which looks at one page.
+pub(crate) fn policy(html: &str, allowed: &[String]) -> Vec<Value> {
+    let mut p = Problems { list: vec![], unsure: vec![], seen: HashSet::new() };
+    page_source(&mut p, "", html, allowed);
+    p.list
+}
+
 /// What a page as rendered asks of the browser that the site's policy will not do.
 fn page_source(p: &mut Problems, file: &str, html: &str, allowed: &[String]) {
     let mut handlers: Vec<String> = vec![];
