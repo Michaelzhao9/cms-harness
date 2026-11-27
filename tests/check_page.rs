@@ -94,3 +94,50 @@ fn it_reads_the_draft_not_the_live_site() {
     file(&app, "index.html", "<!doctype html><title>第二版</title><h1>第二版</h1>");
     assert_eq!(check(&app, "/")["title"], "第二版");
 }
+
+#[test]
+fn a_link_the_template_wrote_is_read_as_the_browser_reads_it() {
+    let app = app();
+    // Template output writes a slash as an entity: the link is still /about.
+    file(&app, "index.html", "<!doctype html><title>首页</title><h1>首页</h1><a href=\"{{ '/about' }}\">关于</a> <a href=\"{{ '/nowhere' }}?x=1#top\">没有</a>");
+    file(&app, "about.html", "<!doctype html><title>关于</title><h1>关于</h1>");
+    let r = check(&app, "/");
+    assert_eq!(list(&r["broken_links"]), vec!["/nowhere"], "{r}");
+}
+
+#[test]
+fn what_the_site_will_not_run_is_not_a_pass() {
+    let app = app();
+    file(&app, "index.html", "<!doctype html><html lang=\"zh\"><head><meta name=\"viewport\" content=\"width=device-width\"><title>首页</title>\
+<script src=\"https://cdn.example.com/lib.js\"></script></head><body><h1>首页</h1><button onclick=\"go()\">去</button><script>function go() {}</script></body></html>");
+    let r = check(&app, "/");
+    assert_eq!(r["ok"], false, "script written into the page does not run on the live site: {r}");
+    let kinds: Vec<&str> = r["will_not_work"].as_array().unwrap().iter().map(|p| p["kind"].as_str().unwrap()).collect();
+    assert!(kinds.contains(&"inline_script") && kinds.contains(&"inline_handler") && kinds.contains(&"outside_script"), "{r}");
+    assert!(r["will_not_work"].as_array().unwrap().iter().all(|p| !p["fix"].as_str().unwrap_or_default().is_empty()), "{r}");
+
+    // The same page with its script in a file is a pass.
+    file(&app, "index.html", "<!doctype html><html lang=\"zh\"><head><meta name=\"viewport\" content=\"width=device-width\"><title>首页</title></head><body><h1>首页</h1><button id=\"go\">去</button><script src=\"/app.js\"></script></body></html>");
+    file(&app, "app.js", "document.getElementById('go').addEventListener('click', () => {})");
+    let r = check(&app, "/");
+    assert_eq!((r["ok"].as_bool(), r["will_not_work"].as_array().map(Vec::len)), (Some(true), Some(0)), "{r}");
+}
+
+#[test]
+fn a_page_is_checked_as_the_member_who_will_see_it_before_any_member_exists() {
+    let app = app();
+    ok(&app, &builder(), "set_member_login", json!({"enabled": true, "note": "登录"}));
+    ok(&app, &builder(), "set_end", json!({"name": "teacher", "title": "老师端", "enter": "member.kind == 'teacher'", "note": "老师端"}));
+    file(&app, "teacher/index.html", "<!doctype html><title>{{ member.class }} 班的作业</title><h1>{{ member.name }}</h1>");
+
+    // Nothing is published and nobody has signed up: the page is still seen as a teacher of class 3 would see it.
+    let r = ok(&app, &reader(), "check_page", json!({"path": "/teacher/", "member": {"name": "王老师", "kind": "teacher", "class": 3}}));
+    assert_eq!((r["title"].as_str(), r["door"].as_str()), (Some("3 班的作业"), Some("open")), "{r}");
+    assert_eq!(list(&r["headings"]), vec!["h1 王老师"]);
+    // What the door of the 端 would say to others.
+    let r = ok(&app, &reader(), "check_page", json!({"path": "/teacher/", "member": {"kind": "student"}}));
+    assert_eq!(r["door"], "refused", "{r}");
+    assert_eq!(check(&app, "/teacher/")["door"], "login");
+    file(&app, "index.html", "<!doctype html><title>首页</title><h1>首页</h1>");
+    assert_eq!(check(&app, "/")["door"], "open");
+}

@@ -111,8 +111,14 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
 /// The draft of the page (or file) at `path`, as the preview renders it: (status, body). For `check_page`, which
 /// looks at what was just written without a browser.
 pub fn draft(app: &App, conn: &Connection, path: &str) -> (u16, Vec<u8>) {
+    draft_as(app, conn, path, None)
+}
+
+/// `draft`, as a member would see the page (`member` as templates get it): a member who need not exist, so a
+/// page behind a login can be looked at before anything is published and anyone has signed up.
+pub fn draft_as(app: &App, conn: &Connection, path: &str, member: Option<Value>) -> (u16, Vec<u8>) {
     use futures_util::FutureExt;
-    let v = Visit { app, conn, mode: Mode::Preview, base: "", path, query: &[], if_none_match: None, framers: "'self'".into(), member: None, lang: crate::i18n::Lang::Zh,
+    let v = Visit { app, conn, mode: Mode::Preview, base: "", path, query: &[], if_none_match: None, framers: "'self'".into(), member, lang: crate::i18n::Lang::Zh,
         admin_url: "/admin".into(), host: String::new(), accept_language: String::new(), site: Default::default() };
     let resp = v.respond();
     let status = resp.status().as_u16();
