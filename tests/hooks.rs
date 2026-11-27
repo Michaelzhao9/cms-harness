@@ -42,6 +42,21 @@ fn what_a_destination_is_is_read_from_its_address() {
         ("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc", "wecom"),
         ("https://example.com/hook", "custom"),
         ("https://feishu.cn.example.com/hook", "custom"),
+        ("https://oapi.dingtalk.com/robot/send?access_token=abc", "dingtalk"),
+        ("https://hooks.slack.com/services/T0/B0/xyz", "slack"),
+        ("https://discord.com/api/webhooks/123/abc", "discord"),
+        ("https://discordapp.com/api/webhooks/123/abc", "discord"),
+        ("https://api.telegram.org/bot123:abc/sendMessage?chat_id=-1001", "telegram"),
+        ("https://default123.ab.environment.api.powerplatform.com:443/powerautomate/automations/direct/workflows/abc/triggers/manual/paths/invoke?sig=x", "teams"),
+        // The old Office 365 connectors were retired in May 2026: such an address is nobody's any more.
+        ("https://contoso.webhook.office.com/webhookb2/abc/IncomingWebhook/def/ghi", "custom"),
+        ("https://chat.googleapis.com/v1/spaces/AAA/messages?key=k&token=t", "gchat"),
+        ("https://api.day.app/devicekey", "bark"),
+        ("https://ntfy.sh/my-topic", "ntfy"),
+        ("https://sctapi.ftqq.com/SCT123.send", "serverchan"),
+        ("https://1234.push.ft07.com/send/sctp123.send", "serverchan"),
+        ("https://www.pushplus.plus/send?token=abc", "pushplus"),
+        ("https://discord.com.example.com/api/webhooks/1/2", "custom"),
     ] {
         assert_eq!(hooks::kind_of(url), kind, "{url}");
     }
@@ -51,7 +66,12 @@ fn what_a_destination_is_is_read_from_its_address() {
 fn each_service_gets_the_message_in_its_own_shape() {
     let data = json!({"collection": "messages", "id": 7});
     let body = |kind: &str, secret: Option<&str>| -> Value {
-        serde_json::from_str(&hooks::message(kind, secret, "青山中学", "submit", "「留言」有一条新提交", &data, 1_700_000_000).body).unwrap()
+        let url = match kind {
+            "feishu" => "https://open.feishu.cn/open-apis/bot/v2/hook/abc",
+            "wecom" => "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+            _ => "https://example.com/hook",
+        };
+        serde_json::from_str(&hooks::message(url, secret, "青山中学", "submit", "「留言」有一条新提交", &data, 1_700_000_000).body).unwrap()
     };
     assert_eq!(body("feishu", None), json!({"msg_type": "text", "content": {"text": "【青山中学】「留言」有一条新提交"}}));
     assert_eq!(
@@ -62,9 +82,9 @@ fn each_service_gets_the_message_in_its_own_shape() {
     assert_eq!(body("wecom", Some("unused")), json!({"msgtype": "text", "text": {"content": "【青山中学】「留言」有一条新提交"}}));
     assert_eq!(body("custom", None), json!({"event": "submit", "text": "「留言」有一条新提交", "data": data, "site": "青山中学", "at": 1_700_000_000}));
 
-    let plain = hooks::message("custom", None, "青山中学", "submit", "x", &data, 1_700_000_000);
+    let plain = hooks::message("https://example.com/hook", None, "青山中学", "submit", "x", &data, 1_700_000_000);
     assert!(!plain.headers.iter().any(|(k, _)| k.contains("Signature")), "no secret, no signature");
-    let signed = hooks::message("custom", Some("sec-123"), "青山中学", "submit", "x", &data, 1_700_000_000);
+    let signed = hooks::message("https://example.com/hook", Some("sec-123"), "青山中学", "submit", "x", &data, 1_700_000_000);
     let header = |name: &str| signed.headers.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone()).unwrap_or_default();
     assert_eq!((header("X-Harness-Event"), header("X-Harness-Timestamp")), ("submit".to_string(), "1700000000".to_string()));
     let expected = hex::encode(hooks::hmac(b"sec-123", format!("1700000000.{}", signed.body).as_bytes()));
@@ -235,4 +255,62 @@ async fn messages_are_sent_one_at_a_time_and_never_into_the_private_network() {
     assert_eq!(got.recv().await.unwrap().2["event"], "test");
     let (s, _, page) = post_form(&app, &format!("/admin/settings/hooks/{bad}/test"), Some(&session), &[]).await;
     assert!(s == StatusCode::BAD_REQUEST && page.contains("500"), "a test that failed says why: {s}");
+}
+
+#[test]
+fn many_services_each_get_the_message_in_their_own_shape() {
+    let data = json!({"collection": "messages", "id": 7});
+    let at = 1_700_000_000u64;
+    let m = |url: &str, secret: Option<&str>| hooks::message(url, secret, "青山中学", "submit", "「留言」有一条新提交", &data, at);
+    let body = |url: &str| -> Value { serde_json::from_str(&m(url, None).body).unwrap() };
+    let headed = "【青山中学】「留言」有一条新提交";
+
+    assert_eq!(body("https://oapi.dingtalk.com/robot/send?access_token=abc"), json!({"msgtype": "text", "text": {"content": headed}}));
+    assert_eq!(body("https://hooks.slack.com/services/T0/B0/xyz"), json!({"text": headed}));
+    assert_eq!(body("https://discord.com/api/webhooks/123/abc"), json!({"content": headed}));
+    assert_eq!(body("https://chat.googleapis.com/v1/spaces/AAA/messages?key=k&token=t"), json!({"text": headed}));
+    let bark = m("https://api.day.app/devicekey/", None);
+    assert_eq!(serde_json::from_str::<Value>(&bark.body).unwrap(), json!({"device_key": "devicekey", "title": "青山中学", "body": "「留言」有一条新提交"}));
+    assert_eq!(bark.url.as_deref(), Some("https://api.day.app/push"));
+    assert_eq!(body("https://sctapi.ftqq.com/SCT123.send"), json!({"title": "青山中学", "desp": "「留言」有一条新提交"}));
+
+    // A card for the Teams workflow, which takes nothing simpler.
+    let card = body("https://default123.ab.environment.api.powerplatform.com:443/powerautomate/automations/direct/workflows/abc/triggers/manual/paths/invoke?sig=x");
+    assert_eq!(card["type"], "message");
+    assert_eq!((card["attachments"][0]["content"]["type"].as_str(), card["attachments"][0]["content"]["version"].as_str()), (Some("AdaptiveCard"), Some("1.2")));
+    assert_eq!(card["attachments"][0]["contentType"], "application/vnd.microsoft.card.adaptive");
+    assert_eq!(card["attachments"][0]["content"]["body"][0]["text"], headed);
+
+    // What these services read from the address goes where they want it.
+    let tg = m("https://api.telegram.org/bot123:abc/sendMessage?chat_id=-1001", None);
+    assert_eq!(serde_json::from_str::<Value>(&tg.body).unwrap(), json!({"chat_id": -1001, "text": headed}), "a numbered chat is a number");
+    let named = m("https://api.telegram.org/bot123:abc/sendMessage?chat_id=@school", None);
+    assert_eq!(serde_json::from_str::<Value>(&named.body).unwrap()["chat_id"], "@school");
+    assert_eq!(tg.url.as_deref(), Some("https://api.telegram.org/bot123:abc/sendMessage"));
+    let ntfy = m("https://ntfy.sh/my-topic", None);
+    assert_eq!(serde_json::from_str::<Value>(&ntfy.body).unwrap(), json!({"topic": "my-topic", "title": "青山中学", "message": "「留言」有一条新提交"}));
+    assert_eq!(ntfy.url.as_deref(), Some("https://ntfy.sh/"));
+    let pp = m("https://www.pushplus.plus/send?token=abc", None);
+    assert_eq!(serde_json::from_str::<Value>(&pp.body).unwrap(), json!({"token": "abc", "title": "青山中学", "content": "「留言」有一条新提交", "template": "txt"}));
+
+    // 钉钉's 加签: the time in milliseconds and the signature go into the address.
+    let plain = m("https://oapi.dingtalk.com/robot/send?access_token=abc", None);
+    assert_eq!(plain.url, None, "no secret, the address as it is");
+    let signed = m("https://oapi.dingtalk.com/robot/send?access_token=abc", Some("SECabc"));
+    let ms = at * 1000;
+    let sign = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, hooks::hmac(b"SECabc", format!("{ms}\nSECabc").as_bytes()));
+    let url = reqwest::Url::parse(signed.url.as_deref().expect("a signed address")).unwrap();
+    let q = |k: &str| url.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned());
+    assert_eq!((q("access_token"), q("timestamp"), q("sign")), (Some("abc".into()), Some(ms.to_string()), Some(sign)));
+
+    // Server酱 cuts a title at 32 characters itself; 企业微信 refuses a text over 2048 bytes.
+    let sc = hooks::message("https://sctapi.ftqq.com/SCT123.send", None, &"名".repeat(40), "notify", "x", &data, at);
+    assert_eq!(serde_json::from_str::<Value>(&sc.body).unwrap()["title"].as_str().unwrap().chars().count(), 32);
+    let wecom = hooks::message("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc", None, "站", "notify", &"长".repeat(2000), &data, at);
+    let sent = serde_json::from_str::<Value>(&wecom.body).unwrap()["text"]["content"].as_str().unwrap().to_string();
+    assert!(sent.len() <= 2048 && sent.starts_with("【站】长"), "{} bytes", sent.len());
+
+    // A long message is cut to what the service takes.
+    let long = hooks::message("https://discord.com/api/webhooks/123/abc", None, "站", "notify", &"长".repeat(3000), &data, at);
+    assert!(serde_json::from_str::<Value>(&long.body).unwrap()["content"].as_str().unwrap().chars().count() <= 2000);
 }

@@ -47,17 +47,30 @@ pub fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
     Sha256::new().chain_update(block.map(|b| b ^ 0x5c)).chain_update(inner).finalize().into()
 }
 
-/// `feishu`, `wecom` or `custom`, by the host of the address.
-// ponytail: a privately deployed 飞书 has a host of its own and is taken for `custom`; add a choice in the form then.
+/// What an address is, read from the address itself: a group robot or push service that wants the message in a
+/// shape of its own, or `custom` for anything else (the event as JSON).
+// ponytail: a privately deployed 飞书, Mattermost or ntfy has a host of its own and is taken for `custom`; add a
+// choice in the form when someone needs it.
 pub fn kind_of(url: &str) -> &'static str {
-    let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).unwrap_or_default();
+    let parsed = reqwest::Url::parse(url).ok();
+    let host = parsed.as_ref().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).unwrap_or_default();
+    let path = parsed.as_ref().map(|u| u.path().to_string()).unwrap_or_default();
     let under = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
-    if under("feishu.cn") || under("larksuite.com") {
-        "feishu"
-    } else if host == "qyapi.weixin.qq.com" {
-        "wecom"
-    } else {
-        "custom"
+    match () {
+        _ if under("feishu.cn") || under("larksuite.com") => "feishu",
+        _ if host == "qyapi.weixin.qq.com" => "wecom",
+        _ if host == "oapi.dingtalk.com" => "dingtalk",
+        _ if host == "hooks.slack.com" => "slack",
+        _ if (under("discord.com") || under("discordapp.com")) && path.starts_with("/api/webhooks/") => "discord",
+        _ if host == "api.telegram.org" => "telegram",
+        // A Teams workflow. The Office 365 connectors (webhook.office.com) were retired in May 2026.
+        _ if under("api.powerplatform.com") => "teams",
+        _ if host == "chat.googleapis.com" => "gchat",
+        _ if host == "api.day.app" => "bark",
+        _ if host == "ntfy.sh" => "ntfy",
+        _ if host == "sctapi.ftqq.com" || under("push.ft07.com") => "serverchan",
+        _ if under("pushplus.plus") => "pushplus",
+        _ => "custom",
     }
 }
 
@@ -65,6 +78,16 @@ fn label(kind: &str) -> &'static str {
     match kind {
         "feishu" => "飞书",
         "wecom" => "企业微信",
+        "dingtalk" => "钉钉",
+        "slack" => "Slack",
+        "discord" => "Discord",
+        "telegram" => "Telegram",
+        "teams" => "Teams",
+        "gchat" => "Google Chat",
+        "bark" => "Bark",
+        "ntfy" => "ntfy",
+        "serverchan" => "Server酱",
+        "pushplus" => "PushPlus",
         _ => "自定义",
     }
 }
@@ -157,33 +180,107 @@ pub fn fire(conn: &Connection, event: &str, text: &str, data: Value) {
 pub struct Message {
     pub body: String,
     pub headers: Vec<(&'static str, String)>,
+    /// Where it goes, when that is not the stored address as it is (a signature in the query, another path).
+    pub url: Option<String>,
 }
 
-/// The request for one message. 飞书 and 企业微信 get a line of text headed by the site's name; an address of the
-/// builder's own gets the event as JSON, signed with the secret when there is one (`sha256=` and the HMAC-SHA256 of
-/// `<timestamp>.<body>`, so a copy of an old request does not pass for a new one).
-pub fn message(kind: &str, secret: Option<&str>, site: &str, event: &str, text: &str, data: &Value, now: u64) -> Message {
+/// The request for one message. A group robot or push service gets a line of text headed by the site's name, in the
+/// shape that service takes; an address of the builder's own gets the event as JSON, signed with the secret when
+/// there is one (`sha256=` and the HMAC-SHA256 of `<timestamp>.<body>`, so a copy of an old request does not pass
+/// for a new one).
+pub fn message(url: &str, secret: Option<&str>, site: &str, event: &str, text: &str, data: &Value, now: u64) -> Message {
     let headed = format!("【{site}】{text}");
-    match kind {
+    let b64 = |bytes: [u8; 32]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let plain = |body: Value| Message { url: None, body: body.to_string(), headers: vec![] };
+    let parsed = reqwest::Url::parse(url).ok();
+    let query = |key: &str| parsed.as_ref().and_then(|u| u.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned())).unwrap_or_default();
+    match kind_of(url) {
         "feishu" => {
             let mut body = json!({ "msg_type": "text", "content": { "text": headed } });
             if let Some(secret) = secret {
                 // 飞书's 签名校验: the key is the time and the secret, the message is empty.
                 body["timestamp"] = json!(now.to_string());
-                body["sign"] = json!(base64::engine::general_purpose::STANDARD.encode(hmac(format!("{now}\n{secret}").as_bytes(), b"")));
+                body["sign"] = json!(b64(hmac(format!("{now}\n{secret}").as_bytes(), b"")));
             }
-            Message { body: body.to_string(), headers: vec![] }
+            plain(body)
         }
-        "wecom" => Message { body: json!({ "msgtype": "text", "text": { "content": headed } }).to_string(), headers: vec![] },
+        // 企业微信 refuses a text over 2048 bytes.
+        "wecom" => plain(json!({ "msgtype": "text", "text": { "content": cut_bytes(&headed, 2048) } })),
+        "dingtalk" => {
+            let mut m = plain(json!({ "msgtype": "text", "text": { "content": headed } }));
+            if let (Some(secret), Some(mut to)) = (secret, parsed.clone()) {
+                // 钉钉's 加签: the time in milliseconds and the secret, signed with the secret, go into the address.
+                let ms = now * 1000;
+                to.query_pairs_mut().append_pair("timestamp", &ms.to_string()).append_pair("sign", &b64(hmac(secret.as_bytes(), format!("{ms}\n{secret}").as_bytes())));
+                m.url = Some(to.into());
+            }
+            m
+        }
+        "slack" | "gchat" => plain(json!({ "text": headed })),
+        "discord" => plain(json!({ "content": cut(&headed, 2000) })),
+        "telegram" => {
+            // The chat is named in the address the builder pasted; the API wants it beside the text.
+            let chat = query("chat_id");
+            let chat = chat.parse::<i64>().map_or_else(|_| json!(chat), |n| json!(n));
+            let mut m = plain(json!({ "chat_id": chat, "text": cut(&headed, 4096) }));
+            m.url = parsed.clone().map(|mut u| {
+                u.set_query(None);
+                u.into()
+            });
+            m
+        }
+        // A Teams workflow takes nothing simpler than a card.
+        "teams" => plain(json!({ "type": "message", "attachments": [{ "contentType": "application/vnd.microsoft.card.adaptive", "contentUrl": null, "content": {
+            "$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "type": "AdaptiveCard", "version": "1.2",
+            "body": [{ "type": "TextBlock", "text": headed, "wrap": true }] } }] })),
+        "bark" => {
+            // The app shows `https://api.day.app/<key>/…`; a message is posted to `/push` with the key inside it.
+            let key = parsed.as_ref().and_then(|u| u.path_segments().and_then(|mut s| s.next().map(String::from))).unwrap_or_default();
+            let mut m = plain(json!({ "device_key": key, "title": site, "body": text }));
+            m.url = parsed.clone().map(|mut u| {
+                u.set_path("/push");
+                u.set_query(None);
+                u.into()
+            });
+            m
+        }
+        "ntfy" => {
+            // As JSON a message is posted to the server itself, the topic inside it.
+            let topic = parsed.as_ref().and_then(|u| u.path_segments().and_then(|mut s| s.next().map(String::from))).unwrap_or_default();
+            let mut m = plain(json!({ "topic": topic, "title": site, "message": text }));
+            m.url = parsed.clone().map(|mut u| {
+                u.set_path("/");
+                u.set_query(None);
+                u.into()
+            });
+            m
+        }
+        "serverchan" => plain(json!({ "title": cut(site, 32), "desp": text })),
+        // Without a template PushPlus reads the content as HTML.
+        "pushplus" => plain(json!({ "token": query("token"), "title": site, "content": text, "template": "txt" })),
         _ => {
             let body = json!({ "event": event, "text": text, "data": data, "site": site, "at": now }).to_string();
             let mut headers = vec![("X-Harness-Event", event.to_string()), ("X-Harness-Timestamp", now.to_string())];
             if let Some(secret) = secret {
                 headers.push(("X-Harness-Signature", format!("sha256={}", hex::encode(hmac(secret.as_bytes(), format!("{now}.{body}").as_bytes())))));
             }
-            Message { body, headers }
+            Message { url: None, body, headers }
         }
     }
+}
+
+/// At most `max` characters of a text: what a service takes in one message.
+fn cut(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+/// At most `max` bytes of a text, ending on a whole character.
+fn cut_bytes(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// Whether the other side took the message. The robots answer 200 to almost anything and say no in the body.
@@ -192,21 +289,26 @@ fn judge(kind: &str, status: u16, reply: &str) -> Result<(), String> {
         return Err(format!("对方返回 {status}：{}", short(reply.trim(), 200)));
     }
     let v: Value = serde_json::from_str(reply).unwrap_or(Value::Null);
-    let code = match kind {
-        "feishu" => v.get("code").or_else(|| v.get("StatusCode")),
-        "wecom" => v.get("errcode"),
-        _ => return Ok(()),
+    let took = match kind {
+        "feishu" => v.get("code").or_else(|| v.get("StatusCode")).and_then(Value::as_i64) == Some(0),
+        // 钉钉's own sample writes the code as "0".
+        "wecom" | "dingtalk" => v["errcode"].as_i64() == Some(0) || v["errcode"] == "0",
+        "serverchan" => v["code"].as_i64() == Some(0),
+        "bark" | "pushplus" => v["code"].as_i64() == Some(200),
+        "telegram" => v["ok"] == true,
+        _ => true,
     };
-    match code.and_then(Value::as_i64) {
-        Some(0) => Ok(()),
-        _ => Err(format!("{}没有收下：{}", label(kind), short(reply.trim(), 200))),
+    if took {
+        Ok(())
+    } else {
+        Err(format!("{}没有收下：{}", label(kind), short(reply.trim(), 200)))
     }
 }
 
 /// Posts one message. The name is resolved here, every address it has must be public, and the connection goes to
 /// the address that was checked; a redirect is not followed.
 async fn post(kind: &str, url: &str, m: Message) -> Result<(), String> {
-    let url = reqwest::Url::parse(url).map_err(|_| "地址不对。".to_string())?;
+    let url = reqwest::Url::parse(m.url.as_deref().unwrap_or(url)).map_err(|_| "地址不对。".to_string())?;
     let host = url.host_str().ok_or("地址里没有主机名。")?.to_string();
     let port = url.port_or_known_default().unwrap_or(443);
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.trim_matches(|c| c == '[' || c == ']'), port)).await.map_err(|e| format!("找不到“{host}”：{e}"))?.collect();
@@ -297,7 +399,7 @@ pub async fn deliver_due(app: &Shared) -> usize {
             Some(path) => format!("{}\n{admin}{path}", d.text),
             None => d.text.clone(),
         };
-        post(&d.kind, &d.url, message(&d.kind, d.secret.as_deref(), &site, &d.event, &text, &d.data, now()))
+        post(&d.kind, &d.url, message(&d.url, d.secret.as_deref(), &site, &d.event, &text, &d.data, now()))
     });
     let sent = futures_util::future::join_all(sending).await;
     let (a, n) = (app.clone(), due.len());
@@ -327,7 +429,7 @@ pub async fn test(app: &Shared, id: i64) -> Result<(), String> {
         row.map(|r| (r, a.name(&conn, false))).map_err(|_| "没有这个去处，可能已经删掉了。".to_string())
     });
     let ((kind, url, secret), site) = read.await.map_err(|e| e.to_string())??;
-    let sent = post(&kind, &url, message(&kind, secret.as_deref(), &site, "test", "这是一条测试消息：通知已经接通。", &json!({}), now())).await;
+    let sent = post(&kind, &url, message(&url, secret.as_deref(), &site, "test", "这是一条测试消息：通知已经接通。", &json!({}), now())).await;
     let (a, kept) = (app.clone(), sent.clone());
     let _ = tokio::task::spawn_blocking(move || mark(&a.conn(), id, &kept)).await;
     sent
@@ -359,6 +461,16 @@ mod tests {
         assert!(judge("wecom", 200, r#"{"errcode":0,"errmsg":"ok"}"#).is_ok());
         assert!(judge("wecom", 200, r#"{"errcode":93000,"errmsg":"invalid webhook url"}"#).unwrap_err().contains("93000"));
         assert!(judge("wecom", 200, "<html>").is_err(), "not the robot's answer at all");
+        assert!(judge("dingtalk", 200, r#"{"errcode":0,"errmsg":"ok"}"#).is_ok());
+        assert!(judge("dingtalk", 200, r#"{"errcode":"0","errmsg":"ok"}"#).is_ok());
+        assert!(judge("dingtalk", 200, r#"{"errcode":310000,"errmsg":"sign not match"}"#).unwrap_err().contains("钉钉"));
+        assert!(judge("telegram", 200, r#"{"ok":true,"result":{}}"#).is_ok());
+        assert!(judge("bark", 200, r#"{"code":200,"message":"success"}"#).is_ok());
+        assert!(judge("bark", 200, r#"{"code":400,"message":"failed"}"#).is_err());
+        assert!(judge("serverchan", 200, r#"{"code":0,"message":""}"#).is_ok());
+        assert!(judge("pushplus", 200, r#"{"code":900,"msg":"token 不正确"}"#).is_err());
+        assert!(judge("slack", 200, "ok").is_ok());
+        assert!(judge("discord", 204, "").is_ok());
         assert!(judge("custom", 204, "").is_ok());
         assert!(judge("custom", 500, "boom").unwrap_err().contains("500"));
     }

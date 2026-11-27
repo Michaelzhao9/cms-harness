@@ -191,7 +191,7 @@
 <div class="set-body">
 {% if saved == "hook" %}<p class="note good" role="status">{{ "加好了。点「发送测试」，看看群里收不收得到。"|t }}</p>{% endif %}
 {% if saved == "hooksent" %}<p class="note good" role="status">{{ "测试消息发出去了，去群里看一眼。"|t }}</p>{% endif %}
-<p class="lede">{{ "有人提交了内容、发布了修改时，往群里发一条消息。把飞书或企业微信群机器人的 Webhook 地址贴进来就行，也可以填你自己的地址。"|t }}</p>
+<p class="lede">{{ "有人提交了内容、发布了修改时，往群里或手机上发一条消息。把地址贴进来就行，是哪一家从地址上认：飞书、企业微信、钉钉、Slack、Discord、Telegram、Teams、Google Chat，还有 Bark、ntfy、Server酱、PushPlus。别的服务填你自己的地址。"|t }}</p>
 {% if hooks.list -%}
 <ul class="skills">
 {% for h in hooks.list -%}
@@ -206,7 +206,7 @@
 <form class="fields" method="post" action="/admin/settings/hooks">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <div class="fd"><label class="lb" for="h-url">{{ "Webhook 地址"|t }}</label><input class="in mono" id="h-url" type="url" name="url" required autocomplete="off" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/…"></div>
-<div class="fd"><label class="lb" for="h-secret">{{ "签名密钥"|t }}<span class="req">{{ "机器人开了签名校验才填"|t }}</span></label><input class="in" id="h-secret" type="password" name="secret" autocomplete="off"></div>
+<div class="fd"><label class="lb" for="h-secret">{{ "签名密钥"|t }}<span class="req">{{ "飞书、钉钉的机器人开了签名（加签）才填"|t }}</span></label><input class="in" id="h-secret" type="password" name="secret" autocomplete="off"></div>
 <fieldset><legend class="lb">{{ "什么时候发"|t }}</legend>
 {% for e in hooks.events %}<label class="check"><input type="checkbox" name="event" value="{{ e.key }}"{% if e.on %} checked{% endif %}>{{ e.name|t }}</label>
 {% endfor %}</fieldset>
@@ -215,6 +215,11 @@
 <details class="byname"><summary class="txt">{{ "地址从哪里来？"|t }}</summary>
 <p class="small">{{ "飞书：群设置 → 群机器人 → 添加机器人 → 自定义机器人，复制 Webhook 地址。"|t }}</p>
 <p class="small">{{ "企业微信：群聊右上角 → 添加群机器人，复制 Webhook 地址。"|t }}</p>
+<p class="small">{{ "钉钉：群设置 → 机器人 → 添加机器人 → 自定义，安全设置选「加签」，复制 Webhook 地址，密钥填在上面。"|t }}</p>
+<p class="small">{{ "Slack、Discord、Google Chat：在频道或群的设置里添加 Incoming Webhook，复制它给的地址。"|t }}</p>
+<p class="small">{{ "Teams：在频道里用「工作流」新建「收到 Teams webhook 请求时」，复制它给的地址（旧的连接器地址已经停用）。"|t }}</p>
+<p class="small">{{ "Telegram：https://api.telegram.org/bot<机器人的 token>/sendMessage?chat_id=<群或人的编号>"|t }}</p>
+<p class="small">{{ "Bark、ntfy（ntfy.sh）、Server酱、PushPlus：填它们给你的推送地址（带着你的 key、主题或 token）。"|t }}</p>
 <p class="small">{{ "自己的地址：会收到一个 JSON（event、text、data、site、at）。填了签名密钥，请求头 X-Harness-Signature 是 sha256= 加上 HMAC-SHA256(密钥, 时间戳.正文)。"|t }}</p></details>
 </div>
 </details>
