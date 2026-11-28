@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Target {
     Collection(String),
     Record(i64),
@@ -902,9 +902,12 @@ fn verify(conn: &Connection, renewed: &[String], released: &[(i64, String)], pro
     Ok(())
 }
 
-/// `check_unique` for live records at once, `docs` being their live copies: for each unique field, the records of
-/// `docs` that share its value with another live record, a query for each five hundred.
+/// `check_unique` for live records at once, `docs` being their live copies: for each unique field and each five
+/// hundred records, the live records holding any of their values, looked up by those values. (A join of the table
+/// to itself would say the same, but in a release that has just put thousands of records live Postgres takes the
+/// table for nearly empty and compares every record with every other.)
 fn unique_among(conn: &Connection, def: &CollectionDef, docs: &[(i64, Value)], problems: &mut Vec<String>) -> Result<(), String> {
+    use crate::query::Kind;
     let fields: Vec<_> = def.fields.iter().filter(|f| f.unique).collect();
     if fields.is_empty() || docs.is_empty() {
         return Ok(());
@@ -912,25 +915,47 @@ fn unique_among(conn: &Connection, def: &CollectionDef, docs: &[(i64, Value)], p
     if !crate::schema::valid_name(&def.name) || fields.iter().any(|f| !crate::schema::valid_name(&f.name)) {
         return Err(format!("集合“{}”的名字或字段名不合法，无法检查唯一性。", def.name));
     }
+    // A value as both engines compare it: a number by what it is worth, so 5 and 5.0 are the same.
+    let key = |v: &Value| match v {
+        Value::String(s) => Some(format!("s{s}")),
+        Value::Number(n) => n.as_f64().map(|f| format!("n{f}")),
+        Value::Bool(b) => Some(format!("b{b}")),
+        _ => None,
+    };
     let c = &def.name;
     let mut failed = std::collections::HashSet::new();
     for f in fields {
-        let on = |col: &str| crate::query::field(conn.engine(), col, &f.name, crate::query::Kind::of(f));
-        let (a, b) = (on("a.published"), on("b.published"));
-        let held: Vec<&(i64, Value)> = docs.iter().filter(|(id, doc)| !failed.contains(id) && doc.get(&f.name).and_then(crate::query::to_sql).is_some()).collect();
+        let kind = Kind::of(f);
+        let on = crate::query::field(conn.engine(), "published", &f.name, kind);
+        // Only values of the field's own kind: anything else the field checks have already reported.
+        let held: Vec<(i64, &Value, Sql)> = docs
+            .iter()
+            .filter(|(id, _)| !failed.contains(id))
+            .filter_map(|(id, doc)| {
+                let v = doc.get(&f.name)?;
+                let fits = matches!((kind, v), (Kind::Text, Value::String(_)) | (Kind::Number, Value::Number(_)) | (Kind::Truth, Value::Bool(_)));
+                fits.then(|| crate::query::to_sql(v)).flatten().map(|sql| (*id, doc, sql))
+            })
+            .collect();
+        let fail = |e: crate::db::Error| format!("检查字段“{}”是否唯一失败：{e}", f.name);
         for some in held.chunks(500) {
-            let list = some.iter().map(|(id, _)| id.to_string()).collect::<Vec<_>>().join(", ");
-            let sql = format!(
-                "SELECT a.id, min(b.id) FROM records a JOIN records b ON b.collection = '{c}' AND b.published IS NOT NULL AND b.id <> a.id AND {b} = {a} \
-                 WHERE a.collection = '{c}' AND a.published IS NOT NULL AND a.id IN ({list}) GROUP BY a.id"
-            );
-            let fail = |e: crate::db::Error| format!("检查字段“{}”是否唯一失败：{e}", f.name);
+            let marks = (1..=some.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
+            let sql = format!("SELECT id, published FROM records WHERE collection = '{c}' AND published IS NOT NULL AND {on} IN ({marks})");
             let mut stmt = conn.prepare(&sql).map_err(fail)?;
-            let pairs: HashMap<i64, i64> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
-            for (id, doc) in some {
-                if let Some(other) = pairs.get(id) {
+            let values: Vec<Sql> = some.iter().map(|(_, _, v)| v.clone()).collect();
+            let rows: Vec<(i64, String)> = stmt.query_map(values, |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
+            let mut holders: HashMap<String, Vec<i64>> = HashMap::new();
+            for (id, json) in rows {
+                let doc: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
+                if let Some(k) = doc.get(&f.name).and_then(key) {
+                    holders.entry(k).or_default().push(id);
+                }
+            }
+            for (id, doc, _) in some {
+                let other = doc.get(&f.name).and_then(key).and_then(|k| holders.get(&k)).and_then(|ids| ids.iter().filter(|o| *o != id).min().copied());
+                if let Some(other) = other {
                     failed.insert(*id);
-                    problems.push(format!("record:{id}：{}", taken(f, doc, *other)));
+                    problems.push(format!("record:{id}：{}", taken(f, doc, other)));
                 }
             }
         }
@@ -1089,8 +1114,9 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
     let mut chosen: Vec<Target> = match only {
         Some([]) => return Err("targets 是空的：请列出要发布的对象，或去掉 targets 来发布全部。".into()),
         Some(list) => {
+            let waiting: std::collections::HashSet<&Target> = all.iter().collect();
             for t in list {
-                if !all.contains(t) {
+                if !waiting.contains(t) {
                     return Err(format!("“{t}”没有待发布的改动：请先用 list_pending 查看有哪些。"));
                 }
                 if !may_publish(actor, t) {
@@ -1098,7 +1124,8 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
                     return Err(format!("“{}”没有权限发布“{t}”：需要 {own} 和 publish 权限。", actor.name));
                 }
             }
-            all.iter().filter(|t| list.contains(t)).cloned().collect()
+            let listed: std::collections::HashSet<&Target> = list.iter().collect();
+            all.iter().filter(|t| listed.contains(t)).cloned().collect()
         }
         None => {
             let (mine, rest): (Vec<Target>, Vec<Target>) = all.into_iter().partition(|t| may_publish(actor, t));
@@ -1110,15 +1137,22 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
     // one that is deleted and not being restored here, or one whose deletion is part of this release.
     // Record deletions are never held back.
     let mut stranded: Vec<(Target, String)> = vec![];
+    // Every record's collection and draft read together, and each collection once.
+    let ids: Vec<i64> = chosen.iter().filter_map(|t| if let Target::Record(id) = t { Some(*id) } else { None }).collect();
+    let rows = by_ids(conn, &ids, "SELECT id, collection, draft_deleted, draft FROM records", "", |r| {
+        Ok((r.get(0)?, (r.get::<_, String>(1)?, r.get::<_, bool>(2)?, r.get::<_, Option<String>>(3)?)))
+    })
+    .map_err(|e| format!("读取待发布的记录失败：{e}"))?;
+    let releasing: std::collections::HashSet<&str> = chosen.iter().filter_map(|t| if let Target::Collection(n) = t { Some(n.as_str()) } else { None }).collect();
+    let mut colls: HashMap<String, Option<CollRow>> = HashMap::new();
     for t in &chosen {
         let Target::Record(id) = t else { continue };
-        let row: Option<(String, bool, Option<String>)> = conn
-            .query_row("SELECT collection, draft_deleted, draft FROM records WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()
-            .map_err(|e| db(t, e))?;
-        let Some((collection, deleting, draft)) = row else { continue };
-        let Some(c) = coll_row(conn, &collection)? else { continue };
-        let in_release = chosen.contains(&Target::Collection(collection.clone()));
+        let Some((collection, deleting, draft)) = rows.get(id).cloned() else { continue };
+        if !colls.contains_key(&collection) {
+            colls.insert(collection.clone(), coll_row(conn, &collection)?);
+        }
+        let Some(Some(c)) = colls.get(&collection) else { continue };
+        let in_release = releasing.contains(collection.as_str());
         let gone_after = if in_release { c.draft_deleted } else { c.deleted };
         let unborn = !in_release && c.published.is_none();
         // On "publish everything", a draft written for a pending definition that is not part of this release
@@ -1148,7 +1182,8 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
             });
         }
     }
-    chosen.retain(|t| !stranded.iter().any(|(s, _)| s == t));
+    let held_back: std::collections::HashSet<&Target> = stranded.iter().map(|(t, _)| t).collect();
+    chosen.retain(|t| !held_back.contains(t));
     let held: Vec<String> = stranded.iter().map(|(t, _)| t.to_string()).collect();
     if chosen.is_empty() {
         let mut why = vec![];
@@ -1273,13 +1308,16 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
         }
     }
     let clear = "draft = NULL, draft_actor = NULL, draft_note = NULL, draft_deleted = 0";
+    // By id, not by a join to the values: in a release that puts thousands live Postgres takes the table for nearly
+    // empty, and a join would read the whole of it for each record.
     for some in queued.chunks(500) {
-        let marks = (0..some.len()).map(|i| format!("(?{}, ?{})", 2 * i + 1, 2 * i + 2)).collect::<Vec<_>>().join(", ");
-        let values: Vec<Sql> = some.iter().flat_map(|(id, doc)| [Sql::Integer(*id), doc.clone().map_or(Sql::Null, Sql::Text)]).collect();
+        let cases = some.iter().enumerate().map(|(i, (id, _))| format!("WHEN {id} THEN ?{}", i + 1)).collect::<Vec<_>>().join(" ");
+        let ids = some.iter().map(|(id, _)| id.to_string()).collect::<Vec<_>>().join(", ");
+        let values: Vec<Sql> = some.iter().map(|(_, doc)| doc.clone().map_or(Sql::Null, Sql::Text)).collect();
         tx.execute(
             &format!(
-                "WITH v(id, doc) AS (VALUES {marks}) UPDATE records SET published = v.doc, slug = coalesce(draft_slug, slug), draft_slug = NULL, draft_base = NULL, \
-                 owner = coalesce(draft_owner, owner), draft_owner = NULL, {clear}, updated_at = datetime('now') FROM v WHERE records.id = v.id"
+                "UPDATE records SET published = CASE id {cases} END, slug = coalesce(draft_slug, slug), draft_slug = NULL, draft_base = NULL, \
+                 owner = coalesce(draft_owner, owner), draft_owner = NULL, {clear}, updated_at = datetime('now') WHERE id IN ({ids})"
             ),
             values,
         )
