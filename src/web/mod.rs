@@ -107,6 +107,7 @@ pub fn router(app: Shared) -> Router {
         .route("/account/{which}", get(site::serve).post(members::form))
         .route("/{collection}/new", get(site::serve).post(members::submit_form).layer(DefaultBodyLimit::max(crate::access::MAX_SUBMIT_BYTES)))
         .route("/api/v1/members/me", get(members::me))
+        .route("/api/v1/members/upload", post(members::upload).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
         .route("/api/v1/members/{which}", post(members::api))
         .fallback(site::serve)
         .with_state(app)

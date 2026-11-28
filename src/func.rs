@@ -572,6 +572,7 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
                     .query_row("INSERT INTO records(collection, published, owner, submitted_at) VALUES (?1, ?2, ?3, datetime('now')) RETURNING id", params![def.name, doc.to_string(), owner], |r| r.get(0))
                     .map_err(db)?;
                 crate::routes::assign(conn, &def, id, &doc)?;
+                crate::media::note_uses(conn, id, Some(&doc.to_string()))?;
                 access::history(conn, &def, actor, id, Some(&doc.to_string()), None, "函数写入")?;
                 Ok(id)
             };
@@ -608,6 +609,7 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
                 d.to_string()
             });
             conn.execute("UPDATE records SET published = ?2, draft = coalesce(?3, draft), updated_at = datetime('now') WHERE id = ?1", params![id, doc.to_string(), pending]).map_err(db)?;
+            crate::media::note_uses(conn, id, Some(&doc.to_string()))?;
             access::history(conn, &def, actor, id, Some(&doc.to_string()), Some(&text), "函数修改")?;
             Ok(json!(id))
         }
