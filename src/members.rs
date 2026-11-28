@@ -226,12 +226,11 @@ pub fn dummy_hash() -> &'static str {
 
 /// Opens the session when the password matched. Unknown email and wrong password get the same message; the
 /// failure was already counted by `login_begin`.
-pub fn login_finish(conn: &Connection, email: &str, attempt: Attempt, ok: bool) -> Result<String, String> {
-    let email = auth::normalize_email(email);
+pub fn login_finish(conn: &Connection, _email: &str, attempt: Attempt, ok: bool) -> Result<String, String> {
     match attempt.found {
         Some((id, _, status)) if ok && status == "active" => {
-            conn.execute("DELETE FROM member_attempts WHERE key = ?1 OR rowid IN (?2, ?3)", params![format!("login:email:{email}"), attempt.rows[0], attempt.rows[1]])
-                .map_err(db)?;
+            // Only this attempt's own rows: the email's line stays as the guessers left it (`web::session::login_finish`).
+            conn.execute("DELETE FROM member_attempts WHERE rowid IN (?1, ?2)", params![attempt.rows[0], attempt.rows[1]]).map_err(db)?;
             if let Some(device) = &attempt.device {
                 auth::device_ok(conn, device).map_err(db)?;
             }
@@ -268,7 +267,6 @@ pub fn logout_everywhere(conn: &Connection, token: &str) -> Result<Option<usize>
 /// against, and the attempt rows already counted for it.
 pub struct PasswordChange {
     id: i64,
-    email: String,
     pub hash: String,
     rows: [i64; 2],
     /// How long the caller holds this before it checks the old password (see `auth::attempt`).
@@ -288,7 +286,7 @@ pub fn password_begin(conn: &Connection, token: &str, client: &str) -> Result<Pa
         auth::Turn::Crowded => return Err(auth::CROWDED.into()),
     };
     let hash: String = conn.query_row("SELECT password_hash FROM members WHERE id = ?1", [m.id], |r| r.get(0)).map_err(db)?;
-    Ok(PasswordChange { id: m.id, email: m.email, hash, rows, wait })
+    Ok(PasswordChange { id: m.id, hash, rows, wait })
 }
 
 /// Finishes a password change: `ok` says whether the old password was right, `new_hash` is the new one's. The
@@ -298,8 +296,8 @@ pub fn password_finish(conn: &Connection, token: &str, change: PasswordChange, o
         auth::failed(conn, "member_attempts", change.rows).map_err(db)?;
         return Err(WRONG_PASSWORD.into());
     }
-    let PasswordChange { id, email, rows, .. } = change;
-    conn.execute("DELETE FROM member_attempts WHERE key = ?1 OR rowid IN (?2, ?3)", params![format!("login:email:{email}"), rows[0], rows[1]]).map_err(db)?;
+    let PasswordChange { id, rows, .. } = change;
+    conn.execute("DELETE FROM member_attempts WHERE rowid IN (?1, ?2)", params![rows[0], rows[1]]).map_err(db)?;
     conn.execute("UPDATE members SET password_hash = ?2 WHERE id = ?1", params![id, new_hash]).map_err(db)?;
     conn.execute("DELETE FROM member_sessions WHERE member_id = ?1 AND token_hash != ?2", params![id, sha256_hex(token)]).map_err(db)?;
     auth::forget_devices(conn, &format!("member:{id}")).map_err(db)

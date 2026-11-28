@@ -83,7 +83,7 @@ async fn five_failures_lock_the_address_for_fifteen_minutes() {
 }
 
 #[test]
-fn the_client_key_is_what_is_locked_and_success_clears_only_the_email() {
+fn the_client_key_is_what_is_locked_and_success_takes_back_only_its_own_try() {
     let conn = common::store();
     auth::create_admin(&conn, "a@test", "builder", Some("secret-pass")).unwrap();
     auth::create_admin(&conn, "b@test", "builder", Some("secret-pass")).unwrap();
@@ -92,7 +92,7 @@ fn the_client_key_is_what_is_locked_and_success_clears_only_the_email() {
     }
     session::login(&conn, "a@test", "secret-pass", "1.2.3.4").unwrap();
     let email_rows: i64 = conn.query_row("SELECT count(*) FROM login_attempts WHERE key = 'email:a@test'", [], |r| r.get(0)).unwrap();
-    assert_eq!(email_rows, 0);
+    assert_eq!(email_rows, 4, "the wrong ones stay on the email's line; only the try that got in is taken back");
     session::login(&conn, "b@test", "nope", "1.2.3.4").unwrap_err();
     // Five failures from one client lock every account for that client, not for others.
     assert_eq!(session::login(&conn, "b@test", "secret-pass", "1.2.3.4").unwrap_err(), session::LOCKED);

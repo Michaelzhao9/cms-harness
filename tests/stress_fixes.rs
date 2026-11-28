@@ -387,10 +387,11 @@ fn an_email_many_addresses_guess_at_is_slowed_not_locked() {
         }
     }
     assert_eq!(waits.last(), Some(&30), "{waits:?}");
-    // Whoever has the password still gets in when their turn comes, and that ends the slow going.
+    // Whoever has the password still gets in when their turn comes. That does not end the slow going for the
+    // others: the guessers would get a fresh run of fast tries each time the owner logs in.
     let token = session::login_finish(&conn, "a@test", second, true, "zh").unwrap();
     assert_eq!(token.len(), 64);
-    assert!(session::login_begin(&conn, "a@test", "8.8.8.99").unwrap().wait.is_zero());
+    assert!(session::login_begin(&conn, "a@test", "8.8.8.99").map_or(true, |a| !a.wait.is_zero()), "a stranger still waits");
 }
 
 #[test]
