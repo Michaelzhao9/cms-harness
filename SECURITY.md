@@ -187,7 +187,8 @@ A site file under `_fn/` is code the server runs. What keeps it in its box:
 - **Limits.** 500 ms of wall time, from when the run has the writer (an interrupt stops loops and runaway regular
   expressions, and a statement a data call runs that is still going then is stopped), 32 MB of memory,
   a 512 KB stack, 200 data calls, a 64 KB request body, a 1 MB answer. A `crypto` call is not a data call: the
-  500 ms bound how many there can be.
+  500 ms bound how many there can be. `db.create` given a list writes up to 500 records in one data call, all of
+  them or none.
 - **One run is one transaction.** An exception, a cut-off, or an answer of 400 and up rolls back everything the run
   wrote. A trial run (`run_function`, or a page in the admin's preview) always rolls back.
 - **Its writes are ordinary writes.** Field checks, unique values, relations and cleaned rich text apply, and each
@@ -208,8 +209,10 @@ A site file under `_fn/` is code the server runs. What keeps it in its box:
   so. After the server was down a timer that was due runs once: missed runs are not replayed. A publish that would
   leave a live timer without a live function to call is stopped.
 
-What a function is trusted with: all of the environment's data. It is not bound by a collection's access rules,
-because it is where access logic too involved for a rule is written. Read a function before publishing it as you
+What a function is trusted with: all of the environment's data, and the attributes of every member
+(`members.get`, `members.set`), the ones rules and the doors of 端 read, so a function can let a member in where
+they were not. Who a member is (email, name, password) it cannot change, nor whether they may log in. It is
+not bound by a collection's access rules, because it is where access logic too involved for a rule is written. Read a function before publishing it as you
 would read any code that can change your data.
 
 A slow function slows whatever else writes, and nothing that only reads. One database connection does all the
