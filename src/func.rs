@@ -384,7 +384,7 @@ globalThis.db = Object.freeze({
   query: (collection, options) => __call('query', [collection, options || {}]),
   aggregate: (collection, options) => __call('aggregate', [collection, options || {}]),
   get: (collection, id) => __call('get', [collection, id]),
-  create: (collection, data) => __call('create', [collection, data]),
+  create: (collection, data, opts) => __call('create', [collection, data, opts ?? null]),
   update: (collection, id, data, opts) => __call('update', [collection, id, data, opts ?? null]),
   delete: (collection, id) => __call('delete', [collection, id]),
 });
@@ -535,6 +535,7 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
                 owner: o["owner"].as_i64(),
                 search: o["search"].as_str().map(String::from),
                 rule: None,
+                ids: None,
             };
             let item = query::Row::item;
             // `total: false`: no count, only whether more come after this page.
@@ -558,6 +559,7 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
                 owner: o["owner"].as_i64(),
                 search: o["search"].as_str().map(String::from),
                 rule: None,
+                ids: None,
             };
             let size = |k: &str| o[k].as_u64().map(|n| n as usize);
             let t = query::Totals { group_by: o["group_by"].as_str().map(String::from), sum: names("sum"), avg: names("avg"), min: names("min"), max: names("max"), group_limit: size("group_limit"), group_offset: size("group_offset") };
@@ -574,6 +576,15 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
             None => Value::Null,
         }),
         "create" => {
+            // `{owner: id}`: the records are that member's, as if they had added them (a note to them, their copy).
+            let owner = match &args[2]["owner"] {
+                Value::Null => owner,
+                v => {
+                    let id = v.as_i64().ok_or_else(|| format!("owner 是会员的编号，一个整数，收到的是 {v}。"))?;
+                    crate::members::by_id(conn, id).ok_or_else(|| format!("没有编号为 {id} 的会员。"))?;
+                    Some(id)
+                }
+            };
             let one = |data: &Value| -> Result<i64, String> {
                 let doc = access::clean(&def, fill_defaults(&def, normalize(&def, &json!({}), data)?)?);
                 crate::media::check_fields(uploads, &def, data)?;

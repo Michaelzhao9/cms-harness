@@ -996,6 +996,7 @@ fn aggregate_records(conn: &Connection, a: AggregateRecords) -> Result<Value, St
         owner: None,
         search: a.search,
         rule: None,
+        ids: None,
     };
     query::totals(conn, &def, &q, false, &query::Totals { group_by: a.group_by, sum: a.sum, avg: a.avg, min: a.min, max: a.max, group_limit: a.group_limit, group_offset: a.group_offset })
 }
@@ -1014,6 +1015,7 @@ fn query_records(conn: &Connection, a: QueryRecords) -> Result<Value, String> {
         owner: None,
         search: a.search,
         rule: None,
+        ids: None,
     };
     let (rows, total) = query::run(conn, &def, &q, false)?;
     let items: Vec<Value> = rows.into_iter().map(|r| json!({ "id": r.id, "status": r.status, "data": r.doc })).collect();
