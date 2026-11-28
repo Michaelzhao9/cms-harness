@@ -56,7 +56,9 @@ async fn bad_requests_get_clear_answers() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body["error"].as_str().unwrap().contains("body"));
     assert_eq!(get(&app, "/api/v1/content/news?limit=1000", None).await.0, StatusCode::BAD_REQUEST);
-    assert_eq!(get(&app, "/api/v1/content/news?date__gte=2030-01-01", None).await.2, json!({ "items": [], "total": 0, "more": false }));
+    let none = get(&app, "/api/v1/content/news?date__gte=2030-01-01", None).await.2;
+    assert_eq!((&none["items"], &none["total"], &none["more"]), (&json!([]), &json!(0), &json!(false)), "{none}");
+    assert!(none["cursor"].is_i64(), "where changes to follow start: {none}");
 }
 
 #[tokio::test]

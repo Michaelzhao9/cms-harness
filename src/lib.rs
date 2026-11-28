@@ -25,6 +25,7 @@ pub mod convert;
 pub mod ends;
 pub mod canvas;
 pub mod export;
+pub mod feed;
 pub mod func;
 pub mod hooks;
 pub mod i18n;

@@ -253,6 +253,7 @@ fn live_def_opt(conn: &Connection, name: &str) -> Result<Option<CollectionDef>, 
 }
 
 fn drop_indexes(conn: &Connection, collection: &str, keep: &[String]) -> Result<(), String> {
+    crate::feed::settle(conn)?;
     let prefix = format!("hc:{collection}:");
     let old = conn.indexes().map_err(|e| e.to_string())?;
     for (name, _) in old.into_iter().filter(|(n, _)| n.starts_with(&prefix) && !keep.contains(n)) {
@@ -264,6 +265,7 @@ fn drop_indexes(conn: &Connection, collection: &str, keep: &[String]) -> Result<
 /// Makes the field indexes of `def` match its `index` / `unique` fields: one partial expression index per field,
 /// on exactly the expression `query` filters by.
 pub fn sync_indexes(conn: &Connection, def: &CollectionDef) -> Result<(), String> {
+    crate::feed::settle(conn)?;
     let mut keep = vec![];
     let have = conn.indexes().map_err(|e| e.to_string())?;
     let engine = conn.engine();

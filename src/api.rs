@@ -24,6 +24,8 @@ pub fn router(app: Shared) -> Router {
         .route("/api/v1/site/bundle", post(site_bundle).layer(DefaultBodyLimit::max(crate::site::MAX_BUNDLE_BYTES)))
         .route("/api/v1/ends/wrap", post(wrap_project).layer(DefaultBodyLimit::max(crate::site::MAX_BUNDLE_BYTES)))
         .route("/api/v1/content/{collection}", get(list).post(submit).layer(DefaultBodyLimit::max(crate::access::MAX_SUBMIT_BYTES + 1024)))
+        .route("/api/v1/content/{collection}/changes", get(changes))
+        .route("/api/v1/content/{collection}/changes/stream", get(stream))
         .route("/api/v1/content/{collection}/{id}", get(one).patch(change).delete(remove).layer(DefaultBodyLimit::max(crate::access::MAX_SUBMIT_BYTES + 1024)))
         .route("/api/v1/search", get(search))
         .route("/api/v1/media", post(upload).layer(DefaultBodyLimit::max(media::UPLOAD_BODY_LIMIT)))
@@ -228,28 +230,31 @@ async fn read(app: Shared, collection: String, id: Option<i64>, params: Vec<(Str
     resp
 }
 
-/// (collection is public, result)
-fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(String, String)], viewer: crate::access::Viewer) -> (bool, Result<Value, Fail>) {
-    let def = match changes::live_def(conn, name) {
-        Ok(d) => d,
-        Err(e) => return (false, Err((StatusCode::NOT_FOUND, e))),
-    };
-    let public = def.access.is_public();
-    let scope = match crate::access::read_scope(conn, &def, viewer, None) {
-        Ok(s) => s,
-        Err(e) => return (false, Err((StatusCode::INTERNAL_SERVER_ERROR, e))),
-    };
+/// A live collection and what `viewer` may read of it; why not, as the answer to give.
+fn readable(conn: &Connection, name: &str, viewer: crate::access::Viewer) -> Result<(crate::schema::CollectionDef, crate::access::Scope), Fail> {
+    let def = changes::live_def(conn, name).map_err(|e| (StatusCode::NOT_FOUND, e))?;
+    let scope = crate::access::read_scope(conn, &def, viewer, None).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let Some(scope) = scope else {
         // Someone who is logged in gains nothing by logging in again: they are told they may not.
         if matches!(viewer, crate::access::Viewer::Member(_)) {
-            return (false, Err((StatusCode::FORBIDDEN, format!("你的账号没有权限读集合“{name}”：它不对会员开放。"))));
+            return Err((StatusCode::FORBIDDEN, format!("你的账号没有权限读集合“{name}”：它不对会员开放。")));
         }
         let why = match def.access.read {
             crate::schema::Read::Members | crate::schema::Read::Owner => "只有登录的会员能看",
             _ => "不是公开的",
         };
-        return (false, Err((StatusCode::UNAUTHORIZED, format!("集合“{name}”{why}：请登录，或在 Authorization 头里带上有效的 Bearer 密钥。"))));
+        return Err((StatusCode::UNAUTHORIZED, format!("集合“{name}”{why}：请登录，或在 Authorization 头里带上有效的 Bearer 密钥。")));
     };
+    Ok((def, scope))
+}
+
+/// (collection is public, result)
+fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(String, String)], viewer: crate::access::Viewer) -> (bool, Result<Value, Fail>) {
+    let (def, scope) = match readable(conn, name, viewer) {
+        Ok(found) => found,
+        Err(e) => return (false, Err(e)),
+    };
+    let public = def.access.is_public();
     let run = move || -> Result<Value, Fail> {
         // `total=false`: the list is not counted (a collection's own field called total keeps the name).
         let uncounted = def.field("total").is_none() && params.iter().any(|(k, v)| k == "total" && v == "false");
@@ -261,6 +266,8 @@ fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(Stri
         } else if def.single {
             q.limit = 1;
         }
+        // Taken before the list is read: a change made while it is read comes again in the changes after it.
+        let cursor = crate::feed::cursor(conn).map_err(db)?;
         let (rows, total, more) = if uncounted {
             let (rows, more) = query::page(conn, &def, &q, true).map_err(db)?;
             (rows, None, more)
@@ -281,12 +288,196 @@ fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(Stri
         } else if def.single {
             items.pop().ok_or_else(|| not_found(format!("单例集合“{name}”还没有已发布的记录。")))
         } else if let Some(total) = total {
-            Ok(json!({ "items": items, "total": total, "more": more }))
+            Ok(json!({ "items": items, "total": total, "more": more, "cursor": cursor }))
         } else {
-            Ok(json!({ "items": items, "more": more }))
+            Ok(json!({ "items": items, "more": more, "cursor": cursor }))
         }
     };
     (public, run())
+}
+
+/// `GET /api/v1/content/<collection>/changes?after=N`: what changed after `after` (the `cursor` of a list, or of
+/// the last answer), as this reader may see it. Without `after`: nothing yet, and where to start from now.
+async fn changes(State(app): State<Shared>, Path(c): Path<String>, Query(p): Params, h: HeaderMap) -> Response {
+    let (key, token) = (bearer(&h), crate::web::members::session_token(&h));
+    let (public, result) = follow(app, c, p, key, token).await;
+    let mut resp = match result {
+        Ok(v) => Json(v).into_response(),
+        Err((s, m)) => error_response(s, m),
+    };
+    if public {
+        resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    }
+    resp
+}
+
+/// `feed_blocking` on the blocking pool, for whoever `key` or `token` say is asking now.
+async fn follow(app: Shared, c: String, p: Vec<(String, String)>, key: Option<String>, token: Option<String>) -> (bool, Result<Value, Fail>) {
+    tokio::task::spawn_blocking(move || {
+        let conn = app.read();
+        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref());
+        feed_blocking(&conn, &c, &p, viewer)
+    })
+    .await
+    .unwrap_or_else(|e| (false, Err(db(e))))
+}
+
+/// The changes of a collection after the `after` in `params`, as `viewer` may see them: the records as they are
+/// now (each once), the ones gone from what this reader sees, the cursor to ask from next, and whether more wait.
+/// Any other parameter narrows them as it narrows a list (`?status=open`); a record that no longer matches is
+/// among the gone.
+fn feed_blocking(conn: &Connection, name: &str, params: &[(String, String)], viewer: crate::access::Viewer) -> (bool, Result<Value, Fail>) {
+    use crate::feed;
+    let (def, scope) = match readable(conn, name, viewer) {
+        Ok(found) => found,
+        Err(e) => return (false, Err(e)),
+    };
+    let public = def.access.is_public();
+    let run = move || -> Result<Value, Fail> {
+        let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        let bad = |m: String| (StatusCode::BAD_REQUEST, m);
+        let limit = match get("limit") {
+            None => 50,
+            Some(l) => l.parse::<i64>().ok().filter(|n| (1..=feed::MAX_PAGE).contains(n)).ok_or_else(|| bad(format!("limit 必须在 1 到 {} 之间，收到 {l}。", feed::MAX_PAGE)))?,
+        };
+        let Some(after) = get("after") else {
+            return Ok(json!({ "items": [], "removed": [], "cursor": feed::cursor(conn).map_err(db)?, "more": false }));
+        };
+        let after = after.parse::<i64>().ok().filter(|n| *n >= 0).ok_or_else(|| bad(format!("after 是上一次回答（或列表）里的 cursor，一个整数，收到 {after}。")))?;
+        if after < feed::pruned(conn).map_err(db)? {
+            return Err((StatusCode::GONE, format!("{after} 以后的变化已经不全了（变化只留 {} 天）：重新读一遍这个集合（GET /api/v1/content/{name}），用它回答里的 cursor 接着取。", feed::KEEP_DAYS)));
+        }
+        let rest: Vec<(String, String)> = params.iter().filter(|(k, _)| !["after", "limit"].contains(&k.as_str())).cloned().collect();
+        let (mut q, expand) = query::parse_params(&def, &rest).map_err(bad)?;
+        // A member who sees only their own records looks only at their own changes. One who sees records by a read
+        // rule is not told what is gone: the rule is asked of a record as it is, and of one that is gone, or out of
+        // the rule's reach now, telling would only say that it had been there.
+        let (owner, tells) = match &scope {
+            crate::access::Scope::Owner(id) => (Some(*id), true),
+            crate::access::Scope::Rule(_) => (None, false),
+            crate::access::Scope::All => (None, true),
+        };
+        scope.apply(&mut q);
+        let feed::Changed { records: changed, cursor, more } = feed::changed(conn, &def.name, after, owner, limit).map_err(db)?;
+        let ids: Vec<i64> = changed.iter().filter(|(_, gone)| !gone).map(|(id, _)| *id).collect();
+        let rows = if ids.is_empty() {
+            vec![]
+        } else {
+            (q.limit, q.offset, q.sort, q.ids) = (ids.len() as i64, 0, None, Some(ids));
+            query::page(conn, &def, &q, true).map_err(db)?.0
+        };
+        let mut found: std::collections::HashMap<i64, query::Row> = rows.into_iter().map(|r| (r.id, r)).collect();
+        let (mut items, mut removed) = (vec![], vec![]);
+        for (id, gone) in changed {
+            match found.remove(&id).filter(|_| !gone) {
+                Some(row) => {
+                    let mut item = row.item();
+                    expand_item(conn, &def, &mut item, &expand, viewer).map_err(db)?;
+                    items.push(item);
+                }
+                None => removed.push(id),
+            }
+        }
+        Ok(json!({ "items": items, "removed": if tells { json!(removed) } else { Value::Null }, "cursor": cursor, "more": more }))
+    };
+    (public, run())
+}
+
+/// Live streams open at once, on this server.
+static STREAMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_STREAMS: usize = 1000;
+/// How often a stream looks for changes, and how long one stays open before the browser is made to come again.
+const STREAM_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+const STREAM_LIFE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// One of `STREAMS`, given back when the stream ends.
+struct Slot;
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        STREAMS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Where a stream is.
+struct Following {
+    cursor: i64,
+    /// More changes wait: ask again at once.
+    hurry: bool,
+    done: bool,
+    started: std::time::Instant,
+    _slot: Slot,
+}
+
+/// `GET /api/v1/content/<collection>/changes/stream`: the answers of `changes` as server-sent events, for as long
+/// as the connection stays open (`new EventSource(…)` in a browser). The first is sent at once, then one each
+/// time something this reader sees changed. Each event's id is its cursor, so a browser that reconnects goes on
+/// from where it was (`Last-Event-ID`). Who is asking is looked up again for every answer: a member who logged
+/// out, or whose access went, gets an `error` event and the stream ends.
+// ponytail: each stream asks the database once a second; have one watcher per server wake the streams of a
+// collection that changed if thousands are ever open at once.
+async fn stream(State(app): State<Shared>, Path(c): Path<String>, Query(mut p): Params, h: HeaderMap) -> Response {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use futures_util::StreamExt;
+    use std::sync::atomic::Ordering;
+    if STREAMS.fetch_add(1, Ordering::Relaxed) >= MAX_STREAMS {
+        STREAMS.fetch_sub(1, Ordering::Relaxed);
+        let mut resp = error_response(StatusCode::SERVICE_UNAVAILABLE, "现在开着的实时连接太多了：过一会儿再连，或者用 changes 定时来取。".into());
+        resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+        return resp;
+    }
+    let slot = Slot;
+    if let Some(at) = h.get("last-event-id").and_then(|v| v.to_str().ok()).filter(|v| v.parse::<i64>().is_ok()) {
+        p.retain(|(k, _)| k != "after");
+        p.push(("after".into(), at.to_string()));
+    }
+    let (key, token) = (bearer(&h), crate::web::members::session_token(&h));
+    // The first answer says whether this reader may follow the collection at all, before a stream is opened.
+    let (public, first) = follow(app.clone(), c.clone(), p.clone(), key.clone(), token.clone()).await;
+    let first = match first {
+        Ok(v) => v,
+        Err((s, m)) => return error_response(s, m),
+    };
+    let event = |v: &Value| Event::default().id(v["cursor"].to_string()).data(v.to_string());
+    let start = Following { cursor: first["cursor"].as_i64().unwrap_or(0), hurry: first["more"] == true, done: false, started: std::time::Instant::now(), _slot: slot };
+    let later = futures_util::stream::unfold(start, move |mut f| {
+        let (app, c, mut p, key, token) = (app.clone(), c.clone(), p.clone(), key.clone(), token.clone());
+        async move {
+            p.retain(|(k, _)| k != "after");
+            loop {
+                if f.done || f.started.elapsed() > STREAM_LIFE {
+                    return None;
+                }
+                if !f.hurry {
+                    tokio::time::sleep(STREAM_POLL).await;
+                }
+                let mut asked = p.clone();
+                asked.push(("after".into(), f.cursor.to_string()));
+                match follow(app.clone(), c.clone(), asked, key.clone(), token.clone()).await.1 {
+                    Ok(v) => {
+                        f.cursor = v["cursor"].as_i64().unwrap_or(f.cursor);
+                        f.hurry = v["more"] == true;
+                        if ["items", "removed"].iter().any(|k| v[k].as_array().is_some_and(|a| !a.is_empty())) {
+                            return Some((Ok::<_, std::convert::Infallible>(event(&v)), f));
+                        }
+                    }
+                    Err((s, m)) => {
+                        f.done = true;
+                        let said = json!({ "ok": false, "status": s.as_u16(), "error": m });
+                        return Some((Ok(Event::default().event("error").data(said.to_string())), f));
+                    }
+                }
+            }
+        }
+    });
+    let events = futures_util::stream::once(std::future::ready(Ok(event(&first)))).chain(later);
+    let mut resp = Sse::new(events).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15))).into_response();
+    // A proxy in front must pass each event on as it comes, not hold them back.
+    resp.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no"));
+    if public {
+        resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    }
+    resp
 }
 
 /// Replaces relation values with the target's live record, one level deep.

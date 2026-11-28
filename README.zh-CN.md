@@ -282,7 +282,7 @@ export default function (req) {
 }
 ```
 
-- 数据：`db.query(集合, {filter, sort, limit, offset, search, owner})`、`db.get(集合, 编号)`、`db.create(集合, 数据)`、`db.update(集合, 编号, 数据)`（第四个参数 `{version}` 是读到的 `_version`：这期间记录被改过就失败，不会盖掉）、`db.delete(集合, 编号)`。给 `db.create` 一个数组就一次写多条（最多 500 条，只算一次数据读写，全部写入或一条都不写），返回编号的数组。写入照样算在这次运行的半秒里，不过 500 条在 Postgres 上也只要几十毫秒，SQLite 上几毫秒，一次运行写得下几千条。`db.query` 返回 `{items, total, more}`；传 `total: false` 就不数总数，返回 `{items, more}`，集合很大时快得多。读写的是线上的数据，写入立即生效，和别的写入一样要通过字段校验，历史里记在 `fn:<文件>` 名下。函数不受集合访问规则的限制：谁能做什么，由函数自己判断。
+- 数据：`db.query(集合, {filter, sort, limit, offset, search, owner})`、`db.get(集合, 编号)`、`db.create(集合, 数据)`（第三个参数 `{owner: 会员编号}` 让记录归那个会员，像他自己加的一样）、`db.update(集合, 编号, 数据)`（第四个参数 `{version}` 是读到的 `_version`：这期间记录被改过就失败，不会盖掉）、`db.delete(集合, 编号)`。给 `db.create` 一个数组就一次写多条（最多 500 条，只算一次数据读写，全部写入或一条都不写），返回编号的数组。写入照样算在这次运行的半秒里，不过 500 条在 Postgres 上也只要几十毫秒，SQLite 上几毫秒，一次运行写得下几千条。`db.query` 返回 `{items, total, more}`；传 `total: false` 就不数总数，返回 `{items, more}`，集合很大时快得多。读写的是线上的数据，写入立即生效，和别的写入一样要通过字段校验，历史里记在 `fn:<文件>` 名下。函数不受集合访问规则的限制：谁能做什么，由函数自己判断。
 - 会员：`members.get(编号)` 返回这个会员的 `id`、`email`、`name` 和属性，`members.set(编号, {kind: "teacher"})` 设属性（值写 `null` 是去掉）；会员是谁（邮箱、名字、密码）函数改不了。
 - 汇总：`db.aggregate(集合, {filter, group_by, sum, avg, min, max})`。分组时一次列 100 组（`group_limit` 最多 1000），`group_total` 是一共有多少组，没列完用 `group_offset` 接着取。
 - 通知：`notify("库存不足：" + item)` 发到 **设置 → 通知** 里接好的群，一次运行最多 5 条；运行不算数（出错、试运行）就不发。
@@ -353,6 +353,8 @@ export default function (req) {
 | `limit`、`offset` | 分页，`limit` 为 1 到 100 |
 | `total=false` | 不数总数：回答里只有 `more`（后面还有没有）。记录很多时列表快得多 |
 | `expand=字段` | 把关联字段展开成目标记录 |
+
+**跟着变化走。** 列表的回答里有 `cursor`。之后 `GET /api/v1/content/<集合>/changes?after=<cursor>` 回答这以后变了什么：`items` 是变过的记录现在的样子，每条一次，按最后一次变化的先后；`removed` 是删掉了的（或者不再符合其它参数的：参数像缩小列表一样缩小变化）记录编号；`cursor` 是下次从哪里接着问；`more` 说还有没有。`GET /api/v1/content/<集合>/changes/stream` 在连接开着的时候用 server-sent events 送同样的回答（`new EventSource(…)`）：第一个马上送，以后每有变化送一个，事件的 id 是它的 cursor，浏览器断了重连会从那里接着；会员退出或没了权限会收到 `error` 事件，连接结束。变化和列表一样按集合的“谁能看”规则：读规则是 `owner` 的集合，每个会员只看到自己的变化；读规则是一句条件的集合，`removed` 是 `null`（告诉他哪些没了，等于告诉他它们存在过）。变化只留 7 天，更早的 cursor 会得到 410，重读一遍列表。草稿发布以前不算变化。
 
 只有声明了 `index` 或 `unique` 的字段能用来筛选和排序。数据多、又常常按两三个字段一起查的集合，可以在定义里加 `indexes`（比如 `[["org", "status"], ["org", "due"]]`，最多 5 个）：“org 等于某值、再按 status 筛或按 due 排”的列表就顺着它读，不用先取出一大批再排序。放进 `indexes` 的字段也能用来筛选和排序。
 </details>

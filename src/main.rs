@@ -341,6 +341,10 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
                     if let Err(e) = cms_harness::media::sweep(&a) {
                         eprintln!("清理会员文件出错：{e}");
                     }
+                    // Changes older than a week are forgotten.
+                    if let Err(e) = cms_harness::feed::prune(&a.conn()) {
+                        eprintln!("清理变化记录出错：{e}");
+                    }
                     cms_harness::schedule::run_due(&a.conn())
                 })
                 .await

@@ -82,6 +82,7 @@ fn list(filters: Vec<(&str, query::Op, Value)>, sort: Option<(&str, bool)>) -> q
         owner: None,
         search: None,
         rule: None,
+        ids: None,
     }
 }
 

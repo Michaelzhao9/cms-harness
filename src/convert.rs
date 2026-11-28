@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 /// What only matters for a while moves too, so the environment goes on where it was: the failed logins being
 /// counted (an address that was locked out stays so for its quarter of an hour), and when each timer last ran
 /// (`timer_runs`: without it every timer would count as new, and a time that came due during the move be skipped).
-pub const TABLES: [&str; 34] = [
-    "admins", "admin_sessions", "preview_tokens", "api_keys", "collections", "records", "views", "site_files", "site_settings",
+pub const TABLES: [&str; 35] = [
+    "admins", "admin_sessions", "preview_tokens", "api_keys", "collections", "record_feed", "records", "views", "site_files", "site_settings",
     "options", "members", "member_sessions", "member_attempts", "login_attempts", "notes", "releases", "versions", "url_history",
     "schedules", "web_search", "shield_events", "fn_log", "hooks", "hook_outbox", "llm_settings", "skills", "skill_files", "timer_runs",
     "known_devices", "publish_requests", "routine_state", "routine_runs", "member_files", "file_uses",
@@ -69,6 +69,11 @@ pub fn copy_all(from: &Connection, to: &Connection, replace: bool) -> Result<Cou
         for table in TABLES {
             tx.execute_batch(&format!("ALTER TABLE {table} ENABLE TRIGGER USER")).map_err(db)?;
         }
+    } else {
+        // SQLite's triggers wrote each record that came in down as a change, after the changes that came with it
+        // (`record_feed` is copied before `records`): they are the same changes again.
+        let copied = from.last_id("record_feed").map_err(db)?.unwrap_or(0);
+        tx.execute("DELETE FROM record_feed WHERE id > ?1", [copied]).map_err(db)?;
     }
     crate::search::rebuild(&tx).map_err(db)?;
     // Field indexes follow the collections, and those are other collections now.

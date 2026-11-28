@@ -90,6 +90,10 @@ within a week.
   submission that clashes with a unique value gets a generic message, never another record's id or value.
 - Rich text a visitor submits loses its images, so opening it in the admin contacts no outside server.
 - Every browser POST (admin, member forms, site submissions) is refused when its `Origin` is another site.
+- The change feed (`/changes`, `/changes/stream`) answers through the same read rules as a list, asked again for
+  every answer, so a member who logs out or loses access stops hearing at once. In an `owner` collection a member
+  looks only at changes of their own records; in a collection read by a condition nobody but a key is told which
+  records went, since that would say they existed. A server keeps at most 1000 streams open, each for an hour.
 
 ## Uploads and site files
 

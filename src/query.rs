@@ -27,6 +27,7 @@ impl Status {
     }
 }
 
+#[derive(Clone, Default)]
 pub struct Query {
     pub filters: Vec<(String, Op, Value)>,
     /// Keep only records in one of these states; empty keeps all.
@@ -43,6 +44,8 @@ pub struct Query {
     pub search: Option<String>,
     /// A read rule: only the records it lets this reader see (the live view only).
     pub rule: Option<crate::rules::Compiled>,
+    /// Only these records (`feed`: the ones that changed).
+    pub ids: Option<Vec<i64>>,
 }
 
 pub struct Row {
@@ -270,6 +273,11 @@ fn build(engine: Engine, def: &CollectionDef, q: &Query, live: bool) -> Result<(
         wh.push_str(&format!(" AND {e} {sql} ?{}", if *op == Op::Contains { " ESCAPE '\\'" } else { "" }));
         params.push(p);
     }
+    if let Some(ids) = &q.ids {
+        // Whole numbers, written in: a list of them as values would need one placeholder each.
+        let list: Vec<String> = ids.iter().map(i64::to_string).collect();
+        wh.push_str(&if list.is_empty() { " AND 1 = 0".to_string() } else { format!(" AND id IN ({})", list.join(", ")) });
+    }
     if let Some(owner) = q.owner {
         wh.push_str(" AND owner = ?");
         params.push(Sql::Integer(owner));
@@ -406,7 +414,7 @@ pub fn run(conn: &Connection, def: &CollectionDef, q: &Query, live: bool) -> Res
 /// what its page costs. (One record more than the page is read to know.)
 pub fn page(conn: &Connection, def: &CollectionDef, q: &Query, live: bool) -> Result<(Vec<Row>, bool), String> {
     check_page(q)?;
-    let one_more = Query { limit: q.limit + 1, filters: q.filters.clone(), status: q.status.clone(), sort: q.sort.clone(), offset: q.offset, owner: q.owner, search: q.search.clone(), rule: q.rule.clone() };
+    let one_more = Query { limit: q.limit + 1, ..q.clone() };
     let mut rows = rows_unchecked(conn, def, &one_more, live)?;
     let more = rows.len() as i64 > q.limit;
     rows.truncate(q.limit as usize);
@@ -554,7 +562,7 @@ fn check_page(q: &Query) -> Result<(), String> {
 /// Query-string parameters to a checked `Query` plus the `expand` field names.
 /// `field=v` is equality, `field__ne|gt|gte|lt|lte|contains=v` the other operators; values are read by field type.
 pub fn parse_params(def: &CollectionDef, params: &[(String, String)]) -> Result<(Query, Vec<String>), String> {
-    let mut q = Query { filters: vec![], status: vec![], sort: None, limit: 20, offset: 0, owner: None, search: None, rule: None };
+    let mut q = Query { filters: vec![], status: vec![], sort: None, limit: 20, offset: 0, owner: None, search: None, rule: None, ids: None };
     let mut expand = vec![];
     let int = |name: &str, v: &str| v.parse::<i64>().map_err(|_| format!("参数“{name}”必须是整数，收到“{v}”：请改成数字。"));
     for (name, v) in params {
