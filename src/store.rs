@@ -54,6 +54,23 @@ CREATE TABLE IF NOT EXISTS publish_requests(id INTEGER PRIMARY KEY AUTOINCREMENT
   decided_by TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), decided_at TEXT);
 ";
 
+/// A record's `version` goes up by one whenever its live copy changes, whatever wrote it: a publish, a visitor, a
+/// function, a definition change that rewrites it. A writer that says which version it read is refused once it
+/// moved on (`access::update`, a function's `db.update`). Kept by the database, so no way of writing can forget it.
+const VERSION_TRIGGER: &str = "
+CREATE TRIGGER IF NOT EXISTS records_version AFTER UPDATE OF published ON records WHEN new.published IS NOT old.published BEGIN
+  UPDATE records SET version = old.version + 1 WHERE id = new.id;
+END;";
+
+/// The same on Postgres, before the row is written.
+const PG_VERSION_TRIGGER: &str = r#"
+CREATE OR REPLACE FUNCTION hc_record_version() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.published IS DISTINCT FROM OLD.published THEN NEW.version := OLD.version + 1; END IF;
+  RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER records_version BEFORE UPDATE OF published ON records FOR EACH ROW EXECUTE FUNCTION hc_record_version();"#;
+
 /// Opens the database at `target` (a SQLite file, or `postgres://…`) and makes it a CMS Harness database.
 pub fn open(target: &str) -> anyhow::Result<Connection> {
     setup(connect(target)?)
@@ -108,6 +125,11 @@ pub fn setup(conn: Connection) -> anyhow::Result<Connection> {
     if !conn.has_column("members", "data")? {
         conn.execute_batch("ALTER TABLE members ADD COLUMN data TEXT NOT NULL DEFAULT '{}'")?;
     }
+    // Each record's version: raised whenever its live copy changes, by whatever changed it.
+    if !conn.has_column("records", "version")? {
+        conn.execute_batch("ALTER TABLE records ADD COLUMN version INTEGER NOT NULL DEFAULT 0")?;
+    }
+    conn.execute_batch(if sqlite { VERSION_TRIGGER } else { PG_VERSION_TRIGGER })?;
     conn.execute_batch(crate::routes::SCHEMA)?;
     conn.execute_batch(if sqlite { crate::routes::TRIGGERS } else { crate::routes::PG_TRIGGERS })?;
     // Full-text search: the index, what keeps it up to date, and the records published before it.

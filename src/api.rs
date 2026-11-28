@@ -133,15 +133,23 @@ type Peer = Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAd
 /// `PATCH /api/v1/content/<collection>/<id>`: a member changes the fields sent, when the collection's `update`
 /// rule allows it. Live at once.
 async fn change(State(app): State<Shared>, Path((c, id)): Path<(String, String)>, peer: Peer, h: HeaderMap, body: Bytes) -> Response {
-    let data: Value = match serde_json::from_slice(&body) {
-        Ok(Value::Object(o)) => Value::Object(o),
+    let mut data = match serde_json::from_slice(&body) {
+        Ok(Value::Object(o)) => o,
         _ => return error_response(StatusCode::BAD_REQUEST, "请提交一个 JSON 对象，里面只放要改的字段，例如 {\"name\": \"小王\"}。".into()),
     };
+    // The version the writer read, if it says (`_version`, or `If-Match`): a record changed since is not overwritten.
+    let said = data.remove("_version");
+    let expect = match said.as_ref().map(Value::as_i64) {
+        Some(None) => return error_response(StatusCode::BAD_REQUEST, "_version 是读出来的记录里的 _version，一个整数。".into()),
+        Some(v) => v,
+        None => h.get(header::IF_MATCH).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().trim_start_matches("W/").trim_matches('"').parse().ok()),
+    };
+    let data = Value::Object(data);
     let a = app.clone();
     written(app, id, peer, h, move |conn, id, who| {
         let member = match who { crate::access::Submitter::Member(id) => Some(*id), _ => None };
         crate::media::check_sent(&a, conn, &c, &data, member).map_err(|e| (crate::access::Refusal::Invalid, e))?;
-        crate::access::update(conn, &c, id, &data, who)
+        crate::access::update(conn, &c, id, &data, who, expect)
     })
     .await
 }
@@ -262,8 +270,7 @@ fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(Stri
         };
         let mut items = vec![];
         for r in rows {
-            let mut item = r.doc;
-            item["id"] = json!(r.id);
+            let mut item = r.item();
             expand_item(conn, &def, &mut item, &expand, viewer).map_err(db)?;
             items.push(item);
         }

@@ -385,7 +385,7 @@ globalThis.db = Object.freeze({
   aggregate: (collection, options) => __call('aggregate', [collection, options || {}]),
   get: (collection, id) => __call('get', [collection, id]),
   create: (collection, data) => __call('create', [collection, data]),
-  update: (collection, id, data) => __call('update', [collection, id, data]),
+  update: (collection, id, data, opts) => __call('update', [collection, id, data, opts ?? null]),
   delete: (collection, id) => __call('delete', [collection, id]),
 });
 globalThis.members = Object.freeze({
@@ -488,10 +488,23 @@ fn id_of(v: &Value) -> Result<i64, String> {
 }
 
 /// A live record of `def` as stored (the whole document, translations included).
-fn stored(conn: &Connection, def: &CollectionDef, id: i64) -> Result<Option<(String, Option<String>)>, String> {
-    conn.query_row("SELECT published, draft FROM records WHERE id = ?1 AND collection = ?2 AND published IS NOT NULL", params![id, def.name], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()
-        .map_err(db)
+/// A live record as a data call finds it.
+struct Live {
+    text: String,
+    draft: Option<String>,
+    version: i64,
+    updated_at: String,
+}
+
+/// A live record of `def`: its live copy, its draft, its version and when it last changed.
+fn stored(conn: &Connection, def: &CollectionDef, id: i64) -> Result<Option<Live>, String> {
+    conn.query_row(
+        "SELECT published, draft, version, updated_at FROM records WHERE id = ?1 AND collection = ?2 AND published IS NOT NULL",
+        params![id, def.name],
+        |r| Ok(Live { text: r.get(0)?, draft: r.get(1)?, version: r.get(2)?, updated_at: r.get(3)? }),
+    )
+    .optional()
+    .map_err(db)
 }
 
 /// One data call from the script. Writes are live at once, checked like any write, and recorded under `actor`.
@@ -523,11 +536,7 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
                 search: o["search"].as_str().map(String::from),
                 rule: None,
             };
-            let item = |r: query::Row| {
-                let mut item = r.doc;
-                item["id"] = json!(r.id);
-                item
-            };
+            let item = query::Row::item;
             // `total: false`: no count, only whether more come after this page.
             if o["total"] == json!(false) {
                 let (rows, more) = query::page(conn, &def, &q, true)?;
@@ -555,9 +564,11 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
             query::totals(conn, &def, &q, true, &t)
         }
         "get" => Ok(match stored(conn, &def, id_of(&args[1])?)? {
-            Some((text, _)) => {
-                let mut item = project(&def, &serde_json::from_str(&text).unwrap_or(Value::Null));
+            Some(live) => {
+                let mut item = project(&def, &serde_json::from_str(&live.text).unwrap_or(Value::Null));
                 item["id"] = args[1].clone();
+                item["_version"] = json!(live.version);
+                item["_updated_at"] = json!(query::iso(&live.updated_at));
                 item
             }
             None => Value::Null,
@@ -591,7 +602,12 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
         }
         "update" => {
             let id = id_of(&args[1])?;
-            let (text, draft) = stored(conn, &def, id)?.ok_or_else(|| format!("集合“{collection}”里没有线上的记录 {id}。"))?;
+            let Live { text, draft, version: now, .. } = stored(conn, &def, id)?.ok_or_else(|| format!("集合“{collection}”里没有线上的记录 {id}。"))?;
+            // `db.update(collection, id, data, { version })`: refused when the record moved on since that version.
+            let expect = args[3]["version"].as_i64();
+            if expect.is_some_and(|v| v != now) {
+                return Err(access::stale(id, now));
+            }
             let old: Value = serde_json::from_str(&text).map_err(|e| format!("记录 {id} 的内容已损坏：{e}"))?;
             let doc = access::clean(&def, normalize(&def, &old, &args[2])?);
             crate::media::check_fields(uploads, &def, &args[2])?;
@@ -608,14 +624,23 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
                 }
                 d.to_string()
             });
-            conn.execute("UPDATE records SET published = ?2, draft = coalesce(?3, draft), updated_at = datetime('now') WHERE id = ?1", params![id, doc.to_string(), pending]).map_err(db)?;
+            // On the version read, again in the write itself: another server may have written in between.
+            let changed = conn
+                .execute(
+                    "UPDATE records SET published = ?2, draft = coalesce(?3, draft), updated_at = datetime('now') WHERE id = ?1 AND (?4 IS NULL OR version = ?4)",
+                    params![id, doc.to_string(), pending, expect],
+                )
+                .map_err(db)?;
+            if changed == 0 {
+                return Err(access::stale(id, now + 1));
+            }
             crate::media::note_uses(conn, id, Some(&doc.to_string()))?;
             access::history(conn, &def, actor, id, Some(&doc.to_string()), Some(&text), "函数修改")?;
             Ok(json!(id))
         }
         "delete" => {
             let id = id_of(&args[1])?;
-            let (text, _) = stored(conn, &def, id)?.ok_or_else(|| format!("集合“{collection}”里没有线上的记录 {id}。"))?;
+            let Live { text, .. } = stored(conn, &def, id)?.ok_or_else(|| format!("集合“{collection}”里没有线上的记录 {id}。"))?;
             if access::pointed_at(conn, collection, id)? {
                 return Err(format!("记录 {id} 还被别的内容用着，不能删除。"));
             }

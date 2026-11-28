@@ -263,7 +263,7 @@ pub(crate) fn merged(base: &Value, over: &Value) -> Value {
 
 /// Changes the fields in `data` of a live record, when the collection's `update` rule lets `who`. Live at once,
 /// like a submission; a draft the admin has pending gets the same fields, so publishing it does not undo this.
-pub fn update(conn: &Connection, collection: &str, id: i64, data: &Value, who: &Submitter) -> Result<(), Refused> {
+pub fn update(conn: &Connection, collection: &str, id: i64, data: &Value, who: &Submitter, expect: Option<i64>) -> Result<(), Refused> {
     if data.to_string().len() > MAX_SUBMIT_BYTES {
         return Err((Refusal::Invalid, "提交的内容太长了。".into()));
     }
@@ -285,16 +285,39 @@ pub fn update(conn: &Connection, collection: &str, id: i64, data: &Value, who: &
         }
         None => None,
     };
-    let run = || -> Result<(), String> {
+    // A writer that read an older version than the record has now would overwrite someone else's change.
+    if let Some(read) = expect {
+        let now: i64 = conn.query_row("SELECT version FROM records WHERE id = ?1", [id], |r| r.get(0)).map_err(|e| broken(db(e)))?;
+        if now != read {
+            return Err((Refusal::Conflict, stale(id, now)));
+        }
+    }
+    let run = || -> Result<bool, String> {
         conn.execute("INSERT INTO member_attempts(key) VALUES (?1)", [&key]).map_err(db)?;
         let tx = conn.unchecked_transaction().map_err(db)?;
-        tx.execute("UPDATE records SET published = ?2, draft = coalesce(?3, draft), updated_at = datetime('now') WHERE id = ?1", params![id, doc.to_string(), pending])
+        // On the version read, again in the write itself: another server may have written in between.
+        let changed = tx
+            .execute(
+                "UPDATE records SET published = ?2, draft = coalesce(?3, draft), updated_at = datetime('now') WHERE id = ?1 AND (?4 IS NULL OR version = ?4)",
+                params![id, doc.to_string(), pending, expect],
+            )
             .map_err(db)?;
+        if changed == 0 {
+            return Ok(false);
+        }
         crate::media::note_uses(&tx, id, Some(&doc.to_string()))?;
         history(&tx, &def, &actor, id, Some(&doc.to_string()), Some(&text), "访客修改")?;
-        tx.commit().map_err(db)
+        tx.commit().map_err(db).map(|()| true)
     };
-    run().map_err(broken)
+    match run().map_err(broken)? {
+        true => Ok(()),
+        false => Err((Refusal::Conflict, stale(id, expect.unwrap_or_default() + 1))),
+    }
+}
+
+/// Said to a writer whose version of the record is old.
+pub(crate) fn stale(id: i64, now: i64) -> String {
+    format!("记录 {id} 在你读出来以后被改过了（现在是第 {now} 版）：请重新读一遍再改，免得盖掉别人改的。")
 }
 
 /// Removes a live record, when the collection's `delete` rule lets `who` and no other live record points at it.

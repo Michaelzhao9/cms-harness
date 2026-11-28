@@ -52,6 +52,27 @@ pub struct Row {
     pub doc: Value,
     /// The stored document, translations (`_i18n`) included.
     pub raw: Value,
+    /// Raised by every change of the live copy (`store::VERSION_TRIGGER`).
+    pub version: i64,
+    /// When it last changed, `YYYY-MM-DD HH:MM:SS` in UTC.
+    pub updated_at: String,
+}
+
+impl Row {
+    /// The record as a reader gets it: its fields, its id, its version and when it last changed (`_version`,
+    /// `_updated_at`, in ISO 8601: no field name begins with `_`).
+    pub fn item(self) -> Value {
+        let mut item = self.doc;
+        item["id"] = serde_json::json!(self.id);
+        item["_version"] = serde_json::json!(self.version);
+        item["_updated_at"] = serde_json::json!(iso(&self.updated_at));
+        item
+    }
+}
+
+/// `YYYY-MM-DD HH:MM:SS` (UTC, as the database writes it) in ISO 8601.
+pub fn iso(at: &str) -> String {
+    format!("{}Z", at.replacen(' ', "T", 1))
 }
 
 /// A JSON scalar as an SQL parameter; `None` for null, arrays and objects.
@@ -339,7 +360,7 @@ fn page_sql(engine: Engine, def: &CollectionDef, q: &Query, live: bool, index: O
     params.push(Sql::Integer(q.limit));
     params.push(Sql::Integer(q.offset));
     Ok((
-        format!("SELECT id, published IS NOT NULL, draft IS NOT NULL, draft_deleted, {col} FROM {} WHERE {wh} ORDER BY {order} LIMIT ? OFFSET ?", from(index)),
+        format!("SELECT id, published IS NOT NULL, draft IS NOT NULL, draft_deleted, {col}, version, updated_at FROM {} WHERE {wh} ORDER BY {order} LIMIT ? OFFSET ?", from(index)),
         params,
     ))
 }
@@ -406,14 +427,14 @@ fn rows_unchecked(conn: &Connection, def: &CollectionDef, q: &Query, live: bool)
     let mut stmt = conn.prepare(&sql).map_err(err)?;
     let rows = stmt
         .query_map(params_from_iter(&page_params), |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?, r.get::<_, String>(4)?))
+            Ok(((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?, r.get::<_, String>(4)?), (r.get::<_, i64>(5)?, r.get::<_, String>(6)?)))
         })
         .map_err(err)?;
     let mut out = vec![];
     for r in rows {
-        let (id, p, d, dd, doc) = r.map_err(err)?;
+        let ((id, p, d, dd, doc), (version, updated_at)) = r.map_err(err)?;
         let doc: Value = serde_json::from_str(&doc).map_err(|e| format!("记录 {id} 的内容已损坏：{e}"))?;
-        out.push(Row { id, status: changes::status(p, d, dd), doc: project(def, &doc), raw: doc });
+        out.push(Row { id, status: changes::status(p, d, dd), doc: project(def, &doc), raw: doc, version, updated_at });
     }
     Ok(out)
 }
