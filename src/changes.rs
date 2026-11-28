@@ -4,6 +4,7 @@ use crate::auth::Actor;
 use crate::schema::CollectionDef;
 use crate::db::{params, Value as Sql, Connection, Engine, OptionalExtension};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -372,12 +373,36 @@ pub fn check_unique(conn: &Connection, def: &CollectionDef, id: Option<i64>, doc
             other = other.or(conn.query_row(&sql, params![p, id], |r| r.get(0)).optional().map_err(|e| format!("检查字段“{}”是否唯一失败：{e}", f.name))?);
         }
         if let Some(other) = other {
-            let shown = doc[&f.name].to_string();
-            let shown = if shown.chars().count() > 50 { format!("{}…", shown.chars().take(50).collect::<String>()) } else { shown };
-            return Err(format!("字段“{}”必须唯一：值 {shown} 已被记录 {other} 使用，请换一个值。", f.name));
+            return Err(taken(f, doc, other));
         }
     }
     Ok(())
+}
+
+fn taken(f: &crate::schema::FieldDef, doc: &Value, other: i64) -> String {
+    let shown = doc[&f.name].to_string();
+    let shown = if shown.chars().count() > 50 { format!("{}…", shown.chars().take(50).collect::<String>()) } else { shown };
+    format!("字段“{}”必须唯一：值 {shown} 已被记录 {other} 使用，请换一个值。", f.name)
+}
+
+/// For each of `ids` that a query over `records` (`select`, then `WHERE id IN (…)` and `extra`) answers, what it
+/// answered: a trip to the database for each thousand ids.
+fn by_ids<T>(conn: &Connection, ids: &[i64], select: &str, extra: &str, mut read: impl FnMut(&crate::db::Row) -> crate::db::Result<(i64, T)>) -> crate::db::Result<HashMap<i64, T>> {
+    let mut out = HashMap::new();
+    for some in ids.chunks(1000) {
+        let list = some.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+        let mut stmt = conn.prepare(&format!("{select} WHERE id IN ({list}){extra}"))?;
+        for row in stmt.query_map([], &mut read)? {
+            let (id, v) = row?;
+            out.insert(id, v);
+        }
+    }
+    Ok(out)
+}
+
+/// Live records among `ids`, with their collection.
+fn live_among(conn: &Connection, ids: &[i64]) -> crate::db::Result<HashMap<i64, String>> {
+    by_ids(conn, ids, "SELECT id, collection FROM records", " AND published IS NOT NULL", |r| Ok((r.get(0)?, r.get(1)?)))
 }
 
 /// For each of `values` (`None`: a record without one), whether a live record of `def` holds it in the unique field
@@ -827,13 +852,9 @@ fn live_copies(conn: &Connection, name: &str, all: bool, released: &[(i64, Strin
         let mut stmt = conn.prepare("SELECT id, published FROM records WHERE collection = ?1 AND published IS NOT NULL").map_err(fail)?;
         return stmt.query_map([name], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail);
     }
-    let mut out = vec![];
-    for (id, _) in released.iter().filter(|(_, c)| c == name) {
-        let live: Option<String> =
-            conn.query_row("SELECT published FROM records WHERE id = ?1 AND published IS NOT NULL", [id], |r| r.get(0)).optional().map_err(fail)?;
-        out.extend(live.map(|json| (*id, json)));
-    }
-    Ok(out)
+    let ids: Vec<i64> = released.iter().filter(|(_, c)| c == name).map(|(id, _)| *id).collect();
+    let mut live = by_ids(conn, &ids, "SELECT id, published FROM records", " AND published IS NOT NULL", |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?;
+    Ok(ids.iter().filter_map(|id| live.remove(id).map(|json| (*id, json))).collect())
 }
 
 /// Checks what a release changed against the live definitions: each record it put live (`released`), and every
@@ -844,8 +865,12 @@ fn verify(conn: &Connection, renewed: &[String], released: &[(i64, String)], pro
     // A record draft follows its collection's pending definition; if that definition is not in the release,
     // say so, since the record itself may not have been edited by anyone.
     let pending_def = |name: &str| -> Result<bool, String> { Ok(coll_row(conn, name)?.is_some_and(|r| r.draft.is_some())) };
+    let mut live_def: HashMap<&str, bool> = HashMap::new();
     for (id, collection) in released {
-        if live_def_opt(conn, collection)?.is_some() {
+        if !live_def.contains_key(collection.as_str()) {
+            live_def.insert(collection, live_def_opt(conn, collection)?.is_some());
+        }
+        if live_def[collection.as_str()] {
             continue;
         }
         problems.push(if collection_gone(conn, collection)? {
@@ -859,6 +884,7 @@ fn verify(conn: &Connection, renewed: &[String], released: &[(i64, String)], pro
     names.dedup();
     for name in names {
         let Some(def) = live_def_opt(conn, name)? else { continue };
+        let mut docs = vec![];
         for (id, json) in live_copies(conn, name, renewed.contains(name), released)? {
             let doc: Value = serde_json::from_str(&json).map_err(|e| format!("记录 {id} 的内容已损坏：{e}"))?;
             if let Err(e) = crate::schema::normalize(&def, &doc, &serde_json::json!({})) {
@@ -869,8 +895,43 @@ fn verify(conn: &Connection, renewed: &[String], released: &[(i64, String)], pro
                 };
                 problems.push(format!("record:{id}：{e}{hint}"));
             }
-            if let Err(e) = check_unique(conn, &def, Some(id), &doc, true) {
-                problems.push(format!("record:{id}：{e}"));
+            docs.push((id, doc));
+        }
+        unique_among(conn, &def, &docs, problems)?;
+    }
+    Ok(())
+}
+
+/// `check_unique` for live records at once, `docs` being their live copies: for each unique field, the records of
+/// `docs` that share its value with another live record, a query for each five hundred.
+fn unique_among(conn: &Connection, def: &CollectionDef, docs: &[(i64, Value)], problems: &mut Vec<String>) -> Result<(), String> {
+    let fields: Vec<_> = def.fields.iter().filter(|f| f.unique).collect();
+    if fields.is_empty() || docs.is_empty() {
+        return Ok(());
+    }
+    if !crate::schema::valid_name(&def.name) || fields.iter().any(|f| !crate::schema::valid_name(&f.name)) {
+        return Err(format!("集合“{}”的名字或字段名不合法，无法检查唯一性。", def.name));
+    }
+    let c = &def.name;
+    let mut failed = std::collections::HashSet::new();
+    for f in fields {
+        let on = |col: &str| crate::query::field(conn.engine(), col, &f.name, crate::query::Kind::of(f));
+        let (a, b) = (on("a.published"), on("b.published"));
+        let held: Vec<&(i64, Value)> = docs.iter().filter(|(id, doc)| !failed.contains(id) && doc.get(&f.name).and_then(crate::query::to_sql).is_some()).collect();
+        for some in held.chunks(500) {
+            let list = some.iter().map(|(id, _)| id.to_string()).collect::<Vec<_>>().join(", ");
+            let sql = format!(
+                "SELECT a.id, min(b.id) FROM records a JOIN records b ON b.collection = '{c}' AND b.published IS NOT NULL AND b.id <> a.id AND {b} = {a} \
+                 WHERE a.collection = '{c}' AND a.published IS NOT NULL AND a.id IN ({list}) GROUP BY a.id"
+            );
+            let fail = |e: crate::db::Error| format!("检查字段“{}”是否唯一失败：{e}", f.name);
+            let mut stmt = conn.prepare(&sql).map_err(fail)?;
+            let pairs: HashMap<i64, i64> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
+            for (id, doc) in some {
+                if let Some(other) = pairs.get(id) {
+                    failed.insert(*id);
+                    problems.push(format!("record:{id}：{}", taken(f, doc, *other)));
+                }
             }
         }
     }
@@ -917,27 +978,30 @@ pub fn check_relations(conn: &Connection, renewed: &[String], released: &[(i64, 
         }
         let all = renewed.contains(name) || relations.iter().any(|f| emptied.iter().any(|t| Some(t.as_str()) == f.target.as_deref()));
         let fail = |e: crate::db::Error| format!("检查集合“{name}”的关联失败：{e}");
+        // (record, field, the record it points at), then which of those are live, read together.
+        let mut pointing: Vec<(i64, &crate::schema::FieldDef, i64)> = vec![];
         for (id, json) in live_copies(conn, name, all, released)? {
             let doc: Value = serde_json::from_str(&json).map_err(|e| format!("记录 {id} 的内容已损坏：{e}"))?;
             for f in &relations {
-                let target = f.target.as_deref().unwrap_or_default();
                 let ids: Vec<i64> = match doc.get(&f.name) {
                     Some(Value::Array(a)) => a.iter().filter_map(Value::as_i64).collect(),
                     Some(v) => v.as_i64().into_iter().collect(),
                     None => vec![],
                 };
-                for rid in ids {
-                    let live: Option<i64> = conn
-                        .query_row("SELECT id FROM records WHERE id = ?1 AND collection = ?2 AND published IS NOT NULL", params![rid, target], |r| r.get(0))
-                        .optional()
-                        .map_err(fail)?;
-                    if live.is_none() {
-                        problems.push(format!(
-                            "record:{id} 的字段“{}”指向 record:{rid}，而它不是集合“{target}”里一条线上的记录（还没发布、正在被删除，或属于别的集合）：请把两者一起发布，或先改掉这个引用。",
-                            f.name
-                        ));
-                    }
-                }
+                pointing.extend(ids.into_iter().map(|rid| (id, *f, rid)));
+            }
+        }
+        let mut wanted: Vec<i64> = pointing.iter().map(|(_, _, rid)| *rid).collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let live = live_among(conn, &wanted).map_err(fail)?;
+        for (id, f, rid) in pointing {
+            let target = f.target.as_deref().unwrap_or_default();
+            if live.get(&rid).map(String::as_str) != Some(target) {
+                problems.push(format!(
+                    "record:{id} 的字段“{}”指向 record:{rid}，而它不是集合“{target}”里一条线上的记录（还没发布、正在被删除，或属于别的集合）：请把两者一起发布，或先改掉这个引用。",
+                    f.name
+                ));
             }
         }
     }
@@ -971,14 +1035,21 @@ pub fn check_views(conn: &Connection, released: &[String], collections: &[String
 /// What a record draft becomes when it goes live. The draft follows the definition in force for drafts; when that is
 /// a pending definition outside this release, the draft is brought back to the live definition first. Either way
 /// the result is validated and cleaned against the live definition, so what goes live is exactly what the rules allow.
-fn live_copy_of(conn: &Connection, id: i64, collection: &str, draft: Option<&str>, problems: &mut Vec<String>) -> Result<Option<String>, String> {
+#[allow(clippy::type_complexity)]
+fn live_copy_of(
+    conn: &Connection, id: i64, collection: &str, draft: Option<&str>, defs: &mut HashMap<String, (Option<CollectionDef>, Option<String>)>, problems: &mut Vec<String>,
+) -> Result<Option<String>, String> {
     let Some(draft) = draft else { return Ok(None) };
-    let Some(def) = live_def_opt(conn, collection)? else {
+    if !defs.contains_key(collection) {
+        let read = (live_def_opt(conn, collection)?, coll_row(conn, collection)?.and_then(|r| r.draft));
+        defs.insert(collection.to_string(), read);
+    }
+    let (def, pending) = defs.get(collection).cloned().expect("just read");
+    let Some(def) = def else {
         // Not live: verification reports it; keep the draft as it is.
         return Ok(Some(draft.to_string()));
     };
     let doc: Value = serde_json::from_str(draft).map_err(|e| format!("记录 {id} 的内容已损坏：{e}"))?;
-    let pending = coll_row(conn, collection)?.and_then(|r| r.draft);
     let hint = |e: String| match &pending {
         Some(_) => format!("record:{id}：{e}（这条记录的草稿是按 collection:{collection} 尚未发布的定义写的，请把 collection:{collection} 一起发布）"),
         None => format!("record:{id}：{e}"),
@@ -1093,9 +1164,34 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
 
     let fail = |e: crate::db::Error| format!("发布失败：{e}");
     let tx = conn.unchecked_transaction().map_err(fail)?;
+    // The collection and the draft's starting point of every record in the release, read together: a trip to the
+    // database for each thousand records rather than several for each one.
+    let record_ids: Vec<i64> = chosen.iter().filter_map(|t| if let Target::Record(id) = t { Some(*id) } else { None }).collect();
+    let mut facts: HashMap<i64, (String, Option<String>)> = HashMap::new();
+    let mut slots: HashMap<i64, Slot> = HashMap::new();
+    for some in record_ids.chunks(1000) {
+        let list = some.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+        let sql = format!("SELECT id, collection, draft_base, published, draft, draft_deleted, draft_actor, draft_note FROM records WHERE id IN ({list})");
+        let mut stmt = tx.prepare(&sql).map_err(fail)?;
+        let rows = stmt
+            .query_map([], |r| {
+                let s = Slot { published: r.get(3)?, draft: r.get(4)?, draft_deleted: r.get(5)?, actor: r.get(6)?, note: r.get(7)? };
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, s))
+            })
+            .map_err(fail)?;
+        for row in rows {
+            let (id, collection, base, s) = row.map_err(fail)?;
+            facts.insert(id, (collection, base));
+            slots.insert(id, s);
+        }
+    }
     let mut items = vec![];
     for target in chosen {
-        let s = slot(&tx, &target)?.ok_or_else(|| missing(&target))?;
+        let s = match &target {
+            Target::Record(id) => slots.remove(id),
+            _ => slot(&tx, &target)?,
+        };
+        let s = s.ok_or_else(|| missing(&target))?;
         items.push((target, s));
     }
     items.sort_by_key(|(t, s)| rank(t, s.draft_deleted));
@@ -1108,6 +1204,13 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
         .collect();
 
     let mut problems: Vec<String> = vec![];
+    // Each collection's live definition and pending one, read once for all its records.
+    let mut defs_of: HashMap<String, (Option<CollectionDef>, Option<String>)> = HashMap::new();
+    // What each record's live copy became here, for its history when no definition changes with it.
+    let mut wrote: HashMap<i64, Option<String>> = HashMap::new();
+    // The same, in release order, written five hundred to a statement once every record is read. Records come after
+    // the definitions that go live and before anything is deleted (`rank`), so nothing in between reads them.
+    let mut queued: Vec<(i64, Option<String>)> = vec![];
     // Fields the site changed after the drafts were written: told together, every record, ahead of the rest.
     let mut overtaken_by: Vec<(i64, String)> = vec![];
     // For the dead-link check: records this release takes offline, and site files it puts live.
@@ -1142,17 +1245,13 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
                 tx.execute(&format!("UPDATE collections SET deleted = 1, {clear} WHERE name = ?1"), [name]).map_err(fail)?;
             }
             Target::Record(id) => {
-                let collection: String = tx.query_row("SELECT collection FROM records WHERE id = ?1", [id], |r| r.get(0)).map_err(fail)?;
+                let (collection, base) = facts.get(id).cloned().ok_or_else(|| missing(target))?;
                 if !s.draft_deleted {
-                    overtaken(&tx, *id, &collection, s.published.as_deref(), s.draft.as_deref(), &mut overtaken_by)?;
+                    overtaken(&tx, *id, &collection, base.as_deref(), s.published.as_deref(), s.draft.as_deref(), &mut overtaken_by)?;
                 }
-                let live = if s.draft_deleted { None } else { Some(live_copy_of(&tx, *id, &collection, s.draft.as_deref(), &mut problems)?) };
-                tx.execute(
-                    &format!("UPDATE records SET published = ?2, slug = coalesce(draft_slug, slug), draft_slug = NULL, draft_base = NULL, owner = coalesce(draft_owner, owner), draft_owner = NULL, {clear}, updated_at = datetime('now') WHERE id = ?1"),
-                    params![id, live],
-                )
-                    .map_err(fail)?;
-                crate::media::note_uses(&tx, *id, live.as_ref().and_then(Option::as_deref))?;
+                let live = if s.draft_deleted { None } else { Some(live_copy_of(&tx, *id, &collection, s.draft.as_deref(), &mut defs_of, &mut problems)?) };
+                wrote.insert(*id, live.clone().flatten());
+                queued.push((*id, live.flatten()));
                 if !s.draft_deleted {
                     released.push((*id, collection.clone()));
                 } else {
@@ -1173,6 +1272,28 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
             }
         }
     }
+    let clear = "draft = NULL, draft_actor = NULL, draft_note = NULL, draft_deleted = 0";
+    for some in queued.chunks(500) {
+        let marks = (0..some.len()).map(|i| format!("(?{}, ?{})", 2 * i + 1, 2 * i + 2)).collect::<Vec<_>>().join(", ");
+        let values: Vec<Sql> = some.iter().flat_map(|(id, doc)| [Sql::Integer(*id), doc.clone().map_or(Sql::Null, Sql::Text)]).collect();
+        tx.execute(
+            &format!(
+                "WITH v(id, doc) AS (VALUES {marks}) UPDATE records SET published = v.doc, slug = coalesce(draft_slug, slug), draft_slug = NULL, draft_base = NULL, \
+                 owner = coalesce(draft_owner, owner), draft_owner = NULL, {clear}, updated_at = datetime('now') FROM v WHERE records.id = v.id"
+            ),
+            values,
+        )
+        .map_err(fail)?;
+    }
+    // Which members' files the records now hold, for every record of the release at once.
+    let ids: Vec<i64> = wrote.keys().copied().collect();
+    for some in ids.chunks(1000) {
+        let list = some.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+        tx.execute(&format!("DELETE FROM file_uses WHERE record IN ({list})"), []).map_err(fail)?;
+    }
+    let held: Vec<(i64, String)> = wrote.iter().filter_map(|(id, doc)| Some((*id, doc.clone()?))).collect();
+    let (ids, docs): (Vec<i64>, Vec<String>) = held.into_iter().unzip();
+    crate::media::note_new_uses(&tx, &ids, &docs)?;
     for (name, live) in &defs {
         match live {
             true => sync_indexes(&tx, &live_def(&tx, name)?)?,
@@ -1230,18 +1351,31 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
         if quiet.is_empty() {
             return Ok(false);
         }
-        let collection: String = tx.query_row("SELECT collection FROM records WHERE id = ?1", [id], |r| r.get(0)).map_err(fail)?;
-        Ok(quiet.contains(&collection))
+        Ok(facts.get(id).is_some_and(|(c, _)| quiet.contains(c)))
     };
     let mut published = vec![];
+    // (target, what went live, what was live, who, why), written a hundred rows to a statement.
+    let mut rows: Vec<(String, Option<String>, Option<String>, String, String)> = vec![];
     for (target, s) in items {
         published.push(target.to_string());
         if unrecorded(&target)? {
             continue;
         }
-        let doc = if s.draft_deleted { None } else { live_copy(&target)? };
-        tx.execute(version, params![release, target.to_string(), doc, s.published, s.actor.unwrap_or_else(|| actor.name.clone()), s.note.unwrap_or_else(|| note.to_string())])
-            .map_err(fail)?;
+        // What the loop above wrote, unless a definition changed here and may have rewritten it since.
+        let doc = match (&target, s.draft_deleted) {
+            (_, true) => None,
+            (Target::Record(id), false) if defs.is_empty() => wrote.get(id).cloned().flatten(),
+            _ => live_copy(&target)?,
+        };
+        rows.push((target.to_string(), doc, s.published, s.actor.unwrap_or_else(|| actor.name.clone()), s.note.unwrap_or_else(|| note.to_string())));
+    }
+    for some in rows.chunks(100) {
+        let marks = (0..some.len()).map(|i| format!("(?1, ?{}, ?{}, ?{}, ?{}, ?{})", 5 * i + 2, 5 * i + 3, 5 * i + 4, 5 * i + 5, 5 * i + 6)).collect::<Vec<_>>().join(", ");
+        let mut values = params![release];
+        for (t, doc, prev, who, why) in some {
+            values.extend([Sql::Text(t.clone()), doc.clone().map_or(Sql::Null, Sql::Text), prev.clone().map_or(Sql::Null, Sql::Text), Sql::Text(who.clone()), Sql::Text(why.clone())]);
+        }
+        tx.execute(&format!("INSERT INTO versions(release_id, target, doc, prev, actor, note) VALUES {marks}"), values).map_err(fail)?;
     }
     // Records rewritten by a definition change, but not themselves part of the release, get a version too.
     for (id, before, collection) in rewritten {
@@ -1509,14 +1643,14 @@ fn grouped(conn: &Connection, targets: &[String], line: impl Fn(&str, usize) -> 
 /// Each field a record's draft changes that the site changed too since the draft was last written (a member, a
 /// function, the content API), to another value again: publishing would put the draft's value over theirs unseen. `live` is the
 /// live copy as this release found it. A field either side does not have (a definition renamed it) is left alone.
-fn overtaken(conn: &Connection, id: i64, collection: &str, live: Option<&str>, draft: Option<&str>, problems: &mut Vec<(i64, String)>) -> Result<(), String> {
-    let base: Option<String> = conn.query_row("SELECT draft_base FROM records WHERE id = ?1", [id], |r| r.get(0)).map_err(|e| format!("读取记录 {id} 失败：{e}"))?;
+#[allow(clippy::too_many_arguments)]
+fn overtaken(conn: &Connection, id: i64, collection: &str, base: Option<&str>, live: Option<&str>, draft: Option<&str>, problems: &mut Vec<(i64, String)>) -> Result<(), String> {
     let (Some(base), Some(live), Some(draft)) = (base, live, draft) else { return Ok(()) };
     if base == live {
         return Ok(());
     }
     let parse = |t: &str| serde_json::from_str::<Value>(t).unwrap_or(Value::Null);
-    let (base, live, draft) = (parse(&base), parse(live), parse(draft));
+    let (base, live, draft) = (parse(base), parse(live), parse(draft));
     let def = current_def(conn, collection).ok().flatten();
     let title = |k: &str| def.as_ref().and_then(|d| d.field(k)).map_or_else(|| k.to_string(), |f| f.title.clone());
     for (k, mine) in draft.as_object().into_iter().flatten() {
@@ -1539,21 +1673,25 @@ pub(crate) fn refs_in(text: &str) -> Vec<i64> {
 /// a record it takes offline may not be linked from anything that stays live.
 fn check_links(conn: &Connection, released: &[(i64, String)], files: &[String], gone: &[i64], problems: &mut Vec<String>) -> Result<(), String> {
     let fail = |e: crate::db::Error| format!("检查链接失败：{e}");
-    let live = |id: i64| -> Result<bool, String> {
-        conn.query_row("SELECT published IS NOT NULL FROM records WHERE id = ?1", [id], |r| r.get::<_, bool>(0)).optional().map_err(fail).map(|v| v.unwrap_or(false))
-    };
     let mut sources: Vec<(String, String)> = vec![];
-    for (id, _) in released {
-        let doc: Option<String> = conn.query_row("SELECT published FROM records WHERE id = ?1", [id], |r| r.get(0)).map_err(fail)?;
-        sources.push((format!("record:{id}"), doc.unwrap_or_default()));
+    let ids: Vec<i64> = released.iter().map(|(id, _)| *id).collect();
+    let mut docs = by_ids(conn, &ids, "SELECT id, published FROM records", " AND published LIKE '%/\\_r/%' ESCAPE '\\'", |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?;
+    for id in ids {
+        if let Some(doc) = docs.remove(&id) {
+            sources.push((format!("record:{id}"), doc));
+        }
     }
     for path in files {
         let doc: Option<String> = conn.query_row("SELECT published FROM site_files WHERE path = ?1", [path], |r| r.get(0)).map_err(fail)?;
         sources.push((format!("file:{path}"), doc.unwrap_or_default()));
     }
+    let mut linked: Vec<i64> = sources.iter().flat_map(|(_, text)| refs_in(text)).collect();
+    linked.sort_unstable();
+    linked.dedup();
+    let live = live_among(conn, &linked).map_err(fail)?;
     for (from, text) in &sources {
         for id in refs_in(text) {
-            if !live(id)? {
+            if !live.contains_key(&id) {
                 problems.push(format!("{from} 链接到 record:{id}，它不在线上：请把它一起发布，或先去掉这个链接。"));
             }
         }

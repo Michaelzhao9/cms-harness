@@ -182,3 +182,55 @@ fn a_function_lists_without_counting_too() {
     let body = &out["body"];
     assert!(body.get("total").is_none() && body["more"] == true && body["items"].as_array().unwrap().len() == 2, "{out}");
 }
+
+/// A release of more records than one trip to the database reads still finds what is wrong with any of them: a value
+/// another record holds, a relation to a record that is not live, a link to one.
+#[test]
+fn a_large_release_is_checked_in_batches_and_misses_nothing() {
+    let app = app();
+    collection(&app, json!({"name": "tags", "title": "标签", "note": "x", "fields": [{"name": "title", "title": "标题", "type": "text"}]}));
+    collection(&app, json!({"name": "items", "title": "条目", "note": "x", "fields": [
+        {"name": "title", "title": "标题", "type": "text", "required": true}, {"name": "code", "title": "编号", "type": "text", "unique": true},
+        {"name": "tag", "title": "标签", "type": "relation", "target": "tags"}]}));
+    let live = record(&app, "tags", json!({"title": "a"}));
+    publish_all(&app);
+    let draft_only = record(&app, "tags", json!({"title": "b"}));
+    app.conn()
+        .execute(
+            &format!("WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < 1200) INSERT INTO records(collection, draft, draft_actor, draft_note) \
+             SELECT 'items', '{{\"title\":\"t' || i || '\",\"code\":\"c' || i || '\",\"tag\":{live},\"body\":\"/_r/{live}\"}}', 'x', 'x' FROM k"),
+            [],
+        )
+        .unwrap();
+    let ids: Vec<i64> = {
+        let conn = app.conn();
+        let mut stmt = conn.prepare("SELECT id FROM records WHERE collection = 'items' ORDER BY id").unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    let set = |id: i64, doc: Value| {
+        app.conn().execute("UPDATE records SET draft = ?1 WHERE id = ?2", cms_harness::db::params![doc.to_string(), id]).unwrap();
+    };
+    set(ids[1100], json!({"title": "dup", "code": "c1", "tag": live}));
+    set(ids[700], json!({"title": "pointing", "code": "p", "tag": draft_only}));
+    set(ids[1199], json!({"title": "linking", "code": "l", "body": format!("/_r/{draft_only}")}));
+    let only: Vec<String> = ids.iter().map(|id| format!("record:{id}")).collect();
+    let e = err(&app, &builder(), "publish", json!({"targets": only, "note": "x"}));
+    assert!(e.contains(&format!("record:{}", ids[1100])) && e.contains("必须唯一"), "{e}");
+    assert!(e.contains(&format!("record:{} 的字段“tag”指向 record:{draft_only}", ids[700])), "{e}");
+    assert!(e.contains(&format!("record:{} 链接到 record:{draft_only}", ids[1199])), "{e}");
+    // Put right, the same release goes live, every record with its history.
+    set(ids[1100], json!({"title": "dup", "code": "c1101", "tag": live}));
+    set(ids[700], json!({"title": "pointing", "code": "p", "tag": live}));
+    set(ids[1199], json!({"title": "linking", "code": "l"}));
+    ok(&app, &builder(), "publish", json!({"targets": only, "note": "x"}));
+    let (live_n, versions): (i64, i64) = {
+        let conn = app.conn();
+        (
+            conn.query_row("SELECT count(*) FROM records WHERE collection = 'items' AND published IS NOT NULL AND draft IS NULL", [], |r| r.get(0)).unwrap(),
+            conn.query_row("SELECT count(*) FROM versions WHERE target LIKE 'record:%' AND doc IS NOT NULL AND release_id = (SELECT max(id) FROM releases)", [], |r| r.get(0)).unwrap(),
+        )
+    };
+    assert_eq!((live_n, versions), (1200, 1200));
+    let held: String = app.conn().query_row("SELECT doc FROM versions WHERE target = ?1 ORDER BY id DESC LIMIT 1", [format!("record:{}", ids[700])], |r| r.get(0)).unwrap();
+    assert!(held.contains("pointing"), "{held}");
+}
