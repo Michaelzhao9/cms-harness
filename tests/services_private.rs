@@ -16,7 +16,7 @@ async fn a_service_is_https_and_never_inside_the_private_network() {
     assert!(save("http://api.example.com").unwrap_err().contains("https"));
     ok(&app, &builder(), "write_site_file", json!({"path": "_fn/in.js", "content": "export default function () { try { return services.call('inside', '/x'); } catch (e) { return { error: e.message }; } }", "note": "x"}));
     publish_all(&app);
-    for base in ["https://127.0.0.1:9/v1", "https://localhost:9", "https://10.0.0.8", "https://[::1]:9"] {
+    for base in ["https://127.0.0.1:9/v1", "https://localhost:9", "https://10.0.0.8", "https://[::1]:9", "https://[64:ff9b::a00:8]:9", "https://[2002:7f00:1::]:9", "https://[::a00:8]:9"] {
         save(base).unwrap();
         let (_, v) = post_json(&app, "/_fn/in", None, json!({})).await;
         assert!(v["error"].as_str().unwrap_or_default().contains("内网或本机地址"), "{base}: {v}");

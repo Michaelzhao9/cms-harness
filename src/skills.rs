@@ -182,10 +182,22 @@ pub(crate) fn public_ip(ip: IpAddr) -> bool {
             !(v.is_private() || v.is_loopback() || v.is_link_local() || v.is_broadcast() || v.is_multicast() || v.is_documentation()
                 || o[0] == 0 || (o[0] == 100 && (64..128).contains(&o[1])) || (o[0] == 198 && (18..20).contains(&o[1])) || o[0] >= 240)
         }
-        IpAddr::V6(v) => match v.to_ipv4_mapped() {
-            Some(v4) => public_ip(IpAddr::V4(v4)),
-            None => !(v.is_loopback() || v.is_unspecified() || v.is_multicast() || (v.segments()[0] & 0xfe00) == 0xfc00 || (v.segments()[0] & 0xffc0) == 0xfe80),
-        },
+        IpAddr::V6(v) => {
+            if let Some(v4) = v.to_ipv4_mapped() {
+                return public_ip(IpAddr::V4(v4));
+            }
+            let s = v.segments();
+            let v4 = |hi: u16, lo: u16| IpAddr::V4(std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)));
+            // NAT64 (64:ff9b::/96; 64:ff9b:1::/48 is local) and 6to4 (2002::/16) end up at the IPv4 address inside.
+            if (s[0], s[1]) == (0x64, 0xff9b) {
+                return s[2..6] == [0; 4] && public_ip(v4(s[6], s[7]));
+            }
+            if s[0] == 0x2002 {
+                return public_ip(v4(s[1], s[2]));
+            }
+            // Teredo hides where it ends up; ::/96 (the old IPv4-compatible form, :: and ::1) goes nowhere public.
+            !((s[0], s[1]) == (0x2001, 0) || s[..6] == [0; 6] || v.is_multicast() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80)
+        }
     }
 }
 

@@ -33,7 +33,7 @@ use rquickjs::{Context, Ctx, Function, Module, Promise, Runtime};
 use crate::db::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -393,6 +393,34 @@ pub enum Again {
 /// `None` when the connection it is on is the writer already.
 pub type Upgrade<'a> = dyn Fn() -> Option<crate::Writer<'a>> + 'a;
 
+/// What a run on a reader needs of the server it runs on.
+pub struct OnReader<'a> {
+    pub writer: &'a Upgrade<'a>,
+    /// It moves to the writer at its first write even before it calls a service: it is not to be run again.
+    pub at_once: bool,
+    /// How many of the server's runs wait for a service now, and how many may: each holds a reader meanwhile, and
+    /// the pages need the rest.
+    pub waiting: &'a AtomicUsize,
+    pub most: usize,
+}
+
+/// A place among the runs waiting for a service, given back when dropped.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl<'a> Waiting<'a> {
+    fn take(on: &OnReader<'a>) -> Option<Waiting<'a>> {
+        let had = on.waiting.fetch_add(1, Ordering::SeqCst);
+        let held = Waiting(on.waiting);
+        (had < on.most).then_some(held)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// A run's clock: the time it has, which waiting for another service pushes on, since waiting is not running.
 #[derive(Clone)]
 struct Clock {
@@ -751,7 +779,8 @@ fn crypto(args: &Value) -> Result<Value, String> {
 /// Runs the function in `source` (the site file `name`) for one request. `dry`: a trial run against the drafts'
 /// definitions that keeps nothing it writes. `uploads`: where uploaded files are, for the media fields it writes.
 /// A live run that asks to call a service before it has written anything stops there (`Again::OnReader`): the
-/// writer is not held while a service is waited for. A trial run (`dry`) calls it where it is.
+/// writer is not held while a service is waited for. A trial run (`dry`) sends nothing to a service and signs
+/// nothing for real: a draft reaches nothing outside before a person publishes it.
 pub fn run(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, dry: bool) -> Outcome {
     run_as(conn, uploads, name, source, call, dry, None)
 }
@@ -759,12 +788,12 @@ pub fn run(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &C
 /// `run` on a reader, beside other runs: a run that only reads needs no turn at the writer. One that asks to write
 /// is stopped there, having written nothing (`Again::AtWriter`): it is to be run again at the writer. Unless it has
 /// called a service by then (it is not run again: the service would be asked twice), or `at_once`: then it moves
-/// to the writer `upgrade` gives, takes its turn there, and goes on, reading and writing there from then on.
-pub fn run_reading(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, upgrade: &Upgrade<'_>, at_once: bool) -> Outcome {
-    run_as(conn, uploads, name, source, call, false, Some((upgrade, at_once)))
+/// to the writer, takes its turn there, and goes on, reading and writing there from then on.
+pub fn run_reading(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, on: &OnReader<'_>) -> Outcome {
+    run_as(conn, uploads, name, source, call, false, Some(on))
 }
 
-fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, dry: bool, reading: Option<(&Upgrade<'_>, bool)>) -> Outcome {
+fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, dry: bool, reading: Option<&OnReader<'_>>) -> Outcome {
     // What the run writes is kept or undone as one; a write that fails undoes only itself, so the script can carry on.
     // With no transaction around it the run is one of its own, and on SQLite that takes the write lock before the
     // script starts, while waiting for another process that is writing is still possible: SQLite refuses at once
@@ -813,16 +842,19 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                 }
                 Ok(ToHost::Data(op, args)) => {
                     if WRITES.contains(&op.as_str()) {
-                        if let (Some((upgrade, at_once)), None) = (reading, writer.get()) {
-                            if asked == 0 && !at_once {
+                        if let (Some(on), None) = (reading, writer.get()) {
+                            if asked == 0 && !on.at_once {
                                 wrote = true;
                                 again = Again::AtWriter;
                                 break Err("这次运行要写数据，换到写入的连接上重新运行。".to_string());
                             }
-                            let taken = match writer.get_or_init(upgrade) {
+                            // Waiting for its turn at the writer is not running, as before a run starts.
+                            let waited = Instant::now();
+                            let taken = match writer.get_or_init(on.writer) {
                                 Some(w) => w.savepoint("hc_fn").and_then(|s| w.take_turn().map(|()| Some(s))),
                                 None => conn.take_turn().map(|()| None),
                             };
+                            clock.wait(waited.elapsed());
                             match taken {
                                 Ok(s) => moved = s,
                                 Err(e) => break Err(db(e)),
@@ -858,12 +890,23 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                         } else if asked >= MAX_SERVICE_CALLS {
                             Err(format!("一次运行最多调 {MAX_SERVICE_CALLS} 次外部服务。"))
                         } else {
-                            // ponytail: a trial run (`run_function`, the preview) holds the writer while it waits; it is
-                            // the builder's own, and seldom. Run trials on a reader too if that ever holds the site up.
                             asked += 1;
                             let waited = Instant::now();
                             let a: Value = serde_json::from_str(&args).unwrap_or_default();
-                            let out = crate::services::call(at, data_dir, &a);
+                            // Reading the service is SQL on the run's clock, which a wait before may have moved on.
+                            let _ = at.stop_at(Some(clock.deadline()));
+                            let out = match (dry, reading) {
+                                // A trial: everything is checked, nothing is sent.
+                                (true, _) | (_, None) => crate::services::call(at, data_dir, &a, false),
+                                (false, Some(on)) => match Waiting::take(on) {
+                                    Some(held) => {
+                                        let out = crate::services::call(at, data_dir, &a, true);
+                                        drop(held);
+                                        out
+                                    }
+                                    None => Err(format!("外部服务这会儿太忙：同时在等回答的已经有 {} 个，请稍后再试。", on.most)),
+                                },
+                            };
                             clock.wait(waited.elapsed());
                             if logs.len() < MAX_LOG_LINES {
                                 let said = match &out {
@@ -872,7 +915,8 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                                 };
                                 let method = a[2]["method"].as_str().map_or_else(|| if a[2]["json"].is_null() && a[2]["form"].is_null() && a[2]["body"].is_null() { "GET".into() } else { "POST".into() }, str::to_ascii_uppercase);
                                 let path: String = a[1].as_str().unwrap_or_default().chars().take(200).collect();
-                                logs.push(format!("services.call {} {method} {path} → {said}（{} 毫秒）", a[0].as_str().unwrap_or_default(), waited.elapsed().as_millis()));
+                                let trial = if dry { "（试运行，没有真的发）" } else { "" };
+                                logs.push(format!("services.call {} {method} {path} → {said}（{} 毫秒）{trial}", a[0].as_str().unwrap_or_default(), waited.elapsed().as_millis()));
                             }
                             out
                         }
@@ -882,9 +926,11 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                                 return crypto(&a);
                             }
                             if op == "service_crypto" {
+                                at.stop_at(Some(clock.deadline())).map_err(db)?;
+                                // A trial signs nothing for real: a signature is as good as the key to whoever gets it.
                                 return match a[0].as_str() {
-                                    Some("hmac") => crate::services::hmac(at, data_dir, &a),
-                                    Some("sign") => crate::services::sign(at, data_dir, &a),
+                                    Some("hmac") => crate::services::hmac(at, data_dir, &a, !dry),
+                                    Some("sign") => crate::services::sign(at, data_dir, &a, !dry),
                                     Some("verify") => crate::services::verify(at, &a),
                                     _ => Err("services 只有 call、hmac、sign、verify。".into()),
                                 };

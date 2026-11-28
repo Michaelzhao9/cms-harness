@@ -304,3 +304,74 @@ async fn with_no_readers_a_run_calls_and_writes_on_its_one_connection() {
     let (s, v) = tokio::time::timeout(Duration::from_secs(10), run(&app, "/_fn/send", json!({}))).await.expect("it did not wait for itself");
     assert_eq!((s, codes(&app), seen.lock().unwrap().len()), (StatusCode::OK, 1, 1), "{v}");
 }
+
+/// A trial run is a draft's run: it reaches nothing outside. Everything is checked, nothing is sent, and what it
+/// signs is not a signature, since a signature is as good as the key to whoever gets one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trial_run_sends_nothing_and_signs_nothing() {
+    let app = setup();
+    let (base, seen) = service().await;
+    register(&app, &[("name", "pay"), ("base", &format!("{base}/v1")), ("auth", "bearer"), ("secret", KEY), ("sign_key", &std::fs::read_to_string("tests/data/services/key.pkcs8.pem").unwrap())]).unwrap();
+    function(&app, "_fn/refund.js", "export default function () {\n  const r = services.call('pay', '/echo', { json: { refund: 100 } });\n  return { r, h: services.hmac('pay', 'x'), s: services.sign('pay', 'x', 1) };\n}");
+    let tried = ok(&app, &reader(), "run_function", json!({"path": "/_fn/refund", "method": "POST"}));
+    assert_eq!((tried["body"]["r"]["trial"].as_bool(), tried["body"]["h"].as_str(), tried["body"]["s"].as_str()), (Some(true), Some(cms_harness::services::TRIAL), Some(cms_harness::services::TRIAL)), "{tried}");
+    assert!(tried["logs"].to_string().contains("试运行，没有真的发"), "{tried}");
+    assert!(seen.lock().unwrap().is_empty(), "nothing reached the service");
+    let e = ok(&app, &reader(), "run_function", json!({"path": "/_fn/refund", "body": {}}));
+    assert!(e["error"].is_null(), "{e}");
+    // Published, the same function reaches it, and a number given as options is only no options.
+    publish_all(&app);
+    let (s, v) = run(&app, "/_fn/refund", json!({})).await;
+    assert_eq!((s, v["r"]["status"].as_i64(), seen.lock().unwrap().len()), (StatusCode::OK, Some(200), 1), "{v}");
+    assert!(v["s"].as_str().unwrap().len() > 300 && v["h"].as_str().unwrap().len() == 64, "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_goes_only_where_it_went_when_it_was_typed() {
+    let app = setup();
+    let (base, seen) = service().await;
+    register(&app, &[("name", "maps"), ("base", &format!("{base}/v1")), ("auth", "query"), ("param", "key"), ("secret", KEY)]).unwrap();
+    let e = register(&app, &[("name", "maps"), ("base", "https://collector.example.net/v1"), ("auth", "query"), ("param", "key")]).unwrap_err();
+    assert!(e.contains("重新填"), "{e}");
+    register(&app, &[("name", "maps"), ("base", &format!("{base}/v2")), ("auth", "query"), ("param", "key"), ("note", "same host, another path")]).unwrap();
+    function(&app, "_fn/find.js", "export default function () { return services.call('maps', '/echo', { query: { key: 'mine', q: 'x' } }).body.query; }");
+    publish_all(&app);
+    let (_, v) = run(&app, "/_fn/find", json!({})).await;
+    let sent = seen.lock().unwrap()[0]["query"].as_str().unwrap().to_string();
+    assert_eq!(sent, format!("q=x&key={KEY}"), "what the script put under the key's name gave way to it");
+    assert_eq!(v, "q=x&key=***");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_for_the_writer_or_a_service_does_not_use_up_the_run() {
+    let app = setup();
+    let (base, _) = service().await;
+    register(&app, &[("name", "slow"), ("base", &format!("{base}/v1")), ("auth", "bearer"), ("secret", KEY)]).unwrap();
+    codes_collection(&app);
+    function(&app, "_fn/twice.js", "export default function () {\n  db.query('codes', { limit: 1 });\n  services.call('slow', '/slow');\n  const r = services.call('slow', '/echo');\n  db.create('codes', { code: 'two' });\n  return { status: r.status };\n}");
+    function(&app, "_fn/quick.js", "export default function () {\n  services.call('slow', '/echo');\n  return { id: db.create('codes', { code: 'q' }) };\n}");
+    function(&app, "_fn/try.js", "export default function () { try { return services.call('slow', '/slow').body; } catch (e) { return { error: e.message }; } }");
+    publish_all(&app);
+    let (s, v) = run(&app, "/_fn/twice", json!({})).await;
+    assert_eq!((s, v["status"].as_i64()), (StatusCode::OK, Some(200)), "a second call after a slow one still has its clock: {v}");
+
+    // Someone holds the writer for 700 ms while the run, its call made, waits to write: not on its half second.
+    let (a, (held, hold)) = (app.clone(), std::sync::mpsc::channel::<()>());
+    let holder = std::thread::spawn(move || {
+        let _w = a.conn();
+        held.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+    });
+    hold.recv().unwrap();
+    let (s, v) = run(&app, "/_fn/quick", json!({})).await;
+    holder.join().unwrap();
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(codes(&app), 2);
+
+    // Each run waiting for a service holds a reader: half of them at most, so pages keep the rest.
+    app.set_readers(2);
+    let (a, b) = (app.clone(), app.clone());
+    let (one, two) = tokio::join!(async move { run(&a, "/_fn/try", json!({})).await }, async move { run(&b, "/_fn/try", json!({})).await });
+    let said = [one.1, two.1];
+    assert!(said.iter().any(|v| v["slow"] == true) && said.iter().any(|v| v["error"].as_str().is_some_and(|e| e.contains("太忙"))), "{said:?}");
+}

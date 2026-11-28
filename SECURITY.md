@@ -316,31 +316,47 @@ builder registered in **Settings → Outside services**. What keeps the keys and
 - **Only a builder registers one**, in the admin's settings. There is no tool for it: the chat and API keys can
   list services (`list_services`: name, address, how the key goes on, whether there is a key, a private key, a
   public key), never add, change or read one.
+- **A draft reaches nothing outside.** A trial run (`run_function`, which a read key and the chat may call, and a
+  page in the admin's preview) checks the service, the path and the options and sends nothing: `services.call`
+  answers `{status: 0, trial: true}`, and `services.hmac` and `services.sign` give a stand-in that signs nothing.
+  Only a function a person published calls a service or signs with its key.
 - **A key is written once and never read back.** The API key, the password for Basic and the private key a service
   signs with are encrypted (AES-256-GCM) with the server's own key before they are stored, each bound to its
   service and field, so a copy of the database or a backup alone does not give them away. The server's key is
   `HC_SECRET_KEY`, or `secret.key` in the data folder (`0600`), made the first time; it is not in backups. The
-  settings page, the chat, the log and the scripts never get a key: to change one, type a new one.
+  settings page, the chat, the log and the scripts never get a key: to change one, type a new one. Moving a
+  service to another host needs its key typed again, so a key kept from before only goes where it went before.
 - **The server puts the key on.** A script names the service and a path; the request goes to the registered
   address with the path under it (`..` and other hosts are refused), the key added as registered and over any
-  header of that name the script set. Hosts, lengths and connection headers are the server's. Where the answer
-  repeats the key (an echo, an error quoting the request), it is replaced by `***` before the script sees it.
-- **Never into the private network.** As for notifications: the name is resolved, every address must be public,
-  the connection goes to the address checked, redirects are not followed; `HC_FETCH_ALLOW_PRIVATE=1` lifts it.
+  header or address parameter of that name the script set. Hosts, lengths and connection headers are the
+  server's. Where the answer repeats the key (an echo, an error quoting the request), as typed, as encoded in an
+  address or with its slashes escaped, it is replaced by `***` before the script sees it.
+- **No proxy.** A request goes to the address that was checked, never through `HTTPS_PROXY`, which would look the
+  name up again.
+- **Never into the private network.** As for notifications: the name is resolved, every address must be public
+  (an IPv6 address that carries an IPv4 one, NAT64, 6to4 or the old compatible form, by the IPv4 one inside;
+  Teredo not at all), the connection goes to the address checked, redirects are not followed;
+  `HC_FETCH_ALLOW_PRIVATE=1` lifts it.
   Only `https` addresses can be registered (or `http` with that switch).
-- **Bounded.** 10 seconds and 1 MB of answer for a request, 256 KB sent, 5 requests a run; each one is in the
-  function's log with its status and time.
+- **Bounded.** 10 seconds and 1 MB of answer for a request, 256 KB of body and 32 KB of address and headers sent,
+  5 requests a run; each one is in the function's log with its status and time. A run waiting for a service holds
+  a read-only connection, so at most half of them (one at least) wait at once: a call beyond that fails at once as
+  busy, and pages keep the rest. With no read-only connections (`HC_READERS=0`) the run waits on the one
+  connection, and everything waits with it.
 - **Nobody's writes wait for it.** A run waits for a service on a read-only connection: one that has called a
   service moves to the writer at its first write and goes on there, and after it has written it cannot call a
   service. A run at the writer that asks for one before writing (a function known to write, a timer) is stopped
   having done nothing and run again on a reader; one that has called a service is never run again, so a service
-  is not asked twice. A trial run (`run_function`, the preview) calls the service for real and, holding the writer,
-  makes the others wait meanwhile. What a run read before a service answered may have changed by the time it
-  writes: read again after the call what the write depends on.
+  is not asked twice. The time a run waits for a service, or for the writer after one, is not on its 500 ms. What
+  a run read before a service answered may have changed by the time it writes: read again after the call what the
+  write depends on. A restore closes the read-only connections before it takes the writer, so a run between its
+  call and its first write finishes first.
 - **Signing stays on the server.** `services.hmac` (SHA-256, SHA-1 or SHA-512, with a key prefix, suffix or chain
   of derivations), `services.sign` (RSA PKCS#1 v1.5 or PSS with SHA-256/384/512, keys of 2048 bits and more) and
   `services.verify` (against the platform's public key or certificate, stored as given since it is public) take
-  text and give a signature or `true`/`false`; no key comes out.
+  text and give a signature or `true`/`false`; no key comes out. What a function signs is its code's choice, and a
+  signature (or a key derived with `chain`) is as good as the key for what it covers: read what a function signs,
+  and who it hands the signature to, before publishing it.
 
 ## Files on disk
 

@@ -211,6 +211,9 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
         None => app.data_dir.join("harness.db"),
     };
     let unpacked = unpack(bytes, &db_path, &app.data_dir)?;
+    // On SQLite no reader stays on the file that is about to go: they are closed, and open again on the one put in.
+    // Before the writer is taken: a run on a reader that goes on to write waits for the writer, and is waited for.
+    let _closed = (app.conn().engine() == Engine::Sqlite).then(|| app.pause_readers());
     let mut conn = app.conn();
     let saved = match safety_copy(&conn, &app.data_dir) {
         Ok(p) => p,
@@ -222,8 +225,6 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
     if conn.engine() == Engine::Postgres {
         copy_in(unpacked, &conn)?;
     } else {
-        // No reader stays on the file that is about to go: they are closed, and open again on the one put in.
-        let _closed = app.pause_readers();
         // Close the old connection before its files are replaced.
         *conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
         // Whatever happened, a database is open again: the backup's, or the old one if the swap failed.

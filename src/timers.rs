@@ -224,7 +224,7 @@ fn run_one(app: &App, t: &Timer, due: i64) -> (Option<String>, bool, i64) {
         if let (func::Again::OnReader, Some((name, source))) = (out.again, &found) {
             let reader = app.read();
             let upgrade = || (!reader.is_writer()).then(|| app.conn());
-            out = func::run_reading(&reader, &uploads, name, source, &call, &upgrade, true);
+            out = func::run_reading(&reader, &uploads, name, source, &call, &app.on_reader(&upgrade, true));
         }
         let conn = app.conn();
         func::record(&conn, &call, &out);

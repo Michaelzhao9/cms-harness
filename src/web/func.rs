@@ -1,6 +1,6 @@
 //! Server functions over HTTP: `/…/_fn/<name>` runs the published script `…/_fn/<name>.js`.
 
-use crate::func::{self, Again, Call, Upgrade};
+use crate::func::{self, Again, Call};
 use crate::site::Mode;
 use crate::{App, Shared};
 use axum::extract::Request;
@@ -63,7 +63,7 @@ enum Ran {
     Fetches,
 }
 
-fn respond_as(app: &App, conn: &Connection, mode: Mode, call: Call, reading: Option<(&Upgrade<'_>, bool)>) -> Ran {
+fn respond_as(app: &App, conn: &Connection, mode: Mode, call: Call, reading: Option<&func::OnReader<'_>>) -> Ran {
     let rel = call.path.trim_start_matches('/');
     // An 端 only members may enter: its functions are behind the same door as its pages.
     if mode == Mode::Live {
@@ -76,7 +76,7 @@ fn respond_as(app: &App, conn: &Connection, mode: Mode, call: Call, reading: Opt
     let Some((name, source)) = func::file_of(conn, mode, &call.path) else { return Ran::Answered(refuse(StatusCode::NOT_FOUND, "没有这个功能。"), None) };
     let uploads = app.data_dir.join("uploads");
     let out = match reading {
-        Some((upgrade, at_once)) => func::run_reading(conn, &uploads, &name, &source, &call, upgrade, at_once),
+        Some(on) => func::run_reading(conn, &uploads, &name, &source, &call, on),
         None => func::run(conn, &uploads, &name, &source, &call, mode == Mode::Preview),
     };
     match out.again {
@@ -147,7 +147,8 @@ pub async fn live(app: Shared, req: Request) -> Response {
         let on_reader = |at_once: bool| -> Ran {
             let reader = app.read();
             let upgrade = || (!reader.is_writer()).then(|| app.conn());
-            respond_as(&app, &reader, Mode::Live, ready(&app, &reader, call.clone(), token.as_deref(), site_path.as_deref()), Some((&upgrade, at_once)))
+            let on = app.on_reader(&upgrade, at_once);
+            respond_as(&app, &reader, Mode::Live, ready(&app, &reader, call.clone(), token.as_deref(), site_path.as_deref()), Some(&on))
         };
         // The log is written at the writer, once the reader is given back.
         let answered = |resp: Response, logged: Option<Box<(Call, func::Outcome)>>| {

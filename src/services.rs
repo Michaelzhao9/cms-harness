@@ -62,9 +62,19 @@ fn server_key(data_dir: &Path) -> Result<[u8; 32], String> {
             use std::io::Write;
             let mut key = [0u8; 32];
             rand::rngs::OsRng.fill_bytes(&mut key);
-            let mut file = crate::store::private_file(&path).map_err(|e| format!("写不了 secret.key：{e}"))?;
-            file.write_all(b64().encode(key).as_bytes()).and_then(|()| file.sync_all()).map_err(|e| format!("写不了 secret.key：{e}"))?;
-            Ok(key)
+            // Written whole beside it, then linked into place, which fails if one is there already: two first uses
+            // at once end with one key, the one both then read.
+            let fail = |e: std::io::Error| format!("写不了 secret.key：{e}");
+            let tmp = data_dir.join(format!(".secret.key-{}", hex::encode(&key[..6])));
+            let mut file = crate::store::private_file(&tmp).map_err(fail)?;
+            file.write_all(b64().encode(key).as_bytes()).and_then(|()| file.sync_all()).map_err(fail)?;
+            let linked = std::fs::hard_link(&tmp, &path);
+            let _ = std::fs::remove_file(&tmp);
+            match linked {
+                Ok(()) => Ok(key),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read(&std::fs::read_to_string(&path).map_err(fail)?, "secret.key"),
+                Err(e) => Err(fail(e)),
+            }
         }
         Err(e) => Err(format!("读不了 secret.key：{e}")),
     }
@@ -249,8 +259,17 @@ pub fn save(conn: &Connection, data_dir: &Path, f: &Form) -> Result<(), String> 
     if !verify_key.is_empty() {
         public_key(verify_key)?;
     }
-    let had: Option<(Option<String>, Option<String>, Option<String>)> =
-        conn.query_row("SELECT secret, sign_key, verify_key FROM services WHERE name = ?1", [name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().map_err(db)?;
+    // (secret, sign_key, verify_key, base) of the service as it is.
+    type Kept = (Option<String>, Option<String>, Option<String>, String);
+    let had: Option<Kept> = conn
+        .query_row("SELECT secret, sign_key, verify_key, base FROM services WHERE name = ?1", [name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .optional()
+        .map_err(db)?;
+    // The key goes where the address says: one kept from before goes only where it went before.
+    let moved = had.as_ref().is_some_and(|h| h.0.is_some() && base_of(&h.3).map(|u| u.origin()) != base_of(&base).map(|u| u.origin()));
+    if moved && secret.is_empty() {
+        return Err("服务换了主机：请把密钥重新填一遍（密钥只发到填它时的那个地址）。".into());
+    }
     let kept = |typed: &str, field: &str, old: Option<Option<String>>| -> Result<Option<String>, String> {
         match typed {
             "" => Ok(old.flatten()),
@@ -339,8 +358,9 @@ fn text_of(v: &Value) -> String {
 
 /// `services.call(name, path, options)`: one request to a registered service. Returns `{status, ok, headers, text,
 /// body}` (`body` is the answer read as JSON, when it is JSON). Blocks for as long as the service takes, up to
-/// `TIMEOUT`.
-pub fn call(conn: &Connection, data_dir: &Path, args: &Value) -> Result<Value, String> {
+/// `TIMEOUT`. Unless `send` is false (a trial run): then all is checked, nothing is sent, and the answer says
+/// `trial: true`.
+pub fn call(conn: &Connection, data_dir: &Path, args: &Value, send: bool) -> Result<Value, String> {
     let name = args[0].as_str().ok_or("services.call 的第一个参数是服务的名字。")?;
     let path = args[1].as_str().ok_or("services.call 的第二个参数是路径，以 / 开头，比如 \"/v1/messages\"。")?;
     let opts = &args[2];
@@ -363,7 +383,9 @@ pub fn call(conn: &Connection, data_dir: &Path, args: &Value) -> Result<Value, S
         }
     }
     if let ("query", Some(p), Some(key)) = (s.auth.as_str(), &s.param, &secret) {
-        url.query_pairs_mut().append_pair(p, key);
+        // What the script put under that name gives way to the key.
+        let kept: Vec<(String, String)> = url.query_pairs().filter(|(k, _)| k != p).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        url.query_pairs_mut().clear().extend_pairs(kept).append_pair(p, key);
     }
     let given = |k: &str| opts.get(k).filter(|v| !v.is_null());
     let method = match opts.get("method").and_then(Value::as_str).map(str::to_ascii_uppercase) {
@@ -424,9 +446,17 @@ pub fn call(conn: &Connection, data_dir: &Path, args: &Value) -> Result<Value, S
         q.query_pairs_mut().append_pair("k", key);
         hidden.extend(q.query().and_then(|t| t.strip_prefix("k=")).map(String::from));
     }
+    // And as JSON that escapes its slashes writes it.
+    hidden.extend(hidden.iter().filter(|h| h.contains('/')).map(|h| h.replace('/', "\\/")).collect::<Vec<_>>());
     hidden.retain(|h| h.len() >= 4);
     hidden.sort_by_key(|h| std::cmp::Reverse(h.len()));
-    let sent = block(send(url, method, headers, body))?;
+    if url.as_str().len() + headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > 32 * 1024 {
+        return Err("网址和请求头加起来太长了：最多 32 KB。".into());
+    }
+    if !send {
+        return Ok(json!({ "status": 0, "ok": false, "trial": true, "headers": {}, "text": "", "body": null }));
+    }
+    let sent = block(request(url, method, headers, body))?;
     let (status, got, bytes) = sent?;
     // Whatever repeats the key back (an echo, an error that quotes the request) does not hand it to the script.
     let scrub = |text: String| hidden.iter().fold(text, |t, h| t.replace(h.as_str(), "***"));
@@ -450,14 +480,21 @@ type Sent = Result<(u16, Vec<(String, String)>, Vec<u8>), String>;
 /// thread, or on none.
 fn block(request: impl std::future::Future<Output = Sent> + Send) -> Result<Sent, String> {
     std::thread::scope(|s| {
-        s.spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().map(|rt| rt.block_on(request)))
+        s.spawn(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().map(|rt| {
+                let out = rt.block_on(request);
+                // A name lookup that hung past the timeout is not waited for.
+                rt.shutdown_background();
+                out
+            })
+        })
             .join()
             .map_err(|_| "发请求的线程意外结束了。".to_string())?
             .map_err(|e| format!("发不了请求：{e}"))
     })
 }
 
-async fn send(url: reqwest::Url, method: String, headers: Vec<(String, String)>, body: Option<(&str, Vec<u8>)>) -> Sent {
+async fn request(url: reqwest::Url, method: String, headers: Vec<(String, String)>, body: Option<(&str, Vec<u8>)>) -> Sent {
     let started = Instant::now();
     let host = url.host_str().ok_or("地址里没有主机名。")?.to_string();
     let port = url.port_or_known_default().unwrap_or(443);
@@ -475,6 +512,8 @@ async fn send(url: reqwest::Url, method: String, headers: Vec<(String, String)>,
     let http = reqwest::Client::builder()
         .timeout(TIMEOUT.saturating_sub(started.elapsed()))
         .redirect(reqwest::redirect::Policy::none())
+        // A proxy would look the name up again, and go where the check above did not look.
+        .no_proxy()
         .user_agent("cms-harness")
         .resolve(&bare, addr)
         .build()
@@ -512,8 +551,11 @@ async fn send(url: reqwest::Url, method: String, headers: Vec<(String, String)>,
 
 // ---- signing with a service's keys ----
 
-fn encode(bytes: &[u8], opts: &Value) -> Result<String, String> {
-    match opts.get("encoding").and_then(Value::as_str).unwrap_or(if opts.get("rsa").is_some() { "base64" } else { "hex" }) {
+/// What `services.hmac` and `services.sign` give in a trial run.
+pub const TRIAL: &str = "trial-run-not-signed";
+
+fn encode(bytes: &[u8], opts: &Value, default: &str) -> Result<String, String> {
+    match opts.get("encoding").and_then(Value::as_str).unwrap_or(default) {
         "hex" => Ok(hex::encode(bytes)),
         "base64" => Ok(b64().encode(bytes)),
         other => Err(format!("encoding 是 hex 或 base64，收到的是 {other}。")),
@@ -532,7 +574,8 @@ fn texts(v: &Value, what: &str) -> Result<Vec<String>, String> {
 /// default, `sha1`, `sha512`), `encoding` (`hex`, the default, or `base64`), `prefix` and `suffix` put around the key
 /// (阿里云 signs with key + "&"), and `chain`: texts the key is first signed through, in order, each result being
 /// the next key (AWS SigV4 and 腾讯云 TC3 derive their signing key so, from "AWS4" or "TC3" + key).
-pub fn hmac(conn: &Connection, data_dir: &Path, args: &Value) -> Result<Value, String> {
+/// A trial (`real` false) checks everything and gives a signature that is not one.
+pub fn hmac(conn: &Connection, data_dir: &Path, args: &Value, real: bool) -> Result<Value, String> {
     let name = args[1].as_str().ok_or("services.hmac 的第一个参数是服务的名字。")?;
     let text = args[2].as_str().ok_or("services.hmac 的第二个参数是要签的文字。")?;
     let opts = &args[3];
@@ -550,7 +593,8 @@ pub fn hmac(conn: &Connection, data_dir: &Path, args: &Value) -> Result<Value, S
         k = ring::hmac::sign(&ring::hmac::Key::new(alg, &k), part.as_bytes()).as_ref().to_vec();
     }
     let tag = ring::hmac::sign(&ring::hmac::Key::new(alg, &k), text.as_bytes());
-    Ok(json!(encode(tag.as_ref(), opts)?))
+    let signed = encode(tag.as_ref(), opts, "hex")?;
+    Ok(json!(if real { signed } else { TRIAL.to_string() }))
 }
 
 /// `pkcs1` (the default: 支付宝 RSA2, 微信支付) or `pss`, with `sha256` (the default), `sha384` or `sha512`.
@@ -571,7 +615,7 @@ fn padding(opts: &Value) -> Result<(&'static str, &'static str), String> {
 
 /// `services.sign(name, text, options)`: an RSA signature of `text` with the service's private key, base64 unless
 /// `encoding: "hex"`.
-pub fn sign(conn: &Connection, data_dir: &Path, args: &Value) -> Result<Value, String> {
+pub fn sign(conn: &Connection, data_dir: &Path, args: &Value, real: bool) -> Result<Value, String> {
     use ring::signature::*;
     let name = args[1].as_str().ok_or("services.sign 的第一个参数是服务的名字。")?;
     let text = args[2].as_str().ok_or("services.sign 的第二个参数是要签的文字。")?;
@@ -589,9 +633,8 @@ pub fn sign(conn: &Connection, data_dir: &Path, args: &Value) -> Result<Value, S
     };
     let mut out = vec![0u8; pair.public().modulus_len()];
     pair.sign(alg, &ring::rand::SystemRandom::new(), text.as_bytes(), &mut out).map_err(|_| "签名失败。".to_string())?;
-    let mut opts = opts.clone();
-    opts["rsa"] = json!(true);
-    Ok(json!(encode(&out, &opts)?))
+    let signed = encode(&out, opts, "base64")?;
+    Ok(json!(if real { signed } else { TRIAL.to_string() }))
 }
 
 /// `services.verify(name, text, signature, options)`: whether the service signed `text` (RSA, with the public key

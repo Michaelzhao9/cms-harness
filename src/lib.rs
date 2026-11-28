@@ -86,6 +86,8 @@ pub struct App {
     pub shield: shield::Shield,
     /// The functions (by address) whose last run wrote: they go straight to the writer. The rest start on a reader.
     pub fn_writes: Mutex<std::collections::HashSet<String>>,
+    /// How many function runs wait for an outside service now (`func::OnReader`).
+    pub service_waits: std::sync::atomic::AtomicUsize,
 }
 
 impl App {
@@ -114,6 +116,7 @@ impl App {
             ping_nonce: Mutex::new(None),
             cache: cache::Cache::default(),
             fn_writes: Mutex::default(),
+            service_waits: Default::default(),
             admin_origin: Default::default(),
             env_end_subdomains: OnceLock::new(),
             end_subdomains: Default::default(),
@@ -149,6 +152,13 @@ impl App {
             self.readers.give(conn, false);
         }
         Read(Held::Writer(self.conn()))
+    }
+
+    /// A run on a reader, as this server runs it: how it gets the writer, and how many runs may wait for an outside
+    /// service at once (half the readers, one at least), each holding its reader meanwhile.
+    pub fn on_reader<'a>(&'a self, writer: &'a func::Upgrade<'a>, at_once: bool) -> func::OnReader<'a> {
+        let most = (self.readers.lock().max / 2).max(1);
+        func::OnReader { writer, at_once, waiting: &self.service_waits, most }
     }
 
     /// How many readers there may be (`HC_READERS`). With none, every read uses the writer.
