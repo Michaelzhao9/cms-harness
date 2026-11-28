@@ -15,6 +15,12 @@
 <div class="actions"><a class="btn2" href="/admin/releases">{{ "看发布记录"|t }}</a><a class="txt" href="/admin?published=1">{{ "回到网页"|t }}</a></div>
 </section>
 {%- else -%}
+{% if requests %}<section class="review" aria-labelledby="req-h"><h2 id="req-h">{{ "等你同意的发布申请"|t }}</h2>
+{% for r in requests %}<div class="consent"><p class="q">#{{ r.id }} {{ r.note }}</p>
+<ul class="went">{% for x in r.targets %}<li><code>{{ x }}</code></li>{% endfor %}</ul>
+<form method="post" action="/admin/requests/{{ r.id }}/approve"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn" type="submit">{{ "同意发布"|t }}</button></form>
+<form method="post" action="/admin/requests/{{ r.id }}/decline"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="txt" type="submit">{{ "不要"|t }}</button></form></div>
+{% endfor %}</section>{% endif %}
 <form class="review" method="post" action="/admin/publish" aria-labelledby="pub-h">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <h1 id="pub-h">{{ "发布前看一遍"|t }}</h1>

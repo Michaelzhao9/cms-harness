@@ -91,6 +91,24 @@ fn replies(messages: &[crate::llm::Message]) -> Vec<String> {
         .collect()
 }
 
+/// A turn's cards, each request with where it stands now.
+fn cards_view(app: &App, cards: &[crate::chat::Card]) -> Vec<Value> {
+    if cards.is_empty() {
+        return vec![];
+    }
+    let conn = app.conn();
+    cards
+        .iter()
+        .map(|card| {
+            let mut v = json!(card);
+            if let crate::chat::Card::Request { id, .. } = card {
+                v["state"] = json!(crate::requests::get(&conn, *id).ok().flatten().map_or_else(|| "expired".to_string(), |r| r.status));
+            }
+            v
+        })
+        .collect()
+}
+
 /// The conversation as the chat shows it: one entry per admin message with its steps, replies and changes;
 /// the last one also carries what is happening right now.
 fn turns(app: &App, c: &Conversation, order: &[String]) -> Vec<Value> {
@@ -109,6 +127,7 @@ fn turns(app: &App, c: &Conversation, order: &[String]) -> Vec<Value> {
             let msgs = part(&c.messages, t.messages + 1, next.map(|n| n.messages));
             let steps = part(&c.steps, t.steps, next.map(|n| n.steps));
             let changes = part(&c.changes, t.changes, next.map(|n| n.changes));
+            let cards = part(&c.cards, t.cards, next.map(|n| n.cards));
             json!({
                 "k": i + 1,
                 "text": t.text,
@@ -116,6 +135,7 @@ fn turns(app: &App, c: &Conversation, order: &[String]) -> Vec<Value> {
                 "steps": steps,
                 "replies": replies(msgs),
                 "changes": changes.iter().map(|ch| change_line(app, ch, order)).collect::<Vec<_>>(),
+                "cards": cards_view(app, cards),
                 "streaming": if last { c.streaming.as_str() } else { "" },
                 "running": last && c.running,
                 "question": if last { json!(c.question) } else { Value::Null },
@@ -160,6 +180,7 @@ pub fn view(app: &App, user: &AdminUser) -> Value {
         "lang": lang.code(),
         "turns": turns,
         "tasks": c.tasks,
+        "approval": c.approval,
         "status": { "label": t(&label), "step": steps_now },
         "pending": order.len(),
         "summary": { "changes": last_changes.len(), "places": places.join(if lang == crate::i18n::Lang::En { ", " } else { "、" }) },
@@ -286,6 +307,79 @@ pub async fn stop(State(app): State<Shared>, Extension(user): Extension<AdminUse
         return o.into_response();
     }
     chat::stop(&app, &user.token_hash);
+    done(&addr, &headers)
+}
+
+// ---- consent ----
+
+/// The conversation a request came from, when it is this admin's own (`chat:<their session>`).
+fn mine(user: &AdminUser, r: &crate::requests::Request) -> bool {
+    r.origin == format!("chat:{}", user.token_hash)
+}
+
+/// `POST /admin/requests/<id>/approve`: the admin says yes, and publishes the request as themselves. With `keep=1`
+/// ("同意，并且这次对话里以后都直接发布") their conversation gets a standing approval. The conversation it came from, if it
+/// is theirs, is told.
+pub async fn approve(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, axum::extract::Path(id): axum::extract::Path<i64>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    let posted = match content::checked(&user, req).await {
+        Ok(p) => p,
+        Err(o) => return o.into_response(),
+    };
+    let (a, actor) = (app.clone(), user.actor());
+    let done_ = tokio::task::spawn_blocking(move || {
+        let conn = a.conn();
+        let asked = crate::requests::get(&conn, id)?;
+        crate::requests::approve(&conn, &actor, id).map(|release| (asked, release))
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match done_ {
+        Ok((asked, release)) => {
+            if asked.as_ref().is_some_and(|r| mine(&user, r)) {
+                chat::notice(&app, &user.token_hash, format!("（管理员同意了发布申请 #{id}，已经上线：第 {} 次发布。）", release.id));
+                if posted.one("keep") == "1" {
+                    chat::approve_conversation(&app, &user.token_hash);
+                }
+            }
+            done(&addr, &headers)
+        }
+        Err(e) => (StatusCode::CONFLICT, e).into_response(),
+    }
+}
+
+/// `POST /admin/requests/<id>/decline`: the admin says no. The drafts stay.
+pub async fn decline(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, axum::extract::Path(id): axum::extract::Path<i64>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    if let Err(o) = content::checked(&user, req).await {
+        return o.into_response();
+    }
+    let (a, actor) = (app.clone(), user.actor());
+    let done_ = tokio::task::spawn_blocking(move || {
+        let conn = a.conn();
+        let asked = crate::requests::get(&conn, id)?;
+        crate::requests::decline(&conn, &actor, id).map(|_| asked)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match done_ {
+        Ok(asked) => {
+            if asked.as_ref().is_some_and(|r| mine(&user, r)) {
+                chat::notice(&app, &user.token_hash, format!("（管理员没有同意发布申请 #{id}，改动还是草稿。）"));
+            }
+            done(&addr, &headers)
+        }
+        Err(e) => (StatusCode::CONFLICT, e).into_response(),
+    }
+}
+
+/// `POST /admin/chat/approval/revoke`: the conversation's standing approval is taken back.
+pub async fn revoke(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    if let Err(o) = content::checked(&user, req).await {
+        return o.into_response();
+    }
+    chat::revoke_approval(&app, &user.token_hash);
     done(&addr, &headers)
 }
 

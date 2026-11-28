@@ -48,6 +48,26 @@
 {% endfor -%}
 </div>
 {%- endif %}
+{% for card in t.cards %}
+{% if card.kind == "request" %}
+<div class="consent">
+<p class="q">{{ "助手申请发布"|t }} #{{ card.id }}{{ "："|t }}{{ card.note }}</p>
+<ul class="went">{% for x in card.targets %}<li><code>{{ x }}</code></li>{% endfor %}</ul>
+{% if card.state == "pending" %}
+<form method="post" action="/admin/requests/{{ card.id }}/approve"><input type="hidden" name="csrf" value="{{ csrf }}">
+<button class="btn" type="submit">{{ "同意发布"|t }}</button>
+<button class="btn2" type="submit" name="keep" value="1">{{ "同意，并且这次对话里以后都直接发布"|t }}</button></form>
+<form method="post" action="/admin/requests/{{ card.id }}/decline"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="txt" type="submit">{{ "不要"|t }}</button></form>
+{% elif card.state == "approved" %}<p class="by">{{ "已同意并发布。"|t }}</p>
+{% elif card.state == "declined" %}<p class="by">{{ "没有同意，改动还是草稿。"|t }}</p>
+{% elif card.state == "void" %}<p class="by">{{ "草稿在申请以后又改过，这张申请作废了。"|t }}</p>
+{% else %}<p class="by">{{ "没人处理，已经过期。"|t }}</p>{% endif %}
+</div>
+{% else %}
+<div class="consent done"><p class="q">{{ "已直接发布"|t }}{{ "，依据："|t }}{{ card.basis }}</p>
+<a class="txt" href="/admin/releases">{{ "看这次发布"|t }}</a></div>
+{% endif %}
+{% endfor %}
 {% if t.question -%}
 <div class="ask">
 <p class="q">{{ t.question.text }}</p>

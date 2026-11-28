@@ -132,8 +132,15 @@ input[type='email'], input[type='password'], input[type='text'], input:not([type
 .pin { flex-shrink: 0; align-self: flex-start; margin-top: 1px; display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px;
   border-radius: 9px; background: var(--mark); color: var(--ink); font-size: 11px; font-weight: 700; line-height: 1; }
 .pin.done { background: var(--panel); color: var(--muted); }
-.ask { display: flex; flex-direction: column; gap: 10px; }
-.ask .q { font-weight: 500; line-height: 1.6; }
+.ask, .consent { display: flex; flex-direction: column; gap: 10px; }
+.ask .q, .consent .q { font-weight: 500; line-height: 1.6; }
+/* A publish request, or what a publish under a standing approval came to: a card like the change list's. */
+.consent { padding: 12px 14px; border: 1px solid var(--rule); border-radius: 14px; background: #fff; }
+.consent form { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; }
+.consent .went li { padding: 4px 0; font-size: 13px; }
+.consent.done .q { font-weight: 400; color: var(--ink-2); }
+.standing { display: flex; align-items: center; gap: 8px; padding: 8px 14px; font-size: 13px; color: var(--ink-2); border-bottom: 1px solid var(--hair); }
+.standing span { flex-grow: 1; }
 .opts { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; }
 .opt { height: 34px; padding: 0 14px; border: 1px solid var(--rule); border-radius: 8px; background: #fff; font-size: 14px; }
 .opt:hover { border-color: var(--ink); }

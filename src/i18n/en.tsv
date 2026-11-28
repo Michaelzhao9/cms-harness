@@ -1225,3 +1225,19 @@ Slack、Discord、Google Chat：在频道或群的设置里添加 Incoming Webho
 Teams：在频道里用「工作流」新建「收到 Teams webhook 请求时」，复制它给的地址（旧的连接器地址已经停用）。	Teams: in the channel, use Workflows to create "When a Teams webhook request is received" and copy the address it gives (the old connector addresses have been retired).
 Bark、ntfy（ntfy.sh）、Server酱、PushPlus：填它们给你的推送地址（带着你的 key、主题或 token）。	Bark, ntfy (ntfy.sh), ServerChan, PushPlus: the push address they give you (with your key, topic or token in it).
 助手申请发布，等你同意	The assistant asks to publish, waiting for you
+助手申请发布	The assistant asks to publish
+同意发布	Publish it
+同意，并且这次对话里以后都直接发布	Publish it, and publish directly for the rest of this conversation
+不要	No
+已同意并发布。	Approved and published.
+没有同意，改动还是草稿。	Not approved; the changes are still drafts.
+草稿在申请以后又改过，这张申请作废了。	The drafts changed after the request, so it is void.
+没人处理，已经过期。	Nobody decided; it has lapsed.
+已直接发布	Published directly
+，依据：	, on: 
+看这次发布	See this release
+这次对话里，助手改完的直接发布。	In this conversation, the assistant publishes its changes directly.
+依据你说的「	on your words "
+」	"
+收回	Take back
+等你同意的发布申请	Publish requests waiting for you
