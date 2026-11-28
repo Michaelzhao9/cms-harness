@@ -129,6 +129,7 @@ pub fn login_begin_known(conn: &Connection, email: &str, client_key: &str, devic
             auth::Turn::Go { rows, wait } => (rows, wait),
             auth::Turn::Locked => return Err(LOCKED.into()),
             auth::Turn::Busy => return Err(auth::BUSY.into()),
+            auth::Turn::Crowded => return Err(auth::CROWDED.into()),
         },
     };
     Ok(Attempt { found, rows, wait, known: device.is_some(), device })
@@ -146,8 +147,11 @@ pub fn dummy_hash() -> &'static str {
 pub fn login_finish(conn: &Connection, email: &str, attempt: Attempt, ok: bool, lang: &str) -> Result<String, String> {
     let db = |e: crate::db::Error| format!("读取数据库失败：{e}");
     let email = auth::normalize_email(email);
-    // A failure was already counted by `login_begin`.
-    let Some((admin_id, _)) = attempt.found.filter(|_| ok) else { return Err(BAD_LOGIN.into()) };
+    // A failure was already counted by `login_begin`: it now counts against the address.
+    let Some((admin_id, _)) = attempt.found.as_ref().filter(|_| ok).cloned() else {
+        auth::failed(conn, "login_attempts", attempt.rows).map_err(db)?;
+        return Err(BAD_LOGIN.into());
+    };
     conn.execute("DELETE FROM login_attempts WHERE key = ?1 OR rowid IN (?2, ?3)", params![format!("email:{email}"), attempt.rows[0], attempt.rows[1]]).map_err(db)?;
     if let Some(device) = &attempt.device {
         auth::device_ok(conn, device).map_err(db)?;

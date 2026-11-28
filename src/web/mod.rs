@@ -326,7 +326,7 @@ async fn login(State(app): State<Shared>, Extension(addr): Extension<Address>, p
     // The token this browser was left the last time it logged in, if it was here before.
     let device = session::cookie_value(&headers, session::DEVICE_COOKIE);
     let (a, email, shown) = (app.clone(), f.email.clone(), device.clone());
-    let begun = tokio::task::spawn_blocking(move || session::login_begin_known(&a.conn(), &email, &client, shown.as_deref())).await.unwrap_or_else(|e| Err(format!("服务器内部错误：{e}")));
+    let begun = crate::auth::begin(move || session::login_begin_known(&a.conn(), &email, &client, shown.as_deref())).await;
     let done = match begun {
         Err(e) => Err(e),
         Ok(attempt) => {
@@ -362,7 +362,7 @@ async fn login(State(app): State<Shared>, Extension(addr): Extension<Address>, p
         }
         Err(e) => {
             let status = match e.as_str() {
-                session::LOCKED | crate::auth::BUSY => StatusCode::TOO_MANY_REQUESTS,
+                session::LOCKED | crate::auth::BUSY | crate::auth::CROWDED => StatusCode::TOO_MANY_REQUESTS,
                 session::BAD_LOGIN => StatusCode::UNAUTHORIZED,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };

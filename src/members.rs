@@ -212,6 +212,7 @@ pub fn login_begin_known(conn: &Connection, email: &str, client: &str, device: O
             auth::Turn::Go { rows, wait } => (rows, wait),
             auth::Turn::Locked => return Err(LOCKED.into()),
             auth::Turn::Busy => return Err(auth::BUSY.into()),
+            auth::Turn::Crowded => return Err(auth::CROWDED.into()),
         },
     };
     Ok(Attempt { found, rows, wait, known: device.is_some(), device })
@@ -236,8 +237,14 @@ pub fn login_finish(conn: &Connection, email: &str, attempt: Attempt, ok: bool) 
             }
             open_session(conn, id)
         }
-        Some((_, _, status)) if ok && status != "active" => Err("这个账号已被停用。".into()),
-        _ => Err(BAD_LOGIN.into()),
+        Some((_, _, status)) if ok && status != "active" => {
+            auth::failed(conn, "member_attempts", attempt.rows).map_err(db)?;
+            Err("这个账号已被停用。".into())
+        }
+        _ => {
+            auth::failed(conn, "member_attempts", attempt.rows).map_err(db)?;
+            Err(BAD_LOGIN.into())
+        }
     }
 }
 
@@ -278,6 +285,7 @@ pub fn password_begin(conn: &Connection, token: &str, client: &str) -> Result<Pa
         auth::Turn::Go { rows, wait } => (rows, wait),
         auth::Turn::Locked => return Err(LOCKED.into()),
         auth::Turn::Busy => return Err(auth::BUSY.into()),
+        auth::Turn::Crowded => return Err(auth::CROWDED.into()),
     };
     let hash: String = conn.query_row("SELECT password_hash FROM members WHERE id = ?1", [m.id], |r| r.get(0)).map_err(db)?;
     Ok(PasswordChange { id: m.id, email: m.email, hash, rows, wait })
@@ -287,6 +295,7 @@ pub fn password_begin(conn: &Connection, token: &str, client: &str) -> Result<Pa
 /// session it was changed from goes on; every other one ends, and no browser is known for the member any more.
 pub fn password_finish(conn: &Connection, token: &str, change: PasswordChange, ok: bool, new_hash: &str) -> Result<(), String> {
     if !ok {
+        auth::failed(conn, "member_attempts", change.rows).map_err(db)?;
         return Err(WRONG_PASSWORD.into());
     }
     let PasswordChange { id, email, rows, .. } = change;

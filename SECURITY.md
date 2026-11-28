@@ -15,7 +15,10 @@ within a week.
 - Failed logins are counted over 15 minutes, in two ways:
   - **Per client address.** After 5 failures, whatever emails it tried, that address is refused (429) until they
     age out. Nobody else's failures count against an address, so someone who knows an administrator's email
-    cannot keep the administrator out from somewhere else.
+    cannot keep the administrator out from somewhere else. Each attempt is counted before its password is checked,
+    so a burst of guesses sent at once is held to the same five; only attempts decided wrong lock the address, and
+    while the ones still being checked could reach five, a new attempt waits for them (up to 5 seconds) instead of
+    being refused, so many right passwords at once from one address all get in.
   - **Per email, all addresses together.** Never a lock. After 50 failures the email is slowed: one attempt on it
     is checked every 2 seconds, each waiting its turn, and an attempt whose turn is more than 30 seconds away is
     refused (429) without being counted. Guessing one password from any number of addresses is then held to one

@@ -82,15 +82,43 @@ pub enum Turn {
     Locked,
     /// Too many are already waiting to try this email.
     Busy,
+    /// This address has attempts still being checked that, were they all wrong, would lock it: ask again in a
+    /// moment (`begin`), when they are decided.
+    Crowded,
 }
+
+/// What `Turn::Crowded` becomes for the caller of a login's first step. `begin` asks again while it gets this.
+pub const CROWDED: &str = "这个地址正同时登录好几次，请稍后再试。";
+/// An address's attempt is counted under this prefix while its password is being checked (`attempt`), and under
+/// its own key once it is decided wrong (`failed`). One that is never decided (a server stopped in between) counts
+/// as wrong once it is older than a password takes.
+const DECIDING: &str = "try:";
+const DECIDED_AFTER: &str = "-30 seconds";
 
 /// The limits on logging in, for admins (`login_attempts`) and members (`member_attempts`) alike. A stranger can
 /// use up their own address's tries, not the account owner's: only many addresses together reach an email's
 /// ceiling, and then guessing is held to one try every two seconds while the owner's try waits in the same line.
+///
+/// Each attempt is counted before its password is checked, so a burst of guesses sent at once is held to the same
+/// five. Only attempts decided wrong lock an address: while those, with the ones still being checked, would reach
+/// five, a new one is asked to come back in a moment (`Turn::Crowded`) rather than refused, so that many right
+/// passwords at once from one address (a family behind one router) all get in.
 pub fn attempt(conn: &Connection, table: &str, email_key: &str, client_key: &str) -> crate::db::Result<Turn> {
     let recent = format!("FROM {table} WHERE key = ?1 AND at > datetime('now', '-15 minutes')");
-    if conn.query_row(&format!("SELECT count(*) {recent}"), [client_key], |r| r.get::<_, i64>(0))? >= MAX_FAILURES {
+    let deciding = format!("{DECIDING}{client_key}");
+    let (failed, checking): (i64, i64) = conn.query_row(
+        &format!(
+            "SELECT (SELECT count(*) {recent}) + (SELECT count(*) FROM {table} WHERE key = ?2 AND at <= datetime('now', '{DECIDED_AFTER}') AND at > datetime('now', '-15 minutes')), \
+                    (SELECT count(*) FROM {table} WHERE key = ?2 AND at > datetime('now', '{DECIDED_AFTER}'))"
+        ),
+        params![client_key, deciding],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if failed >= MAX_FAILURES {
         return Ok(Turn::Locked);
+    }
+    if failed + checking >= MAX_FAILURES {
+        return Ok(Turn::Crowded);
     }
     // The email's failures, and how far ahead of now the last turn given out for it is.
     let (failures, ahead): (i64, i64) =
@@ -102,9 +130,29 @@ pub fn attempt(conn: &Connection, table: &str, email_key: &str, client_key: &str
     // The rows' own numbers come back with them: the tables have no key (`Connection::number_rows`).
     let rows = [
         conn.query_row(&format!("INSERT INTO {table}(key, at) VALUES (?1, datetime('now', ?2)) RETURNING rowid"), params![email_key, format!("+{wait} seconds")], |r| r.get(0))?,
-        conn.query_row(&format!("INSERT INTO {table}(key) VALUES (?1) RETURNING rowid"), [client_key], |r| r.get(0))?,
+        conn.query_row(&format!("INSERT INTO {table}(key) VALUES (?1) RETURNING rowid"), [&deciding], |r| r.get(0))?,
     ];
     Ok(Turn::Go { rows, wait: std::time::Duration::from_secs(wait as u64) })
+}
+
+/// The attempt counted as `rows` (`Turn::Go`) was decided wrong: its address's row counts against the address now.
+pub fn failed(conn: &Connection, table: &str, rows: [i64; 2]) -> crate::db::Result<()> {
+    let start = DECIDING.len() + 1;
+    conn.execute(&format!("UPDATE {table} SET key = substr(key, {start}) WHERE rowid = ?1 AND key LIKE '{DECIDING}%'"), [rows[1]]).map(drop)
+}
+
+/// A login's first step (`first`, run on a blocking thread), asked again while the address is `CROWDED`: the
+/// attempts ahead of it are decided within a password check or two.
+pub async fn begin<T: Send + 'static>(first: impl Fn() -> Result<T, String> + Send + Sync + 'static) -> Result<T, String> {
+    let first = std::sync::Arc::new(first);
+    for _ in 0..50 {
+        let f = first.clone();
+        match tokio::task::spawn_blocking(move || f()).await.unwrap_or_else(|e| Err(format!("服务器内部错误：{e}"))) {
+            Err(e) if e == CROWDED => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            done => return done,
+        }
+    }
+    Err(BUSY.into())
 }
 
 /// The same for a browser its account is known by (`device_turn`): a flood of guesses fills the line above with

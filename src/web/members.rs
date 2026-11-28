@@ -54,7 +54,7 @@ fn not_found() -> Response {
 
 fn status_of(e: &str) -> StatusCode {
     match e {
-        members::LOCKED | crate::auth::BUSY => StatusCode::TOO_MANY_REQUESTS,
+        members::LOCKED | crate::auth::BUSY | crate::auth::CROWDED => StatusCode::TOO_MANY_REQUESTS,
         members::BAD_LOGIN | members::NOT_LOGGED_IN | members::WRONG_PASSWORD => StatusCode::UNAUTHORIZED,
         _ if e.contains("太频繁") => StatusCode::TOO_MANY_REQUESTS,
         _ if e.contains("停用") => StatusCode::FORBIDDEN,
@@ -79,13 +79,17 @@ async fn enter(app: &Shared, which: &str, f: &AccountForm, who: String, device: 
     let mut begun = None;
     if which == "login" {
         let (a, email, who, shown) = (a.clone(), email.clone(), who.clone(), device.clone());
-        let attempt = tokio::task::spawn_blocking(move || {
+        let attempt = crate::auth::begin(move || {
             let conn = a.conn();
-            members::login_enabled(&conn, false).then(|| members::login_begin_known(&conn, &email, &who, shown.as_deref()))
+            if !members::login_enabled(&conn, false) {
+                return Ok(None);
+            }
+            members::login_begin_known(&conn, &email, &who, shown.as_deref()).map(Some)
         })
         .await;
-        match attempt.unwrap_or_else(failed)? {
-            Ok(attempt) => {
+        match attempt {
+            Ok(None) => return None,
+            Ok(Some(attempt)) => {
                 tokio::time::sleep(attempt.wait).await;
                 begun = Some(attempt);
             }
@@ -164,7 +168,7 @@ async fn change_password(app: &Shared, headers: &HeaderMap, client: String, body
     }
     let token = session_token(headers).ok_or(members::NOT_LOGGED_IN)?;
     let (a, t) = (app.clone(), token.clone());
-    let change = tokio::task::spawn_blocking(move || members::password_begin(&a.conn(), &t, &client)).await.map_err(|e| e.to_string())??;
+    let change = crate::auth::begin(move || members::password_begin(&a.conn(), &t, &client)).await?;
     tokio::time::sleep(change.wait).await;
     // Argon2 twice, outside the database lock and among the few allowed at a time.
     let permit = crate::auth::HASHING.clone().acquire_owned().await;
