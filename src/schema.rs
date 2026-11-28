@@ -196,6 +196,13 @@ pub struct CollectionDef {
     /// compares the first ones for equality and filters or sorts by the next is read along one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub indexes: Vec<Vec<String>>,
+    /// `false`: its records keep no versions, so there is nothing of theirs to restore. For a great many records
+    /// nobody goes back to (readings, logs): each is kept once instead of twice. Absent: kept, as for any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<bool>,
+    /// `false`: its records are left out of the full-text index, and search never finds them. Absent: searched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<bool>,
 }
 
 /// How many fields one of `CollectionDef::indexes` may take, and how many of them a collection may have.
@@ -211,6 +218,16 @@ impl CollectionDef {
     /// or a field in one of `indexes`.
     // ponytail: a field second in an index over several is allowed alone too, and such a list is not read along
     // it; refuse that if collections that use it grow large.
+    /// Whether its records keep versions (`history`).
+    pub fn keeps_history(&self) -> bool {
+        self.history != Some(false)
+    }
+
+    /// Whether its records are in the full-text index (`search`).
+    pub fn searched(&self) -> bool {
+        self.search != Some(false)
+    }
+
     pub fn indexed(&self, name: &str) -> bool {
         name == "id" || self.field(name).is_some_and(|f| f.index || f.unique) || self.indexes.iter().any(|i| i.iter().any(|f| f == name))
     }

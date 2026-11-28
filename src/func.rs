@@ -549,7 +549,7 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
                 .query_row("INSERT INTO records(collection, published, owner, submitted_at) VALUES (?1, ?2, ?3, datetime('now')) RETURNING id", params![def.name, doc.to_string(), owner], |r| r.get(0))
                 .map_err(db)?;
             crate::routes::assign(conn, &def, id, &doc)?;
-            access::history(conn, actor, id, Some(&doc.to_string()), None, "函数写入")?;
+            access::history(conn, &def, actor, id, Some(&doc.to_string()), None, "函数写入")?;
             Ok(json!(id))
         }
         "update" => {
@@ -572,7 +572,7 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
                 d.to_string()
             });
             conn.execute("UPDATE records SET published = ?2, draft = coalesce(?3, draft), updated_at = datetime('now') WHERE id = ?1", params![id, doc.to_string(), pending]).map_err(db)?;
-            access::history(conn, actor, id, Some(&doc.to_string()), Some(&text), "函数修改")?;
+            access::history(conn, &def, actor, id, Some(&doc.to_string()), Some(&text), "函数修改")?;
             Ok(json!(id))
         }
         "delete" => {
@@ -582,7 +582,7 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
                 return Err(format!("记录 {id} 还被别的内容用着，不能删除。"));
             }
             conn.execute("UPDATE records SET published = NULL, updated_at = datetime('now') WHERE id = ?1", [id]).map_err(db)?;
-            access::history(conn, actor, id, None, Some(&text), "函数删除")?;
+            access::history(conn, &def, actor, id, None, Some(&text), "函数删除")?;
             Ok(json!(id))
         }
         other => Err(format!("没有叫 db.{other} 的操作。")),

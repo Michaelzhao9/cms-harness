@@ -310,6 +310,8 @@ export default function (req) {
 
 会员自己管自己的账号（网页里的脚本和应用都一样，带着会员的 cookie 或令牌）：`POST /api/v1/members/logout` 退出这一处；带上 `{"everywhere": true}` 就退出所有设备（手机丢了、在别人电脑上忘了退出）。`POST /api/v1/members/password` 带 `{"password": 原密码, "new_password": 新密码}` 改密码，新密码至少 10 个字符；原密码猜错和登录输错算在一起，改完以后除了这一处，其它地方都要重新登录。
 
+记录很多、又没人回头翻看和搜索的集合（传感器读数、日志）可以设 `history: false`（不留历史版本，也就没法恢复旧版本）和 `search: false`（不进全文搜索）：每条记录本来要存三份（记录本身、历史、搜索索引），这样只存一份。
+
 集合还可以放进一个 `group`（网站的栏目）并设 `position`：后台导航按这个顺序排列，每个分组可以折叠。
 </details>
 
