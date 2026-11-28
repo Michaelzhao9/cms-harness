@@ -100,7 +100,7 @@ cargo build --release
 
 - 🧩 **每种使用者一个端。** 网站本身是第一个端；学生和老师、顾客和店员要用不同的界面时，助手给每一种人建一个端（`/teacher/`、`/student/`），各有自己的页面和进门规则，数据是整个环境共用的。进门规则可以是“登录会员”，也可以是一句条件，比如 `member.kind == 'teacher'`。门由系统把，页面不用自己检查。后台左边列出所有端，「环境」页一眼看到每个端和它们共用的数据。
 - 📦 **现成的项目整个包进来。** <sup>下个版本</sup> 已经有一个做好的网站或网页应用？在 **环境** 页上传它的 zip（或者让你的 agent 调 `wrap_project`）：构建结果放进一个端，写死的地址自动改到这个端的网址下，调用它原来后端的地址指到这个端的函数下，写在页面里的脚本移成文件；放不进来的（源码、服务器端代码、不认识的文件）列出来，而不是整包拒收。然后它自己查一遍适配情况（`check_end`）：哪个后端地址还没有函数接、哪些东西来自别的网站、哪个文件找不到，每一条带着在哪、怎么补，助手照着补到通过为止。原来的服务器代码不会在这里运行：它做的事用函数和集合重新搭。
-- ⚙️ **后端也是它写的。** 页面脚本和规则做不了的事（下单同时扣库存、算总分、要查几张表才能决定的权限），助手写成服务器端的函数：`_fn/order.js` 就是网址 `/_fn/order`。函数跑在沙箱里，没有网络、文件和定时器，时间和内存都有上限；一次运行是一个事务，出错就什么都不留。它和别的站点文件一样是草稿，发布后才生效，写完可以先试运行。
+- ⚙️ **后端也是它写的。** 页面脚本和规则做不了的事（下单同时扣库存、算总分、要查几张表才能决定的权限），助手写成服务器端的函数：`_fn/order.js` 就是网址 `/_fn/order`。函数跑在沙箱里，没有网络和文件，时间和内存都有上限；一次运行是一个事务，出错就什么都不留。函数之间可以 import 共用的代码，可以验证别的服务发来的调用的签名，环境还能自己定时调用它（放回超时没付款的库存、每月结账）。它和别的站点文件一样是草稿，发布后才生效，写完可以先试运行。
 - 👥 **会员、属性和访问规则。** 访客可以注册登录，和后台管理员是两套账号。会员可以带你自己定的属性（`kind: teacher`、`class: 3`），系统不给它们任何含义。每个集合的读、新增、修改、删除各有规则：一个词（所有人、登录会员、只看自己的、不公开），或一句条件，比如 `record.owner == member.id or member.kind == 'teacher'`。读的规则同时过滤每个人看到的列表和总数；用条件来读的集合，站内搜索对谁都不搜它。
 - 📱 **小程序和 App 用同一个后端。** 内容接口按同一套规则读、提交、修改、删除；没有 cookie 的客户端用令牌登录；`_fn` 下的函数就是它们自己的接口。
 - 🔔 **有事发到群里。** 在 **设置 → 通知** 贴上群机器人或推送服务的地址（飞书、企业微信、钉钉、Slack、Discord、Telegram、Teams、Google Chat、Bark、ntfy、Server酱、PushPlus，是哪一家从地址上认；别的服务填你自己的地址），有人提交了内容、发布了修改、有新会员注册时就发一条消息；函数里用 `notify("…")` 发自己的消息。发到哪里只有搭建者能定，对话和密钥都加不了去处。
@@ -241,7 +241,8 @@ cargo build --release
 
 ```js
 export default function (req) {
-  // req.method, req.path, req.query, req.body, req.member（没登录是 null）
+  // req.method, req.path, req.query, req.body, req.member（没登录是 null），
+  // req.headers, req.raw, req.ip, req.timer
   const mine = db.query("orders", { owner: req.member.id, limit: 100 });
   if (mine.total >= 3) return reply(409, { error: "每人最多 3 单" });
   const id = db.create("orders", { item: req.body.item });
@@ -253,10 +254,14 @@ export default function (req) {
 - 汇总：`db.aggregate(集合, {filter, group_by, sum, avg, min, max})`。
 - 通知：`notify("库存不足：" + item)` 发到 **设置 → 通知** 里接好的群，一次运行最多 5 条；运行不算数（出错、试运行）就不发。
 - 回答：返回值就是 JSON；要别的状态码用 `reply(状态码, 内容)`。
+- 共用的代码：`_fn` 下名字以 `_` 开头的文件，或者放在 `_fn` 里以 `_` 开头的文件夹里的文件（`_fn/_lib.js`、`shop/_fn/_shared/money.js`）是模块，没有网址，只给函数文件 import：`import { yuan } from "./_lib.js"`。只能用相对路径、写出扩展名，只能引入 `_fn` 文件夹里的 `.js`、`.mjs`、`.ts` 文件（哪个端的都行）。一个函数最多引入 30 个文件、共 1 MB。引入的文件不存在时函数写不进去；它没发布，函数也发布不了。
+- `crypto`：`crypto.randomUUID()`、`crypto.random(n)`（n 个随机字节的十六进制，1 到 64）、`crypto.sha256(文字)`、`crypto.hmac(密钥, 文字)`（HMAC-SHA256 的十六进制）、`crypto.equal(a, b)`（用固定的时间比较两个字符串）。验证码和令牌必须用 `crypto.random`，不要用 `Math.random`。
+- 请求的原样：`req.headers`（名字小写；`cookie`、`authorization` 和代理加上的头不给）、`req.raw`（请求内容的原文，一个字节都没动；`req.body` 是解析后的值）、`req.ip`。这样就能验 webhook 的签名：`crypto.equal(req.headers["x-signature"] || "", "sha256=" + crypto.hmac(SECRET, req.raw))`。
+- 定时任务：`set_timer` 让环境自己调用一个函数，每隔 `every_minutes` 分钟一次，或者每天在 `at`（`"03:00"`，配合 `tz_offset_minutes`）跑。函数收到的 `req.method` 是 `"TIMER"`，`req.timer` 是 `{name, due}`，没有会员，也不过端的门；path 写成模块那样的文件（`/_fn/_jobs/sweep`），外面就调不到它。做不完的事分批做：返回 `{ again: true }` 会马上再被调用，一轮最多 20 次。服务器停过以后，到点没跑的只补跑一次。定时任务也是草稿，发布后才开始跑；**环境** 页列出它们和上一次运行的情况。
 - 一次运行是一个事务：抛出异常、被中止，或者回答 400 及以上，它写的都不保留。
-- 限制：最多运行 500 毫秒、32 MB 内存、200 次数据读写，请求内容最大 64 KB。没有网络、文件、进程和定时器。
+- 限制：最多运行 500 毫秒、32 MB 内存、200 次数据读写，请求内容最大 64 KB。没有网络、文件和进程，也没有 `setTimeout`。
 - 出错时访客只看到“这个功能出错了”，原因在 `function_log` 里。
-- `run_function` 试运行草稿里的函数，什么都不会真的写入。后台预览里页面调用函数（GET）也是试运行。
+- `run_function` 试运行草稿里的函数，什么都不会真的写入；要验签名时带上 `headers` 和 `raw`，`timer: true` 让它像定时任务那样被调用。后台预览里页面调用函数（GET）也是试运行。
 - 导出成静态网站时，函数不会被导出，也不能工作。
 </details>
 
@@ -334,6 +339,7 @@ export default function (req) {
 | `get_site_notes` / `set_site_notes` | read / structure | 给助手看的站点说明 |
 | `check_page` | read | 检查草稿里的一个页面：渲染报错、死链、缺的文件、该补的东西 |
 | `run_function` / `function_log` | read | 试运行草稿里的服务器端函数（不写入）；线上函数出错或写了日志的运行 |
+| `list_timers` / `set_timer` `delete_timer` | read / structure | 列出定时任务和上一次运行的情况；让环境每隔几分钟或每天定点调用一个函数、停掉它 |
 | `list_site_files` `get_site_file` | read | 读网站文件（连同上面的手动调整） |
 | `write_site_file` `edit_site_file` `delete_site_file` `upload_site_bundle` | structure | 写网站文件、只改文件里的一处、上传打包好的网站 |
 | `wrap_project` / `check_end` | structure / read | 把现成的项目整个包进一个端；检查一个端还差什么才能照原样工作 |

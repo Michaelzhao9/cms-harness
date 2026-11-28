@@ -1017,6 +1017,13 @@ record:{} 还被 {} 链接着，删掉会留下死链：请先改掉那个链接
 登录的会员才能进	Members only
 所有人都能进	Open to everyone
 要新建一个端，在对话里说给谁用、要做什么。	To add a surface, tell the chat who it is for and what it should do.
+定时任务	Timers
+每 {} 分钟一次	Every {} min
+每天 {}（{}）	Daily at {} ({})
+每 {} 天 {}（{}）	Every {} days at {} ({})
+上次运行	Last run
+还没有运行过	Not run yet
+上次运行出错了，原因在函数的运行记录里。	The last run failed. The reason is in the function log.
 数据	Data
 单页	Single
 条	records
@@ -1065,6 +1072,9 @@ AI 爬虫	AI crawler
 查看所有端	Listing surfaces
 建立端 {}	Setting up surface {}
 删除端 {}	Deleting surface {}
+查看定时任务	Listing timers
+设置定时任务 {}	Setting timer {}
+删除定时任务 {}	Deleting timer {}
 任务清单	Task list
 做完了：	Done: 
 已导入	Imported

@@ -100,7 +100,7 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
 
 - 🧩 **A surface for each kind of user.** The site is the first surface. When students and teachers, or customers and staff, need different screens, the assistant builds a surface for each (`/teacher/`, `/student/`), with its own pages and its own rule for who may enter, over data the whole environment shares. The rule can be "members", or a condition such as `member.kind == 'teacher'`. The system guards the door, so pages never check for themselves. The admin lists every surface, and **Environment** shows them all with the data they share.
 - 📦 **Bring in a project you already have.** <sup>next release</sup> Already have a website or web app? Upload its zip on the **Environment** page (or have your agent call `wrap_project`). The built output goes into a surface, addresses written from the root move under the surface's own address, calls to its old back end are pointed at the surface's functions, and script written into pages moves into files. What cannot come in (sources, server code, unknown files) is listed instead of refusing the lot. Then it checks the fit by itself (`check_end`): which back-end address no function answers yet, what comes from another site, which file is missing, each with where it is and how to mend it, and the assistant mends until the check passes. The old server code does not run here: what it did is rebuilt with functions and collections.
-- ⚙️ **It writes the back end too.** What page scripts and rules cannot do (taking stock as an order is placed, totals, permissions that need several tables), the assistant writes as a server function: `_fn/order.js` answers at `/_fn/order`. A function runs in a sandbox with no network, files or timers and with caps on time and memory. One run is one transaction: if it fails, nothing it wrote is kept. Like every site file it is a draft until published, and it can be tried first.
+- ⚙️ **It writes the back end too.** What page scripts and rules cannot do (taking stock as an order is placed, totals, permissions that need several tables), the assistant writes as a server function: `_fn/order.js` answers at `/_fn/order`. A function runs in a sandbox with no network or files and with caps on time and memory. One run is one transaction: if it fails, nothing it wrote is kept. Functions share code by importing each other's files, check the signature of a call from another service, and can be called by the environment itself on a timer (release unpaid stock, close the month). Like every site file a function is a draft until published, and it can be tried first.
 - 👥 **Members, attributes and access rules.** Sign-up and login for visitors, kept apart from admin accounts. A member can carry attributes you define (`kind: teacher`, `class: 3`); the system gives them no meaning. Each collection has a rule for reading, adding, changing and removing: a word (public, members, each member their own, private) or a condition such as `record.owner == member.id or member.kind == 'teacher'`. A read rule also filters the lists and totals each person sees; a collection read by a condition is left out of site search for everyone.
 - 📱 **One back end for mini programs and apps.** The content API reads, submits, changes and removes under the same rules. A client without cookies logs in with a token. Functions under `_fn` are its own endpoints.
 - 🔔 **Word reaches your group.** In **Settings → Notifications**, paste the address of a group robot or a push service: Feishu (Lark), WeCom, DingTalk, Slack, Discord, Telegram, Teams, Google Chat, Bark, ntfy, ServerChan or PushPlus (which one is read from the address), or an address of your own. A message goes out when someone submits something, changes are published or a member signs up, and a function sends its own with `notify("…")`. Only a builder says where messages go: neither the chat nor an API key can add a destination.
@@ -241,7 +241,8 @@ A site file under a `_fn` folder (`.js` or `.ts`) is a server function. Its addr
 
 ```js
 export default function (req) {
-  // req.method, req.path, req.query, req.body, req.member (null for a visitor)
+  // req.method, req.path, req.query, req.body, req.member (null for a visitor),
+  // req.headers, req.raw, req.ip, req.timer
   const mine = db.query("orders", { owner: req.member.id, limit: 100 });
   if (mine.total >= 3) return reply(409, { error: "three orders at most" });
   const id = db.create("orders", { item: req.body.item });
@@ -253,10 +254,14 @@ export default function (req) {
 - Totals: `db.aggregate(collection, {filter, group_by, sum, avg, min, max})`.
 - Notifications: `notify("low stock: " + item)` goes to the groups set in **Settings → Notifications**, five a run at most. A run that does not count (it failed, or it was a trial) sends nothing.
 - Answer: the return value, as JSON. For another status, `reply(status, body)`.
+- Shared code: a file under `_fn` whose name, or a folder above it inside `_fn`, starts with `_` (`_fn/_lib.js`, `shop/_fn/_shared/money.js`) is a module. It has no address; function files import it: `import { yuan } from "./_lib.js"`. Imports are relative, with the extension, and only reach `.js`, `.mjs` and `.ts` files under a `_fn` folder (any surface's). A function brings in at most 30 files and 1 MB. Writing a function whose import is missing is refused, and it cannot be published without what it imports.
+- `crypto`: `crypto.randomUUID()`, `crypto.random(n)` (n random bytes as hex, 1 to 64), `crypto.sha256(text)`, `crypto.hmac(key, text)` (HMAC-SHA256 as hex), `crypto.equal(a, b)` (compares two strings in constant time). Codes and tokens must come from `crypto.random`, not `Math.random`.
+- The request as it was sent: `req.headers` (lower-cased names; `cookie`, `authorization` and forwarding headers are left out), `req.raw` (the body as text, exactly as it arrived; `req.body` is the parsed value) and `req.ip`. Enough to verify a webhook: `crypto.equal(req.headers["x-signature"] || "", "sha256=" + crypto.hmac(SECRET, req.raw))`.
+- Timers: `set_timer` has the environment call a function by itself, every `every_minutes`, or daily at `at` (`"03:00"`, with `tz_offset_minutes`). The function gets `req.method` `"TIMER"` and `req.timer` `{name, due}`, no member, and is not behind any surface's door; give it a module-style path (`/_fn/_jobs/sweep`) and nothing outside can call it. A long job works in slices: answer `{ again: true }` and it is run again at once, up to 20 times a round. After the server was down a timer that was due runs once. Timers are drafts until published, and the **Environment** page lists them with their last run.
 - One run is one transaction: an exception, a cut-off, or an answer of 400 and up, and nothing it wrote is kept.
-- Limits: 500 ms, 32 MB of memory, 200 data calls, a 64 KB request body. No network, files, processes or timers.
+- Limits: 500 ms, 32 MB of memory, 200 data calls, a 64 KB request body. No network, files or processes, and no `setTimeout`.
 - When it fails a visitor sees only that it failed; the reason is in `function_log`.
-- `run_function` tries a draft function without writing anything. A page in the admin's preview calling a function (GET) is a trial too.
+- `run_function` tries a draft function without writing anything, with `headers` and `raw` when it checks a signature and `timer: true` to call it as a timer would. A page in the admin's preview calling a function (GET) is a trial too.
 - A static export does not include functions, and they do not work there.
 </details>
 
@@ -334,6 +339,7 @@ Only fields declared with `index` or `unique` can filter and sort.
 | `get_site_notes` / `set_site_notes` | read / structure | notes for the assistant |
 | `check_page` | read | check a draft page: render errors, dead links, missing files, omissions |
 | `run_function` / `function_log` | read | try a draft server function (nothing is written); live runs that failed or logged |
+| `list_timers` / `set_timer` `delete_timer` | read / structure | list timers with their last run; have the environment call a function every so many minutes or daily at a time, stop it |
 | `list_site_files` `get_site_file` | read | read site files (with their hand edits) |
 | `write_site_file` `edit_site_file` `delete_site_file` `upload_site_bundle` | structure | write site files, change one place in a file, upload a built site |
 | `wrap_project` / `check_end` | structure / read | bring a project you already have into a surface; check what a surface still lacks to work as it did |

@@ -4,15 +4,18 @@
 //! like any other.
 //!
 //! ```js
-//! export default function (req) {          // req: method, path, query, body, member
-//!   const id = db.create("orders", { item: req.body.item });
+//! import { price } from "./_lib.js";       // another file under a `_fn` folder, never anything else
+//! export default function (req) {          // req: method, path, query, body, member, headers, raw, ip, timer
+//!   const id = db.create("orders", { item: req.body.item, code: crypto.random(8) });
 //!   return { id };                          // or reply(403, { error: "…" })
 //! }
 //! ```
 //!
 //! What keeps it in its box:
 //! - The script runs in QuickJS on a thread of its own and has no file, network, process or timer. The only thing
-//!   it can do to the outside is ask this thread, by message, to read or write records.
+//!   it can do to the outside is ask this thread, by message: to read or write records, to send a notification,
+//!   or for one of the few `crypto` helpers. What it imports is read here before the run and handed over; the
+//!   engine has no loader.
 //! - Time, memory and stack are capped, and so is the number of data calls.
 //! - One run is one transaction: an exception, a cut-off, or an answer of 400 and up, and nothing it wrote is kept.
 //! - Every record it writes passes the same checks as any other write and goes into history under `fn:<file>`.
@@ -55,17 +58,32 @@ const LOG_ROWS: i64 = 500;
 /// What the visitor sees when a function fails: the script's own words are for the log.
 pub const FAILED: &str = "这个功能出错了，请稍后再试。";
 
-/// Whether a site path (no leading slash) is inside a functions folder.
+/// What one function may import, all told: this many files and this much source.
+const MAX_MODULES: usize = 30;
+const MAX_MODULE_BYTES: usize = 1024 * 1024;
+
 /// How far above an address a function is looked for.
 const MAX_DEPTH: usize = 8;
 
+/// Whether a site path (no leading slash) is inside a functions folder.
 pub fn is_fn_path(rel: &str) -> bool {
     rel.split('/').any(|seg| seg == DIR)
 }
 
+/// Whether a file in a functions folder is a module: its own name, or a folder between `_fn` and it, starts with
+/// `_` (`_fn/_lib.js`, `shop/_fn/_shared/money.js`). A module has no address; other function files import it.
+pub fn is_module(rel: &str) -> bool {
+    rel.split('/').skip_while(|seg| *seg != DIR).skip(1).any(|seg| seg.starts_with('_') && seg != DIR)
+}
+
 /// The script behind an address: `/teacher/_fn/grade` is `teacher/_fn/grade.js` (or `.ts`). `None` when the
-/// address names no function, or names a file (`…/grade.js`): the source is never an address.
+/// address names no function, names a module, or names a file (`…/grade.js`): the source is never an address.
 pub fn file_of(conn: &Connection, mode: Mode, path: &str) -> Option<(String, String)> {
+    find(conn, mode, path, false)
+}
+
+/// `file_of`; with `private`, a module is found too: what the environment calls by itself need not have an address.
+pub fn find(conn: &Connection, mode: Mode, path: &str, private: bool) -> Option<(String, String)> {
     let rel = path.trim_matches('/');
     if !is_fn_path(rel) || rel.rsplit('/').next().is_none_or(|last| last.contains('.') || last == DIR) {
         return None;
@@ -77,7 +95,7 @@ pub fn file_of(conn: &Connection, mode: Mode, path: &str) -> Option<(String, Str
         if at.rsplit('/').next() == Some(DIR) {
             return None;
         }
-        let found = ["js", "mjs", "ts"].iter().find_map(|ext| {
+        let found = ["js", "mjs", "ts"].iter().filter(|_| private || !is_module(at)).find_map(|ext| {
             let name = format!("{at}.{ext}");
             crate::site::check_path(&name).ok()?;
             crate::site::file(conn, mode, &name).ok().flatten().map(|src| (name, src))
@@ -90,7 +108,119 @@ pub fn file_of(conn: &Connection, mode: Mode, path: &str) -> Option<(String, Str
     None
 }
 
+/// A script as the engine takes it: TypeScript is turned into JavaScript the way the site's own scripts are.
+fn ready(name: &str, source: &str) -> Result<String, String> {
+    if name.ends_with(".ts") { crate::site::transpile(name, source) } else { Ok(source.to_string()) }
+}
+
+/// What a script imports from, as written: `import … from "…"` and `export … from "…"`.
+// ponytail: an `import("…")` worked out while the script runs is not seen here and finds nothing when it runs;
+// collect the ones written as plain strings if someone needs to load a module only sometimes.
+fn imports(name: &str, js: &str) -> Vec<String> {
+    use oxc::ast::ast::Statement;
+    // Most functions import nothing: those are not read a second time to find that out.
+    if !js.contains("import") && !js.contains("from") {
+        return vec![];
+    }
+    let Some(kind) = crate::site::source_type(name) else { return vec![] };
+    let allocator = oxc::allocator::Allocator::default();
+    let parsed = oxc::parser::Parser::new(&allocator, js, kind).parse();
+    let from = |s: &Statement| {
+        let source = match s {
+            Statement::ImportDeclaration(d) => &d.source,
+            Statement::ExportAllDeclaration(d) => &d.source,
+            Statement::ExportFromDeclaration(d) => &d.source,
+            _ => return None,
+        };
+        Some(source.value.display().to_string())
+    };
+    parsed.program.body.iter().filter_map(from).collect()
+}
+
+/// The site file an import names, read against the file that imports it; or why it may not be imported. Only a
+/// leading `./` and `../` are worked out, exactly as the engine does when it looks the name up: the two must agree.
+fn resolve(from: &str, spec: &str) -> Result<String, String> {
+    let refuse = || format!("函数文件“{from}”不能引入“{spec}”：只能引入 _fn 文件夹里的函数文件（.js、.mjs、.ts），用相对路径并写出扩展名，比如 \"./_lib.js\" 或 \"../_shared/money.js\"。");
+    if !spec.starts_with("./") && !spec.starts_with("../") {
+        return Err(refuse());
+    }
+    let mut dir: Vec<&str> = from.split('/').collect();
+    dir.pop();
+    let mut rest = spec;
+    loop {
+        if let Some(r) = rest.strip_prefix("./") {
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("../") {
+            dir.pop().ok_or_else(refuse)?;
+            rest = r;
+        } else {
+            break;
+        }
+    }
+    dir.push(rest);
+    let to = dir.join("/");
+    let script = to.rsplit_once('.').is_some_and(|(_, ext)| matches!(ext, "js" | "mjs" | "ts"));
+    if script && is_fn_path(&to) && crate::site::check_path(&to).is_ok() { Ok(to) } else { Err(refuse()) }
+}
+
+struct Gather<'a> {
+    conn: &'a Connection,
+    mode: Mode,
+    /// The function, then the chain of imports that led to the file being read.
+    trail: Vec<String>,
+    out: Vec<(String, String)>,
+    bytes: usize,
+}
+
+impl Gather<'_> {
+    fn walk(&mut self, js: &str) -> Result<(), String> {
+        let from = self.trail.last().cloned().unwrap_or_default();
+        for spec in imports(&from, js) {
+            let to = resolve(&from, &spec)?;
+            if self.out.iter().any(|(name, _)| *name == to) {
+                continue;
+            }
+            // The engine takes a module only after everything it imports, so a ring can never be loaded.
+            if self.trail.contains(&to) {
+                return Err(format!("函数文件“{from}”引入“{spec}”绕成了一圈（{} → {to}）：把两边都要用的部分放到另一个文件里。", self.trail.join(" → ")));
+            }
+            let source = crate::site::file(self.conn, self.mode, &to)?.ok_or_else(|| match self.mode {
+                Mode::Preview => format!("函数文件“{from}”引入了“{spec}”，但草稿里没有 {to} 这个文件：先用 write_site_file 写出它。"),
+                Mode::Live => format!("函数文件“{from}”引入了“{spec}”，但 {to} 还没有发布：把它一起发布。"),
+            })?;
+            let source = ready(&to, &source)?;
+            self.bytes += source.len();
+            if self.trail.len() + self.out.len() > MAX_MODULES || self.bytes > MAX_MODULE_BYTES {
+                return Err(format!("函数文件“{}”引入的文件太多：一次运行最多引入 {MAX_MODULES} 个文件、共 {} MB 源码。", self.trail[0], MAX_MODULE_BYTES >> 20));
+            }
+            self.trail.push(to.clone());
+            self.walk(&source)?;
+            self.trail.pop();
+            self.out.push((to, source));
+        }
+        Ok(())
+    }
+}
+
+/// Everything the function file `name` (as the engine takes it: `js`) imports, directly or through what it
+/// imports, each file before whatever imports it. Read here, before the run, because the script's thread has no
+/// way to the database: `mode` says whether from the drafts or from what is published.
+pub fn modules(conn: &Connection, mode: Mode, name: &str, js: &str) -> Result<Vec<(String, String)>, String> {
+    let mut all = Gather { conn, mode, trail: vec![name.to_string()], out: vec![], bytes: 0 };
+    all.walk(js)?;
+    Ok(all.out)
+}
+
+/// A function file about to be stored as a draft: what it imports must be there in the drafts.
+pub fn check_imports(conn: &Connection, path: &str, content: &str) -> Result<(), String> {
+    if is_fn_path(path) {
+        modules(conn, Mode::Preview, path, &ready(path, content)?)?;
+    }
+    Ok(())
+}
+
 /// One request to a function.
+#[derive(Default)]
 pub struct Call {
     pub method: String,
     /// The address as asked for: `/teacher/_fn/grade`.
@@ -100,6 +230,20 @@ pub struct Call {
     pub body: Value,
     /// The logged-in member (`id`, `email`, `name`), if any.
     pub member: Option<Value>,
+    /// The request's headers by lower-cased name, without those `hidden_header` names.
+    pub headers: serde_json::Map<String, Value>,
+    /// The body as text, exactly as it arrived: what another service signed.
+    pub raw: String,
+    /// The visitor's address, as 防护 reads it.
+    pub ip: String,
+    /// `{name, due}` when it is the environment calling, on a timer: there is no visitor and no request then.
+    pub timer: Option<Value>,
+}
+
+/// Headers a script is not shown: what proves who is asking (a member's session, a key) and what a proxy in front
+/// added. A script that could read them could log them or hand them on.
+pub fn hidden_header(name: &str) -> bool {
+    matches!(name, "cookie" | "authorization" | "proxy-authorization" | "forwarded" | "x-real-ip") || name.starts_with("x-forwarded-")
 }
 
 /// How one run ended.
@@ -133,6 +277,13 @@ globalThis.db = Object.freeze({
   update: (collection, id, data) => __call('update', [collection, id, data]),
   delete: (collection, id) => __call('delete', [collection, id]),
 });
+globalThis.crypto = Object.freeze({
+  randomUUID: () => __call('crypto', ['uuid']),
+  random: (n) => __call('crypto', ['random', n]),
+  sha256: (text) => __call('crypto', ['sha256', text]),
+  hmac: (key, text) => __call('crypto', ['hmac', key, text]),
+  equal: (a, b) => __call('crypto', ['equal', a, b]),
+});
 globalThis.reply = (status, body) => ({ __reply: true, status, body });
 globalThis.notify = (text) => __call('notify', [String(text)]);
 {
@@ -165,7 +316,7 @@ fn explain(ctx: &Ctx<'_>, e: rquickjs::Error) -> String {
 }
 
 /// The script's thread: build the box, run the function, report.
-fn engine(name: String, source: String, req: String, deadline: Instant, to_host: Sender<ToHost>, answers: Receiver<String>) {
+fn engine(name: String, source: String, modules: Vec<(String, String)>, req: String, deadline: Instant, to_host: Sender<ToHost>, answers: Receiver<String>) {
     let run = || -> Result<String, String> {
         let rt = Runtime::new().map_err(|e| e.to_string())?;
         rt.set_memory_limit(MEMORY);
@@ -182,6 +333,11 @@ fn engine(name: String, source: String, req: String, deadline: Instant, to_host:
                 ctx.globals().set("__host", host)?;
                 ctx.globals().set("__log", Function::new(ctx.clone(), move |line: String| drop(log.send(ToHost::Log(line))))?)?;
                 ctx.eval::<(), _>(PRELUDE)?;
+                // What the function imports is handed over by name, each before its importers; the engine has no
+                // loader of its own, so a name not among these is found nowhere.
+                for (file, js) in modules {
+                    Module::declare(ctx.clone(), file, js)?;
+                }
                 let (module, loaded) = Module::declare(ctx.clone(), name, source)?.eval()?;
                 loaded.finish::<rquickjs::Value>()?;
                 let handler: rquickjs::Value = module.get("default")?;
@@ -319,22 +475,54 @@ fn data_call(conn: &Connection, op: &str, args: &Value, dry: bool, actor: &str, 
     }
 }
 
+/// `crypto.*`: the few things a script cannot do well by itself. Text is read as UTF-8, digests come back as
+/// lower-case hex, and random bytes are the operating system's.
+fn crypto(args: &Value) -> Result<Value, String> {
+    use rand::RngCore;
+    use sha2::{Digest, Sha256};
+    let op = args[0].as_str().unwrap_or_default();
+    // Not coerced: `undefined` taken for the text "undefined" would compare equal to another missing value.
+    let text = |i: usize| args[i].as_str().map(str::as_bytes).ok_or_else(|| format!("crypto.{op} 的参数要是字符串，收到的是 {}。", args[i]));
+    let random = |n: usize| {
+        let mut bytes = vec![0u8; n];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        bytes
+    };
+    Ok(json!(match op {
+        "uuid" => {
+            let mut b = random(16);
+            (b[6], b[8]) = (b[6] & 0x0f | 0x40, b[8] & 0x3f | 0x80);
+            let h = hex::encode(b);
+            format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+        }
+        "random" => match args[1].as_u64() {
+            Some(n @ 1..=64) => hex::encode(random(n as usize)),
+            _ => return Err(format!("crypto.random(n) 的 n 是要几个字节：1 到 64 的整数，收到的是 {}。", args[1])),
+        },
+        "sha256" => hex::encode(Sha256::digest(text(1)?)),
+        "hmac" => hex::encode(crate::hooks::hmac(text(1)?, text(2)?)),
+        // Their digests are compared, every byte of them: the time taken says nothing of where two texts differ.
+        "equal" => {
+            let (a, b) = (Sha256::digest(text(1)?), Sha256::digest(text(2)?));
+            return Ok(json!(a.iter().zip(&b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0));
+        }
+        other => return Err(format!("没有叫 crypto.{other} 的操作。")),
+    }))
+}
+
 /// Runs the function in `source` (the site file `name`) for one request. `dry`: a trial run against the drafts'
 /// definitions that keeps nothing it writes.
 pub fn run(conn: &Connection, name: &str, source: &str, call: &Call, dry: bool) -> Outcome {
     let started = Instant::now();
     let failed = |error: String, logs: Vec<String>| Outcome { status: 500, body: Value::Null, logs, error: Some(error), ms: started.elapsed().as_millis() as u64 };
-    // TypeScript is turned into JavaScript the way the site's own scripts are.
-    let source = if name.ends_with(".ts") {
-        match crate::site::transpile(name, source) {
-            Ok(js) => js,
-            Err(e) => return failed(e, vec![]),
-        }
-    } else {
-        source.to_string()
+    // A trial run imports the drafts, a live run what is published. Reading them is on the run's clock.
+    let mode = if dry { Mode::Preview } else { Mode::Live };
+    let (source, modules) = match ready(name, source).and_then(|js| modules(conn, mode, name, &js).map(|all| (js, all))) {
+        Ok(both) => both,
+        Err(e) => return failed(e, vec![]),
     };
     let query: serde_json::Map<String, Value> = call.query.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-    let req = json!({ "method": call.method, "path": call.path, "query": query, "body": call.body, "member": call.member }).to_string();
+    let req = json!({ "method": call.method, "path": call.path, "query": query, "body": call.body, "member": call.member, "headers": call.headers, "raw": call.raw, "ip": call.ip, "timer": call.timer }).to_string();
     let owner = call.member.as_ref().and_then(|m| m["id"].as_i64());
     let actor = format!("fn:{}", name.rsplit_once('.').map_or(name, |(stem, _)| stem));
 
@@ -348,7 +536,7 @@ pub fn run(conn: &Connection, name: &str, source: &str, call: &Call, dry: bool) 
     let (answer, answers) = channel();
     let deadline = Instant::now() + TIME;
     let script = name.to_string();
-    let spawned = std::thread::Builder::new().name("hc-fn".into()).stack_size(4 * STACK).spawn(move || engine(script, source, req, deadline, to_host, answers));
+    let spawned = std::thread::Builder::new().name("hc-fn".into()).stack_size(4 * STACK).spawn(move || engine(script, source, modules, req, deadline, to_host, answers));
     let (mut logs, mut calls, mut told) = (vec![], 0, 0);
     let result = match spawned {
         Err(e) => Err(format!("启动运行环境失败：{e}")),
@@ -361,7 +549,8 @@ pub fn run(conn: &Connection, name: &str, source: &str, call: &Call, dry: bool) 
                     }
                 }
                 Ok(ToHost::Data(op, args)) => {
-                    calls += 1;
+                    // `crypto` reads and writes nothing: the clock alone bounds it.
+                    calls += u32::from(op != "crypto");
                     let out = if calls > MAX_CALLS {
                         Err(format!("这次运行读写数据超过了 {MAX_CALLS} 次：把查询合并，或者分几次请求来做。"))
                     } else if Instant::now() > deadline {
@@ -380,7 +569,7 @@ pub fn run(conn: &Connection, name: &str, source: &str, call: &Call, dry: bool) 
                             Ok(Value::Null)
                         }
                     } else {
-                        serde_json::from_str::<Value>(&args).map_err(|e| e.to_string()).and_then(|a| data_call(conn, &op, &a, dry, &actor, owner))
+                        serde_json::from_str::<Value>(&args).map_err(|e| e.to_string()).and_then(|a| if op == "crypto" { crypto(&a) } else { data_call(conn, &op, &a, dry, &actor, owner) })
                     };
                     let reply = match out {
                         Ok(v) => json!({ "ok": v }),
@@ -443,13 +632,28 @@ pub fn log(conn: &Connection, path: Option<&str>, limit: i64) -> Result<Value, S
 }
 
 /// `run_function`: a trial run of the draft at `path`. Nothing it writes is kept.
-pub fn trial(conn: &Connection, path: &str, method: Option<&str>, query: Option<&Value>, body: Option<Value>, member_id: Option<i64>, as_member: Option<Value>) -> Result<Value, String> {
+pub(crate) fn trial(conn: &Connection, a: crate::tools::RunFunction) -> Result<Value, String> {
+    let crate::tools::RunFunction { path, method, query, body, member_id, member: as_member, headers, raw, timer } = a;
+    let (path, timer) = (path.as_str(), timer.unwrap_or(false));
     if !path.starts_with('/') {
         return Err("path 是函数的网址，以 / 开头：_fn/add.js 的网址是 /_fn/add。".into());
     }
-    let Some((name, source)) = file_of(conn, Mode::Preview, path) else {
-        return Ok(json!({ "path": path, "status": 404, "dry_run": true, "error": "草稿里没有这个函数：网址 /_fn/add 对应文件 _fn/add.js，先用 write_site_file 写出它。" }));
+    let Some((name, source)) = find(conn, Mode::Preview, path, timer) else {
+        let why = match find(conn, Mode::Preview, path, true) {
+            Some((file, _)) => format!("{file} 是模块（它的名字或所在的文件夹以 _ 开头），没有网址，访客调不到：别的函数可以 import 它，定时任务可以调用它（加 timer: true 来试）。"),
+            None => "草稿里没有这个函数：网址 /_fn/add 对应文件 _fn/add.js，先用 write_site_file 写出它。".into(),
+        };
+        return Ok(json!({ "path": path, "status": 404, "dry_run": true, "error": why }));
     };
+    let done = |out: Outcome| json!({ "path": path, "file": name, "status": out.status, "body": out.body, "logs": out.logs, "error": out.error, "ms": out.ms, "dry_run": true });
+    // As a timer calls it: the environment itself, with no visitor, no request and no door.
+    if timer {
+        if member_id.is_some() || as_member.is_some() {
+            return Err("timer: true 是环境自己在调用，没有会员：不要再给 member 或 member_id。".into());
+        }
+        let call = Call { method: "TIMER".into(), path: path.to_string(), timer: Some(crate::timers::stamp(conn, "run_function", None)), ..Default::default() };
+        return Ok(done(run(conn, &name, &source, &call, true)));
+    }
     let member = match (member_id, as_member) {
         (Some(_), Some(_)) => return Err("member 和 member_id 只给一个：member_id 是已有的会员，member 是一个假想的会员。".into()),
         (Some(id), None) => Some(crate::members::by_id(conn, id).map(|m| crate::members::member_json(&m)).ok_or_else(|| format!("没有编号为 {id} 的会员（或者已停用）：用 list_members 看有哪些；还没有会员时，用 member 给一个假想的会员，比如 {{\"kind\": \"teacher\"}}。"))?),
@@ -466,8 +670,19 @@ pub fn trial(conn: &Connection, path: &str, method: Option<&str>, query: Option<
     if let Some((status, say)) = refused {
         return Ok(json!({ "path": path, "file": name, "status": status, "body": { "error": say }, "logs": [], "error": null, "dry_run": true, "door": "这是端的门的回答，函数没有运行。" }));
     }
-    let query = query.and_then(Value::as_object).map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), String::from))).collect()).unwrap_or_default();
-    let call = Call { method: method.unwrap_or("GET").to_ascii_uppercase(), path: path.to_string(), query, body: body.unwrap_or(Value::Null), member };
-    let out = run(conn, &name, &source, &call, true);
-    Ok(json!({ "path": path, "file": name, "status": out.status, "body": out.body, "logs": out.logs, "error": out.error, "ms": out.ms, "dry_run": true }))
+    let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), String::from);
+    let query = query.as_ref().and_then(Value::as_object).map(|o| o.iter().map(|(k, v)| (k.clone(), text(v))).collect()).unwrap_or_default();
+    let headers = match headers {
+        None => Default::default(),
+        Some(Value::Object(o)) => o.iter().map(|(k, v)| (k.to_ascii_lowercase(), json!(text(v)))).filter(|(k, _)| !hidden_header(k)).collect(),
+        Some(_) => return Err("headers 是一个对象，写上请求头，比如 {\"x-signature\": \"sha256=…\"}。".into()),
+    };
+    // One of the two is enough: a body is sent as its JSON, and a raw text is read as JSON when it is JSON.
+    let raw = raw.or_else(|| body.as_ref().filter(|b| !b.is_null()).map(Value::to_string)).unwrap_or_default();
+    if raw.len() > MAX_BODY {
+        return Err(format!("请求的内容太大：线上最多收 {} KB。", MAX_BODY / 1024));
+    }
+    let body = body.unwrap_or_else(|| if raw.is_empty() { Value::Null } else { serde_json::from_str(&raw).unwrap_or_else(|_| json!(raw)) });
+    let call = Call { method: method.as_deref().unwrap_or("GET").to_ascii_uppercase(), path: path.to_string(), query, body, member, headers, raw, ip: "127.0.0.1".into(), timer: None };
+    Ok(done(run(conn, &name, &source, &call, true)))
 }

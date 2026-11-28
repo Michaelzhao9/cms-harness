@@ -152,9 +152,29 @@ A site file under `_fn/` is code the server runs. What keeps it in its box:
 - **It gets in the same way as everything else.** A function is a draft until a person publishes it, shows in the
   publish review, and can be restored. The chat cannot publish.
 - **The engine.** QuickJS, on a thread of its own, with no file, network, process or timer API. The only thing a
-  script can do to the outside is ask the server, by message, to read or write records.
+  script can do to the outside is ask the server, by message, for one of a fixed list of things: to read or write
+  records, to send a notification to the destinations a builder set (below), or one of the `crypto` helpers.
+- **`crypto` is five helpers and nothing else:** `randomUUID()` and `random(n)` (1 to 64 bytes, as hex) from the
+  operating system's generator, `sha256(text)`, `hmac(key, text)` (HMAC-SHA256, as hex) and `equal(a, b)`, which
+  compares two strings in time that does not tell where they differ. They take text only; the server holds no key
+  behind them. `Math.random` is the engine's own and can be predicted: it is not for codes or tokens.
+- **Imports.** A function file may import other site files under a `_fn` folder (of any surface, so surfaces can
+  share code), by a relative path with its extension, and nothing else: no package name, no URL, no file outside
+  a `_fn` folder. The server reads them from the database before the run (the drafts for a trial run, what is
+  published for a live one) and hands them to the engine, which has no loader of its own: an `import()` of
+  anything that was not handed over finds nothing. One function brings in at most 30 files and 1 MB of source, and
+  reading them counts against its 500 ms. A file whose name, or a folder between `_fn` and it, starts with `_`
+  (`_fn/_lib.js`) is a module: it has no address and no request runs it. A function file whose import is missing
+  from the drafts is refused when it is written, and a publish that would leave a live function without a live
+  import is stopped.
+- **What it sees of a request.** The method, path and query; the body, parsed and as the text that arrived (so a
+  signature over the raw bytes can be checked); the logged-in member; the visitor's address as the protection
+  above reads it; and the request headers without `Cookie`, `Authorization`, `Proxy-Authorization`, `Forwarded`,
+  `X-Real-IP` and `X-Forwarded-*`. A script therefore cannot read, log or hand on a member's session or an API
+  key. Every other header is shown as it was sent.
 - **Limits.** 500 ms of wall time (an interrupt stops loops and runaway regular expressions), 32 MB of memory,
-  a 512 KB stack, 200 data calls, a 64 KB request body, a 1 MB answer.
+  a 512 KB stack, 200 data calls, a 64 KB request body, a 1 MB answer. A `crypto` call is not a data call: the
+  500 ms bound how many there can be.
 - **One run is one transaction.** An exception, a cut-off, or an answer of 400 and up rolls back everything the run
   wrote. A trial run (`run_function`, or a page in the admin's preview) always rolls back.
 - **Its writes are ordinary writes.** Field checks, unique values, relations and cleaned rich text apply, and each
@@ -162,7 +182,18 @@ A site file under `_fn/` is code the server runs. What keeps it in its box:
 - **Its source is never served**, on the live site or in the preview, and a static export leaves it out.
 - **A visitor never sees its errors.** They get a generic message; the script's own words go to the log.
 - Requests to a function pass the protection above and the origin check like any other write. A function inside a
-  members-only surface is behind that surface's door.
+  members-only surface is behind that surface's door. A call from another service (a webhook) names no origin and
+  is let in like any client that is not a browser: a function that takes one has to check its signature itself,
+  with `req.raw`, `crypto.hmac` and `crypto.equal`.
+- **Timers.** The environment can call a function by itself, every so many minutes or daily at a time of day
+  (`set_timer`; 20 at most). A timer is a draft until a person publishes it, and so is the function it calls: the
+  chat can set one, not put it live. What runs is the published function, with no member, no request and no
+  surface's door in the way: it is the environment calling. It may be a module, which no request can reach. Each
+  run has the same limits and is one transaction like any other; a function that answers `again: true` is run
+  again at once, at most 20 times in one round (rounds are 30 seconds apart) and goes on in the next. Timers run
+  one after another, never two at once. A run that failed is in the function log, and the Environment page says
+  so. After the server was down a timer that was due runs once: missed runs are not replayed. A publish that would
+  leave a live timer without a live function to call is stopped.
 
 What a function is trusted with: all of the environment's data. It is not bound by a collection's access rules,
 because it is where access logic too involved for a rule is written. Read a function before publishing it as you
@@ -174,7 +205,8 @@ another request waits: that is as long as the runs ahead of it in the line. Meas
 450 ms function twice a second, other visitors' pages took 384 ms at the median and 1.27 s at the 99th
 percentile; with sixteen such visitors, 14.5 s. The rate limit above (240 requests a minute for each address)
 does not prevent this. Keep functions short, and read a function's running time (`run_function` reports `ms`)
-before publishing it.
+before publishing it. A timer's job that asks to go on holds the connection for one run at a time, and other
+requests get in between.
 
 ## Files on disk
 

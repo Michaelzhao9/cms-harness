@@ -1104,7 +1104,8 @@ pub fn check_live(conn: &Connection, problems: &mut Vec<String>) -> Result<(), S
             renders(ctx)
         } else if is_script(&path) {
             let source = file(conn, Mode::Live, &path)?.unwrap_or_default();
-            transpile(&path, &source).map(|_| ())
+            // A function goes live with everything it imports, or not at all.
+            transpile(&path, &source).and_then(|js| if crate::func::is_fn_path(&path) { crate::func::modules(conn, Mode::Live, &path, &js).map(|_| ()) } else { Ok(()) })
         } else {
             continue;
         };
