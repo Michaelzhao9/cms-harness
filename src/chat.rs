@@ -833,6 +833,16 @@ async fn run(app: Shared, token: String, id: u64, actor: Actor, model: Arc<dyn c
                         results.push(publish_step(&turn, &format!("chat:{token}"), None, tool_id, input).await);
                         continue;
                     }
+                    // A routine that publishes directly does so on the admin's own words, checked as for `publish`.
+                    if name == "set_routine" && input["publish"] == "direct" {
+                        let quote = input["approval"].as_str().unwrap_or_default();
+                        if !said(&app.chat.get(&token).turns, quote) {
+                            let e = "publish 写 direct 要有管理员在这次对话里亲口说的原话（approval 里一字不差地写他打的那句）。他没说过，就写 ask，做完生成申请等他同意。".to_string();
+                            app.chat.update(&token, id, |c| c.steps.push(Step { kind: StepKind::Write, label: step_label(name, input), error: Some(e.clone()) }));
+                            results.push(Block::ToolResult { tool_use_id: tool_id.clone(), content: e, is_error: true });
+                            continue;
+                        }
+                    }
                     let turn = Turn { app: &app, token: &token, id, actor: &actor, tools: &tools_list };
                     results.push(run_tool(&turn, tool_id, name, input).await);
                 }

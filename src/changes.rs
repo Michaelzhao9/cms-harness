@@ -1134,6 +1134,7 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
     check_views(&tx, &views, &scope, &mut problems)?;
     crate::site::check_live(&tx, &mut problems)?;
     crate::timers::check_live(&tx, &mut problems);
+    crate::routines::check_live(&tx, &mut problems);
     check_links(&tx, &released, &live_files, &gone_ids, &mut problems)?;
     if !problems.is_empty() {
         let mut seen = std::collections::HashSet::new();

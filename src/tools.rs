@@ -68,6 +68,9 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<DeleteEnd>("delete_end", Scope::Structure, "删除一个端，连同它文件夹里的所有文件（草稿，发布后才真正删除）。"),
             spec::<NoArgs>("list_timers", Scope::Read, "列出定时任务：名字、调用哪个函数（path）、多久一次（every_minutes，每天定点的还有 at 和 tz_offset_minutes）、状态，以及上一次运行的时间（UTC）和有没有出错（last_run；出错的原因用 function_log 看）。last_run 里还有 ms（这一轮用了多少毫秒）、slices（这一轮调了几次，一轮最多 20 次）和 unfinished（这一轮用完了还没做完：一轮接一轮都是 true，说明活来得比做得快，要让每次多做一些，或者让它跑得更勤）。"),
             spec::<SetTimer>("set_timer", Scope::Structure, "新建或修改一个定时任务（草稿，发布后才开始跑）：让环境自己每隔一段时间调用一个函数，不用等访客来。到点要做的事用它：超时没付款的订单放回库存、每月结账、要分批做完的清理。path 是要调用的函数；不想让外面的人调到，就把文件放在名字以 _ 开头的文件夹里（_fn/_jobs/sweep.js，path 写 /_fn/_jobs/sweep）。every_minutes 是每隔多少分钟一次（最少 1）；每天定点跑的写 every_minutes: 1440，加上 at（\"03:00\"）和 tz_offset_minutes（北京时间 480）。函数被调用时 req.method 是 \"TIMER\"，req.timer 是 {name, due}（due 是这一次该跑的时间，UTC），没有会员，也不过端的门；时间、内存、读写次数的上限和事务规则与平时一样。一次做不完的事分批做：函数返回 {again: true} 会马上再被调用，一轮最多 20 次，还没做完的下一轮（约半分钟后）接着做。服务器停过以后，错过的不补跑，只跑一次。先用 run_function 加 timer: true 试。最多 20 个。"),
+            spec::<SetRoutine>("set_routine", Scope::Structure, "让助手到点自己做一件事（例行任务）：instruction 是到点交给助手的那句话，按 every_minutes、at、tz_offset_minutes（每周的再加 weekday）的时间运行，以设它的管理员的身份。是草稿，发布后才开始跑。做出来的改动默认生成发布申请等人同意；管理员在对话里亲口说了做完直接发布，publish 写 direct，approval 写他那句原话。只有管理员能设。"),
+            spec::<NoArgs>("list_routines", Scope::Read, "列出例行任务：名字、交给助手的话、时间、发布方式、谁设的、状态。"),
+            spec::<DeleteRoutine>("delete_routine", Scope::Structure, "删掉一个例行任务（草稿，发布后才停）。"),
             spec::<DeleteTimer>("delete_timer", Scope::Structure, "删除一个定时任务（草稿，发布后才停止运行）。"),
             spec::<ListMembers>("list_members", Scope::Read, "列出网站的注册会员（不含密码）：可按状态 active/disabled 和关键词筛选。"),
             spec::<SetMemberData>("set_member_data", Scope::Write, "给一个会员设属性（立即生效）：属性是你自己定的键值，比如 {\"kind\": \"teacher\", \"class\": 3}，系统不管它的含义。规则里用 member.kind 读它（集合的 update、delete 规则，端的进门条件），页面模板里是 {{ member.kind }}，函数里是 req.member.kind。给出的键被修改，值写 null 是去掉，其余不动。会员自己改不了属性。"),
@@ -217,6 +220,28 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
             let a: SetTimer = parse(name, args)?;
             let timer = crate::timers::Timer { name: a.name, path: a.path, every_minutes: a.every_minutes, at: a.at, tz_offset_minutes: a.tz_offset_minutes.unwrap_or(0) };
             crate::timers::set(conn, actor, timer, check_note(&a.note)?)
+        }
+        "set_routine" => {
+            let a: SetRoutine = parse(name, args)?;
+            let note = check_note(&a.note)?;
+            let r = crate::routines::Routine {
+                name: a.name,
+                instruction: a.instruction,
+                every_minutes: a.every_minutes,
+                at: a.at,
+                tz_offset_minutes: a.tz_offset_minutes.unwrap_or(0),
+                weekday: a.weekday,
+                publish: a.publish.unwrap_or_else(|| "ask".into()),
+                approval: a.approval,
+                by: String::new(),
+            };
+            crate::routines::set(conn, actor, r, note)
+        }
+        "list_routines" => parse::<NoArgs>(name, args).and_then(|_| crate::routines::list(conn)),
+        "delete_routine" => {
+            let a: DeleteRoutine = parse(name, args)?;
+            let note = check_note(&a.note)?;
+            crate::routines::delete(conn, actor, &a.name, note)
         }
         "delete_timer" => {
             let a: DeleteTimer = parse(name, args)?;
@@ -1152,6 +1177,36 @@ struct SetTimer {
     at: Option<String>,
     /// How many minutes the zone of `at` is ahead of UTC (480 for China); 0 when left out.
     tz_offset_minutes: Option<i64>,
+    note: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SetRoutine {
+    /// Lowercase letters, digits, underscores.
+    name: String,
+    /// What to tell the assistant at each time, in the admin's terms: "把昨天的订单汇总成一篇公告，发在新闻里".
+    instruction: String,
+    /// How often, in minutes: 1440 a day, 10080 a week, at least 60.
+    every_minutes: i64,
+    /// The time of day, "08:00", in the zone of tz_offset_minutes.
+    at: Option<String>,
+    /// How many minutes the zone is ahead of UTC: Beijing 480.
+    tz_offset_minutes: Option<i64>,
+    /// For a weekly one: 1 Monday … 7 Sunday.
+    weekday: Option<u8>,
+    /// "ask" (default): what it changes waits for a person's yes. "direct": published at once; give approval.
+    publish: Option<String>,
+    /// With publish "direct": the admin's own words in this conversation that let it publish directly, exactly as
+    /// typed ("做完直接发布").
+    approval: Option<String>,
+    note: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DeleteRoutine {
+    name: String,
     note: String,
 }
 

@@ -203,3 +203,36 @@ async fn a_notice_reaches_the_model_with_the_next_message() {
     let seen = m.seen.lock().unwrap();
     assert!(format!("{:?}", seen[0].1.last().unwrap().content).contains("#1"));
 }
+
+fn routine_args(approval: &str) -> Value {
+    json!({"name": "summary", "instruction": "汇总昨天的订单", "every_minutes": 1440, "at": "08:00", "tz_offset_minutes": 480, "publish": "direct", "approval": approval, "note": "每天"})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routine_publishes_directly_only_on_the_admins_own_words() {
+    let app = app();
+    with_model(&app, Scripted {
+        replies: Mutex::new(VecDeque::from([tool("r", "set_routine", routine_args("做完直接发布")), done("设好了")])),
+        ..Default::default()
+    });
+    let u = admin("builder");
+    chat::start(app.clone(), &u, "每天早上 8 点汇总订单，做完直接发布".into(), vec![], None).unwrap();
+    idle(&app, &u.token_hash).await;
+    let drafted = cms_harness::routines::load(&app.conn(), true);
+    assert_eq!(drafted[0].approval.as_deref(), Some("做完直接发布"));
+
+    let other = app_with_fresh_admin(&app);
+    let m = with_model(&app, Scripted {
+        replies: Mutex::new(VecDeque::from([tool("r", "set_routine", routine_args("做完直接发布")), done("设好了")])),
+        ..Default::default()
+    });
+    chat::start(app.clone(), &other, "每天早上 8 点汇总订单".into(), vec![], None).unwrap();
+    idle(&app, &other.token_hash).await;
+    let (_, said, err) = last_results(&m).pop().unwrap();
+    assert!(err && said.contains("原话"), "{said}");
+}
+
+/// Another admin's session, so the second conversation has none of the first one's words.
+fn app_with_fresh_admin(_app: &Shared) -> AdminUser {
+    AdminUser { id: 2, email: "builder@test".into(), role: "builder".into(), csrf: "c".into(), token_hash: "tok-other".into(), prefs: json!({}) }
+}
