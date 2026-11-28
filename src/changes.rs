@@ -19,7 +19,7 @@ pub enum Target {
 }
 
 /// Site options that are drafted and published like everything else.
-pub const SETTINGS: &[(&str, &str)] = &[("site_name", "站点名称"), ("languages", "网站语言"), ("strings", "站点文字翻译"), ("member_login", "会员登录"), ("import_map", "网站的 import map"), ("script_origins", "网站允许的脚本来源"), ("canvas", "网页上的手动调整"), ("ends", "端")];
+pub const SETTINGS: &[(&str, &str)] = &[("site_name", "站点名称"), ("languages", "网站语言"), ("strings", "站点文字翻译"), ("member_login", "会员登录"), ("import_map", "网站的 import map"), ("script_origins", "网站允许的脚本来源"), ("canvas", "网页上的手动调整"), ("ends", "端"), ("timers", "定时任务")];
 
 impl Target {
     pub fn parse(s: &str) -> Result<Target, String> {
@@ -1048,6 +1048,7 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
     let scope: Vec<String> = touched.iter().cloned().chain(defs.iter().map(|(n, _)| n.clone())).collect();
     check_views(&tx, &views, &scope, &mut problems)?;
     crate::site::check_live(&tx, &mut problems)?;
+    crate::timers::check_live(&tx, &mut problems);
     check_links(&tx, &released, &live_files, &gone_ids, &mut problems)?;
     if !problems.is_empty() {
         let mut seen = std::collections::HashSet::new();

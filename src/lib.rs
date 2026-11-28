@@ -29,6 +29,7 @@ pub mod routes;
 pub mod schedule;
 pub mod search;
 pub mod shield;
+pub mod timers;
 pub mod web;
 pub mod wrap;
 

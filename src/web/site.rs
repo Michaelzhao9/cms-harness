@@ -93,7 +93,7 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
         let lang = picked.or_else(|| session::preview_lang(&conn, &token)).unwrap_or(lang);
         // A function called from the preview frame: the draft script, as a trial that keeps nothing.
         if crate::func::is_fn_path(path.trim_start_matches('/')) {
-            let call = crate::func::Call { method: "GET".into(), path: path.clone(), query: query.clone(), body: serde_json::Value::Null, member: None };
+            let call = crate::func::Call { method: "GET".into(), path: path.clone(), query: query.clone(), ..Default::default() };
             let mut resp = super::func::respond(&conn, Mode::Preview, call);
             // The frame is sandboxed (an opaque origin): its fetch() is a cross-origin request.
             resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));

@@ -79,6 +79,7 @@ pub fn open(path: &str) -> anyhow::Result<Connection> {
     conn.execute_batch(crate::shield::SCHEMA)?;
     conn.execute_batch(crate::func::SCHEMA)?;
     conn.execute_batch(crate::hooks::SCHEMA)?;
+    conn.execute_batch(crate::timers::SCHEMA)?;
     crate::routes::backfill(&conn).map_err(|e| anyhow::anyhow!(e))?;
     Ok(conn)
 }
