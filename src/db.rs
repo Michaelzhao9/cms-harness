@@ -426,19 +426,29 @@ impl Row {
     }
 }
 
-/// Past `deadline` (`Connection::stop_at`), a statement is not begun: as if the engine had stopped it at once.
-fn on_time(deadline: &Cell<Option<std::time::Instant>>) -> Result<()> {
-    match deadline.get() {
-        Some(at) if std::time::Instant::now() > at => Err(Error::Other("interrupted".into())),
-        _ => Ok(()),
+/// When a connection's statements may still begin (`Connection::stop_at`), and how many have (`Connection::statements`).
+#[derive(Default)]
+struct Clock {
+    deadline: Cell<Option<std::time::Instant>>,
+    begun: Cell<u64>,
+}
+
+impl Clock {
+    /// Past the deadline a statement is not begun: as if the engine had stopped it at once. One that is, is counted.
+    fn begin(&self) -> Result<()> {
+        if self.deadline.get().is_some_and(|at| std::time::Instant::now() > at) {
+            return Err(Error::Other("interrupted".into()));
+        }
+        self.begun.set(self.begun.get() + 1);
+        Ok(())
     }
 }
 
 /// A prepared statement, to run more than once or to read many rows from.
 pub struct Statement<'conn> {
     inner: Prepared<'conn>,
-    /// The connection's: none of its runs begins after it.
-    deadline: &'conn Cell<Option<std::time::Instant>>,
+    /// The connection's: none of its runs begins after its deadline, and each run is counted.
+    clock: &'conn Clock,
 }
 
 enum Prepared<'conn> {
@@ -470,7 +480,7 @@ impl Statement<'_> {
     }
 
     pub fn execute<P: Params>(&mut self, params: P) -> Result<usize> {
-        on_time(self.deadline)?;
+        self.clock.begin()?;
         match &mut self.inner {
             Prepared::Sqlite(s) => s.execute(bind(params)).map_err(wrap),
             Prepared::Postgres(pg, sql) => Ok(pg_rows(pg, sql, params)?.1),
@@ -478,7 +488,7 @@ impl Statement<'_> {
     }
 
     pub fn exists<P: Params>(&mut self, params: P) -> Result<bool> {
-        on_time(self.deadline)?;
+        self.clock.begin()?;
         match &mut self.inner {
             Prepared::Sqlite(s) => s.exists(bind(params)).map_err(wrap),
             Prepared::Postgres(pg, sql) => Ok(!pg_rows(pg, sql, params)?.0.is_empty()),
@@ -487,7 +497,7 @@ impl Statement<'_> {
 
     /// The first row through `f`; `Error::QueryReturnedNoRows` when there is none.
     pub fn query_row<T, P: Params, F: FnOnce(&Row) -> Result<T>>(&mut self, params: P, f: F) -> Result<T> {
-        on_time(self.deadline)?;
+        self.clock.begin()?;
         let s = match &mut self.inner {
             Prepared::Sqlite(s) => s,
             Prepared::Postgres(pg, sql) => return f(pg_rows(pg, sql, params)?.0.first().ok_or(Error::QueryReturnedNoRows)?),
@@ -503,7 +513,7 @@ impl Statement<'_> {
 
     /// Every row through `f`, read before this returns.
     pub fn query_map<T, P: Params, F: FnMut(&Row) -> Result<T>>(&mut self, params: P, mut f: F) -> Result<std::vec::IntoIter<Result<T>>> {
-        on_time(self.deadline)?;
+        self.clock.begin()?;
         let s = match &mut self.inner {
             Prepared::Sqlite(s) => s,
             // Postgres computes every row or none: there is no failure part-way.
@@ -538,8 +548,8 @@ pub struct Connection {
     patience: Cell<std::time::Duration>,
     /// One of `readers`: it only reads.
     reader: bool,
-    /// After this no statement begins (`stop_at`), until the transaction ends.
-    deadline: Cell<Option<std::time::Instant>>,
+    /// After its deadline no statement begins (`stop_at`), until the transaction ends.
+    clock: Clock,
 }
 
 /// Opens one more connection to a database, for reading only (`Connection::readers`).
@@ -565,7 +575,7 @@ impl Connection {
     }
 
     fn new(inner: Inner) -> Connection {
-        Connection { inner, in_tx: Cell::new(false), write_first: Cell::new(false), patience: Cell::new(std::time::Duration::from_secs(5)), reader: false, deadline: Cell::new(None) }
+        Connection { inner, in_tx: Cell::new(false), write_first: Cell::new(false), patience: Cell::new(std::time::Duration::from_secs(5)), reader: false, clock: Clock::default() }
     }
 
     /// How more connections to this database are opened, each for reading only: asked to write, one fails
@@ -650,15 +660,21 @@ impl Connection {
         }
     }
 
+    /// How many statements this connection has begun. On Postgres each is a trip to the server, so this is what a
+    /// page or a request costs there, which SQLite in the same process hides.
+    pub fn statements(&self) -> u64 {
+        self.clock.begun.get()
+    }
+
     /// A transaction has ended, and with it the deadline set in it, as `SET LOCAL` ends on Postgres.
     fn ended(&self) {
         self.in_tx.set(false);
-        self.deadline.set(None);
+        self.clock.deadline.set(None);
     }
 
     /// Runs one statement; the number of rows it changed.
     pub fn execute<P: Params>(&self, sql: &str, params: P) -> Result<usize> {
-        on_time(&self.deadline)?;
+        self.clock.begin()?;
         match &self.inner {
             Inner::Sqlite(c) => c.execute(sql, bind(params)).map_err(|e| self.failed(sql, e)),
             Inner::Postgres(pg) => Ok(pg_rows(pg, sql, params)?.1),
@@ -667,7 +683,7 @@ impl Connection {
 
     /// Runs several statements separated by `;`, without parameters. (On Postgres, all of them or none.)
     pub fn execute_batch(&self, sql: &str) -> Result<()> {
-        on_time(&self.deadline)?;
+        self.clock.begin()?;
         self.batch(sql)
     }
 
@@ -691,7 +707,7 @@ impl Connection {
             }
             Inner::Postgres(pg) => Prepared::Postgres(pg, sql.to_string()),
         };
-        Ok(Statement { inner, deadline: &self.deadline })
+        Ok(Statement { inner, clock: &self.clock })
     }
 
     /// The first row of a query through `f`; `Error::QueryReturnedNoRows` when there is none.
@@ -797,7 +813,7 @@ impl Connection {
     /// `statement_timeout` for what is left of the transaction, counted from now, so it is told again before each
     /// statement that has less time left.
     pub fn stop_at(&self, deadline: Option<std::time::Instant>) -> Result<()> {
-        self.deadline.set(None);
+        self.clock.deadline.set(None);
         match &self.inner {
             Inner::Sqlite(c) => c.progress_handler(1000, deadline.map(|at| move || std::time::Instant::now() > at)),
             Inner::Postgres(_) => self.batch(&match deadline {
@@ -805,7 +821,7 @@ impl Connection {
                 None => "SET LOCAL statement_timeout TO DEFAULT".into(),
             })?,
         }
-        self.deadline.set(deadline);
+        self.clock.deadline.set(deadline);
         Ok(())
     }
 

@@ -43,6 +43,25 @@ pub fn pooled_app() -> Shared {
     app_on(if std::env::var("HC_TEST_DATABASE_URL").is_ok() { db() } else { file_db() })
 }
 
+/// A writer of its own on the database `app` is on, as another server on it has one: `None` for a database in
+/// memory, which nothing else can open.
+pub fn another_server(app: &Shared) -> Option<cms_harness::db::Connection> {
+    let (path, schema) = {
+        let conn = app.conn();
+        let schema = conn.server().map(|_| conn.query_row("SELECT current_schema()", [], |r| r.get::<_, String>(0)).unwrap());
+        (conn.path().map(String::from), schema)
+    };
+    let target = match (path.as_deref(), schema) {
+        (Some(""), _) => return None,
+        (Some(path), _) => path.to_string(),
+        (None, schema) => {
+            let url = std::env::var("HC_TEST_DATABASE_URL").unwrap();
+            format!("{url}{}options=-c%20search_path%3D{}", if url.contains('?') { '&' } else { '?' }, schema.unwrap())
+        }
+    };
+    Some(cms_harness::store::open(&target).unwrap())
+}
+
 use cms_harness::auth::{Actor, Scope};
 use serde_json::{json, Value};
 

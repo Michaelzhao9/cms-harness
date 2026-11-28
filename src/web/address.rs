@@ -1,8 +1,8 @@
 //! Where the admin lives. 同一个网址 (the default): site and admin on the site's address (`HC_ORIGIN`).
 //! 分开网址: the site there, the admin on its own origin such as `https://admin.example.com`, routed by Host.
 //! Chosen in 设置 → 网址 (saved as `site_settings.admin_origin`), overridden by `HC_ADMIN_ORIGIN`, and
-//! recoverable with `cms-harness admin-origin off`. The choice is read from the database on every request, so
-//! the command applies to a running server at once.
+//! recoverable with `cms-harness admin-origin off`. A running server reads the choice again at least every
+//! `cache::FRESH`, so the command applies to it without a restart.
 
 use super::content;
 use super::session::AdminUser;
@@ -49,9 +49,9 @@ fn host_key(s: &str) -> String {
     host.strip_suffix(":443").or_else(|| host.strip_suffix(":80")).unwrap_or(host).to_string()
 }
 
-/// The admin origin saved in 设置 → 网址, if any.
-pub fn saved(conn: &Connection) -> Option<String> {
-    conn.query_row("SELECT value FROM site_settings WHERE key = 'admin_origin'", [], |r| r.get::<_, String>(0)).optional().ok().flatten()
+/// The admin origin saved in 设置 → 网址, if any; `None` when it could not be read.
+pub fn saved(conn: &Connection) -> Option<Option<String>> {
+    conn.query_row("SELECT value FROM site_settings WHERE key = 'admin_origin'", [], |r| r.get::<_, String>(0)).optional().ok()
 }
 
 /// Saves the choice: an admin origin for 分开网址, `None` for 同一个网址.
@@ -67,8 +67,9 @@ pub fn save(conn: &Connection, origin: Option<&str>) -> Result<(), String> {
 pub fn current(app: &App) -> Option<String> {
     match app.env_admin_origin.get() {
         Some(env) => env.clone(),
-        // Asked on every request, and one read: a reader's.
-        None => saved(&app.read()),
+        // Asked on every request: as this server last read it, at most `cache::FRESH` ago and never before its own
+        // last write, so a request does not wait on the database for it.
+        None => app.admin_origin.get(app.cache.writes(), || saved(&app.read())).and_then(|(origin, _)| origin),
     }
 }
 

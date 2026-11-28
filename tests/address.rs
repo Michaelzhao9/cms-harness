@@ -246,7 +246,7 @@ async fn the_cli_recovers_a_locked_out_admin_without_a_restart() {
     let out = cli(&["admin-origin", "https://admin.example.com/"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("https://admin.example.com/admin"), "{}", String::from_utf8_lossy(&out.stdout));
-    // The running server reads the choice from the database, so the CLI applies at once.
+    // The running server reads the choice from the database again within `cache::FRESH`: no restart.
     let db = dir.join("harness.db");
     let app = cms_harness::App::new(cms_harness::store::open(db.to_str().unwrap()).unwrap(), dir.clone(), SITE.into(), "站".into());
     assert_eq!(address::current(&app).as_deref(), Some("https://admin.example.com"));
@@ -255,6 +255,7 @@ async fn the_cli_recovers_a_locked_out_admin_without_a_restart() {
     let out = cli(&["admin-origin", "off"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("同一个网址"), "{}", String::from_utf8_lossy(&out.stdout));
+    tokio::time::sleep(cms_harness::cache::FRESH).await;
     assert_eq!(address::current(&app), None);
     assert_eq!(on(&app, SITE_HOST, "/admin/login", None, None, &[]).await.0, StatusCode::OK);
 

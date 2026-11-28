@@ -292,17 +292,19 @@ pub fn language_groups(conn: &Connection, langs: &crate::langs::Languages) -> Re
             .prepare("SELECT id, published, updated_at FROM records WHERE collection = ?1 AND published IS NOT NULL ORDER BY id")
             .and_then(|mut s| s.query_map([&def.name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect())
             .map_err(|e| format!("读取记录失败：{e}"))?;
-        for (id, doc, at) in rows {
-            let doc: Value = serde_json::from_str(&doc).unwrap_or(Value::Null);
-            let at = at.map(|d| d.chars().take(10).collect::<String>());
-            let mut g = vec![];
-            for l in &langs.list {
-                let cur = crate::langs::Current::new(langs, &l.code, l.domain.is_some());
-                let open = |p: &String| !crate::ends::closed(&ends, p.strip_prefix(&cur.prefix).unwrap_or(p).trim_start_matches('/'));
-                if let Some(p) = crate::routes::url_for_in(conn, Mode::Live, &def, id, &doc, Some(&cur)).filter(open) {
-                    g.push((l.code.clone(), p, at.clone()));
-                }
-            }
+        let docs: Vec<Value> = rows.iter().map(|(_, doc, _)| serde_json::from_str(doc).unwrap_or(Value::Null)).collect();
+        let records: Vec<(i64, &Value)> = rows.iter().zip(&docs).map(|((id, _, _), doc)| (*id, doc)).collect();
+        // Each language's addresses of all the records, looked up together.
+        let mut by_lang = vec![];
+        for l in &langs.list {
+            let cur = crate::langs::Current::new(langs, &l.code, l.domain.is_some());
+            let urls = crate::routes::urls_for_in(conn, Mode::Live, &def, &records, Some(&cur));
+            let open = |p: &String| !crate::ends::closed(&ends, p.strip_prefix(&cur.prefix).unwrap_or(p).trim_start_matches('/'));
+            by_lang.push(urls.into_iter().map(|u| u.filter(open)).collect::<Vec<_>>());
+        }
+        for (i, (_, _, at)) in rows.iter().enumerate() {
+            let at = at.as_ref().map(|d| d.chars().take(10).collect::<String>());
+            let g: LangGroup = langs.list.iter().zip(&by_lang).filter_map(|(l, urls)| Some((l.code.clone(), urls[i].clone()?, at.clone()))).collect();
             if !g.is_empty() {
                 groups.push(g);
             }
@@ -513,15 +515,26 @@ impl Server<'_> {
                 }
                 Ok(Answer::File(Some(format!("{REG_OPEN}{path}{REG_MID}{n}{REG_END_HEAD}{source}{REG_CLOSE}"))))
             }
-            Ask::Records { collection, filter, sort, limit, offset, id } => self.records(&collection, &filter, sort, limit, offset, id).map(Answer::Records),
+            Ask::Records { collection, filter, sort, limit, offset, id } => self.records(&collection, &filter, sort, limit, offset, id.map(|id| vec![id])).map(Answer::Records),
             Ask::Count { collection, filter } => self.count(&collection, &filter).map(Answer::Count),
             Ask::Image(name) => Ok(Answer::Size(crate::media::size_in(self.uploads, &name).map(|(w, h, _)| (w, h)))),
             Ask::Search { q, collection, limit } => {
                 let hits = crate::search::search_in(self.conn, &q, collection.as_deref(), self.viewer, limit, self.lang.as_ref())?;
+                // The records as this render sees them (drafts in preview), read a collection at a time.
+                let mut ids: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+                for hit in &hits {
+                    ids.entry(hit.collection.clone()).or_default().push(hit.id);
+                }
+                let mut found = HashMap::new();
+                for (c, ids) in ids {
+                    for rec in self.records(&c, &Value::Null, None, ids.len() as i64, 0, Some(ids))? {
+                        found.insert((c.clone(), rec.0[0].1.as_i64()), rec);
+                    }
+                }
+                // In the order they were found, each with where it came from.
                 let mut out = vec![];
                 for hit in hits {
-                    // The record as this render sees it (drafts in preview), plus where it came from.
-                    if let Some(mut rec) = self.records(&hit.collection, &Value::Null, None, 1, 0, Some(hit.id))?.into_iter().next() {
+                    if let Some(mut rec) = found.remove(&(hit.collection.clone(), Some(hit.id))) {
                         rec.0.push(("_collection".into(), json!(hit.collection), false, None));
                         rec.0.push(("_snippet".into(), json!(hit.snippet), false, None));
                         out.push(rec);
@@ -558,8 +571,9 @@ impl Server<'_> {
         Ok(crate::query::run(self.conn, &def, &q, live)?.1)
     }
 
-    fn records(&mut self, name: &str, filter: &Value, sort: Option<String>, limit: i64, offset: i64, id: Option<i64>) -> Result<Vec<Rec>, String> {
-        use crate::query::{Op, Query, Status};
+    /// Records of `name` this render may show; with `ids`, only those.
+    fn records(&mut self, name: &str, filter: &Value, sort: Option<String>, limit: i64, offset: i64, ids: Option<Vec<i64>>) -> Result<Vec<Rec>, String> {
+        use crate::query::{Query, Status};
         let Some((def, scope)) = visible_scope(self.conn, self.mode, name, self.viewer, self.member.as_ref())? else {
             // Members-only content for a visitor who is not logged in: nothing, rather than a broken page.
             return match any_def(self.conn, self.mode, name)? {
@@ -568,10 +582,7 @@ impl Server<'_> {
             };
         };
         self.rule_deps(&scope);
-        let mut filters = if filter.is_null() { vec![] } else { crate::query::parse_filter(&def, filter)? };
-        if let Some(id) = id {
-            filters.push(("id".into(), Op::Eq, json!(id)));
-        }
+        let filters = if filter.is_null() { vec![] } else { crate::query::parse_filter(&def, filter)? };
         let sort = sort.map(|s| match s.strip_prefix('-') {
             Some(f) => (f.to_string(), true),
             None => (s, false),
@@ -579,20 +590,21 @@ impl Server<'_> {
         let live = self.mode == Mode::Live;
         // Preview: drafts over live copies, without records waiting to be deleted.
         let status = if live { vec![] } else { vec![Status::Draft, Status::Changed, Status::Published] };
-        let mut q = Query { filters, status, sort, limit, offset, owner: None, search: None, rule: None, ids: None };
+        let mut q = Query { filters, status, sort, limit, offset, owner: None, search: None, rule: None, ids };
         scope.apply(&mut q);
-        let rows = crate::query::rows(self.conn, &def, &q, live)?;
+        let mut rows = crate::query::rows(self.conn, &def, &q, live)?;
         let mut out = vec![];
         let lang = self.lang.clone().filter(|l| !l.is_default());
-        for mut row in rows {
+        if let Some(l) = &lang {
+            rows.retain(|row| crate::langs::visible(&def, &row.raw, &l.code, &l.default));
+        }
+        // Where each lives, looked up for all of them at once. In another language from the stored record, which
+        // has the translations (a translated slug among them).
+        let docs: Vec<(i64, &Value)> = rows.iter().map(|row| (row.id, if lang.is_some() { &row.raw } else { &row.doc })).collect();
+        let urls = crate::routes::urls_for_in(self.conn, self.mode, &def, &docs, self.lang.as_ref());
+        for (mut row, url) in rows.into_iter().zip(urls) {
             if let Some(l) = &lang {
-                if !crate::langs::visible(&def, &row.raw, &l.code, &l.default) {
-                    continue;
-                }
-                let url = crate::routes::url_for_in(self.conn, self.mode, &def, row.id, &row.raw, Some(l));
-                let mut doc = crate::langs::localize(&def, &row.raw, &l.chain, &l.default);
-                doc["_url"] = json!(url);
-                row.doc = doc;
+                row.doc = crate::langs::localize(&def, &row.raw, &l.chain, &l.default);
             }
             let mark = self.mark(&format!("record:{}", row.id))?;
             // A changed record: only the fields that differ from the live copy are marked.
@@ -609,11 +621,7 @@ impl Server<'_> {
                 _ => None,
             };
             let mut fields = vec![("id".to_string(), json!(row.id), false, None)];
-            let url = match row.doc.get("_url") {
-                Some(u) => u.clone(),
-                None => json!(crate::routes::url_for_in(self.conn, self.mode, &def, row.id, &row.doc, self.lang.as_ref())),
-            };
-            fields.push(("url".to_string(), url, false, None));
+            fields.push(("url".to_string(), json!(url), false, None));
             for f in &def.fields {
                 let mut v = row.doc.get(&f.name).cloned().unwrap_or(Value::Null);
                 let changed = live_copy.as_ref().is_none_or(|old| old.get(&f.name) != Some(&v));

@@ -10,11 +10,18 @@
 //! is always kept with the counters of the very state it was rendered from, never with newer ones; the triggers
 //! bump them in the transaction that changes the content, so a later view has both or neither. The next request
 //! sees the publish's counters, finds they differ, and renders again.
+//!
+//! A hit compares the page's counters with the ones this server last read, not with the database's own: read again
+//! once they are `FRESH` old, and at once after this server writes (`Cache::wrote`, as its writer lets go). So a
+//! hit asks the database nothing, a publish here is seen by the very next request, and one made by another server
+//! on the same database (which says nothing to this one) within `FRESH`.
 
 use crate::db::{params_from_iter, Connection};
 use axum::body::Bytes;
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS epochs(key TEXT PRIMARY KEY, n INTEGER NOT NULL);";
@@ -110,6 +117,43 @@ CREATE OR REPLACE TRIGGER epochs_options AFTER INSERT OR UPDATE OF published ON 
   FOR EACH ROW EXECUTE FUNCTION hc_epochs_options();
 "#;
 
+/// How long what this server read of the database is trusted for a hit (`Recent`): the longest a page another
+/// server outdated is still served here.
+pub const FRESH: Duration = Duration::from_millis(100);
+
+/// Something every request asks the database, as this server last read it: read again once it is `FRESH` old, or
+/// once this server has written since (`Cache::writes`).
+pub struct Recent<T> {
+    last: Mutex<Option<(Instant, u64, T)>>,
+}
+
+impl<T> Default for Recent<T> {
+    fn default() -> Self {
+        Recent { last: Mutex::new(None) }
+    }
+}
+
+impl<T: Clone> Recent<T> {
+    /// The value, and whether it was read just now. `read` is asked while the others wait, so requests at the same
+    /// moment share its one trip; when it fails (`None`) nothing is kept.
+    pub fn get(&self, writes: u64, read: impl FnOnce() -> Option<T>) -> Option<(T, bool)> {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, seen, v)) = last.as_ref() {
+            if *seen == writes && at.elapsed() < FRESH {
+                return Some((v.clone(), false));
+            }
+        }
+        let at = Instant::now();
+        let v = read()?;
+        *last = Some((at, writes, v.clone()));
+        Some((v, true))
+    }
+
+    fn forget(&self) {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 /// What every page depends on, besides what it read: the site's settings and its address rules.
 pub const ALWAYS: [&str; 2] = ["settings", "routes"];
 
@@ -140,6 +184,12 @@ impl Entry {
 #[derive(Default)]
 pub struct Cache {
     pages: Mutex<Pages>,
+    /// Every counter, as this server last read them.
+    // ponytail: the whole table each time, a few rows a site file; read only the keys kept pages depend on if a
+    // site ever has tens of thousands of files.
+    counters: Recent<Arc<HashMap<String, i64>>>,
+    /// How many times this server's writer has let go (`wrote`).
+    writes: AtomicU64,
 }
 
 #[derive(Default)]
@@ -167,12 +217,30 @@ fn counters(conn: &Connection, keys: &[String]) -> HashMap<String, i64> {
 }
 
 impl Cache {
-    /// The cached response for `key`, when nothing it depends on has changed since.
+    /// The cached response for `key`, when nothing it depends on has changed since: as far as this server knows,
+    /// which is at most `FRESH` behind the database. `conn` is asked only when that is not fresh.
     pub fn get(&self, conn: &Connection, key: &str) -> Option<Entry> {
         let entry = self.pages.lock().unwrap_or_else(|e| e.into_inner()).map.get(key).cloned()?;
+        let same = |now: &HashMap<String, i64>| entry.deps.iter().all(|(k, n)| now.get(k).copied().unwrap_or(0) == *n);
+        let all = || conn.prepare("SELECT key, n FROM epochs").and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()).ok().map(Arc::new);
+        let (known, just_read) = self.counters.get(self.writes(), all)?;
+        if same(&known) {
+            return Some(entry);
+        }
+        // Counters read a while ago may be older than the page: another server published, and this one rendered
+        // from that. Asked for this page's own, rather than rendering it again until they are read anew.
         let keys: Vec<String> = entry.deps.iter().map(|(k, _)| k.clone()).collect();
-        let now = counters(conn, &keys);
-        entry.deps.iter().all(|(k, n)| now.get(k).copied().unwrap_or(0) == *n).then_some(entry)
+        (!just_read && same(&counters(conn, &keys))).then_some(entry)
+    }
+
+    /// This server's writer is letting go: what it read of the counters may be out of date.
+    pub fn wrote(&self) {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many times this server has written (`wrote`): what `Recent` reads again after.
+    pub fn writes(&self) -> u64 {
+        self.writes.load(Ordering::SeqCst)
     }
 
     /// Keeps a response with the counters of what it read, as `conn` sees them: the connection it was rendered
@@ -214,5 +282,6 @@ impl Cache {
     /// Forgets everything (after a restore swaps the database under it).
     pub fn clear(&self) {
         *self.pages.lock().unwrap_or_else(|e| e.into_inner()) = Pages::default();
+        self.counters.forget();
     }
 }

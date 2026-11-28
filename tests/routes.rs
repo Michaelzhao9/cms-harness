@@ -151,6 +151,46 @@ async fn collections_choose_their_address_pattern() {
     assert_eq!(fetch(&app, "/snare").await.0, StatusCode::OK, "root-level pages");
 }
 
+/// A page that lists records asks the database as much for fifty as for five: where each record lives (its slug,
+/// its category's) is looked up for all of them at once. On Postgres each statement is a trip to the server, and a
+/// few trips a record made a list of fifty cost ten times the page around it.
+#[test]
+fn a_list_asks_as_much_for_fifty_records_as_for_five() {
+    let app = app();
+    ok(&app, &builder(), "create_collection", json!({ "name": "categories", "title": "分类", "read": "public", "note": "建",
+        "fields": [{ "name": "name", "title": "名称", "type": "text" }] }));
+    ok(&app, &builder(), "create_collection", json!({ "name": "products", "title": "产品", "read": "public", "note": "建",
+        "url": "/products/{category.slug}/{slug}",
+        "fields": [{ "name": "name", "title": "名称", "type": "text" }, { "name": "category", "title": "分类", "type": "relation", "target": "categories" }] }));
+    let drums = ok(&app, &builder(), "create_record", json!({ "collection": "categories", "note": "x", "data": { "name": "Drums" } }))["id"].clone();
+    for n in 1..=50 {
+        ok(&app, &builder(), "create_record", json!({ "collection": "products", "note": "x", "data": { "name": format!("Snare {n}"), "category": drums } }));
+    }
+    write(&app, "products/_item.html", "<h1>{{ item.name }}</h1>");
+    for n in [5, 50] {
+        write(&app, &format!("list{n}.html"), &format!("{{% for p in collection('products', sort='-id', limit={n}) %}}<a href=\"{{{{ p.url }}}}\">{{{{ p.name }}}}</a>{{% endfor %}}"));
+        write(&app, &format!("found{n}.html"), &format!("{{% for p in search('snare', limit={n}) %}}<a href=\"{{{{ p.url }}}}\">{{{{ p.name }}}}</a>{{% endfor %}}"));
+    }
+    publish_all(&app);
+    let cost = |page: &str| {
+        let conn = app.conn();
+        let before = conn.statements();
+        let html = cms_harness::site::render(&conn, &app.data_dir.join("uploads"), cms_harness::site::Mode::Live, page, json!({})).unwrap().html;
+        (conn.statements() - before, html.replace("&#x2f;", "/"))
+    };
+    let (five, html) = cost("list5.html");
+    assert!(html.contains("href=\"/products/drums/snare-50\"") && !html.contains("snare-45\""), "{html}");
+    let (fifty, html) = cost("list50.html");
+    assert!(html.contains("href=\"/products/drums/snare-1\"") && html.matches("<a ").count() == 50, "{html}");
+    assert_eq!(fifty, five, "statements for a list of fifty, against five");
+    // The same for what a search finds.
+    let (five, html) = cost("found5.html");
+    assert_eq!(html.matches("href=\"/products/drums/snare-").count(), 5, "{html}");
+    let (fifty, html) = cost("found50.html");
+    assert_eq!(html.matches("href=\"/products/drums/snare-").count(), 50, "{html}");
+    assert_eq!(fifty, five, "statements for fifty records found, against five");
+}
+
 #[tokio::test]
 async fn publishing_never_leaves_a_dead_link() {
     let app = app();

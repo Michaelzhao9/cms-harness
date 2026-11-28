@@ -52,25 +52,6 @@ async fn a_data_call_whose_sql_runs_past_the_limit_is_stopped_there() {
     assert_eq!((status, slow_records(&app)), (StatusCode::OK, 1), "{body}");
 }
 
-/// A writer of its own on the database `app` is on, as another server on it has one: `None` for a database in
-/// memory, which nothing else can open.
-fn another_server(app: &Shared) -> Option<Connection> {
-    let (path, schema) = {
-        let conn = app.conn();
-        let schema = conn.server().map(|_| conn.query_row("SELECT current_schema()", [], |r| r.get::<_, String>(0)).unwrap());
-        (conn.path().map(String::from), schema)
-    };
-    let target = match (path.as_deref(), schema) {
-        (Some(""), _) => return None,
-        (Some(path), _) => path.to_string(),
-        (None, schema) => {
-            let url = std::env::var("HC_TEST_DATABASE_URL").unwrap();
-            format!("{url}{}options=-c%20search_path%3D{}", if url.contains('?') { '&' } else { '?' }, schema.unwrap())
-        }
-    };
-    Some(store::open(&target).unwrap())
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn waiting_for_the_writer_before_the_run_is_not_on_its_clock() {
     let app = app();

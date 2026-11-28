@@ -315,14 +315,6 @@ pub fn template(conn: &Connection, mode: Mode, collection: &str) -> Option<Strin
         .find(|p| crate::site::file(conn, mode, p).ok().flatten().is_some())
 }
 
-fn slug_of(conn: &Connection, id: i64, mode: Mode) -> Option<String> {
-    let sql = match mode {
-        Mode::Live => "SELECT slug FROM records WHERE id = ?1",
-        Mode::Preview => "SELECT coalesce(draft_slug, slug) FROM records WHERE id = ?1",
-    };
-    conn.query_row(sql, [id], |r| r.get(0)).optional().ok().flatten().flatten()
-}
-
 fn doc_of(conn: &Connection, id: i64, mode: Mode) -> Option<Value> {
     let sql = match mode {
         Mode::Live => "SELECT published FROM records WHERE id = ?1",
@@ -330,6 +322,29 @@ fn doc_of(conn: &Connection, id: i64, mode: Mode) -> Option<Value> {
     };
     let doc: Option<String> = conn.query_row(sql, [id], |r| r.get(0)).optional().ok().flatten().flatten();
     doc.and_then(|d| serde_json::from_str(&d).ok())
+}
+
+/// The slugs of records in this mode, by id, in a statement for every 5000 of them; with `docs`, each record's
+/// document too (for a translated slug). A record that is not there is left out.
+fn slugs_of(conn: &Connection, mode: Mode, ids: &mut Vec<i64>, docs: bool) -> HashMap<i64, (Option<String>, Value)> {
+    ids.sort_unstable();
+    ids.dedup();
+    let (slug, doc) = match (mode, docs) {
+        (Mode::Live, true) => ("slug", "published"),
+        (Mode::Preview, true) => ("coalesce(draft_slug, slug)", "CASE WHEN draft_deleted <> 0 THEN NULL ELSE coalesce(draft, published) END"),
+        (Mode::Live, false) => ("slug", "NULL"),
+        (Mode::Preview, false) => ("coalesce(draft_slug, slug)", "NULL"),
+    };
+    let mut out = HashMap::new();
+    for some in ids.chunks(5000) {
+        let list = (1..=some.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
+        let rows: Vec<(i64, Option<String>, Option<String>)> = conn
+            .prepare(&format!("SELECT id, {slug}, {doc} FROM records WHERE id IN ({list})"))
+            .and_then(|mut s| s.query_map(params_from_iter(some.iter().copied()), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect())
+            .unwrap_or_default();
+        out.extend(rows.into_iter().map(|(id, slug, doc)| (id, (slug, doc.and_then(|d| serde_json::from_str(&d).ok()).unwrap_or(Value::Null)))));
+    }
+    out
 }
 
 fn segment(v: &Value) -> Option<String> {
@@ -347,45 +362,65 @@ pub fn url_for(conn: &Connection, mode: Mode, def: &CollectionDef, id: i64, doc:
     url_for_in(conn, mode, def, id, doc, None)
 }
 
-/// A record's slug in a language: its own translated one, else the default language's.
-fn slug_in(conn: &Connection, id: i64, mode: Mode, doc: &Value, lang: Option<&crate::langs::Current>) -> Option<String> {
-    lang.filter(|l| !l.is_default())
-        .and_then(|l| doc[crate::langs::KEY][&l.code]["_slug"].as_str().map(String::from))
-        .or_else(|| slug_of(conn, id, mode))
-}
-
 /// `url_for` in a language: the language's prefix and slug; None when the record is not in that language.
 pub fn url_for_in(conn: &Connection, mode: Mode, def: &CollectionDef, id: i64, doc: &Value, lang: Option<&crate::langs::Current>) -> Option<String> {
-    template(conn, mode, &def.name)?;
-    if let Some(l) = lang.filter(|l| !l.is_default()) {
-        if !crate::langs::visible(def, doc, &l.code, &l.default) {
-            return None;
+    urls_for_in(conn, mode, def, &[(id, doc)], lang).pop().flatten()
+}
+
+/// `url_for_in` for records of one collection at once, each `(id, doc)`: in a few statements however many they
+/// are (the template, the slugs), so a page listing fifty records asks the database what it asks for one.
+pub fn urls_for_in(conn: &Connection, mode: Mode, def: &CollectionDef, records: &[(i64, &Value)], lang: Option<&crate::langs::Current>) -> Vec<Option<String>> {
+    if records.is_empty() || template(conn, mode, &def.name).is_none() {
+        return vec![None; records.len()];
+    }
+    let pattern = pattern(def);
+    let segments: Vec<(&str, Option<&str>)> = pattern.trim_matches('/').split('/').map(|seg| (seg, seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')))).collect();
+    let other = lang.filter(|l| !l.is_default());
+    // The slugs the pattern names: the records' own, and those of the records a relation of theirs points at.
+    let mut ids = vec![];
+    for (_, inner) in &segments {
+        match inner.map(|i| i.split_once('.').unwrap_or((i, ""))) {
+            Some(("slug", "")) => ids.extend(records.iter().map(|(id, _)| *id)),
+            Some((rel, "slug")) => ids.extend(records.iter().filter_map(|(_, doc)| doc.get(rel)?.as_i64())),
+            _ => {}
         }
     }
-    let mut out = lang.map(|l| l.prefix.clone()).unwrap_or_default();
-    for seg in pattern(def).trim_matches('/').split('/') {
-        out.push('/');
-        let Some(inner) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
-            out.push_str(seg);
-            continue;
-        };
-        let value = match inner.split_once('.') {
-            None if inner == "slug" => slug_in(conn, id, mode, doc, lang)?,
-            None if inner == "id" => id.to_string(),
-            None => segment(doc.get(inner)?)?,
-            Some((rel, "slug")) => {
-                let rid = doc.get(rel)?.as_i64()?;
-                let rdoc = doc_of(conn, rid, mode).unwrap_or(Value::Null);
-                slug_in(conn, rid, mode, &rdoc, lang)?
+    // A related record's translated slug is in its document; the records' own are in the documents given.
+    let related = segments.iter().any(|(_, inner)| inner.is_some_and(|i| i.ends_with(".slug")));
+    let slugs = slugs_of(conn, mode, &mut ids, other.is_some() && related);
+    // A record's slug in the language: its own translated one, else the default language's.
+    let slug_in = |id: i64, doc: &Value| other.and_then(|l| doc[crate::langs::KEY][&l.code]["_slug"].as_str().map(String::from)).or_else(|| slugs.get(&id)?.0.clone());
+    let url = |id: i64, doc: &Value| {
+        if let Some(l) = other {
+            if !crate::langs::visible(def, doc, &l.code, &l.default) {
+                return None;
             }
-            Some((rel, _)) => doc.get(rel)?.as_i64()?.to_string(),
-        };
-        out.push_str(&value);
-    }
-    if out.is_empty() {
-        out.push('/');
-    }
-    Some(out)
+        }
+        let mut out = lang.map(|l| l.prefix.clone()).unwrap_or_default();
+        for (seg, inner) in &segments {
+            out.push('/');
+            let Some(inner) = inner else {
+                out.push_str(seg);
+                continue;
+            };
+            let value = match inner.split_once('.') {
+                None if *inner == "slug" => slug_in(id, doc)?,
+                None if *inner == "id" => id.to_string(),
+                None => segment(doc.get(*inner)?)?,
+                Some((rel, "slug")) => {
+                    let rid = doc.get(rel)?.as_i64()?;
+                    slug_in(rid, slugs.get(&rid).map_or(&Value::Null, |s| &s.1))?
+                }
+                Some((rel, _)) => doc.get(rel)?.as_i64()?.to_string(),
+            };
+            out.push_str(&value);
+        }
+        if out.is_empty() {
+            out.push('/');
+        }
+        Some(out)
+    };
+    records.iter().map(|(id, doc)| url(*id, doc)).collect()
 }
 
 /// A record found for a path: which, and the path it should be at (a redirect when the request used another).
@@ -605,9 +640,10 @@ pub fn public_pages_in(conn: &Connection, lang: Option<&crate::langs::Current>) 
             .prepare("SELECT id, published, updated_at FROM records WHERE collection = ?1 AND published IS NOT NULL ORDER BY id")
             .and_then(|mut s| s.query_map([&def.name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect())
             .unwrap_or_default();
-        for (id, doc, at) in rows {
-            let doc = serde_json::from_str(&doc).unwrap_or(Value::Null);
-            if let Some(url) = url_for_in(conn, Mode::Live, &def, id, &doc, lang) {
+        let docs: Vec<Value> = rows.iter().map(|(_, doc, _)| serde_json::from_str(doc).unwrap_or(Value::Null)).collect();
+        let urls = urls_for_in(conn, Mode::Live, &def, &rows.iter().zip(&docs).map(|((id, _, _), doc)| (*id, doc)).collect::<Vec<_>>(), lang);
+        for ((_, _, at), url) in rows.into_iter().zip(urls) {
+            if let Some(url) = url {
                 out.push((url, at.map(|d| d.chars().take(10).collect())));
             }
         }

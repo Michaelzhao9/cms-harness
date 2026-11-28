@@ -107,3 +107,41 @@ async fn signed_in_members_and_the_preview_are_never_cached() {
     let base = preview_base(&app, &s.0).await;
     assert_eq!(fetch(&app, &format!("{base}/")).await.0, "", "the preview has no cache");
 }
+
+/// A hit asks the database nothing while the counters this server last read are fresh (`cache::FRESH`): on
+/// Postgres each question is a trip to the server, and every hit made one. A write here outdates them at once.
+#[test]
+fn a_hit_asks_the_database_nothing_while_the_counters_it_knows_are_fresh() {
+    let app = pooled_app();
+    app.cache.put(&app.read(), "page".into(), std::collections::BTreeSet::from(["c:news".to_string()]), 200, vec![], b"news".to_vec());
+    let asked: u64 = (0..10)
+        .map(|_| {
+            let reader = app.read();
+            let before = reader.statements();
+            assert!(app.cache.get(&reader, "page").is_some());
+            reader.statements() - before
+        })
+        .sum();
+    // One reading of the counters, two should the bound pass in between.
+    assert!(asked <= 2, "ten hits asked {asked} statements");
+    app.conn().execute("INSERT INTO epochs VALUES ('c:news', 1) ON CONFLICT (key) DO UPDATE SET n = epochs.n + 1", []).unwrap();
+    assert!(app.cache.get(&app.read(), "page").is_none(), "a page outdated here is served after the write");
+}
+
+/// Another server on the same database: what it publishes outdates the pages this one keeps within `cache::FRESH`,
+/// with nothing said between the two servers.
+#[tokio::test]
+async fn another_servers_publish_outdates_the_pages_here_within_the_bound() {
+    let app = pooled_app();
+    write(&app, "index.html", "<p>one</p>");
+    publish_all(&app);
+    assert_eq!(fetch(&app, "/").await.0, "miss");
+    assert_eq!(fetch(&app, "/").await.0, "hit");
+    let other = cms_harness::App::new(another_server(&app).expect("a database two servers can open"), app.data_dir.clone(), app.origin.clone(), "测试站".into());
+    write(&other, "index.html", "<p>two</p>");
+    publish_all(&other);
+    tokio::time::sleep(cms_harness::cache::FRESH).await;
+    let (state, page) = fetch(&app, "/").await;
+    assert!(state == "miss" && page.contains("two"), "{state} {page}");
+    assert_eq!(fetch(&app, "/").await.0, "hit");
+}

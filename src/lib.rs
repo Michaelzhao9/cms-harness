@@ -73,6 +73,8 @@ pub struct App {
     pub ping_nonce: Mutex<Option<String>>,
     /// Rendered live pages, kept until something they read is published again.
     pub cache: cache::Cache,
+    /// The admin origin saved in 设置 → 网址, as last read (`web::address::current`).
+    pub admin_origin: cache::Recent<Option<String>>,
     /// 防护: who is asking how often, and the settings that decide what they get.
     pub shield: shield::Shield,
 }
@@ -102,6 +104,7 @@ impl App {
             old_admin_until: Mutex::new(None),
             ping_nonce: Mutex::new(None),
             cache: cache::Cache::default(),
+            admin_origin: Default::default(),
         })
     }
 
@@ -116,7 +119,7 @@ impl App {
 
     /// The writer, for whatever may write: one holder at a time, the others wait their turn.
     pub fn conn(&self) -> Writer<'_> {
-        Writer(self.conn.lock().unwrap_or_else(|e| e.into_inner()))
+        Writer(self.conn.lock().unwrap_or_else(|e| e.into_inner()), &self.cache)
     }
 
     /// A connection for a request that only reads: one of the readers, which wait neither for the writer nor for
@@ -165,7 +168,7 @@ impl App {
 }
 
 /// The writer while it is held (`App::conn`).
-pub struct Writer<'a>(MutexGuard<'a, Connection>);
+pub struct Writer<'a>(MutexGuard<'a, Connection>, &'a cache::Cache);
 
 impl std::ops::Deref for Writer<'_> {
     type Target = Connection;
@@ -194,6 +197,8 @@ impl Drop for Writer<'_> {
         // cannot: so no writer lets go with that undone, and a search on a reader finds what was just written.
         // (One short query when nothing changed; nothing at all on SQLite.)
         let _ = search::refresh(&self.0);
+        // What it wrote is committed: a cached page is not served on the page cache's old reading of the counters.
+        self.1.wrote();
     }
 }
 

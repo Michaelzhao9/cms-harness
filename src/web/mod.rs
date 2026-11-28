@@ -232,8 +232,6 @@ async fn guarded(app: Shared, mut req: Request, next: Next, browser: crate::i18n
 /// (`address::route`), hands the `Address` to the handlers, and sets the headers every response gets: the admin
 /// CSP on `/admin` pages, HSTS on https.
 pub async fn security_headers(State(app): State<Shared>, mut req: Request, next: Next) -> Response {
-    // ponytail: one small query per request, so `cms-harness admin-origin` applies to a running server at once;
-    // cache it for a second if this ever shows up in a profile.
     let a = app.clone();
     let admin = tokio::task::spawn_blocking(move || address::current(&a)).await.ok().flatten();
     let path = req.uri().path().to_string();

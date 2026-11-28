@@ -193,6 +193,21 @@ pub fn account_page(app: &App, conn: &Connection, which: &str, form: Value, stat
     v.page(&v.account_template(which), extra, status)
 }
 
+/// A page from the cache, as it was sent the first time.
+fn cached(hit: crate::cache::Entry) -> Response {
+    let mut resp = (StatusCode::from_u16(hit.status).unwrap_or(StatusCode::OK), hit.body).into_response();
+    for (k, v) in hit.headers {
+        if let (Ok(k), Ok(v)) = (header::HeaderName::try_from(k), HeaderValue::from_str(&v)) {
+            resp.headers_mut().insert(k, v);
+        }
+    }
+    resp.headers_mut().insert("x-cms-cache", HeaderValue::from_static("hit"));
+    if let Some(gz) = hit.gz {
+        resp.extensions_mut().insert(super::gzip::Gzipped(gz));
+    }
+    resp
+}
+
 /// Which site files a path may name, in order.
 pub(crate) fn candidates(rel: &str) -> Vec<String> {
     let last = rel.rsplit('/').next().unwrap_or_default();
@@ -209,6 +224,11 @@ pub(crate) fn candidates(rel: &str) -> Vec<String> {
 
 impl Visit<'_> {
     fn respond(&self) -> Response {
+        // A page kept for visitors is answered before anything else is read: what decided it the first time (the
+        // site's languages, the 端 doors, which file answers the address) is among what it depends on.
+        if let Some(hit) = self.cache_key().and_then(|k| self.app.cache.get(self.conn, &k)) {
+            return cached(hit);
+        }
         let rel = self.path.strip_prefix('/').unwrap_or(self.path);
         if reserved(rel.trim_end_matches('/')) {
             return self.not_found();
@@ -237,20 +257,20 @@ impl Visit<'_> {
         }
     }
 
-    /// The cache key of this request: only live pages for visitors who are not signed in.
+    /// The cache key of this request: only live pages for visitors who are not signed in. The site's language is
+    /// not in it: that follows from the host and the path, which are, and the site's languages, a setting.
     fn cache_key(&self) -> Option<String> {
         (self.mode == Mode::Live && self.member.is_none()).then(|| {
             let mut q: Vec<String> = self.query.iter().map(|(k, v)| format!("{k}={v}")).collect();
             q.sort();
-            let site = self.site.borrow().as_ref().map(|s| s.cur.code.clone()).unwrap_or_default();
-            format!("{}|{site}|{}|{}?{}", self.lang.code(), self.host, self.path, q.join("&"))
+            format!("{}|{}|{}?{}", self.lang.code(), self.host, self.path, q.join("&"))
         })
     }
 
     fn route(&self, rel: &str) -> Result<Response, String> {
-        // The door of an 端: a visitor goes to log in and comes back, a member it does not let in is told so.
-        // Before the page cache, so closing an 端 also closes the pages visitors already saw. The admin's preview
-        // has its own permission.
+        // The door of an 端: a visitor goes to log in and comes back, a member it does not let in is told so. The
+        // 端 are a setting, which every cached page depends on: closing one also closes the pages visitors already
+        // saw. The admin's preview has its own permission.
         if self.mode == Mode::Live {
             match crate::ends::door(self.conn, &crate::ends::load(self.conn, false), rel, self.member.as_ref()) {
                 crate::ends::Door::Open => {}
@@ -263,19 +283,6 @@ impl Visit<'_> {
                     return Ok(self.finish((StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response(), None));
                 }
             }
-        }
-        if let Some(hit) = self.cache_key().and_then(|k| self.app.cache.get(self.conn, &k)) {
-            let mut resp = (StatusCode::from_u16(hit.status).unwrap_or(StatusCode::OK), hit.body).into_response();
-            for (k, v) in hit.headers {
-                if let (Ok(k), Ok(v)) = (header::HeaderName::try_from(k), HeaderValue::from_str(&v)) {
-                    resp.headers_mut().insert(k, v);
-                }
-            }
-            resp.headers_mut().insert("x-cms-cache", HeaderValue::from_static("hit"));
-            if let Some(gz) = hit.gz {
-                resp.extensions_mut().insert(super::gzip::Gzipped(gz));
-            }
-            return Ok(resp);
         }
         for name in candidates(rel) {
             // Detail templates are pages for records, not pages of their own; a function's source is never sent.
