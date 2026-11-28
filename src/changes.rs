@@ -1355,7 +1355,7 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
     };
     let mut published = vec![];
     // (target, what went live, what was live, who, why), written a hundred rows to a statement.
-    let mut rows: Vec<(String, Option<String>, Option<String>, String, String)> = vec![];
+    let mut rows: Vec<[Sql; 5]> = vec![];
     for (target, s) in items {
         published.push(target.to_string());
         if unrecorded(&target)? {
@@ -1367,14 +1367,13 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
             (Target::Record(id), false) if defs.is_empty() => wrote.get(id).cloned().flatten(),
             _ => live_copy(&target)?,
         };
-        rows.push((target.to_string(), doc, s.published, s.actor.unwrap_or_else(|| actor.name.clone()), s.note.unwrap_or_else(|| note.to_string())));
+        let text = |v: Option<String>| v.map_or(Sql::Null, Sql::Text);
+        rows.push([Sql::Text(target.to_string()), text(doc), text(s.published), Sql::Text(s.actor.unwrap_or_else(|| actor.name.clone())), Sql::Text(s.note.unwrap_or_else(|| note.to_string()))]);
     }
     for some in rows.chunks(100) {
         let marks = (0..some.len()).map(|i| format!("(?1, ?{}, ?{}, ?{}, ?{}, ?{})", 5 * i + 2, 5 * i + 3, 5 * i + 4, 5 * i + 5, 5 * i + 6)).collect::<Vec<_>>().join(", ");
         let mut values = params![release];
-        for (t, doc, prev, who, why) in some {
-            values.extend([Sql::Text(t.clone()), doc.clone().map_or(Sql::Null, Sql::Text), prev.clone().map_or(Sql::Null, Sql::Text), Sql::Text(who.clone()), Sql::Text(why.clone())]);
-        }
+        values.extend(some.iter().flatten().cloned());
         tx.execute(&format!("INSERT INTO versions(release_id, target, doc, prev, actor, note) VALUES {marks}"), values).map_err(fail)?;
     }
     // Records rewritten by a definition change, but not themselves part of the release, get a version too.
