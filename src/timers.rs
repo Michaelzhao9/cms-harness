@@ -209,12 +209,24 @@ pub fn stamp(conn: &Connection, name: &str, due: Option<i64>) -> Value {
 /// it was called).
 fn run_one(app: &App, t: &Timer, due: i64) -> (Option<String>, bool, i64) {
     for slice in 1..=MAX_AGAIN {
-        let conn = app.conn();
-        let call = Call { method: "TIMER".into(), path: t.path.clone(), timer: Some(stamp(&conn, &t.name, Some(due))), ..Default::default() };
-        let out = match func::find(&conn, Mode::Live, &t.path, true) {
-            Some((name, source)) => func::run(&conn, &app.data_dir.join("uploads"), &name, &source, &call, false),
-            None => Outcome { status: 404, body: Value::Null, logs: vec![], error: Some(format!("定时任务“{}”要调用的函数 {} 没有发布。", t.name, t.path)), ms: 0, wrote: false },
+        let uploads = app.data_dir.join("uploads");
+        let (call, found, mut out) = {
+            let conn = app.conn();
+            let call = Call { method: "TIMER".into(), path: t.path.clone(), timer: Some(stamp(&conn, &t.name, Some(due))), ..Default::default() };
+            let found = func::find(&conn, Mode::Live, &t.path, true);
+            let out = match &found {
+                Some((name, source)) => func::run(&conn, &uploads, name, source, &call, false),
+                None => Outcome { status: 404, error: Some(format!("定时任务“{}”要调用的函数 {} 没有发布。", t.name, t.path)), ..Default::default() },
+            };
+            (call, found, out)
         };
+        // It calls a service (外部服务) first: on a reader while it waits, at the writer once it writes.
+        if let (func::Again::OnReader, Some((name, source))) = (out.again, &found) {
+            let reader = app.read();
+            let upgrade = || (!reader.is_writer()).then(|| app.conn());
+            out = func::run_reading(&reader, &uploads, name, source, &call, &upgrade, true);
+        }
+        let conn = app.conn();
         func::record(&conn, &call, &out);
         if out.error.is_some() || out.status >= 400 {
             return (Some(out.error.unwrap_or_else(|| format!("函数回答了 {}：{}", out.status, out.body))), false, slice as i64);

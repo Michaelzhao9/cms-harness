@@ -152,6 +152,7 @@ pub fn setup(conn: Connection) -> anyhow::Result<Connection> {
     conn.execute_batch(crate::shield::SCHEMA)?;
     conn.execute_batch(crate::func::SCHEMA)?;
     conn.execute_batch(crate::hooks::SCHEMA)?;
+    conn.execute_batch(crate::services::SCHEMA)?;
     conn.execute_batch(crate::timers::SCHEMA)?;
     crate::timers::upgrade(&conn)?;
     conn.execute_batch(crate::routines::SCHEMA)?;

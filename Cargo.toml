@@ -21,6 +21,7 @@ rand = "0.8"
 postgres = "0.19"
 rquickjs = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 rusqlite = { version = "0.37", features = ["bundled", "functions", "hooks"] }
 schemars = "1"

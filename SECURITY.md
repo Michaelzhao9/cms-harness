@@ -231,7 +231,8 @@ A site file under `_fn/` is code the server runs. What keeps it in its box:
   publish review, and can be restored. The chat publishes only with a person's consent (see The chat assistant).
 - **The engine.** QuickJS, on a thread of its own, with no file, network, process or timer API. The only thing a
   script can do to the outside is ask the server, by message, for one of a fixed list of things: to read or write
-  records, to send a notification to the destinations a builder set (below), or one of the `crypto` helpers.
+  records, to send a notification to the destinations a builder set (below), to send a request to a service a
+  builder registered (Outside services, below), or one of the `crypto` helpers.
 - **`crypto` is five helpers and nothing else:** `randomUUID()` and `random(n)` (1 to 64 bytes, as hex) from the
   operating system's generator, `sha256(text)`, `hmac(key, text)` (HMAC-SHA256, as hex) and `equal(a, b)`, which
   compares two strings in time that does not tell where they differ. They take text only; the server holds no key
@@ -250,8 +251,9 @@ A site file under `_fn/` is code the server runs. What keeps it in its box:
   above reads it; and the request headers without `Cookie`, `Authorization`, `Proxy-Authorization`, `Forwarded`,
   `X-Real-IP` and `X-Forwarded-*`. A script therefore cannot read, log or hand on a member's session or an API
   key. Every other header is shown as it was sent.
-- **Limits.** 500 ms of wall time, from when the run has the writer (an interrupt stops loops and runaway regular
-  expressions, and a statement a data call runs that is still going then is stopped), 32 MB of memory,
+- **Limits.** 500 ms of wall time, from when the run has the writer, not counting the time it waits for an
+  outside service (an interrupt stops loops and runaway regular expressions, and a statement a data call runs that
+  is still going then is stopped), 32 MB of memory,
   a 512 KB stack, 200 data calls, a 64 KB request body, a 1 MB answer. A `crypto` call is not a data call: the
   500 ms bound how many there can be. `db.create` given a list writes up to 500 records in one data call, all of
   them or none.
@@ -306,11 +308,46 @@ for the writer, where there are no readers (`HC_READERS=0`, or a database kept i
 a publish that removes a field's index, until that publish is done (Postgres locks a table against reads to drop
 an index).
 
+## Outside services (外部服务)
+
+A function may call another company's API (a payment, a text message, a map, a model) only through a service a
+builder registered in **Settings → Outside services**. What keeps the keys and the network safe:
+
+- **Only a builder registers one**, in the admin's settings. There is no tool for it: the chat and API keys can
+  list services (`list_services`: name, address, how the key goes on, whether there is a key, a private key, a
+  public key), never add, change or read one.
+- **A key is written once and never read back.** The API key, the password for Basic and the private key a service
+  signs with are encrypted (AES-256-GCM) with the server's own key before they are stored, each bound to its
+  service and field, so a copy of the database or a backup alone does not give them away. The server's key is
+  `HC_SECRET_KEY`, or `secret.key` in the data folder (`0600`), made the first time; it is not in backups. The
+  settings page, the chat, the log and the scripts never get a key: to change one, type a new one.
+- **The server puts the key on.** A script names the service and a path; the request goes to the registered
+  address with the path under it (`..` and other hosts are refused), the key added as registered and over any
+  header of that name the script set. Hosts, lengths and connection headers are the server's. Where the answer
+  repeats the key (an echo, an error quoting the request), it is replaced by `***` before the script sees it.
+- **Never into the private network.** As for notifications: the name is resolved, every address must be public,
+  the connection goes to the address checked, redirects are not followed; `HC_FETCH_ALLOW_PRIVATE=1` lifts it.
+  Only `https` addresses can be registered (or `http` with that switch).
+- **Bounded.** 10 seconds and 1 MB of answer for a request, 256 KB sent, 5 requests a run; each one is in the
+  function's log with its status and time.
+- **Nobody's writes wait for it.** A run waits for a service on a read-only connection: one that has called a
+  service moves to the writer at its first write and goes on there, and after it has written it cannot call a
+  service. A run at the writer that asks for one before writing (a function known to write, a timer) is stopped
+  having done nothing and run again on a reader; one that has called a service is never run again, so a service
+  is not asked twice. A trial run (`run_function`, the preview) calls the service for real and, holding the writer,
+  makes the others wait meanwhile. What a run read before a service answered may have changed by the time it
+  writes: read again after the call what the write depends on.
+- **Signing stays on the server.** `services.hmac` (SHA-256, SHA-1 or SHA-512, with a key prefix, suffix or chain
+  of derivations), `services.sign` (RSA PKCS#1 v1.5 or PSS with SHA-256/384/512, keys of 2048 bits and more) and
+  `services.verify` (against the platform's public key or certificate, stored as given since it is public) take
+  text and give a signature or `true`/`false`; no key comes out.
+
 ## Files on disk
 
 On Unix, what holds the site's data is the owner's alone: the data directory is created `0700`; the database, its
 WAL files and every backup archive `0600`; the uploads, thumbnails and backups folders `0700`. A database made by
-an older version is tightened to `0600` whenever the server or a command opens it. A data directory or uploads
+an older version is tightened to `0600` whenever the server or a command opens it. `secret.key`, the key outside
+services' keys are encrypted with, is `0600`. A data directory or uploads
 folder that already exists keeps the mode it has: run `chmod 700` on the data directory if other people have
 accounts on the machine. Other systems are left to their defaults.
 

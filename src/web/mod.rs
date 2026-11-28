@@ -96,6 +96,8 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/settings/hooks", post(settings::add_hook))
         .route("/admin/settings/hooks/{id}/test", post(settings::test_hook))
         .route("/admin/settings/hooks/{id}/delete", post(settings::remove_hook))
+        .route("/admin/settings/services", post(settings::save_service))
+        .route("/admin/settings/services/{name}/delete", post(settings::remove_service))
         .route("/admin/login", get(login_page).post(login))
         .route("/admin/logout", post(logout))
         .route("/admin/static/admin.css", get(css))

@@ -33,7 +33,9 @@ use rquickjs::{Context, Ctx, Function, Module, Promise, Runtime};
 use crate::db::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const SCHEMA: &str = "
@@ -53,6 +55,8 @@ const MAX_CALLS: u32 = 200;
 const MAX_MANY: usize = 500;
 /// How many messages one run may send to the builder's 通知 destinations.
 const MAX_NOTIFY: u32 = 5;
+/// How many requests one run may send to the services a builder registered (外部服务).
+const MAX_SERVICE_CALLS: u32 = 5;
 /// The request body a function takes, and the answer it may give.
 pub const MAX_BODY: usize = 64 * 1024;
 const MAX_REPLY: usize = 1024 * 1024;
@@ -358,6 +362,7 @@ pub fn hidden_header(name: &str) -> bool {
 }
 
 /// How one run ended.
+#[derive(Default)]
 pub struct Outcome {
     pub status: u16,
     pub body: Value,
@@ -368,6 +373,49 @@ pub struct Outcome {
     pub ms: u64,
     /// It asked to write (or to tell someone): on a reader, where it was stopped there and then.
     pub wrote: bool,
+    /// It is to be run again on the other connection, having done nothing yet.
+    pub again: Again,
+}
+
+/// Why a run stopped at once, to be run again elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Again {
+    #[default]
+    No,
+    /// On a reader it asked to write before it called any service: run it again at the writer.
+    AtWriter,
+    /// At the writer it asked to call a service before it wrote anything: run it again on a reader (`run_reading`
+    /// with `at_once`), so that no one's writes wait while it waits for the service.
+    OnReader,
+}
+
+/// Where a run on a reader gets the writer when it goes on to write after calling a service: the writer, or
+/// `None` when the connection it is on is the writer already.
+pub type Upgrade<'a> = dyn Fn() -> Option<crate::Writer<'a>> + 'a;
+
+/// A run's clock: the time it has, which waiting for another service pushes on, since waiting is not running.
+#[derive(Clone)]
+struct Clock {
+    started: Instant,
+    limit: Arc<AtomicU64>,
+}
+
+impl Clock {
+    fn new(limit: Duration) -> Clock {
+        Clock { started: Instant::now(), limit: Arc::new(AtomicU64::new(limit.as_millis() as u64)) }
+    }
+
+    fn deadline(&self) -> Instant {
+        self.started + Duration::from_millis(self.limit.load(Ordering::Relaxed))
+    }
+
+    fn over(&self) -> bool {
+        Instant::now() > self.deadline()
+    }
+
+    fn wait(&self, waited: Duration) {
+        self.limit.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
+    }
 }
 
 /// What a script asks that changes something: what a run on a reader may not do.
@@ -403,6 +451,12 @@ globalThis.crypto = Object.freeze({
   sha256: (text) => __call('crypto', ['sha256', text]),
   hmac: (key, text) => __call('crypto', ['hmac', key, text]),
   equal: (a, b) => __call('crypto', ['equal', a, b]),
+});
+globalThis.services = Object.freeze({
+  call: (name, path, options) => __call('service', [name, path, options ?? {}]),
+  hmac: (name, text, options) => __call('service_crypto', ['hmac', name, text, options ?? {}]),
+  sign: (name, text, options) => __call('service_crypto', ['sign', name, text, options ?? {}]),
+  verify: (name, text, signature, options) => __call('service_crypto', ['verify', name, text, signature, options ?? {}]),
 });
 globalThis.reply = (status, body) => ({ __reply: true, status, body });
 globalThis.notify = (text) => __call('notify', [String(text)]);
@@ -441,12 +495,12 @@ fn explain(ctx: &Ctx<'_>, e: rquickjs::Error) -> String {
 }
 
 /// The script's thread: build the box, run the function, report.
-fn engine(name: String, source: String, modules: Vec<(String, String)>, req: String, deadline: Instant, to_host: Sender<ToHost>, answers: Receiver<String>) {
+fn engine(name: String, source: String, modules: Vec<(String, String)>, req: String, clock: Clock, to_host: Sender<ToHost>, answers: Receiver<String>) {
     let run = || -> Result<String, String> {
         let rt = Runtime::new().map_err(|e| e.to_string())?;
         rt.set_memory_limit(MEMORY);
         rt.set_max_stack_size(STACK);
-        rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
+        rt.set_interrupt_handler(Some(Box::new(move || clock.over())));
         let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
         ctx.with(|ctx| {
             let (data, log) = (to_host.clone(), to_host.clone());
@@ -696,27 +750,31 @@ fn crypto(args: &Value) -> Result<Value, String> {
 
 /// Runs the function in `source` (the site file `name`) for one request. `dry`: a trial run against the drafts'
 /// definitions that keeps nothing it writes. `uploads`: where uploaded files are, for the media fields it writes.
+/// A live run that asks to call a service before it has written anything stops there (`Again::OnReader`): the
+/// writer is not held while a service is waited for. A trial run (`dry`) calls it where it is.
 pub fn run(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, dry: bool) -> Outcome {
-    run_as(conn, uploads, name, source, call, dry, false)
+    run_as(conn, uploads, name, source, call, dry, None)
 }
 
 /// `run` on a reader, beside other runs: a run that only reads needs no turn at the writer. One that asks to write
-/// is stopped there, having written nothing (`Outcome::wrote`): it is to be run again at the writer.
-pub fn run_reading(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call) -> Outcome {
-    run_as(conn, uploads, name, source, call, false, true)
+/// is stopped there, having written nothing (`Again::AtWriter`): it is to be run again at the writer. Unless it has
+/// called a service by then (it is not run again: the service would be asked twice), or `at_once`: then it moves
+/// to the writer `upgrade` gives, takes its turn there, and goes on, reading and writing there from then on.
+pub fn run_reading(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, upgrade: &Upgrade<'_>, at_once: bool) -> Outcome {
+    run_as(conn, uploads, name, source, call, false, Some((upgrade, at_once)))
 }
 
-fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, dry: bool, reading: bool) -> Outcome {
+fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, dry: bool, reading: Option<(&Upgrade<'_>, bool)>) -> Outcome {
     // What the run writes is kept or undone as one; a write that fails undoes only itself, so the script can carry on.
     // With no transaction around it the run is one of its own, and on SQLite that takes the write lock before the
     // script starts, while waiting for another process that is writing is still possible: SQLite refuses at once
     // a run that has read and then wants to write while one is (`Connection::wait_for_writers`). On Postgres it
     // waits for another server's run (`Connection::take_turn`). The clock starts after: waiting is not running.
     // A reader takes no turn: nothing it does waits for, or holds up, another run.
-    let whole = conn.savepoint("hc_fn").and_then(|s| if reading { Ok(s) } else { conn.take_turn().map(|()| s) });
-    let started = Instant::now();
-    let deadline = started + TIME;
-    let failed = |error: String, logs: Vec<String>| Outcome { status: 500, body: Value::Null, logs, error: Some(error), ms: started.elapsed().as_millis() as u64, wrote: false };
+    let whole = conn.savepoint("hc_fn").and_then(|s| if reading.is_some() { Ok(s) } else { conn.take_turn().map(|()| s) });
+    let clock = Clock::new(TIME);
+    let started = clock.started;
+    let failed = |error: String, logs: Vec<String>| Outcome { status: 500, logs, error: Some(error), ms: started.elapsed().as_millis() as u64, ..Default::default() };
     let whole = match whole {
         Ok(s) => s,
         Err(e) => return failed(db(e), vec![]),
@@ -735,8 +793,14 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
     let (to_host, from_script) = channel();
     let (answer, answers) = channel();
     let script = name.to_string();
-    let spawned = std::thread::Builder::new().name("hc-fn".into()).stack_size(4 * STACK).spawn(move || engine(script, source, modules, req, deadline, to_host, answers));
-    let (mut logs, mut calls, mut told, mut wrote) = (vec![], 0, 0, false);
+    let ticking = clock.clone();
+    let spawned = std::thread::Builder::new().name("hc-fn".into()).stack_size(4 * STACK).spawn(move || engine(script, source, modules, req, ticking, to_host, answers));
+    // The writer a run on a reader moves to, and its part of the run there: declared first, dropped last.
+    let writer: std::cell::OnceCell<Option<crate::Writer<'_>>> = std::cell::OnceCell::new();
+    let mut moved: Option<crate::db::Savepoint<'_>> = None;
+    // Where its keys open, beside the uploads.
+    let data_dir = uploads.parent().unwrap_or(uploads);
+    let (mut logs, mut calls, mut told, mut wrote, mut asked, mut again) = (vec![], 0, 0, false, 0, Again::No);
     let result = match spawned {
         Err(e) => Err(format!("启动运行环境失败：{e}")),
         Ok(_) => loop {
@@ -749,13 +813,27 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                 }
                 Ok(ToHost::Data(op, args)) => {
                     if WRITES.contains(&op.as_str()) {
-                        wrote = true;
-                        if reading {
-                            break Err("这次运行要写数据，换到写入的连接上重新运行。".to_string());
+                        if let (Some((upgrade, at_once)), None) = (reading, writer.get()) {
+                            if asked == 0 && !at_once {
+                                wrote = true;
+                                again = Again::AtWriter;
+                                break Err("这次运行要写数据，换到写入的连接上重新运行。".to_string());
+                            }
+                            let taken = match writer.get_or_init(upgrade) {
+                                Some(w) => w.savepoint("hc_fn").and_then(|s| w.take_turn().map(|()| Some(s))),
+                                None => conn.take_turn().map(|()| None),
+                            };
+                            match taken {
+                                Ok(s) => moved = s,
+                                Err(e) => break Err(db(e)),
+                            }
                         }
+                        wrote = true;
                     }
-                    // `crypto` reads and writes nothing: the clock alone bounds it.
-                    calls += u32::from(op != "crypto");
+                    // Where it reads and writes: the writer, once it has moved there.
+                    let at: &Connection = writer.get().and_then(Option::as_deref).unwrap_or(conn);
+                    // `crypto` reads and writes nothing, and a service's requests have a limit of their own.
+                    calls += u32::from(op != "crypto" && op != "service");
                     let out = if calls > MAX_CALLS {
                         Err(format!("这次运行读写数据超过了 {MAX_CALLS} 次：把查询合并，或者分几次请求来做。"))
                     } else if op == "notify" {
@@ -765,22 +843,57 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                         if told > MAX_NOTIFY {
                             Err(format!("一次运行最多发 {MAX_NOTIFY} 条通知。"))
                         } else {
-                            crate::hooks::fire(conn, "notify", &text, json!({ "function": call.path }));
+                            crate::hooks::fire(at, "notify", &text, json!({ "function": call.path }));
                             if dry && logs.len() < MAX_LOG_LINES {
                                 logs.push(format!("notify（试运行，不会真的发）：{}", text.chars().take(400).collect::<String>()));
                             }
                             Ok(Value::Null)
+                        }
+                    } else if op == "service" {
+                        if wrote {
+                            Err("这次运行已经写过数据，写过以后不能再调外部服务：先调外部服务，再写数据。".to_string())
+                        } else if reading.is_none() && !dry {
+                            again = Again::OnReader;
+                            break Err("这次运行要调外部服务，换到只读的连接上重新运行。".to_string());
+                        } else if asked >= MAX_SERVICE_CALLS {
+                            Err(format!("一次运行最多调 {MAX_SERVICE_CALLS} 次外部服务。"))
+                        } else {
+                            // ponytail: a trial run (`run_function`, the preview) holds the writer while it waits; it is
+                            // the builder's own, and seldom. Run trials on a reader too if that ever holds the site up.
+                            asked += 1;
+                            let waited = Instant::now();
+                            let a: Value = serde_json::from_str(&args).unwrap_or_default();
+                            let out = crate::services::call(at, data_dir, &a);
+                            clock.wait(waited.elapsed());
+                            if logs.len() < MAX_LOG_LINES {
+                                let said = match &out {
+                                    Ok(v) => v["status"].to_string(),
+                                    Err(e) => e.chars().take(200).collect(),
+                                };
+                                let method = a[2]["method"].as_str().map_or_else(|| if a[2]["json"].is_null() && a[2]["form"].is_null() && a[2]["body"].is_null() { "GET".into() } else { "POST".into() }, str::to_ascii_uppercase);
+                                let path: String = a[1].as_str().unwrap_or_default().chars().take(200).collect();
+                                logs.push(format!("services.call {} {method} {path} → {said}（{} 毫秒）", a[0].as_str().unwrap_or_default(), waited.elapsed().as_millis()));
+                            }
+                            out
                         }
                     } else {
                         serde_json::from_str::<Value>(&args).map_err(|e| e.to_string()).and_then(|a| {
                             if op == "crypto" {
                                 return crypto(&a);
                             }
+                            if op == "service_crypto" {
+                                return match a[0].as_str() {
+                                    Some("hmac") => crate::services::hmac(at, data_dir, &a),
+                                    Some("sign") => crate::services::sign(at, data_dir, &a),
+                                    Some("verify") => crate::services::verify(at, &a),
+                                    _ => Err("services 只有 call、hmac、sign、verify。".into()),
+                                };
+                            }
                             // The SQL it runs is on the run's clock too: a statement still going then is stopped.
-                            conn.stop_at(Some(deadline)).map_err(db)?;
+                            at.stop_at(Some(clock.deadline())).map_err(db)?;
                             // On Postgres a statement that fails spoils everything up to the nearest savepoint.
-                            let one = conn.savepoint("hc_fn_call").map_err(db)?;
-                            let out = data_call(conn, uploads, &op, &a, dry, &actor, owner, call.timer.is_some());
+                            let one = at.savepoint("hc_fn_call").map_err(db)?;
+                            let out = data_call(at, uploads, &op, &a, dry, &actor, owner, call.timer.is_some());
                             match one.release() {
                                 Ok(()) => out,
                                 Err(e) => out.and(Err(db(e))),
@@ -789,7 +902,7 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                     };
                     // A call made past the limit, or stopped at it: the run is over, as when the script's own clock
                     // stops it. The script is not told, so it cannot carry on as if all were well.
-                    if Instant::now() > deadline {
+                    if clock.over() {
                         break Err(too_long());
                     }
                     let reply = match out {
@@ -808,6 +921,9 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
     };
     // What comes after (the commit, the log) is not on the clock.
     let _ = conn.stop_at(None);
+    if let Some(w) = writer.get().and_then(Option::as_deref) {
+        let _ = w.stop_at(None);
+    }
     let mut out = match result {
         Err(e) => failed(e, logs),
         Ok(text) if text.len() > MAX_REPLY => failed(format!("返回的内容太大：最多 {} KB。", MAX_REPLY / 1024), logs),
@@ -817,16 +933,27 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                 Some(true) => (v["status"].as_u64().filter(|s| (200..600).contains(s)).unwrap_or(200) as u16, v["body"].clone()),
                 _ => (200, v),
             };
-            Outcome { status, body, logs, error: None, ms: 0, wrote: false }
+            Outcome { status, body, logs, ..Default::default() }
         }
     };
-    out.wrote = wrote;
+    (out.wrote, out.again) = (wrote, again);
     // Kept only when the run ended well and is not a trial.
     let keep = !dry && out.error.is_none() && out.status < 400;
     if !keep {
+        drop(moved.take());
         whole.rollback();
-    } else if let Err(e) = whole.release() {
-        out = failed(db(e), std::mem::take(&mut out.logs));
+    } else {
+        let done = match moved.take() {
+            // The reader wrote nothing: ending its view is all there is to do there.
+            Some(there) => {
+                whole.rollback();
+                there.release()
+            }
+            None => whole.release(),
+        };
+        if let Err(e) = done {
+            out = failed(db(e), std::mem::take(&mut out.logs));
+        }
     }
     out.ms = started.elapsed().as_millis() as u64;
     out
@@ -841,14 +968,14 @@ pub fn compute(script: &str, records: &[Value]) -> Result<Vec<Value>, String> {
     let source = format!(
         "const __f = (\n{script}\n);\nexport default function (records) {{\n  if (typeof __f !== 'function') throw new TypeError('script 要写成一个函数：r => ({{ 字段: 新值 }})');\n  return records.map(r => __f(r) ?? null);\n}}"
     );
-    let deadline = Instant::now() + COMPUTE_TIME;
+    let clock = Clock::new(COMPUTE_TIME);
     let (to_host, from_script) = channel();
     let (answer, answers) = channel();
     let req = Value::Array(records.to_vec()).to_string();
     std::thread::Builder::new()
         .name("hc-compute".into())
         .stack_size(4 * STACK)
-        .spawn(move || engine("script.js".into(), source, vec![], req, deadline, to_host, answers))
+        .spawn(move || engine("script.js".into(), source, vec![], req, clock, to_host, answers))
         .map_err(|e| format!("启动运行环境失败：{e}"))?;
     let slow = || format!("script 算完这些记录超过了 {} 秒：缩小范围分几次做，或者把它写得简单些。", COMPUTE_TIME.as_secs());
     let text = loop {

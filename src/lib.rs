@@ -34,6 +34,7 @@ pub mod routes;
 pub mod schedule;
 pub mod search;
 pub mod serve;
+pub mod services;
 pub mod shield;
 pub mod timers;
 pub mod tls;
@@ -285,6 +286,13 @@ impl Readers {
 
 /// A connection held for one request that only reads (`App::read`).
 pub struct Read<'a>(Held<'a>);
+
+impl Read<'_> {
+    /// It is the writer itself (there are no readers): taking the writer again would wait for ever.
+    pub fn is_writer(&self) -> bool {
+        matches!(self.0, Held::Writer(_))
+    }
+}
 
 // A few are alive at a time, one for each request that reads: their size does not matter.
 #[allow(clippy::large_enum_variant)]

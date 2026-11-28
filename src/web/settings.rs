@@ -128,6 +128,7 @@ fn row_of(path: &str) -> Option<&'static str> {
         "skills" => "s-skills",
         "address" => "s-address",
         "hooks" => "s-hooks",
+        "services" => "s-services",
         _ => return None,
     })
 }
@@ -210,6 +211,8 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
         "open": extra.open,
         // Where messages go is the builder's to see: an address is a way into someone's group.
         "hooks": if builder { crate::hooks::section(app) } else { Value::Null },
+        // As are the services functions may call: what they are and where, never their keys.
+        "services": if builder { crate::services::section(app) } else { Value::Null },
         "database": if builder { database_section(app) } else { Value::Null },
     });
     Ok(Out::Page(status, "settings.html", content::shell(app, user, "settings", ctx)))
@@ -720,6 +723,43 @@ pub async fn test_hook(State(app): State<Shared>, Extension(user): Extension<Adm
         Ok(()) => Out::Go("/admin/settings?saved=hooksent#s-hooks".into()).into_response(),
         Err(e) => content::blocking(move || settings_page(&app, &user, Extra { error: Some(format!("测试消息没发出去：{e}")), open: Some("s-hooks"), ..Default::default() })).await,
     }
+}
+
+// ---- 外部服务 ----
+
+/// `POST /admin/settings/services`: registers a service functions may call, or changes one; a key left empty
+/// stays as it was (builders only).
+pub async fn save_service(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+    handle(app, user, req, true, |app, user, posted| {
+        let form = crate::services::Form {
+            name: posted.one("name").into(),
+            base: posted.one("base").into(),
+            auth: posted.one("auth").into(),
+            param: posted.one("param").into(),
+            secret: posted.one("secret").into(),
+            sign_key: posted.one("sign_key").into(),
+            verify_key: posted.one("verify_key").into(),
+            note: posted.one("note").into(),
+        };
+        let saved = crate::services::save(&app.conn(), &app.data_dir, &form);
+        match saved {
+            Ok(()) => Ok(Out::Go("/admin/settings?saved=service#s-services".into())),
+            Err(e) => refused(app, user, e),
+        }
+    })
+    .await
+}
+
+/// `POST /admin/settings/services/<name>/delete` (builders only).
+pub async fn remove_service(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(name): Path<String>, req: Request) -> Response {
+    handle(app, user, req, true, move |app, user, _| {
+        let removed = crate::services::remove(&app.conn(), &name);
+        match removed {
+            Ok(()) => Ok(Out::Go("/admin/settings#s-services".into())),
+            Err(e) => refused(app, user, e),
+        }
+    })
+    .await
 }
 
 pub async fn install_skill(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {

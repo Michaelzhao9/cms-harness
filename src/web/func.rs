@@ -1,6 +1,6 @@
 //! Server functions over HTTP: `/…/_fn/<name>` runs the published script `…/_fn/<name>.js`.
 
-use crate::func::{self, Call};
+use crate::func::{self, Again, Call, Upgrade};
 use crate::site::Mode;
 use crate::{App, Shared};
 use axum::extract::Request;
@@ -49,20 +49,21 @@ fn body_of(headers: &HeaderMap, bytes: &[u8]) -> Result<Value, &'static str> {
 /// Runs the function a request names and answers for it. `mode`: the live site runs published scripts and keeps
 /// what they write; the admin's preview runs the drafts as trials.
 pub fn respond(app: &App, conn: &Connection, mode: Mode, call: Call) -> Response {
-    match respond_as(app, conn, mode, call, false) {
+    match respond_as(app, conn, mode, call, None) {
         Ran::Answered(resp, _) => resp,
-        Ran::Writes => refuse(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED),
+        Ran::Writes | Ran::Fetches => refuse(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED),
     }
 }
 
-/// How a run went: answered (and, on a reader, what is left to write down in the log), or it asked to write on a
-/// reader and is to run again at the writer.
+/// How a run went: answered (and, on a reader, what is left to write down in the log); or it asked to write on a
+/// reader and is to run again at the writer; or it asked for a service at the writer and is to run again on a reader.
 enum Ran {
     Answered(Response, Option<Box<(Call, func::Outcome)>>),
     Writes,
+    Fetches,
 }
 
-fn respond_as(app: &App, conn: &Connection, mode: Mode, call: Call, reading: bool) -> Ran {
+fn respond_as(app: &App, conn: &Connection, mode: Mode, call: Call, reading: Option<(&Upgrade<'_>, bool)>) -> Ran {
     let rel = call.path.trim_start_matches('/');
     // An 端 only members may enter: its functions are behind the same door as its pages.
     if mode == Mode::Live {
@@ -75,11 +76,13 @@ fn respond_as(app: &App, conn: &Connection, mode: Mode, call: Call, reading: boo
     let Some((name, source)) = func::file_of(conn, mode, &call.path) else { return Ran::Answered(refuse(StatusCode::NOT_FOUND, "没有这个功能。"), None) };
     let uploads = app.data_dir.join("uploads");
     let out = match reading {
-        true => func::run_reading(conn, &uploads, &name, &source, &call),
-        false => func::run(conn, &uploads, &name, &source, &call, mode == Mode::Preview),
+        Some((upgrade, at_once)) => func::run_reading(conn, &uploads, &name, &source, &call, upgrade, at_once),
+        None => func::run(conn, &uploads, &name, &source, &call, mode == Mode::Preview),
     };
-    if reading && out.wrote {
-        return Ran::Writes;
+    match out.again {
+        Again::AtWriter => return Ran::Writes,
+        Again::OnReader => return Ran::Fetches,
+        Again::No => {}
     }
     let resp = match (&out.error, mode) {
         // The script's own words go to the log (and to the builder in preview), never to a visitor.
@@ -87,7 +90,7 @@ fn respond_as(app: &App, conn: &Connection, mode: Mode, call: Call, reading: boo
         (Some(e), Mode::Preview) => answer(500, &json!({ "error": e, "logs": out.logs })),
         (None, _) => answer(out.status, &out.body),
     };
-    match (mode, reading) {
+    match (mode, reading.is_some()) {
         (Mode::Live, false) => {
             func::record(conn, &call, &out);
             let mut writes = app.fn_writes.lock().unwrap_or_else(|e| e.into_inner());
@@ -139,26 +142,42 @@ pub async fn live(app: Shared, req: Request) -> Response {
         // A function that only reads runs on a reader, beside the others; one that writes waits its turn at the
         // writer. Which is which is learnt from its runs (`App::fn_writes`): one that asks to write on a reader is
         // stopped there, having written nothing, and run again at the writer.
+        // A run that calls a service (外部服务) stays on its reader while it waits, and moves to the writer only
+        // when it starts to write; `at_once` for one known to call a service first and write after.
+        let on_reader = |at_once: bool| -> Ran {
+            let reader = app.read();
+            let upgrade = || (!reader.is_writer()).then(|| app.conn());
+            respond_as(&app, &reader, Mode::Live, ready(&app, &reader, call.clone(), token.as_deref(), site_path.as_deref()), Some((&upgrade, at_once)))
+        };
+        // The log is written at the writer, once the reader is given back.
+        let answered = |resp: Response, logged: Option<Box<(Call, func::Outcome)>>| {
+            if let Some((call, out)) = logged.map(|b| *b).filter(|(_, out)| out.error.is_some() || !out.logs.is_empty()) {
+                func::record(&app.conn(), &call, &out);
+            }
+            resp
+        };
         let known = app.fn_writes.lock().unwrap_or_else(|e| e.into_inner()).contains(&call.path);
         if !known {
-            let ran = {
-                let reader = app.read();
-                respond_as(&app, &reader, Mode::Live, ready(&app, &reader, call.clone(), token.as_deref(), site_path.as_deref()), true)
-            };
-            match ran {
-                Ran::Answered(resp, logged) => {
-                    if let Some((call, out)) = logged.map(|b| *b).filter(|(_, out)| out.error.is_some() || !out.logs.is_empty()) {
-                        func::record(&app.conn(), &call, &out);
-                    }
-                    return resp;
-                }
+            match on_reader(false) {
+                Ran::Answered(resp, logged) => return answered(resp, logged),
                 Ran::Writes => drop(app.fn_writes.lock().unwrap_or_else(|e| e.into_inner()).insert(call.path.clone())),
+                Ran::Fetches => return refuse(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED),
             }
         }
-        let conn = app.conn();
-        let call = ready(&app, &conn, call, token.as_deref(), site_path.as_deref());
-        match respond_as(&app, &conn, Mode::Live, call, false) {
+        let ran = {
+            let conn = app.conn();
+            let call = ready(&app, &conn, call.clone(), token.as_deref(), site_path.as_deref());
+            respond_as(&app, &conn, Mode::Live, call, None)
+        };
+        match ran {
             Ran::Answered(resp, _) => resp,
+            Ran::Fetches => {
+                let _ = app.fn_writes.lock().unwrap_or_else(|e| e.into_inner()).remove(&call.path);
+                match on_reader(true) {
+                    Ran::Answered(resp, logged) => answered(resp, logged),
+                    _ => refuse(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED),
+                }
+            }
             Ran::Writes => refuse(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED),
         }
     })

@@ -1291,3 +1291,28 @@ Bark、ntfy（ntfy.sh）、Server酱、PushPlus：填它们给你的推送地址
 端的网址由服务器的环境变量 HC_END_SUBDOMAINS 设置，这里不能改：请改环境变量后重启。	Surface addresses come from the server's HC_END_SUBDOMAINS variable and cannot be changed here: change it and restart.
 网站的网址 {} 是一个 IP 地址：端要用子域名，网站得先用一个域名（设好 HC_ORIGIN）。	The site's address {} is an IP address: for surfaces on subdomains the site needs a domain first (set HC_ORIGIN).
 还没有通配解析：先在域名解析里加一条 *.{}，指向这台服务器（和 {} 一样）。解析生效（一般几分钟）以后再点一次。	There is no wildcard record yet: add *.{} to the DNS, pointing at this server (like {}). Try again once it takes effect (usually a few minutes).
+外部服务	Outside services
+没有登记	None registered
+存好了。密钥已经加密保存，之后谁也看不到它，只能换掉或删掉。	Saved. The key is stored encrypted: from now on no one can see it, only replace or delete it.
+网站的函数要用别家的服务（支付、短信、地图、AI）时，在这里登记它的地址和密钥。密钥只在这里填一次，之后不显示给任何人，助手和函数也拿不到：服务器发请求时自己加上。	When the site's functions need another company's service (payments, text messages, maps, AI), register its address and key here. The key is entered here once and never shown to anyone again; the assistant and the functions cannot get it either: the server puts it on each request itself.
+有密钥	has a key
+能签名	can sign
+能验签	can verify
+函数里用它：services.call('sms', …)；同名再存一次就是修改	Functions use it: services.call('sms', …). Saving the same name again changes it
+请求只会发到这下面	Requests only ever go under this address
+密钥怎么加	How the key goes on a request
+请求头或参数的名字	Header or parameter name
+放在请求头里或网址参数里时才填	Only when the key goes in a header or an address parameter
+修改时留空就不变	Leave empty to keep it when changing
+要签名的服务（支付宝、微信支付这类）	Services that need signatures (Alipay, WeChat Pay and the like)
+签名用的私钥	Private key for signing
+你的应用私钥，RSA；修改时留空就不变	Your app's RSA private key; leave empty to keep it when changing
+验签用的公钥	Public key for verifying
+平台给的公钥或证书，用来验它发来的通知	The platform's public key or certificate, to check the notifications it sends
+阿里云短信，验证码用	Text messages, for sign-in codes
+密钥用这台服务器自己的钥匙加密保存（环境变量 HC_SECRET_KEY，没设就是数据目录里的 secret.key）。搬到新服务器或几台服务器共用一个数据库时，把它一起带上，不然这里的密钥要重新填。	Keys are encrypted with this server's own key (the HC_SECRET_KEY variable, or secret.key in the data folder when it is not set). When moving to a new server, or when several servers share one database, take it along, or the keys here must be entered again.
+请求头 Authorization: Bearer 密钥	Header Authorization: Bearer key
+放在一个请求头里（填请求头的名字）	In a header (give the header's name)
+放在网址参数里（填参数名）	In an address parameter (give its name)
+Basic 认证（密钥填 用户名:密码）	Basic authentication (key is user:password)
+不自动加，函数用 services.hmac / services.sign 自己签	Not added: the function signs with services.hmac / services.sign
