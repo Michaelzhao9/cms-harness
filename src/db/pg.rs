@@ -8,9 +8,9 @@
 //! - Statements go by the simple query protocol, so every result value comes back as text; `db::Row` converts.
 //! - A reader (`again`) is one more connection to the same database on which a transaction is read-only, and its
 //!   view (`view`) is one such transaction held open: REPEATABLE READ, so all of it sees one state of the database.
-//! - No TLS yet.
+//! - TLS as the address's `sslmode` says, the way libpq reads it (`tls`); every connection is opened by `connect`.
 
-use super::{Error, Result, Value};
+use super::{tls, Error, Result, Value};
 use postgres::SimpleQueryMessage;
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -106,11 +106,16 @@ impl Client {
     fn connect(url: &str, first: String, last: Option<String>) -> Result<Client> {
         let (jobs, inbox) = mpsc::channel::<String>();
         let (outbox, replies) = mpsc::channel();
-        let (place, kept, url) = (place(url), url.to_string(), url.to_string());
+        let (config, tls) = tls::read(url)?;
+        let (place, kept) = (place(&config), url.to_string());
         let work = move || {
-            let mut pg = match postgres::Client::connect(&url, postgres::NoTls) {
+            let opened = match tls {
+                Some(tls) => config.connect(tls),
+                None => config.connect(postgres::NoTls),
+            };
+            let mut pg = match opened {
                 Ok(pg) => pg,
-                Err(e) => return drop(outbox.send(Err(wrap(e)))),
+                Err(e) => return drop(outbox.send(Err(tls::said(&e).unwrap_or_else(|| wrap(e))))),
             };
             let _ = outbox.send(run(&mut pg, &first));
             for sql in inbox {
@@ -197,8 +202,7 @@ impl Client {
     }
 }
 
-fn place(url: &str) -> String {
-    let Ok(config) = url.parse::<postgres::Config>() else { return String::new() };
+fn place(config: &postgres::Config) -> String {
     let host = match config.get_hosts().first() {
         Some(postgres::config::Host::Tcp(name)) => name.clone(),
         // A socket on this machine.

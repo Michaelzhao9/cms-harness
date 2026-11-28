@@ -12,6 +12,7 @@
 //! sees the publish's counters, finds they differ, and renders again.
 
 use crate::db::{params_from_iter, Connection};
+use axum::body::Bytes;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Mutex;
 
@@ -112,13 +113,15 @@ CREATE OR REPLACE TRIGGER epochs_options AFTER INSERT OR UPDATE OF published ON 
 /// What every page depends on, besides what it read: the site's settings and its address rules.
 pub const ALWAYS: [&str; 2] = ["settings", "routes"];
 
-/// One cached response.
+/// One cached response. The bodies are shared, not copied, by every hit.
 #[derive(Clone)]
 pub struct Entry {
     deps: Vec<(String, i64)>,
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub body: Bytes,
+    /// The body gzipped once, for the clients that take it; none for a body too small to be worth it.
+    pub gz: Option<Bytes>,
 }
 
 impl Entry {
@@ -127,7 +130,7 @@ impl Entry {
         let headers: usize = self.headers.iter().map(|(k, v)| k.len() + v.len()).sum();
         let deps: usize = self.deps.iter().map(|(k, _)| k.len() + 8).sum();
         // The key is held twice: in the map and in the order.
-        2 * key.len() + self.body.len() + headers + deps
+        2 * key.len() + self.body.len() + self.gz.as_ref().map_or(0, Bytes::len) + headers + deps
     }
 }
 
@@ -173,12 +176,13 @@ impl Cache {
     }
 
     /// Keeps a response with the counters of what it read, as `conn` sees them: the connection it was rendered
-    /// on, still in the view it was rendered in.
-    pub fn put(&self, conn: &Connection, key: String, deps: BTreeSet<String>, status: u16, headers: Vec<(String, String)>, body: Vec<u8>) {
+    /// on, still in the view it was rendered in. Gives back the gzip copy it made, for the answer being sent.
+    pub fn put(&self, conn: &Connection, key: String, deps: BTreeSet<String>, status: u16, headers: Vec<(String, String)>, body: Vec<u8>) -> Option<Bytes> {
         let keys: Vec<String> = deps.into_iter().chain(ALWAYS.iter().map(|s| s.to_string())).collect::<BTreeSet<_>>().into_iter().collect();
         let now = counters(conn, &keys);
         let deps = keys.into_iter().map(|k| { let n = now.get(&k).copied().unwrap_or(0); (k, n) }).collect();
-        let entry = Entry { deps, status, headers, body };
+        let gz = (body.len() >= crate::web::gzip::MIN).then(|| crate::web::gzip::gzip(&body));
+        let entry = Entry { deps, status, headers, body: body.into(), gz: gz.clone() };
         let size = entry.size(&key);
         let mut pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
         let pages = &mut *pages;
@@ -188,7 +192,7 @@ impl Cache {
             pages.order.retain(|k| *k != key);
         }
         if size > MAX_ENTRY {
-            return;
+            return gz;
         }
         pages.bytes += size;
         pages.order.push_back(key.clone());
@@ -199,6 +203,7 @@ impl Cache {
                 pages.bytes -= gone.size(&oldest);
             }
         }
+        gz
     }
 
     /// The bytes held: every page's key, headers and body.

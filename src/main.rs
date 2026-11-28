@@ -11,7 +11,7 @@
 //!
 //! Settings come from the environment: HC_PORT (4200), HC_DATA (data), HC_DB (<HC_DATA>/harness.db),
 //! HC_DATABASE_URL (postgres://user:password@host:port/database, instead of the SQLite file; an empty one takes
-//! over what the SQLite file holds when it is first opened),
+//! over what the SQLite file holds when it is first opened; `?sslmode=verify-full` and the like for TLS),
 //! HC_HOST (127.0.0.1; 0.0.0.0 in a container), HC_ORIGIN (http://127.0.0.1:<port>), HC_SITE_NAME (CMS Harness),
 //! HC_ADMIN_PASSWORD (for `admin`),
 //! HC_TRUST_PROXY (set to 1 behind a reverse proxy so login rate limits use X-Forwarded-For),

@@ -207,7 +207,8 @@ cargo build --release
 用哪种数据库是整个环境的选择，在服务器启动时定。环境里的一切（每个端、后台、接口、备份）都在选定的那一种上。
 
 - **SQLite**（默认）：什么都不用设。数据库是一个文件 `<HC_DATA>/harness.db`。一个数据目录只开一个服务：在同一个目录上再启动一个，它会说已经有服务在用这个目录，然后停下。命令（`backup`、`admin`、`key` 等）在服务运行时照样能用。
-- **Postgres**：设 `HC_DATABASE_URL=postgres://用户:密码@主机:5432/库名`。要 Postgres 14 或更新。库要先建好，表在第一次启动时自己建。这条连接目前没有 TLS，所以服务器和 Postgres 要在同一台机器或同一个内网里。
+- **Postgres**：设 `HC_DATABASE_URL=postgres://用户:密码@主机:5432/库名`。要 Postgres 14 或更新。库要先建好，表在第一次启动时自己建。
+- **连 Postgres 用 TLS**：在地址里加 `sslmode`，读法和 libpq 一样。`?sslmode=verify-full` 加密，并检查服务器的证书由信任的机构签发、证书上有地址里的主机名；`verify-ca` 只查签发、不查名字；`require` 加密但不查证书；`prefer` 服务器支持就加密，不支持就照常不加密；`disable` 不加密。不写 `sslmode` 就和以前一样不加密：这时服务器和 Postgres 要在同一台机器或同一个内网里。证书按浏览器信任的根证书检查（程序里自带），用自己的 CA 就加 `&sslrootcert=/path/ca.crt`（这时 `require` 也会检查签发，和 libpq 一样）；自己签发自己的证书也可以直接写在这里。主机名要写在证书的 subjectAltName 里，和浏览器的要求一样，只写在 CN 里的不算。所有连接（写连接、读连接、转换、备份）都这样打开。
 
 **转换由环境自己完成。** 数据目录里还放着 SQLite 文件时，带着指向一个空 Postgres 库的 `HC_DATABASE_URL` 启动，它会先把全部内容复制过去再开始服务：内容、草稿、历史、账号、登录状态、设置。它在 stderr 里说明正在做什么、复制了多少行、用了多久。搜索索引会重建，行数逐表核对，全部在一个事务里：只要有一步失败，Postgres 里什么都不留，SQLite 文件原样不动，服务器停下并说明原因。转完以后 SQLite 文件留作副本，改名为 `harness.before-postgres-<时间>.db`，不会再被打开。不只是启动服务，任何命令都会先做这件事，所以在新的 Postgres 上运行 `cms-harness admin` 不会另起一个空站。上传的文件在数据目录里，不用动。搬到 Postgres 以后，忘了设 `HC_DATABASE_URL` 就启动，服务器不会开一个空站，而是停下并说明：环境已经在 Postgres 上了。
 
@@ -405,7 +406,7 @@ export default function (req) {
 | `HC_PORT` | `4200` | 端口 |
 | `HC_DATA` | `data` | 数据目录，上传的文件也在这里（Docker 镜像里是 `/data`） |
 | `HC_DB` | `<HC_DATA>/harness.db` | 数据库文件（SQLite） |
-| `HC_DATABASE_URL` | 不设 | 设成 `postgres://用户:密码@主机:端口/库名`，整个环境就用 Postgres，不用 SQLite 文件 |
+| `HC_DATABASE_URL` | 不设 | 设成 `postgres://用户:密码@主机:端口/库名`，整个环境就用 Postgres，不用 SQLite 文件；要 TLS 就加 `?sslmode=verify-full`（用自己的 CA 再加 `&sslrootcert=/path/ca.crt`） |
 | `HC_READERS` | 每个核一个，最多 8 个 | 除了负责写入的那一个连接，另开多少个只读的数据库连接来回答页面和接口的读取；`0` 是不开（所有请求共用那一个连接） |
 | `HC_ORIGIN` | `http://127.0.0.1:<端口>` | 对外网址，必须和浏览器地址栏完全一致 |
 | `HC_SITE_NAME` | `CMS Harness` | 在设置里改名之前用的站点名 |
@@ -415,7 +416,7 @@ export default function (req) {
 | `HC_FETCH_ALLOW_PRIVATE` | 不设 | 设为 `1` 时，对话读网页和通知可以连内网地址（内网部署用） |
 | `LLM_PROVIDER` `LLM_API_KEY` `LLM_MODEL` `LLM_BASE_URL` | 不设 | 对话用的模型，优先于设置 |
 
-用 nginx 时加上 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 和 `proxy_set_header Host $host;`，频率限制才能区分访客。Caddy 默认就会加。服务本身不压缩回答，压缩交给反向代理。nginx 的 `gzip on;` 默认只压缩 HTML：再加上 `gzip_types application/json text/css text/javascript image/svg+xml;`，函数、接口、样式和脚本的回答才会压缩。Caddy 的 `encode` 都会压缩（超过 512 字节的回答）。
+用 nginx 时加上 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 和 `proxy_set_header Host $host;`，频率限制才能区分访客。Caddy 默认就会加。服务自己会压缩回答：页面、样式、脚本、JSON（接口、函数）、XML 和 SVG 超过 1 KB 的，浏览器支持就用 gzip 发出去，缓存里的页面用压缩过一次的那份。图片、字体、上传的文件、备份和后台对话的事件流原样发送。前面的反向代理不用再压缩；nginx 和 Caddy 遇到已经压缩过的回答也不会再动它。
 </details>
 
 ## 🔒 安全

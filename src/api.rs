@@ -33,6 +33,7 @@ pub fn router(app: Shared) -> Router {
         .merge(crate::web::router(app.clone()))
         .layer(axum::middleware::from_fn_with_state(app.clone(), crate::web::guard))
         .layer(axum::middleware::from_fn_with_state(app, crate::web::security_headers))
+        .layer(axum::middleware::from_fn(crate::web::gzip::compress))
 }
 
 /// `{ "ok": false, "error": … }` with the given status.

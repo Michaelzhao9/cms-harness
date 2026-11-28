@@ -53,6 +53,7 @@
 //! undone alone so the view goes on as it does on SQLite.
 
 mod pg;
+mod tls;
 
 use rusqlite::types::{Value as Native, ValueRef};
 use std::path::Path;
