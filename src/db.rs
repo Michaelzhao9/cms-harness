@@ -25,6 +25,8 @@
 //! - `number_rows`: SQLite numbers the rows of every table (`rowid`); a Postgres table gets a column of that name.
 //! - `last_id`, `set_last_id`: where each keeps the number it last gave a row (`sqlite_sequence`, a sequence).
 //! - `lock`, `unlock`: an advisory lock for what two servers must not do at once; a SQLite file has one writer.
+//!   `take_turn` is one held to the end of a transaction.
+//! - `stop_at`: SQLite's progress handler, Postgres's `statement_timeout`.
 //! - `server`: where a Postgres database is; SQLite has `path`.
 //! - `savepoint`: with no transaction around it, it begins one itself: Postgres refuses a savepoint outside one.
 //! - `wait_for_writers`: a SQLite file has one writer, and the others wait their turn for a while (a busy timeout,
@@ -743,6 +745,36 @@ impl Connection {
         match self.inner {
             Inner::Sqlite(_) => Ok(()),
             Inner::Postgres(_) => self.execute_batch("SELECT pg_advisory_unlock(4200, hashtext(current_schema()))"),
+        }
+    }
+
+    /// Postgres, in a transaction: waits until no other connection's transaction has taken this database's turn,
+    /// then has it until this one ends. For what runs on a clock (a function's run), so that another server's
+    /// run is waited for before the clock starts, not on it. A SQLite transaction here has had the file's write
+    /// lock since it began (`wait_for_writers`).
+    // ponytail: only function runs take a turn, so a run still waits on its clock for rows another server's
+    // publish or submission holds. Have every transaction take it as it begins if those waits ever stop runs.
+    pub fn take_turn(&self) -> Result<()> {
+        match self.inner {
+            Inner::Sqlite(_) => Ok(()),
+            // Its own key: 4201 is the search index's (`search::refresh`), which has nothing to wait for here.
+            Inner::Postgres(_) => self.execute_batch("SELECT pg_advisory_xact_lock(4202, hashtext(current_schema()))"),
+        }
+    }
+
+    /// Stops a statement still running at `deadline`, which then fails; `None` stops none. SQLite asks a progress
+    /// handler as the statement goes; Postgres is told `statement_timeout` for what is left of the transaction,
+    /// counted from now, so it is told again before each statement that has less time left.
+    pub fn stop_at(&self, deadline: Option<std::time::Instant>) -> Result<()> {
+        match &self.inner {
+            Inner::Sqlite(c) => {
+                c.progress_handler(1000, deadline.map(|at| move || std::time::Instant::now() > at));
+                Ok(())
+            }
+            Inner::Postgres(_) => self.execute_batch(&match deadline {
+                Some(at) => format!("SET LOCAL statement_timeout = {}", at.saturating_duration_since(std::time::Instant::now()).as_millis().max(1)),
+                None => "SET LOCAL statement_timeout TO DEFAULT".into(),
+            }),
         }
     }
 

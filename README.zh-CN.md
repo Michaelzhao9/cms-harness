@@ -205,7 +205,7 @@ cargo build --release
 
 用哪种数据库是整个环境的选择，在服务器启动时定。环境里的一切（每个端、后台、接口、备份）都在选定的那一种上。
 
-- **SQLite**（默认）：什么都不用设。数据库是一个文件 `<HC_DATA>/harness.db`。
+- **SQLite**（默认）：什么都不用设。数据库是一个文件 `<HC_DATA>/harness.db`。一个数据目录只开一个服务：在同一个目录上再启动一个，它会说已经有服务在用这个目录，然后停下。命令（`backup`、`admin`、`key` 等）在服务运行时照样能用。
 - **Postgres**：设 `HC_DATABASE_URL=postgres://用户:密码@主机:5432/库名`。要 Postgres 14 或更新。库要先建好，表在第一次启动时自己建。这条连接目前没有 TLS，所以服务器和 Postgres 要在同一台机器或同一个内网里。
 
 **转换由环境自己完成。** 数据目录里还放着 SQLite 文件时，带着指向一个空 Postgres 库的 `HC_DATABASE_URL` 启动，它会先把全部内容复制过去再开始服务：内容、草稿、历史、账号、登录状态、设置。它在 stderr 里说明正在做什么、复制了多少行、用了多久。搜索索引会重建，行数逐表核对，全部在一个事务里：只要有一步失败，Postgres 里什么都不留，SQLite 文件原样不动，服务器停下并说明原因。转完以后 SQLite 文件留作副本，改名为 `harness.before-postgres-<时间>.db`，不会再被打开。不只是启动服务，任何命令都会先做这件事，所以在新的 Postgres 上运行 `cms-harness admin` 不会另起一个空站。上传的文件在数据目录里，不用动。
@@ -223,7 +223,9 @@ cms-harness convert /path/to/harness.db
 
 **备份在两种数据库上是同一种东西。** 备份永远是一个 zip，里面是一个 SQLite 文件和上传的文件，所以在 SQLite 上做的备份可以恢复到 Postgres，反过来也行。
 
-**两种数据库还有哪些不同。** 搜索在两边找到的记录相同，但排序不同（SQLite 用 BM25，Postgres 看词出现的多少）。Postgres 存不了带 NUL 字符的文字。在 Postgres 上，备份和恢复是逐行复制而不是复制一个文件，所以更慢，并且要把最大的一张表放进内存。两种数据库上，页面和接口的读取都有自己的数据库连接（`HC_READERS`），不用等写入；写入（包括函数的运行）在同一个连接上排队。SQLite 文件同一时刻只有一个写入者，别的进程正在写时，这边的写入最多等 5 秒；在 Postgres 上，写入等的是别的事务正占着的那些行，两台服务器连同一个数据库时，各自先读再改同一条记录并不会被隔开。**设置 → 数据库** 里能看到环境现在用的是哪一种。
+**一条记录占多少地方。** 一条线上的记录存一份文档；集合没有设 `history: false` 或 `search: false` 的，还要在历史里存一个版本、在全文索引里存一条。在 SQLite 上一条一条写入的小记录，每条大约 1.4 KB。删掉记录不会让 SQLite 文件变小：腾出来的地方留给之后写入的内容，历史里也还留着删掉的内容。
+
+**两种数据库还有哪些不同。** 搜索在两边找到的记录相同，但排序不同（SQLite 用 BM25，Postgres 看词出现的多少）。Postgres 存不了带 NUL 字符的文字。在 Postgres 上，备份和恢复是逐行复制而不是复制一个文件，所以更慢，并且要把最大的一张表放进内存。两种数据库上，页面和接口的读取都有自己的数据库连接（`HC_READERS`），不用等写入；写入（包括函数的运行）在同一个连接上排队。SQLite 文件同一时刻只有一个写入者，别的进程正在写时，这边的写入最多等 5 秒；在 Postgres 上，写入等的是别的事务正占着的那些行，两台服务器连同一个数据库时，各自先读再改同一条记录并不会被隔开。连同一个 Postgres 库的几台服务器上，函数的运行也像在一台上一样轮流来：等别的运行结束了，这一次的 500 毫秒才开始算。**设置 → 数据库** 里能看到环境现在用的是哪一种。
 </details>
 
 <details>
@@ -287,7 +289,7 @@ export default function (req) {
 - 请求的原样：`req.headers`（名字小写；`cookie`、`authorization` 和代理加上的头不给）、`req.raw`（请求内容的原文，一个字节都没动；`req.body` 是解析后的值）、`req.ip`。这样就能验 webhook 的签名：`crypto.equal(req.headers["x-signature"] || "", "sha256=" + crypto.hmac(SECRET, req.raw))`。
 - 定时任务：`set_timer` 让环境自己调用一个函数，每隔 `every_minutes` 分钟一次，或者每天在 `at`（`"03:00"`，配合 `tz_offset_minutes`）跑。函数收到的 `req.method` 是 `"TIMER"`，`req.timer` 是 `{name, due}`，没有会员，也不过端的门；path 写成模块那样的文件（`/_fn/_jobs/sweep`），外面就调不到它。做不完的事分批做：返回 `{ again: true }` 会马上再被调用，一轮最多 20 次。服务器停过以后，到点没跑的只补跑一次。定时任务也是草稿，发布后才开始跑；**环境** 页列出它们和上一次运行的情况。
 - 一次运行是一个事务：抛出异常、被中止，或者回答 400 及以上，它写的都不保留。
-- 限制：最多运行 500 毫秒、32 MB 内存、200 次数据读写，请求内容最大 64 KB。没有网络、文件和进程，也没有 `setTimeout`。
+- 限制：最多运行 500 毫秒（数据读写执行的 SQL 也算在内，开始前排队等写入不算）、32 MB 内存、200 次数据读写，请求内容最大 64 KB。没有网络、文件和进程，也没有 `setTimeout`。
 - 出错时访客只看到“这个功能出错了”，原因在 `function_log` 里。
 - `run_function` 试运行草稿里的函数，什么都不会真的写入；要验签名时带上 `headers` 和 `raw`，`timer: true` 让它像定时任务那样被调用。后台预览里页面调用函数（GET）也是试运行。
 - 导出成静态网站时，函数不会被导出，也不能工作。
@@ -307,6 +309,8 @@ export default function (req) {
 会员可以带属性（`kind: teacher`、`class: 3`），由搭建者在「用户管理」里或用 `set_member_data` 设置，会员自己改不了。系统不给属性任何含义：规则里写 `member.kind`，端的进入条件写 `member.kind == 'teacher'`，页面和函数里也读得到。
 
 小程序、手机和桌面应用没有 cookie：登录或注册时带上 `"session": "token"`，回答里就有一个令牌，之后的请求放在 `Authorization: Bearer <令牌>` 里。登录的回答里还可能有 `device`：存起来，下次登录时作为 `"device"` 一起发回来，这样即使很多人在猜同一个邮箱的密码，这次登录也不会被挡住。
+
+`GET /api/v1/members/me` 告诉你现在登录的是谁：`{"ok": true, "member": {…}}`。没带 cookie 或令牌，或者它已经过期、已经退出，也回答 200，只是 `"member": null`：要看 `member`，不能只看状态码。（会员登录没打开时回答 404。）
 
 会员自己管自己的账号（网页里的脚本和应用都一样，带着会员的 cookie 或令牌）：`POST /api/v1/members/logout` 退出这一处；带上 `{"everywhere": true}` 就退出所有设备（手机丢了、在别人电脑上忘了退出）。`POST /api/v1/members/password` 带 `{"password": 原密码, "new_password": 新密码}` 改密码，新密码至少 10 个字符；原密码猜错和登录输错算在一起，改完以后除了这一处，其它地方都要重新登录。
 
@@ -406,7 +410,7 @@ export default function (req) {
 | `HC_FETCH_ALLOW_PRIVATE` | 不设 | 设为 `1` 时，对话读网页和通知可以连内网地址（内网部署用） |
 | `LLM_PROVIDER` `LLM_API_KEY` `LLM_MODEL` `LLM_BASE_URL` | 不设 | 对话用的模型，优先于设置 |
 
-用 nginx 时加上 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 和 `proxy_set_header Host $host;`，频率限制才能区分访客。Caddy 默认就会加。
+用 nginx 时加上 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 和 `proxy_set_header Host $host;`，频率限制才能区分访客。Caddy 默认就会加。服务本身不压缩回答，压缩交给反向代理。nginx 的 `gzip on;` 默认只压缩 HTML：再加上 `gzip_types application/json text/css text/javascript image/svg+xml;`，函数、接口、样式和脚本的回答才会压缩。Caddy 的 `encode` 都会压缩（超过 512 字节的回答）。
 </details>
 
 ## 🔒 安全

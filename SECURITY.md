@@ -184,7 +184,8 @@ A site file under `_fn/` is code the server runs. What keeps it in its box:
   above reads it; and the request headers without `Cookie`, `Authorization`, `Proxy-Authorization`, `Forwarded`,
   `X-Real-IP` and `X-Forwarded-*`. A script therefore cannot read, log or hand on a member's session or an API
   key. Every other header is shown as it was sent.
-- **Limits.** 500 ms of wall time (an interrupt stops loops and runaway regular expressions), 32 MB of memory,
+- **Limits.** 500 ms of wall time, from when the run has the writer (an interrupt stops loops and runaway regular
+  expressions, and a statement a data call runs that is still going then is stopped), 32 MB of memory,
   a 512 KB stack, 200 data calls, a 64 KB request body, a 1 MB answer. A `crypto` call is not a data call: the
   500 ms bound how many there can be.
 - **One run is one transaction.** An exception, a cut-off, or an answer of 400 and up rolls back everything the run
@@ -219,6 +220,8 @@ another write waits: that is as long as the runs ahead of it. Sixteen visitors e
 loop wait about 7 s for each other. The rate limit above (240 requests a minute for each address) does not prevent
 that. Keep functions short, and read a function's running time (`run_function` reports `ms`) before publishing it.
 A timer's job that asks to go on holds the writer for one run at a time, and other writes get in between.
+Servers sharing one Postgres database take turns with their runs the same way, and a run waits for its turn
+before its 500 ms start. A SQLite data folder has one server: a second one started on it stops.
 
 What only reads does not stand in that line: the site's pages and files, the content API's GETs, search and
 `/api/v1/members/me` are answered on read-only connections of their own (one for each core, eight at most;

@@ -16,7 +16,8 @@
 //!   it can do to the outside is ask this thread, by message: to read or write records, to send a notification,
 //!   or for one of the few `crypto` helpers. What it imports is read here before the run and handed over; the
 //!   engine has no loader.
-//! - Time, memory and stack are capped, and so is the number of data calls.
+//! - Time, memory and stack are capped, and so is the number of data calls. The time counts the SQL the data
+//!   calls run, and starts once the run has the writer.
 //! - One run is one transaction: an exception, a cut-off, or an answer of 400 and up, and nothing it wrote is kept.
 //! - Every record it writes passes the same checks as any other write and goes into history under `fn:<file>`.
 //!
@@ -400,6 +401,11 @@ globalThis.notify = (text) => __call('notify', [String(text)]);
 globalThis.__run = async (handler, req) => JSON.stringify((await handler(req)) ?? null);
 "#;
 
+/// Why a run that went past `TIME` failed.
+fn too_long() -> String {
+    format!("运行超过了时间上限（{} 毫秒），已经中止。", TIME.as_millis())
+}
+
 /// An engine error as words: the exception the script threw, or what the engine says.
 fn explain(ctx: &Ctx<'_>, e: rquickjs::Error) -> String {
     let said = if matches!(e, rquickjs::Error::Exception) {
@@ -412,7 +418,7 @@ fn explain(ctx: &Ctx<'_>, e: rquickjs::Error) -> String {
         e.to_string()
     };
     if said.contains("interrupted") {
-        format!("运行超过了时间上限（{} 毫秒），已经中止。", TIME.as_millis())
+        too_long()
     } else if said.contains("out of memory") || said.is_empty() || said == "null" {
         format!("用掉的内存超过了上限（{} MB），已经中止。", MEMORY / 1024 / 1024)
     } else if matches!(e, rquickjs::Error::WouldBlock) {
@@ -627,8 +633,19 @@ fn crypto(args: &Value) -> Result<Value, String> {
 /// Runs the function in `source` (the site file `name`) for one request. `dry`: a trial run against the drafts'
 /// definitions that keeps nothing it writes. `uploads`: where uploaded files are, for the media fields it writes.
 pub fn run(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, dry: bool) -> Outcome {
+    // What the run writes is kept or undone as one; a write that fails undoes only itself, so the script can carry on.
+    // With no transaction around it the run is one of its own, and on SQLite that takes the write lock before the
+    // script starts, while waiting for another process that is writing is still possible: SQLite refuses at once
+    // a run that has read and then wants to write while one is (`Connection::wait_for_writers`). On Postgres it
+    // waits for another server's run (`Connection::take_turn`). The clock starts after: waiting is not running.
+    let whole = conn.savepoint("hc_fn").and_then(|s| conn.take_turn().map(|()| s));
     let started = Instant::now();
+    let deadline = started + TIME;
     let failed = |error: String, logs: Vec<String>| Outcome { status: 500, body: Value::Null, logs, error: Some(error), ms: started.elapsed().as_millis() as u64 };
+    let whole = match whole {
+        Ok(s) => s,
+        Err(e) => return failed(db(e), vec![]),
+    };
     // A trial run imports the drafts, a live run what is published. Reading them is on the run's clock.
     let mode = if dry { Mode::Preview } else { Mode::Live };
     let (source, modules) = match ready(name, source).and_then(|js| modules(conn, mode, name, &js).map(|all| (js, all))) {
@@ -640,17 +657,8 @@ pub fn run(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &C
     let owner = call.member.as_ref().and_then(|m| m["id"].as_i64());
     let actor = format!("fn:{}", name.rsplit_once('.').map_or(name, |(stem, _)| stem));
 
-    // What the run writes is kept or undone as one; a write that fails undoes only itself, so the script can carry on.
-    // With no transaction around it the run is one of its own, and on SQLite that takes the write lock before the
-    // script starts, while waiting for another process that is writing is still possible: SQLite refuses at once
-    // a run that has read and then wants to write while one is (`Connection::wait_for_writers`).
-    let whole = match conn.savepoint("hc_fn") {
-        Ok(s) => s,
-        Err(e) => return failed(db(e), vec![]),
-    };
     let (to_host, from_script) = channel();
     let (answer, answers) = channel();
-    let deadline = Instant::now() + TIME;
     let script = name.to_string();
     let spawned = std::thread::Builder::new().name("hc-fn".into()).stack_size(4 * STACK).spawn(move || engine(script, source, modules, req, deadline, to_host, answers));
     let (mut logs, mut calls, mut told) = (vec![], 0, 0);
@@ -669,8 +677,6 @@ pub fn run(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &C
                     calls += u32::from(op != "crypto");
                     let out = if calls > MAX_CALLS {
                         Err(format!("这次运行读写数据超过了 {MAX_CALLS} 次：把查询合并，或者分几次请求来做。"))
-                    } else if Instant::now() > deadline {
-                        Err(format!("运行超过了时间上限（{} 毫秒），已经中止。", TIME.as_millis()))
                     } else if op == "notify" {
                         // Written down inside the savepoint: a run that does not count tells nobody.
                         told += 1;
@@ -689,6 +695,8 @@ pub fn run(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &C
                             if op == "crypto" {
                                 return crypto(&a);
                             }
+                            // The SQL it runs is on the run's clock too: a statement still going then is stopped.
+                            conn.stop_at(Some(deadline)).map_err(db)?;
                             // On Postgres a statement that fails spoils everything up to the nearest savepoint.
                             let one = conn.savepoint("hc_fn_call").map_err(db)?;
                             let out = data_call(conn, uploads, &op, &a, dry, &actor, owner);
@@ -698,6 +706,11 @@ pub fn run(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &C
                             }
                         })
                     };
+                    // A call made past the limit, or stopped at it: the run is over, as when the script's own clock
+                    // stops it. The script is not told, so it cannot carry on as if all were well.
+                    if Instant::now() > deadline {
+                        break Err(too_long());
+                    }
                     let reply = match out {
                         Ok(v) => json!({ "ok": v }),
                         Err(e) => json!({ "error": e }),
@@ -707,11 +720,13 @@ pub fn run(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &C
                     }
                 }
                 Ok(ToHost::Done(r)) => break r,
-                Err(RecvTimeoutError::Timeout) => break Err(format!("运行超过了时间上限（{} 毫秒），已经中止。", TIME.as_millis())),
+                Err(RecvTimeoutError::Timeout) => break Err(too_long()),
                 Err(RecvTimeoutError::Disconnected) => break Err("运行环境意外结束了。".to_string()),
             }
         },
     };
+    // What comes after (the commit, the log) is not on the clock.
+    let _ = conn.stop_at(None);
     let mut out = match result {
         Err(e) => failed(e, logs),
         Ok(text) if text.len() > MAX_REPLY => failed(format!("返回的内容太大：最多 {} KB。", MAX_REPLY / 1024), logs),
