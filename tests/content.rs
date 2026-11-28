@@ -56,7 +56,7 @@ async fn bad_requests_get_clear_answers() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body["error"].as_str().unwrap().contains("body"));
     assert_eq!(get(&app, "/api/v1/content/news?limit=1000", None).await.0, StatusCode::BAD_REQUEST);
-    assert_eq!(get(&app, "/api/v1/content/news?date__gte=2030-01-01", None).await.2, json!({ "items": [], "total": 0 }));
+    assert_eq!(get(&app, "/api/v1/content/news?date__gte=2030-01-01", None).await.2, json!({ "items": [], "total": 0, "more": false }));
 }
 
 #[tokio::test]

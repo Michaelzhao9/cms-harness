@@ -381,9 +381,24 @@ pub fn run(conn: &Connection, def: &CollectionDef, q: &Query, live: bool) -> Res
     Ok((rows, total))
 }
 
+/// One page of what `q` matches, and whether more match after it: no count, so a list of a large collection costs
+/// what its page costs. (One record more than the page is read to know.)
+pub fn page(conn: &Connection, def: &CollectionDef, q: &Query, live: bool) -> Result<(Vec<Row>, bool), String> {
+    check_page(q)?;
+    let one_more = Query { limit: q.limit + 1, filters: q.filters.clone(), status: q.status.clone(), sort: q.sort.clone(), offset: q.offset, owner: q.owner, search: q.search.clone(), rule: q.rule.clone() };
+    let mut rows = rows_unchecked(conn, def, &one_more, live)?;
+    let more = rows.len() as i64 > q.limit;
+    rows.truncate(q.limit as usize);
+    Ok((rows, more))
+}
+
 /// One page of what `q` matches, for callers that do not need the total.
 pub fn rows(conn: &Connection, def: &CollectionDef, q: &Query, live: bool) -> Result<Vec<Row>, String> {
     check_page(q)?;
+    rows_unchecked(conn, def, q, live)
+}
+
+fn rows_unchecked(conn: &Connection, def: &CollectionDef, q: &Query, live: bool) -> Result<Vec<Row>, String> {
     let engine = conn.engine();
     let index = made(conn, pinned(engine, def, q, live, true));
     let (sql, page_params) = page_sql(engine, def, q, live, index.as_deref())?;

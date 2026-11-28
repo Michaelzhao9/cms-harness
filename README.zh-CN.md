@@ -278,7 +278,7 @@ export default function (req) {
 }
 ```
 
-- 数据：`db.query(集合, {filter, sort, limit, offset, search, owner})`、`db.get(集合, 编号)`、`db.create(集合, 数据)`、`db.update(集合, 编号, 数据)`、`db.delete(集合, 编号)`。读写的是线上的数据，写入立即生效，和别的写入一样要通过字段校验，历史里记在 `fn:<文件>` 名下。函数不受集合访问规则的限制：谁能做什么，由函数自己判断。
+- 数据：`db.query(集合, {filter, sort, limit, offset, search, owner})`、`db.get(集合, 编号)`、`db.create(集合, 数据)`、`db.update(集合, 编号, 数据)`、`db.delete(集合, 编号)`。`db.query` 返回 `{items, total, more}`；传 `total: false` 就不数总数，返回 `{items, more}`，集合很大时快得多。读写的是线上的数据，写入立即生效，和别的写入一样要通过字段校验，历史里记在 `fn:<文件>` 名下。函数不受集合访问规则的限制：谁能做什么，由函数自己判断。
 - 汇总：`db.aggregate(集合, {filter, group_by, sum, avg, min, max})`。分组时一次列 100 组（`group_limit` 最多 1000），`group_total` 是一共有多少组，没列完用 `group_offset` 接着取。
 - 通知：`notify("库存不足：" + item)` 发到 **设置 → 通知** 里接好的群，一次运行最多 5 条；运行不算数（出错、试运行）就不发。
 - 回答：返回值就是 JSON；要别的状态码用 `reply(状态码, 内容)`。
@@ -342,6 +342,7 @@ export default function (req) {
 | `字段__ne` `__gt` `__gte` `__lt` `__lte` `__contains` | 不等于、大于、大于等于、小于、小于等于、包含 |
 | `sort=字段`、`sort=-字段` | 排序，`-` 表示倒序 |
 | `limit`、`offset` | 分页，`limit` 为 1 到 100 |
+| `total=false` | 不数总数：回答里只有 `more`（后面还有没有）。记录很多时列表快得多 |
 | `expand=字段` | 把关联字段展开成目标记录 |
 
 只有声明了 `index` 或 `unique` 的字段能用来筛选和排序。数据多、又常常按两三个字段一起查的集合，可以在定义里加 `indexes`（比如 `[["org", "status"], ["org", "due"]]`，最多 5 个）：“org 等于某值、再按 status 筛或按 due 排”的列表就顺着它读，不用先取出一大批再排序。放进 `indexes` 的字段也能用来筛选和排序。

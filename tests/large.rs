@@ -123,3 +123,62 @@ fn clearing_old_attempts_goes_by_when_they_were_made() {
         }
     }
 }
+
+// ---- a list that does not count ----
+
+async fn content(app: &Shared, path: &str) -> Value {
+    let (status, _, v) = get(app, path, None).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{v}");
+    v
+}
+
+#[tokio::test]
+async fn a_list_can_leave_out_the_total_and_say_whether_there_is_more() {
+    let app = app();
+    collection(&app, json!({"name": "notes", "title": "短讯", "note": "x", "read": "public", "fields": [{"name": "n", "title": "序号", "type": "number", "index": true}]}));
+    for n in 0..5 {
+        record(&app, "notes", json!({"n": n}));
+    }
+    publish_all(&app);
+    let ids = |v: &Value| v["items"].as_array().unwrap().iter().map(|i| i["n"].as_i64().unwrap()).collect::<Vec<_>>();
+
+    let counted = content(&app, "/api/v1/content/notes?sort=n&limit=2").await;
+    assert_eq!((counted["total"].as_i64(), counted["more"].as_bool()), (Some(5), Some(true)), "a counted list says both: {counted}");
+    let first = content(&app, "/api/v1/content/notes?sort=n&limit=2&total=false").await;
+    assert!(first.get("total").is_none(), "{first}");
+    assert_eq!((ids(&first), first["more"].as_bool()), (vec![0, 1], Some(true)));
+    let last = content(&app, "/api/v1/content/notes?sort=n&limit=2&offset=3&total=false").await;
+    assert_eq!((ids(&last), last["more"].as_bool()), (vec![3, 4], Some(false)), "exactly the last two: nothing more");
+    let past = content(&app, "/api/v1/content/notes?sort=n&limit=2&offset=5&total=false").await;
+    assert_eq!((ids(&past), past["more"].as_bool()), (vec![], Some(false)));
+    // Filters and the rest work as they always do.
+    let some = content(&app, "/api/v1/content/notes?n__gte=2&sort=-n&limit=10&total=false").await;
+    assert_eq!((ids(&some), some["more"].as_bool()), (vec![4, 3, 2], Some(false)));
+}
+
+#[tokio::test]
+async fn a_field_called_total_is_still_a_field() {
+    let app = app();
+    collection(&app, json!({"name": "orders", "title": "订单", "note": "x", "read": "public", "fields": [{"name": "total", "title": "金额", "type": "text", "index": true}]}));
+    record(&app, "orders", json!({"total": "false"}));
+    record(&app, "orders", json!({"total": "12"}));
+    publish_all(&app);
+    let v = content(&app, "/api/v1/content/orders?total=false").await;
+    assert_eq!(v["items"].as_array().unwrap().len(), 1, "it filters by the field: {v}");
+    assert_eq!(v["total"], 1);
+}
+
+#[test]
+fn a_function_lists_without_counting_too() {
+    let app = app();
+    collection(&app, json!({"name": "notes", "title": "短讯", "note": "x", "fields": [{"name": "n", "title": "序号", "type": "number", "index": true}]}));
+    for n in 0..3 {
+        record(&app, "notes", json!({"n": n}));
+    }
+    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/list.js", "note": "x",
+        "content": "export default function (req) { return db.query('notes', { sort: 'n', limit: 2, total: false }); }"}));
+    publish_all(&app);
+    let out = ok(&app, &builder(), "run_function", json!({"path": "/_fn/list"}));
+    let body = &out["body"];
+    assert!(body.get("total").is_none() && body["more"] == true && body["items"].as_array().unwrap().len() == 2, "{out}");
+}

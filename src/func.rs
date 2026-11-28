@@ -501,16 +501,19 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
                 search: o["search"].as_str().map(String::from),
                 rule: None,
             };
+            let item = |r: query::Row| {
+                let mut item = r.doc;
+                item["id"] = json!(r.id);
+                item
+            };
+            // `total: false`: no count, only whether more come after this page.
+            if o["total"] == json!(false) {
+                let (rows, more) = query::page(conn, &def, &q, true)?;
+                return Ok(json!({ "items": rows.into_iter().map(item).collect::<Vec<_>>(), "more": more }));
+            }
             let (rows, total) = query::run(conn, &def, &q, true)?;
-            let items: Vec<Value> = rows
-                .into_iter()
-                .map(|r| {
-                    let mut item = r.doc;
-                    item["id"] = json!(r.id);
-                    item
-                })
-                .collect();
-            Ok(json!({ "items": items, "total": total }))
+            let more = q.offset + (rows.len() as i64) < total;
+            Ok(json!({ "items": rows.into_iter().map(item).collect::<Vec<_>>(), "total": total, "more": more }))
         }
         "aggregate" => {
             let o = &args[1];
