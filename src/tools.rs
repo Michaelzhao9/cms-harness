@@ -324,6 +324,11 @@ struct CreateCollection {
     group: Option<String>,
     /// Order in the admin nav, lowest first: follow the site's own navigation.
     position: Option<i64>,
+    /// Indexes over two or three fields together, in order, for lists of many records that compare the first
+    /// for equality and filter or sort by the next: [["org", "status"], ["org", "due"]] serves "org = 3 and status
+    /// = open" and "org = 3, newest due first". At most 5; single-value text, number, boolean, date, select and
+    /// relation fields. A field in one may be filtered and sorted on without an index of its own.
+    indexes: Option<Vec<Vec<String>>>,
     fields: Vec<FieldDef>,
     note: String,
 }
@@ -373,6 +378,8 @@ struct UpdateCollection {
     group: Option<String>,
     /// Order in the admin nav, lowest first.
     position: Option<i64>,
+    /// The collection's indexes over several fields, all of them (see create_collection); [] removes them.
+    indexes: Option<Vec<Vec<String>>>,
     add_fields: Option<Vec<FieldDef>>,
     change_fields: Option<Vec<FieldChange>>,
     remove_fields: Option<Vec<String>>,
@@ -468,6 +475,7 @@ fn create_collection(conn: &Connection, actor: &Actor, a: CreateCollection) -> R
         untranslated: a.untranslated,
         group: a.group.map(|g| g.trim().to_string()).filter(|g| !g.is_empty()),
         position: a.position,
+        indexes: a.indexes.unwrap_or_default(),
     };
     let taken = conn
         .query_row("SELECT 1 FROM collections WHERE name = ?1", [&def.name], |_| Ok(()))
@@ -520,6 +528,9 @@ fn update_collection(conn: &Connection, actor: &Actor, a: UpdateCollection) -> R
     if let Some(g) = a.group {
         def.group = Some(g.trim().to_string()).filter(|g| !g.is_empty());
     }
+    if let Some(indexes) = a.indexes {
+        def.indexes = indexes;
+    }
     if let Some(p) = a.position {
         def.position = Some(p);
     }
@@ -555,6 +566,8 @@ fn update_collection(conn: &Connection, actor: &Actor, a: UpdateCollection) -> R
             .ok_or_else(|| format!("字段“{n}”不存在：无法删除，请检查字段名。"))?;
         def.fields.remove(i);
     }
+    // An index over a field that goes goes with it.
+    def.indexes.retain(|fields| !fields.iter().any(|f| removed.contains(f)));
     let affected = changes::affected_by_removal(conn, &a.name, &removed)?;
     if affected > 0 && a.confirm != Some(affected) {
         return Err(format!(

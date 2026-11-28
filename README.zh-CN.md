@@ -344,7 +344,7 @@ export default function (req) {
 | `limit`、`offset` | 分页，`limit` 为 1 到 100 |
 | `expand=字段` | 把关联字段展开成目标记录 |
 
-只有声明了 `index` 或 `unique` 的字段能用来筛选和排序。
+只有声明了 `index` 或 `unique` 的字段能用来筛选和排序。数据多、又常常按两三个字段一起查的集合，可以在定义里加 `indexes`（比如 `[["org", "status"], ["org", "due"]]`，最多 5 个）：“org 等于某值、再按 status 筛或按 due 排”的列表就顺着它读，不用先取出一大批再排序。放进 `indexes` 的字段也能用来筛选和排序。
 </details>
 
 <details>

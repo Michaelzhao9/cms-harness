@@ -192,11 +192,27 @@ pub struct CollectionDef {
     /// Its place in the admin nav, lowest first; a group sits where its first collection does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<i64>,
+    /// Indexes over two or three fields together, in order (`[["org", "status"], ["org", "due"]]`): a list that
+    /// compares the first ones for equality and filters or sorts by the next is read along one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indexes: Vec<Vec<String>>,
 }
+
+/// How many fields one of `CollectionDef::indexes` may take, and how many of them a collection may have.
+pub const COMPOSITE_FIELDS: std::ops::RangeInclusive<usize> = 2..=3;
+pub const MAX_COMPOSITES: usize = 5;
 
 impl CollectionDef {
     pub fn field(&self, name: &str) -> Option<&FieldDef> {
         self.fields.iter().find(|f| f.name == name)
+    }
+
+    /// Whether lists may be filtered and sorted by `name`: `id`, a field with an index of its own or a unique one,
+    /// or a field in one of `indexes`.
+    // ponytail: a field second in an index over several is allowed alone too, and such a list is not read along
+    // it; refuse that if collections that use it grow large.
+    pub fn indexed(&self, name: &str) -> bool {
+        name == "id" || self.field(name).is_some_and(|f| f.index || f.unique) || self.indexes.iter().any(|i| i.iter().any(|f| f == name))
     }
 }
 
@@ -270,6 +286,30 @@ fn check_def_with(lookup: &dyn Fn(&str) -> Option<CollectionDef>, def: &Collecti
         }
         if let Some(d) = &f.default {
             check_default(f, d)?;
+        }
+    }
+    if def.indexes.len() > MAX_COMPOSITES {
+        return Err(format!("indexes 最多 {MAX_COMPOSITES} 个：只给常用的、数据多的查询建。"));
+    }
+    for (i, fields) in def.indexes.iter().enumerate() {
+        let shown = fields.join(", ");
+        if !COMPOSITE_FIELDS.contains(&fields.len()) {
+            return Err(format!("indexes 里的 [{shown}]：每个要 2 到 3 个字段（只有一个字段时，给那个字段设 index: true）。"));
+        }
+        for (j, n) in fields.iter().enumerate() {
+            if fields[..j].contains(n) {
+                return Err(format!("indexes 里的 [{shown}]：字段“{n}”写了两次。"));
+            }
+            match def.field(n) {
+                None => return Err(format!("indexes 里的 [{shown}]：集合“{}”没有字段“{n}”。", def.name)),
+                Some(f) if !matches!(f.kind, Text | Number | Boolean | Date | Select | Relation) || f.multiple => {
+                    return Err(format!("indexes 里的 [{shown}]：字段“{n}”不能放进索引，只有单值的 text、number、boolean、date、select、relation 字段可以。"))
+                }
+                Some(_) => {}
+            }
+        }
+        if def.indexes[..i].contains(fields) {
+            return Err(format!("indexes 里的 [{shown}] 写了两次。"));
         }
     }
     if let Some(p) = &def.url {
@@ -621,7 +661,7 @@ pub fn check_view(view: &ViewDef, def: &CollectionDef) -> Result<(), String> {
         return Err(format!("界面“{name}”的 columns 不能为空：请至少列出一列（id 或集合的字段名）。"));
     }
     let known = |f: &str| f == "id" || def.field(f).is_some();
-    let indexed = |f: &str| f == "id" || def.field(f).is_some_and(|f| f.index || f.unique);
+    let indexed = |f: &str| def.indexed(f);
     for (list, label) in [(&view.columns, "columns"), (&view.filters, "filters")] {
         for (i, f) in list.iter().enumerate() {
             if list[..i].contains(f) {

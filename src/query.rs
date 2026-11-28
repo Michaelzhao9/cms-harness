@@ -69,11 +69,11 @@ fn check_field(def: &CollectionDef, name: &str) -> Result<(), String> {
     if name == "id" {
         return Ok(());
     }
-    let f = def.field(name).ok_or_else(|| format!("集合“{}”没有字段“{name}”：请检查字段名。", def.name))?;
-    if f.index || f.unique {
+    def.field(name).ok_or_else(|| format!("集合“{}”没有字段“{name}”：请检查字段名。", def.name))?;
+    if def.indexed(name) {
         Ok(())
     } else {
-        Err(format!("字段“{name}”没有设置 index 或 unique，不能用于筛选或排序：请先在集合定义里给它加上 index。"))
+        Err(format!("字段“{name}”没有设置 index 或 unique，也不在集合的 indexes 里，不能用于筛选或排序：请先在集合定义里给它加上 index。"))
     }
 }
 
@@ -102,7 +102,7 @@ fn check_filter(def: &CollectionDef, field: &str, op: Op, v: &Value) -> Result<(
     if let Some(f) = f.filter(|f| matches!(f.kind, FieldType::Date | FieldType::Select)) {
         // reuse the record validator on a one-field definition so dates and options are judged the same way
         let one = CollectionDef { name: def.name.clone(), title: String::new(), single: false, access: Default::default(),
-            fields: vec![FieldDef { required: false, ..f.clone() }], url: None, untranslated: None, group: None, position: None };
+            fields: vec![FieldDef { required: false, ..f.clone() }], url: None, untranslated: None, group: None, position: None, indexes: vec![] };
         normalize(&one, &Value::Null, &serde_json::json!({ field: v }))
             .map_err(|e| format!("筛选字段“{field}”的值不合法：{e}"))?;
     }
@@ -282,13 +282,36 @@ fn build(engine: Engine, def: &CollectionDef, q: &Query, live: bool) -> Result<(
     Ok((col, wh, params))
 }
 
-/// The index the live view is pinned to, the first filtered (else sorted) field's: SQLite otherwise prefers
-/// `records_collection`. (Postgres chooses for itself and takes no such hint.)
-/// A count has no order: `sorted` is false for it, so a sort alone does not send it through a field's index,
-/// where it would open every record of the collection to see that it is live.
+/// The index the live view is pinned to: SQLite otherwise prefers `records_collection`. (Postgres chooses for
+/// itself and takes no such hint.) The best is one of the collection's `indexes` whose leading fields the list
+/// compares for equality, and whose next one it filters or sorts by. Else a field's own: the first compared for
+/// equality, else the first filtered, else the sorted one.
+/// A count has no order: `sorted` is false for it, so a sort alone does not send it through an index, where it
+/// would open every record of the collection to see that it is live.
 fn pinned(engine: Engine, def: &CollectionDef, q: &Query, live: bool, sorted: bool) -> Option<String> {
-    let field = q.filters.iter().map(|f| &f.0).chain(q.sort.as_ref().filter(|_| sorted).map(|s| &s.0)).find(|f| *f != "id")?;
-    (engine == Engine::Sqlite && live && def.field(field).is_some()).then(|| index_name(&def.name, field))
+    if engine != Engine::Sqlite || !live {
+        return None;
+    }
+    let equal = |f: &str| q.filters.iter().any(|(g, op, _)| g == f && *op == Op::Eq);
+    let sort = q.sort.as_ref().filter(|_| sorted).map(|s| s.0.as_str());
+    let then = |f: &str| q.filters.iter().any(|(g, op, _)| g == f && *op != Op::Contains) || sort == Some(f);
+    // How well each fits: the fields it is read along for equality, twice over, and one more for what follows.
+    let fit = |fields: &[String]| {
+        let lead = fields.iter().take_while(|f| equal(f)).count();
+        let next = fields.get(lead).is_some_and(|f| then(f));
+        if lead == 0 || (lead == 1 && !next) { 0 } else { 2 * lead + usize::from(next) }
+    };
+    if let Some(best) = def.indexes.iter().filter(|i| fit(i) > 0).max_by_key(|i| fit(i)) {
+        return Some(index_name(&def.name, &best.join("+")));
+    }
+    let own = |f: &&String| f.as_str() != "id" && def.field(f).is_some_and(|d| d.index || d.unique);
+    let filtered = || q.filters.iter().map(|f| &f.0);
+    filtered()
+        .filter(|f| equal(f))
+        .find(own)
+        .or_else(|| filtered().find(own))
+        .map(|f| index_name(&def.name, f))
+        .or_else(|| sort.filter(|f| *f != "id" && def.field(f).is_some_and(|d| d.index || d.unique)).map(|f| index_name(&def.name, f)))
 }
 
 /// `records`, pinned to `index` when there is one.

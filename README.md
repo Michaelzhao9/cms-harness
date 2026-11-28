@@ -344,7 +344,7 @@ A message is first written to the database together with the thing it tells of, 
 | `limit`, `offset` | paging, `limit` from 1 to 100 |
 | `expand=field` | replace a relation id with the record |
 
-Only fields declared with `index` or `unique` can filter and sort.
+Only fields declared with `index` or `unique` can filter and sort. A collection with many records that is often asked by two or three fields together can declare `indexes` (such as `[["org", "status"], ["org", "due"]]`, at most 5): a list that compares `org` for equality and then filters by `status` or sorts by `due` is read along one, instead of fetching many and sorting them. A field in `indexes` can filter and sort too.
 </details>
 
 <details>
