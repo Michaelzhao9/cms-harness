@@ -236,3 +236,22 @@ async fn a_routine_publishes_directly_only_on_the_admins_own_words() {
 fn app_with_fresh_admin(_app: &Shared) -> AdminUser {
     AdminUser { id: 2, email: "builder@test".into(), role: "builder".into(), csrf: "c".into(), token_hash: "tok-other".into(), prefs: json!({}) }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_whose_request_was_approved_says_its_changes_are_live() {
+    let app = app();
+    let id = news_live(&app);
+    with_model(&app, Scripted {
+        replies: Mutex::new(VecDeque::from([tool("p", "publish", json!({"targets": [format!("record:{id}")], "note": "上线"})), done("申请了")])),
+        ..Default::default()
+    });
+    let u = admin("builder");
+    chat::start(app.clone(), &u, "发布".into(), vec![], None).unwrap();
+    idle(&app, &u.token_hash).await;
+    let user = cms_harness::web::session::AdminUser { ..admin("builder") };
+    let turn = |app: &Shared| cms_harness::web::chat::view(app, &user)["turns"][0].clone();
+    assert_eq!((turn(&app)["asked"].as_bool(), turn(&app)["published"].as_bool()), (Some(true), Some(false)));
+    let rid = cms_harness::requests::open(&app.conn()).unwrap()[0].id;
+    cms_harness::requests::approve(&app.conn(), &builder(), rid).unwrap();
+    assert_eq!((turn(&app)["asked"].as_bool(), turn(&app)["published"].as_bool()), (Some(false), Some(true)));
+}

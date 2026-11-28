@@ -127,7 +127,7 @@ fn turns(app: &App, c: &Conversation, order: &[String]) -> Vec<Value> {
             let msgs = part(&c.messages, t.messages + 1, next.map(|n| n.messages));
             let steps = part(&c.steps, t.steps, next.map(|n| n.steps));
             let changes = part(&c.changes, t.changes, next.map(|n| n.changes));
-            let cards = part(&c.cards, t.cards, next.map(|n| n.cards));
+            let shown = cards_view(app, part(&c.cards, t.cards, next.map(|n| n.cards)));
             json!({
                 "k": i + 1,
                 "text": t.text,
@@ -135,7 +135,9 @@ fn turns(app: &App, c: &Conversation, order: &[String]) -> Vec<Value> {
                 "steps": steps,
                 "replies": replies(msgs),
                 "changes": changes.iter().map(|ch| change_line(app, ch, order)).collect::<Vec<_>>(),
-                "cards": cards_view(app, cards),
+                "published": shown.iter().any(|c| c["kind"] == "published" || c["state"] == "approved"),
+                "asked": shown.iter().any(|c| c["state"] == "pending"),
+                "cards": shown,
                 "streaming": if last { c.streaming.as_str() } else { "" },
                 "running": last && c.running,
                 "question": if last { json!(c.question) } else { Value::Null },

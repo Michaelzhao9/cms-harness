@@ -20,9 +20,6 @@
 </form>
 <button type="button" class="ib only-floating js-only" aria-label="{{ '收起对话记录'|t }}" data-log-close>{{ i.icon("caret-down", 14) }}</button>
 </div>
-{% if chat.approval %}<form class="standing" data-standing method="post" action="/admin/chat/approval/revoke"><input type="hidden" name="csrf" value="{{ csrf }}">
-<span>{{ "这次对话里，助手改完的直接发布。"|t }}{% if chat.approval.via == "words" %}{{ "依据你说的「"|t }}{{ chat.approval.said }}{{ "」"|t }}{% endif %}</span>
-<button class="txt" type="submit">{{ "收回"|t }}</button></form>{% endif %}
 <div class="log" id="chat-log" data-log>
 {% include "chat_log.html" %}
 </div>

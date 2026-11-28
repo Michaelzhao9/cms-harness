@@ -570,6 +570,9 @@ fn step_label(name: &str, input: &Value) -> String {
         "list_timers" => "查看定时任务".into(),
         "set_timer" => format!("设置定时任务 {}", s("name")),
         "delete_timer" => format!("删除定时任务 {}", s("name")),
+        "list_routines" => "查看例行任务".into(),
+        "set_routine" => format!("设置例行任务 {}", s("name")),
+        "delete_routine" => format!("删除例行任务 {}", s("name")),
         crate::websearch::WEB_SEARCH => format!("搜索网页 {}", s("query")),
         crate::websearch::FETCH_PAGE => format!("读取网页 {}", s("url")),
         "search" => format!("搜索 {}", s("q")),
@@ -606,6 +609,7 @@ fn write_target(name: &str, input: &Value, result: &Value) -> Option<(String, Op
             .map(|k| (format!("setting:{}", if k == "name" { "site_name" } else { k }), None)),
         "set_member_login" => Some(("setting:member_login".into(), None)),
         "set_timer" | "delete_timer" => Some(("setting:timers".into(), None)),
+        "set_routine" | "delete_routine" => Some((format!("setting:{}", crate::routines::KEY), None)),
         "restore_version" | "discard_draft" => input["target"].as_str().map(|t| (t.to_string(), None)),
         _ => None,
     }

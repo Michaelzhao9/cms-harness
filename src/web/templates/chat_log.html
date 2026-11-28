@@ -78,7 +78,11 @@
 {%- endif %}
 {% if t.error %}<p class="note bad" role="alert">{{ t.error|t }}</p>{% endif %}
 {% if t.stopped %}<p class="stopped">{{ "已停下。说一声“继续”可以接着做。"|t }}</p>{% endif %}
-{% if t.ok and (t.steps or t.replies) %}<p class="ok">{{ i.icon("check", 14) }}{{ "这一轮做完了"|t }}{% if t.changes %}{{ "，改动都是草稿，发布后访客才看得到"|t }}{% endif %}{{ "。"|t }}</p>{% endif %}
+{% if t.ok and (t.steps or t.replies) %}<p class="ok">{{ i.icon("check", 14) }}{{ "这一轮做完了"|t }}{% if t.changes %}{% if t.published %}{{ "，已经上线"|t }}{% elif t.asked %}{{ "，改动等你同意后上线"|t }}{% else %}{{ "，改动都是草稿，发布后访客才看得到"|t }}{% endif %}{% endif %}{{ "。"|t }}</p>{% endif %}
 </div>
 {%- endfor %}
 {%- endif %}
+{#- A standing approval, under the latest turn where it is seen. -#}
+{% if chat.approval %}<form class="standing" data-standing method="post" action="/admin/chat/approval/revoke"><input type="hidden" name="csrf" value="{{ csrf }}">
+<span>{{ "这次对话里，助手改完的直接发布。"|t }}{% if chat.approval.via == "words" %}{{ "依据你说的「"|t }}{{ chat.approval.said }}{{ "」"|t }}{% endif %}</span>
+<button class="txt" type="submit">{{ "收回"|t }}</button></form>{% endif %}
