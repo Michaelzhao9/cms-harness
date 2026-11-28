@@ -112,6 +112,33 @@ async fn public_submissions_go_live_at_once_without_an_owner_and_are_rate_limite
     assert_eq!(post(&app, "/api/v1/content/notes", json!({"text": "又刷"}), None).await.0, StatusCode::TOO_MANY_REQUESTS);
 }
 
+/// A member is someone who signed up and can be shut out: their limit is shaped for real use (a teacher grading a
+/// class at a sitting, a chat), a burst of writes a minute and many in an hour. A flood still waits.
+#[tokio::test]
+async fn a_member_writes_as_real_use_needs_and_a_flood_waits() {
+    let app = app();
+    setup(&app, "public", "members");
+    let m = member(&app, "busy@example.com").await;
+    for i in 0..120 {
+        let (s, v) = post(&app, "/api/v1/content/notes", json!({"text": format!("第 {i} 条")}), Some(&m)).await;
+        assert_eq!(s, StatusCode::CREATED, "write {i}: {v}");
+    }
+    let (s, v) = post(&app, "/api/v1/content/notes", json!({"text": "太快"}), Some(&m)).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    assert!(v["error"].as_str().unwrap().contains("每分钟"), "it says which limit: {v}");
+    // A minute later the same member goes on.
+    app.conn().execute("UPDATE member_attempts SET at = datetime('now', '-2 minutes')", []).unwrap();
+    assert_eq!(post(&app, "/api/v1/content/notes", json!({"text": "接着写"}), Some(&m)).await.0, StatusCode::CREATED);
+    // The hour holds 2000.
+    let key: String = app.conn().query_row("SELECT key FROM member_attempts WHERE key LIKE 'submit:m:%' LIMIT 1", [], |r| r.get(0)).unwrap();
+    for _ in 0..1880 {
+        app.conn().execute("INSERT INTO member_attempts(key, at) VALUES (?1, datetime('now', '-30 minutes'))", [&key]).unwrap();
+    }
+    let (s, v) = post(&app, "/api/v1/content/notes", json!({"text": "一小时太多"}), Some(&m)).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    assert!(v["error"].as_str().unwrap().contains("每小时"), "{v}");
+}
+
 #[tokio::test]
 async fn create_rules_are_enforced() {
     let app = app();

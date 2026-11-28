@@ -88,8 +88,13 @@ pub enum Submitter {
     Public(String),
 }
 
+/// A visitor is anyone: a few writes an hour, by address.
 const PUBLIC_PER_HOUR: i64 = 20;
-const MEMBER_PER_HOUR: i64 = 60;
+/// A member signed up and can be shut out, so their writes are limited for real use, bursts and all (a teacher
+/// grading a class at a sitting, a chat): this many a minute, and an hour. (The shield's per-member request count,
+/// 240 a minute, sits above the minute's.)
+const MEMBER_PER_MINUTE: i64 = 120;
+const MEMBER_PER_HOUR: i64 = 2000;
 pub const MAX_SUBMIT_BYTES: usize = 64 * 1024;
 
 fn db(e: crate::db::Error) -> String {
@@ -138,17 +143,23 @@ pub fn submit(conn: &Connection, collection: &str, data: &Value, who: &Submitter
     Ok(id)
 }
 
-/// The rate-limit key and the history name of `who`; an error when they wrote too much within the hour.
+/// The rate-limit key and the history name of `who`; an error, saying which limit, when they wrote too much within
+/// the minute or the hour.
 fn throttle(conn: &Connection, who: &Submitter) -> Result<(String, String), String> {
-    let (key, limit, actor) = match who {
-        Submitter::Member(id) => (format!("submit:m:{id}"), MEMBER_PER_HOUR, format!("member:{id}")),
+    let (key, per_minute, per_hour, actor) = match who {
+        Submitter::Member(id) => (format!("submit:m:{id}"), MEMBER_PER_MINUTE, MEMBER_PER_HOUR, format!("member:{id}")),
         // The client address is only a rate-limit key, deleted within the hour; history just says 访客.
-        Submitter::Public(client) => (format!("submit:ip:{client}"), PUBLIC_PER_HOUR, "访客".to_string()),
+        Submitter::Public(client) => (format!("submit:ip:{client}"), PUBLIC_PER_HOUR, PUBLIC_PER_HOUR, "访客".to_string()),
     };
     conn.execute("DELETE FROM member_attempts WHERE at <= datetime('now', '-1 hour')", []).map_err(db)?;
-    let recent: i64 = conn.query_row("SELECT count(*) FROM member_attempts WHERE key = ?1", [&key], |r| r.get(0)).map_err(db)?;
-    if recent >= limit {
-        return Err("提交太频繁，请过一会儿再试。".into());
+    let (minute, hour): (i64, i64) = conn
+        .query_row("SELECT count(CASE WHEN at > datetime('now', '-1 minute') THEN 1 END), count(*) FROM member_attempts WHERE key = ?1", [&key], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(db)?;
+    if minute >= per_minute && per_minute < per_hour {
+        return Err(format!("提交太频繁：每分钟最多 {per_minute} 次，请过一会儿再试。"));
+    }
+    if hour >= per_hour {
+        return Err(format!("提交太频繁：每小时最多 {per_hour} 次，请过一会儿再试。"));
     }
     Ok((key, actor))
 }
