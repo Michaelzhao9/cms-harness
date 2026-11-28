@@ -264,7 +264,7 @@ async fn a_timer_fetches_from_a_service_and_saves_what_it_got() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_service_s_keys_sign_and_verify_and_never_leave_the_server() {
     let app = setup();
-    let data = |f: &str| std::fs::read_to_string(format!("tests/data/services/{f}")).unwrap();
+    let data = |f: &str| std::fs::read_to_string(format!("tests/keys/{f}")).unwrap();
     register(&app, &[("name", "pay"), ("base", "https://openapi.example.com/gateway.do"), ("auth", "none"), ("secret", "testsecret"), ("sign_key", &data("key.pkcs8.pem")), ("verify_key", &data("cert.pem"))]).unwrap();
     register(&app, &[("name", "pay1"), ("base", "https://openapi.example.com"), ("auth", "none"), ("sign_key", &data("key.pkcs1.pem")), ("verify_key", &data("pub.spki.pem"))]).unwrap();
     register(&app, &[("name", "aws"), ("base", "https://iam.amazonaws.com"), ("auth", "none"), ("secret", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY")]).unwrap();
@@ -311,7 +311,7 @@ async fn with_no_readers_a_run_calls_and_writes_on_its_one_connection() {
 async fn a_trial_run_sends_nothing_and_signs_nothing() {
     let app = setup();
     let (base, seen) = service().await;
-    register(&app, &[("name", "pay"), ("base", &format!("{base}/v1")), ("auth", "bearer"), ("secret", KEY), ("sign_key", &std::fs::read_to_string("tests/data/services/key.pkcs8.pem").unwrap())]).unwrap();
+    register(&app, &[("name", "pay"), ("base", &format!("{base}/v1")), ("auth", "bearer"), ("secret", KEY), ("sign_key", &std::fs::read_to_string("tests/keys/key.pkcs8.pem").unwrap())]).unwrap();
     function(&app, "_fn/refund.js", "export default function () {\n  const r = services.call('pay', '/echo', { json: { refund: 100 } });\n  return { r, h: services.hmac('pay', 'x'), s: services.sign('pay', 'x', 1) };\n}");
     let tried = ok(&app, &reader(), "run_function", json!({"path": "/_fn/refund", "method": "POST"}));
     assert_eq!((tried["body"]["r"]["trial"].as_bool(), tried["body"]["h"].as_str(), tried["body"]["s"].as_str()), (Some(true), Some(cms_harness::services::TRIAL), Some(cms_harness::services::TRIAL)), "{tried}");
