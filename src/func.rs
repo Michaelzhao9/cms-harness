@@ -574,31 +574,35 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
             None => Value::Null,
         }),
         "create" => {
-            let one = |data: &Value| -> Result<i64, String> {
-                let doc = access::clean(&def, fill_defaults(&def, normalize(&def, &json!({}), data)?)?);
-                crate::media::check_fields(uploads, &def, data)?;
-                access::unique(conn, &def, None, &doc)?;
-                access::check_live_relations(conn, &def, &doc)?;
-                let id: i64 = conn
-                    .query_row("INSERT INTO records(collection, published, owner, submitted_at) VALUES (?1, ?2, ?3, datetime('now')) RETURNING id", params![def.name, doc.to_string(), owner], |r| r.get(0))
-                    .map_err(db)?;
-                crate::routes::assign(conn, &def, id, &doc)?;
-                crate::media::note_uses(conn, id, Some(&doc.to_string()))?;
-                access::history(conn, &def, actor, id, Some(&doc.to_string()), None, "函数写入")?;
-                Ok(id)
-            };
-            match args[1].as_array() {
-                None => one(&args[1]).map(|id| json!(id)),
-                Some(many) if many.len() > MAX_MANY => Err(format!("db.create 一次最多写 {MAX_MANY} 条，收到的是 {} 条：分几次调用。", many.len())),
-                // A list is many records in one data call, all of them or none: the savepoint around a data call
-                // is kept whatever the call answers, so the ones before a refused record need one of their own.
-                Some(many) => {
-                    let all = conn.savepoint("hc_fn_many").map_err(db)?;
-                    let ids = many.iter().enumerate().map(|(i, data)| one(data).map_err(|e| format!("第 {} 条：{e}", i + 1))).collect::<Result<Vec<_>, _>>()?;
-                    all.release().map_err(db)?;
-                    Ok(json!(ids))
+            let many = args[1].as_array();
+            if let Some(many) = many.filter(|m| m.len() > MAX_MANY) {
+                return Err(format!("db.create 一次最多写 {MAX_MANY} 条，收到的是 {} 条：分几次调用。", many.len()));
+            }
+            // A list is many records in one data call, all of them or none, each checked as if the ones before it
+            // were written: the checks of them all first, then the writes together. The first refused is named.
+            let list = many.map_or(std::slice::from_ref(&args[1]), Vec::as_slice);
+            let (mut docs, mut refused) = (Vec::with_capacity(list.len()), None);
+            for data in list {
+                let doc = normalize(&def, &json!({}), data).and_then(|d| fill_defaults(&def, d)).map(|d| access::clean(&def, d));
+                match doc.and_then(|doc| crate::media::check_fields(uploads, &def, data).map(|()| doc)) {
+                    Ok(doc) => docs.push(doc),
+                    Err(e) => {
+                        refused = Some((docs.len(), e));
+                        break;
+                    }
                 }
             }
+            if let Some((i, e)) = access::check_new(conn, &def, &docs)?.or(refused) {
+                return Err(if many.is_some() { format!("第 {} 条：{e}", i + 1) } else { e });
+            }
+            if many.is_none() {
+                return access::insert_live(conn, &def, &docs, owner, actor, "函数写入").map(|ids| json!(ids[0]));
+            }
+            // The savepoint around a data call is kept whatever the call answers: a list's writes need one of their own.
+            let all = conn.savepoint("hc_fn_many").map_err(db)?;
+            let ids = access::insert_live(conn, &def, &docs, owner, actor, "函数写入")?;
+            all.release().map_err(db)?;
+            Ok(json!(ids))
         }
         "update" => {
             let id = id_of(&args[1])?;

@@ -17,7 +17,7 @@
 //! and `refresh` takes notes and reads their records in one statement: a note it takes is of a change it sees, and
 //! a change it does not see keeps its note. One `refresh` works at a time, so an older text never lands on a newer.
 
-use crate::db::{params, Connection, Engine};
+use crate::db::{params, params_from_iter, Connection, Engine};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
@@ -143,22 +143,22 @@ pub fn refresh(conn: &Connection) -> crate::db::Result<()> {
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<crate::db::Result<_>>()?;
-    for (id, published) in stale {
-        match published {
-            Some(doc) => conn.execute(
-                "INSERT INTO search(id, terms) VALUES (?1, ?2::tsvector) ON CONFLICT (id) DO UPDATE SET terms = excluded.terms",
-                params![id, tsvector(&terms(&text_of(&doc), false))],
-            )?,
-            None => conn.execute("DELETE FROM search WHERE id = ?1", [id])?,
-        };
+    // Many records to a statement: each statement is a trip to the server.
+    let (live, gone): (Vec<_>, Vec<_>) = stale.into_iter().partition(|(_, published)| published.is_some());
+    for some in live.chunks(500) {
+        let rows = (0..some.len()).map(|i| format!("(?{}, ?{}::tsvector)", 2 * i + 1, 2 * i + 2)).collect::<Vec<_>>().join(", ");
+        let values = some.iter().flat_map(|(id, doc)| [crate::db::Value::Integer(*id), crate::db::Value::Text(tsvector(&terms(&text_of(doc.as_deref().unwrap_or_default()), false)))]);
+        conn.execute(&format!("INSERT INTO search(id, terms) VALUES {rows} ON CONFLICT (id) DO UPDATE SET terms = excluded.terms"), params_from_iter(values))?;
+    }
+    for some in gone.chunks(1000) {
+        let list = (1..=some.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
+        conn.execute(&format!("DELETE FROM search WHERE id IN ({list})"), params_from_iter(some.iter().map(|(id, _)| *id)))?;
     }
     work.release()
 }
 
 /// Postgres: makes the index again from the published records, after rows were loaded with the triggers off.
 /// (SQLite's are never off: its index is right as soon as a row is in.)
-// ponytail: through `refresh`, so one statement for each record; write many records to a statement if moving a
-// large site takes too long.
 pub fn rebuild(conn: &Connection) -> crate::db::Result<()> {
     if conn.engine() == Engine::Sqlite {
         return Ok(());

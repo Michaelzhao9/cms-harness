@@ -375,6 +375,31 @@ pub fn check_unique(conn: &Connection, def: &CollectionDef, id: Option<i64>, doc
     Ok(())
 }
 
+/// For each of `values` (`None`: a record without one), whether a live record of `def` holds it in the unique field
+/// `f`: the lookup `check_unique` makes among live values, made for many values in one statement.
+pub fn held_live(conn: &Connection, def: &CollectionDef, f: &crate::schema::FieldDef, values: &[Option<crate::db::Value>]) -> Result<Vec<bool>, String> {
+    for (what, name) in [("集合名", &def.name), ("字段名", &f.name)] {
+        if !crate::schema::valid_name(name) {
+            return Err(format!("{what}“{name}”不合法，无法检查唯一性。"));
+        }
+    }
+    let given: Vec<crate::db::Value> = values.iter().flatten().cloned().collect();
+    if given.is_empty() {
+        return Ok(vec![false; values.len()]);
+    }
+    let on = crate::query::field(conn.engine(), "published", &f.name, crate::query::Kind::of(f));
+    let mut k = 0;
+    let mut column = |v: &Option<_>| match v {
+        None => "0".to_string(),
+        Some(_) => {
+            k += 1;
+            format!("EXISTS(SELECT 1 FROM records WHERE collection = '{}' AND {on} = ?{k})", def.name)
+        }
+    };
+    let sql = format!("SELECT {}", values.iter().map(&mut column).collect::<Vec<_>>().join(", "));
+    conn.query_row(&sql, given, |r| (0..values.len()).map(|i| r.get(i)).collect()).map_err(|e| format!("检查字段“{}”是否唯一失败：{e}", f.name))
+}
+
 /// Rewrites a collection's record drafts from its draft definition back to its live one, so the draft
 /// definition can be dropped. Refuses, naming the records, when one cannot go back.
 fn back_to_live(conn: &Connection, name: &str, doing: &str) -> Result<(), String> {
