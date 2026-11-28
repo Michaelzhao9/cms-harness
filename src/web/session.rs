@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 
 pub const COOKIE: &str = "hc_admin";
+/// The token a browser is left when it logs in, to be known by the next time (`auth::device_turn`).
+pub const DEVICE_COOKIE: &str = "hc_device";
 const MAX_AGE: i64 = 30 * 24 * 3600;
 
 pub const BAD_LOGIN: &str = "邮箱或密码不正确，请检查后重试。";
@@ -86,6 +88,16 @@ pub struct Attempt {
     rows: [i64; 2],
     /// How long the caller holds this attempt before it checks the password (see `auth::attempt`).
     pub wait: std::time::Duration,
+    /// The browser logged in to this account before (`auth::device_turn`): it did not wait in the email's line.
+    pub known: bool,
+    device: Option<String>,
+}
+
+impl Attempt {
+    /// The account this attempt is on, as `auth::remember_device` names it.
+    pub fn who(&self) -> Option<String> {
+        self.found.as_ref().map(|(id, _)| format!("admin:{id}"))
+    }
 }
 
 /// Checks the limits and counts this attempt as a failure up front, so concurrent attempts are all counted
@@ -93,20 +105,33 @@ pub struct Attempt {
 /// failed too often, with `auth::BUSY` when too many wait to try this email (see `auth::attempt`). The caller
 /// waits `Attempt::wait`, verifies outside the database lock, then calls `login_finish`.
 pub fn login_begin(conn: &Connection, email: &str, client_key: &str) -> Result<Attempt, String> {
+    login_begin_known(conn, email, client_key, None)
+}
+
+/// `login_begin`, from a browser that presents the token it was left the last time it logged in (`device`): when
+/// the token is this account's, the limits on strangers are not in its way (`auth::device_turn`).
+pub fn login_begin_known(conn: &Connection, email: &str, client_key: &str, device: Option<&str>) -> Result<Attempt, String> {
     let db = |e: crate::db::Error| format!("读取数据库失败：{e}");
     let email = auth::normalize_email(email);
     let (email_key, client_key) = (format!("email:{email}"), format!("ip:{client_key}"));
     conn.execute("DELETE FROM login_attempts WHERE at <= datetime('now', '-15 minutes')", []).map_err(db)?;
-    let (rows, wait) = match auth::attempt(conn, "login_attempts", &email_key, &client_key).map_err(db)? {
-        auth::Turn::Go { rows, wait } => (rows, wait),
-        auth::Turn::Locked => return Err(LOCKED.into()),
-        auth::Turn::Busy => return Err(auth::BUSY.into()),
-    };
-    let found = conn
+    let found: Option<(i64, String)> = conn
         .query_row("SELECT id, password_hash FROM admins WHERE lower(email) = ?1 ORDER BY id LIMIT 1", [&email], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
         .map_err(db)?;
-    Ok(Attempt { found, rows, wait })
+    let device = match &found {
+        Some((id, _)) => auth::device_turn(conn, &format!("admin:{id}"), device).map_err(db)?,
+        None => None,
+    };
+    let (rows, wait) = match &device {
+        Some(_) => ([0, 0], std::time::Duration::ZERO),
+        None => match auth::attempt(conn, "login_attempts", &email_key, &client_key).map_err(db)? {
+            auth::Turn::Go { rows, wait } => (rows, wait),
+            auth::Turn::Locked => return Err(LOCKED.into()),
+            auth::Turn::Busy => return Err(auth::BUSY.into()),
+        },
+    };
+    Ok(Attempt { found, rows, wait, known: device.is_some(), device })
 }
 
 /// Verified when the email is unknown, so both failures take the same time.
@@ -124,6 +149,9 @@ pub fn login_finish(conn: &Connection, email: &str, attempt: Attempt, ok: bool, 
     // A failure was already counted by `login_begin`.
     let Some((admin_id, _)) = attempt.found.filter(|_| ok) else { return Err(BAD_LOGIN.into()) };
     conn.execute("DELETE FROM login_attempts WHERE key = ?1 OR rowid IN (?2, ?3)", params![format!("email:{email}"), attempt.rows[0], attempt.rows[1]]).map_err(db)?;
+    if let Some(device) = &attempt.device {
+        auth::device_ok(conn, device).map_err(db)?;
+    }
     conn.execute("DELETE FROM admin_sessions WHERE expires_at <= datetime('now')", []).map_err(db)?;
     let prefs: String = conn.query_row("SELECT prefs FROM admins WHERE id = ?1", [admin_id], |r| r.get(0)).map_err(db)?;
     if parse_prefs(&prefs)["lang"].is_null() {
@@ -297,10 +325,18 @@ pub fn change_password(conn: &Connection, admin_id: i64, old: &str, new: &str, k
     }
     conn.execute("UPDATE admins SET password_hash = ?1 WHERE id = ?2", params![auth::hash_password(new), admin_id]).map_err(db)?;
     conn.execute("DELETE FROM admin_sessions WHERE admin_id = ?1 AND token_hash != ?2", params![admin_id, keep_token_hash]).map_err(db)?;
+    // Whoever had the old password may have had a browser the account was known by.
+    auth::forget_devices(conn, &format!("admin:{admin_id}")).map_err(db)?;
     Ok(())
 }
 
 /// The `Set-Cookie` value for a new session.
+/// The cookie that leaves a browser its token. Scripts cannot read it, another site cannot make the browser send
+/// it, and it goes back to one address only: the login it is for.
+pub fn device_cookie(token: &str, secure: bool) -> String {
+    format!("{DEVICE_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/admin/login; Max-Age={}{}", auth::DEVICE_DAYS * 24 * 3600, if secure { "; Secure" } else { "" })
+}
+
 pub fn session_cookie(token: &str, secure: bool) -> String {
     format!("{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={MAX_AGE}{}", if secure { "; Secure" } else { "" })
 }

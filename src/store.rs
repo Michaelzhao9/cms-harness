@@ -40,6 +40,9 @@ CREATE TABLE IF NOT EXISTS preview_tokens(token_hash TEXT PRIMARY KEY,
 CREATE TABLE IF NOT EXISTS login_attempts(key TEXT NOT NULL, at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE INDEX IF NOT EXISTS login_attempts_key ON login_attempts(key, at);
 CREATE INDEX IF NOT EXISTS login_attempts_at ON login_attempts(at);
+CREATE TABLE IF NOT EXISTS known_devices(id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT NOT NULL UNIQUE, who TEXT NOT NULL,
+  failures INTEGER NOT NULL DEFAULT 0, at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE INDEX IF NOT EXISTS known_devices_who ON known_devices(who);
 ";
 
 /// Opens the database at `target` (a SQLite file, or `postgres://…`) and makes it a CMS Harness database.

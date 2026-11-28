@@ -107,6 +107,65 @@ pub fn attempt(conn: &Connection, table: &str, email_key: &str, client_key: &str
     Ok(Turn::Go { rows, wait: std::time::Duration::from_secs(wait as u64) })
 }
 
+/// The same for a browser its account is known by (`device_turn`): a flood of guesses fills the line above with
+/// passwords to check, and the one that was here before does not stand behind them.
+pub static HASHING_KNOWN: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)));
+
+/// How many browsers an account is known by: the newest.
+const DEVICES: i64 = 10;
+/// How long a browser stays known after it was left its token.
+pub const DEVICE_DAYS: i64 = 180;
+
+/// A browser that logged in to this account before, taking its turn: the hash of its token when `token` is one the
+/// account `who` (`admin:<id>`, `member:<id>`) was left by `remember_device` and it has not been spent.
+///
+/// Such a browser does not stand in the email's line and is not held to its address's count (`attempt`): a flood
+/// of guesses at an email, from however many addresses, is made by browsers that never logged in, and must not
+/// keep out the one that did. The token is no key. The password is still asked, and this try is counted against
+/// the token here, before the password is looked at (so tries made at once are all counted); `device_ok` clears
+/// the count when the password was right. `MAX_FAILURES` wrong ones in all, however far apart, and the token is
+/// gone: whoever holds a stolen one gets that many guesses, fewer than a stranger with a few addresses.
+pub fn device_turn(conn: &Connection, who: &str, token: Option<&str>) -> crate::db::Result<Option<String>> {
+    let Some(token) = token.filter(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())) else { return Ok(None) };
+    let hash = key_hash(token);
+    let fresh = format!("token_hash = ?1 AND who = ?2 AND at > datetime('now', '-{DEVICE_DAYS} days')");
+    if conn.execute(&format!("UPDATE known_devices SET failures = failures + 1 WHERE {fresh} AND failures < {MAX_FAILURES}"), params![hash, who])? > 0 {
+        return Ok(Some(hash));
+    }
+    conn.execute("DELETE FROM known_devices WHERE token_hash = ?1 AND who = ?2", params![hash, who])?;
+    Ok(None)
+}
+
+/// The password was right: the tries counted against this browser's token (`device_turn`) are forgotten.
+pub fn device_ok(conn: &Connection, hash: &str) -> crate::db::Result<()> {
+    conn.execute("UPDATE known_devices SET failures = 0 WHERE token_hash = ?1", [hash]).map(drop)
+}
+
+/// A browser has just logged in to `who`: the token to leave it, to be known by next time. None when the one it
+/// presented is still good. Only the token's hash is kept, and an account keeps its newest few.
+pub fn remember_device(conn: &Connection, who: &str, presented: Option<&str>) -> crate::db::Result<Option<String>> {
+    conn.execute(&format!("DELETE FROM known_devices WHERE at <= datetime('now', '-{DEVICE_DAYS} days')"), [])?;
+    if let Some(hash) = presented.map(key_hash) {
+        if conn.prepare("SELECT 1 FROM known_devices WHERE token_hash = ?1 AND who = ?2")?.exists(params![hash, who])? {
+            return Ok(None);
+        }
+    }
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    let token = hex::encode(bytes);
+    conn.execute("INSERT INTO known_devices(token_hash, who) VALUES (?1, ?2)", params![key_hash(&token), who])?;
+    conn.execute(
+        &format!("DELETE FROM known_devices WHERE who = ?1 AND id NOT IN (SELECT id FROM known_devices WHERE who = ?1 ORDER BY id DESC LIMIT {DEVICES})"),
+        [who],
+    )?;
+    Ok(Some(token))
+}
+
+/// The account `who` is no longer known by any browser: its password was set anew, or it is gone.
+pub fn forget_devices(conn: &Connection, who: &str) -> crate::db::Result<()> {
+    conn.execute("DELETE FROM known_devices WHERE who = ?1", [who]).map(drop)
+}
+
 /// Emails are compared trimmed and lowercased.
 pub fn normalize_email(email: &str) -> String {
     email.trim().to_lowercase()
@@ -128,12 +187,14 @@ pub fn create_admin(conn: &Connection, email: &str, role: &str, password: Option
         }
     };
     let hash = hash_password(&password);
-    // A reset ends the admin's sessions. Older databases may hold mixed-case emails: reset that row
+    // A reset ends the admin's sessions, and no browser is known for the account any more (whoever had the old
+    // password may have had one). Older databases may hold mixed-case emails: reset that row
     // rather than adding a second admin. It also forgets failed logins, the address's own among them (they do
     // not say whose they were), so whoever was just given the password gets in at once.
     let saved = conn
         .execute("DELETE FROM login_attempts", [])
         .and_then(|_| conn.execute("DELETE FROM admin_sessions WHERE admin_id IN (SELECT id FROM admins WHERE lower(email) = ?1)", [&email]))
+        .and_then(|_| conn.execute("DELETE FROM known_devices WHERE who IN (SELECT 'admin:' || id FROM admins WHERE lower(email) = ?1)", [&email]))
         .and_then(|_| conn.execute("UPDATE admins SET password_hash = ?2, role = ?3 WHERE lower(email) = ?1", params![email, hash, role]))
         .and_then(|n| if n > 0 { Ok(n) } else { conn.execute("INSERT INTO admins(email, password_hash, role) VALUES(?1, ?2, ?3)", params![email, hash, role]) });
     saved.map_err(|e| format!("保存管理员「{email}」失败：{e}"))?;

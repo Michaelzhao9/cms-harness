@@ -19,8 +19,14 @@ within a week.
   - **Per email, all addresses together.** Never a lock. After 50 failures the email is slowed: one attempt on it
     is checked every 2 seconds, each waiting its turn, and an attempt whose turn is more than 30 seconds away is
     refused (429) without being counted. Guessing one password from any number of addresses is then held to one
-    try every 2 seconds (450 in 15 minutes), and whoever has the password still gets in when their turn comes.
-    While many addresses are guessing, the owner may wait up to half a minute or be asked to try again.
+    try every 2 seconds (450 in 15 minutes). A browser nobody knows waits in that line like the guesses do, and
+    under a sustained flood the line stays full and it is told to try again.
+  - **A browser that logged in before is known.** Each login leaves the browser a random token (`hc_device`,
+    `HttpOnly`, `SameSite=Strict`, sent only to `/admin/login`, 180 days; only its SHA-256 is stored, ten newest per
+    account). A login that presents this account's token skips both counts above and checks its password in a line
+    of its own, so a flood of guesses keeps out strangers but not the administrator's own browser. The token is no
+    key: the password is still asked, and five wrong passwords with it, however far apart, spend it. A new password
+    (on the command line, in settings, or changed by the admin) and removing an admin forget every browser.
   - A successful login clears the email's count. Setting an admin's password (`cms-harness admin <email>` on the
     command line, or a builder adding or resetting an admin in settings) clears every counted failure, so the
     new password works at once from any address.
@@ -53,6 +59,9 @@ within a week.
   nothing in the admin or the API's write tools.
 - Passwords: 10+ characters, Argon2id. Failed logins are limited as for admins: 5 per client address in 15 minutes,
   and an email is slowed past 50, never locked, so one member cannot be kept out by another who knows their email.
+  A member's browser that logged in before is known the same way (`hc_member_device`, `HttpOnly`, `SameSite=Lax`);
+  a client without cookies gets the token as `device` in the login answer and sends it back. Disabling a member
+  forgets their browsers.
   Also 10 sign-ups per client per hour, 20 public submissions per client and 60 per member per hour. Disabling a
   member ends their sessions.
 - A logged-in member who asks the content API for a collection they may not read gets 403; a visitor gets 401.

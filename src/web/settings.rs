@@ -410,6 +410,10 @@ pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<
             let n = conn
                 .execute("DELETE FROM admins WHERE id = ?1 AND (role != 'builder' OR (SELECT count(*) FROM admins WHERE role = 'builder') > 1)", [id])
                 .map_err(db)?;
+            if n > 0 {
+                // The number may be given to the next administrator: no browser of this one's is theirs.
+                crate::auth::forget_devices(&conn, &format!("admin:{id}")).map_err(db)?;
+            }
             let exists = conn.query_row("SELECT 1 FROM admins WHERE id = ?1", [id], |_| Ok(())).optional().map_err(db)?.is_some();
             match (n, exists) {
                 (0, true) => Err(LAST_BUILDER.to_string()),

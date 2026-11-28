@@ -30,6 +30,15 @@ fn cookie(token: &str, secure: bool) -> String {
     format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000{}", if secure { "; Secure" } else { "" })
 }
 
+/// The token a member's browser is left when it logs in, to be known by the next time (`auth::device_turn`).
+const DEVICE_COOKIE: &str = "hc_member_device";
+
+/// The cookie that leaves it. Scripts cannot read it. (It goes with every request, as the session's does: a
+/// member logs in at a page's form and through the API, and the cookie has one path.)
+fn device_cookie(token: &str, secure: bool) -> String {
+    format!("{DEVICE_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}", crate::auth::DEVICE_DAYS * 24 * 3600, if secure { "; Secure" } else { "" })
+}
+
 fn clear_cookie(secure: bool) -> String {
     format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}", if secure { "; Secure" } else { "" })
 }
@@ -55,8 +64,11 @@ fn status_of(e: &str) -> StatusCode {
     }
 }
 
-/// Runs sign-up or login: Ok(token) or Err(message), None when member login is off.
-async fn enter(app: &Shared, which: &str, f: &AccountForm, who: String) -> Option<Result<String, String>> {
+/// Runs sign-up or login: Ok((the session's token, a token to leave the browser when it has none that is good))
+/// or Err(message), None when member login is off. `device`: the token the browser was left before, if any.
+// ponytail: signing up leaves no token, only logging in does; leave one there too if members who never logged
+// in a second time are kept out by a flood.
+async fn enter(app: &Shared, which: &str, f: &AccountForm, who: String, device: Option<String>) -> Option<Result<(String, Option<String>), String>> {
     let (a, which) = (app.clone(), which.to_string());
     let (email, password, name) = (f.email.clone(), f.password.clone(), f.name.clone());
     fn failed<T>(e: tokio::task::JoinError) -> Option<Result<T, String>> {
@@ -66,10 +78,10 @@ async fn enter(app: &Shared, which: &str, f: &AccountForm, who: String) -> Optio
     // no lock and no thread.
     let mut begun = None;
     if which == "login" {
-        let (a, email, who) = (a.clone(), email.clone(), who.clone());
+        let (a, email, who, shown) = (a.clone(), email.clone(), who.clone(), device.clone());
         let attempt = tokio::task::spawn_blocking(move || {
             let conn = a.conn();
-            members::login_enabled(&conn, false).then(|| members::login_begin(&conn, &email, &who))
+            members::login_enabled(&conn, false).then(|| members::login_begin_known(&conn, &email, &who, shown.as_deref()))
         })
         .await;
         match attempt.unwrap_or_else(failed)? {
@@ -80,13 +92,21 @@ async fn enter(app: &Shared, which: &str, f: &AccountForm, who: String) -> Optio
             Err(e) => return Some(Err(e)),
         }
     }
-    // Argon2 is slow on purpose: never under the database lock, and only a few at a time.
-    let permit = crate::auth::HASHING.clone().acquire_owned().await;
+    // Argon2 is slow on purpose: never under the database lock, and only a few at a time. A browser the member is
+    // known by has a line of its own: not behind a flood's passwords.
+    let line: &std::sync::Arc<tokio::sync::Semaphore> = if begun.as_ref().is_some_and(|attempt| attempt.known) { &crate::auth::HASHING_KNOWN } else { &crate::auth::HASHING };
+    let permit = line.clone().acquire_owned().await;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         if let Some(attempt) = begun {
             let ok = crate::auth::verify_password(attempt.found.as_ref().map_or(members::dummy_hash(), |f| f.1.as_str()), &password);
-            return Some(members::login_finish(&a.conn(), &email, attempt, ok));
+            let member = attempt.who();
+            // Two statements: the connection is held to the end of the one that takes it.
+            let done = members::login_finish(&a.conn(), &email, attempt, ok);
+            return Some(done.map(|token| {
+                let left = member.and_then(|member| crate::auth::remember_device(&a.conn(), &member, device.as_deref()).ok().flatten());
+                (token, left)
+            }));
         }
         if !members::login_enabled(&a.conn(), false) {
             return None;
@@ -96,7 +116,7 @@ async fn enter(app: &Shared, which: &str, f: &AccountForm, who: String) -> Optio
             Err(e) => return Some(Err(e)),
         };
         let hash = crate::auth::hash_password(&password);
-        Some(members::signup_finish(&a.conn(), &email, &hash, &name))
+        Some(members::signup_finish(&a.conn(), &email, &hash, &name).map(|token| (token, None)))
     })
     .await
     .unwrap_or_else(failed)
@@ -117,11 +137,12 @@ pub async fn form(
     if which != "login" && which != "signup" {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match enter(&app, &which, &f, client(&headers, peer)).await {
+    match enter(&app, &which, &f, client(&headers, peer), session::cookie_value(&headers, DEVICE_COOKIE)).await {
         None => StatusCode::NOT_FOUND.into_response(),
-        Some(Ok(token)) => {
+        Some(Ok((token, left))) => {
             let next = site::safe_next(&f.next);
-            ([(header::SET_COOKIE, cookie(&token, addr.secure()))], Redirect::to(if next.is_empty() { "/" } else { &next })).into_response()
+            let resp = ([(header::SET_COOKIE, cookie(&token, addr.secure()))], Redirect::to(if next.is_empty() { "/" } else { &next })).into_response();
+            leaving(resp, left, addr.secure())
         }
         Some(Err(e)) => {
             let a = app.clone();
@@ -131,6 +152,14 @@ pub async fn form(
             tokio::task::spawn_blocking(move || site::account_page(&a, &a.conn(), &which, form, status, lang)).await.unwrap_or_else(|e| e.to_string().into_response())
         }
     }
+}
+
+/// `resp`, also leaving the browser the token it is to be known by (`left`), when there is one to leave.
+fn leaving(mut resp: Response, left: Option<String>, secure: bool) -> Response {
+    if let Some(Ok(cookie)) = left.map(|token| device_cookie(&token, secure).parse()) {
+        resp.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    resp
 }
 
 async fn logout_form(app: Shared, addr: Address, headers: HeaderMap) -> Response {
@@ -173,15 +202,25 @@ pub async fn api(
             let v: Value = serde_json::from_slice(&body).unwrap_or_default();
             let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
             let f = AccountForm { email: s("email"), password: s("password"), name: s("name"), next: String::new() };
-            match enter(&app, &which, &f, client(&headers, peer)).await {
+            // What the client was left the last time it logged in: a browser's cookie, or `device` in the body
+            // from a client that keeps no cookies.
+            let device = v["device"].as_str().map(String::from).or_else(|| session::cookie_value(&headers, DEVICE_COOKIE));
+            match enter(&app, &which, &f, client(&headers, peer), device).await {
                 None => not_found(),
-                Some(Ok(token)) => {
+                Some(Ok((token, left))) => {
                     let a = app.clone();
                     let me = tokio::task::spawn_blocking(move || members::from_token(&a.conn(), &token).map(|m| (members::member_json(&m), token))).await.ok().flatten();
                     match me {
                         // A page's script never needs the token: only a client that asks for it gets it, and no cookie.
-                        Some((m, token)) if v["session"] == "token" => ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "ok": true, "member": m, "token": token }))).into_response(),
-                        Some((m, token)) => ([(header::SET_COOKIE, cookie(&token, addr.secure()))], Json(json!({ "ok": true, "member": m }))).into_response(),
+                        // The same goes for what it is to be known by next time: `device`, to send back with a login.
+                        Some((m, token)) if v["session"] == "token" => {
+                            let mut answer = json!({ "ok": true, "member": m, "token": token });
+                            if let Some(left) = left {
+                                answer["device"] = json!(left);
+                            }
+                            ([(header::CACHE_CONTROL, "no-store")], Json(answer)).into_response()
+                        }
+                        Some((m, token)) => leaving(([(header::SET_COOKIE, cookie(&token, addr.secure()))], Json(json!({ "ok": true, "member": m }))).into_response(), left, addr.secure()),
                         None => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": "登录后没找到这个会员。" }))).into_response(),
                     }
                 }
