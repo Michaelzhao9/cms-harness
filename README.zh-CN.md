@@ -281,7 +281,7 @@ export default function (req) {
 }
 ```
 
-- 数据：`db.query(集合, {filter, sort, limit, offset, search, owner})`、`db.get(集合, 编号)`、`db.create(集合, 数据)`、`db.update(集合, 编号, 数据)`、`db.delete(集合, 编号)`。给 `db.create` 一个数组就一次写多条（最多 500 条，只算一次数据读写，全部写入或一条都不写），返回编号的数组。`db.query` 返回 `{items, total, more}`；传 `total: false` 就不数总数，返回 `{items, more}`，集合很大时快得多。读写的是线上的数据，写入立即生效，和别的写入一样要通过字段校验，历史里记在 `fn:<文件>` 名下。函数不受集合访问规则的限制：谁能做什么，由函数自己判断。
+- 数据：`db.query(集合, {filter, sort, limit, offset, search, owner})`、`db.get(集合, 编号)`、`db.create(集合, 数据)`、`db.update(集合, 编号, 数据)`、`db.delete(集合, 编号)`。给 `db.create` 一个数组就一次写多条（最多 500 条，只算一次数据读写，全部写入或一条都不写），返回编号的数组。写入照样算在这次运行的半秒里：SQLite 上 500 条很快，Postgres 上每条一两毫秒，一次运行大约写得下两百条。`db.query` 返回 `{items, total, more}`；传 `total: false` 就不数总数，返回 `{items, more}`，集合很大时快得多。读写的是线上的数据，写入立即生效，和别的写入一样要通过字段校验，历史里记在 `fn:<文件>` 名下。函数不受集合访问规则的限制：谁能做什么，由函数自己判断。
 - 会员：`members.get(编号)` 返回这个会员的 `id`、`email`、`name` 和属性，`members.set(编号, {kind: "teacher"})` 设属性（值写 `null` 是去掉）；会员是谁（邮箱、名字、密码）函数改不了。
 - 汇总：`db.aggregate(集合, {filter, group_by, sum, avg, min, max})`。分组时一次列 100 组（`group_limit` 最多 1000），`group_total` 是一共有多少组，没列完用 `group_offset` 接着取。
 - 通知：`notify("库存不足：" + item)` 发到 **设置 → 通知** 里接好的群，一次运行最多 5 条；运行不算数（出错、试运行）就不发。
