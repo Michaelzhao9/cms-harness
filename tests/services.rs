@@ -127,7 +127,7 @@ async fn a_function_calls_a_service_and_never_sees_its_key() {
     let app = setup();
     let (base, seen) = service().await;
     register(&app, &[("name", "echo"), ("base", &format!("{base}/v1")), ("auth", "bearer"), ("secret", KEY)]).unwrap();
-    register(&app, &[("name", "maps"), ("base", &format!("{base}/v1")), ("auth", "query"), ("param", "key"), ("secret", KEY)]).unwrap();
+    register(&app, &[("name", "maps"), ("base", &format!("{base}/v1")), ("auth", "query"), ("param", "key"), ("secret", "map+key/0123==")]).unwrap();
     register(&app, &[("name", "plain"), ("base", &format!("{base}/v1")), ("auth", "header"), ("param", "X-Api-Key"), ("secret", KEY)]).unwrap();
     function(&app, "_fn/ask.js", "export default function () {\n  const r = services.call('echo', '/echo', { query: { city: '上海' }, headers: { 'X-Trace': 't1', Authorization: 'mine' }, json: { hi: 1 } });\n  const m = services.call('maps', '/echo', { query: { q: 'a b' } });\n  services.call('plain', '/echo');\n  const p = services.call('echo', '/leak');\n  return { r, m, p: { text: p.text, echo: p.headers['x-echo'] } };\n}");
     publish_all(&app);
@@ -141,14 +141,14 @@ async fn a_function_calls_a_service_and_never_sees_its_key() {
     assert_eq!(first["headers"]["authorization"], format!("Bearer {KEY}"), "the server put the key on, over what the script wrote");
     assert_eq!((first["headers"]["x-trace"].as_str(), first["headers"]["content-type"].as_str()), (Some("t1"), Some("application/json")));
     assert!(first["query"].as_str().unwrap().contains("city=%E4%B8%8A%E6%B5%B7"));
-    assert!(sent[1]["query"].as_str().unwrap().contains(&format!("key={KEY}")), "{}", sent[1]);
+    assert!(sent[1]["query"].as_str().unwrap().contains("key=map%2Bkey%2F0123%3D%3D"), "{}", sent[1]);
     assert_eq!(sent[2]["headers"]["x-api-key"], KEY);
 
     // What came back is the service's answer, with the key taken out wherever it was repeated.
     assert_eq!((v["r"]["status"].as_i64(), v["r"]["ok"].as_bool(), v["r"]["body"]["path"].as_str()), (Some(200), Some(true), Some("/v1/echo")), "{v}");
     assert_eq!(v["r"]["body"]["headers"]["authorization"], "Bearer ***");
     assert_eq!((v["p"]["text"].as_str(), v["p"]["echo"].as_str()), (Some("you sent \"Bearer ***\""), Some("Bearer ***")), "an answer that repeats the key: {v}");
-    assert!(!v.to_string().contains(KEY), "the script never had the key: {v}");
+    assert!(!v.to_string().contains(KEY) && !v.to_string().contains("map%2Bkey") && !v.to_string().contains("map+key"), "the script never had the key, as typed or as sent: {v}");
     // Every call is in the function's log.
     let log = ok(&app, &reader(), "function_log", json!({"path": "/_fn/ask"}));
     assert!(log.to_string().contains("services.call echo POST /echo → 200"), "{log}");

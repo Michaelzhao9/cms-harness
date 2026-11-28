@@ -404,7 +404,7 @@ async fn the_system_prompt_ties_admin_screens_to_site_features() {
     let system = m.seen.lock().unwrap()[0].2.clone();
     assert!(system.contains("需要时必须有，不需要时必须没有"));
     assert!(system.contains("set_view") && system.contains("delete_view"));
-    assert!(system.contains("完全独立运行"));
+    assert!(system.contains("services.call") && system.contains("不要往外部平台推送或同步"), "outside services only through what a builder registered");
 }
 
 #[tokio::test(flavor = "multi_thread")]

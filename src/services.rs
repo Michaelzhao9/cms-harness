@@ -418,7 +418,14 @@ pub fn call(conn: &Connection, data_dir: &Path, args: &Value) -> Result<Value, S
         _ => {}
     }
     hidden.extend(secret.clone());
+    // As it went into the address, too: an answer that quotes the request quotes it so.
+    if let ("query", Some(key)) = (s.auth.as_str(), &secret) {
+        let mut q = reqwest::Url::parse("x:/").expect("a url");
+        q.query_pairs_mut().append_pair("k", key);
+        hidden.extend(q.query().and_then(|t| t.strip_prefix("k=")).map(String::from));
+    }
     hidden.retain(|h| h.len() >= 4);
+    hidden.sort_by_key(|h| std::cmp::Reverse(h.len()));
     let sent = block(send(url, method, headers, body))?;
     let (status, got, bytes) = sent?;
     // Whatever repeats the key back (an echo, an error that quotes the request) does not hand it to the script.
