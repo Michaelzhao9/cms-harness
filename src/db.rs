@@ -642,6 +642,15 @@ impl Connection {
         self.prepare(sql)?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
     }
 
+    /// Whether an index of this name is there.
+    pub fn has_index(&self, name: &str) -> bool {
+        let sql = match self.inner {
+            Inner::Sqlite(_) => "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1",
+            Inner::Postgres(_) => "SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?1",
+        };
+        self.prepare(sql).and_then(|mut s| s.exists([name])).unwrap_or(false)
+    }
+
     /// Lets SQL name single rows of a table that has no key, as `rowid`: SQLite numbers every row so; a Postgres
     /// table is given a column of that name. (After the table's own columns, so nothing else sees it.)
     pub fn number_rows(&self, table: &str) -> Result<()> {

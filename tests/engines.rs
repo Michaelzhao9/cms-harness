@@ -142,8 +142,8 @@ fn members_are_found_whatever_the_case_typed() {
     conn.execute("INSERT INTO members(email, password_hash, name) VALUES ('alice@test', 'x', 'Bob'), ('carol@test', 'x', '张三')", []).unwrap();
     let found = |q: &str| cms_harness::members::list(&conn, None, Some(q), 50, 0).unwrap()["total"].as_i64().unwrap();
     assert_eq!((found("bob"), found("ALICE"), found("张"), found("@TEST"), found("dave")), (1, 1, 1, 2, 0));
-    // A wildcard typed is dropped; a backslash is a character looked for, and there is none.
-    assert_eq!((found("%"), found("B%o_"), found("\\")), (2, 1, 0));
+    // A wildcard or a backslash typed is a character looked for, on both engines, and there is none.
+    assert_eq!((found("%"), found("B%o_"), found("\\")), (0, 0, 0));
 }
 
 #[test]

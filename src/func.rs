@@ -462,7 +462,7 @@ pub fn trial(conn: &Connection, path: &str, method: Option<&str>, query: Option<
     let member = match (member_id, as_member) {
         (Some(_), Some(_)) => return Err("member 和 member_id 只给一个：member_id 是已有的会员，member 是一个假想的会员。".into()),
         (Some(id), None) => Some(crate::members::by_id(conn, id).map(|m| crate::members::member_json(&m)).ok_or_else(|| format!("没有编号为 {id} 的会员（或者已停用）：用 list_members 看有哪些；还没有会员时，用 member 给一个假想的会员，比如 {{\"kind\": \"teacher\"}}。"))?),
-        (None, Some(m)) if m.is_object() => Some(m),
+        (None, Some(m)) if m.is_object() => Some(crate::members::tried(conn, &m)),
         (None, Some(_)) => return Err("member 是一个对象，写上这个会员的属性，比如 {\"email\": \"t@example.com\", \"kind\": \"teacher\"}。".into()),
         (None, None) => None,
     };

@@ -50,9 +50,10 @@ pub fn load(conn: &Connection, preview: bool) -> Vec<End> {
     serde_json::from_value(changes::setting(conn, KEY, preview)).unwrap_or_default()
 }
 
-/// The 端 a site path (without its leading slash) is in, when it is in one.
+/// The 端 a site path (without its leading slash) is in, when it is in one. Read as the routes read a request:
+/// `/%74eacher/…` is `/teacher/…`.
 pub fn of<'a>(ends: &'a [End], rel: &str) -> Option<&'a End> {
-    let first = rel.split('/').next().unwrap_or_default();
+    let first = crate::routes::decode(rel.split('/').next().unwrap_or_default());
     ends.iter().find(|e| e.name == first)
 }
 
@@ -61,14 +62,15 @@ pub fn closed(ends: &[End], rel: &str) -> bool {
     of(ends, rel).is_some_and(|e| e.enter != "public")
 }
 
-/// What `member` (as `members::member_json` gives them; none: a visitor) meets at a live path. A condition that
-/// cannot be judged keeps the door shut.
+/// What `member` (as `members::member_json` gives them; none: a visitor) meets at a live path. A condition is
+/// only ever asked of a member: `member.kind == null` and `1 == 1` are true of nobody at all, and a visitor
+/// still goes to log in. A condition that cannot be judged keeps the door shut.
 pub fn door(conn: &Connection, ends: &[End], rel: &str, member: Option<&Value>) -> Door {
     let Some(end) = of(ends, rel).filter(|e| e.enter != "public") else { return Door::Open };
-    match (crate::rules::member_allows(conn, &end.enter, member), member) {
-        (Ok(true), _) => Door::Open,
-        (_, None) => Door::Login,
-        (_, Some(_)) => Door::Refused,
+    let Some(member) = member else { return Door::Login };
+    match crate::rules::member_allows(conn, &end.enter, Some(member)) {
+        Ok(true) => Door::Open,
+        _ => Door::Refused,
     }
 }
 

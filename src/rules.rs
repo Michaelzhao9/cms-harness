@@ -374,7 +374,8 @@ fn compile_for(engine: Engine, def: Option<&CollectionDef>, rule: &str, member: 
     match rule {
         "public" => return word(truth_word(engine, true), vec![]),
         "none" => return word(truth_word(engine, false), vec![]),
-        "members" => return word("(?1 IS NOT NULL)", vec![id]),
+        // Whoever is logged in: a member tried out before they exist (`check_page`) may have no id.
+        "members" => return word("(?1 IS NOT NULL)", vec![member.map_or(Sql::Null, |_| Sql::Integer(1))]),
         // The column, not `record.owner`: a collection may have a field of that name.
         "owner" if def.is_some() && row => return word("(owner = ?1)", vec![id]),
         "owner" => return Err("这里不能用 owner：owner 说的是一条已有的记录是谁提交的，这里还没有记录。".into()),

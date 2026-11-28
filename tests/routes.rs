@@ -172,3 +172,33 @@ async fn publishing_never_leaves_a_dead_link() {
     let e = err(&app, &builder(), "publish", json!({ "note": "x", "targets": ["file:about.html"] }));
     assert!(e.contains("file:about.html 链接到"), "{e}");
 }
+
+#[tokio::test]
+async fn publishing_checks_a_detail_template_as_the_page_of_a_record() {
+    let app = app();
+    let shop = |name: &str, read: &str| {
+        ok(&app, &builder(), "create_collection", json!({ "name": name, "title": name, "read": read, "note": "建",
+            "fields": [{ "name": "name", "title": "名称", "type": "text" }, { "name": "price", "title": "价格", "type": "number" }] }));
+    };
+    // A template that only makes sense with a record in hand: `money` needs a number.
+    let detail = "<!doctype html><html lang=\"zh\"><head><meta name=\"viewport\" content=\"width=device-width\"><title>{{ item.name }}</title></head><body><h1>{{ item.name }}</h1><b>{{ item.price|money(\"CNY\") }}</b></body></html>";
+    shop("products", "public");
+    write(&app, "products/_item.html", detail);
+    ok(&app, &builder(), "create_record", json!({ "collection": "products", "note": "x", "data": { "name": "Snare", "price": 128 } }));
+    // No record yet, and one nobody outside may open: there is no page to check.
+    shop("gifts", "public");
+    write(&app, "gifts/_item.html", detail);
+    shop("costs", "private");
+    write(&app, "costs/_item.html", detail);
+    ok(&app, &builder(), "create_record", json!({ "collection": "costs", "note": "x", "data": { "name": "Rent", "price": 9000 } }));
+
+    let seen = ok(&app, &reader(), "check_page", json!({ "path": "/products/snare" }));
+    assert_eq!((seen["ok"].as_bool(), seen["title"].as_str()), (Some(true), Some("Snare")), "{seen}");
+    publish_all(&app);
+    assert!(fetch(&app, "/products/snare").await.2.contains("128"), "what the check passed is what is live");
+
+    // A detail template that breaks on its records still stops the publish, by name.
+    write(&app, "products/_item.html", "<h1>{{ item.name }}</h1><b>{{ item.weight|money(\"CNY\") }}</b>");
+    let e = err(&app, &builder(), "publish", json!({ "note": "改坏了" }));
+    assert!(e.contains("file:products/_item.html"), "{e}");
+}

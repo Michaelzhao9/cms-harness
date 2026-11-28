@@ -281,3 +281,22 @@ fn a_function_is_tried_as_a_member_who_does_not_exist_yet_and_meets_the_door() {
     assert_eq!(r["status"], 401, "{r}");
     assert!(err(&app, &reader(), "run_function", json!({"path": "/teacher/_fn/who", "member": {"kind": "teacher"}, "member_id": 1})).contains("member"));
 }
+
+#[test]
+fn a_trial_run_filters_a_collection_whose_index_is_not_made_yet() {
+    let app = app();
+    // Only a draft: a field's index is made when the collection is published.
+    ok(&app, &builder(), "create_collection", json!({"name": "signups", "title": "报名", "note": "x",
+        "fields": [{"name": "event", "title": "活动", "type": "number", "index": true}, {"name": "who", "title": "谁", "type": "text"}]}));
+    file(&app, "_fn/count.js", "export default function () { db.create('signups', { event: 1, who: '小王' }); db.create('signups', { event: 2, who: '小李' });\n  return db.query('signups', { filter: { event: 1 }, sort: '-event' }); }");
+    let r = ok(&app, &reader(), "run_function", json!({"path": "/_fn/count"}));
+    assert_eq!((r["status"].as_i64(), r["error"].as_str(), r["body"]["total"].as_i64()), (Some(200), None, Some(1)), "{r}");
+    assert_eq!(r["body"]["items"][0]["who"], "小王", "{r}");
+
+    // Live, with a field the draft has only now marked for filtering: the same.
+    notes(&app);
+    ok(&app, &builder(), "update_collection", json!({"name": "notes", "change_fields": [{"name": "text", "index": true}], "note": "x"}));
+    file(&app, "_fn/find.js", "export default function () { db.create('notes', { text: '找我' }); return db.query('notes', { filter: { text: '找我' } }); }");
+    let r = ok(&app, &reader(), "run_function", json!({"path": "/_fn/find"}));
+    assert_eq!((r["status"].as_i64(), r["error"].as_str(), r["body"]["total"].as_i64()), (Some(200), None, Some(1)), "{r}");
+}

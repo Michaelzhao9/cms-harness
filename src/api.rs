@@ -216,7 +216,7 @@ fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(Stri
         Err(e) => return (false, Err((StatusCode::NOT_FOUND, e))),
     };
     let public = def.access.is_public();
-    let scope = match crate::access::read_scope(conn, &def, viewer) {
+    let scope = match crate::access::read_scope(conn, &def, viewer, None) {
         Ok(s) => s,
         Err(e) => return (false, Err((StatusCode::INTERNAL_SERVER_ERROR, e))),
     };
