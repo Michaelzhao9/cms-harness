@@ -207,7 +207,8 @@ Builders manage structure, keys, admins, the model, skills and where notificatio
 The database is a choice for the whole environment, made when the server starts. Everything in the environment (every surface, the admin, the API, backups) is on the one that was chosen.
 
 - **SQLite** (the default): nothing to set. The database is one file, `<HC_DATA>/harness.db`. One server uses a data folder: a second one started on it stops and says another is using it. The commands (`backup`, `admin`, `key`, …) work beside a running server.
-- **Postgres**: set `HC_DATABASE_URL=postgres://user:password@host:5432/database`. Postgres 14 or newer. The database must exist; the tables are made on the first start. There is no TLS on this connection yet, so keep the server and Postgres on one machine or one private network.
+- **Postgres**: set `HC_DATABASE_URL=postgres://user:password@host:5432/database`. Postgres 14 or newer. The database must exist; the tables are made on the first start.
+- **TLS to Postgres**: add `sslmode` to the address, as libpq reads it. `?sslmode=verify-full` encrypts and checks that the server's certificate is signed by someone trusted and carries the host name in the address; `verify-ca` checks the signature but not the name; `require` encrypts without checking; `prefer` encrypts when the server can, else goes on in plain; `disable` is plain. Without `sslmode` the connection is plain, as before: keep the server and Postgres on one machine or one private network then. The certificate is checked against the roots browsers trust (built in), or against your own CA with `&sslrootcert=/path/ca.crt` (then `require` checks the signature too, as libpq does); a certificate that signs itself can be given there as it is. The name must be in the certificate's subjectAltName, as browsers require; a name only in its CN is not read. Every connection (the writer, the readers, conversion, backup) is opened the same way.
 
 **Changing over is the environment's own job.** Start the server with `HC_DATABASE_URL` pointing at an empty Postgres database while the data folder still holds the SQLite file, and it copies everything across before it serves: content, drafts, history, accounts, sessions, settings. It says on stderr what it is doing, how many rows went, and how long it took. The search index is made again, row counts are compared table by table, and it all happens in one transaction: if anything fails, Postgres is left empty, the SQLite file is untouched, and the server stops and says why. Afterwards the SQLite file is kept as `harness.before-postgres-<time>.db`, which nothing opens again. Any command does this, not only the server, so `cms-harness admin` on a new Postgres does not start a second, empty site. Uploads stay where they are, in the data folder. Once it has moved, starting without `HC_DATABASE_URL` does not open an empty site: the server stops and says the environment is on Postgres now.
 
@@ -405,7 +406,7 @@ Every key can read. Changing structure, screens, site files and notes needs `str
 | `HC_PORT` | `4200` | port |
 | `HC_DATA` | `data` | data folder, uploads included (`/data` in the Docker image) |
 | `HC_DB` | `<HC_DATA>/harness.db` | database file (SQLite) |
-| `HC_DATABASE_URL` | unset | `postgres://user:password@host:port/database` puts the whole environment on Postgres instead of the SQLite file |
+| `HC_DATABASE_URL` | unset | `postgres://user:password@host:port/database` puts the whole environment on Postgres instead of the SQLite file; add `?sslmode=verify-full` (and `&sslrootcert=/path/ca.crt` for your own CA) for TLS |
 | `HC_READERS` | one for each core, 8 at most | how many read-only database connections answer pages and API reads, beside the one that writes; `0` for none (everything then shares the one connection) |
 | `HC_ORIGIN` | `http://127.0.0.1:<port>` | the public address, exactly as the browser shows it |
 | `HC_SITE_NAME` | `CMS Harness` | the name until one is set in Settings |
@@ -415,7 +416,7 @@ Every key can read. Changing structure, screens, site files and notes needs `str
 | `HC_FETCH_ALLOW_PRIVATE` | unset | `1` lets the chat's page reading and notifications reach private addresses (for a deployment inside its own network) |
 | `LLM_PROVIDER` `LLM_API_KEY` `LLM_MODEL` `LLM_BASE_URL` | unset | the chat model; overrides Settings |
 
-With nginx, add `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` and `proxy_set_header Host $host;` so rate limits tell visitors apart. Caddy does this by default. The server does not compress what it sends; the proxy does. nginx's `gzip on;` compresses only HTML until told more: add `gzip_types application/json text/css text/javascript image/svg+xml;` so functions, the API, styles and scripts are compressed too. Caddy's `encode` compresses all of them (answers over 512 bytes).
+With nginx, add `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` and `proxy_set_header Host $host;` so rate limits tell visitors apart. Caddy does this by default. The server compresses what it sends itself: pages, styles, scripts, JSON (the API, functions), XML and SVG over 1 KB go out gzipped to browsers that ask, a cached page from a copy compressed once. Pictures, fonts, uploads, backups and the admin chat's event stream go as they are. A proxy in front has nothing left to compress; nginx and Caddy leave an answer that is already compressed alone.
 </details>
 
 ## 🔒 Security

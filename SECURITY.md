@@ -37,6 +37,9 @@ within a week.
   https, and lasts 30 days. Logout deletes it and ends the chat conversation.
 - Every state-changing admin request is a POST with the session's CSRF token, and POSTs whose `Origin` is not the
   admin's address are refused. GET never changes anything.
+- Answers are compressed (gzip, text over 1 KB), admin pages included. Reading a secret such as the CSRF token out
+  of compressed sizes (BREACH) takes another site making a signed-in browser fetch the page over and over: the
+  session cookie is `SameSite=Strict` (a member's is `Lax`), so requests another site's page makes carry neither.
 - Builders manage structure, keys, admins, the model and skills; editors write and publish content.
 - Admin pages send `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; …` with no inline
   scripts or styles, plus `X-Frame-Options`, `Referrer-Policy` and `X-Content-Type-Options`; HSTS on https.
@@ -283,7 +286,15 @@ Postgres database `HC_DATABASE_URL` points at.
 - **`cms-harness convert postgres://…` takes an address as an argument.** Like any argument it is in your shell's
   history and in the machine's process list while the command runs. Run it where that is acceptable, and the
   command itself does not repeat the address in what it prints.
-- **No TLS yet** between the server and Postgres: keep them on one machine or one private network.
+- **TLS to Postgres is what the address says** (`sslmode`, as libpq reads it). `verify-full` encrypts and checks
+  that the certificate is signed by a root the server trusts (the roots browsers trust, built in, or the file
+  `sslrootcert` names) and carries the host name in the address (in its subjectAltName); `verify-ca` checks the
+  signature only; `require` and `prefer` encrypt without checking, so they keep out someone who listens but not
+  someone who stands in between and answers; with `sslrootcert`, `require` checks as `verify-ca` does, as libpq's
+  does. An address without `sslmode` is plain, as before: keep the server and Postgres on one machine or one
+  private network then. A certificate that signs itself is trusted when `sslrootcert` holds that very
+  certificate; its dates are not checked then. The password is sent with SCRAM inside TLS, without channel
+  binding.
 - **Values are written into the SQL text** on Postgres (escaped by this project, not sent apart as parameters).
   If you turn on statement logging in Postgres, its log will hold what the statements hold, password hashes and
   the chat model's key included.

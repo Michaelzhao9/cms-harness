@@ -7,6 +7,7 @@ pub mod canvas;
 pub mod chat;
 pub mod content;
 pub mod func;
+pub mod gzip;
 pub mod session;
 pub mod settings;
 pub mod sheet;

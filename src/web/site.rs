@@ -272,6 +272,9 @@ impl Visit<'_> {
                 }
             }
             resp.headers_mut().insert("x-cms-cache", HeaderValue::from_static("hit"));
+            if let Some(gz) = hit.gz {
+                resp.extensions_mut().insert(super::gzip::Gzipped(gz));
+            }
             return Ok(resp);
         }
         for name in candidates(rel) {
@@ -382,7 +385,8 @@ impl Visit<'_> {
         };
         // A validator, so the browser revalidates instead of downloading again.
         let etag = format!("\"{}\"", &hex::encode(Sha256::digest(&body))[..16]);
-        if self.mode == Mode::Live && self.if_none_match.as_deref() == Some(etag.as_str()) {
+        // The gzip copy goes out with the same validator made weak (`W/`): either matches.
+        if self.mode == Mode::Live && self.if_none_match.as_deref().map(|v| v.trim_start_matches("W/")) == Some(etag.as_str()) {
             return Ok(self.finish((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response(), None));
         }
         Ok(self.finish(([(header::CONTENT_TYPE, site::content_type(name)), (header::ETAG, etag.as_str())], body).into_response(), None))
@@ -529,7 +533,9 @@ impl Visit<'_> {
             let mut deps = rendered.deps;
             deps.extend(candidates(rel).into_iter().map(|c| format!("f:{c}")));
             let headers = resp.headers().iter().filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string()))).collect();
-            self.app.cache.put(self.conn, key, deps, status.as_u16(), headers, body.into_bytes());
+            if let Some(gz) = self.app.cache.put(self.conn, key, deps, status.as_u16(), headers, body.into_bytes()) {
+                resp.extensions_mut().insert(super::gzip::Gzipped(gz));
+            }
             resp.headers_mut().insert("x-cms-cache", HeaderValue::from_static("miss"));
         }
         resp

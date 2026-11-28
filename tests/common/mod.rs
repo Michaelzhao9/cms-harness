@@ -29,7 +29,7 @@ fn temp_dir() -> std::path::PathBuf {
     dir
 }
 
-fn app_on(conn: cms_harness::db::Connection) -> Shared {
+pub fn app_on(conn: cms_harness::db::Connection) -> Shared {
     App::new(store::setup(conn).unwrap(), temp_dir(), "http://127.0.0.1:4200".into(), "测试站".into())
 }
 

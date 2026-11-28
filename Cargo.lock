@@ -274,6 +274,7 @@ dependencies = [
  "argon2",
  "axum",
  "base64 0.22.1",
+ "flate2",
  "futures-util",
  "hex",
  "http-body-util",
@@ -286,12 +287,15 @@ dependencies = [
  "reqwest",
  "rquickjs",
  "rusqlite",
+ "rustls",
  "schemars",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tokio-rustls",
  "tower",
+ "webpki-roots",
  "zip",
 ]
 
