@@ -202,17 +202,19 @@ fn build(def: &CollectionDef, q: &Query, live: bool) -> Result<(&'static str, St
     Ok((col, wh, params))
 }
 
-/// `records`, pinned to the first filtered (else sorted) field's index in the live view: SQLite otherwise prefers `records_collection`.
-fn from(def: &CollectionDef, q: &Query, live: bool) -> String {
-    let field = q.filters.iter().map(|f| &f.0).chain(q.sort.as_ref().map(|s| &s.0)).find(|f| *f != "id");
-    match field {
-        Some(f) if live && def.field(f).is_some() => format!("records INDEXED BY \"hc:{}:{f}\"", def.name),
-        _ => "records".into(),
-    }
+/// The index the live view is pinned to, the first filtered (else sorted) field's: SQLite otherwise prefers `records_collection`.
+fn pinned(def: &CollectionDef, q: &Query, live: bool) -> Option<String> {
+    let field = q.filters.iter().map(|f| &f.0).chain(q.sort.as_ref().map(|s| &s.0)).find(|f| *f != "id")?;
+    (live && def.field(field).is_some()).then(|| format!("hc:{}:{field}", def.name))
+}
+
+/// `records`, pinned to `index` when there is one.
+fn from(index: Option<&str>) -> String {
+    index.map_or_else(|| "records".into(), |i| format!("records INDEXED BY \"{i}\""))
 }
 
 /// The page query and its parameters (limit and offset last). Fails only on filters or sorts the definition does not allow.
-fn page_sql(def: &CollectionDef, q: &Query, live: bool) -> Result<(String, Vec<Sql>), String> {
+fn page_sql(def: &CollectionDef, q: &Query, live: bool, index: Option<&str>) -> Result<(String, Vec<Sql>), String> {
     let (col, wh, mut params) = build(def, q, live)?;
     let order = match &q.sort {
         None => "id DESC".to_string(),
@@ -225,23 +227,27 @@ fn page_sql(def: &CollectionDef, q: &Query, live: bool) -> Result<(String, Vec<S
     params.push(Sql::Integer(q.limit));
     params.push(Sql::Integer(q.offset));
     Ok((
-        format!("SELECT id, published IS NOT NULL, draft IS NOT NULL, draft_deleted, {col} FROM {} WHERE {wh} ORDER BY {order} LIMIT ? OFFSET ?", from(def, q, live)),
+        format!("SELECT id, published IS NOT NULL, draft IS NOT NULL, draft_deleted, {col} FROM {} WHERE {wh} ORDER BY {order} LIMIT ? OFFSET ?", from(index)),
         params,
     ))
 }
 
 /// The SQL `run` uses for the live view. Panics if the query was not checked (`parse_params` / `parse_filter` do that).
 pub fn live_sql(def: &CollectionDef, q: &Query) -> (String, Vec<Sql>) {
-    page_sql(def, q, true).expect("query was checked against the definition")
+    page_sql(def, q, true, pinned(def, q, true).as_deref()).expect("query was checked against the definition")
 }
 
 pub fn run(conn: &Connection, def: &CollectionDef, q: &Query, live: bool) -> Result<(Vec<Row>, i64), String> {
     check_page(q)?;
     let (_, wh, params) = build(def, q, live)?;
-    let (sql, page_params) = page_sql(def, q, live)?;
+    // A field's index is made at publish, and a trial run asks the live view through a draft's definition: the
+    // index is named only once it is there.
+    // ponytail: one schema lookup per pinned query; remember the made indexes per publish if it shows in a profile.
+    let index = pinned(def, q, live).filter(|i| conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1", [i], |_| Ok(())).is_ok());
+    let (sql, page_params) = page_sql(def, q, live, index.as_deref())?;
     let err = |e: rusqlite::Error| format!("查询集合“{}”失败：{e}", def.name);
     let total: i64 = conn
-        .query_row(&format!("SELECT count(*) FROM {} WHERE {wh}", from(def, q, live)), params_from_iter(&params), |r| r.get(0))
+        .query_row(&format!("SELECT count(*) FROM {} WHERE {wh}", from(index.as_deref())), params_from_iter(&params), |r| r.get(0))
         .map_err(err)?;
     let mut stmt = conn.prepare(&sql).map_err(err)?;
     let rows = stmt

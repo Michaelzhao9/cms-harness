@@ -255,6 +255,15 @@ pub fn member_json(m: &Member) -> Value {
     out
 }
 
+/// A member to try a page or a function as (`check_page`, `run_function`): exactly what was given, laid over
+/// what is stored when `id` names a member, so a door, a rule and a template are all asked about one person.
+pub fn tried(conn: &Connection, given: &Value) -> Value {
+    match given["id"].as_i64().and_then(|id| by_id(conn, id)) {
+        Some(m) => crate::access::merged(&member_json(&m), given),
+        None => given.clone(),
+    }
+}
+
 /// Sets attributes on a member: the given keys change, a null removes one, the rest stay. At once, like
 /// disabling a member: accounts are not drafts.
 pub fn set_data(conn: &Connection, id: i64, patch: &Value) -> Result<Value, String> {
@@ -292,9 +301,10 @@ pub fn list(conn: &Connection, status: Option<&str>, query: Option<&str>, limit:
             return Err("status 只能是 active 或 disabled。".into());
         }
     }
-    let like = query.map(|q| format!("%{}%", q.trim().replace(['%', '_'], ""))).filter(|q| q != "%%");
+    // What was typed is matched as it is: `_` and `%` are LIKE's wildcards and a common part of an address.
+    let like = query.map(str::trim).filter(|q| !q.is_empty()).map(|q| format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
     let limit = limit.clamp(1, 200);
-    let filter = "(?1 IS NULL OR status = ?1) AND (?2 IS NULL OR email LIKE ?2 OR name LIKE ?2)";
+    let filter = "(?1 IS NULL OR status = ?1) AND (?2 IS NULL OR email LIKE ?2 ESCAPE '\\' OR name LIKE ?2 ESCAPE '\\')";
     let total: i64 = conn.query_row(&format!("SELECT count(*) FROM members WHERE {filter}"), params![status, like], |r| r.get(0)).map_err(db)?;
     let mut st = conn
         .prepare(&format!("SELECT id, email, name, status, created_at, last_login, data FROM members WHERE {filter} ORDER BY id DESC LIMIT ?3 OFFSET ?4"))

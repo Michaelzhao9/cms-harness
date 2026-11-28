@@ -16,6 +16,14 @@ pub enum Viewer {
     Anon,
 }
 
+impl Viewer {
+    /// Who a page's `member` is (as `members::member_json` gives them; none: a visitor). A member a page is
+    /// tried as before they exist may have no id: still a member, who owns nothing.
+    pub fn of(member: Option<&Value>) -> Viewer {
+        member.filter(|m| m.is_object()).map_or(Viewer::Anon, |m| Viewer::Member(m["id"].as_i64().unwrap_or(0)))
+    }
+}
+
 /// What `viewer` may read: None when nothing; Some(None) for every live record; Some(Some(id)) for the records
 /// member `id` owns.
 pub fn read_filter(access: &Access, viewer: Viewer) -> Option<Option<i64>> {
@@ -47,14 +55,16 @@ impl Scope {
 }
 
 /// What `viewer` may read of `def`: `None` when nothing. A read rule never says "nothing" up front: it is
-/// asked of every record, a visitor included (a rule may open some records to everyone).
-pub fn read_scope(conn: &Connection, def: &CollectionDef, viewer: Viewer) -> Result<Option<Scope>, String> {
+/// asked of every record, a visitor included (a rule may open some records to everyone). `member` is the
+/// viewer as the caller already has them (a page's `member`, who may be someone tried out and not stored);
+/// without it a member is looked up.
+pub fn read_scope(conn: &Connection, def: &CollectionDef, viewer: Viewer, member: Option<&Value>) -> Result<Option<Scope>, String> {
     if let (Some(rule), false) = (&def.access.read_rule, viewer == Viewer::Key) {
-        let member = match viewer {
-            Viewer::Member(id) => crate::members::by_id(conn, id).map(|m| crate::members::member_json(&m)),
+        let stored = match (member, viewer) {
+            (None, Viewer::Member(id)) => crate::members::by_id(conn, id).map(|m| crate::members::member_json(&m)),
             _ => None,
         };
-        return crate::rules::compile(Some(def), rule, member.as_ref(), None).map(|rule| Some(Scope::Rule(rule)));
+        return crate::rules::compile(Some(def), rule, member.or(stored.as_ref()), None).map(|rule| Some(Scope::Rule(rule)));
     }
     Ok(read_filter(&def.access, viewer).map(|owner| owner.map_or(Scope::All, Scope::Owner)))
 }
@@ -238,7 +248,7 @@ fn permitted(
 }
 
 /// `base` with the keys of `over` written on top.
-fn merged(base: &Value, over: &Value) -> Value {
+pub(crate) fn merged(base: &Value, over: &Value) -> Value {
     let mut out = base.clone();
     if let (Some(out), Some(over)) = (out.as_object_mut(), over.as_object()) {
         out.extend(over.iter().map(|(k, v)| (k.clone(), v.clone())));

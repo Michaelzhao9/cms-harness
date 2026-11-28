@@ -111,14 +111,15 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
 /// The draft of the page (or file) at `path`, as the preview renders it: (status, body). For `check_page`, which
 /// looks at what was just written without a browser.
 pub fn draft(app: &App, conn: &Connection, path: &str) -> (u16, Vec<u8>) {
-    draft_as(app, conn, path, None)
+    draft_as(app, conn, path, &[], None)
 }
 
-/// `draft`, as a member would see the page (`member` as templates get it): a member who need not exist, so a
-/// page behind a login can be looked at before anything is published and anyone has signed up.
-pub fn draft_as(app: &App, conn: &Connection, path: &str, member: Option<Value>) -> (u16, Vec<u8>) {
+/// `draft`, asked for with a query and as a member would see the page (`member` as templates get it): a member
+/// who need not exist, so a page behind a login can be looked at before anything is published and anyone has
+/// signed up.
+pub fn draft_as(app: &App, conn: &Connection, path: &str, query: &[(String, String)], member: Option<Value>) -> (u16, Vec<u8>) {
     use futures_util::FutureExt;
-    let v = Visit { app, conn, mode: Mode::Preview, base: "", path, query: &[], if_none_match: None, framers: "'self'".into(), member, lang: crate::i18n::Lang::Zh,
+    let v = Visit { app, conn, mode: Mode::Preview, base: "", path, query, if_none_match: None, framers: "'self'".into(), member, lang: crate::i18n::Lang::Zh,
         admin_url: "/admin".into(), host: String::new(), accept_language: String::new(), site: Default::default() };
     let resp = v.respond();
     let status = resp.status().as_u16();
@@ -281,7 +282,7 @@ impl Visit<'_> {
         }
         // A record's page, or a link that names a record (`/_r/<id>`): found by its collection's address pattern;
         // an old or non-canonical address redirects to where the record is now.
-        let viewer = self.member.as_ref().and_then(|m| m["id"].as_i64()).map_or(crate::access::Viewer::Anon, crate::access::Viewer::Member);
+        let viewer = crate::access::Viewer::of(self.member.as_ref());
         let segments: Vec<String> = rel.trim_end_matches('/').split('/').map(crate::routes::decode).collect();
         let found = match segments.as_slice() {
             [r, id] if r == "_r" => match id.parse::<i64>().ok().and_then(|id| crate::routes::by_id_in(self.conn, self.mode, id, viewer, self.current().as_ref())) {
@@ -613,7 +614,9 @@ fn preview_map(conn: &Connection, base: &str) -> String {
 
 /// The page's links to other site pages moved under the language prefix (`/en`): `href` on `<a>` and `<area>`,
 /// `action` on `<form>`. Left alone: links marked `hreflang` (a language switch), links already under a language,
-/// files (a last segment with a dot, like `/style.css`) and the server's own paths.
+/// files (a last segment with a dot, like `/style.css`) and the addresses the server itself answers on, which
+/// have no language: its own paths, functions (`…/_fn/…`) and whatever a form posts to (`/<collection>/new`,
+/// `/account/…`), since a page only ever answers GET.
 fn localize_links(html: &str, prefix: &str, codes: &[&str]) -> String {
     let mut out = String::with_capacity(html.len() + 256);
     let mut rest = html;
@@ -648,7 +651,12 @@ fn localize_links(html: &str, prefix: &str, codes: &[&str]) -> String {
             "form" => Some("action"),
             _ => None,
         };
-        match attr.filter(|_| !tag.to_ascii_lowercase().contains("hreflang")) {
+        // Not moved: a language switch, and what a form posts to (`method=post`, quoted or not).
+        let stays = |tag: &str| {
+            let lower = tag.to_ascii_lowercase();
+            lower.contains("hreflang") || (name == "form" && lower.replace(['"', '\'', ' '], "").contains("method=post"))
+        };
+        match attr.filter(|_| !stays(tag)) {
             Some(attr) => out.push_str(&localize_tag(tag, attr, prefix, codes)),
             None => out.push_str(tag),
         }
@@ -675,7 +683,7 @@ fn localize_tag(tag: &str, attr: &str, prefix: &str, codes: &[&str]) -> String {
     let bare = path.split(['?', '#']).next().unwrap_or_default();
     let first = bare.trim_start_matches('/').split('/').next().unwrap_or_default();
     let last = bare.rsplit('/').next().unwrap_or_default();
-    if !site_path(&path) || codes.contains(&first) || last.contains('.') {
+    if !site_path(&path) || codes.contains(&first) || last.contains('.') || crate::func::is_fn_path(bare.trim_matches('/')) {
         return tag.to_string();
     }
     let moved = if slash == "/" { prefix.to_string() } else { prefix.replace('/', "&#x2f;") };

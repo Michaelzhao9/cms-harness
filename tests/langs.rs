@@ -206,3 +206,31 @@ async fn links_written_in_templates_stay_in_the_language() {
     let (_, zh) = fetch(&app, "/about", None).await;
     assert!(zh.contains("<a href=\"/about?x=1#top\">") && zh.contains("action=\"/search\""), "{zh}");
 }
+
+#[tokio::test]
+async fn what_a_form_posts_to_is_the_servers_own_address_in_every_language() {
+    let app = app();
+    languages(&app);
+    ok(&app, &builder(), "set_member_login", json!({ "enabled": true, "note": "登录" }));
+    ok(&app, &builder(), "create_collection", json!({ "name": "messages", "title": "留言", "create": "public", "note": "建",
+        "fields": [{ "name": "name", "title": "名字", "type": "text" }] }));
+    write(&app, "contact.html", "<form method=\"post\" action=\"/messages/new\"><input type=\"hidden\" name=\"next\" value=\"{{ request.path }}\"><input name=\"name\"></form>\
+        <form action=\"/account/logout\" method=POST></form><form action=\"/_fn/find\"></form><a href=\"/_fn/export\">导出</a>\
+        <form action=\"/search\"></form><a href=\"/account/login\">登录</a>");
+    publish_all(&app);
+    let (s, en) = fetch(&app, "/en/contact", None).await;
+    assert_eq!(s, StatusCode::OK, "{en}");
+    // Addresses the server answers on have no language; pages a visitor goes to do.
+    for kept in ["action=\"/messages/new\"", "value=\"/en/contact\"", "action=\"/account/logout\"", "action=\"/_fn/find\"", "href=\"/_fn/export\"",
+                 "action=\"/en/search\"", "href=\"/en/account/login\""] {
+        assert!(en.contains(kept), "{kept}: {en}");
+    }
+    // The form goes through, and the visitor is back on the page they were on, in their language.
+    let (s, h, body) = post_form(&app, "/messages/new", None, &[("name", "Li"), ("next", "/en/contact")]).await;
+    assert_eq!(s, StatusCode::SEE_OTHER, "{body}");
+    assert_eq!(h[header::LOCATION], "/en/contact?sent=1");
+    // The built-in login page too.
+    let (s, login) = fetch(&app, "/en/account/login", None).await;
+    assert_eq!(s, StatusCode::OK, "{login}");
+    assert!(login.contains("action=\"/account/login\""), "{login}");
+}

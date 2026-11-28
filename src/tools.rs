@@ -285,7 +285,8 @@ struct CreateCollection {
     /// Who may read live records: public, members (logged-in members), owner (each member their own), private
     /// (default), or a condition that is asked of every record and filters every list, such as
     /// "record.open == true or record.owner == member.id or member.kind == 'teacher'". A collection read by a
-    /// condition has no record pages and is not searched for visitors.
+    /// condition has no record pages and is left out of search for every visitor and member, whatever the
+    /// condition would let them see: only an API key (and this `search` tool) finds its records.
     read: Option<String>,
     /// Who may add records from the site, live at once: none (default), members, public, or a condition on the
     /// member and what is sent, such as "member.kind == 'student' and data.class == member.class" (data.<field>;
@@ -1047,10 +1048,11 @@ struct SetMemberLogin {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CheckPage {
-    /// The page's address: "/" is the home page, "/about" is about.html.
+    /// The page's address: "/" is the home page, "/about" is about.html. A query may follow: "/news?page=2".
     path: String,
     /// See the page as this member would (the `member` its template gets): any attributes you like, such as
-    /// {"name": "王老师", "kind": "teacher", "class": 3}. The member need not exist. Left out: a visitor.
+    /// {"name": "王老师", "kind": "teacher", "class": 3}. The member need not exist; with the `id` of one who
+    /// does, what is stored about them is filled in under what you give. Left out: a visitor.
     member: Option<Value>,
 }
 
@@ -1068,7 +1070,8 @@ struct RunFunction {
     /// Run as this member (req.member); leave out for a visitor.
     member_id: Option<i64>,
     /// Run as a member who need not exist (req.member), with any attributes: {"email": "t@example.com",
-    /// "kind": "teacher"}. For trying things before anyone has signed up. Give this or member_id, not both.
+    /// "kind": "teacher"}. For trying things before anyone has signed up. With the `id` of a member who does
+    /// exist, what is stored about them is filled in under what you give. Give this or member_id, not both.
     member: Option<Value>,
 }
 

@@ -282,7 +282,9 @@ pub fn language_groups(conn: &Connection, langs: &crate::langs::Languages) -> Re
         }
         groups.push(g);
     }
-    // Record pages: each language's own address, where the record is in that language.
+    // Record pages: each language's own address, where the record is in that language. Not the ones inside an 端
+    // only members may enter (`public_paths` leaves those out of the page files above).
+    let ends = crate::ends::load(conn, false);
     for (def, _) in crate::routes::routable_public(conn) {
         let rows: Vec<(i64, String, Option<String>)> = conn
             .prepare("SELECT id, published, updated_at FROM records WHERE collection = ?1 AND published IS NOT NULL ORDER BY id")
@@ -294,7 +296,8 @@ pub fn language_groups(conn: &Connection, langs: &crate::langs::Languages) -> Re
             let mut g = vec![];
             for l in &langs.list {
                 let cur = crate::langs::Current::new(langs, &l.code, l.domain.is_some());
-                if let Some(p) = crate::routes::url_for_in(conn, Mode::Live, &def, id, &doc, Some(&cur)) {
+                let open = |p: &String| !crate::ends::closed(&ends, p.strip_prefix(&cur.prefix).unwrap_or(p).trim_start_matches('/'));
+                if let Some(p) = crate::routes::url_for_in(conn, Mode::Live, &def, id, &doc, Some(&cur)).filter(open) {
                     g.push((l.code.clone(), p, at.clone()));
                 }
             }
@@ -393,9 +396,9 @@ pub fn visible_def(conn: &Connection, mode: Mode, name: &str, viewer: crate::acc
 
 /// `visible_def` for the pages' own lists, where a read rule applies record by record: the definition with what
 /// `viewer` may see of it.
-pub fn visible_scope(conn: &Connection, mode: Mode, name: &str, viewer: crate::access::Viewer) -> Result<Option<(CollectionDef, crate::access::Scope)>, String> {
+pub fn visible_scope(conn: &Connection, mode: Mode, name: &str, viewer: crate::access::Viewer, member: Option<&Value>) -> Result<Option<(CollectionDef, crate::access::Scope)>, String> {
     match any_def(conn, mode, name)? {
-        Some(d) => Ok(crate::access::read_scope(conn, &d, viewer)?.map(|scope| (d, scope))),
+        Some(d) => Ok(crate::access::read_scope(conn, &d, viewer, member)?.map(|scope| (d, scope))),
         None => Ok(None),
     }
 }
@@ -447,8 +450,10 @@ struct Server<'c> {
     /// Marks of changed site files the render loaded.
     files_changed: Vec<usize>,
     asks: usize,
-    /// Whose access rules apply: the logged-in member on the live site, else an anonymous visitor.
+    /// Whose access rules apply: the page's member, else an anonymous visitor.
     viewer: crate::access::Viewer,
+    /// That member as the page has them, attributes included: read rules are asked about exactly this person.
+    member: Option<Value>,
     /// What the render read, for the page cache: `f:<path>`, `c:<collection>`, `records`.
     deps: std::collections::BTreeSet<String>,
     /// Hand edits (`canvas`) as this render's mode sees them; loaded on first need.
@@ -521,7 +526,7 @@ impl Server<'_> {
     /// language (a collection set to hide untranslated ones) are still counted.
     fn count(&mut self, name: &str, filter: &Value) -> Result<i64, String> {
         use crate::query::{Query, Status};
-        let Some((def, scope)) = visible_scope(self.conn, self.mode, name, self.viewer)? else { return Ok(0) };
+        let Some((def, scope)) = visible_scope(self.conn, self.mode, name, self.viewer, self.member.as_ref())? else { return Ok(0) };
         let filters = if filter.is_null() { vec![] } else { crate::query::parse_filter(&def, filter)? };
         let live = self.mode == Mode::Live;
         let status = if live { vec![] } else { vec![Status::Draft, Status::Changed, Status::Published] };
@@ -532,7 +537,7 @@ impl Server<'_> {
 
     fn records(&mut self, name: &str, filter: &Value, sort: Option<String>, limit: i64, offset: i64, id: Option<i64>) -> Result<Vec<Rec>, String> {
         use crate::query::{Op, Query, Status};
-        let Some((def, scope)) = visible_scope(self.conn, self.mode, name, self.viewer)? else {
+        let Some((def, scope)) = visible_scope(self.conn, self.mode, name, self.viewer, self.member.as_ref())? else {
             // Members-only content for a visitor who is not logged in: nothing, rather than a broken page.
             return match any_def(self.conn, self.mode, name)? {
                 Some(d) if matches!(d.access.read, crate::schema::Read::Members | crate::schema::Read::Owner) => Ok(vec![]),
@@ -868,8 +873,9 @@ pub struct Rendered {
 /// `search(q, collection?, limit?)` (published records this visitor may read, each with `_collection` and `_snippet`). Lookups run on
 /// `conn`, the caller's connection, so a render inside the publish transaction sees what is about to go live.
 pub fn render(conn: &Connection, uploads: &std::path::Path, mode: Mode, page: &str, ctx: Value) -> Result<Rendered, String> {
-    let viewer = ctx["member"]["id"].as_i64().map_or(crate::access::Viewer::Anon, crate::access::Viewer::Member);
-    let mut server = Server { conn, uploads, mode, page: page.to_string(), order: None, files_changed: vec![], asks: 0, viewer, deps: Default::default(),
+    let member = Some(ctx["member"].clone()).filter(Value::is_object);
+    let viewer = crate::access::Viewer::of(member.as_ref());
+    let mut server = Server { conn, uploads, mode, page: page.to_string(), order: None, files_changed: vec![], asks: 0, viewer, member, deps: Default::default(),
         lang: serde_json::from_value(ctx["_site_lang"].clone()).ok(), canvas: None };
     let (tx, rx) = mpsc::channel::<Line>();
     // minijinja functions must be 'static, so they cannot borrow the connection: the render runs on a scoped
@@ -1057,11 +1063,30 @@ pub fn check_live(conn: &Connection, problems: &mut Vec<String>) -> Result<(), S
     let fail = |e: rusqlite::Error| format!("读取站点文件失败：{e}");
     let mut stmt = conn.prepare("SELECT path FROM site_files WHERE published IS NOT NULL ORDER BY path").map_err(fail)?;
     let paths: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
+    let record_pages = crate::routes::routable_public(conn);
     for path in paths {
-        let result = if ext(&path) == "html" {
-            let ctx = json!({ "request": { "path": format!("/{path}"), "query": {} }, "member": null });
-            // Whether it renders, not what it looks like: a picture's size is not looked up.
-            render(conn, std::path::Path::new(""), Mode::Live, &path, ctx).map(|_| ())
+        let ctx = json!({ "request": { "path": format!("/{path}"), "query": {} }, "member": null });
+        // Whether it renders, not what it looks like: a picture's size is not looked up.
+        let renders = |ctx: Value| render(conn, std::path::Path::new(""), Mode::Live, &path, ctx).map(|_| ());
+        let result = if path == "_item.html" || path.ends_with("/_item.html") {
+            // A detail template is never a page of its own: it is rendered as the site renders it, as the page
+            // of a record a visitor may open, and not at all while there is none.
+            // ponytail: the first record of each collection it serves; every record if one bad record matters.
+            let mut result = Ok(());
+            for (def, _) in record_pages.iter().filter(|(_, template)| *template == path) {
+                let first: Option<i64> = conn
+                    .query_row("SELECT id FROM records WHERE collection = ?1 AND published IS NOT NULL ORDER BY id LIMIT 1", [&def.name], |r| r.get(0))
+                    .optional()
+                    .map_err(fail)?;
+                if let Some(id) = first {
+                    let mut ctx = ctx.clone();
+                    ctx["route"] = json!({ "collection": def.name, "id": id });
+                    result = result.and(renders(ctx));
+                }
+            }
+            result
+        } else if ext(&path) == "html" {
+            renders(ctx)
         } else if is_script(&path) {
             let source = file(conn, Mode::Live, &path)?.unwrap_or_default();
             transpile(&path, &source).map(|_| ())

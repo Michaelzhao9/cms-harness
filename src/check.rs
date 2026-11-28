@@ -79,10 +79,15 @@ pub fn page(app: &App, conn: &Connection, path: &str, member: Option<&Value>) ->
     if member.is_some_and(|m| !m.is_object()) {
         return Err("member 是一个对象，写上这个会员的属性，比如 {\"name\": \"王老师\", \"kind\": \"teacher\"}。".into());
     }
-    let (status, body) = crate::web::site::draft_as(app, conn, path, member.cloned());
-    let mut out = inspect(app, conn, path, status, &String::from_utf8_lossy(&body));
+    // As a browser asks: the page is found by the path, and the query is the template's to read.
+    let (at, query) = path.split_once('?').unwrap_or((path, ""));
+    // One person for the template, for the rules its lists pass and for the door.
+    let member = member.map(|m| crate::members::tried(conn, m));
+    let (status, body) = crate::web::site::draft_as(app, conn, at, &crate::web::func::pairs(query), member.clone());
+    let mut out = inspect(app, conn, at, status, &String::from_utf8_lossy(&body));
+    out["path"] = json!(path);
     // What the 端 this page is in will say to this visitor or member once it is live.
-    out["door"] = json!(match crate::ends::door(conn, &crate::ends::load(conn, true), path.trim_start_matches('/'), member) {
+    out["door"] = json!(match crate::ends::door(conn, &crate::ends::load(conn, true), at.trim_start_matches('/'), member.as_ref()) {
         crate::ends::Door::Open => "open",
         crate::ends::Door::Login => "login",
         crate::ends::Door::Refused => "refused",

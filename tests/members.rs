@@ -263,3 +263,17 @@ async fn a_no_referrer_page_on_the_site_can_still_post_its_forms() {
     assert_eq!(s, StatusCode::FORBIDDEN);
     assert!(body.contains("预览框"));
 }
+
+#[tokio::test]
+async fn the_member_search_reads_what_a_person_types_as_it_is() {
+    let app = app();
+    login_on(&app);
+    for email in ["sales_reader@example.com", "sales.writer@example.com", "salesxreader@example.com"] {
+        signup(&app, email).await;
+    }
+    let found = |q: &str| ok(&app, &reader(), "list_members", json!({"query": q}))["total"].as_i64();
+    assert_eq!(found("sales"), Some(3));
+    assert_eq!(found("sales_reader"), Some(1), "an underscore is an underscore, not any one character");
+    assert_eq!(found("%"), Some(0), "and a percent sign is not everything");
+    assert_eq!(found("  "), Some(3), "nothing typed: everyone");
+}

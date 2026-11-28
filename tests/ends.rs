@@ -171,3 +171,77 @@ async fn an_environment_with_one_end_keeps_its_plain_nav() {
     let (_, _, home) = get_with(&app, "/admin", Some(&cookie)).await;
     assert!(!home.contains("data-ends") && !home.contains("/admin/env"), "nothing to switch between: no list of ends");
 }
+
+#[tokio::test]
+async fn a_condition_that_is_true_of_nobody_still_sends_a_visitor_to_log_in() {
+    let app = app();
+    ok(&app, &builder(), "set_member_login", json!({"enabled": true, "note": "登录"}));
+    // Each is true when asked of no one at all; the last does not even mention the member.
+    let doors = [("nokind", "member.kind == null"), ("notstaff", "not member.staff"), ("always", "1 == 1")];
+    for (name, enter) in doors {
+        ok(&app, &builder(), "set_end", json!({"name": name, "title": "里面", "enter": enter, "note": "建"}));
+        file(&app, &format!("{name}/index.html"), "<h1>里面</h1>");
+        file(&app, &format!("{name}/app.css"), "h1 { color: teal }");
+        file(&app, &format!("{name}/_fn/hi.js"), "export default function () { return { ok: true }; }");
+    }
+    publish_all(&app);
+    for (name, enter) in doors {
+        let (s, h, body) = get_with(&app, &format!("/{name}/"), None).await;
+        assert_eq!(s, StatusCode::SEE_OTHER, "{enter}: {body}");
+        assert_eq!(h[header::LOCATION], format!("/account/login?next=%2F{name}%2F"));
+        assert_eq!(get_with(&app, &format!("/{name}/app.css"), None).await.0, StatusCode::SEE_OTHER, "{enter}: its files");
+        assert_eq!(get_with(&app, &format!("/{name}/_fn/hi"), None).await.0, StatusCode::UNAUTHORIZED, "{enter}: its functions");
+        // The builder is told the same before anything is live.
+        assert_eq!(ok(&app, &reader(), "check_page", json!({"path": format!("/{name}/")}))["door"], "login", "{enter}");
+        assert_eq!(ok(&app, &reader(), "run_function", json!({"path": format!("/{name}/_fn/hi")}))["status"], 401, "{enter}");
+    }
+    // A member the condition is true of comes in, and what they saw is not handed to the next visitor.
+    let m = member(&app, "m@example.com").await;
+    for (name, _) in doors {
+        assert_eq!(get_with(&app, &format!("/{name}/"), Some(&m)).await.0, StatusCode::OK);
+        assert_eq!(get_with(&app, &format!("/{name}/_fn/hi"), Some(&m)).await.0, StatusCode::OK);
+        assert_eq!(get_with(&app, &format!("/{name}/"), None).await.0, StatusCode::SEE_OTHER);
+    }
+    let map = get_text(&app, "/sitemap.xml").await;
+    assert!(!doors.iter().any(|(name, _)| map.contains(name)), "{map}");
+}
+
+#[tokio::test]
+async fn a_record_page_inside_a_closed_end_is_behind_its_door_however_the_address_is_spelled() {
+    let app = app();
+    school(&app);
+    ok(&app, &builder(), "create_collection", json!({"name": "lessons", "title": "教案", "read": "public", "url": "/teacher/{slug}", "note": "建",
+        "fields": [{"name": "title", "title": "标题", "type": "text"}]}));
+    file(&app, "lessons/_item.html", "<h1>教案 {{ item.title }}</h1>");
+    ok(&app, &builder(), "create_record", json!({"collection": "lessons", "data": {"title": "fractions"}, "note": "写"}));
+    publish_all(&app);
+    let m = member(&app, "t@example.com").await;
+    assert!(get_with(&app, "/teacher/fractions", Some(&m)).await.2.contains("教案 fractions"));
+    for path in ["/teacher/fractions", "/%74eacher/fractions", "/teache%72/fractions"] {
+        let (s, _, body) = get_with(&app, path, None).await;
+        assert_ne!(s, StatusCode::OK, "{path}: {body}");
+        assert!(!body.contains("教案"), "{path}: {body}");
+    }
+    // Nor is it listed for search engines, in one language or in several.
+    assert!(!get_text(&app, "/sitemap.xml").await.contains("fractions"));
+    ok(&app, &builder(), "set_site_settings", json!({"note": "多语言", "languages": {"list": [{"code": "zh", "name": "中文"}, {"code": "en", "name": "English"}]}}));
+    publish_all(&app);
+    let map = get_text(&app, "/sitemap.xml").await;
+    assert!(!map.contains("fractions") && !map.contains("teacher"), "{map}");
+    assert_ne!(get_with(&app, "/en/%74eacher/fractions", None).await.0, StatusCode::OK);
+}
+
+#[test]
+fn a_comparison_with_an_attribute_the_member_does_not_have_is_not_true() {
+    let app = app();
+    ok(&app, &builder(), "set_member_login", json!({"enabled": true, "note": "登录"}));
+    let door = |enter: &str, member: Value| {
+        ok(&app, &builder(), "set_end", json!({"name": "staff", "title": "员工端", "enter": enter, "note": "改条件"}));
+        ok(&app, &reader(), "check_page", json!({"path": "/staff/", "member": member}))["door"].as_str().unwrap().to_string()
+    };
+    // What the assistant's rules say about conditions.
+    assert_eq!(door("member.kind != 'guest'", json!({"name": "小王"})), "refused", "no kind: neither equal nor unequal");
+    assert_eq!(door("not (member.kind == 'guest')", json!({"name": "小王"})), "refused");
+    assert_eq!(door("member.kind == null or member.kind != 'guest'", json!({"name": "小王"})), "open");
+    assert_eq!(door("member.kind != 'guest'", json!({"name": "小王", "kind": "teacher"})), "open");
+}

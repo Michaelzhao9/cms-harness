@@ -19,10 +19,15 @@ fn refuse(status: StatusCode, why: &str) -> Response {
     answer(status.as_u16(), &json!({ "error": why }))
 }
 
+/// `a=1&b=%E5%B0%8F` as pairs of text.
+pub(crate) fn pairs(text: &str) -> Vec<(String, String)> {
+    let decode = |s: &str| percent_encoding::percent_decode_str(&s.replace('+', " ")).decode_utf8_lossy().into_owned();
+    text.split('&').filter(|p| !p.is_empty()).map(|p| p.split_once('=').unwrap_or((p, ""))).map(|(k, v)| (decode(k), decode(v))).collect()
+}
+
 /// `a=1&b=%E5%B0%8F` as an object of text.
 fn form(text: &str) -> Value {
-    let decode = |s: &str| percent_encoding::percent_decode_str(&s.replace('+', " ")).decode_utf8_lossy().into_owned();
-    text.split('&').filter(|p| !p.is_empty()).map(|p| p.split_once('=').unwrap_or((p, ""))).map(|(k, v)| (decode(k), json!(decode(v)))).collect::<serde_json::Map<_, _>>().into()
+    pairs(text).into_iter().map(|(k, v)| (k, json!(v))).collect::<serde_json::Map<_, _>>().into()
 }
 
 /// The body as the function sees it, by its content type; or why it cannot be read.

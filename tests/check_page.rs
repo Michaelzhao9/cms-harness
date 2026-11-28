@@ -141,3 +141,69 @@ fn a_page_is_checked_as_the_member_who_will_see_it_before_any_member_exists() {
     file(&app, "index.html", "<!doctype html><title>首页</title><h1>首页</h1>");
     assert_eq!(check(&app, "/")["door"], "open");
 }
+
+#[test]
+fn a_page_is_checked_with_the_query_it_is_asked_for() {
+    let app = app();
+    ok(&app, &builder(), "set_member_login", json!({"enabled": true, "note": "登录"}));
+    ok(&app, &builder(), "set_end", json!({"name": "teacher", "title": "老师端", "enter": "members", "note": "老师端"}));
+    file(&app, "teacher.html", "<!doctype html><title>老师</title><h1>{{ request.query.tab }}</h1>");
+    file(&app, "list/probe.html", "<!doctype html><title>第 {{ request.query.page }} 页</title><h1>{{ request.query.q }}</h1><a href=\"other\">旁边</a>");
+    file(&app, "list/other.html", "<!doctype html><title>旁边</title><h1>旁边</h1>");
+
+    let r = check(&app, "/list/probe?page=2&q=%E9%99%B6%E7%93%B7+%E6%9D%AF&next=/a/b");
+    assert_eq!((r["status"].as_i64(), r["title"].as_str()), (Some(200), Some("第 2 页")), "{r}");
+    assert_eq!(list(&r["headings"]), vec!["h1 陶瓷 杯"]);
+    assert!(list(&r["broken_links"]).is_empty(), "a link beside the page is beside its path, not its query: {r}");
+    // The door is the one of the path.
+    let r = check(&app, "/teacher?tab=classes");
+    assert_eq!((list(&r["headings"]), r["door"].as_str()), (vec!["h1 classes"], Some("login")), "{r}");
+}
+
+#[tokio::test]
+async fn a_member_a_page_is_checked_as_is_one_person_at_the_door_and_in_every_rule() {
+    use tower::ServiceExt;
+    let app = app();
+    ok(&app, &builder(), "set_member_login", json!({"enabled": true, "note": "登录"}));
+    ok(&app, &builder(), "create_collection", json!({"name": "leads", "title": "线索", "read": "record.dept == member.dept", "note": "建",
+        "fields": [{"name": "title", "title": "标题", "type": "text"}, {"name": "dept", "title": "部门", "type": "text"}]}));
+    ok(&app, &builder(), "create_collection", json!({"name": "notices", "title": "通知", "read": "members", "note": "建",
+        "fields": [{"name": "title", "title": "标题", "type": "text"}]}));
+    for (title, dept) in [("销售的线索", "sales"), ("运营的线索", "ops")] {
+        ok(&app, &builder(), "create_record", json!({"collection": "leads", "data": {"title": title, "dept": dept}, "note": "写"}));
+    }
+    ok(&app, &builder(), "create_record", json!({"collection": "notices", "data": {"title": "周五开会"}, "note": "写"}));
+    ok(&app, &builder(), "set_end", json!({"name": "sales", "title": "销售端", "enter": "member.dept == 'sales'", "note": "建"}));
+    ok(&app, &builder(), "set_end", json!({"name": "staff", "title": "员工端", "enter": "members", "note": "建"}));
+    let page = "<!doctype html><title>{{ member.dept }}</title>{% for l in collection('leads') %}<h2>{{ l.title }}</h2>{% endfor %}{% for n in collection('notices') %}<h3>{{ n.title }}</h3>{% endfor %}";
+    file(&app, "sales/index.html", page);
+    file(&app, "staff/index.html", page);
+    file(&app, "sales/_fn/who.js", "export default function (req) { return req.member; }");
+    publish_all(&app);
+    // One real member, in sales.
+    let resp = cms_harness::api::router(app.clone())
+        .oneshot(axum::http::Request::post("/api/v1/members/signup").header("content-type", "application/json")
+            .body(axum::body::Body::from(json!({"email": "real@example.com", "password": "long-enough-1"}).to_string())).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let real = ok(&app, &reader(), "list_members", json!({}))["items"][0]["id"].as_i64().unwrap();
+    ok(&app, &editor(), "set_member_data", json!({"id": real, "data": {"dept": "sales"}, "note": "x"}));
+
+    let seen = |path: &str, member: Value| {
+        let r = ok(&app, &reader(), "check_page", json!({"path": path, "member": member}));
+        (r["door"].as_str().unwrap().to_string(), list(&r["headings"]).join("|"))
+    };
+    let in_sales = ("open".to_string(), "h2 销售的线索|h3 周五开会".to_string());
+    assert_eq!(seen("/sales/", json!({"id": real + 100, "dept": "sales"})), in_sales, "nobody has this id: they are what was given");
+    assert_eq!(seen("/sales/", json!({"dept": "sales"})), in_sales, "no id at all");
+    assert_eq!(seen("/sales/", json!({"id": real})), in_sales, "a real member comes with what is stored about them");
+    assert_eq!(seen("/sales/", json!({"id": real, "dept": "ops"})), ("refused".to_string(), "h2 运营的线索|h3 周五开会".to_string()), "what was given wins over what is stored");
+    assert_eq!(seen("/staff/", json!({"dept": "ops"})).0, "open", "someone tried out without an id is still logged in");
+
+    // A function is tried as the same person.
+    let r = ok(&app, &reader(), "run_function", json!({"path": "/sales/_fn/who", "member": {"id": real}}));
+    assert_eq!((r["status"].as_i64(), r["body"]["dept"].as_str(), r["body"]["email"].as_str()), (Some(200), Some("sales"), Some("real@example.com")), "{r}");
+    let r = ok(&app, &reader(), "run_function", json!({"path": "/sales/_fn/who", "member": {"id": real, "dept": "ops"}}));
+    assert_eq!(r["status"], 403, "{r}");
+}
