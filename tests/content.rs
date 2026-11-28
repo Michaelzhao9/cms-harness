@@ -88,9 +88,18 @@ fn filtered_reads_use_the_field_index() {
     let conn = app.conn();
     let def = changes::live_def(&conn, "news").unwrap();
     let (q, _) = query::parse_params(&def, &[("date__gte".into(), "2026-11-10".into())]).unwrap();
-    let (sql, params) = query::live_sql(&def, &q);
-    let plan: Vec<String> = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap()
-        .query_map(cms_harness::db::params_from_iter(params), |r| r.get(3)).unwrap().map(Result::unwrap).collect();
+    let (sql, params) = query::live_sql(conn.engine(), &def, &q);
+    // Each engine explains in its own way; both name the index they read.
+    let (explain, column) = match conn.engine() {
+        cms_harness::db::Engine::Sqlite => ("EXPLAIN QUERY PLAN", 3),
+        cms_harness::db::Engine::Postgres => {
+            // A table this small is read whole unless Postgres is told not to.
+            conn.execute_batch("SET enable_seqscan = off").unwrap();
+            ("EXPLAIN", 0)
+        }
+    };
+    let plan: Vec<String> = conn.prepare(&format!("{explain} {sql}")).unwrap()
+        .query_map(cms_harness::db::params_from_iter(params), |r| r.get(column)).unwrap().map(Result::unwrap).collect();
     assert!(plan.iter().any(|line| line.contains("hc:news:date")), "{plan:?}");
 }
 
@@ -109,9 +118,7 @@ fn indexes_follow_published_definitions() {
     let app = app();
     seed(&app, true);
     let names = |app: &cms_harness::Shared| -> Vec<String> {
-        let conn = app.conn();
-        let mut st = conn.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'hc:%' ORDER BY name").unwrap();
-        st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        app.conn().indexes().unwrap().into_iter().map(|(name, _)| name).filter(|n| n.starts_with("hc:")).collect()
     };
     assert_eq!(names(&app), ["hc:news:date", "hc:news:slug", "hc:news:tag"]);
     ok(&app, &builder(), "update_collection", json!({ "name": "news", "note": "n", "remove_fields": ["date", "tag"], "confirm": 2 }));

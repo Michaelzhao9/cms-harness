@@ -9,29 +9,39 @@
 //! `Connection::open` picks by the address: `postgres://…` is Postgres (`pg.rs`), anything else a SQLite file.
 //! `engine()` says which, for the few places that must know. The SQL handed through is SQLite's dialect on both:
 //! `?1` parameters, `datetime('now')`, and so on. On its way to Postgres the parameters are written in as literals,
-//! SQLite's column types are respelled, and the functions in `compat.sql` are defined there when a database is
-//! opened. Postgres hands every value back as text, which `FromSql::from_text` reads.
+//! SQLite's column types are respelled (text is told to sort and compare byte by byte, as SQLite's does), and the
+//! functions in `compat.sql` are defined there when a database is opened. Postgres hands every value back as
+//! text, which `FromSql::from_text` reads.
+//!
+//! SQL that cannot be the same for both is written twice where it belongs, chosen by `engine()`: a document's
+//! fields (`query::field`, which `rules` uses too), the triggers (`cache`, `routes`, `search`), the full-text
+//! index (`search`), and one test for a value in a list (`access::pointed_at`).
 //!
 //! Where the engines differ:
 //! - `open_in_memory`, `path`: SQLite's database is one file (or memory) named by a path; Postgres has no path.
 //!   `open_scratch` is Postgres's throwaway database.
 //! - `enforce_foreign_keys`, `use_wal`, `checkpoint`: SQLite pragmas; Postgres needs none of them.
-//! - `has_column`: `pragma_table_info` or `information_schema`; the migrations in `store::setup` ask.
+//! - `has_column`, `tables`, `indexes`: SQLite's `pragma_table_info` and `sqlite_master`, or Postgres's catalogs.
+//! - `number_rows`: SQLite numbers the rows of every table (`rowid`); a Postgres table gets a column of that name.
+//! - `savepoint`: SQLite begins a transaction for a savepoint that has none around it; Postgres is told to.
+//! - `Engine::like`: SQLite's `LIKE` ignores the case of ASCII letters, which on Postgres is `ILIKE`.
 //! - `copy_to`: `VACUUM INTO`, the consistent copy a backup zips. (`backup.rs` also swaps the database file itself.)
 //!   Not on Postgres yet.
-//! - `create_fts_table`: an FTS5 virtual table. (`search.rs` reads it with `MATCH` and `bm25`, by `rowid`.) Not on
-//!   Postgres yet.
+//! - `create_fts_table`: an FTS5 virtual table. (`search.rs` reads it with `MATCH` and `bm25`, by `rowid`.) Postgres
+//!   has none: `search.rs` keeps a table of its own there.
 //! - `create_text_function`: a Rust function SQL can call (`hc_text` and `hc_terms`, called by the search triggers).
-//!   Not on Postgres yet.
+//!   Postgres cannot call Rust, so `search.rs` does that work itself there.
 //! - `Transaction`: dropping one asks SQLite whether it is still open; on Postgres it is, until committed. There a
 //!   statement that fails spoils the whole transaction (every later one fails, and so does `commit`), where SQLite
-//!   undoes that statement alone and carries on.
+//!   undoes that statement alone and carries on. Code that means to carry on puts a `savepoint` around what may
+//!   fail (`hooks::fire`, each data call of a function, each page a publish checks).
 //! - Values read back: SQLite's are typed and read strictly; Postgres's are text, so `get_ref` gives `Text` there.
 
 mod pg;
 
 use rusqlite::types::{Value as Native, ValueRef};
 use std::path::Path;
+use std::cell::Cell;
 use std::rc::Rc;
 
 /// Which database engine a connection talks to.
@@ -39,6 +49,17 @@ use std::rc::Rc;
 pub enum Engine {
     Sqlite,
     Postgres,
+}
+
+impl Engine {
+    /// The operator that matches a pattern whatever the case of ASCII letters, as SQLite's `LIKE` does. For what a
+    /// person typed; a pattern made from a path stays `LIKE`.
+    pub fn like(self) -> &'static str {
+        match self {
+            Engine::Sqlite => "LIKE",
+            Engine::Postgres => "ILIKE",
+        }
+    }
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -462,6 +483,8 @@ impl Statement<'_> {
 
 pub struct Connection {
     inner: Inner,
+    /// Postgres: a transaction is open. (SQLite can be asked.)
+    in_tx: Cell<bool>,
 }
 
 enum Inner {
@@ -481,17 +504,17 @@ impl Connection {
             Some(url) if pg::is_url(url) => Inner::Postgres(pg::Client::open(url)?),
             _ => Inner::Sqlite(rusqlite::Connection::open(target).map_err(wrap)?),
         };
-        Ok(Connection { inner })
+        Ok(Connection { inner, in_tx: Cell::new(false) })
     }
 
     pub fn open_in_memory() -> Result<Connection> {
-        rusqlite::Connection::open_in_memory().map(|c| Connection { inner: Inner::Sqlite(c) }).map_err(wrap)
+        rusqlite::Connection::open_in_memory().map(|c| Connection { inner: Inner::Sqlite(c), in_tx: Cell::new(false) }).map_err(wrap)
     }
 
     /// What `open_in_memory` is, on the Postgres server at `url`: an empty schema of its own, dropped when the
     /// connection closes.
     pub fn open_scratch(url: &str) -> Result<Connection> {
-        Ok(Connection { inner: Inner::Postgres(pg::Client::open_scratch(url)?) })
+        Ok(Connection { inner: Inner::Postgres(pg::Client::open_scratch(url)?), in_tx: Cell::new(false) })
     }
 
     pub fn engine(&self) -> Engine {
@@ -531,13 +554,39 @@ impl Connection {
     }
 
     /// Begins a transaction that rolls back when dropped without `commit`. Unchecked: nothing stops a second one
-    /// on the same connection except the engine.
+    /// on the same connection until it is asked for.
     pub fn unchecked_transaction(&self) -> Result<Transaction<'_>> {
+        // SQLite refuses a second one; Postgres would only warn, and the first `commit` would then end both.
+        if matches!(self.inner, Inner::Postgres(_)) && self.in_tx.get() {
+            return Err(Error::Other("cannot start a transaction within a transaction".into()));
+        }
         self.execute_batch(match self.inner {
             Inner::Sqlite(_) => "BEGIN DEFERRED",
             Inner::Postgres(_) => "BEGIN",
         })?;
+        self.in_tx.set(true);
         Ok(Transaction { conn: self, ended: false })
+    }
+
+    /// Whether a transaction is open.
+    fn in_transaction(&self) -> bool {
+        match &self.inner {
+            Inner::Sqlite(c) => !c.is_autocommit(),
+            Inner::Postgres(_) => self.in_tx.get(),
+        }
+    }
+
+    /// Marks a point the work after it can be undone to, leaving what came before. With no transaction open it is
+    /// one of its own: `release` keeps the work for good, `rollback` (or dropping it) undoes it.
+    pub fn savepoint(&self, name: &'static str) -> Result<Savepoint<'_>> {
+        // SQLite begins a transaction for a savepoint that has none around it; Postgres refuses the savepoint.
+        let outermost = !self.in_transaction();
+        match self.inner {
+            Inner::Postgres(_) if outermost => self.execute_batch(&format!("BEGIN; SAVEPOINT {name}"))?,
+            _ => self.execute_batch(&format!("SAVEPOINT {name}"))?,
+        }
+        self.in_tx.set(true);
+        Ok(Savepoint { conn: self, name, outermost, ended: false })
     }
 
     // Where the engines differ; see the list at the top.
@@ -571,6 +620,34 @@ impl Connection {
         match self.inner {
             Inner::Sqlite(_) => self.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);"),
             Inner::Postgres(_) => Ok(()),
+        }
+    }
+
+    /// The tables there are, by name. (Not SQLite's own.)
+    pub fn tables(&self) -> Result<Vec<String>> {
+        let sql = match self.inner {
+            Inner::Sqlite(_) => "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            Inner::Postgres(_) => "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() ORDER BY tablename",
+        };
+        self.prepare(sql)?.query_map([], |r| r.get(0))?.collect()
+    }
+
+    /// The indexes there are, by name: each with its definition in the engine's own words (empty for one SQLite
+    /// made by itself).
+    pub fn indexes(&self) -> Result<Vec<(String, String)>> {
+        let sql = match self.inner {
+            Inner::Sqlite(_) => "SELECT name, coalesce(sql, '') FROM sqlite_master WHERE type = 'index' ORDER BY name",
+            Inner::Postgres(_) => "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema() ORDER BY indexname",
+        };
+        self.prepare(sql)?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    }
+
+    /// Lets SQL name single rows of a table that has no key, as `rowid`: SQLite numbers every row so; a Postgres
+    /// table is given a column of that name. (After the table's own columns, so nothing else sees it.)
+    pub fn number_rows(&self, table: &str) -> Result<()> {
+        match self.inner {
+            Inner::Sqlite(_) => Ok(()),
+            Inner::Postgres(_) => self.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS rowid BIGINT GENERATED ALWAYS AS IDENTITY")),
         }
     }
 
@@ -626,6 +703,9 @@ impl Transaction<'_> {
             Inner::Postgres(_) => "SELECT 1; COMMIT",
         });
         self.ended = done.is_ok();
+        if self.ended {
+            self.conn.in_tx.set(false);
+        }
         done
     }
 }
@@ -647,6 +727,49 @@ impl Drop for Transaction<'_> {
         };
         if open {
             let _ = self.conn.execute_batch("ROLLBACK");
+            self.conn.in_tx.set(false);
+        }
+    }
+}
+
+/// A savepoint: `release` keeps the work since it, `rollback` or dropping it undoes that work.
+pub struct Savepoint<'conn> {
+    conn: &'conn Connection,
+    name: &'static str,
+    /// It began the transaction it is in, and ends it.
+    outermost: bool,
+    ended: bool,
+}
+
+impl Savepoint<'_> {
+    pub fn release(mut self) -> Result<()> {
+        // As in `Transaction::commit`: on Postgres a failed statement has spoiled everything since the savepoint,
+        // and that is an error here, not a quiet undoing. (Dropping this then rolls back.)
+        let done = self.conn.execute_batch(&match (&self.conn.inner, self.outermost) {
+            (Inner::Postgres(_), true) => format!("RELEASE {}; COMMIT", self.name),
+            _ => format!("RELEASE {}", self.name),
+        });
+        self.ended = done.is_ok();
+        if self.ended && self.outermost {
+            self.conn.in_tx.set(false);
+        }
+        done
+    }
+
+    pub fn rollback(self) {}
+}
+
+impl Drop for Savepoint<'_> {
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        let _ = self.conn.execute_batch(&match (&self.conn.inner, self.outermost) {
+            (Inner::Postgres(_), true) => "ROLLBACK".to_string(),
+            _ => format!("ROLLBACK TO {0}; RELEASE {0}", self.name),
+        });
+        if self.outermost {
+            self.conn.in_tx.set(false);
         }
     }
 }
@@ -695,6 +818,104 @@ mod tests {
         // rows over as it reads them.)
         let rows: Vec<Result<i64>> = conn.prepare("SELECT abs(CASE n WHEN 3 THEN -9223372036854775807 - 1 ELSE n END) FROM t").unwrap().query_map([], |r| r.get(0)).unwrap().collect();
         assert!(matches!(rows.as_slice(), [Ok(2), Err(Error::Other(_))]), "{rows:?}");
+    }
+
+    /// On SQLite, and on Postgres when `HC_TEST_DATABASE_URL` names a server.
+    fn both(check: fn(&Connection)) {
+        check(&Connection::open_in_memory().unwrap());
+        if let Ok(url) = std::env::var("HC_TEST_DATABASE_URL") {
+            check(&Connection::open_scratch(&url).unwrap());
+        }
+    }
+
+    #[test]
+    fn savepoints_keep_or_undo_with_or_without_a_transaction_around_them() {
+        both(|conn| {
+            conn.execute_batch("CREATE TABLE t(n INTEGER PRIMARY KEY)").unwrap();
+            let all = |conn: &Connection| -> Vec<i64> { conn.prepare("SELECT n FROM t ORDER BY n").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect() };
+            // Alone, it is a transaction of its own: released it is kept, dropped it is undone.
+            let s = conn.savepoint("a").unwrap();
+            conn.execute("INSERT INTO t VALUES (1)", []).unwrap();
+            s.release().unwrap();
+            let s = conn.savepoint("a").unwrap();
+            conn.execute("INSERT INTO t VALUES (2)", []).unwrap();
+            s.rollback();
+            assert_eq!(all(conn), [1]);
+            // Inside a transaction (or another savepoint) it undoes its own part and leaves the rest to them.
+            let tx = conn.unchecked_transaction().unwrap();
+            assert!(conn.unchecked_transaction().is_err(), "a second transaction is refused");
+            tx.execute("INSERT INTO t VALUES (3)", []).unwrap();
+            let s = tx.savepoint("a").unwrap();
+            tx.execute("INSERT INTO t VALUES (4)", []).unwrap();
+            drop(s);
+            let s = tx.savepoint("a").unwrap();
+            tx.execute("INSERT INTO t VALUES (5)", []).unwrap();
+            // A statement that fails: whatever the engine makes of the savepoint then, the transaction around it
+            // carries on once the savepoint is gone.
+            assert!(tx.execute("INSERT INTO t VALUES (5)", []).unwrap_err().is_constraint());
+            let kept = s.release().is_ok();
+            assert_eq!(kept, conn.engine() == Engine::Sqlite, "SQLite undoes the one statement, Postgres everything since the savepoint");
+            tx.execute("INSERT INTO t VALUES (6)", []).unwrap();
+            tx.commit().unwrap();
+            assert_eq!(all(conn), if kept { vec![1, 3, 5, 6] } else { vec![1, 3, 6] });
+            // And all of it is over: a new transaction begins.
+            conn.unchecked_transaction().unwrap().commit().unwrap();
+        });
+    }
+
+    #[test]
+    fn tables_and_indexes_are_listed_and_keyless_rows_can_be_named() {
+        both(|conn| {
+            conn.execute_batch("CREATE TABLE b(key TEXT NOT NULL); CREATE TABLE a(id INTEGER PRIMARY KEY, name TEXT); CREATE INDEX \"x:a:name\" ON a(name);").unwrap();
+            conn.number_rows("b").unwrap();
+            conn.number_rows("b").unwrap();
+            assert_eq!(conn.tables().unwrap(), ["a", "b"]);
+            let named: Vec<(String, String)> = conn.indexes().unwrap().into_iter().filter(|(name, _)| name.starts_with("x:")).collect();
+            assert!(matches!(named.as_slice(), [(name, sql)] if name == "x:a:name" && sql.contains("name")), "{named:?}");
+            let row = |key: &str| conn.query_row("INSERT INTO b(key) VALUES (?1) RETURNING rowid", [key], |r| r.get::<_, i64>(0)).unwrap();
+            let (one, two) = (row("k"), row("k"));
+            assert_eq!(conn.execute("DELETE FROM b WHERE rowid IN (?1, ?2)", [one, two + 5]).unwrap(), 1);
+            assert_eq!(conn.query_row("SELECT rowid FROM b", [], |r| r.get::<_, i64>(0)).unwrap(), two);
+            // Text sorts by its bytes on both, and LIKE's case-blind match is asked for by name.
+            conn.execute("INSERT INTO a(name) VALUES ('b'), ('B'), ('a'), ('é'), (NULL)", []).unwrap();
+            let sorted: Vec<Option<String>> = conn.prepare("SELECT name FROM a ORDER BY name NULLS FIRST").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+            assert_eq!(sorted, [None, Some("B".into()), Some("a".into()), Some("b".into()), Some("é".into())]);
+            let like = conn.engine().like();
+            assert_eq!(conn.query_row(&format!("SELECT count(*) FROM a WHERE name {like} 'B' OR name {like} 'É'"), [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        });
+    }
+
+    #[test]
+    fn times_and_small_documents_are_read_alike() {
+        both(|conn| {
+            let time = |t: &str, shift: &str| conn.query_row("SELECT datetime(?1, ?2)", [t, shift], |r| r.get::<_, Option<String>>(0)).unwrap();
+            for (t, shift, said) in [
+                ("2026-12-01", "+0 minutes", Some("2026-12-01 00:00:00")),
+                ("2026-12-01 09:00", "-480 minutes", Some("2026-12-01 01:00:00")),
+                ("2026-12-01T09:00:30", "+8 hours", Some("2026-12-01 17:00:30")),
+                ("2026-12-01 09:00:30.5", "+30 days", Some("2026-12-31 09:00:30")),
+                ("2026-12-01 09:00+08:00", "+0 minutes", Some("2026-12-01 01:00:00")),
+                ("2026-12-01 09:00Z", "+1 hour", Some("2026-12-01 10:00:00")),
+                // Not a time: nothing, and no error.
+                ("下周一", "+0 minutes", None),
+                ("tomorrow", "+0 minutes", None),
+                ("2026-13-01", "+0 minutes", None),
+                ("2026-12-01 25:00", "+0 minutes", None),
+                ("", "+0 minutes", None),
+            ] {
+                assert_eq!(time(t, shift).as_deref(), said, "{t} {shift}");
+            }
+            assert_eq!(conn.query_row("SELECT datetime('now') > '2026-01-01', length(datetime('now', '-15 minutes'))", [], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?))).unwrap(), (true, 19));
+            // `json_extract` where its answer is read as text, or asked whether it is there.
+            let doc = r#"{"title":"标题","n":3,"single":true,"off":false,"none":null,"_i18n":{"zh-TW":{"_slug":"繁"}}}"#;
+            let field = |path: &str| conn.query_row("SELECT json_extract(?1, ?2), json_extract(?1, ?2) IS NULL", [doc, path], |r| Ok((r.get::<_, Option<String>>(0).ok().flatten(), r.get::<_, bool>(1)?))).unwrap();
+            assert_eq!(field("$.title"), (Some("标题".into()), false));
+            assert_eq!(field("$._i18n.\"zh-TW\"._slug"), (Some("繁".into()), false));
+            assert_eq!((field("$.none"), field("$.missing"), field("$._i18n.en._slug")), ((None, true), (None, true), (None, true)));
+            let truth = |path: &str| conn.query_row("SELECT json_extract(?1, ?2)", [doc, path], |r| r.get::<_, Option<bool>>(0)).unwrap();
+            assert_eq!((truth("$.single"), truth("$.off"), truth("$.missing")), (Some(true), Some(false), None));
+            assert_eq!(conn.query_row("SELECT json_extract(?1, '$.n')", [doc], |r| r.get::<_, i64>(0)).unwrap(), 3);
+        });
     }
 
     /// Against a real server, when `HC_TEST_DATABASE_URL` names one: the same calls, the same answers.

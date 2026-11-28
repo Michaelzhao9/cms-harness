@@ -339,9 +339,11 @@ pub fn run(conn: &Connection, name: &str, source: &str, call: &Call, dry: bool) 
     let owner = call.member.as_ref().and_then(|m| m["id"].as_i64());
     let actor = format!("fn:{}", name.rsplit_once('.').map_or(name, |(stem, _)| stem));
 
-    if let Err(e) = conn.execute_batch("SAVEPOINT hc_fn") {
-        return failed(db(e), vec![]);
-    }
+    // What the run writes is kept or undone as one; a write that fails undoes only itself, so the script can carry on.
+    let whole = match conn.savepoint("hc_fn") {
+        Ok(s) => s,
+        Err(e) => return failed(db(e), vec![]),
+    };
     let (to_host, from_script) = channel();
     let (answer, answers) = channel();
     let deadline = started + TIME;
@@ -378,7 +380,15 @@ pub fn run(conn: &Connection, name: &str, source: &str, call: &Call, dry: bool) 
                             Ok(Value::Null)
                         }
                     } else {
-                        serde_json::from_str::<Value>(&args).map_err(|e| e.to_string()).and_then(|a| data_call(conn, &op, &a, dry, &actor, owner))
+                        serde_json::from_str::<Value>(&args).map_err(|e| e.to_string()).and_then(|a| {
+                            // On Postgres a statement that fails spoils everything up to the nearest savepoint.
+                            let one = conn.savepoint("hc_fn_call").map_err(db)?;
+                            let out = data_call(conn, &op, &a, dry, &actor, owner);
+                            match one.release() {
+                                Ok(()) => out,
+                                Err(e) => out.and(Err(db(e))),
+                            }
+                        })
                     };
                     let reply = match out {
                         Ok(v) => json!({ "ok": v }),
@@ -408,8 +418,9 @@ pub fn run(conn: &Connection, name: &str, source: &str, call: &Call, dry: bool) 
     };
     // Kept only when the run ended well and is not a trial.
     let keep = !dry && out.error.is_none() && out.status < 400;
-    let end = if keep { "RELEASE hc_fn" } else { "ROLLBACK TO hc_fn; RELEASE hc_fn" };
-    if let Err(e) = conn.execute_batch(end) {
+    if !keep {
+        whole.rollback();
+    } else if let Err(e) = whole.release() {
         out = failed(db(e), std::mem::take(&mut out.logs));
     }
     out.ms = started.elapsed().as_millis() as u64;

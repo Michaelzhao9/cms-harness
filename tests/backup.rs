@@ -6,6 +6,7 @@ use serde_json::json;
 use std::io::{Cursor, Read, Write};
 
 /// An app on a database file, as a real server has, with one published record and one upload.
+/// A SQLite file whatever engine the other tests run on: a backup is that file, and a restore swaps it.
 fn file_app() -> (Shared, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("hc-backup-{:016x}", rand::random::<u64>()));
     std::fs::create_dir_all(dir.join("uploads")).unwrap();
@@ -116,4 +117,17 @@ async fn only_builders_download_and_restore_from_settings() {
     assert_eq!(post_form(&app, "/admin/settings/restore", Some(&e), &[]).await.0, StatusCode::FORBIDDEN);
     let (_, _, settings) = get_with(&app, "/admin/settings", Some(&e.0)).await;
     assert!(!settings.contains("id=\"s-backup\"") && !settings.contains("/admin/settings/restore"), "an editor's page has no backup row");
+}
+
+/// A Postgres database has no file to copy or swap: backup and restore are refused there, and say what to use.
+#[test]
+fn postgres_refuses_backup_and_restore_and_says_why() {
+    if std::env::var("HC_TEST_DATABASE_URL").is_err() {
+        return;
+    }
+    let app = app();
+    let refused = backup::export(&app.conn(), &app.data_dir, Cursor::new(Vec::new())).unwrap_err();
+    assert!(refused.contains("pg_dump"), "{refused}");
+    let refused = backup::restore_live(&app, b"not looked at").unwrap_err();
+    assert!(refused.contains("pg_dump"), "{refused}");
 }

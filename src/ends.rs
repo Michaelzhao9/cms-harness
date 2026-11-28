@@ -100,7 +100,7 @@ fn save(conn: &Connection, actor: &Actor, ends: &[End], note: &str) -> Result<()
 /// included: (how many there are, whether any has a change waiting to be published).
 fn files(conn: &Connection, name: &str, others: &[End]) -> Result<(i64, bool), String> {
     let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
-    let mut stmt = conn.prepare("SELECT path, draft IS NOT NULL OR draft_deleted, draft_deleted FROM site_files WHERE draft IS NOT NULL OR published IS NOT NULL").map_err(fail)?;
+    let mut stmt = conn.prepare("SELECT path, draft IS NOT NULL OR draft_deleted <> 0, draft_deleted FROM site_files WHERE draft IS NOT NULL OR published IS NOT NULL").map_err(fail)?;
     let rows: Vec<(String, bool, bool)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
     let mine = |path: &str| match name {
         "" => of(others, path).is_none(),

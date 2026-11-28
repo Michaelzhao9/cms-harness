@@ -2,7 +2,7 @@
 //! `uploads/`, and `backup.json` saying when and from what. Restoring checks the archive first, keeps a backup
 //! of what it replaces under `<data>/backups/`, then swaps the database in.
 
-use crate::db::Connection;
+use crate::db::{Connection, Engine};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
@@ -10,8 +10,16 @@ use std::path::{Path, PathBuf};
 pub const MAX_ARCHIVE: usize = 1 << 30;
 const MAX_UNPACKED: u64 = 8 << 30;
 
+/// Why there is no backup or restore of a Postgres database here.
+// ponytail: both copy and swap SQLite's one file; a Postgres database needs a design of its own (pg_dump, or
+// rows written out table by table). Until then it is refused, and says what to use.
+pub const NOT_ON_POSTGRES: &str = "这个站点的数据库是 Postgres，这里的备份和恢复还不支持它：请用 pg_dump 和 pg_restore 备份、恢复数据库，并另外保存 uploads 目录。";
+
 /// Writes the backup of `conn` and `data_dir/uploads` to `out`.
 pub fn export(conn: &Connection, data_dir: &Path, out: impl Write + Seek) -> Result<(), String> {
+    if conn.engine() == Engine::Postgres {
+        return Err(NOT_ON_POSTGRES.into());
+    }
     let tmp = data_dir.join(format!(".backup-{}.db", rand_suffix()));
     let _ = std::fs::remove_file(&tmp);
     conn.copy_to(&tmp).map_err(|e| format!("复制数据库失败：{e}"))?;
@@ -162,6 +170,9 @@ pub fn safety_copy(conn: &Connection, data_dir: &Path) -> Result<PathBuf, String
 pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
     let db_path = {
         let conn = app.conn();
+        if conn.engine() == Engine::Postgres {
+            return Err(NOT_ON_POSTGRES.into());
+        }
         PathBuf::from(conn.path().filter(|p| !p.is_empty()).ok_or("这个数据库在内存里，不能恢复。")?)
     };
     let unpacked = unpack(bytes, &db_path, &app.data_dir)?;

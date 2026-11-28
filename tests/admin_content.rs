@@ -284,9 +284,11 @@ async fn richtext_never_renders_inline_in_the_admin() {
     publish_all(&app);
     // Straight into the draft, past the cleaner, as an attacker with database access would.
     let evil = "<img src=x onerror=1>";
-    app.conn()
-        .execute("UPDATE records SET draft = json_set(published, '$.body', ?1, '$.title', ?1) WHERE id = ?2", cms_harness::db::params![evil, id])
-        .unwrap();
+    // (Changed here and written back whole: each engine has its own function for setting a field.)
+    let live: String = app.conn().query_row("SELECT published FROM records WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+    let mut doc: serde_json::Value = serde_json::from_str(&live).unwrap();
+    (doc["body"], doc["title"]) = (json!(evil), json!(evil));
+    app.conn().execute("UPDATE records SET draft = ?1 WHERE id = ?2", cms_harness::db::params![doc.to_string(), id]).unwrap();
     let s = admin_session(&app, "builder").await;
     for path in [format!("/admin/r/{id}"), "/admin/c/news".to_string()] {
         let (status, _, page) = get_with(&app, &path, Some(&s.0)).await;

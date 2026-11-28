@@ -9,7 +9,8 @@
 //!   cms-harness export <dir>                            write the live site as static files (set HC_ORIGIN to its address)
 //!
 //! Settings come from the environment: HC_PORT (4200), HC_DATA (data), HC_DB (<HC_DATA>/harness.db),
-//! HC_DATABASE_URL (postgres://user:password@host:port/database, instead of the SQLite file; not finished),
+//! HC_DATABASE_URL (postgres://user:password@host:port/database, instead of the SQLite file; `backup` and
+//! `restore` are not for it yet),
 //! HC_HOST (127.0.0.1; 0.0.0.0 in a container), HC_ORIGIN (http://127.0.0.1:<port>), HC_SITE_NAME (CMS Harness),
 //! HC_ADMIN_PASSWORD (for `admin`),
 //! HC_TRUST_PROXY (set to 1 behind a reverse proxy so login rate limits use X-Forwarded-For),
@@ -69,13 +70,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if conn.engine() == cms_harness::db::Engine::Postgres {
-        eprintln!("注意：Postgres 还没有做完，搜索、页面缓存的更新、旧网址跳转、备份和恢复在它上面还不能用。");
-        // A restore swaps the SQLite file; there is no file here to swap.
-        if args.first().map(String::as_str) == Some("restore") {
-            eprintln!("Postgres 数据库还不能用备份恢复。");
-            return ExitCode::FAILURE;
-        }
+    // A backup copies the SQLite file and a restore swaps it; there is no file here.
+    if conn.engine() == cms_harness::db::Engine::Postgres && matches!(args.first().map(String::as_str), Some("backup" | "restore")) {
+        eprintln!("{}", cms_harness::backup::NOT_ON_POSTGRES);
+        return ExitCode::FAILURE;
     }
 
     match args.first().map(String::as_str) {

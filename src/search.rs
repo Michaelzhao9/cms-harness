@@ -3,10 +3,23 @@
 //! restore) updates it. FTS5's tokenizer does not split Chinese, so text is turned into terms here first: Chinese,
 //! Japanese and Korean runs become single characters and overlapping pairs, other text stays as words.
 //! Who may see a hit is decided when searching, by the same read rules as everything else.
+//!
+//! # On Postgres
+//! A trigger there cannot call the Rust that makes the terms. So `search` is a plain table (record id, the terms as
+//! a `tsvector`, a GIN index), the triggers only note which records changed (a row added to `search_stale`), and
+//! `refresh` brings the table up to date for them: before every search, and after a publish so the first search
+//! does not pay for it. The terms are stored as they are made here (no dictionary, no stemming), and a query is
+//! the same terms joined by `&`, so what matches is what matches in FTS5. The order differs: FTS5 ranks by BM25,
+//! Postgres by `ts_rank` over the length of the text, which counts how often the terms appear but not how rare
+//! each is.
+//!
+//! Several servers may share the database. A note is only ever added, in the transaction of the change it notes,
+//! and `refresh` takes notes and reads their records in one statement: a note it takes is of a change it sees, and
+//! a change it does not see keeps its note. One `refresh` works at a time, so an older text never lands on a newer.
 
-use crate::db::Connection;
+use crate::db::{params, Connection, Engine};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// The triggers, after `register` has added the functions they call and the `search` table.
 pub const SCHEMA: &str = "
@@ -20,6 +33,27 @@ END;
 CREATE TRIGGER IF NOT EXISTS records_search_delete AFTER DELETE ON records BEGIN
   DELETE FROM search WHERE rowid = old.id;
 END;";
+
+/// Postgres: the index, the list of records it is behind on, and triggers on the same three events that add to it.
+const PG_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS search(id BIGINT PRIMARY KEY, terms tsvector NOT NULL);
+CREATE INDEX IF NOT EXISTS search_terms ON search USING gin(terms);
+CREATE TABLE IF NOT EXISTS search_stale(id BIGINT NOT NULL);
+CREATE OR REPLACE FUNCTION hc_search_stale() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    INSERT INTO search_stale VALUES (OLD.id);
+  ELSE
+    INSERT INTO search_stale VALUES (NEW.id);
+  END IF;
+  RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER records_search_insert AFTER INSERT ON records FOR EACH ROW
+  WHEN (NEW.published IS NOT NULL) EXECUTE FUNCTION hc_search_stale();
+CREATE OR REPLACE TRIGGER records_search_update AFTER UPDATE OF published ON records FOR EACH ROW
+  EXECUTE FUNCTION hc_search_stale();
+CREATE OR REPLACE TRIGGER records_search_delete AFTER DELETE ON records FOR EACH ROW
+  EXECUTE FUNCTION hc_search_stale();";
 
 /// Adds `hc_text(json)` and `hc_terms(text)` to a connection (the triggers need them on every connection that
 /// writes), and the `search` table itself.
@@ -37,6 +71,75 @@ pub fn backfill(conn: &Connection) -> crate::db::Result<()> {
         [],
     )?;
     Ok(())
+}
+
+/// Everything search needs in a database being opened: the index, what keeps it up to date, and the records
+/// published before there was one.
+pub fn setup(conn: &Connection) -> crate::db::Result<()> {
+    if conn.engine() == Engine::Sqlite {
+        register(conn)?;
+        conn.execute_batch(SCHEMA)?;
+        return backfill(conn);
+    }
+    conn.execute_batch(PG_SCHEMA)?;
+    conn.execute("INSERT INTO search_stale SELECT id FROM records WHERE published IS NOT NULL AND id NOT IN (SELECT id FROM search)", [])?;
+    refresh(conn)
+}
+
+/// Postgres: indexes the records the triggers noted since the last time. (SQLite's triggers have done it already.)
+pub fn refresh(conn: &Connection) -> crate::db::Result<()> {
+    if conn.engine() == Engine::Sqlite || !conn.prepare("SELECT 1 FROM search_stale LIMIT 1")?.exists([])? {
+        return Ok(());
+    }
+    let work = conn.savepoint("hc_search")?;
+    // One at a time, in this database (and schema): whoever finds another at work leaves it to them, and to the
+    // next search. The lock goes when the transaction ends.
+    if !conn.query_row("SELECT pg_try_advisory_xact_lock(4201, hashtext(current_schema()))", [], |r| r.get::<_, bool>(0))? {
+        return work.release();
+    }
+    // The notes are taken and their records read in one statement, so by one view of the database.
+    let stale: Vec<(i64, Option<String>)> = conn
+        .prepare(
+            "WITH gone AS (DELETE FROM search_stale RETURNING id)
+             SELECT g.id, r.published FROM (SELECT DISTINCT id FROM gone) g LEFT JOIN records r ON r.id = g.id",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<crate::db::Result<_>>()?;
+    for (id, published) in stale {
+        match published {
+            Some(doc) => conn.execute(
+                "INSERT INTO search(id, terms) VALUES (?1, ?2::tsvector) ON CONFLICT (id) DO UPDATE SET terms = excluded.terms",
+                params![id, tsvector(&terms(&text_of(&doc), false))],
+            )?,
+            None => conn.execute("DELETE FROM search WHERE id = ?1", [id])?,
+        };
+    }
+    work.release()
+}
+
+/// What a `tsvector` can hold of one term, and of one text.
+const MAX_TERM: usize = 2046;
+const MAX_VECTOR: usize = 900_000;
+
+/// `terms` as the text of a Postgres `tsvector`: every term once, with the places it stands at (the ranking counts
+/// them). A term is letters and digits only, so it needs no escaping inside its quotes.
+// ponytail: a record whose terms pass what one tsvector holds (1 MB) is found by the first of them only; split it
+// over several rows if records get that long.
+fn tsvector(terms: &str) -> String {
+    let mut places: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut size = 0;
+    for (i, term) in terms.split(' ').filter(|t| !t.is_empty() && t.len() <= MAX_TERM).enumerate() {
+        // Postgres keeps 256 places for a term, none past 16383.
+        let seen = places.get(term).map(Vec::len);
+        let cost = if seen.is_none() { term.len() + 8 } else { 2 };
+        if size + cost > MAX_VECTOR || seen.is_some_and(|n| n >= 256 || i >= 16383) {
+            continue;
+        }
+        size += cost;
+        places.entry(term).or_default().push((i + 1).min(16383));
+    }
+    let one = |(term, at): (&&str, &Vec<usize>)| format!("'{term}':{}", at.iter().map(usize::to_string).collect::<Vec<_>>().join(","));
+    places.iter().map(one).collect::<Vec<_>>().join(" ")
 }
 
 /// The readable text of a record: its string values, rich text without tags.
@@ -117,19 +220,24 @@ pub fn terms(text: &str, query: bool) -> String {
     out.join(" ")
 }
 
-/// The FTS5 query for what a visitor typed: every term must appear; the last word also matches as a prefix.
-fn match_expr(q: &str) -> Option<String> {
+/// The query for what a visitor typed, in the engine's words (FTS5's, or a Postgres `tsquery`): every term must
+/// appear; the last word also matches as a prefix.
+fn match_expr(q: &str, engine: Engine) -> Option<String> {
     let t = terms(q, true);
     let parts: Vec<&str> = t.split(' ').filter(|s| !s.is_empty()).take(32).collect();
     let last = parts.len().checked_sub(1)?;
     let ends_in_word = q.trim_end().chars().last().is_some_and(|c| c.is_alphanumeric() && !is_cjk(c));
+    let (quote, prefix, and) = match engine {
+        Engine::Sqlite => ('"', "*", " "),
+        Engine::Postgres => ('\'', ":*", " & "),
+    };
     Some(
         parts
             .iter()
             .enumerate()
-            .map(|(i, p)| if i == last && ends_in_word { format!("\"{p}\"*") } else { format!("\"{p}\"") })
+            .map(|(i, p)| format!("{quote}{p}{quote}{}", if i == last && ends_in_word { prefix } else { "" }))
             .collect::<Vec<_>>()
-            .join(" "),
+            .join(and),
     )
 }
 
@@ -149,17 +257,28 @@ pub fn search(conn: &Connection, q: &str, only: Option<&str>, viewer: crate::acc
 /// `search` in a language: matched and shown in that language's text (with its fallbacks); records not in that
 /// language are left out.
 pub fn search_in(conn: &Connection, q: &str, only: Option<&str>, viewer: crate::access::Viewer, limit: usize, lang: Option<&crate::langs::Current>) -> Result<Vec<Hit>, String> {
-    let Some(expr) = match_expr(q) else { return Ok(vec![]) };
+    let Some(expr) = match_expr(q, conn.engine()) else { return Ok(vec![]) };
     let fail = |e: crate::db::Error| format!("搜索失败：{e}");
     // ponytail: reads up to 500 hits and filters by access in Rust; push the rules into SQL if sites get that big.
-    let mut stmt = conn
-        .prepare(
+    let sql = match conn.engine() {
+        Engine::Sqlite => {
             "SELECT r.id, r.collection, r.owner, r.published FROM search s JOIN records r ON r.id = s.rowid
-             WHERE search MATCH ?1 AND (?2 IS NULL OR r.collection = ?2) ORDER BY bm25(search) LIMIT 500",
-        )
-        .map_err(fail)?;
+             WHERE search MATCH ?1 AND (?2 IS NULL OR r.collection = ?2) ORDER BY bm25(search) LIMIT 500"
+        }
+        Engine::Postgres => {
+            // A term no tsvector holds is in no record.
+            if terms(q, true).split(' ').any(|t| t.len() > MAX_TERM) {
+                return Ok(vec![]);
+            }
+            refresh(conn).map_err(fail)?;
+            // Rank over length (2), as BM25 also favours the shorter of two texts that say it as often.
+            "SELECT r.id, r.collection, r.owner, r.published FROM search s JOIN records r ON r.id = s.id
+             WHERE s.terms @@ ?1::tsquery AND (?2 IS NULL OR r.collection = ?2) ORDER BY ts_rank(s.terms, ?1::tsquery, 2) DESC, r.id LIMIT 500"
+        }
+    };
+    let mut stmt = conn.prepare(sql).map_err(fail)?;
     let rows = stmt
-        .query_map(crate::db::params![expr, only], |r| {
+        .query_map(params![expr, only], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<String>>(3)?))
         })
         .map_err(fail)?;
@@ -245,8 +364,10 @@ mod tests {
         assert_eq!(terms("陶瓷杯 Big-Cup", false), "陶 瓷 杯 陶瓷 瓷杯 big cup");
         assert_eq!(terms("陶瓷杯", true), "陶瓷 瓷杯");
         assert_eq!(terms("杯", true), "杯");
-        assert_eq!(match_expr("陶瓷 cu"), Some("\"陶瓷\" \"cu\"*".into()));
-        assert_eq!(match_expr("  "), None);
+        assert_eq!(match_expr("陶瓷 cu", Engine::Sqlite), Some("\"陶瓷\" \"cu\"*".into()));
+        assert_eq!(match_expr("陶瓷 cu", Engine::Postgres), Some("'陶瓷' & 'cu':*".into()));
+        assert_eq!(match_expr("  ", Engine::Sqlite), None);
+        assert_eq!(tsvector("陶 瓷 陶瓷 big 陶"), "'big':4 '瓷':2 '陶':1,5 '陶瓷':3");
         assert_eq!(text_of(r#"{"t":"<p>你好&amp;<b>世界</b></p>","img":"/uploads/a.png","n":3}"#).trim(), "你好& 世界");
         assert_eq!(snippet("一二三四五 陶瓷 六七", "陶瓷"), "一二三四五 陶瓷 六七");
     }

@@ -47,6 +47,39 @@ fn constant_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+// Preferences are a JSON object in a text column, read and changed here: the engines' own JSON functions differ.
+
+fn parse_prefs(prefs: &str) -> Value {
+    serde_json::from_str(prefs).ok().filter(Value::is_object).unwrap_or_else(|| Value::Object(Default::default()))
+}
+
+/// `prefs` with one string preference set.
+fn with_pref(prefs: &str, key: &str, value: &str) -> String {
+    let mut all = parse_prefs(prefs);
+    all[key] = Value::String(value.into());
+    all.to_string()
+}
+
+/// The admin's preferences with the session's laid over them, as SQLite's `json_patch` does it (RFC 7396): a null
+/// takes a key away, an object is laid over an object.
+fn merged_prefs(admin: &str, session: &str) -> Value {
+    fn lay(under: &mut Value, over: Value) {
+        let Value::Object(over) = over else { return *under = over };
+        if !under.is_object() {
+            *under = Value::Object(Default::default());
+        }
+        for (key, value) in over {
+            match value {
+                Value::Null => drop(under.as_object_mut().and_then(|u| u.remove(&key))),
+                value => lay(&mut under[key.as_str()], value),
+            }
+        }
+    }
+    let mut all = parse_prefs(admin);
+    lay(&mut all, parse_prefs(session));
+    all
+}
+
 fn failures(conn: &Connection, key: &str) -> crate::db::Result<i64> {
     conn.query_row("SELECT count(*) FROM login_attempts WHERE key = ?1 AND at > datetime('now', '-15 minutes')", [key], |r| r.get(0))
 }
@@ -96,8 +129,10 @@ pub fn login_finish(conn: &Connection, email: &str, attempt: Attempt, ok: bool, 
     let Some((admin_id, _)) = attempt.found.filter(|_| ok) else { return Err(BAD_LOGIN.into()) };
     conn.execute("DELETE FROM login_attempts WHERE key = ?1 OR rowid IN (?2, ?3)", params![format!("email:{email}"), attempt.rows[0], attempt.rows[1]]).map_err(db)?;
     conn.execute("DELETE FROM admin_sessions WHERE expires_at <= datetime('now')", []).map_err(db)?;
-    conn.execute("UPDATE admins SET prefs = json_set(prefs, '$.lang', ?2) WHERE id = ?1 AND json_extract(prefs, '$.lang') IS NULL", params![admin_id, lang])
-        .map_err(db)?;
+    let prefs: String = conn.query_row("SELECT prefs FROM admins WHERE id = ?1", [admin_id], |r| r.get(0)).map_err(db)?;
+    if parse_prefs(&prefs)["lang"].is_null() {
+        conn.execute("UPDATE admins SET prefs = ?2 WHERE id = ?1", params![admin_id, with_pref(&prefs, "lang", lang)]).map_err(db)?;
+    }
     let token = random_hex();
     conn.execute(
         "INSERT INTO admin_sessions(token_hash, admin_id, csrf, expires_at) VALUES(?1, ?2, ?3, datetime('now', '+30 days'))",
@@ -151,20 +186,19 @@ fn from_token(conn: &Connection, token: &str) -> Option<AdminUser> {
     let token_hash = sha256_hex(token);
     let (user, live) = conn
         .query_row(
-            "SELECT a.id, a.email, a.role, s.csrf, json_patch(a.prefs, s.prefs), s.expires_at > datetime('now')
+            "SELECT a.id, a.email, a.role, s.csrf, a.prefs, s.prefs, s.expires_at > datetime('now')
              FROM admin_sessions s JOIN admins a ON a.id = s.admin_id WHERE s.token_hash = ?1",
             [&token_hash],
             |r| {
-                let prefs: String = r.get(4)?;
                 let user = AdminUser {
                     id: r.get(0)?,
                     email: r.get(1)?,
                     role: r.get(2)?,
                     csrf: r.get(3)?,
                     token_hash: token_hash.clone(),
-                    prefs: serde_json::from_str(&prefs).unwrap_or_else(|_| Value::Object(Default::default())),
+                    prefs: merged_prefs(&r.get::<_, String>(4)?, &r.get::<_, String>(5)?),
                 };
-                Ok((user, r.get::<_, bool>(5)?))
+                Ok((user, r.get::<_, bool>(6)?))
             },
         )
         .ok()?;
@@ -203,7 +237,8 @@ pub fn use_preview(conn: &Connection, token: &str) -> bool {
     let ok = token.len() == 32 && token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     ok && conn
         .execute(
-            "UPDATE preview_tokens SET expires_at = min(datetime('now', '+1 hour'), datetime(coalesce(created_at, expires_at), '+8 hours'))
+            "UPDATE preview_tokens SET expires_at = CASE WHEN datetime('now', '+1 hour') < datetime(coalesce(created_at, expires_at), '+8 hours')
+               THEN datetime('now', '+1 hour') ELSE datetime(coalesce(created_at, expires_at), '+8 hours') END
              WHERE token_hash = ?1 AND expires_at > datetime('now') AND coalesce(created_at, expires_at) > datetime('now', '-8 hours')
              AND session IN (SELECT token_hash FROM admin_sessions WHERE expires_at > datetime('now'))",
             [sha256_hex(token)],
@@ -213,29 +248,33 @@ pub fn use_preview(conn: &Connection, token: &str) -> bool {
 
 /// The language of the admin a preview token belongs to: the preview shows built-in pages the way the admin reads.
 pub fn preview_lang(conn: &Connection, token: &str) -> Option<crate::i18n::Lang> {
-    let prefs: String = conn
+    let prefs = conn
         .query_row(
-            "SELECT json_patch(a.prefs, s.prefs) FROM preview_tokens p JOIN admin_sessions s ON s.token_hash = p.session
+            "SELECT a.prefs, s.prefs FROM preview_tokens p JOIN admin_sessions s ON s.token_hash = p.session
              JOIN admins a ON a.id = s.admin_id WHERE p.token_hash = ?1",
             [sha256_hex(token)],
-            |r| r.get(0),
+            |r| Ok(merged_prefs(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?)),
         )
         .ok()?;
-    serde_json::from_str::<serde_json::Value>(&prefs).ok().and_then(|p| p["lang"].as_str().and_then(crate::i18n::Lang::parse))
+    prefs["lang"].as_str().and_then(crate::i18n::Lang::parse)
 }
 
 /// Stores one string preference on the admin account, kept across sessions.
 pub fn set_admin_pref(conn: &Connection, admin_id: i64, key: &str, value: &str) -> Result<(), String> {
-    conn.execute("UPDATE admins SET prefs = json_set(prefs, ?1, ?2) WHERE id = ?3", params![format!("$.{key}"), value, admin_id])
-        .map(drop)
-        .map_err(|e| format!("保存偏好失败：{e}"))
+    set_pref_in(conn, "admins", "id", crate::db::Value::Integer(admin_id), key, value)
 }
 
 /// Stores one string preference in the session's `prefs`.
 pub fn set_pref(conn: &Connection, token_hash: &str, key: &str, value: &str) -> Result<(), String> {
-    conn.execute("UPDATE admin_sessions SET prefs = json_set(prefs, ?1, ?2) WHERE token_hash = ?3", params![format!("$.{key}"), value, token_hash])
-        .map(drop)
-        .map_err(|e| format!("保存偏好失败：{e}"))
+    set_pref_in(conn, "admin_sessions", "token_hash", crate::db::Value::Text(token_hash.into()), key, value)
+}
+
+/// Sets one preference in the `prefs` of the row of `table` whose `column` is `id`, if there is such a row.
+fn set_pref_in(conn: &Connection, table: &str, column: &str, id: crate::db::Value, key: &str, value: &str) -> Result<(), String> {
+    let db = |e: crate::db::Error| format!("保存偏好失败：{e}");
+    let prefs: Option<String> = conn.query_row(&format!("SELECT prefs FROM {table} WHERE {column} = ?1"), [&id], |r| r.get(0)).optional().map_err(db)?;
+    let Some(prefs) = prefs else { return Ok(()) };
+    conn.execute(&format!("UPDATE {table} SET prefs = ?1 WHERE {column} = ?2"), params![with_pref(&prefs, key, value), id]).map(drop).map_err(db)
 }
 
 pub fn check_csrf(user: &AdminUser, form_token: &str) -> Result<(), StatusCode> {

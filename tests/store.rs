@@ -4,10 +4,16 @@ use cms_harness::store;
 #[test]
 fn creates_all_tables_and_is_idempotent() {
     let conn = common::store();
-    let names: Vec<String> = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").unwrap()
-        .query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
-    assert_eq!(names, ["admin_sessions", "admins", "api_keys", "collections", "epochs", "fn_log", "hook_outbox", "hooks", "login_attempts", "member_attempts", "member_sessions", "members", "notes", "options", "preview_tokens", "records", "releases", "schedules", "search", "search_config", "search_content", "search_data", "search_docsize", "search_idx", "shield_events", "site_files", "site_settings", "url_history", "versions", "views", "web_search"]);
+    let names = conn.tables().unwrap();
+    // The full-text index is FTS5's five tables on SQLite and two tables of this project's own on Postgres.
+    let search: &[&str] = match conn.engine() {
+        cms_harness::db::Engine::Sqlite => &["search", "search_config", "search_content", "search_data", "search_docsize", "search_idx"],
+        cms_harness::db::Engine::Postgres => &["search", "search_stale"],
+    };
+    let mut expected = vec!["admin_sessions", "admins", "api_keys", "collections", "epochs", "fn_log", "hook_outbox", "hooks", "login_attempts", "member_attempts", "member_sessions", "members", "notes", "options", "preview_tokens", "records", "releases", "schedules", "shield_events", "site_files", "site_settings", "url_history", "versions", "views", "web_search"];
+    expected.extend(search);
+    expected.sort();
+    assert_eq!(names, expected);
     conn.execute_batch(store::SCHEMA).unwrap(); // second run must not fail
 }
 

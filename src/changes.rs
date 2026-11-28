@@ -2,7 +2,7 @@
 
 use crate::auth::Actor;
 use crate::schema::CollectionDef;
-use crate::db::{params, Value as Sql, Connection, OptionalExtension};
+use crate::db::{params, Value as Sql, Connection, Engine, OptionalExtension};
 use serde_json::Value;
 use std::fmt;
 
@@ -252,12 +252,20 @@ fn live_def_opt(conn: &Connection, name: &str) -> Result<Option<CollectionDef>, 
     }
 }
 
+/// The name a field's index goes by. ponytail: Postgres keeps 63 bytes of a name, so two fields of one collection
+/// that agree that far share an index there (the other goes without); name them by a hash if that ever bites.
+fn index_name(conn: &Connection, collection: &str, field: &str) -> String {
+    let mut name = format!("hc:{collection}:{field}");
+    if conn.engine() == Engine::Postgres {
+        name.truncate(63);
+    }
+    name
+}
+
 fn drop_indexes(conn: &Connection, collection: &str, keep: &[String]) -> Result<(), String> {
     let prefix = format!("hc:{collection}:");
-    let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND substr(name, 1, ?1) = ?2").map_err(|e| e.to_string())?;
-    let old: Vec<String> = stmt.query_map(params![prefix.len() as i64, prefix], |r| r.get(0)).map_err(|e| e.to_string())?
-        .collect::<Result<_, _>>().map_err(|e| e.to_string())?;
-    for name in old.into_iter().filter(|n| !keep.contains(n)) {
+    let old = conn.indexes().map_err(|e| e.to_string())?;
+    for (name, _) in old.into_iter().filter(|(n, _)| n.starts_with(&prefix) && !keep.contains(n)) {
         conn.execute(&format!("DROP INDEX \"{name}\""), []).map_err(|e| format!("删除索引“{name}”失败：{e}"))?;
     }
     Ok(())
@@ -267,10 +275,17 @@ fn drop_indexes(conn: &Connection, collection: &str, keep: &[String]) -> Result<
 /// on exactly the expression `query` filters by.
 pub fn sync_indexes(conn: &Connection, def: &CollectionDef) -> Result<(), String> {
     let mut keep = vec![];
+    let have = conn.indexes().map_err(|e| e.to_string())?;
     for f in def.fields.iter().filter(|f| f.index || f.unique) {
-        let name = format!("hc:{}:{}", def.name, f.name);
+        let name = index_name(conn, &def.name, &f.name);
+        let kind = crate::query::Kind::of(f);
+        // Postgres's expression says how the field is compared, so an index made when the field was of another
+        // type no longer serves: it is made again.
+        if have.iter().any(|(n, sql)| *n == name && !sql.contains(kind.mark(conn.engine()))) {
+            conn.execute(&format!("DROP INDEX \"{name}\""), []).map_err(|e| format!("删除索引“{name}”失败：{e}"))?;
+        }
         conn.execute(
-            &format!("CREATE INDEX IF NOT EXISTS \"{name}\" ON records(json_extract(published,'$.{}')) WHERE collection = '{}'", f.name, def.name),
+            &format!("CREATE INDEX IF NOT EXISTS \"{name}\" ON records({}) WHERE collection = '{}'", crate::query::indexed(conn.engine(), &f.name, kind), def.name),
             [],
         ).map_err(|e| format!("创建索引“{name}”失败：{e}"))?;
         keep.push(name);
@@ -327,11 +342,12 @@ pub fn check_unique(conn: &Connection, def: &CollectionDef, id: Option<i64>, doc
             return Err(format!("字段名“{}”不合法，无法检查唯一性。", f.name));
         }
         let Some(p) = doc.get(&f.name).and_then(crate::query::to_sql) else { continue };
-        let draft = if live_only { String::new() } else { format!(" OR json_extract(draft,'$.{0}') = ?2", f.name) };
+        let on = |col: &str| crate::query::field(conn.engine(), col, &f.name, crate::query::Kind::of(f));
+        let draft = if live_only { String::new() } else { format!(" OR {} = ?2", on("draft")) };
         let sql = format!(
-            "SELECT id FROM records WHERE collection = ?1 AND id IS NOT ?3 AND (published IS NOT NULL OR draft IS NOT NULL) \
-             AND (json_extract(published,'$.{0}') = ?2{draft}) LIMIT 1",
-            f.name
+            "SELECT id FROM records WHERE collection = ?1 AND id IS DISTINCT FROM ?3 AND (published IS NOT NULL OR draft IS NOT NULL) \
+             AND ({} = ?2{draft}) LIMIT 1",
+            on("published")
         );
         let other: Option<i64> = conn
             .query_row(&sql, params![def.name, p, id], |r| r.get(0))
@@ -424,7 +440,7 @@ pub fn check_structure(conn: &Connection, name: &str, new: &CollectionDef) -> Re
     };
     let fail = |e: crate::db::Error| format!("检查集合“{name}”的记录失败：{e}");
     let mut stmt = conn
-        .prepare("SELECT id, published, CASE WHEN draft_deleted THEN NULL ELSE draft END FROM records WHERE collection = ?1 AND (published IS NOT NULL OR draft IS NOT NULL) ORDER BY id")
+        .prepare("SELECT id, published, CASE WHEN draft_deleted <> 0 THEN NULL ELSE draft END FROM records WHERE collection = ?1 AND (published IS NOT NULL OR draft IS NOT NULL) ORDER BY id")
         .map_err(fail)?;
     // The leftover draft of a record that is being deleted is never published, so it is not checked.
     let rows: Vec<(i64, Option<String>, Option<String>)> =
@@ -1086,6 +1102,8 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
         let text = format!("{} 发布了 {} 处修改：{note}", actor.name, published.len());
         crate::hooks::fire(&tx, "publish", &text, serde_json::json!({ "release_id": release, "published": published, "note": note, "by": actor.name }));
         tx.commit().map_err(fail)?;
+        // Postgres indexes what went live here, not in a trigger. If this fails the next search does it.
+        let _ = crate::search::refresh(conn);
     }
     // Without a commit, dropping the transaction rolls everything back.
     Ok(Release { id: release, published, skipped })
@@ -1237,9 +1255,11 @@ fn check_links(conn: &Connection, released: &[(i64, String)], files: &[String], 
     }
     for id in gone {
         // Stored documents are JSON: the quote after the id is escaped.
-        let needle = format!("%/_r/{id}\\\"%");
+        // (And doubled here: the backslash is also what the pattern escapes with, said outright because the
+        // engines differ on what escapes when nothing is said.)
+        let needle = format!("%/_r/{id}\\\\\"%");
         let mut stmt = conn
-            .prepare("SELECT 'record:' || id FROM records WHERE published LIKE ?1 AND id != ?2 UNION ALL SELECT 'file:' || path FROM site_files WHERE published LIKE ?1")
+            .prepare("SELECT 'record:' || id FROM records WHERE published LIKE ?1 ESCAPE '\\' AND id != ?2 UNION ALL SELECT 'file:' || path FROM site_files WHERE published LIKE ?1 ESCAPE '\\'")
             .map_err(fail)?;
         let users: Vec<String> = stmt.query_map(params![needle, id], |r| r.get(0)).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
         for from in users {

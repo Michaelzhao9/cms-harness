@@ -27,6 +27,18 @@ CREATE TRIGGER IF NOT EXISTS records_slug_history AFTER UPDATE OF slug ON record
     ON CONFLICT (collection, slug) DO UPDATE SET record_id = excluded.record_id;
 END;";
 
+/// The same for Postgres, where a trigger calls a function.
+pub const PG_TRIGGERS: &str = "
+CREATE OR REPLACE FUNCTION hc_slug_history() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO url_history(collection, slug, record_id) VALUES (OLD.collection, OLD.slug, OLD.id)
+    ON CONFLICT (collection, slug) DO UPDATE SET record_id = excluded.record_id;
+  RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER records_slug_history AFTER UPDATE OF slug ON records FOR EACH ROW
+  WHEN (OLD.slug IS NOT NULL AND NEW.slug IS DISTINCT FROM OLD.slug AND OLD.published IS NOT NULL)
+  EXECUTE FUNCTION hc_slug_history();";
+
 /// A path segment from text: lowercase, letters and digits of any script kept, everything else a single `-`.
 pub fn slugify(s: &str) -> String {
     let mut out = String::new();
@@ -168,7 +180,7 @@ fn slug_of(conn: &Connection, id: i64, mode: Mode) -> Option<String> {
 fn doc_of(conn: &Connection, id: i64, mode: Mode) -> Option<Value> {
     let sql = match mode {
         Mode::Live => "SELECT published FROM records WHERE id = ?1",
-        Mode::Preview => "SELECT CASE WHEN draft_deleted THEN NULL ELSE coalesce(draft, published) END FROM records WHERE id = ?1",
+        Mode::Preview => "SELECT CASE WHEN draft_deleted <> 0 THEN NULL ELSE coalesce(draft, published) END FROM records WHERE id = ?1",
     };
     let doc: Option<String> = conn.query_row(sql, [id], |r| r.get(0)).optional().ok().flatten().flatten();
     doc.and_then(|d| serde_json::from_str(&d).ok())

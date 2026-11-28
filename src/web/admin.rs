@@ -19,10 +19,10 @@ fn nav_collections(conn: &Connection) -> crate::db::Result<Vec<Value>> {
     // Counted like `changes::record_count`: drafts count, tombstones do not.
     let mut stmt = conn.prepare(
         "SELECT c.name, json_extract(coalesce(c.draft, c.published), '$.title'),
-                coalesce(sum(r.published IS NOT NULL OR r.draft IS NOT NULL), 0),
-                c.draft IS NOT NULL OR c.draft_deleted = 1 OR coalesce(max(r.draft IS NOT NULL OR r.draft_deleted = 1), 0),
+                sum(CASE WHEN r.published IS NOT NULL OR r.draft IS NOT NULL THEN 1 ELSE 0 END),
+                c.draft IS NOT NULL OR c.draft_deleted = 1 OR max(CASE WHEN r.draft IS NOT NULL OR r.draft_deleted = 1 THEN 1 ELSE 0 END) = 1,
                 json_extract(coalesce(c.draft, c.published), '$.group'), json_extract(coalesce(c.draft, c.published), '$.position'),
-                coalesce(json_extract(coalesce(c.draft, c.published), '$.single'), 0),
+                json_extract(coalesce(c.draft, c.published), '$.single'),
                 min(CASE WHEN r.published IS NOT NULL OR r.draft IS NOT NULL THEN r.id END)
          FROM collections c LEFT JOIN records r ON r.collection = c.name
          WHERE c.deleted = 0 OR c.draft IS NOT NULL
@@ -33,11 +33,12 @@ fn nav_collections(conn: &Connection) -> crate::db::Result<Vec<Value>> {
             let name: String = r.get(0)?;
             let title: Option<String> = r.get(1)?;
             // A collection of one record (集团介绍) opens that record; a list opens the list.
-            let only: Option<i64> = if r.get::<_, bool>(6)? { r.get(7)? } else { None };
+            let single = r.get::<_, Option<bool>>(6)?.unwrap_or(false);
+            let only: Option<i64> = if single { r.get(7)? } else { None };
             let href = only.map_or_else(|| format!("/admin/c/{name}"), |id| format!("/admin/r/{id}"));
             Ok(json!({ "name": name, "title": title.unwrap_or_else(|| name.clone()), "count": r.get::<_, i64>(2)?,
                 "pending": r.get::<_, bool>(3)?, "views": [], "group": r.get::<_, Option<String>>(4)?,
-                "position": r.get::<_, Option<i64>>(5)?, "single": r.get::<_, bool>(6)?, "href": href }))
+                "position": r.get::<_, Option<i64>>(5)?, "single": single, "href": href }))
         })?
         .collect::<crate::db::Result<_>>()?;
     let mut stmt = conn.prepare(

@@ -290,9 +290,10 @@ pub fn list(conn: &Connection, status: Option<&str>, query: Option<&str>, limit:
             return Err("status 只能是 active 或 disabled。".into());
         }
     }
-    let like = query.map(|q| format!("%{}%", q.trim().replace(['%', '_'], ""))).filter(|q| q != "%%");
+    // A backslash is doubled and named as the escape: Postgres escapes with it unasked, SQLite with nothing.
+    let like = query.map(|q| format!("%{}%", q.trim().replace(['%', '_'], "").replace('\\', "\\\\"))).filter(|q| q != "%%");
     let limit = limit.clamp(1, 200);
-    let filter = "(?1 IS NULL OR status = ?1) AND (?2 IS NULL OR email LIKE ?2 OR name LIKE ?2)";
+    let filter = format!("(?1 IS NULL OR status = ?1) AND (?2 IS NULL OR email {0} ?2 ESCAPE '\\' OR name {0} ?2 ESCAPE '\\')", conn.engine().like());
     let total: i64 = conn.query_row(&format!("SELECT count(*) FROM members WHERE {filter}"), params![status, like], |r| r.get(0)).map_err(db)?;
     let mut st = conn
         .prepare(&format!("SELECT id, email, name, status, created_at, last_login, data FROM members WHERE {filter} ORDER BY id DESC LIMIT ?3 OFFSET ?4"))

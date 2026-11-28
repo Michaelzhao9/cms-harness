@@ -1060,8 +1060,13 @@ pub fn check_live(conn: &Connection, problems: &mut Vec<String>) -> Result<(), S
     for path in paths {
         let result = if ext(&path) == "html" {
             let ctx = json!({ "request": { "path": format!("/{path}"), "query": {} }, "member": null });
+            // A page carries on when something it asks the database fails. On Postgres that failure would spoil
+            // the release this runs in: each page gets a savepoint, undone to (when dropped) if that happened.
+            let alone = conn.savepoint("hc_page").map_err(fail)?;
             // Whether it renders, not what it looks like: a picture's size is not looked up.
-            render(conn, std::path::Path::new(""), Mode::Live, &path, ctx).map(|_| ())
+            let rendered = render(conn, std::path::Path::new(""), Mode::Live, &path, ctx).map(|_| ());
+            let _ = alone.release();
+            rendered
         } else if is_script(&path) {
             let source = file(conn, Mode::Live, &path)?.unwrap_or_default();
             transpile(&path, &source).map(|_| ())

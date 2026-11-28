@@ -37,7 +37,6 @@ fn snapshot(app: &Shared) -> String {
         "SELECT name, published, draft, draft_deleted, deleted FROM collections ORDER BY name",
         "SELECT id, actor, note FROM releases ORDER BY id",
         "SELECT id, release_id, target, doc, prev FROM versions ORDER BY id",
-        "SELECT name, coalesce(sql, '') FROM sqlite_master ORDER BY name",
     ] {
         let mut stmt = conn.prepare(sql).unwrap();
         let n = stmt.column_count();
@@ -49,6 +48,7 @@ fn snapshot(app: &Shared) -> String {
             out.push('\n');
         }
     }
+    out.push_str(&format!("{:?}{:?}", conn.tables().unwrap(), conn.indexes().unwrap()));
     out
 }
 
@@ -186,9 +186,9 @@ async fn editors_cannot_manage_keys_or_admins() {
     ];
     let state = |app: &Shared| {
         let conn = app.conn();
-        let keys: String = conn.query_row("SELECT group_concat(name || revoked) FROM api_keys", [], |r| r.get(0)).unwrap();
-        let admins: String = conn.query_row("SELECT group_concat(email || role || password_hash) FROM admins", [], |r| r.get(0)).unwrap();
-        (keys, admins)
+        // Every row of a table as one text (joined here: each engine has its own name for that).
+        let all = |sql: &str| conn.prepare(sql).unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect::<Vec<_>>().join(",");
+        (all("SELECT name || revoked FROM api_keys ORDER BY id"), all("SELECT email || role || password_hash FROM admins ORDER BY id"))
     };
     let before = state(&app);
     for (path, fields) in &routes {

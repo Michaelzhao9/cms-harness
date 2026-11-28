@@ -168,12 +168,20 @@ pub fn summary(def: &crate::schema::CollectionDef, doc: &Value) -> String {
 /// `<` is taken out of the text: what a visitor typed must not become a mention of everyone in the group.
 pub fn fire(conn: &Connection, event: &str, text: &str, data: Value) {
     let text = short(&text.replace('<', "＜"), MAX_TEXT);
-    let _ = conn.execute(
-        "INSERT INTO hook_outbox(hook_id, event, text, data) SELECT h.id, ?1, ?2, ?3 FROM hooks h
-         WHERE EXISTS (SELECT 1 FROM json_each(h.events) e WHERE e.value = ?1)
-           AND (SELECT COUNT(*) FROM hook_outbox o WHERE o.hook_id = h.id) < ?4",
-        params![event, text, data.to_string(), MAX_WAITING],
-    );
+    // A statement that fails here must not spoil the caller's transaction, as on Postgres it otherwise would:
+    // what fails is undone to this point (dropping the savepoint does it) and the caller carries on.
+    let Ok(alone) = conn.savepoint("hc_hook") else { return };
+    // Who asked is read here: the engines read a JSON list in SQL each in their own way.
+    let Ok(mut st) = conn.prepare("SELECT id, events FROM hooks ORDER BY id") else { return };
+    let Ok(hooks) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) else { return };
+    for (id, _) in hooks.flatten().filter(|(_, events)| serde_json::from_str::<Vec<String>>(events).is_ok_and(|e| e.iter().any(|e| e == event))) {
+        let _ = conn.execute(
+            "INSERT INTO hook_outbox(hook_id, event, text, data) SELECT ?1, ?2, ?3, ?4
+             WHERE (SELECT COUNT(*) FROM hook_outbox o WHERE o.hook_id = ?1) < ?5",
+            params![id, event, text, data.to_string(), MAX_WAITING],
+        );
+    }
+    let _ = alone.release();
 }
 
 /// One message as a service wants it.

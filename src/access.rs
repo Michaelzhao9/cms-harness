@@ -54,7 +54,7 @@ pub fn read_scope(conn: &Connection, def: &CollectionDef, viewer: Viewer) -> Res
             Viewer::Member(id) => crate::members::by_id(conn, id).map(|m| crate::members::member_json(&m)),
             _ => None,
         };
-        return crate::rules::compile(Some(def), rule, member.as_ref(), None).map(|rule| Some(Scope::Rule(rule)));
+        return crate::rules::compile(conn.engine(), Some(def), rule, member.as_ref(), None).map(|rule| Some(Scope::Rule(rule)));
     }
     Ok(read_filter(&def.access, viewer).map(|owner| owner.map_or(Scope::All, Scope::Owner)))
 }
@@ -303,10 +303,16 @@ pub fn delete(conn: &Connection, collection: &str, id: i64, who: &Submitter) -> 
 pub(crate) fn pointed_at(conn: &Connection, collection: &str, id: i64) -> Result<bool, String> {
     for (name, def) in changes::live_defs(conn)? {
         for f in def.fields.iter().filter(|f| f.kind == FieldType::Relation && f.target.as_deref() == Some(collection) && crate::schema::valid_name(&f.name)) {
-            let sql = format!(
-                "SELECT 1 FROM records, json_each(CASE json_type(published,'$.{0}') WHEN 'array' THEN json_extract(published,'$.{0}')                  ELSE json_array(json_extract(published,'$.{0}')) END) AS v WHERE collection = ?1 AND published IS NOT NULL AND v.value = ?2 LIMIT 1",
-                f.name
-            );
+            // The field holds one id or a list of them.
+            let sql = match conn.engine() {
+                crate::db::Engine::Sqlite => format!(
+                    "SELECT 1 FROM records, json_each(CASE json_type(published,'$.{0}') WHEN 'array' THEN json_extract(published,'$.{0}') \
+                     ELSE json_array(json_extract(published,'$.{0}')) END) AS v WHERE collection = ?1 AND published IS NOT NULL AND v.value = ?2 LIMIT 1",
+                    f.name
+                ),
+                // `@>`: a list holds the value, or the value is it.
+                crate::db::Engine::Postgres => format!("SELECT 1 FROM records WHERE collection = ?1 AND published IS NOT NULL AND published::jsonb->'{}' @> to_jsonb(?2) LIMIT 1", f.name),
+            };
             if conn.query_row(&sql, params![name, id], |_| Ok(())).optional().map_err(db)?.is_some() {
                 return Ok(true);
             }
