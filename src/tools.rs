@@ -329,6 +329,12 @@ struct CreateCollection {
     /// = open" and "org = 3, newest due first". At most 5; single-value text, number, boolean, date, select and
     /// relation fields. A field in one may be filtered and sorted on without an index of its own.
     indexes: Option<Vec<Vec<String>>>,
+    /// false: its records keep no versions (nothing of theirs to restore), for a great many records nobody goes
+    /// back to, such as readings or logs: each is then stored once instead of twice.
+    history: Option<bool>,
+    /// false: its records are left out of the full-text index, and `search` never finds them. With history: false,
+    /// a collection of readings or logs is stored once instead of three times.
+    search: Option<bool>,
     fields: Vec<FieldDef>,
     note: String,
 }
@@ -380,6 +386,10 @@ struct UpdateCollection {
     position: Option<i64>,
     /// The collection's indexes over several fields, all of them (see create_collection); [] removes them.
     indexes: Option<Vec<Vec<String>>>,
+    /// false: no versions from now on (see create_collection); true: kept again.
+    history: Option<bool>,
+    /// false: out of the full-text index (what it had there goes once this is published); true: back in.
+    search: Option<bool>,
     add_fields: Option<Vec<FieldDef>>,
     change_fields: Option<Vec<FieldChange>>,
     remove_fields: Option<Vec<String>>,
@@ -476,6 +486,9 @@ fn create_collection(conn: &Connection, actor: &Actor, a: CreateCollection) -> R
         group: a.group.map(|g| g.trim().to_string()).filter(|g| !g.is_empty()),
         position: a.position,
         indexes: a.indexes.unwrap_or_default(),
+        // Only the exception is written down: a definition that says nothing keeps history and is searched.
+        history: a.history.filter(|keep| !keep),
+        search: a.search.filter(|searched| !searched),
     };
     let taken = conn
         .query_row("SELECT 1 FROM collections WHERE name = ?1", [&def.name], |_| Ok(()))
@@ -530,6 +543,12 @@ fn update_collection(conn: &Connection, actor: &Actor, a: UpdateCollection) -> R
     }
     if let Some(indexes) = a.indexes {
         def.indexes = indexes;
+    }
+    if let Some(keep) = a.history {
+        def.history = (!keep).then_some(false);
+    }
+    if let Some(searched) = a.search {
+        def.search = (!searched).then_some(false);
     }
     if let Some(p) = a.position {
         def.position = Some(p);

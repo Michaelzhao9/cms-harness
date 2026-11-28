@@ -140,7 +140,7 @@ pub fn submit(conn: &Connection, collection: &str, data: &Value, who: &Submitter
         )
         .map_err(db)?;
     crate::routes::assign(&tx, &def, id, &doc)?;
-    history(&tx, &actor, id, Some(&doc.to_string()), None, "访客提交")?;
+    history(&tx, &def, &actor, id, Some(&doc.to_string()), None, "访客提交")?;
     crate::hooks::fire(&tx, "submit", &crate::hooks::summary(&def, &doc), json!({ "collection": collection, "id": id, "record": doc }));
     tx.commit().map_err(db)?;
     Ok(id)
@@ -182,7 +182,11 @@ pub(crate) fn unique(conn: &Connection, def: &CollectionDef, id: Option<i64>, do
 }
 
 /// One line of history for a record a visitor or member wrote: what it is now (none: removed) and what it was.
-pub(crate) fn history(conn: &Connection, actor: &str, id: i64, doc: Option<&str>, prev: Option<&str>, note: &str) -> Result<(), String> {
+/// Nothing for a collection that keeps no history (`history: false`).
+pub(crate) fn history(conn: &Connection, def: &CollectionDef, actor: &str, id: i64, doc: Option<&str>, prev: Option<&str>, note: &str) -> Result<(), String> {
+    if !def.keeps_history() {
+        return Ok(());
+    }
     let release: i64 = conn.query_row("INSERT INTO releases(actor, note) VALUES (?1, ?2) RETURNING id", params![actor, note], |r| r.get(0)).map_err(db)?;
     conn.execute(
         "INSERT INTO versions(release_id, target, doc, prev, actor, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -285,7 +289,7 @@ pub fn update(conn: &Connection, collection: &str, id: i64, data: &Value, who: &
         let tx = conn.unchecked_transaction().map_err(db)?;
         tx.execute("UPDATE records SET published = ?2, draft = coalesce(?3, draft), updated_at = datetime('now') WHERE id = ?1", params![id, doc.to_string(), pending])
             .map_err(db)?;
-        history(&tx, &actor, id, Some(&doc.to_string()), Some(&text), "访客修改")?;
+        history(&tx, &def, &actor, id, Some(&doc.to_string()), Some(&text), "访客修改")?;
         tx.commit().map_err(db)
     };
     run().map_err(broken)
@@ -294,7 +298,7 @@ pub fn update(conn: &Connection, collection: &str, id: i64, data: &Value, who: &
 /// Removes a live record, when the collection's `delete` rule lets `who` and no other live record points at it.
 /// History keeps what it was, so the admin can bring it back.
 pub fn delete(conn: &Connection, collection: &str, id: i64, who: &Submitter) -> Result<(), Refused> {
-    let (_, text, _, _, _, key, actor) = permitted(conn, collection, id, who, "删除", |a| a.delete.as_deref(), None)?;
+    let (def, text, _, _, _, key, actor) = permitted(conn, collection, id, who, "删除", |a| a.delete.as_deref(), None)?;
     if pointed_at(conn, collection, id).map_err(broken)? {
         return Err((Refusal::Conflict, "还有别的内容用到这一条，不能删除。".into()));
     }
@@ -302,7 +306,7 @@ pub fn delete(conn: &Connection, collection: &str, id: i64, who: &Submitter) -> 
         conn.execute("INSERT INTO member_attempts(key) VALUES (?1)", [&key]).map_err(db)?;
         let tx = conn.unchecked_transaction().map_err(db)?;
         tx.execute("UPDATE records SET published = NULL, updated_at = datetime('now') WHERE id = ?1", [id]).map_err(db)?;
-        history(&tx, &actor, id, None, Some(&text), "访客删除")?;
+        history(&tx, &def, &actor, id, None, Some(&text), "访客删除")?;
         tx.commit().map_err(db)
     };
     run().map_err(broken)

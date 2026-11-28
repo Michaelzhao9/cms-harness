@@ -299,6 +299,7 @@ pub fn sync_indexes(conn: &Connection, def: &CollectionDef) -> Result<(), String
             .map_err(|e| format!("创建索引“{name}”失败：{e}"))?;
         keep.push(name);
     }
+    crate::search::follow(conn, def).map_err(|e| format!("更新集合“{}”的搜索索引失败：{e}", def.name))?;
     drop_indexes(conn, &def.name, &keep)
 }
 
@@ -1136,17 +1137,31 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
         let (table, key, val, _) = target.row();
         tx.query_row(&format!("SELECT published FROM {table} WHERE {key} = ?1"), [val], |r| r.get(0)).map_err(fail)
     };
+    // Records of a collection that keeps no history (`history: false`) get no version. Looked up only when there
+    // is such a collection.
+    let quiet: Vec<String> = live_defs(&tx)?.into_iter().filter(|(_, d)| !d.keeps_history()).map(|(n, _)| n).collect();
+    let unrecorded = |target: &Target| -> Result<bool, String> {
+        let Target::Record(id) = target else { return Ok(false) };
+        if quiet.is_empty() {
+            return Ok(false);
+        }
+        let collection: String = tx.query_row("SELECT collection FROM records WHERE id = ?1", [id], |r| r.get(0)).map_err(fail)?;
+        Ok(quiet.contains(&collection))
+    };
     let mut published = vec![];
     for (target, s) in items {
+        published.push(target.to_string());
+        if unrecorded(&target)? {
+            continue;
+        }
         let doc = if s.draft_deleted { None } else { live_copy(&target)? };
         tx.execute(version, params![release, target.to_string(), doc, s.published, s.actor.unwrap_or_else(|| actor.name.clone()), s.note.unwrap_or_else(|| note.to_string())])
             .map_err(fail)?;
-        published.push(target.to_string());
     }
     // Records rewritten by a definition change, but not themselves part of the release, get a version too.
     for (id, before, collection) in rewritten {
         let target = Target::Record(id);
-        if published.contains(&target.to_string()) {
+        if published.contains(&target.to_string()) || quiet.contains(&collection) {
             continue;
         }
         let why = format!("随集合“{collection}”的结构改动自动转换");

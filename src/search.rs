@@ -21,14 +21,22 @@ use crate::db::{params, Connection, Engine};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
-/// The triggers, after `register` has added the functions they call and the `search` table.
+/// The collections left out of the index (`search: false`), made again from the live definitions (`follow`).
+const SKIP: &str = "CREATE TABLE IF NOT EXISTS search_skip(collection TEXT PRIMARY KEY);";
+
+/// The triggers, after `register` has added the functions they call and the `search` table. Made anew each time
+/// the database is opened, so one written by an older version gets these.
 pub const SCHEMA: &str = "
-CREATE TRIGGER IF NOT EXISTS records_search_insert AFTER INSERT ON records WHEN new.published IS NOT NULL BEGIN
+DROP TRIGGER IF EXISTS records_search_insert;
+CREATE TRIGGER records_search_insert AFTER INSERT ON records
+  WHEN new.published IS NOT NULL AND new.collection NOT IN (SELECT collection FROM search_skip) BEGIN
   INSERT INTO search(rowid, terms) VALUES (new.id, hc_terms(hc_text(new.published)));
 END;
-CREATE TRIGGER IF NOT EXISTS records_search_update AFTER UPDATE OF published ON records BEGIN
+DROP TRIGGER IF EXISTS records_search_update;
+CREATE TRIGGER records_search_update AFTER UPDATE OF published ON records BEGIN
   DELETE FROM search WHERE rowid = old.id;
-  INSERT INTO search(rowid, terms) SELECT new.id, hc_terms(hc_text(new.published)) WHERE new.published IS NOT NULL;
+  INSERT INTO search(rowid, terms) SELECT new.id, hc_terms(hc_text(new.published))
+    WHERE new.published IS NOT NULL AND new.collection NOT IN (SELECT collection FROM search_skip);
 END;
 CREATE TRIGGER IF NOT EXISTS records_search_delete AFTER DELETE ON records BEGIN
   DELETE FROM search WHERE rowid = old.id;
@@ -67,7 +75,7 @@ pub fn register(conn: &Connection) -> crate::db::Result<()> {
 pub fn backfill(conn: &Connection) -> crate::db::Result<()> {
     conn.execute(
         "INSERT INTO search(rowid, terms) SELECT id, hc_terms(hc_text(published)) FROM records
-         WHERE published IS NOT NULL AND id NOT IN (SELECT rowid FROM search)",
+         WHERE published IS NOT NULL AND id NOT IN (SELECT rowid FROM search) AND collection NOT IN (SELECT collection FROM search_skip)",
         [],
     )?;
     Ok(())
@@ -76,14 +84,41 @@ pub fn backfill(conn: &Connection) -> crate::db::Result<()> {
 /// Everything search needs in a database being opened: the index, what keeps it up to date, and the records
 /// published before there was one.
 pub fn setup(conn: &Connection) -> crate::db::Result<()> {
+    conn.execute_batch(SKIP)?;
     if conn.engine() == Engine::Sqlite {
         register(conn)?;
         conn.execute_batch(SCHEMA)?;
         return backfill(conn);
     }
     conn.execute_batch(PG_SCHEMA)?;
-    conn.execute("INSERT INTO search_stale SELECT id FROM records WHERE published IS NOT NULL AND id NOT IN (SELECT id FROM search)", [])?;
+    conn.execute(
+        "INSERT INTO search_stale SELECT id FROM records WHERE published IS NOT NULL AND id NOT IN (SELECT id FROM search)
+         AND collection NOT IN (SELECT collection FROM search_skip)",
+        [],
+    )?;
     refresh(conn)
+}
+
+/// Keeps the index to what `def` says: a collection with `search: false` is left out, and what it had in the index
+/// goes; one put back has its live records indexed again. Nothing is done when nothing changed. At publish and at
+/// start (`changes::sync_indexes`).
+pub fn follow(conn: &Connection, def: &crate::schema::CollectionDef) -> crate::db::Result<()> {
+    let sqlite = conn.engine() == Engine::Sqlite;
+    if def.searched() {
+        if conn.execute("DELETE FROM search_skip WHERE collection = ?1", [&def.name])? > 0 {
+            let sql = if sqlite {
+                "INSERT INTO search(rowid, terms) SELECT id, hc_terms(hc_text(published)) FROM records
+                 WHERE collection = ?1 AND published IS NOT NULL AND id NOT IN (SELECT rowid FROM search)"
+            } else {
+                "INSERT INTO search_stale SELECT id FROM records WHERE collection = ?1 AND published IS NOT NULL"
+            };
+            conn.execute(sql, [&def.name])?;
+        }
+    } else if conn.execute("INSERT INTO search_skip(collection) VALUES (?1) ON CONFLICT DO NOTHING", [&def.name])? > 0 {
+        let sql = if sqlite { "DELETE FROM search WHERE rowid IN (SELECT id FROM records WHERE collection = ?1)" } else { "DELETE FROM search WHERE id IN (SELECT id FROM records WHERE collection = ?1)" };
+        conn.execute(sql, [&def.name])?;
+    }
+    Ok(())
 }
 
 /// Postgres: indexes the records the triggers noted since the last time. (SQLite's triggers have done it already.)
@@ -101,7 +136,8 @@ pub fn refresh(conn: &Connection) -> crate::db::Result<()> {
     let stale: Vec<(i64, Option<String>)> = conn
         .prepare(
             "WITH gone AS (DELETE FROM search_stale RETURNING id)
-             SELECT g.id, r.published FROM (SELECT DISTINCT id FROM gone) g LEFT JOIN records r ON r.id = g.id",
+             SELECT g.id, CASE WHEN s.collection IS NULL THEN r.published END FROM (SELECT DISTINCT id FROM gone) g
+             LEFT JOIN records r ON r.id = g.id LEFT JOIN search_skip s ON s.collection = r.collection",
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<crate::db::Result<_>>()?;
@@ -128,7 +164,7 @@ pub fn rebuild(conn: &Connection) -> crate::db::Result<()> {
     // Waits for the lock `refresh` only tries for, so the work is done here and not left to another server.
     conn.execute_batch(
         "DELETE FROM search; DELETE FROM search_stale;
-         INSERT INTO search_stale SELECT id FROM records WHERE published IS NOT NULL;
+         INSERT INTO search_stale SELECT id FROM records WHERE published IS NOT NULL AND collection NOT IN (SELECT collection FROM search_skip);
          SELECT pg_advisory_xact_lock(4201, hashtext(current_schema()));",
     )?;
     refresh(conn)

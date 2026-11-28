@@ -310,6 +310,8 @@ Mini programs, phone and desktop apps have no cookies: send `"session": "token"`
 
 Members look after their own account, from a page's script or an app alike, with their cookie or token: `POST /api/v1/members/logout` ends this session; with `{"everywhere": true}` it ends every one they have (a lost phone, someone else's computer). `POST /api/v1/members/password` with `{"password": the old one, "new_password": …}` changes the password, 10 characters at least; wrong old passwords count with failed logins, and every session but this one ends.
 
+A collection of a great many records nobody goes back to or searches (sensor readings, logs) can set `history: false` (no versions are kept, so none can be restored) and `search: false` (left out of full-text search): each record is then stored once instead of three times (the record, its history, the search index).
+
 A collection can also sit in a `group` (the site's section) with a `position`: the admin nav lists collections in that order, and each group folds.
 </details>
 
