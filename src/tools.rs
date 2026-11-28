@@ -39,7 +39,8 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<UpdateRecord>("update_record", Scope::Write, "修改记录草稿：只需传要改的字段，null 表示清空该字段。"),
             spec::<DeleteRecord>("delete_record", Scope::Write, "删除记录；从未发布的记录直接消失，已发布的待发布时才真正删除。"),
             spec::<GetRecord>("get_record", Scope::Read, "按编号读取一条记录（有草稿时返回草稿）和状态。"),
-            spec::<QueryRecords>("query_records", Scope::Read, "查询集合的记录（草稿视图）。filter 与 sort 只能用 id 或设置了 index/unique 的字段；status 可只看某几种状态的记录。"),
+            spec::<QueryRecords>("query_records", Scope::Read, "查询集合的记录（草稿视图）。filter 和 sort 可以用任何字段；filter 写 {\"字段\": 值} 或 {\"字段\": {\"gte\": 值}}，运算符有 eq、ne、gt、gte、lt、lte、contains（文字包含），in（几个值之一：{\"status\": {\"in\": [\"待发货\", \"已付款\"]}}）和 null（true 是没填的，false 是填了的）；status 只看某几种状态的记录；owner 只看某个会员从网站提交的。每条结果带 owner（提交它的会员，后台加的是 null）和 updated_at。"),
+            spec::<ChangeRecords>("change_records", Scope::Write, "一次改很多条记录（草稿，发布后生效）：按 filter、status、search、owner 或 ids 选出记录（写法和 query_records 一样，不写就是整个集合），再用 set 给它们同样的值（{\"status\": \"已发货\"}，null 是清空），或者用 script 按每条记录算出新值（一个 JavaScript 函数，参数是一条记录的字段和 id，返回要改的字段，不改这条就返回 null：r => ({ price: Math.round(r.price * 90) / 100 })；script 里只能算，不能读写数据），或者 delete: true 把它们都标成待删除。符合条件的全部一起改，一次最多 2000 条，多了就分段（按编号或时间）；每一条都先检查，有一条不合格就一条都不改，错误里说是哪一条。返回 matched（选中多少条）、changed（真的改了多少条）、sample（几条改前改后的样子，说给管理员听）和 publish_targets：发布时把它原样放进 publish 的 targets。"),
             spec::<AggregateRecords>("aggregate_records", Scope::Read, "汇总一个集合：符合条件的有多少条（count），数字字段的总和（sum）、平均（avg）、最小（min）、最大（max），可以按某个字段分组（group_by）：一次最多列 100 组（group_limit 可以要到 1000），从大到小；group_total 是一共有多少组，比列出来的多就说明没列完，用 group_offset 接着取，不要把列出来的当成全部去加总。筛选条件和 query_records 一样（filter、status、search）。回答“这个月卖了多少”“每种状态各有几单”这类问题时用它，不要把记录全读出来自己数。"),
             spec::<Search>("search", Scope::Read, "全文搜索已发布的记录（中文、英文都行），按相关度排序，返回集合、编号和命中的一小段文字。网站页面里用模板函数 search(q, collection=..., limit=...) 做站内搜索，访客只会搜到自己能看的内容。"),
             spec::<SchedulePublish>("schedule_publish", Scope::Publish, "定时发布：到了时间按普通发布的流程和检查上线，记在发布记录里，发布人是你。at 是时间，tz_offset_minutes 是这个时间所在时区比 UTC 快多少分钟（北京时间 480，默认 0 即 UTC）。不传 targets 就发布到时所有待发布的改动。"),
@@ -51,7 +52,9 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<Publish>("publish", Scope::Publish, "把待发布的改动发布上线：全部，或只发 targets 里列出的几项。发布前整体检查，不通过就什么都不上线。"),
             spec::<TargetArgs>("list_versions", Scope::Read, "列出一个对象的发布历史（最近 30 个版本）。target 形如 record:12、collection:news。"),
             spec::<RestoreVersion>("restore_version", Scope::Write, "把一个历史版本放回草稿，不会直接上线；发布后才生效。已删除的对象也能这样找回。"),
-            spec::<TargetArgs>("discard_draft", Scope::Write, "丢弃一个对象的草稿或待删除标记，回到线上版本；从未发布过的对象会直接消失。"),
+            spec::<TargetArgs>("discard_draft", Scope::Write, "丢弃一个对象的草稿或待删除标记，回到线上版本；从未发布过的对象会直接消失。target 写 records:<集合> 是丢掉这个集合所有记录的草稿（比如 change_records 改的那一批不要了）。"),
+            spec::<ListReleases>("list_releases", Scope::Read, "最近的发布：编号、谁发布的、说明、时间、改了几样。网站上访客、会员、函数直接写的不算在里面，all: true 才一起列。要撤回某一次发布，先在这里找到它的编号。"),
+            spec::<UndoRelease>("undo_release", Scope::Write, "撤回一次发布：把那次发布改动的每一样东西放回它之前的样子（草稿，发布后才生效）：那次新建的标成待删除，那次删掉的找回来。那次之后又被改过的、正有草稿等着发布的不动，列在 left 里，说给管理员听。返回 put_back（放回了什么）、left 和 publish_targets：发布时把它原样放进 publish 的 targets。"),
             spec::<NoArgs>("list_views", Scope::Read, "列出所有界面声明（不含已删除的），带状态；有草稿时返回草稿定义。"),
             spec::<SetView>("set_view", Scope::Structure, "新建或修改界面草稿：它基于哪个集合、显示哪些列、可过滤和排序的字段、允许的操作。发布后才生效。"),
             spec::<DeleteView>("delete_view", Scope::Structure, "删除界面草稿；从未发布的界面直接消失，已发布的待发布时才真正删除。"),
@@ -163,6 +166,7 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
         "delete_record" => delete_record(conn, actor, parse(name, args)?),
         "get_record" => get_record(conn, parse(name, args)?),
         "query_records" => query_records(conn, parse(name, args)?),
+        "change_records" => change_records(app, conn, actor, parse(name, args)?),
         "aggregate_records" => aggregate_records(conn, parse(name, args)?),
         "search" => {
             let a: Search = parse(name, args)?;
@@ -188,6 +192,11 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
         "list_versions" => list_versions(conn, parse(name, args)?),
         "restore_version" => restore_version(conn, actor, parse(name, args)?),
         "discard_draft" => discard_draft(conn, actor, parse(name, args)?),
+        "list_releases" => {
+            let a: ListReleases = parse(name, args)?;
+            changes::releases(conn, a.limit.unwrap_or(20), a.all.unwrap_or(false))
+        }
+        "undo_release" => undo_release(conn, actor, parse(name, args)?),
         "list_views" => parse::<NoArgs>(name, args).and_then(|_| list_views(conn)),
         "set_view" => set_view(conn, actor, parse(name, args)?),
         "delete_view" => delete_view(conn, actor, parse(name, args)?),
@@ -642,6 +651,9 @@ fn delete_collection(conn: &Connection, actor: &Actor, a: DeleteCollection) -> R
 
 // ---- record tools ----
 
+/// The most records one `change_records` takes: every one that matches, or none.
+const MAX_BATCH: usize = 2000;
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CreateRecord {
@@ -690,6 +702,32 @@ struct QueryRecords {
     offset: Option<i64>,
     /// Text to look for anywhere in a record, in any field; drafts are searched too.
     search: Option<String>,
+    /// Only the records this member added from the site.
+    owner: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ChangeRecords {
+    collection: String,
+    /// Which records, as in query_records; leave out (with the others) for every record of the collection.
+    filter: Option<Value>,
+    /// Keep only records in these states (draft, changed, published).
+    status: Option<Vec<query::Status>>,
+    /// Text anywhere in a record.
+    search: Option<String>,
+    /// Only the records this member added from the site.
+    owner: Option<i64>,
+    /// Only these records.
+    ids: Option<Vec<i64>>,
+    /// The same values for every record: `{"status": "shipped"}`; null empties a field.
+    set: Option<Value>,
+    /// JavaScript: a function from one record (its fields and `id`) to the fields to change in it, or null to
+    /// leave it as it is: `r => ({ price: Math.round(r.price * 90) / 100 })`. It can only compute.
+    script: Option<String>,
+    /// true: mark every record chosen for deletion.
+    delete: Option<bool>,
+    note: String,
 }
 
 struct RecRow {
@@ -988,15 +1026,12 @@ struct AggregateRecords {
 fn aggregate_records(conn: &Connection, a: AggregateRecords) -> Result<Value, String> {
     let def = collection_def_for_read(conn, &a.collection)?;
     let q = Query {
-        filters: a.filter.as_ref().map(|f| query::parse_filter(&def, f)).transpose()?.unwrap_or_default(),
+        filters: a.filter.as_ref().map(|f| query::parse_filter_in(&def, f, true)).transpose()?.unwrap_or_default(),
         status: a.status.unwrap_or_default(),
-        sort: None,
         limit: 1,
-        offset: 0,
-        owner: None,
         search: a.search,
-        rule: None,
-        ids: None,
+        scan: true,
+        ..Default::default()
     };
     query::totals(conn, &def, &q, false, &query::Totals { group_by: a.group_by, sum: a.sum, avg: a.avg, min: a.min, max: a.max, group_limit: a.group_limit, group_offset: a.group_offset })
 }
@@ -1004,7 +1039,7 @@ fn aggregate_records(conn: &Connection, a: AggregateRecords) -> Result<Value, St
 fn query_records(conn: &Connection, a: QueryRecords) -> Result<Value, String> {
     let def = collection_def_for_read(conn, &a.collection)?;
     let q = Query {
-        filters: a.filter.as_ref().map(|f| query::parse_filter(&def, f)).transpose()?.unwrap_or_default(),
+        filters: a.filter.as_ref().map(|f| query::parse_filter_in(&def, f, true)).transpose()?.unwrap_or_default(),
         status: a.status.unwrap_or_default(),
         sort: a.sort.map(|s| match s.strip_prefix('-') {
             Some(f) => (f.to_string(), true),
@@ -1012,14 +1047,117 @@ fn query_records(conn: &Connection, a: QueryRecords) -> Result<Value, String> {
         }),
         limit: a.limit.unwrap_or(20),
         offset: a.offset.unwrap_or(0),
-        owner: None,
+        owner: a.owner,
         search: a.search,
-        rule: None,
-        ids: None,
+        scan: true,
+        ..Default::default()
     };
     let (rows, total) = query::run(conn, &def, &q, false)?;
-    let items: Vec<Value> = rows.into_iter().map(|r| json!({ "id": r.id, "status": r.status, "data": r.doc })).collect();
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|r| json!({ "id": r.id, "status": r.status, "owner": r.owner, "updated_at": query::iso(&r.updated_at), "data": r.doc }))
+        .collect();
     Ok(json!({ "items": items, "total": total }))
+}
+
+/// `change_records`: every record chosen, changed as one, or none of them. Drafts, like every admin write.
+fn change_records(app: &App, conn: &Connection, actor: &Actor, a: ChangeRecords) -> Result<Value, String> {
+    let note = check_note(&a.note)?;
+    let removing = a.delete == Some(true);
+    if usize::from(a.set.is_some()) + usize::from(a.script.is_some()) + usize::from(removing) != 1 {
+        return Err("set、script、delete 三个里给一个：set 给所有记录同样的值，script 按每条记录算出新值，delete: true 把它们都标成待删除。".into());
+    }
+    let def = changes::effective_def(conn, &a.collection)?;
+    let mut q = Query {
+        filters: a.filter.as_ref().map(|f| query::parse_filter_in(&def, f, true)).transpose()?.unwrap_or_default(),
+        status: a.status.unwrap_or_default(),
+        sort: Some(("id".into(), false)),
+        limit: 100,
+        owner: a.owner,
+        search: a.search,
+        ids: a.ids,
+        scan: true,
+        ..Default::default()
+    };
+    let mut rows = vec![];
+    loop {
+        let (page, more) = query::page(conn, &def, &q, false)?;
+        rows.extend(page);
+        if rows.len() > MAX_BATCH {
+            return Err(format!("符合条件的记录超过 {MAX_BATCH} 条，一次最多改 {MAX_BATCH} 条：把条件收窄（比如按编号或时间分段），分几次做。什么都没有改。"));
+        }
+        if !more {
+            break;
+        }
+        q.offset += q.limit;
+    }
+    // A record waiting to be deleted is neither changed (that would take the deletion back) nor deleted twice.
+    rows.retain(|r| r.status != "deleting");
+    let done = |changed: usize, sample: Vec<Value>| {
+        let targets: Vec<String> = if changed > 0 { vec![format!("records:{}", a.collection)] } else { vec![] };
+        json!({ "matched": rows.len(), "changed": changed, "sample": sample, "publish_targets": targets })
+    };
+    let fail = |e: crate::db::Error| format!("写入失败：{e}");
+    let tx = conn.unchecked_transaction().map_err(fail)?;
+    if removing {
+        for r in &rows {
+            changes::mark_deleted_in(&tx, actor, &Target::Record(r.id), note).map_err(|e| format!("记录 {}：{e} 什么都没有改。", r.id))?;
+        }
+        tx.commit().map_err(fail)?;
+        let sample = rows.iter().take(5).map(|r| json!({ "id": r.id, "before": r.doc })).collect();
+        return Ok(done(rows.len(), sample));
+    }
+    // What each record is now, as drafts see it: its draft, or its live copy brought to the definition drafts follow.
+    let bases: Vec<Value> = rows
+        .iter()
+        .map(|r| if r.status == "published" { changes::to_current(conn, &a.collection, &r.raw) } else { Ok(r.raw.clone()) })
+        .collect::<Result<_, _>>()?;
+    let wanted: Vec<Value> = match (&a.set, &a.script) {
+        (Some(set), _) => vec![set.clone(); rows.len()],
+        (_, Some(script)) => {
+            let shown: Vec<Value> = rows
+                .iter()
+                .zip(&bases)
+                .map(|(r, b)| {
+                    let mut v = project(&def, b);
+                    v["id"] = json!(r.id);
+                    v
+                })
+                .collect();
+            crate::func::compute(script, &shown)?
+        }
+        _ => unreachable!("one of the three, checked above"),
+    };
+    let uploads = app.data_dir.join("uploads");
+    let (mut changed, mut sample) = (0, vec![]);
+    for ((r, base), data) in rows.iter().zip(&bases).zip(&wanted) {
+        let at = |e: String| format!("记录 {}：{e} 什么都没有改。", r.id);
+        let mut data = match data {
+            Value::Null => continue,
+            Value::Object(o) => o.clone(),
+            other => return Err(at(format!("要改的字段要写成一个对象 {{字段: 新值}}，收到的是 {other}。"))),
+        };
+        // A script that hands the record back whole hands back its id too, which is no field.
+        data.remove("id");
+        let data = Value::Object(data);
+        let doc = own_links(&tx, &app.origin, &def, normalize(&def, base, &data).map_err(at)?);
+        if doc == *base {
+            continue;
+        }
+        crate::media::check_fields(&uploads, &def, &data).map_err(at)?;
+        changes::check_unique(&tx, &def, Some(r.id), &doc, false).map_err(at)?;
+        check_relations(&tx, &def, &data).map_err(at)?;
+        changes::save_draft(&tx, actor, &Target::Record(r.id), &doc, note).map_err(at)?;
+        changed += 1;
+        if sample.len() < 5 {
+            let (before, after) = (project(&def, base), project(&def, &doc));
+            let moved: Vec<&String> = after.as_object().into_iter().flat_map(|o| o.keys()).filter(|k| before.get(*k) != after.get(*k)).collect();
+            let pick = |v: &Value| moved.iter().map(|k| ((*k).clone(), v.get(*k).cloned().unwrap_or(Value::Null))).collect::<serde_json::Map<_, _>>();
+            sample.push(json!({ "id": r.id, "before": pick(&before), "after": pick(&after) }));
+        }
+    }
+    tx.commit().map_err(fail)?;
+    Ok(done(changed, sample))
 }
 
 // ---- publish and history tools ----
@@ -1041,6 +1179,23 @@ struct Publish {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct ListReleases {
+    /// 1 to 100, default 20.
+    limit: Option<i64>,
+    /// true: the site's own live writes too (a visitor's, a member's, a function's).
+    all: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UndoRelease {
+    /// The release's number, as list_releases gives it.
+    release_id: i64,
+    note: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct RestoreVersion {
     target: String,
     version_id: i64,
@@ -1057,9 +1212,9 @@ fn check_structure_scope(actor: &Actor, target: &Target) -> Result<(), String> {
 
 fn publish(conn: &Connection, actor: &Actor, a: Publish) -> Result<Value, String> {
     let note = check_note(&a.note)?;
-    let targets = a.targets.map(|list| list.iter().map(|t| Target::parse(t)).collect::<Result<Vec<_>, _>>()).transpose()?;
+    let targets = a.targets.map(|list| changes::expand(conn, &list)?.iter().map(|t| Target::parse(t)).collect::<Result<Vec<_>, _>>()).transpose()?;
     let release = changes::publish(conn, actor, targets.as_deref(), note)?;
-    Ok(json!({ "release_id": release.id, "published": release.published, "skipped": release.skipped }))
+    Ok(json!({ "release_id": release.id, "published": changes::describe(conn, &release.published), "skipped": release.skipped }))
 }
 
 fn list_versions(conn: &Connection, a: TargetArgs) -> Result<Value, String> {
@@ -1074,7 +1229,26 @@ fn restore_version(conn: &Connection, actor: &Actor, a: RestoreVersion) -> Resul
     Ok(json!({ "target": a.target, "status": changes::target_status(conn, &target)? }))
 }
 
+fn undo_release(conn: &Connection, actor: &Actor, a: UndoRelease) -> Result<Value, String> {
+    let note = check_note(&a.note)?;
+    // Structure the release changed needs the structure scope to be put back, as to be changed.
+    let mut stmt = conn.prepare("SELECT target FROM versions WHERE release_id = ?1").map_err(|e| format!("读取发布记录失败：{e}"))?;
+    let targets: Vec<String> = stmt.query_map([a.release_id], |r| r.get(0)).map_err(|e| e.to_string())?.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+    for t in &targets {
+        check_structure_scope(actor, &Target::parse(t)?)?;
+    }
+    let (back, left) = changes::undo(conn, actor, a.release_id, note)?;
+    Ok(json!({ "put_back": changes::describe(conn, &back), "left": left, "publish_targets": changes::compact(conn, &back) }))
+}
+
 fn discard_draft(conn: &Connection, actor: &Actor, a: TargetArgs) -> Result<Value, String> {
+    if a.target.starts_with("records:") {
+        let all = changes::expand(conn, std::slice::from_ref(&a.target))?;
+        for t in &all {
+            changes::discard(conn, &Target::parse(t)?)?;
+        }
+        return Ok(json!({ "target": a.target, "discarded": all.len() }));
+    }
     let target = Target::parse(&a.target)?;
     check_structure_scope(actor, &target)?;
     changes::discard(conn, &target)?;

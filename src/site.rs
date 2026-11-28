@@ -560,7 +560,7 @@ impl Server<'_> {
         let filters = if filter.is_null() { vec![] } else { crate::query::parse_filter(&def, filter)? };
         let live = self.mode == Mode::Live;
         let status = if live { vec![] } else { vec![Status::Draft, Status::Changed, Status::Published] };
-        let mut q = Query { filters, status, sort: None, limit: 1, offset: 0, owner: None, search: None, rule: None, ids: None };
+        let mut q = Query { filters, status, sort: None, limit: 1, offset: 0, owner: None, search: None, rule: None, ids: None, scan: false };
         scope.apply(&mut q);
         Ok(crate::query::run(self.conn, &def, &q, live)?.1)
     }
@@ -584,7 +584,7 @@ impl Server<'_> {
         let live = self.mode == Mode::Live;
         // Preview: drafts over live copies, without records waiting to be deleted.
         let status = if live { vec![] } else { vec![Status::Draft, Status::Changed, Status::Published] };
-        let mut q = Query { filters, status, sort, limit, offset, owner: None, search: None, rule: None, ids };
+        let mut q = Query { filters, status, sort, limit, offset, owner: None, search: None, rule: None, ids, scan: false };
         scope.apply(&mut q);
         let mut rows = crate::query::rows(self.conn, &def, &q, live)?;
         let mut out = vec![];

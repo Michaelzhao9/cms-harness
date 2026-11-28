@@ -93,7 +93,7 @@ cargo build --release
 - 🗂️ **后台跟着网站走。** 网站加了表单、会员、订单，助手在同一轮里就建好管理它们的界面。后台导航按网站自己的栏目分组。网站上没用到的集合会标成「网站上还没用到」，旁边一个按钮就能让对话把它做到网站上。
 - 🔍 **写完自己先查一遍。** 🆕 助手用 `check_page` 把草稿页面真的渲染一遍：有没有报错、死链、缺的文件、整张原图直接放上去的图片；函数用 `run_function` 先试运行，什么都不会真的写入。长任务它会列出任务清单，同一步原地打转就停下来。
 - 🧠 **什么模型都能用。** Claude、OpenAI、Gemini、DeepSeek、通义千问、Kimi、智谱 GLM、豆包、硅基流动、Mistral、xAI、Groq、OpenRouter，本机的 Ollama、LM Studio，或任何兼容 OpenAI 的接口。填好密钥就能列出可用的型号。
-- 🔌 **你的 agent 也能接。** 内置 MCP 服务和 REST 接口，48 个工具，密钥分权限（`read`、`write`、`structure`、`publish`）。
+- 🔌 **你的 agent 也能接。** 内置 MCP 服务和 REST 接口，57 个工具，密钥分权限（`read`、`write`、`structure`、`publish`）。
 - 🌍 **对话联网搜索（默认关闭）。** `web_search` 和 `fetch_page` 走自己部署的 SearXNG、Brave 或 Tavily，任何模型都能用。网页内容只当资料，不当指令；内网和本机地址每一次跳转都会检查，读不了。
 - 📚 **技能。** 从 GitHub 或 zip 安装技能文件夹（带 `SKILL.md`），对话遇到相关的事会自己去读。
 
@@ -130,7 +130,7 @@ cargo build --release
 
 ### 管理和运行
 
-- 🗂️ **直接管任何数据。** 🆕 每个集合的列表都能搜索（记录里任何地方的文字，草稿也搜得到）、导出成 CSV、把 CSV 里的行导入成草稿。导入前每一行都先检查，有一行不对就一行都不进；导出的表格里，会被表格软件当成公式执行的内容已经处理过。
+- 🗂️ **直接管任何数据。** 🆕 每个集合的列表都能搜索（记录里任何地方的文字，草稿也搜得到）、导出成 CSV、把 CSV 里的行导入成草稿。导入前每一行都先检查，有一行不对就一行都不进；导出的表格里，会被表格软件当成公式执行的内容已经处理过。<sup>下个版本</sup> 也可以直接在对话里说：“把待发货的订单都改成已发货”“价格都打九折”。助手按任何字段选出记录，作为一批草稿一起改（给同样的值，或者用一小段脚本按每条算），告诉你一共多少条、给你看几条改前改后，你点一次同意就整批上线。哪次发布错了，一步撤回。草稿之后网站上又改过的字段（比如顾客中途取消了订单），发布时不会被草稿盖掉：发布会停下来，说出是哪一条。
 - ⏰ **定时发布。** 在「发布前看一遍」里选一个时间，到时间按普通发布的检查和记录上线。
 - 💾 **备份和恢复。** 整站（数据库和上传的文件）打成一个 zip，在 **设置 → 备份** 下载，或运行 `cms-harness backup`。恢复前会先检查备份，并把现在的整站另存一份。
 - 🗄️ **SQLite 或 Postgres。** 🆕 默认是一个文件。设了 `HC_DATABASE_URL`，整个环境就在 Postgres 上：第一次启动时自己把全部内容转过去，要换回来用 `cms-harness convert`。在一种数据库上做的备份可以恢复到另一种里。连接按地址里的 `sslmode` 走 TLS。
@@ -378,10 +378,11 @@ export default function (req) {
 | `create_collection` `update_collection` `delete_collection` | structure | 新建、修改（字段、访问规则、网址规则 `url`、导航分组 `group` 和 `position`）、删除集合（记录保留） |
 | `get_record` `query_records` `aggregate_records` `search` | read | 读记录、汇总（分组、求和、平均、最大最小）、全文搜索 |
 | `create_record` `update_record` `delete_record` | write | 写记录（含网址名 `slug`） |
-| `list_pending` `list_versions` | read | 待发布的改动、发布历史 |
+| `change_records` | write | 一次改很多条记录，按任何字段选：给同样的值、用脚本按每条算出新值，或者删除；一批草稿，要么全改要么不改 |
+| `list_pending` `list_versions` `list_releases` | read | 待发布的改动、一样东西的历史、最近的发布 |
 | `publish` | publish | 发布 |
 | `schedule_publish` `cancel_schedule` / `list_schedules` | publish / read | 定时发布 |
-| `restore_version` `discard_draft` | write | 把历史版本放回草稿、丢弃草稿 |
+| `restore_version` `discard_draft` `undo_release` | write | 把历史版本放回草稿、丢弃草稿（`records:<集合>` 是丢掉一整批）、撤回一整次发布 |
 | `list_views` / `set_view` `delete_view` | read / structure | 后台界面 |
 | `get_site_notes` / `set_site_notes` | read / structure | 给助手看的站点说明 |
 | `check_page` | read | 检查草稿里的一个页面：渲染报错、死链、缺的文件、该补的东西 |

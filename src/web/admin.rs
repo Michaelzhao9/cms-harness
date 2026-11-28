@@ -473,7 +473,18 @@ fn publish_page(app: &App, user: &AdminUser, checked: Option<&[String]>, note: &
     let status = if error.is_some() { StatusCode::BAD_REQUEST } else { StatusCode::OK };
     let schedules = crate::schedule::list(&app.conn()).map_err(content::internal)?;
     let can_publish = actor.can(crate::auth::Scope::Publish);
-    let requests = crate::requests::open(&app.conn()).map_err(content::internal)?;
+    let conn = app.conn();
+    let requests: Vec<Value> = crate::requests::open(&conn)
+        .map_err(content::internal)?
+        .into_iter()
+        .map(|r| {
+            let shown = crate::changes::describe(&conn, &r.targets);
+            let mut v = json!(r);
+            v["targets"] = json!(shown);
+            v
+        })
+        .collect();
+    drop(conn);
     let ctx = json!({ "items": items, "check": check, "publishable": publishable.len(), "note": note, "error": error,
         "schedules": schedules, "can_publish": can_publish, "requests": requests });
     Ok(Out::Page(status, "publish.html", content::shell(app, user, "publish", ctx)))

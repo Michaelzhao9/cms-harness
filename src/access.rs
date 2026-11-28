@@ -443,7 +443,7 @@ pub(crate) fn remove_live(conn: &Connection, def: &CollectionDef, id: i64, text:
         return Err((Refusal::Conflict, "网站上还有链接指向这一条，不能删除：先去掉那个链接。".into()));
     }
     conn.execute(
-        "UPDATE records SET published = NULL, draft = NULL, draft_actor = NULL, draft_note = NULL, draft_slug = NULL, draft_deleted = 0, \
+        "UPDATE records SET published = NULL, draft = NULL, draft_actor = NULL, draft_note = NULL, draft_slug = NULL, draft_base = NULL, draft_deleted = 0, \
          updated_at = datetime('now') WHERE id = ?1",
         [id],
     )

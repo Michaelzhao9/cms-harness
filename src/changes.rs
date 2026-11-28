@@ -90,7 +90,9 @@ pub fn save_draft(conn: &Connection, actor: &Actor, target: &Target, doc: &Value
     let (table, key, val, has_dd) = target.row();
     let doc = doc.to_string();
     let reset = if has_dd { ", draft_deleted = 0" } else { "" };
-    let slug = if matches!(target, Target::Record(_)) { ", draft_slug = NULL" } else { "" };
+    // A record's draft remembers the live copy it was last written against: publishing then sees what the site
+    // changed after that. Writing the draft again is deciding again, against what is live now.
+    let slug = if matches!(target, Target::Record(_)) { ", draft_slug = NULL, draft_base = published" } else { "" };
     let reset = format!("{reset}{slug}{}", touch(target));
     let n = conn
         .execute(
@@ -132,6 +134,7 @@ fn liveness(conn: &Connection, target: &Target) -> Result<(bool, bool), String> 
 fn clear_draft(conn: &Connection, target: &Target) -> Result<(), String> {
     let (table, key, val, has_dd) = target.row();
     let reset = if has_dd { ", draft_deleted = 0" } else { "" };
+    let reset = if matches!(target, Target::Record(_)) { format!("{reset}, draft_base = NULL") } else { reset.to_string() };
     let reset = format!("{reset}{}", touch(target));
     conn.execute(&format!("UPDATE {table} SET draft = NULL, draft_actor = NULL, draft_note = NULL{reset} WHERE {key} = ?1"), [val])
         .map_err(|e| db(target, e))?;
@@ -1120,9 +1123,12 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
             }
             Target::Record(id) => {
                 let collection: String = tx.query_row("SELECT collection FROM records WHERE id = ?1", [id], |r| r.get(0)).map_err(fail)?;
+                if !s.draft_deleted {
+                    overtaken(&tx, *id, &collection, s.published.as_deref(), s.draft.as_deref(), &mut problems)?;
+                }
                 let live = if s.draft_deleted { None } else { Some(live_copy_of(&tx, *id, &collection, s.draft.as_deref(), &mut problems)?) };
                 tx.execute(
-                    &format!("UPDATE records SET published = ?2, slug = coalesce(draft_slug, slug), draft_slug = NULL, {clear}, updated_at = datetime('now') WHERE id = ?1"),
+                    &format!("UPDATE records SET published = ?2, slug = coalesce(draft_slug, slug), draft_slug = NULL, draft_base = NULL, {clear}, updated_at = datetime('now') WHERE id = ?1"),
                     params![id, live],
                 )
                     .map_err(fail)?;
@@ -1263,6 +1269,11 @@ pub fn restore(conn: &Connection, actor: &Actor, target: &Target, version_id: i6
         return Err(format!("版本 {version_id} 是一次删除，没有内容可以恢复：请选更早的版本。"));
     };
     let doc: Value = serde_json::from_str(&doc).map_err(|e| format!("版本 {version_id} 的内容已损坏：{e}"))?;
+    put_back(conn, actor, target, doc, &format!("版本 {version_id} "), note)
+}
+
+/// What an object was, `doc`, back in its draft, checked as any write of it is now. `what` names it in errors.
+fn put_back(conn: &Connection, actor: &Actor, target: &Target, doc: Value, what: &str, note: &str) -> Result<(), String> {
     if let Target::Collection(name) = target {
         // An old definition is a structure change like any other: it must suit the records that exist now.
         let def = parse_def(name, &doc.to_string())?;
@@ -1275,7 +1286,7 @@ pub fn restore(conn: &Connection, actor: &Actor, target: &Target, version_id: i6
             let collection: String =
                 conn.query_row("SELECT collection FROM records WHERE id = ?1", [id], |r| r.get(0)).map_err(|e| db(target, e))?;
             let def = current_def(conn, &collection)?.ok_or_else(|| format!("记录 {id} 所属的集合“{collection}”没有定义，无法恢复。"))?;
-            crate::schema::fit(&def, &doc).map_err(|e| format!("版本 {version_id} 不符合集合“{collection}”现在的定义，没有恢复：{e}"))?
+            crate::schema::fit(&def, &doc).map_err(|e| format!("{what}不符合集合“{collection}”现在的定义，没有恢复：{e}"))?
         }
         Target::File(path) => {
             crate::site::check_file(path, doc.as_str().unwrap_or_default())?;
@@ -1285,6 +1296,65 @@ pub fn restore(conn: &Connection, actor: &Actor, target: &Target, version_id: i6
         _ => doc,
     };
     save_draft(conn, actor, target, &doc, note)
+}
+
+/// Undoing a release: what each object it changed was before it, back in the draft, so that publishing undoes the
+/// release. An object it created is marked for deletion; one it deleted comes back. An object changed again since
+/// (its live copy is no longer what the release put live), or with a change of its own waiting, is left as it is.
+/// (What was put back, what was left.)
+pub fn undo(conn: &Connection, actor: &Actor, release: i64, note: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    let fail = |e: crate::db::Error| format!("读取第 {release} 次发布失败：{e}");
+    let mut stmt = conn.prepare("SELECT target, doc, prev FROM versions WHERE release_id = ?1 ORDER BY id").map_err(fail)?;
+    let rows: Vec<(String, Option<String>, Option<String>)> =
+        stmt.query_map([release], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
+    if rows.is_empty() {
+        return Err(format!("第 {release} 次发布没有可以撤回的改动：编号不对，或者它改的内容不留历史。用 list_releases 看最近的发布。"));
+    }
+    let tx = conn.unchecked_transaction().map_err(fail)?;
+    let (mut back, mut left) = (vec![], vec![]);
+    for (name, doc, prev) in rows {
+        let target = Target::parse(&name)?;
+        let now = slot(&tx, &target)?;
+        let waiting = now.as_ref().is_some_and(|s| s.draft.is_some() || s.draft_deleted);
+        if waiting || now.and_then(|s| s.published) != doc {
+            left.push(name);
+            continue;
+        }
+        match prev {
+            Some(prev) => {
+                let prev: Value = serde_json::from_str(&prev).map_err(|e| format!("“{name}”在第 {release} 次发布之前的内容已损坏：{e}"))?;
+                put_back(&tx, actor, &target, prev, &format!("“{name}”在第 {release} 次发布之前的样子"), note)?;
+            }
+            None => mark_deleted_in(&tx, actor, &target, note)?,
+        }
+        back.push(name);
+    }
+    tx.commit().map_err(fail)?;
+    Ok((back, left))
+}
+
+/// The newest releases, the site's own live writes (a visitor's, a member's, a function's) left out unless `all`:
+/// id, who, the note, when, and how many objects each changed.
+pub fn releases(conn: &Connection, limit: i64, all: bool) -> Result<Value, String> {
+    let fail = |e: crate::db::Error| format!("读取发布记录失败：{e}");
+    let mine = if all { "" } else { "WHERE r.actor <> '访客' AND r.actor NOT LIKE 'member:%' AND r.actor NOT LIKE 'fn:%'" };
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT r.id, r.actor, r.note, r.created_at, (SELECT count(*) FROM versions v WHERE v.release_id = r.id) FROM releases r {mine} ORDER BY r.id DESC LIMIT ?1"
+        ))
+        .map_err(fail)?;
+    let rows = stmt
+        .query_map([limit.clamp(1, 100)], |r| {
+            Ok(serde_json::json!({ "id": r.get::<_, i64>(0)?, "actor": r.get::<_, String>(1)?, "note": r.get::<_, String>(2)?, "created_at": r.get::<_, String>(3)?, "changed": r.get::<_, i64>(4)? }))
+        })
+        .map_err(fail)?;
+    Ok(Value::Array(rows.collect::<Result<_, _>>().map_err(fail)?))
+}
+
+/// A list of targets as short as publish takes it: a collection's records, when more than a few, as
+/// `records:<collection>`.
+pub fn compact(conn: &Connection, targets: &[String]) -> Vec<String> {
+    grouped(conn, targets, |c, _| format!("records:{c}"))
 }
 
 /// A record's published copy brought to the definition drafts follow, for use as the base of a new draft.
@@ -1334,6 +1404,96 @@ pub fn stage_file(conn: &Connection, actor: &Actor, path: &str, content: &str, n
 
 pub fn setting_title(key: &str) -> &'static str {
     SETTINGS.iter().find(|(n, _)| *n == key).map_or("设置", |(_, t)| *t)
+}
+
+/// `records:<collection>` in a list of targets: every record of that collection with a change waiting, as
+/// `record:<id>`; the rest as they are. A batch of records goes to publish as one line.
+pub fn expand(conn: &Connection, list: &[String]) -> Result<Vec<String>, String> {
+    let mut out = vec![];
+    for t in list {
+        let Some(name) = t.strip_prefix("records:") else {
+            out.push(t.clone());
+            continue;
+        };
+        let fail = |e: crate::db::Error| format!("读取集合“{name}”的待发布记录失败：{e}");
+        let mut stmt = conn.prepare(&format!("SELECT id FROM records WHERE collection = ?1 AND {WAITS} ORDER BY id")).map_err(fail)?;
+        let ids: Vec<i64> = stmt.query_map([name], |r| r.get(0)).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
+        if ids.is_empty() {
+            return Err(format!("“{t}”：集合“{name}”没有等待发布的记录改动。"));
+        }
+        out.extend(ids.into_iter().map(|id| format!("record:{id}")));
+    }
+    Ok(out)
+}
+
+/// Targets as a person reads them: a collection's records, when there are more than a few, as one line with
+/// their number; the rest as they are.
+pub fn describe(conn: &Connection, targets: &[String]) -> Vec<String> {
+    grouped(conn, targets, |c, n| format!("records:{c}（{n} 条记录）"))
+}
+
+/// `targets` with each collection's records, when more than a few, as one line that `line(collection, count)`
+/// writes.
+fn grouped(conn: &Connection, targets: &[String], line: impl Fn(&str, usize) -> String) -> Vec<String> {
+    const FEW: usize = 3;
+    let ids: Vec<i64> = targets.iter().filter_map(|t| t.strip_prefix("record:")?.parse().ok()).collect();
+    if ids.len() <= FEW {
+        return targets.to_vec();
+    }
+    // Whole numbers, written in, a thousand at a time.
+    let mut of = std::collections::HashMap::new();
+    for some in ids.chunks(1000) {
+        let list = some.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+        if let Ok(mut stmt) = conn.prepare(&format!("SELECT id, collection FROM records WHERE id IN ({list})")) {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                of.extend(rows.flatten());
+            }
+        }
+    }
+    let mut by: Vec<(String, Vec<&String>)> = vec![];
+    let mut out = vec![];
+    for t in targets {
+        match t.strip_prefix("record:").and_then(|id| id.parse::<i64>().ok()).and_then(|id| of.get(&id)) {
+            Some(c) => match by.iter_mut().find(|(n, _)| n == c) {
+                Some((_, list)) => list.push(t),
+                None => by.push((c.clone(), vec![t])),
+            },
+            None => out.push(t.clone()),
+        }
+    }
+    for (c, list) in by {
+        if list.len() > FEW {
+            out.push(line(&c, list.len()));
+        } else {
+            out.extend(list.into_iter().cloned());
+        }
+    }
+    out
+}
+
+/// Each field a record's draft changes that the site changed too since the draft was last written (a member, a
+/// function, the content API), to another value again: publishing would put the draft's value over theirs unseen. `live` is the
+/// live copy as this release found it. A field either side does not have (a definition renamed it) is left alone.
+fn overtaken(conn: &Connection, id: i64, collection: &str, live: Option<&str>, draft: Option<&str>, problems: &mut Vec<String>) -> Result<(), String> {
+    let base: Option<String> = conn.query_row("SELECT draft_base FROM records WHERE id = ?1", [id], |r| r.get(0)).map_err(|e| format!("读取记录 {id} 失败：{e}"))?;
+    let (Some(base), Some(live), Some(draft)) = (base, live, draft) else { return Ok(()) };
+    if base == live {
+        return Ok(());
+    }
+    let parse = |t: &str| serde_json::from_str::<Value>(t).unwrap_or(Value::Null);
+    let (base, live, draft) = (parse(&base), parse(live), parse(draft));
+    let def = current_def(conn, collection).ok().flatten();
+    let title = |k: &str| def.as_ref().and_then(|d| d.field(k)).map_or_else(|| k.to_string(), |f| f.title.clone());
+    for (k, mine) in draft.as_object().into_iter().flatten() {
+        let (Some(was), Some(now)) = (base.get(k), live.get(k)) else { continue };
+        if mine != was && now != was && mine != now {
+            problems.push(format!(
+                "record:{id} 的“{}”在草稿之后被网站改成了 {now}（草稿里是 {mine}，原来是 {was}）：先看一下这一条，用 update_record 重新改好（或者 discard_draft 放弃这份草稿）再发布",
+                title(k)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Record ids named by `/_r/<id>` links in `text`.

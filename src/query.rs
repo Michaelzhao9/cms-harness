@@ -8,7 +8,13 @@ use crate::db::{params_from_iter, Value as Sql, Connection, Engine};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Op { Eq, Ne, Gt, Gte, Lt, Lte, Contains }
+pub enum Op {
+    Eq, Ne, Gt, Gte, Lt, Lte, Contains,
+    /// One of a list.
+    In,
+    /// `true`: has no value; `false`: has one.
+    Null,
+}
 
 /// A record's state in the draft view, as `changes::status` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
@@ -46,6 +52,9 @@ pub struct Query {
     pub rule: Option<crate::rules::Compiled>,
     /// Only these records (`feed`: the ones that changed).
     pub ids: Option<Vec<i64>>,
+    /// Filter and sort by any field, not only indexed ones: the admin's own tools, which may read a whole
+    /// collection. What the site asks stays on indexes.
+    pub scan: bool,
 }
 
 pub struct Row {
@@ -59,6 +68,8 @@ pub struct Row {
     pub version: i64,
     /// When it last changed, `YYYY-MM-DD HH:MM:SS` in UTC.
     pub updated_at: String,
+    /// The member who added it from the site: for the admin, never in what a reader gets.
+    pub owner: Option<i64>,
 }
 
 impl Row {
@@ -88,13 +99,13 @@ pub fn to_sql(v: &Value) -> Option<Sql> {
     }
 }
 
-/// `id`, or a declared field that has `index` or `unique`.
-fn check_field(def: &CollectionDef, name: &str) -> Result<(), String> {
+/// `id`, or a declared field that has `index` or `unique` (with `any`, any declared field).
+fn check_field(def: &CollectionDef, name: &str, any: bool) -> Result<(), String> {
     if name == "id" {
         return Ok(());
     }
     def.field(name).ok_or_else(|| format!("集合“{}”没有字段“{name}”：请检查字段名。", def.name))?;
-    if def.indexed(name) {
+    if any || def.indexed(name) {
         Ok(())
     } else {
         Err(format!("字段“{name}”没有设置 index 或 unique，也不在集合的 indexes 里，不能用于筛选或排序：请先在集合定义里给它加上 index。"))
@@ -108,8 +119,17 @@ fn kind_of(v: &Value) -> &'static str {
     }
 }
 
-fn check_filter(def: &CollectionDef, field: &str, op: Op, v: &Value) -> Result<(), String> {
-    check_field(def, field)?;
+fn check_filter(def: &CollectionDef, field: &str, op: Op, v: &Value, any: bool) -> Result<(), String> {
+    check_field(def, field, any)?;
+    match (op, v) {
+        (Op::Null, Value::Bool(_)) => return Ok(()),
+        (Op::Null, _) => return Err(format!("筛选字段“{field}”的 null 要写 true（没有值的）或 false（有值的），收到的是 {v}。")),
+        (Op::In, Value::Array(list)) if (1..=100).contains(&list.len()) => {
+            return list.iter().try_for_each(|one| check_filter(def, field, Op::Eq, one, any));
+        }
+        (Op::In, _) => return Err(format!("筛选字段“{field}”的 in 要写成 1 到 100 个值的数组，收到的是 {v}。")),
+        _ => {}
+    }
     let f = def.field(field);
     let (want, ok) = match f.map(|f| f.kind) {
         None | Some(FieldType::Relation) => ("整数", v.as_i64().is_some()),
@@ -136,7 +156,13 @@ fn check_filter(def: &CollectionDef, field: &str, op: Op, v: &Value) -> Result<(
     Ok(())
 }
 
+/// A filter as the site and functions write it: on indexed fields only.
 pub fn parse_filter(def: &CollectionDef, filter: &Value) -> Result<Vec<(String, Op, Value)>, String> {
+    parse_filter_in(def, filter, false)
+}
+
+/// `parse_filter`; with `any`, on any declared field (see `Query::scan`).
+pub fn parse_filter_in(def: &CollectionDef, filter: &Value, any: bool) -> Result<Vec<(String, Op, Value)>, String> {
     let obj = filter.as_object().ok_or("filter 必须是 JSON 对象：形如 {\"字段名\": 值} 或 {\"字段名\": {\"gte\": 值}}。")?;
     let mut out = vec![];
     for (field, v) in obj {
@@ -150,10 +176,10 @@ pub fn parse_filter(def: &CollectionDef, filter: &Value) -> Result<Vec<(String, 
         for (name, val) in ops {
             let op = match name {
                 "eq" => Op::Eq, "ne" => Op::Ne, "gt" => Op::Gt, "gte" => Op::Gte,
-                "lt" => Op::Lt, "lte" => Op::Lte, "contains" => Op::Contains,
-                _ => return Err(format!("筛选字段“{field}”用了未知的运算符“{name}”：可用的有 eq、ne、gt、gte、lt、lte、contains。")),
+                "lt" => Op::Lt, "lte" => Op::Lte, "contains" => Op::Contains, "in" => Op::In, "null" => Op::Null,
+                _ => return Err(format!("筛选字段“{field}”用了未知的运算符“{name}”：可用的有 eq、ne、gt、gte、lt、lte、contains、in、null。")),
             };
-            check_filter(def, field, op, val)?;
+            check_filter(def, field, op, val, any)?;
             out.push((field.clone(), op, val.clone()));
         }
     }
@@ -252,17 +278,31 @@ fn build(engine: Engine, def: &CollectionDef, q: &Query, live: bool) -> Result<(
     let mut wh = format!("collection = '{}'", def.name);
     // A comparison with a field is never true of a record that is not live. Where a filter makes one, the test
     // for being live is left out: with it, counting through the field's index opens every record it counts.
-    if !(live && q.filters.iter().any(|(f, _, _)| f != "id")) {
+    // (Having no value is true of one, so `null` is no such comparison.)
+    if !(live && q.filters.iter().any(|(f, op, _)| f != "id" && *op != Op::Null)) {
         wh.push_str(&format!(" AND {col} IS NOT NULL"));
     }
     let mut params = vec![];
     let like = engine.like();
     for (field, op, v) in &q.filters {
-        check_filter(def, field, *op, v)?;
+        check_filter(def, field, *op, v, q.scan)?;
         let e = expr(engine, def, field, col)?;
+        match (op, v) {
+            (Op::Null, v) => {
+                wh.push_str(&format!(" AND {e} IS {}NULL", if v == &Value::Bool(true) { "" } else { "NOT " }));
+                continue;
+            }
+            (Op::In, Value::Array(list)) => {
+                wh.push_str(&format!(" AND {e} IN ({})", vec!["?"; list.len()].join(", ")));
+                params.extend(list.iter().map(|one| to_sql(one).expect("checked by check_filter")));
+                continue;
+            }
+            _ => {}
+        }
         let mut p = to_sql(v).expect("checked by check_filter");
         let sql = match op {
             Op::Eq => "=", Op::Ne => "!=", Op::Gt => ">", Op::Gte => ">=", Op::Lt => "<", Op::Lte => "<=",
+            Op::In | Op::Null => unreachable!("written above"),
             Op::Contains => {
                 if let Sql::Text(s) = &p {
                     p = Sql::Text(format!("%{}%", s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
@@ -354,7 +394,7 @@ fn page_sql(engine: Engine, def: &CollectionDef, q: &Query, live: bool, index: O
     let order = match &q.sort {
         None => "id DESC".to_string(),
         Some((f, desc)) => {
-            check_field(def, f)?;
+            check_field(def, f, q.scan)?;
             // Records without the field come first going up and last going down, as SQLite has it unasked.
             let d = match (engine, *desc) {
                 (Engine::Sqlite, false) => "ASC",
@@ -368,7 +408,7 @@ fn page_sql(engine: Engine, def: &CollectionDef, q: &Query, live: bool, index: O
     params.push(Sql::Integer(q.limit));
     params.push(Sql::Integer(q.offset));
     Ok((
-        format!("SELECT id, published IS NOT NULL, draft IS NOT NULL, draft_deleted, {col}, version, updated_at FROM {} WHERE {wh} ORDER BY {order} LIMIT ? OFFSET ?", from(index)),
+        format!("SELECT id, published IS NOT NULL, draft IS NOT NULL, draft_deleted, {col}, version, updated_at, owner FROM {} WHERE {wh} ORDER BY {order} LIMIT ? OFFSET ?", from(index)),
         params,
     ))
 }
@@ -435,14 +475,14 @@ fn rows_unchecked(conn: &Connection, def: &CollectionDef, q: &Query, live: bool)
     let mut stmt = conn.prepare(&sql).map_err(err)?;
     let rows = stmt
         .query_map(params_from_iter(&page_params), |r| {
-            Ok(((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?, r.get::<_, String>(4)?), (r.get::<_, i64>(5)?, r.get::<_, String>(6)?)))
+            Ok(((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?, r.get::<_, String>(4)?), (r.get::<_, i64>(5)?, r.get::<_, String>(6)?, r.get::<_, Option<i64>>(7)?)))
         })
         .map_err(err)?;
     let mut out = vec![];
     for r in rows {
-        let ((id, p, d, dd, doc), (version, updated_at)) = r.map_err(err)?;
+        let ((id, p, d, dd, doc), (version, updated_at, owner)) = r.map_err(err)?;
         let doc: Value = serde_json::from_str(&doc).map_err(|e| format!("记录 {id} 的内容已损坏：{e}"))?;
-        out.push(Row { id, status: changes::status(p, d, dd), doc: project(def, &doc), raw: doc, version, updated_at });
+        out.push(Row { id, status: changes::status(p, d, dd), doc: project(def, &doc), raw: doc, version, updated_at, owner });
     }
     Ok(out)
 }
@@ -562,7 +602,7 @@ fn check_page(q: &Query) -> Result<(), String> {
 /// Query-string parameters to a checked `Query` plus the `expand` field names.
 /// `field=v` is equality, `field__ne|gt|gte|lt|lte|contains=v` the other operators; values are read by field type.
 pub fn parse_params(def: &CollectionDef, params: &[(String, String)]) -> Result<(Query, Vec<String>), String> {
-    let mut q = Query { filters: vec![], status: vec![], sort: None, limit: 20, offset: 0, owner: None, search: None, rule: None, ids: None };
+    let mut q = Query { limit: 20, ..Default::default() };
     let mut expand = vec![];
     let int = |name: &str, v: &str| v.parse::<i64>().map_err(|_| format!("参数“{name}”必须是整数，收到“{v}”：请改成数字。"));
     for (name, v) in params {
@@ -602,14 +642,14 @@ pub fn parse_params(def: &CollectionDef, params: &[(String, String)]) -> Result<
                     },
                     _ => Value::String(v.clone()),
                 };
-                check_filter(def, field, op, &val)?;
+                check_filter(def, field, op, &val, false)?;
                 q.filters.push((field.to_string(), op, val));
             }
         }
     }
     check_page(&q)?;
     if let Some((f, _)) = &q.sort {
-        check_field(def, f)?;
+        check_field(def, f, false)?;
     }
     Ok((q, expand))
 }

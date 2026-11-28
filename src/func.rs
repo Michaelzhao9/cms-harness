@@ -536,6 +536,7 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
                 search: o["search"].as_str().map(String::from),
                 rule: None,
                 ids: None,
+                scan: false,
             };
             let item = query::Row::item;
             // `total: false`: no count, only whether more come after this page.
@@ -560,6 +561,7 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
                 search: o["search"].as_str().map(String::from),
                 rule: None,
                 ids: None,
+                scan: false,
             };
             let size = |k: &str| o[k].as_u64().map(|n| n as usize);
             let t = query::Totals { group_by: o["group_by"].as_str().map(String::from), sum: names("sum"), avg: names("avg"), min: names("min"), max: names("max"), group_limit: size("group_limit"), group_offset: size("group_offset") };
@@ -791,6 +793,44 @@ pub fn run(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &C
     }
     out.ms = started.elapsed().as_millis() as u64;
     out
+}
+
+/// How long `compute` may take over a whole batch.
+const COMPUTE_TIME: Duration = Duration::from_secs(5);
+
+/// `change_records`' script: a function of one record, run over each of `records` in the sandbox, with nothing to
+/// read or write. What it gave for each, in their order: the fields to change, or null to leave that one alone.
+pub fn compute(script: &str, records: &[Value]) -> Result<Vec<Value>, String> {
+    let source = format!(
+        "const __f = (\n{script}\n);\nexport default function (records) {{\n  if (typeof __f !== 'function') throw new TypeError('script 要写成一个函数：r => ({{ 字段: 新值 }})');\n  return records.map(r => __f(r) ?? null);\n}}"
+    );
+    let deadline = Instant::now() + COMPUTE_TIME;
+    let (to_host, from_script) = channel();
+    let (answer, answers) = channel();
+    let req = Value::Array(records.to_vec()).to_string();
+    std::thread::Builder::new()
+        .name("hc-compute".into())
+        .stack_size(4 * STACK)
+        .spawn(move || engine("script.js".into(), source, vec![], req, deadline, to_host, answers))
+        .map_err(|e| format!("启动运行环境失败：{e}"))?;
+    let slow = || format!("script 算完这些记录超过了 {} 秒：缩小范围分几次做，或者把它写得简单些。", COMPUTE_TIME.as_secs());
+    let text = loop {
+        match from_script.recv_timeout(COMPUTE_TIME + Duration::from_secs(2)) {
+            Ok(ToHost::Log(_)) => {}
+            Ok(ToHost::Data(..)) => {
+                if answer.send(json!({ "error": "script 只能按记录本身算出新的值，不能读写数据、发通知或用 crypto。" }).to_string()).is_err() {
+                    break Err("运行环境意外结束了。".to_string());
+                }
+            }
+            Ok(ToHost::Done(r)) => break r.map_err(|e| if e == too_long() { slow() } else { format!("script 出错了：{e}") }),
+            Err(RecvTimeoutError::Timeout) => break Err(slow()),
+            Err(RecvTimeoutError::Disconnected) => break Err("运行环境意外结束了。".to_string()),
+        }
+    }?;
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Array(out)) if out.len() == records.len() => Ok(out),
+        _ => Err("script 没有给每条记录一个结果。".into()),
+    }
 }
 
 /// Writes a run down when there is something to see: it failed, or the script logged.

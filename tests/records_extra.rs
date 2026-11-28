@@ -69,8 +69,10 @@ fn bad_filters_and_paging_are_errors() {
         assert!(e.contains(k) && (e.contains("1 到 100") || e.contains("0")), "{e}");
     }
     assert!(q(&app, json!({ "collection": "t", "limit": 0 })).unwrap_err().contains("1 到 100"));
-    assert!(q(&app, json!({ "collection": "t", "filter": { "plain": "x" } })).unwrap_err().contains("plain"));
-    assert!(q(&app, json!({ "collection": "t", "sort": "plain" })).unwrap_err().contains("plain"));
+    // The admin's tools read any declared field; one the collection does not have is still an error.
+    assert!(q(&app, json!({ "collection": "t", "filter": { "plain": "x" }, "sort": "plain" })).is_ok());
+    assert!(q(&app, json!({ "collection": "t", "filter": { "nope": "x" } })).unwrap_err().contains("nope"));
+    assert!(q(&app, json!({ "collection": "t", "sort": "nope" })).unwrap_err().contains("nope"));
     assert!(q(&app, json!({ "collection": "t", "filter": { "d": {} } })).unwrap_err().contains("d"));
 }
 

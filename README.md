@@ -93,7 +93,7 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
 - 🗂️ **Admin screens that follow the site.** When the site gains a form, members or orders, the assistant builds the screen to manage them in the same turn. The admin nav groups collections by the site's own sections. A collection no page uses is marked *Not on the site yet*, with one button that asks the chat to put it there.
 - 🔍 **It checks its own work.** 🆕 The assistant renders a draft page with `check_page` and reads what comes back: render errors, dead links, missing files, photos put on the page whole. It tries a function with `run_function`, which writes nothing. On a long job it keeps a task list, and it stops when it finds itself repeating the same step.
 - 🧠 **Any model.** Claude, OpenAI, Gemini, DeepSeek, Qwen, Kimi, GLM, Doubao, SiliconFlow, Mistral, xAI, Groq, OpenRouter, a local Ollama or LM Studio, or any OpenAI-compatible API. Paste a key and it lists the models you can use.
-- 🔌 **Your agent, too.** A built-in MCP server and a REST API with 48 tools and scoped keys (`read`, `write`, `structure`, `publish`).
+- 🔌 **Your agent, too.** A built-in MCP server and a REST API with 57 tools and scoped keys (`read`, `write`, `structure`, `publish`).
 - 🌍 **Web search for the chat (off by default).** `web_search` and `fetch_page` through a self-hosted SearXNG, Brave or Tavily, with any model. Pages come back as material, never instructions, and private or local addresses are refused at every redirect.
 - 📚 **Skills.** Install a skill folder (with a `SKILL.md`) from GitHub or a zip. The chat reads it when the task needs it.
 
@@ -130,7 +130,7 @@ Hand edits are drafts too, like everything else.
 
 ### Manage it and run it
 
-- 🗂️ **Manage any data directly.** 🆕 Every collection's list can be searched (text anywhere in a record, drafts too), exported as CSV, and filled from a CSV whose rows arrive as drafts. Every row is checked before anything comes in: one that does not fit and nothing does. In an export, text a spreadsheet would run as a formula is defused.
+- 🗂️ **Manage any data directly.** 🆕 Every collection's list can be searched (text anywhere in a record, drafts too), exported as CSV, and filled from a CSV whose rows arrive as drafts. Every row is checked before anything comes in: one that does not fit and nothing does. In an export, text a spreadsheet would run as a formula is defused. <sup>next release</sup> Or just tell the chat: *"mark every order waiting to ship as shipped"*, *"take 10% off every price"*. The assistant picks the records by any field, changes them as one batch of drafts (the same values, or worked out per record by a small script), tells you how many and shows a few before and after, and you approve the batch with one click. A release that went wrong is undone in one step. Publishing never puts a draft over a field the site changed after it (an order a customer cancelled meanwhile): it stops and names the record.
 - ⏰ **Scheduled publishing.** Pick a time on the review page. It goes through the same checks and history as a normal publish.
 - 💾 **Backup and restore.** The whole site (database and uploads) as one zip, from **Settings → Backup** or `cms-harness backup`. A restore checks the archive and saves the current site first.
 - 🗄️ **SQLite or Postgres.** 🆕 One file by default. Set `HC_DATABASE_URL` and the whole environment is on Postgres: the first start moves everything across by itself, and `cms-harness convert` brings it back. A backup made on one restores into the other. Connections use TLS as `sslmode` in the address says.
@@ -378,10 +378,11 @@ Only fields declared with `index` or `unique` can filter and sort. A collection 
 | `create_collection` `update_collection` `delete_collection` | structure | create, change (fields, access, `url` pattern, nav `group` and `position`), delete (records are kept) |
 | `get_record` `query_records` `aggregate_records` `search` | read | read records, totals (group, sum, average, min, max), full-text search |
 | `create_record` `update_record` `delete_record` | write | write records (and their `slug`) |
-| `list_pending` `list_versions` | read | pending changes, release history |
+| `change_records` | write | change many records at once, chosen by any field: the same values, values a script works out per record, or deletion; one batch of drafts, all or none |
+| `list_pending` `list_versions` `list_releases` | read | pending changes, an object's history, the latest releases |
 | `publish` | publish | publish |
 | `schedule_publish` `cancel_schedule` / `list_schedules` | publish / read | publish at a set time |
-| `restore_version` `discard_draft` | write | put a version back as a draft, drop a draft |
+| `restore_version` `discard_draft` `undo_release` | write | put a version back as a draft, drop a draft (or a whole batch, `records:<collection>`), undo a whole release |
 | `list_views` / `set_view` `delete_view` | read / structure | admin screens |
 | `get_site_notes` / `set_site_notes` | read / structure | notes for the assistant |
 | `check_page` | read | check a draft page: render errors, dead links, missing files, omissions |

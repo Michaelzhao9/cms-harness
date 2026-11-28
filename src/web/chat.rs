@@ -104,6 +104,8 @@ fn cards_view(app: &App, cards: &[crate::chat::Card]) -> Vec<Value> {
             if let crate::chat::Card::Request { id, .. } = card {
                 v["state"] = json!(crate::requests::get(&conn, *id).ok().flatten().map_or_else(|| "expired".to_string(), |r| r.status));
             }
+            let (crate::chat::Card::Request { targets, .. } | crate::chat::Card::Published { targets, .. }) = card;
+            v["targets"] = json!(crate::changes::describe(&conn, targets));
             v
         })
         .collect()

@@ -130,6 +130,10 @@ pub fn setup(conn: Connection) -> anyhow::Result<Connection> {
         conn.execute_batch("ALTER TABLE records ADD COLUMN version INTEGER NOT NULL DEFAULT 0")?;
     }
     conn.execute_batch(if sqlite { VERSION_TRIGGER } else { PG_VERSION_TRIGGER })?;
+    // What a record's live copy was when its pending draft began: publishing sees what the site changed since.
+    if !conn.has_column("records", "draft_base")? {
+        conn.execute_batch("ALTER TABLE records ADD COLUMN draft_base TEXT")?;
+    }
     // The change feed: every change of a live record, numbered in the order changes became visible.
     conn.execute_batch(crate::feed::SCHEMA)?;
     conn.execute_batch(if sqlite { crate::feed::TRIGGERS } else { crate::feed::PG_TRIGGERS })?;

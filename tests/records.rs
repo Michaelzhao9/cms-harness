@@ -42,7 +42,7 @@ fn rejects_work_on_things_being_deleted() {
     let (b, e) = (builder(), editor());
     assert!(err(&app, &e, "update_record", json!({ "id": 999, "note": "n", "data": {} })).contains("999"));
     assert!(err(&app, &e, "create_record", json!({ "collection": "nope", "note": "n", "data": {} })).contains("nope"));
-    assert!(err(&app, &reader(), "query_records", json!({ "collection": "news", "filter": { "body": "x" } })).contains("body"));
+    assert!(err(&app, &reader(), "query_records", json!({ "collection": "news", "filter": { "nope": "x" } })).contains("nope"));
     ok(&app, &b, "delete_collection", json!({ "name": "news", "note": "n" })); // never published: gone at once
     assert!(err(&app, &e, "create_record", json!({ "collection": "news", "note": "n", "data": { "title": "x" } })).contains("news"));
 }

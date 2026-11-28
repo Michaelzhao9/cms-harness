@@ -256,9 +256,13 @@ async fn a_function_does_not_take_away_what_the_admin_has_waiting_in_a_draft() {
     assert_eq!(draft(a)["stock"], 100, "the restock the admin has waiting is still there");
     assert_eq!((draft(b)["name"].as_str(), draft(b)["stock"].as_i64()), (Some("紫砂茶壶"), Some(25)), "a draft that left the stock alone follows the live stock");
 
-    // Publishing puts the admin's number live, and the review said so beforehand.
+    // The order changed the very field the restock changes: publishing does not put 100 over it unseen.
     let pending = ok(&app, &reader(), "list_pending", json!({})).to_string();
     assert!(pending.contains("stock") || pending.contains("库存"), "the pending change names the field: {pending}");
+    let e = err(&app, &builder(), "publish", json!({"note": "上架"}));
+    assert!(e.contains(&format!("record:{a}")) && e.contains("库存") && e.contains("25"), "{e}");
+    // Written again, seeing the live stock, it is the admin's number again.
+    ok(&app, &builder(), "update_record", json!({"id": a, "data": {"stock": 100}, "note": "补货到 100，确认过"}));
     publish_all(&app);
     let live = ok(&app, &reader(), "query_records", json!({"collection": "products", "status": ["published"], "sort": "id"}));
     assert_eq!((live["items"][0]["data"]["stock"].as_i64(), live["items"][1]["data"]["stock"].as_i64()), (Some(100), Some(25)));
