@@ -151,7 +151,12 @@ fn build(def: &CollectionDef, q: &Query, live: bool) -> Result<(&'static str, St
         return Err(format!("集合名“{}”不合法，不能用于查询。", def.name));
     }
     let col = if live { "published" } else { "coalesce(draft, published)" };
-    let mut wh = format!("collection = '{}' AND {col} IS NOT NULL", def.name);
+    let mut wh = format!("collection = '{}'", def.name);
+    // A comparison with a field is never true of a record that is not live. Where a filter makes one, the test
+    // for being live is left out: with it, counting through the field's index opens every record it counts.
+    if !(live && q.filters.iter().any(|(f, _, _)| f != "id")) {
+        wh.push_str(&format!(" AND {col} IS NOT NULL"));
+    }
     let mut params = vec![];
     for (field, op, v) in &q.filters {
         check_filter(def, field, *op, v)?;
@@ -203,8 +208,10 @@ fn build(def: &CollectionDef, q: &Query, live: bool) -> Result<(&'static str, St
 }
 
 /// The index the live view is pinned to, the first filtered (else sorted) field's: SQLite otherwise prefers `records_collection`.
-fn pinned(def: &CollectionDef, q: &Query, live: bool) -> Option<String> {
-    let field = q.filters.iter().map(|f| &f.0).chain(q.sort.as_ref().map(|s| &s.0)).find(|f| *f != "id")?;
+/// A count has no order: `sorted` is false for it, so a sort alone does not send it through a field's index,
+/// where it would open every record of the collection to see that it is live.
+fn pinned(def: &CollectionDef, q: &Query, live: bool, sorted: bool) -> Option<String> {
+    let field = q.filters.iter().map(|f| &f.0).chain(q.sort.as_ref().filter(|_| sorted).map(|s| &s.0)).find(|f| *f != "id")?;
     (live && def.field(field).is_some()).then(|| format!("hc:{}:{field}", def.name))
 }
 
@@ -234,21 +241,46 @@ fn page_sql(def: &CollectionDef, q: &Query, live: bool, index: Option<&str>) -> 
 
 /// The SQL `run` uses for the live view. Panics if the query was not checked (`parse_params` / `parse_filter` do that).
 pub fn live_sql(def: &CollectionDef, q: &Query) -> (String, Vec<Sql>) {
-    page_sql(def, q, true, pinned(def, q, true).as_deref()).expect("query was checked against the definition")
+    page_sql(def, q, true, pinned(def, q, true, true).as_deref()).expect("query was checked against the definition")
 }
 
-pub fn run(conn: &Connection, def: &CollectionDef, q: &Query, live: bool) -> Result<(Vec<Row>, i64), String> {
-    check_page(q)?;
+/// The statement that counts what `q` matches, whatever its sort, limit and offset.
+fn count_sql(def: &CollectionDef, q: &Query, live: bool, index: Option<&str>) -> Result<(String, Vec<Sql>), String> {
     let (_, wh, params) = build(def, q, live)?;
-    // A field's index is made at publish, and a trial run asks the live view through a draft's definition: the
-    // index is named only once it is there.
-    // ponytail: one schema lookup per pinned query; remember the made indexes per publish if it shows in a profile.
-    let index = pinned(def, q, live).filter(|i| conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1", [i], |_| Ok(())).is_ok());
+    Ok((format!("SELECT count(*) FROM {} WHERE {wh}", from(index)), params))
+}
+
+/// The SQL `run` counts the live view with. Panics like `live_sql`.
+pub fn live_count_sql(def: &CollectionDef, q: &Query) -> (String, Vec<Sql>) {
+    count_sql(def, q, true, pinned(def, q, true, false).as_deref()).expect("query was checked against the definition")
+}
+
+/// A field's index is made at publish, and a trial run asks the live view through a draft's definition: the
+/// index is named only once it is there.
+// ponytail: one schema lookup per pinned query; remember the made indexes per publish if it shows in a profile.
+fn made(conn: &Connection, index: Option<String>) -> Option<String> {
+    index.filter(|i| conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1", [i], |_| Ok(())).is_ok())
+}
+
+/// One page of what `q` matches, and how many records match in all.
+pub fn run(conn: &Connection, def: &CollectionDef, q: &Query, live: bool) -> Result<(Vec<Row>, i64), String> {
+    let rows = rows(conn, def, q, live)?;
+    // A page that is not full is the end of the list: nothing is left to count.
+    if (rows.len() as i64) < q.limit && (q.offset == 0 || !rows.is_empty()) {
+        let total = q.offset + rows.len() as i64;
+        return Ok((rows, total));
+    }
+    let (count, params) = count_sql(def, q, live, made(conn, pinned(def, q, live, false)).as_deref())?;
+    let total: i64 = conn.query_row(&count, params_from_iter(&params), |r| r.get(0)).map_err(|e| format!("查询集合“{}”失败：{e}", def.name))?;
+    Ok((rows, total))
+}
+
+/// One page of what `q` matches, for callers that do not need the total.
+pub fn rows(conn: &Connection, def: &CollectionDef, q: &Query, live: bool) -> Result<Vec<Row>, String> {
+    check_page(q)?;
+    let index = made(conn, pinned(def, q, live, true));
     let (sql, page_params) = page_sql(def, q, live, index.as_deref())?;
     let err = |e: rusqlite::Error| format!("查询集合“{}”失败：{e}", def.name);
-    let total: i64 = conn
-        .query_row(&format!("SELECT count(*) FROM {} WHERE {wh}", from(index.as_deref())), params_from_iter(&params), |r| r.get(0))
-        .map_err(err)?;
     let mut stmt = conn.prepare(&sql).map_err(err)?;
     let rows = stmt
         .query_map(params_from_iter(&page_params), |r| {
@@ -261,7 +293,7 @@ pub fn run(conn: &Connection, def: &CollectionDef, q: &Query, live: bool) -> Res
         let doc: Value = serde_json::from_str(&doc).map_err(|e| format!("记录 {id} 的内容已损坏：{e}"))?;
         out.push(Row { id, status: changes::status(p, d, dd), doc: project(def, &doc), raw: doc });
     }
-    Ok((out, total))
+    Ok(out)
 }
 
 /// What to add up over the records a query matches.

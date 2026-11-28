@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS collections(name TEXT PRIMARY KEY, published TEXT, dr
 CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY AUTOINCREMENT, collection TEXT NOT NULL, published TEXT, draft TEXT,
   draft_deleted INTEGER NOT NULL DEFAULT 0, draft_actor TEXT, draft_note TEXT, updated_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE INDEX IF NOT EXISTS records_collection ON records(collection);
+CREATE INDEX IF NOT EXISTS records_live ON records(collection) WHERE published IS NOT NULL;
 CREATE TABLE IF NOT EXISTS views(name TEXT PRIMARY KEY, published TEXT, draft TEXT,
   draft_deleted INTEGER NOT NULL DEFAULT 0, draft_actor TEXT, draft_note TEXT);
 CREATE TABLE IF NOT EXISTS site_files(path TEXT PRIMARY KEY, published TEXT, draft TEXT,
@@ -39,7 +40,13 @@ CREATE INDEX IF NOT EXISTS login_attempts_key ON login_attempts(key, at);
 ";
 
 pub fn open(path: &str) -> anyhow::Result<Connection> {
-    let conn = Connection::open(path)?;
+    private_database(path);
+    let mut conn = Connection::open(path)?;
+    // A second process on the same file (the command line, a backup) makes a write here wait, not fail: for a few
+    // seconds, and with the write lock taken as a transaction begins. SQLite refuses at once, without waiting, a
+    // transaction that has read and then wants to write while another writer is at work.
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     // In-memory databases cannot use WAL; ignore that failure.
     let _ = conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()));
@@ -81,4 +88,44 @@ pub fn open(path: &str) -> anyhow::Result<Connection> {
     conn.execute_batch(crate::hooks::SCHEMA)?;
     crate::routes::backfill(&conn).map_err(|e| anyhow::anyhow!(e))?;
     Ok(conn)
+}
+
+/// Makes a directory (and the ones above it that are missing) that only its owner may enter: the database, the
+/// uploads and the backups live in one. On other systems than Unix, a plain directory.
+pub fn private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    let mut dir = std::fs::DirBuilder::new();
+    dir.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+    dir.create(path)
+}
+
+/// Creates a file, or empties the one there, that only its owner may read: a backup holds everything the
+/// database does. On other systems than Unix, a plain file.
+pub fn private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
+    let file = file.open(path)?;
+    // One that was already there keeps the mode it had: tighten it.
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(file)
+}
+
+/// The database file is the owner's alone: made that way before SQLite creates it (SQLite gives its WAL files
+/// the database's mode), and one from an older version is tightened. What cannot be changed is left as it is.
+fn private_database(path: &str) {
+    #[cfg(unix)]
+    if !path.is_empty() && !path.starts_with(':') && !path.starts_with("file:") {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // An empty file is a new database to SQLite.
+        let _ = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::set_permissions(format!("{path}{suffix}"), std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }

@@ -45,7 +45,7 @@ fn not_found() -> Response {
 
 fn status_of(e: &str) -> StatusCode {
     match e {
-        members::LOCKED => StatusCode::TOO_MANY_REQUESTS,
+        members::LOCKED | crate::auth::BUSY => StatusCode::TOO_MANY_REQUESTS,
         members::BAD_LOGIN => StatusCode::UNAUTHORIZED,
         _ if e.contains("太频繁") => StatusCode::TOO_MANY_REQUESTS,
         _ if e.contains("停用") => StatusCode::FORBIDDEN,
@@ -59,30 +59,47 @@ fn status_of(e: &str) -> StatusCode {
 async fn enter(app: &Shared, which: &str, f: &AccountForm, who: String) -> Option<Result<String, String>> {
     let (a, which) = (app.clone(), which.to_string());
     let (email, password, name) = (f.email.clone(), f.password.clone(), f.name.clone());
+    fn failed<T>(e: tokio::task::JoinError) -> Option<Result<T, String>> {
+        Some(Err(format!("服务器内部错误：{e}")))
+    }
+    // A login is counted first; when many addresses are guessing at its email it then waits its turn, holding
+    // no lock and no thread.
+    let mut begun = None;
+    if which == "login" {
+        let (a, email, who) = (a.clone(), email.clone(), who.clone());
+        let attempt = tokio::task::spawn_blocking(move || {
+            let conn = a.conn();
+            members::login_enabled(&conn, false).then(|| members::login_begin(&conn, &email, &who))
+        })
+        .await;
+        match attempt.unwrap_or_else(failed)? {
+            Ok(attempt) => {
+                tokio::time::sleep(attempt.wait).await;
+                begun = Some(attempt);
+            }
+            Err(e) => return Some(Err(e)),
+        }
+    }
     // Argon2 is slow on purpose: never under the database lock, and only a few at a time.
     let permit = crate::auth::HASHING.clone().acquire_owned().await;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        if let Some(attempt) = begun {
+            let ok = crate::auth::verify_password(attempt.found.as_ref().map_or(members::dummy_hash(), |f| f.1.as_str()), &password);
+            return Some(members::login_finish(&a.conn(), &email, attempt, ok));
+        }
         if !members::login_enabled(&a.conn(), false) {
             return None;
         }
-        if which == "signup" {
-            let email = match members::signup_begin(&a.conn(), &email, &password, &who) {
-                Ok(e) => e,
-                Err(e) => return Some(Err(e)),
-            };
-            let hash = crate::auth::hash_password(&password);
-            return Some(members::signup_finish(&a.conn(), &email, &hash, &name));
-        }
-        let attempt = match members::login_begin(&a.conn(), &email, &who) {
-            Ok(at) => at,
+        let email = match members::signup_begin(&a.conn(), &email, &password, &who) {
+            Ok(e) => e,
             Err(e) => return Some(Err(e)),
         };
-        let ok = crate::auth::verify_password(attempt.found.as_ref().map_or(members::dummy_hash(), |f| f.1.as_str()), &password);
-        Some(members::login_finish(&a.conn(), &email, attempt, ok))
+        let hash = crate::auth::hash_password(&password);
+        Some(members::signup_finish(&a.conn(), &email, &hash, &name))
     })
     .await
-    .unwrap_or_else(|e| Some(Err(format!("服务器内部错误：{e}"))))
+    .unwrap_or_else(failed)
 }
 
 /// `POST /account/login` and `/account/signup` (form posts from the site).

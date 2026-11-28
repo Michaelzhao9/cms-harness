@@ -557,7 +557,7 @@ impl Server<'_> {
         let status = if live { vec![] } else { vec![Status::Draft, Status::Changed, Status::Published] };
         let mut q = Query { filters, status, sort, limit, offset, owner: None, search: None, rule: None };
         scope.apply(&mut q);
-        let (rows, _) = crate::query::run(self.conn, &def, &q, live)?;
+        let rows = crate::query::rows(self.conn, &def, &q, live)?;
         let mut out = vec![];
         let lang = self.lang.clone().filter(|l| !l.is_default());
         for mut row in rows {
@@ -1056,13 +1056,20 @@ pub fn head_insert_at(html: &str) -> usize {
     0
 }
 
-/// After a release, every live page renders and every live script transpiles, whether or not the release touched it.
+/// After a release, every live page a visitor can open renders and every live script transpiles, whether or not
+/// the release touched it. Not drawn on their own: a template other templates pull in (a layout, a fragment: it is
+/// drawn as part of each page that does, with the values it gets there), and a page inside an 端 that is not open
+/// to everyone (no visitor gets to it, and drawn without a member it fails on the very member it is for).
 // ponytail: renders and transpiles every live file on each publish and each review-page dry run; cache results by
 // content hash if sites grow to hundreds of large files.
 pub fn check_live(conn: &Connection, problems: &mut Vec<String>) -> Result<(), String> {
     let fail = |e: rusqlite::Error| format!("读取站点文件失败：{e}");
     let mut stmt = conn.prepare("SELECT path FROM site_files WHERE published IS NOT NULL ORDER BY path").map_err(fail)?;
     let paths: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
+    let mut stmt = conn.prepare("SELECT published FROM site_files WHERE published IS NOT NULL AND path LIKE '%.html'").map_err(fail)?;
+    let sources: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
+    let pulled_in: std::collections::HashSet<String> = sources.iter().flat_map(|json| referenced(&serde_json::from_str::<String>(json).unwrap_or_default())).collect();
+    let ends = crate::ends::load(conn, false);
     let record_pages = crate::routes::routable_public(conn);
     for path in paths {
         let ctx = json!({ "request": { "path": format!("/{path}"), "query": {} }, "member": null });
@@ -1074,11 +1081,16 @@ pub fn check_live(conn: &Connection, problems: &mut Vec<String>) -> Result<(), S
             // ponytail: the first record of each collection it serves; every record if one bad record matters.
             let mut result = Ok(());
             for (def, _) in record_pages.iter().filter(|(_, template)| *template == path) {
-                let first: Option<i64> = conn
-                    .query_row("SELECT id FROM records WHERE collection = ?1 AND published IS NOT NULL ORDER BY id LIMIT 1", [&def.name], |r| r.get(0))
+                let first: Option<(i64, String)> = conn
+                    .query_row("SELECT id, published FROM records WHERE collection = ?1 AND published IS NOT NULL ORDER BY id LIMIT 1", [&def.name], |r| Ok((r.get(0)?, r.get(1)?)))
                     .optional()
                     .map_err(fail)?;
-                if let Some(id) = first {
+                // A record whose page is inside a closed 端 is a member's page too.
+                let open = |(id, doc): &(i64, String)| {
+                    let url = crate::routes::url_for(conn, Mode::Live, def, *id, &serde_json::from_str(doc).unwrap_or(Value::Null));
+                    !url.is_some_and(|u| crate::ends::closed(&ends, u.trim_start_matches('/')))
+                };
+                if let Some((id, _)) = first.filter(open) {
                     let mut ctx = ctx.clone();
                     ctx["route"] = json!({ "collection": def.name, "id": id });
                     result = result.and(renders(ctx));
@@ -1086,6 +1098,9 @@ pub fn check_live(conn: &Connection, problems: &mut Vec<String>) -> Result<(), S
             }
             result
         } else if ext(&path) == "html" {
+            if pulled_in.contains(&path) || crate::ends::closed(&ends, &path) {
+                continue;
+            }
             renders(ctx)
         } else if is_script(&path) {
             let source = file(conn, Mode::Live, &path)?.unwrap_or_default();

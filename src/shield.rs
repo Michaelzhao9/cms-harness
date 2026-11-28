@@ -40,9 +40,13 @@ const SHUT_OUT: Duration = Duration::from_secs(10 * 60);
 const PROBE_SHUT_OUT: Duration = Duration::from_secs(60 * 60);
 /// Events kept: a week, and no more than this many a minute however many clients misbehave.
 const EVENTS_A_MINUTE: u32 = 60;
-// ponytail: every client seen in the last ten minutes is one small entry; past this many the newest go untracked
-// rather than the map growing without bound. A front proxy that limits connections is the upgrade path.
-const MAX_CLIENTS: usize = 200_000;
+// ponytail: every client seen in the last hour is one small entry; past this many the ones not seen this minute
+// are forgotten (then everyone not shut out) rather than the map growing without bound or new clients going
+// uncounted. A front proxy that limits connections is the upgrade path.
+pub const MAX_CLIENTS: usize = 200_000;
+/// A page's stylesheets, scripts, images and fonts are fetched by the visitor's browser, many to a page: they
+/// have a count of their own, this many times `per_minute`.
+const ASSETS: u32 = 10;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -116,6 +120,8 @@ struct Client {
     /// The last event written for this client: one of a kind a minute is enough.
     logged: Option<(&'static str, Instant)>,
     hits: u32,
+    /// Static files, counted apart from `hits`.
+    assets: u32,
     pages: u32,
     strikes: u32,
     out_until: Option<Instant>,
@@ -152,6 +158,8 @@ enum Class {
     Keyed,
     /// A page a visitor opens.
     Page,
+    /// A stylesheet, script, image or font of the site.
+    Asset,
     Other,
 }
 
@@ -165,6 +173,8 @@ fn class(method: &str, path: &str) -> Class {
         Class::Other
     } else if method == "GET" && path.rsplit('/').next().is_none_or(|last| !last.contains('.') || last.ends_with(".html")) {
         Class::Page
+    } else if matches!(method, "GET" | "HEAD") && (crate::site::is_binary(path) || [".css", ".js", ".mjs", ".jsx", ".ts", ".tsx", ".map", ".svg", ".webmanifest"].iter().any(|e| path.ends_with(e))) {
+        Class::Asset
     } else {
         Class::Other
     }
@@ -179,8 +189,10 @@ impl Shield {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).config = config;
     }
 
-    /// What to do with one request. `passed`: it carries a solved challenge.
-    pub fn check(&self, client: &str, method: &str, path: &str, ua: &str, passed: bool, now: Instant) -> Verdict {
+    /// What to do with one request. `passed`: it carries a solved challenge. `cross_site`: a browser says it asks
+    /// on behalf of another site's page (`Sec-Fetch-Site: cross-site`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn check(&self, client: &str, method: &str, path: &str, ua: &str, passed: bool, cross_site: bool, now: Instant) -> Verdict {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let kind = class(method, path);
         if st.config.mode == Mode::Off || kind == Class::Free {
@@ -194,26 +206,43 @@ impl Shield {
             st.clients.retain(|_, c| now.saturating_duration_since(c.seen) < SHUT_OUT.max(PROBE_SHUT_OUT));
         }
         if st.clients.len() >= MAX_CLIENTS && !st.clients.contains_key(client) {
-            return Verdict::Pass;
+            // Room is made rather than the newcomer going uncounted: whoever was not seen this minute is forgotten,
+            // then everyone who is not shut out (their counts start again), and only then the shut out too.
+            let out = |c: &Client| c.out_until.is_some_and(|until| now < until);
+            st.clients.retain(|_, c| out(c) || now.saturating_duration_since(c.seen) < WINDOW);
+            if st.clients.len() >= MAX_CLIENTS {
+                st.clients.retain(|_, c| out(c));
+            }
+            if st.clients.len() >= MAX_CLIENTS {
+                st.clients.clear();
+            }
         }
         let (per_minute, pages_per_minute, mode, block_ai, block_tools) = (st.config.per_minute, st.config.pages_per_minute, st.config.mode, st.config.block_ai, st.config.block_tools);
-        let c = st.clients.entry(client.to_string()).or_insert(Client { since: now, seen: now, logged: None, hits: 0, pages: 0, strikes: 0, out_until: None, struck: false });
+        let c = st.clients.entry(client.to_string()).or_insert(Client { since: now, seen: now, logged: None, hits: 0, assets: 0, pages: 0, strikes: 0, out_until: None, struck: false });
         c.seen = now;
         if c.out_until.is_some_and(|until| now < until) {
             return Verdict::Blocked("out");
         }
         c.out_until = None;
         let lower = path.to_ascii_lowercase();
-        if PROBES.iter().any(|p| if *p == ".php" { lower.ends_with(p) } else { lower.contains(p) }) {
+        let probe = PROBES.iter().any(|p| if *p == ".php" { lower.ends_with(p) } else { lower.contains(p) });
+        // A probe made by a visitor's browser for a page on another site (an `<img>` there) is refused below,
+        // but the visitor is not shut out for what someone else's page made their browser ask. The header can be
+        // forged, so such a request is counted like any other: a scanner that sends it gains only the usual limit.
+        if probe && !cross_site {
             c.out_until = Some(now + PROBE_SHUT_OUT);
             return Verdict::Blocked("probe");
         }
         if now.saturating_duration_since(c.since) >= WINDOW {
-            (c.since, c.hits, c.pages, c.struck) = (now, 0, 0, false);
+            (c.since, c.hits, c.assets, c.pages, c.struck) = (now, 0, 0, 0, false);
         }
-        c.hits += 1;
-        let limit = if kind == Class::Keyed { per_minute.saturating_mul(5) } else { per_minute };
-        if c.hits > limit {
+        let (count, limit) = match kind {
+            Class::Asset if !probe => (&mut c.assets, per_minute.saturating_mul(ASSETS)),
+            Class::Keyed => (&mut c.hits, per_minute.saturating_mul(5)),
+            _ => (&mut c.hits, per_minute),
+        };
+        *count += 1;
+        if *count > limit {
             if !c.struck {
                 c.struck = true;
                 c.strikes += 1;
@@ -223,6 +252,9 @@ impl Shield {
                 }
             }
             return Verdict::Limited;
+        }
+        if probe {
+            return Verdict::Blocked("probe");
         }
         if kind != Class::Page {
             return Verdict::Pass;

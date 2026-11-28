@@ -11,8 +11,19 @@ within a week.
 
 ## Admin accounts and sessions
 
-- Passwords are hashed with Argon2id. Login is limited to 5 failures per email and per client address in 15 minutes;
-  unknown emails and wrong passwords get the same answer in the same time.
+- Passwords are hashed with Argon2id. Unknown emails and wrong passwords get the same answer in the same time.
+- Failed logins are counted over 15 minutes, in two ways:
+  - **Per client address.** After 5 failures, whatever emails it tried, that address is refused (429) until they
+    age out. Nobody else's failures count against an address, so someone who knows an administrator's email
+    cannot keep the administrator out from somewhere else.
+  - **Per email, all addresses together.** Never a lock. After 50 failures the email is slowed: one attempt on it
+    is checked every 2 seconds, each waiting its turn, and an attempt whose turn is more than 30 seconds away is
+    refused (429) without being counted. Guessing one password from any number of addresses is then held to one
+    try every 2 seconds (450 in 15 minutes), and whoever has the password still gets in when their turn comes.
+    While many addresses are guessing, the owner may wait up to half a minute or be asked to try again.
+  - A successful login clears the email's count. Setting an admin's password (`cms-harness admin <email>` on the
+    command line, or a builder adding or resetting an admin in settings) clears every counted failure, so the
+    new password works at once from any address.
 - The session cookie holds a random token; only its SHA-256 is stored. It is `HttpOnly`, `SameSite=Strict`, `Secure` on
   https, and lasts 30 days. Logout deletes it and ends the chat conversation.
 - Every state-changing admin request is a POST with the session's CSRF token, and POSTs whose `Origin` is not the
@@ -40,8 +51,11 @@ within a week.
 
 - Members are a separate table with separate sessions (`hc_member`, `HttpOnly`, `SameSite=Lax`). A member session grants
   nothing in the admin or the API's write tools.
-- Passwords: 10+ characters, Argon2id. Limits: 5 failed logins per email or client in 15 minutes, 10 sign-ups per
-  client per hour, 20 public submissions per client and 60 per member per hour. Disabling a member ends their sessions.
+- Passwords: 10+ characters, Argon2id. Failed logins are limited as for admins: 5 per client address in 15 minutes,
+  and an email is slowed past 50, never locked, so one member cannot be kept out by another who knows their email.
+  Also 10 sign-ups per client per hour, 20 public submissions per client and 60 per member per hour. Disabling a
+  member ends their sessions.
+- A logged-in member who asks the content API for a collection they may not read gets 403; a visitor gets 401.
 - Read rules are enforced on the server for the content API and the built-in site: another member's `owner` record is
   a 404; members-only data is empty for visitors.
 - Sign-up reveals whether an email is already registered (the usual trade-off for a site's sign-up form). A
@@ -88,10 +102,21 @@ without doing anything. It is always on. It has no page and no setting in the ad
 file or admin account can change it: its level is set in the code (`Config::default` in `src/shield.rs`), and
 changing it means building and deploying again. Nothing saved in the database is read for it.
 
-- **Rate limit.** A client gets 240 requests a minute (5 times that on the bearer-key API). Going over answers 429;
-  going over in three separate minutes shuts the client out for 10 minutes.
+- **Rate limit.** A client gets 240 requests a minute for pages, API calls and functions (5 times that on the
+  bearer-key API). Going over answers 429 with `Retry-After: 60`; going over in three separate minutes shuts the
+  client out for 10 minutes.
+- **Static files.** The site's own stylesheets, scripts, images and fonts are counted apart, 2,400 a minute: a
+  browser fetches many of them for each page, and they must not use up the visitor's allowance. They are counted
+  rather than free because each one is still read from the database, and counted before they are answered, so a
+  304 counts like any other (the count is taken before anything knows what the answer will be).
 - **Scanners.** A request for a path only a vulnerability scanner asks for (`/wp-login.php`, `/.env`, `/.git/…`)
-  shuts the client out for an hour.
+  is always refused, and shuts the client out for an hour. One exception to the hour: when the browser says the
+  request was made for a page on another site (`Sec-Fetch-Site: cross-site`, an `<img src="https://this-site/.env">`
+  on someone else's page), the request is refused and counted like any other, but the visitor is not shut out
+  for what that page made their browser ask. The header can be forged: a scanner that sends it is still refused
+  on every such path and held to the rate limit, it only escapes the hour. A request without the header is
+  treated as a scanner's. Browsers leave the header out over plain http, so there a cross-site request can still
+  shut a visitor out: serve the site over https.
 - **Crawlers that say who they are.** Search engines always pass. AI crawlers (GPTBot, ClaudeBot, Bytespider and
   others, also listed in `robots.txt`) and scripting tools (python-requests, Scrapy, curl, headless browsers) get no
   pages. The API is not affected.
@@ -102,6 +127,15 @@ changing it means building and deploying again. Nothing saved in the database is
 - **Record.** What was stopped (time, reason, address, path, user agent) is kept for 7 days in the database
   (`shield_events`): one record a minute per client and reason, at most 60 a minute in all. The admin does not
   show it.
+- **Refusals.** On the API (`/api/…`, `/mcp`) and on functions (`…/_fn/…`) a refusal is JSON,
+  `{"ok": false, "error": …}`, with the same status (and `Retry-After` on a 429); elsewhere it is plain text, and
+  the challenge is a page.
+- **Addresses kept.** One small entry for each address seen in the last hour, at most 200,000. When the table is
+  full, addresses not seen in the last minute are forgotten, then every address that is not shut out (their counts
+  start again). A new address is never let through uncounted.
+- **Page cache.** Rendered pages are kept in memory by address and query string, so one page can be asked for
+  under endless addresses. The cache holds at most 5,000 pages and 64 MB; past either, the oldest go. A page
+  over 4 MB is not kept.
 
 The admin, the preview frames and uploaded files are outside these counts: sessions, the login limit and preview
 tokens guard them.
@@ -132,8 +166,23 @@ A site file under `_fn/` is code the server runs. What keeps it in its box:
 
 What a function is trusted with: all of the environment's data. It is not bound by a collection's access rules,
 because it is where access logic too involved for a rule is written. Read a function before publishing it as you
-would read any code that can change your data. While a function runs it holds the database, so other requests
-wait for it: at most the 500 ms above.
+would read any code that can change your data.
+
+A slow function slows the whole site. There is one database connection: while a function runs it holds it, every
+other request waits, and the waiting requests stand in one line. So the 500 ms bounds one run, not how long
+another request waits: that is as long as the runs ahead of it in the line. Measured: with one visitor calling a
+450 ms function twice a second, other visitors' pages took 384 ms at the median and 1.27 s at the 99th
+percentile; with sixteen such visitors, 14.5 s. The rate limit above (240 requests a minute for each address)
+does not prevent this. Keep functions short, and read a function's running time (`run_function` reports `ms`)
+before publishing it.
+
+## Files on disk
+
+On Unix, what holds the site's data is the owner's alone: the data directory is created `0700`; the database, its
+WAL files and every backup archive `0600`; the uploads, thumbnails and backups folders `0700`. A database made by
+an older version is tightened to `0600` whenever the server or a command opens it. A data directory or uploads
+folder that already exists keeps the mode it has: run `chmod 700` on the data directory if other people have
+accounts on the machine. Other systems are left to their defaults.
 
 ## Notifications (webhooks)
 

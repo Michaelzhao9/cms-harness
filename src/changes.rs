@@ -274,6 +274,15 @@ pub fn sync_indexes(conn: &Connection, def: &CollectionDef) -> Result<(), String
             [],
         ).map_err(|e| format!("创建索引“{name}”失败：{e}"))?;
         keep.push(name);
+        if f.unique {
+            // Drafts must not clash either (`check_unique`); only the records that have one are in this index.
+            let name = format!("hc:{}:{}:draft", def.name, f.name);
+            conn.execute(
+                &format!("CREATE INDEX IF NOT EXISTS \"{name}\" ON records(json_extract(draft,'$.{}')) WHERE collection = '{}' AND draft IS NOT NULL", f.name, def.name),
+                [],
+            ).map_err(|e| format!("创建索引“{name}”失败：{e}"))?;
+            keep.push(name);
+        }
     }
     drop_indexes(conn, &def.name, &keep)
 }
@@ -316,6 +325,15 @@ pub fn insert_record(conn: &Connection, actor: &Actor, collection: &str, doc: &V
     Ok(conn.last_insert_rowid())
 }
 
+/// The lookups that find another record (not `?2`) of `collection` holding `?1` in `field`: among live values,
+/// and unless `live_only` among drafts. One statement for each, on exactly the expressions `sync_indexes` indexes:
+/// an OR over both walks the whole collection for every record written. Both names must be `valid_name`s.
+pub fn unique_sql(collection: &str, field: &str, live_only: bool) -> Vec<String> {
+    let live = format!("SELECT id FROM records WHERE collection = '{collection}' AND id IS NOT ?2 AND json_extract(published,'$.{field}') = ?1 LIMIT 1");
+    let drafts = format!("SELECT id FROM records WHERE collection = '{collection}' AND id IS NOT ?2 AND draft IS NOT NULL AND json_extract(draft,'$.{field}') = ?1 LIMIT 1");
+    if live_only { vec![live] } else { vec![live, drafts] }
+}
+
 /// Every `unique` field of `doc` must differ from the same field of all other records of the collection
 /// (tombstones skipped). `live_only` compares against published values only, else against drafts too.
 pub fn check_unique(conn: &Connection, def: &CollectionDef, id: Option<i64>, doc: &Value, live_only: bool) -> Result<(), String> {
@@ -327,16 +345,10 @@ pub fn check_unique(conn: &Connection, def: &CollectionDef, id: Option<i64>, doc
             return Err(format!("字段名“{}”不合法，无法检查唯一性。", f.name));
         }
         let Some(p) = doc.get(&f.name).and_then(crate::query::to_sql) else { continue };
-        let draft = if live_only { String::new() } else { format!(" OR json_extract(draft,'$.{0}') = ?2", f.name) };
-        let sql = format!(
-            "SELECT id FROM records WHERE collection = ?1 AND id IS NOT ?3 AND (published IS NOT NULL OR draft IS NOT NULL) \
-             AND (json_extract(published,'$.{0}') = ?2{draft}) LIMIT 1",
-            f.name
-        );
-        let other: Option<i64> = conn
-            .query_row(&sql, params![def.name, p, id], |r| r.get(0))
-            .optional()
-            .map_err(|e| format!("检查字段“{}”是否唯一失败：{e}", f.name))?;
+        let mut other: Option<i64> = None;
+        for sql in unique_sql(&def.name, &f.name, live_only) {
+            other = other.or(conn.query_row(&sql, params![p, id], |r| r.get(0)).optional().map_err(|e| format!("检查字段“{}”是否唯一失败：{e}", f.name))?);
+        }
         if let Some(other) = other {
             let shown = doc[&f.name].to_string();
             let shown = if shown.chars().count() > 50 { format!("{}…", shown.chars().take(50).collect::<String>()) } else { shown };

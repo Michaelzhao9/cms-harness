@@ -67,7 +67,7 @@ async fn wrong_password_and_unknown_email_look_the_same() {
 }
 
 #[tokio::test]
-async fn five_failures_lock_the_email_for_fifteen_minutes() {
+async fn five_failures_lock_the_address_for_fifteen_minutes() {
     let app = app();
     auth::create_admin(&app.conn(), "a@test", "builder", Some("secret-pass")).unwrap();
     for _ in 0..5 {
@@ -83,7 +83,7 @@ async fn five_failures_lock_the_email_for_fifteen_minutes() {
 }
 
 #[test]
-fn the_client_key_is_locked_too_and_success_clears_only_the_email() {
+fn the_client_key_is_what_is_locked_and_success_clears_only_the_email() {
     let conn = store::open(":memory:").unwrap();
     auth::create_admin(&conn, "a@test", "builder", Some("secret-pass")).unwrap();
     auth::create_admin(&conn, "b@test", "builder", Some("secret-pass")).unwrap();
@@ -97,11 +97,12 @@ fn the_client_key_is_locked_too_and_success_clears_only_the_email() {
     // Five failures from one client lock every account for that client, not for others.
     assert_eq!(session::login(&conn, "b@test", "secret-pass", "1.2.3.4").unwrap_err(), session::LOCKED);
     session::login(&conn, "b@test", "secret-pass", "5.6.7.8").unwrap();
-    // Five failures for one email from five clients lock that email for a sixth client.
+    // Five failures for one email from five clients do not lock that email for a sixth: knowing an email is not
+    // enough to keep its owner out.
     for i in 0..5 {
         session::login(&conn, "b@test", "nope", &format!("10.0.0.{i}")).unwrap_err();
     }
-    assert_eq!(session::login(&conn, "b@test", "secret-pass", "10.0.0.9").unwrap_err(), session::LOCKED);
+    session::login(&conn, "b@test", "secret-pass", "10.0.0.9").unwrap();
     session::login(&conn, "a@test", "secret-pass", "10.0.0.9").unwrap();
 }
 

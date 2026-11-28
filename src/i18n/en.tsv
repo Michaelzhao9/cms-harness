@@ -734,6 +734,7 @@ zip_base64 不是有效的 base64：{}。	zip_base64 is not valid base64: {}.
 没有登录或登录已过期，请重新登录后再提交。	You are not signed in, or the session expired. Sign in again and resubmit.
 邮箱或密码不正确，请检查后重试。	Wrong email or password. Check them and try again.
 登录失败次数过多，请等 15 分钟后再试。	Too many failed sign-ins. Wait 15 minutes and try again.
+这个邮箱正被很多地址尝试登录，请过半分钟再试。	Many addresses are trying to sign in with this email. Try again in half a minute.
 保存预览链接失败：{}	Could not save the preview link: {}
 保存偏好失败：{}	Could not save the preference: {}
 这个管理员账号已不存在，请重新登录。	This admin account no longer exists. Sign in again.

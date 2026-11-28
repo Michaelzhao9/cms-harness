@@ -181,7 +181,7 @@ pub fn store_upload(app: &App, filename: &str, bytes: &[u8]) -> Result<String, S
     let name = format!("{}.{ext}", &hex::encode(Sha256::digest(bytes))[..32]);
     let dir = app.data_dir.join("uploads");
     let io = |e: std::io::Error| format!("保存文件“{filename}”失败：{e}。");
-    std::fs::create_dir_all(&dir).map_err(io)?;
+    crate::store::private_dir(&dir).map_err(io)?;
     let dest = dir.join(&name);
     if !dest.exists() {
         // Write under a temporary name, then rename, so a half-written file is never served.
@@ -291,7 +291,7 @@ pub fn thumb(app: &App, name: &str, width: u32) -> Option<(Vec<u8>, &'static str
         Ok(Some(out)) => {
             // Written under a temporary name, then renamed: a half-written thumbnail is never served.
             let tmp = dir.join(format!(".{}.{:016x}.tmp", name, rand::random::<u64>()));
-            if std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&tmp, &out)).and_then(|_| std::fs::rename(&tmp, &cached)).is_err() {
+            if crate::store::private_dir(&dir).and_then(|_| std::fs::write(&tmp, &out)).and_then(|_| std::fs::rename(&tmp, &cached)).is_err() {
                 let _ = std::fs::remove_file(&tmp);
             }
             Some((out, out_ct))

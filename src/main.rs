@@ -49,7 +49,7 @@ fn main() -> ExitCode {
     let port = env("HC_PORT", "4200");
     let data = PathBuf::from(env("HC_DATA", "data"));
     let db = env("HC_DB", &data.join("harness.db").to_string_lossy());
-    if let Err(e) = std::fs::create_dir_all(&data) {
+    if let Err(e) = store::private_dir(&data) {
         eprintln!("无法创建数据目录 {}：{e}", data.display());
         return ExitCode::FAILURE;
     }
@@ -145,7 +145,7 @@ fn main() -> ExitCode {
                 let date: String = conn.query_row("SELECT strftime('%Y%m%d-%H%M', 'now')", [], |r| r.get(0)).unwrap_or_default();
                 format!("cms-harness-backup-{date}.zip")
             });
-            let file = match std::fs::File::create(&out) {
+            let file = match store::private_file(std::path::Path::new(&out)) {
                 Ok(f) => f,
                 Err(e) => {
                     eprintln!("无法写入 {out}：{e}");

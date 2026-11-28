@@ -14,7 +14,7 @@ const CHROME: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKi
 
 /// A visitor's GET of `path`.
 fn get(s: &Shield, client: &str, path: &str, ua: &str, at: Instant) -> Verdict {
-    s.check(client, "GET", path, ua, false, at)
+    s.check(client, "GET", path, ua, false, false, at)
 }
 
 /// The nonce a browser would find for a challenge.
@@ -82,7 +82,7 @@ fn reading_page_after_page_brings_the_challenge_and_solving_it_lets_the_client_t
     }
     assert_eq!(get(&s, "1.1.1.1", "/news/more", CHROME, t), Verdict::Challenge);
     assert_eq!(get(&s, "1.1.1.1", "/style.css", CHROME, t), Verdict::Pass, "a page's own files are not pages");
-    assert_eq!(s.check("1.1.1.1", "GET", "/news/more", CHROME, true, t), Verdict::Pass, "with the challenge solved");
+    assert_eq!(s.check("1.1.1.1", "GET", "/news/more", CHROME, true, false, t), Verdict::Pass, "with the challenge solved");
     let google = "Mozilla/5.0 (compatible; Googlebot/2.1)";
     for i in 0..pages + 5 {
         assert_eq!(get(&s, "66.249.1.1", &format!("/news/{i}"), google, t), Verdict::Pass, "search engines are not challenged");

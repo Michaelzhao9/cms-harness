@@ -338,12 +338,15 @@ pub fn run(conn: &Connection, name: &str, source: &str, call: &Call, dry: bool) 
     let owner = call.member.as_ref().and_then(|m| m["id"].as_i64());
     let actor = format!("fn:{}", name.rsplit_once('.').map_or(name, |(stem, _)| stem));
 
-    if let Err(e) = conn.execute_batch("SAVEPOINT hc_fn") {
+    // The write lock is taken before the script starts, while waiting for another process that is writing is still
+    // possible: SQLite refuses at once a run that has read and then wants to write while one is.
+    let own = conn.is_autocommit();
+    if let Err(e) = conn.execute_batch(if own { "BEGIN IMMEDIATE; SAVEPOINT hc_fn" } else { "SAVEPOINT hc_fn" }) {
         return failed(db(e), vec![]);
     }
     let (to_host, from_script) = channel();
     let (answer, answers) = channel();
-    let deadline = started + TIME;
+    let deadline = Instant::now() + TIME;
     let script = name.to_string();
     let spawned = std::thread::Builder::new().name("hc-fn".into()).stack_size(4 * STACK).spawn(move || engine(script, source, req, deadline, to_host, answers));
     let (mut logs, mut calls, mut told) = (vec![], 0, 0);
@@ -407,8 +410,8 @@ pub fn run(conn: &Connection, name: &str, source: &str, call: &Call, dry: bool) 
     };
     // Kept only when the run ended well and is not a trial.
     let keep = !dry && out.error.is_none() && out.status < 400;
-    let end = if keep { "RELEASE hc_fn" } else { "ROLLBACK TO hc_fn; RELEASE hc_fn" };
-    if let Err(e) = conn.execute_batch(end) {
+    let end = format!("{}{}", if keep { "RELEASE hc_fn" } else { "ROLLBACK TO hc_fn; RELEASE hc_fn" }, if own { "; COMMIT" } else { "" });
+    if let Err(e) = conn.execute_batch(&end) {
         out = failed(db(e), std::mem::take(&mut out.logs));
     }
     out.ms = started.elapsed().as_millis() as u64;

@@ -138,13 +138,25 @@ fn shielded(app: &Shared, req: &Request) -> Option<(Response, Option<(String, &'
     let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let passed = session::cookie_value(req.headers(), shield::COOKIE).is_some_and(|p| app.shield.passes(&p, &client, &ua, unix));
     let now = std::time::Instant::now();
-    let verdict = app.shield.check(&client, req.method().as_str(), &path, &ua, passed, now);
+    // A browser says when it asks on behalf of another site's page.
+    let cross_site = req.headers().get("sec-fetch-site").is_some_and(|v| v == "cross-site");
+    let verdict = app.shield.check(&client, req.method().as_str(), &path, &ua, passed, cross_site, now);
+    // A program calling the API or a function reads its refusal as JSON, a page's visitor as words.
+    let program = path == "/mcp" || path.starts_with("/api/") || crate::func::is_fn_path(path.trim_start_matches('/'));
+    let refuse = |status: StatusCode, said: &'static str| match program {
+        true => crate::api::error_response(status, said.into()),
+        false => (status, said).into_response(),
+    };
     let (kind, resp) = match verdict {
         Verdict::Pass => return None,
-        Verdict::Limited => ("limited", (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")], "请求太频繁，请过一分钟再试。\nToo many requests. Try again in a minute.").into_response()),
+        Verdict::Limited => {
+            let mut resp = refuse(StatusCode::TOO_MANY_REQUESTS, "请求太频繁，请过一分钟再试。\nToo many requests. Try again in a minute.");
+            resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+            ("limited", resp)
+        }
         // Shut out for a while: said once when it began, not on every request after.
-        Verdict::Blocked("out") => return Some(((StatusCode::FORBIDDEN, "已拒绝访问。\nAccess refused.").into_response(), None)),
-        Verdict::Blocked(why) => (why, (StatusCode::FORBIDDEN, "已拒绝访问。\nAccess refused.").into_response()),
+        Verdict::Blocked("out") => return Some((refuse(StatusCode::FORBIDDEN, "已拒绝访问。\nAccess refused."), None)),
+        Verdict::Blocked(why) => (why, refuse(StatusCode::FORBIDDEN, "已拒绝访问。\nAccess refused.")),
         Verdict::Challenge => {
             let headers = [
                 (header::CONTENT_TYPE, "text/html; charset=utf-8"),
@@ -311,17 +323,25 @@ async fn login(State(app): State<Shared>, Extension(addr): Extension<Address>, p
     let trust = std::env::var("HC_TRUST_PROXY").is_ok_and(|v| v == "1");
     let client = client_key(&headers, peer.map(|Extension(ConnectInfo(a))| a), trust);
     let lang = crate::i18n::for_visitor(&headers, None);
-    let a = app.clone();
-    // Argon2 runs between the two short database steps, never under the lock, and only a few at a time.
-    let permit = crate::auth::HASHING.clone().acquire_owned().await;
-    let done = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let attempt = session::login_begin(&a.conn(), &f.email, &client)?;
-        let ok = crate::auth::verify_password(attempt.found.as_ref().map_or(session::dummy_hash(), |x| x.1.as_str()), &f.password);
-        session::login_finish(&a.conn(), &f.email, attempt, ok, lang.code())
-    })
-        .await
-        .unwrap_or_else(|e| Err(format!("服务器内部错误：{e}")));
+    let (a, email) = (app.clone(), f.email.clone());
+    let begun = tokio::task::spawn_blocking(move || session::login_begin(&a.conn(), &email, &client)).await.unwrap_or_else(|e| Err(format!("服务器内部错误：{e}")));
+    let done = match begun {
+        Err(e) => Err(e),
+        Ok(attempt) => {
+            // An email many addresses are guessing at: this attempt waits its turn, holding no lock and no thread.
+            tokio::time::sleep(attempt.wait).await;
+            // Argon2 runs between the two short database steps, never under the lock, and only a few at a time.
+            let permit = crate::auth::HASHING.clone().acquire_owned().await;
+            let a = app.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let ok = crate::auth::verify_password(attempt.found.as_ref().map_or(session::dummy_hash(), |x| x.1.as_str()), &f.password);
+                session::login_finish(&a.conn(), &f.email, attempt, ok, lang.code())
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("服务器内部错误：{e}")))
+        }
+    };
     match done {
         Ok(token) => {
             // Host-only (no Domain): in 分开 mode the cookie stays on the admin's host.
@@ -330,7 +350,7 @@ async fn login(State(app): State<Shared>, Extension(addr): Extension<Address>, p
         }
         Err(e) => {
             let status = match e.as_str() {
-                session::LOCKED => StatusCode::TOO_MANY_REQUESTS,
+                session::LOCKED | crate::auth::BUSY => StatusCode::TOO_MANY_REQUESTS,
                 session::BAD_LOGIN => StatusCode::UNAUTHORIZED,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };

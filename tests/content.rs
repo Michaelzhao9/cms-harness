@@ -113,11 +113,11 @@ fn indexes_follow_published_definitions() {
         let mut st = conn.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'hc:%' ORDER BY name").unwrap();
         st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
     };
-    assert_eq!(names(&app), ["hc:news:date", "hc:news:slug", "hc:news:tag"]);
+    assert_eq!(names(&app), ["hc:news:date", "hc:news:slug", "hc:news:slug:draft", "hc:news:tag"]);
     ok(&app, &builder(), "update_collection", json!({ "name": "news", "note": "n", "remove_fields": ["date", "tag"], "confirm": 2 }));
-    assert_eq!(names(&app).len(), 3, "a draft definition changes nothing live");
+    assert_eq!(names(&app).len(), 4, "a draft definition changes nothing live");
     publish_all(&app);
-    assert_eq!(names(&app), ["hc:news:slug"]);
+    assert_eq!(names(&app), ["hc:news:slug", "hc:news:slug:draft"]);
     ok(&app, &builder(), "delete_collection", json!({ "name": "news", "note": "n", "confirm": 3 }));
     publish_all(&app);
     assert!(names(&app).is_empty());
