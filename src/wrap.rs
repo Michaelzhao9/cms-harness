@@ -499,7 +499,11 @@ pub fn check(app: &App, conn: &Connection, end: &str) -> Result<Value, String> {
     let mut p = Problems { list: vec![], unsure: vec![], seen: HashSet::new() };
     let mut notes: Vec<String> = vec![];
     let fn_hint = format!("{folder}_fn/");
-    if !all.contains(&format!("{folder}index.html")) {
+    // An 端 of functions alone (the back end of an app, a device's API) has no page at all, and so no home page to miss.
+    let only_functions = !mine.is_empty() && mine.iter().all(|p| !p.ends_with(".html")) && mine.iter().any(|p| crate::func::is_fn_path(p));
+    if only_functions {
+        notes.push("这个端只有函数（接口），没有页面：不查首页和页面，函数用 run_function 试。".into());
+    } else if !all.contains(&format!("{folder}index.html")) {
         p.add("entry", &format!("{folder}index.html"), "index.html", format!("这个端没有首页：{folder}index.html 不存在。"), "写出这个文件；首页另有名字的话，把它改名成 index.html。".into());
     }
     if all.contains(&format!("{folder}{}", site::FALLBACK)) {
