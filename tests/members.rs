@@ -84,7 +84,7 @@ async fn bad_signups_are_refused() {
 }
 
 #[tokio::test]
-async fn failed_logins_lock_the_email() {
+async fn failed_logins_lock_the_address() {
     let app = app();
     login_on(&app);
     signup(&app, "lock@example.com").await;

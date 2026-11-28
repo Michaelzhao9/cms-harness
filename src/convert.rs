@@ -11,10 +11,13 @@ use std::path::{Path, PathBuf};
 /// Every table that holds what people made or did, each before the ones that point at it. `store::setup` makes
 /// them all, and a test holds this list to that. Not here, because triggers keep them from these and they are
 /// made again rather than copied: the full-text index (`search`…) and the page cache's counters (`epochs`).
-pub const TABLES: [&str; 27] = [
+/// What only matters for a while moves too, so the environment goes on where it was: the failed logins being
+/// counted (an address that was locked out stays so for its quarter of an hour), and when each timer last ran
+/// (`timer_runs`: without it every timer would count as new, and a time that came due during the move be skipped).
+pub const TABLES: [&str; 28] = [
     "admins", "admin_sessions", "preview_tokens", "api_keys", "collections", "records", "views", "site_files", "site_settings",
     "options", "members", "member_sessions", "member_attempts", "login_attempts", "notes", "releases", "versions", "url_history",
-    "schedules", "web_search", "shield_events", "fn_log", "hooks", "hook_outbox", "llm_settings", "skills", "skill_files",
+    "schedules", "web_search", "shield_events", "fn_log", "hooks", "hook_outbox", "llm_settings", "skills", "skill_files", "timer_runs",
 ];
 
 /// How many rows each table had, in the order of `TABLES`.
@@ -135,7 +138,7 @@ pub fn summary(counts: &[(&str, i64)]) -> String {
 /// Opens the environment's database at `target` and sets it up. When that is a Postgres database with nothing in
 /// it and `file` is the SQLite database the environment has been in, everything moves across first (`adopt`).
 pub fn open(target: &str, file: &Path) -> Result<Connection, String> {
-    let conn = Connection::open(target).map_err(db)?;
+    let conn = crate::store::connect(target).map_err(db)?;
     // Held from before the tables are made until the move is over: of two servers starting at once, the second
     // waits here and finds it all done.
     conn.lock().map_err(db)?;

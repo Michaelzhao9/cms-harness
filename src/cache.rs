@@ -5,7 +5,7 @@
 //! recomputes exactly the pages it touched, nothing more.
 
 use crate::db::{params_from_iter, Connection};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Mutex;
 
 pub const SCHEMA: &str = "
@@ -114,14 +114,37 @@ pub struct Entry {
     pub body: Vec<u8>,
 }
 
-/// The cache of live pages. ponytail: a plain map cleared whole when it passes `LIMIT` entries; an LRU if big
-/// sites churn through it.
+impl Entry {
+    /// What it takes to keep it under `key`.
+    fn size(&self, key: &str) -> usize {
+        let headers: usize = self.headers.iter().map(|(k, v)| k.len() + v.len()).sum();
+        let deps: usize = self.deps.iter().map(|(k, _)| k.len() + 8).sum();
+        // The key is held twice: in the map and in the order.
+        2 * key.len() + self.body.len() + headers + deps
+    }
+}
+
+/// The cache of live pages: so many, and so many bytes of them. The key holds the whole query string, so anyone
+/// can ask for one page under endless addresses; past either limit the oldest pages go.
+// ponytail: oldest written, not least recently read; an LRU if big sites churn through it.
 #[derive(Default)]
 pub struct Cache {
-    pages: Mutex<HashMap<String, Entry>>,
+    pages: Mutex<Pages>,
+}
+
+#[derive(Default)]
+struct Pages {
+    map: HashMap<String, Entry>,
+    /// The keys of `map`, oldest first.
+    order: VecDeque<String>,
+    bytes: usize,
 }
 
 const LIMIT: usize = 5000;
+/// The bytes of pages kept (keys, headers and bodies).
+pub const MAX_BYTES: usize = 64 << 20;
+/// One page larger than this is not kept: a handful of them would push everything else out.
+pub const MAX_ENTRY: usize = MAX_BYTES / 16;
 
 fn counters(conn: &Connection, keys: &[String]) -> HashMap<String, i64> {
     if keys.is_empty() {
@@ -136,7 +159,7 @@ fn counters(conn: &Connection, keys: &[String]) -> HashMap<String, i64> {
 impl Cache {
     /// The cached response for `key`, when nothing it depends on has changed since.
     pub fn get(&self, conn: &Connection, key: &str) -> Option<Entry> {
-        let entry = self.pages.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned()?;
+        let entry = self.pages.lock().unwrap_or_else(|e| e.into_inner()).map.get(key).cloned()?;
         let keys: Vec<String> = entry.deps.iter().map(|(k, _)| k.clone()).collect();
         let now = counters(conn, &keys);
         entry.deps.iter().all(|(k, n)| now.get(k).copied().unwrap_or(0) == *n).then_some(entry)
@@ -147,15 +170,36 @@ impl Cache {
         let keys: Vec<String> = deps.into_iter().chain(ALWAYS.iter().map(|s| s.to_string())).collect::<BTreeSet<_>>().into_iter().collect();
         let now = counters(conn, &keys);
         let deps = keys.into_iter().map(|k| { let n = now.get(&k).copied().unwrap_or(0); (k, n) }).collect();
+        let entry = Entry { deps, status, headers, body };
+        let size = entry.size(&key);
         let mut pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
-        if pages.len() >= LIMIT {
-            pages.clear();
+        let pages = &mut *pages;
+        // The copy it replaces goes first, so a page now too large to keep leaves no stale one behind.
+        if let Some(old) = pages.map.remove(&key) {
+            pages.bytes -= old.size(&key);
+            pages.order.retain(|k| *k != key);
         }
-        pages.insert(key, Entry { deps, status, headers, body });
+        if size > MAX_ENTRY {
+            return;
+        }
+        pages.bytes += size;
+        pages.order.push_back(key.clone());
+        pages.map.insert(key, entry);
+        while pages.map.len() > LIMIT || pages.bytes > MAX_BYTES {
+            let Some(oldest) = pages.order.pop_front() else { break };
+            if let Some(gone) = pages.map.remove(&oldest) {
+                pages.bytes -= gone.size(&oldest);
+            }
+        }
+    }
+
+    /// The bytes held: every page's key, headers and body.
+    pub fn bytes(&self) -> usize {
+        self.pages.lock().unwrap_or_else(|e| e.into_inner()).bytes
     }
 
     /// Forgets everything (after a restore swaps the database under it).
     pub fn clear(&self) {
-        self.pages.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.pages.lock().unwrap_or_else(|e| e.into_inner()) = Pages::default();
     }
 }

@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS collections(name TEXT PRIMARY KEY, published TEXT, dr
 CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY AUTOINCREMENT, collection TEXT NOT NULL, published TEXT, draft TEXT,
   draft_deleted INTEGER NOT NULL DEFAULT 0, draft_actor TEXT, draft_note TEXT, updated_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE INDEX IF NOT EXISTS records_collection ON records(collection);
+CREATE INDEX IF NOT EXISTS records_live ON records(collection) WHERE published IS NOT NULL;
 CREATE TABLE IF NOT EXISTS views(name TEXT PRIMARY KEY, published TEXT, draft TEXT,
   draft_deleted INTEGER NOT NULL DEFAULT 0, draft_actor TEXT, draft_note TEXT);
 CREATE TABLE IF NOT EXISTS site_files(path TEXT PRIMARY KEY, published TEXT, draft TEXT,
@@ -40,7 +41,15 @@ CREATE INDEX IF NOT EXISTS login_attempts_key ON login_attempts(key, at);
 
 /// Opens the database at `target` (a SQLite file, or `postgres://…`) and makes it a CMS Harness database.
 pub fn open(target: &str) -> anyhow::Result<Connection> {
-    setup(Connection::open(target)?)
+    setup(connect(target)?)
+}
+
+/// The database at `target`, opened and no more: a SQLite file is made the owner's alone first.
+pub fn connect(target: &str) -> crate::db::Result<Connection> {
+    if !crate::db::is_postgres(target) {
+        private_database(target);
+    }
+    Connection::open(target)
 }
 
 /// Creates what is missing in an open database: the tables, and what older versions lacked.
@@ -50,6 +59,9 @@ pub fn setup(conn: Connection) -> anyhow::Result<Connection> {
     conn.lock()?;
     // Triggers are written once for each engine: SQLite's and Postgres's trigger syntax share nothing.
     let sqlite = conn.engine() == Engine::Sqlite;
+    // A second process on the same SQLite file (the command line, a backup) makes a write here wait, not fail:
+    // for a few seconds, and with the write lock taken as a transaction begins. (Postgres: see `wait_for_writers`.)
+    conn.wait_for_writers(std::time::Duration::from_secs(5))?;
     conn.enforce_foreign_keys()?;
     conn.use_wal();
     conn.execute_batch(SCHEMA)?;
@@ -92,10 +104,52 @@ pub fn setup(conn: Connection) -> anyhow::Result<Connection> {
     conn.execute_batch(crate::shield::SCHEMA)?;
     conn.execute_batch(crate::func::SCHEMA)?;
     conn.execute_batch(crate::hooks::SCHEMA)?;
+    conn.execute_batch(crate::timers::SCHEMA)?;
     // These two make their tables when first used; made here as well, every database has every table (`convert`).
     crate::llm::ensure_table(&conn).map_err(|e| anyhow::anyhow!(e))?;
     crate::skills::ensure_tables(&conn).map_err(|e| anyhow::anyhow!(e))?;
     crate::routes::backfill(&conn).map_err(|e| anyhow::anyhow!(e))?;
     conn.unlock()?;
     Ok(conn)
+}
+
+/// Makes a directory (and the ones above it that are missing) that only its owner may enter: the database, the
+/// uploads and the backups live in one. On other systems than Unix, a plain directory.
+pub fn private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    let mut dir = std::fs::DirBuilder::new();
+    dir.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+    dir.create(path)
+}
+
+/// Creates a file, or empties the one there, that only its owner may read: a backup holds everything the
+/// database does. On other systems than Unix, a plain file.
+pub fn private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
+    let file = file.open(path)?;
+    // One that was already there keeps the mode it had: tighten it.
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(file)
+}
+
+/// The SQLite database file is the owner's alone: made that way before SQLite creates it (SQLite gives its WAL
+/// files the database's mode), and one from an older version is tightened. What cannot be changed is left as it
+/// is. (A Postgres database is no file of ours: who may read it is the server's to say.)
+fn private_database(path: &str) {
+    #[cfg(unix)]
+    if !path.is_empty() && !path.starts_with(':') && !path.starts_with("file:") {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // An empty file is a new database to SQLite.
+        let _ = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::set_permissions(format!("{path}{suffix}"), std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }

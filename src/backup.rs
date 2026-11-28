@@ -16,6 +16,8 @@ const MAX_UNPACKED: u64 = 8 << 30;
 pub fn export(conn: &Connection, data_dir: &Path, out: impl Write + Seek) -> Result<(), String> {
     let tmp = data_dir.join(format!(".backup-{}.db", rand_suffix()));
     remove_db(&tmp);
+    // The copy is everything the database holds: the empty file made here, the owner's alone, is what gets filled.
+    crate::store::private_file(&tmp).map_err(|e| format!("复制数据库失败：{e}"))?;
     let copied = match conn.engine() {
         Engine::Sqlite => conn.execute("VACUUM INTO ?1", [&*tmp.to_string_lossy()]).map(drop).map_err(|e| e.to_string()),
         // No file to copy: every row goes into a new SQLite database, closed with its log folded in before it is zipped.
@@ -107,7 +109,7 @@ pub fn unpack(bytes: &[u8], db_path: &Path, data_dir: &Path) -> Result<Unpacked,
     let tmp = db_path.with_extension(format!("restore-{}.db", rand_suffix()));
     let write = |zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str, to: &Path| -> Result<(), String> {
         let mut f = zip.by_name(name).map_err(|e| bad(&e))?;
-        let mut out = std::fs::File::create(to).map_err(|e| format!("写入“{}”失败：{e}", to.display()))?;
+        let mut out = crate::store::private_file(to).map_err(|e| format!("写入“{}”失败：{e}", to.display()))?;
         // `take` bounds what a lying header could unpack to.
         std::io::copy(&mut (&mut f).take(MAX_UNPACKED), &mut out).map_err(|e| bad(&e))?;
         Ok(())
@@ -129,7 +131,7 @@ pub fn unpack(bytes: &[u8], db_path: &Path, data_dir: &Path) -> Result<Unpacked,
         return Err(e);
     }
     let uploads = data_dir.join("uploads");
-    std::fs::create_dir_all(&uploads).map_err(|e| format!("创建上传目录失败：{e}"))?;
+    crate::store::private_dir(&uploads).map_err(|e| format!("创建上传目录失败：{e}"))?;
     for name in upload_names {
         let to = uploads.join(&name);
         if !to.exists() {
@@ -167,9 +169,9 @@ pub fn copy_in(unpacked: Unpacked, conn: &Connection) -> Result<(), String> {
 /// Where the automatic backup before a restore goes: `<data>/backups/before-restore-<time>.zip`.
 pub fn safety_copy(conn: &Connection, data_dir: &Path) -> Result<PathBuf, String> {
     let dir = data_dir.join("backups");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
+    crate::store::private_dir(&dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
     let path = dir.join(format!("before-restore-{}.zip", chrono_now().replace(':', "-")));
-    let file = std::fs::File::create(&path).map_err(|e| format!("写备份失败：{e}"))?;
+    let file = crate::store::private_file(&path).map_err(|e| format!("写备份失败：{e}"))?;
     export(conn, data_dir, file)?;
     Ok(path)
 }

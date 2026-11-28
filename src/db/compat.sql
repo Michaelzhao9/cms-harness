@@ -12,6 +12,14 @@ CREATE OR REPLACE FUNCTION datetime(t text) RETURNS text LANGUAGE sql VOLATILE A
   SELECT to_char((CASE WHEN t = 'now' THEN clock_timestamp() ELSE hc_time(t) END) AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') $$;
 CREATE OR REPLACE FUNCTION datetime(t text, modifier text) RETURNS text LANGUAGE sql VOLATILE AS $$
   SELECT to_char(((CASE WHEN t = 'now' THEN clock_timestamp() ELSE hc_time(t) END) + modifier::interval) AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') $$;
+-- Seconds since 1970: now, or of a time. And such a count read as a time, which is what the 'unixepoch'
+-- modifier asks for (the one modifier that comes with a number, so these take no other).
+CREATE OR REPLACE FUNCTION unixepoch() RETURNS bigint LANGUAGE sql VOLATILE AS $$
+  SELECT floor(extract(epoch FROM clock_timestamp()))::bigint $$;
+CREATE OR REPLACE FUNCTION unixepoch(t text) RETURNS bigint LANGUAGE sql VOLATILE AS $$
+  SELECT floor(extract(epoch FROM CASE WHEN t = 'now' THEN clock_timestamp() ELSE hc_time(t) END))::bigint $$;
+CREATE OR REPLACE FUNCTION datetime(seconds bigint, modifier text) RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT to_char(to_timestamp(seconds) AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') $$;
 -- strftime with the handful of fields in use; everything else in the format is copied as it is.
 CREATE OR REPLACE FUNCTION strftime(fmt text, t text) RETURNS text LANGUAGE plpgsql VOLATILE AS $$
 DECLARE at timestamp := (CASE WHEN t = 'now' THEN clock_timestamp() ELSE (t || ' UTC')::timestamptz END) AT TIME ZONE 'UTC';
@@ -31,6 +39,8 @@ BEGIN
   END LOOP;
   RETURN out;
 END $$;
+CREATE OR REPLACE FUNCTION strftime(fmt text, seconds bigint, modifier text) RETURNS text LANGUAGE sql VOLATILE AS $$
+  SELECT strftime(fmt, datetime(seconds, modifier)) $$;
 -- json_extract, for the places that read one field of a small document as text or ask whether it is there: text
 -- as it is, true and false as 1 and 0, JSON's null as NULL. Every value comes out as text here, so SQL that
 -- compares a field as a number does not use this (see `query::field`).

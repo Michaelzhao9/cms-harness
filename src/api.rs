@@ -221,6 +221,10 @@ fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(Stri
         Err(e) => return (false, Err((StatusCode::INTERNAL_SERVER_ERROR, e))),
     };
     let Some(scope) = scope else {
+        // Someone who is logged in gains nothing by logging in again: they are told they may not.
+        if matches!(viewer, crate::access::Viewer::Member(_)) {
+            return (false, Err((StatusCode::FORBIDDEN, format!("你的账号没有权限读集合“{name}”：它不对会员开放。"))));
+        }
         let why = match def.access.read {
             crate::schema::Read::Members | crate::schema::Read::Owner => "只有登录的会员能看",
             _ => "不是公开的",

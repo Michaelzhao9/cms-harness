@@ -61,7 +61,7 @@ fn main() -> ExitCode {
         Some(url) => (url, "HC_DATABASE_URL".to_string()),
         None => (file.clone(), file.clone()),
     };
-    if let Err(e) = std::fs::create_dir_all(&data) {
+    if let Err(e) = store::private_dir(&data) {
         eprintln!("无法创建数据目录 {}：{e}", data.display());
         return ExitCode::FAILURE;
     }
@@ -163,7 +163,7 @@ fn main() -> ExitCode {
                 let date: String = conn.query_row("SELECT strftime('%Y%m%d-%H%M', 'now')", [], |r| r.get(0)).unwrap_or_default();
                 format!("cms-harness-backup-{date}.zip")
             });
-            let file = match std::fs::File::create(&out) {
+            let file = match store::private_file(std::path::Path::new(&out)) {
                 Ok(f) => f,
                 Err(e) => {
                     eprintln!("无法写入 {out}：{e}");
@@ -316,6 +316,8 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
         });
         // 通知: what waits to be sent goes out every few seconds.
         tokio::spawn(cms_harness::hooks::run(app.clone()));
+        // Timers: live ones that are due, looked for every half minute.
+        tokio::spawn(cms_harness::timers::run(app.clone()));
         // Loopback by default, behind a reverse proxy; HC_HOST=0.0.0.0 in a container.
         let addr = format!("{}:{port}", env("HC_HOST", "127.0.0.1"));
         let listener = match tokio::net::TcpListener::bind(&addr).await {

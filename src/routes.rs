@@ -17,7 +17,8 @@ use serde_json::Value;
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS url_history(collection TEXT NOT NULL, slug TEXT NOT NULL, record_id INTEGER NOT NULL,
   PRIMARY KEY(collection, slug));
-CREATE INDEX IF NOT EXISTS records_slug ON records(collection, slug);";
+CREATE INDEX IF NOT EXISTS records_slug ON records(collection, slug);
+CREATE INDEX IF NOT EXISTS records_draft_slug ON records(collection, draft_slug) WHERE draft_slug IS NOT NULL;";
 
 /// Remembers the address a published record had when its slug changes. In SQLite's trigger syntax.
 pub const TRIGGERS: &str = "
@@ -77,25 +78,44 @@ fn title_of(def: &CollectionDef, doc: &Value) -> String {
         .to_string()
 }
 
+/// Whether another record of the collection (`?1`, not record `?2`) has, is about to have, or used to have slug `?3`.
+/// One lookup for each place a slug can be: an OR over two columns would walk the whole collection.
+pub const TAKEN_SQL: &str = "SELECT EXISTS(SELECT 1 FROM records WHERE collection = ?1 AND slug = ?3 AND id != ?2)
+         OR EXISTS(SELECT 1 FROM records WHERE collection = ?1 AND draft_slug = ?3 AND id != ?2)
+         OR EXISTS(SELECT 1 FROM url_history WHERE collection = ?1 AND slug = ?3 AND record_id != ?2)";
+
 fn taken(conn: &Connection, collection: &str, id: i64, slug: &str) -> Result<bool, String> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM records WHERE collection = ?1 AND id != ?2 AND (slug = ?3 OR draft_slug = ?3))
-         OR EXISTS(SELECT 1 FROM url_history WHERE collection = ?1 AND slug = ?3 AND record_id != ?2)",
-        params![collection, id, slug],
-        |r| r.get(0),
-    )
-    .map_err(|e| format!("检查网址名失败：{e}"))
+    conn.query_row(TAKEN_SQL, params![collection, id, slug], |r| r.get(0)).map_err(|e| format!("检查网址名失败：{e}"))
+}
+
+/// `base`, else a free one of `base-2`, `base-3`, …, as `taken` answers: the next in line when the ones before it
+/// are all in use. Found by doubling and then halving, so the thousandth record of one title costs twenty probes,
+/// not a thousand.
+pub fn free(base: &str, mut taken: impl FnMut(&str) -> Result<bool, String>) -> Result<String, String> {
+    if !taken(base)? {
+        return Ok(base.to_string());
+    }
+    let name = |n: u64| format!("{base}-{n}");
+    // `lo` is taken (1 is `base` itself), `hi` is free once the first loop ends.
+    let (mut lo, mut hi) = (1u64, 2u64);
+    while taken(&name(hi))? {
+        (lo, hi) = (hi, hi * 2);
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if taken(&name(mid))? {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(name(hi))
 }
 
 /// Gives a new record its slug, from its title (or its number when it has none), made unique in its collection.
 pub fn assign(conn: &Connection, def: &CollectionDef, id: i64, doc: &Value) -> Result<String, String> {
     let base = Some(slugify(&title_of(def, doc))).filter(|s| !s.is_empty()).unwrap_or_else(|| id.to_string());
-    let mut slug = base.clone();
-    let mut n = 2;
-    while taken(conn, &def.name, id, &slug)? {
-        slug = format!("{base}-{n}");
-        n += 1;
-    }
+    let slug = free(&base, |s| taken(conn, &def.name, id, s))?;
     conn.execute("UPDATE records SET slug = ?2 WHERE id = ?1", params![id, slug]).map_err(|e| format!("保存网址名失败：{e}"))?;
     Ok(slug)
 }

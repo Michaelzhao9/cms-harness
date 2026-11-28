@@ -84,10 +84,23 @@ pub async fn live(app: Shared, req: Request) -> Response {
     let query = axum::extract::Query::<Vec<(String, String)>>::try_from_uri(&parts.uri).map(|q| q.0).unwrap_or_default();
     let token = super::members::session_token(&parts.headers);
     let (method, path) = (parts.method.as_str().to_string(), parts.uri.path().to_string());
+    // What was sent, as it was sent: the headers a script may see, a header sent twice as one value.
+    let mut headers = serde_json::Map::new();
+    for (name, value) in parts.headers.iter().filter(|(name, _)| !func::hidden_header(name.as_str())) {
+        let value = String::from_utf8_lossy(value.as_bytes());
+        match headers.get_mut(name.as_str()) {
+            Some(Value::String(had)) => *had = format!("{had}, {value}"),
+            _ => drop(headers.insert(name.as_str().to_string(), json!(value))),
+        }
+    }
+    // `body_of` let it through, so it is text (or empty).
+    let raw = String::from_utf8_lossy(&bytes).into_owned();
+    let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
+    let ip = super::client_key(&parts.headers, peer, std::env::var("HC_TRUST_PROXY").is_ok_and(|v| v == "1"));
     tokio::task::spawn_blocking(move || {
         let conn = app.conn();
         let member = member(&app, &conn, token.as_deref());
-        respond(&conn, Mode::Live, Call { method, path, query, body, member })
+        respond(&conn, Mode::Live, Call { method, path, query, body, member, headers, raw, ip, timer: None })
     })
     .await
     .unwrap_or_else(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, &format!("服务器内部错误：{e}")))

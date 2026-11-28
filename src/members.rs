@@ -11,7 +11,6 @@ use std::sync::LazyLock;
 
 pub const COOKIE: &str = "hc_member";
 pub const MIN_PASSWORD: usize = 10;
-const MAX_LOGIN_FAILURES: i64 = 5;
 const MAX_SIGNUPS_PER_HOUR: i64 = 10;
 pub const BAD_LOGIN: &str = "邮箱或密码不正确。";
 pub const LOCKED: &str = "尝试次数太多，请 15 分钟后再试。";
@@ -167,26 +166,28 @@ pub fn signup_finish(conn: &Connection, email: &str, password_hash: &str, name: 
 pub struct Attempt {
     pub found: Option<(i64, String, String)>,
     rows: [i64; 2],
+    /// How long the caller holds this attempt before it checks the password (see `auth::attempt`).
+    pub wait: std::time::Duration,
 }
 
 /// Checks the limits and counts this attempt as a failure up front, so concurrent attempts are all counted;
-/// `login_finish` removes the count when the password matches. Verify outside the database lock in between.
+/// `login_finish` removes the count when the password matches. The limits are the admins' (`auth::attempt`): an
+/// address is locked out after its own failures, an email is only ever slowed. Wait `Attempt::wait` and verify
+/// outside the database lock in between.
 pub fn login_begin(conn: &Connection, email: &str, client: &str) -> Result<Attempt, String> {
     conn.execute("DELETE FROM member_attempts WHERE at <= datetime('now', '-1 hour')", []).map_err(db)?;
     let email = auth::normalize_email(email);
     let (email_key, client_key) = (format!("login:email:{email}"), format!("login:ip:{client}"));
-    if attempts(conn, &email_key, "-15 minutes")? >= MAX_LOGIN_FAILURES || attempts(conn, &client_key, "-15 minutes")? >= MAX_LOGIN_FAILURES {
-        return Err(LOCKED.into());
-    }
-    let mut rows = [0; 2];
-    for (i, k) in [&email_key, &client_key].into_iter().enumerate() {
-        rows[i] = conn.query_row("INSERT INTO member_attempts(key) VALUES (?1) RETURNING rowid", [k], |r| r.get(0)).map_err(db)?;
-    }
+    let (rows, wait) = match auth::attempt(conn, "member_attempts", &email_key, &client_key).map_err(db)? {
+        auth::Turn::Go { rows, wait } => (rows, wait),
+        auth::Turn::Locked => return Err(LOCKED.into()),
+        auth::Turn::Busy => return Err(auth::BUSY.into()),
+    };
     let found = conn
         .query_row("SELECT id, password_hash, status FROM members WHERE email = ?1", [&email], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()
         .map_err(db)?;
-    Ok(Attempt { found, rows })
+    Ok(Attempt { found, rows, wait })
 }
 
 /// The hash to verify against when the email is unknown, so both failures take the same time.
@@ -210,7 +211,7 @@ pub fn login_finish(conn: &Connection, email: &str, attempt: Attempt, ok: bool) 
     }
 }
 
-/// `login_begin`, verify, `login_finish` in one go, for callers that are not on a request path.
+/// `login_begin`, verify, `login_finish` in one go, without the wait, for callers that are not on a request path.
 pub fn login(conn: &Connection, email: &str, password: &str, client: &str) -> Result<String, String> {
     let attempt = login_begin(conn, email, client)?;
     let ok = auth::verify_password(attempt.found.as_ref().map_or(dummy_hash(), |f| f.1.as_str()), password);

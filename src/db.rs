@@ -26,7 +26,10 @@
 //! - `last_id`, `set_last_id`: where each keeps the number it last gave a row (`sqlite_sequence`, a sequence).
 //! - `lock`, `unlock`: an advisory lock for what two servers must not do at once; a SQLite file has one writer.
 //! - `server`: where a Postgres database is; SQLite has `path`.
-//! - `savepoint`: SQLite begins a transaction for a savepoint that has none around it; Postgres is told to.
+//! - `savepoint`: with no transaction around it, it begins one itself: Postgres refuses a savepoint outside one.
+//! - `wait_for_writers`: a SQLite file has one writer, and the others wait their turn for a while (a busy timeout,
+//!   the write lock taken as a transaction begins). Postgres locks rows: a writer waits there for the row it wants,
+//!   as long as the other holds it, and two transactions that read before they write are not kept apart.
 //! - `Engine::like`: SQLite's `LIKE` ignores the case of ASCII letters, which on Postgres is `ILIKE`.
 //! - A backup is a SQLite file: SQLite copies itself (`VACUUM INTO`) and a restore swaps the file; Postgres is
 //!   copied out and in row by row (`backup.rs`, `convert.rs`).
@@ -493,6 +496,8 @@ pub struct Connection {
     inner: Inner,
     /// Postgres: a transaction is open. (SQLite can be asked.)
     in_tx: Cell<bool>,
+    /// SQLite: a transaction takes the write lock as it begins (`wait_for_writers`).
+    write_first: Cell<bool>,
 }
 
 enum Inner {
@@ -508,21 +513,24 @@ impl Connection {
     /// Opens the database at `target`: `postgres://…` (or `postgresql://…`) is a Postgres server, anything else the
     /// path of a SQLite file.
     pub fn open<P: AsRef<Path>>(target: P) -> Result<Connection> {
-        let inner = match target.as_ref().to_str() {
+        Ok(Connection::new(match target.as_ref().to_str() {
             Some(url) if pg::is_url(url) => Inner::Postgres(pg::Client::open(url)?),
             _ => Inner::Sqlite(rusqlite::Connection::open(target).map_err(wrap)?),
-        };
-        Ok(Connection { inner, in_tx: Cell::new(false) })
+        }))
+    }
+
+    fn new(inner: Inner) -> Connection {
+        Connection { inner, in_tx: Cell::new(false), write_first: Cell::new(false) }
     }
 
     pub fn open_in_memory() -> Result<Connection> {
-        rusqlite::Connection::open_in_memory().map(|c| Connection { inner: Inner::Sqlite(c), in_tx: Cell::new(false) }).map_err(wrap)
+        rusqlite::Connection::open_in_memory().map(|c| Connection::new(Inner::Sqlite(c))).map_err(wrap)
     }
 
     /// What `open_in_memory` is, on the Postgres server at `url`: an empty schema of its own, dropped when the
     /// connection closes.
     pub fn open_scratch(url: &str) -> Result<Connection> {
-        Ok(Connection { inner: Inner::Postgres(pg::Client::open_scratch(url)?), in_tx: Cell::new(false) })
+        Ok(Connection::new(Inner::Postgres(pg::Client::open_scratch(url)?)))
     }
 
     pub fn engine(&self) -> Engine {
@@ -568,12 +576,18 @@ impl Connection {
         if matches!(self.inner, Inner::Postgres(_)) && self.in_tx.get() {
             return Err(Error::Other("cannot start a transaction within a transaction".into()));
         }
-        self.execute_batch(match self.inner {
-            Inner::Sqlite(_) => "BEGIN DEFERRED",
-            Inner::Postgres(_) => "BEGIN",
-        })?;
+        self.execute_batch(self.begin())?;
         self.in_tx.set(true);
         Ok(Transaction { conn: self, ended: false })
+    }
+
+    /// How a transaction begins here.
+    fn begin(&self) -> &'static str {
+        match self.inner {
+            Inner::Sqlite(_) if self.write_first.get() => "BEGIN IMMEDIATE",
+            Inner::Sqlite(_) => "BEGIN DEFERRED",
+            Inner::Postgres(_) => "BEGIN",
+        }
     }
 
     /// Whether a transaction is open.
@@ -587,11 +601,12 @@ impl Connection {
     /// Marks a point the work after it can be undone to, leaving what came before. With no transaction open it is
     /// one of its own: `release` keeps the work for good, `rollback` (or dropping it) undoes it.
     pub fn savepoint(&self, name: &'static str) -> Result<Savepoint<'_>> {
-        // SQLite begins a transaction for a savepoint that has none around it; Postgres refuses the savepoint.
+        // With none around it, it begins one as `unchecked_transaction` does: Postgres refuses a savepoint outside
+        // a transaction, and the one SQLite would begin for it by itself takes no write lock.
         let outermost = !self.in_transaction();
-        match self.inner {
-            Inner::Postgres(_) if outermost => self.execute_batch(&format!("BEGIN; SAVEPOINT {name}"))?,
-            _ => self.execute_batch(&format!("SAVEPOINT {name}"))?,
+        match outermost {
+            true => self.execute_batch(&format!("{}; SAVEPOINT {name}", self.begin()))?,
+            false => self.execute_batch(&format!("SAVEPOINT {name}"))?,
         }
         self.in_tx.set(true);
         Ok(Savepoint { conn: self, name, outermost, ended: false })
@@ -631,6 +646,18 @@ impl Connection {
             Inner::Sqlite(_) => Ok(()),
             Inner::Postgres(_) => self.execute_batch("SELECT pg_advisory_unlock(4200, hashtext(current_schema()))"),
         }
+    }
+
+    /// SQLite: a write waits up to `wait` for another process that is writing to the file (the command line, a
+    /// backup) instead of failing, and from here on a transaction takes the write lock as it begins: SQLite
+    /// refuses at once, without waiting, one that has read and then wants to write while another writer is at
+    /// work. Postgres needs neither: a writer there waits for the rows another holds until that one ends.
+    pub fn wait_for_writers(&self, wait: std::time::Duration) -> Result<()> {
+        if let Inner::Sqlite(c) = &self.inner {
+            c.busy_timeout(wait).map_err(wrap)?;
+            self.write_first.set(true);
+        }
+        Ok(())
     }
 
     /// SQLite leaves foreign keys unchecked unless each connection asks; Postgres always checks.
@@ -808,9 +835,9 @@ impl Savepoint<'_> {
     pub fn release(mut self) -> Result<()> {
         // As in `Transaction::commit`: on Postgres a failed statement has spoiled everything since the savepoint,
         // and that is an error here, not a quiet undoing. (Dropping this then rolls back.)
-        let done = self.conn.execute_batch(&match (&self.conn.inner, self.outermost) {
-            (Inner::Postgres(_), true) => format!("RELEASE {}; COMMIT", self.name),
-            _ => format!("RELEASE {}", self.name),
+        let done = self.conn.execute_batch(&match self.outermost {
+            true => format!("RELEASE {}; COMMIT", self.name),
+            false => format!("RELEASE {}", self.name),
         });
         self.ended = done.is_ok();
         if self.ended && self.outermost {
@@ -827,9 +854,9 @@ impl Drop for Savepoint<'_> {
         if self.ended {
             return;
         }
-        let _ = self.conn.execute_batch(&match (&self.conn.inner, self.outermost) {
-            (Inner::Postgres(_), true) => "ROLLBACK".to_string(),
-            _ => format!("ROLLBACK TO {0}; RELEASE {0}", self.name),
+        let _ = self.conn.execute_batch(&match self.outermost {
+            true => "ROLLBACK".to_string(),
+            false => format!("ROLLBACK TO {0}; RELEASE {0}", self.name),
         });
         if self.outermost {
             self.conn.in_tx.set(false);
@@ -990,6 +1017,15 @@ mod tests {
                 assert_eq!(time(t, shift).as_deref(), said, "{t} {shift}");
             }
             assert_eq!(conn.query_row("SELECT datetime('now') > '2026-01-01', length(datetime('now', '-15 minutes'))", [], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?))).unwrap(), (true, 19));
+            // Seconds since 1970, counted and read back; a count that is not given is now's.
+            let (count, back, said): (i64, String, String) = conn
+                .query_row("SELECT unixepoch('2027-01-15 08:00:00'), datetime(?1, 'unixepoch'), strftime('%Y-%m-%dT%H:%M:%SZ', coalesce(?2, unixepoch()), 'unixepoch')", params![1_800_000_000_i64, Some(86_400_i64)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap();
+            assert_eq!((count, back.as_str(), said.as_str()), (1_800_000_000, "2027-01-15 08:00:00", "1970-01-02T00:00:00Z"));
+            let (now, since, ahead): (i64, String, i64) = conn
+                .query_row("SELECT unixepoch(), strftime('%Y', coalesce(?1, unixepoch()), 'unixepoch'), unixepoch(datetime('now', '+2 seconds')) - unixepoch('now')", [None::<i64>], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap();
+            assert!(now > 1_780_000_000 && since.as_str() >= "2026" && (1..=3).contains(&ahead), "{now} {since} {ahead}");
             // `json_extract` where its answer is read as text, or asked whether it is there.
             let doc = r#"{"title":"标题","n":3,"single":true,"off":false,"none":null,"_i18n":{"zh-TW":{"_slug":"繁"}}}"#;
             let field = |path: &str| conn.query_row("SELECT json_extract(?1, ?2), json_extract(?1, ?2) IS NULL", [doc, path], |r| Ok((r.get::<_, Option<String>>(0).ok().flatten(), r.get::<_, bool>(1)?))).unwrap();

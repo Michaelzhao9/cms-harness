@@ -120,11 +120,11 @@ fn indexes_follow_published_definitions() {
     let names = |app: &cms_harness::Shared| -> Vec<String> {
         app.conn().indexes().unwrap().into_iter().map(|(name, _)| name).filter(|n| n.starts_with("hc:")).collect()
     };
-    assert_eq!(names(&app), ["hc:news:date", "hc:news:slug", "hc:news:tag"]);
+    assert_eq!(names(&app), ["hc:news:date", "hc:news:slug", "hc:news:slug:draft", "hc:news:tag"]);
     ok(&app, &builder(), "update_collection", json!({ "name": "news", "note": "n", "remove_fields": ["date", "tag"], "confirm": 2 }));
-    assert_eq!(names(&app).len(), 3, "a draft definition changes nothing live");
+    assert_eq!(names(&app).len(), 4, "a draft definition changes nothing live");
     publish_all(&app);
-    assert_eq!(names(&app), ["hc:news:slug"]);
+    assert_eq!(names(&app), ["hc:news:slug", "hc:news:slug:draft"]);
     ok(&app, &builder(), "delete_collection", json!({ "name": "news", "note": "n", "confirm": 3 }));
     publish_all(&app);
     assert!(names(&app).is_empty());

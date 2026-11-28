@@ -137,9 +137,10 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
     });
     let entries = nav_entries(out["collections"].as_array().map(Vec::as_slice).unwrap_or_default(), current);
     out["entries"] = json!(entries);
-    // The 端, once there is more than the site itself: with one there is nothing to choose between.
+    // The 端, once there is more than the site itself: with one there is nothing to choose between. A timer is
+    // listed on the same page, so one of those brings the page into the nav too.
     let ends = ends_of(conn, "");
-    if ends.len() > 1 {
+    if ends.len() > 1 || [true, false].iter().any(|draft| !crate::timers::load(conn, *draft).is_empty()) {
         out["ends"] = json!(ends);
     }
     out
@@ -159,15 +160,31 @@ fn ends_of(conn: &Connection, site_name: &str) -> Vec<Value> {
         .collect()
 }
 
-/// `GET /admin/env`: the environment at a glance: every 端 and the data they share.
+/// How often a timer runs, as the 环境 page says it.
+fn often(timer: &Value) -> String {
+    let every = timer["every_minutes"].as_i64().unwrap_or_default();
+    let Some(at) = timer["at"].as_str() else { return format!("每 {every} 分钟一次") };
+    let tz = timer["tz_offset_minutes"].as_i64().unwrap_or_default();
+    let zone = format!("UTC{}{}{}", if tz < 0 { '-' } else { '+' }, tz.abs() / 60, if tz % 60 == 0 { String::new() } else { format!(":{:02}", tz.abs() % 60) });
+    match every / 1440 {
+        1 => format!("每天 {at}（{zone}）"),
+        days => format!("每 {days} 天 {at}（{zone}）"),
+    }
+}
+
+/// `GET /admin/env`: the environment at a glance: every 端, the timers, and the data they share.
 pub async fn env(State(app): State<Shared>, Extension(user): Extension<AdminUser>) -> Response {
     content::blocking(move || {
-        let (ends, collections) = {
+        let (ends, timers, collections) = {
             let conn = app.conn();
             let ends = ends_of(&conn, &app.name(&conn, true));
-            (ends, nav_collections(&conn).map_err(|e| content::internal(format!("读取集合失败：{e}")))?)
+            let mut timers = crate::timers::list(&conn).map_err(content::internal)?;
+            for t in timers.as_array_mut().into_iter().flatten() {
+                t["often"] = json!(often(t));
+            }
+            (ends, timers, nav_collections(&conn).map_err(|e| content::internal(format!("读取集合失败：{e}")))?)
         };
-        let ctx = json!({ "ends": ends, "collections": collections, "can_build": user.actor().can(crate::auth::Scope::Structure) });
+        let ctx = json!({ "ends": ends, "timers": timers, "collections": collections, "can_build": user.actor().can(crate::auth::Scope::Structure) });
         Ok(Out::Page(StatusCode::OK, "env.html", content::shell(&app, &user, "env", ctx)))
     })
     .await

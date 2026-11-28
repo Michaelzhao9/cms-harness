@@ -88,7 +88,8 @@ struct Made {
 
 /// One of every kind of thing: admins, a session, a key; collections and records that are live, changed, moved,
 /// deleted, dropped and never published; site files (a page, a binary, a function, a members' surface); a member with
-/// attributes; settings and notes; releases and versions; a schedule; a notification waiting; a function's log.
+/// attributes; settings and notes; releases and versions; a schedule; a notification waiting; a function's log; a
+/// timer that has had its turn.
 async fn fill(app: &Shared) -> Made {
     let b = builder();
     let file = |path: &str, content: &str| ok(app, &b, "write_site_file", json!({ "path": path, "content": content, "note": "写" }));
@@ -117,7 +118,11 @@ async fn fill(app: &Shared) -> Made {
     file("logo.png", &b64(&png()));
     file("_fn/hello.js", "export default function (req) { console.log('asked by', req.query.name); return { hello: req.query.name, posts: db.query('posts', {}).total } }");
     file("teacher/index.html", "<h1>{{ member.kind }} 的工作台</h1>");
+    ok(app, &b, "set_timer", json!({ "name": "hourly", "path": "/_fn/hello", "every_minutes": 60, "note": "每小时" }));
     publish_all(app);
+    // The timer is seen, and an hour later it runs: when it last did is a row of its own.
+    cms_harness::timers::run_due(app, 1_800_000_000);
+    assert_eq!(cms_harness::timers::run_due(app, 1_800_003_600), 1);
 
     // History: an edit and a new address go live (the old address redirects from then on).
     ok(app, &b, "update_record", json!({ "id": cup, "note": "改", "data": { "body": "<p>每一只杯子要烧四周。</p>" } }));
@@ -201,7 +206,7 @@ async fn everything_arrives_and_the_site_answers_the_same() {
     for to in engines() {
         let counts = copy_all(&ends.last().unwrap().conn(), &to, false).unwrap();
         let rows = |table: &str| counts.iter().find(|(t, _)| *t == table).unwrap().1;
-        assert_eq!((rows("records"), rows("members"), rows("url_history"), rows("skill_files"), rows("schedules")), (4, 1, 1, 1, 1), "{counts:?}");
+        assert_eq!((rows("records"), rows("members"), rows("url_history"), rows("skill_files"), rows("schedules"), rows("timer_runs")), (4, 1, 1, 1, 1, 1), "{counts:?}");
         assert!(rows("hook_outbox") > 0 && rows("versions") > rows("releases"), "{counts:?}");
         ends.push(on(to, &data));
     }
@@ -237,6 +242,9 @@ async fn everything_arrives_and_the_site_answers_the_same() {
         ok(end, &builder(), "publish", json!({ "note": "发布", "targets": [format!("record:{id}")] }));
         assert!(get_text(end, &format!("/search?q={}", q("茶壶"))).await.contains("<li>搬家之后的茶壶</li>"));
         assert!(get_text(end, "/").await.contains("搬家之后的茶壶"));
+        // A timer goes on from where it was: not again for the hour it has had, and then for the next.
+        let turns = (cms_harness::timers::run_due(end, 1_800_003_660), cms_harness::timers::run_due(end, 1_800_007_200));
+        assert_eq!(turns, (0, 1), "on {:?}", end.conn().engine());
     }
 }
 

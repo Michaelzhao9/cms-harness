@@ -19,7 +19,7 @@ pub enum Target {
 }
 
 /// Site options that are drafted and published like everything else.
-pub const SETTINGS: &[(&str, &str)] = &[("site_name", "站点名称"), ("languages", "网站语言"), ("strings", "站点文字翻译"), ("member_login", "会员登录"), ("import_map", "网站的 import map"), ("script_origins", "网站允许的脚本来源"), ("canvas", "网页上的手动调整"), ("ends", "端")];
+pub const SETTINGS: &[(&str, &str)] = &[("site_name", "站点名称"), ("languages", "网站语言"), ("strings", "站点文字翻译"), ("member_login", "会员登录"), ("import_map", "网站的 import map"), ("script_origins", "网站允许的脚本来源"), ("canvas", "网页上的手动调整"), ("ends", "端"), ("timers", "定时任务")];
 
 impl Target {
     pub fn parse(s: &str) -> Result<Target, String> {
@@ -252,8 +252,9 @@ fn live_def_opt(conn: &Connection, name: &str) -> Result<Option<CollectionDef>, 
     }
 }
 
-/// The name a field's index goes by. ponytail: Postgres keeps 63 bytes of a name, so two fields of one collection
-/// that agree that far share an index there (the other goes without); name them by a hash if that ever bites.
+/// The name a field's index goes by (`field:draft` for the one over drafts). ponytail: Postgres keeps 63 bytes of a
+/// name, so two fields of one collection that agree that far, or a long name's two indexes, share an index there
+/// (the other goes without, and is looked up without one); name them by a hash if that ever bites.
 fn index_name(conn: &Connection, collection: &str, field: &str) -> String {
     let mut name = format!("hc:{collection}:{field}");
     if conn.engine() == Engine::Postgres {
@@ -276,19 +277,25 @@ fn drop_indexes(conn: &Connection, collection: &str, keep: &[String]) -> Result<
 pub fn sync_indexes(conn: &Connection, def: &CollectionDef) -> Result<(), String> {
     let mut keep = vec![];
     let have = conn.indexes().map_err(|e| e.to_string())?;
+    let engine = conn.engine();
     for f in def.fields.iter().filter(|f| f.index || f.unique) {
-        let name = index_name(conn, &def.name, &f.name);
         let kind = crate::query::Kind::of(f);
-        // Postgres's expression says how the field is compared, so an index made when the field was of another
-        // type no longer serves: it is made again.
-        if have.iter().any(|(n, sql)| *n == name && !sql.contains(kind.mark(conn.engine()))) {
-            conn.execute(&format!("DROP INDEX \"{name}\""), []).map_err(|e| format!("删除索引“{name}”失败：{e}"))?;
+        // (its name, what it is on, which records of the collection are in it)
+        let mut wanted = vec![(index_name(conn, &def.name, &f.name), crate::query::indexed(engine, &f.name, kind), "")];
+        if f.unique {
+            // Drafts must not clash either (`check_unique`); only the records that have one are in this index.
+            wanted.push((index_name(conn, &def.name, &format!("{}:draft", f.name)), crate::query::field(engine, "draft", &f.name, kind), " AND draft IS NOT NULL"));
         }
-        conn.execute(
-            &format!("CREATE INDEX IF NOT EXISTS \"{name}\" ON records({}) WHERE collection = '{}'", crate::query::indexed(conn.engine(), &f.name, kind), def.name),
-            [],
-        ).map_err(|e| format!("创建索引“{name}”失败：{e}"))?;
-        keep.push(name);
+        for (name, on, only) in wanted {
+            // Postgres's expression says how the field is compared, so an index made when the field was of another
+            // type no longer serves: it is made again.
+            if have.iter().any(|(n, sql)| *n == name && !sql.contains(kind.mark(engine))) {
+                conn.execute(&format!("DROP INDEX \"{name}\""), []).map_err(|e| format!("删除索引“{name}”失败：{e}"))?;
+            }
+            conn.execute(&format!("CREATE INDEX IF NOT EXISTS \"{name}\" ON records({on}) WHERE collection = '{}'{only}", def.name), [])
+                .map_err(|e| format!("创建索引“{name}”失败：{e}"))?;
+            keep.push(name);
+        }
     }
     drop_indexes(conn, &def.name, &keep)
 }
@@ -331,6 +338,16 @@ pub fn insert_record(conn: &Connection, actor: &Actor, collection: &str, doc: &V
     .map_err(|e| format!("新建集合“{collection}”的记录失败：{e}"))
 }
 
+/// The lookups that find another record (not `?2`) of `collection` holding `?1` in field `f`: among live values,
+/// and unless `live_only` among drafts. One statement for each, on exactly the expressions `sync_indexes` indexes:
+/// an OR over both walks the whole collection for every record written. Both names must be `valid_name`s.
+pub fn unique_sql(engine: Engine, collection: &str, f: &crate::schema::FieldDef, live_only: bool) -> Vec<String> {
+    let on = |col: &str| crate::query::field(engine, col, &f.name, crate::query::Kind::of(f));
+    let live = format!("SELECT id FROM records WHERE collection = '{collection}' AND id IS DISTINCT FROM ?2 AND {} = ?1 LIMIT 1", on("published"));
+    let drafts = format!("SELECT id FROM records WHERE collection = '{collection}' AND id IS DISTINCT FROM ?2 AND draft IS NOT NULL AND {} = ?1 LIMIT 1", on("draft"));
+    if live_only { vec![live] } else { vec![live, drafts] }
+}
+
 /// Every `unique` field of `doc` must differ from the same field of all other records of the collection
 /// (tombstones skipped). `live_only` compares against published values only, else against drafts too.
 pub fn check_unique(conn: &Connection, def: &CollectionDef, id: Option<i64>, doc: &Value, live_only: bool) -> Result<(), String> {
@@ -342,17 +359,10 @@ pub fn check_unique(conn: &Connection, def: &CollectionDef, id: Option<i64>, doc
             return Err(format!("字段名“{}”不合法，无法检查唯一性。", f.name));
         }
         let Some(p) = doc.get(&f.name).and_then(crate::query::to_sql) else { continue };
-        let on = |col: &str| crate::query::field(conn.engine(), col, &f.name, crate::query::Kind::of(f));
-        let draft = if live_only { String::new() } else { format!(" OR {} = ?2", on("draft")) };
-        let sql = format!(
-            "SELECT id FROM records WHERE collection = ?1 AND id IS DISTINCT FROM ?3 AND (published IS NOT NULL OR draft IS NOT NULL) \
-             AND ({} = ?2{draft}) LIMIT 1",
-            on("published")
-        );
-        let other: Option<i64> = conn
-            .query_row(&sql, params![def.name, p, id], |r| r.get(0))
-            .optional()
-            .map_err(|e| format!("检查字段“{}”是否唯一失败：{e}", f.name))?;
+        let mut other: Option<i64> = None;
+        for sql in unique_sql(conn.engine(), &def.name, f, live_only) {
+            other = other.or(conn.query_row(&sql, params![p, id], |r| r.get(0)).optional().map_err(|e| format!("检查字段“{}”是否唯一失败：{e}", f.name))?);
+        }
         if let Some(other) = other {
             let shown = doc[&f.name].to_string();
             let shown = if shown.chars().count() > 50 { format!("{}…", shown.chars().take(50).collect::<String>()) } else { shown };
@@ -1064,6 +1074,7 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
     let scope: Vec<String> = touched.iter().cloned().chain(defs.iter().map(|(n, _)| n.clone())).collect();
     check_views(&tx, &views, &scope, &mut problems)?;
     crate::site::check_live(&tx, &mut problems)?;
+    crate::timers::check_live(&tx, &mut problems);
     check_links(&tx, &released, &live_files, &gone_ids, &mut problems)?;
     if !problems.is_empty() {
         let mut seen = std::collections::HashSet::new();
