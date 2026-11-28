@@ -4,7 +4,7 @@
 {%- import "icons.html" as i %}
 {#- One row per setting: its name and what it is now. A row opens to its form, one at a time. `at` is the row
     to show open: the one just saved, the one a refused form came from, or the model on a fresh install. -#}
-{%- set from_saved = {"model": "s-model", "detected": "s-model", "web": "s-web", "skill": "s-skills", "notes": "s-notes", "name": "s-name", "langs": "s-langs", "restored": "s-backup", "password": "s-account", "address": "s-address", "hook": "s-hooks", "hooksent": "s-hooks"} -%}
+{%- set from_saved = {"model": "s-model", "detected": "s-model", "web": "s-web", "skill": "s-skills", "notes": "s-notes", "name": "s-name", "langs": "s-langs", "restored": "s-backup", "password": "s-account", "address": "s-address", "subdomains": "s-ends-address", "hook": "s-hooks", "hooksent": "s-hooks"} -%}
 {%- set at = open or from_saved[saved] or ("s-access" if new_key) or ("s-admins" if revealed) or ("s-model" if builder and not model.env and not model.saved) -%}
 {%- macro head(title, now, todo=false) -%}
 <span class="set-t">{{ title }}</span><span class="set-now{% if todo %} todo{% endif %}">{{ now }}</span>{{ i.icon("caret-down", 14) }}
@@ -362,6 +362,28 @@
 <div class="fd"><label class="lb" for="ad-url">{{ "后台的网址"|t }}<span class="req">{{ "选“分开网址”时填"|t }}</span></label><input class="in mono" id="ad-url" type="url" name="admin_origin" value="{{ address.typed or address.admin or '' }}" placeholder="https://admin.example.com"></div>
 <p class="small">{{ "切换前先做好这一步："|t }}{{ address.setup|t }} {{ "保存时会先检查这个网址确实能访问到这台服务器，检查不过就不切换。"|t }}</p>
 <div class="actions"><button type="submit" class="btn">{{ "检查并保存"|t }}</button><span class="small">{{ "进不去后台时，在服务器上运行 cms-harness admin-origin off 就能切回同一个网址。"|t }}</span></div>
+</form>
+{%- endif %}
+</div>
+</details>
+
+<details class="set" id="s-ends-address" name="set"{% if at == "s-ends-address" %} open{% endif %}>
+<summary>{{ head("端的网址"|t, ("每个端用自己的子域名"|t) if address.subdomains else ("放在网站的路径下"|t)) }}</summary>
+<div class="set-body">
+{% if saved == "subdomains" -%}
+<p class="note good" role="status">{% if address.subdomains %}{{ "已切换：每个端现在在自己的子域名上，比如"|t }} <a href="{{ address.sub_example }}/">{{ address.sub_example }}</a>{{ "。原来的地址会自动跳过去。"|t }}{% else %}{{ "已切回：端现在在网站的路径下，比如"|t }} {{ address.sub_path }}{{ "。子域名上的地址会自动跳回来。"|t }}{% endif %}</p>
+{%- endif %}
+{% if address.sub_env -%}
+<p class="small">{{ "端的网址由服务器的环境变量 HC_END_SUBDOMAINS 设置，这里只能看。要换，请改环境变量后重启。"|t }}</p>
+{%- elif builder -%}
+<form class="fields" method="post" action="/admin/settings/subdomains">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="radios" role="radiogroup" aria-label="{{ '端的网址'|t }}">
+<label class="radio"><input type="radio" name="mode" value="off"{% if not address.subdomains %} checked{% endif %}><span class="grow">{{ "放在网站的路径下："|t }} {{ address.sub_path }}</span></label>
+<label class="radio"><input type="radio" name="mode" value="on"{% if address.subdomains %} checked{% endif %}><span class="grow">{{ "每个端用自己的子域名："|t }} {{ address.sub_example }}</span></label>
+</div>
+<p class="small">{{ "用子域名前先做好这一步：在域名解析里加一条"|t }} <code>*.{{ address.sub_host }}</code>{{ "，指向这台服务器（和网站一样）。以后新建的端都自动有自己的子域名，不用再设。保存时会先检查这条解析，检查不过就不切换。会员登录一次，在每个端都算登录。"|t }}</p>
+<div class="actions"><button type="submit" class="btn">{{ "检查并保存"|t }}</button></div>
 </form>
 {%- endif %}
 </div>

@@ -26,8 +26,8 @@ pub struct AccountForm {
     next: String,
 }
 
-fn cookie(token: &str, secure: bool) -> String {
-    format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000{}", if secure { "; Secure" } else { "" })
+fn cookie(token: &str, addr: &Address) -> String {
+    format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000{}{}", addr.domain(), if addr.secure() { "; Secure" } else { "" })
 }
 
 /// The token a member's browser is left when it logs in, to be known by the next time (`auth::device_turn`).
@@ -35,12 +35,12 @@ const DEVICE_COOKIE: &str = "hc_member_device";
 
 /// The cookie that leaves it. Scripts cannot read it. (It goes with every request, as the session's does: a
 /// member logs in at a page's form and through the API, and the cookie has one path.)
-fn device_cookie(token: &str, secure: bool) -> String {
-    format!("{DEVICE_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}", crate::auth::DEVICE_DAYS * 24 * 3600, if secure { "; Secure" } else { "" })
+fn device_cookie(token: &str, addr: &Address) -> String {
+    format!("{DEVICE_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}{}", crate::auth::DEVICE_DAYS * 24 * 3600, addr.domain(), if addr.secure() { "; Secure" } else { "" })
 }
 
-fn clear_cookie(secure: bool) -> String {
-    format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}", if secure { "; Secure" } else { "" })
+fn clear_cookie(addr: &Address) -> String {
+    format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}{}", addr.domain(), if addr.secure() { "; Secure" } else { "" })
 }
 
 fn client(headers: &HeaderMap, peer: Option<Extension<ConnectInfo<SocketAddr>>>) -> String {
@@ -145,8 +145,8 @@ pub async fn form(
         None => StatusCode::NOT_FOUND.into_response(),
         Some(Ok((token, left))) => {
             let next = site::safe_next(&f.next);
-            let resp = ([(header::SET_COOKIE, cookie(&token, addr.secure()))], Redirect::to(if next.is_empty() { "/" } else { &next })).into_response();
-            leaving(resp, left, addr.secure())
+            let resp = ([(header::SET_COOKIE, cookie(&token, &addr))], Redirect::to(if next.is_empty() { "/" } else { &next })).into_response();
+            leaving(resp, left, &addr)
         }
         Some(Err(e)) => {
             let a = app.clone();
@@ -184,8 +184,8 @@ async fn change_password(app: &Shared, headers: &HeaderMap, client: String, body
 }
 
 /// `resp`, also leaving the browser the token it is to be known by (`left`), when there is one to leave.
-fn leaving(mut resp: Response, left: Option<String>, secure: bool) -> Response {
-    if let Some(Ok(cookie)) = left.map(|token| device_cookie(&token, secure).parse()) {
+fn leaving(mut resp: Response, left: Option<String>, addr: &Address) -> Response {
+    if let Some(Ok(cookie)) = left.map(|token| device_cookie(&token, addr).parse()) {
         resp.headers_mut().append(header::SET_COOKIE, cookie);
     }
     resp
@@ -195,7 +195,7 @@ async fn logout_form(app: Shared, addr: Address, headers: HeaderMap) -> Response
     if let Some(t) = session::cookie_value(&headers, COOKIE) {
         let _ = tokio::task::spawn_blocking(move || members::logout(&app.conn(), &t)).await;
     }
-    ([(header::SET_COOKIE, clear_cookie(addr.secure()))], Redirect::to("/")).into_response()
+    ([(header::SET_COOKIE, clear_cookie(&addr))], Redirect::to("/")).into_response()
 }
 
 /// A member's session as a request carries it: the cookie a browser holds, or the token a client without
@@ -224,7 +224,7 @@ pub async fn api(
         "logout" if serde_json::from_slice::<Value>(&body).is_ok_and(|v| v["everywhere"] == true) => {
             let token = session_token(&headers).unwrap_or_default();
             match tokio::task::spawn_blocking(move || members::logout_everywhere(&app.conn(), &token)).await.unwrap_or_else(|e| Err(e.to_string())) {
-                Ok(Some(ended)) => ([(header::SET_COOKIE, clear_cookie(addr.secure()))], Json(json!({ "ok": true, "ended": ended }))).into_response(),
+                Ok(Some(ended)) => ([(header::SET_COOKIE, clear_cookie(&addr))], Json(json!({ "ok": true, "ended": ended }))).into_response(),
                 Ok(None) => (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": members::NOT_LOGGED_IN }))).into_response(),
                 Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
             }
@@ -233,7 +233,7 @@ pub async fn api(
             if let Some(t) = session_token(&headers) {
                 let _ = tokio::task::spawn_blocking(move || members::logout(&app.conn(), &t)).await;
             }
-            ([(header::SET_COOKIE, clear_cookie(addr.secure()))], Json(json!({ "ok": true }))).into_response()
+            ([(header::SET_COOKIE, clear_cookie(&addr))], Json(json!({ "ok": true }))).into_response()
         }
         "password" => match change_password(&app, &headers, client(&headers, peer), &body).await {
             Ok(()) => Json(json!({ "ok": true })).into_response(),
@@ -262,7 +262,7 @@ pub async fn api(
                             }
                             ([(header::CACHE_CONTROL, "no-store")], Json(answer)).into_response()
                         }
-                        Some((m, token)) => leaving(([(header::SET_COOKIE, cookie(&token, addr.secure()))], Json(json!({ "ok": true, "member": m }))).into_response(), left, addr.secure()),
+                        Some((m, token)) => leaving(([(header::SET_COOKIE, cookie(&token, &addr))], Json(json!({ "ok": true, "member": m }))).into_response(), left, &addr),
                         None => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": "登录后没找到这个会员。" }))).into_response(),
                     }
                 }

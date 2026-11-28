@@ -43,6 +43,50 @@ pub enum Door {
 /// Top-level paths the server or the site's own pages already answer on.
 const TAKEN: [&str; 6] = ["admin", "api", "uploads", "mcp", "account", "sitemap"];
 
+/// 端用子域名: every live 端 answers at its own name under the site's host (`teacher.example.com`), the site at
+/// the host itself. `HC_END_SUBDOMAINS` decides when set, else what 设置 → 网址 saved.
+pub fn on_subdomains(app: &crate::App) -> bool {
+    match app.env_end_subdomains.get() {
+        Some(on) => *on,
+        None => app.end_subdomains.get(app.cache.writes(), || saved_subdomains(&app.read())).is_some_and(|(on, _)| on),
+    }
+}
+
+/// `on_subdomains` for a caller already holding a connection: asked on that one, never on another.
+pub fn on_subdomains_in(app: &crate::App, conn: &Connection) -> bool {
+    match app.env_end_subdomains.get() {
+        Some(on) => *on,
+        None => app.end_subdomains.get(app.cache.writes(), || saved_subdomains(conn)).is_some_and(|(on, _)| on),
+    }
+}
+
+/// What 设置 → 网址 saved; `None` when it could not be read.
+pub fn saved_subdomains(conn: &Connection) -> Option<bool> {
+    use crate::db::OptionalExtension;
+    conn.query_row("SELECT value FROM site_settings WHERE key = 'end_subdomains'", [], |r| r.get::<_, String>(0)).optional().ok().map(|v| v.as_deref() == Some("1"))
+}
+
+pub fn save_subdomains(conn: &Connection, on: bool) -> Result<(), String> {
+    let done = match on {
+        true => conn.execute("INSERT INTO site_settings(key, value) VALUES('end_subdomains', '1') ON CONFLICT(key) DO UPDATE SET value = '1'", []),
+        false => conn.execute("DELETE FROM site_settings WHERE key = 'end_subdomains'", []),
+    };
+    done.map(drop).map_err(|e| format!("保存网址设置失败：{e}"))
+}
+
+/// The origin of 端 `name` on its own subdomain: `https://teacher.example.com` beside `https://example.com`.
+pub fn origin_of(app: &crate::App, name: &str) -> String {
+    match app.origin.split_once("://") {
+        Some((scheme, host)) => format!("{scheme}://{name}.{host}"),
+        None => format!("http://{name}.{}", app.origin),
+    }
+}
+
+/// Where 端 `name` opens: its own subdomain under 端用子域名, else its folder on the site.
+pub fn url(app: &crate::App, conn: &Connection, name: &str) -> String {
+    if on_subdomains_in(app, conn) { format!("{}/", origin_of(app, name)) } else { format!("/{name}/") }
+}
+
 /// The 端 of the live site, or of the drafts (`preview`).
 // ponytail: read from the database on every site request, like the languages; keep them on the App behind the
 // `ends` epoch if this ever shows up in a profile.
@@ -113,7 +157,7 @@ fn files(conn: &Connection, name: &str, others: &[End]) -> Result<(i64, bool), S
 }
 
 /// Every 端 with its address, who may enter, how far along it is and how many files it holds; the site first.
-pub fn list(conn: &Connection, site_name: &str) -> Result<Value, String> {
+pub fn list(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> Result<Value, String> {
     let (live, now) = (load(conn, false), load(conn, true));
     let mut out = vec![];
     let (n, pending) = files(conn, "", &now)?;
@@ -125,11 +169,11 @@ pub fn list(conn: &Connection, site_name: &str) -> Result<Value, String> {
             Some(_) => "published",
         };
         let (n, pending) = files(conn, &e.name, &now)?;
-        out.push(json!({ "name": e.name, "title": e.title, "path": format!("/{}/", e.name), "enter": e.enter, "status": status, "files": n, "pending": pending || status != "published" }));
+        out.push(json!({ "name": e.name, "title": e.title, "path": format!("/{}/", e.name), "url": at(&e.name), "enter": e.enter, "status": status, "files": n, "pending": pending || status != "published" }));
     }
     for e in live.iter().filter(|l| !now.iter().any(|e| e.name == l.name)) {
         let (n, _) = files(conn, &e.name, &live)?;
-        out.push(json!({ "name": e.name, "title": e.title, "path": format!("/{}/", e.name), "enter": e.enter, "status": "deleting", "files": n, "pending": true }));
+        out.push(json!({ "name": e.name, "title": e.title, "path": format!("/{}/", e.name), "url": at(&e.name), "enter": e.enter, "status": "deleting", "files": n, "pending": true }));
     }
     Ok(Value::Array(out))
 }
@@ -162,7 +206,7 @@ pub fn set(conn: &Connection, actor: &Actor, name: &str, title: Option<String>, 
         return Err("不是所有人都能进的端要先有会员账号：先用 set_member_login 打开会员注册和登录。".into());
     }
     save(conn, actor, &ends, note)?;
-    let all = list(conn, "")?;
+    let all = list(conn, "", &|n| format!("/{n}/"))?;
     Ok(all.as_array().into_iter().flatten().find(|e| e["name"] == name).cloned().unwrap_or(Value::Null))
 }
 

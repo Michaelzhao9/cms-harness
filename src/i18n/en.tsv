@@ -1275,3 +1275,19 @@ Bark、ntfy（ntfy.sh）、Server酱、PushPlus：填它们给你的推送地址
 每周日 {}（{}）	Sundays at {} ({})
 ，已经上线	, and it is live
 ，改动等你同意后上线	, and the changes go live when you say yes
+端的网址	Surface addresses
+每个端用自己的子域名	Each surface on its own subdomain
+放在网站的路径下	Under the site's address
+已切换：每个端现在在自己的子域名上，比如	Switched: each surface is now on its own subdomain, such as
+。原来的地址会自动跳过去。	. The old addresses lead there by themselves.
+已切回：端现在在网站的路径下，比如	Switched back: surfaces are under the site's address again, such as
+。子域名上的地址会自动跳回来。	. Addresses on the subdomains lead back by themselves.
+端的网址由服务器的环境变量 HC_END_SUBDOMAINS 设置，这里只能看。要换，请改环境变量后重启。	Surface addresses are set by HC_END_SUBDOMAINS on the server and are read-only here. Change the variable and restart to change them.
+放在网站的路径下：	Under the site's address:
+每个端用自己的子域名：	Each on its own subdomain:
+用子域名前先做好这一步：在域名解析里加一条	Before switching, add one DNS record,
+，指向这台服务器（和网站一样）。以后新建的端都自动有自己的子域名，不用再设。保存时会先检查这条解析，检查不过就不切换。会员登录一次，在每个端都算登录。	, pointing at this server (like the site). Every surface made later gets its own subdomain by itself. Saving checks the record first and does not switch without it. A member who logs in once is logged in on every surface.
+这个网址上没有端。	There is no surface at this address.
+端的网址由服务器的环境变量 HC_END_SUBDOMAINS 设置，这里不能改：请改环境变量后重启。	Surface addresses come from the server's HC_END_SUBDOMAINS variable and cannot be changed here: change it and restart.
+网站的网址 {} 是一个 IP 地址：端要用子域名，网站得先用一个域名（设好 HC_ORIGIN）。	The site's address {} is an IP address: for surfaces on subdomains the site needs a domain first (set HC_ORIGIN).
+还没有通配解析：先在域名解析里加一条 *.{}，指向这台服务器（和 {} 一样）。解析生效（一般几分钟）以后再点一次。	There is no wildcard record yet: add *.{} to the DNS, pointing at this server (like {}). Try again once it takes effect (usually a few minutes).

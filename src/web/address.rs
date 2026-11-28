@@ -23,8 +23,11 @@ pub const GRACE: Duration = Duration::from_secs(600);
 pub struct Address {
     /// The admin's own origin in 分开 mode.
     pub admin: Option<String>,
-    /// The origin this request reached the admin at: the admin origin on its host, else the site's.
+    /// The origin this request reached us at: the admin origin on its host, an 端's own (端用子域名), else the
+    /// site's. A browser's write must come from it.
     pub here: String,
+    /// 端用子域名 on a real domain: the site's host, so that a member's login holds on every 端's address.
+    pub shared: Option<String>,
 }
 
 impl Address {
@@ -32,6 +35,92 @@ impl Address {
     pub fn secure(&self) -> bool {
         self.here.starts_with("https://")
     }
+
+    /// `; Domain=<site host>` for a member's cookies when they are to reach every 端's address.
+    pub fn domain(&self) -> String {
+        self.shared.as_ref().map_or_else(String::new, |h| format!("; Domain={h}"))
+    }
+}
+
+/// 端用子域名: the origin a request reached an 端 at, when `plan` put it there.
+#[derive(Clone, Debug)]
+pub struct EndHost(pub String);
+
+/// A request `plan` moved into its 端's folder: the path and query it came with, for what the 端 does not have.
+#[derive(Clone, Debug)]
+pub struct Moved(pub String);
+
+/// What the front door does with a request's host.
+pub enum Plan {
+    /// Nothing: it goes on as it came.
+    Stay,
+    /// Somewhere else, the same request.
+    Redirect(String),
+    /// A subdomain of the site no 端 has.
+    Missing,
+    /// On an 端's own address (`EndHost`); with a path, moved into its folder (`Moved`).
+    End { origin: String, path: Option<String> },
+}
+
+/// Paths every address answers alike: the API, uploads, member accounts, the server's own, a form's post.
+fn shared_path(method: &Method, path: &str) -> bool {
+    let under = |p: &str| path == p || path.starts_with(&format!("{p}/"));
+    under("/api") || under("/uploads") || under("/account") || under("/_hc") || path == "/mcp" || path == "/sitemap.xml" || path == "/robots.txt"
+        || (*method == Method::POST && path.matches('/').count() == 2 && path.ends_with("/new"))
+}
+
+/// 端用子域名, decided from the request's host. On: the site's own host sends an 端's old folder address
+/// (`/teacher/…`) to the 端's own (`teacher.example.com/…`), and an 端's host serves its folder at the root:
+/// `/x` there is `/teacher/x` here, its own paths and the shared ones (`shared_path`) are as they are, the admin
+/// and record links go to the site. Off: an 端's host sends everything back to its folder on the site.
+pub fn plan(app: &App, host: &str, method: &Method, path: &str, query: Option<&str>) -> Plan {
+    let site = host_key(&app.origin);
+    let host = host_key(host);
+    let q = query.map_or(String::new(), |q| format!("?{q}"));
+    let on = crate::ends::on_subdomains(app);
+    if host == site {
+        if !on || side(path) != Side::Site || shared_path(method, path) {
+            return Plan::Stay;
+        }
+        let raw = path.trim_start_matches('/').split('/').next().unwrap_or_default();
+        let first = crate::routes::decode(raw);
+        if first.is_empty() {
+            return Plan::Stay;
+        }
+        return match crate::ends::load(&app.read(), false).iter().find(|e| e.name == first) {
+            Some(e) => {
+                let rest = &path[1 + raw.len()..];
+                Plan::Redirect(format!("{}{}{q}", crate::ends::origin_of(app, &e.name), if rest.is_empty() { "/" } else { rest }))
+            }
+            None => Plan::Stay,
+        };
+    }
+    let Some(name) = host.strip_suffix(&format!(".{site}")).filter(|n| !n.is_empty() && !n.contains('.')) else { return Plan::Stay };
+    let found = crate::ends::load(&app.read(), false).into_iter().find(|e| e.name == name);
+    let Some(end) = found else {
+        // The admin's own address, or a language's, may be a subdomain of the site too.
+        let bare = host.split(':').next().unwrap_or_default();
+        let theirs = current(app).is_some_and(|a| host_key(&a) == host)
+            || crate::langs::load(&app.read(), false).is_some_and(|l| l.list.iter().any(|l| l.domain.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(bare))));
+        return match (theirs, name) {
+            (true, _) => Plan::Stay,
+            (false, "www") => Plan::Redirect(format!("{}{path}{q}", app.origin)),
+            (false, _) => Plan::Missing,
+        };
+    };
+    let folder = format!("/{}", end.name);
+    if !on {
+        return Plan::Redirect(format!("{}{folder}{path}{q}", app.origin));
+    }
+    let under = |p: &str| path == p || path.starts_with(&format!("{p}/"));
+    if under("/admin") || under("/_r") {
+        return Plan::Redirect(format!("{}{path}{q}", app.origin));
+    }
+    let origin = crate::ends::origin_of(app, &end.name);
+    if shared_path(method, path) || under(&folder) {
+        return Plan::End { origin, path: None };
+    }
+    Plan::End { origin, path: Some(format!("{folder}{path}{q}")) }
 }
 
 /// `scheme://host[:port]`, http(s), lowercase, nothing after: the only shape stored or put into a header.
@@ -95,8 +184,17 @@ fn side(path: &str) -> Side {
 
 /// Decides where a request goes: on, or a response that sends it elsewhere (or nowhere).
 /// The caller has read the mode (`admin`) off the blocking pool.
-pub fn route(app: &App, admin: Option<String>, req: &Request) -> Result<Address, Box<Response>> {
-    let Some(admin) = admin else { return Ok(Address { admin: None, here: app.origin.clone() }) };
+/// `subdomains`: 端用子域名 is on (read off the blocking pool by the caller).
+pub fn route(app: &App, admin: Option<String>, subdomains: bool, req: &Request) -> Result<Address, Box<Response>> {
+    // An 端 on its own subdomain is reached at it, and shares its members' login with the site's host.
+    let end = req.extensions().get::<EndHost>().map(|e| e.0.clone());
+    let site = host_key(&app.origin);
+    let real = site.split(':').next().is_some_and(|h| h.contains('.') && h.parse::<std::net::IpAddr>().is_err());
+    let shared = (real && subdomains).then(|| site.split(':').next().unwrap_or_default().to_string());
+    if let Some(here) = end {
+        return Ok(Address { admin, here, shared });
+    }
+    let Some(admin) = admin else { return Ok(Address { admin: None, here: app.origin.clone(), shared }) };
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string).or_else(|| req.uri().authority().map(|a| a.to_string()));
     let on_admin = host.is_some_and(|h| host_key(&h) == host_key(&admin));
     let side = side(req.uri().path());
@@ -104,7 +202,7 @@ pub fn route(app: &App, admin: Option<String>, req: &Request) -> Result<Address,
     if on_admin {
         return match side {
             Side::Site => Err(Box::new(Redirect::to(&format!("{}{target}", app.origin)).into_response())),
-            _ => Ok(Address { here: admin.clone(), admin: Some(admin) }),
+            _ => Ok(Address { here: admin.clone(), admin: Some(admin), shared }),
         };
     }
     if side == Side::Admin {
@@ -116,7 +214,63 @@ pub fn route(app: &App, admin: Option<String>, req: &Request) -> Result<Address,
             (false, _) => Err(Box::new((StatusCode::NOT_FOUND, "找不到这个页面。").into_response())),
         };
     }
-    Ok(Address { admin: Some(admin), here: app.origin.clone() })
+    Ok(Address { admin: Some(admin), here: app.origin.clone(), shared })
+}
+
+/// `POST /admin/settings/subdomains`: `mode=on` (每个端用自己的子域名) or `mode=off`. Builders only. On is saved only
+/// once a name made up under the site's host resolves to where the site does: the wildcard record is there.
+pub async fn subdomains_switch(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+    let posted = match content::checked(&user, req).await {
+        Ok(p) => p,
+        Err(o) => return o.into_response(),
+    };
+    if user.role != "builder" {
+        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有搭建者（builder）可以改网址。", user.email)).into_response();
+    }
+    let host = host_key(&app.origin);
+    let name = host.split(':').next().unwrap_or_default().to_string();
+    let on = posted.one("mode") == "on";
+    let chosen: Result<bool, String> = if app.env_end_subdomains.get().is_some() {
+        Err(SUB_ENV_SET.into())
+    } else if !on {
+        Ok(false)
+    } else if name.parse::<std::net::IpAddr>().is_ok() {
+        Err(format!("网站的网址 {} 是一个 IP 地址：端要用子域名，网站得先用一个域名（设好 HC_ORIGIN）。", app.origin))
+    } else if name == "localhost" || name.ends_with(".localhost") {
+        // A browser sends every name under localhost here by itself.
+        Ok(true)
+    } else {
+        wildcard(&name).await.map(|()| true)
+    };
+    let mut resp = content::blocking(move || {
+        let on = match chosen {
+            Ok(on) => on,
+            Err(e) => return super::settings::address_refused(&app, &user, e, String::new()),
+        };
+        crate::ends::save_subdomains(&app.conn(), on).map_err(content::internal)?;
+        super::settings::subdomains_saved(&app, &user)
+    })
+    .await;
+    resp.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    resp
+}
+
+pub const SUB_ENV_SET: &str = "端的网址由服务器的环境变量 HC_END_SUBDOMAINS 设置，这里不能改：请改环境变量后重启。";
+
+/// Whether a made-up name under `host` resolves to an address `host` itself resolves to.
+async fn wildcard(host: &str) -> Result<(), String> {
+    let mut bytes = [0u8; 6];
+    OsRng.fill_bytes(&mut bytes);
+    let probe = format!("hc-check-{}.{host}", hex::encode(bytes));
+    let look = |name: String| async move {
+        tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host(format!("{name}:443"))).await.ok().and_then(Result::ok).map(|a| a.map(|a| a.ip()).collect::<Vec<_>>()).unwrap_or_default()
+    };
+    let (site, other) = (look(host.to_string()).await, look(probe).await);
+    if !other.is_empty() && other.iter().any(|ip| site.contains(ip)) {
+        Ok(())
+    } else {
+        Err(format!("还没有通配解析：先在域名解析里加一条 *.{host}，指向这台服务器（和 {host} 一样）。解析生效（一般几分钟）以后再点一次。"))
+    }
 }
 
 /// `GET /_hc/ping`: the nonce a switch is waiting for, once.
@@ -201,17 +355,24 @@ pub const ENV_SET: &str = "网址由服务器的环境变量 HC_ADMIN_ORIGIN 设
 /// The 网址 section of the settings page.
 pub fn section(app: &App, typed: Option<String>) -> serde_json::Value {
     let admin = current(app);
-    let example = typed.clone().filter(|t| normalize(t).is_some()).or_else(|| admin.clone()).unwrap_or_else(|| {
+    let example_admin = typed.clone().filter(|t| normalize(t).is_some()).or_else(|| admin.clone()).unwrap_or_else(|| {
         let site = host_key(&app.origin);
         let scheme = app.origin.split_once("://").map_or("https", |(s, _)| s);
         format!("{scheme}://admin.{}", site.strip_prefix("www.").unwrap_or(&site))
     });
+    let ends = crate::ends::load(&app.read(), false);
+    let example = ends.first().map_or("teacher", |e| e.name.as_str()).to_string();
     serde_json::json!({
         "site": app.origin,
         "admin": admin,
         "env": app.env_admin_origin.get().is_some(),
         "typed": typed,
-        "setup": setup_line(app, &example),
+        "setup": setup_line(app, &example_admin),
+        "subdomains": crate::ends::on_subdomains(app),
+        "sub_env": app.env_end_subdomains.get().is_some(),
+        "sub_host": host_key(&app.origin).split(':').next().unwrap_or_default(),
+        "sub_example": crate::ends::origin_of(app, &example),
+        "sub_path": format!("{}/{example}/", app.origin),
     })
 }
 

@@ -12,12 +12,16 @@ axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 hex = "0.4"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1"] }
+instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 percent-encoding = "2"
 rand = "0.8"
 postgres = "0.19"
 rquickjs = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 rusqlite = { version = "0.37", features = ["bundled", "functions", "hooks"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }

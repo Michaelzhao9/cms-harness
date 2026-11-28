@@ -244,6 +244,10 @@ pub(super) fn address_saved(app: &App, user: &AdminUser) -> Result<Out, Out> {
     settings_page(app, user, Extra { saved: "address".into(), ..Default::default() })
 }
 
+pub(super) fn subdomains_saved(app: &App, user: &AdminUser) -> Result<Out, Out> {
+    settings_page(app, user, Extra { saved: "subdomains".into(), ..Default::default() })
+}
+
 pub async fn page(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
     let saved = q.into_iter().find(|(k, _)| k == "saved").map(|(_, v)| v).unwrap_or_default();
     content::blocking(move || settings_page(&app, &user, Extra { saved, ..Default::default() })).await

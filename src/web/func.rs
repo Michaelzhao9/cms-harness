@@ -84,6 +84,8 @@ pub async fn live(app: Shared, req: Request) -> Response {
     let query = axum::extract::Query::<Vec<(String, String)>>::try_from_uri(&parts.uri).map(|q| q.0).unwrap_or_default();
     let token = super::members::session_token(&parts.headers);
     let (method, path) = (parts.method.as_str().to_string(), parts.uri.path().to_string());
+    // On an 端's own address a function the 端 does not have is the site's (`/_fn/order` called from its pages).
+    let site_path = parts.extensions.get::<super::address::Moved>().map(|m| m.0.split('?').next().unwrap_or_default().to_string());
     // What was sent, as it was sent: the headers a script may see, a header sent twice as one value.
     let mut headers = serde_json::Map::new();
     for (name, value) in parts.headers.iter().filter(|(name, _)| !func::hidden_header(name.as_str())) {
@@ -100,6 +102,10 @@ pub async fn live(app: Shared, req: Request) -> Response {
     tokio::task::spawn_blocking(move || {
         let conn = app.conn();
         let member = member(&app, &conn, token.as_deref());
+        let path = match site_path {
+            Some(site) if func::file_of(&conn, Mode::Live, &path).is_none() => site,
+            _ => path,
+        };
         respond(&app, &conn, Mode::Live, Call { method, path, query, body, member, headers, raw, ip, timer: None })
     })
     .await

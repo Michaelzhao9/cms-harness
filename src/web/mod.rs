@@ -92,6 +92,7 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/settings/skills/install", post(settings::install_skill).layer(DefaultBodyLimit::max(settings::SKILL_BODY_LIMIT)))
         .route("/admin/settings/skills/{name}/{action}", post(settings::skill_action))
         .route("/admin/settings/address", post(address::switch))
+        .route("/admin/settings/subdomains", post(address::subdomains_switch))
         .route("/admin/settings/hooks", post(settings::add_hook))
         .route("/admin/settings/hooks/{id}/test", post(settings::test_hook))
         .route("/admin/settings/hooks/{id}/delete", post(settings::remove_hook))
@@ -233,11 +234,30 @@ async fn guarded(app: Shared, mut req: Request, next: Next, browser: crate::i18n
 /// CSP on `/admin` pages, HSTS on https.
 pub async fn security_headers(State(app): State<Shared>, mut req: Request, next: Next) -> Response {
     let a = app.clone();
-    let admin = tokio::task::spawn_blocking(move || address::current(&a)).await.ok().flatten();
     let path = req.uri().path().to_string();
-    let addr = match address::route(&app, admin, &req) {
+    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string).or_else(|| req.uri().authority().map(|a| a.to_string())).unwrap_or_default();
+    let (method, query) = (req.method().clone(), req.uri().query().map(str::to_string));
+    let p = path.clone();
+    let (admin, on, plan) = tokio::task::spawn_blocking(move || (address::current(&a), crate::ends::on_subdomains(&a), address::plan(&a, &host, &method, &p, query.as_deref())))
+        .await
+        .unwrap_or((None, false, address::Plan::Stay));
+    let bare = || Address { admin: None, here: app.origin.clone(), shared: None };
+    match plan {
+        address::Plan::Stay => {}
+        address::Plan::Redirect(to) => return headers(&app, &bare(), &path, (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, to)]).into_response()),
+        address::Plan::Missing => return headers(&app, &bare(), &path, (StatusCode::NOT_FOUND, "这个网址上没有端。").into_response()),
+        address::Plan::End { origin, path: moved } => {
+            req.extensions_mut().insert(address::EndHost(origin));
+            if let Some(to) = moved.and_then(|to| to.parse::<axum::http::Uri>().ok()) {
+                let from = req.uri().path_and_query().map_or("/", |p| p.as_str()).to_string();
+                *req.uri_mut() = to;
+                req.extensions_mut().insert(address::Moved(from));
+            }
+        }
+    }
+    let addr = match address::route(&app, admin, on, &req) {
         Ok(addr) => addr,
-        Err(resp) => return headers(&app, &Address { admin: None, here: app.origin.clone() }, &path, *resp),
+        Err(resp) => return headers(&app, &bare(), &path, *resp),
     };
     req.extensions_mut().insert(addr.clone());
     let resp = next.run(req).await;

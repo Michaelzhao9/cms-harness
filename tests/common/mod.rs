@@ -29,6 +29,12 @@ fn temp_dir() -> std::path::PathBuf {
     dir
 }
 
+/// An app at its own public address (`https://example.com`).
+#[allow(dead_code)]
+pub fn app_at(origin: &str) -> Shared {
+    App::new(store::setup(db()).unwrap(), temp_dir(), origin.into(), "测试站".into())
+}
+
 pub fn app_on(conn: cms_harness::db::Connection) -> Shared {
     App::new(store::setup(conn).unwrap(), temp_dir(), "http://127.0.0.1:4200".into(), "测试站".into())
 }

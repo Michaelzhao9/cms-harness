@@ -33,8 +33,10 @@ pub mod langs;
 pub mod routes;
 pub mod schedule;
 pub mod search;
+pub mod serve;
 pub mod shield;
 pub mod timers;
+pub mod tls;
 pub mod web;
 pub mod wrap;
 
@@ -75,6 +77,10 @@ pub struct App {
     pub cache: cache::Cache,
     /// The admin origin saved in 设置 → 网址, as last read (`web::address::current`).
     pub admin_origin: cache::Recent<Option<String>>,
+    /// `HC_END_SUBDOMAINS` from the environment, set once at startup: it decides 端用子域名 when set.
+    pub env_end_subdomains: OnceLock<bool>,
+    /// 端用子域名 as saved in 设置 → 网址, as last read (`ends::on_subdomains`).
+    pub end_subdomains: cache::Recent<bool>,
     /// 防护: who is asking how often, and the settings that decide what they get.
     pub shield: shield::Shield,
 }
@@ -105,6 +111,8 @@ impl App {
             ping_nonce: Mutex::new(None),
             cache: cache::Cache::default(),
             admin_origin: Default::default(),
+            env_end_subdomains: OnceLock::new(),
+            end_subdomains: Default::default(),
         })
     }
 

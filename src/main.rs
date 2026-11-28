@@ -17,12 +17,16 @@
 //! HC_TRUST_PROXY (set to 1 behind a reverse proxy so login rate limits use X-Forwarded-For),
 //! HC_READERS (how many read-only database connections answer pages and API reads: one for each core, 8 at
 //! most; 0 for none, and everything shares the one writer),
-//! HC_ADMIN_ORIGIN (the admin's own origin, or `off`; overrides 设置 → 网址).
+//! HC_ADMIN_ORIGIN (the admin's own origin, or `off`; overrides 设置 → 网址),
+//! HC_END_SUBDOMAINS (1: every 端 at its own subdomain, 0: under the site's address; overrides 设置 → 网址),
+//! HC_TLS (`auto`: HTTPS by the program itself on HC_HTTPS_PORT 443 and HC_HTTP_PORT 80, certificates from Let's
+//! Encrypt; HC_ACME_EMAIL for its notices, HC_ACME_DIRECTORY `staging` or another ACME server, HC_ACME_ROOT a root
+//! to trust for it).
 
 use cms_harness::web::address;
 use cms_harness::db::Engine;
 use cms_harness::{api, auth, backup, changes, convert, store, App};
-use std::net::SocketAddr;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -305,6 +309,15 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
     if let Some(o) = admin_origin {
         let _ = app.env_admin_origin.set(o);
     }
+    match std::env::var("HC_END_SUBDOMAINS").ok().as_deref().map(str::trim) {
+        None | Some("") => {}
+        Some("1" | "on") => drop(app.env_end_subdomains.set(true)),
+        Some("0" | "off") => drop(app.env_end_subdomains.set(false)),
+        Some(v) => {
+            eprintln!("HC_END_SUBDOMAINS“{v}”要是 1（每个端用自己的子域名）或 0（端放在网站的路径下）。");
+            return ExitCode::FAILURE;
+        }
+    }
     if let Ok(n) = std::env::var("HC_READERS") {
         match n.trim().parse::<usize>() {
             Ok(n) if n <= 64 => app.set_readers(n),
@@ -360,16 +373,13 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
         // Timers: live ones that are due, looked for every half minute.
         tokio::spawn(cms_harness::timers::run(app.clone()));
         tokio::spawn(cms_harness::routines::run(app.clone()));
-        // Loopback by default, behind a reverse proxy; HC_HOST=0.0.0.0 in a container.
-        let addr = format!("{}:{port}", env("HC_HOST", "127.0.0.1"));
-        let listener = match tokio::net::TcpListener::bind(&addr).await {
-            Ok(l) => l,
+        let tls = match cms_harness::tls::Settings::from_env() {
+            Ok(t) => t,
             Err(e) => {
-                eprintln!("无法监听 {addr}：{e}");
+                eprintln!("{e}");
                 return ExitCode::FAILURE;
             }
         };
-        println!("cms-harness 已启动：http://{addr}");
         // Stop on Ctrl-C, or on SIGTERM from a process manager such as systemd.
         let stop = async {
             #[cfg(unix)]
@@ -383,12 +393,40 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
             #[cfg(not(unix))]
             let _ = tokio::signal::ctrl_c().await;
         };
-        match axum::serve(listener, api::router(app).into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(stop).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("服务出错：{e}");
-                ExitCode::FAILURE
+        // HTTPS by itself (HC_TLS=auto): it faces the internet on 443 and 80, and gets its certificates.
+        if let Some(settings) = tls {
+            if !app.origin.starts_with("https://") {
+                eprintln!("HC_TLS=auto 时 HC_ORIGIN 要是 https:// 开头的网址（比如 https://example.com），现在是 {}。", app.origin);
+                return ExitCode::FAILURE;
             }
+            let host = env("HC_HOST", "0.0.0.0");
+            let (https, http) = (format!("{host}:{}", env("HC_HTTPS_PORT", "443")), format!("{host}:{}", env("HC_HTTP_PORT", "80")));
+            let (a, b) = (tokio::net::TcpListener::bind(&https).await, tokio::net::TcpListener::bind(&http).await);
+            let (Ok(a), Ok(b)) = (a, b) else {
+                eprintln!("无法监听 {https} 和 {http}：要用 1024 以下的端口，程序得有这个权限（比如 Linux 上 setcap cap_net_bind_service=+ep，或者在 Docker 里运行）。");
+                return ExitCode::FAILURE;
+            };
+            let certs = std::sync::Arc::new(cms_harness::tls::Certs::new(settings, &app.data_dir));
+            println!("cms-harness 已启动：{}（HTTPS 在 {https}，HTTP 在 {http}，证书自动申请）", app.origin);
+            return match cms_harness::tls::serve(app.clone(), api::router(app), certs, a, b, stop).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("服务出错：{e}");
+                    ExitCode::FAILURE
+                }
+            };
         }
+        // Loopback by default, behind a reverse proxy; HC_HOST=0.0.0.0 in a container.
+        let addr = format!("{}:{port}", env("HC_HOST", "127.0.0.1"));
+        let listener = match tokio::net::TcpListener::bind(&addr).await {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("无法监听 {addr}：{e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        println!("cms-harness 已启动：http://{addr}");
+        cms_harness::serve::serve(listener, api::router(app), None, stop).await;
+        ExitCode::SUCCESS
     })
 }

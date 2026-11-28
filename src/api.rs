@@ -16,7 +16,7 @@ type Fail = (StatusCode, String);
 const MIB: usize = 1024 * 1024;
 
 pub fn router(app: Shared) -> Router {
-    Router::new()
+    let routes = Router::new()
         .route("/api/v1/tools", get(list_tools))
         .route("/api/v1/tools/{name}", post(call_tool).layer(DefaultBodyLimit::max(8 * MIB)))
         .route("/mcp", post(mcp).layer(DefaultBodyLimit::max(8 * MIB)))
@@ -32,7 +32,11 @@ pub fn router(app: Shared) -> Router {
         .layer(DefaultBodyLimit::max(MIB))
         .with_state(app.clone())
         .merge(crate::web::router(app.clone()))
-        .layer(axum::middleware::from_fn_with_state(app.clone(), crate::web::guard))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), crate::web::guard));
+    // The front door runs before the routes are matched (a layer on a router runs after): on an 端's own address
+    // it moves the request into the 端's folder (`address::plan`).
+    Router::new()
+        .fallback_service(routes)
         .layer(axum::middleware::from_fn_with_state(app, crate::web::security_headers))
         .layer(axum::middleware::from_fn(crate::web::gzip::compress))
 }

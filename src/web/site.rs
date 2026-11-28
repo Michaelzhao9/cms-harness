@@ -34,6 +34,20 @@ pub async fn serve(State(app): State<Shared>, req: Request) -> Response {
     if crate::func::is_fn_path(req.uri().path().trim_start_matches('/')) {
         return super::func::live(app, req).await;
     }
+    // On an 端's own address, a page the 端 does not have is the site's: links in its pages written for the site
+    // (`/about`) still lead there.
+    if let Some(super::address::Moved(from)) = req.extensions().get::<super::address::Moved>().cloned() {
+        let to = format!("{}{from}", app.origin);
+        let resp = shown(app, req).await;
+        return match resp.status() {
+            StatusCode::NOT_FOUND => (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, to)]).into_response(),
+            _ => resp,
+        };
+    }
+    shown(app, req).await
+}
+
+async fn shown(app: Shared, req: Request) -> Response {
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
         return (StatusCode::METHOD_NOT_ALLOWED, "网站页面只接受 GET 请求。").into_response();
     }

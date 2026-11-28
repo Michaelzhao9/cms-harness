@@ -215,7 +215,7 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
             let a: FunctionLog = parse(name, args)?;
             crate::func::log(conn, a.path.as_deref(), a.limit.unwrap_or(20))
         }
-        "list_ends" => parse::<NoArgs>(name, args).and_then(|_| crate::ends::list(conn, &app.name(conn, true))),
+        "list_ends" => parse::<NoArgs>(name, args).and_then(|_| crate::ends::list(conn, &app.name(conn, true), &|n| crate::ends::url(app, conn, n))),
         "set_end" => {
             let a: SetEnd = parse(name, args)?;
             crate::ends::set(conn, actor, &a.name, a.title, a.enter, check_note(&a.note)?)

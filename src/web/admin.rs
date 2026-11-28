@@ -141,7 +141,7 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
     out["entries"] = json!(entries);
     // The 端, once there is more than the site itself: with one there is nothing to choose between. A timer is
     // listed on the same page, so one of those brings the page into the nav too.
-    let ends = ends_of(conn, "");
+    let ends = ends_of(conn, "", &|n| format!("/{n}/"));
     if ends.len() > 1 || [true, false].iter().any(|draft| !crate::timers::load(conn, *draft).is_empty()) {
         out["ends"] = json!(ends);
     }
@@ -149,8 +149,8 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
 }
 
 /// Every 端 as the admin shows it: `ends::list` plus where it opens in the workbench.
-fn ends_of(conn: &Connection, site_name: &str) -> Vec<Value> {
-    let Ok(Value::Array(list)) = crate::ends::list(conn, site_name) else { return vec![] };
+fn ends_of(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> Vec<Value> {
+    let Ok(Value::Array(list)) = crate::ends::list(conn, site_name, at) else { return vec![] };
     list.into_iter()
         .map(|mut e| {
             e["href"] = json!(match e["name"].as_str().unwrap_or_default() {
@@ -194,7 +194,7 @@ pub async fn env(State(app): State<Shared>, Extension(user): Extension<AdminUser
     content::blocking(move || {
         let (ends, timers, routines, runs, collections) = {
             let conn = app.conn();
-            let ends = ends_of(&conn, &app.name(&conn, true));
+            let ends = ends_of(&conn, &app.name(&conn, true), &|n| crate::ends::url(&app, &conn, n));
             let mut timers = crate::timers::list(&conn).map_err(content::internal)?;
             for t in timers.as_array_mut().into_iter().flatten() {
                 t["often"] = json!(often(t));
@@ -271,7 +271,7 @@ pub async fn wrap(State(app): State<Shared>, Extension(user): Extension<AdminUse
 fn fit_page(app: &App, user: &AdminUser, end: &str, report: Value, check: Value) -> Out {
     let this = {
         let conn = app.conn();
-        ends_of(&conn, &app.name(&conn, true)).into_iter().find(|e| e["name"] == end).unwrap_or(Value::Null)
+        ends_of(&conn, &app.name(&conn, true), &|n| crate::ends::url(app, &conn, n)).into_iter().find(|e| e["name"] == end).unwrap_or(Value::Null)
     };
     let ctx = json!({ "end": this, "report": report, "check": check });
     Out::Page(StatusCode::OK, "fit.html", content::shell(app, user, "env", ctx))

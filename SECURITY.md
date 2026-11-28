@@ -139,6 +139,25 @@ There are two ways to override or recover from a bad setting:
 - `HC_ADMIN_ORIGIN=<origin|off>` overrides the saved choice.
 - `cms-harness admin-origin off` switches back to one address. It takes effect on a running server at once.
 
+**Surfaces on their own subdomains** (设置 → 端的网址, or `HC_END_SUBDOMAINS`): each live surface answers at
+`<name>.<site host>`, which puts every surface on an origin of its own: one surface's scripts cannot read another's
+pages, storage or form tokens. A name under the site's host that is no live surface gets a 404, not the site. The
+member cookie then carries `Domain=<site host>` so one login holds on every surface; it stays `HttpOnly` and
+`SameSite=Lax`, and admin cookies stay host-only. A browser's write must come from the address it was sent to, the
+surface's own included. Switching on first checks that a made-up name under the site's host resolves to where the
+site does (the wildcard record), so a typo cannot take the surfaces offline.
+
+## HTTPS by the program (`HC_TLS=auto`)
+
+The program listens on 443 and 80 and gets certificates from Let's Encrypt over HTTP-01, the first time a name is
+visited, and renews them once they are 60 days old. A certificate is asked for only for the environment's own names
+(the site's host and `www.` before it, the admin's own address, each live surface's subdomain when surfaces are on
+subdomains, the languages' domains): a visitor who makes up a name under a wildcard record gets no greeting and
+costs the site none of its Let's Encrypt allowance. A name that failed is not asked for again for 15 minutes. The
+account key and each certificate's key are written to `<HC_DATA>/tls/` readable by the server's user only. Port 80
+answers only the tokens of challenges in progress and sends everything else to https (301, or 308 for writes);
+HSTS goes with every https answer.
+
 ## Protection
 
 Every request passes one door before any handler sees it, so whatever is built in the environment is behind it
