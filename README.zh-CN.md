@@ -308,6 +308,8 @@ export default function (req) {
 
 小程序、手机和桌面应用没有 cookie：登录或注册时带上 `"session": "token"`，回答里就有一个令牌，之后的请求放在 `Authorization: Bearer <令牌>` 里。登录的回答里还可能有 `device`：存起来，下次登录时作为 `"device"` 一起发回来，这样即使很多人在猜同一个邮箱的密码，这次登录也不会被挡住。
 
+会员自己管自己的账号（网页里的脚本和应用都一样，带着会员的 cookie 或令牌）：`POST /api/v1/members/logout` 退出这一处；带上 `{"everywhere": true}` 就退出所有设备（手机丢了、在别人电脑上忘了退出）。`POST /api/v1/members/password` 带 `{"password": 原密码, "new_password": 新密码}` 改密码，新密码至少 10 个字符；原密码猜错和登录输错算在一起，改完以后除了这一处，其它地方都要重新登录。
+
 集合还可以放进一个 `group`（网站的栏目）并设 `position`：后台导航按这个顺序排列，每个分组可以折叠。
 </details>
 

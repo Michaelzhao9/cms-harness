@@ -55,7 +55,7 @@ fn not_found() -> Response {
 fn status_of(e: &str) -> StatusCode {
     match e {
         members::LOCKED | crate::auth::BUSY => StatusCode::TOO_MANY_REQUESTS,
-        members::BAD_LOGIN => StatusCode::UNAUTHORIZED,
+        members::BAD_LOGIN | members::NOT_LOGGED_IN | members::WRONG_PASSWORD => StatusCode::UNAUTHORIZED,
         _ if e.contains("太频繁") => StatusCode::TOO_MANY_REQUESTS,
         _ if e.contains("停用") => StatusCode::FORBIDDEN,
         _ if e.contains("已经注册") => StatusCode::CONFLICT,
@@ -154,6 +154,31 @@ pub async fn form(
     }
 }
 
+/// `POST /api/v1/members/password` with `{"password": the old one, "new_password": …}`, from a member's session.
+async fn change_password(app: &Shared, headers: &HeaderMap, client: String, body: &[u8]) -> Result<(), String> {
+    let v: Value = serde_json::from_slice(body).unwrap_or_default();
+    let (old, new) = (v["password"].as_str().unwrap_or_default().to_string(), v["new_password"].as_str().unwrap_or_default().to_string());
+    // Refused before anything is counted: a new password too short says nothing about the old one.
+    if new.chars().count() < members::MIN_PASSWORD {
+        return Err(format!("新密码至少 {} 个字符。", members::MIN_PASSWORD));
+    }
+    let token = session_token(headers).ok_or(members::NOT_LOGGED_IN)?;
+    let (a, t) = (app.clone(), token.clone());
+    let change = tokio::task::spawn_blocking(move || members::password_begin(&a.conn(), &t, &client)).await.map_err(|e| e.to_string())??;
+    tokio::time::sleep(change.wait).await;
+    // Argon2 twice, outside the database lock and among the few allowed at a time.
+    let permit = crate::auth::HASHING.clone().acquire_owned().await;
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let ok = crate::auth::verify_password(&change.hash, &old);
+        let hash = if ok { crate::auth::hash_password(&new) } else { String::new() };
+        members::password_finish(&a.conn(), &token, change, ok, &hash)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// `resp`, also leaving the browser the token it is to be known by (`left`), when there is one to leave.
 fn leaving(mut resp: Response, left: Option<String>, secure: bool) -> Response {
     if let Some(Ok(cookie)) = left.map(|token| device_cookie(&token, secure).parse()) {
@@ -191,12 +216,25 @@ pub async fn api(
         return not_found();
     }
     match which.as_str() {
+        // `{"everywhere": true}` ends every session the member has, not only this one.
+        "logout" if serde_json::from_slice::<Value>(&body).is_ok_and(|v| v["everywhere"] == true) => {
+            let token = session_token(&headers).unwrap_or_default();
+            match tokio::task::spawn_blocking(move || members::logout_everywhere(&app.conn(), &token)).await.unwrap_or_else(|e| Err(e.to_string())) {
+                Ok(Some(ended)) => ([(header::SET_COOKIE, clear_cookie(addr.secure()))], Json(json!({ "ok": true, "ended": ended }))).into_response(),
+                Ok(None) => (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": members::NOT_LOGGED_IN }))).into_response(),
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+            }
+        }
         "logout" => {
             if let Some(t) = session_token(&headers) {
                 let _ = tokio::task::spawn_blocking(move || members::logout(&app.conn(), &t)).await;
             }
             ([(header::SET_COOKIE, clear_cookie(addr.secure()))], Json(json!({ "ok": true }))).into_response()
         }
+        "password" => match change_password(&app, &headers, client(&headers, peer), &body).await {
+            Ok(()) => Json(json!({ "ok": true })).into_response(),
+            Err(e) => (status_of(&e), Json(json!({ "ok": false, "error": e }))).into_response(),
+        },
         "signup" | "login" => {
             // Signing out sends no body; one that is not JSON is an empty form, refused for what it lacks.
             let v: Value = serde_json::from_slice(&body).unwrap_or_default();
