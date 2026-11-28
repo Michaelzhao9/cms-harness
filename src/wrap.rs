@@ -40,6 +40,32 @@ fn is_script(path: &str) -> bool {
     matches!(ext(path), "js" | "mjs" | "jsx" | "ts" | "tsx")
 }
 
+/// A project's own settings: never for browsers, wherever they lie, and never what makes another file reached.
+const PROJECT_FILES: [&str; 4] = ["package.json", "package-lock.json", "tsconfig.json", "jsconfig.json"];
+
+/// The scripts, data and notes (`.js`, `.json`, `.md`, …) no page reaches: named by no page, style or picture, nor
+/// by a file one of those reaches. A project's server code beside its pages (server.js, api/contact.js) is such a
+/// file, and so is its package.json. A name counts wherever it is written in the text, so what a page names stays.
+// ponytail: a file a script names only in pieces (`./pages/${name}.js`) is left out too, and listed; read the pieces
+// if projects that load their own files that way turn up.
+fn unreached(texts: &[(String, String)]) -> HashSet<String> {
+    let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    let mut left: Vec<usize> = (0..texts.len()).filter(|&i| is_script(&texts[i].0) || matches!(ext(&texts[i].0), "json" | "md")).collect();
+    let mut reached: Vec<usize> = (0..texts.len()).filter(|&i| matches!(ext(&texts[i].0), "html" | "css" | "svg" | "xml" | "webmanifest")).collect();
+    while let Some(i) = reached.pop() {
+        let text = &texts[i].1;
+        left.retain(|&j| {
+            let path = &texts[j].0;
+            let found = !PROJECT_FILES.contains(&base(path).as_str()) && text.contains(&base(path));
+            if found {
+                reached.push(j);
+            }
+            !found
+        });
+    }
+    left.into_iter().map(|i| texts[i].0.clone()).collect()
+}
+
 /// Not worth a line in a report: dependencies, version control, dot files (which may hold secrets).
 fn junk(name: &str) -> bool {
     site::is_junk(name) || name.split('/').any(|seg| seg.starts_with('.') || seg == "node_modules")
@@ -317,6 +343,11 @@ pub fn prepare(end: &str, bytes: &[u8]) -> Result<Wrapped, String> {
         lifted.extend(files);
     }
     texts.extend(lifted);
+    let unused = unreached(&texts);
+    texts.retain(|(p, _)| !unused.contains(p));
+    for path in &unused {
+        left.insert(path.clone(), 1);
+    }
     let names: HashSet<String> = texts.iter().chain(&binaries).map(|(p, _)| p.clone()).collect();
     if !base.is_empty() {
         let count = std::cell::Cell::new(0usize);
@@ -367,6 +398,9 @@ pub fn prepare(end: &str, bytes: &[u8]) -> Result<Wrapped, String> {
     }
     if !left.is_empty() {
         notes.push("没放进来的是源码或服务器端的代码：这里运行的是浏览器里的页面和 _fn 下的函数。原来由服务器做的事，用函数和集合在这里重新搭。".into());
+    }
+    if !unused.is_empty() {
+        notes.push("没有页面用到的脚本、数据和说明文件（比如 server.js、package.json、README.md）也没有放进来。哪个其实是页面要用的（脚本里拼出来的文件名这里看不出），用 write_site_file 把它放进来。".into());
     }
     if fallback && !base.is_empty() {
         notes.push("这个项目自己管网址，所以多放了一份首页（200.html）来回答它里面所有找不到文件的地址。".into());
@@ -538,6 +572,10 @@ pub fn check(app: &App, conn: &Connection, end: &str) -> Result<Value, String> {
                 p.add("missing_file", path, f, format!("页面引用的文件不存在：{f}"), missing_fix());
             }
             page_source(&mut p, path, &html, &allowed);
+            forms(&mut p, path, &html, &fn_hint, &answers, &|at: &str| {
+                let rel = at.trim_start_matches('/');
+                ["api/v1/", "account/"].iter().any(|p| rel.starts_with(p)) || crate::func::file_of(conn, Mode::Preview, at).is_some()
+            });
         } else if path.ends_with(".css") {
             let css = site::file(conn, Mode::Preview, path)?.unwrap_or_default();
             sheet(&mut p, path, &css, &answers, &missing_fix);
@@ -626,12 +664,39 @@ fn page_source(p: &mut Problems, file: &str, html: &str, allowed: &[String]) {
     }
 }
 
+/// Forms that send where nothing takes them. A page answers only GET: a form that posts goes to a function or to
+/// the environment's own API. A form with no address is left alone: its script most often sends it.
+fn forms(p: &mut Problems, file: &str, html: &str, fn_hint: &str, answers: &dyn Fn(&str) -> bool, posts: &dyn Fn(&str) -> bool) {
+    for tag in tags(html).iter().filter(|t| t.name == "form") {
+        let a = attrs(html, tag);
+        let attr = |name: &str| a.iter().find(|x| x.name.eq_ignore_ascii_case(name)).map(|x| x.value.trim().to_string());
+        let Some(action) = attr("action").filter(|s| !s.is_empty() && !s.starts_with('#')) else {
+            continue;
+        };
+        if let Some(origin) = outside(&action) {
+            p.add("form", file, &origin, format!("表单提交到别的网站 {origin}：这里的页面只能提交到本环境。"), format!("写一个 {fn_hint} 下的函数来接这个表单（要连那个网站的话由函数去连），再用 edit_site_file 把 action 换成函数的网址。"));
+            continue;
+        }
+        let path = action.split(['?', '#']).next().unwrap_or_default();
+        let Some(abs) = (if path.starts_with('/') { Some(path.to_string()) } else { beside(file, path).map(|rel| format!("/{rel}")) }) else {
+            continue;
+        };
+        let post = attr("method").is_some_and(|m| m.eq_ignore_ascii_case("post"));
+        if (post && posts(&abs)) || (!post && answers(&abs)) {
+            continue;
+        }
+        let what = if post { format!("表单用 POST 提交到 {abs}，这里没有东西接：网站页面只接受 GET。") } else { format!("表单提交到的地址不存在：{abs}") };
+        let name = abs.trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("form");
+        p.add("form", file, &abs, what, format!("写一个函数来接它（比如 {fn_hint}{name}.js，网址是 /{fn_hint}{name}；表单的字段在 req.body 里），再用 edit_site_file 把 action 换成函数的网址；要存的数据建成集合。"));
+    }
+}
+
 fn outside_script(p: &mut Problems, file: &str, origin: &str) {
     p.add("outside_script", file, origin, format!("脚本来自别的网站 {origin}，还没有被允许。"), format!("用 set_site_settings 把 {origin} 加进 script_origins（草稿，发布后生效）；或者把脚本下载下来放进这个端。"));
 }
 
 fn outside_style(p: &mut Problems, file: &str, origin: &str) {
-    p.add("outside_style", file, origin, format!("样式或字体来自别的网站 {origin}：这里的页面只加载本环境里的样式和字体。"), "把样式文件和它用到的字体下载下来，用 write_site_file 放进这个端，再把引用改成本地路径。".into());
+    p.add("outside_style", file, origin, format!("样式或字体来自别的网站 {origin}：这里的页面只加载本环境里的样式和字体。"), "把这个样式（和它用到的字体）用 write_site_file 放进这个端，再把引用改成本地路径，内容请用户提供；只是字体的话，也可以去掉这处引用，用系统字体（font-family: system-ui, sans-serif）。".into());
 }
 
 /// The files a stylesheet points at.

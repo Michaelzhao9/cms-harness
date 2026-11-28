@@ -130,6 +130,55 @@ fn the_built_output_goes_in_and_the_rest_is_reported() {
     assert_eq!(out["left_out"].as_array().unwrap().iter().find(|l| l["path"] == "src/").unwrap()["files"], 2);
 }
 
+#[tokio::test]
+async fn server_code_beside_the_pages_stays_out_and_is_named() {
+    let app = app();
+    let out = wrap(&app, "studio", Some("工作室"), &[
+        ("studio/index.html", b"<h1>Studio</h1><script src=\"app.js\"></script>"),
+        ("studio/app.js", b"import './lib/util.js'; fetch('data/work.json')"),
+        ("studio/lib/util.js", b"export const u = 1"),
+        ("studio/data/work.json", b"[]"),
+        ("studio/server.js", b"const express = require('express'); require('./api/contact.js'); require('./routes/contact.js'); express().listen(3000)"),
+        ("studio/api/contact.js", b"module.exports = (req, res) => res.json({ ok: true })"),
+        ("studio/routes/contact.js", b"module.exports = (req, res) => res.json({ ok: true })"),
+        ("studio/config.json", b"{\"db_password\": \"x\"}"),
+        ("studio/package.json", b"{\"main\": \"server.js\", \"dependencies\": {\"express\": \"4\"}}"),
+        ("studio/README.md", b"Run it with node server.js"),
+    ]);
+    for kept in ["studio/index.html", "studio/app.js", "studio/lib/util.js", "studio/data/work.json"] {
+        assert!(has_file(&app, kept), "{kept} is what the pages use: {out}");
+    }
+    let left = format!("{}{}", out["left_out"], out["skipped"]);
+    for gone in ["server.js", "api/contact.js", "routes/contact.js", "config.json", "package.json", "README.md"] {
+        assert!(!has_file(&app, &format!("studio/{gone}")), "{gone} is not for browsers: {out}");
+        assert!(left.contains(gone), "{gone} is named: {left}");
+    }
+    publish_all(&app);
+    assert_eq!(status_and_text(&app, "/studio/server.js").await.0, StatusCode::NOT_FOUND);
+}
+
+#[test]
+fn a_form_that_sends_where_nothing_takes_it_is_a_problem() {
+    let app = app();
+    let out = wrap(&app, "studio", Some("工作室"), &[(
+        "index.html",
+        b"<form action=\"/api/contact\" method=\"post\"><input name=\"email\"></form>\
+          <form action=\"/studio/search\"><input name=\"q\"></form>\
+          <form id=\"by-script\"><input name=\"x\"></form>\
+          <form action=\"/api/v1/members/login\" method=\"post\"></form>",
+    )]);
+    let check = &out["check"];
+    assert!(has(check, "form", "/api/contact"), "{check}");
+    assert!(has(check, "form", "/studio/search"), "{check}");
+    assert_eq!(problems(check).iter().filter(|(k, _)| k == "form").count(), 2, "a form with no address is sent by its script: {check}");
+
+    ok(&app, &builder(), "write_site_file", json!({ "path": "studio/_fn/contact.js", "content": "export default (req) => ({ ok: true })", "note": "留言" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "studio/search.html", "content": "<h1>搜索</h1>", "note": "搜索" }));
+    ok(&app, &builder(), "edit_site_file", json!({ "path": "studio/index.html", "find": "/api/contact", "replace": "/studio/_fn/contact", "note": "改" }));
+    let check = ok(&app, &reader(), "check_end", json!({ "end": "studio" }));
+    assert!(!problems(&check).iter().any(|(k, _)| k == "form"), "{check}");
+}
+
 #[test]
 fn what_cannot_go_in_is_left_out_and_named_instead_of_refusing_the_project() {
     let app = app();

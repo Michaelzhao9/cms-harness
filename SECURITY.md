@@ -331,7 +331,8 @@ A project that already exists can be brought into a surface whole (`wrap_project
 Environment page; builders only). What that does and does not let in:
 
 - **Nothing of the project runs on the server.** Its files are stored as site files and served to browsers. Its
-  own server code is left out and listed; what it did is rebuilt as server functions, which a person publishes.
+  own server code is left out and listed, and so is every script, data file and note no page reaches (a
+  server.js or package.json beside the pages); what it did is rebuilt as server functions, which a person publishes.
 - **Every file passes the same checks as a single write** (path, type, size, templates parse, scripts parse). A
   text file may be up to 5 MB here instead of 1 MB, since built scripts are large. Dot files and `node_modules`
   are never read, so a `.env` in the archive is not stored. One archive unpacks to 50 MB at most.
