@@ -162,31 +162,55 @@ fn ends_of(conn: &Connection, site_name: &str) -> Vec<Value> {
         .collect()
 }
 
-/// How often a timer runs, as the 环境 page says it.
+/// How often a timer or a routine runs, as the 环境 page says it.
 fn often(timer: &Value) -> String {
     let every = timer["every_minutes"].as_i64().unwrap_or_default();
     let Some(at) = timer["at"].as_str() else { return format!("每 {every} 分钟一次") };
     let tz = timer["tz_offset_minutes"].as_i64().unwrap_or_default();
     let zone = format!("UTC{}{}{}", if tz < 0 { '-' } else { '+' }, tz.abs() / 60, if tz % 60 == 0 { String::new() } else { format!(":{:02}", tz.abs() % 60) });
+    if let Some(day) = timer["weekday"].as_u64().and_then(|w| ["一", "二", "三", "四", "五", "六", "日"].get(w as usize - 1)) {
+        return format!("每周{day} {at}（{zone}）");
+    }
     match every / 1440 {
         1 => format!("每天 {at}（{zone}）"),
         days => format!("每 {days} 天 {at}（{zone}）"),
     }
 }
 
+/// How a routine's run went, in words.
+fn run_status(status: &str) -> &'static str {
+    match status {
+        "ok" => "做完了",
+        "failed" => "出错了",
+        "unfinished" => "没做完",
+        "no_model" => "没有模型",
+        "no_admin" => "设它的管理员不在了",
+        _ => "正在跑",
+    }
+}
+
 /// `GET /admin/env`: the environment at a glance: every 端, the timers, and the data they share.
 pub async fn env(State(app): State<Shared>, Extension(user): Extension<AdminUser>) -> Response {
     content::blocking(move || {
-        let (ends, timers, collections) = {
+        let (ends, timers, routines, runs, collections) = {
             let conn = app.conn();
             let ends = ends_of(&conn, &app.name(&conn, true));
             let mut timers = crate::timers::list(&conn).map_err(content::internal)?;
             for t in timers.as_array_mut().into_iter().flatten() {
                 t["often"] = json!(often(t));
             }
-            (ends, timers, nav_collections(&conn).map_err(|e| content::internal(format!("读取集合失败：{e}")))?)
+            let mut routines = crate::routines::list(&conn).map_err(content::internal)?;
+            for r in routines.as_array_mut().into_iter().flatten() {
+                r["often"] = json!(often(r));
+            }
+            let mut runs = crate::routines::runs(&conn, None, 20).map_err(content::internal)?;
+            for r in &mut runs {
+                r["status_label"] = json!(run_status(r["status"].as_str().unwrap_or_default()));
+            }
+            (ends, timers, routines, runs, nav_collections(&conn).map_err(|e| content::internal(format!("读取集合失败：{e}")))?)
         };
-        let ctx = json!({ "ends": ends, "timers": timers, "collections": collections, "can_build": user.actor().can(crate::auth::Scope::Structure) });
+        let ctx = json!({ "ends": ends, "timers": timers, "routines": routines, "routine_runs": runs, "collections": collections,
+            "can_build": user.actor().can(crate::auth::Scope::Structure) });
         Ok(Out::Page(StatusCode::OK, "env.html", content::shell(&app, &user, "env", ctx)))
     })
     .await
@@ -199,6 +223,17 @@ pub struct FitQuery {
 }
 
 /// `GET /admin/env/fit?end=<name>`: whether an 端 works as it stands in the drafts (empty name: the site itself).
+/// `GET /admin/env/routine/<id>`: what one run of a routine did, step by step.
+pub async fn routine_run(State(app): State<Shared>, Extension(user): Extension<AdminUser>, axum::extract::Path(id): axum::extract::Path<i64>) -> Response {
+    content::blocking(move || {
+        let found = crate::routines::runs(&app.conn(), None, 200).map_err(content::internal)?.into_iter().find(|r| r["id"] == id);
+        let mut run = found.ok_or_else(|| Out::Fail(StatusCode::NOT_FOUND, format!("没有编号为 {id} 的例行任务运行记录（每个例行任务只留最近 20 次）。")))?;
+        run["status_label"] = json!(run_status(run["status"].as_str().unwrap_or_default()));
+        Ok(Out::Page(StatusCode::OK, "routine_run.html", content::shell(&app, &user, "env", json!({ "run": run }))))
+    })
+    .await
+}
+
 pub async fn fit(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<FitQuery>) -> Response {
     content::blocking(move || {
         let check = content::tool(&app, &user, "check_end", json!({ "end": q.end })).map_err(|e| Out::Fail(StatusCode::NOT_FOUND, e))?;

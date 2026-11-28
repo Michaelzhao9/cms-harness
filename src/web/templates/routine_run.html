@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}{{ "例行任务"|t }} {{ run.name }}{% endblock %}
+{% block main %}
+<div class="page">
+<section class="review" aria-labelledby="run-h">
+<h1 id="run-h">{{ run.name }}</h1>
+<p class="by"><time datetime="{{ run.started_at|replace(' ', 'T') }}Z" data-utc>{{ run.started_at }} UTC</time>{{ "，"|t }}{{ run.status_label|t }}{% if run.error %}{{ "，"|t }}{{ run.error }}{% endif %}</p>
+{% if run.transcript %}
+<p>{{ run.transcript.instruction }}</p>
+<ul class="went">
+{% for s in run.transcript.steps %}<li><span class="grow">{{ s.label|t }}</span>{% if s.error %}<span class="by bad">{{ s.error }}</span>{% endif %}</li>
+{% endfor %}</ul>
+{% for line in run.transcript.said %}<p>{{ line }}</p>
+{% endfor %}
+{% for c in run.transcript.cards %}<p class="by">{% if c.kind == "request" %}{{ "发布申请"|t }} #{{ c.id }}{{ "，等你同意。"|t }}{% else %}{{ "已直接发布"|t }}{{ "，依据："|t }}{{ c.basis }}{% endif %}</p>
+{% endfor %}
+{% endif %}
+<div class="actions"><a class="btn2" href="/admin/env">{{ "回到环境"|t }}</a>{% if run.request_id %}<a class="txt" href="/admin/publish">{{ "去处理发布申请"|t }}</a>{% endif %}</div>
+</section>
+</div>
+{% endblock %}

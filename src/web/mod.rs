@@ -36,6 +36,7 @@ pub fn router(app: Shared) -> Router {
         .route("/admin", get(chat::home))
         .route("/admin/env", get(admin::env))
         .route("/admin/env/fit", get(admin::fit))
+        .route("/admin/env/routine/{id}", get(admin::routine_run))
         .route("/admin/env/wrap", post(admin::wrap).layer(DefaultBodyLimit::max(crate::site::MAX_BUNDLE_BYTES + (1 << 20))))
         .route("/_hc/shield.js", get(shield::script))
         .route("/admin/prefs", post(admin::prefs))

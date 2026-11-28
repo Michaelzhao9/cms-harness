@@ -1242,3 +1242,24 @@ Bark、ntfy（ntfy.sh）、Server酱、PushPlus：填它们给你的推送地址
 收回	Take back
 等你同意的发布申请	Publish requests waiting for you
 例行任务没做成	A routine did not get done
+例行任务	Routines
+做完直接发布	Publishes directly when done
+做完等你同意	Waits for your yes when done
+最近的运行	Recent runs
+做完了	Done
+出错了	Failed
+没做完	Not finished
+没有模型	No model
+设它的管理员不在了	Its admin is gone
+正在跑	Running
+发布申请	Publish request
+，等你同意。	, waiting for your yes.
+回到环境	Back to the environment
+去处理发布申请	Go to the publish requests
+每周一 {}（{}）	Mondays at {} ({})
+每周二 {}（{}）	Tuesdays at {} ({})
+每周三 {}（{}）	Wednesdays at {} ({})
+每周四 {}（{}）	Thursdays at {} ({})
+每周五 {}（{}）	Fridays at {} ({})
+每周六 {}（{}）	Saturdays at {} ({})
+每周日 {}（{}）	Sundays at {} ({})

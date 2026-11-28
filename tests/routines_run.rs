@@ -161,3 +161,20 @@ async fn one_still_running_is_not_started_again() {
     assert_eq!(first.len(), 1);
     assert!(cms_harness::routines::take_due(&app.conn(), T0 + 7200).is_empty(), "the first is still marked running");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_environment_page_shows_routines_and_a_run_can_be_read() {
+    let app = app();
+    let draft = routine(&app, "ask");
+    app.set_model(Arc::new(adds_and_publishes(draft)));
+    run_at(&app, T0).await;
+    run_at(&app, T0 + 3600).await;
+    let session = admin_session(&app, "editor").await;
+    let (_, _, page) = get_with(&app, "/admin/env", Some(&session.0)).await;
+    assert!(page.contains("daily") && page.contains("加一条新闻") && page.contains("做完了"), "{page}");
+    let id = cms_harness::routines::runs(&app.conn(), Some("daily"), 1).unwrap()[0]["id"].as_i64().unwrap();
+    assert!(page.contains(&format!("/admin/env/routine/{id}")));
+    let (status, _, run) = get_with(&app, &format!("/admin/env/routine/{id}"), Some(&session.0)).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{run}");
+    assert!(run.contains("加好了") && run.contains("申请发布"), "{run}");
+}
