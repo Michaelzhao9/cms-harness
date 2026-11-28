@@ -139,6 +139,16 @@ pub fn summary(counts: &[(&str, i64)]) -> String {
 /// Opens the environment's database at `target` and sets it up. When that is a Postgres database with nothing in
 /// it and `file` is the SQLite database the environment has been in, everything moves across first (`adopt`).
 pub fn open(target: &str, file: &Path) -> Result<Connection, String> {
+    // An environment that moved to Postgres keeps its old file under another name (`adopt`). Opened on SQLite
+    // again it would start empty and look wiped: that is a missing HC_DATABASE_URL, not a new environment.
+    if !crate::db::is_postgres(target) && !file.exists() {
+        if let Some(kept) = moved_away(file) {
+            return Err(format!(
+                "这个环境已经搬到 Postgres 了：数据目录里没有现用的 SQLite 文件，只有搬走前留下的 {}。启动时要设 HC_DATABASE_URL 指向那个 Postgres。真要回到 SQLite，先在设着 HC_DATABASE_URL 时做一次备份，再去掉它，用 cms-harness convert <Postgres 地址> 把内容转回来。",
+                kept.display()
+            ));
+        }
+    }
     let conn = crate::store::connect(target).map_err(db)?;
     // Held from before the tables are made until the move is over: of two servers starting at once, the second
     // waits here and finds it all done.
@@ -147,6 +157,18 @@ pub fn open(target: &str, file: &Path) -> Result<Connection, String> {
     adopt(&conn, file)?;
     conn.unlock().map_err(db)?;
     Ok(conn)
+}
+
+/// The copy `adopt` left beside `file` when the environment moved to Postgres, if there is one.
+fn moved_away(file: &Path) -> Option<PathBuf> {
+    let stem = file.file_stem()?.to_string_lossy().into_owned();
+    let mut kept: Vec<PathBuf> = std::fs::read_dir(file.parent()?)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("{stem}.before-postgres-"))))
+        .collect();
+    kept.sort();
+    kept.pop()
 }
 
 /// The move the environment makes by itself: `to` is Postgres and holds nothing, `file` is a SQLite database that

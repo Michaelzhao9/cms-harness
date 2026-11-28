@@ -405,3 +405,19 @@ async fn settings_say_which_database_it_is() {
     let editor = admin_session(&app, "editor").await;
     assert!(!get_with(&app, "/admin/settings", Some(&editor.0)).await.2.contains("s-database"), "builders only");
 }
+
+/// After a move to Postgres the SQLite file is kept under another name. Starting without HC_DATABASE_URL would
+/// make a new, empty SQLite file and serve an environment that looks wiped: it is refused, and says why.
+#[test]
+fn an_environment_that_moved_to_postgres_does_not_start_empty_on_sqlite() {
+    let data = dir();
+    let file = data.join("harness.db");
+    drop(cms_harness::store::open(&file.to_string_lossy()).unwrap());
+    std::fs::rename(&file, data.join("harness.before-postgres-20261127-080000.db")).unwrap();
+    let e = cms_harness::convert::open(&file.to_string_lossy(), &file).err().expect("refused");
+    assert!(e.contains("HC_DATABASE_URL") && e.contains("harness.before-postgres-20261127-080000.db"), "{e}");
+    assert!(!file.exists(), "no empty file is made");
+    // Where nothing ever moved, a new environment starts as always.
+    let fresh = dir().join("harness.db");
+    cms_harness::convert::open(&fresh.to_string_lossy(), &fresh).unwrap();
+}
