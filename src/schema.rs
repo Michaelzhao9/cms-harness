@@ -212,6 +212,15 @@ pub fn valid_name(s: &str) -> bool {
 }
 
 pub fn check_def(def: &CollectionDef) -> Result<(), String> {
+    check_def_with(&|_| None, def)
+}
+
+/// `check_def`, with the other collections of `conn` there for its rules to name.
+pub fn check_def_in(conn: &crate::db::Connection, def: &CollectionDef) -> Result<(), String> {
+    check_def_with(&|name| crate::rules::other(conn, name), def)
+}
+
+fn check_def_with(lookup: &dyn Fn(&str) -> Option<CollectionDef>, def: &CollectionDef) -> Result<(), String> {
     use FieldType::*;
     if def.group.as_deref().is_some_and(|g| g.trim().is_empty() || g.chars().count() > 40) {
         return Err("集合的 group（后台导航分组）要是 1 到 40 个字的名字，或者不设。".into());
@@ -268,11 +277,11 @@ pub fn check_def(def: &CollectionDef) -> Result<(), String> {
     }
     for (name, rule) in [("read", &def.access.read_rule), ("update", &def.access.update), ("delete", &def.access.delete)] {
         if let Some(rule) = rule {
-            crate::rules::check(def, rule).map_err(|e| format!("集合的 {name} 规则“{rule}”写得不对：{e}"))?;
+            crate::rules::check_with(lookup, def, rule).map_err(|e| format!("集合的 {name} 规则“{rule}”写得不对：{e}"))?;
         }
     }
     if let Some(rule) = &def.access.create_rule {
-        crate::rules::check_create(def, rule).map_err(|e| format!("集合的 create 规则“{rule}”写得不对：{e}"))?;
+        crate::rules::check_create_with(lookup, def, rule).map_err(|e| format!("集合的 create 规则“{rule}”写得不对：{e}"))?;
     }
     Ok(())
 }

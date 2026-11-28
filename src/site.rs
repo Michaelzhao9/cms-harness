@@ -27,6 +27,8 @@ pub const MAX_BUNDLE_BYTES: usize = 50 << 20;
 /// The page of a folder that answers every address in it no file answers, with a 200: a project that routes
 /// itself in the browser (`/shop/orders/12` is drawn by `shop/index.html`'s script) keeps a copy of its home here.
 pub const FALLBACK: &str = "200.html";
+/// What a page depends on when a rule it read by asks the time: such a page is drawn every time.
+pub const CLOCK: &str = "clock";
 
 fn ext(path: &str) -> &str {
     path.rsplit_once('.').map_or("", |(_, e)| e)
@@ -524,9 +526,18 @@ impl Server<'_> {
 
     /// How many records `collection()` would list without a limit: for page numbers. Records hidden in the page's
     /// language (a collection set to hide untranslated ones) are still counted.
+    /// A read rule that asks the time makes the page one that changes with no change in the data: it is marked,
+    /// and a marked page is not kept in the page cache.
+    fn by_clock(&mut self, scope: &crate::access::Scope) {
+        if matches!(scope, crate::access::Scope::Rule(rule) if rule.by_clock) {
+            self.deps.insert(CLOCK.into());
+        }
+    }
+
     fn count(&mut self, name: &str, filter: &Value) -> Result<i64, String> {
         use crate::query::{Query, Status};
         let Some((def, scope)) = visible_scope(self.conn, self.mode, name, self.viewer, self.member.as_ref())? else { return Ok(0) };
+        self.by_clock(&scope);
         let filters = if filter.is_null() { vec![] } else { crate::query::parse_filter(&def, filter)? };
         let live = self.mode == Mode::Live;
         let status = if live { vec![] } else { vec![Status::Draft, Status::Changed, Status::Published] };
@@ -544,6 +555,7 @@ impl Server<'_> {
                 _ => Err(format!("集合“{name}”不存在、没有上线或不公开，网站读不到它。")),
             };
         };
+        self.by_clock(&scope);
         let mut filters = if filter.is_null() { vec![] } else { crate::query::parse_filter(&def, filter)? };
         if let Some(id) = id {
             filters.push(("id".into(), Op::Eq, json!(id)));

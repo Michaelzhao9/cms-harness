@@ -301,6 +301,7 @@ export default function (req) {
 每个集合可以设定：
 - 谁能看（`read`）：`public` 所有人、`members` 登录会员、`owner` 每个会员只看自己的、`private` 只有后台和接口密钥（默认），或一句条件，比如 `record.open == true or record.owner == member.id`。条件同时是列表的过滤器：每个人的列表、总数里只有自己能看的那些。搜索不按条件过滤：用条件来读的集合，访客和会员一律搜不到（只有接口密钥搜得到），它的记录也没有自己的页面。
 - 谁能从网站提交（`create`）：`none`（默认）、`members`、`public`，或一句条件，比如 `member.kind == 'student' and data.class == member.class`。提交的内容直接上线并记下提交人，后台显示“N 条新”。网站表单提交到 `POST /<集合>/new`，接口用 `POST /api/v1/content/<集合>`。
+- 规则还能往别处看（读、增、改、删的规则和端的进门条件都能用）：`exists(memberships, it.member == member.id and it.org == record.org)` 是“另一个集合里有一条线上记录满足条件”，成员关系这类事就这样写；`record.article.dept` 沿单值的关联字段取对方的字段；`now`、`today` 是现在的时间和日期（UTC），和日期字段比；`record.status in ['open', 'pending']`。一条规则最多往别处看 4 次；按时间读的页面不进缓存。
 - 谁能从网站修改（`update`）和删除（`delete`）已有的记录：`none`（默认）、`owner`（提交它的会员）、`members`，或一句条件，比如 `record.owner == member.id and data.status == record.status`。条件里能用 `record.字段`、`record.id`、`record.owner`、`member`（已登录）、`member.id`、`member.email`、`member.name`、`data.字段`（改完之后的样子），以及 `== != < <= > >=`、`and or not` 和括号。修改和删除直接生效，历史里留着原来的内容。接口用 `PATCH` 和 `DELETE /api/v1/content/<集合>/<编号>`。
 
 会员可以带属性（`kind: teacher`、`class: 3`），由搭建者在「用户管理」里或用 `set_member_data` 设置，会员自己改不了。系统不给属性任何含义：规则里写 `member.kind`，端的进入条件写 `member.kind == 'teacher'`，页面和函数里也读得到。

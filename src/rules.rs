@@ -8,19 +8,30 @@
 //! `record.<field>`, `record.id`, `record.owner`; `member` (logged in), `member.id`, `member.email`, `member.name`;
 //! `data.<field>`; numbers, 'text', true, false, null; `== != < <= > >=`; `and or not` (also `&& || !`); brackets.
 //!
+//! A rule may also look past the record in hand:
+//! - `exists(memberships, it.member == member.id and it.org == record.org)`: there is a live record of another
+//!   collection (`it`) of which the condition holds. Who belongs to what is data, so this is how a rule asks it.
+//! - `record.article.dept`: along a relation field to the live record it points at (also `data.` and `it.`).
+//! - `now`, `today`: the time and the date (UTC) as a date field holds them, to compare with one.
+//! - `record.status in ['open', 'pending']`.
+//!
 //! A rule is compiled to one SQL expression and decided by the database, so the same text can later filter a
 //! list. Everything from outside (text in the rule, the member, the data) reaches SQL as a bound value. Unknown
 //! is never allowed: a visitor has no id, so `record.owner == member.id` is not true for a record nobody owns.
 
 use crate::members::Member;
-use crate::schema::CollectionDef;
+use crate::schema::{CollectionDef, FieldDef, FieldType};
 use crate::db::{params_from_iter, Value as Sql, Connection, Engine, OptionalExtension};
 use crate::query::Kind;
 use serde_json::Value;
 
 pub const MAX_LEN: usize = 500;
 
-const PATHS: &str = "record.字段、record.id、record.owner、data.字段、member、member.id、member.email、member.name、member.属性";
+const PATHS: &str = "record.字段、record.id、record.owner、data.字段、member、member.id、member.email、member.name、member.属性、now、today、exists(集合, 条件)";
+/// How many times one rule may look elsewhere: each `exists` and each step along a relation is a query of its own.
+const MAX_REACH: usize = 4;
+/// Values an `in [...]` may list.
+const MAX_LIST: usize = 20;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
@@ -42,7 +53,7 @@ impl Tok {
     }
 }
 
-const SYMS: [&str; 13] = ["==", "!=", "<=", ">=", "&&", "||", "<", ">", "=", "!", "(", ")", "."];
+const SYMS: [&str; 16] = ["==", "!=", "<=", ">=", "&&", "||", "<", ">", "=", "!", "(", ")", ".", "[", "]", ","];
 
 fn tokens(src: &str) -> Result<Vec<Tok>, String> {
     let chars: Vec<char> = src.chars().collect();
@@ -110,7 +121,13 @@ enum Expr {
 pub struct Compiled {
     pub sql: String,
     pub params: Vec<Sql>,
+    /// The rule asks what time it is (`now`, `today`): its answer changes with no change in the data, so a page
+    /// drawn from it must not be kept.
+    pub by_clock: bool,
 }
+
+/// How a rule learns of another collection it names.
+type Lookup<'a> = &'a dyn Fn(&str) -> Option<CollectionDef>;
 
 struct Compiler<'a> {
     /// Whose SQL to write.
@@ -126,6 +143,17 @@ struct Compiler<'a> {
     row: bool,
     /// What the request would write.
     data: Option<&'a Value>,
+    /// The other collections a rule may name.
+    lookup: Lookup<'a>,
+    /// Inside `exists(collection, …)`: the collection `it` is a record of.
+    inner: Option<CollectionDef>,
+    reach: usize,
+    by_clock: bool,
+}
+
+/// The collection a single relation field points at.
+fn target_of(f: &FieldDef) -> Option<String> {
+    (f.kind == FieldType::Relation && !f.multiple).then(|| f.target.clone()).flatten()
 }
 
 /// SQL for yes and no. Postgres keeps truths and numbers apart.
@@ -229,10 +257,37 @@ impl Compiler<'_> {
 
     fn compare(&mut self) -> Result<Expr, String> {
         let left = self.operand(None)?;
+        if self.eat_word("in") {
+            if self.eat_sym(&["["]).is_none() {
+                return Err("in 后面要跟一个用 [ ] 括起来的列表，比如 record.status in ['open', 'pending']。".into());
+            }
+            let left = self.value(left);
+            let mut any: Vec<String> = vec![];
+            while self.eat_sym(&["]"]).is_none() {
+                if !any.is_empty() && self.eat_sym(&[","]).is_none() {
+                    return Err("in [ ] 里的值之间用逗号隔开，最后用 ] 结束。".into());
+                }
+                let right = self.operand(Some("in"))?;
+                let right = self.value(right);
+                any.push(self.cmp(left.clone(), right, "==")?);
+                if any.len() > MAX_LIST {
+                    return Err(format!("in [ ] 里最多写 {MAX_LIST} 个值。"));
+                }
+            }
+            if any.is_empty() {
+                return Err("in [ ] 里至少要有一个值。".into());
+            }
+            return Ok(Expr::Truth(format!("({})", any.join(" OR "))));
+        }
         let Some(op) = self.eat_sym(&["==", "!=", "<=", ">=", "<", ">", "="]) else { return Ok(left) };
         let right = self.operand(Some(op))?;
         let (left, right) = (self.value(left), self.value(right));
-        let sql = match (left, right, op) {
+        Ok(Expr::Truth(self.cmp(left, right, op)?))
+    }
+
+    /// Two values compared, as SQL that is a truth.
+    fn cmp(&self, left: (String, Option<Option<Kind>>), right: (String, Option<Option<Kind>>), op: &str) -> Result<String, String> {
+        Ok(match (left, right, op) {
             ((_, None), (_, None), "==" | "=") => truth_word(self.engine, true).to_string(),
             ((_, None), (_, None), "!=") => truth_word(self.engine, false).to_string(),
             ((_, None), (other, _), "==" | "=") | ((other, _), (_, None), "==" | "=") => format!("({other} IS NULL)"),
@@ -259,8 +314,7 @@ impl Compiler<'_> {
                     _ => format!("({l} {sql_op} {r})"),
                 }
             }
-        };
-        Ok(Expr::Truth(sql))
+        })
     }
 
     /// A piece as a value to compare: its SQL and kind, or `None` for the word `null`.
@@ -302,66 +356,165 @@ impl Compiler<'_> {
     }
 
     fn word(&mut self, w: &str) -> Result<Expr, String> {
-        let field = if self.eat_sym(&["."]).is_some() {
+        if w == "exists" && matches!(self.peek(), Some(Tok::Sym("("))) {
+            return self.exists();
+        }
+        let mut path: Vec<String> = vec![];
+        while self.eat_sym(&["."]).is_some() {
             match self.peek().cloned() {
                 Some(Tok::Word(f)) => {
                     self.at += 1;
-                    Some(f)
+                    path.push(f);
                 }
-                _ => return Err(format!("“{w}.”后面缺少名字。")),
+                _ => return Err(format!("“{}.”后面缺少名字。", std::iter::once(w).chain(path.iter().map(String::as_str)).collect::<Vec<_>>().join("."))),
             }
-        } else {
-            None
-        };
-        let who = |c: &mut Self, f: &str| c.given(c.member, f);
+        }
         let number = |sql: &str| Expr::Value(sql.into(), Some(Kind::Number));
-        let Some(def) = self.def else {
-            // The door of an 端: there is no record to look at.
-            return match (w, field.as_deref()) {
-                ("true", None) => Ok(number("1")),
-                ("false", None) => Ok(number("0")),
-                ("null", None) => Ok(Expr::Null),
-                ("member", None) => Ok(who(self, "id")),
-                ("member", Some(f)) if matches!(f, "id" | "email" | "name") || crate::members::attribute_name(f) => Ok(who(self, f)),
-                ("member", Some(f)) => Err(format!("member 没有“{f}”：能用的是 member.id、member.email、member.name 和你给会员设的属性。")),
-                _ => Err(format!("端的进门条件里不能用“{w}”：这里只看来的人是谁，能用的是 member、member.id、member.email、member.name 和 member.属性。")),
-            };
+        let door = self.def.is_none();
+        match (w, path.as_slice()) {
+            ("true", []) => return Ok(number("1")),
+            ("false", []) => return Ok(number("0")),
+            ("null", []) => return Ok(Expr::Null),
+            ("now", []) => return Ok(self.clock("%Y-%m-%dT%H:%M:%SZ")),
+            ("today", []) => return Ok(self.clock("%Y-%m-%d")),
+            ("member", []) => return Ok(self.given(self.member, "id")),
+            ("member", [f]) if matches!(f.as_str(), "id" | "email" | "name") || crate::members::attribute_name(f) => return Ok(self.given(self.member, f)),
+            ("member", [f, ..]) => return Err(format!("member 没有“{f}”：能用的是 member.id、member.email、member.name 和你给会员设的属性。")),
+            ("it", _) if self.inner.is_none() => return Err("it 只能写在 exists(集合, 条件) 的条件里：它指那个集合里的一条记录。".into()),
+            ("record" | "data", _) if door && self.inner.is_none() => {
+                return Err(format!("端的进门条件里不能用“{w}”：这里只看来的人是谁，能用的是 member、member.id、member.email、member.name、member.属性，以及 exists(集合, 条件)。"))
+            }
+            ("record" | "data", _) if door => return Err(format!("端的进门条件里没有“{w}”可看：exists 的条件里写 it.字段 和 member。")),
+            ("record", _) if !self.row => return Err("新增的规则里还没有记录可看：要看的是这次提交的内容，写 data.字段。".into()),
+            ("record" | "data" | "it", []) => return Err(format!("“{w}”后面要跟字段名，比如 {w}.{}。", self.def.and_then(|d| d.fields.first()).map_or("title", |f| f.name.as_str()))),
+            ("record" | "data" | "it", _) => {}
+            _ => return Err(format!("规则里不认识“{}”：能用的是 {PATHS}。", std::iter::once(w).chain(path.iter().map(String::as_str)).collect::<Vec<_>>().join("."))),
+        }
+        let (first, rest) = (path[0].as_str(), &path[1..]);
+        let (expr, target) = match (w, self.def, self.inner.clone()) {
+            ("it", _, Some(inner)) => self.stored(&inner, "it.", "it", first)?,
+            // Inside an `exists`, or where a step along a relation follows (a query of its own, in which a bare
+            // column would be the other record's), the record in hand is named by its table.
+            ("record", Some(def), inner) => self.stored(def, if inner.is_some() || !rest.is_empty() { "records." } else { "" }, "record", first)?,
+            ("data", Some(def), _) => match def.field(first).filter(|_| crate::schema::valid_name(first)) {
+                Some(f) => (self.given(self.data, first), target_of(f)),
+                None => return Err(format!("规则里的 data.{first}：集合“{}”没有字段“{first}”。", def.name)),
+            },
+            _ => return Err(format!("规则里不认识“{w}.{first}”：能用的是 {PATHS}。")),
         };
-        let declared = |f: &str| def.field(f).filter(|_| crate::schema::valid_name(f));
-        match (w, field.as_deref()) {
-            ("true", None) => Ok(number("1")),
-            ("false", None) => Ok(number("0")),
-            ("null", None) => Ok(Expr::Null),
-            ("member", None) => Ok(who(self, "id")),
-            ("member", Some(f)) if matches!(f, "id" | "email" | "name") || crate::members::attribute_name(f) => Ok(who(self, f)),
-            ("member", Some(f)) => Err(format!("member 没有“{f}”：能用的是 member.id、member.email、member.name 和你给会员设的属性。")),
-            ("record", _) if !self.row => Err("新增的规则里还没有记录可看：要看的是这次提交的内容，写 data.字段。".into()),
-            ("record", Some("id")) => Ok(number("id")),
-            ("record", Some("owner")) if def.field("owner").is_none() => Ok(number("owner")),
-            ("record", Some("owner")) => Err(format!(
-                "集合“{}”有一个叫 owner 的字段，而规则里的 record.owner 指的是提交这条记录的会员，两者分不清：请给字段换个名字。",
+        match rest {
+            [] => Ok(expr),
+            [sub] => self.hop(expr, target, &format!("{w}.{first}"), sub),
+            _ => Err(format!("{w}.{first}.{} 后面不能再往下走：沿关联字段只能走一步。", rest[0])),
+        }
+    }
+
+    /// Something a stored record holds, read from the table named by `prefix` (`""`, `records.`, `it.`, `t.`):
+    /// its SQL, and where it points when it is a single relation.
+    fn stored(&self, def: &CollectionDef, prefix: &str, said: &str, f: &str) -> Result<(Expr, Option<String>), String> {
+        let number = |sql: String| Expr::Value(sql, Some(Kind::Number));
+        match f {
+            "id" => Ok((number(format!("{prefix}id")), None)),
+            "owner" if def.field("owner").is_none() => Ok((number(format!("{prefix}owner")), None)),
+            "owner" => Err(format!(
+                "集合“{}”有一个叫 owner 的字段，而规则里的 {said}.owner 指的是提交这条记录的会员，两者分不清：请给字段换个名字。",
                 def.name
             )),
-            ("record", Some(f)) if declared(f).is_some() => {
-                let kind = declared(f).map_or(Kind::Text, Kind::of);
-                Ok(Expr::Value(crate::query::field(self.engine, "published", f, kind), Some(kind)))
-            }
-            ("data", Some(f)) if declared(f).is_some() => Ok(self.given(self.data, f)),
-            ("record" | "data", Some(f)) => Err(format!("规则里的 {w}.{f}：集合“{}”没有字段“{f}”。", def.name)),
-            ("record" | "data", None) => Err(format!("“{w}”后面要跟字段名，比如 {w}.{}。", def.fields.first().map_or("title", |f| f.name.as_str()))),
-            _ => Err(format!("规则里不认识“{}”：能用的是 {PATHS}。", field.map_or(w.to_string(), |f| format!("{w}.{f}")))),
+            f => match def.field(f).filter(|_| crate::schema::valid_name(f)) {
+                Some(field) => {
+                    let kind = Kind::of(field);
+                    Ok((Expr::Value(crate::query::field(self.engine, &format!("{prefix}published"), f, kind), Some(kind)), target_of(field)))
+                }
+                None => Err(format!("规则里的 {said}.{f}：集合“{}”没有字段“{f}”。", def.name)),
+            },
         }
+    }
+
+    /// The definition of a collection a rule names: its own, or another through the lookup.
+    fn find(&self, name: &str) -> Option<CollectionDef> {
+        if !crate::schema::valid_name(name) {
+            return None;
+        }
+        match self.def.filter(|d| d.name == name) {
+            Some(own) => Some(own.clone()),
+            None => (self.lookup)(name),
+        }
+    }
+
+    fn reached(&mut self) -> Result<(), String> {
+        self.reach += 1;
+        if self.reach > MAX_REACH {
+            return Err(format!("一条规则最多往别处看 {MAX_REACH} 次（每个 exists、每次沿关联字段取值都算一次）。"));
+        }
+        Ok(())
+    }
+
+    /// `base.sub`: `base` holds the number of a record of collection `target`; `sub` is read from that record
+    /// when it is live, and is nothing when it is not.
+    fn hop(&mut self, base: Expr, target: Option<String>, said: &str, sub: &str) -> Result<Expr, String> {
+        let Some(target) = target else {
+            return Err(format!("{said} 不是指向另一条记录的字段（单值的 relation），后面不能再跟“.{sub}”。"));
+        };
+        let def = self.find(&target).ok_or_else(|| format!("{said} 指向的集合“{target}”不存在。"))?;
+        self.reached()?;
+        let (id, _) = self.value(base);
+        match self.stored(&def, "t.", said, sub)? {
+            // The collection's name is written out (it is a checked name): a field's index holds only its collection.
+            (Expr::Value(sql, kind), _) => Ok(Expr::Value(format!("(SELECT {sql} FROM records AS t WHERE t.id = {id} AND t.collection = '{target}' AND t.published IS NOT NULL)"), kind)),
+            (other, _) => Ok(other),
+        }
+    }
+
+    /// `exists(collection, condition)`: a live record of `collection` (`it` in the condition) meets it.
+    fn exists(&mut self) -> Result<Expr, String> {
+        self.at += 1;
+        if self.inner.is_some() {
+            return Err("exists 里不能再套 exists：拆成两个 exists，用 and 或 or 连起来。".into());
+        }
+        let name = match self.peek().cloned() {
+            Some(Tok::Word(n)) => {
+                self.at += 1;
+                n
+            }
+            _ => return Err("exists( 后面先写集合的名字：exists(集合, 条件)。".into()),
+        };
+        let def = self.find(&name).ok_or_else(|| format!("exists({name}, …)：没有叫“{name}”的集合。"))?;
+        if self.eat_sym(&[","]).is_none() {
+            return Err(format!("exists({name}) 缺少条件：写成 exists({name}, it.字段 == …)，it 是“{name}”里的一条记录。"));
+        }
+        self.reached()?;
+        self.inner = Some(def);
+        let cond = self.or();
+        self.inner = None;
+        let cond = self.truth(cond?);
+        if self.eat_sym(&[")"]).is_none() {
+            return Err(format!("exists({name}, … 没有闭合：缺少“)”。"));
+        }
+        Ok(Expr::Truth(format!("EXISTS (SELECT 1 FROM records AS it WHERE it.collection = '{name}' AND it.published IS NOT NULL AND {cond})")))
+    }
+
+    /// The time now in UTC, written the way a date field holds one, so the two compare as text.
+    fn clock(&mut self, format: &str) -> Expr {
+        self.by_clock = true;
+        let sql = format!("strftime('{format}','now')");
+        Expr::Value(if self.engine == Engine::Postgres { format!("({sql} COLLATE \"C\")") } else { sql }, Some(Kind::Text))
     }
 }
 
-/// `rule` as SQL in `engine`'s words for `member` (as `members::member_json` gives them) and the document the
-/// request would write. `def`: the collection the rule is on, or none for a rule about the member alone.
-pub fn compile(engine: Engine, def: Option<&CollectionDef>, rule: &str, member: Option<&Value>, data: Option<&Value>) -> Result<Compiled, String> {
-    compile_for(engine, def, rule, member, data, true)
+/// The definition of another collection a rule looks into: the live one, else the draft (a rule may be written
+/// before the collection it names is published; until then nothing in it is live to find).
+pub fn other(conn: &Connection, name: &str) -> Option<CollectionDef> {
+    crate::changes::live_def(conn, name).ok().or_else(|| crate::changes::collection_view(conn, name).ok().flatten().map(|(d, _)| d))
+}
+
+/// `rule` as SQL in the words of `conn`'s engine, for `member` (as `members::member_json` gives them) and the
+/// document the request would write. `def`: the collection the rule is on, or none for a rule about the member alone.
+pub fn compile(conn: &Connection, def: Option<&CollectionDef>, rule: &str, member: Option<&Value>, data: Option<&Value>) -> Result<Compiled, String> {
+    compile_for(conn.engine(), &|name| other(conn, name), def, rule, member, data, true)
 }
 
 /// `compile`, saying whether there is a stored record (`row`): a `create` rule has none.
-fn compile_for(engine: Engine, def: Option<&CollectionDef>, rule: &str, member: Option<&Value>, data: Option<&Value>, row: bool) -> Result<Compiled, String> {
+fn compile_for(engine: Engine, lookup: Lookup, def: Option<&CollectionDef>, rule: &str, member: Option<&Value>, data: Option<&Value>, row: bool) -> Result<Compiled, String> {
     let rule = rule.trim();
     if rule.is_empty() {
         return Err("规则是空的：写 public、members、owner、none，或一个条件，比如 record.owner == member.id。".into());
@@ -370,7 +523,7 @@ fn compile_for(engine: Engine, def: Option<&CollectionDef>, rule: &str, member: 
         return Err(format!("规则太长了：最多 {MAX_LEN} 个字符。"));
     }
     let id = member.and_then(|m| m["id"].as_i64()).map_or(Sql::Null, Sql::Integer);
-    let word = |sql: &str, params: Vec<Sql>| Ok(Compiled { sql: sql.into(), params });
+    let word = |sql: &str, params: Vec<Sql>| Ok(Compiled { sql: sql.into(), params, by_clock: false });
     match rule {
         "public" => return word(truth_word(engine, true), vec![]),
         "none" => return word(truth_word(engine, false), vec![]),
@@ -381,7 +534,7 @@ fn compile_for(engine: Engine, def: Option<&CollectionDef>, rule: &str, member: 
         "owner" => return Err("这里不能用 owner：owner 说的是一条已有的记录是谁提交的，这里还没有记录。".into()),
         _ => {}
     }
-    let mut c = Compiler { engine, def, toks: tokens(rule)?, at: 0, params: vec![], member, data, row };
+    let mut c = Compiler { engine, def, toks: tokens(rule)?, at: 0, params: vec![], member, data, row, lookup, inner: None, reach: 0, by_clock: false };
     let whole = c.or()?;
     let sql = c.truth(whole);
     if let Some(extra) = c.peek() {
@@ -390,34 +543,39 @@ fn compile_for(engine: Engine, def: Option<&CollectionDef>, rule: &str, member: 
             t => format!("“{}”前面缺少 and 或 or。", t.shown()),
         });
     }
-    Ok(Compiled { sql, params: c.params })
+    Ok(Compiled { sql, params: c.params, by_clock: c.by_clock })
 }
 
 /// Whether `rule` can be kept on `def`: it parses and names only what exists. (Which engine's SQL it would be
-/// plays no part in that.)
+/// plays no part in that.) `lookup` finds the other collections it may name.
+pub fn check_with(lookup: Lookup, def: &CollectionDef, rule: &str) -> Result<(), String> {
+    compile_for(Engine::Sqlite, lookup, Some(def), rule, None, None, true).map(|_| ())
+}
+
+/// `check_with`, knowing no collection but `def`.
 pub fn check(def: &CollectionDef, rule: &str) -> Result<(), String> {
-    compile(Engine::Sqlite, Some(def), rule, None, None).map(|_| ())
+    check_with(&|_| None, def, rule)
 }
 
 /// Whether `rule` can be a collection's `create` rule: it parses and looks only at the member and what is sent.
-pub fn check_create(def: &CollectionDef, rule: &str) -> Result<(), String> {
-    compile_for(Engine::Sqlite, Some(def), rule, None, None, false).map(|_| ())
+pub fn check_create_with(lookup: Lookup, def: &CollectionDef, rule: &str) -> Result<(), String> {
+    compile_for(Engine::Sqlite, lookup, Some(def), rule, None, None, false).map(|_| ())
 }
 
 /// Whether a `create` rule lets `member` (none: a visitor) add a record holding `data`.
 pub fn create_allows(conn: &Connection, def: &CollectionDef, rule: &str, member: Option<&Value>, data: &Value) -> Result<bool, String> {
-    let Compiled { sql, params } = compile_for(conn.engine(), Some(def), rule, member, Some(data), false)?;
+    let Compiled { sql, params, .. } = compile_for(conn.engine(), &|name| other(conn, name), Some(def), rule, member, Some(data), false)?;
     conn.query_row(&format!("SELECT ({sql}) IS TRUE"), params_from_iter(params), |r| r.get(0)).map_err(|e| format!("检查规则失败：{e}"))
 }
 
-/// Whether `rule` can be the door of an 端: it parses and is about the member alone.
-pub fn check_member(rule: &str) -> Result<(), String> {
-    compile(Engine::Sqlite, None, rule, None, None).map(|_| ())
+/// Whether `rule` can be the door of an 端: it parses and is about the member alone (and what the data says of them).
+pub fn check_member(conn: &Connection, rule: &str) -> Result<(), String> {
+    compile_for(Engine::Sqlite, &|name| other(conn, name), None, rule, None, None, true).map(|_| ())
 }
 
 /// Whether a rule about the member alone lets `member` (none: a visitor) through.
 pub fn member_allows(conn: &Connection, rule: &str, member: Option<&Value>) -> Result<bool, String> {
-    let Compiled { sql, params } = compile(conn.engine(), None, rule, member, None)?;
+    let Compiled { sql, params, .. } = compile(conn, None, rule, member, None)?;
     conn.query_row(&format!("SELECT ({sql}) IS TRUE"), params_from_iter(params), |r| r.get(0)).map_err(|e| format!("检查规则失败：{e}"))
 }
 
@@ -425,7 +583,7 @@ pub fn member_allows(conn: &Connection, rule: &str, member: Option<&Value>) -> R
 /// leave the record as `data`. A record that is not there or not live allows nothing.
 pub fn allows(conn: &Connection, def: &CollectionDef, rule: &str, member: Option<&Member>, id: i64, data: Option<&Value>) -> Result<bool, String> {
     let who = member.map(crate::members::member_json);
-    let Compiled { sql, mut params } = compile(conn.engine(), Some(def), rule, who.as_ref(), data)?;
+    let Compiled { sql, mut params, .. } = compile(conn, Some(def), rule, who.as_ref(), data)?;
     params.push(Sql::Integer(id));
     let at = params.len();
     params.push(Sql::Text(def.name.clone()));

@@ -4,7 +4,7 @@
 use crate::auth::{Actor, Scope};
 use crate::changes::{self, Target};
 use crate::query::{self, Query};
-use crate::schema::{check_def, check_view, normalize, project, Action, CollectionDef, FieldDef, FieldType, ViewDef, MAX_NOTES};
+use crate::schema::{check_view, normalize, project, Action, CollectionDef, FieldDef, FieldType, ViewDef, MAX_NOTES};
 use crate::App;
 use crate::db::{Connection, OptionalExtension};
 use schemars::JsonSchema;
@@ -306,7 +306,12 @@ struct CreateCollection {
     /// owner (the member who added it), members, or a condition such as
     /// "record.owner == member.id and data.status == record.status". In a condition: record.<field>, record.id,
     /// record.owner; member (logged in), member.id, member.email, member.name; data.<field> (what the record would
-    /// become); numbers, 'text', true, false, null; == != < <= > >=; and, or, not; brackets.
+    /// become); numbers, 'text', true, false, null; == != < <= > >=; and, or, not; brackets. A condition may look
+    /// past the record: exists(memberships, it.member == member.id and it.org == record.org) is true when a live
+    /// record of another collection (it) meets the inner condition (index the fields it compares); record.article.dept
+    /// follows a single relation field to the record it points at (data. and it. too); now and today are the time
+    /// and the date in UTC, to compare with a date field; record.status in ['open', 'pending']. These work in read,
+    /// create, update, delete and in the door of a surface (set_end's enter).
     update: Option<String>,
     /// Who may remove a live record from the site (DELETE /api/v1/content/<name>/<id>): the same rules as `update`.
     delete: Option<String>,
@@ -440,7 +445,7 @@ fn check_targets(conn: &Connection, def: &CollectionDef) -> Result<(), String> {
 }
 
 fn save_collection(conn: &Connection, actor: &Actor, def: &CollectionDef, note: &str) -> Result<Value, String> {
-    check_def(def)?;
+    crate::schema::check_def_in(conn, def)?;
     check_targets(conn, def)?;
     changes::save_definition(conn, actor, def, note)?;
     Ok(json!({ "name": def.name, "status": changes::collection_status(conn, &def.name)? }))

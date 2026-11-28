@@ -1164,7 +1164,7 @@ pub fn restore(conn: &Connection, actor: &Actor, target: &Target, version_id: i6
     if let Target::Collection(name) = target {
         // An old definition is a structure change like any other: it must suit the records that exist now.
         let def = parse_def(name, &doc.to_string())?;
-        crate::schema::check_def(&def)?;
+        crate::schema::check_def_in(conn, &def)?;
         return save_definition(conn, actor, &def, note);
     }
     let doc = match target {

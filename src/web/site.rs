@@ -512,7 +512,7 @@ impl Visit<'_> {
         }
         html.insert_str(site::head_insert_at(&html), &inject);
         let hash = map.map(|m| base64::engine::general_purpose::STANDARD.encode(Sha256::digest(m.as_bytes())));
-        let cache = self.cache_key().filter(|_| status == StatusCode::OK).map(|k| (k, html.clone()));
+        let cache = self.cache_key().filter(|_| status == StatusCode::OK && !rendered.deps.contains(site::CLOCK)).map(|k| (k, html.clone()));
         let mut resp = self.finish((status, Html(html)).into_response(), hash.as_deref());
         if let Some((key, body)) = cache {
             // What decides this page: what it read, and every file that could have answered this address.
