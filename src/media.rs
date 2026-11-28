@@ -279,6 +279,18 @@ pub fn note_uses(conn: &crate::db::Connection, id: i64, doc: Option<&str>) -> Re
     Ok(())
 }
 
+/// `note_uses` for records just made (`ids`, with their live content as stored, `docs`): they held nothing before,
+/// and what they hold now is written a thousand at a statement.
+pub fn note_new_uses(conn: &crate::db::Connection, ids: &[i64], docs: &[String]) -> Result<(), String> {
+    use crate::db::Value;
+    let uses: Vec<[Value; 2]> = ids.iter().zip(docs).flat_map(|(id, doc)| member_files_in(doc).into_iter().map(|name| [Value::Text(name.into()), Value::Integer(*id)])).collect();
+    for some in uses.chunks(1000) {
+        let rows = (0..some.len()).map(|i| format!("(?{}, ?{})", 2 * i + 1, 2 * i + 2)).collect::<Vec<_>>().join(", ");
+        conn.execute(&format!("INSERT INTO file_uses(name, record) VALUES {rows} ON CONFLICT DO NOTHING"), some.concat()).map_err(|e| format!("读取数据库失败：{e}"))?;
+    }
+    Ok(())
+}
+
 /// Removes members' files that no live record has held for a day. Returns how many went.
 // ponytail: a file only a draft holds (an admin who put a member's file in a draft) counts as unused; count drafts
 // in `note_uses` too if that ever matters.

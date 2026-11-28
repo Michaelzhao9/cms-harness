@@ -10,8 +10,9 @@
 
 use crate::schema::{CollectionDef, FieldType};
 use crate::site::Mode;
-use crate::db::{params, Connection, OptionalExtension};
+use crate::db::{params, params_from_iter, Connection, OptionalExtension};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 
 /// The tables; the slug columns are added to `records` by `store::setup`.
 pub const SCHEMA: &str = "
@@ -112,12 +113,137 @@ pub fn free(base: &str, mut taken: impl FnMut(&str) -> Result<bool, String>) -> 
     Ok(name(hi))
 }
 
+/// `base` numbered `n`: the base itself for 1, else `base-<n>`.
+fn numbered(base: &str, n: u64) -> String {
+    if n == 1 { base.to_string() } else { format!("{base}-{n}") }
+}
+
+/// What `free` answers for each of `bases`, as a number (1 is the base itself), asking `held` about many names at
+/// a time: every base, then twenty doublings, then six halvings at once. A few statements however many records
+/// share a base, where `free` asks one name at a time.
+pub fn free_all(bases: &[&str], mut held: impl FnMut(&[String]) -> Result<HashSet<String>, String>) -> Result<Vec<u64>, String> {
+    // Every name the next `depth` halvings between `lo` and `hi` may ask about.
+    fn mids(lo: u64, hi: u64, depth: u32, out: &mut Vec<u64>) {
+        if depth > 0 && hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            out.push(mid);
+            mids(lo, mid, depth - 1, out);
+            mids(mid, hi, depth - 1, out);
+        }
+    }
+    // As in `free`: `lo` is taken (0 before the base itself is asked about), and `hi` is the next to ask while
+    // doubling and free once the doubling is over.
+    let mut at: Vec<(u64, u64, bool)> = vec![(0, 1, true); bases.len()];
+    loop {
+        let mut asked = vec![];
+        for (base, &(lo, hi, doubling)) in bases.iter().zip(&at) {
+            let mut n = vec![];
+            match doubling {
+                true => n.extend(std::iter::successors(Some(hi), |n| n.checked_mul(2)).take(if lo == 0 { 1 } else { 20 })),
+                false => mids(lo, hi, 6, &mut n),
+            }
+            asked.extend(n.into_iter().map(|n| numbered(base, n)));
+        }
+        if asked.is_empty() {
+            return Ok(at.into_iter().map(|(_, hi, _)| hi).collect());
+        }
+        let taken = held(&asked)?;
+        for (base, (lo, hi, doubling)) in bases.iter().zip(&mut at) {
+            let steps = if !*doubling { 6 } else if *lo == 0 { 1 } else { 20 };
+            for _ in 0..steps {
+                if *doubling && taken.contains(&numbered(base, *hi)) {
+                    *lo = *hi;
+                    *hi = hi.checked_mul(2).ok_or_else(|| format!("网址名“{base}”的编号用完了。"))?;
+                } else if *doubling {
+                    *doubling = false;
+                    break;
+                } else if *hi - *lo > 1 {
+                    let mid = *lo + (*hi - *lo) / 2;
+                    if taken.contains(&numbered(base, mid)) { *lo = mid } else { *hi = mid }
+                }
+            }
+        }
+    }
+}
+
+/// Which of `slugs` a record of the collection has, is about to have, or used to have: `TAKEN_SQL` for many slugs
+/// at once, asked for records just made, which hold none of them themselves.
+fn held(conn: &Connection, collection: &str, slugs: &[String]) -> Result<HashSet<String>, String> {
+    let mut out = HashSet::new();
+    for some in slugs.chunks(5000) {
+        let list = (0..some.len()).map(|i| format!("(?{})", i + 2)).collect::<Vec<_>>().join(", ");
+        let sql = format!(
+            "WITH c(s) AS (VALUES {list}) SELECT s FROM c WHERE EXISTS(SELECT 1 FROM records WHERE collection = ?1 AND slug = c.s)
+               OR EXISTS(SELECT 1 FROM records WHERE collection = ?1 AND draft_slug = c.s) OR EXISTS(SELECT 1 FROM url_history WHERE collection = ?1 AND slug = c.s)"
+        );
+        let values = std::iter::once(collection).chain(some.iter().map(String::as_str));
+        let found: Vec<String> = conn.prepare(&sql).and_then(|mut s| s.query_map(params_from_iter(values), |r| r.get(0))?.collect()).map_err(|e| format!("检查网址名失败：{e}"))?;
+        out.extend(found);
+    }
+    Ok(out)
+}
+
+/// What a new record's slug is made from: its title, or its number when it has none.
+fn base(def: &CollectionDef, id: i64, doc: &Value) -> String {
+    Some(slugify(&title_of(def, doc))).filter(|s| !s.is_empty()).unwrap_or_else(|| id.to_string())
+}
+
 /// Gives a new record its slug, from its title (or its number when it has none), made unique in its collection.
 pub fn assign(conn: &Connection, def: &CollectionDef, id: i64, doc: &Value) -> Result<String, String> {
-    let base = Some(slugify(&title_of(def, doc))).filter(|s| !s.is_empty()).unwrap_or_else(|| id.to_string());
-    let slug = free(&base, |s| taken(conn, &def.name, id, s))?;
-    conn.execute("UPDATE records SET slug = ?2 WHERE id = ?1", params![id, slug]).map_err(|e| format!("保存网址名失败：{e}"))?;
+    let failed = |e: crate::db::Error| format!("保存网址名失败：{e}");
+    let base = base(def, id, doc);
+    // Most often the base is free: then it is looked up and written in one statement.
+    if conn.execute(&format!("UPDATE records SET slug = ?3 WHERE id = ?2 AND NOT ({TAKEN_SQL})"), params![def.name, id, base]).map_err(failed)? == 1 {
+        return Ok(base);
+    }
+    let slug = numbered(&base, free_all(&[&base], |asked| held(conn, &def.name, asked))?[0]);
+    conn.execute("UPDATE records SET slug = ?2 WHERE id = ?1", params![id, slug]).map_err(failed)?;
     Ok(slug)
+}
+
+/// `assign` for new records written together (`ids`, with their `docs`), in a few statements however many they
+/// are. The first record of a base gets what `assign` would give it; the others of that base the free names after
+/// it, in order, which is what each would get were the ones before it written, while the names taken before are
+/// all in a row.
+pub fn assign_new(conn: &Connection, def: &CollectionDef, ids: &[i64], docs: &[Value]) -> Result<(), String> {
+    if let ([id], [doc]) = (ids, docs) {
+        return assign(conn, def, *id, doc).map(drop);
+    }
+    let bases: Vec<String> = ids.iter().zip(docs).map(|(id, doc)| base(def, *id, doc)).collect();
+    let mut distinct: Vec<&str> = bases.iter().map(String::as_str).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let first = free_all(&distinct, |asked| held(conn, &def.name, asked))?;
+    // For each base: its names in order, and the last number looked at.
+    let mut names: HashMap<&str, (Vec<String>, u64)> = distinct.iter().zip(first).map(|(b, n)| (*b, (vec![numbered(b, n)], n))).collect();
+    let mut wanted: HashMap<&str, usize> = HashMap::new();
+    for b in &bases {
+        *wanted.entry(b).or_default() += 1;
+    }
+    loop {
+        let short: Vec<(&str, u64, u64)> = names.iter().filter(|(b, (got, _))| got.len() < wanted[*b]).map(|(b, (got, last))| (*b, *last, (wanted[b] - got.len()) as u64)).collect();
+        if short.is_empty() {
+            break;
+        }
+        let asked: Vec<String> = short.iter().flat_map(|(b, last, more)| (last + 1..=last + more).map(|n| numbered(b, n))).collect();
+        let taken = held(conn, &def.name, &asked)?;
+        for (b, last, more) in short {
+            if let Some((got, at)) = names.get_mut(b) {
+                got.extend((last + 1..=last + more).map(|n| numbered(b, n)).filter(|s| !taken.contains(s)));
+                *at = last + more;
+            }
+        }
+    }
+    let (mut cases, mut values, mut used) = (String::new(), vec![], HashMap::<&str, usize>::new());
+    for (id, b) in ids.iter().zip(&bases) {
+        let i = used.entry(b).or_default();
+        cases.push_str(&format!(" WHEN ?{} THEN ?{}", values.len() + 1, values.len() + 2));
+        values.extend([crate::db::Value::Integer(*id), crate::db::Value::Text(names[b.as_str()].0[*i].clone())]);
+        *i += 1;
+    }
+    let list = (0..ids.len()).map(|i| format!("?{}", 2 * i + 1)).collect::<Vec<_>>().join(", ");
+    conn.execute(&format!("UPDATE records SET slug = CASE id{cases} END WHERE id IN ({list})"), values).map_err(|e| format!("保存网址名失败：{e}"))?;
+    Ok(())
 }
 
 /// Changes a record's slug: at once while the record has never been live, else as a draft until it is published.

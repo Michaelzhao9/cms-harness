@@ -43,9 +43,8 @@ async fn one_data_call_writes_many_records_or_none_of_them() {
     file(&app, "_fn/huge.js", "export default () => db.create('notes', Array.from({ length: 501 }, (_, i) => ({ text: 'h' + i })))");
     publish_all(&app);
 
-    // More records than the data calls a run may make, on SQLite. On Postgres each record is a few round trips
-    // (about 2 ms each in Docker on a laptop), and 300 would not fit in the run's half second.
-    let n = if app.conn().engine() == cms_harness::db::Engine::Postgres { 120 } else { 300 };
+    // More records than the data calls a run may make, on either engine.
+    let n = 300;
     let (s, b) = post_fn(&app, "/_fn/fill", json!({"n": n, "tag": "a"})).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let ids = b["ids"].as_array().unwrap();

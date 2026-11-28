@@ -132,16 +132,7 @@ pub fn submit(conn: &Connection, collection: &str, data: &Value, who: &Submitter
     check_live_relations(conn, &def, &doc)?;
     conn.execute("INSERT INTO member_attempts(key) VALUES (?1)", [&key]).map_err(db)?;
     let tx = conn.unchecked_transaction().map_err(db)?;
-    let id: i64 = tx
-        .query_row(
-            "INSERT INTO records(collection, published, owner, submitted_at) VALUES (?1, ?2, ?3, datetime('now')) RETURNING id",
-            params![collection, doc.to_string(), owner],
-            |r| r.get(0),
-        )
-        .map_err(db)?;
-    crate::routes::assign(&tx, &def, id, &doc)?;
-    crate::media::note_uses(&tx, id, Some(&doc.to_string()))?;
-    history(&tx, &def, &actor, id, Some(&doc.to_string()), None, "访客提交")?;
+    let id = insert_live(&tx, &def, std::slice::from_ref(&doc), owner, &actor, "访客提交")?[0];
     crate::hooks::fire(&tx, "submit", &crate::hooks::summary(&def, &doc), json!({ "collection": collection, "id": id, "record": doc }));
     tx.commit().map_err(db)?;
     Ok(id)
@@ -195,6 +186,84 @@ pub(crate) fn history(conn: &Connection, def: &CollectionDef, actor: &str, id: i
     )
     .map_err(db)?;
     Ok(())
+}
+
+/// `unique` and `check_live_relations` for new records about to be written together, each checked as if the ones
+/// before it were already written (its unique values differ from theirs too): one statement for each unique field
+/// and each relation field, whatever the number of records. The first record refused, by its place in `docs`, and
+/// why; the error is a failure to look.
+pub(crate) fn check_new(conn: &Connection, def: &CollectionDef, docs: &[Value]) -> Result<Option<(usize, String)>, String> {
+    let mut why: Vec<Option<String>> = vec![None; docs.len()];
+    for f in def.fields.iter().filter(|f| f.unique) {
+        let values: Vec<_> = docs.iter().map(|d| d.get(&f.name).and_then(crate::query::to_sql)).collect();
+        for (i, held) in changes::held_live(conn, def, f, &values)?.into_iter().enumerate() {
+            // A script sends one number as one kind (integer or not), so equal values are equal here as in SQL.
+            if held || (values[i].is_some() && values[..i].contains(&values[i])) {
+                why[i].get_or_insert_with(|| format!("“{}”这个值已经有人用过了。", f.title));
+            }
+        }
+    }
+    for f in def.fields.iter().filter(|f| f.kind == FieldType::Relation) {
+        let ids = |d: &Value| -> Vec<i64> {
+            match d.get(&f.name) {
+                Some(Value::Array(a)) => a.iter().filter_map(Value::as_i64).collect(),
+                v => v.and_then(Value::as_i64).into_iter().collect(),
+            }
+        };
+        let mut all: Vec<i64> = docs.iter().flat_map(ids).collect();
+        all.sort_unstable();
+        all.dedup();
+        let mut live = std::collections::HashSet::new();
+        for some in all.chunks(1000) {
+            let list = (0..some.len()).map(|i| format!("?{}", i + 2)).collect::<Vec<_>>().join(", ");
+            let sql = format!("SELECT id FROM records WHERE collection = ?1 AND published IS NOT NULL AND id IN ({list})");
+            let values = std::iter::once(crate::db::Value::Text(f.target.clone().unwrap_or_default())).chain(some.iter().map(|id| crate::db::Value::Integer(*id)));
+            let found: Vec<i64> = conn.prepare(&sql).and_then(|mut s| s.query_map(crate::db::params_from_iter(values), |r| r.get(0))?.collect()).map_err(db)?;
+            live.extend(found);
+        }
+        for (i, d) in docs.iter().enumerate() {
+            if ids(d).iter().any(|id| !live.contains(id)) {
+                why[i].get_or_insert_with(|| format!("“{}”选的内容不存在。", f.title));
+            }
+        }
+    }
+    Ok(why.iter_mut().enumerate().find_map(|(i, w)| w.take().map(|w| (i, w))))
+}
+
+/// New live records of `def`, checked (`check_new`) and as they will be stored (`docs`), owned by `owner`, written
+/// together: a statement for the records, one or two for their slugs, one for the members' files they hold and,
+/// unless the collection keeps no history, two for a line of history each under `actor`. Their ids, in the order
+/// of `docs`.
+pub(crate) fn insert_live(conn: &Connection, def: &CollectionDef, docs: &[Value], owner: Option<i64>, actor: &str, note: &str) -> Result<Vec<i64>, String> {
+    use crate::db::Value as Sql;
+    if docs.is_empty() {
+        return Ok(vec![]);
+    }
+    let texts: Vec<String> = docs.iter().map(Value::to_string).collect();
+    let rows = (0..docs.len()).map(|i| format!("(?1, ?{}, ?2, datetime('now'))", i + 3)).collect::<Vec<_>>().join(", ");
+    let mut values = params![def.name, owner];
+    values.extend(texts.iter().cloned().map(Sql::Text));
+    let ids = returned(conn, &format!("INSERT INTO records(collection, published, owner, submitted_at) VALUES {rows} RETURNING id"), values)?;
+    crate::routes::assign_new(conn, def, &ids, docs)?;
+    crate::media::note_new_uses(conn, &ids, &texts)?;
+    if def.keeps_history() {
+        let releases = returned(conn, &format!("INSERT INTO releases(actor, note) VALUES {} RETURNING id", vec!["(?1, ?2)"; docs.len()].join(", ")), params![actor, note])?;
+        let rows = (0..docs.len()).map(|i| format!("(?{}, ?{}, ?{}, NULL, ?1, ?2)", 3 * i + 3, 3 * i + 4, 3 * i + 5)).collect::<Vec<_>>().join(", ");
+        let mut values = params![actor, note];
+        for ((release, id), text) in releases.iter().zip(&ids).zip(texts) {
+            values.extend([Sql::Integer(*release), Sql::Text(format!("record:{id}")), Sql::Text(text)]);
+        }
+        conn.execute(&format!("INSERT INTO versions(release_id, target, doc, prev, actor, note) VALUES {rows}"), values).map_err(db)?;
+    }
+    Ok(ids)
+}
+
+/// The ids an `INSERT … RETURNING id` of many rows gave, in the order of its rows: both engines number the rows in
+/// that order, and hand them back in an order of their own.
+fn returned(conn: &Connection, sql: &str, values: Vec<crate::db::Value>) -> Result<Vec<i64>, String> {
+    let mut ids: Vec<i64> = conn.prepare(sql).and_then(|mut s| s.query_map(values, |r| r.get(0))?.collect()).map_err(db)?;
+    ids.sort_unstable();
+    Ok(ids)
 }
 
 /// Why a change from the site was turned away.
