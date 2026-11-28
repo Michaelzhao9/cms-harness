@@ -177,8 +177,8 @@ pub fn safety_copy(conn: &Connection, data_dir: &Path) -> Result<PathBuf, String
 }
 
 /// Restores a running server: unpacks and checks the archive, saves a backup of the current site, then puts the
-/// backup's database in under the connection lock (SQLite: swaps the file and reopens it). Returns where the
-/// backup of the old site went.
+/// backup's database in while holding the writer (SQLite: closes the readers, swaps the file and reopens it;
+/// Postgres: one transaction, which readers see all of or none of). Returns where the backup of the old site went.
 pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
     // The unpacked database waits beside the SQLite file; on Postgres, where that file would be.
     let db_path = match app.conn().path() {
@@ -198,6 +198,8 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
     if conn.engine() == Engine::Postgres {
         copy_in(unpacked, &conn)?;
     } else {
+        // No reader stays on the file that is about to go: they are closed, and open again on the one put in.
+        let _closed = app.pause_readers();
         // Close the old connection before its files are replaced.
         *conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
         // Whatever happened, a database is open again: the backup's, or the old one if the swap failed.

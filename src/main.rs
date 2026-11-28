@@ -15,6 +15,8 @@
 //! HC_HOST (127.0.0.1; 0.0.0.0 in a container), HC_ORIGIN (http://127.0.0.1:<port>), HC_SITE_NAME (CMS Harness),
 //! HC_ADMIN_PASSWORD (for `admin`),
 //! HC_TRUST_PROXY (set to 1 behind a reverse proxy so login rate limits use X-Forwarded-For),
+//! HC_READERS (how many read-only database connections answer pages and API reads: one for each core, 8 at
+//! most; 0 for none, and everything shares the one writer),
 //! HC_ADMIN_ORIGIN (the admin's own origin, or `off`; overrides 设置 → 网址).
 
 use cms_harness::web::address;
@@ -284,6 +286,15 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
     let app = App::new(conn, data, origin.trim_end_matches('/').to_string(), env("HC_SITE_NAME", "CMS Harness"));
     if let Some(o) = admin_origin {
         let _ = app.env_admin_origin.set(o);
+    }
+    if let Ok(n) = std::env::var("HC_READERS") {
+        match n.trim().parse::<usize>() {
+            Ok(n) if n <= 64 => app.set_readers(n),
+            _ => {
+                eprintln!("HC_READERS“{n}”要是 0 到 64 的整数：读连接的个数，0 是不用读连接。");
+                return ExitCode::FAILURE;
+            }
+        }
     }
     if let Some(env) = cms_harness::llm::Settings::from_env() {
         let _ = app.env_model.set(env);

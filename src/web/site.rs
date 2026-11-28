@@ -51,7 +51,9 @@ pub async fn serve(State(app): State<Shared>, req: Request) -> Response {
     let member_token = session::cookie_value(req.headers(), crate::members::COOKIE);
     let a = app.clone();
     let resp = tokio::task::spawn_blocking(move || {
-        let conn = a.conn();
+        // A live page only reads: what it renders is kept in memory (`cache`), and nothing is written down about
+        // the visit. So it is answered on a reader, whatever the writer is busy with.
+        let conn = a.read();
         // The member cookie only personalises the live site when member login is live.
         let member = member_token
             .filter(|_| crate::members::login_enabled(&conn, false))
@@ -85,6 +87,7 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
     let picked = crate::i18n::from_query(req.uri().query());
     let a = app.clone();
     tokio::task::spawn_blocking(move || {
+        // On the writer: each use keeps the token alive (a write), and a function called from the frame runs here.
         let conn = a.conn();
         if !session::use_preview(&conn, &token) {
             return gone();

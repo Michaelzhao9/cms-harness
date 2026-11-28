@@ -223,7 +223,7 @@ cms-harness convert /path/to/harness.db
 
 **Backups are the same on both.** A backup is always a zip holding a SQLite file and the uploads, so one made on SQLite restores into Postgres and the other way round.
 
-**What still differs.** Search finds the same records on both, but ranks them differently (BM25 on SQLite, how often the words appear on Postgres). Postgres cannot store text with a NUL character in it. On Postgres a backup and a restore copy every row instead of copying one file, so they take longer and hold the largest table in memory. A SQLite file has one writer at a time, and a write waits up to 5 seconds for another process that is writing to it; on Postgres a write waits for the rows another transaction holds, and two servers on one database are not kept from reading a record before each changes it. **Settings → Database** shows which one the environment is on.
+**What still differs.** Search finds the same records on both, but ranks them differently (BM25 on SQLite, how often the words appear on Postgres). Postgres cannot store text with a NUL character in it. On Postgres a backup and a restore copy every row instead of copying one file, so they take longer and hold the largest table in memory. Pages and API reads have database connections of their own on both (`HC_READERS`) and do not wait for a write; writes, function runs among them, take turns on one connection. A SQLite file has one writer at a time, and a write waits up to 5 seconds for another process that is writing to it; on Postgres a write waits for the rows another transaction holds, and two servers on one database are not kept from reading a record before each changes it. **Settings → Database** shows which one the environment is on.
 </details>
 
 <details>
@@ -391,6 +391,7 @@ Every key can read. Changing structure, screens, site files and notes needs `str
 | `HC_DATA` | `data` | data folder, uploads included (`/data` in the Docker image) |
 | `HC_DB` | `<HC_DATA>/harness.db` | database file (SQLite) |
 | `HC_DATABASE_URL` | unset | `postgres://user:password@host:port/database` puts the whole environment on Postgres instead of the SQLite file |
+| `HC_READERS` | one for each core, 8 at most | how many read-only database connections answer pages and API reads, beside the one that writes; `0` for none (everything then shares the one connection) |
 | `HC_ORIGIN` | `http://127.0.0.1:<port>` | the public address, exactly as the browser shows it |
 | `HC_SITE_NAME` | `CMS Harness` | the name until one is set in Settings |
 | `HC_ADMIN_PASSWORD` | random | password for `cms-harness admin` |

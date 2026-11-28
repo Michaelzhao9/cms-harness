@@ -67,7 +67,8 @@ pub fn save(conn: &Connection, origin: Option<&str>) -> Result<(), String> {
 pub fn current(app: &App) -> Option<String> {
     match app.env_admin_origin.get() {
         Some(env) => env.clone(),
-        None => saved(&app.conn()),
+        // Asked on every request, and one read: a reader's.
+        None => saved(&app.read()),
     }
 }
 

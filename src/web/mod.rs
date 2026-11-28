@@ -303,7 +303,7 @@ async fn logo() -> Response {
 async fn login_page(State(app): State<Shared>, uri: axum::http::Uri, headers: HeaderMap) -> Response {
     let picked = crate::i18n::from_query(uri.query());
     let lang = crate::i18n::for_visitor(&headers, uri.query());
-    let name = app.name(&app.conn(), false);
+    let name = app.name(&app.read(), false);
     let resp = page(StatusCode::OK, "login.html", json!({ "site_name": name, "lang": lang.code(), "html_lang": lang.html() }));
     match picked {
         Some(l) => ([(header::SET_COOKIE, crate::i18n::remember(l))], resp).into_response(),

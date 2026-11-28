@@ -20,7 +20,7 @@
 //! Where the engines differ:
 //! - `open_in_memory`, `path`: SQLite's database is one file (or memory) named by a path; Postgres has no path.
 //!   `open_scratch` is Postgres's throwaway database.
-//! - `enforce_foreign_keys`, `use_wal`, `checkpoint`: SQLite pragmas; Postgres needs none of them.
+//! - `enforce_foreign_keys`, `use_wal`, `checkpoint`, `trim_log`: SQLite pragmas; Postgres needs none of them.
 //! - `columns`, `tables`, `indexes`: SQLite's `pragma_table_info` and `sqlite_master`, or Postgres's catalogs.
 //! - `number_rows`: SQLite numbers the rows of every table (`rowid`); a Postgres table gets a column of that name.
 //! - `last_id`, `set_last_id`: where each keeps the number it last gave a row (`sqlite_sequence`, a sequence).
@@ -42,6 +42,13 @@
 //!   undoes that statement alone and carries on. Code that means to carry on puts a `savepoint` around what may
 //!   fail (`hooks::fire`, each data call of a function, each page a publish checks).
 //! - Values read back: SQLite's are typed and read strictly; Postgres's are text, so `get_ref` gives `Text` there.
+//!
+//! # Readers
+//! `readers` opens more connections to the same database that only read: a SQLite file opened read-only (in WAL
+//! mode they read while the writer writes), or a Postgres session whose transactions are read-only. One that is
+//! asked to write fails, and says so loudly (`refused`). `snapshot` gives a reader one view of the database until
+//! `end_snapshot`: a read transaction on SQLite, a REPEATABLE READ one on Postgres, where a statement that fails is
+//! undone alone so the view goes on as it does on SQLite.
 
 mod pg;
 
@@ -101,6 +108,17 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// A reader was asked to write. Said loudly, so that no write is quietly lost on one: a test build stops right
+/// there; a release build says it on stderr and hands on the engine's refusal.
+fn refused(sql: &str, e: Error) -> Error {
+    let sql: String = sql.chars().take(200).collect();
+    if cfg!(debug_assertions) {
+        panic!("a read connection was asked to write: {sql}");
+    }
+    eprintln!("读连接被要求写入，已拒绝（{e}）：{sql}");
+    e
+}
 
 // Not a `From` impl: that would put a rusqlite type in the public surface.
 fn wrap(e: rusqlite::Error) -> Error {
@@ -498,7 +516,15 @@ pub struct Connection {
     in_tx: Cell<bool>,
     /// SQLite: a transaction takes the write lock as it begins (`wait_for_writers`).
     write_first: Cell<bool>,
+    /// SQLite: how long it waits for a lock another connection holds: rusqlite's five seconds until
+    /// `wait_for_writers` says.
+    patience: Cell<std::time::Duration>,
+    /// One of `readers`: it only reads.
+    reader: bool,
 }
+
+/// Opens one more connection to a database, for reading only (`Connection::readers`).
+pub type Opener = Box<dyn Fn() -> Result<Connection> + Send + Sync>;
 
 enum Inner {
     Sqlite(rusqlite::Connection),
@@ -520,7 +546,72 @@ impl Connection {
     }
 
     fn new(inner: Inner) -> Connection {
-        Connection { inner, in_tx: Cell::new(false), write_first: Cell::new(false) }
+        Connection { inner, in_tx: Cell::new(false), write_first: Cell::new(false), patience: Cell::new(std::time::Duration::from_secs(5)), reader: false }
+    }
+
+    /// How more connections to this database are opened, each for reading only: asked to write, one fails
+    /// (`refused`). `None` for a SQLite database in memory, which no second connection can see.
+    pub fn readers(&self) -> Option<Opener> {
+        let reader = |inner| Connection { reader: true, ..Connection::new(inner) };
+        match &self.inner {
+            Inner::Sqlite(c) => {
+                let path = c.path().filter(|p| !p.is_empty())?.to_string();
+                Some(Box::new(move || {
+                    use rusqlite::OpenFlags;
+                    let c = rusqlite::Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(wrap)?;
+                    // Refused before it runs, whatever the file allows. And a reader waits out the moments the
+                    // writer has the log to itself (a checkpoint) instead of failing.
+                    c.pragma_update(None, "query_only", true).map_err(wrap)?;
+                    c.busy_timeout(std::time::Duration::from_secs(5)).map_err(wrap)?;
+                    Ok(reader(Inner::Sqlite(c)))
+                }))
+            }
+            Inner::Postgres(pg) => {
+                let again = pg.again();
+                Some(Box::new(move || Ok(reader(Inner::Postgres(again()?)))))
+            }
+        }
+    }
+
+    /// Whether this is one of `readers`.
+    pub fn read_only(&self) -> bool {
+        self.reader
+    }
+
+    /// Begins a reader's view: from its first read until `end_snapshot`, everything it reads is the database as
+    /// that read found it, whatever is committed meanwhile. A statement that fails leaves the view open.
+    pub fn snapshot(&self) -> Result<()> {
+        match &self.inner {
+            Inner::Sqlite(c) => c.execute_batch("BEGIN DEFERRED").map_err(wrap),
+            Inner::Postgres(pg) => {
+                pg.view();
+                self.in_tx.set(true);
+                Ok(())
+            }
+        }
+    }
+
+    /// Ends the view, so nothing old is seen by whoever uses the connection next. A failure means the connection
+    /// is of no more use.
+    pub fn end_snapshot(&self) -> Result<()> {
+        match &self.inner {
+            // Already over when SQLite itself gave it up (it does after a few kinds of failure).
+            Inner::Sqlite(c) if c.is_autocommit() => Ok(()),
+            Inner::Sqlite(c) => c.execute_batch("ROLLBACK").map_err(wrap),
+            Inner::Postgres(pg) => {
+                self.in_tx.set(false);
+                pg.end_view()
+            }
+        }
+    }
+
+    /// SQLite's failure in our words; a reader refused a write says so (`refused`).
+    fn failed(&self, sql: &str, e: rusqlite::Error) -> Error {
+        let read_only = matches!(&e, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ReadOnly);
+        match self.reader && read_only {
+            true => refused(sql, wrap(e)),
+            false => wrap(e),
+        }
     }
 
     pub fn open_in_memory() -> Result<Connection> {
@@ -543,7 +634,7 @@ impl Connection {
     /// Runs one statement; the number of rows it changed.
     pub fn execute<P: Params>(&self, sql: &str, params: P) -> Result<usize> {
         match &self.inner {
-            Inner::Sqlite(c) => c.execute(sql, bind(params)).map_err(wrap),
+            Inner::Sqlite(c) => c.execute(sql, bind(params)).map_err(|e| self.failed(sql, e)),
             Inner::Postgres(pg) => Ok(pg_rows(pg, sql, params)?.1),
         }
     }
@@ -551,14 +642,21 @@ impl Connection {
     /// Runs several statements separated by `;`, without parameters. (On Postgres, all of them or none.)
     pub fn execute_batch(&self, sql: &str) -> Result<()> {
         match &self.inner {
-            Inner::Sqlite(c) => c.execute_batch(sql).map_err(wrap),
+            Inner::Sqlite(c) => c.execute_batch(sql).map_err(|e| self.failed(sql, e)),
             Inner::Postgres(pg) => pg.query(sql, &[]).map(drop),
         }
     }
 
     pub fn prepare(&self, sql: &str) -> Result<Statement<'_>> {
         let inner = match &self.inner {
-            Inner::Sqlite(c) => Prepared::Sqlite(c.prepare(sql).map_err(wrap)?),
+            Inner::Sqlite(c) => {
+                let statement = c.prepare(sql).map_err(wrap)?;
+                // A reader does not run what would write, even to see it refused.
+                if self.reader && !statement.readonly() {
+                    return Err(refused(sql, Error::Other("attempt to write a readonly database".into())));
+                }
+                Prepared::Sqlite(statement)
+            }
             Inner::Postgres(pg) => Prepared::Postgres(pg, sql.to_string()),
         };
         Ok(Statement { inner })
@@ -655,6 +753,7 @@ impl Connection {
     pub fn wait_for_writers(&self, wait: std::time::Duration) -> Result<()> {
         if let Inner::Sqlite(c) = &self.inner {
             c.busy_timeout(wait).map_err(wrap)?;
+            self.patience.set(wait);
             self.write_first.set(true);
         }
         Ok(())
@@ -681,6 +780,23 @@ impl Connection {
         match self.inner {
             Inner::Sqlite(_) => self.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);"),
             Inner::Postgres(_) => Ok(()),
+        }
+    }
+
+    /// SQLite: once the log is longer than `limit` bytes, folds it into the database file and empties it,
+    /// waiting a moment for the readers in its way. For the writer, between transactions. The checkpoint SQLite
+    /// makes by itself after a commit never waits: it stops at the oldest state a reader is still on, and the
+    /// log cannot start over while a reader is in it. So with readers that are never all idle at once the log
+    /// only grows: 900 MB in 40 seconds of reading and writing flat out, when this was measured.
+    pub fn trim_log(&self, limit: u64) {
+        let Inner::Sqlite(c) = &self.inner else { return };
+        let long = c.path().is_some_and(|path| std::fs::metadata(format!("{path}-wal")).is_ok_and(|log| log.len() > limit));
+        if long && c.is_autocommit() {
+            // Readers are in the way for as long as a request takes. One that takes longer is not waited for:
+            // what can be folded in is, and the writer that lets go next tries again.
+            let _ = c.busy_timeout(std::time::Duration::from_millis(100));
+            let _ = self.checkpoint();
+            let _ = c.busy_timeout(self.patience.get());
         }
     }
 

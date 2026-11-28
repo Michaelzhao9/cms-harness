@@ -6,11 +6,14 @@
 //! - Parameters are written into the SQL as literals (`inline`): Postgres types a parameter from its context and
 //!   refuses a value of another type, where SQLite takes anything. `inline` is the SQL-injection boundary.
 //! - Statements go by the simple query protocol, so every result value comes back as text; `db::Row` converts.
+//! - A reader (`again`) is one more connection to the same database on which a transaction is read-only, and its
+//!   view (`view`) is one such transaction held open: REPEATABLE READ, so all of it sees one state of the database.
 //! - No TLS yet.
 
 use super::{Error, Result, Value};
 use postgres::SimpleQueryMessage;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::fmt::Write;
 use std::sync::mpsc;
 
@@ -34,10 +37,34 @@ pub struct Reply {
     pub counts: Vec<u64>,
 }
 
+/// A reader's view of the database.
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    /// None: each statement sees what is committed when it runs.
+    Off,
+    /// Asked for: it begins with the next statement, in the same trip to the server.
+    Wanted,
+    Open,
+}
+
+/// How a view begins: a transaction that only reads, and a savepoint a failed statement is undone to.
+const BEGIN_VIEW: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SAVEPOINT hc_view;";
+
 pub struct Client {
     /// Where the database is, for people: `host/database`, the port after the host when it is not the usual one.
     /// The user and the password are not in it.
     pub place: String,
+    /// What opening one more connection here takes (`again`): the address, password and all, which is why it is
+    /// never shown, and the schema when it is not the database's usual one.
+    url: String,
+    schema: Option<String>,
+    /// It only reads: asked to write, it says so loudly (`super::refused`).
+    reader: bool,
+    view: Cell<View>,
+    /// Statements sent without waiting for their answer (`end_view`): those answers are read before the next.
+    unread: Cell<usize>,
+    /// One of them failed: a transaction may still be open, or the server is gone.
+    broken: Cell<bool>,
     // An `Option` so dropping can hang up before it waits for the thread.
     jobs: Option<mpsc::Sender<String>>,
     replies: mpsc::Receiver<Result<Reply>>,
@@ -58,13 +85,27 @@ impl Client {
     /// A schema of its own on the server at `url`, dropped when the connection closes.
     pub fn open_scratch(url: &str) -> Result<Client> {
         let schema = format!("t_{:016x}", rand::random::<u64>());
-        Client::connect(url, format!("{SESSION} CREATE SCHEMA {schema}; SET search_path = {schema}; {COMPAT}"), Some(format!("DROP SCHEMA {schema} CASCADE")))
+        let mut client = Client::connect(url, format!("{SESSION} CREATE SCHEMA {schema}; SET search_path = {schema}; {COMPAT}"), Some(format!("DROP SCHEMA {schema} CASCADE")))?;
+        client.schema = Some(schema);
+        Ok(client)
+    }
+
+    /// How one more connection to the same database (and schema) is opened, for reading only: a transaction on
+    /// it is read-only unless it says otherwise, and nothing here says otherwise.
+    pub fn again(&self) -> impl Fn() -> Result<Client> + Send + Sync {
+        let (url, schema) = (self.url.clone(), self.schema.clone());
+        move || {
+            let path = schema.as_ref().map(|s| format!("SET search_path = {s};")).unwrap_or_default();
+            let mut client = Client::connect(&url, format!("{SESSION} {path} SET default_transaction_read_only = on;"), None)?;
+            client.reader = true;
+            Ok(client)
+        }
     }
 
     fn connect(url: &str, first: String, last: Option<String>) -> Result<Client> {
         let (jobs, inbox) = mpsc::channel::<String>();
         let (outbox, replies) = mpsc::channel();
-        let (place, url) = (place(url), url.to_string());
+        let (place, kept, url) = (place(url), url.to_string(), url.to_string());
         let work = move || {
             let mut pg = match postgres::Client::connect(&url, postgres::NoTls) {
                 Ok(pg) => pg,
@@ -81,20 +122,77 @@ impl Client {
             }
         };
         let worker = std::thread::Builder::new().name("postgres".into()).spawn(work).map_err(|e| Error::Other(e.to_string()))?;
-        let client = Client { place, jobs: Some(jobs), replies, worker: Some(worker) };
+        let client = Client { place, url: kept, schema: None, reader: false, view: Cell::new(View::Off), unread: Cell::new(0), broken: Cell::new(false), jobs: Some(jobs), replies, worker: Some(worker) };
         client.replies.recv().map_err(|_| closed())??;
         Ok(client)
     }
 
+    fn send(&self, sql: &str) -> Result<()> {
+        self.jobs.as_ref().and_then(|jobs| jobs.send(sql.to_string()).ok()).ok_or_else(closed)
+    }
+
     /// Runs SQL that is already Postgres's, as it is.
     pub fn run(&self, sql: &str) -> Result<Reply> {
-        self.jobs.as_ref().and_then(|jobs| jobs.send(sql.to_string()).ok()).ok_or_else(closed)?;
+        self.send(sql)?;
+        // Answers come in the order the statements went.
+        for _ in 0..self.unread.replace(0) {
+            if !matches!(self.replies.recv(), Ok(Ok(_))) {
+                self.broken.set(true);
+            }
+        }
         self.replies.recv().map_err(|_| closed())?
     }
 
     /// Runs the project's SQL: its types translated, its parameters written in.
     pub fn query(&self, sql: &str, values: &[Value]) -> Result<Reply> {
-        self.run(&inline(&translate(sql), values)?)
+        let text = inline(&translate(sql), values)?;
+        let done = match self.view.get() {
+            View::Off => self.run(&text),
+            // The view's first statement: the view begins in the same trip.
+            View::Wanted => {
+                self.view.set(View::Open);
+                match self.run(&format!("{BEGIN_VIEW}\n{text}")) {
+                    Ok(mut reply) => {
+                        // Not the two statements that began it.
+                        reply.counts.drain(..reply.counts.len().min(2));
+                        Ok(reply)
+                    }
+                    Err(e) => {
+                        // What failed is undone, and the view goes on. Text Postgres could not read at all began
+                        // nothing: then the view begins now.
+                        if self.run("ROLLBACK TO hc_view").is_err() {
+                            let _ = self.run(BEGIN_VIEW);
+                        }
+                        Err(e)
+                    }
+                }
+            }
+            // A statement that fails would spoil the whole transaction: it is undone alone, as SQLite undoes it.
+            View::Open => self.run(&text).inspect_err(|_| drop(self.run("ROLLBACK TO hc_view"))),
+        };
+        match done {
+            Err(e) if self.reader && e.to_string().contains("read-only transaction") => Err(super::refused(sql, e)),
+            done => done,
+        }
+    }
+
+    /// A reader's view begins with the next statement: from then until `end_view`, every statement sees the
+    /// database as that one found it.
+    pub fn view(&self) {
+        self.view.set(View::Wanted);
+    }
+
+    /// Ends the view, without waiting for the server to say so: whatever is asked next is answered after it. A
+    /// failure means the connection is of no more use; that an earlier view did not end is only known here.
+    pub fn end_view(&self) -> Result<()> {
+        if self.view.replace(View::Off) == View::Open {
+            self.send("ROLLBACK")?;
+            self.unread.set(self.unread.get() + 1);
+        }
+        match self.broken.get() {
+            true => Err(closed()),
+            false => Ok(()),
+        }
     }
 }
 

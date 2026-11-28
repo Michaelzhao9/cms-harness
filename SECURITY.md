@@ -199,14 +199,28 @@ What a function is trusted with: all of the environment's data. It is not bound 
 because it is where access logic too involved for a rule is written. Read a function before publishing it as you
 would read any code that can change your data.
 
-A slow function slows the whole site. There is one database connection: while a function runs it holds it, every
-other request waits, and the waiting requests stand in one line. So the 500 ms bounds one run, not how long
-another request waits: that is as long as the runs ahead of it in the line. Measured: with one visitor calling a
-450 ms function twice a second, other visitors' pages took 384 ms at the median and 1.27 s at the 99th
-percentile; with sixteen such visitors, 14.5 s. The rate limit above (240 requests a minute for each address)
-does not prevent this. Keep functions short, and read a function's running time (`run_function` reports `ms`)
-before publishing it. A timer's job that asks to go on holds the connection for one run at a time, and other
-requests get in between.
+A slow function slows whatever else writes, and nothing that only reads. One database connection does all the
+writing. A function holds it for its whole run, and every other request that may write waits behind it, in one
+line: another function call (a GET to a function too, since nothing says it only reads), a form or API submission,
+a login, the admin and its preview, a tool call, a publish, a timer. So the 500 ms bounds one run, not how long
+another write waits: that is as long as the runs ahead of it. Sixteen visitors each calling a 450 ms function in a
+loop wait about 7 s for each other. The rate limit above (240 requests a minute for each address) does not prevent
+that. Keep functions short, and read a function's running time (`run_function` reports `ms`) before publishing it.
+A timer's job that asks to go on holds the writer for one run at a time, and other writes get in between.
+
+What only reads does not stand in that line: the site's pages and files, the content API's GETs, search and
+`/api/v1/members/me` are answered on read-only connections of their own (one for each core, eight at most;
+`HC_READERS`). Each sees the database as it was when its request began, with everything committed before then,
+and does not wait for a function or a publish to finish. Measured on SQLite, with one visitor calling a 450 ms
+function twice a second: other visitors' pages took 0.2 ms at the median and 0.4 ms at the 99th percentile, and
+the same with sixteen such visitors. (With one connection for everything, as it was and as `HC_READERS=0` still
+makes it: 0.4 s and 1.3 s with one, 7 s and 13 s with sixteen.) On Postgres, 1.5 ms and 2.6 ms either way
+(with one connection: 0.4 s at the median with one, 6.7 s with sixteen).
+
+A read still waits in three cases: for a free reader, when more reads are in progress than there are readers;
+for the writer, where there are no readers (`HC_READERS=0`, or a database kept in memory); and on Postgres, for
+a publish that removes a field's index, until that publish is done (Postgres locks a table against reads to drop
+an index).
 
 ## Files on disk
 

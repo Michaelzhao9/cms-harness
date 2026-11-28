@@ -64,7 +64,8 @@ async fn search(State(app): State<Shared>, Query(p): Params, h: HeaderMap) -> Re
     let key = bearer(&h);
     let token = crate::web::members::session_token(&h);
     let done = tokio::task::spawn_blocking(move || {
-        let conn = app.conn();
+        // Only reads, on Postgres too: the index is brought up to date by whoever writes (`search::refresh`).
+        let conn = app.read();
         let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref());
         let hits = crate::search::search(&conn, &q, only.as_deref(), viewer, limit)?;
         let mut items = vec![];
@@ -190,7 +191,8 @@ async fn read(app: Shared, collection: String, id: Option<i64>, params: Vec<(Str
     let key = bearer(h);
     let token = crate::web::members::session_token(h);
     let done = tokio::task::spawn_blocking(move || {
-        let conn = app.conn();
+        // Who is asking (a key, a member's session) is looked up, never written down: a reader's work.
+        let conn = app.read();
         let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref());
         read_blocking(&conn, &collection, id, &params, viewer)
     })
@@ -315,7 +317,7 @@ async fn serve(State(app): State<Shared>, Path(name): Path<String>, Query(p): Pa
 async fn upload(State(app): State<Shared>, headers: HeaderMap, mut form: Multipart) -> Response {
     let key = bearer(&headers);
     let a = app.clone();
-    let authed = tokio::task::spawn_blocking(move || key.and_then(|k| actor_from_key(&a.conn(), &k))).await.ok().flatten();
+    let authed = tokio::task::spawn_blocking(move || key.and_then(|k| actor_from_key(&a.read(), &k))).await.ok().flatten();
     let Some(actor) = authed else {
         return error_response(StatusCode::UNAUTHORIZED, "上传需要密钥：请在 Authorization 头里带上有效的 Bearer 密钥。".into());
     };
@@ -354,11 +356,12 @@ async fn upload(State(app): State<Shared>, headers: HeaderMap, mut form: Multipa
 
 // ---- tools over REST and MCP ----
 
-/// The actor behind the request's key, or a 401 response.
+/// The actor behind the request's key, or a 401 response. A key is looked up by a reader: a wrong one is refused,
+/// and the list of tools given, without waiting for the writer. (A tool then takes the writer itself.)
 async fn actor(app: &Shared, headers: &HeaderMap) -> Result<Actor, Box<Response>> {
     let key = bearer(headers);
     let a = app.clone();
-    tokio::task::spawn_blocking(move || key.and_then(|k| actor_from_key(&a.conn(), &k)))
+    tokio::task::spawn_blocking(move || key.and_then(|k| actor_from_key(&a.read(), &k)))
         .await
         .ok()
         .flatten()

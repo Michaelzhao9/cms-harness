@@ -1,0 +1,6 @@
+# SQLite, as the `rusqlite` crate builds it, keeps one lock for the page caches of every connection
+# (SQLITE_ENABLE_MEMORY_MANAGEMENT) and counts each allocation under another (memory statistics). The readers
+# (`App::read`) stood in line for both: with eight of them, pages that have to be rendered were answered at half
+# the rate. Nothing here uses either feature.
+[env]
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0"

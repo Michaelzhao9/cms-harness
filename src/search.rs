@@ -7,11 +7,11 @@
 //! # On Postgres
 //! A trigger there cannot call the Rust that makes the terms. So `search` is a plain table (record id, the terms as
 //! a `tsvector`, a GIN index), the triggers only note which records changed (a row added to `search_stale`), and
-//! `refresh` brings the table up to date for them: before every search, and after a publish so the first search
-//! does not pay for it. The terms are stored as they are made here (no dictionary, no stemming), and a query is
-//! the same terms joined by `&`, so what matches is what matches in FTS5. The order differs: FTS5 ranks by BM25,
-//! Postgres by `ts_rank` over the length of the text, which counts how often the terms appear but not how rare
-//! each is.
+//! `refresh` brings the table up to date for them: whenever the writer is let go of (`App::conn`), and before a
+//! search made on the writer. A search on a reader (a page, the search API) refreshes nothing: a reader only
+//! reads. The terms are stored as they are made here (no dictionary, no stemming), and a query is the same terms
+//! joined by `&`, so what matches is what matches in FTS5. The order differs: FTS5 ranks by BM25, Postgres by
+//! `ts_rank` over the length of the text, which counts how often the terms appear but not how rare each is.
 //!
 //! Several servers may share the database. A note is only ever added, in the transaction of the change it notes,
 //! and `refresh` takes notes and reads their records in one statement: a note it takes is of a change it sees, and
@@ -87,8 +87,10 @@ pub fn setup(conn: &Connection) -> crate::db::Result<()> {
 }
 
 /// Postgres: indexes the records the triggers noted since the last time. (SQLite's triggers have done it already.)
+/// Not on a reader, which only reads: the writer does it before it lets go (`App::conn`), so what a reader
+/// searches is up to date with everything this server wrote.
 pub fn refresh(conn: &Connection) -> crate::db::Result<()> {
-    if conn.engine() == Engine::Sqlite || !conn.prepare("SELECT 1 FROM search_stale LIMIT 1")?.exists([])? {
+    if conn.engine() == Engine::Sqlite || conn.read_only() || !conn.prepare("SELECT 1 FROM search_stale LIMIT 1")?.exists([])? {
         return Ok(());
     }
     let work = conn.savepoint("hc_search")?;

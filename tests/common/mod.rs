@@ -3,12 +3,19 @@ use cms_harness::{store, App, Shared};
 use rand::Rng;
 
 /// An empty database for one test: SQLite in memory, or, with `HC_TEST_DATABASE_URL` set, a schema of its own on
-/// that Postgres server.
+/// that Postgres server. With `HC_TEST_FILE` set it is a SQLite file, so every test reads through the readers
+/// as a real server does (a database in memory has none).
 pub fn db() -> cms_harness::db::Connection {
     match std::env::var("HC_TEST_DATABASE_URL") {
         Ok(url) => cms_harness::db::Connection::open_scratch(&url).unwrap(),
+        Err(_) if std::env::var("HC_TEST_FILE").is_ok() => file_db(),
         Err(_) => cms_harness::db::Connection::open_in_memory().unwrap(),
     }
+}
+
+/// An empty SQLite database in a file of its own.
+pub fn file_db() -> cms_harness::db::Connection {
+    cms_harness::db::Connection::open(temp_dir().join("harness.db")).unwrap()
 }
 
 /// `db()` with the tables in it.
@@ -16,15 +23,24 @@ pub fn store() -> cms_harness::db::Connection {
     store::setup(db()).unwrap()
 }
 
-pub fn app() -> Shared {
+fn temp_dir() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("cms-harness-test-{:016x}", rand::thread_rng().gen::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
-    App::new(
-        store(),
-        dir,
-        "http://127.0.0.1:4200".into(),
-        "测试站".into(),
-    )
+    dir
+}
+
+fn app_on(conn: cms_harness::db::Connection) -> Shared {
+    App::new(store::setup(conn).unwrap(), temp_dir(), "http://127.0.0.1:4200".into(), "测试站".into())
+}
+
+pub fn app() -> Shared {
+    app_on(db())
+}
+
+/// `app()` on a database more than one connection can open, so its reads go through the readers: Postgres when
+/// `HC_TEST_DATABASE_URL` is set, else a SQLite file.
+pub fn pooled_app() -> Shared {
+    app_on(if std::env::var("HC_TEST_DATABASE_URL").is_ok() { db() } else { file_db() })
 }
 
 use cms_harness::auth::{Actor, Scope};

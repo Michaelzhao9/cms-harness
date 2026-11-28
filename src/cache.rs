@@ -3,6 +3,13 @@
 //! (a publish, a scheduled publish, a visitor's submission, a restore); a cached page is served only while every
 //! counter it depends on is unchanged. So a dynamic site answers at the speed of a static one, and a publish
 //! recomputes exactly the pages it touched, nothing more.
+//!
+//! The reader that renders a page and the writer that publishes are two connections, and a publish can commit
+//! while a page is being rendered. What keeps that page from outliving the publish: a reader has one view of the
+//! database for the whole request (`App::read`), and `put` reads the counters through that same reader. So a page
+//! is always kept with the counters of the very state it was rendered from, never with newer ones; the triggers
+//! bump them in the transaction that changes the content, so a later view has both or neither. The next request
+//! sees the publish's counters, finds they differ, and renders again.
 
 use crate::db::{params_from_iter, Connection};
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -165,7 +172,8 @@ impl Cache {
         entry.deps.iter().all(|(k, n)| now.get(k).copied().unwrap_or(0) == *n).then_some(entry)
     }
 
-    /// Keeps a response with the counters of what it read, as they are now.
+    /// Keeps a response with the counters of what it read, as `conn` sees them: the connection it was rendered
+    /// on, still in the view it was rendered in.
     pub fn put(&self, conn: &Connection, key: String, deps: BTreeSet<String>, status: u16, headers: Vec<(String, String)>, body: Vec<u8>) {
         let keys: Vec<String> = deps.into_iter().chain(ALWAYS.iter().map(|s| s.to_string())).collect::<BTreeSet<_>>().into_iter().collect();
         let now = counters(conn, &keys);

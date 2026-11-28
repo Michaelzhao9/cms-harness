@@ -195,7 +195,8 @@ pub async fn api(
 pub async fn me(State(app): State<Shared>, headers: HeaderMap) -> Response {
     let token = session_token(&headers);
     let found = tokio::task::spawn_blocking(move || {
-        let conn = app.conn();
+        // Two lookups and no write: a reader's.
+        let conn = app.read();
         if !members::login_enabled(&conn, false) {
             return None;
         }
