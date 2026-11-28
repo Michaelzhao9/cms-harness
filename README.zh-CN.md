@@ -313,7 +313,7 @@ export default function (req) {
 <details>
 <summary><b>通知（Webhook）</b></summary>
 
-**设置 → 通知**（只有搭建者看得到）里贴一个 Webhook 地址，勾上什么时候发：有人提交了内容、发布了修改、有新会员注册、函数里的 `notify()`。它是哪一种，从地址上认：
+**设置 → 通知**（只有搭建者看得到）里贴一个 Webhook 地址，勾上什么时候发：有人提交了内容、发布了修改、有新会员注册、函数里的 `notify()`、定时任务出错了（开始出错时说一次，不是每次到点都说）。它是哪一种，从地址上认：
 
 - 飞书（`open.feishu.cn`、`open.larksuite.com`）：发一条文字消息；机器人开了“签名校验”就把密钥也填上。
 - 企业微信（`qyapi.weixin.qq.com`）：发一条文字消息。

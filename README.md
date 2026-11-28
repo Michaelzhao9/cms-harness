@@ -313,7 +313,7 @@ A collection can also sit in a `group` (the site's section) with a `position`: t
 <details>
 <summary><b>Notifications (webhooks)</b></summary>
 
-In **Settings → Notifications** (builders only), paste a webhook address and tick when to send: someone submitted something, changes were published, a member signed up, `notify()` in a function. What kind of destination it is, is read from the address:
+In **Settings → Notifications** (builders only), paste a webhook address and tick when to send: someone submitted something, changes were published, a member signed up, `notify()` in a function, a timer failed (said once when it starts failing, not every time it is due). What kind of destination it is, is read from the address:
 
 - Feishu / Lark (`open.feishu.cn`, `open.larksuite.com`): a text message. If the robot has signature checking on, give the secret too.
 - WeCom (`qyapi.weixin.qq.com`): a text message.

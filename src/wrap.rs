@@ -507,12 +507,14 @@ pub fn check(app: &App, conn: &Connection, end: &str) -> Result<Value, String> {
     }
     let missing_fix = || "把这个文件放进来（重新打包时带上，或用 write_site_file 写），或者改掉这处引用。".to_string();
 
+    let fragments = site::pulled_in(conn, Mode::Preview)?;
     let mut pages = 0;
     // The script that routes by itself, and whether any script names the 端's own address (it was built for it).
     let (mut router, mut knows_base): (Option<&String>, bool) = (None, false);
     for path in mine.iter().copied() {
         let hidden = path.split('/').any(|seg| seg.starts_with('_')) || path.rsplit('/').next() == Some(site::FALLBACK);
-        if path.ends_with(".html") && !hidden {
+        // A template other templates pull in is checked as part of them, as at publish.
+        if path.ends_with(".html") && !hidden && !fragments.contains(path) {
             pages += 1;
             if pages > MAX_PAGES {
                 continue;

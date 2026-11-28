@@ -94,7 +94,7 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
         // A function called from the preview frame: the draft script, as a trial that keeps nothing.
         if crate::func::is_fn_path(path.trim_start_matches('/')) {
             let call = crate::func::Call { method: "GET".into(), path: path.clone(), query: query.clone(), ..Default::default() };
-            let mut resp = super::func::respond(&conn, Mode::Preview, call);
+            let mut resp = super::func::respond(&a, &conn, Mode::Preview, call);
             // The frame is sandboxed (an opaque origin): its fetch() is a cross-origin request.
             resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             return resp;
@@ -360,7 +360,13 @@ impl Visit<'_> {
     /// A site file as its type says: `.html` rendered, `.jsx/.ts/.tsx` transpiled, binaries decoded.
     fn file(&self, name: &str, content: String) -> Result<Response, String> {
         if name.ends_with(".html") {
-            return Ok(self.page(name, json!({}), StatusCode::OK));
+            let page = self.page(name, json!({}), StatusCode::OK);
+            // A fragment asked for by its own address, which cannot stand without what its page gives it: it is
+            // nobody's page. (Looked up only on this failure, so no page that works pays for it.)
+            if page.status() == StatusCode::INTERNAL_SERVER_ERROR && site::pulled_in(self.conn, self.mode)?.contains(name) {
+                return Ok(self.not_found());
+            }
+            return Ok(page);
         }
         let body: Vec<u8> = if site::is_binary(name) {
             site::decode_binary(&content).ok_or_else(|| format!("站点文件“{name}”已损坏：不是有效的 base64。"))?

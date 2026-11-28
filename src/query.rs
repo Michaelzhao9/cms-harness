@@ -185,6 +185,20 @@ pub fn field(engine: Engine, col: &str, name: &str, kind: Kind) -> String {
     }
 }
 
+/// The name a field's index goes by (`field:draft` for the one over drafts): `hc:<collection>:<field>`. Postgres
+/// keeps 63 bytes of a name, so a longer one is cut and ends in a few digits of its own hash: still its own, the
+/// same every time and on both engines, and still starting `hc:<collection>:`. (A database from before has the
+/// long names: `changes::sync_all_indexes` makes its indexes again under these when the server starts.)
+pub fn index_name(collection: &str, field: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let name = format!("hc:{collection}:{field}");
+    if name.len() <= 63 {
+        return name;
+    }
+    // Names are ASCII (`valid_name`), so any byte is a place to cut.
+    format!("{}~{}", &name[..54], &hex::encode(Sha256::digest(&name))[..8])
+}
+
 /// What a field's index is declared on: `field` of the live document. On Postgres in the order lists are sorted in
 /// (nothing first), so a sorted list can be read along the index in either direction.
 pub fn indexed(engine: Engine, name: &str, kind: Kind) -> String {
@@ -274,7 +288,7 @@ fn build(engine: Engine, def: &CollectionDef, q: &Query, live: bool) -> Result<(
 /// where it would open every record of the collection to see that it is live.
 fn pinned(engine: Engine, def: &CollectionDef, q: &Query, live: bool, sorted: bool) -> Option<String> {
     let field = q.filters.iter().map(|f| &f.0).chain(q.sort.as_ref().filter(|_| sorted).map(|s| &s.0)).find(|f| *f != "id")?;
-    (engine == Engine::Sqlite && live && def.field(field).is_some()).then(|| format!("hc:{}:{field}", def.name))
+    (engine == Engine::Sqlite && live && def.field(field).is_some()).then(|| index_name(&def.name, field))
 }
 
 /// `records`, pinned to `index` when there is one.

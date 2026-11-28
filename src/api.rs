@@ -112,6 +112,7 @@ async fn submit(State(app): State<Shared>, Path(c): Path<String>, peer: Option<a
             crate::access::Viewer::Member(id) => crate::access::Submitter::Member(id),
             _ => crate::access::Submitter::Public(client),
         };
+        crate::media::check_sent(&app, &conn, &c, &data)?;
         crate::access::submit(&conn, &c, &data, &who)
     })
     .await;
@@ -134,7 +135,12 @@ async fn change(State(app): State<Shared>, Path((c, id)): Path<(String, String)>
         Ok(Value::Object(o)) => Value::Object(o),
         _ => return error_response(StatusCode::BAD_REQUEST, "请提交一个 JSON 对象，里面只放要改的字段，例如 {\"name\": \"小王\"}。".into()),
     };
-    written(app, id, peer, h, move |conn, id, who| crate::access::update(conn, &c, id, &data, who)).await
+    let a = app.clone();
+    written(app, id, peer, h, move |conn, id, who| {
+        crate::media::check_sent(&a, conn, &c, &data).map_err(|e| (crate::access::Refusal::Invalid, e))?;
+        crate::access::update(conn, &c, id, &data, who)
+    })
+    .await
 }
 
 /// `DELETE /api/v1/content/<collection>/<id>`: a member removes a record, when the `delete` rule allows it.

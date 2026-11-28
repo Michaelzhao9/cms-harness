@@ -155,8 +155,8 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
         "create_collection" => create_collection(conn, actor, parse(name, args)?),
         "update_collection" => update_collection(conn, actor, parse(name, args)?),
         "delete_collection" => delete_collection(conn, actor, parse(name, args)?),
-        "create_record" => create_record(conn, actor, &app.origin, parse(name, args)?),
-        "update_record" => update_record(conn, actor, &app.origin, parse(name, args)?),
+        "create_record" => create_record(app, conn, actor, parse(name, args)?),
+        "update_record" => update_record(app, conn, actor, parse(name, args)?),
         "delete_record" => delete_record(conn, actor, parse(name, args)?),
         "get_record" => get_record(conn, parse(name, args)?),
         "query_records" => query_records(conn, parse(name, args)?),
@@ -198,7 +198,7 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
             let a: CheckPage = parse(name, args)?;
             crate::check::page(app, conn, &a.path, a.member.as_ref())
         }
-        "run_function" => crate::func::trial(conn, parse(name, args)?),
+        "run_function" => crate::func::trial(conn, &app.data_dir.join("uploads"), parse(name, args)?),
         "function_log" => {
             let a: FunctionLog = parse(name, args)?;
             crate::func::log(conn, a.path.as_deref(), a.limit.unwrap_or(20))
@@ -825,16 +825,17 @@ fn translation_status(conn: &Connection, a: TranslationStatus) -> Result<Value, 
     Ok(json!(out))
 }
 
-fn create_record(conn: &Connection, actor: &Actor, origin: &str, a: CreateRecord) -> Result<Value, String> {
+fn create_record(app: &App, conn: &Connection, actor: &Actor, a: CreateRecord) -> Result<Value, String> {
     let note = check_note(&a.note)?;
     let def = changes::effective_def(conn, &a.collection)?;
     if def.single && changes::record_count(conn, &a.collection)? > 0 {
         return Err(format!("集合“{}”是单例集合，已经有一条记录：请用 update_record 修改它。", a.collection));
     }
     let doc = crate::schema::fill_defaults(&def, normalize(&def, &json!({}), &a.data)?)?;
+    crate::media::check_fields(&app.data_dir.join("uploads"), &def, &a.data)?;
     changes::check_unique(conn, &def, None, &doc, false)?;
     check_relations(conn, &def, &doc)?;
-    let doc = own_links(conn, origin, &def, doc);
+    let doc = own_links(conn, &app.origin, &def, doc);
     let id = changes::insert_record(conn, actor, &a.collection, &doc, note)?;
     let slug = match a.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => crate::routes::rename(conn, &a.collection, id, s).map(|_| s.to_string())?,
@@ -843,7 +844,7 @@ fn create_record(conn: &Connection, actor: &Actor, origin: &str, a: CreateRecord
     Ok(json!({ "id": id, "slug": slug, "status": load_record(conn, id)?.status() }))
 }
 
-fn update_record(conn: &Connection, actor: &Actor, origin: &str, a: UpdateRecord) -> Result<Value, String> {
+fn update_record(app: &App, conn: &Connection, actor: &Actor, a: UpdateRecord) -> Result<Value, String> {
     let note = check_note(&a.note)?;
     let row = load_record(conn, a.id)?;
     if row.status() == "deleting" {
@@ -859,7 +860,8 @@ fn update_record(conn: &Connection, actor: &Actor, origin: &str, a: UpdateRecord
         }
         (None, None) => json!({}),
     };
-    let doc = own_links(conn, origin, &def, normalize(&def, &base, &a.data)?);
+    let doc = own_links(conn, &app.origin, &def, normalize(&def, &base, &a.data)?);
+    crate::media::check_fields(&app.data_dir.join("uploads"), &def, &a.data)?;
     changes::check_unique(conn, &def, Some(a.id), &doc, false)?;
     check_relations(conn, &def, &a.data)?;
     changes::save_draft(conn, actor, &Target::Record(a.id), &doc, note)?;
@@ -1663,6 +1665,7 @@ fn delete_site_file(conn: &Connection, actor: &Actor, a: DeleteSiteFile) -> Resu
     if site_file(conn, &a.path)?.is_none() || file_status(conn, &a.path)? == "deleting" {
         return Err(no_file(&a.path));
     }
+    crate::func::check_unused(conn, &a.path)?;
     changes::mark_deleted(conn, actor, &Target::File(a.path.clone()), note)?;
     Ok(json!({ "path": a.path, "status": file_status(conn, &a.path)? }))
 }

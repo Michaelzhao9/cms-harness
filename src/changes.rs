@@ -252,17 +252,6 @@ fn live_def_opt(conn: &Connection, name: &str) -> Result<Option<CollectionDef>, 
     }
 }
 
-/// The name a field's index goes by (`field:draft` for the one over drafts). ponytail: Postgres keeps 63 bytes of a
-/// name, so two fields of one collection that agree that far, or a long name's two indexes, share an index there
-/// (the other goes without, and is looked up without one); name them by a hash if that ever bites.
-fn index_name(conn: &Connection, collection: &str, field: &str) -> String {
-    let mut name = format!("hc:{collection}:{field}");
-    if conn.engine() == Engine::Postgres {
-        name.truncate(63);
-    }
-    name
-}
-
 fn drop_indexes(conn: &Connection, collection: &str, keep: &[String]) -> Result<(), String> {
     let prefix = format!("hc:{collection}:");
     let old = conn.indexes().map_err(|e| e.to_string())?;
@@ -281,10 +270,10 @@ pub fn sync_indexes(conn: &Connection, def: &CollectionDef) -> Result<(), String
     for f in def.fields.iter().filter(|f| f.index || f.unique) {
         let kind = crate::query::Kind::of(f);
         // (its name, what it is on, which records of the collection are in it)
-        let mut wanted = vec![(index_name(conn, &def.name, &f.name), crate::query::indexed(engine, &f.name, kind), "")];
+        let mut wanted = vec![(crate::query::index_name(&def.name, &f.name), crate::query::indexed(engine, &f.name, kind), "")];
         if f.unique {
             // Drafts must not clash either (`check_unique`); only the records that have one are in this index.
-            wanted.push((index_name(conn, &def.name, &format!("{}:draft", f.name)), crate::query::field(engine, "draft", &f.name, kind), " AND draft IS NOT NULL"));
+            wanted.push((crate::query::index_name(&def.name, &format!("{}:draft", f.name)), crate::query::field(engine, "draft", &f.name, kind), " AND draft IS NOT NULL"));
         }
         for (name, on, only) in wanted {
             // Postgres's expression says how the field is compared, so an index made when the field was of another

@@ -206,6 +206,36 @@ pub fn read(app: &App, name: &str) -> Option<(Vec<u8>, &'static str)> {
     Some((std::fs::read(app.data_dir.join("uploads").join(name)).ok()?, ct))
 }
 
+/// What `data` puts into the media fields of `def` must be there: a path under `/uploads/` names a stored file,
+/// and one that is not in the folder was never uploaded. An address on another site is not looked for.
+/// Asked where a value comes in, not of what is already stored: a record keeps a file that has since gone.
+pub fn check_fields(uploads: &Path, def: &crate::schema::CollectionDef, data: &serde_json::Value) -> Result<(), String> {
+    for f in def.fields.iter().filter(|f| f.kind == crate::schema::FieldType::Media) {
+        let given = &data[&f.name];
+        let all = given.as_array().map_or(std::slice::from_ref(given), Vec::as_slice);
+        for path in all.iter().filter_map(|v| v.as_str()) {
+            // A width asked for after the name (`?w=640`) is still that file.
+            let Some(name) = path.strip_prefix("/uploads/").map(|rest| rest.split(['?', '#']).next().unwrap_or_default()) else { continue };
+            if known(name).is_none() || !uploads.join(name).is_file() {
+                return Err(format!("字段“{}”里的 {path} 不存在：没有上传过这个文件，请先上传，再填上传后得到的路径。", f.name));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `check_fields` for what a visitor or a member sends to the live collection `collection`. Only of a collection
+/// the site may write to at all: of any other, the answer would tell a stranger which of its fields hold files.
+/// (One that is not live, or takes no writes, is the write's own to refuse.)
+// ponytail: asked before `access` decides who may write, because the uploads folder is not known there; move it
+// behind `normalize` in `access::submit` and `access::update` when those take the folder.
+pub fn check_sent(app: &App, conn: &crate::db::Connection, collection: &str, data: &serde_json::Value) -> Result<(), String> {
+    match crate::changes::live_def(conn, collection) {
+        Ok(def) if def.access.create != crate::schema::Create::None || def.access.create_rule.is_some() || def.access.update.is_some() => check_fields(&app.data_dir.join("uploads"), &def, data),
+        _ => Ok(()),
+    }
+}
+
 /// A stored picture's (width, height, bytes), read from the file's header.
 pub fn info(app: &App, name: &str) -> Option<(u32, u32, u64)> {
     size_in(&app.data_dir.join("uploads"), name)
