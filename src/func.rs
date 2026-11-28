@@ -30,6 +30,7 @@ use crate::{access, changes, query};
 use rquickjs::{Context, Ctx, Function, Module, Promise, Runtime};
 use crate::db::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -82,30 +83,26 @@ pub fn file_of(conn: &Connection, mode: Mode, path: &str) -> Option<(String, Str
     find(conn, mode, path, false)
 }
 
+/// The files that could answer the address `rel`, each without its extension: the one at the address, then the
+/// nearest above it. `_fn/api.js` answers `/_fn/api/todos/12` too, and reads the rest from `req.path`: a back end
+/// with addresses of its own shape moves in without renaming them.
+fn stems(rel: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(rel), |at| at.rsplit_once('/').map(|(up, _)| up)).take(MAX_DEPTH).take_while(|at| at.rsplit('/').next() != Some(DIR))
+}
+
 /// `file_of`; with `private`, a module is found too: what the environment calls by itself need not have an address.
 pub fn find(conn: &Connection, mode: Mode, path: &str, private: bool) -> Option<(String, String)> {
     let rel = path.trim_matches('/');
     if !is_fn_path(rel) || rel.rsplit('/').next().is_none_or(|last| last.contains('.') || last == DIR) {
         return None;
     }
-    // The function at this address, else the nearest one above it: `_fn/api.js` answers `/_fn/api/todos/12` too,
-    // and reads the rest from `req.path`. A back end with addresses of its own shape moves in without renaming them.
-    let mut at = rel;
-    for _ in 0..MAX_DEPTH {
-        if at.rsplit('/').next() == Some(DIR) {
-            return None;
-        }
-        let found = ["js", "mjs", "ts"].iter().filter(|_| private || !is_module(at)).find_map(|ext| {
+    stems(rel).filter(|at| private || !is_module(at)).find_map(|at| {
+        ["js", "mjs", "ts"].iter().find_map(|ext| {
             let name = format!("{at}.{ext}");
             crate::site::check_path(&name).ok()?;
             crate::site::file(conn, mode, &name).ok().flatten().map(|src| (name, src))
-        });
-        if found.is_some() {
-            return found;
-        }
-        at = at.rsplit_once('/')?.0;
-    }
-    None
+        })
+    })
 }
 
 /// A script as the engine takes it: TypeScript is turned into JavaScript the way the site's own scripts are.
@@ -113,9 +110,8 @@ fn ready(name: &str, source: &str) -> Result<String, String> {
     if name.ends_with(".ts") { crate::site::transpile(name, source) } else { Ok(source.to_string()) }
 }
 
-/// What a script imports from, as written: `import … from "…"` and `export … from "…"`.
-// ponytail: an `import("…")` worked out while the script runs is not seen here and finds nothing when it runs;
-// collect the ones written as plain strings if someone needs to load a module only sometimes.
+/// What a script imports from, as written: `import … from "…"` and `export … from "…"`. (An `import("…")` worked
+/// out while the script runs is not among them: `imports_late`.)
 fn imports(name: &str, js: &str) -> Vec<String> {
     use oxc::ast::ast::Statement;
     // Most functions import nothing: those are not read a second time to find that out.
@@ -135,6 +131,23 @@ fn imports(name: &str, js: &str) -> Vec<String> {
         Some(source.value.display().to_string())
     };
     parsed.program.body.iter().filter_map(from).collect()
+}
+
+/// Whether a script imports while it runs (`import("…")`). The engine is handed what the `import … from` lines
+/// name and has no loader, so such an import never finds its file.
+fn imports_late(name: &str, js: &str) -> bool {
+    use oxc::ast_visit::Visit;
+    struct Seen(bool);
+    impl<'a> Visit<'a> for Seen {
+        fn visit_import_expression(&mut self, _: &oxc::ast::ast::ImportExpression<'a>) {
+            self.0 = true;
+        }
+    }
+    let Some(kind) = crate::site::source_type(name).filter(|_| js.contains("import")) else { return false };
+    let allocator = oxc::allocator::Allocator::default();
+    let mut seen = Seen(false);
+    seen.visit_program(&oxc::parser::Parser::new(&allocator, js, kind).parse().program);
+    seen.0
 }
 
 /// The site file an import names, read against the file that imports it; or why it may not be imported. Only a
@@ -170,6 +183,8 @@ struct Gather<'a> {
     trail: Vec<String>,
     out: Vec<(String, String)>,
     bytes: usize,
+    /// A file (its path and content) as it is about to be written: read in place of the stored one.
+    new: Option<(&'a str, &'a str)>,
 }
 
 impl Gather<'_> {
@@ -184,10 +199,13 @@ impl Gather<'_> {
             if self.trail.contains(&to) {
                 return Err(format!("函数文件“{from}”引入“{spec}”绕成了一圈（{} → {to}）：把两边都要用的部分放到另一个文件里。", self.trail.join(" → ")));
             }
-            let source = crate::site::file(self.conn, self.mode, &to)?.ok_or_else(|| match self.mode {
-                Mode::Preview => format!("函数文件“{from}”引入了“{spec}”，但草稿里没有 {to} 这个文件：先用 write_site_file 写出它。"),
-                Mode::Live => format!("函数文件“{from}”引入了“{spec}”，但 {to} 还没有发布：把它一起发布。"),
-            })?;
+            let source = match self.new {
+                Some((path, content)) if path == to => content.to_string(),
+                _ => crate::site::file(self.conn, self.mode, &to)?.ok_or_else(|| match self.mode {
+                    Mode::Preview => format!("函数文件“{from}”引入了“{spec}”，但草稿里没有 {to} 这个文件：先用 write_site_file 写出它。"),
+                    Mode::Live => format!("函数文件“{from}”引入了“{spec}”，但 {to} 还没有发布：把它一起发布。"),
+                })?,
+            };
             let source = ready(&to, &source)?;
             self.bytes += source.len();
             if self.trail.len() + self.out.len() > MAX_MODULES || self.bytes > MAX_MODULE_BYTES {
@@ -206,17 +224,106 @@ impl Gather<'_> {
 /// imports, each file before whatever imports it. Read here, before the run, because the script's thread has no
 /// way to the database: `mode` says whether from the drafts or from what is published.
 pub fn modules(conn: &Connection, mode: Mode, name: &str, js: &str) -> Result<Vec<(String, String)>, String> {
-    let mut all = Gather { conn, mode, trail: vec![name.to_string()], out: vec![], bytes: 0 };
+    modules_with(conn, mode, name, js, None)
+}
+
+/// `modules`, with one file (`new`: its path and content) read as it is about to be written.
+fn modules_with(conn: &Connection, mode: Mode, name: &str, js: &str, new: Option<(&str, &str)>) -> Result<Vec<(String, String)>, String> {
+    let mut all = Gather { conn, mode, trail: vec![name.to_string()], out: vec![], bytes: 0, new };
     all.walk(js)?;
     Ok(all.out)
 }
 
-/// A function file about to be stored as a draft: what it imports must be there in the drafts.
+/// Whether the function file `name` and what it imports (`modules`) fit together: every name one of them imports
+/// is a name the other exports. The engine is asked, as for a run, and runs none of it: it links everything
+/// before it runs anything, and the first thing it is given to run throws.
+pub fn link(name: &str, js: &str, modules: &[(String, String)]) -> Result<(), String> {
+    // A file that imports nothing has nothing to fit.
+    if modules.is_empty() {
+        return Ok(());
+    }
+    let fit = || -> Result<(), String> {
+        let rt = Runtime::new().map_err(|e| e.to_string())?;
+        rt.set_memory_limit(MEMORY);
+        rt.set_max_stack_size(STACK);
+        // None of the scripts is meant to run: were that ever wrong, it would not run on for ever.
+        let deadline = Instant::now() + TIME;
+        rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
+        let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
+        ctx.with(|ctx| {
+            let inner = || -> rquickjs::Result<()> {
+                for (file, js) in modules {
+                    Module::declare(ctx.clone(), file.as_str(), js.as_str())?;
+                }
+                Module::declare(ctx.clone(), name, js)?;
+                Module::declare(ctx.clone(), "hc:stop", "throw 0")?;
+                // Only linking fails this call: what a script throws goes to the promise it returns.
+                Module::declare(ctx.clone(), "hc:link", format!("import 'hc:stop'; import '{name}';"))?.eval().map(drop)
+            };
+            inner().map_err(|e| explain(&ctx, e))
+        })
+    };
+    let fitted = std::thread::scope(|s| match std::thread::Builder::new().name("hc-fn-link".into()).stack_size(4 * STACK).spawn_scoped(s, fit) {
+        Ok(thread) => thread.join().unwrap_or_else(|_| Err("运行环境意外结束了。".into())),
+        Err(e) => Err(format!("启动运行环境失败：{e}")),
+    });
+    fitted.map_err(|said| {
+        // "Could not find export 'tax' in module '_fn/_lib/tax.js'"
+        let mut quoted = said.lines().next().unwrap_or_default().split('\'');
+        match (quoted.next(), quoted.next(), quoted.nth(1)) {
+            (Some(head), Some(export), Some(module)) if head.starts_with("Could not find export") => {
+                format!("函数文件“{name}”装不起来：有一处要从 {module} 引入 {export}，可 {module} 没有导出（export）{export}。")
+            }
+            _ => format!("函数文件“{name}”装不起来：{said}"),
+        }
+    })
+}
+
+/// The function files in the drafts, other than `path`, whose imports reach `path`: (file, its script as the
+/// engine takes it). One that does not load as things are was broken before, and is left out.
+// ponytail: reads every draft function file on each write of one; keep who imports whom if there are ever hundreds.
+fn importers(conn: &Connection, path: &str) -> Result<Vec<(String, String)>, String> {
+    let files: Vec<String> = conn
+        .prepare("SELECT path FROM site_files WHERE draft_deleted = 0 AND (draft IS NOT NULL OR published IS NOT NULL) ORDER BY path")
+        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+        .map_err(|e| format!("读取站点文件失败：{e}"))?;
+    let mut out = vec![];
+    for file in files.into_iter().filter(|f| f != path && is_fn_path(f)) {
+        let Some(js) = crate::site::file(conn, Mode::Preview, &file)?.and_then(|source| ready(&file, &source).ok()) else { continue };
+        if modules(conn, Mode::Preview, &file, &js).is_ok_and(|all| all.iter().any(|(name, _)| name == path)) {
+            out.push((file, js));
+        }
+    }
+    Ok(out)
+}
+
+/// A function file about to be stored as a draft: it imports at its top only, what it imports is there in the
+/// drafts, and with it as it will be, it and every function file that imports it still fit together.
 pub fn check_imports(conn: &Connection, path: &str, content: &str) -> Result<(), String> {
-    if is_fn_path(path) {
-        modules(conn, Mode::Preview, path, &ready(path, content)?)?;
+    if !is_fn_path(path) {
+        return Ok(());
+    }
+    let js = ready(path, content)?;
+    if imports_late(path, &js) {
+        return Err(format!("函数文件“{path}”里用了 import(…)：函数只支持写在文件开头的 import … from \"./_lib.js\"（引入 _fn 文件夹里的函数文件），运行时再 import(…) 是找不到文件的。"));
+    }
+    let new = Some((path, content));
+    link(path, &js, &modules_with(conn, Mode::Preview, path, &js, new)?)?;
+    for (file, js) in importers(conn, path)? {
+        modules_with(conn, Mode::Preview, &file, &js, new)
+            .and_then(|all| link(&file, &js, &all))
+            .map_err(|e| format!("没有写入：{path} 这样改了以后，引入它的函数就用不了了。{e}先改引入它的函数（要换一个名字，就让 {path} 先同时导出新旧两个名字），再来改它。"))?;
     }
     Ok(())
+}
+
+/// A function file about to be deleted: no function file in the drafts still imports it.
+pub fn check_unused(conn: &Connection, path: &str) -> Result<(), String> {
+    let by = if is_fn_path(path) { importers(conn, path)? } else { vec![] };
+    match by.first() {
+        Some((file, _)) => Err(format!("没有删除：函数文件“{file}”还在引入 {path}，删掉它 {file} 就装不起来了。先改掉 {file} 里的 import，或者把它也删掉。")),
+        None => Ok(()),
+    }
 }
 
 /// One request to a function.
@@ -375,7 +482,7 @@ fn stored(conn: &Connection, def: &CollectionDef, id: i64) -> Result<Option<(Str
 }
 
 /// One data call from the script. Writes are live at once, checked like any write, and recorded under `actor`.
-fn data_call(conn: &Connection, op: &str, args: &Value, dry: bool, actor: &str, owner: Option<i64>) -> Result<Value, String> {
+fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: bool, actor: &str, owner: Option<i64>) -> Result<Value, String> {
     let collection = args[0].as_str().ok_or("第一个参数是集合的名字。")?;
     let def = def_of(conn, collection, dry)?;
     match op {
@@ -394,16 +501,19 @@ fn data_call(conn: &Connection, op: &str, args: &Value, dry: bool, actor: &str, 
                 search: o["search"].as_str().map(String::from),
                 rule: None,
             };
+            let item = |r: query::Row| {
+                let mut item = r.doc;
+                item["id"] = json!(r.id);
+                item
+            };
+            // `total: false`: no count, only whether more come after this page.
+            if o["total"] == json!(false) {
+                let (rows, more) = query::page(conn, &def, &q, true)?;
+                return Ok(json!({ "items": rows.into_iter().map(item).collect::<Vec<_>>(), "more": more }));
+            }
             let (rows, total) = query::run(conn, &def, &q, true)?;
-            let items: Vec<Value> = rows
-                .into_iter()
-                .map(|r| {
-                    let mut item = r.doc;
-                    item["id"] = json!(r.id);
-                    item
-                })
-                .collect();
-            Ok(json!({ "items": items, "total": total }))
+            let more = q.offset + (rows.len() as i64) < total;
+            Ok(json!({ "items": rows.into_iter().map(item).collect::<Vec<_>>(), "total": total, "more": more }))
         }
         "aggregate" => {
             let o = &args[1];
@@ -432,6 +542,7 @@ fn data_call(conn: &Connection, op: &str, args: &Value, dry: bool, actor: &str, 
         }),
         "create" => {
             let doc = access::clean(&def, fill_defaults(&def, normalize(&def, &json!({}), &args[1])?)?);
+            crate::media::check_fields(uploads, &def, &args[1])?;
             access::unique(conn, &def, None, &doc)?;
             access::check_live_relations(conn, &def, &doc)?;
             let id: i64 = conn
@@ -446,6 +557,7 @@ fn data_call(conn: &Connection, op: &str, args: &Value, dry: bool, actor: &str, 
             let (text, draft) = stored(conn, &def, id)?.ok_or_else(|| format!("集合“{collection}”里没有线上的记录 {id}。"))?;
             let old: Value = serde_json::from_str(&text).map_err(|e| format!("记录 {id} 的内容已损坏：{e}"))?;
             let doc = access::clean(&def, normalize(&def, &old, &args[2])?);
+            crate::media::check_fields(uploads, &def, &args[2])?;
             access::unique(conn, &def, Some(id), &doc)?;
             access::check_live_relations(conn, &def, &doc)?;
             // A draft the admin has pending follows this in the fields it left alone, so publishing it does not undo
@@ -513,8 +625,8 @@ fn crypto(args: &Value) -> Result<Value, String> {
 }
 
 /// Runs the function in `source` (the site file `name`) for one request. `dry`: a trial run against the drafts'
-/// definitions that keeps nothing it writes.
-pub fn run(conn: &Connection, name: &str, source: &str, call: &Call, dry: bool) -> Outcome {
+/// definitions that keeps nothing it writes. `uploads`: where uploaded files are, for the media fields it writes.
+pub fn run(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, dry: bool) -> Outcome {
     let started = Instant::now();
     let failed = |error: String, logs: Vec<String>| Outcome { status: 500, body: Value::Null, logs, error: Some(error), ms: started.elapsed().as_millis() as u64 };
     // A trial run imports the drafts, a live run what is published. Reading them is on the run's clock.
@@ -579,7 +691,7 @@ pub fn run(conn: &Connection, name: &str, source: &str, call: &Call, dry: bool) 
                             }
                             // On Postgres a statement that fails spoils everything up to the nearest savepoint.
                             let one = conn.savepoint("hc_fn_call").map_err(db)?;
-                            let out = data_call(conn, &op, &a, dry, &actor, owner);
+                            let out = data_call(conn, uploads, &op, &a, dry, &actor, owner);
                             match one.release() {
                                 Ok(()) => out,
                                 Err(e) => out.and(Err(db(e))),
@@ -648,16 +760,20 @@ pub fn log(conn: &Connection, path: Option<&str>, limit: i64) -> Result<Value, S
 }
 
 /// `run_function`: a trial run of the draft at `path`. Nothing it writes is kept.
-pub(crate) fn trial(conn: &Connection, a: crate::tools::RunFunction) -> Result<Value, String> {
+pub(crate) fn trial(conn: &Connection, uploads: &Path, a: crate::tools::RunFunction) -> Result<Value, String> {
     let crate::tools::RunFunction { path, method, query, body, member_id, member: as_member, headers, raw, timer } = a;
     let (path, timer) = (path.as_str(), timer.unwrap_or(false));
     if !path.starts_with('/') {
         return Err("path 是函数的网址，以 / 开头：_fn/add.js 的网址是 /_fn/add。".into());
     }
     let Some((name, source)) = find(conn, Mode::Preview, path, timer) else {
+        let rel = path.trim_matches('/');
+        let last = rel.rsplit('/').next().unwrap_or_default();
         let why = match find(conn, Mode::Preview, path, true) {
             Some((file, _)) => format!("{file} 是模块（它的名字或所在的文件夹以 _ 开头），没有网址，访客调不到：别的函数可以 import 它，定时任务可以调用它（加 timer: true 来试）。"),
-            None => "草稿里没有这个函数：网址 /_fn/add 对应文件 _fn/add.js，先用 write_site_file 写出它。".into(),
+            None if !is_fn_path(rel) || last == DIR => format!("{path} 不是函数的网址：函数是 _fn 文件夹下的文件，网址是文件的路径去掉扩展名（_fn/add.js 的网址是 /_fn/add）。"),
+            None if last.contains('.') => format!("网址的最后一段“{last}”里有点，会被当成文件名，这样的网址永远不是函数：函数的网址不带扩展名，函数文件的名字里除了扩展名也不要有点。"),
+            None => format!("草稿里没有接这个网址的函数：找过 {}（.mjs、.ts 也算），都不在草稿里。先用 write_site_file 写出其中一个。", stems(rel).map(|at| format!("{at}.js")).collect::<Vec<_>>().join("、")),
         };
         return Ok(json!({ "path": path, "status": 404, "dry_run": true, "error": why }));
     };
@@ -667,8 +783,12 @@ pub(crate) fn trial(conn: &Connection, a: crate::tools::RunFunction) -> Result<V
         if member_id.is_some() || as_member.is_some() {
             return Err("timer: true 是环境自己在调用，没有会员：不要再给 member 或 member_id。".into());
         }
+        let sent: Vec<&str> = [("method", method.is_some()), ("query", query.is_some()), ("body", body.is_some()), ("headers", headers.is_some()), ("raw", raw.is_some())].iter().filter(|(_, given)| *given).map(|(name, _)| *name).collect();
+        if !sent.is_empty() {
+            return Err(format!("timer: true 是环境自己在调用，没有请求，函数只会收到 req.timer：不要再给 {}。", sent.join("、")));
+        }
         let call = Call { method: "TIMER".into(), path: path.to_string(), timer: Some(crate::timers::stamp(conn, "run_function", None)), ..Default::default() };
-        return Ok(done(run(conn, &name, &source, &call, true)));
+        return Ok(done(run(conn, uploads, &name, &source, &call, true)));
     }
     let member = match (member_id, as_member) {
         (Some(_), Some(_)) => return Err("member 和 member_id 只给一个：member_id 是已有的会员，member 是一个假想的会员。".into()),
@@ -700,5 +820,5 @@ pub(crate) fn trial(conn: &Connection, a: crate::tools::RunFunction) -> Result<V
     }
     let body = body.unwrap_or_else(|| if raw.is_empty() { Value::Null } else { serde_json::from_str(&raw).unwrap_or_else(|_| json!(raw)) });
     let call = Call { method: method.as_deref().unwrap_or("GET").to_ascii_uppercase(), path: path.to_string(), query, body, member, headers, raw, ip: "127.0.0.1".into(), timer: None };
-    Ok(done(run(conn, &name, &source, &call, true)))
+    Ok(done(run(conn, uploads, &name, &source, &call, true)))
 }

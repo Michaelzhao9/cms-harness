@@ -155,7 +155,7 @@ pub fn set(conn: &Connection, actor: &Actor, name: &str, title: Option<String>, 
     }
     if let Some(e) = enter {
         let e = e.trim().to_string();
-        crate::rules::check_member(&e).map_err(|why| format!("端的进门条件（enter）“{e}”写得不对：{why}"))?;
+        crate::rules::check_member(conn, &e).map_err(|why| format!("端的进门条件（enter）“{e}”写得不对：{why}"))?;
         ends[at].enter = e;
     }
     if ends[at].enter != "public" && !crate::members::login_enabled(conn, true) {

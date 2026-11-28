@@ -545,3 +545,16 @@ async fn the_fit_page_is_in_english_for_an_admin_who_reads_english() {
     let left: Vec<String> = env.replace("测试站", "").replace("语言 / Language", "").replace(">中文<", "><").split(['<', '>', '"']).filter(|piece| piece.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))).map(String::from).collect();
     assert_eq!(left, Vec::<String>::new(), "the environment page still shows Chinese");
 }
+
+#[test]
+fn an_end_that_is_only_an_api_has_no_home_page_to_miss() {
+    let app = app();
+    ok(&app, &builder(), "set_end", json!({ "name": "devices", "title": "设备接口", "note": "x" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "devices/_fn/ping.js", "note": "x", "content": "export default function () { return { ok: true }; }" }));
+    let check = ok(&app, &reader(), "check_end", json!({ "end": "devices" }));
+    assert!(!has(&check, "entry", "index.html"), "{check}");
+    assert!(check["notes"].to_string().contains("函数"), "it says why there is no page to look at: {check}");
+    // An end with nothing in it at all is still missing its home page.
+    ok(&app, &builder(), "set_end", json!({ "name": "empty", "title": "空", "note": "x" }));
+    assert!(has(&ok(&app, &reader(), "check_end", json!({ "end": "empty" })), "entry", "index.html"));
+}

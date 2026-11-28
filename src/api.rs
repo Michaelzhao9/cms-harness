@@ -113,6 +113,7 @@ async fn submit(State(app): State<Shared>, Path(c): Path<String>, peer: Option<a
             crate::access::Viewer::Member(id) => crate::access::Submitter::Member(id),
             _ => crate::access::Submitter::Public(client),
         };
+        crate::media::check_sent(&app, &conn, &c, &data)?;
         crate::access::submit(&conn, &c, &data, &who)
     })
     .await;
@@ -135,7 +136,12 @@ async fn change(State(app): State<Shared>, Path((c, id)): Path<(String, String)>
         Ok(Value::Object(o)) => Value::Object(o),
         _ => return error_response(StatusCode::BAD_REQUEST, "请提交一个 JSON 对象，里面只放要改的字段，例如 {\"name\": \"小王\"}。".into()),
     };
-    written(app, id, peer, h, move |conn, id, who| crate::access::update(conn, &c, id, &data, who)).await
+    let a = app.clone();
+    written(app, id, peer, h, move |conn, id, who| {
+        crate::media::check_sent(&a, conn, &c, &data).map_err(|e| (crate::access::Refusal::Invalid, e))?;
+        crate::access::update(conn, &c, id, &data, who)
+    })
+    .await
 }
 
 /// `DELETE /api/v1/content/<collection>/<id>`: a member removes a record, when the `delete` rule allows it.
@@ -234,14 +240,24 @@ fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(Stri
         return (false, Err((StatusCode::UNAUTHORIZED, format!("集合“{name}”{why}：请登录，或在 Authorization 头里带上有效的 Bearer 密钥。"))));
     };
     let run = move || -> Result<Value, Fail> {
-        let (mut q, expand) = query::parse_params(&def, params).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        // `total=false`: the list is not counted (a collection's own field called total keeps the name).
+        let uncounted = def.field("total").is_none() && params.iter().any(|(k, v)| k == "total" && v == "false");
+        let params: Vec<(String, String)> = params.iter().filter(|(k, _)| !(uncounted && k == "total")).cloned().collect();
+        let (mut q, expand) = query::parse_params(&def, &params).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         scope.apply(&mut q);
         if let Some(id) = id {
             q.filters.push(("id".into(), query::Op::Eq, json!(id)));
         } else if def.single {
             q.limit = 1;
         }
-        let (rows, total) = query::run(conn, &def, &q, true).map_err(db)?;
+        let (rows, total, more) = if uncounted {
+            let (rows, more) = query::page(conn, &def, &q, true).map_err(db)?;
+            (rows, None, more)
+        } else {
+            let (rows, total) = query::run(conn, &def, &q, true).map_err(db)?;
+            let more = q.offset + (rows.len() as i64) < total;
+            (rows, Some(total), more)
+        };
         let mut items = vec![];
         for r in rows {
             let mut item = r.doc;
@@ -254,8 +270,10 @@ fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(Stri
             items.pop().ok_or_else(|| not_found(format!("集合“{name}”里没有已发布的记录 {}。", id.unwrap_or_default())))
         } else if def.single {
             items.pop().ok_or_else(|| not_found(format!("单例集合“{name}”还没有已发布的记录。")))
+        } else if let Some(total) = total {
+            Ok(json!({ "items": items, "total": total, "more": more }))
         } else {
-            Ok(json!({ "items": items, "total": total }))
+            Ok(json!({ "items": items, "more": more }))
         }
     };
     (public, run())

@@ -134,7 +134,12 @@ fn a_long_job_works_in_slices_and_a_failed_run_is_on_record() {
     run_due(&app, T0);
     assert_eq!(run_due(&app, T0 + 60 * MIN), 1);
     assert_eq!(lines(&app).len(), 5, "twenty slices in one round, each a transaction of its own");
+    // What the list says of it: how long the round took, and that it had work left when the round ran out.
+    let last = &listed(&app, "clean")["last_run"];
+    assert!(last["ms"].as_u64().is_some() && last["slices"] == 20 && last["unfinished"] == true, "{last}");
     assert_eq!(run_due(&app, T0 + 60 * MIN + 30), 1, "a job that asked for more goes on in the next round");
+    let last = &listed(&app, "clean")["last_run"];
+    assert!(last["slices"] == 6 && last["unfinished"] == false, "five records and the slice that found none: {last}");
     assert!(lines(&app).is_empty());
     assert_eq!(run_due(&app, T0 + 61 * MIN), 0, "and rests once it says it is done");
     assert_eq!(listed(&app, "clean")["last_run"]["failed"], false);

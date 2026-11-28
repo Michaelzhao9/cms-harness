@@ -198,7 +198,7 @@ async fn publishing_checks_a_detail_template_as_the_page_of_a_record() {
     assert!(fetch(&app, "/products/snare").await.2.contains("128"), "what the check passed is what is live");
 
     // A detail template that breaks on its records still stops the publish, by name.
-    write(&app, "products/_item.html", "<h1>{{ item.name }}</h1><b>{{ item.weight|money(\"CNY\") }}</b>");
+    write(&app, "products/_item.html", "<h1>{{ item.name }}</h1><b>{{ (item.weight * 2)|money(\"CNY\") }}</b>");
     let e = err(&app, &builder(), "publish", json!({ "note": "改坏了" }));
     assert!(e.contains("file:products/_item.html"), "{e}");
 }

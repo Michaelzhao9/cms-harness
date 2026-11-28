@@ -232,13 +232,15 @@ async fn a_function_does_not_go_live_without_what_it_imports() {
     publish_all(&app);
     assert_eq!(get_fn(&app, "/_fn/halve?n=8").await.1, 4);
 
-    // Nor is a module taken away from under a live function.
+    // Nor is a module taken away from under a function: not in the drafts, while one of them imports it…
+    let e = err(&app, &builder(), "delete_site_file", json!({"path": "_fn/_lib.js", "note": "删掉"}));
+    assert!(e.contains("_fn/halve.js") && e.contains("_fn/_lib.js"), "{e}");
+    // …and not from under the live one, once the draft has stopped importing it.
+    file(&app, "_fn/halve.js", "export default (req) => Number(req.query.n) / 2");
     ok(&app, &builder(), "delete_site_file", json!({"path": "_fn/_lib.js", "note": "删掉"}));
-    let e = err(&app, &builder(), "publish", json!({"note": "删模块"}));
+    let e = err(&app, &builder(), "publish", json!({"targets": ["file:_fn/_lib.js"], "note": "删模块"}));
     assert!(e.contains("_fn/halve.js") && e.contains("_fn/_lib.js"), "{e}");
     assert_eq!(get_fn(&app, "/_fn/halve?n=8").await.1, 4, "still working");
-    let r = try_fn(&app, json!({"path": "/_fn/halve", "query": {"n": "8"}}));
-    assert!(r["status"] == 500 && r["error"].as_str().unwrap().contains("_fn/_lib.js"), "the trial says what is missing: {r}");
 }
 
 #[test]

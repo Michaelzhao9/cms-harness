@@ -62,8 +62,11 @@ fn a_release_is_not_blocked_by_a_collection_it_did_not_touch() {
     app.conn().execute("UPDATE records SET published = '{\"author\": 9999}' WHERE id = ?1", [post]).unwrap();
     ok(&app, &editor(), "create_record", json!({ "collection": "news", "note": "n", "data": { "title": "A", "slug": "a" } }));
     assert_eq!(publish_all(&app)["published"].as_array().unwrap().len(), 1);
-    // The moment posts or people is touched, the dangling reference is reported.
+    // One more person breaks nobody's pointer either, so posts is not read again.
     rec(&app, "people", json!({ "name": "李" }));
+    publish_all(&app);
+    // Taking a person away is what could break one: posts is read, and the dangling reference is reported.
+    ok(&app, &editor(), "delete_record", json!({ "id": p, "note": "n" }));
     assert!(err(&app, &builder(), "publish", json!({ "note": "n" })).contains(&format!("record:{post}")));
 }
 

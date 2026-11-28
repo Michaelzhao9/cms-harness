@@ -14,6 +14,10 @@ pub const MIN_PASSWORD: usize = 10;
 const MAX_SIGNUPS_PER_HOUR: i64 = 10;
 pub const BAD_LOGIN: &str = "邮箱或密码不正确。";
 pub const LOCKED: &str = "尝试次数太多，请 15 分钟后再试。";
+/// Asked of something only a logged-in member may do, by a request that brings no live session.
+pub const NOT_LOGGED_IN: &str = "请先登录。";
+/// A password change whose old password was wrong.
+pub const WRONG_PASSWORD: &str = "原密码不正确。";
 /// The name the built-in pseudo-collection of members goes by in `set_view`. It starts with `_`, which no real
 /// collection name may, so it never collides with a collection called `members`.
 pub const MEMBERS: &str = "_members";
@@ -168,6 +172,16 @@ pub struct Attempt {
     rows: [i64; 2],
     /// How long the caller holds this attempt before it checks the password (see `auth::attempt`).
     pub wait: std::time::Duration,
+    /// The browser logged in to this account before (`auth::device_turn`): it did not wait in the email's line.
+    pub known: bool,
+    device: Option<String>,
+}
+
+impl Attempt {
+    /// The account this attempt is on, as `auth::remember_device` names it.
+    pub fn who(&self) -> Option<String> {
+        self.found.as_ref().map(|(id, _, _)| format!("member:{id}"))
+    }
 }
 
 /// Checks the limits and counts this attempt as a failure up front, so concurrent attempts are all counted;
@@ -175,19 +189,33 @@ pub struct Attempt {
 /// address is locked out after its own failures, an email is only ever slowed. Wait `Attempt::wait` and verify
 /// outside the database lock in between.
 pub fn login_begin(conn: &Connection, email: &str, client: &str) -> Result<Attempt, String> {
+    login_begin_known(conn, email, client, None)
+}
+
+/// `login_begin`, from a browser that presents the token it was left the last time it logged in (`device`): when
+/// the token is this member's, the limits on strangers are not in its way (`auth::device_turn`).
+pub fn login_begin_known(conn: &Connection, email: &str, client: &str, device: Option<&str>) -> Result<Attempt, String> {
     conn.execute("DELETE FROM member_attempts WHERE at <= datetime('now', '-1 hour')", []).map_err(db)?;
     let email = auth::normalize_email(email);
     let (email_key, client_key) = (format!("login:email:{email}"), format!("login:ip:{client}"));
-    let (rows, wait) = match auth::attempt(conn, "member_attempts", &email_key, &client_key).map_err(db)? {
-        auth::Turn::Go { rows, wait } => (rows, wait),
-        auth::Turn::Locked => return Err(LOCKED.into()),
-        auth::Turn::Busy => return Err(auth::BUSY.into()),
-    };
-    let found = conn
+    let found: Option<(i64, String, String)> = conn
         .query_row("SELECT id, password_hash, status FROM members WHERE email = ?1", [&email], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()
         .map_err(db)?;
-    Ok(Attempt { found, rows, wait })
+    let device = match &found {
+        Some((id, _, _)) => auth::device_turn(conn, &format!("member:{id}"), device).map_err(db)?,
+        None => None,
+    };
+    let (rows, wait) = match &device {
+        Some(_) => ([0, 0], std::time::Duration::ZERO),
+        None => match auth::attempt(conn, "member_attempts", &email_key, &client_key).map_err(db)? {
+            auth::Turn::Go { rows, wait } => (rows, wait),
+            auth::Turn::Locked => return Err(LOCKED.into()),
+            auth::Turn::Busy => return Err(auth::BUSY.into()),
+            auth::Turn::Crowded => return Err(auth::CROWDED.into()),
+        },
+    };
+    Ok(Attempt { found, rows, wait, known: device.is_some(), device })
 }
 
 /// The hash to verify against when the email is unknown, so both failures take the same time.
@@ -204,10 +232,19 @@ pub fn login_finish(conn: &Connection, email: &str, attempt: Attempt, ok: bool) 
         Some((id, _, status)) if ok && status == "active" => {
             conn.execute("DELETE FROM member_attempts WHERE key = ?1 OR rowid IN (?2, ?3)", params![format!("login:email:{email}"), attempt.rows[0], attempt.rows[1]])
                 .map_err(db)?;
+            if let Some(device) = &attempt.device {
+                auth::device_ok(conn, device).map_err(db)?;
+            }
             open_session(conn, id)
         }
-        Some((_, _, status)) if ok && status != "active" => Err("这个账号已被停用。".into()),
-        _ => Err(BAD_LOGIN.into()),
+        Some((_, _, status)) if ok && status != "active" => {
+            auth::failed(conn, "member_attempts", attempt.rows).map_err(db)?;
+            Err("这个账号已被停用。".into())
+        }
+        _ => {
+            auth::failed(conn, "member_attempts", attempt.rows).map_err(db)?;
+            Err(BAD_LOGIN.into())
+        }
     }
 }
 
@@ -216,6 +253,56 @@ pub fn login(conn: &Connection, email: &str, password: &str, client: &str) -> Re
     let attempt = login_begin(conn, email, client)?;
     let ok = auth::verify_password(attempt.found.as_ref().map_or(dummy_hash(), |f| f.1.as_str()), password);
     login_finish(conn, email, attempt, ok)
+}
+
+/// Ends every session of the member whose session `token` is, and forgets the browsers they are known by: a lost
+/// phone, a computer left logged in. How many sessions ended; None when `token` is no live session.
+pub fn logout_everywhere(conn: &Connection, token: &str) -> Result<Option<usize>, String> {
+    let Some(m) = from_token(conn, token) else { return Ok(None) };
+    let ended = conn.execute("DELETE FROM member_sessions WHERE member_id = ?1", [m.id]).map_err(db)?;
+    auth::forget_devices(conn, &format!("member:{}", m.id)).map_err(db)?;
+    Ok(Some(ended))
+}
+
+/// A member changing their password, under way (`password_begin`): whose, the hash the old password is checked
+/// against, and the attempt rows already counted for it.
+pub struct PasswordChange {
+    id: i64,
+    email: String,
+    pub hash: String,
+    rows: [i64; 2],
+    /// How long the caller holds this before it checks the old password (see `auth::attempt`).
+    pub wait: std::time::Duration,
+}
+
+/// A member changes their password from one of their sessions (`token`). The old password is asked under a
+/// login's limits and on the same counts, counted up front as a failure: a session in the wrong hands is no way
+/// to guess the password. Check the old password outside the database lock, then `password_finish`.
+pub fn password_begin(conn: &Connection, token: &str, client: &str) -> Result<PasswordChange, String> {
+    let Some(m) = from_token(conn, token) else { return Err(NOT_LOGGED_IN.into()) };
+    conn.execute("DELETE FROM member_attempts WHERE at <= datetime('now', '-1 hour')", []).map_err(db)?;
+    let (rows, wait) = match auth::attempt(conn, "member_attempts", &format!("login:email:{}", m.email), &format!("login:ip:{client}")).map_err(db)? {
+        auth::Turn::Go { rows, wait } => (rows, wait),
+        auth::Turn::Locked => return Err(LOCKED.into()),
+        auth::Turn::Busy => return Err(auth::BUSY.into()),
+        auth::Turn::Crowded => return Err(auth::CROWDED.into()),
+    };
+    let hash: String = conn.query_row("SELECT password_hash FROM members WHERE id = ?1", [m.id], |r| r.get(0)).map_err(db)?;
+    Ok(PasswordChange { id: m.id, email: m.email, hash, rows, wait })
+}
+
+/// Finishes a password change: `ok` says whether the old password was right, `new_hash` is the new one's. The
+/// session it was changed from goes on; every other one ends, and no browser is known for the member any more.
+pub fn password_finish(conn: &Connection, token: &str, change: PasswordChange, ok: bool, new_hash: &str) -> Result<(), String> {
+    if !ok {
+        auth::failed(conn, "member_attempts", change.rows).map_err(db)?;
+        return Err(WRONG_PASSWORD.into());
+    }
+    let PasswordChange { id, email, rows, .. } = change;
+    conn.execute("DELETE FROM member_attempts WHERE key = ?1 OR rowid IN (?2, ?3)", params![format!("login:email:{email}"), rows[0], rows[1]]).map_err(db)?;
+    conn.execute("UPDATE members SET password_hash = ?2 WHERE id = ?1", params![id, new_hash]).map_err(db)?;
+    conn.execute("DELETE FROM member_sessions WHERE member_id = ?1 AND token_hash != ?2", params![id, sha256_hex(token)]).map_err(db)?;
+    auth::forget_devices(conn, &format!("member:{id}")).map_err(db)
 }
 
 pub fn logout(conn: &Connection, token: &str) {
@@ -329,6 +416,7 @@ pub fn set_status(conn: &Connection, id: i64, status: &str) -> Result<Value, Str
         0 => return Err(format!("没有编号为 {id} 的用户。")),
         _ if status == "disabled" => {
             conn.execute("DELETE FROM member_sessions WHERE member_id = ?1", [id]).map_err(db)?;
+            auth::forget_devices(conn, &format!("member:{id}")).map_err(db)?;
         }
         _ => {}
     }

@@ -4,7 +4,7 @@
 use crate::auth::{Actor, Scope};
 use crate::changes::{self, Target};
 use crate::query::{self, Query};
-use crate::schema::{check_def, check_view, normalize, project, Action, CollectionDef, FieldDef, FieldType, ViewDef, MAX_NOTES};
+use crate::schema::{check_view, normalize, project, Action, CollectionDef, FieldDef, FieldType, ViewDef, MAX_NOTES};
 use crate::App;
 use crate::db::{Connection, OptionalExtension};
 use schemars::JsonSchema;
@@ -66,7 +66,7 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<NoArgs>("list_ends", Scope::Read, "列出这个环境里的端：第一个是网站本身（name 为空，网址 /），其余每个端是一个有名字的文件夹（文件写在 <name>/ 下，网址 /<name>/），带标题、谁能进（enter）、状态和文件数。"),
             spec::<SetEnd>("set_end", Scope::Structure, "新建或修改一个端（草稿，发布后生效）。不同的人要用不同的界面时（学生端、老师端、门店端），给每一种人建一个端：name 是它的文件夹名和网址（/<name>/），title 是给人看的名字，enter 是谁能进：public（默认）、members（登录的会员都能进）或一句只看会员的条件，比如 member.kind == 'teacher'（属性用 set_member_data 设）；没登录的访客会被带去登录，不符合条件的会员会被拒绝，端里的页面和函数不用自己检查。端的页面用 write_site_file 写在 <name>/ 下，比如 teacher/index.html。数据是整个环境共用的，各个端读写同一批集合。"),
             spec::<DeleteEnd>("delete_end", Scope::Structure, "删除一个端，连同它文件夹里的所有文件（草稿，发布后才真正删除）。"),
-            spec::<NoArgs>("list_timers", Scope::Read, "列出定时任务：名字、调用哪个函数（path）、多久一次（every_minutes，每天定点的还有 at 和 tz_offset_minutes）、状态，以及上一次运行的时间（UTC）和有没有出错（last_run；出错的原因用 function_log 看）。"),
+            spec::<NoArgs>("list_timers", Scope::Read, "列出定时任务：名字、调用哪个函数（path）、多久一次（every_minutes，每天定点的还有 at 和 tz_offset_minutes）、状态，以及上一次运行的时间（UTC）和有没有出错（last_run；出错的原因用 function_log 看）。last_run 里还有 ms（这一轮用了多少毫秒）、slices（这一轮调了几次，一轮最多 20 次）和 unfinished（这一轮用完了还没做完：一轮接一轮都是 true，说明活来得比做得快，要让每次多做一些，或者让它跑得更勤）。"),
             spec::<SetTimer>("set_timer", Scope::Structure, "新建或修改一个定时任务（草稿，发布后才开始跑）：让环境自己每隔一段时间调用一个函数，不用等访客来。到点要做的事用它：超时没付款的订单放回库存、每月结账、要分批做完的清理。path 是要调用的函数；不想让外面的人调到，就把文件放在名字以 _ 开头的文件夹里（_fn/_jobs/sweep.js，path 写 /_fn/_jobs/sweep）。every_minutes 是每隔多少分钟一次（最少 1）；每天定点跑的写 every_minutes: 1440，加上 at（\"03:00\"）和 tz_offset_minutes（北京时间 480）。函数被调用时 req.method 是 \"TIMER\"，req.timer 是 {name, due}（due 是这一次该跑的时间，UTC），没有会员，也不过端的门；时间、内存、读写次数的上限和事务规则与平时一样。一次做不完的事分批做：函数返回 {again: true} 会马上再被调用，一轮最多 20 次，还没做完的下一轮（约半分钟后）接着做。服务器停过以后，错过的不补跑，只跑一次。先用 run_function 加 timer: true 试。最多 20 个。"),
             spec::<DeleteTimer>("delete_timer", Scope::Structure, "删除一个定时任务（草稿，发布后才停止运行）。"),
             spec::<ListMembers>("list_members", Scope::Read, "列出网站的注册会员（不含密码）：可按状态 active/disabled 和关键词筛选。"),
@@ -155,8 +155,8 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
         "create_collection" => create_collection(conn, actor, parse(name, args)?),
         "update_collection" => update_collection(conn, actor, parse(name, args)?),
         "delete_collection" => delete_collection(conn, actor, parse(name, args)?),
-        "create_record" => create_record(conn, actor, &app.origin, parse(name, args)?),
-        "update_record" => update_record(conn, actor, &app.origin, parse(name, args)?),
+        "create_record" => create_record(app, conn, actor, parse(name, args)?),
+        "update_record" => update_record(app, conn, actor, parse(name, args)?),
         "delete_record" => delete_record(conn, actor, parse(name, args)?),
         "get_record" => get_record(conn, parse(name, args)?),
         "query_records" => query_records(conn, parse(name, args)?),
@@ -198,7 +198,7 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
             let a: CheckPage = parse(name, args)?;
             crate::check::page(app, conn, &a.path, a.member.as_ref())
         }
-        "run_function" => crate::func::trial(conn, parse(name, args)?),
+        "run_function" => crate::func::trial(conn, &app.data_dir.join("uploads"), parse(name, args)?),
         "function_log" => {
             let a: FunctionLog = parse(name, args)?;
             crate::func::log(conn, a.path.as_deref(), a.limit.unwrap_or(20))
@@ -306,7 +306,12 @@ struct CreateCollection {
     /// owner (the member who added it), members, or a condition such as
     /// "record.owner == member.id and data.status == record.status". In a condition: record.<field>, record.id,
     /// record.owner; member (logged in), member.id, member.email, member.name; data.<field> (what the record would
-    /// become); numbers, 'text', true, false, null; == != < <= > >=; and, or, not; brackets.
+    /// become); numbers, 'text', true, false, null; == != < <= > >=; and, or, not; brackets. A condition may look
+    /// past the record: exists(memberships, it.member == member.id and it.org == record.org) is true when a live
+    /// record of another collection (it) meets the inner condition (index the fields it compares); record.article.dept
+    /// follows a single relation field to the record it points at (data. and it. too); now and today are the time
+    /// and the date in UTC, to compare with a date field; record.status in ['open', 'pending']. These work in read,
+    /// create, update, delete and in the door of a surface (set_end's enter).
     update: Option<String>,
     /// Who may remove a live record from the site (DELETE /api/v1/content/<name>/<id>): the same rules as `update`.
     delete: Option<String>,
@@ -319,6 +324,11 @@ struct CreateCollection {
     group: Option<String>,
     /// Order in the admin nav, lowest first: follow the site's own navigation.
     position: Option<i64>,
+    /// Indexes over two or three fields together, in order, for lists of many records that compare the first
+    /// for equality and filter or sort by the next: [["org", "status"], ["org", "due"]] serves "org = 3 and status
+    /// = open" and "org = 3, newest due first". At most 5; single-value text, number, boolean, date, select and
+    /// relation fields. A field in one may be filtered and sorted on without an index of its own.
+    indexes: Option<Vec<Vec<String>>>,
     fields: Vec<FieldDef>,
     note: String,
 }
@@ -368,6 +378,8 @@ struct UpdateCollection {
     group: Option<String>,
     /// Order in the admin nav, lowest first.
     position: Option<i64>,
+    /// The collection's indexes over several fields, all of them (see create_collection); [] removes them.
+    indexes: Option<Vec<Vec<String>>>,
     add_fields: Option<Vec<FieldDef>>,
     change_fields: Option<Vec<FieldChange>>,
     remove_fields: Option<Vec<String>>,
@@ -440,7 +452,7 @@ fn check_targets(conn: &Connection, def: &CollectionDef) -> Result<(), String> {
 }
 
 fn save_collection(conn: &Connection, actor: &Actor, def: &CollectionDef, note: &str) -> Result<Value, String> {
-    check_def(def)?;
+    crate::schema::check_def_in(conn, def)?;
     check_targets(conn, def)?;
     changes::save_definition(conn, actor, def, note)?;
     Ok(json!({ "name": def.name, "status": changes::collection_status(conn, &def.name)? }))
@@ -463,6 +475,7 @@ fn create_collection(conn: &Connection, actor: &Actor, a: CreateCollection) -> R
         untranslated: a.untranslated,
         group: a.group.map(|g| g.trim().to_string()).filter(|g| !g.is_empty()),
         position: a.position,
+        indexes: a.indexes.unwrap_or_default(),
     };
     let taken = conn
         .query_row("SELECT 1 FROM collections WHERE name = ?1", [&def.name], |_| Ok(()))
@@ -515,6 +528,9 @@ fn update_collection(conn: &Connection, actor: &Actor, a: UpdateCollection) -> R
     if let Some(g) = a.group {
         def.group = Some(g.trim().to_string()).filter(|g| !g.is_empty());
     }
+    if let Some(indexes) = a.indexes {
+        def.indexes = indexes;
+    }
     if let Some(p) = a.position {
         def.position = Some(p);
     }
@@ -550,6 +566,8 @@ fn update_collection(conn: &Connection, actor: &Actor, a: UpdateCollection) -> R
             .ok_or_else(|| format!("字段“{n}”不存在：无法删除，请检查字段名。"))?;
         def.fields.remove(i);
     }
+    // An index over a field that goes goes with it.
+    def.indexes.retain(|fields| !fields.iter().any(|f| removed.contains(f)));
     let affected = changes::affected_by_removal(conn, &a.name, &removed)?;
     if affected > 0 && a.confirm != Some(affected) {
         return Err(format!(
@@ -825,16 +843,17 @@ fn translation_status(conn: &Connection, a: TranslationStatus) -> Result<Value, 
     Ok(json!(out))
 }
 
-fn create_record(conn: &Connection, actor: &Actor, origin: &str, a: CreateRecord) -> Result<Value, String> {
+fn create_record(app: &App, conn: &Connection, actor: &Actor, a: CreateRecord) -> Result<Value, String> {
     let note = check_note(&a.note)?;
     let def = changes::effective_def(conn, &a.collection)?;
     if def.single && changes::record_count(conn, &a.collection)? > 0 {
         return Err(format!("集合“{}”是单例集合，已经有一条记录：请用 update_record 修改它。", a.collection));
     }
     let doc = crate::schema::fill_defaults(&def, normalize(&def, &json!({}), &a.data)?)?;
+    crate::media::check_fields(&app.data_dir.join("uploads"), &def, &a.data)?;
     changes::check_unique(conn, &def, None, &doc, false)?;
     check_relations(conn, &def, &doc)?;
-    let doc = own_links(conn, origin, &def, doc);
+    let doc = own_links(conn, &app.origin, &def, doc);
     let id = changes::insert_record(conn, actor, &a.collection, &doc, note)?;
     let slug = match a.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => crate::routes::rename(conn, &a.collection, id, s).map(|_| s.to_string())?,
@@ -843,7 +862,7 @@ fn create_record(conn: &Connection, actor: &Actor, origin: &str, a: CreateRecord
     Ok(json!({ "id": id, "slug": slug, "status": load_record(conn, id)?.status() }))
 }
 
-fn update_record(conn: &Connection, actor: &Actor, origin: &str, a: UpdateRecord) -> Result<Value, String> {
+fn update_record(app: &App, conn: &Connection, actor: &Actor, a: UpdateRecord) -> Result<Value, String> {
     let note = check_note(&a.note)?;
     let row = load_record(conn, a.id)?;
     if row.status() == "deleting" {
@@ -859,7 +878,8 @@ fn update_record(conn: &Connection, actor: &Actor, origin: &str, a: UpdateRecord
         }
         (None, None) => json!({}),
     };
-    let doc = own_links(conn, origin, &def, normalize(&def, &base, &a.data)?);
+    let doc = own_links(conn, &app.origin, &def, normalize(&def, &base, &a.data)?);
+    crate::media::check_fields(&app.data_dir.join("uploads"), &def, &a.data)?;
     changes::check_unique(conn, &def, Some(a.id), &doc, false)?;
     check_relations(conn, &def, &a.data)?;
     changes::save_draft(conn, actor, &Target::Record(a.id), &doc, note)?;
@@ -1663,6 +1683,7 @@ fn delete_site_file(conn: &Connection, actor: &Actor, a: DeleteSiteFile) -> Resu
     if site_file(conn, &a.path)?.is_none() || file_status(conn, &a.path)? == "deleting" {
         return Err(no_file(&a.path));
     }
+    crate::func::check_unused(conn, &a.path)?;
     changes::mark_deleted(conn, actor, &Target::File(a.path.clone()), note)?;
     Ok(json!({ "path": a.path, "status": file_status(conn, &a.path)? }))
 }

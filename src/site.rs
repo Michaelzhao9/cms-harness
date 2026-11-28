@@ -27,6 +27,8 @@ pub const MAX_BUNDLE_BYTES: usize = 50 << 20;
 /// The page of a folder that answers every address in it no file answers, with a 200: a project that routes
 /// itself in the browser (`/shop/orders/12` is drawn by `shop/index.html`'s script) keeps a copy of its home here.
 pub const FALLBACK: &str = "200.html";
+/// What a page depends on when a rule it read by asks the time: such a page is drawn every time.
+pub const CLOCK: &str = "clock";
 
 fn ext(path: &str) -> &str {
     path.rsplit_once('.').map_or("", |(_, e)| e)
@@ -313,16 +315,11 @@ pub fn language_groups(conn: &Connection, langs: &crate::langs::Languages) -> Re
 /// record pages. The sitemap and the static export list these.
 pub fn public_paths(conn: &Connection) -> Result<Vec<(String, Option<String>)>, String> {
     let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
-    let mut stmt = conn.prepare("SELECT path, published FROM site_files WHERE published IS NOT NULL AND path LIKE '%.html' ORDER BY path").map_err(fail)?;
-    let files: Vec<(String, String)> = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .map_err(fail)?
-        .filter_map(|r| r.ok())
-        .map(|(p, j)| (p, serde_json::from_str::<String>(&j).unwrap_or_default()))
-        .collect();
-    let used: std::collections::HashSet<String> = files.iter().flat_map(|(_, src)| referenced(src)).collect();
+    let mut stmt = conn.prepare("SELECT path FROM site_files WHERE published IS NOT NULL AND path LIKE '%.html' ORDER BY path").map_err(fail)?;
+    let files: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(fail)?.filter_map(|r| r.ok()).collect();
+    let used = pulled_in(conn, Mode::Live)?;
     let mut urls: Vec<(String, Option<String>)> = vec![];
-    for (path, _) in &files {
+    for path in &files {
         let hidden = path.split('/').any(|seg| seg.starts_with('_')) || path == "404.html" || path.rsplit('/').next() == Some(FALLBACK) || path.starts_with("account/");
         if hidden || used.contains(path) {
             continue;
@@ -366,6 +363,19 @@ pub fn referenced(src: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The templates other templates pull in, as `mode` sees the site: a layout, a fragment. Such a file is drawn as
+/// part of each page that pulls it in, with the values it gets there. The publish check, the per-surface check
+/// and the sitemap do not take it for a page of its own; nor does the site, asked for one by its own address,
+/// when it cannot be drawn alone (`web::site`).
+pub fn pulled_in(conn: &Connection, mode: Mode) -> Result<std::collections::HashSet<String>, String> {
+    let sql = match mode {
+        Mode::Live => "SELECT published FROM site_files WHERE published IS NOT NULL AND path LIKE '%.html'",
+        Mode::Preview => "SELECT coalesce(draft, published) FROM site_files WHERE draft_deleted = 0 AND coalesce(draft, published) IS NOT NULL AND path LIKE '%.html'",
+    };
+    let sources: Vec<String> = conn.prepare(sql).and_then(|mut s| s.query_map([], |r| r.get(0))?.collect()).map_err(|e| format!("读取站点文件失败：{e}"))?;
+    Ok(sources.iter().flat_map(|json| referenced(&serde_json::from_str::<String>(json).unwrap_or_default())).collect())
 }
 
 /// The default `robots.txt`: everything but the system's own paths, and where the sitemap is.
@@ -522,11 +532,24 @@ impl Server<'_> {
         }
     }
 
+    /// What a read rule makes the page depend on beyond the collection it lists. The other collections it looked
+    /// into: when they change the page is drawn again, or it would go on showing what the rule no longer lets
+    /// through. And the time, when the rule asks it: such a page changes with no change in the data, so it is
+    /// marked and a marked page is not kept in the page cache.
+    fn rule_deps(&mut self, scope: &crate::access::Scope) {
+        let crate::access::Scope::Rule(rule) = scope else { return };
+        self.deps.extend(rule.reads.iter().map(|c| format!("c:{c}")));
+        if rule.by_clock {
+            self.deps.insert(CLOCK.into());
+        }
+    }
+
     /// How many records `collection()` would list without a limit: for page numbers. Records hidden in the page's
     /// language (a collection set to hide untranslated ones) are still counted.
     fn count(&mut self, name: &str, filter: &Value) -> Result<i64, String> {
         use crate::query::{Query, Status};
         let Some((def, scope)) = visible_scope(self.conn, self.mode, name, self.viewer, self.member.as_ref())? else { return Ok(0) };
+        self.rule_deps(&scope);
         let filters = if filter.is_null() { vec![] } else { crate::query::parse_filter(&def, filter)? };
         let live = self.mode == Mode::Live;
         let status = if live { vec![] } else { vec![Status::Draft, Status::Changed, Status::Published] };
@@ -544,6 +567,7 @@ impl Server<'_> {
                 _ => Err(format!("集合“{name}”不存在、没有上线或不公开，网站读不到它。")),
             };
         };
+        self.rule_deps(&scope);
         let mut filters = if filter.is_null() { vec![] } else { crate::query::parse_filter(&def, filter)? };
         if let Some(id) = id {
             filters.push(("id".into(), Op::Eq, json!(id)));
@@ -780,10 +804,14 @@ fn render_thread(asker: Asker, mode: Mode, page: &str, ctx: Value) -> Result<Str
         Ok(minijinja::Value::from_safe_string(tag))
     });
     let page_lang = |state: &minijinja::State| state.lookup("lang").and_then(|l| l.as_str().map(String::from)).unwrap_or_else(|| "zh".into());
-    env.add_filter("date", move |state: &minijinja::State, value: String| crate::langs::format_date(&value, &page_lang(state)));
-    env.add_filter("number", move |state: &minijinja::State, value: f64, decimals: Option<usize>| crate::langs::format_number(value, &page_lang(state), decimals.unwrap_or(0)));
-    env.add_filter("money", move |state: &minijinja::State, value: f64, currency: Option<String>| {
-        crate::langs::format_money(value, currency.as_deref().unwrap_or("CNY"), &page_lang(state))
+    // Given nothing (a field left empty, an attribute this member lacks) they give nothing, as the value itself
+    // would without a filter; a value of the wrong type is still an error.
+    env.add_filter("date", move |state: &minijinja::State, value: Option<String>| value.map(|v| crate::langs::format_date(&v, &page_lang(state))).unwrap_or_default());
+    env.add_filter("number", move |state: &minijinja::State, value: Option<f64>, decimals: Option<usize>| {
+        value.map(|v| crate::langs::format_number(v, &page_lang(state), decimals.unwrap_or(0))).unwrap_or_default()
+    });
+    env.add_filter("money", move |state: &minijinja::State, value: Option<f64>, currency: Option<String>| {
+        value.map(|v| crate::langs::format_money(v, currency.as_deref().unwrap_or("CNY"), &page_lang(state))).unwrap_or_default()
     });
     let a = asker.clone();
     env.set_loader(move |name| {
@@ -1066,9 +1094,7 @@ pub fn check_live(conn: &Connection, problems: &mut Vec<String>) -> Result<(), S
     let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
     let mut stmt = conn.prepare("SELECT path FROM site_files WHERE published IS NOT NULL ORDER BY path").map_err(fail)?;
     let paths: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
-    let mut stmt = conn.prepare("SELECT published FROM site_files WHERE published IS NOT NULL AND path LIKE '%.html'").map_err(fail)?;
-    let sources: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
-    let pulled_in: std::collections::HashSet<String> = sources.iter().flat_map(|json| referenced(&serde_json::from_str::<String>(json).unwrap_or_default())).collect();
+    let pulled_in = pulled_in(conn, Mode::Live)?;
     let ends = crate::ends::load(conn, false);
     let record_pages = crate::routes::routable_public(conn);
     for path in paths {
@@ -1111,8 +1137,9 @@ pub fn check_live(conn: &Connection, problems: &mut Vec<String>) -> Result<(), S
             renders(ctx)
         } else if is_script(&path) {
             let source = file(conn, Mode::Live, &path)?.unwrap_or_default();
-            // A function goes live with everything it imports, or not at all.
-            transpile(&path, &source).and_then(|js| if crate::func::is_fn_path(&path) { crate::func::modules(conn, Mode::Live, &path, &js).map(|_| ()) } else { Ok(()) })
+            // A function goes live with everything it imports, each exporting what the others import from it, or
+            // not at all.
+            transpile(&path, &source).and_then(|js| if crate::func::is_fn_path(&path) { crate::func::modules(conn, Mode::Live, &path, &js).and_then(|all| crate::func::link(&path, &js, &all)) } else { Ok(()) })
         } else {
             continue;
         };

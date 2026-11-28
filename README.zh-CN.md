@@ -278,7 +278,7 @@ export default function (req) {
 }
 ```
 
-- 数据：`db.query(集合, {filter, sort, limit, offset, search, owner})`、`db.get(集合, 编号)`、`db.create(集合, 数据)`、`db.update(集合, 编号, 数据)`、`db.delete(集合, 编号)`。读写的是线上的数据，写入立即生效，和别的写入一样要通过字段校验，历史里记在 `fn:<文件>` 名下。函数不受集合访问规则的限制：谁能做什么，由函数自己判断。
+- 数据：`db.query(集合, {filter, sort, limit, offset, search, owner})`、`db.get(集合, 编号)`、`db.create(集合, 数据)`、`db.update(集合, 编号, 数据)`、`db.delete(集合, 编号)`。`db.query` 返回 `{items, total, more}`；传 `total: false` 就不数总数，返回 `{items, more}`，集合很大时快得多。读写的是线上的数据，写入立即生效，和别的写入一样要通过字段校验，历史里记在 `fn:<文件>` 名下。函数不受集合访问规则的限制：谁能做什么，由函数自己判断。
 - 汇总：`db.aggregate(集合, {filter, group_by, sum, avg, min, max})`。分组时一次列 100 组（`group_limit` 最多 1000），`group_total` 是一共有多少组，没列完用 `group_offset` 接着取。
 - 通知：`notify("库存不足：" + item)` 发到 **设置 → 通知** 里接好的群，一次运行最多 5 条；运行不算数（出错、试运行）就不发。
 - 回答：返回值就是 JSON；要别的状态码用 `reply(状态码, 内容)`。
@@ -301,11 +301,14 @@ export default function (req) {
 每个集合可以设定：
 - 谁能看（`read`）：`public` 所有人、`members` 登录会员、`owner` 每个会员只看自己的、`private` 只有后台和接口密钥（默认），或一句条件，比如 `record.open == true or record.owner == member.id`。条件同时是列表的过滤器：每个人的列表、总数里只有自己能看的那些。搜索不按条件过滤：用条件来读的集合，访客和会员一律搜不到（只有接口密钥搜得到），它的记录也没有自己的页面。
 - 谁能从网站提交（`create`）：`none`（默认）、`members`、`public`，或一句条件，比如 `member.kind == 'student' and data.class == member.class`。提交的内容直接上线并记下提交人，后台显示“N 条新”。网站表单提交到 `POST /<集合>/new`，接口用 `POST /api/v1/content/<集合>`。
+- 规则还能往别处看（读、增、改、删的规则和端的进门条件都能用）：`exists(memberships, it.member == member.id and it.org == record.org)` 是“另一个集合里有一条线上记录满足条件”，成员关系这类事就这样写；`record.article.dept` 沿单值的关联字段取对方的字段；`now`、`today` 是现在的时间和日期（UTC），和日期字段比；`record.status in ['open', 'pending']`。一条规则最多往别处看 4 次；按时间读的页面不进缓存。
 - 谁能从网站修改（`update`）和删除（`delete`）已有的记录：`none`（默认）、`owner`（提交它的会员）、`members`，或一句条件，比如 `record.owner == member.id and data.status == record.status`。条件里能用 `record.字段`、`record.id`、`record.owner`、`member`（已登录）、`member.id`、`member.email`、`member.name`、`data.字段`（改完之后的样子），以及 `== != < <= > >=`、`and or not` 和括号。修改和删除直接生效，历史里留着原来的内容。接口用 `PATCH` 和 `DELETE /api/v1/content/<集合>/<编号>`。
 
 会员可以带属性（`kind: teacher`、`class: 3`），由搭建者在「用户管理」里或用 `set_member_data` 设置，会员自己改不了。系统不给属性任何含义：规则里写 `member.kind`，端的进入条件写 `member.kind == 'teacher'`，页面和函数里也读得到。
 
-小程序、手机和桌面应用没有 cookie：登录或注册时带上 `"session": "token"`，回答里就有一个令牌，之后的请求放在 `Authorization: Bearer <令牌>` 里。
+小程序、手机和桌面应用没有 cookie：登录或注册时带上 `"session": "token"`，回答里就有一个令牌，之后的请求放在 `Authorization: Bearer <令牌>` 里。登录的回答里还可能有 `device`：存起来，下次登录时作为 `"device"` 一起发回来，这样即使很多人在猜同一个邮箱的密码，这次登录也不会被挡住。
+
+会员自己管自己的账号（网页里的脚本和应用都一样，带着会员的 cookie 或令牌）：`POST /api/v1/members/logout` 退出这一处；带上 `{"everywhere": true}` 就退出所有设备（手机丢了、在别人电脑上忘了退出）。`POST /api/v1/members/password` 带 `{"password": 原密码, "new_password": 新密码}` 改密码，新密码至少 10 个字符；原密码猜错和登录输错算在一起，改完以后除了这一处，其它地方都要重新登录。
 
 集合还可以放进一个 `group`（网站的栏目）并设 `position`：后台导航按这个顺序排列，每个分组可以折叠。
 </details>
@@ -313,7 +316,7 @@ export default function (req) {
 <details>
 <summary><b>通知（Webhook）</b></summary>
 
-**设置 → 通知**（只有搭建者看得到）里贴一个 Webhook 地址，勾上什么时候发：有人提交了内容、发布了修改、有新会员注册、函数里的 `notify()`。它是哪一种，从地址上认：
+**设置 → 通知**（只有搭建者看得到）里贴一个 Webhook 地址，勾上什么时候发：有人提交了内容、发布了修改、有新会员注册、函数里的 `notify()`、定时任务出错了（开始出错时说一次，不是每次到点都说）。它是哪一种，从地址上认：
 
 - 飞书（`open.feishu.cn`、`open.larksuite.com`）：发一条文字消息；机器人开了“签名校验”就把密钥也填上。
 - 企业微信（`qyapi.weixin.qq.com`）：发一条文字消息。
@@ -339,9 +342,10 @@ export default function (req) {
 | `字段__ne` `__gt` `__gte` `__lt` `__lte` `__contains` | 不等于、大于、大于等于、小于、小于等于、包含 |
 | `sort=字段`、`sort=-字段` | 排序，`-` 表示倒序 |
 | `limit`、`offset` | 分页，`limit` 为 1 到 100 |
+| `total=false` | 不数总数：回答里只有 `more`（后面还有没有）。记录很多时列表快得多 |
 | `expand=字段` | 把关联字段展开成目标记录 |
 
-只有声明了 `index` 或 `unique` 的字段能用来筛选和排序。
+只有声明了 `index` 或 `unique` 的字段能用来筛选和排序。数据多、又常常按两三个字段一起查的集合，可以在定义里加 `indexes`（比如 `[["org", "status"], ["org", "due"]]`，最多 5 个）：“org 等于某值、再按 status 筛或按 due 排”的列表就顺着它读，不用先取出一大批再排序。放进 `indexes` 的字段也能用来筛选和排序。
 </details>
 
 <details>

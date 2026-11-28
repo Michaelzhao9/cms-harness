@@ -20,8 +20,18 @@ use serde_json::{json, Value};
 /// handled (`due`, Unix seconds), whether its job asked to go on (`more`), and how its last run went.
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS timer_runs(name TEXT PRIMARY KEY, plan TEXT NOT NULL, due INTEGER NOT NULL,
-  more INTEGER NOT NULL DEFAULT 0, ran_at TEXT, failed INTEGER NOT NULL DEFAULT 0);
+  more INTEGER NOT NULL DEFAULT 0, ran_at TEXT, failed INTEGER NOT NULL DEFAULT 0, ms INTEGER, slices INTEGER);
 ";
+
+/// A database from before the last run's length was kept (`ms`, `slices`): the columns are added.
+pub fn upgrade(conn: &Connection) -> crate::db::Result<()> {
+    for column in ["ms", "slices"] {
+        if !conn.has_column("timer_runs", column)? {
+            conn.execute(&format!("ALTER TABLE timer_runs ADD COLUMN {column} INTEGER"), [])?;
+        }
+    }
+    Ok(())
+}
 
 /// The drafted option holding the list.
 pub const KEY: &str = "timers";
@@ -92,13 +102,18 @@ fn save(conn: &Connection, actor: &Actor, timers: &[Timer], note: &str) -> Resul
 pub fn list(conn: &Connection) -> Result<Value, String> {
     let (live, now) = (load(conn, false), load(conn, true));
     let row = |t: &Timer, status: &str| {
-        let last: Option<(String, bool)> = conn
-            .query_row("SELECT ran_at, failed FROM timer_runs WHERE name = ?1 AND ran_at IS NOT NULL", [&t.name], |r| Ok((r.get(0)?, r.get(1)?)))
+        // How long its last round took, how many times its job was called in it, and whether it still had work
+        // when the round ran out (`unfinished`: a job that is so round after round is falling behind).
+        let last: Option<Value> = conn
+            .query_row("SELECT ran_at, failed, ms, slices, more FROM timer_runs WHERE name = ?1 AND ran_at IS NOT NULL", [&t.name], |r| {
+                Ok(json!({ "at": r.get::<_, String>(0)?, "failed": r.get::<_, bool>(1)?, "ms": r.get::<_, Option<i64>>(2)?,
+                    "slices": r.get::<_, Option<i64>>(3)?, "unfinished": r.get::<_, bool>(4)? }))
+            })
             .optional()
             .map_err(|e| format!("读取定时任务失败：{e}"))?;
         let mut out = json!(t);
         out["status"] = json!(status);
-        out["last_run"] = last.map_or(Value::Null, |(at, failed)| json!({ "at": at, "failed": failed }));
+        out["last_run"] = last.unwrap_or(Value::Null);
         Ok::<_, String>(out)
     };
     let mut out = vec![];
@@ -171,25 +186,27 @@ pub fn stamp(conn: &Connection, name: &str, due: Option<i64>) -> Value {
     json!({ "name": name, "due": at })
 }
 
-/// One timer's turn: its function, again while it asks for more. Returns (whether it failed, whether it still
-/// wants more). The database is held for one slice at a time, as for one visitor's call, so others get in between.
-fn run_one(app: &App, t: &Timer, due: i64) -> (bool, bool) {
-    for _ in 0..MAX_AGAIN {
+/// One timer's turn: its function, again while it asks for more. Returns (why it failed, if it did; whether it
+/// still wants more). The database is held for one slice at a time, as for one visitor's call, so others get in between.
+/// One round of a timer's job: (why it failed, whether it asked to go on when the round ran out, how many times
+/// it was called).
+fn run_one(app: &App, t: &Timer, due: i64) -> (Option<String>, bool, i64) {
+    for slice in 1..=MAX_AGAIN {
         let conn = app.conn();
         let call = Call { method: "TIMER".into(), path: t.path.clone(), timer: Some(stamp(&conn, &t.name, Some(due))), ..Default::default() };
         let out = match func::find(&conn, Mode::Live, &t.path, true) {
-            Some((name, source)) => func::run(&conn, &name, &source, &call, false),
+            Some((name, source)) => func::run(&conn, &app.data_dir.join("uploads"), &name, &source, &call, false),
             None => Outcome { status: 404, body: Value::Null, logs: vec![], error: Some(format!("定时任务“{}”要调用的函数 {} 没有发布。", t.name, t.path)), ms: 0 },
         };
         func::record(&conn, &call, &out);
         if out.error.is_some() || out.status >= 400 {
-            return (true, false);
+            return (Some(out.error.unwrap_or_else(|| format!("函数回答了 {}：{}", out.status, out.body))), false, slice as i64);
         }
         if out.body["again"] != json!(true) {
-            return (false, false);
+            return (None, false, slice as i64);
         }
     }
-    (false, true)
+    (None, true, MAX_AGAIN as i64)
 }
 
 /// Runs every live timer that is due at `now` (Unix seconds), one after another, and returns how many ran. A
@@ -204,20 +221,20 @@ pub fn run_due(app: &App, now: i64) -> usize {
     let mut ran = 0;
     for t in &timers {
         let (slot, plan) = (t.slot(now), t.plan());
-        let due = {
+        let (due, failed_before) = {
             let conn = app.conn();
-            let seen: Option<(String, i64, bool)> = conn.query_row("SELECT plan, due, more FROM timer_runs WHERE name = ?1", [&t.name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().ok().flatten();
+            let seen: Option<(String, i64, bool, bool)> = conn.query_row("SELECT plan, due, more, failed FROM timer_runs WHERE name = ?1", [&t.name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional().ok().flatten();
             match seen {
-                Some((p, due, more)) if p == plan && (slot > due || more) => {
+                Some((p, due, more, failed)) if p == plan && (slot > due || more) => {
                     // Written down before it runs: whatever happens to the run, this time is not run twice. Only
                     // over what was just read: of two servers on one Postgres database, the one that finds it
                     // already changed leaves the turn to the other. (One SQLite file has one server.)
                     if let Ok(0) = conn.execute("UPDATE timer_runs SET due = ?2, more = 0 WHERE name = ?1 AND due = ?3 AND more = ?4", params![t.name, slot, due, more]) {
                         continue;
                     }
-                    slot
+                    (slot, failed)
                 }
-                Some((p, _, _)) if p == plan => continue,
+                Some((p, ..)) if p == plan => continue,
                 // New, or its times were changed: it counts from here, and first runs at its next time.
                 _ => {
                     let _ = conn.execute(
@@ -228,8 +245,19 @@ pub fn run_due(app: &App, now: i64) -> usize {
                 }
             }
         };
-        let (failed, more) = run_one(app, t, due);
-        let _ = app.conn().execute("UPDATE timer_runs SET ran_at = datetime(?2, 'unixepoch'), failed = ?3, more = ?4 WHERE name = ?1", params![t.name, now, failed, more]);
+        let started = std::time::Instant::now();
+        let (failed, more, slices) = run_one(app, t, due);
+        let ms = started.elapsed().as_millis() as i64;
+        let conn = app.conn();
+        // Said once, when it starts to fail, and not again every time it is due. Here and not in the run: what a
+        // run that failed wrote is undone, its own `notify()` included.
+        if let Some(why) = failed.as_ref().filter(|_| !failed_before) {
+            crate::hooks::fire(&conn, "timer", &format!("定时任务“{}”出错了：{why}", t.name), json!({ "timer": t.name, "path": t.path, "error": why }));
+        }
+        let _ = conn.execute(
+            "UPDATE timer_runs SET ran_at = datetime(?2, 'unixepoch'), failed = ?3, more = ?4, ms = ?5, slices = ?6 WHERE name = ?1",
+            params![t.name, now, failed.is_some(), more, ms, slices],
+        );
         ran += 1;
     }
     ran

@@ -101,7 +101,10 @@ pub fn inspect(app: &App, conn: &Connection, path: &str, status: u16, html: &str
         return json!({ "path": path, "status": 500, "ok": false, "error": text(html, 800) });
     }
     if status == 404 {
-        return json!({ "path": path, "status": 404, "ok": false, "error": "草稿里没有这个页面：检查网址，或者先用 write_site_file 写出它的文件。" });
+        // Its file may be there and still be no page: a fragment that cannot be drawn without its page.
+        let fragment = crate::site::pulled_in(conn, crate::site::Mode::Preview).is_ok_and(|pulled| crate::web::site::candidates(path.trim_start_matches('/')).iter().any(|file| pulled.contains(file)));
+        let error = if fragment { "这个网址的文件是别的模板 include 或 extends 进去的片段，单独画不出来，所以它不是页面：去检查用到它的那个页面。" } else { "草稿里没有这个页面：检查网址，或者先用 write_site_file 写出它的文件。" };
+        return json!({ "path": path, "status": 404, "ok": false, "error": error });
     }
     if (300..400).contains(&status) {
         return json!({ "path": path, "status": status, "ok": true, "note": "这个网址会跳转到别处。" });

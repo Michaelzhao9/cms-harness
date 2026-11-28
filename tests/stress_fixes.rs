@@ -623,8 +623,8 @@ fn publishing_is_not_stopped_by_a_fragment_only_other_files_include() {
         "fields": [{ "name": "title", "title": "名称", "type": "text" }, { "name": "price", "title": "价格", "type": "number" }] }));
     ok(&app, &builder(), "create_record", json!({ "collection": "products", "data": { "title": "鼓", "price": 1200 }, "note": "x" }));
     // On its own the card has no `p`: only the list that includes it gives it one.
-    site_file(&app, "_card.html", "<li>{{ p.title }} {{ p.price|money }}</li>");
-    site_file(&app, "parts/row.html", "<tr><td>{{ p.price|money }}</td></tr>");
+    site_file(&app, "_card.html", "<li>{{ p.title }} {{ (p.price * 1)|money }}</li>");
+    site_file(&app, "parts/row.html", "<tr><td>{{ (p.price * 1)|money }}</td></tr>");
     site_file(&app, "index.html", "<ul>{% for p in collection('products') %}{% include '_card.html' %}{% endfor %}</ul><table>{% for p in collection('products') %}{% include \"parts/row.html\" %}{% endfor %}</table>");
     assert_eq!(publish_problems(&app), "");
     assert!(live_page(&app, "/").contains("<li>鼓 ¥1,200"), "and the page that includes them works");
@@ -635,7 +635,7 @@ fn publishing_is_not_stopped_by_a_members_page_drawn_without_a_member() {
     let app = app();
     ok(&app, &builder(), "set_member_login", json!({ "enabled": true, "note": "登录" }));
     ok(&app, &builder(), "set_end", json!({ "name": "club", "title": "会员中心", "enter": "members", "note": "只给会员" }));
-    site_file(&app, "club/index.html", "<p>积分 {{ member.points|number }}</p>");
+    site_file(&app, "club/index.html", "<p>积分 {{ (member.points + 0)|number }}</p>");
     site_file(&app, "index.html", "<a href=\"/club/\">会员中心</a>");
     assert_eq!(publish_problems(&app), "");
 }
@@ -645,11 +645,11 @@ fn publishing_still_checks_every_page_a_visitor_can_reach() {
     let app = app();
     ok(&app, &builder(), "set_end", json!({ "name": "shop", "title": "商店", "note": "公开的端" }));
     site_file(&app, "index.html", "<p>首页</p>");
-    site_file(&app, "shop/index.html", "<p>{{ member.points|number }}</p>");
+    site_file(&app, "shop/index.html", "<p>{{ (member.points + 0)|number }}</p>");
     let stopped = publish_problems(&app);
     assert!(stopped.contains("file:shop/index.html 上线后会出错"), "a page in an open surface is a visitor's page: {stopped}");
     site_file(&app, "shop/index.html", "<p>商店</p>");
-    site_file(&app, "404.html", "<p>{{ nothing|money }}</p>");
+    site_file(&app, "404.html", "<p>{{ (nothing + 1)|money }}</p>");
     let stopped = publish_problems(&app);
     assert!(stopped.contains("file:404.html 上线后会出错"), "{stopped}");
 }

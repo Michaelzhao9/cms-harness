@@ -82,15 +82,43 @@ pub enum Turn {
     Locked,
     /// Too many are already waiting to try this email.
     Busy,
+    /// This address has attempts still being checked that, were they all wrong, would lock it: ask again in a
+    /// moment (`begin`), when they are decided.
+    Crowded,
 }
+
+/// What `Turn::Crowded` becomes for the caller of a login's first step. `begin` asks again while it gets this.
+pub const CROWDED: &str = "这个地址正同时登录好几次，请稍后再试。";
+/// An address's attempt is counted under this prefix while its password is being checked (`attempt`), and under
+/// its own key once it is decided wrong (`failed`). One that is never decided (a server stopped in between) counts
+/// as wrong once it is older than a password takes.
+const DECIDING: &str = "try:";
+const DECIDED_AFTER: &str = "-30 seconds";
 
 /// The limits on logging in, for admins (`login_attempts`) and members (`member_attempts`) alike. A stranger can
 /// use up their own address's tries, not the account owner's: only many addresses together reach an email's
 /// ceiling, and then guessing is held to one try every two seconds while the owner's try waits in the same line.
+///
+/// Each attempt is counted before its password is checked, so a burst of guesses sent at once is held to the same
+/// five. Only attempts decided wrong lock an address: while those, with the ones still being checked, would reach
+/// five, a new one is asked to come back in a moment (`Turn::Crowded`) rather than refused, so that many right
+/// passwords at once from one address (a family behind one router) all get in.
 pub fn attempt(conn: &Connection, table: &str, email_key: &str, client_key: &str) -> crate::db::Result<Turn> {
     let recent = format!("FROM {table} WHERE key = ?1 AND at > datetime('now', '-15 minutes')");
-    if conn.query_row(&format!("SELECT count(*) {recent}"), [client_key], |r| r.get::<_, i64>(0))? >= MAX_FAILURES {
+    let deciding = format!("{DECIDING}{client_key}");
+    let (failed, checking): (i64, i64) = conn.query_row(
+        &format!(
+            "SELECT (SELECT count(*) {recent}) + (SELECT count(*) FROM {table} WHERE key = ?2 AND at <= datetime('now', '{DECIDED_AFTER}') AND at > datetime('now', '-15 minutes')), \
+                    (SELECT count(*) FROM {table} WHERE key = ?2 AND at > datetime('now', '{DECIDED_AFTER}'))"
+        ),
+        params![client_key, deciding],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if failed >= MAX_FAILURES {
         return Ok(Turn::Locked);
+    }
+    if failed + checking >= MAX_FAILURES {
+        return Ok(Turn::Crowded);
     }
     // The email's failures, and how far ahead of now the last turn given out for it is.
     let (failures, ahead): (i64, i64) =
@@ -102,9 +130,88 @@ pub fn attempt(conn: &Connection, table: &str, email_key: &str, client_key: &str
     // The rows' own numbers come back with them: the tables have no key (`Connection::number_rows`).
     let rows = [
         conn.query_row(&format!("INSERT INTO {table}(key, at) VALUES (?1, datetime('now', ?2)) RETURNING rowid"), params![email_key, format!("+{wait} seconds")], |r| r.get(0))?,
-        conn.query_row(&format!("INSERT INTO {table}(key) VALUES (?1) RETURNING rowid"), [client_key], |r| r.get(0))?,
+        conn.query_row(&format!("INSERT INTO {table}(key) VALUES (?1) RETURNING rowid"), [&deciding], |r| r.get(0))?,
     ];
     Ok(Turn::Go { rows, wait: std::time::Duration::from_secs(wait as u64) })
+}
+
+/// The attempt counted as `rows` (`Turn::Go`) was decided wrong: its address's row counts against the address now.
+pub fn failed(conn: &Connection, table: &str, rows: [i64; 2]) -> crate::db::Result<()> {
+    let start = DECIDING.len() + 1;
+    conn.execute(&format!("UPDATE {table} SET key = substr(key, {start}) WHERE rowid = ?1 AND key LIKE '{DECIDING}%'"), [rows[1]]).map(drop)
+}
+
+/// A login's first step (`first`, run on a blocking thread), asked again while the address is `CROWDED`: the
+/// attempts ahead of it are decided within a password check or two.
+pub async fn begin<T: Send + 'static>(first: impl Fn() -> Result<T, String> + Send + Sync + 'static) -> Result<T, String> {
+    let first = std::sync::Arc::new(first);
+    for _ in 0..50 {
+        let f = first.clone();
+        match tokio::task::spawn_blocking(move || f()).await.unwrap_or_else(|e| Err(format!("服务器内部错误：{e}"))) {
+            Err(e) if e == CROWDED => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            done => return done,
+        }
+    }
+    Err(BUSY.into())
+}
+
+/// The same for a browser its account is known by (`device_turn`): a flood of guesses fills the line above with
+/// passwords to check, and the one that was here before does not stand behind them.
+pub static HASHING_KNOWN: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)));
+
+/// How many browsers an account is known by: the newest.
+const DEVICES: i64 = 10;
+/// How long a browser stays known after it was left its token.
+pub const DEVICE_DAYS: i64 = 180;
+
+/// A browser that logged in to this account before, taking its turn: the hash of its token when `token` is one the
+/// account `who` (`admin:<id>`, `member:<id>`) was left by `remember_device` and it has not been spent.
+///
+/// Such a browser does not stand in the email's line and is not held to its address's count (`attempt`): a flood
+/// of guesses at an email, from however many addresses, is made by browsers that never logged in, and must not
+/// keep out the one that did. The token is no key. The password is still asked, and this try is counted against
+/// the token here, before the password is looked at (so tries made at once are all counted); `device_ok` clears
+/// the count when the password was right. `MAX_FAILURES` wrong ones in all, however far apart, and the token is
+/// gone: whoever holds a stolen one gets that many guesses, fewer than a stranger with a few addresses.
+pub fn device_turn(conn: &Connection, who: &str, token: Option<&str>) -> crate::db::Result<Option<String>> {
+    let Some(token) = token.filter(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())) else { return Ok(None) };
+    let hash = key_hash(token);
+    let fresh = format!("token_hash = ?1 AND who = ?2 AND at > datetime('now', '-{DEVICE_DAYS} days')");
+    if conn.execute(&format!("UPDATE known_devices SET failures = failures + 1 WHERE {fresh} AND failures < {MAX_FAILURES}"), params![hash, who])? > 0 {
+        return Ok(Some(hash));
+    }
+    conn.execute("DELETE FROM known_devices WHERE token_hash = ?1 AND who = ?2", params![hash, who])?;
+    Ok(None)
+}
+
+/// The password was right: the tries counted against this browser's token (`device_turn`) are forgotten.
+pub fn device_ok(conn: &Connection, hash: &str) -> crate::db::Result<()> {
+    conn.execute("UPDATE known_devices SET failures = 0 WHERE token_hash = ?1", [hash]).map(drop)
+}
+
+/// A browser has just logged in to `who`: the token to leave it, to be known by next time. None when the one it
+/// presented is still good. Only the token's hash is kept, and an account keeps its newest few.
+pub fn remember_device(conn: &Connection, who: &str, presented: Option<&str>) -> crate::db::Result<Option<String>> {
+    conn.execute(&format!("DELETE FROM known_devices WHERE at <= datetime('now', '-{DEVICE_DAYS} days')"), [])?;
+    if let Some(hash) = presented.map(key_hash) {
+        if conn.prepare("SELECT 1 FROM known_devices WHERE token_hash = ?1 AND who = ?2")?.exists(params![hash, who])? {
+            return Ok(None);
+        }
+    }
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    let token = hex::encode(bytes);
+    conn.execute("INSERT INTO known_devices(token_hash, who) VALUES (?1, ?2)", params![key_hash(&token), who])?;
+    conn.execute(
+        &format!("DELETE FROM known_devices WHERE who = ?1 AND id NOT IN (SELECT id FROM known_devices WHERE who = ?1 ORDER BY id DESC LIMIT {DEVICES})"),
+        [who],
+    )?;
+    Ok(Some(token))
+}
+
+/// The account `who` is no longer known by any browser: its password was set anew, or it is gone.
+pub fn forget_devices(conn: &Connection, who: &str) -> crate::db::Result<()> {
+    conn.execute("DELETE FROM known_devices WHERE who = ?1", [who]).map(drop)
 }
 
 /// Emails are compared trimmed and lowercased.
@@ -128,12 +235,14 @@ pub fn create_admin(conn: &Connection, email: &str, role: &str, password: Option
         }
     };
     let hash = hash_password(&password);
-    // A reset ends the admin's sessions. Older databases may hold mixed-case emails: reset that row
+    // A reset ends the admin's sessions, and no browser is known for the account any more (whoever had the old
+    // password may have had one). Older databases may hold mixed-case emails: reset that row
     // rather than adding a second admin. It also forgets failed logins, the address's own among them (they do
     // not say whose they were), so whoever was just given the password gets in at once.
     let saved = conn
         .execute("DELETE FROM login_attempts", [])
         .and_then(|_| conn.execute("DELETE FROM admin_sessions WHERE admin_id IN (SELECT id FROM admins WHERE lower(email) = ?1)", [&email]))
+        .and_then(|_| conn.execute("DELETE FROM known_devices WHERE who IN (SELECT 'admin:' || id FROM admins WHERE lower(email) = ?1)", [&email]))
         .and_then(|_| conn.execute("UPDATE admins SET password_hash = ?2, role = ?3 WHERE lower(email) = ?1", params![email, hash, role]))
         .and_then(|n| if n > 0 { Ok(n) } else { conn.execute("INSERT INTO admins(email, password_hash, role) VALUES(?1, ?2, ?3)", params![email, hash, role]) });
     saved.map_err(|e| format!("保存管理员「{email}」失败：{e}"))?;

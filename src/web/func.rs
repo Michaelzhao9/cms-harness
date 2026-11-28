@@ -48,7 +48,7 @@ fn body_of(headers: &HeaderMap, bytes: &[u8]) -> Result<Value, &'static str> {
 
 /// Runs the function a request names and answers for it. `mode`: the live site runs published scripts and keeps
 /// what they write; the admin's preview runs the drafts as trials.
-pub fn respond(conn: &Connection, mode: Mode, call: Call) -> Response {
+pub fn respond(app: &App, conn: &Connection, mode: Mode, call: Call) -> Response {
     let rel = call.path.trim_start_matches('/');
     // An 端 only members may enter: its functions are behind the same door as its pages.
     if mode == Mode::Live {
@@ -59,7 +59,7 @@ pub fn respond(conn: &Connection, mode: Mode, call: Call) -> Response {
         }
     }
     let Some((name, source)) = func::file_of(conn, mode, &call.path) else { return refuse(StatusCode::NOT_FOUND, "没有这个功能。") };
-    let out = func::run(conn, &name, &source, &call, mode == Mode::Preview);
+    let out = func::run(conn, &app.data_dir.join("uploads"), &name, &source, &call, mode == Mode::Preview);
     if mode == Mode::Live {
         func::record(conn, &call, &out);
     }
@@ -100,7 +100,7 @@ pub async fn live(app: Shared, req: Request) -> Response {
     tokio::task::spawn_blocking(move || {
         let conn = app.conn();
         let member = member(&app, &conn, token.as_deref());
-        respond(&conn, Mode::Live, Call { method, path, query, body, member, headers, raw, ip, timer: None })
+        respond(&app, &conn, Mode::Live, Call { method, path, query, body, member, headers, raw, ip, timer: None })
     })
     .await
     .unwrap_or_else(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, &format!("服务器内部错误：{e}")))

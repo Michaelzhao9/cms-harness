@@ -64,7 +64,7 @@ pub fn read_scope(conn: &Connection, def: &CollectionDef, viewer: Viewer, member
             (None, Viewer::Member(id)) => crate::members::by_id(conn, id).map(|m| crate::members::member_json(&m)),
             _ => None,
         };
-        return crate::rules::compile(conn.engine(), Some(def), rule, member.or(stored.as_ref()), None).map(|rule| Some(Scope::Rule(rule)));
+        return crate::rules::compile(conn, Some(def), rule, member.or(stored.as_ref()), None).map(|rule| Some(Scope::Rule(rule)));
     }
     Ok(read_filter(&def.access, viewer).map(|owner| owner.map_or(Scope::All, Scope::Owner)))
 }

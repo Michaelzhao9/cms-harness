@@ -329,6 +329,7 @@ GitHub 文件夹、zip 或 SKILL.md 的链接	Link to a GitHub folder, a zip or 
 字段名“{}”不合法，无法检查唯一性。	Field name “{}” is invalid; uniqueness cannot be checked.
 检查字段“{}”是否唯一失败：{}	Could not check that field “{}” is unique: {}
 字段“{}”必须唯一：值 {} 已被记录 {} 使用，请换一个值。	Field “{}” must be unique: value {} is used by record {}. Pick another value.
+字段“{}”里的 {} 不存在：没有上传过这个文件，请先上传，再填上传后得到的路径。	Field “{}” names {}, which is not there: no such file was uploaded. Upload it first, then use the path the upload gives.
 无法{}：有 {} 条记录的草稿是按尚未发布的定义写的，退不回线上的定义（例如 {}）。请先把这些记录改成线上定义也接受的值（例如把新定义去掉的必填字段加回来、填好），或者先把集合的定义和这些记录一起发布；实在不要这些改动，再用 discard_draft 放弃这些记录的草稿。	Cannot {}: {} record drafts follow the unpublished definition and do not fit the live one (for example {}). Change them to values the live definition accepts (for example fill in required fields the new definition dropped), or publish the definition together with these records; if you do not want the changes, discard the record drafts with discard_draft.
 改写集合“{}”的记录草稿失败：{}	Could not rewrite record drafts of collection “{}”: {}
 记录 {} 的内容已损坏：{}	Record {} is damaged: {}
@@ -553,6 +554,7 @@ admin/、api/、uploads/、_hc/ 开头的路径和 mcp 留给系统自己的页�
 渲染页面时出现内部错误。	An internal error occurred while rendering the page.
 读取站点文件失败：{}	Could not read the site files: {}
 file:{} 上线后会出错：{}	file:{} would fail once live: {}
+函数文件“{}”装不起来：有一处要从 {} 引入 {}，可 {} 没有导出（export）{}	Function file “{}” cannot be put together: {} is asked for {}, but {} does not export {}
 压缩包读不出来：{}。请上传 zip 格式的压缩包。	Could not read the archive: {}. Upload a zip file.
 压缩包里有 {} 个文件，站点最多 {} 个文件。	The archive has {} files; a site can have at most {}.
 压缩包解压后有 {} MB，一次最多 50 MB。	The archive unpacks to {} MB; the limit is 50 MB.
@@ -1126,6 +1128,7 @@ AI 爬虫	AI crawler
 发布了修改	Changes were published
 有新会员注册	A new member signed up
 函数里的 notify()	notify() in a function
+定时任务出错了	A timer failed
 上一条没发出去：	The last message was not delivered: 
 上一条已送达	The last message was delivered
 发送测试	Send a test

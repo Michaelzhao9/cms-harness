@@ -69,11 +69,11 @@ fn check_field(def: &CollectionDef, name: &str) -> Result<(), String> {
     if name == "id" {
         return Ok(());
     }
-    let f = def.field(name).ok_or_else(|| format!("集合“{}”没有字段“{name}”：请检查字段名。", def.name))?;
-    if f.index || f.unique {
+    def.field(name).ok_or_else(|| format!("集合“{}”没有字段“{name}”：请检查字段名。", def.name))?;
+    if def.indexed(name) {
         Ok(())
     } else {
-        Err(format!("字段“{name}”没有设置 index 或 unique，不能用于筛选或排序：请先在集合定义里给它加上 index。"))
+        Err(format!("字段“{name}”没有设置 index 或 unique，也不在集合的 indexes 里，不能用于筛选或排序：请先在集合定义里给它加上 index。"))
     }
 }
 
@@ -102,7 +102,7 @@ fn check_filter(def: &CollectionDef, field: &str, op: Op, v: &Value) -> Result<(
     if let Some(f) = f.filter(|f| matches!(f.kind, FieldType::Date | FieldType::Select)) {
         // reuse the record validator on a one-field definition so dates and options are judged the same way
         let one = CollectionDef { name: def.name.clone(), title: String::new(), single: false, access: Default::default(),
-            fields: vec![FieldDef { required: false, ..f.clone() }], url: None, untranslated: None, group: None, position: None };
+            fields: vec![FieldDef { required: false, ..f.clone() }], url: None, untranslated: None, group: None, position: None, indexes: vec![] };
         normalize(&one, &Value::Null, &serde_json::json!({ field: v }))
             .map_err(|e| format!("筛选字段“{field}”的值不合法：{e}"))?;
     }
@@ -183,6 +183,20 @@ pub fn field(engine: Engine, col: &str, name: &str, kind: Kind) -> String {
         (Engine::Postgres, Kind::Truth) => format!("(CASE ({col})::json->>'{name}' WHEN 'true' THEN 1 WHEN 'false' THEN 0 END)"),
         (Engine::Postgres, Kind::Text) => format!("((({col})::json->>'{name}') COLLATE \"C\")"),
     }
+}
+
+/// The name a field's index goes by (`field:draft` for the one over drafts): `hc:<collection>:<field>`. Postgres
+/// keeps 63 bytes of a name, so a longer one is cut and ends in a few digits of its own hash: still its own, the
+/// same every time and on both engines, and still starting `hc:<collection>:`. (A database from before has the
+/// long names: `changes::sync_all_indexes` makes its indexes again under these when the server starts.)
+pub fn index_name(collection: &str, field: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let name = format!("hc:{collection}:{field}");
+    if name.len() <= 63 {
+        return name;
+    }
+    // Names are ASCII (`valid_name`), so any byte is a place to cut.
+    format!("{}~{}", &name[..54], &hex::encode(Sha256::digest(&name))[..8])
 }
 
 /// What a field's index is declared on: `field` of the live document. On Postgres in the order lists are sorted in
@@ -268,13 +282,36 @@ fn build(engine: Engine, def: &CollectionDef, q: &Query, live: bool) -> Result<(
     Ok((col, wh, params))
 }
 
-/// The index the live view is pinned to, the first filtered (else sorted) field's: SQLite otherwise prefers
-/// `records_collection`. (Postgres chooses for itself and takes no such hint.)
-/// A count has no order: `sorted` is false for it, so a sort alone does not send it through a field's index,
-/// where it would open every record of the collection to see that it is live.
+/// The index the live view is pinned to: SQLite otherwise prefers `records_collection`. (Postgres chooses for
+/// itself and takes no such hint.) The best is one of the collection's `indexes` whose leading fields the list
+/// compares for equality, and whose next one it filters or sorts by. Else a field's own: the first compared for
+/// equality, else the first filtered, else the sorted one.
+/// A count has no order: `sorted` is false for it, so a sort alone does not send it through an index, where it
+/// would open every record of the collection to see that it is live.
 fn pinned(engine: Engine, def: &CollectionDef, q: &Query, live: bool, sorted: bool) -> Option<String> {
-    let field = q.filters.iter().map(|f| &f.0).chain(q.sort.as_ref().filter(|_| sorted).map(|s| &s.0)).find(|f| *f != "id")?;
-    (engine == Engine::Sqlite && live && def.field(field).is_some()).then(|| format!("hc:{}:{field}", def.name))
+    if engine != Engine::Sqlite || !live {
+        return None;
+    }
+    let equal = |f: &str| q.filters.iter().any(|(g, op, _)| g == f && *op == Op::Eq);
+    let sort = q.sort.as_ref().filter(|_| sorted).map(|s| s.0.as_str());
+    let then = |f: &str| q.filters.iter().any(|(g, op, _)| g == f && *op != Op::Contains) || sort == Some(f);
+    // How well each fits: the fields it is read along for equality, twice over, and one more for what follows.
+    let fit = |fields: &[String]| {
+        let lead = fields.iter().take_while(|f| equal(f)).count();
+        let next = fields.get(lead).is_some_and(|f| then(f));
+        if lead == 0 || (lead == 1 && !next) { 0 } else { 2 * lead + usize::from(next) }
+    };
+    if let Some(best) = def.indexes.iter().filter(|i| fit(i) > 0).max_by_key(|i| fit(i)) {
+        return Some(index_name(&def.name, &best.join("+")));
+    }
+    let own = |f: &&String| f.as_str() != "id" && def.field(f).is_some_and(|d| d.index || d.unique);
+    let filtered = || q.filters.iter().map(|f| &f.0);
+    filtered()
+        .filter(|f| equal(f))
+        .find(own)
+        .or_else(|| filtered().find(own))
+        .map(|f| index_name(&def.name, f))
+        .or_else(|| sort.filter(|f| *f != "id" && def.field(f).is_some_and(|d| d.index || d.unique)).map(|f| index_name(&def.name, f)))
 }
 
 /// `records`, pinned to `index` when there is one.
@@ -344,9 +381,24 @@ pub fn run(conn: &Connection, def: &CollectionDef, q: &Query, live: bool) -> Res
     Ok((rows, total))
 }
 
+/// One page of what `q` matches, and whether more match after it: no count, so a list of a large collection costs
+/// what its page costs. (One record more than the page is read to know.)
+pub fn page(conn: &Connection, def: &CollectionDef, q: &Query, live: bool) -> Result<(Vec<Row>, bool), String> {
+    check_page(q)?;
+    let one_more = Query { limit: q.limit + 1, filters: q.filters.clone(), status: q.status.clone(), sort: q.sort.clone(), offset: q.offset, owner: q.owner, search: q.search.clone(), rule: q.rule.clone() };
+    let mut rows = rows_unchecked(conn, def, &one_more, live)?;
+    let more = rows.len() as i64 > q.limit;
+    rows.truncate(q.limit as usize);
+    Ok((rows, more))
+}
+
 /// One page of what `q` matches, for callers that do not need the total.
 pub fn rows(conn: &Connection, def: &CollectionDef, q: &Query, live: bool) -> Result<Vec<Row>, String> {
     check_page(q)?;
+    rows_unchecked(conn, def, q, live)
+}
+
+fn rows_unchecked(conn: &Connection, def: &CollectionDef, q: &Query, live: bool) -> Result<Vec<Row>, String> {
     let engine = conn.engine();
     let index = made(conn, pinned(engine, def, q, live, true));
     let (sql, page_params) = page_sql(engine, def, q, live, index.as_deref())?;

@@ -323,34 +323,46 @@ async fn login(State(app): State<Shared>, Extension(addr): Extension<Address>, p
     let trust = std::env::var("HC_TRUST_PROXY").is_ok_and(|v| v == "1");
     let client = client_key(&headers, peer.map(|Extension(ConnectInfo(a))| a), trust);
     let lang = crate::i18n::for_visitor(&headers, None);
-    let (a, email) = (app.clone(), f.email.clone());
-    let begun = tokio::task::spawn_blocking(move || session::login_begin(&a.conn(), &email, &client)).await.unwrap_or_else(|e| Err(format!("服务器内部错误：{e}")));
+    // The token this browser was left the last time it logged in, if it was here before.
+    let device = session::cookie_value(&headers, session::DEVICE_COOKIE);
+    let (a, email, shown) = (app.clone(), f.email.clone(), device.clone());
+    let begun = crate::auth::begin(move || session::login_begin_known(&a.conn(), &email, &client, shown.as_deref())).await;
     let done = match begun {
         Err(e) => Err(e),
         Ok(attempt) => {
             // An email many addresses are guessing at: this attempt waits its turn, holding no lock and no thread.
             tokio::time::sleep(attempt.wait).await;
             // Argon2 runs between the two short database steps, never under the lock, and only a few at a time.
-            let permit = crate::auth::HASHING.clone().acquire_owned().await;
+            // A browser the account is known by has a line of its own: not behind a flood's passwords.
+            let line: &std::sync::Arc<tokio::sync::Semaphore> = if attempt.known { &crate::auth::HASHING_KNOWN } else { &crate::auth::HASHING };
+            let permit = line.clone().acquire_owned().await;
             let a = app.clone();
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let ok = crate::auth::verify_password(attempt.found.as_ref().map_or(session::dummy_hash(), |x| x.1.as_str()), &f.password);
-                session::login_finish(&a.conn(), &f.email, attempt, ok, lang.code())
+                let who = attempt.who();
+                let token = session::login_finish(&a.conn(), &f.email, attempt, ok, lang.code())?;
+                // Logged in: the browser is left a token to be known by. Not having one costs it nothing today.
+                let left = who.and_then(|who| crate::auth::remember_device(&a.conn(), &who, device.as_deref()).ok().flatten());
+                Ok((token, left))
             })
             .await
             .unwrap_or_else(|e| Err(format!("服务器内部错误：{e}")))
         }
     };
     match done {
-        Ok(token) => {
+        Ok((token, left)) => {
             // Host-only (no Domain): in 分开 mode the cookie stays on the admin's host.
             let cookie = session::session_cookie(&token, addr.secure());
-            ([(header::SET_COOKIE, cookie)], Redirect::to("/admin")).into_response()
+            let mut resp = ([(header::SET_COOKIE, cookie)], Redirect::to("/admin")).into_response();
+            if let Some(Ok(cookie)) = left.map(|token| session::device_cookie(&token, addr.secure()).parse()) {
+                resp.headers_mut().append(header::SET_COOKIE, cookie);
+            }
+            resp
         }
         Err(e) => {
             let status = match e.as_str() {
-                session::LOCKED | crate::auth::BUSY => StatusCode::TOO_MANY_REQUESTS,
+                session::LOCKED | crate::auth::BUSY | crate::auth::CROWDED => StatusCode::TOO_MANY_REQUESTS,
                 session::BAD_LOGIN => StatusCode::UNAUTHORIZED,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
