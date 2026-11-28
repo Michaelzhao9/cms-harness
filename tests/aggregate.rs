@@ -73,3 +73,53 @@ async fn a_function_adds_up_live_data() {
     assert_eq!(groups.len(), 1);
     assert_eq!((groups[0]["value"].as_str(), groups[0]["count"].as_i64(), groups[0]["sum"]["amount"].as_f64()), (Some("paid"), Some(3), Some(350.0)));
 }
+
+#[test]
+fn groups_beyond_what_one_answer_lists_are_counted_and_can_be_asked_for() {
+    let app = app();
+    ok(&app, &builder(), "create_collection", json!({"name": "visits", "title": "到访", "note": "x", "fields": [
+        {"name": "city", "title": "城市", "type": "text", "index": true},
+        {"name": "n", "title": "人数", "type": "number"}]}));
+    for i in 0..150 {
+        ok(&app, &builder(), "create_record", json!({"collection": "visits", "data": {"city": format!("c{i:03}"), "n": 2}, "note": "x"}));
+    }
+    let by_city = |more: Value| {
+        let mut a = json!({"collection": "visits", "group_by": "city", "sum": ["n"]});
+        a.as_object_mut().unwrap().extend(more.as_object().cloned().unwrap());
+        ok(&app, &reader(), "aggregate_records", a)
+    };
+    let groups = |v: &Value| v["groups"].as_array().unwrap().clone();
+
+    // An answer that does not list every group says how many there are, so its lines are never taken for all.
+    let first = by_city(json!({}));
+    assert_eq!((first["count"].as_i64(), groups(&first).len(), first["group_total"].as_i64()), (Some(150), 100, Some(150)), "{first}");
+    let rest = by_city(json!({"group_offset": 100}));
+    assert_eq!((groups(&rest).len(), rest["group_total"].as_i64()), (50, Some(150)));
+    let all: Vec<Value> = groups(&first).into_iter().chain(groups(&rest)).collect();
+    let names: std::collections::HashSet<&str> = all.iter().map(|g| g["value"].as_str().unwrap()).collect();
+    assert_eq!((names.len(), all.iter().map(|g| g["count"].as_i64().unwrap()).sum::<i64>()), (150, 150), "the two answers together hold every group once");
+    assert_eq!(all.iter().map(|g| g["sum"]["n"].as_f64().unwrap()).sum::<f64>(), 300.0);
+
+    // More at once, up to a ceiling.
+    assert_eq!(groups(&by_city(json!({"group_limit": 1000}))).len(), 150);
+    assert_eq!(groups(&by_city(json!({"group_limit": 7}))).len(), 7);
+    for bad in [0, 1001] {
+        let e = err(&app, &reader(), "aggregate_records", json!({"collection": "visits", "group_by": "city", "group_limit": bad}));
+        assert!(e.contains("group_limit"), "{e}");
+    }
+
+    // A function is told the same.
+    publish_all(&app);
+    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/by.js", "note": "x",
+        "content": "export default function () { const a = db.aggregate('visits', { group_by: 'city', group_limit: 20, group_offset: 140 }); return { n: a.groups.length, total: a.group_total, count: a.count }; }"}));
+    let r = ok(&app, &reader(), "run_function", json!({"path": "/_fn/by"}));
+    assert_eq!((r["body"]["n"].as_i64(), r["body"]["total"].as_i64(), r["body"]["count"].as_i64()), (Some(10), Some(150), Some(150)), "{r}");
+}
+
+#[test]
+fn a_few_groups_are_all_listed_and_say_so() {
+    let app = app();
+    orders(&app);
+    let by_state = total(&app, json!({"group_by": "state"}));
+    assert_eq!((by_state["groups"].as_array().unwrap().len(), by_state["group_total"].as_i64()), (2, Some(2)), "{by_state}");
+}

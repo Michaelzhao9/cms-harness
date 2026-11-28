@@ -418,7 +418,8 @@ fn data_call(conn: &Connection, op: &str, args: &Value, dry: bool, actor: &str, 
                 search: o["search"].as_str().map(String::from),
                 rule: None,
             };
-            let t = query::Totals { group_by: o["group_by"].as_str().map(String::from), sum: names("sum"), avg: names("avg"), min: names("min"), max: names("max") };
+            let size = |k: &str| o[k].as_u64().map(|n| n as usize);
+            let t = query::Totals { group_by: o["group_by"].as_str().map(String::from), sum: names("sum"), avg: names("avg"), min: names("min"), max: names("max"), group_limit: size("group_limit"), group_offset: size("group_offset") };
             query::totals(conn, &def, &q, true, &t)
         }
         "get" => Ok(match stored(conn, &def, id_of(&args[1])?)? {

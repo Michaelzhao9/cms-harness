@@ -279,7 +279,7 @@ export default function (req) {
 ```
 
 - 数据：`db.query(集合, {filter, sort, limit, offset, search, owner})`、`db.get(集合, 编号)`、`db.create(集合, 数据)`、`db.update(集合, 编号, 数据)`、`db.delete(集合, 编号)`。读写的是线上的数据，写入立即生效，和别的写入一样要通过字段校验，历史里记在 `fn:<文件>` 名下。函数不受集合访问规则的限制：谁能做什么，由函数自己判断。
-- 汇总：`db.aggregate(集合, {filter, group_by, sum, avg, min, max})`。
+- 汇总：`db.aggregate(集合, {filter, group_by, sum, avg, min, max})`。分组时一次列 100 组（`group_limit` 最多 1000），`group_total` 是一共有多少组，没列完用 `group_offset` 接着取。
 - 通知：`notify("库存不足：" + item)` 发到 **设置 → 通知** 里接好的群，一次运行最多 5 条；运行不算数（出错、试运行）就不发。
 - 回答：返回值就是 JSON；要别的状态码用 `reply(状态码, 内容)`。
 - 共用的代码：`_fn` 下名字以 `_` 开头的文件，或者放在 `_fn` 里以 `_` 开头的文件夹里的文件（`_fn/_lib.js`、`shop/_fn/_shared/money.js`）是模块，没有网址，只给函数文件 import：`import { yuan } from "./_lib.js"`。只能用相对路径、写出扩展名，只能引入 `_fn` 文件夹里的 `.js`、`.mjs`、`.ts` 文件（哪个端的都行）。一个函数最多引入 30 个文件、共 1 MB。引入的文件不存在时函数写不进去；它没发布，函数也发布不了。

@@ -40,7 +40,7 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<DeleteRecord>("delete_record", Scope::Write, "删除记录；从未发布的记录直接消失，已发布的待发布时才真正删除。"),
             spec::<GetRecord>("get_record", Scope::Read, "按编号读取一条记录（有草稿时返回草稿）和状态。"),
             spec::<QueryRecords>("query_records", Scope::Read, "查询集合的记录（草稿视图）。filter 与 sort 只能用 id 或设置了 index/unique 的字段；status 可只看某几种状态的记录。"),
-            spec::<AggregateRecords>("aggregate_records", Scope::Read, "汇总一个集合：符合条件的有多少条（count），数字字段的总和（sum）、平均（avg）、最小（min）、最大（max），可以按某个字段分组（group_by）。筛选条件和 query_records 一样（filter、status、search）。回答“这个月卖了多少”“每种状态各有几单”这类问题时用它，不要把记录全读出来自己数。"),
+            spec::<AggregateRecords>("aggregate_records", Scope::Read, "汇总一个集合：符合条件的有多少条（count），数字字段的总和（sum）、平均（avg）、最小（min）、最大（max），可以按某个字段分组（group_by）：一次最多列 100 组（group_limit 可以要到 1000），从大到小；group_total 是一共有多少组，比列出来的多就说明没列完，用 group_offset 接着取，不要把列出来的当成全部去加总。筛选条件和 query_records 一样（filter、status、search）。回答“这个月卖了多少”“每种状态各有几单”这类问题时用它，不要把记录全读出来自己数。"),
             spec::<Search>("search", Scope::Read, "全文搜索已发布的记录（中文、英文都行），按相关度排序，返回集合、编号和命中的一小段文字。网站页面里用模板函数 search(q, collection=..., limit=...) 做站内搜索，访客只会搜到自己能看的内容。"),
             spec::<SchedulePublish>("schedule_publish", Scope::Publish, "定时发布：到了时间按普通发布的流程和检查上线，记在发布记录里，发布人是你。at 是时间，tz_offset_minutes 是这个时间所在时区比 UTC 快多少分钟（北京时间 480，默认 0 即 UTC）。不传 targets 就发布到时所有待发布的改动。"),
             spec::<NoArgs>("list_schedules", Scope::Read, "列出等待中的定时发布和最近执行过的定时发布（时间是 UTC）。"),
@@ -914,6 +914,11 @@ struct AggregateRecords {
     min: Vec<String>,
     #[serde(default)]
     max: Vec<String>,
+    /// How many groups to list, 1 to 1000 (default 100), largest first. group_total in the answer is how many
+    /// groups there are in all.
+    group_limit: Option<usize>,
+    /// Groups to skip first: the next page of a list of groups that did not fit.
+    group_offset: Option<usize>,
 }
 
 fn aggregate_records(conn: &Connection, a: AggregateRecords) -> Result<Value, String> {
@@ -928,7 +933,7 @@ fn aggregate_records(conn: &Connection, a: AggregateRecords) -> Result<Value, St
         search: a.search,
         rule: None,
     };
-    query::totals(conn, &def, &q, false, &query::Totals { group_by: a.group_by, sum: a.sum, avg: a.avg, min: a.min, max: a.max })
+    query::totals(conn, &def, &q, false, &query::Totals { group_by: a.group_by, sum: a.sum, avg: a.avg, min: a.min, max: a.max, group_limit: a.group_limit, group_offset: a.group_offset })
 }
 
 fn query_records(conn: &Connection, a: QueryRecords) -> Result<Value, String> {

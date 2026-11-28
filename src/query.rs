@@ -375,13 +375,18 @@ pub struct Totals {
     pub avg: Vec<String>,
     pub min: Vec<String>,
     pub max: Vec<String>,
+    /// How many groups one answer lists (`GROUPS` when left out) and how many it skips first.
+    pub group_limit: Option<usize>,
+    pub group_offset: Option<usize>,
 }
 
-/// Groups one answer lists; the rest are in `count` only.
-const MAX_GROUPS: usize = 100;
+/// Groups one answer lists unless asked for more, and the most it may be asked for. An answer always says how
+/// many groups there are (`group_total`), so a list cut short is never taken for the whole.
+const GROUPS: usize = 100;
+const MAX_GROUPS: usize = 1000;
 
 /// How many records `q` matches and the sums, averages, smallest and largest of the number fields asked for,
-/// in all or by group: `{count, sum: {field: n}, …}` or `{count, groups: [{value, count, sum: {…}}, …]}`.
+/// in all or by group: `{count, sum: {field: n}, …}` or `{count, group_total, groups: [{value, count, sum: {…}}, …]}`.
 /// `q`'s sort, limit and offset play no part.
 pub fn totals(conn: &Connection, def: &CollectionDef, q: &Query, live: bool, t: &Totals) -> Result<Value, String> {
     let engine = conn.engine();
@@ -424,13 +429,17 @@ pub fn totals(conn: &Connection, def: &CollectionDef, q: &Query, live: bool, t: 
             })
             .map_err(err);
     };
+    let (limit, offset) = (t.group_limit.unwrap_or(GROUPS), t.group_offset.unwrap_or(0));
+    if !(1..=MAX_GROUPS).contains(&limit) {
+        return Err(format!("group_limit 必须在 1 到 {MAX_GROUPS} 之间，收到 {limit}：一次列不完的组用 group_offset 接着取。"));
+    }
     let count: i64 = conn.query_row(&format!("SELECT count(*) FROM records WHERE {wh}"), params_from_iter(&params), |r| r.get(0)).map_err(err)?;
     // Records without the field are the first of the groups of one size, as SQLite sorts them unasked.
     let nulls = match engine {
         Engine::Sqlite => "",
         Engine::Postgres => " NULLS FIRST",
     };
-    let sql = format!("SELECT {group}, count(*){picks} FROM records WHERE {wh} GROUP BY 1 ORDER BY 2 DESC, 1{nulls} LIMIT {MAX_GROUPS}");
+    let sql = format!("SELECT {group}, count(*){picks} FROM records WHERE {wh} GROUP BY 1 ORDER BY 2 DESC, 1{nulls} LIMIT {limit} OFFSET {offset}");
     let mut st = conn.prepare(&sql).map_err(err)?;
     let groups = st
         .query_map(params_from_iter(&params), |r| {
@@ -450,7 +459,13 @@ pub fn totals(conn: &Connection, def: &CollectionDef, q: &Query, live: bool, t: 
         .map_err(err)?
         .collect::<Result<Vec<Value>, _>>()
         .map_err(err)?;
-    Ok(serde_json::json!({ "count": count, "groups": groups }))
+    // Every group is on this page when it starts at the first and is not full; otherwise they are counted.
+    let group_total = if offset == 0 && groups.len() < limit {
+        groups.len() as i64
+    } else {
+        conn.query_row(&format!("SELECT count(*) FROM (SELECT {group} FROM records WHERE {wh} GROUP BY 1) AS g"), params_from_iter(&params), |r| r.get(0)).map_err(err)?
+    };
+    Ok(serde_json::json!({ "count": count, "group_total": group_total, "groups": groups }))
 }
 
 fn check_page(q: &Query) -> Result<(), String> {
