@@ -218,3 +218,36 @@ fn looking_into_another_collection_goes_by_its_index() {
     let plan = plan.join("\n");
     assert!(plan.contains("hc:memberships:"), "the look into memberships uses one of its indexes:\n{plan}");
 }
+
+/// A page kept for visitors is drawn again when a collection its read rule looked into changes: otherwise it would
+/// go on showing what the rule no longer lets anyone see.
+#[tokio::test]
+async fn a_kept_page_is_redrawn_when_what_its_rule_looked_at_changes() {
+    let app = app();
+    collection(&app, json!({"name": "approvals", "title": "批准", "note": "x", "fields": [{"name": "article", "title": "文章", "type": "number", "index": true}]}));
+    collection(&app, json!({"name": "sections", "title": "栏目", "note": "x", "fields": [{"name": "open", "title": "公开", "type": "boolean"}]}));
+    collection(&app, json!({"name": "articles", "title": "文章", "note": "x", "read": "exists(approvals, it.article == record.id)",
+        "fields": [{"name": "title", "title": "标题", "type": "text"}]}));
+    collection(&app, json!({"name": "notes", "title": "短讯", "note": "x", "read": "record.section.open == true",
+        "fields": [{"name": "title", "title": "标题", "type": "text"}, {"name": "section", "title": "栏目", "type": "relation", "target": "sections"}]}));
+    let article = record(&app, "articles", json!({"title": "批准过的文章"}));
+    let approval = record(&app, "approvals", json!({"article": article}));
+    let section = record(&app, "sections", json!({"open": true}));
+    record(&app, "notes", json!({"title": "公开栏目的短讯", "section": section}));
+    for (page, name) in [("a.html", "articles"), ("n.html", "notes")] {
+        let content = format!("<ul>{{% for r in collection('{name}') %}}<li>{{{{ r.title }}}}</li>{{% endfor %}}</ul>");
+        ok(&app, &builder(), "write_site_file", json!({"path": page, "note": "x", "content": content}));
+    }
+    publish_all(&app);
+    for (path, title) in [("/a", "批准过的文章"), ("/n", "公开栏目的短讯")] {
+        assert!(get_with(&app, path, None).await.2.contains(title));
+        let (_, headers, _) = get_with(&app, path, None).await;
+        assert_eq!(headers.get("x-cms-cache").unwrap(), "hit", "the page is kept");
+    }
+
+    ok(&app, &builder(), "delete_record", json!({"id": approval, "note": "撤回批准"}));
+    ok(&app, &builder(), "update_record", json!({"id": section, "data": {"open": false}, "note": "关闭栏目"}));
+    publish_all(&app);
+    assert!(!get_with(&app, "/a", None).await.2.contains("批准过的文章"), "the approval is gone, so is the article");
+    assert!(!get_with(&app, "/n", None).await.2.contains("公开栏目的短讯"), "the section closed, so did its notes");
+}

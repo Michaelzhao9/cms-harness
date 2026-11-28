@@ -124,6 +124,9 @@ pub struct Compiled {
     /// The rule asks what time it is (`now`, `today`): its answer changes with no change in the data, so a page
     /// drawn from it must not be kept.
     pub by_clock: bool,
+    /// The other collections the rule looked into (`exists`, a step along a relation): what it lets through
+    /// changes when they do, so a page drawn from it is drawn again then.
+    pub reads: Vec<String>,
 }
 
 /// How a rule learns of another collection it names.
@@ -149,6 +152,7 @@ struct Compiler<'a> {
     inner: Option<CollectionDef>,
     reach: usize,
     by_clock: bool,
+    reads: Vec<String>,
 }
 
 /// The collection a single relation field points at.
@@ -441,7 +445,8 @@ impl Compiler<'_> {
         }
     }
 
-    fn reached(&mut self) -> Result<(), String> {
+    fn reached(&mut self, collection: &str) -> Result<(), String> {
+        self.reads.push(collection.into());
         self.reach += 1;
         if self.reach > MAX_REACH {
             return Err(format!("一条规则最多往别处看 {MAX_REACH} 次（每个 exists、每次沿关联字段取值都算一次）。"));
@@ -456,7 +461,7 @@ impl Compiler<'_> {
             return Err(format!("{said} 不是指向另一条记录的字段（单值的 relation），后面不能再跟“.{sub}”。"));
         };
         let def = self.find(&target).ok_or_else(|| format!("{said} 指向的集合“{target}”不存在。"))?;
-        self.reached()?;
+        self.reached(&target)?;
         let (id, _) = self.value(base);
         match self.stored(&def, "t.", said, sub)? {
             // The collection's name is written out (it is a checked name): a field's index holds only its collection.
@@ -482,7 +487,7 @@ impl Compiler<'_> {
         if self.eat_sym(&[","]).is_none() {
             return Err(format!("exists({name}) 缺少条件：写成 exists({name}, it.字段 == …)，it 是“{name}”里的一条记录。"));
         }
-        self.reached()?;
+        self.reached(&name)?;
         self.inner = Some(def);
         let cond = self.or();
         self.inner = None;
@@ -523,7 +528,7 @@ fn compile_for(engine: Engine, lookup: Lookup, def: Option<&CollectionDef>, rule
         return Err(format!("规则太长了：最多 {MAX_LEN} 个字符。"));
     }
     let id = member.and_then(|m| m["id"].as_i64()).map_or(Sql::Null, Sql::Integer);
-    let word = |sql: &str, params: Vec<Sql>| Ok(Compiled { sql: sql.into(), params, by_clock: false });
+    let word = |sql: &str, params: Vec<Sql>| Ok(Compiled { sql: sql.into(), params, by_clock: false, reads: vec![] });
     match rule {
         "public" => return word(truth_word(engine, true), vec![]),
         "none" => return word(truth_word(engine, false), vec![]),
@@ -534,7 +539,7 @@ fn compile_for(engine: Engine, lookup: Lookup, def: Option<&CollectionDef>, rule
         "owner" => return Err("这里不能用 owner：owner 说的是一条已有的记录是谁提交的，这里还没有记录。".into()),
         _ => {}
     }
-    let mut c = Compiler { engine, def, toks: tokens(rule)?, at: 0, params: vec![], member, data, row, lookup, inner: None, reach: 0, by_clock: false };
+    let mut c = Compiler { engine, def, toks: tokens(rule)?, at: 0, params: vec![], member, data, row, lookup, inner: None, reach: 0, by_clock: false, reads: vec![] };
     let whole = c.or()?;
     let sql = c.truth(whole);
     if let Some(extra) = c.peek() {
@@ -543,7 +548,7 @@ fn compile_for(engine: Engine, lookup: Lookup, def: Option<&CollectionDef>, rule
             t => format!("“{}”前面缺少 and 或 or。", t.shown()),
         });
     }
-    Ok(Compiled { sql, params: c.params, by_clock: c.by_clock })
+    Ok(Compiled { sql, params: c.params, by_clock: c.by_clock, reads: c.reads })
 }
 
 /// Whether `rule` can be kept on `def`: it parses and names only what exists. (Which engine's SQL it would be

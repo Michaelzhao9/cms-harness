@@ -524,20 +524,24 @@ impl Server<'_> {
         }
     }
 
-    /// How many records `collection()` would list without a limit: for page numbers. Records hidden in the page's
-    /// language (a collection set to hide untranslated ones) are still counted.
-    /// A read rule that asks the time makes the page one that changes with no change in the data: it is marked,
-    /// and a marked page is not kept in the page cache.
-    fn by_clock(&mut self, scope: &crate::access::Scope) {
-        if matches!(scope, crate::access::Scope::Rule(rule) if rule.by_clock) {
+    /// What a read rule makes the page depend on beyond the collection it lists. The other collections it looked
+    /// into: when they change the page is drawn again, or it would go on showing what the rule no longer lets
+    /// through. And the time, when the rule asks it: such a page changes with no change in the data, so it is
+    /// marked and a marked page is not kept in the page cache.
+    fn rule_deps(&mut self, scope: &crate::access::Scope) {
+        let crate::access::Scope::Rule(rule) = scope else { return };
+        self.deps.extend(rule.reads.iter().map(|c| format!("c:{c}")));
+        if rule.by_clock {
             self.deps.insert(CLOCK.into());
         }
     }
 
+    /// How many records `collection()` would list without a limit: for page numbers. Records hidden in the page's
+    /// language (a collection set to hide untranslated ones) are still counted.
     fn count(&mut self, name: &str, filter: &Value) -> Result<i64, String> {
         use crate::query::{Query, Status};
         let Some((def, scope)) = visible_scope(self.conn, self.mode, name, self.viewer, self.member.as_ref())? else { return Ok(0) };
-        self.by_clock(&scope);
+        self.rule_deps(&scope);
         let filters = if filter.is_null() { vec![] } else { crate::query::parse_filter(&def, filter)? };
         let live = self.mode == Mode::Live;
         let status = if live { vec![] } else { vec![Status::Draft, Status::Changed, Status::Published] };
@@ -555,7 +559,7 @@ impl Server<'_> {
                 _ => Err(format!("集合“{name}”不存在、没有上线或不公开，网站读不到它。")),
             };
         };
-        self.by_clock(&scope);
+        self.rule_deps(&scope);
         let mut filters = if filter.is_null() { vec![] } else { crate::query::parse_filter(&def, filter)? };
         if let Some(id) = id {
             filters.push(("id".into(), Op::Eq, json!(id)));
