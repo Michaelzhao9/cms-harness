@@ -45,6 +45,9 @@ pub fn open(target: &str) -> anyhow::Result<Connection> {
 
 /// Creates what is missing in an open database: the tables, and what older versions lacked.
 pub fn setup(conn: Connection) -> anyhow::Result<Connection> {
+    // Two servers opening one empty Postgres database at once would both make the same tables: one at a time.
+    // (When something here fails the connection is dropped, and the lock goes with it.)
+    conn.lock()?;
     // Triggers are written once for each engine: SQLite's and Postgres's trigger syntax share nothing.
     let sqlite = conn.engine() == Engine::Sqlite;
     conn.enforce_foreign_keys()?;
@@ -89,6 +92,10 @@ pub fn setup(conn: Connection) -> anyhow::Result<Connection> {
     conn.execute_batch(crate::shield::SCHEMA)?;
     conn.execute_batch(crate::func::SCHEMA)?;
     conn.execute_batch(crate::hooks::SCHEMA)?;
+    // These two make their tables when first used; made here as well, every database has every table (`convert`).
+    crate::llm::ensure_table(&conn).map_err(|e| anyhow::anyhow!(e))?;
+    crate::skills::ensure_tables(&conn).map_err(|e| anyhow::anyhow!(e))?;
     crate::routes::backfill(&conn).map_err(|e| anyhow::anyhow!(e))?;
+    conn.unlock()?;
     Ok(conn)
 }

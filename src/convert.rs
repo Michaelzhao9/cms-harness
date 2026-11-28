@@ -1,0 +1,228 @@
+//! One environment, one database: SQLite or Postgres, chosen with `HC_DATABASE_URL` when the server starts. Moving
+//! from one to the other is the environment's own work, and `copy_all` is all of it: every row of every table,
+//! from one database to another, whatever the two engines are. It runs at start, when the choice has become
+//! Postgres and the environment is still in its SQLite file (`open`); for `cms-harness convert`, which is the way
+//! back and the way in from anywhere else (`pull`); and for backup and restore on Postgres, where a backup stays
+//! a SQLite file (`backup.rs`).
+
+use crate::db::{Connection, Engine, Value};
+use std::path::{Path, PathBuf};
+
+/// Every table that holds what people made or did, each before the ones that point at it. `store::setup` makes
+/// them all, and a test holds this list to that. Not here, because triggers keep them from these and they are
+/// made again rather than copied: the full-text index (`search`…) and the page cache's counters (`epochs`).
+pub const TABLES: [&str; 27] = [
+    "admins", "admin_sessions", "preview_tokens", "api_keys", "collections", "records", "views", "site_files", "site_settings",
+    "options", "members", "member_sessions", "member_attempts", "login_attempts", "notes", "releases", "versions", "url_history",
+    "schedules", "web_search", "shield_events", "fn_log", "hooks", "hook_outbox", "llm_settings", "skills", "skill_files",
+];
+
+/// How many rows each table had, in the order of `TABLES`.
+pub type Counts = Vec<(&'static str, i64)>;
+
+fn db(e: crate::db::Error) -> String {
+    e.to_string()
+}
+
+/// Whether there is a row in any of the tables.
+pub fn holds_data(conn: &Connection) -> Result<bool, String> {
+    let any = TABLES.map(|table| format!("EXISTS(SELECT 1 FROM {table})")).join(" OR ");
+    conn.query_row(&format!("SELECT {any}"), [], |r| r.get(0)).map_err(db)
+}
+
+/// Copies every row of every table from `from` to `to`, in one transaction on `to`: all of it arrives or `to` is
+/// as it was. `to` must hold nothing, unless `replace` says this takes the place of what it holds. Both have been
+/// through `store::setup`. Returns how many rows each table had.
+pub fn copy_all(from: &Connection, to: &Connection, replace: bool) -> Result<Counts, String> {
+    let postgres = to.engine() == Engine::Postgres;
+    // One view of the source for the whole copy, whatever is written to it meanwhile.
+    let _view = from.unchecked_transaction().map_err(db)?;
+    if from.engine() == Engine::Postgres {
+        from.execute_batch("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").map_err(db)?;
+    }
+    let tx = to.unchecked_transaction().map_err(db)?;
+    if postgres {
+        // Postgres's triggers stay out of a bulk load: each row would bump the same few counters, and a row
+        // changed again and again in one transaction costs the square of the times. What they keep is made
+        // again below. (It also makes other servers' writes wait until the copy is in.) SQLite's cost little,
+        // and index each record as it lands.
+        for table in TABLES {
+            tx.execute_batch(&format!("ALTER TABLE {table} DISABLE TRIGGER USER")).map_err(db)?;
+        }
+    }
+    if replace {
+        for table in TABLES.iter().rev() {
+            tx.execute(&format!("DELETE FROM {table}"), []).map_err(db)?;
+        }
+    } else if holds_data(&tx)? {
+        return Err("要写入的数据库里已经有内容，没有动它。要用来源整个替换它，请明确说替换（convert 命令加 --replace）".into());
+    }
+    let mut counts = vec![];
+    for table in TABLES {
+        counts.push((table, copy_table(from, &tx, table).map_err(|e| format!("复制表 {table} 时出错：{e}"))?));
+    }
+    if postgres {
+        for table in TABLES {
+            tx.execute_batch(&format!("ALTER TABLE {table} ENABLE TRIGGER USER")).map_err(db)?;
+        }
+    }
+    crate::search::rebuild(&tx).map_err(db)?;
+    // Field indexes follow the collections, and those are other collections now.
+    for (name, _) in tx.indexes().map_err(db)?.into_iter().filter(|(name, _)| name.starts_with("hc:")) {
+        tx.execute(&format!("DROP INDEX \"{name}\""), []).map_err(db)?;
+    }
+    crate::changes::sync_all_indexes(&tx)?;
+    // Every page any server has cached was made from what is gone, and every page depends on this counter.
+    tx.execute("INSERT INTO epochs VALUES ('settings', 1) ON CONFLICT (key) DO UPDATE SET n = epochs.n + 1", []).map_err(db)?;
+    // The proof, before any of it is kept: each table has the rows it had there, and every live record is indexed.
+    let count = |conn: &Connection, of: &str| conn.query_row(&format!("SELECT count(*) FROM {of}"), [], |r| r.get::<_, i64>(0)).map_err(db);
+    for table in TABLES {
+        let (theirs, ours) = (count(from, table)?, count(&tx, table)?);
+        if theirs != ours {
+            return Err(format!("表 {table} 复制后行数对不上：来源 {theirs} 行，这边 {ours} 行"));
+        }
+    }
+    let (live, indexed) = (count(&tx, "records WHERE published IS NOT NULL")?, count(&tx, "search")?);
+    if live != indexed {
+        return Err(format!("搜索索引没有建全：线上记录 {live} 条，索引里 {indexed} 条"));
+    }
+    tx.commit().map_err(db)?;
+    Ok(counts)
+}
+
+/// One table: every row, in the columns both databases have, and the numbering of its rows carried on.
+fn copy_table(from: &Connection, to: &Connection, table: &str) -> Result<i64, String> {
+    let theirs = from.columns(table).map_err(db)?;
+    // `rowid` is how Postgres names keyless rows (`number_rows`): it is made there, not brought along.
+    let columns: Vec<String> = to.columns(table).map_err(db)?.into_iter().filter(|c| c != "rowid" && theirs.contains(c)).collect();
+    let names = columns.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
+    // In the order the rows were written, where the engine keeps one.
+    let order = if from.engine() == Engine::Sqlite { " ORDER BY rowid" } else { "" };
+    // ponytail: a table is read whole before it is written, so the largest table has to fit in memory a few times
+    // over; read it in pages (a cursor on Postgres, by rowid on SQLite) when one no longer does.
+    // ponytail: every column is TEXT or INTEGER today, and Postgres hands both back as text SQLite stores right.
+    // A BLOB would arrive as its `\x…` text and be kept as that; convert by the column's type if one is added.
+    let rows: Vec<Vec<Value>> = from
+        .prepare(&format!("SELECT {names} FROM {table}{order}"))
+        .map_err(db)?
+        .query_map([], |r| (0..columns.len()).map(|i| r.get_ref(i).cloned()).collect())
+        .map_err(db)?
+        .collect::<crate::db::Result<_>>()
+        .map_err(db)?;
+    let row = format!("({})", vec!["?"; columns.len()].join(", "));
+    // Many rows to a statement: a trip to the server for each two hundred, not for each one.
+    for some in rows.chunks(200) {
+        let sql = format!("INSERT INTO {table}({names}) VALUES {}", vec![row.as_str(); some.len()].join(", "));
+        to.execute(&sql, some.concat()).map_err(db)?;
+    }
+    if columns.iter().any(|c| c == "id") {
+        // The next row gets a number no row has had: past the highest here, and past where the source had got to,
+        // which is further when it has deleted rows.
+        let highest: Option<i64> = to.query_row(&format!("SELECT max(id) FROM {table}"), [], |r| r.get(0)).map_err(db)?;
+        if let Some(n) = from.last_id(table).map_err(db)?.max(highest) {
+            to.set_last_id(table, n).map_err(db)?;
+        }
+    }
+    Ok(rows.len() as i64)
+}
+
+/// `共 1234 行（records 120、versions 300）`: the tables that had rows.
+pub fn summary(counts: &[(&str, i64)]) -> String {
+    let each: Vec<String> = counts.iter().filter(|(_, n)| *n > 0).map(|(table, n)| format!("{table} {n}")).collect();
+    format!("共 {} 行（{}）", counts.iter().map(|(_, n)| n).sum::<i64>(), each.join("、"))
+}
+
+/// Opens the environment's database at `target` and sets it up. When that is a Postgres database with nothing in
+/// it and `file` is the SQLite database the environment has been in, everything moves across first (`adopt`).
+pub fn open(target: &str, file: &Path) -> Result<Connection, String> {
+    let conn = Connection::open(target).map_err(db)?;
+    // Held from before the tables are made until the move is over: of two servers starting at once, the second
+    // waits here and finds it all done.
+    conn.lock().map_err(db)?;
+    let conn = crate::store::setup(conn).map_err(|e| e.to_string())?;
+    adopt(&conn, file)?;
+    conn.unlock().map_err(db)?;
+    Ok(conn)
+}
+
+/// The move the environment makes by itself: `to` is Postgres and holds nothing, `file` is a SQLite database that
+/// holds something. Everything is copied, stderr is told, and the file is kept under a name nothing opens again.
+/// Anything else, and nothing is copied. A failure leaves `to` empty and the file as it was.
+pub fn adopt(to: &Connection, file: &Path) -> Result<(), String> {
+    if to.engine() != Engine::Postgres || !file.is_file() {
+        return Ok(());
+    }
+    let shown = file.display();
+    if holds_data(to)? {
+        // Which of the two is the environment is not for this to guess: Postgres was chosen and is used. Said every
+        // time, so that content left behind in the file is not taken for lost.
+        eprintln!("注意：现在用的是 HC_DATABASE_URL 指向的 Postgres，它里面已经有内容，所以没有转换；数据目录里的 SQLite 文件 {shown} 没有被用到。要用它整个替换 Postgres 里的内容，运行 cms-harness convert {shown} --replace；不再需要就把它移走。");
+        return Ok(());
+    }
+    // Opened as starting on it would have: with today's tables, whatever version wrote it.
+    let from = crate::store::open(&file.to_string_lossy()).map_err(|e| format!("打不开数据目录里的 SQLite 文件 {shown}：{e}"))?;
+    if !holds_data(&from)? {
+        return Ok(());
+    }
+    eprintln!("数据库选的是 Postgres（HC_DATABASE_URL），它还是空的，而 {shown} 里有这个环境的内容：正在把全部内容复制过去……");
+    let started = std::time::Instant::now();
+    let counts = copy_all(&from, to, false).map_err(|e| {
+        format!("把 {shown} 的内容转到 Postgres 没有成功：{e}。Postgres 里什么都没留下，SQLite 文件原样没动；解决后重新启动会再转一次，去掉 HC_DATABASE_URL 则继续用 SQLite。")
+    })?;
+    eprintln!("转好了：{}，用时 {:.1} 秒。", summary(&counts), started.elapsed().as_secs_f64());
+    let stamp: String = to.query_row("SELECT strftime('%Y%m%d-%H%M%S', 'now')", [], |r| r.get(0)).map_err(db)?;
+    let kept = file.with_extension(format!("before-postgres-{stamp}.db"));
+    // Its log folded in and the file closed, so the one file is the whole copy.
+    let moved = from.checkpoint().map_err(db).and_then(|()| {
+        drop(from);
+        std::fs::rename(file, &kept).map_err(|e| e.to_string())
+    });
+    match moved {
+        Ok(()) => eprintln!("原来的 SQLite 文件留作转换前的副本，改名为 {}。从现在起这个环境用 Postgres。", kept.display()),
+        Err(e) => eprintln!("从现在起这个环境用 Postgres。原来的 SQLite 文件没能改名（{e}）：它还在 {shown}，不再使用。"),
+    }
+    Ok(())
+}
+
+/// `cms-harness convert <source>`: everything from `source`, a `postgres://…` address or the path of a SQLite
+/// file, into `to`. With `replace`, what `to` holds is saved first, as a restore saves it: the rows each table
+/// had, and where that copy went.
+pub fn pull(source: &str, to: &Connection, data_dir: &Path, replace: bool) -> Result<(Counts, Option<PathBuf>), String> {
+    let address = crate::db::is_postgres(source);
+    // An address holds a password: it is not said back.
+    let shown = if address { "来源的 Postgres 数据库".to_string() } else { format!(" SQLite 文件 {source}") };
+    // Opening a path that is not there would make an empty database of it.
+    if !address && !Path::new(source).is_file() {
+        return Err(format!("找不到{shown}"));
+    }
+    let from = crate::store::open(source).map_err(|e| format!("打不开{shown}：{e}"))?;
+    let saved = if replace && holds_data(to)? { Some(crate::backup::safety_copy(to, data_dir)?) } else { None };
+    Ok((copy_all(&from, to, replace)?, saved))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On SQLite, and on Postgres when `HC_TEST_DATABASE_URL` names a server.
+    #[test]
+    fn every_table_setup_makes_is_copied_or_made_again() {
+        let mut databases = vec![Connection::open_in_memory().unwrap()];
+        if let Ok(url) = std::env::var("HC_TEST_DATABASE_URL") {
+            databases.push(Connection::open_scratch(&url).unwrap());
+        }
+        for conn in databases {
+            let conn = crate::store::setup(conn).unwrap();
+            let mut copied = TABLES.to_vec();
+            copied.sort();
+            let made: Vec<String> = conn.tables().unwrap().into_iter().filter(|t| !t.starts_with("search") && t != "epochs").collect();
+            assert_eq!(made, copied, "a new table goes into TABLES, after the tables it points at");
+            assert!(!holds_data(&conn).unwrap(), "setting up puts no rows in");
+            // What `copy_table` counts on: a row's own number is called `id`, and nothing is a BLOB.
+            if conn.engine() == Engine::Sqlite {
+                let odd: i64 = conn.query_row("SELECT count(*) FROM sqlite_master m, pragma_table_info(m.name) c WHERE m.type = 'table' AND m.name NOT LIKE 'search%' AND m.name NOT LIKE 'sqlite_%' AND (upper(c.type) NOT IN ('TEXT', 'INTEGER') OR (c.pk = 1 AND c.type = 'INTEGER' AND c.name != 'id'))", [], |r| r.get(0)).unwrap();
+                assert_eq!(odd, 0);
+            }
+        }
+    }
+}

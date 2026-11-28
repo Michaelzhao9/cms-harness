@@ -1,6 +1,8 @@
-//! The whole site as one zip: `harness.db` (a consistent copy made with `VACUUM INTO`), every file under
-//! `uploads/`, and `backup.json` saying when and from what. Restoring checks the archive first, keeps a backup
-//! of what it replaces under `<data>/backups/`, then swaps the database in.
+//! The whole site as one zip: `harness.db` (a SQLite database), every file under `uploads/`, and `backup.json`
+//! saying when and from what. The same on both engines, so a backup made on one restores into the other: SQLite
+//! writes a consistent copy of itself (`VACUUM INTO`), Postgres is copied into a new SQLite file (`convert`).
+//! Restoring checks the archive first, keeps a backup of what it replaces under `<data>/backups/`, then puts the
+//! database in: SQLite swaps the file, Postgres takes its rows in one transaction.
 
 use crate::db::{Connection, Engine};
 use std::io::{Read, Seek, Write};
@@ -10,21 +12,20 @@ use std::path::{Path, PathBuf};
 pub const MAX_ARCHIVE: usize = 1 << 30;
 const MAX_UNPACKED: u64 = 8 << 30;
 
-/// Why there is no backup or restore of a Postgres database here.
-// ponytail: both copy and swap SQLite's one file; a Postgres database needs a design of its own (pg_dump, or
-// rows written out table by table). Until then it is refused, and says what to use.
-pub const NOT_ON_POSTGRES: &str = "这个站点的数据库是 Postgres，这里的备份和恢复还不支持它：请用 pg_dump 和 pg_restore 备份、恢复数据库，并另外保存 uploads 目录。";
-
 /// Writes the backup of `conn` and `data_dir/uploads` to `out`.
 pub fn export(conn: &Connection, data_dir: &Path, out: impl Write + Seek) -> Result<(), String> {
-    if conn.engine() == Engine::Postgres {
-        return Err(NOT_ON_POSTGRES.into());
-    }
     let tmp = data_dir.join(format!(".backup-{}.db", rand_suffix()));
-    let _ = std::fs::remove_file(&tmp);
-    conn.copy_to(&tmp).map_err(|e| format!("复制数据库失败：{e}"))?;
-    let result = write_zip(&tmp, &data_dir.join("uploads"), out);
-    let _ = std::fs::remove_file(&tmp);
+    remove_db(&tmp);
+    let copied = match conn.engine() {
+        Engine::Sqlite => conn.execute("VACUUM INTO ?1", [&*tmp.to_string_lossy()]).map(drop).map_err(|e| e.to_string()),
+        // No file to copy: every row goes into a new SQLite database, closed with its log folded in before it is zipped.
+        Engine::Postgres => crate::store::open(&tmp.to_string_lossy()).map_err(|e| e.to_string()).and_then(|copy| {
+            crate::convert::copy_all(conn, &copy, false)?;
+            copy.checkpoint().map_err(|e| e.to_string())
+        }),
+    };
+    let result = copied.map_err(|e| format!("复制数据库失败：{e}")).and_then(|()| write_zip(&tmp, &data_dir.join("uploads"), out));
+    remove_db(&tmp);
     result
 }
 
@@ -155,6 +156,14 @@ pub fn swap_in(unpacked: Unpacked, db_path: &Path) -> Result<(), String> {
     moved
 }
 
+/// Postgres has no file to swap: the unpacked database's rows take the place of what `conn` holds, all of them or
+/// none.
+pub fn copy_in(unpacked: Unpacked, conn: &Connection) -> Result<(), String> {
+    let copied = crate::store::open(&unpacked.db.to_string_lossy()).map_err(|e| e.to_string()).and_then(|from| crate::convert::copy_all(&from, conn, true));
+    remove_db(&unpacked.db);
+    copied.map(drop).map_err(|e| format!("换上备份的数据库失败：{e}"))
+}
+
 /// Where the automatic backup before a restore goes: `<data>/backups/before-restore-<time>.zip`.
 pub fn safety_copy(conn: &Connection, data_dir: &Path) -> Result<PathBuf, String> {
     let dir = data_dir.join("backups");
@@ -165,15 +174,15 @@ pub fn safety_copy(conn: &Connection, data_dir: &Path) -> Result<PathBuf, String
     Ok(path)
 }
 
-/// Restores a running server: unpacks and checks the archive, saves a backup of the current site, then swaps the
-/// database under the connection lock and reopens it. Returns where the backup of the old site went.
+/// Restores a running server: unpacks and checks the archive, saves a backup of the current site, then puts the
+/// backup's database in under the connection lock (SQLite: swaps the file and reopens it). Returns where the
+/// backup of the old site went.
 pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
-    let db_path = {
-        let conn = app.conn();
-        if conn.engine() == Engine::Postgres {
-            return Err(NOT_ON_POSTGRES.into());
-        }
-        PathBuf::from(conn.path().filter(|p| !p.is_empty()).ok_or("这个数据库在内存里，不能恢复。")?)
+    // The unpacked database waits beside the SQLite file; on Postgres, where that file would be.
+    let db_path = match app.conn().path() {
+        Some("") => return Err("这个数据库在内存里，不能恢复。".into()),
+        Some(path) => PathBuf::from(path),
+        None => app.data_dir.join("harness.db"),
     };
     let unpacked = unpack(bytes, &db_path, &app.data_dir)?;
     let mut conn = app.conn();
@@ -184,15 +193,19 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
             return Err(e);
         }
     };
-    // Close the old connection before its files are replaced.
-    *conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
-    // Whatever happened, a database is open again: the backup's, or the old one if the swap failed.
-    let swapped = swap_in(unpacked, &db_path);
-    match crate::store::open(&db_path.to_string_lossy()) {
-        Ok(c) => *conn = c,
-        Err(e) => return Err(format!("打开恢复后的数据库失败：{e}。恢复前的整站备份在 {}。", saved.display())),
+    if conn.engine() == Engine::Postgres {
+        copy_in(unpacked, &conn)?;
+    } else {
+        // Close the old connection before its files are replaced.
+        *conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        // Whatever happened, a database is open again: the backup's, or the old one if the swap failed.
+        let swapped = swap_in(unpacked, &db_path);
+        match crate::store::open(&db_path.to_string_lossy()) {
+            Ok(c) => *conn = c,
+            Err(e) => return Err(format!("打开恢复后的数据库失败：{e}。恢复前的整站备份在 {}。", saved.display())),
+        }
+        swapped?;
     }
-    swapped?;
     app.cache.clear();
     crate::changes::sync_all_indexes(&conn)?;
     if let Some(settings) = crate::llm::effective(&conn) {

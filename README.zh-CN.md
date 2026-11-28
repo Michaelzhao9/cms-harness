@@ -131,6 +131,7 @@ cargo build --release
 - 🗂️ **直接管任何数据。** 🆕 每个集合的列表都能搜索（记录里任何地方的文字，草稿也搜得到）、导出成 CSV、把 CSV 里的行导入成草稿。导入前每一行都先检查，有一行不对就一行都不进；导出的表格里，会被表格软件当成公式执行的内容已经处理过。
 - ⏰ **定时发布。** 在「发布前看一遍」里选一个时间，到时间按普通发布的检查和记录上线。
 - 💾 **备份和恢复。** 整站（数据库和上传的文件）打成一个 zip，在 **设置 → 备份** 下载，或运行 `cms-harness backup`。恢复前会先检查备份，并把现在的整站另存一份。
+- 🗄️ **SQLite 或 Postgres。** 🆕 默认是一个文件。设了 `HC_DATABASE_URL`，整个环境就在 Postgres 上：第一次启动时自己把全部内容转过去，要换回来用 `cms-harness convert`。在一种数据库上做的备份可以恢复到另一种里。
 - 🗺️ **SEO 基础，自动做好。** `sitemap.xml` 和 `robots.txt` 跟着每次发布更新，每种语言都有。
 - 🈶 **中文和英文。** 后台在设置里切换，对话按管理员的语言回答。
 
@@ -194,8 +195,35 @@ cargo build --release
 | `cms-harness backup [文件.zip]` | 把整站（数据库和上传的文件）备份成一个 zip |
 | `cms-harness restore <文件.zip>` | 用备份替换整站（先停掉正在运行的服务） |
 | `cms-harness export <目录>` | 把线上网站导出成静态文件（`HC_ORIGIN` 设成它要放的网址） |
+| `cms-harness convert <来源> [--replace]` | 把另一个数据库（`postgres://…` 或 SQLite 文件）的全部内容复制进现在用的数据库 |
 
 搭建者（builder）管结构、密钥、管理员、模型、技能和通知发到哪里；编辑（editor）写内容、发布内容。
+</details>
+
+<details>
+<summary><b>数据库：SQLite 或 Postgres</b></summary>
+
+用哪种数据库是整个环境的选择，在服务器启动时定。环境里的一切（每个端、后台、接口、备份）都在选定的那一种上。
+
+- **SQLite**（默认）：什么都不用设。数据库是一个文件 `<HC_DATA>/harness.db`。
+- **Postgres**：设 `HC_DATABASE_URL=postgres://用户:密码@主机:5432/库名`。要 Postgres 14 或更新。库要先建好，表在第一次启动时自己建。这条连接目前没有 TLS，所以服务器和 Postgres 要在同一台机器或同一个内网里。
+
+**转换由环境自己完成。** 数据目录里还放着 SQLite 文件时，带着指向一个空 Postgres 库的 `HC_DATABASE_URL` 启动，它会先把全部内容复制过去再开始服务：内容、草稿、历史、账号、登录状态、设置。它在 stderr 里说明正在做什么、复制了多少行、用了多久。搜索索引会重建，行数逐表核对，全部在一个事务里：只要有一步失败，Postgres 里什么都不留，SQLite 文件原样不动，服务器停下并说明原因。转完以后 SQLite 文件留作副本，改名为 `harness.before-postgres-<时间>.db`，不会再被打开。不只是启动服务，任何命令都会先做这件事，所以在新的 Postgres 上运行 `cms-harness admin` 不会另起一个空站。上传的文件在数据目录里，不用动。
+
+已经有内容的 Postgres 库不会被这样写入：服务器照常用它，并在 stderr 里说明旁边的 SQLite 文件没有被用到。要明确地把一个数据库的内容放到另一个里，两个方向都用：
+
+```bash
+# 换回 SQLite：去掉 HC_DATABASE_URL，然后
+cms-harness convert postgres://用户:密码@主机:5432/库名
+# 或者从一个 SQLite 文件、另一个 Postgres 复制进现在用的数据库
+cms-harness convert /path/to/harness.db
+```
+
+`convert` 把内容复制进环境现在设定要用的数据库。这个数据库必须是空的；加 `--replace` 则先把它另存到 `<HC_DATA>/backups/` 再替换。来源不会被清空，也不会被改名。运行前先停掉服务；来源属于另一个数据目录时，`uploads` 目录要自己复制过来。
+
+**备份在两种数据库上是同一种东西。** 备份永远是一个 zip，里面是一个 SQLite 文件和上传的文件，所以在 SQLite 上做的备份可以恢复到 Postgres，反过来也行。
+
+**两种数据库还有哪些不同。** 搜索在两边找到的记录相同，但排序不同（SQLite 用 BM25，Postgres 看词出现的多少）。Postgres 存不了带 NUL 字符的文字。在 Postgres 上，备份和恢复是逐行复制而不是复制一个文件，所以更慢，并且要把最大的一张表放进内存。**设置 → 数据库** 里能看到环境现在用的是哪一种。
 </details>
 
 <details>
@@ -355,7 +383,8 @@ export default function (req) {
 | `HC_HOST` | `127.0.0.1` | 监听地址（Docker 镜像里是 `0.0.0.0`） |
 | `HC_PORT` | `4200` | 端口 |
 | `HC_DATA` | `data` | 数据目录，上传的文件也在这里（Docker 镜像里是 `/data`） |
-| `HC_DB` | `<HC_DATA>/harness.db` | 数据库文件 |
+| `HC_DB` | `<HC_DATA>/harness.db` | 数据库文件（SQLite） |
+| `HC_DATABASE_URL` | 不设 | 设成 `postgres://用户:密码@主机:端口/库名`，整个环境就用 Postgres，不用 SQLite 文件 |
 | `HC_ORIGIN` | `http://127.0.0.1:<端口>` | 对外网址，必须和浏览器地址栏完全一致 |
 | `HC_SITE_NAME` | `CMS Harness` | 在设置里改名之前用的站点名 |
 | `HC_ADMIN_PASSWORD` | 随机 | `cms-harness admin` 用的密码 |

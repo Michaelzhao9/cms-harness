@@ -21,12 +21,15 @@
 //! - `open_in_memory`, `path`: SQLite's database is one file (or memory) named by a path; Postgres has no path.
 //!   `open_scratch` is Postgres's throwaway database.
 //! - `enforce_foreign_keys`, `use_wal`, `checkpoint`: SQLite pragmas; Postgres needs none of them.
-//! - `has_column`, `tables`, `indexes`: SQLite's `pragma_table_info` and `sqlite_master`, or Postgres's catalogs.
+//! - `columns`, `tables`, `indexes`: SQLite's `pragma_table_info` and `sqlite_master`, or Postgres's catalogs.
 //! - `number_rows`: SQLite numbers the rows of every table (`rowid`); a Postgres table gets a column of that name.
+//! - `last_id`, `set_last_id`: where each keeps the number it last gave a row (`sqlite_sequence`, a sequence).
+//! - `lock`, `unlock`: an advisory lock for what two servers must not do at once; a SQLite file has one writer.
+//! - `server`: where a Postgres database is; SQLite has `path`.
 //! - `savepoint`: SQLite begins a transaction for a savepoint that has none around it; Postgres is told to.
 //! - `Engine::like`: SQLite's `LIKE` ignores the case of ASCII letters, which on Postgres is `ILIKE`.
-//! - `copy_to`: `VACUUM INTO`, the consistent copy a backup zips. (`backup.rs` also swaps the database file itself.)
-//!   Not on Postgres yet.
+//! - A backup is a SQLite file: SQLite copies itself (`VACUUM INTO`) and a restore swaps the file; Postgres is
+//!   copied out and in row by row (`backup.rs`, `convert.rs`).
 //! - `create_fts_table`: an FTS5 virtual table. (`search.rs` reads it with `MATCH` and `bm25`, by `rowid`.) Postgres
 //!   has none: `search.rs` keeps a table of its own there.
 //! - `create_text_function`: a Rust function SQL can call (`hc_text` and `hc_terms`, called by the search triggers).
@@ -43,6 +46,11 @@ use rusqlite::types::{Value as Native, ValueRef};
 use std::path::Path;
 use std::cell::Cell;
 use std::rc::Rc;
+
+/// Whether `target` is the address of a Postgres server (and not the path of a SQLite file).
+pub fn is_postgres(target: &str) -> bool {
+    pg::is_url(target)
+}
 
 /// Which database engine a connection talks to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -599,6 +607,32 @@ impl Connection {
         }
     }
 
+    /// The Postgres server and database, as `host/database` (`host:port/database` off the usual port): never the
+    /// user or the password. `None` on SQLite.
+    pub fn server(&self) -> Option<&str> {
+        match &self.inner {
+            Inner::Sqlite(_) => None,
+            Inner::Postgres(pg) => Some(&pg.place),
+        }
+    }
+
+    /// Postgres: waits until no other connection holds this database's (this schema's) lock, then holds it until
+    /// `unlock`, or until the connection closes. For what two servers starting at once must not both do. A
+    /// SQLite file has one writer at a time as it is.
+    pub fn lock(&self) -> Result<()> {
+        match self.inner {
+            Inner::Sqlite(_) => Ok(()),
+            Inner::Postgres(_) => self.execute_batch("SELECT pg_advisory_lock(4200, hashtext(current_schema()))"),
+        }
+    }
+
+    pub fn unlock(&self) -> Result<()> {
+        match self.inner {
+            Inner::Sqlite(_) => Ok(()),
+            Inner::Postgres(_) => self.execute_batch("SELECT pg_advisory_unlock(4200, hashtext(current_schema()))"),
+        }
+    }
+
     /// SQLite leaves foreign keys unchecked unless each connection asks; Postgres always checks.
     pub fn enforce_foreign_keys(&self) -> Result<()> {
         match self.inner {
@@ -660,20 +694,40 @@ impl Connection {
         }
     }
 
-    /// Whether `table` has `column`: how a migration knows it has already run.
-    pub fn has_column(&self, table: &str, column: &str) -> Result<bool> {
+    /// The columns of `table`, in order. (Not the `rowid` SQLite gives every row.)
+    pub fn columns(&self, table: &str) -> Result<Vec<String>> {
         let sql = match self.inner {
-            Inner::Sqlite(_) => "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2",
-            Inner::Postgres(_) => "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = lower(?1) AND column_name = lower(?2)",
+            Inner::Sqlite(_) => "SELECT name FROM pragma_table_info(?1)",
+            Inner::Postgres(_) => "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = lower(?1) ORDER BY ordinal_position",
         };
-        self.prepare(sql)?.exists([table, column])
+        self.prepare(sql)?.query_map([table], |r| r.get(0))?.collect()
     }
 
-    /// Writes a consistent copy of the whole database to a new file at `path`.
-    pub fn copy_to(&self, path: &Path) -> Result<()> {
+    /// Whether `table` has `column`: how a migration knows it has already run.
+    pub fn has_column(&self, table: &str, column: &str) -> Result<bool> {
+        Ok(self.columns(table)?.iter().any(|c| c.eq_ignore_ascii_case(column)))
+    }
+
+    /// The last number the database itself gave a row of `table` as its `id`, where it keeps one: SQLite for an
+    /// AUTOINCREMENT table (that is how an id is never given twice), Postgres for every `INTEGER PRIMARY KEY`.
+    pub fn last_id(&self, table: &str) -> Result<Option<i64>> {
+        let sql = match self.inner {
+            Inner::Sqlite(_) => "SELECT seq FROM sqlite_sequence WHERE name = ?1",
+            Inner::Postgres(_) => "SELECT pg_sequence_last_value(pg_get_serial_sequence(?1, 'id')::regclass)",
+        };
+        Ok(self.query_row(sql, [table], |r| r.get::<_, Option<i64>>(0)).optional()?.flatten())
+    }
+
+    /// Makes the next `id` the database gives a row of `table` come after `n`.
+    pub fn set_last_id(&self, table: &str, n: i64) -> Result<()> {
         match self.inner {
-            Inner::Sqlite(_) => self.execute("VACUUM INTO ?1", [&*path.to_string_lossy()]).map(drop),
-            Inner::Postgres(_) => not_on_postgres("A copy of the database (backup)"),
+            // Only an AUTOINCREMENT table keeps a count (once it has had a row); the others number a new row after
+            // the highest there is.
+            Inner::Sqlite(_) => {
+                self.execute("INSERT INTO sqlite_sequence(name, seq) SELECT name, 0 FROM sqlite_master WHERE name = ?1 AND sql LIKE '%AUTOINCREMENT%' AND name NOT IN (SELECT name FROM sqlite_sequence)", [table])?;
+                self.execute("UPDATE sqlite_sequence SET seq = ?2 WHERE name = ?1", params![table, n]).map(drop)
+            }
+            Inner::Postgres(_) => self.query_row("SELECT setval(pg_get_serial_sequence(?1, 'id'), ?2)", params![table, n], |_| Ok(())),
         }
     }
 
@@ -895,6 +949,27 @@ mod tests {
     }
 
     #[test]
+    fn columns_are_listed_and_ids_go_on_from_where_they_are_told() {
+        both(|conn| {
+            conn.execute_batch("CREATE TABLE a(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT); CREATE TABLE b(id INTEGER PRIMARY KEY, n INTEGER)").unwrap();
+            assert_eq!(conn.columns("a").unwrap(), ["id", "name"]);
+            assert!(conn.has_column("A", "NAME").unwrap() && !conn.has_column("a", "nope").unwrap() && !conn.has_column("nope", "id").unwrap());
+            let next = |table: &str| conn.query_row(&format!("INSERT INTO {table} DEFAULT VALUES RETURNING id"), [], |r| r.get::<_, i64>(0)).unwrap();
+            // A table that has never had a row, told where another database's had got to.
+            assert_eq!(conn.last_id("a").unwrap(), None);
+            conn.set_last_id("a", 41).unwrap();
+            assert_eq!((next("a"), conn.last_id("a").unwrap()), (42, Some(42)));
+            // Rows that came with their numbers: the next one comes after the highest, however each engine knows.
+            conn.execute("INSERT INTO b(id) VALUES (5)", []).unwrap();
+            conn.set_last_id("b", 5).unwrap();
+            assert_eq!(next("b"), 6);
+            // A lock taken twice is given back twice.
+            conn.lock().and_then(|()| conn.lock()).and_then(|()| conn.unlock()).and_then(|()| conn.unlock()).unwrap();
+            assert_eq!(conn.server().is_some(), conn.engine() == Engine::Postgres);
+        });
+    }
+
+    #[test]
     fn times_and_small_documents_are_read_alike() {
         both(|conn| {
             let time = |t: &str, shift: &str| conn.query_row("SELECT datetime(?1, ?2)", [t, shift], |r| r.get::<_, Option<String>>(0)).unwrap();
@@ -979,6 +1054,5 @@ mod tests {
         assert!(tx.commit().is_err());
         assert_eq!(conn.query_row("SELECT count(*), count(*) > 1 FROM t", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap(), (2, 1));
         assert_eq!(conn.prepare("SELECT id, name FROM t").unwrap().column_count(), 2);
-        assert!(conn.copy_to(Path::new("x")).unwrap_err().to_string().contains("not available on Postgres yet"));
     }
 }

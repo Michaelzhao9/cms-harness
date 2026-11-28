@@ -701,7 +701,7 @@ pub fn default_model(provider: Provider, models: &[ModelInfo]) -> Option<String>
 
 // ---------- Settings saved from the admin ----------
 
-fn ensure_table(conn: &crate::db::Connection) -> Result<(), String> {
+pub(crate) fn ensure_table(conn: &crate::db::Connection) -> Result<(), String> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS llm_settings (id INTEGER PRIMARY KEY CHECK (id = 1), preset TEXT NOT NULL, base_url TEXT NOT NULL,
          model TEXT NOT NULL, api_key TEXT, updated_at TEXT NOT NULL DEFAULT (datetime('now')))",

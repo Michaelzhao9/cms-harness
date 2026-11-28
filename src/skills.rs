@@ -14,7 +14,7 @@ pub const MAX_SKILL_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_FILES: usize = 500;
 pub const MAX_FILE: usize = 1024 * 1024;
 
-fn ensure_tables(conn: &Connection) -> Result<(), String> {
+pub(crate) fn ensure_tables(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS skills (name TEXT PRIMARY KEY, description TEXT NOT NULL, source TEXT NOT NULL,
             enabled INTEGER NOT NULL DEFAULT 1, installed_by TEXT NOT NULL, installed_at TEXT NOT NULL DEFAULT (datetime('now')));

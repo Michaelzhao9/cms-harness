@@ -117,6 +117,23 @@ pub fn refresh(conn: &Connection) -> crate::db::Result<()> {
     work.release()
 }
 
+/// Postgres: makes the index again from the published records, after rows were loaded with the triggers off.
+/// (SQLite's are never off: its index is right as soon as a row is in.)
+// ponytail: through `refresh`, so one statement for each record; write many records to a statement if moving a
+// large site takes too long.
+pub fn rebuild(conn: &Connection) -> crate::db::Result<()> {
+    if conn.engine() == Engine::Sqlite {
+        return Ok(());
+    }
+    // Waits for the lock `refresh` only tries for, so the work is done here and not left to another server.
+    conn.execute_batch(
+        "DELETE FROM search; DELETE FROM search_stale;
+         INSERT INTO search_stale SELECT id FROM records WHERE published IS NOT NULL;
+         SELECT pg_advisory_xact_lock(4201, hashtext(current_schema()));",
+    )?;
+    refresh(conn)
+}
+
 /// What a `tsvector` can hold of one term, and of one text.
 const MAX_TERM: usize = 2046;
 const MAX_VECTOR: usize = 900_000;

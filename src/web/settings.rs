@@ -210,8 +210,24 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
         "open": extra.open,
         // Where messages go is the builder's to see: an address is a way into someone's group.
         "hooks": if builder { crate::hooks::section(app) } else { Value::Null },
+        "database": if builder { database_section(app) } else { Value::Null },
     });
     Ok(Out::Page(status, "settings.html", content::shell(app, user, "settings", ctx)))
+}
+
+/// Which database the environment is on: SQLite and its file with its size, or Postgres and where it is. The
+/// address's user and password are in neither.
+fn database_section(app: &App) -> Value {
+    let conn = app.conn();
+    if let Some(place) = conn.server() {
+        return json!({ "engine": "Postgres", "place": place });
+    }
+    let file = conn.path().filter(|p| !p.is_empty());
+    let size = file.and_then(|p| std::fs::metadata(p).ok()).map(|m| match m.len() {
+        n if n < 1 << 20 => format!("{} KB", n.div_ceil(1024)),
+        n => format!("{:.1} MB", n as f64 / f64::from(1 << 20)),
+    });
+    json!({ "engine": "SQLite", "place": file, "size": size })
 }
 
 fn refused(app: &App, user: &AdminUser, error: String) -> Result<Out, Out> {

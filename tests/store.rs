@@ -10,7 +10,7 @@ fn creates_all_tables_and_is_idempotent() {
         cms_harness::db::Engine::Sqlite => &["search", "search_config", "search_content", "search_data", "search_docsize", "search_idx"],
         cms_harness::db::Engine::Postgres => &["search", "search_stale"],
     };
-    let mut expected = vec!["admin_sessions", "admins", "api_keys", "collections", "epochs", "fn_log", "hook_outbox", "hooks", "login_attempts", "member_attempts", "member_sessions", "members", "notes", "options", "preview_tokens", "records", "releases", "schedules", "shield_events", "site_files", "site_settings", "url_history", "versions", "views", "web_search"];
+    let mut expected = vec!["admin_sessions", "admins", "api_keys", "collections", "epochs", "fn_log", "hook_outbox", "hooks", "llm_settings", "login_attempts", "member_attempts", "member_sessions", "members", "notes", "options", "preview_tokens", "records", "releases", "schedules", "shield_events", "site_files", "site_settings", "skill_files", "skills", "url_history", "versions", "views", "web_search"];
     expected.extend(search);
     expected.sort();
     assert_eq!(names, expected);

@@ -35,6 +35,9 @@ pub struct Reply {
 }
 
 pub struct Client {
+    /// Where the database is, for people: `host/database`, the port after the host when it is not the usual one.
+    /// The user and the password are not in it.
+    pub place: String,
     // An `Option` so dropping can hang up before it waits for the thread.
     jobs: Option<mpsc::Sender<String>>,
     replies: mpsc::Receiver<Result<Reply>>,
@@ -61,7 +64,7 @@ impl Client {
     fn connect(url: &str, first: String, last: Option<String>) -> Result<Client> {
         let (jobs, inbox) = mpsc::channel::<String>();
         let (outbox, replies) = mpsc::channel();
-        let url = url.to_string();
+        let (place, url) = (place(url), url.to_string());
         let work = move || {
             let mut pg = match postgres::Client::connect(&url, postgres::NoTls) {
                 Ok(pg) => pg,
@@ -78,7 +81,7 @@ impl Client {
             }
         };
         let worker = std::thread::Builder::new().name("postgres".into()).spawn(work).map_err(|e| Error::Other(e.to_string()))?;
-        let client = Client { jobs: Some(jobs), replies, worker: Some(worker) };
+        let client = Client { place, jobs: Some(jobs), replies, worker: Some(worker) };
         client.replies.recv().map_err(|_| closed())??;
         Ok(client)
     }
@@ -93,6 +96,18 @@ impl Client {
     pub fn query(&self, sql: &str, values: &[Value]) -> Result<Reply> {
         self.run(&inline(&translate(sql), values)?)
     }
+}
+
+fn place(url: &str) -> String {
+    let Ok(config) = url.parse::<postgres::Config>() else { return String::new() };
+    let host = match config.get_hosts().first() {
+        Some(postgres::config::Host::Tcp(name)) => name.clone(),
+        // A socket on this machine.
+        _ => "localhost".into(),
+    };
+    let port = config.get_ports().first().filter(|p| **p != 5432).map(|p| format!(":{p}")).unwrap_or_default();
+    // Postgres takes the user's name for a database that is not named.
+    format!("{host}{port}/{}", config.get_dbname().or(config.get_user()).unwrap_or_default())
 }
 
 impl Drop for Client {

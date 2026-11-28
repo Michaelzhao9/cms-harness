@@ -5,13 +5,13 @@ use common::*;
 use serde_json::json;
 use std::io::{Cursor, Read, Write};
 
-/// An app on a database file, as a real server has, with one published record and one upload.
-/// A SQLite file whatever engine the other tests run on: a backup is that file, and a restore swaps it.
-fn file_app() -> (Shared, std::path::PathBuf) {
+/// An app with a data directory, as a real server has, with one published record and one upload: on Postgres, or
+/// on a SQLite file (a backup of a database in memory cannot be restored into it).
+fn site(postgres: bool) -> (Shared, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("hc-backup-{:016x}", rand::random::<u64>()));
     std::fs::create_dir_all(dir.join("uploads")).unwrap();
-    let db = dir.join("harness.db");
-    let app = App::new(store::open(db.to_str().unwrap()).unwrap(), dir.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
+    let conn = if postgres { common::store() } else { store::open(dir.join("harness.db").to_str().unwrap()).unwrap() };
+    let app = App::new(conn, dir.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
     cms_harness::auth::create_admin(&app.conn(), "owner@test", "builder", Some("secret-pass")).unwrap();
     ok(&app, &builder(), "create_collection", json!({ "name": "notes", "title": "笔记", "read": "public", "note": "建",
         "fields": [{ "name": "title", "title": "标题", "type": "text" }] }));
@@ -19,6 +19,11 @@ fn file_app() -> (Shared, std::path::PathBuf) {
     publish_all(&app);
     std::fs::write(dir.join("uploads").join("ab12cd.png"), b"png bytes").unwrap();
     (app, dir)
+}
+
+/// On the engine the other tests run on: Postgres when `HC_TEST_DATABASE_URL` is set.
+fn file_app() -> (Shared, std::path::PathBuf) {
+    site(std::env::var("HC_TEST_DATABASE_URL").is_ok())
 }
 
 fn archive(app: &Shared) -> Vec<u8> {
@@ -119,15 +124,23 @@ async fn only_builders_download_and_restore_from_settings() {
     assert!(!settings.contains("id=\"s-backup\"") && !settings.contains("/admin/settings/restore"), "an editor's page has no backup row");
 }
 
-/// A Postgres database has no file to copy or swap: backup and restore are refused there, and say what to use.
+/// Needs Postgres: runs when `HC_TEST_DATABASE_URL` is set. A backup is the same thing from either engine, so each
+/// restores the other's.
 #[test]
-fn postgres_refuses_backup_and_restore_and_says_why() {
+fn a_backup_from_one_engine_restores_into_the_other() {
     if std::env::var("HC_TEST_DATABASE_URL").is_err() {
         return;
     }
-    let app = app();
-    let refused = backup::export(&app.conn(), &app.data_dir, Cursor::new(Vec::new())).unwrap_err();
-    assert!(refused.contains("pg_dump"), "{refused}");
-    let refused = backup::restore_live(&app, b"not looked at").unwrap_err();
-    assert!(refused.contains("pg_dump"), "{refused}");
+    let ((postgres, _), (sqlite, _)) = (site(true), site(false));
+    for (app, title) in [(&postgres, "Postgres 上的笔记"), (&sqlite, "SQLite 上的笔记")] {
+        ok(app, &builder(), "create_record", json!({ "collection": "notes", "note": "写", "data": { "title": title } }));
+        publish_all(app);
+    }
+    let (from_postgres, from_sqlite) = (archive(&postgres), archive(&sqlite));
+    for (app, bytes, title, gone) in [(&sqlite, from_postgres, "Postgres 上的笔记", "SQLite 上的笔记"), (&postgres, from_sqlite, "SQLite 上的笔记", "Postgres 上的笔记")] {
+        backup::restore_live(app, &bytes).unwrap();
+        let found = |text: &str| cms_harness::search::search(&app.conn(), text, None, cms_harness::access::Viewer::Anon, 5).unwrap().len();
+        assert!(titles(app).contains(&title.to_string()) && !titles(app).contains(&gone.to_string()), "{:?}", titles(app));
+        assert_eq!((found(title), found(gone), found("备份之前")), (1, 0, 1));
+    }
 }

@@ -6,20 +6,22 @@
 //!   cms-harness admin-origin <url|off>                  put the admin on its own address, or back on the site's
 //!   cms-harness backup [file.zip]                       write the whole site (database and uploads) to a zip
 //!   cms-harness restore <file.zip>                      replace the whole site with a backup (stop the server first)
+//!   cms-harness convert <source> [--replace]            copy everything from another database into this one
 //!   cms-harness export <dir>                            write the live site as static files (set HC_ORIGIN to its address)
 //!
 //! Settings come from the environment: HC_PORT (4200), HC_DATA (data), HC_DB (<HC_DATA>/harness.db),
-//! HC_DATABASE_URL (postgres://user:password@host:port/database, instead of the SQLite file; `backup` and
-//! `restore` are not for it yet),
+//! HC_DATABASE_URL (postgres://user:password@host:port/database, instead of the SQLite file; an empty one takes
+//! over what the SQLite file holds when it is first opened),
 //! HC_HOST (127.0.0.1; 0.0.0.0 in a container), HC_ORIGIN (http://127.0.0.1:<port>), HC_SITE_NAME (CMS Harness),
 //! HC_ADMIN_PASSWORD (for `admin`),
 //! HC_TRUST_PROXY (set to 1 behind a reverse proxy so login rate limits use X-Forwarded-For),
 //! HC_ADMIN_ORIGIN (the admin's own origin, or `off`; overrides 设置 → 网址).
 
 use cms_harness::web::address;
-use cms_harness::{api, auth, changes, store, App};
+use cms_harness::db::Engine;
+use cms_harness::{api, auth, backup, changes, convert, store, App};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "用法：
@@ -29,6 +31,8 @@ const USAGE: &str = "用法：
   cms-harness admin-origin <网址|off>                  把后台放到自己的网址上；off 切回和网站同一个网址
   cms-harness backup [文件.zip]                        把整站（数据库和上传的文件）备份成一个 zip
   cms-harness restore <文件.zip>                       用备份替换整站（先停掉正在运行的服务）
+  cms-harness convert <来源> [--replace]               把另一个数据库（postgres://… 或 SQLite 文件）的全部内容复制进现在用的数据库；
+                                                       现在的数据库要是空的，--replace 则先另存一份再替换
   cms-harness export <目录>                            把线上网站导出成静态文件（HC_ORIGIN 设成它要放的网址）";
 
 fn env(name: &str, default: &str) -> String {
@@ -40,7 +44,7 @@ fn main() -> ExitCode {
     // Check the command before anything is created on disk.
     let known = match args.first().map(String::as_str) {
         None => true,
-        Some("admin" | "key" | "admin-origin" | "restore" | "export") => args.len() >= 2,
+        Some("admin" | "key" | "admin-origin" | "restore" | "export" | "convert") => args.len() >= 2,
         Some("backup") => true,
         Some(_) => false,
     };
@@ -50,31 +54,30 @@ fn main() -> ExitCode {
     }
     let port = env("HC_PORT", "4200");
     let data = PathBuf::from(env("HC_DATA", "data"));
-    // The address holds a password: messages name the variable instead.
-    let url = std::env::var("HC_DATABASE_URL").ok().filter(|v| !v.trim().is_empty());
-    let (db, shown) = match url {
+    // The SQLite file, which is the database unless an address says Postgres. The address holds a password:
+    // messages name the variable instead.
+    let file = env("HC_DB", &data.join("harness.db").to_string_lossy());
+    let (db, shown) = match std::env::var("HC_DATABASE_URL").ok().filter(|v| !v.trim().is_empty()) {
         Some(url) => (url, "HC_DATABASE_URL".to_string()),
-        None => {
-            let file = env("HC_DB", &data.join("harness.db").to_string_lossy());
-            (file.clone(), file)
-        }
+        None => (file.clone(), file.clone()),
     };
     if let Err(e) = std::fs::create_dir_all(&data) {
         eprintln!("无法创建数据目录 {}：{e}", data.display());
         return ExitCode::FAILURE;
     }
-    let conn = match store::open(&db) {
+    // Whatever opens the environment first on an empty Postgres moves the SQLite file's contents in, so no
+    // command can start filling it beside them. `convert` is told what to copy.
+    let opened = match args.first().map(String::as_str) {
+        Some("convert") => store::open(&db).map_err(|e| e.to_string()),
+        _ => convert::open(&db, Path::new(&file)),
+    };
+    let conn = match opened {
         Ok(c) => c,
         Err(e) => {
             eprintln!("无法打开数据库 {shown}：{e}");
             return ExitCode::FAILURE;
         }
     };
-    // A backup copies the SQLite file and a restore swaps it; there is no file here.
-    if conn.engine() == cms_harness::db::Engine::Postgres && matches!(args.first().map(String::as_str), Some("backup" | "restore")) {
-        eprintln!("{}", cms_harness::backup::NOT_ON_POSTGRES);
-        return ExitCode::FAILURE;
-    }
 
     match args.first().map(String::as_str) {
         None => serve(conn, data, port),
@@ -167,7 +170,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match cms_harness::backup::export(&conn, &data, file) {
+            match backup::export(&conn, &data, file) {
                 Ok(()) => {
                     println!("已备份到 {out}");
                     ExitCode::SUCCESS
@@ -206,12 +209,17 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let db_path = PathBuf::from(&db);
-            let restored = cms_harness::backup::unpack(&bytes, &db_path, &data).and_then(|unpacked| {
-                let saved = cms_harness::backup::safety_copy(&conn, &data)?;
-                drop(conn);
-                cms_harness::backup::swap_in(unpacked, &db_path)?;
-                store::open(&db).map_err(|e| format!("打开恢复后的数据库失败：{e}"))?;
+            // On Postgres the unpacked database waits where the SQLite file would be.
+            let db_path = PathBuf::from(&file);
+            let restored = backup::unpack(&bytes, &db_path, &data).and_then(|unpacked| {
+                let saved = backup::safety_copy(&conn, &data)?;
+                if conn.engine() == Engine::Postgres {
+                    backup::copy_in(unpacked, &conn)?;
+                } else {
+                    drop(conn);
+                    backup::swap_in(unpacked, &db_path)?;
+                    store::open(&db).map_err(|e| format!("打开恢复后的数据库失败：{e}"))?;
+                }
                 Ok(saved)
             });
             match restored {
@@ -222,6 +230,29 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("convert") => {
+            let replace = args[1..].iter().any(|a| a == "--replace");
+            let Some(source) = args[1..].iter().find(|a| *a != "--replace") else {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            };
+            let started = std::time::Instant::now();
+            match convert::pull(source, &conn, &data, replace) {
+                Ok((counts, saved)) => {
+                    println!("已全部复制进现在的数据库（{shown}）：{}，用时 {:.1} 秒。", convert::summary(&counts), started.elapsed().as_secs_f64());
+                    if let Some(saved) = saved {
+                        println!("被替换掉的整站另存在 {}。", saved.display());
+                    }
+                    println!("上传的文件在数据目录的 uploads 里，不在数据库里：来源如果是另一个数据目录，请把它的 uploads 也复制过来。");
+                    println!("如果服务正在运行，请重启它。");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("没有转换：{e}。");
                     ExitCode::FAILURE
                 }
             }

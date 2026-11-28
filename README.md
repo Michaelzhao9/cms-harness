@@ -131,6 +131,7 @@ Hand edits are drafts too, like everything else.
 - 🗂️ **Manage any data directly.** 🆕 Every collection's list can be searched (text anywhere in a record, drafts too), exported as CSV, and filled from a CSV whose rows arrive as drafts. Every row is checked before anything comes in: one that does not fit and nothing does. In an export, text a spreadsheet would run as a formula is defused.
 - ⏰ **Scheduled publishing.** Pick a time on the review page. It goes through the same checks and history as a normal publish.
 - 💾 **Backup and restore.** The whole site (database and uploads) as one zip, from **Settings → Backup** or `cms-harness backup`. A restore checks the archive and saves the current site first.
+- 🗄️ **SQLite or Postgres.** 🆕 One file by default. Set `HC_DATABASE_URL` and the whole environment is on Postgres: the first start moves everything across by itself, and `cms-harness convert` brings it back. A backup made on one restores into the other.
 - 🗺️ **SEO basics, done.** `sitemap.xml` and `robots.txt` follow every publish, in every language.
 - 🈶 **Chinese and English.** The admin switches in Settings, and the chat replies in the admin's language.
 
@@ -194,8 +195,35 @@ Or use REST: `GET /api/v1/tools` lists the tools this key can call with their pa
 | `cms-harness backup [file.zip]` | the whole site (database and uploads) as one zip |
 | `cms-harness restore <file.zip>` | replace the site with a backup (stop the server first) |
 | `cms-harness export <dir>` | write the live site as static files (set `HC_ORIGIN` to where they will be served) |
+| `cms-harness convert <source> [--replace]` | copy everything from another database (`postgres://…` or a SQLite file) into the one in use |
 
 Builders manage structure, keys, admins, the model, skills and where notifications go. Editors write and publish content.
+</details>
+
+<details>
+<summary><b>The database: SQLite or Postgres</b></summary>
+
+The database is a choice for the whole environment, made when the server starts. Everything in the environment (every surface, the admin, the API, backups) is on the one that was chosen.
+
+- **SQLite** (the default): nothing to set. The database is one file, `<HC_DATA>/harness.db`.
+- **Postgres**: set `HC_DATABASE_URL=postgres://user:password@host:5432/database`. Postgres 14 or newer. The database must exist; the tables are made on the first start. There is no TLS on this connection yet, so keep the server and Postgres on one machine or one private network.
+
+**Changing over is the environment's own job.** Start the server with `HC_DATABASE_URL` pointing at an empty Postgres database while the data folder still holds the SQLite file, and it copies everything across before it serves: content, drafts, history, accounts, sessions, settings. It says on stderr what it is doing, how many rows went, and how long it took. The search index is made again, row counts are compared table by table, and it all happens in one transaction: if anything fails, Postgres is left empty, the SQLite file is untouched, and the server stops and says why. Afterwards the SQLite file is kept as `harness.before-postgres-<time>.db`, which nothing opens again. Any command does this, not only the server, so `cms-harness admin` on a new Postgres does not start a second, empty site. Uploads stay where they are, in the data folder.
+
+A Postgres database that already holds something is never filled this way: the server uses it, and says on stderr that the SQLite file beside it is not in use. To put a database's contents somewhere explicitly, in either direction:
+
+```bash
+# back to SQLite: unset HC_DATABASE_URL, then
+cms-harness convert postgres://user:password@host:5432/database
+# or into the database in use, from a SQLite file or another Postgres
+cms-harness convert /path/to/harness.db
+```
+
+`convert` copies into the database the environment is set to use. That database must be empty; with `--replace` it is saved to `<HC_DATA>/backups/` first and then replaced. The source is neither emptied nor renamed. Stop the server first, and copy the `uploads` folder yourself when the source belongs to another data folder.
+
+**Backups are the same on both.** A backup is always a zip holding a SQLite file and the uploads, so one made on SQLite restores into Postgres and the other way round.
+
+**What still differs.** Search finds the same records on both, but ranks them differently (BM25 on SQLite, how often the words appear on Postgres). Postgres cannot store text with a NUL character in it. On Postgres a backup and a restore copy every row instead of copying one file, so they take longer and hold the largest table in memory. **Settings → Database** shows which one the environment is on.
 </details>
 
 <details>
@@ -355,7 +383,8 @@ Every key can read. Changing structure, screens, site files and notes needs `str
 | `HC_HOST` | `127.0.0.1` | address to listen on (`0.0.0.0` in the Docker image) |
 | `HC_PORT` | `4200` | port |
 | `HC_DATA` | `data` | data folder, uploads included (`/data` in the Docker image) |
-| `HC_DB` | `<HC_DATA>/harness.db` | database file |
+| `HC_DB` | `<HC_DATA>/harness.db` | database file (SQLite) |
+| `HC_DATABASE_URL` | unset | `postgres://user:password@host:port/database` puts the whole environment on Postgres instead of the SQLite file |
 | `HC_ORIGIN` | `http://127.0.0.1:<port>` | the public address, exactly as the browser shows it |
 | `HC_SITE_NAME` | `CMS Harness` | the name until one is set in Settings |
 | `HC_ADMIN_PASSWORD` | random | password for `cms-harness admin` |

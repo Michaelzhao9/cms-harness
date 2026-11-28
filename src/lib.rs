@@ -19,6 +19,7 @@ pub mod members;
 pub mod access;
 pub mod backup;
 pub mod cache;
+pub mod convert;
 pub mod ends;
 pub mod canvas;
 pub mod export;

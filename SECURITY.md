@@ -135,6 +135,31 @@ because it is where access logic too involved for a rule is written. Read a func
 would read any code that can change your data. While a function runs it holds the database, so other requests
 wait for it: at most the 500 ms above.
 
+## The database (SQLite or Postgres)
+
+The environment is on one database, chosen when the server starts: the SQLite file in the data folder, or the
+Postgres database `HC_DATABASE_URL` points at.
+
+- **The Postgres address, with its password, lives in that environment variable and nowhere else.** It is not
+  written into the database, a backup, or the data folder. The server never prints or logs it: messages name the
+  variable, and an error from the connection gives the reason (which may name the user), not the address.
+  **Settings → Database** shows builders the host and the database's name, never the user or the password;
+  editors do not see the row.
+- **`cms-harness convert postgres://…` takes an address as an argument.** Like any argument it is in your shell's
+  history and in the machine's process list while the command runs. Run it where that is acceptable, and the
+  command itself does not repeat the address in what it prints.
+- **No TLS yet** between the server and Postgres: keep them on one machine or one private network.
+- **Values are written into the SQL text** on Postgres (escaped by this project, not sent apart as parameters).
+  If you turn on statement logging in Postgres, its log will hold what the statements hold, password hashes and
+  the chat model's key included.
+- **Whoever can read the database can read everything in it**, on either engine: content, drafts, password
+  hashes, the chat model's key, notification addresses. That is also true of the copies: a backup zip, the
+  `backups/` folder a restore or `convert --replace` writes to, and `harness.before-postgres-<time>.db`, the
+  SQLite file kept after the environment moved itself to Postgres. Delete that file once you no longer want it.
+- **Moving is all or nothing.** The copy runs in one transaction and compares row counts table by table before
+  it is kept. Two servers started at once on one empty Postgres database wait for each other (an advisory lock),
+  so the tables are made once and the SQLite file moves in once.
+
 ## Notifications (webhooks)
 
 A builder can have the server send a message to a group robot or push service (Feishu, WeCom, DingTalk, Slack,
