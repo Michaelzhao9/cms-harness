@@ -568,6 +568,34 @@ fn names(conn: &Connection, sql: &str) -> Result<Vec<String>, String> {
     rows.collect::<Result<_, _>>().map_err(|e| format!("读取待发布清单失败：{e}"))
 }
 
+/// A record that waits to be published. Written the same way everywhere, word for word: the index of what waits
+/// (`records_pending`) is used only where the question is put in the words it was made with.
+const WAITS: &str = "(draft IS NOT NULL OR draft_deleted = 1)";
+
+/// SQL for the records that wait to be published, oldest first.
+pub fn pending_records_sql(engine: Engine) -> String {
+    // SQLite keeps no count of what an index of part of a table holds and takes it for half the table, so it
+    // would read every record instead: it is told. Postgres counts, and chooses by itself.
+    let told = if engine == Engine::Sqlite { " INDEXED BY records_pending" } else { "" };
+    format!("SELECT id FROM records{told} WHERE {WAITS} ORDER BY id")
+}
+
+/// SQL for how many records the collection `name` (an SQL expression) holds, tombstones not counted. Two counts,
+/// each from an index, where one count would read every record: the live ones, and the drafts not live yet.
+// ponytail: the live count walks that collection's entries in `records_live`, about 10 ms a million; keep a
+// counter per collection if that is ever felt.
+pub fn count_sql(name: &str) -> String {
+    format!(
+        "((SELECT count(*) FROM records WHERE collection = {name} AND published IS NOT NULL) \
+          + (SELECT count(*) FROM records WHERE collection = {name} AND {WAITS} AND published IS NULL AND draft IS NOT NULL))"
+    )
+}
+
+/// SQL for whether any record of the collection `name` (an SQL expression) waits to be published.
+pub fn waiting_sql(name: &str) -> String {
+    format!("EXISTS (SELECT 1 FROM records WHERE collection = {name} AND {WAITS})")
+}
+
 /// Every object with a draft or a pending deletion, in release order: collections, views, site files, notes, records.
 fn pending_targets(conn: &Connection) -> Result<Vec<Target>, String> {
     let mut out: Vec<Target> = vec![];
@@ -579,9 +607,7 @@ fn pending_targets(conn: &Connection) -> Result<Vec<Target>, String> {
     if !names(conn, "SELECT 'notes' FROM notes WHERE draft IS NOT NULL")?.is_empty() {
         out.push(Target::Notes);
     }
-    let mut stmt = conn
-        .prepare(&format!("SELECT id FROM records WHERE {waiting} ORDER BY id"))
-        .map_err(|e| format!("读取待发布清单失败：{e}"))?;
+    let mut stmt = conn.prepare(&pending_records_sql(conn.engine())).map_err(|e| format!("读取待发布清单失败：{e}"))?;
     let ids = stmt.query_map([], |r| r.get(0)).map_err(|e| format!("读取待发布清单失败：{e}"))?;
     for id in ids {
         out.push(Target::Record(id.map_err(|e| format!("读取待发布清单失败：{e}"))?));
@@ -609,12 +635,7 @@ fn changed_keys(a: &Value, b: &Value) -> Vec<String> {
 
 /// How many records a collection holds, tombstones not counted.
 pub fn record_count(conn: &Connection, name: &str) -> Result<i64, String> {
-    conn.query_row(
-        "SELECT count(*) FROM records WHERE collection = ?1 AND (published IS NOT NULL OR draft IS NOT NULL)",
-        [name],
-        |r| r.get(0),
-    )
-    .map_err(|e| format!("统计集合“{name}”的记录数失败：{e}"))
+    conn.query_row(&format!("SELECT {}", count_sql("?1")), [name], |r| r.get(0)).map_err(|e| format!("统计集合“{name}”的记录数失败：{e}"))
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -733,10 +754,27 @@ fn migrate_records(conn: &Connection, name: &str, old: &CollectionDef, new: &Col
     Ok(rewritten)
 }
 
-/// Checks every live record of the touched collections against its live definition.
-// ponytail: re-validates every live record of each touched collection on each publish (about 0.14 s per 3,000
-// records in release builds, under the global lock); make it incremental if collections reach ~20k records.
-fn verify(conn: &Connection, touched: &[String], released: &[(i64, String)], problems: &mut Vec<String>) -> Result<(), String> {
+/// The live copies a release has to read in a collection: all of them (`all`), or only the ones it put live.
+fn live_copies(conn: &Connection, name: &str, all: bool, released: &[(i64, String)]) -> Result<Vec<(i64, String)>, String> {
+    let fail = |e: crate::db::Error| format!("检查集合“{name}”的记录失败：{e}");
+    if all {
+        let mut stmt = conn.prepare("SELECT id, published FROM records WHERE collection = ?1 AND published IS NOT NULL").map_err(fail)?;
+        return stmt.query_map([name], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail);
+    }
+    let mut out = vec![];
+    for (id, _) in released.iter().filter(|(_, c)| c == name) {
+        let live: Option<String> =
+            conn.query_row("SELECT published FROM records WHERE id = ?1 AND published IS NOT NULL", [id], |r| r.get(0)).optional().map_err(fail)?;
+        out.extend(live.map(|json| (*id, json)));
+    }
+    Ok(out)
+}
+
+/// Checks what a release changed against the live definitions: each record it put live (`released`), and every
+/// live record of a collection whose definition it put live (`renewed`). What was live before and was not
+/// touched passed this same check when it went live, under the definition that is still in force; a value that
+/// must be unique is looked for among all the others either way.
+fn verify(conn: &Connection, renewed: &[String], released: &[(i64, String)], problems: &mut Vec<String>) -> Result<(), String> {
     // A record draft follows its collection's pending definition; if that definition is not in the release,
     // say so, since the record itself may not have been edited by anyone.
     let pending_def = |name: &str| -> Result<bool, String> { Ok(coll_row(conn, name)?.is_some_and(|r| r.draft.is_some())) };
@@ -750,13 +788,12 @@ fn verify(conn: &Connection, touched: &[String], released: &[(i64, String)], pro
             format!("record:{id} 所属的集合还没有上线：请把 collection:{collection} 一起发布。")
         });
     }
-    for name in touched {
+    let mut names: Vec<&String> = renewed.iter().chain(released.iter().map(|(_, c)| c)).collect();
+    names.sort();
+    names.dedup();
+    for name in names {
         let Some(def) = live_def_opt(conn, name)? else { continue };
-        let fail = |e: crate::db::Error| format!("检查集合“{name}”的记录失败：{e}");
-        let mut stmt = conn.prepare("SELECT id, published FROM records WHERE collection = ?1 AND published IS NOT NULL").map_err(fail)?;
-        let rows: Vec<(i64, String)> =
-            stmt.query_map([name], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
-        for (id, json) in rows {
+        for (id, json) in live_copies(conn, name, renewed.contains(name), released)? {
             let doc: Value = serde_json::from_str(&json).map_err(|e| format!("记录 {id} 的内容已损坏：{e}"))?;
             if let Err(e) = crate::schema::normalize(&def, &doc, &serde_json::json!({})) {
                 let hint = if pending_def(name)? {
@@ -792,10 +829,12 @@ pub fn live_defs(conn: &Connection) -> Result<Vec<(String, CollectionDef)>, Stri
 }
 
 /// After a release, a live record may only point at live records, and a live collection only at live collections.
-/// Checks the touched collections and every live collection that points at one of them.
-// ponytail: one lookup per relation value and a linear scan of live definitions; batch the lookups if a
-// collection reaches ~100k related records.
-pub fn check_relations(conn: &Connection, touched: &[String], problems: &mut Vec<String>) -> Result<(), String> {
+/// Read again: the records the release put live (`released`); every live record of a collection whose definition
+/// it put live (`renewed`: a relation may be new, or point elsewhere); and every live record of a collection that
+/// points into one the release took a record out of (`emptied`). Nothing else can have been broken by it.
+// ponytail: one lookup per relation value, and taking one record away reads every record of the collections that
+// point into its collection; keep an index of who points at whom if deletions on a large site are ever slow.
+pub fn check_relations(conn: &Connection, renewed: &[String], released: &[(i64, String)], emptied: &[String], problems: &mut Vec<String>) -> Result<(), String> {
     use crate::schema::FieldType;
     let defs = live_defs(conn)?;
     let is_live = |name: &str| defs.iter().any(|(n, _)| n == name);
@@ -807,14 +846,12 @@ pub fn check_relations(conn: &Connection, touched: &[String], problems: &mut Vec
                 problems.push(format!("collection:{name} 的关联字段“{}”指向 collection:{target}，它不在线上：请把它一起发布，或先去掉这个字段。", f.name));
             }
         }
-        let in_scope = touched.contains(name) || relations.iter().any(|f| touched.iter().any(|t| Some(t.as_str()) == f.target.as_deref()));
-        if relations.is_empty() || !in_scope {
+        if relations.is_empty() {
             continue;
         }
+        let all = renewed.contains(name) || relations.iter().any(|f| emptied.iter().any(|t| Some(t.as_str()) == f.target.as_deref()));
         let fail = |e: crate::db::Error| format!("检查集合“{name}”的关联失败：{e}");
-        let mut stmt = conn.prepare("SELECT id, published FROM records WHERE collection = ?1 AND published IS NOT NULL").map_err(fail)?;
-        let rows: Vec<(i64, String)> = stmt.query_map([name], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
-        for (id, json) in rows {
+        for (id, json) in live_copies(conn, name, all, released)? {
             let doc: Value = serde_json::from_str(&json).map_err(|e| format!("记录 {id} 的内容已损坏：{e}"))?;
             for f in &relations {
                 let target = f.target.as_deref().unwrap_or_default();
@@ -1007,6 +1044,8 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
     let mut problems: Vec<String> = vec![];
     // For the dead-link check: records this release takes offline, and site files it puts live.
     let mut gone_ids: Vec<i64> = vec![];
+    // collections this release takes a record out of
+    let mut emptied: Vec<String> = vec![];
     let mut live_files: Vec<String> = vec![];
     let mut touched: Vec<String> = vec![];
     let mut released: Vec<(i64, String)> = vec![];
@@ -1046,6 +1085,7 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
                     released.push((*id, collection.clone()));
                 } else {
                     gone_ids.push(*id);
+                    emptied.push(collection.clone());
                 }
                 touched.push(collection);
             }
@@ -1069,8 +1109,9 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
     }
     touched.sort();
     touched.dedup();
-    verify(&tx, &touched, &released, &mut problems)?;
-    check_relations(&tx, &touched, &mut problems)?;
+    let renewed: Vec<String> = defs.iter().filter(|(_, live)| *live).map(|(n, _)| n.clone()).collect();
+    verify(&tx, &renewed, &released, &mut problems)?;
+    check_relations(&tx, &renewed, &released, &emptied, &mut problems)?;
     let scope: Vec<String> = touched.iter().cloned().chain(defs.iter().map(|(n, _)| n.clone())).collect();
     check_views(&tx, &views, &scope, &mut problems)?;
     crate::site::check_live(&tx, &mut problems)?;
@@ -1264,17 +1305,23 @@ fn check_links(conn: &Connection, released: &[(i64, String)], files: &[String], 
             }
         }
     }
-    for id in gone {
-        // Stored documents are JSON: the quote after the id is escaped.
-        // (And doubled here: the backslash is also what the pattern escapes with, said outright because the
-        // engines differ on what escapes when nothing is said.)
-        let needle = format!("%/_r/{id}\\\\\"%");
+    if !gone.is_empty() {
+        // Whatever stays live and holds a link at all is read once, however many records go.
+        // ponytail: that is every live record, one pass; keep a table of who links to whom if taking records
+        // off a very large site is ever slow.
         let mut stmt = conn
-            .prepare("SELECT 'record:' || id FROM records WHERE published LIKE ?1 ESCAPE '\\' AND id != ?2 UNION ALL SELECT 'file:' || path FROM site_files WHERE published LIKE ?1 ESCAPE '\\'")
+            .prepare(
+                "SELECT 'record:' || id, published FROM records WHERE published LIKE '%/\\_r/%' ESCAPE '\\' \
+                 UNION ALL SELECT 'file:' || path, published FROM site_files WHERE published LIKE '%/\\_r/%' ESCAPE '\\'",
+            )
             .map_err(fail)?;
-        let users: Vec<String> = stmt.query_map(params![needle, id], |r| r.get(0)).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
-        for from in users {
-            problems.push(format!("record:{id} 还被 {from} 链接着，删掉会留下死链：请先改掉那个链接，或一起发布。"));
+        let holders: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
+        for (from, text) in holders {
+            for id in refs_in(&text) {
+                if gone.contains(&id) {
+                    problems.push(format!("record:{id} 还被 {from} 链接着，删掉会留下死链：请先改掉那个链接，或一起发布。"));
+                }
+            }
         }
     }
     Ok(())

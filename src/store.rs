@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY AUTOINCREMENT, collect
   draft_deleted INTEGER NOT NULL DEFAULT 0, draft_actor TEXT, draft_note TEXT, updated_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE INDEX IF NOT EXISTS records_collection ON records(collection);
 CREATE INDEX IF NOT EXISTS records_live ON records(collection) WHERE published IS NOT NULL;
+CREATE INDEX IF NOT EXISTS records_pending ON records(collection, id) WHERE draft IS NOT NULL OR draft_deleted = 1;
 CREATE TABLE IF NOT EXISTS views(name TEXT PRIMARY KEY, published TEXT, draft TEXT,
   draft_deleted INTEGER NOT NULL DEFAULT 0, draft_actor TEXT, draft_note TEXT);
 CREATE TABLE IF NOT EXISTS site_files(path TEXT PRIMARY KEY, published TEXT, draft TEXT,
@@ -25,6 +26,7 @@ CREATE TABLE IF NOT EXISTS member_sessions(token_hash TEXT PRIMARY KEY, member_i
   expires_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS member_attempts(key TEXT NOT NULL, at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE INDEX IF NOT EXISTS member_attempts_key ON member_attempts(key, at);
+CREATE INDEX IF NOT EXISTS member_attempts_at ON member_attempts(at);
 CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY CHECK(id = 1), published TEXT, draft TEXT, draft_actor TEXT, draft_note TEXT);
 CREATE TABLE IF NOT EXISTS releases(id INTEGER PRIMARY KEY, actor TEXT NOT NULL, note TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')));
@@ -37,6 +39,7 @@ CREATE TABLE IF NOT EXISTS preview_tokens(token_hash TEXT PRIMARY KEY,
   session TEXT NOT NULL REFERENCES admin_sessions(token_hash) ON DELETE CASCADE, expires_at TEXT NOT NULL, created_at TEXT);
 CREATE TABLE IF NOT EXISTS login_attempts(key TEXT NOT NULL, at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE INDEX IF NOT EXISTS login_attempts_key ON login_attempts(key, at);
+CREATE INDEX IF NOT EXISTS login_attempts_at ON login_attempts(at);
 ";
 
 /// Opens the database at `target` (a SQLite file, or `postgres://…`) and makes it a CMS Harness database.
