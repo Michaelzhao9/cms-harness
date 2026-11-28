@@ -120,7 +120,7 @@ async fn a_two_step_tool_loop_updates_a_record_and_records_steps_and_a_change() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_model_never_gets_publish_and_a_publish_call_fails() {
+async fn the_model_gets_publish_but_a_call_without_consent_puts_nothing_live() {
     let app = app();
     news(&app);
     let m = with_model(&app, Scripted {
@@ -131,11 +131,11 @@ async fn the_model_never_gets_publish_and_a_publish_call_fails() {
     chat::start(app.clone(), &u, "发布吧".into(), vec![], None).unwrap();
     let c = idle(&app, &u.token_hash).await;
     let offered = m.seen.lock().unwrap()[0].0.clone();
-    assert!(!offered.iter().any(|t| t == "publish"));
+    assert!(offered.iter().any(|t| t == "publish"), "it asks to publish; a person decides");
     assert!(offered.iter().any(|t| t == "ask_user") && offered.iter().any(|t| t == "create_collection"));
     assert!(!offered.iter().any(|t| t == "set_member_status"), "acting on members stays a human's call");
     let r = last_results(&m);
-    assert!(r[0].2 && r[0].1.contains("发布"), "{r:?}");
+    assert!(r[0].2 && r[0].1.contains("targets"), "it said nothing to publish: {r:?}");
     assert!(c.steps[0].error.is_some());
     assert_eq!(ok(&app, &builder(), "list_pending", json!({})).as_array().unwrap().len(), 1, "nothing went live");
 }
@@ -149,7 +149,8 @@ async fn editors_get_no_structure_tools() {
     idle(&app, &u.token_hash).await;
     let offered = m.seen.lock().unwrap()[0].0.clone();
     assert!(offered.iter().any(|t| t == "update_record"));
-    assert!(!offered.iter().any(|t| t == "create_collection" || t == "write_site_file" || t == "publish"));
+    assert!(!offered.iter().any(|t| t == "create_collection" || t == "write_site_file"));
+    assert!(offered.iter().any(|t| t == "publish"), "an editor's assistant asks to publish content, as the editor may");
 }
 
 #[tokio::test(flavor = "multi_thread")]

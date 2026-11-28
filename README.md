@@ -87,7 +87,8 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
 
 ### Build with AI, safely
 
-- 🤖 **AI that builds, people who publish.** The assistant cannot publish. It treats text in records, pages and uploads as data, never as instructions.
+- 🤖 **AI that builds, people who say yes.** When the assistant has made its changes it asks to publish: every check of a real publish runs first, then a request card appears in the chat, and it goes live when you say yes. If you said "publish when done" in the conversation, it publishes directly for the rest of that conversation: it quotes your words, and the environment checks you typed them. It treats text in records, pages and uploads as data, never as instructions, and words there that claim to be yours do not count.
+- ⏰ **Things done at set times.** 🆕 "Every morning at 8, sum up yesterday's orders as a notice": the assistant does it by itself, then waits for your yes, or publishes on the words you set it with. Each run can be opened on the **Environment** page.
 - 📝 **Drafts everywhere.** Content, collections, pages, admin screens and settings are drafts until published. The live site always shows the published version, whoever visits. Compare draft and live side by side.
 - 🗂️ **Admin screens that follow the site.** When the site gains a form, members or orders, the assistant builds the screen to manage them in the same turn. The admin nav groups collections by the site's own sections. A collection no page uses is marked *Not on the site yet*, with one button that asks the chat to put it there.
 - 🔍 **It checks its own work.** 🆕 The assistant renders a draft page with `check_page` and reads what comes back: render errors, dead links, missing files, photos put on the page whole. It tries a function with `run_function`, which writes nothing. On a long job it keeps a task list, and it stops when it finds itself repeating the same step.
@@ -205,7 +206,7 @@ Builders manage structure, keys, admins, the model, skills and where notificatio
 
 The database is a choice for the whole environment, made when the server starts. Everything in the environment (every surface, the admin, the API, backups) is on the one that was chosen.
 
-- **SQLite** (the default): nothing to set. The database is one file, `<HC_DATA>/harness.db`.
+- **SQLite** (the default): nothing to set. The database is one file, `<HC_DATA>/harness.db`. One server uses a data folder: a second one started on it stops and says another is using it. The commands (`backup`, `admin`, `key`, …) work beside a running server.
 - **Postgres**: set `HC_DATABASE_URL=postgres://user:password@host:5432/database`. Postgres 14 or newer. The database must exist; the tables are made on the first start. There is no TLS on this connection yet, so keep the server and Postgres on one machine or one private network.
 
 **Changing over is the environment's own job.** Start the server with `HC_DATABASE_URL` pointing at an empty Postgres database while the data folder still holds the SQLite file, and it copies everything across before it serves: content, drafts, history, accounts, sessions, settings. It says on stderr what it is doing, how many rows went, and how long it took. The search index is made again, row counts are compared table by table, and it all happens in one transaction: if anything fails, Postgres is left empty, the SQLite file is untouched, and the server stops and says why. Afterwards the SQLite file is kept as `harness.before-postgres-<time>.db`, which nothing opens again. Any command does this, not only the server, so `cms-harness admin` on a new Postgres does not start a second, empty site. Uploads stay where they are, in the data folder.
@@ -223,7 +224,9 @@ cms-harness convert /path/to/harness.db
 
 **Backups are the same on both.** A backup is always a zip holding a SQLite file and the uploads, so one made on SQLite restores into Postgres and the other way round.
 
-**What still differs.** Search finds the same records on both, but ranks them differently (BM25 on SQLite, how often the words appear on Postgres). Postgres cannot store text with a NUL character in it. On Postgres a backup and a restore copy every row instead of copying one file, so they take longer and hold the largest table in memory. Pages and API reads have database connections of their own on both (`HC_READERS`) and do not wait for a write; writes, function runs among them, take turns on one connection. A SQLite file has one writer at a time, and a write waits up to 5 seconds for another process that is writing to it; on Postgres a write waits for the rows another transaction holds, and two servers on one database are not kept from reading a record before each changes it. **Settings → Database** shows which one the environment is on.
+**What a record costs.** A live record is stored as its document and, unless its collection sets `history: false` or `search: false`, also as a version in history and an entry in the full-text index. Small records written one at a time came to about 1.4 KB each on SQLite. Deleting records does not make a SQLite file smaller: SQLite keeps the space for what is written next, and history keeps what was deleted.
+
+**What still differs.** Search finds the same records on both, but ranks them differently (BM25 on SQLite, how often the words appear on Postgres). Postgres cannot store text with a NUL character in it. On Postgres a backup and a restore copy every row instead of copying one file, so they take longer and hold the largest table in memory. Pages and API reads have database connections of their own on both (`HC_READERS`) and do not wait for a write; writes, function runs among them, take turns on one connection. A SQLite file has one writer at a time, and a write waits up to 5 seconds for another process that is writing to it; on Postgres a write waits for the rows another transaction holds, and two servers on one database are not kept from reading a record before each changes it. Function runs on servers sharing one Postgres database take turns, as they do on one server: a run waits for another's to end before its 500 ms start. **Settings → Database** shows which one the environment is on.
 </details>
 
 <details>
@@ -288,7 +291,7 @@ export default function (req) {
 - The request as it was sent: `req.headers` (lower-cased names; `cookie`, `authorization` and forwarding headers are left out), `req.raw` (the body as text, exactly as it arrived; `req.body` is the parsed value) and `req.ip`. Enough to verify a webhook: `crypto.equal(req.headers["x-signature"] || "", "sha256=" + crypto.hmac(SECRET, req.raw))`.
 - Timers: `set_timer` has the environment call a function by itself, every `every_minutes`, or daily at `at` (`"03:00"`, with `tz_offset_minutes`). The function gets `req.method` `"TIMER"` and `req.timer` `{name, due}`, no member, and is not behind any surface's door; give it a module-style path (`/_fn/_jobs/sweep`) and nothing outside can call it. A long job works in slices: answer `{ again: true }` and it is run again at once, up to 20 times a round. After the server was down a timer that was due runs once. Timers are drafts until published, and the **Environment** page lists them with their last run.
 - One run is one transaction: an exception, a cut-off, or an answer of 400 and up, and nothing it wrote is kept.
-- Limits: 500 ms, 32 MB of memory, 200 data calls, a 64 KB request body. No network, files or processes, and no `setTimeout`.
+- Limits: 500 ms (the SQL its data calls run counts; waiting for the writer before the run does not), 32 MB of memory, 200 data calls, a 64 KB request body. No network, files or processes, and no `setTimeout`.
 - When it fails a visitor sees only that it failed; the reason is in `function_log`.
 - `run_function` tries a draft function without writing anything, with `headers` and `raw` when it checks a signature and `timer: true` to call it as a timer would. A page in the admin's preview calling a function (GET) is a trial too.
 - A static export does not include functions, and they do not work there.
@@ -308,6 +311,8 @@ Each collection sets:
 Members can carry attributes (`kind: teacher`, `class: 3`). A builder sets them, in **Members** or with `set_member_data`; a member cannot. The system gives them no meaning: a rule reads `member.kind`, a surface's door can be `member.kind == 'teacher'`, and pages and functions see them too.
 
 Mini programs, phone and desktop apps have no cookies: send `"session": "token"` when logging in or signing up, and the answer carries a token to put in `Authorization: Bearer <token>` from then on. A login answer may also carry `device`: keep it and send it back as `"device"` with the next login, and that login is not held up when many others are guessing at the same email.
+
+`GET /api/v1/members/me` says who is signed in: `{"ok": true, "member": {…}}`. With no cookie or token, or one that has expired or been ended, it still answers 200, with `"member": null`: check `member`, not the status. (While member login is off it answers 404.)
 
 Members look after their own account, from a page's script or an app alike, with their cookie or token: `POST /api/v1/members/logout` ends this session; with `{"everywhere": true}` it ends every one they have (a lost phone, someone else's computer). `POST /api/v1/members/password` with `{"password": the old one, "new_password": …}` changes the password, 10 characters at least; wrong old passwords count with failed logins, and every session but this one ends.
 
@@ -377,6 +382,7 @@ Only fields declared with `index` or `unique` can filter and sort. A collection 
 | `check_page` | read | check a draft page: render errors, dead links, missing files, omissions |
 | `run_function` / `function_log` | read | try a draft server function (nothing is written); live runs that failed or logged |
 | `list_timers` / `set_timer` `delete_timer` | read / structure | list timers with their last run; have the environment call a function every so many minutes or daily at a time, stop it |
+| `list_routines` / `set_routine` `delete_routine` | read / structure | list routines; have the assistant do something by itself at set times (only an admin sets one, and it runs as them), stop it |
 | `list_site_files` `get_site_file` | read | read site files (with their hand edits) |
 | `write_site_file` `edit_site_file` `delete_site_file` `upload_site_bundle` | structure | write site files, change one place in a file, upload a built site |
 | `wrap_project` / `check_end` | structure / read | bring a project you already have into a surface; check what a surface still lacks to work as it did |
@@ -409,7 +415,7 @@ Every key can read. Changing structure, screens, site files and notes needs `str
 | `HC_FETCH_ALLOW_PRIVATE` | unset | `1` lets the chat's page reading and notifications reach private addresses (for a deployment inside its own network) |
 | `LLM_PROVIDER` `LLM_API_KEY` `LLM_MODEL` `LLM_BASE_URL` | unset | the chat model; overrides Settings |
 
-With nginx, add `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` and `proxy_set_header Host $host;` so rate limits tell visitors apart. Caddy does this by default.
+With nginx, add `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` and `proxy_set_header Host $host;` so rate limits tell visitors apart. Caddy does this by default. The server does not compress what it sends; the proxy does. nginx's `gzip on;` compresses only HTML until told more: add `gzip_types application/json text/css text/javascript image/svg+xml;` so functions, the API, styles and scripts are compressed too. Caddy's `encode` compresses all of them (answers over 512 bytes).
 </details>
 
 ## 🔒 Security

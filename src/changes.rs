@@ -19,7 +19,7 @@ pub enum Target {
 }
 
 /// Site options that are drafted and published like everything else.
-pub const SETTINGS: &[(&str, &str)] = &[("site_name", "站点名称"), ("languages", "网站语言"), ("strings", "站点文字翻译"), ("member_login", "会员登录"), ("import_map", "网站的 import map"), ("script_origins", "网站允许的脚本来源"), ("canvas", "网页上的手动调整"), ("ends", "端"), ("timers", "定时任务")];
+pub const SETTINGS: &[(&str, &str)] = &[("site_name", "站点名称"), ("languages", "网站语言"), ("strings", "站点文字翻译"), ("member_login", "会员登录"), ("import_map", "网站的 import map"), ("script_origins", "网站允许的脚本来源"), ("canvas", "网页上的手动调整"), ("ends", "端"), ("timers", "定时任务"), ("routines", "例行任务")];
 
 impl Target {
     pub fn parse(s: &str) -> Result<Target, String> {
@@ -623,6 +623,21 @@ pub fn pending_order(conn: &Connection) -> Result<Vec<String>, String> {
     Ok(pending_targets(conn)?.iter().map(ToString::to_string).collect())
 }
 
+/// What the targets hold as drafts now, as one word: it changes whenever any of them is drafted again, discarded or
+/// marked for deletion. A publish request is approved only for the drafts it was made of.
+pub fn fingerprint(conn: &Connection, targets: &[Target]) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut names: Vec<String> = targets.iter().map(Target::to_string).collect();
+    names.sort();
+    names.dedup();
+    let mut h = Sha256::new();
+    for name in &names {
+        let (draft, deleting) = slot(conn, &Target::parse(name)?)?.map_or((None, false), |s| (s.draft, s.draft_deleted));
+        h.update(format!("{name}\u{0}{}\u{0}{deleting}\u{0}", draft.unwrap_or_default()));
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
 fn parse_doc(json: &Option<String>) -> Value {
     json.as_deref().and_then(|j| serde_json::from_str(j).ok()).unwrap_or(Value::Null)
 }
@@ -1120,6 +1135,7 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
     check_views(&tx, &views, &scope, &mut problems)?;
     crate::site::check_live(&tx, &mut problems)?;
     crate::timers::check_live(&tx, &mut problems);
+    crate::routines::check_live(&tx, &mut problems);
     check_links(&tx, &released, &live_files, &gone_ids, &mut problems)?;
     if !problems.is_empty() {
         let mut seen = std::collections::HashSet::new();

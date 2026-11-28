@@ -173,6 +173,13 @@ document.addEventListener('submit', async (e) => {
   if (log?.contains(f) && f.action.endsWith('/admin/chat')) {
     e.preventDefault();
     sendMessage(new FormData(f, e.submitter));
+  } else if ((log?.contains(f) || f.matches('[data-standing]')) && /\/admin\/(requests\/\d+\/(approve|decline)|chat\/approval\/revoke)$/.test(f.action)) {
+    // A request's yes or no, or taking back a standing approval: the log is drawn again with the outcome.
+    e.preventDefault();
+    const body = new FormData(f, e.submitter);
+    body.set('csrf', csrf);
+    await send(f.action, body).catch((err) => showError(err.message));
+    fetchView();
   } else if (f.matches('[data-new]')) {
     e.preventDefault();
     await send('/admin/chat/new', new FormData(f)).catch((err) => showError(err.message));

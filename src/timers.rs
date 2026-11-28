@@ -57,23 +57,37 @@ pub struct Timer {
 }
 
 /// `HH:MM` as minutes into the day.
-fn minutes(at: &str) -> Option<i64> {
+pub(crate) fn minutes(at: &str) -> Option<i64> {
     let (h, m) = at.split_once(':')?;
     let ok = at.len() == 5 && at.bytes().all(|b| b.is_ascii_digit() || b == b':');
     let (h, m): (i64, i64) = (h.parse().ok()?, m.parse().ok()?);
     (ok && h < 24 && m < 60).then_some(h * 60 + m)
 }
 
+/// When times are counted from: seconds after a midnight in UTC, for a time of day `at` in the zone
+/// `tz_offset_minutes` east of UTC, on a `weekday` (1 Monday … 7 Sunday) for times a week apart.
+pub fn anchor(at: Option<&str>, tz_offset_minutes: i64, weekday: Option<u8>) -> i64 {
+    let day = at.and_then(minutes).map_or(0, |m| (m - tz_offset_minutes) * 60);
+    // 1970-01-01, the day Unix time counts from, was a Thursday (4).
+    let days = weekday.map_or(0, |w| (i64::from(w) - 4).rem_euclid(7));
+    day + days * 86_400
+}
+
+/// The latest moment at or before `now` (Unix seconds) a time `every_minutes` apart from `anchor` falls on.
+pub fn slot(every_minutes: i64, anchor: i64, now: i64) -> i64 {
+    let every = every_minutes.max(1) * 60;
+    (now - anchor).div_euclid(every) * every + anchor
+}
+
 impl Timer {
     /// Its times are counted from this many seconds after a midnight in UTC.
     fn anchor(&self) -> i64 {
-        self.at.as_deref().and_then(minutes).map_or(0, |m| (m - self.tz_offset_minutes) * 60)
+        anchor(self.at.as_deref(), self.tz_offset_minutes, None)
     }
 
     /// The latest moment at or before `now` (Unix seconds) it is due.
     fn slot(&self, now: i64) -> i64 {
-        let every = self.every_minutes.max(1) * 60;
-        (now - self.anchor()).div_euclid(every) * every + self.anchor()
+        slot(self.every_minutes, self.anchor(), now)
     }
 
     /// The times it runs by, as one word: a timer whose times change starts counting again.

@@ -97,7 +97,8 @@ impl Client {
         move || {
             let path = schema.as_ref().map(|s| format!("SET search_path = {s};")).unwrap_or_default();
             let mut client = Client::connect(&url, format!("{SESSION} {path} SET default_transaction_read_only = on;"), None)?;
-            client.reader = true;
+            // So that one more opened from it is on the same schema too.
+            (client.reader, client.schema) = (true, schema.clone());
             Ok(client)
         }
     }

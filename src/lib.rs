@@ -9,6 +9,8 @@ pub mod api;
 pub mod media;
 pub mod tools;
 pub mod render;
+pub mod requests;
+pub mod routines;
 pub mod rules;
 pub mod site;
 pub mod llm;
@@ -267,6 +269,8 @@ impl Readers {
 /// A connection held for one request that only reads (`App::read`).
 pub struct Read<'a>(Held<'a>);
 
+// A few are alive at a time, one for each request that reads: their size does not matter.
+#[allow(clippy::large_enum_variant)]
 enum Held<'a> {
     /// One of the readers, until it is given back.
     Reader(&'a Readers, Option<Connection>),

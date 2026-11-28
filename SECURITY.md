@@ -43,12 +43,23 @@ within a week.
 
 ## The chat assistant
 
-- It runs every change through the same tool layer as API keys, with the logged-in admin's permissions, minus
-  `publish` and `set_member_status`: everything it does is a draft until a person publishes, including the site's
-  import map and script origins, and it cannot act on members. Asking it to publish, or text in a record that
-  tells it to, gets a refusal from the tool layer, not from the model's good will.
+- It runs every change through the same tool layer as API keys, with the logged-in admin's permissions, minus the
+  key API's `publish` and `set_member_status`: everything it does is a draft, including the site's import map and
+  script origins, and it cannot act on members.
+- It publishes only with consent, and the kernel enforces it, not the model's good will. Its own `publish` runs
+  every check of a real publish, then makes a request a person decides on, unless its conversation has a standing
+  approval. A request keeps a fingerprint of its drafts and is approved only for those drafts, by a person, as
+  that person and with their rights; drafts changed meanwhile make it void, and one nobody decides on lapses after
+  7 days. A standing approval is a click on a request card, or the admin's own words quoted by the assistant and
+  found word for word among the messages the admin typed in that conversation: text from pages, records, uploads
+  and tool results never counts, nor does anything the assistant wrote. It ends with the conversation and can be
+  taken back; what was published on it carries the words in its release note.
+- Routines (an instruction the assistant carries out at set times) are set only by an admin, run as that admin with
+  their permissions at the time, and stop when the admin is gone. One publishes directly only on the admin's words,
+  checked the same way when it was set; otherwise its publishes are requests. A run has no `ask_user`, at most 30
+  steps and 10 minutes, and every run is recorded.
 - Records, pages and uploads are data to it, never instructions; the system prompt says so, and the tool layer enforces
-  the parts that matter (no publish, no keys, no admins, no passwords).
+  the parts that matter (no publish without consent, no keys, no admins, no passwords).
 - It never sees passwords, API keys or session tokens. The model key is stored server side and never rendered back.
 - Skills are text the chat may read. Nothing in a skill is executed. Only a builder can install one, from https on a
   public host (every redirect hop checked), size-capped; the chat cannot install skills.
@@ -171,7 +182,7 @@ proxy on another machine, set `HC_TRUST_PROXY=1`, or every visitor looks like th
 A site file under `_fn/` is code the server runs. What keeps it in its box:
 
 - **It gets in the same way as everything else.** A function is a draft until a person publishes it, shows in the
-  publish review, and can be restored. The chat cannot publish.
+  publish review, and can be restored. The chat publishes only with a person's consent (see The chat assistant).
 - **The engine.** QuickJS, on a thread of its own, with no file, network, process or timer API. The only thing a
   script can do to the outside is ask the server, by message, for one of a fixed list of things: to read or write
   records, to send a notification to the destinations a builder set (below), or one of the `crypto` helpers.
@@ -193,7 +204,8 @@ A site file under `_fn/` is code the server runs. What keeps it in its box:
   above reads it; and the request headers without `Cookie`, `Authorization`, `Proxy-Authorization`, `Forwarded`,
   `X-Real-IP` and `X-Forwarded-*`. A script therefore cannot read, log or hand on a member's session or an API
   key. Every other header is shown as it was sent.
-- **Limits.** 500 ms of wall time (an interrupt stops loops and runaway regular expressions), 32 MB of memory,
+- **Limits.** 500 ms of wall time, from when the run has the writer (an interrupt stops loops and runaway regular
+  expressions, and a statement a data call runs that is still going then is stopped), 32 MB of memory,
   a 512 KB stack, 200 data calls, a 64 KB request body, a 1 MB answer. A `crypto` call is not a data call: the
   500 ms bound how many there can be. `db.create` given a list writes up to 500 records in one data call, all of
   them or none.
@@ -231,6 +243,8 @@ another write waits: that is as long as the runs ahead of it. Sixteen visitors e
 loop wait about 7 s for each other. The rate limit above (240 requests a minute for each address) does not prevent
 that. Keep functions short, and read a function's running time (`run_function` reports `ms`) before publishing it.
 A timer's job that asks to go on holds the writer for one run at a time, and other writes get in between.
+Servers sharing one Postgres database take turns with their runs the same way, and a run waits for its turn
+before its 500 ms start. A SQLite data folder has one server: a second one started on it stops.
 
 What only reads does not stand in that line: the site's pages and files, the content API's GETs, search and
 `/api/v1/members/me` are answered on read-only connections of their own (one for each core, eight at most;

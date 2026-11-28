@@ -548,9 +548,8 @@ pub async fn download_backup(State(app): State<Shared>, Extension(user): Extensi
     let made = tokio::task::spawn_blocking(move || {
         // ponytail: the archive is built in memory; stream it from a temporary file if sites grow past a few hundred MB.
         let mut out = std::io::Cursor::new(Vec::new());
-        let conn = app.conn();
-        crate::backup::export(&conn, &app.data_dir, &mut out)?;
-        let date: String = conn.query_row("SELECT strftime('%Y%m%d-%H%M', 'now')", [], |r| r.get(0)).unwrap_or_default();
+        crate::backup::export_live(&app, &mut out)?;
+        let date: String = app.read().query_row("SELECT strftime('%Y%m%d-%H%M', 'now')", [], |r| r.get(0)).unwrap_or_default();
         Ok::<_, String>((out.into_inner(), date))
     })
     .await

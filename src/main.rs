@@ -1,6 +1,6 @@
 //! cms-harness: one binary, one SQLite file (or a Postgres database).
 //!
-//!   cms-harness                                         serve on 127.0.0.1
+//!   cms-harness                                         serve on 127.0.0.1 (one server to a SQLite data folder)
 //!   cms-harness admin <email> [builder|editor]          create an admin or reset its password
 //!   cms-harness key <name> [write] [structure] [publish] print a new API key once
 //!   cms-harness admin-origin <url|off>                  put the admin on its own address, or back on the site's
@@ -67,6 +67,24 @@ fn main() -> ExitCode {
         eprintln!("无法创建数据目录 {}：{e}", data.display());
         return ExitCode::FAILURE;
     }
+    // One server to a SQLite data folder: two would take turns at the file's one writer, each stalling the other.
+    // Held until the process ends. The commands work beside a server; several servers on one Postgres are meant.
+    let _alone = if args.is_empty() && !cms_harness::db::is_postgres(&db) {
+        use std::fs::TryLockError;
+        match std::fs::File::create(data.join("server.lock")).map_err(TryLockError::Error).and_then(|lock| lock.try_lock().map(|()| lock)) {
+            Ok(lock) => Some(lock),
+            Err(TryLockError::WouldBlock) => {
+                eprintln!("数据目录 {} 已经有另一个 cms-harness 服务在用：同一个 SQLite 数据目录只能开一个服务。先停掉那个服务，或者给这个服务换一个 HC_DATA。", data.display());
+                return ExitCode::FAILURE;
+            }
+            Err(TryLockError::Error(e)) => {
+                eprintln!("没能锁住数据目录 {}（{e}）：照常启动，但同一个目录上再开一个服务时发现不了。", data.display());
+                None
+            }
+        }
+    } else {
+        None
+    };
     // Whatever opens the environment first on an empty Postgres moves the SQLite file's contents in, so no
     // command can start filling it beside them. `convert` is told what to copy.
     let opened = match args.first().map(String::as_str) {
@@ -337,6 +355,7 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
         tokio::spawn(cms_harness::hooks::run(app.clone()));
         // Timers: live ones that are due, looked for every half minute.
         tokio::spawn(cms_harness::timers::run(app.clone()));
+        tokio::spawn(cms_harness::routines::run(app.clone()));
         // Loopback by default, behind a reverse proxy; HC_HOST=0.0.0.0 in a container.
         let addr = format!("{}:{port}", env("HC_HOST", "127.0.0.1"));
         let listener = match tokio::net::TcpListener::bind(&addr).await {

@@ -49,6 +49,9 @@ CREATE INDEX IF NOT EXISTS login_attempts_at ON login_attempts(at);
 CREATE TABLE IF NOT EXISTS known_devices(id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT NOT NULL UNIQUE, who TEXT NOT NULL,
   failures INTEGER NOT NULL DEFAULT 0, at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE INDEX IF NOT EXISTS known_devices_who ON known_devices(who);
+CREATE TABLE IF NOT EXISTS publish_requests(id INTEGER PRIMARY KEY AUTOINCREMENT, targets TEXT NOT NULL, fingerprint TEXT NOT NULL,
+  note TEXT NOT NULL, origin TEXT NOT NULL, actor TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', release_id INTEGER,
+  decided_by TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), decided_at TEXT);
 ";
 
 /// Opens the database at `target` (a SQLite file, or `postgres://…`) and makes it a CMS Harness database.
@@ -118,6 +121,7 @@ pub fn setup(conn: Connection) -> anyhow::Result<Connection> {
     conn.execute_batch(crate::hooks::SCHEMA)?;
     conn.execute_batch(crate::timers::SCHEMA)?;
     crate::timers::upgrade(&conn)?;
+    conn.execute_batch(crate::routines::SCHEMA)?;
     // These two make their tables when first used; made here as well, every database has every table (`convert`).
     crate::llm::ensure_table(&conn).map_err(|e| anyhow::anyhow!(e))?;
     crate::skills::ensure_tables(&conn).map_err(|e| anyhow::anyhow!(e))?;

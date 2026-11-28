@@ -87,7 +87,7 @@ pub fn cancel(conn: &Connection, id: i64) -> Result<(), String> {
 }
 
 /// The person a schedule acts as, with the permissions they have now: an admin by email, or a key by name.
-fn actor_now(conn: &Connection, name: &str) -> Option<Actor> {
+pub(crate) fn actor_now(conn: &Connection, name: &str) -> Option<Actor> {
     if let Some(key) = name.strip_prefix("key:") {
         let scopes: String = conn.query_row("SELECT scopes FROM api_keys WHERE name = ?1 AND revoked = 0 ORDER BY id DESC LIMIT 1", [key], |r| r.get(0)).optional().ok()??;
         return Some(Actor { name: name.to_string(), scopes: serde_json::from_str(&scopes).ok()?, admin: false });

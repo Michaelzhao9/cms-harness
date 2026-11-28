@@ -225,10 +225,12 @@ async fn the_environment_page_lists_the_timers() {
 }
 
 #[test]
-fn the_chat_may_set_timers_but_they_stay_drafts() {
+fn the_chat_may_set_timers_but_they_stay_drafts_until_a_person_consents() {
     let names: Vec<String> = cms_harness::chat::chat_tools(&builder()).into_iter().map(|t| t.name).collect();
     for tool in ["set_timer", "delete_timer", "list_timers"] {
         assert!(names.iter().any(|n| n == tool), "{tool}");
     }
-    assert!(!names.iter().any(|n| n == "publish"));
+    // Its own publish, which asks a person (`chat_publish`), not the key API's.
+    let publish = cms_harness::chat::chat_tools(&builder()).into_iter().find(|t| t.name == "publish").expect("the chat's publish");
+    assert!(publish.description.contains("申请"), "{}", publish.description);
 }
