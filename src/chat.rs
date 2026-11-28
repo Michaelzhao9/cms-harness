@@ -65,6 +65,15 @@ pub struct Question {
     pub options: Vec<String>,
 }
 
+/// How a conversation was told it may publish without asking each time: the admin's own words (quoted, and
+/// checked by `said`), or the admin's click on a request card. It lasts as long as the conversation.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "via", content = "said", rename_all = "lowercase")]
+pub enum Approval {
+    Words(String),
+    Button,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Conversation {
     /// Changes every time the conversation is reset, so a loop still running for an old one stops writing.
@@ -78,6 +87,8 @@ pub struct Conversation {
     pub question: Option<Question>,
     /// The model's plan for the request it is on (`set_tasks`); empty when it made none.
     pub tasks: Vec<Task>,
+    /// A standing approval for this conversation: its publishes go live without a request.
+    pub approval: Option<Approval>,
     /// Text of the reply streaming in right now.
     pub streaming: String,
     /// Bumped on every update; the event stream sends a fresh view when it moves.
@@ -288,6 +299,25 @@ fn parse_tasks(input: &Value) -> Result<Vec<Task>, String> {
             Ok(Task { text: text.chars().take(120).collect(), done: t["done"].as_bool().unwrap_or(false) })
         })
         .collect()
+}
+
+/// Whether `quote` is something the admin typed in this conversation: one of their messages whole, one sentence of
+/// it, or one clause between commas, punctuation and spaces around it not counted. Only the admin's own text counts
+/// (`TurnMark::text`), never what a tool brought back, a page said or the assistant wrote. The meaning is not
+/// judged: the words are kept with whatever was published by them.
+// ponytail: "先别直接发布" is a clause of its own, and quoting it counts; refuse a quote with 不/别/先 in it if a
+// misreading ever happens.
+pub fn said(turns: &[TurnMark], quote: &str) -> bool {
+    let clean = |s: &str| s.trim_matches(|c: char| c.is_whitespace() || "。！？!?；;，,、.…".contains(c)).to_string();
+    let quote = clean(quote);
+    if quote.is_empty() {
+        return false;
+    }
+    turns.iter().any(|t| {
+        let sentences = t.text.split(|c: char| "。！？!?；;\n".contains(c));
+        let clauses = t.text.split(|c: char| "。！？!?；;，,\n".contains(c));
+        std::iter::once(t.text.as_str()).chain(sentences).chain(clauses).any(|part| clean(part) == quote)
+    })
 }
 
 fn skill_tools() -> Vec<ToolDef> {
