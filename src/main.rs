@@ -329,6 +329,7 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
         tokio::spawn(cms_harness::hooks::run(app.clone()));
         // Timers: live ones that are due, looked for every half minute.
         tokio::spawn(cms_harness::timers::run(app.clone()));
+        tokio::spawn(cms_harness::routines::run(app.clone()));
         // Loopback by default, behind a reverse proxy; HC_HOST=0.0.0.0 in a container.
         let addr = format!("{}:{port}", env("HC_HOST", "127.0.0.1"));
         let listener = match tokio::net::TcpListener::bind(&addr).await {

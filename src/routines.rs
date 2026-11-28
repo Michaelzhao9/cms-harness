@@ -143,3 +143,128 @@ pub fn check_live(conn: &Connection, problems: &mut Vec<String>) {
         }
     }
 }
+
+/// What is remembered of each live routine (its times, when it was last due and handled, whether a run is going,
+/// whether the last one failed), and a record of each run.
+pub const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS routine_state(name TEXT PRIMARY KEY, plan TEXT NOT NULL, due INTEGER NOT NULL,
+  running INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS routine_runs(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+  started_at TEXT NOT NULL DEFAULT (datetime('now')), finished_at TEXT, steps INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'running', error TEXT, request_id INTEGER, release_id INTEGER, transcript TEXT);
+CREATE INDEX IF NOT EXISTS routine_runs_name ON routine_runs(name, id);
+";
+
+pub const MAX_STEPS: usize = 30;
+pub const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const KEEP_RUNS: i64 = 20;
+const ROUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The live routines due at `now` (Unix seconds) and not already running. Each is marked running, and the time
+/// written down, before it is handed out: a time is never run twice, and a run that is going is never doubled.
+/// A routine first seen, or whose times changed, counts from now.
+pub fn take_due(conn: &Connection, now: i64) -> Vec<Routine> {
+    use crate::db::{params, OptionalExtension};
+    let all = load(conn, false);
+    let names = format!("{}''", "?, ".repeat(all.len()));
+    let _ = conn.execute(&format!("DELETE FROM routine_state WHERE name NOT IN ({names})"), crate::db::params_from_iter(all.iter().map(|r| r.name.as_str())));
+    let mut due = vec![];
+    for r in all {
+        let (slot, plan) = (r.slot(now), r.plan());
+        let seen: Option<(String, i64, bool)> =
+            conn.query_row("SELECT plan, due, running FROM routine_state WHERE name = ?1", [&r.name], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?))).optional().ok().flatten();
+        match seen {
+            Some((p, d, running)) if p == plan && slot > d && !running => {
+                if let Ok(1) = conn.execute("UPDATE routine_state SET due = ?2, running = 1 WHERE name = ?1 AND due = ?3 AND running = 0", params![r.name, slot, d]) {
+                    due.push(r);
+                }
+            }
+            Some((p, ..)) if p == plan => {}
+            _ => {
+                let _ = conn.execute(
+                    "INSERT INTO routine_state(name, plan, due) VALUES (?1, ?2, ?3) ON CONFLICT(name) DO UPDATE SET plan = excluded.plan, due = excluded.due, running = 0",
+                    params![r.name, plan, slot],
+                );
+            }
+        }
+    }
+    due
+}
+
+/// One run of `r`, within `time`, recorded in `routine_runs`. Destinations that take `routine` are told once
+/// when it starts to fail.
+pub async fn run_one(app: crate::Shared, r: Routine, time: std::time::Duration) {
+    use crate::db::params;
+    let (a, name, by) = (app.clone(), r.name.clone(), r.by.clone());
+    let (run_id, actor, failed_before) = tokio::task::spawn_blocking(move || {
+        let conn = a.conn();
+        let id: i64 = conn.query_row("INSERT INTO routine_runs(name) VALUES (?1) RETURNING id", [&name], |x| x.get(0)).unwrap_or(0);
+        let failed: bool = conn.query_row("SELECT failed FROM routine_state WHERE name = ?1", [&name], |x| x.get(0)).unwrap_or(false);
+        (id, crate::schedule::actor_now(&conn, &by), failed)
+    })
+    .await
+    .unwrap_or((0, None, false));
+    let (status, steps, error, request, release, transcript) = match actor {
+        None => ("no_admin", 0, Some(format!("设这个例行任务的管理员 {} 已经不在了。", r.by)), None, None, Value::Null),
+        Some(actor) => {
+            let approval = (r.publish == "direct").then(|| r.approval.clone().map(crate::chat::Approval::Words)).flatten();
+            match crate::chat::unattended(app.clone(), actor, &r.name, &r.instruction, approval, MAX_STEPS, time).await {
+                Err(e) => ("no_model", 0, Some(e), None, None, Value::Null),
+                Ok(ran) => {
+                    let request = ran.cards.iter().rev().find_map(|c| if let crate::chat::Card::Request { id, .. } = c { Some(*id) } else { None });
+                    let release = ran.cards.iter().rev().find_map(|c| if let crate::chat::Card::Published { release, .. } = c { Some(*release) } else { None });
+                    let status = if ran.timed_out || ran.error.as_deref().is_some_and(|e| e.contains("最多")) { "unfinished" } else if ran.error.is_some() { "failed" } else { "ok" };
+                    (status, ran.steps, ran.error, request, release, ran.transcript)
+                }
+            }
+        }
+    };
+    let failed = matches!(status, "failed" | "no_admin" | "no_model");
+    let (a, name) = (app.clone(), r.name.clone());
+    let _ = tokio::task::spawn_blocking(move || {
+        let conn = a.conn();
+        let _ = conn.execute(
+            "UPDATE routine_runs SET finished_at = datetime('now'), status = ?2, steps = ?3, error = ?4, request_id = ?5, release_id = ?6, transcript = ?7 WHERE id = ?1",
+            params![run_id, status, steps as i64, error, request, release, transcript.to_string()],
+        );
+        let _ = conn.execute("UPDATE routine_state SET running = 0, failed = ?2 WHERE name = ?1", params![name, failed]);
+        let _ = conn.execute(&format!("DELETE FROM routine_runs WHERE name = ?1 AND id NOT IN (SELECT id FROM routine_runs WHERE name = ?1 ORDER BY id DESC LIMIT {KEEP_RUNS})"), [&name]);
+        if failed && !failed_before {
+            crate::hooks::fire(&conn, "routine", &format!("例行任务“{name}”没做成：{}", error.clone().unwrap_or_default()), json!({ "routine": name, "status": status, "error": error }));
+        }
+    })
+    .await;
+}
+
+/// The loop behind the routines. A run left marked as going by a server that stopped is let go first.
+pub async fn run(app: crate::Shared) {
+    let a = app.clone();
+    let _ = tokio::task::spawn_blocking(move || a.conn().execute("UPDATE routine_state SET running = 0", [])).await;
+    let mut tick = tokio::time::interval(ROUND);
+    loop {
+        tick.tick().await;
+        let a = app.clone();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let due = tokio::task::spawn_blocking(move || take_due(&a.conn(), now)).await.unwrap_or_default();
+        for r in due {
+            tokio::spawn(run_one(app.clone(), r, MAX_TIME));
+        }
+    }
+}
+
+/// The latest runs, newest first: of one routine, or of all.
+pub fn runs(conn: &Connection, name: Option<&str>, limit: i64) -> Result<Vec<Value>, String> {
+    let fail = |e: crate::db::Error| format!("读取例行任务的记录失败：{e}");
+    let sql = "SELECT id, name, started_at, finished_at, steps, status, error, request_id, release_id, transcript FROM routine_runs WHERE ?1 IS NULL OR name = ?1 ORDER BY id DESC LIMIT ?2";
+    let mut stmt = conn.prepare(sql).map_err(fail)?;
+    let rows = stmt
+        .query_map(crate::db::params![name, limit], |r| {
+            let transcript: Option<String> = r.get(9)?;
+            Ok(json!({ "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "started_at": r.get::<_, String>(2)?,
+                "finished_at": r.get::<_, Option<String>>(3)?, "steps": r.get::<_, i64>(4)?, "status": r.get::<_, String>(5)?,
+                "error": r.get::<_, Option<String>>(6)?, "request_id": r.get::<_, Option<i64>>(7)?, "release_id": r.get::<_, Option<i64>>(8)?,
+                "transcript": transcript.and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null) }))
+        })
+        .map_err(fail)?;
+    rows.collect::<crate::db::Result<_>>().map_err(fail)
+}

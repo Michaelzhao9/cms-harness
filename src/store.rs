@@ -115,6 +115,7 @@ pub fn setup(conn: Connection) -> anyhow::Result<Connection> {
     conn.execute_batch(crate::hooks::SCHEMA)?;
     conn.execute_batch(crate::timers::SCHEMA)?;
     crate::timers::upgrade(&conn)?;
+    conn.execute_batch(crate::routines::SCHEMA)?;
     // These two make their tables when first used; made here as well, every database has every table (`convert`).
     crate::llm::ensure_table(&conn).map_err(|e| anyhow::anyhow!(e))?;
     crate::skills::ensure_tables(&conn).map_err(|e| anyhow::anyhow!(e))?;

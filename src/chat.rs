@@ -86,6 +86,16 @@ pub enum Card {
     Published { release: i64, targets: Vec<String>, basis: String },
 }
 
+/// Whom a turn is for.
+#[derive(Clone)]
+pub enum Mode {
+    /// An admin at the chat.
+    Admin,
+    /// A routine nobody watches: no `ask_user`, at most `max_steps` tool calls, and the routine's own standing
+    /// approval for its publishes.
+    Unattended { name: String, approval: Option<Approval>, max_steps: usize },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Conversation {
     /// Changes every time the conversation is reset, so a loop still running for an old one stops writing.
@@ -294,8 +304,43 @@ pub fn start(app: Shared, user: &AdminUser, text: String, attachments: Vec<Attac
         Ok(c.id)
     })?;
     let lang = crate::i18n::Lang::of_prefs(&user.prefs);
-    tokio::spawn(run(app, token, id, actor, model, lang));
+    tokio::spawn(run(app, token, id, actor, model, lang, Mode::Admin));
     Ok(())
+}
+
+/// What a routine's run came to.
+pub struct Ran {
+    pub steps: usize,
+    pub error: Option<String>,
+    pub cards: Vec<Card>,
+    /// What it did, turn by turn: each step's label and error, and what it said.
+    pub transcript: Value,
+    pub timed_out: bool,
+}
+
+/// Runs `instruction` as the routine `name`: a conversation of its own that nobody watches, as `actor`, through
+/// the same loop as the chat, until it ends, reaches `max_steps`, or `time` passes. The conversation is gone after.
+pub async fn unattended(app: Shared, actor: Actor, name: &str, instruction: &str, approval: Option<Approval>, max_steps: usize, time: std::time::Duration) -> Result<Ran, String> {
+    let model = app.model().ok_or("没有模型")?;
+    let token = format!("routine:{name}:{}", app.chat.next_id.fetch_add(1, Ordering::Relaxed));
+    let id = app.chat.with(&token, |c| {
+        c.running = true;
+        c.turns.push(TurnMark { text: instruction.to_string(), ..Default::default() });
+        c.messages.push(Message { role: Role::User, content: vec![Block::Text(instruction.to_string())] });
+        c.id
+    });
+    let mode = Mode::Unattended { name: name.to_string(), approval, max_steps };
+    let timed_out = tokio::time::timeout(time, run(app.clone(), token.clone(), id, actor, model, crate::i18n::Lang::Zh, mode)).await.is_err();
+    let c = app.chat.get(&token);
+    app.chat.reset(&token);
+    let said: Vec<String> = c.messages.iter().filter(|m| m.role == Role::Assistant).flat_map(|m| m.content.iter().filter_map(|b| if let Block::Text(t) = b { Some(t.clone()) } else { None })).collect();
+    Ok(Ran {
+        steps: c.steps.len(),
+        error: if timed_out { Some(format!("例行任务一次最多 {} 分钟，停在这里。", time.as_secs() / 60)) } else { c.error.clone() },
+        cards: c.cards.clone(),
+        transcript: json!({ "instruction": instruction, "steps": c.steps, "said": said, "cards": c.cards }),
+        timed_out,
+    })
 }
 
 fn ask_user_tool() -> ToolDef {
@@ -719,8 +764,11 @@ async fn publish_step(turn: &Turn<'_>, origin: &str, preset: Option<&Approval>, 
     }
 }
 
-async fn run(app: Shared, token: String, id: u64, actor: Actor, model: Arc<dyn crate::llm::Model>, lang: crate::i18n::Lang) {
+async fn run(app: Shared, token: String, id: u64, actor: Actor, model: Arc<dyn crate::llm::Model>, lang: crate::i18n::Lang, mode: Mode) {
     let mut tools_list = chat_tools(&actor);
+    if matches!(mode, Mode::Unattended { .. }) {
+        tools_list.retain(|t| t.name != ASK_USER);
+    }
     let (mut system, has_skills) = {
         let (a, act) = (app.clone(), actor.clone());
         blocking(move || system_prompt(&a, &act)).await
@@ -729,6 +777,19 @@ async fn run(app: Shared, token: String, id: u64, actor: Actor, model: Arc<dyn c
         crate::i18n::Lang::Zh => "\n\n回答用中文。",
         crate::i18n::Lang::En => "\n\nThe admin uses the English interface: reply in English.",
     });
+    if let Mode::Unattended { name, .. } = &mode {
+        system.push_str(&format!("\n\n这是例行任务“{name}”，在没有人看着的时候运行。问不了人（没有 ask_user）：照这句话做完能做的部分；做不了就停下，说明原因。"));
+    }
+    // Where this turn's publish requests come from, and the standing approval it starts with.
+    let (origin, preset) = match &mode {
+        Mode::Admin => (format!("chat:{token}"), None),
+        Mode::Unattended { name, approval, .. } => (format!("routine:{name}"), approval.clone()),
+    };
+    let max_steps = match &mode {
+        Mode::Admin => usize::MAX,
+        Mode::Unattended { max_steps, .. } => *max_steps,
+    };
+    let mut tool_calls = 0usize;
     if has_skills {
         tools_list.extend(skill_tools());
     }
@@ -802,6 +863,7 @@ async fn run(app: Shared, token: String, id: u64, actor: Actor, model: Arc<dyn c
                 let mut results = vec![];
                 let mut ask: Option<(String, Question)> = None;
                 let mut halted = false;
+                let mut capped = false;
                 for (tool_id, name, input) in &uses {
                     // Checked before every tool: a stop or reset leaves the rest of the batch undone.
                     halted = halted || app.chat.halted(&token, id);
@@ -809,6 +871,13 @@ async fn run(app: Shared, token: String, id: u64, actor: Actor, model: Arc<dyn c
                         results.push(Block::ToolResult { tool_use_id: tool_id.clone(), content: "管理员让这一轮停下了，这一步没有做。".into(), is_error: true });
                         continue;
                     }
+                    // A routine's steps are counted: past its cap the rest of the batch is left undone.
+                    capped = capped || tool_calls >= max_steps;
+                    if capped {
+                        results.push(Block::ToolResult { tool_use_id: tool_id.clone(), content: "例行任务的步数用完了，这一步没有做。".into(), is_error: true });
+                        continue;
+                    }
+                    tool_calls += 1;
                     if name == ASK_USER && ask.is_none() {
                         let q = Question {
                             text: input["question"].as_str().unwrap_or("").to_string(),
@@ -830,7 +899,7 @@ async fn run(app: Shared, token: String, id: u64, actor: Actor, model: Arc<dyn c
                     }
                     if name == PUBLISH {
                         let turn = Turn { app: &app, token: &token, id, actor: &actor, tools: &tools_list };
-                        results.push(publish_step(&turn, &format!("chat:{token}"), None, tool_id, input).await);
+                        results.push(publish_step(&turn, &origin, preset.as_ref(), tool_id, input).await);
                         continue;
                     }
                     // A routine that publishes directly does so on the admin's own words, checked as for `publish`.
@@ -845,6 +914,11 @@ async fn run(app: Shared, token: String, id: u64, actor: Actor, model: Arc<dyn c
                     }
                     let turn = Turn { app: &app, token: &token, id, actor: &actor, tools: &tools_list };
                     results.push(run_tool(&turn, tool_id, name, input).await);
+                }
+                if capped {
+                    // The history must stay valid: every tool_use has its result.
+                    app.chat.update(&token, id, |c| c.messages.push(Message { role: Role::User, content: results }));
+                    return finish(&app, Some(format!("例行任务一次最多走 {max_steps} 步，停在这里。")));
                 }
                 if halted {
                     // The history must stay valid for the next turn: every tool_use gets its result.
