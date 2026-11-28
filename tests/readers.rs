@@ -78,9 +78,9 @@ async fn pages_and_api_reads_are_answered_while_the_writer_is_held() {
         assert_eq!(got, status, "{path}: {body}");
         assert!(body.contains(has) && !body.contains("Unsaved"), "{path}: {body}");
     }
-    // A function is not known to only read: it takes its turn on the writer.
+    // A function that only reads runs on a reader too: it does not wait for the writer.
     let asked = cms_harness::api::router(app.clone()).oneshot(Request::get("/_fn/hello").body(axum::body::Body::empty()).unwrap());
-    assert!(tokio::time::timeout(Duration::from_millis(300), asked).await.is_err(), "a function ran without the writer");
+    assert!(tokio::time::timeout(Duration::from_millis(300), asked).await.is_ok_and(|r| r.is_ok_and(|r| r.status() == StatusCode::OK)), "a function that only reads waited for the writer");
     // Once the run is over, what it wrote is there for the next reader.
     run.commit().unwrap();
     drop(writer);

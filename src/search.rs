@@ -17,7 +17,7 @@
 //! and `refresh` takes notes and reads their records in one statement: a note it takes is of a change it sees, and
 //! a change it does not see keeps its note. One `refresh` works at a time, so an older text never lands on a newer.
 
-use crate::db::{params, params_from_iter, Connection, Engine};
+use crate::db::{params, params_from_iter, Connection, Engine, OptionalExtension};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
@@ -296,6 +296,9 @@ fn match_expr(q: &str, engine: Engine) -> Option<String> {
     )
 }
 
+/// How many of a word's newest matches are ranked when it has more (`search_in`).
+const NEWEST: i64 = 5000;
+
 /// A hit: the record, its collection, and a short piece of text around the first match.
 #[derive(Debug, Clone)]
 pub struct Hit {
@@ -315,10 +318,23 @@ pub fn search_in(conn: &Connection, q: &str, only: Option<&str>, viewer: crate::
     let Some(expr) = match_expr(q, conn.engine()) else { return Ok(vec![]) };
     let fail = |e: crate::db::Error| format!("搜索失败：{e}");
     // ponytail: reads up to 500 hits and filters by access in Rust; push the rules into SQL if sites get that big.
+    // Ranking costs as much as there are matches: a word in half of a million records is ranked among its newest
+    // `NEWEST` matches only, which a rarer word never reaches (it is ranked among all of them, as before).
+    let mut newest: i64 = 0;
     let sql = match conn.engine() {
         Engine::Sqlite => {
+            newest = conn
+                .query_row(
+                    "SELECT s.rowid FROM search s JOIN records r ON r.id = s.rowid WHERE search MATCH ?1 AND (?2 IS NULL OR r.collection = ?2) \
+                     ORDER BY s.rowid DESC LIMIT 1 OFFSET ?3",
+                    params![expr, only, NEWEST - 1],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(fail)?
+                .unwrap_or(0);
             "SELECT r.id, r.collection, r.owner, r.published FROM search s JOIN records r ON r.id = s.rowid
-             WHERE search MATCH ?1 AND (?2 IS NULL OR r.collection = ?2) ORDER BY bm25(search) LIMIT 500"
+             WHERE search MATCH ?1 AND (?2 IS NULL OR r.collection = ?2) AND s.rowid >= ?3 ORDER BY bm25(search) LIMIT 500"
         }
         Engine::Postgres => {
             // A term no tsvector holds is in no record.
@@ -328,12 +344,12 @@ pub fn search_in(conn: &Connection, q: &str, only: Option<&str>, viewer: crate::
             refresh(conn).map_err(fail)?;
             // Rank over length (2), as BM25 also favours the shorter of two texts that say it as often.
             "SELECT r.id, r.collection, r.owner, r.published FROM search s JOIN records r ON r.id = s.id
-             WHERE s.terms @@ ?1::tsquery AND (?2 IS NULL OR r.collection = ?2) ORDER BY ts_rank(s.terms, ?1::tsquery, 2) DESC, r.id LIMIT 500"
+             WHERE s.terms @@ ?1::tsquery AND (?2 IS NULL OR r.collection = ?2) AND s.id >= ?3 ORDER BY ts_rank(s.terms, ?1::tsquery, 2) DESC, r.id LIMIT 500"
         }
     };
     let mut stmt = conn.prepare(sql).map_err(fail)?;
     let rows = stmt
-        .query_map(params![expr, only], |r| {
+        .query_map(params![expr, only, newest], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<String>>(3)?))
         })
         .map_err(fail)?;

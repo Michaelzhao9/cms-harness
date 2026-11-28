@@ -49,25 +49,54 @@ fn body_of(headers: &HeaderMap, bytes: &[u8]) -> Result<Value, &'static str> {
 /// Runs the function a request names and answers for it. `mode`: the live site runs published scripts and keeps
 /// what they write; the admin's preview runs the drafts as trials.
 pub fn respond(app: &App, conn: &Connection, mode: Mode, call: Call) -> Response {
+    match respond_as(app, conn, mode, call, false) {
+        Ran::Answered(resp, _) => resp,
+        Ran::Writes => refuse(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED),
+    }
+}
+
+/// How a run went: answered (and, on a reader, what is left to write down in the log), or it asked to write on a
+/// reader and is to run again at the writer.
+enum Ran {
+    Answered(Response, Option<Box<(Call, func::Outcome)>>),
+    Writes,
+}
+
+fn respond_as(app: &App, conn: &Connection, mode: Mode, call: Call, reading: bool) -> Ran {
     let rel = call.path.trim_start_matches('/');
     // An 端 only members may enter: its functions are behind the same door as its pages.
     if mode == Mode::Live {
         match crate::ends::door(conn, &crate::ends::load(conn, false), rel, call.member.as_ref()) {
             crate::ends::Door::Open => {}
-            crate::ends::Door::Login => return refuse(StatusCode::UNAUTHORIZED, "请先登录。"),
-            crate::ends::Door::Refused => return refuse(StatusCode::FORBIDDEN, "你的账号不能用这个功能。"),
+            crate::ends::Door::Login => return Ran::Answered(refuse(StatusCode::UNAUTHORIZED, "请先登录。"), None),
+            crate::ends::Door::Refused => return Ran::Answered(refuse(StatusCode::FORBIDDEN, "你的账号不能用这个功能。"), None),
         }
     }
-    let Some((name, source)) = func::file_of(conn, mode, &call.path) else { return refuse(StatusCode::NOT_FOUND, "没有这个功能。") };
-    let out = func::run(conn, &app.data_dir.join("uploads"), &name, &source, &call, mode == Mode::Preview);
-    if mode == Mode::Live {
-        func::record(conn, &call, &out);
+    let Some((name, source)) = func::file_of(conn, mode, &call.path) else { return Ran::Answered(refuse(StatusCode::NOT_FOUND, "没有这个功能。"), None) };
+    let uploads = app.data_dir.join("uploads");
+    let out = match reading {
+        true => func::run_reading(conn, &uploads, &name, &source, &call),
+        false => func::run(conn, &uploads, &name, &source, &call, mode == Mode::Preview),
+    };
+    if reading && out.wrote {
+        return Ran::Writes;
     }
-    match (&out.error, mode) {
+    let resp = match (&out.error, mode) {
         // The script's own words go to the log (and to the builder in preview), never to a visitor.
         (Some(_), Mode::Live) => refuse(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED),
         (Some(e), Mode::Preview) => answer(500, &json!({ "error": e, "logs": out.logs })),
         (None, _) => answer(out.status, &out.body),
+    };
+    match (mode, reading) {
+        (Mode::Live, false) => {
+            func::record(conn, &call, &out);
+            let mut writes = app.fn_writes.lock().unwrap_or_else(|e| e.into_inner());
+            if out.wrote { writes.insert(call.path.clone()) } else { writes.remove(&call.path) };
+            Ran::Answered(resp, None)
+        }
+        // The log is written at the writer, once the reader is given back.
+        (Mode::Live, true) => Ran::Answered(resp, Some(Box::new((call, out)))),
+        _ => Ran::Answered(resp, None),
     }
 }
 
@@ -84,8 +113,14 @@ pub async fn live(app: Shared, req: Request) -> Response {
     let query = axum::extract::Query::<Vec<(String, String)>>::try_from_uri(&parts.uri).map(|q| q.0).unwrap_or_default();
     let token = super::members::session_token(&parts.headers);
     let (method, path) = (parts.method.as_str().to_string(), parts.uri.path().to_string());
-    // On an 端's own address a function the 端 does not have is the site's (`/_fn/order` called from its pages).
-    let site_path = parts.extensions.get::<super::address::Moved>().map(|m| m.0.split('?').next().unwrap_or_default().to_string());
+    // On an 端's own address a function the 端 does not have is the site's own (`/_fn/order` called from its pages),
+    // never another 端's: only a path under the site's `_fn` falls back. (The door is asked again of whatever path
+    // runs, in `respond_as`.)
+    let site_path = parts
+        .extensions
+        .get::<super::address::Moved>()
+        .map(|m| m.0.split('?').next().unwrap_or_default().to_string())
+        .filter(|p| p.starts_with(&format!("/{}/", func::DIR)));
     // What was sent, as it was sent: the headers a script may see, a header sent twice as one value.
     let mut headers = serde_json::Map::new();
     for (name, value) in parts.headers.iter().filter(|(name, _)| !func::hidden_header(name.as_str())) {
@@ -100,16 +135,44 @@ pub async fn live(app: Shared, req: Request) -> Response {
     let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
     let ip = super::client_key(&parts.headers, peer, std::env::var("HC_TRUST_PROXY").is_ok_and(|v| v == "1"));
     tokio::task::spawn_blocking(move || {
+        let call = Call { method, path, query, body, member: None, headers, raw, ip, timer: None };
+        // A function that only reads runs on a reader, beside the others; one that writes waits its turn at the
+        // writer. Which is which is learnt from its runs (`App::fn_writes`): one that asks to write on a reader is
+        // stopped there, having written nothing, and run again at the writer.
+        let known = app.fn_writes.lock().unwrap_or_else(|e| e.into_inner()).contains(&call.path);
+        if !known {
+            let ran = {
+                let reader = app.read();
+                respond_as(&app, &reader, Mode::Live, ready(&app, &reader, call.clone(), token.as_deref(), site_path.as_deref()), true)
+            };
+            match ran {
+                Ran::Answered(resp, logged) => {
+                    if let Some((call, out)) = logged.map(|b| *b).filter(|(_, out)| out.error.is_some() || !out.logs.is_empty()) {
+                        func::record(&app.conn(), &call, &out);
+                    }
+                    return resp;
+                }
+                Ran::Writes => drop(app.fn_writes.lock().unwrap_or_else(|e| e.into_inner()).insert(call.path.clone())),
+            }
+        }
         let conn = app.conn();
-        let member = member(&app, &conn, token.as_deref());
-        let path = match site_path {
-            Some(site) if func::file_of(&conn, Mode::Live, &path).is_none() => site,
-            _ => path,
-        };
-        respond(&app, &conn, Mode::Live, Call { method, path, query, body, member, headers, raw, ip, timer: None })
+        let call = ready(&app, &conn, call, token.as_deref(), site_path.as_deref());
+        match respond_as(&app, &conn, Mode::Live, call, false) {
+            Ran::Answered(resp, _) => resp,
+            Ran::Writes => refuse(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED),
+        }
     })
     .await
     .unwrap_or_else(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, &format!("服务器内部错误：{e}")))
+}
+
+/// `call` with its member, and on an 端's own address the site's function when the 端 has none at that path.
+fn ready(app: &App, conn: &Connection, mut call: Call, token: Option<&str>, site_path: Option<&str>) -> Call {
+    call.member = member(app, conn, token);
+    if let Some(site) = site_path.filter(|_| func::file_of(conn, Mode::Live, &call.path).is_none()) {
+        call.path = site.to_string();
+    }
+    call
 }
 
 /// The logged-in member behind a cookie, while member login is live.

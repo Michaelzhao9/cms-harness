@@ -41,7 +41,7 @@
 </form>
 {% if sheet -%}
 <div class="sheet">
-<a class="btn2" href="/admin/c/{{ collection }}/export.csv">{{ i.icon("download", 16) }}{{ "导出 CSV"|t }}</a>
+<a class="btn2" href="/admin/c/{{ collection }}/export.csv{% if q %}?q={{ q|urlencode }}{% endif %}">{{ i.icon("download", 16) }}{{ "导出 CSV"|t }}</a>
 {% if can_create -%}
 <form method="post" action="/admin/c/{{ collection }}/import" enctype="multipart/form-data">
 <input type="hidden" name="csrf" value="{{ csrf }}">

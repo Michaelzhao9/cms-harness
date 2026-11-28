@@ -545,6 +545,15 @@ impl Visit<'_> {
             }
         }
         html.insert_str(site::head_insert_at(&html), &inject);
+        // The trap (`shield::TRAP`): a link with nothing in it, which no person sees or reaches and robots are told
+        // to keep away from. What follows it is a crawler that reads every link on a page.
+        if self.mode == Mode::Live {
+            let trap = format!("<a href=\"{}{}\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\"></a>", crate::shield::TRAP, &hex::encode(Sha256::digest(self.path.as_bytes()))[..10]);
+            match html.rfind("</body>") {
+                Some(at) => html.insert_str(at, &trap),
+                None => html.push_str(&trap),
+            }
+        }
         let hash = map.map(|m| base64::engine::general_purpose::STANDARD.encode(Sha256::digest(m.as_bytes())));
         let cache = self.cache_key().filter(|_| status == StatusCode::OK && !rendered.deps.contains(site::CLOCK)).map(|k| (k, html.clone()));
         let mut resp = self.finish((status, Html(html)).into_response(), hash.as_deref());

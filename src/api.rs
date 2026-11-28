@@ -1,12 +1,12 @@
 //! HTTP routes. One small function per route; database work runs on the blocking pool.
 
 use crate::auth::{actor_from_key, Actor, Scope};
-use crate::{changes, media, query, tools, Shared};
+use crate::{changes, media, query, tools, App, Shared};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::{routing::{get, post}, Json, Router};
+use axum::{routing::{get, post}, Extension, Json, Router};
 use crate::db::Connection;
 use serde_json::{json, Value};
 
@@ -57,8 +57,19 @@ fn db(e: impl std::fmt::Display) -> Fail {
     (StatusCode::INTERNAL_SERVER_ERROR, format!("读取数据库失败：{e}"))
 }
 
-async fn list(State(app): State<Shared>, Path(c): Path<String>, Query(p): Params, h: HeaderMap) -> Response {
-    read(app, c, None, p, &h).await
+async fn list(State(app): State<Shared>, Path(c): Path<String>, Query(p): Params, v: Option<Extension<crate::web::Visitor>>, h: HeaderMap) -> Response {
+    read(app, c, None, p, &h, v).await
+}
+
+/// 防护's budget of records for the content API: `got` is refused (429) when it takes `visitor` (who has no key)
+/// past what one client may read a minute.
+fn metered(app: &App, visitor: Option<&crate::web::Visitor>, keyed: bool, got: Result<Value, Fail>) -> Result<Value, Fail> {
+    let (Ok(v), Some(visitor), false) = (&got, visitor, keyed) else { return got };
+    let n = v["items"].as_array().map_or(1, |a| a.len().max(1)) as u32;
+    if app.shield.spend(&visitor.0, n, std::time::Instant::now()) {
+        return got;
+    }
+    Err((StatusCode::TOO_MANY_REQUESTS, format!("读取太多了：每分钟最多 {} 条，请过一会儿再试。", crate::shield::RECORDS_PER_MINUTE)))
 }
 
 /// `GET /api/v1/search?q=…&collection=…&limit=…`: published records matching `q` that the caller may read (a key
@@ -202,25 +213,27 @@ async fn written(
     }
 }
 
-async fn one(State(app): State<Shared>, Path((c, id)): Path<(String, String)>, Query(p): Params, h: HeaderMap) -> Response {
+async fn one(State(app): State<Shared>, Path((c, id)): Path<(String, String)>, Query(p): Params, v: Option<Extension<crate::web::Visitor>>, h: HeaderMap) -> Response {
     match id.parse() {
-        Ok(id) => read(app, c, Some(id), p, &h).await,
+        Ok(id) => read(app, c, Some(id), p, &h, v).await,
         Err(_) => error_response(StatusCode::NOT_FOUND, format!("记录“{id}”不存在：记录编号是整数。")),
     }
 }
 
-async fn read(app: Shared, collection: String, id: Option<i64>, params: Vec<(String, String)>, h: &HeaderMap) -> Response {
+async fn read(app: Shared, collection: String, id: Option<i64>, params: Vec<(String, String)>, h: &HeaderMap, visitor: Option<Extension<crate::web::Visitor>>) -> Response {
     let key = bearer(h);
     let token = crate::web::members::session_token(h);
+    let a = app.clone();
     let done = tokio::task::spawn_blocking(move || {
         // Who is asking (a key, a member's session) is looked up, never written down: a reader's work.
-        let conn = app.read();
+        let conn = a.read();
         let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref());
-        read_blocking(&conn, &collection, id, &params, viewer)
+        let (public, got) = read_blocking(&conn, &collection, id, &params, viewer);
+        (public, got, viewer == crate::access::Viewer::Key)
     })
     .await;
     let (public, result) = match done {
-        Ok(r) => r,
+        Ok((public, got, keyed)) => (public, metered(&app, visitor.as_deref(), keyed, got)),
         Err(e) => (false, Err(db(e))),
     };
     let mut resp = match result {
@@ -259,8 +272,11 @@ fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(Stri
     };
     let public = def.access.is_public();
     let run = move || -> Result<Value, Fail> {
-        // `total=false`: the list is not counted (a collection's own field called total keeps the name).
-        let uncounted = def.field("total").is_none() && params.iter().any(|(k, v)| k == "total" && v == "false");
+        // `total=false`: the list is not counted. A collection's own field called total keeps the name when it could
+        // hold "false" (text, a choice, true or false); one that cannot (a number, a date, a relation, a file) leaves
+        // the parameter its meaning.
+        use crate::schema::FieldType as F;
+        let uncounted = def.field("total").is_none_or(|f| matches!(f.kind, F::Number | F::Date | F::Relation | F::Media)) && params.iter().any(|(k, v)| k == "total" && v == "false");
         let params: Vec<(String, String)> = params.iter().filter(|(k, _)| !(uncounted && k == "total")).cloned().collect();
         let (mut q, expand) = query::parse_params(&def, &params).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         scope.apply(&mut q);
@@ -301,9 +317,10 @@ fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(Stri
 
 /// `GET /api/v1/content/<collection>/changes?after=N`: what changed after `after` (the `cursor` of a list, or of
 /// the last answer), as this reader may see it. Without `after`: nothing yet, and where to start from now.
-async fn changes(State(app): State<Shared>, Path(c): Path<String>, Query(p): Params, h: HeaderMap) -> Response {
+async fn changes(State(app): State<Shared>, Path(c): Path<String>, Query(p): Params, v: Option<Extension<crate::web::Visitor>>, h: HeaderMap) -> Response {
     let (key, token) = (bearer(&h), crate::web::members::session_token(&h));
-    let (public, result) = follow(app, c, p, key, token).await;
+    let (public, result, keyed) = follow(app.clone(), c, p, key, token).await;
+    let result = metered(&app, v.as_deref(), keyed, result);
     let mut resp = match result {
         Ok(v) => Json(v).into_response(),
         Err((s, m)) => error_response(s, m),
@@ -314,15 +331,17 @@ async fn changes(State(app): State<Shared>, Path(c): Path<String>, Query(p): Par
     resp
 }
 
-/// `feed_blocking` on the blocking pool, for whoever `key` or `token` say is asking now.
-async fn follow(app: Shared, c: String, p: Vec<(String, String)>, key: Option<String>, token: Option<String>) -> (bool, Result<Value, Fail>) {
+/// `feed_blocking` on the blocking pool, for whoever `key` or `token` say is asking now; and whether that is a
+/// valid key (whose reads are not counted).
+async fn follow(app: Shared, c: String, p: Vec<(String, String)>, key: Option<String>, token: Option<String>) -> (bool, Result<Value, Fail>, bool) {
     tokio::task::spawn_blocking(move || {
         let conn = app.read();
         let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref());
-        feed_blocking(&conn, &c, &p, viewer)
+        let (public, got) = feed_blocking(&conn, &c, &p, viewer);
+        (public, got, viewer == crate::access::Viewer::Key)
     })
     .await
-    .unwrap_or_else(|e| (false, Err(db(e))))
+    .unwrap_or_else(|e| (false, Err(db(e)), false))
 }
 
 /// The changes of a collection after the `after` in `params`, as `viewer` may see them: the records as they are
@@ -436,7 +455,7 @@ async fn stream(State(app): State<Shared>, Path(c): Path<String>, Query(mut p): 
     }
     let (key, token) = (bearer(&h), crate::web::members::session_token(&h));
     // The first answer says whether this reader may follow the collection at all, before a stream is opened.
-    let (public, first) = follow(app.clone(), c.clone(), p.clone(), key.clone(), token.clone()).await;
+    let (public, first, _) = follow(app.clone(), c.clone(), p.clone(), key.clone(), token.clone()).await;
     let first = match first {
         Ok(v) => v,
         Err((s, m)) => return error_response(s, m),

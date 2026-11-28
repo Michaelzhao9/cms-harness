@@ -121,6 +121,22 @@ fn kind_of(v: &Value) -> &'static str {
 
 fn check_filter(def: &CollectionDef, field: &str, op: Op, v: &Value, any: bool) -> Result<(), String> {
     check_field(def, field, any)?;
+    // A field of many values: has one (eq), has none of it (ne), has any of a list (in), has none at all (null).
+    if let Some(f) = def.field(field).filter(|f| f.multiple) {
+        if !matches!(op, Op::Eq | Op::Ne | Op::In | Op::Null) {
+            return Err(format!("字段“{field}”有多个值：只能用 eq（含有这个值）、ne（不含）、in（含有其中任何一个）和 null（一个也没有）。"));
+        }
+        if op != Op::Null {
+            let one = CollectionDef { fields: vec![FieldDef { multiple: false, ..f.clone() }], ..def.clone() };
+            let list = match (op, v) {
+                (Op::In, Value::Array(l)) if (1..=100).contains(&l.len()) => l.clone(),
+                (Op::In, _) => return Err(format!("筛选字段“{field}”的 in 要写成 1 到 100 个值的数组，收到的是 {v}。")),
+                (_, Value::Array(_)) => return Err(format!("筛选字段“{field}”写一个值，找含有它的记录；要找含有几个值之一的，用 in。")),
+                _ => vec![v.clone()],
+            };
+            return list.iter().try_for_each(|one_value| check_filter(&one, field, Op::Eq, one_value, any));
+        }
+    }
     match (op, v) {
         (Op::Null, Value::Bool(_)) => return Ok(()),
         (Op::Null, _) => return Err(format!("筛选字段“{field}”的 null 要写 true（没有值的）或 false（有值的），收到的是 {v}。")),
@@ -269,6 +285,44 @@ fn expr(engine: Engine, def: &CollectionDef, field_name: &str, col: &str) -> Res
     Ok(field(engine, col, field_name, def.field(field_name).map_or(Kind::Text, Kind::of)))
 }
 
+/// A condition on a field of many values (a list in the document), checked by `check_filter`: whether the list has
+/// `v` (eq), has not (ne), has any of `v` (in), or is empty (null: true).
+fn many(engine: Engine, col: &str, f: &FieldDef, op: Op, v: &Value, params: &mut Vec<Sql>) -> String {
+    let name = &f.name;
+    let values: Vec<&Value> = match v {
+        Value::Array(l) => l.iter().collect(),
+        one => vec![one],
+    };
+    match engine {
+        Engine::Sqlite => {
+            let list = format!("json_each({col}, '$.{name}')");
+            let empty = format!("(CASE json_type({col}, '$.{name}') WHEN 'array' THEN json_array_length({col}, '$.{name}') = 0 ELSE 1 END)");
+            let marks = vec!["?"; values.len()].join(", ");
+            let has = format!("EXISTS (SELECT 1 FROM {list} WHERE value IN ({marks}))");
+            match op {
+                Op::Null if v == &Value::Bool(true) => return empty,
+                Op::Null => return format!("NOT {empty}"),
+                _ => {}
+            }
+            params.extend(values.iter().map(|one| to_sql(one).expect("checked by check_filter")));
+            if op == Op::Ne { format!("NOT {has}") } else { has }
+        }
+        Engine::Postgres => {
+            let list = format!("(({col})::jsonb->'{name}')");
+            let empty = format!("(CASE jsonb_typeof({list}) WHEN 'array' THEN jsonb_array_length({list}) = 0 ELSE true END)");
+            let cast = if matches!(f.kind, FieldType::Relation) { "bigint" } else { "text" };
+            match op {
+                Op::Null if v == &Value::Bool(true) => return empty,
+                Op::Null => return format!("NOT {empty}"),
+                _ => {}
+            }
+            let any = values.iter().map(|_| format!("coalesce({list} @> to_jsonb(?::{cast}), false)")).collect::<Vec<_>>().join(" OR ");
+            params.extend(values.iter().map(|one| to_sql(one).expect("checked by check_filter")));
+            if op == Op::Ne { format!("NOT ({any})") } else { format!("({any})") }
+        }
+    }
+}
+
 /// (column, WHERE clause, parameters) shared by the page query and the count query.
 fn build(engine: Engine, def: &CollectionDef, q: &Query, live: bool) -> Result<(&'static str, String, Vec<Sql>), String> {
     if !valid_name(&def.name) {
@@ -286,8 +340,20 @@ fn build(engine: Engine, def: &CollectionDef, q: &Query, live: bool) -> Result<(
     let like = engine.like();
     for (field, op, v) in &q.filters {
         check_filter(def, field, *op, v, q.scan)?;
+        let fd = def.field(field);
+        if let Some(f) = fd.filter(|f| f.multiple) {
+            wh.push_str(&format!(" AND {}", many(engine, col, f, *op, v, &mut params)));
+            continue;
+        }
         let e = expr(engine, def, field, col)?;
+        let text = fd.is_some_and(|f| Kind::of(f) == Kind::Text);
         match (op, v) {
+            // Text that is blank is not filled in either.
+            (Op::Null, v) if text => {
+                let trim = if engine == Engine::Postgres { "btrim" } else { "trim" };
+                wh.push_str(&if v == &Value::Bool(true) { format!(" AND ({e} IS NULL OR {trim}({e}) = '')") } else { format!(" AND ({e} IS NOT NULL AND {trim}({e}) <> '')") });
+                continue;
+            }
             (Op::Null, v) => {
                 wh.push_str(&format!(" AND {e} IS {}NULL", if v == &Value::Bool(true) { "" } else { "NOT " }));
                 continue;
@@ -524,7 +590,19 @@ pub fn totals(conn: &Connection, def: &CollectionDef, q: &Query, live: bool, t: 
             wanted.push((key, name, format!("{func}({})", number(name, what)?)));
         }
     }
+    // `created:day` (`:month`, `:year`): a date field by the day, month or year it falls in.
+    let by_part = t.group_by.as_deref().and_then(|g| g.split_once(':')).and_then(|(name, part)| {
+        let len = match part { "day" => 10, "month" => 7, "year" => 4, _ => return None };
+        Some((name.to_string(), len))
+    });
+    if let Some((name, len)) = &by_part {
+        if !def.field(name).is_some_and(|f| f.kind == FieldType::Date && !f.multiple) {
+            return Err(format!("“{name}:…”只能用在日期字段上：按天写 字段:day，按月 字段:month，按年 字段:year。"));
+        }
+        let _ = len;
+    }
     let group = match &t.group_by {
+        Some(_) if by_part.is_some() => by_part.as_ref().map(|(name, len)| Ok::<_, String>((format!("substr({}, 1, {len})", expr(engine, def, name, col)?), Kind::Text))).transpose()?,
         Some(name) if def.field(name).is_some_and(|f| !f.multiple) => Some((expr(engine, def, name, col)?, def.field(name).map_or(Kind::Text, Kind::of))),
         Some(name) if def.field(name).is_some() => return Err(format!("字段“{name}”一条记录里有多个值，不能用来分组。")),
         Some(name) => return Err(format!("集合“{}”没有字段“{name}”：请检查字段名。", def.name)),

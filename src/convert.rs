@@ -105,24 +105,55 @@ fn copy_table(from: &Connection, to: &Connection, table: &str) -> Result<i64, St
     // `rowid` is how Postgres names keyless rows (`number_rows`): it is made there, not brought along.
     let columns: Vec<String> = to.columns(table).map_err(db)?.into_iter().filter(|c| c != "rowid" && theirs.contains(c)).collect();
     let names = columns.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
-    // In the order the rows were written, where the engine keeps one.
-    let order = if from.engine() == Engine::Sqlite { " ORDER BY rowid" } else { "" };
-    // ponytail: a table is read whole before it is written, so the largest table has to fit in memory a few times
-    // over; read it in pages (a cursor on Postgres, by rowid on SQLite) when one no longer does.
     // ponytail: every column is TEXT or INTEGER today, and Postgres hands both back as text SQLite stores right.
     // A BLOB would arrive as its `\x…` text and be kept as that; convert by the column's type if one is added.
-    let rows: Vec<Vec<Value>> = from
-        .prepare(&format!("SELECT {names} FROM {table}{order}"))
-        .map_err(db)?
-        .query_map([], |r| (0..columns.len()).map(|i| r.get_ref(i).cloned()).collect())
-        .map_err(db)?
-        .collect::<crate::db::Result<_>>()
-        .map_err(db)?;
     let row = format!("({})", vec!["?"; columns.len()].join(", "));
+    let mut copied = 0;
     // Many rows to a statement: a trip to the server for each two hundred, not for each one.
-    for some in rows.chunks(200) {
-        let sql = format!("INSERT INTO {table}({names}) VALUES {}", vec![row.as_str(); some.len()].join(", "));
-        to.execute(&sql, some.concat()).map_err(db)?;
+    let mut write = |rows: &[Vec<Value>]| -> Result<(), String> {
+        for some in rows.chunks(200) {
+            let sql = format!("INSERT INTO {table}({names}) VALUES {}", vec![row.as_str(); some.len()].join(", "));
+            to.execute(&sql, some.concat()).map_err(db)?;
+        }
+        copied += rows.len() as i64;
+        Ok(())
+    };
+    // A page at a time, so a large table is never in memory whole: by rowid, in the order SQLite wrote the rows; on
+    // Postgres from a cursor in the copy's one view.
+    let n = columns.len();
+    match from.engine() {
+        Engine::Sqlite => {
+            let mut last = i64::MIN;
+            loop {
+                let page: Vec<(i64, Vec<Value>)> = from
+                    .prepare(&format!("SELECT rowid, {names} FROM {table} WHERE rowid > ?1 ORDER BY rowid LIMIT {PAGE}"))
+                    .map_err(db)?
+                    .query_map([last], |r| Ok((r.get(0)?, (1..=n).map(|i| r.get_ref(i).cloned()).collect::<crate::db::Result<Vec<_>>>()?)))
+                    .map_err(db)?
+                    .collect::<crate::db::Result<_>>()
+                    .map_err(db)?;
+                let Some((at, _)) = page.last() else { break };
+                last = *at;
+                write(&page.into_iter().map(|(_, v)| v).collect::<Vec<_>>())?;
+            }
+        }
+        Engine::Postgres => {
+            from.execute_batch(&format!("DECLARE hc_copy NO SCROLL CURSOR FOR SELECT {names} FROM {table}")).map_err(db)?;
+            loop {
+                let page: Vec<Vec<Value>> = from
+                    .prepare(&format!("FETCH {PAGE} FROM hc_copy"))
+                    .map_err(db)?
+                    .query_map([], |r| (0..n).map(|i| r.get_ref(i).cloned()).collect())
+                    .map_err(db)?
+                    .collect::<crate::db::Result<_>>()
+                    .map_err(db)?;
+                if page.is_empty() {
+                    break;
+                }
+                write(&page)?;
+            }
+            from.execute_batch("CLOSE hc_copy").map_err(db)?;
+        }
     }
     if columns.iter().any(|c| c == "id") {
         // The next row gets a number no row has had: past the highest here, and past where the source had got to,
@@ -132,8 +163,11 @@ fn copy_table(from: &Connection, to: &Connection, table: &str) -> Result<i64, St
             to.set_last_id(table, n).map_err(db)?;
         }
     }
-    Ok(rows.len() as i64)
+    Ok(copied)
 }
+
+/// Rows read at a time from a table being copied.
+const PAGE: usize = 2000;
 
 /// `共 1234 行（records 120、versions 300）`: the tables that had rows.
 pub fn summary(counts: &[(&str, i64)]) -> String {

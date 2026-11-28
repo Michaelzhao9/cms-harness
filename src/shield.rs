@@ -8,7 +8,12 @@
 //! - a count of requests per client per minute;
 //! - crawlers that say who they are: search engines pass, AI crawlers and scripting tools do not get pages;
 //! - a proof-of-work challenge for a client that reads page after page (or for every visitor, in strict mode):
-//!   a real browser pays a fraction of a second once, a crawler pays it on every address it comes from.
+//!   a real browser pays a fraction of a second once, a crawler pays it on every address it comes from, and one
+//!   that goes on reading fast is asked again, for more work each time;
+//! - for crawlers that get past all that: counts by network beside those by address (an IPv4 /24, an IPv6 /48,
+//!   where crawlers rotate their addresses), a budget of records the content API hands one client a minute
+//!   (programs with a key are not counted), and a link on every page no person sees and robots are told to keep
+//!   away from: whoever follows it is shut out.
 //!
 //! What it cannot do: a flood from thousands of addresses has to be stopped upstream (the host, a CDN), and a
 //! crawler driving real browsers through many addresses gets through, slower and at a cost.
@@ -47,6 +52,18 @@ pub const MAX_CLIENTS: usize = 200_000;
 /// A page's stylesheets, scripts, images and fonts are fetched by the visitor's browser, many to a page: they
 /// have a count of their own, this many times `per_minute`.
 const ASSETS: u32 = 10;
+/// Records the content API gives one client (without a key) a minute: an app's screens read a few dozen at a time;
+/// copying a collection whole takes far more.
+pub const RECORDS_PER_MINUTE: u32 = 3000;
+/// A network (an IPv4 /24, an IPv6 /48) may do this many times what one address may: many people may share one
+/// network, but one crawler spread across it may not.
+const NETWORK: u32 = 10;
+/// A client that passed the challenge and reads more than this many times `pages_per_minute` is asked again,
+/// with two more bits of work each time, up to `MAX_BITS` (a few seconds in a browser).
+const AGAIN: u32 = 3;
+pub const MAX_BITS: u32 = 22;
+/// The trap: every live page links here, out of sight, and `robots.txt` keeps robots out of `/_hc/`.
+pub const TRAP: &str = "/_hc/t/";
 
 #[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -127,11 +144,66 @@ struct Client {
     out_until: Option<Instant>,
     /// The window was already counted as one over the limit.
     struck: bool,
+    /// Records the content API gave it this window.
+    records: u32,
+    /// The work its next challenge asks for, in leading zero bits.
+    level: u32,
+}
+
+impl Client {
+    fn new(now: Instant) -> Client {
+        Client { since: now, seen: now, logged: None, hits: 0, assets: 0, pages: 0, strikes: 0, out_until: None, struck: false, records: 0, level: BITS }
+    }
+
+    /// A new window once the last one is over.
+    fn roll(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.since) >= WINDOW {
+            (self.since, self.hits, self.assets, self.pages, self.struck, self.records) = (now, 0, 0, 0, false, 0);
+        }
+    }
+}
+
+/// A network's counts this window, beside each of its addresses' own.
+#[derive(Clone, Copy)]
+struct Net {
+    since: Instant,
+    seen: Instant,
+    hits: u32,
+    pages: u32,
+    records: u32,
+}
+
+impl Net {
+    fn new(now: Instant) -> Net {
+        Net { since: now, seen: now, hits: 0, pages: 0, records: 0 }
+    }
+
+    fn roll(&mut self, now: Instant) {
+        self.seen = now;
+        if now.saturating_duration_since(self.since) >= WINDOW {
+            (self.since, self.hits, self.pages, self.records) = (now, 0, 0, 0);
+        }
+    }
+}
+
+/// The network a client address is in: an IPv4 /24 or an IPv6 /48. None for what is no address.
+fn network(client: &str) -> Option<String> {
+    match client.parse::<std::net::IpAddr>().ok()? {
+        std::net::IpAddr::V4(a) => {
+            let [x, y, z, _] = a.octets();
+            Some(format!("{x}.{y}.{z}.0/24"))
+        }
+        std::net::IpAddr::V6(a) => {
+            let s = a.segments();
+            Some(format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2]))
+        }
+    }
 }
 
 struct State {
     config: Config,
     clients: HashMap<String, Client>,
+    networks: HashMap<String, Net>,
     swept: Option<Instant>,
     /// Events written this minute.
     logged: (Option<Instant>, u32),
@@ -145,7 +217,7 @@ pub struct Shield {
 
 impl Default for Shield {
     fn default() -> Self {
-        Shield { state: Mutex::new(State { config: Config::default(), clients: HashMap::new(), swept: None, logged: (None, 0) }), secret: rand::random() }
+        Shield { state: Mutex::new(State { config: Config::default(), clients: HashMap::new(), networks: HashMap::new(), swept: None, logged: (None, 0) }), secret: rand::random() }
     }
 }
 
@@ -189,13 +261,24 @@ impl Shield {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).config = config;
     }
 
-    /// What to do with one request. `passed`: it carries a solved challenge. `cross_site`: a browser says it asks
-    /// on behalf of another site's page (`Sec-Fetch-Site: cross-site`).
+    /// What to do with one request. `passed`: the work of the solved challenge it carries, in bits. `cross_site`: a
+    /// browser says it asks on behalf of another site's page (`Sec-Fetch-Site: cross-site`).
     #[allow(clippy::too_many_arguments)]
-    pub fn check(&self, client: &str, method: &str, path: &str, ua: &str, passed: bool, cross_site: bool, now: Instant) -> Verdict {
+    pub fn check(&self, client: &str, method: &str, path: &str, ua: &str, passed: Option<u32>, cross_site: bool, now: Instant) -> Verdict {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.config.mode == Mode::Off {
+            return Verdict::Pass;
+        }
+        // Only what reads links no person sees, and robots are told to keep away from, comes here. A search
+        // engine is turned away, not shut out.
+        if path.starts_with(TRAP) {
+            if !named(ua, &SEARCH_ENGINES) {
+                st.clients.entry(client.to_string()).or_insert_with(|| Client::new(now)).out_until = Some(now + PROBE_SHUT_OUT);
+            }
+            return Verdict::Blocked("trap");
+        }
         let kind = class(method, path);
-        if st.config.mode == Mode::Off || kind == Class::Free {
+        if kind == Class::Free {
             return Verdict::Pass;
         }
         if st.config.blocked.iter().any(|b| b == client) {
@@ -204,6 +287,7 @@ impl Shield {
         if st.swept.is_none_or(|s| now.saturating_duration_since(s) > WINDOW) {
             st.swept = Some(now);
             st.clients.retain(|_, c| now.saturating_duration_since(c.seen) < SHUT_OUT.max(PROBE_SHUT_OUT));
+            st.networks.retain(|_, n| now.saturating_duration_since(n.seen) < WINDOW);
         }
         if st.clients.len() >= MAX_CLIENTS && !st.clients.contains_key(client) {
             // Room is made rather than the newcomer going uncounted: whoever was not seen this minute is forgotten,
@@ -217,13 +301,35 @@ impl Shield {
                 st.clients.clear();
             }
         }
+        if st.networks.len() >= MAX_CLIENTS {
+            st.networks.clear();
+        }
         let (per_minute, pages_per_minute, mode, block_ai, block_tools) = (st.config.per_minute, st.config.pages_per_minute, st.config.mode, st.config.block_ai, st.config.block_tools);
-        let c = st.clients.entry(client.to_string()).or_insert(Client { since: now, seen: now, logged: None, hits: 0, assets: 0, pages: 0, strikes: 0, out_until: None, struck: false });
+        // The network's window: what all its addresses did together.
+        let (net_flooding, net_pages) = match network(client) {
+            Some(key) => {
+                let n = st.networks.entry(key).or_insert_with(|| Net::new(now));
+                n.roll(now);
+                if matches!(kind, Class::Page | Class::Other) {
+                    n.hits += 1;
+                }
+                if kind == Class::Page {
+                    n.pages += 1;
+                }
+                (n.hits > per_minute.saturating_mul(NETWORK), n.pages)
+            }
+            None => (false, 0),
+        };
+        let c = st.clients.entry(client.to_string()).or_insert_with(|| Client::new(now));
         c.seen = now;
-        if c.out_until.is_some_and(|until| now < until) {
+        // The bearer-key API answers nothing without a valid key: an agent working fast there is slowed (429), never
+        // shut out, and a shut-out address keeps it (its key's owner may be publishing).
+        if c.out_until.is_some_and(|until| now < until) && kind != Class::Keyed {
             return Verdict::Blocked("out");
         }
-        c.out_until = None;
+        if kind != Class::Keyed {
+            c.out_until = None;
+        }
         let lower = path.to_ascii_lowercase();
         let probe = PROBES.iter().any(|p| if *p == ".php" { lower.ends_with(p) } else { lower.contains(p) });
         // A probe made by a visitor's browser for a page on another site (an `<img>` there) is refused below,
@@ -233,15 +339,16 @@ impl Shield {
             c.out_until = Some(now + PROBE_SHUT_OUT);
             return Verdict::Blocked("probe");
         }
-        if now.saturating_duration_since(c.since) >= WINDOW {
-            (c.since, c.hits, c.assets, c.pages, c.struck) = (now, 0, 0, 0, false);
-        }
+        c.roll(now);
         let (count, limit) = match kind {
             Class::Asset if !probe => (&mut c.assets, per_minute.saturating_mul(ASSETS)),
             Class::Keyed => (&mut c.hits, per_minute.saturating_mul(5)),
             _ => (&mut c.hits, per_minute),
         };
         *count += 1;
+        if *count > limit && kind == Class::Keyed {
+            return Verdict::Limited;
+        }
         if *count > limit {
             if !c.struck {
                 c.struck = true;
@@ -251,6 +358,11 @@ impl Shield {
                     return Verdict::Blocked("flood");
                 }
             }
+            return Verdict::Limited;
+        }
+        // A network over its count waits a minute; none of its addresses is shut out for it (they may be many
+        // people).
+        if net_flooding {
             return Verdict::Limited;
         }
         if probe {
@@ -265,14 +377,44 @@ impl Shield {
         if block_tools && named(ua, &TOOLS) {
             return Verdict::Blocked("tool");
         }
-        if passed || named(ua, &SEARCH_ENGINES) {
+        if named(ua, &SEARCH_ENGINES) {
             return Verdict::Pass;
         }
         c.pages += 1;
-        if mode == Mode::Strict || c.pages > pages_per_minute {
-            return Verdict::Challenge;
+        match passed {
+            // Passed with enough work: on, unless it reads far faster than a person; then asked again, for more.
+            Some(bits) if bits >= c.level => {
+                if c.pages > pages_per_minute.saturating_mul(AGAIN) {
+                    (c.level, c.pages) = ((c.level + 2).min(MAX_BITS), 0);
+                    return Verdict::Challenge;
+                }
+                Verdict::Pass
+            }
+            // A pass for less work than is asked of it now.
+            Some(_) => Verdict::Challenge,
+            None if mode == Mode::Strict || c.pages > pages_per_minute || net_pages > pages_per_minute.saturating_mul(NETWORK) => Verdict::Challenge,
+            None => Verdict::Pass,
         }
-        Verdict::Pass
+    }
+
+    /// Counts `records` the content API is about to give `client` (who has no key): whether that keeps it, and its
+    /// network, within their budget for the minute.
+    pub fn spend(&self, client: &str, records: u32, now: Instant) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.config.mode == Mode::Off {
+            return true;
+        }
+        let net = network(client).map(|key| {
+            let n = st.networks.entry(key).or_insert_with(|| Net::new(now));
+            n.roll(now);
+            n.records = n.records.saturating_add(records);
+            n.records <= RECORDS_PER_MINUTE.saturating_mul(NETWORK)
+        });
+        let c = st.clients.entry(client.to_string()).or_insert_with(|| Client::new(now));
+        c.seen = now;
+        c.roll(now);
+        c.records = c.records.saturating_add(records);
+        c.records <= RECORDS_PER_MINUTE && net.unwrap_or(true)
     }
 
     /// Whether to write down that `client` was stopped for `kind`: once a minute for each client and kind, and
@@ -307,24 +449,29 @@ impl Shield {
         hex::encode(&Sha256::digest(format!("{client}\n{ua}"))[..8])
     }
 
-    /// A challenge for this client and browser: `<expires>.<who>.<signature>`. The browser finds a number that
-    /// gives `sha256("<seed>.<number>")` its leading zero bits, and sends both back as the pass.
-    pub fn issue(&self, client: &str, ua: &str, now_unix: u64) -> String {
-        let body = format!("{}.{}", now_unix + PASS_SECONDS, Self::who(client, ua));
-        format!("{body}.{}", self.sign(&body))
+    /// A challenge for this client and browser, for the work asked of it now: (`<expires>.<bits>.<who>.<signature>`,
+    /// bits). The browser finds a number that gives `sha256("<seed>.<number>")` that many leading zero bits, and
+    /// sends both back as the pass.
+    pub fn issue(&self, client: &str, ua: &str, now_unix: u64) -> (String, u32) {
+        let bits = self.state.lock().unwrap_or_else(|e| e.into_inner()).clients.get(client).map_or(BITS, |c| c.level);
+        let body = format!("{}.{bits}.{}", now_unix + PASS_SECONDS, Self::who(client, ua));
+        (format!("{body}.{}", self.sign(&body)), bits)
     }
 
-    /// Whether `pass` (`<seed>.<number>`) is a challenge we issued to this client, solved and not expired.
-    pub fn passes(&self, pass: &str, client: &str, ua: &str, now_unix: u64) -> bool {
+    /// The work done for `pass` (`<seed>.<number>`), in bits, when it is a challenge we issued to this client,
+    /// solved and not expired.
+    pub fn passes(&self, pass: &str, client: &str, ua: &str, now_unix: u64) -> Option<u32> {
         let parts: Vec<&str> = pass.split('.').collect();
-        let [expires, who, signature, number] = parts.as_slice() else { return false };
-        let body = format!("{expires}.{who}");
-        expires.parse::<u64>().is_ok_and(|e| e > now_unix)
+        let [expires, bits, who, signature, number] = parts.as_slice() else { return None };
+        let body = format!("{expires}.{bits}.{who}");
+        let bits: u32 = bits.parse().ok().filter(|b| (BITS..=MAX_BITS).contains(b))?;
+        let ok = expires.parse::<u64>().is_ok_and(|e| e > now_unix)
             && *who == Self::who(client, ua)
             && *signature == self.sign(&body)
             && number.len() <= 20
             && number.bytes().all(|b| b.is_ascii_digit())
-            && leading_zero_bits(&Sha256::digest(format!("{body}.{signature}.{number}"))) >= BITS
+            && leading_zero_bits(&Sha256::digest(format!("{body}.{signature}.{number}"))) >= bits;
+        ok.then_some(bits)
     }
 }
 
@@ -375,6 +522,8 @@ pub fn robots(config: &Config) -> String {
 /// The script of the challenge page: finds the number, keeps the pass in a cookie, asks for the page again.
 /// SHA-256 is written out because `crypto.subtle` is missing on plain http.
 pub const SCRIPT: &str = r#"(function () {
+  // A browser driven by a program says so (WebDriver, Puppeteer, Playwright): it is given no pass.
+  if (navigator.webdriver) return;
   var el = document.currentScript, seed = el.getAttribute('data-seed'), bits = +el.getAttribute('data-bits');
   var K = new Int32Array(64), H0 = new Int32Array(8), n = 2, i = 0, d, p;
   function frac(x) { return ((x - Math.floor(x)) * 4294967296) | 0; }
@@ -422,12 +571,12 @@ pub const SCRIPT: &str = r#"(function () {
 "#;
 
 /// The page a challenged visitor gets. Plain text in two languages: it is shown before the site's own pages.
-pub fn challenge_page(seed: &str) -> String {
+pub fn challenge_page(seed: &str, bits: u32) -> String {
     format!(
         "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex\"><title>…</title>\
          <body style=\"margin:0;min-height:100vh;display:grid;place-items:center;font:16px/1.6 system-ui,-apple-system,'PingFang SC',sans-serif;color:#1d1d1f;background:#f5f5f7\">\
          <main style=\"max-width:22em;padding:24px;text-align:center\"><p>正在确认这是一次正常的访问，马上就好。</p><p style=\"color:#6e6e73;font-size:14px\">Checking that this is a normal visit. One moment.</p>\
          <noscript><p>这一步需要浏览器运行 JavaScript。<br>This step needs JavaScript.</p></noscript></main>\
-         <script src=\"/_hc/shield.js\" data-seed=\"{seed}\" data-bits=\"{BITS}\"></script>"
+         <script src=\"/_hc/shield.js\" data-seed=\"{seed}\" data-bits=\"{bits}\"></script>"
     )
 }

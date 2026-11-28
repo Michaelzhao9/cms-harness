@@ -119,14 +119,21 @@ pub fn router(app: Shared) -> Router {
 /// where it comes from.
 /// Every `/admin` path except the login page and static files needs a session; the user lands in the request extensions.
 /// Mounted in `api::router` around everything, so routes merged by later tasks are covered too.
-pub async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response {
-    if let Some((stopped, record)) = shielded(&app, &req) {
+/// Who is asking, as 防护 counts them (`client_key`), for the handlers that count what they hand out.
+#[derive(Clone, Debug)]
+pub struct Visitor(pub String);
+
+pub async fn guard(State(app): State<Shared>, mut req: Request, next: Next) -> Response {
+    let peer = req.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0);
+    let client = client_key(req.headers(), peer, std::env::var("HC_TRUST_PROXY").is_ok_and(|v| v == "1"));
+    if let Some((stopped, record)) = shielded(&app, &req, &client) {
         if let Some((client, kind, path, ua)) = record {
             let a = app.clone();
             let _ = tokio::task::spawn_blocking(move || crate::shield::log(&a.conn(), &client, kind, &path, &ua)).await;
         }
         return stopped;
     }
+    req.extensions_mut().insert(Visitor(client));
     let browser = crate::i18n::for_visitor(req.headers(), req.uri().query());
     let (lang, resp) = guarded(app, req, next, browser).await;
     plain_in(lang, resp).await
@@ -135,15 +142,13 @@ pub async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Respo
 /// 防护, before anything else looks at the request: `None` lets it through, else the answer it gets and, when it
 /// is worth writing down for the admin, the record: (client, kind, path, user agent).
 #[allow(clippy::type_complexity)]
-fn shielded(app: &Shared, req: &Request) -> Option<(Response, Option<(String, &'static str, String, String)>)> {
+fn shielded(app: &Shared, req: &Request, client: &str) -> Option<(Response, Option<(String, &'static str, String, String)>)> {
     use crate::shield::{self, Verdict};
-    let peer = req.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0);
-    let trust = std::env::var("HC_TRUST_PROXY").is_ok_and(|v| v == "1");
-    let client = client_key(req.headers(), peer, trust);
+    let client = client.to_string();
     let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
     let path = req.uri().path().to_string();
     let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let passed = session::cookie_value(req.headers(), shield::COOKIE).is_some_and(|p| app.shield.passes(&p, &client, &ua, unix));
+    let passed = session::cookie_value(req.headers(), shield::COOKIE).and_then(|p| app.shield.passes(&p, &client, &ua, unix));
     let now = std::time::Instant::now();
     // A browser says when it asks on behalf of another site's page.
     let cross_site = req.headers().get("sec-fetch-site").is_some_and(|v| v == "cross-site");
@@ -170,7 +175,8 @@ fn shielded(app: &Shared, req: &Request) -> Option<(Response, Option<(String, &'
                 (header::CACHE_CONTROL, "no-store"),
                 (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'"),
             ];
-            ("challenge", (StatusCode::FORBIDDEN, headers, shield::challenge_page(&app.shield.issue(&client, &ua, unix))).into_response())
+            let (seed, bits) = app.shield.issue(&client, &ua, unix);
+            ("challenge", (StatusCode::FORBIDDEN, headers, shield::challenge_page(&seed, bits)).into_response())
         }
     };
     let record = app.shield.may_log(&client, kind, now).then_some((client, kind, path, ua));

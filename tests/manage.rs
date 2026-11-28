@@ -70,7 +70,7 @@ async fn a_collection_comes_out_as_csv_a_spreadsheet_opens_safely() {
     assert!(h[header::CONTENT_DISPOSITION].to_str().unwrap().contains("products"));
     let csv = csv.trim_start_matches('\u{feff}');
     let lines: Vec<&str> = csv.split("\r\n").collect();
-    assert_eq!(lines[0], "id,status,name,price,on_sale,tags,note");
+    assert_eq!(lines[0], "id,_status,name,price,on_sale,tags,note");
     assert!(csv.contains("1,published,青釉茶杯,88,true,茶具,\"手工, 每只略有不同\""), "a comma is quoted: {csv}");
     assert!(csv.contains("\"说“耐用”的那一款\"") || csv.contains("说“耐用”的那一款"), "{csv}");
     assert!(csv.contains(",draft,还没上架的壶,300,"), "drafts come too, marked: {csv}");

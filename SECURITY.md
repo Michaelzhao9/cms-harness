@@ -185,7 +185,22 @@ changing it means building and deploying again. Nothing saved in the database is
   pages. The API is not affected.
 - **Challenge.** A client that opens more than 40 pages in a minute, or every visitor in strict mode, first solves
   a proof of work in the browser (about a second, once every 12 hours). The pass is signed, bound to the client's
-  address and browser, and checked without server state. No outside service is involved.
+  address and browser, and checked without server state. No outside service is involved. A client that passed
+  and still opens more than 120 pages a minute is asked again, for two more bits of work each time (up to 22, a
+  few seconds in a browser), and its old pass no longer does. A browser that says it is driven by a program
+  (`navigator.webdriver`) is given no pass.
+- **Networks.** Besides each address, every IPv4 /24 and IPv6 /48 is counted as one: ten times an address's
+  requests and pages a minute. A crawler spreading its requests across one network's addresses waits (429) or is
+  challenged; no address is shut out for what its network did, since many people may share one.
+- **The content API's records.** A client without a valid key is handed at most 3,000 records a minute by the
+  content API (lists and changes), and its network ten times that; past it, 429. Copying a large collection whole
+  through the public API takes hours instead of minutes. Programs with a key are not counted; a key that is not
+  valid counts as none.
+- **The trap.** Every live page carries a link with nothing in it (`/_hc/t/…`, `rel="nofollow"`, hidden from
+  screen readers and the keyboard) that no person sees, and `robots.txt` keeps robots out of `/_hc/`. A client that
+  asks for it is shut out for an hour; a search engine that does is turned away and not shut out.
+- **Connections.** A request's head must arrive within 20 seconds and a TLS hello within 10; one address may hold
+  256 connections at once (the reverse proxy in front excepted), and 1,024 TLS greetings may be under way.
 - **Block list.** Addresses listed in the code get nothing, except the admin, so an admin cannot be locked out.
 - **Record.** What was stopped (time, reason, address, path, user agent) is kept for 7 days in the database
   (`shield_events`): one record a minute per client and reason, at most 60 a minute in all. The admin does not

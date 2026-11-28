@@ -134,6 +134,10 @@ pub fn setup(conn: Connection) -> anyhow::Result<Connection> {
     if !conn.has_column("records", "draft_base")? {
         conn.execute_batch("ALTER TABLE records ADD COLUMN draft_base TEXT")?;
     }
+    // The member a record is to be handed to once its draft is published (`change_records`' owner_to).
+    if !conn.has_column("records", "draft_owner")? {
+        conn.execute_batch("ALTER TABLE records ADD COLUMN draft_owner INTEGER")?;
+    }
     // The change feed: every change of a live record, numbered in the order changes became visible.
     conn.execute_batch(crate::feed::SCHEMA)?;
     conn.execute_batch(if sqlite { crate::feed::TRIGGERS } else { crate::feed::PG_TRIGGERS })?;

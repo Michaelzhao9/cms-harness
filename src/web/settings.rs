@@ -550,25 +550,55 @@ pub async fn download_backup(State(app): State<Shared>, Extension(user): Extensi
         return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有搭建者（builder）可以备份和恢复。", user.email)).into_response();
     }
     let made = tokio::task::spawn_blocking(move || {
-        // ponytail: the archive is built in memory; stream it from a temporary file if sites grow past a few hundred MB.
-        let mut out = std::io::Cursor::new(Vec::new());
-        crate::backup::export_live(&app, &mut out)?;
+        // The archive is written to a file the owner alone may read, and sent from there a piece at a time: a large
+        // site's backup is never in memory whole. The file goes once it is sent, or once the download is dropped.
+        let mut bytes = [0u8; 8];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+        let path = app.data_dir.join(format!(".download-{}.zip", hex::encode(bytes)));
+        let file = crate::store::private_file(&path).map_err(|e| format!("备份失败：{e}"))?;
+        let sending = Sending(path.clone());
+        crate::backup::export_live(&app, std::io::BufWriter::new(file))?;
         let date: String = app.read().query_row("SELECT strftime('%Y%m%d-%H%M', 'now')", [], |r| r.get(0)).unwrap_or_default();
-        Ok::<_, String>((out.into_inner(), date))
+        Ok::<_, String>((sending, date))
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
-    match made {
-        Ok((bytes, date)) => (
-            [
-                (header::CONTENT_TYPE, "application/zip".to_string()),
-                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"cms-harness-backup-{date}.zip\"")),
-                (header::CACHE_CONTROL, "no-store".to_string()),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    let (sending, date) = match made {
+        Ok(m) => m,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    let Ok(file) = tokio::fs::File::open(&sending.0).await else { return (StatusCode::INTERNAL_SERVER_ERROR, "备份文件读不回来。").into_response() };
+    let length = file.metadata().await.map(|m| m.len()).unwrap_or_default();
+    let pieces = futures_util::stream::unfold((file, sending), |(mut file, sending)| async move {
+        use tokio::io::AsyncReadExt;
+        let mut piece = vec![0u8; 256 * 1024];
+        match file.read(&mut piece).await {
+            Ok(0) => None,
+            Ok(n) => {
+                piece.truncate(n);
+                Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(piece)), (file, sending)))
+            }
+            Err(e) => Some((Err(e), (file, sending))),
+        }
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "application/zip".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"cms-harness-backup-{date}.zip\"")),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+            (header::CONTENT_LENGTH, length.to_string()),
+        ],
+        axum::body::Body::from_stream(pieces),
+    )
+        .into_response()
+}
+
+/// A backup being sent: its file goes when this does.
+struct Sending(std::path::PathBuf);
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 

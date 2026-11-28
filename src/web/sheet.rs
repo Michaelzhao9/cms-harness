@@ -43,14 +43,60 @@ fn quoted(s: &str) -> String {
 }
 
 /// Every record of the collection as the admin sees it (drafts included), oldest first.
-fn csv_of(app: &App, user: &AdminUser, def: &CollectionDef) -> Result<String, String> {
+/// `query_records`' choice of records from an export's address: `q` (text anywhere), `status` (record states,
+/// comma separated) and fields as the content API writes them (`field=v`, `field__lt=v`, `field__in=a,b`).
+fn chosen(def: &CollectionDef, params: &[(String, String)]) -> Value {
+    let mut out = Map::new();
+    let mut filter = Map::new();
+    for (k, v) in params {
+        match k.as_str() {
+            "q" if !v.trim().is_empty() => drop(out.insert("search".into(), json!(v))),
+            "status" if !v.trim().is_empty() => drop(out.insert("status".into(), json!(v.split(',').map(str::trim).collect::<Vec<_>>()))),
+            "q" | "status" => {}
+            _ => {
+                let (name, op) = match k.rsplit_once("__") {
+                    Some((f, o)) if def.field(k).is_none() => (f, o),
+                    _ => (k.as_str(), "eq"),
+                };
+                let typed = |v: &str| match def.field(name).map(|f| f.kind) {
+                    Some(FieldType::Number | FieldType::Relation) => v.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map_or(json!(v), |n| {
+                        if n.as_f64().is_some_and(|x| x.fract() == 0.0) { json!(n.as_f64().unwrap_or_default() as i64) } else { Value::Number(n) }
+                    }),
+                    Some(FieldType::Boolean) => json!(v == "true"),
+                    _ if name == "id" => v.parse::<i64>().map_or(json!(v), |n| json!(n)),
+                    _ => json!(v),
+                };
+                let value = match op {
+                    "in" => Value::Array(v.split(',').map(|x| typed(x.trim())).collect()),
+                    "null" => json!(v == "true"),
+                    _ => typed(v),
+                };
+                if let Value::Object(ops) = filter.entry(name.to_string()).or_insert_with(|| json!({})) {
+                    ops.insert(op.to_string(), value);
+                }
+            }
+        }
+    }
+    if !filter.is_empty() {
+        out.insert("filter".into(), Value::Object(filter));
+    }
+    Value::Object(out)
+}
+
+fn csv_of(app: &App, user: &AdminUser, def: &CollectionDef, params: &[(String, String)]) -> Result<String, String> {
     let mut out = String::from("\u{feff}");
-    let head: Vec<String> = ["id", "status"].iter().map(|s| s.to_string()).chain(def.fields.iter().map(|f| quoted(&f.name))).collect();
+    // The record's own state is `_status`: a collection may have a field called status.
+    let head: Vec<String> = ["id", "_status"].iter().map(|s| s.to_string()).chain(def.fields.iter().map(|f| quoted(&f.name))).collect();
+    let chosen = chosen(def, params);
     out.push_str(&head.join(","));
     out.push_str("\r\n");
     let mut offset = 0;
     loop {
-        let page = content::tool(app, user, "query_records", json!({ "collection": def.name, "limit": 100, "offset": offset, "sort": "id" }))?;
+        let mut args = json!({ "collection": def.name, "limit": 100, "offset": offset, "sort": "id" });
+        if let (Some(a), Some(c)) = (args.as_object_mut(), chosen.as_object()) {
+            a.extend(c.clone());
+        }
+        let page = content::tool(app, user, "query_records", args)?;
         let items = page["items"].as_array().cloned().unwrap_or_default();
         for r in &items {
             let mut row = vec![r["id"].to_string(), r["status"].as_str().unwrap_or_default().to_string()];
@@ -65,11 +111,11 @@ fn csv_of(app: &App, user: &AdminUser, def: &CollectionDef) -> Result<String, St
     }
 }
 
-/// `GET /admin/c/<name>/export.csv`
-pub async fn export(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(name): Path<String>) -> Response {
+/// `GET /admin/c/<name>/export.csv`, of the records the address chooses (`chosen`): all of them by default.
+pub async fn export(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(name): Path<String>, axum::extract::Query(params): axum::extract::Query<Vec<(String, String)>>) -> Response {
     let done = tokio::task::spawn_blocking(move || {
         let def = content::collection(&app, &name)?;
-        csv_of(&app, &user, &def).map(|csv| (def.name, csv)).map_err(content::internal)
+        csv_of(&app, &user, &def, &params).map(|csv| (def.name, csv)).map_err(content::internal)
     })
     .await;
     match done {
@@ -157,7 +203,7 @@ fn rows_of(def: &CollectionDef, text: &str) -> Result<Vec<Value>, Vec<String>> {
         match def.fields.iter().find(|f| f.name == h || f.title == h) {
             Some(f) => columns.push(Some(f)),
             // What an export adds: a new record gets its own id and starts as a draft.
-            None if h == "id" || h == "status" || h.is_empty() => columns.push(None),
+            None if h == "id" || h == "_status" || h == "status" || h.is_empty() => columns.push(None),
             None => problems.push(format!("第 1 行：集合“{}”没有叫“{h}”的字段。可用的列名：{}。", def.title, def.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join("、"))),
         }
     }

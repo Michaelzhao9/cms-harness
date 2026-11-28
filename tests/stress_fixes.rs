@@ -461,7 +461,7 @@ const CHROME: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKi
 
 /// A visitor's request as the protection layer sees it; `cross_site`: their browser makes it for another site's page.
 fn visit(s: &cms_harness::shield::Shield, client: &str, path: &str, cross_site: bool) -> cms_harness::shield::Verdict {
-    s.check(client, "GET", path, CHROME, true, cross_site, std::time::Instant::now())
+    s.check(client, "GET", path, CHROME, Some(cms_harness::shield::BITS), cross_site, std::time::Instant::now())
 }
 
 #[test]
@@ -565,11 +565,12 @@ async fn a_program_is_refused_in_json_and_a_browser_in_words() {
     // A client that was shut out: 403, in JSON on the API too.
     let app = common::app();
     assert_eq!(fetch(&app, "/.env", &[]).await.0, StatusCode::FORBIDDEN);
-    for path in ["/api/v1/content/news", "/mcp"] {
-        let (status, headers, body) = fetch(&app, path, &[]).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
-        assert!(headers[header::CONTENT_TYPE].to_str().unwrap().starts_with("application/json") && serde_json::from_str::<Value>(&body).unwrap()["error"].is_string(), "{path}: {body}");
-    }
+    let (status, headers, body) = fetch(&app, "/api/v1/content/news", &[]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(headers[header::CONTENT_TYPE].to_str().unwrap().starts_with("application/json") && serde_json::from_str::<Value>(&body).unwrap()["error"].is_string(), "{body}");
+    // The bearer-key API answers nothing without a valid key: a shut-out address keeps it (its owner may be
+    // publishing from there), slowed but not refused.
+    assert_ne!(fetch(&app, "/mcp", &[]).await.0, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

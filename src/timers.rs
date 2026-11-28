@@ -210,7 +210,7 @@ fn run_one(app: &App, t: &Timer, due: i64) -> (Option<String>, bool, i64) {
         let call = Call { method: "TIMER".into(), path: t.path.clone(), timer: Some(stamp(&conn, &t.name, Some(due))), ..Default::default() };
         let out = match func::find(&conn, Mode::Live, &t.path, true) {
             Some((name, source)) => func::run(&conn, &app.data_dir.join("uploads"), &name, &source, &call, false),
-            None => Outcome { status: 404, body: Value::Null, logs: vec![], error: Some(format!("定时任务“{}”要调用的函数 {} 没有发布。", t.name, t.path)), ms: 0 },
+            None => Outcome { status: 404, body: Value::Null, logs: vec![], error: Some(format!("定时任务“{}”要调用的函数 {} 没有发布。", t.name, t.path)), ms: 0, wrote: false },
         };
         func::record(&conn, &call, &out);
         if out.error.is_some() || out.status >= 400 {

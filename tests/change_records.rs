@@ -103,7 +103,7 @@ fn one_record_that_does_not_fit_and_none_change() {
     assert!(e.contains("什么都没有改"), "{e}");
     let e = err(&app, &editor(), "change_records", json!({"collection": "orders", "script": "r => { db.delete('orders', r.id); return null; }", "note": "x"}));
     assert!(e.contains("只能"), "a script only computes: {e}");
-    assert!(err(&app, &editor(), "change_records", json!({"collection": "orders", "set": {"status": "x"}, "delete": true, "note": "x"})).contains("三个里给一个"));
+    assert!(err(&app, &editor(), "change_records", json!({"collection": "orders", "set": {"status": "x"}, "delete": true, "note": "x"})).contains("四个里给一个"));
     assert_eq!(pending(&app), 0);
     assert_eq!(live(&app, "status").len(), 8);
 }

@@ -23,7 +23,7 @@ pub const SETTINGS: &[(&str, &str)] = &[("site_name", "站点名称"), ("languag
 
 impl Target {
     pub fn parse(s: &str) -> Result<Target, String> {
-        let bad = || format!("对象标识“{s}”不合法：请使用 collection:<名字>、record:<编号>、view:<名字>、file:<路径>、setting:<名字> 或 notes。");
+        let bad = || format!("对象标识“{s}”不合法：请使用 collection:<名字>、record:<编号>、records:<集合名>（这个集合所有待发布的记录）、view:<名字>、file:<路径>、setting:<名字>（{}）或 notes。", SETTINGS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join("、"));
         if s == "notes" {
             return Ok(Target::Notes);
         }
@@ -134,7 +134,7 @@ fn liveness(conn: &Connection, target: &Target) -> Result<(bool, bool), String> 
 fn clear_draft(conn: &Connection, target: &Target) -> Result<(), String> {
     let (table, key, val, has_dd) = target.row();
     let reset = if has_dd { ", draft_deleted = 0" } else { "" };
-    let reset = if matches!(target, Target::Record(_)) { format!("{reset}, draft_base = NULL") } else { reset.to_string() };
+    let reset = if matches!(target, Target::Record(_)) { format!("{reset}, draft_base = NULL, draft_owner = NULL") } else { reset.to_string() };
     let reset = format!("{reset}{}", touch(target));
     conn.execute(&format!("UPDATE {table} SET draft = NULL, draft_actor = NULL, draft_note = NULL{reset} WHERE {key} = ?1"), [val])
         .map_err(|e| db(target, e))?;
@@ -662,10 +662,20 @@ pub fn fingerprint(conn: &Connection, targets: &[Target]) -> Result<String, Stri
     names.dedup();
     let mut h = Sha256::new();
     for name in &names {
-        let (draft, deleting) = slot(conn, &Target::parse(name)?)?.map_or((None, false), |s| (s.draft, s.draft_deleted));
-        h.update(format!("{name}\u{0}{}\u{0}{deleting}\u{0}", draft.unwrap_or_default()));
+        let target = Target::parse(name)?;
+        let (draft, deleting) = slot(conn, &target)?.map_or((None, false), |s| (s.draft, s.draft_deleted));
+        let to = match target {
+            Target::Record(id) => draft_owner(conn, id)?,
+            _ => None,
+        };
+        h.update(format!("{name}\u{0}{}\u{0}{deleting}\u{0}{to:?}\u{0}", draft.unwrap_or_default()));
     }
     Ok(hex::encode(h.finalize()))
+}
+
+/// The member record `id` is to be handed to when its draft is published, if any.
+pub fn draft_owner(conn: &Connection, id: i64) -> Result<Option<i64>, String> {
+    conn.query_row("SELECT draft_owner FROM records WHERE id = ?1", [id], |r| r.get(0)).optional().map(Option::flatten).map_err(|e| format!("读取记录 {id} 失败：{e}"))
 }
 
 fn parse_doc(json: &Option<String>) -> Value {
@@ -724,7 +734,15 @@ pub fn pending(conn: &Connection) -> Result<Vec<Pending>, String> {
             target: target.to_string(),
             kind,
             title,
-            fields: if kind == "changed" { changed_keys(&old, &new) } else { vec![] },
+            fields: {
+                let mut fields = if kind == "changed" { changed_keys(&old, &new) } else { vec![] };
+                if let Target::Record(id) = &target {
+                    if draft_owner(conn, *id)?.is_some() {
+                        fields.push("提交人".to_string());
+                    }
+                }
+                fields
+            },
             actor: s.actor.unwrap_or_default(),
             note: s.note.unwrap_or_default(),
             affected: if let Target::Collection(n) = &target { record_count(conn, n)? } else { 1 },
@@ -1090,6 +1108,8 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
         .collect();
 
     let mut problems: Vec<String> = vec![];
+    // Fields the site changed after the drafts were written: told together, every record, ahead of the rest.
+    let mut overtaken_by: Vec<(i64, String)> = vec![];
     // For the dead-link check: records this release takes offline, and site files it puts live.
     let mut gone_ids: Vec<i64> = vec![];
     // collections this release takes a record out of
@@ -1124,11 +1144,11 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
             Target::Record(id) => {
                 let collection: String = tx.query_row("SELECT collection FROM records WHERE id = ?1", [id], |r| r.get(0)).map_err(fail)?;
                 if !s.draft_deleted {
-                    overtaken(&tx, *id, &collection, s.published.as_deref(), s.draft.as_deref(), &mut problems)?;
+                    overtaken(&tx, *id, &collection, s.published.as_deref(), s.draft.as_deref(), &mut overtaken_by)?;
                 }
                 let live = if s.draft_deleted { None } else { Some(live_copy_of(&tx, *id, &collection, s.draft.as_deref(), &mut problems)?) };
                 tx.execute(
-                    &format!("UPDATE records SET published = ?2, slug = coalesce(draft_slug, slug), draft_slug = NULL, draft_base = NULL, {clear}, updated_at = datetime('now') WHERE id = ?1"),
+                    &format!("UPDATE records SET published = ?2, slug = coalesce(draft_slug, slug), draft_slug = NULL, draft_base = NULL, owner = coalesce(draft_owner, owner), draft_owner = NULL, {clear}, updated_at = datetime('now') WHERE id = ?1"),
                     params![id, live],
                 )
                     .map_err(fail)?;
@@ -1170,6 +1190,21 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
     crate::timers::check_live(&tx, &mut problems);
     crate::routines::check_live(&tx, &mut problems);
     check_links(&tx, &released, &live_files, &gone_ids, &mut problems)?;
+    if !overtaken_by.is_empty() {
+        let mut ids: Vec<i64> = overtaken_by.iter().map(|(id, _)| *id).collect();
+        ids.dedup();
+        let named: Vec<String> = ids.iter().map(|id| format!("record:{id}")).collect();
+        let shown: Vec<&str> = overtaken_by.iter().take(3).map(|(_, why)| why.as_str()).collect();
+        problems.insert(
+            0,
+            format!(
+                "{} 条记录的草稿写好以后，网站上又改了草稿也改的字段，发布会把网站上的值盖掉：{}。比如 {}。看线上的值用 get_record 或 query_records 加 live: true；要留网站上的，用 discard_draft（targets 写上面这些）放弃它们的草稿；要用草稿的，用 update_record 或 change_records 对着线上的值重新写一遍，再发布",
+                ids.len(),
+                named.join("、"),
+                shown.join(" / ")
+            ),
+        );
+    }
     if !problems.is_empty() {
         let mut seen = std::collections::HashSet::new();
         problems.retain(|p| seen.insert(p.clone()));
@@ -1474,7 +1509,7 @@ fn grouped(conn: &Connection, targets: &[String], line: impl Fn(&str, usize) -> 
 /// Each field a record's draft changes that the site changed too since the draft was last written (a member, a
 /// function, the content API), to another value again: publishing would put the draft's value over theirs unseen. `live` is the
 /// live copy as this release found it. A field either side does not have (a definition renamed it) is left alone.
-fn overtaken(conn: &Connection, id: i64, collection: &str, live: Option<&str>, draft: Option<&str>, problems: &mut Vec<String>) -> Result<(), String> {
+fn overtaken(conn: &Connection, id: i64, collection: &str, live: Option<&str>, draft: Option<&str>, problems: &mut Vec<(i64, String)>) -> Result<(), String> {
     let base: Option<String> = conn.query_row("SELECT draft_base FROM records WHERE id = ?1", [id], |r| r.get(0)).map_err(|e| format!("读取记录 {id} 失败：{e}"))?;
     let (Some(base), Some(live), Some(draft)) = (base, live, draft) else { return Ok(()) };
     if base == live {
@@ -1487,10 +1522,7 @@ fn overtaken(conn: &Connection, id: i64, collection: &str, live: Option<&str>, d
     for (k, mine) in draft.as_object().into_iter().flatten() {
         let (Some(was), Some(now)) = (base.get(k), live.get(k)) else { continue };
         if mine != was && now != was && mine != now {
-            problems.push(format!(
-                "record:{id} 的“{}”在草稿之后被网站改成了 {now}（草稿里是 {mine}，原来是 {was}）：先看一下这一条，用 update_record 重新改好（或者 discard_draft 放弃这份草稿）再发布",
-                title(k)
-            ));
+            problems.push((id, format!("record:{id} 的“{}”网站上现在是 {now}（草稿里是 {mine}，原来是 {was}）", title(k))));
         }
     }
     Ok(())

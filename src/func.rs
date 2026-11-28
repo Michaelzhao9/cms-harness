@@ -331,7 +331,7 @@ pub fn check_unused(conn: &Connection, path: &str) -> Result<(), String> {
 }
 
 /// One request to a function.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Call {
     pub method: String,
     /// The address as asked for: `/teacher/_fn/grade`.
@@ -366,7 +366,12 @@ pub struct Outcome {
     /// Why it failed, in the script's own words: for the builder, never for the visitor.
     pub error: Option<String>,
     pub ms: u64,
+    /// It asked to write (or to tell someone): on a reader, where it was stopped there and then.
+    pub wrote: bool,
 }
+
+/// What a script asks that changes something: what a run on a reader may not do.
+const WRITES: [&str; 5] = ["create", "update", "delete", "set_member", "notify"];
 
 /// What the script's thread sends to this one.
 enum ToHost {
@@ -678,15 +683,26 @@ fn crypto(args: &Value) -> Result<Value, String> {
 /// Runs the function in `source` (the site file `name`) for one request. `dry`: a trial run against the drafts'
 /// definitions that keeps nothing it writes. `uploads`: where uploaded files are, for the media fields it writes.
 pub fn run(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, dry: bool) -> Outcome {
+    run_as(conn, uploads, name, source, call, dry, false)
+}
+
+/// `run` on a reader, beside other runs: a run that only reads needs no turn at the writer. One that asks to write
+/// is stopped there, having written nothing (`Outcome::wrote`): it is to be run again at the writer.
+pub fn run_reading(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call) -> Outcome {
+    run_as(conn, uploads, name, source, call, false, true)
+}
+
+fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, dry: bool, reading: bool) -> Outcome {
     // What the run writes is kept or undone as one; a write that fails undoes only itself, so the script can carry on.
     // With no transaction around it the run is one of its own, and on SQLite that takes the write lock before the
     // script starts, while waiting for another process that is writing is still possible: SQLite refuses at once
     // a run that has read and then wants to write while one is (`Connection::wait_for_writers`). On Postgres it
     // waits for another server's run (`Connection::take_turn`). The clock starts after: waiting is not running.
-    let whole = conn.savepoint("hc_fn").and_then(|s| conn.take_turn().map(|()| s));
+    // A reader takes no turn: nothing it does waits for, or holds up, another run.
+    let whole = conn.savepoint("hc_fn").and_then(|s| if reading { Ok(s) } else { conn.take_turn().map(|()| s) });
     let started = Instant::now();
     let deadline = started + TIME;
-    let failed = |error: String, logs: Vec<String>| Outcome { status: 500, body: Value::Null, logs, error: Some(error), ms: started.elapsed().as_millis() as u64 };
+    let failed = |error: String, logs: Vec<String>| Outcome { status: 500, body: Value::Null, logs, error: Some(error), ms: started.elapsed().as_millis() as u64, wrote: false };
     let whole = match whole {
         Ok(s) => s,
         Err(e) => return failed(db(e), vec![]),
@@ -706,7 +722,7 @@ pub fn run(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &C
     let (answer, answers) = channel();
     let script = name.to_string();
     let spawned = std::thread::Builder::new().name("hc-fn".into()).stack_size(4 * STACK).spawn(move || engine(script, source, modules, req, deadline, to_host, answers));
-    let (mut logs, mut calls, mut told) = (vec![], 0, 0);
+    let (mut logs, mut calls, mut told, mut wrote) = (vec![], 0, 0, false);
     let result = match spawned {
         Err(e) => Err(format!("启动运行环境失败：{e}")),
         Ok(_) => loop {
@@ -718,6 +734,12 @@ pub fn run(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &C
                     }
                 }
                 Ok(ToHost::Data(op, args)) => {
+                    if WRITES.contains(&op.as_str()) {
+                        wrote = true;
+                        if reading {
+                            break Err("这次运行要写数据，换到写入的连接上重新运行。".to_string());
+                        }
+                    }
                     // `crypto` reads and writes nothing: the clock alone bounds it.
                     calls += u32::from(op != "crypto");
                     let out = if calls > MAX_CALLS {
@@ -781,9 +803,10 @@ pub fn run(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &C
                 Some(true) => (v["status"].as_u64().filter(|s| (200..600).contains(s)).unwrap_or(200) as u16, v["body"].clone()),
                 _ => (200, v),
             };
-            Outcome { status, body, logs, error: None, ms: 0 }
+            Outcome { status, body, logs, error: None, ms: 0, wrote: false }
         }
     };
+    out.wrote = wrote;
     // Kept only when the run ended well and is not a trial.
     let keep = !dry && out.error.is_none() && out.status < 400;
     if !keep {

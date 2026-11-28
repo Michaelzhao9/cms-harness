@@ -83,6 +83,8 @@ pub struct App {
     pub end_subdomains: cache::Recent<bool>,
     /// 防护: who is asking how often, and the settings that decide what they get.
     pub shield: shield::Shield,
+    /// The functions (by address) whose last run wrote: they go straight to the writer. The rest start on a reader.
+    pub fn_writes: Mutex<std::collections::HashSet<String>>,
 }
 
 impl App {
@@ -110,6 +112,7 @@ impl App {
             old_admin_until: Mutex::new(None),
             ping_nonce: Mutex::new(None),
             cache: cache::Cache::default(),
+            fn_writes: Mutex::default(),
             admin_origin: Default::default(),
             env_end_subdomains: OnceLock::new(),
             end_subdomains: Default::default(),

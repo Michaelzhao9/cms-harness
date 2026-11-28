@@ -14,7 +14,7 @@ const CHROME: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKi
 
 /// A visitor's GET of `path`.
 fn get(s: &Shield, client: &str, path: &str, ua: &str, at: Instant) -> Verdict {
-    s.check(client, "GET", path, ua, false, false, at)
+    s.check(client, "GET", path, ua, None, false, at)
 }
 
 /// The nonce a browser would find for a challenge.
@@ -82,7 +82,7 @@ fn reading_page_after_page_brings_the_challenge_and_solving_it_lets_the_client_t
     }
     assert_eq!(get(&s, "1.1.1.1", "/news/more", CHROME, t), Verdict::Challenge);
     assert_eq!(get(&s, "1.1.1.1", "/style.css", CHROME, t), Verdict::Pass, "a page's own files are not pages");
-    assert_eq!(s.check("1.1.1.1", "GET", "/news/more", CHROME, true, false, t), Verdict::Pass, "with the challenge solved");
+    assert_eq!(s.check("1.1.1.1", "GET", "/news/more", CHROME, Some(shield::BITS), false, t), Verdict::Pass, "with the challenge solved");
     let google = "Mozilla/5.0 (compatible; Googlebot/2.1)";
     for i in 0..pages + 5 {
         assert_eq!(get(&s, "66.249.1.1", &format!("/news/{i}"), google, t), Verdict::Pass, "search engines are not challenged");
@@ -92,17 +92,21 @@ fn reading_page_after_page_brings_the_challenge_and_solving_it_lets_the_client_t
 #[test]
 fn a_solved_challenge_is_good_for_that_client_until_it_expires() {
     let s = Shield::default();
-    let seed = s.issue("1.1.1.1", CHROME, 1_000);
+    let (seed, bits) = s.issue("1.1.1.1", CHROME, 1_000);
+    assert_eq!(bits, shield::BITS);
     let pass = format!("{seed}.{}", solve(&seed));
-    assert!(s.passes(&pass, "1.1.1.1", CHROME, 1_000 + 3600));
-    assert!(!s.passes(&pass, "2.2.2.2", CHROME, 1_000 + 3600), "another client cannot use it");
-    assert!(!s.passes(&pass, "1.1.1.1", "curl/8", 1_000 + 3600), "nor another browser");
-    assert!(!s.passes(&pass, "1.1.1.1", CHROME, 1_000 + shield::PASS_SECONDS + 1), "expired");
-    assert!(!s.passes(&format!("{seed}.0"), "1.1.1.1", CHROME, 1_000 + 3600), "the work was not done");
+    assert_eq!(s.passes(&pass, "1.1.1.1", CHROME, 1_000 + 3600), Some(shield::BITS));
+    assert!(s.passes(&pass, "2.2.2.2", CHROME, 1_000 + 3600).is_none(), "another client cannot use it");
+    assert!(s.passes(&pass, "1.1.1.1", "curl/8", 1_000 + 3600).is_none(), "nor another browser");
+    assert!(s.passes(&pass, "1.1.1.1", CHROME, 1_000 + shield::PASS_SECONDS + 1).is_none(), "expired");
+    assert!(s.passes(&format!("{seed}.0"), "1.1.1.1", CHROME, 1_000 + 3600).is_none(), "the work was not done");
     let forged = format!("9{}", &pass[1..]);
-    assert!(!s.passes(&forged, "1.1.1.1", CHROME, 1_000 + 3600), "a seed we did not sign");
-    assert!(!Shield::default().passes(&pass, "1.1.1.1", CHROME, 1_000 + 3600), "another server's seed");
-    assert!(!s.passes("", "1.1.1.1", CHROME, 1_000) && !s.passes("a.b", "1.1.1.1", CHROME, 1_000));
+    assert!(s.passes(&forged, "1.1.1.1", CHROME, 1_000 + 3600).is_none(), "a seed we did not sign");
+    assert!(Shield::default().passes(&pass, "1.1.1.1", CHROME, 1_000 + 3600).is_none(), "another server's seed");
+    assert!(s.passes("", "1.1.1.1", CHROME, 1_000).is_none() && s.passes("a.b", "1.1.1.1", CHROME, 1_000).is_none());
+    // The work it says it asks for is signed with it: a pass cannot claim less.
+    let cheaper = pass.replacen(&format!(".{}.", shield::BITS), ".8.", 1);
+    assert!(s.passes(&cheaper, "1.1.1.1", CHROME, 1_000 + 3600).is_none());
 }
 
 #[test]
@@ -195,4 +199,93 @@ fn the_level_out_of_the_box_is_the_full_one() {
     app.conn().execute("INSERT INTO site_settings(key, value) VALUES ('shield', '{\"mode\":\"off\"}')", []).unwrap();
     let again = cms_harness::App::new(common::store(), std::env::temp_dir(), "http://127.0.0.1:4200".into(), "x".into());
     assert_eq!(again.shield.config().mode, Mode::Standard);
+}
+
+#[test]
+fn the_trap_shuts_out_what_follows_it_and_turns_a_search_engine_away() {
+    let (s, t) = (Shield::default(), Instant::now());
+    assert_eq!(get(&s, "1.1.1.1", "/news/1", CHROME, t), Verdict::Pass);
+    assert_eq!(get(&s, "1.1.1.1", "/_hc/t/0123456789", CHROME, t), Verdict::Blocked("trap"));
+    assert!(matches!(get(&s, "1.1.1.1", "/news/2", CHROME, t), Verdict::Blocked(_)), "shut out after");
+    let google = "Mozilla/5.0 (compatible; Googlebot/2.1)";
+    assert_eq!(get(&s, "66.249.1.1", "/_hc/t/0123456789", google, t), Verdict::Blocked("trap"));
+    assert_eq!(get(&s, "66.249.1.1", "/news/2", google, t), Verdict::Pass, "a search engine is turned away, not shut out");
+}
+
+#[test]
+fn a_network_counts_together_what_its_addresses_do() {
+    let (s, t) = (Shield::default(), Instant::now());
+    let limit = Config::default().per_minute;
+    // Eleven addresses of one /24, each under its own limit, are over the network's.
+    let mut limited = 0;
+    for host in 1..=11 {
+        for _ in 0..limit - 1 {
+            if get(&s, &format!("5.6.7.{host}"), "/api/v1/content/news", CHROME, t) == Verdict::Limited {
+                limited += 1;
+            }
+        }
+    }
+    assert_eq!(limited, 11 * (limit - 1) - 10 * limit, "everything past ten addresses' worth waits");
+    assert_eq!(get(&s, "5.6.8.1", "/api/v1/content/news", CHROME, t), Verdict::Pass, "another network is not held up");
+    assert_eq!(get(&s, "5.6.7.12", "/api/v1/content/news", CHROME, t + Duration::from_secs(61)), Verdict::Pass, "the next minute");
+}
+
+#[test]
+fn the_content_api_hands_one_client_so_many_records_a_minute() {
+    let (s, t) = (Shield::default(), Instant::now());
+    assert!(s.spend("1.1.1.1", shield::RECORDS_PER_MINUTE, t));
+    assert!(!s.spend("1.1.1.1", 1, t), "one more is too many");
+    assert!(s.spend("1.1.1.2", 100, t), "another address has its own");
+    assert!(s.spend("1.1.1.1", 100, t + Duration::from_secs(61)), "the next minute");
+}
+
+#[test]
+fn a_client_that_reads_on_fast_after_passing_is_asked_again_for_more_work() {
+    let (s, t) = (Shield::default(), Instant::now());
+    let pages = Config::default().pages_per_minute;
+    let passed = Some(shield::BITS);
+    let mut asked = None;
+    for i in 0..pages * 4 {
+        if s.check("1.1.1.1", "GET", &format!("/news/{i}"), CHROME, passed, false, t) == Verdict::Challenge {
+            asked = Some(i);
+            break;
+        }
+    }
+    assert_eq!(asked, Some(pages * 3), "a person reads nowhere near this fast");
+    assert_eq!(s.check("1.1.1.1", "GET", "/news/x", CHROME, passed, false, t), Verdict::Challenge, "the old pass is not enough now");
+    let (_, bits) = s.issue("1.1.1.1", CHROME, 1_000);
+    assert_eq!(bits, shield::BITS + 2);
+    assert_eq!(s.check("1.1.1.1", "GET", "/news/y", CHROME, Some(bits), false, t), Verdict::Pass);
+}
+
+#[tokio::test]
+async fn every_live_page_carries_the_trap_and_robots_keep_out_of_it() {
+    let app = app();
+    ok(&app, &builder(), "write_site_file", serde_json::json!({"path": "index.html", "content": "<html><body><h1>首页</h1></body></html>", "note": "x"}));
+    publish_all(&app);
+    let (_, page) = fetch(&app, "/", CHROME).await;
+    let at = page.find("/_hc/t/").expect("the trap is on the page");
+    assert!(page[at..].find("</body>").is_some(), "inside the body: {page}");
+    assert!(fetch(&app, "/robots.txt", CHROME).await.1.contains("Disallow: /_hc/"));
+}
+
+#[tokio::test]
+async fn copying_a_collection_through_the_api_is_held_to_a_budget_a_key_is_not() {
+    let app = app();
+    ok(&app, &builder(), "create_collection", serde_json::json!({"name": "news", "title": "新闻", "read": "public", "note": "x",
+        "fields": [{"name": "title", "title": "标题", "type": "text"}]}));
+    ok(&app, &builder(), "write_site_file", serde_json::json!({"path": "_fn/fill.js", "note": "x",
+        "content": "export default function () { db.create('news', Array.from({ length: 100 }, (_, i) => ({ title: 't' + i }))); return {}; }"}));
+    publish_all(&app);
+    assert!(post_json(&app, "/_fn/fill", None, serde_json::json!({})).await.0.is_success());
+    let page = "/api/v1/content/news?limit=100&total=false";
+    let rounds = shield::RECORDS_PER_MINUTE / 100;
+    for i in 0..rounds {
+        assert_eq!(common::get(&app, page, None).await.0, StatusCode::OK, "page {i}");
+    }
+    let (s, _, v) = common::get(&app, page, None).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    let k = key(&app, &[]);
+    assert_eq!(common::get(&app, page, Some(&k)).await.0, StatusCode::OK, "a program with a key is not counted");
+    assert_eq!(common::get(&app, page, Some("not-a-key")).await.0, StatusCode::TOO_MANY_REQUESTS, "a key that is not one counts as none");
 }
