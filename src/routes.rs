@@ -514,12 +514,9 @@ fn find(conn: &Connection, mode: Mode, collection: &str, kind: &str, value: &str
 }
 
 fn found(conn: &Connection, mode: Mode, def: &CollectionDef, id: i64, viewer: crate::access::Viewer, template: String, lang: Option<&crate::langs::Current>) -> Option<Found> {
-    let (_, owner) = crate::site::visible_def(conn, mode, &def.name, viewer).ok().flatten()?;
-    if let Some(me) = owner {
-        let theirs: Option<i64> = conn.query_row("SELECT owner FROM records WHERE id = ?1", [id], |r| r.get(0)).ok().flatten();
-        if theirs != Some(me) {
-            return None;
-        }
+    let scope = crate::access::read_scope(conn, def, viewer, None).ok().flatten()?;
+    if !matches!(scope, crate::access::Scope::All) && crate::access::visible_rows(conn, def, &scope, &[id], mode == Mode::Live).ok()?.is_empty() {
+        return None;
     }
     let doc = doc_of(conn, id, mode)?;
     let canonical = url_for_in(conn, mode, def, id, &doc, lang)?;

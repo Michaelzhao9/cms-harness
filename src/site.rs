@@ -400,14 +400,8 @@ pub fn file(conn: &Connection, mode: Mode, path: &str) -> Result<Option<String>,
     json.map(|j| serde_json::from_str(&j).map_err(|e| format!("站点文件“{path}”已损坏：{e}"))).transpose()
 }
 
-/// A collection's definition as `mode` sees it, with what `viewer` may read of it (`None` = every record,
-/// `Some(id)` = member `id`'s own), or `None` when the viewer may read nothing.
-pub fn visible_def(conn: &Connection, mode: Mode, name: &str, viewer: crate::access::Viewer) -> Result<Option<(CollectionDef, Option<i64>)>, String> {
-    Ok(any_def(conn, mode, name)?.and_then(|d| crate::access::read_filter(&d.access, viewer).map(|owner| (d, owner))))
-}
-
-/// `visible_def` for the pages' own lists, where a read rule applies record by record: the definition with what
-/// `viewer` may see of it.
+/// A collection's definition as `mode` sees it, with what `viewer` may see of it (a read rule applies record by
+/// record), or `None` when the viewer may read nothing.
 pub fn visible_scope(conn: &Connection, mode: Mode, name: &str, viewer: crate::access::Viewer, member: Option<&Value>) -> Result<Option<(CollectionDef, crate::access::Scope)>, String> {
     match any_def(conn, mode, name)? {
         Some(d) => Ok(crate::access::read_scope(conn, &d, viewer, member)?.map(|scope| (d, scope))),

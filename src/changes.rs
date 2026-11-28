@@ -1337,7 +1337,7 @@ pub fn setting_title(key: &str) -> &'static str {
 }
 
 /// Record ids named by `/_r/<id>` links in `text`.
-fn refs_in(text: &str) -> Vec<i64> {
+pub(crate) fn refs_in(text: &str) -> Vec<i64> {
     text.match_indices("/_r/")
         .filter_map(|(i, _)| text[i + 4..].chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok())
         .collect()

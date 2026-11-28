@@ -125,6 +125,32 @@ async fn a_collection_behind_a_rule_does_not_leak_through_search_or_relations() 
 }
 
 #[tokio::test]
+async fn a_reader_the_rule_lets_in_finds_the_record_on_its_page_in_search_and_through_relations() {
+    let app = app();
+    let (a, b, t) = school(&app, "record.owner == member.id or member.kind == 'teacher'", "members").await;
+    let (_, made) = send(&app, Method::POST, "/api/v1/content/homework", Some(json!({"title": "机密作业"})), Some(&a), None).await;
+    ok(&app, &builder(), "create_collection", json!({"name": "comments", "title": "评语", "read": "public", "note": "x",
+        "fields": [{"name": "on", "title": "哪份作业", "type": "relation", "target": "homework"}]}));
+    ok(&app, &builder(), "create_record", json!({"collection": "comments", "data": {"on": made["id"]}, "note": "x"}));
+    ok(&app, &builder(), "write_site_file", json!({"path": "homework/_item.html", "content": "<h1>一份作业</h1>", "note": "x"}));
+    publish_all(&app);
+
+    let page = format!("/_r/{}", made["id"]);
+    for (who, sees) in [(&a, true), (&t, true), (&b, false)] {
+        let (mut status, headers, mut body) = get_with(&app, &page, Some(who)).await;
+        if status.is_redirection() {
+            let to = headers[header::LOCATION].to_str().unwrap().to_string();
+            (status, _, body) = get_with(&app, &to, Some(who)).await;
+        }
+        assert_eq!(body.contains("一份作业"), sees, "the record's page: {status}");
+        let (_, found) = send(&app, Method::GET, "/api/v1/search?q=%E6%9C%BA%E5%AF%86", None, Some(who), None).await;
+        assert_eq!(found["items"].as_array().map(Vec::len), Some(usize::from(sees)), "search: {found}");
+        let (_, c) = send(&app, Method::GET, "/api/v1/content/comments?expand=on", None, Some(who), None).await;
+        assert_eq!(c["items"][0]["on"]["title"].as_str() == Some("机密作业"), sees, "a relation into it: {c}");
+    }
+}
+
+#[tokio::test]
 async fn a_create_rule_decides_who_may_add_and_what() {
     let app = app();
     let (a, b, t) = school(&app, "members", "member.kind == 'student' and data.class == member.class").await;

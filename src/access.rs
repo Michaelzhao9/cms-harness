@@ -26,7 +26,7 @@ impl Viewer {
 
 /// What `viewer` may read: None when nothing; Some(None) for every live record; Some(Some(id)) for the records
 /// member `id` owns.
-pub fn read_filter(access: &Access, viewer: Viewer) -> Option<Option<i64>> {
+fn read_filter(access: &Access, viewer: Viewer) -> Option<Option<i64>> {
     match (access.read, viewer) {
         (_, Viewer::Key) | (Read::Public, _) | (Read::Members, Viewer::Member(_)) => Some(None),
         (Read::Owner, Viewer::Member(id)) => Some(Some(id)),
@@ -35,6 +35,7 @@ pub fn read_filter(access: &Access, viewer: Viewer) -> Option<Option<i64>> {
 }
 
 /// What a reader may see of a collection's live records.
+#[derive(Clone)]
 pub enum Scope {
     All,
     /// The records this member added.
@@ -67,6 +68,21 @@ pub fn read_scope(conn: &Connection, def: &CollectionDef, viewer: Viewer, member
         return crate::rules::compile(conn, Some(def), rule, member.or(stored.as_ref()), None).map(|rule| Some(Scope::Rule(rule)));
     }
     Ok(read_filter(&def.access, viewer).map(|owner| owner.map_or(Scope::All, Scope::Owner)))
+}
+
+/// The records among `ids` of `def` that `scope` lets its reader see, as a list gives them: one record's page, a
+/// search hit or a relation followed reads what the collection's lists would. `live` false reads drafts over live
+/// copies, as a preview does.
+pub fn visible_rows(conn: &Connection, def: &CollectionDef, scope: &Scope, ids: &[i64], live: bool) -> Result<Vec<crate::query::Row>, String> {
+    use crate::query::{Query, Status};
+    let status = if live { vec![] } else { vec![Status::Draft, Status::Changed, Status::Published] };
+    let mut out = vec![];
+    for some in ids.chunks(100) {
+        let mut q = Query { status: status.clone(), limit: some.len() as i64, ids: Some(some.to_vec()), ..Default::default() };
+        scope.clone().apply(&mut q);
+        out.extend(crate::query::rows(conn, def, &q, live)?);
+    }
+    Ok(out)
 }
 
 /// The caller of a content request: a valid key wins, then a member session (only while member login is live).
@@ -342,57 +358,63 @@ pub(crate) fn merged(base: &Value, over: &Value) -> Value {
 }
 
 /// Changes the fields in `data` of a live record, when the collection's `update` rule lets `who`. Live at once,
-/// like a submission; a draft the admin has pending gets the same fields, so publishing it does not undo this.
+/// like a submission (see `write_live`).
 pub fn update(conn: &Connection, collection: &str, id: i64, data: &Value, who: &Submitter, expect: Option<i64>) -> Result<(), Refused> {
     if data.to_string().len() > MAX_SUBMIT_BYTES {
         return Err((Refusal::Invalid, "提交的内容太长了。".into()));
     }
     let (def, text, old, draft, member, key, actor) = permitted(conn, collection, id, who, "修改", |a| a.update.as_deref(), Some(data))?;
-    let invalid = |e: String| (Refusal::Invalid, e);
-    let doc = clean(&def, normalize(&def, &old, data).map_err(invalid)?);
+    let doc = clean(&def, normalize(&def, &old, data).map_err(|e| (Refusal::Invalid, e))?);
     // Again on what will really be stored: cleaning may have changed a value the rule looks at.
     let rule = def.access.update.as_deref().unwrap_or("none");
     if !crate::rules::allows(conn, &def, rule, member.as_ref(), id, Some(&doc)).map_err(broken)? {
         return Err((Refusal::Forbidden, "没有权限修改这条内容，或者它不存在。".into()));
     }
-    unique(conn, &def, Some(id), &doc).map_err(invalid)?;
-    check_live_relations(conn, &def, &doc).map_err(invalid)?;
+    let tx = conn.unchecked_transaction().map_err(|e| broken(db(e)))?;
+    write_live(&tx, &def, id, &text, draft.as_deref(), data, &doc, expect, &actor, "访客修改")?;
+    tx.execute("INSERT INTO member_attempts(key) VALUES (?1)", [&key]).map_err(|e| broken(db(e)))?;
+    tx.commit().map_err(|e| broken(db(e)))
+}
+
+/// What every change of a live record does, whoever makes it (a visitor or member through `update`, a function):
+/// `doc`, the live copy `text` with what `sent` asks for on top, normalized and cleaned, is checked (unique values,
+/// relations) and written, on version `expect` when one is given. A pending draft follows in the fields it left
+/// alone, so publishing it does not undo this; a field the draft itself changed keeps the admin's value: it is
+/// theirs to publish, and the review shows it against what is live now.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_live(
+    conn: &Connection, def: &CollectionDef, id: i64, text: &str, draft: Option<&str>, sent: &Value, doc: &Value, expect: Option<i64>, actor: &str, note: &str,
+) -> Result<(), Refused> {
+    let invalid = |e: String| (Refusal::Invalid, e);
+    unique(conn, def, Some(id), doc).map_err(invalid)?;
+    check_live_relations(conn, def, doc).map_err(invalid)?;
+    let old: Value = serde_json::from_str(text).map_err(|e| broken(format!("记录 {id} 的内容已损坏：{e}")))?;
     let pending = match draft {
         Some(d) => {
-            let d: Value = serde_json::from_str(&d).map_err(|e| broken(format!("记录 {id} 的草稿已损坏：{e}")))?;
-            let sent: Value = data.as_object().map(|o| o.keys().map(|k| (k.clone(), doc[k].clone())).collect::<serde_json::Map<_, _>>().into()).unwrap_or_default();
-            Some(merged(&d, &sent).to_string())
+            let mut d: Value = serde_json::from_str(d).map_err(|e| broken(format!("记录 {id} 的草稿已损坏：{e}")))?;
+            if let (Some(d), Some(sent)) = (d.as_object_mut(), sent.as_object()) {
+                for k in sent.keys().filter(|k| d.get(*k) == old.get(*k)).cloned().collect::<Vec<_>>() {
+                    d.insert(k.clone(), doc[&k].clone());
+                }
+            }
+            Some(d.to_string())
         }
         None => None,
     };
-    // A writer that read an older version than the record has now would overwrite someone else's change.
-    if let Some(read) = expect {
-        let now: i64 = conn.query_row("SELECT version FROM records WHERE id = ?1", [id], |r| r.get(0)).map_err(|e| broken(db(e)))?;
-        if now != read {
-            return Err((Refusal::Conflict, stale(id, now)));
-        }
+    let now = doc.to_string();
+    // On the version read, in the write itself: another writer or server may have written in between.
+    let changed = conn
+        .execute(
+            "UPDATE records SET published = ?2, draft = coalesce(?3, draft), updated_at = datetime('now') WHERE id = ?1 AND published IS NOT NULL AND (?4 IS NULL OR version = ?4)",
+            params![id, now, pending, expect],
+        )
+        .map_err(|e| broken(db(e)))?;
+    if changed == 0 {
+        let version: i64 = conn.query_row("SELECT version FROM records WHERE id = ?1", [id], |r| r.get(0)).map_err(|e| broken(db(e)))?;
+        return Err((Refusal::Conflict, stale(id, version)));
     }
-    let run = || -> Result<bool, String> {
-        conn.execute("INSERT INTO member_attempts(key) VALUES (?1)", [&key]).map_err(db)?;
-        let tx = conn.unchecked_transaction().map_err(db)?;
-        // On the version read, again in the write itself: another server may have written in between.
-        let changed = tx
-            .execute(
-                "UPDATE records SET published = ?2, draft = coalesce(?3, draft), updated_at = datetime('now') WHERE id = ?1 AND (?4 IS NULL OR version = ?4)",
-                params![id, doc.to_string(), pending, expect],
-            )
-            .map_err(db)?;
-        if changed == 0 {
-            return Ok(false);
-        }
-        crate::media::note_uses(&tx, id, Some(&doc.to_string()))?;
-        history(&tx, &def, &actor, id, Some(&doc.to_string()), Some(&text), "访客修改")?;
-        tx.commit().map_err(db).map(|()| true)
-    };
-    match run().map_err(broken)? {
-        true => Ok(()),
-        false => Err((Refusal::Conflict, stale(id, expect.unwrap_or_default() + 1))),
-    }
+    crate::media::note_uses(conn, id, Some(&now)).map_err(broken)?;
+    history(conn, def, actor, id, Some(&now), Some(text), note).map_err(broken)
 }
 
 /// Said to a writer whose version of the record is old.
@@ -400,21 +422,44 @@ pub(crate) fn stale(id: i64, now: i64) -> String {
     format!("记录 {id} 在你读出来以后被改过了（现在是第 {now} 版）：请重新读一遍再改，免得盖掉别人改的。")
 }
 
-/// Removes a live record, when the collection's `delete` rule lets `who` and no other live record points at it.
-/// History keeps what it was, so the admin can bring it back.
+/// Removes a live record, when the collection's `delete` rule lets `who` (see `remove_live`).
 pub fn delete(conn: &Connection, collection: &str, id: i64, who: &Submitter) -> Result<(), Refused> {
     let (def, text, _, _, _, key, actor) = permitted(conn, collection, id, who, "删除", |a| a.delete.as_deref(), None)?;
-    if pointed_at(conn, collection, id).map_err(broken)? {
+    let tx = conn.unchecked_transaction().map_err(|e| broken(db(e)))?;
+    remove_live(&tx, &def, id, &text, &actor, "访客删除")?;
+    tx.execute("INSERT INTO member_attempts(key) VALUES (?1)", [&key]).map_err(|e| broken(db(e)))?;
+    tx.commit().map_err(|e| broken(db(e)))
+}
+
+/// What every removal of a live record does, whoever makes it: refused while another live record points at it or
+/// something live links to it (either would be left pointing at nothing, and publishing checks both). What the
+/// admin had waiting for it goes too, so publishing does not bring it back; history keeps what it was, so the admin
+/// can.
+pub(crate) fn remove_live(conn: &Connection, def: &CollectionDef, id: i64, text: &str, actor: &str, note: &str) -> Result<(), Refused> {
+    if pointed_at(conn, &def.name, id).map_err(broken)? {
         return Err((Refusal::Conflict, "还有别的内容用到这一条，不能删除。".into()));
     }
-    let run = || -> Result<(), String> {
-        conn.execute("INSERT INTO member_attempts(key) VALUES (?1)", [&key]).map_err(db)?;
-        let tx = conn.unchecked_transaction().map_err(db)?;
-        tx.execute("UPDATE records SET published = NULL, updated_at = datetime('now') WHERE id = ?1", [id]).map_err(db)?;
-        history(&tx, &def, &actor, id, None, Some(&text), "访客删除")?;
-        tx.commit().map_err(db)
-    };
-    run().map_err(broken)
+    if linked(conn, id).map_err(broken)? {
+        return Err((Refusal::Conflict, "网站上还有链接指向这一条，不能删除：先去掉那个链接。".into()));
+    }
+    conn.execute(
+        "UPDATE records SET published = NULL, draft = NULL, draft_actor = NULL, draft_note = NULL, draft_slug = NULL, draft_deleted = 0, \
+         updated_at = datetime('now') WHERE id = ?1",
+        [id],
+    )
+    .map_err(|e| broken(db(e)))?;
+    history(conn, def, actor, id, None, Some(text), note).map_err(broken)
+}
+
+/// Whether a live site file or another live record links to record `id` (`/_r/<id>`).
+// ponytail: reads every live copy that holds such a link; keep a table of who links to whom if removals from a
+// very large site get slow.
+fn linked(conn: &Connection, id: i64) -> Result<bool, String> {
+    let sql = "SELECT published FROM records WHERE published LIKE ?1 ESCAPE '\\' AND id <> ?2 \
+               UNION ALL SELECT published FROM site_files WHERE published LIKE ?1 ESCAPE '\\'";
+    let mut stmt = conn.prepare(sql).map_err(db)?;
+    let texts: Vec<String> = stmt.query_map(params![format!("%/\\_r/{id}%"), id], |r| r.get(0)).map_err(db)?.collect::<Result<_, _>>().map_err(db)?;
+    Ok(texts.iter().any(|t| changes::refs_in(t).contains(&id)))
 }
 
 /// Whether a live record of any collection has a relation to record `id` of `collection`. Publishing checks

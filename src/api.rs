@@ -1,14 +1,13 @@
 //! HTTP routes. One small function per route; database work runs on the blocking pool.
 
 use crate::auth::{actor_from_key, Actor, Scope};
-use crate::schema::project;
 use crate::{changes, media, query, tools, Shared};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{routing::{get, post}, Json, Router};
-use crate::db::{Connection, OptionalExtension};
+use crate::db::Connection;
 use serde_json::{json, Value};
 
 type Params = Query<Vec<(String, String)>>;
@@ -480,29 +479,29 @@ async fn stream(State(app): State<Shared>, Path(c): Path<String>, Query(mut p): 
     resp
 }
 
-/// Replaces relation values with the target's live record, one level deep.
-/// Targets in a private collection are only expanded for a request that carries a valid key.
-fn expand_item(conn: &Connection, def: &crate::schema::CollectionDef, item: &mut Value, expand: &[String], viewer: crate::access::Viewer) -> Result<(), crate::db::Error> {
+/// Replaces relation values with the target's live record, one level deep: the ones the target collection lets
+/// this viewer read. The rest stay ids.
+fn expand_item(conn: &Connection, def: &crate::schema::CollectionDef, item: &mut Value, expand: &[String], viewer: crate::access::Viewer) -> Result<(), String> {
     for name in expand {
         let Some(target) = def.field(name).and_then(|f| f.target.as_deref()) else { continue };
         let Ok(tdef) = changes::live_def(conn, target) else { continue };
-        // Owner-only targets are expanded only for keys: a member could otherwise see others' records through a relation.
-        if crate::access::read_filter(&tdef.access, viewer) != Some(None) {
-            continue;
-        }
-        let mut fetch = |v: &Value| -> Result<Value, crate::db::Error> {
-            let Some(id) = v.as_i64() else { return Ok(v.clone()) };
-            let doc: Option<String> = conn
-                .query_row("SELECT published FROM records WHERE id = ?1 AND collection = ?2 AND published IS NOT NULL", crate::db::params![id, target], |r| r.get(0))
-                .optional()?;
-            let Some(doc) = doc.and_then(|d| serde_json::from_str::<Value>(&d).ok()) else { return Ok(v.clone()) };
-            let mut out = project(&tdef, &doc);
-            out["id"] = json!(id);
-            Ok(out)
+        let Some(scope) = crate::access::read_scope(conn, &tdef, viewer, None)? else { continue };
+        let ids: Vec<i64> = match &item[name] {
+            Value::Array(a) => a.iter().filter_map(Value::as_i64).collect(),
+            v => v.as_i64().into_iter().collect(),
         };
+        let found: std::collections::HashMap<i64, Value> = crate::access::visible_rows(conn, &tdef, &scope, &ids, true)?
+            .into_iter()
+            .map(|r| {
+                let mut out = r.doc;
+                out["id"] = json!(r.id);
+                (r.id, out)
+            })
+            .collect();
+        let fetch = |v: &Value| v.as_i64().and_then(|id| found.get(&id).cloned()).unwrap_or_else(|| v.clone());
         item[name] = match &item[name] {
-            Value::Array(a) => Value::Array(a.iter().map(&mut fetch).collect::<Result<_, _>>()?),
-            v => fetch(v)?,
+            Value::Array(a) => Value::Array(a.iter().map(fetch).collect()),
+            v => fetch(v),
         };
     }
     Ok(())

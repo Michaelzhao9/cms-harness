@@ -337,8 +337,8 @@ pub fn search_in(conn: &Connection, q: &str, only: Option<&str>, viewer: crate::
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<String>>(3)?))
         })
         .map_err(fail)?;
-    // Each collection's definition and rule once: None when this viewer may not read it.
-    let mut rules: HashMap<String, Option<(crate::schema::CollectionDef, Option<i64>)>> = HashMap::new();
+    // Each collection's definition and what this viewer may see of it once: None when nothing.
+    let mut rules: HashMap<String, Option<(crate::schema::CollectionDef, crate::access::Scope)>> = HashMap::new();
     let wanted = terms(q, true);
     let wanted: Vec<&str> = wanted.split(' ').filter(|t| !t.is_empty()).collect();
     let prefix_last = q.trim_end().chars().last().is_some_and(|c| c.is_alphanumeric() && !is_cjk(c));
@@ -346,11 +346,11 @@ pub fn search_in(conn: &Connection, q: &str, only: Option<&str>, viewer: crate::
     for row in rows {
         let (id, collection, owner, doc) = row.map_err(fail)?;
         if !rules.contains_key(&collection) {
-            let r = crate::site::visible_def(conn, crate::site::Mode::Live, &collection, viewer)?;
+            let r = crate::site::visible_scope(conn, crate::site::Mode::Live, &collection, viewer, None)?;
             rules.insert(collection.clone(), r);
         }
-        let Some((def, rule)) = rules.get(&collection).and_then(Option::as_ref) else { continue };
-        if rule.is_some_and(|me| owner != Some(me)) {
+        let Some((def, scope)) = rules.get(&collection).and_then(Option::as_ref) else { continue };
+        if matches!(scope, crate::access::Scope::Owner(me) if owner != Some(*me)) {
             continue;
         }
         // Only what the collection still defines counts: a removed field's text stays in the record (so the field
@@ -363,6 +363,11 @@ pub fn search_in(conn: &Connection, q: &str, only: Option<&str>, viewer: crate::
         };
         let body = text_of(&shown.to_string());
         if !contains_all(&body, &wanted, prefix_last) {
+            continue;
+        }
+        // ponytail: a read rule is asked of each hit on its own, at most once a row; ask it of a collection's hits
+        // together if searches over large rule-read collections get slow.
+        if matches!(scope, crate::access::Scope::Rule(_)) && crate::access::visible_rows(conn, def, scope, &[id], true)?.is_empty() {
             continue;
         }
         out.push(Hit { id, snippet: snippet(&body, q), collection });

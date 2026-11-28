@@ -592,6 +592,9 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
             // A list is many records in one data call, all of them or none, each checked as if the ones before it
             // were written: the checks of them all first, then the writes together. The first refused is named.
             let list = many.map_or(std::slice::from_ref(&args[1]), Vec::as_slice);
+            if def.single && (list.len() > 1 || changes::record_count(conn, collection)? > 0) {
+                return Err(format!("集合“{collection}”是单例集合，只能有一条记录：已经有了就用 db.update 改它。"));
+            }
             let (mut docs, mut refused) = (Vec::with_capacity(list.len()), None);
             for data in list {
                 let doc = normalize(&def, &json!({}), data).and_then(|d| fill_defaults(&def, d)).map(|d| access::clean(&def, d));
@@ -617,50 +620,18 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
         }
         "update" => {
             let id = id_of(&args[1])?;
-            let Live { text, draft, version: now, .. } = stored(conn, &def, id)?.ok_or_else(|| format!("集合“{collection}”里没有线上的记录 {id}。"))?;
-            // `db.update(collection, id, data, { version })`: refused when the record moved on since that version.
-            let expect = args[3]["version"].as_i64();
-            if expect.is_some_and(|v| v != now) {
-                return Err(access::stale(id, now));
-            }
+            let Live { text, draft, .. } = stored(conn, &def, id)?.ok_or_else(|| format!("集合“{collection}”里没有线上的记录 {id}。"))?;
             let old: Value = serde_json::from_str(&text).map_err(|e| format!("记录 {id} 的内容已损坏：{e}"))?;
             let doc = access::clean(&def, normalize(&def, &old, &args[2])?);
             crate::media::check_fields(uploads, &def, &args[2])?;
-            access::unique(conn, &def, Some(id), &doc)?;
-            access::check_live_relations(conn, &def, &doc)?;
-            // A draft the admin has pending follows this in the fields it left alone, so publishing it does not undo
-            // the write. A field the draft itself changed keeps the admin's value: it is theirs to publish, and the
-            // review shows it against what is live now.
-            let pending = draft.and_then(|d| serde_json::from_str::<Value>(&d).ok()).map(|mut d| {
-                if let (Some(d), Some(sent)) = (d.as_object_mut(), args[2].as_object()) {
-                    for k in sent.keys().filter(|k| d.get(*k) == old.get(*k)).cloned().collect::<Vec<_>>() {
-                        d.insert(k.clone(), doc[&k].clone());
-                    }
-                }
-                d.to_string()
-            });
-            // On the version read, again in the write itself: another server may have written in between.
-            let changed = conn
-                .execute(
-                    "UPDATE records SET published = ?2, draft = coalesce(?3, draft), updated_at = datetime('now') WHERE id = ?1 AND (?4 IS NULL OR version = ?4)",
-                    params![id, doc.to_string(), pending, expect],
-                )
-                .map_err(db)?;
-            if changed == 0 {
-                return Err(access::stale(id, now + 1));
-            }
-            crate::media::note_uses(conn, id, Some(&doc.to_string()))?;
-            access::history(conn, &def, actor, id, Some(&doc.to_string()), Some(&text), "函数修改")?;
+            // `db.update(collection, id, data, { version })`: refused when the record moved on since that version.
+            access::write_live(conn, &def, id, &text, draft.as_deref(), &args[2], &doc, args[3]["version"].as_i64(), actor, "函数修改").map_err(|(_, e)| e)?;
             Ok(json!(id))
         }
         "delete" => {
             let id = id_of(&args[1])?;
             let Live { text, .. } = stored(conn, &def, id)?.ok_or_else(|| format!("集合“{collection}”里没有线上的记录 {id}。"))?;
-            if access::pointed_at(conn, collection, id)? {
-                return Err(format!("记录 {id} 还被别的内容用着，不能删除。"));
-            }
-            conn.execute("UPDATE records SET published = NULL, updated_at = datetime('now') WHERE id = ?1", [id]).map_err(db)?;
-            access::history(conn, &def, actor, id, None, Some(&text), "函数删除")?;
+            access::remove_live(conn, &def, id, &text, actor, "函数删除").map_err(|(_, e)| e)?;
             Ok(json!(id))
         }
         other => Err(format!("没有叫 db.{other} 的操作。")),
