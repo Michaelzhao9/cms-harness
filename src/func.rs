@@ -7,6 +7,7 @@
 //! import { price } from "./_lib.js";       // another file under a `_fn` folder, never anything else
 //! export default function (req) {          // req: method, path, query, body, member, headers, raw, ip, timer
 //!   const id = db.create("orders", { item: req.body.item, code: crypto.random(8) });
+//!   members.set(req.member.id, { buyer: true });   // an attribute rules, doors and pages read
 //!   return { id };                          // or reply(403, { error: "…" })
 //! }
 //! ```
@@ -47,6 +48,8 @@ const MEMORY: usize = 32 * 1024 * 1024;
 const STACK: usize = 512 * 1024;
 /// Data calls one run may make.
 const MAX_CALLS: u32 = 200;
+/// Records one `db.create` may be given at once.
+const MAX_MANY: usize = 500;
 /// How many messages one run may send to the builder's 通知 destinations.
 const MAX_NOTIFY: u32 = 5;
 /// The request body a function takes, and the answer it may give.
@@ -384,6 +387,10 @@ globalThis.db = Object.freeze({
   update: (collection, id, data) => __call('update', [collection, id, data]),
   delete: (collection, id) => __call('delete', [collection, id]),
 });
+globalThis.members = Object.freeze({
+  get: (id) => __call('member', [id]),
+  set: (id, data) => __call('set_member', [id, data]),
+});
 globalThis.crypto = Object.freeze({
   randomUUID: () => __call('crypto', ['uuid']),
   random: (n) => __call('crypto', ['random', n]),
@@ -483,6 +490,15 @@ fn stored(conn: &Connection, def: &CollectionDef, id: i64) -> Result<Option<(Str
 
 /// One data call from the script. Writes are live at once, checked like any write, and recorded under `actor`.
 fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: bool, actor: &str, owner: Option<i64>) -> Result<Value, String> {
+    // Members are not a collection. Who a member is stays theirs; the attributes a builder gave them are what a
+    // function may set, under the checks of the admin's `set_member_data`.
+    if matches!(op, "member" | "set_member") {
+        let id = args[0].as_i64().ok_or_else(|| format!("会员的编号要是整数，收到的是 {}。", args[0]))?;
+        if op == "set_member" {
+            crate::members::set_data(conn, id, &args[1])?;
+        }
+        return Ok(crate::members::by_id(conn, id).map_or(Value::Null, |m| crate::members::member_json(&m)));
+    }
     let collection = args[0].as_str().ok_or("第一个参数是集合的名字。")?;
     let def = def_of(conn, collection, dry)?;
     match op {
@@ -541,16 +557,30 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
             None => Value::Null,
         }),
         "create" => {
-            let doc = access::clean(&def, fill_defaults(&def, normalize(&def, &json!({}), &args[1])?)?);
-            crate::media::check_fields(uploads, &def, &args[1])?;
-            access::unique(conn, &def, None, &doc)?;
-            access::check_live_relations(conn, &def, &doc)?;
-            let id: i64 = conn
-                .query_row("INSERT INTO records(collection, published, owner, submitted_at) VALUES (?1, ?2, ?3, datetime('now')) RETURNING id", params![def.name, doc.to_string(), owner], |r| r.get(0))
-                .map_err(db)?;
-            crate::routes::assign(conn, &def, id, &doc)?;
-            access::history(conn, &def, actor, id, Some(&doc.to_string()), None, "函数写入")?;
-            Ok(json!(id))
+            let one = |data: &Value| -> Result<i64, String> {
+                let doc = access::clean(&def, fill_defaults(&def, normalize(&def, &json!({}), data)?)?);
+                crate::media::check_fields(uploads, &def, data)?;
+                access::unique(conn, &def, None, &doc)?;
+                access::check_live_relations(conn, &def, &doc)?;
+                let id: i64 = conn
+                    .query_row("INSERT INTO records(collection, published, owner, submitted_at) VALUES (?1, ?2, ?3, datetime('now')) RETURNING id", params![def.name, doc.to_string(), owner], |r| r.get(0))
+                    .map_err(db)?;
+                crate::routes::assign(conn, &def, id, &doc)?;
+                access::history(conn, &def, actor, id, Some(&doc.to_string()), None, "函数写入")?;
+                Ok(id)
+            };
+            match args[1].as_array() {
+                None => one(&args[1]).map(|id| json!(id)),
+                Some(many) if many.len() > MAX_MANY => Err(format!("db.create 一次最多写 {MAX_MANY} 条，收到的是 {} 条：分几次调用。", many.len())),
+                // A list is many records in one data call, all of them or none: the savepoint around a data call
+                // is kept whatever the call answers, so the ones before a refused record need one of their own.
+                Some(many) => {
+                    let all = conn.savepoint("hc_fn_many").map_err(db)?;
+                    let ids = many.iter().enumerate().map(|(i, data)| one(data).map_err(|e| format!("第 {} 条：{e}", i + 1))).collect::<Result<Vec<_>, _>>()?;
+                    all.release().map_err(db)?;
+                    Ok(json!(ids))
+                }
+            }
         }
         "update" => {
             let id = id_of(&args[1])?;
