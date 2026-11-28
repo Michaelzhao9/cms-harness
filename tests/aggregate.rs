@@ -65,11 +65,17 @@ async fn a_function_adds_up_live_data() {
     orders(&app);
     ok(&app, &builder(), "write_site_file", json!({"path": "_fn/stats.js", "note": "x",
         "content": "export default () => ({ all: db.aggregate('orders', { sum: ['amount'] }), by: db.aggregate('orders', { group_by: 'state', sum: ['amount'], filter: { state: 'paid' } }) })"}));
+    // A trial run adds up what the site will have once the drafts are published: the unpublished order too.
     let r = ok(&app, &reader(), "run_function", json!({"path": "/_fn/stats"}));
     assert_eq!(r["status"], 200, "{r}");
-    assert_eq!((r["body"]["all"]["count"].as_i64(), r["body"]["all"]["sum"]["amount"].as_f64()), (Some(4), Some(430.0)), "live records only: {r}");
+    assert_eq!((r["body"]["all"]["count"].as_i64(), r["body"]["all"]["sum"]["amount"].as_f64()), (Some(5), Some(1429.0)), "{r}");
+    // Live, it adds up the live records only.
+    ok(&app, &builder(), "publish", json!({"targets": ["file:_fn/stats.js"], "note": "x"}));
+    let (status, _, r) = get(&app, "/_fn/stats", None).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{r}");
+    assert_eq!((r["all"]["count"].as_i64(), r["all"]["sum"]["amount"].as_f64()), (Some(4), Some(430.0)), "live records only: {r}");
     // Through the script a whole number comes back without its ".0": compare what it is worth.
-    let groups = r["body"]["by"]["groups"].as_array().unwrap();
+    let groups = r["by"]["groups"].as_array().unwrap();
     assert_eq!(groups.len(), 1);
     assert_eq!((groups[0]["value"].as_str(), groups[0]["count"].as_i64(), groups[0]["sum"]["amount"].as_f64()), (Some("paid"), Some(3), Some(350.0)));
 }

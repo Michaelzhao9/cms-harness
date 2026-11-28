@@ -153,7 +153,7 @@ pub fn submit(conn: &Connection, collection: &str, data: &Value, who: &Submitter
     check_live_relations(conn, &def, &doc)?;
     conn.execute("INSERT INTO member_attempts(key) VALUES (?1)", [&key]).map_err(db)?;
     let tx = conn.unchecked_transaction().map_err(db)?;
-    let id = insert_live(&tx, &def, std::slice::from_ref(&doc), owner, &actor, "访客提交")?[0];
+    let id = insert_live(&tx, &def, std::slice::from_ref(&doc), owner, true, &actor, "访客提交")?[0];
     crate::hooks::fire(&tx, "submit", &crate::hooks::summary(&def, &doc), json!({ "collection": collection, "id": id, "record": doc }));
     tx.commit().map_err(db)?;
     Ok(id)
@@ -261,13 +261,16 @@ pub(crate) fn check_new(conn: &Connection, def: &CollectionDef, docs: &[Value]) 
 /// together: a statement for the records, one or two for their slugs, one for the members' files they hold and,
 /// unless the collection keeps no history, two for a line of history each under `actor`. Their ids, in the order
 /// of `docs`.
-pub(crate) fn insert_live(conn: &Connection, def: &CollectionDef, docs: &[Value], owner: Option<i64>, actor: &str, note: &str) -> Result<Vec<i64>, String> {
+/// `submitted`: someone on the site added them (the admin's "N 条新" counts these), not the environment's own work.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_live(conn: &Connection, def: &CollectionDef, docs: &[Value], owner: Option<i64>, submitted: bool, actor: &str, note: &str) -> Result<Vec<i64>, String> {
     use crate::db::Value as Sql;
     if docs.is_empty() {
         return Ok(vec![]);
     }
     let texts: Vec<String> = docs.iter().map(Value::to_string).collect();
-    let rows = (0..docs.len()).map(|i| format!("(?1, ?{}, ?2, datetime('now'))", i + 3)).collect::<Vec<_>>().join(", ");
+    let at = if submitted { "datetime('now')" } else { "NULL" };
+    let rows = (0..docs.len()).map(|i| format!("(?1, ?{}, ?2, {at})", i + 3)).collect::<Vec<_>>().join(", ");
     let mut values = params![def.name, owner];
     values.extend(texts.iter().cloned().map(Sql::Text));
     let ids = returned(conn, &format!("INSERT INTO records(collection, published, owner, submitted_at) VALUES {rows} RETURNING id"), values)?;

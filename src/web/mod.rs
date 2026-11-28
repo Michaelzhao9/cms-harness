@@ -355,6 +355,10 @@ async fn login(State(app): State<Shared>, Extension(addr): Extension<Address>, p
     let lang = crate::i18n::for_visitor(&headers, None);
     // The token this browser was left the last time it logged in, if it was here before.
     let device = session::cookie_value(&headers, session::DEVICE_COOKIE);
+    // No admin has an address without an @: answered at once, no password checked.
+    if !f.email.contains('@') {
+        return page(StatusCode::UNAUTHORIZED, "login.html", json!({ "site_name": app.name(&app.read(), false), "error": session::BAD_LOGIN, "lang": lang.code(), "html_lang": lang.html() }));
+    }
     let (a, email, shown) = (app.clone(), f.email.clone(), device.clone());
     let begun = crate::auth::begin(move || session::login_begin_known(&a.conn(), &email, &client, shown.as_deref())).await;
     let done = match begun {

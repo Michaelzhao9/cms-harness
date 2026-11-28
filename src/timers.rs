@@ -170,7 +170,10 @@ pub fn set(conn: &Connection, actor: &Actor, mut timer: Timer, note: &str) -> Re
         None => timers.push(timer),
     }
     save(conn, actor, &timers, note)?;
-    Ok(list(conn)?.as_array().into_iter().flatten().find(|t| t["name"] == name.as_str()).cloned().unwrap_or(Value::Null))
+    let mut out = list(conn)?.as_array().into_iter().flatten().find(|t| t["name"] == name.as_str()).cloned().unwrap_or(Value::Null);
+    // Where it goes to be published: all timers are one setting.
+    out["publish_target"] = serde_json::json!(format!("setting:{KEY}"));
+    Ok(out)
 }
 
 /// Removes a timer: a draft, and it keeps running until that is published.

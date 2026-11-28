@@ -1,5 +1,5 @@
-use argon2::password_hash::{rand_core::OsRng as SaltRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::Argon2;
+use argon2::password_hash::{rand_core::OsRng as SaltRng, Output, PasswordHash, SaltString};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use rand::{rngs::OsRng, Rng, RngCore};
 use crate::db::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -48,17 +48,51 @@ pub static HASHING: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> 
     std::sync::Arc::new(tokio::sync::Semaphore::new(n))
 });
 
+/// Argon2's working memory (about 19 MiB a run), made once and used again: memory a run frees is not always given
+/// back to the system (glibc keeps it in the arena of whichever thread ran it), so a stream of logins on many
+/// threads grew a server's memory without bound. Never more are kept than may run at once (`HASHING` and
+/// `HASHING_KNOWN`).
+static MEMORY: std::sync::Mutex<Vec<Vec<Block>>> = std::sync::Mutex::new(Vec::new());
+const KEPT: usize = 10;
+
+fn with_memory<T>(blocks: usize, run: impl FnOnce(&mut [Block]) -> T) -> T {
+    let found = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).pop().filter(|m| m.len() >= blocks);
+    let mut memory = found.unwrap_or_else(|| vec![Block::default(); blocks]);
+    let out = run(&mut memory[..blocks]);
+    let mut kept = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.len() < KEPT {
+        kept.push(memory);
+    }
+    out
+}
+
 pub fn hash_password(password: &str) -> String {
-    Argon2::default()
-        .hash_password(password.as_bytes(), &SaltString::generate(&mut SaltRng))
-        .expect("argon2 hashing with default params cannot fail")
-        .to_string()
+    let (params, salt) = (Params::default(), SaltString::generate(&mut SaltRng));
+    let mut raw = [0u8; 64];
+    let salt_bytes = salt.decode_b64(&mut raw).expect("a salt just made decodes");
+    let mut out = vec![0u8; Params::DEFAULT_OUTPUT_LEN];
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params.clone());
+    with_memory(params.block_count(), |m| argon.hash_password_into_with_memory(password.as_bytes(), salt_bytes, &mut out, m)).expect("argon2 with default params cannot fail");
+    let output = Output::new(&out).expect("the default output length is valid");
+    format!("$argon2id$v=19$m={},t={},p={}${}${output}", params.m_cost(), params.t_cost(), params.p_cost(), salt.as_str())
 }
 
 pub fn verify_password(hash: &str, password: &str) -> bool {
-    PasswordHash::new(hash)
-        .map(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
-        .unwrap_or(false)
+    let Ok(h) = PasswordHash::new(hash) else { return false };
+    let (Ok(algorithm), Ok(params)) = (Algorithm::try_from(h.algorithm), Params::try_from(&h)) else { return false };
+    let version = match h.version.map(Version::try_from) {
+        None => Version::V0x13,
+        Some(Ok(v)) => v,
+        Some(Err(_)) => return false,
+    };
+    let (Some(salt), Some(expected)) = (h.salt, h.hash) else { return false };
+    let mut raw = [0u8; 64];
+    let Ok(salt) = salt.decode_b64(&mut raw) else { return false };
+    let mut out = vec![0u8; expected.len()];
+    let argon = Argon2::new(algorithm, version, params.clone());
+    let done = with_memory(params.block_count(), |m| argon.hash_password_into_with_memory(password.as_bytes(), salt, &mut out, m));
+    // `Output` compares in constant time.
+    done.is_ok() && Output::new(&out).is_ok_and(|o| o == expected)
 }
 
 /// Failed logins one client address may make in 15 minutes, whatever emails it tries: after that it is locked out.
@@ -282,5 +316,29 @@ pub fn revoke_key(conn: &Connection, id: i64) -> Result<(), String> {
         Ok(0) => Err(format!("密钥 {id} 不存在，请检查密钥编号。")),
         Ok(_) => Ok(()),
         Err(e) => Err(format!("吊销密钥 {id} 失败：{e}")),
+    }
+}
+
+#[cfg(test)]
+mod hashing {
+    use super::*;
+    use argon2::password_hash::{PasswordHasher, PasswordVerifier};
+
+    #[test]
+    fn hashes_made_with_kept_memory_are_the_standard_ones_both_ways() {
+        let ours = hash_password("correct horse");
+        assert!(ours.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"), "{ours}");
+        assert!(verify_password(&ours, "correct horse") && !verify_password(&ours, "wrong"));
+        let parsed = PasswordHash::new(&ours).unwrap();
+        assert!(Argon2::default().verify_password(b"correct horse", &parsed).is_ok(), "the library reads ours");
+        // A hash stored before, made the library's own way, still lets its owner in.
+        let theirs = Argon2::default().hash_password(b"battery staple", &SaltString::generate(&mut SaltRng)).unwrap().to_string();
+        assert!(verify_password(&theirs, "battery staple") && !verify_password(&theirs, "battery"));
+        assert!(!verify_password("not a hash", "x"));
+        // The memory is kept for the next run, never more than may run at once.
+        for _ in 0..12 {
+            verify_password(&ours, "x");
+        }
+        assert!(MEMORY.lock().unwrap().len() <= KEPT);
     }
 }

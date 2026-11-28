@@ -512,8 +512,22 @@ fn stored(conn: &Connection, def: &CollectionDef, id: i64) -> Result<Option<Live
     .map_err(db)
 }
 
+/// A record of `def` as the drafts have it (its draft, else its live copy), for a trial run's `get`.
+fn drafted(conn: &Connection, def: &CollectionDef, id: i64) -> Result<Option<Live>, String> {
+    conn.query_row(
+        "SELECT coalesce(draft, published), draft, version, updated_at FROM records WHERE id = ?1 AND collection = ?2 AND coalesce(draft, published) IS NOT NULL AND draft_deleted = 0",
+        params![id, def.name],
+        |r| Ok(Live { text: r.get(0)?, draft: r.get(1)?, version: r.get(2)?, updated_at: r.get(3)? }),
+    )
+    .optional()
+    .map_err(db)
+}
+
 /// One data call from the script. Writes are live at once, checked like any write, and recorded under `actor`.
-fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: bool, actor: &str, owner: Option<i64>) -> Result<Value, String> {
+/// `timer`: the environment called it, not someone on the site. A trial run (`dry`) reads the drafts, as the
+/// site will be once they are published.
+#[allow(clippy::too_many_arguments)]
+fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: bool, actor: &str, owner: Option<i64>, timer: bool) -> Result<Value, String> {
     // Members are not a collection. Who a member is stays theirs; the attributes a builder gave them are what a
     // function may set, under the checks of the admin's `set_member_data`.
     if matches!(op, "member" | "set_member") {
@@ -546,10 +560,10 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
             let item = query::Row::item;
             // `total: false`: no count, only whether more come after this page.
             if o["total"] == json!(false) {
-                let (rows, more) = query::page(conn, &def, &q, true)?;
+                let (rows, more) = query::page(conn, &def, &q, !dry)?;
                 return Ok(json!({ "items": rows.into_iter().map(item).collect::<Vec<_>>(), "more": more }));
             }
-            let (rows, total) = query::run(conn, &def, &q, true)?;
+            let (rows, total) = query::run(conn, &def, &q, !dry)?;
             let more = q.offset + (rows.len() as i64) < total;
             Ok(json!({ "items": rows.into_iter().map(item).collect::<Vec<_>>(), "total": total, "more": more }))
         }
@@ -570,9 +584,9 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
             };
             let size = |k: &str| o[k].as_u64().map(|n| n as usize);
             let t = query::Totals { group_by: o["group_by"].as_str().map(String::from), sum: names("sum"), avg: names("avg"), min: names("min"), max: names("max"), group_limit: size("group_limit"), group_offset: size("group_offset") };
-            query::totals(conn, &def, &q, true, &t)
+            query::totals(conn, &def, &q, !dry, &t)
         }
-        "get" => Ok(match stored(conn, &def, id_of(&args[1])?)? {
+        "get" => Ok(match if dry { drafted(conn, &def, id_of(&args[1])?)? } else { stored(conn, &def, id_of(&args[1])?)? } {
             Some(live) => {
                 let mut item = project(&def, &serde_json::from_str(&live.text).unwrap_or(Value::Null));
                 item["id"] = args[1].clone();
@@ -617,11 +631,11 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
                 return Err(if many.is_some() { format!("第 {} 条：{e}", i + 1) } else { e });
             }
             if many.is_none() {
-                return access::insert_live(conn, &def, &docs, owner, actor, "函数写入").map(|ids| json!(ids[0]));
+                return access::insert_live(conn, &def, &docs, owner, !timer, actor, "函数写入").map(|ids| json!(ids[0]));
             }
             // The savepoint around a data call is kept whatever the call answers: a list's writes need one of their own.
             let all = conn.savepoint("hc_fn_many").map_err(db)?;
-            let ids = access::insert_live(conn, &def, &docs, owner, actor, "函数写入")?;
+            let ids = access::insert_live(conn, &def, &docs, owner, !timer, actor, "函数写入")?;
             all.release().map_err(db)?;
             Ok(json!(ids))
         }
@@ -766,7 +780,7 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                             conn.stop_at(Some(deadline)).map_err(db)?;
                             // On Postgres a statement that fails spoils everything up to the nearest savepoint.
                             let one = conn.savepoint("hc_fn_call").map_err(db)?;
-                            let out = data_call(conn, uploads, &op, &a, dry, &actor, owner);
+                            let out = data_call(conn, uploads, &op, &a, dry, &actor, owner, call.timer.is_some());
                             match one.release() {
                                 Ok(()) => out,
                                 Err(e) => out.and(Err(db(e))),

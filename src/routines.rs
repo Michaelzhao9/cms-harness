@@ -100,7 +100,7 @@ pub fn set(conn: &Connection, actor: &Actor, mut r: Routine, note: &str) -> Resu
     }
     all.push(r.clone());
     save(conn, actor, &all, note)?;
-    Ok(json!({ "name": r.name, "status": "draft" }))
+    Ok(json!({ "name": r.name, "status": "draft", "publish_target": format!("setting:{KEY}") }))
 }
 
 pub fn delete(conn: &Connection, actor: &Actor, name: &str, note: &str) -> Result<Value, String> {

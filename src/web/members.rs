@@ -74,6 +74,11 @@ async fn enter(app: &Shared, which: &str, f: &AccountForm, who: String, device: 
     fn failed<T>(e: tokio::task::JoinError) -> Option<Result<T, String>> {
         Some(Err(format!("服务器内部错误：{e}")))
     }
+    // No account has an address without an @ (sign-up checks it): such a login is answered at once, with no
+    // password checked, and says nothing about anyone.
+    if which == "login" && !email.contains('@') {
+        return Some(Err(members::BAD_LOGIN.into()));
+    }
     // A login is counted first; when many addresses are guessing at its email it then waits its turn, holding
     // no lock and no thread.
     let mut begun = None;
