@@ -218,3 +218,35 @@ async fn a_member_login_leaves_a_token_as_a_cookie_or_in_the_answer() {
     assert_eq!(status, StatusCode::OK, "the client that was here before");
     assert!(answer["token"].is_string() && answer.get("device").is_none(), "{answer}");
 }
+
+/// The owner getting in, from a browser known or not, takes nobody else's place: the guessers' line at the email
+/// stays as full as they made it, so each of the owner's logins does not hand them a fresh run of fast guesses.
+#[test]
+fn a_login_that_gets_in_leaves_the_guessers_where_they_were() {
+    let conn = store();
+    let device = admin_with_a_browser(&conn, "a@test");
+    flood_admin(&conn, "a@test");
+    let attempt = session::login_begin_known(&conn, "a@test", "9.9.9.9", Some(&device)).unwrap();
+    session::login_finish(&conn, "a@test", attempt, true, "zh").unwrap();
+    assert_eq!(session::login_begin(&conn, "a@test", "6.6.6.6").err(), Some(auth::BUSY.to_string()), "an admin's login");
+
+    members::signup(&conn, "m@example.com", "long-enough-1", "小王", "9.9.9.9").unwrap();
+    for i in 0..200 {
+        match members::login_begin(&conn, "m@example.com", &format!("7.7.{}.{}", i / 5, i % 5)) {
+            Ok(attempt) if i < 50 => drop(members::login_finish(&conn, "m@example.com", attempt, false)),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    // The member from a browser never seen before still waits in the line, and gets in after their turn.
+    let attempt = loop {
+        match members::login_begin(&conn, "m@example.com", "9.9.9.9") {
+            Ok(a) => break a,
+            Err(e) => assert_eq!(e, auth::BUSY),
+        }
+        conn.execute("UPDATE member_attempts SET at = datetime(at, '-3 seconds') WHERE key = 'login:email:m@example.com'", []).unwrap();
+    };
+    members::login_finish(&conn, "m@example.com", attempt, true).unwrap();
+    let after = members::login_begin(&conn, "m@example.com", "6.6.6.6");
+    assert!(after.as_ref().map_or(true, |a| !a.wait.is_zero()), "a stranger is still slowed after the member got in");
+}

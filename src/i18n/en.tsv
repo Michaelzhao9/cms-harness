@@ -277,7 +277,8 @@ GitHub 文件夹、zip 或 SKILL.md 的链接	Link to a GitHub folder, a zip or 
 “{}”不接受提交。	“{}” does not accept submissions.
 提交的内容太长了。	The submission is too long.
 访客	Visitor
-提交太频繁，请过一会儿再试。	Too many submissions. Please try again later.
+提交太频繁：每分钟最多 {} 次，请过一会儿再试。	Too many submissions: at most {} a minute. Please try again shortly.
+提交太频繁：每小时最多 {} 次，请过一会儿再试。	Too many submissions: at most {} an hour. Please try again later.
 填写的内容	The value
 “{}”这个值已经有人用过了。	“{}”: this value is already taken.
 “{}”选的内容不存在。	“{}”: the selected item does not exist.

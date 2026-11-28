@@ -78,11 +78,14 @@ within a week.
   nothing in the admin or the API's write tools.
 - Passwords: 10+ characters, Argon2id. Failed logins are limited as for admins: 5 per client address in 15 minutes,
   and an email is slowed past 50, never locked, so one member cannot be kept out by another who knows their email.
+  The owner getting in does not empty the email's line: each of their logins would otherwise hand the guessers a
+  fresh run of fast tries. The line empties by itself within a quarter of an hour.
   A member's browser that logged in before is known the same way (`hc_member_device`, `HttpOnly`, `SameSite=Lax`);
   a client without cookies gets the token as `device` in the login answer and sends it back. Disabling a member
   forgets their browsers.
-  Also 10 sign-ups per client per hour, 20 public submissions per client and 60 per member per hour. Disabling a
-  member ends their sessions.
+  Also 10 sign-ups per client per hour and 20 public submissions per client per hour. A member, who signed up and
+  can be disabled, writes (adds, changes, removes) up to 120 times a minute and 2000 an hour, enough for a class
+  graded at a sitting or a chat, not for a flood. Disabling a member ends their sessions.
 - A logged-in member who asks the content API for a collection they may not read gets 403; a visitor gets 401.
 - Read rules are enforced on the server for the content API and the built-in site: another member's `owner` record is
   a 404; members-only data is empty for visitors.
