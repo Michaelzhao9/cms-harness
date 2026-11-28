@@ -3,7 +3,13 @@
 //! A picture is not always kept as it came. A phone's photo is stored upright, without its EXIF (where and when it
 //! was taken), no larger than a screen shows, and compressed; a photo saved as a PNG becomes a JPEG. Small
 //! pictures, pictures you can see through, GIFs and PDFs are kept byte for byte.
+//!
+//! A file a member uploads is theirs: kept apart under `uploads/m/`, at `/uploads/m/<name>`, and opened only for
+//! them, an admin, a key, and whoever may read a live record that holds it (`file_uses`). Its name comes from the
+//! member and the bytes, so the same file from two members is two files, and no one learns from a name that
+//! someone else has one.
 
+use crate::db::OptionalExtension;
 use crate::App;
 use image::{DynamicImage, ImageDecoder, ImageEncoder};
 use sha2::{Digest, Sha256};
@@ -161,6 +167,14 @@ pub fn for_model(bytes: &[u8]) -> Option<(&'static str, Vec<u8>)> {
 
 /// Validates and stores the bytes; returns `/uploads/<name>`. The claimed filename is only used in messages.
 pub fn store_upload(app: &App, filename: &str, bytes: &[u8]) -> Result<String, String> {
+    let (bytes, ext) = checked(filename, bytes)?;
+    let name = format!("{}.{ext}", &hex::encode(Sha256::digest(&bytes))[..32]);
+    put(&app.data_dir.join("uploads"), &name, filename, &bytes)?;
+    Ok(format!("/uploads/{name}"))
+}
+
+/// What is kept of an upload, once it is known to be one of the accepted formats within the limits: (bytes, extension).
+fn checked(filename: &str, bytes: &[u8]) -> Result<(Vec<u8>, &'static str), String> {
     if bytes.is_empty() {
         return Err(format!("“{filename}”是空文件：请上传有内容的文件。"));
     }
@@ -176,13 +190,14 @@ pub fn store_upload(app: &App, filename: &str, bytes: &[u8]) -> Result<String, S
             .map_err(|e| format!("无法读取图片“{filename}”的尺寸，文件可能已损坏：{e}。"))?;
         check_pixels(w, h).map_err(|e| format!("“{filename}”：{e}"))?;
     }
-    let made = kept(bytes, ext);
-    let (bytes, ext) = made.as_ref().map_or((bytes, ext), |(b, e)| (b.as_slice(), *e));
-    let name = format!("{}.{ext}", &hex::encode(Sha256::digest(bytes))[..32]);
-    let dir = app.data_dir.join("uploads");
+    Ok(kept(bytes, ext).unwrap_or_else(|| (bytes.to_vec(), ext)))
+}
+
+/// Writes `bytes` as `dir/name`, unless a file of that name (named by its content) is there already.
+fn put(dir: &Path, name: &str, filename: &str, bytes: &[u8]) -> Result<(), String> {
     let io = |e: std::io::Error| format!("保存文件“{filename}”失败：{e}。");
-    crate::store::private_dir(&dir).map_err(io)?;
-    let dest = dir.join(&name);
+    crate::store::private_dir(dir).map_err(io)?;
+    let dest = dir.join(name);
     if !dest.exists() {
         // Write under a temporary name, then rename, so a half-written file is never served.
         // A random suffix keeps two simultaneous uploads of the same file from sharing a temporary file.
@@ -190,7 +205,110 @@ pub fn store_upload(app: &App, filename: &str, bytes: &[u8]) -> Result<String, S
         std::fs::write(&tmp, bytes).map_err(io)?;
         std::fs::rename(&tmp, &dest).map_err(io)?;
     }
-    Ok(format!("/uploads/{name}"))
+    Ok(())
+}
+
+/// Where members' files are, inside the uploads folder, and the address they are opened at.
+pub const MEMBER_DIR: &str = "m";
+pub const MEMBER_PREFIX: &str = "/uploads/m/";
+/// What one member may keep, and upload in a day.
+const MEMBER_BYTES: i64 = 200 * 1024 * 1024;
+const MEMBER_PER_DAY: i64 = 100;
+/// A member's file that no live record holds after this long is removed.
+const UNUSED_FOR: &str = "-1 day";
+/// The start of the message a member over their quota gets: the site answers 429 to it.
+pub const QUOTA: &str = "上传太多了";
+
+/// Stores a file member `member` uploads; returns `/uploads/m/<name>`. The writer is taken only to write it down:
+/// working on a large picture takes a while, and every other write would wait.
+// ponytail: two uploads at the same moment are both measured against the quota before either is counted; count
+// inside the insert if a member ever gets past it that way by much.
+pub fn store_member_upload(app: &App, member: i64, filename: &str, bytes: &[u8]) -> Result<String, String> {
+    let db = |e: crate::db::Error| format!("读取数据库失败：{e}");
+    let (today, total): (i64, i64) = app
+        .read()
+        .query_row(
+            "SELECT count(CASE WHEN created_at > datetime('now', '-1 day') THEN 1 END), coalesce(sum(bytes), 0) FROM member_files WHERE member_id = ?1",
+            [member],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(db)?;
+    if today >= MEMBER_PER_DAY {
+        return Err(format!("{QUOTA}：一天最多上传 {MEMBER_PER_DAY} 个文件，请明天再传。"));
+    }
+    let (bytes, ext) = checked(filename, bytes)?;
+    if total + bytes.len() as i64 > MEMBER_BYTES {
+        return Err(format!("{QUOTA}：每个会员的文件一共最多 {} MB，删掉不用的记录里的文件后再传。", MEMBER_BYTES >> 20));
+    }
+    let mut hash = Sha256::new();
+    hash.update(format!("member:{member}:"));
+    hash.update(&bytes);
+    let name = format!("{}.{ext}", &hex::encode(hash.finalize())[..32]);
+    put(&app.data_dir.join("uploads").join(MEMBER_DIR), &name, filename, &bytes)?;
+    // The same file again is the one already there, counted once.
+    app.conn()
+        .execute("INSERT INTO member_files(name, member_id, bytes) VALUES (?1, ?2, ?3) ON CONFLICT(name) DO NOTHING", crate::db::params![name, member, bytes.len() as i64])
+        .map_err(db)?;
+    Ok(format!("{MEMBER_PREFIX}{name}"))
+}
+
+/// The names of members' files a text mentions (`/uploads/m/<name>`), wherever in it: a media field, or a picture
+/// in rich text.
+pub fn member_files_in(text: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = text
+        .match_indices(MEMBER_PREFIX)
+        .filter_map(|(at, _)| {
+            let rest = &text[at + MEMBER_PREFIX.len()..];
+            let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.')).unwrap_or(rest.len());
+            known(&rest[..end]).map(|_| &rest[..end])
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Writes down which members' files the live record `id` holds now (`doc`, its live content as stored; `None`
+/// when it is not live any more). Whoever may read the record may open them.
+pub fn note_uses(conn: &crate::db::Connection, id: i64, doc: Option<&str>) -> Result<(), String> {
+    let db = |e: crate::db::Error| format!("读取数据库失败：{e}");
+    conn.execute("DELETE FROM file_uses WHERE record = ?1", [id]).map_err(db)?;
+    for name in doc.map(member_files_in).unwrap_or_default() {
+        conn.execute("INSERT INTO file_uses(name, record) VALUES (?1, ?2) ON CONFLICT DO NOTHING", crate::db::params![name, id]).map_err(db)?;
+    }
+    Ok(())
+}
+
+/// Removes members' files that no live record has held for a day. Returns how many went.
+// ponytail: a file only a draft holds (an admin who put a member's file in a draft) counts as unused; count drafts
+// in `note_uses` too if that ever matters.
+pub fn sweep(app: &App) -> Result<usize, String> {
+    let db = |e: crate::db::Error| format!("读取数据库失败：{e}");
+    let conn = app.conn();
+    let names: Vec<String> = conn
+        .prepare(&format!(
+            "SELECT name FROM member_files f WHERE created_at < datetime('now', '{UNUSED_FOR}')
+             AND NOT EXISTS (SELECT 1 FROM file_uses u JOIN records r ON r.id = u.record WHERE u.name = f.name AND r.published IS NOT NULL)"
+        ))
+        .map_err(db)?
+        .query_map([], |r| r.get(0))
+        .map_err(db)?
+        .collect::<Result<_, _>>()
+        .map_err(db)?;
+    let dir = app.data_dir.join("uploads").join(MEMBER_DIR);
+    for name in &names {
+        let _ = std::fs::remove_file(dir.join(name));
+        conn.execute("DELETE FROM member_files WHERE name = ?1", [name]).map_err(db)?;
+        conn.execute("DELETE FROM file_uses WHERE name = ?1", [name]).map_err(db)?;
+    }
+    Ok(names.len())
+}
+
+/// A member's file: (its owner, bytes, content type), when there is one by that name.
+pub fn read_member_file(app: &App, conn: &crate::db::Connection, name: &str) -> Option<(i64, Vec<u8>, &'static str)> {
+    let ct = known(name)?;
+    let owner: i64 = conn.query_row("SELECT member_id FROM member_files WHERE name = ?1", [name], |r| r.get(0)).ok()?;
+    Some((owner, std::fs::read(app.data_dir.join("uploads").join(MEMBER_DIR).join(name)).ok()?, ct))
 }
 
 /// The content type of a stored file's name; only `<32 lowercase hex>.<ext>` is one.
@@ -216,7 +334,11 @@ pub fn check_fields(uploads: &Path, def: &crate::schema::CollectionDef, data: &s
         for path in all.iter().filter_map(|v| v.as_str()) {
             // A width asked for after the name (`?w=640`) is still that file.
             let Some(name) = path.strip_prefix("/uploads/").map(|rest| rest.split(['?', '#']).next().unwrap_or_default()) else { continue };
-            if known(name).is_none() || !uploads.join(name).is_file() {
+            let (dir, name) = match name.strip_prefix("m/") {
+                Some(own) => (uploads.join(MEMBER_DIR), own),
+                None => (uploads.to_path_buf(), name),
+            };
+            if known(name).is_none() || !dir.join(name).is_file() {
                 return Err(format!("字段“{}”里的 {path} 不存在：没有上传过这个文件，请先上传，再填上传后得到的路径。", f.name));
             }
         }
@@ -229,7 +351,16 @@ pub fn check_fields(uploads: &Path, def: &crate::schema::CollectionDef, data: &s
 /// (One that is not live, or takes no writes, is the write's own to refuse.)
 // ponytail: asked before `access` decides who may write, because the uploads folder is not known there; move it
 // behind `normalize` in `access::submit` and `access::update` when those take the folder.
-pub fn check_sent(app: &App, conn: &crate::db::Connection, collection: &str, data: &serde_json::Value) -> Result<(), String> {
+/// A member's file in what they send must be one of their own (`member`; a visitor has none), in any field: whoever
+/// may read the record may open what it holds.
+pub fn check_sent(app: &App, conn: &crate::db::Connection, collection: &str, data: &serde_json::Value, member: Option<i64>) -> Result<(), String> {
+    let text = data.to_string();
+    for name in member_files_in(&text) {
+        let owner: Option<i64> = conn.query_row("SELECT member_id FROM member_files WHERE name = ?1", [name], |r| r.get(0)).optional().map_err(|e| format!("读取数据库失败：{e}"))?;
+        if owner.is_none() || owner != member {
+            return Err(format!("{MEMBER_PREFIX}{name} 不存在：没有上传过这个文件，请先上传，再填上传后得到的路径。"));
+        }
+    }
     match crate::changes::live_def(conn, collection) {
         Ok(def) if def.access.create != crate::schema::Create::None || def.access.create_rule.is_some() || def.access.update.is_some() => check_fields(&app.data_dir.join("uploads"), &def, data),
         _ => Ok(()),
@@ -244,7 +375,12 @@ pub fn info(app: &App, name: &str) -> Option<(u32, u32, u64)> {
 /// What an upload answers with: where the file is and, for a picture, what was kept of it (which for a photo is not
 /// what was sent: upright, within the size limit, compressed).
 pub fn stored(app: &App, path: String) -> serde_json::Value {
-    match info(app, path.trim_start_matches("/uploads/")) {
+    let name = path.trim_start_matches("/uploads/");
+    let found = match name.strip_prefix("m/") {
+        Some(own) => size_in(&app.data_dir.join("uploads").join(MEMBER_DIR), own),
+        None => info(app, name),
+    };
+    match found {
         Some((width, height, bytes)) => serde_json::json!({ "path": path, "width": width, "height": height, "bytes": bytes }),
         None => serde_json::json!({ "path": path }),
     }

@@ -273,6 +273,37 @@ pub async fn api(
     }
 }
 
+/// `POST /api/v1/members/upload`: a logged-in member's file, in a multipart field named `file`. It is theirs:
+/// see `media`'s word on members' files for who may open it.
+pub async fn upload(State(app): State<Shared>, headers: HeaderMap, form: axum::extract::Multipart) -> Response {
+    let token = session_token(&headers);
+    let a = app.clone();
+    let who = tokio::task::spawn_blocking(move || {
+        let conn = a.read();
+        members::login_enabled(&conn, false).then(|| token.and_then(|t| members::from_token(&conn, &t)).map(|m| m.id))
+    })
+    .await
+    .ok()
+    .flatten();
+    let member = match who {
+        None => return not_found(),
+        Some(None) => return (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": members::NOT_LOGGED_IN }))).into_response(),
+        Some(Some(id)) => id,
+    };
+    let (name, bytes) = match crate::api::one_file(form).await {
+        Ok(f) => f,
+        Err(refused) => return *refused,
+    };
+    let done = tokio::task::spawn_blocking(move || crate::media::store_member_upload(&app, member, &name, &bytes).map(|path| crate::media::stored(&app, path))).await;
+    match done.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(kept) => Json(json!({ "ok": true, "result": kept })).into_response(),
+        Err(e) => {
+            let status = if e.starts_with(crate::media::QUOTA) { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::BAD_REQUEST };
+            (status, Json(json!({ "ok": false, "error": e }))).into_response()
+        }
+    }
+}
+
 pub async fn me(State(app): State<Shared>, headers: HeaderMap) -> Response {
     let token = session_token(&headers);
     let found = tokio::task::spawn_blocking(move || {
@@ -314,7 +345,8 @@ pub async fn submit_form(
             crate::access::Viewer::Member(id) => crate::access::Submitter::Member(id),
             _ => crate::access::Submitter::Public(who_client),
         };
-        crate::media::check_sent(&a, &conn, &collection, &data)?;
+        let member = match who { crate::access::Submitter::Member(id) => Some(id), _ => None };
+        crate::media::check_sent(&a, &conn, &collection, &data, member)?;
         crate::access::submit(&conn, &collection, &data, &who)
     })
     .await

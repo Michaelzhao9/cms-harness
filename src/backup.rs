@@ -43,12 +43,14 @@ fn write_zip(db: &Path, uploads: &Path, out: impl Write + Seek) -> Result<(), St
     std::io::copy(&mut std::fs::File::open(db).map_err(|e| fail(&e))?, &mut zip).map_err(|e| fail(&e))?;
     // Uploads are already compressed images and PDFs: stored as they are.
     let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(true);
-    if let Ok(entries) = std::fs::read_dir(uploads) {
+    // The site's files, then members' own (`uploads/m/`).
+    for (dir, under) in [(uploads.to_path_buf(), String::new()), (uploads.join(crate::media::MEMBER_DIR), format!("{}/", crate::media::MEMBER_DIR))] {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         let mut names: Vec<String> = entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| upload_name_ok(n)).collect();
         names.sort();
         for name in names {
-            zip.start_file(format!("uploads/{name}"), stored).map_err(|e| fail(&e))?;
-            std::io::copy(&mut std::fs::File::open(uploads.join(&name)).map_err(|e| fail(&e))?, &mut zip).map_err(|e| fail(&e))?;
+            zip.start_file(format!("uploads/{under}{name}"), stored).map_err(|e| fail(&e))?;
+            std::io::copy(&mut std::fs::File::open(dir.join(&name)).map_err(|e| fail(&e))?, &mut zip).map_err(|e| fail(&e))?;
         }
     }
     zip.finish().map_err(|e| fail(&e))?;
@@ -59,6 +61,11 @@ fn write_zip(db: &Path, uploads: &Path, out: impl Write + Seek) -> Result<(), St
 fn upload_name_ok(name: &str) -> bool {
     let Some((stem, ext)) = name.split_once('.') else { return false };
     !stem.is_empty() && stem.len() <= 64 && stem.bytes().all(|b| b.is_ascii_hexdigit()) && (1..=5).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// An upload's name in an archive, under `uploads/`: the site's own, or a member's under `m/`.
+fn kept_name(name: &str) -> bool {
+    upload_name_ok(name) || name.strip_prefix(&format!("{}/", crate::media::MEMBER_DIR)).is_some_and(upload_name_ok)
 }
 
 fn rand_suffix() -> String {
@@ -91,12 +98,12 @@ pub fn unpack(bytes: &[u8], db_path: &Path, data_dir: &Path) -> Result<Unpacked,
         total = total.saturating_add(f.size());
         let name = f.name().map_err(|e| bad(&e))?.to_string();
         let name = name.as_str();
-        let ok = name == "harness.db" || name == "backup.json" || name == "uploads/" || name.strip_prefix("uploads/").is_some_and(upload_name_ok);
+        let ok = name == "harness.db" || name == "backup.json" || name == "uploads/" || name.strip_prefix("uploads/").is_some_and(kept_name);
         if !ok {
             return Err(format!("备份里有不认识的文件“{name}”：这不是 CMS Harness 导出的备份。"));
         }
         has_db |= name == "harness.db";
-        if let Some(u) = name.strip_prefix("uploads/").filter(|u| upload_name_ok(u)) {
+        if let Some(u) = name.strip_prefix("uploads/").filter(|u| kept_name(u)) {
             upload_names.push(u.to_string());
         }
     }
@@ -131,7 +138,7 @@ pub fn unpack(bytes: &[u8], db_path: &Path, data_dir: &Path) -> Result<Unpacked,
         return Err(e);
     }
     let uploads = data_dir.join("uploads");
-    crate::store::private_dir(&uploads).map_err(|e| format!("创建上传目录失败：{e}"))?;
+    crate::store::private_dir(&uploads.join(crate::media::MEMBER_DIR)).map_err(|e| format!("创建上传目录失败：{e}"))?;
     for name in upload_names {
         let to = uploads.join(&name);
         if !to.exists() {

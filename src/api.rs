@@ -113,7 +113,8 @@ async fn submit(State(app): State<Shared>, Path(c): Path<String>, peer: Option<a
             crate::access::Viewer::Member(id) => crate::access::Submitter::Member(id),
             _ => crate::access::Submitter::Public(client),
         };
-        crate::media::check_sent(&app, &conn, &c, &data)?;
+        let member = match who { crate::access::Submitter::Member(id) => Some(id), _ => None };
+        crate::media::check_sent(&app, &conn, &c, &data, member)?;
         crate::access::submit(&conn, &c, &data, &who)
     })
     .await;
@@ -138,7 +139,8 @@ async fn change(State(app): State<Shared>, Path((c, id)): Path<(String, String)>
     };
     let a = app.clone();
     written(app, id, peer, h, move |conn, id, who| {
-        crate::media::check_sent(&a, conn, &c, &data).map_err(|e| (crate::access::Refusal::Invalid, e))?;
+        let member = match who { crate::access::Submitter::Member(id) => Some(*id), _ => None };
+        crate::media::check_sent(&a, conn, &c, &data, member).map_err(|e| (crate::access::Refusal::Invalid, e))?;
         crate::access::update(conn, &c, id, &data, who)
     })
     .await
@@ -307,7 +309,10 @@ fn expand_item(conn: &Connection, def: &crate::schema::CollectionDef, item: &mut
     Ok(())
 }
 
-async fn serve(State(app): State<Shared>, Path(name): Path<String>, Query(p): Params) -> Response {
+async fn serve(State(app): State<Shared>, Path(name): Path<String>, Query(p): Params, h: HeaderMap) -> Response {
+    if let Some(own) = name.strip_prefix(&format!("{}/", media::MEMBER_DIR)) {
+        return member_file(app, own.to_string(), h).await;
+    }
     // `?w=640`: a copy no wider than that (one of media::WIDTHS); anything else is the original.
     let width = p.iter().find(|(k, _)| k == "w").and_then(|(_, v)| v.parse::<u32>().ok());
     let found = tokio::task::spawn_blocking(move || match width {
@@ -331,8 +336,53 @@ async fn serve(State(app): State<Shared>, Path(name): Path<String>, Query(p): Pa
     resp
 }
 
+/// `/uploads/m/<name>`: a member's file, for them, an admin, a key, or whoever may read a live record that holds
+/// it. Anyone else is told it is not there, as for a name that never was.
+async fn member_file(app: Shared, name: String, h: HeaderMap) -> Response {
+    let key = bearer(&h);
+    let token = crate::web::members::session_token(&h);
+    let found = tokio::task::spawn_blocking(move || {
+        // Who is asking and what they may read is looked up, never written: a reader's work.
+        let conn = app.read();
+        let (owner, bytes, content_type) = media::read_member_file(&app, &conn, &name)?;
+        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref());
+        let open = match viewer {
+            crate::access::Viewer::Key => true,
+            crate::access::Viewer::Member(id) if id == owner => true,
+            _ if crate::web::session::from_cookie(&conn, &h).is_some() => true,
+            _ => holders(&conn, &name).into_iter().any(|(id, collection)| read_blocking(&conn, &collection, Some(id), &[], viewer).1.is_ok()),
+        };
+        open.then_some((bytes, content_type))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((bytes, content_type)) = found else {
+        return error_response(StatusCode::NOT_FOUND, "文件不存在：请检查 /uploads/ 后面的文件名。".into());
+    };
+    let mut resp = bytes.into_response();
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    // Who may open it is asked every time: nothing on the way may keep a copy for the next one asking.
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if content_type == "application/pdf" {
+        h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
+    }
+    resp
+}
+
+/// Live records that hold the member's file `name`: (id, collection).
+// ponytail: the first 20 are asked; a file put in more records than that opens for readers of those 20.
+fn holders(conn: &Connection, name: &str) -> Vec<(i64, String)> {
+    let found = conn
+        .prepare("SELECT r.id, r.collection FROM file_uses u JOIN records r ON r.id = u.record WHERE u.name = ?1 AND r.published IS NOT NULL ORDER BY r.id LIMIT 20")
+        .and_then(|mut st| st.query_map([name], |r| Ok((r.get(0)?, r.get(1)?)))?.collect());
+    found.unwrap_or_default()
+}
+
 /// `POST /api/v1/media`: one multipart field named `file`.
-async fn upload(State(app): State<Shared>, headers: HeaderMap, mut form: Multipart) -> Response {
+async fn upload(State(app): State<Shared>, headers: HeaderMap, form: Multipart) -> Response {
     let key = bearer(&headers);
     let a = app.clone();
     let authed = tokio::task::spawn_blocking(move || key.and_then(|k| actor_from_key(&a.read(), &k))).await.ok().flatten();
@@ -342,34 +392,40 @@ async fn upload(State(app): State<Shared>, headers: HeaderMap, mut form: Multipa
     if !actor.can(Scope::Write) {
         return error_response(StatusCode::FORBIDDEN, format!("“{}”没有权限上传：需要 write 权限。", actor.name));
     }
-    let bad = |e: axum::extract::multipart::MultipartError| error_response(e.status(), format!("读取上传内容失败：{}。", e.body_text()));
-    let mut file: Option<(String, Vec<u8>)> = None;
-    loop {
-        let field = match form.next_field().await {
-            Ok(Some(f)) => f,
-            Ok(None) => break,
-            Err(e) => return bad(e),
-        };
-        if field.name() != Some("file") {
-            continue;
-        }
-        if file.is_some() {
-            return error_response(StatusCode::BAD_REQUEST, "一次只能上传一个文件：请只带一个名为 file 的字段。".into());
-        }
-        let name = field.file_name().unwrap_or("upload").to_string();
-        match field.bytes().await {
-            Ok(b) => file = Some((name, b.to_vec())),
-            Err(e) => return bad(e),
-        }
-    }
-    let Some((name, bytes)) = file else {
-        return error_response(StatusCode::BAD_REQUEST, "没有收到文件：请用 multipart 表单，把文件放在名为 file 的字段里。".into());
+    let (name, bytes) = match one_file(form).await {
+        Ok(f) => f,
+        Err(refused) => return *refused,
     };
     match tokio::task::spawn_blocking(move || media::store_upload(&app, &name, &bytes).map(|path| media::stored(&app, path))).await {
         Ok(Ok(kept)) => Json(json!({ "ok": true, "result": kept })).into_response(),
         Ok(Err(e)) => error_response(StatusCode::BAD_REQUEST, e),
         Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("保存文件失败：{e}")),
     }
+}
+
+/// The one file of an upload form, in a multipart field named `file`: (the name it was sent under, its bytes).
+pub async fn one_file(mut form: Multipart) -> Result<(String, Vec<u8>), Box<Response>> {
+    let bad = |e: axum::extract::multipart::MultipartError| Box::new(error_response(e.status(), format!("读取上传内容失败：{}。", e.body_text())));
+    let mut file: Option<(String, Vec<u8>)> = None;
+    loop {
+        let field = match form.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => return Err(bad(e)),
+        };
+        if field.name() != Some("file") {
+            continue;
+        }
+        if file.is_some() {
+            return Err(Box::new(error_response(StatusCode::BAD_REQUEST, "一次只能上传一个文件：请只带一个名为 file 的字段。".into())));
+        }
+        let name = field.file_name().unwrap_or("upload").to_string();
+        match field.bytes().await {
+            Ok(b) => file = Some((name, b.to_vec())),
+            Err(e) => return Err(bad(e)),
+        }
+    }
+    file.ok_or_else(|| Box::new(error_response(StatusCode::BAD_REQUEST, "没有收到文件：请用 multipart 表单，把文件放在名为 file 的字段里。".into())))
 }
 
 // ---- tools over REST and MCP ----

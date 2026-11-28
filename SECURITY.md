@@ -79,6 +79,15 @@ within a week.
 
 - Uploads are checked by content (JPEG, PNG, GIF, WebP, PDF), stored under a content hash and served publicly. Do not
   upload files that must stay private.
+- A member's file (`POST /api/v1/members/upload`) is not public. It is kept apart (`uploads/m/`) under a name made
+  from the member and the bytes, so the same file from two members is two files and a name says nothing about who
+  else has one. It opens for its member, an admin session, a key, and whoever may read a live record that holds it,
+  asked of the record by the same read rules as the content API, every time (`Cache-Control: private, no-store`).
+  Anyone else gets the 404 of a name that never was. A member's or visitor's write may hold only that member's own
+  files, in any field, rich text included; a function, a key and the admin may put any member's file in a record,
+  and its readers then open it. A file taken out of a record stops opening for that record's readers. 200 MB and
+  100 uploads a day per member; a file no live record holds is removed a day after its upload. A static export never
+  includes members' files; a backup does.
 - Site files are validated on write (HTML templates parse, scripts transpile) and rendered with an instruction budget so
   a runaway template cannot hang the server. Rich text is cleaned of scripts and event attributes before it goes live.
 

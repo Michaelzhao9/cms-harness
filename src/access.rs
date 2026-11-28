@@ -140,6 +140,7 @@ pub fn submit(conn: &Connection, collection: &str, data: &Value, who: &Submitter
         )
         .map_err(db)?;
     crate::routes::assign(&tx, &def, id, &doc)?;
+    crate::media::note_uses(&tx, id, Some(&doc.to_string()))?;
     history(&tx, &def, &actor, id, Some(&doc.to_string()), None, "访客提交")?;
     crate::hooks::fire(&tx, "submit", &crate::hooks::summary(&def, &doc), json!({ "collection": collection, "id": id, "record": doc }));
     tx.commit().map_err(db)?;
@@ -289,6 +290,7 @@ pub fn update(conn: &Connection, collection: &str, id: i64, data: &Value, who: &
         let tx = conn.unchecked_transaction().map_err(db)?;
         tx.execute("UPDATE records SET published = ?2, draft = coalesce(?3, draft), updated_at = datetime('now') WHERE id = ?1", params![id, doc.to_string(), pending])
             .map_err(db)?;
+        crate::media::note_uses(&tx, id, Some(&doc.to_string()))?;
         history(&tx, &def, &actor, id, Some(&doc.to_string()), Some(&text), "访客修改")?;
         tx.commit().map_err(db)
     };

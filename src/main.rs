@@ -318,7 +318,15 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
             loop {
                 tick.tick().await;
                 let a = ticker.clone();
-                match tokio::task::spawn_blocking(move || cms_harness::schedule::run_due(&a.conn())).await {
+                match tokio::task::spawn_blocking(move || {
+                    // Members' files no live record has held for a day go too.
+                    if let Err(e) = cms_harness::media::sweep(&a) {
+                        eprintln!("清理会员文件出错：{e}");
+                    }
+                    cms_harness::schedule::run_due(&a.conn())
+                })
+                .await
+                {
                     Ok(Err(e)) => eprintln!("定时发布出错：{e}"),
                     Err(e) => eprintln!("定时发布出错：{e}"),
                     Ok(Ok(_)) => {}

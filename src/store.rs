@@ -24,6 +24,12 @@ CREATE TABLE IF NOT EXISTS members(id INTEGER PRIMARY KEY AUTOINCREMENT, email T
   created_at TEXT NOT NULL DEFAULT (datetime('now')), last_login TEXT);
 CREATE TABLE IF NOT EXISTS member_sessions(token_hash TEXT PRIMARY KEY, member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
   expires_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS member_files(name TEXT PRIMARY KEY, member_id INTEGER NOT NULL, bytes INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE INDEX IF NOT EXISTS member_files_member ON member_files(member_id, created_at);
+CREATE INDEX IF NOT EXISTS member_files_at ON member_files(created_at);
+CREATE TABLE IF NOT EXISTS file_uses(name TEXT NOT NULL, record INTEGER NOT NULL, PRIMARY KEY(name, record));
+CREATE INDEX IF NOT EXISTS file_uses_record ON file_uses(record);
 CREATE TABLE IF NOT EXISTS member_attempts(key TEXT NOT NULL, at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE INDEX IF NOT EXISTS member_attempts_key ON member_attempts(key, at);
 CREATE INDEX IF NOT EXISTS member_attempts_at ON member_attempts(at);

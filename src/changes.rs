@@ -1084,6 +1084,7 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
                     params![id, live],
                 )
                     .map_err(fail)?;
+                crate::media::note_uses(&tx, *id, live.as_ref().and_then(Option::as_deref))?;
                 if !s.draft_deleted {
                     released.push((*id, collection.clone()));
                 } else {
