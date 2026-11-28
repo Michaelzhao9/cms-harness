@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS hook_outbox(id INTEGER PRIMARY KEY, hook_id INTEGER N
 ";
 
 /// What a destination can ask to hear of: (event, what the settings page calls it).
-pub const EVENTS: [(&str, &str); 5] = [("submit", "有人提交了内容"), ("publish", "发布了修改"), ("member", "有新会员注册"), ("notify", "函数里的 notify()"), ("timer", "定时任务出错了")];
+pub const EVENTS: [(&str, &str); 6] = [("submit", "有人提交了内容"), ("publish", "发布了修改"), ("member", "有新会员注册"), ("notify", "函数里的 notify()"), ("timer", "定时任务出错了"), ("publish_request", "助手申请发布，等你同意")];
 
 const MAX_HOOKS: i64 = 10;
 /// How many messages may wait for one destination; more are not written down.
@@ -455,7 +455,7 @@ pub async fn run(app: Shared) {
 
 /// The settings page's part: the destinations and the events to choose from.
 pub fn section(app: &App) -> Value {
-    json!({ "list": list(&app.conn()), "events": EVENTS.map(|(k, name)| json!({ "key": k, "name": name, "on": matches!(k, "submit" | "publish" | "timer") })) })
+    json!({ "list": list(&app.conn()), "events": EVENTS.map(|(k, name)| json!({ "key": k, "name": name, "on": matches!(k, "submit" | "publish" | "timer" | "publish_request") })) })
 }
 
 #[cfg(test)]

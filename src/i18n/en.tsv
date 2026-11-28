@@ -1224,3 +1224,4 @@ Server酱	ServerChan
 Slack、Discord、Google Chat：在频道或群的设置里添加 Incoming Webhook，复制它给的地址。	Slack, Discord, Google Chat: add an incoming webhook in the channel's or space's settings and copy the address it gives.
 Teams：在频道里用「工作流」新建「收到 Teams webhook 请求时」，复制它给的地址（旧的连接器地址已经停用）。	Teams: in the channel, use Workflows to create "When a Teams webhook request is received" and copy the address it gives (the old connector addresses have been retired).
 Bark、ntfy（ntfy.sh）、Server酱、PushPlus：填它们给你的推送地址（带着你的 key、主题或 token）。	Bark, ntfy (ntfy.sh), ServerChan, PushPlus: the push address they give you (with your key, topic or token in it).
+助手申请发布，等你同意	The assistant asks to publish, waiting for you

@@ -9,6 +9,7 @@ pub mod api;
 pub mod media;
 pub mod tools;
 pub mod render;
+pub mod requests;
 pub mod rules;
 pub mod site;
 pub mod llm;

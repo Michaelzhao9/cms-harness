@@ -623,6 +623,21 @@ pub fn pending_order(conn: &Connection) -> Result<Vec<String>, String> {
     Ok(pending_targets(conn)?.iter().map(ToString::to_string).collect())
 }
 
+/// What the targets hold as drafts now, as one word: it changes whenever any of them is drafted again, discarded or
+/// marked for deletion. A publish request is approved only for the drafts it was made of.
+pub fn fingerprint(conn: &Connection, targets: &[Target]) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut names: Vec<String> = targets.iter().map(Target::to_string).collect();
+    names.sort();
+    names.dedup();
+    let mut h = Sha256::new();
+    for name in &names {
+        let (draft, deleting) = slot(conn, &Target::parse(name)?)?.map_or((None, false), |s| (s.draft, s.draft_deleted));
+        h.update(format!("{name}\u{0}{}\u{0}{deleting}\u{0}", draft.unwrap_or_default()));
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
 fn parse_doc(json: &Option<String>) -> Value {
     json.as_deref().and_then(|j| serde_json::from_str(j).ok()).unwrap_or(Value::Null)
 }
