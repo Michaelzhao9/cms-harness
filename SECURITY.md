@@ -51,8 +51,10 @@ within a week.
   approval. A request keeps a fingerprint of its drafts and is approved only for those drafts, by a person, as
   that person and with their rights; drafts changed meanwhile make it void, and one nobody decides on lapses after
   7 days. A standing approval is a click on a request card, or the admin's own words quoted by the assistant and
-  found word for word among the messages the admin typed in that conversation: text from pages, records, uploads
-  and tool results never counts, nor does anything the assistant wrote. It ends with the conversation and can be
+  found word for word among the messages the admin typed in that conversation, and saying to publish (it speaks of
+  publishing or going live, and holds nothing back: "先别发布" or "发布前给我看看" is no approval). Text from pages,
+  records, uploads and tool results never counts, nor does anything the assistant wrote, nor a routine's
+  instruction (the first message of its run is not something an admin typed then). It ends with the conversation and can be
   taken back; what was published on it carries the words in its release note.
 - Routines (an instruction the assistant carries out at set times) are set only by an admin, run as that admin with
   their permissions at the time, and stop when the admin is gone. One publishes directly only on the admin's words,
