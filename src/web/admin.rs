@@ -13,34 +13,36 @@ use crate::db::Connection;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-/// Collections (with live record count and pending flag) and their views, newest data, one query each.
+/// Collections (with record count and pending flag) and their views, newest data, one query each.
 fn nav_collections(conn: &Connection) -> crate::db::Result<Vec<Value>> {
     // Pending: the definition has a draft or a pending deletion, or any of its records does.
-    // Counted like `changes::record_count`: drafts count, tombstones do not.
-    let mut stmt = conn.prepare(
-        "SELECT c.name, json_extract(coalesce(c.draft, c.published), '$.title'),
-                sum(CASE WHEN r.published IS NOT NULL OR r.draft IS NOT NULL THEN 1 ELSE 0 END),
-                c.draft IS NOT NULL OR c.draft_deleted = 1 OR max(CASE WHEN r.draft IS NOT NULL OR r.draft_deleted = 1 THEN 1 ELSE 0 END) = 1,
+    // Every page of the admin asks this: the counts come from indexes (`changes::count_sql`), not from the records.
+    let mut stmt = conn.prepare(&format!(
+        "SELECT c.name, json_extract(coalesce(c.draft, c.published), '$.title'), {count},
+                c.draft IS NOT NULL OR c.draft_deleted = 1 OR {waiting},
                 json_extract(coalesce(c.draft, c.published), '$.group'), json_extract(coalesce(c.draft, c.published), '$.position'),
-                json_extract(coalesce(c.draft, c.published), '$.single'),
-                min(CASE WHEN r.published IS NOT NULL OR r.draft IS NOT NULL THEN r.id END)
-         FROM collections c LEFT JOIN records r ON r.collection = c.name
-         WHERE c.deleted = 0 OR c.draft IS NOT NULL
-         GROUP BY c.name ORDER BY c.name",
-    )?;
+                json_extract(coalesce(c.draft, c.published), '$.single')
+         FROM collections c WHERE c.deleted = 0 OR c.draft IS NOT NULL ORDER BY c.name",
+        count = crate::changes::count_sql("c.name"),
+        waiting = crate::changes::waiting_sql("c.name"),
+    ))?;
     let mut out: Vec<Value> = stmt
         .query_map([], |r| {
             let name: String = r.get(0)?;
             let title: Option<String> = r.get(1)?;
-            // A collection of one record (集团介绍) opens that record; a list opens the list.
-            let single = r.get::<_, Option<bool>>(6)?.unwrap_or(false);
-            let only: Option<i64> = if single { r.get(7)? } else { None };
-            let href = only.map_or_else(|| format!("/admin/c/{name}"), |id| format!("/admin/r/{id}"));
             Ok(json!({ "name": name, "title": title.unwrap_or_else(|| name.clone()), "count": r.get::<_, i64>(2)?,
                 "pending": r.get::<_, bool>(3)?, "views": [], "group": r.get::<_, Option<String>>(4)?,
-                "position": r.get::<_, Option<i64>>(5)?, "single": single, "href": href }))
+                "position": r.get::<_, Option<i64>>(5)?, "single": r.get::<_, Option<bool>>(6)?.unwrap_or(false), "href": format!("/admin/c/{name}") }))
         })?
         .collect::<crate::db::Result<_>>()?;
+    // A collection of one record (集团介绍) opens that record; a list opens the list.
+    for c in out.iter_mut().filter(|c| c["single"] == true) {
+        let only: Option<i64> =
+            conn.query_row("SELECT min(id) FROM records WHERE collection = ?1 AND (published IS NOT NULL OR draft IS NOT NULL)", [c["name"].as_str()], |r| r.get(0))?;
+        if let Some(id) = only {
+            c["href"] = json!(format!("/admin/r/{id}"));
+        }
+    }
     let mut stmt = conn.prepare(
         "SELECT name, json_extract(coalesce(draft, published), '$.title'), json_extract(coalesce(draft, published), '$.collection')
          FROM views WHERE published IS NOT NULL OR draft IS NOT NULL ORDER BY name",
