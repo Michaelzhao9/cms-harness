@@ -31,6 +31,23 @@ pub fn export(conn: &Connection, data_dir: &Path, out: impl Write + Seek) -> Res
     result
 }
 
+/// `export` for a running server, on a connection of its own as the command line has, so the writer is not held
+/// while the database is copied and zipped: SQLite copies one state of the file while the writer goes on writing,
+/// and on Postgres a reader's transaction sees one state of the database. A database in memory has the writer alone.
+pub fn export_live(app: &crate::App, out: impl Write + Seek) -> Result<(), String> {
+    let (path, more) = {
+        let conn = app.read();
+        (conn.path().map(String::from), conn.readers())
+    };
+    let own = match (path.as_deref(), more) {
+        (Some(""), _) | (None, None) => return export(&app.conn(), &app.data_dir, out),
+        // A reader cannot copy a SQLite file: `VACUUM INTO` counts as a write.
+        (Some(path), _) => Connection::open(path),
+        (None, Some(open)) => open(),
+    };
+    export(&own.map_err(|e| format!("复制数据库失败：{e}"))?, &app.data_dir, out)
+}
+
 fn write_zip(db: &Path, uploads: &Path, out: impl Write + Seek) -> Result<(), String> {
     let fail = |e: &dyn std::fmt::Display| format!("写备份失败：{e}");
     let mut zip = zip::ZipWriter::new(out);
