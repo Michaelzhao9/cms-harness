@@ -230,7 +230,7 @@ fn coll_row_required(conn: &Connection, name: &str) -> Result<CollRow, String> {
 }
 
 fn parse_def(name: &str, json: &str) -> Result<CollectionDef, String> {
-    serde_json::from_str(json).map_err(|e| format!("集合“{name}”的定义已损坏：{e}"))
+    serde_json::from_str(json).map_err(|e| format!("集合“{name}”的定义这个版本读不懂（可能是更新的版本存下的，或者已损坏）；它没有被改动：{e}"))
 }
 
 /// Draft definition if there is one, else the published one; errors if the collection is gone or pending deletion.
@@ -972,12 +972,33 @@ pub fn sync_all_indexes(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-/// (name, definition) of every collection that is live: published and not deleted.
-pub fn live_defs(conn: &Connection) -> Result<Vec<(String, CollectionDef)>, String> {
+/// A stored definition, read or not: its collection's name, and what `parse_def` made of it.
+type Stored = (String, Result<CollectionDef, String>);
+
+/// Every live collection's stored definition.
+fn stored_defs(conn: &Connection) -> Result<Vec<Stored>, String> {
     let fail = |e: crate::db::Error| format!("读取线上的集合失败：{e}");
     let mut stmt = conn.prepare("SELECT name, published FROM collections WHERE deleted = 0 AND published IS NOT NULL ORDER BY name").map_err(fail)?;
     let rows: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
-    rows.into_iter().map(|(name, json)| Ok((name.clone(), parse_def(&name, &json)?))).collect()
+    Ok(rows
+        .into_iter()
+        .map(|(name, json)| {
+            let def = parse_def(&name, &json);
+            (name, def)
+        })
+        .collect())
+}
+
+/// (name, definition) of every collection that is live (published and not deleted) and that this version can
+/// read. One it cannot read (a later version stored it, and this program came back) is left out, not an error:
+/// whatever looks at every collection at once goes on with the rest, and `unread_defs` names what was left out.
+pub fn live_defs(conn: &Connection) -> Result<Vec<(String, CollectionDef)>, String> {
+    Ok(stored_defs(conn)?.into_iter().filter_map(|(name, def)| Some((name, def.ok()?))).collect())
+}
+
+/// The live collections `live_defs` leaves out, each with the reason. Their rows are never rewritten.
+pub fn unread_defs(conn: &Connection) -> Result<Vec<(String, String)>, String> {
+    Ok(stored_defs(conn)?.into_iter().filter_map(|(name, def)| Some((name, def.err()?))).collect())
 }
 
 /// After a release, a live record may only point at live records, and a live collection only at live collections.
@@ -1040,7 +1061,13 @@ pub fn check_views(conn: &Connection, released: &[String], collections: &[String
     let mut stmt = conn.prepare("SELECT name, published FROM views WHERE published IS NOT NULL ORDER BY name").map_err(fail)?;
     let rows: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
     for (name, json) in rows {
-        let view: crate::schema::ViewDef = serde_json::from_str(&json).map_err(|e| format!("界面“{name}”的定义已损坏：{e}"))?;
+        // A view this version cannot read (a later version stored it) is no reason to refuse a release that
+        // does not name it; one that does name it is told why.
+        let view: crate::schema::ViewDef = match serde_json::from_str(&json) {
+            Ok(v) => v,
+            Err(e) if released.contains(&name) => return Err(format!("界面“{name}”的定义这个版本读不懂；它没有被改动：{e}")),
+            Err(_) => continue,
+        };
         if !released.contains(&name) && !collections.contains(&view.collection) {
             continue;
         }
