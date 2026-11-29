@@ -13,4 +13,13 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
+      # The rule behind going back a version: the last release still reads a database this version set up.
+      - name: The last release reads this version's database
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir prev
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern '*linux-x86_64.tar.gz' --dir prev
+          tar xzf prev/*.tar.gz -C prev
+          HC_PREVIOUS_BINARY="$(ls "$PWD"/prev/*/cms-harness)" cargo test --locked --test previous_release -- --nocapture
       - run: cargo clippy --all-targets --locked -- -D warnings
