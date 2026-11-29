@@ -85,17 +85,64 @@ pub fn connect(target: &str) -> crate::db::Result<Connection> {
 }
 
 /// Creates what is missing in an open database: the tables, and what older versions lacked.
+///
+/// The rule for everything in here: a change of structure only adds. A table, a column or an index may be new;
+/// no column is dropped, renamed or retyped, and no value in an existing column changes its meaning. That is
+/// what lets an older program go on working on this database, so going back a version never means putting an
+/// older database back. `guarded` holds every change to it, and `tests/previous_release.rs` runs the last
+/// release on what this makes.
 pub fn setup(conn: Connection) -> anyhow::Result<Connection> {
     // Two servers opening one empty Postgres database at once would both make the same tables: one at a time.
     // (When something here fails the connection is dropped, and the lock goes with it.)
     conn.lock()?;
-    // Triggers are written once for each engine: SQLite's and Postgres's trigger syntax share nothing.
-    let sqlite = conn.engine() == Engine::Sqlite;
     // A second process on the same SQLite file (the command line, a backup) makes a write here wait, not fail:
     // for a few seconds, and with the write lock taken as a transaction begins. (Postgres: see `wait_for_writers`.)
     conn.wait_for_writers(std::time::Duration::from_secs(5))?;
+    // Neither of these can be asked for inside a transaction.
     conn.enforce_foreign_keys()?;
     conn.use_wal();
+    guarded(&conn, structure)?;
+    conn.unlock()?;
+    Ok(conn)
+}
+
+/// How many rows of `table` a change of structure must leave. The two site settings that became drafted options
+/// (`structure` moves them) are the one thing a setup was ever allowed to take out.
+fn kept_rows(conn: &Connection, table: &str) -> crate::db::Result<i64> {
+    let moved = if table == "site_settings" { " WHERE key NOT IN ('import_map', 'script_origins')" } else { "" };
+    conn.query_row(&format!("SELECT count(*) FROM {table}{moved}"), [], |r| r.get(0))
+}
+
+/// Runs `change` in one transaction and keeps it only if nothing people made is gone afterwards: every table
+/// of `convert::TABLES` that was there before still has at least its rows and all of its columns. Otherwise,
+/// and when `change` fails, the database is as it was.
+// ponytail: counts every data table twice on each open, and counts rows rather than comparing them (a change
+// that deleted one row and added another passes; the rehearsal before an upgrade compares the values). If
+// opening a very large Postgres database gets slow, count only when `change` altered a table.
+pub(crate) fn guarded(conn: &Connection, change: impl FnOnce(&Connection) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let there = conn.tables()?;
+    let mut before = Vec::new();
+    for table in crate::convert::TABLES.into_iter().filter(|t| there.iter().any(|x| x == t)) {
+        before.push((table, kept_rows(conn, table)?, conn.columns(table)?));
+    }
+    change(conn)?;
+    for (table, rows, columns) in before {
+        let now = kept_rows(conn, table)?;
+        anyhow::ensure!(now >= rows, "改数据库结构时表 {table} 少了 {} 行：已撤销，数据库和之前一样。", rows - now);
+        let have = conn.columns(table)?;
+        if let Some(gone) = columns.iter().find(|c| !have.contains(c)) {
+            anyhow::bail!("改数据库结构时表 {table} 的列 {gone} 不见了：已撤销，数据库和之前一样。");
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Everything `setup` creates or adds. Runs inside `guarded`.
+fn structure(conn: &Connection) -> anyhow::Result<()> {
+    // Triggers are written once for each engine: SQLite's and Postgres's trigger syntax share nothing.
+    let sqlite = conn.engine() == Engine::Sqlite;
     conn.execute_batch(SCHEMA)?;
     // The attempt counters have no key, and a login takes back the very rows it counted.
     conn.number_rows("login_attempts")?;
@@ -144,7 +191,7 @@ pub fn setup(conn: Connection) -> anyhow::Result<Connection> {
     conn.execute_batch(crate::routes::SCHEMA)?;
     conn.execute_batch(if sqlite { crate::routes::TRIGGERS } else { crate::routes::PG_TRIGGERS })?;
     // Full-text search: the index, what keeps it up to date, and the records published before it.
-    crate::search::setup(&conn)?;
+    crate::search::setup(conn)?;
     conn.execute_batch(crate::schedule::SCHEMA)?;
     conn.execute_batch(crate::websearch::SCHEMA)?;
     conn.execute_batch(crate::cache::SCHEMA)?;
@@ -154,14 +201,13 @@ pub fn setup(conn: Connection) -> anyhow::Result<Connection> {
     conn.execute_batch(crate::hooks::SCHEMA)?;
     conn.execute_batch(crate::services::SCHEMA)?;
     conn.execute_batch(crate::timers::SCHEMA)?;
-    crate::timers::upgrade(&conn)?;
+    crate::timers::upgrade(conn)?;
     conn.execute_batch(crate::routines::SCHEMA)?;
     // These two make their tables when first used; made here as well, every database has every table (`convert`).
-    crate::llm::ensure_table(&conn).map_err(|e| anyhow::anyhow!(e))?;
-    crate::skills::ensure_tables(&conn).map_err(|e| anyhow::anyhow!(e))?;
-    crate::routes::backfill(&conn).map_err(|e| anyhow::anyhow!(e))?;
-    conn.unlock()?;
-    Ok(conn)
+    crate::llm::ensure_table(conn).map_err(|e| anyhow::anyhow!(e))?;
+    crate::skills::ensure_tables(conn).map_err(|e| anyhow::anyhow!(e))?;
+    crate::routes::backfill(conn).map_err(|e| anyhow::anyhow!(e))?;
+    Ok(())
 }
 
 /// Makes a directory (and the ones above it that are missing) that only its owner may enter: the database, the
@@ -203,4 +249,71 @@ fn private_database(path: &str) {
     }
     #[cfg(not(unix))]
     let _ = path;
+}
+
+#[cfg(test)]
+mod guarded_tests {
+    use super::*;
+
+    /// On SQLite, and on Postgres when `HC_TEST_DATABASE_URL` names a server.
+    fn databases() -> Vec<Connection> {
+        let mut all = vec![setup(Connection::open_in_memory().unwrap()).unwrap()];
+        if let Ok(url) = std::env::var("HC_TEST_DATABASE_URL") {
+            all.push(setup(Connection::open_scratch(&url).unwrap()).unwrap());
+        }
+        all
+    }
+
+    fn settings(conn: &Connection) -> i64 {
+        conn.query_row("SELECT count(*) FROM site_settings", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_change_that_only_adds_is_kept() {
+        for conn in databases() {
+            guarded(&conn, |c| Ok(c.execute_batch("ALTER TABLE site_settings ADD COLUMN extra TEXT")?)).unwrap();
+            assert!(conn.has_column("site_settings", "extra").unwrap());
+        }
+    }
+
+    #[test]
+    fn a_change_that_takes_rows_away_is_undone() {
+        for conn in databases() {
+            conn.execute_batch("INSERT INTO site_settings(key, value) VALUES ('k', 'v')").unwrap();
+            let e = guarded(&conn, |c| Ok(c.execute_batch("ALTER TABLE site_settings ADD COLUMN extra TEXT; DELETE FROM site_settings")?)).unwrap_err().to_string();
+            assert!(e.contains("site_settings"), "{e}");
+            assert_eq!(settings(&conn), 1, "the row is back");
+            assert!(!conn.has_column("site_settings", "extra").unwrap(), "and what the change added is gone with it");
+        }
+    }
+
+    #[test]
+    fn a_change_that_drops_a_column_is_undone() {
+        for conn in databases() {
+            let e = guarded(&conn, |c| Ok(c.execute_batch("ALTER TABLE site_settings DROP COLUMN value")?)).unwrap_err().to_string();
+            assert!(e.contains("site_settings") && e.contains("value"), "{e}");
+            assert!(conn.has_column("site_settings", "value").unwrap());
+        }
+    }
+
+    #[test]
+    fn a_change_that_fails_halfway_leaves_nothing() {
+        for conn in databases() {
+            let failed = guarded(&conn, |c| {
+                c.execute_batch("ALTER TABLE site_settings ADD COLUMN extra TEXT")?;
+                anyhow::bail!("stopped halfway")
+            });
+            assert!(failed.is_err());
+            assert!(!conn.has_column("site_settings", "extra").unwrap());
+        }
+    }
+
+    #[test]
+    fn setting_up_twice_changes_nothing() {
+        for conn in databases() {
+            conn.execute_batch("INSERT INTO site_settings(key, value) VALUES ('k', 'v')").unwrap();
+            let conn = setup(conn).unwrap();
+            assert_eq!(settings(&conn), 1);
+        }
+    }
 }
