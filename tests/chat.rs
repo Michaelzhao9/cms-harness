@@ -218,7 +218,7 @@ async fn a_turn_that_keeps_making_the_same_call_is_stopped_as_stuck() {
     let c = idle(&app, &u.token_hash).await;
     assert_eq!(m.seen.lock().unwrap().len(), chat::STUCK_AFTER, "not all the way to the cap");
     assert!(c.error.as_deref().unwrap().contains("卡住"), "{:?}", c.error);
-    // The history stays valid: every call the model made has its answer, so "继续" can pick up from here.
+    // The history stays valid: every call the model made has its answer, so "go on" can pick up from here.
     let last = c.messages.last().unwrap();
     assert!(matches!(last.content.first(), Some(Block::ToolResult { is_error: true, .. })), "{last:?}");
 }

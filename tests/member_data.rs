@@ -1,5 +1,5 @@
 //! Members carry attributes the builder defines (`kind: teacher`, `class: 3`). The kernel gives them no meaning:
-//! rules, the door of an 端, pages and functions read them.
+//! rules, the door of a surface, pages and functions read them.
 
 mod common;
 

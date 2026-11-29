@@ -1,4 +1,4 @@
-//! 同一个网址 / 分开网址: the admin on the site's address or on its own, routing by Host, the switch and the recovery.
+//! one address / separate addresses: the admin on the site's address or on its own, routing by Host, the switch and the recovery.
 mod common;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use cms_harness::web::address;
@@ -94,7 +94,7 @@ async fn separate_addresses_route_by_host() {
         let (status, h, body) = on(&app, host, "/", Some(&s.0), None, &[]).await;
         assert_eq!(status, StatusCode::OK, "{host}");
         assert!(body.contains("线上"), "{body}");
-        // The site may be framed by the admin's own origin (the 线上 view), and says so in its CSP.
+        // The site may be framed by the admin's own origin (the live view), and says so in its CSP.
         assert!(h[header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains(&format!("frame-ancestors 'self' {ADMIN};")), "{h:?}");
         assert!(h.get(header::X_FRAME_OPTIONS).is_none(), "{h:?}");
     }
@@ -120,7 +120,7 @@ async fn separate_addresses_route_by_host() {
     let cookie = set.split(';').next().unwrap().to_string();
     let (status, h, page) = on(&app, ADMIN_HOST, "/admin?v=split&p=/", Some(&cookie), None, &[]).await;
     assert_eq!(status, StatusCode::OK, "{page}");
-    // The admin may frame the live site's origin; 线上 is the site itself.
+    // The admin may frame the live site's origin; live is the site itself.
     let policy = h[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
     assert!(policy.contains(&format!("frame-src 'self' {SITE};")) && policy.contains("frame-ancestors 'self'"), "{policy}");
     assert_eq!(h[header::X_FRAME_OPTIONS], "SAMEORIGIN");
@@ -228,7 +228,7 @@ async fn the_environment_overrides_the_saved_choice() {
     assert!(body.contains("HC_ADMIN_ORIGIN"), "{body}");
     assert_eq!(address::current(&app).as_deref(), Some(ADMIN));
 
-    // `off` forces one address over a saved 分开.
+    // `off` forces one address over a saved separate.
     let other = common::app();
     address::save(&other.conn(), Some(ADMIN)).unwrap();
     other.env_admin_origin.set(None).unwrap();

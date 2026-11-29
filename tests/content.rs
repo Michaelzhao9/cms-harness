@@ -24,7 +24,7 @@ async fn public_collections_are_readable_without_a_key() {
     assert_eq!(body["total"], 2); // the draft is not served
     assert_eq!(body["items"][0]["slug"], "expo");
     assert!(body["items"][0]["id"].is_i64());
-    let (_, _, body) = get(&app, "/api/v1/content/news?tag=%E5%85%AC%E5%8F%B8", None).await; // tag=公司
+    let (_, _, body) = get(&app, "/api/v1/content/news?tag=%E5%85%AC%E5%8F%B8", None).await; // tag=<"company" in Chinese>
     assert_eq!((body["total"].as_i64(), body["items"][0]["slug"].as_str()), (Some(1), Some("open")));
     let (_, _, body) = get(&app, "/api/v1/content/news?date__gte=2026-11-10&limit=1", None).await;
     assert_eq!(body["items"][0]["slug"], "expo");

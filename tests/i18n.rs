@@ -16,7 +16,7 @@ async fn get_lang(app: &cms_harness::Shared, path: &str, cookie: Option<&str>, a
 
 /// The visible Chinese left on a page: text and attribute values, minus the language switch's own names.
 fn chinese_left(page: &str) -> Vec<String> {
-    // The site name (测试站) is the owner's text, not the admin's.
+    // The site name is the owner's text, not the admin's.
     let page = page.replace("语言 / Language", "").replace(">中文<", "><").replace("测试站", "");
     let mut out = vec![];
     for piece in page.split(['<', '>', '"']) {

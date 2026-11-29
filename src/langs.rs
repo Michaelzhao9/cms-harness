@@ -16,7 +16,7 @@ pub const KEY: &str = "_i18n";
 pub struct Language {
     /// A language tag: `zh`, `en`, `ja`, `zh-tw`, `pt-br`…
     pub code: String,
-    /// How the language calls itself: 中文, English, 日本語.
+    /// How the language calls itself: Chinese, English, Japanese.
     pub name: String,
     /// A host that serves this language at its root (`example.jp`); the `/<code>` prefix works too.
     #[serde(default, skip_serializing_if = "Option::is_none")]

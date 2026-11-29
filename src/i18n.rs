@@ -39,7 +39,7 @@ impl Lang {
     }
 }
 
-/// The cookie that keeps a visitor's pick from the 中文 / EN switch.
+/// The cookie that keeps a visitor's pick from the Chinese / EN switch.
 pub const COOKIE: &str = "hc_lang";
 
 /// `lang=zh|en` in a query string: the switch's links.

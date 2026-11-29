@@ -14,7 +14,7 @@ struct Site {
     def: CollectionDef,
     a: Member,
     b: Member,
-    /// A's own note: text "A 的", stars 3, done true.
+    /// A's own note: text saying it is A's, stars 3, done true.
     mine: i64,
     /// A note written in the admin: no owner, stars 5, done false.
     admins: i64,

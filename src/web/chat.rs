@@ -229,7 +229,7 @@ pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUse
     let chat_ctx = Some(get("ctx")).filter(|c| c.len() <= 200 && !c.contains(['<', '>', '"'])).filter(|c| !c.is_empty()).unwrap_or_else(|| format!("page:{p}"));
     content::blocking(move || {
         let link = |w: &str, v: &str, m: bool| format!("/admin?p={p}&w={w}&v={v}&marks={}", if m { 1 } else { 0 });
-        // Drafts come from the admin's own preview entry; 线上 is the live site itself (on its own origin in 分开).
+        // Drafts come from the admin's own preview entry; live is the live site itself (on its own origin in separate).
         let token = super::session::issue_preview(&app.conn(), &user.token_hash).map_err(content::internal)?;
         let preview_base = format!("/_hc/preview/{token}");
         // Only a checked origin goes into the page unescaped.
@@ -247,6 +247,7 @@ pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUse
             "marks": marks,
             "routes": routes(&app),
             "published": published,
+            "hand": crate::hand::count(&app.conn()).unwrap_or(0),
             "chat_ctx": chat_ctx,
             "q": { "marks": if marks { "1" } else { "0" } },
             // Links that change one setting of the view and keep the rest.
@@ -257,7 +258,7 @@ pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUse
             },
         });
         let mut ctx = content::shell(&app, &user, "web", ctx);
-        // Which 端 the preview is in: the one whose folder the path is under, else the site.
+        // Which surface the preview is in: the one whose folder the path is under, else the site.
         if let Some(ends) = ctx["nav"]["ends"].as_array_mut() {
             let inside = ends.iter().position(|e| e["name"].as_str().is_some_and(|n| !n.is_empty() && p.trim_start_matches('/').split('/').next() == Some(n)));
             ends[inside.unwrap_or(0)]["here"] = json!(true);
@@ -322,7 +323,7 @@ fn mine(user: &AdminUser, r: &crate::requests::Request) -> bool {
 }
 
 /// `POST /admin/requests/<id>/approve`: the admin says yes, and publishes the request as themselves. With `keep=1`
-/// ("同意，并且这次对话里以后都直接发布") their conversation gets a standing approval. The conversation it came from, if it
+/// ("Yes, and publish directly for the rest of this conversation") their conversation gets a standing approval. The conversation it came from, if it
 /// is theirs, is told.
 pub async fn approve(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, axum::extract::Path(id): axum::extract::Path<i64>, req: Request) -> Response {
     let headers = req.headers().clone();
@@ -417,6 +418,9 @@ pub async fn events(State(app): State<Shared>, Extension(user): Extension<AdminU
             view["html"] = json!(log_html(&view));
             view["turns"] = Value::Null;
             let event = Event::default().id(view["id"].as_str().unwrap_or_default()).retry(Duration::from_millis(RETRY_MS as u64)).data(view.to_string());
+            // A model streams a few characters at a time, and each event carries the conversation whole: the
+            // pieces that arrive within a tenth of a second go out together with the next one.
+            tokio::time::sleep(Duration::from_millis(100)).await;
             return Some((Ok::<_, std::convert::Infallible>(event), (app, user, Some((id, rev)))));
         }
     });

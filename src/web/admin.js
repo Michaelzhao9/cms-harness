@@ -1,7 +1,7 @@
 // cms-harness admin: the one script the admin loads. Every page works without it; this only enhances:
 // the chat (sending without a reload, the event stream, sizes, toasts), the site preview (history, change
 // numbers, pick mode) and forms that show their buttons once something changed. Plain ES2020, no build step.
-// The page's language (settings → 语言 / Language): Chinese text, or the English beside it.
+// The page's language (settings → Language / Language): Chinese text, or the English beside it.
 const tr = (zh, en) => (document.documentElement.lang === 'en' ? en : zh);
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -16,6 +16,14 @@ const csrf = $('input[name=csrf]')?.value || '';
 async function send(url, body) {
   const res = await fetch(url, { method: 'POST', body, headers: { 'x-hc-fetch': '1' }, credentials: 'same-origin' });
   if (!res.ok) throw new Error((await res.text()) || tr(`出错了（${res.status}）`, `Something went wrong (${res.status})`));
+}
+
+/** Shows the times under `root` (kept in UTC) in the reader's own zone. */
+function localTimes(root) {
+  for (const t of root.querySelectorAll('time[data-utc]')) {
+    const d = new Date(t.getAttribute('datetime'));
+    if (!Number.isNaN(d.getTime())) t.textContent = d.toLocaleString(document.documentElement.lang === 'en' ? 'en' : 'zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+  }
 }
 
 function form(fields) {
@@ -352,7 +360,7 @@ let want = null; // a change to show once its page is ready
 let navIndex = 0;
 let pickOn = false;
 let marksOn = !stage?.classList.contains('nomarks');
-// Drafts come from the admin's preview entry (/_hc/preview/<token>); 线上 is the live site ('' or its origin).
+// Drafts come from the admin's preview entry (/_hc/preview/<token>); live is the live site ('' or its origin).
 const previewBase = stage?.dataset.preview || '';
 const liveBase = stage?.dataset.live || '';
 
@@ -525,6 +533,7 @@ async function canvasSave(url, fields) {
   if (!res.ok) throw new Error((await res.text()) || tr(`出错了（${res.status}）`, `Something went wrong (${res.status})`));
   const out = await res.json();
   setPending(out.pending);
+  setHand(out.hand);
   return out;
 }
 
@@ -554,6 +563,8 @@ async function canvasPut(src, tag, tier, prop, value, scope) {
 // until the page's files change, so both lists are cleared whenever the preview loads again.
 const undone = [];
 const done = [];
+/** Shows whether there is anything to undo or redo (set by the pen, which owns the buttons). */
+let refreshUndo = () => {};
 
 /** Applies a step's edits to the selected element, saving each; on success it can be undone. */
 async function canvasStep(src, edits) {
@@ -570,6 +581,7 @@ async function canvasStep(src, edits) {
     done.push(step);
     undone.length = 0;
   }
+  refreshUndo();
 }
 
 async function canvasSet(prop, value) {
@@ -585,6 +597,7 @@ async function canvasUndo(redo) {
   } catch (err) {
     toast(tr('没撤销成', 'Could not undo'), err.message, true);
   }
+  refreshUndo();
 }
 
 /** Uploads an image for the canvas: added at `src` (`mode` add) or put into the `<img>` at `src` (replace). */
@@ -599,20 +612,27 @@ async function canvasImage(src, mode, file, tag = '') {
   if (!res.ok) throw new Error((await res.text()) || tr(`出错了（${res.status}）`, `Something went wrong (${res.status})`));
   const out = await res.json();
   setPending(out.pending);
+  setHand(out.hand);
   return out;
 }
 
-/** Takes the selected element out of its template, or copies it, then shows the page again. */
+const ELEMENT_FAILED = {
+  remove: () => tr('没删成', 'Not deleted'),
+  duplicate: () => tr('没复制成', 'Not copied'),
+  earlier: () => tr('没移成', 'Not moved'),
+  later: () => tr('没移成', 'Not moved'),
+};
+
+/** Takes the selected element out of its template, copies it or moves it among its neighbours, then shows the
+ * page again. Each is on the list of hand edits, where it can be taken back. */
 async function canvasElement(action) {
   if (!csel) return;
-  // Taking an element out of the template is asked first: it is not on the undo list.
-  if (action === 'remove' && !window.confirm(tr('删除这个元素？删除后不能撤销，发布前可以在「发布」里不选这个文件。', 'Delete this element? It cannot be undone; before publishing you can leave its file out in Publish.'))) return;
   try {
     await canvasSave('/admin/canvas/element', { src: csel.src, tag: csel.tag, action });
     closeBar();
     reloadFrames();
   } catch (err) {
-    toast(action === 'remove' ? tr('没删成', 'Not deleted') : tr('没复制成', 'Not copied'), err.message, true);
+    toast(ELEMENT_FAILED[action](), err.message, true);
   }
 }
 
@@ -690,6 +710,10 @@ function fillBar() {
   scope.setAttribute('aria-pressed', String(onlyThisPage));
   scope.title = tr('这个元素在共用的模板里，改了会影响所有用它的页面。点一下改成只改这一页。', 'This element is in a shared template: edits change every page using it. Click to edit this page only.');
   $('[data-c-image]', cbar).hidden = csel.tag !== 'img';
+  // A link whose address is written in the page (not one that comes from data) can be pointed elsewhere.
+  const linkMenu = $('[data-c-linkmenu]', cbar);
+  linkMenu.hidden = typeof csel.href !== 'string';
+  if (!linkMenu.open) $('[data-c-href]', cbar).value = csel.href || '';
   // A narrower width with edits of its own can go back to what the wider width shows.
   $('[data-c-reset]', cbar).hidden = width() === 'desktop' || !(csel.tiers || []).includes(width());
   placeBar();
@@ -736,6 +760,7 @@ if (cbar && frame) {
       if (m.type === 'hc:ready') {
         done.length = 0;
         undone.length = 0;
+        refreshUndo();
       }
     } else if (m.type === 'hc:text' && csel && m.src === csel.src && typeof m.text === 'string') {
       canvasSave('/admin/canvas/text', { src: m.src, tag: csel.tag, text: m.text })
@@ -826,6 +851,30 @@ if (cbar && frame) {
       toast(tr('图片没换成', 'Image not replaced'), err.message, true);
     }
   });
+  const saveLink = async () => {
+    if (!csel) return;
+    try {
+      await canvasSave('/admin/canvas/link', { src: csel.src, tag: csel.tag, href: $('[data-c-href]', cbar).value });
+      $('[data-c-linkmenu]', cbar).removeAttribute('open');
+      closeBar();
+      reloadFrames();
+    } catch (err) {
+      toast(tr('链接没改成', 'Link not changed'), err.message, true);
+    }
+  };
+  $('[data-c-href-save]', cbar).addEventListener('click', saveLink);
+  $('[data-c-href]', cbar).addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      saveLink();
+    }
+  });
+  for (const b of $$('[data-c-move]', cbar)) {
+    b.addEventListener('click', () => {
+      b.closest('details').removeAttribute('open');
+      canvasElement(b.dataset.cMove);
+    });
+  }
   $('[data-c-copy]', cbar).addEventListener('click', () => canvasElement('duplicate'));
   $('[data-c-remove]', cbar).addEventListener('click', () => canvasElement('remove'));
   for (const b of $$('[data-c-layer]', cbar)) {
@@ -859,6 +908,146 @@ if (cbar && frame) {
     if (e.key === 'Escape' && csel && !typing) {
       post({ type: 'hc:deselect' });
       closeBar();
+    }
+  });
+}
+
+// ---------- hand edits: what was changed by hand, and taking any of it back ----------
+
+const handMenu = $('[data-hand]');
+
+function setHand(n) {
+  const badge = $('[data-hand-n]');
+  if (!badge || typeof n !== 'number') return;
+  badge.hidden = !n;
+  badge.textContent = n;
+  if (handMenu?.open) loadHand();
+}
+
+/** Fills the panel with the list the server keeps (it is the server's own HTML, with every value escaped). */
+async function loadHand() {
+  const list = $('[data-hand-list]', handMenu);
+  try {
+    const res = await fetch('/admin/hand', { credentials: 'same-origin' });
+    if (!res.ok) throw new Error(await res.text());
+    list.innerHTML = await res.text();
+    localTimes(list);
+  } catch (err) {
+    list.textContent = err.message || tr('没读到手动改动的记录。', 'Could not read the hand edits.');
+  }
+}
+
+if (handMenu && frame) {
+  handMenu.addEventListener('toggle', () => {
+    if (handMenu.open) loadHand();
+  });
+  handMenu.addEventListener('click', async (e) => {
+    const undo = e.target.closest('[data-hand-undo]');
+    if (undo) {
+      const along = Number(undo.dataset.along) || 0;
+      if (along && !window.confirm(tr(`这个文件在它之后还有 ${along} 处手动改动，会一起撤销。继续吗？`, `${along} later hand edits of the same file will be undone with it. Go on?`))) return;
+      undo.disabled = true;
+      try {
+        await canvasSave(`/admin/hand/${undo.dataset.handUndo}/undo`, {});
+        done.length = 0;
+        undone.length = 0;
+        closeBar();
+        reloadFrames();
+      } catch (err) {
+        toast(tr('没撤销成', 'Could not undo'), err.message, true);
+        loadHand();
+      }
+      return;
+    }
+    // Clicking an entry shows where it is: its page, or its element on this page.
+    const row = e.target.closest('.hand-what');
+    if (row?.dataset.handPage) navTo(row.dataset.handPage);
+    else if (row?.dataset.handSrc) post({ type: 'hc:focus', src: row.dataset.handSrc });
+  });
+}
+
+// ---------- the site's navigation: a list of names and where they go ----------
+
+const navMenu = $('[data-navl]');
+
+/** Fills the panel with the links of the navigation of the page being looked at. */
+async function loadNav() {
+  const list = $('[data-navl-list]', navMenu);
+  try {
+    const res = await fetch(`/admin/navlinks?p=${encodeURIComponent(pageAddress())}`, { credentials: 'same-origin' });
+    if (!res.ok) throw new Error(await res.text());
+    list.innerHTML = await res.text();
+  } catch (err) {
+    list.textContent = err.message || tr('没读到导航。', 'Could not read the navigation.');
+  }
+}
+
+if (navMenu && frame) {
+  /** Saves one change of the navigation, then shows the page and the list as they are now. */
+  const change = async (url, fields) => {
+    try {
+      await canvasSave(url, fields);
+      closeBar();
+      reloadFrames();
+    } catch (err) {
+      toast(tr('没改成', 'Not changed'), err.message, true);
+    }
+    loadNav();
+  };
+  navMenu.addEventListener('toggle', () => {
+    if (navMenu.open) loadNav();
+  });
+  navMenu.addEventListener('change', (e) => {
+    const row = e.target.closest('[data-navl-src]');
+    if (!row) return;
+    const src = row.dataset.navlSrc;
+    if (e.target.matches('[data-navl-text]')) change('/admin/canvas/text', { src, tag: 'a', text: e.target.value });
+    else if (e.target.matches('[data-navl-href]')) change('/admin/canvas/link', { src, tag: 'a', href: e.target.value });
+  });
+  navMenu.addEventListener('click', (e) => {
+    const act = e.target.closest('[data-navl-act]');
+    const row = act?.closest('[data-navl-src]');
+    if (row) change('/admin/canvas/element', { src: row.dataset.navlSrc, tag: 'a', action: act.dataset.navlAct });
+  });
+  navMenu.addEventListener('submit', (e) => {
+    const add = e.target.closest('[data-navl-add]');
+    if (!add) return;
+    e.preventDefault();
+    change('/admin/navlinks/add', { p: pageAddress(), title: add.elements.title.value, href: add.elements.href.value });
+  });
+  // Typing in the list must not reach the page's shortcuts, and Enter in a field saves it.
+  navMenu.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target.matches('[data-navl-text], [data-navl-href]')) {
+      e.preventDefault();
+      e.target.blur();
+    }
+  });
+}
+
+const newPage = $('[data-newpage]');
+if (newPage && frame) {
+  const opener = $('[data-newpage-open]');
+  const show = (on) => {
+    newPage.hidden = !on;
+    opener.setAttribute('aria-expanded', String(on));
+    if (on) newPage.elements.title.focus();
+  };
+  opener.addEventListener('click', () => show(newPage.hidden));
+  $('[data-newpage-close]', newPage).addEventListener('click', () => show(false));
+  newPage.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') show(false);
+  });
+  newPage.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = newPage.elements;
+    try {
+      const out = await canvasSave('/admin/pages/new', { title: f.title.value, address: f.address.value, nav: f.nav.checked ? '1' : '' });
+      show(false);
+      newPage.reset();
+      navTo(out.path);
+      if (out.nav) toast(tr('网页建好了，导航没加上', 'Page made; no link added'), out.nav, true);
+    } catch (err) {
+      toast(tr('没建成', 'Not made'), err.message, true);
     }
   });
 }
@@ -911,7 +1100,7 @@ if (pen && frame) {
     for (const b of $$('[data-tool]', pen)) b.setAttribute('aria-pressed', String(b.dataset.tool === kind));
     post({ type: 'hc:tool', kind });
   };
-  const refreshUndo = () => {
+  refreshUndo = () => {
     $('[data-undo]', pen).disabled = !done.length;
     $('[data-redo]', pen).disabled = !undone.length;
   };
@@ -937,9 +1126,8 @@ if (pen && frame) {
     penFile.value = '';
     if (penImage) pick('image');
   });
-  $('[data-undo]', pen).addEventListener('click', () => canvasUndo(false).then(refreshUndo));
-  $('[data-redo]', pen).addEventListener('click', () => canvasUndo(true).then(refreshUndo));
-  setInterval(refreshUndo, 1000);
+  $('[data-undo]', pen).addEventListener('click', () => canvasUndo(false));
+  $('[data-redo]', pen).addEventListener('click', () => canvasUndo(true));
   window.addEventListener('message', (e) => {
     if (e.source !== frame.contentWindow || typeof e.data !== 'object' || !e.data) return;
     const m = e.data;
@@ -1013,7 +1201,7 @@ document.addEventListener('change', (e) => {
   }
 });
 
-// 检测 without leaving the page, so a key typed for it is still in the field when the admin saves.
+// Detect without leaving the page, so a key typed for it is still in the field when the admin saves.
 document.addEventListener('submit', async (e) => {
   const f = e.target;
   if (!f.matches('[data-model-form]') || !e.submitter?.getAttribute('formaction')?.endsWith('/detect')) return;
@@ -1033,10 +1221,7 @@ document.addEventListener('submit', async (e) => {
 
 // Scheduled publishing: the time field is in the browser's zone, the server keeps UTC.
 for (const tz of document.querySelectorAll('[data-tz]')) tz.value = String(-new Date().getTimezoneOffset());
-for (const t of document.querySelectorAll('time[data-utc]')) {
-  const d = new Date(t.getAttribute('datetime'));
-  if (!Number.isNaN(d.getTime())) t.textContent = d.toLocaleString(document.documentElement.lang === 'en' ? 'en' : 'zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
-}
+localTimes(document);
 
 // Settings: a link to one setting (/admin/settings#s-model) opens its row.
 {

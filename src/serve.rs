@@ -19,30 +19,41 @@ use tower::ServiceExt;
 /// How long a request's head may take to arrive.
 pub const HEAD: Duration = Duration::from_secs(20);
 /// How long a TLS greeting may take to begin (the client's hello); getting a certificate for it may take longer.
-const HELLO: Duration = Duration::from_secs(10);
+const HELLO: Duration = Duration::from_secs(5);
 /// The whole greeting, a certificate got for it included.
 const GREETING: Duration = Duration::from_secs(90);
 /// Connections open at once from one address. The reverse proxy in front (loopback, or `HC_TRUST_PROXY`) is every
 /// visitor at once, and has no limit.
-const PER_ADDRESS: usize = 256;
-/// TLS greetings under way at once, from everyone.
+const PER_ADDRESS: usize = 64;
+/// TLS greetings under way at once, from everyone, and from one address: a few addresses that open connections
+/// and say nothing cannot hold every place.
 const GREETINGS: usize = 1024;
+const GREETINGS_PER_ADDRESS: usize = 8;
+/// Connections open at once from everyone. Past this a new one is closed at once rather than the process running
+/// out of file handles, which would stop it accepting anyone.
+const AT_ONCE: usize = 8192;
 
-/// Open connections by address; a connection holds its place until it ends.
+/// Open connections by address (as the shield counts addresses: an IPv6 /64 is one); a connection holds its place
+/// until it ends.
 #[derive(Clone, Default)]
-struct Open(Arc<Mutex<HashMap<IpAddr, usize>>>);
+struct Open(Arc<Mutex<HashMap<String, usize>>>);
 
-struct Place(Open, IpAddr);
+struct Place(Open, String);
 
 impl Open {
-    fn take(&self, ip: IpAddr, limited: bool) -> Option<Place> {
+    /// A place for one more connection from `ip`, unless `most` are open from it already (`None`: no limit).
+    fn take(&self, ip: IpAddr, most: Option<usize>) -> Option<Place> {
+        let key = crate::shield::key_of(ip);
         let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let n = open.entry(ip).or_default();
-        if limited && *n >= PER_ADDRESS {
+        let n = open.entry(key.clone()).or_default();
+        if most.is_some_and(|most| *n >= most) {
+            if *n == 0 {
+                open.remove(&key);
+            }
             return None;
         }
         *n += 1;
-        Some(Place(self.clone(), ip))
+        Some(Place(self.clone(), key))
     }
 
     fn total(&self) -> usize {
@@ -66,8 +77,9 @@ impl Drop for Place {
 /// over HTTPS with the certificates it holds and gets.
 pub async fn serve(tcp: TcpListener, router: Router, tls: Option<(Arc<Certs>, Arc<App>)>, stop: impl std::future::Future<Output = ()>) {
     let open = Open::default();
+    let greeters = Open::default();
     let greeting = Arc::new(tokio::sync::Semaphore::new(GREETINGS));
-    let trust_proxy = std::env::var("HC_TRUST_PROXY").is_ok_and(|v| v == "1");
+    let trust_proxy = crate::web::trust_proxy();
     let (stopping, stopped) = tokio::sync::watch::channel(false);
     tokio::pin!(stop);
     loop {
@@ -83,16 +95,21 @@ pub async fn serve(tcp: TcpListener, router: Router, tls: Option<(Arc<Certs>, Ar
             _ = &mut stop => break,
         };
         let limited = !trust_proxy && !peer.ip().is_loopback();
-        let Some(place) = open.take(peer.ip(), limited) else { continue };
-        let (router, tls, greeting, stopped) = (router.clone(), tls.clone(), greeting.clone(), stopped.clone());
+        if open.total() >= AT_ONCE {
+            continue;
+        }
+        let Some(place) = open.take(peer.ip(), limited.then_some(PER_ADDRESS)) else { continue };
+        let (router, tls, greeting, greeters, stopped) = (router.clone(), tls.clone(), greeting.clone(), greeters.clone(), stopped.clone());
         tokio::spawn(async move {
             let _place = place;
             match tls {
                 None => connection(TokioIo::new(stream), router, peer, stopped).await,
                 Some((certs, app)) => {
+                    let Some(greeter) = greeters.take(peer.ip(), limited.then_some(GREETINGS_PER_ADDRESS)) else { return };
                     let Ok(_greeting) = greeting.try_acquire() else { return };
                     let Ok(Some(tls)) = tokio::time::timeout(GREETING, greet(stream, &certs, &app)).await else { return };
                     drop(_greeting);
+                    drop(greeter);
                     connection(TokioIo::new(tls), router, peer, stopped).await
                 }
             }

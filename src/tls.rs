@@ -1,7 +1,7 @@
 //! HTTPS by the program itself (`HC_TLS=auto`): it listens on 443 and 80, and gets each name's certificate from
 //! Let's Encrypt (ACME, answered on port 80) the first time a browser asks for that name. Certificates are kept in
 //! `<data>/tls/<name>/` and renewed once they are 60 days old. Only this environment's own names get one: the
-//! site's host (and `www.` before it), the admin's own address, every live 端's own (端用子域名) and the
+//! site's host (and `www.` before it), the admin's own address, every live surface's own (surfaces on subdomains) and the
 //! languages' domains; a name made up under a wildcard record gets nothing, so nobody can spend the site's
 //! certificate allowance. Port 80 answers the challenges and sends everything else to https.
 

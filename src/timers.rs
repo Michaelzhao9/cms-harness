@@ -220,7 +220,7 @@ fn run_one(app: &App, t: &Timer, due: i64) -> (Option<String>, bool, i64) {
             };
             (call, found, out)
         };
-        // It calls a service (外部服务) first: on a reader while it waits, at the writer once it writes.
+        // It calls a service (Outside services) first: on a reader while it waits, at the writer once it writes.
         if let (func::Again::OnReader, Some((name, source))) = (out.again, &found) {
             let reader = app.read();
             let upgrade = || (!reader.is_writer()).then(|| app.conn());

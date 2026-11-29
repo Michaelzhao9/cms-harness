@@ -240,7 +240,7 @@ fn is_cjk(c: char) -> bool {
 }
 
 /// Space-separated terms. For the index (`query = false`) a Chinese run gives every character and every pair; for a
-/// query, a run of two or more characters gives only its pairs, so "陶瓷杯" must match "陶瓷" and "瓷杯" together.
+/// query, a run of two or more characters gives only its pairs, so a word of three characters must match its first two and its last two together.
 pub fn terms(text: &str, query: bool) -> String {
     let mut out: Vec<String> = vec![];
     let mut word = String::new();

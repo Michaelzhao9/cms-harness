@@ -1,4 +1,4 @@
-//! Hand edits on the preview ("画板"): what an admin changes by pointing at the page instead of asking the chat.
+//! Hand edits on the preview ("canvas"): what an admin changes by pointing at the page instead of asking the chat.
 //!
 //! Every element of a site template is known by where it starts in its file: `<path>#<n>`, the n-th start tag
 //! (`src`). A preview render marks each one with `data-hc-src`, so a click names its source. Style edits are kept
@@ -237,9 +237,16 @@ pub fn resolve(doc: &Value, path: &str, src: &str, tags: &[Tag]) -> HashMap<usiz
 }
 
 /// A site template as a render loads it: in preview every drawn element names its source (`data-hc-src`); in
-/// both modes an element with hand edits carries its id (`data-hc`).
-pub fn annotate(path: &str, src: &str, doc: &Value, preview: bool) -> String {
+/// both modes an element with hand edits carries its id (`data-hc`). With `mark` (the number of the pending
+/// change that the hand edits are, and the edits that are live), an element whose edits wait to be published is
+/// marked as that change (`data-hc-change`), like any other change the preview shows.
+pub fn annotate(path: &str, src: &str, doc: &Value, preview: bool, mark: Option<(usize, &Value)>) -> String {
     if !path.ends_with(".html") {
+        return src.to_string();
+    }
+    // A live render of a file nobody edited by hand (nearly every one): nothing to mark, so nothing to scan.
+    let prefix = format!("{path}#");
+    if !preview && !doc["els"].as_object().is_some_and(|els| els.keys().any(|k| k.starts_with(&prefix))) {
         return src.to_string();
     }
     let tags = tags(src);
@@ -259,6 +266,9 @@ pub fn annotate(path: &str, src: &str, doc: &Value, preview: bool) -> String {
         }
         if let Some(key) = edited.get(&t.n) {
             add.push_str(&format!(" data-hc=\"{}\"", id(key)));
+            if let Some((n, _)) = mark.filter(|(_, live)| live["els"][key] != doc["els"][key]) {
+                add.push_str(&format!(" data-hc-change=\"{n}\""));
+            }
         }
         if add.is_empty() {
             continue;
@@ -495,16 +505,66 @@ pub fn set_text(src: &str, n: usize, text: &str) -> Result<(String, usize, isize
         return Err("文字太长了（最多 5000 字）。".into());
     }
     let text = text.replace("\r\n", "\n");
-    let escaped = text
-        .replace('&', "&amp;")
+    let escaped = escape_text(&text);
+    let added = text.matches('\n').count() as isize - brs as isize;
+    Ok((format!("{}{}{}", &src[..tag.open_end], escaped, &src[close..]), n + brs + 1, added))
+}
+
+/// Text a person typed, as it is written into a template: nothing in it is markup or template code, and a line
+/// break is a `<br>`.
+pub fn escape_text(text: &str) -> String {
+    text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('{', "&#123;")
         .replace('}', "&#125;")
         .replace('%', "&#37;")
-        .replace('\n', "<br>");
-    let added = text.matches('\n').count() as isize - brs as isize;
-    Ok((format!("{}{}{}", &src[..tag.open_end], escaped, &src[close..]), n + brs + 1, added))
+        .replace('\n', "<br>")
+}
+
+/// What people call an element: its tag and the first words written in it (as its fingerprint keeps them).
+pub fn label(src: &str, tag: &Tag) -> Value {
+    let text = fingerprint(src, tag).rsplit('|').next().unwrap_or_default().to_string();
+    json!({ "tag": tag.name, "text": text })
+}
+
+// ---- links ----
+
+/// An address a hand edit may point a link at: a page of this site, a place on the page, a web address, an
+/// email or a phone number. Nothing in it can end the attribute or start template code.
+pub fn check_link(href: &str) -> Result<&str, String> {
+    let h = href.trim();
+    let kind = (h.starts_with('/') && !h.starts_with("//")) || h.starts_with('#') || ["https://", "http://", "mailto:", "tel:"].iter().any(|p| h.starts_with(p));
+    let clean = !h.is_empty() && h.len() <= 500 && !h.chars().any(|c| c.is_control() || c.is_whitespace() || "\"'<>{}`\\".contains(c));
+    (kind && clean).then_some(h).ok_or_else(|| format!("“{href}”不能当链接：写这个网站的页面地址（/about）、页面上的位置（#top）、完整的网址（https://…）、mailto: 或 tel:。"))
+}
+
+/// Points the link (`<a>`) at position `n` to `href`. Returns the new source and what it pointed at.
+pub fn set_link(src: &str, n: usize, href: &str) -> Result<(String, String), String> {
+    let href = check_link(href)?;
+    let all = tags(src);
+    let tag = all.get(n.wrapping_sub(1)).ok_or("这个元素已经不在文件里了：请刷新预览。")?;
+    if tag.name != "a" {
+        return Err("只有链接（和按钮样子的链接）能改去向。".into());
+    }
+    let old = attrs(src, tag).into_iter().find(|a| a.name == "href");
+    if old.as_ref().is_some_and(|a| a.value.contains(['{', '}'])) {
+        return Err("这个链接的去向来自数据或模板代码，不能在画板上直接改：请在对话里说。".into());
+    }
+    let mut out = format!("{} href=\"{href}\"", &src[..tag.name_end]);
+    match &old {
+        Some(a) => {
+            out.push_str(&src[tag.name_end..a.range.0]);
+            out.push_str(&src[a.range.1..]);
+        }
+        None => out.push_str(&src[tag.name_end..]),
+    }
+    Ok((out, old.map(|a| a.value).unwrap_or_default()))
+}
+
+/// Where the link at position `n` points now, when it is one whose address is written in the file.
+pub fn link_of(src: &str, tag: &Tag) -> Option<String> {
+    (tag.name == "a").then(|| attrs(src, tag).into_iter().find(|a| a.name == "href").map(|a| a.value).unwrap_or_default()).filter(|v| !v.contains(['{', '}']))
 }
 
 // ---- elements ----
@@ -576,6 +636,35 @@ pub fn restructure(src: &str, n: usize, copy: bool) -> Result<(String, usize, is
     } else {
         Ok((format!("{}{}", &src[..start], &src[end..]), n, -(inside as isize)))
     }
+}
+
+/// Moves the element at position `n` before the element just before it (`earlier`) or after the one just after
+/// it: the two trade places. Only elements written side by side can: with template code or text between them,
+/// or at the edge of what holds them, nothing moves.
+pub fn swap(src: &str, n: usize, earlier: bool) -> Result<String, String> {
+    let all = tags(src);
+    let tag = all.get(n.wrapping_sub(1)).ok_or("这个元素已经不在文件里了：请刷新预览。")?;
+    if UNMARKED.contains(&tag.name.as_str()) {
+        return Err("这个元素不能移动。".into());
+    }
+    let (start, end) = element_range(src, tag).ok_or("找不到这个元素的结尾：它不能移动。")?;
+    let edge = || if earlier { "它已经在最前面了。" } else { "它已经在最后面了。" }.to_string();
+    // The neighbour: the element that ends right before this one starts, or starts right after it ends.
+    let (a, b) = if earlier {
+        let prev = all.iter().filter_map(|t| element_range(src, t)).filter(|(_, e)| *e <= start).max_by_key(|(s, e)| (*e, std::cmp::Reverse(*s))).ok_or_else(edge)?;
+        (prev, (start, end))
+    } else {
+        let next = all.iter().find(|t| t.start >= end).and_then(|t| element_range(src, t)).ok_or_else(edge)?;
+        ((start, end), next)
+    };
+    let between = &src[a.1..b.0];
+    if between.contains('<') {
+        return Err(edge());
+    }
+    if !between.trim().is_empty() {
+        return Err("它和旁边的元素之间隔着文字或模板代码，不能在画板上换位置：请在对话里说。".into());
+    }
+    Ok(format!("{}{}{between}{}{}", &src[..a.0], &src[b.0..b.1], &src[a.0..a.1], &src[b.1..]))
 }
 
 /// Moves the edits of the file at `path` after a restructure: positions from `from` on shift by `by`; with a
@@ -674,6 +763,76 @@ pub fn add_markup(src: &str, n: usize, markup: &str) -> Result<(String, usize), 
     };
     let new_n = all.iter().filter(|t| t.start < at).count() + 1;
     Ok((format!("{}{markup}{}", &src[..at], &src[at..]), new_n))
+}
+
+// ---- pages ----
+
+/// The blocks a template fills: (name, what it puts there), in the order written.
+fn blocks(src: &str) -> Vec<(String, String)> {
+    let mut out = vec![];
+    let mut rest = src;
+    while let Some(at) = rest.find("{%") {
+        let after = rest[at + 2..].trim_start_matches('-').trim_start();
+        let Some(close) = after.find("%}") else { break };
+        let tail = &after[close + 2..];
+        if let Some(name) = after[..close].trim_end_matches('-').trim().strip_prefix("block ") {
+            let end = tail.find("endblock").map_or(tail.len(), |e| tail[..e].rfind("{%").unwrap_or(e));
+            out.push((name.trim().to_string(), tail[..end].to_string()));
+        }
+        rest = tail;
+    }
+    out
+}
+
+/// A page a person adds by hand, made like `sample` (a page the site already has): it extends the same layout,
+/// fills the block that page fills, and titles itself the way that page does. With no sample to go by, or one
+/// that stands alone, a whole plain page. `title` and `hint` are text, not markup.
+pub fn page_like(sample: Option<&str>, title: &str, hint: &str) -> String {
+    let (title, hint) = (escape_text(title), escape_text(hint));
+    let body = format!("<section>\n<h1>{title}</h1>\n<p>{hint}</p>\n</section>");
+    let layout = sample.and_then(|s| s.trim_start().starts_with("{%").then(|| crate::site::referenced(s)).and_then(|r| r.into_iter().next()).filter(|_| s.contains("extends")));
+    let (Some(sample), Some(layout)) = (sample, layout) else {
+        return format!("<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n</head>\n<body>\n<main>\n{body}\n</main>\n</body>\n</html>\n");
+    };
+    let blocks = blocks(sample);
+    let head = ["title", "style", "styles", "head", "meta", "script", "scripts", "description"];
+    // The block the sample puts its content in: the one with the most in it that is not a part of the head.
+    let main = blocks.iter().filter(|(n, _)| !head.contains(&n.as_str())).max_by_key(|(_, c)| c.len()).map_or("main", |(n, _)| n.as_str());
+    let mut out = format!("{{% extends \"{layout}\" %}}\n");
+    if let Some((_, was)) = blocks.iter().find(|(n, _)| n == "title") {
+        // "About · " keeps its separator: the layout writes the site's name after it.
+        let sep: String = was.trim_end().chars().rev().take_while(|c| "·-|—–:".contains(*c)).collect();
+        let tail = if sep.is_empty() { String::new() } else { format!(" {sep} ") };
+        out.push_str(&format!("{{% block title %}}{title}{tail}{{% endblock %}}\n"));
+    }
+    out.push_str(&format!("{{% block {main} %}}\n{body}\n{{% endblock %}}\n"));
+    out
+}
+
+/// The link a new navigation link is made as a copy of: the last one inside the first `<nav>` of `src` whose
+/// text and address are written in the file (one that comes from data cannot be renamed and pointed elsewhere).
+pub fn nav_link(src: &str) -> Option<usize> {
+    nav_links(src).into_iter().rfind(|(_, text, href)| text.is_some() && href.is_some()).map(|(n, _, _)| n)
+}
+
+/// The links written inside the first `<nav>` of `src`, in order: (position, its text when that is plain text
+/// written in the file, where it points when that is written in the file). `None` for what comes from data or
+/// template code, which a person changes in the chat instead.
+pub fn nav_links(src: &str) -> Vec<(usize, Option<String>, Option<String>)> {
+    let all = tags(src);
+    let Some((nav, end)) = all.iter().find(|t| t.name == "nav").and_then(|t| element_range(src, t).map(|(_, end)| (t, end))) else { return vec![] };
+    all.iter()
+        .filter(|t| t.name == "a" && t.start > nav.start && t.start < end)
+        .map(|t| {
+            let text = element_range(src, t).and_then(|(_, e)| src[..e].rfind("</").filter(|c| *c >= t.open_end).map(|c| &src[t.open_end..c])).filter(|inner| !inner.contains(['<', '{'])).map(unescape_text);
+            (t.n, text, link_of(src, t))
+        })
+        .collect()
+}
+
+/// `escape_text` undone, for showing text written in a template back to the person who may retype it.
+fn unescape_text(text: &str) -> String {
+    text.trim().replace("&lt;", "<").replace("&gt;", ">").replace("&#123;", "{").replace("&#125;", "}").replace("&#37;", "%").replace("&amp;", "&")
 }
 
 /// Follows the edits of the file at `path` into its new source `new`: an edit stays where its element still
@@ -800,14 +959,14 @@ mod tests {
 
     #[test]
     fn annotate_marks_drawn_elements_and_edited_ones() {
-        let out = annotate("index.html", PAGE, &json!({}), true);
+        let out = annotate("index.html", PAGE, &json!({}), true, None);
         assert!(out.contains("<h1 data-hc-src=\"index.html#6\" class=\"{{ c }}\">"));
         assert!(out.contains("<a data-hc-src=\"index.html#9\" href"));
         assert!(!out.contains("<body data-hc"));
-        assert_eq!(annotate("index.html", PAGE, &json!({}), false), PAGE);
+        assert_eq!(annotate("index.html", PAGE, &json!({}), false, None), PAGE);
 
         let doc = set_style(&json!({}), "index.html#6", &fingerprint(PAGE, &tags(PAGE)[5]), None, "all", "color", Some("#FFF")).unwrap();
-        let live = annotate("index.html", PAGE, &doc, false);
+        let live = annotate("index.html", PAGE, &doc, false, None);
         assert!(live.contains(&format!("<h1 data-hc=\"{}\" class", id("index.html#6"))));
         assert_eq!(css(&doc, "/").unwrap(), format!("[data-hc=\"{}\"]{{color:#fff !important}}", id("index.html#6")));
     }
@@ -974,7 +1133,7 @@ mod tests {
         assert!(replace_image(src, 2, "/uploads/n.png").unwrap().ends_with("<img src=\"/uploads/n.png\" alt=\"the src is here\">"));
         // Tag names run to whitespace; one built by the template is never marked.
         let src = "<x-foo_bar>a</x-foo_bar><h{{ level }}>b</h{{ level }}>";
-        let out = annotate("a.html", src, &json!({}), true);
+        let out = annotate("a.html", src, &json!({}), true, None);
         assert!(out.starts_with("<x-foo_bar data-hc-src=\"a.html#1\">"), "{out}");
         assert!(out.contains("<h{{ level }}>b"), "{out}");
     }

@@ -12,7 +12,9 @@ pub mod session;
 pub mod settings;
 pub mod sheet;
 pub mod shield;
+pub mod simple;
 pub mod site;
+pub mod toolbox;
 
 use crate::{render, App, Shared};
 use address::Address;
@@ -48,6 +50,20 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/canvas/info", get(canvas::info))
         .route("/admin/canvas/image", post(canvas::image).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
         .route("/admin/canvas/reset", post(canvas::reset))
+        .route("/admin/canvas/link", post(canvas::link))
+        .route("/admin/pages/new", post(canvas::new_page))
+        .route("/admin/env/end", post(simple::end_save))
+        .route("/admin/env/end/{name}/delete", post(simple::end_delete))
+        .route("/admin/env/collection", post(simple::collection_new))
+        .route("/admin/c/{name}/field", post(simple::field_add))
+        .route("/admin/c/{name}/about", post(simple::collection_about))
+        .route("/admin/navlinks", get(simple::nav_list))
+        .route("/admin/navlinks/add", post(canvas::nav_add))
+        .route("/admin/tools", get(toolbox::show))
+        .route("/admin/tools/{name}", post(toolbox::run).layer(DefaultBodyLimit::max(4 << 20)))
+        .route("/admin/source", get(toolbox::source))
+        .route("/admin/hand", get(canvas::hand_list))
+        .route("/admin/hand/{id}/undo", post(canvas::hand_undo))
         .route("/admin/chat", post(chat::post).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
         .route("/admin/chat/new", post(chat::new))
         .route("/admin/chat/stop", post(chat::stop))
@@ -117,32 +133,45 @@ pub fn router(app: Shared) -> Router {
         .with_state(app)
 }
 
-/// Every browser request that writes (anything but GET, HEAD, OPTIONS) must come from our own origin when it says
-/// where it comes from.
-/// Every `/admin` path except the login page and static files needs a session; the user lands in the request extensions.
-/// Mounted in `api::router` around everything, so routes merged by later tasks are covered too.
-/// Who is asking, as 防护 counts them (`client_key`), for the handlers that count what they hand out.
+/// Who is asking, as the shield counts them (`client_key`), for the handlers that count what they hand out.
 #[derive(Clone, Debug)]
 pub struct Visitor(pub String);
 
+/// `HC_TRUST_PROXY=1`: a reverse proxy is in front, and the address it wrote is the visitor's. Read once.
+pub fn trust_proxy() -> bool {
+    static TRUST: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("HC_TRUST_PROXY").is_ok_and(|v| v == "1"));
+    *TRUST
+}
+
+/// Around every route (mounted in `api::router`). The shield first; then every browser request that writes
+/// (anything but GET, HEAD, OPTIONS) must come from our own origin when it says where it comes from, and every
+/// `/admin` path except the login page and static files needs a session, whose user lands in the request
+/// extensions. A client that keeps asking for addresses that are not there is counted on the way out.
 pub async fn guard(State(app): State<Shared>, mut req: Request, next: Next) -> Response {
     let peer = req.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0);
-    let client = client_key(req.headers(), peer, std::env::var("HC_TRUST_PROXY").is_ok_and(|v| v == "1"));
-    if let Some((stopped, record)) = shielded(&app, &req, &client) {
-        if let Some((client, kind, path, ua)) = record {
-            let a = app.clone();
-            let _ = tokio::task::spawn_blocking(move || crate::shield::log(&a.conn(), &client, kind, &path, &ua)).await;
+    let client = client_key(req.headers(), peer, trust_proxy());
+    let record = |app: Shared, client: String, kind: &'static str, path: String, ua: String| async move {
+        let _ = tokio::task::spawn_blocking(move || crate::shield::log(&app.conn(), &client, kind, &path, &ua)).await;
+    };
+    if let Some((stopped, noted)) = shielded(&app, &req, &client) {
+        if let Some((client, kind, path, ua)) = noted {
+            record(app.clone(), client, kind, path, ua).await;
         }
         return stopped;
     }
-    req.extensions_mut().insert(Visitor(client));
+    req.extensions_mut().insert(Visitor(client.clone()));
     let browser = crate::i18n::for_visitor(req.headers(), req.uri().query());
-    let (lang, resp) = guarded(app, req, next, browser).await;
+    let counts = crate::shield::Shield::counts_misses(req.method().as_str(), req.uri().path());
+    let (path, ua) = (req.uri().path().to_string(), req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string());
+    let (lang, resp) = guarded(app.clone(), req, next, browser).await;
+    if counts && resp.status() == StatusCode::NOT_FOUND && app.shield.missed(&client, std::time::Instant::now()) {
+        record(app, client, "scan", path, ua).await;
+    }
     plain_in(lang, resp).await
 }
 
-/// 防护, before anything else looks at the request: `None` lets it through, else the answer it gets and, when it
-/// is worth writing down for the admin, the record: (client, kind, path, user agent).
+/// The shield, before anything else looks at the request: `None` lets it through, else the answer it gets and,
+/// when it is worth keeping in `shield_events`, the record: (client, kind, path, user agent).
 #[allow(clippy::type_complexity)]
 fn shielded(app: &Shared, req: &Request, client: &str) -> Option<(Response, Option<(String, &'static str, String, String)>)> {
     use crate::shield::{self, Verdict};
@@ -152,9 +181,11 @@ fn shielded(app: &Shared, req: &Request, client: &str) -> Option<(Response, Opti
     let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let passed = session::cookie_value(req.headers(), shield::COOKIE).and_then(|p| app.shield.passes(&p, &client, &ua, unix));
     let now = std::time::Instant::now();
-    // A browser says when it asks on behalf of another site's page.
-    let cross_site = req.headers().get("sec-fetch-site").is_some_and(|v| v == "cross-site");
-    let verdict = app.shield.check(&client, req.method().as_str(), &path, &ua, passed, cross_site, now);
+    // A browser says when a page made it ask: another site's page, or a tag or script of any page (anything but
+    // the visitor going to an address themselves).
+    let page_made = req.headers().get("sec-fetch-site").is_some_and(|v| v == "cross-site") || req.headers().get("sec-fetch-dest").is_some_and(|v| v != "document");
+    let target = req.uri().path_and_query().map_or(path.as_str(), |t| t.as_str());
+    let verdict = app.shield.check(&client, req.method().as_str(), target, &ua, passed, page_made, now);
     // A program calling the API or a function reads its refusal as JSON, a page's visitor as words.
     let program = path == "/mcp" || path.starts_with("/api/") || crate::func::is_fn_path(path.trim_start_matches('/'));
     let refuse = |status: StatusCode, said: &'static str| match program {
@@ -226,7 +257,7 @@ async fn guarded(app: Shared, mut req: Request, next: Next, browser: crate::i18n
     }
     let headers = req.headers().clone();
     let a = app.clone();
-    match tokio::task::spawn_blocking(move || session::from_cookie(&a.conn(), &headers)).await.ok().flatten() {
+    match tokio::task::spawn_blocking(move || session::current(&a, &headers)).await.ok().flatten() {
         Some(user) => {
             let lang = crate::i18n::Lang::of_prefs(&user.prefs);
             req.extensions_mut().insert(user);
@@ -237,7 +268,7 @@ async fn guarded(app: Shared, mut req: Request, next: Next, browser: crate::i18n
     }
 }
 
-/// The front door, around everything. Reads where the admin lives, routes by Host in 分开 mode
+/// The front door, around everything. Reads where the admin lives, routes by Host in separate mode
 /// (`address::route`), hands the `Address` to the handlers, and sets the headers every response gets: the admin
 /// CSP on `/admin` pages, HSTS on https.
 pub async fn security_headers(State(app): State<Shared>, mut req: Request, next: Next) -> Response {
@@ -276,7 +307,7 @@ fn headers(app: &App, addr: &Address, path: &str, mut resp: Response) -> Respons
     let h = resp.headers_mut();
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("strict-origin-when-cross-origin"));
-    // In 分开 mode the admin frames the live site from its own origin: there the CSP's frame-ancestors decides
+    // In separate mode the admin frames the live site from its own origin: there the CSP's frame-ancestors decides
     // (it names the admin), and X-Frame-Options, which can only say "same origin", is left out.
     let csp_frames = h.get(header::CONTENT_SECURITY_POLICY).is_some_and(|v| v.to_str().unwrap_or_default().contains("frame-ancestors"));
     if addr.admin.is_none() || !csp_frames {
@@ -287,7 +318,7 @@ fn headers(app: &App, addr: &Address, path: &str, mut resp: Response) -> Respons
         h.insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
     }
     if path.starts_with("/admin") {
-        // 分开: the 线上 view frames the site's origin.
+        // separate: the live view frames the site's origin.
         let csp = match &addr.admin {
             Some(_) => HeaderValue::from_str(&ADMIN_CSP.replace("frame-src 'self';", &format!("frame-src 'self' {};", app.origin))).ok(),
             None => None,
@@ -298,15 +329,17 @@ fn headers(app: &App, addr: &Address, path: &str, mut resp: Response) -> Respons
 }
 
 /// Who is calling, for rate limiting: the peer address, or with `trust_proxy` the address the proxy in front
-/// appended last to `X-Forwarded-For` (earlier entries are whatever the client sent).
+/// appended last to `X-Forwarded-For`: the last entry of the last such line (earlier entries, and earlier lines,
+/// are whatever the client sent). Addresses are counted as `shield::key_of` says; what is no address is not
+/// believed.
 pub fn client_key(headers: &HeaderMap, peer: Option<SocketAddr>, trust_proxy: bool) -> String {
-    let forwarded = || headers.get("x-forwarded-for")?.to_str().ok()?.rsplit(',').next().map(str::trim).filter(|s| !s.is_empty());
+    let forwarded = || headers.get_all("x-forwarded-for").iter().next_back()?.to_str().ok()?.rsplit(',').next()?.trim().parse::<std::net::IpAddr>().ok();
     // The server listens on loopback only, so a loopback peer is the reverse proxy in front: the address it appended
     // last is the visitor. Without this every visitor would share one rate-limit key.
     let via_local_proxy = peer.is_some_and(|p| p.ip().is_loopback());
     match (trust_proxy || via_local_proxy, forwarded()) {
-        (true, Some(ip)) => ip.to_string(),
-        _ => peer.map_or_else(|| "unknown".into(), |a| a.ip().to_string()),
+        (true, Some(ip)) => crate::shield::key_of(ip),
+        _ => peer.map_or_else(|| "unknown".into(), |a| crate::shield::key_of(a.ip())),
     }
 }
 
@@ -352,8 +385,7 @@ struct LoginForm {
 }
 
 async fn login(State(app): State<Shared>, Extension(addr): Extension<Address>, peer: Option<Extension<ConnectInfo<SocketAddr>>>, headers: HeaderMap, Form(f): Form<LoginForm>) -> Response {
-    let trust = std::env::var("HC_TRUST_PROXY").is_ok_and(|v| v == "1");
-    let client = client_key(&headers, peer.map(|Extension(ConnectInfo(a))| a), trust);
+    let client = client_key(&headers, peer.map(|Extension(ConnectInfo(a))| a), trust_proxy());
     let lang = crate::i18n::for_visitor(&headers, None);
     // The token this browser was left the last time it logged in, if it was here before.
     let device = session::cookie_value(&headers, session::DEVICE_COOKIE);
@@ -388,7 +420,7 @@ async fn login(State(app): State<Shared>, Extension(addr): Extension<Address>, p
     };
     match done {
         Ok((token, left)) => {
-            // Host-only (no Domain): in 分开 mode the cookie stays on the admin's host.
+            // Host-only (no Domain): in separate mode the cookie stays on the admin's host.
             let cookie = session::session_cookie(&token, addr.secure());
             let mut resp = ([(header::SET_COOKIE, cookie)], Redirect::to("/admin")).into_response();
             if let Some(Ok(cookie)) = left.map(|token| session::device_cookie(&token, addr.secure()).parse()) {

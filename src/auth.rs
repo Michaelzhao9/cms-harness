@@ -283,8 +283,21 @@ pub fn create_admin(conn: &Connection, email: &str, role: &str, password: Option
     Ok(password)
 }
 
+/// What is kept of a secret a client holds (an API key, a session token): its SHA-256, in hex. The secret itself
+/// is random and long, so nothing slower is needed, and a leaked database gives nobody a way in.
+pub fn sha256_hex(secret: &str) -> String {
+    hex::encode(Sha256::digest(secret.as_bytes()))
+}
+
+/// A new secret for a client to hold: 32 random bytes, in hex.
+pub fn random_hex() -> String {
+    let mut bytes = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+    hex::encode(bytes)
+}
+
 fn key_hash(key: &str) -> String {
-    hex::encode(Sha256::digest(key.as_bytes()))
+    sha256_hex(key)
 }
 
 pub fn create_key(conn: &Connection, name: &str, scopes: &[Scope]) -> Result<String, String> {

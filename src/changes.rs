@@ -64,15 +64,7 @@ impl fmt::Display for Target {
     }
 }
 
-pub fn status(published: bool, draft: bool, draft_deleted: bool) -> &'static str {
-    match (published, draft, draft_deleted) {
-        (false, true, _) => "draft",
-        (false, false, _) => "deleted",
-        (true, _, true) => "deleting",
-        (true, true, false) => "changed",
-        (true, false, false) => "published",
-    }
-}
+pub use crate::query::status;
 
 fn db(target: &Target, e: crate::db::Error) -> String {
     format!("读写“{target}”失败：{e}")
@@ -189,25 +181,30 @@ pub fn mark_deleted_in(tx: &Connection, actor: &Actor, target: &Target, note: &s
 
 pub fn discard(conn: &Connection, target: &Target) -> Result<(), String> {
     let tx = conn.unchecked_transaction().map_err(|e| db(target, e))?;
-    if !liveness(&tx, target)?.1 && !matches!(target, Target::Notes) {
+    discard_in(&tx, target)?;
+    tx.commit().map_err(|e| db(target, e))
+}
+
+/// `discard` inside a transaction the caller holds.
+pub fn discard_in(tx: &Connection, target: &Target) -> Result<(), String> {
+    if !liveness(tx, target)?.1 && !matches!(target, Target::Notes) {
         if let Target::Collection(name) = target {
             // Discarding a collection that was never published would wipe its records without the count that
             // delete_collection asks for.
-            let count = record_count(&tx, name)?;
+            let count = record_count(tx, name)?;
             if count > 0 {
                 return Err(format!(
                     "集合“{name}”从未发布，放弃它会连同 {count} 条记录一起清除、无法恢复：确认要这样做，请改用 delete_collection 并加上 confirm: {count}。"
                 ));
             }
         }
-        remove_row(&tx, target)?;
+        remove_row(tx, target)
     } else {
         if let Target::Collection(name) = target {
-            back_to_live(&tx, name, "放弃集合的草稿")?;
+            back_to_live(tx, name, "放弃集合的草稿")?;
         }
-        clear_draft(&tx, target)?;
+        clear_draft(tx, target)
     }
-    tx.commit().map_err(|e| db(target, e))
 }
 
 struct CollRow {
@@ -610,6 +607,12 @@ fn slot(conn: &Connection, target: &Target) -> Result<Option<Slot>, String> {
     )
     .optional()
     .map_err(|e| db(target, e))
+}
+
+/// An object's draft as it stands: the draft document as stored (`None`: no draft) and whether it waits to be
+/// deleted. What `hand` keeps of a draft before a person changes it by hand.
+pub fn draft_state(conn: &Connection, target: &Target) -> Result<(Option<String>, bool), String> {
+    Ok(slot(conn, target)?.map_or((None, false), |s| (s.draft, s.draft_deleted)))
 }
 
 /// Status of any object; a missing row reads as "deleted".

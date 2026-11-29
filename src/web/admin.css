@@ -439,7 +439,7 @@ figcaption code { padding: 0; background: none; font-size: 11px; color: var(--mu
 .sheet { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 8px 28px 10px; font-size: 13px; }
 .sheet form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; }
 .sheet input[type='file'] { max-width: 16em; font-size: 13px; color: var(--ink-2); }
-/* The environment at a glance: every 端, then the data they share. */
+/* The environment at a glance: every surface, then the data they share. */
 .env { display: flex; flex-direction: column; gap: 14px; max-width: 720px; }
 .env section { display: flex; flex-direction: column; gap: 6px; padding-top: 18px; }
 .env h2 { font-size: 16px; font-weight: 600; }
@@ -748,3 +748,64 @@ body.signin { background: #efeff1; }
 .unused-note { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin: 0 28px 14px; padding: 12px 14px; border-radius: 10px; background: var(--tint); font-size: 13px; }
 .unused-note p { margin: 0; flex: 1 1 280px; }
 .unused-note form { margin: 0; }
+/* ---- hand edits: what was changed by hand on the drafts, each with its own undo ---- */
+.menu.hand summary .n { min-width: 16px; padding: 0 4px; border-radius: 8px; background: var(--mark); color: var(--ink); font-size: 11px; font-weight: 600; line-height: 16px; text-align: center; font-variant-numeric: tabular-nums; }
+.menu .hand-pop { width: min(380px, calc(100vw - 32px)); max-height: min(560px, calc(100vh - 120px)); padding: 0; overflow: auto; overscroll-behavior: contain; }
+.hand-head { position: sticky; top: 0; z-index: 1; display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 14px 16px 10px; background: #fff; border-bottom: 1px solid var(--hair); font-size: 15px; font-weight: 650; color: var(--ink); }
+.hand-head span { font-size: 12px; font-weight: 400; color: var(--muted); }
+.hand-none { margin: 0; padding: 18px 16px 20px; font-size: 13px; line-height: 1.6; color: var(--muted); }
+.hand-list { list-style: none; margin: 0; padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+.hand-row { display: flex; align-items: flex-start; gap: 6px; border-radius: 10px; }
+.hand-row:hover { background: var(--panel); }
+.hand-what { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 9px 10px; border: 0; border-radius: 10px; background: transparent; color: var(--ink-2); font: inherit; font-size: 13px; line-height: 1.45; text-align: left; cursor: pointer; }
+.hand-kind { font-weight: 600; color: var(--ink); }
+.hand-el, .hand-diff, .hand-note { max-width: 100%; overflow-wrap: anywhere; }
+.hand-el code, .hand-diff code { padding: 1px 5px; border-radius: 5px; background: rgba(16, 16, 24, .06); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
+.hand-diff s { color: var(--ink-3); }
+.hand-diff b { font-weight: 600; color: var(--ink); }
+.hand-by, .hand-note { font-size: 11.5px; color: var(--ink-3); }
+.hand-undo { flex: none; display: flex; flex-direction: column; align-items: center; gap: 1px; margin: 7px 8px 0 0; padding: 5px 10px; border: 1px solid var(--rule); border-radius: 8px; background: #fff; color: var(--ink); font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; }
+.hand-undo:hover { border-color: var(--ink); }
+.hand-undo:disabled { opacity: .5; cursor: default; }
+.hand-along { font-size: 10.5px; font-weight: 400; color: var(--muted); white-space: nowrap; }
+.hand-stuck { flex: none; margin: 10px 10px 0 0; font-size: 11.5px; color: var(--ink-3); cursor: help; }
+/* ---- a new page by hand ---- */
+.newpage { position: absolute; z-index: 8; top: 12px; left: 0; right: 0; margin: 0 auto; width: min(360px, calc(100% - 24px)); display: flex; flex-direction: column; gap: 12px; padding: 18px;
+  border-radius: 16px; background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, .08), 0 24px 56px -20px rgba(0, 0, 0, .4); animation: hc-rise .16s var(--ease); }
+.newpage[hidden] { display: none; }
+.np-head { margin: 0; font-size: 16px; font-weight: 650; color: var(--ink); }
+.np-f { display: flex; flex-direction: column; gap: 5px; font-size: 13px; }
+.np-hint { margin: 0; font-size: 12px; line-height: 1.55; color: var(--muted); }
+.newpage .actions { justify-content: flex-end; gap: 8px; }
+.in.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+/* ---- a link's address, in the element bar ---- */
+.cpop.link { flex-direction: row; align-items: center; gap: 6px; min-width: 280px; padding: 6px; }
+.cpop.link .in { height: 32px; flex: 1 1 0; }
+.cpop.link .go { flex: none; height: 32px; padding: 0 12px; border-radius: 8px; background: var(--ink); color: #fff; font-weight: 600; }
+.cpop.link .go:hover { background: var(--ink-2); }
+@media (prefers-reduced-motion: reduce) { .newpage { animation: none; } }
+/* ---- by hand: every tool as a form ---- */
+.toolbox .set-t.mono, .toolbox .lb .mono, .toolbox .check .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+.toolbox .hint { margin: 4px 0 0; font-size: 12px; line-height: 1.55; color: var(--muted); }
+.tool-out { max-height: 420px; margin: 8px 0 0; padding: 12px 14px; overflow: auto; border-radius: 10px; background: var(--panel); font: 12.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* ---- the site's navigation, as a list ---- */
+.ib.wide.txt { padding: 0 8px; font-size: 13px; font-weight: 500; }
+.menu .navl-pop { width: min(460px, calc(100vw - 32px)); max-height: min(560px, calc(100vh - 120px)); padding: 0; overflow: auto; overscroll-behavior: contain; }
+.navl-list { list-style: none; margin: 0; padding: 10px 12px 4px; display: flex; flex-direction: column; gap: 6px; }
+.navl-row, .navl-add { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 28px 28px 28px; align-items: center; gap: 6px; }
+.navl-row .in, .navl-add .in { height: 34px; padding: 0 10px; }
+.navl-row .in:disabled { background: var(--panel); color: var(--ink-3); }
+.navl-row .ib.down .icon { transform: rotate(180deg); }
+.navl-row .ib:disabled { opacity: .3; cursor: default; }
+.navl-add { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 96px; margin: 0; padding: 10px 12px 12px; border-top: 1px solid var(--hair); }
+.navl-add .go { height: 34px; border-radius: 8px; background: var(--ink); color: #fff; font-size: 13px; font-weight: 600; }
+/* ---- plain forms: a surface, a kind of content, a field ---- */
+.pick { margin: 0; padding: 0; border: 0; display: flex; flex-direction: column; gap: 8px; }
+.pick .req { margin-left: 6px; font-size: 12px; color: var(--muted); }
+.frow { display: grid; grid-template-columns: minmax(0, 1.1fr) 132px minmax(0, 1.4fr); gap: 8px; }
+.menu .form-pop { width: 300px; padding: 16px; gap: 12px; }
+.txt.bad { color: var(--bad); }
+@media (max-width: 640px) { .frow { grid-template-columns: 1fr; } }
+.records > .set.about { margin: 12px 28px 0; }
+.chip { display: inline-flex; align-items: baseline; gap: 5px; margin: 4px 6px 0 0; padding: 2px 10px; border-radius: 999px; background: var(--panel); font-size: 13px; color: var(--ink); }
+.chip .req { font-size: 11.5px; color: var(--muted); }

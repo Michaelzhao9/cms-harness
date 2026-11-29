@@ -62,7 +62,7 @@ fn skill_list(app: &App) -> Vec<Value> {
         .collect()
 }
 
-/// The admin's own default chat size (the 外观 choice), not this session's.
+/// The admin's own default chat size (the Appearance choice), not this session's.
 fn chat_default(app: &App, user: &AdminUser) -> String {
     app.conn()
         .query_row("SELECT json_extract(prefs, '$.chat') FROM admins WHERE id = ?1", [user.id], |r| r.get::<_, Option<String>>(0))
@@ -104,7 +104,7 @@ struct Extra {
     notes: Option<String>,
     /// The model form as posted (a detect, or a refused save).
     model: ModelForm,
-    /// The admin address as typed into a refused 网址 form.
+    /// The admin address as typed into a refused Address form.
     address: Option<String>,
     saved: String,
     /// The row to show open (`s-model`, …): the one a refused form came from.
@@ -183,7 +183,7 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
     let status = if extra.error.is_some() { StatusCode::BAD_REQUEST } else { StatusCode::OK };
     let address = super::address::section(app, extra.address);
     let ctx = json!({
-        // Tools are the admin's, content is the site's (two different origins in 分开 mode).
+        // Tools are the admin's, content is the site's (two different origins in separate mode).
         "mcp_url": format!("{}/mcp", address["admin"].as_str().unwrap_or(&app.origin)),
         "api_url": format!("{}/api/v1/content/", app.origin),
         "address": address,
@@ -237,7 +237,7 @@ fn refused(app: &App, user: &AdminUser, error: String) -> Result<Out, Out> {
     settings_page(app, user, Extra { error: Some(error), ..Default::default() })
 }
 
-/// The 网址 form refused, with what was typed.
+/// The Address form refused, with what was typed.
 pub(super) fn address_refused(app: &App, user: &AdminUser, error: String, typed: String) -> Result<Out, Out> {
     settings_page(app, user, Extra { error: Some(error), address: Some(typed), open: Some("s-address"), ..Default::default() })
 }
@@ -684,7 +684,7 @@ pub async fn save_web_search(State(app): State<Shared>, Extension(user): Extensi
     .await
 }
 
-// ---- 通知 ----
+// ---- Notifications ----
 
 /// `POST /admin/settings/hooks`: adds a destination for messages (builders only).
 pub async fn add_hook(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
@@ -725,7 +725,7 @@ pub async fn test_hook(State(app): State<Shared>, Extension(user): Extension<Adm
     }
 }
 
-// ---- 外部服务 ----
+// ---- Outside services ----
 
 /// `POST /admin/settings/services`: registers a service functions may call, or changes one; a key left empty
 /// stays as it was (builders only).

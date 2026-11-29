@@ -65,7 +65,7 @@ enum Ran {
 
 fn respond_as(app: &App, conn: &Connection, mode: Mode, call: Call, reading: Option<&func::OnReader<'_>>) -> Ran {
     let rel = call.path.trim_start_matches('/');
-    // An 端 only members may enter: its functions are behind the same door as its pages.
+    // A surface only members may enter: its functions are behind the same door as its pages.
     if mode == Mode::Live {
         match crate::ends::door(conn, &crate::ends::load(conn, false), rel, call.member.as_ref()) {
             crate::ends::Door::Open => {}
@@ -116,8 +116,8 @@ pub async fn live(app: Shared, req: Request) -> Response {
     let query = axum::extract::Query::<Vec<(String, String)>>::try_from_uri(&parts.uri).map(|q| q.0).unwrap_or_default();
     let token = super::members::session_token(&parts.headers);
     let (method, path) = (parts.method.as_str().to_string(), parts.uri.path().to_string());
-    // On an 端's own address a function the 端 does not have is the site's own (`/_fn/order` called from its pages),
-    // never another 端's: only a path under the site's `_fn` falls back. (The door is asked again of whatever path
+    // On a surface's own address a function the surface does not have is the site's own (`/_fn/order` called from its pages),
+    // never another surface's: only a path under the site's `_fn` falls back. (The door is asked again of whatever path
     // runs, in `respond_as`.)
     let site_path = parts
         .extensions
@@ -136,13 +136,13 @@ pub async fn live(app: Shared, req: Request) -> Response {
     // `body_of` let it through, so it is text (or empty).
     let raw = String::from_utf8_lossy(&bytes).into_owned();
     let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
-    let ip = super::client_key(&parts.headers, peer, std::env::var("HC_TRUST_PROXY").is_ok_and(|v| v == "1"));
+    let ip = super::client_key(&parts.headers, peer, super::trust_proxy());
     tokio::task::spawn_blocking(move || {
         let call = Call { method, path, query, body, member: None, headers, raw, ip, timer: None };
         // A function that only reads runs on a reader, beside the others; one that writes waits its turn at the
         // writer. Which is which is learnt from its runs (`App::fn_writes`): one that asks to write on a reader is
         // stopped there, having written nothing, and run again at the writer.
-        // A run that calls a service (外部服务) stays on its reader while it waits, and moves to the writer only
+        // A run that calls a service (Outside services) stays on its reader while it waits, and moves to the writer only
         // when it starts to write; `at_once` for one known to call a service first and write after.
         let on_reader = |at_once: bool| -> Ran {
             let reader = app.read();
@@ -161,7 +161,15 @@ pub async fn live(app: Shared, req: Request) -> Response {
         if !known {
             match on_reader(false) {
                 Ran::Answered(resp, logged) => return answered(resp, logged),
-                Ran::Writes => drop(app.fn_writes.lock().unwrap_or_else(|e| e.into_inner()).insert(call.path.clone())),
+                Ran::Writes => {
+                    let mut writes = app.fn_writes.lock().unwrap_or_else(|e| e.into_inner());
+                    // A function file answers every address under it, so the addresses are the caller's to make
+                    // up: past this many, what was learnt is learnt again rather than kept without end.
+                    if writes.len() >= 10_000 {
+                        writes.clear();
+                    }
+                    writes.insert(call.path.clone());
+                }
                 Ran::Fetches => return refuse(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED),
             }
         }
@@ -186,7 +194,7 @@ pub async fn live(app: Shared, req: Request) -> Response {
     .unwrap_or_else(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, &format!("服务器内部错误：{e}")))
 }
 
-/// `call` with its member, and on an 端's own address the site's function when the 端 has none at that path.
+/// `call` with its member, and on a surface's own address the site's function when the surface has none at that path.
 fn ready(app: &App, conn: &Connection, mut call: Call, token: Option<&str>, site_path: Option<&str>) -> Call {
     call.member = member(app, conn, token);
     if let Some(site) = site_path.filter(|_| func::file_of(conn, Mode::Live, &call.path).is_none()) {

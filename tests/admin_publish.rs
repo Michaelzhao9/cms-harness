@@ -349,7 +349,7 @@ async fn deleting_an_unpublished_record_asks_first() {
         assert!(page.contains(needle), "missing {needle}: {page}");
     }
     assert_eq!(status_of(&app, fresh), "draft", "asking deletes nothing");
-    // 丢弃这条草稿 removes it just the same, so it asks too.
+    // Discarding the draft removes it just the same, so it asks too.
     let (status, _, page) = post_form(&app, &format!("/admin/r/{fresh}/discard"), Some(&s), &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("name=\"confirm\" value=\"1\""), "{page}");

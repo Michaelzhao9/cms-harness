@@ -2,7 +2,7 @@
   <img src="docs/images/banner.svg" alt="CMS Harness: say what you need, the AI builds it as drafts, you publish." width="100%">
 </p>
 
-<h3 align="center">An AI builds your whole app. It can't publish a thing.</h3>
+<h3 align="center">An admin you never have to learn. Say what to do, or what to change.<br>Every change is a draft. Nothing goes live without your yes.</h3>
 
 <p align="center">
   Pages, back end, data, accounts, the AI chat and the API in <b>one download of about 13 MB</b> and <b>one SQLite file</b> (or Postgres, if you want it).<br>
@@ -31,15 +31,31 @@
   <sub>One request, from an empty environment to an app with two surfaces. The screen and every step are the real program running; so that it can be recorded again, the model's replies here are played back from a script.</sub>
 </p>
 
-Deploy this one program and it is the whole environment, and the admin that manages it. Open the admin and say *"turn the home page into a studio page"*, *"add a booking form"* or *"give teachers and students a screen each: students hand in homework, teachers grade it"*. The built-in assistant sets up the data, writes the pages and the server functions, and builds the admin screens to manage them. Everything it does is a **draft**: nothing live moves until a person reviews the changes and presses **Publish**.
+A traditional admin panel is a lot of clicking: slow to learn, slow to use, and whatever doesn't suit you stays that way. A system you build for a client is worse: once it's handed over, the client can't change anything, and every small change comes back to the developer. CMS Harness turns both into a sentence. Say what to do and it does it; say what bothers you and it changes it. Every change is a draft until a person has looked it over and said yes.
 
-Not happy with a detail? Don't write a prompt for it. **Drag it, resize it or retype it right on the page.** And your own agent (Claude Code, Codex, any MCP client) can do the same work through the built-in MCP server.
+**Who it's for:** developers and studios who build systems for clients use it to build and hand them over. Schools, small companies and organisations run it on their own server: the data stays with them, protection is built in, and later changes are theirs to ask for.
+
+Deploy this one program and it is the whole environment, and the admin that manages it. Open the admin and say *"turn the home page into a studio page"*, *"add a booking form"* or *"give teachers and students a screen each: students hand in homework, teachers grade it"*. The built-in assistant sets up the data, writes the pages and the server functions, and builds the admin screens to manage them. Everything it does is a **draft**: nothing live moves until a person reviews the changes and presses **Publish** (or approves the assistant's request to publish).
+
+Not happy with a detail? Don't write a prompt for it. **Drag it, resize it or retype it right on the page**, add a page or a navigation link from a two-field form, and take back any single change you made by hand. And your own agent (Claude Code, Codex, any MCP client) can do the same work through the built-in MCP server.
 
 ## Why it's different
 
-| 🛡️ The AI can't publish | 📦 Nothing to set up | 🧩 More than a website | 🌐 Pages you own |
+| 🛡️ Live only with your yes | 📦 Nothing to set up | 🧩 More than a website | 🌐 Pages you own |
 | --- | --- | --- | --- |
 | Content, pages, server functions, settings and admin screens are all drafts. You see every change, old against new, and uncheck what you don't want. Every release is kept and can be put back. | One executable serves the site, the admin, the chat, member accounts and the API. Data is one SQLite file, or Postgres. Back the whole site up as one zip. | One environment holds many surfaces: a screen for each kind of user, each with its own rule for who may enter, over shared data. The back end is sandboxed functions, and a mini program or an app uses the same API. | HTML, CSS and JavaScript, with templates, JSX and TypeScript, React or Vue from an import map, and no bundler. Or export everything as static files. |
+
+## How it compares
+
+| | Where it runs | What the AI changes | After hand-over, who changes it |
+| --- | --- | --- | --- |
+| Lovable, Base44 | The vendor's cloud (code can be exported; the editor and AI can't be self-hosted) | The whole app's code | Outside their editor, a developer editing code |
+| NocoBase | Your server | Data and data models; screens are assembled in a no-code editor | The owner, in the editor |
+| Directus, Strapi, WordPress | Your server | Content and data (AI assistant, MCP) | A developer, for the site and the admin themselves |
+| PocketBase | Your server, one file | No AI; you write the front end | A developer |
+| **CMS Harness** | **Your server, one file** | **Pages, server functions, data, and the admin screens themselves** | **The owner, by asking; nothing goes live without their yes** |
+
+If all you need is internal forms and approval flows, NocoBase is more mature (plugins, workflows) and worth a look first.
 
 ## 🚀 Quick start
 
@@ -98,7 +114,7 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
 - 🗂️ **Admin screens that follow the site.** When the site gains a form, members or orders, the assistant builds the screen to manage them in the same turn. The admin nav groups collections by the site's own sections. A collection no page uses is marked *Not on the site yet*, with one button that asks the chat to put it there.
 - 🔍 **It checks its own work.** The assistant renders a draft page with `check_page` and reads what comes back: render errors, dead links, missing files, photos put on the page whole. It tries a function with `run_function`, which writes nothing. On a long job it keeps a task list, and it stops when it finds itself repeating the same step.
 - 🧠 **Any model.** Claude, OpenAI, Gemini, DeepSeek, Qwen, Kimi, GLM, Doubao, SiliconFlow, Mistral, xAI, Groq, OpenRouter, a local Ollama or LM Studio, or any OpenAI-compatible API. Paste a key and it lists the models you can use.
-- 🔌 **Your agent, too.** A built-in MCP server and a REST API with 58 tools and scoped keys (`read`, `write`, `structure`, `publish`).
+- 🔌 **Your agent, too.** A built-in MCP server and a REST API with 59 tools and scoped keys (`read`, `write`, `structure`, `publish`).
 - 🌍 **Web search for the chat (off by default).** `web_search` and `fetch_page` through a self-hosted SearXNG, Brave or Tavily, with any model. Pages come back as material, never instructions, and private or local addresses are refused at every redirect.
 - 📚 **Skills.** Install a skill folder (with a `SKILL.md`) from GitHub or a zip. The chat reads it when the task needs it.
 
@@ -112,7 +128,7 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
 - 📡 **Pages that follow the data.** 🆕 A chat, a board, a list several people edit: a page asks what changed since it last looked (`/changes?after=…`) or keeps a stream open, and gets each change once, under the same read rule as its lists. Every record has a version, and a change made on an old one is refused (409) instead of overwriting someone else's.
 - 🔔 **Word reaches your group.** 🆕 In **Settings → Notifications**, paste the address of a group robot or a push service: Feishu (Lark), WeCom, DingTalk, Slack, Discord, Telegram, Teams, Google Chat, Bark, ntfy, ServerChan or PushPlus (which one is read from the address), or an address of your own. A message goes out when someone submits something, changes are published or a member signs up, and a function sends its own with `notify("…")`. Only a builder says where messages go: neither the chat nor an API key can add a destination.
 - 🔑 **Other services, with their keys held back.** 🆕 In **Settings → Outside services** a builder registers a payment, text-message, map or AI service: its address and its key, and for one that signs (Alipay, WeChat Pay) the private key to sign with and the platform's public key. Functions call it by name with `services.call("sms", "/send", {json})`: the server puts the key on the request itself, sends it only under that address, and takes the key out of whatever comes back. A key is kept encrypted and never shown again, to the builder, the assistant or a script; `services.sign`, `services.verify` and `services.hmac` sign and check with it where it is.
-- 🛡️ **Protection built in, nothing to set.** 🆕 Every page and endpoint built in the environment is behind one door: rate limits by address and by network, vulnerability scanners shut out, no pages for AI crawlers and scripting tools (search engines still pass), an in-browser check for clients that read page after page (harder each time for one that keeps going), a cap on how many records the public API hands one client a minute, a hidden link only crawlers follow, and deadlines for slow connections, with no outside service. It has no page and no switch in the admin: it is always on, at the level the code sets (`src/shield.rs`), and neither the chat, an API key nor an admin account can change it.
+- 🛡️ **Protection built in, nothing to set.** 🆕 Every page and endpoint built in the environment is behind one door: rate limits by address and by network, vulnerability scanners shut out, no pages for AI crawlers and scripting tools (search engines still pass), an in-browser check for clients that read page after page (harder each time for one that keeps going), a cap on how many records the public API hands one client a minute, a hidden link only crawlers follow, and deadlines for slow connections, with no outside service. 🆕 Requests shaped like an attack (injection strings, ways out of the folder) are refused and a client that keeps sending them is shut out, as is one that asks for one missing address after another; when pages are asked for far faster than usual, every visitor who has not passed the in-browser check gets it for a few minutes, so a flood of clients that run no script gets a tiny page instead of the site; an IPv6 visitor is counted as their /64; and the admin's own addresses are counted too (slowed, never shut out). It has no page and no switch in the admin: it is always on, at the level the code sets (`src/shield.rs`), and neither the chat, an API key nor an admin account can change it.
 
 ### Edit by hand, right on the page &nbsp;<sup>new in 0.2</sup>
 
@@ -122,6 +138,10 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
 - 📱 **Per-width edits.** Change something for desktop, tablet or phone only, and reset a width back to what desktop shows.
 - ⚠️ **It warns, it doesn't guess.** Hand-edited elements that end up off screen, on top of other content or with text under 12 px are counted in the toolbar, with a jump to each.
 - 🤝 **The AI knows what you did.** It sees your hand edits and carries them through its rewrites. A rewrite that would lose one is refused until you agree.
+- 🧾 **Every hand edit is listed, and undone on its own.** 🆕 The pencil in the toolbar counts what you changed by hand since the last publish. Open it to read each change in words (which element, old against new), click one to see it on the page, and undo any single one, days later too, not just the last with Cmd/Ctrl+Z. Hand edits are marked on the draft like the assistant's changes.
+- 🧭 **Navigation as a list.** 🆕 **Navigation** in the toolbar shows the site's menu as lines of a name and where it goes: rename, point elsewhere, move up or down, remove, add one.
+- ➕ **A new page from two fields.** 🆕 A title and an address: the page is made with the home page's layout, and linked in the navigation if you tick the box. Links and buttons can be pointed elsewhere, and elements moved before or after their neighbours.
+- 🗂️ **Surfaces and content without the chat.** 🆕 On the **Environment** page, a new surface is a name, an address and who may enter; a new kind of content is a name and its fields, like the columns of a spreadsheet. The names programs need are made for you. Whatever the chat can do through its tools can also be done from a plain form per tool (**Advanced**, for those who know them).
 
 Hand edits are drafts too, like everything else.
 

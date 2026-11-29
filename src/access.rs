@@ -118,7 +118,7 @@ fn db(e: crate::db::Error) -> String {
 }
 
 /// Adds a record to a live collection whose `create` rule lets `who` do it. It is live at once: no draft, a
-/// version row with actor `member:<id>` or `public:<client>` and note 访客提交. Returns the new record's id.
+/// version row with actor `member:<id>` or `public:<client>` and note visitor submission. Returns the new record's id.
 pub fn submit(conn: &Connection, collection: &str, data: &Value, who: &Submitter) -> Result<i64, String> {
     let def = changes::live_def(conn, collection).map_err(|_| format!("没有可以提交的“{collection}”。"))?;
     let allowed = match (&def.access.create_rule, def.access.create, who) {
@@ -164,7 +164,7 @@ pub fn submit(conn: &Connection, collection: &str, data: &Value, who: &Submitter
 fn throttle(conn: &Connection, who: &Submitter) -> Result<(String, String), String> {
     let (key, per_minute, per_hour, actor) = match who {
         Submitter::Member(id) => (format!("submit:m:{id}"), MEMBER_PER_MINUTE, MEMBER_PER_HOUR, format!("member:{id}")),
-        // The client address is only a rate-limit key, deleted within the hour; history just says 访客.
+        // The client address is only a rate-limit key, deleted within the hour; history just says visitor.
         Submitter::Public(client) => (format!("submit:ip:{client}"), PUBLIC_PER_HOUR, PUBLIC_PER_HOUR, "访客".to_string()),
     };
     conn.execute("DELETE FROM member_attempts WHERE at <= datetime('now', '-1 hour')", []).map_err(db)?;
@@ -261,7 +261,7 @@ pub(crate) fn check_new(conn: &Connection, def: &CollectionDef, docs: &[Value]) 
 /// together: a statement for the records, one or two for their slugs, one for the members' files they hold and,
 /// unless the collection keeps no history, two for a line of history each under `actor`. Their ids, in the order
 /// of `docs`.
-/// `submitted`: someone on the site added them (the admin's "N 条新" counts these), not the environment's own work.
+/// `submitted`: someone on the site added them (the admin's "N new" counts these), not the environment's own work.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_live(conn: &Connection, def: &CollectionDef, docs: &[Value], owner: Option<i64>, submitted: bool, actor: &str, note: &str) -> Result<Vec<i64>, String> {
     use crate::db::Value as Sql;
@@ -510,7 +510,7 @@ pub(crate) fn check_live_relations(conn: &Connection, def: &CollectionDef, doc: 
     Ok(())
 }
 
-/// Visitor and member submissions to a collection since `since` (an SQLite datetime), for the nav's "N 条新".
+/// Visitor and member submissions to a collection since `since` (an SQLite datetime), for the nav's "N new".
 pub fn new_submissions(conn: &Connection, collection: &str, since: Option<&str>) -> i64 {
     conn.query_row(
         "SELECT count(*) FROM records WHERE collection = ?1 AND submitted_at IS NOT NULL AND published IS NOT NULL AND submitted_at > coalesce(?2, '')",

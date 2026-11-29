@@ -1,8 +1,8 @@
-//! 端: the environment holds any number of them. The site at `/` is the first; every other one is a named folder
+//! Surfaces: the environment holds any number of them. The site at `/` is the first; every other one is a named folder
 //! of site files (`teacher/…`, served under `/teacher/`) with a title and a rule for who may come in. The rule is
 //! the kernel's: a page inside the folder never has to check for itself.
 //!
-//! The list lives in the drafted option `ends`, so making, changing and removing an 端 are drafts like everything
+//! The list lives in the drafted option `ends`, so making, changing and removing a surface are drafts like everything
 //! else, and the live site changes only on a publish.
 
 use crate::auth::Actor;
@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 /// The drafted option holding the list.
 pub const KEY: &str = "ends";
 
-/// Who may open an 端 when nothing else is said: anyone.
+/// Who may open a surface when nothing else is said: anyone.
 fn open_door() -> String {
     "public".into()
 }
@@ -30,7 +30,7 @@ pub struct End {
     pub enter: String,
 }
 
-/// What an 端 answers someone at its door.
+/// What a surface answers someone at its door.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Door {
     Open,
@@ -43,8 +43,8 @@ pub enum Door {
 /// Top-level paths the server or the site's own pages already answer on.
 const TAKEN: [&str; 6] = ["admin", "api", "uploads", "mcp", "account", "sitemap"];
 
-/// 端用子域名: every live 端 answers at its own name under the site's host (`teacher.example.com`), the site at
-/// the host itself. `HC_END_SUBDOMAINS` decides when set, else what 设置 → 网址 saved.
+/// surfaces on subdomains: every live surface answers at its own name under the site's host (`teacher.example.com`), the site at
+/// the host itself. `HC_END_SUBDOMAINS` decides when set, else what Settings → Address saved.
 pub fn on_subdomains(app: &crate::App) -> bool {
     match app.env_end_subdomains.get() {
         Some(on) => *on,
@@ -60,7 +60,7 @@ pub fn on_subdomains_in(app: &crate::App, conn: &Connection) -> bool {
     }
 }
 
-/// What 设置 → 网址 saved; `None` when it could not be read.
+/// What Settings → Address saved; `None` when it could not be read.
 pub fn saved_subdomains(conn: &Connection) -> Option<bool> {
     use crate::db::OptionalExtension;
     conn.query_row("SELECT value FROM site_settings WHERE key = 'end_subdomains'", [], |r| r.get::<_, String>(0)).optional().ok().map(|v| v.as_deref() == Some("1"))
@@ -74,7 +74,7 @@ pub fn save_subdomains(conn: &Connection, on: bool) -> Result<(), String> {
     done.map(drop).map_err(|e| format!("保存网址设置失败：{e}"))
 }
 
-/// The origin of 端 `name` on its own subdomain: `https://teacher.example.com` beside `https://example.com`.
+/// The origin of surface `name` on its own subdomain: `https://teacher.example.com` beside `https://example.com`.
 pub fn origin_of(app: &crate::App, name: &str) -> String {
     match app.origin.split_once("://") {
         Some((scheme, host)) => format!("{scheme}://{name}.{host}"),
@@ -82,26 +82,26 @@ pub fn origin_of(app: &crate::App, name: &str) -> String {
     }
 }
 
-/// Where 端 `name` opens: its own subdomain under 端用子域名, else its folder on the site.
+/// Where surface `name` opens: its own subdomain under surfaces on subdomains, else its folder on the site.
 pub fn url(app: &crate::App, conn: &Connection, name: &str) -> String {
     if on_subdomains_in(app, conn) { format!("{}/", origin_of(app, name)) } else { format!("/{name}/") }
 }
 
-/// The 端 of the live site, or of the drafts (`preview`).
+/// The surface of the live site, or of the drafts (`preview`).
 // ponytail: read from the database on every site request, like the languages; keep them on the App behind the
 // `ends` epoch if this ever shows up in a profile.
 pub fn load(conn: &Connection, preview: bool) -> Vec<End> {
     serde_json::from_value(changes::setting(conn, KEY, preview)).unwrap_or_default()
 }
 
-/// The 端 a site path (without its leading slash) is in, when it is in one. Read as the routes read a request:
+/// The surface a site path (without its leading slash) is in, when it is in one. Read as the routes read a request:
 /// `/%74eacher/…` is `/teacher/…`.
 pub fn of<'a>(ends: &'a [End], rel: &str) -> Option<&'a End> {
     let first = crate::routes::decode(rel.split('/').next().unwrap_or_default());
     ends.iter().find(|e| e.name == first)
 }
 
-/// Whether a live path is inside an 端 that is not open to everyone.
+/// Whether a live path is inside a surface that is not open to everyone.
 pub fn closed(ends: &[End], rel: &str) -> bool {
     of(ends, rel).is_some_and(|e| e.enter != "public")
 }
@@ -142,7 +142,7 @@ fn save(conn: &Connection, actor: &Actor, ends: &[End], note: &str) -> Result<()
     }
 }
 
-/// The site files of an 端 (`name` empty: the site itself, everything outside the others' folders), drafts
+/// The site files of a surface (`name` empty: the site itself, everything outside the others' folders), drafts
 /// included: (how many there are, whether any has a change waiting to be published).
 fn files(conn: &Connection, name: &str, others: &[End]) -> Result<(i64, bool), String> {
     let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
@@ -156,7 +156,7 @@ fn files(conn: &Connection, name: &str, others: &[End]) -> Result<(i64, bool), S
     Ok((own.iter().filter(|(_, _, deleting)| !deleting).count() as i64, own.iter().any(|(_, pending, _)| *pending)))
 }
 
-/// Every 端 with its address, who may enter, how far along it is and how many files it holds; the site first.
+/// Every surface with its address, who may enter, how far along it is and how many files it holds; the site first.
 pub fn list(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> Result<Value, String> {
     let (live, now) = (load(conn, false), load(conn, true));
     let mut out = vec![];
@@ -178,7 +178,7 @@ pub fn list(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> 
     Ok(Value::Array(out))
 }
 
-/// Makes an 端 or changes one: a draft.
+/// Makes a surface or changes one: a draft.
 pub fn set(conn: &Connection, actor: &Actor, name: &str, title: Option<String>, enter: Option<String>, note: &str) -> Result<Value, String> {
     check_name(conn, name)?;
     let mut ends = load(conn, true);
@@ -210,7 +210,7 @@ pub fn set(conn: &Connection, actor: &Actor, name: &str, title: Option<String>, 
     Ok(all.as_array().into_iter().flatten().find(|e| e["name"] == name).cloned().unwrap_or(Value::Null))
 }
 
-/// Removes an 端 and, with it, every file in its folder: drafts, gone once published. Taking only the door away
+/// Removes a surface and, with it, every file in its folder: drafts, gone once published. Taking only the door away
 /// would leave a members' pages open to everyone.
 pub fn delete(conn: &Connection, actor: &Actor, name: &str, note: &str) -> Result<Value, String> {
     let mut ends = load(conn, true);

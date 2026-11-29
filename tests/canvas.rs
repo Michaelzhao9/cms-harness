@@ -70,7 +70,8 @@ async fn a_style_edit_is_a_draft_until_published() {
 
     let id = cms_harness::canvas::id("index.html#5");
     let (_, _, preview) = get_with(&app, &format!("{base}/"), Some(&s.0)).await;
-    assert!(preview.contains(&format!("<h1 data-hc-src=\"index.html#5\" data-hc=\"{id}\">")), "{preview}");
+    // Marked as the one change that waits, like a changed file would be.
+    assert!(preview.contains(&format!("<h1 data-hc-src=\"index.html#5\" data-hc=\"{id}\" data-hc-change=\"1\">")), "{preview}");
     assert!(preview.contains(&format!("<style data-hc-canvas>[data-hc=\"{id}\"]{{color:#ff0000 !important}}</style></head>")));
 
     let live = get_text(&app, "/").await;
@@ -118,7 +119,7 @@ async fn text_written_in_the_template_can_be_edited_and_keeps_its_style() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let (_, _, preview) = get_with(&app, &format!("{base}/"), Some(&s.0)).await;
     let id = cms_harness::canvas::id("index.html#5");
-    assert!(preview.contains(&format!("data-hc=\"{id}\">夏季&lt;新品&gt;</h1>")), "{preview}");
+    assert!(preview.contains(&format!("data-hc=\"{id}\" data-hc-change=\"2\">夏季&lt;新品&gt;</h1>")), "{preview}");
     assert!(preview.contains("@media (max-width: 599.98px){"));
     // Text that comes from data is not edited here.
     let (status, _, _) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#6"), ("text", "x")]).await;

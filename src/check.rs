@@ -86,7 +86,7 @@ pub fn page(app: &App, conn: &Connection, path: &str, member: Option<&Value>) ->
     let (status, body) = crate::web::site::draft_as(app, conn, at, &crate::web::func::pairs(query), member.clone());
     let mut out = inspect(app, conn, at, status, &String::from_utf8_lossy(&body));
     out["path"] = json!(path);
-    // What the 端 this page is in will say to this visitor or member once it is live.
+    // What the surface this page is in will say to this visitor or member once it is live.
     out["door"] = json!(match crate::ends::door(conn, &crate::ends::load(conn, true), at.trim_start_matches('/'), member.as_ref()) {
         crate::ends::Door::Open => "open",
         crate::ends::Door::Login => "login",

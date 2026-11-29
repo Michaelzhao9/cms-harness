@@ -1,11 +1,10 @@
 //! Admin sessions, login rate limiting and CSRF tokens.
 
-use crate::auth::{self, Actor};
+use crate::auth::{self, random_hex, sha256_hex, Actor};
 use axum::http::{header, HeaderMap, StatusCode};
 use rand::{rngs::OsRng, RngCore};
 use crate::db::{params, Connection, OptionalExtension};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 
 pub const COOKIE: &str = "hc_admin";
@@ -33,15 +32,6 @@ impl AdminUser {
     }
 }
 
-fn random_hex() -> String {
-    let mut bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut bytes);
-    hex::encode(bytes)
-}
-
-fn sha256_hex(s: &str) -> String {
-    hex::encode(Sha256::digest(s.as_bytes()))
-}
 
 /// Compares in time that depends only on the lengths.
 fn constant_eq(a: &[u8], b: &[u8]) -> bool {
@@ -182,7 +172,6 @@ pub fn logout(conn: &Connection, token_hash: &str) {
     let _ = conn.execute("DELETE FROM admin_sessions WHERE token_hash = ?1", [token_hash]);
 }
 
-/// The value of the cookie `name`, from any `Cookie` header.
 /// Every value sent for the cookie `name`, in order. A site on a parent domain can plant a same-named cookie with a
 /// longer path that the browser sends first, so callers that authenticate try them all.
 pub fn cookie_values(headers: &HeaderMap, name: &str) -> Vec<String> {
@@ -196,6 +185,7 @@ pub fn cookie_values(headers: &HeaderMap, name: &str) -> Vec<String> {
         .collect()
 }
 
+/// The value of the cookie `name`, from any `Cookie` header: the first one sent.
 pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(header::COOKIE)
@@ -211,10 +201,43 @@ pub fn from_cookie(conn: &Connection, headers: &HeaderMap) -> Option<AdminUser> 
     cookie_values(headers, COOKIE).iter().find_map(|t| from_token(conn, t))
 }
 
+/// `from_cookie` for a request: asked on a connection that only reads, so anyone sending cookies at `/admin`
+/// makes no writer wait; a request with no session cookie asks the database nothing. Only an expired session
+/// (to delete it) takes the writer.
+pub fn current(app: &crate::App, headers: &HeaderMap) -> Option<AdminUser> {
+    let tokens = cookie_values(headers, COOKIE);
+    if tokens.is_empty() {
+        return None;
+    }
+    let read = app.read();
+    if read.is_writer() {
+        return tokens.iter().find_map(|t| from_token(&read, t));
+    }
+    let found = tokens.iter().find_map(|t| lookup(&read, t));
+    drop(read);
+    match found {
+        Some((user, true)) => Some(user),
+        Some((user, false)) => {
+            logout(&app.conn(), &user.token_hash);
+            None
+        }
+        None => None,
+    }
+}
+
 fn from_token(conn: &Connection, token: &str) -> Option<AdminUser> {
+    let (user, live) = lookup(conn, token)?;
+    if !live {
+        logout(conn, &user.token_hash);
+        return None;
+    }
+    Some(user)
+}
+
+/// The admin a session token belongs to, and whether the session is still good.
+fn lookup(conn: &Connection, token: &str) -> Option<(AdminUser, bool)> {
     let token_hash = sha256_hex(token);
-    let (user, live) = conn
-        .query_row(
+    conn.query_row(
             "SELECT a.id, a.email, a.role, s.csrf, a.prefs, s.prefs, s.expires_at > datetime('now')
              FROM admin_sessions s JOIN admins a ON a.id = s.admin_id WHERE s.token_hash = ?1",
             [&token_hash],
@@ -230,12 +253,7 @@ fn from_token(conn: &Connection, token: &str) -> Option<AdminUser> {
                 Ok((user, r.get::<_, bool>(6)?))
             },
         )
-        .ok()?;
-    if !live {
-        logout(conn, &token_hash);
-        return None;
-    }
-    Some(user)
+        .ok()
 }
 
 // ---- the site preview's tokens ----
@@ -258,6 +276,23 @@ pub fn issue_preview(conn: &Connection, token_hash: &str) -> Result<String, Stri
     )
         .map_err(db)?;
     Ok(token)
+}
+
+/// Whether a preview token is live (and its session too), asked without writing anything: `Some(true)` when it
+/// runs out within half an hour and `use_preview` should keep it alive, `Some(false)` when it is good as it is.
+/// What is not shaped like a token asks the database nothing.
+pub fn preview_live(conn: &Connection, token: &str) -> Option<bool> {
+    if !(token.len() == 32 && token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) {
+        return None;
+    }
+    conn.query_row(
+        "SELECT expires_at < datetime('now', '+30 minutes') FROM preview_tokens
+         WHERE token_hash = ?1 AND expires_at > datetime('now') AND coalesce(created_at, expires_at) > datetime('now', '-8 hours')
+         AND session IN (SELECT token_hash FROM admin_sessions WHERE expires_at > datetime('now'))",
+        [sha256_hex(token)],
+        |r| r.get(0),
+    )
+    .ok()
 }
 
 /// True when the token is live (and its session too); each use keeps it alive for another hour, at most 8 hours
@@ -335,13 +370,13 @@ pub fn change_password(conn: &Connection, admin_id: i64, old: &str, new: &str, k
     Ok(())
 }
 
-/// The `Set-Cookie` value for a new session.
 /// The cookie that leaves a browser its token. Scripts cannot read it, another site cannot make the browser send
 /// it, and it goes back to one address only: the login it is for.
 pub fn device_cookie(token: &str, secure: bool) -> String {
     format!("{DEVICE_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/admin/login; Max-Age={}{}", auth::DEVICE_DAYS * 24 * 3600, if secure { "; Secure" } else { "" })
 }
 
+/// The `Set-Cookie` value for a new session.
 pub fn session_cookie(token: &str, secure: bool) -> String {
     format!("{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={MAX_AGE}{}", if secure { "; Secure" } else { "" })
 }

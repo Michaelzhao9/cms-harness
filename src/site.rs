@@ -284,7 +284,7 @@ pub fn language_groups(conn: &Connection, langs: &crate::langs::Languages) -> Re
         }
         groups.push(g);
     }
-    // Record pages: each language's own address, where the record is in that language. Not the ones inside an 端
+    // Record pages: each language's own address, where the record is in that language. Not the ones inside a surface
     // only members may enter (`public_paths` leaves those out of the page files above).
     let ends = crate::ends::load(conn, false);
     for (def, _) in crate::routes::routable_public(conn) {
@@ -340,7 +340,7 @@ pub fn public_paths(conn: &Connection) -> Result<Vec<(String, Option<String>)>, 
         urls.push((url, lastmod.map(|d| d.chars().take(10).collect())));
     }
     urls.extend(crate::routes::public_pages(conn));
-    // Pages of an 端 only members may enter are not public.
+    // Pages of a surface only members may enter are not public.
     let ends = crate::ends::load(conn, false);
     urls.retain(|(u, _)| !crate::ends::closed(&ends, u.trim_start_matches('/')));
     // A site without its own home page still has the built-in welcome.
@@ -464,6 +464,8 @@ struct Server<'c> {
     deps: std::collections::BTreeSet<String>,
     /// Hand edits (`canvas`) as this render's mode sees them; loaded on first need.
     canvas: Option<Value>,
+    /// The hand edits that are live, for a preview to tell which ones wait; loaded on first need.
+    canvas_live: Option<Value>,
     /// The language records are shown in, on a multilingual site.
     lang: Option<crate::langs::Current>,
 }
@@ -498,8 +500,13 @@ impl Server<'_> {
                     return Ok(Answer::File(None));
                 }
                 let Some(source) = file(self.conn, self.mode, &path)? else { return Ok(Answer::File(None)) };
+                // Hand edits that wait to be published are a change the preview marks, like a changed file.
+                let mark = match self.mark(&format!("setting:{}", crate::canvas::KEY))? {
+                    Some(n) => Some((n, self.canvas_live.get_or_insert_with(|| crate::changes::setting(self.conn, crate::canvas::KEY, false)).clone())),
+                    None => None,
+                };
                 let canvas = self.canvas.get_or_insert_with(|| crate::changes::setting(self.conn, crate::canvas::KEY, self.mode == Mode::Preview));
-                let source = crate::canvas::annotate(&path, &source, canvas, self.mode == Mode::Preview);
+                let source = crate::canvas::annotate(&path, &source, canvas, self.mode == Mode::Preview, mark.as_ref().map(|(n, live)| (*n, live)));
                 let Some(n) = self.mark(&format!("file:{path}"))? else { return Ok(Answer::File(Some(source))) };
                 self.files_changed.push(n);
                 // A changed fragment is fenced so the finished page can show it as a region. The page itself,
@@ -906,7 +913,7 @@ pub fn render(conn: &Connection, uploads: &std::path::Path, mode: Mode, page: &s
     let member = Some(ctx["member"].clone()).filter(Value::is_object);
     let viewer = crate::access::Viewer::of(member.as_ref());
     let mut server = Server { conn, uploads, mode, page: page.to_string(), order: None, files_changed: vec![], asks: 0, viewer, member, deps: Default::default(),
-        lang: serde_json::from_value(ctx["_site_lang"].clone()).ok(), canvas: None };
+        lang: serde_json::from_value(ctx["_site_lang"].clone()).ok(), canvas: None, canvas_live: None };
     let (tx, rx) = mpsc::channel::<Line>();
     // minijinja functions must be 'static, so they cannot borrow the connection: the render runs on a scoped
     // thread and asks this one, which answers until the render drops its end of the channel.
@@ -1088,7 +1095,7 @@ pub fn head_insert_at(html: &str) -> usize {
 
 /// After a release, every live page a visitor can open renders and every live script transpiles, whether or not
 /// the release touched it. Not drawn on their own: a template other templates pull in (a layout, a fragment: it is
-/// drawn as part of each page that does, with the values it gets there), and a page inside an 端 that is not open
+/// drawn as part of each page that does, with the values it gets there), and a page inside a surface that is not open
 /// to everyone (no visitor gets to it, and drawn without a member it fails on the very member it is for).
 // ponytail: renders and transpiles every live file on each publish and each review-page dry run; cache results by
 // content hash if sites grow to hundreds of large files.
@@ -1120,7 +1127,7 @@ pub fn check_live(conn: &Connection, problems: &mut Vec<String>) -> Result<(), S
                     .query_row("SELECT id, published FROM records WHERE collection = ?1 AND published IS NOT NULL ORDER BY id LIMIT 1", [&def.name], |r| Ok((r.get(0)?, r.get(1)?)))
                     .optional()
                     .map_err(fail)?;
-                // A record whose page is inside a closed 端 is a member's page too.
+                // A record whose page is inside a closed surface is a member's page too.
                 let open = |(id, doc): &(i64, String)| {
                     let url = crate::routes::url_for(conn, Mode::Live, def, *id, &serde_json::from_str(doc).unwrap_or(Value::Null));
                     !url.is_some_and(|u| crate::ends::closed(&ends, u.trim_start_matches('/')))

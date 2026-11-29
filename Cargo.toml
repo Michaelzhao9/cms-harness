@@ -22,7 +22,6 @@ postgres = "0.19"
 rquickjs = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ring = "0.17"
-rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 rusqlite = { version = "0.37", features = ["bundled", "functions", "hooks"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
@@ -40,4 +39,5 @@ zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate
 tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 http-body-util = "0.1"

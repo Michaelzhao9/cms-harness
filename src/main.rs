@@ -17,9 +17,9 @@
 //! HC_TRUST_PROXY (set to 1 behind a reverse proxy so login rate limits use X-Forwarded-For),
 //! HC_READERS (how many read-only database connections answer pages and API reads: one for each core, 8 at
 //! most; 0 for none, and everything shares the one writer),
-//! HC_ADMIN_ORIGIN (the admin's own origin, or `off`; overrides 设置 → 网址),
-//! HC_END_SUBDOMAINS (1: every 端 at its own subdomain, 0: under the site's address; overrides 设置 → 网址),
-//! HC_SECRET_KEY (32 bytes, base64: what 外部服务's keys are encrypted with; unset, `secret.key` in the data folder),
+//! HC_ADMIN_ORIGIN (the admin's own origin, or `off`; overrides Settings → Address),
+//! HC_END_SUBDOMAINS (1: every surface at its own subdomain, 0: under the site's address; overrides Settings → Address),
+//! HC_SECRET_KEY (32 bytes, base64: what Outside services' keys are encrypted with; unset, `secret.key` in the data folder),
 //! HC_TLS (`auto`: HTTPS by the program itself on HC_HTTPS_PORT 443 and HC_HTTP_PORT 80, certificates from Let's
 //! Encrypt; HC_ACME_EMAIL for its notices, HC_ACME_DIRECTORY `staging` or another ACME server, HC_ACME_ROOT a root
 //! to trust for it).
@@ -369,7 +369,7 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
                 }
             }
         });
-        // 通知: what waits to be sent goes out every few seconds.
+        // Notifications: what waits to be sent goes out every few seconds.
         tokio::spawn(cms_harness::hooks::run(app.clone()));
         // Timers: live ones that are due, looked for every half minute.
         tokio::spawn(cms_harness::timers::run(app.clone()));

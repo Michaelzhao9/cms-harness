@@ -3,6 +3,7 @@
 
 use crate::auth::{Actor, Scope};
 use crate::changes::{self, Target};
+use crate::func::RunFunction;
 use crate::query::{self, Query};
 use crate::schema::{check_view, normalize, project, Action, CollectionDef, FieldDef, FieldType, ViewDef, MAX_NOTES};
 use crate::App;
@@ -383,7 +384,7 @@ struct CreateCollection {
     url: Option<String>,
     /// In the site's other languages: "fallback" (default) or "hide" records without a translation.
     untranslated: Option<crate::schema::Untranslated>,
-    /// The admin nav's group, named after the site's section (租赁业务 holds 设备租赁 and 琴房租赁).
+    /// The admin nav's group, named after the site's section (Rentals holds Equipment rental and Studio rental).
     group: Option<String>,
     /// Order in the admin nav, lowest first: follow the site's own navigation.
     position: Option<i64>,
@@ -1444,37 +1445,9 @@ struct CheckPage {
     /// The page's address: "/" is the home page, "/about" is about.html. A query may follow: "/news?page=2".
     path: String,
     /// See the page as this member would (the `member` its template gets): any attributes you like, such as
-    /// {"name": "王老师", "kind": "teacher", "class": 3}. The member need not exist; with the `id` of one who
+    /// {"name": "Ms Wang", "kind": "teacher", "class": 3}. The member need not exist; with the `id` of one who
     /// does, what is stored about them is filled in under what you give. Left out: a visitor.
     member: Option<Value>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RunFunction {
-    /// The function's address: "/_fn/add" for the file _fn/add.js.
-    pub(crate) path: String,
-    /// GET (default), POST, …
-    pub(crate) method: Option<String>,
-    /// The query string as an object: {"page": "2"}.
-    pub(crate) query: Option<Value>,
-    /// The request body, as the function gets it in req.body.
-    pub(crate) body: Option<Value>,
-    /// Run as this member (req.member); leave out for a visitor.
-    pub(crate) member_id: Option<i64>,
-    /// Run as a member who need not exist (req.member), with any attributes: {"email": "t@example.com",
-    /// "kind": "teacher"}. For trying things before anyone has signed up. With the `id` of a member who does
-    /// exist, what is stored about them is filled in under what you give. Give this or member_id, not both.
-    pub(crate) member: Option<Value>,
-    /// Request headers, as the function gets them in req.headers: {"x-signature": "sha256=…"}. Names are
-    /// lower-cased; cookie, authorization and forwarding headers are left out, as they are live.
-    pub(crate) headers: Option<Value>,
-    /// The request body as text, exactly as it would arrive (req.raw): for a function that checks a signature
-    /// over it. Without `body`, req.body is this text read as JSON.
-    pub(crate) raw: Option<String>,
-    /// true: run it the way a timer would call it (req.method "TIMER", req.timer {name, due}, no member, no
-    /// request). The path may then be a file that has no address, like "/_fn/_jobs/sweep".
-    pub(crate) timer: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1499,7 +1472,7 @@ struct SetTimer {
 struct SetRoutine {
     /// Lowercase letters, digits, underscores.
     name: String,
-    /// What to tell the assistant at each time, in the admin's terms: "把昨天的订单汇总成一篇公告，发在新闻里".
+    /// What to tell the assistant at each time, in the admin's terms: "sum up yesterday's orders as a notice and post it under news".
     instruction: String,
     /// How often, in minutes: 1440 a day, 10080 a week, at least 60.
     every_minutes: i64,
@@ -1512,7 +1485,7 @@ struct SetRoutine {
     /// "ask" (default): what it changes waits for a person's yes. "direct": published at once; give approval.
     publish: Option<String>,
     /// With publish "direct": the admin's own words in this conversation that let it publish directly, exactly as
-    /// typed ("做完直接发布").
+    /// typed ("publish when done").
     approval: Option<String>,
     note: String,
 }
@@ -1545,7 +1518,7 @@ struct FunctionLog {
 struct SetEnd {
     /// The folder its files live in and its address: "teacher" holds teacher/… and answers at /teacher/.
     name: String,
-    /// What people call it, like 老师端. Required for a new one.
+    /// What people call it, like Teachers. Required for a new one.
     title: Option<String>,
     /// Who may open its pages and call its functions: "public" (default), "members" (anyone logged in), or a
     /// condition on the member such as "member.kind == 'teacher'" (member.id, member.email, member.name and the
@@ -1602,11 +1575,11 @@ struct SetSiteSettings {
     /// The site's name, shown in page titles, the built-in pages and the admin; null for the default. Leave out to keep it.
     #[serde(default, deserialize_with = "present")]
     name: Option<Option<Value>>,
-    /// The site's languages, the default first: {"list": [{"code": "zh", "name": "中文"}, {"code": "en", "name": "English",
+    /// The site's languages, the default first: {"list": [{"code": "zh", "name": "Chinese"}, {"code": "en", "name": "English",
     /// "domain": "example.com"?, "fallback": []?}], "sync": true?}. null for a single-language site.
     #[serde(default, deserialize_with = "present")]
     languages: Option<Option<Value>>,
-    /// Template text per language, for `{{ "关于我们"|t }}`: {"en": {"关于我们": "About us"}, "ja": {…}}. null to clear.
+    /// Template text per language, for `{{ "<text in the default language>"|t }}`: {"en": {"<that text>": "About us"}, "ja": {…}}. null to clear.
     #[serde(default, deserialize_with = "present")]
     strings: Option<Option<Value>>,
     note: String,
@@ -1922,14 +1895,14 @@ struct UploadSiteBundle {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct WrapProject {
-    /// The 端 it goes into: its folder and address (/<end>/). Empty: the site itself.
+    /// The surface it goes into: its folder and address (/<end>/). Empty: the site itself.
     #[serde(default)]
     end: String,
-    /// The 端's title for people, needed when the 端 is new.
+    /// The surface's title for people, needed when the surface is new.
     title: Option<String>,
     zip_base64: String,
     note: String,
-    /// Also delete this 端's files that the project no longer has (functions under _fn are kept).
+    /// Also delete this surface's files that the project no longer has (functions under _fn are kept).
     #[serde(default)]
     replace: bool,
     /// true only after the user agreed that hand edits from the canvas that no longer match may be dropped.
@@ -1940,7 +1913,7 @@ struct WrapProject {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CheckEnd {
-    /// The 端's name; empty for the site itself.
+    /// The surface's name; empty for the site itself.
     #[serde(default)]
     end: String,
 }
@@ -2137,7 +2110,7 @@ fn wrap_project(app: &App, conn: &Connection, actor: &Actor, a: WrapProject) -> 
     }
     let mut deleted = 0;
     if a.replace {
-        // What this 端 holds that the project no longer has; what was written here to serve it (functions) stays.
+        // What this surface holds that the project no longer has; what was written here to serve it (functions) stays.
         let now: Vec<String> = tx
             .prepare("SELECT path FROM site_files WHERE draft_deleted = 0 AND (published IS NOT NULL OR draft IS NOT NULL)")
             .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())

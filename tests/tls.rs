@@ -48,7 +48,7 @@ async fn a_kept_certificate_is_served_and_a_stranger_gets_nothing() {
     let page = client("example.com", s_port).get(format!("https://example.com:{s_port}/")).send().await.unwrap();
     assert_eq!(page.status(), 200);
     assert!(page.text().await.unwrap().contains("首页"));
-    // A name under no 端, which nobody may get a certificate for: no greeting at all.
+    // A name under no surface, which nobody may get a certificate for: no greeting at all.
     assert!(client("stranger.example.com", s_port).get(format!("https://stranger.example.com:{s_port}/")).send().await.is_err());
     // Port 80: to https, path and query kept.
     let plain = client("example.com", h_port).get(format!("http://example.com:{h_port}/about?x=1")).send().await.unwrap();

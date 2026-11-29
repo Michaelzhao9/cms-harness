@@ -44,8 +44,7 @@ fn clear_cookie(addr: &Address) -> String {
 }
 
 fn client(headers: &HeaderMap, peer: Option<Extension<ConnectInfo<SocketAddr>>>) -> String {
-    let trust = std::env::var("HC_TRUST_PROXY").is_ok_and(|v| v == "1");
-    client_key(headers, peer.map(|Extension(ConnectInfo(a))| a), trust)
+    client_key(headers, peer.map(|Extension(ConnectInfo(a))| a), super::trust_proxy())
 }
 
 fn not_found() -> Response {

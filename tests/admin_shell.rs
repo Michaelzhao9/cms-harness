@@ -223,7 +223,7 @@ async fn the_nav_keeps_only_what_is_useful() {
     publish_all(&app);
     let (cookie, _) = admin_session(&app, "builder").await;
     let (_, _, page) = get_with(&app, "/admin", Some(&cookie)).await;
-    // Nothing uploaded, no member login, history lives in 发布 and 设置.
+    // Nothing uploaded, no member login, history lives in Publish and Settings.
     for gone in ["/admin/media\"", "/admin/releases\"", "/admin/members\""] {
         assert!(!page.contains(&format!("href=\"{gone}")), "{gone} in nav: {page}");
     }
@@ -260,7 +260,7 @@ async fn the_nav_follows_the_sites_sections_and_folds() {
     let (cookie, _) = admin_session(&app, "builder").await;
     let (_, _, page) = get_with(&app, "/admin", Some(&cookie)).await;
     let at = |s: &str| page.find(s).unwrap_or_else(|| panic!("{s} not in {page}"));
-    // In the site's order: 集团介绍 (10), then the 租赁业务 group (30, 31), then 资讯 (50).
+    // In the site's order: the About page (10), then the Rentals group (30, 31), then News (50).
     assert!(at(">集团介绍<") < at(">租赁业务<") && at(">租赁业务<") < at(">设备租赁<") && at(">设备租赁<") < at(">琴房租赁<") && at(">琴房租赁<") < at(">资讯<"), "{page}");
     // A group folds, and is closed while none of its collections is shown.
     assert!(page.contains("<details class=\"group\">"), "{page}");

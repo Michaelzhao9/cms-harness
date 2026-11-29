@@ -200,7 +200,7 @@ async fn a_real_collection_called_members_lives_beside_user_management() {
     publish_all(&app);
     let (s, _, list) = get(&app, "/api/v1/content/members", None).await;
     assert_eq!((s, list["items"][0]["phone"].clone()), (StatusCode::OK, json!("456")));
-    // 用户管理 is separate.
+    // Members is separate.
     signup(&app, "m@example.com").await;
     let session = admin_session(&app, "builder").await;
     let (_, _, page) = get_with(&app, "/admin/members", Some(&session.0)).await;

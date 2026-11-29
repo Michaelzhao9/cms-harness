@@ -23,6 +23,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Smaller answers are not worth gzipping: gzip's own header and the work take back most of what it saves.
+pub const GZIP_MIN: usize = 1024;
+
+/// `bytes` gzipped.
+pub fn gzip(bytes: &[u8]) -> Bytes {
+    use std::io::Write;
+    let mut gz = flate2::write::GzEncoder::new(Vec::with_capacity(bytes.len() / 4), flate2::Compression::default());
+    // Writing to memory does not fail.
+    let _ = gz.write_all(bytes);
+    gz.finish().unwrap_or_default().into()
+}
+
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS epochs(key TEXT PRIMARY KEY, n INTEGER NOT NULL);";
 
@@ -249,7 +261,7 @@ impl Cache {
         let keys: Vec<String> = deps.into_iter().chain(ALWAYS.iter().map(|s| s.to_string())).collect::<BTreeSet<_>>().into_iter().collect();
         let now = counters(conn, &keys);
         let deps = keys.into_iter().map(|k| { let n = now.get(&k).copied().unwrap_or(0); (k, n) }).collect();
-        let gz = (body.len() >= crate::web::gzip::MIN).then(|| crate::web::gzip::gzip(&body));
+        let gz = (body.len() >= GZIP_MIN).then(|| gzip(&body));
         let entry = Entry { deps, status, headers, body: body.into(), gz: gz.clone() };
         let size = entry.size(&key);
         let mut pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());

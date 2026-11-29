@@ -1,5 +1,5 @@
 //! Stage two end to end, with a scripted model standing in for the real one: the chat builds a booking form,
-//! the admin publishes it, a visitor books, the admin sees it; then member login brings 用户管理.
+//! the admin publishes it, a visitor books, the admin sees it; then member login brings Members.
 
 mod common;
 
@@ -108,7 +108,7 @@ async fn the_chat_builds_a_booking_form_a_visitor_books_and_members_get_a_screen
     let (_, _, log) = get_with(&app, "/admin/v/booking_log", Some(&session.0)).await;
     assert!(log.contains("张三") && log.contains("13800000000"));
 
-    // 5. Member login through the chat brings 用户管理; a visitor signs up; the admin disables them.
+    // 5. Member login through the chat brings Members; a visitor signs up; the admin disables them.
     app.set_model(Arc::new(Scripted(Mutex::new(VecDeque::from([
         tools(vec![("set_member_login", json!({"enabled": true, "note": "网站加登录"}))]),
         say("会员登录打开了（草稿），左边多了「用户管理」。"),

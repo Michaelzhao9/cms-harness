@@ -148,7 +148,7 @@ async fn search_sitemap_and_export_speak_every_language() {
     publish_all(&app);
     let (_, en) = fetch(&app, "/en/search?q=drum", None).await;
     assert!(en.contains("<li>Drum Contest|/en/news/drum-contest</li>"), "{en}");
-    let (_, zh) = fetch(&app, "/search?q=%E9%BC%93%E6%89%8B", None).await; // 鼓手
+    let (_, zh) = fetch(&app, "/search?q=%E9%BC%93%E6%89%8B", None).await; // "drummer" in Chinese
     assert!(zh.contains("<li>鼓手大赛|"), "{zh}");
 
     let xml = get_text(&app, "/sitemap.xml").await;

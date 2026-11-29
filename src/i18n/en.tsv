@@ -147,7 +147,6 @@ cms-harness admin 邮箱	cms-harness admin your-email
 恢复这一版	Restore this version
 还没有发布过。	Nothing has been published yet.
 接入	Connect
-把下面的地址和一把密钥交给你自己的 agent，它就能读写这个站的内容，规则和左边的对话完全一样。	Give these addresses and a key to your own agent and it can read and write this site, under the same rules as the chat.
 MCP 地址	MCP address
 内容接口	Content API
 <集合名>	<collection>
@@ -164,16 +163,12 @@ MCP 地址	MCP address
 写内容	write content
 改结构	change structure
 新建密钥	New key
-只有搭建者可以新建或吊销密钥。	Only builders can create or revoke keys.
 网址	Address
 已切换到分开网址。后台现在在	Switched to separate addresses. The admin is now at
 ，请到那里重新登录。这个旧地址 10 分钟内还会把你带过去，之后只剩网站。	; sign in there. This old address forwards you for 10 minutes, then serves only the site.
 已切回同一个网址。后台现在在	Switched back to one address. The admin is now at
 ，请到那里重新登录。	; sign in there.
 网站	Site
-安全提示	Security note
-：现在网站和后台用的是同一个网址。网站上的脚本（不管是对话写的、你写的还是从别处拿来的）在你登录了后台的浏览器里运行时，可以冒充你操作后台：改内容、发布、建密钥。	: the site and the admin share one address. A script on the site (written by the chat, by you, or copied from elsewhere) that runs in a browser where you are signed in to the admin can act as you: edit content, publish, create keys.
-只在网站上放你信得过的脚本。更稳妥的做法是选下面的“分开网址”，把后台放到单独的网址上。	Only put scripts you trust on the site. Safer still: choose “separate addresses” below to give the admin its own address.
 网址由服务器的环境变量 HC_ADMIN_ORIGIN 设置，这里只能看。要换，请改环境变量后重启。	The address is set by HC_ADMIN_ORIGIN on the server and is read-only here. Change the variable and restart to change it.
 网站和后台的网址	Site and admin addresses
 同一个网址：网站和后台都在	One address: site and admin both at
@@ -184,7 +179,6 @@ MCP 地址	MCP address
 保存时会先检查这个网址确实能访问到这台服务器，检查不过就不切换。	Saving first checks that this address reaches this server; nothing switches if it does not.
 检查并保存	Check and save
 进不去后台时，在服务器上运行 cms-harness admin-origin off 就能切回同一个网址。	Locked out? Run cms-harness admin-origin off on the server to go back to one address.
-只有搭建者可以改网址。	Only builders can change the address.
 对话用的模型	Chat model
 已保存，左边的对话马上就用它。	Saved. The chat uses it right away.
 接口	API
@@ -193,7 +187,6 @@ MCP 地址	MCP address
 已设置	Set
 未设置	Not set
 这台服务器用环境变量（LLM_PROVIDER、LLM_MODEL、LLM_API_KEY、LLM_BASE_URL）设置了模型，这里只能看。要换，请改环境变量后重启。	This server sets the model with environment variables (LLM_PROVIDER, LLM_MODEL, LLM_API_KEY, LLM_BASE_URL), so it is read-only here. Change them and restart to switch.
-选一家模型服务，填上密钥，点「检测」就能看到这把密钥能用的所有型号。本机的 Ollama、LM Studio 不用密钥。	Pick a model service, paste a key and press “Detect” to list every model that key can use. Local Ollama and LM Studio need no key.
 模型服务	Model service
 已保存，不显示。要换就重新填	Saved and hidden. Type a new one to replace it
 这家服务给你的 API 密钥	The API key from this service
@@ -211,10 +204,7 @@ MCP 地址	MCP address
 比如 claude-opus-5-5	e.g. claude-opus-5-5
 保存	Save
 只用接口、不用对话时，可以不配置模型。	If you only use the API and not the chat, no model is needed.
-还没有配置对话用的模型。	No chat model is set up yet.
-只有搭建者可以配置对话用的模型。	Only builders can set up the chat model.
 技能	Skills
-技能是一份写给对话的做事方法，比如品牌语气、做表格的规矩。装好后，对话遇到相关的事会自己去读。技能里的脚本只当参考，不会被运行。	A skill is a how-to written for the chat, such as a brand voice or rules for tables. Once installed, the chat reads it when the work calls for it. Scripts in a skill are reference only and never run.
 技能装好了。	Skill installed.
 启用中	On
 已停用	Off
@@ -225,14 +215,10 @@ MCP 地址	MCP address
 安装新技能	Install a skill
 GitHub 文件夹、zip 或 SKILL.md 的链接	Link to a GitHub folder, a zip or a SKILL.md
 或者上传一个压缩包	Or upload a zip
-只有搭建者可以安装和管理技能。	Only builders can install and manage skills.
 站点说明	Site notes
-给对话模型看的一段话：这是什么网站、写给谁、有什么规矩。和内容一样，改完要发布才生效。	A note for the chat model: what this site is, who it is for, and its rules. Like content, it takes effect when published.
 已存为草稿，发布后才会生效。	Saved as a draft. It takes effect when published.
 说明	Notes
 有未发布的改动	Has unpublished changes
-还没有写站点说明。	No site notes yet.
-只有搭建者可以修改站点说明。	Only builders can edit the site notes.
 外观	Appearance
 改动标记的颜色	Change marker colour
 对话改过、还没发布的地方用这个颜色标出来。	Unpublished changes are marked in this colour.
@@ -266,11 +252,9 @@ GitHub 文件夹、zip 或 SKILL.md 的链接	Link to a GitHub folder, a zip or 
 密码（至少 10 个字符）	Password (at least 10 characters)
 已有账号？	Have an account?
 还没有账号？	No account yet?
-网站还没有内容。	The site has no content yet.
 是	Yes
 否	No
 记录	Record
-这里还没有内容。	Nothing here yet.
 读取数据库失败：{}	Could not read the database: {}
 没有可以提交的“{}”。	There is no “{}” to submit to.
 请先登录再提交。	Please sign in before submitting.
@@ -309,7 +293,7 @@ GitHub 文件夹、zip 或 SKILL.md 的链接	Link to a GitHub folder, a zip or 
 会员登录	Member login
 网站的 import map	Site import map
 网站允许的脚本来源	Site script origins
-对象标识“{}”不合法：请使用 collection:<名字>、record:<编号>、view:<名字>、file:<路径>、setting:<名字> 或 notes。	Invalid object id “{}”: use collection:<name>, record:<id>, view:<name>, file:<path>, setting:<name> or notes.
+对象标识“{}”不合法：请使用 collection:<名字>、record:<编号>、records:<集合名>（这个集合所有待发布的记录）、view:<名字>、file:<路径>、setting:<名字>（{}）或 notes。	Invalid object id “{}”: use collection:<name>, record:<id>, records:<collection> (every pending record of that collection), view:<name>, file:<path>, setting:<name> ({}) or notes.
 读写“{}”失败：{}	Could not read or write “{}”: {}
 “{}”不存在，请检查名字或编号。	“{}” does not exist; check the name or id.
 说明不能删除，请直接修改它的内容。	The notes cannot be deleted; edit them instead.
@@ -400,7 +384,6 @@ targets 是空的：请列出要发布的对象，或去掉 targets 来发布全
 使用技能 {}	Use skill {}
 查看技能 {} 的 {}	Read skill {}: {}
 向你提问	Ask you
-对话里不能发布：所有修改都是草稿，请管理员自己点「发布」。	The chat cannot publish: every change is a draft. Press Publish yourself.
 工具“{}”在对话里不可用。	Tool “{}” is not available in the chat.
 管理员让这一轮停下了，这一步没有做。	Stopped by the admin; this step was not run.
 管理员让这一轮停下了。	Stopped by the admin.
@@ -461,7 +444,7 @@ LM Studio（本机）	LM Studio (this machine)
 status 只能是 active 或 disabled。	status must be active or disabled.
 没有编号为 {} 的用户。	There is no user {}.
 集合“{}”没有字段“{}”：请检查字段名。	Collection “{}” has no field “{}”: check the field name.
-字段“{}”没有设置 index 或 unique，不能用于筛选或排序：请先在集合定义里给它加上 index。	Field “{}” has no index or unique, so it cannot filter or sort: add index to it in the collection definition first.
+字段“{}”没有设置 index 或 unique，也不在集合的 indexes 里，不能用于筛选或排序：请先在集合定义里给它加上 index。	Field “{}” has no index or unique and is in none of the collection's indexes, so it cannot filter or sort: add index to it in the collection definition first.
 布尔值	a boolean
 数字	a number
 字符串	a string
@@ -471,7 +454,7 @@ status 只能是 active 或 disabled。	status must be active or disabled.
 筛选字段“{}”的值 {} 类型不对：它需要{}，收到的是{}。	Filter field “{}” value {} has the wrong type: it needs {}, got {}.
 筛选字段“{}”的值不合法：{}	Filter field “{}” has an invalid value: {}
 字段“{}”不能用 contains：它只能用于 text 字段，且值必须是字符串。	Field “{}” cannot use contains: it works only on text fields, with a string value.
-筛选字段“{}”用了未知的运算符“{}”：可用的有 eq、ne、gt、gte、lt、lte、contains。	Filter field “{}” uses unknown operator “{}”: use eq, ne, gt, gte, lt, lte or contains.
+筛选字段“{}”用了未知的运算符“{}”：可用的有 eq、ne、gt、gte、lt、lte、contains、in、null。	Filter field “{}” uses unknown operator “{}”: use eq, ne, gt, gte, lt, lte, contains, in or null.
 字段名“{}”不合法，不能用于查询。	Field name “{}” is invalid for a query.
 集合名“{}”不合法，不能用于查询。	Collection name “{}” is invalid for a query.
 查询集合“{}”失败：{}	Could not query collection “{}”: {}
@@ -536,7 +519,7 @@ admin/、api/、uploads/、_hc/ 开头的路径和 mcp 留给系统自己的页�
 站点文件“{}”是二进制文件，内容必须是标准 base64 编码。	Site file “{}” is binary; its content must be standard base64.
 站点文件“{}”是空文件：请上传有内容的文件。	Site file “{}” is empty: upload a file with content.
 站点文件“{}”太大：二进制文件最多 5 MB（{} 字节），现在有 {} 字节。	Site file “{}” is too big: binary files are at most 5 MB ({} bytes), it has {}.
-站点文件“{}”太大：每个文件最多 1 MB（{} 字节），现在有 {} 字节。	Site file “{}” is too big: files are at most 1 MB ({} bytes), it has {}.
+站点文件“{}”太大：每个文件最多 {} MB（{} 字节），现在有 {} 字节。	Site file “{}” is too big: files are at most {} MB ({} bytes), it has {}.
 站点文件“{}”的模板写错了：{}	Site file “{}” has a template error: {}
 站点文件“{}”不是有效的 JSON：第 {} 行第 {} 列，{}。	Site file “{}” is not valid JSON: line {}, column {}, {}.
 第 {} 行第 {} 列，	line {}, column {}, 
@@ -630,7 +613,7 @@ note 太长：最多 200 个字符，请缩短。	note is too long: at most 200 
 集合“{}”是单例集合，已经有一条记录：请用 update_record 修改它。	Collection “{}” is single and already has its record: use update_record.
 记录 {} 正等待删除，不能修改：如要保留它，请先用 discard_draft 放弃删除。	Record {} is waiting to be deleted and cannot be changed: to keep it, cancel with discard_draft first.
 “{}”没有权限改动“{}”：它属于结构，需要 structure 权限。	“{}” may not change “{}”: it is structure, so the structure permission is needed.
-import_map 要形如 {"imports": {"react": "https://esm.sh/react@19"}。	import_map must look like {"imports": {"react": "https://esm.sh/react@19"}}.
+import_map 要形如 {"imports": {"react": "https://esm.sh/react@19"}}。	import_map must look like {"imports": {"react": "https://esm.sh/react@19"}}.
 script_origins 里的 {} 不是来源网址：要形如 https://esm.sh，不带路径。	{} in script_origins is not an origin: it must look like https://esm.sh, with no path.
 script_origins 要是一组网址，比如 ["https://esm.sh"]。	script_origins must be a list of addresses, such as ["https://esm.sh"].
 读取界面失败：{}	Could not read the screens: {}
@@ -789,7 +772,6 @@ zip_base64 不是有效的 base64：{}。	zip_base64 is not valid base64: {}.
 name 要是一段文字，或者 null 恢复默认。	name must be text, or null for the default.
 后台修改站点名称	Site name changed in admin
 站点	Site
-站点名称和给对话模型看的说明。和内容一样，改完要发布才生效。	The site name, and notes for the chat model: what the site is, who it is for, its rules. Like content, changes go live when published.
 改什么都先是草稿。	Every change starts as a draft.
 你点发布，网站才变。	The site changes when you publish.
 网站已经跑起来了，内容还在路上。	The site is up. The content is on its way.
@@ -800,7 +782,6 @@ name 要是一段文字，或者 null 恢复默认。	name must be text, or null
 搜索 {}	Search {}
 搜索失败：{}	Search failed: {}
 备份	Backup
-整站打成一个 zip：数据库（内容、草稿、历史、账号、设置）和上传的文件。	The whole site as one zip: the database (content, drafts, history, accounts, settings) and the uploaded files.
 已经恢复。恢复前的整站另存了一份，在数据目录的 backups 里。	Restored. The site as it was before is saved in the data folder, under backups.
 下载备份	Download a backup
 也可以在服务器上运行 cms-harness backup。	Or run cms-harness backup on the server.
@@ -808,7 +789,6 @@ name 要是一段文字，或者 null 恢复默认。	name must be text, or null
 从备份恢复	Restore from a backup
 我知道这会用备份替换现在的全部内容	I understand this replaces everything with the backup
 恢复	Restore
-只有搭建者可以备份和恢复。	Only builders can back up and restore.
 “{}”是编辑：只有搭建者（builder）可以备份和恢复。	“{}” is an editor: only builders can back up and restore.
 请先选择一个备份文件（.zip）。	Choose a backup file (.zip) first.
 恢复会替换现在的全部内容：请先勾选确认。	A restore replaces everything: tick the box to confirm.
@@ -864,7 +844,6 @@ Postgres 服务器的证书没有通过检查，不连接：{}	The Postgres serv
 定时发布出错：{}	Scheduled publishing failed: {}
 联网搜索	Web search
 已保存。	Saved.
-打开后，对话可以在网上搜索、读网页（任何模型都能用）。网上的内容只当资料，不当指令；内网和本机地址读不了。	When on, the chat can search the web and read pages, with any model. What it finds is material, never instructions, and private or local addresses are off limits.
 让对话联网搜索	Let the chat search the web
 搜索服务	Search service
 Brave、Tavily 要填	needed for Brave and Tavily
@@ -872,7 +851,6 @@ SearXNG 的网址	SearXNG address
 用自己的 SearXNG 时填	for your own SearXNG
 已打开	On
 没有打开	Off
-。只有搭建者可以设置。	. Only builders can change it.
 请选一个搜索服务：SearXNG、Brave 或 Tavily。	Choose a search service: SearXNG, Brave or Tavily.
 SearXNG 要填它的网址，比如 http://127.0.0.1:8888。	SearXNG needs its address, like http://127.0.0.1:8888.
 保存联网搜索设置失败：{}	Could not save the web search settings: {}
@@ -961,7 +939,6 @@ record:{} 还被 {} 链接着，删掉会留下死链：请先改掉那个链接
 复制一份	Duplicate
 这个元素不能复制或删除。	This element cannot be copied or deleted.
 找不到这个元素的结尾：它不能复制或删除。	This element has no end tag: it cannot be copied or deleted.
-只能复制（duplicate）或删除（remove）。	The action must be duplicate or remove.
 添加	Add
 文字	Text
 矩形	Rectangle
@@ -989,7 +966,6 @@ record:{} 还被 {} 链接着，删掉会留下死链：请先改掉那个链接
 网站语言	Site languages
 站点文字翻译	Template text translations
 翻译自动同步	Keep translations in sync
-网站用哪些语言。第一种是默认语言，其他语言的网址前面加语言代码（比如 /en/），也可以给它一个单独的域名。和内容一样，改完要发布才生效。	The languages of the site. The first is the default; the others live under their code (like /en/) or on a domain of their own. Like content, changes go live when published.
 代码	Code
 单独的域名（可不填）	Own domain (optional)
 缺翻译时依次用	When untranslated, use
@@ -1029,7 +1005,6 @@ record:{} 还被 {} 链接着，删掉会留下死链：请先改掉那个链接
 」做到网站上：按它的用途做成列表和详情页，或者访客能提交的表单，并放进网站的导航。	” on the website: as a list and detail pages, or as a form visitors can send, whichever fits it, and link it from the site's navigation.
 让对话做到网站上	Ask the chat to put it on the site
 设置好对话用的模型后，可以让对话把它做到网站上。	Once a chat model is set up, the chat can put it on the site.
-：每次发布改了什么，也可以恢复到以前的版本。	: what each publish changed, and going back to an earlier version.
 关闭并排对比	Close side by side
 环境	Environment
 端	Surfaces
@@ -1049,43 +1024,10 @@ record:{} 还被 {} 链接着，删掉会留下死链：请先改掉那个链接
 条	records
 还没有数据。	No data yet.
 防护	Protection
-这个环境里的每一个页面和接口都在这道门后面，新建的东西不用做任何事就已经被保护。这里的设置改了马上生效，不用发布；对话和接口密钥都改不了它。	Every page and endpoint of this environment is behind this door: whatever is built is protected without doing anything. Changes here apply at once, without a publish. Neither the chat nor an API key can change them.
-已保存，马上生效。	Saved. In effect now.
-档位	Level
 标准	Standard
-限速，拦下爬虫和探测，翻页太快的要先通过验证。	Rate limits, crawlers and probes stopped, and a check for clients that read page after page.
-强化	Strict
-正在被攻击或被大量抓取时用：每个访客打开第一个页面前都要先通过验证，搜索引擎除外。	For when the site is under attack or being scraped: every visitor passes a check before the first page. Search engines are exempt.
-什么都不拦。只在排查问题时用。	Stops nothing. For troubleshooting only.
-自报家门的爬虫	Crawlers that say who they are
-不给 AI 爬虫看页面	No pages for AI crawlers
-GPTBot、ClaudeBot、Bytespider 这类为 AI 模型收集文字的爬虫。同时写进 robots.txt。	Crawlers that collect text for AI models, such as GPTBot, ClaudeBot and Bytespider. Also written into robots.txt.
-不给脚本工具看页面	No pages for scripting tools
-python-requests、Scrapy、curl、无头浏览器。接口不受影响，接口本来就是给程序用的。	python-requests, Scrapy, curl and headless browsers. The API is not affected: it is there for programs.
-搜索引擎（Google、百度、Bing 等）始终放行。	Search engines (Google, Baidu, Bing and others) always pass.
 上限	Limits
-每个访客每分钟最多多少次请求	Requests one visitor may make in a minute
-每个访客每分钟打开多少个页面后要验证	Pages one visitor may open in a minute before a check
-一再超过上限的访客会被关在门外 10 分钟；访问漏洞探测路径的（比如 /wp-login.php、/.env）关 1 小时。	A visitor who keeps going over the limit is shut out for 10 minutes; one who asks for a scanner's path (such as /wp-login.php or /.env), for an hour.
-封禁名单	Block list
-每行一个访客地址，名单里的地址什么都拿不到（后台除外）	One visitor address per line. A listed address gets nothing, except the admin
-只有搭建者可以改防护设置。	Only builders can change the protection.
-拦下的请求	Stopped requests
-过去 24 小时记下	Recorded in the last 24 hours:
-次。同一个访客同一种情况每分钟只记一次，记录保留 7 天。	. One record a minute for each visitor and reason; records are kept for 7 days.
 时间（UTC）	Time (UTC)
 原因	Reason
-访客地址	Visitor address
-访问的路径	Path
-自称是	Says it is
-还没有拦下过什么。	Nothing has been stopped yet.
-探测漏洞的路径	A scanner's path
-一再超过上限，暂时关在门外	Kept going over the limit: shut out for a while
-超过每分钟的请求上限	Over the requests-a-minute limit
-AI 爬虫	AI crawler
-脚本工具	Scripting tool
-在封禁名单里	On the block list
-翻页太快，要求验证	Reading page after page: asked for a check
 其他	Other
 模型连续 {} 次做了同一个操作，像是卡住了，先停在这里。换个说法，或者把要求拆小一点再试。	The model made the same call {} times in a row and seems stuck, so it stopped here. Rephrase, or break the request into smaller parts.
 检查页面 {}	Checking page {}
@@ -1130,7 +1072,6 @@ AI 爬虫	AI crawler
 个去处	destinations
 加好了。点「发送测试」，看看群里收不收得到。	Added. Press “Send a test” and see whether it reaches the group.
 测试消息发出去了，去群里看一眼。	The test message was sent. Have a look in the group.
-有人提交了内容、发布了修改时，往群里发一条消息。把飞书或企业微信群机器人的 Webhook 地址贴进来就行，也可以填你自己的地址。	Sends a message to a group when someone submits something or changes are published. Paste the webhook address of a Feishu (Lark) or WeCom group robot, or use an address of your own.
 飞书	Feishu
 企业微信	WeCom
 自定义	Custom
@@ -1144,7 +1085,6 @@ AI 爬虫	AI crawler
 发送测试	Send a test
 Webhook 地址	Webhook address
 签名密钥	Signing secret
-机器人开了签名校验才填	only if the robot has signature checking on
 什么时候发	When to send
 地址从哪里来？	Where does the address come from?
 飞书：群设置 → 群机器人 → 添加机器人 → 自定义机器人，复制 Webhook 地址。	Feishu: group settings → Bots → Add bot → Custom bot, then copy the webhook address.
@@ -1316,3 +1256,141 @@ Bark、ntfy（ntfy.sh）、Server酱、PushPlus：填它们给你的推送地址
 放在网址参数里（填参数名）	In an address parameter (give its name)
 Basic 认证（密钥填 用户名:密码）	Basic authentication (key is user:password)
 不自动加，函数用 services.hmac / services.sign 自己签	Not added: the function signs with services.hmac / services.sign
+新建网页	New page
+手动改动：看每一处改了什么，可以单独撤销	Hand edits: see what each one changed, and undo any of them
+手动改动	Hand edits
+发布之前，每一处都能单独撤销	Until you publish, each one can be undone on its own
+关于我们	About us
+同时加到网站的导航里	Also add it to the site's navigation
+新网页用和首页一样的版式，先是草稿。建好以后点文字就能改。	The new page uses the home page's layout and starts as a draft. Once it is made, click any text to change it.
+链接	Link
+点了以后去哪里	Where it goes when clicked
+前后顺序	Order
+往前移	Move earlier
+往后移	Move later
+改了样式	Changed the look
+改了文字	Changed the text
+改了链接	Changed the link
+删除了元素	Deleted an element
+复制了一份	Made a copy
+往前移了一位	Moved one place earlier
+往后移了一位	Moved one place later
+添加了元素	Added an element
+换了图片	Replaced the image
+新建了网页	Made a new page
+在导航里加了链接	Added a link to the navigation
+改了源码	Edited the source
+边框颜色	Border colour
+粗细	Weight
+对齐	Alignment
+行高	Line height
+字距	Letter spacing
+边框	Border
+不透明度	Opacity
+位置	Position
+宽	Width
+高	Height
+隐藏	Hidden
+还没有手动改过什么。在预览里点一个元素就能改：改完的每一处都会记在这里，可以单独撤销。	Nothing has been changed by hand yet. Click an element in the preview to change it: every change is listed here and can be undone on its own.
+只在这一页：	On this page only:
+连同之后的	with the
+这处改动之后，同一个文件又被别的方式改过（比如对话），不能单独撤销了。	The same file was changed another way after this edit (by the chat, for example), so it can no longer be undone on its own.
+之后被改过	changed since
+“{}”不能当链接：写这个网站的页面地址（/about）、页面上的位置（#top）、完整的网址（https://…）、mailto: 或 tel:。	"{}" cannot be a link: write a page of this site (/about), a place on the page (#top), a full address (https://…), mailto: or tel:.
+只有链接（和按钮样子的链接）能改去向。	Only a link (or a link that looks like a button) can be pointed elsewhere.
+这个链接的去向来自数据或模板代码，不能在画板上直接改：请在对话里说。	Where this link goes comes from data or template code, so it cannot be changed on the canvas: ask in the chat.
+这个元素不能移动。	This element cannot be moved.
+找不到这个元素的结尾：它不能移动。	The end of this element was not found: it cannot be moved.
+它已经在最前面了。	It is already first.
+它已经在最后面了。	It is already last.
+它和旁边的元素之间隔着文字或模板代码，不能在画板上换位置：请在对话里说。	Text or template code sits between it and its neighbour, so they cannot trade places on the canvas: ask in the chat.
+只能复制（duplicate）、删除（remove）、往前移（earlier）或往后移（later）。	Only duplicate, remove, earlier or later.
+这处改动已经不在记录里了：可能已经撤销或发布。	This edit is no longer on record: it may have been undone or published.
+找不到这个元素了（它所在的文件之后被改过）：这处样式改动撤销不了，可以在画板上重新调，或者在「发布」里放弃手动调整。	The element was not found (its file was changed since): this change of look cannot be undone. Adjust it on the canvas again, or drop the hand adjustments in Publish.
+给网页起个标题（最多 80 个字）。	Give the page a title (80 characters at most).
+写上网页的网址，比如 /pricing。	Write the page's address, such as /pricing.
+网址里不用写扩展名：写 /pricing 就行。	The address needs no extension: /pricing is enough.
+已经有 /{} 这个网页了：换一个网址，或者直接打开它来改。	There is already a page at /{}: choose another address, or open that page and change it.
+没有找到网站的导航（页面用的版式里要有 <nav>，里面有链接），所以没有加：可以在对话里说把它加到哪里。	No navigation was found (the page's layout needs a <nav> with links in it), so no link was added: tell the chat where to add it.
+导航里的链接不是纯文字的（{}），所以没有加：可以在对话里说把它加进去。	The links in the navigation are not plain text ({}), so none was added: ask the chat to add it.
+没能保存导航。	The navigation could not be saved.
+读取手动改动的记录失败：{}	Could not read the hand edits: {}
+这处改动之后，同一个文件又被别的方式改过（比如对话），不能单独撤销了：可以在「发布」里放弃这个文件的草稿，或者在对话里说要改回什么。	The same file was changed another way after this edit (by the chat, for example), so it can no longer be undone on its own: drop the file's draft in Publish, or tell the chat what to change back.
+这处改动存下的旧内容已损坏，没有撤销：{}	What this edit kept of the old content is damaged; nothing was undone: {}
+撤销手动改动	Undo of a hand edit
+手动新建网页	New page made by hand
+手动操作	By hand
+对话能做的每一件事，这里都能手动做：每个工具一张表单，填好就执行，和对话走同一套检查。会改动的操作照样先是草稿，发布以后才上线。	Everything the chat can do, you can do here by hand: one form per tool, run with the same checks the chat goes through. What changes something is still a draft until it is published.
+查看	Reads
+可不填	optional
+不指定	not set
+执行	Run
+做完了，结果在下面。	Done. The result is below.
+也可以手动新建	or make one by hand
+改这一页的源码	Edit this page's source
+没有这个工具，或者你的角色不能用它。	No such tool, or your role may not use it.
+“{}”要填一个数字，现在是“{}”。	"{}" takes a number; it holds "{}".
+“{}”要填 JSON（比如 ["a", "b"] 或 {"k": 1}），现在读不出来：{}。	"{}" takes JSON (such as ["a", "b"] or {"k": 1}); what it holds cannot be read: {}.
+后台手动操作	Done by hand in the admin
+网站的导航	The site's navigation
+改名字、改去向、调顺序，或者加一项。都是草稿，发布后才上线。	Rename, point elsewhere, reorder, or add one. All drafts until published.
+这一页还没有导航。在对话里说一句“给网站加一个导航栏”，它出现以后就能在这里改。	This page has no navigation yet. Tell the chat "add a navigation bar to the site"; once it is there, change it here.
+来自数据，在对话里改	comes from data: change it in the chat
+点了去哪里	Where it goes
+新一项的名字	The new item's name
+加一项，比如 联系我们	Add one, such as Contact
+新一项去哪里	Where the new item goes
+已经改好了，是草稿：发布以后才上线。	Done, as a draft: it goes live when published.
+改	Change
+谁能进	Who may enter
+所有人	Everyone
+登录的会员	Members who are logged in
+删除这个端	Delete this surface
+手动新建一个端	Make a surface by hand
+三项就够	three things
+老师端	Teachers
+会顺便打开会员注册和登录	turns member sign-up and login on as well
+建好以后，到「网页」里打开它，用「新建网页」加页面，或者在对话里说要放什么。	Once it is made, open it under Pages and add pages with New page, or tell the chat what goes there.
+手动新建一种内容	Make a kind of content by hand
+像建一张表格	like a spreadsheet
+叫什么	What it is called
+报名表	Sign-ups
+每一条要记哪些东西	What each entry holds
+用不到的行空着	leave the rows you do not need empty
+这一项叫什么	What this one is called
+它是什么	What it holds
+一行文字	A line of text
+一大段文字	Long text
+是 / 否	Yes / no
+日期	A date
+几选一	One of a few choices
+图片或文件	A picture or a file
+关联别的内容	A link to other content
+几选一时有哪几个可选	The choices, when it is one of a few
+几选一时写：一年级，二年级	For choices: Year 1, Year 2
+姓名	Name
+电话	Phone
+年级	Year
+建好以后就能在后台一条一条地填。要放到网站上给访客看或让访客提交，在对话里说一声。	Once made, fill it in here entry by entry. To show it on the site or let visitors send it in, tell the chat.
+高级：逐个调用对话用的工具	Advanced: call the chat's tools one by one
+这种内容本身	About this content
+每一条记着：	Each entry holds:
+再记一项	One more thing to hold
+加上这一项	Add it
+在左边导航里归到哪一组	Its group in the navigation on the left
+教务	Teaching
+改动先是草稿，发布以后才生效。要删掉或改掉已有的一项，在对话里说一声（它会先数清楚有多少条记录受影响）。	Changes are drafts until published. To remove or change one that is there, tell the chat (it counts the entries affected first).
+给这个端起个名字，比如 老师端。	Give the surface a name, such as Teachers.
+选一下谁能进：所有人，或者登录的会员。	Choose who may enter: everyone, or members who are logged in.
+网址只能用英文字母、数字和下划线，以字母开头，比如 teacher。也可以留空，由系统来定。	The address takes letters, digits and underscores and starts with a letter, such as teacher. Or leave it empty and one is chosen.
+给这种内容起个名字，比如 报名表。	Give this content a name, such as Sign-ups.
+「{}」是选项，要写上有哪几个可选（用逗号分开）。	"{}" is a choice: write what can be chosen, separated by commas.
+不认识「{}」的类型。	The kind of "{}" is not known.
+给新字段起个名字，比如 电话。	Give the new field a name, such as Phone.
+名字不能空着。	The name cannot be empty.
+给这一项起个名字（最多 80 个字）。	Give this item a name (80 characters at most).
+没读到导航。	Could not read the navigation.
+现在注册的人太多了，请过一会儿再试。	Too many people are signing up right now. Try again in a while.
+{}：这个网站给会员文件留的空间已经用完了，请联系网站的管理员。	{}: the space this site keeps for members' files is used up. Contact the site's admin.
+名字太长了：最多 80 个字。	The name is too long: 80 characters at most.
+名字里有看不见的字符（可能是从别处粘贴来的）：请重新打一遍。	The name holds characters that cannot be seen (perhaps pasted from elsewhere): type it again.

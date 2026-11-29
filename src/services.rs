@@ -1,5 +1,5 @@
-//! 外部服务: other services' APIs a function may call — a payment, a text message, a map. Only a builder registers
-//! one, in 设置 → 外部服务, with its address and its key; no tool does.
+//! Outside services: other services' APIs a function may call — a payment, a text message, a map. Only a builder registers
+//! one, in Settings → Outside services, with its address and its key; no tool does.
 //!
 //! A key is written once and never shown again, not to the builder, not to the assistant, not to a script. It is
 //! kept encrypted with the server's own key (`HC_SECRET_KEY`, else `secret.key` in the data folder), so a copy of
@@ -109,7 +109,7 @@ fn open(data_dir: &Path, owner: &str, sealed: &str) -> Result<String, String> {
 
 // ---- keys in the forms services hand them out ----
 
-/// The bytes of a PEM text (`-----BEGIN …-----`), with its label; or of bare base64, as 支付宝 hands keys out.
+/// The bytes of a PEM text (`-----BEGIN …-----`), with its label; or of bare base64, as Alipay hands keys out.
 fn pem(text: &str) -> Option<(Option<String>, Vec<u8>)> {
     let text = text.trim();
     let (label, body) = match text.strip_prefix("-----BEGIN ") {
@@ -572,8 +572,8 @@ fn texts(v: &Value, what: &str) -> Result<Vec<String>, String> {
 
 /// `services.hmac(name, text, options)`: HMAC of `text` with the service's key. Options: `hash` (`sha256`, the
 /// default, `sha1`, `sha512`), `encoding` (`hex`, the default, or `base64`), `prefix` and `suffix` put around the key
-/// (阿里云 signs with key + "&"), and `chain`: texts the key is first signed through, in order, each result being
-/// the next key (AWS SigV4 and 腾讯云 TC3 derive their signing key so, from "AWS4" or "TC3" + key).
+/// (Alibaba Cloud signs with key + "&"), and `chain`: texts the key is first signed through, in order, each result being
+/// the next key (AWS SigV4 and Tencent Cloud TC3 derive their signing key so, from "AWS4" or "TC3" + key).
 /// A trial (`real` false) checks everything and gives a signature that is not one.
 pub fn hmac(conn: &Connection, data_dir: &Path, args: &Value, real: bool) -> Result<Value, String> {
     let name = args[1].as_str().ok_or("services.hmac 的第一个参数是服务的名字。")?;
@@ -597,7 +597,7 @@ pub fn hmac(conn: &Connection, data_dir: &Path, args: &Value, real: bool) -> Res
     Ok(json!(if real { signed } else { TRIAL.to_string() }))
 }
 
-/// `pkcs1` (the default: 支付宝 RSA2, 微信支付) or `pss`, with `sha256` (the default), `sha384` or `sha512`.
+/// `pkcs1` (the default: Alipay RSA2, WeChat Pay) or `pss`, with `sha256` (the default), `sha384` or `sha512`.
 fn padding(opts: &Value) -> Result<(&'static str, &'static str), String> {
     let hash = match opts.get("hash").and_then(Value::as_str).unwrap_or("sha256") {
         "sha256" => "sha256",

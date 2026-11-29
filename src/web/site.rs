@@ -34,7 +34,7 @@ pub async fn serve(State(app): State<Shared>, req: Request) -> Response {
     if crate::func::is_fn_path(req.uri().path().trim_start_matches('/')) {
         return super::func::live(app, req).await;
     }
-    // On an 端's own address, a page the 端 does not have is the site's: links in its pages written for the site
+    // On a surface's own address, a page the surface does not have is the site's: links in its pages written for the site
     // (`/about`) still lead there.
     if let Some(super::address::Moved(from)) = req.extensions().get::<super::address::Moved>().cloned() {
         let to = format!("{}{from}", app.origin);
@@ -51,7 +51,7 @@ async fn shown(app: Shared, req: Request) -> Response {
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
         return (StatusCode::METHOD_NOT_ALLOWED, "网站页面只接受 GET 请求。").into_response();
     }
-    // In 分开 mode the admin (on its own origin) frames the live site for 线上.
+    // In separate mode the admin (on its own origin) frames the live site for live.
     let framers = match req.extensions().get::<Address>().and_then(|a| a.admin.clone()) {
         Some(admin) => format!("'self' {admin}"),
         None => "'self'".into(),
@@ -79,7 +79,7 @@ async fn shown(app: Shared, req: Request) -> Response {
     })
     .await
     .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("服务器内部错误：{e}")).into_response());
-    // The 中文 / EN switch: remember the pick for the next pages.
+    // The Chinese / EN switch: remember the pick for the next pages.
     match picked {
         Some(l) => ([(header::SET_COOKIE, crate::i18n::remember(l))], resp).into_response(),
         None => resp,
@@ -101,9 +101,13 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
     let picked = crate::i18n::from_query(req.uri().query());
     let a = app.clone();
     tokio::task::spawn_blocking(move || {
-        // On the writer: each use keeps the token alive (a write), and a function called from the frame runs here.
+        // The token is checked on a connection that only reads: whatever is sent here as a token makes no writer
+        // wait. A good one that is about to run out is kept alive, which is the one write.
+        let ending = { session::preview_live(&a.read(), &token) };
+        let Some(ending) = ending else { return gone() };
+        // On the writer from here: a function called from the frame runs on it.
         let conn = a.conn();
-        if !session::use_preview(&conn, &token) {
+        if ending && !session::use_preview(&conn, &token) {
             return gone();
         }
         // A ?lang= link wins, then the admin's own language, then the browser's.
@@ -179,7 +183,7 @@ struct Visit<'a> {
     member: Option<Value>,
     /// The visitor's language, for the built-in pages.
     lang: crate::i18n::Lang,
-    /// Where the admin opens (its own origin in 分开 mode), for the empty site's welcome.
+    /// Where the admin opens (its own origin in separate mode), for the empty site's welcome.
     admin_url: String,
     /// The host the request came to (a language may have its own domain), and the browser's languages.
     host: String,
@@ -239,8 +243,17 @@ pub(crate) fn candidates(rel: &str) -> Vec<String> {
 impl Visit<'_> {
     fn respond(&self) -> Response {
         // A page kept for visitors is answered before anything else is read: what decided it the first time (the
-        // site's languages, the 端 doors, which file answers the address) is among what it depends on.
+        // site's languages, the surface doors, which file answers the address) is among what it depends on.
         if let Some(hit) = self.cache_key().and_then(|k| self.app.cache.get(self.conn, &k)) {
+            // A browser that already has this very copy (a stylesheet, a script, an image) is told so.
+            let etag = hit.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("etag")).map(|(_, v)| v.clone());
+            if let (Some(etag), Some(theirs)) = (etag, self.if_none_match.as_deref()) {
+                if theirs.trim_start_matches("W/") == etag {
+                    let mut resp = (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
+                    resp.headers_mut().insert("x-cms-cache", HeaderValue::from_static("hit"));
+                    return self.finish(resp, None);
+                }
+            }
             return cached(hit);
         }
         let rel = self.path.strip_prefix('/').unwrap_or(self.path);
@@ -282,8 +295,8 @@ impl Visit<'_> {
     }
 
     fn route(&self, rel: &str) -> Result<Response, String> {
-        // The door of an 端: a visitor goes to log in and comes back, a member it does not let in is told so. The
-        // 端 are a setting, which every cached page depends on: closing one also closes the pages visitors already
+        // The door of a surface: a visitor goes to log in and comes back, a member it does not let in is told so. The
+        // surfaces are a setting, which every cached page depends on: closing one also closes the pages visitors already
         // saw. The admin's preview has its own permission.
         if self.mode == Mode::Live {
             match crate::ends::door(self.conn, &crate::ends::load(self.conn, false), rel, self.member.as_ref()) {
@@ -350,7 +363,7 @@ impl Visit<'_> {
             return Ok(self.page("_hc/home.html", json!({}), StatusCode::OK));
         }
         // A project that routes itself: an address that names no file (no extension) is its home page's to draw.
-        // The page is the `200.html` of the 端 the address is in, or the site's.
+        // The page is the `200.html` of the surface the address is in, or the site's.
         if !parts.last().is_some_and(|last| last.contains('.')) {
             let own = self.fallback_of(rel);
             if site::file(self.conn, self.mode, &own)?.is_some() {
@@ -360,7 +373,7 @@ impl Visit<'_> {
         Ok(self.not_found())
     }
 
-    /// The page that answers every address without a file in the 端 `rel` is in (or in the site itself).
+    /// The page that answers every address without a file in the surface `rel` is in (or in the site itself).
     fn fallback_of(&self, rel: &str) -> String {
         let ends = crate::ends::load(self.conn, self.mode == Mode::Preview);
         match crate::ends::of(&ends, rel) {
@@ -378,7 +391,7 @@ impl Visit<'_> {
         }
         let cache = if self.mode == Mode::Preview { "no-store" } else if self.member.is_some() { "private, no-cache" } else { "no-cache" };
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
-        // Sandboxed frames (the preview, the 线上 view) have an opaque origin: module scripts, fetch() and fonts
+        // Sandboxed frames (the preview, the live view) have an opaque origin: module scripts, fetch() and fonts
         // they load are CORS requests. Nothing here depends on cookies, so anyone may read it.
         h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
         resp
@@ -410,7 +423,22 @@ impl Visit<'_> {
         if self.mode == Mode::Live && self.if_none_match.as_deref().map(|v| v.trim_start_matches("W/")) == Some(etag.as_str()) {
             return Ok(self.finish((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response(), None));
         }
-        Ok(self.finish(([(header::CONTENT_TYPE, site::content_type(name)), (header::ETAG, etag.as_str())], body).into_response(), None))
+        // The site's own stylesheets, scripts and pictures are kept like its pages, until the file is published
+        // again: read from the database, decoded, transpiled and gzipped once, not for every visitor.
+        // A picture is not kept twice over (it gains nothing from gzip, which the cache makes of what it keeps).
+        let keep = self.cache_key().filter(|_| self.query.is_empty() && (!site::is_binary(name) || body.len() < crate::web::gzip::MIN || name.ends_with(".svg")));
+        let Some(key) = keep else {
+            return Ok(self.finish(([(header::CONTENT_TYPE, site::content_type(name)), (header::ETAG, etag.as_str())], body).into_response(), None));
+        };
+        let mut resp = self.finish(([(header::CONTENT_TYPE, site::content_type(name)), (header::ETAG, etag.as_str())], body.clone()).into_response(), None);
+        let rel = self.path.strip_prefix('/').unwrap_or(self.path);
+        let deps = candidates(rel).into_iter().chain([name.to_string()]).map(|c| format!("f:{c}")).collect();
+        let headers = resp.headers().iter().filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string()))).collect();
+        if let Some(gz) = self.app.cache.put(self.conn, key, deps, 200, headers, body) {
+            resp.extensions_mut().insert(super::gzip::Gzipped(gz));
+        }
+        resp.headers_mut().insert("x-cms-cache", HeaderValue::from_static("miss"));
+        Ok(resp)
     }
 
     /// The language this request is in, on a multilingual site.
@@ -469,7 +497,7 @@ impl Visit<'_> {
         // The built-in pages: where the admin opens, for the welcome.
         if template.starts_with("_hc/") {
             ctx["admin_url"] = json!(self.admin_url);
-            // The visitor's 中文 / EN switch is for these pages only: a site's own pages that use the layout decide for themselves.
+            // The visitor's Chinese / EN switch is for these pages only: a site's own pages that use the layout decide for themselves.
             ctx["builtin"] = json!(true);
         }
         // A multilingual site: the page's language, its other languages, and its template text.

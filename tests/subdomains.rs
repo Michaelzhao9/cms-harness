@@ -1,4 +1,4 @@
-//! 端用子域名: every live 端 at its own name under the site's host, the site at the host itself.
+//! surfaces on subdomains: every live surface at its own name under the site's host, the site at the host itself.
 
 mod common;
 
@@ -36,7 +36,7 @@ async fn page(app: &Shared, host: &str, path: &str) -> (StatusCode, String, Stri
     (s, l, t)
 }
 
-/// A site with a home and an about page, and a 老师端 with its home, a grade page and a function; published.
+/// A site with a home and an about page, and a teachers' surface with its home, a grade page and a function; published.
 fn school(app: &Shared, enter: &str) {
     ok(app, &builder(), "set_end", json!({"name": "teacher", "title": "老师端", "enter": enter, "note": "x"}));
     for (path, content) in [
@@ -83,7 +83,7 @@ async fn a_function_on_an_ends_subdomain_is_its_own_or_else_the_sites() {
     assert!(body.contains("teacher") && body.contains("/teacher/_fn/hello"), "{body}");
     let (_, _, _, body) = at(&app, Method::POST, "teacher.example.com", "/_fn/site", Some(json!({})), None).await;
     assert!(body.contains("\"site\""), "{body}");
-    // Another 端's function is not reached from this one's address: only the site's own are.
+    // Another surface's function is not reached from this one's address: only the site's own are.
     ok(&app, &builder(), "set_end", json!({"name": "student", "title": "学生端", "note": "x"}));
     ok(&app, &builder(), "write_site_file", json!({"path": "student/_fn/mine.js", "content": "export default function () { return { from: 'student' }; }", "note": "x"}));
     publish_all(&app);

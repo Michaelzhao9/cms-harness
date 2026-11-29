@@ -186,7 +186,7 @@ pub struct CollectionDef {
     /// In another language, records without a translation fall back to the default language, or are hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untranslated: Option<Untranslated>,
-    /// The admin nav's group this collection sits in (the site's section, like 租赁业务); none: at the top level.
+    /// The admin nav's group this collection sits in (the site's section, like Rentals); none: at the top level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     /// Its place in the admin nav, lowest first; a group sits where its first collection does.

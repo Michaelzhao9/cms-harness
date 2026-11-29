@@ -90,8 +90,12 @@
   };
 
   const draw = () => {
+    const list = marks();
+    // A page that moves by itself (an animation, a ticker) brings us here every frame: with nothing to outline
+    // and nothing outlined, that is all that happens.
+    if (!list.length && !overlay.firstChild && !(picking && hovered) && !(sel && sel.isConnected) && !guides.length && !picked.length) return;
     overlay.textContent = "";
-    for (const el of marks()) {
+    for (const el of list) {
       const n = Number(el.dataset.hcChange);
       const active = n === selected || n === pointed;
       const box = rectOf(el);

@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}{{ "手动操作"|t }}{% endblock %}
+{% block main %}
+{%- import "icons.html" as i %}
+<div class="page settings toolbox">
+<h1>{{ "手动操作"|t }}</h1>
+<p class="lede">{{ "对话能做的每一件事，这里都能手动做：每个工具一张表单，填好就执行，和对话走同一套检查。会改动的操作照样先是草稿，发布以后才上线。"|t }}</p>
+{% for tool in tools -%}
+<details class="set" id="t-{{ tool.name }}" name="tool"{% if open == tool.name %} open{% endif %}>
+<summary><span class="set-t mono">{{ tool.name }}</span><span class="set-now">{{ ("改动"|t) if tool.writes else ("查看"|t) }}</span>{{ i.icon("caret-down", 14) }}</summary>
+<div class="set-body">
+<p class="lede">{{ tool.description }}</p>
+{% if open == tool.name and error %}<p class="note bad" role="alert">{{ error|t }}</p>{% endif %}
+<form class="fields" method="post" action="/admin/tools/{{ tool.name }}#t-{{ tool.name }}">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+{% for f in tool.fields -%}
+<div class="fd">
+{% if f.kind == "bool" and f.required -%}
+<input type="hidden" name="f.{{ f.name }}" value="false">
+<label class="check"><input type="checkbox" name="f.{{ f.name }}" value="true"{% if f.value == "true" %} checked{% endif %}><span class="mono">{{ f.name }}</span></label>
+{%- else -%}
+<label class="lb" for="t-{{ tool.name }}-{{ f.name }}"><span class="mono">{{ f.name }}</span>{% if not f.required %}<span class="req">{{ "可不填"|t }}</span>{% elif f.kind == "json" %}<span class="req">JSON</span>{% endif %}</label>
+{% if f.kind == "select" or f.kind == "bool" -%}
+<select class="in" id="t-{{ tool.name }}-{{ f.name }}" name="f.{{ f.name }}">
+{% if not f.required %}<option value="">{{ "不指定"|t }}</option>{% endif %}
+{% for o in (f.options if f.kind == "select" else ["true", "false"]) %}<option value="{{ o }}"{% if f.value == o %} selected{% endif %}>{{ o }}</option>{% endfor %}
+</select>
+{%- elif f.kind == "long" or f.kind == "json" -%}
+<textarea class="in code" id="t-{{ tool.name }}-{{ f.name }}" name="f.{{ f.name }}" rows="{{ 16 if f.kind == 'long' and f.value else 4 }}" spellcheck="false"{% if f.required and f.kind == "json" %} required{% endif %}>{{ f.value }}</textarea>
+{%- else -%}
+<input class="in{% if f.kind == 'text' %} mono{% endif %}" id="t-{{ tool.name }}-{{ f.name }}" name="f.{{ f.name }}" type="{{ 'number' if f.kind == 'number' else 'text' }}"{% if f.kind == "number" %} step="any"{% endif %} value="{{ f.value }}" autocomplete="off" spellcheck="false"{% if f.required and f.kind == "number" %} required{% endif %}>
+{%- endif %}
+{%- endif %}
+{% if f.doc %}<p class="hint">{{ f.doc }}</p>{% endif %}
+</div>
+{% endfor -%}
+<div class="actions"><button type="submit" class="btn">{{ "执行"|t }}</button></div>
+</form>
+{% if open == tool.name and result is not none -%}
+<p class="note good" role="status">{{ "做完了，结果在下面。"|t }}</p>
+<pre class="tool-out" tabindex="0">{{ result }}</pre>
+{%- endif %}
+</div>
+</details>
+{% endfor -%}
+</div>
+{% endblock %}

@@ -223,16 +223,25 @@ pub const QUOTA: &str = "上传太多了";
 /// working on a large picture takes a while, and every other write would wait.
 // ponytail: two uploads at the same moment are both measured against the quota before either is counted; count
 // inside the insert if a member ever gets past it that way by much.
+/// What every member's files may take together.
+const ALL_MEMBERS_BYTES: i64 = 20 << 30;
+
 pub fn store_member_upload(app: &App, member: i64, filename: &str, bytes: &[u8]) -> Result<String, String> {
     let db = |e: crate::db::Error| format!("读取数据库失败：{e}");
-    let (today, total): (i64, i64) = app
+    let (today, total, everyone): (i64, i64, i64) = app
         .read()
         .query_row(
-            "SELECT count(CASE WHEN created_at > datetime('now', '-1 day') THEN 1 END), coalesce(sum(bytes), 0) FROM member_files WHERE member_id = ?1",
+            "SELECT count(CASE WHEN created_at > datetime('now', '-1 day') THEN 1 END), coalesce(sum(bytes), 0), (SELECT coalesce(sum(bytes), 0) FROM member_files)
+             FROM member_files WHERE member_id = ?1",
             [member],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(db)?;
+    // Each member has a quota, and accounts are free to make: without a ceiling for all of them together, enough
+    // accounts fill the disk, and a full disk stops every write.
+    if everyone + bytes.len() as i64 > ALL_MEMBERS_BYTES {
+        return Err(format!("{QUOTA}：这个网站给会员文件留的空间已经用完了，请联系网站的管理员。"));
+    }
     if today >= MEMBER_PER_DAY {
         return Err(format!("{QUOTA}：一天最多上传 {MEMBER_PER_DAY} 个文件，请明天再传。"));
     }
@@ -448,10 +457,11 @@ pub fn thumb(app: &App, name: &str, width: u32) -> Option<(Vec<u8>, &'static str
         let mut decoder = ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?.into_decoder()?;
         // Phone and camera files are often stored sideways.
         let orientation = decoder.orientation()?;
-        let mut img = DynamicImage::from_decoder(decoder)?;
-        if img.width() <= width && orientation == image::metadata::Orientation::NoTransforms {
+        // Known from the file's head: an image already narrow enough is not decoded just to find that out.
+        if decoder.dimensions().0 <= width && orientation == image::metadata::Orientation::NoTransforms {
             return Ok(None); // never enlarged
         }
+        let mut img = DynamicImage::from_decoder(decoder)?;
         img.apply_orientation(orientation);
         if img.width() > width {
             let height = (u64::from(img.height()) * u64::from(width) / u64::from(img.width())).max(1) as u32;

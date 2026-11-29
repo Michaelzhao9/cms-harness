@@ -224,6 +224,8 @@ pub async fn fetch(url: &str) -> Result<Value, String> {
             .timeout(Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("Mozilla/5.0 (compatible; cms-harness)")
+            // Straight to the address that was just checked: a proxy from the environment would connect elsewhere.
+            .no_proxy()
             .resolve(&host, addr)
             .build()
             .map_err(|e| e.to_string())?;

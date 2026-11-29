@@ -134,7 +134,7 @@ fn a_page_is_checked_as_the_member_who_will_see_it_before_any_member_exists() {
     let r = ok(&app, &reader(), "check_page", json!({"path": "/teacher/", "member": {"name": "王老师", "kind": "teacher", "class": 3}}));
     assert_eq!((r["title"].as_str(), r["door"].as_str()), (Some("3 班的作业"), Some("open")), "{r}");
     assert_eq!(list(&r["headings"]), vec!["h1 王老师"]);
-    // What the door of the 端 would say to others.
+    // What the door of the surface would say to others.
     let r = ok(&app, &reader(), "check_page", json!({"path": "/teacher/", "member": {"kind": "student"}}));
     assert_eq!(r["door"], "refused", "{r}");
     assert_eq!(check(&app, "/teacher/")["door"], "login");

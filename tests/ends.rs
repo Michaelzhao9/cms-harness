@@ -1,4 +1,4 @@
-//! 端: the environment holds any number of them. Each is a named folder of site files with its own entry and its
+//! Surfaces: the environment holds any number of them. Each is a named folder of site files with its own entry and its
 //! own rule for who may come in; the site itself is the first one.
 
 mod common;
@@ -23,7 +23,7 @@ fn file(app: &Shared, path: &str, content: &str) {
     ok(app, &builder(), "write_site_file", json!({"path": path, "content": content, "note": "写页面"}));
 }
 
-/// A site with a home page and a members-only 老师端 holding one page and one stylesheet, all published.
+/// A site with a home page and a members-only teachers' surface holding one page and one stylesheet, all published.
 fn school(app: &Shared) {
     ok(app, &builder(), "set_member_login", json!({"enabled": true, "note": "登录"}));
     file(app, "index.html", "<h1>学校首页</h1>");
@@ -147,7 +147,7 @@ async fn the_admin_lists_every_end_and_opens_each_in_the_workbench() {
 
     let (s, _, env) = get_with(&app, "/admin/env", Some(&cookie)).await;
     assert_eq!(s, StatusCode::OK);
-    // 老师端 is published but one of its pages is not yet: the overview says so, on its own row.
+    // The teachers' surface is published but one of its pages is not yet: the overview says so, on its own row.
     for text in ["老师端", "/teacher/", "测试站", "<span class=\"kind pending\">有改动</span>"] {
         assert!(env.contains(text), "{text} missing from the overview: {env}");
     }

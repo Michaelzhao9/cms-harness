@@ -1,9 +1,9 @@
-//! 通知 (webhooks): what happens in the environment is passed on to where a builder said — a 飞书 group robot, a
-//! 企业微信 group robot, or an address of their own. Which of the three an address is, is read from the address.
+//! Notifications (webhooks): what happens in the environment is passed on to where a builder said — a Feishu group robot, a
+//! WeCom group robot, or an address of their own. Which of the three an address is, is read from the address.
 //!
 //! `fire` only writes the message down, in the transaction of the thing it tells of: what is rolled back tells
 //! nobody. `deliver_due` sends what waits, one message a round for each destination, and never to an address
-//! inside the private network. Only a builder adds a destination, in 设置: no tool does.
+//! inside the private network. Only a builder adds a destination, in Settings: no tool does.
 
 use crate::{App, Shared};
 use base64::Engine;
@@ -29,7 +29,7 @@ const MAX_HOOKS: i64 = 10;
 const MAX_WAITING: i64 = 100;
 const TRIES: i64 = 3;
 const MAX_TEXT: usize = 2000;
-/// How often the server sends what waits. One message a round for each destination: 20 a minute, 企业微信's limit.
+/// How often the server sends what waits. One message a round for each destination: 20 a minute, WeCom's limit.
 pub const ROUND: Duration = Duration::from_secs(3);
 
 fn db(e: crate::db::Error) -> String {
@@ -49,7 +49,7 @@ pub fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
 
 /// What an address is, read from the address itself: a group robot or push service that wants the message in a
 /// shape of its own, or `custom` for anything else (the event as JSON).
-// ponytail: a privately deployed 飞书, Mattermost or ntfy has a host of its own and is taken for `custom`; add a
+// ponytail: a privately deployed Feishu, Mattermost or ntfy has a host of its own and is taken for `custom`; add a
 // choice in the form when someone needs it.
 pub fn kind_of(url: &str) -> &'static str {
     let parsed = reqwest::Url::parse(url).ok();
@@ -206,18 +206,18 @@ pub fn message(url: &str, secret: Option<&str>, site: &str, event: &str, text: &
         "feishu" => {
             let mut body = json!({ "msg_type": "text", "content": { "text": headed } });
             if let Some(secret) = secret {
-                // 飞书's 签名校验: the key is the time and the secret, the message is empty.
+                // Feishu's signature check: the key is the time and the secret, the message is empty.
                 body["timestamp"] = json!(now.to_string());
                 body["sign"] = json!(b64(hmac(format!("{now}\n{secret}").as_bytes(), b"")));
             }
             plain(body)
         }
-        // 企业微信 refuses a text over 2048 bytes.
+        // WeCom refuses a text over 2048 bytes.
         "wecom" => plain(json!({ "msgtype": "text", "text": { "content": cut_bytes(&headed, 2048) } })),
         "dingtalk" => {
             let mut m = plain(json!({ "msgtype": "text", "text": { "content": headed } }));
             if let (Some(secret), Some(mut to)) = (secret, parsed.clone()) {
-                // 钉钉's 加签: the time in milliseconds and the secret, signed with the secret, go into the address.
+                // DingTalk's signing: the time in milliseconds and the secret, signed with the secret, go into the address.
                 let ms = now * 1000;
                 to.query_pairs_mut().append_pair("timestamp", &ms.to_string()).append_pair("sign", &b64(hmac(secret.as_bytes(), format!("{ms}\n{secret}").as_bytes())));
                 m.url = Some(to.into());
@@ -299,7 +299,7 @@ fn judge(kind: &str, status: u16, reply: &str) -> Result<(), String> {
     let v: Value = serde_json::from_str(reply).unwrap_or(Value::Null);
     let took = match kind {
         "feishu" => v.get("code").or_else(|| v.get("StatusCode")).and_then(Value::as_i64) == Some(0),
-        // 钉钉's own sample writes the code as "0".
+        // DingTalk's own sample writes the code as "0".
         "wecom" | "dingtalk" => v["errcode"].as_i64() == Some(0) || v["errcode"] == "0",
         "serverchan" => v["code"].as_i64() == Some(0),
         "bark" | "pushplus" => v["code"].as_i64() == Some(200),
@@ -429,7 +429,7 @@ pub async fn deliver_due(app: &Shared) -> usize {
     n
 }
 
-/// 发送测试: one message to one destination, now.
+/// Send a test: one message to one destination, now.
 pub async fn test(app: &Shared, id: i64) -> Result<(), String> {
     let a = app.clone();
     let read = tokio::task::spawn_blocking(move || {

@@ -1,11 +1,12 @@
-//! 防护: the kernel guards everything the environment serves, whoever built it and however. A page the AI wrote
+//! The shield: the kernel guards everything the environment serves, whoever built it and however. A page the AI wrote
 //! a minute ago is behind the same door as the rest, and nothing a site file, a tool call or a setting can open
 //! it. It has no page in the admin and nothing to switch: the level is `Config::default()` below, and changing
 //! it means changing this file.
 //!
-//! Four things, cheapest first, all decided in memory before a request reaches a handler:
-//! - the block list, and clients shut out for a while (a scanner's path, or going over the limit again and again);
-//! - a count of requests per client per minute;
+//! What it does, cheapest first, all decided in memory before a request reaches a handler:
+//! - the block list, and clients shut out for a while (a scanner's path, a request shaped like an attack, asking
+//!   for one missing address after another, or going over the limit again and again);
+//! - a count of requests per client per minute, the admin's own paths included (they are slowed, never shut out);
 //! - crawlers that say who they are: search engines pass, AI crawlers and scripting tools do not get pages;
 //! - a proof-of-work challenge for a client that reads page after page (or for every visitor, in strict mode):
 //!   a real browser pays a fraction of a second once, a crawler pays it on every address it comes from, and one
@@ -13,7 +14,12 @@
 //! - for crawlers that get past all that: counts by network beside those by address (an IPv4 /24, an IPv6 /48,
 //!   where crawlers rotate their addresses), a budget of records the content API hands one client a minute
 //!   (programs with a key are not counted), and a link on every page no person sees and robots are told to keep
-//!   away from: whoever follows it is shut out.
+//!   away from: whoever follows it is shut out;
+//! - a surge: when pages are asked for faster than `Config::surge` a minute by visitors who never solved a
+//!   challenge, every such visitor is challenged for a while, so a flood of clients that run no script gets a
+//!   page of a few hundred bytes instead of the site.
+//!
+//! A client is its address; an IPv6 client is its /64, which is what one subscriber is given.
 //!
 //! What it cannot do: a flood from thousands of addresses has to be stopped upstream (the host, a CDN), and a
 //! crawler driving real browsers through many addresses gets through, slower and at a cost.
@@ -52,6 +58,8 @@ pub const MAX_CLIENTS: usize = 200_000;
 /// A page's stylesheets, scripts, images and fonts are fetched by the visitor's browser, many to a page: they
 /// have a count of their own, this many times `per_minute`.
 const ASSETS: u32 = 10;
+/// The admin's own paths (previews, uploads) get this many times the count of the site's static files.
+const OWN: u32 = 5;
 /// Records the content API gives one client (without a key) a minute: an app's screens read a few dozen at a time;
 /// copying a collection whole takes far more.
 pub const RECORDS_PER_MINUTE: u32 = 3000;
@@ -62,6 +70,11 @@ const NETWORK: u32 = 10;
 /// with two more bits of work each time, up to `MAX_BITS` (a few seconds in a browser).
 const AGAIN: u32 = 3;
 pub const MAX_BITS: u32 = 22;
+/// Requests shaped like an attack (`hostile`) or missing addresses a client may ask for in a minute before it is
+/// shut out as a scanner.
+const MISSES: u32 = 30;
+/// How long everyone without a pass is challenged once a surge is seen.
+const SURGE_HOLD: Duration = Duration::from_secs(5 * 60);
 /// The trap: every live page links here, out of sight, and `robots.txt` keeps robots out of `/_hc/`.
 pub const TRAP: &str = "/_hc/t/";
 
@@ -89,12 +102,15 @@ pub struct Config {
     pub block_tools: bool,
     /// Client addresses that get nothing.
     pub blocked: Vec<String>,
+    /// Pages a minute, from all visitors who have not solved a challenge, above which every one of them is
+    /// challenged for `SURGE_HOLD`. 0: never.
+    pub surge: u32,
 }
 
 impl Default for Config {
     /// The level every deployment runs at. This is the one place to change it.
     fn default() -> Self {
-        Config { mode: Mode::Standard, per_minute: 240, pages_per_minute: 40, block_ai: true, block_tools: true, blocked: vec![] }
+        Config { mode: Mode::Standard, per_minute: 240, pages_per_minute: 40, block_ai: true, block_tools: true, blocked: vec![], surge: 6000 }
     }
 }
 
@@ -148,17 +164,19 @@ struct Client {
     records: u32,
     /// The work its next challenge asks for, in leading zero bits.
     level: u32,
+    /// Addresses it asked for this window that are not there.
+    misses: u32,
 }
 
 impl Client {
     fn new(now: Instant) -> Client {
-        Client { since: now, seen: now, logged: None, hits: 0, assets: 0, pages: 0, strikes: 0, out_until: None, struck: false, records: 0, level: BITS }
+        Client { since: now, seen: now, logged: None, hits: 0, assets: 0, pages: 0, strikes: 0, out_until: None, struck: false, records: 0, level: BITS, misses: 0 }
     }
 
     /// A new window once the last one is over.
     fn roll(&mut self, now: Instant) {
         if now.saturating_duration_since(self.since) >= WINDOW {
-            (self.since, self.hits, self.assets, self.pages, self.struck, self.records) = (now, 0, 0, 0, false, 0);
+            (self.since, self.hits, self.assets, self.pages, self.struck, self.records, self.misses) = (now, 0, 0, 0, false, 0, 0);
         }
     }
 }
@@ -186,6 +204,36 @@ impl Net {
     }
 }
 
+/// How an address is counted: an IPv4 address as itself, an IPv6 one as its /64 (one subscriber holds all of it,
+/// and could otherwise be a new client with every request), written as that network's first address.
+pub fn key_of(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V4(a) => a.to_string(),
+        std::net::IpAddr::V6(a) => match a.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = a.segments();
+                std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0).to_string()
+            }
+        },
+    }
+}
+
+/// Whether a request's target (path and query) is shaped like an attack: a way out of the folder, a NUL, or the
+/// stock phrases of SQL, script and command injection. No handler here can be hurt by them (queries are bound,
+/// pages escape, nothing runs a shell), so this is not what keeps them out: it tells a scanner from a visitor.
+/// The list is short on purpose: text a person might type into a search box is not on it.
+pub fn hostile(target: &str) -> bool {
+    const SIGNS: [&str; 18] = [
+        "../", "..\\", "\0", "<script", "union select", "union all select", "information_schema", "xp_cmdshell", "${jndi:", "<?php", "/bin/sh", "cmd.exe",
+        "' or '1'='1", " or 1=1", "waitfor delay", "into outfile", "load_file(", "onerror=",
+    ];
+    // Twice: `%252e%252e%252f` is `../` to whatever decodes once more.
+    let once = percent_encoding::percent_decode_str(target).decode_utf8_lossy().into_owned();
+    let twice = percent_encoding::percent_decode_str(&once).decode_utf8_lossy().replace('+', " ").to_ascii_lowercase();
+    SIGNS.iter().any(|s| twice.contains(s))
+}
+
 /// The network a client address is in: an IPv4 /24 or an IPv6 /48. None for what is no address.
 fn network(client: &str) -> Option<String> {
     match client.parse::<std::net::IpAddr>().ok()? {
@@ -207,6 +255,25 @@ struct State {
     swept: Option<Instant>,
     /// Events written this minute.
     logged: (Option<Instant>, u32),
+    /// Pages asked for this window by visitors without a pass, and until when a surge has everyone challenged.
+    surge: (Option<Instant>, u32),
+    strict_until: Option<Instant>,
+}
+
+impl State {
+    /// Counts one page asked for without a pass; whether everyone without one is to be challenged now.
+    fn surging(&mut self, counted: bool, now: Instant) -> bool {
+        if counted && self.config.surge > 0 {
+            if self.surge.0.is_none_or(|s| now.saturating_duration_since(s) >= WINDOW) {
+                self.surge = (Some(now), 0);
+            }
+            self.surge.1 += 1;
+            if self.surge.1 > self.config.surge {
+                self.strict_until = Some(now + SURGE_HOLD);
+            }
+        }
+        self.strict_until.is_some_and(|until| now < until)
+    }
 }
 
 pub struct Shield {
@@ -217,15 +284,19 @@ pub struct Shield {
 
 impl Default for Shield {
     fn default() -> Self {
-        Shield { state: Mutex::new(State { config: Config::default(), clients: HashMap::new(), networks: HashMap::new(), swept: None, logged: (None, 0) }), secret: rand::random() }
+        Shield { state: Mutex::new(State { config: Config::default(), clients: HashMap::new(), networks: HashMap::new(), swept: None, logged: (None, 0), surge: (None, 0), strict_until: None }), secret: rand::random() }
     }
 }
 
 /// How a request counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Class {
-    /// The admin (its own login limit and sessions guard it), preview frames (a token does) and static files.
+    /// The admin's own stylesheet and script, and the challenge's: fixed bytes, nothing looked up.
     Free,
+    /// The admin (its login limit and sessions guard it), preview frames (a token does) and uploads. Counted, as
+    /// each looks something up before it knows who asks; slowed over the limit, never shut out, so the people
+    /// who run the site keep their way in whatever else comes from their address.
+    Own,
     /// The bearer-key API: programs, in bursts.
     Keyed,
     /// A page a visitor opens.
@@ -237,8 +308,10 @@ enum Class {
 
 fn class(method: &str, path: &str) -> Class {
     let under = |p: &str| path == p || path.starts_with(&format!("{p}/"));
-    if under("/admin") || under("/_hc") || under("/uploads") {
+    if under("/admin/static") || matches!(path, "/_hc/shield.js" | "/_hc/preview.js" | "/_hc/preview.css") {
         Class::Free
+    } else if under("/admin") || under("/_hc") || under("/uploads") {
+        Class::Own
     } else if under("/api/v1/tools") || under("/api/v1/site") || under("/api/v1/media") || path == "/mcp" {
         Class::Keyed
     } else if under("/api") || path.split('/').any(|seg| seg == crate::func::DIR) {
@@ -261,18 +334,23 @@ impl Shield {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).config = config;
     }
 
-    /// What to do with one request. `passed`: the work of the solved challenge it carries, in bits. `cross_site`: a
-    /// browser says it asks on behalf of another site's page (`Sec-Fetch-Site: cross-site`).
+    /// What to do with one request for `target` (its path, and its query when it has one). `passed`: the work of
+    /// the solved challenge it carries, in bits. `page_made`: a browser says a page made it ask (another site's
+    /// page, or a tag or script of any page), so its visitor did not choose to: such a request is refused like
+    /// any other, but nobody is shut out for it.
     #[allow(clippy::too_many_arguments)]
-    pub fn check(&self, client: &str, method: &str, path: &str, ua: &str, passed: Option<u32>, cross_site: bool, now: Instant) -> Verdict {
+    pub fn check(&self, client: &str, method: &str, target: &str, ua: &str, passed: Option<u32>, page_made: bool, now: Instant) -> Verdict {
+        let path = target.split('?').next().unwrap_or_default();
+        let cross_site = page_made;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.config.mode == Mode::Off {
             return Verdict::Pass;
         }
         // Only what reads links no person sees, and robots are told to keep away from, comes here. A search
-        // engine is turned away, not shut out.
+        // engine is turned away, not shut out; nor is a visitor whose browser was sent here by a page (an
+        // `<img>` in someone's email or on another site would shut out everyone who opened it).
         if path.starts_with(TRAP) {
-            if !named(ua, &SEARCH_ENGINES) {
+            if !named(ua, &SEARCH_ENGINES) && !page_made {
                 st.clients.entry(client.to_string()).or_insert_with(|| Client::new(now)).out_until = Some(now + PROBE_SHUT_OUT);
             }
             return Verdict::Blocked("trap");
@@ -281,7 +359,8 @@ impl Shield {
         if kind == Class::Free {
             return Verdict::Pass;
         }
-        if st.config.blocked.iter().any(|b| b == client) {
+        // The block list keeps an address off the site, not its people out of their own admin.
+        if kind != Class::Own && st.config.blocked.iter().any(|b| b == client) {
             return Verdict::Blocked("listed");
         }
         if st.swept.is_none_or(|s| now.saturating_duration_since(s) > WINDOW) {
@@ -305,6 +384,9 @@ impl Shield {
             st.networks.clear();
         }
         let (per_minute, pages_per_minute, mode, block_ai, block_tools) = (st.config.per_minute, st.config.pages_per_minute, st.config.mode, st.config.block_ai, st.config.block_tools);
+        // The paths that stay open to an address that is shut out: the people behind it may be running the site.
+        let kept = matches!(kind, Class::Keyed | Class::Own);
+        let surging = st.surging(kind == Class::Page && passed.is_none() && !named(ua, &SEARCH_ENGINES), now);
         // The network's window: what all its addresses did together.
         let (net_flooding, net_pages) = match network(client) {
             Some(key) => {
@@ -323,15 +405,26 @@ impl Shield {
         let c = st.clients.entry(client.to_string()).or_insert_with(|| Client::new(now));
         c.seen = now;
         // The bearer-key API answers nothing without a valid key: an agent working fast there is slowed (429), never
-        // shut out, and a shut-out address keeps it (its key's owner may be publishing).
-        if c.out_until.is_some_and(|until| now < until) && kind != Class::Keyed {
+        // shut out, and a shut-out address keeps it (its key's owner may be publishing). The admin likewise.
+        if c.out_until.is_some_and(|until| now < until) && !kept {
             return Verdict::Blocked("out");
         }
-        if kind != Class::Keyed {
+        if !kept {
             c.out_until = None;
         }
         let lower = path.to_ascii_lowercase();
-        let probe = PROBES.iter().any(|p| if *p == ".php" { lower.ends_with(p) } else { lower.contains(p) });
+        let probe = !kept && PROBES.iter().any(|p| if *p == ".php" { lower.ends_with(p) } else { lower.contains(p) });
+        // A request shaped like an attack is refused, and three of them shut the client out: one odd search does
+        // not. The admin and the key API take any text (a page's source may hold all of these).
+        if !kept && !probe && hostile(target) {
+            if !cross_site {
+                c.strikes += 1;
+                if c.strikes >= STRIKES {
+                    (c.strikes, c.out_until) = (0, Some(now + SHUT_OUT));
+                }
+            }
+            return Verdict::Blocked("attack");
+        }
         // A probe made by a visitor's browser for a page on another site (an `<img>` there) is refused below,
         // but the visitor is not shut out for what someone else's page made their browser ask. The header can be
         // forged, so such a request is counted like any other: a scanner that sends it gains only the usual limit.
@@ -342,12 +435,18 @@ impl Shield {
         c.roll(now);
         let (count, limit) = match kind {
             Class::Asset if !probe => (&mut c.assets, per_minute.saturating_mul(ASSETS)),
+            // A preview reloads a whole page with all its files after every change: room for that, and still a
+            // bound on what one address can make the server look up.
+            Class::Own => (&mut c.assets, per_minute.saturating_mul(ASSETS).saturating_mul(OWN)),
             Class::Keyed => (&mut c.hits, per_minute.saturating_mul(5)),
             _ => (&mut c.hits, per_minute),
         };
         *count += 1;
-        if *count > limit && kind == Class::Keyed {
+        if *count > limit && kept {
             return Verdict::Limited;
+        }
+        if kind == Class::Own {
+            return Verdict::Pass;
         }
         if *count > limit {
             if !c.struck {
@@ -392,9 +491,36 @@ impl Shield {
             }
             // A pass for less work than is asked of it now.
             Some(_) => Verdict::Challenge,
-            None if mode == Mode::Strict || c.pages > pages_per_minute || net_pages > pages_per_minute.saturating_mul(NETWORK) => Verdict::Challenge,
+            None if mode == Mode::Strict || surging || c.pages > pages_per_minute || net_pages > pages_per_minute.saturating_mul(NETWORK) => Verdict::Challenge,
             None => Verdict::Pass,
         }
+    }
+
+    /// Counts an address `client` asked for that is not there. A person meets a dead link now and then; whoever
+    /// asks for one missing address after another is looking for what was left lying around, and is shut out.
+    /// True when this one shut them out.
+    pub fn missed(&self, client: &str, now: Instant) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.config.mode == Mode::Off {
+            return false;
+        }
+        let Some(c) = st.clients.get_mut(client) else { return false };
+        c.roll(now);
+        c.misses += 1;
+        if c.misses <= MISSES {
+            return false;
+        }
+        (c.misses, c.out_until) = (0, Some(now + SHUT_OUT));
+        true
+    }
+
+    /// Whether a request for `path` counts towards `missed` when nothing is there: pages, and files of kinds no
+    /// page pulls in (`/backup.zip`). Not the stylesheets, scripts and images of a page (one page with broken
+    /// images would shut its own visitor out), not the content API or a function (an app asking for a record that
+    /// is gone is no scanner), not the admin's paths.
+    pub fn counts_misses(method: &str, path: &str) -> bool {
+        let program = path.starts_with("/api/") || path.split('/').any(|seg| seg == crate::func::DIR);
+        matches!(class(method, path), Class::Page | Class::Other) && !program
     }
 
     /// Counts `records` the content API is about to give `client` (who has no key): whether that keeps it, and its
@@ -493,7 +619,8 @@ pub fn log(conn: &Connection, client: &str, kind: &str, path: &str, ua: &str) {
     let _ = conn.execute("DELETE FROM shield_events WHERE at < datetime('now', '-7 days')", []);
 }
 
-/// The newest stopped requests.
+/// The newest stopped requests. Nothing in the admin shows them (protection has no page there): they are read
+/// from the database by whoever looks into an incident, and by the tests.
 pub fn events(conn: &Connection, limit: i64) -> Result<Vec<Value>, String> {
     let fail = |e: crate::db::Error| format!("读取防护记录失败：{e}");
     let mut st = conn.prepare("SELECT at, client, kind, path, ua FROM shield_events ORDER BY id DESC LIMIT ?1").map_err(fail)?;
@@ -501,14 +628,6 @@ pub fn events(conn: &Connection, limit: i64) -> Result<Vec<Value>, String> {
         .query_map([limit], |r| Ok(json!({ "at": r.get::<_, String>(0)?, "client": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?, "path": r.get::<_, String>(3)?, "ua": r.get::<_, String>(4)? })))
         .map_err(fail)?;
     rows.collect::<Result<_, _>>().map_err(fail)
-}
-
-/// How many requests of each kind were stopped in the last day.
-pub fn counts(conn: &Connection) -> Result<Value, String> {
-    let fail = |e: crate::db::Error| format!("读取防护记录失败：{e}");
-    let mut st = conn.prepare("SELECT kind, count(*) FROM shield_events WHERE at >= datetime('now', '-1 day') GROUP BY kind").map_err(fail)?;
-    let rows: Vec<(String, i64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
-    Ok(rows.into_iter().map(|(k, n)| (k, json!(n))).collect::<serde_json::Map<_, _>>().into())
 }
 
 /// `robots.txt` lines that turn AI crawlers away, for the ones that ask first.

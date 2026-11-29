@@ -459,6 +459,12 @@ fn collection_page(app: &App, user: &AdminUser, name: &str, params: &Params, typ
     if typed.is_some() || (param(params, "new") == "1" && ctx["can_create"] == true) {
         ctx["form"] = new_form(app, user, &def, typed.as_ref())?;
     }
+    // What a builder changes by hand about the collection itself: its name, its group, one more field.
+    if user.actor().can(Scope::Structure) {
+        let fields: Vec<Value> = def.fields.iter().map(|f| json!({ "title": f.title, "kind": f.kind })).collect();
+        ctx["about"] = json!({ "name": def.name, "title": def.title, "group": def.group, "fields": fields });
+    }
+    ctx["error"] = json!(Some(param(params, "error")).filter(|e| !e.is_empty()).map(|e| e.chars().take(600).collect::<String>()));
     Ok(Out::Page(status, "collection.html", shell(app, user, &format!("c:{name}"), ctx)))
 }
 
@@ -825,7 +831,7 @@ fn upload_blocking(app: &App, user: &AdminUser, posted: Posted) -> Result<Out, O
 
 pub async fn collection_list(State(app): State<Shared>, Extension(mut user): Extension<AdminUser>, Path(name): Path<String>, Query(params): Query<Params>) -> Response {
     blocking(move || {
-        // Opening the list marks its submissions as seen, so the nav's "N 条新" clears.
+        // Opening the list marks its submissions as seen, so the nav's "N new" clears.
         if crate::schema::valid_name(&name) {
             mark_seen(&app, &mut user, &name);
         }
@@ -834,14 +840,14 @@ pub async fn collection_list(State(app): State<Shared>, Extension(mut user): Ext
     .await
 }
 
-/// `GET /admin/members`: 用户管理.
+/// `GET /admin/members`: Members.
 pub async fn members_list(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(params): Query<Params>) -> Response {
     blocking(move || members_page(&app, &user, &params, None)).await
 }
 
 pub async fn view_list(State(app): State<Shared>, Extension(mut user): Extension<AdminUser>, Path(name): Path<String>, Query(params): Query<Params>) -> Response {
     blocking(move || {
-        // A screen over a collection shows its submissions: opening it clears that collection's "N 条新" too.
+        // A screen over a collection shows its submissions: opening it clears that collection's "N new" too.
         let over: Option<String> = app
             .conn()
             .query_row("SELECT json_extract(coalesce(draft, published), '$.collection') FROM views WHERE name = ?1", [&name], |r| r.get(0))
@@ -910,7 +916,7 @@ pub async fn upload(State(app): State<Shared>, Extension(user): Extension<AdminU
 
 const MEMBER_PAGE: i64 = 20;
 
-/// 用户管理: the site's members. Its title and columns come from a view named `members` when the chat made one.
+/// Members: the site's members. Its title and columns come from a view named `members` when the chat made one.
 pub(super) fn members_page(app: &App, user: &AdminUser, params: &Params, error: Option<String>) -> Result<Out, Out> {
     let (live, on) = {
         let conn = app.conn();
@@ -1052,7 +1058,7 @@ pub struct MemberStatusForm {
     status: String,
 }
 
-/// `POST /admin/members/<id>/status`: 停用 or 恢复 a member, then back to the list.
+/// `POST /admin/members/<id>/status`: disables or restores a member, then back to the list.
 pub async fn member_status(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, axum::Form(f): axum::Form<MemberStatusForm>) -> Response {
     if let Err(s) = super::session::check_csrf(&user, &f.csrf) {
         return s.into_response();

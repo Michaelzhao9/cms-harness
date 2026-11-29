@@ -35,7 +35,7 @@ fn nav_collections(conn: &Connection) -> crate::db::Result<Vec<Value>> {
                 "position": r.get::<_, Option<i64>>(5)?, "single": r.get::<_, Option<bool>>(6)?.unwrap_or(false), "href": format!("/admin/c/{name}") }))
         })?
         .collect::<crate::db::Result<_>>()?;
-    // A collection of one record (集团介绍) opens that record; a list opens the list.
+    // A collection of one record (an About page) opens that record; a list opens the list.
     for c in out.iter_mut().filter(|c| c["single"] == true) {
         let only: Option<i64> =
             conn.query_row("SELECT min(id) FROM records WHERE collection = ?1 AND (published IS NOT NULL OR draft IS NOT NULL)", [c["name"].as_str()], |r| r.get(0))?;
@@ -61,9 +61,6 @@ fn nav_collections(conn: &Connection) -> crate::db::Result<Vec<Value>> {
 /// The change-mark colours an admin can pick: (key, name). `admin.css` maps each `mark-<key>` body class to a colour.
 pub const MARKS: [(&str, &str); 5] = [("yellow", "黄"), ("blue", "蓝"), ("green", "绿"), ("coral", "珊瑚"), ("purple", "紫")];
 
-/// The nav context every admin page passes to `base.html`. `current` names the page: `web`, `c:<name>`, `v:<view>`,
-/// `media`, `publish`, `releases` or `settings`. It also carries the admin's look: `mark` (a `MARKS` key) and
-/// `chat` (`docked` or `floating`).
 /// The nav's entries in order: a collection on its own, or a group of them (the site's sections). Each is placed by
 /// its `position` (unset: after the rest), then its name; a group sits where its first collection does. The group
 /// holding `current` comes open; the others are folded.
@@ -114,6 +111,9 @@ pub fn site_uses(texts: &[(String, String)], name: &str) -> bool {
 
 /// The nav. It keeps itself tight: an item is there while it is useful and gone when it is not.
 /// `has_media`: there are uploaded files.
+/// The nav context every admin page passes to `base.html`. `current` names the page: `web`, `env`, `c:<name>`,
+/// `v:<view>`, `media`, `publish`, `releases`, `tools` or `settings`. It also carries the admin's look: `mark` (a
+/// `MARKS` key) and `chat` (`docked`, `floating` or `mini`).
 pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) -> Value {
     let mark = user.prefs["mark"].as_str().filter(|m| MARKS.iter().any(|(k, _)| k == m)).unwrap_or("yellow");
     let texts = site_texts(conn);
@@ -122,9 +122,9 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
         "collapsed": user.prefs["nav"] == "collapsed",
         "mark": mark,
         "chat": user.prefs["chat"].as_str().filter(|c| CHAT_MODES.contains(c)).unwrap_or("docked"),
-        // 用户管理 is there exactly while member login is on (live or drafted) and gone when it is off.
+        // Members is there exactly while member login is on (live or drafted) and gone when it is off.
         "members": crate::members::login_enabled(conn, true),
-        // 素材库 once something was uploaded; 发布记录 lives in 发布 and 设置, shown here only while open.
+        // Media once something was uploaded; Releases lives in Publish and Settings, shown here only while open.
         "media": has_media || current == "media",
         "releases": current == "releases",
         // A database error leaves the nav without collections rather than failing the page.
@@ -139,7 +139,7 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
     });
     let entries = nav_entries(out["collections"].as_array().map(Vec::as_slice).unwrap_or_default(), current);
     out["entries"] = json!(entries);
-    // The 端, once there is more than the site itself: with one there is nothing to choose between. A timer is
+    // The surface, once there is more than the site itself: with one there is nothing to choose between. A timer is
     // listed on the same page, so one of those brings the page into the nav too.
     let ends = ends_of(conn, "", &|n| format!("/{n}/"));
     if ends.len() > 1 || [true, false].iter().any(|draft| !crate::timers::load(conn, *draft).is_empty()) {
@@ -148,7 +148,7 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
     out
 }
 
-/// Every 端 as the admin shows it: `ends::list` plus where it opens in the workbench.
+/// Every surface as the admin shows it: `ends::list` plus where it opens in the workbench.
 fn ends_of(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> Vec<Value> {
     let Ok(Value::Array(list)) = crate::ends::list(conn, site_name, at) else { return vec![] };
     list.into_iter()
@@ -162,7 +162,7 @@ fn ends_of(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> V
         .collect()
 }
 
-/// How often a timer or a routine runs, as the 环境 page says it.
+/// How often a timer or a routine runs, as the Environment page says it.
 fn often(timer: &Value) -> String {
     let every = timer["every_minutes"].as_i64().unwrap_or_default();
     let Some(at) = timer["at"].as_str() else { return format!("每 {every} 分钟一次") };
@@ -189,8 +189,8 @@ fn run_status(status: &str) -> &'static str {
     }
 }
 
-/// `GET /admin/env`: the environment at a glance: every 端, the timers, and the data they share.
-pub async fn env(State(app): State<Shared>, Extension(user): Extension<AdminUser>) -> Response {
+/// `GET /admin/env`: the environment at a glance: every surface, the timers, and the data they share.
+pub async fn env(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
     content::blocking(move || {
         let (ends, timers, routines, runs, collections) = {
             let conn = app.conn();
@@ -209,8 +209,9 @@ pub async fn env(State(app): State<Shared>, Extension(user): Extension<AdminUser
             }
             (ends, timers, routines, runs, nav_collections(&conn).map_err(|e| content::internal(format!("读取集合失败：{e}")))?)
         };
+        let said = |k: &str| q.iter().find(|(key, _)| key == k).map(|(_, v)| v.chars().take(600).collect::<String>());
         let ctx = json!({ "ends": ends, "timers": timers, "routines": routines, "routine_runs": runs, "collections": collections,
-            "can_build": user.actor().can(crate::auth::Scope::Structure) });
+            "can_build": user.actor().can(crate::auth::Scope::Structure), "error": said("error"), "done": said("done").is_some() });
         Ok(Out::Page(StatusCode::OK, "env.html", content::shell(&app, &user, "env", ctx)))
     })
     .await
@@ -222,7 +223,7 @@ pub struct FitQuery {
     end: String,
 }
 
-/// `GET /admin/env/fit?end=<name>`: whether an 端 works as it stands in the drafts (empty name: the site itself).
+/// `GET /admin/env/fit?end=<name>`: whether a surface works as it stands in the drafts (empty name: the site itself).
 /// `GET /admin/env/routine/<id>`: what one run of a routine did, step by step.
 pub async fn routine_run(State(app): State<Shared>, Extension(user): Extension<AdminUser>, axum::extract::Path(id): axum::extract::Path<i64>) -> Response {
     content::blocking(move || {
@@ -243,7 +244,7 @@ pub async fn fit(State(app): State<Shared>, Extension(user): Extension<AdminUser
 }
 
 /// `POST /admin/env/wrap` (multipart: `csrf`, `file`, `end`, `title`, `replace`): a project the builder already
-/// has is brought into an 端; the answer is how it fits. The same tool and scope check as `wrap_project`.
+/// has is brought into a surface; the answer is how it fits. The same tool and scope check as `wrap_project`.
 pub async fn wrap(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
@@ -266,7 +267,7 @@ pub async fn wrap(State(app): State<Shared>, Extension(user): Extension<AdminUse
     .await
 }
 
-/// The page that says how an 端 fits: what a hand-over did (`report`, when it just happened) and what is still
+/// The page that says how a surface fits: what a hand-over did (`report`, when it just happened) and what is still
 /// missing (`check`).
 fn fit_page(app: &App, user: &AdminUser, end: &str, report: Value, check: Value) -> Out {
     let this = {
@@ -351,7 +352,7 @@ fn key_label(key: &str) -> &str {
     }
 }
 
-/// One line, at most 60 characters; `未填` when empty.
+/// One line, at most 60 characters; "not filled in" (in Chinese) when empty.
 fn line(s: &str) -> String {
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     match s.chars().count() {

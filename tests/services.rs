@@ -1,4 +1,4 @@
-//! 外部服务: a builder registers a service and its key; functions call it by name, the server putting the key on,
+//! Outside services: a builder registers a service and its key; functions call it by name, the server putting the key on,
 //! and no one sees the key again: not the script, not the assistant, not the settings page.
 //!
 //! The services here run on this machine, so the whole file allows private addresses (`HC_FETCH_ALLOW_PRIVATE`);

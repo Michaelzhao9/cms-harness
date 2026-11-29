@@ -33,8 +33,8 @@ pub fn router(app: Shared) -> Router {
         .with_state(app.clone())
         .merge(crate::web::router(app.clone()))
         .layer(axum::middleware::from_fn_with_state(app.clone(), crate::web::guard));
-    // The front door runs before the routes are matched (a layer on a router runs after): on an 端's own address
-    // it moves the request into the 端's folder (`address::plan`).
+    // The front door runs before the routes are matched (a layer on a router runs after): on a surface's own address
+    // it moves the request into the surface's folder (`address::plan`).
     Router::new()
         .fallback_service(routes)
         .layer(axum::middleware::from_fn_with_state(app, crate::web::security_headers))
@@ -61,7 +61,7 @@ async fn list(State(app): State<Shared>, Path(c): Path<String>, Query(p): Params
     read(app, c, None, p, &h, v).await
 }
 
-/// 防护's budget of records for the content API: `got` is refused (429) when it takes `visitor` (who has no key)
+/// the shield's budget of records for the content API: `got` is refused (429) when it takes `visitor` (who has no key)
 /// past what one client may read a minute.
 fn metered(app: &App, visitor: Option<&crate::web::Visitor>, keyed: bool, got: Result<Value, Fail>) -> Result<Value, Fail> {
     let (Ok(v), Some(visitor), false) = (&got, visitor, keyed) else { return got };
@@ -121,8 +121,7 @@ async fn submit(State(app): State<Shared>, Path(c): Path<String>, peer: Option<a
         Ok(Value::Object(o)) => Value::Object(o),
         _ => return error_response(StatusCode::BAD_REQUEST, "请提交一个 JSON 对象，例如 {\"name\": \"小王\"}。".into()),
     };
-    let trust = std::env::var("HC_TRUST_PROXY").is_ok_and(|v| v == "1");
-    let client = crate::web::client_key(&h, peer.map(|axum::Extension(axum::extract::ConnectInfo(a))| a), trust);
+    let client = crate::web::client_key(&h, peer.map(|axum::Extension(axum::extract::ConnectInfo(a))| a), crate::web::trust_proxy());
     let token = crate::web::members::session_token(&h);
     let done = tokio::task::spawn_blocking(move || {
         let conn = app.conn();
@@ -184,8 +183,7 @@ async fn written(
     use crate::access::Refusal;
     // The same answer as a record that is not there: ids are whole numbers.
     let id: i64 = id.parse().unwrap_or(-1);
-    let trust = std::env::var("HC_TRUST_PROXY").is_ok_and(|v| v == "1");
-    let client = crate::web::client_key(&h, peer.map(|axum::Extension(axum::extract::ConnectInfo(a))| a), trust);
+    let client = crate::web::client_key(&h, peer.map(|axum::Extension(axum::extract::ConnectInfo(a))| a), crate::web::trust_proxy());
     let token = crate::web::members::session_token(&h);
     let done = tokio::task::spawn_blocking(move || {
         let conn = app.conn();
@@ -725,7 +723,7 @@ async fn site_bundle(State(app): State<Shared>, Query(p): Params, headers: Heade
     }
 }
 
-/// `POST /api/v1/ends/wrap?end=…&title=…&note=…&replace=1`: a project's zip as the raw body, wrapped into an 端.
+/// `POST /api/v1/ends/wrap?end=…&title=…&note=…&replace=1`: a project's zip as the raw body, wrapped into a surface.
 /// The same tool, the same rules and scope check as `wrap_project`.
 async fn wrap_project(State(app): State<Shared>, Query(p): Params, headers: HeaderMap, body: Bytes) -> Response {
     use base64::Engine;

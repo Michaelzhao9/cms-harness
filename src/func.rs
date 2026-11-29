@@ -24,7 +24,7 @@
 //!
 //! A function is trusted code: a builder (or the model) wrote it and a person published it. So it reads and writes
 //! any collection, whatever the collection's own access rules say: it is where rules too involved for an
-//! expression are written. An 端 only members may enter covers its functions too.
+//! expression are written. A surface only members may enter covers its functions too.
 
 use crate::schema::{fill_defaults, normalize, project, CollectionDef};
 use crate::site::Mode;
@@ -53,9 +53,9 @@ const STACK: usize = 512 * 1024;
 const MAX_CALLS: u32 = 200;
 /// Records one `db.create` may be given at once.
 const MAX_MANY: usize = 500;
-/// How many messages one run may send to the builder's 通知 destinations.
+/// How many messages one run may send to the builder's Notifications destinations.
 const MAX_NOTIFY: u32 = 5;
-/// How many requests one run may send to the services a builder registered (外部服务).
+/// How many requests one run may send to the services a builder registered (Outside services).
 const MAX_SERVICE_CALLS: u32 = 5;
 /// The request body a function takes, and the answer it may give.
 pub const MAX_BODY: usize = 64 * 1024;
@@ -349,7 +349,7 @@ pub struct Call {
     pub headers: serde_json::Map<String, Value>,
     /// The body as text, exactly as it arrived: what another service signed.
     pub raw: String,
-    /// The visitor's address, as 防护 reads it.
+    /// The visitor's address, as the shield reads it.
     pub ip: String,
     /// `{name, due}` when it is the environment calling, on a timer: there is no visitor and no request then.
     pub timer: Option<Value>,
@@ -574,7 +574,6 @@ fn id_of(v: &Value) -> Result<i64, String> {
     v.as_i64().ok_or_else(|| format!("记录的编号要是整数，收到的是 {v}。"))
 }
 
-/// A live record of `def` as stored (the whole document, translations included).
 /// A live record as a data call finds it.
 struct Live {
     text: String,
@@ -1067,9 +1066,38 @@ pub fn log(conn: &Connection, path: Option<&str>, limit: i64) -> Result<Value, S
     Ok(Value::Array(rows.collect::<Result<_, _>>().map_err(db)?))
 }
 
+/// What a trial run is given (the `run_function` tool's arguments).
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RunFunction {
+    /// The function's address: "/_fn/add" for the file _fn/add.js.
+    pub(crate) path: String,
+    /// GET (default), POST, …
+    pub(crate) method: Option<String>,
+    /// The query string as an object: {"page": "2"}.
+    pub(crate) query: Option<Value>,
+    /// The request body, as the function gets it in req.body.
+    pub(crate) body: Option<Value>,
+    /// Run as this member (req.member); leave out for a visitor.
+    pub(crate) member_id: Option<i64>,
+    /// Run as a member who need not exist (req.member), with any attributes: {"email": "t@example.com",
+    /// "kind": "teacher"}. For trying things before anyone has signed up. With the `id` of a member who does
+    /// exist, what is stored about them is filled in under what you give. Give this or member_id, not both.
+    pub(crate) member: Option<Value>,
+    /// Request headers, as the function gets them in req.headers: {"x-signature": "sha256=…"}. Names are
+    /// lower-cased; cookie, authorization and forwarding headers are left out, as they are live.
+    pub(crate) headers: Option<Value>,
+    /// The request body as text, exactly as it would arrive (req.raw): for a function that checks a signature
+    /// over it. Without `body`, req.body is this text read as JSON.
+    pub(crate) raw: Option<String>,
+    /// true: run it the way a timer would call it (req.method "TIMER", req.timer {name, due}, no member, no
+    /// request). The path may then be a file that has no address, like "/_fn/_jobs/sweep".
+    pub(crate) timer: Option<bool>,
+}
+
 /// `run_function`: a trial run of the draft at `path`. Nothing it writes is kept.
-pub(crate) fn trial(conn: &Connection, uploads: &Path, a: crate::tools::RunFunction) -> Result<Value, String> {
-    let crate::tools::RunFunction { path, method, query, body, member_id, member: as_member, headers, raw, timer } = a;
+pub(crate) fn trial(conn: &Connection, uploads: &Path, a: RunFunction) -> Result<Value, String> {
+    let RunFunction { path, method, query, body, member_id, member: as_member, headers, raw, timer } = a;
     let (path, timer) = (path.as_str(), timer.unwrap_or(false));
     if !path.starts_with('/') {
         return Err("path 是函数的网址，以 / 开头：_fn/add.js 的网址是 /_fn/add。".into());
@@ -1105,7 +1133,7 @@ pub(crate) fn trial(conn: &Connection, uploads: &Path, a: crate::tools::RunFunct
         (None, Some(_)) => return Err("member 是一个对象，写上这个会员的属性，比如 {\"email\": \"t@example.com\", \"kind\": \"teacher\"}。".into()),
         (None, None) => None,
     };
-    // The door of the 端 the function is in answers first, as it will when live.
+    // The door of the surface the function is in answers first, as it will when live.
     let refused = match crate::ends::door(conn, &crate::ends::load(conn, true), path.trim_start_matches('/'), member.as_ref()) {
         crate::ends::Door::Open => None,
         crate::ends::Door::Login => Some((401, "请先登录。")),

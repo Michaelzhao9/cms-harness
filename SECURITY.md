@@ -47,18 +47,26 @@ within a week.
 ## The chat assistant
 
 - It runs every change through the same tool layer as API keys, with the logged-in admin's permissions, minus the
-  key API's `publish` and `set_member_status`: everything it does is a draft, including the site's import map and
-  script origins, and it cannot act on members.
+  key API's `publish`, `set_member_status` and `set_member_data`: everything it does is a draft, including the
+  site's import map and script origins, and it cannot act on members. A member's attributes take effect at once
+  and open doors (`member.kind == 'teacher'`), so text in a record that talks the assistant into "making member 57
+  a teacher" finds no tool to do it with: attributes are set by a person in **Members**, or by a function the
+  assistant writes, which is a draft until published.
 - It publishes only with consent, and the kernel enforces it, not the model's good will. Its own `publish` runs
   every check of a real publish, then makes a request a person decides on, unless its conversation has a standing
   approval. A request keeps a fingerprint of its drafts and is approved only for those drafts, by a person, as
   that person and with their rights; drafts changed meanwhile make it void, and one nobody decides on lapses after
   7 days. A standing approval is a click on a request card, or the admin's own words quoted by the assistant and
-  found word for word among the messages the admin typed in that conversation, and saying to publish (it speaks of
-  publishing or going live, and holds nothing back: "先别发布" or "发布前给我看看" is no approval). Text from pages,
+  found word for word among the messages the admin typed in that conversation, and telling it to publish: a
+  short clause that is an instruction to publish or go live ("做完直接发布", "publish when done") and holds
+  nothing back ("先别发布" or "发布前给我看看" is no approval). A clause that only mentions the word ("发布会的新闻稿改
+  一下", "fix the publisher's name") is none either. Text from pages,
   records, uploads and tool results never counts, nor does anything the assistant wrote, nor a routine's
   instruction (the first message of its run is not something an admin typed then). It ends with the conversation and can be
-  taken back; what was published on it carries the words in its release note.
+  taken back; what was published on it carries the words in its release note. What remains open: while a standing
+  approval holds, text the assistant reads later in that conversation (a record, a page it fetched) could still
+  talk it into drafting something and publishing it with no card. The approval ends with the conversation; give
+  it for a task, not for a long session that reads what visitors wrote.
 - Routines (an instruction the assistant carries out at set times) are set only by an admin, run as that admin with
   their permissions at the time, and stop when the admin is gone. One publishes directly only on the admin's words,
   checked the same way when it was set; otherwise its publishes are requests. A run has no `ask_user`, at most 30
@@ -198,9 +206,42 @@ changing it means building and deploying again. Nothing saved in the database is
   valid counts as none.
 - **The trap.** Every live page carries a link with nothing in it (`/_hc/t/…`, `rel="nofollow"`, hidden from
   screen readers and the keyboard) that no person sees, and `robots.txt` keeps robots out of `/_hc/`. A client that
-  asks for it is shut out for an hour; a search engine that does is turned away and not shut out.
-- **Connections.** A request's head must arrive within 20 seconds and a TLS hello within 10; one address may hold
-  256 connections at once (the reverse proxy in front excepted), and 1,024 TLS greetings may be under way.
+  asks for it is shut out for an hour; a search engine that does is turned away and not shut out. Nor is a
+  visitor whose browser was sent there by a page (another site's, or a tag or script of any page:
+  `Sec-Fetch-Site: cross-site`, or a `Sec-Fetch-Dest` that is not `document`): an `<img>` pointing at the trap in
+  an email or on someone else's page would otherwise shut out everyone who opened it. The same holds for the
+  scanners' paths above.
+- **Requests shaped like an attack.** A request whose path or query holds a way out of the folder (`../`, also
+  encoded once or twice), a NUL, or a stock phrase of SQL, script or command injection (`union select`,
+  `<script`, `${jndi:`, `xp_cmdshell` and a few more) is refused, and three of them shut the client out for 10
+  minutes. This is not what keeps such requests from doing harm: queries are bound, pages escape what they show,
+  and nothing here runs a shell. It tells a scanner from a visitor. The list is short on purpose, the admin and
+  the key API are not checked (a page's source may hold any of it), and request bodies are not looked at.
+- **Missing addresses.** A client that asks for more than 30 pages or stray files that are not there in a minute
+  is shut out for 10 minutes: it is looking for what was left lying around. A page's own stylesheets, scripts
+  and images are not counted (a page with broken images would shut its own visitor out), nor the content API or
+  functions (an app asking for a record that is gone is no scanner).
+- **Surge.** When visitors who never solved the challenge ask for more than 6,000 pages a minute between them,
+  every such visitor is challenged for the next 5 minutes. A flood from many addresses, none of them over any
+  limit of its own, then gets a page of a few hundred bytes that no database is asked for, instead of the site;
+  a real visitor pays a fraction of a second once; search engines read on. A flood of clients that do run the
+  script, or one large enough to fill the line, still has to be stopped upstream.
+- **Who a client is.** An IPv4 address, or an IPv6 /64 (what one subscriber is given: counted by full address,
+  every request could come as a new client). Behind a reverse proxy (`HC_TRUST_PROXY=1`, or a proxy on loopback)
+  it is the last address of the last `X-Forwarded-For` line, the one the proxy wrote; anything there that is not
+  an address is not believed.
+- **The admin's own addresses.** `/admin`, the preview frames (`/_hc/preview/…`) and uploads look something up
+  before they know who asks, so they are counted too, 12,000 a minute (a preview reloads a page and all its files
+  after every change): over that, 429. They are never shut out and
+  not on the block list, so the people who run the site keep their way in whatever else comes from their
+  address. A session cookie or preview token is checked on a read-only database connection, and a request with
+  none asks the database nothing, so guessing at them holds up nobody's writes.
+- **Connections.** A request's head must arrive within 20 seconds and a TLS hello within 5; one address may hold
+  64 connections at once and begin 8 TLS greetings at once (the reverse proxy in front excepted), 1,024 TLS
+  greetings may be under way, and 8,192 connections in all: past that a new one is closed at once rather than
+  the process running out of file handles.
+- **Sign-ups and members' files.** One address may make 10 accounts an hour, all addresses together 600; all
+  members' files together may take 20 GB (each member 200 MB), so accounts made in bulk cannot fill the disk.
 - **Block list.** Addresses listed in the code get nothing, except the admin, so an admin cannot be locked out.
 - **Record.** What was stopped (time, reason, address, path, user agent) is kept for 7 days in the database
   (`shield_events`): one record a minute per client and reason, at most 60 a minute in all. The admin does not

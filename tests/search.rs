@@ -82,7 +82,7 @@ async fn site_pages_rest_and_the_tool_search_alike() {
         "content": "{% for r in search(request.query.q or '') %}<li data-c=\"{{ r._collection }}\">{{ r.title }}|{{ r._snippet }}</li>{% endfor %}" }));
     publish_all(&app);
 
-    let page = get_text(&app, "/search?q=%E9%9D%92%E9%87%89").await; // 青釉
+    let page = get_text(&app, "/search?q=%E9%9D%92%E9%87%89").await; // "celadon" in Chinese
     assert!(page.contains("data-c=\"posts\">青釉茶壶|"), "{page}");
     assert!(!page.contains("成本价"), "a visitor never finds private content: {page}");
 

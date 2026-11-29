@@ -1,17 +1,17 @@
 //! Member accounts: the website's own visitors who sign up and log in. Separate from admins in every way:
 //! their own table, sessions, cookie and rate limits. A member session never grants anything in the admin.
 
-use crate::auth::{self, Actor};
+use crate::auth::{self, random_hex, sha256_hex, Actor};
 use crate::changes::{self, Target};
 use crate::schema::{CollectionDef, FieldDef, FieldType};
 use crate::db::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 
 pub const COOKIE: &str = "hc_member";
 pub const MIN_PASSWORD: usize = 10;
 const MAX_SIGNUPS_PER_HOUR: i64 = 10;
+const MAX_SIGNUPS_ALL_PER_HOUR: i64 = 600;
 pub const BAD_LOGIN: &str = "邮箱或密码不正确。";
 pub const LOCKED: &str = "尝试次数太多，请 15 分钟后再试。";
 /// Asked of something only a logged-in member may do, by a request that brings no live session.
@@ -28,7 +28,7 @@ pub struct Member {
     pub email: String,
     pub name: String,
     /// Attributes a builder gave this member (`{"kind": "teacher"}`): the kernel gives them no meaning; rules,
-    /// the door of an 端, pages and functions read them.
+    /// the door of a surface, pages and functions read them.
     pub data: Value,
 }
 
@@ -45,18 +45,9 @@ fn db(e: crate::db::Error) -> String {
     format!("读取数据库失败：{e}")
 }
 
-fn sha256_hex(s: &str) -> String {
-    hex::encode(Sha256::digest(s.as_bytes()))
-}
-
-fn random_hex() -> String {
-    let mut bytes = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
-    hex::encode(bytes)
-}
 
 /// Whether visitors can sign up and log in: live means published, `effective` also counts a pending draft (the
-/// admin shows 用户管理 as soon as the chat turns login on).
+/// admin shows Members as soon as the chat turns login on).
 pub fn login_enabled(conn: &Connection, effective: bool) -> bool {
     changes::setting(conn, "member_login", effective) == json!(true)
 }
@@ -68,7 +59,7 @@ pub fn set_login(conn: &Connection, actor: &Actor, enabled: bool, note: &str) ->
     Ok(json!({ "enabled": enabled, "status": changes::target_status(conn, &target)? }))
 }
 
-/// The shape the admin's 用户管理 screen and `set_view` see for members. Not a real collection: rows come from
+/// The shape the admin's Members screen and `set_view` see for members. Not a real collection: rows come from
 /// the `members` table and the password hash is never part of it.
 pub fn members_def() -> CollectionDef {
     let field = |name: &str, title: &str, kind: FieldType, options: &[&str]| FieldDef {
@@ -137,6 +128,11 @@ pub fn signup_begin(conn: &Connection, email: &str, password: &str, client: &str
     let client_key = format!("signup:{client}");
     if attempts(conn, &client_key, "-1 hour")? >= MAX_SIGNUPS_PER_HOUR {
         return Err("注册太频繁，请过一会儿再试。".into());
+    }
+    // From every address together: a crowd of addresses making accounts is held to a pace a real rush still fits.
+    let all: i64 = conn.query_row("SELECT count(*) FROM member_attempts WHERE key LIKE 'signup:%' AND at > datetime('now', '-1 hour')", [], |r| r.get(0)).map_err(db)?;
+    if all >= MAX_SIGNUPS_ALL_PER_HOUR {
+        return Err("现在注册的人太多了，请过一会儿再试。".into());
     }
     let email = check_email(email)?;
     if password.chars().count() < MIN_PASSWORD {

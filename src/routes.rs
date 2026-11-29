@@ -574,11 +574,8 @@ pub fn link_refs(conn: &Connection, origin: &str, html: &str) -> String {
     out
 }
 
-/// `/_r/<id>` links in rendered HTML replaced by where each record is now; ones that cannot be shown stay.
-pub fn expand_refs(conn: &Connection, mode: Mode, html: &str, viewer: crate::access::Viewer) -> String {
-    expand_refs_in(conn, mode, html, viewer, None)
-}
-
+/// `/_r/<id>` links in rendered HTML replaced by where each record is now (in `lang`, on a site of several
+/// languages); ones that cannot be shown stay.
 pub fn expand_refs_in(conn: &Connection, mode: Mode, html: &str, viewer: crate::access::Viewer, lang: Option<&crate::langs::Current>) -> String {
     if !html.contains("/_r/") {
         return html.to_string();

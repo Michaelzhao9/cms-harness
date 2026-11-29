@@ -1,4 +1,4 @@
-//! 外部服务 without `HC_FETCH_ALLOW_PRIVATE`: a service is reached over https only, and never inside the private
+//! Outside services without `HC_FETCH_ALLOW_PRIVATE`: a service is reached over https only, and never inside the private
 //! network or on this machine, whatever its address says. (Apart from `services.rs`, which allows them.)
 
 mod common;

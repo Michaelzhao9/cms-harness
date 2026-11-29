@@ -278,7 +278,7 @@ fn a_function_is_tried_as_a_member_who_does_not_exist_yet_and_meets_the_door() {
     // Nobody has signed up (member login is not even published): the function is still tried as a teacher.
     let r = ok(&app, &reader(), "run_function", json!({"path": "/teacher/_fn/who", "member": {"email": "t@example.com", "kind": "teacher", "class": 3}}));
     assert_eq!((r["status"].as_i64(), r["body"]["kind"].as_str(), r["body"]["cls"].as_i64(), r["body"]["email"].as_str()), (Some(200), Some("teacher"), Some(3), Some("t@example.com")), "{r}");
-    // The door of the 端 answers before the function does, as it will when live.
+    // The door of the surface answers before the function does, as it will when live.
     let r = ok(&app, &reader(), "run_function", json!({"path": "/teacher/_fn/who", "member": {"kind": "student"}}));
     assert_eq!(r["status"], 403, "{r}");
     let r = ok(&app, &reader(), "run_function", json!({"path": "/teacher/_fn/who"}));
