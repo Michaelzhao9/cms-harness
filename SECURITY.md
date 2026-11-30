@@ -81,10 +81,30 @@ is there.
   tools page, hand edits and every environment setting are not.
 - **Their assistant** has the same short list of tools, is told where its reach ends and not what is beyond it,
   and is not given the site's notes (which may speak of the rest).
-- **What it does not hide.** Record numbers are one sequence for the whole environment, so gaps in the numbers of
-  their own records say that other records exist. A surface open to the public can be visited like any visitor
-  would. A relation field on their own content names the records it points at. Usage is read from the text of
-  the surface's files, so a collection a page only mentions is within reach too.
+- **A backup is the top account's alone, to take and to restore.** It is the whole database: every admin's
+  account, which one is the top, who manages what. A builder who could take one and put an edited one back would
+  be appointing themselves.
+- **A chat-app connection** is listed for, and removed by, its own admin and the top account only.
+- **Publishing checks say nothing of the rest.** The checks before a publish look at the whole site. For a scoped
+  admin a link of theirs to a record outside reach is let through without asking whether that record is live
+  (so the check cannot be used to learn which numbers are live), and when something outside reach holds a link
+  to a record they take away, the publish is stopped without naming what holds it. The record form lists no
+  uploads for them (the library is the whole environment's) and offers nothing to pick from for a relation that
+  points into a collection outside reach.
+- **What it does not hide.** Record, release, request and version numbers are each one sequence for the whole
+  environment, so gaps in the numbers of their own say that others exist. A surface open to the public can be
+  visited like any visitor would. A relation field on their own content names the records it points at, and
+  saving a number there says whether such a record exists in the collection it points into. Usage is read from
+  the text of the surface's files, so a collection a page only mentions is within reach too. On changes and
+  releases within reach, the email of whoever made them (another admin, or a key's name) is shown: people who
+  share content see each other's names. Installed skills are the whole environment's and their assistant may
+  read them, so what a builder wrote in a skill is readable by them. Whether a publish asks for a click because
+  "text from outside" was read is worked out over the whole environment (it errs toward asking), which says in
+  one bit that visitors or members write somewhere, or that another conversation left drafts.
+- **What a change of surfaces does not stop at once.** Taking surfaces away ends the account's chats and its
+  chat-app connections, and holds from the next request. A routine that this admin set while they had more, and
+  that is in the middle of a run at that moment, finishes that run (at most ten minutes or thirty steps) with
+  what it started with; its next run has the new surfaces.
 - A row whose list of surfaces cannot be read gives no surface at all, never all of them. The top account cannot
   be given surfaces.
 

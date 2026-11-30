@@ -27,6 +27,9 @@ pub fn section(app: &App, user: &AdminUser) -> Value {
     let list: Vec<Value> = link::list(&conn)
         .unwrap_or_default()
         .into_iter()
+        // Their own, and for the top account everyone's: which chat apps another admin has connected, and how
+        // they stand, is not a builder's to see.
+        .filter(|c| c.admin_id == user.id || user.top)
         .map(|c| {
             let mine = c.admin_id == user.id;
             // Whose it is, by name, is for its own admin and the top account: who the other admins are is not a
@@ -170,7 +173,12 @@ pub async fn state(State(app): State<Shared>, Extension(user): Extension<AdminUs
     }
     let rev = signin::rev(&app, user.id);
     let a = app.clone();
-    let rows = tokio::task::spawn_blocking(move || link::list(&a.read()).unwrap_or_default().iter().map(|c| format!("{}{}{}", c.id, c.peer.is_empty(), c.state)).collect::<String>()).await.unwrap_or_default();
+    let (who, top) = (user.id, user.top);
+    let rows = tokio::task::spawn_blocking(move || {
+        link::list(&a.read()).unwrap_or_default().iter().filter(|c| c.admin_id == who || top).map(|c| format!("{}{}{}", c.id, c.peer.is_empty(), c.state)).collect::<String>()
+    })
+    .await
+    .unwrap_or_default();
     let mut resp = Json(json!({ "rev": format!("{rev}:{rows}") })).into_response();
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
@@ -249,7 +257,13 @@ pub async fn remove(State(app): State<Shared>, Extension(user): Extension<AdminU
     if let Some(no) = not_builder(&user) {
         return no;
     }
-    let a = app.clone();
-    let done = tokio::task::spawn_blocking(move || link::disconnect(&a, id)).await.unwrap_or_else(|e| Err(e.to_string())).map(|_| ());
+    let (a, who, top) = (app.clone(), user.id, user.top);
+    // Its own admin's to take away, and the top account's: to another builder it is not there.
+    let done = tokio::task::spawn_blocking(move || {
+        let theirs = link::get(&a.read(), id).is_some_and(|c| c.admin_id == who || top);
+        if theirs { link::disconnect(&a, id).map(drop) } else { Err("没有这个连接。".to_string()) }
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
     answer(app, user, plain, done).await
 }

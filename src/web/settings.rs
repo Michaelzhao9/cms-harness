@@ -293,6 +293,7 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
         "address": address,
         "keys": keys,
         "builder": builder,
+        "top": user.top,
         "new_key": extra.new_key.map(|(name, key)| json!({ "name": name, "key": key })),
         "model": model_section(app, &extra.model, builder),
         "skills": skill_list(app),
@@ -475,6 +476,8 @@ pub async fn change_password(State(app): State<Shared>, Extension(user): Extensi
 }
 
 /// Appointing admins is the top account's alone: said before the form is read, to any other account alike.
+const BACKUP_TOP_ONLY: &str = "只有最高管理员可以备份和恢复：备份里是整个环境，所有管理员的账号也在里面。";
+
 fn not_top(user: &AdminUser) -> Option<Response> {
     (!user.top).then(|| (StatusCode::FORBIDDEN, TOP_ONLY).into_response())
 }
@@ -868,8 +871,11 @@ pub async fn download_backup(State(app): State<Shared>, Extension(user): Extensi
     if let Err(o) = content::checked(&user, req).await {
         return o.into_response();
     }
-    if user.role != "builder" {
-        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有搭建者（builder）可以备份和恢复。", user.email)).into_response();
+    // A backup is the whole database: every admin's account, which account is the top one, who manages what.
+    // Whoever could take one and put an edited one back would be appointing themselves, so both are the top
+    // account's alone.
+    if !user.top {
+        return (StatusCode::FORBIDDEN, BACKUP_TOP_ONLY).into_response();
     }
     let made = tokio::task::spawn_blocking(move || {
         // The archive is written to a file the owner alone may read, and sent from there a piece at a time: a large
@@ -926,7 +932,11 @@ impl Drop for Sending {
 
 /// `POST /admin/settings/restore`: replaces the whole site with an uploaded backup (builders only, confirmed).
 pub async fn restore_backup(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
-    handle(app, user, req, true, |app, user, posted| {
+    // Before the body is read: see `download_backup`.
+    if !user.top {
+        return (StatusCode::FORBIDDEN, BACKUP_TOP_ONLY).into_response();
+    }
+    handle(app, user, req, false, |app, user, posted| {
         let Some((_, _, bytes)) = posted.files.iter().find(|(input, _, _)| input == "file") else {
             return refused(app, user, "请先选择一个备份文件（.zip）。".into());
         };

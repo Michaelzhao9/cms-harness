@@ -131,9 +131,17 @@ fn theirs(conn: &Connection, approver: &Actor, r: &Request) -> Result<(), String
     }
 }
 
+/// The request, when it is the approver's to decide and still waits. Whose it is comes first: one outside their
+/// surfaces is not there for them, decided or not, so its number tells them nothing of what became of it.
+fn waiting_for(conn: &Connection, approver: &Actor, id: i64) -> Result<Request, String> {
+    if let Some(r) = get(conn, id)? {
+        theirs(conn, approver, &r)?;
+    }
+    pending(conn, id)
+}
+
 pub fn approve(conn: &Connection, approver: &Actor, id: i64) -> Result<Release, String> {
-    let r = pending(conn, id)?;
-    theirs(conn, approver, &r)?;
+    let r = waiting_for(conn, approver, id)?;
     let list = parse(&r.targets)?;
     let asked: String = conn.query_row("SELECT fingerprint FROM publish_requests WHERE id = ?1", [id], |x| x.get(0)).map_err(db)?;
     if changes::fingerprint(conn, &list)? != asked {
@@ -146,6 +154,6 @@ pub fn approve(conn: &Connection, approver: &Actor, id: i64) -> Result<Release, 
 }
 
 pub fn decline(conn: &Connection, approver: &Actor, id: i64) -> Result<(), String> {
-    theirs(conn, approver, &pending(conn, id)?)?;
+    waiting_for(conn, approver, id)?;
     decide(conn, id, "declined", approver, None)
 }

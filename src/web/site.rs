@@ -4,7 +4,7 @@
 use super::address::Address;
 use super::session;
 use crate::pages::{cache_key, kept, Visit};
-use crate::site::Mode;
+use crate::site::{self, Mode};
 use crate::Shared;
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
@@ -116,13 +116,17 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
         // The preview of an admin with surfaces of their own shows those surfaces' drafts: a page or a function of
         // another surface is not there for them. What pages load from the site's own folders (a stylesheet, a
         // script, a picture) is let through, since their pages may use it; another surface's files are not.
+        // Not there, as the site itself says of an address nothing answers at: what is not theirs is answered
+        // the same way as what does not exist.
+        let mut path = path;
+        // The address asked for, when another stands in for it.
+        let mut asked = None;
         if let Some(reach) = session::preview_actor(&conn, &token).and_then(|actor| crate::reach::Reach::of(&conn, &actor)) {
-            let rel = path.trim_start_matches('/');
-            let last = rel.rsplit('/').next().unwrap_or_default();
-            let asset = last.contains('.') && !last.ends_with(".html") && !crate::func::is_fn_path(rel);
-            let theirs = reach.address(&conn, &path) || (asset && reach.in_no_surface(&path));
-            if !theirs {
-                return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")], "没有这个页面。").into_response();
+            let rel = reach.plain(&path);
+            // A file of the site's own, at exactly this address: not a page, not a function.
+            let asset = !rel.ends_with(".html") && !crate::func::is_fn_path(rel) && site::exists(&conn, Mode::Preview, rel);
+            if !(reach.address(&conn, &path) || (asset && reach.in_no_surface(&path))) {
+                asked = Some(std::mem::replace(&mut path, format!("/{NOWHERE}")));
             }
         }
         // A ?lang= link wins, then the admin's own language, then the browser's.
@@ -138,11 +142,36 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
         let base = format!("/_hc/preview/{token}");
         let v = Visit { app: &a, conn: &conn, mode: Mode::Preview, base: &base, path: &path, query: &query, if_none_match: None, framers: "'self'".into(), member: None, lang, admin_url: "/admin".into(),
             host: String::new(), accept_language: String::new(), site: Default::default() };
-        v.respond()
+        let resp = v.respond();
+        // The site's "not found" page may say which address was asked for (a multilingual site names it in each
+        // language): it says the one that was asked, as it would of any address where nothing is.
+        match asked {
+            Some(asked) => {
+                use futures_util::FutureExt;
+                let (mut parts, body) = resp.into_parts();
+                let bytes = axum::body::to_bytes(body, usize::MAX).now_or_never().and_then(Result::ok).unwrap_or_default();
+                let shown: String = asked.trim_start_matches('/').chars().flat_map(|c| match c {
+                    '&' => "&amp;".chars().collect::<Vec<_>>(),
+                    '<' => "&lt;".chars().collect(),
+                    '>' => "&gt;".chars().collect(),
+                    '"' => "&quot;".chars().collect(),
+                    '\'' => "&#x27;".chars().collect(),
+                    c => vec![c],
+                }).collect();
+                let text = String::from_utf8_lossy(&bytes).replace(NOWHERE, &shown);
+                parts.headers.remove(header::CONTENT_LENGTH);
+                parts.headers.remove(header::ETAG);
+                Response::from_parts(parts, axum::body::Body::from(text))
+            }
+            None => resp,
+        }
     })
     .await
     .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("服务器内部错误：{e}")).into_response())
 }
+
+/// An address nothing answers at, which stands in for one that is outside an admin's surfaces.
+const NOWHERE: &str = "zz-none-0";
 
 /// An unknown, expired or ended preview token: nothing.
 fn gone() -> Response {

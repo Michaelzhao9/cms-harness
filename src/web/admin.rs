@@ -192,6 +192,7 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
     out["ends"] = json!(ends);
     if user.ends.is_some() {
         out["media"] = json!(false);
+        out["members"] = json!(false);
     }
     out
 }
@@ -576,18 +577,22 @@ fn version_title(target: &Target, doc: &Value) -> String {
 
 /// Versions shown per release; a definition change can rewrite thousands of records in one.
 const VERSIONS_SHOWN: i64 = 20;
+const RELEASES_SHOWN: i64 = 50;
 
 /// Releases newest first (the latest 50, or just `only`), each with its versions.
 // ponytail: the latest 50 releases, no paging; add `?before=<id>` when history grows long.
 fn releases(conn: &Connection, actor: &crate::auth::Actor, only: Option<i64>) -> crate::db::Result<Vec<Value>> {
     // Visitor and member submissions are history too (versions keep them) but not releases a person made.
     let mut stmt = conn.prepare(
-        "SELECT id, actor, note, created_at FROM releases WHERE (?1 IS NULL OR id = ?1) AND actor != '访客' AND actor NOT LIKE 'member:%' AND actor NOT LIKE 'public:%' AND actor NOT LIKE 'fn:%' ORDER BY id DESC LIMIT 50",
+        "SELECT id, actor, note, created_at FROM releases WHERE (?1 IS NULL OR id = ?1) AND actor != '访客' AND actor NOT LIKE 'member:%' AND actor NOT LIKE 'public:%' AND actor NOT LIKE 'fn:%' ORDER BY id DESC LIMIT ?2",
     )?;
-    let heads: Vec<(i64, String, String, String)> = stmt.query_map([only], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<crate::db::Result<_>>()?;
-    // An admin with surfaces of their own sees the releases that changed nothing else.
+    // An admin with surfaces of their own sees the releases that changed nothing else: theirs are picked out of
+    // all of them first, and the newest fifty of those shown, so that none of theirs goes missing behind others'.
     let reach = crate::reach::Reach::of(conn, actor);
-    let heads: Vec<_> = heads.into_iter().filter(|(id, ..)| reach.as_ref().is_none_or(|r| r.release(conn, *id))).collect();
+    let read = if reach.is_some() { i64::MAX } else { RELEASES_SHOWN };
+    let heads: Vec<(i64, String, String, String)> =
+        stmt.query_map(crate::db::params![only, read], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<crate::db::Result<_>>()?;
+    let heads: Vec<_> = heads.into_iter().filter(|(id, ..)| reach.as_ref().is_none_or(|r| r.release(conn, *id))).take(RELEASES_SHOWN as usize).collect();
     let mut versions = conn.prepare("SELECT id, target, doc, prev, actor, note FROM versions WHERE release_id = ?1 ORDER BY id LIMIT ?2")?;
     let mut out = vec![];
     for (id, who, note, at) in heads {

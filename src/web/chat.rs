@@ -181,7 +181,13 @@ pub fn view(app: &App, user: &AdminUser) -> Value {
     let c = app.chat.get(&user.token_hash);
     let (order, always) = {
         let conn = app.conn();
-        (changes::pending_order(&conn).unwrap_or_default(), user.actor().can(crate::auth::Scope::Publish) && chat::publishes_directly(&conn, user.id))
+        let order = changes::pending_order(&conn).unwrap_or_default();
+        // An admin with surfaces of their own is counted, and numbered, among what is theirs.
+        let order = match crate::reach::Reach::of(&conn, &user.actor()) {
+            Some(reach) => order.into_iter().filter(|t| reach.named(&conn, t)).collect(),
+            None => order,
+        };
+        (order, user.actor().can(crate::auth::Scope::Publish) && chat::publishes_directly(&conn, user.id))
     };
     let turns = turns(app, &c, &order);
     let current = c.turns.last();
@@ -209,7 +215,7 @@ pub fn view(app: &App, user: &AdminUser) -> Value {
         "error": c.error.as_deref().map(t),
         "model": app.model().is_some(),
         "plan": app.model().is_some_and(|m| m.on_chatgpt_plan()),
-        "builder": user.role == "builder",
+        "builder": user.role == "builder" && user.whole(),
         "lang": lang.code(),
         "turns": turns,
         "tasks": c.tasks,
@@ -267,7 +273,7 @@ pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUse
         // their first surface's.
         let reach = crate::reach::Reach::of(&app.read(), &user.actor());
         let p = match &reach {
-            Some(reach) if !reach.address(&app.read(), &p) => reach.first_page(),
+            Some(reach) if p == "/" && !reach.page(&p) => reach.first_page(),
             _ => p,
         };
         let chat_ctx = if chat_ctx.starts_with("page:") { format!("page:{p}") } else { chat_ctx };
@@ -289,6 +295,7 @@ pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUse
             "version": version,
             "marks": marks,
             "routes": routes(&app).into_iter().filter(|page| reach.as_ref().is_none_or(|r| r.page(page))).collect::<Vec<_>>(),
+            "theirs": reach.as_ref().is_none_or(|r| r.address(&app.read(), &p)),
             "published": published,
             // Hand edits are to pages, which an admin with surfaces of their own does not change.
             "hand": if reach.is_some() { 0 } else { crate::hand::count(&app.conn()).unwrap_or(0) },

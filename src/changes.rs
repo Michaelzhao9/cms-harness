@@ -1366,7 +1366,23 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
     crate::site::check_live(&tx, &mut problems)?;
     crate::timers::check_live(&tx, &mut problems);
     crate::routines::check_live(&tx, &mut problems);
-    check_links(&tx, &released, &live_files, &gone_ids, &mut problems)?;
+    let reach = crate::reach::Reach::of(&tx, actor);
+    check_links(&tx, reach.as_ref(), &released, &live_files, &gone_ids, &mut problems)?;
+    // The checks above look at the whole site as it would be: for an actor with surfaces of their own, a problem
+    // that names anything outside them is said without the name.
+    if let Some(reach) = &reach {
+        let outside = |problem: &String| {
+            problem.split(|c: char| !(c.is_ascii_alphanumeric() || "_:-./".contains(c))).filter(|word| word.contains(':')).any(|word| {
+                let word = word.trim_end_matches(['.', '/', ':']);
+                matches!(word.split_once(':'), Some(("record" | "collection" | "records" | "file" | "view", _))) && !reach.named(&tx, word)
+            })
+        };
+        let before = problems.len();
+        problems.retain(|p| !outside(p));
+        if problems.len() < before {
+            problems.push(ELSEWHERE.to_string());
+        }
+    }
     if !overtaken_by.is_empty() {
         let mut ids: Vec<i64> = overtaken_by.iter().map(|(id, _)| *id).collect();
         ids.dedup();
@@ -1735,7 +1751,13 @@ pub(crate) fn refs_in(text: &str) -> Vec<i64> {
 
 /// No dead links: what this release puts live may only link (`/_r/<id>`) to records that are live after it, and
 /// a record it takes offline may not be linked from anything that stays live.
-fn check_links(conn: &Connection, released: &[(i64, String)], files: &[String], gone: &[i64], problems: &mut Vec<String>) -> Result<(), String> {
+/// What an actor with surfaces of their own is told when something outside them stands in the way of a publish.
+const ELSEWHERE: &str = "你管理的范围之外还有东西拦着这次发布（比如别处的内容还链接着要删的记录）：请找最高管理员。";
+
+/// `reach`: the actor has surfaces of their own. Whether a record outside them is live is not theirs to learn, so a
+/// link of theirs to one is let through unchecked; and what holds a link to a record they take away is named only
+/// when it is theirs.
+fn check_links(conn: &Connection, reach: Option<&crate::reach::Reach>, released: &[(i64, String)], files: &[String], gone: &[i64], problems: &mut Vec<String>) -> Result<(), String> {
     let fail = |e: crate::db::Error| format!("检查链接失败：{e}");
     let mut sources: Vec<(String, String)> = vec![];
     let ids: Vec<i64> = released.iter().map(|(id, _)| *id).collect();
@@ -1755,7 +1777,7 @@ fn check_links(conn: &Connection, released: &[(i64, String)], files: &[String], 
     let live = live_among(conn, &linked).map_err(fail)?;
     for (from, text) in &sources {
         for id in refs_in(text) {
-            if !live.contains_key(&id) {
+            if !live.contains_key(&id) && reach.is_none_or(|r| r.record(conn, id)) {
                 problems.push(format!("{from} 链接到 record:{id}，它不在线上：请把它一起发布，或先去掉这个链接。"));
             }
         }

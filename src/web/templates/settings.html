@@ -424,6 +424,7 @@
 {%- endif %}
 
 {% if builder -%}
+{% if top -%}
 <details class="set" id="s-backup" name="set"{% if at == "s-backup" %} open{% endif %}>
 <summary>{{ head("备份"|t, "") }}</summary>
 <div class="set-body">
@@ -443,6 +444,7 @@
 </div>
 </details>
 
+{% endif -%}
 <details class="set" id="s-database" name="set"{% if at == "s-database" %} open{% endif %}>
 <summary>{{ head("数据库"|t, database.engine ~ (" · " ~ (database.size or database.place) if (database.size or database.place) else "")) }}</summary>
 <div class="set-body">

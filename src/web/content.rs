@@ -384,6 +384,11 @@ struct Typed {
 /// `(value, label)` for every record of a relation's target: id plus its first text field.
 fn relation_choices(app: &App, user: &AdminUser, f: &FieldDef) -> Result<Vec<(String, String)>, String> {
     let target = f.target.as_deref().unwrap_or_default();
+    // A relation that points into a collection outside an admin's surfaces offers nothing to choose from: the
+    // field keeps what it holds, as it does when its collection is gone.
+    if crate::reach::Reach::of(&app.read(), &user.actor()).is_some_and(|reach| !reach.collection(target)) {
+        return Ok(vec![]);
+    }
     let Some((tdef, _)) = changes::collection_view(&app.conn(), target)? else { return Ok(vec![]) };
     let label = tdef.fields.iter().find(|f| f.kind == FieldType::Text).map(|f| f.name.as_str());
     // ponytail: the newest 100 records only (query_records' page cap); a search field is the upgrade when targets grow.
@@ -402,7 +407,9 @@ fn relation_choices(app: &App, user: &AdminUser, f: &FieldDef) -> Result<Vec<(St
 
 /// One entry per field for `record.html`: which widget, what it holds, its choices and its unpublished change.
 fn form_fields(app: &App, user: &AdminUser, def: &CollectionDef, raw: &HashMap<String, Vec<String>>, marks: &Map<String, Value>) -> Result<Vec<Value>, String> {
-    let uploads: Vec<(String, String)> = if def.fields.iter().any(|f| f.kind == FieldType::Media) {
+    // The uploads are the whole environment's: an admin with surfaces of their own picks none of them from a
+    // list (pictures for another surface's unpublished content are among them) and uploads what a record needs.
+    let uploads: Vec<(String, String)> = if user.whole() && def.fields.iter().any(|f| f.kind == FieldType::Media) {
         media::list(app).into_iter().map(|(n, _)| (format!("/uploads/{n}"), n)).collect()
     } else {
         vec![]

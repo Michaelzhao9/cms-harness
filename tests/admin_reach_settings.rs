@@ -285,8 +285,15 @@ async fn a_builder_who_is_not_the_top_account_sees_no_admins_list() {
     let page = settings(&app, &second).await;
     assert!(!page.contains("id=\"s-admins\"") && !page.contains("/admin/settings/admins") && !page.contains("boss@test") && !page.contains("editor@test"), "who else there is is the top account's to know");
     // The rest of Settings is theirs as before.
-    for row in ["s-model", "s-skills", "s-notes", "s-name", "s-langs", "s-access", "s-channels", "s-hooks", "s-services", "s-look", "s-account", "s-backup", "s-database", "s-address", "s-ends-address"] {
+    for row in ["s-model", "s-skills", "s-notes", "s-name", "s-langs", "s-access", "s-channels", "s-hooks", "s-services", "s-look", "s-account", "s-database", "s-address", "s-ends-address"] {
         assert!(page.contains(&format!("id=\"{row}\"")), "{row}");
+    }
+    // But not the backup: it is the whole database, every admin's account in it, and whoever could take one and
+    // put an edited one back would be appointing themselves.
+    assert!(!page.contains("id=\"s-backup\"") && !page.contains("/admin/settings/restore"));
+    for path in ["/admin/settings/backup", "/admin/settings/restore"] {
+        let (status, _, body) = post_form(&app, path, Some(&second), &[("confirm", "yes")]).await;
+        assert!(status == StatusCode::FORBIDDEN && body.starts_with("只有最高管理员可以备份和恢复"), "{path}: {status} {body}");
     }
     assert!(page.contains("搭建者，可以改结构和发布"));
     let page = settings(&app, &editor).await;

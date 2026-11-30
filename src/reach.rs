@@ -107,7 +107,7 @@ impl Reach {
 
     /// An address without the language it begins with, as the site reads it (`pages::Visit::respond`): `/en/x`
     /// is `/x` in English, and the surface is whatever `x` is under.
-    fn plain<'a>(&self, path: &'a str) -> &'a str {
+    pub fn plain<'a>(&self, path: &'a str) -> &'a str {
         let rel = path.trim_start_matches('/');
         let first = rel.split('/').next().unwrap_or_default();
         if self.langs.iter().any(|code| code == first) { rel[first.len()..].trim_start_matches('/') } else { rel }

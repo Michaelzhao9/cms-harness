@@ -55,7 +55,9 @@ pub async fn call(app: &Shared, admin: i64, name: &str, input: &Value) -> Result
             None => Err("app 要写一种聊天软件。".into()),
         },
         LIST => {
-            let list = tokio::task::spawn_blocking(listed).await.map_err(|e| e.to_string())??;
+            let top = is_top(app, admin).await;
+            // Their own, and for the top account everyone's.
+            let list: Vec<_> = tokio::task::spawn_blocking(listed).await.map_err(|e| e.to_string())??.into_iter().filter(|c| c.admin_id == admin || top).collect();
             let rows: Vec<Value> = list
                 .iter()
                 .map(|c| json!({ "id": c.id, "app": c.kind.as_str(), "admin_id": c.admin_id, "yours": c.admin_id == admin, "working": c.state == "on", "note": c.note,
@@ -66,12 +68,23 @@ pub async fn call(app: &Shared, admin: i64, name: &str, input: &Value) -> Result
         }
         DISCONNECT => {
             let id = input["id"].as_i64().ok_or("id 要是 list_chat_apps 里的编号。")?;
-            let a = app.clone();
-            match tokio::task::spawn_blocking(move || link::disconnect(&a, id)).await.map_err(|e| e.to_string())?? {
+            let (a, top) = (app.clone(), is_top(app, admin).await);
+            // Another admin's connection is not there for them.
+            let theirs = move || match link::get(&a.read(), id).is_some_and(|c| c.admin_id == admin || top) {
+                true => link::disconnect(&a, id),
+                false => Ok(false),
+            };
+            match tokio::task::spawn_blocking(theirs).await.map_err(|e| e.to_string())?? {
                 true => Ok(("断开了。".into(), None)),
                 false => Err(format!("没有编号是 {id} 的连接：用 list_chat_apps 看有哪些。")),
             }
         }
         _ => Err(format!("没有工具“{name}”。")),
     }
+}
+
+/// Whether this admin is the top account, as the row says now.
+async fn is_top(app: &Shared, admin: i64) -> bool {
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || a.read().query_row("SELECT top FROM admins WHERE id = ?1", [admin], |r| r.get::<_, bool>(0)).unwrap_or(false)).await.unwrap_or(false)
 }

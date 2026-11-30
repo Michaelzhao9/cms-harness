@@ -276,15 +276,21 @@ async fn the_back_office_shows_them_their_surface_as_if_there_were_no_other() {
     for path in ["/admin/settings/keys", "/admin/settings/backup", "/admin/settings/admins", "/admin/env/end", "/admin/c/grades/field", "/admin/pages/new", "/admin/canvas/text", "/admin/settings/channels/weixin", &format!("/admin/r/{homework}/delete")] {
         assert_eq!(post_form(&app, path, Some(&s), &[("name", "x")]).await.0, StatusCode::NOT_FOUND, "{path}");
     }
-    // The workbench shows a page of theirs whatever is asked for, and suggests only theirs.
-    for asked in ["/admin", "/admin?p=/student/", "/admin?p=/"] {
+    // The workbench opens on a page of theirs and suggests only theirs. Asked for an address of another surface,
+    // it shows that address as asked, exactly as it shows one where nothing is: neither is there.
+    for asked in ["/admin", "/admin?p=/"] {
         let page = get_with(&app, asked, Some(&s.0)).await.2;
         assert!(page.contains("/teacher/") && !page.contains("/student/") && !page.contains("学生端"), "{asked}");
     }
+    let (other, none) = (get_with(&app, "/admin?p=/student/x", Some(&s.0)).await.2, get_with(&app, "/admin?p=/nosuch/x", Some(&s.0)).await.2);
+    assert!(!other.contains("学生端") && other.matches("/student/x").count() == none.matches("/nosuch/x").count(), "another surface's address is treated as any address");
+    let base = preview_base(&app, &s.0).await;
+    let (other, none) = (get_with(&app, &format!("{base}/student/x"), None).await, get_with(&app, &format!("{base}/nosuch/x"), None).await);
+    assert_eq!((other.0, other.2.replace("student/x", "·")), (none.0, none.2.replace("nosuch/x", "·")), "and the preview says the same of both, but for the address each was asked");
     // A fold is remembered for a surface of theirs; another's is answered as one that is not there.
     assert_eq!(post_form_with(&app, "/admin/prefs", Some(&s), &[("end", "teacher"), ("fold", "closed")], &[("x-hc-fetch", "1")]).await.0, StatusCode::NO_CONTENT);
     let (other, none) = (post_form(&app, "/admin/prefs", Some(&s), &[("end", "student"), ("fold", "open")]).await, post_form(&app, "/admin/prefs", Some(&s), &[("end", "nobody"), ("fold", "open")]).await);
-    assert_eq!((other.0, other.2), (none.0, none.2));
+    assert_eq!((other.0, other.2.replace("student/x", "·")), (none.0, none.2.replace("nosuch/x", "·")));
 
     // The publish page lists what is theirs to publish, and publishing it leaves the rest waiting.
     let review = get_with(&app, "/admin/publish", Some(&s.0)).await.2;
@@ -378,7 +384,10 @@ async fn a_language_in_front_of_an_address_does_not_change_whose_surface_it_is()
     assert!(got.0 == StatusCode::NOT_FOUND && !got.1.contains_key("location"), "{} {:?}", got.0, got.1.get("location"));
     // The workbench shows a page of theirs whatever language the address asked for began with.
     let page = get_with(&app, "/admin?p=/en/student/", Some(&site.0)).await.2;
-    assert!(!page.contains("/student/") && !page.contains("学生端"), "the workbench was sent to another surface");
+    assert!(!page.contains("学生端"), "the workbench names another surface");
+    // To an admin of the site, a surface's address and an address where nothing is read the same in the preview.
+    let (other, none) = (get_with(&app, &format!("{base}/student/x"), None).await, get_with(&app, &format!("{base}/nosuch/x"), None).await);
+    assert_eq!((other.0, other.2.replace("student/x", "·")), (none.0, none.2.replace("nosuch/x", "·")));
 }
 
 #[tokio::test]
@@ -423,4 +432,128 @@ fn asking_to_publish_a_collection_outside_reach_says_nothing_of_what_waits_there
     assert_eq!(by_number(salary).replace(&salary.to_string(), "·"), by_number(999_999).replace("999999", "·"));
     // And their own still publishes.
     assert!(call(&app, &who, "publish", json!({ "targets": ["records:grades"], "note": "发" })).is_ok());
+}
+
+/// A model that says "好了。" and keeps what it was sent.
+#[derive(Default)]
+struct Listening(std::sync::Mutex<Vec<String>>);
+
+impl cms_harness::llm::Model for Listening {
+    fn send<'a>(&'a self, system: &'a str, _: &'a [cms_harness::llm::ToolDef], messages: &'a [cms_harness::llm::Message]) -> cms_harness::llm::BoxFut<'a, Result<cms_harness::llm::Reply, String>> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(format!("{system}\n{messages:?}"));
+            Ok(cms_harness::llm::Reply { content: vec![cms_harness::llm::Block::Text("好了。".into())], stop: cms_harness::llm::Stop::EndTurn, usage: Default::default() })
+        })
+    }
+}
+
+#[tokio::test]
+async fn what_they_are_shown_in_passing_is_cut_down_to_what_is_theirs() {
+    let app = app();
+    school(&app);
+    let s = teacher_session(&app).await;
+    let who = auth::admin_actor("editor@test", "editor", Some(vec!["teacher".into()]));
+    let user = {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(axum::http::header::COOKIE, s.0.parse().unwrap());
+        cms_harness::web::session::from_cookie(&app.conn(), &h).unwrap()
+    };
+
+    // The count of what waits to be published, on every page and in every event of the chat: theirs alone.
+    record(&app, "grades", "三班");
+    for title in ["第一课", "第二课", "第三课"] {
+        record(&app, "homework", title);
+    }
+    assert_eq!(cms_harness::web::chat::view(&app, &user)["pending"], 1);
+
+    // A request that is not theirs is not there, whatever became of it: its number tells nothing of how it ended.
+    let homework = record(&app, "homework", "第四课");
+    let decided = cms_harness::requests::create(&app.conn(), &builder(), &[format!("record:{homework}")], "申请", "chat:x").unwrap();
+    cms_harness::requests::approve(&app.conn(), &builder(), decided).unwrap();
+    for id in [decided, 999_999] {
+        let approve = cms_harness::requests::approve(&app.conn(), &who, id).map(drop).unwrap_err();
+        let decline = cms_harness::requests::decline(&app.conn(), &who, id).unwrap_err();
+        assert!(approve.starts_with("没有编号为") && decline.starts_with("没有编号为"), "{approve} / {decline}");
+    }
+
+    // What the assistant is told they are looking at: a place of theirs, and of anything else nothing.
+    let model = std::sync::Arc::new(Listening::default());
+    app.set_model(model.clone());
+    for (ctx, told) in [("page:/teacher/", true), ("page:/student/", false), ("page:/", false), (&format!("record:{homework}") as &str, false)] {
+        assert!(post_form_with(&app, "/admin/chat", Some(&s), &[("text", "看看这里"), ("ctx", ctx)], &[("x-hc-fetch", "1")]).await.0.is_success());
+        let before = model.0.lock().unwrap().len();
+        for _ in 0..200 {
+            if model.0.lock().unwrap().len() > before || !app.chat.get(&user.token_hash).running {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        for _ in 0..200 {
+            if !app.chat.get(&user.token_hash).running {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let heard = model.0.lock().unwrap().last().cloned().unwrap_or_default();
+        assert_eq!(heard.contains(ctx.trim_start_matches("page:").trim_start_matches("record:")) && heard.contains(ctx), told, "{ctx}");
+        post_form_with(&app, "/admin/chat/new", Some(&s), &[], &[("x-hc-fetch", "1")]).await;
+    }
+
+    // A relation that points into a collection that is not theirs: the form opens, and offers nothing from there.
+    ok(&app, &builder(), "create_collection", json!({ "name": "reviews", "title": "批改", "public_read": true, "note": "建", "fields": [
+        { "name": "title", "title": "标题", "type": "text" }, { "name": "of", "title": "哪份作业", "type": "relation", "target": "homework" }] }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "teacher/reviews.html", "content": "{% for r in collection(\"reviews\") %}{{ r.title }}{% endfor %}", "note": "写" }));
+    let form = get_with(&app, "/admin/c/reviews?new=1", Some(&s.0)).await;
+    assert!(form.0 == StatusCode::OK && !form.2.contains("第一课") && !form.2.contains("第四课"), "{}", form.0);
+}
+
+#[test]
+fn publishing_checks_name_nothing_outside_and_do_not_probe_it() {
+    let app = app();
+    school(&app);
+    let who = teacher();
+    let waiting = record(&app, "homework", "还没发布的作业");
+    // A link of theirs to a record outside: whether that record is live is not theirs to learn, so it is not
+    // checked. (For the top account the same link to a record that is not live stops the publish.)
+    let linking = record(&app, "grades", &format!("见 /_r/{waiting} 和 /_r/999999"));
+    let theirs = call(&app, &who, "publish", json!({ "targets": [format!("record:{linking}")], "note": "发" }));
+    assert!(theirs.is_ok(), "{theirs:?}");
+    // A record of theirs that something outside links to: stopped, and what holds the link is not named.
+    let grade = record(&app, "grades", "三班");
+    let holder = record(&app, "homework", &format!("成绩见 /_r/{grade}"));
+    publish_all(&app);
+    call(&app, &who, "delete_record", json!({ "id": grade, "note": "删" })).unwrap();
+    let said = call(&app, &who, "publish", json!({ "targets": [format!("record:{grade}")], "note": "发" })).unwrap_err();
+    assert!(said.contains("你管理的范围之外还有东西拦着这次发布") && !said.contains(&format!("record:{holder}")), "{said}");
+    // The top account is told which.
+    let named = call(&app, &builder(), "publish", json!({ "targets": [format!("record:{grade}")], "note": "发" })).unwrap_err();
+    assert!(named.contains(&format!("record:{holder}")), "{named}");
+}
+
+#[tokio::test]
+async fn a_chat_app_connection_is_its_own_admins_and_the_top_accounts() {
+    use cms_harness::channels::link::{self, Kind};
+    let app = app();
+    let boss = admin_session(&app, "builder").await;
+    cms_harness::auth::create_admin(&app.conn(), "second@test", "builder", Some("secret-pass")).unwrap();
+    let (_, headers, _) = post_form(&app, "/admin/login", None, &[("email", "second@test"), ("password", "secret-pass")]).await;
+    let cookie = headers["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    let page = get_with(&app, "/admin/settings", Some(&cookie)).await.2;
+    let second = (cookie, page.split("name=\"csrf\" value=\"").nth(1).and_then(|r| r.split('"').next()).unwrap().to_string());
+    let (top, other) = (id_of(&app, "builder@test"), id_of(&app, "second@test"));
+    let of_top = link::create(&app.conn(), Kind::Telegram, top, "5", &json!({ "token": "t1" })).unwrap();
+    let of_other = link::create(&app.conn(), Kind::Telegram, other, "6", &json!({ "token": "t2" })).unwrap();
+    // Another builder is not shown the top account's connection and cannot take it away: to them it is not there.
+    assert!(!page.contains(&format!("/admin/settings/channels/{of_top}/delete")));
+    let (theirs, none) = (post_form_with(&app, &format!("/admin/settings/channels/{of_top}/delete"), Some(&second), &[], &[("x-hc-fetch", "1")]).await, post_form_with(&app, "/admin/settings/channels/999999/delete", Some(&second), &[], &[("x-hc-fetch", "1")]).await);
+    assert_eq!((theirs.0, theirs.2), (none.0, none.2));
+    assert!(link::get(&app.conn(), of_top).is_some());
+    // Their own they remove; the top account removes anyone's.
+    let own = link::create(&app.conn(), Kind::Telegram, other, "7", &json!({ "token": "t3" })).unwrap();
+    assert_eq!(post_form(&app, &format!("/admin/settings/channels/{own}/delete"), Some(&second), &[]).await.0, StatusCode::SEE_OTHER);
+    assert!(get_with(&app, "/admin/settings", Some(&boss.0)).await.2.contains(&format!("/admin/settings/channels/{of_other}/delete")));
+    assert_eq!(post_form(&app, &format!("/admin/settings/channels/{of_other}/delete"), Some(&boss), &[]).await.0, StatusCode::SEE_OTHER);
+    let gone = link::get(&app.conn(), of_other).is_none();
+    let also = link::get(&app.conn(), own).is_none();
+    assert!(gone && also);
 }

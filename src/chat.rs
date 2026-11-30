@@ -622,7 +622,19 @@ pub fn start(app: Shared, user: &AdminUser, text: String, attachments: Vec<Attac
     // user turn as quoted data, capped, never into the system prompt.
     let mut picked = None;
     let ctx = ctx.as_deref().map(|c| c.chars().filter(|ch| !ch.is_control() || *ch == '\n').take(CTX_LIMIT).collect::<String>()).filter(|c| !c.trim().is_empty());
-    if let Some(ctx) = ctx.and_then(|c| place(&app.read(), c)) {
+    // For an admin with surfaces of their own, a place outside them is no place: the assistant is not told that a
+    // page answers there, nor the number behind an address.
+    let within = |c: &String| {
+        let conn = app.read();
+        let Some(reach) = crate::reach::Reach::of(&conn, &user.actor()) else { return true };
+        let first = c.lines().next().unwrap_or_default().trim();
+        match (first.strip_prefix("record:"), first.strip_prefix("page:")) {
+            (Some(n), _) => n.parse().is_ok_and(|id| reach.record(&conn, id)),
+            (_, Some(path)) => reach.address(&conn, path),
+            _ => false,
+        }
+    };
+    if let Some(ctx) = ctx.and_then(|c| place(&app.read(), c)).filter(within) {
         // Text picked from a page is the site's: on a site that holds what visitors or members wrote, it may be theirs.
         if !only_a_place(&ctx) && site_holds_outside(&app.read()).unwrap_or(true) {
             picked = Some(PICKED);
