@@ -191,13 +191,13 @@ fn open_session(conn: &Connection, member_id: i64) -> Result<String, String> {
 
 /// Creates a member and logs them in; returns the session token. `client` is the caller's address key.
 pub fn signup(conn: &Connection, email: &str, password: &str, name: &str, client: &str) -> Result<String, String> {
-    let email = signup_begin(conn, email, password, client)?;
+    let email = signup_begin(conn, email, password, client, "")?;
     signup_finish(conn, &email, &auth::hash_password(password), name, "")
 }
 
 /// Everything a sign-up checks before the slow hashing: the rate limit (the attempt is counted now), the email's
-/// shape, the password's length and that the email is free. Returns the normalised email.
-pub fn signup_begin(conn: &Connection, email: &str, password: &str, client: &str) -> Result<String, String> {
+/// shape, the password's length and that the email is free on `surface`. Returns the normalised email.
+pub fn signup_begin(conn: &Connection, email: &str, password: &str, client: &str, surface: &str) -> Result<String, String> {
     conn.execute("DELETE FROM member_attempts WHERE at <= datetime('now', '-1 hour')", []).map_err(db)?;
     let client_key = format!("signup:{client}");
     if attempts(conn, &client_key, "-1 hour")? >= MAX_SIGNUPS_PER_HOUR {
@@ -214,11 +214,41 @@ pub fn signup_begin(conn: &Connection, email: &str, password: &str, client: &str
     }
     note_attempt(conn, &[&client_key])?;
     // ponytail: says the email is taken; a CMS sign-up form usually does, at the cost of revealing who registered.
-    let taken: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM members WHERE email = ?1)", [&email], |r| r.get(0)).map_err(db)?;
+    let taken: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM members WHERE email = ?1 AND surface = ?2)", params![&email, surface], |r| r.get(0)).map_err(db)?;
     if taken {
         return Err("这个邮箱已经注册过了，请直接登录。".into());
     }
     Ok(email)
+}
+
+/// Makes an account's name unique on its surface, not in the whole environment: two surfaces may each have an
+/// `admin`. A database from before had it unique everywhere, written into the table itself: SQLite's table is
+/// made again without it (as SQLite says to change a table, its sessions kept), Postgres's constraint dropped.
+pub fn one_name_per_surface(conn: &Connection) -> crate::db::Result<()> {
+    match conn.engine() {
+        crate::db::Engine::Sqlite => {
+            let sql: String = conn.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'members'", [], |r| r.get(0))?;
+            if let (Some(open), true) = (sql.find('('), sql.contains("email TEXT NOT NULL UNIQUE")) {
+                let made = format!("CREATE TABLE members_new{}", sql[open..].replacen("email TEXT NOT NULL UNIQUE", "email TEXT NOT NULL", 1));
+                let seq = conn.last_id("members")?;
+                // Foreign keys are off while the table is away, or dropping it would take every session with it.
+                conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+                let rebuilt = conn.execute_batch(&format!(
+                    "BEGIN; {made}; INSERT INTO members_new SELECT * FROM members; DROP TABLE members; ALTER TABLE members_new RENAME TO members; COMMIT;"
+                ));
+                if rebuilt.is_err() {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                }
+                conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+                rebuilt?;
+                if let Some(n) = seq {
+                    conn.set_last_id("members", n)?;
+                }
+            }
+        }
+        crate::db::Engine::Postgres => conn.execute_batch("ALTER TABLE members DROP CONSTRAINT IF EXISTS members_email_key;")?,
+    }
+    conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS members_account ON members(surface, email);")
 }
 
 /// Stores the member, an account of `surface`, with its hash (made outside the database lock) and opens a session.
@@ -513,6 +543,11 @@ pub fn create(conn: &Connection, given: &Value, password_hash: &str, surface: &s
     // Checked before anything is stored: an account refused for an attribute is not left behind.
     let mut data = serde_json::Map::new();
     patched(&mut data, &given.iter().filter(|(k, _)| !["email", "password", "name"].contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect())?;
+    // Asked first, so a name already taken uses up no number (Postgres gives one to a refused insert too).
+    let taken: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM members WHERE email = ?1 AND surface = ?2)", params![&email, surface], |r| r.get(0)).map_err(db)?;
+    if taken {
+        return Err("这个账号已经有人用了。".into());
+    }
     let made = conn.query_row("INSERT INTO members(email, password_hash, name, data, surface) VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id", params![email, password_hash, name, Value::Object(data).to_string(), surface], |r| r.get::<_, i64>(0));
     match made {
         Ok(id) => Ok(id),
