@@ -160,17 +160,19 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
             (c, used)
         })
         .unzip();
-    // With surfaces besides the site, each folds open to the content its files use (content two use is under
-    // both); what none uses is left for the last section. It comes open while it holds the page shown, else as this
-    // admin left it.
-    let tree = ends.len() > 1;
+    // Each surface folds open to the content its files use (content two use is under both); what none uses is
+    // left for the last section. The site alone is a surface like any other: one folder, with its content in it.
+    // A surface comes open while it holds the page shown, else as this admin left it; the only surface there is
+    // starts open, since there is nothing else its content could be hidden behind.
+    let alone = ends.len() == 1;
+    let tree = !ends.is_empty();
     let rest: Vec<Value> =
         if tree { collections.iter().zip(&used).filter(|(_, u)| !u.contains(&true)).map(|(c, _)| c.clone()).collect() } else { collections.clone() };
     if tree {
         for (i, e) in ends.iter_mut().enumerate() {
             let mine: Vec<Value> = collections.iter().zip(&used).filter(|(_, u)| u[i]).map(|(c, _)| c.clone()).collect();
             let key = format!("end_{}", e["name"].as_str().unwrap_or_default());
-            e["open"] = json!(user.prefs[key] == "open" || mine.iter().any(|c| shown(c, current)));
+            e["open"] = json!(user.prefs[&key] == "open" || (alone && user.prefs[&key] != "closed") || mine.iter().any(|c| shown(c, current)));
             e["fresh"] = json!(mine.iter().map(|c| c["fresh"].as_i64().unwrap_or(0)).sum::<i64>());
             let mut entries = nav_entries(&mine, current);
             // A surface whose content is all one section: the surface is the folder, a second one inside it
@@ -188,11 +190,10 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
     out["tree"] = json!(tree);
     out["entries"] = json!(nav_entries(&rest, current));
     out["collections"] = json!(collections);
-    // The surface, once there is more than the site itself: with one there is nothing to choose between. A timer is
-    // listed on the same page, so one of those brings the page into the nav too.
-    if tree || [true, false].iter().any(|draft| !crate::timers::load(conn, *draft).is_empty()) {
-        out["ends"] = json!(ends);
-    }
+    // The Environment page and the list's heading, once there is more than the site itself: with one there is
+    // nothing to choose between. A timer is listed on that page, so one of those brings it into the nav too.
+    out["many"] = json!(!alone && tree || [true, false].iter().any(|draft| !crate::timers::load(conn, *draft).is_empty()));
+    out["ends"] = json!(ends);
     out
 }
 

@@ -68,7 +68,7 @@ async fn nav_lists_collections_and_their_views() {
     assert_eq!(status, StatusCode::OK);
     assert_clean(&body);
     for needle in [
-        "href=\"/admin\"", "网页", "内容与表单", "href=\"/admin/c/news\"", "新闻", "href=\"/admin/c/products\"", "产品",
+        "href=\"/admin\"", "网站", "还没用上的内容", "href=\"/admin/c/news\"", "新闻", "href=\"/admin/c/products\"", "产品",
         "href=\"/admin/v/news_by_date\"", "新闻（按日期）",
         "href=\"/admin/settings\"", "设置", "aria-current=\"page\"",
     ] {
@@ -387,15 +387,27 @@ async fn a_folded_surface_still_shows_new_submissions() {
 }
 
 #[tokio::test]
-async fn the_site_alone_keeps_its_plain_nav() {
+async fn the_site_alone_is_a_surface_too_with_its_content_folded_under_it() {
     let app = app();
     news(&app);
+    products(&app);
     ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<a href=\"/news/\">新闻</a>", "note": "首页" }));
     publish_all(&app);
-    let (cookie, _) = admin_session(&app, "builder").await;
-    let (_, _, page) = get_with(&app, "/admin", Some(&cookie)).await;
-    assert!(page.contains(">内容与表单<") && page.contains("class=\"item\" href=\"/admin/c/news\""), "{page}");
-    assert!(!page.contains("class=\"surface\"") && !page.contains("data-end") && !page.contains("还没用上的内容"), "{page}");
+    let b = admin_session(&app, "builder").await;
+    let (_, _, page) = get_with(&app, "/admin/settings", Some(&b.0)).await;
+    // One folder, open until this admin folds it: there is nothing else its content could be behind.
+    let site = under(&page, "网站");
+    assert!(site.contains("<details data-end=\"\" open>") && site.contains("class=\"item\" href=\"/admin/c/news\""), "{page}");
+    assert!(!site.contains("/admin/c/products"), "what the site does not show is not under it: {site}");
+    let rest = &page[page.find(">还没用上的内容<").expect("the last section")..];
+    assert!(rest.contains("href=\"/admin/c/products\"") && !rest.contains("/admin/c/news"), "{rest}");
+    assert!(!page.contains(">内容与表单<"), "the old flat list is gone: {page}");
+    // With one surface there is nothing to choose between: no list heading, no Environment page.
+    assert!(!page.contains("data-ends") && !page.contains("href=\"/admin/env\""), "{page}");
+    // Folded by the admin, it stays folded, and comes open for the page it holds.
+    assert_eq!(post_form_with(&app, "/admin/prefs", Some(&b), &[("end", ""), ("fold", "closed")], &[("x-hc-fetch", "1")]).await.0, StatusCode::NO_CONTENT);
+    assert!(!get_with(&app, "/admin/settings", Some(&b.0)).await.2.contains("data-end=\"\" open"));
+    assert!(get_with(&app, "/admin/c/news", Some(&b.0)).await.2.contains("data-end=\"\" open"));
 }
 
 #[tokio::test]
