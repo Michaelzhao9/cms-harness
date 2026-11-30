@@ -6,7 +6,7 @@
 {% if done -%}
 <section class="review" aria-labelledby="pub-h">
 <h1 id="pub-h">{{ "已发布"|t }}</h1>
-<p class="by">{{ ("第 " ~ done.id ~ " 次发布")|t }}{{ "，"|t }}{{ done.actor|t }}{{ "，"|t }}{{ done.at }}{{ "（UTC）："|t }}{{ done.note|t }}</p>
+<p class="by">{{ ("第 " ~ done.id ~ " 次发布")|t }}{{ "，"|t }}{{ done.actor|who|t }}{{ "，"|t }}{{ done.at }}{{ "（UTC）："|t }}{{ done.note|t }}</p>
 <ul class="went">
 {% for v in done.versions %}<li><span class="kind">{{ v.kind_label|t }}</span><span class="grow">{{ v.title|t }}</span><code>{{ v.target }}</code></li>
 {% endfor -%}
@@ -36,7 +36,7 @@
 {% for p in it.pairs %}<span class="pair"><span class="field">{{ p.field|t }}</span>{% if p.old %}<s>{{ p.old|t }}</s>{% endif %}<b>{{ p.new|t }}</b></span>
 {% endfor -%}
 {% if it.summary %}<span class="pair">{{ it.summary|t }}</span>{% endif %}
-<span class="by">{{ it.actor|t }}{% if it.note %}{{ "："|t }}{{ it.note|t }}{% endif %}</span>
+<span class="by">{{ it.actor|who|t }}{% if it.note %}{{ "："|t }}{{ it.note|t }}{% endif %}</span>
 {% if not it.can %}<span class="by">{{ "需要"|t }} {{ it.need|t }} {{ "权限才能发布这一项，请找搭建者。"|t }}</span>{% endif %}
 {%- if it.can %}</label>{% else %}</div>{% endif %}
 <span class="row-acts"><a class="txt" href="{{ it.href|safe }}">{{ "去看看"|t }}</a>{% if it.entry %}<button type="button" class="txt js-only" data-take-back="{{ it.entry }}">{{ "撤销这处"|t }}</button>{% endif %}</span>
@@ -69,7 +69,7 @@
 <ul>
 {% for s in schedules %}<li class="sched {{ s.status }}">
 <span class="when"><time datetime="{{ s.at|replace(' ', 'T') }}Z" data-utc>{{ s.at }} UTC</time></span>
-<span class="grow">{% if s.targets %}{{ s.targets|length }} {{ "处改动"|t }}{% else %}{{ "所有待发布的改动"|t }}{% endif %}{% if s.note %} · {{ s.note|t }}{% endif %}<span class="by">{{ s.actor|t }}</span>{% if s.result %}<span class="by bad">{{ s.result|t }}</span>{% endif %}</span>
+<span class="grow">{% if s.targets %}{{ s.targets|length }} {{ "处改动"|t }}{% else %}{{ "所有待发布的改动"|t }}{% endif %}{% if s.note %} · {{ s.note|t }}{% endif %}<span class="by">{{ s.actor|who|t }}</span>{% if s.result %}<span class="by bad">{{ s.result|t }}</span>{% endif %}</span>
 <span class="state">{% if s.status == "waiting" %}{{ "等待中"|t }}{% elif s.status == "done" %}<a href="/admin/releases">{{ "已发布"|t }}</a>{% elif s.status == "failed" %}{{ "没发布成功"|t }}{% else %}{{ "已取消"|t }}{% endif %}</span>
 {% if s.status == "waiting" and can_publish %}<form method="post" action="/admin/publish/schedule/{{ s.id }}/cancel"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="txt">{{ "取消"|t }}</button></form>{% endif %}
 </li>

@@ -130,7 +130,7 @@ async fn the_people_page_is_called_what_the_surface_calls_it() {
     let (_, _, page) = get_with(&app, "/admin/e/shop/people", Some(&cookie)).await;
     assert!(page.contains("<h1>员工</h1>") && page.contains("门店端 · 配置") && page.contains("aria-label=\"职责\""), "{page}");
     // How many carry each tag, before the list.
-    assert!(page.contains("<li><b>1</b>店长</li><li><b>0</b>店员</li>"), "{page}");
+    assert!(page.contains("><b>1</b>店长</a></li>") && page.contains("><b>0</b>店员</a></li>"), "{page}");
     // A name is a few words; an empty one puts the admin's own word back.
     let why = err(&app, &b, "set_end", json!({ "name": "shop", "people_title": "这个名字实在是太长太长太长了", "note": "n" }));
     assert!(why.contains("最多 12 个字"), "{why}");

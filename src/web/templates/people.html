@@ -11,10 +11,10 @@
 <div class="people-top">
 <h2 id="people-list">{{ summary|t }}</h2>
 <form class="filters find-only" method="get" action="{{ here|safe }}" role="search">
-<div class="fd find"><label class="sr" for="p-q">{{ "找人"|t }}</label><input class="in" id="p-q" type="search" name="q" value="{{ q }}" placeholder="{{ '名字或账号'|t }}"></div>
+<div class="fd find"><label class="sr" for="p-q">{{ "找人"|t }}</label><input class="in" id="p-q" type="search" name="q" value="{{ q }}" placeholder="{{ '名字或账号'|t }}"></div>{% if tag %}<input type="hidden" name="tag" value="{{ tag }}">{% endif %}
 </form>
 </div>
-{% if tally %}<ul class="tally" aria-label="{{ tags_title|t }}">{% for t in tally %}<li><b>{{ t.n }}</b>{{ t.name }}</li>{% endfor %}</ul>{% endif %}
+{% if tally %}<ul class="tally" aria-label="{{ tags_title|t }}">{% for t in tally %}<li><a href="{{ here|safe }}{% if not t.on %}?tag={{ t.name|urlencode }}{% if q %}&amp;q={{ q|urlencode }}{% endif %}{% elif q %}?q={{ q|urlencode }}{% endif %}"{% if t.on %} aria-current="true"{% endif %}><b>{{ t.n }}</b>{{ t.name }}</a></li>{% endfor %}</ul>{% endif %}
 <ul class="went who">
 {% for r in rows -%}
 <li{% if r.disabled %} class="off"{% endif %}>

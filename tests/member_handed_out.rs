@@ -189,7 +189,8 @@ async fn a_surface_names_its_tags_and_the_admin_hands_out_accounts_under_it() {
     let li = ok(&app, &editor(), "create_member", json!({"email": " LaoLi ", "password": "abc123", "name": "老李", "end": "staff", "note": "新员工"}));
     assert_eq!((li["id"].as_i64(), li["email"].as_str(), li["name"].as_str(), li["status"].as_str()), (Some(1), Some("laoli"), Some("老李"), Some("active")), "{li}");
     assert!(!li.to_string().contains("abc123") && li.get("password").is_none());
-    assert!(err(&app, &editor(), "create_member", json!({"email": "LAOLI", "password": "abc123", "note": "x"})).contains("已经有人用了"));
+    // Taken on its own surface, whatever its case.
+    assert!(err(&app, &editor(), "create_member", json!({"email": "LAOLI", "password": "abc123", "end": "staff", "note": "x"})).contains("已经有人用了"));
     assert_eq!(login_at(&app, "staff", "LaoLi", "abc123").await, StatusCode::OK, "a plain account name logs in, whatever its case");
     assert_eq!(login_at(&app, "staff", "laoli", "abc124").await, StatusCode::UNAUTHORIZED);
     assert_eq!(login_at(&app, "staff", "nobody", "abc123").await, StatusCode::UNAUTHORIZED);

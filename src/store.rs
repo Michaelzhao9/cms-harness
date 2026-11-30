@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS site_files(path TEXT PRIMARY KEY, published TEXT, dra
 CREATE TABLE IF NOT EXISTS site_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS options(key TEXT PRIMARY KEY, published TEXT, draft TEXT,
   draft_deleted INTEGER NOT NULL DEFAULT 0, draft_actor TEXT, draft_note TEXT);
-CREATE TABLE IF NOT EXISTS members(id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS members(id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, password_hash TEXT NOT NULL,
   name TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','disabled')),
   created_at TEXT NOT NULL DEFAULT (datetime('now')), last_login TEXT);
 CREATE TABLE IF NOT EXISTS member_sessions(token_hash TEXT PRIMARY KEY, member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
@@ -102,6 +102,9 @@ pub fn setup(conn: Connection) -> anyhow::Result<Connection> {
     conn.enforce_foreign_keys()?;
     conn.use_wal();
     guarded(&conn, structure)?;
+    // After the rest, not in it: SQLite changes a table's own rule only by making the table again with foreign
+    // keys off, and that cannot be asked for inside a transaction. It guards its own change.
+    crate::members::one_name_per_surface(&conn)?;
     conn.unlock()?;
     Ok(conn)
 }
