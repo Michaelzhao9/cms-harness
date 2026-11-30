@@ -46,7 +46,7 @@ fn done(text: &str) -> Reply {
 }
 
 fn admin(role: &str) -> AdminUser {
-    AdminUser { id: 1, email: format!("{role}@test"), role: role.into(), csrf: "c".into(), token_hash: format!("tok-{role}"), prefs: json!({}) }
+    AdminUser { id: 1, email: format!("{role}@test"), role: role.into(), csrf: "c".into(), token_hash: format!("tok-{role}"), prefs: json!({}), ends: None, top: false }
 }
 
 fn with_model(app: &Shared, m: Scripted) -> Arc<Scripted> {

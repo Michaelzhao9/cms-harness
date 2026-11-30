@@ -317,7 +317,7 @@ fn listening(app: &Shared, reads_pdf: bool) -> Arc<Listening> {
 }
 
 fn admin() -> AdminUser {
-    AdminUser { id: 1, email: "builder@test".into(), role: "builder".into(), csrf: "c".into(), token_hash: "tok-files".into(), prefs: json!({}) }
+    AdminUser { id: 1, email: "builder@test".into(), role: "builder".into(), csrf: "c".into(), token_hash: "tok-files".into(), prefs: json!({}), ends: None, top: false }
 }
 
 fn file(name: &str, bytes: Vec<u8>) -> Attachment {

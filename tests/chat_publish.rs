@@ -48,7 +48,7 @@ fn done(text: &str) -> Reply {
 }
 
 fn admin(role: &str) -> AdminUser {
-    AdminUser { id: 1, email: format!("{role}@test"), role: role.into(), csrf: "c".into(), token_hash: format!("tok-{role}"), prefs: json!({}) }
+    AdminUser { id: 1, email: format!("{role}@test"), role: role.into(), csrf: "c".into(), token_hash: format!("tok-{role}"), prefs: json!({}), ends: None, top: false }
 }
 
 fn with_model(app: &Shared, m: Scripted) -> Arc<Scripted> {
@@ -242,7 +242,7 @@ async fn a_routine_publishes_directly_only_on_the_admins_own_words() {
 
 /// Another admin's session, so the second conversation has none of the first one's words.
 fn app_with_fresh_admin(_app: &Shared) -> AdminUser {
-    AdminUser { id: 2, email: "builder@test".into(), role: "builder".into(), csrf: "c".into(), token_hash: "tok-other".into(), prefs: json!({}) }
+    AdminUser { id: 2, email: "builder@test".into(), role: "builder".into(), csrf: "c".into(), token_hash: "tok-other".into(), prefs: json!({}), ends: None, top: false }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -72,15 +72,15 @@ use cms_harness::auth::{Actor, Scope};
 use serde_json::{json, Value};
 
 pub fn builder() -> Actor {
-    Actor { name: "builder@test".into(), scopes: vec![Scope::Read, Scope::Write, Scope::Structure, Scope::Publish], admin: true }
+    Actor { name: "builder@test".into(), scopes: vec![Scope::Read, Scope::Write, Scope::Structure, Scope::Publish], admin: true, ends: None }
 }
 
 pub fn editor() -> Actor {
-    Actor { name: "editor@test".into(), scopes: vec![Scope::Read, Scope::Write, Scope::Publish], admin: false }
+    Actor { name: "editor@test".into(), scopes: vec![Scope::Read, Scope::Write, Scope::Publish], admin: false, ends: None }
 }
 
 pub fn reader() -> Actor {
-    Actor { name: "reader@test".into(), scopes: vec![Scope::Read], admin: false }
+    Actor { name: "reader@test".into(), scopes: vec![Scope::Read], admin: false, ends: None }
 }
 
 pub fn ok(app: &Shared, who: &Actor, tool: &str, args: Value) -> Value {

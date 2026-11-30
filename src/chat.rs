@@ -860,6 +860,8 @@ pub fn chat_tools(actor: &Actor) -> Vec<ToolDef> {
         // No publishing, and nothing that acts on people at once: disabling members stays a human's call.
         // Nor a tool the chat has nothing to call with: a whole project arrives as a zip, from the Environment page or an agent.
         .filter(|s| s.name != "publish" && s.name != "set_member_status" && s.name != "set_member_data" && s.name != "wrap_project" && s.scope != Scope::Publish && actor.can(s.scope))
+        // An admin with surfaces of their own has the short list of tools (`tools::offered`).
+        .filter(|s| tools::offered(actor, s.name))
         .map(|s| ToolDef { name: s.name.into(), description: s.description.into(), input_schema: s.schema.clone() })
         .collect();
     out.push(ask_user_tool());
@@ -944,7 +946,12 @@ fn system_prompt(app: &Shared, actor: &Actor) -> (String, bool) {
             out.push_str("\n已打开「翻译自动同步」：你改了任何记录的文字字段，同一轮里就要用 set_translation 把改动翻译进其他每种语言，并在回复里说明翻译了哪些。");
         }
     }
-    if let Some(n) = notes.filter(|n| !n.trim().is_empty()) {
+    // An admin with surfaces of their own: the assistant is told where its reach ends, and not what is beyond it.
+    // The site's notes are the whole environment's and may speak of the rest, so they are left out.
+    if actor.ends.is_some() {
+        out.push_str("\n\n这位管理员只管理这个环境的一部分：你只看得到、也只改得了下面列出的集合里的记录，可以申请发布它们。页面、结构、设置和别的内容都不在这里；他要改这些，就告诉他这需要找最高管理员，不要猜别处有什么。");
+    }
+    if let Some(n) = notes.filter(|n| !n.trim().is_empty() && actor.ends.is_none()) {
         out.push_str("\n\n站点说明（网站的搭建者写的）：\n");
         out.push_str(&n);
     }

@@ -292,7 +292,7 @@ mod tests {
 
     fn setup() -> (Connection, Actor) {
         let conn = crate::store::setup(Connection::open_in_memory().unwrap()).unwrap();
-        (conn, Actor { name: "a@b.c".into(), scopes: crate::auth::role_scopes("builder"), admin: true })
+        (conn, Actor { name: "a@b.c".into(), scopes: crate::auth::role_scopes("builder"), admin: true, ends: None })
     }
 
     fn write(conn: &Connection, actor: &Actor, path: &str, content: &str, what: &str) -> Option<i64> {

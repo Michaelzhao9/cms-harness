@@ -36,7 +36,7 @@ fn a_due_schedule_publishes_as_the_person_who_set_it() {
     let app = app();
     let id = draft(&app);
     cms_harness::auth::create_admin(&app.conn(), "ed@test", "editor", Some("secret-pass")).unwrap();
-    let ed = cms_harness::auth::Actor { name: "ed@test".into(), scopes: cms_harness::auth::role_scopes("editor"), admin: true };
+    let ed = cms_harness::auth::Actor { name: "ed@test".into(), scopes: cms_harness::auth::role_scopes("editor"), admin: true, ends: None };
     let hour = sql_time(&app, "+1 hour");
     let later = schedule::create(&app.conn(), &ed, &hour, Some(vec![format!("record:{id}")]), "周一上线").unwrap();
     assert_eq!(schedule::run_due(&app.conn()).unwrap(), 0, "not yet");
@@ -59,7 +59,7 @@ fn failures_and_cancellations_publish_nothing() {
     let hour = sql_time(&app, "+1 hour");
     assert!(schedule::create(&app.conn(), &reader(), &hour, None, "x").unwrap_err().contains("没有发布权限"));
     cms_harness::auth::create_admin(&app.conn(), "gone@test", "builder", Some("secret-pass")).unwrap();
-    let gone = cms_harness::auth::Actor { name: "gone@test".into(), scopes: cms_harness::auth::role_scopes("builder"), admin: true };
+    let gone = cms_harness::auth::Actor { name: "gone@test".into(), scopes: cms_harness::auth::role_scopes("builder"), admin: true, ends: None };
     let a = schedule::create(&app.conn(), &gone, &hour, None, "x").unwrap();
     let b = schedule::create(&app.conn(), &builder(), &hour, None, "x").unwrap();
     schedule::cancel(&app.conn(), b).unwrap();

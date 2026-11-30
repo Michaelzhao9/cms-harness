@@ -192,11 +192,23 @@ pub fn end(app: &crate::App, conn: &db::Connection, ids: &[i64]) {
 /// The admin a connection speaks as, as they are now: their role today, not the day they connected. `None` once
 /// the account is gone, and the connection then says nothing for anyone.
 fn admin(conn: &db::Connection, c: &Connection) -> Option<AdminUser> {
-    conn.query_row("SELECT email, role, prefs FROM admins WHERE id = ?1", [c.admin_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
-        .optional()
-        .ok()
-        .flatten()
-        .map(|(email, role, prefs)| AdminUser { id: c.admin_id, email, role, csrf: String::new(), token_hash: c.conversation(), prefs: serde_json::from_str(&prefs).unwrap_or_else(|_| json!({})) })
+    conn.query_row("SELECT email, role, prefs, ends, top FROM admins WHERE id = ?1", [c.admin_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, bool>(4)?))
+    })
+    .optional()
+    .ok()
+    .flatten()
+    // The surfaces they manage are read with the role, as they are now.
+    .map(|(email, role, prefs, ends, top)| AdminUser {
+        id: c.admin_id,
+        email,
+        role,
+        csrf: String::new(),
+        token_hash: c.conversation(),
+        prefs: serde_json::from_str(&prefs).unwrap_or_else(|_| json!({})),
+        ends: crate::reach::parse(ends),
+        top,
+    })
 }
 
 // ---------- a message in, messages out ----------

@@ -38,7 +38,7 @@ fn done(text: &str) -> Reply {
 }
 
 fn admin() -> AdminUser {
-    AdminUser { id: 1, email: "builder@test".into(), role: "builder".into(), csrf: "c".into(), token_hash: "tok".into(), prefs: json!({}) }
+    AdminUser { id: 1, email: "builder@test".into(), role: "builder".into(), csrf: "c".into(), token_hash: "tok".into(), prefs: json!({}), ends: None, top: false }
 }
 
 /// A stand-in SearXNG on a local port.

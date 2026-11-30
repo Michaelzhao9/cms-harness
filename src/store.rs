@@ -2,7 +2,7 @@ use crate::db::{Connection, Engine};
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
-  role TEXT NOT NULL CHECK(role IN ('builder','editor')), prefs TEXT NOT NULL DEFAULT '{}');
+  role TEXT NOT NULL CHECK(role IN ('builder','editor')), prefs TEXT NOT NULL DEFAULT '{}', ends TEXT, top INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS api_keys(id INTEGER PRIMARY KEY, name TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')), revoked INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS collections(name TEXT PRIMARY KEY, published TEXT, draft TEXT,
@@ -117,6 +117,15 @@ pub fn setup(conn: Connection) -> anyhow::Result<Connection> {
     if !conn.has_column("admins", "prefs")? {
         conn.execute_batch("ALTER TABLE admins ADD COLUMN prefs TEXT NOT NULL DEFAULT '{}'")?;
     }
+    // Who manages what (`reach`): the surfaces an admin was given (none: the whole environment), and which account
+    // is the top one. In a database from before, the first builder there is made it: that is who set it up.
+    if !conn.has_column("admins", "ends")? {
+        conn.execute_batch("ALTER TABLE admins ADD COLUMN ends TEXT; ALTER TABLE admins ADD COLUMN top INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    conn.execute_batch(
+        "UPDATE admins SET top = 1 WHERE id = (SELECT min(id) FROM admins WHERE role = 'builder') AND NOT EXISTS (SELECT 1 FROM admins WHERE top = 1);
+         UPDATE admins SET ends = NULL WHERE top = 1;",
+    )?;
     // Record pages: each record's slug (live, and a pending change), and the slugs records used to have.
     if !conn.has_column("records", "slug")? {
         conn.execute_batch("ALTER TABLE records ADD COLUMN slug TEXT; ALTER TABLE records ADD COLUMN draft_slug TEXT;")?;

@@ -292,7 +292,7 @@ async fn the_assistant_is_told_the_limits_testing_ran_into() {
     let app = app();
     let model = std::sync::Arc::new(Quiet(Default::default()));
     app.set_model(model.clone());
-    let user = cms_harness::web::session::AdminUser { id: 1, email: "builder@test".into(), role: "builder".into(), csrf: "c".into(), token_hash: "tok".into(), prefs: json!({}) };
+    let user = cms_harness::web::session::AdminUser { id: 1, email: "builder@test".into(), role: "builder".into(), csrf: "c".into(), token_hash: "tok".into(), prefs: json!({}), ends: None, top: false };
     cms_harness::chat::start(app.clone(), &user, "你好".into(), vec![], None).unwrap();
     for _ in 0..500 {
         if !app.chat.get("tok").running {

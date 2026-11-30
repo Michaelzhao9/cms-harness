@@ -197,7 +197,7 @@ fn from_token(conn: &Connection, token: &str) -> Option<AdminUser> {
 fn lookup(conn: &Connection, token: &str) -> Option<(AdminUser, bool)> {
     let token_hash = sha256_hex(token);
     conn.query_row(
-            "SELECT a.id, a.email, a.role, s.csrf, a.prefs, s.prefs, s.expires_at > datetime('now')
+            "SELECT a.id, a.email, a.role, s.csrf, a.prefs, s.prefs, s.expires_at > datetime('now'), a.ends, a.top
              FROM admin_sessions s JOIN admins a ON a.id = s.admin_id WHERE s.token_hash = ?1",
             [&token_hash],
             |r| {
@@ -208,6 +208,9 @@ fn lookup(conn: &Connection, token: &str) -> Option<(AdminUser, bool)> {
                     csrf: r.get(3)?,
                     token_hash: token_hash.clone(),
                     prefs: merged_prefs(&r.get::<_, String>(4)?, &r.get::<_, String>(5)?),
+                    // Read with every request: surfaces taken away are gone from the next page on.
+                    ends: crate::reach::parse(r.get(7)?),
+                    top: r.get(8)?,
                 };
                 Ok((user, r.get::<_, bool>(6)?))
             },

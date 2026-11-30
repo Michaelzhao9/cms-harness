@@ -25,6 +25,9 @@ pub struct Actor {
     pub name: String,
     pub scopes: Vec<Scope>,
     pub admin: bool,
+    /// The surfaces this actor manages (`reach`): `None` for the whole environment, as a key has and an admin
+    /// who was given no surfaces.
+    pub ends: Option<Vec<String>>,
 }
 
 impl Actor {
@@ -283,7 +286,15 @@ pub fn create_admin(conn: &Connection, email: &str, role: &str, password: Option
         // before the row was tied to its admin has no `ON DELETE CASCADE` to do it.
         .and_then(|_| conn.execute("DELETE FROM connections WHERE admin_id NOT IN (SELECT id FROM admins)", []))
         .and_then(|_| conn.execute("UPDATE admins SET password_hash = ?2, role = ?3 WHERE lower(email) = ?1", params![email, hash, role]))
-        .and_then(|n| if n > 0 { Ok(n) } else { conn.execute("INSERT INTO admins(email, password_hash, role) VALUES(?1, ?2, ?3)", params![email, hash, role]) });
+        // The first admin there ever is made the environment: the top account. A reset changes neither that nor the
+        // surfaces an admin was given.
+        .and_then(|n| {
+            if n > 0 {
+                Ok(n)
+            } else {
+                conn.execute("INSERT INTO admins(email, password_hash, role, top) VALUES(?1, ?2, ?3, (SELECT CASE WHEN count(*) = 0 THEN 1 ELSE 0 END FROM admins))", params![email, hash, role])
+            }
+        });
     saved.map_err(|e| format!("保存管理员「{email}」失败：{e}"))?;
     Ok(password)
 }
@@ -326,7 +337,7 @@ pub fn actor_from_key(conn: &Connection, bearer: &str) -> Option<Actor> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .ok()?;
-    Some(Actor { name: format!("key:{name}"), scopes: serde_json::from_str(&scopes).ok()?, admin: false })
+    Some(Actor { name: format!("key:{name}"), scopes: serde_json::from_str(&scopes).ok()?, admin: false, ends: None })
 }
 
 pub fn revoke_key(conn: &Connection, id: i64) -> Result<(), String> {
@@ -378,11 +389,49 @@ pub struct AdminUser {
     pub token_hash: String,
     /// The admin's own preferences (`mark`, `chat`) with this session's (`nav`) laid over them.
     pub prefs: serde_json::Value,
+    /// The surfaces they manage; `None` for the whole environment (`reach`).
+    pub ends: Option<Vec<String>>,
+    /// The account that made the environment: the one that appoints the others.
+    pub top: bool,
 }
 
 impl AdminUser {
     pub fn actor(&self) -> Actor {
-        Actor { name: self.email.clone(), scopes: role_scopes(&self.role), admin: true }
+        admin_actor(&self.email, &self.role, self.ends.clone())
+    }
+
+    /// Whether the whole environment is theirs to manage: nobody gave them surfaces.
+    pub fn whole(&self) -> bool {
+        self.ends.is_none()
+    }
+}
+
+/// An admin as an actor: their role's rights, over the surfaces they were given. One who was given surfaces
+/// changes no structure and writes no code, whatever their role: a page's template and a server function read any
+/// collection, so writing one would be reaching past the surfaces (`reach`).
+pub fn admin_actor(email: &str, role: &str, ends: Option<Vec<String>>) -> Actor {
+    let mut scopes = role_scopes(role);
+    if ends.is_some() {
+        scopes.retain(|s| *s != Scope::Structure);
+    }
+    Actor { name: email.to_string(), scopes, admin: true, ends }
+}
+
+/// The surfaces an admin manages, by the account's number, as the row has them now: `None` when the whole
+/// environment is theirs, or when there is no such admin.
+pub fn ends_of(conn: &Connection, admin_id: i64) -> Option<Vec<String>> {
+    use crate::db::OptionalExtension;
+    crate::reach::parse(conn.query_row("SELECT ends FROM admins WHERE id = ?1", [admin_id], |r| r.get::<_, Option<String>>(0)).optional().ok().flatten().flatten())
+}
+
+/// Gives an admin the surfaces they manage, or with `None` the whole environment again. Never the top account:
+/// it has everything, always. The names are kept as given: one that is no surface (yet) opens nothing.
+pub fn set_ends(conn: &Connection, admin_id: i64, ends: Option<&[String]>) -> Result<(), String> {
+    let fail = |e: crate::db::Error| format!("保存管理范围失败：{e}");
+    let json = ends.map(|list| serde_json::json!(list).to_string());
+    match conn.execute("UPDATE admins SET ends = ?2 WHERE id = ?1 AND top = 0", params![admin_id, json]).map_err(fail)? {
+        0 => Err("没有这位管理员，或者他是最高管理员：最高管理员管理整个环境，不能划范围。".into()),
+        _ => Ok(()),
     }
 }
 

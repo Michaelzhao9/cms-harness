@@ -18,6 +18,7 @@ mod records;
 mod publish;
 mod settings;
 mod files;
+mod scoped;
 use collections::*;
 use records::*;
 use publish::*;
@@ -116,12 +117,20 @@ pub fn call(app: &App, actor: &Actor, name: &str, args: Value) -> Result<Value, 
     let args = if args.is_null() { json!({}) } else { args };
     // What only reads runs on a reader: the assistant looking through a large collection holds up no write of the
     // site's (an order, a login). The rest takes its turn at the writer.
+    let run = |conn: &Connection| match crate::reach::Reach::of(conn, actor) {
+        // An admin with surfaces of their own: only what is within them (`scoped`).
+        Some(reach) => scoped::call(app, conn, actor, &reach, name, args.clone()),
+        None => dispatch(app, conn, actor, name, args.clone()),
+    };
     if ON_READER.contains(&name) {
-        let conn = app.read();
-        return dispatch(app, &conn, actor, name, args);
+        return run(&app.read());
     }
-    let conn = app.conn();
-    dispatch(app, &conn, actor, name, args)
+    run(&app.conn())
+}
+
+/// Whether an actor has a tool at all, by what they manage: one with surfaces of their own has the short list.
+pub fn offered(actor: &Actor, name: &str) -> bool {
+    actor.ends.is_none() || scoped::has(name)
 }
 
 /// Tools that only read, on a reader's connection. (Search on Postgres brings its index up to date first, and the

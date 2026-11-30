@@ -1118,7 +1118,12 @@ pub fn dry_run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>
 }
 
 fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: &str, commit: bool) -> Result<Release, String> {
-    let all = pending_targets(conn)?;
+    let mut all = pending_targets(conn)?;
+    // An actor with surfaces of their own publishes what is within them: the rest is not waiting, as far as they
+    // can tell. Here, and not only at the tool, because a request and a schedule publish through this too.
+    if let Some(reach) = crate::reach::Reach::of(conn, actor) {
+        all.retain(|t| reach.target(conn, t));
+    }
     if all.is_empty() {
         return Err("没有待发布的改动：先修改内容或结构，再来发布。".into());
     }
@@ -1526,7 +1531,10 @@ pub fn undo(conn: &Connection, actor: &Actor, release: i64, note: &str) -> Resul
     let mut stmt = conn.prepare("SELECT target, doc, prev FROM versions WHERE release_id = ?1 ORDER BY id").map_err(fail)?;
     let rows: Vec<(String, Option<String>, Option<String>)> =
         stmt.query_map([release], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
-    if rows.is_empty() {
+    // A release that changed anything outside an actor's surfaces is not theirs to take back, and is answered as
+    // one that is not there. Here too: the chat and a chat app take a publish back without going through a tool.
+    let theirs = crate::reach::Reach::of(conn, actor).is_none_or(|reach| rows.iter().all(|(t, _, _)| reach.named(conn, t)));
+    if rows.is_empty() || !theirs {
         return Err(format!("第 {release} 次发布没有可以撤回的改动：编号不对，或者它改的内容不留历史。用 list_releases 看最近的发布。"));
     }
     let tx = conn.unchecked_transaction().map_err(fail)?;

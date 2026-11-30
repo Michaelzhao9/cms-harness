@@ -23,6 +23,7 @@ pub mod skills;
 pub mod websearch;
 pub mod members;
 pub mod pages;
+pub mod reach;
 pub mod access;
 pub mod backup;
 pub mod cache;

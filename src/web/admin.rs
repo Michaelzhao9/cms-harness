@@ -95,26 +95,8 @@ fn nav_entries(collections: &[Value], current: &str) -> Vec<Value> {
     entries
 }
 
-/// The site's text files as the preview sees them (drafts over live ones): what the site is made of.
-fn site_texts(conn: &Connection) -> Vec<(String, String)> {
-    let Ok(mut stmt) = conn.prepare("SELECT path, coalesce(draft, published) FROM site_files WHERE draft_deleted = 0") else { return vec![] };
-    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
-        .map(|rows| {
-            rows.filter_map(|r| r.ok())
-                .filter(|(p, _)| !crate::site::is_binary(p))
-                .map(|(p, j)| (p, j.and_then(|j| serde_json::from_str::<String>(&j).ok()).unwrap_or_default()))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Whether the site shows a collection anywhere: a site file names it (`collection("news")`, `record('news', …)`,
-/// a form posting to `/news/new`, a link under `/news/`) or lives under `news/` (its record pages). `texts` may be
-/// one surface's files, their paths taken relative to its folder.
-pub fn site_uses(texts: &[(String, String)], name: &str) -> bool {
-    let quoted = [format!("\"{name}\""), format!("'{name}'"), format!("/{name}/"), format!("/{name}\""), format!("/{name}'")];
-    texts.iter().any(|(path, text)| path.starts_with(&format!("{name}/")) || quoted.iter().any(|q| text.contains(q.as_str())))
-}
+pub use crate::reach::site_uses;
+use crate::reach::site_texts;
 
 /// The nav. It keeps itself tight: an item is there while it is useful and gone when it is not.
 /// `has_media`: there are uploaded files.

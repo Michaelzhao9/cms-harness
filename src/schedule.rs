@@ -90,10 +90,11 @@ pub fn cancel(conn: &Connection, id: i64) -> Result<(), String> {
 pub(crate) fn actor_now(conn: &Connection, name: &str) -> Option<Actor> {
     if let Some(key) = name.strip_prefix("key:") {
         let scopes: String = conn.query_row("SELECT scopes FROM api_keys WHERE name = ?1 AND revoked = 0 ORDER BY id DESC LIMIT 1", [key], |r| r.get(0)).optional().ok()??;
-        return Some(Actor { name: name.to_string(), scopes: serde_json::from_str(&scopes).ok()?, admin: false });
+        return Some(Actor { name: name.to_string(), scopes: serde_json::from_str(&scopes).ok()?, admin: false, ends: None });
     }
-    let role: String = conn.query_row("SELECT role FROM admins WHERE email = ?1", [name], |r| r.get(0)).optional().ok()??;
-    Some(Actor { name: name.to_string(), scopes: crate::auth::role_scopes(&role), admin: true })
+    // Their role and their surfaces as they are now, not as they were when this was set.
+    let (role, ends): (String, Option<String>) = conn.query_row("SELECT role, ends FROM admins WHERE email = ?1", [name], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok()??;
+    Some(crate::auth::admin_actor(name, &role, crate::reach::parse(ends)))
 }
 
 /// Runs every waiting schedule whose time has come, oldest first. Returns how many ran.
