@@ -19,8 +19,9 @@ struct Outside {
     stand_in: String,
 }
 
-/// `Err(None)`: not a tool they have, or about the whole environment.
-type Checked = Result<(), Option<Outside>>;
+/// `Err(None)`: not a tool they have, or about the whole environment. `Err(Some(..))`: everything the call names
+/// that is outside reach, every one of it: the tool is run only once none of those is left in its arguments.
+type Checked = Result<(), Option<Vec<Outside>>>;
 
 fn count(conn: &Connection, sql: &str, value: &str) -> i64 {
     conn.query_row(sql, [value], |r| r.get(0)).unwrap_or(1)
@@ -68,55 +69,77 @@ fn other_target(conn: &Connection, asked: &str) -> Option<String> {
 
 /// Whether the call is about something within reach.
 fn within(conn: &Connection, reach: &Reach, name: &str, args: &Value) -> Checked {
-    let outside = |key: &'static str, at: Option<usize>, asked: &str, stand_in: String| Err(Some(Outside { key, at, asked: asked.to_string(), stand_in }));
+    let one = |key: &'static str, at: Option<usize>, asked: &str, stand_in: String| vec![Outside { key, at, asked: asked.to_string(), stand_in }];
+    // Each gives what it found outside reach: nothing, when the thing is theirs or was not said (the tool answers
+    // for a missing argument as it does for anyone).
     let collection = |key: &'static str| match args[key].as_str() {
-        Some(c) if !reach.collection(c) => outside(key, None, c, absent(conn, "collection", c)),
-        // Theirs, or not said: the tool answers for a missing argument as it does for anyone.
-        _ => Ok(()),
+        Some(c) if !reach.collection(c) => one(key, None, c, absent(conn, "collection", c)),
+        _ => vec![],
     };
     let record = |key: &'static str| match args[key].as_i64() {
-        Some(id) if !reach.record(conn, id) => outside(key, None, &id.to_string(), absent(conn, "records", "")),
-        _ => Ok(()),
+        Some(id) if !reach.record(conn, id) => one(key, None, &id.to_string(), absent(conn, "records", "")),
+        _ => vec![],
     };
-    let target = |key: &'static str, at: Option<usize>, asked: &str| match reach.named(conn, asked) {
-        true => Ok(()),
-        false => match other_target(conn, asked) {
-            Some(stand_in) => outside(key, at, asked, stand_in),
-            None => Err(None),
-        },
+    // A target that belongs to the whole environment (a setting, the notes) has no stand-in: the call is refused.
+    let target = |key: &'static str, at: Option<usize>, asked: &str| -> Result<Vec<Outside>, ()> {
+        match reach.named(conn, asked) {
+            true => Ok(vec![]),
+            false => other_target(conn, asked).map(|stand_in| one(key, at, asked, stand_in)).ok_or(()),
+        }
     };
-    let targets = |key: &'static str| args[key].as_array().into_iter().flatten().enumerate().try_for_each(|(i, t)| t.as_str().map_or(Ok(()), |t| target(key, Some(i), t)));
-    match name {
+    // Every one of a list, not the first found: what is left in the list is what the tool will act on.
+    let targets = |key: &'static str| -> Result<Vec<Outside>, ()> {
+        let mut found = vec![];
+        for (i, t) in args[key].as_array().into_iter().flatten().enumerate() {
+            match t.as_str() {
+                Some(t) => found.extend(target(key, Some(i), t)?),
+                // Not a name at all: nothing the tool could act on is let through unread.
+                None => return Err(()),
+            }
+        }
+        Ok(found)
+    };
+    let single = |key: &'static str| -> Result<Vec<Outside>, ()> { args[key].as_str().map_or(Ok(vec![]), |t| target(key, None, t)) };
+    let found: Result<Vec<Outside>, ()> = match name {
         // What they list is cut down afterwards (`trimmed`).
-        "list_collections" | "list_views" | "list_ends" | "list_site_files" | "list_pending" | "list_releases" | "list_schedules" | "upload_media" => Ok(()),
-        "get_collection" => collection("name"),
-        "create_record" | "query_records" | "change_records" | "aggregate_records" => collection("collection"),
+        "list_collections" | "list_views" | "list_ends" | "list_site_files" | "list_pending" | "list_releases" | "list_schedules" | "upload_media" => Ok(vec![]),
+        "get_collection" => Ok(collection("name")),
+        "create_record" | "query_records" | "change_records" | "aggregate_records" => Ok(collection("collection")),
         // One collection, named: across all of them it would count what is not theirs.
-        "translation_status" if args["collection"].is_null() => Err(None),
-        "translation_status" => collection("collection"),
-        "update_record" | "delete_record" | "get_record" | "set_translation" => record("id"),
+        "translation_status" if args["collection"].is_null() => Err(()),
+        "translation_status" => Ok(collection("collection")),
+        "update_record" | "delete_record" | "get_record" | "set_translation" => Ok(record("id")),
         // One collection when it names one; every result is checked afterwards either way.
-        "search" => collection("collection"),
-        "get_site_file" => match args["path"].as_str() {
-            Some(path) if !reach.file(path) => outside("path", None, path, absent(conn, "file", path)),
-            _ => Ok(()),
-        },
-        "check_page" => match args["path"].as_str() {
-            Some(path) if !reach.page(path) => outside("path", None, path, absent(conn, "file", path)),
-            _ => Ok(()),
-        },
-        "list_versions" | "restore_version" => args["target"].as_str().map_or(Ok(()), |t| target("target", None, t)),
-        "discard_draft" => targets("targets").and_then(|()| args["target"].as_str().map_or(Ok(()), |t| target("target", None, t))),
+        "search" => Ok(collection("collection")),
+        "get_site_file" => Ok(match args["path"].as_str() {
+            Some(path) if !reach.file(path) => one("path", None, path, absent(conn, "file", path)),
+            _ => vec![],
+        }),
+        "check_page" => Ok(match args["path"].as_str() {
+            Some(path) if !reach.page(path) => one("path", None, path, absent(conn, "file", path)),
+            _ => vec![],
+        }),
+        "list_versions" | "restore_version" => single("target"),
+        // It takes one target, a list of them, or both: all of both.
+        "discard_draft" => targets("targets").and_then(|mut found| single("target").map(|more| {
+            found.extend(more);
+            found
+        })),
         // Checked where publishing itself is (`changes::publish`), which a request and a schedule go through too.
-        "publish" => Ok(()),
+        "publish" => Ok(vec![]),
         "schedule_publish" => targets("targets"),
         // Their own only: checked where cancelling itself is (`schedule::cancel`), which the page comes to as well.
-        "cancel_schedule" => Ok(()),
-        "undo_release" => match args["release_id"].as_i64() {
-            Some(id) if !reach.release(conn, id) => outside("release_id", None, &id.to_string(), absent(conn, "releases", "")),
-            _ => Ok(()),
-        },
-        _ => Err(None),
+        "cancel_schedule" => Ok(vec![]),
+        "undo_release" => Ok(match args["release_id"].as_i64() {
+            Some(id) if !reach.release(conn, id) => one("release_id", None, &id.to_string(), absent(conn, "releases", "")),
+            _ => vec![],
+        }),
+        _ => Err(()),
+    };
+    match found {
+        Ok(outside) if outside.is_empty() => Ok(()),
+        Ok(outside) => Err(Some(outside)),
+        Err(()) => Err(None),
     }
 }
 
@@ -144,17 +167,30 @@ pub(super) fn call(app: &App, conn: &Connection, actor: &Actor, reach: &Reach, n
     match within(conn, reach, name, &args) {
         Ok(()) => Ok(trimmed(conn, actor, reach, name, dispatch(app, conn, actor, name, args)?)),
         Err(None) => Err(NOT_THEIRS.into()),
-        // The tool, about something that is not there; and what it says, about what was asked.
-        Err(Some(o)) => {
-            // A number stays a number, as it was given.
-            let put = |v: &mut Value| *v = if v.is_number() { o.stand_in.parse::<i64>().map_or(Value::Null, Value::from) } else { Value::String(o.stand_in.clone()) };
-            match o.at {
-                Some(i) => put(&mut args[o.key][i]),
-                None => put(&mut args[o.key]),
+        // The tool, about things that are not there in place of every one that is outside; and what it says,
+        // about what was asked. Nothing outside reach is left in what the tool is given.
+        Err(Some(outside)) => {
+            for o in &outside {
+                let place = match o.at {
+                    Some(i) => &mut args[o.key][i],
+                    None => &mut args[o.key],
+                };
+                // A number stays a number, as it was given.
+                *place = if place.is_number() { o.stand_in.parse::<i64>().map_or(Value::Null, Value::from) } else { Value::String(o.stand_in.clone()) };
             }
-            let said = |text: String| text.replace(&o.stand_in, &o.asked);
+            // Checked once more, as changed: it goes to the tool only when the stand-ins are all that is still
+            // outside reach in it.
+            let left = match within(conn, reach, name, &args) {
+                Ok(()) => vec![],
+                Err(Some(left)) => left,
+                Err(None) => return Err(NOT_THEIRS.into()),
+            };
+            if left.iter().any(|l| !outside.iter().any(|o| o.stand_in == l.asked)) {
+                return Err(NOT_THEIRS.into());
+            }
+            let said = |text: String| outside.iter().fold(text, |text, o| text.replace(&o.stand_in, &o.asked));
             match dispatch(app, conn, actor, name, args) {
-                Ok(v) => serde_json::from_str(&said(v.to_string())).map_err(|_| NOT_THEIRS.to_string()),
+                Ok(v) => serde_json::from_str(&said(trimmed(conn, actor, reach, name, v).to_string())).map_err(|_| NOT_THEIRS.to_string()),
                 Err(e) => Err(said(e)),
             }
         }

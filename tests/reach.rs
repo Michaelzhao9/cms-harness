@@ -107,6 +107,23 @@ fn the_tools_reach_the_content_their_surfaces_use_and_nothing_else() {
     }
     assert_eq!(ok(&app, &builder(), "get_record", json!({ "id": homework }))["data"]["title"], "第一课", "and nothing was changed");
 
+    // A list of targets is checked whole, not up to the first one outside: nothing in it that is not theirs is
+    // acted on, wherever in the call it is named and whatever comes before it.
+    let (second, spare) = (record(&app, "homework", "第二课"), record(&app, "grades", "一条可以丢的"));
+    let drafted = |id: i64| app.conn().query_row("SELECT draft IS NOT NULL FROM records WHERE id = ?1", [id], |r| r.get::<_, bool>(0)).unwrap();
+    for args in [
+        json!({ "targets": [format!("record:{homework}"), format!("record:{second}")] }),
+        json!({ "targets": [format!("record:{spare}"), format!("record:{homework}"), format!("record:{second}")] }),
+        json!({ "targets": [format!("record:{homework}")], "target": format!("record:{second}") }),
+        json!({ "target": format!("record:{second}"), "targets": ["records:homework"] }),
+        json!({ "targets": [format!("record:{second}"), 7, null] }),
+        json!({ "targets": ["setting:ends", format!("record:{second}")] }),
+    ] {
+        let _ = call(&app, &who, "discard_draft", args.clone());
+        assert!(drafted(homework) && drafted(second) && drafted(salary), "{args}: a draft that is not theirs was thrown away");
+    }
+    assert!(call(&app, &who, "schedule_publish", json!({ "at": "2099-01-01 00:00", "targets": [format!("record:{grade}"), format!("record:{second}"), "setting:ends"], "note": "n" })).is_err());
+
     // The whole environment's own things are not theirs at all, whatever the tool's own rights say.
     for tool in ["get_site_notes", "get_site_settings", "list_members", "list_timers", "list_routines", "list_services", "function_log", "list_schedules_of_others"] {
         assert!(call(&app, &who, tool, json!({})).is_err(), "{tool}");
