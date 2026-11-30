@@ -261,4 +261,14 @@ fn text_that_becomes_rich_text_is_escaped_in_every_language() {
     assert!(live["body"].as_str().unwrap().contains("&lt;"), "{live}");
     let en = live["_i18n"]["en"]["body"].as_str().unwrap();
     assert!(!en.contains("<img") && en.contains("&lt;img"), "the translation was plain text and stays text: {en}");
+
+    // The version from before the change still holds the translation as it was typed. Put back, it is a value of
+    // a rich text field now, and is cleaned like one: an editor cannot bring a script in by way of the history.
+    let old: i64 = app.conn().query_row("SELECT min(id) FROM versions WHERE target = ?1", [format!("record:{id}")], |r| r.get(0)).unwrap();
+    ok(&app, &editor(), "restore_version", json!({ "target": format!("record:{id}"), "version_id": old, "note": "恢复旧版本" }));
+    publish_all(&app);
+    let live: String = app.conn().query_row("SELECT published FROM records WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+    let live: serde_json::Value = serde_json::from_str(&live).unwrap();
+    let en = live["_i18n"]["en"]["body"].as_str().unwrap_or_default();
+    assert!(!en.contains("onerror"), "{en}");
 }

@@ -38,15 +38,6 @@ const log = $('[data-log]');
 const composer = $('[data-composer]');
 const ask = $('[data-ask]');
 const ctxInput = $('[data-ctx]');
-// A page may hand the chat its next request (`?ask=…`): it waits in the box for the person to send it.
-const handed = new URLSearchParams(location.search).get('ask');
-if (handed && ask && !ask.disabled) {
-  ask.value = handed;
-  const here = new URL(location.href);
-  here.searchParams.delete('ask');
-  history.replaceState(null, '', here);
-  ask.focus();
-}
 const chipsBox = $('[data-chips]');
 const errorBox = $('[data-chat-error]');
 const baseTitle = document.title;

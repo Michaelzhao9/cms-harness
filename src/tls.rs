@@ -265,13 +265,9 @@ impl Certs {
 
 /// A file only this user may read: a key.
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    // Private from the moment it is made: written first and closed off after, another user of the machine could
+    // open it in between and keep reading.
+    std::io::Write::write_all(&mut crate::store::private_file(path)?, bytes)
 }
 
 /// Port 80: the challenges' answers, and everything else sent to https.

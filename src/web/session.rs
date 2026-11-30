@@ -343,6 +343,8 @@ pub fn change_password(conn: &Connection, admin_id: i64, old: &str, new: &str, k
     conn.execute("DELETE FROM admin_sessions WHERE admin_id = ?1 AND token_hash != ?2", params![admin_id, keep_token_hash]).map_err(db)?;
     // Whoever had the old password may have had a browser the account was known by.
     auth::forget_devices(conn, &format!("admin:{admin_id}")).map_err(db)?;
+    // Or a chat app paired with the account: its worker stops when it finds the connection gone.
+    conn.execute("DELETE FROM connections WHERE admin_id = ?1", [admin_id]).map_err(db)?;
     Ok(())
 }
 

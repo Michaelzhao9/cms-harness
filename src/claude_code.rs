@@ -106,13 +106,14 @@ static WAITING: LazyLock<Mutex<Vec<Run>>> = LazyLock::new(Mutex::default);
 /// The Claude Code session that holds a conversation, by what the conversation looked like when its turn ended.
 // ponytail: in memory and never trimmed below a restart. A conversation whose session is not found here (after a
 // restart, or once the chat has rewritten its history) starts a new session from a written-out record instead.
-static SESSIONS: LazyLock<Mutex<HashMap<u64, String>>> = LazyLock::new(Mutex::default);
+static SESSIONS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
 
-fn mark(messages: &[Message]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    format!("{messages:?}").hash(&mut h);
-    h.finish()
+/// What a conversation looked like, and which tools its admin has: a builder's and an editor's are never the same
+/// conversation, whatever was said in them, so neither goes on in a session that holds what the other was shown.
+/// A hash nobody can aim at: two conversations do not meet by someone's choice of words.
+fn mark(tools: &[ToolDef], messages: &[Message]) -> String {
+    let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+    crate::auth::sha256_hex(&format!("{names:?}\n{messages:?}"))
 }
 
 fn hex(bytes: usize) -> String {
@@ -424,7 +425,7 @@ impl Model for Client {
                 }
                 // A new message in a conversation Claude Code holds: the same session goes on.
                 None if brought.is_empty() => {
-                    let session = SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).get(&mark(before)).cloned();
+                    let session = SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(&mark(tools, before));
                     let mut content = said_by_user(last, self.reads_pdf());
                     if session.is_none() && !before.is_empty() {
                         content.insert(0, json!({"type": "text", "text": record(before)}));
@@ -436,7 +437,7 @@ impl Model for Client {
                         // A message with a file in it that Claude Code does not take: said once more in a session of
                         // its own (the first may hold the message it choked on), with the file's text in its place.
                         match run.next(&on_text).await {
-                            Ok(reply) => return Ok(self.keep(run, reply, messages)),
+                            Ok(reply) => return Ok(self.keep(run, reply, tools, messages)),
                             Err(e) if e == NOT_SIGNED_IN => return Err(e),
                             Err(_) => {
                                 self.files_as_text.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -450,7 +451,7 @@ impl Model for Client {
                 None => Run::start(&self.model, &self.data_dir, system, tools, None, vec![json!({"type": "text", "text": record(messages)})]).await?,
             };
             let reply = run.next(&on_text).await?;
-            Ok(self.keep(run, reply, messages))
+            Ok(self.keep(run, reply, tools, messages))
         })
     }
 }
@@ -458,14 +459,14 @@ impl Model for Client {
 impl Client {
     /// After a reply: a run that waits for tool results is kept to be handed them, and one that ended its turn is
     /// remembered as the session that holds the conversation so far.
-    fn keep(&self, mut run: Run, reply: Reply, messages: &[Message]) -> Reply {
+    fn keep(&self, mut run: Run, reply: Reply, tools: &[ToolDef], messages: &[Message]) -> Reply {
         run.touched = Instant::now();
         if reply.stop == Stop::ToolUse {
             WAITING.lock().unwrap_or_else(|e| e.into_inner()).push(run);
         } else {
             let mut after = messages.to_vec();
             after.push(Message { role: Role::Assistant, content: reply.content.clone() });
-            SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(mark(&after), run.session.clone());
+            SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(mark(tools, &after), run.session.clone());
         }
         reply
     }

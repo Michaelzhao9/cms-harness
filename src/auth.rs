@@ -277,6 +277,11 @@ pub fn create_admin(conn: &Connection, email: &str, role: &str, password: Option
         .execute("DELETE FROM login_attempts", [])
         .and_then(|_| conn.execute("DELETE FROM admin_sessions WHERE admin_id IN (SELECT id FROM admins WHERE lower(email) = ?1)", [&email]))
         .and_then(|_| conn.execute("DELETE FROM known_devices WHERE who IN (SELECT 'admin:' || id FROM admins WHERE lower(email) = ?1)", [&email]))
+        // A chat app paired with the account speaks as it, like a session: it goes too (`channels::link::end`).
+        .and_then(|_| conn.execute("DELETE FROM connections WHERE admin_id IN (SELECT id FROM admins WHERE lower(email) = ?1)", [&email]))
+        // And one whose admin is gone, before the next admin can be given that admin's number: a database made
+        // before the row was tied to its admin has no `ON DELETE CASCADE` to do it.
+        .and_then(|_| conn.execute("DELETE FROM connections WHERE admin_id NOT IN (SELECT id FROM admins)", []))
         .and_then(|_| conn.execute("UPDATE admins SET password_hash = ?2, role = ?3 WHERE lower(email) = ?1", params![email, hash, role]))
         .and_then(|n| if n > 0 { Ok(n) } else { conn.execute("INSERT INTO admins(email, password_hash, role) VALUES(?1, ?2, ?3)", params![email, hash, role]) });
     saved.map_err(|e| format!("保存管理员「{email}」失败：{e}"))?;

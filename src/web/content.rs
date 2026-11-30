@@ -1053,6 +1053,11 @@ pub async fn member_data(State(app): State<Shared>, Extension(user): Extension<A
         // An attribute the member has that was not typed again goes.
         let listed = tool(&app, &user, "list_members", json!({ "limit": 200 })).map_err(internal)?;
         let had = listed["items"].as_array().into_iter().flatten().find(|m| m["id"] == id).and_then(|m| m["data"].as_object().cloned()).unwrap_or_default();
+        // The line above is read back as it was shown: a value that holds a comma or a line break would come back
+        // as several attributes (`city=x, kind=teacher`, where a function kept what a member typed as their city).
+        if let Some((key, value)) = had.iter().find(|(_, v)| v.as_str().is_some_and(|s| s.contains([',', '，', '\n']))) {
+            return refuse(format!("属性“{key}”的值（{value}）里有逗号或换行，在这个框里保存会被拆成几个属性，所以没有保存。这位用户的属性请到「手动操作」页里设，那里的值可以带逗号。"));
+        }
         for key in had.keys().filter(|k| !patch.contains_key(*k)).cloned().collect::<Vec<_>>() {
             patch.insert(key, Value::Null);
         }

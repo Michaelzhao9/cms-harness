@@ -42,6 +42,20 @@ const MAX_ENTRIES: usize = crate::site::MAX_FILES;
 const MAX_LISTED: usize = 200;
 /// Pages of a PDF that are looked at.
 const MAX_PAGES: usize = 5_000;
+// What reading one PDF may build, besides what it may inflate: a file of a few kilobytes can ask for gigabytes
+// (a font table of ranges, one object written a hundred thousand times) or for hours of work. Past a limit the
+// reading stops short, as it does past the others.
+/// Objects all of a file's own syntax may come to (pages, fonts, dictionaries; not the streams' data).
+const MAX_OBJECTS: usize = 3_000_000;
+/// Objects one thing in a page's content, or one font table, may come to.
+const MAX_TOKEN: usize = 400_000;
+/// Things read in the pages' content, all pages together.
+const MAX_STEPS: usize = 20_000_000;
+/// Entries of all the fonts' tables together (codes to text, widths), and of one font's.
+const MAX_TABLES: usize = 1_000_000;
+const MAX_TABLE: usize = 200_000;
+/// UTF-16 units one code may stand for: a ligature is a few letters.
+const MAX_MAPPED: usize = 32;
 /// Text no further above or below the last text than this part of its own size is on the same line: a raised
 /// footnote mark is, the next line is not.
 const SAME_LINE: f64 = 0.6;
@@ -318,7 +332,8 @@ fn unescape(s: &str) -> Cow<'_, str> {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let tail = &rest[amp + 1..];
-        let end = tail.find(';').filter(|e| *e <= 10);
+        // Only as far as an entity is long: looking to the end of the text for every `&` is hours on a file of them.
+        let end = tail.bytes().take(11).position(|b| b == b';');
         let read = end.and_then(|e| match &tail[..e] {
             "amp" => Some('&'),
             "lt" => Some('<'),
@@ -431,7 +446,8 @@ fn xlsx(parts: &mut Parts, budget: usize) -> String {
             Xml::Open("v" | "t", _) => in_value = true,
             Xml::Close("v" | "t") => in_value = false,
             Xml::Text(t) if in_value => value.push_str(&unescape(t)),
-            Xml::Close("c") if !value.is_empty() => {
+            // Past what is kept, nothing more is added: a sheet may name one long shared text in every cell.
+            Xml::Close("c") if !value.is_empty() && out.len() <= budget * 4 => {
                 let text = match kind.as_str() {
                     "s" => value.parse::<usize>().ok().and_then(|i| shared.get(i)).cloned().unwrap_or_default(),
                     "b" => if value == "1" { "TRUE" } else { "FALSE" }.to_string(),
@@ -560,6 +576,9 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 struct Lex<'a> {
     s: &'a [u8],
     at: usize,
+    /// How many more objects may be read (`MAX_OBJECTS`, `MAX_TOKEN`): each costs one, and its length in the
+    /// source costs too, so the same long string read over and over is paid for every time.
+    room: &'a Cell<usize>,
 }
 
 impl Lex<'_> {
@@ -586,8 +605,17 @@ impl Lex<'_> {
         &self.s[start..self.at]
     }
 
-    /// The next object or word; `None` at the end, or inside something nested deeper than any real file nests.
+    /// The next object or word; `None` at the end, inside something nested deeper than any real file nests, or
+    /// when there is no room left.
     fn next(&mut self, depth: usize) -> Option<Obj> {
+        let from = self.at;
+        self.room.set(self.room.get().checked_sub(1)?);
+        let read = self.read(depth);
+        self.room.set(self.room.get().saturating_sub(self.at.saturating_sub(from) / 32));
+        read
+    }
+
+    fn read(&mut self, depth: usize) -> Option<Obj> {
         self.space();
         let c = *self.s.get(self.at)?;
         if depth > 64 {
@@ -614,7 +642,8 @@ impl Lex<'_> {
                     match c {
                         b'\\' => {
                             let e = self.s.get(self.at).copied().unwrap_or(b'\\');
-                            self.at += 1;
+                            // Not past the end, where the file ends in a backslash.
+                            self.at = (self.at + 1).min(self.s.len());
                             match e {
                                 b'n' => out.push(b'\n'),
                                 b'r' => out.push(b'\r'),
@@ -756,12 +785,16 @@ fn mul(m: Matrix, n: Matrix) -> Matrix {
     [m[0] * n[0] + m[1] * n[2], m[0] * n[1] + m[1] * n[3], m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3], m[4] * n[0] + m[5] * n[2] + n[4], m[4] * n[1] + m[5] * n[3] + n[5]]
 }
 
-/// A font's `/ToUnicode` table, and how many bytes one of its codes takes (0 when it does not say).
-fn to_unicode(data: &[u8]) -> (HashMap<u32, String>, usize) {
+/// A font's `/ToUnicode` table, and how many bytes one of its codes takes (0 when it does not say). At most `most`
+/// entries are written, counting one written again: a table made to fill memory, or to keep the reader busy, is
+/// left where that runs out.
+fn to_unicode(data: &[u8], most: usize) -> (HashMap<u32, String>, usize, usize) {
     let code = |b: &[u8]| b.iter().fold(0u32, |n, x| n << 8 | u32::from(*x));
-    let units = |b: &[u8]| b.chunks(2).map(|c| u16::from_be_bytes([c[0], c.get(1).copied().unwrap_or(0)])).collect::<Vec<u16>>();
-    let mut lex = Lex { s: data, at: 0 };
+    let units = |b: &[u8]| b.chunks(2).take(MAX_MAPPED).map(|c| u16::from_be_bytes([c[0], c.get(1).copied().unwrap_or(0)])).collect::<Vec<u16>>();
+    let room = Cell::new(MAX_TOKEN);
+    let mut lex = Lex { s: data, at: 0, room: &room };
     let (mut map, mut width, mut run): (HashMap<u32, String>, usize, Vec<Obj>) = (HashMap::new(), 0, vec![]);
+    let mut written = 0;
     while let Some(token) = lex.next(0) {
         let Obj::Word(word) = token else {
             run.push(token);
@@ -770,9 +803,10 @@ fn to_unicode(data: &[u8]) -> (HashMap<u32, String>, usize) {
         match word.as_str() {
             "endcodespacerange" => width = run.first().and_then(|o| if let Obj::Str(s) = o { Some(s.len()) } else { None }).unwrap_or(0),
             "endbfchar" => {
-                for pair in run.chunks(2) {
+                for pair in run.chunks(2).take(most - written) {
                     if let [Obj::Str(from), Obj::Str(to)] = pair {
                         map.insert(code(from), String::from_utf16_lossy(&units(to)));
+                        written += 1;
                     }
                 }
             }
@@ -782,7 +816,8 @@ fn to_unicode(data: &[u8]) -> (HashMap<u32, String>, usize) {
                         // A run of codes for a run of characters: the last unit counts up.
                         [Obj::Str(lo), Obj::Str(hi), Obj::Str(to)] => {
                             let (lo, base) = (code(lo), units(to));
-                            for (i, c) in (lo..=code(hi).min(lo.saturating_add(0xFFFF))).enumerate() {
+                            for (i, c) in (lo..=code(hi).min(lo.saturating_add(0xFFFF))).enumerate().take(most - written) {
+                                written += 1;
                                 let mut text = base.clone();
                                 if let Some(last) = text.last_mut() {
                                     *last = last.wrapping_add(i as u16);
@@ -791,7 +826,8 @@ fn to_unicode(data: &[u8]) -> (HashMap<u32, String>, usize) {
                             }
                         }
                         [Obj::Str(lo), Obj::Str(_), Obj::Arr(each)] => {
-                            for (i, to) in each.iter().enumerate() {
+                            for (i, to) in each.iter().enumerate().take(most - written) {
+                                written += 1;
                                 if let Obj::Str(to) = to {
                                     map.insert(code(lo).saturating_add(i as u32), String::from_utf16_lossy(&units(to)));
                                 }
@@ -804,12 +840,12 @@ fn to_unicode(data: &[u8]) -> (HashMap<u32, String>, usize) {
             _ => {}
         }
         run.clear();
-        // No real font names this many characters: a table made to fill memory is left where it is.
-        if map.len() > 200_000 {
+        // No real font names this many characters.
+        if written >= most {
             break;
         }
     }
-    (map, width)
+    (map, width, written)
 }
 
 /// A PDF's objects, wherever in the file they are.
@@ -844,7 +880,13 @@ struct Shown {
     last: Option<(f64, f64, bool)>,
     /// Characters shown in a font nothing reads (no table, or a code its table does not have).
     lost: usize,
-    fonts: HashMap<u32, Rc<Font>>,
+    /// The fonts read so far, by where their object is: each is read once, written in a page's own resources or not.
+    fonts: HashMap<usize, Rc<Font>>,
+    /// Past this much text nothing more is added (`show`) and the reading ends.
+    most: usize,
+    /// What reading may still cost: things in the pages' content (`MAX_STEPS`), entries of fonts' tables (`MAX_TABLES`).
+    steps: usize,
+    tables: usize,
 }
 
 impl<'a> Pdf<'a> {
@@ -852,6 +894,10 @@ impl<'a> Pdf<'a> {
     /// or appended-to file reads the same, and an object written again later replaces the earlier one.
     fn load(src: &'a [u8]) -> Pdf<'a> {
         let mut pdf = Pdf { src, objs: HashMap::new(), streams: HashMap::new(), left: Cell::new(TOTAL_BYTES), encrypted: false };
+        // How many more objects the file's own syntax may come to.
+        let room = Cell::new(MAX_OBJECTS);
+        // No `endstream` from one place on means none from any place after it: not looked for again.
+        let mut ends = true;
         let mut at = 0;
         while let Some(found) = find(&src[at..], b" obj") {
             let end = at + found;
@@ -862,7 +908,7 @@ impl<'a> Pdf<'a> {
             let gap = src[..generation].iter().rposition(|b| !b.is_ascii_whitespace()).map_or(0, |i| i + 1);
             let number = digits(gap);
             let Some(id) = std::str::from_utf8(&src[number..gap]).ok().and_then(|n| n.parse::<u32>().ok()).filter(|_| generation < end && gap < generation) else { continue };
-            let mut lex = Lex { s: src, at };
+            let mut lex = Lex { s: src, at, room: &room };
             let Some(value) = lex.next(0) else { continue };
             lex.space();
             at = lex.at;
@@ -871,8 +917,12 @@ impl<'a> Pdf<'a> {
                 start += usize::from(src.get(start) == Some(&b'\r'));
                 start += usize::from(src.get(start) == Some(&b'\n'));
                 // The length the dictionary gives, when `endstream` is where that says; else up to the next `endstream`.
-                let stated = dict.get("Length").and_then(Obj::num).map(|l| start.saturating_add(l as usize)).filter(|e| src.get(*e..).is_some_and(|rest| rest.trim_ascii_start().starts_with(b"endstream")));
-                let Some(end) = stated.or_else(|| find(src.get(start..).unwrap_or_default(), b"endstream").map(|i| start + i)) else { continue };
+                let stated = dict.get("Length").and_then(Obj::num).map(|l| start.saturating_add(l as usize)).filter(|e| src.get(*e..).is_some_and(|rest| rest[..rest.len().min(16)].trim_ascii_start().starts_with(b"endstream")));
+                let looked = || ends.then(|| find(src.get(start..).unwrap_or_default(), b"endstream")).flatten().map(|i| start + i);
+                let Some(end) = stated.or_else(looked) else {
+                    ends = false;
+                    continue;
+                };
                 pdf.streams.insert(id, (start, end));
                 at = end;
             }
@@ -885,12 +935,15 @@ impl<'a> Pdf<'a> {
             let first = dict.get("First").and_then(Obj::num).unwrap_or(0.0) as usize;
             let count = dict.get("N").and_then(Obj::num).unwrap_or(0.0).min(100_000.0) as usize;
             // The head of the stream: each object's number and where it starts after the head.
-            let mut head = Lex { s: &data[..first.min(data.len())], at: 0 };
+            let mut head = Lex { s: &data[..first.min(data.len())], at: 0, room: &room };
             let places: Vec<(u32, usize)> = (0..count).map_while(|_| Some((head.plain()?.num()? as u32, head.plain()?.num()? as usize))).collect();
             for (inner, offset) in places {
-                let mut lex = Lex { s: &data, at: first.saturating_add(offset).min(data.len()) };
+                if pdf.objs.contains_key(&inner) {
+                    continue;
+                }
+                let mut lex = Lex { s: &data, at: first.saturating_add(offset).min(data.len()), room: &room };
                 if let Some(value) = lex.next(0) {
-                    pdf.objs.entry(inner).or_insert(value);
+                    pdf.objs.insert(inner, value);
                 }
             }
         }
@@ -899,7 +952,7 @@ impl<'a> Pdf<'a> {
         let mut rest = src;
         while let Some(i) = find(rest, b"trailer") {
             rest = &rest[i + 7..];
-            trailers.extend(Lex { s: rest, at: 0 }.next(0));
+            trailers.extend(Lex { s: rest, at: 0, room: &room }.next(0));
         }
         pdf.encrypted = trailers.iter().any(|t| t.dict().is_some_and(|d| d.contains_key("Encrypt")));
         pdf
@@ -978,13 +1031,16 @@ impl<'a> Pdf<'a> {
     /// How the font `font` writes text; read once for the whole file when the font is an object of its own.
     fn font(&self, font: &Obj, shown: &mut Shown) -> Rc<Font> {
         use encoding_rs::{GB18030, UTF_16BE, WINDOWS_1252};
-        let id = if let Obj::Ref(id) = font { Some(*id) } else { None };
-        if let Some(known) = id.and_then(|id| shown.fonts.get(&id)) {
+        // Nothing moves while the file is read, so where an object is says which it is.
+        let id = self.res(font) as *const Obj as usize;
+        if let Some(known) = shown.fonts.get(&id) {
             return known.clone();
         }
         let dict = self.res(font).dict();
         let kind = dict.and_then(|d| d.get("Subtype")).and_then(Obj::name).unwrap_or_default();
-        let table = dict.and_then(|d| if let Some(Obj::Ref(id)) = d.get("ToUnicode") { self.stream(*id) } else { None }).map(|data| to_unicode(&data)).filter(|(map, _)| !map.is_empty());
+        let table = dict.and_then(|d| if let Some(Obj::Ref(id)) = d.get("ToUnicode") { self.stream(*id) } else { None }).map(|data| to_unicode(&data, shown.tables.min(MAX_TABLE))).filter(|(map, _, _)| !map.is_empty());
+        shown.tables -= table.as_ref().map_or(0, |(_, _, written)| *written);
+        let table = table.map(|(map, bytes, _)| (map, bytes));
         let wide = table.as_ref().map(|(_, bytes)| *bytes).filter(|b| *b > 0).map_or(kind == "Type0", |b| b > 1);
         let charset = match dict.and_then(|d| self.get(d, "Encoding")).and_then(Obj::name) {
             _ if table.is_some() => None,
@@ -1002,44 +1058,57 @@ impl<'a> Pdf<'a> {
             made.measured = true;
             made.width = self.get(inner, "DW").and_then(Obj::num).unwrap_or(1000.0) / 1000.0;
             let list = if let Some(Obj::Arr(list)) = self.get(inner, "W") { list.as_slice() } else { &[] };
-            let mut i = 0;
-            while i + 1 < list.len() && made.widths.len() < 200_000 {
+            // Counted by what is written, not by what is kept: the same run of codes may be listed over and over.
+            let (mut i, mut left) = (0, shown.tables.min(MAX_TABLE));
+            let begun = left;
+            while i + 1 < list.len() && left > 0 {
                 let first = list[i].num().unwrap_or(0.0) as u32;
                 match (self.res(&list[i + 1]), list.get(i + 2).and_then(Obj::num)) {
                     // `c [w w w]`: the widths of the codes from c on.
                     (Obj::Arr(each), _) => {
-                        made.widths.extend(each.iter().take(65_536).enumerate().filter_map(|(k, w)| Some((first.saturating_add(k as u32), w.num()? / 1000.0))));
-                        i += 2;
+                        let some = each.len().min(65_536).min(left);
+                        made.widths.extend(each.iter().take(some).enumerate().filter_map(|(k, w)| Some((first.saturating_add(k as u32), w.num()? / 1000.0))));
+                        (i, left) = (i + 2, left - some.max(1));
                     }
                     // `c d w`: one width for every code from c to d.
                     (Obj::Num(last), Some(w)) => {
-                        made.widths.extend((first..=(*last as u32).min(first.saturating_add(65_535))).map(|c| (c, w / 1000.0)));
-                        i += 3;
+                        let codes = (first..=(*last as u32).min(first.saturating_add(65_535))).take(left);
+                        let some = codes.clone().count();
+                        made.widths.extend(codes.map(|c| (c, w / 1000.0)));
+                        (i, left) = (i + 3, left - some.max(1));
                     }
                     _ => break,
                 }
             }
+            shown.tables -= begun - left;
         } else if let Some((d, Obj::Arr(list))) = dict.and_then(|d| Some((d, self.get(d, "Widths")?))) {
             made.measured = true;
             // A font drawn in the file itself (Type 3) measures in units of its own.
             let own = self.get(d, "FontMatrix").and_then(|m| if let Obj::Arr(m) = m { m.first() } else { None }).and_then(Obj::num).filter(|_| kind == "Type3");
             let first = self.get(d, "FirstChar").and_then(Obj::num).unwrap_or(0.0) as u32;
-            made.widths.extend(list.iter().take(65_536).enumerate().filter_map(|(k, w)| Some((first.saturating_add(k as u32), self.res(w).num()? * own.map_or(0.001, f64::abs)))));
+            let some = list.len().min(65_536).min(shown.tables);
+            shown.tables -= some;
+            made.widths.extend(list.iter().take(some).enumerate().filter_map(|(k, w)| Some((first.saturating_add(k as u32), self.res(w).num()? * own.map_or(0.001, f64::abs)))));
         }
         let made = Rc::new(made);
-        if let Some(id) = id {
-            shown.fonts.insert(id, made.clone());
-        }
+        shown.fonts.insert(id, made.clone());
         made
     }
 
     /// Runs the content `data` (a page's, or a form's drawn on it) and collects the text it shows.
     fn content(&self, data: &[u8], resources: Option<&HashMap<String, Obj>>, shown: &mut Shown, depth: usize) {
         let named = |kind: &str, name: &str| resources.and_then(|r| self.get(r, kind)).and_then(Obj::dict).and_then(|d| d.get(name));
-        let mut lex = Lex { s: data, at: 0 };
+        let room = Cell::new(MAX_TOKEN);
+        let mut lex = Lex { s: data, at: 0, room: &room };
         let mut args: Vec<Obj> = vec![];
         let mut font: Option<(Rc<Font>, f64)> = None;
         while let Some(token) = lex.next(0) {
+            // Each thing has its own room (it is dropped before the next), and there are only so many of them.
+            room.set(MAX_TOKEN);
+            shown.steps = shown.steps.saturating_sub(1);
+            if shown.steps == 0 || shown.text.len() > shown.most {
+                return;
+            }
             let Obj::Word(op) = token else {
                 if args.len() < 64 {
                     args.push(token);
@@ -1173,6 +1242,10 @@ fn show(s: &[u8], font: Option<&Font>, size: f64, shown: &mut Shown) {
     let (along, apart, space, measured) = (size * wide, shown.apart * wide, shown.space * wide, font.is_some_and(|f| f.measured));
     // One piece of text, `run` font sizes wide.
     let put = |shown: &mut Shown, piece: &str, run: f64| {
+        // Enough is read: a code may stand for a long text and a string hold millions of codes.
+        if shown.text.len() > shown.most {
+            return;
+        }
         let start = shown.pen;
         let end = start + run * along + if piece == " " { space } else { 0.0 };
         shown.pen = end + apart;
@@ -1226,7 +1299,7 @@ fn pdf(bytes: &[u8], budget: usize) -> Read {
         out.note = if file.encrypted { "这份 PDF 加了密，读不出文字" } else { "这份 PDF 读不出来，文件可能是坏的" }.into();
         return out;
     }
-    let mut shown = Shown { text: String::new(), ctm: UNIT, saved: vec![], line: UNIT, leading: 0.0, apart: 0.0, space: 0.0, moved: true, pen: 0.0, last: None, lost: 0, fonts: HashMap::new() };
+    let mut shown = Shown { text: String::new(), ctm: UNIT, saved: vec![], line: UNIT, leading: 0.0, apart: 0.0, space: 0.0, moved: true, pen: 0.0, last: None, lost: 0, fonts: HashMap::new(), most: budget * 4, steps: MAX_STEPS, tables: MAX_TABLES };
     for id in pages {
         // A page starts with its own geometry, at the top again, wherever the last one ended.
         (shown.ctm, shown.last, shown.moved) = (UNIT, None, true);
@@ -1252,7 +1325,8 @@ mod tests {
 
     #[test]
     fn pdf_syntax_reads_as_objects() {
-        let mut lex = Lex { s: b"<< /Type /Page /Kids [3 0 R 4 0 R] /N 2 /S (a\\(b\\)\\101) /H <48 49> >> 1 0 0 1 72 700 Tm", at: 0 };
+        let room = Cell::new(MAX_TOKEN);
+        let mut lex = Lex { s: b"<< /Type /Page /Kids [3 0 R 4 0 R] /N 2 /S (a\\(b\\)\\101) /H <48 49> >> 1 0 0 1 72 700 Tm", at: 0, room: &room };
         let Some(Obj::Dict(d)) = lex.next(0) else { panic!("a dictionary") };
         assert_eq!(d["Type"], Obj::Name("Page".into()));
         assert_eq!(d["Kids"], Obj::Arr(vec![Obj::Ref(3), Obj::Ref(4)]));
@@ -1267,7 +1341,7 @@ mod tests {
 
     #[test]
     fn a_font_table_maps_single_codes_and_runs() {
-        let (map, width) = to_unicode(b"1 begincodespacerange <0000> <FFFF> endcodespacerange 2 beginbfchar <0001> <4E2D> <0002> <6587> endbfchar 2 beginbfrange <0010> <0012> <0041> <0020> <0021> [<0061> <0062>] endbfrange");
+        let (map, width, _) = to_unicode(b"1 begincodespacerange <0000> <FFFF> endcodespacerange 2 beginbfchar <0001> <4E2D> <0002> <6587> endbfchar 2 beginbfrange <0010> <0012> <0041> <0020> <0021> [<0061> <0062>] endbfrange", MAX_TABLE);
         assert_eq!(width, 2);
         assert_eq!((map[&1].as_str(), map[&2].as_str()), ("中", "文"));
         assert_eq!((map[&0x10].as_str(), map[&0x12].as_str(), map[&0x21].as_str()), ("A", "C", "b"));

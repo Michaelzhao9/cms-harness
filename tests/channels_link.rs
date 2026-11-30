@@ -148,8 +148,69 @@ async fn a_connection_speaks_only_for_an_admin_who_is_still_there_and_keeps_its_
     app.conn().execute("DELETE FROM admins WHERE id = ?1", [c.admin_id]).unwrap();
     script(&app, vec![done("不该说到这里")]);
     assert!(says(&app, id, "加一条新闻").await[0].text.contains("账号已经不在了"));
-    assert!(link::decide(&app, id, "yes:1").await.contains("账号已经不在了"));
-    assert!(link::disconnect(&app, id).unwrap() && link::get(&app.conn(), id).is_none());
+    assert!(link::decide(&app, id, "yes:1").await.contains("已经断开"));
+    assert!(link::get(&app.conn(), id).is_none(), "the connection went with the account");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_ends_with_its_admin_and_with_the_old_password() {
+    let app = app();
+    let id = connected(&app, "builder");
+    let admin = link::get(&app.conn(), id).unwrap().admin_id;
+    let again = |app: &Shared| link::create(&app.conn(), Kind::Telegram, admin, "5", &json!({ "token": "42:secret-token" })).unwrap();
+    // A reset: whoever had the old password may have paired a chat app of their own.
+    cms_harness::auth::create_admin(&app.conn(), "builder@test", "builder", Some("another-pass")).unwrap();
+    assert!(link::get(&app.conn(), id).is_none(), "a reset ends it, like the account's sessions");
+    // The admin's own change of password.
+    let id = again(&app);
+    cms_harness::web::session::change_password(&app.conn(), admin, "another-pass", "a-third-pass", "").unwrap();
+    assert!(link::get(&app.conn(), id).is_none(), "a new password ends it");
+    // The account removed, and the next one made: SQLite gives it the same number, and the phone that was paired
+    // with the old account must not speak as the new one.
+    let id = again(&app);
+    app.conn().execute("DELETE FROM admins WHERE id = ?1", [admin]).unwrap();
+    cms_harness::auth::create_admin(&app.conn(), "next@test", "builder", Some("secret-pass")).unwrap();
+    script(&app, vec![done("不该说到这里")]);
+    assert!(says(&app, id, "加一条新闻").await[0].text.contains("账号已经不在了"));
+    assert!(link::list(&app.conn()).unwrap().is_empty());
+    // A database made before the row was tied to its admin does not drop it by itself: making an admin does.
+    let id = again(&app);
+    let conn = app.conn();
+    conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    conn.execute("DELETE FROM admins WHERE id = ?1", [admin]).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    assert!(link::get(&conn, id).is_some());
+    cms_harness::auth::create_admin(&conn, "third@test", "builder", Some("secret-pass")).unwrap();
+    assert!(link::get(&conn, id).is_none(), "left without its admin, it is gone before the number is given out again");
+    drop(conn);
+    // Ended from the admin's pages: the worker and the conversation go with the row.
+    let id = again(&app);
+    let conn = app.conn();
+    link::end(&app, &conn, &link::of_admin(&conn, admin));
+    drop(conn);
+    assert!(link::get(&app.conn(), id).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_words_that_say_it_publish_and_a_question_that_waits_takes_the_word() {
+    let app = app();
+    news(&app);
+    publish_all(&app);
+    let id = connected(&app, "builder");
+    let m = script(&app, vec![add_news("a"), tool("p", "publish", json!({ "targets": ["records:news"], "note": "加一条新闻" })), done("加好了。要我接着整理留言吗？"), done("好的，这就整理。")]);
+    let out = says(&app, id, "加一条开业的新闻").await;
+    assert!(out[1].text.contains("（record:"), "what would go live is named by the kernel, beside the assistant's note: {out:?}");
+    // An everyday yes answers the assistant, whose question may be one that text it read put in its mouth.
+    assert_eq!(says(&app, id, "好").await[0].text, "好的，这就整理。");
+    assert_eq!(live(&app), 0, "and publishes nothing");
+    // A question of the assistant's own waits: "同意" answers it.
+    m.replies.lock().unwrap().extend([tool("q", "ask_user", json!({ "question": "同意把标题改成“清仓”吗？", "options": ["同意", "不同意"] })), done("没有改。")]);
+    says(&app, id, "标题要不要改").await;
+    assert_eq!(says(&app, id, "同意").await[0].text, "没有改。");
+    assert_eq!(live(&app), 0);
+    // Nothing is asked now: the word decides the request that still waits.
+    assert!(says(&app, id, "同意").await[0].text.contains("已发布"));
+    assert_eq!(live(&app), 1);
 }
 
 // ---- the Telegram worker, end to end ----

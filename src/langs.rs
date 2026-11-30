@@ -139,7 +139,9 @@ pub fn check(l: &Languages) -> Result<(), String> {
 /// The site's languages as `draft` sees them; None for a single-language site that never set any.
 pub fn load(conn: &crate::db::Connection, draft: bool) -> Option<Languages> {
     let v = crate::changes::setting(conn, "languages", draft);
-    serde_json::from_value::<Languages>(v).ok().filter(|l| !l.list.is_empty())
+    // A code is written into SQL as it is (a translated slug is looked up by it): `check` lets only plain codes be
+    // saved, and a setting that reached the database some other way is not read.
+    serde_json::from_value::<Languages>(v).ok().filter(|l| !l.list.is_empty() && l.list.iter().all(|l| valid_code(&l.code)))
 }
 
 /// Whether a field is translated: text and rich text are, unless they say `translate: false`.

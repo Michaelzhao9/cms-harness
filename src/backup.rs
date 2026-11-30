@@ -237,8 +237,10 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
         swapped?;
     }
     // A backup is the whole database, logins included. None comes back: a session that was ended since, a browser
-    // an account was known by, a preview link. Whoever restored logs in again, like everyone else.
-    conn.execute_batch("DELETE FROM admin_sessions; DELETE FROM member_sessions; DELETE FROM known_devices; DELETE FROM preview_tokens; DELETE FROM login_attempts;")
+    // an account was known by, a preview link, a chat app that was paired with an account (one disconnected since
+    // would speak as its admin again; each worker stops when it finds its connection gone). Whoever restored logs
+    // in again, like everyone else.
+    conn.execute_batch("DELETE FROM admin_sessions; DELETE FROM member_sessions; DELETE FROM known_devices; DELETE FROM preview_tokens; DELETE FROM login_attempts; DELETE FROM connections;")
         .map_err(|e| format!("恢复后清理登录失败：{e}"))?;
     // Nor does a key go anywhere it did not go before (`services::bind_keys`).
     crate::services::bind_keys(&conn, &app.data_dir, Some(&went_to))?;

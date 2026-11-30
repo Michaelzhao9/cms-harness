@@ -227,7 +227,17 @@ fn coll_row_required(conn: &Connection, name: &str) -> Result<CollRow, String> {
 }
 
 fn parse_def(name: &str, json: &str) -> Result<CollectionDef, String> {
-    serde_json::from_str(json).map_err(|e| format!("集合“{name}”的定义已损坏：{e}"))
+    let def: CollectionDef = serde_json::from_str(json).map_err(|e| format!("集合“{name}”的定义已损坏：{e}"))?;
+    // A second lock against SQL injection. A collection's name, its fields' and what they point at are written
+    // into SQL as they are (`query::field`, the rules, the indexes), which is safe because `schema::check_def`
+    // lets only plain names be saved. This holds the same for a definition that reached the database some other
+    // way (a restored backup, a file changed by hand, a mistake elsewhere): it is not read at all.
+    let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    let fields = def.fields.iter().all(|f| plain(&f.name) && f.target.as_deref().is_none_or(plain));
+    if !plain(&def.name) || !fields || !def.indexes.iter().flatten().all(|f| plain(f)) {
+        return Err(format!("集合“{name}”的定义里有不能用的名字（名字只能是小写字母、数字和下划线），没有读取。"));
+    }
+    Ok(def)
 }
 
 /// Draft definition if there is one, else the published one; errors if the collection is gone or pending deletion.

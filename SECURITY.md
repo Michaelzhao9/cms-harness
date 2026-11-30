@@ -98,7 +98,10 @@ within a week.
   archive was written by whoever wrote the file, and it reaches the model as quoted material under the file's name
   (a PDF sent whole to a provider that reads PDFs counts the same). A file nothing could be read of brings nothing
   in and marks nothing. A link to the admin can
-  carry a record's number as context and nothing else. From then on, for as long as that conversation lasts,
+  carry a record's number as context and nothing else: the path of the page it opens is passed to the assistant
+  only when the site has that page (a record's page as that record's number), since any other path is words
+  someone else chose, and the chat box is never filled from an address (a page that hands the chat a request
+  posts it, with the session's form token). From then on, for as long as that conversation lasts,
   every publish that would have gone live on an agreement is a request whose card says why; the admin's click
   publishes as always. A new conversation starts unmarked. A draft a marked conversation leaves waiting is
   remembered: until a person publishes or drops it, any conversation that reads anything is marked too, so text
@@ -149,6 +152,13 @@ within a week.
 - What the admin is looking at (a page, picked elements) reaches the model as quoted data in the user turn, capped
   at 500 characters, never in the system prompt.
 - Model calls run outside the database lock, so a slow or failing model never blocks the admin.
+- A file attached to a message (or sent in a chat app) is read in memory, by readers written here, within limits
+  on what it may cost and not only on its size: at most 16 MB inflated per part and 128 MB per file; for a PDF, 3
+  million objects of its own syntax, 20 million things in its pages' content, a million entries in all its fonts'
+  tables together (200,000 in one, 32 letters to a code); a sheet stops adding cells once enough text is read. A
+  file of a few kilobytes built to ask for gigabytes or hours (a font table of ranges, one object written a
+  hundred thousand times, one long text named by every cell) is read short like any long file. Files sent in a
+  chat app are read off the connection's own thread, so one that makes a reader fail does not silence it.
 
 ## Chat apps (WeChat, Telegram)
 
@@ -164,7 +174,11 @@ both are tested against stand-ins that speak the documented protocols.
 - **Anyone holding the phone is the admin.** There is no second factor on a message: a connected, unlocked phone
   can do what that admin's chat can. Publishing still asks every time unless the admin agreed beforehand, exactly
   as in the back office; the words 同意 / 先不发布 / 撤回 decide only while this conversation has something
-  waiting, and only about a request or a publish of this conversation's own.
+  waiting, and only about a request or a publish of this conversation's own. Only words that say it count
+  (同意, 同意发布, 发布, yes; 不同意, 先不发布, 不发布, no): "好", "可以" or "ok" answer whatever was asked last, and the
+  assistant words what it asks, so they go to the assistant and publish nothing. While a question of the
+  assistant's own waits, any word is the answer to that question. A request's message names what would go live
+  as the kernel has it, beside the assistant's own note.
 - **Credentials.** The WeChat bot token and the Telegram bot token are sealed in the `connections` table with the
   environment's key (as outside services are), are never put back into a page, a tool result or the model's
   context, and the Telegram token is typed into a password field on a card, not into the conversation. A database
@@ -178,8 +192,14 @@ both are tested against stand-ins that speak the documented protocols.
 - **What goes out.** The assistant's replies, its questions and its publish requests. Records it read may be in
   those replies, as they may be in the back-office chat: they now also pass through Tencent's or Telegram's
   servers. Do not connect a chat app in an environment whose data may not leave the server.
-- Disconnecting stops the worker, forgets the credentials and clears that conversation. Removing the admin's
-  account silences their connections.
+- Disconnecting stops the worker, forgets the credentials and clears that conversation.
+- **A connection is a way in to the account, and ends when a session would.** Removing the admin, a builder
+  resetting their password, the admin's own change of password (here or with `cms-harness admin <email>`) and a
+  restore all end the account's connections, and the turn one was in the middle of. The row goes with its admin
+  in the database itself (`ON DELETE CASCADE`), because SQLite gives a removed admin's number to the next one
+  made: a connection left behind would speak as that person. A database made before that tie existed does not
+  have it, so making an admin first removes every connection whose admin is gone. Each worker stops when it finds its row gone. A
+  WeChat sign-in begun before the account was removed or given a new password is not finished after it.
 
 ### Platforms that call in (Feishu, DingTalk, WeCom, Slack, Discord, WhatsApp, LINE, QQ)
 
@@ -588,6 +608,14 @@ accounts on the machine. Other systems are left to their defaults.
 The environment is on one database, chosen when the server starts: the SQLite file in the data folder, or the
 Postgres database `HC_DATABASE_URL` points at.
 
+- **Nothing a request carries becomes SQL.** Values are bound (SQLite), or written in as literals by one function
+  (Postgres, `db::pg::inline`: quotes doubled, in a session set so that a backslash is a backslash and text is
+  UTF-8; text with a NUL is refused). A name cannot be bound, so the few that are written into a statement (a
+  collection, a field, the collection a relation points at, a language's code) are checked twice: when they are
+  saved (lowercase letters, digits and `_`), and again each time a definition or the languages are read from the
+  database, so one that got there some other way (a restored backup, a file changed by hand) is not read at all.
+  A filter or a sort can name only a field its collection declares, and an access rule is compiled, with its
+  words bound.
 - **The Postgres address, with its password, lives in that environment variable and nowhere else.** It is not
   written into the database, a backup, or the data folder. The server never prints or logs it: messages name the
   variable, and an error from the connection gives the reason (which may name the user), not the address.
@@ -618,7 +646,7 @@ Postgres database `HC_DATABASE_URL` points at.
   `backups/` folder a restore or `convert --replace` writes to, and `harness.before-postgres-<time>.db`, the
   SQLite file kept after the environment moved itself to Postgres. Delete that file once you no longer want it.
 - **A restore brings back no login.** A backup is the whole database, sessions included; after a restore every
-  admin and member session, known browser and preview link is gone, so one that was ended since the backup stays
+  admin and member session, known browser, preview link and chat-app connection is gone, so one that was ended since the backup stays
   ended, and whoever restored logs in again. Admins and API keys are as they were in the backup: a key revoked
   since, or an admin removed since, is back, and is yours to revoke or remove again.
 - **Moving is all or nothing.** The copy runs in one transaction and compares row counts table by table before

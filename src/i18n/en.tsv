@@ -1050,6 +1050,9 @@ record:{} 还被 {} 链接着，删掉会留下死链：请先改掉那个链接
 属性	Attributes
 你的账号不能进入这里。	Your account cannot enter here.
 给会员 #{} 设属性	Setting attributes of member #{}
+属性“{}”的值（{}）里有逗号或换行，在这个框里保存会被拆成几个属性，所以没有保存。这位用户的属性请到「手动操作」页里设，那里的值可以带逗号。	The value of “{}” ({}) holds a comma or a line break; saved from this box it would be split into several attributes, so nothing was saved. Set this member's attributes on the "By hand" page, where a value may hold a comma.
+这个账号的密码在扫码期间改过了，或者账号已经不在了，所以没有连接。请重新点一次「连接微信」。	This account's password was changed while the code was being scanned, or the account is gone, so nothing was connected. Press "Connect WeChat" again.
+发来的文件读不了，这条消息没有处理。	The file sent could not be read; this message was not handled.
 汇总 {} 的记录	Totalling the records of {}
 还没配置	Not set up yet
 选一家服务，填密钥，点「检测」挑型号。	Pick a service, enter its key, press Detect and choose a model.
@@ -1130,7 +1133,6 @@ Webhook 地址要以 https:// 开头。	A webhook address starts with https://.
 还差什么	What is still missing
 还有没列出来的：	Not listed: 
 让对话接着补	Let the chat mend the rest
-它会把要做的事放进对话框，你看一眼再发出去。	The request goes into the chat box. Read it, then send it.
 没有要补的。	Nothing to mend.
 检查这个端的适配情况，把还差的一条条补上，补到 check_end 通过为止。端：	Check how this surface fits and mend what is missing, one by one, until check_end passes. Surface: 
 网站本身	the site itself

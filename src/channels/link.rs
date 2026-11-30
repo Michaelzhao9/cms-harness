@@ -15,7 +15,8 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 pub const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS connections(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, admin_id INTEGER NOT NULL,
+CREATE TABLE IF NOT EXISTS connections(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
+  admin_id INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
   peer TEXT NOT NULL DEFAULT '', sealed TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'on', note TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')), last_at TEXT);";
 
@@ -170,6 +171,24 @@ pub fn remove(conn: &db::Connection, id: i64) -> Result<bool, String> {
     conn.execute("DELETE FROM connections WHERE id = ?1", [id]).map(|n| n > 0).map_err(failed)
 }
 
+/// The connections of one admin, by number.
+pub fn of_admin(conn: &db::Connection, admin_id: i64) -> Vec<i64> {
+    list(conn).unwrap_or_default().into_iter().filter(|c| c.admin_id == admin_id).map(|c| c.id).collect()
+}
+
+/// Ends these connections: a paired chat app is a way in to an account like a logged-in browser, and goes when the
+/// account does or when it is given a new password. An admin's number may be given to the next admin (SQLite
+/// numbers them so), and a connection left behind would then speak as that one.
+pub fn end(app: &crate::App, conn: &db::Connection, ids: &[i64]) {
+    for id in ids {
+        if let Some(task) = app.channels.lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
+            task.abort();
+        }
+        app.chat.reset(&format!("channel:{id}"));
+        let _ = remove(conn, *id);
+    }
+}
+
 /// The admin a connection speaks as, as they are now: their role today, not the day they connected. `None` once
 /// the account is gone, and the connection then says nothing for anyone.
 fn admin(conn: &db::Connection, c: &Connection) -> Option<AdminUser> {
@@ -205,11 +224,15 @@ fn say(text: impl Into<String>) -> Vec<Outgoing> {
 
 /// The words that decide a waiting request or take back a publish, typed where a platform has no buttons. They
 /// mean this only while there is something to decide; otherwise they are words for the assistant like any other.
+///
+/// Only words that say it. "好", "可以" or "ok" answer whatever was asked last, and the assistant words what it
+/// asks: text it read somewhere could have it ask a harmless question while a request waits, and the answer would
+/// publish.
 fn word(text: &str) -> Option<&'static str> {
     let t = text.trim().trim_end_matches(['。', '.', '！', '!']).to_lowercase();
-    if ["同意", "同意发布", "发布", "好", "好的", "可以", "行", "yes", "y", "ok"].contains(&t.as_str()) {
+    if ["同意", "同意发布", "发布", "yes"].contains(&t.as_str()) {
         Some("yes")
-    } else if ["不", "不同意", "先不发布", "不发布", "不要", "no", "n"].contains(&t.as_str()) {
+    } else if ["不同意", "先不发布", "不发布", "no"].contains(&t.as_str()) {
         Some("no")
     } else if ["撤回", "撤回发布", "撤回这次发布", "undo"].contains(&t.as_str()) {
         Some("undo")
@@ -299,6 +322,14 @@ fn decide_now(app: &Shared, id: i64, what: &str) -> String {
     }
 }
 
+/// What a request would publish, by name, as the kernel has it: the note beside it is the assistant's own words,
+/// and a yes given on a phone is a yes to these.
+fn named(targets: &[String]) -> String {
+    const SHOWN: usize = 6;
+    let more = if targets.len() > SHOWN { " …" } else { "" };
+    format!("\n（{}{more}）", targets.iter().take(SHOWN).map(String::as_str).collect::<Vec<_>>().join("、"))
+}
+
 /// What a turn came to, as messages for the chat app: the assistant's last words, its question if it asked one,
 /// and each publish with how to decide on it or take it back.
 fn outcome(before: (usize, usize, usize), c: &chat::Conversation) -> Vec<Outgoing> {
@@ -326,7 +357,7 @@ fn outcome(before: (usize, usize, usize), c: &chat::Conversation) -> Vec<Outgoin
                     String::new()
                 };
                 out.push(Outgoing {
-                    text: format!("要发布 {} 处改动：{note}{why}\n回复「同意」发布，回复「先不发布」留着草稿。", targets.len()),
+                    text: format!("要发布 {} 处改动：{note}{}{why}\n回复「同意」发布，回复「先不发布」留着草稿。", targets.len(), named(targets)),
                     buttons: vec![("同意发布".into(), format!("yes:{id}")), ("先不发布".into(), format!("no:{id}"))],
                 });
             }
@@ -368,7 +399,9 @@ pub async fn incoming<F: std::future::Future<Output = ()>>(app: &Shared, id: i64
         "/stop" | "停" | "停下" => return say(if chat::stop(app, &key) { "好，停下了。" } else { "现在没有在做的事。" }),
         _ => {}
     }
-    if msg.files.is_empty() {
+    let was = app.chat.get(&key);
+    // While a question of the assistant's own waits, a word is the answer to that question and nothing else.
+    if msg.files.is_empty() && was.question.is_none() {
         match word(&text) {
             Some("undo") => {
                 if let Some(release) = last_published(app, &key) {
@@ -383,7 +416,6 @@ pub async fn incoming<F: std::future::Future<Output = ()>>(app: &Shared, id: i64
             None => {}
         }
     }
-    let was = app.chat.get(&key);
     if was.running {
         return say("上一条还在处理，等它做完再说下一件（回复「停」可以让它停下）。");
     }
@@ -395,7 +427,11 @@ pub async fn incoming<F: std::future::Future<Output = ()>>(app: &Shared, id: i64
         msg.text = format!("{}\n\n（一起发来但没有取到的：{}）", msg.text, msg.lost.join("；"));
     }
     let before = (was.messages.len(), was.cards.len(), was.changes.len());
-    if let Err(e) = chat::start(app.clone(), &user, msg.text, msg.files, None) {
+    // Off the worker's own thread: reading the files sent takes a while, and a file that makes the reader fall
+    // over must not take the connection with it.
+    let (a, u) = (app.clone(), user.clone());
+    let started = tokio::task::spawn_blocking(move || chat::start(a, &u, msg.text, msg.files, None)).await;
+    if let Err(e) = started.unwrap_or_else(|_| Err("发来的文件读不了，这条消息没有处理。".into())) {
         return say(e);
     }
     let (began, mut shown) = (Instant::now(), None::<Instant>);
@@ -477,6 +513,12 @@ async fn weixin_worker(app: Shared, c: Connection) {
     let account = weixin::Account { token: field(&secret, "token"), bot_id: field(&secret, "bot_id"), base_url: field(&secret, "base_url"), user_id: c.peer.clone() };
     let (mut hold, mut failures, mut seen) = (None, 0u32, VecDeque::<String>::new());
     loop {
+        // The row is the connection: gone (disconnected, its admin removed or given a new password, here or from
+        // the command line), nothing more is asked of the service.
+        let gone = get(&app.read(), c.id).is_none();
+        if gone {
+            return;
+        }
         let cursor = field(&secret, "cursor");
         let polled = match weixin::updates(&account, &cursor, hold).await {
             Ok(p) => p,
@@ -549,6 +591,10 @@ async fn telegram_worker(app: Shared, c: Connection) {
     let mut peer = c.peer.clone();
     let (mut failures, mut hinted) = (0u32, None::<Instant>);
     loop {
+        let gone = get(&app.read(), c.id).is_none();
+        if gone {
+            return;
+        }
         let offset = secret["offset"].as_i64().unwrap_or(0);
         let events = match telegram::updates(&token, offset).await {
             Ok(e) => e,

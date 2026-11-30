@@ -486,6 +486,18 @@ pub fn normalize(def: &CollectionDef, base: &Value, changes: &Value) -> Result<V
             return Err(format!("字段“{}”是必填的：请提供一个非空的值。", f.name));
         }
     }
+    // A field's translations are values of that field, wherever the document comes from: a version put back from
+    // before the field became rich text holds them as plain text, which a page would then send out as markup.
+    // Each is checked and cleaned like the field's own value, and one that cannot be such a value is dropped.
+    for t in out.get_mut(crate::langs::KEY).and_then(Value::as_object_mut).into_iter().flat_map(|langs| langs.values_mut()).filter_map(Value::as_object_mut) {
+        for f in def.fields.iter().filter(|f| crate::langs::translated(f)) {
+            match t.get(&f.name).filter(|v| !v.is_null()).map(|v| check_value(f, v)) {
+                Some(Ok(clean)) => drop(t.insert(f.name.clone(), clean)),
+                Some(Err(_)) => drop(t.remove(&f.name)),
+                None => {}
+            }
+        }
+    }
     Ok(Value::Object(out))
 }
 

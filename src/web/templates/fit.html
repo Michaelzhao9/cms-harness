@@ -24,7 +24,7 @@
 {% endfor -%}
 </ul>
 {% if check.more %}<p class="by">{{ "还有没列出来的："|t }}{{ check.more }}</p>{% endif %}
-<div class="actions"><a class="btn" href="{{ end.href|safe }}{% if end.name %}&amp;{% else %}?{% endif %}ask={{ (("检查这个端的适配情况，把还差的一条条补上，补到 check_end 通过为止。端："|t) ~ (end.name or ("网站本身"|t)))|urlencode }}">{{ "让对话接着补"|t }}</a><span class="small">{{ "它会把要做的事放进对话框，你看一眼再发出去。"|t }}</span></div>
+<div class="actions"><form method="post" action="/admin/chat" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="text" value="{{ "检查这个端的适配情况，把还差的一条条补上，补到 check_end 通过为止。端："|t }}{{ end.name or ("网站本身"|t) }}"><button type="submit" class="btn">{{ "让对话接着补"|t }}</button></form></div>
 {%- else -%}
 <p class="empty">{{ "没有要补的。"|t }}</p>
 {%- endif %}

@@ -150,4 +150,9 @@ async fn the_admin_sets_attributes_by_hand_on_the_members_page() {
     assert!(page.contains("class=3") && page.contains(&format!("action=\"/admin/members/{id}/data\"")), "{page}");
     let (s, _, body) = post_form(&app, &format!("/admin/members/{id}/data"), Some(&session), &[("data", "Bad Key=1")]).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    // A value with a comma in it would be read back from the box as several attributes: nothing is saved.
+    give(&app, id, json!({"city": "x, kind=admin"}));
+    let (s, _, body) = post_form(&app, &format!("/admin/members/{id}/data"), Some(&session), &[("data", "class=4")]).await;
+    assert!(s == StatusCode::BAD_REQUEST && body.contains("手动操作") && !body.contains("set_member_data"), "{body}");
+    assert_eq!(ok(&app, &reader(), "list_members", json!({}))["items"][0]["data"]["city"], "x, kind=admin");
 }

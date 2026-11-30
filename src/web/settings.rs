@@ -392,7 +392,17 @@ pub async fn save_name(State(app): State<Shared>, Extension(user): Extension<Adm
 
 pub async fn change_password(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     handle(app, user, req, false, |app, user, posted| {
-        let done = session::change_password(&app.conn(), user.id, posted.one("old"), posted.one("new"), &user.token_hash);
+        let done = {
+            let conn = app.conn();
+            // What the account's other sessions and its chat apps were in the middle of ends with the old password,
+            // as it does when a builder resets it: whoever else had it may have started that.
+            let theirs: Vec<String> = session::tokens_of(&conn, user.id).into_iter().filter(|t| *t != user.token_hash).collect();
+            let apps = crate::channels::link::of_admin(&conn, user.id);
+            session::change_password(&conn, user.id, posted.one("old"), posted.one("new"), &user.token_hash).inspect(|_| {
+                theirs.iter().for_each(|t| app.chat.reset(t));
+                crate::channels::link::end(app, &conn, &apps);
+            })
+        };
         match done {
             Ok(()) => Ok(Out::Go("/admin/settings?saved=password".into())),
             Err(e) => refused(app, user, e),
@@ -434,8 +444,10 @@ pub async fn reset_admin(State(app): State<Shared>, Extension(user): Extension<A
                 // The role is the stored one, never the form's.
                 Some((email, role)) => {
                     let theirs = session::tokens_of(&conn, id);
+                    let apps = crate::channels::link::of_admin(&conn, id);
                     auth::create_admin(&conn, &email, &role, None).map(|p| {
                         theirs.iter().for_each(|t| app.chat.reset(t));
+                        crate::channels::link::end(app, &conn, &apps);
                         (email, p)
                     })
                 }
@@ -468,6 +480,7 @@ pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<
         let removed = {
             let conn = app.conn();
             let theirs = session::tokens_of(&conn, id);
+            let apps = crate::channels::link::of_admin(&conn, id);
             // One statement, so two removals at once cannot both pass the count.
             let n = conn
                 .execute("DELETE FROM admins WHERE id = ?1 AND (role != 'builder' OR (SELECT count(*) FROM admins WHERE role = 'builder') > 1)", [id])
@@ -475,7 +488,9 @@ pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<
             if n > 0 {
                 // What their assistant was in the middle of ends with them.
                 theirs.iter().for_each(|t| app.chat.reset(t));
-                // The number may be given to the next administrator: no browser of this one's is theirs.
+                // The number may be given to the next administrator: no browser of this one's is theirs, and no
+                // chat app paired with this one speaks as them.
+                crate::channels::link::end(app, &conn, &apps);
                 crate::auth::forget_devices(&conn, &format!("admin:{id}")).map_err(db)?;
             }
             let exists = conn.query_row("SELECT 1 FROM admins WHERE id = ?1", [id], |_| Ok(())).optional().map_err(db)?.is_some();

@@ -49,10 +49,17 @@ fn set(p: &Mutex<Pending>, stage: &'static str, note: &str) {
 pub async fn begin(app: &Shared, admin: i64) -> Result<(), String> {
     let login = weixin::Login::start().await?;
     let svg = super::qr_svg(&login.show)?;
+    let stamp = stamp(&app.read(), admin);
     let p = Arc::new(Mutex::new(Pending { svg, stage: "wait", note: String::new(), pin: None, rev: 1, began: Instant::now() }));
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(who(app, admin), p.clone());
-    tokio::spawn(follow(app.clone(), admin, p, login));
+    tokio::spawn(follow(app.clone(), admin, p, login, stamp));
     Ok(())
+}
+
+/// What an account is known by at this moment: gone with the account, different after a new password.
+fn stamp(conn: &crate::db::Connection, admin: i64) -> Option<String> {
+    use crate::db::OptionalExtension;
+    conn.query_row("SELECT password_hash FROM admins WHERE id = ?1", [admin], |r| r.get(0)).optional().ok().flatten()
 }
 
 /// The admin's sign-in as a page shows it: the drawn code, the stage and what went wrong.
@@ -84,7 +91,7 @@ pub fn dismiss(app: &App, admin: i64) {
 
 /// Follows a sign-in to its end: asks how the scan is going, passes on digits the admin typed, and keeps the
 /// connection once the phone confirms.
-async fn follow(app: Shared, admin: i64, p: Arc<Mutex<Pending>>, mut login: weixin::Login) {
+async fn follow(app: Shared, admin: i64, p: Arc<Mutex<Pending>>, mut login: weixin::Login, began_as: Option<String>) {
     let began = Instant::now();
     // Put away, or replaced by a newer one: nobody is looking at this one any more.
     let dropped = |p: &Arc<Mutex<Pending>>| !pending(&app, admin).is_some_and(|now| Arc::ptr_eq(&now, p));
@@ -123,7 +130,17 @@ async fn follow(app: Shared, admin: i64, p: Arc<Mutex<Pending>>, mut login: weix
                 }
                 let secret = json!({ "token": account.token, "bot_id": account.bot_id, "base_url": account.base_url, "cursor": "" });
                 let (a, peer) = (app.clone(), account.user_id.clone());
-                let made = tokio::task::spawn_blocking(move || link::create(&a.conn(), Kind::Weixin, admin, &peer, &secret)).await.unwrap_or_else(|e| Err(e.to_string()));
+                // A sign-in begun before the account was removed or given a new password is not finished after
+                // it: whoever began it may be the one the new password was meant to keep out.
+                let made = tokio::task::spawn_blocking(move || {
+                    let conn = a.conn();
+                    if began_as.is_none() || stamp(&conn, admin) != began_as {
+                        return Err("这个账号的密码在扫码期间改过了，或者账号已经不在了，所以没有连接。请重新点一次「连接微信」。".to_string());
+                    }
+                    link::create(&conn, Kind::Weixin, admin, &peer, &secret)
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
                 return match made {
                     Ok(id) => {
                         link::start(&app, id);
