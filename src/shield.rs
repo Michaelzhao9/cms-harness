@@ -166,17 +166,20 @@ struct Client {
     level: u32,
     /// Addresses it asked for this window that are not there.
     misses: u32,
+    /// Requests with a key, counted apart from `hits`: an agent at work from an address does not use up what a
+    /// person browsing from the same address may ask for.
+    keyed: u32,
 }
 
 impl Client {
     fn new(now: Instant) -> Client {
-        Client { since: now, seen: now, logged: None, hits: 0, assets: 0, pages: 0, strikes: 0, out_until: None, struck: false, records: 0, level: BITS, misses: 0 }
+        Client { since: now, seen: now, logged: None, hits: 0, assets: 0, pages: 0, strikes: 0, out_until: None, struck: false, records: 0, level: BITS, misses: 0, keyed: 0 }
     }
 
     /// A new window once the last one is over.
     fn roll(&mut self, now: Instant) {
         if now.saturating_duration_since(self.since) >= WINDOW {
-            (self.since, self.hits, self.assets, self.pages, self.struck, self.records, self.misses) = (now, 0, 0, 0, false, 0, 0);
+            (self.since, self.hits, self.assets, self.pages, self.struck, self.records, self.misses, self.keyed) = (now, 0, 0, 0, false, 0, 0, 0);
         }
     }
 }
@@ -438,7 +441,7 @@ impl Shield {
             // A preview reloads a whole page with all its files after every change: room for that, and still a
             // bound on what one address can make the server look up.
             Class::Own => (&mut c.assets, per_minute.saturating_mul(ASSETS).saturating_mul(OWN)),
-            Class::Keyed => (&mut c.hits, per_minute.saturating_mul(5)),
+            Class::Keyed => (&mut c.keyed, per_minute.saturating_mul(5)),
             _ => (&mut c.hits, per_minute),
         };
         *count += 1;

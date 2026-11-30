@@ -99,7 +99,8 @@ async fn the_chat_gets_the_tools_only_when_a_builder_turns_them_on() {
         tool("2", "fetch_page", json!({ "url": format!("{base}/search?q=x") })),
         done("查好了"),
     ]);
-    cms_harness::chat::start(app.clone(), &admin(), "查一下釉色".into(), vec![], None).unwrap();
+    // The address is the admin's own: the assistant opens only what they or a search gave it (tests/chat_publish.rs).
+    cms_harness::chat::start(app.clone(), &admin(), format!("查一下釉色，再看看 {base}/search?q=x 这一页"), vec![], None).unwrap();
     idle(&app).await;
     let seen = m.seen.lock().unwrap();
     let (tools, _, system) = &seen[1];

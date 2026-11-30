@@ -225,7 +225,8 @@ pub fn message(url: &str, secret: Option<&str>, site: &str, event: &str, text: &
             m
         }
         "slack" | "gchat" => plain(json!({ "text": headed })),
-        "discord" => plain(json!({ "content": cut(&headed, 2000) })),
+        // Discord mentions whoever the text names (`@everyone`, `@here`) unless told to mention nobody.
+        "discord" => plain(json!({ "content": cut(&headed, 2000), "allowed_mentions": { "parse": [] } })),
         "telegram" => {
             // The chat is named in the address the builder pasted; the API wants it beside the text.
             let chat = query("chat_id");
@@ -328,6 +329,8 @@ async fn post(kind: &str, url: &str, m: Message) -> Result<(), String> {
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("cms-harness")
+        // Straight to the address that was just checked: a proxy from the environment would connect elsewhere.
+        .no_proxy()
         .resolve(&host, addr)
         .build()
         .map_err(|e| e.to_string())?;

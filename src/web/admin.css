@@ -518,6 +518,17 @@ code.secret { font-size: 13px; color: var(--ink); background: #fff; user-select:
 
 /* ---- settings: the chat model and skills ---- */
 .pair2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+/* The model form: a ChatGPT sign-in takes the place of the key and the address. */
+[data-model-form] .only-gpt, [data-model-form] .only-cc { display: none; }
+[data-model-form]:has(#m-svc option[value="chatgpt"]:checked) .only-gpt { display: block; }
+[data-model-form]:has(#m-svc option[value="chatgpt"]:checked) .no-gpt { display: none; }
+/* So does the Claude Code on this server, which is signed in from its own terminal. */
+[data-model-form]:has(#m-svc option[value="claude-code"]:checked) .only-cc { display: block; }
+[data-model-form]:has(#m-svc option[value="claude-code"]:checked) .no-cc { display: none; }
+.only-gpt > * + *, .only-cc > * + * { margin-top: 10px; }
+.plan { font-size: 13px; color: var(--muted); }
+.plan a { color: var(--ink); text-decoration: underline; }
+.plan-note p { margin-top: 6px; color: var(--ink); }
 .field-row { display: flex; gap: 8px; }
 .radios { display: flex; flex-direction: column; border-radius: 10px; box-shadow: inset 0 0 0 1px var(--rule); }
 .radio { display: flex; align-items: center; gap: 10px; padding: 10px 14px; font-size: 14px; color: var(--ink); border-bottom: 1px solid rgba(0, 0, 0, .06); }

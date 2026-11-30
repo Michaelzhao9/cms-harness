@@ -211,7 +211,7 @@ pub async fn env(State(app): State<Shared>, Extension(user): Extension<AdminUser
         };
         let said = |k: &str| q.iter().find(|(key, _)| key == k).map(|(_, v)| v.chars().take(600).collect::<String>());
         let ctx = json!({ "ends": ends, "timers": timers, "routines": routines, "routine_runs": runs, "collections": collections,
-            "can_build": user.actor().can(crate::auth::Scope::Structure), "error": said("error"), "done": said("done").is_some() });
+            "can_build": user.actor().can(crate::auth::Scope::Structure), "error": content::said_error(&user, &q), "done": said("done").is_some() });
         Ok(Out::Page(StatusCode::OK, "env.html", content::shell(&app, &user, "env", ctx)))
     })
     .await

@@ -140,6 +140,7 @@ pub fn submit(conn: &Connection, collection: &str, data: &Value, who: &Submitter
         Submitter::Public(_) => None,
     };
     let doc = clean(&def, fill_defaults(&def, normalize(&def, &json!({}), data)?)?);
+    crate::media::own_files(conn, &doc.to_string(), None, owner)?;
     if let Some(rule) = &def.access.create_rule {
         let member = match who {
             Submitter::Member(id) => crate::members::by_id(conn, *id).map(|m| crate::members::member_json(&m)),
@@ -368,6 +369,11 @@ pub fn update(conn: &Connection, collection: &str, id: i64, data: &Value, who: &
     }
     let (def, text, old, draft, member, key, actor) = permitted(conn, collection, id, who, "修改", |a| a.update.as_deref(), Some(data))?;
     let doc = clean(&def, normalize(&def, &old, data).map_err(|e| (Refusal::Invalid, e))?);
+    let by = match who {
+        Submitter::Member(id) => Some(*id),
+        Submitter::Public(_) => None,
+    };
+    crate::media::own_files(conn, &doc.to_string(), Some(&text), by).map_err(|e| (Refusal::Invalid, e))?;
     // Again on what will really be stored: cleaning may have changed a value the rule looks at.
     let rule = def.access.update.as_deref().unwrap_or("none");
     if !crate::rules::allows(conn, &def, rule, member.as_ref(), id, Some(&doc)).map_err(broken)? {

@@ -234,3 +234,31 @@ async fn what_a_form_posts_to_is_the_servers_own_address_in_every_language() {
     assert_eq!(s, StatusCode::OK, "{login}");
     assert!(login.contains("action=\"/account/login\""), "{login}");
 }
+
+#[test]
+fn a_language_domain_is_a_host_name() {
+    let app = app();
+    let with = |domain: &str| json!({ "note": "x", "languages": { "list": [{ "code": "zh", "name": "中文" }, { "code": "ja", "name": "日本語", "domain": domain }] } });
+    // An export makes a folder of the domain: `..` would be the folder above the one it was told to write.
+    for bad in ["..", "a..b", ".example.jp", "example.jp.", "ex ample.jp", "example.jp\\x", "-a.jp"] {
+        assert!(err(&app, &builder(), "set_site_settings", with(bad)).contains("不是域名"), "{bad}");
+    }
+    ok(&app, &builder(), "set_site_settings", with("shop.example.jp"));
+}
+
+#[test]
+fn text_that_becomes_rich_text_is_escaped_in_every_language() {
+    let app = app();
+    languages(&app);
+    ok(&app, &builder(), "create_collection", json!({ "name": "notes", "title": "便签", "note": "建", "fields": [{ "name": "body", "title": "正文", "type": "text" }] }));
+    let id = ok(&app, &editor(), "create_record", json!({ "collection": "notes", "note": "写", "data": { "body": "1 < 2" } }))["id"].as_i64().unwrap();
+    ok(&app, &editor(), "set_translation", json!({ "id": id, "lang": "en", "note": "翻译", "data": { "body": "<img src=x onerror=alert(1)>" } }));
+    publish_all(&app);
+    ok(&app, &builder(), "update_collection", json!({ "name": "notes", "note": "改成富文本", "change_fields": [{ "name": "body", "type": "richtext" }] }));
+    publish_all(&app);
+    let live: String = app.conn().query_row("SELECT published FROM records WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+    let live: serde_json::Value = serde_json::from_str(&live).unwrap();
+    assert!(live["body"].as_str().unwrap().contains("&lt;"), "{live}");
+    let en = live["_i18n"]["en"]["body"].as_str().unwrap();
+    assert!(!en.contains("<img") && en.contains("&lt;img"), "the translation was plain text and stays text: {en}");
+}

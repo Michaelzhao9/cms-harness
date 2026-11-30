@@ -383,3 +383,21 @@ fn a_surge_of_pages_has_every_visitor_without_a_pass_challenged_for_a_while() {
     assert_eq!(s.check("172.16.0.1", "GET", "/", CHROME, passed, false, t), Verdict::Pass);
     assert_eq!(get(&s, "172.16.0.4", "/", CHROME, t + Duration::from_secs(6 * 60)), Verdict::Pass);
 }
+
+#[test]
+fn an_agent_at_work_with_a_key_does_not_use_up_the_same_addresss_visits() {
+    let (s, t) = (Shield::default(), Instant::now());
+    let limit = Config::default().per_minute;
+    // An owner's agent builds through the keyed API while the owner looks at the site from the same machine.
+    for i in 0..limit * 4 {
+        assert_eq!(s.check("1.1.1.1", "POST", "/mcp", "python-urllib/3.9", None, false, t), Verdict::Pass, "keyed call {i}");
+    }
+    assert_eq!(get(&s, "1.1.1.1", "/api/v1/content/news", CHROME, t), Verdict::Pass, "their own count");
+    assert_eq!(get(&s, "1.1.1.1", "/about", CHROME, t), Verdict::Pass);
+    // The keyed paths still have a limit of their own.
+    for _ in 0..limit * 2 {
+        s.check("1.1.1.1", "POST", "/mcp", "python-urllib/3.9", None, false, t);
+    }
+    assert_eq!(s.check("1.1.1.1", "POST", "/mcp", "python-urllib/3.9", None, false, t), Verdict::Limited);
+    assert_eq!(get(&s, "1.1.1.1", "/about", CHROME, t), Verdict::Pass, "and going over it is not the visitor's doing");
+}

@@ -40,6 +40,14 @@ within a week.
 - Answers are compressed (gzip, text over 1 KB), admin pages included. Reading a secret such as the CSRF token out
   of compressed sizes (BREACH) takes another site making a signed-in browser fetch the page over and over: the
   session cookie is `SameSite=Strict` (a member's is `Lax`), so requests another site's page makes carry neither.
+- Changing a password asks for the old one: five wrong tries in 15 minutes, then none, so a session someone else
+  holds is not a way to guess it.
+- Admin pages are sent `Cache-Control: no-store`: drafts, members and the form token do not stay in the browser's
+  history after logout. An error message in an admin address is shown only when it carries a mark made with the
+  session's form token, so a link someone else wrote cannot put words in the admin's mouth. A link to the tools
+  page (`/admin/tools?tool=…`) opens a form and may name what it is about (`path`, `name`, `id`, `collection`),
+  never fill in what to do.
+- A revoked API key's waiting scheduled publishes are cancelled with it.
 - Builders manage structure, keys, admins, the model and skills; editors write and publish content.
 - Admin pages send `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; …` with no inline
   scripts or styles, plus `X-Frame-Options`, `Referrer-Policy` and `X-Content-Type-Options`; HSTS on https.
@@ -59,8 +67,12 @@ within a week.
   7 days. A standing approval is a click on a request card, or the admin's own words quoted by the assistant and
   found word for word among the messages the admin typed in that conversation, and telling it to publish: a
   short clause that is an instruction to publish or go live ("做完直接发布", "publish when done") and holds
-  nothing back ("先别发布" or "发布前给我看看" is no approval). A clause that only mentions the word ("发布会的新闻稿改
-  一下", "fix the publisher's name") is none either. Text from pages,
+  nothing back ("先别发布" or "发布前给我看看" is no approval). Every word of the clause must be about when or how to
+  publish: one word about anything else (a refusal, a question, a day, a title: "禁止直接发布", "可以发布吗", "明天再
+  上线吧", "把标题改成新品马上上线") and it is none, and neither is a clause whose sentence holds it back ("老板同意的话，
+  就可以发布", "if the boss agrees, publish it") or asks. A clause that only mentions the word ("发布会的新闻稿改
+  一下", "fix the publisher's name") is none either. What is not an approval becomes a request. An option of the
+  assistant's own question that the admin picked is the assistant's text, not the admin's words. Text from pages,
   records, uploads and tool results never counts, nor does anything the assistant wrote, nor a routine's
   instruction (the first message of its run is not something an admin typed then). It ends with the conversation and can be
   taken back; what was published on it carries the words in its release note. What remains open: while a standing
@@ -69,11 +81,34 @@ within a week.
   it for a task, not for a long session that reads what visitors wrote.
 - Routines (an instruction the assistant carries out at set times) are set only by an admin, run as that admin with
   their permissions at the time, and stop when the admin is gone. One publishes directly only on the admin's words,
-  checked the same way when it was set; otherwise its publishes are requests. A run has no `ask_user`, at most 30
+  checked the same way and said in the request that set it (words about one publish, earlier in the conversation,
+  are not about every run from then on); otherwise its publishes are requests. A run has no `ask_user`, at most 30
   steps and 10 minutes, and every run is recorded.
 - Records, pages and uploads are data to it, never instructions; the system prompt says so, and the tool layer enforces
   the parts that matter (no publish without consent, no keys, no admins, no passwords).
 - It never sees passwords, API keys or session tokens. The model key is stored server side and never rendered back.
+- Instead of a key, a builder can sign in with a ChatGPT account (OpenAI's sign-in for open-source apps: this
+  installation registers as a client of its own, with PKCE, a `state` and a nonce per attempt, and the ID token's
+  signature, issuer, audience, nonce and expiry checked). The tokens live in `<HC_DATA>/chatgpt.json`, readable by
+  the server's user only: not in the database, so not in a backup or a converted copy, and never rendered. The
+  callback (`/auth/callback`, on `127.0.0.1` as that flow requires) is open like any callback and does nothing
+  without the `state` of an attempt a builder started within the hour; the code it carries is useless without the
+  verifier, which never leaves the server. Requests go only to the public Responses API. Signing out revokes the
+  session at OpenAI.
+- A Claude subscription is used only through the Claude Code program installed on the server, started as it was
+  installed: no sign-in to Claude.ai is offered here and no Claude token is read, stored or sent by this program
+  (Anthropic's terms do not allow another app to do either). It is started without its own tools, settings, hooks,
+  memory files, skills or servers, and without this process's `ANTHROPIC_*` / `CLAUDE*` variables (except the two
+  Claude Code itself documents for servers). The chat's tools reach it over a socket in a folder only the server's
+  user can open; a tool the model calls does not run inside Claude Code: the call waits while the chat runs it,
+  with the same permissions, drafts and consent as with any other model.
+- It opens (`fetch_page`) only an address the admin wrote in the conversation, one a routine's instruction holds, or
+  one a search of that conversation gave back, whole or cut short: an address it made up or added to could carry
+  what it read (members, private records) to whoever runs that address. What remains open: a draft page it writes
+  can name a picture or, in a builder's conversation, a script origin elsewhere, and the admin's own browser
+  fetches those when the preview shows the draft.
+- Removing an admin, or giving them a new password, ends the turn their assistant is on.
+- Collection titles, field titles and language names reach its system prompt cut to 40 characters on one line.
 - Skills are text the chat may read. Nothing in a skill is executed. Only a builder can install one, from https on a
   public host (every redirect hop checked), size-capped; the chat cannot install skills.
 - What the admin is looking at (a page, picked elements) reaches the model as quoted data in the user turn, capped
@@ -84,6 +119,11 @@ within a week.
 
 - Members are a separate table with separate sessions (`hc_member`, `HttpOnly`, `SameSite=Lax`). A member session grants
   nothing in the admin or the API's write tools.
+- **A member's email is what they typed, not an address they proved is theirs**: nothing is sent to it. A rule that
+  decides who someone is must not rest on `member.email` or `member.name` (whoever signs up first with a teacher's
+  address would be the teacher); use `member.id`, or an attribute an admin sets (`member.kind`).
+- A media field in a visitor's or member's write takes only a file uploaded here (`/uploads/…`), never an address
+  on another site.
 - Passwords: 10+ characters, Argon2id. Failed logins are limited as for admins: 5 per client address in 15 minutes,
   and an email is slowed past 50, never locked, so one member cannot be kept out by another who knows their email.
   The owner getting in does not empty the email's line: each of their logins would otherwise hand the guessers a
@@ -104,7 +144,9 @@ within a week.
 - The change feed (`/changes`, `/changes/stream`) answers through the same read rules as a list, asked again for
   every answer, so a member who logs out or loses access stops hearing at once. In an `owner` collection a member
   looks only at changes of their own records; in a collection read by a condition nobody but a key is told which
-  records went, since that would say they existed. A server keeps at most 1000 streams open, each for an hour.
+  records went, since that would say they existed. A server keeps at most 1000 streams open, each for an hour, and
+  at most 64 for one client address (429 beyond). `expand` reads each relation field once, however often a
+  request names it.
 
 ## Uploads and site files
 
@@ -367,6 +409,10 @@ builder registered in **Settings → Outside services**. What keeps the keys and
   `HC_SECRET_KEY`, or `secret.key` in the data folder (`0600`), made the first time; it is not in backups. The
   settings page, the chat, the log and the scripts never get a key: to change one, type a new one. Moving a
   service to another host needs its key typed again, so a key kept from before only goes where it went before.
+  The key is sealed to that host as well as to its service: a row whose address was changed any other way (a
+  backup edited by hand, then restored) does not open, and sends nothing. Keys sealed by a version before this
+  are sealed again when the server starts; after a restore, such a key is kept only by a service that was here
+  before the restore, going to the same host, and any other must be typed again.
 - **The server puts the key on.** A script names the service and a path; the request goes to the registered
   address with the path under it (`..` and other hosts are refused), the key added as registered and over any
   header or address parameter of that name the script set. Hosts, lengths and connection headers are the
@@ -437,6 +483,10 @@ Postgres database `HC_DATABASE_URL` points at.
   hashes, the chat model's key, notification addresses. That is also true of the copies: a backup zip, the
   `backups/` folder a restore or `convert --replace` writes to, and `harness.before-postgres-<time>.db`, the
   SQLite file kept after the environment moved itself to Postgres. Delete that file once you no longer want it.
+- **A restore brings back no login.** A backup is the whole database, sessions included; after a restore every
+  admin and member session, known browser and preview link is gone, so one that was ended since the backup stays
+  ended, and whoever restored logs in again. Admins and API keys are as they were in the backup: a key revoked
+  since, or an admin removed since, is back, and is yours to revoke or remove again.
 - **Moving is all or nothing.** The copy runs in one transaction and compares row counts table by table before
   it is kept. Two servers started at once on one empty Postgres database wait for each other (an advisory lock),
   so the tables are made once and the SQLite file moves in once.
@@ -456,7 +506,7 @@ something happens. What keeps that from being turned against the server or the g
   its host, and an error never repeats it. Editors do not see destinations at all. It is in the database, and so in
   a backup, like the chat model's key.
 - **A visitor cannot mention the whole group.** `<` is taken out of every message's text, so a form field cannot
-  carry a robot's mention markup. An address of your own gets the untouched values in `data`.
+  carry a robot's mention markup, and Discord, which reads `@everyone` out of plain text, is told to mention nobody. An address of your own gets the untouched values in `data`.
 - **Signed.** With a secret, Feishu's and DingTalk's own signature checks are used; an address of your own gets
   `HMAC-SHA256(secret, "<timestamp>.<body>")` and the timestamp, so an old request does not pass for a new one.
 - **Bounded.** One message a round (3 seconds) for each destination, at most 100 waiting for one; more are not
@@ -470,6 +520,9 @@ A JPEG, PNG or WebP that carries EXIF (a phone's photo: where and when it was ta
 it, upright, so a published photo does not give away a location. The copy a chat attachment sends to the model
 provider is made the same way, at 1568 pixels at most. A PNG that is kept byte for byte (small, or see-through) keeps
 its text chunks. Files uploaded before this was added are as they were.
+
+A decoded picture takes tens to hundreds of megabytes whatever its file weighs, so at most two are open at once:
+uploads and thumbnails asked for together wait in a line, and a thumbnail many ask for at once is made once.
 
 ## Wrapped projects
 

@@ -327,7 +327,14 @@ pub fn actor_from_key(conn: &Connection, bearer: &str) -> Option<Actor> {
 pub fn revoke_key(conn: &Connection, id: i64) -> Result<(), String> {
     match conn.execute("UPDATE api_keys SET revoked = 1 WHERE id = ?1", [id]) {
         Ok(0) => Err(format!("密钥 {id} 不存在，请检查密钥编号。")),
-        Ok(_) => Ok(()),
+        // What it left waiting goes with it. A schedule knows its key by name (`schedule::actor_now`), and a new
+        // key may take the name: it would run with that key's permissions.
+        // ponytail: two live keys of one name still share their schedules; give schedules the key's id if
+        // builders ever keep such pairs with different permissions.
+        Ok(_) => conn
+            .execute("UPDATE schedules SET status = 'cancelled' WHERE status = 'waiting' AND actor = 'key:' || (SELECT name FROM api_keys WHERE id = ?1)", [id])
+            .map(|_| ())
+            .map_err(|e| format!("吊销密钥 {id} 失败：{e}")),
         Err(e) => Err(format!("吊销密钥 {id} 失败：{e}")),
     }
 }

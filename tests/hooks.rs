@@ -267,7 +267,8 @@ fn many_services_each_get_the_message_in_their_own_shape() {
 
     assert_eq!(body("https://oapi.dingtalk.com/robot/send?access_token=abc"), json!({"msgtype": "text", "text": {"content": headed}}));
     assert_eq!(body("https://hooks.slack.com/services/T0/B0/xyz"), json!({"text": headed}));
-    assert_eq!(body("https://discord.com/api/webhooks/123/abc"), json!({"content": headed}));
+    // Discord mentions whoever the text names (`@everyone`) unless told to mention nobody.
+    assert_eq!(body("https://discord.com/api/webhooks/123/abc"), json!({"content": headed, "allowed_mentions": {"parse": []}}));
     assert_eq!(body("https://chat.googleapis.com/v1/spaces/AAA/messages?key=k&token=t"), json!({"text": headed}));
     let bark = m("https://api.day.app/devicekey/", None);
     assert_eq!(serde_json::from_str::<Value>(&bark.body).unwrap(), json!({"device_key": "devicekey", "title": "青山中学", "body": "「留言」有一条新提交"}));

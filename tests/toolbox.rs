@@ -81,3 +81,15 @@ async fn the_forms_run_as_the_admin_and_no_further() {
     assert_ne!(status, StatusCode::OK);
     assert!(ok(&app, &reader(), "list_ends", json!({})).to_string().matches("\"name\"").count() <= 1, "no surface was made");
 }
+
+#[tokio::test]
+async fn a_link_opens_a_form_and_names_what_it_is_about_but_writes_nothing_into_it() {
+    let app = app();
+    let s = admin_session(&app, "builder").await;
+    // A link someone left in the site's content: one press of the button would otherwise run it as written.
+    let (_, _, page) = get_with(&app, "/admin/tools?tool=write_site_file&path=index.html&content=PLANTED&note=PLANTED", Some(&s.0)).await;
+    assert!(page.contains("id=\"t-write_site_file\" name=\"tool\" open") && page.contains("value=\"index.html\""), "{page}");
+    assert!(!page.contains("PLANTED"), "what to write and why are the person's to type");
+    let (_, _, page) = get_with(&app, "/admin/tools?tool=publish&note=PLANTED", Some(&s.0)).await;
+    assert!(!page.contains("PLANTED"));
+}

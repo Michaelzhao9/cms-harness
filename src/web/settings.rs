@@ -6,7 +6,7 @@ use super::admin::MARKS;
 use super::content::{self, Out, Posted};
 use super::session::{self, AdminUser};
 use crate::auth::{self, Scope};
-use crate::{llm, skills, App, Shared};
+use crate::{chatgpt, llm, skills, App, Shared};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -23,7 +23,7 @@ const LAST_BUILDER: &str = "至少要留一位搭建者（builder）：请先添
 
 /// The chat model section: the environment's setting (read-only) or what a builder saved, the services to pick
 /// from, and the models a detect found. The key is never read into the page, only whether one is saved.
-fn model_section(app: &App, form: &ModelForm) -> Value {
+fn model_section(app: &App, form: &ModelForm, builder: bool) -> Value {
     let provider = |p: llm::Provider| if p == llm::Provider::Anthropic { "Anthropic" } else { "兼容 OpenAI 的接口" };
     if let Some(env) = app.env_model.get() {
         return json!({ "env": { "provider": provider(env.provider), "model": env.model, "base_url": env.base_url, "key_set": env.api_key.is_some() } });
@@ -40,8 +40,44 @@ fn model_section(app: &App, form: &ModelForm) -> Value {
         "model": model,
         "key_set": saved.as_ref().is_some_and(|(_, s)| s.api_key.is_some()),
         "saved": saved.is_some(),
+        "chatgpt": chatgpt_section(app, builder),
         "models": form.models.as_ref().map(|list| list.iter().map(|m| json!({ "id": m.id, "name": m.name,
             "on": chosen.as_deref() == Some(m.id.as_str()) || (chosen.is_none() && m.id == model) })).collect::<Vec<_>>()),
+    })
+}
+
+/// Where a ChatGPT sign-in comes back to by itself: this server, when the browser reaches it on this computer
+/// (the callback is always `127.0.0.1`, on whichever computer the browser runs).
+// ponytail: decided by the address the server was started with. A local server whose admin lives on another
+// address of its own still comes back here, signed in, and shows the sign-in page first.
+fn chatgpt_returns_here(app: &App) -> Option<String> {
+    let origin = reqwest::Url::parse(&app.origin).ok()?;
+    let local = origin.scheme() == "http" && matches!(origin.host_str()?, "127.0.0.1" | "localhost");
+    local.then(|| format!("http://127.0.0.1:{}{}", origin.port_or_known_default().unwrap_or(80), chatgpt::CALLBACK))
+}
+
+/// The ChatGPT sign-in as the model section shows it: who is signed in, or the link that starts one. The link is
+/// the same one for as long as its attempt is young, so the page can be opened again while the person is away.
+fn chatgpt_section(app: &App, builder: bool) -> Value {
+    let login = chatgpt::load(&app.data_dir);
+    let here = chatgpt_returns_here(app);
+    let url = (builder && !login.signed_in() && app.env_model.get().is_none())
+        .then(|| {
+            let mut attempt = app.chatgpt.lock().unwrap_or_else(|e| e.into_inner());
+            if !attempt.pending.as_ref().is_some_and(chatgpt::Pending::fresh) {
+                attempt.pending = chatgpt::start(&app.data_dir, here.clone().unwrap_or_else(|| chatgpt::ELSEWHERE.into())).ok();
+            }
+            attempt.pending.as_ref().map(|p| p.url.clone())
+        })
+        .flatten();
+    json!({
+        "signed_in": login.signed_in(),
+        "email": login.email,
+        // Signed out of an account this installation is still registered with: the next sign-in returns to it.
+        "known": !login.signed_in() && login.client_id.is_some(),
+        "url": url,
+        "returns_here": here.is_some(),
+        "usage_url": chatgpt::USAGE_URL,
     })
 }
 
@@ -190,7 +226,7 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
         "keys": keys,
         "builder": builder,
         "new_key": extra.new_key.map(|(name, key)| json!({ "name": name, "key": key })),
-        "model": model_section(app, &extra.model),
+        "model": model_section(app, &extra.model, builder),
         "skills": skill_list(app),
         "notes": extra.notes.unwrap_or_else(|| notes["text"].as_str().unwrap_or_default().to_string()),
         "notes_status": notes["status"],
@@ -253,19 +289,22 @@ pub(super) fn subdomains_saved(app: &App, user: &AdminUser) -> Result<Out, Out> 
 
 pub async fn page(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
     let saved = q.into_iter().find(|(k, _)| k == "saved").map(|(_, v)| v).unwrap_or_default();
-    content::blocking(move || settings_page(&app, &user, Extra { saved, ..Default::default() })).await
+    // A ChatGPT sign-in that came back by itself and failed says why here, once.
+    let error = if saved == "chatgpt-failed" { app.chatgpt.lock().unwrap_or_else(|e| e.into_inner()).failed.take() } else { None };
+    content::blocking(move || settings_page(&app, &user, Extra { saved, open: error.as_ref().map(|_| "s-model"), error, ..Default::default() })).await
 }
 
 /// Reads and checks the form, then the role, then runs `f`. Every answer is `no-store`: some carry a secret.
 async fn handle(app: Shared, user: AdminUser, req: Request, builder_only: bool, f: impl FnOnce(&App, &AdminUser, Posted) -> Result<Out, Out> + Send + 'static) -> Response {
     let row = row_of(req.uri().path());
+    // Before the body is read: a restore may be a gigabyte, and an editor's is not held in memory to be refused.
+    if builder_only && user.role != "builder" {
+        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有搭建者（builder）可以改这项设置。", user.email)).into_response();
+    }
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
     };
-    if builder_only && user.role != "builder" {
-        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有搭建者（builder）可以改这项设置。", user.email)).into_response();
-    }
     let mut resp = content::blocking(move || at_row(f(&app, &user, posted), row)).await;
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
@@ -384,7 +423,13 @@ pub async fn reset_admin(State(app): State<Shared>, Extension(user): Extension<A
             let conn = app.conn();
             match conn.query_row("SELECT email, role FROM admins WHERE id = ?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional().map_err(db)? {
                 // The role is the stored one, never the form's.
-                Some((email, role)) => auth::create_admin(&conn, &email, &role, None).map(|p| (email, p)),
+                Some((email, role)) => {
+                    let theirs = session::tokens_of(&conn, id);
+                    auth::create_admin(&conn, &email, &role, None).map(|p| {
+                        theirs.iter().for_each(|t| app.chat.reset(t));
+                        (email, p)
+                    })
+                }
                 None => Err(format!("管理员 {id} 不存在：请刷新页面。")),
             }
         };
@@ -413,11 +458,14 @@ pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<
         }
         let removed = {
             let conn = app.conn();
+            let theirs = session::tokens_of(&conn, id);
             // One statement, so two removals at once cannot both pass the count.
             let n = conn
                 .execute("DELETE FROM admins WHERE id = ?1 AND (role != 'builder' OR (SELECT count(*) FROM admins WHERE role = 'builder') > 1)", [id])
                 .map_err(db)?;
             if n > 0 {
+                // What their assistant was in the middle of ends with them.
+                theirs.iter().for_each(|t| app.chat.reset(t));
                 // The number may be given to the next administrator: no browser of this one's is theirs.
                 crate::auth::forget_devices(&conn, &format!("admin:{id}")).map_err(db)?;
             }
@@ -477,9 +525,13 @@ fn form_settings(app: &App, posted: &Posted) -> Result<(String, llm::Settings), 
     let id = posted.one("preset");
     let p = llm::preset(id).ok_or("不认识这个模型服务。")?;
     let base_url = Some(posted.one("base_url").trim()).filter(|u| !u.is_empty()).unwrap_or(p.base_url).trim_end_matches('/').to_string();
+    // A ChatGPT sign-in pays for one API only: the address is not the form's to choose.
+    let base_url = if p.provider == llm::Provider::ChatGpt { chatgpt::api_url() } else { base_url };
     let typed = Some(posted.one("key").trim()).filter(|k| !k.is_empty()).map(str::to_string);
     let saved = llm::load_saved(&app.conn())?.map(|(_, s)| s);
     let api_key = match (typed, saved) {
+        // A sign-in, not a key: `detect_models` puts its token here for the one request.
+        _ if matches!(p.provider, llm::Provider::ChatGpt | llm::Provider::ClaudeCode) => None,
         (Some(k), _) => Some(k),
         (None, Some(s)) if s.api_key.is_some() && s.base_url != base_url => return Err(NEW_URL_NEEDS_KEY.into()),
         (None, s) => s.and_then(|s| s.api_key),
@@ -501,11 +553,14 @@ pub async fn save_model(State(app): State<Shared>, Extension(user): Extension<Ad
             Ok(s) => s,
             Err(e) => return refuse(e),
         };
+        if settings.provider == llm::Provider::ChatGpt && !chatgpt::load(&app.data_dir).signed_in() {
+            return refuse("请先点「Continue with ChatGPT」登录，再保存。".into());
+        }
         let model = Some(posted.one("model_name").trim()).filter(|m| !m.is_empty()).unwrap_or(posted.one("model"));
         let saved = llm::save(&app.conn(), &preset, &settings.base_url, model, settings.api_key.as_deref());
         match saved {
             Ok(s) => {
-                app.set_model(s.client());
+                app.set_model(s.client(&app.data_dir));
                 Ok(Out::Go("/admin/settings?saved=model#s-model".into()))
             }
             Err(e) => refuse(e),
@@ -529,7 +584,13 @@ pub async fn detect_models(State(app): State<Shared>, Extension(user): Extension
         Err(ENV_MODEL.to_string())
     } else {
         match tokio::task::spawn_blocking(move || form_settings(&a, &posted)).await.unwrap_or_else(|e| Err(e.to_string())) {
-            Ok((_, settings)) => llm::list_models(&settings).await,
+            Ok((_, mut settings)) => {
+                let token = if settings.provider == llm::Provider::ChatGpt { chatgpt::access_token(&app.data_dir).await.map(Some) } else { Ok(settings.api_key.take()) };
+                match token {
+                    Ok(key) => llm::list_models(&llm::Settings { api_key: key, ..settings }).await,
+                    Err(e) => Err(e),
+                }
+            }
             Err(e) => Err(e),
         }
     };
@@ -540,6 +601,110 @@ pub async fn detect_models(State(app): State<Shared>, Extension(user): Extension
     .await;
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
+}
+
+// ---- signing in with ChatGPT ----
+
+/// Finishes the sign-in the callback belongs to and makes it the chat's model: the model chosen for it before,
+/// or the first the account lists. True when this is the first time, so the page can say what it means once.
+async fn chatgpt_done(app: &Shared, cb: chatgpt::Callback) -> Result<bool, String> {
+    let pending = app.chatgpt.lock().unwrap_or_else(|e| e.into_inner()).pending.take_if(|p| p.is(&cb.state));
+    let pending = pending.ok_or("这次登录对不上（或者等得太久了）：请重新点一次「Continue with ChatGPT」。")?;
+    let mut login = chatgpt::finish(&app.data_dir, pending, cb).await?;
+    let token = chatgpt::access_token(&app.data_dir).await?;
+    let base_url = chatgpt::api_url();
+    let models = llm::list_models(&llm::Settings { provider: llm::Provider::ChatGpt, api_key: Some(token), model: String::new(), base_url: base_url.clone() }).await?;
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = a.conn();
+        let kept = llm::load_saved(&conn)?.filter(|(preset, _)| preset == "chatgpt").map(|(_, s)| s.model);
+        let model = kept.or_else(|| models.first().map(|m| m.id.clone())).unwrap_or_default();
+        let settings = llm::save(&conn, "chatgpt", &base_url, &model, None)?;
+        a.set_model(settings.client(&a.data_dir));
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let first = !login.welcomed;
+    if first {
+        login.welcomed = true;
+        chatgpt::save(&app.data_dir, &login)?;
+    }
+    Ok(first)
+}
+
+fn chatgpt_saved(first: bool) -> &'static str {
+    if first { "/admin/settings?saved=chatgpt-first#s-model" } else { "/admin/settings?saved=chatgpt#s-model" }
+}
+
+/// `GET /auth/callback`: where OpenAI sends the browser back when it runs on this server's own computer. Open to
+/// anyone, as a callback is, and worth nothing without the `state` of the attempt a builder started; any other
+/// request for this address is the site's.
+pub async fn chatgpt_callback(State(app): State<Shared>, req: Request) -> Response {
+    let cb = chatgpt::Callback::pasted(req.uri().query().unwrap_or_default());
+    if !app.chatgpt.lock().unwrap_or_else(|e| e.into_inner()).pending.as_ref().is_some_and(|p| p.is(&cb.state)) {
+        return super::site::serve(State(app), req).await;
+    }
+    let to = match chatgpt_done(&app, cb).await {
+        Ok(first) => chatgpt_saved(first).to_string(),
+        Err(e) => {
+            app.chatgpt.lock().unwrap_or_else(|e| e.into_inner()).failed = Some(e);
+            "/admin/settings?saved=chatgpt-failed#s-model".into()
+        }
+    };
+    // Back to the address the admin is signed in at, which need not be the `127.0.0.1` the callback came to.
+    let mut resp = Redirect::to(&format!("{}{to}", app.origin.trim_end_matches('/'))).into_response();
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// The form's check, the builder's role, then `f`: the ChatGPT forms' work waits on OpenAI, so it is not `handle`'s.
+async fn chatgpt_form<F: std::future::Future<Output = Result<String, String>>>(app: Shared, user: AdminUser, req: Request, f: impl FnOnce(Shared, Posted) -> F) -> Response {
+    let posted = match content::checked(&user, req).await {
+        Ok(p) => p,
+        Err(o) => return o.into_response(),
+    };
+    if user.role != "builder" {
+        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有搭建者（builder）可以改这项设置。", user.email)).into_response();
+    }
+    let done = if app.env_model.get().is_some() { Err(ENV_MODEL.to_string()) } else { f(app.clone(), posted).await };
+    let mut resp = content::blocking(move || match done {
+        Ok(to) => Ok(Out::Go(to)),
+        Err(e) => settings_page(&app, &user, Extra { error: Some(e), open: Some("s-model"), model: ModelForm { preset: Some("chatgpt".into()), ..Default::default() }, ..Default::default() }),
+    })
+    .await;
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// The address the browser stopped at, pasted in: how a sign-in comes back to a server on another computer.
+pub async fn chatgpt_finish(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+    chatgpt_form(app, user, req, |app, posted| async move {
+        let pasted = posted.one("pasted").trim().to_string();
+        if pasted.is_empty() {
+            return Err("请把登录后浏览器地址栏里的那一整行地址粘贴进来。".into());
+        }
+        chatgpt_done(&app, chatgpt::Callback::pasted(&pasted)).await.map(|first| chatgpt_saved(first).to_string())
+    })
+    .await
+}
+
+pub async fn chatgpt_sign_out(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+    chatgpt_form(app, user, req, |app, _| async move {
+        let confirmed = chatgpt::sign_out(&app.data_dir).await?;
+        Ok(format!("/admin/settings?saved={}#s-model", if confirmed { "chatgpt-out" } else { "chatgpt-out-unsure" }))
+    })
+    .await
+}
+
+/// Forgets the account, so the next sign-in can be with another one.
+pub async fn chatgpt_forget(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+    chatgpt_form(app, user, req, |app, _| async move {
+        chatgpt::forget(&app.data_dir)?;
+        app.chatgpt.lock().unwrap_or_else(|e| e.into_inner()).pending = None;
+        Ok("/admin/settings?saved=chatgpt-other#s-model".to_string())
+    })
+    .await
 }
 
 // ---- skills ----

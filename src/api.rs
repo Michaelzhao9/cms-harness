@@ -129,8 +129,7 @@ async fn submit(State(app): State<Shared>, Path(c): Path<String>, peer: Option<a
             crate::access::Viewer::Member(id) => crate::access::Submitter::Member(id),
             _ => crate::access::Submitter::Public(client),
         };
-        let member = match who { crate::access::Submitter::Member(id) => Some(id), _ => None };
-        crate::media::check_sent(&app, &conn, &c, &data, member)?;
+        crate::media::check_sent(&app, &conn, &c, &data)?;
         crate::access::submit(&conn, &c, &data, &who)
     })
     .await;
@@ -163,8 +162,7 @@ async fn change(State(app): State<Shared>, Path((c, id)): Path<(String, String)>
     let data = Value::Object(data);
     let a = app.clone();
     written(app, id, peer, h, move |conn, id, who| {
-        let member = match who { crate::access::Submitter::Member(id) => Some(*id), _ => None };
-        crate::media::check_sent(&a, conn, &c, &data, member).map_err(|e| (crate::access::Refusal::Invalid, e))?;
+        crate::media::check_sent(&a, conn, &c, &data).map_err(|e| (crate::access::Refusal::Invalid, e))?;
         crate::access::update(conn, &c, id, &data, who, expect)
     })
     .await
@@ -406,16 +404,42 @@ fn feed_blocking(conn: &Connection, name: &str, params: &[(String, String)], vie
 /// Live streams open at once, on this server.
 static STREAMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const MAX_STREAMS: usize = 1000;
+/// And how many of them one client may hold (an address, as the shield counts it): as many as the connections an
+/// address may have open, so one client cannot take every slot and a classroom behind one address still fits.
+const MAX_STREAMS_EACH: usize = 64;
+static STREAMS_OF: std::sync::Mutex<std::collections::BTreeMap<String, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// How often a stream looks for changes, and how long one stays open before the browser is made to come again.
 const STREAM_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 const STREAM_LIFE: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// One of `STREAMS`, given back when the stream ends.
-struct Slot;
+struct Slot(String);
+
+impl Slot {
+    /// A slot for `client`, unless the server or the client has none left.
+    fn take(client: String) -> Option<Slot> {
+        use std::sync::atomic::Ordering;
+        let mut each = STREAMS_OF.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = each.get(&client).copied().unwrap_or(0);
+        if mine >= MAX_STREAMS_EACH || STREAMS.load(Ordering::Relaxed) >= MAX_STREAMS {
+            return None;
+        }
+        STREAMS.fetch_add(1, Ordering::Relaxed);
+        each.insert(client.clone(), mine + 1);
+        Some(Slot(client))
+    }
+}
 
 impl Drop for Slot {
     fn drop(&mut self) {
         STREAMS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        let mut each = STREAMS_OF.lock().unwrap_or_else(|e| e.into_inner());
+        match each.get_mut(&self.0) {
+            Some(n) if *n > 1 => *n -= 1,
+            _ => {
+                each.remove(&self.0);
+            }
+        }
     }
 }
 
@@ -436,17 +460,15 @@ struct Following {
 /// out, or whose access went, gets an `error` event and the stream ends.
 // ponytail: each stream asks the database once a second; have one watcher per server wake the streams of a
 // collection that changed if thousands are ever open at once.
-async fn stream(State(app): State<Shared>, Path(c): Path<String>, Query(mut p): Params, h: HeaderMap) -> Response {
+async fn stream(State(app): State<Shared>, Path(c): Path<String>, Query(mut p): Params, peer: Peer, h: HeaderMap) -> Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
     use futures_util::StreamExt;
-    use std::sync::atomic::Ordering;
-    if STREAMS.fetch_add(1, Ordering::Relaxed) >= MAX_STREAMS {
-        STREAMS.fetch_sub(1, Ordering::Relaxed);
-        let mut resp = error_response(StatusCode::SERVICE_UNAVAILABLE, "现在开着的实时连接太多了：过一会儿再连，或者用 changes 定时来取。".into());
+    let client = crate::web::client_key(&h, peer.map(|axum::Extension(axum::extract::ConnectInfo(a))| a), crate::web::trust_proxy());
+    let Some(slot) = Slot::take(client) else {
+        let mut resp = error_response(StatusCode::TOO_MANY_REQUESTS, "现在开着的实时连接太多了：过一会儿再连，或者用 changes 定时来取。".into());
         resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
         return resp;
-    }
-    let slot = Slot;
+    };
     if let Some(at) = h.get("last-event-id").and_then(|v| v.to_str().ok()).filter(|v| v.parse::<i64>().is_ok()) {
         p.retain(|(k, _)| k != "after");
         p.push(("after".into(), at.to_string()));

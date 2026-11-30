@@ -215,6 +215,7 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
     // Before the writer is taken: a run on a reader that goes on to write waits for the writer, and is waited for.
     let _closed = (app.conn().engine() == Engine::Sqlite).then(|| app.pause_readers());
     let mut conn = app.conn();
+    let went_to = crate::services::hosts(&conn);
     let saved = match safety_copy(&conn, &app.data_dir) {
         Ok(p) => p,
         Err(e) => {
@@ -235,10 +236,16 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
         }
         swapped?;
     }
+    // A backup is the whole database, logins included. None comes back: a session that was ended since, a browser
+    // an account was known by, a preview link. Whoever restored logs in again, like everyone else.
+    conn.execute_batch("DELETE FROM admin_sessions; DELETE FROM member_sessions; DELETE FROM known_devices; DELETE FROM preview_tokens; DELETE FROM login_attempts;")
+        .map_err(|e| format!("恢复后清理登录失败：{e}"))?;
+    // Nor does a key go anywhere it did not go before (`services::bind_keys`).
+    crate::services::bind_keys(&conn, &app.data_dir, Some(&went_to))?;
     app.cache.clear();
     crate::changes::sync_all_indexes(&conn)?;
     if let Some(settings) = crate::llm::effective(&conn) {
-        app.set_model(settings.client());
+        app.set_model(settings.client(&app.data_dir));
     }
     Ok(saved)
 }

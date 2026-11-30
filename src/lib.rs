@@ -14,6 +14,8 @@ pub mod routines;
 pub mod rules;
 pub mod site;
 pub mod llm;
+pub mod chatgpt;
+pub mod claude_code;
 pub mod chat;
 pub mod skills;
 pub mod websearch;
@@ -75,6 +77,8 @@ pub struct App {
     pub old_admin_until: Mutex<Option<Instant>>,
     /// The one-time answer `/_hc/ping` gives while a switch checks that the new admin address reaches us.
     pub ping_nonce: Mutex<Option<String>>,
+    /// The ChatGPT sign-in a builder has been offered and has not come back from.
+    pub chatgpt: Mutex<chatgpt::Attempt>,
     /// Rendered live pages, kept until something they read is published again.
     pub cache: cache::Cache,
     /// The admin origin saved in Settings → Address, as last read (`web::address::current`).
@@ -116,6 +120,7 @@ impl App {
             env_admin_origin: OnceLock::new(),
             old_admin_until: Mutex::new(None),
             ping_nonce: Mutex::new(None),
+            chatgpt: Mutex::default(),
             cache: cache::Cache::default(),
             fn_writes: Mutex::default(),
             service_waits: Default::default(),

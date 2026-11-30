@@ -288,7 +288,9 @@ impl Visit<'_> {
     /// not in it: that follows from the host and the path, which are, and the site's languages, a setting.
     fn cache_key(&self) -> Option<String> {
         (self.mode == Mode::Live && self.member.is_none()).then(|| {
-            let mut q: Vec<String> = self.query.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            // Each name and value spelled so that it cannot be read as two: `a=1&b=2` in one value is not `a=1`, `b=2`.
+            let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
+            let mut q: Vec<String> = self.query.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect();
             q.sort();
             format!("{}|{}|{}?{}", self.lang.code(), self.host, self.path, q.join("&"))
         })

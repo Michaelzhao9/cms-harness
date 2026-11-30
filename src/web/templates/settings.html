@@ -4,7 +4,7 @@
 {%- import "icons.html" as i %}
 {#- One row per setting: its name and what it is now. A row opens to its form, one at a time. `at` is the row
     to show open: the one just saved, the one a refused form came from, or the model on a fresh install. -#}
-{%- set from_saved = {"model": "s-model", "detected": "s-model", "web": "s-web", "skill": "s-skills", "notes": "s-notes", "name": "s-name", "langs": "s-langs", "restored": "s-backup", "password": "s-account", "address": "s-address", "subdomains": "s-ends-address", "hook": "s-hooks", "hooksent": "s-hooks", "service": "s-services"} -%}
+{%- set from_saved = {"model": "s-model", "detected": "s-model", "chatgpt": "s-model", "chatgpt-first": "s-model", "chatgpt-out": "s-model", "chatgpt-out-unsure": "s-model", "chatgpt-other": "s-model", "web": "s-web", "skill": "s-skills", "notes": "s-notes", "name": "s-name", "langs": "s-langs", "restored": "s-backup", "password": "s-account", "address": "s-address", "subdomains": "s-ends-address", "hook": "s-hooks", "hooksent": "s-hooks", "service": "s-services"} -%}
 {%- set at = open or from_saved[saved] or ("s-access" if new_key) or ("s-admins" if revealed) or ("s-model" if builder and not model.env and not model.saved) -%}
 {%- macro head(title, now, todo=false) -%}
 <span class="set-t">{{ title }}</span><span class="set-now{% if todo %} todo{% endif %}">{{ now }}</span>{{ i.icon("caret-down", 14) }}
@@ -20,6 +20,11 @@
 <summary>{{ head("对话用的模型"|t, (model.env.model if model.env else model.model) or ("还没配置"|t), not model.env and not model.saved) }}</summary>
 <div class="set-body">
 {% if saved == "model" %}<p class="note good" role="status">{{ "已保存，左边的对话马上就用它。"|t }}</p>{% endif %}
+{% if saved == "chatgpt-first" %}<div class="note good plan-note" role="status"><strong>{{ "你正在用自己的 ChatGPT 套餐"|t }}</strong><p>{{ "从现在起，对话里的请求用的是你 ChatGPT 套餐里含的用量（或额度）。用了多少、给这个应用多少上限，都在 ChatGPT 的设置里管。"|t }}</p><p><a class="btn2" href="/admin/settings#s-model">{{ "知道了"|t }}</a> <a class="txt" href="{{ model.chatgpt.usage_url }}" target="_blank" rel="noopener noreferrer">{{ "管理用量"|t }}</a></p></div>{% endif %}
+{% if saved == "chatgpt" %}<p class="note good" role="status">{{ "已用 ChatGPT 账号登录，左边的对话马上就用它。"|t }}</p>{% endif %}
+{% if saved == "chatgpt-out" %}<p class="note good" role="status">{{ "已退出 ChatGPT 账号。"|t }}</p>{% endif %}
+{% if saved == "chatgpt-out-unsure" %}<p class="note warn" role="status">{{ "已在这里退出，但没能向 OpenAI 确认。要彻底断开，请到 ChatGPT 的设置里把这个应用断开。"|t }}</p>{% endif %}
+{% if saved == "chatgpt-other" %}<p class="note good" role="status">{{ "已忘掉原来的账号：现在登录的就是新账号。"|t }}</p>{% endif %}
 {% if model.env -%}
 <dl class="facts">
 <div><dt>{{ "接口"|t }}</dt><dd>{{ model.env.provider|t }}</dd></div>
@@ -36,10 +41,29 @@
 <div class="fd"><label class="lb" for="m-svc">{{ "模型服务"|t }}</label><select class="in" id="m-svc" name="preset">
 {% for p in model.presets %}<option value="{{ p.id }}" data-url="{{ p.base_url }}"{% if p.on %} selected{% endif %}>{{ p.name|t }}</option>
 {% endfor %}</select></div>
-<div class="fd"><label class="lb" for="m-key">{{ "密钥"|t }}</label><div class="field-row"><input class="in" id="m-key" type="password" name="key" autocomplete="off" placeholder="{{ ('已保存，不显示。要换就重新填'|t) if model.key_set else ('这家服务给你的 API 密钥'|t) }}"><button type="submit" class="btn2" formaction="/admin/settings/model/detect" formnovalidate>{{ "检测"|t }}</button></div></div>
+<div class="fd no-gpt no-cc"><label class="lb" for="m-key">{{ "密钥"|t }}</label><div class="field-row"><input class="in" id="m-key" type="password" name="key" autocomplete="off" placeholder="{{ ('已保存，不显示。要换就重新填'|t) if model.key_set else ('这家服务给你的 API 密钥'|t) }}"><button type="submit" class="btn2" formaction="/admin/settings/model/detect" formnovalidate>{{ "检测"|t }}</button></div></div>
 </div>
-<div class="fd"><label class="lb" for="m-url">{{ "接口地址"|t }}<span class="req">{{ "不填就用这家服务的默认地址"|t }}</span></label><input class="in mono" id="m-url" type="url" name="base_url" value="{{ model.base_url }}" placeholder="{{ 'https://…'|t }}"></div>
-<div class="fd"><span class="lb">{{ "型号"|t }}{% if model.models %}<span class="req">{{ "检测到"|t }} {{ model.models|length }} {{ "个"|t }}</span>{% endif %}</span>
+<div class="fd only-gpt">
+{% if model.chatgpt.signed_in -%}
+<p class="plan"><strong>{{ "正在使用 ChatGPT 套餐"|t }}</strong>{% if model.chatgpt.email %} · {{ model.chatgpt.email }}{% endif %} · <a href="{{ model.chatgpt.usage_url }}" target="_blank" rel="noopener noreferrer">{{ "管理用量"|t }}</a></p>
+<div class="field-row"><button type="submit" class="btn2" formaction="/admin/settings/model/detect" formnovalidate>{{ "检测"|t }}</button><button type="submit" class="btn2" form="gpt-signout">{{ "退出登录"|t }}</button></div>
+{%- else -%}
+<p class="small">{{ "用你自己的 ChatGPT 套餐来跑对话里的请求，不用密钥。用量算在 ChatGPT 套餐（或额度）里，这套环境自己不另外收费。"|t }}</p>
+<p><a class="btn" href="{{ model.chatgpt.url }}"{% if not model.chatgpt.returns_here %} target="_blank" rel="noopener noreferrer"{% endif %}>Continue with ChatGPT</a></p>
+{% if not model.chatgpt.returns_here -%}
+<p class="small">{{ "登录完成后，浏览器会停在一个打不开的页面，这是正常的。把那个页面地址栏里的整行地址（以 http://127.0.0.1:1455 开头）复制下来，粘贴到这里："|t }}</p>
+<div class="field-row"><input class="in mono" type="text" name="pasted" form="gpt-finish" autocomplete="off" aria-label="{{ '登录后浏览器地址栏里的地址'|t }}" placeholder="http://127.0.0.1:1455/auth/callback?code=…"><button type="submit" class="btn2" form="gpt-finish">{{ "完成登录"|t }}</button></div>
+{%- endif %}
+{% if model.chatgpt.known %}<p class="small">{{ "会回到上次登录的账号"|t }}{% if model.chatgpt.email %}（{{ model.chatgpt.email }}）{% endif %}。<button type="submit" class="txt" form="gpt-forget">{{ "换一个账号"|t }}</button></p>{% endif %}
+{%- endif %}
+</div>
+<div class="fd only-cc">
+<p class="small">{{ "用这台服务器上装的 Claude Code 来跑对话，用量算在它登录的 Claude 套餐里，不用密钥。登录不在这里做：在服务器的终端里运行 claude auth login，走的是 Anthropic 自己的登录页。"|t }}</p>
+<div class="field-row"><button type="submit" class="btn2" formaction="/admin/settings/model/detect" formnovalidate>{{ "检测"|t }}</button></div>
+</div>
+<div class="fd no-gpt no-cc"><label class="lb" for="m-url">{{ "接口地址"|t }}<span class="req">{{ "不填就用这家服务的默认地址"|t }}</span></label><input class="in mono" id="m-url" type="url" name="base_url" value="{{ model.base_url }}" placeholder="{{ 'https://…'|t }}"></div>
+{#- Before a ChatGPT sign-in there is no model to choose and nothing to save: signing in picks one. #}
+<div class="fd{% if not model.chatgpt.signed_in %} no-gpt{% endif %}"><span class="lb">{{ "型号"|t }}{% if model.models %}<span class="req">{{ "检测到"|t }} {{ model.models|length }} {{ "个"|t }}</span>{% endif %}</span>
 {% if model.models -%}
 <div class="radios" role="radiogroup" aria-label="{{ '型号'|t }}">
 {% for m in model.models %}<label class="radio"><input type="radio" name="model" value="{{ m.id }}"{% if m.on %} checked{% endif %}><span class="grow">{{ m.name }}</span><code>{{ m.id }}</code></label>
@@ -49,9 +73,11 @@
 <details class="byname"{% if not model.models and not model.model %} open{% endif %}><summary class="txt">{{ "列表里没有？直接填型号名"|t }}</summary>
 <label class="sr" for="m-name">{{ "型号名"|t }}</label><input class="in mono" id="m-name" type="text" name="model_name" placeholder="{{ '比如 claude-opus-5-5'|t }}"></details>
 </div>
-<div class="actions"><button type="submit" class="btn">{{ "保存"|t }}</button><span class="small">{{ "只用接口、不用对话时，可以不配置模型。"|t }}</span></div>
+<div class="actions{% if not model.chatgpt.signed_in %} no-gpt{% endif %}"><button type="submit" class="btn">{{ "保存"|t }}</button><span class="small">{{ "只用接口、不用对话时，可以不配置模型。"|t }}</span></div>
 </form>
-{%- endif %}
+{# The ChatGPT buttons above belong to these: a form cannot sit inside the model form. #}
+{% for f in ["finish", "signout", "forget"] %}<form id="gpt-{{ f }}" method="post" action="/admin/settings/chatgpt/{{ f }}" hidden><input type="hidden" name="csrf" value="{{ csrf }}"></form>
+{% endfor %}{%- endif %}
 </div>
 </details>
 

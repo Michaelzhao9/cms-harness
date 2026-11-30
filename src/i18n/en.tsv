@@ -469,7 +469,7 @@ expand 的字段“{}”不是集合“{}”的 relation 字段：只能展开�
 集合名“{}”不合法：只能用小写字母开头，后接小写字母、数字或下划线，最长 40 个字符，且不能是保留字（id、sort、limit、offset、expand）。	Collection name “{}” is invalid: start with a lowercase letter, then lowercase letters, digits or underscores, at most 40 characters, and not a reserved word (id, sort, limit, offset, expand).
 字段名“{}”不合法：只能用小写字母开头，后接小写字母、数字或下划线，最长 40 个字符，且不能是保留字（id、sort、limit、offset、expand）。	Field name “{}” is invalid: start with a lowercase letter, then lowercase letters, digits or underscores, at most 40 characters, and not a reserved word (id, sort, limit, offset, expand).
 字段名“{}”重复：同一个集合里每个字段名只能出现一次，请改名或删除多余的字段。	Field name “{}” is repeated: each name appears once per collection. Rename or remove the extra field.
-字段“{}”的标题为空：请给它填一个人能看懂的标题。	Field “{}” has no label: give it a readable label.
+字段“{}”的标题为空（或者里面有看不见的字符）：请给它填一个人能看懂的标题。	Field “{}” has no label (or its label holds characters that cannot be seen): give it a readable label.
 字段“{}”的选项设置不对：只有 select 类型的字段能且必须填写 options（非空列表）。	Field “{}” has wrong options: only select fields take options, and they must (a non-empty list).
 字段“{}”的选项“{}”重复：请删除重复的选项。	Field “{}” repeats option “{}”: remove the duplicate.
 字段“{}”的 target“{}”不是合法的集合名：请填写目标集合的名字。	Field “{}” target “{}” is not a valid collection name.
@@ -499,7 +499,7 @@ expand 的字段“{}”不是集合“{}”的 relation 字段：只能展开�
 字段“{}”的现有值 {} 无法转换成新的类型或选项：请先修改或清空这个值，再改字段定义。	Field “{}” current value {} does not convert to the new type or options: change or clear it before changing the field.
 要恢复的内容不是 JSON 对象，无法恢复。	The content to restore is not a JSON object.
 界面名“{}”不合法：只能用小写字母开头，后接小写字母、数字或下划线，最长 40 个字符，且不能是保留字（id、sort、limit、offset、expand）。	Screen name “{}” is invalid: start with a lowercase letter, then lowercase letters, digits or underscores, at most 40 characters, and not a reserved word (id, sort, limit, offset, expand).
-界面“{}”的 title 不能为空：请写一个给人看的标题。	Screen “{}” needs a title.
+界面“{}”的 title 不能为空，也不能有看不见的字符：请写一个给人看的标题。	Screen “{}” needs a title, with no characters that cannot be seen.
 界面“{}”的 collection 是“{}”，却在按集合“{}”检查：请检查集合名。	Screen “{}” names collection “{}” but is checked against “{}”: check the collection name.
 界面“{}”的 columns 不能为空：请至少列出一列（id 或集合的字段名）。	Screen “{}” needs at least one column (id or a field name).
 界面“{}”的 {} 里“{}”重复了：请去掉重复的一项。	Screen “{}”: {} repeats “{}”. Remove the duplicate.
@@ -1394,3 +1394,62 @@ Basic 认证（密钥填 用户名:密码）	Basic authentication (key is user:p
 {}：这个网站给会员文件留的空间已经用完了，请联系网站的管理员。	{}: the space this site keeps for members' files is used up. Contact the site's admin.
 名字太长了：最多 80 个字。	The name is too long: 80 characters at most.
 名字里有看不见的字符（可能是从别处粘贴来的）：请重新打一遍。	The name holds characters that cannot be seen (perhaps pasted from elsewhere): type it again.
+ChatGPT（用账号登录，不用密钥）	ChatGPT (sign in, no key)
+你正在用自己的 ChatGPT 套餐	You're using your ChatGPT plan
+从现在起，对话里的请求用的是你 ChatGPT 套餐里含的用量（或额度）。用了多少、给这个应用多少上限，都在 ChatGPT 的设置里管。	From now on, requests in the chat use the usage included in your ChatGPT plan (or your credits). How much is used, and this app's limit, are managed in ChatGPT's settings.
+知道了	Got it
+管理用量	Manage usage
+已用 ChatGPT 账号登录，左边的对话马上就用它。	Signed in with ChatGPT. The chat uses it right away.
+已退出 ChatGPT 账号。	Signed out of ChatGPT.
+已在这里退出，但没能向 OpenAI 确认。要彻底断开，请到 ChatGPT 的设置里把这个应用断开。	Signed out here, but OpenAI did not confirm it. To disconnect for good, disconnect this app in ChatGPT's settings.
+已忘掉原来的账号：现在登录的就是新账号。	The old account is forgotten: the next sign-in is with a new one.
+正在使用 ChatGPT 套餐	Using ChatGPT plan
+用你自己的 ChatGPT 套餐来跑对话里的请求，不用密钥。用量算在 ChatGPT 套餐（或额度）里，这套环境自己不另外收费。	Run the chat's requests on your own ChatGPT plan, with no key. Usage counts against your ChatGPT plan (or credits); this environment charges nothing of its own.
+登录完成后，浏览器会停在一个打不开的页面，这是正常的。把那个页面地址栏里的整行地址（以 http://127.0.0.1:1455 开头）复制下来，粘贴到这里：	After you sign in, the browser stops on a page that will not open. That is expected. Copy the whole address from that page's address bar (it starts with http://127.0.0.1:1455) and paste it here:
+登录后浏览器地址栏里的地址	The address in the browser after signing in
+完成登录	Finish signing in
+会回到上次登录的账号	Signs back in to the account used last time
+换一个账号	Use another account
+请先点「Continue with ChatGPT」登录，再保存。	Sign in with "Continue with ChatGPT" first, then save.
+这次登录对不上（或者等得太久了）：请重新点一次「Continue with ChatGPT」。	This sign-in does not match (or took too long): click "Continue with ChatGPT" again.
+请把登录后浏览器地址栏里的那一整行地址粘贴进来。	Paste the whole address from the browser's address bar after signing in.
+还没有用 ChatGPT 账号登录：请到 设置 → 对话用的模型 登录。	Not signed in with ChatGPT yet: sign in under Settings → Chat model.
+ChatGPT 的登录失效了：请到 设置 → 对话用的模型 重新登录。	The ChatGPT sign-in is no longer valid: sign in again under Settings → Chat model.
+这次登录对不上（或者等得太久了）：请重新点一次登录。	This sign-in does not match (or took too long): start the sign-in again.
+没有登录：你在 ChatGPT 那边没有同意。	Not signed in: you did not agree on ChatGPT's side.
+ChatGPT 登录没有成功：{}	The ChatGPT sign-in did not succeed: {}
+回来的地址里没有登录码：请把浏览器地址栏里的整行地址都复制过来。	The address that came back has no sign-in code: copy the whole line from the browser's address bar.
+ChatGPT 没有给这次登录发应用编号：登记没有完成，请再试一次。	ChatGPT issued no app ID for this sign-in: the registration did not finish. Try again.
+回来的登录不是给这个账号的：没有改动原来的登录。	The sign-in that came back is not for this account: the saved sign-in is unchanged.
+换取登录凭证失败：{}。请重新点一次登录。	Could not trade the sign-in code for credentials: {}. Start the sign-in again.
+取不到 OpenAI 的签名公钥：{}	Could not fetch OpenAI's signing keys: {}
+OpenAI 的签名公钥读不懂：{}	Could not read OpenAI's signing keys: {}
+ChatGPT 的回复里没有身份凭证。	ChatGPT's answer carries no ID token.
+ChatGPT 给的身份凭证不对，没有登录。	The ID token from ChatGPT did not check out. Not signed in.
+身份凭证里没有账号。	The ID token names no account.
+登录的不是原来那个 ChatGPT 账号：没有改动原来的登录。要换账号，请先点「换一个账号」。	That is not the ChatGPT account used before: the saved sign-in is unchanged. To switch, click "Use another account" first.
+登录了，但没有同意让这个应用使用你的 ChatGPT 套餐，所以对话还用不了它。要用的话请再点一次登录并同意；或者改用别家的密钥。	Signed in, but without letting this app use your ChatGPT plan, so the chat cannot run on it yet. To use it, sign in again and agree; or use a key from another service.
+续不上 ChatGPT 的登录：{}	Could not renew the ChatGPT sign-in: {}
+写不了 chatgpt.json：{}	Could not write chatgpt.json: {}
+连不上 OpenAI 的登录服务：{}	Could not reach OpenAI's sign-in service: {}
+ChatGPT 套餐的用量到上限了（也可能是你给这个应用设的上限）。到 ChatGPT 的用量设置里查看和调整：{}	The ChatGPT plan's usage limit is reached (or the limit you set for this app). Review and adjust it in ChatGPT's usage settings: {}
+这个 ChatGPT 账号（或它所在的工作区）不能在别的应用里使用套餐。可以换一个账号，或者改用密钥。	This ChatGPT account (or its workspace) cannot use its plan in other apps. Use another account, or a key.
+ChatGPT 没有接受这次请求（{}）：{}	ChatGPT did not accept this request ({}): {}
+模型流没有说完就断了，请再试一次。	The model's stream broke off before it finished. Try again.
+集合“{}”的标题（title）要是 1 到 80 个字、人能看懂的名字，里面不能有看不见的字符。	Collection “{}” needs a title of 1 to 80 characters that people can read, with no characters that cannot be seen.
+端的标题（title）要是 1 到 40 个字，里面不能有看不见的字符。	A surface's title is 1 to 40 characters, with none that cannot be seen.
+Claude（用这台服务器上登录的 Claude Code，不用密钥）	Claude (the Claude Code signed in on this server, no key)
+用这台服务器上装的 Claude Code 来跑对话，用量算在它登录的 Claude 套餐里，不用密钥。登录不在这里做：在服务器的终端里运行 claude auth login，走的是 Anthropic 自己的登录页。	Run the chat through the Claude Code installed on this server, on the Claude plan it is signed in to, with no key. Signing in is not done here: run claude auth login in the server's terminal, which uses Anthropic's own sign-in page.
+这台服务器上找不到 Claude Code（claude 命令）：请先在服务器上安装它。	Claude Code (the claude command) was not found on this server: install it on the server first.
+这台服务器上的 Claude Code 还没有登录：请在服务器的终端里运行 claude auth login 登录你的 Claude 账号，再回来点「检测」。	The Claude Code on this server is not signed in: run claude auth login in the server's terminal to sign in to your Claude account, then come back and press Detect.
+Claude Code 没说完就退出了，请再试一次。	Claude Code quit before it finished. Try again.
+Claude Code：{}	Claude Code: {}
+Claude Code 报了错。	Claude Code reported an error.
+建不了临时目录：{}	Could not make a temporary folder: {}
+开不了给 Claude Code 的通道：{}	Could not open the channel to Claude Code: {}
+建不了 claude-code 目录：{}	Could not make the claude-code folder: {}
+写不了给 Claude Code 的说明：{}	Could not write the prompt for Claude Code: {}
+读不到 Claude Code 的输出。	Could not read Claude Code's output.
+写不进 Claude Code。	Could not write to Claude Code.
+写不进 Claude Code：{}	Could not write to Claude Code: {}
+没有要说的话。	There is nothing to say.

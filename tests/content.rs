@@ -80,6 +80,10 @@ async fn single_collections_return_one_object_and_expand_works() {
     assert_eq!(get(&app, "/api/v1/content/site", None).await.2["name"], "甲");
     assert_eq!(get(&app, "/api/v1/content/posts", None).await.2["items"][0]["author"], p);
     assert_eq!(get(&app, "/api/v1/content/posts?expand=author", None).await.2["items"][0]["author"]["name"], "张");
+    // Named a thousand times, a field is still expanded once: the work a request asks for is not the caller's to multiply.
+    let def = cms_harness::changes::live_def(&app.conn(), "posts").unwrap();
+    let (_, expand) = cms_harness::query::parse_params(&def, &[("expand".into(), vec!["author"; 1000].join(",")), ("expand".into(), "author".into())]).unwrap();
+    assert_eq!(expand, ["author"]);
 }
 
 #[test]

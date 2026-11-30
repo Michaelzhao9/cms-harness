@@ -1,5 +1,6 @@
-//! Model clients for the admin chat: the Anthropic Messages API over raw HTTP (Rust has no official SDK)
-//! and any OpenAI-compatible endpoint, behind one provider-neutral `Model` trait.
+//! Model clients for the admin chat: the Anthropic Messages API over raw HTTP (Rust has no official SDK),
+//! any OpenAI-compatible endpoint, and a ChatGPT account's plan (`chatgpt`), behind one provider-neutral `Model`
+//! trait.
 
 use serde_json::{json, Map, Value};
 use std::fmt;
@@ -21,6 +22,10 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
 pub enum Provider {
     Anthropic,
     OpenAi,
+    /// A signed-in ChatGPT account's plan (`chatgpt`): no key, a sign-in kept in the data directory.
+    ChatGpt,
+    /// The Claude Code installed on this server, on the Claude account it is signed in to (`claude_code`).
+    ClaudeCode,
 }
 
 /// Where the chat model lives. The key is never printed: `Debug` hides it.
@@ -65,13 +70,18 @@ impl Settings {
                 base_url: var("LLM_BASE_URL").unwrap_or_else(|| DEFAULT_ANTHROPIC_URL.into()),
             }),
             Provider::OpenAi => Some(Settings { provider, api_key, model: var("LLM_MODEL")?, base_url: var("LLM_BASE_URL")? }),
+            // A sign-in is made in the admin (or in Claude Code itself), never in the environment.
+            Provider::ChatGpt | Provider::ClaudeCode => None,
         }
     }
 
-    pub fn client(&self) -> Arc<dyn Model> {
+    /// The client for these settings. `data_dir` is where a ChatGPT sign-in is kept; the others do not look there.
+    pub fn client(&self, data_dir: &std::path::Path) -> Arc<dyn Model> {
         match self.provider {
             Provider::Anthropic => Arc::new(Anthropic::new(self.clone())),
             Provider::OpenAi => Arc::new(OpenAiCompatible::new(self.clone())),
+            Provider::ChatGpt => Arc::new(crate::chatgpt::Client { model: self.model.clone(), base_url: self.base_url.clone(), data_dir: data_dir.into() }),
+            Provider::ClaudeCode => Arc::new(crate::claude_code::Client { model: self.model.clone(), data_dir: data_dir.into() }),
         }
     }
 }
@@ -167,6 +177,11 @@ pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type TextSink = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub trait Model: Send + Sync {
+    /// Requests are paid for by a signed-in ChatGPT account's plan: the chat says so beside its box.
+    fn on_chatgpt_plan(&self) -> bool {
+        false
+    }
+
     fn send<'a>(&'a self, system: &'a str, tools: &'a [ToolDef], messages: &'a [Message]) -> BoxFut<'a, Result<Reply, String>>;
 
     /// Like `send`, reporting visible text as it arrives. Providers that cannot stream deliver it all at the end.
@@ -183,7 +198,8 @@ pub trait Model: Send + Sync {
 }
 
 fn http() -> reqwest::Client {
-    reqwest::Client::builder().timeout(REQUEST_TIMEOUT).build().expect("http client")
+    // No redirects: a model's address that answers "go there" would carry the key along to wherever it says.
+    reqwest::Client::builder().timeout(REQUEST_TIMEOUT).redirect(reqwest::redirect::Policy::none()).build().expect("http client")
 }
 
 /// Sends with up to two retries on 429, 5xx and connection errors, honouring `retry-after` (capped at 30 s).
@@ -455,7 +471,7 @@ impl Model for Anthropic {
 }
 
 /// End of the next complete SSE event (including its blank-line separator), if the buffer holds one.
-fn find_event_end(buf: &[u8]) -> Option<usize> {
+pub(crate) fn find_event_end(buf: &[u8]) -> Option<usize> {
     let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| p + 2);
     let crlf = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
     match (lf, crlf) {
@@ -588,7 +604,7 @@ impl Model for OpenAiCompatible {
 
 // ---------- Providers and model discovery ----------
 
-/// A known service. Everything except Anthropic speaks the OpenAI-compatible chat API.
+/// A known service. Everything except Anthropic and a ChatGPT sign-in speaks the OpenAI-compatible chat API.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Preset {
     pub id: &'static str,
@@ -604,6 +620,8 @@ const fn openai(id: &'static str, name: &'static str, base_url: &'static str, ne
 
 pub const PRESETS: &[Preset] = &[
     Preset { id: "anthropic", name: "Anthropic Claude", provider: Provider::Anthropic, base_url: DEFAULT_ANTHROPIC_URL, needs_key: true },
+    Preset { id: "chatgpt", name: "ChatGPT（用账号登录，不用密钥）", provider: Provider::ChatGpt, base_url: crate::chatgpt::API_URL, needs_key: false },
+    Preset { id: "claude-code", name: "Claude（用这台服务器上登录的 Claude Code，不用密钥）", provider: Provider::ClaudeCode, base_url: "", needs_key: false },
     openai("openai", "OpenAI", "https://api.openai.com/v1", true),
     openai("gemini", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", true),
     openai("deepseek", "DeepSeek 深度求索", "https://api.deepseek.com/v1", true),
@@ -642,6 +660,9 @@ fn chat_capable(id: &str) -> bool {
 /// the model in `settings` is ignored.
 pub async fn list_models(settings: &Settings) -> Result<Vec<ModelInfo>, String> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().map_err(|e| e.to_string())?;
+    if settings.provider == Provider::ClaudeCode {
+        return crate::claude_code::models().await;
+    }
     let base = settings.base_url.trim_end_matches('/');
     if base.is_empty() {
         return Err("请先填接口地址。".into());
@@ -683,6 +704,16 @@ pub async fn list_models(settings: &Settings) -> Result<Vec<ModelInfo>, String> 
                 }
             }
             out.sort_by(|a, b| a.id.cmp(&b.id));
+        }
+        Provider::ClaudeCode => {}
+        // The account's own catalogue, in the order the service gives it; `key` is the sign-in's access token.
+        Provider::ChatGpt => {
+            let resp = send_with_retries(|| http.get(format!("{base}/models")).bearer_auth(&key)).await?;
+            let v: Value = resp.json().await.map_err(|e| format!("模型列表读不懂：{e}"))?;
+            for m in v["models"].as_array().into_iter().flatten().filter(|m| m["visibility"] == "list") {
+                let id = m["slug"].as_str().unwrap_or("").to_string();
+                out.push(ModelInfo { name: m["display_name"].as_str().unwrap_or(&id).to_string(), id });
+            }
         }
     }
     if out.is_empty() {
@@ -728,7 +759,8 @@ pub fn load_saved(conn: &crate::db::Connection) -> Result<Option<(String, Settin
 pub fn save(conn: &crate::db::Connection, preset_id: &str, base_url: &str, model: &str, api_key: Option<&str>) -> Result<Settings, String> {
     let p = preset(preset_id).ok_or("不认识这个模型服务。")?;
     let base_url = if base_url.trim().is_empty() { p.base_url } else { base_url.trim() };
-    if !(base_url.starts_with("https://") || base_url.starts_with("http://")) {
+    // Claude Code is a program on this server, not an address.
+    if p.provider != Provider::ClaudeCode && !(base_url.starts_with("https://") || base_url.starts_with("http://")) {
         return Err("接口地址要以 https:// 或 http:// 开头。".into());
     }
     if model.trim().is_empty() {
@@ -736,6 +768,8 @@ pub fn save(conn: &crate::db::Connection, preset_id: &str, base_url: &str, model
     }
     ensure_table(conn)?;
     let key = match api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        // A sign-in has no key, and another service's is not kept beside it.
+        _ if matches!(p.provider, Provider::ChatGpt | Provider::ClaudeCode) => None,
         Some(k) => Some(k.to_string()),
         None => load_saved(conn)?.and_then(|(_, s)| s.api_key),
     };

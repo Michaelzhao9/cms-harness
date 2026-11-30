@@ -180,6 +180,7 @@ pub fn view(app: &App, user: &AdminUser) -> Value {
         "stopped": c.stopped,
         "error": c.error.as_deref().map(t),
         "model": app.model().is_some(),
+        "plan": app.model().is_some_and(|m| m.on_chatgpt_plan()),
         "builder": user.role == "builder",
         "lang": lang.code(),
         "turns": turns,

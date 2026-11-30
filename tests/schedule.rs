@@ -105,3 +105,19 @@ async fn the_publish_page_schedules_lists_and_cancels() {
     let r = ok(&app, &builder(), "schedule_publish", json!({ "at": at, "note": "agent", "tz_offset_minutes": 0 }));
     assert!(r["id"].as_i64().is_some());
 }
+
+#[test]
+fn a_revoked_keys_schedules_do_not_wait_for_a_key_of_the_same_name() {
+    use cms_harness::auth::{actor_from_key, create_key, revoke_key, role_scopes};
+    let app = app();
+    let id = draft(&app);
+    let secret = create_key(&app.conn(), "bot", &role_scopes("editor")).unwrap(); // one connection at a time
+    let bot = actor_from_key(&app.conn(), &secret).unwrap();
+    let at = sql_time(&app, "+1 hour");
+    let waiting = schedule::create(&app.conn(), &bot, &at, Some(vec![format!("record:{id}")]), "周一上线").unwrap();
+    // The key leaked: it is revoked, and a new one takes its name, as the settings page offers.
+    let key_id: i64 = app.conn().query_row("SELECT id FROM api_keys WHERE name = 'bot'", [], |r| r.get(0)).unwrap();
+    revoke_key(&app.conn(), key_id).unwrap();
+    create_key(&app.conn(), "bot", &role_scopes("builder")).unwrap();
+    assert_eq!(status(&app, waiting).0, "cancelled", "what the old key left waiting is not the new key's to run");
+}

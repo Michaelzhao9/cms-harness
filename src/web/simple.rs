@@ -19,12 +19,11 @@ const NOTE: &str = "后台手动操作";
 /// none of the characters that cannot be seen (a NUL, or the marks that turn the text around it backwards).
 pub(super) fn named<'a>(typed: &'a str, asking: &str) -> Result<&'a str, String> {
     let t = typed.trim();
-    let unseen = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}');
     if t.is_empty() {
         Err(asking.to_string())
     } else if t.chars().count() > 80 {
         Err("名字太长了：最多 80 个字。".into())
-    } else if t.chars().any(unseen) {
+    } else if crate::schema::unseen(t) {
         Err("名字里有看不见的字符（可能是从别处粘贴来的）：请重新打一遍。".into())
     } else {
         Ok(t)
@@ -47,9 +46,9 @@ fn name_for(typed: &str, letter: char, taken: &dyn Fn(&str) -> bool) -> String {
 }
 
 /// Back to `to` with what went wrong, shown at the top of that page.
-fn failed(to: &str, why: &str) -> Out {
+fn failed(user: &AdminUser, to: &str, why: &str) -> Out {
     let sep = if to.contains('?') { '&' } else { '?' };
-    Out::Go(format!("{to}{sep}error={}", percent_encoding::utf8_percent_encode(why, percent_encoding::NON_ALPHANUMERIC)))
+    Out::Go(format!("{to}{sep}error={}&said={}", percent_encoding::utf8_percent_encode(why, percent_encoding::NON_ALPHANUMERIC), content::said_to(user, why)))
 }
 
 /// The kinds of field a person picks from, by what they hold; and the options of a list of choices.
@@ -79,17 +78,17 @@ pub async fn end_save(State(app): State<Shared>, Extension(user): Extension<Admi
         let enter = posted.one("enter");
         let title = match named(posted.one("title"), "给这个端起个名字，比如 老师端。") {
             Ok(t) => t,
-            Err(e) => return Ok(failed("/admin/env", &e)),
+            Err(e) => return Ok(failed(&user, "/admin/env", &e)),
         };
         if !matches!(enter, "public" | "members") {
-            return Ok(failed("/admin/env", "选一下谁能进：所有人，或者登录的会员。"));
+            return Ok(failed(&user, "/admin/env", "选一下谁能进：所有人，或者登录的会员。"));
         }
         let existing = posted.one("name").trim();
         let name = if existing.is_empty() {
             let address = posted.one("address").trim();
             let plain = address.trim_matches('/').chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
             if !address.is_empty() && (!plain || slug(address).is_none()) {
-                return Ok(failed("/admin/env", "网址只能用英文字母、数字和下划线，以字母开头，比如 teacher。也可以留空，由系统来定。"));
+                return Ok(failed(&user, "/admin/env", "网址只能用英文字母、数字和下划线，以字母开头，比如 teacher。也可以留空，由系统来定。"));
             }
             let ends = crate::ends::load(&app.conn(), true);
             name_for(if address.is_empty() { title } else { address }, 'e', &|n| ends.iter().any(|e| e.name == n))
@@ -99,12 +98,12 @@ pub async fn end_save(State(app): State<Shared>, Extension(user): Extension<Admi
         // A surface only members may enter needs member accounts: turned on with it, said in the same breath.
         if enter == "members" && !crate::members::login_enabled(&app.conn(), true) {
             if let Err(e) = content::tool(&app, &user, "set_member_login", json!({ "enabled": true, "note": NOTE })) {
-                return Ok(failed("/admin/env", &e));
+                return Ok(failed(&user, "/admin/env", &e));
             }
         }
         match content::tool(&app, &user, "set_end", json!({ "name": name, "title": title, "enter": enter, "note": NOTE })) {
             Ok(_) => Ok(Out::Go("/admin/env?done=end".into())),
-            Err(e) => Ok(failed("/admin/env", &e)),
+            Err(e) => Ok(failed(&user, "/admin/env", &e)),
         }
     })
     .await
@@ -120,7 +119,7 @@ pub async fn end_delete(State(app): State<Shared>, Extension(user): Extension<Ad
         let _ = posted;
         match content::tool(&app, &user, "delete_end", json!({ "name": name, "note": NOTE })) {
             Ok(_) => Ok(Out::Go("/admin/env?done=end".into())),
-            Err(e) => Ok(failed("/admin/env", &e)),
+            Err(e) => Ok(failed(&user, "/admin/env", &e)),
         }
     })
     .await
@@ -136,7 +135,7 @@ pub async fn collection_new(State(app): State<Shared>, Extension(user): Extensio
     blocking(move || {
         let title = match named(posted.one("title"), "给这种内容起个名字，比如 报名表。") {
             Ok(t) => t,
-            Err(e) => return Ok(failed("/admin/env", &e)),
+            Err(e) => return Ok(failed(&user, "/admin/env", &e)),
         };
         let many = |k: &str| posted.fields.get(k).cloned().unwrap_or_default();
         let (titles, kinds, options) = (many("ft"), many("fk"), many("fo"));
@@ -147,13 +146,13 @@ pub async fn collection_new(State(app): State<Shared>, Extension(user): Extensio
             }
             let ft = match named(ft, "") {
                 Ok(t) => t,
-                Err(e) => return Ok(failed("/admin/env", &e)),
+                Err(e) => return Ok(failed(&user, "/admin/env", &e)),
             };
             let taken = |n: &str| fields.iter().any(|f| f["name"] == n);
             let name = name_for(ft, 'f', &taken);
             match field(&name, ft, kinds.get(i).map_or("text", String::as_str), options.get(i).map_or("", String::as_str)) {
                 Ok(f) => fields.push(f),
-                Err(e) => return Ok(failed("/admin/env", &e)),
+                Err(e) => return Ok(failed(&user, "/admin/env", &e)),
             }
         }
         if fields.is_empty() {
@@ -165,7 +164,7 @@ pub async fn collection_new(State(app): State<Shared>, Extension(user): Extensio
         };
         match content::tool(&app, &user, "create_collection", json!({ "name": name, "title": title, "fields": fields, "note": NOTE })) {
             Ok(_) => Ok(Out::Go(format!("/admin/c/{name}"))),
-            Err(e) => Ok(failed("/admin/env", &e)),
+            Err(e) => Ok(failed(&user, "/admin/env", &e)),
         }
     })
     .await
@@ -181,19 +180,19 @@ pub async fn field_add(State(app): State<Shared>, Extension(user): Extension<Adm
         let back = format!("/admin/c/{name}");
         let title = match named(posted.one("title"), "给新字段起个名字，比如 电话。") {
             Ok(t) => t,
-            Err(e) => return Ok(failed(&back, &e)),
+            Err(e) => return Ok(failed(&user, &back, &e)),
         };
         let def = match crate::changes::effective_def(&app.conn(), &name) {
             Ok(d) => d,
-            Err(e) => return Ok(failed("/admin/env", &e)),
+            Err(e) => return Ok(failed(&user, "/admin/env", &e)),
         };
         let f = match field(&name_for(title, 'f', &|n| def.field(n).is_some()), title, posted.one("kind"), posted.one("options")) {
             Ok(f) => f,
-            Err(e) => return Ok(failed(&back, &e)),
+            Err(e) => return Ok(failed(&user, &back, &e)),
         };
         match content::tool(&app, &user, "update_collection", json!({ "name": name, "add_fields": [f], "note": NOTE })) {
             Ok(_) => Ok(Out::Go(back)),
-            Err(e) => Ok(failed(&back, &e)),
+            Err(e) => Ok(failed(&user, &back, &e)),
         }
     })
     .await
@@ -210,14 +209,14 @@ pub async fn collection_about(State(app): State<Shared>, Extension(user): Extens
         let back = format!("/admin/c/{name}");
         let title = match named(posted.one("title"), "名字不能空着。") {
             Ok(t) => t,
-            Err(e) => return Ok(failed(&back, &e)),
+            Err(e) => return Ok(failed(&user, &back, &e)),
         };
         if let Err(e) = named(posted.one("group"), "").or_else(|e| if posted.one("group").trim().is_empty() { Ok("") } else { Err(e) }) {
-            return Ok(failed(&back, &e));
+            return Ok(failed(&user, &back, &e));
         }
         match content::tool(&app, &user, "update_collection", json!({ "name": name, "title": title, "group": posted.one("group").trim(), "note": NOTE })) {
             Ok(_) => Ok(Out::Go(back)),
-            Err(e) => Ok(failed(&back, &e)),
+            Err(e) => Ok(failed(&user, &back, &e)),
         }
     })
     .await

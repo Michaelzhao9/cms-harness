@@ -183,8 +183,8 @@ pub fn set(conn: &Connection, actor: &Actor, name: &str, title: Option<String>, 
     check_name(conn, name)?;
     let mut ends = load(conn, true);
     let title = title.map(|t| t.trim().to_string());
-    if title.as_deref().is_some_and(|t| t.is_empty() || t.chars().count() > 40) {
-        return Err("端的标题（title）要是 1 到 40 个字。".into());
+    if title.as_deref().is_some_and(|t| t.is_empty() || t.chars().count() > 40 || crate::schema::unseen(t)) {
+        return Err("端的标题（title）要是 1 到 40 个字，里面不能有看不见的字符。".into());
     }
     let at = match ends.iter().position(|e| e.name == name) {
         Some(i) => i,

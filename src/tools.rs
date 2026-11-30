@@ -369,8 +369,9 @@ struct CreateCollection {
     /// Who may change a live record from the site (PATCH /api/v1/content/<name>/<id>), live at once: none (default),
     /// owner (the member who added it), members, or a condition such as
     /// "record.owner == member.id and data.status == record.status". In a condition: record.<field>, record.id,
-    /// record.owner; member (logged in), member.id, member.email, member.name; data.<field> (what the record would
-    /// become); numbers, 'text', true, false, null; == != < <= > >=; and, or, not; brackets. A condition may look
+    /// record.owner; member (logged in), member.id, member.email, member.name (what the member typed when signing
+    /// up, never checked: decide who someone is by member.id or an attribute an admin set, not by these);
+    /// data.<field> (what the record would become); numbers, 'text', true, false, null; == != < <= > >=; and, or, not; brackets. A condition may look
     /// past the record: exists(memberships, it.member == member.id and it.org == record.org) is true when a live
     /// record of another collection (it) meets the inner condition (index the fields it compares); record.article.dept
     /// follows a single relation field to the record it points at (data. and it. too); now and today are the time
@@ -1522,7 +1523,8 @@ struct SetEnd {
     title: Option<String>,
     /// Who may open its pages and call its functions: "public" (default), "members" (anyone logged in), or a
     /// condition on the member such as "member.kind == 'teacher'" (member.id, member.email, member.name and the
-    /// attributes set with set_member_data; == != < <= > >=, and, or, not).
+    /// attributes set with set_member_data; == != < <= > >=, and, or, not). The email and name are what the member
+    /// typed when signing up, never checked: let people in by an attribute an admin set, not by these.
     enter: Option<String>,
     note: String,
 }

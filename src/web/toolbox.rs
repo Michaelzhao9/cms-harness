@@ -109,11 +109,14 @@ fn page(app: &crate::App, user: &AdminUser, open: &str, values: &Map<String, Val
     Out::Page(status, "toolbox.html", content::shell(app, user, "tools", ctx))
 }
 
-/// `GET /admin/tools`: the forms. `?tool=<name>` opens one, and any other parameter fills the field of that
-/// name; a file to write that names its `path` alone comes with the file's draft, ready to edit.
+/// `GET /admin/tools`: the forms. `?tool=<name>` opens one, and `path`, `name`, `id` or `collection` fills the field
+/// of that name; a file to write that names its `path` alone comes with the file's draft, ready to edit.
 pub async fn show(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
     blocking(move || {
-        let mut values: Map<String, Value> = q.iter().filter(|(k, _)| k != "tool").map(|(k, v)| (k.clone(), json!(v))).collect();
+        // A link says which form and what it is about, never what to do to it: a form that came filled in (what to
+        // write, the note that lets it run) would run as someone else wrote it at one press of the button.
+        const ABOUT: [&str; 4] = ["path", "name", "id", "collection"];
+        let mut values: Map<String, Value> = q.iter().filter(|(k, _)| ABOUT.contains(&k.as_str())).map(|(k, v)| (k.clone(), json!(v))).collect();
         let open = q.iter().find(|(k, _)| k == "tool").map_or("", |(_, v)| v.as_str());
         if let (true, Some(path), false) = (open == "write_site_file", values.get("path").and_then(Value::as_str), values.contains_key("content")) {
             if !site::is_binary(path) {

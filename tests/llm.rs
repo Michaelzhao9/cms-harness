@@ -260,7 +260,8 @@ async fn openai_compatible_models_skip_non_chat_ones() {
 #[test]
 fn every_preset_is_usable_and_saved_settings_keep_the_key() {
     for p in PRESETS {
-        assert!(p.id == "custom" || p.base_url.starts_with("https://") || p.base_url.starts_with("http://localhost"), "{}", p.id);
+        // Claude Code is a program on the server, not an address.
+        assert!(p.id == "custom" || p.id == "claude-code" || p.base_url.starts_with("https://") || p.base_url.starts_with("http://localhost"), "{}", p.id);
     }
     let conn = common::db();
     assert_eq!(load_saved(&conn).unwrap(), None);
@@ -274,4 +275,9 @@ fn every_preset_is_usable_and_saved_settings_keep_the_key() {
     assert!(save(&conn, "ollama", "http://localhost:11434/v1", "qwen3", None).is_ok(), "local models need no key");
     assert!(save(&conn, "custom", "ftp://x", "m", None).unwrap_err().contains("http"));
     assert!(save(&conn, "nope", "", "m", None).is_err());
+    // The two that sign in instead keep no key, and do not carry the last service's along.
+    let s = save(&conn, "claude-code", "", "opus", Some("sk-typed")).unwrap();
+    assert_eq!((s.provider, s.api_key), (Provider::ClaudeCode, None));
+    let s = save(&conn, "chatgpt", "", "gpt-big", None).unwrap();
+    assert_eq!((s.provider, s.base_url.as_str(), s.api_key), (Provider::ChatGpt, "https://api.openai.com/v1", None));
 }

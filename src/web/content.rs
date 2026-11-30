@@ -72,6 +72,20 @@ pub(super) fn shell(app: &App, user: &AdminUser, current: &str, mut ctx: Value) 
     ctx
 }
 
+/// The mark that goes with an error message in an address (`error=…&said=…`): made with this session's form
+/// token, so only a message the admin itself sent this person back with is shown. Words in a link someone else
+/// wrote are not the admin's.
+pub(crate) fn said_to(user: &AdminUser, text: &str) -> String {
+    crate::auth::sha256_hex(&format!("{}\n{text}", user.csrf))[..16].to_string()
+}
+
+/// The error message of an address, when it is the admin's own (`said_to`).
+pub(crate) fn said_error(user: &AdminUser, params: &[(String, String)]) -> Option<String> {
+    let get = |key: &str| params.iter().rev().find(|(k, _)| k == key).map_or("", |(_, v)| v.as_str());
+    let text = get("error");
+    (!text.is_empty() && get("said") == said_to(user, text)).then(|| text.chars().take(600).collect())
+}
+
 fn param<'a>(params: &'a Params, key: &str) -> &'a str {
     params.iter().rev().find(|(k, _)| k == key).map_or("", |(_, v)| v.as_str())
 }
@@ -464,7 +478,7 @@ fn collection_page(app: &App, user: &AdminUser, name: &str, params: &Params, typ
         let fields: Vec<Value> = def.fields.iter().map(|f| json!({ "title": f.title, "kind": f.kind })).collect();
         ctx["about"] = json!({ "name": def.name, "title": def.title, "group": def.group, "fields": fields });
     }
-    ctx["error"] = json!(Some(param(params, "error")).filter(|e| !e.is_empty()).map(|e| e.chars().take(600).collect::<String>()));
+    ctx["error"] = json!(said_error(user, params));
     Ok(Out::Page(status, "collection.html", shell(app, user, &format!("c:{name}"), ctx)))
 }
 

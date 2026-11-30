@@ -105,6 +105,10 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/settings/appearance", post(settings::appearance))
         .route("/admin/settings/model", post(settings::save_model))
         .route("/admin/settings/model/detect", post(settings::detect_models))
+        .route("/admin/settings/chatgpt/finish", post(settings::chatgpt_finish))
+        .route("/admin/settings/chatgpt/signout", post(settings::chatgpt_sign_out))
+        .route("/admin/settings/chatgpt/forget", post(settings::chatgpt_forget))
+        .route(crate::chatgpt::CALLBACK, get(settings::chatgpt_callback))
         .route("/admin/settings/skills/install", post(settings::install_skill).layer(DefaultBodyLimit::max(settings::SKILL_BODY_LIMIT)))
         .route("/admin/settings/skills/{name}/{action}", post(settings::skill_action))
         .route("/admin/settings/address", post(address::switch))
@@ -316,6 +320,10 @@ fn headers(app: &App, addr: &Address, path: &str, mut resp: Response) -> Respons
     h.insert("permissions-policy", HeaderValue::from_static("camera=(), microphone=(), geolocation=()"));
     if app.secure_cookies || addr.secure() {
         h.insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
+    }
+    // An admin page holds drafts, members and the session's form token: not for the browser's history after logout.
+    if (path == "/admin" || path.starts_with("/admin/")) && !path.starts_with("/admin/static/") && !h.contains_key(header::CACHE_CONTROL) {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     if path.starts_with("/admin") {
         // separate: the live view frames the site's origin.

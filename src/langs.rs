@@ -118,7 +118,9 @@ pub fn check(l: &Languages) -> Result<(), String> {
             return Err(format!("语言“{}”要有一个名字，比如 English。", lang.code));
         }
         if let Some(d) = &lang.domain {
-            if d.contains('/') || d.contains(':') || !d.contains('.') {
+            // A host name and nothing else: an export makes a folder of it, and `..` is the folder above.
+            let label = |l: &str| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_alphanumeric() || c == '-');
+            if !d.contains('.') || !d.split('.').all(label) {
                 return Err(format!("“{d}”不是域名：只写主机名，比如 example.jp。"));
             }
         }

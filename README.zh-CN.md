@@ -67,7 +67,7 @@ docker compose exec cms-harness cms-harness admin 你的邮箱          # 打印
 
 打开 `http://localhost:4200/admin` 登录。网站本身在 `http://localhost:4200/`。
 
-然后打开 **设置 → 对话用的模型**，选一家服务、填密钥、点「检测」。好了，开口说话就行。
+然后打开 **设置 → 对话用的模型**，选一家服务、填密钥、点「检测」。或者选 **ChatGPT**，点 **Continue with ChatGPT**，用你自己的 ChatGPT 套餐来跑对话，不用密钥。好了，开口说话就行。
 
 <details>
 <summary><b>不用 Docker：下载程序或从源码编译</b></summary>
@@ -115,7 +115,7 @@ cargo build --release
 - 📝 **什么都是草稿。** 内容、集合、页面、后台界面、设置，发布前都是草稿。线上网站永远只显示已发布的版本，不管谁来访问。草稿和线上可以并排对比。
 - 🗂️ **后台跟着网站走。** 网站加了表单、会员、订单，助手在同一轮里就建好管理它们的界面。后台导航按网站自己的栏目分组。网站上没用到的集合会标成「网站上还没用到」，旁边一个按钮就能让对话把它做到网站上。
 - 🔍 **写完自己先查一遍。** 助手用 `check_page` 把草稿页面真的渲染一遍：有没有报错、死链、缺的文件、整张原图直接放上去的图片；函数用 `run_function` 先试运行，什么都不会真的写入。长任务它会列出任务清单，同一步原地打转就停下来。
-- 🧠 **什么模型都能用。** Claude、OpenAI、Gemini、DeepSeek、通义千问、Kimi、智谱 GLM、豆包、硅基流动、Mistral、xAI、Groq、OpenRouter，本机的 Ollama、LM Studio，或任何兼容 OpenAI 的接口。填好密钥就能列出可用的型号。
+- 🧠 **什么模型都能用。** Claude、OpenAI、Gemini、DeepSeek、通义千问、Kimi、智谱 GLM、豆包、硅基流动、Mistral、xAI、Groq、OpenRouter，本机的 Ollama、LM Studio，或任何兼容 OpenAI 的接口。填好密钥就能列出可用的型号。 🆕 也可以完全不用密钥：**用 ChatGPT 账号登录**，对话用的就是你 ChatGPT 套餐里本来就含的用量，走的是 OpenAI 给开源应用的官方登录。在自己电脑上运行时登录完会自己回来；服务器在别处时，把浏览器最后停住的那行地址粘贴回来就行。登录信息存在 `<HC_DATA>/chatgpt.json`，只有服务器的用户能读，不进数据库，也不进备份。🆕 Claude 订阅也能用，走的是**服务器上装的 Claude Code**：在服务器上用 `claude auth login` 登录一次（Anthropic 自己的登录页；没有浏览器的服务器用 `claude setup-token` 和 `CLAUDE_CODE_OAUTH_TOKEN`），模型服务里选 **Claude（用这台服务器上登录的 Claude Code）**，对话就通过这个程序跑，用量算在你的套餐里，说明和工具仍是环境自己的。环境自己不做 Claude 登录，也碰不到登录凭证：Anthropic 的条款不允许别的应用这样做。
 - 🔌 **你的 agent 也能接。** 内置 MCP 服务和 REST 接口，59 个工具，密钥分权限（`read`、`write`、`structure`、`publish`）。
 - 🌍 **对话联网搜索（默认关闭）。** `web_search` 和 `fetch_page` 走自己部署的 SearXNG、Brave 或 Tavily，任何模型都能用。网页内容只当资料，不当指令；内网和本机地址每一次跳转都会检查，读不了。
 - 📚 **技能。** 从 GitHub 或 zip 安装技能文件夹（带 `SKILL.md`），对话遇到相关的事会自己去读。

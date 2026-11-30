@@ -105,3 +105,34 @@ async fn the_navigation_is_a_list_of_names_and_where_they_go() {
     let (status, _, _) = post_form(&app, "/admin/navlinks/add", Some(&s), &[("p", "/"), ("title", "x"), ("href", "/x")]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn a_link_cannot_put_words_in_the_admins_mouth() {
+    let app = app();
+    let s = admin_session(&app, "builder").await;
+    // An address someone sends: what it says would show as the admin's own error message.
+    let (_, _, page) = get_with(&app, "/admin/env?error=PLANTED%EF%BC%9A%E8%AF%B7%E9%87%8D%E6%96%B0%E7%99%BB%E5%BD%95", Some(&s.0)).await;
+    assert!(!page.contains("PLANTED"), "{page}");
+    // What the admin itself said went wrong still shows.
+    let (status, h, _) = post_form(&app, "/admin/env/end", Some(&s), &[("title", ""), ("enter", "public")]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let (_, _, page) = get_with(&app, h[axum::http::header::LOCATION].to_str().unwrap(), Some(&s.0)).await;
+    assert!(page.contains("给这个端起个名字"), "{page}");
+}
+
+#[test]
+fn a_title_nobody_can_read_is_refused_whoever_writes_it() {
+    // The check is the kernel's, so the assistant and a key get the same answer as the forms.
+    let app = app();
+    let who = builder();
+    for title in ["", "  ", "\u{0}", "\u{202e}反向文字", "标\n题", "零\u{200b}宽"] {
+        let e = err(&app, &who, "create_collection", json!({ "name": "things", "title": title, "fields": [{ "name": "title", "title": "标题", "type": "text" }], "note": "x" }));
+        assert!(e.contains("标题"), "{title:?}: {e}");
+        let e = err(&app, &who, "create_collection", json!({ "name": "things", "title": "东西", "fields": [{ "name": "title", "title": title, "type": "text" }], "note": "x" }));
+        assert!(e.contains("标题"), "{title:?} as a field's: {e}");
+        if !title.trim().is_empty() {
+            assert!(err(&app, &who, "set_end", json!({ "name": "desk", "title": title, "note": "x" })).contains("看不见"), "{title:?} as a surface's");
+        }
+    }
+    ok(&app, &who, "create_collection", json!({ "name": "things", "title": "东西 Things 😀", "fields": [{ "name": "title", "title": "标题", "type": "text" }], "note": "x" }));
+}

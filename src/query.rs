@@ -705,7 +705,10 @@ pub fn parse_params(def: &CollectionDef, params: &[(String, String)]) -> Result<
                     if def.field(f).map(|d| d.kind) != Some(FieldType::Relation) {
                         return Err(format!("expand 的字段“{f}”不是集合“{}”的 relation 字段：只能展开关系字段。", def.name));
                     }
-                    expand.push(f.to_string());
+                    // Once, however often it is named: each name is a query for every record of the page.
+                    if !expand.iter().any(|e| e == f) {
+                        expand.push(f.to_string());
+                    }
                 }
             }
             _ => {

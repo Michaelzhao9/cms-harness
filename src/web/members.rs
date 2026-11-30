@@ -349,8 +349,7 @@ pub async fn submit_form(
             crate::access::Viewer::Member(id) => crate::access::Submitter::Member(id),
             _ => crate::access::Submitter::Public(who_client),
         };
-        let member = match who { crate::access::Submitter::Member(id) => Some(id), _ => None };
-        crate::media::check_sent(&a, &conn, &collection, &data, member)?;
+        crate::media::check_sent(&a, &conn, &collection, &data)?;
         crate::access::submit(&conn, &collection, &data, &who)
     })
     .await

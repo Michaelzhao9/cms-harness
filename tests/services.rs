@@ -375,3 +375,19 @@ async fn waiting_for_the_writer_or_a_service_does_not_use_up_the_run() {
     let said = [one.1, two.1];
     assert!(said.iter().any(|v| v["slow"] == true) && said.iter().any(|v| v["error"].as_str().is_some_and(|e| e.contains("太忙"))), "{said:?}");
 }
+
+#[test]
+fn a_key_goes_only_to_the_host_it_was_typed_for() {
+    let app = setup();
+    register(&app, &[("name", "sms"), ("base", "https://sms.example.com/v1"), ("auth", "bearer"), ("secret", KEY)]).unwrap();
+    let call = || cms_harness::services::call(&app.conn(), &app.data_dir, &json!(["sms", "/send", {}]), false);
+    call().unwrap();
+    // Another path on the same host is the same service.
+    app.conn().execute("UPDATE services SET base = 'https://sms.example.com/v2' WHERE name = 'sms'", []).unwrap();
+    call().unwrap();
+    // What a backup edited by hand comes to once restored: the row as it was, with another address. The form
+    // asks for the key again when the host changes; the key itself must refuse to go.
+    app.conn().execute("UPDATE services SET base = 'https://elsewhere.example.com/v1' WHERE name = 'sms'", []).unwrap();
+    let e = call().unwrap_err();
+    assert!(e.contains("重新填"), "{e}");
+}

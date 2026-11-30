@@ -349,6 +349,15 @@ pub fn check_csrf(user: &AdminUser, form_token: &str) -> Result<(), StatusCode> 
     }
 }
 
+/// The sessions admin `id` has now, by the name their conversations go by (`chat::reset`): asked before the
+/// sessions are ended, so a turn their assistant is on ends too.
+// ponytail: `cms-harness admin <email>` on the command line is another process and cannot end a running turn;
+// it stops at the turn's own cap. Check the session in `chat::halted` if that ever matters.
+pub fn tokens_of(conn: &Connection, id: i64) -> Vec<String> {
+    let Ok(mut q) = conn.prepare("SELECT token_hash FROM admin_sessions WHERE admin_id = ?1") else { return vec![] };
+    q.query_map([id], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
+}
+
 /// Sets a new password and ends every other session of this admin.
 pub fn change_password(conn: &Connection, admin_id: i64, old: &str, new: &str, keep_token_hash: &str) -> Result<(), String> {
     let db = |e: crate::db::Error| format!("读取数据库失败：{e}");
@@ -357,7 +366,15 @@ pub fn change_password(conn: &Connection, admin_id: i64, old: &str, new: &str, k
         .optional()
         .map_err(db)?
         .ok_or("这个管理员账号已不存在，请重新登录。")?;
+    // Five wrong tries in 15 minutes, then none: a session someone else holds is not a way to guess the password
+    // (and each try is a hash, made while the caller holds the database).
+    let key = format!("old-password:{admin_id}");
+    let tried: i64 = conn.query_row("SELECT count(*) FROM login_attempts WHERE key = ?1 AND at > datetime('now', '-15 minutes')", [&key], |r| r.get(0)).map_err(db)?;
+    if tried >= 5 {
+        return Err("原密码输错太多次了：请 15 分钟后再试。".into());
+    }
     if !auth::verify_password(&hash, old) {
+        conn.execute("INSERT INTO login_attempts(key) VALUES (?1)", [&key]).map_err(db)?;
         return Err("原密码不正确，请重新输入。".into());
     }
     if new.chars().count() < 8 {

@@ -48,6 +48,12 @@ fn env(name: &str, default: &str) -> String {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // What Claude Code starts to reach the chat's tools (`claude_code`): a relay, not a command for people.
+    if let [cmd, socket] = args.as_slice() {
+        if cmd == "cc-bridge" {
+            return if cms_harness::claude_code::bridge(socket).is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        }
+    }
     // Check the command before anything is created on disk.
     let known = match args.first().map(String::as_str) {
         None => true,
@@ -331,9 +337,13 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
     if let Some(env) = cms_harness::llm::Settings::from_env() {
         let _ = app.env_model.set(env);
     }
+    // Keys of services sealed by an older version are bound to the host they go to (`services::bind_keys`).
+    if let Err(e) = cms_harness::services::bind_keys(&app.conn(), &app.data_dir, None) {
+        eprintln!("外部服务的密钥没有绑定到主机上：{e}");
+    }
     let model = cms_harness::llm::effective(&app.conn());
     if let Some(settings) = model {
-        app.set_model(settings.client());
+        app.set_model(settings.client(&app.data_dir));
     }
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(r) => r,

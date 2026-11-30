@@ -251,3 +251,23 @@ fn on_postgres_a_change_committed_late_is_not_skipped() {
     let later = cms_harness::feed::changed(&conn, "notes", seen.cursor, None, 100).unwrap();
     assert_eq!(later.records, [(first, false)], "the change that became visible after the read comes after its cursor");
 }
+
+#[tokio::test]
+async fn one_client_cannot_hold_every_stream() {
+    let app = app();
+    notes(&app, "public");
+    let open = || cms_harness::api::router(app.clone()).oneshot(Request::get("/api/v1/content/notes/changes/stream").body(axum::body::Body::empty()).unwrap());
+    let mut held = vec![];
+    for _ in 0..64 {
+        let resp = open().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        held.push(resp);
+    }
+    let over = open().await.unwrap();
+    assert_eq!(over.status(), StatusCode::TOO_MANY_REQUESTS, "the sixty-fifth from one address");
+    assert!(over.headers().contains_key(header::RETRY_AFTER));
+    // One it closes is one it may open again.
+    held.pop();
+    tokio::task::yield_now().await;
+    assert_eq!(open().await.unwrap().status(), StatusCode::OK);
+}

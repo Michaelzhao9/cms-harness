@@ -144,3 +144,17 @@ fn a_backup_from_one_engine_restores_into_the_other() {
         assert_eq!((found(title), found(gone), found("备份之前")), (1, 0, 1));
     }
 }
+
+#[tokio::test]
+async fn a_restore_brings_back_no_login() {
+    let (app, _) = file_app();
+    let (cookie, _) = admin_session(&app, "editor").await;
+    assert_eq!(get_with(&app, "/admin", Some(&cookie)).await.0, axum::http::StatusCode::OK);
+    // The backup is taken while they are logged in; they log out; the backup comes back.
+    let bytes = archive(&app);
+    app.conn().execute("DELETE FROM admin_sessions", []).unwrap();
+    backup::restore_live(&app, &bytes).unwrap();
+    assert_ne!(get_with(&app, "/admin", Some(&cookie)).await.0, axum::http::StatusCode::OK, "a session that was ended stays ended");
+    let left: i64 = app.conn().query_row("SELECT (SELECT count(*) FROM admin_sessions) + (SELECT count(*) FROM member_sessions) + (SELECT count(*) FROM known_devices) + (SELECT count(*) FROM preview_tokens)", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
+}
