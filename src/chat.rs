@@ -6,7 +6,7 @@
 use crate::attach;
 use crate::auth::{Actor, Scope};
 use crate::llm::{Block, Message, Reply, Role, Stop, ToolDef};
-use crate::web::session::AdminUser;
+use crate::auth::AdminUser;
 use crate::{tools, Shared};
 use crate::db::{Connection, OptionalExtension};
 use serde::Serialize;

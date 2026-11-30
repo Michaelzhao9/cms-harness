@@ -136,7 +136,7 @@ pub async fn source(State(app): State<Shared>, Extension(_user): Extension<Admin
         let address = q.iter().find(|(k, _)| k == "p").map_or("/", |(_, v)| v.as_str());
         let rel = address.split(['?', '#']).next().unwrap_or_default().trim_start_matches('/');
         let conn = app.conn();
-        for file in super::site::candidates(rel) {
+        for file in crate::pages::candidates(rel) {
             if site::check_path(&file).is_ok() && site::file(&conn, Mode::Preview, &file).map_err(internal)?.is_some() {
                 return Ok(Out::Go(format!("/admin/tools?tool=write_site_file&path={}#t-write_site_file", percent_encoding::utf8_percent_encode(&file, percent_encoding::NON_ALPHANUMERIC))));
             }

@@ -87,7 +87,7 @@ pub fn ours(app: &App, name: &str) -> bool {
     if name == site || name == format!("www.{site}") {
         return true;
     }
-    if crate::web::address::current(app).is_some_and(|a| host(&a) == name) {
+    if app.admin_address().is_some_and(|a| host(&a) == name) {
         return true;
     }
     if let Some(end) = name.strip_suffix(&format!(".{site}")) {

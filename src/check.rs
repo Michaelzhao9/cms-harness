@@ -68,7 +68,7 @@ fn target(page: &str, raw: &str) -> Option<String> {
 fn exists(app: &App, conn: &Connection, path: &str) -> bool {
     match path.strip_prefix("/uploads/") {
         Some(name) => crate::media::read(app, name).is_some(),
-        None => crate::web::site::draft(app, conn, path).0 != 404,
+        None => crate::pages::draft(app, conn, path).0 != 404,
     }
 }
 
@@ -83,7 +83,7 @@ pub fn page(app: &App, conn: &Connection, path: &str, member: Option<&Value>) ->
     let (at, query) = path.split_once('?').unwrap_or((path, ""));
     // One person for the template, for the rules its lists pass and for the door.
     let member = member.map(|m| crate::members::tried(conn, m));
-    let (status, body) = crate::web::site::draft_as(app, conn, at, &crate::web::func::pairs(query), member.clone());
+    let (status, body) = crate::pages::draft_as(app, conn, at, &crate::func::pairs(query), member.clone());
     let mut out = inspect(app, conn, at, status, &String::from_utf8_lossy(&body));
     out["path"] = json!(path);
     // What the surface this page is in will say to this visitor or member once it is live.
@@ -102,7 +102,7 @@ pub fn inspect(app: &App, conn: &Connection, path: &str, status: u16, html: &str
     }
     if status == 404 {
         // Its file may be there and still be no page: a fragment that cannot be drawn without its page.
-        let fragment = crate::site::pulled_in(conn, crate::site::Mode::Preview).is_ok_and(|pulled| crate::web::site::candidates(path.trim_start_matches('/')).iter().any(|file| pulled.contains(file)));
+        let fragment = crate::site::pulled_in(conn, crate::site::Mode::Preview).is_ok_and(|pulled| crate::pages::candidates(path.trim_start_matches('/')).iter().any(|file| pulled.contains(file)));
         let error = if fragment { "这个网址的文件是别的模板 include 或 extends 进去的片段，单独画不出来，所以它不是页面：去检查用到它的那个页面。" } else { "草稿里没有这个页面：检查网址，或者先用 write_site_file 写出它的文件。" };
         return json!({ "path": path, "status": 404, "ok": false, "error": error });
     }
@@ -169,7 +169,7 @@ pub fn inspect(app: &App, conn: &Connection, path: &str, status: u16, html: &str
         warnings.push(format!("{images_sent_whole} 张上传的图片是整张原图直接放上去的：改用 {{{{ img(图片, alt=…) }}}}，或者只要网址时用 {{{{ 图片|thumb(640) }}}}，访客才不用下载整张大图。"));
     }
     // Script the page carries inside itself, and what it loads from sites not allowed, never runs on the live site.
-    let will_not_work = crate::wrap::policy(html, &crate::web::site::script_origins(conn, true));
+    let will_not_work = crate::wrap::policy(html, &crate::pages::script_origins(conn, true));
     json!({
         "path": path, "status": status, "ok": broken.is_empty() && missing.is_empty() && will_not_work.is_empty(),
         "title": title, "headings": headings, "broken_links": broken, "missing_files": missing, "will_not_work": will_not_work,

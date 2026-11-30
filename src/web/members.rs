@@ -3,7 +3,7 @@
 //! member cookie is SameSite=Lax, so no other site can act with it.
 
 use super::address::Address;
-use super::{client_key, session, site};
+use super::{client_key, session};
 use crate::members::{self, COOKIE};
 use crate::Shared;
 use axum::extract::{ConnectInfo, Path, State};
@@ -148,16 +148,16 @@ pub async fn form(
     match enter(&app, &which, &f, client(&headers, peer), session::cookie_value(&headers, DEVICE_COOKIE)).await {
         None => StatusCode::NOT_FOUND.into_response(),
         Some(Ok((token, left))) => {
-            let next = site::safe_next(&f.next);
+            let next = crate::pages::safe_next(&f.next);
             let resp = ([(header::SET_COOKIE, cookie(&token, &addr))], Redirect::to(if next.is_empty() { "/" } else { &next })).into_response();
             leaving(resp, left, &addr)
         }
         Some(Err(e)) => {
             let a = app.clone();
-            let form = json!({ "error": e, "email": f.email, "name": f.name, "next": site::safe_next(&f.next) });
+            let form = json!({ "error": e, "email": f.email, "name": f.name, "next": crate::pages::safe_next(&f.next) });
             let status = status_of(&e);
             let lang = crate::i18n::for_visitor(&headers, None);
-            tokio::task::spawn_blocking(move || site::account_page(&a, &a.conn(), &which, form, status, lang)).await.unwrap_or_else(|e| e.to_string().into_response())
+            tokio::task::spawn_blocking(move || crate::pages::account_page(&a, &a.conn(), &which, form, status, lang)).await.unwrap_or_else(|e| e.to_string().into_response())
         }
     }
 }
@@ -339,7 +339,7 @@ pub async fn submit_form(
 ) -> Response {
     let who_client = client(&headers, peer);
     let token = session::cookie_value(&headers, COOKIE);
-    let next = pairs.iter().find(|(k, _)| k == "next").map(|(_, v)| site::safe_next(v)).unwrap_or_default();
+    let next = pairs.iter().find(|(k, _)| k == "next").map(|(_, v)| crate::pages::safe_next(v)).unwrap_or_default();
     let a = app.clone();
     let done = tokio::task::spawn_blocking(move || {
         let conn = a.conn();

@@ -51,7 +51,7 @@ fn site_with_a_page(app: &Shared) {
 #[tokio::test]
 async fn same_address_is_the_default_and_settings_warn_about_it() {
     let app = app();
-    assert_eq!(address::current(&app), None);
+    assert_eq!(app.admin_address(), None);
     let s = admin_session(&app, "builder").await;
     let (status, _, page) = get_with(&app, "/admin/settings", Some(&s.0)).await;
     let page = page.replace("&#x2f;", "/");
@@ -79,7 +79,7 @@ async fn separate_addresses_route_by_host() {
     site_with_a_page(&app);
     let s = admin_session(&app, "builder").await;
     address::save(&app.conn(), Some(ADMIN)).unwrap();
-    assert_eq!(address::current(&app).as_deref(), Some(ADMIN));
+    assert_eq!(app.admin_address().as_deref(), Some(ADMIN));
 
     // Admin paths on the site host do not exist, whatever the request carries. No Host counts as the site's.
     for host in ["", SITE_HOST, "www.example.com"] {
@@ -166,11 +166,11 @@ async fn switching_checks_the_new_address_first_and_the_old_one_redirects_for_a_
     let (status, _, body) = post(form("separate", "http://127.0.0.1:9".into())(&s.1), "", SITE).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("没能") && body.contains("127.0.0.1:9") && body.contains("域名解析") && body.contains("Host"), "{body}");
-    assert_eq!(address::current(&app), None);
+    assert_eq!(app.admin_address(), None);
     for bad in ["ftp://admin.test", "https://admin.test/path", "admin.test", SITE, "https://adm in.test"] {
         let (status, _, body) = post(form("separate", bad.into())(&s.1), "", SITE).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
-        assert_eq!(address::current(&app), None, "{bad}");
+        assert_eq!(app.admin_address(), None, "{bad}");
     }
     let (status, _, _) = post(form("separate", ADMIN.into())("wrong"), "", SITE).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -189,7 +189,7 @@ async fn switching_checks_the_new_address_first_and_the_old_one_redirects_for_a_
     let (status, _, body) = post(form("separate", format!("{new}/"))(&s.1), "", SITE).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("已切换到分开网址") && body.contains(&format!("href=\"{new}/admin/login\"")) && body.contains("10 分钟"), "{body}");
-    assert_eq!(address::current(&app).as_deref(), Some(new.as_str()));
+    assert_eq!(app.admin_address().as_deref(), Some(new.as_str()));
     // The ping's nonce was good once.
     assert_eq!(on(&app, new_host, "/_hc/ping", None, None, &[]).await.0, StatusCode::NOT_FOUND);
 
@@ -209,7 +209,7 @@ async fn switching_checks_the_new_address_first_and_the_old_one_redirects_for_a_
     let (status, _, body) = post(form("same", String::new())(&s.1), new_host, new_origin).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("已切回同一个网址") && body.contains(&format!("href=\"{SITE}/admin/login\"")), "{body}");
-    assert_eq!(address::current(&app), None);
+    assert_eq!(app.admin_address(), None);
     assert_eq!(on(&app, "", "/admin/settings", Some(&s.0), None, &[]).await.0, StatusCode::OK);
 }
 
@@ -218,7 +218,7 @@ async fn the_environment_overrides_the_saved_choice() {
     let app = app();
     let s = admin_session(&app, "builder").await;
     app.env_admin_origin.set(Some(ADMIN.into())).unwrap();
-    assert_eq!(address::current(&app).as_deref(), Some(ADMIN));
+    assert_eq!(app.admin_address().as_deref(), Some(ADMIN));
     assert_eq!(on(&app, SITE_HOST, "/admin/login", None, None, &[]).await.0, StatusCode::NOT_FOUND);
     let (_, _, page) = on(&app, ADMIN_HOST, "/admin/settings", Some(&s.0), None, &[]).await;
     assert!(page.contains("HC_ADMIN_ORIGIN") && !page.contains("action=\"/admin/settings/address\""), "{page}");
@@ -226,13 +226,13 @@ async fn the_environment_overrides_the_saved_choice() {
     let (status, _, body) = on(&app, ADMIN_HOST, "/admin/settings/address", Some(&s.0), Some(&f), &[("origin", ADMIN)]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("HC_ADMIN_ORIGIN"), "{body}");
-    assert_eq!(address::current(&app).as_deref(), Some(ADMIN));
+    assert_eq!(app.admin_address().as_deref(), Some(ADMIN));
 
     // `off` forces one address over a saved separate.
     let other = common::app();
     address::save(&other.conn(), Some(ADMIN)).unwrap();
     other.env_admin_origin.set(None).unwrap();
-    assert_eq!(address::current(&other), None);
+    assert_eq!(other.admin_address(), None);
     assert_eq!(on(&other, SITE_HOST, "/admin/login", None, None, &[]).await.0, StatusCode::OK);
 }
 
@@ -249,14 +249,14 @@ async fn the_cli_recovers_a_locked_out_admin_without_a_restart() {
     // The running server reads the choice from the database again within `cache::FRESH`: no restart.
     let db = dir.join("harness.db");
     let app = cms_harness::App::new(cms_harness::store::open(db.to_str().unwrap()).unwrap(), dir.clone(), SITE.into(), "站".into());
-    assert_eq!(address::current(&app).as_deref(), Some("https://admin.example.com"));
+    assert_eq!(app.admin_address().as_deref(), Some("https://admin.example.com"));
     assert_eq!(on(&app, SITE_HOST, "/admin/login", None, None, &[]).await.0, StatusCode::NOT_FOUND);
 
     let out = cli(&["admin-origin", "off"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("同一个网址"), "{}", String::from_utf8_lossy(&out.stdout));
     tokio::time::sleep(cms_harness::cache::FRESH).await;
-    assert_eq!(address::current(&app), None);
+    assert_eq!(app.admin_address(), None);
     assert_eq!(on(&app, SITE_HOST, "/admin/login", None, None, &[]).await.0, StatusCode::OK);
 
     for bad in ["admin.example.com", "https://admin.example.com/x"] {
@@ -264,5 +264,5 @@ async fn the_cli_recovers_a_locked_out_admin_without_a_restart() {
         assert!(!out.status.success(), "{bad}");
     }
     assert!(!cli(&["admin-origin"]).status.success());
-    assert_eq!(address::current(&app), None);
+    assert_eq!(app.admin_address(), None);
 }

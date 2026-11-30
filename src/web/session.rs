@@ -1,7 +1,8 @@
 //! Admin sessions, login rate limiting and CSRF tokens.
 
-use crate::auth::{self, random_hex, sha256_hex, Actor};
-use axum::http::{header, HeaderMap, StatusCode};
+use crate::auth::{self, random_hex, sha256_hex};
+pub use crate::auth::{cookie_value, cookie_values, AdminUser};
+use axum::http::{HeaderMap, StatusCode};
 use rand::{rngs::OsRng, RngCore};
 use crate::db::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -14,24 +15,6 @@ const MAX_AGE: i64 = 30 * 24 * 3600;
 
 pub const BAD_LOGIN: &str = "邮箱或密码不正确，请检查后重试。";
 pub const LOCKED: &str = "登录失败次数过多，请等 15 分钟后再试。";
-
-#[derive(Debug, Clone)]
-pub struct AdminUser {
-    pub id: i64,
-    pub email: String,
-    pub role: String,
-    pub csrf: String,
-    pub token_hash: String,
-    /// The admin's own preferences (`mark`, `chat`) with this session's (`nav`) laid over them.
-    pub prefs: Value,
-}
-
-impl AdminUser {
-    pub fn actor(&self) -> Actor {
-        Actor { name: self.email.clone(), scopes: auth::role_scopes(&self.role), admin: true }
-    }
-}
-
 
 /// Compares in time that depends only on the lengths.
 fn constant_eq(a: &[u8], b: &[u8]) -> bool {
@@ -170,30 +153,6 @@ pub fn login(conn: &Connection, email: &str, password: &str, client_key: &str) -
 
 pub fn logout(conn: &Connection, token_hash: &str) {
     let _ = conn.execute("DELETE FROM admin_sessions WHERE token_hash = ?1", [token_hash]);
-}
-
-/// Every value sent for the cookie `name`, in order. A site on a parent domain can plant a same-named cookie with a
-/// longer path that the browser sends first, so callers that authenticate try them all.
-pub fn cookie_values(headers: &HeaderMap, name: &str) -> Vec<String> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('=').map(str::to_string))
-        .filter(|t| !t.is_empty())
-        .collect()
-}
-
-/// The value of the cookie `name`, from any `Cookie` header: the first one sent.
-pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .find_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('=').map(str::to_string))
-        .filter(|t| !t.is_empty())
 }
 
 /// The logged-in admin, or `None`. An expired session is deleted when seen.

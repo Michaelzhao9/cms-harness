@@ -8,7 +8,7 @@
 use super::{telegram, weixin, Fault};
 use crate::chat::{self, Attachment, Card};
 use crate::db::{self, OptionalExtension};
-use crate::web::session::AdminUser;
+use crate::auth::AdminUser;
 use crate::Shared;
 use serde_json::{json, Value};
 use std::collections::VecDeque;

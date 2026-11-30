@@ -1,0 +1,346 @@
+//! The single write path: every operation is a tool, called through `call`.
+//! Adding a tool = one `args` struct, one `spec::<Args>(..)` entry in `specs`, one arm in `dispatch`.
+
+use crate::auth::{Actor, Scope};
+use crate::changes::{self, Target};
+use crate::func::RunFunction;
+use crate::query::{self, Query};
+use crate::schema::{check_view, normalize, project, Action, CollectionDef, FieldDef, FieldType, ViewDef, MAX_NOTES};
+use crate::App;
+use crate::db::{Connection, OptionalExtension};
+use schemars::JsonSchema;
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::{json, Value};
+use std::sync::OnceLock;
+
+mod collections;
+mod records;
+mod publish;
+mod settings;
+mod files;
+use collections::*;
+use records::*;
+use publish::*;
+use settings::*;
+use files::*;
+
+pub struct ToolSpec {
+    pub name: &'static str,
+    pub scope: Scope,
+    pub description: &'static str,
+    pub schema: Value,
+}
+
+fn spec<T: JsonSchema>(name: &'static str, scope: Scope, description: &'static str) -> ToolSpec {
+    let mut settings = schemars::generate::SchemaSettings::draft2020_12();
+    settings.inline_subschemas = true;
+    let schema = settings.into_generator().into_root_schema_for::<T>();
+    ToolSpec { name, scope, description, schema: serde_json::to_value(schema).expect("schema is valid JSON") }
+}
+
+pub fn specs() -> &'static [ToolSpec] {
+    static SPECS: OnceLock<Vec<ToolSpec>> = OnceLock::new();
+    SPECS.get_or_init(|| {
+        vec![
+            spec::<NoArgs>("list_collections", Scope::Read, "列出所有集合（不含已删除的），带状态和记录数。"),
+            spec::<NameArgs>("get_collection", Scope::Read, "查看一个集合的定义（有草稿时返回草稿）、状态和记录数。"),
+            spec::<CreateCollection>("create_collection", Scope::Structure, "新建集合草稿：名字、标题和字段列表。发布后才对外生效。"),
+            spec::<UpdateCollection>("update_collection", Scope::Structure, "修改集合草稿：标题、谁能看（read：public 公开 / members 登录会员 / owner 每个会员只看自己的 / private 仅后台）、谁能从网站提交（create：none / members / public，提交即上线并记下提交人）、增加/修改/删除字段。会员相关的规则要先用 set_member_login 打开会员登录。"),
+            spec::<DeleteCollection>("delete_collection", Scope::Structure, "删除集合草稿；从未发布的集合直接消失，已发布的待发布时才真正删除。"),
+            spec::<CreateRecord>("create_record", Scope::Write, "新建记录草稿：集合名和字段值（data）。发布后才对外生效。"),
+            spec::<UpdateRecord>("update_record", Scope::Write, "修改记录草稿：只需传要改的字段，null 表示清空该字段。"),
+            spec::<DeleteRecord>("delete_record", Scope::Write, "删除记录；从未发布的记录直接消失，已发布的待发布时才真正删除。"),
+            spec::<GetRecord>("get_record", Scope::Read, "按编号读取一条记录（有草稿时返回草稿）和状态。"),
+            spec::<QueryRecords>("query_records", Scope::Read, "查询集合的记录（草稿视图）。filter 和 sort 可以用任何字段；filter 写 {\"字段\": 值} 或 {\"字段\": {\"gte\": 值}}，运算符有 eq、ne、gt、gte、lt、lte、contains（文字包含），in（几个值之一：{\"status\": {\"in\": [\"待发货\", \"已付款\"]}}）和 null（true 是没填的，false 是填了的）；status 只看某几种状态的记录；owner 只看某个会员从网站提交的。每条结果带 owner（提交它的会员，后台加的是 null）和 updated_at。集合很大（几十万条）时传 total: false，不数总数，只回答 more（后面还有没有），快得多；live: true 看线上的样子（不是草稿）。"),
+            spec::<ChangeRecords>("change_records", Scope::Write, "一次改很多条记录（草稿，发布后生效）：按 filter、status、search、owner 或 ids 选出记录（写法和 query_records 一样，不写就是整个集合；“最旧的 2000 条”这种加 sort 和 limit），再用 set 给它们同样的值（{\"status\": \"已发货\"}，null 是清空），或者用 script 按每条记录算出新值（一个 JavaScript 函数，参数是一条记录的字段和 id，返回要改的字段，不改这条就返回 null：r => ({ price: Math.round(r.price * 90) / 100 })，也可以拿两个字段比：r => r.total !== r.qty * r.price ? { total: r.qty * r.price } : null；script 里只能算，不能读写数据），或者 delete: true 把它们都标成待删除，或者 owner_to: 会员编号 把它们转给那个会员（也是草稿：发布以后才是他的；撤回一次发布不会把提交人改回去）。注意它只改数据：函数里的业务逻辑（比如取消订单时把库存放回去）不会跟着跑，要一起做就另外算好、一起改。符合条件的全部一起改，一次最多 10000 条，多了就分段（filter 也能用 id，比如 {\"id\": {\"lt\": 5000}}，或者按时间）；每一条都先检查，有一条不合格就一条都不改，错误里说是哪一条。返回 matched（选中多少条）、changed（真的改了多少条）、sample（几条改前改后的样子，说给管理员听）和 publish_targets：发布时把它原样放进 publish 的 targets。"),
+            spec::<AggregateRecords>("aggregate_records", Scope::Read, "汇总一个集合：符合条件的有多少条（count），数字字段的总和（sum）、平均（avg）、最小（min）、最大（max），可以按某个字段分组（group_by）：一次最多列 100 组（group_limit 可以要到 1000），从大到小；group_total 是一共有多少组，比列出来的多就说明没列完，用 group_offset 接着取，不要把列出来的当成全部去加总。筛选条件和 query_records 一样（filter、status、search）。回答“这个月卖了多少”“每种状态各有几单”这类问题时用它，不要把记录全读出来自己数。"),
+            spec::<Search>("search", Scope::Read, "全文搜索已发布的记录（中文、英文都行），按相关度排序，返回集合、编号和命中的一小段文字。网站页面里用模板函数 search(q, collection=..., limit=...) 做站内搜索，访客只会搜到自己能看的内容。"),
+            spec::<SchedulePublish>("schedule_publish", Scope::Publish, "定时发布：到了时间按普通发布的流程和检查上线，记在发布记录里，发布人是你。at 是时间，tz_offset_minutes 是这个时间所在时区比 UTC 快多少分钟（北京时间 480，默认 0 即 UTC）。不传 targets 就发布到时所有待发布的改动。"),
+            spec::<NoArgs>("list_schedules", Scope::Read, "列出等待中的定时发布和最近执行过的定时发布（时间是 UTC）。"),
+            spec::<IdArgs>("cancel_schedule", Scope::Publish, "取消一个还没执行的定时发布。"),
+            spec::<SetTranslation>("set_translation", Scope::Write, "写一条记录在某种语言里的翻译（草稿，发布后生效）：只传要翻译的文字字段；也可以给这种语言单独的网址名 slug，或用 hide 让它在这种语言里不出现。翻译会记下照着哪个版本的原文译的，原文以后改了，这段翻译就会标成过期。"),
+            spec::<TranslationStatus>("translation_status", Scope::Read, "每种语言的翻译情况：哪些记录缺翻译、哪些因为原文改过而过期。翻译前先看这个。"),
+            spec::<NoArgs>("list_pending", Scope::Read, "列出所有待发布的改动：改了什么、谁改的、波及多少记录。一个集合里待发布的记录超过 20 条时合成一行（target 是 records:集合名，带新建、修改、删除各几条和改了哪些字段），发布时就用这个 target。"),
+            spec::<Publish>("publish", Scope::Publish, "把待发布的改动发布上线：全部，或只发 targets 里列出的几项。发布前整体检查，不通过就什么都不上线。"),
+            spec::<TargetArgs>("list_versions", Scope::Read, "列出一个对象的发布历史（最近 30 个版本）。target 形如 record:12、collection:news。"),
+            spec::<RestoreVersion>("restore_version", Scope::Write, "把一个历史版本放回草稿，不会直接上线；发布后才生效。已删除的对象也能这样找回。"),
+            spec::<DiscardDraft>("discard_draft", Scope::Write, "丢弃一个对象的草稿或待删除标记，回到线上版本；从未发布过的对象会直接消失。target 写 records:<集合> 是丢掉这个集合所有记录的草稿（比如 change_records 改的那一批不要了）。"),
+            spec::<ListReleases>("list_releases", Scope::Read, "最近的发布：编号、谁发布的、说明、时间、改了几样。网站上访客、会员、函数直接写的不算在里面，all: true 才一起列。要撤回某一次发布，先在这里找到它的编号。"),
+            spec::<UndoRelease>("undo_release", Scope::Write, "撤回一次发布：把那次发布改动的每一样东西放回它之前的样子（草稿，发布后才生效）：那次新建的标成待删除，那次删掉的找回来。那次之后又被改过的、正有草稿等着发布的不动，列在 left 里，说给管理员听。返回 put_back（放回了什么）、left 和 publish_targets：发布时把它原样放进 publish 的 targets。"),
+            spec::<NoArgs>("list_views", Scope::Read, "列出所有界面声明（不含已删除的），带状态；有草稿时返回草稿定义。"),
+            spec::<SetView>("set_view", Scope::Structure, "新建或修改界面草稿：它基于哪个集合、显示哪些列、可过滤和排序的字段、允许的操作。发布后才生效。"),
+            spec::<DeleteView>("delete_view", Scope::Structure, "删除界面草稿；从未发布的界面直接消失，已发布的待发布时才真正删除。"),
+            spec::<NoArgs>("get_site_notes", Scope::Read, "读取站点说明（有草稿时返回草稿）和状态。"),
+            spec::<SetSiteNotes>("set_site_notes", Scope::Structure, "修改站点说明草稿：一段给对话模型看的文字，最多 20000 个字符。发布后才生效。"),
+            spec::<NoArgs>("get_site_settings", Scope::Read, "读取网站的前端设置：import_map（浏览器里 import 的包从哪个网址加载）和 script_origins（网站允许加载脚本的其他来源，默认 https://esm.sh）。"),
+            spec::<SetSiteSettings>("set_site_settings", Scope::Structure, "修改网站的设置（草稿，发布后生效）：name 是站点名称（网页标题、内置页面和后台都用它），import_map、script_origins 管前端脚本。只传要改的项，传 null 恢复默认。例：用 React 时 import_map 设为 {\"imports\": {\"react\": \"https://esm.sh/react@19\", \"react/jsx-runtime\": \"https://esm.sh/react@19/jsx-runtime\", \"react-dom/client\": \"https://esm.sh/react-dom@19/client\"}}。"),
+            spec::<SetMemberLogin>("set_member_login", Scope::Structure, "打开或关闭网站的会员注册和登录（草稿，发布后生效）。打开后网站有 /account/signup、/account/login 页面和 /api/v1/members/* 接口；退出登录是 POST /account/logout，页面里写成 <form method=\"post\" action=\"/account/logout\"><button>退出</button></form>，写成链接是打不开的；模板里 member 是当前登录的会员；后台左边会自动出现「用户管理」，关闭后它自动消失；要改它的样子，用 set_view 并写 collection: \"_members\"（字段 email、name、status、created_at、last_login）。网站要做登录功能时用它，不要自己建会员集合。"),
+            spec::<CheckPage>("check_page", Scope::Read, "检查草稿里的一个页面，就像预览会显示的那样：渲染有没有报错（带原因）、站内链接和引用的文件有没有指向不存在的地方、标题和各级小标题，以及该补的东西（没有 title、没有 viewport、图片没有 alt 等）。还有线上不会执行的东西（will_not_work：写在页面里的脚本、标签上的 onclick、来自没被允许的网站的脚本和样式，每条带着怎么改）。写完或改完页面后调用它，ok 不是 true 就先修好。path 是页面的网址，比如 / 或 /about。member 让它以某个会员的身份看这个页面，会员不必真的存在（{\"name\": \"王老师\", \"kind\": \"teacher\"}）；door 是这个人上线后在这个端门口会遇到什么：open、login（被带去登录）或 refused（被拒绝）。"),
+            spec::<RunFunction>("run_function", Scope::Read, "试运行草稿里的一个服务器端函数，什么都不会真的写入：返回它的回答（status、body）、console.log 的内容和出错原因。函数是 _fn 文件夹下的站点文件，网址去掉扩展名：_fn/add.js 是 /_fn/add，teacher/_fn/grade.js 是 /teacher/_fn/grade。写完函数先用它试一遍。method 默认 GET；body 是请求内容；member_id 让它以某个已有的会员的身份运行，member 给一个假想的会员（{\"email\": \"t@example.com\", \"kind\": \"teacher\"}），还没有人注册时就能试。函数在一个端里时，先过这个端的门：进不去的人得到的是门的回答（401 或 403），和线上一样。headers 是请求头（req.headers），raw 是请求内容的原文（req.raw），要验别的服务发来的签名时用它们来试。timer: true 让它像定时任务那样被调用（req.method 是 \"TIMER\"，有 req.timer，没有会员，不过端的门），这时 path 可以是没有网址的文件（/_fn/_jobs/sweep）。函数里除了 db、reply、notify，还有 crypto（randomUUID、random(n)、sha256、hmac、equal）、services（调搭建者登记的外部服务：call、hmac、sign、verify；试运行不会真的发请求，hmac、sign 给的是假签名）和 req.headers、req.raw、req.ip；函数文件可以 import 别的函数文件（import { x } from \"./_lib.js\"，相对路径、写出扩展名，只能是 _fn 文件夹里的 .js、.mjs、.ts），名字或所在文件夹以 _ 开头的是模块，没有网址，只给别的函数引入或给定时任务调用。"),
+            spec::<FunctionLog>("function_log", Scope::Read, "线上的函数最近出错或写了日志的运行：时间、网址、状态、用时、出错原因、console.log 的内容。path 只看某一个函数。"),
+            spec::<NoArgs>("list_ends", Scope::Read, "列出这个环境里的端：第一个是网站本身（name 为空，网址 /），其余每个端是一个有名字的文件夹（文件写在 <name>/ 下，网址 /<name>/），带标题、谁能进（enter）、状态和文件数。"),
+            spec::<SetEnd>("set_end", Scope::Structure, "新建或修改一个端（草稿，发布后生效）。不同的人要用不同的界面时（学生端、老师端、门店端），给每一种人建一个端：name 是它的文件夹名和网址（/<name>/），title 是给人看的名字，enter 是谁能进：public（默认）、members（登录的会员都能进）或一句只看会员的条件，比如 member.kind == 'teacher'（属性用 set_member_data 设）；没登录的访客会被带去登录，不符合条件的会员会被拒绝，端里的页面和函数不用自己检查。端的页面用 write_site_file 写在 <name>/ 下，比如 teacher/index.html。数据是整个环境共用的，各个端读写同一批集合。"),
+            spec::<DeleteEnd>("delete_end", Scope::Structure, "删除一个端，连同它文件夹里的所有文件（草稿，发布后才真正删除）。"),
+            spec::<NoArgs>("list_services", Scope::Read, "列出搭建者在 设置 → 外部服务 里登记的外部服务：name（函数里 services.call、services.hmac、services.sign、services.verify 用它）、base（请求只能发到这个地址下面）、auth（密钥怎么加到请求上：bearer、header、query、basic，或 none 不自动加）、has_key（填了密钥没有）、can_sign（有签名用的私钥）、can_verify（有验签用的公钥）、note。密钥本身谁也看不到，你也不能登记或修改外部服务：缺的请管理员去设置里登记。"),
+            spec::<NoArgs>("list_timers", Scope::Read, "列出定时任务：名字、调用哪个函数（path）、多久一次（every_minutes，每天定点的还有 at 和 tz_offset_minutes）、状态，以及上一次运行的时间（UTC）和有没有出错（last_run；出错的原因用 function_log 看）。last_run 里还有 ms（这一轮用了多少毫秒）、slices（这一轮调了几次，一轮最多 20 次）和 unfinished（这一轮用完了还没做完：一轮接一轮都是 true，说明活来得比做得快，要让每次多做一些，或者让它跑得更勤）。"),
+            spec::<SetTimer>("set_timer", Scope::Structure, "新建或修改一个定时任务（草稿，发布后才开始跑）：让环境自己每隔一段时间调用一个函数，不用等访客来。到点要做的事用它：超时没付款的订单放回库存、每月结账、要分批做完的清理。path 是要调用的函数；不想让外面的人调到，就把文件放在名字以 _ 开头的文件夹里（_fn/_jobs/sweep.js，path 写 /_fn/_jobs/sweep）。every_minutes 是每隔多少分钟一次（最少 1）；每天定点跑的写 every_minutes: 1440，加上 at（\"03:00\"）和 tz_offset_minutes（北京时间 480）。函数被调用时 req.method 是 \"TIMER\"，req.timer 是 {name, due}（due 是这一次该跑的时间，UTC），没有会员，也不过端的门；时间、内存、读写次数的上限和事务规则与平时一样。一次做不完的事分批做：函数返回 {again: true} 会马上再被调用，一轮最多 20 次，还没做完的下一轮（约半分钟后）接着做。服务器停过以后，错过的不补跑，只跑一次。先用 run_function 加 timer: true 试。最多 20 个。"),
+            spec::<SetRoutine>("set_routine", Scope::Structure, "让助手到点自己做一件事（例行任务）：instruction 是到点交给助手的那句话，按 every_minutes、at、tz_offset_minutes（每周的再加 weekday）的时间运行，以设它的管理员的身份。是草稿，发布后才开始跑。做出来的改动默认生成发布申请等人同意；管理员在对话里亲口说了做完直接发布，publish 写 direct，approval 写他那句原话。只有管理员能设。"),
+            spec::<NoArgs>("list_routines", Scope::Read, "列出例行任务：名字、交给助手的话、时间、发布方式、谁设的、状态。"),
+            spec::<DeleteRoutine>("delete_routine", Scope::Structure, "删掉一个例行任务（草稿，发布后才停）。"),
+            spec::<DeleteTimer>("delete_timer", Scope::Structure, "删除一个定时任务（草稿，发布后才停止运行）。"),
+            spec::<ListMembers>("list_members", Scope::Read, "列出网站的注册会员（不含密码）：可按状态 active/disabled 和关键词筛选。"),
+            spec::<SetMemberData>("set_member_data", Scope::Write, "给一个会员设属性（立即生效）：属性是你自己定的键值，比如 {\"kind\": \"teacher\", \"class\": 3}，系统不管它的含义。规则里用 member.kind 读它（集合的 update、delete 规则，端的进门条件），页面模板里是 {{ member.kind }}，函数里是 req.member.kind。给出的键被修改，值写 null 是去掉，其余不动。会员自己改不了属性。"),
+            spec::<SetMemberStatus>("set_member_status", Scope::Write, "停用或恢复一个会员（立即生效）：停用后他不能登录，已登录的会话也会失效。"),
+            spec::<UploadMedia>("upload_media", Scope::Write, "上传图片或 PDF（base64，最大 5 MB）：返回 /uploads/ 路径，可填进 media 字段；图片还返回存下来的宽、高和字节数。照片不用先处理：存的时候会自动扶正、去掉拍摄地点等信息、把最长边缩到 2560 以内并压缩。"),
+            spec::<NoArgs>("list_site_files", Scope::Read, "列出网站的源文件：状态、字节数和行数（有草稿时按草稿）。不含内容，读内容用 get_site_file。"),
+            spec::<PathArgs>("get_site_file", Scope::Read, "按路径读一个网站文件：内容（有草稿时返回草稿）和状态。"),
+            spec::<WriteSiteFile>("write_site_file", Scope::Structure, "新建或替换一个网站文件的草稿，发布后上线。最多 2000 个文件。路径：相对路径，字母（区分大小写）、数字和 . _ / -，不能有 ..，最长 200 个字符，不能在 admin/ api/ uploads/ _hc/ 下，也不能叫 mcp。文本文件（html css js mjs jsx ts tsx json svg txt md xml webmanifest map）：content 是文字，最大 1 MB。二进制文件（png jpg jpeg gif webp avif ico woff woff2 ttf otf mp4 webm）：content 是标准 base64，解码后最大 5 MB。`.html` 是 minijinja 模板，按路径访问（/about 对应 about.html 或 about/index.html），可以 extends 或 include 其他文件，用 collection(名字, filter?, sort?, limit?, offset?) 和 record(集合, 编号) 读线上内容，还有 site、request、member。`.jsx/.ts/.tsx` 会转换后提供（去掉 TypeScript，JSX 走 react/jsx-runtime）。写入时检查语法。用户在画板上手动调整过的元素（get_site_file 返回的 hand_edits）要保留：改写会让它们对不上时，工具不写入，先问用户。"),
+            spec::<EditSiteFile>("edit_site_file", Scope::Structure, "改一个网站文件里的一处，不用把整个文件重写一遍（草稿，发布后上线）：find 是文件里现有的一段文字，要一字不差；replace 是换成什么。find 必须只对上一处，对上多处时多带一点前后的文字，或者传 all: true 全部替换。改完的文件和 write_site_file 一样检查语法。打包过的大脚本、只改一个地址或一个词的时候用它；check_end 的 near 就是可以拿来当 find 的原文。"),
+            spec::<DeleteSiteFile>("delete_site_file", Scope::Structure, "删除一个网站文件：从没发布过的立刻消失，已上线的在发布删除后才消失。"),
+            spec::<WrapProject>("wrap_project", Scope::Structure, "把一个现成的项目整个包进一个端（草稿，发布后上线）：zip 里可以是构建好的网站，也可以是整个项目文件夹。它会自己找出要对外提供的那一层（有 dist、build、out 就用它），把写死从 / 开始的地址改到这个端的网址下，把脚本里调用它自己后端的地址（fetch(\"/api/…\") 这种）指到这个端的函数下（/<end>/_fn/api/…，之后在那里写函数来接，不用再动打包好的脚本），把写在页面里的脚本移成文件，带别的框架花括号的页面按原样输出，自己管网址的项目多放一份首页来回答它里面的所有地址；放不进来的文件（源码、服务器端代码、不认识的类型、太大的）不会让整个包失败，而是列在结果里。end 是端的名字（新的端要给 title；留空是网站本身，什么地址都不改）。replace: true 时，这个端里新包没有的旧文件标记为待删除（_fn 下的函数保留）。结果里的 check 就是 check_end 的结果：ok 不是 true 就照 problems 一条条补，再用 check_end 查，直到通过。大包可以把 zip 原样 POST 到 /api/v1/ends/wrap?end=...&title=...&note=...。"),
+            spec::<CheckEnd>("check_end", Scope::Read, "适配自检：把一个端（end 留空是网站本身）在草稿里的每个页面、样式和脚本查一遍，说出它现在还不能照原样工作的每一处，每一处带着在哪个文件（file）、是什么（what）、怎么补（fix），脚本里的问题还带着那一处的原文（near）：没有首页、渲染报错、链接和文件指向不存在的地方、页面要调用却没有东西接的后端地址（要写成 _fn 下的函数）、要连别的服务器、脚本和样式来自还没允许的网站、写在页面里不会执行的脚本和事件、浏览器找不到的 import。ok 为 true 才算包好了；unsure 里是分不清的（可能是后端地址，也可能是应用自己的页面地址），不挡 ok，看 near 自己判断。包进来一个项目之后、改完一个端之后都用它。它不开浏览器，运行起来才出的错看不到。"),
+            spec::<UploadSiteBundle>("upload_site_bundle", Scope::Structure, "一次上传一个网站文件的 zip（比如 Vite、Next 导出的静态网站，图片和字体一起）作为草稿：每个文件都按 write_site_file 的规则检查，解压后最大 50 MB。有一个文件不合格，整个包都不收，并列出所有问题。replace: true 时，线上有而包里没有的文件会同时标记为待删除；否则保持不变。只有一层顶层文件夹且里面有 index.html 时会去掉这层；目录和 macOS 元数据会跳过。大包也可以把 zip 原样 POST 到 /api/v1/site/bundle?note=...&replace=1。"),
+        ]
+    })
+}
+
+pub fn call(app: &App, actor: &Actor, name: &str, args: Value) -> Result<Value, String> {
+    let spec = specs().iter().find(|s| s.name == name).ok_or_else(|| {
+        let all: Vec<_> = specs().iter().map(|s| s.name).collect();
+        format!("没有名为“{name}”的工具，可用工具：{}。", all.join("、"))
+    })?;
+    if !actor.can(spec.scope) {
+        let need = serde_json::to_value(spec.scope).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+        return Err(format!("“{}”没有权限调用“{name}”：需要 {need} 权限。", actor.name));
+    }
+    let args = if args.is_null() { json!({}) } else { args };
+    // What only reads runs on a reader: the assistant looking through a large collection holds up no write of the
+    // site's (an order, a login). The rest takes its turn at the writer.
+    if ON_READER.contains(&name) {
+        let conn = app.read();
+        return dispatch(app, &conn, actor, name, args);
+    }
+    let conn = app.conn();
+    dispatch(app, &conn, actor, name, args)
+}
+
+/// Tools that only read, on a reader's connection. (Search on Postgres brings its index up to date first, and the
+/// checks and trial runs write and undo: those stay at the writer.)
+const ON_READER: [&str; 20] = [
+    "list_collections", "get_collection", "get_record", "query_records", "aggregate_records", "list_pending", "list_versions", "list_releases",
+    "list_views", "get_site_notes", "get_site_settings", "list_site_files", "get_site_file", "list_members", "list_ends", "list_timers",
+    "list_routines", "translation_status", "function_log", "list_services",
+];
+
+/// Marker of the fall-through message for a listed tool that has no dispatch arm (checked by a test).
+const NOT_IMPLEMENTED: &str = "尚未实现";
+
+fn first_quoted(msg: &str) -> Option<&str> {
+    let rest = &msg[msg.find('`')? + 1..];
+    Some(&rest[..rest.find('`')?])
+}
+
+/// Deserialise a tool's arguments; every failure is a Chinese sentence that names the offending parameter.
+fn parse<T: DeserializeOwned>(tool: &str, args: Value) -> Result<T, String> {
+    let Value::Object(map) = &args else {
+        return Err(format!("“{tool}”的参数必须是一个 JSON 对象，请用 {{\"参数名\": 值}} 的形式传参。"));
+    };
+    let first = match serde_json::from_value::<T>(args.clone()) {
+        Ok(v) => return Ok(v),
+        Err(e) => e.to_string(),
+    };
+    let accepted = || -> String {
+        specs()
+            .iter()
+            .find(|s| s.name == tool)
+            .and_then(|s| s.schema["properties"].as_object())
+            .map(|p| p.keys().cloned().collect::<Vec<_>>().join("、"))
+            .unwrap_or_default()
+    };
+    if let Some(k) = first_quoted(&first) {
+        if first.starts_with("unknown field") && map.contains_key(k) {
+            return Err(format!("“{tool}”没有参数“{k}”：可用的参数是 {}。", accepted()));
+        }
+        let top_level = specs()
+            .iter()
+            .find(|s| s.name == tool)
+            .is_some_and(|s| s.schema["properties"].get(k).is_some());
+        if first.starts_with("missing field") && !map.contains_key(k) && top_level {
+            return Err(format!("“{tool}”缺少必填参数“{k}”：请补上它。"));
+        }
+    }
+    // Find the top-level parameter whose removal changes the outcome.
+    for key in map.keys() {
+        let mut copy = map.clone();
+        copy.remove(key);
+        let same = matches!(serde_json::from_value::<T>(Value::Object(copy)), Err(e) if e.to_string() == first);
+        if !same {
+            return Err(format!("参数“{key}”不正确，请按工具的参数说明修改（{first}）。"));
+        }
+    }
+    Err(format!("“{tool}”的参数不正确，请按工具的参数说明修改（{first}）。"))
+}
+
+fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value) -> Result<Value, String> {
+    match name {
+        "list_collections" => parse::<NoArgs>(name, args).and_then(|_| list_collections(conn)),
+        "get_collection" => get_collection(conn, parse(name, args)?),
+        "create_collection" => create_collection(conn, actor, parse(name, args)?),
+        "update_collection" => update_collection(conn, actor, parse(name, args)?),
+        "delete_collection" => delete_collection(conn, actor, parse(name, args)?),
+        "create_record" => create_record(app, conn, actor, parse(name, args)?),
+        "update_record" => update_record(app, conn, actor, parse(name, args)?),
+        "delete_record" => delete_record(conn, actor, parse(name, args)?),
+        "get_record" => get_record(conn, parse(name, args)?),
+        "query_records" => query_records(conn, parse(name, args)?),
+        "change_records" => change_records(app, conn, actor, parse(name, args)?),
+        "aggregate_records" => aggregate_records(conn, parse(name, args)?),
+        "search" => {
+            let a: Search = parse(name, args)?;
+            let hits = crate::search::search(conn, &a.q, a.collection.as_deref(), crate::access::Viewer::Key, a.limit.unwrap_or(20).clamp(1, 50))?;
+            Ok(json!(hits.into_iter().map(|h| json!({ "collection": h.collection, "id": h.id, "snippet": h.snippet })).collect::<Vec<_>>()))
+        }
+        "schedule_publish" => {
+            let a: SchedulePublish = parse(name, args)?;
+            let note = check_note(&a.note)?;
+            let at = crate::schedule::normalize(conn, &a.at, a.tz_offset_minutes.unwrap_or(0))?;
+            let id = crate::schedule::create(conn, actor, &at, a.targets, note)?;
+            Ok(json!({ "id": id, "at_utc": at }))
+        }
+        "list_schedules" => parse::<NoArgs>(name, args).and_then(|_| Ok(json!(crate::schedule::list(conn)?))),
+        "cancel_schedule" => {
+            let a: IdArgs = parse(name, args)?;
+            crate::schedule::cancel(conn, a.id).map(|_| json!({ "id": a.id, "status": "cancelled" }))
+        }
+        "set_translation" => set_translation(conn, actor, &app.origin, parse(name, args)?),
+        "translation_status" => translation_status(conn, parse(name, args)?),
+        "list_pending" => parse::<NoArgs>(name, args).and_then(|_| pending_view(conn)),
+        "publish" => publish(conn, actor, parse(name, args)?),
+        "list_versions" => list_versions(conn, parse(name, args)?),
+        "restore_version" => restore_version(conn, actor, parse(name, args)?),
+        "discard_draft" => {
+            let a: DiscardDraft = parse(name, args)?;
+            // The note is for whoever reads the session; a dropped draft leaves no history to keep it in.
+            drop(a.note);
+            let all: Vec<String> = a.target.into_iter().chain(a.targets.unwrap_or_default()).collect();
+            if all.is_empty() {
+                return Err("target 或 targets 给一个：要放弃哪一样（或哪几样）的草稿。".into());
+            }
+            let mut out = vec![];
+            for target in all {
+                out.push(discard_draft(conn, actor, TargetArgs { target })?);
+            }
+            Ok(if out.len() == 1 { out.remove(0) } else { json!({ "discarded": out.len(), "each": out }) })
+        }
+        "list_releases" => {
+            let a: ListReleases = parse(name, args)?;
+            changes::releases(conn, a.limit.unwrap_or(20), a.all.unwrap_or(false))
+        }
+        "undo_release" => undo_release(conn, actor, parse(name, args)?),
+        "list_views" => parse::<NoArgs>(name, args).and_then(|_| list_views(conn)),
+        "set_view" => set_view(conn, actor, parse(name, args)?),
+        "delete_view" => delete_view(conn, actor, parse(name, args)?),
+        "get_site_notes" => parse::<NoArgs>(name, args).and_then(|_| get_site_notes(conn)),
+        "set_site_notes" => set_site_notes(conn, actor, parse(name, args)?),
+        "set_member_login" => {
+            let a: SetMemberLogin = parse(name, args)?;
+            crate::members::set_login(conn, actor, a.enabled, check_note(&a.note)?)
+        }
+        "check_page" => {
+            let a: CheckPage = parse(name, args)?;
+            crate::check::page(app, conn, &a.path, a.member.as_ref())
+        }
+        "run_function" => crate::func::trial(conn, &app.data_dir.join("uploads"), parse(name, args)?),
+        "function_log" => {
+            let a: FunctionLog = parse(name, args)?;
+            crate::func::log(conn, a.path.as_deref(), a.limit.unwrap_or(20))
+        }
+        "list_ends" => parse::<NoArgs>(name, args).and_then(|_| crate::ends::list(conn, &app.name(conn, true), &|n| crate::ends::url(app, conn, n))),
+        "set_end" => {
+            let a: SetEnd = parse(name, args)?;
+            crate::ends::set(conn, actor, &a.name, a.title, a.enter, check_note(&a.note)?)
+        }
+        "delete_end" => {
+            let a: DeleteEnd = parse(name, args)?;
+            crate::ends::delete(conn, actor, &a.name, check_note(&a.note)?)
+        }
+        "list_timers" => parse::<NoArgs>(name, args).and_then(|_| crate::timers::list(conn)),
+        "list_services" => parse::<NoArgs>(name, args).map(|_| json!(crate::services::list(conn))),
+        "set_timer" => {
+            let a: SetTimer = parse(name, args)?;
+            let timer = crate::timers::Timer { name: a.name, path: a.path, every_minutes: a.every_minutes, at: a.at, tz_offset_minutes: a.tz_offset_minutes.unwrap_or(0) };
+            crate::timers::set(conn, actor, timer, check_note(&a.note)?)
+        }
+        "set_routine" => {
+            let a: SetRoutine = parse(name, args)?;
+            let note = check_note(&a.note)?;
+            let r = crate::routines::Routine {
+                name: a.name,
+                instruction: a.instruction,
+                every_minutes: a.every_minutes,
+                at: a.at,
+                tz_offset_minutes: a.tz_offset_minutes.unwrap_or(0),
+                weekday: a.weekday,
+                publish: a.publish.unwrap_or_else(|| "ask".into()),
+                approval: a.approval,
+                by: String::new(),
+            };
+            crate::routines::set(conn, actor, r, note)
+        }
+        "list_routines" => parse::<NoArgs>(name, args).and_then(|_| crate::routines::list(conn)),
+        "delete_routine" => {
+            let a: DeleteRoutine = parse(name, args)?;
+            let note = check_note(&a.note)?;
+            crate::routines::delete(conn, actor, &a.name, note)
+        }
+        "delete_timer" => {
+            let a: DeleteTimer = parse(name, args)?;
+            crate::timers::delete(conn, actor, &a.name, check_note(&a.note)?)
+        }
+        "list_members" => {
+            let a: ListMembers = parse(name, args)?;
+            crate::members::list(conn, a.status.as_deref(), a.query.as_deref(), a.limit.unwrap_or(50), a.offset.unwrap_or(0))
+        }
+        "set_member_data" => {
+            let a: SetMemberData = parse(name, args)?;
+            check_note(&a.note)?;
+            crate::members::set_data(conn, a.id, &a.data)
+        }
+        "set_member_status" => {
+            let a: SetMemberStatus = parse(name, args)?;
+            check_note(&a.note)?;
+            crate::members::set_status(conn, a.id, &a.status)
+        }
+        "get_site_settings" => parse::<NoArgs>(name, args).and_then(|_| get_site_settings(conn)),
+        "set_site_settings" => set_site_settings(conn, actor, parse(name, args)?),
+        "upload_media" => upload_media(app, parse(name, args)?),
+        "list_site_files" => parse::<NoArgs>(name, args).and_then(|_| list_site_files(conn)),
+        "get_site_file" => get_site_file(conn, parse(name, args)?),
+        "write_site_file" => write_site_file(conn, actor, parse(name, args)?),
+        "edit_site_file" => edit_site_file(conn, actor, parse(name, args)?),
+        "delete_site_file" => delete_site_file(conn, actor, parse(name, args)?),
+        "upload_site_bundle" => upload_site_bundle(conn, actor, parse(name, args)?),
+        "wrap_project" => wrap_project(app, conn, actor, parse(name, args)?),
+        "check_end" => {
+            let a: CheckEnd = parse(name, args)?;
+            crate::wrap::check(app, conn, a.end.trim())
+        }
+        _ => Err(format!("工具“{name}”{NOT_IMPLEMENTED}：它出现在工具列表里却没有处理逻辑，请联系开发者。")),
+    }
+}
+
+/// Distinguishes a key that is present with `null` (`Some(None)`) from one that is absent (`None`).
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<Value>>, D::Error> {
+    Ok(Some(Option::deserialize(d)?))
+}
+
+fn check_note(note: &str) -> Result<&str, String> {
+    let note = note.trim();
+    if note.is_empty() {
+        return Err("note 不能为空：请用一句话写明这次修改的原因。".into());
+    }
+    if note.chars().count() > 200 {
+        return Err("note 太长：最多 200 个字符，请缩短。".into());
+    }
+    Ok(note)
+}

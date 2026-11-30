@@ -12,7 +12,7 @@ use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Extension;
 use rand::{rngs::OsRng, RngCore};
-use crate::db::{Connection, OptionalExtension};
+use crate::db::Connection;
 use std::time::{Duration, Instant};
 
 /// How long the old address keeps answering for the admin after a switch.
@@ -100,7 +100,7 @@ pub fn plan(app: &App, host: &str, method: &Method, path: &str, query: Option<&s
     let Some(end) = found else {
         // The admin's own address, or a language's, may be a subdomain of the site too.
         let bare = host.split(':').next().unwrap_or_default();
-        let theirs = current(app).is_some_and(|a| host_key(&a) == host)
+        let theirs = app.admin_address().is_some_and(|a| host_key(&a) == host)
             || crate::langs::load(&app.read(), false).is_some_and(|l| l.list.iter().any(|l| l.domain.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(bare))));
         return match (theirs, name) {
             (true, _) => Plan::Stay,
@@ -138,11 +138,6 @@ fn host_key(s: &str) -> String {
     host.strip_suffix(":443").or_else(|| host.strip_suffix(":80")).unwrap_or(host).to_string()
 }
 
-/// The admin origin saved in Settings → Address, if any; `None` when it could not be read.
-pub fn saved(conn: &Connection) -> Option<Option<String>> {
-    conn.query_row("SELECT value FROM site_settings WHERE key = 'admin_origin'", [], |r| r.get::<_, String>(0)).optional().ok()
-}
-
 /// Saves the choice: an admin origin for separate addresses, `None` for one address.
 pub fn save(conn: &Connection, origin: Option<&str>) -> Result<(), String> {
     let done = match origin {
@@ -150,16 +145,6 @@ pub fn save(conn: &Connection, origin: Option<&str>) -> Result<(), String> {
         None => conn.execute("DELETE FROM site_settings WHERE key = 'admin_origin'", []),
     };
     done.map(drop).map_err(|e| format!("保存网址设置失败：{e}"))
-}
-
-/// The admin's own origin when separate addresses is on: the environment's, else the saved one.
-pub fn current(app: &App) -> Option<String> {
-    match app.env_admin_origin.get() {
-        Some(env) => env.clone(),
-        // Asked on every request: as this server last read it, at most `cache::FRESH` ago and never before its own
-        // last write, so a request does not wait on the database for it.
-        None => app.admin_origin.get(app.cache.writes(), || saved(&app.read())).and_then(|(origin, _)| origin),
-    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -354,7 +339,7 @@ pub const ENV_SET: &str = "网址由服务器的环境变量 HC_ADMIN_ORIGIN 设
 
 /// The Address section of the settings page.
 pub fn section(app: &App, typed: Option<String>) -> serde_json::Value {
-    let admin = current(app);
+    let admin = app.admin_address();
     let example_admin = typed.clone().filter(|t| normalize(t).is_some()).or_else(|| admin.clone()).unwrap_or_else(|| {
         let site = host_key(&app.origin);
         let scheme = app.origin.split_once("://").map_or("https", |(s, _)| s);

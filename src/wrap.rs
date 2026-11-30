@@ -4,7 +4,7 @@
 
 use crate::canvas::{attrs, tags, Tag};
 use crate::site::{self, Mode};
-use crate::web::site::{candidates, rebase_css, rebase_html, saved_map, script_origins, site_path};
+use crate::pages::{candidates, rebase_css, rebase_html, saved_map, script_origins, site_path};
 use crate::App;
 use crate::db::Connection;
 use serde_json::{json, Value};
@@ -558,7 +558,7 @@ pub fn check(app: &App, conn: &Connection, end: &str) -> Result<Value, String> {
                 continue;
             }
             let url = format!("/{}", path.strip_suffix("index.html").unwrap_or_else(|| path.trim_end_matches(".html")));
-            let (status, body) = crate::web::site::draft(app, conn, &url);
+            let (status, body) = crate::pages::draft(app, conn, &url);
             let html = String::from_utf8_lossy(&body).into_owned();
             let seen = crate::check::inspect(app, conn, &url, status, &html);
             if status == 500 {

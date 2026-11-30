@@ -290,7 +290,7 @@ pub async fn security_headers(State(app): State<Shared>, mut req: Request, next:
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string).or_else(|| req.uri().authority().map(|a| a.to_string())).unwrap_or_default();
     let (method, query) = (req.method().clone(), req.uri().query().map(str::to_string));
     let p = path.clone();
-    let (admin, on, plan, ours) = tokio::task::spawn_blocking(move || (address::current(&a), crate::ends::on_subdomains(&a), address::plan(&a, &host, &method, &p, query.as_deref()), crate::serve::ours(&a, &host)))
+    let (admin, on, plan, ours) = tokio::task::spawn_blocking(move || (a.admin_address(), crate::ends::on_subdomains(&a), address::plan(&a, &host, &method, &p, query.as_deref()), crate::serve::ours(&a, &host)))
         .await
         .unwrap_or((None, false, address::Plan::Stay, true));
     let bare = || Address { admin: None, here: app.origin.clone(), shared: None };

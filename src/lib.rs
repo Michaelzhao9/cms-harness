@@ -22,6 +22,7 @@ pub mod chat;
 pub mod skills;
 pub mod websearch;
 pub mod members;
+pub mod pages;
 pub mod access;
 pub mod backup;
 pub mod cache;
@@ -85,7 +86,7 @@ pub struct App {
     pub chatgpt: Mutex<chatgpt::Attempt>,
     /// Rendered live pages, kept until something they read is published again.
     pub cache: cache::Cache,
-    /// The admin origin saved in Settings → Address, as last read (`web::address::current`).
+    /// The admin origin saved in Settings → Address, as last read (`App::admin_address`).
     pub admin_origin: cache::Recent<Option<String>>,
     /// `HC_END_SUBDOMAINS` from the environment, set once at startup: it decides surfaces on subdomains when set.
     pub env_end_subdomains: OnceLock<bool>,
@@ -104,6 +105,21 @@ pub struct App {
 }
 
 impl App {
+    /// The admin's own origin when separate addresses is on: the environment's, else the one saved in Settings →
+    /// Address.
+    pub fn admin_address(&self) -> Option<String> {
+        use crate::db::OptionalExtension;
+        match self.env_admin_origin.get() {
+            Some(env) => env.clone(),
+            // Asked on every request: as this server last read it, at most `cache::FRESH` ago and never before its
+            // own last write, so a request does not wait on the database for it. Not kept when it could not be read.
+            None => self
+                .admin_origin
+                .get(self.cache.writes(), || self.read().query_row("SELECT value FROM site_settings WHERE key = 'admin_origin'", [], |r| r.get::<_, String>(0)).optional().ok())
+                .and_then(|(origin, _)| origin),
+        }
+    }
+
     /// The site's name: the published `site_name` setting (the draft with `draft`), else `HC_SITE_NAME`.
     pub fn name(&self, conn: &Connection, draft: bool) -> String {
         crate::changes::setting(conn, "site_name", draft).as_str().map_or_else(|| self.site_name.clone(), String::from)

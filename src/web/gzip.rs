@@ -3,7 +3,7 @@
 //! is an answer under a kilobyte or one already encoded, and so is anything streamed: an answer whose length is
 //! not known when it starts, like the admin chat's events, goes out piece by piece as it always did.
 
-use axum::body::{Body, Bytes, HttpBody};
+use axum::body::{Body, HttpBody};
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
@@ -11,9 +11,7 @@ use axum::response::{IntoResponse, Response};
 
 pub use crate::cache::{gzip, GZIP_MIN as MIN};
 
-/// A gzip copy of an answer's body made before (a cached page's), sent instead of compressing it again.
-#[derive(Clone)]
-pub struct Gzipped(pub Bytes);
+pub use crate::pages::Gzipped;
 
 /// Around everything (`api::router`), outside the handlers and the guard, so it sees each answer as it leaves.
 pub async fn compress(req: Request, next: Next) -> Response {

@@ -228,7 +228,7 @@ pub async fn collection_about(State(app): State<Shared>, Extension(user): Extens
 /// there, else the layout (or fragment) it pulls in that has them; failing that, the home page's.
 pub(super) fn nav_file(conn: &crate::db::Connection, address: &str) -> Result<Option<(String, String)>, String> {
     let rel = address.split(['?', '#']).next().unwrap_or_default().trim_start_matches('/');
-    let mut files = super::site::candidates(rel);
+    let mut files = crate::pages::candidates(rel);
     files.push("index.html".into());
     for file in files {
         if site::check_path(&file).is_err() {

@@ -415,7 +415,7 @@ struct Due {
 pub async fn deliver_due(app: &Shared) -> usize {
     let a = app.clone();
     let read = tokio::task::spawn_blocking(move || {
-        let admin = crate::web::address::current(&a).unwrap_or_else(|| a.origin.clone());
+        let admin = a.admin_address().unwrap_or_else(|| a.origin.clone());
         let conn = a.conn();
         let due: Vec<Due> = conn
             .prepare(

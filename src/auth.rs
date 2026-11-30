@@ -362,3 +362,45 @@ mod hashing {
         assert!(MEMORY.lock().unwrap().len() <= KEPT);
     }
 }
+
+/// An admin signed in to the back office, as a request or a conversation carries them.
+#[derive(Debug, Clone)]
+pub struct AdminUser {
+    pub id: i64,
+    pub email: String,
+    pub role: String,
+    pub csrf: String,
+    pub token_hash: String,
+    /// The admin's own preferences (`mark`, `chat`) with this session's (`nav`) laid over them.
+    pub prefs: serde_json::Value,
+}
+
+impl AdminUser {
+    pub fn actor(&self) -> Actor {
+        Actor { name: self.email.clone(), scopes: role_scopes(&self.role), admin: true }
+    }
+}
+
+/// Every value sent for the cookie `name`, in order. A site on a parent domain can plant a same-named cookie with a
+/// longer path that the browser sends first, so callers that authenticate try them all.
+pub fn cookie_values(headers: &axum::http::HeaderMap, name: &str) -> Vec<String> {
+    headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('=').map(str::to_string))
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// The value of the cookie `name`, from any `Cookie` header: the first one sent.
+pub fn cookie_value(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('=').map(str::to_string))
+        .filter(|t| !t.is_empty())
+}

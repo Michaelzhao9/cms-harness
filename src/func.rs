@@ -1200,3 +1200,9 @@ pub(crate) fn trial(conn: &Connection, uploads: &Path, a: RunFunction) -> Result
     let call = Call { method: method.as_deref().unwrap_or("GET").to_ascii_uppercase(), path: path.to_string(), query, body, member, headers, raw, ip: "127.0.0.1".into(), timer: None };
     Ok(done(run(conn, uploads, &name, &source, &call, true)))
 }
+
+/// `a=1&b=%E5%B0%8F` as pairs of text.
+pub(crate) fn pairs(text: &str) -> Vec<(String, String)> {
+    let decode = |s: &str| percent_encoding::percent_decode_str(&s.replace('+', " ")).decode_utf8_lossy().into_owned();
+    text.split('&').filter(|p| !p.is_empty()).map(|p| p.split_once('=').unwrap_or((p, ""))).map(|(k, v)| (decode(k), decode(v))).collect()
+}
