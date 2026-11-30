@@ -71,7 +71,9 @@ is there.
   tags, and its people are the members who carry one of them. Anyone else is answered as nobody: no tag is put on
   them, no password set, no account turned off, and a new account is made with one of the surface's tags or not
   at all. A member who also carries a tag from somewhere else keeps their password and stays on: that account is
-  the top account's to reset. A tag two surfaces both name is one tag, and its bearers are both surfaces' people.
+  the top account's to reset. A tag belongs to one surface: a second surface is refused a word another names, and should two name one all
+  the same (settings from before that rule) it is neither's on this page: its bearers are handed to neither
+  surface's admin, and neither puts it on anyone or takes it off.
   The assistant of a scoped admin has none of the members tools.
 - **Checked in the kernel**, not in the pages: a short list of tools (`tools/scoped.rs`), each checked before it
   runs and with what it lists cut down after; everything else is refused. Publishing and taking a release back

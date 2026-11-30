@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 // when a site has more members than that.
 const SHOWN: i64 = 200;
 
+const NO_TAG: &str = "这个端没有这个标签。";
 const NO_PAGE: &str = "这个端没有人员页：它用不到账号。";
 
 fn here(end: &str) -> String {
@@ -34,7 +35,11 @@ fn here(end: &str) -> String {
 struct Desk {
     /// The surface as the admin lists it.
     end: Value,
+    /// The tags the page works with: the surface's, less (for an admin with surfaces of their own) any that
+    /// another surface names too.
     tags: Vec<String>,
+    /// Every tag the surface names.
+    named: Vec<String>,
     /// The admin as the tools see them here: with the whole environment, since the members tools are the whole
     /// environment's. What an admin with surfaces of their own may do with them is decided below, not there.
     as_whole: AdminUser,
@@ -51,12 +56,21 @@ impl Desk {
             let conn = app.conn();
             super::admin::people_of(&conn, &app.name(&conn, true), end)
         }?;
-        let tags: Vec<String> = found["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(String::from)).collect();
+        let mut tags: Vec<String> = found["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(String::from)).collect();
+        let named = tags.clone();
         let scoped = user.ends.is_some();
+        if scoped {
+            // A tag is one surface's (`ends::set` refuses a second surface the same word). Should two name one
+            // all the same (settings from before that rule), it is neither's here: its bearers are not handed to
+            // either surface's admin, and neither puts it on anyone.
+            let conn = app.conn();
+            let others: Vec<String> = [true, false].iter().flat_map(|draft| crate::ends::load(&conn, *draft)).filter(|e| e.name != end).flat_map(|e| e.tags).collect();
+            tags.retain(|t| !others.contains(t));
+        }
         if scoped && (tags.is_empty() || !user.ends.as_ref().is_some_and(|mine| mine.iter().any(|m| m == end))) {
             return None;
         }
-        Some(Desk { end: found, tags, as_whole: AdminUser { ends: None, ..user.clone() }, scoped })
+        Some(Desk { end: found, tags, named, as_whole: AdminUser { ends: None, ..user.clone() }, scoped })
     }
 
     /// Whether a member is one of this surface's people: they carry one of its tags.
@@ -164,8 +178,8 @@ pub async fn create(State(app): State<Shared>, Extension(user): Extension<AdminU
     posted(app, user, end, f, move |app, desk, f| {
         let tags: Vec<&str> = f.iter().filter(|(k, _)| k == "tag").map(|(_, v)| v.as_str()).collect();
         // Checked before the account is made: an account is not left behind by tags that will not do.
-        if let Some(stray) = tags.iter().find(|t| !desk.tags.iter().any(|a| a == **t)) {
-            return Err(format!("这个端没有“{stray}”这个标签。"));
+        if tags.iter().any(|t| !desk.tags.iter().any(|a| a == *t)) {
+            return Err(NO_TAG.into());
         }
         // An account with none of the surface's tags would not be one of its people: its maker could not see it.
         if desk.scoped && tags.is_empty() {
@@ -183,7 +197,11 @@ pub async fn tags(State(app): State<Shared>, Extension(user): Extension<AdminUse
     posted(app, user, end, f, move |app, desk, f| {
         let member = desk.member(app, id, false)?;
         let (tag, on) = (one(f, "tag"), one(f, "on") == "1");
-        let mut now: Vec<String> = crate::members::tags_of(&member["data"]).into_iter().filter(|t| desk.tags.contains(t) && t != tag).collect();
+        if !desk.tags.iter().any(|t| t == tag) {
+            return Err(NO_TAG.into());
+        }
+        // The rest of what they carry from this surface stays as it is, a tag the page does not work with too.
+        let mut now: Vec<String> = crate::members::tags_of(&member["data"]).into_iter().filter(|t| desk.named.contains(t) && t != tag).collect();
         if on {
             now.push(tag.to_string());
         }

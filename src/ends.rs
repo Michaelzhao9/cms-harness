@@ -253,7 +253,15 @@ pub fn set(conn: &Connection, actor: &Actor, name: &str, change: Change, note: &
         ends[at].enter = e;
     }
     if let Some(t) = tags {
-        ends[at].tags = check_tags(t)?;
+        let tags = check_tags(t)?;
+        // A tag is one surface's: whoever looks after a surface's people (`web/people.rs`) is given those who carry
+        // its tags, and a word two surfaces shared would hand each the other's. Live surfaces count too: what is
+        // drafted away still lets people in until the next release.
+        let elsewhere = ends.iter().chain(load(conn, false).iter()).filter(|e| e.name != name).find_map(|e| e.tags.iter().find(|t| tags.contains(t)).map(|t| (t.clone(), e.title.clone())));
+        if let Some((tag, other)) = elsewhere {
+            return Err(format!("标签“{tag}”已经是“{other}”的标签：一个标签只属于一个端，给这个端换一个说法（比如前面加上端的名字）。"));
+        }
+        ends[at].tags = tags;
     }
     if let Some(t) = people_title {
         ends[at].people_title = page_word(t)?;

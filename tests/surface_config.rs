@@ -216,3 +216,40 @@ async fn an_admin_of_one_surface_looks_after_its_people_and_nobody_else() {
         assert!(!cms_harness::tools::offered(&scoped, t), "{t}");
     }
 }
+
+#[tokio::test]
+async fn a_tag_is_one_surfaces_and_a_shared_one_is_nobodys_to_an_admin_of_one() {
+    let app = app();
+    shop(&app);
+    let b = builder();
+    // A second surface may not name a tag the first has.
+    let why = err(&app, &b, "set_end", json!({ "name": "desk", "title": "客服端", "tags": ["客服", "店长"], "note": "n" }));
+    assert!(why.contains("标签“店长”已经是“门店端”的标签"), "{why}");
+    ok(&app, &b, "set_end", json!({ "name": "desk", "title": "客服端", "tags": ["客服"], "note": "n" }));
+    // Its own tags again are fine.
+    ok(&app, &b, "set_end", json!({ "name": "shop", "tags": ["店长", "店员"], "note": "n" }));
+    // Settings from before that rule: two surfaces naming one word. It is written as such settings were.
+    let both = json!([{ "name": "shop", "title": "门店端", "enter": "public", "tags": ["店长", "管理"] }, { "name": "desk", "title": "客服端", "enter": "public", "tags": ["客服", "管理"] }]);
+    app.conn().execute("UPDATE options SET draft = ?1 WHERE key = 'ends'", [both.to_string()]).unwrap();
+    let id = |account: &str, tag: &str| {
+        let id = ok(&app, &b, "create_member", json!({ "email": account, "password": "abc12345", "name": account, "note": "n" }))["id"].as_i64().unwrap();
+        ok(&app, &b, "set_member_data", json!({ "id": id, "data": { "tag": tag }, "note": "n" }));
+        id
+    };
+    let (boss, lead) = (id("boss", "管理"), id("lead", "店长、管理"));
+    let s = session_with(&app, &["shop"]).await;
+    let (_, _, page) = get_with(&app, "/admin/e/shop/people", Some(&s.0)).await;
+    // Whoever carries only the shared word is not handed to this admin, and the word is not theirs to give.
+    assert!(page.contains(">lead<") && !page.contains(">boss<") && !page.contains("value=\"管理\""), "{page}");
+    for what in ["password", "status"] {
+        let fields = [("password", "taken-over"), ("status", "disabled")];
+        assert_eq!(post_form(&app, &format!("/admin/e/shop/people/{boss}/{what}"), Some(&s), &fields).await.0, StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(post_form(&app, &format!("/admin/e/shop/people/{lead}/{what}"), Some(&s), &fields).await.0, StatusCode::BAD_REQUEST, "{what}");
+    }
+    assert_eq!(post_form(&app, &format!("/admin/e/shop/people/{lead}/tags"), Some(&s), &[("tag", "管理"), ("on", "0")]).await.0, StatusCode::BAD_REQUEST);
+    // Taking their own tag off leaves the shared one where it was.
+    assert_eq!(post_form(&app, &format!("/admin/e/shop/people/{lead}/tags"), Some(&s), &[("tag", "店长"), ("on", "0")]).await.0, StatusCode::SEE_OTHER);
+    let all = ok(&app, &b, "list_members", json!({}));
+    let tag = |id: i64| all["items"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap()["data"]["tag"].clone();
+    assert_eq!((tag(boss), tag(lead)), (json!("管理"), json!("管理")), "{all}");
+}
