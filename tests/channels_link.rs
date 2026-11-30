@@ -157,7 +157,12 @@ async fn a_connection_ends_with_its_admin_and_with_the_old_password() {
     let app = app();
     let id = connected(&app, "builder");
     let admin = link::get(&app.conn(), id).unwrap().admin_id;
-    let again = |app: &Shared| link::create(&app.conn(), Kind::Telegram, admin, "5", &json!({ "token": "42:secret-token" })).unwrap();
+    // Paired again, by whichever admin there is now.
+    let again = |app: &Shared| {
+        let conn = app.conn();
+        let admin: i64 = conn.query_row("SELECT max(id) FROM admins", [], |r| r.get(0)).unwrap();
+        link::create(&conn, Kind::Telegram, admin, "5", &json!({ "token": "42:secret-token" })).unwrap()
+    };
     // A reset: whoever had the old password may have paired a chat app of their own.
     cms_harness::auth::create_admin(&app.conn(), "builder@test", "builder", Some("another-pass")).unwrap();
     assert!(link::get(&app.conn(), id).is_none(), "a reset ends it, like the account's sessions");
@@ -165,8 +170,8 @@ async fn a_connection_ends_with_its_admin_and_with_the_old_password() {
     let id = again(&app);
     cms_harness::web::session::change_password(&app.conn(), admin, "another-pass", "a-third-pass", "").unwrap();
     assert!(link::get(&app.conn(), id).is_none(), "a new password ends it");
-    // The account removed, and the next one made: SQLite gives it the same number, and the phone that was paired
-    // with the old account must not speak as the new one.
+    // The account removed, and the next one made: SQLite gives it the same number (Postgres the next), and the
+    // phone that was paired with the old account must not speak as the new one.
     let id = again(&app);
     app.conn().execute("DELETE FROM admins WHERE id = ?1", [admin]).unwrap();
     cms_harness::auth::create_admin(&app.conn(), "next@test", "builder", Some("secret-pass")).unwrap();
@@ -176,9 +181,15 @@ async fn a_connection_ends_with_its_admin_and_with_the_old_password() {
     // A database made before the row was tied to its admin does not drop it by itself: making an admin does.
     let id = again(&app);
     let conn = app.conn();
-    conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
-    conn.execute("DELETE FROM admins WHERE id = ?1", [admin]).unwrap();
-    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    let next: i64 = conn.query_row("SELECT max(id) FROM admins", [], |r| r.get(0)).unwrap();
+    if conn.engine() == cms_harness::db::Engine::Postgres {
+        conn.execute_batch("ALTER TABLE connections DROP CONSTRAINT connections_admin_id_fkey;").unwrap();
+        conn.execute("DELETE FROM admins WHERE id = ?1", [next]).unwrap();
+    } else {
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute("DELETE FROM admins WHERE id = ?1", [next]).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    }
     assert!(link::get(&conn, id).is_some());
     cms_harness::auth::create_admin(&conn, "third@test", "builder", Some("secret-pass")).unwrap();
     assert!(link::get(&conn, id).is_none(), "left without its admin, it is gone before the number is given out again");
@@ -186,7 +197,8 @@ async fn a_connection_ends_with_its_admin_and_with_the_old_password() {
     // Ended from the admin's pages: the worker and the conversation go with the row.
     let id = again(&app);
     let conn = app.conn();
-    link::end(&app, &conn, &link::of_admin(&conn, admin));
+    let third: i64 = conn.query_row("SELECT max(id) FROM admins", [], |r| r.get(0)).unwrap();
+    link::end(&app, &conn, &link::of_admin(&conn, third));
     drop(conn);
     assert!(link::get(&app.conn(), id).is_none());
 }
