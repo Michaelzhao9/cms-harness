@@ -170,8 +170,9 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
     .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("服务器内部错误：{e}")).into_response())
 }
 
-/// An address nothing answers at, which stands in for one that is outside an admin's surfaces.
-const NOWHERE: &str = "zz-none-0";
+/// An address nothing answers at, which stands in for one that is outside an admin's surfaces. A file's name:
+/// a site that draws one page for every address without one (`200.html`) does not draw it for this.
+const NOWHERE: &str = "zz-none-0.html";
 
 /// An unknown, expired or ended preview token: nothing.
 fn gone() -> Response {

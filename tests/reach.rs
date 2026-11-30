@@ -422,7 +422,7 @@ fn asking_to_publish_a_collection_outside_reach_says_nothing_of_what_waits_there
     let (waiting, idle, nowhere) = (said("salaries"), said("news"), said("nothing"));
     assert_eq!(waiting.replace("salaries", "·"), nowhere.replace("nothing", "·"));
     assert_eq!(idle.replace("news", "·"), nowhere.replace("nothing", "·"));
-    assert!(!waiting.contains(&format!("record:{salary}")), "{waiting}");
+    assert!(!waiting.contains(&format!("record:{salary}")) && !waiting.contains("zz_none"), "{waiting}");
     // The same from the kernel's own way in, which the assistant's publish comes through.
     let direct = cms_harness::changes::expand(&app.conn(), &who, &["records:salaries".to_string()]).unwrap_err();
     let missing = cms_harness::changes::expand(&app.conn(), &builder(), &["records:nothing".to_string()]).unwrap_err();

@@ -64,8 +64,8 @@ pub struct Reach {
     all: Vec<String>,
     /// The collections their surfaces' files use.
     collections: BTreeSet<String>,
-    /// The site's languages other than its first, drafted or live: an address may begin with one (`/en/…`), and
-    /// what follows is the address itself.
+    /// The site's languages other than its first, as drafted (what the preview and a check read): an address
+    /// may begin with one (`/en/…`), and what follows is the address itself.
     langs: Vec<String>,
 }
 
@@ -87,7 +87,7 @@ impl Reach {
             .and_then(|mut q| q.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()))
             .unwrap_or_default();
         let collections = names.into_iter().filter(|n| texts.iter().any(|t| site_uses(t, n))).collect();
-        let langs = [true, false].iter().filter_map(|draft| crate::langs::load(conn, *draft)).flat_map(|l| l.list.into_iter().skip(1).map(|l| l.code)).collect();
+        let langs = crate::langs::load(conn, true).into_iter().flat_map(|l| l.list.into_iter().skip(1).map(|l| l.code)).collect();
         Some(Reach { ends, all, collections, langs })
     }
 

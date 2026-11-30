@@ -187,7 +187,16 @@ pub(super) fn call(app: &App, conn: &Connection, actor: &Actor, reach: &Reach, n
             if left.iter().any(|l| !outside.iter().any(|o| o.stand_in == l.asked)) {
                 return Err(NOT_THEIRS.into());
             }
-            let said = |text: String| outside.iter().fold(text, |text, o| text.replace(&o.stand_in, &o.asked));
+            // A target is said whole (`records:news`) and by its name alone (`news`): both are put back.
+            let said = |text: String| {
+                outside.iter().fold(text, |text, o| {
+                    let text = text.replace(&o.stand_in, &o.asked);
+                    match (o.stand_in.split_once(':'), o.asked.split_once(':')) {
+                        (Some((_, stand_in)), Some((_, asked))) => text.replace(stand_in, asked),
+                        _ => text,
+                    }
+                })
+            };
             match dispatch(app, conn, actor, name, args) {
                 Ok(v) => serde_json::from_str(&said(trimmed(conn, actor, reach, name, v).to_string())).map_err(|_| NOT_THEIRS.to_string()),
                 Err(e) => Err(said(e)),
