@@ -1282,8 +1282,16 @@ if (cbar && frame) {
           if (out.reload) reloadFrames();
         })
         .catch((err) => {
-          toast(tr('文字没改成', 'Text not changed'), err.message, true);
           reloadFrames();
+          // Refused here (template code, data it cannot place): the same edit, written for the chat, one press away.
+          const was = typeof m.was === 'string' ? m.was.trim() : '';
+          if (err.status === 400 && was && ask && !ask.value.trim()) {
+            ask.value = tr(`在 ${pageAddress()} 这一页，把“${was}”改成“${m.text.trim()}”`, `On ${pageAddress()}, change “${was}” to “${m.text.trim()}”`);
+            fitAsk();
+            toast(tr('这段字要在对话里改', 'This text changes in the chat'), tr('它来自模板或数据，预览里改不了。已经替你写进对话框，按发送就改。', 'It comes from a template or data, so the preview cannot change it. The edit is written in the chat box: press send.'), true);
+            return;
+          }
+          toast(tr('文字没改成', 'Text not changed'), err.message, true);
         });
     } else if (m.type === 'hc:move' && typeof m.src === 'string') {
       // Where things sit is an edit of the width being looked at.

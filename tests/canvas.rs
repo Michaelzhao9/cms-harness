@@ -232,3 +232,23 @@ async fn a_text_the_page_shows_from_a_record_is_changed_in_that_record() {
     let (status, _, _) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#5"), ("text", "x")]).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn a_paragraph_of_a_rich_text_is_changed_in_its_record() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "create_collection", json!({ "name": "posts", "title": "文章", "read": "public", "note": "n", "fields": [{ "name": "body", "title": "正文", "type": "richtext" }] }));
+    ok(&app, &editor(), "create_record", json!({ "collection": "posts", "note": "n", "data": { "body": "<p>夏天来了，新品上架 & 促销</p><p>欢迎光临本店</p>" } }));
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "note": "n",
+        "content": "<!doctype html><html><head><title>t</title></head><body>{% for p in collection('posts') %}<div>{{ p.body|safe }}</div>{% endfor %}</body></html>" }));
+    publish_all(&app);
+    let s = admin_session(&app, "editor").await;
+    // The clicked paragraph is one piece of the field: that piece changes, the rest stays as written.
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#5"), ("text", "秋天来了 & 新品"), ("was", "夏天来了，新品上架 & 促销")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = ok(&app, &reader(), "query_records", json!({ "collection": "posts", "status": ["changed"] }));
+    assert_eq!(rows["items"][0]["data"]["body"], "<p>秋天来了 &amp; 新品</p><p>欢迎光临本店</p>", "{rows}");
+    // A short text is not looked for inside longer ones.
+    let (status, _, _) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#5"), ("text", "x"), ("was", "本店")]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

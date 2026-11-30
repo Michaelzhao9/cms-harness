@@ -530,7 +530,12 @@ figcaption code { padding: 0; background: none; font-size: 11px; color: var(--mu
 .tagpick:focus-visible, .tagpick:has(input:focus-visible) { outline: 2px solid var(--ink); outline-offset: 2px; }
 .people .set { border-bottom: 1px solid var(--hair); }
 .people .pair2 { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
-@media (max-width: 720px) { .who li { flex-wrap: wrap; } .who .tagpicks { flex-wrap: wrap; flex-basis: 100%; padding-left: 52px; } }
+/* A phone: the face, the name and the two small actions on one line; the tags under the name. */
+@media (max-width: 720px) {
+  .who li:not(.none) { display: grid; grid-template-columns: 38px minmax(0, 1fr) auto auto; column-gap: 12px; row-gap: 10px; align-items: center; }
+  .who li > .face { align-self: start; }
+  .who .tagpicks { grid-row: 2; grid-column: 2 / -1; flex-wrap: wrap; }
+}
 .attrs .in { height: 32px; min-width: 14em; padding: 0 10px; border: 1px solid var(--rule); border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 /* A collection as a spreadsheet: out as CSV, rows in as drafts. */
 .sheet { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 8px 28px 10px; font-size: 13px; }
@@ -1142,7 +1147,7 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
 .attr-edit > summary::-webkit-details-marker { display: none; }
 .attr { display: inline-flex; align-items: baseline; gap: 6px; height: 26px; padding: 0 10px; border-radius: 999px; background: var(--tint); font-size: 13px; color: var(--ink); line-height: 26px; }
 .attr .k { font-size: 12px; color: var(--muted); }
-.attr-edit > summary .txt { margin-left: 4px; }
+.attr-edit > summary .attr + .txt { margin-left: 4px; }
 .attr-edit[open] > summary .txt { display: none; }
 .attr-edit > .fields { width: min(320px, 100%); margin: 10px 0 6px; padding: 14px; border-radius: 12px; background: #fff; box-shadow: 0 0 0 1px var(--hair), 0 8px 24px -12px rgba(16, 16, 24, .18); gap: 12px; }
 .attr-edit .pair2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }

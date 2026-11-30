@@ -302,23 +302,48 @@ pub async fn text(State(app): State<Shared>, Extension(user): Extension<AdminUse
 fn from_record(app: &crate::App, user: &AdminUser, was: &str, text: &str) -> Result<Out, String> {
     let was = was.trim();
     let conn = app.conn();
-    // What the records hold, as JSON writes it: a cheap first look in the database, then field by field.
-    let quoted = serde_json::to_string(was).map_err(|e| e.to_string())?;
-    let like = format!("%{}%", quoted.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    // A cheap first look in the database, by the text's longest run that JSON and HTML write as it is; then
+    // field by field.
+    let run = was.split(['&', '<', '>', '"', '\\', '\n', '\t']).max_by_key(|s| s.len()).unwrap_or_default();
+    let like = format!("%{}%", run.replace('%', "\\%").replace('_', "\\_"));
     let sql = format!("SELECT id, collection, coalesce(draft, published) FROM records WHERE coalesce(draft, published) {} ?1 ESCAPE '\\' LIMIT 20", conn.engine().like());
     let rows: Vec<(i64, String, Option<String>)> = conn
         .prepare(&sql)
         .and_then(|mut q| q.query_map([&like], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|rows| rows.flatten().collect()))
         .map_err(|e| e.to_string())?;
-    let mut found: Vec<(i64, String, String, String)> = vec![];
+    use crate::schema::FieldType;
+    // A field that is the text, or else (a paragraph of a long text, of a rich text) holds it once: its new value.
+    let (mut whole, mut part): (Vec<_>, Vec<_>) = (vec![], vec![]);
     for (id, collection, doc) in rows {
         let Ok(def) = changes::effective_def(&conn, &collection) else { continue };
         let doc: Value = doc.and_then(|d| serde_json::from_str(&d).ok()).unwrap_or_default();
-        for f in def.fields.iter().filter(|f| f.kind == crate::schema::FieldType::Text && doc[&f.name].as_str().is_some_and(|v| v.trim() == was)) {
-            found.push((id, f.name.clone(), def.title.clone(), f.title.clone()));
+        for f in def.fields.iter().filter(|f| matches!(f.kind, FieldType::Text | FieldType::Richtext)) {
+            let Some(v) = doc[&f.name].as_str() else { continue };
+            let found = (id, f.name.clone(), def.title.clone(), f.title.clone());
+            if f.kind == FieldType::Text && v.trim() == was {
+                whole.push((found, text.to_string()));
+                continue;
+            }
+            // Rich text is HTML: the words are there as HTML writes them.
+            let html = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            let (needle, new) = match f.kind {
+                FieldType::Richtext => (html(was), html(text)),
+                _ => (was.to_string(), text.to_string()),
+            };
+            // ponytail: a short text could sit by chance in an unrelated record; under 6 characters only a whole
+            // field counts.
+            if was.chars().count() >= 6 && v.matches(needle.as_str()).count() == 1 {
+                part.push((found, v.replacen(needle.as_str(), &new, 1)));
+            }
         }
     }
-    let [(id, field, collection, title)] = found.as_slice() else { return Err("不止一处，或者一处都没有".into()) };
+    let one = match (whole.len(), part.len()) {
+        (1, _) => whole.pop(),
+        (0, 1) => part.pop(),
+        _ => None,
+    };
+    let Some(((id, field, collection, title), text)) = one else { return Err("不止一处，或者一处都没有".into()) };
+    let (id, text) = (&id, text.as_str());
     // A hand edit like any other: on the line, taken back and done again from there.
     let target = Target::Record(*id);
     let before = hand::before(&conn, std::slice::from_ref(&target))?;
