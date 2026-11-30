@@ -62,8 +62,8 @@ fn failures_and_cancellations_publish_nothing() {
     let gone = cms_harness::auth::Actor { name: "gone@test".into(), scopes: cms_harness::auth::role_scopes("builder"), admin: true, ends: None };
     let a = schedule::create(&app.conn(), &gone, &hour, None, "x").unwrap();
     let b = schedule::create(&app.conn(), &builder(), &hour, None, "x").unwrap();
-    schedule::cancel(&app.conn(), b).unwrap();
-    assert!(schedule::cancel(&app.conn(), b).is_err(), "only once");
+    schedule::cancel(&app.conn(), &builder(), b).unwrap();
+    assert!(schedule::cancel(&app.conn(), &builder(), b).is_err(), "only once");
     app.conn().execute("DELETE FROM admins WHERE email = 'gone@test'", []).unwrap();
     app.conn().execute("UPDATE schedules SET at = datetime('now', '-1 second')", []).unwrap();
     assert_eq!(schedule::run_due(&app.conn()).unwrap(), 1);

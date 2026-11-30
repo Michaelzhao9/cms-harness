@@ -788,7 +788,6 @@ name 要是一段文字，或者 null 恢复默认。	name must be text, or null
 下载	Download
 从备份恢复	Restore from a backup
 我知道这会用备份替换现在的全部内容	I understand this replaces everything with the backup
-恢复	Restore
 “{}”是编辑：只有搭建者（builder）可以备份和恢复。	“{}” is an editor: only builders can back up and restore.
 请先选择一个备份文件（.zip）。	Choose a backup file (.zip) first.
 恢复会替换现在的全部内容：请先勾选确认。	A restore replaces everything: tick the box to confirm.
@@ -1672,3 +1671,6 @@ QQ 没有收下这条消息（{}：{}）。	QQ did not take this message ({}: {}
 还没有分到端，什么也看不到	No surface given yet: sees nothing
 改管理范围	Change what they manage
 搭建者：还能改结构、密钥和设置	Builder: also changes structure, keys and settings
+这件事不在你管理的范围里：需要的话请找最高管理员。	This is outside what you manage: ask the top admin if you need it.
+没有这个页面。	There is no such page.
+没有编号为 {} 的发布申请。	There is no publish request numbered {}.

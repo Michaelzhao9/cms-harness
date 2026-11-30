@@ -219,7 +219,7 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
         "list_schedules" => parse::<NoArgs>(name, args).and_then(|_| Ok(json!(crate::schedule::list(conn)?))),
         "cancel_schedule" => {
             let a: IdArgs = parse(name, args)?;
-            crate::schedule::cancel(conn, a.id).map(|_| json!({ "id": a.id, "status": "cancelled" }))
+            crate::schedule::cancel(conn, actor, a.id).map(|_| json!({ "id": a.id, "status": "cancelled" }))
         }
         "set_translation" => set_translation(conn, actor, &app.origin, parse(name, args)?),
         "translation_status" => translation_status(conn, parse(name, args)?),

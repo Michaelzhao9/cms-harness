@@ -172,8 +172,9 @@ async fn nobody_but_the_top_account_manages_admins() {
                 let (status, _, body) = post_form(&app, path, Some(s), fields).await;
                 assert!(status == StatusCode::FORBIDDEN && body.starts_with("只有最高管理员可以"), "{path} as {who}: {status} {body}");
             }
-            // An admin with surfaces of their own is refused whatever their role.
-            assert_eq!(post_form(&app, path, Some(&desk), fields).await.0, StatusCode::FORBIDDEN, "{path} as an admin with surfaces");
+            // An admin with surfaces of their own is refused whatever their role, and before the handler is
+            // reached: to them the page is not there (the guard in `web::mod`).
+            assert_eq!(post_form(&app, path, Some(&desk), fields).await.0, StatusCode::NOT_FOUND, "{path} as an admin with surfaces");
             // The top account without its form's token is nobody.
             assert_eq!(post_form(&app, path, Some(&(boss.0.clone(), second.1.clone())), fields).await.0, StatusCode::FORBIDDEN, "{path} with another session's token");
             assert_eq!(post_form(&app, path, None, fields).await.0, StatusCode::UNAUTHORIZED, "{path} without a session");
@@ -327,6 +328,8 @@ async fn an_admin_with_surfaces_is_given_only_their_own_two_rows_of_settings() {
         for text in ["站点名称", "网站语言", "对话用的模型", "联网搜索", "技能", "给对话的说明", "接入你自己的 AI", "MCP 地址", "密钥", "连接聊天软件", "通知", "外部服务", "备份", "数据库", "网址", "整个环境", "管理员", "学生端", "老师端"] {
             assert!(!rows.contains(text), "{text} shown to {email}: {rows}");
         }
+        // Nowhere on the page, the sidebar included: the surface that is not theirs, by name or by folder.
+        assert!(!page.contains("学生端") && !page.contains("/student/"), "another surface shown to {email}");
         for action in ["keys", "notes", "name", "admins", "model", "backup", "restore", "languages", "web-search", "skills", "address", "subdomains", "channels", "hooks", "services"] {
             assert!(!page.contains(&format!("action=\"/admin/settings/{action}")), "{action} offered to {email}");
         }
@@ -405,7 +408,7 @@ async fn the_admins_row_reads_in_english() {
     let desk = log_in(&app, "desk@test", "secret-pass").await;
     post_form(&app, "/admin/settings/appearance", Some(&desk), &[("lang", "en")]).await;
     let (status, _, body) = post_form(&app, &to, Some(&desk), &[("reach", "whole")]).await;
-    assert!(status == StatusCode::FORBIDDEN && !chinese(&body), "{body}");
+    assert!(status == StatusCode::NOT_FOUND && !chinese(&body), "{body}");
     let (_, _, page) = get_with(&app, "/admin/settings", Some(&desk.0)).await;
     let account = &page[page.find("id=\"s-account\"").unwrap()..];
     assert!(account.contains("Manages the surfaces given to you"), "what their account's row says they may do");

@@ -175,7 +175,7 @@ async fn a_platform_that_calls_in_is_connected_paired_heard_and_answered() {
     cms_harness::auth::create_admin(&app.conn(), "second@test", "builder", Some("secret-pass")).unwrap();
     let (_, headers, _) = post_form(&app, "/admin/login", None, &[("email", "second@test"), ("password", "secret-pass")]).await;
     let theirs = settings(headers["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string()).await;
-    assert!(theirs.contains("builder@test") && !theirs.contains(&hook) && !theirs.contains(&code), "another builder sees that it exists, not how to pair with it");
+    assert!(theirs.contains("飞书") && !theirs.contains("builder@test") && !theirs.contains(&hook) && !theirs.contains(&code), "another builder sees that it exists, not whose it is or how to pair with it");
 
     // ---- the address: its key, the platform's own check, the platform's token ----
     let json_type = "application/json";

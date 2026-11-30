@@ -52,6 +52,42 @@ within a week.
 - Admin pages send `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; …` with no inline
   scripts or styles, plus `X-Frame-Options`, `Referrer-Policy` and `X-Content-Type-Options`; HSTS on https.
 
+## Who manages what (the top account, and admins with surfaces of their own)
+
+The account that made the environment is the **top account** (in a database from before this existed: its first
+builder). Only it appoints, resets and removes admins, and only it can give an admin the surfaces (端) they
+manage. An admin who was given none has the whole environment, as before.
+
+An admin with surfaces of their own is meant not only to be unable to change the rest, but not to learn that it
+is there.
+
+- **What is theirs** follows from the site's own files: a collection is within reach when a file of one of their
+  surfaces uses it. Content two surfaces use is within reach of both, and either's admin can change it.
+- **No structure and no code, whatever their role.** A page's template and a server function read any collection,
+  so whoever could write one would be giving themselves the rest. A scoped admin changes records and publishes
+  them; pages, collections, screens, surfaces, timers and settings are not theirs.
+- **Checked in the kernel**, not in the pages: a short list of tools (`tools/scoped.rs`), each checked before it
+  runs and with what it lists cut down after; everything else is refused. Publishing and taking a release back
+  are checked in `changes::publish` and `changes::undo` themselves, which a request, a schedule, the chat and a
+  chat app all go through. The surfaces are read from the account's row with every request, every scheduled run
+  and every message from a chat app, so taking one away holds from the next thing done.
+- **What is outside reads as what does not exist.** The tool is run about a stand-in that is known not to exist,
+  and what it says of the stand-in is what they are told, so the two answers are the same by how they are made.
+  In the back office a page outside their surfaces and a page that is not there get the same 404.
+- **What they are shown:** their surfaces and the content those use in the sidebar, the workbench and the preview
+  of their surfaces' pages (another surface's pages, files and functions are not served to their preview; what
+  pages load from the site's own folders is), the publish page with what is theirs to publish, releases that
+  changed nothing else, their own chat, and their own account. The Environment page, members, media library,
+  tools page, hand edits and every environment setting are not.
+- **Their assistant** has the same short list of tools, is told where its reach ends and not what is beyond it,
+  and is not given the site's notes (which may speak of the rest).
+- **What it does not hide.** Record numbers are one sequence for the whole environment, so gaps in the numbers of
+  their own records say that other records exist. A surface open to the public can be visited like any visitor
+  would. A relation field on their own content names the records it points at. Usage is read from the text of
+  the surface's files, so a collection a page only mentions is within reach too.
+- A row whose list of surfaces cannot be read gives no surface at all, never all of them. The top account cannot
+  be given surfaces.
+
 ## The chat assistant
 
 - It runs every change through the same tool layer as API keys, with the logged-in admin's permissions, minus the

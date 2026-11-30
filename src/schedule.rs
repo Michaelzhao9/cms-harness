@@ -78,9 +78,11 @@ pub fn list(conn: &Connection) -> Result<Vec<Value>, String> {
     rows.collect::<Result<_, _>>().map_err(db)
 }
 
-/// Cancels a schedule that has not run.
-pub fn cancel(conn: &Connection, id: i64) -> Result<(), String> {
-    match conn.execute("UPDATE schedules SET status = 'cancelled' WHERE id = ?1 AND status = 'waiting'", [id]).map_err(db)? {
+/// Cancels a schedule that has not run. An admin with surfaces of their own (`reach`) cancels the ones they set:
+/// another's may hold anything, and to them it is not there. Checked here, where the page and the tool both come.
+pub fn cancel(conn: &Connection, actor: &Actor, id: i64) -> Result<(), String> {
+    let only_own = if actor.ends.is_some() { actor.name.as_str() } else { "" };
+    match conn.execute("UPDATE schedules SET status = 'cancelled' WHERE id = ?1 AND status = 'waiting' AND (?2 = '' OR actor = ?2)", params![id, only_own]).map_err(db)? {
         0 => Err(format!("没有等待中的定时发布 {id}：它可能已经发布或取消了。")),
         _ => Ok(()),
     }

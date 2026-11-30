@@ -263,6 +263,14 @@ pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUse
     // Only a record's number: a link must not be able to put words of its own before the assistant.
     let chat_ctx = Some(get("ctx")).filter(|c| c.strip_prefix("record:").is_some_and(|n| !n.is_empty() && n.len() <= 18 && n.bytes().all(|b| b.is_ascii_digit()))).unwrap_or_else(|| format!("page:{p}"));
     content::blocking(move || {
+        // An admin with surfaces of their own is shown a page of theirs: asked for another, or for none, they get
+        // their first surface's.
+        let reach = crate::reach::Reach::of(&app.read(), &user.actor());
+        let p = match &reach {
+            Some(reach) if !reach.page(&p) => reach.first_page(),
+            _ => p,
+        };
+        let chat_ctx = if chat_ctx.starts_with("page:") { format!("page:{p}") } else { chat_ctx };
         let link = |w: &str, v: &str, m: bool| format!("/admin?p={p}&w={w}&v={v}&marks={}", if m { 1 } else { 0 });
         // Drafts come from the admin's own preview entry; live is the live site itself (on its own origin in separate).
         let token = super::session::issue_preview(&app.conn(), &user.token_hash).map_err(content::internal)?;
@@ -280,9 +288,10 @@ pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUse
             "width": width,
             "version": version,
             "marks": marks,
-            "routes": routes(&app),
+            "routes": routes(&app).into_iter().filter(|page| reach.as_ref().is_none_or(|r| r.page(page))).collect::<Vec<_>>(),
             "published": published,
-            "hand": crate::hand::count(&app.conn()).unwrap_or(0),
+            // Hand edits are to pages, which an admin with surfaces of their own does not change.
+            "hand": if reach.is_some() { 0 } else { crate::hand::count(&app.conn()).unwrap_or(0) },
             "chat_ctx": chat_ctx,
             "q": { "marks": if marks { "1" } else { "0" } },
             // Links that change one setting of the view and keep the rest.

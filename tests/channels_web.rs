@@ -176,7 +176,7 @@ async fn a_builder_connects_wechat_by_qr_code_and_telegram_by_its_token() {
     let (_, headers, _) = post_form(&app, "/admin/login", None, &[("email", "second@test"), ("password", "secret-pass")]).await;
     let second = headers["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
     let theirs = page(second).await;
-    assert!(section(&theirs).contains("Telegram") && section(&theirs).contains("builder@test") && !theirs.contains(&pair));
+    assert!(section(&theirs).contains("Telegram") && !section(&theirs).contains("builder@test") && !theirs.contains(&pair), "nor whose it is: who the other admins are is the top account's to know");
 
     // ---- disconnecting ----
     assert_eq!(post_form(&app, &format!("/admin/settings/channels/{}/delete", tg.id), Some(&boss), &[]).await.0, StatusCode::SEE_OTHER);

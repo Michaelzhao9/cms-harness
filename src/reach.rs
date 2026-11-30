@@ -101,8 +101,33 @@ impl Reach {
         self.end(surface_of(&self.all, path))
     }
 
+    /// A page of the site, by its address: under a surface's name it is that surface's, else the site's own.
+    pub fn page(&self, path: &str) -> bool {
+        let first = crate::routes::decode(path.trim_start_matches('/').split('/').next().unwrap_or_default());
+        self.end(if self.all.contains(&first) { first.as_str() } else { "" })
+    }
+
+    /// Whether an address is in no surface's folder: the site's own files, which every surface's pages may load.
+    pub fn in_no_surface(&self, path: &str) -> bool {
+        let first = crate::routes::decode(path.trim_start_matches('/').split('/').next().unwrap_or_default());
+        !self.all.contains(&first)
+    }
+
+    /// Where their first surface opens, for a page that has to show one of theirs.
+    pub fn first_page(&self) -> String {
+        match self.ends.iter().find(|e| e.is_empty() || self.all.contains(e)) {
+            Some(name) if !name.is_empty() => format!("/{name}/"),
+            _ => "/".into(),
+        }
+    }
+
     pub fn collection(&self, name: &str) -> bool {
         self.collections.contains(name)
+    }
+
+    /// A request to publish, when everything it would publish is within reach.
+    pub fn request(&self, conn: &Connection, targets: &[String]) -> bool {
+        !targets.is_empty() && targets.iter().all(|t| self.named(conn, t))
     }
 
     pub fn record(&self, conn: &Connection, id: i64) -> bool {

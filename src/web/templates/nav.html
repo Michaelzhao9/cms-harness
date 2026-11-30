@@ -37,8 +37,10 @@
 {% set tree = nav.tree and not nav.collapsed -%}
 {% if nav.ends -%}
 {% if nav.many -%}
+{% if nav.env -%}
 {{ item("/admin/env", "env", ("环境"|t), "puzzle") }}
 <span class="rule" aria-hidden="true"></span>
+{% endif -%}
 <span class="cap" data-ends>{{ "端"|t }}</span>
 {% endif -%}
 {% for e in nav.ends -%}

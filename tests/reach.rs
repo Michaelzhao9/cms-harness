@@ -1,0 +1,326 @@
+//! The back office divided: an admin given surfaces of their own manages the content those surfaces use, and is
+//! told nothing of the rest, by any way in: the tools, the pages, the preview, publishing, the assistant.
+mod common;
+use axum::http::StatusCode;
+use cms_harness::auth::{self, Actor, Scope};
+use cms_harness::Shared;
+use common::*;
+use serde_json::{json, Value};
+
+/// A school: the site shows news, the teacher surface shows grades, the student surface shows homework, and both
+/// show lessons. Drafts of salaries are used by nothing.
+fn school(app: &Shared) {
+    for (name, title) in [("news", "新闻"), ("grades", "成绩"), ("homework", "作业"), ("lessons", "课程"), ("salaries", "工资")] {
+        ok(app, &builder(), "create_collection", json!({ "name": name, "title": title, "public_read": true, "note": "建", "fields": [{ "name": "title", "title": "标题", "type": "text" }] }));
+    }
+    ok(app, &builder(), "set_end", json!({ "name": "teacher", "title": "老师端", "note": "建" }));
+    ok(app, &builder(), "set_end", json!({ "name": "student", "title": "学生端", "note": "建" }));
+    for (path, content) in [
+        ("index.html", "<h1>学校</h1>{% for n in collection(\"news\") %}{{ n.title }}{% endfor %}"),
+        ("site.css", "body{margin:0}"),
+        ("assets/logo.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+        ("teacher/index.html", "<h1>老师</h1>{% for g in collection(\"grades\") %}{{ g.title }}{% endfor %}{% for l in collection(\"lessons\") %}{{ l.title }}{% endfor %}"),
+        ("teacher/app.js", "console.log('teacher')"),
+        ("student/index.html", "<h1>学生</h1>{% for h in collection(\"homework\") %}{{ h.title }}{% endfor %}{% for l in collection(\"lessons\") %}{{ l.title }}{% endfor %}"),
+        ("student/app.js", "console.log('student secret')"),
+    ] {
+        ok(app, &builder(), "write_site_file", json!({ "path": path, "content": content, "note": "写" }));
+    }
+    publish_all(app);
+}
+
+fn record(app: &Shared, collection: &str, title: &str) -> i64 {
+    ok(app, &builder(), "create_record", json!({ "collection": collection, "data": { "title": title }, "note": "加" }))["id"].as_i64().unwrap()
+}
+
+/// An admin of the teacher surface, as the kernel sees them.
+fn teacher() -> Actor {
+    auth::admin_actor("teacher@test", "builder", Some(vec!["teacher".into()]))
+}
+
+fn call(app: &Shared, who: &Actor, tool: &str, args: Value) -> Result<Value, String> {
+    cms_harness::tools::call(app, who, tool, args)
+}
+
+#[test]
+fn a_scoped_admin_changes_no_structure_whatever_their_role() {
+    let who = teacher();
+    assert!(who.can(Scope::Write) && who.can(Scope::Publish) && !who.can(Scope::Structure));
+    assert!(auth::admin_actor("b@test", "builder", None).can(Scope::Structure), "the whole environment: as before");
+}
+
+#[test]
+fn the_tools_reach_the_content_their_surfaces_use_and_nothing_else() {
+    let app = app();
+    school(&app);
+    let (grade, homework, lesson, salary) = (record(&app, "grades", "三班"), record(&app, "homework", "第一课"), record(&app, "lessons", "数学"), record(&app, "salaries", "王老师"));
+    let who = teacher();
+    let names = |v: Value, key: &str| v.as_array().unwrap().iter().map(|x| x[key].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+
+    // What they list is theirs: the collections their pages use (one shared with the student surface), their
+    // surface, their files, their pending changes.
+    assert_eq!(names(call(&app, &who, "list_collections", json!({})).unwrap(), "name"), ["grades", "lessons"]);
+    assert_eq!(names(call(&app, &who, "list_ends", json!({})).unwrap(), "name"), ["teacher"]);
+    assert_eq!(names(call(&app, &who, "list_site_files", json!({})).unwrap(), "path"), ["teacher/app.js", "teacher/index.html"]);
+    assert_eq!(names(call(&app, &who, "list_pending", json!({})).unwrap(), "target"), [format!("record:{grade}"), format!("record:{lesson}")]);
+
+    // Within reach they read and write records.
+    assert_eq!(call(&app, &who, "get_record", json!({ "id": grade })).unwrap()["data"]["title"], "三班");
+    call(&app, &who, "update_record", json!({ "id": lesson, "data": { "title": "数学（上）" }, "note": "改" })).unwrap();
+    call(&app, &who, "create_record", json!({ "collection": "grades", "data": { "title": "四班" }, "note": "加" })).unwrap();
+    assert_eq!(call(&app, &who, "query_records", json!({ "collection": "grades" })).unwrap()["items"].as_array().unwrap().len(), 2);
+    assert!(call(&app, &who, "get_site_file", json!({ "path": "teacher/index.html" })).is_ok());
+
+    // Outside it, each thing is answered exactly as a thing that is not there.
+    // Asked as them about a thing outside, and as the top account about a thing that is not there: the same
+    // sentence, word for word, but for the name or the number.
+    let missing = |tool: &str, there: Value, not_there: Value| {
+        let (a, b) = (call(&app, &who, tool, there.clone()), call(&app, &builder(), tool, not_there.clone()));
+        let word = |v: &Value| ["id", "collection", "name", "path", "target"].iter().find_map(|k| v.get(*k)).map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string())).unwrap();
+        let said = |r: Result<Value, String>| r.map(|v| v.to_string()).unwrap_or_else(|e| format!("ERR {e}"));
+        assert_eq!(said(a), said(b).replace(&word(&not_there), &word(&there)), "{tool}: what is outside reads as what does not exist");
+    };
+    missing("get_record", json!({ "id": homework }), json!({ "id": 999_999 }));
+    missing("get_record", json!({ "id": salary }), json!({ "id": 999_999 }));
+    missing("get_collection", json!({ "name": "homework" }), json!({ "name": "nothing" }));
+    missing("get_collection", json!({ "name": "salaries" }), json!({ "name": "nothing" }));
+    missing("get_site_file", json!({ "path": "student/index.html" }), json!({ "path": "student/none.html" }));
+    missing("get_site_file", json!({ "path": "index.html" }), json!({ "path": "none.html" }));
+    missing("query_records", json!({ "collection": "homework" }), json!({ "collection": "nothing" }));
+    missing("create_record", json!({ "collection": "salaries", "data": { "title": "x" }, "note": "n" }), json!({ "collection": "nothing", "data": { "title": "x" }, "note": "n" }));
+    missing("update_record", json!({ "id": homework, "data": { "title": "x" }, "note": "n" }), json!({ "id": 999_999, "data": { "title": "x" }, "note": "n" }));
+    missing("delete_record", json!({ "id": salary, "note": "n" }), json!({ "id": 999_999, "note": "n" }));
+    missing("list_versions", json!({ "target": "collection:homework" }), json!({ "target": "collection:nothing" }));
+    missing("discard_draft", json!({ "target": format!("record:{homework}") }), json!({ "target": "record:999999" }));
+    missing("check_page", json!({ "path": "/student/" }), json!({ "path": "/student/zz" }));
+    for (tool, args) in [
+        ("query_records", json!({ "collection": "homework" })),
+        ("aggregate_records", json!({ "collection": "salaries" })),
+        ("create_record", json!({ "collection": "homework", "data": { "title": "x" }, "note": "n" })),
+        ("change_records", json!({ "collection": "news", "set": { "title": "x" }, "note": "n" })),
+        ("update_record", json!({ "id": homework, "data": { "title": "x" }, "note": "n" })),
+        ("delete_record", json!({ "id": salary, "note": "n" })),
+        ("set_translation", json!({ "id": homework, "lang": "en", "data": {}, "note": "n" })),
+        ("discard_draft", json!({ "target": format!("record:{homework}") })),
+    ] {
+        assert!(call(&app, &who, tool, args.clone()).is_err(), "{tool} {args}");
+    }
+    assert_eq!(ok(&app, &builder(), "get_record", json!({ "id": homework }))["data"]["title"], "第一课", "and nothing was changed");
+
+    // The whole environment's own things are not theirs at all, whatever the tool's own rights say.
+    for tool in ["get_site_notes", "get_site_settings", "list_members", "list_timers", "list_routines", "list_services", "function_log", "list_schedules_of_others"] {
+        assert!(call(&app, &who, tool, json!({})).is_err(), "{tool}");
+    }
+    for (tool, args) in [
+        ("run_function", json!({ "path": "/teacher/_fn/x" })),
+        ("check_end", json!({ "end": "teacher" })),
+        ("write_site_file", json!({ "path": "teacher/index.html", "content": "{{ collection(\"salaries\") }}", "note": "n" })),
+        ("create_collection", json!({ "name": "mine", "title": "我的", "note": "n", "fields": [] })),
+        ("set_end", json!({ "name": "teacher", "title": "改名", "note": "n" })),
+        ("set_view", json!({ "name": "v", "title": "V", "collection": "grades", "columns": ["title"], "note": "n" })),
+        ("set_member_data", json!({ "id": 1, "data": { "kind": "teacher" } })),
+    ] {
+        assert!(call(&app, &who, tool, args.clone()).is_err(), "{tool} {args}");
+    }
+
+    // A search finds only what is theirs.
+    publish_all(&app);
+    let hits = call(&app, &who, "search", json!({ "q": "第一课" })).unwrap();
+    assert!(hits.as_array().unwrap().is_empty(), "{hits}");
+    assert!(!call(&app, &who, "search", json!({ "q": "三班" })).unwrap().as_array().unwrap().is_empty());
+    // Asked for inside a collection that is not theirs: nothing, as inside one that is not there.
+    assert_eq!(call(&app, &who, "search", json!({ "q": "第一课", "collection": "homework" })).unwrap(), json!([]));
+}
+
+#[test]
+fn they_publish_and_take_back_only_what_is_within_reach() {
+    let app = app();
+    school(&app);
+    let who = teacher();
+    let grade = record(&app, "grades", "三班");
+    let homework = record(&app, "homework", "第一课");
+    let live = |id: i64| app.conn().query_row("SELECT published IS NOT NULL FROM records WHERE id = ?1", [id], |r| r.get::<_, bool>(0)).unwrap();
+
+    // Naming what is outside: not waiting, as far as they can tell. Nothing went live.
+    let said = call(&app, &who, "publish", json!({ "targets": [format!("record:{homework}")], "note": "发" })).unwrap_err();
+    assert!(said.contains("没有待发布的改动"), "{said}");
+    assert!(!live(homework));
+    // "Everything" is everything of theirs, and what it skipped is not listed.
+    let out = call(&app, &who, "publish", json!({ "note": "发" })).unwrap();
+    assert!(live(grade) && !live(homework), "{out}");
+    assert_eq!((&out["published"], &out["skipped"]), (&json!([format!("record:{grade}")]), &json!([])), "what is not theirs is not even named as skipped");
+    // With nothing of theirs waiting, there is nothing waiting.
+    assert!(call(&app, &who, "publish", json!({ "note": "发" })).unwrap_err().contains("没有待发布的改动"));
+
+    // A release that changed anything else is not theirs to see or to take back; their own is.
+    let theirs = out["release_id"].as_i64().unwrap();
+    let mixed = publish_all(&app)["release_id"].as_i64().unwrap();
+    let listed: Vec<i64> = call(&app, &who, "list_releases", json!({})).unwrap().as_array().unwrap().iter().map(|r| r["id"].as_i64().unwrap()).collect();
+    assert_eq!(listed, [theirs]);
+    let (refused, missing) = (call(&app, &who, "undo_release", json!({ "release_id": mixed, "note": "撤" })).unwrap_err(), call(&app, &builder(), "undo_release", json!({ "release_id": 999_999, "note": "撤" })).unwrap_err());
+    assert_eq!(refused, missing.replace("999999", &mixed.to_string()));
+    assert!(live(homework));
+    // The kernel's own way in says the same, without a tool in between (the chat and a chat app use it).
+    let direct = cms_harness::changes::undo(&app.conn(), &who, mixed, "撤");
+    assert!(direct.is_err());
+    assert!(call(&app, &who, "undo_release", json!({ "release_id": theirs, "note": "撤" })).is_ok());
+
+    // A request to publish something outside is not there for them to approve or refuse.
+    let second = record(&app, "homework", "第二课");
+    let request = cms_harness::requests::create(&app.conn(), &builder(), &[format!("record:{second}")], "助手申请", "chat:x").unwrap();
+    let approved = cms_harness::requests::approve(&app.conn(), &who, request).map(drop);
+    let declined = cms_harness::requests::decline(&app.conn(), &who, request);
+    for decided in [approved, declined] {
+        assert!(decided.unwrap_err().contains("没有编号为"));
+    }
+    assert_eq!(cms_harness::requests::get(&app.conn(), request).unwrap().unwrap().status, "pending");
+    // And they cannot ask for it either: there is nothing of that name waiting, for them.
+    assert!(cms_harness::requests::create(&app.conn(), &who, &[format!("record:{second}")], "申请", "chat:y").unwrap_err().contains("没有待发布的改动"));
+}
+
+fn id_of(app: &Shared, email: &str) -> i64 {
+    app.conn().query_row("SELECT id FROM admins WHERE email = ?1", [email], |r| r.get(0)).unwrap()
+}
+
+fn is_top(app: &Shared, email: &str) -> bool {
+    app.conn().query_row("SELECT top FROM admins WHERE email = ?1", [email], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn surfaces_are_read_as_they_are_now_and_a_bad_row_gives_none() {
+    let app = app();
+    school(&app);
+    auth::create_admin(&app.conn(), "top@test", "builder", Some("secret-pass-1")).unwrap();
+    auth::create_admin(&app.conn(), "lead@test", "builder", Some("secret-pass-2")).unwrap();
+    let (top, lead) = (id_of(&app, "top@test"), id_of(&app, "lead@test"));
+    assert!(is_top(&app, "top@test") && !is_top(&app, "lead@test"), "whoever was first made the environment");
+    assert_eq!(auth::ends_of(&app.conn(), lead), None, "nobody gave them surfaces: the whole environment, as before");
+
+    auth::set_ends(&app.conn(), lead, Some(&["teacher".to_string()])).unwrap();
+    assert_eq!(auth::ends_of(&app.conn(), lead), Some(vec!["teacher".to_string()]));
+    // Whoever acts as them acts with the surfaces they have at that moment.
+    let sees = |email: &str, id: i64| {
+        let ends = auth::ends_of(&app.conn(), id);
+        cms_harness::tools::call(&app, &auth::admin_actor(email, "builder", ends), "list_collections", json!({})).unwrap().as_array().unwrap().len()
+    };
+    assert_eq!((sees("lead@test", lead), sees("top@test", top)), (2, 5));
+    // The top account has everything, always; and a reset changes neither who is top nor anyone's surfaces.
+    assert!(auth::set_ends(&app.conn(), top, Some(&[])).is_err());
+    auth::create_admin(&app.conn(), "lead@test", "editor", Some("secret-pass-3")).unwrap();
+    assert_eq!(auth::ends_of(&app.conn(), lead), Some(vec!["teacher".to_string()]));
+    assert!(is_top(&app, "top@test") && !is_top(&app, "lead@test"));
+    // A row that is not a list of names is no surface at all, never all of them.
+    app.conn().execute("UPDATE admins SET ends = 'garbage' WHERE email = 'lead@test'", []).unwrap();
+    assert_eq!(auth::ends_of(&app.conn(), lead), Some(vec![]));
+    assert_eq!(sees("lead@test", lead), 0);
+    // Back to the whole environment.
+    auth::set_ends(&app.conn(), lead, None).unwrap();
+    assert_eq!(auth::ends_of(&app.conn(), lead), None);
+}
+
+/// A session for an admin of the teacher surface: (cookie, csrf).
+async fn teacher_session(app: &Shared) -> (String, String) {
+    // The builder comes first and is the top account.
+    admin_session(app, "builder").await;
+    let s = admin_session(app, "editor").await;
+    let conn = app.conn();
+    let id: i64 = conn.query_row("SELECT id FROM admins WHERE email = 'editor@test'", [], |r| r.get(0)).unwrap();
+    auth::set_ends(&conn, id, Some(&["teacher".to_string()])).unwrap();
+    s
+}
+
+#[tokio::test]
+async fn the_back_office_shows_them_their_surface_as_if_there_were_no_other() {
+    let app = app();
+    school(&app);
+    let (grade, homework) = (record(&app, "grades", "三班"), record(&app, "homework", "第一课"));
+    record(&app, "salaries", "王老师");
+    let s = teacher_session(&app).await;
+
+    // The sidebar: their surface, the content it uses, and nothing that tells of the rest.
+    let (status, _, page) = get_with(&app, "/admin/c/grades", Some(&s.0)).await;
+    assert_eq!(status, StatusCode::OK);
+    let nav = &page[page.find("<nav class=\"nav\"").unwrap()..page.find("</nav>").unwrap()];
+    assert!(nav.contains("老师端") && nav.contains("/admin/c/grades") && nav.contains("/admin/c/lessons"), "{nav}");
+    for hidden in ["学生端", "student", "homework", "作业", "salaries", "工资", "news", "新闻", "还没用上的内容", "/admin/env", "素材库", "data-ends"] {
+        assert!(!nav.contains(hidden), "{hidden} in {nav}");
+    }
+
+    // Pages of theirs open; a page outside and a page that is not there get the same answer.
+    for path in ["/admin", "/admin/c/lessons", &format!("/admin/r/{grade}"), "/admin/publish", "/admin/releases"] {
+        assert_eq!(get_with(&app, path, Some(&s.0)).await.0, StatusCode::OK, "{path}");
+    }
+    let nowhere = get_with(&app, "/admin/c/nothing_at_all", Some(&s.0)).await;
+    for path in ["/admin/c/homework", "/admin/c/salaries", "/admin/c/news", &format!("/admin/r/{homework}"), "/admin/r/999999", "/admin/env", "/admin/members", "/admin/media", "/admin/tools", "/admin/hand", "/admin/source", "/admin/navlinks", "/admin/c/homework/export.csv"] {
+        let got = get_with(&app, path, Some(&s.0)).await;
+        assert_eq!((got.0, got.2.as_str()), (nowhere.0, nowhere.2.as_str()), "{path}");
+    }
+    assert_eq!(nowhere.0, StatusCode::NOT_FOUND);
+    for path in ["/admin/settings/keys", "/admin/settings/backup", "/admin/settings/admins", "/admin/env/end", "/admin/c/grades/field", "/admin/pages/new", "/admin/canvas/text", "/admin/settings/channels/weixin", &format!("/admin/r/{homework}/delete")] {
+        assert_eq!(post_form(&app, path, Some(&s), &[("name", "x")]).await.0, StatusCode::NOT_FOUND, "{path}");
+    }
+    // The workbench shows a page of theirs whatever is asked for, and suggests only theirs.
+    for asked in ["/admin", "/admin?p=/student/", "/admin?p=/"] {
+        let page = get_with(&app, asked, Some(&s.0)).await.2;
+        assert!(page.contains("/teacher/") && !page.contains("/student/") && !page.contains("学生端"), "{asked}");
+    }
+    // A fold is remembered for a surface of theirs; another's is answered as one that is not there.
+    assert_eq!(post_form_with(&app, "/admin/prefs", Some(&s), &[("end", "teacher"), ("fold", "closed")], &[("x-hc-fetch", "1")]).await.0, StatusCode::NO_CONTENT);
+    let (other, none) = (post_form(&app, "/admin/prefs", Some(&s), &[("end", "student"), ("fold", "open")]).await, post_form(&app, "/admin/prefs", Some(&s), &[("end", "nobody"), ("fold", "open")]).await);
+    assert_eq!((other.0, other.2), (none.0, none.2));
+
+    // The publish page lists what is theirs to publish, and publishing it leaves the rest waiting.
+    let review = get_with(&app, "/admin/publish", Some(&s.0)).await.2;
+    assert!(review.contains(&format!("record:{grade}")) && !review.contains(&format!("record:{homework}")) && !review.contains("第一课") && !review.contains("王老师"), "{review}");
+    assert_eq!(post_form(&app, "/admin/publish", Some(&s), &[("target", &format!("record:{homework}")), ("note", "发")]).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(post_form(&app, "/admin/publish", Some(&s), &[("target", &format!("record:{grade}")), ("note", "发")]).await.0, StatusCode::SEE_OTHER);
+    let live = |id: i64| app.conn().query_row("SELECT published IS NOT NULL FROM records WHERE id = ?1", [id], |r| r.get::<_, bool>(0)).unwrap();
+    assert!(live(grade) && !live(homework));
+    // A scheduled publish someone else set is not theirs to cancel, by the page or by the tool: it is answered as
+    // one that is not there, and it stays. Their own they cancel.
+    let at = "2099-01-01 00:00:00";
+    let others = cms_harness::schedule::create(&app.conn(), &builder(), at, None, "别人定的").unwrap();
+    let waiting = |id: i64| app.conn().query_row("SELECT status FROM schedules WHERE id = ?1", [id], |r| r.get::<_, String>(0)).unwrap();
+    let (page, none) = (post_form(&app, &format!("/admin/publish/schedule/{others}/cancel"), Some(&s), &[]).await, post_form(&app, "/admin/publish/schedule/999999/cancel", Some(&s), &[]).await);
+    assert_eq!(page.0, none.0);
+    assert!(page.2.contains(&format!("没有等待中的定时发布 {others}")) && none.2.contains("没有等待中的定时发布 999999"));
+    let who = auth::admin_actor("editor@test", "editor", Some(vec!["teacher".into()]));
+    let (tool, missing) = (call(&app, &who, "cancel_schedule", json!({ "id": others })).unwrap_err(), call(&app, &builder(), "cancel_schedule", json!({ "id": 999_999 })).unwrap_err());
+    assert_eq!(tool, missing.replace("999999", &others.to_string()));
+    assert_eq!(waiting(others), "waiting");
+    assert!(!get_with(&app, "/admin/publish", Some(&s.0)).await.2.contains("别人定的"), "nor is it listed for them");
+    let own = cms_harness::schedule::create(&app.conn(), &who, at, None, "自己定的").unwrap();
+    assert_eq!(post_form(&app, &format!("/admin/publish/schedule/{own}/cancel"), Some(&s), &[]).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(waiting(own), "cancelled");
+    // Their own account's page opens, with nothing of the environment's on it (tests/admin_reach_settings.rs).
+    assert_eq!(get_with(&app, "/admin/settings", Some(&s.0)).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn their_preview_shows_their_surfaces_drafts_and_not_anothers() {
+    let app = app();
+    school(&app);
+    let s = teacher_session(&app).await;
+    let base = preview_base(&app, &s.0).await;
+    let get = |path: &'static str| {
+        let (app, base) = (app.clone(), base.clone());
+        async move { get_with(&app, &format!("{base}{path}"), None).await }
+    };
+    assert_eq!(get("/teacher/").await.0, StatusCode::OK);
+    assert_eq!(get("/teacher/app.js").await.0, StatusCode::OK);
+    // What their pages may load from the site's own folders.
+    assert_eq!(get("/site.css").await.0, StatusCode::OK);
+    assert_eq!(get("/assets/logo.svg").await.0, StatusCode::OK);
+    // Another surface's pages and files, and the site's own pages, are not there; nor is a page that is not there.
+    let nowhere = get("/teacher/nothing-here").await;
+    for path in ["/student/", "/student/app.js", "/", "/index.html", "/student/_fn/x"] {
+        let got = get(path).await;
+        assert_eq!(got.0, StatusCode::NOT_FOUND, "{path}");
+        assert!(!got.2.contains("学生") && !got.2.contains("student secret") && !got.2.contains("学校"), "{path}: {}", got.2);
+    }
+    assert_eq!(nowhere.0, StatusCode::NOT_FOUND);
+    // The top account's preview shows everything, as before.
+    let b = admin_session(&app, "builder").await;
+    let all = preview_base(&app, &b.0).await;
+    assert_eq!(get_with(&app, &format!("{all}/student/"), None).await.0, StatusCode::OK);
+}

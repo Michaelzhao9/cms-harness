@@ -227,7 +227,9 @@ Or use REST: `GET /api/v1/tools` lists the tools this key can call with their pa
 | `cms-harness export <dir>` | write the live site as static files (set `HC_ORIGIN` to where they will be served) |
 | `cms-harness convert <source> [--replace]` | copy everything from another database (`postgres://…` or a SQLite file) into the one in use |
 
-Builders manage structure, keys, admins, the model, skills, where notifications go and which outside services functions may call. Editors write and publish content.
+Builders manage structure, keys, the model, skills, where notifications go and which outside services functions may call. Editors write and publish content.
+
+🆕 **The top account, and admins with surfaces of their own.** The account that made the environment is the top account: only it adds, resets and removes admins, and only it can give an admin the surfaces they manage. An admin who was given surfaces sees, in the back office, only those surfaces and the content their pages use, and can change and publish records; the other surfaces, the other content and the environment's settings are not shown to them, and they are not told those exist (asked about something outside, the answer is word for word the one for something that is not there). They cannot change pages, structure or code, whatever their role: whoever can write a page template or a server function can read all the data, and the division would mean nothing. Their assistant in the chat is held to the same. An admin who was given no surfaces manages the whole environment, as before.
 </details>
 
 <details>

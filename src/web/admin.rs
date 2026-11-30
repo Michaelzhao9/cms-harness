@@ -146,10 +146,21 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
     // left for the last section. The site alone is a surface like any other: one folder, with its content in it.
     // A surface comes open while it holds the page shown, else as this admin left it; the only surface there is
     // starts open, since there is nothing else its content could be hidden behind.
-    let alone = ends.len() == 1;
+    // An admin with surfaces of their own is shown those, as if there were no others: not the rest of the surfaces,
+    // not the content only the rest use, not what nothing uses yet.
+    let theirs = |e: &Value| user.ends.as_ref().is_none_or(|mine| mine.iter().any(|m| e["name"] == m.as_str()));
+    let alone = ends.iter().filter(|e| theirs(e)).count() == 1;
     let tree = !ends.is_empty();
-    let rest: Vec<Value> =
-        if tree { collections.iter().zip(&used).filter(|(_, u)| !u.contains(&true)).map(|(c, _)| c.clone()).collect() } else { collections.clone() };
+    let reached: Vec<bool> = used.iter().map(|u| u.iter().zip(&ends).any(|(used, e)| *used && theirs(e))).collect();
+    let rest: Vec<Value> = if user.ends.is_some() {
+        vec![]
+    } else if tree {
+        collections.iter().zip(&used).filter(|(_, u)| !u.contains(&true)).map(|(c, _)| c.clone()).collect()
+    } else {
+        collections.clone()
+    };
+    let collections: Vec<Value> = collections.into_iter().zip(&reached).filter(|(_, r)| user.ends.is_none() || **r).map(|(c, _)| c).collect();
+    let used: Vec<Vec<bool>> = used.into_iter().zip(&reached).filter(|(_, r)| user.ends.is_none() || **r).map(|(u, _)| u).collect();
     if tree {
         for (i, e) in ends.iter_mut().enumerate() {
             let mine: Vec<Value> = collections.iter().zip(&used).filter(|(_, u)| u[i]).map(|(c, _)| c.clone()).collect();
@@ -174,8 +185,14 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
     out["collections"] = json!(collections);
     // The Environment page and the list's heading, once there is more than the site itself: with one there is
     // nothing to choose between. A timer is listed on that page, so one of those brings it into the nav too.
-    out["many"] = json!(!alone && tree || [true, false].iter().any(|draft| !crate::timers::load(conn, *draft).is_empty()));
+    // (The Environment page is the whole environment's: an admin with surfaces of their own has the heading only.)
+    out["many"] = json!(!alone && tree || user.ends.is_none() && [true, false].iter().any(|draft| !crate::timers::load(conn, *draft).is_empty()));
+    out["env"] = json!(user.ends.is_none());
+    ends.retain(|e| theirs(e));
     out["ends"] = json!(ends);
+    if user.ends.is_some() {
+        out["media"] = json!(false);
+    }
     out
 }
 
@@ -355,6 +372,10 @@ pub async fn prefs(State(app): State<Shared>, Extension(user): Extension<AdminUs
         if key.starts_with("end_") && !f.end.is_empty() && ![true, false].iter().any(|draft| crate::ends::load(&conn, *draft).iter().any(|e| e.name == f.end)) {
             return Err((StatusCode::BAD_REQUEST, "没有这个端。".to_string()));
         }
+        // Nor one that is not theirs: the same answer, so that asking tells nothing.
+        if key.starts_with("end_") && crate::reach::Reach::of(&conn, &user.actor()).is_some_and(|reach| !reach.end(&f.end)) {
+            return Err((StatusCode::BAD_REQUEST, "没有这个端。".to_string()));
+        }
         session::set_pref(&conn, &user.token_hash, &key, &value).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
     })
     .await
@@ -518,12 +539,16 @@ fn publish_page(app: &App, user: &AdminUser, checked: Option<&[String]>, note: &
         }
     };
     let status = if error.is_some() { StatusCode::BAD_REQUEST } else { StatusCode::OK };
-    let schedules = crate::schedule::list(&app.conn()).map_err(content::internal)?;
     let can_publish = actor.can(crate::auth::Scope::Publish);
     let conn = app.conn();
+    // An admin with surfaces of their own sees the schedules they set and the requests wholly within reach.
+    let reach = crate::reach::Reach::of(&conn, &actor);
+    let schedules: Vec<Value> =
+        crate::schedule::list(&conn).map_err(content::internal)?.into_iter().filter(|s| reach.is_none() || s["actor"] == actor.name.as_str()).collect();
     let requests: Vec<Value> = crate::requests::open(&conn)
         .map_err(content::internal)?
         .into_iter()
+        .filter(|r| reach.as_ref().is_none_or(|reach| reach.request(&conn, &r.targets)))
         .map(|r| {
             let shown = crate::changes::describe(&conn, &r.targets);
             let mut v = json!(r);
@@ -560,6 +585,9 @@ fn releases(conn: &Connection, actor: &crate::auth::Actor, only: Option<i64>) ->
         "SELECT id, actor, note, created_at FROM releases WHERE (?1 IS NULL OR id = ?1) AND actor != '访客' AND actor NOT LIKE 'member:%' AND actor NOT LIKE 'public:%' AND actor NOT LIKE 'fn:%' ORDER BY id DESC LIMIT 50",
     )?;
     let heads: Vec<(i64, String, String, String)> = stmt.query_map([only], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<crate::db::Result<_>>()?;
+    // An admin with surfaces of their own sees the releases that changed nothing else.
+    let reach = crate::reach::Reach::of(conn, actor);
+    let heads: Vec<_> = heads.into_iter().filter(|(id, ..)| reach.as_ref().is_none_or(|r| r.release(conn, *id))).collect();
     let mut versions = conn.prepare("SELECT id, target, doc, prev, actor, note FROM versions WHERE release_id = ?1 ORDER BY id LIMIT ?2")?;
     let mut out = vec![];
     for (id, who, note, at) in heads {
@@ -652,7 +680,7 @@ pub async fn cancel_schedule(State(app): State<Shared>, Extension(user): Extensi
             return publish_page(&app, &user, None, PUBLISH_NOTE, Some("你没有发布权限，不能取消定时发布。".into()));
         }
         // The lock is released before the page below takes it again.
-        let cancelled = crate::schedule::cancel(&app.conn(), id);
+        let cancelled = crate::schedule::cancel(&app.conn(), &user.actor(), id);
         match cancelled {
             Ok(()) => Ok(Out::Go("/admin/publish".into())),
             Err(e) => publish_page(&app, &user, None, PUBLISH_NOTE, Some(e)),

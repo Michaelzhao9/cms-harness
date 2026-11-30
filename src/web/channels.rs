@@ -29,6 +29,8 @@ pub fn section(app: &App, user: &AdminUser) -> Value {
         .into_iter()
         .map(|c| {
             let mine = c.admin_id == user.id;
+            // Whose it is, by name, is for its own admin and the top account: who the other admins are is not a
+            // builder's to learn here.
             // The link pairs whoever opens it with this admin's assistant: it is shown to that admin alone.
             let pairing = (mine && c.kind == Kind::Telegram && c.peer.is_empty() && c.state == "on")
                 .then(|| c.secret())
@@ -37,7 +39,7 @@ pub fn section(app: &App, user: &AdminUser) -> Value {
                 .map(|url| json!({ "svg": channels::qr_svg(&url).unwrap_or_default(), "url": url }));
             // Its address holds its key, and its code pairs: for the admin whose connection it is.
             let waiting = (mine && c.peer.is_empty() && c.state == "on").then(|| setup(app, &c)).flatten();
-            json!({ "id": c.id, "kind": c.kind.as_str(), "title": c.kind.title(), "who": emails.get(&c.admin_id), "mine": mine,
+            json!({ "id": c.id, "kind": c.kind.as_str(), "title": c.kind.title(), "who": emails.get(&c.admin_id).filter(|_| mine || user.top), "mine": mine,
                 "on": c.state == "on", "note": c.note, "last_at": c.last_at, "paired": !c.peer.is_empty(), "pairing": pairing, "setup": waiting })
         })
         .collect();

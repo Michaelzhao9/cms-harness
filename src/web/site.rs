@@ -113,6 +113,18 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
         if ending && !session::use_preview(&conn, &token) {
             return gone();
         }
+        // The preview of an admin with surfaces of their own shows those surfaces' drafts: a page or a function of
+        // another surface is not there for them. What pages load from the site's own folders (a stylesheet, a
+        // script, a picture) is let through, since their pages may use it; another surface's files are not.
+        if let Some(reach) = session::preview_actor(&conn, &token).and_then(|actor| crate::reach::Reach::of(&conn, &actor)) {
+            let rel = path.trim_start_matches('/');
+            let last = rel.rsplit('/').next().unwrap_or_default();
+            let asset = last.contains('.') && !last.ends_with(".html") && !crate::func::is_fn_path(rel);
+            let theirs = reach.page(&path) || (asset && reach.in_no_surface(&path));
+            if !theirs {
+                return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")], "没有这个页面。").into_response();
+            }
+        }
         // A ?lang= link wins, then the admin's own language, then the browser's.
         let lang = picked.or_else(|| session::preview_lang(&conn, &token)).unwrap_or(lang);
         // A function called from the preview frame: the draft script, as a trial that keeps nothing.

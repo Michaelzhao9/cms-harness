@@ -276,11 +276,44 @@ async fn guarded(app: Shared, mut req: Request, next: Next, browser: crate::i18n
     match tokio::task::spawn_blocking(move || session::current(&a, &headers)).await.ok().flatten() {
         Some(user) => {
             let lang = crate::i18n::Lang::of_prefs(&user.prefs);
+            // An admin with surfaces of their own opens the pages that show what is theirs, and no other: a page
+            // outside them, and a page that is not there, get the same answer.
+            if user.ends.is_some() {
+                let (a, u, method, path) = (app.clone(), user.clone(), req.method().clone(), req.uri().path().to_string());
+                let theirs = tokio::task::spawn_blocking(move || scoped_page(&a, &u, &method, &path)).await.unwrap_or(false);
+                if !theirs {
+                    return (lang, (StatusCode::NOT_FOUND, "没有这个页面。").into_response());
+                }
+            }
             req.extensions_mut().insert(user);
             (lang, next.run(req).await)
         }
         None if matches!(*req.method(), Method::GET | Method::HEAD) => (browser, Redirect::to("/admin/login").into_response()),
         None => (browser, (StatusCode::UNAUTHORIZED, "没有登录或登录已过期，请重新登录后再提交。").into_response()),
+    }
+}
+
+/// Whether a page of the back office is one an admin with surfaces of their own may open. A short list: their
+/// surfaces in the workbench, the content those use, publishing, the chat, and their own account. Everything
+/// else in the back office is the whole environment's.
+fn scoped_page(app: &Shared, user: &session::AdminUser, method: &Method, path: &str) -> bool {
+    let conn = app.read();
+    let Some(reach) = crate::reach::Reach::of(&conn, &user.actor()) else { return true };
+    let get = matches!(*method, Method::GET | Method::HEAD);
+    let rest: Vec<&str> = path.strip_prefix("/admin").unwrap_or_default().trim_matches('/').split('/').collect();
+    match rest.as_slice() {
+        [""] => get,
+        ["prefs" | "logout" | "restore"] => !get,
+        ["publish"] | ["releases"] => true,
+        ["publish", "schedule"] | ["publish", "schedule", _, "cancel"] => !get,
+        ["chat", ..] => true,
+        ["requests", _, "approve" | "decline"] => !get,
+        ["settings"] => get,
+        ["settings", "password" | "appearance"] => !get,
+        ["c", name] | ["c", name, "new" | "export.csv" | "import"] => reach.collection(name),
+        ["v", name] => reach.view(&conn, name),
+        ["r", id, ..] => id.parse().is_ok_and(|id| reach.record(&conn, id)),
+        _ => false,
     }
 }
 

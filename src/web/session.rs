@@ -285,6 +285,17 @@ pub fn preview_lang(conn: &Connection, token: &str) -> Option<crate::i18n::Lang>
     prefs["lang"].as_str().and_then(crate::i18n::Lang::parse)
 }
 
+/// The admin a preview token was made for, as an actor with the surfaces they have now.
+pub fn preview_actor(conn: &Connection, token: &str) -> Option<auth::Actor> {
+    conn.query_row(
+        "SELECT a.email, a.role, a.ends FROM preview_tokens p JOIN admin_sessions s ON s.token_hash = p.session
+         JOIN admins a ON a.id = s.admin_id WHERE p.token_hash = ?1",
+        [sha256_hex(token)],
+        |r| Ok(auth::admin_actor(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?, crate::reach::parse(r.get(2)?))),
+    )
+    .ok()
+}
+
 /// Stores one string preference on the admin account, kept across sessions.
 pub fn set_admin_pref(conn: &Connection, admin_id: i64, key: &str, value: &str) -> Result<(), String> {
     set_pref_in(conn, "admins", "id", crate::db::Value::Integer(admin_id), key, value)
