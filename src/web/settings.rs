@@ -669,7 +669,8 @@ pub async fn appearance(State(app): State<Shared>, Extension(user): Extension<Ad
         .await
         .unwrap_or_else(|e| Err(format!("服务器内部错误：{e}")));
     match saved {
-        Ok(()) => Redirect::to("/admin/settings").into_response(),
+        // Back to the row the choice was made in, open: a choice that folds its own row away reads as lost.
+        Ok(()) => Redirect::to(if key == crate::chat::DIRECT_PREF { "/admin/settings?saved=publishing#s-publish" } else { "/admin/settings?saved=look#s-look" }).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }

@@ -10,6 +10,23 @@
 <header class="head">
 <h1>{{ heading|t }}</h1>
 <span class="sum">{{ summary|t }}</span>
+{% if sheet and not config -%}
+{#- Taking the list out as a sheet and bringing one in are for now and then: behind one button, off the page. -#}
+<details class="menu" data-menu>
+<summary class="btn2">{{ i.icon("download", 16) }}{{ "导入导出"|t }}</summary>
+<div class="pop form-pop sheet-pop">
+<a class="btn2" href="/admin/c/{{ collection }}/export.csv{% if q %}?q={{ q|urlencode }}{% endif %}">{{ i.icon("download", 16) }}{{ "导出成表格（CSV）"|t }}</a>
+{% if can_create -%}
+<form class="fields" method="post" action="/admin/c/{{ collection }}/import" enctype="multipart/form-data">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="fd"><label class="lb" for="sheet-file">{{ "从表格导入"|t }}</label><input id="sheet-file" type="file" name="file" accept=".csv,text/csv" required>
+<span class="hint">{{ "第一行是每一列的名字。导入的都是草稿，发布后才上线。"|t }}</span></div>
+<div class="actions"><button type="submit" class="btn">{{ "导入"|t }}</button></div>
+</form>
+{%- endif %}
+</div>
+</details>
+{%- endif %}
 {% if can_create %}<a class="btn" href="{{ new_href }}">{{ i.icon("plus", 16) }}{{ "新建"|t }}</a>{% endif %}
 </header>
 {% for c in nav.collections %}{% if nav.current == "c:" ~ c.name and c.unused -%}
@@ -67,7 +84,7 @@
 {% if imported is not none %}<p class="note good" role="status">{{ "已导入"|t }} {{ imported }} {{ "行，都是草稿，发布后才上线。"|t }}</p>{% endif %}
 <form class="filters" method="get">
 {% if tab %}<input type="hidden" name="status" value="{{ tab }}">{% endif %}
-<div class="fd"><label class="lb" for="q-search">{{ "搜索"|t }}</label><input class="in" id="q-search" type="search" name="q" value="{{ q }}"></div>
+<div class="fd find"><label class="sr" for="q-search">{{ "搜索"|t }}</label><input class="in" id="q-search" type="search" name="q" value="{{ q }}" placeholder="{{ '搜索'|t }}"></div>
 {% for f in filters -%}
 <div class="fd"><label class="lb" for="q-{{ f.name }}">{{ f.title }}</label>
 {%- if f.options %}<select class="in" id="q-{{ f.name }}" name="{{ f.name }}">{% for o in f.options %}<option value="{{ o.value }}"{% if o.value == f.value %} selected{% endif %}>{{ o.label|t }}</option>{% endfor %}</select>
@@ -76,18 +93,6 @@
 <button type="submit" class="btn2">{{ i.icon("funnel", 16) }}{{ "筛选"|t }}</button>
 </form>
 {%- endif %}
-{% if sheet and not config -%}
-<div class="sheet">
-<a class="btn2" href="/admin/c/{{ collection }}/export.csv{% if q %}?q={{ q|urlencode }}{% endif %}">{{ i.icon("download", 16) }}{{ "导出 CSV"|t }}</a>
-{% if can_create -%}
-<form method="post" action="/admin/c/{{ collection }}/import" enctype="multipart/form-data">
-<input type="hidden" name="csrf" value="{{ csrf }}">
-<label class="sr" for="sheet-file">{{ "要导入的 CSV 文件"|t }}</label><input id="sheet-file" type="file" name="file" accept=".csv,text/csv" required>
-<button type="submit" class="btn2">{{ i.icon("plus", 16) }}{{ "导入为草稿"|t }}</button>
-</form>
-{%- endif %}
-</div>
-{% endif -%}
 {% if list_error %}<p class="note bad" role="alert">{{ list_error|t }}</p>{% endif %}
 {% if not (config and single) -%}
 {% for sec in sections -%}
@@ -124,7 +129,7 @@
 {% else -%}
 <div class="scroll">
 <table class="table{% if density == "compact" %} compact{% endif %}">
-<thead><tr>{% for c in columns %}<th scope="col">{{ c }}</th>{% endfor %}<th scope="col">{{ "状态"|t }}</th>{% if row_delete %}<th><span class="sr">{{ "操作"|t }}</span></th>{% endif %}</tr></thead>
+<thead><tr>{% for c in columns %}<th scope="col">{{ c }}</th>{% endfor %}<th scope="col">{{ "发布状态"|t }}</th>{% if row_delete %}<th><span class="sr">{{ "操作"|t }}</span></th>{% endif %}</tr></thead>
 <tbody>
 {% for r in sec.rows -%}
 <tr class="row{% if r.current %} on{% endif %}">

@@ -301,7 +301,7 @@ async fn a_builder_who_is_not_the_top_account_sees_no_admins_list() {
 }
 
 #[tokio::test]
-async fn an_admin_with_surfaces_is_given_only_their_own_two_rows_of_settings() {
+async fn an_admin_with_surfaces_is_given_only_their_own_rows_of_settings() {
     let app = app();
     let boss = sign_in(&app, "boss@test", "builder").await;
     surface(&app, "teacher", "老师端");
@@ -317,14 +317,16 @@ async fn an_admin_with_surfaces_is_given_only_their_own_two_rows_of_settings() {
         give(&app, email, &given);
         let page = settings(&app, &s).await;
         // Their look and their account, as they are for anyone.
-        assert!(page.contains("id=\"s-look\"") && page.contains("id=\"s-account\"") && page.contains(email), "{email}");
+        assert!(page.contains("id=\"s-look\"") && page.contains("id=\"s-publish\"") && page.contains("id=\"s-account\"") && page.contains(email), "{email}");
         assert!(page.contains("action=\"/admin/settings/appearance\"") && page.contains("action=\"/admin/settings/password\"") && page.contains("action=\"/admin/logout\""), "{email}");
         assert!(page.contains("管理分给你的端，可以改内容和发布") && !page.contains("可以改结构"), "{email}: what they may do, not what the role would");
         // And none of the rest: not a row, not a form, not a word.
         for row in ["s-model", "s-web", "s-skills", "s-notes", "s-name", "s-langs", "s-access", "s-channels", "s-hooks", "s-services", "s-admins", "s-backup", "s-database", "s-address", "s-ends-address"] {
             assert!(!page.contains(&format!("id=\"{row}\"")), "{row} shown to {email}");
         }
-        assert_eq!(page.matches("<details class=\"set\"").count(), 2, "{email}");
+        assert_eq!(page.matches("<details class=\"set\"").count(), 3, "{email}");
+        // The headings of what is the environment's and the server's are not there to hint at it.
+        assert_eq!(page.matches("class=\"set-g\"").count(), 1, "{email}");
         // Nothing that is the whole environment's, anywhere on the page.
         for text in ["boss@test", "新站名草稿", "这是给对话看的规矩", "仓库的钥匙", "hooks.example.com", "SQLite", "Postgres"] {
             assert!(!page.contains(text), "{text} shown to {email}");

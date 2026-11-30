@@ -19,7 +19,8 @@ a { color: inherit; text-decoration: none; }
 button, input, textarea, select { font: inherit; color: inherit; }
 button { cursor: pointer; border: 0; background: none; padding: 0; }
 button:disabled { cursor: default; opacity: .38; }
-:is(a, button, input, textarea, select, summary):focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; border-radius: 8px; }
+/* The keyboard's ring is ink, like everything that is chosen here, and keeps the shape of what it is on. */
+:is(a, button, input, textarea, select, summary):focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 h1, h2, h3, p, ul { margin: 0; }
 ul { padding: 0; list-style: none; }
 [hidden] { display: none !important; }
@@ -375,7 +376,7 @@ html:not(.js) .chat-floating .chat.has-log .log { display: flex; max-height: 40v
 .head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 22px 28px 12px; }
 .head h1 { font-size: 24px; font-weight: 600; letter-spacing: -.02em; }
 .head .sum { flex-grow: 1; font-size: 13px; color: var(--muted); }
-.btn, .btn2 { height: 36px; display: inline-flex; align-items: center; gap: 8px; border-radius: 8px; font-size: 14px; white-space: nowrap; }
+.btn, .btn2 { height: 38px; display: inline-flex; align-items: center; gap: 8px; border-radius: 8px; font-size: 14px; white-space: nowrap; }
 .btn { padding: 0 16px; background: var(--ink); color: #fff; font-weight: 600; }
 .btn2 { padding: 0 14px; border: 1px solid var(--rule); background: transparent; color: var(--ink); font-weight: 500; }
 .txt { font-size: 13px; color: var(--muted); }
@@ -471,7 +472,7 @@ figcaption code { padding: 0; background: none; font-size: 11px; color: var(--mu
 .review { max-width: 600px; display: flex; flex-direction: column; gap: 14px; }
 .review > h1 { margin-bottom: 0; }
 .change { display: flex; align-items: flex-start; gap: 12px; padding: 14px 0 0; border-top: 1px solid var(--hair); }
-.change input[type='checkbox'], .nobox { flex-shrink: 0; width: 18px; height: 18px; margin: 3px 0 0; accent-color: var(--ink); }
+.change input[type='checkbox'], .nobox { flex-shrink: 0; width: 18px; height: 18px; margin: 3px 0 0; }
 .what { flex-grow: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; color: var(--ink); font-size: 15px; }
 .crumb { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
 .crumb .mk { width: 7px; height: 7px; }
@@ -933,7 +934,7 @@ body.signin { background: #efeff1; }
 .cfg .editor .fd > :is(.was, .hint, .thumbs, iframe, textarea, input[type='file']) { grid-column: 1 / -1; }
 .cfg .editor .fd > fieldset { grid-column: 1 / -1; }
 .cfg .editor .check { grid-column: 1 / -1; flex-direction: row-reverse; justify-content: space-between; gap: 20px; font-size: 15px; font-weight: 600; cursor: pointer; }
-.cfg .editor .check input[type='checkbox'] { appearance: none; -webkit-appearance: none; flex: none; position: relative; width: 44px; height: 26px; margin: 0; border-radius: 13px; background: var(--rule); cursor: pointer; transition: background .15s ease; }
+.cfg .editor .check input[type='checkbox'] { appearance: none; -webkit-appearance: none; flex: none; position: relative; width: 44px; height: 26px; margin: 0; border: 0; border-radius: 13px; background: var(--rule); cursor: pointer; transition: background .15s ease; }
 .cfg .editor .check input[type='checkbox']::after { content: ''; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 10px; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .25); transition: transform .15s ease; }
 .cfg .editor .check input[type='checkbox']:checked { background: var(--ink); }
 .cfg .editor .check input[type='checkbox']:checked::after { transform: translateX(18px); }
@@ -951,3 +952,109 @@ body.signin { background: #efeff1; }
 .tally { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 6px; padding: 0; list-style: none; }
 .tally li { display: flex; align-items: baseline; gap: 8px; padding: 10px 16px; border-radius: 12px; background: #fff; box-shadow: 0 0 0 1px var(--hair); font-size: 13px; color: var(--ink-2); }
 .tally b { font-size: 20px; font-weight: 700; color: var(--ink); }
+
+/* ---- the finish: every control answers the hand the same way ----
+   Hover says "this can be pressed", a press gives a little, the keyboard's ring is one ink line, and what is
+   chosen is ink. One pace for all of it (--fast), so nothing feels quicker or slower than its neighbour. */
+:root { --fast: .12s; --ring: 0 0 0 3px rgba(0, 0, 0, .08); }
+:is(.btn, .btn2, .ib, .txt, .tagpick, .radio, .tabs a, .nav .item, .nav .sub, .menu .pop a, .set > summary, .swatch, .seg button) {
+  transition: background-color var(--fast) ease, color var(--fast) ease, border-color var(--fast) ease, box-shadow var(--fast) ease, transform var(--fast) ease; }
+.btn:hover { background: #000; }
+.btn.danger:hover { background: color-mix(in srgb, var(--bad) 86%, #000); }
+.btn2:hover { border-color: var(--ink-3); background: rgba(0, 0, 0, .03); }
+.ib:hover { background: rgba(0, 0, 0, .05); }
+:is(.btn, .btn2, .ib, .tagpick, .swatch):active { transform: scale(.97); }
+.txt { text-underline-offset: 3px; }
+.txt:hover { text-decoration: underline; text-decoration-color: var(--rule); }
+.nav :is(.item, .sub):not([aria-current='page']):hover { background: rgba(0, 0, 0, .04); }
+.tabs a:hover { color: var(--ink); }
+button:disabled, .btn[aria-disabled='true'] { transform: none; }
+
+/* Fields: a darker edge under the pointer, an ink edge and a soft ring when typed into. */
+:is(input, select, textarea).in, .signin-form input, .login input { transition: border-color var(--fast) ease, box-shadow var(--fast) ease; }
+:is(input, select, textarea).in:hover { border-color: var(--ink-3); }
+:is(input, select, textarea).in:is(:focus, :focus-visible) { outline: 0; border-color: var(--ink); box-shadow: var(--ring); }
+.in::placeholder { color: var(--ink-3); }
+.in:disabled { background: var(--tint); color: var(--muted); }
+/* A choice of one opens from its own caret, not the browser's. */
+select.in:not([multiple]) { appearance: none; -webkit-appearance: none; padding-right: 34px; cursor: pointer;
+  background: #fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%236e6e73' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5'/%3E%3C/svg%3E") right 12px center / 12px no-repeat; }
+/* A tick and a dot drawn here, so they are the same on every system: empty is a quiet outline, chosen is ink. */
+input[type='checkbox'], input[type='radio'] { appearance: none; -webkit-appearance: none; flex: none; width: 18px; height: 18px; margin: 0; border: 1.5px solid var(--ink-3);
+  background: #fff center / 12px no-repeat; cursor: pointer; vertical-align: -4px; transition: background-color var(--fast) ease, border-color var(--fast) ease, border-width var(--fast) ease, transform var(--fast) ease; }
+input[type='checkbox'] { border-radius: 5px; }
+input[type='radio'] { border-radius: 50%; }
+:is(input[type='checkbox'], input[type='radio']):hover { border-color: var(--ink); }
+:is(input[type='checkbox'], input[type='radio']):active { transform: scale(.92); }
+input[type='checkbox']:checked { border-color: var(--ink); background-color: var(--ink);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 6.4 5 8.8l4.6-5.4'/%3E%3C/svg%3E"); }
+input[type='radio']:checked { border-color: var(--ink); border-width: 5.5px; }
+:is(input[type='checkbox'], input[type='radio']):disabled { border-color: var(--rule); background-color: var(--tint); cursor: default; }
+.check { cursor: pointer; }
+.radio { cursor: pointer; }
+.radio:hover { background: rgba(0, 0, 0, .025); }
+.radio:first-child { border-radius: 10px 10px 0 0; }
+.radio:last-child { border-radius: 0 0 10px 10px; }
+.radio:has(input:checked) { font-weight: 600; }
+/* Picking a file: the browser's button, dressed as ours. */
+input[type='file'] { cursor: pointer; }
+input[type='file']::file-selector-button { height: 32px; margin-right: 10px; padding: 0 12px; border: 1px solid var(--rule); border-radius: 8px; background: #fff;
+  font: inherit; font-size: 13px; font-weight: 500; color: var(--ink); cursor: pointer; transition: border-color var(--fast) ease, background-color var(--fast) ease; }
+input[type='file']::file-selector-button:hover { border-color: var(--ink-3); background: rgba(0, 0, 0, .03); }
+
+/* Lists: the row under the pointer is told apart, and the one being edited stays so. */
+.table tbody tr { transition: background-color var(--fast) ease; }
+.table tbody tr.row:hover { background: rgba(0, 0, 0, .022); }
+.table tbody tr.row.on:hover { background: var(--panel); }
+.note { border-radius: 10px; padding: 11px 14px; line-height: 1.55; }
+.note.good { background: #e9f5ed; }
+
+/* Settings rows: the whole row answers, and a row opens and closes instead of jumping (where the browser can). */
+.set > summary { margin: 0 -12px; padding: 0 12px; border-radius: 10px; }
+.set > summary:hover { background: rgba(0, 0, 0, .025); }
+.set > summary:active { background: rgba(0, 0, 0, .045); }
+.set[open] > summary:hover { background: none; }
+@media (prefers-reduced-motion: no-preference) {
+  @supports (interpolate-size: allow-keywords) {
+    :root { interpolate-size: allow-keywords; }
+    :is(.set, .nav .surface > details, .nav .group)::details-content { block-size: 0; overflow: clip; transition: block-size .26s var(--ease), content-visibility .26s allow-discrete; }
+    :is(.set, .nav .surface > details, .nav .group)[open]::details-content { block-size: auto; }
+  }
+  .menu[open] > .pop { animation: pop-in .14s var(--ease); }
+}
+@keyframes pop-in { from { opacity: 0; transform: translateY(-4px) scale(.98); } }
+.menu .pop { transform-origin: top right; }
+@media (prefers-reduced-motion: reduce) {
+  :is(.btn, .btn2, .ib, .txt, .tagpick, .radio, .tabs a, .nav .item, .nav .sub, .menu .pop a, .set > summary, .swatch, .seg button, .in, input, .table tbody tr) { transition: none; }
+  :is(.btn, .btn2, .ib, .tagpick, .swatch, input):active { transform: none; }
+}
+
+/* ---- lists of content ---- */
+.filters .find { width: 240px; }
+.filters .find .in { padding-left: 34px; background: #fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%238e8e93' stroke-width='1.6' stroke-linecap='round'%3E%3Ccircle cx='7' cy='7' r='4.5'/%3E%3Cpath d='m10.5 10.5 3 3'/%3E%3C/svg%3E") 11px center / 15px no-repeat; }
+.filters .find .in::-webkit-search-cancel-button { cursor: pointer; }
+.menu .sheet-pop { width: 320px; gap: 16px; }
+.menu .sheet-pop > a.btn2 { height: 38px; justify-content: center; border-radius: 8px; color: var(--ink); }
+.menu .sheet-pop > a.btn2:hover { background: rgba(0, 0, 0, .03); }
+.menu .sheet-pop form { padding-top: 14px; border-top: 1px solid var(--hair); }
+.menu > summary.btn2 { display: inline-flex; }
+/* What the content itself is made of comes after the content: looked at now and then, never in the way. */
+.records > .set.about { order: 10; margin: 28px 28px 24px; border-bottom: 1px solid var(--hair); }
+.records > .pager { order: 9; }
+.note-fold { gap: 0; }
+.note-fold > summary { align-self: flex-start; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.note-fold[open] > summary { display: none; }
+.note-fold .in { margin-top: 0; }
+
+/* ---- the review before publishing: what changed is the line that is read; who and why sit under it ---- */
+.review .change { padding: 14px 10px 12px; margin: 0 -10px; border-radius: 10px; transition: background-color var(--fast) ease; }
+.review .change:has(input:not(:checked)) .what { color: var(--muted); }
+.review .change:hover { background: rgba(0, 0, 0, .022); }
+.review label.what { cursor: pointer; }
+.review .crumb { gap: 6px 8px; font-size: 13px; }
+.review .crumb > span:not(.mk):nth-last-child(2) { font-size: 15px; font-weight: 600; color: var(--ink); }
+.review .change:has(input:not(:checked)) .crumb > span:nth-last-child(2) { color: var(--muted); font-weight: 500; }
+.review .crumb .kind { padding: 1px 8px; border-radius: 9px; background: var(--mark-tint); color: var(--mark-ink); font-weight: 600; }
+.review .change + .change { border-top-color: rgba(0, 0, 0, .06); }
+@media (prefers-reduced-motion: reduce) { .review .change { transition: none; } }
+.records > .note + .tabs { margin-top: 14px; }

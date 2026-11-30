@@ -218,7 +218,7 @@ async fn lists_page_by_twenty_and_views_follow_their_declaration() {
     assert_clean(&view);
     assert!(view.contains("<h1>按日期</h1>"), "{view}");
     let heads: Vec<&str> = view.split("<th scope=\"col\">").skip(1).map(|h| &h[..h.find('<').unwrap()]).collect();
-    assert_eq!(heads, ["日期", "标题", "状态"], "{view}");
+    assert_eq!(heads, ["日期", "标题", "发布状态"], "{view}");
     assert!(view.find("第0条").unwrap() < view.find("第1条").unwrap(), "the view's sort applies");
     assert!(!view.contains(">新建<"), "the view does not allow create: {view}");
     assert!(view.contains("name=\"tag\""), "the view's filter is offered: {view}");

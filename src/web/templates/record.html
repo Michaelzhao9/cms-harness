@@ -66,7 +66,7 @@
 {% if form.id and form.slug and not config -%}
 <div class="fd"><label class="lb" for="f-slug">{{ "网址名"|t }}{% if form.url %}<a class="req" href="/admin?p={{ form.url|urlencode }}">{{ "在网站上看"|t }}</a>{% else %}<span class="req">{{ "加上详情模板后才有页面"|t }}</span>{% endif %}</label><input class="in mono" id="f-slug" type="text" name="_slug" value="{{ form.slug }}" maxlength="80"></div>
 {%- endif %}
-{% if config %}<input type="hidden" name="note" value="{{ form.note|t }}">{% else %}<div class="fd"><label class="lb" for="f-note">{{ "修改说明"|t }}</label><input class="in" id="f-note" type="text" name="note" value="{{ form.note|t }}"></div>{% endif %}
+{% if config %}<input type="hidden" name="note" value="{{ form.note|t }}">{% else %}<details class="byname note-fold"><summary class="txt">{{ "修改说明"|t }}{{ "："|t }}{{ form.note|t }}</summary><div class="fd"><label class="sr" for="f-note">{{ "修改说明"|t }}</label><input class="in" id="f-note" type="text" name="note" value="{{ form.note|t }}"></div></details>{% endif %}
 <div class="actions">
 <button type="submit" class="btn" data-dirty-only>{{ "存为草稿"|t }}</button>
 <button type="reset" class="txt" data-dirty-only>{{ "取消"|t }}</button>

@@ -8,14 +8,14 @@
 <h1>{{ heading|t }}</h1>
 <span class="sum">{{ summary|t }}</span>
 </header>
-{% if not live %}<p class="note">{{ "会员登录还是草稿：发布之后，访客才能在网站上注册和登录。"|t }}</p>{% endif %}
+{% if not live %}<p class="note warn">{{ "会员登录还是草稿：发布之后，访客才能在网站上注册和登录。"|t }}</p>{% endif %}
 <nav class="tabs" aria-label="{{ '按状态筛选'|t }}">
 {% for t in tabs %}<a href="{{ t.href }}"{% if t.on %} aria-current="page"{% endif %}>{{ t.label|t }}</a>
 {% endfor -%}
 </nav>
 <form class="filters" method="get">
 {% if tab %}<input type="hidden" name="status" value="{{ tab }}">{% endif %}
-<div class="fd"><label class="lb" for="q-members">{{ "邮箱或名字"|t }}</label><input class="in" id="q-members" type="text" name="q" value="{{ q }}"></div>
+<div class="fd find"><label class="sr" for="q-members">{{ "邮箱或名字"|t }}</label><input class="in" id="q-members" type="search" name="q" value="{{ q }}" placeholder="{{ '邮箱或名字'|t }}"></div>
 <button type="submit" class="btn2">{{ i.icon("funnel", 16) }}{{ "筛选"|t }}</button>
 </form>
 {% if error %}<p class="note bad" role="alert">{{ error|t }}</p>{% endif %}

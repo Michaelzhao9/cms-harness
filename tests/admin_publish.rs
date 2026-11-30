@@ -377,7 +377,10 @@ async fn the_mark_color_preference_is_saved_and_applied() {
     assert!(page.contains("name=\"mark\" value=\"yellow\" aria-pressed=\"true\""), "{page}");
 
     let (status, headers, _) = post_form(&app, "/admin/settings/appearance", Some(&s), &[("mark", "blue")]).await;
-    assert_eq!((status, location(&headers)), (StatusCode::SEE_OTHER, "/admin/settings"));
+    // Back to the row the choice was made in, open: a choice that folds its own row away reads as lost.
+    assert_eq!((status, location(&headers)), (StatusCode::SEE_OTHER, "/admin/settings?saved=look#s-look"));
+    let (_, _, back) = get_with(&app, "/admin/settings?saved=look", Some(&s.0)).await;
+    assert!(back.contains("id=\"s-look\" name=\"set\" open"), "{back}");
     let (_, _, page) = get_with(&app, "/admin/settings", Some(&s.0)).await;
     assert_clean(&page);
     assert!(page.contains("<body class=\"mark-blue\">"), "{page}");

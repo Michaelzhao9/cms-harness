@@ -5,7 +5,7 @@
 {%- import "chat_apps.html" as apps %}
 {#- One row per setting: its name and what it is now. A row opens to its form, one at a time. `at` is the row
     to show open: the one just saved, the one a refused form came from, or the model on a fresh install. -#}
-{%- set from_saved = {"model": "s-model", "detected": "s-model", "chatgpt": "s-model", "chatgpt-first": "s-model", "chatgpt-out": "s-model", "chatgpt-out-unsure": "s-model", "chatgpt-other": "s-model", "web": "s-web", "skill": "s-skills", "notes": "s-notes", "name": "s-name", "langs": "s-langs", "restored": "s-backup", "password": "s-account", "address": "s-address", "subdomains": "s-ends-address", "hook": "s-hooks", "hooksent": "s-hooks", "service": "s-services", "ends": "s-admins"} -%}
+{%- set from_saved = {"model": "s-model", "detected": "s-model", "chatgpt": "s-model", "chatgpt-first": "s-model", "chatgpt-out": "s-model", "chatgpt-out-unsure": "s-model", "chatgpt-other": "s-model", "web": "s-web", "skill": "s-skills", "notes": "s-notes", "name": "s-name", "langs": "s-langs", "restored": "s-backup", "password": "s-account", "address": "s-address", "subdomains": "s-ends-address", "hook": "s-hooks", "hooksent": "s-hooks", "service": "s-services", "ends": "s-admins", "look": "s-look", "publishing": "s-publish"} -%}
 {%- set at = open or from_saved[saved] or ("s-access" if new_key) or ("s-admins" if revealed) or ("s-model" if builder and not model.env and not model.saved) -%}
 {%- macro head(title, now, todo=false) -%}
 <span class="set-t">{{ title }}</span><span class="set-now{% if todo %} todo{% endif %}">{{ now }}</span>{{ i.icon("caret-down", 14) }}
@@ -329,7 +329,7 @@
 {%- endif %}
 {%- endif %}
 
-<h2 class="set-g">{{ "后台"|t }}</h2>
+<h2 class="set-g">{{ "我的"|t }}</h2>
 <details class="set" id="s-look" name="set"{% if at == "s-look" %} open{% endif %}>
 <summary>{{ head("外观"|t, "中文" if lang == "zh" else "English") }}</summary>
 <div class="set-body">
@@ -354,6 +354,12 @@
 <button type="submit" name="lang" value="zh" lang="zh-CN" aria-pressed="{{ 'true' if lang == 'zh' else 'false' }}">中文</button><button type="submit" name="lang" value="en" lang="en" aria-pressed="{{ 'true' if lang == 'en' else 'false' }}">English</button>
 </div>
 </form>
+</div>
+</details>
+
+<details class="set" id="s-publish" name="set"{% if at == "s-publish" %} open{% endif %}>
+<summary>{{ head("对话的发布方式"|t, ("直接发布"|t) if publish_direct else ("每次问我"|t)) }}</summary>
+<div class="set-body">
 <form class="pref" method="post" action="/admin/settings/appearance">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <span class="what"><span class="lb">{{ "对话做完直接发布"|t }}</span><span class="small">{{ "打开以后，助手在一次对话里改的东西做完就上线，不再每次等你点同意；别处等着发布的不会跟着上线。对话里读过外面来的内容（网页、访客或会员写的东西）时，还是先问你。每次直接发布都能在对话里撤回。只管你自己的对话。"|t }}</span></span>
@@ -382,6 +388,7 @@
 </div>
 </details>
 
+{% if admins or (builder and top) %}<h2 class="set-g">{{ "环境"|t }}</h2>{% endif %}
 {% if admins -%}
 <details class="set" id="s-admins" name="set"{% if at == "s-admins" %} open{% endif %}>
 <summary>{{ head("管理员"|t, admins|length ~ " " ~ ("人"|t)) }}</summary>
@@ -445,6 +452,7 @@
 </details>
 
 {% endif -%}
+<h2 class="set-g">{{ "服务器"|t }}</h2>
 <details class="set" id="s-database" name="set"{% if at == "s-database" %} open{% endif %}>
 <summary>{{ head("数据库"|t, database.engine ~ (" · " ~ (database.size or database.place) if (database.size or database.place) else "")) }}</summary>
 <div class="set-body">
