@@ -134,6 +134,13 @@ fn clear_draft(conn: &Connection, target: &Target) -> Result<(), String> {
     Ok(())
 }
 
+/// A record's draft taken away while its row stays, even one never published: what taking a new record back by
+/// hand leaves (`hand`), so doing it again has the row, and its number, to put the draft back into. Without a
+/// draft or a live copy the row is a tombstone, as a record deleted after being live is.
+pub fn set_aside(conn: &Connection, target: &Target) -> Result<(), String> {
+    clear_draft(conn, target)
+}
+
 /// Delete the row of a never-published object (and, for a collection, its records).
 fn remove_row(conn: &Connection, target: &Target) -> Result<(), String> {
     let (table, key, val, _) = target.row();

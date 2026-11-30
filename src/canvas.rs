@@ -510,6 +510,59 @@ pub fn set_text(src: &str, n: usize, text: &str) -> Result<(String, usize, isize
     Ok((format!("{}{}{}", &src[..tag.open_end], escaped, &src[close..]), n + brs + 1, added))
 }
 
+/// Replaces the words inside the element at `n` of `src`, which holds inline elements (bold, links, …), piece by
+/// piece: `pieces` are its text pieces in order, as the browser holds them (one per run of text between tags).
+/// The tags stay exactly as written; only plain text between them changes, and only when the file has as many
+/// pieces as the browser sent. Anything that is template code is left to the chat.
+pub fn set_pieces(src: &str, n: usize, pieces: &[String]) -> Result<String, String> {
+    let all = tags(src);
+    let tag = all.get(n.wrapping_sub(1)).ok_or("这个元素已经不在文件里了：请刷新预览。")?;
+    if UNMARKED.contains(&tag.name.as_str()) || RAW.contains(&tag.name.as_str()) || VOID.contains(&tag.name.as_str()) || tag.name.contains('{') {
+        return Err("这个元素的文字不能在画板上改。".into());
+    }
+    let (_, end) = element_range(src, tag).ok_or("找不到这个元素的结尾：它的文字不能在画板上改。")?;
+    let close = src[..end].rfind("</").filter(|c| *c >= tag.open_end).ok_or("找不到这个元素的结尾：它的文字不能在画板上改。")?;
+    let inner = &src[tag.open_end..close];
+    // The runs of text between the tags inside (opening or closing), where they are in the file.
+    let mut split: Vec<(usize, usize)> = vec![];
+    let mut i = tag.open_end;
+    while i < close {
+        if src[i..].starts_with('<') {
+            i = src[i..close].find('>').map_or(close, |g| i + g + 1);
+        } else {
+            let next = src[i..close].find('<').map_or(close, |c| i + c);
+            split.push((i, next));
+            i = next;
+        }
+    }
+    if inner.contains(['{', '}', '%']) {
+        return Err("这段文字来自数据或模板代码，不能在画板上直接改：请在对话里说，或去内容里改。".into());
+    }
+    if split.len() != pieces.len() {
+        return Err("这段文字的格式和文件里的不一样了：请刷新预览再改。".into());
+    }
+    if pieces.iter().map(|p| p.chars().count()).sum::<usize>() > 5000 {
+        return Err("文字太长了（最多 5000 字）。".into());
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut last = 0;
+    for ((a, b), piece) in split.iter().zip(pieces) {
+        out.push_str(&src[last..*a]);
+        // Whitespace the file keeps between tags stays as written when the browser shows it as it is.
+        let was = &src[*a..*b];
+        let typed = escape_text(&piece.replace('\n', " "));
+        out.push_str(if html_text(was) == *piece { was } else { &typed });
+        last = *b;
+    }
+    out.push_str(&src[last..]);
+    Ok(out)
+}
+
+/// Text in the file as the browser reads it: its few entities turned back into characters.
+fn html_text(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", "\u{a0}").replace("&amp;", "&")
+}
+
 /// Text a person typed, as it is written into a template: nothing in it is markup or template code, and a line
 /// break is a `<br>`.
 pub fn escape_text(text: &str) -> String {
@@ -1155,5 +1208,28 @@ mod tests {
         let page = set_style(&json!({}), "a.html#3", "p||", Some("/about/"), "all", "color", Some("#000")).unwrap();
         assert!(css(&page, "/about").unwrap().contains("#000"));
         assert!(css(&set_style(&json!({}), "a.html#1", "p||", None, "all", "z-index", Some("2")).unwrap(), "/").unwrap().starts_with(":where("));
+    }
+}
+
+#[cfg(test)]
+mod pieces_tests {
+    use super::*;
+
+    #[test]
+    fn the_words_between_the_tags_change_and_the_tags_stay() {
+        let src = "<p class=\"lead\">我们是 <strong>星河</strong>，做打击乐 <a href=\"/about\">二十年</a>了</p>";
+        let n = tags(src).iter().position(|t| t.name == "p").unwrap() + 1;
+        let pieces: Vec<String> = ["我们是 ", "星河乐器", "，专做打击乐 ", "三十年", "了"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(set_pieces(src, n, &pieces).unwrap(), "<p class=\"lead\">我们是 <strong>星河乐器</strong>，专做打击乐 <a href=\"/about\">三十年</a>了</p>");
+        // What a person types is text, never markup; a piece too many or too few is refused.
+        let sly: Vec<String> = ["<b>x</b> ", "星河", "，", "二十年", "{{ x }}"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(set_pieces(src, n, &sly).unwrap(), "<p class=\"lead\">&lt;b&gt;x&lt;/b&gt; <strong>星河</strong>，<a href=\"/about\">二十年</a>&#123;&#123; x &#125;&#125;</p>");
+        assert!(set_pieces(src, n, &pieces[..4]).is_err());
+        // Template code inside is the chat's to change.
+        let data = "<p>你好 <strong>{{ member.name }}</strong></p>";
+        assert!(set_pieces(data, 1, &["你好 ".into(), "x".into()]).is_err());
+        // An entity the browser shows as a character is kept as written when that piece did not change.
+        let amp = "<p>A &amp; B <em>c</em></p>";
+        assert_eq!(set_pieces(amp, 1, &["A & B ".into(), "d".into()]).unwrap(), "<p>A &amp; B <em>d</em></p>");
     }
 }

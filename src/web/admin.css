@@ -353,6 +353,11 @@ html:not(.js) .chat-floating .chat.has-log .log { display: flex; max-height: 40v
 .navigator button { width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; border-radius: 999px; color: #fff; }
 .navigator button:hover { background: rgba(255, 255, 255, .14); }
 .navigator .pos { color: rgba(255, 255, 255, .7); }
+.navigator .count:not([hidden]) { display: contents; }
+.navigator .take { width: auto; height: 30px; display: flex; align-items: center; padding: 0 12px; margin-left: 4px; border-radius: 999px; background: rgba(255, 255, 255, .14); color: #fff; font-weight: 600; }
+.navigator .take[hidden] { display: none; }
+.navigator .take:hover { background: rgba(255, 255, 255, .24); }
+.chg-gone { display: block; padding: 0 14px 9px 44px; font-size: 12px; }
 .pubbed { gap: 10px; padding: 8px 8px 8px 14px; }
 .pubbed .icon { color: #6fd68f; }
 .pubbed a { height: 26px; display: flex; align-items: center; padding: 0 10px; border-radius: 999px; background: rgba(255, 255, 255, .14); }
@@ -1063,6 +1068,7 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
 .review .change:has(input:not(:checked)) .crumb > span:nth-last-child(2) { color: var(--muted); font-weight: 500; }
 .review .crumb .kind { padding: 1px 8px; border-radius: 999px; background: var(--mark-tint); color: var(--mark-ink); font-weight: 600; }
 .review .change + .change { border-top-color: rgba(0, 0, 0, .06); }
+.review .row-acts { flex-shrink: 0; display: flex; gap: 12px; margin-left: auto; white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) { .review .change { transition: none; } }
 .records > .note + .tabs { margin-top: 14px; }
 
@@ -1226,3 +1232,34 @@ html:not(.js) .js-only.copy { display: none; }
 .who .attr-edit:not([open]) > summary .txt { opacity: 0; transition: opacity var(--fast) ease; }
 .who li:hover .attr-edit > summary .txt, .who .attr-edit > summary:focus-visible .txt, .who .attr-edit > summary:has(.attr) .txt { opacity: 1; }
 @media (hover: none) { .who .attr-edit:not([open]) > summary .txt { opacity: 1; } }
+
+/* ---- motion: what arrives settles in; nothing moves for its own sake ----
+   A page's content comes in once as the page opens (a short rise, no blur); a note slides in from where it sits;
+   on a phone the nav opens downward. All of it at one gentle ease, and none of it for people who asked for less. */
+@media (prefers-reduced-motion: no-preference) {
+  .main > :is(.page, .content, .records) { animation: hc-settle .32s var(--ease) both; }
+  .workbench .main > * { animation: none; }
+  .toast { animation: hc-note-in .28s var(--ease) both; }
+  .note { animation: hc-settle .24s var(--ease) both; }
+  .set[open] > .set-body { animation: hc-settle .22s var(--ease) both; }
+  .attr-edit[open] > .fields, .who .menu[open] .pop { animation: pop-in .16s var(--ease); }
+  @media (max-width: 860px) {
+    .nav:has(.navopen:checked) > :not(.brand) { animation: hc-drop .22s var(--ease) both; }
+  }
+}
+@keyframes hc-settle { from { opacity: 0; transform: translateY(6px); } }
+@keyframes hc-note-in { from { opacity: 0; transform: translateY(10px) scale(.98); } }
+@keyframes hc-drop { from { opacity: 0; transform: translateY(-6px); } }
+
+/* ---- a phone's tables: the first column stays while the rest scrolls sideways, so a row is never anonymous ---- */
+@media (max-width: 860px) {
+  .scroll .table :is(th, td):first-child { position: sticky; left: 0; z-index: 1; background: #fff; box-shadow: 1px 0 0 var(--hair); }
+  .scroll .table tr.on td:first-child { background: var(--panel); }
+  .table td { height: 48px; }
+  .head h1 { font-size: 22px; }
+  .head { gap: 10px; }
+  .head .btn, .head .btn2, .head .menu > summary { height: 36px; }
+  .editor { padding: 18px; }
+  .who li { padding: 12px 0; }
+  .tally li { padding: 8px 12px; }
+}

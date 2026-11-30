@@ -557,3 +557,30 @@ async fn a_chat_app_connection_is_its_own_admins_and_the_top_accounts() {
     let also = link::get(&app.conn(), own).is_none();
     assert!(gone && also);
 }
+
+#[tokio::test]
+async fn they_take_back_changes_within_reach_and_hear_nothing_of_the_rest() {
+    let app = app();
+    school(&app);
+    let (grade, homework) = (record(&app, "grades", "旧"), record(&app, "homework", "旧"));
+    publish_all(&app);
+    // A change to each, written down as the assistant's writes are.
+    let entry = |id: i64| {
+        let target = cms_harness::changes::Target::Record(id);
+        let before = cms_harness::hand::before(&app.conn(), std::slice::from_ref(&target)).unwrap();
+        cms_harness::tools::call(&app, &builder(), "update_record", json!({ "id": id, "data": { "title": "新" }, "note": "改" })).unwrap();
+        cms_harness::hand::record(&app.conn(), &builder(), before, &json!({ "kind": "chat", "label": "改" })).unwrap().unwrap()
+    };
+    let (theirs, other) = (entry(grade), entry(homework));
+    let s = session_with(&app, &["teacher"]).await;
+
+    let (status, _, body) = post_form(&app, &format!("/admin/hand/{other}/undo"), Some(&s), &[("along", "0")]).await;
+    assert_eq!((status, body.as_str()), (StatusCode::NOT_FOUND, cms_harness::hand::GONE), "as if there were no such change");
+    assert_eq!(ok(&app, &builder(), "get_record", json!({ "id": homework }))["data"]["title"], "新");
+
+    let (status, _, body) = post_form(&app, &format!("/admin/hand/{theirs}/undo"), Some(&s), &[("along", "0")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(ok(&app, &builder(), "get_record", json!({ "id": grade }))["data"]["title"], "旧");
+    let (status, _, _) = get_with(&app, "/admin/hand", Some(&s.0)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "the list of every change stays the whole environment's");
+}

@@ -429,3 +429,93 @@ async fn page_context_is_capped() {
     let Block::Text(t) = &first.content[0] else { panic!() };
     assert!(t.chars().filter(|c| *c == 'Q').count() == chat::CTX_LIMIT);
 }
+
+/// The signed-in admin behind a session cookie, as the chat knows them.
+fn user_of(app: &Shared, cookie: &str) -> AdminUser {
+    let mut h = axum::http::HeaderMap::new();
+    h.insert(axum::http::header::COOKIE, cookie.parse().unwrap());
+    cms_harness::web::session::from_cookie(&app.conn(), &h).unwrap()
+}
+
+fn title(app: &Shared, id: i64) -> Value {
+    ok(app, &builder(), "get_record", json!({"id": id}))["data"]["title"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_assistant_writes_is_taken_back_and_done_again_until_it_goes_live() {
+    let app = app();
+    let id = seed(&app);
+    let s = admin_session(&app, "builder").await;
+    let u = user_of(&app, &s.0);
+    let update = |t: &str| tool("t", "update_record", json!({"id": id, "data": {"title": t}, "note": "改标题"}));
+    with_model(&app, Scripted { replies: Mutex::new(VecDeque::from([update("新标题"), done("好"), update("第三个"), done("好")])), ..Default::default() });
+    chat::start(app.clone(), &u, "改标题".into(), vec![], None).unwrap();
+    let first = idle(&app, &u.token_hash).await.changes[0].hand.expect("the write left an entry");
+    let undo = |id: i64| format!("/admin/hand/{id}/undo");
+    let post = |path: String, along: &'static str| {
+        let (app, s) = (app.clone(), s.clone());
+        async move {
+            let (status, _, body) = post_form(&app, &path, Some(&s), &[("along", along)]).await;
+            (status, body)
+        }
+    };
+
+    let (status, body) = post(undo(first), "0").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(title(&app, id), json!("旧标题"), "the draft is gone again");
+    let (status, body) = post(format!("/admin/hand/{first}/redo"), "0").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(title(&app, id), json!("新标题"));
+
+    // A later write of the same record goes with it: the admin is asked first, and told which.
+    chat::start(app.clone(), &u, "再改".into(), vec![], None).unwrap();
+    let second = idle(&app, &u.token_hash).await.changes.last().unwrap().hand.unwrap();
+    assert_ne!(first, second);
+    let (status, body) = post(undo(first), "0").await;
+    assert_eq!(status, 200, "{body}");
+    let asked: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(asked["ask"], 1);
+    assert!(asked["which"][0].as_str().unwrap().contains(&format!("修改记录 #{id}")), "{asked}");
+    assert_eq!(title(&app, id), json!("第三个"), "nothing was done before the admin agreed");
+    let (_, body) = post(undo(first), "1").await;
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["undone"], 2, "{body}");
+    assert_eq!(title(&app, id), json!("旧标题"));
+    // Done again, both are back; asking again for what is so already changes nothing.
+    let (_, body) = post(format!("/admin/hand/{second}/redo"), "1").await;
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["redone"], 2, "{body}");
+    let (_, body) = post(format!("/admin/hand/{second}/redo"), "1").await;
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["already"], true, "{body}");
+    assert_eq!(title(&app, id), json!("第三个"));
+
+    // Once live, the releases take it back.
+    publish_all(&app);
+    let (status, body) = post(undo(second), "0").await;
+    assert_eq!((status.as_u16(), body.as_str()), (410, "已经发布了，到发布记录里恢复。"));
+    let (_, _, page) = get_with(&app, "/admin", Some(&s.0)).await;
+    assert!(page.contains("data-entry-state=\"published\"") && page.contains("href=\"/admin/releases\">已经发布了，到发布记录里恢复"), "the change card says where");
+}
+
+#[tokio::test]
+async fn a_new_record_the_assistant_made_is_taken_back_and_made_again() {
+    let app = app();
+    seed(&app);
+    let s = admin_session(&app, "builder").await;
+    let u = user_of(&app, &s.0);
+    let make = tool("t", "create_record", json!({"collection": "news", "data": {"title": "新的一条"}, "note": "加一条"}));
+    with_model(&app, Scripted { replies: Mutex::new(VecDeque::from([make, done("好")])), ..Default::default() });
+    chat::start(app.clone(), &u, "加一条".into(), vec![], None).unwrap();
+    let entry = idle(&app, &u.token_hash).await.changes[0].hand.expect("the write left an entry");
+    let titles = |app: &Shared| -> Vec<String> {
+        ok(app, &reader(), "query_records", json!({"collection": "news"}))["items"].as_array().unwrap().iter().filter_map(|r| r["data"]["title"].as_str().map(String::from)).collect()
+    };
+    assert!(titles(&app).contains(&"新的一条".to_string()));
+    let (status, _, body) = post_form(&app, &format!("/admin/hand/{entry}/undo"), Some(&s), &[("along", "0")]).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!titles(&app).contains(&"新的一条".to_string()), "gone from every list");
+    let pending = ok(&app, &reader(), "list_pending", json!({})).to_string();
+    assert!(!pending.contains("新的一条"), "nothing of it waits to be published: {pending}");
+    // Made again: the same record, back where it was.
+    let (status, _, body) = post_form(&app, &format!("/admin/hand/{entry}/redo"), Some(&s), &[("along", "0")]).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(titles(&app).contains(&"新的一条".to_string()), "{body}");
+}

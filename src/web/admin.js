@@ -344,6 +344,11 @@ async function sendMessage(body, onProgress) {
     return false;
   }
   setRunning(true);
+  // What the assistant changes from now on is this tab's: the entries after the newest one shown so far.
+  if (frame) {
+    line.from = Math.max(0, ...$$('.chg[data-entry]', log || document).map((a) => Number(a.dataset.entry)));
+    keepLine();
+  }
   listen();
   return true;
 }
@@ -516,6 +521,14 @@ function apply(view) {
     source.close();
     source = null;
   }
+  // The assistant's changes from a message sent in this tab go on its line as they come.
+  if (frame && line.from != null) {
+    for (const a of $$('.chg[data-entry]', log)) if (Number(a.dataset.entry) > line.from) noteChange(Number(a.dataset.entry), { page: a.dataset.page });
+    if (!view.running) {
+      line.from = null;
+      keepLine();
+    }
+  }
   if (was && !view.running) ended(view);
 }
 
@@ -607,7 +620,7 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) document.title = baseTitle;
 });
 
-function toast(title, text, failed, withChanges) {
+function toast(title, text, failed, withChanges, link = null) {
   const box = $('[data-toasts]');
   if (!box) return;
   const t = document.createElement('div');
@@ -642,6 +655,13 @@ function toast(title, text, failed, withChanges) {
       if (first) goToChange(first);
     });
     acts.append(look);
+  }
+  if (link) {
+    const a = document.createElement('a');
+    a.className = 'btn';
+    a.href = link.href;
+    a.textContent = link.label;
+    acts.append(a);
   }
   const openChat = document.createElement('button');
   openChat.type = 'button';
@@ -710,9 +730,12 @@ function markActive(n = page.active) {
   for (const a of $$('.chg', log || document)) a.classList.toggle('on', n != null && a.dataset.n === String(n));
 }
 
-/** Shows a change: on this page, on a page where it was seen, on its own page, else follows its link. */
+/** Shows a change: on this page, on a page where it was seen, on its own page, else follows its link. The bar
+ * under the preview then offers to take it back, or to do it again. */
 function goToChange(a) {
   const n = a.dataset.n ? Number(a.dataset.n) : null;
+  focused = a.dataset.entry ? { id: Number(a.dataset.entry), state: a.dataset.entryState } : null;
+  updateNavigator();
   if (!frame || n == null) return (location.href = a.href);
   if (page.changes.includes(n)) return activate(n);
   const where = [...seen].find(([, list]) => list.includes(n))?.[0] || a.dataset.page;
@@ -734,9 +757,167 @@ function updateNavigator() {
   const nav = $('[data-navigator]');
   if (!nav) return;
   const n = page.changes.length;
-  nav.hidden = n === 0 || !marksOn;
+  const count = $('[data-nav-count]', nav);
+  count.hidden = n === 0 || !marksOn;
   $('[data-nav-text]', nav).textContent = tr(`本页 ${n} 处改动，还没发布`, `${n} unpublished changes on this page`);
   $('[data-nav-pos]', nav).textContent = `${Math.min(navIndex + 1, n)} / ${n}`;
+  const take = $('[data-nav-take]', nav);
+  take.hidden = !focused || focused.state === 'published';
+  take.textContent = focused?.state === 'redo' ? tr('重做', 'Redo') : tr('撤销这处', 'Undo this');
+  // The link is given its address only when shown: the page's own links are the back office's navigation.
+  const gone = $('[data-nav-gone]', nav);
+  gone.hidden = focused?.state !== 'published';
+  if (!gone.hidden) gone.href = '/admin/releases';
+  nav.hidden = count.hidden && !focused;
+}
+
+// ---------- taking a change back, and doing it again ----------
+// Any change, the assistant's or one by hand, is taken back by the server (`/admin/hand/<id>/undo`), which puts
+// its drafts back and says when it no longer can: it went live (the releases take it back then), or the same place
+// was changed again another way. Later changes of the same place go with it; the admin is asked first.
+
+/** A change shown from its card or from the line: {id, state: 'undo' | 'redo' | 'published'}. */
+let focused = null;
+
+/** Takes a change back (`redo`: does it again). Resolves to false when the admin says no to what goes with it;
+ * throws with the server's words when it cannot be done. */
+async function takeBack(id, redo) {
+  const url = `/admin/hand/${id}/${redo ? 'redo' : 'undo'}`;
+  let out = await canvasSave(url, { along: 0 });
+  if (out.ask) {
+    const which = out.which.map((w) => `· ${w}`).join('\n');
+    const q = redo
+      ? tr(`它是和后面 ${out.ask} 处改动一起撤销的，会一起重做：\n${which}\n继续吗？`, `It was undone together with ${out.ask} later changes, which are redone with it:\n${which}\nGo on?`)
+      : tr(`同一处在它之后又改过 ${out.ask} 次，会一起撤销：\n${which}\n继续吗？`, `${out.ask} later changes of the same place are undone with it:\n${which}\nGo on?`);
+    if (!window.confirm(q)) return false;
+    out = await canvasSave(url, { along: out.ask });
+    if (out.ask) return false;
+  }
+  // The pen's own undo steps were about the drafts as they were.
+  done.length = 0;
+  undone.length = 0;
+  return true;
+}
+
+function cannotTakeBack(err, redo) {
+  const gone = err.status === 410 ? { href: '/admin/releases', label: tr('发布记录', 'Releases') } : null;
+  toast(redo ? tr('没重做成', 'Could not redo') : tr('没撤销成', 'Could not undo'), err.message, true, false, gone);
+}
+
+/** After a change was taken back or done again elsewhere than the line: the preview and the chat's cards anew. */
+function retaken() {
+  closeBar();
+  reloadFrames();
+  if (log) fetchView();
+}
+
+$('[data-nav-take]')?.addEventListener('click', async (e) => {
+  if (!focused) return;
+  const btn = e.currentTarget;
+  const redo = focused.state === 'redo';
+  btn.disabled = true;
+  try {
+    if (await takeBack(focused.id, redo)) {
+      focused.state = redo ? 'undo' : 'redo';
+      retaken();
+    }
+  } catch (err) {
+    cannotTakeBack(err, redo);
+    if (err.status === 410) focused.state = 'published';
+  }
+  btn.disabled = false;
+  updateNavigator();
+});
+
+// Elsewhere (the publish review): a button that takes the newest change of a draft back, then shows the page anew.
+document.addEventListener('click', async (e) => {
+  const btn = e.target.closest?.('[data-take-back]');
+  if (!btn) return;
+  btn.disabled = true;
+  try {
+    if (await takeBack(Number(btn.dataset.takeBack), false)) return location.reload();
+  } catch (err) {
+    cannotTakeBack(err, false);
+  }
+  btn.disabled = false;
+});
+
+// ---------- the line of operations: the preview's back and forward ----------
+// One line per tab, kept in sessionStorage (a reload keeps it; another tab has its own): the pages opened in the
+// preview and the changes made from this tab, the assistant's and by hand, in the order they happened. Back over a
+// page goes to the page before; back over a change takes it back and shows where it was. Forward does each again.
+// A step that can no longer be undone or redone says why and is passed over, so the line never sticks.
+
+const LINE = 'hc-line';
+let line = { steps: [], at: -1, from: null };
+try {
+  line = { ...line, ...JSON.parse(sessionStorage.getItem(LINE) || '{}') };
+} catch (_) {}
+let walking = false; // the preview is going where the line took it: no new step
+let walkingTo = null; // the element of the change walked over, to select once its page is there
+if (frame) setHistory(canBack(), line.at < line.steps.length - 1);
+
+/** Whether back goes anywhere: over a change (it is taken back), or to the page before. A change can be the
+ * first step of all (the tab opened with no page reported yet): back still takes it back. */
+function canBack() {
+  return line.at > 0 || (line.at === 0 && !!line.steps[0]?.id);
+}
+
+function keepLine() {
+  try {
+    sessionStorage.setItem(LINE, JSON.stringify(line));
+  } catch (_) {}
+  setHistory(canBack(), line.at < line.steps.length - 1);
+}
+
+/** A new step. What was ahead (steps walked back over) is let go, as in a browser's history. */
+function addStep(step) {
+  line.steps = line.steps.slice(0, line.at + 1);
+  line.steps.push(step);
+  // ponytail: a line keeps its newest 300 steps; keep more if anyone ever walks back that far.
+  if (line.steps.length > 300) line.steps.splice(0, line.steps.length - 300);
+  line.at = line.steps.length - 1;
+  keepLine();
+}
+
+/** A change was made from this tab: once on the line, with the page it was made on. */
+function noteChange(id, where = {}) {
+  if (!id || line.steps.some((s) => s.id === id)) return;
+  addStep({ id, page: where.page || page.path || '/', src: where.src || null });
+}
+
+/** The page the line is on at step `i`. */
+function pageAt(i) {
+  for (let j = i; j >= 0; j--) if (line.steps[j]?.page) return line.steps[j].page;
+  return null;
+}
+
+let walkBusy = false;
+async function walk(by) {
+  const step = line.steps[by < 0 ? line.at : line.at + 1];
+  if (walkBusy || !step || (by < 0 && !canBack())) return;
+  walkBusy = true;
+  try {
+    if (step.id) {
+      try {
+        if (!(await takeBack(step.id, by > 0))) return;
+      } catch (err) {
+        cannotTakeBack(err, by > 0);
+      }
+    }
+    line.at += by;
+    keepLine();
+    focused = step.id ? { id: step.id, state: by < 0 ? 'redo' : 'undo' } : null;
+    updateNavigator();
+    const to = step.id || by > 0 ? step.page : pageAt(line.at);
+    if (to && frame) {
+      walking = true;
+      walkingTo = step.src || null;
+      navTo(to);
+    }
+  } finally {
+    walkBusy = false;
+  }
 }
 
 $('[data-nav-prev]')?.addEventListener('click', () => {
@@ -774,10 +955,19 @@ window.addEventListener('message', (e) => {
   const m = e.data;
   if (m.type === 'hc:navigated') {
     setPage(m.path);
-    setHistory(m.canBack, m.canForward);
   } else if (m.type === 'hc:ready') {
     setPage(m.path);
-    setHistory(m.canBack, m.canForward);
+    // Opening another page is a step on the line, unless the line itself (or a change being shown) brought it.
+    const shown = walking || want != null;
+    if (walking) {
+      walking = false;
+      if (walkingTo) post({ type: 'hc:focus', src: walkingTo });
+      walkingTo = null;
+    } else if (pageAt(line.at) !== m.path) {
+      addStep({ page: m.path });
+      if (!shown) focused = null;
+    }
+    keepLine();
     page.changes = Array.isArray(m.changes) ? m.changes : [];
     seen.set(m.path, page.changes);
     navIndex = 0;
@@ -796,8 +986,8 @@ window.addEventListener('message', (e) => {
   }
 });
 
-$('[data-back]')?.addEventListener('click', () => post({ type: 'hc:back' }));
-$('[data-forward]')?.addEventListener('click', () => post({ type: 'hc:forward' }));
+$('[data-back]')?.addEventListener('click', () => walk(-1));
+$('[data-forward]')?.addEventListener('click', () => walk(1));
 $('[data-reload]')?.addEventListener('click', (e) => {
   if (!frame) return;
   e.preventDefault();
@@ -841,12 +1031,22 @@ function canvasTier() {
   return tierOnly ? cbar.querySelector('[data-c-tier]').dataset.tier : 'all';
 }
 
+/** Posts an edit; the server's words when it is refused (with the `status`). A change it made goes on the line. */
 async function canvasSave(url, fields) {
   const res = await fetch(url, { method: 'POST', body: form(fields), headers: { 'x-hc-fetch': '1' }, credentials: 'same-origin' });
-  if (!res.ok) throw new Error((await res.text()) || tr(`出错了（${res.status}）`, `Something went wrong (${res.status})`));
+  return saved(res);
+}
+
+async function saved(res) {
+  if (!res.ok) {
+    const err = new Error((await res.text()) || tr(`出错了（${res.status}）`, `Something went wrong (${res.status})`));
+    err.status = res.status;
+    throw err;
+  }
   const out = await res.json();
   setPending(out.pending);
   setHand(out.hand);
+  if (out.entry) noteChange(out.entry, { src: csel?.src });
   return out;
 }
 
@@ -921,12 +1121,7 @@ async function canvasImage(src, mode, file, tag = '') {
   body.set('mode', mode);
   body.set('tag', tag);
   body.set('file', file);
-  const res = await fetch('/admin/canvas/image', { method: 'POST', body, headers: { 'x-hc-fetch': '1' }, credentials: 'same-origin' });
-  if (!res.ok) throw new Error((await res.text()) || tr(`出错了（${res.status}）`, `Something went wrong (${res.status})`));
-  const out = await res.json();
-  setPending(out.pending);
-  setHand(out.hand);
-  return out;
+  return saved(await fetch('/admin/canvas/image', { method: 'POST', body, headers: { 'x-hc-fetch': '1' }, credentials: 'same-origin' }));
 }
 
 const ELEMENT_FAILED = {
@@ -1075,8 +1270,11 @@ if (cbar && frame) {
         undone.length = 0;
         refreshUndo();
       }
+    } else if (m.type === 'hc:text' && m.refused) {
+      toast(tr('只能改文字', 'Only the words change'), tr('这段文字里夹着加粗、链接之类的格式：可以改里面的字，格式要在对话里说。', 'This text has bold, links or the like inside: its words change here, its formatting in the chat.'), true);
     } else if (m.type === 'hc:text' && csel && m.src === csel.src && typeof m.text === 'string') {
-      canvasSave('/admin/canvas/text', { src: m.src, tag: csel.tag, text: m.text, was: typeof m.was === 'string' ? m.was : '' })
+      const pieces = Array.isArray(m.pieces) ? JSON.stringify(m.pieces) : '';
+      canvasSave('/admin/canvas/text', { src: m.src, tag: csel.tag, text: m.text, was: typeof m.was === 'string' ? m.was : '', pieces })
         .then((out) => {
           // A text the page shows from a record was changed there: say where, as a draft.
           if (out.record) toast(tr('改好了', 'Changed'), tr(`改在了「${out.record.collection}」的「${out.record.field}」里，是草稿。`, `Changed in ${out.record.collection}, ${out.record.field}: a draft.`), false, true);
@@ -1259,17 +1457,12 @@ if (handMenu && frame) {
   handMenu.addEventListener('click', async (e) => {
     const undo = e.target.closest('[data-hand-undo]');
     if (undo) {
-      const along = Number(undo.dataset.along) || 0;
-      if (along && !window.confirm(tr(`这个文件在它之后还有 ${along} 处手动改动，会一起撤销。继续吗？`, `${along} later hand edits of the same file will be undone with it. Go on?`))) return;
       undo.disabled = true;
       try {
-        await canvasSave(`/admin/hand/${undo.dataset.handUndo}/undo`, {});
-        done.length = 0;
-        undone.length = 0;
-        closeBar();
-        reloadFrames();
+        if (await takeBack(Number(undo.dataset.handUndo), false)) retaken();
+        else undo.disabled = false;
       } catch (err) {
-        toast(tr('没撤销成', 'Could not undo'), err.message, true);
+        cannotTakeBack(err, false);
         loadHand();
       }
       return;

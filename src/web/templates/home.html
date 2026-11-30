@@ -79,8 +79,9 @@
 {%- endif %}
 </div>
 <div class="navigator" role="toolbar" aria-label="{{ '在改动之间跳转'|t }}" data-navigator hidden>
-<span class="nmk" aria-hidden="true"></span><span data-nav-text></span><span class="sep" aria-hidden="true"></span>
-<button type="button" aria-label="{{ '上一处'|t }}" data-nav-prev>{{ i.icon("caret-left", 13) }}</button><span class="pos" data-nav-pos></span><button type="button" aria-label="{{ '下一处'|t }}" data-nav-next>{{ i.icon("caret-right", 13) }}</button>
+<span class="count" data-nav-count><span class="nmk" aria-hidden="true"></span><span data-nav-text></span><span class="sep" aria-hidden="true"></span>
+<button type="button" aria-label="{{ '上一处'|t }}" data-nav-prev>{{ i.icon("caret-left", 13) }}</button><span class="pos" data-nav-pos></span><button type="button" aria-label="{{ '下一处'|t }}" data-nav-next>{{ i.icon("caret-right", 13) }}</button></span>
+<button type="button" class="take" data-nav-take hidden></button><a class="take" data-nav-gone hidden>{{ "已经发布了，到发布记录里恢复"|t }}</a>
 </div>
 {% if version == "draft" and chat.builder -%}
 <div class="cbar" role="toolbar" aria-label="{{ '元素样式'|t }}" data-cbar hidden>

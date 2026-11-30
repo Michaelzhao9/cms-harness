@@ -53,6 +53,8 @@ pub struct Change {
     pub field: String,
     pub before: Value,
     pub after: Value,
+    /// The entry the write that made it left among the changes that can be taken back (`hand`).
+    pub hand: Option<i64>,
 }
 
 /// One line of the model's plan for a request, shown to the admin while it works.
@@ -1105,10 +1107,10 @@ fn diff(target: &str, before: &Value, after: &Value) -> Vec<Change> {
         .into_iter()
         .filter(|k| b.get(k.as_str()) != a.get(k.as_str()))
         .take(CHANGE_FIELDS)
-        .map(|k| Change { target: target.into(), field: k.clone(), before: b.get(k.as_str()).cloned().unwrap_or(Value::Null), after: a.get(k.as_str()).cloned().unwrap_or(Value::Null) })
+        .map(|k| Change { target: target.into(), field: k.clone(), before: b.get(k.as_str()).cloned().unwrap_or(Value::Null), after: a.get(k.as_str()).cloned().unwrap_or(Value::Null), hand: None })
         .collect();
     if out.is_empty() && before != after {
-        out.push(Change { target: target.into(), field: String::new(), before: Value::Null, after: Value::Null });
+        out.push(Change { target: target.into(), field: String::new(), before: Value::Null, after: Value::Null, hand: None });
     }
     out
 }
@@ -1162,12 +1164,20 @@ async fn run_tool(turn: &Turn<'_>, tool_id: &str, name: &str, input: &Value) -> 
         app.chat.update(token, id, |c| c.steps.push(Step { kind, label, error: Some(msg.clone()) }));
         return Block::ToolResult { tool_use_id: tool_id.into(), content: msg, is_error: true };
     }
-    // What waited before a write, to tell afterwards what the write changed (`note_writes`).
-    let (before, waited) = if kind == StepKind::Write {
+    // What waited before a write, to tell afterwards what the write changed (`note_writes`), and those drafts
+    // themselves, so that what it changed can be taken back (`hand`).
+    let (before, waited, held) = if kind == StepKind::Write {
         let (a, act, n, i) = (app.clone(), actor.clone(), name.to_string(), input.clone());
-        blocking(move || (write_target(&n, &i, &Value::Null).and_then(|(_, read)| read).map(|(t, args)| tools::call(&a, &act, t, args).unwrap_or(Value::Null)), waiting(&a.conn()).ok())).await
+        blocking(move || {
+            let read = write_target(&n, &i, &Value::Null).and_then(|(_, read)| read).map(|(t, args)| tools::call(&a, &act, t, args).unwrap_or(Value::Null));
+            let conn = a.conn();
+            let waited = waiting(&conn).ok();
+            let targets: Vec<crate::changes::Target> = waited.iter().flat_map(|w| w.keys()).filter_map(|t| crate::changes::Target::parse(t).ok()).collect();
+            (read, waited, crate::hand::before(&conn, &targets).ok())
+        })
+        .await
     } else {
-        (None, None)
+        (None, None, None)
     };
     let (a, act, n, i) = (app.clone(), actor.clone(), name.to_string(), input.clone());
     // Whether text from outside came in with the answer, and from where (`brought`).
@@ -1219,10 +1229,22 @@ async fn run_tool(turn: &Turn<'_>, tool_id: &str, name: &str, input: &Value) -> 
             }
         });
     }
+    let mut entry = None;
     if let Some(before) = waited {
-        let a = app.clone();
-        // What cannot be read now is not taken as the conversation's own.
-        let after = blocking(move || waiting(&a.conn()).unwrap_or_default()).await;
+        let (a, act, was) = (app.clone(), actor.clone(), before.keys().cloned().collect::<Vec<_>>());
+        let what = json!({ "kind": "chat", "label": label });
+        // What cannot be read now is not taken as the conversation's own. What waits only now had no draft before.
+        // ponytail: what a person writes between the two reads goes into the entry as the assistant's; read and
+        // write under one lock if that is ever seen.
+        let (after, written) = blocking(move || {
+            let conn = a.conn();
+            let after = waiting(&conn).unwrap_or_default();
+            let fresh = after.keys().filter(|t| !was.contains(t)).filter_map(|t| crate::changes::Target::parse(t).ok());
+            let written = held.and_then(|h| crate::hand::record(&conn, &act, h.and_clean(fresh), &what).ok().flatten());
+            (after, written)
+        })
+        .await;
+        entry = written;
         note_writes(app, token, id, actor, &before, &after);
     }
     match result {
@@ -1236,9 +1258,12 @@ async fn run_tool(turn: &Turn<'_>, tool_id: &str, name: &str, input: &Value) -> 
                             let after = blocking(move || tools::call(&a, &act, t, args).unwrap_or(Value::Null)).await;
                             changes = diff(&target, before.as_ref().unwrap_or(&Value::Null), &after);
                         }
-                        None => changes.push(Change { target, field: String::new(), before: Value::Null, after: Value::Null }),
+                        None => changes.push(Change { target, field: String::new(), before: Value::Null, after: Value::Null, hand: None }),
                     }
                 }
+            }
+            for c in &mut changes {
+                c.hand = entry;
             }
             app.chat.update(token, id, |c| {
                 c.steps.push(Step { kind, label, error: None });

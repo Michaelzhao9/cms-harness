@@ -66,6 +66,7 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/source", get(toolbox::source))
         .route("/admin/hand", get(canvas::hand_list))
         .route("/admin/hand/{id}/undo", post(canvas::hand_undo))
+        .route("/admin/hand/{id}/redo", post(canvas::hand_redo))
         .route("/admin/chat", post(chat::post).layer(DefaultBodyLimit::max(crate::attach::BODY_LIMIT)))
         .route("/admin/chat/picture/{name}", get(chat::picture))
         .route("/admin/chat/new", post(chat::new))
@@ -313,6 +314,8 @@ fn scoped_page(app: &Shared, user: &session::AdminUser, method: &Method, path: &
         ["publish"] | ["releases"] => true,
         ["publish", "schedule"] | ["publish", "schedule", _, "cancel"] => !get,
         ["chat", ..] => true,
+        // Taking a change back, or doing it again: each is checked against their reach (`canvas::take_back`).
+        ["hand", _, "undo" | "redo"] => !get,
         ["requests", _, "approve" | "decline"] => !get,
         ["settings"] => get,
         ["settings", "password" | "appearance"] => !get,
