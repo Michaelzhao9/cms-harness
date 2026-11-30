@@ -973,7 +973,7 @@ fn step_label(name: &str, input: &Value) -> String {
     let s = |k: &str| input[k].as_str().map(str::to_string).or_else(|| input[k].as_i64().map(|n| n.to_string())).unwrap_or_default();
     match name {
         PUBLISH => "申请发布".into(),
-        crate::channels::assist::CONNECT => if input["app"] == "telegram" { "连接 Telegram" } else { "连接微信" }.into(),
+        crate::channels::assist::CONNECT => format!("连接{}", crate::channels::link::Kind::parse(&s("app")).map_or("聊天软件", |k| k.title())),
         crate::channels::assist::LIST => "查看连上的聊天软件".into(),
         crate::channels::assist::DISCONNECT => "断开一个聊天软件".into(),
         "list_collections" => "查看所有集合".into(),

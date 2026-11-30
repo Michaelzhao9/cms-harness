@@ -412,7 +412,7 @@ document.addEventListener('submit', async (e) => {
   if (log?.contains(f) && f.action.endsWith('/admin/chat')) {
     e.preventDefault();
     sendMessage(new FormData(f, e.submitter));
-  } else if ((log?.contains(f) || f.matches('[data-standing]')) && /\/admin\/(requests\/\d+\/(approve|decline)|chat\/approval\/revoke|chat\/undo\/\d+|settings\/channels\/(pin|dismiss|telegram))$/.test(f.action)) {
+  } else if ((log?.contains(f) || f.matches('[data-standing]')) && /\/admin\/(requests\/\d+\/(approve|decline)|chat\/approval\/revoke|chat\/undo\/\d+|settings\/channels\/(pin|dismiss|telegram|add))$/.test(f.action)) {
     // A request's yes or no, taking back a standing approval or a direct publish, a step of connecting a chat app:
     // the log is drawn again with the outcome.
     e.preventDefault();

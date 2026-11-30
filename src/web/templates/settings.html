@@ -213,17 +213,17 @@
 </div>
 </details>
 {% if builder -%}
-{%- set watching = (channels.signing and channels.signing.waiting) or (channels.list|selectattr("pairing")|list) -%}
+{%- set watching = (channels.signing and channels.signing.waiting) or (channels.list|selectattr("pairing")|list) or (channels.list|selectattr("setup")|list) -%}
 <details class="set" id="s-channels" name="set"{% if at == "s-channels" %} open{% endif %}{% if watching %} data-watch{% endif %}>
 <summary>{{ head("连接聊天软件"|t, (channels.list|length ~ " " ~ ("个连接"|t)) if channels.list else ("没有连接"|t)) }}</summary>
 <div class="set-body">
-<p class="lede">{{ "在微信或 Telegram 里给机器人发消息，就和在后台的对话框里说话一样：它替你改草稿、把结果回给你，发布照样要你同意。只有你本人连上的那个账号说的话才算数，别人找到这个机器人也指挥不了它。"|t }}</p>
+<p class="lede">{{ "在微信、Telegram、飞书、Slack 这些聊天软件里给机器人发消息，就和在后台的对话框里说话一样：它替你改草稿、把结果回给你，发布照样要你同意。只有你本人连上的那个账号说的话才算数，别人找到这个机器人也指挥不了它。"|t }}</p>
 {% if channels.list -%}
 <ul class="skills">
 {% for c in channels.list -%}
 <li><span class="grow"><span class="name"><strong>{{ c.title|t }}</strong><span class="muted">{{ c.who }}</span></span>
-<span class="desc">{% if not c.on %}<span class="by bad">{{ c.note|t }}</span>{% elif not c.paired %}{{ "还差一步：点开配对链接"|t }}{% elif c.last_at %}{{ "上一条消息"|t }} · <time datetime="{{ c.last_at|replace(' ', 'T') }}Z" data-utc>{{ c.last_at }} UTC</time>{% else %}{{ "连上了，还没有收到过消息"|t }}{% endif %}{% if c.on and c.note %} · <span class="by bad">{{ c.note|t }}</span>{% endif %}</span>
-{% if c.pairing %}{{ apps.pairing(c.pairing) }}{% endif %}</span>
+<span class="desc">{% if not c.on %}<span class="by bad">{{ c.note|t }}</span>{% elif c.setup %}{{ "还没配对"|t }}{% elif not c.paired %}{{ "还差一步：点开配对链接"|t }}{% elif c.last_at %}{{ "上一条消息"|t }} · <time datetime="{{ c.last_at|replace(' ', 'T') }}Z" data-utc>{{ c.last_at }} UTC</time>{% else %}{{ "连上了，还没有收到过消息"|t }}{% endif %}{% if c.on and c.note %} · <span class="by bad">{{ c.note|t }}</span>{% endif %}</span>
+{% if c.pairing %}{{ apps.pairing(c.pairing) }}{% endif %}{% if c.setup %}{{ apps.setup(c.setup) }}{% endif %}</span>
 <form method="post" action="/admin/settings/channels/{{ c.id }}/delete"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="txt bad">{{ "断开"|t }}</button></form></li>
 {% endfor -%}
 </ul>
@@ -239,6 +239,11 @@
 <details class="byname"><summary class="txt">{{ "连接 Telegram"|t }}</summary>
 {{ apps.telegram(csrf, "tg-token") }}
 </details>
+{% for k in channels.kinds -%}
+<details class="byname"><summary class="txt">{{ "连接"|t }} {{ k.title|t }}</summary>
+{{ apps.add(k, csrf, "add-" ~ k.id) }}
+</details>
+{% endfor -%}
 </div>
 </details>
 <details class="set" id="s-hooks" name="set"{% if at == "s-hooks" %} open{% endif %}>

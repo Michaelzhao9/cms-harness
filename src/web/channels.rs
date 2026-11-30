@@ -5,6 +5,7 @@
 use super::content;
 use super::session::AdminUser;
 use crate::channels::link::{self, Kind};
+use crate::channels::hooked::{self, Asked};
 use crate::channels::{self, signin, telegram};
 use crate::{App, Shared};
 use axum::extract::{Path, Request, State};
@@ -34,11 +35,34 @@ pub fn section(app: &App, user: &AdminUser) -> Value {
                 .flatten()
                 .and_then(|s| Some(format!("https://t.me/{}?start={}", s["username"].as_str()?, s["pair"].as_str()?)))
                 .map(|url| json!({ "svg": channels::qr_svg(&url).unwrap_or_default(), "url": url }));
+            // Its address holds its key, and its code pairs: for the admin whose connection it is.
+            let waiting = (mine && c.peer.is_empty() && c.state == "on").then(|| setup(app, &c)).flatten();
             json!({ "id": c.id, "kind": c.kind.as_str(), "title": c.kind.title(), "who": emails.get(&c.admin_id), "mine": mine,
-                "on": c.state == "on", "note": c.note, "last_at": c.last_at, "paired": !c.peer.is_empty(), "pairing": pairing })
+                "on": c.state == "on", "note": c.note, "last_at": c.last_at, "paired": !c.peer.is_empty(), "pairing": pairing, "setup": waiting })
         })
         .collect();
-    json!({ "list": list, "signing": signin::shown(app, user.id) })
+    let kinds: Vec<Value> = hooked::ALL.into_iter().filter_map(offered).collect();
+    json!({ "list": list, "signing": signin::shown(app, user.id), "kinds": kinds })
+}
+
+/// A platform's steps, one a line, with the connection's address where it goes.
+fn steps(kind: Kind, url: &str) -> Vec<String> {
+    hooked::steps(kind).lines().map(|l| l.replace("{url}", url)).collect()
+}
+
+/// What the form that connects a platform shows: its name, what to do on its side and what to fill in. `None`
+/// for a platform that asks for nothing (not written yet).
+fn offered(kind: Kind) -> Option<Value> {
+    let fields: Vec<Value> = hooked::fields(kind).iter().map(|f| json!({ "name": f.name, "label": f.label, "secret": f.secret, "optional": f.optional })).collect();
+    // The address exists once the connection does.
+    (!fields.is_empty()).then(|| json!({ "id": kind.as_str(), "title": kind.title(), "fields": fields, "steps": steps(kind, "（填好保存以后，这里会给出这个地址）") }))
+}
+
+/// What a connection that calls in still needs: its address given to the platform, and its code sent to the bot.
+fn setup(app: &App, c: &link::Connection) -> Option<Value> {
+    let secret = c.secret().filter(|_| hooked::is(c.kind))?;
+    let url = hooked::address(&app.origin, c.id, &secret);
+    Some(json!({ "url": url, "code": secret["pair"], "steps": steps(c.kind, &url) }))
 }
 
 /// What a chat's "connect" card shows now for the admin it was made for: the sign-in under way, the token field,
@@ -50,6 +74,14 @@ pub fn card(app: &App, conn: &crate::db::Connection, admin: i64, kind: &str) -> 
             (Some(s), _) => json!({ "watch": s["waiting"], "signing": s }),
             (None, Some(c)) => json!({ "connected": c.state == "on", "note": c.note }),
             (None, None) => json!({ "over": true }),
+        };
+    }
+    if let Some(k) = Kind::parse(kind).filter(|k| hooked::is(*k)) {
+        return match mine(k) {
+            None => json!({ "title": k.title(), "add": offered(k) }),
+            Some(c) if c.state != "on" => json!({ "title": k.title(), "note": c.note }),
+            Some(c) if !c.peer.is_empty() => json!({ "title": k.title(), "connected": true }),
+            Some(c) => json!({ "title": k.title(), "watch": true, "setup": setup(app, &c) }),
         };
     }
     match mine(Kind::Telegram) {
@@ -173,6 +205,37 @@ pub async fn telegram_add(State(app): State<Shared>, Extension(user): Extension<
     }
     .await;
     answer(app, user, plain, added).await
+}
+
+/// `POST /admin/settings/channels/add`: a platform that calls in, by what its console gave. The platform is asked
+/// whether the credentials are good before anything is kept.
+pub async fn add(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+    let plain = scripted(&req);
+    let posted = match content::checked(&user, req).await {
+        Ok(p) => p,
+        Err(o) => return o.into_response(),
+    };
+    if let Some(no) = not_builder(&user) {
+        return no;
+    }
+    let added = match Kind::parse(posted.one("kind")).filter(|k| hooked::is(*k)) {
+        Some(kind) => {
+            let given: HashMap<String, String> = hooked::fields(kind).iter().map(|f| (f.name.to_string(), posted.one(f.name).to_string())).collect();
+            hooked::connect(&app, kind, user.id, &given).await.map(drop)
+        }
+        None => Err("没有这种聊天软件。".to_string()),
+    };
+    answer(app, user, plain, added).await
+}
+
+/// Any request to `/_hc/chat/<id>/<key>`: a platform calling in to its connection. Nobody is signed in here:
+/// the key in the address and the platform's own signature are what is checked (`hooked::arrived`).
+pub async fn hook(State(app): State<Shared>, Path((id, key)): Path<(i64, String)>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let Ok(body) = axum::body::to_bytes(body, hooked::MAX_BODY).await else { return StatusCode::PAYLOAD_TOO_LARGE.into_response() };
+    let asked = Asked { method: parts.method.as_str(), query: parts.uri.query().unwrap_or_default(), headers: &parts.headers, body: &body };
+    let a = hooked::arrived(&app, id, &key, asked).await;
+    (StatusCode::from_u16(a.status).unwrap_or(StatusCode::OK), [(header::CONTENT_TYPE, a.content_type), (header::CACHE_CONTROL, "no-store")], a.body).into_response()
 }
 
 /// `POST /admin/settings/channels/<id>/delete`: the connection is forgotten and its worker stops.

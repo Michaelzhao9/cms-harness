@@ -1512,7 +1512,7 @@ Claude Code 报了错。	Claude Code reported an error.
 连接聊天软件	Chat apps
 个连接	connected
 没有连接	None connected
-在微信或 Telegram 里给机器人发消息，就和在后台的对话框里说话一样：它替你改草稿、把结果回给你，发布照样要你同意。只有你本人连上的那个账号说的话才算数，别人找到这个机器人也指挥不了它。	Message a bot in WeChat or Telegram and it is the same as typing in the admin's chat box: it changes drafts for you and tells you the result, and publishing still needs your yes. Only the account you connected yourself is heard; anyone else who finds the bot cannot make it do anything.
+在微信、Telegram、飞书、Slack 这些聊天软件里给机器人发消息，就和在后台的对话框里说话一样：它替你改草稿、把结果回给你，发布照样要你同意。只有你本人连上的那个账号说的话才算数，别人找到这个机器人也指挥不了它。	Message the bot in WeChat, Telegram, Feishu, Slack or another chat app, and it is the same as typing in the chat here: it changes drafts for you and tells you the result, and publishing still waits for your yes. Only the one account you connected is listened to; someone else who finds the bot cannot give it orders.
 还差一步：点开配对链接	One step left: open the pairing link
 上一条消息	Last message
 连上了，还没有收到过消息	Connected; no message yet
@@ -1544,3 +1544,29 @@ Telegram 不认这个口令：请检查是不是从 @BotFather 完整复制的�
 Telegram 说问得太频繁了，请过一会儿再试。	Telegram says it is being asked too often. Try again in a while.
 连上了。到那边给机器人发一句话试试。	Connected. Send the bot a message there to try it.
 这次连接已经结束。	This attempt to connect is over.
+还差两步：	Two steps left: 
+把下面这个地址填到那边的后台，再在聊天软件里把配对码发给机器人。	Paste the address below into the platform's console, then send the pairing code to the bot in the chat app.
+配对码	Pairing code
+再看一遍步骤	Show the steps again
+地址要能从外网访问到。谁把配对码发给机器人，机器人以后就听谁的，所以不要把它给别人。	The address has to be reachable from the internet. Whoever sends the bot the pairing code is the one it listens to from then on, so do not give it to anyone.
+没有就留空	Leave empty if you have none
+保存后不会再显示	Not shown again after saving
+保存，下一步	Save and go on
+还没配对	Not paired yet
+（填好保存以后，这里会给出这个地址）	(the address appears here once you have filled this in and saved)
+请填「{}」。	Please fill in “{}”.
+没有这种聊天软件。	There is no such chat app.
+飞书不认这组 App ID 和 App Secret：请检查是不是从「凭证与基础信息」里完整复制的。	Feishu does not accept this App ID and App Secret: check that they were copied whole from Credentials & Basic Info.
+飞书说问得太频繁了，请过一会儿再试。	Feishu says it is being asked too often. Try again in a while.
+Slack 不认这个 Token：请检查是不是 xoxb- 开头的 Bot User OAuth Token，完整复制的。	Slack does not accept this token: check that it is the Bot User OAuth Token starting with xoxb-, copied whole.
+Slack 说问得太频繁了，请过一会儿再试。	Slack says it is being asked too often. Try again in a while.
+在飞书开放平台（open.feishu.cn）建一个「企业自建应用」，在「添加应用能力」里加上「机器人」。	On the Feishu Open Platform (open.feishu.cn), create a custom app (Custom App) and add the Bot capability under Add features.
+在「凭证与基础信息」里找到 App ID 和 App Secret，在「事件与回调 → 加密策略」里找到 Verification Token（Encrypt Key 设了就一起填，没设留空），填在这里。	Find the App ID and App Secret under Credentials & Basic Info, and the Verification Token under Events & Callbacks → Encryption strategy (fill in the Encrypt Key too if one is set, leave it empty if not), and enter them here.
+在「权限管理」里开通「读取用户发给机器人的单聊消息」和「以应用的身份发消息」。	Under Permissions, turn on “Read direct messages sent to the bot” and “Send messages as the app”.
+在「事件与回调」里选「将事件发送至开发者服务器」，请求地址填 {} ，再添加事件「接收消息」。	Under Events & Callbacks choose “Send events to the developer's server”, set the request URL to {} , then add the event “Receive messages”.
+发布应用（创建版本、申请上线），然后在飞书里找到这个机器人，把配对码发给它。	Publish the app (create a version and request release), then find the bot in Feishu and send it the pairing code.
+在 api.slack.com/apps 点 Create New App（From scratch），选你的工作区。	At api.slack.com/apps click Create New App (From scratch) and pick your workspace.
+在 OAuth & Permissions 的 Bot Token Scopes 里加上 chat:write 和 im:history，点 Install to Workspace，把得到的 Bot User OAuth Token（xoxb- 开头）填在这里；Basic Information 里的 Signing Secret 也填在这里。	Under OAuth & Permissions add chat:write and im:history to Bot Token Scopes, click Install to Workspace, and enter the Bot User OAuth Token you get (it starts with xoxb-) here; enter the Signing Secret from Basic Information here too.
+在 Event Subscriptions 里打开开关，Request URL 填 {} ，在 Subscribe to bot events 里加上 message.im，保存。	Turn on Event Subscriptions, set the Request URL to {} , add message.im under Subscribe to bot events, and save.
+在 Interactivity & Shortcuts 里打开开关，Request URL 也填 {} （「同意发布」这些按钮要用它）。	Turn on Interactivity & Shortcuts and set its Request URL to {} as well (the “Approve” buttons need it).
+在 App Home 里勾上「Allow users to send Slash commands and messages from the messages tab」，然后在 Slack 里找到这个应用，把配对码发给它。	In App Home tick “Allow users to send Slash commands and messages from the messages tab”, then find the app in Slack and send it the pairing code.

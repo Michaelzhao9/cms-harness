@@ -23,3 +23,25 @@
 <div class="actions"><button type="submit" class="btn2">{{ "连接 Telegram"|t }}</button></div>
 </form>
 {%- endmacro %}
+{% macro steps(lines) -%}
+<ol class="steps small">{% for line in lines %}<li>{{ line|t }}</li>{% endfor %}</ol>
+{%- endmacro %}
+{% macro add(k, csrf, id) -%}
+{{ steps(k.steps) }}
+<form class="fields" method="post" action="/admin/settings/channels/add">
+<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="{{ k.id }}">
+{% for f in k.fields -%}
+<div class="fd"><label class="lb" for="{{ id }}-{{ f.name }}">{{ f.label }}<span class="req">{% if f.optional %}{{ "没有就留空"|t }}{% elif f.secret %}{{ "保存后不会再显示"|t }}{% endif %}</span></label><input class="in" id="{{ id }}-{{ f.name }}" type="{{ 'password' if f.secret else 'text' }}" name="{{ f.name }}" autocomplete="off"{% if not f.optional %} required{% endif %}></div>
+{% endfor -%}
+<div class="actions"><button type="submit" class="btn2">{{ "保存，下一步"|t }}</button></div>
+</form>
+{%- endmacro %}
+{% macro setup(s) -%}
+<div class="hooked">
+<p class="small"><strong>{{ "还差两步："|t }}</strong>{{ "把下面这个地址填到那边的后台，再在聊天软件里把配对码发给机器人。"|t }}</p>
+<p class="small">{{ "地址"|t }} <code class="mono">{{ s.url }}</code></p>
+<p class="small">{{ "配对码"|t }} <code class="mono">{{ s.code }}</code></p>
+<details class="byname"><summary class="txt">{{ "再看一遍步骤"|t }}</summary>{{ steps(s.steps) }}</details>
+<p class="small">{{ "地址要能从外网访问到。谁把配对码发给机器人，机器人以后就听谁的，所以不要把它给别人。"|t }}</p>
+</div>
+{%- endmacro %}

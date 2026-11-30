@@ -74,10 +74,12 @@
 {% elif card.kind == "connect" %}
 {%- set n = card.now -%}
 <div class="consent connect"{% if n.watch %} data-watch{% endif %}>
-<p class="q">{{ ("连接 Telegram" if card.app == "telegram" else "连接微信")|t }}</p>
+<p class="q">{% if n.title %}{{ "连接"|t }} {{ n.title|t }}{% else %}{{ ("连接 Telegram" if card.app == "telegram" else "连接微信")|t }}{% endif %}</p>
 {% if n.signing %}<div class="signing">{{ apps.signing(n.signing, csrf) }}</div>
 {% elif n.pairing %}{{ apps.pairing(n.pairing) }}
 {% elif n.form %}{{ apps.telegram(csrf, "tg-token-" ~ t.k ~ "-" ~ loop.index) }}
+{% elif n.add %}{{ apps.add(n.add, csrf, "add-" ~ t.k ~ "-" ~ loop.index) }}
+{% elif n.setup %}{{ apps.setup(n.setup) }}
 {% elif n.connected %}<p class="by">{{ "连上了。到那边给机器人发一句话试试。"|t }}</p>
 {% elif n.note %}<p class="by bad">{{ n.note|t }}</p>
 {% else %}<p class="by">{{ "这次连接已经结束。"|t }}</p>{% endif %}
