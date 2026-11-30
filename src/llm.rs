@@ -179,7 +179,11 @@ impl Reply {
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Receives visible text as it streams in.
+/// Takes the reply's text as it arrives. A piece that begins with `THOUGHT` is not part of the reply: it is the
+/// model thinking aloud before it answers, for whoever is watching to see go by.
 pub type TextSink = Arc<dyn Fn(&str) + Send + Sync>;
+/// Marks a piece handed to a `TextSink` as the model's reasoning.
+pub const THOUGHT: char = '\u{1}';
 
 pub trait Model: Send + Sync {
     /// Requests are paid for by a signed-in ChatGPT account's plan: the chat says so beside its box.
@@ -454,7 +458,13 @@ impl StreamState {
                         on_text(t);
                     }
                     "input_json_delta" => self.partial_json[i].push_str(d["partial_json"].as_str().unwrap_or("")),
-                    "thinking_delta" => append(block, "thinking", d["thinking"].as_str().unwrap_or("")),
+                    "thinking_delta" => {
+                        let t = d["thinking"].as_str().unwrap_or("");
+                        append(block, "thinking", t);
+                        if !t.is_empty() {
+                            on_text(&format!("{THOUGHT}{t}"));
+                        }
+                    }
                     "signature_delta" => block["signature"] = d["signature"].clone(),
                     "citations_delta" => {
                         if !block["citations"].is_array() {
@@ -654,6 +664,103 @@ pub fn parse_openai(v: Value) -> Result<Reply, String> {
     })
 }
 
+impl OpenAiCompatible {
+    /// Asks the service once, and once more with a file's text in the file's place when it turns the file down.
+    /// `stream`: the answer is asked for piece by piece.
+    async fn ask(&self, system: &str, tools: &[ToolDef], messages: &[Message], stream: bool) -> Result<reqwest::Response, String> {
+        let url = format!("{}/chat/completions", self.settings.base_url.trim_end_matches('/'));
+        let url = &url;
+        let post = |mut body: Value| async move {
+            if stream {
+                body["stream"] = json!(true);
+                body["stream_options"] = json!({"include_usage": true});
+            }
+            send_with_retries(|| {
+                let req = self.http.post(url).header("content-type", "application/json").json(&body);
+                match &self.settings.api_key {
+                    Some(k) => req.bearer_auth(k),
+                    None => req,
+                }
+            })
+            .await
+        };
+        Ok(match post(self.body(system, tools, messages)).await {
+            // A request with a file in it that the service turns down: once more, with the file's text in its place.
+            Err(Failed { status: Some(status), .. }) if turned_down(status) && self.reads_pdf() && has_files(messages) => {
+                self.files_as_text.store(true, Ordering::Relaxed);
+                post(self.body(system, tools, messages)).await?
+            }
+            other => other?,
+        })
+    }
+}
+
+/// An answer arriving piece by piece from a service that speaks OpenAI's chat API: the text so far, the tool
+/// calls as their arguments fill in, and how it ended. Put back together it is read as a whole answer is.
+#[derive(Default)]
+struct OpenAiStream {
+    text: String,
+    /// (id, name, arguments so far), by the call's index.
+    calls: Vec<(String, String, String)>,
+    finish: Option<String>,
+    usage: Value,
+}
+
+impl OpenAiStream {
+    fn event(&mut self, ev: &Value, on_text: &TextSink) -> Result<(), String> {
+        if !ev["error"].is_null() {
+            return Err(format!("模型接口报错：{}", error_message(&ev.to_string())));
+        }
+        if ev["usage"].is_object() {
+            self.usage = ev["usage"].clone();
+        }
+        let choice = &ev["choices"][0];
+        let d = &choice["delta"];
+        // What the model thinks before it answers (DeepSeek, Qwen and Kimi say `reasoning_content`, OpenRouter
+        // `reasoning`): shown as it comes, kept nowhere.
+        if let Some(t) = d["reasoning_content"].as_str().or_else(|| d["reasoning"].as_str()).filter(|t| !t.is_empty()) {
+            on_text(&format!("{THOUGHT}{t}"));
+        }
+        if let Some(t) = d["content"].as_str().filter(|t| !t.is_empty()) {
+            self.text.push_str(t);
+            on_text(t);
+        }
+        for (at, call) in d["tool_calls"].as_array().into_iter().flatten().enumerate() {
+            let i = call["index"].as_u64().map_or(at, |i| i as usize);
+            if i > 64 {
+                return Err("模型流里的工具调用编号不对。".into());
+            }
+            while self.calls.len() <= i {
+                self.calls.push(Default::default());
+            }
+            let (id, name, args) = &mut self.calls[i];
+            if let Some(v) = call["id"].as_str().filter(|v| !v.is_empty()) {
+                *id = v.to_string();
+            }
+            name.push_str(call["function"]["name"].as_str().unwrap_or(""));
+            args.push_str(call["function"]["arguments"].as_str().unwrap_or(""));
+        }
+        if let Some(why) = choice["finish_reason"].as_str() {
+            self.finish = Some(why.to_string());
+        }
+        Ok(())
+    }
+
+    /// The pieces as one answer, in the shape the service gives an answer that was not streamed.
+    fn whole(self) -> Result<Value, String> {
+        if self.text.is_empty() && self.calls.is_empty() && self.finish.is_none() {
+            return Err("模型接口的回复里没有内容。".into());
+        }
+        let calls: Vec<Value> = self.calls.iter().map(|(id, name, args)| json!({"id": id, "type": "function", "function": {"name": name, "arguments": if args.is_empty() { "{}" } else { args.as_str() }}})).collect();
+        let finish = self.finish.unwrap_or_else(|| if calls.is_empty() { "stop" } else { "tool_calls" }.to_string());
+        let mut message = json!({"role": "assistant", "content": if self.text.is_empty() { Value::Null } else { json!(self.text) }});
+        if !calls.is_empty() {
+            message["tool_calls"] = Value::Array(calls);
+        }
+        Ok(json!({"choices": [{"message": message, "finish_reason": finish}], "usage": self.usage}))
+    }
+}
+
 impl Model for OpenAiCompatible {
     /// OpenAI's own service takes a PDF as a file. The many services that speak its chat API mostly do not, and
     /// each in its own way where they do: they get the text.
@@ -664,28 +771,49 @@ impl Model for OpenAiCompatible {
 
     fn send<'a>(&'a self, system: &'a str, tools: &'a [ToolDef], messages: &'a [Message]) -> BoxFut<'a, Result<Reply, String>> {
         Box::pin(async move {
-            let url = format!("{}/chat/completions", self.settings.base_url.trim_end_matches('/'));
-            let url = &url;
-            let post = |body: Value| async move {
-                send_with_retries(|| {
-                    let req = self.http.post(url).header("content-type", "application/json").json(&body);
-                    match &self.settings.api_key {
-                        Some(k) => req.bearer_auth(k),
-                        None => req,
-                    }
-                })
-                .await
-            };
-            let resp = match post(self.body(system, tools, messages)).await {
-                // A request with a file in it that the service turns down: once more, with the file's text in its place.
-                Err(Failed { status: Some(status), .. }) if turned_down(status) && self.reads_pdf() && has_files(messages) => {
-                    self.files_as_text.store(true, Ordering::Relaxed);
-                    post(self.body(system, tools, messages)).await?
-                }
-                other => other?,
-            };
+            let resp = self.ask(system, tools, messages, false).await?;
             let v: Value = resp.json().await.map_err(|e| format!("模型接口的回复读不懂：{e}"))?;
             parse_openai(v)
+        })
+    }
+
+    /// The answer as it is written. A service that will not stream (it refuses the request, or answers whole all
+    /// the same) is asked the plain way, and its answer handed over at the end.
+    fn stream<'a>(&'a self, system: &'a str, tools: &'a [ToolDef], messages: &'a [Message], on_text: TextSink) -> BoxFut<'a, Result<Reply, String>> {
+        Box::pin(async move {
+            let whole = |reply: Reply| {
+                let text = reply.text();
+                if !text.is_empty() {
+                    on_text(&text);
+                }
+                reply
+            };
+            let Ok(mut resp) = self.ask(system, tools, messages, true).await else { return self.send(system, tools, messages).await.map(whole) };
+            if !resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.contains("text/event-stream")) {
+                let v: Value = resp.json().await.map_err(|e| format!("模型接口的回复读不懂：{e}"))?;
+                return parse_openai(v).map(whole);
+            }
+            let mut state = OpenAiStream::default();
+            let mut buf: Vec<u8> = Vec::new();
+            let read = |raw: &[u8], state: &mut OpenAiStream| -> Result<(), String> {
+                for line in String::from_utf8_lossy(raw).lines() {
+                    if let Some(data) = line.strip_prefix("data:").map(str::trim).filter(|d| !d.is_empty() && *d != "[DONE]") {
+                        let ev: Value = serde_json::from_str(data).map_err(|e| format!("模型流里有读不懂的事件：{e}"))?;
+                        state.event(&ev, &on_text)?;
+                    }
+                }
+                Ok(())
+            };
+            while let Some(chunk) = resp.chunk().await.map_err(|e| format!("模型流中断了：{e}"))? {
+                buf.extend_from_slice(&chunk);
+                while let Some(end) = find_event_end(&buf) {
+                    let raw: Vec<u8> = buf.drain(..end).collect();
+                    read(&raw, &mut state)?;
+                }
+            }
+            // A last event that was not followed by a blank line.
+            read(&buf, &mut state)?;
+            parse_openai(state.whole()?)
         })
     }
 }

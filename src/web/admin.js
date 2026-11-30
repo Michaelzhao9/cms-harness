@@ -378,6 +378,7 @@ composer?.addEventListener('submit', async (e) => {
   if (withFiles) setSending(false, !sent);
   if (sent) {
     composer.reset();
+    fitAsk();
     waiting = [];
     fileList?.replaceChildren();
     if (fileList) fileList.hidden = true;
@@ -388,12 +389,30 @@ composer?.addEventListener('submit', async (e) => {
   }
 });
 
-ask?.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-    e.preventDefault();
-    composer.requestSubmit();
-  }
+// Enter sends, Shift+Enter is a new line. An Enter that only ends a word being composed (Chinese, Japanese or
+// Korean input picking its characters) is neither: it belongs to the input method. Browsers say so in different
+// ways: `isComposing`, key code 229, or (Safari) an ordinary Enter that arrives just after the composition ended.
+let composing = false;
+let composedAt = 0;
+ask?.addEventListener('compositionstart', () => (composing = true));
+ask?.addEventListener('compositionend', () => {
+  composing = false;
+  composedAt = Date.now();
 });
+ask?.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' || e.shiftKey) return;
+  if (e.isComposing || composing || e.keyCode === 229 || Date.now() - composedAt < 80) return;
+  e.preventDefault();
+  composer.requestSubmit();
+});
+
+/** The box is as tall as what is typed in it, up to a few lines; then it scrolls. */
+function fitAsk() {
+  if (!ask) return;
+  ask.style.height = 'auto';
+  if (ask.value) ask.style.height = `${Math.min(ask.scrollHeight, 168)}px`;
+}
+ask?.addEventListener('input', fitAsk);
 ask?.addEventListener('focus', () => mode() === 'floating' && openLog(true));
 chat?.addEventListener('click', askToNotify);
 
@@ -422,6 +441,20 @@ document.addEventListener('submit', async (e) => {
   }
 });
 $('[data-log-close]')?.addEventListener('click', () => openLog(false));
+
+// A reply can be taken away as text: its button copies the reply as it was written (the button carries it), and
+// says so.
+log?.addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-copy]');
+  if (!b) return;
+  try {
+    await navigator.clipboard.writeText(b.dataset.copy.trim());
+    b.textContent = tr('已复制', 'Copied');
+  } catch (_) {
+    b.textContent = tr('没复制成', 'Not copied');
+  }
+  setTimeout(() => (b.textContent = tr('复制', 'Copy')), 1600);
+});
 
 document.addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k' && chat) {
@@ -462,7 +495,10 @@ function apply(view) {
   shell.dataset.chatId = view.id;
   const open = new Set($$('details[data-k][open]', log).map((d) => d.dataset.k));
   const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  const stepsBefore = log.querySelectorAll('.steps li').length;
   log.innerHTML = view.html;
+  // Only what is new arrives: the log is drawn afresh each time, and what was there already should not move.
+  if (stepsBefore) [...log.querySelectorAll('.steps li')].slice(stepsBefore).forEach((li) => li.classList.add('new'));
   chat.classList.toggle('has-log', !!$('.turn', log));
   for (const d of $$('details[data-k]', log)) if (open.has(d.dataset.k)) d.open = true;
   if (nearBottom || view.running) log.scrollTop = log.scrollHeight;
@@ -470,6 +506,7 @@ function apply(view) {
   setRunning(view.running);
   if (!view.model && ask) ask.disabled = true;
   for (const el of $$('[data-status-label]')) el.textContent = view.status.label;
+  setPhase(view.running ? view.status.phase : '', view.status.word);
   const step = $('[data-status-step]');
   if (step) step.textContent = view.status.step ? tr(`第 ${view.status.step} 步`, `Step ${view.status.step}`) : '';
   const miniStep = $('[data-mini-step]');
@@ -480,6 +517,47 @@ function apply(view) {
     source = null;
   }
   if (was && !view.running) ended(view);
+}
+
+// While a turn runs the box says what kind of work is under way, in words that change as it goes on: a list for
+// each kind (`view.status.phase`), walked through at a reading pace. The step itself is said beside the word.
+const PHASE_WORDS = {
+  think: [['思考中', 'Thinking'], ['琢磨一下', 'Turning it over'], ['理一理思路', 'Sorting it out'], ['想想怎么做', 'Working out how'], ['斟酌细节', 'Weighing the details']],
+  read: [['翻看内容', 'Looking through'], ['查一查', 'Looking it up'], ['核对现状', 'Checking what is there'], ['找相关的地方', 'Finding where it is']],
+  write: [['搭建中', 'Building'], ['动手改', 'Making the change'], ['一处处落实', 'Putting it in place'], ['细细打磨', 'Finishing it']],
+  check: [['检查一遍', 'Checking it over'], ['核对结果', 'Checking the result']],
+  ask: [['等你回答', 'Waiting for you']],
+  reply: [['组织语言', 'Putting it into words'], ['写回复', 'Writing the reply']],
+};
+let phase = '';
+let phaseAt = 0;
+let phaseTimer = null;
+
+function showWord(text) {
+  for (const el of $$('[data-status-word]')) {
+    if (el.textContent === text) continue;
+    el.textContent = text;
+    // The new word comes in; the animation is restarted by taking the class off and on.
+    el.classList.remove('in');
+    void el.offsetWidth;
+    el.classList.add('in');
+  }
+}
+
+function setPhase(next, first) {
+  if (next === phase) return;
+  phase = next;
+  phaseAt = 0;
+  clearInterval(phaseTimer);
+  phaseTimer = null;
+  if (!next) return;
+  const words = PHASE_WORDS[next] || PHASE_WORDS.think;
+  showWord(first || tr(...words[0]));
+  if (words.length < 2) return;
+  phaseTimer = setInterval(() => {
+    phaseAt = (phaseAt + 1) % words.length;
+    showWord(tr(...words[phaseAt]));
+  }, 2600);
 }
 
 function setPending(n) {
@@ -501,8 +579,13 @@ function ended(view) {
   if (view.stopped) return;
   const failed = !!view.error;
   const n = view.summary.changes;
-  const text = failed ? view.error : n ? tr(`${view.summary.places}，${n} 处改动，都是草稿。`, `${view.summary.places}: ${n} changes, all drafts.`) : tr('这一轮做完了。', 'This turn is done.');
-  if (mode() !== 'docked' || document.hidden) toast(failed ? tr('没做成', 'Not done') : tr('改好了', 'Done'), text, failed, n > 0);
+  const text = failed ? view.error : n ? tr(`${view.summary.places}，${n} 处改动，都是草稿。`, `${view.summary.places}: ${n} changes, all drafts.`) : '';
+  // A note where the admin will see it: not when the conversation is open in front of them, which says it itself.
+  const inView = mode() === 'docked' || (mode() === 'floating' && chat?.classList.contains('open'));
+  if (!inView || document.hidden) toast(failed ? tr('没做成', 'Not done') : n ? tr('改好了', 'Done') : tr('回复好了', 'Replied'), text, failed, n > 0);
+  // What this page shows may be what was just changed: with the conversation beside it, show the page as it is
+  // now. (On the workbench the preview was reloaded above; with the conversation floating, the note says so.)
+  if (!failed && n > 0 && mode() === 'docked' && !shell.classList.contains('workbench')) refreshPage();
   if (document.hidden) {
     document.title = `${failed ? '! ' : '✓ '}${baseTitle}`;
     if ('Notification' in window && Notification.permission === 'granted') {
@@ -511,6 +594,13 @@ function ended(view) {
       } catch (_) {}
     }
   }
+}
+
+/** Shows the page again as the server has it now, when nothing on it would be lost: nothing half typed in a form
+ * or in the chat box, no file waiting, no menu open, no field in use. Otherwise it is left as it is. */
+function refreshPage() {
+  const busy = $('form.is-dirty') || (ask && ask.value.trim()) || picked.length || $('details[data-menu][open]') || $('.main :is(input, textarea, select):focus');
+  if (!busy) location.reload();
 }
 
 document.addEventListener('visibilitychange', () => {

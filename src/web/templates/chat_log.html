@@ -41,9 +41,11 @@
 </ol>
 </details>
 {%- endif %}
-{% for r in t.replies %}<p class="reply">{{ r }}</p>
+{% for r in t.replies %}<div class="reply">{{ r|md }}<button type="button" class="copy js-only" data-copy="{{ r }}" aria-label="{{ '复制这段回复'|t }}">{{ "复制"|t }}</button></div>
 {% endfor -%}
-{% if t.streaming %}<p class="reply live">{{ t.streaming }}</p>{% endif %}
+{#- Before the reply begins: what the model is turning over, going by. -#}
+{% if t.thinking %}<p class="thought" aria-hidden="true">{{ t.thinking }}</p>{% endif %}
+{% if t.streaming %}<div class="reply live">{{ t.streaming|md }}</div>{% endif %}
 {% if t.changes -%}
 <div class="card changes">
 <div class="card-head"><span class="t">{{ "改动"|t }}</span><span class="sum">{{ t.changes|length }} {{ "处"|t }}</span>{% if chat.pending %}<a class="txt" href="/admin/publish">{{ "去发布"|t }}</a>{% endif %}</div>
@@ -103,7 +105,6 @@
 {%- endif %}
 {% if t.error %}<p class="note bad" role="alert">{{ t.error|t }}</p>{% endif %}
 {% if t.stopped %}<p class="stopped">{{ "已停下。说一声“继续”可以接着做。"|t }}</p>{% endif %}
-{% if t.ok and (t.steps or t.replies) %}<p class="ok">{{ i.icon("check", 14) }}{{ "这一轮做完了"|t }}{% if t.changes %}{% if t.published %}{{ "，已经上线"|t }}{% elif t.undone %}{{ "，发布已撤回"|t }}{% elif t.asked %}{{ "，改动等你同意后上线"|t }}{% else %}{{ "，改动都是草稿，发布后访客才看得到"|t }}{% endif %}{% endif %}{{ "。"|t }}</p>{% endif %}
 </div>
 {%- endfor %}
 {%- endif %}

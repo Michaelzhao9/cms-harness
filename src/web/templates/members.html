@@ -26,7 +26,21 @@
 {% for r in rows -%}
 <tr class="row">
 {%- for c in r.cells %}<td{% if loop.first %} class="lead"{% endif %}>{% if c %}{{ c }}{% else %}<span class="muted">{{ "未填"|t }}</span>{% endif %}</td>{% endfor %}
-<td><form class="attrs" method="post" action="/admin/members/{{ r.id }}/data"><input type="hidden" name="csrf" value="{{ csrf }}"><label class="sr" for="attrs-{{ r.id }}">{{ "属性"|t }}</label><input class="in" id="attrs-{{ r.id }}" type="text" name="data" value="{{ r.data }}" placeholder="kind=teacher, class=3" spellcheck="false"><button type="submit" class="txt">{{ "保存"|t }}</button></form></td>
+<td class="attrcell">
+<details class="attr-edit">
+<summary>{% for a in r.attrs %}<span class="attr"><span class="k">{{ a.key }}</span>{{ a.value }}</span>{% else %}<span class="muted">{{ "没有"|t }}</span>{% endfor %}<span class="txt">{{ "改"|t }}</span></summary>
+<form class="fields" method="post" action="/admin/members/{{ r.id }}/data"><input type="hidden" name="csrf" value="{{ csrf }}">
+{% for a in r.attrs -%}
+<div class="fd"><label class="lb" for="a-{{ r.id }}-{{ loop.index }}">{{ a.key }}</label><input type="hidden" name="k" value="{{ a.key }}"><input class="in" id="a-{{ r.id }}-{{ loop.index }}" type="text" name="v" value="{{ a.value }}" autocomplete="off" spellcheck="false"></div>
+{% endfor -%}
+<fieldset class="pick"><legend class="lb">{{ "加一项"|t }}</legend>
+<div class="pair2"><input class="in" type="text" name="k" maxlength="40" autocomplete="off" spellcheck="false" autocapitalize="none" aria-label="{{ '这一项的名字'|t }}" placeholder="{{ '名字，比如 kind'|t }}"><input class="in" type="text" name="v" autocomplete="off" spellcheck="false" aria-label="{{ '这一项的值'|t }}" placeholder="{{ '值，比如 teacher'|t }}"></div>
+</fieldset>
+<p class="hint">{{ "把一项的值清空再保存，就是去掉它。"|t }}</p>
+<div class="actions"><button type="submit" class="btn">{{ "保存"|t }}</button></div>
+</form>
+</details>
+</td>
 <td class="end"><form method="post" action="/admin/members/{{ r.id }}/status"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="status" value="{{ 'active' if r.disabled else 'disabled' }}"><button type="submit" class="txt">{{ ("恢复"|t) if r.disabled else ("停用"|t) }}</button></form></td>
 </tr>
 {% else -%}

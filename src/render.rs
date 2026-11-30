@@ -42,6 +42,8 @@ static ADMIN: LazyLock<Environment<'static>> = LazyLock::new(|| {
         env.add_template(name, source).expect("embedded admin template parses");
     }
     env.add_filter("t", crate::i18n::filter);
+    // A reply's few marks as HTML (`reply_html` escapes everything else).
+    env.add_filter("md", |text: String| minijinja::Value::from_safe_string(reply_html(&text)));
     env.add_global("css_v", CSS_VERSION.as_str());
     env.add_global("js_v", JS_VERSION.as_str());
     env
@@ -62,4 +64,228 @@ pub fn admin_page(name: &str, ctx: Value) -> Result<String, String> {
             }
             format!("渲染后台页面“{name}”失败：{why}")
         })
+}
+
+/// A reply's text as HTML, for the marks a model writes without being asked: `**bold**`, `*slanted*`,
+/// `` `code` ``, `[a link](https://…)`, lines that begin with `- ` or `1. ` as a list, `#` lines as a heading,
+/// `> ` lines as a quotation, rows of `| a | b |` as a table, lines between ``` fences as code kept as typed,
+/// `---` as a rule, a blank line between paragraphs. Everything is escaped first and only these tags are written,
+/// so what a model (or a page it read) says is never markup of its own; a link goes only to a web address or to a
+/// page of this site. A mark left open (a reply still being written) stays as it was typed.
+pub fn reply_html(text: &str) -> String {
+    fn esc(s: &str) -> String {
+        minijinja::HtmlEscape(s).to_string()
+    }
+    /// `**bold**` and `*slanted*` in text that is already escaped (escaping leaves `*` as it is).
+    fn emphasis(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(a) = rest.find("**") {
+            let Some(len) = rest[a + 2..].find("**").filter(|len| *len > 0) else { break };
+            out.push_str(&slanted(&rest[..a]));
+            out.push_str("<strong>");
+            out.push_str(&slanted(&rest[a + 2..a + 2 + len]));
+            out.push_str("</strong>");
+            rest = &rest[a + 4 + len..];
+        }
+        out.push_str(&slanted(rest));
+        out
+    }
+    /// `*slanted*`: the stars hug the words, so `2 * 3 * 4` is left alone.
+    fn slanted(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(a) = rest.find('*') {
+            let after = &rest[a + 1..];
+            let close = after.find('*').filter(|len| *len > 0 && !after.starts_with(char::is_whitespace) && !after[..*len].ends_with(char::is_whitespace));
+            match close {
+                Some(len) => {
+                    out.push_str(&rest[..a]);
+                    out.push_str("<em>");
+                    out.push_str(&after[..len]);
+                    out.push_str("</em>");
+                    rest = &after[len + 1..];
+                }
+                None => {
+                    out.push_str(&rest[..a + 1]);
+                    rest = after;
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+    /// Links in text that is not code, then its emphasis. A link that goes anywhere but the web or this site is
+    /// left as it was typed.
+    fn linked(text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(a) = rest.find('[') {
+            let found = rest[a + 1..].find("](").and_then(|mid| {
+                let (label, tail) = (&rest[a + 1..a + 1 + mid], &rest[a + 3 + mid..]);
+                let end = tail.find(')')?;
+                let url = tail[..end].trim();
+                let outside = url.starts_with("https://") || url.starts_with("http://");
+                let ok = (outside || (url.starts_with('/') && !url.starts_with("//"))) && !label.is_empty() && !label.contains('[') && !url.contains(char::is_whitespace);
+                ok.then(|| (label, url, outside, a + 3 + mid + end + 1))
+            });
+            match found {
+                Some((label, url, outside, next)) => {
+                    out.push_str(&emphasis(&esc(&rest[..a])));
+                    let new_tab = if outside { " target=\"_blank\" rel=\"noopener noreferrer\"" } else { "" };
+                    out.push_str(&format!("<a href=\"{}\"{new_tab}>{}</a>", esc(url), emphasis(&esc(label))));
+                    rest = &rest[next..];
+                }
+                None => {
+                    out.push_str(&emphasis(&esc(&rest[..a + 1])));
+                    rest = &rest[a + 1..];
+                }
+            }
+        }
+        out.push_str(&emphasis(&esc(rest)));
+        out
+    }
+    /// One line's marks: code first, so nothing inside it is read as a mark.
+    fn inline(line: &str) -> String {
+        let mut out = String::new();
+        let mut rest = line;
+        while let Some(a) = rest.find('`') {
+            let Some(len) = rest[a + 1..].find('`') else { break };
+            out.push_str(&linked(&rest[..a]));
+            out.push_str(&format!("<code>{}</code>", esc(&rest[a + 1..a + 1 + len])));
+            rest = &rest[a + 2 + len..];
+        }
+        out.push_str(&linked(rest));
+        out
+    }
+    /// A line that is one item of a list: (ordered, its text).
+    fn item(line: &str) -> Option<(bool, &str)> {
+        let line = line.trim_start();
+        if let Some(text) = ["- ", "* ", "• "].iter().find_map(|m| line.strip_prefix(m)) {
+            return Some((false, text));
+        }
+        let digits = line.chars().take_while(char::is_ascii_digit).count();
+        (digits > 0 && digits < 4).then(|| line[digits..].strip_prefix(". ").or_else(|| line[digits..].strip_prefix("、"))).flatten().map(|text| (true, text))
+    }
+    /// A line that is one row of a table: its cells, as written.
+    fn row(line: &str) -> Option<Vec<&str>> {
+        let inner = line.trim().strip_prefix('|')?.strip_suffix('|')?;
+        Some(inner.split('|').map(str::trim).collect())
+    }
+    /// The rows of a table as HTML: the row above a rule of dashes is its heading.
+    fn table(rows: &[Vec<&str>]) -> String {
+        let rule = |r: &Vec<&str>| !r.is_empty() && r.iter().all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':'));
+        let headed = rows.len() > 1 && rule(&rows[1]);
+        let cells = |r: &Vec<&str>, tag: &str| format!("<tr>{}</tr>", r.iter().map(|c| format!("<{tag}>{}</{tag}>", inline(c))).collect::<String>());
+        let head = if headed { format!("<thead>{}</thead>", cells(&rows[0], "th")) } else { String::new() };
+        let body: String = rows.iter().skip(if headed { 2 } else { 0 }).filter(|r| !rule(r)).map(|r| cells(r, "td")).collect();
+        format!("<div class=\"tw\"><table>{head}<tbody>{body}</tbody></table></div>")
+    }
+    /// What is being gathered line by line until a line of another kind ends it.
+    enum Block<'a> {
+        None,
+        Para(Vec<String>),
+        List(bool, Vec<String>),
+        Quote(Vec<String>),
+        Table(Vec<Vec<&'a str>>),
+        Code(Vec<&'a str>),
+    }
+    fn close(out: &mut String, block: Block) {
+        match block {
+            Block::None => {}
+            Block::Para(lines) => out.push_str(&format!("<p>{}</p>", lines.join("<br>"))),
+            Block::List(ordered, items) => {
+                let tag = if ordered { "ol" } else { "ul" };
+                out.push_str(&format!("<{tag}>{}</{tag}>", items.iter().map(|i| format!("<li>{i}</li>")).collect::<String>()));
+            }
+            Block::Quote(lines) => out.push_str(&format!("<blockquote>{}</blockquote>", lines.join("<br>"))),
+            Block::Table(rows) => out.push_str(&table(&rows)),
+            Block::Code(lines) => out.push_str(&format!("<pre><code>{}</code></pre>", esc(&lines.join("\n")))),
+        }
+    }
+    let mut out = String::new();
+    let mut block = Block::None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        // Inside a fence every line is code, until the fence closes.
+        if let Block::Code(lines) = &mut block {
+            if trimmed.starts_with("```") {
+                close(&mut out, std::mem::replace(&mut block, Block::None));
+            } else {
+                lines.push(line);
+            }
+            continue;
+        }
+        let heading = trimmed.trim_start_matches('#');
+        if trimmed.starts_with("```") {
+            close(&mut out, std::mem::replace(&mut block, Block::Code(vec![])));
+        } else if trimmed.is_empty() {
+            close(&mut out, std::mem::replace(&mut block, Block::None));
+        } else if let Some(cells) = row(line) {
+            match &mut block {
+                Block::Table(rows) => rows.push(cells),
+                _ => close(&mut out, std::mem::replace(&mut block, Block::Table(vec![cells]))),
+            }
+        } else if let Some((ordered, text)) = item(line) {
+            match &mut block {
+                Block::List(o, items) if *o == ordered => items.push(inline(text)),
+                _ => close(&mut out, std::mem::replace(&mut block, Block::List(ordered, vec![inline(text)]))),
+            }
+        } else if let Some(text) = trimmed.strip_prefix("> ").or_else(|| (trimmed == ">").then_some("")) {
+            match &mut block {
+                Block::Quote(lines) => lines.push(inline(text)),
+                _ => close(&mut out, std::mem::replace(&mut block, Block::Quote(vec![inline(text)]))),
+            }
+        } else if trimmed.starts_with('#') && heading.starts_with(' ') {
+            close(&mut out, std::mem::replace(&mut block, Block::None));
+            out.push_str(&format!("<p class=\"h\">{}</p>", inline(heading.trim())));
+        } else if trimmed.len() >= 3 && ["-", "*", "_"].iter().any(|c| trimmed.replace(c, "").is_empty()) {
+            close(&mut out, std::mem::replace(&mut block, Block::None));
+            out.push_str("<hr>");
+        } else {
+            match &mut block {
+                Block::Para(lines) => lines.push(inline(line)),
+                _ => close(&mut out, std::mem::replace(&mut block, Block::Para(vec![inline(line)]))),
+            }
+        }
+    }
+    close(&mut out, block);
+    out
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::reply_html;
+
+    #[test]
+    fn a_reply_keeps_only_the_marks_it_is_given() {
+        assert_eq!(reply_html("已经加了一条草稿：\n\n- 区域：北郊\n- 配送费：6 元\n\n按你说的**没有发布**。"), "<p>已经加了一条草稿：</p><ul><li>区域：北郊</li><li>配送费：6 元</li></ul><p>按你说的<strong>没有发布</strong>。</p>");
+        assert_eq!(reply_html("1. 先改 `index.html`\n2. 再发布\n接着看"), "<ol><li>先改 <code>index.html</code></li><li>再发布</li></ol><p>接着看</p>");
+        assert_eq!(reply_html("## 小结\n两行\n在一段里"), "<p class=\"h\">小结</p><p>两行<br>在一段里</p>");
+        // What is not one of the marks is text, whoever wrote it.
+        assert_eq!(reply_html("<script>alert(1)</script> **<b>x</b>**"), "<p>&lt;script&gt;alert(1)&lt;&#x2f;script&gt; <strong>&lt;b&gt;x&lt;&#x2f;b&gt;</strong></p>");
+        assert_eq!(reply_html("`**不加粗**` 2 * 3 * 4 和 a**b"), "<p><code>**不加粗**</code> 2 * 3 * 4 和 a**b</p>");
+        assert_eq!(reply_html("这是*强调*，不是 * 强调 *"), "<p>这是<em>强调</em>，不是 * 强调 *</p>");
+        // A reply still being written: the open mark stays as typed.
+        assert_eq!(reply_html("正在**改"), "<p>正在**改</p>");
+        assert_eq!(reply_html(""), "");
+        // A table: the row above the rule is its heading; without a rule, every row is a row.
+        assert_eq!(reply_html("现在有：\n| 区域 | 配送费 |\n|---|---|\n| 城南 | **3 元** |\n完"), "<p>现在有：</p><div class=\"tw\"><table><thead><tr><th>区域</th><th>配送费</th></tr></thead><tbody><tr><td>城南</td><td><strong>3 元</strong></td></tr></tbody></table></div><p>完</p>");
+        assert_eq!(reply_html("| a | <b> |"), "<div class=\"tw\"><table><tbody><tr><td>a</td><td>&lt;b&gt;</td></tr></tbody></table></div>");
+    }
+
+    #[test]
+    fn code_is_kept_as_typed_and_a_link_goes_only_where_a_link_may() {
+        // Between fences nothing is a mark, and an open fence (a reply still being written) is still code.
+        assert_eq!(reply_html("改成：\n```html\n<p class=\"a\">**x**</p>\n  - y\n```\n好了"), "<p>改成：</p><pre><code>&lt;p class=&quot;a&quot;&gt;**x**&lt;&#x2f;p&gt;\n  - y</code></pre><p>好了</p>");
+        assert_eq!(reply_html("```\nlet a = 1;"), "<pre><code>let a = 1;</code></pre>");
+        // The web in a new tab, this site in this one; anything else stays text.
+        assert_eq!(reply_html("看[文档](https://example.com/a?b=1&c=2)和[订单](/admin/c/orders)"), "<p>看<a href=\"https:&#x2f;&#x2f;example.com&#x2f;a?b=1&amp;c=2\" target=\"_blank\" rel=\"noopener noreferrer\">文档</a>和<a href=\"&#x2f;admin&#x2f;c&#x2f;orders\">订单</a></p>");
+        for no in ["[x](javascript:alert(1))", "[x](//evil.example/a)", "[x](data:text/html,hi)", "[x](https://a.example/ b)", "[](https://a.example)"] {
+            assert!(!reply_html(no).contains("<a "), "{no}");
+        }
+        assert_eq!(reply_html("[x](https://a.example/\"onmouseover=\"alert(1))"), "<p><a href=\"https:&#x2f;&#x2f;a.example&#x2f;&quot;onmouseover=&quot;alert(1\" target=\"_blank\" rel=\"noopener noreferrer\">x</a>)</p>");
+        // A quotation and a rule.
+        assert_eq!(reply_html("> 原话\n> 第二行\n\n---\n完"), "<blockquote>原话<br>第二行</blockquote><hr><p>完</p>");
+    }
 }

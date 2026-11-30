@@ -218,9 +218,10 @@ async fn a_posted_message_runs_a_turn_and_the_event_stream_sends_steps_and_chang
     assert_eq!(view["summary"]["changes"], 1, "{view}");
     assert!(view["error"].is_null());
     assert_eq!(idle(&app, &token).await.changes.len(), 1);
-    // The finished page: no refresh, the check line and the change are there, and the publish button counts it.
+    // The finished page: no refresh, no line saying it is done (the reply and the change say so), and the publish
+    // button counts it.
     let (_, _, page) = get_with(&app, "/admin", Some(&s.0)).await;
-    assert!(!page.contains("http-equiv=\"refresh\"") && page.contains("class=\"ok\"") && page.contains(&format!("修改记录 #{id}")), "{page}");
+    assert!(!page.contains("http-equiv=\"refresh\"") && !page.contains("class=\"ok\"") && page.contains(&format!("修改记录 #{id}")), "{page}");
     assert!(page.contains("<span class=\"count\">1</span>"), "{page}");
     // A stream that has seen the latest revision stays open and sends nothing until something changes.
     let req = Request::get("/admin/chat/events").header(header::COOKIE, s.0.as_str()).header("last-event-id", last.as_str());

@@ -141,6 +141,9 @@ pub struct Conversation {
     pub notices: Vec<String>,
     /// Text of the reply streaming in right now.
     pub streaming: String,
+    /// What the model is thinking aloud before the reply it is working on (`llm::THOUGHT`): shown going by,
+    /// sent nowhere and kept only until that reply is in.
+    pub thinking: String,
     /// Bumped on every update; the event stream sends a fresh view when it moves.
     pub revision: u64,
     /// The admin pressed Stop: the loop ends at its next check. Cleared when the next turn starts.
@@ -1125,10 +1128,34 @@ struct Turn<'a> {
     admin: Option<i64>,
 }
 
+/// A step's input as the admin reads it: a collection by what people call it, not by its name in the database
+/// (`shop_areas` is the builder's word, the title is the owner's). One that has no title yet keeps its name.
+async fn in_words(app: &Shared, tool: &str, input: &Value) -> Value {
+    let key = match tool {
+        "query_records" | "aggregate_records" | "create_record" | "change_records" => "collection",
+        "get_collection" | "update_collection" | "delete_collection" => "name",
+        _ => return input.clone(),
+    };
+    let Some(name) = input[key].as_str().map(str::to_string) else { return input.clone() };
+    let a = app.clone();
+    let title = tokio::task::spawn_blocking(move || {
+        let sql = "SELECT json_extract(coalesce(draft, published), '$.title') FROM collections WHERE name = ?1";
+        a.read().query_row(sql, [&name], |r| r.get::<_, Option<String>>(0)).ok().flatten()
+    })
+    .await
+    .ok()
+    .flatten();
+    let mut said = input.clone();
+    if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
+        said[key] = json!(format!("「{title}」"));
+    }
+    said
+}
+
 /// Runs one tool for the model, recording the step and any change. Returns the tool_result block.
 async fn run_tool(turn: &Turn<'_>, tool_id: &str, name: &str, input: &Value) -> Block {
     let Turn { app, token, id, actor, tools: allowed, .. } = *turn;
-    let label = step_label(name, input);
+    let label = step_label(name, &in_words(app, name, input).await);
     let kind = step_kind(name);
     if !allowed.iter().any(|t| t.name == name) || name == ASK_USER {
         let msg = format!("工具“{name}”在对话里不可用。");
@@ -1345,6 +1372,7 @@ async fn run(app: Shared, token: String, id: u64, actor: Actor, model: Arc<dyn c
         app.chat.update(&token, id, |c| {
             c.running = false;
             c.streaming.clear();
+            c.thinking.clear();
             if note.is_some() {
                 c.error = note;
             }
@@ -1353,6 +1381,7 @@ async fn run(app: Shared, token: String, id: u64, actor: Actor, model: Arc<dyn c
     let stopped = |app: &Shared| app.chat.update(&token, id, |c| {
         c.running = false;
         c.streaming.clear();
+        c.thinking.clear();
     });
     // What the model last asked for, and how many times in a row it has asked for exactly that.
     let (mut last_asked, mut repeats) = (String::new(), 0);
@@ -1367,7 +1396,10 @@ async fn run(app: Shared, token: String, id: u64, actor: Actor, model: Arc<dyn c
         }
         let (a, t) = (app.clone(), token.clone());
         let sink: crate::llm::TextSink = Arc::new(move |piece: &str| {
-            a.chat.update(&t, id, |c| c.streaming.push_str(piece));
+            a.chat.update(&t, id, |c| match piece.strip_prefix(crate::llm::THOUGHT) {
+                Some(thought) => c.thinking.push_str(thought),
+                None => c.streaming.push_str(piece),
+            });
         });
         // The model call holds no lock: the store copy above is all it reads. Stop or a reset drops it mid-flight.
         let reply: Reply = tokio::select! {
@@ -1384,6 +1416,7 @@ async fn run(app: Shared, token: String, id: u64, actor: Actor, model: Arc<dyn c
         let uses: Vec<(String, String, Value)> = reply.tool_uses().map(|(i, n, v)| (i.to_string(), n.to_string(), v.clone())).collect();
         if !app.chat.update(&token, id, |c| {
             c.streaming.clear();
+            c.thinking.clear();
             c.messages.push(reply.into_message());
         }) {
             return;
@@ -1493,6 +1526,7 @@ async fn run(app: Shared, token: String, id: u64, actor: Actor, model: Arc<dyn c
                         c.messages.push(Message { role: Role::User, content: results });
                         c.running = false;
                         c.streaming.clear();
+                        c.thinking.clear();
                     });
                     return;
                 }

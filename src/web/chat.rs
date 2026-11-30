@@ -166,6 +166,8 @@ fn turns(app: &App, c: &Conversation, order: &[String]) -> Vec<Value> {
                 "asked": shown.iter().any(|c| c["state"] == "pending"),
                 "cards": shown,
                 "streaming": if last { c.streaming.as_str() } else { "" },
+                // The end of what the model is thinking aloud, while it has not begun its reply.
+                "thinking": if last && c.running && c.streaming.is_empty() { thought(&c.thinking) } else { String::new() },
                 "running": last && c.running,
                 "question": if last { json!(c.question) } else { Value::Null },
                 "error": if last { json!(c.error) } else { Value::Null },
@@ -177,6 +179,20 @@ fn turns(app: &App, c: &Conversation, order: &[String]) -> Vec<Value> {
 }
 
 /// Everything the chat shows, for templates and the event stream.
+/// The first word the box shows for each kind of work; the script goes on through its own list from there.
+const PHASE_WORDS: [(&str, &str); 6] = [("think", "思考中"), ("read", "翻看内容"), ("write", "搭建中"), ("check", "检查一遍"), ("ask", "等你回答"), ("reply", "组织语言")];
+
+/// The end of the model's thinking aloud, as much as a glance takes in: its last few lines, cut at a character.
+fn thought(thinking: &str) -> String {
+    const SHOWN: usize = 220;
+    let text = thinking.trim();
+    let from = text.char_indices().rev().nth(SHOWN).map_or(0, |(i, _)| i);
+    let tail = &text[from..];
+    // From a break in the text where there is one, so it does not open mid-word.
+    let tail = if from > 0 { tail.split_once(['\n', '。', '，', ' ']).map_or(tail, |(_, rest)| rest) } else { tail };
+    tail.trim().to_string()
+}
+
 pub fn view(app: &App, user: &AdminUser) -> Value {
     let c = app.chat.get(&user.token_hash);
     let (order, always) = {
@@ -192,10 +208,20 @@ pub fn view(app: &App, user: &AdminUser) -> Value {
     let turns = turns(app, &c, &order);
     let current = c.turns.last();
     let steps_now = current.map_or(0, |t| c.steps.len().saturating_sub(t.steps));
-    let label = match c.steps.last() {
-        _ if !c.streaming.is_empty() => "正在回复".to_string(),
-        Some(s) if steps_now > 0 => format!("正在{}", s.label),
-        _ => "正在想…".to_string(),
+    // What it is doing now, in two parts: the kind of work (`phase`: the box turns that into a word that changes
+    // as the work goes on) and, for a step, the step itself.
+    let (phase, label) = match c.steps.last() {
+        _ if !c.streaming.is_empty() => ("reply", String::new()),
+        Some(s) if steps_now > 0 => (
+            match s.kind {
+                chat::StepKind::Write => "write",
+                chat::StepKind::Check => "check",
+                chat::StepKind::Ask => "ask",
+                chat::StepKind::Read => "read",
+            },
+            s.label.clone(),
+        ),
+        _ => ("think", String::new()),
     };
     let last_changes: Vec<&Value> = turns.last().and_then(|t| t["changes"].as_array()).into_iter().flatten().collect();
     let mut places: Vec<String> = vec![];
@@ -225,7 +251,7 @@ pub fn view(app: &App, user: &AdminUser) -> Value {
         "outside": c.outside,
         // What one message may carry, for the page to say before anything is sent.
         "limits": { "files": crate::attach::MAX_FILES, "file": crate::attach::MAX_FILE_BYTES, "total": crate::attach::MAX_MESSAGE_BYTES },
-        "status": { "label": t(&label), "step": steps_now },
+        "status": { "phase": phase, "word": t(PHASE_WORDS.iter().find(|(p, _)| *p == phase).map_or("思考中", |(_, w)| w)), "label": t(&label), "step": steps_now },
         "pending": order.len(),
         "summary": { "changes": last_changes.len(), "places": places.join(if lang == crate::i18n::Lang::En { ", " } else { "、" }) },
     })

@@ -993,7 +993,8 @@ pub(super) fn members_page(app: &App, user: &AdminUser, params: &Params, error: 
         .map(|m| {
             // Attributes as they are typed back in: `kind=teacher, class=3`.
             let data = m["data"].as_object().map(|o| o.iter().map(|(k, v)| format!("{k}={}", v.as_str().map_or_else(|| v.to_string(), String::from))).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-            json!({ "id": m["id"], "disabled": m["status"] == "disabled", "data": data, "cells": columns.iter().map(|f| shown(&f.name, &m[&f.name])).collect::<Vec<_>>() })
+            let attrs: Vec<Value> = m["data"].as_object().into_iter().flatten().map(|(k, v)| json!({ "key": k, "value": v.as_str().map_or_else(|| v.to_string(), String::from) })).collect();
+            json!({ "id": m["id"], "disabled": m["status"] == "disabled", "data": data, "attrs": attrs, "cells": columns.iter().map(|f| shown(&f.name, &m[&f.name])).collect::<Vec<_>>() })
         })
         .collect();
     let href = |status: &str, page: i64| {
@@ -1031,43 +1032,48 @@ fn url_escape(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-#[derive(serde::Deserialize)]
-pub struct MemberDataForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    data: String,
-}
-
-/// `POST /admin/members/<id>/data`: the member's attributes, typed as `kind=teacher, class=3`. What is typed is
-/// the whole set: an attribute left out is removed.
-pub async fn member_data(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, axum::Form(f): axum::Form<MemberDataForm>) -> Response {
-    if let Err(s) = super::session::check_csrf(&user, &f.csrf) {
+/// `POST /admin/members/<id>/data`: the member's attributes. From the page they come one by one, a name (`k`) and
+/// a value (`v`) each, a value left empty taking its attribute away; typed as one line (`data`:
+/// `kind=teacher, class=3`) they are read as before. Either way what is sent is the whole set: an attribute left
+/// out is removed.
+pub async fn member_data(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, axum::Form(posted): axum::Form<Vec<(String, String)>>) -> Response {
+    let field = |name: &str| posted.iter().filter(|(k, _)| k == name).map(|(_, v)| v.clone()).collect::<Vec<_>>();
+    if let Err(s) = super::session::check_csrf(&user, field("csrf").first().map_or("", String::as_str)) {
         return s.into_response();
     }
+    // A name with its value, in the order they were sent; a pair with no name or no value says nothing.
+    let pairs: Option<Vec<(String, String)>> = posted.iter().any(|(k, _)| k == "k").then(|| field("k").into_iter().zip(field("v")).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).filter(|(k, v)| !k.is_empty() && !v.is_empty()).collect());
+    let line = field("data").into_iter().next().unwrap_or_default();
     blocking(move || {
         let refuse = |e: String| members_page(&app, &user, &vec![], Some(e)).map(|out| match out {
             Out::Page(_, name, ctx) => Out::Page(StatusCode::BAD_REQUEST, name, ctx),
             other => other,
         });
+        let typed = |value: &str| match value {
+            "true" => json!(true),
+            "false" => json!(false),
+            v => v.parse::<i64>().map(Value::from).or_else(|_| v.parse::<f64>().map(Value::from)).unwrap_or_else(|_| json!(v)),
+        };
         let mut patch = Map::new();
-        for pair in f.data.split([',', '，', '\n']).map(str::trim).filter(|p| !p.is_empty()) {
-            let Some((key, value)) = pair.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else {
-                return refuse(format!("“{pair}”看不懂：属性写成 名字=值，多个用逗号隔开，比如 kind=teacher, class=3。"));
-            };
-            let typed = match value {
-                "true" => json!(true),
-                "false" => json!(false),
-                v => v.parse::<i64>().map(Value::from).or_else(|_| v.parse::<f64>().map(Value::from)).unwrap_or_else(|_| json!(v)),
-            };
-            patch.insert(key.to_string(), typed);
+        match &pairs {
+            Some(pairs) => pairs.iter().for_each(|(k, v)| {
+                patch.insert(k.clone(), typed(v));
+            }),
+            None => {
+                for pair in line.split([',', '，', '\n']).map(str::trim).filter(|p| !p.is_empty()) {
+                    let Some((key, value)) = pair.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else {
+                        return refuse(format!("“{pair}”看不懂：属性写成 名字=值，多个用逗号隔开，比如 kind=teacher, class=3。"));
+                    };
+                    patch.insert(key.to_string(), typed(value));
+                }
+            }
         }
         // An attribute the member has that was not typed again goes.
         let listed = tool(&app, &user, "list_members", json!({ "limit": 200 })).map_err(internal)?;
         let had = listed["items"].as_array().into_iter().flatten().find(|m| m["id"] == id).and_then(|m| m["data"].as_object().cloned()).unwrap_or_default();
         // The line above is read back as it was shown: a value that holds a comma or a line break would come back
         // as several attributes (`city=x, kind=teacher`, where a function kept what a member typed as their city).
-        if let Some((key, value)) = had.iter().find(|(_, v)| v.as_str().is_some_and(|s| s.contains([',', '，', '\n']))) {
+        if let Some((key, value)) = had.iter().filter(|_| pairs.is_none()).find(|(_, v)| v.as_str().is_some_and(|s| s.contains([',', '，', '\n']))) {
             return refuse(format!("属性“{key}”的值（{value}）里有逗号或换行，在这个框里保存会被拆成几个属性，所以没有保存。这位用户的属性请到「手动操作」页里设，那里的值可以带逗号。"));
         }
         for key in had.keys().filter(|k| !patch.contains_key(*k)).cloned().collect::<Vec<_>>() {
