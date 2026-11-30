@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 2021, the crate's own `db` layer (SQLite and Postgres), tokio, reqwest (already a dependency), GitHub Actions.
 
-**Spec:** `docs/superpowers/specs/2026-11-29-upgrade-design.md` (the section “保证是怎么来的”, rules 1 to 4). This is part 1 of 4. Parts 2 to 4 (the versions folder, rehearsal and switching; the admin page, the daily check, the notice and the assistant's tool; signing, upgrade packages and the OSS mirror in the release workflow) each get their own plan once this one has landed, because they build on the names this one makes.
+**Spec:** `docs/superpowers/specs/2026-11-29-upgrade-design.md` (the section “保证是怎么来的”, rules 1 to 4). This is part 1 of 4. Parts 2 to 4 (the versions folder, rehearsal and switching; the admin page, the daily check, the notice and the assistant's tool; signing, upgrade packages and the Gitee mirror in the release workflow) each get their own plan once this one has landed, because they build on the names this one makes.
 
 ## Global Constraints
 
