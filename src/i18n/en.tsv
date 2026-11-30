@@ -1320,7 +1320,8 @@ Basic 认证（密钥填 用户名:密码）	Basic authentication (key is user:p
 读取手动改动的记录失败：{}	Could not read the hand edits: {}
 这处改动之后，同一个文件又被别的方式改过（比如对话），不能单独撤销了：可以在「发布」里放弃这个文件的草稿，或者在对话里说要改回什么。	The same file was changed another way after this edit (by the chat, for example), so it can no longer be undone on its own: drop the file's draft in Publish, or tell the chat what to change back.
 这处改动存下的旧内容已损坏，没有撤销：{}	What this edit kept of the old content is damaged; nothing was undone: {}
-撤销手动改动	Undo of a hand edit
+撤销改动	Undo of a change
+重做撤销的改动	Redo of a change that was undone
 手动新建网页	New page made by hand
 手动操作	By hand
 对话能做的每一件事，这里都能手动做：每个工具一张表单，填好就执行，和对话走同一套检查。会改动的操作照样先是草稿，发布以后才上线。	Everything the chat can do, you can do here by hand: one form per tool, run with the same checks the chat goes through. What changes something is still a draft until it is published.
@@ -1718,3 +1719,12 @@ QQ 没有收下这条消息（{}：{}）。	QQ did not take this message ({}: {}
 检查一遍	Checking it over
 等你回答	Waiting for you
 组织语言	Putting it into words
+已经发布了，到发布记录里恢复	Already published: restore it from the releases
+已经发布了，到发布记录里恢复。	Already published: restore it from the releases.
+助手改的	Changed by the assistant
+助手：	Assistant: 
+去看看	Show
+撤销这处	Undo this
+你的角色不能改这处改动的内容，所以不能撤销或重做它。	Your role cannot change what this change is about, so it cannot undo or redo it.
+撤销以后，这里又被改过了，不能重做了：可以在对话里说要改成什么。	This was changed again after the undo, so it can no longer be redone: tell the chat what it should be.
+这处改动没有撤销，不用重做。	This change was not undone; there is nothing to redo.

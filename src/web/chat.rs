@@ -14,6 +14,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Extension;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::time::Duration;
 
 /// How long one answer of the event stream waits for news before it says "nothing yet".
@@ -30,13 +31,18 @@ fn page_of(path: &str) -> Option<String> {
 }
 
 /// One change line for the chat's change list: its number (its target's place in `list_pending`, none once
-/// published or dropped), where it is, the old and new value, and where clicking goes.
-fn change_line(app: &App, ch: &Change, order: &[String]) -> Value {
+/// published or dropped), where it is, the old and new value, and where clicking goes. And the entry of the write
+/// that made it, with what can be done with it (`marks`: `hand::marks`): taken back, done again, or neither, as it
+/// went live.
+fn change_line(app: &App, ch: &Change, order: &[String], marks: &HashMap<i64, &str>) -> Value {
     let n = order.iter().position(|t| *t == ch.target).map(|i| i + 1);
-    let mut line = json!({ "n": n, "crumb": [], "field": ch.field, "before": "", "after": "", "href": "/admin", "page": null });
-    match Target::parse(&ch.target) {
+    let entry = ch.hand.filter(|id| marks.contains_key(id));
+    let target = Target::parse(&ch.target);
+    let href = target.as_ref().map_or_else(|_| "/admin".to_string(), place);
+    let mut line = json!({ "n": n, "crumb": [], "field": ch.field, "before": "", "after": "", "href": href, "page": null,
+        "entry": entry, "entry_state": entry.and_then(|id| marks.get(&id)) });
+    match target {
         Ok(Target::Record(id)) => {
-            line["href"] = json!(format!("/admin/r/{id}"));
             let found = content::load(app, id).ok().and_then(|row| {
                 let def = content::collection(app, &row.collection).ok()?;
                 let (current, _) = content::docs(app, &def, &row).ok()?;
@@ -54,31 +60,30 @@ fn change_line(app: &App, ch: &Change, order: &[String]) -> Value {
                 None => line["crumb"] = json!([format!("记录 #{id}")]),
             }
         }
-        Ok(Target::Collection(name)) => {
-            line["href"] = json!(format!("/admin/c/{name}"));
-            line["crumb"] = json!(["集合", name]);
-        }
-        Ok(Target::View(name)) => {
-            line["href"] = json!(format!("/admin/v/{name}"));
-            line["crumb"] = json!(["界面", name]);
-        }
+        Ok(Target::Collection(name)) => line["crumb"] = json!(["集合", name]),
+        Ok(Target::View(name)) => line["crumb"] = json!(["界面", name]),
         Ok(Target::File(path)) => {
-            let page = page_of(&path);
-            line["href"] = json!(page.as_ref().map_or_else(|| "/admin".to_string(), |p| format!("/admin?p={p}")));
-            line["page"] = json!(page);
+            line["page"] = json!(page_of(&path));
             line["crumb"] = json!(["页面文件", path]);
         }
-        Ok(Target::Notes) => {
-            line["href"] = json!("/admin/settings#s-notes");
-            line["crumb"] = json!(["站点说明"]);
-        }
-        Ok(Target::Setting(key)) => {
-            line["href"] = json!(if key == "member_login" { "/admin/members" } else { "/admin/settings" });
-            line["crumb"] = json!(["设置", crate::changes::setting_title(&key)]);
-        }
+        Ok(Target::Notes) => line["crumb"] = json!(["站点说明"]),
+        Ok(Target::Setting(key)) => line["crumb"] = json!(["设置", crate::changes::setting_title(&key)]),
         Err(_) => line["crumb"] = json!([ch.target]),
     }
     line
+}
+
+/// Where to see a drafted object: a page's file in the preview, anything else on its own page.
+pub(super) fn place(target: &Target) -> String {
+    match target {
+        Target::Record(id) => format!("/admin/r/{id}"),
+        Target::Collection(name) => format!("/admin/c/{name}"),
+        Target::View(name) => format!("/admin/v/{name}"),
+        Target::File(path) => page_of(path).map_or_else(|| "/admin".to_string(), |p| format!("/admin?p={p}")),
+        Target::Notes => "/admin/settings#s-notes".into(),
+        Target::Setting(key) if key == "member_login" => "/admin/members".into(),
+        Target::Setting(_) => "/admin/settings".into(),
+    }
 }
 
 /// The visible text of the assistant's messages.
@@ -125,7 +130,7 @@ fn cards_view(app: &App, cards: &[crate::chat::Card]) -> Vec<Value> {
                 // A collection's records as one line: `news（12 条记录）`.
                 Some(many) => json!({ "crumb": [many], "href": format!("/admin/c/{}", many.split('（').next().unwrap_or_default()) }),
                 None => {
-                    let line = change_line(app, &Change { target: t.to_string(), field: String::new(), before: Value::Null, after: Value::Null }, &[]);
+                    let line = change_line(app, &Change { target: t.to_string(), field: String::new(), before: Value::Null, after: Value::Null, hand: None }, &[], &Default::default());
                     json!({ "crumb": line["crumb"], "href": line["href"] })
                 }
             })
@@ -137,7 +142,7 @@ fn cards_view(app: &App, cards: &[crate::chat::Card]) -> Vec<Value> {
 
 /// The conversation as the chat shows it: one entry per admin message with its steps, replies and changes;
 /// the last one also carries what is happening right now.
-fn turns(app: &App, c: &Conversation, order: &[String]) -> Vec<Value> {
+fn turns(app: &App, c: &Conversation, order: &[String], marks: &HashMap<i64, &str>) -> Vec<Value> {
     let count = c.turns.len();
     c.turns
         .iter()
@@ -160,7 +165,7 @@ fn turns(app: &App, c: &Conversation, order: &[String]) -> Vec<Value> {
                 "files": t.files.iter().map(|f| json!({ "name": f.name, "size": crate::attach::size_text(f.size), "picture": f.picture, "badge": f.badge, "note": f.note })).collect::<Vec<_>>(),
                 "steps": steps,
                 "replies": replies(msgs),
-                "changes": changes.iter().map(|ch| change_line(app, ch, order)).collect::<Vec<_>>(),
+                "changes": changes.iter().map(|ch| change_line(app, ch, order, marks)).collect::<Vec<_>>(),
                 "published": shown.iter().any(|c| (c["kind"] == "published" && c["undone"].is_null()) || c["state"] == "approved"),
                 "undone": shown.iter().any(|c| c["kind"] == "published" && !c["undone"].is_null()),
                 "asked": shown.iter().any(|c| c["state"] == "pending"),
@@ -195,17 +200,19 @@ fn thought(thinking: &str) -> String {
 
 pub fn view(app: &App, user: &AdminUser) -> Value {
     let c = app.chat.get(&user.token_hash);
-    let (order, always) = {
+    let (order, always, marks) = {
         let conn = app.conn();
+        let ids: Vec<i64> = c.changes.iter().filter_map(|ch| ch.hand).collect();
+        let marks = crate::hand::marks(&conn, &ids).unwrap_or_default();
         let order = changes::pending_order(&conn).unwrap_or_default();
         // An admin with surfaces of their own is counted, and numbered, among what is theirs.
         let order = match crate::reach::Reach::of(&conn, &user.actor()) {
             Some(reach) => order.into_iter().filter(|t| reach.named(&conn, t)).collect(),
             None => order,
         };
-        (order, user.actor().can(crate::auth::Scope::Publish) && chat::publishes_directly(&conn, user.id))
+        (order, user.actor().can(crate::auth::Scope::Publish) && chat::publishes_directly(&conn, user.id), marks)
     };
-    let turns = turns(app, &c, &order);
+    let turns = turns(app, &c, &order, &marks);
     let current = c.turns.last();
     let steps_now = current.map_or(0, |t| c.steps.len().saturating_sub(t.steps));
     // What it is doing now, in two parts: the kind of work (`phase`: the box turns that into a word that changes

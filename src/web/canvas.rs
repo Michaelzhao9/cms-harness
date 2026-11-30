@@ -18,7 +18,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 const NOTE: &str = "在画板上手动调整";
-const UNDO_NOTE: &str = "撤销手动改动";
+const UNDO_NOTE: &str = "撤销改动";
+const REDO_NOTE: &str = "重做撤销的改动";
 const PAGE_NOTE: &str = "手动新建网页";
 
 /// Steps of one action (a drag, a preset's five properties) arrive one by one: within this many seconds they
@@ -98,13 +99,13 @@ fn what(kind: &str, path: &str, source: &str, tag: &canvas::Tag) -> Value {
     json!({ "kind": kind, "src": key(path, tag), "el": canvas::label(source, tag) })
 }
 
-/// Puts the checked new content of a page's file into its draft, as one hand edit that can be taken back.
-fn stage(conn: &Connection, user: &AdminUser, path: &str, new: &str, what: &Value) -> Result<(), Out> {
+/// Puts the checked new content of a page's file into its draft, as one hand edit that can be taken back. Returns
+/// the entry, which the page puts on its line of operations.
+fn stage(conn: &Connection, user: &AdminUser, path: &str, new: &str, what: &Value) -> Result<Option<i64>, Out> {
     site::check_file(path, new).map_err(bad)?;
     let before = hand::before(conn, &[Target::File(path.to_string())]).map_err(internal)?;
     changes::stage_file(conn, &user.actor(), path, new, NOTE).map_err(internal)?;
-    hand::record(conn, &user.actor(), before, what).map_err(internal)?;
-    Ok(())
+    hand::record(conn, &user.actor(), before, what).map_err(internal)
 }
 
 /// After a file's elements moved: the style edits behind positions `from` on move by `by` with them.
@@ -144,8 +145,9 @@ fn styles_of(doc: &Value, key: &str) -> std::collections::BTreeMap<(Option<Strin
 
 /// Writes down how one element's styles changed between two canvas documents. A step that follows another on the
 /// same element within `ONE_ACTION` joins its entry; a step that sets a value back to what the entry found (an
-/// undo from the keyboard) takes that change out of the entry again.
-fn note_styles(conn: &Connection, user: &AdminUser, old: &Value, new: &Value, key: &str, label: &Value, fp: &str) -> Result<(), Out> {
+/// undo from the keyboard) takes that change out of the entry again. Returns the entry the last step is in.
+fn note_styles(conn: &Connection, user: &AdminUser, old: &Value, new: &Value, key: &str, label: &Value, fp: &str) -> Result<Option<i64>, Out> {
+    let mut last = None;
     let (was, now) = (styles_of(old, key), styles_of(new, key));
     let mut by_page: std::collections::BTreeMap<Option<String>, Vec<Value>> = Default::default();
     for k in was.keys().chain(now.keys()).collect::<std::collections::BTreeSet<_>>() {
@@ -180,19 +182,23 @@ fn note_styles(conn: &Connection, user: &AdminUser, old: &Value, new: &Value, ke
             }
         }
         if let (Some(e), Some(before)) = (&entry, &newest) {
+            last = Some(e.id);
             if e.what != before.what {
                 match e.what["changes"].as_array().is_some_and(|l| l.is_empty()) {
-                    true => hand::remove(conn, e.id).map_err(internal)?,
+                    true => {
+                        hand::remove(conn, e.id).map_err(internal)?;
+                        last = None;
+                    }
                     false => hand::rewrite(conn, e.id, &e.what).map_err(internal)?,
                 }
             }
         }
         if !left.is_empty() {
             let what = json!({ "kind": "style", "src": key, "el": label, "fp": fp, "page": page, "changes": left });
-            hand::note(conn, &actor, &what, &[canvas_target()]).map_err(internal)?;
+            last = Some(hand::note(conn, &actor, &what, &[canvas_target()]).map_err(internal)?);
         }
     }
-    Ok(())
+    Ok(last)
 }
 
 fn done(conn: &Connection, extra: Value) -> Result<Out, Out> {
@@ -231,8 +237,8 @@ pub async fn style(State(app): State<Shared>, Extension(user): Extension<AdminUs
         let value = Some(f.value.as_str()).filter(|v| !v.trim().is_empty());
         let doc = canvas::set_style(&old, &k, &fp, page, &f.tier, &f.prop, value).map_err(bad)?;
         save_canvas(&conn, &user, &doc)?;
-        note_styles(&conn, &user, &old, &doc, &k, &canvas::label(&source, &tag), &fp)?;
-        done(&conn, json!({ "old": was }))
+        let entry = note_styles(&conn, &user, &old, &doc, &k, &canvas::label(&source, &tag), &fp)?;
+        done(&conn, json!({ "old": was, "entry": entry }))
     })
     .await
 }
@@ -246,7 +252,7 @@ pub async fn text(State(app): State<Shared>, Extension(user): Extension<AdminUse
         let (new, from, by) = canvas::set_text(&source, tag.n, &f.text).map_err(bad)?;
         let mut what = what("text", &path, &source, &tag);
         what["new"] = json!(f.text.chars().take(200).collect::<String>());
-        stage(&conn, &user, &path, &new, &what)?;
+        let entry = stage(&conn, &user, &path, &new, &what)?;
         // Line breaks are tags: the edits after it move. Its fingerprint holds its text: its own edits follow.
         let old = changes::setting(&conn, canvas::KEY, true);
         let mut doc = canvas::shift(&old, &path, from, by);
@@ -259,7 +265,7 @@ pub async fn text(State(app): State<Shared>, Extension(user): Extension<AdminUse
             save_canvas(&conn, &user, &doc)?;
         }
         // The preview's positions moved too: it reloads.
-        done(&conn, json!({ "reload": by != 0 }))
+        done(&conn, json!({ "reload": by != 0, "entry": entry }))
     })
     .await
 }
@@ -285,16 +291,18 @@ pub async fn element_action(State(app): State<Shared>, Extension(user): Extensio
         let conn = app.conn();
         let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
         let what = what(&f.action, &path, &source, &tag);
-        if matches!(f.action.as_str(), "earlier" | "later") {
+        let entry = if matches!(f.action.as_str(), "earlier" | "later") {
             let new = canvas::swap(&source, tag.n, f.action == "earlier").map_err(bad)?;
-            stage(&conn, &user, &path, &new, &what)?;
+            let entry = stage(&conn, &user, &path, &new, &what)?;
             follow_canvas(&conn, &user, &path, &source, &new)?;
+            entry
         } else {
             let (new, from, by) = canvas::restructure(&source, tag.n, f.action == "duplicate").map_err(bad)?;
-            stage(&conn, &user, &path, &new, &what)?;
+            let entry = stage(&conn, &user, &path, &new, &what)?;
             shift_canvas(&conn, &user, &path, from, by)?;
-        }
-        done(&conn, json!({}))
+            entry
+        };
+        done(&conn, json!({ "entry": entry }))
     })
     .await
 }
@@ -318,8 +326,8 @@ pub async fn link(State(app): State<Shared>, Extension(user): Extension<AdminUse
         let mut what = what("link", &path, &source, &tag);
         what["old"] = json!(old);
         what["new"] = json!(f.href.trim());
-        stage(&conn, &user, &path, &new, &what)?;
-        done(&conn, json!({}))
+        let entry = stage(&conn, &user, &path, &new, &what)?;
+        done(&conn, json!({ "entry": entry }))
     })
     .await
 }
@@ -341,9 +349,9 @@ pub async fn add(State(app): State<Shared>, Extension(user): Extension<AdminUser
         let conn = app.conn();
         let (path, source, tag) = element(&conn, &f.src, "")?;
         let (new, n) = canvas::add(&source, tag.n, &f.kind, en).map_err(bad)?;
-        stage(&conn, &user, &path, &new, &json!({ "kind": "add", "src": format!("{path}#{n}"), "added": f.kind }))?;
+        let entry = stage(&conn, &user, &path, &new, &json!({ "kind": "add", "src": format!("{path}#{n}"), "added": f.kind }))?;
         shift_canvas(&conn, &user, &path, n, 1)?;
-        done(&conn, json!({ "src": format!("{path}#{n}") }))
+        done(&conn, json!({ "src": format!("{path}#{n}"), "entry": entry }))
     })
     .await
 }
@@ -391,12 +399,12 @@ pub async fn image(State(app): State<Shared>, Extension(user): Extension<AdminUs
             true => what("image", &path, &source, &tag),
             false => json!({ "kind": "add", "src": format!("{path}#{n}"), "added": "image" }),
         };
-        stage(&conn, &user, &path, &new, &what)?;
+        let entry = stage(&conn, &user, &path, &new, &what)?;
         // A replaced image keeps its place (its fingerprint ignores `src`); an added one moves those after it.
         if !replace {
             shift_canvas(&conn, &user, &path, n, 1)?;
         }
-        done(&conn, json!({ "src": format!("{path}#{n}") }))
+        done(&conn, json!({ "src": format!("{path}#{n}"), "entry": entry }))
     })
     .await
 }
@@ -451,8 +459,8 @@ pub async fn reset(State(app): State<Shared>, Extension(user): Extension<AdminUs
         let old = changes::setting(&conn, canvas::KEY, true);
         let doc = canvas::reset_tier(&old, &k, &f.tier);
         save_canvas(&conn, &user, &doc)?;
-        note_styles(&conn, &user, &old, &doc, &k, &canvas::label(&source, &tag), &canvas::fingerprint(&source, &tag))?;
-        done(&conn, json!({}))
+        let entry = note_styles(&conn, &user, &old, &doc, &k, &canvas::label(&source, &tag), &canvas::fingerprint(&source, &tag))?;
+        done(&conn, json!({ "entry": entry }))
     })
     .await
 }
@@ -471,11 +479,6 @@ pub async fn hand_list(State(app): State<Shared>, Extension(user): Extension<Adm
         Ok(Out::Page(StatusCode::OK, "hand.html", json!({ "entries": entries, "can_edit": may_edit(&user).is_ok(), "lang": lang.code() })))
     })
     .await
-}
-
-#[derive(Deserialize)]
-pub struct CsrfForm {
-    csrf: String,
 }
 
 /// Where the element of a style entry is in its file now: where the entry found it when it still is that
@@ -497,43 +500,121 @@ fn find_again(source: &str, what: &Value) -> Option<canvas::Tag> {
     }
 }
 
-/// Takes one hand edit back. A style edit sets each property back to what it was, whatever else changed since;
-/// an edit that rewrote a file puts the file back, with the later hand edits of that file.
-pub async fn hand_undo(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, Form(f): Form<CsrfForm>) -> Response {
-    blocking(move || {
-        allowed(&user, &f.csrf)?;
-        let conn = app.conn();
-        let entry = hand::get(&conn, id).map_err(internal)?.ok_or_else(|| bad("这处改动已经不在记录里了：可能已经撤销或发布。"))?;
-        if entry.what["kind"] == "style" {
-            let lost = || bad("找不到这个元素了（它所在的文件之后被改过）：这处样式改动撤销不了，可以在画板上重新调，或者在「发布」里放弃手动调整。");
-            let path = entry.what["src"].as_str().and_then(canvas::parse_src).map(|(p, _)| p.to_string()).ok_or_else(lost)?;
-            let source = site::file(&conn, Mode::Preview, &path).map_err(internal)?.ok_or_else(lost)?;
-            let tag = find_again(&source, &entry.what).ok_or_else(lost)?;
-            let (k, fp) = (key(&path, &tag), canvas::fingerprint(&source, &tag));
-            let mut doc = changes::setting(&conn, canvas::KEY, true);
-            let page = entry.what["page"].as_str();
-            for c in entry.what["changes"].as_array().into_iter().flatten().rev() {
-                let (tier, prop) = (c["tier"].as_str().unwrap_or_default(), c["prop"].as_str().unwrap_or_default());
-                doc = canvas::set_style(&doc, &k, &fp, page, tier, prop, c["old"].as_str()).map_err(bad)?;
-            }
-            save_canvas(&conn, &user, &doc)?;
-            hand::remove(&conn, id).map_err(internal)?;
-            return done(&conn, json!({ "undone": 1 }));
+#[derive(Deserialize)]
+pub struct TakeBackForm {
+    csrf: String,
+    /// How many other entries the admin agreed may go with this one. Absent: they were told already (the list of
+    /// hand edits says it on the button).
+    along: Option<usize>,
+}
+
+/// What an entry was, in a few words, to say which others go with one.
+fn said(lang: crate::i18n::Lang, e: &hand::Entry) -> String {
+    use crate::i18n::tr;
+    let w = &e.what;
+    let kind = match w["kind"].as_str().unwrap_or_default() {
+        "chat" => return format!("{}{}", tr(lang, "助手："), tr(lang, w["label"].as_str().unwrap_or_default())),
+        "style" => "改了样式",
+        "text" => "改了文字",
+        "link" => "改了链接",
+        "remove" => "删除了元素",
+        "duplicate" => "复制了一份",
+        "earlier" => "往前移了一位",
+        "later" => "往后移了一位",
+        "add" => "添加了元素",
+        "image" => "换了图片",
+        "page" => "新建了网页",
+        "nav" => "在导航里加了链接",
+        "file" => "改了源码",
+        _ => "手动改动",
+    };
+    match w["el"]["text"].as_str().or(w["title"].as_str()).filter(|t| !t.is_empty()) {
+        Some(t) => format!("{} “{t}”", tr(lang, kind)),
+        None => tr(lang, kind).into_owned(),
+    }
+}
+
+/// Takes one change back (the assistant's or one by hand). A style edit sets each property back to what it was,
+/// whatever else changed since; an edit that rewrote drafts puts them back, with the later edits of those drafts.
+pub async fn hand_undo(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, Form(f): Form<TakeBackForm>) -> Response {
+    blocking(move || take_back(&app, &user, id, &f, false)).await
+}
+
+/// Does a change that was taken back again: a style edit sets each property to what the edit made it; an edit that
+/// rewrote drafts puts back what it had left there, with the edits taken back together with it.
+pub async fn hand_redo(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, Form(f): Form<TakeBackForm>) -> Response {
+    blocking(move || take_back(&app, &user, id, &f, true)).await
+}
+
+/// Taking back and doing again, checked alike: the CSRF token; an entry outside the admin's surfaces is answered as
+/// one that is not there; every draft it rewrites must be one they may change. Asking for what is already so is
+/// done at once (the page's line of operations may hold a step undone from elsewhere). When others go with it and
+/// the admin did not agree to that many, nothing is done and the answer says which (`ask`).
+fn take_back(app: &Shared, user: &AdminUser, id: i64, f: &TakeBackForm, redo: bool) -> Result<Out, Out> {
+    session::check_csrf(user, &f.csrf).map_err(|s| Out::Fail(s, "表单已失效，请刷新页面后再试。".into()))?;
+    let conn = app.conn();
+    let actor = user.actor();
+    let reach = crate::reach::Reach::of(&conn, &actor);
+    let within = |t: &str| reach.as_ref().is_none_or(|r| Target::parse(t).is_ok_and(|t| r.target(&conn, &t)));
+    let theirs = |t: &str| within(t) && Target::parse(t).is_ok_and(|t| actor.can(changes::own_scope(&t)));
+    // What went live since is marked so first.
+    hand::count(&conn).map_err(internal)?;
+    let entry = hand::get(&conn, id)
+        .map_err(internal)?
+        .filter(|e| e.about.iter().all(|t| within(t)))
+        .ok_or_else(|| Out::Fail(StatusCode::NOT_FOUND, hand::GONE.into()))?;
+    if entry.published() {
+        return Err(Out::Fail(StatusCode::GONE, "已经发布了，到发布记录里恢复。".into()));
+    }
+    if entry.undone() != redo {
+        return done(&conn, json!({ "already": true }));
+    }
+    let involved = hand::involved(&conn, id, redo).map_err(bad)?;
+    if !involved.iter().flat_map(|e| &e.about).all(|t| theirs(t)) {
+        return Err(Out::Fail(StatusCode::FORBIDDEN, "你的角色不能改这处改动的内容，所以不能撤销或重做它。".into()));
+    }
+    let others: Vec<&hand::Entry> = involved.iter().filter(|e| e.id != id).collect();
+    if f.along.is_some_and(|agreed| others.len() > agreed) {
+        let lang = crate::i18n::Lang::of_prefs(&user.prefs);
+        return done(&conn, json!({ "ask": others.len(), "which": others.iter().map(|e| said(lang, e)).collect::<Vec<_>>() }));
+    }
+    let said_done = if redo { "redone" } else { "undone" };
+    if entry.what["kind"] == "style" {
+        let lost = || bad("找不到这个元素了（它所在的文件之后被改过）：这处样式改动撤销不了，可以在画板上重新调，或者在「发布」里放弃手动调整。");
+        let path = entry.what["src"].as_str().and_then(canvas::parse_src).map(|(p, _)| p.to_string()).ok_or_else(lost)?;
+        let source = site::file(&conn, Mode::Preview, &path).map_err(internal)?.ok_or_else(lost)?;
+        let tag = find_again(&source, &entry.what).ok_or_else(lost)?;
+        let (k, fp) = (key(&path, &tag), canvas::fingerprint(&source, &tag));
+        let mut doc = changes::setting(&conn, canvas::KEY, true);
+        let page = entry.what["page"].as_str();
+        let steps: Vec<&Value> = entry.what["changes"].as_array().into_iter().flatten().collect();
+        // Back: the last step first, each to what it found. Again: in order, each to what it made.
+        for c in if redo { steps } else { steps.into_iter().rev().collect() } {
+            let (tier, prop) = (c["tier"].as_str().unwrap_or_default(), c["prop"].as_str().unwrap_or_default());
+            doc = canvas::set_style(&doc, &k, &fp, page, tier, prop, c[if redo { "new" } else { "old" }].as_str()).map_err(bad)?;
         }
-        // The files it rewrote, as they are now: the style edits of their elements follow them back.
-        let files: Vec<String> = hand::touches(&conn, id).map_err(bad)?.into_iter().filter_map(|t| if let Target::File(p) = t { Some(p) } else { None }).collect();
-        let mut was = vec![];
-        for p in &files {
-            was.push(site::file(&conn, Mode::Preview, p).map_err(internal)?.unwrap_or_default());
-        }
-        let gone = hand::undo(&conn, &user.actor(), id, UNDO_NOTE).map_err(bad)?;
-        for (p, old) in files.iter().zip(&was) {
-            let now = site::file(&conn, Mode::Preview, p).map_err(internal)?.unwrap_or_default();
-            follow_canvas(&conn, &user, p, old, &now)?;
-        }
-        done(&conn, json!({ "undone": gone.len() }))
-    })
-    .await
+        save_canvas(&conn, user, &doc)?;
+        hand::set_undone(&conn, id, !redo).map_err(internal)?;
+        return done(&conn, json!({ said_done: 1 }));
+    }
+    // The files it rewrites, as they are now: the style edits of their elements follow them.
+    let mut files: Vec<String> = involved.iter().flat_map(|e| &e.about).filter_map(|t| t.strip_prefix("file:").map(String::from)).collect();
+    files.sort();
+    files.dedup();
+    let mut was = vec![];
+    for p in &files {
+        was.push(site::file(&conn, Mode::Preview, p).map_err(internal)?.unwrap_or_default());
+    }
+    let moved = match redo {
+        false => hand::undo(&conn, &actor, id, UNDO_NOTE),
+        true => hand::redo(&conn, &actor, id, REDO_NOTE),
+    }
+    .map_err(bad)?;
+    for (p, old) in files.iter().zip(&was) {
+        let now = site::file(&conn, Mode::Preview, p).map_err(internal)?.unwrap_or_default();
+        follow_canvas(&conn, user, p, old, &now)?;
+    }
+    done(&conn, json!({ said_done: moved.len() }))
 }
 
 // ---- a new page ----
@@ -594,18 +675,18 @@ pub async fn new_page(State(app): State<Shared>, Extension(user): Extension<Admi
         site::check_file(&file, &content).map_err(bad)?;
         let before = hand::before(&conn, &[Target::File(file.clone())]).map_err(internal)?;
         changes::stage_file(&conn, &user.actor(), &file, &content, PAGE_NOTE).map_err(internal)?;
-        hand::record(&conn, &user.actor(), before, &json!({ "kind": "page", "path": url, "title": title })).map_err(internal)?;
+        let entry = hand::record(&conn, &user.actor(), before, &json!({ "kind": "page", "path": url, "title": title })).map_err(internal)?;
 
         let mut nav = Value::Null;
         if f.nav == "1" {
             // The reason goes out inside JSON, where nothing translates it on the way.
             let lang = crate::i18n::Lang::of_prefs(&user.prefs);
             nav = json!(match link_in_nav(&conn, &user, &url, title, &url) {
-                Ok(()) => String::new(),
+                Ok(_) => String::new(),
                 Err(why) => crate::i18n::tr(lang, &why).into_owned(),
             });
         }
-        done(&conn, json!({ "path": url, "nav": nav }))
+        done(&conn, json!({ "path": url, "nav": nav, "entry": entry }))
     })
     .await
 }
@@ -626,15 +707,15 @@ pub async fn nav_add(State(app): State<Shared>, Extension(user): Extension<Admin
         allowed(&user, &f.csrf)?;
         let title = super::simple::named(&f.title, "给这一项起个名字（最多 80 个字）。").map_err(bad)?;
         let conn = app.conn();
-        link_in_nav(&conn, &user, if f.p.is_empty() { "/" } else { &f.p }, title, &f.href).map_err(bad)?;
-        done(&conn, json!({}))
+        let entry = link_in_nav(&conn, &user, if f.p.is_empty() { "/" } else { &f.p }, title, &f.href).map_err(bad)?;
+        done(&conn, json!({ "entry": entry }))
     })
     .await
 }
 
 /// Adds a link named `title` to `url` where the page at `address` keeps the site's navigation: a copy of the
-/// last link there, renamed and pointed. `Err` says why not.
-fn link_in_nav(conn: &Connection, user: &AdminUser, address: &str, title: &str, url: &str) -> Result<(), String> {
+/// last link there, renamed and pointed. Returns its entry; `Err` says why not.
+fn link_in_nav(conn: &Connection, user: &AdminUser, address: &str, title: &str, url: &str) -> Result<Option<i64>, String> {
     let none = "没有找到网站的导航（页面用的版式里要有 <nav>，里面有链接），所以没有加：可以在对话里说把它加到哪里。";
     let (layout, source) = super::simple::nav_file(conn, address)?.ok_or(none)?;
     let last = canvas::nav_link(&source).ok_or(none)?;
@@ -647,8 +728,9 @@ fn link_in_nav(conn: &Connection, user: &AdminUser, address: &str, title: &str, 
         Out::Fail(_, why) => why,
         _ => "没能保存导航。".to_string(),
     };
-    stage(conn, user, &layout, &new, &what).map_err(out)?;
-    shift_canvas(conn, user, &layout, at, by).map_err(out)
+    let entry = stage(conn, user, &layout, &new, &what).map_err(out)?;
+    shift_canvas(conn, user, &layout, at, by).map_err(out)?;
+    Ok(entry)
 }
 
 #[cfg(test)]

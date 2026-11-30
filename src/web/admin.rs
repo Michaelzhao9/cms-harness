@@ -556,6 +556,11 @@ fn missing_scopes(actor: &crate::auth::Actor, target: &Target) -> String {
 fn publish_page(app: &App, user: &AdminUser, checked: Option<&[String]>, note: &str, error: Option<String>) -> Result<Out, Out> {
     let actor = user.actor();
     let pending = content::tool(app, user, "list_pending", json!({})).map_err(content::internal)?;
+    // The newest change to each draft, which its row offers to take back (the server checks it when asked).
+    let newest = {
+        let conn = app.conn();
+        crate::hand::count(&conn).and_then(|_| crate::hand::newest(&conn)).map_err(content::internal)?
+    };
     let mut items = vec![];
     let mut publishable = vec![];
     for p in pending.as_array().into_iter().flatten() {
@@ -563,10 +568,12 @@ fn publish_page(app: &App, user: &AdminUser, checked: Option<&[String]>, note: &
         let Ok(target) = Target::parse(name) else { continue };
         let can = changes::may_publish(&actor, &target);
         let (crumb, pairs, summary) = describe(app, p, &target);
+        let entry = newest.get(name).filter(|_| actor.can(changes::own_scope(&target)));
         items.push(json!({
             "target": name, "kind": p["kind"], "kind_label": kind_label(p["kind"].as_str().unwrap_or_default()),
             "crumb": crumb, "pairs": pairs, "summary": summary, "actor": p["actor"], "note": p["note"], "can": can,
             "checked": can && checked.is_none_or(|c| c.iter().any(|t| t == name)), "need": missing_scopes(&actor, &target),
+            "entry": entry, "href": super::chat::place(&target),
         }));
         if can {
             publishable.push(target);

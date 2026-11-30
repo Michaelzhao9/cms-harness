@@ -1,5 +1,5 @@
 {#- What was changed by hand on the drafts, newest first: a fragment the workbench puts into its panel. -#}
-{%- set kinds = {"style": "改了样式", "text": "改了文字", "link": "改了链接", "remove": "删除了元素", "duplicate": "复制了一份", "earlier": "往前移了一位", "later": "往后移了一位", "add": "添加了元素", "image": "换了图片", "page": "新建了网页", "nav": "在导航里加了链接", "file": "改了源码"} %}
+{%- set kinds = {"style": "改了样式", "text": "改了文字", "link": "改了链接", "remove": "删除了元素", "duplicate": "复制了一份", "earlier": "往前移了一位", "later": "往后移了一位", "add": "添加了元素", "image": "换了图片", "page": "新建了网页", "nav": "在导航里加了链接", "file": "改了源码", "chat": "助手改的"} %}
 {%- set props = {"color": "文字颜色", "background-color": "背景颜色", "border-color": "边框颜色", "font-size": "字号", "font-weight": "粗细", "font-style": "斜体", "text-decoration-line": "下划线", "text-align": "对齐", "line-height": "行高", "letter-spacing": "字距", "border-radius": "圆角", "border-width": "边框", "padding": "内边距", "opacity": "不透明度", "box-shadow": "阴影", "translate": "位置", "width": "宽", "height": "高", "z-index": "层级", "display": "隐藏"} %}
 {%- set tiers = {"desktop": "电脑", "tablet": "平板", "mobile": "手机"} %}
 {%- set added = {"text": "文字", "rect": "矩形", "circle": "圆形", "line": "线", "button": "按钮", "image": "图片"} %}
@@ -25,6 +25,8 @@
 <span class="hand-diff"><b>{{ w.title }}</b> {{ w.path or w.new }}</span>
 {%- elif w.kind == "file" -%}
 <span class="hand-diff"><code>{{ w.file }}</code></span>
+{%- elif w.kind == "chat" -%}
+<span class="hand-diff">{{ w.label|t }}</span>
 {%- endif %}
 <span class="hand-by"><time datetime="{{ e.at|replace(' ', 'T') }}Z" data-utc>{{ e.at }} UTC</time> · {{ e.actor }}</span>
 </button>

@@ -49,11 +49,14 @@
 {% if t.changes -%}
 <div class="card changes">
 <div class="card-head"><span class="t">{{ "改动"|t }}</span><span class="sum">{{ t.changes|length }} {{ "处"|t }}</span>{% if chat.pending %}<a class="txt" href="/admin/publish">{{ "去发布"|t }}</a>{% endif %}</div>
-{% for c in t.changes %}<a class="chg" href="{{ c.href|safe }}"{% if c.n %} data-n="{{ c.n }}"{% endif %}{% if c.page %} data-page="{{ c.page|safe }}"{% endif %}>
+{#- A change that went live is taken back by the releases: said once under the last line of its write. -#}
+{% for c in t.changes %}<a class="chg" href="{{ c.href|safe }}"{% if c.n %} data-n="{{ c.n }}"{% endif %}{% if c.page %} data-page="{{ c.page|safe }}"{% endif %}{% if c.entry %} data-entry="{{ c.entry }}" data-entry-state="{{ c.entry_state }}"{% endif %}>
 {%- if c.n %}<span class="pin">{{ c.n }}</span>{% else %}<span class="pin done" title="{{ '已上线或已放弃'|t }}">{{ i.icon("check", 10) }}</span>{% endif -%}
 <span class="what"><span class="crumb">{% for x in c.crumb %}{% if not loop.first %} · {% endif %}{{ x|t }}{% endfor %}{% if c.field %} · {{ c.field }}{% endif %}</span>
 {%- if c.before %}<s>{{ c.before }}</s>{% endif %}{% if c.after %}<b>{{ c.after }}</b>{% endif %}</span>{{ i.icon("caret-right", 14) }}</a>
-{% endfor -%}
+{% if c.entry_state == "published" and (loop.last or loop.nextitem.entry != c.entry) %}<a class="txt chg-gone" href="/admin/releases">{{ "已经发布了，到发布记录里恢复"|t }}</a>
+{% endif %}
+{%- endfor -%}
 </div>
 {%- endif %}
 {% for card in t.cards %}
