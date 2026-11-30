@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 const HINT_EVERY: Duration = Duration::from_secs(60 * 60);
 /// Events already handled, by the platform's id for them: every platform sends again when an answer is slow.
 const REMEMBERED: usize = 300;
+/// How much of what went wrong is kept on a connection.
+const NOTE_CHARS: usize = 300;
 /// The largest request a platform sends for a text message, with room to spare.
 pub const MAX_BODY: usize = 1 << 20;
 
@@ -324,7 +326,12 @@ async fn handle(app: Shared, id: i64, e: Event) {
     };
     for reply in replies {
         if let Err(fault) = send(c.kind, &secret, &e.from, &e.context, &reply).await {
-            // Kept on the connection, where Settings shows it; the rest of this answer is not tried.
+            // Kept on the connection, where Settings shows it; the rest of this answer is not tried. A platform's
+            // own words are part of what went wrong, and are kept only as far as a person would read.
+            let fault = match fault {
+                Fault::Other(said) => Fault::Other(said.chars().take(NOTE_CHARS).collect()),
+                other => other,
+            };
             link::failed_call(&app, id, c.kind, &fault);
             return;
         }
