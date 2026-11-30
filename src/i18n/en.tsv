@@ -1561,7 +1561,7 @@ Telegram 说问得太频繁了，请过一会儿再试。	Telegram says it is be
 Slack 不认这个 Token：请检查是不是 xoxb- 开头的 Bot User OAuth Token，完整复制的。	Slack does not accept this token: check that it is the Bot User OAuth Token starting with xoxb-, copied whole.
 Slack 说问得太频繁了，请过一会儿再试。	Slack says it is being asked too often. Try again in a while.
 在飞书开放平台（open.feishu.cn）建一个「企业自建应用」，在「添加应用能力」里加上「机器人」。	On the Feishu Open Platform (open.feishu.cn), create a custom app (Custom App) and add the Bot capability under Add features.
-在「凭证与基础信息」里找到 App ID 和 App Secret，在「事件与回调 → 加密策略」里找到 Verification Token（Encrypt Key 设了就一起填，没设留空），填在这里。	Find the App ID and App Secret under Credentials & Basic Info, and the Verification Token under Events & Callbacks → Encryption strategy (fill in the Encrypt Key too if one is set, leave it empty if not), and enter them here.
+在「凭证与基础信息」里找到 App ID 和 App Secret，在「事件与回调 → 加密策略」里找到 Verification Token，再给 Encrypt Key 设一个值（点一下可以随机生成），都填在这里。	Find the App ID and App Secret under Credentials & Basic Info; under Events & Callbacks → Encryption strategy find the Verification Token and set an Encrypt Key (one click generates a random one); enter them all here.
 在「权限管理」里开通「读取用户发给机器人的单聊消息」和「以应用的身份发消息」。	Under Permissions, turn on “Read direct messages sent to the bot” and “Send messages as the app”.
 在「事件与回调」里选「将事件发送至开发者服务器」，请求地址填 {} ，再添加事件「接收消息」。	Under Events & Callbacks choose “Send events to the developer's server”, set the request URL to {} , then add the event “Receive messages”.
 发布应用（创建版本、申请上线），然后在飞书里找到这个机器人，把配对码发给它。	Publish the app (create a version and request release), then find the bot in Feishu and send it the pairing code.
@@ -1570,3 +1570,80 @@ Slack 说问得太频繁了，请过一会儿再试。	Slack says it is being as
 在 Event Subscriptions 里打开开关，Request URL 填 {} ，在 Subscribe to bot events 里加上 message.im，保存。	Turn on Event Subscriptions, set the Request URL to {} , add message.im under Subscribe to bot events, and save.
 在 Interactivity & Shortcuts 里打开开关，Request URL 也填 {} （「同意发布」这些按钮要用它）。	Turn on Interactivity & Shortcuts and set its Request URL to {} as well (the “Approve” buttons need it).
 在 App Home 里勾上「Allow users to send Slash commands and messages from the messages tab」，然后在 Slack 里找到这个应用，把配对码发给它。	In App Home tick “Allow users to send Slash commands and messages from the messages tab”, then find the app in Slack and send it the pairing code.
+在 developers.facebook.com/apps 点 Create App，用途选「Connect with customers through WhatsApp」，选好（或新建）你的 business portfolio，把应用建好。	At developers.facebook.com/apps click Create App, choose the use case "Connect with customers through WhatsApp", pick (or create) your business portfolio, and finish creating the app.
+打开应用的 API Setup 页（Quickstart 里点 Start using the API），选好用来发消息的号码，把它下面的 Phone number ID 填在这里（是一串数字，不是电话号码本身）。	Open the app's API Setup page (in Quickstart, click Start using the API), choose the number to send from, and enter the Phone number ID shown under it here (a string of digits, not the phone number itself).
+把 Access token 填在这里：API Setup 页上 Generate access token 得到的是临时的，很快就过期；要长期用，请到 Business Settings → System users 里建一个系统用户，把这个应用和 WhatsApp 账号分配给它，再点 Generate token（勾上 whatsapp_business_messaging 和 whatsapp_business_management）。	Enter the Access token here: the one from Generate access token on the API Setup page is temporary and expires quickly; for lasting use, go to Business Settings → System users, create a system user, assign this app and the WhatsApp account to it, then click Generate token (tick whatsapp_business_messaging and whatsapp_business_management).
+在 App settings → Basic 里找到 App secret，填在这里；Verify token 是你自己起的一串字母数字，随便起，填在这里，下一步还要再填一次。	Find the App secret under App settings → Basic and enter it here; the Verify token is a string of letters and digits you make up yourself, anything will do: enter it here, and once more in the next step.
+在应用的 Configuration 页（Use cases → Customize → Configuration）里，Callback URL 填 {} ，Verify token 填刚才起的那一串，点 Verify and save，再在下面的 webhook fields 里订阅 messages。	On the app's Configuration page (Use cases → Customize → Configuration), set Callback URL to {} , set Verify token to the string you just made up, click Verify and save, then subscribe to messages in the webhook fields below.
+WhatsApp 只让机器人在你最后一次发言后的 24 小时内回话，隔得久了要你先说一句它才能回。现在用你自己的 WhatsApp 给这个号码发消息，把配对码发给它。	WhatsApp only lets the bot answer within 24 hours of your last message; after a longer gap you have to say something first before it can reply. Now message this number from your own WhatsApp and send it the pairing code.
+Phone number ID 应该是一串数字：请从 API Setup 页上复制（不是电话号码本身）。	The Phone number ID should be a string of digits: please copy it from the API Setup page (it is not the phone number itself).
+App secret 和 Access token 对不上：请检查 App secret 是不是从同一个应用的 App settings → Basic 里完整复制的。	The App secret and the Access token do not match: please check that the App secret was copied in full from App settings → Basic of the same app.
+WhatsApp 找不到这个 Phone number ID，或者这个 Access token 管不了它：请检查是不是 API Setup 页上的 Phone number ID（不是电话号码本身）。	WhatsApp cannot find this Phone number ID, or this Access token has no access to it: please check that it is the Phone number ID from the API Setup page (not the phone number itself).
+WhatsApp 不认这个 Access token：请检查是不是完整复制的；API Setup 页上临时生成的那种很快就过期，要用系统用户（System user）生成的。	WhatsApp does not accept this Access token: please check that it was copied in full; the temporary kind generated on the API Setup page expires quickly, so use one generated for a System user.
+WhatsApp 说问得太频繁了，请过一会儿再试。	WhatsApp says it is being asked too often. Try again in a while.
+WhatsApp 没有接受（{}：{}）。	WhatsApp did not accept it ({}: {}).
+对方超过 24 小时没有在 WhatsApp 上说话了，WhatsApp 不让机器人先开口：请先给它发一句话。	The other person has not written on WhatsApp for more than 24 hours, and WhatsApp does not let the bot speak first: please send it a message first.
+在 LINE Official Account Manager（manager.line.biz）建一个官方账号，在它的设置里启用 Messaging API，按提示选一个 provider。	In LINE Official Account Manager (manager.line.biz) create an official account, enable the Messaging API in its settings, and choose a provider when asked.
+用同一个账号登录 LINE Developers Console（developers.line.biz/console），点开那个 provider 下面的 Messaging API channel：Basic settings 页上的 Channel secret，和 Messaging API 页最下面 Channel access token (long-lived) 点 Issue 得到的那一长串，都填在这里。	Log in to the LINE Developers Console (developers.line.biz/console) with the same account and open the Messaging API channel under that provider: enter here both the Channel secret from the Basic settings tab and the long string you get by clicking Issue under Channel access token (long-lived) at the bottom of the Messaging API tab.
+在 Messaging API 页的 Webhook URL 点 Edit，填 {} ，点 Update，再点 Verify（显示 Success 就对了），然后打开 Use webhook 的开关。	On the Messaging API tab, click Edit under Webhook URL, enter {} , click Update, then click Verify (Success means it is right), and turn on the Use webhook switch.
+在同一页把 Auto-reply messages 和 Greeting messages 都改成 Disabled（点 Edit 会打开 LINE Official Account Manager），不然官方账号自己会抢着回话。	On the same tab set both Auto-reply messages and Greeting messages to Disabled (clicking Edit opens LINE Official Account Manager); otherwise the official account will jump in with its own replies.
+LINE 的免费方案每月只能主动发很少的消息（在日本是 200 条），你说话后一分钟内的第一条回复不算：机器人回得慢或者一次回好几条时会用到这个额度，用完后当月只有及时的第一条回复发得出去。	LINE's free plan allows only a few unprompted messages a month (200 in Japan); the first reply within a minute of your message does not count. When the bot answers slowly or sends several messages at once it uses this allowance, and once it is used up only a prompt first reply gets through for the rest of the month.
+用手机上的 LINE 扫 Messaging API 页上的二维码，加这个官方账号为好友，把配对码发给它。	Scan the QR code on the Messaging API tab with LINE on your phone, add this official account as a friend, and send it the pairing code.
+LINE 不认这个 Channel access token：请检查是不是 Messaging API 页上 Issue 出来后完整复制的（重新 Issue 以后，旧的就失效了）。	LINE does not accept this Channel access token: please check that it was copied in full after being issued on the Messaging API tab (once reissued, the old one stops working).
+LINE 说问得太频繁了，请过一会儿再试。	LINE says it is being asked too often. Try again in a while.
+LINE 没有接受（{}：{}）。	LINE did not accept it ({}: {}).
+这个月 LINE 的主动消息额度用完了：下个月恢复，或者在 LINE Official Account Manager 里升级方案。这期间只有你说话后一分钟内的第一条回复发得出去。	This month's LINE allowance for unprompted messages is used up: it comes back next month, or you can upgrade the plan in LINE Official Account Manager. Until then only the first reply within a minute of your message gets through.
+Client ID（原 AppKey）	Client ID (formerly AppKey)
+Client Secret（原 AppSecret）	Client Secret (formerly AppSecret)
+企业ID	Corp ID
+收到了一条消息，但那边没有说是谁发的，所以没有理它：应用还没有发布（上线）时会这样。	A message came in, but the platform did not say who sent it, so it was left alone: this happens while the app is not yet published.
+在钉钉开发者后台（open-dev.dingtalk.com）的「应用开发 → 企业内部应用 → 钉钉应用」里点「创建应用」。	In the DingTalk developer console (open-dev.dingtalk.com), under App Development → Internal Apps → DingTalk Apps, click Create App.
+在应用的「凭证与基础信息」里找到 Client ID（原 AppKey）和 Client Secret（原 AppSecret），填在这里。	In the app's Credentials & Basic Info, find the Client ID (formerly AppKey) and Client Secret (formerly AppSecret) and enter them here.
+在「应用能力 → 添加应用能力」里加上「机器人」，打开机器人配置，把名称、图标这些必填的填好，「消息接收模式」选「HTTP 模式」，「消息接收地址」填 {} ，点「发布」。	Under App Capabilities → Add Capability add Robot, turn on the robot configuration, fill in the required items such as name and icon, choose HTTP mode for the message receiving mode, enter {} as the message receiving address, and click Publish.
+在「权限管理」里搜索「企业内机器人发送消息权限」，点「申请权限」。	In Permissions, search for the permission that lets an internal robot send messages and click Apply.
+在「版本管理与发布」里点「创建新版本」，发布内容里勾上机器人，可见范围里要有你自己，保存并发布（应用没发布，钉钉不说消息是谁发的，机器人就不会回话）。	In Versions & Release click Create New Version, tick the robot in what is released, make sure you are in the visible range, then save and publish (until the app is published DingTalk does not say who sent a message, so the robot will not answer).
+在钉钉的搜索框里搜这个机器人的名字，点开和它的聊天，把配对码发给它。	Search for the robot's name in DingTalk's search box, open the chat with it, and send it the pairing code.
+钉钉不认这组 Client ID 和 Client Secret：请检查是不是从「凭证与基础信息」里完整复制的。	DingTalk does not accept this Client ID and Client Secret: check that they were copied whole from Credentials & Basic Info.
+钉钉说问得太频繁了，请过一会儿再试。	DingTalk says it is being asked too often. Try again in a while.
+钉钉说这个应用还没有发消息的权限：请在应用的「权限管理」里申请「企业内机器人发送消息权限」。	DingTalk says this app may not send messages yet: apply for the internal-robot send-message permission under the app's Permissions.
+这个月调用钉钉接口的次数用完了：下个月会恢复，或者给钉钉升级版本。	This month's calls to DingTalk's API are used up: they come back next month, or upgrade your DingTalk edition.
+钉钉说这台服务器的 IP 不在应用的白名单里：请检查应用里配置的「服务器出口 IP」。	DingTalk says this server's IP is not on the app's allow-list: check the server outbound IPs set in the app.
+钉钉没有接受（{}：{}）。	DingTalk did not accept it ({}: {}).
+钉钉说找不到这个人：请检查应用的可见范围里有没有他。	DingTalk says it cannot find this person: check that they are in the app's visible range.
+在企业微信管理后台（work.weixin.qq.com）的「应用管理 → 应用 → 自建」（有的后台写作「应用与小程序」）里点「创建应用」，可见范围里要有你自己。	In the WeCom admin console (work.weixin.qq.com), under App Management → Apps → Self-built (some consoles call it Apps & Mini Programs), click Create App, and make sure you are in its visible range.
+把「我的企业 → 企业信息」里的「企业ID」，和这个应用页面上的 AgentId、Secret 填在这里。	Enter here the Corp ID from My Company → Company Info, and the AgentId and Secret from this app's page.
+在应用页面的「接收消息」里点「设置API接收」，Token 和 EncodingAESKey 各点一次「随机获取」，把这两个值也填在这里，先把这里保存好；企业微信那一页先别关。	On the app's page, under Receive Messages, click Set API Receiving; click Generate once each for Token and EncodingAESKey, enter both values here too, and save here first; do not close the WeCom page yet.
+回到企业微信那一页，URL 填 {} ，点「保存」（企业微信会当场来问一次这个地址，所以要先保存这里）。	Back on the WeCom page, enter {} as the URL and click Save (WeCom asks this address once on the spot, which is why this side has to be saved first).
+在应用页面最下面的「企业可信IP」里填上这台服务器的公网 IP（不填，企业微信不让这台服务器发消息；填好约一分钟后生效）。	At the bottom of the app's page, under Trusted IPs, enter this server's public IP (without it WeCom will not let this server send messages; it takes effect about a minute after saving).
+在企业微信的「工作台」里点开这个应用，把配对码发给它。	In WeCom's Workbench, open this app and send it the pairing code.
+EncodingAESKey 应该是 43 个字母和数字：请检查是不是完整复制的。	The EncodingAESKey should be 43 letters and digits: check that it was copied whole.
+AgentId 应该是一串数字：请检查是不是从应用页面上复制的。	The AgentId should be a string of digits: check that it was copied from the app's page.
+企业微信不认这组企业ID 和 Secret：请检查企业ID 是不是「我的企业 → 企业信息」里的那个，Secret 是不是这个应用自己的。	WeCom does not accept this Corp ID and Secret: check that the Corp ID is the one under My Company → Company Info and that the Secret is this app's own.
+企业微信说问得太频繁了，请过一会儿再试。	WeCom says it is being asked too often. Try again in a while.
+企业微信不认这台服务器的 IP：请把它填进应用页面最下面的「企业可信IP」，约一分钟后生效（企业微信的原话：{}）。	WeCom does not accept this server's IP: add it to Trusted IPs at the bottom of the app's page; it takes effect in about a minute (WeCom's own words: {}).
+企业微信说发不到这个人：请检查应用的「可见范围」里有没有他。	WeCom says it cannot deliver to this person: check that they are in the app's visible range.
+企业微信不认这个 AgentId：请检查是不是从这个应用的页面上复制的。	WeCom does not accept this AgentId: check that it was copied from this app's page.
+企业微信没有接受（{}：{}）。	WeCom did not accept it ({}: {}).
+AgentId 应该是一串数字。	The AgentId should be a string of digits.
+在 discord.com/developers/applications 点 New Application，专门为这里建一个新应用（它原有的斜杠命令会被换成这里的三个）。	At discord.com/developers/applications click New Application and create a new application just for this (its existing slash commands will be replaced by the three used here).
+左边点 Bot，在 Token 下面点 Reset Token，把得到的那一串填在这里。	Click Bot on the left, click Reset Token under Token, and paste the string you get here.
+回到 General Information，在 Interactions Endpoint URL 里填 {} ，点 Save Changes（Discord 会当场来验证这个地址，所以要先做完上一步）。	Go back to General Information, put {} into Interactions Endpoint URL and click Save Changes (Discord checks this address on the spot, so finish the previous step first).
+左边点 Installation：Installation Contexts 勾上 Guild Install，Install Link 选 Discord Provided Link，下面 Guild Install 的 Scopes 里要有 applications.commands 和 bot；复制 Install Link，在浏览器里打开，把机器人加进你自己的一个服务器。	Click Installation on the left: tick Guild Install under Installation Contexts, choose Discord Provided Link for Install Link, and make sure the Scopes for Guild Install below include applications.commands and bot; copy the Install Link, open it in a browser, and add the bot to a server of your own.
+在 Discord 里点开服务器成员列表中的这个机器人，给它发私信（它显示为离线是正常的）。这种接法听不到直接打的字：要输入 /ask 再写想说的话；/new 是开始新对话，/stop 是让它停下。	In Discord, click this bot in the server's member list and send it a direct message (it is normal for it to show as offline). Connected this way it cannot hear words typed directly: type /ask and then what you want to say; /new starts a new conversation, /stop makes it stop.
+第一次，用 /ask 把配对码发给它。	The first time, send it the pairing code with /ask.
+Discord 不认这个 Token：请检查是不是在 Bot 页点 Reset Token 得到的那一串，完整复制的。	Discord does not accept this Token: check that it is the string you got by clicking Reset Token on the Bot page, copied whole.
+Discord 说问得太频繁了，请过一会儿再试。	Discord says it is being asked too often. Try again in a while.
+Discord 没有说出这个应用的 ID 和 Public Key，请过一会儿再试。	Discord did not give this application's ID and Public Key. Try again in a while.
+Discord 没有接受（{}：{}）。	Discord did not accept it ({}: {}).
+Discord 不让机器人私信这个人：请确认机器人和你在同一个服务器里，而且你允许这个服务器的成员私信你。	Discord will not let the bot message this person directly: make sure the bot and you are in the same server, and that you allow members of that server to message you.
+在 QQ 开放平台（q.qq.com）登录并完成认证，进机器人管理端点「创建机器人」；问到「设置 AI 服务」时点「稍后连接」。	Sign in to the QQ Open Platform (q.qq.com) and complete verification, go to the bot console and click Create Bot; when asked to set up an AI service, click Connect Later.
+进这个机器人的管理页，在开发设置里找到 AppID 和 AppSecret，填在这里。	Open this bot's management page, find the AppID and AppSecret in the development settings, and enter them here.
+在「事件订阅与回调地址」里选 Webhook，回调地址填 {} （QQ 只接受 443、80、8080、8443 端口的 https 地址），再勾上单聊消息事件（C2C_MESSAGE_CREATE）。	Under Event Subscription & Callback Address choose Webhook, set the callback address to {} (QQ only accepts https addresses on ports 443, 80, 8080 or 8443), then tick the one-to-one message event (C2C_MESSAGE_CREATE).
+如果设了「服务器 IP 白名单」，把这台服务器的公网 IP 加进去；机器人还没公开时，在「内部体验号码」里加上你自己的 QQ 号。	If a server IP whitelist is set, add this server's public IP to it; while the bot is not yet public, add your own QQ number to the internal test accounts.
+QQ 规定一条消息最多回 4 次、60 分钟内有效：答案很长或来得晚时，后面的部分按「主动消息」发，你要是在机器人资料页关了主动消息就收不到。	QQ allows at most 4 replies to one message, within 60 minutes of it: when an answer is very long or comes late, the rest is sent as active messages, which you will not receive if you turned active messages off on the bot's profile page.
+在 QQ 里找到这个机器人，把配对码发给它。	Find this bot in QQ and send it the pairing code.
+QQ 不认这组 AppID 和 AppSecret：请检查是不是从机器人管理页的开发设置里完整复制的，机器人有没有被停用。	QQ does not accept this AppID and AppSecret: check that they were copied whole from the development settings on the bot's management page, and that the bot has not been disabled.
+QQ 说问得太频繁了，请过一会儿再试。	QQ says it is being asked too often. Try again in a while.
+QQ 没有给出访问凭证（{}：{}）。	QQ did not give an access token ({}: {}).
+QQ 的访问凭证过期了，下一条消息会重新取。	QQ's access token has expired; the next message fetches a new one.
+QQ 没有收下这条消息（{}：{}）。	QQ did not take this message ({}: {}).

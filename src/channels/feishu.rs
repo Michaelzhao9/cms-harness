@@ -1,9 +1,11 @@
 //! Feishu (飞书), as a custom app with a bot: Feishu sends each message to the connection's address as an event
 //! (`im.message.receive_v1`), and answers go out through the Open API with the app's tenant token.
 //!
-//! How a request is known to be Feishu's: the Verification Token inside it, always; when the app has an Encrypt
-//! Key, the request is also wrapped with it (AES-256-CBC, the key's SHA-256) and signed
-//! (`X-Lark-Signature` = SHA-256 of timestamp, nonce, key and body).
+//! How a request is known to be Feishu's: it is wrapped with the app's Encrypt Key (AES-256-CBC, the key's
+//! SHA-256), carries the Verification Token inside, and is signed (`X-Lark-Signature` = SHA-256 of timestamp,
+//! nonce, key and body). Feishu lets an app go without an Encrypt Key, and then the token inside an unsigned
+//! body is all there is: whoever once saw one request could write any other. So a key is asked for here, and a
+//! request that is not wrapped is refused.
 
 use super::hooked::{self, Answer, Asked, Event, Field, Received};
 use super::link::Outgoing;
@@ -15,17 +17,20 @@ pub const FIELDS: &[Field] = &[
     Field { name: "app_id", label: "App ID", secret: false, optional: false },
     Field { name: "app_secret", label: "App Secret", secret: true, optional: false },
     Field { name: "token", label: "Verification Token", secret: true, optional: false },
-    Field { name: "encrypt_key", label: "Encrypt Key", secret: true, optional: true },
+    Field { name: "encrypt_key", label: "Encrypt Key", secret: true, optional: false },
 ];
 
 pub const STEPS: &str = "在飞书开放平台（open.feishu.cn）建一个「企业自建应用」，在「添加应用能力」里加上「机器人」。\n\
-在「凭证与基础信息」里找到 App ID 和 App Secret，在「事件与回调 → 加密策略」里找到 Verification Token（Encrypt Key 设了就一起填，没设留空），填在这里。\n\
+在「凭证与基础信息」里找到 App ID 和 App Secret，在「事件与回调 → 加密策略」里找到 Verification Token，再给 Encrypt Key 设一个值（点一下可以随机生成），都填在这里。\n\
 在「权限管理」里开通「读取用户发给机器人的单聊消息」和「以应用的身份发消息」。\n\
 在「事件与回调」里选「将事件发送至开发者服务器」，请求地址填 {url} ，再添加事件「接收消息」。\n\
 发布应用（创建版本、申请上线），然后在飞书里找到这个机器人，把配对码发给它。";
 
 /// One message's text: Feishu takes far more, but a long answer reads better in pieces.
 const MAX_TEXT: usize = 4000;
+/// An event made longer ago than this is not heard. The time is inside what was wrapped, so nobody without the
+/// key can change it: an old request sent again stays old.
+const FRESH: i64 = 15 * 60;
 
 /// The Open API. `HC_FEISHU_API` points it elsewhere, for the tests.
 fn api() -> String {
@@ -72,26 +77,18 @@ fn open(encrypt_key: &str, sealed: &str) -> Option<Value> {
 pub fn receive(secret: &Value, asked: &Asked) -> Result<Received, u16> {
     let (token, encrypt_key) = (field(secret, "token"), field(secret, "encrypt_key"));
     let outer = asked.json().ok_or(400u16)?;
-    let v = match outer["encrypt"].as_str() {
-        Some(sealed) => {
-            if encrypt_key.is_empty() {
-                return Err(401);
-            }
-            // Signed when it says so: the timestamp, the nonce, the key and the body as it came.
-            let signature = asked.header("x-lark-signature");
-            if !signature.is_empty() {
-                let mut signed = format!("{}{}{encrypt_key}", asked.header("x-lark-request-timestamp"), asked.header("x-lark-request-nonce")).into_bytes();
-                signed.extend_from_slice(asked.body);
-                if !hooked::same(hex::encode(hooked::sha256(&signed)).as_bytes(), signature.as_bytes()) {
-                    return Err(401);
-                }
-            }
-            open(encrypt_key, sealed).ok_or(401u16)?
+    // Wrapped, always: what is sent in the clear is not taken, whoever sent it.
+    let sealed = outer["encrypt"].as_str().filter(|_| !encrypt_key.is_empty()).ok_or(401u16)?;
+    // Signed when it says so: the timestamp, the nonce, the key and the body as it came.
+    let signature = asked.header("x-lark-signature");
+    if !signature.is_empty() {
+        let mut signed = format!("{}{}{encrypt_key}", asked.header("x-lark-request-timestamp"), asked.header("x-lark-request-nonce")).into_bytes();
+        signed.extend_from_slice(asked.body);
+        if !hooked::same(hex::encode(hooked::sha256(&signed)).as_bytes(), signature.as_bytes()) {
+            return Err(401);
         }
-        // An app with an Encrypt Key sends nothing in the clear.
-        None if !encrypt_key.is_empty() => return Err(401),
-        None => outer,
-    };
+    }
+    let v = open(encrypt_key, sealed).ok_or(401u16)?;
     // The token is in every request, in one of two places by the event's format.
     let theirs = v["header"]["token"].as_str().or(v["token"].as_str()).unwrap_or_default();
     if !hooked::same(theirs.as_bytes(), token.as_bytes()) {
@@ -102,6 +99,11 @@ pub fn receive(secret: &Value, asked: &Asked) -> Result<Received, u16> {
         return Ok(Received::only(Answer::json(json!({ "challenge": v["challenge"] }))));
     }
     if v["header"]["event_type"] != "im.message.receive_v1" || v["event"]["sender"]["sender_type"] != "user" {
+        return Ok(Received::only(Answer::json(json!({}))));
+    }
+    // When the event was made, in milliseconds, as text or as a number.
+    let made = &v["header"]["create_time"];
+    if !made.as_str().and_then(|t| t.parse::<i64>().ok()).or(made.as_i64()).is_some_and(|ms| hooked::fresh(ms / 1000, FRESH)) {
         return Ok(Received::only(Answer::json(json!({}))));
     }
     let message = &v["event"]["message"];
@@ -144,42 +146,68 @@ mod tests {
     use super::*;
     use axum::http::{HeaderMap, HeaderValue};
 
-    fn asked<'a>(headers: &'a HeaderMap, body: &'a [u8]) -> Asked<'a> {
-        Asked { method: "POST", query: "", headers, body }
+    fn secret() -> Value {
+        json!({ "token": "vt-1", "encrypt_key": "ek-secret" })
+    }
+
+    /// `inner` as Feishu sends it to an app whose Encrypt Key is `key`.
+    fn wrapped(key: &str, inner: &Value) -> String {
+        let (key, iv): ([u8; 32], _) = (hooked::sha256(key.as_bytes()).try_into().unwrap(), [3u8; 16]);
+        let mut sealed = iv.to_vec();
+        sealed.extend(hooked::cbc_seal(&key, &iv, inner.to_string().as_bytes()));
+        json!({ "encrypt": base64::engine::general_purpose::STANDARD.encode(&sealed) }).to_string()
+    }
+
+    fn got(headers: &HeaderMap, body: &str) -> Result<Received, u16> {
+        receive(&secret(), &Asked { method: "POST", query: "", headers, body: body.as_bytes() })
     }
 
     fn message(token: &str, chat_type: &str, kind: &str, content: &str) -> Value {
-        json!({ "schema": "2.0", "header": { "event_id": "ev1", "token": token, "event_type": "im.message.receive_v1" },
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        json!({ "schema": "2.0", "header": { "event_id": "ev1", "token": token, "event_type": "im.message.receive_v1", "create_time": now.to_string() },
             "event": { "sender": { "sender_id": { "open_id": "ou_boss" }, "sender_type": "user" },
                 "message": { "message_id": "om_1", "chat_type": chat_type, "message_type": kind, "content": content } } })
     }
 
     #[test]
-    fn a_plain_event_is_known_by_its_token() {
-        let secret = json!({ "token": "vt-1", "encrypt_key": "" });
+    fn an_event_is_heard_when_wrapped_with_the_key_and_carrying_the_token() {
         let none = HeaderMap::new();
-        let body = message("vt-1", "p2p", "text", "{\"text\":\"把首页标题改了\"}").to_string();
-        let got = receive(&secret, &asked(&none, body.as_bytes())).unwrap();
-        assert_eq!(got.events, vec![Event { id: "om_1".into(), from: "ou_boss".into(), private: true, text: "把首页标题改了".into(), ..Default::default() }]);
-        // Another token, a group, a picture, and the address check.
-        assert_eq!(receive(&secret, &asked(&none, message("vt-2", "p2p", "text", "{}").to_string().as_bytes())), Err(401));
-        assert!(!receive(&secret, &asked(&none, message("vt-1", "group", "text", "{\"text\":\"x\"}").to_string().as_bytes())).unwrap().events[0].private);
-        let picture = receive(&secret, &asked(&none, message("vt-1", "p2p", "image", "{\"image_key\":\"k\"}").to_string().as_bytes())).unwrap();
+        let heard = got(&none, &wrapped("ek-secret", &message("vt-1", "p2p", "text", "{\"text\":\"把首页标题改了\"}"))).unwrap();
+        assert_eq!(heard.events, vec![Event { id: "om_1".into(), from: "ou_boss".into(), private: true, text: "把首页标题改了".into(), ..Default::default() }]);
+        // Another token, a group, a picture.
+        assert_eq!(got(&none, &wrapped("ek-secret", &message("vt-2", "p2p", "text", "{}"))), Err(401));
+        assert!(!got(&none, &wrapped("ek-secret", &message("vt-1", "group", "text", "{\"text\":\"x\"}"))).unwrap().events[0].private);
+        let picture = got(&none, &wrapped("ek-secret", &message("vt-1", "p2p", "image", "{\"image_key\":\"k\"}"))).unwrap();
         assert!(picture.events[0].text.is_empty() && picture.events[0].unread.len() == 1);
-        let check = json!({ "type": "url_verification", "token": "vt-1", "challenge": "say-this" }).to_string();
-        assert_eq!(receive(&secret, &asked(&none, check.as_bytes())).unwrap(), Received::only(Answer::json(json!({ "challenge": "say-this" }))));
-        assert_eq!(receive(&secret, &asked(&none, b"not json")), Err(400));
+        // The same event an hour later, or with no time on it: answered, and not heard.
+        for stale in [json!("1700000000000"), Value::Null] {
+            let mut old = message("vt-1", "p2p", "text", "{\"text\":\"x\"}");
+            old["header"]["create_time"] = stale;
+            assert!(got(&none, &wrapped("ek-secret", &old)).unwrap().events.is_empty());
+        }
+        // The address check comes wrapped too.
+        let check = json!({ "type": "url_verification", "token": "vt-1", "challenge": "say-this" });
+        assert_eq!(got(&none, &wrapped("ek-secret", &check)).unwrap(), Received::only(Answer::json(json!({ "challenge": "say-this" }))));
+        assert_eq!(got(&none, "not json"), Err(400));
     }
 
     #[test]
-    fn a_wrapped_event_is_opened_with_the_key_and_its_signature_checked() {
-        let secret = json!({ "token": "vt-1", "encrypt_key": "ek-secret" });
-        let key: [u8; 32] = hooked::sha256(b"ek-secret").try_into().unwrap();
-        let iv = [3u8; 16];
-        let inner = message("vt-1", "p2p", "text", "{\"text\":\"你好\"}").to_string();
-        let mut sealed = iv.to_vec();
-        sealed.extend(hooked::cbc_seal(&key, &iv, inner.as_bytes()));
-        let body = json!({ "encrypt": base64::engine::general_purpose::STANDARD.encode(&sealed) }).to_string();
+    fn nothing_in_the_clear_is_taken_nor_anything_wrapped_with_another_key() {
+        let none = HeaderMap::new();
+        // The right token, in the clear: whoever saw one request could write this.
+        let clear = message("vt-1", "p2p", "text", "{\"text\":\"把管理员都删了\"}");
+        assert_eq!(got(&none, &clear.to_string()), Err(401));
+        assert_eq!(got(&none, &json!({ "type": "url_verification", "token": "vt-1", "challenge": "c" }).to_string()), Err(401));
+        assert_eq!(got(&none, &wrapped("not-the-key", &clear)), Err(401));
+        // A connection kept without a key takes nothing at all.
+        let keyless = json!({ "token": "vt-1", "encrypt_key": "" });
+        let body = wrapped("", &clear);
+        assert_eq!(receive(&keyless, &Asked { method: "POST", query: "", headers: &none, body: body.as_bytes() }), Err(401));
+    }
+
+    #[test]
+    fn a_signature_that_comes_along_has_to_be_the_bodys() {
+        let body = wrapped("ek-secret", &message("vt-1", "p2p", "text", "{\"text\":\"你好\"}"));
         let sign = |body: &str| hex::encode(hooked::sha256(format!("1700000000nonce-1ek-secret{body}").as_bytes()));
         let headers = |sig: &str| {
             let mut h = HeaderMap::new();
@@ -188,14 +216,7 @@ mod tests {
             h.insert("x-lark-signature", HeaderValue::from_str(sig).unwrap());
             h
         };
-        assert_eq!(receive(&secret, &asked(&headers(&sign(&body)), body.as_bytes())).unwrap().events[0].text, "你好");
-        assert_eq!(receive(&secret, &asked(&headers(&sign("another body")), body.as_bytes())), Err(401), "a signature for something else");
-        // Sealed with another key, and sent in the clear to an app that has a key.
-        let wrong: [u8; 32] = hooked::sha256(b"not-the-key").try_into().unwrap();
-        let mut other = iv.to_vec();
-        other.extend(hooked::cbc_seal(&wrong, &iv, inner.as_bytes()));
-        let forged = json!({ "encrypt": base64::engine::general_purpose::STANDARD.encode(&other) }).to_string();
-        assert_eq!(receive(&secret, &asked(&HeaderMap::new(), forged.as_bytes())), Err(401));
-        assert_eq!(receive(&secret, &asked(&HeaderMap::new(), inner.as_bytes())), Err(401));
+        assert_eq!(got(&headers(&sign(&body)), &body).unwrap().events[0].text, "你好");
+        assert_eq!(got(&headers(&sign("another body")), &body), Err(401), "a signature for something else");
     }
 }

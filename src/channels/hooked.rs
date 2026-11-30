@@ -277,7 +277,13 @@ async fn handle(app: Shared, id: i64, e: Event) {
     let a = app.clone();
     let Some(c) = tokio::task::spawn_blocking(move || link::get(&a.read(), id)).await.ok().flatten() else { return };
     let Some(mut secret) = c.secret() else { return };
-    if !e.private || e.from.is_empty() || c.state != "on" {
+    if !e.private || c.state != "on" {
+        return;
+    }
+    if e.from.is_empty() {
+        // DingTalk, for one, does not say who wrote until the app is published: said where the admin will look.
+        let a = app.clone();
+        let _ = tokio::task::spawn_blocking(move || link::mark(&a.conn(), id, "on", "收到了一条消息，但那边没有说是谁发的，所以没有理它：应用还没有发布（上线）时会这样。")).await;
         return;
     }
     let say = |text: &str| Outgoing { text: text.to_string(), buttons: vec![] };
@@ -387,6 +393,17 @@ pub(super) fn same(a: &[u8], b: &[u8]) -> bool {
 pub(super) fn fresh(timestamp: i64, within: i64) -> bool {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     (now - timestamp).abs() <= within
+}
+
+/// Whether a signed time is recent: seconds since 1970, or milliseconds, as text. A time written some other way
+/// is let through, since the platforms that sign theirs do not say how it is written; the signature holds either
+/// way, and such a request is still known by its id.
+pub(super) fn recent(signed_time: &str) -> bool {
+    match signed_time.trim().parse::<i64>() {
+        Ok(t) if t > 100_000_000_000 => fresh(t / 1000, 15 * 60),
+        Ok(t) => fresh(t, 15 * 60),
+        Err(_) => true,
+    }
 }
 
 /// AES-256-CBC with PKCS#7 padding, as Feishu and WeCom wrap what they send.

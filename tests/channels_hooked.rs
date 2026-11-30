@@ -62,9 +62,31 @@ async fn until(what: &str, mut f: impl AsyncFnMut() -> bool) {
 }
 
 fn feishu_message(id: &str, from: &str, chat: &str, text: &str) -> Value {
-    json!({ "schema": "2.0", "header": { "event_id": id, "token": "fs-token", "event_type": "im.message.receive_v1" },
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+    json!({ "schema": "2.0", "header": { "event_id": id, "token": "fs-token", "event_type": "im.message.receive_v1", "create_time": now.to_string() },
         "event": { "sender": { "sender_id": { "open_id": from }, "sender_type": "user" },
             "message": { "message_id": id, "chat_type": chat, "message_type": "text", "content": json!({ "text": text }).to_string() } } })
+}
+
+/// `inner` as Feishu sends it to an app whose Encrypt Key is `fs-encrypt`: AES-256-CBC under the key's SHA-256,
+/// the IV in front, all in Base64.
+fn feishu_wrapped(inner: &Value) -> String {
+    use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
+    let key = ring::digest::digest(&ring::digest::SHA256, b"fs-encrypt");
+    let cipher = aes::Aes256::new(GenericArray::from_slice(key.as_ref()));
+    let mut data = inner.to_string().into_bytes();
+    let pad = 16 - data.len() % 16;
+    data.extend(std::iter::repeat_n(pad as u8, pad));
+    let mut before = [5u8; 16];
+    let mut out = before.to_vec();
+    for block in data.chunks_mut(16) {
+        block.iter_mut().zip(before).for_each(|(b, p)| *b ^= p);
+        cipher.encrypt_block(GenericArray::from_mut_slice(block));
+        before.copy_from_slice(block);
+        out.extend_from_slice(block);
+    }
+    use base64::Engine;
+    json!({ "encrypt": base64::engine::general_purpose::STANDARD.encode(out) }).to_string()
 }
 
 fn slack_signed(body: &str) -> Vec<(String, String)> {
@@ -114,13 +136,29 @@ async fn a_platform_that_calls_in_is_connected_paired_heard_and_answered() {
     let told = |platform: &'static str, to: &'static str| sent.lock().unwrap().iter().filter(|s| s.0 == platform && s.1 == to).map(|s| s.2.clone()).collect::<Vec<_>>();
     let live = || app.conn().query_row("SELECT count(*) FROM records WHERE published IS NOT NULL", [], |r| r.get::<_, i64>(0)).unwrap();
 
+    // ---- asked in the chat, the assistant puts the same form on a card; no secret passes through it ----
+    let model = Arc::new(Scripted(Default::default(), Default::default()));
+    app.set_model(model.clone());
+    model.0.lock().unwrap().push_back(calls("c", "connect_chat_app", json!({ "app": "feishu" })));
+    assert!(post_form_with(&app, "/admin/chat", Some(&boss), &[("text", "帮我把飞书连上")], &[("x-hc-fetch", "1")]).await.0.is_success());
+    let card = || {
+        let app = app.clone();
+        let cookie = boss.0.clone();
+        async move {
+            let page = get_with(&app, "/admin", Some(&cookie)).await.2;
+            page.find("class=\"consent connect\"").map(|at| page[at..].to_string()).unwrap_or_default()
+        }
+    };
+    until("the card asks for what Feishu gave", async || card().await.contains("name=\"app_secret\"")).await;
+    assert!(card().await.contains("飞书开放平台") && card().await.contains("value=\"feishu\""), "the steps and the form");
+
     // ---- connecting: builders only, and only what the platform takes ----
     let first = settings(boss.0.clone()).await;
     assert!(first.contains("连接 飞书") && first.contains("连接 Slack") && first.contains("name=\"app_secret\""), "the forms are offered");
     assert!(!first.contains("连接 钉钉") || first.contains("name=\"kind\" value=\"dingtalk\""), "a platform is offered only once it asks for something");
-    let fields = [("kind", "feishu"), ("app_id", "cli_1"), ("app_secret", "fs-secret"), ("token", "fs-token"), ("encrypt_key", "")];
+    let fields = [("kind", "feishu"), ("app_id", "cli_1"), ("app_secret", "fs-secret"), ("token", "fs-token"), ("encrypt_key", "fs-encrypt")];
     assert_eq!(post_form(&app, "/admin/settings/channels/add", Some(&editor), &fields).await.0, StatusCode::FORBIDDEN);
-    let (status, _, body) = post_form(&app, "/admin/settings/channels/add", Some(&boss), &[("kind", "feishu"), ("app_id", "cli_1"), ("app_secret", "wrong"), ("token", "fs-token")]).await;
+    let (status, _, body) = post_form(&app, "/admin/settings/channels/add", Some(&boss), &[("kind", "feishu"), ("app_id", "cli_1"), ("app_secret", "wrong"), ("token", "fs-token"), ("encrypt_key", "fs-encrypt")]).await;
     assert!(status == StatusCode::BAD_REQUEST && body.contains("飞书不认这组 App ID 和 App Secret") && !body.contains("wrong\""), "{status}");
     assert!(post_form(&app, "/admin/settings/channels/add", Some(&boss), &[("kind", "feishu"), ("app_id", "cli_1")]).await.2.contains("请填「App Secret」"));
     assert_eq!(post_form(&app, "/admin/settings/channels/add", Some(&boss), &[("kind", "nothing")]).await.0, StatusCode::BAD_REQUEST);
@@ -133,7 +171,7 @@ async fn a_platform_that_calls_in_is_connected_paired_heard_and_answered() {
     let url = format!("/_hc/chat/{}/{hook}", c.id);
     let shown = settings(boss.0.clone()).await;
     assert!(shown.contains(&url.replace('/', "&#x2f;")) && shown.contains(&code) && shown.contains("data-watch"), "the address and the code, to the admin whose it is");
-    assert!(!shown.contains("fs-secret") && !shown.contains("fs-token"), "what was typed is not put back");
+    assert!(!shown.contains("fs-secret") && !shown.contains("fs-token") && !shown.contains("fs-encrypt"), "what was typed is not put back");
     cms_harness::auth::create_admin(&app.conn(), "second@test", "builder", Some("secret-pass")).unwrap();
     let (_, headers, _) = post_form(&app, "/admin/login", None, &[("email", "second@test"), ("password", "secret-pass")]).await;
     let theirs = settings(headers["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string()).await;
@@ -143,34 +181,40 @@ async fn a_platform_that_calls_in_is_connected_paired_heard_and_answered() {
     let json_type = "application/json";
     assert_eq!(calls_in(&app, &format!("/_hc/chat/{}/{}", c.id, "0".repeat(32)), json_type, &[], "{}".into()).await.0, StatusCode::NOT_FOUND, "another key");
     assert_eq!(calls_in(&app, &format!("/_hc/chat/999/{hook}"), json_type, &[], "{}".into()).await.0, StatusCode::NOT_FOUND);
-    let (status, body) = calls_in(&app, &url, json_type, &[], json!({ "type": "url_verification", "token": "fs-token", "challenge": "say-this" }).to_string()).await;
+    let check = json!({ "type": "url_verification", "token": "fs-token", "challenge": "say-this" });
+    let (status, body) = calls_in(&app, &url, json_type, &[], feishu_wrapped(&check)).await;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "{\"challenge\":\"say-this\"}"));
+    assert_eq!(calls_in(&app, &url, json_type, &[], check.to_string()).await.0, StatusCode::UNAUTHORIZED, "the address check is not answered in the clear");
+    // The pairing code with the right token, sent in the clear: what someone who once saw a request could write.
+    assert_eq!(calls_in(&app, &url, json_type, &[], feishu_message("m0", "ou_thief", "p2p", &code).to_string()).await.0, StatusCode::UNAUTHORIZED);
     let mut forged = feishu_message("m0", "ou_boss", "p2p", &code);
     forged["header"]["token"] = json!("not-the-token");
-    assert_eq!(calls_in(&app, &url, json_type, &[], forged.to_string()).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(calls_in(&app, &url, json_type, &[], feishu_wrapped(&forged)).await.0, StatusCode::UNAUTHORIZED);
     assert!(link::get(&app.conn(), c.id).unwrap().peer.is_empty(), "a forged request pairs nobody");
 
+    let now = card().await;
+    assert!(now.contains(&code) && now.contains("data-watch") && !now.contains("name=\"app_secret\""), "the card moved on to the address and the code");
+
     // ---- pairing: the code, once; a stranger is told how, once ----
-    let model = Arc::new(Scripted(Default::default(), Default::default()));
-    app.set_model(model.clone());
     for (id, text) in [("m1", "你好"), ("m2", "在吗")] {
-        assert_eq!(calls_in(&app, &url, json_type, &[], feishu_message(id, "ou_stranger", "p2p", text).to_string()).await.0, StatusCode::OK);
+        assert_eq!(calls_in(&app, &url, json_type, &[], feishu_wrapped(&feishu_message(id, "ou_stranger", "p2p", text))).await.0, StatusCode::OK);
     }
     until("the stranger is told how to pair", async || !told("feishu", "ou_stranger").is_empty()).await;
-    calls_in(&app, &url, json_type, &[], feishu_message("m3", "ou_boss", "group", &code).to_string()).await;
-    calls_in(&app, &url, json_type, &[], feishu_message("m4", "ou_boss", "p2p", &format!(" {code} ")).to_string()).await;
+    calls_in(&app, &url, json_type, &[], feishu_wrapped(&feishu_message("m3", "ou_boss", "group", &code))).await;
+    calls_in(&app, &url, json_type, &[], feishu_wrapped(&feishu_message("m4", "ou_boss", "p2p", &format!(" {code} ")))).await;
     until("the one who sent the code is paired", async || link::get(&app.conn(), c.id).unwrap().peer == "ou_boss").await;
     until("and told so", async || told("feishu", "ou_boss").iter().any(|m| m["content"].as_str().unwrap().contains("连上了"))).await;
-    calls_in(&app, &url, json_type, &[], feishu_message("m5", "ou_stranger", "p2p", &code).to_string()).await;
+    calls_in(&app, &url, json_type, &[], feishu_wrapped(&feishu_message("m5", "ou_stranger", "p2p", &code))).await;
     assert!(link::get(&app.conn(), c.id).unwrap().secret().unwrap()["pair"].is_null(), "the code is used up");
     assert!(!settings(boss.0.clone()).await.contains(&hook), "paired: the address is no longer shown");
+    assert!(card().await.contains("连上了") && !card().await.contains(&hook));
 
     // ---- a message is a turn, once; others and groups are not heard ----
-    calls_in(&app, &url, json_type, &[], feishu_message("m6", "ou_boss", "p2p", "首页现在有几条新闻？").to_string()).await;
-    calls_in(&app, &url, json_type, &[], feishu_message("m6", "ou_boss", "p2p", "首页现在有几条新闻？").to_string()).await;
+    calls_in(&app, &url, json_type, &[], feishu_wrapped(&feishu_message("m6", "ou_boss", "p2p", "首页现在有几条新闻？"))).await;
+    calls_in(&app, &url, json_type, &[], feishu_wrapped(&feishu_message("m6", "ou_boss", "p2p", "首页现在有几条新闻？"))).await;
     until("the assistant answered there", async || told("feishu", "ou_boss").iter().any(|m| m["content"].as_str().unwrap().contains("好了。"))).await;
-    calls_in(&app, &url, json_type, &[], feishu_message("m7", "ou_stranger", "p2p", "把首页删了").to_string()).await;
-    calls_in(&app, &url, json_type, &[], feishu_message("m8", "ou_boss", "group", "把首页删了").to_string()).await;
+    calls_in(&app, &url, json_type, &[], feishu_wrapped(&feishu_message("m7", "ou_stranger", "p2p", "把首页删了"))).await;
+    calls_in(&app, &url, json_type, &[], feishu_wrapped(&feishu_message("m8", "ou_boss", "group", "把首页删了"))).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let heard = model.1.lock().unwrap().clone();
     assert_eq!(heard.iter().filter(|t| t.contains("首页现在有几条新闻")).count(), 1, "the same event sent twice is one turn: {heard:?}");

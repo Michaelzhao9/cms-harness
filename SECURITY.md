@@ -181,6 +181,49 @@ both are tested against stand-ins that speak the documented protocols.
 - Disconnecting stops the worker, forgets the credentials and clears that conversation. Removing the admin's
   account silences their connections.
 
+### Platforms that call in (Feishu, DingTalk, WeCom, Slack, Discord, WhatsApp, LINE, QQ)
+
+These platforms send each message to an address of the environment's own, `/_hc/chat/<connection>/<key>`. It is
+the one way into the assistant that is open to the internet with no session: a forged message there would be a
+message from an admin. None of these has been connected to the real service by a person yet; each is tested
+against requests built as the platform documents them.
+
+- **The address.** The key is 128 random bits, compared in constant time; a wrong key, a connection that is gone
+  or turned off, or a kind that does not call in is "not found", before the platform's code sees anything. The
+  connection's row is read again for every request and every event. In separate-address mode it answers on the
+  site's address. The shield counts it with the environment's own paths (a bound per address, no user-agent
+  rule: platforms call with library user agents). The body is read up to 1 MB.
+- **Whose request it is**, checked before anything is paired or said to the assistant, in constant time:
+
+  | Platform | What is checked | Against an old request sent again |
+  |---|---|---|
+  | Feishu | The request must be wrapped with the app's Encrypt Key (AES-256-CBC) and carry the Verification Token inside; `X-Lark-Signature` over the raw body when it comes | The event's own time, inside what was wrapped: 15 minutes |
+  | Slack | HMAC-SHA256 of `v0:<time>:<raw body>` with the signing secret | The signed time: 5 minutes |
+  | WhatsApp | `X-Hub-Signature-256`, HMAC-SHA256 of the raw body with the App Secret | The message's time, in the signed body: 15 minutes |
+  | LINE | `X-Line-Signature`, HMAC-SHA256 of the raw body with the channel secret | The event's time, in the signed body: 15 minutes |
+  | WeCom | SHA-1 over token, time, nonce and the sealed text; then AES-256-CBC with the EncodingAESKey, and the corp id inside must be this one | The message's time, inside what was sealed: 15 minutes |
+  | Discord | Ed25519 over time and raw body, with the application's public key | The signed time: 15 minutes |
+  | QQ | Ed25519 over time and raw body, with the key made from the AppSecret | The signed time: 15 minutes |
+  | DingTalk | HMAC-SHA256 of `<time>\n<secret>` with the app's secret. **The body is not signed** (DingTalk's design) | The signed time: 5 minutes (DingTalk allows an hour) |
+
+  Feishu lets an app run without an Encrypt Key, where a token inside an unsigned body is all there is; that mode
+  is not accepted here, and a request in the clear is refused. DingTalk is the weaker one that remains: whoever
+  captures one request's two headers can send any message as that robot for the next five minutes, so TLS and the
+  key in the address are what stand in front of it. Events are also known by the platform's id for them (the last
+  300 per connection, in memory): after a restart the time limits above are what holds.
+- **Address checks** (the platform asking the address to say a word back) are answered only after the same
+  check, as `text/plain` or JSON, never as a page.
+- **Who is heard.** The first person to send the bot the pairing code (64 random bits, shown only to the admin
+  who made the connection, compared in constant time, used once) in a one-to-one chat. Everyone else is ignored,
+  and so is anything said in a group or by another bot; a button counts only from the paired person. A stranger
+  is told at most once an hour that the bot is not paired.
+- **Credentials** are sealed like the others, never put back into a page, a tool result or the model's context,
+  and never part of an error. Outbound calls go only to each platform's own API host, without following
+  redirects; the one address a platform hands back (DingTalk's reply address) is used only on DingTalk's host.
+- **Text only.** A picture or a file sent on these platforms is named to the assistant as something it could not
+  read; nothing is fetched.
+- What an answer may pass through: the platform's servers, as with WeChat and Telegram above.
+
 ## Members (the website's visitors)
 
 - Members are a separate table with separate sessions (`hc_member`, `HttpOnly`, `SameSite=Lax`). A member session grants
