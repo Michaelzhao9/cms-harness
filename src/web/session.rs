@@ -160,6 +160,21 @@ pub fn from_cookie(conn: &Connection, headers: &HeaderMap) -> Option<AdminUser> 
     cookie_values(headers, COOKIE).iter().find_map(|t| from_token(conn, t))
 }
 
+/// Whether the request comes from a phone, by what the browser says of itself.
+fn phone(headers: &HeaderMap) -> bool {
+    headers.get("sec-ch-ua-mobile").is_some_and(|v| v == "?1") || headers.get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).is_some_and(|ua| ua.contains("Mobi"))
+}
+
+/// The admin as this device shows them the back office. On a phone the conversation is the bar at the bottom of
+/// the screen, never a column: there is no side to dock it to, and a column would be a screen of its own between
+/// the admin and the page they opened. Folded to its round button, it stays as they left it.
+fn on_this_device(mut user: AdminUser, headers: &HeaderMap) -> AdminUser {
+    if phone(headers) && user.prefs["chat"] != "mini" {
+        user.prefs["chat"] = serde_json::json!("floating");
+    }
+    user
+}
+
 /// `from_cookie` for a request: asked on a connection that only reads, so anyone sending cookies at `/admin`
 /// makes no writer wait; a request with no session cookie asks the database nothing. Only an expired session
 /// (to delete it) takes the writer.
@@ -170,12 +185,12 @@ pub fn current(app: &crate::App, headers: &HeaderMap) -> Option<AdminUser> {
     }
     let read = app.read();
     if read.is_writer() {
-        return tokens.iter().find_map(|t| from_token(&read, t));
+        return tokens.iter().find_map(|t| from_token(&read, t)).map(|u| on_this_device(u, headers));
     }
     let found = tokens.iter().find_map(|t| lookup(&read, t));
     drop(read);
     match found {
-        Some((user, true)) => Some(user),
+        Some((user, true)) => Some(on_this_device(user, headers)),
         Some((user, false)) => {
             logout(&app.conn(), &user.token_hash);
             None

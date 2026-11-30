@@ -1085,3 +1085,33 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
   .cfg .editor .fields > .fd { grid-template-columns: 1fr; }
   .menu .sheet-pop { width: min(320px, calc(100vw - 36px)); }
 }
+/* On a phone the conversation is the bar at the bottom (`session::on_this_device`): a thumb's reach, the page
+   above it, and room under the page so its last line is not behind the bar. */
+@media (max-width: 860px) {
+  .chat-floating .chat { left: 50%; bottom: calc(10px + env(safe-area-inset-bottom, 0px)); width: calc(100vw - 20px); }
+  .chat-floating .chat.open .log { max-height: min(60vh, 520px); padding: 2px 16px 16px; }
+  .chat-floating .composer { height: 56px; }
+  :is(.chat-floating, .chat-mini) > .main { margin-bottom: calc(88px + env(safe-area-inset-bottom, 0px)); }
+  .chat-mini .chat { right: 14px; bottom: calc(14px + env(safe-area-inset-bottom, 0px)); }
+  .chat button[value='docked'] { display: none !important; }
+}
+/* The workbench's bar on a phone: its controls on one row, the address under them, nothing cut off or broken
+   into one character a line; the pen for editing by hand stands clear of the conversation's bar. */
+@media (max-width: 860px) {
+  .bar.tools { flex-wrap: wrap; gap: 4px 6px; padding: 6px 10px; }
+  .bar.tools > * { flex-shrink: 0; white-space: nowrap; }
+  .bar.tools .address { order: 9; flex: 1 1 100%; max-width: none; margin: 0 0 2px; }
+  .chat-floating .pen { right: 14px; bottom: calc(80px + env(safe-area-inset-bottom, 0px)); }
+  .chat-floating .navigator { bottom: calc(84px + env(safe-area-inset-bottom, 0px)); }
+}
+@media (max-width: 860px) {
+  .bar.tools { flex-shrink: 0; }
+  /* Over a page of text, glass lets the text through and the two read as one: on a phone the bar is solid. */
+  .chat-floating .composer { background: #fff; backdrop-filter: none; }
+}
+@media (max-width: 860px) {
+  /* The Environment page's rows: the name on its own line, what can be done with it in one row under it. */
+  .env .went li { gap: 6px 12px; }
+  .env .went li > .grow { flex: 1 1 100%; }
+  .env .went li > .kind { min-width: 0; margin-left: auto; }
+}

@@ -175,6 +175,11 @@ pub async fn admin_session(app: &Shared, role: &str) -> (String, String) {
     (cookie, csrf)
 }
 
+/// GET as a signed-in admin's browser that calls itself `agent` (its `User-Agent`); the body as text.
+pub async fn get_as(app: &Shared, path: &str, cookie: &str, agent: &str) -> (StatusCode, HeaderMap, String) {
+    send_text(app, Request::get(path).header(header::COOKIE, cookie).header(header::USER_AGENT, agent).body(axum::body::Body::empty()).unwrap()).await
+}
+
 /// GET with an optional `Cookie` header; the body as text.
 pub async fn get_with(app: &Shared, path: &str, cookie: Option<&str>) -> (StatusCode, HeaderMap, String) {
     let mut req = Request::get(path);
