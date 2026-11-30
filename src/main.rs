@@ -19,7 +19,7 @@
 //! most; 0 for none, and everything shares the one writer),
 //! HC_ADMIN_ORIGIN (the admin's own origin, or `off`; overrides Settings → Address),
 //! HC_END_SUBDOMAINS (1: every surface at its own subdomain, 0: under the site's address; overrides Settings → Address),
-//! HC_SECRET_KEY (32 bytes, base64: what Outside services' keys are encrypted with; unset, `secret.key` in the data folder),
+//! HC_SECRET_KEY (32 bytes, base64: what the secrets saved in settings are encrypted with; unset, `secret.key` in the data folder),
 //! HC_TLS (`auto`: HTTPS by the program itself on HC_HTTPS_PORT 443 and HC_HTTP_PORT 80, certificates from Let's
 //! Encrypt; HC_ACME_EMAIL for its notices, HC_ACME_DIRECTORY `staging` or another ACME server, HC_ACME_ROOT a root
 //! to trust for it).
@@ -342,6 +342,11 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
         eprintln!("外部服务的密钥没有绑定到主机上：{e}");
     }
     let model = cms_harness::llm::effective(&app.conn());
+    // A saved key that does not open here is said at start, not left to look like a model without a key.
+    let sealed = "SELECT api_key_sealed IS NOT NULL FROM llm_settings WHERE id = 1";
+    if model.as_ref().is_some_and(|s| s.api_key.is_none()) && app.conn().query_row(sealed, [], |r| r.get::<_, bool>(0)).unwrap_or(false) {
+        eprintln!("对话模型的密钥{}请到后台的设置里把密钥重新填一遍。", cms_harness::services::LOST);
+    }
     if let Some(settings) = model {
         app.set_model(settings.client(&app.data_dir));
     }

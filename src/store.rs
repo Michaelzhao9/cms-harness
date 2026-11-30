@@ -159,6 +159,13 @@ pub fn setup(conn: Connection) -> anyhow::Result<Connection> {
     conn.execute_batch(crate::hand::SCHEMA)?;
     // These two make their tables when first used; made here as well, every database has every table (`convert`).
     crate::llm::ensure_table(&conn).map_err(|e| anyhow::anyhow!(e))?;
+    // Secrets the settings pages save are kept sealed (`services::seal_own`), each in a column of its own: the
+    // column an older version wrote, and reads, is left as it was.
+    for (table, column) in [("llm_settings", "api_key_sealed"), ("web_search", "api_key_sealed"), ("hooks", "url_sealed"), ("hooks", "secret_sealed")] {
+        if !conn.has_column(table, column)? {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
+        }
+    }
     crate::skills::ensure_tables(&conn).map_err(|e| anyhow::anyhow!(e))?;
     crate::routes::backfill(&conn).map_err(|e| anyhow::anyhow!(e))?;
     conn.unlock()?;

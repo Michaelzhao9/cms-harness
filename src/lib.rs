@@ -87,10 +87,14 @@ pub struct App {
     pub env_end_subdomains: OnceLock<bool>,
     /// surfaces on subdomains as saved in Settings → Address, as last read (`ends::on_subdomains`).
     pub end_subdomains: cache::Recent<bool>,
+    /// Where the change feed is, as last read: what every open stream asks before it looks for itself (`api`).
+    pub feed_at: cache::Recent<i64>,
     /// The shield: who is asking how often, and the settings that decide what they get.
     pub shield: shield::Shield,
     /// The functions (by address) whose last run wrote: they go straight to the writer. The rest start on a reader.
     pub fn_writes: Mutex<std::collections::HashSet<String>>,
+    /// The client addresses with a function run at the writer, or waiting for their turn at one (`web::func`).
+    pub fn_turns: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// How many function runs wait for an outside service now (`func::OnReader`).
     pub service_waits: std::sync::atomic::AtomicUsize,
 }
@@ -105,6 +109,8 @@ impl App {
         // One for each core, four at least and eight at most: each is a connection the database keeps open, with a
         // cache of its own, and on a small server a slow render must not hold up every other page.
         let max = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(4, 8);
+        // Where the server's own key is, for the parts that seal a secret with only a connection in hand.
+        services::home(&data_dir);
         let readers = Readers { open: conn.readers(), pool: Mutex::new(Pool { idle: vec![], made: 0, max }), back: Condvar::new() };
         Arc::new(App {
             readers,
@@ -123,10 +129,12 @@ impl App {
             chatgpt: Mutex::default(),
             cache: cache::Cache::default(),
             fn_writes: Mutex::default(),
+            fn_turns: Mutex::default(),
             service_waits: Default::default(),
             admin_origin: Default::default(),
             env_end_subdomains: OnceLock::new(),
             end_subdomains: Default::default(),
+            feed_at: Default::default(),
         })
     }
 

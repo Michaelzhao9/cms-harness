@@ -52,20 +52,26 @@
 {% if card.kind == "request" %}
 <div class="consent">
 <p class="q">{{ "助手申请发布"|t }} #{{ card.id }}{{ "："|t }}{{ card.note }}</p>
-<ul class="went">{% for x in card.targets %}<li><code>{{ x }}</code></li>{% endfor %}</ul>
+{% if card.outside %}<p class="small">{{ "这次对话读过外面来的内容（"|t }}{% for s in card.outside %}{% if not loop.first %}{{ "、"|t }}{% endif %}{{ s|t }}{% endfor %}{{ "），所以这次发布请你点一下同意。"|t }}</p>
+{% elif card.others %}<p class="small">{{ "要发布的东西里，有不是助手在这次对话里改的，所以这次发布请你点一下同意。"|t }}</p>{% endif %}
+<ul class="went">{% for l in card.lines %}<li><a class="txt" href="{{ l.href|safe }}">{% for x in l.crumb %}{% if not loop.first %} · {% endif %}{{ x|t }}{% endfor %}</a></li>{% endfor %}</ul>
 {% if card.state == "pending" %}
 <form method="post" action="/admin/requests/{{ card.id }}/approve"><input type="hidden" name="csrf" value="{{ csrf }}">
 <button class="btn" type="submit">{{ "同意发布"|t }}</button>
-<button class="btn2" type="submit" name="keep" value="1">{{ "同意，并且这次对话里以后都直接发布"|t }}</button></form>
-<form method="post" action="/admin/requests/{{ card.id }}/decline"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="txt" type="submit">{{ "不要"|t }}</button></form>
+{% if not card.outside and not chat.approval and not chat.always %}<button class="btn2" type="submit" name="keep" value="1">{{ "同意，并且这次对话里以后都直接发布"|t }}</button>{% endif %}</form>
+<form method="post" action="/admin/requests/{{ card.id }}/decline"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="txt" type="submit">{{ "先不发布"|t }}</button></form>
 {% elif card.state == "approved" %}<p class="by">{{ "已同意并发布。"|t }}</p>
 {% elif card.state == "declined" %}<p class="by">{{ "没有同意，改动还是草稿。"|t }}</p>
 {% elif card.state == "void" %}<p class="by">{{ "草稿在申请以后又改过，这张申请作废了。"|t }}</p>
 {% else %}<p class="by">{{ "没人处理，已经过期。"|t }}</p>{% endif %}
 </div>
 {% else %}
-<div class="consent done"><p class="q">{{ "已直接发布"|t }}{{ "，依据："|t }}{{ card.basis }}</p>
-<a class="txt" href="/admin/releases">{{ "看这次发布"|t }}</a></div>
+<div class="consent done"><p class="q">{{ "已直接发布"|t }}{{ "，依据："|t }}{{ card.basis|t }}</p>
+<ul class="went">{% for l in card.lines %}<li><a class="txt" href="{{ l.href|safe }}">{% for x in l.crumb %}{% if not loop.first %} · {% endif %}{{ x|t }}{% endfor %}</a></li>{% endfor %}</ul>
+{% if card.undone is none %}<form method="post" action="/admin/chat/undo/{{ card.release }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+<button class="btn2" type="submit">{{ "撤回这次发布"|t }}</button><a class="txt" href="/admin/releases">{{ "看这次发布"|t }}</a></form>
+{% else %}<p class="by">{{ "已撤回，线上回到了这次发布之前的样子。"|t }}{% if card.undone %}{{ "之后又改过的没有动："|t }}{{ card.undone|join("、") }}{% endif %}</p>{% endif %}
+</div>
 {% endif %}
 {% endfor %}
 {% if t.question -%}
@@ -78,11 +84,14 @@
 {%- endif %}
 {% if t.error %}<p class="note bad" role="alert">{{ t.error|t }}</p>{% endif %}
 {% if t.stopped %}<p class="stopped">{{ "已停下。说一声“继续”可以接着做。"|t }}</p>{% endif %}
-{% if t.ok and (t.steps or t.replies) %}<p class="ok">{{ i.icon("check", 14) }}{{ "这一轮做完了"|t }}{% if t.changes %}{% if t.published %}{{ "，已经上线"|t }}{% elif t.asked %}{{ "，改动等你同意后上线"|t }}{% else %}{{ "，改动都是草稿，发布后访客才看得到"|t }}{% endif %}{% endif %}{{ "。"|t }}</p>{% endif %}
+{% if t.ok and (t.steps or t.replies) %}<p class="ok">{{ i.icon("check", 14) }}{{ "这一轮做完了"|t }}{% if t.changes %}{% if t.published %}{{ "，已经上线"|t }}{% elif t.undone %}{{ "，发布已撤回"|t }}{% elif t.asked %}{{ "，改动等你同意后上线"|t }}{% else %}{{ "，改动都是草稿，发布后访客才看得到"|t }}{% endif %}{% endif %}{{ "。"|t }}</p>{% endif %}
 </div>
 {%- endfor %}
 {%- endif %}
-{#- A standing approval, under the latest turn where it is seen. -#}
+{#- What the admin agreed to beforehand, under the latest turn where it is seen: this conversation's standing
+    approval, else their account's setting. And when it does not hold just now. -#}
 {% if chat.approval %}<form class="standing" data-standing method="post" action="/admin/chat/approval/revoke"><input type="hidden" name="csrf" value="{{ csrf }}">
-<span>{{ "这次对话里，助手改完的直接发布。"|t }}{% if chat.approval.via == "words" %}{{ "依据你说的「"|t }}{{ chat.approval.said }}{{ "」"|t }}{% endif %}</span>
-<button class="txt" type="submit">{{ "收回"|t }}</button></form>{% endif %}
+<span>{{ "这次对话里，助手改完的直接发布。"|t }}{% if chat.approval.via == "words" %}{{ "依据你说的「"|t }}{{ chat.approval.said }}{{ "」"|t }}{% endif %}{% if chat.outside %}{{ "不过这次对话读过外面来的内容，发布会先问你。"|t }}{% endif %}</span>
+<button class="txt" type="submit">{{ "收回"|t }}</button></form>
+{% elif chat.always %}<div class="standing"><span>{{ "你在设置里打开了「对话做完直接发布」：助手在这次对话里改的，做完就上线。"|t }}{% if chat.outside %}{{ "不过这次对话读过外面来的内容，发布会先问你。"|t }}{% endif %}</span>
+<a class="txt" href="/admin/settings#s-look">{{ "去设置"|t }}</a></div>{% endif %}

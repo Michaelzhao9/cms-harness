@@ -76,6 +76,12 @@ function setMode(m, focus) {
   if (focus && m !== 'mini') setTimeout(() => ask?.focus(), 0);
 }
 
+// A surface in the nav folds on its own (<details>); this only remembers how the admin left it. Saved on the
+// click, not on `toggle`, which also fires for one that comes open with the page.
+for (const d of $$('.nav details[data-end]')) {
+  $('summary', d).addEventListener('click', () => send('/admin/prefs', form({ end: d.dataset.end, fold: d.open ? 'closed' : 'open' })).catch(() => {}));
+}
+
 function openLog(open) {
   chat?.classList.toggle('open', open && log && log.children.length > 0 && !!log.textContent.trim());
 }
@@ -181,8 +187,8 @@ document.addEventListener('submit', async (e) => {
   if (log?.contains(f) && f.action.endsWith('/admin/chat')) {
     e.preventDefault();
     sendMessage(new FormData(f, e.submitter));
-  } else if ((log?.contains(f) || f.matches('[data-standing]')) && /\/admin\/(requests\/\d+\/(approve|decline)|chat\/approval\/revoke)$/.test(f.action)) {
-    // A request's yes or no, or taking back a standing approval: the log is drawn again with the outcome.
+  } else if ((log?.contains(f) || f.matches('[data-standing]')) && /\/admin\/(requests\/\d+\/(approve|decline)|chat\/approval\/revoke|chat\/undo\/\d+)$/.test(f.action)) {
+    // A request's yes or no, taking back a standing approval or a direct publish: the log is drawn again with the outcome.
     e.preventDefault();
     const body = new FormData(f, e.submitter);
     body.set('csrf', csrf);

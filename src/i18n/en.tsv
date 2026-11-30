@@ -1453,3 +1453,37 @@ Claude Code 报了错。	Claude Code reported an error.
 写不进 Claude Code。	Could not write to Claude Code.
 写不进 Claude Code：{}	Could not write to Claude Code: {}
 没有要说的话。	There is nothing to say.
+还没用上的内容	Not used yet
+{}的内容	Content of {}
+没有这个端。	There is no such surface.
+{} 的密钥解不开了：它是用另一台服务器的 secret.key 加密保存的，数据库搬到这里时没有带上那个文件。请把密钥重新填一遍。	{}: the saved key no longer opens. It was encrypted with another server's secret.key, and that file did not come along when the database was moved here. Enter the key again.
+{} 的密钥解不开了：它是用另一台服务器的 secret.key 加密保存的，数据库搬到这里时没有带上那个文件。请到 设置 → 联网搜索 把密钥重新填一遍。	{}: the saved key no longer opens. It was encrypted with another server's secret.key, and that file did not come along when the database was moved here. Enter the key again in Settings → Web search.
+这个去处的地址解不开了：它是用另一台服务器的 secret.key 加密保存的，数据库搬到这里时没有带上那个文件。请删掉它，再加一次。	This destination's address no longer opens. It was encrypted with another server's secret.key, and that file did not come along when the database was moved here. Delete it and add it again.
+还不知道数据目录在哪里，密钥没法加密保存。	The data folder is not known yet, so the key cannot be saved encrypted.
+先不发布	Not now
+撤回这次发布	Take this publish back
+已撤回，线上回到了这次发布之前的样子。	Taken back: the live site is as it was before this publish.
+之后又改过的没有动：	 Changed again since, so left as they are: 
+，发布已撤回	, and the publish was taken back
+不过这次对话读过外面来的内容，发布会先问你。	 But this conversation has read content from outside, so it asks you before publishing.
+去设置	Open Settings
+对话做完直接发布	Publish directly when the chat is done
+打开以后，助手在一次对话里改的东西做完就上线，不再每次等你点同意；别处等着发布的不会跟着上线。对话里读过外面来的内容（网页、访客或会员写的东西）时，还是先问你。每次直接发布都能在对话里撤回。只管你自己的对话。	When on, what the assistant changes in a conversation goes live as soon as it is done, without waiting for your yes each time; nothing else that waits to be published goes with it. Once a conversation has read content from outside (web pages, what visitors or members wrote), it still asks you first. Every direct publish can be taken back in the chat. It applies to your own conversations only.
+每次问我	Ask me each time
+直接发布	Publish directly
+这次对话读过外面来的内容（	This conversation has read content from outside (
+），所以这次发布请你点一下同意。	), so please approve this publish yourself.
+、	, 
+要发布的东西里，有不是助手在这次对话里改的，所以这次发布请你点一下同意。	Some of what would be published was not changed by the assistant in this conversation, so please approve this publish yourself.
+网上的内容	content from the web
+访客、会员或网站函数写进来的内容	content written by visitors, members or the site's functions
+会员资料	member details
+网站函数的运行记录	the log of the site's functions
+你在预览里选中的页面文字	text you picked on a page in the preview
+别的对话读了外面的内容以后留下、还没处理的草稿	drafts another conversation left after reading content from outside, not dealt with yet
+管理员的原话「{}」	the admin's own words “{}”
+管理员点了「这次对话里以后都直接发布」	the admin chose “publish directly for the rest of this conversation”
+管理员在设置里打开了「对话做完直接发布」	the admin turned on “Publish directly when the chat is done” in Settings
+你在设置里打开了「对话做完直接发布」：助手在这次对话里改的，做完就上线。	You turned on “Publish directly when the chat is done” in Settings: what the assistant changes in this conversation goes live when it is done.
+{}（{} 条记录）	{} ({} records)
+没有这个文件。	No such file.

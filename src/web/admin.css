@@ -72,6 +72,16 @@ input[type='email'], input[type='password'], input[type='text'], input:not([type
 .nav .group > summary > .icon:last-child { flex-shrink: 0; color: var(--muted); transition: transform .15s ease; transform: rotate(-90deg); }
 .nav .group[open] > summary > .icon:last-child { transform: none; }
 .nav .group .sub .num { margin-left: auto; }
+/* A surface folds open to the content it uses: its name is a link, the caret at the end of its row folds. */
+.nav .surface { position: relative; flex-shrink: 0; display: flex; flex-direction: column; gap: 2px; }
+.nav .surface > .item { padding-right: 40px; }
+.nav .surface > details > summary { position: absolute; top: 2px; right: 2px; width: 32px; height: 32px; display: flex; align-items: center; justify-content: center;
+  border-radius: 8px; color: var(--muted); list-style: none; cursor: pointer; }
+.nav .surface > details > summary::-webkit-details-marker { display: none; }
+.nav .surface > details > summary:hover { background: rgba(0, 0, 0, .05); color: #000; }
+.nav .surface > details > summary > .icon { transition: transform .15s ease; transform: rotate(-90deg); }
+.nav .surface > details[open] > summary > .icon { transform: none; }
+.nav .surface > details > .views { gap: 2px; margin-top: 0; }
 
 /* Collapsed: an icon rail. Labels stay for screen readers. */
 .collapsed .nav { flex-basis: 56px; align-items: center; gap: 4px; padding: 14px 0 12px; }
@@ -136,11 +146,12 @@ input[type='email'], input[type='password'], input[type='text'], input:not([type
 .ask .q, .consent .q { font-weight: 500; line-height: 1.6; }
 /* A publish request, or what a publish under a standing approval came to: a card like the change list's. */
 .consent { padding: 12px 14px; border: 1px solid var(--rule); border-radius: 14px; background: #fff; }
-.consent form { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; }
+.consent form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; }
 .consent .went li { padding: 4px 0; font-size: 13px; }
 .consent.done .q { font-weight: 400; color: var(--ink-2); }
 .standing { display: flex; align-items: center; gap: 8px; padding: 8px 14px; font-size: 13px; color: var(--ink-2); border-bottom: 1px solid var(--hair); }
 .standing span { flex-grow: 1; }
+.standing .txt { flex-shrink: 0; white-space: nowrap; }
 .opts { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; }
 .opt { height: 34px; padding: 0 14px; border: 1px solid var(--rule); border-radius: 8px; background: #fff; font-size: 14px; }
 .opt:hover { border-color: var(--ink); }

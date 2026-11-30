@@ -283,3 +283,158 @@ async fn the_nav_follows_the_sites_sections_and_folds() {
     let (_, _, page) = get_with(&app, "/admin", Some(&cookie)).await;
     assert!(!page.contains("class=\"group\""), "{page}");
 }
+
+/// A school: the site, a students' and a teachers' surface. Lessons are used by both surfaces, grades only by a
+/// teachers' function, news by the site's home page, and the archive by nothing.
+fn school(app: &cms_harness::Shared) {
+    let field = json!([{ "name": "title", "title": "名称", "type": "text" }]);
+    for (name, title) in [("lessons", "课程"), ("grades", "成绩"), ("news", "校园新闻"), ("archive", "旧档案")] {
+        ok(app, &builder(), "create_collection", json!({ "name": name, "title": title, "public_read": true, "fields": field, "note": "建" }));
+    }
+    for (name, title) in [("student", "学生端"), ("teacher", "老师端")] {
+        ok(app, &builder(), "set_end", json!({ "name": name, "title": title, "note": "建" }));
+    }
+    for (path, content) in [
+        ("index.html", "{% for n in collection('news') %}{{ n.title }}{% endfor %}"),
+        ("student/index.html", "{% for l in collection('lessons') %}{{ l.title }}{% endfor %}"),
+        ("teacher/index.html", "{% for l in collection(\"lessons\") %}{{ l.title }}{% endfor %}"),
+        ("teacher/_fn/grades.js", "export default () => db.aggregate('grades', {})"),
+    ] {
+        ok(app, &builder(), "write_site_file", json!({ "path": path, "content": content, "note": "写" }));
+    }
+    publish_all(app);
+}
+
+/// The part of `page` from surface `title`'s row to the end of what folds under it.
+fn under<'a>(page: &'a str, title: &str) -> &'a str {
+    let row = &page[..page.find(&format!(">{title}<")).unwrap_or_else(|| panic!("no {title} in {page}"))];
+    let start = row.rfind("<div class=\"surface\">").unwrap_or_else(|| panic!("{title} does not fold: {page}"));
+    let rest = &page[start..];
+    &rest[..rest.find("</details>\n</div>").unwrap_or_else(|| panic!("{rest}"))]
+}
+
+#[tokio::test]
+async fn each_surface_folds_open_to_the_content_its_files_use() {
+    let app = app();
+    school(&app);
+    let (cookie, _) = admin_session(&app, "builder").await;
+    let (_, _, page) = get_with(&app, "/admin/settings", Some(&cookie)).await;
+    assert_clean(&page);
+    // Used by a surface's function only: under that surface, not under the site.
+    assert!(under(&page, "老师端").contains("href=\"/admin/c/grades\""), "{page}");
+    assert!(!under(&page, "学生端").contains("/admin/c/grades") && !under(&page, "网站").contains("/admin/c/grades"), "{page}");
+    // Used by two surfaces: under both.
+    assert!(under(&page, "老师端").contains("/admin/c/lessons") && under(&page, "学生端").contains("/admin/c/lessons"), "{page}");
+    assert!(under(&page, "网站").contains("/admin/c/news") && !under(&page, "老师端").contains("/admin/c/news"), "{page}");
+    // Used by none: in the last section, marked, and only there.
+    assert_eq!(page.matches("/admin/c/archive").count(), 1, "{page}");
+    let rest = &page[page.find(">还没用上的内容<").expect("the last section")..];
+    assert!(rest.contains("class=\"item unused\" href=\"/admin/c/archive\""), "{rest}");
+    assert!(!page.contains(">内容与表单<"), "{page}");
+    // The surface's name still opens it in the workbench; the caret is its own control.
+    assert!(under(&page, "老师端").contains("href=\"/admin?p=/teacher/\""), "{page}");
+    assert!(page.contains("<details data-end=\"teacher\">\n<summary aria-label=\"老师端的内容\">"), "{page}");
+    // Folded, none open on a page none of them holds.
+    assert!(!page.contains("data-end=\"teacher\" open") && !page.contains("data-end=\"student\" open"), "{page}");
+}
+
+#[tokio::test]
+async fn the_surface_holding_the_page_is_open_and_the_others_stay_as_left() {
+    let app = app();
+    school(&app);
+    let b = admin_session(&app, "builder").await;
+    let (_, _, page) = get_with(&app, "/admin/c/grades", Some(&b.0)).await;
+    assert!(page.contains("data-end=\"teacher\" open") && !page.contains("data-end=\"student\" open"), "{page}");
+    // Lessons are under both surfaces: both open.
+    let (_, _, page) = get_with(&app, "/admin/c/lessons", Some(&b.0)).await;
+    assert!(page.contains("data-end=\"teacher\" open") && page.contains("data-end=\"student\" open"), "{page}");
+    // So does the workbench showing a surface's pages.
+    let (_, _, page) = get_with(&app, "/admin?p=/teacher/", Some(&b.0)).await;
+    assert!(page.contains("data-end=\"teacher\" open") && !page.contains("data-end=\"student\" open"), "{page}");
+
+    // A fold is remembered for this admin; the script gets no page back.
+    let (status, _, _) = post_form_with(&app, "/admin/prefs", Some(&b), &[("end", "student"), ("fold", "open")], &[("x-hc-fetch", "1")]).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(user(&app, &b.0).prefs["end_student"], "open");
+    let (_, _, page) = get_with(&app, "/admin/settings", Some(&b.0)).await;
+    assert!(page.contains("data-end=\"student\" open") && !page.contains("data-end=\"teacher\" open"), "{page}");
+    // Without the script, the form goes back to the page.
+    assert_eq!(post_form(&app, "/admin/prefs", Some(&b), &[("end", "student"), ("fold", "closed")]).await.0, StatusCode::SEE_OTHER);
+    let (_, _, page) = get_with(&app, "/admin/settings", Some(&b.0)).await;
+    assert!(!page.contains("data-end=\"student\" open"), "{page}");
+    // The site itself is a surface too; a made-up one or a made-up state is refused.
+    assert_eq!(post_form(&app, "/admin/prefs", Some(&b), &[("end", ""), ("fold", "open")]).await.0, StatusCode::SEE_OTHER);
+    assert!(get_with(&app, "/admin/settings", Some(&b.0)).await.2.contains("data-end=\"\" open"));
+    assert_eq!(post_form(&app, "/admin/prefs", Some(&b), &[("end", "nobody"), ("fold", "open")]).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(post_form(&app, "/admin/prefs", Some(&b), &[("end", "student"), ("fold", "wide")]).await.0, StatusCode::BAD_REQUEST);
+    assert!(user(&app, &b.0).prefs.get("end_nobody").is_none());
+}
+
+#[tokio::test]
+async fn a_folded_surface_still_shows_new_submissions() {
+    let app = app();
+    school(&app);
+    let id = record(&app, "grades", "张三");
+    publish_all(&app);
+    app.conn().execute("UPDATE records SET submitted_at = '2026-01-01T00:00:00Z' WHERE id = ?1", [id.as_i64().unwrap()]).unwrap();
+    let (cookie, _) = admin_session(&app, "builder").await;
+    let (_, _, page) = get_with(&app, "/admin/settings", Some(&cookie)).await;
+    assert!(!page.contains("data-end=\"teacher\" open"), "{page}");
+    let row = under(&page, "老师端");
+    let row = &row[..row.find("<details").unwrap()];
+    assert!(row.contains("<span class=\"fresh\">1 条新</span>"), "{row}");
+    assert!(!under(&page, "学生端").contains("条新"), "{page}");
+}
+
+#[tokio::test]
+async fn the_site_alone_keeps_its_plain_nav() {
+    let app = app();
+    news(&app);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<a href=\"/news/\">新闻</a>", "note": "首页" }));
+    publish_all(&app);
+    let (cookie, _) = admin_session(&app, "builder").await;
+    let (_, _, page) = get_with(&app, "/admin", Some(&cookie)).await;
+    assert!(page.contains(">内容与表单<") && page.contains("class=\"item\" href=\"/admin/c/news\""), "{page}");
+    assert!(!page.contains("class=\"surface\"") && !page.contains("data-end") && !page.contains("还没用上的内容"), "{page}");
+}
+
+#[tokio::test]
+async fn a_surface_with_one_section_lists_its_content_without_a_second_folder() {
+    let app = app();
+    school(&app);
+    // Both of the teachers' collections are in one section; the students' surface uses one of them.
+    for name in ["lessons", "grades"] {
+        ok(&app, &builder(), "update_collection", json!({ "name": name, "group": "教务", "note": "归到一组" }));
+    }
+    // The site uses two sections, so there the sections stay.
+    ok(&app, &builder(), "update_collection", json!({ "name": "news", "group": "校园", "note": "归到一组" }));
+    ok(&app, &builder(), "create_collection", json!({ "name": "events", "title": "活动", "group": "活动", "public_read": true, "fields": [{ "name": "title", "title": "名称", "type": "text" }], "note": "建" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "events.html", "content": "{% for e in collection('events') %}{{ e.title }}{% endfor %}", "note": "写" }));
+    publish_all(&app);
+    let (cookie, _) = admin_session(&app, "builder").await;
+    let (_, _, page) = get_with(&app, "/admin/settings", Some(&cookie)).await;
+    let teacher = under(&page, "老师端");
+    assert!(teacher.contains("/admin/c/lessons") && teacher.contains("/admin/c/grades"), "{teacher}");
+    assert!(!teacher.contains("class=\"group\"") && !teacher.contains(">教务<"), "the surface is the folder: {teacher}");
+    let site = under(&page, "网站");
+    assert!(site.contains(">校园<") && site.contains(">活动<") && site.matches("class=\"group\"").count() == 2, "{site}");
+}
+
+#[tokio::test]
+async fn a_collection_with_one_screen_of_its_own_name_is_one_row() {
+    let app = app();
+    news(&app);
+    ok(&app, &builder(), "set_view", json!({ "name": "news", "collection": "news", "title": "新闻", "layout": "table", "columns": ["title"], "note": "建" }));
+    let (cookie, _) = admin_session(&app, "builder").await;
+    let (_, _, page) = get_with(&app, "/admin/settings", Some(&cookie)).await;
+    let title = page.matches(">新闻<").count();
+    assert!(page.contains("href=\"/admin/v/news\"") && !page.contains("class=\"sub\" href=\"/admin/v/news\""), "{page}");
+    assert_eq!(title, 1, "said once: {page}");
+    // On that screen the row is the current one.
+    let (_, _, page) = get_with(&app, "/admin/v/news", Some(&cookie)).await;
+    assert!(page.contains("href=\"/admin/v/news\" aria-current=\"page\""), "{page}");
+    // A screen under another name is a second way to look at it, and gets its row.
+    ok(&app, &builder(), "set_view", json!({ "name": "news_by_date", "collection": "news", "title": "新闻（按日期）", "layout": "table", "columns": ["title"], "note": "建" }));
+    let (_, _, page) = get_with(&app, "/admin/settings", Some(&cookie)).await;
+    assert!(page.contains("href=\"/admin/c/news\"") && page.contains("class=\"sub\" href=\"/admin/v/news\"") && page.contains("class=\"sub\" href=\"/admin/v/news_by_date\""), "{page}");
+}

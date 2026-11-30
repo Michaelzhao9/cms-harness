@@ -5,7 +5,7 @@
 //!
 //! It prints requests a second for a kept page, a page rendered every time, the site's own stylesheet and
 //! script (kept, and asked for under an address that is not kept), a browser that already has the file, and a
-//! list from the content API. The site is set up here by hand: this measures the engine, not what the assistant
+//! list from the content API, two functions, the sitemap and addresses that are not there. The site is set up here by hand: this measures the engine, not what the assistant
 //! can build.
 mod common;
 use axum::http::{header, Request, StatusCode};
@@ -61,7 +61,11 @@ async fn how_fast_the_engine_answers() {
     let css: String = (0..1500).map(|i| format!(".d{i}{{animation:float {}s ease-in-out infinite;transform:translateY(calc(var(--i)*1px))}}\n", 2 + i % 5)).collect();
     let js: String = (0..6000).map(|i| format!("export const f{i} = (x) => x * {i} + Math.sin(x / {});\n", i + 1)).collect();
     let layout = "<!doctype html><html><head><title>Bench</title><link rel=\"stylesheet\" href=\"/style.css\"><script type=\"module\" src=\"/app.js\"></script></head><body><main>{% block main %}{% endblock %}</main></body></html>";
-    for (path, content) in [("layout.html", layout.to_string()), ("index.html", page(2000)), ("style.css", css), ("app.js", js)] {
+    // A function as plain script, and one in TypeScript that imports a module of some size.
+    let hello = "export default function (req) { return { hello: req.query.n || 'world' } }";
+    let lib: String = (0..300).map(|i| format!("export function tax{i}(amount: number, rate: number = {i}): number {{ return Math.round(amount * rate) / 100; }}\n")).collect();
+    let price = "import { tax7, tax13 } from \"./_lib.ts\";\ninterface Line { amount: number }\nexport default function (req: { query: { n?: string } }) {\n  const line: Line = { amount: Number(req.query.n || 100) };\n  return { low: tax7(line.amount), high: tax13(line.amount) };\n}";
+    for (path, content) in [("layout.html", layout.to_string()), ("index.html", page(2000)), ("style.css", css), ("app.js", js), ("_fn/hello.js", hello.to_string()), ("_fn/_lib.ts", lib), ("_fn/price.ts", price.to_string())] {
         ok(&app, &who, "write_site_file", json!({ "path": path, "content": content, "note": "bench" }));
     }
     ok(&app, &who, "publish", json!({ "note": "bench" }));
@@ -77,4 +81,9 @@ async fn how_fast_the_engine_answers() {
     timed(&app, "script, not kept (asked with a query)", "/app.js?v={n}", &[], 640, StatusCode::OK).await;
     timed(&app, "stylesheet the browser already has (304)", "/style.css", &[("if-none-match", &etag)], 6400, StatusCode::NOT_MODIFIED).await;
     timed(&app, "100 records from the content API", "/api/v1/content/posts?limit=100", &[], 1280, StatusCode::OK).await;
+    timed(&app, "a function, plain script", "/_fn/hello?n={n}", &[], 1280, StatusCode::OK).await;
+    timed(&app, "a function in TypeScript that imports a module", "/_fn/price?n={n}", &[], 1280, StatusCode::OK).await;
+    timed(&app, "sitemap.xml", "/sitemap.xml", &[], 1280, StatusCode::OK).await;
+    timed(&app, "a page that is not there, asked for again", "/nowhere", &[], 1280, StatusCode::NOT_FOUND).await;
+    timed(&app, "a picture that is not there", "/missing-{n}.png", &[], 1280, StatusCode::NOT_FOUND).await;
 }

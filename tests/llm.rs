@@ -264,6 +264,8 @@ fn every_preset_is_usable_and_saved_settings_keep_the_key() {
         assert!(p.id == "custom" || p.id == "claude-code" || p.base_url.starts_with("https://") || p.base_url.starts_with("http://localhost"), "{}", p.id);
     }
     let conn = common::db();
+    // A key is saved sealed with the server's own key, which lives in its data folder: an app says where that is.
+    let _app = common::app();
     assert_eq!(load_saved(&conn).unwrap(), None);
     assert!(save(&conn, "deepseek", "", "deepseek-chat", None).unwrap_err().contains("密钥"));
     let s = save(&conn, "deepseek", "", "deepseek-chat", Some("sk-1")).unwrap();

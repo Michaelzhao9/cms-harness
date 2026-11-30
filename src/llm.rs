@@ -735,21 +735,30 @@ pub fn default_model(provider: Provider, models: &[ModelInfo]) -> Option<String>
 pub(crate) fn ensure_table(conn: &crate::db::Connection) -> Result<(), String> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS llm_settings (id INTEGER PRIMARY KEY CHECK (id = 1), preset TEXT NOT NULL, base_url TEXT NOT NULL,
-         model TEXT NOT NULL, api_key TEXT, updated_at TEXT NOT NULL DEFAULT (datetime('now')))",
+         model TEXT NOT NULL, api_key TEXT, updated_at TEXT NOT NULL DEFAULT (datetime('now')), api_key_sealed TEXT)",
         [],
     )
     .map(|_| ())
     .map_err(|e| format!("准备模型设置表失败：{e}"))
 }
 
-/// What the admin saved, if anything: (preset id, settings).
+/// What the key is sealed as (`services::seal_own`): the key sent to that address, and to no other.
+fn key_owner(base_url: &str) -> String {
+    format!("llm:api_key@{base_url}")
+}
+
+/// What the admin saved, if anything: (preset id, settings). The key is the one an older version stored as it
+/// was, else the sealed one; none when that no longer opens (the database came from another server without its
+/// `secret.key`), and it is asked for again like a key never entered.
 pub fn load_saved(conn: &crate::db::Connection) -> Result<Option<(String, Settings)>, String> {
     ensure_table(conn)?;
     use crate::db::OptionalExtension;
-    conn.query_row("SELECT preset, base_url, model, api_key FROM llm_settings WHERE id = 1", [], |r| {
-        let preset_id: String = r.get(0)?;
+    conn.query_row("SELECT preset, base_url, model, api_key, api_key_sealed FROM llm_settings WHERE id = 1", [], |r| {
+        let (preset_id, base_url): (String, String) = (r.get(0)?, r.get(1)?);
         let provider = preset(&preset_id).map(|p| p.provider).unwrap_or(Provider::OpenAi);
-        Ok((preset_id, Settings { provider, base_url: r.get(1)?, model: r.get(2)?, api_key: r.get(3)? }))
+        let sealed: Option<String> = r.get(4)?;
+        let api_key = r.get::<_, Option<String>>(3)?.or_else(|| sealed.and_then(|s| crate::services::open_own(&key_owner(&base_url), &s)));
+        Ok((preset_id, Settings { provider, base_url, model: r.get(2)?, api_key }))
     })
     .optional()
     .map_err(|e| format!("读取模型设置失败：{e}"))
@@ -774,12 +783,17 @@ pub fn save(conn: &crate::db::Connection, preset_id: &str, base_url: &str, model
         None => load_saved(conn)?.and_then(|(_, s)| s.api_key),
     };
     if p.needs_key && key.is_none() {
-        return Err(format!("{} 需要密钥。", p.name));
+        // A key is saved but does not open here: said so, rather than as if none had ever been entered.
+        let kept = conn.query_row("SELECT api_key_sealed IS NOT NULL FROM llm_settings WHERE id = 1 AND preset = ?1", [preset_id], |r| r.get::<_, bool>(0));
+        return Err(if kept.unwrap_or(false) { format!("{} 的密钥{}请把密钥重新填一遍。", p.name, crate::services::LOST) } else { format!("{} 需要密钥。", p.name) });
     }
+    // Stored sealed, in a column of its own; the one an older version reads is left empty.
+    let base_url = base_url.trim_end_matches('/');
+    let sealed = key.as_deref().map(|k| crate::services::seal_own(&key_owner(base_url), k)).transpose()?;
     conn.execute(
-        "INSERT INTO llm_settings (id, preset, base_url, model, api_key) VALUES (1, ?1, ?2, ?3, ?4)
-         ON CONFLICT(id) DO UPDATE SET preset = ?1, base_url = ?2, model = ?3, api_key = ?4, updated_at = datetime('now')",
-        crate::db::params![preset_id, base_url.trim_end_matches('/'), model.trim(), key],
+        "INSERT INTO llm_settings (id, preset, base_url, model, api_key, api_key_sealed) VALUES (1, ?1, ?2, ?3, NULL, ?4)
+         ON CONFLICT(id) DO UPDATE SET preset = ?1, base_url = ?2, model = ?3, api_key = NULL, api_key_sealed = ?4, updated_at = datetime('now')",
+        crate::db::params![preset_id, base_url, model.trim(), sealed],
     )
     .map_err(|e| format!("保存模型设置失败：{e}"))?;
     Ok(Settings { provider: p.provider, base_url: base_url.trim_end_matches('/').to_string(), model: model.trim().to_string(), api_key: key })

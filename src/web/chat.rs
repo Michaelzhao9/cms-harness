@@ -91,24 +91,46 @@ fn replies(messages: &[crate::llm::Message]) -> Vec<String> {
         .collect()
 }
 
-/// A turn's cards, each request with where it stands now.
+/// A turn's cards, each request with where it stands now, and what each puts live as a person reads it (`lines`:
+/// where it is, and where clicking goes).
 fn cards_view(app: &App, cards: &[crate::chat::Card]) -> Vec<Value> {
     if cards.is_empty() {
         return vec![];
     }
-    let conn = app.conn();
-    cards
-        .iter()
-        .map(|card| {
-            let mut v = json!(card);
-            if let crate::chat::Card::Request { id, .. } = card {
-                v["state"] = json!(crate::requests::get(&conn, *id).ok().flatten().map_or_else(|| "expired".to_string(), |r| r.status));
-            }
-            let (crate::chat::Card::Request { targets, .. } | crate::chat::Card::Published { targets, .. }) = card;
-            v["targets"] = json!(crate::changes::describe(&conn, targets));
-            v
-        })
-        .collect()
+    let mut out: Vec<Value> = {
+        let conn = app.conn();
+        cards
+            .iter()
+            .map(|card| {
+                let mut v = json!(card);
+                if let crate::chat::Card::Request { id, .. } = card {
+                    v["state"] = json!(crate::requests::get(&conn, *id).ok().flatten().map_or_else(|| "expired".to_string(), |r| r.status));
+                }
+                let (crate::chat::Card::Request { targets, .. } | crate::chat::Card::Published { targets, .. }) = card;
+                v["targets"] = json!(crate::changes::describe(&conn, targets));
+                v
+            })
+            .collect()
+    };
+    // The writer is let go by now: `change_line` takes it again.
+    for v in &mut out {
+        let lines: Vec<Value> = v["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|t| match t.strip_prefix("records:") {
+                // A collection's records as one line: `news（12 条记录）`.
+                Some(many) => json!({ "crumb": [many], "href": format!("/admin/c/{}", many.split('（').next().unwrap_or_default()) }),
+                None => {
+                    let line = change_line(app, &Change { target: t.to_string(), field: String::new(), before: Value::Null, after: Value::Null }, &[]);
+                    json!({ "crumb": line["crumb"], "href": line["href"] })
+                }
+            })
+            .collect();
+        v["lines"] = json!(lines);
+    }
+    out
 }
 
 /// The conversation as the chat shows it: one entry per admin message with its steps, replies and changes;
@@ -137,7 +159,8 @@ fn turns(app: &App, c: &Conversation, order: &[String]) -> Vec<Value> {
                 "steps": steps,
                 "replies": replies(msgs),
                 "changes": changes.iter().map(|ch| change_line(app, ch, order)).collect::<Vec<_>>(),
-                "published": shown.iter().any(|c| c["kind"] == "published" || c["state"] == "approved"),
+                "published": shown.iter().any(|c| (c["kind"] == "published" && c["undone"].is_null()) || c["state"] == "approved"),
+                "undone": shown.iter().any(|c| c["kind"] == "published" && !c["undone"].is_null()),
                 "asked": shown.iter().any(|c| c["state"] == "pending"),
                 "cards": shown,
                 "streaming": if last { c.streaming.as_str() } else { "" },
@@ -154,7 +177,10 @@ fn turns(app: &App, c: &Conversation, order: &[String]) -> Vec<Value> {
 /// Everything the chat shows, for templates and the event stream.
 pub fn view(app: &App, user: &AdminUser) -> Value {
     let c = app.chat.get(&user.token_hash);
-    let order = changes::pending_order(&app.conn()).unwrap_or_default();
+    let (order, always) = {
+        let conn = app.conn();
+        (changes::pending_order(&conn).unwrap_or_default(), user.actor().can(crate::auth::Scope::Publish) && chat::publishes_directly(&conn, user.id))
+    };
     let turns = turns(app, &c, &order);
     let current = c.turns.last();
     let steps_now = current.map_or(0, |t| c.steps.len().saturating_sub(t.steps));
@@ -186,6 +212,9 @@ pub fn view(app: &App, user: &AdminUser) -> Value {
         "turns": turns,
         "tasks": c.tasks,
         "approval": c.approval,
+        // The admin's account publishes directly (Settings), and what holds a direct publish back in this conversation.
+        "always": always,
+        "outside": c.outside,
         "status": { "label": t(&label), "step": steps_now },
         "pending": order.len(),
         "summary": { "changes": last_changes.len(), "places": places.join(if lang == crate::i18n::Lang::En { ", " } else { "、" }) },
@@ -227,7 +256,8 @@ pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUse
     let width = if matches!(w.as_str(), "tablet" | "mobile") { w } else { "desktop".into() };
     let version = if matches!(v.as_str(), "live" | "split") { v } else { "draft".into() };
     let published = get("published") == "1";
-    let chat_ctx = Some(get("ctx")).filter(|c| c.len() <= 200 && !c.contains(['<', '>', '"'])).filter(|c| !c.is_empty()).unwrap_or_else(|| format!("page:{p}"));
+    // Only a record's number: a link must not be able to put words of its own before the assistant.
+    let chat_ctx = Some(get("ctx")).filter(|c| c.strip_prefix("record:").is_some_and(|n| !n.is_empty() && n.len() <= 18 && n.bytes().all(|b| b.is_ascii_digit()))).unwrap_or_else(|| format!("page:{p}"));
     content::blocking(move || {
         let link = |w: &str, v: &str, m: bool| format!("/admin?p={p}&w={w}&v={v}&marks={}", if m { 1 } else { 0 });
         // Drafts come from the admin's own preview entry; live is the live site itself (on its own origin in separate).
@@ -387,6 +417,47 @@ pub async fn revoke(State(app): State<Shared>, Extension(user): Extension<AdminU
     }
     chat::revoke_approval(&app, &user.token_hash);
     done(&addr, &headers)
+}
+
+/// `POST /admin/chat/undo/<release>`: the admin takes back a publish the assistant made directly in their
+/// conversation. What that release changed goes back to what it was before and is published as the admin, with
+/// their rights; what was changed again since is left as it is and named on the card. If that cannot be published,
+/// nothing is taken back.
+pub async fn undo(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, axum::extract::Path(release): axum::extract::Path<i64>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    if let Err(o) = content::checked(&user, req).await {
+        return o.into_response();
+    }
+    if !chat::published_here(&app, &user.token_hash, release) {
+        return (StatusCode::CONFLICT, "这次对话里没有这次直接发布，或者它已经撤回过了。").into_response();
+    }
+    let (a, actor) = (app.clone(), user.actor());
+    let done_ = tokio::task::spawn_blocking(move || {
+        let conn = a.conn();
+        let (back, left) = changes::undo(&conn, &actor, release, &format!("撤回第 {release} 次发布"))?;
+        if back.is_empty() {
+            return Err("这次发布的东西之后都又改过了，没有可以撤回的：可以到“发布记录”里一样一样恢复。".to_string());
+        }
+        let list = back.iter().map(|t| Target::parse(t)).collect::<Result<Vec<_>, _>>()?;
+        if let Err(e) = changes::publish(&conn, &actor, Some(&list), &format!("撤回第 {release} 次发布")) {
+            // Nothing half done: the drafts put back are dropped again.
+            for t in &list {
+                let _ = changes::discard(&conn, t);
+            }
+            return Err(format!("没有撤回：{e}"));
+        }
+        Ok(changes::describe(&conn, &left))
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match done_ {
+        Ok(left) => {
+            chat::notice(&app, &user.token_hash, format!("（管理员撤回了第 {release} 次发布：线上回到了那次发布之前的样子。）"));
+            chat::undone(&app, &user.token_hash, release, left);
+            done(&addr, &headers)
+        }
+        Err(e) => (StatusCode::CONFLICT, e).into_response(),
+    }
 }
 
 // ---- the event stream ----

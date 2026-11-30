@@ -161,6 +161,13 @@ impl<T: Clone> Recent<T> {
         Some((v, true))
     }
 
+    /// The value while it is still good, without reading it again: for whoever would rather go on without than
+    /// wait for the database.
+    pub fn fresh(&self, writes: u64) -> Option<T> {
+        let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        last.as_ref().filter(|(at, seen, _)| *seen == writes && at.elapsed() < FRESH).map(|(_, _, v)| v.clone())
+    }
+
     fn forget(&self) {
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -243,6 +250,15 @@ impl Cache {
         // from that. Asked for this page's own, rather than rendering it again until they are read anew.
         let keys: Vec<String> = entry.deps.iter().map(|(k, _)| k.clone()).collect();
         (!just_read && same(&counters(conn, &keys))).then_some(entry)
+    }
+
+    /// `get` without a connection: the cached response when what this server knows of the counters is still fresh
+    /// and says nothing changed. `None` otherwise, and the caller takes a reader and asks `get`. So a page that is
+    /// kept is answered without a database connection at all, on exactly the reading `get` would have trusted.
+    pub fn peek(&self, key: &str) -> Option<Entry> {
+        let known = self.counters.fresh(self.writes())?;
+        let entry = self.pages.lock().unwrap_or_else(|e| e.into_inner()).map.get(key).cloned()?;
+        entry.deps.iter().all(|(k, n)| known.get(k).copied().unwrap_or(0) == *n).then_some(entry)
     }
 
     /// This server's writer is letting go: what it read of the counters may be out of date.

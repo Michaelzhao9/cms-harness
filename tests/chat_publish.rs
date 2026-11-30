@@ -108,7 +108,7 @@ async fn without_an_approval_the_assistant_asks_and_nothing_goes_live() {
     let open = cms_harness::requests::open(&app.conn()).unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].origin, format!("chat:{}", u.token_hash));
-    assert_eq!(c.cards, vec![chat::Card::Request { id: open[0].id, targets: vec![format!("record:{id}")], note: "加一条新闻".into() }]);
+    assert_eq!(c.cards, vec![chat::Card::Request { id: open[0].id, targets: vec![format!("record:{id}")], note: "加一条新闻".into(), outside: vec![], others: false }]);
     let (_, said, err) = last_results(&m).pop().unwrap();
     assert!(!err && said.contains("申请"), "{said}");
 }
@@ -116,11 +116,14 @@ async fn without_an_approval_the_assistant_asks_and_nothing_goes_live() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_admins_own_words_publish_at_once_for_the_rest_of_the_conversation() {
     let app = app();
-    let id = news_live(&app);
-    let second = ok(&app, &builder(), "create_record", json!({"collection": "news", "data": {"title": "又一条", "slug": "more"}, "note": "x"}))["id"].as_i64().unwrap();
+    // What goes live on the admin's words is what the assistant made in this conversation: the two it adds.
+    let id = news_live(&app) + 1;
+    let second = id + 1;
     with_model(&app, Scripted {
         replies: Mutex::new(VecDeque::from([
+            tool("c1", "create_record", json!({"collection": "news", "data": {"title": "一条", "slug": "one"}, "note": "加一条"})),
             tool("p1", "publish", json!({"targets": [format!("record:{id}")], "note": "加一条", "approval": "做完直接发布"})),
+            tool("c2", "create_record", json!({"collection": "news", "data": {"title": "又一条", "slug": "more"}, "note": "又一条"})),
             tool("p2", "publish", json!({"targets": [format!("record:{second}")], "note": "又一条"})),
             done("都上线了。"),
         ])),
@@ -162,9 +165,13 @@ async fn words_from_a_page_or_a_record_are_not_the_admins() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_conversation_asks_again() {
     let app = app();
-    let id = news_live(&app);
+    let id = news_live(&app) + 1;
     with_model(&app, Scripted {
-        replies: Mutex::new(VecDeque::from([tool("p", "publish", json!({"targets": [format!("record:{id}")], "note": "x"})), done("好")])),
+        replies: Mutex::new(VecDeque::from([
+            tool("c", "create_record", json!({"collection": "news", "data": {"title": "一条", "slug": "one"}, "note": "加一条"})),
+            tool("p", "publish", json!({"targets": [format!("record:{id}")], "note": "x"})),
+            done("好"),
+        ])),
         ..Default::default()
     });
     let u = admin("builder");
@@ -173,6 +180,7 @@ async fn a_new_conversation_asks_again() {
     chat::start(app.clone(), &u, "发布".into(), vec![], None).unwrap();
     idle(&app, &u.token_hash).await;
     assert_eq!(live(&app), 0);
+    assert_eq!(cms_harness::requests::open(&app.conn()).unwrap().len(), 1, "the record is its own; only the approval is gone");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -349,17 +357,29 @@ fn session_user(app: &Shared, cookie: &str) -> AdminUser {
 #[tokio::test(flavor = "multi_thread")]
 async fn removing_an_admin_ends_the_turn_their_assistant_is_on() {
     let app = app();
-    let id = news_live(&app);
+    let id = news_live(&app) + 1;
     let boss = admin_session(&app, "builder").await;
     let gone = session_user(&app, &admin_session(&app, "editor").await.0);
     let gate = Arc::new(Notify::new());
     with_model(&app, Scripted {
-        replies: Mutex::new(VecDeque::from([tool("p", "publish", json!({"targets": [format!("record:{id}")], "note": "加一条"})), done("好了")])),
+        replies: Mutex::new(VecDeque::from([
+            tool("c", "create_record", json!({"collection": "news", "data": {"title": "一条", "slug": "one"}, "note": "加一条"})),
+            tool("p", "publish", json!({"targets": [format!("record:{id}")], "note": "加一条"})),
+            done("好了"),
+        ])),
         gate: Some(gate.clone()),
         ..Default::default()
     });
     chat::approve_conversation(&app, &gone.token_hash);
-    chat::start(app.clone(), &gone, "发布这条新闻".into(), vec![], None).unwrap();
+    chat::start(app.clone(), &gone, "加一条新闻并发布".into(), vec![], None).unwrap();
+    // The record is made, its own to publish on the approval; the publish is what the removal must stop.
+    gate.notify_one();
+    for _ in 0..200 {
+        if app.conn().query_row("SELECT count(*) FROM records WHERE id = ?1", [id], |r| r.get::<_, i64>(0)).unwrap() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let (status, _, _) = post_form(&app, &format!("/admin/settings/admins/{}/delete", gone.id), Some(&boss), &[("confirm", "1")]).await;
     assert_eq!(status, axum::http::StatusCode::SEE_OTHER);
     gate.notify_one();

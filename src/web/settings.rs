@@ -238,6 +238,7 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
         "name_status": site["name"]["status"],
         "marks": MARKS.iter().map(|(k, label)| json!({ "key": k, "label": label, "on": nav["mark"] == *k })).collect::<Vec<_>>(),
         "chat_default": chat_default(app, user),
+        "publish_direct": crate::chat::publishes_directly(&app.conn(), user.id),
         "email": user.email,
         "role": role_label(&user.role),
         "admins": if builder { admins } else { vec![] },
@@ -497,10 +498,13 @@ pub async fn appearance(State(app): State<Shared>, Extension(user): Extension<Ad
         Ok(p) => p,
         Err(o) => return o.into_response(),
     };
-    let (key, value) = match (posted.one("mark"), posted.one("chat"), posted.one("lang")) {
-        (m, "", "") if MARKS.iter().any(|(k, _)| *k == m) => ("mark", m.to_string()),
-        ("", c @ ("docked" | "floating"), "") => ("chat", c.to_string()),
-        ("", "", l @ ("zh" | "en")) => ("lang", l.to_string()),
+    // `publish`: whether this admin's own conversations publish directly when done (`chat::publishes_directly`).
+    // Theirs to choose here, in a form with their session's token, and nowhere else.
+    let (key, value) = match (posted.one("mark"), posted.one("chat"), posted.one("lang"), posted.one("publish")) {
+        (m, "", "", "") if MARKS.iter().any(|(k, _)| *k == m) => ("mark", m.to_string()),
+        ("", c @ ("docked" | "floating"), "", "") => ("chat", c.to_string()),
+        ("", "", l @ ("zh" | "en"), "") => ("lang", l.to_string()),
+        ("", "", "", p @ ("direct" | "ask")) => (crate::chat::DIRECT_PREF, p.to_string()),
         _ => return (StatusCode::BAD_REQUEST, "只能选列出的标记颜色（yellow、blue、green、coral、purple）、对话样子（docked、floating）或语言（zh、en）。").into_response(),
     };
     // The chat size also applies to this session at once; the next login starts with it.

@@ -158,6 +158,42 @@ fn imports_late(name: &str, js: &str) -> bool {
     seen.0
 }
 
+/// A function file made ready to run: the script as the engine takes it, and what it imports.
+#[derive(Clone)]
+struct Prepared {
+    js: Arc<str>,
+    imports: Arc<[String]>,
+}
+
+/// The most source kept made ready, all files together.
+const MAX_PREPARED_BYTES: usize = 16 * 1024 * 1024;
+
+/// `ready` and `imports` of a function file, worked out once for each content it has had: a function called again
+/// and again is not turned into JavaScript and read for its imports on every call. Kept under the file's name and
+/// its very content, and the content is read from the database for every run as before: what is published next is
+/// other content, so nothing kept can stand in for it.
+// ponytail: emptied whole once it holds `MAX_PREPARED_BYTES`; an LRU if a site ever has more function source than that.
+fn prepared(name: &str, source: &str) -> Result<Prepared, String> {
+    use sha2::{Digest, Sha256};
+    /// By the hash of name and content, and the bytes of script held in all.
+    type Kept = (std::collections::HashMap<[u8; 32], Prepared>, usize);
+    static KEPT: std::sync::LazyLock<std::sync::Mutex<Kept>> = std::sync::LazyLock::new(Default::default);
+    let key: [u8; 32] = Sha256::new().chain_update(name).chain_update([0]).chain_update(source).finalize().into();
+    if let Some(hit) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).0.get(&key) {
+        return Ok(hit.clone());
+    }
+    let js = ready(name, source)?;
+    let made = Prepared { imports: imports(name, &js).into(), js: js.into() };
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.1 + made.js.len() > MAX_PREPARED_BYTES {
+        *kept = Default::default();
+    }
+    if kept.0.insert(key, made.clone()).is_none() {
+        kept.1 += made.js.len();
+    }
+    Ok(made)
+}
+
 /// The site file an import names, read against the file that imports it; or why it may not be imported. Only a
 /// leading `./` and `../` are worked out, exactly as the engine does when it looks the name up: the two must agree.
 fn resolve(from: &str, spec: &str) -> Result<String, String> {
@@ -196,10 +232,11 @@ struct Gather<'a> {
 }
 
 impl Gather<'_> {
-    fn walk(&mut self, js: &str) -> Result<(), String> {
+    /// Reads what the file at the end of the trail imports (`imports`, as written in it), and what those import.
+    fn walk(&mut self, imports: &[String]) -> Result<(), String> {
         let from = self.trail.last().cloned().unwrap_or_default();
-        for spec in imports(&from, js) {
-            let to = resolve(&from, &spec)?;
+        for spec in imports {
+            let to = resolve(&from, spec)?;
             if self.out.iter().any(|(name, _)| *name == to) {
                 continue;
             }
@@ -214,15 +251,15 @@ impl Gather<'_> {
                     Mode::Live => format!("函数文件“{from}”引入了“{spec}”，但 {to} 还没有发布：把它一起发布。"),
                 })?,
             };
-            let source = ready(&to, &source)?;
-            self.bytes += source.len();
+            let made = prepared(&to, &source)?;
+            self.bytes += made.js.len();
             if self.trail.len() + self.out.len() > MAX_MODULES || self.bytes > MAX_MODULE_BYTES {
                 return Err(format!("函数文件“{}”引入的文件太多：一次运行最多引入 {MAX_MODULES} 个文件、共 {} MB 源码。", self.trail[0], MAX_MODULE_BYTES >> 20));
             }
             self.trail.push(to.clone());
-            self.walk(&source)?;
+            self.walk(&made.imports)?;
             self.trail.pop();
-            self.out.push((to, source));
+            self.out.push((to, made.js.to_string()));
         }
         Ok(())
     }
@@ -237,8 +274,13 @@ pub fn modules(conn: &Connection, mode: Mode, name: &str, js: &str) -> Result<Ve
 
 /// `modules`, with one file (`new`: its path and content) read as it is about to be written.
 fn modules_with(conn: &Connection, mode: Mode, name: &str, js: &str, new: Option<(&str, &str)>) -> Result<Vec<(String, String)>, String> {
+    gather(conn, mode, name, &imports(name, js), new)
+}
+
+/// `modules_with` for a file whose imports (as written in it) are already known.
+fn gather(conn: &Connection, mode: Mode, name: &str, imports: &[String], new: Option<(&str, &str)>) -> Result<Vec<(String, String)>, String> {
     let mut all = Gather { conn, mode, trail: vec![name.to_string()], out: vec![], bytes: 0, new };
-    all.walk(js)?;
+    all.walk(imports)?;
     Ok(all.out)
 }
 
@@ -809,7 +851,7 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
     };
     // A trial run imports the drafts, a live run what is published. Reading them is on the run's clock.
     let mode = if dry { Mode::Preview } else { Mode::Live };
-    let (source, modules) = match ready(name, source).and_then(|js| modules(conn, mode, name, &js).map(|all| (js, all))) {
+    let (source, modules) = match prepared(name, source).and_then(|made| gather(conn, mode, name, &made.imports, None).map(|all| (made.js.to_string(), all))) {
         Ok(both) => both,
         Err(e) => return failed(e, vec![]),
     };

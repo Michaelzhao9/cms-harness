@@ -7,6 +7,8 @@
 //! request itself, sends it only to the address registered, and takes the key out of whatever comes back. A key a
 //! request is signed with stays here too: `services.hmac` and `services.sign` sign with it, `services.verify`
 //! checks what the service signed with its public key.
+//!
+//! The same key seals the environment's other secrets, which other modules keep: `seal_own`, `open_own`.
 
 use crate::db::{params, Connection, OptionalExtension};
 use base64::Engine as _;
@@ -144,6 +146,33 @@ pub fn bind_keys(conn: &Connection, data_dir: &Path, before: Option<&[(String, S
         conn.execute("UPDATE services SET secret = ?2 WHERE name = ?1", params![name, bound]).map_err(db)?;
     }
     Ok(())
+}
+
+// ---- the environment's other secrets ----
+
+/// Where this process keeps its data, and so its key, for the parts that hold only a database connection when they
+/// save a secret. Said once, by whoever opens the environment (`App::new`).
+static HOME: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Says where the data folder is. A process has one: the first to say so is believed.
+pub fn home(data_dir: &Path) {
+    let _ = HOME.set(data_dir.to_path_buf());
+}
+
+/// What the builder is told of a secret that no longer opens.
+pub const LOST: &str = "解不开了：它是用另一台服务器的 secret.key 加密保存的，数据库搬到这里时没有带上那个文件。";
+
+/// A secret of the environment's own, kept in the database beside the services' keys (the chat model's key, the web
+/// search's, where a notification goes): sealed with the server's key, bound to `what` it is, so a copy of the
+/// database alone gives none of them away.
+pub fn seal_own(what: &str, plain: &str) -> Result<String, String> {
+    seal(HOME.get().ok_or("还不知道数据目录在哪里，密钥没法加密保存。")?, what, plain)
+}
+
+/// What `seal_own` sealed. `None` when it does not open: the database came from another server without that
+/// server's key, and the secret has to be entered again (`LOST`).
+pub fn open_own(what: &str, sealed: &str) -> Option<String> {
+    open(HOME.get()?, what, sealed).ok()
 }
 
 // ---- keys in the forms services hand them out ----

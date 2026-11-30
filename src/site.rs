@@ -225,8 +225,8 @@ fn template_error(e: &minijinja::Error) -> String {
 
 /// The live site's pages for `sitemap.xml`: every published `.html` file except the ones other files extend, include
 /// or import (layouts and fragments), names starting with `_`, `404.html` and the account pages. Each with the
-/// date of the release that last changed it. Built from the published state on every request, so it is current
-/// after each publish.
+/// date of the release that last changed it. Built from the published state, so it is current after each publish
+/// (the site keeps it until then: `sitemap_deps`).
 pub fn sitemap(conn: &Connection, origin: &str) -> Result<String, String> {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
     let Some(langs) = crate::langs::load(conn, false) else {
@@ -263,6 +263,16 @@ pub fn sitemap(conn: &Connection, origin: &str) -> Result<String, String> {
     }
     out.push_str("</urlset>\n");
     Ok(out)
+}
+
+/// What `sitemap` is made from, as the page cache names it (`cache`): every published page file (its address, its
+/// date, what it pulls in) and every record. The settings and the address rules every kept page depends on.
+pub fn sitemap_deps(conn: &Connection) -> Result<std::collections::BTreeSet<String>, String> {
+    let files: Vec<String> = conn
+        .prepare("SELECT path FROM site_files WHERE published IS NOT NULL AND path LIKE '%.html'")
+        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+        .map_err(|e| format!("读取站点文件失败：{e}"))?;
+    Ok(files.into_iter().map(|path| format!("f:{path}")).chain(["records".to_string()]).collect())
 }
 
 /// One page in each of its languages: (language, path, last change).
@@ -398,6 +408,15 @@ pub fn file(conn: &Connection, mode: Mode, path: &str) -> Result<Option<String>,
         Mode::Preview => draft.or(published),
     };
     json.map(|j| serde_json::from_str(&j).map_err(|e| format!("站点文件“{path}”已损坏：{e}"))).transpose()
+}
+
+/// Whether a site file is there as `mode` sees it (`file`), asked without reading it.
+pub fn exists(conn: &Connection, mode: Mode, path: &str) -> bool {
+    let there = match mode {
+        Mode::Live => "published IS NOT NULL",
+        Mode::Preview => "draft_deleted = 0 AND coalesce(draft, published) IS NOT NULL",
+    };
+    conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM site_files WHERE path = ?1 AND {there})"), [path], |r| r.get(0)).unwrap_or(false)
 }
 
 /// A collection's definition as `mode` sees it, with what `viewer` may see of it (a read rule applies record by
@@ -712,15 +731,21 @@ fn to_template(rec: Rec, last: &LastRead) -> minijinja::Value {
     minijinja::Value::from_object(Record { values, marks, last: last.clone() })
 }
 
-/// Sends lookups to the connection thread.
-#[derive(Clone)]
-struct Asker(mpsc::Sender<Line>);
+/// Sends lookups to the connection thread of the render under way: each render points it at its own, and takes
+/// it away again when it ends. Between renders it leads nowhere.
+#[derive(Clone, Default)]
+struct Asker(Arc<Mutex<Option<mpsc::Sender<Line>>>>);
 
 impl Asker {
+    fn point(&self, to: Option<mpsc::Sender<Line>>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = to;
+    }
+
     fn ask(&self, ask: Ask) -> Result<Answer, minijinja::Error> {
         let (tx, rx) = mpsc::channel();
         let gone = || minijinja::Error::new(ErrorKind::InvalidOperation, "渲染已中止。");
-        self.0.send((ask, tx)).map_err(|_| gone())?;
+        let to = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(gone)?;
+        to.send((ask, tx)).map_err(|_| gone())?;
         rx.recv().map_err(|_| gone())?.map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e))
     }
 
@@ -732,9 +757,81 @@ impl Asker {
     }
 }
 
-/// Builds the environment and renders, on its own thread; every lookup goes through `asker`.
-fn render_thread(asker: Asker, mode: Mode, page: &str, ctx: Value) -> Result<String, String> {
-    let last = LastRead::default();
+/// An environment with the templates it has loaded, kept from one render of a page for the next: what its
+/// functions ask goes through `asker`.
+struct Kept {
+    env: Environment<'static>,
+    asker: Asker,
+    last: LastRead,
+}
+
+/// Environments kept, by the page they rendered, with the bytes of template source each holds; and those bytes
+/// in all.
+type KeptAll = (HashMap<String, Vec<(Kept, usize)>>, usize);
+static KEPT: std::sync::LazyLock<Mutex<KeptAll>> = std::sync::LazyLock::new(Default::default);
+/// The most template source kept, and the most environments for one page (as many renders of it as run at once).
+// ponytail: past the bytes everything kept is let go at once; drop the least used first if sites ever hold more
+// template source than this.
+const MAX_KEPT_BYTES: usize = 16 << 20;
+const MAX_KEPT_EACH: usize = 8;
+
+impl Kept {
+    fn take(page: &str) -> Option<Kept> {
+        let mut all = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let (kept, size) = all.0.get_mut(page)?.pop()?;
+        all.1 -= size;
+        Some(kept)
+    }
+
+    fn give(self, page: &str) {
+        let size: usize = self.env.templates().map(|(_, t)| t.source().len()).sum();
+        let mut all = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if all.1 + size > MAX_KEPT_BYTES {
+            *all = Default::default();
+        }
+        let of_page = all.0.entry(page.to_string()).or_default();
+        if of_page.len() < MAX_KEPT_EACH {
+            of_page.push((self, size));
+            all.1 += size;
+        }
+    }
+
+    /// Forgets every template that is not, to the letter, what the site has now: asked of this render's own
+    /// connection, so of the very state the page is drawn from. What a publish changed is read and compiled
+    /// again; what it left alone is not. (A file read here that the page turns out not to use still counts among
+    /// what the page depends on: too much, never too little.)
+    fn refresh(&mut self) {
+        let same = |name: &str, source: &str| FALLBACKS.iter().any(|(n, _)| *n == name) || matches!(self.asker.ask(Ask::File(name.to_string())), Ok(Answer::File(Some(now))) if now == source);
+        let stale: Vec<String> = self.env.templates().filter(|(name, t)| !same(name, t.source())).map(|(name, _)| name.to_string()).collect();
+        for name in stale {
+            self.env.remove_template(&name);
+        }
+    }
+}
+
+/// Renders on its own thread; every lookup goes to the connection thread through `to`. A live page is rendered by
+/// an environment kept from its last render when there is one (`Kept`), so its templates are compiled once for
+/// each version of them, not for each visitor. A preview builds its own every time: what it loads carries the
+/// marks of that one render.
+fn render_thread(to: mpsc::Sender<Line>, mode: Mode, page: &str, ctx: Value) -> Result<String, String> {
+    let mut kept = (mode == Mode::Live).then(|| Kept::take(page)).flatten().unwrap_or_else(|| {
+        let (asker, last) = (Asker::default(), LastRead::default());
+        Kept { env: environment(asker.clone(), last.clone(), mode), asker, last }
+    });
+    kept.asker.point(Some(to));
+    *kept.last.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    kept.refresh();
+    let html = draw(&kept, page, ctx);
+    // The connection thread answers until nothing can ask it any more.
+    kept.asker.point(None);
+    if html.is_ok() && mode == Mode::Live {
+        kept.give(page);
+    }
+    html
+}
+
+/// The environment every page is rendered in; its functions look things up through `asker`.
+fn environment(asker: Asker, last: LastRead, mode: Mode) -> Environment<'static> {
     let mut env = Environment::new();
     // A page is rendered with whatever context its route has: a value it does not get renders empty.
     env.set_undefined_behavior(UndefinedBehavior::Chainable);
@@ -862,7 +959,6 @@ fn render_thread(asker: Asker, mode: Mode, page: &str, ctx: Value) -> Result<Str
         let recs = a.records(Ask::Search { q, collection, limit })?;
         Ok(minijinja::Value::from(recs.into_iter().map(|r| to_template(r, &l)).collect::<Vec<_>>()))
     });
-    let (route_asker, route_last) = (asker.clone(), last.clone());
     let (a, l) = (asker, last.clone());
     env.add_function("record", move |name: String, id: i64| {
         let recs = a.records(Ask::Records { collection: name, filter: Value::Null, sort: None, limit: 1, offset: 0, id: Some(id) })?;
@@ -881,19 +977,25 @@ fn render_thread(asker: Asker, mode: Mode, page: &str, ctx: Value) -> Result<Str
             Ok(())
         });
     }
+    env
+}
+
+/// One page out of `kept`'s environment.
+fn draw(kept: &Kept, page: &str, ctx: Value) -> Result<String, String> {
     let ctx_value = minijinja::Value::from_serialize(&ctx);
     // A record's page: the record is `item`, read like `record()` reads it (so the preview marks its changes).
     let ctx_value = match (ctx["route"]["collection"].as_str(), ctx["route"]["id"].as_i64()) {
         (Some(c), Some(id)) => {
-            let recs = route_asker
+            let recs = kept
+                .asker
                 .records(Ask::Records { collection: c.to_string(), filter: Value::Null, sort: None, limit: 1, offset: 0, id: Some(id) })
                 .map_err(|e| template_error(&e))?;
-            let item = recs.into_iter().next().map_or(minijinja::Value::from(()), |r| to_template(r, &route_last));
+            let item = recs.into_iter().next().map_or(minijinja::Value::from(()), |r| to_template(r, &kept.last));
             minijinja::context! { item => item, ..ctx_value }
         }
         _ => ctx_value,
     };
-    env.get_template(page).and_then(|t| t.render(ctx_value)).map_err(|e| template_error(&e))
+    kept.env.get_template(page).and_then(|t| t.render(ctx_value)).map_err(|e| template_error(&e))
 }
 
 /// A rendered page. In preview, `page_changes` are the marks of changed files that shaped the whole page
@@ -918,7 +1020,7 @@ pub fn render(conn: &Connection, uploads: &std::path::Path, mode: Mode, page: &s
     // minijinja functions must be 'static, so they cannot borrow the connection: the render runs on a scoped
     // thread and asks this one, which answers until the render drops its end of the channel.
     let html = std::thread::scope(|s| {
-        let render = s.spawn(move || render_thread(Asker(tx), mode, page, ctx));
+        let render = s.spawn(move || render_thread(tx, mode, page, ctx));
         for (ask, reply) in rx {
             let _ = reply.send(server.answer(ask));
         }

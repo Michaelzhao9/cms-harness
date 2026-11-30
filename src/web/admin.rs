@@ -61,9 +61,15 @@ fn nav_collections(conn: &Connection) -> crate::db::Result<Vec<Value>> {
 /// The change-mark colours an admin can pick: (key, name). `admin.css` maps each `mark-<key>` body class to a colour.
 pub const MARKS: [(&str, &str); 5] = [("yellow", "黄"), ("blue", "蓝"), ("green", "绿"), ("coral", "珊瑚"), ("purple", "紫")];
 
+/// Whether the page `current` shows collection `c` or one of its views.
+fn shown(c: &Value, current: &str) -> bool {
+    current == format!("c:{}", c["name"].as_str().unwrap_or_default())
+        || c["views"].as_array().into_iter().flatten().any(|v| current == format!("v:{}", v["name"].as_str().unwrap_or_default()))
+}
+
 /// The nav's entries in order: a collection on its own, or a group of them (the site's sections). Each is placed by
 /// its `position` (unset: after the rest), then its name; a group sits where its first collection does. The group
-/// holding `current` comes open; the others are folded.
+/// holding `current` comes open; the others are folded, so a group adds up its unread submissions (`fresh`).
 fn nav_entries(collections: &[Value], current: &str) -> Vec<Value> {
     let mut sorted = collections.to_vec();
     sorted.sort_by_key(|c| (c["position"].as_i64().unwrap_or(i64::MAX), c["name"].as_str().unwrap_or_default().to_string()));
@@ -73,17 +79,17 @@ fn nav_entries(collections: &[Value], current: &str) -> Vec<Value> {
             entries.push(c);
             continue;
         };
-        let name = c["name"].as_str().unwrap_or_default();
-        let views = c["views"].as_array().cloned().unwrap_or_default();
-        let here = current == format!("c:{name}") || views.iter().any(|v| current == format!("v:{}", v["name"].as_str().unwrap_or_default()));
+        let here = shown(&c, current);
         let pending = c["pending"].as_bool().unwrap_or(false);
+        let fresh = c["fresh"].as_i64().unwrap_or(0);
         match entries.iter_mut().find(|e| e["group"] == g.as_str()) {
             Some(e) => {
                 e["open"] = json!(e["open"].as_bool().unwrap_or(false) || here);
                 e["pending"] = json!(e["pending"].as_bool().unwrap_or(false) || pending);
+                e["fresh"] = json!(e["fresh"].as_i64().unwrap_or(0) + fresh);
                 e["items"].as_array_mut().expect("a group has items").push(c);
             }
-            None => entries.push(json!({ "group": g, "open": here, "pending": pending, "items": [c] })),
+            None => entries.push(json!({ "group": g, "open": here, "pending": pending, "fresh": fresh, "items": [c] })),
         }
     }
     entries
@@ -103,7 +109,8 @@ fn site_texts(conn: &Connection) -> Vec<(String, String)> {
 }
 
 /// Whether the site shows a collection anywhere: a site file names it (`collection("news")`, `record('news', …)`,
-/// a form posting to `/news/new`, a link under `/news/`) or lives under `news/` (its record pages).
+/// a form posting to `/news/new`, a link under `/news/`) or lives under `news/` (its record pages). `texts` may be
+/// one surface's files, their paths taken relative to its folder.
 pub fn site_uses(texts: &[(String, String)], name: &str) -> bool {
     let quoted = [format!("\"{name}\""), format!("'{name}'"), format!("/{name}/"), format!("/{name}\""), format!("/{name}'")];
     texts.iter().any(|(path, text)| path.starts_with(&format!("{name}/")) || quoted.iter().any(|q| text.contains(q.as_str())))
@@ -116,7 +123,17 @@ pub fn site_uses(texts: &[(String, String)], name: &str) -> bool {
 /// `MARKS` key) and `chat` (`docked`, `floating` or `mini`).
 pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) -> Value {
     let mark = user.prefs["mark"].as_str().filter(|m| MARKS.iter().any(|(k, _)| k == m)).unwrap_or("yellow");
-    let texts = site_texts(conn);
+    let mut ends = ends_of(conn, "", &|n| format!("/{n}/"));
+    // The site's files split by surface (the site itself first: what is outside every surface's folder), each path
+    // taken relative to its surface's folder, so `site_uses` reads a surface as it reads the site.
+    let mut texts: Vec<Vec<(String, String)>> = vec![vec![]; ends.len().max(1)];
+    for (path, text) in site_texts(conn) {
+        let first = path.split('/').next().unwrap_or_default();
+        match ends.iter().position(|e| e["name"].as_str().is_some_and(|n| !n.is_empty() && n == first) && path.len() > first.len()) {
+            Some(i) => texts[i].push((path[first.len() + 1..].to_string(), text)),
+            None => texts[0].push((path, text)),
+        }
+    }
     let mut out = json!({
         "current": current,
         "collapsed": user.prefs["nav"] == "collapsed",
@@ -127,22 +144,53 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
         // Media once something was uploaded; Releases lives in Publish and Settings, shown here only while open.
         "media": has_media || current == "media",
         "releases": current == "releases",
-        // A database error leaves the nav without collections rather than failing the page.
-        "collections": nav_collections(conn).unwrap_or_default().into_iter().map(|mut c| {
+    });
+    // Which surfaces use each collection (in `texts` order). A database error leaves the nav without collections
+    // rather than failing the page.
+    let (collections, used): (Vec<Value>, Vec<Vec<bool>>) = nav_collections(conn)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut c| {
             let name = c["name"].as_str().unwrap_or_default().to_string();
             // Visitor and member submissions this admin has not looked at yet.
             c["fresh"] = json!(crate::access::new_submissions(conn, &name, user.prefs[format!("seen_{name}")].as_str()));
+            let used: Vec<bool> = texts.iter().map(|t| site_uses(t, &name)).collect();
             // Content the site does not show yet is marked, so it is not mistaken for something visitors see.
-            c["unused"] = json!(!site_uses(&texts, &name));
-            c
-        }).collect::<Vec<_>>(),
-    });
-    let entries = nav_entries(out["collections"].as_array().map(Vec::as_slice).unwrap_or_default(), current);
-    out["entries"] = json!(entries);
+            c["unused"] = json!(!used.contains(&true));
+            (c, used)
+        })
+        .unzip();
+    // With surfaces besides the site, each folds open to the content its files use (content two use is under
+    // both); what none uses is left for the last section. It comes open while it holds the page shown, else as this
+    // admin left it.
+    let tree = ends.len() > 1;
+    let rest: Vec<Value> =
+        if tree { collections.iter().zip(&used).filter(|(_, u)| !u.contains(&true)).map(|(c, _)| c.clone()).collect() } else { collections.clone() };
+    if tree {
+        for (i, e) in ends.iter_mut().enumerate() {
+            let mine: Vec<Value> = collections.iter().zip(&used).filter(|(_, u)| u[i]).map(|(c, _)| c.clone()).collect();
+            let key = format!("end_{}", e["name"].as_str().unwrap_or_default());
+            e["open"] = json!(user.prefs[key] == "open" || mine.iter().any(|c| shown(c, current)));
+            e["fresh"] = json!(mine.iter().map(|c| c["fresh"].as_i64().unwrap_or(0)).sum::<i64>());
+            let mut entries = nav_entries(&mine, current);
+            // A surface whose content is all one section: the surface is the folder, a second one inside it
+            // would only be a row to click through.
+            if let [only] = entries.as_slice() {
+                if let Some(mut items) = only["items"].as_array().cloned() {
+                    // Each is listed as a collection of its own, no longer as a member of the section.
+                    items.iter_mut().for_each(|c| c["group"] = Value::Null);
+                    entries = items;
+                }
+            }
+            e["entries"] = json!(entries);
+        }
+    }
+    out["tree"] = json!(tree);
+    out["entries"] = json!(nav_entries(&rest, current));
+    out["collections"] = json!(collections);
     // The surface, once there is more than the site itself: with one there is nothing to choose between. A timer is
     // listed on the same page, so one of those brings the page into the nav too.
-    let ends = ends_of(conn, "", &|n| format!("/{n}/"));
-    if ends.len() > 1 || [true, false].iter().any(|draft| !crate::timers::load(conn, *draft).is_empty()) {
+    if tree || [true, false].iter().any(|draft| !crate::timers::load(conn, *draft).is_empty()) {
         out["ends"] = json!(ends);
     }
     out
@@ -286,6 +334,11 @@ pub struct PrefsForm {
     nav: String,
     #[serde(default)]
     chat: String,
+    /// A surface in the nav (empty: the site itself) and whether it is left `open` or `closed`.
+    #[serde(default)]
+    end: String,
+    #[serde(default)]
+    fold: String,
 }
 
 /// The chat's sizes: the left panel, the bar at the bottom of the work area, the round button.
@@ -306,18 +359,28 @@ pub async fn prefs(State(app): State<Shared>, Extension(user): Extension<AdminUs
     if let Err(s) = session::check_csrf(&user, &f.csrf) {
         return (s, "表单已失效，请刷新页面后再试。").into_response();
     }
-    let (key, value) = match (f.nav.as_str(), f.chat.as_str()) {
-        ("collapsed" | "open", "") => ("nav", f.nav),
-        ("", c) if CHAT_MODES.contains(&c) => ("chat", f.chat),
+    let (key, value) = match (f.nav.as_str(), f.chat.as_str(), f.fold.as_str()) {
+        ("collapsed" | "open", "", "") => ("nav".to_string(), f.nav),
+        ("", c, "") if CHAT_MODES.contains(&c) => ("chat".to_string(), f.chat),
+        ("", "", "open" | "closed") => (format!("end_{}", f.end), f.fold),
         _ => return (StatusCode::BAD_REQUEST, "导航只能收起（collapsed）或展开（open）；对话只能是 docked、floating 或 mini。").into_response(),
     };
     let a = app.clone();
-    let saved = tokio::task::spawn_blocking(move || session::set_pref(&a.conn(), &user.token_hash, key, &value))
-        .await
-        .unwrap_or_else(|e| Err(format!("服务器内部错误：{e}")));
+    let saved = tokio::task::spawn_blocking(move || {
+        let conn = a.conn();
+        // Only a surface there is (drafted or live) is remembered, so the preferences hold no names made up.
+        if key.starts_with("end_") && !f.end.is_empty() && ![true, false].iter().any(|draft| crate::ends::load(&conn, *draft).iter().any(|e| e.name == f.end)) {
+            return Err((StatusCode::BAD_REQUEST, "没有这个端。".to_string()));
+        }
+        session::set_pref(&conn, &user.token_hash, &key, &value).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+    })
+    .await
+    .unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, format!("服务器内部错误：{e}"))));
     match saved {
+        // A post from the script gets no page back: it only saved a choice.
+        Ok(()) if headers.get("x-hc-fetch").is_some_and(|v| v == "1") => StatusCode::NO_CONTENT.into_response(),
         Ok(()) => Redirect::to(&back_to(&addr.here, &headers)).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => e.into_response(),
     }
 }
 

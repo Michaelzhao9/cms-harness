@@ -309,6 +309,13 @@
 <button type="submit" name="lang" value="zh" lang="zh-CN" aria-pressed="{{ 'true' if lang == 'zh' else 'false' }}">中文</button><button type="submit" name="lang" value="en" lang="en" aria-pressed="{{ 'true' if lang == 'en' else 'false' }}">English</button>
 </div>
 </form>
+<form class="pref" method="post" action="/admin/settings/appearance">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<span class="what"><span class="lb">{{ "对话做完直接发布"|t }}</span><span class="small">{{ "打开以后，助手在一次对话里改的东西做完就上线，不再每次等你点同意；别处等着发布的不会跟着上线。对话里读过外面来的内容（网页、访客或会员写的东西）时，还是先问你。每次直接发布都能在对话里撤回。只管你自己的对话。"|t }}</span></span>
+<div class="seg" role="group" aria-label="{{ '对话做完直接发布'|t }}">
+<button type="submit" name="publish" value="ask" aria-pressed="{{ 'false' if publish_direct else 'true' }}">{{ "每次问我"|t }}</button><button type="submit" name="publish" value="direct" aria-pressed="{{ 'true' if publish_direct else 'false' }}">{{ "直接发布"|t }}</button>
+</div>
+</form>
 </div>
 </details>
 

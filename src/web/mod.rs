@@ -68,6 +68,7 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/chat/new", post(chat::new))
         .route("/admin/chat/stop", post(chat::stop))
         .route("/admin/chat/approval/revoke", post(chat::revoke))
+        .route("/admin/chat/undo/{release}", post(chat::undo))
         .route("/admin/requests/{id}/approve", post(chat::approve))
         .route("/admin/requests/{id}/decline", post(chat::decline))
         .route("/admin/chat/events", get(chat::events))
@@ -281,10 +282,14 @@ pub async fn security_headers(State(app): State<Shared>, mut req: Request, next:
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string).or_else(|| req.uri().authority().map(|a| a.to_string())).unwrap_or_default();
     let (method, query) = (req.method().clone(), req.uri().query().map(str::to_string));
     let p = path.clone();
-    let (admin, on, plan) = tokio::task::spawn_blocking(move || (address::current(&a), crate::ends::on_subdomains(&a), address::plan(&a, &host, &method, &p, query.as_deref())))
+    let (admin, on, plan, ours) = tokio::task::spawn_blocking(move || (address::current(&a), crate::ends::on_subdomains(&a), address::plan(&a, &host, &method, &p, query.as_deref()), crate::serve::ours(&a, &host)))
         .await
-        .unwrap_or((None, false, address::Plan::Stay));
+        .unwrap_or((None, false, address::Plan::Stay, true));
     let bare = || Address { admin: None, here: app.origin.clone(), shared: None };
+    // A name that is not this environment's was pointed here by someone else: nothing is answered under it.
+    if !ours {
+        return headers(&app, &bare(), &path, (StatusCode::MISDIRECTED_REQUEST, "这个网址不是这个站点的。\nThis address is not served here.").into_response());
+    }
     match plan {
         address::Plan::Stay => {}
         address::Plan::Redirect(to) => return headers(&app, &bare(), &path, (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, to)]).into_response()),

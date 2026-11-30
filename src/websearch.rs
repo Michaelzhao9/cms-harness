@@ -52,15 +52,25 @@ pub struct Config {
     pub enabled: bool,
 }
 
-/// The saved settings, on or off.
+/// What the key is sealed as (`services::seal_own`): the key of that one service.
+fn key_owner(p: Provider) -> String {
+    format!("web_search:api_key@{}", p.code())
+}
+
+/// The saved settings, on or off. The key is the one an older version stored as it was, else the sealed one; without
+/// a key when that no longer opens (`services::LOST`).
 pub fn load(conn: &Connection) -> Option<Config> {
-    conn.query_row("SELECT provider, base_url, api_key, enabled FROM web_search WHERE id = 1", [], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, bool>(3)?))
+    conn.query_row("SELECT provider, base_url, api_key, enabled, api_key_sealed FROM web_search WHERE id = 1", [], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, bool>(3)?, r.get::<_, Option<String>>(4)?))
     })
     .optional()
     .ok()
     .flatten()
-    .and_then(|(p, base_url, api_key, enabled)| Some(Config { provider: Provider::parse(&p)?, base_url, api_key, enabled }))
+    .and_then(|(p, base_url, plain, enabled, sealed)| {
+        let provider = Provider::parse(&p)?;
+        let api_key = plain.or_else(|| sealed.and_then(|s| crate::services::open_own(&key_owner(provider), &s)));
+        Some(Config { provider, base_url, api_key, enabled })
+    })
 }
 
 /// The settings when web search is on.
@@ -68,7 +78,7 @@ pub fn active(conn: &Connection) -> Option<Config> {
     load(conn).filter(|c| c.enabled)
 }
 
-/// Saves the settings. An empty `key` keeps the saved one, unless the service changed.
+/// Saves the settings. An empty `key` keeps the saved one, unless the service changed. The key is stored sealed.
 pub fn save(conn: &Connection, provider: &str, base_url: &str, key: &str, enabled: bool) -> Result<(), String> {
     let p = Provider::parse(provider).ok_or("请选一个搜索服务：SearXNG、Brave 或 Tavily。")?;
     let base_url = base_url.trim().trim_end_matches('/');
@@ -84,10 +94,11 @@ pub fn save(conn: &Connection, provider: &str, base_url: &str, key: &str, enable
     if enabled && p != Provider::Searxng && key.is_none() {
         return Err(format!("{} 需要密钥。", name(p)));
     }
+    let sealed = key.as_deref().map(|k| crate::services::seal_own(&key_owner(p), k)).transpose()?;
     conn.execute(
-        "INSERT INTO web_search(id, provider, base_url, api_key, enabled) VALUES (1, ?1, ?2, ?3, ?4)
-         ON CONFLICT(id) DO UPDATE SET provider = ?1, base_url = ?2, api_key = ?3, enabled = ?4",
-        params![p.code(), base_url, key, enabled],
+        "INSERT INTO web_search(id, provider, base_url, api_key, enabled, api_key_sealed) VALUES (1, ?1, ?2, NULL, ?4, ?3)
+         ON CONFLICT(id) DO UPDATE SET provider = ?1, base_url = ?2, api_key = NULL, enabled = ?4, api_key_sealed = ?3",
+        params![p.code(), base_url, sealed, enabled],
     )
     .map_err(|e| format!("保存联网搜索设置失败：{e}"))?;
     Ok(())
@@ -140,7 +151,11 @@ pub async fn search(cfg: &Config, query: &str, count: usize) -> Result<Value, St
     let count = count.clamp(1, 10);
     let http = client(20)?;
     let fail = |e: reqwest::Error| format!("搜索服务连不上：{e}");
-    let key = cfg.api_key.clone().unwrap_or_default();
+    // Turned on, these two always had a key: without one now, the saved key no longer opens.
+    let key = match (cfg.provider, &cfg.api_key) {
+        (Provider::Brave | Provider::Tavily, None) => return Err(format!("{} 的密钥{}请到 设置 → 联网搜索 把密钥重新填一遍。", name(cfg.provider), crate::services::LOST)),
+        (_, key) => key.clone().unwrap_or_default(),
+    };
     let (body, list_at, title, snippet): (Value, &[&str], &str, &str) = match cfg.provider {
         Provider::Searxng => {
             let base = cfg.base_url.clone().ok_or("还没有填 SearXNG 的网址。")?;

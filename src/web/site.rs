@@ -63,22 +63,30 @@ async fn shown(app: Shared, req: Request) -> Response {
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default().to_ascii_lowercase();
     let accept_language = req.headers().get(header::ACCEPT_LANGUAGE).and_then(|h| h.to_str().ok()).unwrap_or_default().to_string();
     let member_token = session::cookie_value(req.headers(), crate::members::COOKIE);
-    let a = app.clone();
-    let resp = tokio::task::spawn_blocking(move || {
-        // A live page only reads: what it renders is kept in memory (`cache`), and nothing is written down about
-        // the visit. So it is answered on a reader, whatever the writer is busy with.
-        let conn = a.read();
-        // The member cookie only personalises the live site when member login is live.
-        let member = member_token
-            .filter(|_| crate::members::login_enabled(&conn, false))
-            .and_then(|t| crate::members::from_token(&conn, &t))
-            .map(|m| crate::members::member_json(&m));
-        let v = Visit { app: &a, conn: &conn, mode: Mode::Live, base: "", path: &path, query: &query, if_none_match, framers, member, lang, admin_url,
-            host, accept_language, site: Default::default() };
-        v.respond()
-    })
-    .await
-    .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("服务器内部错误：{e}")).into_response());
+    // A page kept for visitors, while this server's reading of what was published since is fresh (`Cache::peek`):
+    // answered here, with no database connection and no thread to wait on one. (With a member's cookie the member
+    // is looked up first, which takes a reader.)
+    let hit = member_token.is_none().then(|| app.cache.peek(&cache_key(lang, &host, &path, &query))).flatten();
+    let resp = match hit {
+        Some(hit) => kept(hit, if_none_match.as_deref()),
+        None => {
+            let a = app.clone();
+            let read = tokio::task::spawn_blocking(move || {
+                // A live page only reads: what it renders is kept in memory (`cache`), and nothing is written down
+                // about the visit. So it is answered on a reader, whatever the writer is busy with.
+                let conn = a.read();
+                // The member cookie only personalises the live site when member login is live.
+                let member = member_token
+                    .filter(|_| crate::members::login_enabled(&conn, false))
+                    .and_then(|t| crate::members::from_token(&conn, &t))
+                    .map(|m| crate::members::member_json(&m));
+                let v = Visit { app: &a, conn: &conn, mode: Mode::Live, base: "", path: &path, query: &query, if_none_match, framers, member, lang, admin_url,
+                    host, accept_language, site: Default::default() };
+                v.respond()
+            });
+            read.await.unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("服务器内部错误：{e}")).into_response())
+        }
+    };
     // The Chinese / EN switch: remember the pick for the next pages.
     match picked {
         Some(l) => ([(header::SET_COOKIE, crate::i18n::remember(l))], resp).into_response(),
@@ -211,16 +219,33 @@ pub fn account_page(app: &App, conn: &Connection, which: &str, form: Value, stat
     v.page(&v.account_template(which), extra, status)
 }
 
-/// A page from the cache, as it was sent the first time.
-fn cached(hit: crate::cache::Entry) -> Response {
-    let mut resp = (StatusCode::from_u16(hit.status).unwrap_or(StatusCode::OK), hit.body).into_response();
-    for (k, v) in hit.headers {
-        if let (Ok(k), Ok(v)) = (header::HeaderName::try_from(k), HeaderValue::from_str(&v)) {
+/// The cache key of a live request from a visitor who is not signed in. The site's language is not in it: that
+/// follows from the host and the path, which are, and the site's languages, a setting.
+fn cache_key(lang: crate::i18n::Lang, host: &str, path: &str, query: &[(String, String)]) -> String {
+    // Each name and value spelled so that it cannot be read as two: `a=1&b=2` in one value is not `a=1`, `b=2`.
+    let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
+    let mut q: Vec<String> = query.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect();
+    q.sort();
+    format!("{}|{host}|{path}?{}", lang.code(), q.join("&"))
+}
+
+/// A page from the cache, as it was sent the first time; or, to a browser that already has this very copy (a
+/// stylesheet, a script, an image; `theirs` is its `If-None-Match`), word that it has, under the headers the copy
+/// went out with.
+fn kept(hit: crate::cache::Entry, theirs: Option<&str>) -> Response {
+    let etag = hit.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("etag")).map(|(_, v)| v.as_str());
+    let has_it = etag.is_some() && theirs.map(|t| t.trim_start_matches("W/")) == etag;
+    let mut resp = match has_it {
+        true => StatusCode::NOT_MODIFIED.into_response(),
+        false => (StatusCode::from_u16(hit.status).unwrap_or(StatusCode::OK), hit.body).into_response(),
+    };
+    for (k, v) in hit.headers.iter().filter(|(k, _)| !(has_it && k.eq_ignore_ascii_case("content-type"))) {
+        if let (Ok(k), Ok(v)) = (header::HeaderName::try_from(k.as_str()), HeaderValue::from_str(v)) {
             resp.headers_mut().insert(k, v);
         }
     }
     resp.headers_mut().insert("x-cms-cache", HeaderValue::from_static("hit"));
-    if let Some(gz) = hit.gz {
+    if let Some(gz) = hit.gz.filter(|_| !has_it) {
         resp.extensions_mut().insert(super::gzip::Gzipped(gz));
     }
     resp
@@ -245,16 +270,7 @@ impl Visit<'_> {
         // A page kept for visitors is answered before anything else is read: what decided it the first time (the
         // site's languages, the surface doors, which file answers the address) is among what it depends on.
         if let Some(hit) = self.cache_key().and_then(|k| self.app.cache.get(self.conn, &k)) {
-            // A browser that already has this very copy (a stylesheet, a script, an image) is told so.
-            let etag = hit.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("etag")).map(|(_, v)| v.clone());
-            if let (Some(etag), Some(theirs)) = (etag, self.if_none_match.as_deref()) {
-                if theirs.trim_start_matches("W/") == etag {
-                    let mut resp = (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
-                    resp.headers_mut().insert("x-cms-cache", HeaderValue::from_static("hit"));
-                    return self.finish(resp, None);
-                }
-            }
-            return cached(hit);
+            return kept(hit, self.if_none_match.as_deref());
         }
         let rel = self.path.strip_prefix('/').unwrap_or(self.path);
         if reserved(rel.trim_end_matches('/')) {
@@ -284,16 +300,19 @@ impl Visit<'_> {
         }
     }
 
-    /// The cache key of this request: only live pages for visitors who are not signed in. The site's language is
-    /// not in it: that follows from the host and the path, which are, and the site's languages, a setting.
+    /// The cache key of this request (`cache_key`): only live pages for visitors who are not signed in.
     fn cache_key(&self) -> Option<String> {
-        (self.mode == Mode::Live && self.member.is_none()).then(|| {
-            // Each name and value spelled so that it cannot be read as two: `a=1&b=2` in one value is not `a=1`, `b=2`.
-            let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
-            let mut q: Vec<String> = self.query.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect();
-            q.sort();
-            format!("{}|{}|{}?{}", self.lang.code(), self.host, self.path, q.join("&"))
-        })
+        (self.mode == Mode::Live && self.member.is_none()).then(|| cache_key(self.lang, &self.host, self.path, self.query))
+    }
+
+    /// Keeps an answer for the visitors after this one, under `key`, until something in `deps` is published again.
+    fn keep(&self, key: String, mut resp: Response, deps: std::collections::BTreeSet<String>, body: Vec<u8>) -> Response {
+        let headers = resp.headers().iter().filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string()))).collect();
+        if let Some(gz) = self.app.cache.put(self.conn, key, deps, resp.status().as_u16(), headers, body) {
+            resp.extensions_mut().insert(super::gzip::Gzipped(gz));
+        }
+        resp.headers_mut().insert("x-cms-cache", HeaderValue::from_static("miss"));
+        resp
     }
 
     fn route(&self, rel: &str) -> Result<Response, String> {
@@ -346,7 +365,12 @@ impl Visit<'_> {
         match rel {
             "sitemap.xml" => {
                 let xml = site::sitemap(self.conn, &self.app.origin)?;
-                return Ok(self.finish(([(header::CONTENT_TYPE, "application/xml; charset=utf-8")], xml).into_response(), None));
+                let resp = self.finish(([(header::CONTENT_TYPE, "application/xml; charset=utf-8")], xml.clone()).into_response(), None);
+                // Kept like a page: until a page file or a record is published again.
+                return Ok(match self.cache_key() {
+                    Some(key) => self.keep(key, resp, site::sitemap_deps(self.conn)?, xml.into_bytes()),
+                    None => resp,
+                });
             }
             "robots.txt" => {
                 return Ok(self.finish(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], format!("{}{}", crate::shield::robots(&self.app.shield.config()), site::robots(&self.app.origin))).into_response(), None));
@@ -366,11 +390,18 @@ impl Visit<'_> {
         }
         // A project that routes itself: an address that names no file (no extension) is its home page's to draw.
         // The page is the `200.html` of the surface the address is in, or the site's.
-        if !parts.last().is_some_and(|last| last.contains('.')) {
+        let names_file = parts.last().is_some_and(|last| last.contains('.'));
+        if !names_file {
             let own = self.fallback_of(rel);
-            if site::file(self.conn, self.mode, &own)?.is_some() {
+            if site::exists(self.conn, self.mode, &own) {
                 return Ok(self.page(&own, json!({}), StatusCode::OK));
             }
+        }
+        // A file that is not there (a picture a page still names, a scanner's guess): what asks for it shows no
+        // page, so it gets a few bytes, not the site's own 404 page drawn for nobody.
+        if names_file && !rel.ends_with(".html") && !rel.ends_with(".htm") {
+            let headers = [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")];
+            return Ok((StatusCode::NOT_FOUND, headers, "没有这个文件。").into_response());
         }
         Ok(self.not_found())
     }
@@ -406,7 +437,8 @@ impl Visit<'_> {
             // A fragment asked for by its own address, which cannot stand without what its page gives it: it is
             // nobody's page. (Looked up only on this failure, so no page that works pays for it.)
             if page.status() == StatusCode::INTERNAL_SERVER_ERROR && site::pulled_in(self.conn, self.mode)?.contains(name) {
-                return Ok(self.not_found());
+                // Not kept: what it failed on is not known, so nor is what would make it a page.
+                return Ok(self.missing(false));
             }
             return Ok(page);
         }
@@ -432,15 +464,10 @@ impl Visit<'_> {
         let Some(key) = keep else {
             return Ok(self.finish(([(header::CONTENT_TYPE, site::content_type(name)), (header::ETAG, etag.as_str())], body).into_response(), None));
         };
-        let mut resp = self.finish(([(header::CONTENT_TYPE, site::content_type(name)), (header::ETAG, etag.as_str())], body.clone()).into_response(), None);
+        let resp = self.finish(([(header::CONTENT_TYPE, site::content_type(name)), (header::ETAG, etag.as_str())], body.clone()).into_response(), None);
         let rel = self.path.strip_prefix('/').unwrap_or(self.path);
         let deps = candidates(rel).into_iter().chain([name.to_string()]).map(|c| format!("f:{c}")).collect();
-        let headers = resp.headers().iter().filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string()))).collect();
-        if let Some(gz) = self.app.cache.put(self.conn, key, deps, 200, headers, body) {
-            resp.extensions_mut().insert(super::gzip::Gzipped(gz));
-        }
-        resp.headers_mut().insert("x-cms-cache", HeaderValue::from_static("miss"));
-        Ok(resp)
+        Ok(self.keep(key, resp, deps, body))
     }
 
     /// The language this request is in, on a multilingual site.
@@ -487,7 +514,13 @@ impl Visit<'_> {
     }
 
     /// Renders a template into a page: the import map and, in preview, the preview's assets go after `<head>`.
+    /// A page that answers 200 is kept for the visitors after this one.
     fn page(&self, template: &str, extra: Value, status: StatusCode) -> Response {
+        self.drawn(template, extra, status, status == StatusCode::OK)
+    }
+
+    /// `page`, kept for the next visitors when `keep` says it may be.
+    fn drawn(&self, template: &str, extra: Value, status: StatusCode, keep: bool) -> Response {
         let query: serde_json::Map<String, Value> = self.query.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
         let mut ctx = json!({
             "site": { "name": self.app.name(self.conn, self.mode == Mode::Preview), "origin": self.app.origin },
@@ -585,31 +618,35 @@ impl Visit<'_> {
             }
         }
         let hash = map.map(|m| base64::engine::general_purpose::STANDARD.encode(Sha256::digest(m.as_bytes())));
-        let cache = self.cache_key().filter(|_| status == StatusCode::OK && !rendered.deps.contains(site::CLOCK)).map(|k| (k, html.clone()));
-        let mut resp = self.finish((status, Html(html)).into_response(), hash.as_deref());
-        if let Some((key, body)) = cache {
-            // What decides this page: what it read, and every file that could have answered this address.
-            let rel = self.path.strip_prefix('/').unwrap_or(self.path);
-            let mut deps = rendered.deps;
-            deps.extend(candidates(rel).into_iter().map(|c| format!("f:{c}")));
-            let headers = resp.headers().iter().filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string()))).collect();
-            if let Some(gz) = self.app.cache.put(self.conn, key, deps, status.as_u16(), headers, body.into_bytes()) {
-                resp.extensions_mut().insert(super::gzip::Gzipped(gz));
-            }
-            resp.headers_mut().insert("x-cms-cache", HeaderValue::from_static("miss"));
+        let cache = self.cache_key().filter(|_| keep && !rendered.deps.contains(site::CLOCK)).map(|k| (k, html.clone()));
+        let resp = self.finish((status, Html(html)).into_response(), hash.as_deref());
+        let Some((key, body)) = cache else { return resp };
+        // What decides this page: what it read, and every file that could have answered this address.
+        let rel = self.path.strip_prefix('/').unwrap_or(self.path);
+        let mut deps = rendered.deps;
+        deps.extend(candidates(rel).into_iter().map(|c| format!("f:{c}")));
+        // That nothing is here: also every record, any of which may come to live at this address.
+        if status == StatusCode::NOT_FOUND {
+            deps.insert("records".into());
         }
-        resp
+        self.keep(key, resp, deps, body.into_bytes())
     }
 
     /// A site file `account/login.html` (or signup) replaces the built-in page when there is one.
     fn account_template(&self, which: &str) -> String {
         let own = format!("account/{which}.html");
-        if matches!(site::file(self.conn, self.mode, &own), Ok(Some(_))) { own } else { "_hc/account.html".into() }
+        if site::exists(self.conn, self.mode, &own) { own } else { "_hc/account.html".into() }
     }
 
+    /// The 404 page, kept like any page: a dead link asked for again and again is drawn once. Not while some
+    /// collection's record pages are behind a read rule, which may open one with the passing of time alone.
     fn not_found(&self) -> Response {
-        let custom = matches!(site::file(self.conn, self.mode, "404.html"), Ok(Some(_)));
-        self.page(if custom { "404.html" } else { "_hc/404.html" }, json!({}), StatusCode::NOT_FOUND)
+        self.missing(self.mode == Mode::Live && !crate::routes::ruled(self.conn))
+    }
+
+    fn missing(&self, keep: bool) -> Response {
+        let custom = site::exists(self.conn, self.mode, "404.html");
+        self.drawn(if custom { "404.html" } else { "_hc/404.html" }, json!({}), StatusCode::NOT_FOUND, keep)
     }
 
     /// A page that could not be built: a plain 500 on the live site, the reason in preview.
