@@ -285,7 +285,7 @@ fn list_ctx(app: &App, user: &AdminUser, def: &CollectionDef, view: Option<&View
                         let v = &r["data"][*c];
                         let first = v.as_array().and_then(|a| a.first()).unwrap_or(v);
                         let thumb = (f.kind == FieldType::Media).then(|| first.as_str()).flatten().and_then(|p| p.strip_prefix("/uploads/")).filter(|n| !n.ends_with(".pdf"));
-                        json!({ "text": show(f, v), "thumb": thumb })
+                        json!({ "text": show(f, v), "thumb": thumb, "bool": (f.kind == FieldType::Boolean).then(|| v == &Value::Bool(true)) })
                     }
                 })
                 .collect();
@@ -350,6 +350,9 @@ fn list_ctx(app: &App, user: &AdminUser, def: &CollectionDef, view: Option<&View
         "heading": view.map_or(def.title.as_str(), |v| v.title.as_str()),
         "summary": summary,
         "collection": def.name,
+        // Configuration of a surface is drawn plainly: no tabs, no search, a sheet of settings for one record.
+        "config": def.config && view.is_none(),
+        "single": def.single,
         "base": base,
         "tab": tab,
         "tabs": tabs,
@@ -477,7 +480,9 @@ fn collection_page(app: &App, user: &AdminUser, name: &str, params: &Params, typ
     let def = collection(app, name)?;
     let mut ctx = list_ctx(app, user, &def, None, params, None)?;
     let status = typed.as_ref().map_or(StatusCode::OK, |t| t.status);
-    if typed.is_some() || (param(params, "new") == "1" && ctx["can_create"] == true) {
+    // A sheet of settings nobody has filled in yet opens as the form itself, not as an empty list.
+    let blank = def.config && def.single && ctx["sections"][0]["rows"].as_array().is_some_and(|r| r.is_empty());
+    if typed.is_some() || ((blank || param(params, "new") == "1") && ctx["can_create"] == true) {
         ctx["form"] = new_form(app, user, &def, typed.as_ref())?;
     }
     // What a builder changes by hand about the collection itself: its name, its group, one more field.

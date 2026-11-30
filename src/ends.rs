@@ -32,6 +32,32 @@ pub struct End {
     /// read them off the member (`members::TAGS`). A surface that names some gets a People page in the admin.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// What its People page is called and what its tags are called there, as whoever built the surface named
+    /// them (`Staff`, `Duties`); unset: the admin's own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub people_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags_title: Option<String>,
+}
+
+/// A name the People page shows (the page's own, or what its tags are called): a few words, or none (`""` puts
+/// the admin's own word back).
+fn page_word(word: String) -> Result<Option<String>, String> {
+    let word = word.trim().to_string();
+    if word.chars().count() > 12 || crate::schema::unseen(&word) {
+        return Err(format!("“{word}”不能用：人员页的名字和标签的叫法最多 12 个字，里面不能有看不见的字符。"));
+    }
+    Ok(Some(word).filter(|w| !w.is_empty()))
+}
+
+/// What `set` changes on a surface: each is left as it was when `None`.
+#[derive(Default)]
+pub struct Change {
+    pub title: Option<String>,
+    pub enter: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub people_title: Option<String>,
+    pub tags_title: Option<String>,
 }
 
 /// The tags of a surface as they will be kept, or why one will not do. A tag is a short word: it is kept in a
@@ -192,7 +218,7 @@ pub fn list(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> 
             Some(_) => "published",
         };
         let (n, pending) = files(conn, &e.name, &now)?;
-        out.push(json!({ "name": e.name, "title": e.title, "path": format!("/{}/", e.name), "url": at(&e.name), "enter": e.enter, "tags": e.tags, "status": status, "files": n, "pending": pending || status != "published" }));
+        out.push(json!({ "name": e.name, "title": e.title, "path": format!("/{}/", e.name), "url": at(&e.name), "enter": e.enter, "tags": e.tags, "people_title": e.people_title, "tags_title": e.tags_title, "status": status, "files": n, "pending": pending || status != "published" }));
     }
     for e in live.iter().filter(|l| !now.iter().any(|e| e.name == l.name)) {
         let (n, _) = files(conn, &e.name, &live)?;
@@ -202,7 +228,8 @@ pub fn list(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> 
 }
 
 /// Makes a surface or changes one: a draft.
-pub fn set(conn: &Connection, actor: &Actor, name: &str, title: Option<String>, enter: Option<String>, tags: Option<Vec<String>>, note: &str) -> Result<Value, String> {
+pub fn set(conn: &Connection, actor: &Actor, name: &str, change: Change, note: &str) -> Result<Value, String> {
+    let Change { title, enter, tags, people_title, tags_title } = change;
     check_name(conn, name)?;
     let mut ends = load(conn, true);
     let title = title.map(|t| t.trim().to_string());
@@ -213,7 +240,7 @@ pub fn set(conn: &Connection, actor: &Actor, name: &str, title: Option<String>, 
         Some(i) => i,
         None => {
             let title = title.clone().ok_or_else(|| format!("新建端“{name}”要给它一个标题（title），比如“老师端”。"))?;
-            ends.push(End { name: name.into(), title, enter: open_door(), tags: vec![] });
+            ends.push(End { name: name.into(), title, enter: open_door(), tags: vec![], people_title: None, tags_title: None });
             ends.len() - 1
         }
     };
@@ -227,6 +254,12 @@ pub fn set(conn: &Connection, actor: &Actor, name: &str, title: Option<String>, 
     }
     if let Some(t) = tags {
         ends[at].tags = check_tags(t)?;
+    }
+    if let Some(t) = people_title {
+        ends[at].people_title = page_word(t)?;
+    }
+    if let Some(t) = tags_title {
+        ends[at].tags_title = page_word(t)?;
     }
     if (ends[at].enter != "public" || !ends[at].tags.is_empty()) && !crate::members::login_enabled(conn, true) {
         return Err("不是所有人都能进的端、有人员标签的端要先有会员账号：先用 set_member_login 打开会员登录。".into());

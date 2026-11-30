@@ -144,6 +144,11 @@ pub(super) struct SetEnd {
     /// surface (accounts made by hand, tags picked by a click). A member's tags are in the attribute `tag`, joined
     /// by 、: a function reads req.member.tag and decides what each tag may do. [] takes them away.
     pub(super) tags: Option<Vec<String>>,
+    /// What this surface's People page is called in its 配置 folder, in the words its owner would use, like "员工"
+    /// or "老师账号"; "" puts the admin's own word (人员) back.
+    pub(super) people_title: Option<String>,
+    /// What the tags are called on that page, like "职责" or "岗位"; "" puts the admin's own word (标签) back.
+    pub(super) tags_title: Option<String>,
     pub(super) note: String,
 }
 

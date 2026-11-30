@@ -57,6 +57,12 @@ pub(super) struct CreateCollection {
     pub(super) group: Option<String>,
     /// Order in the admin nav, lowest first: follow the site's own navigation.
     pub(super) position: Option<i64>,
+    /// true: this is configuration of the surface that uses it, not its content: what someone sets once and the
+    /// surface's pages and functions read (its options and lists such as warehouses or categories; with
+    /// single: true, one form of settings such as a company name, a prefix, a switch). The admin lists it in that
+    /// surface's 配置 folder under the name you give it (title), drawn from its fields: design it to be read at a
+    /// glance (a short title, field titles a person would say, few fields, select and boolean over free text).
+    pub(super) config: Option<bool>,
     /// Indexes over two or three fields together, in order, for lists of many records that compare the first
     /// for equality and filter or sort by the next: [["org", "status"], ["org", "due"]] serves "org = 3 and status
     /// = open" and "org = 3, newest due first". At most 5; single-value text, number, boolean, date, select and
@@ -117,6 +123,8 @@ pub(super) struct UpdateCollection {
     pub(super) group: Option<String>,
     /// Order in the admin nav, lowest first.
     pub(super) position: Option<i64>,
+    /// true: list it in the 配置 folder of the surface that uses it (see create_collection); false: with its content.
+    pub(super) config: Option<bool>,
     /// The collection's indexes over several fields, all of them (see create_collection); [] removes them.
     pub(super) indexes: Option<Vec<Vec<String>>>,
     /// false: no versions from now on (see create_collection); true: kept again.
@@ -218,6 +226,7 @@ pub(super) fn create_collection(conn: &Connection, actor: &Actor, a: CreateColle
         untranslated: a.untranslated,
         group: a.group.map(|g| g.trim().to_string()).filter(|g| !g.is_empty()),
         position: a.position,
+        config: a.config.unwrap_or(false),
         indexes: a.indexes.unwrap_or_default(),
         // Only the exception is written down: a definition that says nothing keeps history and is searched.
         history: a.history.filter(|keep| !keep),
@@ -285,6 +294,9 @@ pub(super) fn update_collection(conn: &Connection, actor: &Actor, a: UpdateColle
     }
     if let Some(p) = a.position {
         def.position = Some(p);
+    }
+    if let Some(c) = a.config {
+        def.config = c;
     }
     for f in a.add_fields.unwrap_or_default() {
         if def.field(&f.name).is_some() {

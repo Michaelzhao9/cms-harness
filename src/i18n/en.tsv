@@ -1688,3 +1688,5 @@ QQ 没有收下这条消息（{}：{}）。	QQ did not take this message ({}: {}
 至少 6 位	At least 6 characters
 这个端没有人员页：它用不到账号。	This surface has no People page: it has no use for accounts.
 邮箱或账号	Email or account name
+配置	Configuration
+“{}”不能用：人员页的名字和标签的叫法最多 12 个字，里面不能有看不见的字符。	“{}” will not do: the People page's name and what its tags are called are at most 12 characters, with none that cannot be seen.

@@ -21,7 +21,7 @@ fn nav_collections(conn: &Connection) -> crate::db::Result<Vec<Value>> {
         "SELECT c.name, json_extract(coalesce(c.draft, c.published), '$.title'), {count},
                 c.draft IS NOT NULL OR c.draft_deleted = 1 OR {waiting},
                 json_extract(coalesce(c.draft, c.published), '$.group'), json_extract(coalesce(c.draft, c.published), '$.position'),
-                json_extract(coalesce(c.draft, c.published), '$.single')
+                json_extract(coalesce(c.draft, c.published), '$.single'), json_extract(coalesce(c.draft, c.published), '$.config')
          FROM collections c WHERE c.deleted = 0 OR c.draft IS NOT NULL ORDER BY c.name",
         count = crate::changes::count_sql("c.name"),
         waiting = crate::changes::waiting_sql("c.name"),
@@ -32,7 +32,7 @@ fn nav_collections(conn: &Connection) -> crate::db::Result<Vec<Value>> {
             let title: Option<String> = r.get(1)?;
             Ok(json!({ "name": name, "title": title.unwrap_or_else(|| name.clone()), "count": r.get::<_, i64>(2)?,
                 "pending": r.get::<_, bool>(3)?, "views": [], "group": r.get::<_, Option<String>>(4)?,
-                "position": r.get::<_, Option<i64>>(5)?, "single": r.get::<_, Option<bool>>(6)?.unwrap_or(false), "href": format!("/admin/c/{name}") }))
+                "position": r.get::<_, Option<i64>>(5)?, "single": r.get::<_, Option<bool>>(6)?.unwrap_or(false), "config": r.get::<_, Option<bool>>(7)?.unwrap_or(false), "href": format!("/admin/c/{name}") }))
         })?
         .collect::<crate::db::Result<_>>()?;
     // A collection of one record (an About page) opens that record; a list opens the list.
@@ -185,15 +185,30 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
     let used: Vec<Vec<bool>> = used.into_iter().zip(&reached).filter(|(_, r)| user.ends.is_none() || **r).map(|(u, _)| u).collect();
     if tree {
         for (i, e) in ends.iter_mut().enumerate() {
-            let mine: Vec<Value> = collections.iter().zip(&used).filter(|(_, u)| u[i]).map(|(c, _)| c.clone()).collect();
+            // What the surface uses is its content, or its configuration: what it is set up with (`config` on a
+            // collection, as whoever built it said) and the people it has to look after. Those are one folder,
+            // listed last, so that nobody takes a setting for content.
+            let (set_up, mine): (Vec<Value>, Vec<Value>) = collections.iter().zip(&used).filter(|(_, u)| u[i]).map(|(c, _)| c.clone()).partition(|c| c["config"] == true);
             let name = e["name"].as_str().unwrap_or_default().to_string();
             let key = format!("end_{name}");
-            // A surface with people of its own has a People page, listed after its content.
-            let people = !name.is_empty() && e["status"] != "deleting" && has_people(e, &texts[i]);
+            // An admin with surfaces of their own has the People page of one that names tags: those say which
+            // members are its people (`people::Desk`).
+            let named = e["tags"].as_array().is_some_and(|t| !t.is_empty());
+            let people = (user.ends.is_none() || named) && !name.is_empty() && e["status"] != "deleting" && has_people(e, &texts[i]);
             let at_people = current == format!("p:{name}");
-            e["people"] = json!(people.then(|| json!({ "href": format!("/admin/e/{name}/people"), "here": at_people })));
-            e["open"] = json!(user.prefs[&key] == "open" || (alone && user.prefs[&key] != "closed") || at_people || mine.iter().any(|c| shown(c, current)));
-            e["fresh"] = json!(mine.iter().map(|c| c["fresh"].as_i64().unwrap_or(0)).sum::<i64>());
+            let in_config = at_people || set_up.iter().any(|c| shown(c, current));
+            if people || !set_up.is_empty() {
+                let mut items = set_up.clone();
+                items.sort_by_key(|c| (c["position"].as_i64().unwrap_or(i64::MAX), c["name"].as_str().unwrap_or_default().to_string()));
+                e["config"] = json!({
+                    "items": items,
+                    "people": people.then(|| json!({ "href": format!("/admin/e/{name}/people"), "here": at_people, "title": e["people_title"] })),
+                    "open": in_config || user.prefs[format!("cfg_{name}")] == "open",
+                    "pending": set_up.iter().any(|c| c["pending"] == true),
+                });
+            }
+            e["open"] = json!(user.prefs[&key] == "open" || (alone && user.prefs[&key] != "closed") || in_config || mine.iter().any(|c| shown(c, current)));
+            e["fresh"] = json!(mine.iter().chain(&set_up).map(|c| c["fresh"].as_i64().unwrap_or(0)).sum::<i64>());
             let mut entries = nav_entries(&mine, current);
             // A surface whose content is all one section: the surface is the folder, a second one inside it
             // would only be a row to click through.
@@ -367,6 +382,9 @@ pub struct PrefsForm {
     end: String,
     #[serde(default)]
     fold: String,
+    /// `cfg`: the fold is that surface's Configuration folder, not the surface.
+    #[serde(default)]
+    part: String,
 }
 
 /// The chat's sizes: the left panel, the bar at the bottom of the work area, the round button.
@@ -387,21 +405,22 @@ pub async fn prefs(State(app): State<Shared>, Extension(user): Extension<AdminUs
     if let Err(s) = session::check_csrf(&user, &f.csrf) {
         return (s, "表单已失效，请刷新页面后再试。").into_response();
     }
+    let folds = !f.fold.is_empty();
     let (key, value) = match (f.nav.as_str(), f.chat.as_str(), f.fold.as_str()) {
         ("collapsed" | "open", "", "") => ("nav".to_string(), f.nav),
         ("", c, "") if CHAT_MODES.contains(&c) => ("chat".to_string(), f.chat),
-        ("", "", "open" | "closed") => (format!("end_{}", f.end), f.fold),
+        ("", "", "open" | "closed") => (format!("{}_{}", if f.part == "cfg" { "cfg" } else { "end" }, f.end), f.fold),
         _ => return (StatusCode::BAD_REQUEST, "导航只能收起（collapsed）或展开（open）；对话只能是 docked、floating 或 mini。").into_response(),
     };
     let a = app.clone();
     let saved = tokio::task::spawn_blocking(move || {
         let conn = a.conn();
         // Only a surface there is (drafted or live) is remembered, so the preferences hold no names made up.
-        if key.starts_with("end_") && !f.end.is_empty() && ![true, false].iter().any(|draft| crate::ends::load(&conn, *draft).iter().any(|e| e.name == f.end)) {
+        if folds && !f.end.is_empty() && ![true, false].iter().any(|draft| crate::ends::load(&conn, *draft).iter().any(|e| e.name == f.end)) {
             return Err((StatusCode::BAD_REQUEST, "没有这个端。".to_string()));
         }
         // Nor one that is not theirs: the same answer, so that asking tells nothing.
-        if key.starts_with("end_") && crate::reach::Reach::of(&conn, &user.actor()).is_some_and(|reach| !reach.end(&f.end)) {
+        if folds && crate::reach::Reach::of(&conn, &user.actor()).is_some_and(|reach| !reach.end(&f.end)) {
             return Err((StatusCode::BAD_REQUEST, "没有这个端。".to_string()));
         }
         session::set_pref(&conn, &user.token_hash, &key, &value).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))

@@ -66,6 +66,13 @@ is there.
 - **No structure and no code, whatever their role.** A page's template and a server function read any collection,
   so whoever could write one would be giving themselves the rest. A scoped admin changes records and publishes
   them; pages, collections, screens, surfaces, timers and settings are not theirs.
+- **Their surface's people, and nobody else.** Members are the site's, not one surface's, so the People page keeps
+  the line itself (`web/people.rs`, `Desk`): a scoped admin has the page only for a surface of theirs that names
+  tags, and its people are the members who carry one of them. Anyone else is answered as nobody: no tag is put on
+  them, no password set, no account turned off, and a new account is made with one of the surface's tags or not
+  at all. A member who also carries a tag from somewhere else keeps their password and stays on: that account is
+  the top account's to reset. A tag two surfaces both name is one tag, and its bearers are both surfaces' people.
+  The assistant of a scoped admin has none of the members tools.
 - **Checked in the kernel**, not in the pages: a short list of tools (`tools/scoped.rs`), each checked before it
   runs and with what it lists cut down after; everything else is refused. Publishing and taking a release back
   are checked in `changes::publish` and `changes::undo` themselves, which a request, a schedule, the chat and a

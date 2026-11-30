@@ -192,6 +192,11 @@ pub struct CollectionDef {
     /// Its place in the admin nav, lowest first; a group sits where its first collection does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<i64>,
+    /// `true`: it is part of how a surface is set up (its options, the lists someone fills in once and its pages
+    /// read) rather than what the surface is for. The admin lists it in that surface's Configuration folder,
+    /// after the content. The kernel reads nothing else into it.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub config: bool,
     /// Indexes over two or three fields together, in order (`[["org", "status"], ["org", "due"]]`): a list that
     /// compares the first ones for equality and filters or sorts by the next is read along one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -1,13 +1,15 @@
 {% extends "base.html" %}
-{% block title %}{{ heading }}{% endblock %}
+{% block title %}{{ of }} · {{ heading|t }}{% endblock %}
 {% block main %}
 {%- import "icons.html" as i %}
 <div class="page env people">
-<h1>{{ heading }}</h1>
+<p class="cfg-of">{{ i.icon("gear", 15) }}{{ of }} · {{ "配置"|t }}</p>
+<h1>{{ heading|t }}</h1>
 {% if error %}<p class="note bad" role="alert">{{ error|t }}</p>{% endif %}
 
 <section aria-labelledby="people-list">
 <h2 id="people-list">{{ summary|t }}</h2>
+{% if tally %}<ul class="tally" aria-label="{{ tags_title|t }}">{% for t in tally %}<li><b>{{ t.n }}</b>{{ t.name }}</li>{% endfor %}</ul>{% endif %}
 <ul class="went who">
 {% for r in rows -%}
 <li{% if r.disabled %} class="off"{% endif %}>
@@ -16,7 +18,7 @@
 {% if r.disabled -%}
 <span class="kind">{{ "已停用"|t }}</span>
 {%- else -%}
-{% if r.tags %}<span class="tagpicks" role="group" aria-label="{{ '标签'|t }}">
+{% if r.tags %}<span class="tagpicks" role="group" aria-label="{{ tags_title|t }}">
 {%- for t in r.tags %}<form method="post" action="/admin/e/{{ end }}/people/{{ r.id }}/tags"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="tag" value="{{ t.name }}"><input type="hidden" name="on" value="{{ '0' if t.on else '1' }}"><button type="submit" class="tagpick" aria-pressed="{{ 'true' if t.on else 'false' }}">{{ t.name }}</button></form>
 {%- endfor %}</span>{% endif %}
 <details class="menu" data-menu>
@@ -48,7 +50,7 @@
 <div class="fd"><label class="lb" for="p-password">{{ "密码"|t }}</label><input class="in" id="p-password" type="text" name="password" minlength="{{ min }}" maxlength="200" autocapitalize="none" spellcheck="false" autocomplete="off" placeholder="{{ ('至少 ' ~ min ~ ' 位')|t }}" required></div>
 </div>
 {% if tags -%}
-<fieldset class="tagpicks"><legend class="lb">{{ "标签"|t }}</legend>
+<fieldset class="tagpicks"><legend class="lb">{{ tags_title|t }}</legend>
 {% for t in tags %}<label class="tagpick"><input type="checkbox" name="tag" value="{{ t }}"{% if typed.tags and t in typed.tags %} checked{% endif %}><span>{{ t }}</span></label>
 {% endfor -%}
 </fieldset>

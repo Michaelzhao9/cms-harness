@@ -318,6 +318,8 @@ fn scoped_page(app: &Shared, user: &session::AdminUser, method: &Method, path: &
         ["c", name] | ["c", name, "new" | "export.csv" | "import"] => reach.collection(name),
         ["v", name] => reach.view(&conn, name),
         ["r", id, ..] => id.parse().is_ok_and(|id| reach.record(&conn, id)),
+        // A surface of theirs has its People page; whom it shows them is the page's to keep (`people::Desk`).
+        ["e", end, "people", ..] => !end.is_empty() && reach.end(end),
         _ => false,
     }
 }

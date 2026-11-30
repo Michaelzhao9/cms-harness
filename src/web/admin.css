@@ -72,6 +72,12 @@ input[type='email'], input[type='password'], input[type='text'], input:not([type
 .nav .group > summary > .icon:last-child { flex-shrink: 0; color: var(--muted); transition: transform .15s ease; transform: rotate(-90deg); }
 .nav .group[open] > summary > .icon:last-child { transform: none; }
 .nav .group .sub .num { margin-left: auto; }
+/* A surface's configuration: the last folder under it, told from its content by a dashed rule and a gear. */
+.nav .config { margin-top: 6px; padding-top: 6px; border-top: 1px dashed rgba(0, 0, 0, .28); }
+.nav .views > .config:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
+.nav .config > summary { min-height: 34px; color: var(--ink); font-weight: 600; }
+.nav .config > summary > .icon:last-child { margin-left: auto; }
+.nav .config > .views { margin-left: 18px; }
 /* A surface folds open to the content it uses: its name is a link, the caret at the end of its row folds. */
 .nav .surface { position: relative; flex-shrink: 0; display: flex; flex-direction: column; gap: 2px; }
 .nav .surface > .item { padding-right: 40px; }
@@ -911,3 +917,37 @@ body.signin { background: #efeff1; }
 .admins li { align-items: flex-start; }
 .admins .byname { margin-top: 6px; }
 .reach:has(input[value="whole"]:checked) .reach-ends { display: none; }
+/* A surface's configuration pages: plain, read at a glance. A path line says whose configuration it is; a sheet of
+   settings (one record) is the form itself, each setting a row with its name on the left; a yes/no is a switch,
+   a choice of a few is a row of pills. */
+.cfg-of { display: flex; align-items: center; gap: 6px; margin: 22px 28px -14px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.cfg .about { order: 10; margin-top: 28px; }
+.cfg .table td { padding-top: 14px; padding-bottom: 14px; font-size: 15px; }
+.yn { display: inline-flex; align-items: center; gap: 7px; color: var(--ink-3); }
+.yn::before { content: ''; width: 8px; height: 8px; border-radius: 4px; box-shadow: inset 0 0 0 1.5px var(--ink-3); }
+.yn.y { color: var(--ink); font-weight: 600; }
+.yn.y::before { background: var(--ink); box-shadow: none; }
+.cfg .editor .fields > .fd { display: grid; grid-template-columns: minmax(120px, 200px) minmax(0, 1fr); align-items: center; gap: 6px 20px; padding-top: 14px; border-top: 1px solid var(--hair); }
+.cfg .editor .fields { gap: 14px; }
+.cfg .editor .fd > .lb { font-size: 15px; font-weight: 600; color: var(--ink); }
+.cfg .editor .fd > :is(.was, .hint, .thumbs, iframe, textarea, input[type='file']) { grid-column: 1 / -1; }
+.cfg .editor .fd > fieldset { grid-column: 1 / -1; }
+.cfg .editor .check { grid-column: 1 / -1; flex-direction: row-reverse; justify-content: space-between; gap: 20px; font-size: 15px; font-weight: 600; cursor: pointer; }
+.cfg .editor .check input[type='checkbox'] { appearance: none; -webkit-appearance: none; flex: none; position: relative; width: 44px; height: 26px; margin: 0; border-radius: 13px; background: var(--rule); cursor: pointer; transition: background .15s ease; }
+.cfg .editor .check input[type='checkbox']::after { content: ''; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 10px; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .25); transition: transform .15s ease; }
+.cfg .editor .check input[type='checkbox']:checked { background: var(--ink); }
+.cfg .editor .check input[type='checkbox']:checked::after { transform: translateX(18px); }
+.cfg .editor .check input[type='checkbox']:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.cfg.one { flex-direction: column; flex-wrap: nowrap; align-items: stretch; }
+.cfg.one .records { display: contents; }
+.cfg.one .head .sum, .cfg.one .head .btn, .cfg.one .editor-head h2, .cfg.one .editor-head .ib { display: none; }
+.cfg.one .editor { flex: none; width: 100%; max-width: 680px; padding: 8px 28px 28px; border: 0; background: none; }
+.cfg.one .editor-head:not(:has(> span)) { display: none; }
+.cfg.one .about { margin: 12px 28px 28px; }
+@media (prefers-reduced-motion: reduce) { .cfg .editor .check input[type='checkbox'], .cfg .editor .check input[type='checkbox']::after { transition: none; } }
+.people .cfg-of { margin: 0 0 4px; }
+.nav .config .sub .mk { margin-left: auto; }
+.nav .config .sub .mk ~ :is(.num, .fresh) { margin-left: 8px; }
+.tally { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 6px; padding: 0; list-style: none; }
+.tally li { display: flex; align-items: baseline; gap: 8px; padding: 10px 16px; border-radius: 12px; background: #fff; box-shadow: 0 0 0 1px var(--hair); font-size: 13px; color: var(--ink-2); }
+.tally b { font-size: 20px; font-weight: 700; color: var(--ink); }

@@ -70,7 +70,7 @@ function setMode(m, focus) {
 // A surface in the nav folds on its own (<details>); this only remembers how the admin left it. Saved on the
 // click, not on `toggle`, which also fires for one that comes open with the page.
 for (const d of $$('.nav details[data-end]')) {
-  $('summary', d).addEventListener('click', () => send('/admin/prefs', form({ end: d.dataset.end, fold: d.open ? 'closed' : 'open' })).catch(() => {}));
+  $('summary', d).addEventListener('click', () => send('/admin/prefs', form({ end: d.dataset.end, part: d.dataset.part || '', fold: d.open ? 'closed' : 'open' })).catch(() => {}));
 }
 
 function openLog(open) {
