@@ -1735,3 +1735,16 @@ QQ 没有收下这条消息（{}：{}）。	QQ did not take this message ({}: {}
 这处改动没有撤销，不用重做。	This change was not undone; there is nothing to redo.
 改了内容：	Changed content: 
 改了内容	Changed content
+改动：看每一处改了什么，可以单独撤销	Changes: see what each one changed, and undo any of them
+段落	Paragraph
+列表项	List item
+列表	List
+页头	Header
+页脚	Footer
+区块	Block
+视频	Video
+表格	Table
+表单	Form
+输入框	Input
+元素	Element
+接入的 AI「{}」	Connected AI “{}”

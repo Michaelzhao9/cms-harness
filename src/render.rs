@@ -44,6 +44,8 @@ static ADMIN: LazyLock<Environment<'static>> = LazyLock::new(|| {
     env.add_filter("t", crate::i18n::filter);
     // A reply's few marks as HTML (`reply_html` escapes everything else).
     env.add_filter("md", |text: String| minijinja::Value::from_safe_string(reply_html(&text)));
+    // Who made a change, as a person reads it: an outside AI's key by its name, not "key:…".
+    env.add_filter("who", |name: String| name.strip_prefix("key:").map_or_else(|| name.clone(), |k| format!("接入的 AI「{k}」")));
     env.add_global("css_v", CSS_VERSION.as_str());
     env.add_global("js_v", JS_VERSION.as_str());
     env

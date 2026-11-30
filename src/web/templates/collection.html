@@ -129,7 +129,7 @@
 {% else -%}
 <div class="scroll">
 <table class="table{% if density == "compact" %} compact{% endif %}">
-<thead><tr>{% for c in columns %}<th scope="col">{{ c }}</th>{% endfor %}<th scope="col">{{ "发布状态"|t }}</th>{% if row_delete %}<th><span class="sr">{{ "操作"|t }}</span></th>{% endif %}</tr></thead>
+<thead><tr>{% for c in columns %}<th scope="col">{{ c }}</th>{% endfor %}<th scope="col" class="st">{{ "发布状态"|t }}</th>{% if row_delete %}<th><span class="sr">{{ "操作"|t }}</span></th>{% endif %}</tr></thead>
 <tbody>
 {% for r in sec.rows -%}
 <tr class="row{% if r.current %} on{% endif %}">
@@ -137,8 +137,9 @@
 {%- if loop.first and r.link %}<a href="/admin/r/{{ r.id }}">{% endif %}
 {%- if c.thumb %}<img class="thumb sm" src="/uploads/{{ c.thumb }}?w=384" alt="">{% endif %}
 {%- if config and c.bool is not none %}<span class="yn{% if c.bool %} y{% endif %}">{{ c.text|t }}</span>{% elif c.text %}{{ c.text }}{% elif loop.first %}#{{ r.id }}{% else %}<span class="muted">{{ "未填"|t }}</span>{% endif %}
-{%- if loop.first and r.link %}</a>{% endif %}</td>{% endfor %}
-<td>{% if r.status == "changed" or r.status == "deleting" %}<span class="flag"><span class="mk" aria-hidden="true"></span>{{ r.label|t }}</span>{% elif r.status == "draft" %}<span class="draft">{{ r.label|t }}</span>{% else %}<span class="muted">{{ r.label|t }}</span>{% endif %}</td>
+{%- if loop.first and r.link %}</a>{% endif %}
+{%- if loop.first and r.status in ["changed", "deleting", "draft"] %}<span class="st-{{ r.status }}" title="{{ r.label|t }}"><span class="sr">{{ r.label|t }}</span></span>{% endif %}</td>{% endfor %}
+<td class="st">{% if r.status == "changed" or r.status == "deleting" %}<span class="flag"><span class="mk" aria-hidden="true"></span>{{ r.label|t }}</span>{% elif r.status == "draft" %}<span class="draft">{{ r.label|t }}</span>{% else %}<span class="muted">{{ r.label|t }}</span>{% endif %}</td>
 {%- if row_delete %}<td class="end"><form method="post" action="/admin/r/{{ r.id }}/delete"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="txt">{{ "删除"|t }}</button></form></td>{% endif %}
 </tr>
 {% else -%}

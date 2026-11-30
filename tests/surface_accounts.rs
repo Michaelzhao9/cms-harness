@@ -141,6 +141,9 @@ async fn each_people_page_holds_its_own_surfaces_accounts() {
     // The search finds by name or account.
     let (_, _, found) = get_with(&app, "/admin/e/shop/people?q=lin", Some(&cookie)).await;
     assert!(found.contains("xiaolin") && !found.contains("laozhou"), "{found}");
+    // A tag's count shows its people alone.
+    let (_, _, tagged) = get_with(&app, "/admin/e/shop/people?tag=%E5%BA%97%E5%91%98", Some(&cookie)).await;
+    assert!(tagged.contains("laozhou") && !tagged.contains("xiaolin") && tagged.contains("aria-current"), "{tagged}");
 }
 
 #[tokio::test]
