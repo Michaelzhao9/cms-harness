@@ -218,9 +218,10 @@ async fn a_posted_message_runs_a_turn_and_the_event_stream_sends_steps_and_chang
     assert_eq!(view["summary"]["changes"], 1, "{view}");
     assert!(view["error"].is_null());
     assert_eq!(idle(&app, &token).await.changes.len(), 1);
-    // The finished page: no refresh, the check line and the change are there, and the publish button counts it.
+    // The finished page: no refresh, no line saying it is done (the reply and the change say so), and the publish
+    // button counts it.
     let (_, _, page) = get_with(&app, "/admin", Some(&s.0)).await;
-    assert!(!page.contains("http-equiv=\"refresh\"") && page.contains("class=\"ok\"") && page.contains(&format!("修改记录 #{id}")), "{page}");
+    assert!(!page.contains("http-equiv=\"refresh\"") && !page.contains("class=\"ok\"") && page.contains(&format!("修改记录 #{id}")), "{page}");
     assert!(page.contains("<span class=\"count\">1</span>"), "{page}");
     // A stream that has seen the latest revision stays open and sends nothing until something changes.
     let req = Request::get("/admin/chat/events").header(header::COOKIE, s.0.as_str()).header("last-event-id", last.as_str());
@@ -418,7 +419,7 @@ async fn admin_js_and_the_logo_are_served_and_pages_carry_only_the_external_scri
     let (_, _, split) = get_with(&app, "/admin?v=split&w=mobile&p=/news", Some(&s.0)).await;
     let (draft, live) = (frame_src(&split, "draft"), frame_src(&split, "live"));
     assert!(draft.starts_with("/_hc/preview/") && draft.ends_with("/news") && split.contains("w-mobile"), "{split}");
-    // 线上 is the live site itself: no preview at all, whatever cookie the frame carries.
+    // live is the live site itself: no preview at all, whatever cookie the frame carries.
     assert_eq!(live, "/news");
     ok(&app, &builder(), "update_collection", json!({ "name": "news", "public_read": true, "note": "公开" }));
     ok(&app, &builder(), "write_site_file", json!({ "path": "news.html", "note": "新闻页",
@@ -447,7 +448,7 @@ async fn the_chat_size_is_a_session_preference_over_the_admin_default() {
         assert!(page.contains(&format!("class=\"shell chat-{mode}")), "{mode}");
     }
     assert_eq!(post_form(&app, "/admin/prefs", Some(&s), &[("chat", "huge")]).await.0, StatusCode::BAD_REQUEST);
-    // The 外观 default applies at the next login.
+    // The Appearance default applies at the next login.
     post_form(&app, "/admin/prefs", Some(&s), &[("chat", "mini")]).await;
     post_form(&app, "/admin/settings/appearance", Some(&s), &[("chat", "floating")]).await;
     let (cookie, _) = {

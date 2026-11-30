@@ -1,4 +1,4 @@
-//! 防护: the kernel guards everything the environment serves. Rate limits, crawlers, probes and the
+//! The shield: the kernel guards everything the environment serves. Rate limits, crawlers, probes and the
 //! proof-of-work challenge; what was stopped is on record for the admin.
 
 mod common;
@@ -288,4 +288,116 @@ async fn copying_a_collection_through_the_api_is_held_to_a_budget_a_key_is_not()
     let k = key(&app, &[]);
     assert_eq!(common::get(&app, page, Some(&k)).await.0, StatusCode::OK, "a program with a key is not counted");
     assert_eq!(common::get(&app, page, Some("not-a-key")).await.0, StatusCode::TOO_MANY_REQUESTS, "a key that is not one counts as none");
+}
+
+#[test]
+fn an_ipv6_client_is_its_slash_64_and_a_mapped_ipv4_is_itself() {
+    let key = |s: &str| shield::key_of(s.parse().unwrap());
+    assert_eq!(key("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), key("2001:db8:1:2::1"), "one subscriber, one client");
+    assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
+    assert_eq!(key("::ffff:203.0.113.9"), "203.0.113.9");
+    assert_eq!(key("203.0.113.9"), "203.0.113.9");
+    // The address the proxy in front wrote is the last entry of the last line; what is no address is not believed.
+    let mut h = axum::http::HeaderMap::new();
+    h.append("x-forwarded-for", "6.6.6.6".parse().unwrap());
+    h.append("x-forwarded-for", "7.7.7.7, 2001:db8:1:2:9::9".parse().unwrap());
+    let peer = Some("10.0.0.1:1".parse().unwrap());
+    assert_eq!(cms_harness::web::client_key(&h, peer, true), key("2001:db8:1:2::"));
+    h.append("x-forwarded-for", "not an address".parse().unwrap());
+    assert_eq!(cms_harness::web::client_key(&h, peer, true), "10.0.0.1");
+}
+
+#[test]
+fn a_page_that_makes_a_browser_follow_the_trap_shuts_nobody_out() {
+    let (s, t) = (Shield::default(), Instant::now());
+    // An <img> on another site, in an email, or in a visitor's text: refused, and the visitor reads on.
+    assert_eq!(s.check("1.1.1.1", "GET", "/_hc/t/x", CHROME, None, true, t), Verdict::Blocked("trap"));
+    assert_eq!(get(&s, "1.1.1.1", "/about", CHROME, t), Verdict::Pass);
+    // Going there oneself is what a crawler does.
+    assert_eq!(get(&s, "1.1.1.1", "/_hc/t/x", CHROME, t), Verdict::Blocked("trap"));
+    assert_eq!(get(&s, "1.1.1.1", "/about", CHROME, t), Verdict::Blocked("out"));
+}
+
+#[test]
+fn requests_shaped_like_an_attack_are_refused_and_three_shut_the_client_out() {
+    for target in ["/search?q=1%27%20UNION%20SELECT%20password", "/p?file=..%2f..%2fetc/shadow", "/p?x=%253Cscript%253Ealert(1)", "/a?id=1+or+1=1", "/x?c=${jndi:ldap://e}", "/p?f=a%00.html"] {
+        assert!(shield::hostile(target), "{target}");
+    }
+    for target in ["/search?q=how+to+select+a+union+rep", "/news/2026-11?page=2", "/about", "/search?q=C%2B%2B+script+ideas", "/p?next=/a/b/../c"] {
+        assert_eq!(shield::hostile(target), target.contains("../"), "{target}");
+    }
+    let (s, t) = (Shield::default(), Instant::now());
+    assert_eq!(get(&s, "1.1.1.1", "/search?q=<script>alert(1)</script>", CHROME, t), Verdict::Blocked("attack"));
+    assert_eq!(get(&s, "1.1.1.1", "/search?q=drums", CHROME, t), Verdict::Pass, "one odd search shuts nobody out");
+    assert_eq!(get(&s, "1.1.1.1", "/x?id=1 union select 1", CHROME, t), Verdict::Blocked("attack"));
+    assert_eq!(get(&s, "1.1.1.1", "/x?id=../../etc", CHROME, t), Verdict::Blocked("attack"));
+    assert_eq!(get(&s, "1.1.1.1", "/search?q=drums", CHROME, t), Verdict::Blocked("out"));
+    // The admin takes any text: a page's source may hold all of it.
+    assert_eq!(get(&s, "2.2.2.2", "/admin/tools?content=<script>x</script>", CHROME, t), Verdict::Pass);
+}
+
+#[test]
+fn asking_for_one_missing_address_after_another_is_a_scan() {
+    let (s, t) = (Shield::default(), Instant::now());
+    assert!(Shield::counts_misses("GET", "/old-page") && Shield::counts_misses("GET", "/backup.zip"));
+    assert!(!Shield::counts_misses("GET", "/img/gone.png") && !Shield::counts_misses("GET", "/api/v1/content/news/9") && !Shield::counts_misses("GET", "/admin/x"));
+    get(&s, "1.1.1.1", "/a", CHROME, t);
+    for i in 0..30 {
+        assert!(!s.missed("1.1.1.1", t), "miss {i}: a dead link now and then is no scan");
+    }
+    assert!(s.missed("1.1.1.1", t));
+    assert_eq!(get(&s, "1.1.1.1", "/about", CHROME, t), Verdict::Blocked("out"));
+    assert_eq!(get(&s, "1.1.1.1", "/about", CHROME, t + Duration::from_secs(11 * 60)), Verdict::Pass);
+}
+
+#[test]
+fn the_admins_own_paths_are_counted_and_slowed_but_never_shut_out() {
+    let (s, t) = (Shield::default(), Instant::now());
+    let most = Config::default().per_minute * 50;
+    for i in 0..most {
+        assert_eq!(get(&s, "1.1.1.1", "/admin/login", CHROME, t), Verdict::Pass, "request {i}");
+    }
+    assert_eq!(get(&s, "1.1.1.1", "/_hc/preview/0123/", CHROME, t), Verdict::Limited, "what looks something up is counted");
+    assert_eq!(get(&s, "1.1.1.1", "/admin/static/admin.css", CHROME, t), Verdict::Pass, "fixed bytes are not");
+    // Shut out of the site, an address keeps its way into the admin.
+    assert_eq!(get(&s, "2.2.2.2", "/.env", CHROME, t), Verdict::Blocked("probe"));
+    assert_eq!(get(&s, "2.2.2.2", "/about", CHROME, t), Verdict::Blocked("out"));
+    assert_eq!(get(&s, "2.2.2.2", "/admin", CHROME, t), Verdict::Pass);
+}
+
+#[test]
+fn a_surge_of_pages_has_every_visitor_without_a_pass_challenged_for_a_while() {
+    let (s, t) = (Shield::default(), Instant::now());
+    s.set_config(Config { surge: 50, ..Config::default() });
+    // Many addresses, a page each: no single one is over anything.
+    for i in 0..50u32 {
+        assert_eq!(get(&s, &format!("10.{}.{}.1", i / 200, i % 200), "/", CHROME, t), Verdict::Pass, "visitor {i}");
+    }
+    assert_eq!(get(&s, "172.16.0.1", "/", CHROME, t), Verdict::Challenge, "the flood is asked to do work");
+    assert_eq!(get(&s, "172.16.0.2", "/style.css", CHROME, t), Verdict::Pass, "only pages");
+    assert_eq!(get(&s, "172.16.0.3", "/", "Googlebot/2.1", t), Verdict::Pass, "search engines read on");
+    // A visitor who solved it reads on, and the surge passes.
+    let unix = 1_800_000_000;
+    let (seed, _) = s.issue("172.16.0.1", CHROME, unix);
+    let passed = s.passes(&format!("{seed}.{}", solve(&seed)), "172.16.0.1", CHROME, unix);
+    assert_eq!(s.check("172.16.0.1", "GET", "/", CHROME, passed, false, t), Verdict::Pass);
+    assert_eq!(get(&s, "172.16.0.4", "/", CHROME, t + Duration::from_secs(6 * 60)), Verdict::Pass);
+}
+
+#[test]
+fn an_agent_at_work_with_a_key_does_not_use_up_the_same_addresss_visits() {
+    let (s, t) = (Shield::default(), Instant::now());
+    let limit = Config::default().per_minute;
+    // An owner's agent builds through the keyed API while the owner looks at the site from the same machine.
+    for i in 0..limit * 4 {
+        assert_eq!(s.check("1.1.1.1", "POST", "/mcp", "python-urllib/3.9", None, false, t), Verdict::Pass, "keyed call {i}");
+    }
+    assert_eq!(get(&s, "1.1.1.1", "/api/v1/content/news", CHROME, t), Verdict::Pass, "their own count");
+    assert_eq!(get(&s, "1.1.1.1", "/about", CHROME, t), Verdict::Pass);
+    // The keyed paths still have a limit of their own.
+    for _ in 0..limit * 2 {
+        s.check("1.1.1.1", "POST", "/mcp", "python-urllib/3.9", None, false, t);
+    }
+    assert_eq!(s.check("1.1.1.1", "POST", "/mcp", "python-urllib/3.9", None, false, t), Verdict::Limited);
+    assert_eq!(get(&s, "1.1.1.1", "/about", CHROME, t), Verdict::Pass, "and going over it is not the visitor's doing");
 }

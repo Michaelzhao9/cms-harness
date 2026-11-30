@@ -279,3 +279,34 @@ async fn a_planted_cookie_with_the_same_name_does_not_log_the_admin_out() {
     h.insert(axum::http::header::COOKIE, format!("hc_admin=planted; {cookie}").parse().unwrap());
     assert!(cms_harness::web::session::from_cookie(&app.conn(), &h).is_some());
 }
+
+#[tokio::test]
+async fn admin_pages_are_not_kept_by_the_browser() {
+    let app = app();
+    let (cookie, _) = admin_session(&app, "builder").await;
+    for page in ["/admin", "/admin/settings", "/admin/env"] {
+        let (status, h, _) = get_with(&app, page, Some(&cookie)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(h[header::CACHE_CONTROL].to_str().unwrap().contains("no-store"), "{page}: drafts, members and the form token stay out of the history");
+    }
+    let (_, h, _) = get_with(&app, "/admin/static/admin.css", None).await;
+    assert!(!h.get(header::CACHE_CONTROL).is_some_and(|v| v.to_str().unwrap().contains("no-store")), "the stylesheet is kept as before");
+}
+
+#[tokio::test]
+async fn the_old_password_is_not_there_to_guess_at() {
+    let app = app();
+    let (cookie, _) = admin_session(&app, "builder").await;
+    let user = {
+        let mut hm = HeaderMap::new();
+        hm.insert(header::COOKIE, cookie.parse().unwrap());
+        session::from_cookie(&app.conn(), &hm).unwrap()
+    };
+    for _ in 0..5 {
+        assert!(session::change_password(&app.conn(), user.id, "a-guess", "brand-new-pass", &user.token_hash).unwrap_err().contains("原密码不正确"));
+    }
+    // Whoever holds a stolen session gets five tries, then none, the right one included.
+    let e = session::change_password(&app.conn(), user.id, "secret-pass", "brand-new-pass", &user.token_hash).unwrap_err();
+    assert!(e.contains("太多次"), "{e}");
+    assert_eq!(login(&app, "builder@test", "secret-pass").await.0, StatusCode::SEE_OTHER, "and logging in is not held up by it");
+}

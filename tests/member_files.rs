@@ -166,6 +166,13 @@ async fn a_backup_carries_members_files_and_an_export_leaves_them_out() {
     std::fs::remove_file(dir.join(&path[1..])).unwrap();
     assert_eq!(open(&app, &path, Some(&a), None).await.0, StatusCode::NOT_FOUND);
     cms_harness::backup::restore_live(&app, &bytes).unwrap();
+    // A restore brings back no login (tests/backup.rs): the member logs in again.
+    assert_eq!(open(&app, &path, Some(&a), None).await.0, StatusCode::NOT_FOUND);
+    let r = Request::post("/api/v1/members/login").header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(json!({"email": "a@example.com", "password": "long-enough-1"}).to_string())).unwrap();
+    let (s, h, _) = send(&app, r).await;
+    assert_eq!(s, StatusCode::OK);
+    let a = h[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
     assert_eq!(open(&app, &path, Some(&a), None).await.0, StatusCode::OK);
 
     // A static export is for everyone: no member's file is in it.
@@ -177,4 +184,39 @@ async fn a_backup_carries_members_files_and_an_export_leaves_them_out() {
 
 fn walk(dir: &std::path::Path) -> Vec<String> {
     std::fs::read_dir(dir).into_iter().flatten().flatten().flat_map(|e| if e.path().is_dir() { walk(&e.path()) } else { vec![e.path().display().to_string()] }).collect()
+}
+
+#[tokio::test]
+async fn another_members_file_is_refused_however_its_path_is_spelled() {
+    let app = app();
+    ok(&app, &builder(), "set_member_login", json!({"enabled": true, "note": "登录"}));
+    ok(&app, &builder(), "create_collection", json!({"name": "posts", "title": "帖子", "read": "record.owner == member.id", "create": "members", "update": "record.owner == member.id", "note": "x",
+        "fields": [{"name": "title", "title": "标题", "type": "text"}, {"name": "file", "title": "附件", "type": "media"}, {"name": "body", "title": "正文", "type": "richtext"}]}));
+    publish_all(&app);
+    let (a, b) = (signup(&app, "a@example.com").await, signup(&app, "b@example.com").await);
+    let path = upload(&app, Some(&a), &png(7)).await.1["result"]["path"].as_str().unwrap().to_string();
+    // The browser reads `&#47;` as `/`, and so does the cleaning before the text is stored.
+    let spelled = path.replace("/m/", "/m&#47;");
+    let link = |p: &str| json!({"title": "b", "body": format!("<p><a href=\"{p}\">看</a></p>")});
+    assert_eq!(write(&app, &b, "POST", "/api/v1/content/posts", link(&path)).await, StatusCode::BAD_REQUEST);
+    assert_eq!(write(&app, &b, "POST", "/api/v1/content/posts", link(&spelled)).await, StatusCode::BAD_REQUEST);
+    assert_eq!(open(&app, &path, Some(&b), None).await.0, StatusCode::NOT_FOUND);
+    // A record of their own, then the same in a change to it.
+    assert_eq!(write(&app, &b, "POST", "/api/v1/content/posts", json!({"title": "b"})).await, StatusCode::CREATED);
+    let id = ok(&app, &reader(), "query_records", json!({"collection": "posts", "status": ["published"]}))["items"][0]["id"].as_i64().unwrap();
+    assert_eq!(write(&app, &b, "PATCH", &format!("/api/v1/content/posts/{id}"), link(&spelled)).await, StatusCode::BAD_REQUEST);
+    assert_eq!(open(&app, &path, Some(&b), None).await.0, StatusCode::NOT_FOUND);
+    // Their own file goes in either way.
+    assert_eq!(write(&app, &a, "POST", "/api/v1/content/posts", link(&spelled)).await, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn a_member_puts_only_uploaded_files_in_a_media_field() {
+    let app = app();
+    school(&app);
+    let a = signup(&app, "a@example.com").await;
+    // A picture kept elsewhere tells whoever keeps it who opens the page, and can be changed after it was read.
+    assert_eq!(write(&app, &a, "POST", "/api/v1/content/homework", json!({"title": "a", "file": "https://elsewhere.example/x.png"})).await, StatusCode::BAD_REQUEST);
+    let path = upload(&app, Some(&a), &png(9)).await.1["result"]["path"].as_str().unwrap().to_string();
+    assert_eq!(write(&app, &a, "POST", "/api/v1/content/homework", json!({"title": "a", "file": path})).await, StatusCode::CREATED);
 }

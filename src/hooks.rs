@@ -1,9 +1,9 @@
-//! 通知 (webhooks): what happens in the environment is passed on to where a builder said — a 飞书 group robot, a
-//! 企业微信 group robot, or an address of their own. Which of the three an address is, is read from the address.
+//! Notifications (webhooks): what happens in the environment is passed on to where a builder said — a Feishu group robot, a
+//! WeCom group robot, or an address of their own. Which of the three an address is, is read from the address.
 //!
 //! `fire` only writes the message down, in the transaction of the thing it tells of: what is rolled back tells
 //! nobody. `deliver_due` sends what waits, one message a round for each destination, and never to an address
-//! inside the private network. Only a builder adds a destination, in 设置: no tool does.
+//! inside the private network. Only a builder adds a destination, in Settings: no tool does.
 
 use crate::{App, Shared};
 use base64::Engine;
@@ -29,7 +29,7 @@ const MAX_HOOKS: i64 = 10;
 const MAX_WAITING: i64 = 100;
 const TRIES: i64 = 3;
 const MAX_TEXT: usize = 2000;
-/// How often the server sends what waits. One message a round for each destination: 20 a minute, 企业微信's limit.
+/// How often the server sends what waits. One message a round for each destination: 20 a minute, WeCom's limit.
 pub const ROUND: Duration = Duration::from_secs(3);
 
 fn db(e: crate::db::Error) -> String {
@@ -49,7 +49,7 @@ pub fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
 
 /// What an address is, read from the address itself: a group robot or push service that wants the message in a
 /// shape of its own, or `custom` for anything else (the event as JSON).
-// ponytail: a privately deployed 飞书, Mattermost or ntfy has a host of its own and is taken for `custom`; add a
+// ponytail: a privately deployed Feishu, Mattermost or ntfy has a host of its own and is taken for `custom`; add a
 // choice in the form when someone needs it.
 pub fn kind_of(url: &str) -> &'static str {
     let parsed = reqwest::Url::parse(url).ok();
@@ -92,7 +92,24 @@ fn label(kind: &str) -> &'static str {
     }
 }
 
-/// Adds a destination. The address is a secret (whoever has it can write into the group) and is never shown again.
+/// What a destination's address and its signing secret are sealed as (`services::seal_own`).
+const URL: &str = "hook:url";
+const SECRET: &str = "hook:secret";
+
+/// A destination's address and signing secret out of its row: what an older version stored as they were, else the
+/// sealed ones. No address when it no longer opens (`services::LOST`): nothing can be sent there.
+fn opened(url: String, secret: Option<String>, url_sealed: Option<String>, secret_sealed: Option<String>) -> (Option<String>, Option<String>) {
+    let open = |what: &str, sealed: Option<String>| sealed.and_then(|s| crate::services::open_own(what, &s));
+    (Some(url).filter(|u| !u.is_empty()).or_else(|| open(URL, url_sealed)), secret.or_else(|| open(SECRET, secret_sealed)))
+}
+
+/// Why nothing goes to a destination whose address no longer opens.
+fn lost() -> String {
+    format!("这个去处的地址{}请删掉它，再加一次。", crate::services::LOST)
+}
+
+/// Adds a destination. The address is a secret (whoever has it can write into the group): it is stored sealed, as is
+/// the signing secret, and never shown again.
 pub fn add(conn: &Connection, url: &str, secret: &str, events: &[String]) -> Result<i64, String> {
     let (url, secret) = (url.trim(), secret.trim());
     let parsed = reqwest::Url::parse(url).ok().filter(|u| u.host_str().is_some()).ok_or("这不是一个网址：把机器人的 Webhook 地址整个粘贴进来，以 https:// 开头。")?;
@@ -111,9 +128,12 @@ pub fn add(conn: &Connection, url: &str, secret: &str, events: &[String]) -> Res
     if conn.query_row("SELECT COUNT(*) FROM hooks", [], |r| r.get::<_, i64>(0)).map_err(db)? >= MAX_HOOKS {
         return Err(format!("最多 {MAX_HOOKS} 个去处：先删掉不用的。"));
     }
+    let seal = crate::services::seal_own;
+    let (url_sealed, secret_sealed) = (seal(URL, url)?, Some(secret).filter(|s| !s.is_empty()).map(|s| seal(SECRET, s)).transpose()?);
+    // The columns an older version reads hold nothing: it sends nowhere rather than to a sealed text.
     conn.query_row(
-        "INSERT INTO hooks(kind, url, secret, events) VALUES (?1, ?2, ?3, ?4) RETURNING id",
-        params![kind_of(url), url, Some(secret).filter(|s| !s.is_empty()), json!(events).to_string()],
+        "INSERT INTO hooks(kind, url, events, url_sealed, secret_sealed) VALUES (?1, '', ?2, ?3, ?4) RETURNING id",
+        params![kind_of(url), json!(events).to_string(), url_sealed, secret_sealed],
         |r| r.get(0),
     )
     .map_err(db)
@@ -127,16 +147,22 @@ pub fn remove(conn: &Connection, id: i64) -> Result<(), String> {
 /// Every destination, for the settings page: what it is, the host of its address, what it hears of, how the last
 /// message went.
 pub fn list(conn: &Connection) -> Vec<Value> {
-    let Ok(mut st) = conn.prepare("SELECT id, kind, url, events, last_at, last_ok, last_note, secret IS NOT NULL FROM hooks ORDER BY id") else { return vec![] };
+    let Ok(mut st) = conn.prepare("SELECT id, kind, url, events, last_at, last_ok, last_note, secret IS NOT NULL OR secret_sealed IS NOT NULL, url_sealed FROM hooks ORDER BY id") else { return vec![] };
     let rows = st.query_map([], |r| {
-        let (kind, url): (String, String) = (r.get(1)?, r.get(2)?);
+        let kind: String = r.get(1)?;
+        let (url, _) = opened(r.get(2)?, None, r.get(8)?, None);
         let events: Vec<String> = serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default();
         let names: Vec<&str> = EVENTS.iter().filter(|(k, _)| events.iter().any(|e| e == k)).map(|(_, name)| *name).collect();
+        // An address that no longer opens is said where a failed message is: nothing can be sent there.
+        let (last_ok, last_note) = match url {
+            Some(_) => (r.get::<_, Option<bool>>(5)?, r.get::<_, Option<String>>(6)?),
+            None => (Some(false), Some(lost())),
+        };
         Ok(json!({
             "id": r.get::<_, i64>(0)?, "kind": kind, "label": label(&kind),
-            "host": reqwest::Url::parse(&url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default(),
-            "events": names, "last_at": r.get::<_, Option<String>>(4)?, "last_ok": r.get::<_, Option<bool>>(5)?,
-            "last_note": r.get::<_, Option<String>>(6)?, "signed": r.get::<_, bool>(7)?,
+            "host": url.and_then(|url| reqwest::Url::parse(&url).ok()).and_then(|u| u.host_str().map(String::from)).unwrap_or_default(),
+            "events": names, "last_at": r.get::<_, Option<String>>(4)?, "last_ok": last_ok,
+            "last_note": last_note, "signed": r.get::<_, bool>(7)?,
         }))
     });
     rows.map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
@@ -206,18 +232,18 @@ pub fn message(url: &str, secret: Option<&str>, site: &str, event: &str, text: &
         "feishu" => {
             let mut body = json!({ "msg_type": "text", "content": { "text": headed } });
             if let Some(secret) = secret {
-                // 飞书's 签名校验: the key is the time and the secret, the message is empty.
+                // Feishu's signature check: the key is the time and the secret, the message is empty.
                 body["timestamp"] = json!(now.to_string());
                 body["sign"] = json!(b64(hmac(format!("{now}\n{secret}").as_bytes(), b"")));
             }
             plain(body)
         }
-        // 企业微信 refuses a text over 2048 bytes.
+        // WeCom refuses a text over 2048 bytes.
         "wecom" => plain(json!({ "msgtype": "text", "text": { "content": cut_bytes(&headed, 2048) } })),
         "dingtalk" => {
             let mut m = plain(json!({ "msgtype": "text", "text": { "content": headed } }));
             if let (Some(secret), Some(mut to)) = (secret, parsed.clone()) {
-                // 钉钉's 加签: the time in milliseconds and the secret, signed with the secret, go into the address.
+                // DingTalk's signing: the time in milliseconds and the secret, signed with the secret, go into the address.
                 let ms = now * 1000;
                 to.query_pairs_mut().append_pair("timestamp", &ms.to_string()).append_pair("sign", &b64(hmac(secret.as_bytes(), format!("{ms}\n{secret}").as_bytes())));
                 m.url = Some(to.into());
@@ -225,7 +251,8 @@ pub fn message(url: &str, secret: Option<&str>, site: &str, event: &str, text: &
             m
         }
         "slack" | "gchat" => plain(json!({ "text": headed })),
-        "discord" => plain(json!({ "content": cut(&headed, 2000) })),
+        // Discord mentions whoever the text names (`@everyone`, `@here`) unless told to mention nobody.
+        "discord" => plain(json!({ "content": cut(&headed, 2000), "allowed_mentions": { "parse": [] } })),
         "telegram" => {
             // The chat is named in the address the builder pasted; the API wants it beside the text.
             let chat = query("chat_id");
@@ -299,7 +326,7 @@ fn judge(kind: &str, status: u16, reply: &str) -> Result<(), String> {
     let v: Value = serde_json::from_str(reply).unwrap_or(Value::Null);
     let took = match kind {
         "feishu" => v.get("code").or_else(|| v.get("StatusCode")).and_then(Value::as_i64) == Some(0),
-        // 钉钉's own sample writes the code as "0".
+        // DingTalk's own sample writes the code as "0".
         "wecom" | "dingtalk" => v["errcode"].as_i64() == Some(0) || v["errcode"] == "0",
         "serverchan" => v["code"].as_i64() == Some(0),
         "bark" | "pushplus" => v["code"].as_i64() == Some(200),
@@ -328,6 +355,8 @@ async fn post(kind: &str, url: &str, m: Message) -> Result<(), String> {
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("cms-harness")
+        // Straight to the address that was just checked: a proxy from the environment would connect elsewhere.
+        .no_proxy()
         .resolve(&host, addr)
         .build()
         .map_err(|e| e.to_string())?;
@@ -356,7 +385,7 @@ fn now() -> u64 {
 fn link(event: &str, data: &Value) -> Option<String> {
     match event {
         "submit" => data["collection"].as_str().map(|c| format!("/admin/c/{c}")),
-        "member" => Some("/admin/members".into()),
+        "member" => Some("/admin/people".into()),
         "publish" => Some("/admin/releases".into()),
         "timer" => Some("/admin/env".into()),
         _ => None,
@@ -372,7 +401,8 @@ struct Due {
     id: i64,
     hook: i64,
     kind: String,
-    url: String,
+    /// None: its address no longer opens.
+    url: Option<String>,
     secret: Option<String>,
     event: String,
     text: String,
@@ -385,16 +415,17 @@ struct Due {
 pub async fn deliver_due(app: &Shared) -> usize {
     let a = app.clone();
     let read = tokio::task::spawn_blocking(move || {
-        let admin = crate::web::address::current(&a).unwrap_or_else(|| a.origin.clone());
+        let admin = a.admin_address().unwrap_or_else(|| a.origin.clone());
         let conn = a.conn();
         let due: Vec<Due> = conn
             .prepare(
-                "SELECT o.id, o.hook_id, h.kind, h.url, h.secret, o.event, o.text, o.data, o.attempts FROM hook_outbox o JOIN hooks h ON h.id = o.hook_id
+                "SELECT o.id, o.hook_id, h.kind, h.url, h.secret, o.event, o.text, o.data, o.attempts, h.url_sealed, h.secret_sealed FROM hook_outbox o JOIN hooks h ON h.id = o.hook_id
                  WHERE o.id IN (SELECT MIN(id) FROM hook_outbox GROUP BY hook_id) AND o.next_at <= datetime('now')",
             )
             .and_then(|mut st| {
                 let rows = st.query_map([], |r| {
-                    Ok(Due { id: r.get(0)?, hook: r.get(1)?, kind: r.get(2)?, url: r.get(3)?, secret: r.get(4)?, event: r.get(5)?, text: r.get(6)?,
+                    let (url, secret) = opened(r.get(3)?, r.get(4)?, r.get(9)?, r.get(10)?);
+                    Ok(Due { id: r.get(0)?, hook: r.get(1)?, kind: r.get(2)?, url, secret, event: r.get(5)?, text: r.get(6)?,
                         data: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or(Value::Null), attempts: r.get(8)? })
                 })?;
                 rows.collect()
@@ -408,7 +439,11 @@ pub async fn deliver_due(app: &Shared) -> usize {
             Some(path) => format!("{}\n{admin}{path}", d.text),
             None => d.text.clone(),
         };
-        post(&d.kind, &d.url, message(&d.url, d.secret.as_deref(), &site, &d.event, &text, &d.data, now()))
+        let (site, now) = (&site, now());
+        async move {
+            let url = d.url.as_deref().ok_or_else(lost)?;
+            post(&d.kind, url, message(url, d.secret.as_deref(), site, &d.event, &text, &d.data, now)).await
+        }
     });
     let sent = futures_util::future::join_all(sending).await;
     let (a, n) = (app.clone(), due.len());
@@ -429,16 +464,19 @@ pub async fn deliver_due(app: &Shared) -> usize {
     n
 }
 
-/// 发送测试: one message to one destination, now.
+/// Send a test: one message to one destination, now.
 pub async fn test(app: &Shared, id: i64) -> Result<(), String> {
     let a = app.clone();
     let read = tokio::task::spawn_blocking(move || {
         let conn = a.conn();
-        let row = conn.query_row("SELECT kind, url, secret FROM hooks WHERE id = ?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)));
+        let row = conn.query_row("SELECT kind, url, secret, url_sealed, secret_sealed FROM hooks WHERE id = ?1", [id], |r| Ok((r.get::<_, String>(0)?, opened(r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))));
         row.map(|r| (r, a.name(&conn, false))).map_err(|_| "没有这个去处，可能已经删掉了。".to_string())
     });
-    let ((kind, url, secret), site) = read.await.map_err(|e| e.to_string())??;
-    let sent = post(&kind, &url, message(&url, secret.as_deref(), &site, "test", "这是一条测试消息：通知已经接通。", &json!({}), now())).await;
+    let ((kind, (url, secret)), site) = read.await.map_err(|e| e.to_string())??;
+    let sent = match url {
+        Some(url) => post(&kind, &url, message(&url, secret.as_deref(), &site, "test", "这是一条测试消息：通知已经接通。", &json!({}), now())).await,
+        None => Err(lost()),
+    };
     let (a, kept) = (app.clone(), sent.clone());
     let _ = tokio::task::spawn_blocking(move || mark(&a.conn(), id, &kept)).await;
     sent

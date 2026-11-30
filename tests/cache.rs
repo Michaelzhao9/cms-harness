@@ -145,3 +145,15 @@ async fn another_servers_publish_outdates_the_pages_here_within_the_bound() {
     assert!(state == "miss" && page.contains("two"), "{state} {page}");
     assert_eq!(fetch(&app, "/").await.0, "hit");
 }
+
+#[tokio::test]
+async fn a_query_spelled_to_look_like_another_is_not_kept_as_it() {
+    let app = app();
+    write(&app, "index.html", "a={{ request.query.a }};b={{ request.query.b }}");
+    publish_all(&app);
+    // One parameter whose value holds `&b=2`, then two parameters: two pages, two entries.
+    assert!(fetch(&app, "/?a=1%26b%3D2").await.1.contains("a=1&amp;b=2;b="));
+    let (cache, page) = fetch(&app, "/?a=1&b=2").await;
+    assert_eq!(cache, "miss");
+    assert!(page.contains("a=1;b=2"), "{page}");
+}

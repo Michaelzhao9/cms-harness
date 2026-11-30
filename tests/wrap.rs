@@ -1,4 +1,4 @@
-//! Wrapping: a project that already exists is brought into an 端 whole, adapted on the way in, and the
+//! Wrapping: a project that already exists is brought into a surface whole, adapted on the way in, and the
 //! environment says by itself whether it fits (`check_end`).
 
 mod common;
@@ -543,9 +543,11 @@ async fn a_builder_hands_a_project_over_on_the_environment_page_and_sees_how_it_
     assert!(page.contains("商店") && page.contains("/shop/"), "{page}");
     assert!(page.contains("src/"), "what stayed outside is on the page: {page}");
     assert!(page.contains("/api/orders") && page.contains("shop/assets/app.js"), "what is still missing, and where: {page}");
-    assert!(page.contains("href=\"/admin?p=/shop/&amp;ask="), "one click hands the rest to the chat: {page}");
+    // Posted with the session's form token, never carried in an address: a link someone else wrote must not be
+    // able to put words into the chat box.
+    assert!(page.contains("name=\"text\" value=\"") && page.contains("check_end") && !page.contains("ask="), "one click hands the rest to the chat: {page}");
 
-    // The same picture later, from the list of 端.
+    // The same picture later, from the list of surface.
     let (_, _, env) = get_with(&app, "/admin/env", Some(&s.0)).await;
     assert!(env.contains("href=\"/admin/env/fit?end=shop\""), "{env}");
     let (status, _, fit) = get_with(&app, "/admin/env/fit?end=shop", Some(&s.0)).await;
@@ -558,7 +560,7 @@ async fn a_builder_hands_a_project_over_on_the_environment_page_and_sees_how_it_
     ok(&app, &builder(), "write_site_file", json!({ "path": "shop/assets/app.js", "content": "console.log(1)", "note": "不调后端了" }));
     let (_, _, fit) = get_with(&app, "/admin/env/fit?end=shop", Some(&s.0)).await;
     let fit = fit.replace("&#x2f;", "/");
-    assert!(!fit.contains("ask=") && !fit.contains("/api/orders"), "{fit}");
+    assert!(!fit.contains("check_end") && !fit.contains("/api/orders"), "{fit}");
 }
 
 #[tokio::test]

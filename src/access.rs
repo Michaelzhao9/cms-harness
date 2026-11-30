@@ -85,13 +85,14 @@ pub fn visible_rows(conn: &Connection, def: &CollectionDef, scope: &Scope, ids: 
     Ok(out)
 }
 
-/// The caller of a content request: a valid key wins, then a member session (only while member login is live).
-pub fn viewer(conn: &Connection, key: Option<&str>, member_token: Option<&str>) -> Viewer {
+/// The caller of a content request: a valid key wins, then a member session (only while member login is live),
+/// as the page it was sent from (`at`) takes accounts: another surface's account is a visitor there.
+pub fn viewer(conn: &Connection, key: Option<&str>, member_token: Option<&str>, at: &str) -> Viewer {
     if key.is_some_and(|k| crate::auth::actor_from_key(conn, k).is_some()) {
         return Viewer::Key;
     }
     match member_token {
-        Some(t) if crate::members::login_enabled(conn, false) => crate::members::from_token(conn, t).map_or(Viewer::Anon, |m| Viewer::Member(m.id)),
+        Some(t) if crate::members::login_enabled(conn, false) => crate::members::at(conn, t, at).map_or(Viewer::Anon, |m| Viewer::Member(m.id)),
         _ => Viewer::Anon,
     }
 }
@@ -118,7 +119,7 @@ fn db(e: crate::db::Error) -> String {
 }
 
 /// Adds a record to a live collection whose `create` rule lets `who` do it. It is live at once: no draft, a
-/// version row with actor `member:<id>` or `public:<client>` and note 访客提交. Returns the new record's id.
+/// version row with actor `member:<id>` or `public:<client>` and note visitor submission. Returns the new record's id.
 pub fn submit(conn: &Connection, collection: &str, data: &Value, who: &Submitter) -> Result<i64, String> {
     let def = changes::live_def(conn, collection).map_err(|_| format!("没有可以提交的“{collection}”。"))?;
     let allowed = match (&def.access.create_rule, def.access.create, who) {
@@ -140,6 +141,7 @@ pub fn submit(conn: &Connection, collection: &str, data: &Value, who: &Submitter
         Submitter::Public(_) => None,
     };
     let doc = clean(&def, fill_defaults(&def, normalize(&def, &json!({}), data)?)?);
+    crate::media::own_files(conn, &doc.to_string(), None, owner)?;
     if let Some(rule) = &def.access.create_rule {
         let member = match who {
             Submitter::Member(id) => crate::members::by_id(conn, *id).map(|m| crate::members::member_json(&m)),
@@ -164,7 +166,7 @@ pub fn submit(conn: &Connection, collection: &str, data: &Value, who: &Submitter
 fn throttle(conn: &Connection, who: &Submitter) -> Result<(String, String), String> {
     let (key, per_minute, per_hour, actor) = match who {
         Submitter::Member(id) => (format!("submit:m:{id}"), MEMBER_PER_MINUTE, MEMBER_PER_HOUR, format!("member:{id}")),
-        // The client address is only a rate-limit key, deleted within the hour; history just says 访客.
+        // The client address is only a rate-limit key, deleted within the hour; history just says visitor.
         Submitter::Public(client) => (format!("submit:ip:{client}"), PUBLIC_PER_HOUR, PUBLIC_PER_HOUR, "访客".to_string()),
     };
     conn.execute("DELETE FROM member_attempts WHERE at <= datetime('now', '-1 hour')", []).map_err(db)?;
@@ -261,7 +263,7 @@ pub(crate) fn check_new(conn: &Connection, def: &CollectionDef, docs: &[Value]) 
 /// together: a statement for the records, one or two for their slugs, one for the members' files they hold and,
 /// unless the collection keeps no history, two for a line of history each under `actor`. Their ids, in the order
 /// of `docs`.
-/// `submitted`: someone on the site added them (the admin's "N 条新" counts these), not the environment's own work.
+/// `submitted`: someone on the site added them (the admin's "N new" counts these), not the environment's own work.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_live(conn: &Connection, def: &CollectionDef, docs: &[Value], owner: Option<i64>, submitted: bool, actor: &str, note: &str) -> Result<Vec<i64>, String> {
     use crate::db::Value as Sql;
@@ -368,6 +370,11 @@ pub fn update(conn: &Connection, collection: &str, id: i64, data: &Value, who: &
     }
     let (def, text, old, draft, member, key, actor) = permitted(conn, collection, id, who, "修改", |a| a.update.as_deref(), Some(data))?;
     let doc = clean(&def, normalize(&def, &old, data).map_err(|e| (Refusal::Invalid, e))?);
+    let by = match who {
+        Submitter::Member(id) => Some(*id),
+        Submitter::Public(_) => None,
+    };
+    crate::media::own_files(conn, &doc.to_string(), Some(&text), by).map_err(|e| (Refusal::Invalid, e))?;
     // Again on what will really be stored: cleaning may have changed a value the rule looks at.
     let rule = def.access.update.as_deref().unwrap_or("none");
     if !crate::rules::allows(conn, &def, rule, member.as_ref(), id, Some(&doc)).map_err(broken)? {
@@ -510,7 +517,7 @@ pub(crate) fn check_live_relations(conn: &Connection, def: &CollectionDef, doc: 
     Ok(())
 }
 
-/// Visitor and member submissions to a collection since `since` (an SQLite datetime), for the nav's "N 条新".
+/// Visitor and member submissions to a collection since `since` (an SQLite datetime), for the nav's "N new".
 pub fn new_submissions(conn: &Connection, collection: &str, since: Option<&str>) -> i64 {
     conn.query_row(
         "SELECT count(*) FROM records WHERE collection = ?1 AND submitted_at IS NOT NULL AND published IS NOT NULL AND submitted_at > coalesce(?2, '')",

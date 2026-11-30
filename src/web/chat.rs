@@ -14,6 +14,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Extension;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::time::Duration;
 
 /// How long one answer of the event stream waits for news before it says "nothing yet".
@@ -30,13 +31,18 @@ fn page_of(path: &str) -> Option<String> {
 }
 
 /// One change line for the chat's change list: its number (its target's place in `list_pending`, none once
-/// published or dropped), where it is, the old and new value, and where clicking goes.
-fn change_line(app: &App, ch: &Change, order: &[String]) -> Value {
+/// published or dropped), where it is, the old and new value, and where clicking goes. And the entry of the write
+/// that made it, with what can be done with it (`marks`: `hand::marks`): taken back, done again, or neither, as it
+/// went live.
+fn change_line(app: &App, ch: &Change, order: &[String], marks: &HashMap<i64, &str>) -> Value {
     let n = order.iter().position(|t| *t == ch.target).map(|i| i + 1);
-    let mut line = json!({ "n": n, "crumb": [], "field": ch.field, "before": "", "after": "", "href": "/admin", "page": null });
-    match Target::parse(&ch.target) {
+    let entry = ch.hand.filter(|id| marks.contains_key(id));
+    let target = Target::parse(&ch.target);
+    let href = target.as_ref().map_or_else(|_| "/admin".to_string(), place);
+    let mut line = json!({ "n": n, "crumb": [], "field": ch.field, "before": "", "after": "", "href": href, "page": null,
+        "entry": entry, "entry_state": entry.and_then(|id| marks.get(&id)) });
+    match target {
         Ok(Target::Record(id)) => {
-            line["href"] = json!(format!("/admin/r/{id}"));
             let found = content::load(app, id).ok().and_then(|row| {
                 let def = content::collection(app, &row.collection).ok()?;
                 let (current, _) = content::docs(app, &def, &row).ok()?;
@@ -54,31 +60,30 @@ fn change_line(app: &App, ch: &Change, order: &[String]) -> Value {
                 None => line["crumb"] = json!([format!("记录 #{id}")]),
             }
         }
-        Ok(Target::Collection(name)) => {
-            line["href"] = json!(format!("/admin/c/{name}"));
-            line["crumb"] = json!(["集合", name]);
-        }
-        Ok(Target::View(name)) => {
-            line["href"] = json!(format!("/admin/v/{name}"));
-            line["crumb"] = json!(["界面", name]);
-        }
+        Ok(Target::Collection(name)) => line["crumb"] = json!(["集合", name]),
+        Ok(Target::View(name)) => line["crumb"] = json!(["界面", name]),
         Ok(Target::File(path)) => {
-            let page = page_of(&path);
-            line["href"] = json!(page.as_ref().map_or_else(|| "/admin".to_string(), |p| format!("/admin?p={p}")));
-            line["page"] = json!(page);
+            line["page"] = json!(page_of(&path));
             line["crumb"] = json!(["页面文件", path]);
         }
-        Ok(Target::Notes) => {
-            line["href"] = json!("/admin/settings#s-notes");
-            line["crumb"] = json!(["站点说明"]);
-        }
-        Ok(Target::Setting(key)) => {
-            line["href"] = json!(if key == "member_login" { "/admin/members" } else { "/admin/settings" });
-            line["crumb"] = json!(["设置", crate::changes::setting_title(&key)]);
-        }
+        Ok(Target::Notes) => line["crumb"] = json!(["站点说明"]),
+        Ok(Target::Setting(key)) => line["crumb"] = json!(["设置", crate::changes::setting_title(&key)]),
         Err(_) => line["crumb"] = json!([ch.target]),
     }
     line
+}
+
+/// Where to see a drafted object: a page's file in the preview, anything else on its own page.
+pub(super) fn place(target: &Target) -> String {
+    match target {
+        Target::Record(id) => format!("/admin/r/{id}"),
+        Target::Collection(name) => format!("/admin/c/{name}"),
+        Target::View(name) => format!("/admin/v/{name}"),
+        Target::File(path) => page_of(path).map_or_else(|| "/admin".to_string(), |p| format!("/admin?p={p}")),
+        Target::Notes => "/admin/settings#s-notes".into(),
+        Target::Setting(key) if key == "member_login" => "/admin/people".into(),
+        Target::Setting(_) => "/admin/settings".into(),
+    }
 }
 
 /// The visible text of the assistant's messages.
@@ -91,29 +96,53 @@ fn replies(messages: &[crate::llm::Message]) -> Vec<String> {
         .collect()
 }
 
-/// A turn's cards, each request with where it stands now.
+/// A turn's cards, each request with where it stands now, and what each puts live as a person reads it (`lines`:
+/// where it is, and where clicking goes).
 fn cards_view(app: &App, cards: &[crate::chat::Card]) -> Vec<Value> {
     if cards.is_empty() {
         return vec![];
     }
-    let conn = app.conn();
-    cards
-        .iter()
-        .map(|card| {
-            let mut v = json!(card);
-            if let crate::chat::Card::Request { id, .. } = card {
-                v["state"] = json!(crate::requests::get(&conn, *id).ok().flatten().map_or_else(|| "expired".to_string(), |r| r.status));
-            }
-            let (crate::chat::Card::Request { targets, .. } | crate::chat::Card::Published { targets, .. }) = card;
-            v["targets"] = json!(crate::changes::describe(&conn, targets));
-            v
-        })
-        .collect()
+    let mut out: Vec<Value> = {
+        let conn = app.conn();
+        cards
+            .iter()
+            .map(|card| {
+                let mut v = json!(card);
+                if let crate::chat::Card::Request { id, .. } = card {
+                    v["state"] = json!(crate::requests::get(&conn, *id).ok().flatten().map_or_else(|| "expired".to_string(), |r| r.status));
+                }
+                match card {
+                    crate::chat::Card::Request { targets, .. } | crate::chat::Card::Published { targets, .. } => v["targets"] = json!(crate::changes::describe(&conn, targets)),
+                    crate::chat::Card::Connect { app: kind, admin } => v["now"] = super::channels::card(app, &conn, *admin, kind),
+                }
+                v
+            })
+            .collect()
+    };
+    // The writer is let go by now: `change_line` takes it again.
+    for v in &mut out {
+        let lines: Vec<Value> = v["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|t| match t.strip_prefix("records:") {
+                // A collection's records as one line: `news（12 条记录）`.
+                Some(many) => json!({ "crumb": [many], "href": format!("/admin/c/{}", many.split('（').next().unwrap_or_default()) }),
+                None => {
+                    let line = change_line(app, &Change { target: t.to_string(), field: String::new(), before: Value::Null, after: Value::Null, hand: None }, &[], &Default::default());
+                    json!({ "crumb": line["crumb"], "href": line["href"] })
+                }
+            })
+            .collect();
+        v["lines"] = json!(lines);
+    }
+    out
 }
 
 /// The conversation as the chat shows it: one entry per admin message with its steps, replies and changes;
 /// the last one also carries what is happening right now.
-fn turns(app: &App, c: &Conversation, order: &[String]) -> Vec<Value> {
+fn turns(app: &App, c: &Conversation, order: &[String], marks: &HashMap<i64, &str>) -> Vec<Value> {
     let count = c.turns.len();
     c.turns
         .iter()
@@ -133,14 +162,17 @@ fn turns(app: &App, c: &Conversation, order: &[String]) -> Vec<Value> {
             json!({
                 "k": i + 1,
                 "text": t.text,
-                "images": t.images,
+                "files": t.files.iter().map(|f| json!({ "name": f.name, "size": crate::attach::size_text(f.size), "picture": f.picture, "badge": f.badge, "note": f.note })).collect::<Vec<_>>(),
                 "steps": steps,
                 "replies": replies(msgs),
-                "changes": changes.iter().map(|ch| change_line(app, ch, order)).collect::<Vec<_>>(),
-                "published": shown.iter().any(|c| c["kind"] == "published" || c["state"] == "approved"),
+                "changes": changes.iter().map(|ch| change_line(app, ch, order, marks)).collect::<Vec<_>>(),
+                "published": shown.iter().any(|c| (c["kind"] == "published" && c["undone"].is_null()) || c["state"] == "approved"),
+                "undone": shown.iter().any(|c| c["kind"] == "published" && !c["undone"].is_null()),
                 "asked": shown.iter().any(|c| c["state"] == "pending"),
                 "cards": shown,
                 "streaming": if last { c.streaming.as_str() } else { "" },
+                // The end of what the model is thinking aloud, while it has not begun its reply.
+                "thinking": if last && c.running && c.streaming.is_empty() { thought(&c.thinking) } else { String::new() },
                 "running": last && c.running,
                 "question": if last { json!(c.question) } else { Value::Null },
                 "error": if last { json!(c.error) } else { Value::Null },
@@ -152,16 +184,51 @@ fn turns(app: &App, c: &Conversation, order: &[String]) -> Vec<Value> {
 }
 
 /// Everything the chat shows, for templates and the event stream.
+/// The first word the box shows for each kind of work; the script goes on through its own list from there.
+const PHASE_WORDS: [(&str, &str); 6] = [("think", "思考中"), ("read", "翻看内容"), ("write", "搭建中"), ("check", "检查一遍"), ("ask", "等你回答"), ("reply", "组织语言")];
+
+/// The end of the model's thinking aloud, as much as a glance takes in: its last few lines, cut at a character.
+fn thought(thinking: &str) -> String {
+    const SHOWN: usize = 220;
+    let text = thinking.trim();
+    let from = text.char_indices().rev().nth(SHOWN).map_or(0, |(i, _)| i);
+    let tail = &text[from..];
+    // From a break in the text where there is one, so it does not open mid-word.
+    let tail = if from > 0 { tail.split_once(['\n', '。', '，', ' ']).map_or(tail, |(_, rest)| rest) } else { tail };
+    tail.trim().to_string()
+}
+
 pub fn view(app: &App, user: &AdminUser) -> Value {
     let c = app.chat.get(&user.token_hash);
-    let order = changes::pending_order(&app.conn()).unwrap_or_default();
-    let turns = turns(app, &c, &order);
+    let (order, always, marks) = {
+        let conn = app.conn();
+        let ids: Vec<i64> = c.changes.iter().filter_map(|ch| ch.hand).collect();
+        let marks = crate::hand::marks(&conn, &ids).unwrap_or_default();
+        let order = changes::pending_order(&conn).unwrap_or_default();
+        // An admin with surfaces of their own is counted, and numbered, among what is theirs.
+        let order = match crate::reach::Reach::of(&conn, &user.actor()) {
+            Some(reach) => order.into_iter().filter(|t| reach.named(&conn, t)).collect(),
+            None => order,
+        };
+        (order, user.actor().can(crate::auth::Scope::Publish) && chat::publishes_directly(&conn, user.id), marks)
+    };
+    let turns = turns(app, &c, &order, &marks);
     let current = c.turns.last();
     let steps_now = current.map_or(0, |t| c.steps.len().saturating_sub(t.steps));
-    let label = match c.steps.last() {
-        _ if !c.streaming.is_empty() => "正在回复".to_string(),
-        Some(s) if steps_now > 0 => format!("正在{}", s.label),
-        _ => "正在想…".to_string(),
+    // What it is doing now, in two parts: the kind of work (`phase`: the box turns that into a word that changes
+    // as the work goes on) and, for a step, the step itself.
+    let (phase, label) = match c.steps.last() {
+        _ if !c.streaming.is_empty() => ("reply", String::new()),
+        Some(s) if steps_now > 0 => (
+            match s.kind {
+                chat::StepKind::Write => "write",
+                chat::StepKind::Check => "check",
+                chat::StepKind::Ask => "ask",
+                chat::StepKind::Read => "read",
+            },
+            s.label.clone(),
+        ),
+        _ => ("think", String::new()),
     };
     let last_changes: Vec<&Value> = turns.last().and_then(|t| t["changes"].as_array()).into_iter().flatten().collect();
     let mut places: Vec<String> = vec![];
@@ -180,12 +247,18 @@ pub fn view(app: &App, user: &AdminUser) -> Value {
         "stopped": c.stopped,
         "error": c.error.as_deref().map(t),
         "model": app.model().is_some(),
-        "builder": user.role == "builder",
+        "plan": app.model().is_some_and(|m| m.on_chatgpt_plan()),
+        "builder": user.role == "builder" && user.whole(),
         "lang": lang.code(),
         "turns": turns,
         "tasks": c.tasks,
         "approval": c.approval,
-        "status": { "label": t(&label), "step": steps_now },
+        // The admin's account publishes directly (Settings), and what holds a direct publish back in this conversation.
+        "always": always,
+        "outside": c.outside,
+        // What one message may carry, for the page to say before anything is sent.
+        "limits": { "files": crate::attach::MAX_FILES, "file": crate::attach::MAX_FILE_BYTES, "total": crate::attach::MAX_MESSAGE_BYTES },
+        "status": { "phase": phase, "word": t(PHASE_WORDS.iter().find(|(p, _)| *p == phase).map_or("思考中", |(_, w)| w)), "label": t(&label), "step": steps_now },
         "pending": order.len(),
         "summary": { "changes": last_changes.len(), "places": places.join(if lang == crate::i18n::Lang::En { ", " } else { "、" }) },
     })
@@ -226,10 +299,19 @@ pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUse
     let width = if matches!(w.as_str(), "tablet" | "mobile") { w } else { "desktop".into() };
     let version = if matches!(v.as_str(), "live" | "split") { v } else { "draft".into() };
     let published = get("published") == "1";
-    let chat_ctx = Some(get("ctx")).filter(|c| c.len() <= 200 && !c.contains(['<', '>', '"'])).filter(|c| !c.is_empty()).unwrap_or_else(|| format!("page:{p}"));
+    // Only a record's number: a link must not be able to put words of its own before the assistant.
+    let chat_ctx = Some(get("ctx")).filter(|c| c.strip_prefix("record:").is_some_and(|n| !n.is_empty() && n.len() <= 18 && n.bytes().all(|b| b.is_ascii_digit()))).unwrap_or_else(|| format!("page:{p}"));
     content::blocking(move || {
+        // An admin with surfaces of their own is shown a page of theirs: asked for another, or for none, they get
+        // their first surface's.
+        let reach = crate::reach::Reach::of(&app.read(), &user.actor());
+        let p = match &reach {
+            Some(reach) if p == "/" && !reach.page(&p) => reach.first_page(),
+            _ => p,
+        };
+        let chat_ctx = if chat_ctx.starts_with("page:") { format!("page:{p}") } else { chat_ctx };
         let link = |w: &str, v: &str, m: bool| format!("/admin?p={p}&w={w}&v={v}&marks={}", if m { 1 } else { 0 });
-        // Drafts come from the admin's own preview entry; 线上 is the live site itself (on its own origin in 分开).
+        // Drafts come from the admin's own preview entry; live is the live site itself (on its own origin in separate).
         let token = super::session::issue_preview(&app.conn(), &user.token_hash).map_err(content::internal)?;
         let preview_base = format!("/_hc/preview/{token}");
         // Only a checked origin goes into the page unescaped.
@@ -245,8 +327,11 @@ pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUse
             "width": width,
             "version": version,
             "marks": marks,
-            "routes": routes(&app),
+            "routes": routes(&app).into_iter().filter(|page| reach.as_ref().is_none_or(|r| r.page(page))).collect::<Vec<_>>(),
+            "theirs": reach.as_ref().is_none_or(|r| r.address(&app.read(), &p)),
             "published": published,
+            // Hand edits are to pages, which an admin with surfaces of their own does not change.
+            "hand": if reach.is_some() { 0 } else { crate::hand::count(&app.conn()).unwrap_or(0) },
             "chat_ctx": chat_ctx,
             "q": { "marks": if marks { "1" } else { "0" } },
             // Links that change one setting of the view and keep the rest.
@@ -257,7 +342,7 @@ pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUse
             },
         });
         let mut ctx = content::shell(&app, &user, "web", ctx);
-        // Which 端 the preview is in: the one whose folder the path is under, else the site.
+        // Which surface the preview is in: the one whose folder the path is under, else the site.
         if let Some(ends) = ctx["nav"]["ends"].as_array_mut() {
             let inside = ends.iter().position(|e| e["name"].as_str().is_some_and(|n| !n.is_empty() && p.trim_start_matches('/').split('/').next() == Some(n)));
             ends[inside.unwrap_or(0)]["here"] = json!(true);
@@ -288,11 +373,33 @@ pub async fn post(State(app): State<Shared>, Extension(user): Extension<AdminUse
         Ok(p) => p,
         Err(o) => return o.into_response(),
     };
-    let attachments = posted.files.iter().filter(|(input, _, _)| input == "files").map(|(_, name, bytes)| Attachment { filename: name.clone(), bytes: bytes.clone() }).collect();
     let ctx = Some(posted.one("ctx").trim().to_string()).filter(|c| !c.is_empty());
-    match chat::start(app.clone(), &user, posted.one("text").to_string(), attachments, ctx) {
+    let text = posted.one("text").to_string();
+    let attachments = posted.files.into_iter().filter(|(input, _, _)| input == "files").map(|(_, filename, bytes)| Attachment { filename, bytes }).collect();
+    // Reading what was attached (a long PDF, a large sheet) takes a moment: not on the threads that answer requests.
+    let (a, u) = (app.clone(), user.clone());
+    let started = tokio::task::spawn_blocking(move || chat::start(a, &u, text, attachments, ctx)).await.unwrap_or_else(|e| Err(e.to_string()));
+    match started {
         Ok(()) => done(&addr, &headers),
-        Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, crate::i18n::tr(crate::i18n::Lang::of_prefs(&user.prefs), &e).into_owned()).into_response(),
+    }
+}
+
+/// How long a browser may keep a picture of the chat: it is named by its content, so it never changes. Private:
+/// what an admin showed the assistant is for that admin's browser, not for a cache others share.
+const PICTURE_CACHE: &str = "private, max-age=31536000, immutable";
+
+/// `GET /admin/chat/picture/<name>`: a picture attached in this admin's own conversation, for its log: small with
+/// `?small=1`, else as the media library keeps it. Any other name, another admin's picture included, is not found.
+pub async fn picture(State(app): State<Shared>, Extension(user): Extension<AdminUser>, axum::extract::Path(name): axum::extract::Path<String>, Query(q): Query<Vec<(String, String)>>) -> Response {
+    if !app.chat.has_picture(&user.token_hash, &name) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let small = q.iter().any(|(k, _)| k == "small");
+    let found = tokio::task::spawn_blocking(move || if small { crate::media::thumb(&app, &name, crate::media::WIDTHS[0]) } else { crate::media::read(&app, &name) }).await.ok().flatten();
+    match found {
+        Some((bytes, kind)) => ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, PICTURE_CACHE)], bytes).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -322,7 +429,7 @@ fn mine(user: &AdminUser, r: &crate::requests::Request) -> bool {
 }
 
 /// `POST /admin/requests/<id>/approve`: the admin says yes, and publishes the request as themselves. With `keep=1`
-/// ("同意，并且这次对话里以后都直接发布") their conversation gets a standing approval. The conversation it came from, if it
+/// ("Yes, and publish directly for the rest of this conversation") their conversation gets a standing approval. The conversation it came from, if it
 /// is theirs, is told.
 pub async fn approve(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, axum::extract::Path(id): axum::extract::Path<i64>, req: Request) -> Response {
     let headers = req.headers().clone();
@@ -387,6 +494,47 @@ pub async fn revoke(State(app): State<Shared>, Extension(user): Extension<AdminU
     done(&addr, &headers)
 }
 
+/// `POST /admin/chat/undo/<release>`: the admin takes back a publish the assistant made directly in their
+/// conversation. What that release changed goes back to what it was before and is published as the admin, with
+/// their rights; what was changed again since is left as it is and named on the card. If that cannot be published,
+/// nothing is taken back.
+pub async fn undo(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, axum::extract::Path(release): axum::extract::Path<i64>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    if let Err(o) = content::checked(&user, req).await {
+        return o.into_response();
+    }
+    if !chat::published_here(&app, &user.token_hash, release) {
+        return (StatusCode::CONFLICT, "这次对话里没有这次直接发布，或者它已经撤回过了。").into_response();
+    }
+    let (a, actor) = (app.clone(), user.actor());
+    let done_ = tokio::task::spawn_blocking(move || {
+        let conn = a.conn();
+        let (back, left) = changes::undo(&conn, &actor, release, &format!("撤回第 {release} 次发布"))?;
+        if back.is_empty() {
+            return Err("这次发布的东西之后都又改过了，没有可以撤回的：可以到“发布记录”里一样一样恢复。".to_string());
+        }
+        let list = back.iter().map(|t| Target::parse(t)).collect::<Result<Vec<_>, _>>()?;
+        if let Err(e) = changes::publish(&conn, &actor, Some(&list), &format!("撤回第 {release} 次发布")) {
+            // Nothing half done: the drafts put back are dropped again.
+            for t in &list {
+                let _ = changes::discard(&conn, t);
+            }
+            return Err(format!("没有撤回：{e}"));
+        }
+        Ok(changes::describe(&conn, &left))
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match done_ {
+        Ok(left) => {
+            chat::notice(&app, &user.token_hash, format!("（管理员撤回了第 {release} 次发布：线上回到了那次发布之前的样子。）"));
+            chat::undone(&app, &user.token_hash, release, left);
+            done(&addr, &headers)
+        }
+        Err(e) => (StatusCode::CONFLICT, e).into_response(),
+    }
+}
+
 // ---- the event stream ----
 
 /// `"<conversation id>-<revision>"` as sent in an event's `id:`.
@@ -417,6 +565,9 @@ pub async fn events(State(app): State<Shared>, Extension(user): Extension<AdminU
             view["html"] = json!(log_html(&view));
             view["turns"] = Value::Null;
             let event = Event::default().id(view["id"].as_str().unwrap_or_default()).retry(Duration::from_millis(RETRY_MS as u64)).data(view.to_string());
+            // A model streams a few characters at a time, and each event carries the conversation whole: the
+            // pieces that arrive within a tenth of a second go out together with the next one.
+            tokio::time::sleep(Duration::from_millis(100)).await;
             return Some((Ok::<_, std::convert::Infallible>(event), (app, user, Some((id, rev)))));
         }
     });

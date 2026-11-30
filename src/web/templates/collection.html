@@ -2,11 +2,31 @@
 {% block title %}{{ heading|t }}{% endblock %}
 {% block main %}
 {%- import "icons.html" as i %}
-<div class="content">
+<div class="content{% if config %} cfg{% if single %} one{% endif %}{% endif %}">
 <section class="records" aria-label="{{ heading|t }}">
+{% if config %}{% for e in nav.ends %}{% if e.config %}{% for c in e.config.items %}{% if c.name == collection -%}
+<p class="cfg-of">{{ i.icon("gear", 15) }}{{ e.title if e.name else ("网站"|t) }} · {{ "配置"|t }}</p>
+{%- endif %}{% endfor %}{% endif %}{% endfor %}{% endif %}
 <header class="head">
 <h1>{{ heading|t }}</h1>
 <span class="sum">{{ summary|t }}</span>
+{% if sheet and not config -%}
+{#- Taking the list out as a sheet and bringing one in are for now and then: behind one button, off the page. -#}
+<details class="menu" data-menu>
+<summary class="btn2">{{ i.icon("download", 16) }}{{ "导入导出"|t }}</summary>
+<div class="pop form-pop sheet-pop">
+<a class="btn2" href="/admin/c/{{ collection }}/export.csv{% if q %}?q={{ q|urlencode }}{% endif %}">{{ i.icon("download", 16) }}{{ "导出成表格（CSV）"|t }}</a>
+{% if can_create -%}
+<form class="fields" method="post" action="/admin/c/{{ collection }}/import" enctype="multipart/form-data">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="fd"><label class="lb" for="sheet-file">{{ "从表格导入"|t }}</label><input id="sheet-file" type="file" name="file" accept=".csv,text/csv" required>
+<span class="hint">{{ "第一行是每一列的名字。导入的都是草稿，发布后才上线。"|t }}</span></div>
+<div class="actions"><button type="submit" class="btn">{{ "导入"|t }}</button></div>
+</form>
+{%- endif %}
+</div>
+</details>
+{%- endif %}
 {% if can_create %}<a class="btn" href="{{ new_href }}">{{ i.icon("plus", 16) }}{{ "新建"|t }}</a>{% endif %}
 </header>
 {% for c in nav.collections %}{% if nav.current == "c:" ~ c.name and c.unused -%}
@@ -24,6 +44,39 @@
 {%- endif %}
 </div>
 {%- endif %}{% endfor %}
+{% if error %}<p class="note bad" role="alert">{{ error|t }}</p>{% endif %}
+{% if about -%}
+{%- set kinds = {"text": "一行文字", "richtext": "一大段文字", "number": "数字", "boolean": "是 / 否", "date": "日期", "select": "几选一", "media": "图片或文件", "relation": "关联别的内容"} %}
+<details class="set about">
+<summary><span class="set-t">{{ "这种内容本身"|t }}</span><span class="set-now">{{ ("记着 " ~ about.fields|length ~ " 项")|t }}{% if about.group %} · {{ about.group }}{% endif %}</span>{{ i.icon("caret-down", 14) }}</summary>
+<div class="set-body">
+<p class="by">{{ "每一条记着："|t }}{% for f in about.fields %}<span class="chip">{{ f.title }} <span class="req">{{ kinds[f.kind]|default(f.kind)|t }}</span></span>{% endfor %}</p>
+<form class="fields" method="post" action="/admin/c/{{ about.name }}/field">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<fieldset class="pick"><legend class="lb">{{ "再记一项"|t }}</legend>
+<div class="frow">
+<input class="in" name="title" maxlength="40" required autocomplete="off" aria-label="{{ '这一项叫什么'|t }}" placeholder="{{ '电话'|t }}">
+<select class="in" name="kind" aria-label="{{ '它是什么'|t }}">
+<option value="text">{{ "一行文字"|t }}</option><option value="richtext">{{ "一大段文字"|t }}</option><option value="number">{{ "数字"|t }}</option><option value="boolean">{{ "是 / 否"|t }}</option><option value="date">{{ "日期"|t }}</option><option value="select">{{ "几选一"|t }}</option><option value="media">{{ "图片或文件"|t }}</option>
+</select>
+<input class="in" name="options" maxlength="200" autocomplete="off" aria-label="{{ '几选一时有哪几个可选'|t }}" placeholder="{{ '几选一时写：一年级，二年级'|t }}">
+</div>
+</fieldset>
+<div class="actions"><button type="submit" class="btn2">{{ "加上这一项"|t }}</button></div>
+</form>
+<form class="fields" method="post" action="/admin/c/{{ about.name }}/about">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="pair2">
+<div class="fd"><label class="lb" for="ab-title">{{ "叫什么"|t }}</label><input class="in" id="ab-title" name="title" value="{{ about.title }}" maxlength="40" required></div>
+<div class="fd"><label class="lb" for="ab-group">{{ "在左边导航里归到哪一组"|t }}<span class="req">{{ "可不填"|t }}</span></label><input class="in" id="ab-group" name="group" value="{{ about.group or '' }}" maxlength="40" autocomplete="off" placeholder="{{ '教务'|t }}"></div>
+</div>
+<div class="actions"><button type="submit" class="btn2">{{ "保存"|t }}</button></div>
+</form>
+<p class="by">{{ "改动先是草稿，发布以后才生效。要删掉或改掉已有的一项，在对话里说一声（它会先数清楚有多少条记录受影响）。"|t }}</p>
+</div>
+</details>
+{%- endif %}
+{% if not config -%}
 <nav class="tabs" aria-label="{{ '按状态筛选'|t }}">
 {% for t in tabs %}<a href="{{ t.href }}"{% if t.on %} aria-current="page"{% endif %}>{{ t.label|t }}</a>
 {% endfor -%}
@@ -31,7 +84,7 @@
 {% if imported is not none %}<p class="note good" role="status">{{ "已导入"|t }} {{ imported }} {{ "行，都是草稿，发布后才上线。"|t }}</p>{% endif %}
 <form class="filters" method="get">
 {% if tab %}<input type="hidden" name="status" value="{{ tab }}">{% endif %}
-<div class="fd"><label class="lb" for="q-search">{{ "搜索"|t }}</label><input class="in" id="q-search" type="search" name="q" value="{{ q }}"></div>
+<div class="fd find"><label class="sr" for="q-search">{{ "搜索"|t }}</label><input class="in" id="q-search" type="search" name="q" value="{{ q }}" placeholder="{{ '搜索'|t }}"></div>
 {% for f in filters -%}
 <div class="fd"><label class="lb" for="q-{{ f.name }}">{{ f.title }}</label>
 {%- if f.options %}<select class="in" id="q-{{ f.name }}" name="{{ f.name }}">{% for o in f.options %}<option value="{{ o.value }}"{% if o.value == f.value %} selected{% endif %}>{{ o.label|t }}</option>{% endfor %}</select>
@@ -39,19 +92,9 @@
 {% endfor -%}
 <button type="submit" class="btn2">{{ i.icon("funnel", 16) }}{{ "筛选"|t }}</button>
 </form>
-{% if sheet -%}
-<div class="sheet">
-<a class="btn2" href="/admin/c/{{ collection }}/export.csv{% if q %}?q={{ q|urlencode }}{% endif %}">{{ i.icon("download", 16) }}{{ "导出 CSV"|t }}</a>
-{% if can_create -%}
-<form method="post" action="/admin/c/{{ collection }}/import" enctype="multipart/form-data">
-<input type="hidden" name="csrf" value="{{ csrf }}">
-<label class="sr" for="sheet-file">{{ "要导入的 CSV 文件"|t }}</label><input id="sheet-file" type="file" name="file" accept=".csv,text/csv" required>
-<button type="submit" class="btn2">{{ i.icon("plus", 16) }}{{ "导入为草稿"|t }}</button>
-</form>
 {%- endif %}
-</div>
-{% endif -%}
 {% if list_error %}<p class="note bad" role="alert">{{ list_error|t }}</p>{% endif %}
+{% if not (config and single) -%}
 {% for sec in sections -%}
 {% if sec.title %}<h2 class="group">{{ sec.title|t }}<span class="num">{{ sec.rows|length }}</span></h2>{% endif %}
 {% if layout == "cards" -%}
@@ -86,14 +129,14 @@
 {% else -%}
 <div class="scroll">
 <table class="table{% if density == "compact" %} compact{% endif %}">
-<thead><tr>{% for c in columns %}<th scope="col">{{ c }}</th>{% endfor %}<th scope="col">{{ "状态"|t }}</th>{% if row_delete %}<th><span class="sr">{{ "操作"|t }}</span></th>{% endif %}</tr></thead>
+<thead><tr>{% for c in columns %}<th scope="col">{{ c }}</th>{% endfor %}<th scope="col">{{ "发布状态"|t }}</th>{% if row_delete %}<th><span class="sr">{{ "操作"|t }}</span></th>{% endif %}</tr></thead>
 <tbody>
 {% for r in sec.rows -%}
 <tr class="row{% if r.current %} on{% endif %}">
 {%- for c in r.cells %}<td{% if loop.first %} class="lead"{% endif %}>
 {%- if loop.first and r.link %}<a href="/admin/r/{{ r.id }}">{% endif %}
 {%- if c.thumb %}<img class="thumb sm" src="/uploads/{{ c.thumb }}?w=384" alt="">{% endif %}
-{%- if c.text %}{{ c.text }}{% elif loop.first %}#{{ r.id }}{% else %}<span class="muted">{{ "未填"|t }}</span>{% endif %}
+{%- if config and c.bool is not none %}<span class="yn{% if c.bool %} y{% endif %}">{{ c.text|t }}</span>{% elif c.text %}{{ c.text }}{% elif loop.first %}#{{ r.id }}{% else %}<span class="muted">{{ "未填"|t }}</span>{% endif %}
 {%- if loop.first and r.link %}</a>{% endif %}</td>{% endfor %}
 <td>{% if r.status == "changed" or r.status == "deleting" %}<span class="flag"><span class="mk" aria-hidden="true"></span>{{ r.label|t }}</span>{% elif r.status == "draft" %}<span class="draft">{{ r.label|t }}</span>{% else %}<span class="muted">{{ r.label|t }}</span>{% endif %}</td>
 {%- if row_delete %}<td class="end"><form method="post" action="/admin/r/{{ r.id }}/delete"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="txt">{{ "删除"|t }}</button></form></td>{% endif %}
@@ -106,6 +149,7 @@
 </div>
 {% endif -%}
 {% endfor -%}
+{%- endif %}
 {% if pager -%}
 <nav class="pager" aria-label="{{ '分页'|t }}">
 {% if pager.prev %}<a href="{{ pager.prev }}">{{ "上一页"|t }}</a>{% endif %}

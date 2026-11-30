@@ -135,7 +135,7 @@ type Lookup<'a> = &'a dyn Fn(&str) -> Option<CollectionDef>;
 struct Compiler<'a> {
     /// Whose SQL to write.
     engine: Engine,
-    /// The collection the rule is on; none for the door of an 端, which is about the member alone.
+    /// The collection the rule is on; none for the door of a surface, which is about the member alone.
     def: Option<&'a CollectionDef>,
     toks: Vec<Tok>,
     at: usize,
@@ -573,7 +573,7 @@ pub fn create_allows(conn: &Connection, def: &CollectionDef, rule: &str, member:
     conn.query_row(&format!("SELECT ({sql}) IS TRUE"), params_from_iter(params), |r| r.get(0)).map_err(|e| format!("检查规则失败：{e}"))
 }
 
-/// Whether `rule` can be the door of an 端: it parses and is about the member alone (and what the data says of them).
+/// Whether `rule` can be the door of a surface: it parses and is about the member alone (and what the data says of them).
 pub fn check_member(conn: &Connection, rule: &str) -> Result<(), String> {
     compile_for(Engine::Sqlite, &|name| other(conn, name), None, rule, None, None, true).map(|_| ())
 }

@@ -70,7 +70,8 @@ async fn a_style_edit_is_a_draft_until_published() {
 
     let id = cms_harness::canvas::id("index.html#5");
     let (_, _, preview) = get_with(&app, &format!("{base}/"), Some(&s.0)).await;
-    assert!(preview.contains(&format!("<h1 data-hc-src=\"index.html#5\" data-hc=\"{id}\">")), "{preview}");
+    // Marked as the one change that waits, like a changed file would be.
+    assert!(preview.contains(&format!("<h1 data-hc-src=\"index.html#5\" data-hc=\"{id}\" data-hc-change=\"1\">")), "{preview}");
     assert!(preview.contains(&format!("<style data-hc-canvas>[data-hc=\"{id}\"]{{color:#ff0000 !important}}</style></head>")));
 
     let live = get_text(&app, "/").await;
@@ -118,7 +119,7 @@ async fn text_written_in_the_template_can_be_edited_and_keeps_its_style() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let (_, _, preview) = get_with(&app, &format!("{base}/"), Some(&s.0)).await;
     let id = cms_harness::canvas::id("index.html#5");
-    assert!(preview.contains(&format!("data-hc=\"{id}\">夏季&lt;新品&gt;</h1>")), "{preview}");
+    assert!(preview.contains(&format!("data-hc=\"{id}\" data-hc-change=\"2\">夏季&lt;新品&gt;</h1>")), "{preview}");
     assert!(preview.contains("@media (max-width: 599.98px){"));
     // Text that comes from data is not edited here.
     let (status, _, _) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#6"), ("text", "x")]).await;
@@ -203,4 +204,51 @@ async fn a_shared_element_changes_every_page_or_only_this_one() {
     assert_eq!(status, StatusCode::OK);
     let (_, _, body) = get_with(&app, "/admin/canvas/info?src=layout.html%235&page=%2F", Some(&s.0)).await;
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["tiers"], json!([]));
+}
+
+#[tokio::test]
+async fn a_text_the_page_shows_from_a_record_is_changed_in_that_record() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "create_collection", json!({ "name": "areas", "title": "配送范围", "read": "public", "note": "n", "fields": [{ "name": "name", "title": "区域", "type": "text" }, { "name": "note", "title": "说明", "type": "text" }] }));
+    for (name, note) in [("城南", "近"), ("北郊", "近")] {
+        ok(&app, &editor(), "create_record", json!({ "collection": "areas", "note": "n", "data": { "name": name, "note": note } }));
+    }
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "note": "n",
+        "content": "<!doctype html><html><head><title>t</title></head><body>{% for a in collection('areas') %}<h2>{{ a.name }}</h2><p>{{ a.note }}</p>{% endfor %}</body></html>" }));
+    publish_all(&app);
+    let s = admin_session(&app, "editor").await;
+    // The page does not write it: the one record that holds it is changed, as a draft, by an editor too.
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#5"), ("text", "城南新区"), ("was", "城南")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let out: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((&out["record"]["collection"], &out["record"]["field"], &out["reload"]), (&json!("配送范围"), &json!("区域"), &json!(true)), "{out}");
+    let rows = ok(&app, &reader(), "query_records", json!({ "collection": "areas", "status": ["changed"] }));
+    assert!(rows["items"].as_array().unwrap().iter().any(|r| r["data"]["name"] == "城南新区"), "{rows}");
+    // Held by two records: which one is meant is not guessed.
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#6"), ("text", "远"), ("was", "近")]).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.contains("不能在画板上直接改"), "{body}");
+    // Without the text it showed, nothing is looked for: it is an edit of the page, which is not an editor's.
+    let (status, _, _) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#5"), ("text", "x")]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_paragraph_of_a_rich_text_is_changed_in_its_record() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "create_collection", json!({ "name": "posts", "title": "文章", "read": "public", "note": "n", "fields": [{ "name": "body", "title": "正文", "type": "richtext" }] }));
+    ok(&app, &editor(), "create_record", json!({ "collection": "posts", "note": "n", "data": { "body": "<p>夏天来了，新品上架 & 促销</p><p>欢迎光临本店</p>" } }));
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "note": "n",
+        "content": "<!doctype html><html><head><title>t</title></head><body>{% for p in collection('posts') %}<div>{{ p.body|safe }}</div>{% endfor %}</body></html>" }));
+    publish_all(&app);
+    let s = admin_session(&app, "editor").await;
+    // The clicked paragraph is one piece of the field: that piece changes, the rest stays as written.
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#5"), ("text", "秋天来了 & 新品"), ("was", "夏天来了，新品上架 & 促销")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = ok(&app, &reader(), "query_records", json!({ "collection": "posts", "status": ["changed"] }));
+    assert_eq!(rows["items"][0]["data"]["body"], "<p>秋天来了 &amp; 新品</p><p>欢迎光临本店</p>", "{rows}");
+    // A short text is not looked for inside longer ones.
+    let (status, _, _) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#5"), ("text", "x"), ("was", "本店")]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

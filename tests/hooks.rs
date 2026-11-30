@@ -1,4 +1,4 @@
-//! 通知: what happens in the environment is passed on to where a builder said: a 飞书 group, a 企业微信 group, or
+//! Notifications: what happens in the environment is passed on to where a builder said: a Feishu group, a WeCom group, or
 //! an address of their own. A message first waits in the database, in the same transaction as what it tells of, and
 //! is sent from there.
 
@@ -247,7 +247,7 @@ async fn messages_are_sent_one_at_a_time_and_never_into_the_private_network() {
     hooks::deliver_due(&app).await;
     assert_eq!(app.conn().query_row("SELECT COUNT(*) FROM hook_outbox WHERE hook_id = ?1", [bad], |r| r.get::<_, i64>(0)).unwrap(), 0, "three tries, then dropped");
 
-    // 发送测试 sends now and says how it went.
+    // Send a test sends now and says how it went.
     while got.try_recv().is_ok() {}
     let session = admin_session(&app, "builder").await;
     let (s, h, _) = post_form(&app, &format!("/admin/settings/hooks/{good}/test"), Some(&session), &[]).await;
@@ -267,7 +267,8 @@ fn many_services_each_get_the_message_in_their_own_shape() {
 
     assert_eq!(body("https://oapi.dingtalk.com/robot/send?access_token=abc"), json!({"msgtype": "text", "text": {"content": headed}}));
     assert_eq!(body("https://hooks.slack.com/services/T0/B0/xyz"), json!({"text": headed}));
-    assert_eq!(body("https://discord.com/api/webhooks/123/abc"), json!({"content": headed}));
+    // Discord mentions whoever the text names (`@everyone`) unless told to mention nobody.
+    assert_eq!(body("https://discord.com/api/webhooks/123/abc"), json!({"content": headed, "allowed_mentions": {"parse": []}}));
     assert_eq!(body("https://chat.googleapis.com/v1/spaces/AAA/messages?key=k&token=t"), json!({"text": headed}));
     let bark = m("https://api.day.app/devicekey/", None);
     assert_eq!(serde_json::from_str::<Value>(&bark.body).unwrap(), json!({"device_key": "devicekey", "title": "青山中学", "body": "「留言」有一条新提交"}));
@@ -293,7 +294,7 @@ fn many_services_each_get_the_message_in_their_own_shape() {
     let pp = m("https://www.pushplus.plus/send?token=abc", None);
     assert_eq!(serde_json::from_str::<Value>(&pp.body).unwrap(), json!({"token": "abc", "title": "青山中学", "content": "「留言」有一条新提交", "template": "txt"}));
 
-    // 钉钉's 加签: the time in milliseconds and the signature go into the address.
+    // DingTalk's signing: the time in milliseconds and the signature go into the address.
     let plain = m("https://oapi.dingtalk.com/robot/send?access_token=abc", None);
     assert_eq!(plain.url, None, "no secret, the address as it is");
     let signed = m("https://oapi.dingtalk.com/robot/send?access_token=abc", Some("SECabc"));
@@ -303,7 +304,7 @@ fn many_services_each_get_the_message_in_their_own_shape() {
     let q = |k: &str| url.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned());
     assert_eq!((q("access_token"), q("timestamp"), q("sign")), (Some("abc".into()), Some(ms.to_string()), Some(sign)));
 
-    // Server酱 cuts a title at 32 characters itself; 企业微信 refuses a text over 2048 bytes.
+    // ServerChan cuts a title at 32 characters itself; WeCom refuses a text over 2048 bytes.
     let sc = hooks::message("https://sctapi.ftqq.com/SCT123.send", None, &"名".repeat(40), "notify", "x", &data, at);
     assert_eq!(serde_json::from_str::<Value>(&sc.body).unwrap()["title"].as_str().unwrap().chars().count(), 32);
     let wecom = hooks::message("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc", None, "站", "notify", &"长".repeat(2000), &data, at);

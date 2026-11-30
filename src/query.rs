@@ -2,7 +2,6 @@
 //! Field expressions are exactly what `field` gives (`json_extract(<column>,'$.<field>')` on SQLite) so that
 //! expression indexes can match them.
 
-use crate::changes;
 use crate::schema::{normalize, project, valid_name, CollectionDef, FieldDef, FieldType};
 use crate::db::{params_from_iter, Value as Sql, Connection, Engine};
 use serde_json::Value;
@@ -16,13 +15,25 @@ pub enum Op {
     Null,
 }
 
-/// A record's state in the draft view, as `changes::status` names it.
+/// What an object's two copies make it: a draft never published, a published one with a change or a deletion
+/// waiting, or just published.
+pub fn status(published: bool, draft: bool, draft_deleted: bool) -> &'static str {
+    match (published, draft, draft_deleted) {
+        (false, true, _) => "draft",
+        (false, false, _) => "deleted",
+        (true, _, true) => "deleting",
+        (true, true, false) => "changed",
+        (true, false, false) => "published",
+    }
+}
+
+/// A record's state in the draft view, as `status` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Status { Draft, Changed, Deleting, Published }
 
 impl Status {
-    /// The same rule as `changes::status`, as SQL over the row's own columns.
+    /// The same rule as `status`, as SQL over the row's own columns.
     fn sql(self) -> &'static str {
         match self {
             Status::Draft => "(published IS NULL AND draft IS NOT NULL)",
@@ -162,7 +173,7 @@ fn check_filter(def: &CollectionDef, field: &str, op: Op, v: &Value, any: bool) 
     if let Some(f) = f.filter(|f| matches!(f.kind, FieldType::Date | FieldType::Select)) {
         // reuse the record validator on a one-field definition so dates and options are judged the same way
         let one = CollectionDef { name: def.name.clone(), title: String::new(), single: false, access: Default::default(),
-            fields: vec![FieldDef { required: false, ..f.clone() }], url: None, untranslated: None, group: None, position: None, indexes: vec![], history: None, search: None };
+            fields: vec![FieldDef { required: false, ..f.clone() }], url: None, untranslated: None, group: None, position: None, config: false, indexes: vec![], history: None, search: None };
         normalize(&one, &Value::Null, &serde_json::json!({ field: v }))
             .map_err(|e| format!("筛选字段“{field}”的值不合法：{e}"))?;
     }
@@ -479,7 +490,8 @@ fn page_sql(engine: Engine, def: &CollectionDef, q: &Query, live: bool, index: O
     ))
 }
 
-/// The SQL `run` uses for the live view. Panics if the query was not checked (`parse_params` / `parse_filter` do that).
+/// The SQL of the live view's page, as `run` would ask it without knowing which index to use. Panics if the query
+/// was not checked (`parse_params` / `parse_filter` do that).
 pub fn live_sql(engine: Engine, def: &CollectionDef, q: &Query) -> (String, Vec<Sql>) {
     page_sql(engine, def, q, true, pinned(engine, def, q, true, true).as_deref()).expect("query was checked against the definition")
 }
@@ -490,7 +502,7 @@ fn count_sql(engine: Engine, def: &CollectionDef, q: &Query, live: bool, index: 
     Ok((format!("SELECT count(*) FROM {} WHERE {wh}", from(index)), params))
 }
 
-/// The SQL `run` counts the live view with. Panics like `live_sql`.
+/// The SQL that counts the live view, likewise. Panics like `live_sql`.
 pub fn live_count_sql(engine: Engine, def: &CollectionDef, q: &Query) -> (String, Vec<Sql>) {
     count_sql(engine, def, q, true, pinned(engine, def, q, true, false).as_deref()).expect("query was checked against the definition")
 }
@@ -548,7 +560,7 @@ fn rows_unchecked(conn: &Connection, def: &CollectionDef, q: &Query, live: bool)
     for r in rows {
         let ((id, p, d, dd, doc), (version, updated_at, owner)) = r.map_err(err)?;
         let doc: Value = serde_json::from_str(&doc).map_err(|e| format!("记录 {id} 的内容已损坏：{e}"))?;
-        out.push(Row { id, status: changes::status(p, d, dd), doc: project(def, &doc), raw: doc, version, updated_at, owner });
+        out.push(Row { id, status: status(p, d, dd), doc: project(def, &doc), raw: doc, version, updated_at, owner });
     }
     Ok(out)
 }
@@ -693,7 +705,10 @@ pub fn parse_params(def: &CollectionDef, params: &[(String, String)]) -> Result<
                     if def.field(f).map(|d| d.kind) != Some(FieldType::Relation) {
                         return Err(format!("expand 的字段“{f}”不是集合“{}”的 relation 字段：只能展开关系字段。", def.name));
                     }
-                    expand.push(f.to_string());
+                    // Once, however often it is named: each name is a query for every record of the page.
+                    if !expand.iter().any(|e| e == f) {
+                        expand.push(f.to_string());
+                    }
                 }
             }
             _ => {

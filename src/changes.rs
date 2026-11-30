@@ -20,7 +20,7 @@ pub enum Target {
 }
 
 /// Site options that are drafted and published like everything else.
-pub const SETTINGS: &[(&str, &str)] = &[("site_name", "站点名称"), ("languages", "网站语言"), ("strings", "站点文字翻译"), ("member_login", "会员登录"), ("import_map", "网站的 import map"), ("script_origins", "网站允许的脚本来源"), ("canvas", "网页上的手动调整"), ("ends", "端"), ("timers", "定时任务"), ("routines", "例行任务")];
+pub const SETTINGS: &[(&str, &str)] = &[("site_name", "站点名称"), ("languages", "网站语言"), ("strings", "站点文字翻译"), ("member_login", "会员登录"), ("member_signup", "访客自己注册"), ("import_map", "网站的 import map"), ("script_origins", "网站允许的脚本来源"), ("canvas", "网页上的手动调整"), ("ends", "端"), ("timers", "定时任务"), ("routines", "例行任务")];
 
 impl Target {
     pub fn parse(s: &str) -> Result<Target, String> {
@@ -64,15 +64,7 @@ impl fmt::Display for Target {
     }
 }
 
-pub fn status(published: bool, draft: bool, draft_deleted: bool) -> &'static str {
-    match (published, draft, draft_deleted) {
-        (false, true, _) => "draft",
-        (false, false, _) => "deleted",
-        (true, _, true) => "deleting",
-        (true, true, false) => "changed",
-        (true, false, false) => "published",
-    }
-}
+pub use crate::query::status;
 
 fn db(target: &Target, e: crate::db::Error) -> String {
     format!("读写“{target}”失败：{e}")
@@ -142,6 +134,13 @@ fn clear_draft(conn: &Connection, target: &Target) -> Result<(), String> {
     Ok(())
 }
 
+/// A record's draft taken away while its row stays, even one never published: what taking a new record back by
+/// hand leaves (`hand`), so doing it again has the row, and its number, to put the draft back into. Without a
+/// draft or a live copy the row is a tombstone, as a record deleted after being live is.
+pub fn set_aside(conn: &Connection, target: &Target) -> Result<(), String> {
+    clear_draft(conn, target)
+}
+
 /// Delete the row of a never-published object (and, for a collection, its records).
 fn remove_row(conn: &Connection, target: &Target) -> Result<(), String> {
     let (table, key, val, _) = target.row();
@@ -189,25 +188,30 @@ pub fn mark_deleted_in(tx: &Connection, actor: &Actor, target: &Target, note: &s
 
 pub fn discard(conn: &Connection, target: &Target) -> Result<(), String> {
     let tx = conn.unchecked_transaction().map_err(|e| db(target, e))?;
-    if !liveness(&tx, target)?.1 && !matches!(target, Target::Notes) {
+    discard_in(&tx, target)?;
+    tx.commit().map_err(|e| db(target, e))
+}
+
+/// `discard` inside a transaction the caller holds.
+pub fn discard_in(tx: &Connection, target: &Target) -> Result<(), String> {
+    if !liveness(tx, target)?.1 && !matches!(target, Target::Notes) {
         if let Target::Collection(name) = target {
             // Discarding a collection that was never published would wipe its records without the count that
             // delete_collection asks for.
-            let count = record_count(&tx, name)?;
+            let count = record_count(tx, name)?;
             if count > 0 {
                 return Err(format!(
                     "集合“{name}”从未发布，放弃它会连同 {count} 条记录一起清除、无法恢复：确认要这样做，请改用 delete_collection 并加上 confirm: {count}。"
                 ));
             }
         }
-        remove_row(&tx, target)?;
+        remove_row(tx, target)
     } else {
         if let Target::Collection(name) = target {
-            back_to_live(&tx, name, "放弃集合的草稿")?;
+            back_to_live(tx, name, "放弃集合的草稿")?;
         }
-        clear_draft(&tx, target)?;
+        clear_draft(tx, target)
     }
-    tx.commit().map_err(|e| db(target, e))
 }
 
 struct CollRow {
@@ -230,7 +234,18 @@ fn coll_row_required(conn: &Connection, name: &str) -> Result<CollRow, String> {
 }
 
 fn parse_def(name: &str, json: &str) -> Result<CollectionDef, String> {
-    serde_json::from_str(json).map_err(|e| format!("集合“{name}”的定义这个版本读不懂（可能是更新的版本存下的，或者已损坏）；它没有被改动：{e}"))
+    let def: CollectionDef = serde_json::from_str(json)
+        .map_err(|e| format!("集合“{name}”的定义这个版本读不懂（可能是更新的版本存下的，或者已损坏）；它没有被改动：{e}"))?;
+    // A second lock against SQL injection. A collection's name, its fields' and what they point at are written
+    // into SQL as they are (`query::field`, the rules, the indexes), which is safe because `schema::check_def`
+    // lets only plain names be saved. This holds the same for a definition that reached the database some other
+    // way (a restored backup, a file changed by hand, a mistake elsewhere): it is not read at all.
+    let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    let fields = def.fields.iter().all(|f| plain(&f.name) && f.target.as_deref().is_none_or(plain));
+    if !plain(&def.name) || !fields || !def.indexes.iter().flatten().all(|f| plain(f)) {
+        return Err(format!("集合“{name}”的定义里有不能用的名字（名字只能是小写字母、数字和下划线），没有读取。"));
+    }
+    Ok(def)
 }
 
 /// Draft definition if there is one, else the published one; errors if the collection is gone or pending deletion.
@@ -610,6 +625,12 @@ fn slot(conn: &Connection, target: &Target) -> Result<Option<Slot>, String> {
     )
     .optional()
     .map_err(|e| db(target, e))
+}
+
+/// An object's draft as it stands: the draft document as stored (`None`: no draft) and whether it waits to be
+/// deleted. What `hand` keeps of a draft before a person changes it by hand.
+pub fn draft_state(conn: &Connection, target: &Target) -> Result<(Option<String>, bool), String> {
+    Ok(slot(conn, target)?.map_or((None, false), |s| (s.draft, s.draft_deleted)))
 }
 
 /// Status of any object; a missing row reads as "deleted".
@@ -1132,7 +1153,12 @@ pub fn dry_run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>
 }
 
 fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: &str, commit: bool) -> Result<Release, String> {
-    let all = pending_targets(conn)?;
+    let mut all = pending_targets(conn)?;
+    // An actor with surfaces of their own publishes what is within them: the rest is not waiting, as far as they
+    // can tell. Here, and not only at the tool, because a request and a schedule publish through this too.
+    if let Some(reach) = crate::reach::Reach::of(conn, actor) {
+        all.retain(|t| reach.target(conn, t));
+    }
     if all.is_empty() {
         return Err("没有待发布的改动：先修改内容或结构，再来发布。".into());
     }
@@ -1375,7 +1401,23 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
     crate::site::check_live(&tx, &mut problems)?;
     crate::timers::check_live(&tx, &mut problems);
     crate::routines::check_live(&tx, &mut problems);
-    check_links(&tx, &released, &live_files, &gone_ids, &mut problems)?;
+    let reach = crate::reach::Reach::of(&tx, actor);
+    check_links(&tx, reach.as_ref(), &released, &live_files, &gone_ids, &mut problems)?;
+    // The checks above look at the whole site as it would be: for an actor with surfaces of their own, a problem
+    // that names anything outside them is said without the name.
+    if let Some(reach) = &reach {
+        let outside = |problem: &String| {
+            problem.split(|c: char| !(c.is_ascii_alphanumeric() || "_:-./".contains(c))).filter(|word| word.contains(':')).any(|word| {
+                let word = word.trim_end_matches(['.', '/', ':']);
+                matches!(word.split_once(':'), Some(("record" | "collection" | "records" | "file" | "view", _))) && !reach.named(&tx, word)
+            })
+        };
+        let before = problems.len();
+        problems.retain(|p| !outside(p));
+        if problems.len() < before {
+            problems.push(ELSEWHERE.to_string());
+        }
+    }
     if !overtaken_by.is_empty() {
         let mut ids: Vec<i64> = overtaken_by.iter().map(|(id, _)| *id).collect();
         ids.dedup();
@@ -1540,7 +1582,10 @@ pub fn undo(conn: &Connection, actor: &Actor, release: i64, note: &str) -> Resul
     let mut stmt = conn.prepare("SELECT target, doc, prev FROM versions WHERE release_id = ?1 ORDER BY id").map_err(fail)?;
     let rows: Vec<(String, Option<String>, Option<String>)> =
         stmt.query_map([release], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
-    if rows.is_empty() {
+    // A release that changed anything outside an actor's surfaces is not theirs to take back, and is answered as
+    // one that is not there. Here too: the chat and a chat app take a publish back without going through a tool.
+    let theirs = crate::reach::Reach::of(conn, actor).is_none_or(|reach| rows.iter().all(|(t, _, _)| reach.named(conn, t)));
+    if rows.is_empty() || !theirs {
         return Err(format!("第 {release} 次发布没有可以撤回的改动：编号不对，或者它改的内容不留历史。用 list_releases 看最近的发布。"));
     }
     let tx = conn.unchecked_transaction().map_err(fail)?;
@@ -1641,13 +1686,19 @@ pub fn setting_title(key: &str) -> &'static str {
 
 /// `records:<collection>` in a list of targets: every record of that collection with a change waiting, as
 /// `record:<id>`; the rest as they are. A batch of records goes to publish as one line.
-pub fn expand(conn: &Connection, list: &[String]) -> Result<Vec<String>, String> {
+pub fn expand(conn: &Connection, actor: &Actor, list: &[String]) -> Result<Vec<String>, String> {
+    let reach = crate::reach::Reach::of(conn, actor);
     let mut out = vec![];
     for t in list {
         let Some(name) = t.strip_prefix("records:") else {
             out.push(t.clone());
             continue;
         };
+        // A collection outside an actor's surfaces has nothing waiting, as far as they can tell: the same words
+        // as for one that is not there, and no record of it is named.
+        if reach.as_ref().is_some_and(|r| !r.collection(name)) {
+            return Err(format!("“{t}”：集合“{name}”没有等待发布的记录改动。"));
+        }
         let fail = |e: crate::db::Error| format!("读取集合“{name}”的待发布记录失败：{e}");
         let mut stmt = conn.prepare(&format!("SELECT id FROM records WHERE collection = ?1 AND {WAITS} ORDER BY id")).map_err(fail)?;
         let ids: Vec<i64> = stmt.query_map([name], |r| r.get(0)).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
@@ -1735,7 +1786,13 @@ pub(crate) fn refs_in(text: &str) -> Vec<i64> {
 
 /// No dead links: what this release puts live may only link (`/_r/<id>`) to records that are live after it, and
 /// a record it takes offline may not be linked from anything that stays live.
-fn check_links(conn: &Connection, released: &[(i64, String)], files: &[String], gone: &[i64], problems: &mut Vec<String>) -> Result<(), String> {
+/// What an actor with surfaces of their own is told when something outside them stands in the way of a publish.
+const ELSEWHERE: &str = "你管理的范围之外还有东西拦着这次发布（比如别处的内容还链接着要删的记录）：请找最高管理员。";
+
+/// `reach`: the actor has surfaces of their own. Whether a record outside them is live is not theirs to learn, so a
+/// link of theirs to one is let through unchecked; and what holds a link to a record they take away is named only
+/// when it is theirs.
+fn check_links(conn: &Connection, reach: Option<&crate::reach::Reach>, released: &[(i64, String)], files: &[String], gone: &[i64], problems: &mut Vec<String>) -> Result<(), String> {
     let fail = |e: crate::db::Error| format!("检查链接失败：{e}");
     let mut sources: Vec<(String, String)> = vec![];
     let ids: Vec<i64> = released.iter().map(|(id, _)| *id).collect();
@@ -1755,7 +1812,7 @@ fn check_links(conn: &Connection, released: &[(i64, String)], files: &[String], 
     let live = live_among(conn, &linked).map_err(fail)?;
     for (from, text) in &sources {
         for id in refs_in(text) {
-            if !live.contains_key(&id) {
+            if !live.contains_key(&id) && reach.is_none_or(|r| r.record(conn, id)) {
                 problems.push(format!("{from} 链接到 record:{id}，它不在线上：请把它一起发布，或先去掉这个链接。"));
             }
         }

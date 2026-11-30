@@ -72,15 +72,15 @@ use cms_harness::auth::{Actor, Scope};
 use serde_json::{json, Value};
 
 pub fn builder() -> Actor {
-    Actor { name: "builder@test".into(), scopes: vec![Scope::Read, Scope::Write, Scope::Structure, Scope::Publish], admin: true }
+    Actor { name: "builder@test".into(), scopes: vec![Scope::Read, Scope::Write, Scope::Structure, Scope::Publish], admin: true, ends: None }
 }
 
 pub fn editor() -> Actor {
-    Actor { name: "editor@test".into(), scopes: vec![Scope::Read, Scope::Write, Scope::Publish], admin: false }
+    Actor { name: "editor@test".into(), scopes: vec![Scope::Read, Scope::Write, Scope::Publish], admin: false, ends: None }
 }
 
 pub fn reader() -> Actor {
-    Actor { name: "reader@test".into(), scopes: vec![Scope::Read], admin: false }
+    Actor { name: "reader@test".into(), scopes: vec![Scope::Read], admin: false, ends: None }
 }
 
 pub fn ok(app: &Shared, who: &Actor, tool: &str, args: Value) -> Value {
@@ -173,6 +173,11 @@ pub async fn admin_session(app: &Shared, role: &str) -> (String, String) {
     h.insert(header::COOKIE, cookie.parse().unwrap());
     let csrf = cms_harness::web::session::from_cookie(&app.conn(), &h).unwrap().csrf;
     (cookie, csrf)
+}
+
+/// GET as a signed-in admin's browser that calls itself `agent` (its `User-Agent`); the body as text.
+pub async fn get_as(app: &Shared, path: &str, cookie: &str, agent: &str) -> (StatusCode, HeaderMap, String) {
+    send_text(app, Request::get(path).header(header::COOKIE, cookie).header(header::USER_AGENT, agent).body(axum::body::Body::empty()).unwrap()).await
 }
 
 /// GET with an optional `Cookie` header; the body as text.

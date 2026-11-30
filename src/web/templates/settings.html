@@ -2,12 +2,24 @@
 {% block title %}{{ "设置"|t }}{% endblock %}
 {% block main %}
 {%- import "icons.html" as i %}
+{%- import "chat_apps.html" as apps %}
 {#- One row per setting: its name and what it is now. A row opens to its form, one at a time. `at` is the row
     to show open: the one just saved, the one a refused form came from, or the model on a fresh install. -#}
-{%- set from_saved = {"model": "s-model", "detected": "s-model", "web": "s-web", "skill": "s-skills", "notes": "s-notes", "name": "s-name", "langs": "s-langs", "restored": "s-backup", "password": "s-account", "address": "s-address", "subdomains": "s-ends-address", "hook": "s-hooks", "hooksent": "s-hooks", "service": "s-services"} -%}
+{%- set from_saved = {"model": "s-model", "detected": "s-model", "chatgpt": "s-model", "chatgpt-first": "s-model", "chatgpt-out": "s-model", "chatgpt-out-unsure": "s-model", "chatgpt-other": "s-model", "web": "s-web", "skill": "s-skills", "notes": "s-notes", "name": "s-name", "langs": "s-langs", "restored": "s-backup", "password": "s-account", "address": "s-address", "subdomains": "s-ends-address", "hook": "s-hooks", "hooksent": "s-hooks", "service": "s-services", "ends": "s-admins", "look": "s-look", "publishing": "s-publish"} -%}
 {%- set at = open or from_saved[saved] or ("s-access" if new_key) or ("s-admins" if revealed) or ("s-model" if builder and not model.env and not model.saved) -%}
 {%- macro head(title, now, todo=false) -%}
 <span class="set-t">{{ title }}</span><span class="set-now{% if todo %} todo{% endif %}">{{ now }}</span>{{ i.icon("caret-down", 14) }}
+{%- endmacro %}
+{#- What an admin manages: the whole environment, or the surfaces ticked (`picked`: none for the whole). The
+    site itself is the surface with the empty name. -#}
+{%- macro reach(surfaces, picked) -%}
+<div class="radios" role="radiogroup" aria-label="{{ '管理范围'|t }}">
+<label class="radio"><input type="radio" name="reach" value="whole"{% if picked is none %} checked{% endif %}><span class="grow">{{ "整个环境"|t }}</span></label>
+<label class="radio"><input type="radio" name="reach" value="ends"{% if picked is not none %} checked{% endif %}><span class="grow">{{ "只管理选中的端"|t }}</span></label>
+</div>
+<fieldset class="reach-ends"><legend class="lb">{{ "管理哪些端"|t }}</legend>
+{% for s in surfaces %}<label class="check"><input type="checkbox" name="end" value="{{ s.name }}"{% if picked and s.name in picked %} checked{% endif %}>{% if s.name %}{{ s.title }}{% else %}{{ "网站"|t }}{% endif %}</label>
+{% endfor %}</fieldset>
 {%- endmacro %}
 <div class="page">
 <h1>{{ "设置"|t }}</h1>
@@ -20,6 +32,11 @@
 <summary>{{ head("对话用的模型"|t, (model.env.model if model.env else model.model) or ("还没配置"|t), not model.env and not model.saved) }}</summary>
 <div class="set-body">
 {% if saved == "model" %}<p class="note good" role="status">{{ "已保存，左边的对话马上就用它。"|t }}</p>{% endif %}
+{% if saved == "chatgpt-first" %}<div class="note good plan-note" role="status"><strong>{{ "你正在用自己的 ChatGPT 套餐"|t }}</strong><p>{{ "从现在起，对话里的请求用的是你 ChatGPT 套餐里含的用量（或额度）。用了多少、给这个应用多少上限，都在 ChatGPT 的设置里管。"|t }}</p><p><a class="btn2" href="/admin/settings#s-model">{{ "知道了"|t }}</a> <a class="txt" href="{{ model.chatgpt.usage_url }}" target="_blank" rel="noopener noreferrer">{{ "管理用量"|t }}</a></p></div>{% endif %}
+{% if saved == "chatgpt" %}<p class="note good" role="status">{{ "已用 ChatGPT 账号登录，左边的对话马上就用它。"|t }}</p>{% endif %}
+{% if saved == "chatgpt-out" %}<p class="note good" role="status">{{ "已退出 ChatGPT 账号。"|t }}</p>{% endif %}
+{% if saved == "chatgpt-out-unsure" %}<p class="note warn" role="status">{{ "已在这里退出，但没能向 OpenAI 确认。要彻底断开，请到 ChatGPT 的设置里把这个应用断开。"|t }}</p>{% endif %}
+{% if saved == "chatgpt-other" %}<p class="note good" role="status">{{ "已忘掉原来的账号：现在登录的就是新账号。"|t }}</p>{% endif %}
 {% if model.env -%}
 <dl class="facts">
 <div><dt>{{ "接口"|t }}</dt><dd>{{ model.env.provider|t }}</dd></div>
@@ -36,10 +53,29 @@
 <div class="fd"><label class="lb" for="m-svc">{{ "模型服务"|t }}</label><select class="in" id="m-svc" name="preset">
 {% for p in model.presets %}<option value="{{ p.id }}" data-url="{{ p.base_url }}"{% if p.on %} selected{% endif %}>{{ p.name|t }}</option>
 {% endfor %}</select></div>
-<div class="fd"><label class="lb" for="m-key">{{ "密钥"|t }}</label><div class="field-row"><input class="in" id="m-key" type="password" name="key" autocomplete="off" placeholder="{{ ('已保存，不显示。要换就重新填'|t) if model.key_set else ('这家服务给你的 API 密钥'|t) }}"><button type="submit" class="btn2" formaction="/admin/settings/model/detect" formnovalidate>{{ "检测"|t }}</button></div></div>
+<div class="fd no-gpt no-cc"><label class="lb" for="m-key">{{ "密钥"|t }}</label><div class="field-row"><input class="in" id="m-key" type="password" name="key" autocomplete="off" placeholder="{{ ('已保存，不显示。要换就重新填'|t) if model.key_set else ('这家服务给你的 API 密钥'|t) }}"><button type="submit" class="btn2" formaction="/admin/settings/model/detect" formnovalidate>{{ "检测"|t }}</button></div></div>
 </div>
-<div class="fd"><label class="lb" for="m-url">{{ "接口地址"|t }}<span class="req">{{ "不填就用这家服务的默认地址"|t }}</span></label><input class="in mono" id="m-url" type="url" name="base_url" value="{{ model.base_url }}" placeholder="{{ 'https://…'|t }}"></div>
-<div class="fd"><span class="lb">{{ "型号"|t }}{% if model.models %}<span class="req">{{ "检测到"|t }} {{ model.models|length }} {{ "个"|t }}</span>{% endif %}</span>
+<div class="fd only-gpt">
+{% if model.chatgpt.signed_in -%}
+<p class="plan"><strong>{{ "正在使用 ChatGPT 套餐"|t }}</strong>{% if model.chatgpt.email %} · {{ model.chatgpt.email }}{% endif %} · <a href="{{ model.chatgpt.usage_url }}" target="_blank" rel="noopener noreferrer">{{ "管理用量"|t }}</a></p>
+<div class="field-row"><button type="submit" class="btn2" formaction="/admin/settings/model/detect" formnovalidate>{{ "检测"|t }}</button><button type="submit" class="btn2" form="gpt-signout">{{ "退出登录"|t }}</button></div>
+{%- else -%}
+<p class="small">{{ "用你自己的 ChatGPT 套餐来跑对话里的请求，不用密钥。用量算在 ChatGPT 套餐（或额度）里，这套环境自己不另外收费。"|t }}</p>
+<p><a class="btn" href="{{ model.chatgpt.url }}"{% if not model.chatgpt.returns_here %} target="_blank" rel="noopener noreferrer"{% endif %}>Continue with ChatGPT</a></p>
+{% if not model.chatgpt.returns_here -%}
+<p class="small">{{ "登录完成后，浏览器会停在一个打不开的页面，这是正常的。把那个页面地址栏里的整行地址（以 http://127.0.0.1:1455 开头）复制下来，粘贴到这里："|t }}</p>
+<div class="field-row"><input class="in mono" type="text" name="pasted" form="gpt-finish" autocomplete="off" aria-label="{{ '登录后浏览器地址栏里的地址'|t }}" placeholder="http://127.0.0.1:1455/auth/callback?code=…"><button type="submit" class="btn2" form="gpt-finish">{{ "完成登录"|t }}</button></div>
+{%- endif %}
+{% if model.chatgpt.known %}<p class="small">{{ "会回到上次登录的账号"|t }}{% if model.chatgpt.email %}（{{ model.chatgpt.email }}）{% endif %}。<button type="submit" class="txt" form="gpt-forget">{{ "换一个账号"|t }}</button></p>{% endif %}
+{%- endif %}
+</div>
+<div class="fd only-cc">
+<p class="small">{{ "用这台服务器上装的 Claude Code 来跑对话，用量算在它登录的 Claude 套餐里，不用密钥。登录不在这里做：在服务器的终端里运行 claude auth login，走的是 Anthropic 自己的登录页。"|t }}</p>
+<div class="field-row"><button type="submit" class="btn2" formaction="/admin/settings/model/detect" formnovalidate>{{ "检测"|t }}</button></div>
+</div>
+<div class="fd no-gpt no-cc"><label class="lb" for="m-url">{{ "接口地址"|t }}<span class="req">{{ "不填就用这家服务的默认地址"|t }}</span></label><input class="in mono" id="m-url" type="url" name="base_url" value="{{ model.base_url }}" placeholder="{{ 'https://…'|t }}"></div>
+{#- Before a ChatGPT sign-in there is no model to choose and nothing to save: signing in picks one. #}
+<div class="fd{% if not model.chatgpt.signed_in %} no-gpt{% endif %}"><span class="lb">{{ "型号"|t }}{% if model.models %}<span class="req">{{ "检测到"|t }} {{ model.models|length }} {{ "个"|t }}</span>{% endif %}</span>
 {% if model.models -%}
 <div class="radios" role="radiogroup" aria-label="{{ '型号'|t }}">
 {% for m in model.models %}<label class="radio"><input type="radio" name="model" value="{{ m.id }}"{% if m.on %} checked{% endif %}><span class="grow">{{ m.name }}</span><code>{{ m.id }}</code></label>
@@ -49,9 +85,11 @@
 <details class="byname"{% if not model.models and not model.model %} open{% endif %}><summary class="txt">{{ "列表里没有？直接填型号名"|t }}</summary>
 <label class="sr" for="m-name">{{ "型号名"|t }}</label><input class="in mono" id="m-name" type="text" name="model_name" placeholder="{{ '比如 claude-opus-5-5'|t }}"></details>
 </div>
-<div class="actions"><button type="submit" class="btn">{{ "保存"|t }}</button><span class="small">{{ "只用接口、不用对话时，可以不配置模型。"|t }}</span></div>
+<div class="actions{% if not model.chatgpt.signed_in %} no-gpt{% endif %}"><button type="submit" class="btn">{{ "保存"|t }}</button><span class="small">{{ "只用接口、不用对话时，可以不配置模型。"|t }}</span></div>
 </form>
-{%- endif %}
+{# The ChatGPT buttons above belong to these: a form cannot sit inside the model form. #}
+{% for f in ["finish", "signout", "forget"] %}<form id="gpt-{{ f }}" method="post" action="/admin/settings/chatgpt/{{ f }}" hidden><input type="hidden" name="csrf" value="{{ csrf }}"></form>
+{% endfor %}{%- endif %}
 </div>
 </details>
 
@@ -186,6 +224,39 @@
 </div>
 </details>
 {% if builder -%}
+{%- set watching = (channels.signing and channels.signing.waiting) or (channels.list|selectattr("pairing")|list) or (channels.list|selectattr("setup")|list) -%}
+<details class="set" id="s-channels" name="set"{% if at == "s-channels" %} open{% endif %}{% if watching %} data-watch{% endif %}>
+<summary>{{ head("连接聊天软件"|t, (channels.list|length ~ " " ~ ("个连接"|t)) if channels.list else ("没有连接"|t)) }}</summary>
+<div class="set-body">
+<p class="lede">{{ "在微信、Telegram、飞书、Slack 这些聊天软件里给机器人发消息，就和在后台的对话框里说话一样：它替你改草稿、把结果回给你，发布照样要你同意。只有你本人连上的那个账号说的话才算数，别人找到这个机器人也指挥不了它。"|t }}</p>
+{% if channels.list -%}
+<ul class="skills">
+{% for c in channels.list -%}
+<li><span class="grow"><span class="name"><strong>{{ c.title|t }}</strong><span class="muted">{{ c.who }}</span></span>
+<span class="desc">{% if not c.on %}<span class="by bad">{{ c.note|t }}</span>{% elif c.setup %}{{ "还没配对"|t }}{% elif not c.paired %}{{ "还差一步：点开配对链接"|t }}{% elif c.last_at %}{{ "上一条消息"|t }} · <time datetime="{{ c.last_at|replace(' ', 'T') }}Z" data-utc>{{ c.last_at }} UTC</time>{% else %}{{ "连上了，还没有收到过消息"|t }}{% endif %}{% if c.on and c.note %} · <span class="by bad">{{ c.note|t }}</span>{% endif %}</span>
+{% if c.pairing %}{{ apps.pairing(c.pairing) }}{% endif %}{% if c.setup %}{{ apps.setup(c.setup) }}{% endif %}</span>
+<form method="post" action="/admin/settings/channels/{{ c.id }}/delete"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="txt bad">{{ "断开"|t }}</button></form></li>
+{% endfor -%}
+</ul>
+{%- endif %}
+{% if channels.signing -%}
+{%- set s = channels.signing -%}
+<div class="note {{ 'bad' if s.stage == 'failed' else ('good' if s.stage == 'done' else 'warn') }} signing" role="status">
+{{ apps.signing(s, csrf) }}
+</div>
+{%- else %}
+<form class="actions" method="post" action="/admin/settings/channels/weixin"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="btn">{{ "连接微信"|t }}</button><span class="small">{{ "会出现一个二维码，用手机微信扫一下。"|t }}</span></form>
+{%- endif %}
+<details class="byname"><summary class="txt">{{ "连接 Telegram"|t }}</summary>
+{{ apps.telegram(csrf, "tg-token") }}
+</details>
+{% for k in channels.kinds -%}
+<details class="byname"><summary class="txt">{{ "连接"|t }} {{ k.title|t }}</summary>
+{{ apps.add(k, csrf, "add-" ~ k.id) }}
+</details>
+{% endfor -%}
+</div>
+</details>
 <details class="set" id="s-hooks" name="set"{% if at == "s-hooks" %} open{% endif %}>
 <summary>{{ head("通知"|t, (hooks.list|length ~ " " ~ ("个去处"|t)) if hooks.list else ("没有打开"|t)) }}</summary>
 <div class="set-body">
@@ -258,7 +329,7 @@
 {%- endif %}
 {%- endif %}
 
-<h2 class="set-g">{{ "后台"|t }}</h2>
+<h2 class="set-g">{{ "我的"|t }}</h2>
 <details class="set" id="s-look" name="set"{% if at == "s-look" %} open{% endif %}>
 <summary>{{ head("外观"|t, "中文" if lang == "zh" else "English") }}</summary>
 <div class="set-body">
@@ -286,6 +357,19 @@
 </div>
 </details>
 
+<details class="set" id="s-publish" name="set"{% if at == "s-publish" %} open{% endif %}>
+<summary>{{ head("对话的发布方式"|t, ("直接发布"|t) if publish_direct else ("每次问我"|t)) }}</summary>
+<div class="set-body">
+<form class="pref" method="post" action="/admin/settings/appearance">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<span class="what"><span class="lb">{{ "对话做完直接发布"|t }}</span><span class="small">{{ "打开以后，助手在一次对话里改的东西做完就上线，不再每次等你点同意；别处等着发布的不会跟着上线。对话里读过外面来的内容（网页、访客或会员写的东西）时，还是先问你。每次直接发布都能在对话里撤回。只管你自己的对话。"|t }}</span></span>
+<div class="seg" role="group" aria-label="{{ '对话做完直接发布'|t }}">
+<button type="submit" name="publish" value="ask" aria-pressed="{{ 'false' if publish_direct else 'true' }}">{{ "每次问我"|t }}</button><button type="submit" name="publish" value="direct" aria-pressed="{{ 'true' if publish_direct else 'false' }}">{{ "直接发布"|t }}</button>
+</div>
+</form>
+</div>
+</details>
+
 <details class="set" id="s-account" name="set"{% if at == "s-account" %} open{% endif %}>
 <summary>{{ head("账号"|t, email) }}</summary>
 <div class="set-body">
@@ -304,6 +388,7 @@
 </div>
 </details>
 
+{% if admins or (builder and top) %}<h2 class="set-g">{{ "环境"|t }}</h2>{% endif %}
 {% if admins -%}
 <details class="set" id="s-admins" name="set"{% if at == "s-admins" %} open{% endif %}>
 <summary>{{ head("管理员"|t, admins|length ~ " " ~ ("人"|t)) }}</summary>
@@ -311,31 +396,42 @@
 {% if revealed -%}
 <div class="note good" role="status"><p>{{ revealed.email }} {{ "的新密码："|t }}<code class="secret">{{ revealed.password }}</code></p><p>{{ "它只显示这一次，请马上交给对方，并请他登录后自己改掉。"|t }}</p></div>
 {%- endif %}
-{% if admins -%}
-<div class="wide"><table class="table flush">
-<thead><tr><th scope="col">{{ "管理员"|t }}</th><th scope="col">{{ "角色"|t }}</th><th scope="col"><span class="sr">{{ "操作"|t }}</span></th></tr></thead>
-<tbody>
+{% if saved == "ends" %}<p class="note good" role="status">{{ "已保存。这位管理员下次打开页面，就按新的范围来；范围变了的话，他进行到一半的对话会结束，连着的聊天软件要重新连接。"|t }}</p>{% endif %}
+<p class="lede">{{ "你是最高管理员：别的管理员由你任命。每个人管理整个环境，还是只管理其中几个端，也由你决定。"|t }}</p>
+<p class="small">{{ "只管理几个端的管理员：只看得到分给他的端，和这些端的页面用到的内容；可以改记录、发布记录；不能改页面、结构和设置；也不会知道后台里还有别的东西。"|t }}</p>
+<ul class="skills admins">
 {% for a in admins -%}
-<tr><td class="lead">{{ a.email }}{% if a.me %} <span class="muted">{{ "（你）"|t }}</span>{% endif %}</td><td>{{ a.role|t }}</td>
-<td class="end"><span class="row-actions">
-{%- if not a.me %}<form method="post" action="/admin/settings/admins/{{ a.id }}/reset"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="txt">{{ "重设密码"|t }}</button></form>{% endif -%}
-<form method="post" action="/admin/settings/admins/{{ a.id }}/delete"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="txt bad">{{ "删除"|t }}</button></form>
-</span></td></tr>
-{% endfor -%}
-</tbody>
-</table></div>
-<form class="inline" method="post" action="/admin/settings/admins">
+<li><span class="grow"><span class="name"><strong>{{ a.email }}</strong>{% if a.top %}<span class="on">{{ "最高管理员"|t }}</span>{% endif %}{% if a.me %}<span class="muted">{{ "（你）"|t }}</span>{% endif %}</span>
+<span class="desc">{{ a.role|t }} · {% if a.ends is none %}{{ "管理整个环境"|t }}{% elif a.manages %}{{ "只管理"|t }} {% for e in a.manages %}{% if e.name %}{{ e.title }}{% else %}{{ "网站"|t }}{% endif %}{% if not loop.last %}{{ "、"|t }}{% endif %}{% endfor %}{% else %}{{ "还没有分到端，什么也看不到"|t }}{% endif %}</span>
+{% if not a.top -%}
+<details class="byname"><summary class="txt">{{ "改管理范围"|t }}</summary>
+<form class="fields reach" method="post" action="/admin/settings/admins/{{ a.id }}/ends">
 <input type="hidden" name="csrf" value="{{ csrf }}">
+{{ reach(surfaces, a.ends) }}
+<div class="actions"><button type="submit" class="btn2">{{ "保存"|t }}</button></div>
+</form></details>
+{%- endif %}</span>
+{% if not a.top -%}
+<form method="post" action="/admin/settings/admins/{{ a.id }}/reset"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="txt">{{ "重设密码"|t }}</button></form>
+<form method="post" action="/admin/settings/admins/{{ a.id }}/delete"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="txt bad">{{ "删除"|t }}</button></form>
+{%- endif %}</li>
+{% endfor -%}
+</ul>
+<form class="fields reach" method="post" action="/admin/settings/admins">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="pair2">
 <div class="fd"><label class="lb" for="a-email">{{ "新管理员的邮箱"|t }}</label><input class="in" id="a-email" type="email" name="email" required></div>
-<div class="fd"><label class="lb" for="a-role">{{ "角色"|t }}</label><select class="in" id="a-role" name="role"><option value="editor">{{ "编辑：改内容和发布"|t }}</option><option value="builder">{{ "搭建者：还能改结构、管理密钥和管理员"|t }}</option></select></div>
-<button type="submit" class="btn2">{{ i.icon("plus", 16) }}{{ "添加管理员"|t }}</button>
+<div class="fd"><label class="lb" for="a-role">{{ "角色"|t }}</label><select class="in" id="a-role" name="role"><option value="editor">{{ "编辑：改内容和发布"|t }}</option><option value="builder">{{ "搭建者：还能改结构、密钥和设置"|t }}</option></select></div>
+</div>
+{{ reach(surfaces, none) }}
+<div class="actions"><button type="submit" class="btn2">{{ i.icon("plus", 16) }}{{ "添加管理员"|t }}</button></div>
 </form>
-{%- endif %}
 </div>
 </details>
 {%- endif %}
 
 {% if builder -%}
+{% if top -%}
 <details class="set" id="s-backup" name="set"{% if at == "s-backup" %} open{% endif %}>
 <summary>{{ head("备份"|t, "") }}</summary>
 <div class="set-body">
@@ -355,6 +451,8 @@
 </div>
 </details>
 
+{% endif -%}
+<h2 class="set-g">{{ "服务器"|t }}</h2>
 <details class="set" id="s-database" name="set"{% if at == "s-database" %} open{% endif %}>
 <summary>{{ head("数据库"|t, database.engine ~ (" · " ~ (database.size or database.place) if (database.size or database.place) else "")) }}</summary>
 <div class="set-body">

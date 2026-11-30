@@ -8,6 +8,7 @@
 //! export default function (req) {          // req: method, path, query, body, member, headers, raw, ip, timer
 //!   const id = db.create("orders", { item: req.body.item, code: crypto.random(8) });
 //!   members.set(req.member.id, { buyer: true });   // an attribute rules, doors and pages read
+//!   members.create({ email, password, name });     // an account handed out (a staff screen); also setPassword, setStatus
 //!   return { id };                          // or reply(403, { error: "…" })
 //! }
 //! ```
@@ -24,7 +25,7 @@
 //!
 //! A function is trusted code: a builder (or the model) wrote it and a person published it. So it reads and writes
 //! any collection, whatever the collection's own access rules say: it is where rules too involved for an
-//! expression are written. An 端 only members may enter covers its functions too.
+//! expression are written. A surface only members may enter covers its functions too.
 
 use crate::schema::{fill_defaults, normalize, project, CollectionDef};
 use crate::site::Mode;
@@ -53,9 +54,9 @@ const STACK: usize = 512 * 1024;
 const MAX_CALLS: u32 = 200;
 /// Records one `db.create` may be given at once.
 const MAX_MANY: usize = 500;
-/// How many messages one run may send to the builder's 通知 destinations.
+/// How many messages one run may send to the builder's Notifications destinations.
 const MAX_NOTIFY: u32 = 5;
-/// How many requests one run may send to the services a builder registered (外部服务).
+/// How many requests one run may send to the services a builder registered (Outside services).
 const MAX_SERVICE_CALLS: u32 = 5;
 /// The request body a function takes, and the answer it may give.
 pub const MAX_BODY: usize = 64 * 1024;
@@ -158,6 +159,42 @@ fn imports_late(name: &str, js: &str) -> bool {
     seen.0
 }
 
+/// A function file made ready to run: the script as the engine takes it, and what it imports.
+#[derive(Clone)]
+struct Prepared {
+    js: Arc<str>,
+    imports: Arc<[String]>,
+}
+
+/// The most source kept made ready, all files together.
+const MAX_PREPARED_BYTES: usize = 16 * 1024 * 1024;
+
+/// `ready` and `imports` of a function file, worked out once for each content it has had: a function called again
+/// and again is not turned into JavaScript and read for its imports on every call. Kept under the file's name and
+/// its very content, and the content is read from the database for every run as before: what is published next is
+/// other content, so nothing kept can stand in for it.
+// ponytail: emptied whole once it holds `MAX_PREPARED_BYTES`; an LRU if a site ever has more function source than that.
+fn prepared(name: &str, source: &str) -> Result<Prepared, String> {
+    use sha2::{Digest, Sha256};
+    /// By the hash of name and content, and the bytes of script held in all.
+    type Kept = (std::collections::HashMap<[u8; 32], Prepared>, usize);
+    static KEPT: std::sync::LazyLock<std::sync::Mutex<Kept>> = std::sync::LazyLock::new(Default::default);
+    let key: [u8; 32] = Sha256::new().chain_update(name).chain_update([0]).chain_update(source).finalize().into();
+    if let Some(hit) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).0.get(&key) {
+        return Ok(hit.clone());
+    }
+    let js = ready(name, source)?;
+    let made = Prepared { imports: imports(name, &js).into(), js: js.into() };
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.1 + made.js.len() > MAX_PREPARED_BYTES {
+        *kept = Default::default();
+    }
+    if kept.0.insert(key, made.clone()).is_none() {
+        kept.1 += made.js.len();
+    }
+    Ok(made)
+}
+
 /// The site file an import names, read against the file that imports it; or why it may not be imported. Only a
 /// leading `./` and `../` are worked out, exactly as the engine does when it looks the name up: the two must agree.
 fn resolve(from: &str, spec: &str) -> Result<String, String> {
@@ -196,10 +233,11 @@ struct Gather<'a> {
 }
 
 impl Gather<'_> {
-    fn walk(&mut self, js: &str) -> Result<(), String> {
+    /// Reads what the file at the end of the trail imports (`imports`, as written in it), and what those import.
+    fn walk(&mut self, imports: &[String]) -> Result<(), String> {
         let from = self.trail.last().cloned().unwrap_or_default();
-        for spec in imports(&from, js) {
-            let to = resolve(&from, &spec)?;
+        for spec in imports {
+            let to = resolve(&from, spec)?;
             if self.out.iter().any(|(name, _)| *name == to) {
                 continue;
             }
@@ -214,15 +252,15 @@ impl Gather<'_> {
                     Mode::Live => format!("函数文件“{from}”引入了“{spec}”，但 {to} 还没有发布：把它一起发布。"),
                 })?,
             };
-            let source = ready(&to, &source)?;
-            self.bytes += source.len();
+            let made = prepared(&to, &source)?;
+            self.bytes += made.js.len();
             if self.trail.len() + self.out.len() > MAX_MODULES || self.bytes > MAX_MODULE_BYTES {
                 return Err(format!("函数文件“{}”引入的文件太多：一次运行最多引入 {MAX_MODULES} 个文件、共 {} MB 源码。", self.trail[0], MAX_MODULE_BYTES >> 20));
             }
             self.trail.push(to.clone());
-            self.walk(&source)?;
+            self.walk(&made.imports)?;
             self.trail.pop();
-            self.out.push((to, source));
+            self.out.push((to, made.js.to_string()));
         }
         Ok(())
     }
@@ -237,8 +275,13 @@ pub fn modules(conn: &Connection, mode: Mode, name: &str, js: &str) -> Result<Ve
 
 /// `modules`, with one file (`new`: its path and content) read as it is about to be written.
 fn modules_with(conn: &Connection, mode: Mode, name: &str, js: &str, new: Option<(&str, &str)>) -> Result<Vec<(String, String)>, String> {
+    gather(conn, mode, name, &imports(name, js), new)
+}
+
+/// `modules_with` for a file whose imports (as written in it) are already known.
+fn gather(conn: &Connection, mode: Mode, name: &str, imports: &[String], new: Option<(&str, &str)>) -> Result<Vec<(String, String)>, String> {
     let mut all = Gather { conn, mode, trail: vec![name.to_string()], out: vec![], bytes: 0, new };
-    all.walk(js)?;
+    all.walk(imports)?;
     Ok(all.out)
 }
 
@@ -349,7 +392,7 @@ pub struct Call {
     pub headers: serde_json::Map<String, Value>,
     /// The body as text, exactly as it arrived: what another service signed.
     pub raw: String,
-    /// The visitor's address, as 防护 reads it.
+    /// The visitor's address, as the shield reads it.
     pub ip: String,
     /// `{name, due}` when it is the environment calling, on a timer: there is no visitor and no request then.
     pub timer: Option<Value>,
@@ -447,7 +490,7 @@ impl Clock {
 }
 
 /// What a script asks that changes something: what a run on a reader may not do.
-const WRITES: [&str; 5] = ["create", "update", "delete", "set_member", "notify"];
+const WRITES: [&str; 8] = ["create", "update", "delete", "set_member", "create_member", "set_member_password", "set_member_status", "notify"];
 
 /// What the script's thread sends to this one.
 enum ToHost {
@@ -472,6 +515,9 @@ globalThis.db = Object.freeze({
 globalThis.members = Object.freeze({
   get: (id) => __call('member', [id]),
   set: (id, data) => __call('set_member', [id, data]),
+  create: (data) => __call('create_member', [data]),
+  setPassword: (id, password) => __call('set_member_password', [id, password]),
+  setStatus: (id, status) => __call('set_member_status', [id, status]),
 });
 globalThis.crypto = Object.freeze({
   randomUUID: () => __call('crypto', ['uuid']),
@@ -574,7 +620,6 @@ fn id_of(v: &Value) -> Result<i64, String> {
     v.as_i64().ok_or_else(|| format!("记录的编号要是整数，收到的是 {v}。"))
 }
 
-/// A live record of `def` as stored (the whole document, translations included).
 /// A live record as a data call finds it.
 struct Live {
     text: String,
@@ -605,17 +650,51 @@ fn drafted(conn: &Connection, def: &CollectionDef, id: i64) -> Result<Option<Liv
     .map_err(db)
 }
 
+/// The arguments of `members.create(data)` and `members.setPassword(id, password)` with the password replaced by
+/// its hash, as `data_call` takes them: `[data, hash]` and `[id, hash]`. Whatever else the script put second is
+/// dropped: a hash never comes from the script.
+fn hashed(op: &str, args: Value) -> Result<Value, String> {
+    let password = if op == "create_member" { &args[0]["password"] } else { &args[1] };
+    let hash = crate::members::password_to_set(password.as_str().ok_or("密码要是一段文字。")?)?;
+    Ok(json!([args[0], hash]))
+}
+
 /// One data call from the script. Writes are live at once, checked like any write, and recorded under `actor`.
 /// `timer`: the environment called it, not someone on the site. A trial run (`dry`) reads the drafts, as the
 /// site will be once they are published.
 #[allow(clippy::too_many_arguments)]
-fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: bool, actor: &str, owner: Option<i64>, timer: bool) -> Result<Value, String> {
+/// `accounts`: whose accounts the function's surface takes (`ends::accounts_at`): the only ones it can make, read
+/// or change; any other is nobody to it.
+fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: bool, actor: &str, owner: Option<i64>, timer: bool, accounts: &str) -> Result<Value, String> {
     // Members are not a collection. Who a member is stays theirs; the attributes a builder gave them are what a
     // function may set, under the checks of the admin's `set_member_data`.
-    if matches!(op, "member" | "set_member") {
+    // Handing accounts out is a function's to do as well (a staff screen): making one, a new password for someone
+    // who forgot theirs, turning one off and on again. Who may ask for that is the function's to decide.
+    // The password of both comes hashed already (`hashed`), in the place the script put the password.
+    if op == "create_member" {
+        let id = crate::members::create(conn, &args[0], args[1].as_str().unwrap_or_default(), accounts)?;
+        return Ok(crate::members::by_id(conn, id).map_or(Value::Null, |m| crate::members::member_json(&m)));
+    }
+    if matches!(op, "member" | "set_member" | "set_member_password" | "set_member_status") {
         let id = args[0].as_i64().ok_or_else(|| format!("会员的编号要是整数，收到的是 {}。", args[0]))?;
-        if op == "set_member" {
-            crate::members::set_data(conn, id, &args[1])?;
+        // Another surface's account is nobody here, said as one that is not there at all.
+        if crate::members::any_by_id(conn, id).is_none_or(|m| m["end"] != accounts) {
+            return match op {
+                "member" => Ok(Value::Null),
+                _ => Err(format!("没有编号为 {id} 的用户。")),
+            };
+        }
+        match op {
+            "set_member" => {
+                crate::members::set_data(conn, id, &args[1])?;
+            }
+            "set_member_password" => crate::members::set_password(conn, id, args[1].as_str().unwrap_or_default())?,
+            "set_member_status" => {
+                crate::members::set_status(conn, id, args[1].as_str().ok_or("status 只能是 active 或 disabled。")?)?;
+                // A disabled member is not found by `members.get`: this answer is how the function sees them.
+                return Ok(crate::members::any_by_id(conn, id).unwrap_or(Value::Null));
+            }
+            _ => {}
         }
         return Ok(crate::members::by_id(conn, id).map_or(Value::Null, |m| crate::members::member_json(&m)));
     }
@@ -810,7 +889,7 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
     };
     // A trial run imports the drafts, a live run what is published. Reading them is on the run's clock.
     let mode = if dry { Mode::Preview } else { Mode::Live };
-    let (source, modules) = match ready(name, source).and_then(|js| modules(conn, mode, name, &js).map(|all| (js, all))) {
+    let (source, modules) = match prepared(name, source).and_then(|made| gather(conn, mode, name, &made.imports, None).map(|all| (made.js.to_string(), all))) {
         Ok(both) => both,
         Err(e) => return failed(e, vec![]),
     };
@@ -935,11 +1014,22 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                                     _ => Err("services 只有 call、hmac、sign、verify。".into()),
                                 };
                             }
+                            // A password a function sets is hashed here, before any SQL: Argon2 is slow on purpose,
+                            // and that time is not the script running.
+                            let a = if matches!(op.as_str(), "create_member" | "set_member_password") {
+                                let waited = Instant::now();
+                                let a = hashed(&op, a)?;
+                                clock.wait(waited.elapsed());
+                                a
+                            } else {
+                                a
+                            };
                             // The SQL it runs is on the run's clock too: a statement still going then is stopped.
                             at.stop_at(Some(clock.deadline())).map_err(db)?;
                             // On Postgres a statement that fails spoils everything up to the nearest savepoint.
                             let one = at.savepoint("hc_fn_call").map_err(db)?;
-                            let out = data_call(at, uploads, &op, &a, dry, &actor, owner, call.timer.is_some());
+                            let accounts = crate::ends::accounts_at(at, call.path.trim_start_matches('/'), dry);
+                            let out = data_call(at, uploads, &op, &a, dry, &actor, owner, call.timer.is_some(), &accounts);
                             match one.release() {
                                 Ok(()) => out,
                                 Err(e) => out.and(Err(db(e))),
@@ -1067,9 +1157,38 @@ pub fn log(conn: &Connection, path: Option<&str>, limit: i64) -> Result<Value, S
     Ok(Value::Array(rows.collect::<Result<_, _>>().map_err(db)?))
 }
 
+/// What a trial run is given (the `run_function` tool's arguments).
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RunFunction {
+    /// The function's address: "/_fn/add" for the file _fn/add.js.
+    pub(crate) path: String,
+    /// GET (default), POST, …
+    pub(crate) method: Option<String>,
+    /// The query string as an object: {"page": "2"}.
+    pub(crate) query: Option<Value>,
+    /// The request body, as the function gets it in req.body.
+    pub(crate) body: Option<Value>,
+    /// Run as this member (req.member); leave out for a visitor.
+    pub(crate) member_id: Option<i64>,
+    /// Run as a member who need not exist (req.member), with any attributes: {"email": "t@example.com",
+    /// "kind": "teacher"}. For trying things before anyone has signed up. With the `id` of a member who does
+    /// exist, what is stored about them is filled in under what you give. Give this or member_id, not both.
+    pub(crate) member: Option<Value>,
+    /// Request headers, as the function gets them in req.headers: {"x-signature": "sha256=…"}. Names are
+    /// lower-cased; cookie, authorization and forwarding headers are left out, as they are live.
+    pub(crate) headers: Option<Value>,
+    /// The request body as text, exactly as it would arrive (req.raw): for a function that checks a signature
+    /// over it. Without `body`, req.body is this text read as JSON.
+    pub(crate) raw: Option<String>,
+    /// true: run it the way a timer would call it (req.method "TIMER", req.timer {name, due}, no member, no
+    /// request). The path may then be a file that has no address, like "/_fn/_jobs/sweep".
+    pub(crate) timer: Option<bool>,
+}
+
 /// `run_function`: a trial run of the draft at `path`. Nothing it writes is kept.
-pub(crate) fn trial(conn: &Connection, uploads: &Path, a: crate::tools::RunFunction) -> Result<Value, String> {
-    let crate::tools::RunFunction { path, method, query, body, member_id, member: as_member, headers, raw, timer } = a;
+pub(crate) fn trial(conn: &Connection, uploads: &Path, a: RunFunction) -> Result<Value, String> {
+    let RunFunction { path, method, query, body, member_id, member: as_member, headers, raw, timer } = a;
     let (path, timer) = (path.as_str(), timer.unwrap_or(false));
     if !path.starts_with('/') {
         return Err("path 是函数的网址，以 / 开头：_fn/add.js 的网址是 /_fn/add。".into());
@@ -1105,7 +1224,7 @@ pub(crate) fn trial(conn: &Connection, uploads: &Path, a: crate::tools::RunFunct
         (None, Some(_)) => return Err("member 是一个对象，写上这个会员的属性，比如 {\"email\": \"t@example.com\", \"kind\": \"teacher\"}。".into()),
         (None, None) => None,
     };
-    // The door of the 端 the function is in answers first, as it will when live.
+    // The door of the surface the function is in answers first, as it will when live.
     let refused = match crate::ends::door(conn, &crate::ends::load(conn, true), path.trim_start_matches('/'), member.as_ref()) {
         crate::ends::Door::Open => None,
         crate::ends::Door::Login => Some((401, "请先登录。")),
@@ -1129,4 +1248,10 @@ pub(crate) fn trial(conn: &Connection, uploads: &Path, a: crate::tools::RunFunct
     let body = body.unwrap_or_else(|| if raw.is_empty() { Value::Null } else { serde_json::from_str(&raw).unwrap_or_else(|_| json!(raw)) });
     let call = Call { method: method.as_deref().unwrap_or("GET").to_ascii_uppercase(), path: path.to_string(), query, body, member, headers, raw, ip: "127.0.0.1".into(), timer: None };
     Ok(done(run(conn, uploads, &name, &source, &call, true)))
+}
+
+/// `a=1&b=%E5%B0%8F` as pairs of text.
+pub(crate) fn pairs(text: &str) -> Vec<(String, String)> {
+    let decode = |s: &str| percent_encoding::percent_decode_str(&s.replace('+', " ")).decode_utf8_lossy().into_owned();
+    text.split('&').filter(|p| !p.is_empty()).map(|p| p.split_once('=').unwrap_or((p, ""))).map(|(k, v)| (decode(k), decode(v))).collect()
 }

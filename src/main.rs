@@ -17,9 +17,9 @@
 //! HC_TRUST_PROXY (set to 1 behind a reverse proxy so login rate limits use X-Forwarded-For),
 //! HC_READERS (how many read-only database connections answer pages and API reads: one for each core, 8 at
 //! most; 0 for none, and everything shares the one writer),
-//! HC_ADMIN_ORIGIN (the admin's own origin, or `off`; overrides 设置 → 网址),
-//! HC_END_SUBDOMAINS (1: every 端 at its own subdomain, 0: under the site's address; overrides 设置 → 网址),
-//! HC_SECRET_KEY (32 bytes, base64: what 外部服务's keys are encrypted with; unset, `secret.key` in the data folder),
+//! HC_ADMIN_ORIGIN (the admin's own origin, or `off`; overrides Settings → Address),
+//! HC_END_SUBDOMAINS (1: every surface at its own subdomain, 0: under the site's address; overrides Settings → Address),
+//! HC_SECRET_KEY (32 bytes, base64: what the secrets saved in settings are encrypted with; unset, `secret.key` in the data folder),
 //! HC_TLS (`auto`: HTTPS by the program itself on HC_HTTPS_PORT 443 and HC_HTTP_PORT 80, certificates from Let's
 //! Encrypt; HC_ACME_EMAIL for its notices, HC_ACME_DIRECTORY `staging` or another ACME server, HC_ACME_ROOT a root
 //! to trust for it).
@@ -48,6 +48,12 @@ fn env(name: &str, default: &str) -> String {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // What Claude Code starts to reach the chat's tools (`claude_code`): a relay, not a command for people.
+    if let [cmd, socket] = args.as_slice() {
+        if cmd == "cc-bridge" {
+            return if cms_harness::claude_code::bridge(socket).is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        }
+    }
     // Check the command before anything is created on disk.
     let known = match args.first().map(String::as_str) {
         None => true,
@@ -331,9 +337,18 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
     if let Some(env) = cms_harness::llm::Settings::from_env() {
         let _ = app.env_model.set(env);
     }
+    // Keys of services sealed by an older version are bound to the host they go to (`services::bind_keys`).
+    if let Err(e) = cms_harness::services::bind_keys(&app.conn(), &app.data_dir, None) {
+        eprintln!("外部服务的密钥没有绑定到主机上：{e}");
+    }
     let model = cms_harness::llm::effective(&app.conn());
+    // A saved key that does not open here is said at start, not left to look like a model without a key.
+    let sealed = "SELECT api_key_sealed IS NOT NULL FROM llm_settings WHERE id = 1";
+    if model.as_ref().is_some_and(|s| s.api_key.is_none()) && app.conn().query_row(sealed, [], |r| r.get::<_, bool>(0)).unwrap_or(false) {
+        eprintln!("对话模型的密钥{}请到后台的设置里把密钥重新填一遍。", cms_harness::services::LOST);
+    }
     if let Some(settings) = model {
-        app.set_model(settings.client());
+        app.set_model(settings.client(&app.data_dir));
     }
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(r) => r,
@@ -369,11 +384,12 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
                 }
             }
         });
-        // 通知: what waits to be sent goes out every few seconds.
+        // Notifications: what waits to be sent goes out every few seconds.
         tokio::spawn(cms_harness::hooks::run(app.clone()));
         // Timers: live ones that are due, looked for every half minute.
         tokio::spawn(cms_harness::timers::run(app.clone()));
         tokio::spawn(cms_harness::routines::run(app.clone()));
+        cms_harness::channels::link::start_all(&app);
         let tls = match cms_harness::tls::Settings::from_env() {
             Ok(t) => t,
             Err(e) => {

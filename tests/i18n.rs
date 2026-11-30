@@ -16,7 +16,7 @@ async fn get_lang(app: &cms_harness::Shared, path: &str, cookie: Option<&str>, a
 
 /// The visible Chinese left on a page: text and attribute values, minus the language switch's own names.
 fn chinese_left(page: &str) -> Vec<String> {
-    // The site name (测试站) is the owner's text, not the admin's.
+    // The site name is the owner's text, not the admin's.
     let page = page.replace("语言 / Language", "").replace(">中文<", "><").replace("测试站", "");
     let mut out = vec![];
     for piece in page.split(['<', '>', '"']) {
@@ -59,7 +59,7 @@ async fn the_admin_switches_to_english_and_back() {
     check_english(&app, &s, &pages).await;
     // After publishing: release history, published records, the members screen.
     publish_all(&app);
-    check_english(&app, &s, &["/admin", "/admin/publish", "/admin/releases", "/admin/c/posts", record.as_str(), "/admin/members"]).await;
+    check_english(&app, &s, &["/admin", "/admin/publish", "/admin/releases", "/admin/c/posts", record.as_str(), "/admin/people"]).await;
     // Plain-text errors follow the setting too.
     let (status, _, body) = post_form(&app, "/admin/settings/appearance", Some(&s), &[("lang", "fr")]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);

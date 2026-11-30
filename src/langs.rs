@@ -16,7 +16,7 @@ pub const KEY: &str = "_i18n";
 pub struct Language {
     /// A language tag: `zh`, `en`, `ja`, `zh-tw`, `pt-br`…
     pub code: String,
-    /// How the language calls itself: 中文, English, 日本語.
+    /// How the language calls itself: Chinese, English, Japanese.
     pub name: String,
     /// A host that serves this language at its root (`example.jp`); the `/<code>` prefix works too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,7 +118,9 @@ pub fn check(l: &Languages) -> Result<(), String> {
             return Err(format!("语言“{}”要有一个名字，比如 English。", lang.code));
         }
         if let Some(d) = &lang.domain {
-            if d.contains('/') || d.contains(':') || !d.contains('.') {
+            // A host name and nothing else: an export makes a folder of it, and `..` is the folder above.
+            let label = |l: &str| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_alphanumeric() || c == '-');
+            if !d.contains('.') || !d.split('.').all(label) {
                 return Err(format!("“{d}”不是域名：只写主机名，比如 example.jp。"));
             }
         }
@@ -137,7 +139,9 @@ pub fn check(l: &Languages) -> Result<(), String> {
 /// The site's languages as `draft` sees them; None for a single-language site that never set any.
 pub fn load(conn: &crate::db::Connection, draft: bool) -> Option<Languages> {
     let v = crate::changes::setting(conn, "languages", draft);
-    serde_json::from_value::<Languages>(v).ok().filter(|l| !l.list.is_empty())
+    // A code is written into SQL as it is (a translated slug is looked up by it): `check` lets only plain codes be
+    // saved, and a setting that reached the database some other way is not read.
+    serde_json::from_value::<Languages>(v).ok().filter(|l| !l.list.is_empty() && l.list.iter().all(|l| valid_code(&l.code)))
 }
 
 /// Whether a field is translated: text and rich text are, unless they say `translate: false`.

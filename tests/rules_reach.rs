@@ -101,7 +101,7 @@ async fn a_rule_looks_into_another_collection_for_who_belongs() {
 async fn the_door_of_a_surface_can_ask_the_data_too() {
     let app = app();
     let (alice, bob, _) = tenants(&app).await;
-    ok(&app, &builder(), "set_end", json!({"name": "staff", "title": "管理端", "note": "x", "enter": "exists(memberships, it.member == member.id and it.role == 'admin')"}));
+    ok(&app, &builder(), "set_end", json!({"name": "staff", "title": "管理端", "note": "x", "accounts": "site", "enter": "exists(memberships, it.member == member.id and it.role == 'admin')"}));
     ok(&app, &builder(), "write_site_file", json!({"path": "staff/index.html", "content": "<h1>管理端</h1>", "note": "x"}));
     publish_all(&app);
     assert_eq!(get_with(&app, "/staff/", Some(&alice)).await.0, StatusCode::OK);

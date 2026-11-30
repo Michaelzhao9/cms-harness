@@ -3,27 +3,15 @@
 //! is an answer under a kilobyte or one already encoded, and so is anything streamed: an answer whose length is
 //! not known when it starts, like the admin chat's events, goes out piece by piece as it always did.
 
-use axum::body::{Body, Bytes, HttpBody};
+use axum::body::{Body, HttpBody};
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use std::io::Write;
 
-/// Smaller answers are not worth it: gzip's own header and the work take back most of what it saves.
-pub const MIN: usize = 1024;
+pub use crate::cache::{gzip, GZIP_MIN as MIN};
 
-/// A gzip copy of an answer's body made before (a cached page's), sent instead of compressing it again.
-#[derive(Clone)]
-pub struct Gzipped(pub Bytes);
-
-/// `bytes` gzipped.
-pub fn gzip(bytes: &[u8]) -> Bytes {
-    let mut gz = flate2::write::GzEncoder::new(Vec::with_capacity(bytes.len() / 4), flate2::Compression::default());
-    // Writing to memory does not fail.
-    let _ = gz.write_all(bytes);
-    gz.finish().unwrap_or_default().into()
-}
+pub use crate::pages::Gzipped;
 
 /// Around everything (`api::router`), outside the handlers and the guard, so it sees each answer as it leaves.
 pub async fn compress(req: Request, next: Next) -> Response {

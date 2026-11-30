@@ -71,7 +71,7 @@ fn many_records_change_as_one_batch_and_go_to_publish_as_one_line() {
 
     let shown = {
         let conn = app.conn();
-        cms_harness::changes::describe(&conn, &cms_harness::changes::expand(&conn, &["records:orders".to_string()]).unwrap())
+        cms_harness::changes::describe(&conn, &cms_harness::changes::expand(&conn, &builder(), &["records:orders".to_string()]).unwrap())
     };
     assert_eq!(shown, ["records:orders（5 条记录）"], "a person is shown the batch as one line");
 

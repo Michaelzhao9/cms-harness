@@ -7,6 +7,7 @@ pub mod check;
 pub mod query;
 pub mod api;
 pub mod media;
+pub mod attach;
 pub mod tools;
 pub mod render;
 pub mod requests;
@@ -14,10 +15,20 @@ pub mod routines;
 pub mod rules;
 pub mod site;
 pub mod llm;
+pub mod channels;
+pub mod chatgpt;
+// Claude Code is reached over a Unix socket; where there are none, a stand-in says so.
+#[cfg(unix)]
+pub mod claude_code;
+#[cfg(not(unix))]
+#[path = "claude_code_other.rs"]
+pub mod claude_code;
 pub mod chat;
 pub mod skills;
 pub mod websearch;
 pub mod members;
+pub mod pages;
+pub mod reach;
 pub mod access;
 pub mod backup;
 pub mod cache;
@@ -27,6 +38,7 @@ pub mod canvas;
 pub mod export;
 pub mod feed;
 pub mod func;
+pub mod hand;
 pub mod hooks;
 pub mod i18n;
 pub mod langs;
@@ -65,40 +77,66 @@ pub struct App {
     /// Admin chat conversations, in memory only.
     pub chat: chat::Store,
     model: RwLock<Option<Arc<dyn llm::Model>>>,
-    /// The chat model the server's environment sets (`LLM_*`), set once at startup; 设置 shows it read-only.
+    /// The chat model the server's environment sets (`LLM_*`), set once at startup; Settings shows it read-only.
     pub env_model: OnceLock<llm::Settings>,
-    /// `HC_ADMIN_ORIGIN` from the environment, set once at startup: `Some(origin)` forces 分开网址, `None`
-    /// (`off`) forces 同一个网址. Unset, the choice saved in 设置 → 网址 applies.
+    /// `HC_ADMIN_ORIGIN` from the environment, set once at startup: `Some(origin)` forces separate addresses, `None`
+    /// (`off`) forces one address. Unset, the choice saved in Settings → Address applies.
     pub env_admin_origin: OnceLock<Option<String>>,
     /// After a switch made here, admin requests on other hosts are still answered (GETs redirect) until then.
     pub old_admin_until: Mutex<Option<Instant>>,
     /// The one-time answer `/_hc/ping` gives while a switch checks that the new admin address reaches us.
     pub ping_nonce: Mutex<Option<String>>,
+    /// The workers waiting for chat-app connections' messages, by connection (`channels::link`).
+    pub channels: Mutex<std::collections::HashMap<i64, tokio::task::AbortHandle>>,
+    /// The ChatGPT sign-in a builder has been offered and has not come back from.
+    pub chatgpt: Mutex<chatgpt::Attempt>,
     /// Rendered live pages, kept until something they read is published again.
     pub cache: cache::Cache,
-    /// The admin origin saved in 设置 → 网址, as last read (`web::address::current`).
+    /// The admin origin saved in Settings → Address, as last read (`App::admin_address`).
     pub admin_origin: cache::Recent<Option<String>>,
-    /// `HC_END_SUBDOMAINS` from the environment, set once at startup: it decides 端用子域名 when set.
+    /// `HC_END_SUBDOMAINS` from the environment, set once at startup: it decides surfaces on subdomains when set.
     pub env_end_subdomains: OnceLock<bool>,
-    /// 端用子域名 as saved in 设置 → 网址, as last read (`ends::on_subdomains`).
+    /// surfaces on subdomains as saved in Settings → Address, as last read (`ends::on_subdomains`).
     pub end_subdomains: cache::Recent<bool>,
-    /// 防护: who is asking how often, and the settings that decide what they get.
+    /// Where the change feed is, as last read: what every open stream asks before it looks for itself (`api`).
+    pub feed_at: cache::Recent<i64>,
+    /// The shield: who is asking how often, and the settings that decide what they get.
     pub shield: shield::Shield,
     /// The functions (by address) whose last run wrote: they go straight to the writer. The rest start on a reader.
     pub fn_writes: Mutex<std::collections::HashSet<String>>,
+    /// The client addresses with a function run at the writer, or waiting for their turn at one (`web::func`).
+    pub fn_turns: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// How many function runs wait for an outside service now (`func::OnReader`).
     pub service_waits: std::sync::atomic::AtomicUsize,
 }
 
 impl App {
+    /// The admin's own origin when separate addresses is on: the environment's, else the one saved in Settings →
+    /// Address.
+    pub fn admin_address(&self) -> Option<String> {
+        use crate::db::OptionalExtension;
+        match self.env_admin_origin.get() {
+            Some(env) => env.clone(),
+            // Asked on every request: as this server last read it, at most `cache::FRESH` ago and never before its
+            // own last write, so a request does not wait on the database for it. Not kept when it could not be read.
+            None => self
+                .admin_origin
+                .get(self.cache.writes(), || self.read().query_row("SELECT value FROM site_settings WHERE key = 'admin_origin'", [], |r| r.get::<_, String>(0)).optional().ok())
+                .and_then(|(origin, _)| origin),
+        }
+    }
+
     /// The site's name: the published `site_name` setting (the draft with `draft`), else `HC_SITE_NAME`.
     pub fn name(&self, conn: &Connection, draft: bool) -> String {
         crate::changes::setting(conn, "site_name", draft).as_str().map_or_else(|| self.site_name.clone(), String::from)
     }
 
     pub fn new(conn: Connection, data_dir: PathBuf, origin: String, site_name: String) -> Shared {
-        // One for each core, eight at most: each is a connection the database keeps open, with a cache of its own.
-        let max = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+        // One for each core, four at least and eight at most: each is a connection the database keeps open, with a
+        // cache of its own, and on a small server a slow render must not hold up every other page.
+        let max = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(4, 8);
+        // Where the server's own key is, for the parts that seal a secret with only a connection in hand.
+        services::home(&data_dir);
         let readers = Readers { open: conn.readers(), pool: Mutex::new(Pool { idle: vec![], made: 0, max }), back: Condvar::new() };
         Arc::new(App {
             readers,
@@ -114,12 +152,16 @@ impl App {
             env_admin_origin: OnceLock::new(),
             old_admin_until: Mutex::new(None),
             ping_nonce: Mutex::new(None),
+            chatgpt: Mutex::default(),
+            channels: Mutex::default(),
             cache: cache::Cache::default(),
             fn_writes: Mutex::default(),
+            fn_turns: Mutex::default(),
             service_waits: Default::default(),
             admin_origin: Default::default(),
             env_end_subdomains: OnceLock::new(),
             end_subdomains: Default::default(),
+            feed_at: Default::default(),
         })
     }
 

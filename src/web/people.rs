@@ -1,0 +1,261 @@
+//! A surface's People page: its accounts, in that surface's Setup folder. Each surface's accounts are its own
+//! (`members::Member::surface`): its pages and functions know nobody else, and this page lists, makes and changes
+//! only them. The site is a surface like the others; its page is `/admin/people`. A surface that takes another's
+//! accounts (`ends::End::accounts`) has none: its people are that surface's.
+//!
+//! Nobody asks for the page: it is there for a surface that has people to look after (`admin::has_people`: it
+//! names tags, keeps a door, or its files deal with who is signed in; the site while member login is on). An
+//! account is made with a password, the surface's tags (if it names any) are picked by a click, a forgotten
+//! password is replaced, someone who left is turned off, an attribute a rule reads is set. Every step is a tool
+//! call, as everywhere in the admin; what a tag lets its bearer do is the surface's own functions' to decide.
+//!
+//! An admin with surfaces of their own has the page of each of theirs, and there every account of it.
+
+use super::content::{blocking, internal, shell, tool, Out};
+use super::session::AdminUser;
+use crate::{App, Shared};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Extension;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+
+/// How many accounts the page lists.
+// ponytail: one page of 200, the most `list_members` gives at once, with a search for the rest; page it when a
+// surface has more people than a search finds comfortably.
+const SHOWN: i64 = 200;
+
+const NO_TAG: &str = "这个端没有这个标签。";
+const NO_PAGE: &str = "这个端没有人员页：它用不到账号。";
+
+/// Where the page is: the site's at `/admin/people`, a surface's under its name.
+fn here(end: &str) -> String {
+    if end.is_empty() { "/admin/people".to_string() } else { format!("/admin/e/{end}/people") }
+}
+
+/// The surface's name as the members tools take it: "site" for the site.
+fn as_tool(end: &str) -> &str {
+    if end.is_empty() { "site" } else { end }
+}
+
+/// Who the page works for at one surface.
+struct Desk {
+    /// The surface (`""`: the site).
+    name: String,
+    /// The surface as the admin lists it.
+    end: Value,
+    tags: Vec<String>,
+    /// The admin as the tools see them here: with the whole environment, since the members tools are the whole
+    /// environment's. Which accounts the page may touch is decided here: this surface's own.
+    as_whole: AdminUser,
+}
+
+impl Desk {
+    /// The desk, or `None` when there is no such page for this admin: no such surface, one with no people to look
+    /// after, one that takes another's accounts, or one that is not theirs.
+    fn at(app: &App, user: &AdminUser, end: &str) -> Option<Desk> {
+        if user.ends.as_ref().is_some_and(|mine| !mine.iter().any(|m| m == end)) {
+            return None;
+        }
+        let found = {
+            let conn = app.conn();
+            if end.is_empty() {
+                crate::members::login_enabled(&conn, true).then(|| json!({ "name": "", "title": "网站", "people_title": "会员" }))
+            } else {
+                super::admin::people_of(&conn, &app.name(&conn, true), end).filter(|e| e["accounts"].is_null())
+            }
+        }?;
+        let tags: Vec<String> = found["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(String::from)).collect();
+        Some(Desk { name: end.to_string(), end: found, tags, as_whole: AdminUser { ends: None, ..user.clone() } })
+    }
+
+    /// The surface's accounts, matching `q` when there is one: (those shown, how many there are).
+    fn members(&self, app: &App, q: &str) -> Result<(Vec<Value>, i64), String> {
+        let list = tool(app, &self.as_whole, "list_members", json!({ "limit": SHOWN, "end": as_tool(&self.name), "query": q }))?;
+        Ok((list["items"].as_array().cloned().unwrap_or_default(), list["total"].as_i64().unwrap_or(0)))
+    }
+
+    /// Account `id` when it is this surface's; any other is answered as nobody.
+    fn member(&self, app: &App, id: i64) -> Result<Value, String> {
+        let nobody = || format!("没有编号为 {id} 的用户。");
+        let found = crate::members::any_by_id(&app.conn(), id).ok_or_else(nobody)?;
+        if found["end"] != self.name.as_str() {
+            return Err(nobody());
+        }
+        Ok(found)
+    }
+}
+
+/// The surface's page, or 404 when there is none for this admin. `q`: what the search box holds.
+fn page(app: &App, user: &AdminUser, end: &str, q: &str, error: Option<String>, typed: Value) -> Result<Out, Out> {
+    let Some(desk) = Desk::at(app, user, end) else { return Err(Out::Fail(StatusCode::NOT_FOUND, NO_PAGE.into())) };
+    let (members, total) = desk.members(app, q).map_err(internal)?;
+    let tags = &desk.tags;
+    let mut rows: Vec<Value> = members
+        .iter()
+        .map(|m| {
+            let has = crate::members::tags_of(&m["data"]);
+            // The face of a row: the first character of what they are called.
+            let face: String = [&m["name"], &m["email"]].iter().filter_map(|v| v.as_str()).find_map(|t| t.trim().chars().next()).map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+            // Attributes besides the tags (those are the pills): what a rule or a door reads, like kind=teacher.
+            let attrs: Vec<Value> = m["data"].as_object().into_iter().flatten().filter(|(k, _)| k.as_str() != crate::members::TAGS)
+                .map(|(k, v)| json!({ "key": k, "value": v.as_str().map_or_else(|| v.to_string(), String::from) })).collect();
+            json!({ "id": m["id"], "name": m["name"], "account": m["email"], "face": face, "disabled": m["status"] == "disabled", "attrs": attrs,
+                "tags": tags.iter().map(|t| json!({ "name": t, "on": has.contains(t) })).collect::<Vec<_>>() })
+        })
+        .collect();
+    // The first made comes first: a list people are added to reads top to bottom.
+    rows.reverse();
+    // How many carry each tag (those turned off are not counted): the page's first line.
+    let carrying = |t: &str| rows.iter().filter(|r| r["disabled"] == false && r["tags"].as_array().is_some_and(|a| a.iter().any(|x| x["name"] == t && x["on"] == true))).count();
+    let ctx = json!({
+        "end": end,
+        "here": here(end),
+        "heading": desk.end["people_title"].as_str().unwrap_or("人员"),
+        "of": desk.end["title"].as_str().unwrap_or(end),
+        "tags_title": desk.end["tags_title"].as_str().unwrap_or("标签"),
+        "tally": tags.iter().map(|t| json!({ "name": t, "n": carrying(t) })).collect::<Vec<_>>(),
+        "summary": if total > SHOWN { format!("{total} 人，这里是最近的 {SHOWN} 人") } else { format!("{total} 人") },
+        "q": q,
+        "tags": tags,
+        "rows": rows,
+        "error": error,
+        "typed": typed,
+        "min": crate::members::MIN_SET_PASSWORD,
+    });
+    let current = if end.is_empty() { "members".to_string() } else { format!("p:{end}") };
+    Ok(Out::Page(StatusCode::OK, "people.html", shell(app, user, &current, ctx)))
+}
+
+type Asked = Query<HashMap<String, String>>;
+
+/// `GET /admin/e/<end>/people`.
+pub async fn list(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(end): Path<String>, Query(q): Asked) -> Response {
+    let q = q.get("q").cloned().unwrap_or_default();
+    blocking(move || page(&app, &user, &end, q.trim(), None, Value::Null)).await
+}
+
+/// `GET /admin/people`: the site's.
+pub async fn site_list(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Asked) -> Response {
+    let q = q.get("q").cloned().unwrap_or_default();
+    blocking(move || page(&app, &user, "", q.trim(), None, Value::Null)).await
+}
+
+/// A form's fields as posted: a name may come more than once (the tags ticked, an attribute's name and value).
+type Posted = Vec<(String, String)>;
+
+fn one<'a>(f: &'a Posted, key: &str) -> &'a str {
+    f.iter().find(|(k, _)| k == key).map_or("", |(_, v)| v.as_str())
+}
+
+/// Runs `act` at the surface's desk for a form post that carries the admin's token, then shows the page again:
+/// with what went wrong and what was typed (never a password), or afresh.
+async fn posted(app: Shared, user: AdminUser, end: String, f: Posted, act: impl FnOnce(&App, &Desk, &Posted) -> Result<Value, String> + Send + 'static) -> Response {
+    if let Err(s) = super::session::check_csrf(&user, one(&f, "csrf")) {
+        return s.into_response();
+    }
+    blocking(move || {
+        let Some(desk) = Desk::at(&app, &user, &end) else { return Err(Out::Fail(StatusCode::NOT_FOUND, NO_PAGE.into())) };
+        match act(&app, &desk, &f) {
+            Ok(_) => Ok(Out::Go(here(&end))),
+            Err(e) => {
+                let typed = json!({ "account": one(&f, "account"), "name": one(&f, "name"), "tags": f.iter().filter(|(k, _)| k == "tag").map(|(_, v)| v.clone()).collect::<Vec<_>>() });
+                page(&app, &user, &end, "", Some(e), typed).map(|out| match out {
+                    Out::Page(_, name, ctx) => Out::Page(StatusCode::BAD_REQUEST, name, ctx),
+                    other => other,
+                })
+            }
+        }
+    })
+    .await
+}
+
+fn new_account(app: &App, desk: &Desk, f: &Posted) -> Result<Value, String> {
+    let tags: Vec<&str> = f.iter().filter(|(k, _)| k == "tag").map(|(_, v)| v.as_str()).collect();
+    // Checked before the account is made: an account is not left behind by tags that will not do.
+    if tags.iter().any(|t| !desk.tags.iter().any(|a| a == *t)) {
+        return Err(NO_TAG.into());
+    }
+    let made = tool(app, &desk.as_whole, "create_member", json!({ "email": one(f, "account"), "password": one(f, "password"), "name": one(f, "name"), "end": as_tool(&desk.name), "note": "后台新建账号" }))?;
+    if tags.is_empty() {
+        return Ok(made);
+    }
+    tool(app, &desk.as_whole, "set_member_tags", json!({ "id": made["id"], "end": desk.name, "tags": tags, "note": "后台设标签" }))
+}
+
+fn tag(app: &App, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
+    let member = desk.member(app, id)?;
+    let (tag, on) = (one(f, "tag"), one(f, "on") == "1");
+    if !desk.tags.iter().any(|t| t == tag) {
+        return Err(NO_TAG.into());
+    }
+    let mut now: Vec<String> = crate::members::tags_of(&member).into_iter().filter(|t| desk.tags.contains(t) && t != tag).collect();
+    if on {
+        now.push(tag.to_string());
+    }
+    tool(app, &desk.as_whole, "set_member_tags", json!({ "id": id, "end": desk.name, "tags": now, "note": "后台设标签" }))
+}
+
+fn password(app: &App, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
+    desk.member(app, id)?;
+    tool(app, &desk.as_whole, "set_member_password", json!({ "id": id, "password": one(f, "password"), "note": "后台换密码" }))
+}
+
+fn status(app: &App, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
+    desk.member(app, id)?;
+    let to = if one(f, "status") == "active" { "active" } else { "disabled" };
+    tool(app, &desk.as_whole, "set_member_status", json!({ "id": id, "status": to, "note": if to == "active" { "后台恢复会员" } else { "后台停用会员" } }))
+}
+
+/// The account's attributes as the page sends them, one by one: a name (`k`) and a value (`v`) each. What is sent
+/// is the whole set besides the tags: an attribute left out, or with its value cleared, goes.
+fn data(app: &App, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
+    let member = desk.member(app, id)?;
+    let field = |name: &str| f.iter().filter(|(k, _)| k == name).map(|(_, v)| v.trim().to_string()).collect::<Vec<_>>();
+    let mut patch = Map::new();
+    for (k, v) in field("k").into_iter().zip(field("v")).filter(|(k, v)| !k.is_empty() && !v.is_empty()) {
+        let typed = match v.as_str() {
+            "true" => json!(true),
+            "false" => json!(false),
+            v => v.parse::<i64>().map(Value::from).or_else(|_| v.parse::<f64>().map(Value::from)).unwrap_or_else(|_| json!(v)),
+        };
+        patch.insert(k, typed);
+    }
+    let had: Vec<String> = member.as_object().into_iter().flatten().map(|(k, _)| k.clone()).filter(|k| !["id", "email", "name", "status", "end", crate::members::TAGS].contains(&k.as_str())).collect();
+    for k in had {
+        patch.entry(k).or_insert(Value::Null);
+    }
+    tool(app, &desk.as_whole, "set_member_data", json!({ "id": id, "data": patch, "note": "后台修改会员属性" }))
+}
+
+/// `POST /admin/e/<end>/people`: a new account with the tags ticked.
+pub async fn create(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(end): Path<String>, axum::Form(f): axum::Form<Posted>) -> Response {
+    posted(app, user, end, f, new_account).await
+}
+
+/// `POST /admin/people`: a new account of the site.
+pub async fn site_create(State(app): State<Shared>, Extension(user): Extension<AdminUser>, axum::Form(f): axum::Form<Posted>) -> Response {
+    posted(app, user, String::new(), f, new_account).await
+}
+
+/// `POST /admin/e/<end>/people/<id>/<what>` and `/admin/people/<id>/<what>`: one tag put on (`on=1`) or taken off,
+/// a new password, turned off or on again, its attributes.
+pub async fn act(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path((end, id, what)): Path<(String, i64, String)>, axum::Form(f): axum::Form<Posted>) -> Response {
+    doing(app, user, end, id, what, f).await
+}
+
+pub async fn site_act(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path((id, what)): Path<(i64, String)>, axum::Form(f): axum::Form<Posted>) -> Response {
+    doing(app, user, String::new(), id, what, f).await
+}
+
+async fn doing(app: Shared, user: AdminUser, end: String, id: i64, what: String, f: Posted) -> Response {
+    let step: fn(&App, &Desk, i64, &Posted) -> Result<Value, String> = match what.as_str() {
+        "tags" => tag,
+        "password" => password,
+        "status" => status,
+        "data" => data,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    posted(app, user, end, f, move |app, desk, f| step(app, desk, id, f)).await
+}

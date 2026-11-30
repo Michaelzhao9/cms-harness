@@ -76,16 +76,43 @@ struct Decoded {
     icc: Option<Vec<u8>>,
     /// It was sideways, or it carried EXIF: it cannot be kept as it came.
     changed: bool,
+    _turn: Decoding,
+}
+
+/// A turn at decoding a picture, held until the picture is let go. A decoded photo is tens to hundreds of MB
+/// whatever its file weighs, so uploads and thumbnails asked for at once wait in a line instead of all being
+/// opened together.
+struct Decoding;
+const DECODING_MAX: usize = 2;
+static DECODING: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+impl Decoding {
+    fn turn() -> Decoding {
+        let mut busy = DECODING.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy >= DECODING_MAX {
+            busy = DECODING.1.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        *busy += 1;
+        Decoding
+    }
+}
+
+impl Drop for Decoding {
+    fn drop(&mut self) {
+        *DECODING.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        DECODING.1.notify_one();
+    }
 }
 
 fn decode(bytes: &[u8]) -> Option<Decoded> {
+    let turn = Decoding::turn();
     let mut decoder = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let exif = decoder.exif_metadata().ok().flatten().is_some();
     let icc = decoder.icc_profile().ok().flatten();
     let mut img = DynamicImage::from_decoder(decoder).ok()?;
     img.apply_orientation(orientation);
-    Some(Decoded { img, icc, changed: exif || orientation != image::metadata::Orientation::NoTransforms })
+    Some(Decoded { img, icc, changed: exif || orientation != image::metadata::Orientation::NoTransforms, _turn: turn })
 }
 
 /// The picture with its long edge no longer than `edge`, and whether that made it smaller.
@@ -223,16 +250,25 @@ pub const QUOTA: &str = "上传太多了";
 /// working on a large picture takes a while, and every other write would wait.
 // ponytail: two uploads at the same moment are both measured against the quota before either is counted; count
 // inside the insert if a member ever gets past it that way by much.
+/// What every member's files may take together.
+const ALL_MEMBERS_BYTES: i64 = 20 << 30;
+
 pub fn store_member_upload(app: &App, member: i64, filename: &str, bytes: &[u8]) -> Result<String, String> {
     let db = |e: crate::db::Error| format!("读取数据库失败：{e}");
-    let (today, total): (i64, i64) = app
+    let (today, total, everyone): (i64, i64, i64) = app
         .read()
         .query_row(
-            "SELECT count(CASE WHEN created_at > datetime('now', '-1 day') THEN 1 END), coalesce(sum(bytes), 0) FROM member_files WHERE member_id = ?1",
+            "SELECT count(CASE WHEN created_at > datetime('now', '-1 day') THEN 1 END), coalesce(sum(bytes), 0), (SELECT coalesce(sum(bytes), 0) FROM member_files)
+             FROM member_files WHERE member_id = ?1",
             [member],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(db)?;
+    // Each member has a quota, and accounts are free to make: without a ceiling for all of them together, enough
+    // accounts fill the disk, and a full disk stops every write.
+    if everyone + bytes.len() as i64 > ALL_MEMBERS_BYTES {
+        return Err(format!("{QUOTA}：这个网站给会员文件留的空间已经用完了，请联系网站的管理员。"));
+    }
     if today >= MEMBER_PER_DAY {
         return Err(format!("{QUOTA}：一天最多上传 {MEMBER_PER_DAY} 个文件，请明天再传。"));
     }
@@ -361,22 +397,39 @@ pub fn check_fields(uploads: &Path, def: &crate::schema::CollectionDef, data: &s
 /// `check_fields` for what a visitor or a member sends to the live collection `collection`. Only of a collection
 /// the site may write to at all: of any other, the answer would tell a stranger which of its fields hold files.
 /// (One that is not live, or takes no writes, is the write's own to refuse.)
-// ponytail: asked before `access` decides who may write, because the uploads folder is not known there; move it
-// behind `normalize` in `access::submit` and `access::update` when those take the folder.
-/// A member's file in what they send must be one of their own (`member`; a visitor has none), in any field: whoever
-/// may read the record may open what it holds.
-pub fn check_sent(app: &App, conn: &crate::db::Connection, collection: &str, data: &serde_json::Value, member: Option<i64>) -> Result<(), String> {
-    let text = data.to_string();
-    for name in member_files_in(&text) {
+// ponytail: asked before `access` decides who may write, because the uploads folder is not known there. Whose
+// file it is, is asked there (`own_files`), of the text as it will be stored.
+/// A media field takes only a file uploaded here: a picture kept on another site would tell whoever keeps it who
+/// opens the page, and could be changed after an admin read it.
+pub fn check_sent(app: &App, conn: &crate::db::Connection, collection: &str, data: &serde_json::Value) -> Result<(), String> {
+    match crate::changes::live_def(conn, collection) {
+        Ok(def) if def.access.create != crate::schema::Create::None || def.access.create_rule.is_some() || def.access.update.is_some() => {
+            for f in def.fields.iter().filter(|f| f.kind == crate::schema::FieldType::Media) {
+                let given = &data[&f.name];
+                let all = given.as_array().map_or(std::slice::from_ref(given), Vec::as_slice);
+                if all.iter().filter_map(|v| v.as_str()).any(|p| !p.is_empty() && !p.starts_with("/uploads/")) {
+                    return Err(format!("字段“{}”只能填上传后得到的路径（/uploads/ 开头）：请先上传文件。", f.name));
+                }
+            }
+            check_fields(&app.data_dir.join("uploads"), &def, data)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A member's file in what a visitor or a member writes must be one of their own (`member`; a visitor has none),
+/// in any field: whoever may read the record may open what it holds. Asked of `doc`, the record as it will be
+/// stored, the text `note_uses` reads, so a path spelled another way (`&#47;` for a slash in rich text) is the
+/// path it becomes. A file the record held before (`old`) may stay, whoever changes the record now.
+pub fn own_files(conn: &crate::db::Connection, doc: &str, old: Option<&str>, member: Option<i64>) -> Result<(), String> {
+    let held = old.map(member_files_in).unwrap_or_default();
+    for name in member_files_in(doc).into_iter().filter(|n| !held.contains(n)) {
         let owner: Option<i64> = conn.query_row("SELECT member_id FROM member_files WHERE name = ?1", [name], |r| r.get(0)).optional().map_err(|e| format!("读取数据库失败：{e}"))?;
         if owner.is_none() || owner != member {
             return Err(format!("{MEMBER_PREFIX}{name} 不存在：没有上传过这个文件，请先上传，再填上传后得到的路径。"));
         }
     }
-    match crate::changes::live_def(conn, collection) {
-        Ok(def) if def.access.create != crate::schema::Create::None || def.access.create_rule.is_some() || def.access.update.is_some() => check_fields(&app.data_dir.join("uploads"), &def, data),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 /// A stored picture's (width, height, bytes), read from the file's header.
@@ -445,13 +498,19 @@ pub fn thumb(app: &App, name: &str, width: u32) -> Option<(Vec<u8>, &'static str
     }
     let made = (|| -> Result<Option<Vec<u8>>, image::ImageError> {
         use image::{DynamicImage, ImageDecoder, ImageReader};
+        // Asked for by many at once, it is made once: the rest find it when their turn comes.
+        let _turn = Decoding::turn();
+        if let Ok(b) = std::fs::read(&cached) {
+            return Ok(Some(b));
+        }
         let mut decoder = ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?.into_decoder()?;
         // Phone and camera files are often stored sideways.
         let orientation = decoder.orientation()?;
-        let mut img = DynamicImage::from_decoder(decoder)?;
-        if img.width() <= width && orientation == image::metadata::Orientation::NoTransforms {
+        // Known from the file's head: an image already narrow enough is not decoded just to find that out.
+        if decoder.dimensions().0 <= width && orientation == image::metadata::Orientation::NoTransforms {
             return Ok(None); // never enlarged
         }
+        let mut img = DynamicImage::from_decoder(decoder)?;
         img.apply_orientation(orientation);
         if img.width() > width {
             let height = (u64::from(img.height()) * u64::from(width) / u64::from(img.width())).max(1) as u32;
@@ -476,5 +535,28 @@ pub fn thumb(app: &App, name: &str, width: u32) -> Option<(Vec<u8>, &'static str
         }
         // Too small to shrink, or not decodable: the original.
         _ => Some((bytes, ct)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    #[test]
+    fn only_a_few_pictures_are_open_at_once() {
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        let all: Vec<_> = (0..12)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let _turn = super::Decoding::turn();
+                    MOST.fetch_max(NOW.fetch_add(1, SeqCst) + 1, SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    NOW.fetch_sub(1, SeqCst);
+                })
+            })
+            .collect();
+        all.into_iter().for_each(|t| t.join().unwrap());
+        assert_eq!(MOST.load(SeqCst), super::DECODING_MAX);
     }
 }

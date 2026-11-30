@@ -1,5 +1,5 @@
-//! 外部服务: other services' APIs a function may call — a payment, a text message, a map. Only a builder registers
-//! one, in 设置 → 外部服务, with its address and its key; no tool does.
+//! Outside services: other services' APIs a function may call — a payment, a text message, a map. Only a builder registers
+//! one, in Settings → Outside services, with its address and its key; no tool does.
 //!
 //! A key is written once and never shown again, not to the builder, not to the assistant, not to a script. It is
 //! kept encrypted with the server's own key (`HC_SECRET_KEY`, else `secret.key` in the data folder), so a copy of
@@ -7,6 +7,8 @@
 //! request itself, sends it only to the address registered, and takes the key out of whatever comes back. A key a
 //! request is signed with stays here too: `services.hmac` and `services.sign` sign with it, `services.verify`
 //! checks what the service signed with its public key.
+//!
+//! The same key seals the environment's other secrets, which other modules keep: `seal_own`, `open_own`.
 
 use crate::db::{params, Connection, OptionalExtension};
 use base64::Engine as _;
@@ -107,9 +109,75 @@ fn open(data_dir: &Path, owner: &str, sealed: &str) -> Result<String, String> {
     String::from_utf8(plain.to_vec()).map_err(|_| lost())
 }
 
+/// What a service's key is sealed to: the service, and the host it is sent to. The form asks for the key again
+/// when the host changes (`save`); this makes the key itself refuse, so a row whose address was changed any other
+/// way (a backup edited by hand, then restored) sends nothing to the new address.
+fn secret_owner(name: &str, base: &str) -> String {
+    format!("{name}:secret@{}", origin_of(base))
+}
+
+fn origin_of(base: &str) -> String {
+    base_of(base).map(|u| u.origin().ascii_serialization()).unwrap_or_default()
+}
+
+/// Each service that has a key, and the host it goes to: what `bind_keys` is told was here before a restore.
+pub fn hosts(conn: &Connection) -> Vec<(String, String)> {
+    let Ok(mut q) = conn.prepare("SELECT name, base FROM services WHERE secret IS NOT NULL") else { return vec![] };
+    q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map(|rows| rows.flatten().map(|(n, b)| (n, origin_of(&b))).collect()).unwrap_or_default()
+}
+
+/// Keys sealed before a key was bound to its host (to `name:secret` alone) are sealed again for the host they go
+/// to now: when the server starts (`before` is `None`: the rows are its own), and after a restore, when only a
+/// service that was here before it, going where it went (`before`), keeps such a key; any other forgets it and
+/// the builder types it again. A key that does not open at all (the server's key is not the one it was sealed
+/// with) is left as it is.
+pub fn bind_keys(conn: &Connection, data_dir: &Path, before: Option<&[(String, String)]>) -> Result<(), String> {
+    let db = |e: crate::db::Error| format!("读取数据库失败：{e}");
+    let mut q = conn.prepare("SELECT name, base, secret FROM services WHERE secret IS NOT NULL").map_err(db)?;
+    let rows: Vec<(String, String, String)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(db)?.flatten().collect();
+    drop(q);
+    for (name, base, sealed) in rows {
+        if open(data_dir, &secret_owner(&name, &base), &sealed).is_ok() {
+            continue;
+        }
+        let Ok(plain) = open(data_dir, &format!("{name}:secret"), &sealed) else { continue };
+        let stays = before.is_none_or(|b| b.contains(&(name.clone(), origin_of(&base))));
+        let bound = if stays { Some(seal(data_dir, &secret_owner(&name, &base), &plain)?) } else { None };
+        conn.execute("UPDATE services SET secret = ?2 WHERE name = ?1", params![name, bound]).map_err(db)?;
+    }
+    Ok(())
+}
+
+// ---- the environment's other secrets ----
+
+/// Where this process keeps its data, and so its key, for the parts that hold only a database connection when they
+/// save a secret. Said once, by whoever opens the environment (`App::new`).
+static HOME: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Says where the data folder is. A process has one: the first to say so is believed.
+pub fn home(data_dir: &Path) {
+    let _ = HOME.set(data_dir.to_path_buf());
+}
+
+/// What the builder is told of a secret that no longer opens.
+pub const LOST: &str = "解不开了：它是用另一台服务器的 secret.key 加密保存的，数据库搬到这里时没有带上那个文件。";
+
+/// A secret of the environment's own, kept in the database beside the services' keys (the chat model's key, the web
+/// search's, where a notification goes): sealed with the server's key, bound to `what` it is, so a copy of the
+/// database alone gives none of them away.
+pub fn seal_own(what: &str, plain: &str) -> Result<String, String> {
+    seal(HOME.get().ok_or("还不知道数据目录在哪里，密钥没法加密保存。")?, what, plain)
+}
+
+/// What `seal_own` sealed. `None` when it does not open: the database came from another server without that
+/// server's key, and the secret has to be entered again (`LOST`).
+pub fn open_own(what: &str, sealed: &str) -> Option<String> {
+    open(HOME.get()?, what, sealed).ok()
+}
+
 // ---- keys in the forms services hand them out ----
 
-/// The bytes of a PEM text (`-----BEGIN …-----`), with its label; or of bare base64, as 支付宝 hands keys out.
+/// The bytes of a PEM text (`-----BEGIN …-----`), with its label; or of bare base64, as Alipay hands keys out.
 fn pem(text: &str) -> Option<(Option<String>, Vec<u8>)> {
     let text = text.trim();
     let (label, body) = match text.strip_prefix("-----BEGIN ") {
@@ -273,6 +341,7 @@ pub fn save(conn: &Connection, data_dir: &Path, f: &Form) -> Result<(), String> 
     let kept = |typed: &str, field: &str, old: Option<Option<String>>| -> Result<Option<String>, String> {
         match typed {
             "" => Ok(old.flatten()),
+            text if field == "secret" => seal(data_dir, &secret_owner(name, &base), text).map(Some),
             text => seal(data_dir, &format!("{name}:{field}"), text).map(Some),
         }
     };
@@ -365,7 +434,7 @@ pub fn call(conn: &Connection, data_dir: &Path, args: &Value, send: bool) -> Res
     let path = args[1].as_str().ok_or("services.call 的第二个参数是路径，以 / 开头，比如 \"/v1/messages\"。")?;
     let opts = &args[2];
     let s = load(conn, name)?;
-    let secret = s.secret.as_deref().map(|t| open(data_dir, &format!("{name}:secret"), t)).transpose()?;
+    let secret = s.secret.as_deref().map(|t| open(data_dir, &secret_owner(name, &s.base), t)).transpose()?;
     if !path.starts_with('/') || path.contains('#') || path.contains("://") {
         return Err(format!("路径要以 / 开头，接在服务的地址后面：{}{}", s.base, "/…"));
     }
@@ -572,15 +641,15 @@ fn texts(v: &Value, what: &str) -> Result<Vec<String>, String> {
 
 /// `services.hmac(name, text, options)`: HMAC of `text` with the service's key. Options: `hash` (`sha256`, the
 /// default, `sha1`, `sha512`), `encoding` (`hex`, the default, or `base64`), `prefix` and `suffix` put around the key
-/// (阿里云 signs with key + "&"), and `chain`: texts the key is first signed through, in order, each result being
-/// the next key (AWS SigV4 and 腾讯云 TC3 derive their signing key so, from "AWS4" or "TC3" + key).
+/// (Alibaba Cloud signs with key + "&"), and `chain`: texts the key is first signed through, in order, each result being
+/// the next key (AWS SigV4 and Tencent Cloud TC3 derive their signing key so, from "AWS4" or "TC3" + key).
 /// A trial (`real` false) checks everything and gives a signature that is not one.
 pub fn hmac(conn: &Connection, data_dir: &Path, args: &Value, real: bool) -> Result<Value, String> {
     let name = args[1].as_str().ok_or("services.hmac 的第一个参数是服务的名字。")?;
     let text = args[2].as_str().ok_or("services.hmac 的第二个参数是要签的文字。")?;
     let opts = &args[3];
     let s = load(conn, name)?;
-    let key = open(data_dir, &format!("{name}:secret"), s.secret.as_deref().ok_or_else(|| format!("外部服务“{name}”没有填密钥，签不了。"))?)?;
+    let key = open(data_dir, &secret_owner(name, &s.base), s.secret.as_deref().ok_or_else(|| format!("外部服务“{name}”没有填密钥，签不了。"))?)?;
     let alg = match opts.get("hash").and_then(Value::as_str).unwrap_or("sha256") {
         "sha256" => ring::hmac::HMAC_SHA256,
         "sha1" => ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
@@ -597,7 +666,7 @@ pub fn hmac(conn: &Connection, data_dir: &Path, args: &Value, real: bool) -> Res
     Ok(json!(if real { signed } else { TRIAL.to_string() }))
 }
 
-/// `pkcs1` (the default: 支付宝 RSA2, 微信支付) or `pss`, with `sha256` (the default), `sha384` or `sha512`.
+/// `pkcs1` (the default: Alipay RSA2, WeChat Pay) or `pss`, with `sha256` (the default), `sha384` or `sha512`.
 fn padding(opts: &Value) -> Result<(&'static str, &'static str), String> {
     let hash = match opts.get("hash").and_then(Value::as_str).unwrap_or("sha256") {
         "sha256" => "sha256",
@@ -678,5 +747,31 @@ mod tests {
         std::fs::create_dir_all(&other).unwrap();
         assert!(open(&other, "sms:secret", &sealed).unwrap_err().contains("重新填"), "another server's key does not open it");
         let _ = (std::fs::remove_dir_all(&dir), std::fs::remove_dir_all(&other));
+    }
+
+    #[test]
+    fn a_key_sealed_before_keys_were_bound_to_hosts_is_bound_to_the_host_it_has() {
+        let dir = std::env::temp_dir().join(format!("hc-bind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = crate::store::setup(Connection::open_in_memory().unwrap()).unwrap();
+        let old = |name: &str| {
+            let sealed = seal(&dir, &format!("{name}:secret"), "sk-123456").unwrap();
+            conn.execute("INSERT INTO services(name, base, auth, secret) VALUES (?1, 'https://sms.example.com', 'bearer', ?2)", params![name, sealed]).unwrap();
+        };
+        let opens = |name: &str| call(&conn, &dir, &json!([name, "/send", {}]), false);
+        old("sms");
+        assert!(opens("sms").unwrap_err().contains("重新填"), "not until it is bound");
+        bind_keys(&conn, &dir, None).unwrap();
+        opens("sms").unwrap();
+        // After a restore: only a service that was here before it, going where it went, keeps such a key.
+        old("pay");
+        old("maps");
+        conn.execute("UPDATE services SET base = 'https://elsewhere.example.com' WHERE name = 'maps'", []).unwrap();
+        let before = vec![("pay".to_string(), "https://sms.example.com".to_string()), ("maps".to_string(), "https://sms.example.com".to_string())];
+        bind_keys(&conn, &dir, Some(&before)).unwrap();
+        opens("pay").unwrap();
+        let gone: Option<String> = conn.query_row("SELECT secret FROM services WHERE name = 'maps'", [], |r| r.get(0)).unwrap();
+        assert_eq!(gone, None, "an old key is not sent to a new address");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

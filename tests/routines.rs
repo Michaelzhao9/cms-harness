@@ -39,7 +39,7 @@ fn one_whose_admin_is_gone_cannot_go_live() {
 #[test]
 fn a_key_cannot_set_one() {
     let app = app();
-    let key = cms_harness::auth::Actor { name: "key:agent".into(), scopes: builder().scopes, admin: false };
+    let key = cms_harness::auth::Actor { name: "key:agent".into(), scopes: builder().scopes, admin: false, ends: None };
     assert!(err(&app, &key, "set_routine", daily(json!({}))).contains("管理员"));
 }
 

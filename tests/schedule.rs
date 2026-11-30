@@ -36,7 +36,7 @@ fn a_due_schedule_publishes_as_the_person_who_set_it() {
     let app = app();
     let id = draft(&app);
     cms_harness::auth::create_admin(&app.conn(), "ed@test", "editor", Some("secret-pass")).unwrap();
-    let ed = cms_harness::auth::Actor { name: "ed@test".into(), scopes: cms_harness::auth::role_scopes("editor"), admin: true };
+    let ed = cms_harness::auth::Actor { name: "ed@test".into(), scopes: cms_harness::auth::role_scopes("editor"), admin: true, ends: None };
     let hour = sql_time(&app, "+1 hour");
     let later = schedule::create(&app.conn(), &ed, &hour, Some(vec![format!("record:{id}")]), "周一上线").unwrap();
     assert_eq!(schedule::run_due(&app.conn()).unwrap(), 0, "not yet");
@@ -59,11 +59,11 @@ fn failures_and_cancellations_publish_nothing() {
     let hour = sql_time(&app, "+1 hour");
     assert!(schedule::create(&app.conn(), &reader(), &hour, None, "x").unwrap_err().contains("没有发布权限"));
     cms_harness::auth::create_admin(&app.conn(), "gone@test", "builder", Some("secret-pass")).unwrap();
-    let gone = cms_harness::auth::Actor { name: "gone@test".into(), scopes: cms_harness::auth::role_scopes("builder"), admin: true };
+    let gone = cms_harness::auth::Actor { name: "gone@test".into(), scopes: cms_harness::auth::role_scopes("builder"), admin: true, ends: None };
     let a = schedule::create(&app.conn(), &gone, &hour, None, "x").unwrap();
     let b = schedule::create(&app.conn(), &builder(), &hour, None, "x").unwrap();
-    schedule::cancel(&app.conn(), b).unwrap();
-    assert!(schedule::cancel(&app.conn(), b).is_err(), "only once");
+    schedule::cancel(&app.conn(), &builder(), b).unwrap();
+    assert!(schedule::cancel(&app.conn(), &builder(), b).is_err(), "only once");
     app.conn().execute("DELETE FROM admins WHERE email = 'gone@test'", []).unwrap();
     app.conn().execute("UPDATE schedules SET at = datetime('now', '-1 second')", []).unwrap();
     assert_eq!(schedule::run_due(&app.conn()).unwrap(), 1);
@@ -104,4 +104,20 @@ async fn the_publish_page_schedules_lists_and_cancels() {
     // Agents with a publish key can.
     let r = ok(&app, &builder(), "schedule_publish", json!({ "at": at, "note": "agent", "tz_offset_minutes": 0 }));
     assert!(r["id"].as_i64().is_some());
+}
+
+#[test]
+fn a_revoked_keys_schedules_do_not_wait_for_a_key_of_the_same_name() {
+    use cms_harness::auth::{actor_from_key, create_key, revoke_key, role_scopes};
+    let app = app();
+    let id = draft(&app);
+    let secret = create_key(&app.conn(), "bot", &role_scopes("editor")).unwrap(); // one connection at a time
+    let bot = actor_from_key(&app.conn(), &secret).unwrap();
+    let at = sql_time(&app, "+1 hour");
+    let waiting = schedule::create(&app.conn(), &bot, &at, Some(vec![format!("record:{id}")]), "周一上线").unwrap();
+    // The key leaked: it is revoked, and a new one takes its name, as the settings page offers.
+    let key_id: i64 = app.conn().query_row("SELECT id FROM api_keys WHERE name = 'bot'", [], |r| r.get(0)).unwrap();
+    revoke_key(&app.conn(), key_id).unwrap();
+    create_key(&app.conn(), "bot", &role_scopes("builder")).unwrap();
+    assert_eq!(status(&app, waiting).0, "cancelled", "what the old key left waiting is not the new key's to run");
 }

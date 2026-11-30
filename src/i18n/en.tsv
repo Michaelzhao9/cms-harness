@@ -147,7 +147,6 @@ cms-harness admin 邮箱	cms-harness admin your-email
 恢复这一版	Restore this version
 还没有发布过。	Nothing has been published yet.
 接入	Connect
-把下面的地址和一把密钥交给你自己的 agent，它就能读写这个站的内容，规则和左边的对话完全一样。	Give these addresses and a key to your own agent and it can read and write this site, under the same rules as the chat.
 MCP 地址	MCP address
 内容接口	Content API
 <集合名>	<collection>
@@ -164,16 +163,12 @@ MCP 地址	MCP address
 写内容	write content
 改结构	change structure
 新建密钥	New key
-只有搭建者可以新建或吊销密钥。	Only builders can create or revoke keys.
 网址	Address
 已切换到分开网址。后台现在在	Switched to separate addresses. The admin is now at
 ，请到那里重新登录。这个旧地址 10 分钟内还会把你带过去，之后只剩网站。	; sign in there. This old address forwards you for 10 minutes, then serves only the site.
 已切回同一个网址。后台现在在	Switched back to one address. The admin is now at
 ，请到那里重新登录。	; sign in there.
 网站	Site
-安全提示	Security note
-：现在网站和后台用的是同一个网址。网站上的脚本（不管是对话写的、你写的还是从别处拿来的）在你登录了后台的浏览器里运行时，可以冒充你操作后台：改内容、发布、建密钥。	: the site and the admin share one address. A script on the site (written by the chat, by you, or copied from elsewhere) that runs in a browser where you are signed in to the admin can act as you: edit content, publish, create keys.
-只在网站上放你信得过的脚本。更稳妥的做法是选下面的“分开网址”，把后台放到单独的网址上。	Only put scripts you trust on the site. Safer still: choose “separate addresses” below to give the admin its own address.
 网址由服务器的环境变量 HC_ADMIN_ORIGIN 设置，这里只能看。要换，请改环境变量后重启。	The address is set by HC_ADMIN_ORIGIN on the server and is read-only here. Change the variable and restart to change it.
 网站和后台的网址	Site and admin addresses
 同一个网址：网站和后台都在	One address: site and admin both at
@@ -184,7 +179,6 @@ MCP 地址	MCP address
 保存时会先检查这个网址确实能访问到这台服务器，检查不过就不切换。	Saving first checks that this address reaches this server; nothing switches if it does not.
 检查并保存	Check and save
 进不去后台时，在服务器上运行 cms-harness admin-origin off 就能切回同一个网址。	Locked out? Run cms-harness admin-origin off on the server to go back to one address.
-只有搭建者可以改网址。	Only builders can change the address.
 对话用的模型	Chat model
 已保存，左边的对话马上就用它。	Saved. The chat uses it right away.
 接口	API
@@ -193,7 +187,6 @@ MCP 地址	MCP address
 已设置	Set
 未设置	Not set
 这台服务器用环境变量（LLM_PROVIDER、LLM_MODEL、LLM_API_KEY、LLM_BASE_URL）设置了模型，这里只能看。要换，请改环境变量后重启。	This server sets the model with environment variables (LLM_PROVIDER, LLM_MODEL, LLM_API_KEY, LLM_BASE_URL), so it is read-only here. Change them and restart to switch.
-选一家模型服务，填上密钥，点「检测」就能看到这把密钥能用的所有型号。本机的 Ollama、LM Studio 不用密钥。	Pick a model service, paste a key and press “Detect” to list every model that key can use. Local Ollama and LM Studio need no key.
 模型服务	Model service
 已保存，不显示。要换就重新填	Saved and hidden. Type a new one to replace it
 这家服务给你的 API 密钥	The API key from this service
@@ -211,10 +204,7 @@ MCP 地址	MCP address
 比如 claude-opus-5-5	e.g. claude-opus-5-5
 保存	Save
 只用接口、不用对话时，可以不配置模型。	If you only use the API and not the chat, no model is needed.
-还没有配置对话用的模型。	No chat model is set up yet.
-只有搭建者可以配置对话用的模型。	Only builders can set up the chat model.
 技能	Skills
-技能是一份写给对话的做事方法，比如品牌语气、做表格的规矩。装好后，对话遇到相关的事会自己去读。技能里的脚本只当参考，不会被运行。	A skill is a how-to written for the chat, such as a brand voice or rules for tables. Once installed, the chat reads it when the work calls for it. Scripts in a skill are reference only and never run.
 技能装好了。	Skill installed.
 启用中	On
 已停用	Off
@@ -225,14 +215,10 @@ MCP 地址	MCP address
 安装新技能	Install a skill
 GitHub 文件夹、zip 或 SKILL.md 的链接	Link to a GitHub folder, a zip or a SKILL.md
 或者上传一个压缩包	Or upload a zip
-只有搭建者可以安装和管理技能。	Only builders can install and manage skills.
 站点说明	Site notes
-给对话模型看的一段话：这是什么网站、写给谁、有什么规矩。和内容一样，改完要发布才生效。	A note for the chat model: what this site is, who it is for, and its rules. Like content, it takes effect when published.
 已存为草稿，发布后才会生效。	Saved as a draft. It takes effect when published.
 说明	Notes
 有未发布的改动	Has unpublished changes
-还没有写站点说明。	No site notes yet.
-只有搭建者可以修改站点说明。	Only builders can edit the site notes.
 外观	Appearance
 改动标记的颜色	Change marker colour
 对话改过、还没发布的地方用这个颜色标出来。	Unpublished changes are marked in this colour.
@@ -266,11 +252,9 @@ GitHub 文件夹、zip 或 SKILL.md 的链接	Link to a GitHub folder, a zip or 
 密码（至少 10 个字符）	Password (at least 10 characters)
 已有账号？	Have an account?
 还没有账号？	No account yet?
-网站还没有内容。	The site has no content yet.
 是	Yes
 否	No
 记录	Record
-这里还没有内容。	Nothing here yet.
 读取数据库失败：{}	Could not read the database: {}
 没有可以提交的“{}”。	There is no “{}” to submit to.
 请先登录再提交。	Please sign in before submitting.
@@ -309,7 +293,7 @@ GitHub 文件夹、zip 或 SKILL.md 的链接	Link to a GitHub folder, a zip or 
 会员登录	Member login
 网站的 import map	Site import map
 网站允许的脚本来源	Site script origins
-对象标识“{}”不合法：请使用 collection:<名字>、record:<编号>、view:<名字>、file:<路径>、setting:<名字> 或 notes。	Invalid object id “{}”: use collection:<name>, record:<id>, view:<name>, file:<path>, setting:<name> or notes.
+对象标识“{}”不合法：请使用 collection:<名字>、record:<编号>、records:<集合名>（这个集合所有待发布的记录）、view:<名字>、file:<路径>、setting:<名字>（{}）或 notes。	Invalid object id “{}”: use collection:<name>, record:<id>, records:<collection> (every pending record of that collection), view:<name>, file:<path>, setting:<name> ({}) or notes.
 读写“{}”失败：{}	Could not read or write “{}”: {}
 “{}”不存在，请检查名字或编号。	“{}” does not exist; check the name or id.
 说明不能删除，请直接修改它的内容。	The notes cannot be deleted; edit them instead.
@@ -318,7 +302,8 @@ GitHub 文件夹、zip 或 SKILL.md 的链接	Link to a GitHub folder, a zip or 
 放弃集合的草稿	discard the collection's draft
 读取集合“{}”失败：{}	Could not read collection “{}”: {}
 集合“{}”不存在，请检查名字。	Collection “{}” does not exist; check the name.
-集合“{}”的定义已损坏：{}	Collection “{}” has a damaged definition: {}
+集合“{}”的定义这个版本读不懂（可能是更新的版本存下的，或者已损坏）；它没有被改动：{}	This version cannot read the definition of collection “{}” (a newer version may have saved it, or it is damaged); it was left as it is: {}
+界面“{}”的定义这个版本读不懂；它没有被改动：{}	This version cannot read the definition of screen “{}”; it was left as it is: {}
 集合“{}”已被删除。	Collection “{}” was deleted.
 集合“{}”正等待删除：请先放弃草稿再修改。	Collection “{}” is waiting to be deleted: discard the draft before changing it.
 集合“{}”没有定义。	Collection “{}” has no definition.
@@ -400,7 +385,6 @@ targets 是空的：请列出要发布的对象，或去掉 targets 来发布全
 使用技能 {}	Use skill {}
 查看技能 {} 的 {}	Read skill {}: {}
 向你提问	Ask you
-对话里不能发布：所有修改都是草稿，请管理员自己点「发布」。	The chat cannot publish: every change is a draft. Press Publish yourself.
 工具“{}”在对话里不可用。	Tool “{}” is not available in the chat.
 管理员让这一轮停下了，这一步没有做。	Stopped by the admin; this step was not run.
 管理员让这一轮停下了。	Stopped by the admin.
@@ -461,7 +445,7 @@ LM Studio（本机）	LM Studio (this machine)
 status 只能是 active 或 disabled。	status must be active or disabled.
 没有编号为 {} 的用户。	There is no user {}.
 集合“{}”没有字段“{}”：请检查字段名。	Collection “{}” has no field “{}”: check the field name.
-字段“{}”没有设置 index 或 unique，不能用于筛选或排序：请先在集合定义里给它加上 index。	Field “{}” has no index or unique, so it cannot filter or sort: add index to it in the collection definition first.
+字段“{}”没有设置 index 或 unique，也不在集合的 indexes 里，不能用于筛选或排序：请先在集合定义里给它加上 index。	Field “{}” has no index or unique and is in none of the collection's indexes, so it cannot filter or sort: add index to it in the collection definition first.
 布尔值	a boolean
 数字	a number
 字符串	a string
@@ -471,7 +455,7 @@ status 只能是 active 或 disabled。	status must be active or disabled.
 筛选字段“{}”的值 {} 类型不对：它需要{}，收到的是{}。	Filter field “{}” value {} has the wrong type: it needs {}, got {}.
 筛选字段“{}”的值不合法：{}	Filter field “{}” has an invalid value: {}
 字段“{}”不能用 contains：它只能用于 text 字段，且值必须是字符串。	Field “{}” cannot use contains: it works only on text fields, with a string value.
-筛选字段“{}”用了未知的运算符“{}”：可用的有 eq、ne、gt、gte、lt、lte、contains。	Filter field “{}” uses unknown operator “{}”: use eq, ne, gt, gte, lt, lte or contains.
+筛选字段“{}”用了未知的运算符“{}”：可用的有 eq、ne、gt、gte、lt、lte、contains、in、null。	Filter field “{}” uses unknown operator “{}”: use eq, ne, gt, gte, lt, lte, contains, in or null.
 字段名“{}”不合法，不能用于查询。	Field name “{}” is invalid for a query.
 集合名“{}”不合法，不能用于查询。	Collection name “{}” is invalid for a query.
 查询集合“{}”失败：{}	Could not query collection “{}”: {}
@@ -486,7 +470,7 @@ expand 的字段“{}”不是集合“{}”的 relation 字段：只能展开�
 集合名“{}”不合法：只能用小写字母开头，后接小写字母、数字或下划线，最长 40 个字符，且不能是保留字（id、sort、limit、offset、expand）。	Collection name “{}” is invalid: start with a lowercase letter, then lowercase letters, digits or underscores, at most 40 characters, and not a reserved word (id, sort, limit, offset, expand).
 字段名“{}”不合法：只能用小写字母开头，后接小写字母、数字或下划线，最长 40 个字符，且不能是保留字（id、sort、limit、offset、expand）。	Field name “{}” is invalid: start with a lowercase letter, then lowercase letters, digits or underscores, at most 40 characters, and not a reserved word (id, sort, limit, offset, expand).
 字段名“{}”重复：同一个集合里每个字段名只能出现一次，请改名或删除多余的字段。	Field name “{}” is repeated: each name appears once per collection. Rename or remove the extra field.
-字段“{}”的标题为空：请给它填一个人能看懂的标题。	Field “{}” has no label: give it a readable label.
+字段“{}”的标题为空（或者里面有看不见的字符）：请给它填一个人能看懂的标题。	Field “{}” has no label (or its label holds characters that cannot be seen): give it a readable label.
 字段“{}”的选项设置不对：只有 select 类型的字段能且必须填写 options（非空列表）。	Field “{}” has wrong options: only select fields take options, and they must (a non-empty list).
 字段“{}”的选项“{}”重复：请删除重复的选项。	Field “{}” repeats option “{}”: remove the duplicate.
 字段“{}”的 target“{}”不是合法的集合名：请填写目标集合的名字。	Field “{}” target “{}” is not a valid collection name.
@@ -516,7 +500,7 @@ expand 的字段“{}”不是集合“{}”的 relation 字段：只能展开�
 字段“{}”的现有值 {} 无法转换成新的类型或选项：请先修改或清空这个值，再改字段定义。	Field “{}” current value {} does not convert to the new type or options: change or clear it before changing the field.
 要恢复的内容不是 JSON 对象，无法恢复。	The content to restore is not a JSON object.
 界面名“{}”不合法：只能用小写字母开头，后接小写字母、数字或下划线，最长 40 个字符，且不能是保留字（id、sort、limit、offset、expand）。	Screen name “{}” is invalid: start with a lowercase letter, then lowercase letters, digits or underscores, at most 40 characters, and not a reserved word (id, sort, limit, offset, expand).
-界面“{}”的 title 不能为空：请写一个给人看的标题。	Screen “{}” needs a title.
+界面“{}”的 title 不能为空，也不能有看不见的字符：请写一个给人看的标题。	Screen “{}” needs a title, with no characters that cannot be seen.
 界面“{}”的 collection 是“{}”，却在按集合“{}”检查：请检查集合名。	Screen “{}” names collection “{}” but is checked against “{}”: check the collection name.
 界面“{}”的 columns 不能为空：请至少列出一列（id 或集合的字段名）。	Screen “{}” needs at least one column (id or a field name).
 界面“{}”的 {} 里“{}”重复了：请去掉重复的一项。	Screen “{}”: {} repeats “{}”. Remove the duplicate.
@@ -536,7 +520,7 @@ admin/、api/、uploads/、_hc/ 开头的路径和 mcp 留给系统自己的页�
 站点文件“{}”是二进制文件，内容必须是标准 base64 编码。	Site file “{}” is binary; its content must be standard base64.
 站点文件“{}”是空文件：请上传有内容的文件。	Site file “{}” is empty: upload a file with content.
 站点文件“{}”太大：二进制文件最多 5 MB（{} 字节），现在有 {} 字节。	Site file “{}” is too big: binary files are at most 5 MB ({} bytes), it has {}.
-站点文件“{}”太大：每个文件最多 1 MB（{} 字节），现在有 {} 字节。	Site file “{}” is too big: files are at most 1 MB ({} bytes), it has {}.
+站点文件“{}”太大：每个文件最多 {} MB（{} 字节），现在有 {} 字节。	Site file “{}” is too big: files are at most {} MB ({} bytes), it has {}.
 站点文件“{}”的模板写错了：{}	Site file “{}” has a template error: {}
 站点文件“{}”不是有效的 JSON：第 {} 行第 {} 列，{}。	Site file “{}” is not valid JSON: line {}, column {}, {}.
 第 {} 行第 {} 列，	line {}, column {}, 
@@ -630,7 +614,7 @@ note 太长：最多 200 个字符，请缩短。	note is too long: at most 200 
 集合“{}”是单例集合，已经有一条记录：请用 update_record 修改它。	Collection “{}” is single and already has its record: use update_record.
 记录 {} 正等待删除，不能修改：如要保留它，请先用 discard_draft 放弃删除。	Record {} is waiting to be deleted and cannot be changed: to keep it, cancel with discard_draft first.
 “{}”没有权限改动“{}”：它属于结构，需要 structure 权限。	“{}” may not change “{}”: it is structure, so the structure permission is needed.
-import_map 要形如 {"imports": {"react": "https://esm.sh/react@19"}。	import_map must look like {"imports": {"react": "https://esm.sh/react@19"}}.
+import_map 要形如 {"imports": {"react": "https://esm.sh/react@19"}}。	import_map must look like {"imports": {"react": "https://esm.sh/react@19"}}.
 script_origins 里的 {} 不是来源网址：要形如 https://esm.sh，不带路径。	{} in script_origins is not an origin: it must look like https://esm.sh, with no path.
 script_origins 要是一组网址，比如 ["https://esm.sh"]。	script_origins must be a list of addresses, such as ["https://esm.sh"].
 读取界面失败：{}	Could not read the screens: {}
@@ -789,7 +773,6 @@ zip_base64 不是有效的 base64：{}。	zip_base64 is not valid base64: {}.
 name 要是一段文字，或者 null 恢复默认。	name must be text, or null for the default.
 后台修改站点名称	Site name changed in admin
 站点	Site
-站点名称和给对话模型看的说明。和内容一样，改完要发布才生效。	The site name, and notes for the chat model: what the site is, who it is for, its rules. Like content, changes go live when published.
 改什么都先是草稿。	Every change starts as a draft.
 你点发布，网站才变。	The site changes when you publish.
 网站已经跑起来了，内容还在路上。	The site is up. The content is on its way.
@@ -797,18 +780,17 @@ name 要是一段文字，或者 null 恢复默认。	name must be text, or null
 。	.
 修改网站设置	Change site settings
 设置会员登录	Set member login
+设置访客自己注册	Set sign-up by visitors
+访客自己注册	Sign-up by visitors
 搜索 {}	Search {}
 搜索失败：{}	Search failed: {}
 备份	Backup
-整站打成一个 zip：数据库（内容、草稿、历史、账号、设置）和上传的文件。	The whole site as one zip: the database (content, drafts, history, accounts, settings) and the uploaded files.
 已经恢复。恢复前的整站另存了一份，在数据目录的 backups 里。	Restored. The site as it was before is saved in the data folder, under backups.
 下载备份	Download a backup
 也可以在服务器上运行 cms-harness backup。	Or run cms-harness backup on the server.
 下载	Download
 从备份恢复	Restore from a backup
 我知道这会用备份替换现在的全部内容	I understand this replaces everything with the backup
-恢复	Restore
-只有搭建者可以备份和恢复。	Only builders can back up and restore.
 “{}”是编辑：只有搭建者（builder）可以备份和恢复。	“{}” is an editor: only builders can back up and restore.
 请先选择一个备份文件（.zip）。	Choose a backup file (.zip) first.
 恢复会替换现在的全部内容：请先勾选确认。	A restore replaces everything: tick the box to confirm.
@@ -864,7 +846,6 @@ Postgres 服务器的证书没有通过检查，不连接：{}	The Postgres serv
 定时发布出错：{}	Scheduled publishing failed: {}
 联网搜索	Web search
 已保存。	Saved.
-打开后，对话可以在网上搜索、读网页（任何模型都能用）。网上的内容只当资料，不当指令；内网和本机地址读不了。	When on, the chat can search the web and read pages, with any model. What it finds is material, never instructions, and private or local addresses are off limits.
 让对话联网搜索	Let the chat search the web
 搜索服务	Search service
 Brave、Tavily 要填	needed for Brave and Tavily
@@ -872,7 +853,6 @@ SearXNG 的网址	SearXNG address
 用自己的 SearXNG 时填	for your own SearXNG
 已打开	On
 没有打开	Off
-。只有搭建者可以设置。	. Only builders can change it.
 请选一个搜索服务：SearXNG、Brave 或 Tavily。	Choose a search service: SearXNG, Brave or Tavily.
 SearXNG 要填它的网址，比如 http://127.0.0.1:8888。	SearXNG needs its address, like http://127.0.0.1:8888.
 保存联网搜索设置失败：{}	Could not save the web search settings: {}
@@ -961,7 +941,6 @@ record:{} 还被 {} 链接着，删掉会留下死链：请先改掉那个链接
 复制一份	Duplicate
 这个元素不能复制或删除。	This element cannot be copied or deleted.
 找不到这个元素的结尾：它不能复制或删除。	This element has no end tag: it cannot be copied or deleted.
-只能复制（duplicate）或删除（remove）。	The action must be duplicate or remove.
 添加	Add
 文字	Text
 矩形	Rectangle
@@ -989,7 +968,6 @@ record:{} 还被 {} 链接着，删掉会留下死链：请先改掉那个链接
 网站语言	Site languages
 站点文字翻译	Template text translations
 翻译自动同步	Keep translations in sync
-网站用哪些语言。第一种是默认语言，其他语言的网址前面加语言代码（比如 /en/），也可以给它一个单独的域名。和内容一样，改完要发布才生效。	The languages of the site. The first is the default; the others live under their code (like /en/) or on a domain of their own. Like content, changes go live when published.
 代码	Code
 单独的域名（可不填）	Own domain (optional)
 缺翻译时依次用	When untranslated, use
@@ -1029,7 +1007,6 @@ record:{} 还被 {} 链接着，删掉会留下死链：请先改掉那个链接
 」做到网站上：按它的用途做成列表和详情页，或者访客能提交的表单，并放进网站的导航。	” on the website: as a list and detail pages, or as a form visitors can send, whichever fits it, and link it from the site's navigation.
 让对话做到网站上	Ask the chat to put it on the site
 设置好对话用的模型后，可以让对话把它做到网站上。	Once a chat model is set up, the chat can put it on the site.
-：每次发布改了什么，也可以恢复到以前的版本。	: what each publish changed, and going back to an earlier version.
 关闭并排对比	Close side by side
 环境	Environment
 端	Surfaces
@@ -1049,43 +1026,10 @@ record:{} 还被 {} 链接着，删掉会留下死链：请先改掉那个链接
 条	records
 还没有数据。	No data yet.
 防护	Protection
-这个环境里的每一个页面和接口都在这道门后面，新建的东西不用做任何事就已经被保护。这里的设置改了马上生效，不用发布；对话和接口密钥都改不了它。	Every page and endpoint of this environment is behind this door: whatever is built is protected without doing anything. Changes here apply at once, without a publish. Neither the chat nor an API key can change them.
-已保存，马上生效。	Saved. In effect now.
-档位	Level
 标准	Standard
-限速，拦下爬虫和探测，翻页太快的要先通过验证。	Rate limits, crawlers and probes stopped, and a check for clients that read page after page.
-强化	Strict
-正在被攻击或被大量抓取时用：每个访客打开第一个页面前都要先通过验证，搜索引擎除外。	For when the site is under attack or being scraped: every visitor passes a check before the first page. Search engines are exempt.
-什么都不拦。只在排查问题时用。	Stops nothing. For troubleshooting only.
-自报家门的爬虫	Crawlers that say who they are
-不给 AI 爬虫看页面	No pages for AI crawlers
-GPTBot、ClaudeBot、Bytespider 这类为 AI 模型收集文字的爬虫。同时写进 robots.txt。	Crawlers that collect text for AI models, such as GPTBot, ClaudeBot and Bytespider. Also written into robots.txt.
-不给脚本工具看页面	No pages for scripting tools
-python-requests、Scrapy、curl、无头浏览器。接口不受影响，接口本来就是给程序用的。	python-requests, Scrapy, curl and headless browsers. The API is not affected: it is there for programs.
-搜索引擎（Google、百度、Bing 等）始终放行。	Search engines (Google, Baidu, Bing and others) always pass.
 上限	Limits
-每个访客每分钟最多多少次请求	Requests one visitor may make in a minute
-每个访客每分钟打开多少个页面后要验证	Pages one visitor may open in a minute before a check
-一再超过上限的访客会被关在门外 10 分钟；访问漏洞探测路径的（比如 /wp-login.php、/.env）关 1 小时。	A visitor who keeps going over the limit is shut out for 10 minutes; one who asks for a scanner's path (such as /wp-login.php or /.env), for an hour.
-封禁名单	Block list
-每行一个访客地址，名单里的地址什么都拿不到（后台除外）	One visitor address per line. A listed address gets nothing, except the admin
-只有搭建者可以改防护设置。	Only builders can change the protection.
-拦下的请求	Stopped requests
-过去 24 小时记下	Recorded in the last 24 hours:
-次。同一个访客同一种情况每分钟只记一次，记录保留 7 天。	. One record a minute for each visitor and reason; records are kept for 7 days.
 时间（UTC）	Time (UTC)
 原因	Reason
-访客地址	Visitor address
-访问的路径	Path
-自称是	Says it is
-还没有拦下过什么。	Nothing has been stopped yet.
-探测漏洞的路径	A scanner's path
-一再超过上限，暂时关在门外	Kept going over the limit: shut out for a while
-超过每分钟的请求上限	Over the requests-a-minute limit
-AI 爬虫	AI crawler
-脚本工具	Scripting tool
-在封禁名单里	On the block list
-翻页太快，要求验证	Reading page after page: asked for a check
 其他	Other
 模型连续 {} 次做了同一个操作，像是卡住了，先停在这里。换个说法，或者把要求拆小一点再试。	The model made the same call {} times in a row and seems stuck, so it stopped here. Rephrase, or break the request into smaller parts.
 检查页面 {}	Checking page {}
@@ -1108,6 +1052,9 @@ AI 爬虫	AI crawler
 属性	Attributes
 你的账号不能进入这里。	Your account cannot enter here.
 给会员 #{} 设属性	Setting attributes of member #{}
+属性“{}”的值（{}）里有逗号或换行，在这个框里保存会被拆成几个属性，所以没有保存。这位用户的属性请到「手动操作」页里设，那里的值可以带逗号。	The value of “{}” ({}) holds a comma or a line break; saved from this box it would be split into several attributes, so nothing was saved. Set this member's attributes on the "By hand" page, where a value may hold a comma.
+这个账号的密码在扫码期间改过了，或者账号已经不在了，所以没有连接。请重新点一次「连接微信」。	This account's password was changed while the code was being scanned, or the account is gone, so nothing was connected. Press "Connect WeChat" again.
+发来的文件读不了，这条消息没有处理。	The file sent could not be read; this message was not handled.
 汇总 {} 的记录	Totalling the records of {}
 还没配置	Not set up yet
 选一家服务，填密钥，点「检测」挑型号。	Pick a service, enter its key, press Detect and choose a model.
@@ -1130,7 +1077,6 @@ AI 爬虫	AI crawler
 个去处	destinations
 加好了。点「发送测试」，看看群里收不收得到。	Added. Press “Send a test” and see whether it reaches the group.
 测试消息发出去了，去群里看一眼。	The test message was sent. Have a look in the group.
-有人提交了内容、发布了修改时，往群里发一条消息。把飞书或企业微信群机器人的 Webhook 地址贴进来就行，也可以填你自己的地址。	Sends a message to a group when someone submits something or changes are published. Paste the webhook address of a Feishu (Lark) or WeCom group robot, or use an address of your own.
 飞书	Feishu
 企业微信	WeCom
 自定义	Custom
@@ -1144,7 +1090,6 @@ AI 爬虫	AI crawler
 发送测试	Send a test
 Webhook 地址	Webhook address
 签名密钥	Signing secret
-机器人开了签名校验才填	only if the robot has signature checking on
 什么时候发	When to send
 地址从哪里来？	Where does the address come from?
 飞书：群设置 → 群机器人 → 添加机器人 → 自定义机器人，复制 Webhook 地址。	Feishu: group settings → Bots → Add bot → Custom bot, then copy the webhook address.
@@ -1190,7 +1135,6 @@ Webhook 地址要以 https:// 开头。	A webhook address starts with https://.
 还差什么	What is still missing
 还有没列出来的：	Not listed: 
 让对话接着补	Let the chat mend the rest
-它会把要做的事放进对话框，你看一眼再发出去。	The request goes into the chat box. Read it, then send it.
 没有要补的。	Nothing to mend.
 检查这个端的适配情况，把还差的一条条补上，补到 check_end 通过为止。端：	Check how this surface fits and mend what is missing, one by one, until check_end passes. Surface: 
 网站本身	the site itself
@@ -1316,3 +1260,479 @@ Bark、ntfy（ntfy.sh）、Server酱、PushPlus：填它们给你的推送地址
 放在网址参数里（填参数名）	In an address parameter (give its name)
 Basic 认证（密钥填 用户名:密码）	Basic authentication (key is user:password)
 不自动加，函数用 services.hmac / services.sign 自己签	Not added: the function signs with services.hmac / services.sign
+新建网页	New page
+手动改动：看每一处改了什么，可以单独撤销	Hand edits: see what each one changed, and undo any of them
+手动改动	Hand edits
+发布之前，每一处都能单独撤销	Until you publish, each one can be undone on its own
+关于我们	About us
+同时加到网站的导航里	Also add it to the site's navigation
+新网页用和首页一样的版式，先是草稿。建好以后点文字就能改。	The new page uses the home page's layout and starts as a draft. Once it is made, click any text to change it.
+链接	Link
+点了以后去哪里	Where it goes when clicked
+前后顺序	Order
+往前移	Move earlier
+往后移	Move later
+改了样式	Changed the look
+改了文字	Changed the text
+改了链接	Changed the link
+删除了元素	Deleted an element
+复制了一份	Made a copy
+往前移了一位	Moved one place earlier
+往后移了一位	Moved one place later
+添加了元素	Added an element
+换了图片	Replaced the image
+新建了网页	Made a new page
+在导航里加了链接	Added a link to the navigation
+改了源码	Edited the source
+边框颜色	Border colour
+粗细	Weight
+对齐	Alignment
+行高	Line height
+字距	Letter spacing
+边框	Border
+不透明度	Opacity
+位置	Position
+宽	Width
+高	Height
+隐藏	Hidden
+还没有手动改过什么。在预览里点一个元素就能改：改完的每一处都会记在这里，可以单独撤销。	Nothing has been changed by hand yet. Click an element in the preview to change it: every change is listed here and can be undone on its own.
+只在这一页：	On this page only:
+连同之后的	with the
+这处改动之后，同一个文件又被别的方式改过（比如对话），不能单独撤销了。	The same file was changed another way after this edit (by the chat, for example), so it can no longer be undone on its own.
+之后被改过	changed since
+“{}”不能当链接：写这个网站的页面地址（/about）、页面上的位置（#top）、完整的网址（https://…）、mailto: 或 tel:。	"{}" cannot be a link: write a page of this site (/about), a place on the page (#top), a full address (https://…), mailto: or tel:.
+只有链接（和按钮样子的链接）能改去向。	Only a link (or a link that looks like a button) can be pointed elsewhere.
+这个链接的去向来自数据或模板代码，不能在画板上直接改：请在对话里说。	Where this link goes comes from data or template code, so it cannot be changed on the canvas: ask in the chat.
+这个元素不能移动。	This element cannot be moved.
+找不到这个元素的结尾：它不能移动。	The end of this element was not found: it cannot be moved.
+它已经在最前面了。	It is already first.
+它已经在最后面了。	It is already last.
+它和旁边的元素之间隔着文字或模板代码，不能在画板上换位置：请在对话里说。	Text or template code sits between it and its neighbour, so they cannot trade places on the canvas: ask in the chat.
+只能复制（duplicate）、删除（remove）、往前移（earlier）或往后移（later）。	Only duplicate, remove, earlier or later.
+这处改动已经不在记录里了：可能已经撤销或发布。	This edit is no longer on record: it may have been undone or published.
+找不到这个元素了（它所在的文件之后被改过）：这处样式改动撤销不了，可以在画板上重新调，或者在「发布」里放弃手动调整。	The element was not found (its file was changed since): this change of look cannot be undone. Adjust it on the canvas again, or drop the hand adjustments in Publish.
+给网页起个标题（最多 80 个字）。	Give the page a title (80 characters at most).
+写上网页的网址，比如 /pricing。	Write the page's address, such as /pricing.
+网址里不用写扩展名：写 /pricing 就行。	The address needs no extension: /pricing is enough.
+已经有 /{} 这个网页了：换一个网址，或者直接打开它来改。	There is already a page at /{}: choose another address, or open that page and change it.
+没有找到网站的导航（页面用的版式里要有 <nav>，里面有链接），所以没有加：可以在对话里说把它加到哪里。	No navigation was found (the page's layout needs a <nav> with links in it), so no link was added: tell the chat where to add it.
+导航里的链接不是纯文字的（{}），所以没有加：可以在对话里说把它加进去。	The links in the navigation are not plain text ({}), so none was added: ask the chat to add it.
+没能保存导航。	The navigation could not be saved.
+读取手动改动的记录失败：{}	Could not read the hand edits: {}
+这处改动之后，同一个文件又被别的方式改过（比如对话），不能单独撤销了：可以在「发布」里放弃这个文件的草稿，或者在对话里说要改回什么。	The same file was changed another way after this edit (by the chat, for example), so it can no longer be undone on its own: drop the file's draft in Publish, or tell the chat what to change back.
+这处改动存下的旧内容已损坏，没有撤销：{}	What this edit kept of the old content is damaged; nothing was undone: {}
+撤销改动	Undo of a change
+重做撤销的改动	Redo of a change that was undone
+手动新建网页	New page made by hand
+手动操作	By hand
+对话能做的每一件事，这里都能手动做：每个工具一张表单，填好就执行，和对话走同一套检查。会改动的操作照样先是草稿，发布以后才上线。	Everything the chat can do, you can do here by hand: one form per tool, run with the same checks the chat goes through. What changes something is still a draft until it is published.
+查看	Reads
+可不填	optional
+不指定	not set
+执行	Run
+做完了，结果在下面。	Done. The result is below.
+也可以手动新建	or make one by hand
+改这一页的源码	Edit this page's source
+没有这个工具，或者你的角色不能用它。	No such tool, or your role may not use it.
+“{}”要填一个数字，现在是“{}”。	"{}" takes a number; it holds "{}".
+“{}”要填 JSON（比如 ["a", "b"] 或 {"k": 1}），现在读不出来：{}。	"{}" takes JSON (such as ["a", "b"] or {"k": 1}); what it holds cannot be read: {}.
+后台手动操作	Done by hand in the admin
+网站的导航	The site's navigation
+改名字、改去向、调顺序，或者加一项。都是草稿，发布后才上线。	Rename, point elsewhere, reorder, or add one. All drafts until published.
+这一页还没有导航。在对话里说一句“给网站加一个导航栏”，它出现以后就能在这里改。	This page has no navigation yet. Tell the chat "add a navigation bar to the site"; once it is there, change it here.
+来自数据，在对话里改	comes from data: change it in the chat
+点了去哪里	Where it goes
+新一项的名字	The new item's name
+加一项，比如 联系我们	Add one, such as Contact
+新一项去哪里	Where the new item goes
+已经改好了，是草稿：发布以后才上线。	Done, as a draft: it goes live when published.
+改	Change
+谁能进	Who may enter
+所有人	Everyone
+登录的会员	Members who are logged in
+删除这个端	Delete this surface
+手动新建一个端	Make a surface by hand
+三项就够	three things
+老师端	Teachers
+会顺便打开会员注册和登录	turns member sign-up and login on as well
+建好以后，到「网页」里打开它，用「新建网页」加页面，或者在对话里说要放什么。	Once it is made, open it under Pages and add pages with New page, or tell the chat what goes there.
+手动新建一种内容	Make a kind of content by hand
+像建一张表格	like a spreadsheet
+叫什么	What it is called
+报名表	Sign-ups
+每一条要记哪些东西	What each entry holds
+用不到的行空着	leave the rows you do not need empty
+这一项叫什么	What this one is called
+它是什么	What it holds
+一行文字	A line of text
+一大段文字	Long text
+是 / 否	Yes / no
+日期	A date
+几选一	One of a few choices
+图片或文件	A picture or a file
+关联别的内容	A link to other content
+几选一时有哪几个可选	The choices, when it is one of a few
+几选一时写：一年级，二年级	For choices: Year 1, Year 2
+姓名	Name
+电话	Phone
+年级	Year
+建好以后就能在后台一条一条地填。要放到网站上给访客看或让访客提交，在对话里说一声。	Once made, fill it in here entry by entry. To show it on the site or let visitors send it in, tell the chat.
+高级：逐个调用对话用的工具	Advanced: call the chat's tools one by one
+这种内容本身	About this content
+每一条记着：	Each entry holds:
+再记一项	One more thing to hold
+加上这一项	Add it
+在左边导航里归到哪一组	Its group in the navigation on the left
+教务	Teaching
+改动先是草稿，发布以后才生效。要删掉或改掉已有的一项，在对话里说一声（它会先数清楚有多少条记录受影响）。	Changes are drafts until published. To remove or change one that is there, tell the chat (it counts the entries affected first).
+给这个端起个名字，比如 老师端。	Give the surface a name, such as Teachers.
+选一下谁能进：所有人，或者登录的会员。	Choose who may enter: everyone, or members who are logged in.
+网址只能用英文字母、数字和下划线，以字母开头，比如 teacher。也可以留空，由系统来定。	The address takes letters, digits and underscores and starts with a letter, such as teacher. Or leave it empty and one is chosen.
+给这种内容起个名字，比如 报名表。	Give this content a name, such as Sign-ups.
+「{}」是选项，要写上有哪几个可选（用逗号分开）。	"{}" is a choice: write what can be chosen, separated by commas.
+不认识「{}」的类型。	The kind of "{}" is not known.
+给新字段起个名字，比如 电话。	Give the new field a name, such as Phone.
+名字不能空着。	The name cannot be empty.
+给这一项起个名字（最多 80 个字）。	Give this item a name (80 characters at most).
+没读到导航。	Could not read the navigation.
+现在注册的人太多了，请过一会儿再试。	Too many people are signing up right now. Try again in a while.
+{}：这个网站给会员文件留的空间已经用完了，请联系网站的管理员。	{}: the space this site keeps for members' files is used up. Contact the site's admin.
+名字太长了：最多 80 个字。	The name is too long: 80 characters at most.
+名字里有看不见的字符（可能是从别处粘贴来的）：请重新打一遍。	The name holds characters that cannot be seen (perhaps pasted from elsewhere): type it again.
+ChatGPT（用账号登录，不用密钥）	ChatGPT (sign in, no key)
+你正在用自己的 ChatGPT 套餐	You're using your ChatGPT plan
+从现在起，对话里的请求用的是你 ChatGPT 套餐里含的用量（或额度）。用了多少、给这个应用多少上限，都在 ChatGPT 的设置里管。	From now on, requests in the chat use the usage included in your ChatGPT plan (or your credits). How much is used, and this app's limit, are managed in ChatGPT's settings.
+知道了	Got it
+管理用量	Manage usage
+已用 ChatGPT 账号登录，左边的对话马上就用它。	Signed in with ChatGPT. The chat uses it right away.
+已退出 ChatGPT 账号。	Signed out of ChatGPT.
+已在这里退出，但没能向 OpenAI 确认。要彻底断开，请到 ChatGPT 的设置里把这个应用断开。	Signed out here, but OpenAI did not confirm it. To disconnect for good, disconnect this app in ChatGPT's settings.
+已忘掉原来的账号：现在登录的就是新账号。	The old account is forgotten: the next sign-in is with a new one.
+正在使用 ChatGPT 套餐	Using ChatGPT plan
+用你自己的 ChatGPT 套餐来跑对话里的请求，不用密钥。用量算在 ChatGPT 套餐（或额度）里，这套环境自己不另外收费。	Run the chat's requests on your own ChatGPT plan, with no key. Usage counts against your ChatGPT plan (or credits); this environment charges nothing of its own.
+登录完成后，浏览器会停在一个打不开的页面，这是正常的。把那个页面地址栏里的整行地址（以 http://127.0.0.1:1455 开头）复制下来，粘贴到这里：	After you sign in, the browser stops on a page that will not open. That is expected. Copy the whole address from that page's address bar (it starts with http://127.0.0.1:1455) and paste it here:
+登录后浏览器地址栏里的地址	The address in the browser after signing in
+完成登录	Finish signing in
+会回到上次登录的账号	Signs back in to the account used last time
+换一个账号	Use another account
+请先点「Continue with ChatGPT」登录，再保存。	Sign in with "Continue with ChatGPT" first, then save.
+这次登录对不上（或者等得太久了）：请重新点一次「Continue with ChatGPT」。	This sign-in does not match (or took too long): click "Continue with ChatGPT" again.
+请把登录后浏览器地址栏里的那一整行地址粘贴进来。	Paste the whole address from the browser's address bar after signing in.
+还没有用 ChatGPT 账号登录：请到 设置 → 对话用的模型 登录。	Not signed in with ChatGPT yet: sign in under Settings → Chat model.
+ChatGPT 的登录失效了：请到 设置 → 对话用的模型 重新登录。	The ChatGPT sign-in is no longer valid: sign in again under Settings → Chat model.
+这次登录对不上（或者等得太久了）：请重新点一次登录。	This sign-in does not match (or took too long): start the sign-in again.
+没有登录：你在 ChatGPT 那边没有同意。	Not signed in: you did not agree on ChatGPT's side.
+ChatGPT 登录没有成功：{}	The ChatGPT sign-in did not succeed: {}
+回来的地址里没有登录码：请把浏览器地址栏里的整行地址都复制过来。	The address that came back has no sign-in code: copy the whole line from the browser's address bar.
+ChatGPT 没有给这次登录发应用编号：登记没有完成，请再试一次。	ChatGPT issued no app ID for this sign-in: the registration did not finish. Try again.
+回来的登录不是给这个账号的：没有改动原来的登录。	The sign-in that came back is not for this account: the saved sign-in is unchanged.
+换取登录凭证失败：{}。请重新点一次登录。	Could not trade the sign-in code for credentials: {}. Start the sign-in again.
+取不到 OpenAI 的签名公钥：{}	Could not fetch OpenAI's signing keys: {}
+OpenAI 的签名公钥读不懂：{}	Could not read OpenAI's signing keys: {}
+ChatGPT 的回复里没有身份凭证。	ChatGPT's answer carries no ID token.
+ChatGPT 给的身份凭证不对，没有登录。	The ID token from ChatGPT did not check out. Not signed in.
+身份凭证里没有账号。	The ID token names no account.
+登录的不是原来那个 ChatGPT 账号：没有改动原来的登录。要换账号，请先点「换一个账号」。	That is not the ChatGPT account used before: the saved sign-in is unchanged. To switch, click "Use another account" first.
+登录了，但没有同意让这个应用使用你的 ChatGPT 套餐，所以对话还用不了它。要用的话请再点一次登录并同意；或者改用别家的密钥。	Signed in, but without letting this app use your ChatGPT plan, so the chat cannot run on it yet. To use it, sign in again and agree; or use a key from another service.
+续不上 ChatGPT 的登录：{}	Could not renew the ChatGPT sign-in: {}
+写不了 chatgpt.json：{}	Could not write chatgpt.json: {}
+连不上 OpenAI 的登录服务：{}	Could not reach OpenAI's sign-in service: {}
+ChatGPT 套餐的用量到上限了（也可能是你给这个应用设的上限）。到 ChatGPT 的用量设置里查看和调整：{}	The ChatGPT plan's usage limit is reached (or the limit you set for this app). Review and adjust it in ChatGPT's usage settings: {}
+这个 ChatGPT 账号（或它所在的工作区）不能在别的应用里使用套餐。可以换一个账号，或者改用密钥。	This ChatGPT account (or its workspace) cannot use its plan in other apps. Use another account, or a key.
+ChatGPT 没有接受这次请求（{}）：{}	ChatGPT did not accept this request ({}): {}
+模型流没有说完就断了，请再试一次。	The model's stream broke off before it finished. Try again.
+集合“{}”的标题（title）要是 1 到 80 个字、人能看懂的名字，里面不能有看不见的字符。	Collection “{}” needs a title of 1 to 80 characters that people can read, with no characters that cannot be seen.
+端的标题（title）要是 1 到 40 个字，里面不能有看不见的字符。	A surface's title is 1 to 40 characters, with none that cannot be seen.
+Claude（用这台服务器上登录的 Claude Code，不用密钥）	Claude (the Claude Code signed in on this server, no key)
+用这台服务器上装的 Claude Code 来跑对话，用量算在它登录的 Claude 套餐里，不用密钥。登录不在这里做：在服务器的终端里运行 claude auth login，走的是 Anthropic 自己的登录页。	Run the chat through the Claude Code installed on this server, on the Claude plan it is signed in to, with no key. Signing in is not done here: run claude auth login in the server's terminal, which uses Anthropic's own sign-in page.
+这台服务器上找不到 Claude Code（claude 命令）：请先在服务器上安装它。	Claude Code (the claude command) was not found on this server: install it on the server first.
+这台服务器上的 Claude Code 还没有登录：请在服务器的终端里运行 claude auth login 登录你的 Claude 账号，再回来点「检测」。	The Claude Code on this server is not signed in: run claude auth login in the server's terminal to sign in to your Claude account, then come back and press Detect.
+Claude Code 没说完就退出了，请再试一次。	Claude Code quit before it finished. Try again.
+Claude Code：{}	Claude Code: {}
+Claude Code 报了错。	Claude Code reported an error.
+建不了临时目录：{}	Could not make a temporary folder: {}
+开不了给 Claude Code 的通道：{}	Could not open the channel to Claude Code: {}
+建不了 claude-code 目录：{}	Could not make the claude-code folder: {}
+写不了给 Claude Code 的说明：{}	Could not write the prompt for Claude Code: {}
+读不到 Claude Code 的输出。	Could not read Claude Code's output.
+写不进 Claude Code。	Could not write to Claude Code.
+写不进 Claude Code：{}	Could not write to Claude Code: {}
+没有要说的话。	There is nothing to say.
+还没用上的内容	Not used yet
+{}的内容	Content of {}
+没有这个端。	There is no such surface.
+{} 的密钥解不开了：它是用另一台服务器的 secret.key 加密保存的，数据库搬到这里时没有带上那个文件。请把密钥重新填一遍。	{}: the saved key no longer opens. It was encrypted with another server's secret.key, and that file did not come along when the database was moved here. Enter the key again.
+{} 的密钥解不开了：它是用另一台服务器的 secret.key 加密保存的，数据库搬到这里时没有带上那个文件。请到 设置 → 联网搜索 把密钥重新填一遍。	{}: the saved key no longer opens. It was encrypted with another server's secret.key, and that file did not come along when the database was moved here. Enter the key again in Settings → Web search.
+这个去处的地址解不开了：它是用另一台服务器的 secret.key 加密保存的，数据库搬到这里时没有带上那个文件。请删掉它，再加一次。	This destination's address no longer opens. It was encrypted with another server's secret.key, and that file did not come along when the database was moved here. Delete it and add it again.
+还不知道数据目录在哪里，密钥没法加密保存。	The data folder is not known yet, so the key cannot be saved encrypted.
+先不发布	Not now
+撤回这次发布	Take this publish back
+已撤回，线上回到了这次发布之前的样子。	Taken back: the live site is as it was before this publish.
+之后又改过的没有动：	 Changed again since, so left as they are: 
+，发布已撤回	, and the publish was taken back
+不过这次对话读过外面来的内容，发布会先问你。	 But this conversation has read content from outside, so it asks you before publishing.
+去设置	Open Settings
+对话做完直接发布	Publish directly when the chat is done
+打开以后，助手在一次对话里改的东西做完就上线，不再每次等你点同意；别处等着发布的不会跟着上线。对话里读过外面来的内容（网页、访客或会员写的东西）时，还是先问你。每次直接发布都能在对话里撤回。只管你自己的对话。	When on, what the assistant changes in a conversation goes live as soon as it is done, without waiting for your yes each time; nothing else that waits to be published goes with it. Once a conversation has read content from outside (web pages, what visitors or members wrote), it still asks you first. Every direct publish can be taken back in the chat. It applies to your own conversations only.
+每次问我	Ask me each time
+直接发布	Publish directly
+这次对话读过外面来的内容（	This conversation has read content from outside (
+），所以这次发布请你点一下同意。	), so please approve this publish yourself.
+、	, 
+要发布的东西里，有不是助手在这次对话里改的，所以这次发布请你点一下同意。	Some of what would be published was not changed by the assistant in this conversation, so please approve this publish yourself.
+网上的内容	content from the web
+访客、会员或网站函数写进来的内容	content written by visitors, members or the site's functions
+会员资料	member details
+网站函数的运行记录	the log of the site's functions
+你在预览里选中的页面文字	text you picked on a page in the preview
+别的对话读了外面的内容以后留下、还没处理的草稿	drafts another conversation left after reading content from outside, not dealt with yet
+管理员的原话「{}」	the admin's own words “{}”
+管理员点了「这次对话里以后都直接发布」	the admin chose “publish directly for the rest of this conversation”
+管理员在设置里打开了「对话做完直接发布」	the admin turned on “Publish directly when the chat is done” in Settings
+你在设置里打开了「对话做完直接发布」：助手在这次对话里改的，做完就上线。	You turned on “Publish directly when the chat is done” in Settings: what the assistant changes in this conversation goes live when it is done.
+{}（{} 条记录）	{} ({} records)
+没有这个文件。	No such file.
+松手添加	Let go to add
+看大图：	Open the picture: 
+要发送的文件	Files to send
+添加文件	Add files
+想改什么，直接说。文件和图片可以拖进来。	Say what to change. Drop in files and pictures.
+附件「{}」	the attachment “{}”
+只读了前 {} 字	only the first {} characters were read
+这份 PDF 是扫描件，读不出文字	this PDF is a scan: no text could be read
+这份 PDF 加了密，读不出文字	this PDF is encrypted: no text could be read
+这份 PDF 读不出来，文件可能是坏的	this PDF could not be read; the file may be damaged
+这份 PDF 的文字用的是读不出来的字体编码	the text of this PDF is in a font encoding that cannot be read
+这种文件的内容读不出来	the content of this kind of file cannot be read
+这是个空文件	the file is empty
+里面没有文字	there is no text in it
+这条消息的附件已经太长，这个文件没有读	the attachments of this message are already too long: this file was not read
+老格式的 Office 文件读不出来，请另存为 .docx、.xlsx、.pptx 或 PDF 再发	an old-format Office file cannot be read: save it as .docx, .xlsx, .pptx or PDF and send it again
+这个压缩包是坏的，读不出来	the archive is damaged and cannot be read
+里面有 {} 个文件，太多了，没有读	it holds {} files, too many: not read
+一条消息最多附 {} 个文件，这次有 {} 个：请分几次发。	A message takes at most {} files and this one has {}: send them in several messages.
+“{}”太大：一个文件最多 {} MB。	“{}” is too large: a file can be {} MB at most.
+这些文件加起来太大：一条消息的附件一共最多 {} MB，请分几次发。	These files are too large together: the attachments of one message can be {} MB in all. Send them in several messages.
+附件	Attachments
+连接聊天软件	Chat apps
+个连接	connected
+没有连接	None connected
+在微信、Telegram、飞书、Slack 这些聊天软件里给机器人发消息，就和在后台的对话框里说话一样：它替你改草稿、把结果回给你，发布照样要你同意。只有你本人连上的那个账号说的话才算数，别人找到这个机器人也指挥不了它。	Message the bot in WeChat, Telegram, Feishu, Slack or another chat app, and it is the same as typing in the chat here: it changes drafts for you and tells you the result, and publishing still waits for your yes. Only the one account you connected is listened to; someone else who finds the bot cannot give it orders.
+还差一步：点开配对链接	One step left: open the pairing link
+上一条消息	Last message
+连上了，还没有收到过消息	Connected; no message yet
+用装了 Telegram 的手机扫这个码，或者直接	Scan this with a phone that has Telegram, or 
+点开配对链接	open the pairing link
+，然后在 Telegram 里按「开始」。谁点开它，机器人以后就听谁的，所以不要把这个码发给别人。	, then press Start in Telegram. Whoever opens it is the one the bot will listen to, so do not pass this code on.
+断开	Disconnect
+微信连上了。	WeChat is connected.
+现在到微信里给这个机器人发一句话，比如“在吗”。之后想改什么，直接在那里说。	Now send the bot a message in WeChat, a hello will do. After that, say there what you want changed.
+扫到了，请在手机上点确认。	Scanned. Confirm on your phone.
+手机上显示了几位数字，填在这里：	Your phone shows some digits. Type them here:
+用手机微信扫这个码。	Scan this code with WeChat on your phone.
+手机上显示的数字	The digits on your phone
+连上的是一个单独的机器人，不是你的微信号本身。微信的规矩是：要你先给它发消息，它才能回，而且只能在你最后一条消息之后的 24 小时内回。这个功能微信还在逐步开放，扫码后如果提示不支持，说明你的微信还没有轮到。	What connects is a bot of its own, not your WeChat account. WeChat's rules: you message it first, and it can answer only within 24 hours of your last message. WeChat is still rolling this out; if scanning says it is not supported, your WeChat does not have it yet.
+不连了	Cancel
+连接微信	Connect WeChat
+会出现一个二维码，用手机微信扫一下。	A QR code appears; scan it with WeChat on your phone.
+连接 Telegram	Connect Telegram
+三步：① 在 Telegram 里找到 @BotFather，给它发 /newbot，照它说的起个名字。② 把它给你的那一长串口令贴在下面。③ 点开随后出现的配对链接。	Three steps: 1. In Telegram, find @BotFather, send it /newbot and name the bot as it asks. 2. Paste the long token it gives you below. 3. Open the pairing link that then appears.
+BotFather 给的口令	The token from BotFather
+只在这里填一次，保存后不会再显示	Typed here once; never shown again after saving
+等得太久了，这次没有连上。要连的话请重新点一次「连接微信」。	That took too long and nothing was connected. To connect, press "Connect WeChat" again.
+这个微信机器人已经连在这里了。	This WeChat bot is already connected here.
+二维码过期了好几次，或者数字输错太多次。请过一会儿重新点「连接微信」。	The QR code ran out several times, or the digits were wrong too often. Press "Connect WeChat" again in a while.
+请填手机微信上显示的那几位数字。	Type the digits WeChat shows on your phone.
+现在没有正在进行的微信连接：请重新点一次「连接微信」。	No WeChat connection is under way: press "Connect WeChat" again.
+请把 @BotFather 给的口令贴进来。	Paste the token @BotFather gave you.
+Telegram 不认这个口令：请检查是不是从 @BotFather 完整复制的。	Telegram does not accept this token: check that it was copied whole from @BotFather.
+Telegram 说问得太频繁了，请过一会儿再试。	Telegram says it is being asked too often. Try again in a while.
+连上了。到那边给机器人发一句话试试。	Connected. Send the bot a message there to try it.
+这次连接已经结束。	This attempt to connect is over.
+还差两步：	Two steps left: 
+把下面这个地址填到那边的后台，再在聊天软件里把配对码发给机器人。	Paste the address below into the platform's console, then send the pairing code to the bot in the chat app.
+配对码	Pairing code
+再看一遍步骤	Show the steps again
+地址要能从外网访问到。谁把配对码发给机器人，机器人以后就听谁的，所以不要把它给别人。	The address has to be reachable from the internet. Whoever sends the bot the pairing code is the one it listens to from then on, so do not give it to anyone.
+没有就留空	Leave empty if you have none
+保存后不会再显示	Not shown again after saving
+保存，下一步	Save and go on
+还没配对	Not paired yet
+（填好保存以后，这里会给出这个地址）	(the address appears here once you have filled this in and saved)
+请填「{}」。	Please fill in “{}”.
+没有这种聊天软件。	There is no such chat app.
+飞书不认这组 App ID 和 App Secret：请检查是不是从「凭证与基础信息」里完整复制的。	Feishu does not accept this App ID and App Secret: check that they were copied whole from Credentials & Basic Info.
+飞书说问得太频繁了，请过一会儿再试。	Feishu says it is being asked too often. Try again in a while.
+Slack 不认这个 Token：请检查是不是 xoxb- 开头的 Bot User OAuth Token，完整复制的。	Slack does not accept this token: check that it is the Bot User OAuth Token starting with xoxb-, copied whole.
+Slack 说问得太频繁了，请过一会儿再试。	Slack says it is being asked too often. Try again in a while.
+在飞书开放平台（open.feishu.cn）建一个「企业自建应用」，在「添加应用能力」里加上「机器人」。	On the Feishu Open Platform (open.feishu.cn), create a custom app (Custom App) and add the Bot capability under Add features.
+在「凭证与基础信息」里找到 App ID 和 App Secret，在「事件与回调 → 加密策略」里找到 Verification Token，再给 Encrypt Key 设一个值（点一下可以随机生成），都填在这里。	Find the App ID and App Secret under Credentials & Basic Info; under Events & Callbacks → Encryption strategy find the Verification Token and set an Encrypt Key (one click generates a random one); enter them all here.
+在「权限管理」里开通「读取用户发给机器人的单聊消息」和「以应用的身份发消息」。	Under Permissions, turn on “Read direct messages sent to the bot” and “Send messages as the app”.
+在「事件与回调」里选「将事件发送至开发者服务器」，请求地址填 {} ，再添加事件「接收消息」。	Under Events & Callbacks choose “Send events to the developer's server”, set the request URL to {} , then add the event “Receive messages”.
+发布应用（创建版本、申请上线），然后在飞书里找到这个机器人，把配对码发给它。	Publish the app (create a version and request release), then find the bot in Feishu and send it the pairing code.
+在 api.slack.com/apps 点 Create New App（From scratch），选你的工作区。	At api.slack.com/apps click Create New App (From scratch) and pick your workspace.
+在 OAuth & Permissions 的 Bot Token Scopes 里加上 chat:write 和 im:history，点 Install to Workspace，把得到的 Bot User OAuth Token（xoxb- 开头）填在这里；Basic Information 里的 Signing Secret 也填在这里。	Under OAuth & Permissions add chat:write and im:history to Bot Token Scopes, click Install to Workspace, and enter the Bot User OAuth Token you get (it starts with xoxb-) here; enter the Signing Secret from Basic Information here too.
+在 Event Subscriptions 里打开开关，Request URL 填 {} ，在 Subscribe to bot events 里加上 message.im，保存。	Turn on Event Subscriptions, set the Request URL to {} , add message.im under Subscribe to bot events, and save.
+在 Interactivity & Shortcuts 里打开开关，Request URL 也填 {} （「同意发布」这些按钮要用它）。	Turn on Interactivity & Shortcuts and set its Request URL to {} as well (the “Approve” buttons need it).
+在 App Home 里勾上「Allow users to send Slash commands and messages from the messages tab」，然后在 Slack 里找到这个应用，把配对码发给它。	In App Home tick “Allow users to send Slash commands and messages from the messages tab”, then find the app in Slack and send it the pairing code.
+在 developers.facebook.com/apps 点 Create App，用途选「Connect with customers through WhatsApp」，选好（或新建）你的 business portfolio，把应用建好。	At developers.facebook.com/apps click Create App, choose the use case "Connect with customers through WhatsApp", pick (or create) your business portfolio, and finish creating the app.
+打开应用的 API Setup 页（Quickstart 里点 Start using the API），选好用来发消息的号码，把它下面的 Phone number ID 填在这里（是一串数字，不是电话号码本身）。	Open the app's API Setup page (in Quickstart, click Start using the API), choose the number to send from, and enter the Phone number ID shown under it here (a string of digits, not the phone number itself).
+把 Access token 填在这里：API Setup 页上 Generate access token 得到的是临时的，很快就过期；要长期用，请到 Business Settings → System users 里建一个系统用户，把这个应用和 WhatsApp 账号分配给它，再点 Generate token（勾上 whatsapp_business_messaging 和 whatsapp_business_management）。	Enter the Access token here: the one from Generate access token on the API Setup page is temporary and expires quickly; for lasting use, go to Business Settings → System users, create a system user, assign this app and the WhatsApp account to it, then click Generate token (tick whatsapp_business_messaging and whatsapp_business_management).
+在 App settings → Basic 里找到 App secret，填在这里；Verify token 是你自己起的一串字母数字，随便起，填在这里，下一步还要再填一次。	Find the App secret under App settings → Basic and enter it here; the Verify token is a string of letters and digits you make up yourself, anything will do: enter it here, and once more in the next step.
+在应用的 Configuration 页（Use cases → Customize → Configuration）里，Callback URL 填 {} ，Verify token 填刚才起的那一串，点 Verify and save，再在下面的 webhook fields 里订阅 messages。	On the app's Configuration page (Use cases → Customize → Configuration), set Callback URL to {} , set Verify token to the string you just made up, click Verify and save, then subscribe to messages in the webhook fields below.
+WhatsApp 只让机器人在你最后一次发言后的 24 小时内回话，隔得久了要你先说一句它才能回。现在用你自己的 WhatsApp 给这个号码发消息，把配对码发给它。	WhatsApp only lets the bot answer within 24 hours of your last message; after a longer gap you have to say something first before it can reply. Now message this number from your own WhatsApp and send it the pairing code.
+Phone number ID 应该是一串数字：请从 API Setup 页上复制（不是电话号码本身）。	The Phone number ID should be a string of digits: please copy it from the API Setup page (it is not the phone number itself).
+App secret 和 Access token 对不上：请检查 App secret 是不是从同一个应用的 App settings → Basic 里完整复制的。	The App secret and the Access token do not match: please check that the App secret was copied in full from App settings → Basic of the same app.
+WhatsApp 找不到这个 Phone number ID，或者这个 Access token 管不了它：请检查是不是 API Setup 页上的 Phone number ID（不是电话号码本身）。	WhatsApp cannot find this Phone number ID, or this Access token has no access to it: please check that it is the Phone number ID from the API Setup page (not the phone number itself).
+WhatsApp 不认这个 Access token：请检查是不是完整复制的；API Setup 页上临时生成的那种很快就过期，要用系统用户（System user）生成的。	WhatsApp does not accept this Access token: please check that it was copied in full; the temporary kind generated on the API Setup page expires quickly, so use one generated for a System user.
+WhatsApp 说问得太频繁了，请过一会儿再试。	WhatsApp says it is being asked too often. Try again in a while.
+WhatsApp 没有接受（{}：{}）。	WhatsApp did not accept it ({}: {}).
+对方超过 24 小时没有在 WhatsApp 上说话了，WhatsApp 不让机器人先开口：请先给它发一句话。	The other person has not written on WhatsApp for more than 24 hours, and WhatsApp does not let the bot speak first: please send it a message first.
+在 LINE Official Account Manager（manager.line.biz）建一个官方账号，在它的设置里启用 Messaging API，按提示选一个 provider。	In LINE Official Account Manager (manager.line.biz) create an official account, enable the Messaging API in its settings, and choose a provider when asked.
+用同一个账号登录 LINE Developers Console（developers.line.biz/console），点开那个 provider 下面的 Messaging API channel：Basic settings 页上的 Channel secret，和 Messaging API 页最下面 Channel access token (long-lived) 点 Issue 得到的那一长串，都填在这里。	Log in to the LINE Developers Console (developers.line.biz/console) with the same account and open the Messaging API channel under that provider: enter here both the Channel secret from the Basic settings tab and the long string you get by clicking Issue under Channel access token (long-lived) at the bottom of the Messaging API tab.
+在 Messaging API 页的 Webhook URL 点 Edit，填 {} ，点 Update，再点 Verify（显示 Success 就对了），然后打开 Use webhook 的开关。	On the Messaging API tab, click Edit under Webhook URL, enter {} , click Update, then click Verify (Success means it is right), and turn on the Use webhook switch.
+在同一页把 Auto-reply messages 和 Greeting messages 都改成 Disabled（点 Edit 会打开 LINE Official Account Manager），不然官方账号自己会抢着回话。	On the same tab set both Auto-reply messages and Greeting messages to Disabled (clicking Edit opens LINE Official Account Manager); otherwise the official account will jump in with its own replies.
+LINE 的免费方案每月只能主动发很少的消息（在日本是 200 条），你说话后一分钟内的第一条回复不算：机器人回得慢或者一次回好几条时会用到这个额度，用完后当月只有及时的第一条回复发得出去。	LINE's free plan allows only a few unprompted messages a month (200 in Japan); the first reply within a minute of your message does not count. When the bot answers slowly or sends several messages at once it uses this allowance, and once it is used up only a prompt first reply gets through for the rest of the month.
+用手机上的 LINE 扫 Messaging API 页上的二维码，加这个官方账号为好友，把配对码发给它。	Scan the QR code on the Messaging API tab with LINE on your phone, add this official account as a friend, and send it the pairing code.
+LINE 不认这个 Channel access token：请检查是不是 Messaging API 页上 Issue 出来后完整复制的（重新 Issue 以后，旧的就失效了）。	LINE does not accept this Channel access token: please check that it was copied in full after being issued on the Messaging API tab (once reissued, the old one stops working).
+LINE 说问得太频繁了，请过一会儿再试。	LINE says it is being asked too often. Try again in a while.
+LINE 没有接受（{}：{}）。	LINE did not accept it ({}: {}).
+这个月 LINE 的主动消息额度用完了：下个月恢复，或者在 LINE Official Account Manager 里升级方案。这期间只有你说话后一分钟内的第一条回复发得出去。	This month's LINE allowance for unprompted messages is used up: it comes back next month, or you can upgrade the plan in LINE Official Account Manager. Until then only the first reply within a minute of your message gets through.
+Client ID（原 AppKey）	Client ID (formerly AppKey)
+Client Secret（原 AppSecret）	Client Secret (formerly AppSecret)
+企业ID	Corp ID
+收到了一条消息，但那边没有说是谁发的，所以没有理它：应用还没有发布（上线）时会这样。	A message came in, but the platform did not say who sent it, so it was left alone: this happens while the app is not yet published.
+在钉钉开发者后台（open-dev.dingtalk.com）的「应用开发 → 企业内部应用 → 钉钉应用」里点「创建应用」。	In the DingTalk developer console (open-dev.dingtalk.com), under App Development → Internal Apps → DingTalk Apps, click Create App.
+在应用的「凭证与基础信息」里找到 Client ID（原 AppKey）和 Client Secret（原 AppSecret），填在这里。	In the app's Credentials & Basic Info, find the Client ID (formerly AppKey) and Client Secret (formerly AppSecret) and enter them here.
+在「应用能力 → 添加应用能力」里加上「机器人」，打开机器人配置，把名称、图标这些必填的填好，「消息接收模式」选「HTTP 模式」，「消息接收地址」填 {} ，点「发布」。	Under App Capabilities → Add Capability add Robot, turn on the robot configuration, fill in the required items such as name and icon, choose HTTP mode for the message receiving mode, enter {} as the message receiving address, and click Publish.
+在「权限管理」里搜索「企业内机器人发送消息权限」，点「申请权限」。	In Permissions, search for the permission that lets an internal robot send messages and click Apply.
+在「版本管理与发布」里点「创建新版本」，发布内容里勾上机器人，可见范围里要有你自己，保存并发布（应用没发布，钉钉不说消息是谁发的，机器人就不会回话）。	In Versions & Release click Create New Version, tick the robot in what is released, make sure you are in the visible range, then save and publish (until the app is published DingTalk does not say who sent a message, so the robot will not answer).
+在钉钉的搜索框里搜这个机器人的名字，点开和它的聊天，把配对码发给它。	Search for the robot's name in DingTalk's search box, open the chat with it, and send it the pairing code.
+钉钉不认这组 Client ID 和 Client Secret：请检查是不是从「凭证与基础信息」里完整复制的。	DingTalk does not accept this Client ID and Client Secret: check that they were copied whole from Credentials & Basic Info.
+钉钉说问得太频繁了，请过一会儿再试。	DingTalk says it is being asked too often. Try again in a while.
+钉钉说这个应用还没有发消息的权限：请在应用的「权限管理」里申请「企业内机器人发送消息权限」。	DingTalk says this app may not send messages yet: apply for the internal-robot send-message permission under the app's Permissions.
+这个月调用钉钉接口的次数用完了：下个月会恢复，或者给钉钉升级版本。	This month's calls to DingTalk's API are used up: they come back next month, or upgrade your DingTalk edition.
+钉钉说这台服务器的 IP 不在应用的白名单里：请检查应用里配置的「服务器出口 IP」。	DingTalk says this server's IP is not on the app's allow-list: check the server outbound IPs set in the app.
+钉钉没有接受（{}：{}）。	DingTalk did not accept it ({}: {}).
+钉钉说找不到这个人：请检查应用的可见范围里有没有他。	DingTalk says it cannot find this person: check that they are in the app's visible range.
+在企业微信管理后台（work.weixin.qq.com）的「应用管理 → 应用 → 自建」（有的后台写作「应用与小程序」）里点「创建应用」，可见范围里要有你自己。	In the WeCom admin console (work.weixin.qq.com), under App Management → Apps → Self-built (some consoles call it Apps & Mini Programs), click Create App, and make sure you are in its visible range.
+把「我的企业 → 企业信息」里的「企业ID」，和这个应用页面上的 AgentId、Secret 填在这里。	Enter here the Corp ID from My Company → Company Info, and the AgentId and Secret from this app's page.
+在应用页面的「接收消息」里点「设置API接收」，Token 和 EncodingAESKey 各点一次「随机获取」，把这两个值也填在这里，先把这里保存好；企业微信那一页先别关。	On the app's page, under Receive Messages, click Set API Receiving; click Generate once each for Token and EncodingAESKey, enter both values here too, and save here first; do not close the WeCom page yet.
+回到企业微信那一页，URL 填 {} ，点「保存」（企业微信会当场来问一次这个地址，所以要先保存这里）。	Back on the WeCom page, enter {} as the URL and click Save (WeCom asks this address once on the spot, which is why this side has to be saved first).
+在应用页面最下面的「企业可信IP」里填上这台服务器的公网 IP（不填，企业微信不让这台服务器发消息；填好约一分钟后生效）。	At the bottom of the app's page, under Trusted IPs, enter this server's public IP (without it WeCom will not let this server send messages; it takes effect about a minute after saving).
+在企业微信的「工作台」里点开这个应用，把配对码发给它。	In WeCom's Workbench, open this app and send it the pairing code.
+EncodingAESKey 应该是 43 个字母和数字：请检查是不是完整复制的。	The EncodingAESKey should be 43 letters and digits: check that it was copied whole.
+AgentId 应该是一串数字：请检查是不是从应用页面上复制的。	The AgentId should be a string of digits: check that it was copied from the app's page.
+企业微信不认这组企业ID 和 Secret：请检查企业ID 是不是「我的企业 → 企业信息」里的那个，Secret 是不是这个应用自己的。	WeCom does not accept this Corp ID and Secret: check that the Corp ID is the one under My Company → Company Info and that the Secret is this app's own.
+企业微信说问得太频繁了，请过一会儿再试。	WeCom says it is being asked too often. Try again in a while.
+企业微信不认这台服务器的 IP：请把它填进应用页面最下面的「企业可信IP」，约一分钟后生效（企业微信的原话：{}）。	WeCom does not accept this server's IP: add it to Trusted IPs at the bottom of the app's page; it takes effect in about a minute (WeCom's own words: {}).
+企业微信说发不到这个人：请检查应用的「可见范围」里有没有他。	WeCom says it cannot deliver to this person: check that they are in the app's visible range.
+企业微信不认这个 AgentId：请检查是不是从这个应用的页面上复制的。	WeCom does not accept this AgentId: check that it was copied from this app's page.
+企业微信没有接受（{}：{}）。	WeCom did not accept it ({}: {}).
+AgentId 应该是一串数字。	The AgentId should be a string of digits.
+在 discord.com/developers/applications 点 New Application，专门为这里建一个新应用（它原有的斜杠命令会被换成这里的三个）。	At discord.com/developers/applications click New Application and create a new application just for this (its existing slash commands will be replaced by the three used here).
+左边点 Bot，在 Token 下面点 Reset Token，把得到的那一串填在这里。	Click Bot on the left, click Reset Token under Token, and paste the string you get here.
+回到 General Information，在 Interactions Endpoint URL 里填 {} ，点 Save Changes（Discord 会当场来验证这个地址，所以要先做完上一步）。	Go back to General Information, put {} into Interactions Endpoint URL and click Save Changes (Discord checks this address on the spot, so finish the previous step first).
+左边点 Installation：Installation Contexts 勾上 Guild Install，Install Link 选 Discord Provided Link，下面 Guild Install 的 Scopes 里要有 applications.commands 和 bot；复制 Install Link，在浏览器里打开，把机器人加进你自己的一个服务器。	Click Installation on the left: tick Guild Install under Installation Contexts, choose Discord Provided Link for Install Link, and make sure the Scopes for Guild Install below include applications.commands and bot; copy the Install Link, open it in a browser, and add the bot to a server of your own.
+在 Discord 里点开服务器成员列表中的这个机器人，给它发私信（它显示为离线是正常的）。这种接法听不到直接打的字：要输入 /ask 再写想说的话；/new 是开始新对话，/stop 是让它停下。	In Discord, click this bot in the server's member list and send it a direct message (it is normal for it to show as offline). Connected this way it cannot hear words typed directly: type /ask and then what you want to say; /new starts a new conversation, /stop makes it stop.
+第一次，用 /ask 把配对码发给它。	The first time, send it the pairing code with /ask.
+Discord 不认这个 Token：请检查是不是在 Bot 页点 Reset Token 得到的那一串，完整复制的。	Discord does not accept this Token: check that it is the string you got by clicking Reset Token on the Bot page, copied whole.
+Discord 说问得太频繁了，请过一会儿再试。	Discord says it is being asked too often. Try again in a while.
+Discord 没有说出这个应用的 ID 和 Public Key，请过一会儿再试。	Discord did not give this application's ID and Public Key. Try again in a while.
+Discord 没有接受（{}：{}）。	Discord did not accept it ({}: {}).
+Discord 不让机器人私信这个人：请确认机器人和你在同一个服务器里，而且你允许这个服务器的成员私信你。	Discord will not let the bot message this person directly: make sure the bot and you are in the same server, and that you allow members of that server to message you.
+在 QQ 开放平台（q.qq.com）登录并完成认证，进机器人管理端点「创建机器人」；问到「设置 AI 服务」时点「稍后连接」。	Sign in to the QQ Open Platform (q.qq.com) and complete verification, go to the bot console and click Create Bot; when asked to set up an AI service, click Connect Later.
+进这个机器人的管理页，在开发设置里找到 AppID 和 AppSecret，填在这里。	Open this bot's management page, find the AppID and AppSecret in the development settings, and enter them here.
+在「事件订阅与回调地址」里选 Webhook，回调地址填 {} （QQ 只接受 443、80、8080、8443 端口的 https 地址），再勾上单聊消息事件（C2C_MESSAGE_CREATE）。	Under Event Subscription & Callback Address choose Webhook, set the callback address to {} (QQ only accepts https addresses on ports 443, 80, 8080 or 8443), then tick the one-to-one message event (C2C_MESSAGE_CREATE).
+如果设了「服务器 IP 白名单」，把这台服务器的公网 IP 加进去；机器人还没公开时，在「内部体验号码」里加上你自己的 QQ 号。	If a server IP whitelist is set, add this server's public IP to it; while the bot is not yet public, add your own QQ number to the internal test accounts.
+QQ 规定一条消息最多回 4 次、60 分钟内有效：答案很长或来得晚时，后面的部分按「主动消息」发，你要是在机器人资料页关了主动消息就收不到。	QQ allows at most 4 replies to one message, within 60 minutes of it: when an answer is very long or comes late, the rest is sent as active messages, which you will not receive if you turned active messages off on the bot's profile page.
+在 QQ 里找到这个机器人，把配对码发给它。	Find this bot in QQ and send it the pairing code.
+QQ 不认这组 AppID 和 AppSecret：请检查是不是从机器人管理页的开发设置里完整复制的，机器人有没有被停用。	QQ does not accept this AppID and AppSecret: check that they were copied whole from the development settings on the bot's management page, and that the bot has not been disabled.
+QQ 说问得太频繁了，请过一会儿再试。	QQ says it is being asked too often. Try again in a while.
+QQ 没有给出访问凭证（{}：{}）。	QQ did not give an access token ({}: {}).
+QQ 的访问凭证过期了，下一条消息会重新取。	QQ's access token has expired; the next message fetches a new one.
+QQ 没有收下这条消息（{}：{}）。	QQ did not take this message ({}: {}).
+只有最高管理员可以添加、重设、删除管理员，和决定谁管理什么。	Only the top admin can add, reset or delete admins, and decide who manages what.
+最高管理员的账号不能删除：整个环境归它管理，别的管理员也由它任命。	The top admin's account cannot be deleted: it manages the whole environment and appoints the other admins.
+最高管理员管理整个环境，不能只分给它几个端。	The top admin manages the whole environment and cannot be limited to a few surfaces.
+没有这位管理员，或者他是最高管理员：最高管理员管理整个环境，不能划范围。	There is no such admin, or it is the top admin: the top admin manages the whole environment and cannot be limited.
+保存管理范围失败：{}	Could not save what the admin manages: {}
+管理分给你的端，可以改内容和发布	Manages the surfaces given to you: can change content and publish
+没有“{}”这个端：请刷新页面再选。	There is no surface “{}”: reload the page and choose again.
+请至少勾选一个端。要让这位管理员管理全部，请选“整个环境”。	Tick at least one surface. To let this admin manage everything, choose “The whole environment”.
+请选“整个环境”，或者选“只管理选中的端”再勾选。	Choose “The whole environment”, or choose “Only the surfaces ticked” and tick them.
+删除后这个账号不能再登录后台，它的登录也会马上失效。要恢复只能重新添加。	Once deleted, the account can no longer sign in and its sessions end now. To bring it back, add it again.
+管理范围	What they manage
+整个环境	The whole environment
+只管理选中的端	Only the surfaces ticked
+管理哪些端	Which surfaces
+已保存。这位管理员下次打开页面，就按新的范围来；范围变了的话，他进行到一半的对话会结束，连着的聊天软件要重新连接。	Saved. It applies the next time this admin opens a page. If what they manage changed, a conversation they were in the middle of ends, and their chat apps need connecting again.
+你是最高管理员：别的管理员由你任命。每个人管理整个环境，还是只管理其中几个端，也由你决定。	You are the top admin: you appoint the other admins, and you decide whether each manages the whole environment or only some of its surfaces.
+只管理几个端的管理员：只看得到分给他的端，和这些端的页面用到的内容；可以改记录、发布记录；不能改页面、结构和设置；也不会知道后台里还有别的东西。	An admin who manages only some surfaces sees just those surfaces and the content their pages use; can change records and publish them; cannot change pages, structure or settings; and is not shown that anything else exists.
+最高管理员	Top admin
+管理整个环境	Manages the whole environment
+只管理	Manages only
+还没有分到端，什么也看不到	No surface given yet: sees nothing
+改管理范围	Change what they manage
+搭建者：还能改结构、密钥和设置	Builder: also changes structure, keys and settings
+这件事不在你管理的范围里：需要的话请找最高管理员。	This is outside what you manage: ask the top admin if you need it.
+没有这个页面。	There is no such page.
+没有编号为 {} 的发布申请。	There is no publish request numbered {}.
+只有最高管理员可以备份和恢复：备份里是整个环境，所有管理员的账号也在里面。	Only the top admin can back up and restore: a backup is the whole environment, every admin's account included.
+没有这个连接。	There is no such connection.
+你管理的范围之外还有东西拦着这次发布（比如别处的内容还链接着要删的记录）：请找最高管理员。	Something outside what you manage stands in the way of this publish (other content may still link to a record being removed): ask the top admin.
+这台服务器是 Windows，还不能通过 Claude Code 跑对话：请换一种模型服务，或者把环境装在 Linux 或 macOS 上。	This server runs Windows, where the chat cannot run through Claude Code yet: pick another model service, or run the environment on Linux or macOS.
+人员	People
+标签	Tags
+新建一个账号	A new account
+换密码	New password
+还没有人。	Nobody yet.
+至少 6 位	At least 6 characters
+这个端没有人员页：它用不到账号。	This surface has no People page: it has no use for accounts.
+邮箱或账号	Email or account name
+配置	Setup
+“{}”不能用：人员页的名字和标签的叫法最多 12 个字，里面不能有看不见的字符。	“{}” will not do: the People page's name and what its tags are called are at most 12 characters, with none that cannot be seen.
+这个端没有这个标签。	This surface has no such tag.
+标签“{}”已经是“{}”的标签：一个标签只属于一个端，给这个端换一个说法（比如前面加上端的名字）。	The tag “{}” is already a tag of “{}”: a tag belongs to one surface, so give this surface another word (its own name in front, say).
+发布状态	Release
+导入导出	Import and export
+导出成表格（CSV）	Export as a sheet (CSV)
+从表格导入	Import from a sheet
+第一行是每一列的名字。导入的都是草稿，发布后才上线。	The first row names the columns. What comes in is a draft, live once published.
+导入	Import
+我的	Yours
+服务器	Server
+对话的发布方式	How the chat publishes
+{} 人	{} people
+{} 人，这里是最近的 {} 人	{} people; these are the latest {}
+记着 {} 项	{} things kept
+加一项	Add one
+这一项的名字	Its name
+这一项的值	Its value
+名字，比如 kind	Name, like kind
+值，比如 teacher	Value, like teacher
+把一项的值清空再保存，就是去掉它。	Clear a value and save to take that one away.
+复制	Copy
+复制这段回复	Copy this reply
+思考中	Thinking
+翻看内容	Looking through
+搭建中	Building
+检查一遍	Checking it over
+等你回答	Waiting for you
+组织语言	Putting it into words
+找人	Find someone
+名字或账号	Name or account
+改属性	Change attributes
+加属性	Add an attribute
+会员	Members
+已经发布了，到发布记录里恢复	Already published: restore it from the releases
+已经发布了，到发布记录里恢复。	Already published: restore it from the releases.
+助手改的	Changed by the assistant
+助手：	Assistant: 
+去看看	Show
+撤销这处	Undo this
+你的角色不能改这处改动的内容，所以不能撤销或重做它。	Your role cannot change what this change is about, so it cannot undo or redo it.
+撤销以后，这里又被改过了，不能重做了：可以在对话里说要改成什么。	This was changed again after the undo, so it can no longer be redone: tell the chat what it should be.
+这处改动没有撤销，不用重做。	This change was not undone; there is nothing to redo.
+改了内容：	Changed content: 
+改了内容	Changed content

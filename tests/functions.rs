@@ -169,7 +169,7 @@ async fn member(app: &Shared, email: &str) -> String {
 async fn a_function_knows_who_is_asking_and_sits_behind_its_ends_door() {
     let app = app();
     ok(&app, &builder(), "set_member_login", json!({"enabled": true, "note": "登录"}));
-    ok(&app, &builder(), "set_end", json!({"name": "teacher", "title": "老师端", "enter": "members", "note": "建老师端"}));
+    ok(&app, &builder(), "set_end", json!({"name": "teacher", "title": "老师端", "enter": "members", "accounts": "site", "note": "建老师端"}));
     file(&app, "teacher/_fn/who.js", "export default (req) => ({ email: req.member.email })");
     file(&app, "_fn/who.js", "export default (req) => ({ member: req.member })");
     publish_all(&app);
@@ -272,13 +272,13 @@ async fn a_function_does_not_take_away_what_the_admin_has_waiting_in_a_draft() {
 fn a_function_is_tried_as_a_member_who_does_not_exist_yet_and_meets_the_door() {
     let app = app();
     ok(&app, &builder(), "set_member_login", json!({"enabled": true, "note": "登录"}));
-    ok(&app, &builder(), "set_end", json!({"name": "teacher", "title": "老师端", "enter": "member.kind == 'teacher'", "note": "老师端"}));
+    ok(&app, &builder(), "set_end", json!({"name": "teacher", "title": "老师端", "enter": "member.kind == 'teacher'", "accounts": "site", "note": "老师端"}));
     file(&app, "teacher/_fn/who.js", "export default function (req) { return { kind: req.member.kind, cls: req.member.class, email: req.member.email }; }");
 
     // Nobody has signed up (member login is not even published): the function is still tried as a teacher.
     let r = ok(&app, &reader(), "run_function", json!({"path": "/teacher/_fn/who", "member": {"email": "t@example.com", "kind": "teacher", "class": 3}}));
     assert_eq!((r["status"].as_i64(), r["body"]["kind"].as_str(), r["body"]["cls"].as_i64(), r["body"]["email"].as_str()), (Some(200), Some("teacher"), Some(3), Some("t@example.com")), "{r}");
-    // The door of the 端 answers before the function does, as it will when live.
+    // The door of the surface answers before the function does, as it will when live.
     let r = ok(&app, &reader(), "run_function", json!({"path": "/teacher/_fn/who", "member": {"kind": "student"}}));
     assert_eq!(r["status"], 403, "{r}");
     let r = ok(&app, &reader(), "run_function", json!({"path": "/teacher/_fn/who"}));

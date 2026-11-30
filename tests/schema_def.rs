@@ -48,3 +48,21 @@ fn unknown_keys_are_rejected_on_parse() {
     let r: Result<CollectionDef, _> = serde_json::from_value(json!({ "name": "a", "title": "A", "fields": [], "extra": 1 }));
     assert!(r.is_err());
 }
+
+/// Names go into SQL as they are, so a definition is checked when it is read too: one that reached the database
+/// past `check_def` (a restored backup, a file changed by hand) is refused, not run.
+#[test]
+fn a_stored_definition_whose_names_are_not_plain_is_not_read() {
+    let conn = cms_harness::store::open(":memory:").unwrap();
+    let stored = |name: &str, target: Option<&str>, index: &str| {
+        let field = json!({ "name": name, "title": "标题", "type": if target.is_some() { "relation" } else { "text" }, "target": target });
+        let def = json!({ "name": "news", "title": "新闻", "fields": [field, { "name": "day", "title": "日期", "type": "text" }], "indexes": [[index, "day"]] });
+        conn.execute("INSERT INTO collections(name, published) VALUES ('news', ?1) ON CONFLICT(name) DO UPDATE SET published = excluded.published", [def.to_string()]).unwrap();
+        cms_harness::changes::live_def(&conn, "news")
+    };
+    assert!(stored("title", None, "title").is_ok());
+    for (name, target, index) in [("title') OR 1=1 --", None, "title"), ("title", Some("x' OR '1'='1"), "title"), ("title", None, "day\") --"), ("", None, "title"), ("Title", None, "title")] {
+        let refused = stored(name, target, index).unwrap_err();
+        assert!(refused.contains("不能用的名字"), "{name:?} {target:?} {index:?}: {refused}");
+    }
+}

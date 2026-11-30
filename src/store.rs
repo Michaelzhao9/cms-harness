@@ -2,7 +2,7 @@ use crate::db::{Connection, Engine};
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
-  role TEXT NOT NULL CHECK(role IN ('builder','editor')), prefs TEXT NOT NULL DEFAULT '{}');
+  role TEXT NOT NULL CHECK(role IN ('builder','editor')), prefs TEXT NOT NULL DEFAULT '{}', ends TEXT, top INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS api_keys(id INTEGER PRIMARY KEY, name TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')), revoked INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS collections(name TEXT PRIMARY KEY, published TEXT, draft TEXT,
@@ -164,6 +164,15 @@ fn structure(conn: &Connection) -> anyhow::Result<()> {
     if !conn.has_column("admins", "prefs")? {
         conn.execute_batch("ALTER TABLE admins ADD COLUMN prefs TEXT NOT NULL DEFAULT '{}'")?;
     }
+    // Who manages what (`reach`): the surfaces an admin was given (none: the whole environment), and which account
+    // is the top one. In a database from before, the first builder there is made it: that is who set it up.
+    if !conn.has_column("admins", "ends")? {
+        conn.execute_batch("ALTER TABLE admins ADD COLUMN ends TEXT; ALTER TABLE admins ADD COLUMN top INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    conn.execute_batch(
+        "UPDATE admins SET top = 1 WHERE id = (SELECT min(id) FROM admins WHERE role = 'builder') AND NOT EXISTS (SELECT 1 FROM admins WHERE top = 1);
+         UPDATE admins SET ends = NULL WHERE top = 1;",
+    )?;
     // Record pages: each record's slug (live, and a pending change), and the slugs records used to have.
     if !conn.has_column("records", "slug")? {
         conn.execute_batch("ALTER TABLE records ADD COLUMN slug TEXT; ALTER TABLE records ADD COLUMN draft_slug TEXT;")?;
@@ -171,6 +180,13 @@ fn structure(conn: &Connection) -> anyhow::Result<()> {
     // Members carry attributes a builder defines.
     if !conn.has_column("members", "data")? {
         conn.execute_batch("ALTER TABLE members ADD COLUMN data TEXT NOT NULL DEFAULT '{}'")?;
+    }
+    // Each account is one surface's (`""`: the site's). An older environment had one list for every surface,
+    // its people told apart by the surface's tags they carry: an account carrying the tags of exactly one
+    // surface becomes that surface's, every other one the site's.
+    if !conn.has_column("members", "surface")? {
+        conn.execute_batch("ALTER TABLE members ADD COLUMN surface TEXT NOT NULL DEFAULT ''")?;
+        crate::ends::sort_old_members(conn).map_err(|e| anyhow::anyhow!(e))?;
     }
     // Each record's version: raised whenever its live copy changes, by whatever changed it.
     if !conn.has_column("records", "version")? {
@@ -203,8 +219,17 @@ fn structure(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch(crate::timers::SCHEMA)?;
     crate::timers::upgrade(conn)?;
     conn.execute_batch(crate::routines::SCHEMA)?;
+    conn.execute_batch(crate::hand::SCHEMA)?;
+    conn.execute_batch(crate::channels::link::SCHEMA)?;
     // These two make their tables when first used; made here as well, every database has every table (`convert`).
     crate::llm::ensure_table(conn).map_err(|e| anyhow::anyhow!(e))?;
+    // Secrets the settings pages save are kept sealed (`services::seal_own`), each in a column of its own: the
+    // column an older version wrote, and reads, is left as it was.
+    for (table, column) in [("llm_settings", "api_key_sealed"), ("web_search", "api_key_sealed"), ("hooks", "url_sealed"), ("hooks", "secret_sealed")] {
+        if !conn.has_column(table, column)? {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
+        }
+    }
     crate::skills::ensure_tables(conn).map_err(|e| anyhow::anyhow!(e))?;
     crate::routes::backfill(conn).map_err(|e| anyhow::anyhow!(e))?;
     Ok(())

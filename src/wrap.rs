@@ -1,10 +1,10 @@
-//! Wrapping: a project that already exists is brought into an 端 whole (`prepare`), adapted on the way in, and
+//! Wrapping: a project that already exists is brought into a surface whole (`prepare`), adapted on the way in, and
 //! the environment says by itself whether it fits (`check`). Nothing here knows a framework: it works from what
 //! the files say, and what it cannot put inside it names instead of refusing the project.
 
 use crate::canvas::{attrs, tags, Tag};
 use crate::site::{self, Mode};
-use crate::web::site::{candidates, rebase_css, rebase_html, saved_map, script_origins, site_path};
+use crate::pages::{candidates, rebase_css, rebase_html, saved_map, script_origins, site_path};
 use crate::App;
 use crate::db::Connection;
 use serde_json::{json, Value};
@@ -18,14 +18,14 @@ const BUILT: [&str; 5] = ["dist", "build", "out", "_site", "www"];
 /// Lines of a list in a report; a longer list says how many more there are.
 const MAX_LISTED: usize = 30;
 const MAX_PROBLEMS: usize = 60;
-/// Pages of one 端 a check renders.
+/// Pages of one surface a check renders.
 // ponytail: each page is rendered once and each of its links once more; check in the background and keep the
-// result per draft state if an 端 ever has hundreds of pages.
+// result per draft state if a surface ever has hundreds of pages.
 const MAX_PAGES: usize = 40;
 /// A string in a script longer than this is not an address.
 const MAX_LITERAL: usize = 300;
 
-/// A project ready to be staged: its files as they will be stored (paths already inside the 端's folder), and
+/// A project ready to be staged: its files as they will be stored (paths already inside the surface's folder), and
 /// what was done to them.
 pub struct Wrapped {
     pub files: Vec<(String, String)>,
@@ -110,7 +110,7 @@ fn why_not(path: &str) -> Option<String> {
     site::check_path(path).err()
 }
 
-/// Whether an address is already inside the 端 at `base` (`/shop`): `/shop`, `/shop/…`.
+/// Whether an address is already inside the surface at `base` (`/shop`): `/shop`, `/shop/…`.
 fn under(url: &str, base: &str) -> bool {
     url.strip_prefix(base).is_some_and(|rest| rest.is_empty() || rest.starts_with(|c: char| "/?#\"')".contains(c) || c.is_whitespace()))
 }
@@ -200,8 +200,8 @@ fn strong_call(before: &str, path: &str) -> bool {
 }
 
 /// A script with two kinds of string moved, and every other string left alone (only the project knows what it
-/// means): the exact address of one of the project's files (`"/assets/logo.png"`) goes under the 端, and an
-/// address plainly asked of the project's back end (`fetch("/api/todos")`) goes under the 端's functions
+/// means): the exact address of one of the project's files (`"/assets/logo.png"`) goes under the surface, and an
+/// address plainly asked of the project's back end (`fetch("/api/todos")`) goes under the surface's functions
 /// (`/shop/_fn/api/todos`), where a function written here can answer it without the script being touched again.
 fn rebase_script(path: &str, js: &str, base: &str, names: &HashSet<String>, files: &mut usize, calls: &mut usize) -> String {
     let mut out = String::with_capacity(js.len() + 64);
@@ -268,7 +268,7 @@ fn lift_scripts(page: &str, html: &str, base: &str) -> (String, Vec<(String, Str
     (out, files)
 }
 
-/// Reads a zip of a project and makes it ready for the 端 `end` (empty: the site itself): picks what to serve,
+/// Reads a zip of a project and makes it ready for the surface `end` (empty: the site itself): picks what to serve,
 /// leaves out what cannot be stored, and adapts the rest to its new address.
 pub fn prepare(end: &str, bytes: &[u8]) -> Result<Wrapped, String> {
     let bad_zip = |e: zip::result::ZipError| format!("压缩包读不出来：{e}。请上传 zip 格式的压缩包。");
@@ -501,7 +501,7 @@ fn names_a_file(path: &str) -> bool {
     site::EXTENSIONS.contains(&e.as_str()) || site::BINARY_EXTENSIONS.contains(&e.as_str()) || ["pdf", "mp3", "wav", "ogg", "wasm", "eot", "csv", "zip"].contains(&e.as_str())
 }
 
-/// Everything about one 端 (empty name: the site itself) that keeps it from working as it stands in the drafts,
+/// Everything about one surface (empty name: the site itself) that keeps it from working as it stands in the drafts,
 /// each with where it is and what to do. Read from the files and the server's own render, with no browser.
 pub fn check(app: &App, conn: &Connection, end: &str) -> Result<Value, String> {
     let ends = crate::ends::load(conn, true);
@@ -533,7 +533,7 @@ pub fn check(app: &App, conn: &Connection, end: &str) -> Result<Value, String> {
     let mut p = Problems { list: vec![], unsure: vec![], seen: HashSet::new() };
     let mut notes: Vec<String> = vec![];
     let fn_hint = format!("{folder}_fn/");
-    // An 端 of functions alone (the back end of an app, a device's API) has no page at all, and so no home page to miss.
+    // A surface of functions alone (the back end of an app, a device's API) has no page at all, and so no home page to miss.
     let only_functions = !mine.is_empty() && mine.iter().all(|p| !p.ends_with(".html")) && mine.iter().any(|p| crate::func::is_fn_path(p));
     if only_functions {
         notes.push("这个端只有函数（接口），没有页面：不查首页和页面，函数用 run_function 试。".into());
@@ -547,7 +547,7 @@ pub fn check(app: &App, conn: &Connection, end: &str) -> Result<Value, String> {
 
     let fragments = site::pulled_in(conn, Mode::Preview)?;
     let mut pages = 0;
-    // The script that routes by itself, and whether any script names the 端's own address (it was built for it).
+    // The script that routes by itself, and whether any script names the surface's own address (it was built for it).
     let (mut router, mut knows_base): (Option<&String>, bool) = (None, false);
     for path in mine.iter().copied() {
         let hidden = path.split('/').any(|seg| seg.starts_with('_')) || path.rsplit('/').next() == Some(site::FALLBACK);
@@ -558,7 +558,7 @@ pub fn check(app: &App, conn: &Connection, end: &str) -> Result<Value, String> {
                 continue;
             }
             let url = format!("/{}", path.strip_suffix("index.html").unwrap_or_else(|| path.trim_end_matches(".html")));
-            let (status, body) = crate::web::site::draft(app, conn, &url);
+            let (status, body) = crate::pages::draft(app, conn, &url);
             let html = String::from_utf8_lossy(&body).into_owned();
             let seen = crate::check::inspect(app, conn, &url, status, &html);
             if status == 500 {
@@ -773,7 +773,7 @@ fn script(p: &mut Problems, file: &str, js: &str, strings: &Strings, folder: &st
         if !plain(path) {
             continue;
         }
-        // Seen from the site's root, or (only for what is plainly a request) from the 端's own folder.
+        // Seen from the site's root, or (only for what is plainly a request) from the surface's own folder.
         let abs = if path.starts_with('/') {
             path.to_string()
         } else if before.ends_with("fetch(") || opened(before) {

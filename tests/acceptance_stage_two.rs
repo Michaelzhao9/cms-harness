@@ -1,5 +1,5 @@
 //! Stage two end to end, with a scripted model standing in for the real one: the chat builds a booking form,
-//! the admin publishes it, a visitor books, the admin sees it; then member login brings 用户管理.
+//! the admin publishes it, a visitor books, the admin sees it; then member login brings Members.
 
 mod common;
 
@@ -108,21 +108,21 @@ async fn the_chat_builds_a_booking_form_a_visitor_books_and_members_get_a_screen
     let (_, _, log) = get_with(&app, "/admin/v/booking_log", Some(&session.0)).await;
     assert!(log.contains("张三") && log.contains("13800000000"));
 
-    // 5. Member login through the chat brings 用户管理; a visitor signs up; the admin disables them.
+    // 5. Member login through the chat brings Members; a visitor signs up; the admin disables them.
     app.set_model(Arc::new(Scripted(Mutex::new(VecDeque::from([
         tools(vec![("set_member_login", json!({"enabled": true, "note": "网站加登录"}))]),
-        say("会员登录打开了（草稿），左边多了「用户管理」。"),
+        say("会员登录打开了（草稿），网站的「配置」里多了「会员」。"),
     ])))));
     chat_turn(&app, &session, "网站加个会员登录").await;
     let (_, _, admin) = get_with(&app, "/admin", Some(&session.0)).await;
-    assert!(admin.contains("/admin/members"));
+    assert!(admin.contains("href=\"/admin/people\""), "the site's members, in its Setup folder");
     publish_everything(&app, &session).await;
     let (s, _, _) = post_form(&app, "/account/signup", None, &[("email", "visitor@example.com"), ("password", "long-enough-1")]).await;
     assert_eq!(s, StatusCode::SEE_OTHER);
-    let (_, _, members) = get_with(&app, "/admin/members", Some(&session.0)).await;
+    let (_, _, members) = get_with(&app, "/admin/people", Some(&session.0)).await;
     assert!(members.contains("visitor@example.com"));
     let id = ok(&app, &builder(), "list_members", json!({}))["items"][0]["id"].to_string();
-    let (s, _, _) = post_form(&app, &format!("/admin/members/{id}/status"), Some(&session), &[("status", "disabled")]).await;
+    let (s, _, _) = post_form(&app, &format!("/admin/people/{id}/status"), Some(&session), &[("status", "disabled")]).await;
     assert_eq!(s, StatusCode::SEE_OTHER);
     let (s, _, page) = post_form(&app, "/account/login", None, &[("email", "visitor@example.com"), ("password", "long-enough-1")]).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{page}");

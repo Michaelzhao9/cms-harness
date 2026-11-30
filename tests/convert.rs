@@ -109,7 +109,7 @@ async fn fill(app: &Shared) -> Made {
     let moved = post("Old name", "<p>Closed on Mondays.</p>");
     ok(app, &b, "set_view", json!({ "name": "posts_list", "title": "文章列表", "collection": "posts", "note": "n", "columns": ["title"], "filters": [], "sort": "title", "actions": ["create", "edit"] }));
     ok(app, &b, "set_member_login", json!({ "enabled": true, "note": "登录" }));
-    ok(app, &b, "set_end", json!({ "name": "teacher", "title": "老师端", "enter": "member.kind == 'teacher'", "note": "建老师端" }));
+    ok(app, &b, "set_end", json!({ "name": "teacher", "title": "老师端", "enter": "member.kind == 'teacher'", "accounts": "site", "note": "建老师端" }));
     ok(app, &b, "set_site_settings", json!({ "name": "陶瓷小站", "note": "改名" }));
     ok(app, &b, "set_site_notes", json!({ "text": "这个站卖手工陶瓷。", "note": "备忘" }));
     file("index.html", "<h1>首页</h1>{% for p in collection('posts', sort='id') %}<p>{{ p.title }}<img src=\"{{ p.cover }}\"></p>{% endfor %}");

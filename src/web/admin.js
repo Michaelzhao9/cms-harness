@@ -1,7 +1,7 @@
 // cms-harness admin: the one script the admin loads. Every page works without it; this only enhances:
 // the chat (sending without a reload, the event stream, sizes, toasts), the site preview (history, change
 // numbers, pick mode) and forms that show their buttons once something changed. Plain ES2020, no build step.
-// The page's language (settings → 语言 / Language): Chinese text, or the English beside it.
+// The page's language (settings → Language / Language): Chinese text, or the English beside it.
 const tr = (zh, en) => (document.documentElement.lang === 'en' ? en : zh);
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -18,6 +18,14 @@ async function send(url, body) {
   if (!res.ok) throw new Error((await res.text()) || tr(`出错了（${res.status}）`, `Something went wrong (${res.status})`));
 }
 
+/** Shows the times under `root` (kept in UTC) in the reader's own zone. */
+function localTimes(root) {
+  for (const t of root.querySelectorAll('time[data-utc]')) {
+    const d = new Date(t.getAttribute('datetime'));
+    if (!Number.isNaN(d.getTime())) t.textContent = d.toLocaleString(document.documentElement.lang === 'en' ? 'en' : 'zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+  }
+}
+
 function form(fields) {
   const body = new URLSearchParams({ csrf });
   for (const [k, v] of Object.entries(fields)) body.set(k, v);
@@ -30,15 +38,6 @@ const log = $('[data-log]');
 const composer = $('[data-composer]');
 const ask = $('[data-ask]');
 const ctxInput = $('[data-ctx]');
-// A page may hand the chat its next request (`?ask=…`): it waits in the box for the person to send it.
-const handed = new URLSearchParams(location.search).get('ask');
-if (handed && ask && !ask.disabled) {
-  ask.value = handed;
-  const here = new URL(location.href);
-  here.searchParams.delete('ask');
-  history.replaceState(null, '', here);
-  ask.focus();
-}
 const chipsBox = $('[data-chips]');
 const errorBox = $('[data-chat-error]');
 const baseTitle = document.title;
@@ -66,6 +65,12 @@ function setMode(m, focus) {
   });
   send('/admin/prefs', form({ chat: m })).catch(() => {});
   if (focus && m !== 'mini') setTimeout(() => ask?.focus(), 0);
+}
+
+// A surface in the nav folds on its own (<details>); this only remembers how the admin left it. Saved on the
+// click, not on `toggle`, which also fires for one that comes open with the page.
+for (const d of $$('.nav details[data-end]')) {
+  $('summary', d).addEventListener('click', () => send('/admin/prefs', form({ end: d.dataset.end, part: d.dataset.part || '', fold: d.open ? 'closed' : 'open' })).catch(() => {}));
 }
 
 function openLog(open) {
@@ -115,16 +120,235 @@ function renderChips() {
   chipsBox.hidden = picked.length === 0;
 }
 
-async function sendMessage(body) {
+// ---------- files for the next message ----------
+// Dragged onto the chat, pasted into the box or picked with the paperclip: they wait in one list above the box,
+// each on a card that is there at once. Previews are data: addresses (the admin's policy allows no blob: ones).
+
+const fileInput = $('[data-files]');
+const fileList = $('[data-file-list]');
+const fileStatus = $('[data-file-status]');
+const limits = { files: Number(composer?.dataset.maxFiles) || 10, file: Number(composer?.dataset.maxFile) || Infinity, total: Number(composer?.dataset.maxTotal) || Infinity };
+/** The files waiting to be sent: `{ file, card, bar }`. */
+let waiting = [];
+let sending = false;
+
+const sizeText = (n) => (n < 1048576 ? `${Math.ceil(n / 1024)} KB` : `${(n / 1048576).toFixed(1).replace(/\.0$/, '')} MB`);
+/** Pictures the chat takes as pictures; anything else gets a label. */
+const PICTURE = /^image\/(png|jpeg|gif|webp)$/;
+const KINDS = { pdf: 'PDF', doc: 'DOC', docx: 'DOC', xls: 'XLS', xlsx: 'XLS', ppt: 'PPT', pptx: 'PPT', zip: 'ZIP' };
+
+function kindOf(file) {
+  const ext = (/\.([a-z0-9]{1,8})$/i.exec(file.name)?.[1] || '').toLowerCase();
+  return KINDS[ext] || (ext && ext.length <= 4 ? ext.toUpperCase() : 'FILE');
+}
+
+/** Says something to a screen reader, without interrupting. */
+function say(text) {
+  if (fileStatus) fileStatus.textContent = text;
+}
+
+/** A card for `entry.file`: its name and size at once; a picture's thumbnail fades in when it has been read. */
+function fileCard(entry) {
+  const { file } = entry;
+  const el = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    e.className = cls;
+    if (text) e.textContent = text;
+    return e;
+  };
+  const card = el('li', 'fcard');
+  const pic = el('span', 'pic');
+  const what = el('span', 'what');
+  const name = el('span', 'name', file.name);
+  name.title = file.name;
+  what.append(name, el('span', 'meta', sizeText(file.size)));
+  const bar = el('progress', '');
+  bar.max = 1;
+  bar.value = 0;
+  bar.hidden = true;
+  bar.setAttribute('aria-label', tr(`正在上传 ${file.name}`, `Uploading ${file.name}`));
+  const x = el('button', 'x', '×');
+  x.type = 'button';
+  x.setAttribute('aria-label', tr(`去掉 ${file.name}`, `Remove ${file.name}`));
+  x.addEventListener('click', () => {
+    if (sending) return;
+    waiting = waiting.filter((w) => w !== entry);
+    card.remove();
+    fileList.hidden = waiting.length === 0;
+    say(tr(`去掉了 ${file.name}，还有 ${waiting.length} 个文件。`, `Removed ${file.name}; ${waiting.length} file(s) left.`));
+    (fileList.querySelector('.x') || ask)?.focus();
+  });
+  card.append(pic, what, bar, x);
+  if (PICTURE.test(file.type)) {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.alt = '';
+      img.onload = () => {
+        img.onload = null;
+        // A whole photo as a data: address is tens of megabytes: the card keeps a small copy of it.
+        const scale = Math.max(96 / img.naturalWidth, 96 / img.naturalHeight);
+        if (scale < 1) {
+          const c = document.createElement('canvas');
+          c.width = Math.round(img.naturalWidth * scale);
+          c.height = Math.round(img.naturalHeight * scale);
+          c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+          img.src = c.toDataURL('image/webp', 0.8);
+        }
+        pic.replaceChildren(img);
+        requestAnimationFrame(() => img.classList.add('in'));
+      };
+      img.onerror = () => (pic.textContent = kindOf(file));
+      img.src = reader.result;
+    };
+    reader.onerror = () => (pic.textContent = kindOf(file));
+    reader.readAsDataURL(file);
+  } else {
+    pic.textContent = kindOf(file);
+  }
+  return Object.assign(entry, { card, bar });
+}
+
+/** Adds files to the list, as far as one message can carry them; what does not fit is said, not sent. */
+function addFiles(files, folders = 0) {
+  if (!composer || !fileList || sending) return;
+  showError('');
+  const no = [];
+  if (folders) no.push(tr('文件夹不能直接加：先压缩成 zip 再拖进来。', 'A folder cannot be added as it is: zip it first.'));
+  let total = waiting.reduce((n, w) => n + w.file.size, 0);
+  let added = 0;
+  for (const file of files) {
+    if (waiting.length >= limits.files) {
+      no.push(tr(`一条消息最多附 ${limits.files} 个文件，多出来的没有加上。`, `A message takes at most ${limits.files} files; the rest were not added.`));
+      break;
+    }
+    if (!file.size) no.push(tr(`「${file.name}」是空的，没有加上。`, `“${file.name}” is empty and was not added.`));
+    else if (file.size > limits.file) no.push(tr(`「${file.name}」有 ${sizeText(file.size)}，没有加上：一个文件最多 ${sizeText(limits.file)}。`, `“${file.name}” is ${sizeText(file.size)} and was not added: a file can be ${sizeText(limits.file)} at most.`));
+    else if (total + file.size > limits.total) no.push(tr(`「${file.name}」没有加上：一条消息的文件加起来最多 ${sizeText(limits.total)}。`, `“${file.name}” was not added: the files of one message can be ${sizeText(limits.total)} together at most.`));
+    else {
+      total += file.size;
+      const entry = fileCard({ file });
+      waiting.push(entry);
+      fileList.append(entry.card);
+      added += 1;
+    }
+  }
+  fileList.hidden = waiting.length === 0;
+  if (no.length) showError(no.join(' '));
+  if (added) say(tr(`加了 ${added} 个文件，一共 ${waiting.length} 个。`, `Added ${added} file(s), ${waiting.length} in all.`));
+  if (mode() === 'mini') setMode('floating', true);
+  else if (ask && !ask.disabled) ask.focus();
+}
+
+/** While the files go up: the cards show how far each has got, and nothing in the box changes under them. */
+function setSending(on, failed) {
+  sending = on;
+  composer.classList.toggle('sending', on);
+  if (ask) ask.readOnly = on;
+  const sendBtn = $('.send', composer);
+  if (sendBtn) sendBtn.disabled = on || running;
+  for (const w of waiting) {
+    w.bar.hidden = !on;
+    if (on) w.bar.value = 0;
+    w.card.classList.toggle('failed', !!failed);
+  }
+}
+
+/** The request carries the files one after another: each card fills as its own bytes go out. */
+function showProgress(loaded, total) {
+  const sent = (loaded / (total || 1)) * waiting.reduce((n, w) => n + w.file.size, 0);
+  let before = 0;
+  for (const w of waiting) {
+    w.bar.value = Math.max(0, Math.min(1, (sent - before) / w.file.size));
+    before += w.file.size;
+  }
+}
+
+/** `send` for a body with files in it: the same answer, and how much has gone up meanwhile (`fetch` cannot tell). */
+function upload(url, body, onProgress) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open('POST', url);
+    x.setRequestHeader('x-hc-fetch', '1');
+    x.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded, e.total);
+    x.onload = () => {
+      if (x.status >= 200 && x.status < 300) resolve();
+      else if (x.status === 413) reject(new Error(tr('这些文件加起来太大，没有发出去。去掉几个再发。', 'These files are too large together and were not sent. Remove some and send again.')));
+      else reject(new Error(x.responseText || tr(`出错了（${x.status}）`, `Something went wrong (${x.status})`)));
+    };
+    x.onerror = () => reject(new Error(tr('没有发出去：网络断了，或者服务器没有回应。文件还在，可以再发一次。', 'Not sent: the network dropped, or the server did not answer. The files are still here; send again.')));
+    x.send(body);
+  });
+}
+
+fileInput?.addEventListener('change', () => {
+  addFiles([...fileInput.files]);
+  // The list holds them now; emptied, the input can be given the same file again.
+  fileInput.value = '';
+});
+
+ask?.addEventListener('paste', (e) => {
+  const data = e.clipboardData;
+  const files = [...(data?.files || [])];
+  // A sheet or a document copies its cells as text and as a picture of them: that paste is the text.
+  if (!files.length || (data.types.includes('text/plain') && data.types.includes('text/html'))) return;
+  e.preventDefault();
+  addFiles(files);
+});
+
+// Dragging: while files are over the page, letting go anywhere is this page's to handle (the browser would open
+// the file in place of the admin); over the chat it adds them, elsewhere it does nothing. A file input keeps its
+// own way of taking a drop.
+let dragEnds = 0;
+
+function dragging(over) {
+  document.documentElement.classList.toggle('file-drag', over !== null);
+  if (chat && chat.classList.contains('dropping') !== !!over) {
+    chat.classList.toggle('dropping', !!over);
+    if (over) say(tr('松手，把文件加进对话。', 'Let go to add the files to the chat.'));
+  }
+  clearTimeout(dragEnds);
+  // No event says the drag left the window or was given up: it is over when `dragover` stops coming.
+  if (over !== null) dragEnds = setTimeout(() => dragging(null), 600);
+}
+
+const dragsFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files') && !e.target.closest?.('input[type=file]');
+
+document.addEventListener('dragover', (e) => {
+  if (!dragsFiles(e)) return;
+  e.preventDefault();
+  const over = !!chat?.contains(e.target);
+  e.dataTransfer.dropEffect = over ? 'copy' : 'none';
+  dragging(over);
+});
+
+document.addEventListener('drop', (e) => {
+  if (!dragsFiles(e)) return;
+  e.preventDefault();
+  const over = !!chat?.contains(e.target);
+  dragging(null);
+  if (!over) return;
+  const items = [...(e.dataTransfer.items || [])].filter((i) => i.kind === 'file');
+  const folders = items.filter((i) => i.webkitGetAsEntry?.()?.isDirectory);
+  const files = items.length ? items.filter((i) => !folders.includes(i)).map((i) => i.getAsFile()).filter(Boolean) : [...e.dataTransfer.files];
+  addFiles(files, folders.length);
+});
+
+async function sendMessage(body, onProgress) {
   showError('');
   askToNotify();
   try {
-    await send('/admin/chat', body);
+    await (onProgress ? upload('/admin/chat', body, onProgress) : send('/admin/chat', body));
   } catch (e) {
     showError(e.message);
     return false;
   }
   setRunning(true);
+  // What the assistant changes from now on is this tab's: the entries after the newest one shown so far.
+  if (frame) {
+    line.from = Math.max(0, ...$$('.chg[data-entry]', log || document).map((a) => Number(a.dataset.entry)));
+    keepLine();
+  }
   listen();
   return true;
 }
@@ -134,10 +358,10 @@ function setRunning(on) {
   shell?.classList.toggle('busy', on);
   if (ask) {
     ask.disabled = on;
-    ask.placeholder = on ? tr('正在处理…', 'Working…') : tr('想改什么，直接说。图片可以附上。', 'Say what to change. You can attach images.');
+    ask.placeholder = on ? tr('正在处理…', 'Working…') : tr('想改什么，直接说。文件和图片可以拖进来。', 'Say what to change. Drop in files and pictures.');
   }
   const sendBtn = $('.send', composer || document);
-  if (sendBtn) sendBtn.disabled = on;
+  if (sendBtn) sendBtn.disabled = on || sending;
 }
 
 composer?.addEventListener('submit', async (e) => {
@@ -146,11 +370,23 @@ composer?.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (action === '/admin/prefs') return setMode(by.value, true);
   if (action === '/admin/chat/stop') return send('/admin/chat/stop', form({})).catch((err) => showError(err.message));
+  if (sending) return;
   const body = new FormData(composer);
   body.set('ctx', ctxText());
-  if (!String(body.get('text') || '').trim() && !$('[data-files]')?.files.length) return;
-  if (await sendMessage(body)) {
+  // The files are the list's, not the input's (which is empty once the list took them).
+  body.delete('files');
+  for (const w of waiting) body.append('files', w.file, w.file.name);
+  if (!String(body.get('text') || '').trim() && !waiting.length) return;
+  const withFiles = waiting.length > 0;
+  if (withFiles) setSending(true);
+  const sent = await sendMessage(body, withFiles ? showProgress : null);
+  if (withFiles) setSending(false, !sent);
+  if (sent) {
     composer.reset();
+    fitAsk();
+    waiting = [];
+    fileList?.replaceChildren();
+    if (fileList) fileList.hidden = true;
     picked = [];
     renderChips();
     if (ctxInput) ctxInput.value = currentCtx;
@@ -158,12 +394,30 @@ composer?.addEventListener('submit', async (e) => {
   }
 });
 
-ask?.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-    e.preventDefault();
-    composer.requestSubmit();
-  }
+// Enter sends, Shift+Enter is a new line. An Enter that only ends a word being composed (Chinese, Japanese or
+// Korean input picking its characters) is neither: it belongs to the input method. Browsers say so in different
+// ways: `isComposing`, key code 229, or (Safari) an ordinary Enter that arrives just after the composition ended.
+let composing = false;
+let composedAt = 0;
+ask?.addEventListener('compositionstart', () => (composing = true));
+ask?.addEventListener('compositionend', () => {
+  composing = false;
+  composedAt = Date.now();
 });
+ask?.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' || e.shiftKey) return;
+  if (e.isComposing || composing || e.keyCode === 229 || Date.now() - composedAt < 80) return;
+  e.preventDefault();
+  composer.requestSubmit();
+});
+
+/** The box is as tall as what is typed in it, up to a few lines; then it scrolls. */
+function fitAsk() {
+  if (!ask) return;
+  ask.style.height = 'auto';
+  if (ask.value) ask.style.height = `${Math.min(ask.scrollHeight, 168)}px`;
+}
+ask?.addEventListener('input', fitAsk);
 ask?.addEventListener('focus', () => mode() === 'floating' && openLog(true));
 chat?.addEventListener('click', askToNotify);
 
@@ -173,8 +427,9 @@ document.addEventListener('submit', async (e) => {
   if (log?.contains(f) && f.action.endsWith('/admin/chat')) {
     e.preventDefault();
     sendMessage(new FormData(f, e.submitter));
-  } else if ((log?.contains(f) || f.matches('[data-standing]')) && /\/admin\/(requests\/\d+\/(approve|decline)|chat\/approval\/revoke)$/.test(f.action)) {
-    // A request's yes or no, or taking back a standing approval: the log is drawn again with the outcome.
+  } else if ((log?.contains(f) || f.matches('[data-standing]')) && /\/admin\/(requests\/\d+\/(approve|decline)|chat\/approval\/revoke|chat\/undo\/\d+|settings\/channels\/(pin|dismiss|telegram|add))$/.test(f.action)) {
+    // A request's yes or no, taking back a standing approval or a direct publish, a step of connecting a chat app:
+    // the log is drawn again with the outcome.
     e.preventDefault();
     const body = new FormData(f, e.submitter);
     body.set('csrf', csrf);
@@ -191,6 +446,20 @@ document.addEventListener('submit', async (e) => {
   }
 });
 $('[data-log-close]')?.addEventListener('click', () => openLog(false));
+
+// A reply can be taken away as text: its button copies the reply as it was written (the button carries it), and
+// says so.
+log?.addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-copy]');
+  if (!b) return;
+  try {
+    await navigator.clipboard.writeText(b.dataset.copy.trim());
+    b.textContent = tr('已复制', 'Copied');
+  } catch (_) {
+    b.textContent = tr('没复制成', 'Not copied');
+  }
+  setTimeout(() => (b.textContent = tr('复制', 'Copy')), 1600);
+});
 
 document.addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k' && chat) {
@@ -231,7 +500,10 @@ function apply(view) {
   shell.dataset.chatId = view.id;
   const open = new Set($$('details[data-k][open]', log).map((d) => d.dataset.k));
   const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  const stepsBefore = log.querySelectorAll('.steps li').length;
   log.innerHTML = view.html;
+  // Only what is new arrives: the log is drawn afresh each time, and what was there already should not move.
+  if (stepsBefore) [...log.querySelectorAll('.steps li')].slice(stepsBefore).forEach((li) => li.classList.add('new'));
   chat.classList.toggle('has-log', !!$('.turn', log));
   for (const d of $$('details[data-k]', log)) if (open.has(d.dataset.k)) d.open = true;
   if (nearBottom || view.running) log.scrollTop = log.scrollHeight;
@@ -239,6 +511,7 @@ function apply(view) {
   setRunning(view.running);
   if (!view.model && ask) ask.disabled = true;
   for (const el of $$('[data-status-label]')) el.textContent = view.status.label;
+  setPhase(view.running ? view.status.phase : '', view.status.word);
   const step = $('[data-status-step]');
   if (step) step.textContent = view.status.step ? tr(`第 ${view.status.step} 步`, `Step ${view.status.step}`) : '';
   const miniStep = $('[data-mini-step]');
@@ -248,7 +521,56 @@ function apply(view) {
     source.close();
     source = null;
   }
+  // The assistant's changes from a message sent in this tab go on its line as they come.
+  if (frame && line.from != null) {
+    for (const a of $$('.chg[data-entry]', log)) if (Number(a.dataset.entry) > line.from) noteChange(Number(a.dataset.entry), { page: a.dataset.page });
+    if (!view.running) {
+      line.from = null;
+      keepLine();
+    }
+  }
   if (was && !view.running) ended(view);
+}
+
+// While a turn runs the box says what kind of work is under way, in words that change as it goes on: a list for
+// each kind (`view.status.phase`), walked through at a reading pace. The step itself is said beside the word.
+const PHASE_WORDS = {
+  think: [['思考中', 'Thinking'], ['琢磨一下', 'Turning it over'], ['理一理思路', 'Sorting it out'], ['想想怎么做', 'Working out how'], ['斟酌细节', 'Weighing the details']],
+  read: [['翻看内容', 'Looking through'], ['查一查', 'Looking it up'], ['核对现状', 'Checking what is there'], ['找相关的地方', 'Finding where it is']],
+  write: [['搭建中', 'Building'], ['动手改', 'Making the change'], ['一处处落实', 'Putting it in place'], ['细细打磨', 'Finishing it']],
+  check: [['检查一遍', 'Checking it over'], ['核对结果', 'Checking the result']],
+  ask: [['等你回答', 'Waiting for you']],
+  reply: [['组织语言', 'Putting it into words'], ['写回复', 'Writing the reply']],
+};
+let phase = '';
+let phaseAt = 0;
+let phaseTimer = null;
+
+function showWord(text) {
+  for (const el of $$('[data-status-word]')) {
+    if (el.textContent === text) continue;
+    el.textContent = text;
+    // The new word comes in; the animation is restarted by taking the class off and on.
+    el.classList.remove('in');
+    void el.offsetWidth;
+    el.classList.add('in');
+  }
+}
+
+function setPhase(next, first) {
+  if (next === phase) return;
+  phase = next;
+  phaseAt = 0;
+  clearInterval(phaseTimer);
+  phaseTimer = null;
+  if (!next) return;
+  const words = PHASE_WORDS[next] || PHASE_WORDS.think;
+  showWord(first || tr(...words[0]));
+  if (words.length < 2) return;
+  phaseTimer = setInterval(() => {
+    phaseAt = (phaseAt + 1) % words.length;
+    showWord(tr(...words[phaseAt]));
+  }, 2600);
 }
 
 function setPending(n) {
@@ -270,8 +592,13 @@ function ended(view) {
   if (view.stopped) return;
   const failed = !!view.error;
   const n = view.summary.changes;
-  const text = failed ? view.error : n ? tr(`${view.summary.places}，${n} 处改动，都是草稿。`, `${view.summary.places}: ${n} changes, all drafts.`) : tr('这一轮做完了。', 'This turn is done.');
-  if (mode() !== 'docked' || document.hidden) toast(failed ? tr('没做成', 'Not done') : tr('改好了', 'Done'), text, failed, n > 0);
+  const text = failed ? view.error : n ? tr(`${view.summary.places}，${n} 处改动，都是草稿。`, `${view.summary.places}: ${n} changes, all drafts.`) : '';
+  // A note where the admin will see it: not when the conversation is open in front of them, which says it itself.
+  const inView = mode() === 'docked' || (mode() === 'floating' && chat?.classList.contains('open'));
+  if (!inView || document.hidden) toast(failed ? tr('没做成', 'Not done') : n ? tr('改好了', 'Done') : tr('回复好了', 'Replied'), text, failed, n > 0);
+  // What this page shows may be what was just changed: with the conversation beside it, show the page as it is
+  // now. (On the workbench the preview was reloaded above; with the conversation floating, the note says so.)
+  if (!failed && n > 0 && mode() === 'docked' && !shell.classList.contains('workbench')) refreshPage();
   if (document.hidden) {
     document.title = `${failed ? '! ' : '✓ '}${baseTitle}`;
     if ('Notification' in window && Notification.permission === 'granted') {
@@ -282,11 +609,18 @@ function ended(view) {
   }
 }
 
+/** Shows the page again as the server has it now, when nothing on it would be lost: nothing half typed in a form
+ * or in the chat box, no file waiting, no menu open, no field in use. Otherwise it is left as it is. */
+function refreshPage() {
+  const busy = $('form.is-dirty') || (ask && ask.value.trim()) || picked.length || $('details[data-menu][open]') || $('.main :is(input, textarea, select):focus');
+  if (!busy) location.reload();
+}
+
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) document.title = baseTitle;
 });
 
-function toast(title, text, failed, withChanges) {
+function toast(title, text, failed, withChanges, link = null) {
   const box = $('[data-toasts]');
   if (!box) return;
   const t = document.createElement('div');
@@ -322,6 +656,13 @@ function toast(title, text, failed, withChanges) {
     });
     acts.append(look);
   }
+  if (link) {
+    const a = document.createElement('a');
+    a.className = 'btn';
+    a.href = link.href;
+    a.textContent = link.label;
+    acts.append(a);
+  }
   const openChat = document.createElement('button');
   openChat.type = 'button';
   openChat.className = 'btn2';
@@ -352,7 +693,7 @@ let want = null; // a change to show once its page is ready
 let navIndex = 0;
 let pickOn = false;
 let marksOn = !stage?.classList.contains('nomarks');
-// Drafts come from the admin's preview entry (/_hc/preview/<token>); 线上 is the live site ('' or its origin).
+// Drafts come from the admin's preview entry (/_hc/preview/<token>); live is the live site ('' or its origin).
 const previewBase = stage?.dataset.preview || '';
 const liveBase = stage?.dataset.live || '';
 
@@ -389,9 +730,12 @@ function markActive(n = page.active) {
   for (const a of $$('.chg', log || document)) a.classList.toggle('on', n != null && a.dataset.n === String(n));
 }
 
-/** Shows a change: on this page, on a page where it was seen, on its own page, else follows its link. */
+/** Shows a change: on this page, on a page where it was seen, on its own page, else follows its link. The bar
+ * under the preview then offers to take it back, or to do it again. */
 function goToChange(a) {
   const n = a.dataset.n ? Number(a.dataset.n) : null;
+  focused = a.dataset.entry ? { id: Number(a.dataset.entry), state: a.dataset.entryState } : null;
+  updateNavigator();
   if (!frame || n == null) return (location.href = a.href);
   if (page.changes.includes(n)) return activate(n);
   const where = [...seen].find(([, list]) => list.includes(n))?.[0] || a.dataset.page;
@@ -413,9 +757,167 @@ function updateNavigator() {
   const nav = $('[data-navigator]');
   if (!nav) return;
   const n = page.changes.length;
-  nav.hidden = n === 0 || !marksOn;
+  const count = $('[data-nav-count]', nav);
+  count.hidden = n === 0 || !marksOn;
   $('[data-nav-text]', nav).textContent = tr(`本页 ${n} 处改动，还没发布`, `${n} unpublished changes on this page`);
   $('[data-nav-pos]', nav).textContent = `${Math.min(navIndex + 1, n)} / ${n}`;
+  const take = $('[data-nav-take]', nav);
+  take.hidden = !focused || focused.state === 'published';
+  take.textContent = focused?.state === 'redo' ? tr('重做', 'Redo') : tr('撤销这处', 'Undo this');
+  // The link is given its address only when shown: the page's own links are the back office's navigation.
+  const gone = $('[data-nav-gone]', nav);
+  gone.hidden = focused?.state !== 'published';
+  if (!gone.hidden) gone.href = '/admin/releases';
+  nav.hidden = count.hidden && !focused;
+}
+
+// ---------- taking a change back, and doing it again ----------
+// Any change, the assistant's or one by hand, is taken back by the server (`/admin/hand/<id>/undo`), which puts
+// its drafts back and says when it no longer can: it went live (the releases take it back then), or the same place
+// was changed again another way. Later changes of the same place go with it; the admin is asked first.
+
+/** A change shown from its card or from the line: {id, state: 'undo' | 'redo' | 'published'}. */
+let focused = null;
+
+/** Takes a change back (`redo`: does it again). Resolves to false when the admin says no to what goes with it;
+ * throws with the server's words when it cannot be done. */
+async function takeBack(id, redo) {
+  const url = `/admin/hand/${id}/${redo ? 'redo' : 'undo'}`;
+  let out = await canvasSave(url, { along: 0 });
+  if (out.ask) {
+    const which = out.which.map((w) => `· ${w}`).join('\n');
+    const q = redo
+      ? tr(`它是和后面 ${out.ask} 处改动一起撤销的，会一起重做：\n${which}\n继续吗？`, `It was undone together with ${out.ask} later changes, which are redone with it:\n${which}\nGo on?`)
+      : tr(`同一处在它之后又改过 ${out.ask} 次，会一起撤销：\n${which}\n继续吗？`, `${out.ask} later changes of the same place are undone with it:\n${which}\nGo on?`);
+    if (!window.confirm(q)) return false;
+    out = await canvasSave(url, { along: out.ask });
+    if (out.ask) return false;
+  }
+  // The pen's own undo steps were about the drafts as they were.
+  done.length = 0;
+  undone.length = 0;
+  return true;
+}
+
+function cannotTakeBack(err, redo) {
+  const gone = err.status === 410 ? { href: '/admin/releases', label: tr('发布记录', 'Releases') } : null;
+  toast(redo ? tr('没重做成', 'Could not redo') : tr('没撤销成', 'Could not undo'), err.message, true, false, gone);
+}
+
+/** After a change was taken back or done again elsewhere than the line: the preview and the chat's cards anew. */
+function retaken() {
+  closeBar();
+  reloadFrames();
+  if (log) fetchView();
+}
+
+$('[data-nav-take]')?.addEventListener('click', async (e) => {
+  if (!focused) return;
+  const btn = e.currentTarget;
+  const redo = focused.state === 'redo';
+  btn.disabled = true;
+  try {
+    if (await takeBack(focused.id, redo)) {
+      focused.state = redo ? 'undo' : 'redo';
+      retaken();
+    }
+  } catch (err) {
+    cannotTakeBack(err, redo);
+    if (err.status === 410) focused.state = 'published';
+  }
+  btn.disabled = false;
+  updateNavigator();
+});
+
+// Elsewhere (the publish review): a button that takes the newest change of a draft back, then shows the page anew.
+document.addEventListener('click', async (e) => {
+  const btn = e.target.closest?.('[data-take-back]');
+  if (!btn) return;
+  btn.disabled = true;
+  try {
+    if (await takeBack(Number(btn.dataset.takeBack), false)) return location.reload();
+  } catch (err) {
+    cannotTakeBack(err, false);
+  }
+  btn.disabled = false;
+});
+
+// ---------- the line of operations: the preview's back and forward ----------
+// One line per tab, kept in sessionStorage (a reload keeps it; another tab has its own): the pages opened in the
+// preview and the changes made from this tab, the assistant's and by hand, in the order they happened. Back over a
+// page goes to the page before; back over a change takes it back and shows where it was. Forward does each again.
+// A step that can no longer be undone or redone says why and is passed over, so the line never sticks.
+
+const LINE = 'hc-line';
+let line = { steps: [], at: -1, from: null };
+try {
+  line = { ...line, ...JSON.parse(sessionStorage.getItem(LINE) || '{}') };
+} catch (_) {}
+let walking = false; // the preview is going where the line took it: no new step
+let walkingTo = null; // the element of the change walked over, to select once its page is there
+if (frame) setHistory(canBack(), line.at < line.steps.length - 1);
+
+/** Whether back goes anywhere: over a change (it is taken back), or to the page before. A change can be the
+ * first step of all (the tab opened with no page reported yet): back still takes it back. */
+function canBack() {
+  return line.at > 0 || (line.at === 0 && !!line.steps[0]?.id);
+}
+
+function keepLine() {
+  try {
+    sessionStorage.setItem(LINE, JSON.stringify(line));
+  } catch (_) {}
+  setHistory(canBack(), line.at < line.steps.length - 1);
+}
+
+/** A new step. What was ahead (steps walked back over) is let go, as in a browser's history. */
+function addStep(step) {
+  line.steps = line.steps.slice(0, line.at + 1);
+  line.steps.push(step);
+  // ponytail: a line keeps its newest 300 steps; keep more if anyone ever walks back that far.
+  if (line.steps.length > 300) line.steps.splice(0, line.steps.length - 300);
+  line.at = line.steps.length - 1;
+  keepLine();
+}
+
+/** A change was made from this tab: once on the line, with the page it was made on. */
+function noteChange(id, where = {}) {
+  if (!id || line.steps.some((s) => s.id === id)) return;
+  addStep({ id, page: where.page || page.path || '/', src: where.src || null });
+}
+
+/** The page the line is on at step `i`. */
+function pageAt(i) {
+  for (let j = i; j >= 0; j--) if (line.steps[j]?.page) return line.steps[j].page;
+  return null;
+}
+
+let walkBusy = false;
+async function walk(by) {
+  const step = line.steps[by < 0 ? line.at : line.at + 1];
+  if (walkBusy || !step || (by < 0 && !canBack())) return;
+  walkBusy = true;
+  try {
+    if (step.id) {
+      try {
+        if (!(await takeBack(step.id, by > 0))) return;
+      } catch (err) {
+        cannotTakeBack(err, by > 0);
+      }
+    }
+    line.at += by;
+    keepLine();
+    focused = step.id ? { id: step.id, state: by < 0 ? 'redo' : 'undo' } : null;
+    updateNavigator();
+    const to = step.id || by > 0 ? step.page : pageAt(line.at);
+    if (to && frame) {
+      walking = true;
+      walkingTo = step.src || null;
+      navTo(to);
+    }
+  } finally {
+    walkBusy = false;
+  }
 }
 
 $('[data-nav-prev]')?.addEventListener('click', () => {
@@ -453,10 +955,19 @@ window.addEventListener('message', (e) => {
   const m = e.data;
   if (m.type === 'hc:navigated') {
     setPage(m.path);
-    setHistory(m.canBack, m.canForward);
   } else if (m.type === 'hc:ready') {
     setPage(m.path);
-    setHistory(m.canBack, m.canForward);
+    // Opening another page is a step on the line, unless the line itself (or a change being shown) brought it.
+    const shown = walking || want != null;
+    if (walking) {
+      walking = false;
+      if (walkingTo) post({ type: 'hc:focus', src: walkingTo });
+      walkingTo = null;
+    } else if (pageAt(line.at) !== m.path) {
+      addStep({ page: m.path });
+      if (!shown) focused = null;
+    }
+    keepLine();
     page.changes = Array.isArray(m.changes) ? m.changes : [];
     seen.set(m.path, page.changes);
     navIndex = 0;
@@ -475,8 +986,8 @@ window.addEventListener('message', (e) => {
   }
 });
 
-$('[data-back]')?.addEventListener('click', () => post({ type: 'hc:back' }));
-$('[data-forward]')?.addEventListener('click', () => post({ type: 'hc:forward' }));
+$('[data-back]')?.addEventListener('click', () => walk(-1));
+$('[data-forward]')?.addEventListener('click', () => walk(1));
 $('[data-reload]')?.addEventListener('click', (e) => {
   if (!frame) return;
   e.preventDefault();
@@ -520,11 +1031,22 @@ function canvasTier() {
   return tierOnly ? cbar.querySelector('[data-c-tier]').dataset.tier : 'all';
 }
 
+/** Posts an edit; the server's words when it is refused (with the `status`). A change it made goes on the line. */
 async function canvasSave(url, fields) {
   const res = await fetch(url, { method: 'POST', body: form(fields), headers: { 'x-hc-fetch': '1' }, credentials: 'same-origin' });
-  if (!res.ok) throw new Error((await res.text()) || tr(`出错了（${res.status}）`, `Something went wrong (${res.status})`));
+  return saved(res);
+}
+
+async function saved(res) {
+  if (!res.ok) {
+    const err = new Error((await res.text()) || tr(`出错了（${res.status}）`, `Something went wrong (${res.status})`));
+    err.status = res.status;
+    throw err;
+  }
   const out = await res.json();
   setPending(out.pending);
+  setHand(out.hand);
+  if (out.entry) noteChange(out.entry, { src: csel?.src });
   return out;
 }
 
@@ -554,6 +1076,8 @@ async function canvasPut(src, tag, tier, prop, value, scope) {
 // until the page's files change, so both lists are cleared whenever the preview loads again.
 const undone = [];
 const done = [];
+/** Shows whether there is anything to undo or redo (set by the pen, which owns the buttons). */
+let refreshUndo = () => {};
 
 /** Applies a step's edits to the selected element, saving each; on success it can be undone. */
 async function canvasStep(src, edits) {
@@ -570,6 +1094,7 @@ async function canvasStep(src, edits) {
     done.push(step);
     undone.length = 0;
   }
+  refreshUndo();
 }
 
 async function canvasSet(prop, value) {
@@ -585,6 +1110,7 @@ async function canvasUndo(redo) {
   } catch (err) {
     toast(tr('没撤销成', 'Could not undo'), err.message, true);
   }
+  refreshUndo();
 }
 
 /** Uploads an image for the canvas: added at `src` (`mode` add) or put into the `<img>` at `src` (replace). */
@@ -595,24 +1121,26 @@ async function canvasImage(src, mode, file, tag = '') {
   body.set('mode', mode);
   body.set('tag', tag);
   body.set('file', file);
-  const res = await fetch('/admin/canvas/image', { method: 'POST', body, headers: { 'x-hc-fetch': '1' }, credentials: 'same-origin' });
-  if (!res.ok) throw new Error((await res.text()) || tr(`出错了（${res.status}）`, `Something went wrong (${res.status})`));
-  const out = await res.json();
-  setPending(out.pending);
-  return out;
+  return saved(await fetch('/admin/canvas/image', { method: 'POST', body, headers: { 'x-hc-fetch': '1' }, credentials: 'same-origin' }));
 }
 
-/** Takes the selected element out of its template, or copies it, then shows the page again. */
+const ELEMENT_FAILED = {
+  remove: () => tr('没删成', 'Not deleted'),
+  duplicate: () => tr('没复制成', 'Not copied'),
+  earlier: () => tr('没移成', 'Not moved'),
+  later: () => tr('没移成', 'Not moved'),
+};
+
+/** Takes the selected element out of its template, copies it or moves it among its neighbours, then shows the
+ * page again. Each is on the list of hand edits, where it can be taken back. */
 async function canvasElement(action) {
   if (!csel) return;
-  // Taking an element out of the template is asked first: it is not on the undo list.
-  if (action === 'remove' && !window.confirm(tr('删除这个元素？删除后不能撤销，发布前可以在「发布」里不选这个文件。', 'Delete this element? It cannot be undone; before publishing you can leave its file out in Publish.'))) return;
   try {
     await canvasSave('/admin/canvas/element', { src: csel.src, tag: csel.tag, action });
     closeBar();
     reloadFrames();
   } catch (err) {
-    toast(action === 'remove' ? tr('没删成', 'Not deleted') : tr('没复制成', 'Not copied'), err.message, true);
+    toast(ELEMENT_FAILED[action](), err.message, true);
   }
 }
 
@@ -690,6 +1218,10 @@ function fillBar() {
   scope.setAttribute('aria-pressed', String(onlyThisPage));
   scope.title = tr('这个元素在共用的模板里，改了会影响所有用它的页面。点一下改成只改这一页。', 'This element is in a shared template: edits change every page using it. Click to edit this page only.');
   $('[data-c-image]', cbar).hidden = csel.tag !== 'img';
+  // A link whose address is written in the page (not one that comes from data) can be pointed elsewhere.
+  const linkMenu = $('[data-c-linkmenu]', cbar);
+  linkMenu.hidden = typeof csel.href !== 'string';
+  if (!linkMenu.open) $('[data-c-href]', cbar).value = csel.href || '';
   // A narrower width with edits of its own can go back to what the wider width shows.
   $('[data-c-reset]', cbar).hidden = width() === 'desktop' || !(csel.tiers || []).includes(width());
   placeBar();
@@ -736,16 +1268,30 @@ if (cbar && frame) {
       if (m.type === 'hc:ready') {
         done.length = 0;
         undone.length = 0;
+        refreshUndo();
       }
+    } else if (m.type === 'hc:text' && m.refused) {
+      toast(tr('只能改文字', 'Only the words change'), tr('这段文字里夹着加粗、链接之类的格式：可以改里面的字，格式要在对话里说。', 'This text has bold, links or the like inside: its words change here, its formatting in the chat.'), true);
     } else if (m.type === 'hc:text' && csel && m.src === csel.src && typeof m.text === 'string') {
-      canvasSave('/admin/canvas/text', { src: m.src, tag: csel.tag, text: m.text })
+      const pieces = Array.isArray(m.pieces) ? JSON.stringify(m.pieces) : '';
+      canvasSave('/admin/canvas/text', { src: m.src, tag: csel.tag, text: m.text, was: typeof m.was === 'string' ? m.was : '', pieces })
         .then((out) => {
+          // A text the page shows from a record was changed there: say where, as a draft.
+          if (out.record) toast(tr('改好了', 'Changed'), tr(`改在了「${out.record.collection}」的「${out.record.field}」里，是草稿。`, `Changed in ${out.record.collection}, ${out.record.field}: a draft.`), false, true);
           // New line breaks move the positions after them: the preview has to catch up.
           if (out.reload) reloadFrames();
         })
         .catch((err) => {
-          toast(tr('文字没改成', 'Text not changed'), err.message, true);
           reloadFrames();
+          // Refused here (template code, data it cannot place): the same edit, written for the chat, one press away.
+          const was = typeof m.was === 'string' ? m.was.trim() : '';
+          if (err.status === 400 && was && ask && !ask.value.trim()) {
+            ask.value = tr(`在 ${pageAddress()} 这一页，把“${was}”改成“${m.text.trim()}”`, `On ${pageAddress()}, change “${was}” to “${m.text.trim()}”`);
+            fitAsk();
+            toast(tr('这段字要在对话里改', 'This text changes in the chat'), tr('它来自模板或数据，预览里改不了。已经替你写进对话框，按发送就改。', 'It comes from a template or data, so the preview cannot change it. The edit is written in the chat box: press send.'), true);
+            return;
+          }
+          toast(tr('文字没改成', 'Text not changed'), err.message, true);
         });
     } else if (m.type === 'hc:move' && typeof m.src === 'string') {
       // Where things sit is an edit of the width being looked at.
@@ -826,6 +1372,30 @@ if (cbar && frame) {
       toast(tr('图片没换成', 'Image not replaced'), err.message, true);
     }
   });
+  const saveLink = async () => {
+    if (!csel) return;
+    try {
+      await canvasSave('/admin/canvas/link', { src: csel.src, tag: csel.tag, href: $('[data-c-href]', cbar).value });
+      $('[data-c-linkmenu]', cbar).removeAttribute('open');
+      closeBar();
+      reloadFrames();
+    } catch (err) {
+      toast(tr('链接没改成', 'Link not changed'), err.message, true);
+    }
+  };
+  $('[data-c-href-save]', cbar).addEventListener('click', saveLink);
+  $('[data-c-href]', cbar).addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      saveLink();
+    }
+  });
+  for (const b of $$('[data-c-move]', cbar)) {
+    b.addEventListener('click', () => {
+      b.closest('details').removeAttribute('open');
+      canvasElement(b.dataset.cMove);
+    });
+  }
   $('[data-c-copy]', cbar).addEventListener('click', () => canvasElement('duplicate'));
   $('[data-c-remove]', cbar).addEventListener('click', () => canvasElement('remove'));
   for (const b of $$('[data-c-layer]', cbar)) {
@@ -859,6 +1429,141 @@ if (cbar && frame) {
     if (e.key === 'Escape' && csel && !typing) {
       post({ type: 'hc:deselect' });
       closeBar();
+    }
+  });
+}
+
+// ---------- hand edits: what was changed by hand, and taking any of it back ----------
+
+const handMenu = $('[data-hand]');
+
+function setHand(n) {
+  const badge = $('[data-hand-n]');
+  if (!badge || typeof n !== 'number') return;
+  badge.hidden = !n;
+  badge.textContent = n;
+  if (handMenu?.open) loadHand();
+}
+
+/** Fills the panel with the list the server keeps (it is the server's own HTML, with every value escaped). */
+async function loadHand() {
+  const list = $('[data-hand-list]', handMenu);
+  try {
+    const res = await fetch('/admin/hand', { credentials: 'same-origin' });
+    if (!res.ok) throw new Error(await res.text());
+    list.innerHTML = await res.text();
+    localTimes(list);
+  } catch (err) {
+    list.textContent = err.message || tr('没读到手动改动的记录。', 'Could not read the hand edits.');
+  }
+}
+
+if (handMenu && frame) {
+  handMenu.addEventListener('toggle', () => {
+    if (handMenu.open) loadHand();
+  });
+  handMenu.addEventListener('click', async (e) => {
+    const undo = e.target.closest('[data-hand-undo]');
+    if (undo) {
+      undo.disabled = true;
+      try {
+        if (await takeBack(Number(undo.dataset.handUndo), false)) retaken();
+        else undo.disabled = false;
+      } catch (err) {
+        cannotTakeBack(err, false);
+        loadHand();
+      }
+      return;
+    }
+    // Clicking an entry shows where it is: its page, or its element on this page.
+    const row = e.target.closest('.hand-what');
+    if (row?.dataset.handPage) navTo(row.dataset.handPage);
+    else if (row?.dataset.handSrc) post({ type: 'hc:focus', src: row.dataset.handSrc });
+  });
+}
+
+// ---------- the site's navigation: a list of names and where they go ----------
+
+const navMenu = $('[data-navl]');
+
+/** Fills the panel with the links of the navigation of the page being looked at. */
+async function loadNav() {
+  const list = $('[data-navl-list]', navMenu);
+  try {
+    const res = await fetch(`/admin/navlinks?p=${encodeURIComponent(pageAddress())}`, { credentials: 'same-origin' });
+    if (!res.ok) throw new Error(await res.text());
+    list.innerHTML = await res.text();
+  } catch (err) {
+    list.textContent = err.message || tr('没读到导航。', 'Could not read the navigation.');
+  }
+}
+
+if (navMenu && frame) {
+  /** Saves one change of the navigation, then shows the page and the list as they are now. */
+  const change = async (url, fields) => {
+    try {
+      await canvasSave(url, fields);
+      closeBar();
+      reloadFrames();
+    } catch (err) {
+      toast(tr('没改成', 'Not changed'), err.message, true);
+    }
+    loadNav();
+  };
+  navMenu.addEventListener('toggle', () => {
+    if (navMenu.open) loadNav();
+  });
+  navMenu.addEventListener('change', (e) => {
+    const row = e.target.closest('[data-navl-src]');
+    if (!row) return;
+    const src = row.dataset.navlSrc;
+    if (e.target.matches('[data-navl-text]')) change('/admin/canvas/text', { src, tag: 'a', text: e.target.value });
+    else if (e.target.matches('[data-navl-href]')) change('/admin/canvas/link', { src, tag: 'a', href: e.target.value });
+  });
+  navMenu.addEventListener('click', (e) => {
+    const act = e.target.closest('[data-navl-act]');
+    const row = act?.closest('[data-navl-src]');
+    if (row) change('/admin/canvas/element', { src: row.dataset.navlSrc, tag: 'a', action: act.dataset.navlAct });
+  });
+  navMenu.addEventListener('submit', (e) => {
+    const add = e.target.closest('[data-navl-add]');
+    if (!add) return;
+    e.preventDefault();
+    change('/admin/navlinks/add', { p: pageAddress(), title: add.elements.title.value, href: add.elements.href.value });
+  });
+  // Typing in the list must not reach the page's shortcuts, and Enter in a field saves it.
+  navMenu.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target.matches('[data-navl-text], [data-navl-href]')) {
+      e.preventDefault();
+      e.target.blur();
+    }
+  });
+}
+
+const newPage = $('[data-newpage]');
+if (newPage && frame) {
+  const opener = $('[data-newpage-open]');
+  const show = (on) => {
+    newPage.hidden = !on;
+    opener.setAttribute('aria-expanded', String(on));
+    if (on) newPage.elements.title.focus();
+  };
+  opener.addEventListener('click', () => show(newPage.hidden));
+  $('[data-newpage-close]', newPage).addEventListener('click', () => show(false));
+  newPage.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') show(false);
+  });
+  newPage.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = newPage.elements;
+    try {
+      const out = await canvasSave('/admin/pages/new', { title: f.title.value, address: f.address.value, nav: f.nav.checked ? '1' : '' });
+      show(false);
+      newPage.reset();
+      navTo(out.path);
+      if (out.nav) toast(tr('网页建好了，导航没加上', 'Page made; no link added'), out.nav, true);
+    } catch (err) {
+      toast(tr('没建成', 'Not made'), err.message, true);
     }
   });
 }
@@ -911,7 +1616,7 @@ if (pen && frame) {
     for (const b of $$('[data-tool]', pen)) b.setAttribute('aria-pressed', String(b.dataset.tool === kind));
     post({ type: 'hc:tool', kind });
   };
-  const refreshUndo = () => {
+  refreshUndo = () => {
     $('[data-undo]', pen).disabled = !done.length;
     $('[data-redo]', pen).disabled = !undone.length;
   };
@@ -937,9 +1642,8 @@ if (pen && frame) {
     penFile.value = '';
     if (penImage) pick('image');
   });
-  $('[data-undo]', pen).addEventListener('click', () => canvasUndo(false).then(refreshUndo));
-  $('[data-redo]', pen).addEventListener('click', () => canvasUndo(true).then(refreshUndo));
-  setInterval(refreshUndo, 1000);
+  $('[data-undo]', pen).addEventListener('click', () => canvasUndo(false));
+  $('[data-redo]', pen).addEventListener('click', () => canvasUndo(true));
   window.addEventListener('message', (e) => {
     if (e.source !== frame.contentWindow || typeof e.data !== 'object' || !e.data) return;
     const m = e.data;
@@ -1013,7 +1717,7 @@ document.addEventListener('change', (e) => {
   }
 });
 
-// 检测 without leaving the page, so a key typed for it is still in the field when the admin saves.
+// Detect without leaving the page, so a key typed for it is still in the field when the admin saves.
 document.addEventListener('submit', async (e) => {
   const f = e.target;
   if (!f.matches('[data-model-form]') || !e.submitter?.getAttribute('formaction')?.endsWith('/detect')) return;
@@ -1031,12 +1735,44 @@ document.addEventListener('submit', async (e) => {
   if (k) k.value = key;
 });
 
+// ---------- settings: chat apps ----------
+
+// While a sign-in or a pairing waits on the phone, ask now and then whether it moved, and draw it again when it
+// did: the QR code gives way to "scanned", to the digits field, to "connected", with nothing to click. Settings
+// shows it in its own section, the chat on a card.
+{
+  let seen = null;
+  const waiting = () => $('#s-channels[data-watch]') || (log && $('.connect[data-watch]', log));
+  if (waiting() || log) {
+    setInterval(async () => {
+      const box = waiting();
+      if (!box) seen = null;
+      if (!box || document.hidden) return;
+      try {
+        const { rev } = await (await fetch('/admin/settings/channels/state', { credentials: 'same-origin' })).json();
+        if (seen !== null && rev !== seen) {
+          if (box.id !== 's-channels') fetchView();
+          else {
+            const page = await (await fetch('/admin/settings', { credentials: 'same-origin' })).text();
+            const fresh = $('#s-channels', new DOMParser().parseFromString(page, 'text/html'));
+            if (fresh) {
+              fresh.open = true;
+              box.replaceWith(fresh);
+              localTimes(fresh);
+            }
+          }
+        }
+        seen = rev;
+      } catch {
+        // The next ask will tell.
+      }
+    }, 2000);
+  }
+}
+
 // Scheduled publishing: the time field is in the browser's zone, the server keeps UTC.
 for (const tz of document.querySelectorAll('[data-tz]')) tz.value = String(-new Date().getTimezoneOffset());
-for (const t of document.querySelectorAll('time[data-utc]')) {
-  const d = new Date(t.getAttribute('datetime'));
-  if (!Number.isNaN(d.getTime())) t.textContent = d.toLocaleString(document.documentElement.lang === 'en' ? 'en' : 'zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
-}
+localTimes(document);
 
 // Settings: a link to one setting (/admin/settings#s-model) opens its row.
 {

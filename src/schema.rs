@@ -186,12 +186,17 @@ pub struct CollectionDef {
     /// In another language, records without a translation fall back to the default language, or are hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untranslated: Option<Untranslated>,
-    /// The admin nav's group this collection sits in (the site's section, like 租赁业务); none: at the top level.
+    /// The admin nav's group this collection sits in (the site's section, like Rentals); none: at the top level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     /// Its place in the admin nav, lowest first; a group sits where its first collection does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<i64>,
+    /// `true`: it is part of how a surface is set up (its options, the lists someone fills in once and its pages
+    /// read) rather than what the surface is for. The admin lists it in that surface's Configuration folder,
+    /// after the content. The kernel reads nothing else into it.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub config: bool,
     /// Indexes over two or three fields together, in order (`[["org", "status"], ["org", "due"]]`): a list that
     /// compares the first ones for equality and filters or sorts by the next is read along one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -253,10 +258,20 @@ pub fn check_def_in(conn: &crate::db::Connection, def: &CollectionDef) -> Result
     check_def_with(&|name| crate::rules::other(conn, name), def)
 }
 
+/// Whether a title holds a character nobody can see: a control character, a zero-width one, or a mark that turns
+/// the text around it backwards. Titles are for people to read, in the admin and on pages, whoever wrote them
+/// (a form, the assistant, a key).
+pub fn unseen(title: &str) -> bool {
+    title.chars().any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
+}
+
 fn check_def_with(lookup: &dyn Fn(&str) -> Option<CollectionDef>, def: &CollectionDef) -> Result<(), String> {
     use FieldType::*;
-    if def.group.as_deref().is_some_and(|g| g.trim().is_empty() || g.chars().count() > 40) {
+    if def.group.as_deref().is_some_and(|g| g.trim().is_empty() || g.chars().count() > 40 || unseen(g)) {
         return Err("集合的 group（后台导航分组）要是 1 到 40 个字的名字，或者不设。".into());
+    }
+    if def.title.trim().is_empty() || def.title.chars().count() > 80 || unseen(&def.title) {
+        return Err(format!("集合“{}”的标题（title）要是 1 到 80 个字、人能看懂的名字，里面不能有看不见的字符。", def.name));
     }
     if !valid_name(&def.name) {
         return Err(format!("集合名“{}”不合法：只能用小写字母开头，后接小写字母、数字或下划线，最长 40 个字符，且不能是保留字（id、sort、limit、offset、expand）。", def.name));
@@ -269,8 +284,8 @@ fn check_def_with(lookup: &dyn Fn(&str) -> Option<CollectionDef>, def: &Collecti
         if def.fields[..i].iter().any(|g| g.name == *n) {
             return Err(format!("字段名“{n}”重复：同一个集合里每个字段名只能出现一次，请改名或删除多余的字段。"));
         }
-        if f.title.trim().is_empty() {
-            return Err(format!("字段“{n}”的标题为空：请给它填一个人能看懂的标题。"));
+        if f.title.trim().is_empty() || unseen(&f.title) {
+            return Err(format!("字段“{n}”的标题为空（或者里面有看不见的字符）：请给它填一个人能看懂的标题。"));
         }
         if (f.kind == Select) != !f.options.is_empty() {
             return Err(format!("字段“{n}”的选项设置不对：只有 select 类型的字段能且必须填写 options（非空列表）。"));
@@ -476,6 +491,18 @@ pub fn normalize(def: &CollectionDef, base: &Value, changes: &Value) -> Result<V
             return Err(format!("字段“{}”是必填的：请提供一个非空的值。", f.name));
         }
     }
+    // A field's translations are values of that field, wherever the document comes from: a version put back from
+    // before the field became rich text holds them as plain text, which a page would then send out as markup.
+    // Each is checked and cleaned like the field's own value, and one that cannot be such a value is dropped.
+    for t in out.get_mut(crate::langs::KEY).and_then(Value::as_object_mut).into_iter().flat_map(|langs| langs.values_mut()).filter_map(Value::as_object_mut) {
+        for f in def.fields.iter().filter(|f| crate::langs::translated(f)) {
+            match t.get(&f.name).filter(|v| !v.is_null()).map(|v| check_value(f, v)) {
+                Some(Ok(clean)) => drop(t.insert(f.name.clone(), clean)),
+                Some(Err(_)) => drop(t.remove(&f.name)),
+                None => {}
+            }
+        }
+    }
     Ok(Value::Object(out))
 }
 
@@ -580,6 +607,15 @@ pub fn migrate(old: &CollectionDef, new: &CollectionDef, doc: &Value) -> Result<
             }
         };
         doc[&f.name] = fixed;
+        // The field's translations are values of the same field: plain text that becomes rich text is escaped in
+        // every language, not only the first. One that cannot follow is dropped, and shows as not translated.
+        if o.kind != f.kind {
+            for t in doc.get_mut(crate::langs::KEY).and_then(Value::as_object_mut).into_iter().flat_map(|langs| langs.values_mut()) {
+                if let Some(v) = t.get(&f.name).filter(|v| !v.is_null()).cloned() {
+                    t[&f.name] = convert(&v, o, f).unwrap_or(Value::Null);
+                }
+            }
+        }
     }
     normalize(new, &doc, &serde_json::json!({}))
 }
@@ -668,8 +704,8 @@ pub fn check_view(view: &ViewDef, def: &CollectionDef) -> Result<(), String> {
     if !valid_name(name) {
         return Err(format!("界面名“{name}”不合法：只能用小写字母开头，后接小写字母、数字或下划线，最长 40 个字符，且不能是保留字（id、sort、limit、offset、expand）。"));
     }
-    if view.title.trim().is_empty() {
-        return Err(format!("界面“{name}”的 title 不能为空：请写一个给人看的标题。"));
+    if view.title.trim().is_empty() || unseen(&view.title) {
+        return Err(format!("界面“{name}”的 title 不能为空，也不能有看不见的字符：请写一个给人看的标题。"));
     }
     if view.collection != def.name {
         return Err(format!("界面“{name}”的 collection 是“{}”，却在按集合“{}”检查：请检查集合名。", view.collection, def.name));

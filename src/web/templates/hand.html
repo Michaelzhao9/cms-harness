@@ -1,0 +1,45 @@
+{#- What was changed by hand on the drafts, newest first: a fragment the workbench puts into its panel. -#}
+{%- set kinds = {"style": "改了样式", "text": "改了文字", "link": "改了链接", "remove": "删除了元素", "duplicate": "复制了一份", "earlier": "往前移了一位", "later": "往后移了一位", "add": "添加了元素", "record": "改了内容", "image": "换了图片", "page": "新建了网页", "nav": "在导航里加了链接", "file": "改了源码", "chat": "助手改的"} %}
+{%- set props = {"color": "文字颜色", "background-color": "背景颜色", "border-color": "边框颜色", "font-size": "字号", "font-weight": "粗细", "font-style": "斜体", "text-decoration-line": "下划线", "text-align": "对齐", "line-height": "行高", "letter-spacing": "字距", "border-radius": "圆角", "border-width": "边框", "padding": "内边距", "opacity": "不透明度", "box-shadow": "阴影", "translate": "位置", "width": "宽", "height": "高", "z-index": "层级", "display": "隐藏"} %}
+{%- set tiers = {"desktop": "电脑", "tablet": "平板", "mobile": "手机"} %}
+{%- set added = {"text": "文字", "rect": "矩形", "circle": "圆形", "line": "线", "button": "按钮", "image": "图片"} %}
+{% if not entries -%}
+<p class="hand-none">{{ "还没有手动改过什么。在预览里点一个元素就能改：改完的每一处都会记在这里，可以单独撤销。"|t }}</p>
+{% else -%}
+<ol class="hand-list">
+{% for e in entries -%}
+{%- set w = e.what %}
+<li class="hand-row">
+<button type="button" class="hand-what"{% if w.src %} data-hand-src="{{ w.src }}"{% endif %}{% if w.path %} data-hand-page="{{ w.path }}"{% endif %}>
+<span class="hand-kind">{{ kinds[w.kind]|default("手动改动")|t }}{% if w.kind == "add" and w.added %} · {{ added[w.added]|default(w.added)|t }}{% endif %}</span>
+{% if w.el %}<span class="hand-el"><code>{{ w.el.tag }}</code>{% if w.el.text %} “{{ w.el.text }}”{% endif %}</span>{% endif %}
+{% if w.kind == "style" -%}
+{% for c in w.changes %}<span class="hand-diff">{{ props[c.prop]|default(c.prop)|t }}{% if c.tier != "all" %}（{{ tiers[c.tier]|default(c.tier)|t }}）{% endif %}：<s>{{ c.old if c.old is not none else ("原样"|t) }}</s> → <b>{{ c.new if c.new is not none else ("原样"|t) }}</b></span>
+{% endfor -%}
+{% if w.page %}<span class="hand-note">{{ "只在这一页："|t }} {{ w.page }}</span>{% endif %}
+{%- elif w.kind == "text" -%}
+<span class="hand-diff">→ <b>{{ w.new }}</b></span>
+{%- elif w.kind == "link" -%}
+<span class="hand-diff"><s>{{ w.old or ("没有"|t) }}</s> → <b>{{ w.new }}</b></span>
+{%- elif w.kind == "page" or w.kind == "nav" -%}
+<span class="hand-diff"><b>{{ w.title }}</b> {{ w.path or w.new }}</span>
+{%- elif w.kind == "file" -%}
+<span class="hand-diff"><code>{{ w.file }}</code></span>
+{%- elif w.kind == "chat" -%}
+<span class="hand-diff">{{ w.label|t }}</span>
+{%- elif w.kind == "record" -%}
+<span class="hand-diff">{{ w.label }} → <b>{{ w.new }}</b></span>
+{%- endif %}
+<span class="hand-by"><time datetime="{{ e.at|replace(' ', 'T') }}Z" data-utc>{{ e.at }} UTC</time> · {{ e.actor }}</span>
+</button>
+{% if can_edit -%}
+{% if e.undo -%}
+<button type="button" class="hand-undo" data-hand-undo="{{ e.id }}"{% if e.along %} data-along="{{ e.along }}"{% endif %}>{{ "撤销"|t }}{% if e.along %}<span class="hand-along">{{ "连同后面"|t }} {{ e.along }} {{ "处"|t }}</span>{% endif %}</button>
+{%- else -%}
+<span class="hand-stuck" title="{{ '这处改动之后，同一个文件又被别的方式改过（比如对话），不能单独撤销了。'|t }}">{{ "之后被改过"|t }}</span>
+{%- endif %}
+{%- endif %}
+</li>
+{% endfor -%}
+</ol>
+{% endif -%}

@@ -312,7 +312,7 @@ pub fn check_pattern(def: &CollectionDef, p: &str) -> Result<(), String> {
 pub fn template(conn: &Connection, mode: Mode, collection: &str) -> Option<String> {
     [format!("{collection}/_item.html"), "_item.html".to_string()]
         .into_iter()
-        .find(|p| crate::site::file(conn, mode, p).ok().flatten().is_some())
+        .find(|p| crate::site::exists(conn, mode, p))
 }
 
 fn doc_of(conn: &Connection, id: i64, mode: Mode) -> Option<Value> {
@@ -447,6 +447,12 @@ fn routable(conn: &Connection, mode: Mode) -> Vec<(CollectionDef, String)> {
         .collect()
 }
 
+/// Whether some live collection with record pages is read by a rule. A rule may ask the time, so an address that
+/// names no record now may come to name one with no change to the data: such a site's missing pages are not kept.
+pub fn ruled(conn: &Connection) -> bool {
+    routable(conn, Mode::Live).iter().any(|(def, _)| def.access.read_rule.is_some())
+}
+
 /// The record a request path names, for a viewer who may read it. `segments` are the decoded path segments.
 pub fn resolve(conn: &Connection, mode: Mode, segments: &[String], viewer: crate::access::Viewer) -> Option<Found> {
     resolve_in(conn, mode, segments, viewer, None)
@@ -574,26 +580,54 @@ pub fn link_refs(conn: &Connection, origin: &str, html: &str) -> String {
     out
 }
 
-/// `/_r/<id>` links in rendered HTML replaced by where each record is now; ones that cannot be shown stay.
-pub fn expand_refs(conn: &Connection, mode: Mode, html: &str, viewer: crate::access::Viewer) -> String {
-    expand_refs_in(conn, mode, html, viewer, None)
+/// Where each of the records `ids` lives, for the ones `viewer` may read and that have a page: what `by_id_in`
+/// answers for each, asked for all of them in a few statements for each collection among them.
+fn pages_of(conn: &Connection, mode: Mode, mut ids: Vec<i64>, viewer: crate::access::Viewer, lang: Option<&crate::langs::Current>) -> HashMap<i64, String> {
+    ids.sort_unstable();
+    ids.dedup();
+    let mut by: std::collections::BTreeMap<String, Vec<i64>> = Default::default();
+    for some in ids.chunks(5000) {
+        let list = (1..=some.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
+        let rows: Vec<(i64, String)> = conn
+            .prepare(&format!("SELECT id, collection FROM records WHERE id IN ({list})"))
+            .and_then(|mut s| s.query_map(params_from_iter(some.iter().copied()), |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+            .unwrap_or_default();
+        for (id, collection) in rows {
+            by.entry(collection).or_default().push(id);
+        }
+    }
+    let mut out = HashMap::new();
+    for (collection, ids) in by {
+        let Some(def) = crate::site::any_def(conn, mode, &collection).ok().flatten() else { continue };
+        let Some(scope) = crate::access::read_scope(conn, &def, viewer, None).ok().flatten() else { continue };
+        let Ok(rows) = crate::access::visible_rows(conn, &def, &scope, &ids, mode == Mode::Live) else { continue };
+        let urls = urls_for_in(conn, mode, &def, &rows.iter().map(|r| (r.id, &r.raw)).collect::<Vec<_>>(), lang);
+        out.extend(rows.iter().zip(urls).filter_map(|(r, url)| Some((r.id, url?))));
+    }
+    out
 }
 
+/// `/_r/<id>` links in rendered HTML replaced by where each record is now (in `lang`, on a site of several
+/// languages); ones that cannot be shown stay. All the links of a text are looked up together.
 pub fn expand_refs_in(conn: &Connection, mode: Mode, html: &str, viewer: crate::access::Viewer, lang: Option<&crate::langs::Current>) -> String {
     if !html.contains("/_r/") {
         return html.to_string();
     }
+    // The record a link names, read from just after its `/_r/`: its number, when the link ends there.
+    let named = |tail: &str| {
+        let digits = tail.len() - tail.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        tail[..digits].parse::<i64>().ok().filter(|_| tail[digits..].starts_with('"')).map(|id| (id, digits))
+    };
+    let pages = pages_of(conn, mode, html.match_indices("\"/_r/").filter_map(|(at, link)| named(&html[at + link.len()..])).map(|(id, _)| id).collect(), viewer, lang);
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
     while let Some(at) = rest.find("\"/_r/") {
         let (head, tail) = rest.split_at(at + 1);
         out.push_str(head);
-        let digits: String = tail[4..].chars().take_while(char::is_ascii_digit).collect();
-        let after = &tail[4 + digits.len()..];
-        match digits.parse::<i64>().ok().filter(|_| after.starts_with('"')).and_then(|id| by_id_in(conn, mode, id, viewer, lang)) {
-            Some(f) => {
-                out.push_str(&f.canonical);
-                rest = after;
+        match named(&tail[4..]).and_then(|(id, digits)| Some((pages.get(&id)?, digits))) {
+            Some((page, digits)) => {
+                out.push_str(page);
+                rest = &tail[4 + digits..];
             }
             None => {
                 out.push_str("/_r/");

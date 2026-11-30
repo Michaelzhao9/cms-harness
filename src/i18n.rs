@@ -39,7 +39,7 @@ impl Lang {
     }
 }
 
-/// The cookie that keeps a visitor's pick from the 中文 / EN switch.
+/// The cookie that keeps a visitor's pick from the Chinese / EN switch.
 pub const COOKIE: &str = "hc_lang";
 
 /// `lang=zh|en` in a query string: the switch's links.
@@ -50,7 +50,7 @@ pub fn from_query(query: Option<&str>) -> Option<Lang> {
 /// A visitor's language: the switch's link, else its cookie, else the browser's.
 pub fn for_visitor(headers: &HeaderMap, query: Option<&str>) -> Lang {
     from_query(query)
-        .or_else(|| crate::web::session::cookie_value(headers, COOKIE).as_deref().and_then(Lang::parse))
+        .or_else(|| crate::auth::cookie_value(headers, COOKIE).as_deref().and_then(Lang::parse))
         .unwrap_or_else(|| from_headers(headers))
 }
 

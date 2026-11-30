@@ -1,4 +1,4 @@
-//! 端: the environment holds any number of them. Each is a named folder of site files with its own entry and its
+//! Surfaces: the environment holds any number of them. Each is a named folder of site files with its own entry and its
 //! own rule for who may come in; the site itself is the first one.
 
 mod common;
@@ -23,11 +23,12 @@ fn file(app: &Shared, path: &str, content: &str) {
     ok(app, &builder(), "write_site_file", json!({"path": path, "content": content, "note": "写页面"}));
 }
 
-/// A site with a home page and a members-only 老师端 holding one page and one stylesheet, all published.
+/// A site with a home page and a members-only teachers' surface holding one page and one stylesheet, all published.
+/// The teachers sign up on the site: the surface takes the site's accounts.
 fn school(app: &Shared) {
     ok(app, &builder(), "set_member_login", json!({"enabled": true, "note": "登录"}));
     file(app, "index.html", "<h1>学校首页</h1>");
-    ok(app, &builder(), "set_end", json!({"name": "teacher", "title": "老师端", "enter": "members", "note": "建老师端"}));
+    ok(app, &builder(), "set_end", json!({"name": "teacher", "title": "老师端", "enter": "members", "accounts": "site", "note": "建老师端"}));
     file(app, "teacher/index.html", "<h1>老师的工作台</h1>");
     file(app, "teacher/app.css", "h1 { color: teal }");
     publish_all(app);
@@ -147,7 +148,7 @@ async fn the_admin_lists_every_end_and_opens_each_in_the_workbench() {
 
     let (s, _, env) = get_with(&app, "/admin/env", Some(&cookie)).await;
     assert_eq!(s, StatusCode::OK);
-    // 老师端 is published but one of its pages is not yet: the overview says so, on its own row.
+    // The teachers' surface is published but one of its pages is not yet: the overview says so, on its own row.
     for text in ["老师端", "/teacher/", "测试站", "<span class=\"kind pending\">有改动</span>"] {
         assert!(env.contains(text), "{text} missing from the overview: {env}");
     }
@@ -179,7 +180,7 @@ async fn a_condition_that_is_true_of_nobody_still_sends_a_visitor_to_log_in() {
     // Each is true when asked of no one at all; the last does not even mention the member.
     let doors = [("nokind", "member.kind == null"), ("notstaff", "not member.staff"), ("always", "1 == 1")];
     for (name, enter) in doors {
-        ok(&app, &builder(), "set_end", json!({"name": name, "title": "里面", "enter": enter, "note": "建"}));
+        ok(&app, &builder(), "set_end", json!({"name": name, "title": "里面", "enter": enter, "accounts": "site", "note": "建"}));
         file(&app, &format!("{name}/index.html"), "<h1>里面</h1>");
         file(&app, &format!("{name}/app.css"), "h1 { color: teal }");
         file(&app, &format!("{name}/_fn/hi.js"), "export default function () { return { ok: true }; }");

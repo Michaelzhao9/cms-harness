@@ -1,0 +1,388 @@
+//! Media and site files: read, written, edited, uploaded as a bundle, a whole project wrapped.
+
+use super::*;
+
+// ---- media ----
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UploadMedia {
+    /// Only used in error messages; the stored name and type come from the content.
+    pub(super) filename: String,
+    pub(super) data_base64: String,
+}
+
+pub(super) fn upload_media(app: &App, a: UploadMedia) -> Result<Value, String> {
+    use base64::Engine;
+    // Reject before decoding: base64 is 4/3 the size of the bytes.
+    // Some clients wrap base64 at 76 characters; line breaks and spaces are not part of the data.
+    let data: String = a.data_base64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if data.len() > crate::media::MAX_BYTES_INLINE / 3 * 4 + 8 {
+        return Err(format!("“{}”太大：通过工具上传最大 {} MB，更大的文件请用 POST /api/v1/media。", a.filename, crate::media::MAX_BYTES_INLINE >> 20));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&data)
+        .map_err(|e| format!("“{}”的 data_base64 不是有效的 base64：{e}。", a.filename))?;
+    if bytes.len() > crate::media::MAX_BYTES_INLINE {
+        return Err(format!("“{}”太大：通过工具上传最大 {} MB，更大的文件请用 POST /api/v1/media。", a.filename, crate::media::MAX_BYTES_INLINE >> 20));
+    }
+    Ok(crate::media::stored(app, crate::media::store_upload(app, &a.filename, &bytes)?))
+}
+
+// ---- site files ----
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PathArgs {
+    pub(super) path: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SetTranslation {
+    pub(super) id: i64,
+    /// A language of the site other than the default, like "en".
+    pub(super) lang: String,
+    /// The translated text fields, like {"title": "...", "body": "<p>...</p>"}; an empty string removes one.
+    #[serde(default)]
+    pub(super) data: Value,
+    /// This language's address segment; made from the translated title when left out the first time.
+    pub(super) slug: Option<String>,
+    /// true: the record does not appear in this language at all.
+    pub(super) hide: Option<bool>,
+    pub(super) note: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TranslationStatus {
+    /// One collection; all when left out.
+    pub(super) collection: Option<String>,
+    /// One language; all of the site's other languages when left out.
+    pub(super) lang: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SchedulePublish {
+    /// When, like "2026-12-01 09:00".
+    pub(super) at: String,
+    /// How many minutes the zone of `at` is ahead of UTC (480 for China); 0 when left out.
+    pub(super) tz_offset_minutes: Option<i64>,
+    /// Which pending changes, like ["record:3", "file:index.html"]; leave out for everything pending at that time.
+    pub(super) targets: Option<Vec<String>>,
+    /// Why: goes into the release history.
+    pub(super) note: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct IdArgs {
+    pub(super) id: i64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Search {
+    /// What to look for: words or Chinese text.
+    pub(super) q: String,
+    /// Only this collection.
+    pub(super) collection: Option<String>,
+    /// At most this many hits, 1 to 50 (default 20).
+    pub(super) limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WriteSiteFile {
+    pub(super) path: String,
+    pub(super) content: String,
+    pub(super) note: String,
+    /// true only after the user agreed that hand edits from the canvas on elements this write removes or
+    /// changes may be dropped.
+    #[serde(default)]
+    pub(super) replace_hand_edits: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct EditSiteFile {
+    pub(super) path: String,
+    /// Text that is in the file now, exactly as it is written there.
+    pub(super) find: String,
+    /// What it becomes.
+    pub(super) replace: String,
+    /// Replace every place `find` is found. Without it, `find` must be found exactly once.
+    #[serde(default)]
+    pub(super) all: bool,
+    pub(super) note: String,
+    /// true only after the user agreed that hand edits from the canvas on elements this edit changes may be dropped.
+    #[serde(default)]
+    pub(super) replace_hand_edits: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DeleteSiteFile {
+    pub(super) path: String,
+    pub(super) note: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UploadSiteBundle {
+    pub(super) zip_base64: String,
+    pub(super) note: String,
+    /// Also delete live files that are not in the bundle.
+    #[serde(default)]
+    pub(super) replace: bool,
+    /// true only after the user agreed that hand edits from the canvas that no longer match may be dropped.
+    #[serde(default)]
+    pub(super) replace_hand_edits: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WrapProject {
+    /// The surface it goes into: its folder and address (/<end>/). Empty: the site itself.
+    #[serde(default)]
+    pub(super) end: String,
+    /// The surface's title for people, needed when the surface is new.
+    pub(super) title: Option<String>,
+    pub(super) zip_base64: String,
+    pub(super) note: String,
+    /// Also delete this surface's files that the project no longer has (functions under _fn are kept).
+    #[serde(default)]
+    pub(super) replace: bool,
+    /// true only after the user agreed that hand edits from the canvas that no longer match may be dropped.
+    #[serde(default)]
+    pub(super) replace_hand_edits: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CheckEnd {
+    /// The surface's name; empty for the site itself.
+    #[serde(default)]
+    pub(super) end: String,
+}
+
+/// (status, current content) of a site file that exists; the draft copy when there is one.
+pub(super) fn site_file(conn: &Connection, path: &str) -> Result<Option<(&'static str, String)>, String> {
+    let row: Option<(Option<String>, Option<String>, bool)> = conn
+        .query_row("SELECT published, draft, draft_deleted FROM site_files WHERE path = ?1", [path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()
+        .map_err(|e| format!("读取站点文件“{path}”失败：{e}"))?;
+    let Some((published, draft, deleting)) = row.filter(|(p, d, _)| p.is_some() || d.is_some()) else { return Ok(None) };
+    let status = changes::status(published.is_some(), draft.is_some(), deleting);
+    let json = draft.or(published).unwrap_or_default();
+    let content = serde_json::from_str(&json).map_err(|e| format!("站点文件“{path}”已损坏：{e}"))?;
+    Ok(Some((status, content)))
+}
+
+pub(super) fn no_file(path: &str) -> String {
+    format!("站点文件“{path}”不存在或已删除，请先用 list_site_files 查看现有文件。")
+}
+
+pub(super) fn list_site_files(conn: &Connection) -> Result<Value, String> {
+    let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
+    let mut stmt = conn.prepare("SELECT path FROM site_files WHERE published IS NOT NULL OR draft IS NOT NULL ORDER BY path").map_err(fail)?;
+    let paths: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
+    let mut out = vec![];
+    for path in paths {
+        let Some((status, content)) = site_file(conn, &path)? else { continue };
+        if crate::site::is_binary(&path) {
+            let bytes = crate::site::decode_binary(&content).map_or(0, |b| b.len());
+            out.push(json!({ "path": path, "status": status, "bytes": bytes, "binary": true }));
+        } else {
+            out.push(json!({ "path": path, "status": status, "bytes": content.len(), "lines": content.lines().count() }));
+        }
+    }
+    Ok(Value::Array(out))
+}
+
+pub(super) fn get_site_file(conn: &Connection, a: PathArgs) -> Result<Value, String> {
+    crate::site::check_path(&a.path)?;
+    let (status, content) = site_file(conn, &a.path)?.ok_or_else(|| no_file(&a.path))?;
+    let mut out = json!({ "path": a.path, "status": status, "content": content, "binary": crate::site::is_binary(&a.path) });
+    let edits = crate::canvas::edits_of(&changes::setting(conn, crate::canvas::KEY, true), &a.path);
+    if !edits.is_empty() {
+        // What the user changed by hand on the canvas, element by element (`<path>#<n>`: the n-th start tag).
+        out["hand_edits"] = json!(edits);
+    }
+    Ok(out)
+}
+
+pub(super) fn file_status(conn: &Connection, path: &str) -> Result<&'static str, String> {
+    changes::target_status(conn, &Target::File(path.to_string()))
+}
+
+pub(super) fn write_site_file(conn: &Connection, actor: &Actor, a: WriteSiteFile) -> Result<Value, String> {
+    let note = check_note(&a.note)?;
+    // Base64 may arrive wrapped in lines; it is stored as one.
+    let content = if crate::site::is_binary(&a.path) { a.content.split_whitespace().collect() } else { a.content };
+    crate::site::check_file(&a.path, &content)?;
+    crate::func::check_imports(conn, &a.path, &content)?;
+    changes::check_file_count(conn, std::slice::from_ref(&a.path))?;
+    store_site_file(conn, actor, &a.path, content, note, a.replace_hand_edits)?;
+    Ok(json!({ "path": a.path, "status": file_status(conn, &a.path)? }))
+}
+
+/// Stages a checked file as a draft, hand edits from the canvas following their elements into it.
+pub(super) fn store_site_file(conn: &Connection, actor: &Actor, path: &str, content: String, note: &str, replace_hand_edits: bool) -> Result<(), String> {
+    let files = [(path.to_string(), content)];
+    let canvas = follow_hand_edits(conn, &files, replace_hand_edits)?;
+    changes::stage_file(conn, actor, path, &files[0].1, note)?;
+    if let Some(doc) = canvas {
+        changes::save_draft(conn, actor, &Target::Setting(crate::canvas::KEY.into()), &doc, note)?;
+    }
+    Ok(())
+}
+
+pub(super) fn edit_site_file(conn: &Connection, actor: &Actor, a: EditSiteFile) -> Result<Value, String> {
+    let note = check_note(&a.note)?;
+    crate::site::check_path(&a.path)?;
+    if crate::site::is_binary(&a.path) {
+        return Err(format!("“{}”是二进制文件，不能改其中一段：用 write_site_file 整个换掉。", a.path));
+    }
+    let (_, old) = site_file(conn, &a.path)?.filter(|(status, _)| *status != "deleting").ok_or_else(|| no_file(&a.path))?;
+    if a.find.is_empty() {
+        return Err("find 不能为空：写上文件里现有的、要被换掉的那段文字。".into());
+    }
+    let places = old.matches(a.find.as_str()).count();
+    if places == 0 {
+        return Err(format!("没有在“{}”里找到 find 的这段文字：它要和文件里的一字不差，空格和引号也算。", a.path));
+    }
+    if places > 1 && !a.all {
+        return Err(format!("find 的这段文字在“{}”里有 {places} 处：多带一点前后的文字让它只对上一处，或者传 all: true 全部替换。什么都没有改。", a.path));
+    }
+    let new = old.replace(a.find.as_str(), &a.replace);
+    // A file that came in with a wrapped project may stay as large as it came.
+    crate::site::check_file_within(&a.path, &new, crate::site::MAX_BINARY_BYTES)?;
+    crate::func::check_imports(conn, &a.path, &new)?;
+    let bytes = new.len();
+    store_site_file(conn, actor, &a.path, new, note, a.replace_hand_edits)?;
+    Ok(json!({ "path": a.path, "replaced": places, "bytes": bytes, "status": file_status(conn, &a.path)? }))
+}
+
+/// Hand edits from the canvas follow their elements into new file contents; the AI may not drop them without
+/// the user's say (`replace`). Returns the canvas document to save when it changed.
+pub(super) fn follow_hand_edits(conn: &Connection, files: &[(String, String)], replace: bool) -> Result<Option<Value>, String> {
+    let canvas = changes::setting(conn, crate::canvas::KEY, true);
+    let mut doc = canvas.clone();
+    let mut lost = vec![];
+    for (path, content) in files.iter().filter(|(p, _)| p.ends_with(".html")) {
+        let old = crate::site::file(conn, crate::site::Mode::Preview, path)?.unwrap_or_default();
+        let (moved, gone) = crate::canvas::remap(&doc, path, &old, content);
+        doc = moved;
+        lost.extend(gone);
+    }
+    if !lost.is_empty() && !replace {
+        let what: Vec<String> = lost.iter().map(|k| format!("{k}（{}）", canvas["els"][k]["fp"].as_str().unwrap_or_default())).collect();
+        return Err(format!(
+            "没有写入：用户在画板上手动调整过这些元素，这样改写后它们就对不上了：{}。先告诉用户这些手动调整会丢掉，用户同意后带上 replace_hand_edits: true 再写；或者保留这些元素（标签、id、class 和开头的文字不变）。",
+            what.join("、")
+        ));
+    }
+    Ok((doc != canvas).then_some(doc))
+}
+
+pub(super) fn delete_site_file(conn: &Connection, actor: &Actor, a: DeleteSiteFile) -> Result<Value, String> {
+    let note = check_note(&a.note)?;
+    crate::site::check_path(&a.path)?;
+    if site_file(conn, &a.path)?.is_none() || file_status(conn, &a.path)? == "deleting" {
+        return Err(no_file(&a.path));
+    }
+    crate::func::check_unused(conn, &a.path)?;
+    changes::mark_deleted(conn, actor, &Target::File(a.path.clone()), note)?;
+    Ok(json!({ "path": a.path, "status": file_status(conn, &a.path)? }))
+}
+
+pub(super) fn upload_site_bundle(conn: &Connection, actor: &Actor, a: UploadSiteBundle) -> Result<Value, String> {
+    let note = check_note(&a.note)?;
+    let files = crate::site::read_bundle(&zip_bytes(&a.zip_base64)?)?;
+    if files.is_empty() {
+        return Err("压缩包里没有文件。".into());
+    }
+    let paths: Vec<String> = files.iter().map(|(p, _)| p.clone()).collect();
+    let canvas = follow_hand_edits(conn, &files, a.replace_hand_edits)?;
+    let fail = |e: crate::db::Error| format!("写入站点文件失败：{e}");
+    let tx = conn.unchecked_transaction().map_err(fail)?;
+    let mut deleted = 0;
+    if a.replace {
+        let live: Vec<String> = tx
+            .prepare("SELECT path FROM site_files WHERE published IS NOT NULL AND draft_deleted = 0")
+            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+            .map_err(fail)?;
+        for path in live.into_iter().filter(|p| !paths.contains(p)) {
+            changes::mark_deleted_in(&tx, actor, &Target::File(path), note)?;
+            deleted += 1;
+        }
+    }
+    changes::check_file_count(&tx, &paths)?;
+    let mut written = 0;
+    for (path, content) in &files {
+        written += changes::stage_file(&tx, actor, path, content, note)? as usize;
+    }
+    if let Some(doc) = canvas {
+        changes::save_draft(&tx, actor, &Target::Setting(crate::canvas::KEY.into()), &doc, note)?;
+    }
+    tx.commit().map_err(fail)?;
+    Ok(json!({ "files": files.len(), "written": written, "unchanged": files.len() - written, "deleted": deleted }))
+}
+
+/// The bytes of a zip sent as base64 in a tool call.
+pub(super) fn zip_bytes(zip_base64: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    let data: String = zip_base64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    // The archive itself can be no bigger than what it may unpack to.
+    if data.len() > crate::site::MAX_BUNDLE_BYTES / 3 * 4 + 8 {
+        return Err("压缩包太大：最多 50 MB。".into());
+    }
+    base64::engine::general_purpose::STANDARD.decode(&data).map_err(|e| format!("zip_base64 不是有效的 base64：{e}。"))
+}
+
+pub(super) fn wrap_project(app: &App, conn: &Connection, actor: &Actor, a: WrapProject) -> Result<Value, String> {
+    let note = check_note(&a.note)?;
+    let end = a.end.trim();
+    let wrapped = crate::wrap::prepare(end, &zip_bytes(&a.zip_base64)?)?;
+    if wrapped.files.is_empty() {
+        return Err(format!("这个项目里没有一个文件能放进来：{}", wrapped.report["skipped"]));
+    }
+    let paths: Vec<String> = wrapped.files.iter().map(|(p, _)| p.clone()).collect();
+    let canvas = follow_hand_edits(conn, &wrapped.files, a.replace_hand_edits)?;
+    let fail = |e: crate::db::Error| format!("写入站点文件失败：{e}");
+    let tx = conn.unchecked_transaction().map_err(fail)?;
+    let ends = crate::ends::load(&tx, true);
+    if !end.is_empty() && (a.title.is_some() || !ends.iter().any(|e| e.name == end)) {
+        crate::ends::set(&tx, actor, end, crate::ends::Change { title: a.title, ..Default::default() }, note)?;
+    }
+    let mut deleted = 0;
+    if a.replace {
+        // What this surface holds that the project no longer has; what was written here to serve it (functions) stays.
+        let now: Vec<String> = tx
+            .prepare("SELECT path FROM site_files WHERE draft_deleted = 0 AND (published IS NOT NULL OR draft IS NOT NULL)")
+            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+            .map_err(fail)?;
+        let mine = |p: &str| if end.is_empty() { crate::ends::of(&ends, p).is_none() } else { p.strip_prefix(end).is_some_and(|rest| rest.starts_with('/')) };
+        for path in now.into_iter().filter(|p| mine(p) && !paths.contains(p) && !crate::func::is_fn_path(p)) {
+            changes::mark_deleted_in(&tx, actor, &Target::File(path), note)?;
+            deleted += 1;
+        }
+    }
+    changes::check_file_count(&tx, &paths)?;
+    let mut written = 0;
+    for (path, content) in &wrapped.files {
+        written += changes::stage_file(&tx, actor, path, content, note)? as usize;
+    }
+    if let Some(doc) = canvas {
+        changes::save_draft(&tx, actor, &Target::Setting(crate::canvas::KEY.into()), &doc, note)?;
+    }
+    tx.commit().map_err(fail)?;
+    let mut out = wrapped.report;
+    out["written"] = json!(written);
+    out["unchanged"] = json!(paths.len() - written);
+    out["deleted"] = json!(deleted);
+    out["check"] = crate::wrap::check(app, conn, end)?;
+    Ok(out)
+}

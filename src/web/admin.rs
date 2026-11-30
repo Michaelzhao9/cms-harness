@@ -21,7 +21,7 @@ fn nav_collections(conn: &Connection) -> crate::db::Result<Vec<Value>> {
         "SELECT c.name, json_extract(coalesce(c.draft, c.published), '$.title'), {count},
                 c.draft IS NOT NULL OR c.draft_deleted = 1 OR {waiting},
                 json_extract(coalesce(c.draft, c.published), '$.group'), json_extract(coalesce(c.draft, c.published), '$.position'),
-                json_extract(coalesce(c.draft, c.published), '$.single')
+                json_extract(coalesce(c.draft, c.published), '$.single'), json_extract(coalesce(c.draft, c.published), '$.config')
          FROM collections c WHERE c.deleted = 0 OR c.draft IS NOT NULL ORDER BY c.name",
         count = crate::changes::count_sql("c.name"),
         waiting = crate::changes::waiting_sql("c.name"),
@@ -32,10 +32,10 @@ fn nav_collections(conn: &Connection) -> crate::db::Result<Vec<Value>> {
             let title: Option<String> = r.get(1)?;
             Ok(json!({ "name": name, "title": title.unwrap_or_else(|| name.clone()), "count": r.get::<_, i64>(2)?,
                 "pending": r.get::<_, bool>(3)?, "views": [], "group": r.get::<_, Option<String>>(4)?,
-                "position": r.get::<_, Option<i64>>(5)?, "single": r.get::<_, Option<bool>>(6)?.unwrap_or(false), "href": format!("/admin/c/{name}") }))
+                "position": r.get::<_, Option<i64>>(5)?, "single": r.get::<_, Option<bool>>(6)?.unwrap_or(false), "config": r.get::<_, Option<bool>>(7)?.unwrap_or(false), "href": format!("/admin/c/{name}") }))
         })?
         .collect::<crate::db::Result<_>>()?;
-    // A collection of one record (集团介绍) opens that record; a list opens the list.
+    // A collection of one record (an About page) opens that record; a list opens the list.
     for c in out.iter_mut().filter(|c| c["single"] == true) {
         let only: Option<i64> =
             conn.query_row("SELECT min(id) FROM records WHERE collection = ?1 AND (published IS NOT NULL OR draft IS NOT NULL)", [c["name"].as_str()], |r| r.get(0))?;
@@ -61,12 +61,15 @@ fn nav_collections(conn: &Connection) -> crate::db::Result<Vec<Value>> {
 /// The change-mark colours an admin can pick: (key, name). `admin.css` maps each `mark-<key>` body class to a colour.
 pub const MARKS: [(&str, &str); 5] = [("yellow", "黄"), ("blue", "蓝"), ("green", "绿"), ("coral", "珊瑚"), ("purple", "紫")];
 
-/// The nav context every admin page passes to `base.html`. `current` names the page: `web`, `c:<name>`, `v:<view>`,
-/// `media`, `publish`, `releases` or `settings`. It also carries the admin's look: `mark` (a `MARKS` key) and
-/// `chat` (`docked` or `floating`).
+/// Whether the page `current` shows collection `c` or one of its views.
+fn shown(c: &Value, current: &str) -> bool {
+    current == format!("c:{}", c["name"].as_str().unwrap_or_default())
+        || c["views"].as_array().into_iter().flatten().any(|v| current == format!("v:{}", v["name"].as_str().unwrap_or_default()))
+}
+
 /// The nav's entries in order: a collection on its own, or a group of them (the site's sections). Each is placed by
 /// its `position` (unset: after the rest), then its name; a group sits where its first collection does. The group
-/// holding `current` comes open; the others are folded.
+/// holding `current` comes open; the others are folded, so a group adds up its unread submissions (`fresh`).
 fn nav_entries(collections: &[Value], current: &str) -> Vec<Value> {
     let mut sorted = collections.to_vec();
     sorted.sort_by_key(|c| (c["position"].as_i64().unwrap_or(i64::MAX), c["name"].as_str().unwrap_or_default().to_string()));
@@ -76,79 +79,170 @@ fn nav_entries(collections: &[Value], current: &str) -> Vec<Value> {
             entries.push(c);
             continue;
         };
-        let name = c["name"].as_str().unwrap_or_default();
-        let views = c["views"].as_array().cloned().unwrap_or_default();
-        let here = current == format!("c:{name}") || views.iter().any(|v| current == format!("v:{}", v["name"].as_str().unwrap_or_default()));
+        let here = shown(&c, current);
         let pending = c["pending"].as_bool().unwrap_or(false);
+        let fresh = c["fresh"].as_i64().unwrap_or(0);
         match entries.iter_mut().find(|e| e["group"] == g.as_str()) {
             Some(e) => {
                 e["open"] = json!(e["open"].as_bool().unwrap_or(false) || here);
                 e["pending"] = json!(e["pending"].as_bool().unwrap_or(false) || pending);
+                e["fresh"] = json!(e["fresh"].as_i64().unwrap_or(0) + fresh);
                 e["items"].as_array_mut().expect("a group has items").push(c);
             }
-            None => entries.push(json!({ "group": g, "open": here, "pending": pending, "items": [c] })),
+            None => entries.push(json!({ "group": g, "open": here, "pending": pending, "fresh": fresh, "items": [c] })),
         }
     }
     entries
 }
 
-/// The site's text files as the preview sees them (drafts over live ones): what the site is made of.
-fn site_texts(conn: &Connection) -> Vec<(String, String)> {
-    let Ok(mut stmt) = conn.prepare("SELECT path, coalesce(draft, published) FROM site_files WHERE draft_deleted = 0") else { return vec![] };
-    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
-        .map(|rows| {
-            rows.filter_map(|r| r.ok())
-                .filter(|(p, _)| !crate::site::is_binary(p))
-                .map(|(p, j)| (p, j.and_then(|j| serde_json::from_str::<String>(&j).ok()).unwrap_or_default()))
-                .collect()
-        })
-        .unwrap_or_default()
+pub use crate::reach::site_uses;
+use crate::reach::site_texts;
+
+/// What in a surface's files says it deals with who is signed in: a function reading the member or handing accounts
+/// out, a page signing someone in or showing who they are.
+const MEMBER_MARKS: [&str; 8] = ["req.member", "members.get(", "members.set(", "members.create(", "/api/v1/members/", "/account/login", "{{ member", "if member"];
+
+/// Whether a surface has people of its own to look after, so that the admin brings its People page up by itself:
+/// it names tags, not everyone may enter it, or its files deal with who is signed in. Nobody has to ask for the
+/// page; a surface that is only pages for anyone has none.
+pub fn has_people(end: &Value, texts: &[(String, String)]) -> bool {
+    end["tags"].as_array().is_some_and(|t| !t.is_empty())
+        || end["enter"].as_str().is_some_and(|e| e != "public")
+        || texts.iter().any(|(_, text)| MEMBER_MARKS.iter().any(|m| text.contains(m)))
 }
 
-/// Whether the site shows a collection anywhere: a site file names it (`collection("news")`, `record('news', …)`,
-/// a form posting to `/news/new`, a link under `/news/`) or lives under `news/` (its record pages).
-pub fn site_uses(texts: &[(String, String)], name: &str) -> bool {
-    let quoted = [format!("\"{name}\""), format!("'{name}'"), format!("/{name}/"), format!("/{name}\""), format!("/{name}'")];
-    texts.iter().any(|(path, text)| path.starts_with(&format!("{name}/")) || quoted.iter().any(|q| text.contains(q.as_str())))
+/// The surface `name` as the admin lists it, when it has a People page (`has_people`): never the site itself,
+/// whose members are on the Members page.
+pub fn people_of(conn: &Connection, site_name: &str, name: &str) -> Option<Value> {
+    let end = ends_of(conn, site_name, &|n| format!("/{n}/")).into_iter().find(|e| !name.is_empty() && e["name"] == name && e["status"] != "deleting")?;
+    let folder = format!("{name}/");
+    let texts: Vec<(String, String)> = site_texts(conn).into_iter().filter(|(p, _)| p.starts_with(&folder)).collect();
+    has_people(&end, &texts).then_some(end)
 }
 
 /// The nav. It keeps itself tight: an item is there while it is useful and gone when it is not.
 /// `has_media`: there are uploaded files.
+/// The nav context every admin page passes to `base.html`. `current` names the page: `web`, `env`, `c:<name>`,
+/// `v:<view>`, `media`, `publish`, `releases`, `tools` or `settings`. It also carries the admin's look: `mark` (a
+/// `MARKS` key) and `chat` (`docked`, `floating` or `mini`).
 pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) -> Value {
     let mark = user.prefs["mark"].as_str().filter(|m| MARKS.iter().any(|(k, _)| k == m)).unwrap_or("yellow");
-    let texts = site_texts(conn);
+    let mut ends = ends_of(conn, "", &|n| format!("/{n}/"));
+    // Member login is on (live or drafted): the site has accounts, and its People page.
+    let members = crate::members::login_enabled(conn, true);
+    // The site's files split by surface (the site itself first: what is outside every surface's folder), each path
+    // taken relative to its surface's folder, so `site_uses` reads a surface as it reads the site.
+    let mut texts: Vec<Vec<(String, String)>> = vec![vec![]; ends.len().max(1)];
+    for (path, text) in site_texts(conn) {
+        let first = path.split('/').next().unwrap_or_default();
+        match ends.iter().position(|e| e["name"].as_str().is_some_and(|n| !n.is_empty() && n == first) && path.len() > first.len()) {
+            Some(i) => texts[i].push((path[first.len() + 1..].to_string(), text)),
+            None => texts[0].push((path, text)),
+        }
+    }
     let mut out = json!({
         "current": current,
         "collapsed": user.prefs["nav"] == "collapsed",
         "mark": mark,
         "chat": user.prefs["chat"].as_str().filter(|c| CHAT_MODES.contains(c)).unwrap_or("docked"),
-        // 用户管理 is there exactly while member login is on (live or drafted) and gone when it is off.
-        "members": crate::members::login_enabled(conn, true),
-        // 素材库 once something was uploaded; 发布记录 lives in 发布 and 设置, shown here only while open.
+        // The site's accounts are on its own People page, in its Setup folder; this says only that there are some.
+        "members": members,
+        // Media once something was uploaded; Releases lives in Publish and Settings, shown here only while open.
         "media": has_media || current == "media",
         "releases": current == "releases",
-        // A database error leaves the nav without collections rather than failing the page.
-        "collections": nav_collections(conn).unwrap_or_default().into_iter().map(|mut c| {
+    });
+    // Which surfaces use each collection (in `texts` order). A database error leaves the nav without collections
+    // rather than failing the page.
+    let (collections, used): (Vec<Value>, Vec<Vec<bool>>) = nav_collections(conn)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut c| {
             let name = c["name"].as_str().unwrap_or_default().to_string();
             // Visitor and member submissions this admin has not looked at yet.
             c["fresh"] = json!(crate::access::new_submissions(conn, &name, user.prefs[format!("seen_{name}")].as_str()));
+            let used: Vec<bool> = texts.iter().map(|t| site_uses(t, &name)).collect();
             // Content the site does not show yet is marked, so it is not mistaken for something visitors see.
-            c["unused"] = json!(!site_uses(&texts, &name));
-            c
-        }).collect::<Vec<_>>(),
-    });
-    let entries = nav_entries(out["collections"].as_array().map(Vec::as_slice).unwrap_or_default(), current);
-    out["entries"] = json!(entries);
-    // The 端, once there is more than the site itself: with one there is nothing to choose between. A timer is
-    // listed on the same page, so one of those brings the page into the nav too.
-    let ends = ends_of(conn, "", &|n| format!("/{n}/"));
-    if ends.len() > 1 || [true, false].iter().any(|draft| !crate::timers::load(conn, *draft).is_empty()) {
-        out["ends"] = json!(ends);
+            c["unused"] = json!(!used.contains(&true));
+            (c, used)
+        })
+        .unzip();
+    // Each surface folds open to the content its files use (content two use is under both); what none uses is
+    // left for the last section. The site alone is a surface like any other: one folder, with its content in it.
+    // A surface comes open while it holds the page shown, else as this admin left it; the only surface there is
+    // starts open, since there is nothing else its content could be hidden behind.
+    // An admin with surfaces of their own is shown those, as if there were no others: not the rest of the surfaces,
+    // not the content only the rest use, not what nothing uses yet.
+    let theirs = |e: &Value| user.ends.as_ref().is_none_or(|mine| mine.iter().any(|m| e["name"] == m.as_str()));
+    let alone = ends.iter().filter(|e| theirs(e)).count() == 1;
+    let tree = !ends.is_empty();
+    let reached: Vec<bool> = used.iter().map(|u| u.iter().zip(&ends).any(|(used, e)| *used && theirs(e))).collect();
+    let rest: Vec<Value> = if user.ends.is_some() {
+        vec![]
+    } else if tree {
+        collections.iter().zip(&used).filter(|(_, u)| !u.contains(&true)).map(|(c, _)| c.clone()).collect()
+    } else {
+        collections.clone()
+    };
+    let collections: Vec<Value> = collections.into_iter().zip(&reached).filter(|(_, r)| user.ends.is_none() || **r).map(|(c, _)| c).collect();
+    let used: Vec<Vec<bool>> = used.into_iter().zip(&reached).filter(|(_, r)| user.ends.is_none() || **r).map(|(u, _)| u).collect();
+    if tree {
+        for (i, e) in ends.iter_mut().enumerate() {
+            // What the surface uses is its content, or its configuration: what it is set up with (`config` on a
+            // collection, as whoever built it said) and the people it has to look after. Those are one folder,
+            // listed last, so that nobody takes a setting for content.
+            let (set_up, mine): (Vec<Value>, Vec<Value>) = collections.iter().zip(&used).filter(|(_, u)| u[i]).map(|(c, _)| c.clone()).partition(|c| c["config"] == true);
+            let name = e["name"].as_str().unwrap_or_default().to_string();
+            let key = format!("end_{name}");
+            // Its accounts are its own (`people`): the site's while member login is on, another surface's when it
+            // has people to look after, unless it takes another surface's accounts.
+            let site = name.is_empty();
+            let people = if site { members } else { e["status"] != "deleting" && e["accounts"].is_null() && has_people(e, &texts[i]) };
+            let at_people = current == if site { "members".to_string() } else { format!("p:{name}") };
+            let in_config = at_people || set_up.iter().any(|c| shown(c, current));
+            if people || !set_up.is_empty() {
+                let mut items = set_up.clone();
+                items.sort_by_key(|c| (c["position"].as_i64().unwrap_or(i64::MAX), c["name"].as_str().unwrap_or_default().to_string()));
+                let (href, title) = if site { ("/admin/people".to_string(), json!("会员")) } else { (format!("/admin/e/{name}/people"), e["people_title"].clone()) };
+                e["config"] = json!({
+                    "items": items,
+                    "people": people.then(|| json!({ "href": href, "here": at_people, "title": title })),
+                    "open": in_config || user.prefs[format!("cfg_{name}")] == "open",
+                    "pending": set_up.iter().any(|c| c["pending"] == true),
+                });
+            }
+            e["open"] = json!(user.prefs[&key] == "open" || (alone && user.prefs[&key] != "closed") || in_config || mine.iter().any(|c| shown(c, current)));
+            e["fresh"] = json!(mine.iter().chain(&set_up).map(|c| c["fresh"].as_i64().unwrap_or(0)).sum::<i64>());
+            let mut entries = nav_entries(&mine, current);
+            // A surface whose content is all one section: the surface is the folder, a second one inside it
+            // would only be a row to click through.
+            if let [only] = entries.as_slice() {
+                if let Some(mut items) = only["items"].as_array().cloned() {
+                    // Each is listed as a collection of its own, no longer as a member of the section.
+                    items.iter_mut().for_each(|c| c["group"] = Value::Null);
+                    entries = items;
+                }
+            }
+            e["entries"] = json!(entries);
+        }
+    }
+    out["tree"] = json!(tree);
+    out["entries"] = json!(nav_entries(&rest, current));
+    out["collections"] = json!(collections);
+    // The Environment page and the list's heading, once there is more than the site itself: with one there is
+    // nothing to choose between. A timer is listed on that page, so one of those brings it into the nav too.
+    // (The Environment page is the whole environment's: an admin with surfaces of their own has the heading only.)
+    out["many"] = json!(!alone && tree || user.ends.is_none() && [true, false].iter().any(|draft| !crate::timers::load(conn, *draft).is_empty()));
+    out["env"] = json!(user.ends.is_none());
+    ends.retain(|e| theirs(e));
+    out["ends"] = json!(ends);
+    if user.ends.is_some() {
+        out["media"] = json!(false);
+        out["members"] = json!(false);
     }
     out
 }
 
-/// Every 端 as the admin shows it: `ends::list` plus where it opens in the workbench.
+/// Every surface as the admin shows it: `ends::list` plus where it opens in the workbench.
 fn ends_of(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> Vec<Value> {
     let Ok(Value::Array(list)) = crate::ends::list(conn, site_name, at) else { return vec![] };
     list.into_iter()
@@ -162,7 +256,7 @@ fn ends_of(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> V
         .collect()
 }
 
-/// How often a timer or a routine runs, as the 环境 page says it.
+/// How often a timer or a routine runs, as the Environment page says it.
 fn often(timer: &Value) -> String {
     let every = timer["every_minutes"].as_i64().unwrap_or_default();
     let Some(at) = timer["at"].as_str() else { return format!("每 {every} 分钟一次") };
@@ -189,8 +283,8 @@ fn run_status(status: &str) -> &'static str {
     }
 }
 
-/// `GET /admin/env`: the environment at a glance: every 端, the timers, and the data they share.
-pub async fn env(State(app): State<Shared>, Extension(user): Extension<AdminUser>) -> Response {
+/// `GET /admin/env`: the environment at a glance: every surface, the timers, and the data they share.
+pub async fn env(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
     content::blocking(move || {
         let (ends, timers, routines, runs, collections) = {
             let conn = app.conn();
@@ -209,8 +303,9 @@ pub async fn env(State(app): State<Shared>, Extension(user): Extension<AdminUser
             }
             (ends, timers, routines, runs, nav_collections(&conn).map_err(|e| content::internal(format!("读取集合失败：{e}")))?)
         };
+        let said = |k: &str| q.iter().find(|(key, _)| key == k).map(|(_, v)| v.chars().take(600).collect::<String>());
         let ctx = json!({ "ends": ends, "timers": timers, "routines": routines, "routine_runs": runs, "collections": collections,
-            "can_build": user.actor().can(crate::auth::Scope::Structure) });
+            "can_build": user.actor().can(crate::auth::Scope::Structure), "error": content::said_error(&user, &q), "done": said("done").is_some() });
         Ok(Out::Page(StatusCode::OK, "env.html", content::shell(&app, &user, "env", ctx)))
     })
     .await
@@ -222,7 +317,7 @@ pub struct FitQuery {
     end: String,
 }
 
-/// `GET /admin/env/fit?end=<name>`: whether an 端 works as it stands in the drafts (empty name: the site itself).
+/// `GET /admin/env/fit?end=<name>`: whether a surface works as it stands in the drafts (empty name: the site itself).
 /// `GET /admin/env/routine/<id>`: what one run of a routine did, step by step.
 pub async fn routine_run(State(app): State<Shared>, Extension(user): Extension<AdminUser>, axum::extract::Path(id): axum::extract::Path<i64>) -> Response {
     content::blocking(move || {
@@ -243,7 +338,7 @@ pub async fn fit(State(app): State<Shared>, Extension(user): Extension<AdminUser
 }
 
 /// `POST /admin/env/wrap` (multipart: `csrf`, `file`, `end`, `title`, `replace`): a project the builder already
-/// has is brought into an 端; the answer is how it fits. The same tool and scope check as `wrap_project`.
+/// has is brought into a surface; the answer is how it fits. The same tool and scope check as `wrap_project`.
 pub async fn wrap(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
@@ -266,7 +361,7 @@ pub async fn wrap(State(app): State<Shared>, Extension(user): Extension<AdminUse
     .await
 }
 
-/// The page that says how an 端 fits: what a hand-over did (`report`, when it just happened) and what is still
+/// The page that says how a surface fits: what a hand-over did (`report`, when it just happened) and what is still
 /// missing (`check`).
 fn fit_page(app: &App, user: &AdminUser, end: &str, report: Value, check: Value) -> Out {
     let this = {
@@ -285,6 +380,14 @@ pub struct PrefsForm {
     nav: String,
     #[serde(default)]
     chat: String,
+    /// A surface in the nav (empty: the site itself) and whether it is left `open` or `closed`.
+    #[serde(default)]
+    end: String,
+    #[serde(default)]
+    fold: String,
+    /// `cfg`: the fold is that surface's Configuration folder, not the surface.
+    #[serde(default)]
+    part: String,
 }
 
 /// The chat's sizes: the left panel, the bar at the bottom of the work area, the round button.
@@ -305,18 +408,33 @@ pub async fn prefs(State(app): State<Shared>, Extension(user): Extension<AdminUs
     if let Err(s) = session::check_csrf(&user, &f.csrf) {
         return (s, "表单已失效，请刷新页面后再试。").into_response();
     }
-    let (key, value) = match (f.nav.as_str(), f.chat.as_str()) {
-        ("collapsed" | "open", "") => ("nav", f.nav),
-        ("", c) if CHAT_MODES.contains(&c) => ("chat", f.chat),
+    let folds = !f.fold.is_empty();
+    let (key, value) = match (f.nav.as_str(), f.chat.as_str(), f.fold.as_str()) {
+        ("collapsed" | "open", "", "") => ("nav".to_string(), f.nav),
+        ("", c, "") if CHAT_MODES.contains(&c) => ("chat".to_string(), f.chat),
+        ("", "", "open" | "closed") => (format!("{}_{}", if f.part == "cfg" { "cfg" } else { "end" }, f.end), f.fold),
         _ => return (StatusCode::BAD_REQUEST, "导航只能收起（collapsed）或展开（open）；对话只能是 docked、floating 或 mini。").into_response(),
     };
     let a = app.clone();
-    let saved = tokio::task::spawn_blocking(move || session::set_pref(&a.conn(), &user.token_hash, key, &value))
-        .await
-        .unwrap_or_else(|e| Err(format!("服务器内部错误：{e}")));
+    let saved = tokio::task::spawn_blocking(move || {
+        let conn = a.conn();
+        // Only a surface there is (drafted or live) is remembered, so the preferences hold no names made up.
+        if folds && !f.end.is_empty() && ![true, false].iter().any(|draft| crate::ends::load(&conn, *draft).iter().any(|e| e.name == f.end)) {
+            return Err((StatusCode::BAD_REQUEST, "没有这个端。".to_string()));
+        }
+        // Nor one that is not theirs: the same answer, so that asking tells nothing.
+        if folds && crate::reach::Reach::of(&conn, &user.actor()).is_some_and(|reach| !reach.end(&f.end)) {
+            return Err((StatusCode::BAD_REQUEST, "没有这个端。".to_string()));
+        }
+        session::set_pref(&conn, &user.token_hash, &key, &value).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+    })
+    .await
+    .unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, format!("服务器内部错误：{e}"))));
     match saved {
+        // A post from the script gets no page back: it only saved a choice.
+        Ok(()) if headers.get("x-hc-fetch").is_some_and(|v| v == "1") => StatusCode::NO_CONTENT.into_response(),
         Ok(()) => Redirect::to(&back_to(&addr.here, &headers)).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => e.into_response(),
     }
 }
 
@@ -351,7 +469,7 @@ fn key_label(key: &str) -> &str {
     }
 }
 
-/// One line, at most 60 characters; `未填` when empty.
+/// One line, at most 60 characters; "not filled in" (in Chinese) when empty.
 fn line(s: &str) -> String {
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     match s.chars().count() {
@@ -397,7 +515,7 @@ fn describe(app: &App, p: &Value, target: &Target) -> (Vec<String>, Vec<Value>, 
             let summary = (changed && !keys.is_empty()).then(|| format!("改了{}", keys.join("、")));
             (vec![what.to_string(), title], vec![], summary)
         }
-        Target::Setting(key) if key == "member_login" => {
+        Target::Setting(key) if key == "member_login" || key == "member_signup" => {
             let on = |v: Value| if v == json!(true) { "开" } else { "关" };
             let conn = app.conn();
             let (old, new) = (on(crate::changes::setting(&conn, key, false)), on(crate::changes::setting(&conn, key, true)));
@@ -441,6 +559,11 @@ fn missing_scopes(actor: &crate::auth::Actor, target: &Target) -> String {
 fn publish_page(app: &App, user: &AdminUser, checked: Option<&[String]>, note: &str, error: Option<String>) -> Result<Out, Out> {
     let actor = user.actor();
     let pending = content::tool(app, user, "list_pending", json!({})).map_err(content::internal)?;
+    // The newest change to each draft, which its row offers to take back (the server checks it when asked).
+    let newest = {
+        let conn = app.conn();
+        crate::hand::count(&conn).and_then(|_| crate::hand::newest(&conn)).map_err(content::internal)?
+    };
     let mut items = vec![];
     let mut publishable = vec![];
     for p in pending.as_array().into_iter().flatten() {
@@ -448,10 +571,12 @@ fn publish_page(app: &App, user: &AdminUser, checked: Option<&[String]>, note: &
         let Ok(target) = Target::parse(name) else { continue };
         let can = changes::may_publish(&actor, &target);
         let (crumb, pairs, summary) = describe(app, p, &target);
+        let entry = newest.get(name).filter(|_| actor.can(changes::own_scope(&target)));
         items.push(json!({
             "target": name, "kind": p["kind"], "kind_label": kind_label(p["kind"].as_str().unwrap_or_default()),
             "crumb": crumb, "pairs": pairs, "summary": summary, "actor": p["actor"], "note": p["note"], "can": can,
             "checked": can && checked.is_none_or(|c| c.iter().any(|t| t == name)), "need": missing_scopes(&actor, &target),
+            "entry": entry, "href": super::chat::place(&target),
         }));
         if can {
             publishable.push(target);
@@ -471,12 +596,16 @@ fn publish_page(app: &App, user: &AdminUser, checked: Option<&[String]>, note: &
         }
     };
     let status = if error.is_some() { StatusCode::BAD_REQUEST } else { StatusCode::OK };
-    let schedules = crate::schedule::list(&app.conn()).map_err(content::internal)?;
     let can_publish = actor.can(crate::auth::Scope::Publish);
     let conn = app.conn();
+    // An admin with surfaces of their own sees the schedules they set and the requests wholly within reach.
+    let reach = crate::reach::Reach::of(&conn, &actor);
+    let schedules: Vec<Value> =
+        crate::schedule::list(&conn).map_err(content::internal)?.into_iter().filter(|s| reach.is_none() || s["actor"] == actor.name.as_str()).collect();
     let requests: Vec<Value> = crate::requests::open(&conn)
         .map_err(content::internal)?
         .into_iter()
+        .filter(|r| reach.as_ref().is_none_or(|reach| reach.request(&conn, &r.targets)))
         .map(|r| {
             let shown = crate::changes::describe(&conn, &r.targets);
             let mut v = json!(r);
@@ -504,15 +633,22 @@ fn version_title(target: &Target, doc: &Value) -> String {
 
 /// Versions shown per release; a definition change can rewrite thousands of records in one.
 const VERSIONS_SHOWN: i64 = 20;
+const RELEASES_SHOWN: i64 = 50;
 
 /// Releases newest first (the latest 50, or just `only`), each with its versions.
 // ponytail: the latest 50 releases, no paging; add `?before=<id>` when history grows long.
 fn releases(conn: &Connection, actor: &crate::auth::Actor, only: Option<i64>) -> crate::db::Result<Vec<Value>> {
     // Visitor and member submissions are history too (versions keep them) but not releases a person made.
     let mut stmt = conn.prepare(
-        "SELECT id, actor, note, created_at FROM releases WHERE (?1 IS NULL OR id = ?1) AND actor != '访客' AND actor NOT LIKE 'member:%' AND actor NOT LIKE 'public:%' AND actor NOT LIKE 'fn:%' ORDER BY id DESC LIMIT 50",
+        "SELECT id, actor, note, created_at FROM releases WHERE (?1 IS NULL OR id = ?1) AND actor != '访客' AND actor NOT LIKE 'member:%' AND actor NOT LIKE 'public:%' AND actor NOT LIKE 'fn:%' ORDER BY id DESC LIMIT ?2",
     )?;
-    let heads: Vec<(i64, String, String, String)> = stmt.query_map([only], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<crate::db::Result<_>>()?;
+    // An admin with surfaces of their own sees the releases that changed nothing else: theirs are picked out of
+    // all of them first, and the newest fifty of those shown, so that none of theirs goes missing behind others'.
+    let reach = crate::reach::Reach::of(conn, actor);
+    let read = if reach.is_some() { i64::MAX } else { RELEASES_SHOWN };
+    let heads: Vec<(i64, String, String, String)> =
+        stmt.query_map(crate::db::params![only, read], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<crate::db::Result<_>>()?;
+    let heads: Vec<_> = heads.into_iter().filter(|(id, ..)| reach.as_ref().is_none_or(|r| r.release(conn, *id))).take(RELEASES_SHOWN as usize).collect();
     let mut versions = conn.prepare("SELECT id, target, doc, prev, actor, note FROM versions WHERE release_id = ?1 ORDER BY id LIMIT ?2")?;
     let mut out = vec![];
     for (id, who, note, at) in heads {
@@ -605,7 +741,7 @@ pub async fn cancel_schedule(State(app): State<Shared>, Extension(user): Extensi
             return publish_page(&app, &user, None, PUBLISH_NOTE, Some("你没有发布权限，不能取消定时发布。".into()));
         }
         // The lock is released before the page below takes it again.
-        let cancelled = crate::schedule::cancel(&app.conn(), id);
+        let cancelled = crate::schedule::cancel(&app.conn(), &user.actor(), id);
         match cancelled {
             Ok(()) => Ok(Out::Go("/admin/publish".into())),
             Err(e) => publish_page(&app, &user, None, PUBLISH_NOTE, Some(e)),

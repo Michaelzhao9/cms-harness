@@ -1,7 +1,7 @@
 //! HTTPS by the program itself (`HC_TLS=auto`): it listens on 443 and 80, and gets each name's certificate from
 //! Let's Encrypt (ACME, answered on port 80) the first time a browser asks for that name. Certificates are kept in
 //! `<data>/tls/<name>/` and renewed once they are 60 days old. Only this environment's own names get one: the
-//! site's host (and `www.` before it), the admin's own address, every live 端's own (端用子域名) and the
+//! site's host (and `www.` before it), the admin's own address, every live surface's own (surfaces on subdomains) and the
 //! languages' domains; a name made up under a wildcard record gets nothing, so nobody can spend the site's
 //! certificate allowance. Port 80 answers the challenges and sends everything else to https.
 
@@ -87,7 +87,7 @@ pub fn ours(app: &App, name: &str) -> bool {
     if name == site || name == format!("www.{site}") {
         return true;
     }
-    if crate::web::address::current(app).is_some_and(|a| host(&a) == name) {
+    if app.admin_address().is_some_and(|a| host(&a) == name) {
         return true;
     }
     if let Some(end) = name.strip_suffix(&format!(".{site}")) {
@@ -265,13 +265,9 @@ impl Certs {
 
 /// A file only this user may read: a key.
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    // Private from the moment it is made: written first and closed off after, another user of the machine could
+    // open it in between and keep reading.
+    std::io::Write::write_all(&mut crate::store::private_file(path)?, bytes)
 }
 
 /// Port 80: the challenges' answers, and everything else sent to https.

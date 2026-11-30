@@ -107,9 +107,20 @@ fn bad_archives_change_nothing() {
 }
 
 #[tokio::test]
-async fn only_builders_download_and_restore_from_settings() {
+async fn only_the_top_account_downloads_and_restores_from_settings() {
     let (app, _) = file_app();
-    let s = admin_session(&app, "builder").await;
+    // The site's first admin made it: the top account.
+    let log_in = |email: &'static str| {
+        let app = app.clone();
+        async move {
+            let (_, headers, _) = post_form(&app, "/admin/login", None, &[("email", email), ("password", "secret-pass")]).await;
+            let cookie = headers["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+            let page = get_with(&app, "/admin/settings", Some(&cookie)).await.2;
+            let csrf = page.split("name=\"csrf\" value=\"").nth(1).and_then(|r| r.split('"').next()).unwrap().to_string();
+            (cookie, csrf)
+        }
+    };
+    let s = log_in("owner@test").await;
     let (status, h, _) = post_form(&app, "/admin/settings/backup", Some(&s), &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(h[header::CONTENT_TYPE], "application/zip");
@@ -117,11 +128,14 @@ async fn only_builders_download_and_restore_from_settings() {
     let (status, _, page) = post_form(&app, "/admin/settings/restore", Some(&s), &[("confirm", "yes")]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(page.contains("请先选择一个备份文件"), "{page}");
-    let e = admin_session(&app, "editor").await;
-    assert_eq!(post_form(&app, "/admin/settings/backup", Some(&e), &[]).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(post_form(&app, "/admin/settings/restore", Some(&e), &[]).await.0, StatusCode::FORBIDDEN);
-    let (_, _, settings) = get_with(&app, "/admin/settings", Some(&e.0)).await;
-    assert!(!settings.contains("id=\"s-backup\"") && !settings.contains("/admin/settings/restore"), "an editor's page has no backup row");
+    // Anyone else, a builder among them: a backup holds every admin's account and which one is the top, so whoever
+    // could take one and put an edited one back would be appointing themselves.
+    for other in [admin_session(&app, "builder").await, admin_session(&app, "editor").await] {
+        assert_eq!(post_form(&app, "/admin/settings/backup", Some(&other), &[]).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(post_form(&app, "/admin/settings/restore", Some(&other), &[("confirm", "yes")]).await.0, StatusCode::FORBIDDEN);
+        let (_, _, settings) = get_with(&app, "/admin/settings", Some(&other.0)).await;
+        assert!(!settings.contains("id=\"s-backup\"") && !settings.contains("/admin/settings/restore"), "no backup row on their page");
+    }
 }
 
 /// Needs Postgres: runs when `HC_TEST_DATABASE_URL` is set. A backup is the same thing from either engine, so each
@@ -143,4 +157,18 @@ fn a_backup_from_one_engine_restores_into_the_other() {
         assert!(titles(app).contains(&title.to_string()) && !titles(app).contains(&gone.to_string()), "{:?}", titles(app));
         assert_eq!((found(title), found(gone), found("备份之前")), (1, 0, 1));
     }
+}
+
+#[tokio::test]
+async fn a_restore_brings_back_no_login() {
+    let (app, _) = file_app();
+    let (cookie, _) = admin_session(&app, "editor").await;
+    assert_eq!(get_with(&app, "/admin", Some(&cookie)).await.0, axum::http::StatusCode::OK);
+    // The backup is taken while they are logged in; they log out; the backup comes back.
+    let bytes = archive(&app);
+    app.conn().execute("DELETE FROM admin_sessions", []).unwrap();
+    backup::restore_live(&app, &bytes).unwrap();
+    assert_ne!(get_with(&app, "/admin", Some(&cookie)).await.0, axum::http::StatusCode::OK, "a session that was ended stays ended");
+    let left: i64 = app.conn().query_row("SELECT (SELECT count(*) FROM admin_sessions) + (SELECT count(*) FROM member_sessions) + (SELECT count(*) FROM known_devices) + (SELECT count(*) FROM preview_tokens)", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
 }

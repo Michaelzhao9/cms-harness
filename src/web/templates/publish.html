@@ -26,7 +26,7 @@
 <h1 id="pub-h">{{ "发布前看一遍"|t }}</h1>
 {% if error %}<p class="note bad" role="alert">{{ error|t }}</p>{% endif %}
 {% for it in items -%}
-<div class="change">
+<div class="change" title="{{ it.target }}">
 {%- if it.can %}<input type="checkbox" id="t{{ loop.index }}" name="target" value="{{ it.target }}"{% if it.checked %} checked{% endif %}>
 <label class="what" for="t{{ loop.index }}">
 {%- else %}<span class="nobox" aria-hidden="true"></span>
@@ -36,9 +36,10 @@
 {% for p in it.pairs %}<span class="pair"><span class="field">{{ p.field|t }}</span>{% if p.old %}<s>{{ p.old|t }}</s>{% endif %}<b>{{ p.new|t }}</b></span>
 {% endfor -%}
 {% if it.summary %}<span class="pair">{{ it.summary|t }}</span>{% endif %}
-<span class="by">{{ it.actor|t }}{% if it.note %}{{ "："|t }}{{ it.note|t }}{% endif %} <code>{{ it.target }}</code></span>
+<span class="by">{{ it.actor|t }}{% if it.note %}{{ "："|t }}{{ it.note|t }}{% endif %}</span>
 {% if not it.can %}<span class="by">{{ "需要"|t }} {{ it.need|t }} {{ "权限才能发布这一项，请找搭建者。"|t }}</span>{% endif %}
 {%- if it.can %}</label>{% else %}</div>{% endif %}
+<span class="row-acts"><a class="txt" href="{{ it.href|safe }}">{{ "去看看"|t }}</a>{% if it.entry %}<button type="button" class="txt js-only" data-take-back="{{ it.entry }}">{{ "撤销这处"|t }}</button>{% endif %}</span>
 </div>
 {% else -%}
 <p class="empty">{{ "没有待发布的改动。改了内容或结构之后，会在这里一起过目。"|t }}</p>

@@ -122,8 +122,26 @@ fn decide(conn: &Connection, id: i64, status: &str, who: &Actor, release: Option
 
 /// `approver` says yes: the request is published as them, with their rights, if its drafts are still the ones it
 /// was made of. Otherwise it is void and nothing goes live.
+/// A request that asks for anything outside an approver's surfaces is not theirs to decide: to them it is not
+/// there (`reach`).
+fn theirs(conn: &Connection, approver: &Actor, r: &Request) -> Result<(), String> {
+    match crate::reach::Reach::of(conn, approver) {
+        Some(reach) if !reach.request(conn, &r.targets) => Err(format!("没有编号为 {} 的发布申请。", r.id)),
+        _ => Ok(()),
+    }
+}
+
+/// The request, when it is the approver's to decide and still waits. Whose it is comes first: one outside their
+/// surfaces is not there for them, decided or not, so its number tells them nothing of what became of it.
+fn waiting_for(conn: &Connection, approver: &Actor, id: i64) -> Result<Request, String> {
+    if let Some(r) = get(conn, id)? {
+        theirs(conn, approver, &r)?;
+    }
+    pending(conn, id)
+}
+
 pub fn approve(conn: &Connection, approver: &Actor, id: i64) -> Result<Release, String> {
-    let r = pending(conn, id)?;
+    let r = waiting_for(conn, approver, id)?;
     let list = parse(&r.targets)?;
     let asked: String = conn.query_row("SELECT fingerprint FROM publish_requests WHERE id = ?1", [id], |x| x.get(0)).map_err(db)?;
     if changes::fingerprint(conn, &list)? != asked {
@@ -136,6 +154,6 @@ pub fn approve(conn: &Connection, approver: &Actor, id: i64) -> Result<Release, 
 }
 
 pub fn decline(conn: &Connection, approver: &Actor, id: i64) -> Result<(), String> {
-    pending(conn, id)?;
+    waiting_for(conn, approver, id)?;
     decide(conn, id, "declined", approver, None)
 }

@@ -8,7 +8,9 @@ FROM debian:bookworm-slim
 RUN useradd --system --uid 10001 --home /data harness && mkdir /data && chown harness /data
 COPY --from=build /src/target/release/cms-harness /usr/local/bin/cms-harness
 USER harness
-ENV HC_HOST=0.0.0.0 HC_PORT=4200 HC_DATA=/data
+# Renders and function runs each use a thread of their own; glibc would otherwise keep an arena of freed memory
+# for every one of them.
+ENV HC_HOST=0.0.0.0 HC_PORT=4200 HC_DATA=/data MALLOC_ARENA_MAX=2
 VOLUME /data
 EXPOSE 4200
 CMD ["cms-harness"]

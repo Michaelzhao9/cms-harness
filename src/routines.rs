@@ -1,4 +1,4 @@
-//! Routines: an instruction the assistant carries out by itself at set times ("每天早上 8 点把昨天的订单汇总成一篇公告").
+//! Routines: an instruction the assistant carries out by itself at set times ("every morning at 8, sum up yesterday's orders as a notice").
 //! A drafted list, like the function timers (`timers`): it starts running once published. Only an admin sets one,
 //! and it runs as that admin. What a run changes are drafts; it publishes through the assistant's `publish`, so a
 //! person says yes, unless the routine was set to publish directly on the admin's own words (`approval`).

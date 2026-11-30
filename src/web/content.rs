@@ -72,6 +72,20 @@ pub(super) fn shell(app: &App, user: &AdminUser, current: &str, mut ctx: Value) 
     ctx
 }
 
+/// The mark that goes with an error message in an address (`error=…&said=…`): made with this session's form
+/// token, so only a message the admin itself sent this person back with is shown. Words in a link someone else
+/// wrote are not the admin's.
+pub(crate) fn said_to(user: &AdminUser, text: &str) -> String {
+    crate::auth::sha256_hex(&format!("{}\n{text}", user.csrf))[..16].to_string()
+}
+
+/// The error message of an address, when it is the admin's own (`said_to`).
+pub(crate) fn said_error(user: &AdminUser, params: &[(String, String)]) -> Option<String> {
+    let get = |key: &str| params.iter().rev().find(|(k, _)| k == key).map_or("", |(_, v)| v.as_str());
+    let text = get("error");
+    (!text.is_empty() && get("said") == said_to(user, text)).then(|| text.chars().take(600).collect())
+}
+
 fn param<'a>(params: &'a Params, key: &str) -> &'a str {
     params.iter().rev().find(|(k, _)| k == key).map_or("", |(_, v)| v.as_str())
 }
@@ -271,7 +285,7 @@ fn list_ctx(app: &App, user: &AdminUser, def: &CollectionDef, view: Option<&View
                         let v = &r["data"][*c];
                         let first = v.as_array().and_then(|a| a.first()).unwrap_or(v);
                         let thumb = (f.kind == FieldType::Media).then(|| first.as_str()).flatten().and_then(|p| p.strip_prefix("/uploads/")).filter(|n| !n.ends_with(".pdf"));
-                        json!({ "text": show(f, v), "thumb": thumb })
+                        json!({ "text": show(f, v), "thumb": thumb, "bool": (f.kind == FieldType::Boolean).then(|| v == &Value::Bool(true)) })
                     }
                 })
                 .collect();
@@ -336,6 +350,9 @@ fn list_ctx(app: &App, user: &AdminUser, def: &CollectionDef, view: Option<&View
         "heading": view.map_or(def.title.as_str(), |v| v.title.as_str()),
         "summary": summary,
         "collection": def.name,
+        // Configuration of a surface is drawn plainly: no tabs, no search, a sheet of settings for one record.
+        "config": def.config && view.is_none(),
+        "single": def.single,
         "base": base,
         "tab": tab,
         "tabs": tabs,
@@ -370,6 +387,11 @@ struct Typed {
 /// `(value, label)` for every record of a relation's target: id plus its first text field.
 fn relation_choices(app: &App, user: &AdminUser, f: &FieldDef) -> Result<Vec<(String, String)>, String> {
     let target = f.target.as_deref().unwrap_or_default();
+    // A relation that points into a collection outside an admin's surfaces offers nothing to choose from: the
+    // field keeps what it holds, as it does when its collection is gone.
+    if crate::reach::Reach::of(&app.read(), &user.actor()).is_some_and(|reach| !reach.collection(target)) {
+        return Ok(vec![]);
+    }
     let Some((tdef, _)) = changes::collection_view(&app.conn(), target)? else { return Ok(vec![]) };
     let label = tdef.fields.iter().find(|f| f.kind == FieldType::Text).map(|f| f.name.as_str());
     // ponytail: the newest 100 records only (query_records' page cap); a search field is the upgrade when targets grow.
@@ -388,7 +410,9 @@ fn relation_choices(app: &App, user: &AdminUser, f: &FieldDef) -> Result<Vec<(St
 
 /// One entry per field for `record.html`: which widget, what it holds, its choices and its unpublished change.
 fn form_fields(app: &App, user: &AdminUser, def: &CollectionDef, raw: &HashMap<String, Vec<String>>, marks: &Map<String, Value>) -> Result<Vec<Value>, String> {
-    let uploads: Vec<(String, String)> = if def.fields.iter().any(|f| f.kind == FieldType::Media) {
+    // The uploads are the whole environment's: an admin with surfaces of their own picks none of them from a
+    // list (pictures for another surface's unpublished content are among them) and uploads what a record needs.
+    let uploads: Vec<(String, String)> = if user.whole() && def.fields.iter().any(|f| f.kind == FieldType::Media) {
         media::list(app).into_iter().map(|(n, _)| (format!("/uploads/{n}"), n)).collect()
     } else {
         vec![]
@@ -456,9 +480,17 @@ fn collection_page(app: &App, user: &AdminUser, name: &str, params: &Params, typ
     let def = collection(app, name)?;
     let mut ctx = list_ctx(app, user, &def, None, params, None)?;
     let status = typed.as_ref().map_or(StatusCode::OK, |t| t.status);
-    if typed.is_some() || (param(params, "new") == "1" && ctx["can_create"] == true) {
+    // A sheet of settings nobody has filled in yet opens as the form itself, not as an empty list.
+    let blank = def.config && def.single && ctx["sections"][0]["rows"].as_array().is_some_and(|r| r.is_empty());
+    if typed.is_some() || ((blank || param(params, "new") == "1") && ctx["can_create"] == true) {
         ctx["form"] = new_form(app, user, &def, typed.as_ref())?;
     }
+    // What a builder changes by hand about the collection itself: its name, its group, one more field.
+    if user.actor().can(Scope::Structure) {
+        let fields: Vec<Value> = def.fields.iter().map(|f| json!({ "title": f.title, "kind": f.kind })).collect();
+        ctx["about"] = json!({ "name": def.name, "title": def.title, "group": def.group, "fields": fields });
+    }
+    ctx["error"] = json!(said_error(user, params));
     Ok(Out::Page(status, "collection.html", shell(app, user, &format!("c:{name}"), ctx)))
 }
 
@@ -825,7 +857,7 @@ fn upload_blocking(app: &App, user: &AdminUser, posted: Posted) -> Result<Out, O
 
 pub async fn collection_list(State(app): State<Shared>, Extension(mut user): Extension<AdminUser>, Path(name): Path<String>, Query(params): Query<Params>) -> Response {
     blocking(move || {
-        // Opening the list marks its submissions as seen, so the nav's "N 条新" clears.
+        // Opening the list marks its submissions as seen, so the nav's "N new" clears.
         if crate::schema::valid_name(&name) {
             mark_seen(&app, &mut user, &name);
         }
@@ -834,14 +866,14 @@ pub async fn collection_list(State(app): State<Shared>, Extension(mut user): Ext
     .await
 }
 
-/// `GET /admin/members`: 用户管理.
+/// `GET /admin/members`: Members.
 pub async fn members_list(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(params): Query<Params>) -> Response {
     blocking(move || members_page(&app, &user, &params, None)).await
 }
 
 pub async fn view_list(State(app): State<Shared>, Extension(mut user): Extension<AdminUser>, Path(name): Path<String>, Query(params): Query<Params>) -> Response {
     blocking(move || {
-        // A screen over a collection shows its submissions: opening it clears that collection's "N 条新" too.
+        // A screen over a collection shows its submissions: opening it clears that collection's "N new" too.
         let over: Option<String> = app
             .conn()
             .query_row("SELECT json_extract(coalesce(draft, published), '$.collection') FROM views WHERE name = ?1", [&name], |r| r.get(0))
@@ -910,7 +942,7 @@ pub async fn upload(State(app): State<Shared>, Extension(user): Extension<AdminU
 
 const MEMBER_PAGE: i64 = 20;
 
-/// 用户管理: the site's members. Its title and columns come from a view named `members` when the chat made one.
+/// Members: the site's members. Its title and columns come from a view named `members` when the chat made one.
 pub(super) fn members_page(app: &App, user: &AdminUser, params: &Params, error: Option<String>) -> Result<Out, Out> {
     let (live, on) = {
         let conn = app.conn();
@@ -961,7 +993,8 @@ pub(super) fn members_page(app: &App, user: &AdminUser, params: &Params, error: 
         .map(|m| {
             // Attributes as they are typed back in: `kind=teacher, class=3`.
             let data = m["data"].as_object().map(|o| o.iter().map(|(k, v)| format!("{k}={}", v.as_str().map_or_else(|| v.to_string(), String::from))).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-            json!({ "id": m["id"], "disabled": m["status"] == "disabled", "data": data, "cells": columns.iter().map(|f| shown(&f.name, &m[&f.name])).collect::<Vec<_>>() })
+            let attrs: Vec<Value> = m["data"].as_object().into_iter().flatten().map(|(k, v)| json!({ "key": k, "value": v.as_str().map_or_else(|| v.to_string(), String::from) })).collect();
+            json!({ "id": m["id"], "disabled": m["status"] == "disabled", "data": data, "attrs": attrs, "cells": columns.iter().map(|f| shown(&f.name, &m[&f.name])).collect::<Vec<_>>() })
         })
         .collect();
     let href = |status: &str, page: i64| {
@@ -999,40 +1032,50 @@ fn url_escape(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-#[derive(serde::Deserialize)]
-pub struct MemberDataForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    data: String,
-}
-
-/// `POST /admin/members/<id>/data`: the member's attributes, typed as `kind=teacher, class=3`. What is typed is
-/// the whole set: an attribute left out is removed.
-pub async fn member_data(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, axum::Form(f): axum::Form<MemberDataForm>) -> Response {
-    if let Err(s) = super::session::check_csrf(&user, &f.csrf) {
+/// `POST /admin/members/<id>/data`: the member's attributes. From the page they come one by one, a name (`k`) and
+/// a value (`v`) each, a value left empty taking its attribute away; typed as one line (`data`:
+/// `kind=teacher, class=3`) they are read as before. Either way what is sent is the whole set: an attribute left
+/// out is removed.
+pub async fn member_data(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, axum::Form(posted): axum::Form<Vec<(String, String)>>) -> Response {
+    let field = |name: &str| posted.iter().filter(|(k, _)| k == name).map(|(_, v)| v.clone()).collect::<Vec<_>>();
+    if let Err(s) = super::session::check_csrf(&user, field("csrf").first().map_or("", String::as_str)) {
         return s.into_response();
     }
+    // A name with its value, in the order they were sent; a pair with no name or no value says nothing.
+    let pairs: Option<Vec<(String, String)>> = posted.iter().any(|(k, _)| k == "k").then(|| field("k").into_iter().zip(field("v")).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).filter(|(k, v)| !k.is_empty() && !v.is_empty()).collect());
+    let line = field("data").into_iter().next().unwrap_or_default();
     blocking(move || {
         let refuse = |e: String| members_page(&app, &user, &vec![], Some(e)).map(|out| match out {
             Out::Page(_, name, ctx) => Out::Page(StatusCode::BAD_REQUEST, name, ctx),
             other => other,
         });
+        let typed = |value: &str| match value {
+            "true" => json!(true),
+            "false" => json!(false),
+            v => v.parse::<i64>().map(Value::from).or_else(|_| v.parse::<f64>().map(Value::from)).unwrap_or_else(|_| json!(v)),
+        };
         let mut patch = Map::new();
-        for pair in f.data.split([',', '，', '\n']).map(str::trim).filter(|p| !p.is_empty()) {
-            let Some((key, value)) = pair.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else {
-                return refuse(format!("“{pair}”看不懂：属性写成 名字=值，多个用逗号隔开，比如 kind=teacher, class=3。"));
-            };
-            let typed = match value {
-                "true" => json!(true),
-                "false" => json!(false),
-                v => v.parse::<i64>().map(Value::from).or_else(|_| v.parse::<f64>().map(Value::from)).unwrap_or_else(|_| json!(v)),
-            };
-            patch.insert(key.to_string(), typed);
+        match &pairs {
+            Some(pairs) => pairs.iter().for_each(|(k, v)| {
+                patch.insert(k.clone(), typed(v));
+            }),
+            None => {
+                for pair in line.split([',', '，', '\n']).map(str::trim).filter(|p| !p.is_empty()) {
+                    let Some((key, value)) = pair.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else {
+                        return refuse(format!("“{pair}”看不懂：属性写成 名字=值，多个用逗号隔开，比如 kind=teacher, class=3。"));
+                    };
+                    patch.insert(key.to_string(), typed(value));
+                }
+            }
         }
         // An attribute the member has that was not typed again goes.
         let listed = tool(&app, &user, "list_members", json!({ "limit": 200 })).map_err(internal)?;
         let had = listed["items"].as_array().into_iter().flatten().find(|m| m["id"] == id).and_then(|m| m["data"].as_object().cloned()).unwrap_or_default();
+        // The line above is read back as it was shown: a value that holds a comma or a line break would come back
+        // as several attributes (`city=x, kind=teacher`, where a function kept what a member typed as their city).
+        if let Some((key, value)) = had.iter().filter(|_| pairs.is_none()).find(|(_, v)| v.as_str().is_some_and(|s| s.contains([',', '，', '\n']))) {
+            return refuse(format!("属性“{key}”的值（{value}）里有逗号或换行，在这个框里保存会被拆成几个属性，所以没有保存。这位用户的属性请到「手动操作」页里设，那里的值可以带逗号。"));
+        }
         for key in had.keys().filter(|k| !patch.contains_key(*k)).cloned().collect::<Vec<_>>() {
             patch.insert(key, Value::Null);
         }
@@ -1052,7 +1095,7 @@ pub struct MemberStatusForm {
     status: String,
 }
 
-/// `POST /admin/members/<id>/status`: 停用 or 恢复 a member, then back to the list.
+/// `POST /admin/members/<id>/status`: disables or restores a member, then back to the list.
 pub async fn member_status(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, axum::Form(f): axum::Form<MemberStatusForm>) -> Response {
     if let Err(s) = super::session::check_csrf(&user, &f.csrf) {
         return s.into_response();

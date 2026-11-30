@@ -1,6 +1,6 @@
-//! Where the admin lives. 同一个网址 (the default): site and admin on the site's address (`HC_ORIGIN`).
-//! 分开网址: the site there, the admin on its own origin such as `https://admin.example.com`, routed by Host.
-//! Chosen in 设置 → 网址 (saved as `site_settings.admin_origin`), overridden by `HC_ADMIN_ORIGIN`, and
+//! Where the admin lives. one address (the default): site and admin on the site's address (`HC_ORIGIN`).
+//! separate addresses: the site there, the admin on its own origin such as `https://admin.example.com`, routed by Host.
+//! Chosen in Settings → Address (saved as `site_settings.admin_origin`), overridden by `HC_ADMIN_ORIGIN`, and
 //! recoverable with `cms-harness admin-origin off`. A running server reads the choice again at least every
 //! `cache::FRESH`, so the command applies to it without a restart.
 
@@ -12,7 +12,7 @@ use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Extension;
 use rand::{rngs::OsRng, RngCore};
-use crate::db::{Connection, OptionalExtension};
+use crate::db::Connection;
 use std::time::{Duration, Instant};
 
 /// How long the old address keeps answering for the admin after a switch.
@@ -21,12 +21,12 @@ pub const GRACE: Duration = Duration::from_secs(600);
 /// The address facts of one request, set by the front middleware for every handler.
 #[derive(Clone, Debug)]
 pub struct Address {
-    /// The admin's own origin in 分开 mode.
+    /// The admin's own origin in separate mode.
     pub admin: Option<String>,
-    /// The origin this request reached us at: the admin origin on its host, an 端's own (端用子域名), else the
+    /// The origin this request reached us at: the admin origin on its host, a surface's own (surfaces on subdomains), else the
     /// site's. A browser's write must come from it.
     pub here: String,
-    /// 端用子域名 on a real domain: the site's host, so that a member's login holds on every 端's address.
+    /// surfaces on subdomains on a real domain: the site's host, so that a member's login holds on every surface's address.
     pub shared: Option<String>,
 }
 
@@ -36,17 +36,17 @@ impl Address {
         self.here.starts_with("https://")
     }
 
-    /// `; Domain=<site host>` for a member's cookies when they are to reach every 端's address.
+    /// `; Domain=<site host>` for a member's cookies when they are to reach every surface's address.
     pub fn domain(&self) -> String {
         self.shared.as_ref().map_or_else(String::new, |h| format!("; Domain={h}"))
     }
 }
 
-/// 端用子域名: the origin a request reached an 端 at, when `plan` put it there.
+/// surfaces on subdomains: the origin a request reached a surface at, when `plan` put it there.
 #[derive(Clone, Debug)]
 pub struct EndHost(pub String);
 
-/// A request `plan` moved into its 端's folder: the path and query it came with, for what the 端 does not have.
+/// A request `plan` moved into its surfaces's folder: the path and query it came with, for what the surface does not have.
 #[derive(Clone, Debug)]
 pub struct Moved(pub String);
 
@@ -56,9 +56,9 @@ pub enum Plan {
     Stay,
     /// Somewhere else, the same request.
     Redirect(String),
-    /// A subdomain of the site no 端 has.
+    /// A subdomain of the site no surface has.
     Missing,
-    /// On an 端's own address (`EndHost`); with a path, moved into its folder (`Moved`).
+    /// On a surface's own address (`EndHost`); with a path, moved into its folder (`Moved`).
     End { origin: String, path: Option<String> },
 }
 
@@ -69,10 +69,10 @@ fn shared_path(method: &Method, path: &str) -> bool {
         || (*method == Method::POST && path.matches('/').count() == 2 && path.ends_with("/new"))
 }
 
-/// 端用子域名, decided from the request's host. On: the site's own host sends an 端's old folder address
-/// (`/teacher/…`) to the 端's own (`teacher.example.com/…`), and an 端's host serves its folder at the root:
+/// surfaces on subdomains, decided from the request's host. On: the site's own host sends a surface's old folder address
+/// (`/teacher/…`) to the surface's own (`teacher.example.com/…`), and a surface's host serves its folder at the root:
 /// `/x` there is `/teacher/x` here, its own paths and the shared ones (`shared_path`) are as they are, the admin
-/// and record links go to the site. Off: an 端's host sends everything back to its folder on the site.
+/// and record links go to the site. Off: a surface's host sends everything back to its folder on the site.
 pub fn plan(app: &App, host: &str, method: &Method, path: &str, query: Option<&str>) -> Plan {
     let site = host_key(&app.origin);
     let host = host_key(host);
@@ -100,7 +100,7 @@ pub fn plan(app: &App, host: &str, method: &Method, path: &str, query: Option<&s
     let Some(end) = found else {
         // The admin's own address, or a language's, may be a subdomain of the site too.
         let bare = host.split(':').next().unwrap_or_default();
-        let theirs = current(app).is_some_and(|a| host_key(&a) == host)
+        let theirs = app.admin_address().is_some_and(|a| host_key(&a) == host)
             || crate::langs::load(&app.read(), false).is_some_and(|l| l.list.iter().any(|l| l.domain.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(bare))));
         return match (theirs, name) {
             (true, _) => Plan::Stay,
@@ -138,28 +138,13 @@ fn host_key(s: &str) -> String {
     host.strip_suffix(":443").or_else(|| host.strip_suffix(":80")).unwrap_or(host).to_string()
 }
 
-/// The admin origin saved in 设置 → 网址, if any; `None` when it could not be read.
-pub fn saved(conn: &Connection) -> Option<Option<String>> {
-    conn.query_row("SELECT value FROM site_settings WHERE key = 'admin_origin'", [], |r| r.get::<_, String>(0)).optional().ok()
-}
-
-/// Saves the choice: an admin origin for 分开网址, `None` for 同一个网址.
+/// Saves the choice: an admin origin for separate addresses, `None` for one address.
 pub fn save(conn: &Connection, origin: Option<&str>) -> Result<(), String> {
     let done = match origin {
         Some(o) => conn.execute("INSERT INTO site_settings(key, value) VALUES('admin_origin', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1", [o]),
         None => conn.execute("DELETE FROM site_settings WHERE key = 'admin_origin'", []),
     };
     done.map(drop).map_err(|e| format!("保存网址设置失败：{e}"))
-}
-
-/// The admin's own origin when 分开网址 is on: the environment's, else the saved one.
-pub fn current(app: &App) -> Option<String> {
-    match app.env_admin_origin.get() {
-        Some(env) => env.clone(),
-        // Asked on every request: as this server last read it, at most `cache::FRESH` ago and never before its own
-        // last write, so a request does not wait on the database for it.
-        None => app.admin_origin.get(app.cache.writes(), || saved(&app.read())).and_then(|(origin, _)| origin),
-    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -169,7 +154,7 @@ enum Side {
     Both,
 }
 
-/// Which host a path belongs to in 分开 mode. Uploads and the public content API serve both: admin pages and the
+/// Which host a path belongs to in separate mode. Uploads and the public content API serve both: admin pages and the
 /// preview (on the admin host) use them by absolute path. The ping must answer on any address.
 fn side(path: &str) -> Side {
     let under = |p: &str| path == p || path.starts_with(&format!("{p}/"));
@@ -184,9 +169,9 @@ fn side(path: &str) -> Side {
 
 /// Decides where a request goes: on, or a response that sends it elsewhere (or nowhere).
 /// The caller has read the mode (`admin`) off the blocking pool.
-/// `subdomains`: 端用子域名 is on (read off the blocking pool by the caller).
+/// `subdomains`: surfaces on subdomains is on (read off the blocking pool by the caller).
 pub fn route(app: &App, admin: Option<String>, subdomains: bool, req: &Request) -> Result<Address, Box<Response>> {
-    // An 端 on its own subdomain is reached at it, and shares its members' login with the site's host.
+    // A surface on its own subdomain is reached at it, and shares its members' login with the site's host.
     let end = req.extensions().get::<EndHost>().map(|e| e.0.clone());
     let site = host_key(&app.origin);
     let real = site.split(':').next().is_some_and(|h| h.contains('.') && h.parse::<std::net::IpAddr>().is_err());
@@ -217,7 +202,7 @@ pub fn route(app: &App, admin: Option<String>, subdomains: bool, req: &Request) 
     Ok(Address { admin: Some(admin), here: app.origin.clone(), shared })
 }
 
-/// `POST /admin/settings/subdomains`: `mode=on` (每个端用自己的子域名) or `mode=off`. Builders only. On is saved only
+/// `POST /admin/settings/subdomains`: `mode=on` (each surface on its own subdomain) or `mode=off`. Builders only. On is saved only
 /// once a name made up under the site's host resolves to where the site does: the wildcard record is there.
 pub async fn subdomains_switch(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
@@ -311,7 +296,7 @@ async fn reaches_us(app: &App, origin: &str) -> Result<(), String> {
 }
 
 /// `POST /admin/settings/address`: `mode=same`, or `mode=separate` with `admin_origin`. Builders only.
-/// 分开 is saved only after the new address answers the ping. The old address keeps answering for `GRACE`.
+/// separate is saved only after the new address answers the ping. The old address keeps answering for `GRACE`.
 pub async fn switch(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
@@ -352,9 +337,9 @@ pub async fn switch(State(app): State<Shared>, Extension(user): Extension<AdminU
 
 pub const ENV_SET: &str = "网址由服务器的环境变量 HC_ADMIN_ORIGIN 设置，这里不能改：请改环境变量后重启。";
 
-/// The 网址 section of the settings page.
+/// The Address section of the settings page.
 pub fn section(app: &App, typed: Option<String>) -> serde_json::Value {
-    let admin = current(app);
+    let admin = app.admin_address();
     let example_admin = typed.clone().filter(|t| normalize(t).is_some()).or_else(|| admin.clone()).unwrap_or_else(|| {
         let site = host_key(&app.origin);
         let scheme = app.origin.split_once("://").map_or("https", |(s, _)| s);

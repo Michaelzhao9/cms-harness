@@ -1,0 +1,47 @@
+{#- Connecting a chat app, as Settings and a card in the chat both draw it. -#}
+{% macro signing(s, csrf) -%}
+{% if s.stage == "failed" -%}
+<div><p>{{ s.note|t }}</p><form method="post" action="/admin/settings/channels/dismiss"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="btn2">{{ "知道了"|t }}</button></form></div>
+{%- elif s.stage == "done" -%}
+<div><p><strong>{{ "微信连上了。"|t }}</strong> {{ "现在到微信里给这个机器人发一句话，比如“在吗”。之后想改什么，直接在那里说。"|t }}</p><form method="post" action="/admin/settings/channels/dismiss"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="btn2">{{ "知道了"|t }}</button></form></div>
+{%- else -%}
+<span class="qr">{{ s.svg|safe }}</span>
+<div><p><strong>{% if s.stage == "scanned" %}{{ "扫到了，请在手机上点确认。"|t }}{% elif s.stage == "digits" %}{{ "手机上显示了几位数字，填在这里："|t }}{% else %}{{ "用手机微信扫这个码。"|t }}{% endif %}</strong></p>
+{% if s.stage == "digits" %}<form class="field-row" method="post" action="/admin/settings/channels/pin"><input type="hidden" name="csrf" value="{{ csrf }}"><input class="in" type="text" name="digits" inputmode="numeric" autocomplete="one-time-code" aria-label="{{ '手机上显示的数字'|t }}" required><button type="submit" class="btn2">{{ "确定"|t }}</button></form>{% endif %}
+<p class="small">{{ "连上的是一个单独的机器人，不是你的微信号本身。微信的规矩是：要你先给它发消息，它才能回，而且只能在你最后一条消息之后的 24 小时内回。这个功能微信还在逐步开放，扫码后如果提示不支持，说明你的微信还没有轮到。"|t }}</p>
+<form method="post" action="/admin/settings/channels/dismiss"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="txt">{{ "不连了"|t }}</button></form></div>
+{%- endif %}
+{%- endmacro %}
+{% macro pairing(p) -%}
+<span class="pairing"><span class="qr">{{ p.svg|safe }}</span><span class="small">{{ "用装了 Telegram 的手机扫这个码，或者直接"|t }}<a href="{{ p.url }}" target="_blank" rel="noopener noreferrer">{{ "点开配对链接"|t }}</a>{{ "，然后在 Telegram 里按「开始」。谁点开它，机器人以后就听谁的，所以不要把这个码发给别人。"|t }}</span></span>
+{%- endmacro %}
+{% macro telegram(csrf, id) -%}
+<p class="small">{{ "三步：① 在 Telegram 里找到 @BotFather，给它发 /newbot，照它说的起个名字。② 把它给你的那一长串口令贴在下面。③ 点开随后出现的配对链接。"|t }}</p>
+<form class="fields" method="post" action="/admin/settings/channels/telegram">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="fd"><label class="lb" for="{{ id }}">{{ "BotFather 给的口令"|t }}<span class="req">{{ "只在这里填一次，保存后不会再显示"|t }}</span></label><input class="in" id="{{ id }}" type="password" name="token" autocomplete="off" required></div>
+<div class="actions"><button type="submit" class="btn2">{{ "连接 Telegram"|t }}</button></div>
+</form>
+{%- endmacro %}
+{% macro steps(lines) -%}
+<ol class="steps small">{% for line in lines %}<li>{{ line|t }}</li>{% endfor %}</ol>
+{%- endmacro %}
+{% macro add(k, csrf, id) -%}
+{{ steps(k.steps) }}
+<form class="fields" method="post" action="/admin/settings/channels/add">
+<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="{{ k.id }}">
+{% for f in k.fields -%}
+<div class="fd"><label class="lb" for="{{ id }}-{{ f.name }}">{{ f.label|t }}<span class="req">{% if f.optional %}{{ "没有就留空"|t }}{% elif f.secret %}{{ "保存后不会再显示"|t }}{% endif %}</span></label><input class="in" id="{{ id }}-{{ f.name }}" type="{{ 'password' if f.secret else 'text' }}" name="{{ f.name }}" autocomplete="off"{% if not f.optional %} required{% endif %}></div>
+{% endfor -%}
+<div class="actions"><button type="submit" class="btn2">{{ "保存，下一步"|t }}</button></div>
+</form>
+{%- endmacro %}
+{% macro setup(s) -%}
+<div class="hooked">
+<p class="small"><strong>{{ "还差两步："|t }}</strong>{{ "把下面这个地址填到那边的后台，再在聊天软件里把配对码发给机器人。"|t }}</p>
+<p class="small">{{ "地址"|t }} <code class="mono">{{ s.url }}</code></p>
+<p class="small">{{ "配对码"|t }} <code class="mono">{{ s.code }}</code></p>
+<details class="byname"><summary class="txt">{{ "再看一遍步骤"|t }}</summary>{{ steps(s.steps) }}</details>
+<p class="small">{{ "地址要能从外网访问到。谁把配对码发给机器人，机器人以后就听谁的，所以不要把它给别人。"|t }}</p>
+</div>
+{%- endmacro %}

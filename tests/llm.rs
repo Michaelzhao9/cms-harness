@@ -169,7 +169,8 @@ async fn streaming_rebuilds_the_message_and_forwards_text() {
         .stream("", &tools(), &[Message::user_text("改")], Arc::new(move |t: &str| sink.lock().unwrap().push_str(t)))
         .await
         .unwrap();
-    assert_eq!(*seen.lock().unwrap(), "改好了");
+    // The reply as it came, its thinking going by first, marked as thinking.
+    assert_eq!(*seen.lock().unwrap(), format!("{THOUGHT}想一{THOUGHT}下改好了"));
     assert_eq!(log.lock().unwrap().requests[0].1["stream"], true);
     assert_eq!(reply.stop, Stop::ToolUse);
     assert_eq!(reply.usage, Usage { input_tokens: 9, output_tokens: 30 });
@@ -260,9 +261,12 @@ async fn openai_compatible_models_skip_non_chat_ones() {
 #[test]
 fn every_preset_is_usable_and_saved_settings_keep_the_key() {
     for p in PRESETS {
-        assert!(p.id == "custom" || p.base_url.starts_with("https://") || p.base_url.starts_with("http://localhost"), "{}", p.id);
+        // Claude Code is a program on the server, not an address.
+        assert!(p.id == "custom" || p.id == "claude-code" || p.base_url.starts_with("https://") || p.base_url.starts_with("http://localhost"), "{}", p.id);
     }
     let conn = common::db();
+    // A key is saved sealed with the server's own key, which lives in its data folder: an app says where that is.
+    let _app = common::app();
     assert_eq!(load_saved(&conn).unwrap(), None);
     assert!(save(&conn, "deepseek", "", "deepseek-chat", None).unwrap_err().contains("密钥"));
     let s = save(&conn, "deepseek", "", "deepseek-chat", Some("sk-1")).unwrap();
@@ -274,4 +278,56 @@ fn every_preset_is_usable_and_saved_settings_keep_the_key() {
     assert!(save(&conn, "ollama", "http://localhost:11434/v1", "qwen3", None).is_ok(), "local models need no key");
     assert!(save(&conn, "custom", "ftp://x", "m", None).unwrap_err().contains("http"));
     assert!(save(&conn, "nope", "", "m", None).is_err());
+    // The two that sign in instead keep no key, and do not carry the last service's along.
+    let s = save(&conn, "claude-code", "", "opus", Some("sk-typed")).unwrap();
+    assert_eq!((s.provider, s.api_key), (Provider::ClaudeCode, None));
+    let s = save(&conn, "chatgpt", "", "gpt-big", None).unwrap();
+    assert_eq!((s.provider, s.base_url.as_str(), s.api_key), (Provider::ChatGpt, "https://api.openai.com/v1", None));
+}
+
+fn sse(events: &[Value]) -> Canned {
+    let mut body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    body.push_str("data: [DONE]\n\n");
+    Canned { status: 200, headers: vec![("content-type", "text/event-stream".into())], body }
+}
+
+#[tokio::test]
+async fn an_openai_compatible_answer_streams_with_its_reasoning_beside_it() {
+    let events = [
+        json!({"choices": [{"delta": {"role": "assistant", "reasoning_content": "先看看"}}]}),
+        json!({"choices": [{"delta": {"reasoning_content": "有哪些区域"}}]}),
+        json!({"choices": [{"delta": {"content": "好的，"}}]}),
+        json!({"choices": [{"delta": {"content": "我查一下。", "tool_calls": [{"index": 0, "id": "call_9", "type": "function", "function": {"name": "query_records", "arguments": "{\"coll"}}]}}]}),
+        json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "ection\":\"areas\"}"}}]}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        json!({"choices": [], "usage": {"prompt_tokens": 30, "completion_tokens": 9}}),
+    ];
+    let (base, log) = server(vec![sse(&events)]).await;
+    let m = OpenAiCompatible::new(Settings { provider: Provider::OpenAi, api_key: Some("local".into()), model: "deepseek-flash".into(), base_url: format!("{base}/v1") });
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = seen.clone();
+    let reply = m.stream("系统", &tools(), &[Message::user_text("有哪些区域")], Arc::new(move |t: &str| sink.lock().unwrap().push(t.to_string()))).await.unwrap();
+    // Put back together, it is the answer the service would have given whole.
+    assert_eq!(reply.stop, Stop::ToolUse);
+    assert_eq!(reply.text(), "好的，我查一下。");
+    let calls: Vec<_> = reply.tool_uses().map(|(id, name, input)| (id.to_string(), name.to_string(), input.clone())).collect();
+    assert_eq!(calls, vec![("call_9".to_string(), "query_records".to_string(), json!({"collection": "areas"}))]);
+    assert_eq!(reply.usage, Usage { input_tokens: 30, output_tokens: 9 });
+    // The reasoning went by marked as such, and never into the answer.
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen, vec![format!("{THOUGHT}先看看"), format!("{THOUGHT}有哪些区域"), "好的，".to_string(), "我查一下。".to_string()]);
+    // It was asked for piece by piece.
+    let l = log.lock().unwrap();
+    assert_eq!((l.requests[0].1["stream"].clone(), l.requests[0].1["stream_options"]["include_usage"].clone()), (json!(true), json!(true)));
+}
+
+#[tokio::test]
+async fn a_service_that_answers_whole_when_asked_to_stream_is_read_all_the_same() {
+    let whole = json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "好"}}], "usage": {"prompt_tokens": 2, "completion_tokens": 1}});
+    let (base, _) = server(vec![ok_json(whole)]).await;
+    let m = OpenAiCompatible::new(Settings { provider: Provider::OpenAi, api_key: None, model: "local".into(), base_url: format!("{base}/v1") });
+    let seen = Arc::new(Mutex::new(String::new()));
+    let sink = seen.clone();
+    let reply = m.stream("", &[], &[Message::user_text("嗨")], Arc::new(move |t: &str| sink.lock().unwrap().push_str(t))).await.unwrap();
+    assert_eq!((reply.text(), seen.lock().unwrap().clone()), ("好".to_string(), "好".to_string()));
 }

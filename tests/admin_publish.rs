@@ -267,9 +267,11 @@ async fn the_last_builder_cannot_be_removed() {
     let me = user_of(&app, &s.0).id;
     let editor_id: i64 = app.conn().query_row("SELECT id FROM admins WHERE email = 'editor@test'", [], |r| r.get(0)).unwrap();
 
+    // The only builder here made the environment: it is the top account, which nobody removes, itself included.
+    // (The last builder that is not the top account: tests/admin_reach_settings.rs.)
     let (status, _, page) = post_form(&app, &format!("/admin/settings/admins/{me}/delete"), Some(&s), &[("confirm", "1")]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(page.contains("至少要留一位搭建者"), "{page}");
+    assert!(page.contains("最高管理员的账号不能删除"), "{page}");
     assert_eq!(count(&app, "SELECT count(*) FROM admins WHERE role = 'builder'"), 1);
 
     // Adding an existing email would demote or reset it: refused.
@@ -299,14 +301,15 @@ async fn the_last_builder_cannot_be_removed() {
     // Your own password is changed with the old one, not reset.
     assert_eq!(post_form(&app, &format!("/admin/settings/admins/{me}/reset"), Some(&s), &[]).await.0, StatusCode::BAD_REQUEST);
 
-    // With a second builder, removing works, yourself included: you are logged out.
+    // Removing another admin works. A second builder does not make the top account removable: it stays signed in.
     let (status, headers, _) = post_form(&app, &format!("/admin/settings/admins/{editor_id}/delete"), Some(&s), &[("confirm", "1")]).await;
     assert_eq!((status, location(&headers)), (StatusCode::SEE_OTHER, "/admin/settings"));
-    let (status, headers, _) = post_form(&app, &format!("/admin/settings/admins/{me}/delete"), Some(&s), &[("confirm", "1")]).await;
-    assert_eq!((status, location(&headers)), (StatusCode::SEE_OTHER, "/admin/login"));
-    assert_eq!(get_with(&app, "/admin/settings", Some(&s.0)).await.0, StatusCode::SEE_OTHER);
-    assert_eq!(count(&app, "SELECT count(*) FROM admins"), 1);
-    assert_eq!(count(&app, "SELECT count(*) FROM admins WHERE role = 'builder'"), 1);
+    let (status, _, page) = post_form(&app, &format!("/admin/settings/admins/{me}/delete"), Some(&s), &[("confirm", "1")]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(page.contains("最高管理员的账号不能删除"), "{page}");
+    assert_eq!(get_with(&app, "/admin/settings", Some(&s.0)).await.0, StatusCode::OK);
+    assert_eq!(count(&app, "SELECT count(*) FROM admins"), 2);
+    assert_eq!(count(&app, "SELECT count(*) FROM admins WHERE role = 'builder'"), 2);
 }
 
 #[tokio::test]
@@ -349,7 +352,7 @@ async fn deleting_an_unpublished_record_asks_first() {
         assert!(page.contains(needle), "missing {needle}: {page}");
     }
     assert_eq!(status_of(&app, fresh), "draft", "asking deletes nothing");
-    // 丢弃这条草稿 removes it just the same, so it asks too.
+    // Discarding the draft removes it just the same, so it asks too.
     let (status, _, page) = post_form(&app, &format!("/admin/r/{fresh}/discard"), Some(&s), &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("name=\"confirm\" value=\"1\""), "{page}");
@@ -374,7 +377,10 @@ async fn the_mark_color_preference_is_saved_and_applied() {
     assert!(page.contains("name=\"mark\" value=\"yellow\" aria-pressed=\"true\""), "{page}");
 
     let (status, headers, _) = post_form(&app, "/admin/settings/appearance", Some(&s), &[("mark", "blue")]).await;
-    assert_eq!((status, location(&headers)), (StatusCode::SEE_OTHER, "/admin/settings"));
+    // Back to the row the choice was made in, open: a choice that folds its own row away reads as lost.
+    assert_eq!((status, location(&headers)), (StatusCode::SEE_OTHER, "/admin/settings?saved=look#s-look"));
+    let (_, _, back) = get_with(&app, "/admin/settings?saved=look", Some(&s.0)).await;
+    assert!(back.contains("id=\"s-look\" name=\"set\" open"), "{back}");
     let (_, _, page) = get_with(&app, "/admin/settings", Some(&s.0)).await;
     assert_clean(&page);
     assert!(page.contains("<body class=\"mark-blue\">"), "{page}");

@@ -1,12 +1,14 @@
 //! Settings: access (URLs and API keys), the chat model, skills, site notes, look, and accounts.
 //! Keys, admin management, the chat model and skills write system tables directly (the only admin writes
 //! outside `tools::call`); they need the builder role and CSRF. Site notes go through `set_site_notes`.
+//! The admins are the top account's alone: it appoints them and gives each the surfaces they manage (`reach`).
+//! An admin with surfaces of their own is given this page's two personal rows and no word of the rest.
 
 use super::admin::MARKS;
 use super::content::{self, Out, Posted};
 use super::session::{self, AdminUser};
 use crate::auth::{self, Scope};
-use crate::{llm, skills, App, Shared};
+use crate::{chatgpt, llm, skills, App, Shared};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -20,10 +22,13 @@ const NEW_URL_NEEDS_KEY: &str = "换了接口地址：请重新填一次密钥�
 /// A skill zip upload: the 20 MB download cap plus room for the form.
 pub const SKILL_BODY_LIMIT: usize = skills::MAX_DOWNLOAD + 1024 * 1024;
 const LAST_BUILDER: &str = "至少要留一位搭建者（builder）：请先添加另一位搭建者，再删除这个账号。";
+const TOP_ONLY: &str = "只有最高管理员可以添加、重设、删除管理员，和决定谁管理什么。";
+const TOP_STAYS: &str = "最高管理员的账号不能删除：整个环境归它管理，别的管理员也由它任命。";
+const TOP_HAS_ALL: &str = "最高管理员管理整个环境，不能只分给它几个端。";
 
 /// The chat model section: the environment's setting (read-only) or what a builder saved, the services to pick
 /// from, and the models a detect found. The key is never read into the page, only whether one is saved.
-fn model_section(app: &App, form: &ModelForm) -> Value {
+fn model_section(app: &App, form: &ModelForm, builder: bool) -> Value {
     let provider = |p: llm::Provider| if p == llm::Provider::Anthropic { "Anthropic" } else { "兼容 OpenAI 的接口" };
     if let Some(env) = app.env_model.get() {
         return json!({ "env": { "provider": provider(env.provider), "model": env.model, "base_url": env.base_url, "key_set": env.api_key.is_some() } });
@@ -40,8 +45,44 @@ fn model_section(app: &App, form: &ModelForm) -> Value {
         "model": model,
         "key_set": saved.as_ref().is_some_and(|(_, s)| s.api_key.is_some()),
         "saved": saved.is_some(),
+        "chatgpt": chatgpt_section(app, builder),
         "models": form.models.as_ref().map(|list| list.iter().map(|m| json!({ "id": m.id, "name": m.name,
             "on": chosen.as_deref() == Some(m.id.as_str()) || (chosen.is_none() && m.id == model) })).collect::<Vec<_>>()),
+    })
+}
+
+/// Where a ChatGPT sign-in comes back to by itself: this server, when the browser reaches it on this computer
+/// (the callback is always `127.0.0.1`, on whichever computer the browser runs).
+// ponytail: decided by the address the server was started with. A local server whose admin lives on another
+// address of its own still comes back here, signed in, and shows the sign-in page first.
+fn chatgpt_returns_here(app: &App) -> Option<String> {
+    let origin = reqwest::Url::parse(&app.origin).ok()?;
+    let local = origin.scheme() == "http" && matches!(origin.host_str()?, "127.0.0.1" | "localhost");
+    local.then(|| format!("http://127.0.0.1:{}{}", origin.port_or_known_default().unwrap_or(80), chatgpt::CALLBACK))
+}
+
+/// The ChatGPT sign-in as the model section shows it: who is signed in, or the link that starts one. The link is
+/// the same one for as long as its attempt is young, so the page can be opened again while the person is away.
+fn chatgpt_section(app: &App, builder: bool) -> Value {
+    let login = chatgpt::load(&app.data_dir);
+    let here = chatgpt_returns_here(app);
+    let url = (builder && !login.signed_in() && app.env_model.get().is_none())
+        .then(|| {
+            let mut attempt = app.chatgpt.lock().unwrap_or_else(|e| e.into_inner());
+            if !attempt.pending.as_ref().is_some_and(chatgpt::Pending::fresh) {
+                attempt.pending = chatgpt::start(&app.data_dir, here.clone().unwrap_or_else(|| chatgpt::ELSEWHERE.into())).ok();
+            }
+            attempt.pending.as_ref().map(|p| p.url.clone())
+        })
+        .flatten();
+    json!({
+        "signed_in": login.signed_in(),
+        "email": login.email,
+        // Signed out of an account this installation is still registered with: the next sign-in returns to it.
+        "known": !login.signed_in() && login.client_id.is_some(),
+        "url": url,
+        "returns_here": here.is_some(),
+        "usage_url": chatgpt::USAGE_URL,
     })
 }
 
@@ -62,7 +103,7 @@ fn skill_list(app: &App) -> Vec<Value> {
         .collect()
 }
 
-/// The admin's own default chat size (the 外观 choice), not this session's.
+/// The admin's own default chat size (the Appearance choice), not this session's.
 fn chat_default(app: &App, user: &AdminUser) -> String {
     app.conn()
         .query_row("SELECT json_extract(prefs, '$.chat') FROM admins WHERE id = ?1", [user.id], |r| r.get::<_, Option<String>>(0))
@@ -81,10 +122,47 @@ fn scope_label(s: Scope) -> &'static str {
     }
 }
 
-fn role_label(role: &str) -> &'static str {
-    match role {
+/// What an account may do, as its own row says it. One with surfaces of its own changes no structure, whatever
+/// its role.
+fn role_label(user: &AdminUser) -> &'static str {
+    match user.role.as_str() {
+        _ if !user.whole() => "管理分给你的端，可以改内容和发布",
         "builder" => "搭建者，可以改结构和发布",
         _ => "编辑，可以改内容和发布",
+    }
+}
+
+/// Every surface there is, drafted or live, as the admins' forms offer them: the site itself first, its name
+/// empty (the page calls it 网站).
+fn surfaces(conn: &crate::db::Connection) -> Vec<Value> {
+    let mut all = crate::ends::load(conn, true);
+    for e in crate::ends::load(conn, false) {
+        if !all.iter().any(|a| a.name == e.name) {
+            all.push(e);
+        }
+    }
+    std::iter::once(json!({ "name": "", "title": "" })).chain(all.into_iter().map(|e| json!({ "name": e.name, "title": e.title }))).collect()
+}
+
+/// What an admins form chose: `None` for the whole environment, or the surfaces ticked. Only surfaces there are
+/// can be given, and at least one: an admin with none would open the back office onto nothing.
+fn chosen(conn: &crate::db::Connection, posted: &Posted) -> Result<Option<Vec<String>>, String> {
+    match posted.one("reach") {
+        "whole" => Ok(None),
+        "ends" => {
+            let mut picked = posted.fields.get("end").cloned().unwrap_or_default();
+            picked.sort();
+            picked.dedup();
+            let known = surfaces(conn);
+            if let Some(name) = picked.iter().find(|p| !known.iter().any(|k| k["name"] == **p)) {
+                return Err(format!("没有“{name}”这个端：请刷新页面再选。"));
+            }
+            if picked.is_empty() {
+                return Err("请至少勾选一个端。要让这位管理员管理全部，请选“整个环境”。".into());
+            }
+            Ok(Some(picked))
+        }
+        _ => Err("请选“整个环境”，或者选“只管理选中的端”再勾选。".into()),
     }
 }
 
@@ -104,7 +182,7 @@ struct Extra {
     notes: Option<String>,
     /// The model form as posted (a detect, or a refused save).
     model: ModelForm,
-    /// The admin address as typed into a refused 网址 form.
+    /// The admin address as typed into a refused Address form.
     address: Option<String>,
     saved: String,
     /// The row to show open (`s-model`, …): the one a refused form came from.
@@ -128,6 +206,7 @@ fn row_of(path: &str) -> Option<&'static str> {
         "skills" => "s-skills",
         "address" => "s-address",
         "hooks" => "s-hooks",
+        "channels" => "s-channels",
         "services" => "s-services",
         _ => return None,
     })
@@ -146,8 +225,26 @@ fn at_row(out: Result<Out, Out>, row: Option<&'static str>) -> Result<Out, Out> 
 }
 
 fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> {
+    let nav = super::admin::nav(&app.conn(), user, "settings", !crate::media::list(app).is_empty());
+    let status = if extra.error.is_some() { StatusCode::BAD_REQUEST } else { StatusCode::OK };
+    // What every account is given: its own look and its own account.
+    let mut ctx = json!({
+        "builder": false,
+        "marks": MARKS.iter().map(|(k, label)| json!({ "key": k, "label": label, "on": nav["mark"] == *k })).collect::<Vec<_>>(),
+        "chat_default": chat_default(app, user),
+        "publish_direct": crate::chat::publishes_directly(&app.conn(), user.id),
+        "email": user.email,
+        "role": role_label(user),
+        "error": extra.error,
+        "saved": extra.saved,
+        "open": extra.open,
+    });
+    // An account with surfaces of its own is given nothing else: what the page is not given, it cannot show.
+    if !user.whole() {
+        return Ok(Out::Page(status, "settings.html", content::shell(app, user, "settings", ctx)));
+    }
     let builder = user.role == "builder";
-    let (keys, admins) = {
+    let (keys, admins, surfaces) = {
         let conn = app.conn();
         let mut stmt = conn.prepare("SELECT id, name, scopes, created_at, revoked FROM api_keys ORDER BY id DESC").map_err(db)?;
         let keys: Vec<Value> = stmt
@@ -165,32 +262,40 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
             .map_err(db)?
             .collect::<crate::db::Result<_>>()
             .map_err(db)?;
-        let mut stmt = conn.prepare("SELECT id, email, role FROM admins ORDER BY id").map_err(db)?;
+        // Who the admins are, and what each manages, is the top account's to see.
+        let surfaces = if user.top { surfaces(&conn) } else { vec![] };
+        let mut stmt = conn.prepare(if user.top { "SELECT id, email, role, top, ends FROM admins ORDER BY id" } else { "SELECT id, email, role, top, ends FROM admins WHERE 1 = 0" }).map_err(db)?;
         let admins: Vec<Value> = stmt
             .query_map([], |r| {
                 let id: i64 = r.get(0)?;
                 let role: String = r.get(2)?;
-                Ok(json!({ "id": id, "email": r.get::<_, String>(1)?, "role": if role == "builder" { "搭建者" } else { "编辑" }, "me": id == user.id }))
+                let ends = crate::reach::parse(r.get(4)?);
+                // Each surface by its title; one that is no surface any more by the name it was given under.
+                let manages = ends.as_ref().map(|names| {
+                    let title = |n: &String| surfaces.iter().find(|s| s["name"] == **n).map_or(json!(n), |s| s["title"].clone());
+                    names.iter().map(|n| json!({ "name": n, "title": title(n) })).collect::<Vec<_>>()
+                });
+                Ok(json!({ "id": id, "email": r.get::<_, String>(1)?, "role": if role == "builder" { "搭建者" } else { "编辑" }, "me": id == user.id,
+                    "top": r.get::<_, bool>(3)?, "ends": ends, "manages": manages }))
             })
             .map_err(db)?
             .collect::<crate::db::Result<_>>()
             .map_err(db)?;
-        (keys, admins)
+        (keys, admins, surfaces)
     };
     let notes = content::tool(app, user, "get_site_notes", json!({})).map_err(content::internal)?;
     let site = content::tool(app, user, "get_site_settings", json!({})).map_err(content::internal)?;
-    let nav = super::admin::nav(&app.conn(), user, "settings", !crate::media::list(app).is_empty());
-    let status = if extra.error.is_some() { StatusCode::BAD_REQUEST } else { StatusCode::OK };
     let address = super::address::section(app, extra.address);
-    let ctx = json!({
-        // Tools are the admin's, content is the site's (two different origins in 分开 mode).
+    let whole = json!({
+        // Tools are the admin's, content is the site's (two different origins in separate mode).
         "mcp_url": format!("{}/mcp", address["admin"].as_str().unwrap_or(&app.origin)),
         "api_url": format!("{}/api/v1/content/", app.origin),
         "address": address,
         "keys": keys,
         "builder": builder,
+        "top": user.top,
         "new_key": extra.new_key.map(|(name, key)| json!({ "name": name, "key": key })),
-        "model": model_section(app, &extra.model),
+        "model": model_section(app, &extra.model, builder),
         "skills": skill_list(app),
         "notes": extra.notes.unwrap_or_else(|| notes["text"].as_str().unwrap_or_default().to_string()),
         "notes_status": notes["status"],
@@ -200,21 +305,20 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
         "langs": langs_section(app),
         "site_name_draft": site["name"]["value"].as_str().unwrap_or_default(),
         "name_status": site["name"]["status"],
-        "marks": MARKS.iter().map(|(k, label)| json!({ "key": k, "label": label, "on": nav["mark"] == *k })).collect::<Vec<_>>(),
-        "chat_default": chat_default(app, user),
-        "email": user.email,
-        "role": role_label(&user.role),
-        "admins": if builder { admins } else { vec![] },
+        "admins": admins,
+        "surfaces": surfaces,
         "revealed": extra.revealed.map(|(email, password)| json!({ "email": email, "password": password })),
-        "error": extra.error,
-        "saved": extra.saved,
-        "open": extra.open,
         // Where messages go is the builder's to see: an address is a way into someone's group.
         "hooks": if builder { crate::hooks::section(app) } else { Value::Null },
+        // Which chat apps reach the assistant, and as whom.
+        "channels": if builder { super::channels::section(app, user) } else { Value::Null },
         // As are the services functions may call: what they are and where, never their keys.
         "services": if builder { crate::services::section(app) } else { Value::Null },
         "database": if builder { database_section(app) } else { Value::Null },
     });
+    if let (Some(all), Value::Object(more)) = (ctx.as_object_mut(), whole) {
+        all.extend(more);
+    }
     Ok(Out::Page(status, "settings.html", content::shell(app, user, "settings", ctx)))
 }
 
@@ -237,7 +341,7 @@ fn refused(app: &App, user: &AdminUser, error: String) -> Result<Out, Out> {
     settings_page(app, user, Extra { error: Some(error), ..Default::default() })
 }
 
-/// The 网址 form refused, with what was typed.
+/// The Address form refused, with what was typed.
 pub(super) fn address_refused(app: &App, user: &AdminUser, error: String, typed: String) -> Result<Out, Out> {
     settings_page(app, user, Extra { error: Some(error), address: Some(typed), open: Some("s-address"), ..Default::default() })
 }
@@ -247,25 +351,33 @@ pub(super) fn address_saved(app: &App, user: &AdminUser) -> Result<Out, Out> {
     settings_page(app, user, Extra { saved: "address".into(), ..Default::default() })
 }
 
+/// A chat-app form refused: nothing typed is put back, a token least of all.
+pub(super) fn channels_refused(app: &App, user: &AdminUser, error: String) -> Result<Out, Out> {
+    settings_page(app, user, Extra { error: Some(error), open: Some("s-channels"), ..Default::default() })
+}
+
 pub(super) fn subdomains_saved(app: &App, user: &AdminUser) -> Result<Out, Out> {
     settings_page(app, user, Extra { saved: "subdomains".into(), ..Default::default() })
 }
 
 pub async fn page(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
     let saved = q.into_iter().find(|(k, _)| k == "saved").map(|(_, v)| v).unwrap_or_default();
-    content::blocking(move || settings_page(&app, &user, Extra { saved, ..Default::default() })).await
+    // A ChatGPT sign-in that came back by itself and failed says why here, once.
+    let error = if saved == "chatgpt-failed" && user.whole() { app.chatgpt.lock().unwrap_or_else(|e| e.into_inner()).failed.take() } else { None };
+    content::blocking(move || settings_page(&app, &user, Extra { saved, open: error.as_ref().map(|_| "s-model"), error, ..Default::default() })).await
 }
 
 /// Reads and checks the form, then the role, then runs `f`. Every answer is `no-store`: some carry a secret.
 async fn handle(app: Shared, user: AdminUser, req: Request, builder_only: bool, f: impl FnOnce(&App, &AdminUser, Posted) -> Result<Out, Out> + Send + 'static) -> Response {
     let row = row_of(req.uri().path());
+    // Before the body is read: a restore may be a gigabyte, and an editor's is not held in memory to be refused.
+    if builder_only && user.role != "builder" {
+        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有搭建者（builder）可以改这项设置。", user.email)).into_response();
+    }
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
     };
-    if builder_only && user.role != "builder" {
-        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有搭建者（builder）可以改这项设置。", user.email)).into_response();
-    }
     let mut resp = content::blocking(move || at_row(f(&app, &user, posted), row)).await;
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
@@ -344,7 +456,17 @@ pub async fn save_name(State(app): State<Shared>, Extension(user): Extension<Adm
 
 pub async fn change_password(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     handle(app, user, req, false, |app, user, posted| {
-        let done = session::change_password(&app.conn(), user.id, posted.one("old"), posted.one("new"), &user.token_hash);
+        let done = {
+            let conn = app.conn();
+            // What the account's other sessions and its chat apps were in the middle of ends with the old password,
+            // as it does when a builder resets it: whoever else had it may have started that.
+            let theirs: Vec<String> = session::tokens_of(&conn, user.id).into_iter().filter(|t| *t != user.token_hash).collect();
+            let apps = crate::channels::link::of_admin(&conn, user.id);
+            session::change_password(&conn, user.id, posted.one("old"), posted.one("new"), &user.token_hash).inspect(|_| {
+                theirs.iter().for_each(|t| app.chat.reset(t));
+                crate::channels::link::end(app, &conn, &apps);
+            })
+        };
         match done {
             Ok(()) => Ok(Out::Go("/admin/settings?saved=password".into())),
             Err(e) => refused(app, user, e),
@@ -353,18 +475,48 @@ pub async fn change_password(State(app): State<Shared>, Extension(user): Extensi
     .await
 }
 
+/// Appointing admins is the top account's alone: said before the form is read, to any other account alike.
+const BACKUP_TOP_ONLY: &str = "只有最高管理员可以备份和恢复：备份里是整个环境，所有管理员的账号也在里面。";
+
+fn not_top(user: &AdminUser) -> Option<Response> {
+    (!user.top).then(|| (StatusCode::FORBIDDEN, TOP_ONLY).into_response())
+}
+
+/// Ends what an account had under way, as a new password does: each session's conversation, and its chat apps.
+/// The sessions themselves stay. What there is to end is collected now; the answer ends it, after the change.
+fn under_way<'a>(app: &'a App, conn: &'a crate::db::Connection, id: i64) -> impl FnOnce() + 'a {
+    let theirs = session::tokens_of(conn, id);
+    let apps = crate::channels::link::of_admin(conn, id);
+    move || {
+        theirs.iter().for_each(|t| app.chat.reset(t));
+        crate::channels::link::end(app, conn, &apps);
+    }
+}
+
 pub async fn add_admin(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
-    handle(app, user, req, true, |app, user, posted| {
+    if let Some(no) = not_top(&user) {
+        return no;
+    }
+    handle(app, user, req, false, |app, user, posted| {
         let email = auth::normalize_email(posted.one("email"));
         let role = posted.one("role");
         // `create_admin` resets an existing admin (password and role): adding must never do that.
         let made = {
             let conn = app.conn();
             let exists = conn.query_row("SELECT 1 FROM admins WHERE lower(email) = ?1", [&email], |_| Ok(())).optional().map_err(db)?.is_some();
-            if exists {
-                Err(format!("“{email}”已经是管理员了：要给他新密码，请用列表里的“重设密码”。"))
-            } else {
-                auth::create_admin(&conn, &email, role, None)
+            // A form that says nothing of surfaces adds an admin for the whole environment. What it does say is
+            // read before the account is made: a refused choice makes nobody.
+            let ends = if posted.one("reach").is_empty() { Ok(None) } else { chosen(&conn, &posted) };
+            match ends {
+                _ if exists => Err(format!("“{email}”已经是管理员了：要给他新密码，请用列表里的“重设密码”。")),
+                Err(e) => Err(e),
+                Ok(ends) => auth::create_admin(&conn, &email, role, None).and_then(|password| {
+                    if ends.is_some() {
+                        let id: i64 = conn.query_row("SELECT id FROM admins WHERE lower(email) = ?1", [&email], |r| r.get(0)).map_err(|e| format!("读取数据库失败：{e}"))?;
+                        auth::set_ends(&conn, id, ends.as_deref())?;
+                    }
+                    Ok(password)
+                }),
             }
         };
         match made {
@@ -376,7 +528,11 @@ pub async fn add_admin(State(app): State<Shared>, Extension(user): Extension<Adm
 }
 
 pub async fn reset_admin(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
-    handle(app, user, req, true, move |app, user, _| {
+    if let Some(no) = not_top(&user) {
+        return no;
+    }
+    handle(app, user, req, false, move |app, user, _| {
+        // The top account's own password too: nobody else gets this far.
         if id == user.id {
             return refused(app, user, "要改自己的密码，请用上面的“修改密码”，它需要原密码。".into());
         }
@@ -384,7 +540,13 @@ pub async fn reset_admin(State(app): State<Shared>, Extension(user): Extension<A
             let conn = app.conn();
             match conn.query_row("SELECT email, role FROM admins WHERE id = ?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional().map_err(db)? {
                 // The role is the stored one, never the form's.
-                Some((email, role)) => auth::create_admin(&conn, &email, &role, None).map(|p| (email, p)),
+                Some((email, role)) => {
+                    let end = under_way(app, &conn, id);
+                    auth::create_admin(&conn, &email, &role, None).map(|p| {
+                        end();
+                        (email, p)
+                    })
+                }
                 None => Err(format!("管理员 {id} 不存在：请刷新页面。")),
             }
         };
@@ -396,15 +558,58 @@ pub async fn reset_admin(State(app): State<Shared>, Extension(user): Extension<A
     .await
 }
 
-pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Extension(addr): Extension<super::address::Address>, Path(id): Path<i64>, req: Request) -> Response {
-    let secure = addr.secure();
-    let mut resp = handle(app, user, req, true, move |app, user, posted| {
+/// `POST /admin/settings/admins/<id>/ends`: the surfaces an admin manages, or the whole environment again (the
+/// top account only, and never for itself).
+pub async fn set_admin_ends(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
+    if let Some(no) = not_top(&user) {
+        return no;
+    }
+    handle(app, user, req, false, move |app, user, posted| {
+        let done = {
+            let conn = app.conn();
+            match conn.query_row("SELECT top FROM admins WHERE id = ?1", [id], |r| r.get::<_, bool>(0)).optional().map_err(db)? {
+                None => Err(format!("管理员 {id} 不存在：请刷新页面。")),
+                Some(true) => Err(TOP_HAS_ALL.to_string()),
+                Some(false) => chosen(&conn, &posted).and_then(|ends| {
+                    let mut now = auth::ends_of(&conn, id);
+                    if let Some(list) = &mut now {
+                        list.sort();
+                    }
+                    // Saved as it already was: nothing of theirs is interrupted.
+                    if now == ends {
+                        return Ok(());
+                    }
+                    // Given, narrowed, widened or taken back: a conversation or a chat app begun under the old
+                    // surfaces does not go on under the new ones.
+                    let end = under_way(app, &conn, id);
+                    auth::set_ends(&conn, id, ends.as_deref()).map(|()| end())
+                }),
+            }
+        };
+        match done {
+            Ok(()) => Ok(Out::Go("/admin/settings?saved=ends#s-admins".into())),
+            Err(e) => refused(app, user, e),
+        }
+    })
+    .await
+}
+
+pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
+    if let Some(no) = not_top(&user) {
+        return no;
+    }
+    handle(app, user, req, false, move |app, user, posted| {
+        let found = app.conn().query_row("SELECT email, top FROM admins WHERE id = ?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))).optional().map_err(db)?;
+        let email = match found {
+            None => return refused(app, user, format!("管理员 {id} 不存在：请刷新页面。")),
+            // Nobody removes the top account, itself included: there would be nobody left to appoint anyone.
+            Some((_, true)) => return refused(app, user, TOP_STAYS.into()),
+            Some((email, false)) => email,
+        };
         if posted.one("confirm") != "1" {
-            let email: String = app.conn().query_row("SELECT email FROM admins WHERE id = ?1", [id], |r| r.get(0)).unwrap_or_else(|_| format!("管理员 {id}"));
-            let you = if id == user.id { "这是你自己的账号，删除后你会立刻退出，" } else { "" };
             let ctx = json!({
                 "heading": format!("删除管理员 {email}？"),
-                "message": format!("{you}删除后这个账号不能再登录后台，它的登录也会马上失效。要恢复只能重新添加。"),
+                "message": "删除后这个账号不能再登录后台，它的登录也会马上失效。要恢复只能重新添加。",
                 "action": format!("/admin/settings/admins/{id}/delete"),
                 "back": "/admin/settings",
                 "button": "确认删除",
@@ -413,12 +618,16 @@ pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<
         }
         let removed = {
             let conn = app.conn();
+            let end = under_way(app, &conn, id);
             // One statement, so two removals at once cannot both pass the count.
             let n = conn
-                .execute("DELETE FROM admins WHERE id = ?1 AND (role != 'builder' OR (SELECT count(*) FROM admins WHERE role = 'builder') > 1)", [id])
+                .execute("DELETE FROM admins WHERE id = ?1 AND top = 0 AND (role != 'builder' OR (SELECT count(*) FROM admins WHERE role = 'builder') > 1)", [id])
                 .map_err(db)?;
             if n > 0 {
-                // The number may be given to the next administrator: no browser of this one's is theirs.
+                // What their assistant was in the middle of ends with them. The number may be given to the next
+                // administrator: no browser of this one's is theirs, and no chat app paired with this one speaks
+                // as them.
+                end();
                 crate::auth::forget_devices(&conn, &format!("admin:{id}")).map_err(db)?;
             }
             let exists = conn.query_row("SELECT 1 FROM admins WHERE id = ?1", [id], |_| Ok(())).optional().map_err(db)?.is_some();
@@ -429,19 +638,12 @@ pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<
             }
         };
         match removed {
-            // Their sessions went with them (ON DELETE CASCADE), yours too if it was you.
-            Ok(()) if id == user.id => Ok(Out::Go("/admin/login".into())),
+            // Their sessions went with them (ON DELETE CASCADE).
             Ok(()) => Ok(Out::Go("/admin/settings".into())),
             Err(e) => refused(app, user, e),
         }
     })
-    .await;
-    if resp.headers().get(header::LOCATION).is_some_and(|l| l == "/admin/login") {
-        if let Ok(v) = HeaderValue::from_str(&session::clear_cookie(secure)) {
-            resp.headers_mut().insert(header::SET_COOKIE, v);
-        }
-    }
-    resp
+    .await
 }
 
 pub async fn appearance(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
@@ -449,10 +651,13 @@ pub async fn appearance(State(app): State<Shared>, Extension(user): Extension<Ad
         Ok(p) => p,
         Err(o) => return o.into_response(),
     };
-    let (key, value) = match (posted.one("mark"), posted.one("chat"), posted.one("lang")) {
-        (m, "", "") if MARKS.iter().any(|(k, _)| *k == m) => ("mark", m.to_string()),
-        ("", c @ ("docked" | "floating"), "") => ("chat", c.to_string()),
-        ("", "", l @ ("zh" | "en")) => ("lang", l.to_string()),
+    // `publish`: whether this admin's own conversations publish directly when done (`chat::publishes_directly`).
+    // Theirs to choose here, in a form with their session's token, and nowhere else.
+    let (key, value) = match (posted.one("mark"), posted.one("chat"), posted.one("lang"), posted.one("publish")) {
+        (m, "", "", "") if MARKS.iter().any(|(k, _)| *k == m) => ("mark", m.to_string()),
+        ("", c @ ("docked" | "floating"), "", "") => ("chat", c.to_string()),
+        ("", "", l @ ("zh" | "en"), "") => ("lang", l.to_string()),
+        ("", "", "", p @ ("direct" | "ask")) => (crate::chat::DIRECT_PREF, p.to_string()),
         _ => return (StatusCode::BAD_REQUEST, "只能选列出的标记颜色（yellow、blue、green、coral、purple）、对话样子（docked、floating）或语言（zh、en）。").into_response(),
     };
     // The chat size also applies to this session at once; the next login starts with it.
@@ -464,7 +669,8 @@ pub async fn appearance(State(app): State<Shared>, Extension(user): Extension<Ad
         .await
         .unwrap_or_else(|e| Err(format!("服务器内部错误：{e}")));
     match saved {
-        Ok(()) => Redirect::to("/admin/settings").into_response(),
+        // Back to the row the choice was made in, open: a choice that folds its own row away reads as lost.
+        Ok(()) => Redirect::to(if key == crate::chat::DIRECT_PREF { "/admin/settings?saved=publishing#s-publish" } else { "/admin/settings?saved=look#s-look" }).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
@@ -477,9 +683,13 @@ fn form_settings(app: &App, posted: &Posted) -> Result<(String, llm::Settings), 
     let id = posted.one("preset");
     let p = llm::preset(id).ok_or("不认识这个模型服务。")?;
     let base_url = Some(posted.one("base_url").trim()).filter(|u| !u.is_empty()).unwrap_or(p.base_url).trim_end_matches('/').to_string();
+    // A ChatGPT sign-in pays for one API only: the address is not the form's to choose.
+    let base_url = if p.provider == llm::Provider::ChatGpt { chatgpt::api_url() } else { base_url };
     let typed = Some(posted.one("key").trim()).filter(|k| !k.is_empty()).map(str::to_string);
     let saved = llm::load_saved(&app.conn())?.map(|(_, s)| s);
     let api_key = match (typed, saved) {
+        // A sign-in, not a key: `detect_models` puts its token here for the one request.
+        _ if matches!(p.provider, llm::Provider::ChatGpt | llm::Provider::ClaudeCode) => None,
         (Some(k), _) => Some(k),
         (None, Some(s)) if s.api_key.is_some() && s.base_url != base_url => return Err(NEW_URL_NEEDS_KEY.into()),
         (None, s) => s.and_then(|s| s.api_key),
@@ -501,11 +711,14 @@ pub async fn save_model(State(app): State<Shared>, Extension(user): Extension<Ad
             Ok(s) => s,
             Err(e) => return refuse(e),
         };
+        if settings.provider == llm::Provider::ChatGpt && !chatgpt::load(&app.data_dir).signed_in() {
+            return refuse("请先点「Continue with ChatGPT」登录，再保存。".into());
+        }
         let model = Some(posted.one("model_name").trim()).filter(|m| !m.is_empty()).unwrap_or(posted.one("model"));
         let saved = llm::save(&app.conn(), &preset, &settings.base_url, model, settings.api_key.as_deref());
         match saved {
             Ok(s) => {
-                app.set_model(s.client());
+                app.set_model(s.client(&app.data_dir));
                 Ok(Out::Go("/admin/settings?saved=model#s-model".into()))
             }
             Err(e) => refuse(e),
@@ -529,7 +742,13 @@ pub async fn detect_models(State(app): State<Shared>, Extension(user): Extension
         Err(ENV_MODEL.to_string())
     } else {
         match tokio::task::spawn_blocking(move || form_settings(&a, &posted)).await.unwrap_or_else(|e| Err(e.to_string())) {
-            Ok((_, settings)) => llm::list_models(&settings).await,
+            Ok((_, mut settings)) => {
+                let token = if settings.provider == llm::Provider::ChatGpt { chatgpt::access_token(&app.data_dir).await.map(Some) } else { Ok(settings.api_key.take()) };
+                match token {
+                    Ok(key) => llm::list_models(&llm::Settings { api_key: key, ..settings }).await,
+                    Err(e) => Err(e),
+                }
+            }
             Err(e) => Err(e),
         }
     };
@@ -542,6 +761,110 @@ pub async fn detect_models(State(app): State<Shared>, Extension(user): Extension
     resp
 }
 
+// ---- signing in with ChatGPT ----
+
+/// Finishes the sign-in the callback belongs to and makes it the chat's model: the model chosen for it before,
+/// or the first the account lists. True when this is the first time, so the page can say what it means once.
+async fn chatgpt_done(app: &Shared, cb: chatgpt::Callback) -> Result<bool, String> {
+    let pending = app.chatgpt.lock().unwrap_or_else(|e| e.into_inner()).pending.take_if(|p| p.is(&cb.state));
+    let pending = pending.ok_or("这次登录对不上（或者等得太久了）：请重新点一次「Continue with ChatGPT」。")?;
+    let mut login = chatgpt::finish(&app.data_dir, pending, cb).await?;
+    let token = chatgpt::access_token(&app.data_dir).await?;
+    let base_url = chatgpt::api_url();
+    let models = llm::list_models(&llm::Settings { provider: llm::Provider::ChatGpt, api_key: Some(token), model: String::new(), base_url: base_url.clone() }).await?;
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = a.conn();
+        let kept = llm::load_saved(&conn)?.filter(|(preset, _)| preset == "chatgpt").map(|(_, s)| s.model);
+        let model = kept.or_else(|| models.first().map(|m| m.id.clone())).unwrap_or_default();
+        let settings = llm::save(&conn, "chatgpt", &base_url, &model, None)?;
+        a.set_model(settings.client(&a.data_dir));
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let first = !login.welcomed;
+    if first {
+        login.welcomed = true;
+        chatgpt::save(&app.data_dir, &login)?;
+    }
+    Ok(first)
+}
+
+fn chatgpt_saved(first: bool) -> &'static str {
+    if first { "/admin/settings?saved=chatgpt-first#s-model" } else { "/admin/settings?saved=chatgpt#s-model" }
+}
+
+/// `GET /auth/callback`: where OpenAI sends the browser back when it runs on this server's own computer. Open to
+/// anyone, as a callback is, and worth nothing without the `state` of the attempt a builder started; any other
+/// request for this address is the site's.
+pub async fn chatgpt_callback(State(app): State<Shared>, req: Request) -> Response {
+    let cb = chatgpt::Callback::pasted(req.uri().query().unwrap_or_default());
+    if !app.chatgpt.lock().unwrap_or_else(|e| e.into_inner()).pending.as_ref().is_some_and(|p| p.is(&cb.state)) {
+        return super::site::serve(State(app), req).await;
+    }
+    let to = match chatgpt_done(&app, cb).await {
+        Ok(first) => chatgpt_saved(first).to_string(),
+        Err(e) => {
+            app.chatgpt.lock().unwrap_or_else(|e| e.into_inner()).failed = Some(e);
+            "/admin/settings?saved=chatgpt-failed#s-model".into()
+        }
+    };
+    // Back to the address the admin is signed in at, which need not be the `127.0.0.1` the callback came to.
+    let mut resp = Redirect::to(&format!("{}{to}", app.origin.trim_end_matches('/'))).into_response();
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// The form's check, the builder's role, then `f`: the ChatGPT forms' work waits on OpenAI, so it is not `handle`'s.
+async fn chatgpt_form<F: std::future::Future<Output = Result<String, String>>>(app: Shared, user: AdminUser, req: Request, f: impl FnOnce(Shared, Posted) -> F) -> Response {
+    let posted = match content::checked(&user, req).await {
+        Ok(p) => p,
+        Err(o) => return o.into_response(),
+    };
+    if user.role != "builder" {
+        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有搭建者（builder）可以改这项设置。", user.email)).into_response();
+    }
+    let done = if app.env_model.get().is_some() { Err(ENV_MODEL.to_string()) } else { f(app.clone(), posted).await };
+    let mut resp = content::blocking(move || match done {
+        Ok(to) => Ok(Out::Go(to)),
+        Err(e) => settings_page(&app, &user, Extra { error: Some(e), open: Some("s-model"), model: ModelForm { preset: Some("chatgpt".into()), ..Default::default() }, ..Default::default() }),
+    })
+    .await;
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// The address the browser stopped at, pasted in: how a sign-in comes back to a server on another computer.
+pub async fn chatgpt_finish(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+    chatgpt_form(app, user, req, |app, posted| async move {
+        let pasted = posted.one("pasted").trim().to_string();
+        if pasted.is_empty() {
+            return Err("请把登录后浏览器地址栏里的那一整行地址粘贴进来。".into());
+        }
+        chatgpt_done(&app, chatgpt::Callback::pasted(&pasted)).await.map(|first| chatgpt_saved(first).to_string())
+    })
+    .await
+}
+
+pub async fn chatgpt_sign_out(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+    chatgpt_form(app, user, req, |app, _| async move {
+        let confirmed = chatgpt::sign_out(&app.data_dir).await?;
+        Ok(format!("/admin/settings?saved={}#s-model", if confirmed { "chatgpt-out" } else { "chatgpt-out-unsure" }))
+    })
+    .await
+}
+
+/// Forgets the account, so the next sign-in can be with another one.
+pub async fn chatgpt_forget(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+    chatgpt_form(app, user, req, |app, _| async move {
+        chatgpt::forget(&app.data_dir)?;
+        app.chatgpt.lock().unwrap_or_else(|e| e.into_inner()).pending = None;
+        Ok("/admin/settings?saved=chatgpt-other#s-model".to_string())
+    })
+    .await
+}
+
 // ---- skills ----
 
 /// `POST /admin/settings/backup`: the whole site as a zip download (builders only).
@@ -549,8 +872,11 @@ pub async fn download_backup(State(app): State<Shared>, Extension(user): Extensi
     if let Err(o) = content::checked(&user, req).await {
         return o.into_response();
     }
-    if user.role != "builder" {
-        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有搭建者（builder）可以备份和恢复。", user.email)).into_response();
+    // A backup is the whole database: every admin's account, which account is the top one, who manages what.
+    // Whoever could take one and put an edited one back would be appointing themselves, so both are the top
+    // account's alone.
+    if !user.top {
+        return (StatusCode::FORBIDDEN, BACKUP_TOP_ONLY).into_response();
     }
     let made = tokio::task::spawn_blocking(move || {
         // The archive is written to a file the owner alone may read, and sent from there a piece at a time: a large
@@ -607,7 +933,11 @@ impl Drop for Sending {
 
 /// `POST /admin/settings/restore`: replaces the whole site with an uploaded backup (builders only, confirmed).
 pub async fn restore_backup(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
-    handle(app, user, req, true, |app, user, posted| {
+    // Before the body is read: see `download_backup`.
+    if !user.top {
+        return (StatusCode::FORBIDDEN, BACKUP_TOP_ONLY).into_response();
+    }
+    handle(app, user, req, false, |app, user, posted| {
         let Some((_, _, bytes)) = posted.files.iter().find(|(input, _, _)| input == "file") else {
             return refused(app, user, "请先选择一个备份文件（.zip）。".into());
         };
@@ -684,7 +1014,7 @@ pub async fn save_web_search(State(app): State<Shared>, Extension(user): Extensi
     .await
 }
 
-// ---- 通知 ----
+// ---- Notifications ----
 
 /// `POST /admin/settings/hooks`: adds a destination for messages (builders only).
 pub async fn add_hook(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
@@ -725,7 +1055,7 @@ pub async fn test_hook(State(app): State<Shared>, Extension(user): Extension<Adm
     }
 }
 
-// ---- 外部服务 ----
+// ---- Outside services ----
 
 /// `POST /admin/settings/services`: registers a service functions may call, or changes one; a key left empty
 /// stays as it was (builders only).

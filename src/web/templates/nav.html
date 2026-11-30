@@ -2,6 +2,29 @@
 {%- macro item(href, key, label, icon, cls="item") -%}
 <a class="{{ cls }}" href="{{ href|safe }}"{% if nav.current == key %} aria-current="page"{% endif %}{% if nav.collapsed %} title="{{ label|t }}"{% endif %}>{{ i.icon(icon) }}<span class="label">{{ label|t }}</span></a>
 {%- endmacro -%}
+{%- macro coll(c, cls="item") -%}
+{#- One screen with the collection's own name is the collection as its builder meant it to be managed: the row
+    opens that screen, and a second row saying the same would only be something to click past. -#}
+{%- set one = c.views|length == 1 and c.views[0].title == c.title -%}
+<a class="{{ cls }}{% if c.unused %} unused{% endif %}" href="{{ (('/admin/v/' ~ c.views[0].name) if one else (c.href or ('/admin/c/' ~ c.name)))|safe }}"{% if nav.current == "c:" ~ c.name or (one and nav.current == "v:" ~ c.views[0].name) %} aria-current="page"{% endif %}{% if nav.collapsed %} title="{{ c.title }}{% if c.unused %} · {{ '网站上还没用到'|t }}{% endif %}"{% elif c.unused %} title="{{ '网站上还没用到'|t }}"{% endif %}>{% if cls == "item" %}{{ i.icon("file-text" if c.single else "clipboard-text") }}{% endif %}<span class="label">{{ c.title }}</span>
+{%- if c.pending %}<span class="mk" aria-hidden="true"></span><span class="sr">{{ "有改动"|t }}</span>{% endif %}
+{%- if c.fresh %}<span class="fresh">{{ c.fresh }} {{ "条新"|t }}</span>{% elif not c.single %}<span class="num">{{ c.count }}</span>{% endif %}</a>
+{% if c.views and not one and not nav.collapsed -%}
+<div class="views">
+{% for v in c.views %}<a class="sub" href="/admin/v/{{ v.name }}"{% if nav.current == "v:" ~ v.name %} aria-current="page"{% endif %}>{{ v.title }}</a>
+{% endfor -%}
+</div>
+{% endif -%}
+{%- endmacro -%}
+{#- A collection, or the site's section it is in: a group opens on a click and comes open while one of its collections is shown. -#}
+{%- macro entry(e) -%}
+{% if e.group -%}
+<details class="group"{% if e.open %} open{% endif %}>
+<summary class="item">{{ i.icon("folder-simple") }}<span class="label">{{ e.group }}</span>{% if e.pending %}<span class="mk" aria-hidden="true"></span><span class="sr">{{ "有改动"|t }}</span>{% endif %}{% if e.fresh %}<span class="fresh">{{ e.fresh }} {{ "条新"|t }}</span>{% endif %}{{ i.icon("caret-down", 14) }}</summary>
+<div class="views">{% for c in e.items %}{{ coll(c, "sub") }}{% endfor %}</div>
+</details>
+{% else %}{{ coll(e) }}{% endif -%}
+{%- endmacro -%}
 <nav class="nav" aria-label="{{ '导航'|t }}">
 <div class="brand">
 <img class="logo" src="/admin/static/logo.svg" alt="" width="22" height="22"><span class="label">{{ site_name }}</span>
@@ -10,50 +33,65 @@
 <input type="hidden" name="nav" value="{{ 'open' if nav.collapsed else 'collapsed' }}">
 <button type="submit" class="ib sm" aria-label="{{ ('展开导航'|t) if nav.collapsed else ('收起导航'|t) }}">{{ i.icon("sidebar-simple", 18) }}</button>
 </form>
+{#- On a phone the nav is one bar until it is opened: the page comes first. No script: a tick the bar's button sets. -#}
+<input type="checkbox" id="nav-open" class="navopen sr" aria-label="{{ '导航'|t }}">
+<label for="nav-open" class="ib navburger" aria-hidden="true">{{ i.icon("caret-down", 18) }}</label>
 </div>
+{% set tree = nav.tree and not nav.collapsed -%}
 {% if nav.ends -%}
+{% if nav.many -%}
+{% if nav.env -%}
 {{ item("/admin/env", "env", ("环境"|t), "puzzle") }}
 <span class="rule" aria-hidden="true"></span>
+{% endif -%}
 <span class="cap" data-ends>{{ "端"|t }}</span>
+{% endif -%}
 {% for e in nav.ends -%}
 {%- set label = e.title if e.name else ("网站"|t) -%}
+{%- set folds = tree and (e.entries or e.config) -%}
+{%- if folds %}<div class="surface">{% endif -%}
 <a class="item" href="{{ e.href|safe }}"{% if e.here %} aria-current="page"{% endif %}{% if nav.collapsed %} title="{{ label }}"{% endif %}>{{ i.icon("browser") }}<span class="label">{{ label }}</span>
-{%- if e.pending %}<span class="mk" aria-hidden="true"></span><span class="sr">{{ "有改动"|t }}</span>{% endif %}</a>
+{%- if e.pending %}<span class="mk" aria-hidden="true"></span><span class="sr">{{ "有改动"|t }}</span>{% endif %}
+{%- if tree and e.fresh %}<span class="fresh">{{ e.fresh }} {{ "条新"|t }}</span>{% endif %}</a>
+{% if folds -%}
+{#- The surface's name opens it in the workbench; the caret beside it folds the content its files use. -#}
+<details data-end="{{ e.name }}"{% if e.open or e.here %} open{% endif %}>
+<summary aria-label="{{ (label ~ '的内容')|t }}">{{ i.icon("caret-down", 14) }}</summary>
+<div class="views">{% for x in e.entries %}{{ entry(x) }}{% endfor %}
+{#- What the surface is set up with comes last, in a folder of its own: its people, and the collections whoever
+    built it marked as configuration. A dashed rule and a gear tell it from the content above at a glance. -#}
+{% if e.config -%}
+<details class="group config" data-end="{{ e.name }}" data-part="cfg"{% if e.config.open %} open{% endif %}>
+<summary class="item">{{ i.icon("gear") }}<span class="label">{{ "配置"|t }}</span>{% if e.config.pending %}<span class="mk" aria-hidden="true"></span><span class="sr">{{ "有改动"|t }}</span>{% endif %}{{ i.icon("caret-down", 14) }}</summary>
+<div class="views">
+{% if e.config.people %}<a class="sub" href="{{ e.config.people.href|safe }}"{% if e.config.people.here %} aria-current="page"{% endif %}>{{ (e.config.people.title or "人员")|t }}</a>
+{% endif -%}
+{% for c in e.config.items %}{{ coll(c, "sub") }}{% endfor %}</div>
+</details>
+{% endif %}</div>
+</details>
+</div>
+{% endif -%}
 {% endfor -%}
 {% else -%}
 {{ item("/admin", "web", ("网页"|t), "browser") }}
 {% endif -%}
+{% if not tree or nav.entries -%}
 <span class="rule" aria-hidden="true"></span>
-<span class="cap">{{ "内容与表单"|t }}</span>
-{%- macro coll(c, cls="item") -%}
-<a class="{{ cls }}{% if c.unused %} unused{% endif %}" href="{{ (c.href or ('/admin/c/' ~ c.name))|safe }}"{% if nav.current == "c:" ~ c.name %} aria-current="page"{% endif %}{% if nav.collapsed %} title="{{ c.title }}{% if c.unused %} · {{ '网站上还没用到'|t }}{% endif %}"{% elif c.unused %} title="{{ '网站上还没用到'|t }}"{% endif %}>{% if cls == "item" %}{{ i.icon("file-text" if c.single else "clipboard-text") }}{% endif %}<span class="label">{{ c.title }}</span>
-{%- if c.pending %}<span class="mk" aria-hidden="true"></span><span class="sr">{{ "有改动"|t }}</span>{% endif %}
-{%- if c.fresh %}<span class="fresh">{{ c.fresh }} {{ "条新"|t }}</span>{% elif not c.single %}<span class="num">{{ c.count }}</span>{% endif %}</a>
-{% if c.views and not nav.collapsed -%}
-<div class="views">
-{% for v in c.views %}<a class="sub" href="/admin/v/{{ v.name }}"{% if nav.current == "v:" ~ v.name %} aria-current="page"{% endif %}>{{ v.title }}</a>
-{% endfor -%}
-</div>
+<span class="cap">{{ ("还没用上的内容" if tree else "内容与表单")|t }}</span>
 {% endif -%}
-{%- endmacro -%}
 {% if nav.collapsed -%}
 {% for c in nav.collections %}{{ coll(c) }}{% endfor -%}
 {% else -%}
-{# The site's sections fold: a group opens on a click and comes open while one of its collections is shown. #}
-{% for e in nav.entries -%}
-{% if e.group -%}
-<details class="group"{% if e.open %} open{% endif %}>
-<summary class="item">{{ i.icon("folder-simple") }}<span class="label">{{ e.group }}</span>{% if e.pending %}<span class="mk" aria-hidden="true"></span><span class="sr">{{ "有改动"|t }}</span>{% endif %}{{ i.icon("caret-down", 14) }}</summary>
-<div class="views">{% for c in e.items %}{{ coll(c, "sub") }}{% endfor %}</div>
-</details>
-{% else %}{{ coll(e) }}{% endif -%}
-{% endfor -%}
+{% for e in nav.entries %}{{ entry(e) }}{% endfor -%}
 {% endif -%}
-{% if nav.members or nav.media or nav.releases -%}
+{#- The site's accounts are its own, in its Setup folder like any surface's. A nav with no surfaces listed (no
+    tree, the folded nav) still reaches them here. -#}
+{% if (nav.members and not tree) or nav.media or nav.releases -%}
 <span class="rule" aria-hidden="true"></span>
 <span class="cap">{{ "后台"|t }}</span>
 {% endif -%}
-{% if nav.members %}{{ item("/admin/members", "members", ("用户管理"|t), "users") }}
+{% if nav.members and not tree %}{{ item("/admin/people", "members", ("会员"|t), "users") }}
 {% endif -%}
 {% if nav.media %}{{ item("/admin/media", "media", ("素材库"|t), "images") }}
 {% endif -%}

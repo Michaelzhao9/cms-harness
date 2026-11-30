@@ -11,7 +11,7 @@
 //                   {type:"hc:style", src, prop, value} {type:"hc:deselect"}
 // preview -> admin: {type:"hc:ready", path, changes, canBack, canForward} {type:"hc:picked", items:[{path, selector, text, change}]}
 //                   {type:"hc:navigated", path, canBack, canForward}
-//                   {type:"hc:select", src, tag, text, rect, style, menu} {type:"hc:rect", rect} {type:"hc:deselect"} {type:"hc:text", src, text}
+//                   {type:"hc:select", src, tag, text, rect, style, menu} {type:"hc:rect", rect} {type:"hc:deselect"} {type:"hc:text", src, text, was}
 // The canvas (selecting, editing text) only reports: the admin page checks and saves every edit.
 (() => {
   "use strict";
@@ -90,8 +90,12 @@
   };
 
   const draw = () => {
+    const list = marks();
+    // A page that moves by itself (an animation, a ticker) brings us here every frame: with nothing to outline
+    // and nothing outlined, that is all that happens.
+    if (!list.length && !overlay.firstChild && !(picking && hovered) && !(sel && sel.isConnected) && !guides.length && !picked.length) return;
     overlay.textContent = "";
-    for (const el of marks()) {
+    for (const el of list) {
       const n = Number(el.dataset.hcChange);
       const active = n === selected || n === pointed;
       const box = rectOf(el);
@@ -281,12 +285,21 @@
       el.appendChild(document.createTextNode(line));
     });
   };
+  // What may sit inside a text that is still edited in place: words made bold, slanted, linked and the like. The
+  // words change; what wraps them stays, and nothing new can be made inside (no Enter, no pasted markup).
+  const INLINE = new Set(["a", "b", "strong", "i", "em", "u", "s", "small", "mark", "code", "span", "sup", "sub", "abbr", "time", "q", "cite", "kbd"]);
+  const textNodes = (el) => { const out = []; const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT); while (w.nextNode()) out.push(w.currentNode); return out; };
+  let mixed = false; // the element being edited holds inline elements: its text is sent piece by piece
+  let piecesBefore = [];
   function startEdit(el) {
-    if (el.children.length && Array.from(el.children).some((c) => c.localName !== "br")) return;
+    const kids = Array.from(el.querySelectorAll("*"));
+    mixed = kids.some((c) => c.localName !== "br");
+    if (mixed && !kids.every((c) => INLINE.has(c.localName) && !c.querySelector("br"))) return;
     editing = el;
     before = plainText(el);
+    piecesBefore = textNodes(el).map((n) => n.data);
     el.setAttribute("data-hc-editing", "");
-    el.contentEditable = "plaintext-only";
+    el.contentEditable = mixed ? "true" : "plaintext-only";
     el.focus();
     const r = document.createRange();
     r.selectNodeContents(el);
@@ -301,11 +314,29 @@
     editing = null;
     el.removeAttribute("data-hc-editing");
     el.removeAttribute("contenteditable");
+    if (mixed) {
+      const now = textNodes(el).map((n) => n.data);
+      const same = now.length === piecesBefore.length && now.every((t, i) => t === piecesBefore[i]);
+      // Something but the words changed (a piece emptied away, markup made): put it back as it was.
+      if (!keep || same || now.length !== piecesBefore.length) { if (!same) textNodes(el).forEach((n, i) => (n.data = piecesBefore[i] ?? "")); if (keep && !same) send({ type: "hc:text", src: el.dataset.hcSrc, refused: true }); }
+      else send({ type: "hc:text", src: el.dataset.hcSrc, pieces: now, text: plainText(el), was: before });
+      redraw();
+      return;
+    }
     const text = plainText(el).replace(/\n$/, "");
     if (!keep || text === before) { if (!keep) setPlain(el, before); }
-    else send({ type: "hc:text", src: el.dataset.hcSrc, text });
+    else send({ type: "hc:text", src: el.dataset.hcSrc, text, was: before });
     redraw();
   }
+  // Inside a mixed text, only words go in: pasted markup becomes its text, and Enter ends the edit.
+  document.addEventListener("paste", (e) => {
+    if (!editing || !mixed) return;
+    e.preventDefault();
+    document.execCommand("insertText", false, (e.clipboardData?.getData("text/plain") || "").replace(/\s*\n\s*/g, " "));
+  }, true);
+  document.addEventListener("beforeinput", (e) => {
+    if (editing && mixed && /^format|^insertParagraph|^insertLineBreak/.test(e.inputType)) e.preventDefault();
+  }, true);
   // Dragging moves an element (translate), a handle resizes it (width/height). Both apply at once to every
   // element from the same template line; the admin saves them for the width being looked at.
   let drag = null; // {kind: "move"|"size", el, x0, y0, t0, w0, h0, dir, rect0, lines}

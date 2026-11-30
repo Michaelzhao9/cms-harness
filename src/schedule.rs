@@ -78,9 +78,11 @@ pub fn list(conn: &Connection) -> Result<Vec<Value>, String> {
     rows.collect::<Result<_, _>>().map_err(db)
 }
 
-/// Cancels a schedule that has not run.
-pub fn cancel(conn: &Connection, id: i64) -> Result<(), String> {
-    match conn.execute("UPDATE schedules SET status = 'cancelled' WHERE id = ?1 AND status = 'waiting'", [id]).map_err(db)? {
+/// Cancels a schedule that has not run. An admin with surfaces of their own (`reach`) cancels the ones they set:
+/// another's may hold anything, and to them it is not there. Checked here, where the page and the tool both come.
+pub fn cancel(conn: &Connection, actor: &Actor, id: i64) -> Result<(), String> {
+    let only_own = if actor.ends.is_some() { actor.name.as_str() } else { "" };
+    match conn.execute("UPDATE schedules SET status = 'cancelled' WHERE id = ?1 AND status = 'waiting' AND (?2 = '' OR actor = ?2)", params![id, only_own]).map_err(db)? {
         0 => Err(format!("没有等待中的定时发布 {id}：它可能已经发布或取消了。")),
         _ => Ok(()),
     }
@@ -90,10 +92,11 @@ pub fn cancel(conn: &Connection, id: i64) -> Result<(), String> {
 pub(crate) fn actor_now(conn: &Connection, name: &str) -> Option<Actor> {
     if let Some(key) = name.strip_prefix("key:") {
         let scopes: String = conn.query_row("SELECT scopes FROM api_keys WHERE name = ?1 AND revoked = 0 ORDER BY id DESC LIMIT 1", [key], |r| r.get(0)).optional().ok()??;
-        return Some(Actor { name: name.to_string(), scopes: serde_json::from_str(&scopes).ok()?, admin: false });
+        return Some(Actor { name: name.to_string(), scopes: serde_json::from_str(&scopes).ok()?, admin: false, ends: None });
     }
-    let role: String = conn.query_row("SELECT role FROM admins WHERE email = ?1", [name], |r| r.get(0)).optional().ok()??;
-    Some(Actor { name: name.to_string(), scopes: crate::auth::role_scopes(&role), admin: true })
+    // Their role and their surfaces as they are now, not as they were when this was set.
+    let (role, ends): (String, Option<String>) = conn.query_row("SELECT role, ends FROM admins WHERE email = ?1", [name], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok()??;
+    Some(crate::auth::admin_actor(name, &role, crate::reach::parse(ends)))
 }
 
 /// Runs every waiting schedule whose time has come, oldest first. Returns how many ran.

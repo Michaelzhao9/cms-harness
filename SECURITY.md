@@ -40,42 +40,291 @@ within a week.
 - Answers are compressed (gzip, text over 1 KB), admin pages included. Reading a secret such as the CSRF token out
   of compressed sizes (BREACH) takes another site making a signed-in browser fetch the page over and over: the
   session cookie is `SameSite=Strict` (a member's is `Lax`), so requests another site's page makes carry neither.
+- Changing a password asks for the old one: five wrong tries in 15 minutes, then none, so a session someone else
+  holds is not a way to guess it.
+- Admin pages are sent `Cache-Control: no-store`: drafts, members and the form token do not stay in the browser's
+  history after logout. An error message in an admin address is shown only when it carries a mark made with the
+  session's form token, so a link someone else wrote cannot put words in the admin's mouth. A link to the tools
+  page (`/admin/tools?tool=…`) opens a form and may name what it is about (`path`, `name`, `id`, `collection`),
+  never fill in what to do.
+- A revoked API key's waiting scheduled publishes are cancelled with it.
 - Builders manage structure, keys, admins, the model and skills; editors write and publish content.
 - Admin pages send `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; …` with no inline
   scripts or styles, plus `X-Frame-Options`, `Referrer-Policy` and `X-Content-Type-Options`; HSTS on https.
 
+## Who manages what (the top account, and admins with surfaces of their own)
+
+The account that made the environment is the **top account** (in a database from before this existed: its first
+builder). Only it appoints, resets and removes admins, and only it can give an admin the surfaces (端) they
+manage. An admin who was given none has the whole environment, as before.
+
+An admin with surfaces of their own is meant not only to be unable to change the rest, but not to learn that it
+is there.
+
+- **What is theirs** follows from the site's own files: a collection is within reach when a file of one of their
+  surfaces uses it. Content two surfaces use is within reach of both, and either's admin can change it.
+- **No structure and no code, whatever their role.** A page's template and a server function read any collection,
+  so whoever could write one would be giving themselves the rest. A scoped admin changes records and publishes
+  them; pages, collections, screens, surfaces, timers and settings are not theirs.
+- **Their surface's people, and nobody else.** Every account belongs to one surface (see "Each surface has its
+  own accounts" below), so a scoped admin has the People page of each surface of theirs and there every account of
+  it, and nothing else: another surface's account is answered as nobody. The assistant of a scoped admin has none
+  of the members tools.
+- **Checked in the kernel**, not in the pages: a short list of tools (`tools/scoped.rs`), each checked before it
+  runs and with what it lists cut down after; everything else is refused. Publishing and taking a release back
+  are checked in `changes::publish` and `changes::undo` themselves, which a request, a schedule, the chat and a
+  chat app all go through. The surfaces are read from the account's row with every request, every scheduled run
+  and every message from a chat app, so taking one away holds from the next thing done.
+- **What is outside reads as what does not exist.** The tool is run about a stand-in that is known not to exist,
+  and what it says of the stand-in is what they are told, so the two answers are the same by how they are made.
+  In the back office a page outside their surfaces and a page that is not there get the same 404.
+- **What they are shown:** their surfaces and the content those use in the sidebar, the workbench and the preview
+  of their surfaces' pages (another surface's pages, files and functions are not served to their preview; what
+  pages load from the site's own folders is), the publish page with what is theirs to publish, releases that
+  changed nothing else, their own chat, and their own account. The Environment page, members, media library,
+  tools page, hand edits and every environment setting are not.
+- **Their assistant** has the same short list of tools, is told where its reach ends and not what is beyond it,
+  and is not given the site's notes (which may speak of the rest).
+- **A backup is the top account's alone, to take and to restore.** It is the whole database: every admin's
+  account, which one is the top, who manages what. A builder who could take one and put an edited one back would
+  be appointing themselves.
+- **A chat-app connection** is listed for, and removed by, its own admin and the top account only.
+- **Publishing checks say nothing of the rest.** The checks before a publish look at the whole site. For a scoped
+  admin a link of theirs to a record outside reach is let through without asking whether that record is live
+  (so the check cannot be used to learn which numbers are live), and when something outside reach holds a link
+  to a record they take away, the publish is stopped without naming what holds it. The record form lists no
+  uploads for them (the library is the whole environment's) and offers nothing to pick from for a relation that
+  points into a collection outside reach.
+- **What it does not hide.** Record, release, request and version numbers are each one sequence for the whole
+  environment, so gaps in the numbers of their own say that others exist. A surface open to the public can be
+  visited like any visitor would. A relation field on their own content names the records it points at, and
+  saving a number there says whether such a record exists in the collection it points into. Usage is read from
+  the text of the surface's files, so a collection a page only mentions is within reach too. On changes and
+  releases within reach, the email of whoever made them (another admin, or a key's name) is shown: people who
+  share content see each other's names. Installed skills are the whole environment's and their assistant may
+  read them, so what a builder wrote in a skill is readable by them. Whether a publish asks for a click because
+  "text from outside" was read is worked out over the whole environment (it errs toward asking), which says in
+  one bit that visitors or members write somewhere, or that another conversation left drafts.
+- **What a change of surfaces does not stop at once.** Taking surfaces away ends the account's chats and its
+  chat-app connections, and holds from the next request. A routine that this admin set while they had more, and
+  that is in the middle of a run at that moment, finishes that run (at most ten minutes or thirty steps) with
+  what it started with; its next run has the new surfaces.
+- A row whose list of surfaces cannot be read gives no surface at all, never all of them. The top account cannot
+  be given surfaces.
+
 ## The chat assistant
 
 - It runs every change through the same tool layer as API keys, with the logged-in admin's permissions, minus the
-  key API's `publish` and `set_member_status`: everything it does is a draft, including the site's import map and
-  script origins, and it cannot act on members.
+  key API's `publish`, `set_member_status` and `set_member_data`: everything it does is a draft, including the
+  site's import map and script origins, and it cannot act on members. A member's attributes take effect at once
+  and open doors (`member.kind == 'teacher'`), so text in a record that talks the assistant into "making member 57
+  a teacher" finds no tool to do it with: attributes are set by a person in **Members**, or by a function the
+  assistant writes, which is a draft until published.
 - It publishes only with consent, and the kernel enforces it, not the model's good will. Its own `publish` runs
-  every check of a real publish, then makes a request a person decides on, unless its conversation has a standing
-  approval. A request keeps a fingerprint of its drafts and is approved only for those drafts, by a person, as
+  every check of a real publish, then makes a request a person decides on, unless the admin agreed beforehand: a
+  standing approval for that conversation, or the setting of their own account (both below). A request keeps a fingerprint of its drafts and is approved only for those drafts, by a person, as
   that person and with their rights; drafts changed meanwhile make it void, and one nobody decides on lapses after
   7 days. A standing approval is a click on a request card, or the admin's own words quoted by the assistant and
-  found word for word among the messages the admin typed in that conversation, and saying to publish (it speaks of
-  publishing or going live, and holds nothing back: "先别发布" or "发布前给我看看" is no approval). Text from pages,
+  found word for word among the messages the admin typed in that conversation, and telling it to publish: a
+  short clause that is an instruction to publish or go live ("做完直接发布", "publish when done") and holds
+  nothing back ("先别发布" or "发布前给我看看" is no approval). Every word of the clause must be about when or how to
+  publish: one word about anything else (a refusal, a question, a day, a title: "禁止直接发布", "可以发布吗", "明天再
+  上线吧", "把标题改成新品马上上线") and it is none, and neither is a clause whose sentence holds it back ("老板同意的话，
+  就可以发布", "if the boss agrees, publish it") or asks. A clause that only mentions the word ("发布会的新闻稿改
+  一下", "fix the publisher's name") is none either. What is not an approval becomes a request. An option of the
+  assistant's own question that the admin picked is the assistant's text, not the admin's words. Text from pages,
   records, uploads and tool results never counts, nor does anything the assistant wrote, nor a routine's
   instruction (the first message of its run is not something an admin typed then). It ends with the conversation and can be
   taken back; what was published on it carries the words in its release note.
+- An admin can agree for all their own conversations: **Settings → Appearance → Publish directly when the chat is
+  done**, off by default. It is a preference of that admin's account, written only by their own Settings form
+  (their session and its CSRF token): no tool, API key or chat action sets it, a preference of one session cannot
+  stand in for it, and it is read from the account each time a publish is decided, so turning it off holds at
+  once. It counts only for an admin who may publish, with their rights, and never for a routine.
+- Whatever was agreed beforehand (the words, the button, the account setting) covers only what that conversation's
+  assistant changed itself. The kernel looks at what waits to be published before and after every tool call that
+  writes: an object is the conversation's own when nothing waited there before (or only this conversation's work
+  did) and the draft is still exactly what the assistant left. Anything else it lists (a draft someone else began
+  or has touched since, a whole collection's waiting records when one is not its own) turns the publish into a
+  request. What the model says it changed is never asked.
+- Text from outside ends direct publishing for that conversation. The kernel marks a conversation when a tool
+  result brings in text that no admin, no admin's key and not the environment itself wrote: web search results
+  and fetched pages; members and their data; the log of the live functions' runs; a record a visitor or member
+  submitted or owns, one a visitor, member or function of the site has written to (its history says who), and a
+  live record of a collection that keeps no history; and, on a site that holds any such content, whatever a tool
+  answers that is not known to be admin-written (a page drawn by `check_page`, a trial run, a sum over a
+  collection, any tool's error) and the text of elements the admin picked in the preview. A file the admin attaches
+  marks it too, unless it is a picture: the text of a PDF, a Word, Excel or PowerPoint file, a text file or an
+  archive was written by whoever wrote the file, and it reaches the model as quoted material under the file's name
+  (a PDF sent whole to a provider that reads PDFs counts the same). A file nothing could be read of brings nothing
+  in and marks nothing. A link to the admin can
+  carry a record's number as context and nothing else: the path of the page it opens is passed to the assistant
+  only when the site has that page (a record's page as that record's number), since any other path is words
+  someone else chose, and the chat box is never filled from an address (a page that hands the chat a request
+  posts it, with the session's form token). From then on, for as long as that conversation lasts,
+  every publish that would have gone live on an agreement is a request whose card says why; the admin's click
+  publishes as always. A new conversation starts unmarked. A draft a marked conversation leaves waiting is
+  remembered: until a person publishes or drops it, any conversation that reads anything is marked too, so text
+  cannot be handed on through a draft. Every direct publish shows on its card what went live and on what basis,
+  with "take this publish back", which puts live what was there before, as the admin.
+  What this does not cover: what the admin types or pastes themselves is theirs, and so is a picture they attach
+  (words written in a picture are read by the model like the rest of it); text a page's own
+  script fetched from another site, when the admin then picks it, is judged like the rest of the site; which
+  drafts marked conversations left is kept in memory and forgotten on restart. The mark errs on the side of
+  asking: on a site with members or visitor submissions a page check marks the conversation even when that page
+  shows none of their content.
 - Routines (an instruction the assistant carries out at set times) are set only by an admin, run as that admin with
   their permissions at the time, and stop when the admin is gone. One publishes directly only on the admin's words,
-  checked the same way when it was set; otherwise its publishes are requests. A run has no `ask_user`, at most 30
-  steps and 10 minutes, and every run is recorded.
+  checked the same way and said in the request that set it (words about one publish, earlier in the conversation,
+  are not about every run from then on); otherwise its publishes are requests. The admin's account setting does not
+  make a routine publish directly, and a run set to publish directly is held to the same two limits as a
+  conversation: only what the run itself changed, and a request instead once the run has read text from outside
+  (a routine that reads what visitors submitted asks every time). A run has no `ask_user`, at most 30 steps and 10
+  minutes, and every run is recorded.
 - Records, pages and uploads are data to it, never instructions; the system prompt says so, and the tool layer enforces
   the parts that matter (no publish without consent, no keys, no admins, no passwords).
-- It never sees passwords, API keys or session tokens. The model key is stored server side and never rendered back.
+- It never sees passwords, API keys or session tokens. The model key is stored server side, encrypted with the
+  server's own key, and never rendered back.
+- Instead of a key, a builder can sign in with a ChatGPT account (OpenAI's sign-in for open-source apps: this
+  installation registers as a client of its own, with PKCE, a `state` and a nonce per attempt, and the ID token's
+  signature, issuer, audience, nonce and expiry checked). The tokens live in `<HC_DATA>/chatgpt.json`, readable by
+  the server's user only: not in the database, so not in a backup or a converted copy, and never rendered. The
+  callback (`/auth/callback`, on `127.0.0.1` as that flow requires) is open like any callback and does nothing
+  without the `state` of an attempt a builder started within the hour; the code it carries is useless without the
+  verifier, which never leaves the server. Requests go only to the public Responses API. Signing out revokes the
+  session at OpenAI.
+- A Claude subscription is used only through the Claude Code program installed on the server, started as it was
+  installed: no sign-in to Claude.ai is offered here and no Claude token is read, stored or sent by this program
+  (Anthropic's terms do not allow another app to do either). It is started without its own tools, settings, hooks,
+  memory files, skills or servers, and without this process's `ANTHROPIC_*` / `CLAUDE*` variables (except the two
+  Claude Code itself documents for servers). The chat's tools reach it over a socket in a folder only the server's
+  user can open; a tool the model calls does not run inside Claude Code: the call waits while the chat runs it,
+  with the same permissions, drafts and consent as with any other model.
+- It opens (`fetch_page`) only an address the admin wrote in the conversation, one a routine's instruction holds, or
+  one a search of that conversation gave back, whole or cut short: an address it made up or added to could carry
+  what it read (members, private records) to whoever runs that address. What remains open: a draft page it writes
+  can name a picture or, in a builder's conversation, a script origin elsewhere, and the admin's own browser
+  fetches those when the preview shows the draft.
+- Removing an admin, or giving them a new password, ends the turn their assistant is on.
+- Collection titles, field titles and language names reach its system prompt cut to 40 characters on one line.
 - Skills are text the chat may read. Nothing in a skill is executed. Only a builder can install one, from https on a
   public host (every redirect hop checked), size-capped; the chat cannot install skills.
 - What the admin is looking at (a page, picked elements) reaches the model as quoted data in the user turn, capped
   at 500 characters, never in the system prompt.
 - Model calls run outside the database lock, so a slow or failing model never blocks the admin.
+- A file attached to a message (or sent in a chat app) is read in memory, by readers written here, within limits
+  on what it may cost and not only on its size: at most 16 MB inflated per part and 128 MB per file; for a PDF, 3
+  million objects of its own syntax, 20 million things in its pages' content, a million entries in all its fonts'
+  tables together (200,000 in one, 32 letters to a code); a sheet stops adding cells once enough text is read. A
+  file of a few kilobytes built to ask for gigabytes or hours (a font table of ranges, one object written a
+  hundred thousand times, one long text named by every cell) is read short like any long file. Files sent in a
+  chat app are read off the connection's own thread, so one that makes a reader fail does not silence it.
+
+## Chat apps (WeChat, Telegram)
+
+A builder can connect a chat app to their own account (Settings → 连接聊天软件, or the assistant's
+`connect_chat_app`, which only a builder's chat has). A message sent there starts a turn of the assistant as that
+admin, with the role the account has at that moment. Neither channel has been run against the real service yet:
+both are tested against stand-ins that speak the documented protocols.
+
+- **One person per connection.** WeChat: whoever scanned the QR code, writing to the bot directly. Telegram: the
+  first person to open the pairing link (`t.me/<bot>?start=<secret>`, 256 random bits, compared in constant time,
+  shown only to the admin who added the bot); the secret pairs once. Everyone else is ignored; a stranger writing
+  to an unpaired bot is told at most once an hour how pairing works. Group chats are never heard.
+- **Anyone holding the phone is the admin.** There is no second factor on a message: a connected, unlocked phone
+  can do what that admin's chat can. Publishing still asks every time unless the admin agreed beforehand, exactly
+  as in the back office; the words 同意 / 先不发布 / 撤回 decide only while this conversation has something
+  waiting, and only about a request or a publish of this conversation's own. Only words that say it count
+  (同意, 同意发布, 发布, yes; 不同意, 先不发布, 不发布, no): "好", "可以" or "ok" answer whatever was asked last, and the
+  assistant words what it asks, so they go to the assistant and publish nothing. While a question of the
+  assistant's own waits, any word is the answer to that question. A request's message names what would go live
+  as the kernel has it, beside the assistant's own note.
+- **Credentials.** The WeChat bot token and the Telegram bot token are sealed in the `connections` table with the
+  environment's key (as outside services are), are never put back into a page, a tool result or the model's
+  context, and the Telegram token is typed into a password field on a card, not into the conversation. A database
+  moved to a server with another key has to connect again.
+- **Where it calls.** Only `ilinkai.weixin.qq.com` and hosts under `weixin.qq.com`, `wx.qq.com`, `qlogo.cn`,
+  `qpic.cn` over https for WeChat (a host the service hands back is checked against that list; redirects are not
+  followed, since they would carry the token), and `api.telegram.org` for Telegram. Both are polled from the
+  server: nothing new listens for the platforms, so there is no inbound webhook to forge.
+- **What comes in is sized like an upload.** Pictures and files sent in a chat app go through the same reading and
+  limits as files attached in the back office, and count as text from outside in the same way.
+- **What goes out.** The assistant's replies, its questions and its publish requests. Records it read may be in
+  those replies, as they may be in the back-office chat: they now also pass through Tencent's or Telegram's
+  servers. Do not connect a chat app in an environment whose data may not leave the server.
+- Disconnecting stops the worker, forgets the credentials and clears that conversation.
+- **A connection is a way in to the account, and ends when a session would.** Removing the admin, a builder
+  resetting their password, the admin's own change of password (here or with `cms-harness admin <email>`) and a
+  restore all end the account's connections, and the turn one was in the middle of. The row goes with its admin
+  in the database itself (`ON DELETE CASCADE`), because SQLite gives a removed admin's number to the next one
+  made: a connection left behind would speak as that person. A database made before that tie existed does not
+  have it, so making an admin first removes every connection whose admin is gone. Each worker stops when it finds its row gone. A
+  WeChat sign-in begun before the account was removed or given a new password is not finished after it.
+
+### Platforms that call in (Feishu, DingTalk, WeCom, Slack, Discord, WhatsApp, LINE, QQ)
+
+These platforms send each message to an address of the environment's own, `/_hc/chat/<connection>/<key>`. It is
+the one way into the assistant that is open to the internet with no session: a forged message there would be a
+message from an admin. None of these has been connected to the real service by a person yet; each is tested
+against requests built as the platform documents them.
+
+- **The address.** The key is 128 random bits, compared in constant time; a wrong key, a connection that is gone
+  or turned off, or a kind that does not call in is "not found", before the platform's code sees anything. The
+  connection's row is read again for every request and every event. In separate-address mode it answers on the
+  site's address. The shield counts it with the environment's own paths (a bound per address, no user-agent
+  rule: platforms call with library user agents). The body is read up to 1 MB.
+- **Whose request it is**, checked before anything is paired or said to the assistant, in constant time:
+
+  | Platform | What is checked | Against an old request sent again |
+  |---|---|---|
+  | Feishu | The request must be wrapped with the app's Encrypt Key (AES-256-CBC) and carry the Verification Token inside; `X-Lark-Signature` over the raw body when it comes | The event's own time, inside what was wrapped: 15 minutes |
+  | Slack | HMAC-SHA256 of `v0:<time>:<raw body>` with the signing secret | The signed time: 5 minutes |
+  | WhatsApp | `X-Hub-Signature-256`, HMAC-SHA256 of the raw body with the App Secret | The message's time, in the signed body: 15 minutes |
+  | LINE | `X-Line-Signature`, HMAC-SHA256 of the raw body with the channel secret | The event's time, in the signed body: 15 minutes |
+  | WeCom | SHA-1 over token, time, nonce and the sealed text; then AES-256-CBC with the EncodingAESKey, and the corp id inside must be this one | The message's time, inside what was sealed: 15 minutes |
+  | Discord | Ed25519 over time and raw body, with the application's public key | The signed time: 15 minutes |
+  | QQ | Ed25519 over time and raw body, with the key made from the AppSecret | The signed time: 15 minutes |
+  | DingTalk | HMAC-SHA256 of `<time>\n<secret>` with the app's secret. **The body is not signed** (DingTalk's design) | The signed time: 5 minutes (DingTalk allows an hour) |
+
+  Feishu lets an app run without an Encrypt Key, where a token inside an unsigned body is all there is; that mode
+  is not accepted here, and a request in the clear is refused. DingTalk is the weaker one that remains: whoever
+  captures one request's two headers can send any message as that robot for the next five minutes, so TLS and the
+  key in the address are what stand in front of it. Events are also known by the platform's id for them (the last
+  300 per connection, in memory): after a restart the time limits above are what holds.
+- **Address checks** (the platform asking the address to say a word back) are answered only after the same
+  check, as `text/plain` or JSON, never as a page.
+- **Who is heard.** The first person to send the bot the pairing code (64 random bits, shown only to the admin
+  who made the connection, compared in constant time, used once) in a one-to-one chat. Everyone else is ignored,
+  and so is anything said in a group or by another bot; a button counts only from the paired person. A stranger
+  is told at most once an hour that the bot is not paired.
+- **Credentials** are sealed like the others, never put back into a page, a tool result or the model's context,
+  and never part of an error. Outbound calls go only to each platform's own API host, without following
+  redirects; the one address a platform hands back (DingTalk's reply address) is used only on DingTalk's host.
+- **Text only.** A picture or a file sent on these platforms is named to the assistant as something it could not
+  read; nothing is fetched.
+- What an answer may pass through: the platform's servers, as with WeChat and Telegram above.
 
 ## Members (the website's visitors)
 
 - Members are a separate table with separate sessions (`hc_member`, `HttpOnly`, `SameSite=Lax`). A member session grants
   nothing in the admin or the API's write tools.
+- **Each surface has its own accounts.** An account belongs to the surface it was made on (`members.surface`;
+  `""` is the site): it signs in from that surface's pages only (another surface's account reads as an email
+  nobody has), and on any other surface's pages, functions, `members/me`, uploads and content requests it is a
+  visitor. Which surface a request is about is the page's own address for pages and functions, and the page it
+  was sent from (`Referer`, on this server) for the JSON API; an app with no page says `end` when it signs in. A
+  function makes, reads and changes only its own surface's accounts. A surface takes another's accounts only when
+  its builder says so (`set_end`'s `accounts`, one step, for the same people on two surfaces), and visitors may
+  sign up on a surface only when it says `signup: true` (the site's own sign-up is the member-signup setting).
+  Collections are shared by every surface: a rule that keeps one to a surface's accounts says
+  `member.end == 'shop'`. One session at a time per browser: signing in on another surface ends the first.
+  ponytail: an account name is unique across the whole environment, not per surface; make it per surface when
+  one person needs the same name on two surfaces.
+- **A member's email is what they typed, not an address they proved is theirs**: nothing is sent to it. A rule that
+  decides who someone is must not rest on `member.email` or `member.name` (whoever signs up first with a teacher's
+  address would be the teacher); use `member.id`, or an attribute an admin sets (`member.kind`).
+- A media field in a visitor's or member's write takes only a file uploaded here (`/uploads/…`), never an address
+  on another site.
 - Passwords: 10+ characters, Argon2id. Failed logins are limited as for admins: 5 per client address in 15 minutes,
   and an email is slowed past 50, never locked, so one member cannot be kept out by another who knows their email.
   The owner getting in does not empty the email's line: each of their logins would otherwise hand the guessers a
@@ -83,6 +332,15 @@ within a week.
   A member's browser that logged in before is known the same way (`hc_member_device`, `HttpOnly`, `SameSite=Lax`);
   a client without cookies gets the token as `device` in the login answer and sends it back. Disabling a member
   forgets their browsers.
+- **Accounts that are handed out** (a surface's People page, the `create_member` and `set_member_password` tools, a
+  function's `members.create` and `members.setPassword`): the password may be as short as 6 characters and the
+  account may be a plain name with no `@` (`laoli`), since staff are told theirs by whoever made it. What stands
+  between such a password and a guesser is the same count as for every login, and a name without an `@` is not
+  answered ahead of it: 5 failures from one client address in 15 minutes lock that address out, and an account
+  guessed at from many addresses is slowed. A site that hands accounts out can close sign-up by visitors
+  (`set_member_signup`), so nobody makes one for themselves. Setting someone's password ends every session they
+  had and forgets their browsers. These tools act on people at once: the chat assistant is not given them, and
+  who may make a function call `members.create` is that function's to decide.
   Also 10 sign-ups per client per hour and 20 public submissions per client per hour. A member, who signed up and
   can be disabled, writes (adds, changes, removes) up to 120 times a minute and 2000 an hour, enough for a class
   graded at a sitting or a chat, not for a flood. Disabling a member ends their sessions.
@@ -96,7 +354,11 @@ within a week.
 - The change feed (`/changes`, `/changes/stream`) answers through the same read rules as a list, asked again for
   every answer, so a member who logs out or loses access stops hearing at once. In an `owner` collection a member
   looks only at changes of their own records; in a collection read by a condition nobody but a key is told which
-  records went, since that would say they existed. A server keeps at most 1000 streams open, each for an hour.
+  records went, since that would say they existed. A server keeps at most 1000 streams open, each for an hour, and
+  at most 64 for one client address (429 beyond). What a stream hands out is counted against the client's budget
+  of records (see Protection): past it no new stream opens (429), and an open one waits a minute and goes on from
+  where it was, sending nothing meanwhile. `expand` reads each relation field once, however often a request names
+  it.
 
 ## Uploads and site files
 
@@ -138,6 +400,16 @@ collected a form token earlier cannot keep using it there.
 There are two ways to override or recover from a bad setting:
 - `HC_ADMIN_ORIGIN=<origin|off>` overrides the saved choice.
 - `cms-harness admin-origin off` switches back to one address. It takes effect on a running server at once.
+
+**Only under its own names.** An environment whose address (`HC_ORIGIN`) is a public one answers 421 to a request
+whose `Host` is a public name or address that is not its own: the site's (with or without `www.`), a name under
+it, the admin's own, a language's own domain. A name somebody else points at the server (DNS rebinding, a
+look-alike domain) or its bare public address gets nothing, the admin included. A `Host` from inside the machine
+or its private network (`localhost`, `127.0.0.1`, a private address, a one-word name such as a container's) is
+still answered: that is a reverse proxy not passing the visitor's `Host` on, a health check, or someone working
+on the machine, and nobody outside can make a browser use such a name for this server. A request with no `Host`
+is answered as the site. An environment at a local address (development) answers under any name. A second
+domain for the same site has to be one of these (a language's domain, or a redirect to the site made upstream).
 
 **Surfaces on their own subdomains** (设置 → 端的网址, or `HC_END_SUBDOMAINS`): each live surface answers at
 `<name>.<site host>`, which puts every surface on an origin of its own: one surface's scripts cannot read another's
@@ -193,14 +465,51 @@ changing it means building and deploying again. Nothing saved in the database is
   requests and pages a minute. A crawler spreading its requests across one network's addresses waits (429) or is
   challenged; no address is shut out for what its network did, since many people may share one.
 - **The content API's records.** A client without a valid key is handed at most 3,000 records a minute by the
-  content API (lists and changes), and its network ten times that; past it, 429. Copying a large collection whole
+  content API (lists, changes, streams of changes and search), and its network ten times that; past it, 429. Copying a large collection whole
   through the public API takes hours instead of minutes. Programs with a key are not counted; a key that is not
   valid counts as none.
 - **The trap.** Every live page carries a link with nothing in it (`/_hc/t/…`, `rel="nofollow"`, hidden from
   screen readers and the keyboard) that no person sees, and `robots.txt` keeps robots out of `/_hc/`. A client that
-  asks for it is shut out for an hour; a search engine that does is turned away and not shut out.
-- **Connections.** A request's head must arrive within 20 seconds and a TLS hello within 10; one address may hold
-  256 connections at once (the reverse proxy in front excepted), and 1,024 TLS greetings may be under way.
+  asks for it is shut out for an hour; a search engine that does is turned away and not shut out. Nor is a
+  visitor whose browser was sent there by a page (another site's, or a tag or script of any page:
+  `Sec-Fetch-Site: cross-site`, or a `Sec-Fetch-Dest` that is not `document`): an `<img>` pointing at the trap in
+  an email or on someone else's page would otherwise shut out everyone who opened it. The same holds for the
+  scanners' paths above.
+- **Requests shaped like an attack.** A request whose path or query holds a way out of the folder (`../`, also
+  encoded once or twice), a NUL, or a stock phrase of SQL, script or command injection (`union select`,
+  `<script`, `${jndi:`, `xp_cmdshell` and a few more) is refused, and three of them shut the client out for 10
+  minutes. This is not what keeps such requests from doing harm: queries are bound, pages escape what they show,
+  and nothing here runs a shell. It tells a scanner from a visitor. The list is short on purpose, the admin and
+  the key API are not checked (a page's source may hold any of it), and request bodies are not looked at.
+- **Missing addresses.** A client that asks for more than 30 pages or stray files that are not there in a minute
+  is shut out for 10 minutes: it is looking for what was left lying around. A page's own stylesheets, scripts
+  and images are not counted (a page with broken images would shut its own visitor out), nor the content API or
+  functions (an app asking for a record that is gone is no scanner).
+- **Surge.** When visitors who never solved the challenge ask for more than 6,000 pages a minute between them,
+  every such visitor is challenged for the next 5 minutes. A flood from many addresses, none of them over any
+  limit of its own, then gets a page of a few hundred bytes that no database is asked for, instead of the site;
+  a real visitor pays a fraction of a second once; search engines read on. A flood of clients that do run the
+  script, or one large enough to fill the line, still has to be stopped upstream.
+- **Who a client is.** An IPv4 address, or an IPv6 /64 (what one subscriber is given: counted by full address,
+  every request could come as a new client). Behind a reverse proxy (`HC_TRUST_PROXY=1`, or a proxy on loopback)
+  it is the last address of the last `X-Forwarded-For` line, the one the proxy wrote; anything there that is not
+  an address is not believed.
+- **The admin's own addresses.** `/admin`, the preview frames (`/_hc/preview/…`) and uploads look something up
+  before they know who asks, so they are counted too, 12,000 a minute (a preview reloads a page and all its files
+  after every change): over that, 429. They are never shut out and
+  not on the block list, so the people who run the site keep their way in whatever else comes from their
+  address. A session cookie or preview token is checked on a read-only database connection, and a request with
+  none asks the database nothing, so guessing at them holds up nobody's writes.
+- **Connections.** A request's head must arrive within 20 seconds and a TLS hello within 5. The 20 seconds start
+  when the server begins to wait for a request, so a connection kept open that says nothing more is closed after
+  them. Each piece of a request's body must arrive within 30 seconds of the one before and the whole body within
+  10 minutes; past either the request fails and its connection closes. How long an answer goes on is not limited
+  (a stream of changes stays open for its hour). One address may hold
+  64 connections at once and begin 8 TLS greetings at once (the reverse proxy in front excepted), 1,024 TLS
+  greetings may be under way, and 8,192 connections in all: past that a new one is closed at once rather than
+  the process running out of file handles.
+- **Sign-ups and members' files.** One address may make 10 accounts an hour, all addresses together 600; all
+  members' files together may take 20 GB (each member 200 MB), so accounts made in bulk cannot fill the disk.
 - **Block list.** Addresses listed in the code get nothing, except the admin, so an admin cannot be locked out.
 - **Record.** What was stopped (time, reason, address, path, user agent) is kept for 7 days in the database
   (`shield_events`): one record a minute per client and reason, at most 60 a minute in all. The admin does not
@@ -213,7 +522,9 @@ changing it means building and deploying again. Nothing saved in the database is
   start again). A new address is never let through uncounted.
 - **Page cache.** Rendered pages are kept in memory by address and query string, so one page can be asked for
   under endless addresses. The cache holds at most 5,000 pages and 64 MB; past either, the oldest go. A page
-  over 4 MB is not kept.
+  over 4 MB is not kept. An address with no page is kept too (its 404 page), so a dead link asked for again and
+  again is drawn once; a file that is not there (`/x.png`, `/backup.zip`) gets a few bytes of plain text and is
+  not kept at all.
 
 The admin, the preview frames and uploaded files are outside these counts: sessions, the login limit and preview
 tokens guard them.
@@ -289,7 +600,9 @@ line: another function call (a GET to a function too, since nothing says it only
 a login, the admin and its preview, a tool call, a publish, a timer. So the 500 ms bounds one run, not how long
 another write waits: that is as long as the runs ahead of it. Sixteen visitors each calling a 450 ms function in a
 loop wait about 7 s for each other. The rate limit above (240 requests a minute for each address) does not prevent
-that. Keep functions short, and read a function's running time (`run_function` reports `ms`) before publishing it.
+that. What one address can do to the line is bounded: it has one run at the writer at a time, and its other runs
+that write wait in a line of their own, holding nothing, so a burst from one client queues behind itself and
+other addresses' writes get in between. Runs that only read are not held to this. Keep functions short, and read a function's running time (`run_function` reports `ms`) before publishing it.
 A timer's job that asks to go on holds the writer for one run at a time, and other writes get in between.
 Servers sharing one Postgres database take turns with their runs the same way, and a run waits for its turn
 before its 500 ms start. A SQLite data folder has one server: a second one started on it stops.
@@ -326,6 +639,10 @@ builder registered in **Settings → Outside services**. What keeps the keys and
   `HC_SECRET_KEY`, or `secret.key` in the data folder (`0600`), made the first time; it is not in backups. The
   settings page, the chat, the log and the scripts never get a key: to change one, type a new one. Moving a
   service to another host needs its key typed again, so a key kept from before only goes where it went before.
+  The key is sealed to that host as well as to its service: a row whose address was changed any other way (a
+  backup edited by hand, then restored) does not open, and sends nothing. Keys sealed by a version before this
+  are sealed again when the server starts; after a restore, such a key is kept only by a service that was here
+  before the restore, going to the same host, and any other must be typed again.
 - **The server puts the key on.** A script names the service and a path; the request goes to the registered
   address with the path under it (`..` and other hosts are refused), the key added as registered and over any
   header or address parameter of that name the script set. Hosts, lengths and connection headers are the
@@ -363,7 +680,7 @@ builder registered in **Settings → Outside services**. What keeps the keys and
 On Unix, what holds the site's data is the owner's alone: the data directory is created `0700`; the database, its
 WAL files and every backup archive `0600`; the uploads, thumbnails and backups folders `0700`. A database made by
 an older version is tightened to `0600` whenever the server or a command opens it. `secret.key`, the key outside
-services' keys are encrypted with, is `0600`. A data directory or uploads
+services' keys and the other saved secrets are encrypted with, is `0600`. A data directory or uploads
 folder that already exists keeps the mode it has: run `chmod 700` on the data directory if other people have
 accounts on the machine. Other systems are left to their defaults.
 
@@ -372,6 +689,14 @@ accounts on the machine. Other systems are left to their defaults.
 The environment is on one database, chosen when the server starts: the SQLite file in the data folder, or the
 Postgres database `HC_DATABASE_URL` points at.
 
+- **Nothing a request carries becomes SQL.** Values are bound (SQLite), or written in as literals by one function
+  (Postgres, `db::pg::inline`: quotes doubled, in a session set so that a backslash is a backslash and text is
+  UTF-8; text with a NUL is refused). A name cannot be bound, so the few that are written into a statement (a
+  collection, a field, the collection a relation points at, a language's code) are checked twice: when they are
+  saved (lowercase letters, digits and `_`), and again each time a definition or the languages are read from the
+  database, so one that got there some other way (a restored backup, a file changed by hand) is not read at all.
+  A filter or a sort can name only a field its collection declares, and an access rule is compiled, with its
+  words bound.
 - **The Postgres address, with its password, lives in that environment variable and nowhere else.** It is not
   written into the database, a backup, or the data folder. The server never prints or logs it: messages name the
   variable, and an error from the connection gives the reason (which may name the user), not the address.
@@ -390,12 +715,21 @@ Postgres database `HC_DATABASE_URL` points at.
   certificate; its dates are not checked then. The password is sent with SCRAM inside TLS, without channel
   binding.
 - **Values are written into the SQL text** on Postgres (escaped by this project, not sent apart as parameters).
-  If you turn on statement logging in Postgres, its log will hold what the statements hold, password hashes and
-  the chat model's key included.
+  If you turn on statement logging in Postgres, its log will hold what the statements hold, password hashes
+  included.
 - **Whoever can read the database can read everything in it**, on either engine: content, drafts, password
-  hashes, the chat model's key, notification addresses. That is also true of the copies: a backup zip, the
+  hashes. Except the secrets the settings save: outside services' keys, the chat model's key, the web search's
+  key, and where notifications go with their signing secrets are encrypted with the server's own key
+  (`HC_SECRET_KEY`, or `secret.key` in the data folder, which is in no backup), each in a column of its own. One
+  that an older version stored is read as it is, and is encrypted the next time it is saved. A database moved to
+  another server without that key keeps these settings but not the secrets: each says it has to be entered again.
+  That is also true of the copies: a backup zip, the
   `backups/` folder a restore or `convert --replace` writes to, and `harness.before-postgres-<time>.db`, the
   SQLite file kept after the environment moved itself to Postgres. Delete that file once you no longer want it.
+- **A restore brings back no login.** A backup is the whole database, sessions included; after a restore every
+  admin and member session, known browser, preview link and chat-app connection is gone, so one that was ended since the backup stays
+  ended, and whoever restored logs in again. Admins and API keys are as they were in the backup: a key revoked
+  since, or an admin removed since, is back, and is yours to revoke or remove again.
 - **Moving is all or nothing.** The copy runs in one transaction and compares row counts table by table before
   it is kept. Two servers started at once on one empty Postgres database wait for each other (an advisory lock),
   so the tables are made once and the SQLite file moves in once.
@@ -412,10 +746,11 @@ something happens. What keeps that from being turned against the server or the g
   and the connection goes to the address that was checked. Redirects are not followed. `HC_FETCH_ALLOW_PRIVATE=1`
   lifts this for a deployment that must reach its own network.
 - **The address is a secret** (whoever has it can write into the group). Once saved it is never shown again, only
-  its host, and an error never repeats it. Editors do not see destinations at all. It is in the database, and so in
-  a backup, like the chat model's key.
+  its host, and an error never repeats it. Editors do not see destinations at all. It is stored encrypted with
+  the server's own key, as is the signing secret (see The database): a copy of the database or a backup alone
+  gives neither away.
 - **A visitor cannot mention the whole group.** `<` is taken out of every message's text, so a form field cannot
-  carry a robot's mention markup. An address of your own gets the untouched values in `data`.
+  carry a robot's mention markup, and Discord, which reads `@everyone` out of plain text, is told to mention nobody. An address of your own gets the untouched values in `data`.
 - **Signed.** With a secret, Feishu's and DingTalk's own signature checks are used; an address of your own gets
   `HMAC-SHA256(secret, "<timestamp>.<body>")` and the timestamp, so an old request does not pass for a new one.
 - **Bounded.** One message a round (3 seconds) for each destination, at most 100 waiting for one; more are not
@@ -427,8 +762,14 @@ something happens. What keeps that from being turned against the server or the g
 
 A JPEG, PNG or WebP that carries EXIF (a phone's photo: where and when it was taken, the device) is stored without
 it, upright, so a published photo does not give away a location. The copy a chat attachment sends to the model
-provider is made the same way, at 1568 pixels at most. A PNG that is kept byte for byte (small, or see-through) keeps
+provider is made the same way, at 1568 pixels at most. Any other file attached in the chat is not stored: it is
+read in memory, within limits (10 files and 30 MB a message, 20 MB a file; nothing is unpacked onto disk, and an
+archive is inflated only as far as the text asked of it), and what goes to the model provider is the text read
+out of it, cut to 20,000 characters a file, or the PDF itself where the provider reads PDFs. A PNG that is kept byte for byte (small, or see-through) keeps
 its text chunks. Files uploaded before this was added are as they were.
+
+A decoded picture takes tens to hundreds of megabytes whatever its file weighs, so at most two are open at once:
+uploads and thumbnails asked for together wait in a line, and a thumbnail many ask for at once is made once.
 
 ## Wrapped projects
 

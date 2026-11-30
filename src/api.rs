@@ -33,8 +33,8 @@ pub fn router(app: Shared) -> Router {
         .with_state(app.clone())
         .merge(crate::web::router(app.clone()))
         .layer(axum::middleware::from_fn_with_state(app.clone(), crate::web::guard));
-    // The front door runs before the routes are matched (a layer on a router runs after): on an 端's own address
-    // it moves the request into the 端's folder (`address::plan`).
+    // The front door runs before the routes are matched (a layer on a router runs after): on a surface's own address
+    // it moves the request into the surface's folder (`address::plan`).
     Router::new()
         .fallback_service(routes)
         .layer(axum::middleware::from_fn_with_state(app, crate::web::security_headers))
@@ -61,7 +61,7 @@ async fn list(State(app): State<Shared>, Path(c): Path<String>, Query(p): Params
     read(app, c, None, p, &h, v).await
 }
 
-/// 防护's budget of records for the content API: `got` is refused (429) when it takes `visitor` (who has no key)
+/// the shield's budget of records for the content API: `got` is refused (429) when it takes `visitor` (who has no key)
 /// past what one client may read a minute.
 fn metered(app: &App, visitor: Option<&crate::web::Visitor>, keyed: bool, got: Result<Value, Fail>) -> Result<Value, Fail> {
     let (Ok(v), Some(visitor), false) = (&got, visitor, keyed) else { return got };
@@ -74,36 +74,51 @@ fn metered(app: &App, visitor: Option<&crate::web::Visitor>, keyed: bool, got: R
 
 /// `GET /api/v1/search?q=…&collection=…&limit=…`: published records matching `q` that the caller may read (a key
 /// sees every live collection, a member what members may see, anyone else the public ones).
-async fn search(State(app): State<Shared>, Query(p): Params, h: HeaderMap) -> Response {
+async fn search(State(app): State<Shared>, Query(p): Params, v: Option<Extension<crate::web::Visitor>>, h: HeaderMap) -> Response {
     let get = |k: &str| p.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     let (q, only) = (get("q").unwrap_or_default(), get("collection"));
     let limit = get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(20).clamp(1, 50);
     let key = bearer(&h);
     let token = crate::web::members::session_token(&h);
+    let at = crate::web::members::sent_from(&h);
+    let a = app.clone();
     let done = tokio::task::spawn_blocking(move || {
         // Only reads, on Postgres too: the index is brought up to date by whoever writes (`search::refresh`).
-        let conn = app.read();
-        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref());
+        let conn = a.read();
+        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref(), &at);
         let hits = crate::search::search(&conn, &q, only.as_deref(), viewer, limit)?;
-        let mut items = vec![];
-        for hit in hits {
-            let (Ok(def), Ok(Some(doc))) = (
-                changes::live_def(&conn, &hit.collection),
-                conn.query_row("SELECT published FROM records WHERE id = ?1", [hit.id], |r| r.get::<_, Option<String>>(0)),
-            ) else { continue };
-            let doc: Value = serde_json::from_str(&doc).unwrap_or(Value::Null);
-            let url = crate::routes::url_for(&conn, crate::site::Mode::Live, &def, hit.id, &doc);
-            let mut data = crate::schema::project(&def, &doc);
-            data["id"] = json!(hit.id);
-            items.push(json!({ "collection": hit.collection, "id": hit.id, "url": url, "snippet": hit.snippet, "data": data }));
+        // The records behind the hits and where each lives, read a collection at a time, not a hit at a time.
+        let mut ids: std::collections::BTreeMap<&str, Vec<i64>> = Default::default();
+        for hit in &hits {
+            ids.entry(&hit.collection).or_default().push(hit.id);
         }
+        let mut found = std::collections::HashMap::new();
+        for (collection, ids) in ids {
+            let Ok(def) = changes::live_def(&conn, collection) else { continue };
+            // The search already left out what this viewer may not read.
+            let rows = crate::access::visible_rows(&conn, &def, &crate::access::Scope::All, &ids, true)?;
+            let urls = crate::routes::urls_for_in(&conn, crate::site::Mode::Live, &def, &rows.iter().map(|r| (r.id, &r.raw)).collect::<Vec<_>>(), None);
+            for (row, url) in rows.into_iter().zip(urls) {
+                let mut data = row.doc;
+                data["id"] = json!(row.id);
+                found.insert((collection, row.id), (url, data));
+            }
+        }
+        let items: Vec<Value> = hits
+            .iter()
+            .filter_map(|hit| found.remove(&(hit.collection.as_str(), hit.id)).map(|(url, data)| json!({ "collection": hit.collection, "id": hit.id, "url": url, "snippet": hit.snippet, "data": data })))
+            .collect();
         Ok::<_, String>((viewer, json!({ "items": items })))
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
     match done {
-        Ok((viewer, v)) => {
-            let mut resp = Json(v).into_response();
+        Ok((viewer, found)) => {
+            // Counted like a list: a search is one more way to read a collection out, a page of hits at a time.
+            let mut resp = match metered(&app, v.as_deref(), viewer == crate::access::Viewer::Key, Ok(found)) {
+                Ok(v) => Json(v).into_response(),
+                Err((s, m)) => return error_response(s, m),
+            };
             // Without credentials the answer holds only public content, so any site may read it.
             if viewer == crate::access::Viewer::Anon {
                 resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
@@ -121,17 +136,16 @@ async fn submit(State(app): State<Shared>, Path(c): Path<String>, peer: Option<a
         Ok(Value::Object(o)) => Value::Object(o),
         _ => return error_response(StatusCode::BAD_REQUEST, "请提交一个 JSON 对象，例如 {\"name\": \"小王\"}。".into()),
     };
-    let trust = std::env::var("HC_TRUST_PROXY").is_ok_and(|v| v == "1");
-    let client = crate::web::client_key(&h, peer.map(|axum::Extension(axum::extract::ConnectInfo(a))| a), trust);
+    let client = crate::web::client_key(&h, peer.map(|axum::Extension(axum::extract::ConnectInfo(a))| a), crate::web::trust_proxy());
     let token = crate::web::members::session_token(&h);
+    let at = crate::web::members::sent_from(&h);
     let done = tokio::task::spawn_blocking(move || {
         let conn = app.conn();
-        let who = match crate::access::viewer(&conn, None, token.as_deref()) {
+        let who = match crate::access::viewer(&conn, None, token.as_deref(), &at) {
             crate::access::Viewer::Member(id) => crate::access::Submitter::Member(id),
             _ => crate::access::Submitter::Public(client),
         };
-        let member = match who { crate::access::Submitter::Member(id) => Some(id), _ => None };
-        crate::media::check_sent(&app, &conn, &c, &data, member)?;
+        crate::media::check_sent(&app, &conn, &c, &data)?;
         crate::access::submit(&conn, &c, &data, &who)
     })
     .await;
@@ -164,8 +178,7 @@ async fn change(State(app): State<Shared>, Path((c, id)): Path<(String, String)>
     let data = Value::Object(data);
     let a = app.clone();
     written(app, id, peer, h, move |conn, id, who| {
-        let member = match who { crate::access::Submitter::Member(id) => Some(*id), _ => None };
-        crate::media::check_sent(&a, conn, &c, &data, member).map_err(|e| (crate::access::Refusal::Invalid, e))?;
+        crate::media::check_sent(&a, conn, &c, &data).map_err(|e| (crate::access::Refusal::Invalid, e))?;
         crate::access::update(conn, &c, id, &data, who, expect)
     })
     .await
@@ -184,12 +197,12 @@ async fn written(
     use crate::access::Refusal;
     // The same answer as a record that is not there: ids are whole numbers.
     let id: i64 = id.parse().unwrap_or(-1);
-    let trust = std::env::var("HC_TRUST_PROXY").is_ok_and(|v| v == "1");
-    let client = crate::web::client_key(&h, peer.map(|axum::Extension(axum::extract::ConnectInfo(a))| a), trust);
+    let client = crate::web::client_key(&h, peer.map(|axum::Extension(axum::extract::ConnectInfo(a))| a), crate::web::trust_proxy());
     let token = crate::web::members::session_token(&h);
+    let at = crate::web::members::sent_from(&h);
     let done = tokio::task::spawn_blocking(move || {
         let conn = app.conn();
-        let who = match crate::access::viewer(&conn, None, token.as_deref()) {
+        let who = match crate::access::viewer(&conn, None, token.as_deref(), &at) {
             crate::access::Viewer::Member(id) => crate::access::Submitter::Member(id),
             _ => crate::access::Submitter::Public(client),
         };
@@ -223,11 +236,12 @@ async fn one(State(app): State<Shared>, Path((c, id)): Path<(String, String)>, Q
 async fn read(app: Shared, collection: String, id: Option<i64>, params: Vec<(String, String)>, h: &HeaderMap, visitor: Option<Extension<crate::web::Visitor>>) -> Response {
     let key = bearer(h);
     let token = crate::web::members::session_token(h);
+    let at = crate::web::members::sent_from(h);
     let a = app.clone();
     let done = tokio::task::spawn_blocking(move || {
         // Who is asking (a key, a member's session) is looked up, never written down: a reader's work.
         let conn = a.read();
-        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref());
+        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref(), &at);
         let (public, got) = read_blocking(&conn, &collection, id, &params, viewer);
         (public, got, viewer == crate::access::Viewer::Key)
     })
@@ -295,12 +309,8 @@ fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(Stri
             let more = q.offset + (rows.len() as i64) < total;
             (rows, Some(total), more)
         };
-        let mut items = vec![];
-        for r in rows {
-            let mut item = r.item();
-            expand_item(conn, &def, &mut item, &expand, viewer).map_err(db)?;
-            items.push(item);
-        }
+        let mut items: Vec<Value> = rows.into_iter().map(query::Row::item).collect();
+        expand_items(conn, &def, &mut items, &expand, viewer).map_err(db)?;
         let not_found = |m: String| (StatusCode::NOT_FOUND, m);
         if id.is_some() {
             items.pop().ok_or_else(|| not_found(format!("集合“{name}”里没有已发布的记录 {}。", id.unwrap_or_default())))
@@ -318,8 +328,8 @@ fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(Stri
 /// `GET /api/v1/content/<collection>/changes?after=N`: what changed after `after` (the `cursor` of a list, or of
 /// the last answer), as this reader may see it. Without `after`: nothing yet, and where to start from now.
 async fn changes(State(app): State<Shared>, Path(c): Path<String>, Query(p): Params, v: Option<Extension<crate::web::Visitor>>, h: HeaderMap) -> Response {
-    let (key, token) = (bearer(&h), crate::web::members::session_token(&h));
-    let (public, result, keyed) = follow(app.clone(), c, p, key, token).await;
+    let (key, token, at) = (bearer(&h), crate::web::members::session_token(&h), crate::web::members::sent_from(&h));
+    let (public, result, keyed) = follow(app.clone(), c, p, key, token, at).await;
     let result = metered(&app, v.as_deref(), keyed, result);
     let mut resp = match result {
         Ok(v) => Json(v).into_response(),
@@ -333,10 +343,10 @@ async fn changes(State(app): State<Shared>, Path(c): Path<String>, Query(p): Par
 
 /// `feed_blocking` on the blocking pool, for whoever `key` or `token` say is asking now; and whether that is a
 /// valid key (whose reads are not counted).
-async fn follow(app: Shared, c: String, p: Vec<(String, String)>, key: Option<String>, token: Option<String>) -> (bool, Result<Value, Fail>, bool) {
+async fn follow(app: Shared, c: String, p: Vec<(String, String)>, key: Option<String>, token: Option<String>, at: String) -> (bool, Result<Value, Fail>, bool) {
     tokio::task::spawn_blocking(move || {
         let conn = app.read();
-        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref());
+        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref(), &at);
         let (public, got) = feed_blocking(&conn, &c, &p, viewer);
         (public, got, viewer == crate::access::Viewer::Key)
     })
@@ -392,14 +402,11 @@ fn feed_blocking(conn: &Connection, name: &str, params: &[(String, String)], vie
         let (mut items, mut removed) = (vec![], vec![]);
         for (id, gone) in changed {
             match found.remove(&id).filter(|_| !gone) {
-                Some(row) => {
-                    let mut item = row.item();
-                    expand_item(conn, &def, &mut item, &expand, viewer).map_err(db)?;
-                    items.push(item);
-                }
+                Some(row) => items.push(row.item()),
                 None => removed.push(id),
             }
         }
+        expand_items(conn, &def, &mut items, &expand, viewer).map_err(db)?;
         Ok(json!({ "items": items, "removed": if tells { json!(removed) } else { Value::Null }, "cursor": cursor, "more": more }))
     };
     (public, run())
@@ -408,16 +415,45 @@ fn feed_blocking(conn: &Connection, name: &str, params: &[(String, String)], vie
 /// Live streams open at once, on this server.
 static STREAMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const MAX_STREAMS: usize = 1000;
+/// And how many of them one client may hold (an address, as the shield counts it): as many as the connections an
+/// address may have open, so one client cannot take every slot and a classroom behind one address still fits.
+const MAX_STREAMS_EACH: usize = 64;
+static STREAMS_OF: std::sync::Mutex<std::collections::BTreeMap<String, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// How often a stream looks for changes, and how long one stays open before the browser is made to come again.
 const STREAM_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 const STREAM_LIFE: std::time::Duration = std::time::Duration::from_secs(3600);
+/// How long a stream that has used up its client's budget of records waits before it hands out more: the shield's
+/// minute.
+const STREAM_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// One of `STREAMS`, given back when the stream ends.
-struct Slot;
+struct Slot(String);
+
+impl Slot {
+    /// A slot for `client`, unless the server or the client has none left.
+    fn take(client: String) -> Option<Slot> {
+        use std::sync::atomic::Ordering;
+        let mut each = STREAMS_OF.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = each.get(&client).copied().unwrap_or(0);
+        if mine >= MAX_STREAMS_EACH || STREAMS.load(Ordering::Relaxed) >= MAX_STREAMS {
+            return None;
+        }
+        STREAMS.fetch_add(1, Ordering::Relaxed);
+        each.insert(client.clone(), mine + 1);
+        Some(Slot(client))
+    }
+}
 
 impl Drop for Slot {
     fn drop(&mut self) {
         STREAMS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        let mut each = STREAMS_OF.lock().unwrap_or_else(|e| e.into_inner());
+        match each.get_mut(&self.0) {
+            Some(n) if *n > 1 => *n -= 1,
+            _ => {
+                each.remove(&self.0);
+            }
+        }
     }
 }
 
@@ -428,7 +464,20 @@ struct Following {
     hurry: bool,
     done: bool,
     started: std::time::Instant,
+    /// How many times this server had written when the stream last looked for itself (`Cache::writes`).
+    writes: u64,
     _slot: Slot,
+}
+
+/// Where the feed is now, as this server last read it: one look serves every stream that asks within
+/// `cache::FRESH`, so a thousand streams with nothing to say cost a few queries a second between them, not a
+/// thousand. `None` when it could not be read.
+async fn feed_now(app: &Shared, writes: u64) -> Option<i64> {
+    if let Some(at) = app.feed_at.fresh(writes) {
+        return Some(at);
+    }
+    let a = app.clone();
+    tokio::task::spawn_blocking(move || a.feed_at.get(writes, || crate::feed::cursor(&a.read()).ok()).map(|(at, _)| at)).await.ok().flatten()
 }
 
 /// `GET /api/v1/content/<collection>/changes/stream`: the answers of `changes` as server-sent events, for as long
@@ -436,34 +485,39 @@ struct Following {
 /// time something this reader sees changed. Each event's id is its cursor, so a browser that reconnects goes on
 /// from where it was (`Last-Event-ID`). Who is asking is looked up again for every answer: a member who logged
 /// out, or whose access went, gets an `error` event and the stream ends.
-// ponytail: each stream asks the database once a second; have one watcher per server wake the streams of a
-// collection that changed if thousands are ever open at once.
-async fn stream(State(app): State<Shared>, Path(c): Path<String>, Query(mut p): Params, h: HeaderMap) -> Response {
+///
+/// A stream looks for itself only when there may be something to see: the feed moved past its cursor (`feed_now`,
+/// one look shared by all the streams), or this server wrote since it last looked (a logout is such a write).
+/// What it hands out is counted by the shield as a list's records are; past the budget it waits (`STREAM_HOLD`)
+/// and goes on from where it was.
+// ponytail: a member logged out through another server on the same database keeps an idle stream (and is sent
+// nothing) until the next change or this server's next write; look again every so often if that ever matters.
+async fn stream(State(app): State<Shared>, Path(c): Path<String>, Query(mut p): Params, peer: Peer, h: HeaderMap) -> Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
     use futures_util::StreamExt;
-    use std::sync::atomic::Ordering;
-    if STREAMS.fetch_add(1, Ordering::Relaxed) >= MAX_STREAMS {
-        STREAMS.fetch_sub(1, Ordering::Relaxed);
-        let mut resp = error_response(StatusCode::SERVICE_UNAVAILABLE, "现在开着的实时连接太多了：过一会儿再连，或者用 changes 定时来取。".into());
+    let client = crate::web::client_key(&h, peer.map(|axum::Extension(axum::extract::ConnectInfo(a))| a), crate::web::trust_proxy());
+    let Some(slot) = Slot::take(client.clone()) else {
+        let mut resp = error_response(StatusCode::TOO_MANY_REQUESTS, "现在开着的实时连接太多了：过一会儿再连，或者用 changes 定时来取。".into());
         resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
         return resp;
-    }
-    let slot = Slot;
+    };
     if let Some(at) = h.get("last-event-id").and_then(|v| v.to_str().ok()).filter(|v| v.parse::<i64>().is_ok()) {
         p.retain(|(k, _)| k != "after");
         p.push(("after".into(), at.to_string()));
     }
-    let (key, token) = (bearer(&h), crate::web::members::session_token(&h));
+    let (key, token, at) = (bearer(&h), crate::web::members::session_token(&h), crate::web::members::sent_from(&h));
+    let visitor = crate::web::Visitor(client);
+    let writes = app.cache.writes();
     // The first answer says whether this reader may follow the collection at all, before a stream is opened.
-    let (public, first, _) = follow(app.clone(), c.clone(), p.clone(), key.clone(), token.clone()).await;
-    let first = match first {
+    let (public, first, keyed) = follow(app.clone(), c.clone(), p.clone(), key.clone(), token.clone(), at.clone()).await;
+    let first = match metered(&app, Some(&visitor), keyed, first) {
         Ok(v) => v,
         Err((s, m)) => return error_response(s, m),
     };
     let event = |v: &Value| Event::default().id(v["cursor"].to_string()).data(v.to_string());
-    let start = Following { cursor: first["cursor"].as_i64().unwrap_or(0), hurry: first["more"] == true, done: false, started: std::time::Instant::now(), _slot: slot };
+    let start = Following { cursor: first["cursor"].as_i64().unwrap_or(0), hurry: first["more"] == true, done: false, started: std::time::Instant::now(), writes, _slot: slot };
     let later = futures_util::stream::unfold(start, move |mut f| {
-        let (app, c, mut p, key, token) = (app.clone(), c.clone(), p.clone(), key.clone(), token.clone());
+        let (app, c, mut p, key, token, visitor, at) = (app.clone(), c.clone(), p.clone(), key.clone(), token.clone(), visitor.clone(), at.clone());
         async move {
             p.retain(|(k, _)| k != "after");
             loop {
@@ -473,15 +527,32 @@ async fn stream(State(app): State<Shared>, Path(c): Path<String>, Query(mut p): 
                 if !f.hurry {
                     tokio::time::sleep(STREAM_POLL).await;
                 }
+                // Nothing was written here and the feed is where this stream left it: nothing to look for.
+                let writes = app.cache.writes();
+                if !f.hurry && writes == f.writes && feed_now(&app, writes).await.is_some_and(|at| at <= f.cursor) {
+                    continue;
+                }
+                f.writes = writes;
                 let mut asked = p.clone();
                 asked.push(("after".into(), f.cursor.to_string()));
-                match follow(app.clone(), c.clone(), asked, key.clone(), token.clone()).await.1 {
+                let (_, got, keyed) = follow(app.clone(), c.clone(), asked, key.clone(), token.clone(), at.clone()).await;
+                match got {
                     Ok(v) => {
+                        let news = ["items", "removed"].iter().any(|k| v[k].as_array().is_some_and(|a| !a.is_empty()));
+                        if !news {
+                            f.cursor = v["cursor"].as_i64().unwrap_or(f.cursor);
+                            f.hurry = v["more"] == true;
+                            continue;
+                        }
+                        // Over the budget: held back, the cursor where it was, and asked for again after the wait.
+                        let Ok(v) = metered(&app, Some(&visitor), keyed, Ok(v)) else {
+                            tokio::time::sleep(STREAM_HOLD).await;
+                            f.hurry = true;
+                            continue;
+                        };
                         f.cursor = v["cursor"].as_i64().unwrap_or(f.cursor);
                         f.hurry = v["more"] == true;
-                        if ["items", "removed"].iter().any(|k| v[k].as_array().is_some_and(|a| !a.is_empty())) {
-                            return Some((Ok::<_, std::convert::Infallible>(event(&v)), f));
-                        }
+                        return Some((Ok::<_, std::convert::Infallible>(event(&v)), f));
                     }
                     Err((s, m)) => {
                         f.done = true;
@@ -503,16 +574,22 @@ async fn stream(State(app): State<Shared>, Path(c): Path<String>, Query(mut p): 
 }
 
 /// Replaces relation values with the target's live record, one level deep: the ones the target collection lets
-/// this viewer read. The rest stay ids.
-fn expand_item(conn: &Connection, def: &crate::schema::CollectionDef, item: &mut Value, expand: &[String], viewer: crate::access::Viewer) -> Result<(), String> {
+/// this viewer read. The rest stay ids. Every item's targets are read together, a relation at a time: a list of a
+/// hundred records asks the database what one record would.
+fn expand_items(conn: &Connection, def: &crate::schema::CollectionDef, items: &mut [Value], expand: &[String], viewer: crate::access::Viewer) -> Result<(), String> {
     for name in expand {
         let Some(target) = def.field(name).and_then(|f| f.target.as_deref()) else { continue };
         let Ok(tdef) = changes::live_def(conn, target) else { continue };
         let Some(scope) = crate::access::read_scope(conn, &tdef, viewer, None)? else { continue };
-        let ids: Vec<i64> = match &item[name] {
-            Value::Array(a) => a.iter().filter_map(Value::as_i64).collect(),
-            v => v.as_i64().into_iter().collect(),
-        };
+        let mut ids: Vec<i64> = items
+            .iter()
+            .flat_map(|item| match &item[name] {
+                Value::Array(a) => a.iter().filter_map(Value::as_i64).collect::<Vec<_>>(),
+                v => v.as_i64().into_iter().collect(),
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
         let found: std::collections::HashMap<i64, Value> = crate::access::visible_rows(conn, &tdef, &scope, &ids, true)?
             .into_iter()
             .map(|r| {
@@ -522,10 +599,12 @@ fn expand_item(conn: &Connection, def: &crate::schema::CollectionDef, item: &mut
             })
             .collect();
         let fetch = |v: &Value| v.as_i64().and_then(|id| found.get(&id).cloned()).unwrap_or_else(|| v.clone());
-        item[name] = match &item[name] {
-            Value::Array(a) => Value::Array(a.iter().map(fetch).collect()),
-            v => fetch(v),
-        };
+        for item in items.iter_mut() {
+            item[name] = match &item[name] {
+                Value::Array(a) => Value::Array(a.iter().map(fetch).collect()),
+                v => fetch(v),
+            };
+        }
     }
     Ok(())
 }
@@ -562,11 +641,12 @@ async fn serve(State(app): State<Shared>, Path(name): Path<String>, Query(p): Pa
 async fn member_file(app: Shared, name: String, h: HeaderMap) -> Response {
     let key = bearer(&h);
     let token = crate::web::members::session_token(&h);
+    let at = crate::web::members::sent_from(&h);
     let found = tokio::task::spawn_blocking(move || {
         // Who is asking and what they may read is looked up, never written: a reader's work.
         let conn = app.read();
         let (owner, bytes, content_type) = media::read_member_file(&app, &conn, &name)?;
-        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref());
+        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref(), &at);
         let open = match viewer {
             crate::access::Viewer::Key => true,
             crate::access::Viewer::Member(id) if id == owner => true,
@@ -725,7 +805,7 @@ async fn site_bundle(State(app): State<Shared>, Query(p): Params, headers: Heade
     }
 }
 
-/// `POST /api/v1/ends/wrap?end=…&title=…&note=…&replace=1`: a project's zip as the raw body, wrapped into an 端.
+/// `POST /api/v1/ends/wrap?end=…&title=…&note=…&replace=1`: a project's zip as the raw body, wrapped into a surface.
 /// The same tool, the same rules and scope check as `wrap_project`.
 async fn wrap_project(State(app): State<Shared>, Query(p): Params, headers: HeaderMap, body: Bytes) -> Response {
     use base64::Engine;
