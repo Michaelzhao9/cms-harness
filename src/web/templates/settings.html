@@ -5,10 +5,21 @@
 {%- import "chat_apps.html" as apps %}
 {#- One row per setting: its name and what it is now. A row opens to its form, one at a time. `at` is the row
     to show open: the one just saved, the one a refused form came from, or the model on a fresh install. -#}
-{%- set from_saved = {"model": "s-model", "detected": "s-model", "chatgpt": "s-model", "chatgpt-first": "s-model", "chatgpt-out": "s-model", "chatgpt-out-unsure": "s-model", "chatgpt-other": "s-model", "web": "s-web", "skill": "s-skills", "notes": "s-notes", "name": "s-name", "langs": "s-langs", "restored": "s-backup", "password": "s-account", "address": "s-address", "subdomains": "s-ends-address", "hook": "s-hooks", "hooksent": "s-hooks", "service": "s-services"} -%}
+{%- set from_saved = {"model": "s-model", "detected": "s-model", "chatgpt": "s-model", "chatgpt-first": "s-model", "chatgpt-out": "s-model", "chatgpt-out-unsure": "s-model", "chatgpt-other": "s-model", "web": "s-web", "skill": "s-skills", "notes": "s-notes", "name": "s-name", "langs": "s-langs", "restored": "s-backup", "password": "s-account", "address": "s-address", "subdomains": "s-ends-address", "hook": "s-hooks", "hooksent": "s-hooks", "service": "s-services", "ends": "s-admins"} -%}
 {%- set at = open or from_saved[saved] or ("s-access" if new_key) or ("s-admins" if revealed) or ("s-model" if builder and not model.env and not model.saved) -%}
 {%- macro head(title, now, todo=false) -%}
 <span class="set-t">{{ title }}</span><span class="set-now{% if todo %} todo{% endif %}">{{ now }}</span>{{ i.icon("caret-down", 14) }}
+{%- endmacro %}
+{#- What an admin manages: the whole environment, or the surfaces ticked (`picked`: none for the whole). The
+    site itself is the surface with the empty name. -#}
+{%- macro reach(surfaces, picked) -%}
+<div class="radios" role="radiogroup" aria-label="{{ '管理范围'|t }}">
+<label class="radio"><input type="radio" name="reach" value="whole"{% if picked is none %} checked{% endif %}><span class="grow">{{ "整个环境"|t }}</span></label>
+<label class="radio"><input type="radio" name="reach" value="ends"{% if picked is not none %} checked{% endif %}><span class="grow">{{ "只管理选中的端"|t }}</span></label>
+</div>
+<fieldset class="reach-ends"><legend class="lb">{{ "管理哪些端"|t }}</legend>
+{% for s in surfaces %}<label class="check"><input type="checkbox" name="end" value="{{ s.name }}"{% if picked and s.name in picked %} checked{% endif %}>{% if s.name %}{{ s.title }}{% else %}{{ "网站"|t }}{% endif %}</label>
+{% endfor %}</fieldset>
 {%- endmacro %}
 <div class="page">
 <h1>{{ "设置"|t }}</h1>
@@ -378,26 +389,36 @@
 {% if revealed -%}
 <div class="note good" role="status"><p>{{ revealed.email }} {{ "的新密码："|t }}<code class="secret">{{ revealed.password }}</code></p><p>{{ "它只显示这一次，请马上交给对方，并请他登录后自己改掉。"|t }}</p></div>
 {%- endif %}
-{% if admins -%}
-<div class="wide"><table class="table flush">
-<thead><tr><th scope="col">{{ "管理员"|t }}</th><th scope="col">{{ "角色"|t }}</th><th scope="col"><span class="sr">{{ "操作"|t }}</span></th></tr></thead>
-<tbody>
+{% if saved == "ends" %}<p class="note good" role="status">{{ "已保存。这位管理员下次打开页面，就按新的范围来；范围变了的话，他进行到一半的对话会结束，连着的聊天软件要重新连接。"|t }}</p>{% endif %}
+<p class="lede">{{ "你是最高管理员：别的管理员由你任命。每个人管理整个环境，还是只管理其中几个端，也由你决定。"|t }}</p>
+<p class="small">{{ "只管理几个端的管理员：只看得到分给他的端，和这些端的页面用到的内容；可以改记录、发布记录；不能改页面、结构和设置；也不会知道后台里还有别的东西。"|t }}</p>
+<ul class="skills admins">
 {% for a in admins -%}
-<tr><td class="lead">{{ a.email }}{% if a.me %} <span class="muted">{{ "（你）"|t }}</span>{% endif %}</td><td>{{ a.role|t }}</td>
-<td class="end"><span class="row-actions">
-{%- if not a.me %}<form method="post" action="/admin/settings/admins/{{ a.id }}/reset"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="txt">{{ "重设密码"|t }}</button></form>{% endif -%}
-<form method="post" action="/admin/settings/admins/{{ a.id }}/delete"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="txt bad">{{ "删除"|t }}</button></form>
-</span></td></tr>
-{% endfor -%}
-</tbody>
-</table></div>
-<form class="inline" method="post" action="/admin/settings/admins">
+<li><span class="grow"><span class="name"><strong>{{ a.email }}</strong>{% if a.top %}<span class="on">{{ "最高管理员"|t }}</span>{% endif %}{% if a.me %}<span class="muted">{{ "（你）"|t }}</span>{% endif %}</span>
+<span class="desc">{{ a.role|t }} · {% if a.ends is none %}{{ "管理整个环境"|t }}{% elif a.manages %}{{ "只管理"|t }} {% for e in a.manages %}{% if e.name %}{{ e.title }}{% else %}{{ "网站"|t }}{% endif %}{% if not loop.last %}{{ "、"|t }}{% endif %}{% endfor %}{% else %}{{ "还没有分到端，什么也看不到"|t }}{% endif %}</span>
+{% if not a.top -%}
+<details class="byname"><summary class="txt">{{ "改管理范围"|t }}</summary>
+<form class="fields reach" method="post" action="/admin/settings/admins/{{ a.id }}/ends">
 <input type="hidden" name="csrf" value="{{ csrf }}">
+{{ reach(surfaces, a.ends) }}
+<div class="actions"><button type="submit" class="btn2">{{ "保存"|t }}</button></div>
+</form></details>
+{%- endif %}</span>
+{% if not a.top -%}
+<form method="post" action="/admin/settings/admins/{{ a.id }}/reset"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="txt">{{ "重设密码"|t }}</button></form>
+<form method="post" action="/admin/settings/admins/{{ a.id }}/delete"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="txt bad">{{ "删除"|t }}</button></form>
+{%- endif %}</li>
+{% endfor -%}
+</ul>
+<form class="fields reach" method="post" action="/admin/settings/admins">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="pair2">
 <div class="fd"><label class="lb" for="a-email">{{ "新管理员的邮箱"|t }}</label><input class="in" id="a-email" type="email" name="email" required></div>
-<div class="fd"><label class="lb" for="a-role">{{ "角色"|t }}</label><select class="in" id="a-role" name="role"><option value="editor">{{ "编辑：改内容和发布"|t }}</option><option value="builder">{{ "搭建者：还能改结构、管理密钥和管理员"|t }}</option></select></div>
-<button type="submit" class="btn2">{{ i.icon("plus", 16) }}{{ "添加管理员"|t }}</button>
+<div class="fd"><label class="lb" for="a-role">{{ "角色"|t }}</label><select class="in" id="a-role" name="role"><option value="editor">{{ "编辑：改内容和发布"|t }}</option><option value="builder">{{ "搭建者：还能改结构、密钥和设置"|t }}</option></select></div>
+</div>
+{{ reach(surfaces, none) }}
+<div class="actions"><button type="submit" class="btn2">{{ i.icon("plus", 16) }}{{ "添加管理员"|t }}</button></div>
 </form>
-{%- endif %}
 </div>
 </details>
 {%- endif %}

@@ -1649,3 +1649,26 @@ QQ 说问得太频繁了，请过一会儿再试。	QQ says it is being asked to
 QQ 没有给出访问凭证（{}：{}）。	QQ did not give an access token ({}: {}).
 QQ 的访问凭证过期了，下一条消息会重新取。	QQ's access token has expired; the next message fetches a new one.
 QQ 没有收下这条消息（{}：{}）。	QQ did not take this message ({}: {}).
+只有最高管理员可以添加、重设、删除管理员，和决定谁管理什么。	Only the top admin can add, reset or delete admins, and decide who manages what.
+最高管理员的账号不能删除：整个环境归它管理，别的管理员也由它任命。	The top admin's account cannot be deleted: it manages the whole environment and appoints the other admins.
+最高管理员管理整个环境，不能只分给它几个端。	The top admin manages the whole environment and cannot be limited to a few surfaces.
+没有这位管理员，或者他是最高管理员：最高管理员管理整个环境，不能划范围。	There is no such admin, or it is the top admin: the top admin manages the whole environment and cannot be limited.
+保存管理范围失败：{}	Could not save what the admin manages: {}
+管理分给你的端，可以改内容和发布	Manages the surfaces given to you: can change content and publish
+没有“{}”这个端：请刷新页面再选。	There is no surface “{}”: reload the page and choose again.
+请至少勾选一个端。要让这位管理员管理全部，请选“整个环境”。	Tick at least one surface. To let this admin manage everything, choose “The whole environment”.
+请选“整个环境”，或者选“只管理选中的端”再勾选。	Choose “The whole environment”, or choose “Only the surfaces ticked” and tick them.
+删除后这个账号不能再登录后台，它的登录也会马上失效。要恢复只能重新添加。	Once deleted, the account can no longer sign in and its sessions end now. To bring it back, add it again.
+管理范围	What they manage
+整个环境	The whole environment
+只管理选中的端	Only the surfaces ticked
+管理哪些端	Which surfaces
+已保存。这位管理员下次打开页面，就按新的范围来；范围变了的话，他进行到一半的对话会结束，连着的聊天软件要重新连接。	Saved. It applies the next time this admin opens a page. If what they manage changed, a conversation they were in the middle of ends, and their chat apps need connecting again.
+你是最高管理员：别的管理员由你任命。每个人管理整个环境，还是只管理其中几个端，也由你决定。	You are the top admin: you appoint the other admins, and you decide whether each manages the whole environment or only some of its surfaces.
+只管理几个端的管理员：只看得到分给他的端，和这些端的页面用到的内容；可以改记录、发布记录；不能改页面、结构和设置；也不会知道后台里还有别的东西。	An admin who manages only some surfaces sees just those surfaces and the content their pages use; can change records and publish them; cannot change pages, structure or settings; and is not shown that anything else exists.
+最高管理员	Top admin
+管理整个环境	Manages the whole environment
+只管理	Manages only
+还没有分到端，什么也看不到	No surface given yet: sees nothing
+改管理范围	Change what they manage
+搭建者：还能改结构、密钥和设置	Builder: also changes structure, keys and settings

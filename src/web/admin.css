@@ -879,3 +879,7 @@ body.signin { background: #efeff1; }
 .steps { margin: 0 0 10px; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; line-height: 1.6; overflow-wrap: anywhere; }
 .hooked { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
 .hooked code { overflow-wrap: anywhere; user-select: all; }
+/* The admins: a row may open to its form, so its buttons stay at the top. The surfaces to tick show only once "only these" is chosen. */
+.admins li { align-items: flex-start; }
+.admins .byname { margin-top: 6px; }
+.reach:has(input[value="whole"]:checked) .reach-ends { display: none; }

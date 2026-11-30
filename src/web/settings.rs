@@ -1,6 +1,8 @@
 //! Settings: access (URLs and API keys), the chat model, skills, site notes, look, and accounts.
 //! Keys, admin management, the chat model and skills write system tables directly (the only admin writes
 //! outside `tools::call`); they need the builder role and CSRF. Site notes go through `set_site_notes`.
+//! The admins are the top account's alone: it appoints them and gives each the surfaces they manage (`reach`).
+//! An admin with surfaces of their own is given this page's two personal rows and no word of the rest.
 
 use super::admin::MARKS;
 use super::content::{self, Out, Posted};
@@ -20,6 +22,9 @@ const NEW_URL_NEEDS_KEY: &str = "换了接口地址：请重新填一次密钥�
 /// A skill zip upload: the 20 MB download cap plus room for the form.
 pub const SKILL_BODY_LIMIT: usize = skills::MAX_DOWNLOAD + 1024 * 1024;
 const LAST_BUILDER: &str = "至少要留一位搭建者（builder）：请先添加另一位搭建者，再删除这个账号。";
+const TOP_ONLY: &str = "只有最高管理员可以添加、重设、删除管理员，和决定谁管理什么。";
+const TOP_STAYS: &str = "最高管理员的账号不能删除：整个环境归它管理，别的管理员也由它任命。";
+const TOP_HAS_ALL: &str = "最高管理员管理整个环境，不能只分给它几个端。";
 
 /// The chat model section: the environment's setting (read-only) or what a builder saved, the services to pick
 /// from, and the models a detect found. The key is never read into the page, only whether one is saved.
@@ -117,10 +122,47 @@ fn scope_label(s: Scope) -> &'static str {
     }
 }
 
-fn role_label(role: &str) -> &'static str {
-    match role {
+/// What an account may do, as its own row says it. One with surfaces of its own changes no structure, whatever
+/// its role.
+fn role_label(user: &AdminUser) -> &'static str {
+    match user.role.as_str() {
+        _ if !user.whole() => "管理分给你的端，可以改内容和发布",
         "builder" => "搭建者，可以改结构和发布",
         _ => "编辑，可以改内容和发布",
+    }
+}
+
+/// Every surface there is, drafted or live, as the admins' forms offer them: the site itself first, its name
+/// empty (the page calls it 网站).
+fn surfaces(conn: &crate::db::Connection) -> Vec<Value> {
+    let mut all = crate::ends::load(conn, true);
+    for e in crate::ends::load(conn, false) {
+        if !all.iter().any(|a| a.name == e.name) {
+            all.push(e);
+        }
+    }
+    std::iter::once(json!({ "name": "", "title": "" })).chain(all.into_iter().map(|e| json!({ "name": e.name, "title": e.title }))).collect()
+}
+
+/// What an admins form chose: `None` for the whole environment, or the surfaces ticked. Only surfaces there are
+/// can be given, and at least one: an admin with none would open the back office onto nothing.
+fn chosen(conn: &crate::db::Connection, posted: &Posted) -> Result<Option<Vec<String>>, String> {
+    match posted.one("reach") {
+        "whole" => Ok(None),
+        "ends" => {
+            let mut picked = posted.fields.get("end").cloned().unwrap_or_default();
+            picked.sort();
+            picked.dedup();
+            let known = surfaces(conn);
+            if let Some(name) = picked.iter().find(|p| !known.iter().any(|k| k["name"] == **p)) {
+                return Err(format!("没有“{name}”这个端：请刷新页面再选。"));
+            }
+            if picked.is_empty() {
+                return Err("请至少勾选一个端。要让这位管理员管理全部，请选“整个环境”。".into());
+            }
+            Ok(Some(picked))
+        }
+        _ => Err("请选“整个环境”，或者选“只管理选中的端”再勾选。".into()),
     }
 }
 
@@ -183,8 +225,26 @@ fn at_row(out: Result<Out, Out>, row: Option<&'static str>) -> Result<Out, Out> 
 }
 
 fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> {
+    let nav = super::admin::nav(&app.conn(), user, "settings", !crate::media::list(app).is_empty());
+    let status = if extra.error.is_some() { StatusCode::BAD_REQUEST } else { StatusCode::OK };
+    // What every account is given: its own look and its own account.
+    let mut ctx = json!({
+        "builder": false,
+        "marks": MARKS.iter().map(|(k, label)| json!({ "key": k, "label": label, "on": nav["mark"] == *k })).collect::<Vec<_>>(),
+        "chat_default": chat_default(app, user),
+        "publish_direct": crate::chat::publishes_directly(&app.conn(), user.id),
+        "email": user.email,
+        "role": role_label(user),
+        "error": extra.error,
+        "saved": extra.saved,
+        "open": extra.open,
+    });
+    // An account with surfaces of its own is given nothing else: what the page is not given, it cannot show.
+    if !user.whole() {
+        return Ok(Out::Page(status, "settings.html", content::shell(app, user, "settings", ctx)));
+    }
     let builder = user.role == "builder";
-    let (keys, admins) = {
+    let (keys, admins, surfaces) = {
         let conn = app.conn();
         let mut stmt = conn.prepare("SELECT id, name, scopes, created_at, revoked FROM api_keys ORDER BY id DESC").map_err(db)?;
         let keys: Vec<Value> = stmt
@@ -202,24 +262,31 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
             .map_err(db)?
             .collect::<crate::db::Result<_>>()
             .map_err(db)?;
-        let mut stmt = conn.prepare("SELECT id, email, role FROM admins ORDER BY id").map_err(db)?;
+        // Who the admins are, and what each manages, is the top account's to see.
+        let surfaces = if user.top { surfaces(&conn) } else { vec![] };
+        let mut stmt = conn.prepare(if user.top { "SELECT id, email, role, top, ends FROM admins ORDER BY id" } else { "SELECT id, email, role, top, ends FROM admins WHERE 1 = 0" }).map_err(db)?;
         let admins: Vec<Value> = stmt
             .query_map([], |r| {
                 let id: i64 = r.get(0)?;
                 let role: String = r.get(2)?;
-                Ok(json!({ "id": id, "email": r.get::<_, String>(1)?, "role": if role == "builder" { "搭建者" } else { "编辑" }, "me": id == user.id }))
+                let ends = crate::reach::parse(r.get(4)?);
+                // Each surface by its title; one that is no surface any more by the name it was given under.
+                let manages = ends.as_ref().map(|names| {
+                    let title = |n: &String| surfaces.iter().find(|s| s["name"] == **n).map_or(json!(n), |s| s["title"].clone());
+                    names.iter().map(|n| json!({ "name": n, "title": title(n) })).collect::<Vec<_>>()
+                });
+                Ok(json!({ "id": id, "email": r.get::<_, String>(1)?, "role": if role == "builder" { "搭建者" } else { "编辑" }, "me": id == user.id,
+                    "top": r.get::<_, bool>(3)?, "ends": ends, "manages": manages }))
             })
             .map_err(db)?
             .collect::<crate::db::Result<_>>()
             .map_err(db)?;
-        (keys, admins)
+        (keys, admins, surfaces)
     };
     let notes = content::tool(app, user, "get_site_notes", json!({})).map_err(content::internal)?;
     let site = content::tool(app, user, "get_site_settings", json!({})).map_err(content::internal)?;
-    let nav = super::admin::nav(&app.conn(), user, "settings", !crate::media::list(app).is_empty());
-    let status = if extra.error.is_some() { StatusCode::BAD_REQUEST } else { StatusCode::OK };
     let address = super::address::section(app, extra.address);
-    let ctx = json!({
+    let whole = json!({
         // Tools are the admin's, content is the site's (two different origins in separate mode).
         "mcp_url": format!("{}/mcp", address["admin"].as_str().unwrap_or(&app.origin)),
         "api_url": format!("{}/api/v1/content/", app.origin),
@@ -237,16 +304,9 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
         "langs": langs_section(app),
         "site_name_draft": site["name"]["value"].as_str().unwrap_or_default(),
         "name_status": site["name"]["status"],
-        "marks": MARKS.iter().map(|(k, label)| json!({ "key": k, "label": label, "on": nav["mark"] == *k })).collect::<Vec<_>>(),
-        "chat_default": chat_default(app, user),
-        "publish_direct": crate::chat::publishes_directly(&app.conn(), user.id),
-        "email": user.email,
-        "role": role_label(&user.role),
-        "admins": if builder { admins } else { vec![] },
+        "admins": admins,
+        "surfaces": surfaces,
         "revealed": extra.revealed.map(|(email, password)| json!({ "email": email, "password": password })),
-        "error": extra.error,
-        "saved": extra.saved,
-        "open": extra.open,
         // Where messages go is the builder's to see: an address is a way into someone's group.
         "hooks": if builder { crate::hooks::section(app) } else { Value::Null },
         // Which chat apps reach the assistant, and as whom.
@@ -255,6 +315,9 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
         "services": if builder { crate::services::section(app) } else { Value::Null },
         "database": if builder { database_section(app) } else { Value::Null },
     });
+    if let (Some(all), Value::Object(more)) = (ctx.as_object_mut(), whole) {
+        all.extend(more);
+    }
     Ok(Out::Page(status, "settings.html", content::shell(app, user, "settings", ctx)))
 }
 
@@ -299,7 +362,7 @@ pub(super) fn subdomains_saved(app: &App, user: &AdminUser) -> Result<Out, Out> 
 pub async fn page(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
     let saved = q.into_iter().find(|(k, _)| k == "saved").map(|(_, v)| v).unwrap_or_default();
     // A ChatGPT sign-in that came back by itself and failed says why here, once.
-    let error = if saved == "chatgpt-failed" { app.chatgpt.lock().unwrap_or_else(|e| e.into_inner()).failed.take() } else { None };
+    let error = if saved == "chatgpt-failed" && user.whole() { app.chatgpt.lock().unwrap_or_else(|e| e.into_inner()).failed.take() } else { None };
     content::blocking(move || settings_page(&app, &user, Extra { saved, open: error.as_ref().map(|_| "s-model"), error, ..Default::default() })).await
 }
 
@@ -411,18 +474,46 @@ pub async fn change_password(State(app): State<Shared>, Extension(user): Extensi
     .await
 }
 
+/// Appointing admins is the top account's alone: said before the form is read, to any other account alike.
+fn not_top(user: &AdminUser) -> Option<Response> {
+    (!user.top).then(|| (StatusCode::FORBIDDEN, TOP_ONLY).into_response())
+}
+
+/// Ends what an account had under way, as a new password does: each session's conversation, and its chat apps.
+/// The sessions themselves stay. What there is to end is collected now; the answer ends it, after the change.
+fn under_way<'a>(app: &'a App, conn: &'a crate::db::Connection, id: i64) -> impl FnOnce() + 'a {
+    let theirs = session::tokens_of(conn, id);
+    let apps = crate::channels::link::of_admin(conn, id);
+    move || {
+        theirs.iter().for_each(|t| app.chat.reset(t));
+        crate::channels::link::end(app, conn, &apps);
+    }
+}
+
 pub async fn add_admin(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
-    handle(app, user, req, true, |app, user, posted| {
+    if let Some(no) = not_top(&user) {
+        return no;
+    }
+    handle(app, user, req, false, |app, user, posted| {
         let email = auth::normalize_email(posted.one("email"));
         let role = posted.one("role");
         // `create_admin` resets an existing admin (password and role): adding must never do that.
         let made = {
             let conn = app.conn();
             let exists = conn.query_row("SELECT 1 FROM admins WHERE lower(email) = ?1", [&email], |_| Ok(())).optional().map_err(db)?.is_some();
-            if exists {
-                Err(format!("“{email}”已经是管理员了：要给他新密码，请用列表里的“重设密码”。"))
-            } else {
-                auth::create_admin(&conn, &email, role, None)
+            // A form that says nothing of surfaces adds an admin for the whole environment. What it does say is
+            // read before the account is made: a refused choice makes nobody.
+            let ends = if posted.one("reach").is_empty() { Ok(None) } else { chosen(&conn, &posted) };
+            match ends {
+                _ if exists => Err(format!("“{email}”已经是管理员了：要给他新密码，请用列表里的“重设密码”。")),
+                Err(e) => Err(e),
+                Ok(ends) => auth::create_admin(&conn, &email, role, None).and_then(|password| {
+                    if ends.is_some() {
+                        let id: i64 = conn.query_row("SELECT id FROM admins WHERE lower(email) = ?1", [&email], |r| r.get(0)).map_err(|e| format!("读取数据库失败：{e}"))?;
+                        auth::set_ends(&conn, id, ends.as_deref())?;
+                    }
+                    Ok(password)
+                }),
             }
         };
         match made {
@@ -434,7 +525,11 @@ pub async fn add_admin(State(app): State<Shared>, Extension(user): Extension<Adm
 }
 
 pub async fn reset_admin(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
-    handle(app, user, req, true, move |app, user, _| {
+    if let Some(no) = not_top(&user) {
+        return no;
+    }
+    handle(app, user, req, false, move |app, user, _| {
+        // The top account's own password too: nobody else gets this far.
         if id == user.id {
             return refused(app, user, "要改自己的密码，请用上面的“修改密码”，它需要原密码。".into());
         }
@@ -443,11 +538,9 @@ pub async fn reset_admin(State(app): State<Shared>, Extension(user): Extension<A
             match conn.query_row("SELECT email, role FROM admins WHERE id = ?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional().map_err(db)? {
                 // The role is the stored one, never the form's.
                 Some((email, role)) => {
-                    let theirs = session::tokens_of(&conn, id);
-                    let apps = crate::channels::link::of_admin(&conn, id);
+                    let end = under_way(app, &conn, id);
                     auth::create_admin(&conn, &email, &role, None).map(|p| {
-                        theirs.iter().for_each(|t| app.chat.reset(t));
-                        crate::channels::link::end(app, &conn, &apps);
+                        end();
                         (email, p)
                     })
                 }
@@ -462,15 +555,58 @@ pub async fn reset_admin(State(app): State<Shared>, Extension(user): Extension<A
     .await
 }
 
-pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Extension(addr): Extension<super::address::Address>, Path(id): Path<i64>, req: Request) -> Response {
-    let secure = addr.secure();
-    let mut resp = handle(app, user, req, true, move |app, user, posted| {
+/// `POST /admin/settings/admins/<id>/ends`: the surfaces an admin manages, or the whole environment again (the
+/// top account only, and never for itself).
+pub async fn set_admin_ends(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
+    if let Some(no) = not_top(&user) {
+        return no;
+    }
+    handle(app, user, req, false, move |app, user, posted| {
+        let done = {
+            let conn = app.conn();
+            match conn.query_row("SELECT top FROM admins WHERE id = ?1", [id], |r| r.get::<_, bool>(0)).optional().map_err(db)? {
+                None => Err(format!("管理员 {id} 不存在：请刷新页面。")),
+                Some(true) => Err(TOP_HAS_ALL.to_string()),
+                Some(false) => chosen(&conn, &posted).and_then(|ends| {
+                    let mut now = auth::ends_of(&conn, id);
+                    if let Some(list) = &mut now {
+                        list.sort();
+                    }
+                    // Saved as it already was: nothing of theirs is interrupted.
+                    if now == ends {
+                        return Ok(());
+                    }
+                    // Given, narrowed, widened or taken back: a conversation or a chat app begun under the old
+                    // surfaces does not go on under the new ones.
+                    let end = under_way(app, &conn, id);
+                    auth::set_ends(&conn, id, ends.as_deref()).map(|()| end())
+                }),
+            }
+        };
+        match done {
+            Ok(()) => Ok(Out::Go("/admin/settings?saved=ends#s-admins".into())),
+            Err(e) => refused(app, user, e),
+        }
+    })
+    .await
+}
+
+pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
+    if let Some(no) = not_top(&user) {
+        return no;
+    }
+    handle(app, user, req, false, move |app, user, posted| {
+        let found = app.conn().query_row("SELECT email, top FROM admins WHERE id = ?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))).optional().map_err(db)?;
+        let email = match found {
+            None => return refused(app, user, format!("管理员 {id} 不存在：请刷新页面。")),
+            // Nobody removes the top account, itself included: there would be nobody left to appoint anyone.
+            Some((_, true)) => return refused(app, user, TOP_STAYS.into()),
+            Some((email, false)) => email,
+        };
         if posted.one("confirm") != "1" {
-            let email: String = app.conn().query_row("SELECT email FROM admins WHERE id = ?1", [id], |r| r.get(0)).unwrap_or_else(|_| format!("管理员 {id}"));
-            let you = if id == user.id { "这是你自己的账号，删除后你会立刻退出，" } else { "" };
             let ctx = json!({
                 "heading": format!("删除管理员 {email}？"),
-                "message": format!("{you}删除后这个账号不能再登录后台，它的登录也会马上失效。要恢复只能重新添加。"),
+                "message": "删除后这个账号不能再登录后台，它的登录也会马上失效。要恢复只能重新添加。",
                 "action": format!("/admin/settings/admins/{id}/delete"),
                 "back": "/admin/settings",
                 "button": "确认删除",
@@ -479,18 +615,16 @@ pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<
         }
         let removed = {
             let conn = app.conn();
-            let theirs = session::tokens_of(&conn, id);
-            let apps = crate::channels::link::of_admin(&conn, id);
+            let end = under_way(app, &conn, id);
             // One statement, so two removals at once cannot both pass the count.
             let n = conn
-                .execute("DELETE FROM admins WHERE id = ?1 AND (role != 'builder' OR (SELECT count(*) FROM admins WHERE role = 'builder') > 1)", [id])
+                .execute("DELETE FROM admins WHERE id = ?1 AND top = 0 AND (role != 'builder' OR (SELECT count(*) FROM admins WHERE role = 'builder') > 1)", [id])
                 .map_err(db)?;
             if n > 0 {
-                // What their assistant was in the middle of ends with them.
-                theirs.iter().for_each(|t| app.chat.reset(t));
-                // The number may be given to the next administrator: no browser of this one's is theirs, and no
-                // chat app paired with this one speaks as them.
-                crate::channels::link::end(app, &conn, &apps);
+                // What their assistant was in the middle of ends with them. The number may be given to the next
+                // administrator: no browser of this one's is theirs, and no chat app paired with this one speaks
+                // as them.
+                end();
                 crate::auth::forget_devices(&conn, &format!("admin:{id}")).map_err(db)?;
             }
             let exists = conn.query_row("SELECT 1 FROM admins WHERE id = ?1", [id], |_| Ok(())).optional().map_err(db)?.is_some();
@@ -501,19 +635,12 @@ pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<
             }
         };
         match removed {
-            // Their sessions went with them (ON DELETE CASCADE), yours too if it was you.
-            Ok(()) if id == user.id => Ok(Out::Go("/admin/login".into())),
+            // Their sessions went with them (ON DELETE CASCADE).
             Ok(()) => Ok(Out::Go("/admin/settings".into())),
             Err(e) => refused(app, user, e),
         }
     })
-    .await;
-    if resp.headers().get(header::LOCATION).is_some_and(|l| l == "/admin/login") {
-        if let Ok(v) = HeaderValue::from_str(&session::clear_cookie(secure)) {
-            resp.headers_mut().insert(header::SET_COOKIE, v);
-        }
-    }
-    resp
+    .await
 }
 
 pub async fn appearance(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
