@@ -663,18 +663,27 @@ fn hashed(op: &str, args: Value) -> Result<Value, String> {
 /// `timer`: the environment called it, not someone on the site. A trial run (`dry`) reads the drafts, as the
 /// site will be once they are published.
 #[allow(clippy::too_many_arguments)]
-fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: bool, actor: &str, owner: Option<i64>, timer: bool) -> Result<Value, String> {
+/// `accounts`: whose accounts the function's surface takes (`ends::accounts_at`): the only ones it can make, read
+/// or change; any other is nobody to it.
+fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: bool, actor: &str, owner: Option<i64>, timer: bool, accounts: &str) -> Result<Value, String> {
     // Members are not a collection. Who a member is stays theirs; the attributes a builder gave them are what a
     // function may set, under the checks of the admin's `set_member_data`.
     // Handing accounts out is a function's to do as well (a staff screen): making one, a new password for someone
     // who forgot theirs, turning one off and on again. Who may ask for that is the function's to decide.
     // The password of both comes hashed already (`hashed`), in the place the script put the password.
     if op == "create_member" {
-        let id = crate::members::create(conn, &args[0], args[1].as_str().unwrap_or_default())?;
+        let id = crate::members::create(conn, &args[0], args[1].as_str().unwrap_or_default(), accounts)?;
         return Ok(crate::members::by_id(conn, id).map_or(Value::Null, |m| crate::members::member_json(&m)));
     }
     if matches!(op, "member" | "set_member" | "set_member_password" | "set_member_status") {
         let id = args[0].as_i64().ok_or_else(|| format!("会员的编号要是整数，收到的是 {}。", args[0]))?;
+        // Another surface's account is nobody here, said as one that is not there at all.
+        if crate::members::any_by_id(conn, id).is_none_or(|m| m["end"] != accounts) {
+            return match op {
+                "member" => Ok(Value::Null),
+                _ => Err(format!("没有编号为 {id} 的用户。")),
+            };
+        }
         match op {
             "set_member" => {
                 crate::members::set_data(conn, id, &args[1])?;
@@ -1019,7 +1028,8 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                             at.stop_at(Some(clock.deadline())).map_err(db)?;
                             // On Postgres a statement that fails spoils everything up to the nearest savepoint.
                             let one = at.savepoint("hc_fn_call").map_err(db)?;
-                            let out = data_call(at, uploads, &op, &a, dry, &actor, owner, call.timer.is_some());
+                            let accounts = crate::ends::accounts_at(at, call.path.trim_start_matches('/'), dry);
+                            let out = data_call(at, uploads, &op, &a, dry, &actor, owner, call.timer.is_some(), &accounts);
                             match one.release() {
                                 Ok(()) => out,
                                 Err(e) => out.and(Err(db(e))),

@@ -54,6 +54,10 @@ pub struct TextForm {
     text: String,
     #[serde(default)]
     tag: String,
+    /// The text as it was shown before the edit: when the page did not write it itself, it came from a record
+    /// (`from_record`), and this is how that record is found.
+    #[serde(default)]
+    was: String,
 }
 
 fn bad(msg: impl Into<String>) -> Out {
@@ -237,13 +241,26 @@ pub async fn style(State(app): State<Shared>, Extension(user): Extension<AdminUs
     .await
 }
 
-/// Replaces the text of one element whose text is written in its template.
+/// Replaces the text of one element: in its template when the page writes it there, else in the record it came
+/// from (`from_record`).
 pub async fn text(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Form(f): Form<TextForm>) -> Response {
     blocking(move || {
-        allowed(&user, &f.csrf)?;
+        session::check_csrf(&user, &f.csrf).map_err(|s| Out::Fail(s, "表单已失效，请刷新页面后再试。".into()))?;
         let conn = app.conn();
         let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
-        let (new, from, by) = canvas::set_text(&source, tag.n, &f.text).map_err(bad)?;
+        let written = canvas::set_text(&source, tag.n, &f.text);
+        // A text the page shows from data: changed where it is kept, the record, as a draft. An editor may do
+        // that; changing the page itself is a builder's.
+        let (new, from, by) = match written {
+            Err(why) if !f.was.trim().is_empty() => {
+                drop(conn);
+                return from_record(&app, &user, &f.was, &f.text).map_err(|_| bad(why));
+            }
+            other => {
+                may_edit(&user)?;
+                other.map_err(bad)?
+            }
+        };
         let mut what = what("text", &path, &source, &tag);
         what["new"] = json!(f.text.chars().take(200).collect::<String>());
         stage(&conn, &user, &path, &new, &what)?;
@@ -262,6 +279,37 @@ pub async fn text(State(app): State<Shared>, Extension(user): Extension<AdminUse
         done(&conn, json!({ "reload": by != 0 }))
     })
     .await
+}
+
+/// The record a text on the page came from, found by the text itself, and that text changed in it as a draft:
+/// the one string field, of all the records, that holds exactly `was`. None, or more than one, is an error
+/// (`text` then says the page cannot be changed there). Answers as `text` does, with what was changed.
+// ponytail: found by its value, not traced through the template; a text that two records share is left to the
+// chat or the record's own page. Trace outputs in the preview's render if that turns out common.
+fn from_record(app: &crate::App, user: &AdminUser, was: &str, text: &str) -> Result<Out, String> {
+    let was = was.trim();
+    let conn = app.conn();
+    // What the records hold, as JSON writes it: a cheap first look in the database, then field by field.
+    let quoted = serde_json::to_string(was).map_err(|e| e.to_string())?;
+    let like = format!("%{}%", quoted.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    let sql = format!("SELECT id, collection, coalesce(draft, published) FROM records WHERE coalesce(draft, published) {} ?1 ESCAPE '\\' LIMIT 20", conn.engine().like());
+    let rows: Vec<(i64, String, Option<String>)> = conn
+        .prepare(&sql)
+        .and_then(|mut q| q.query_map([&like], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|rows| rows.flatten().collect()))
+        .map_err(|e| e.to_string())?;
+    let mut found: Vec<(i64, String, String, String)> = vec![];
+    for (id, collection, doc) in rows {
+        let Ok(def) = changes::effective_def(&conn, &collection) else { continue };
+        let doc: Value = doc.and_then(|d| serde_json::from_str(&d).ok()).unwrap_or_default();
+        for f in def.fields.iter().filter(|f| f.kind == crate::schema::FieldType::Text && doc[&f.name].as_str().is_some_and(|v| v.trim() == was)) {
+            found.push((id, f.name.clone(), def.title.clone(), f.title.clone()));
+        }
+    }
+    let [(id, field, collection, title)] = found.as_slice() else { return Err("不止一处，或者一处都没有".into()) };
+    drop(conn);
+    crate::tools::call(app, &user.actor(), "update_record", json!({ "id": id, "data": { field: text }, "note": "在预览里直接改文字" }))?;
+    let conn = app.conn();
+    done(&conn, json!({ "reload": true, "record": { "id": id, "collection": collection, "field": title } })).map_err(|_| "".to_string())
 }
 
 #[derive(Deserialize)]

@@ -1,30 +1,48 @@
 {% extends "base.html" %}
-{% block title %}{{ of }} · {{ heading|t }}{% endblock %}
+{% block title %}{{ of|t }} · {{ heading|t }}{% endblock %}
 {% block main %}
 {%- import "icons.html" as i %}
 <div class="page env people">
-<p class="cfg-of">{{ i.icon("gear", 15) }}{{ of }} · {{ "配置"|t }}</p>
+<p class="cfg-of">{{ i.icon("gear", 15) }}{{ of|t }} · {{ "配置"|t }}</p>
 <h1>{{ heading|t }}</h1>
 {% if error %}<p class="note bad" role="alert">{{ error|t }}</p>{% endif %}
 
 <section aria-labelledby="people-list">
+<div class="people-top">
 <h2 id="people-list">{{ summary|t }}</h2>
+<form class="filters find-only" method="get" action="{{ here|safe }}" role="search">
+<div class="fd find"><label class="sr" for="p-q">{{ "找人"|t }}</label><input class="in" id="p-q" type="search" name="q" value="{{ q }}" placeholder="{{ '名字或账号'|t }}"></div>
+</form>
+</div>
 {% if tally %}<ul class="tally" aria-label="{{ tags_title|t }}">{% for t in tally %}<li><b>{{ t.n }}</b>{{ t.name }}</li>{% endfor %}</ul>{% endif %}
 <ul class="went who">
 {% for r in rows -%}
 <li{% if r.disabled %} class="off"{% endif %}>
 <span class="face" aria-hidden="true">{{ r.face }}</span>
-<span class="grow"><span class="name">{% if r.name %}{{ r.name }}{% else %}{{ r.account }}{% endif %}</span><span class="by">{{ r.account }}</span></span>
+<span class="grow"><span class="name">{% if r.name %}{{ r.name }}{% else %}{{ r.account }}{% endif %}</span><span class="by">{{ r.account }}</span>
+<details class="attr-edit">
+<summary>{% for a in r.attrs %}<span class="attr"><span class="k">{{ a.key }}</span>{{ a.value }}</span>{% endfor %}<span class="txt">{{ ("改属性"|t) if r.attrs else ("加属性"|t) }}</span></summary>
+<form class="fields" method="post" action="{{ here|safe }}/{{ r.id }}/data"><input type="hidden" name="csrf" value="{{ csrf }}">
+{% for a in r.attrs -%}
+<div class="fd"><label class="lb" for="a-{{ r.id }}-{{ loop.index }}">{{ a.key }}</label><input type="hidden" name="k" value="{{ a.key }}"><input class="in" id="a-{{ r.id }}-{{ loop.index }}" type="text" name="v" value="{{ a.value }}" autocomplete="off" spellcheck="false"></div>
+{% endfor -%}
+<fieldset class="pick"><legend class="lb">{{ "加一项"|t }}</legend>
+<div class="pair2"><input class="in" type="text" name="k" maxlength="40" autocomplete="off" spellcheck="false" autocapitalize="none" aria-label="{{ '这一项的名字'|t }}" placeholder="{{ '名字，比如 kind'|t }}"><input class="in" type="text" name="v" autocomplete="off" spellcheck="false" aria-label="{{ '这一项的值'|t }}" placeholder="{{ '值，比如 teacher'|t }}"></div>
+</fieldset>
+<p class="hint">{{ "把一项的值清空再保存，就是去掉它。"|t }}</p>
+<div class="actions"><button type="submit" class="btn">{{ "保存"|t }}</button></div>
+</form>
+</details></span>
 {% if r.disabled -%}
 <span class="kind">{{ "已停用"|t }}</span>
 {%- else -%}
 {% if r.tags %}<span class="tagpicks" role="group" aria-label="{{ tags_title|t }}">
-{%- for t in r.tags %}<form method="post" action="/admin/e/{{ end }}/people/{{ r.id }}/tags"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="tag" value="{{ t.name }}"><input type="hidden" name="on" value="{{ '0' if t.on else '1' }}"><button type="submit" class="tagpick" aria-pressed="{{ 'true' if t.on else 'false' }}">{{ t.name }}</button></form>
+{%- for t in r.tags %}<form method="post" action="{{ here|safe }}/{{ r.id }}/tags"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="tag" value="{{ t.name }}"><input type="hidden" name="on" value="{{ '0' if t.on else '1' }}"><button type="submit" class="tagpick" aria-pressed="{{ 'true' if t.on else 'false' }}">{{ t.name }}</button></form>
 {%- endfor %}</span>{% endif %}
 <details class="menu" data-menu>
 <summary class="txt">{{ "换密码"|t }}</summary>
 <div class="pop form-pop">
-<form class="fields" method="post" action="/admin/e/{{ end }}/people/{{ r.id }}/password" autocomplete="off">
+<form class="fields" method="post" action="{{ here|safe }}/{{ r.id }}/password" autocomplete="off">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <div class="fd"><label class="lb" for="pw-{{ r.id }}">{{ "新密码"|t }}</label><input class="in" id="pw-{{ r.id }}" type="text" name="password" minlength="{{ min }}" maxlength="200" autocapitalize="none" spellcheck="false" autocomplete="off" placeholder="{{ ('至少 ' ~ min ~ ' 位')|t }}" required></div>
 <div class="actions"><button type="submit" class="btn">{{ "保存"|t }}</button></div>
@@ -32,7 +50,7 @@
 </div>
 </details>
 {%- endif %}
-<form method="post" action="/admin/e/{{ end }}/people/{{ r.id }}/status"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="status" value="{{ 'active' if r.disabled else 'disabled' }}"><button type="submit" class="txt">{{ ("恢复"|t) if r.disabled else ("停用"|t) }}</button></form>
+<form method="post" action="{{ here|safe }}/{{ r.id }}/status"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="status" value="{{ 'active' if r.disabled else 'disabled' }}"><button type="submit" class="txt">{{ ("恢复"|t) if r.disabled else ("停用"|t) }}</button></form>
 </li>
 {% else -%}
 <li class="none">{{ "还没有人。"|t }}</li>
@@ -42,7 +60,7 @@
 <details class="set"{% if error or not rows %} open{% endif %}>
 <summary><span class="set-t">{{ "新建一个账号"|t }}</span>{{ i.icon("caret-down", 14) }}</summary>
 <div class="set-body">
-<form class="fields" method="post" action="/admin/e/{{ end }}/people" autocomplete="off">
+<form class="fields" method="post" action="{{ here|safe }}" autocomplete="off">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <div class="pair2">
 <div class="fd"><label class="lb" for="p-name">{{ "名字"|t }}</label><input class="in" id="p-name" type="text" name="name" value="{{ typed.name }}" maxlength="80" required></div>

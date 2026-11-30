@@ -24,10 +24,11 @@ fn file(app: &Shared, path: &str, content: &str) {
 }
 
 /// A site with a home page and a members-only teachers' surface holding one page and one stylesheet, all published.
+/// The teachers sign up on the site: the surface takes the site's accounts.
 fn school(app: &Shared) {
     ok(app, &builder(), "set_member_login", json!({"enabled": true, "note": "登录"}));
     file(app, "index.html", "<h1>学校首页</h1>");
-    ok(app, &builder(), "set_end", json!({"name": "teacher", "title": "老师端", "enter": "members", "note": "建老师端"}));
+    ok(app, &builder(), "set_end", json!({"name": "teacher", "title": "老师端", "enter": "members", "accounts": "site", "note": "建老师端"}));
     file(app, "teacher/index.html", "<h1>老师的工作台</h1>");
     file(app, "teacher/app.css", "h1 { color: teal }");
     publish_all(app);
@@ -179,7 +180,7 @@ async fn a_condition_that_is_true_of_nobody_still_sends_a_visitor_to_log_in() {
     // Each is true when asked of no one at all; the last does not even mention the member.
     let doors = [("nokind", "member.kind == null"), ("notstaff", "not member.staff"), ("always", "1 == 1")];
     for (name, enter) in doors {
-        ok(&app, &builder(), "set_end", json!({"name": name, "title": "里面", "enter": enter, "note": "建"}));
+        ok(&app, &builder(), "set_end", json!({"name": name, "title": "里面", "enter": enter, "accounts": "site", "note": "建"}));
         file(&app, &format!("{name}/index.html"), "<h1>里面</h1>");
         file(&app, &format!("{name}/app.css"), "h1 { color: teal }");
         file(&app, &format!("{name}/_fn/hi.js"), "export default function () { return { ok: true }; }");

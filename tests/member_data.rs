@@ -97,7 +97,7 @@ async fn rules_read_a_members_attributes() {
 async fn the_door_of_an_end_can_be_a_condition_on_the_member() {
     let app = app();
     ok(&app, &builder(), "set_member_login", json!({"enabled": true, "note": "登录"}));
-    ok(&app, &builder(), "set_end", json!({"name": "teacher", "title": "老师端", "enter": "member.kind == 'teacher'", "note": "建老师端"}));
+    ok(&app, &builder(), "set_end", json!({"name": "teacher", "title": "老师端", "enter": "member.kind == 'teacher'", "accounts": "site", "note": "建老师端"}));
     ok(&app, &builder(), "write_site_file", json!({"path": "teacher/index.html", "content": "<h1>{{ member.kind }} 的工作台</h1>", "note": "x"}));
     ok(&app, &builder(), "write_site_file", json!({"path": "teacher/_fn/who.js", "content": "export default (req) => ({ kind: req.member.kind })", "note": "x"}));
     ok(&app, &builder(), "write_site_file", json!({"path": "about.html", "content": "<h1>关于</h1>", "note": "x"}));
@@ -146,9 +146,10 @@ async fn the_admin_sets_attributes_by_hand_on_the_members_page() {
     assert_eq!(s, StatusCode::SEE_OTHER, "{body}");
     let listed = ok(&app, &reader(), "list_members", json!({}));
     assert_eq!(listed["items"][0]["data"], json!({"kind": "teacher", "class": 3, "senior": true}), "what is typed is the whole set: the old attribute is gone");
-    let (_, _, page) = get_with(&app, "/admin/members", Some(&session.0)).await;
-    // Shown as labelled values, each with a field of its own to change it in.
-    assert!(page.contains("<span class=\"attr\"><span class=\"k\">class</span>3</span>") && page.contains(&format!("action=\"/admin/members/{id}/data\"")), "{page}");
+    // On the site's People page (its accounts are the site's), shown as labelled values, each with a field of its
+    // own to change it in.
+    let (_, _, page) = get_with(&app, "/admin/people", Some(&session.0)).await;
+    assert!(page.contains("<span class=\"attr\"><span class=\"k\">class</span>3</span>") && page.contains(&format!("action=\"/admin/people/{id}/data\"")), "{page}");
     assert!(page.contains("<input type=\"hidden\" name=\"k\" value=\"kind\">") && page.contains("name=\"v\" value=\"teacher\""), "{page}");
     let (s, _, body) = post_form(&app, &format!("/admin/members/{id}/data"), Some(&session), &[("data", "Bad Key=1")]).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
@@ -160,11 +161,11 @@ async fn the_admin_sets_attributes_by_hand_on_the_members_page() {
     // One by one, as the page sends them: a value is whatever was typed, commas and all; a value left empty takes
     // its attribute away, a new pair adds one, and a pair with no name says nothing.
     let fields = [("k", "city"), ("v", "杭州, 西湖区"), ("k", "kind"), ("v", ""), ("k", "level"), ("v", "3"), ("k", ""), ("v", "stray")];
-    let (s, _, body) = post_form(&app, &format!("/admin/members/{id}/data"), Some(&session), &fields).await;
+    let (s, _, body) = post_form(&app, &format!("/admin/people/{id}/data"), Some(&session), &fields).await;
     assert_eq!(s, StatusCode::SEE_OTHER, "{body}");
     assert_eq!(ok(&app, &reader(), "list_members", json!({}))["items"][0]["data"], json!({"city": "杭州, 西湖区", "level": 3}));
-    let (s, _, body) = post_form(&app, &format!("/admin/members/{id}/data"), Some(&session), &[("k", "Bad Key"), ("v", "1")]).await;
+    let (s, _, body) = post_form(&app, &format!("/admin/people/{id}/data"), Some(&session), &[("k", "Bad Key"), ("v", "1")]).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(post_form(&app, &format!("/admin/members/{id}/data"), None, &[("k", "level"), ("v", "9")]).await.0, StatusCode::UNAUTHORIZED, "not without a session");
+    assert_eq!(post_form(&app, &format!("/admin/people/{id}/data"), None, &[("k", "level"), ("v", "9")]).await.0, StatusCode::UNAUTHORIZED, "not without a session");
     assert_eq!(ok(&app, &reader(), "list_members", json!({}))["items"][0]["data"]["level"], 3);
 }

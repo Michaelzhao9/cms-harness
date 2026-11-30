@@ -59,7 +59,7 @@ async fn the_admin_switches_to_english_and_back() {
     check_english(&app, &s, &pages).await;
     // After publishing: release history, published records, the members screen.
     publish_all(&app);
-    check_english(&app, &s, &["/admin", "/admin/publish", "/admin/releases", "/admin/c/posts", record.as_str(), "/admin/members"]).await;
+    check_english(&app, &s, &["/admin", "/admin/publish", "/admin/releases", "/admin/c/posts", record.as_str(), "/admin/people"]).await;
     // Plain-text errors follow the setting too.
     let (status, _, body) = post_form(&app, "/admin/settings/appearance", Some(&s), &[("lang", "fr")]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);

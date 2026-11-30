@@ -34,10 +34,20 @@ pub struct Member {
     /// Attributes a builder gave this member (`{"kind": "teacher"}`): the kernel gives them no meaning; rules,
     /// the door of a surface, pages and functions read them.
     pub data: Value,
+    /// The surface the account belongs to (`""`: the site). An account is one surface's: on another surface's
+    /// pages and functions it is nobody (`ends::accounts_of` says whose accounts a surface takes).
+    pub surface: String,
+}
+
+impl Member {
+    /// The member as a surface whose accounts are `owner`'s sees them: themselves, or nobody.
+    pub fn on(self, owner: &str) -> Option<Member> {
+        (self.surface == owner).then_some(self)
+    }
 }
 
 /// Attribute names a member cannot carry: what the member already is, and what must never be readable.
-const NOT_ATTRIBUTES: [&str; 6] = ["id", "email", "name", "password", "password_hash", "status"];
+const NOT_ATTRIBUTES: [&str; 7] = ["id", "email", "name", "password", "password_hash", "status", "end"];
 const MAX_ATTRIBUTES: usize = 30;
 
 /// Whether `key` may name an attribute.
@@ -182,7 +192,7 @@ fn open_session(conn: &Connection, member_id: i64) -> Result<String, String> {
 /// Creates a member and logs them in; returns the session token. `client` is the caller's address key.
 pub fn signup(conn: &Connection, email: &str, password: &str, name: &str, client: &str) -> Result<String, String> {
     let email = signup_begin(conn, email, password, client)?;
-    signup_finish(conn, &email, &auth::hash_password(password), name)
+    signup_finish(conn, &email, &auth::hash_password(password), name, "")
 }
 
 /// Everything a sign-up checks before the slow hashing: the rate limit (the attempt is counted now), the email's
@@ -211,12 +221,12 @@ pub fn signup_begin(conn: &Connection, email: &str, password: &str, client: &str
     Ok(email)
 }
 
-/// Stores the member with its hash (made outside the database lock) and opens a session.
-pub fn signup_finish(conn: &Connection, email: &str, password_hash: &str, name: &str) -> Result<String, String> {
+/// Stores the member, an account of `surface`, with its hash (made outside the database lock) and opens a session.
+pub fn signup_finish(conn: &Connection, email: &str, password_hash: &str, name: &str, surface: &str) -> Result<String, String> {
     let name: String = name.trim().chars().take(80).collect();
-    match conn.query_row("INSERT INTO members(email, password_hash, name) VALUES (?1, ?2, ?3) RETURNING id", params![email, password_hash, name], |r| r.get::<_, i64>(0)) {
+    match conn.query_row("INSERT INTO members(email, password_hash, name, surface) VALUES (?1, ?2, ?3, ?4) RETURNING id", params![email, password_hash, name, surface], |r| r.get::<_, i64>(0)) {
         Ok(id) => {
-            crate::hooks::fire(conn, "member", &format!("新会员注册：{email}"), json!({ "id": id, "email": email, "name": name }));
+            crate::hooks::fire(conn, "member", &format!("新会员注册：{email}"), json!({ "id": id, "email": email, "name": name, "end": surface }));
             open_session(conn, id)
         }
         // Two sign-ups for one email raced past `signup_begin`.
@@ -249,17 +259,18 @@ impl Attempt {
 /// address is locked out after its own failures, an email is only ever slowed. Wait `Attempt::wait` and verify
 /// outside the database lock in between.
 pub fn login_begin(conn: &Connection, email: &str, client: &str) -> Result<Attempt, String> {
-    login_begin_known(conn, email, client, None)
+    login_begin_known(conn, email, client, None, "")
 }
 
 /// `login_begin`, from a browser that presents the token it was left the last time it logged in (`device`): when
-/// the token is this member's, the limits on strangers are not in its way (`auth::device_turn`).
-pub fn login_begin_known(conn: &Connection, email: &str, client: &str, device: Option<&str>) -> Result<Attempt, String> {
+/// the token is this member's, the limits on strangers are not in its way (`auth::device_turn`). Only an account
+/// of `surface` is found: another surface's reads as an email nobody has.
+pub fn login_begin_known(conn: &Connection, email: &str, client: &str, device: Option<&str>, surface: &str) -> Result<Attempt, String> {
     conn.execute("DELETE FROM member_attempts WHERE at <= datetime('now', '-1 hour')", []).map_err(db)?;
     let email = auth::normalize_email(email);
     let (email_key, client_key) = (format!("login:email:{email}"), format!("login:ip:{client}"));
     let found: Option<(i64, String, String)> = conn
-        .query_row("SELECT id, password_hash, status FROM members WHERE email = ?1", [&email], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row("SELECT id, password_hash, status FROM members WHERE email = ?1 AND surface = ?2", params![&email, surface], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()
         .map_err(db)?;
     let device = match &found {
@@ -370,7 +381,7 @@ pub fn logout(conn: &Connection, token: &str) {
 /// The member behind a session token, if the session is live and the member active.
 pub fn from_token(conn: &Connection, token: &str) -> Option<Member> {
     conn.query_row(
-        "SELECT m.id, m.email, m.name, m.data FROM member_sessions s JOIN members m ON m.id = s.member_id
+        "SELECT m.id, m.email, m.name, m.data, m.surface FROM member_sessions s JOIN members m ON m.id = s.member_id
          WHERE s.token_hash = ?1 AND s.expires_at > datetime('now') AND m.status = 'active'",
         [sha256_hex(token)],
         row_member,
@@ -382,12 +393,18 @@ pub fn from_token(conn: &Connection, token: &str) -> Option<Member> {
 
 fn row_member(r: &crate::db::Row) -> crate::db::Result<Member> {
     let data: String = r.get(3)?;
-    Ok(Member { id: r.get(0)?, email: r.get(1)?, name: r.get(2)?, data: serde_json::from_str(&data).unwrap_or_else(|_| json!({})) })
+    Ok(Member { id: r.get(0)?, email: r.get(1)?, name: r.get(2)?, data: serde_json::from_str(&data).unwrap_or_else(|_| json!({})), surface: r.get(4)? })
+}
+
+/// The member behind a session token as the page or function at site path `at` sees them: an account of the
+/// surface whose accounts it takes, or nobody.
+pub fn at(conn: &Connection, token: &str, at: &str) -> Option<Member> {
+    from_token(conn, token)?.on(&crate::ends::accounts_at(conn, at.trim_start_matches('/'), false))
 }
 
 /// An active member by id.
 pub fn by_id(conn: &Connection, id: i64) -> Option<Member> {
-    conn.query_row("SELECT id, email, name, data FROM members WHERE id = ?1 AND status = 'active'", [id], row_member).optional().ok().flatten()
+    conn.query_row("SELECT id, email, name, data, surface FROM members WHERE id = ?1 AND status = 'active'", [id], row_member).optional().ok().flatten()
 }
 
 /// A member as pages, functions and rules see them: their attributes, then who they are on top.
@@ -396,6 +413,8 @@ pub fn member_json(m: &Member) -> Value {
     out["id"] = json!(m.id);
     out["email"] = json!(m.email);
     out["name"] = json!(m.name);
+    // The surface the account is one of: a rule can keep something to one surface's accounts (`member.end == 'shop'`).
+    out["end"] = json!(m.surface);
     out
 }
 
@@ -444,7 +463,8 @@ fn patched(data: &mut serde_json::Map<String, Value>, patch: &serde_json::Map<St
 }
 
 /// Members for the admin and the `list_members` tool. Never includes password hashes.
-pub fn list(conn: &Connection, status: Option<&str>, query: Option<&str>, limit: i64, offset: i64) -> Result<Value, String> {
+/// `surface`: only that surface's accounts (`""`: the site's); none: every account there is.
+pub fn list(conn: &Connection, status: Option<&str>, query: Option<&str>, limit: i64, offset: i64, surface: Option<&str>) -> Result<Value, String> {
     let status = status.filter(|s| !s.is_empty());
     if let Some(s) = status {
         if s != "active" && s != "disabled" {
@@ -455,16 +475,16 @@ pub fn list(conn: &Connection, status: Option<&str>, query: Option<&str>, limit:
     // escape is named: Postgres escapes with a backslash unasked, SQLite with nothing.
     let like = query.map(str::trim).filter(|q| !q.is_empty()).map(|q| format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
     let limit = limit.clamp(1, 200);
-    let filter = format!("(?1 IS NULL OR status = ?1) AND (?2 IS NULL OR email {0} ?2 ESCAPE '\\' OR name {0} ?2 ESCAPE '\\')", conn.engine().like());
-    let total: i64 = conn.query_row(&format!("SELECT count(*) FROM members WHERE {filter}"), params![status, like], |r| r.get(0)).map_err(db)?;
+    let filter = format!("(?1 IS NULL OR status = ?1) AND (?2 IS NULL OR email {0} ?2 ESCAPE '\\' OR name {0} ?2 ESCAPE '\\') AND (?3 IS NULL OR surface = ?3)", conn.engine().like());
+    let total: i64 = conn.query_row(&format!("SELECT count(*) FROM members WHERE {filter}"), params![status, like, surface], |r| r.get(0)).map_err(db)?;
     let mut st = conn
-        .prepare(&format!("SELECT id, email, name, status, created_at, last_login, data FROM members WHERE {filter} ORDER BY id DESC LIMIT ?3 OFFSET ?4"))
+        .prepare(&format!("SELECT id, email, name, status, created_at, last_login, data, surface FROM members WHERE {filter} ORDER BY id DESC LIMIT ?4 OFFSET ?5"))
         .map_err(db)?;
     let rows = st
-        .query_map(params![status, like, limit, offset.max(0)], |r| {
+        .query_map(params![status, like, surface, limit, offset.max(0)], |r| {
             Ok(json!({ "id": r.get::<_, i64>(0)?, "email": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?, "status": r.get::<_, String>(3)?,
                 "created_at": r.get::<_, String>(4)?, "last_login": r.get::<_, Option<String>>(5)?,
-                "data": serde_json::from_str::<Value>(&r.get::<_, String>(6)?).unwrap_or_else(|_| json!({})) }))
+                "data": serde_json::from_str::<Value>(&r.get::<_, String>(6)?).unwrap_or_else(|_| json!({})), "end": r.get::<_, String>(7)? }))
         })
         .map_err(db)?;
     let items: Vec<Value> = rows.collect::<Result<_, _>>().map_err(db)?;
@@ -484,8 +504,8 @@ pub fn password_to_set(password: &str) -> Result<String, String> {
 /// pace does not apply, since no visitor is asking. `given`: `email` (an email, or a plain account name: see
 /// `check_account`), optionally `name`; every other key is an
 /// attribute, checked as `set_data` checks them (`password` is not one: it came as `password_hash`, from
-/// `password_to_set`). Returns the new member's id.
-pub fn create(conn: &Connection, given: &Value, password_hash: &str) -> Result<i64, String> {
+/// `password_to_set`). The account is one of `surface`'s. Returns the new member's id.
+pub fn create(conn: &Connection, given: &Value, password_hash: &str, surface: &str) -> Result<i64, String> {
     let given = given.as_object().ok_or("members.create 要一个对象：{email, password, name}，其余的键是这个会员的属性。")?;
     let text = |key: &str| given.get(key).and_then(Value::as_str).unwrap_or_default();
     let email = check_account(text("email"))?;
@@ -493,7 +513,7 @@ pub fn create(conn: &Connection, given: &Value, password_hash: &str) -> Result<i
     // Checked before anything is stored: an account refused for an attribute is not left behind.
     let mut data = serde_json::Map::new();
     patched(&mut data, &given.iter().filter(|(k, _)| !["email", "password", "name"].contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect())?;
-    let made = conn.query_row("INSERT INTO members(email, password_hash, name, data) VALUES (?1, ?2, ?3, ?4) RETURNING id", params![email, password_hash, name, Value::Object(data).to_string()], |r| r.get::<_, i64>(0));
+    let made = conn.query_row("INSERT INTO members(email, password_hash, name, data, surface) VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id", params![email, password_hash, name, Value::Object(data).to_string(), surface], |r| r.get::<_, i64>(0));
     match made {
         Ok(id) => Ok(id),
         Err(e) if e.is_constraint() => Err("这个账号已经有人用了。".into()),
@@ -515,7 +535,7 @@ pub fn set_password(conn: &Connection, id: i64, password_hash: &str) -> Result<(
 /// A member whatever their status, as a function that manages accounts sees them: `status` says whether they
 /// are disabled (`by_id` does not find those).
 pub fn any_by_id(conn: &Connection, id: i64) -> Option<Value> {
-    let found = conn.query_row("SELECT id, email, name, data, status FROM members WHERE id = ?1", [id], |r| Ok((row_member(r)?, r.get::<_, String>(4)?))).optional().ok().flatten();
+    let found = conn.query_row("SELECT id, email, name, data, surface, status FROM members WHERE id = ?1", [id], |r| Ok((row_member(r)?, r.get::<_, String>(5)?))).optional().ok().flatten();
     found.map(|(m, status)| {
         let mut v = member_json(&m);
         v["status"] = json!(status);

@@ -31,6 +31,11 @@ async fn login(app: &Shared, email: &str, password: &str) -> StatusCode {
     post(app, "/api/v1/members/login", json!({"email": email, "password": password}), None).await.0
 }
 
+/// A sign-in to surface `end`'s accounts, as an app with no page says it.
+async fn login_at(app: &Shared, end: &str, email: &str, password: &str) -> StatusCode {
+    post(app, "/api/v1/members/login", json!({"email": email, "password": password, "end": end}), None).await.0
+}
+
 /// A staff screen's function: what went wrong comes back as `error`, as a page would show it.
 const STAFF: &str = "export default (req) => { const b = req.body; try {
   if (b.do === 'create') return { member: members.create(b.data) };
@@ -60,7 +65,7 @@ async fn a_function_makes_an_account_and_its_owner_logs_in() {
     let app = app();
     staff_site(&app);
     let made = staff(&app, json!({"do": "create", "data": {"email": " Li@Staff.Example ", "password": "abc123", "name": "老李", "tag": "仓库"}})).await;
-    assert_eq!(made["member"], json!({"id": 1, "email": "li@staff.example", "name": "老李", "tag": "仓库"}), "who they are and their attributes, never the password");
+    assert_eq!(made["member"], json!({"id": 1, "email": "li@staff.example", "name": "老李", "tag": "仓库", "end": ""}), "who they are and their attributes, never the password");
     // Six characters will do for a password that is handed out; a visitor signing up still needs ten.
     assert_eq!(login(&app, "li@staff.example", "abc123").await, StatusCode::OK);
     assert_eq!(post(&app, "/api/v1/members/signup", json!({"email": "v@example.com", "password": "abc123"}), None).await.0, StatusCode::BAD_REQUEST);
@@ -181,13 +186,13 @@ async fn a_surface_names_its_tags_and_the_admin_hands_out_accounts_under_it() {
     for (email, password, says) in [("a", "abc123", "账号"), ("lao li", "abc123", "账号"), ("lao@li", "abc123", "邮箱"), ("laoli", "abc12", "6")] {
         assert!(err(&app, &editor(), "create_member", json!({"email": email, "password": password, "note": "x"})).contains(says), "{email} {password}");
     }
-    let li = ok(&app, &editor(), "create_member", json!({"email": " LaoLi ", "password": "abc123", "name": "老李", "note": "新员工"}));
+    let li = ok(&app, &editor(), "create_member", json!({"email": " LaoLi ", "password": "abc123", "name": "老李", "end": "staff", "note": "新员工"}));
     assert_eq!((li["id"].as_i64(), li["email"].as_str(), li["name"].as_str(), li["status"].as_str()), (Some(1), Some("laoli"), Some("老李"), Some("active")), "{li}");
     assert!(!li.to_string().contains("abc123") && li.get("password").is_none());
     assert!(err(&app, &editor(), "create_member", json!({"email": "LAOLI", "password": "abc123", "note": "x"})).contains("已经有人用了"));
-    assert_eq!(login(&app, "LaoLi", "abc123").await, StatusCode::OK, "a plain account name logs in, whatever its case");
-    assert_eq!(login(&app, "laoli", "abc124").await, StatusCode::UNAUTHORIZED);
-    assert_eq!(login(&app, "nobody", "abc123").await, StatusCode::UNAUTHORIZED);
+    assert_eq!(login_at(&app, "staff", "LaoLi", "abc123").await, StatusCode::OK, "a plain account name logs in, whatever its case");
+    assert_eq!(login_at(&app, "staff", "laoli", "abc124").await, StatusCode::UNAUTHORIZED);
+    assert_eq!(login_at(&app, "staff", "nobody", "abc123").await, StatusCode::UNAUTHORIZED);
     // A visitor signing up is still asked for an email.
     assert_eq!(post(&app, "/api/v1/members/signup", json!({"email": "visitor", "password": "long-enough-1"}), None).await.0, StatusCode::BAD_REQUEST);
 
@@ -206,7 +211,7 @@ async fn a_surface_names_its_tags_and_the_admin_hands_out_accounts_under_it() {
     ok(&app, &editor(), "set_member_tags", json!({"id": 1, "end": "staff", "tags": [], "note": "x"}));
     assert_eq!(tag(&app), Value::Null, "no tags: the attribute is gone");
     ok(&app, &editor(), "set_member_password", json!({"id": 1, "password": "new456", "note": "忘了"}));
-    assert_eq!(login(&app, "laoli", "new456").await, StatusCode::OK);
+    assert_eq!(login_at(&app, "staff", "laoli", "new456").await, StatusCode::OK);
 
     // The People page: under each surface that names tags, in the nav and at its address.
     let session = admin_session(&app, "editor").await;
@@ -222,7 +227,7 @@ async fn a_surface_names_its_tags_and_the_admin_hands_out_accounts_under_it() {
     assert_eq!(s, StatusCode::SEE_OTHER, "{body}");
     let zhou = ok(&app, &reader(), "list_members", json!({"query": "xiaozhou"}))["items"][0].clone();
     assert_eq!((zhou["id"].as_i64(), zhou["name"].as_str(), zhou["data"]["tag"].as_str()), (Some(2), Some("小周"), Some("销售、仓库")));
-    assert_eq!(login(&app, "xiaozhou", "abc123").await, StatusCode::OK);
+    assert_eq!(login_at(&app, "staff", "xiaozhou", "abc123").await, StatusCode::OK);
     // What goes wrong is said on the page, what was typed stays, and nobody is half made.
     let (s, _, body) = post_form(&app, "/admin/e/staff/people", Some(&session), &[("name", "小吴"), ("account", "xiaowu"), ("password", "abc"), ("tag", "仓库")]).await;
     assert!(s == StatusCode::BAD_REQUEST && body.contains("6") && body.contains("value=\"xiaowu\"") && !body.contains("value=\"abc\""), "{body}");
@@ -244,12 +249,12 @@ async fn a_surface_names_its_tags_and_the_admin_hands_out_accounts_under_it() {
     assert_eq!(of(&app), "销售、仓库");
     assert_eq!(click("店员", "1").await, StatusCode::BAD_REQUEST, "not this surface's tag");
     assert_eq!(post_form(&app, "/admin/e/staff/people/2/password", Some(&session), &[("password", "fresh789")]).await.0, StatusCode::SEE_OTHER);
-    assert_eq!((login(&app, "xiaozhou", "abc123").await, login(&app, "xiaozhou", "fresh789").await), (StatusCode::UNAUTHORIZED, StatusCode::OK));
+    assert_eq!((login_at(&app, "staff", "xiaozhou", "abc123").await, login_at(&app, "staff", "xiaozhou", "fresh789").await), (StatusCode::UNAUTHORIZED, StatusCode::OK));
     assert_eq!(post_form(&app, "/admin/e/staff/people/2/status", Some(&session), &[("status", "disabled")]).await.0, StatusCode::SEE_OTHER);
-    assert_eq!(login(&app, "xiaozhou", "fresh789").await, StatusCode::FORBIDDEN);
+    assert_eq!(login_at(&app, "staff", "xiaozhou", "fresh789").await, StatusCode::FORBIDDEN);
     assert_eq!(of(&app), "销售、仓库", "what they carried waits for them");
     assert_eq!(post_form(&app, "/admin/e/staff/people/2/status", Some(&session), &[("status", "active")]).await.0, StatusCode::SEE_OTHER);
-    assert_eq!(login(&app, "xiaozhou", "fresh789").await, StatusCode::OK);
+    assert_eq!(login_at(&app, "staff", "xiaozhou", "fresh789").await, StatusCode::OK);
 }
 
 #[tokio::test]

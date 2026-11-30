@@ -80,11 +80,12 @@ async fn search(State(app): State<Shared>, Query(p): Params, v: Option<Extension
     let limit = get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(20).clamp(1, 50);
     let key = bearer(&h);
     let token = crate::web::members::session_token(&h);
+    let at = crate::web::members::sent_from(&h);
     let a = app.clone();
     let done = tokio::task::spawn_blocking(move || {
         // Only reads, on Postgres too: the index is brought up to date by whoever writes (`search::refresh`).
         let conn = a.read();
-        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref());
+        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref(), &at);
         let hits = crate::search::search(&conn, &q, only.as_deref(), viewer, limit)?;
         // The records behind the hits and where each lives, read a collection at a time, not a hit at a time.
         let mut ids: std::collections::BTreeMap<&str, Vec<i64>> = Default::default();
@@ -137,9 +138,10 @@ async fn submit(State(app): State<Shared>, Path(c): Path<String>, peer: Option<a
     };
     let client = crate::web::client_key(&h, peer.map(|axum::Extension(axum::extract::ConnectInfo(a))| a), crate::web::trust_proxy());
     let token = crate::web::members::session_token(&h);
+    let at = crate::web::members::sent_from(&h);
     let done = tokio::task::spawn_blocking(move || {
         let conn = app.conn();
-        let who = match crate::access::viewer(&conn, None, token.as_deref()) {
+        let who = match crate::access::viewer(&conn, None, token.as_deref(), &at) {
             crate::access::Viewer::Member(id) => crate::access::Submitter::Member(id),
             _ => crate::access::Submitter::Public(client),
         };
@@ -197,9 +199,10 @@ async fn written(
     let id: i64 = id.parse().unwrap_or(-1);
     let client = crate::web::client_key(&h, peer.map(|axum::Extension(axum::extract::ConnectInfo(a))| a), crate::web::trust_proxy());
     let token = crate::web::members::session_token(&h);
+    let at = crate::web::members::sent_from(&h);
     let done = tokio::task::spawn_blocking(move || {
         let conn = app.conn();
-        let who = match crate::access::viewer(&conn, None, token.as_deref()) {
+        let who = match crate::access::viewer(&conn, None, token.as_deref(), &at) {
             crate::access::Viewer::Member(id) => crate::access::Submitter::Member(id),
             _ => crate::access::Submitter::Public(client),
         };
@@ -233,11 +236,12 @@ async fn one(State(app): State<Shared>, Path((c, id)): Path<(String, String)>, Q
 async fn read(app: Shared, collection: String, id: Option<i64>, params: Vec<(String, String)>, h: &HeaderMap, visitor: Option<Extension<crate::web::Visitor>>) -> Response {
     let key = bearer(h);
     let token = crate::web::members::session_token(h);
+    let at = crate::web::members::sent_from(h);
     let a = app.clone();
     let done = tokio::task::spawn_blocking(move || {
         // Who is asking (a key, a member's session) is looked up, never written down: a reader's work.
         let conn = a.read();
-        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref());
+        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref(), &at);
         let (public, got) = read_blocking(&conn, &collection, id, &params, viewer);
         (public, got, viewer == crate::access::Viewer::Key)
     })
@@ -324,8 +328,8 @@ fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(Stri
 /// `GET /api/v1/content/<collection>/changes?after=N`: what changed after `after` (the `cursor` of a list, or of
 /// the last answer), as this reader may see it. Without `after`: nothing yet, and where to start from now.
 async fn changes(State(app): State<Shared>, Path(c): Path<String>, Query(p): Params, v: Option<Extension<crate::web::Visitor>>, h: HeaderMap) -> Response {
-    let (key, token) = (bearer(&h), crate::web::members::session_token(&h));
-    let (public, result, keyed) = follow(app.clone(), c, p, key, token).await;
+    let (key, token, at) = (bearer(&h), crate::web::members::session_token(&h), crate::web::members::sent_from(&h));
+    let (public, result, keyed) = follow(app.clone(), c, p, key, token, at).await;
     let result = metered(&app, v.as_deref(), keyed, result);
     let mut resp = match result {
         Ok(v) => Json(v).into_response(),
@@ -339,10 +343,10 @@ async fn changes(State(app): State<Shared>, Path(c): Path<String>, Query(p): Par
 
 /// `feed_blocking` on the blocking pool, for whoever `key` or `token` say is asking now; and whether that is a
 /// valid key (whose reads are not counted).
-async fn follow(app: Shared, c: String, p: Vec<(String, String)>, key: Option<String>, token: Option<String>) -> (bool, Result<Value, Fail>, bool) {
+async fn follow(app: Shared, c: String, p: Vec<(String, String)>, key: Option<String>, token: Option<String>, at: String) -> (bool, Result<Value, Fail>, bool) {
     tokio::task::spawn_blocking(move || {
         let conn = app.read();
-        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref());
+        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref(), &at);
         let (public, got) = feed_blocking(&conn, &c, &p, viewer);
         (public, got, viewer == crate::access::Viewer::Key)
     })
@@ -501,11 +505,11 @@ async fn stream(State(app): State<Shared>, Path(c): Path<String>, Query(mut p): 
         p.retain(|(k, _)| k != "after");
         p.push(("after".into(), at.to_string()));
     }
-    let (key, token) = (bearer(&h), crate::web::members::session_token(&h));
+    let (key, token, at) = (bearer(&h), crate::web::members::session_token(&h), crate::web::members::sent_from(&h));
     let visitor = crate::web::Visitor(client);
     let writes = app.cache.writes();
     // The first answer says whether this reader may follow the collection at all, before a stream is opened.
-    let (public, first, keyed) = follow(app.clone(), c.clone(), p.clone(), key.clone(), token.clone()).await;
+    let (public, first, keyed) = follow(app.clone(), c.clone(), p.clone(), key.clone(), token.clone(), at.clone()).await;
     let first = match metered(&app, Some(&visitor), keyed, first) {
         Ok(v) => v,
         Err((s, m)) => return error_response(s, m),
@@ -513,7 +517,7 @@ async fn stream(State(app): State<Shared>, Path(c): Path<String>, Query(mut p): 
     let event = |v: &Value| Event::default().id(v["cursor"].to_string()).data(v.to_string());
     let start = Following { cursor: first["cursor"].as_i64().unwrap_or(0), hurry: first["more"] == true, done: false, started: std::time::Instant::now(), writes, _slot: slot };
     let later = futures_util::stream::unfold(start, move |mut f| {
-        let (app, c, mut p, key, token, visitor) = (app.clone(), c.clone(), p.clone(), key.clone(), token.clone(), visitor.clone());
+        let (app, c, mut p, key, token, visitor, at) = (app.clone(), c.clone(), p.clone(), key.clone(), token.clone(), visitor.clone(), at.clone());
         async move {
             p.retain(|(k, _)| k != "after");
             loop {
@@ -531,7 +535,7 @@ async fn stream(State(app): State<Shared>, Path(c): Path<String>, Query(mut p): 
                 f.writes = writes;
                 let mut asked = p.clone();
                 asked.push(("after".into(), f.cursor.to_string()));
-                let (_, got, keyed) = follow(app.clone(), c.clone(), asked, key.clone(), token.clone()).await;
+                let (_, got, keyed) = follow(app.clone(), c.clone(), asked, key.clone(), token.clone(), at.clone()).await;
                 match got {
                     Ok(v) => {
                         let news = ["items", "removed"].iter().any(|k| v[k].as_array().is_some_and(|a| !a.is_empty()));
@@ -637,11 +641,12 @@ async fn serve(State(app): State<Shared>, Path(name): Path<String>, Query(p): Pa
 async fn member_file(app: Shared, name: String, h: HeaderMap) -> Response {
     let key = bearer(&h);
     let token = crate::web::members::session_token(&h);
+    let at = crate::web::members::sent_from(&h);
     let found = tokio::task::spawn_blocking(move || {
         // Who is asking and what they may read is looked up, never written: a reader's work.
         let conn = app.read();
         let (owner, bytes, content_type) = media::read_member_file(&app, &conn, &name)?;
-        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref());
+        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref(), &at);
         let open = match viewer {
             crate::access::Viewer::Key => true,
             crate::access::Viewer::Member(id) if id == owner => true,

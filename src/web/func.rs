@@ -229,14 +229,15 @@ impl Drop for Turn {
 
 /// `call` with its member, and on a surface's own address the site's function when the surface has none at that path.
 fn ready(app: &App, conn: &Connection, mut call: Call, token: Option<&str>, site_path: Option<&str>) -> Call {
-    call.member = member(app, conn, token);
+    call.member = member(app, conn, token, &call.path);
     if let Some(site) = site_path.filter(|_| func::file_of(conn, Mode::Live, &call.path).is_none()) {
         call.path = site.to_string();
     }
     call
 }
 
-/// The logged-in member behind a cookie, while member login is live.
-fn member(_app: &App, conn: &Connection, token: Option<&str>) -> Option<Value> {
-    token.filter(|_| crate::members::login_enabled(conn, false)).and_then(|t| crate::members::from_token(conn, t)).map(|m| crate::members::member_json(&m))
+/// The logged-in member behind a cookie, while member login is live: an account of the surface whose accounts
+/// the function at `path` takes, else nobody.
+fn member(_app: &App, conn: &Connection, token: Option<&str>, path: &str) -> Option<Value> {
+    token.filter(|_| crate::members::login_enabled(conn, false)).and_then(|t| crate::members::at(conn, t, path)).map(|m| crate::members::member_json(&m))
 }

@@ -385,7 +385,7 @@ fn now() -> u64 {
 fn link(event: &str, data: &Value) -> Option<String> {
     match event {
         "submit" => data["collection"].as_str().map(|c| format!("/admin/c/{c}")),
-        "member" => Some("/admin/members".into()),
+        "member" => Some("/admin/people".into()),
         "publish" => Some("/admin/releases".into()),
         "timer" => Some("/admin/env".into()),
         _ => None,

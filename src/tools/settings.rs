@@ -144,6 +144,14 @@ pub(super) struct SetEnd {
     /// surface (accounts made by hand, tags picked by a click). A member's tags are in the attribute `tag`, joined
     /// by 、: a function reads req.member.tag and decides what each tag may do. [] takes them away.
     pub(super) tags: Option<Vec<String>>,
+    /// Whose accounts it takes: left out, its own (the usual: each surface has its own people, and an account of
+    /// another surface is nobody here). Another surface's name, or "site" for the site's own, when the very same
+    /// people use both, like a members' area of the site that logs in with the site's accounts; "" gives it its
+    /// own again.
+    pub(super) accounts: Option<String>,
+    /// true: visitors may make their own account on this surface (its people are not all handed out on its People
+    /// page). Off unless said.
+    pub(super) signup: Option<bool>,
     /// What this surface's People page is called in its 配置 folder, in the words its owner would use, like "员工"
     /// or "老师账号"; "" puts the admin's own word (人员) back.
     pub(super) people_title: Option<String>,
@@ -177,6 +185,9 @@ pub(super) struct ListMembers {
     pub(super) query: Option<String>,
     pub(super) limit: Option<i64>,
     pub(super) offset: Option<i64>,
+    /// Only the accounts of this surface (its name, as in set_end; "site" for the site's own). Left out: every
+    /// account, each with the surface it belongs to as `end` ("" is the site).
+    pub(super) end: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -190,6 +201,9 @@ pub(super) struct CreateMember {
     pub(super) name: Option<String>,
     /// Attributes to start with, like {"tag": "销售、仓库"}.
     pub(super) data: Option<Value>,
+    /// The surface whose account it is (its name, as in set_end); left out or "site": the site's own. An account
+    /// is that surface's only: it signs in there and is nobody on any other surface.
+    pub(super) end: Option<String>,
     pub(super) note: String,
 }
 

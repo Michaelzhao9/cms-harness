@@ -23,7 +23,7 @@ struct Site {
 fn member(app: &Shared, email: &str) -> Member {
     let conn = app.conn();
     let id = conn.query_row("INSERT INTO members(email, password_hash, name) VALUES (?1, 'x', ?1) RETURNING id", [email], |r| r.get(0)).unwrap();
-    Member { id, email: email.into(), name: email.into(), data: json!({}) }
+    Member { id, email: email.into(), name: email.into(), data: json!({}), surface: String::new() }
 }
 
 fn site() -> Site {
@@ -97,7 +97,7 @@ fn text_in_a_rule_is_only_ever_text() {
     let s = site();
     assert!(!s.allows("record.text == \"x' OR 1=1 --\"", None, s.mine));
     assert!(!s.allows("record.text == 'x\" OR 1=1 --'", None, s.mine));
-    let sly = Member { id: s.b.id, email: "' OR 1=1 --".into(), name: String::new(), data: json!({"kind": "' OR 1=1 --"}) };
+    let sly = Member { id: s.b.id, email: "' OR 1=1 --".into(), name: String::new(), data: json!({"kind": "' OR 1=1 --"}), surface: String::new() };
     assert!(!s.allows("record.text == member.email", Some(&sly), s.mine));
 }
 

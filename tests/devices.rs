@@ -98,7 +98,7 @@ fn an_account_keeps_its_ten_newest_browsers() {
 fn a_member_s_browser_gets_in_through_a_flood_too() {
     let conn = store();
     members::signup(&conn, "m@example.com", "long-enough-1", "小王", "9.9.9.9").unwrap();
-    let attempt = members::login_begin_known(&conn, "m@example.com", "9.9.9.9", None).unwrap();
+    let attempt = members::login_begin_known(&conn, "m@example.com", "9.9.9.9", None, "").unwrap();
     let who = attempt.who().unwrap();
     members::login_finish(&conn, "m@example.com", attempt, true).unwrap();
     let device = auth::remember_device(&conn, &who, None).unwrap().unwrap();
@@ -119,8 +119,8 @@ fn a_member_s_browser_gets_in_through_a_flood_too() {
         }
     }
     assert!(turned_away);
-    assert_eq!(members::login_begin_known(&conn, "m@example.com", "9.9.9.9", Some(&admins)).err(), Some(auth::BUSY.to_string()));
-    let attempt = members::login_begin_known(&conn, "m@example.com", "9.9.9.9", Some(&device)).expect("the member's own browser");
+    assert_eq!(members::login_begin_known(&conn, "m@example.com", "9.9.9.9", Some(&admins), "").err(), Some(auth::BUSY.to_string()));
+    let attempt = members::login_begin_known(&conn, "m@example.com", "9.9.9.9", Some(&device), "").expect("the member's own browser");
     assert!(attempt.known && attempt.wait.is_zero());
     members::login_finish(&conn, "m@example.com", attempt, true).unwrap();
 }

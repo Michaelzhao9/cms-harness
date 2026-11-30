@@ -128,6 +128,8 @@ pub fn people_of(conn: &Connection, site_name: &str, name: &str) -> Option<Value
 pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) -> Value {
     let mark = user.prefs["mark"].as_str().filter(|m| MARKS.iter().any(|(k, _)| k == m)).unwrap_or("yellow");
     let mut ends = ends_of(conn, "", &|n| format!("/{n}/"));
+    // Member login is on (live or drafted): the site has accounts, and its People page.
+    let members = crate::members::login_enabled(conn, true);
     // The site's files split by surface (the site itself first: what is outside every surface's folder), each path
     // taken relative to its surface's folder, so `site_uses` reads a surface as it reads the site.
     let mut texts: Vec<Vec<(String, String)>> = vec![vec![]; ends.len().max(1)];
@@ -143,8 +145,8 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
         "collapsed": user.prefs["nav"] == "collapsed",
         "mark": mark,
         "chat": user.prefs["chat"].as_str().filter(|c| CHAT_MODES.contains(c)).unwrap_or("docked"),
-        // Members is there exactly while member login is on (live or drafted) and gone when it is off.
-        "members": crate::members::login_enabled(conn, true),
+        // The site's accounts are on its own People page, in its Setup folder; this says only that there are some.
+        "members": members,
         // Media once something was uploaded; Releases lives in Publish and Settings, shown here only while open.
         "media": has_media || current == "media",
         "releases": current == "releases",
@@ -191,18 +193,19 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
             let (set_up, mine): (Vec<Value>, Vec<Value>) = collections.iter().zip(&used).filter(|(_, u)| u[i]).map(|(c, _)| c.clone()).partition(|c| c["config"] == true);
             let name = e["name"].as_str().unwrap_or_default().to_string();
             let key = format!("end_{name}");
-            // An admin with surfaces of their own has the People page of one that names tags: those say which
-            // members are its people (`people::Desk`).
-            let named = e["tags"].as_array().is_some_and(|t| !t.is_empty());
-            let people = (user.ends.is_none() || named) && !name.is_empty() && e["status"] != "deleting" && has_people(e, &texts[i]);
-            let at_people = current == format!("p:{name}");
+            // Its accounts are its own (`people`): the site's while member login is on, another surface's when it
+            // has people to look after, unless it takes another surface's accounts.
+            let site = name.is_empty();
+            let people = if site { members } else { e["status"] != "deleting" && e["accounts"].is_null() && has_people(e, &texts[i]) };
+            let at_people = current == if site { "members".to_string() } else { format!("p:{name}") };
             let in_config = at_people || set_up.iter().any(|c| shown(c, current));
             if people || !set_up.is_empty() {
                 let mut items = set_up.clone();
                 items.sort_by_key(|c| (c["position"].as_i64().unwrap_or(i64::MAX), c["name"].as_str().unwrap_or_default().to_string()));
+                let (href, title) = if site { ("/admin/people".to_string(), json!("会员")) } else { (format!("/admin/e/{name}/people"), e["people_title"].clone()) };
                 e["config"] = json!({
                     "items": items,
-                    "people": people.then(|| json!({ "href": format!("/admin/e/{name}/people"), "here": at_people, "title": e["people_title"] })),
+                    "people": people.then(|| json!({ "href": href, "here": at_people, "title": title })),
                     "open": in_config || user.prefs[format!("cfg_{name}")] == "open",
                     "pending": set_up.iter().any(|c| c["pending"] == true),
                 });

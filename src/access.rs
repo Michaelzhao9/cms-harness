@@ -85,13 +85,14 @@ pub fn visible_rows(conn: &Connection, def: &CollectionDef, scope: &Scope, ids: 
     Ok(out)
 }
 
-/// The caller of a content request: a valid key wins, then a member session (only while member login is live).
-pub fn viewer(conn: &Connection, key: Option<&str>, member_token: Option<&str>) -> Viewer {
+/// The caller of a content request: a valid key wins, then a member session (only while member login is live),
+/// as the page it was sent from (`at`) takes accounts: another surface's account is a visitor there.
+pub fn viewer(conn: &Connection, key: Option<&str>, member_token: Option<&str>, at: &str) -> Viewer {
     if key.is_some_and(|k| crate::auth::actor_from_key(conn, k).is_some()) {
         return Viewer::Key;
     }
     match member_token {
-        Some(t) if crate::members::login_enabled(conn, false) => crate::members::from_token(conn, t).map_or(Viewer::Anon, |m| Viewer::Member(m.id)),
+        Some(t) if crate::members::login_enabled(conn, false) => crate::members::at(conn, t, at).map_or(Viewer::Anon, |m| Viewer::Member(m.id)),
         _ => Viewer::Anon,
     }
 }

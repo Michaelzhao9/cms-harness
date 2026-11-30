@@ -337,7 +337,9 @@ export default function (req) {
 <details>
 <summary><b>会员和访问规则</b></summary>
 
-`set_member_login` 打开访客账号后，网站就有 `/account/signup`、`/account/login`、`/account/logout` 页面和 `/api/v1/members/*` 接口，后台左边出现「用户管理」。会员不能登录后台。 账号都由你发的网站，用 `set_member_signup` 把访客自己注册关掉：`/account/signup` 和注册接口就没有了，登录照常。
+`set_member_login` 打开访客账号后，网站就有 `/account/signup`、`/account/login`、`/account/logout` 页面和 `/api/v1/members/*` 接口，网站的账号出现在后台左边「网站」下面的「配置」里，叫「会员」。会员不能登录后台。 账号都由你发的网站，用 `set_member_signup` 把访客自己注册关掉：`/account/signup` 和注册接口就没有了，登录照常。
+
+**每个端有自己的账号。**账号在哪个端建、在哪个端注册，就是哪个端的：只能在那个端的页面上登录，到了别的端的页面、函数和内容接口里就是没登录的访客。确实是同一批人要用两个端时（网站的会员中心、学生端和家长端），用 `set_end` 的 `accounts` 让一个端改用另一个端的账号；`signup: true` 让访客能在某个端自己注册。集合仍然是所有端共用的，规则里写 `member.end == 'shop'` 就只给某个端的账号用。
 
 一个端的使用者是你发账号的人（公司的员工）时，给 `set_end` 的 `tags` 写上他们的几种职责（`["销售", "仓库", "会计"]`）：后台左边这个端的下面、它的内容之后，会自动多出「人员」页（不写 `tags` 也会有：只要这个端有门，或者它的文件里读了登录的人），在那里新建账号（一个邮箱，或者没有邮箱的人用一个名字；密码至少 6 位）、点选标签、换密码、停用。一个人的标签存在他的 `tag` 属性里，用顿号连着（`销售、仓库`），端里的函数读 `req.member.tag` 决定每种标签能做什么；harness 自己不管标签的含义。对应的工具是 `create_member`、`set_member_password`、`set_member_tags`。
 
@@ -349,7 +351,7 @@ export default function (req) {
 - 规则还能往别处看（读、增、改、删的规则和端的进门条件都能用）：`exists(memberships, it.member == member.id and it.org == record.org)` 是“另一个集合里有一条线上记录满足条件”，成员关系这类事就这样写；`record.article.dept` 沿单值的关联字段取对方的字段；`now`、`today` 是现在的时间和日期（UTC），和日期字段比；`record.status in ['open', 'pending']`。一条规则最多往别处看 4 次；按时间读的页面不进缓存。
 - 谁能从网站修改（`update`）和删除（`delete`）已有的记录：`none`（默认）、`owner`（提交它的会员）、`members`，或一句条件，比如 `record.owner == member.id and data.status == record.status`。条件里能用 `record.字段`、`record.id`、`record.owner`、`member`（已登录）、`member.id`、`member.email`、`member.name`、`data.字段`（改完之后的样子），以及 `== != < <= > >=`、`and or not` 和括号。修改和删除直接生效，历史里留着原来的内容。还有别的线上记录关联着它、或线上页面链接着它的记录删不掉；删掉的记录，后台为它存着的草稿一起作废。接口用 `PATCH` 和 `DELETE /api/v1/content/<集合>/<编号>`。读出来的每条记录都带 `_version`（版本号，线上内容每改一次加一）和 `_updated_at`（最后修改的时间）。改的时候在内容里带上读到的 `_version`（或者用 `If-Match` 头），这期间别人改过的话，就回答 409，不会悄悄盖掉别人改的；不带就照旧，后写的算数。
 
-会员可以带属性（`kind: teacher`、`class: 3`），由搭建者在「用户管理」里或用 `set_member_data` 设置，会员自己改不了。系统不给属性任何含义：规则里写 `member.kind`，端的进入条件写 `member.kind == 'teacher'`，页面和函数里也读得到。
+会员可以带属性（`kind: teacher`、`class: 3`），由搭建者在这个端的人员页里或用 `set_member_data` 设置，会员自己改不了。系统不给属性任何含义：规则里写 `member.kind`，端的进入条件写 `member.kind == 'teacher'`，页面和函数里也读得到。
 
 小程序、手机和桌面应用没有 cookie：登录或注册时带上 `"session": "token"`，回答里就有一个令牌，之后的请求放在 `Authorization: Bearer <令牌>` 里。登录的回答里还可能有 `device`：存起来，下次登录时作为 `"device"` 一起发回来，这样即使很多人在猜同一个邮箱的密码，这次登录也不会被挡住。
 

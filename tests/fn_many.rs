@@ -85,8 +85,8 @@ async fn a_function_reads_a_member_and_sets_their_attributes() {
 
     let (s, b) = post_fn(&app, "/_fn/appoint", json!({"id": 1, "data": {"kind": "teacher"}})).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(b["before"], json!({"id": 1, "email": "t@example.com", "name": ""}));
-    assert_eq!(b["after"], json!({"id": 1, "email": "t@example.com", "name": "", "kind": "teacher"}));
+    assert_eq!(b["before"], json!({"id": 1, "email": "t@example.com", "name": "", "end": ""}));
+    assert_eq!(b["after"], json!({"id": 1, "email": "t@example.com", "name": "", "kind": "teacher", "end": ""}));
     assert_eq!(b["nobody"], Value::Null);
     assert_eq!(kind_of(&app), "teacher");
 

@@ -77,7 +77,7 @@ fn rules_compare_alike() {
     let (b, big_b, e_acute, nameless) = (ids[0], ids[1], ids[4], ids[5]);
     let conn = app.conn();
     let def = changes::live_def(&conn, "things").unwrap();
-    let member = Member { id: 7, email: "m@test".into(), name: "M".into(), data: json!({ "level": 3, "nick": "b", "vip": true }) };
+    let member = Member { id: 7, email: "m@test".into(), name: "M".into(), data: json!({ "level": 3, "nick": "b", "vip": true }), surface: String::new() };
     let allows = |rule: &str, id: i64| rules::allows(&conn, &def, rule, Some(&member), id, Some(&json!({ "n": 5, "name": "b" }))).unwrap_or_else(|e| panic!("{rule}: {e}"));
     for (rule, id, expected) in [
         ("record.n > 1", b, true),
@@ -140,7 +140,7 @@ fn members_are_found_whatever_the_case_typed() {
     let app = app();
     let conn = app.conn();
     conn.execute("INSERT INTO members(email, password_hash, name) VALUES ('alice@test', 'x', 'Bob'), ('carol@test', 'x', '张三')", []).unwrap();
-    let found = |q: &str| cms_harness::members::list(&conn, None, Some(q), 50, 0).unwrap()["total"].as_i64().unwrap();
+    let found = |q: &str| cms_harness::members::list(&conn, None, Some(q), 50, 0, None).unwrap()["total"].as_i64().unwrap();
     assert_eq!((found("bob"), found("ALICE"), found("张"), found("@TEST"), found("dave")), (1, 1, 1, 2, 0));
     // A wildcard or a backslash typed is a character looked for, on both engines, and there is none.
     assert_eq!((found("%"), found("B%o_"), found("\\")), (0, 0, 0));

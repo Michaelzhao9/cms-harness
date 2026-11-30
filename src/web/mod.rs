@@ -80,13 +80,14 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/c/{name}/export.csv", get(sheet::export))
         .route("/admin/c/{name}/import", post(sheet::import).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
         .route("/admin/v/{name}", get(content::view_list))
-        .route("/admin/members", get(content::members_list))
+        // The site's accounts are its People page now, in its Setup folder; the old address goes there.
+        .route("/admin/members", get(|| async { axum::response::Redirect::permanent("/admin/people") }))
         .route("/admin/members/{id}/status", post(content::member_status))
         .route("/admin/members/{id}/data", post(content::member_data))
         .route("/admin/e/{end}/people", get(people::list).post(people::create))
-        .route("/admin/e/{end}/people/{id}/tags", post(people::tags))
-        .route("/admin/e/{end}/people/{id}/password", post(people::password))
-        .route("/admin/e/{end}/people/{id}/status", post(people::status))
+        .route("/admin/e/{end}/people/{id}/{what}", post(people::act))
+        .route("/admin/people", get(people::site_list).post(people::site_create))
+        .route("/admin/people/{id}/{what}", post(people::site_act))
         .route("/admin/r/{id}", get(content::record).post(content::save).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
         .route("/admin/r/{id}/delete", post(content::delete))
         .route("/admin/r/{id}/discard", post(content::discard))
@@ -320,6 +321,8 @@ fn scoped_page(app: &Shared, user: &session::AdminUser, method: &Method, path: &
         ["r", id, ..] => id.parse().is_ok_and(|id| reach.record(&conn, id)),
         // A surface of theirs has its People page; whom it shows them is the page's to keep (`people::Desk`).
         ["e", end, "people", ..] => !end.is_empty() && reach.end(end),
+        // The site's people, when the site is one of theirs.
+        ["people", ..] => reach.end(""),
         _ => false,
     }
 }

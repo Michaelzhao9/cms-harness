@@ -81,7 +81,7 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<RunFunction>("run_function", Scope::Read, "试运行草稿里的一个服务器端函数，什么都不会真的写入：返回它的回答（status、body）、console.log 的内容和出错原因。函数是 _fn 文件夹下的站点文件，网址去掉扩展名：_fn/add.js 是 /_fn/add，teacher/_fn/grade.js 是 /teacher/_fn/grade。写完函数先用它试一遍。method 默认 GET；body 是请求内容；member_id 让它以某个已有的会员的身份运行，member 给一个假想的会员（{\"email\": \"t@example.com\", \"kind\": \"teacher\"}），还没有人注册时就能试。函数在一个端里时，先过这个端的门：进不去的人得到的是门的回答（401 或 403），和线上一样。headers 是请求头（req.headers），raw 是请求内容的原文（req.raw），要验别的服务发来的签名时用它们来试。timer: true 让它像定时任务那样被调用（req.method 是 \"TIMER\"，有 req.timer，没有会员，不过端的门），这时 path 可以是没有网址的文件（/_fn/_jobs/sweep）。函数里除了 db、reply、notify，还有 crypto（randomUUID、random(n)、sha256、hmac、equal）、services（调搭建者登记的外部服务：call、hmac、sign、verify；试运行不会真的发请求，hmac、sign 给的是假签名）和 req.headers、req.raw、req.ip；函数文件可以 import 别的函数文件（import { x } from \"./_lib.js\"，相对路径、写出扩展名，只能是 _fn 文件夹里的 .js、.mjs、.ts），名字或所在文件夹以 _ 开头的是模块，没有网址，只给别的函数引入或给定时任务调用。"),
             spec::<FunctionLog>("function_log", Scope::Read, "线上的函数最近出错或写了日志的运行：时间、网址、状态、用时、出错原因、console.log 的内容。path 只看某一个函数。"),
             spec::<NoArgs>("list_ends", Scope::Read, "列出这个环境里的端：第一个是网站本身（name 为空，网址 /），其余每个端是一个有名字的文件夹（文件写在 <name>/ 下，网址 /<name>/），带标题、谁能进（enter）、状态和文件数。"),
-            spec::<SetEnd>("set_end", Scope::Structure, "新建或修改一个端（草稿，发布后生效）。不同的人要用不同的界面时（学生端、老师端、门店端），给每一种人建一个端：name 是它的文件夹名和网址（/<name>/），title 是给人看的名字，enter 是谁能进：public（默认）、members（登录的会员都能进）或一句只看会员的条件，比如 member.kind == 'teacher'（属性用 set_member_data 设）；没登录的访客会被带去登录，不符合条件的会员会被拒绝，端里的页面和函数不用自己检查。端的页面用 write_site_file 写在 <name>/ 下，比如 teacher/index.html。数据是整个环境共用的，各个端读写同一批集合。tags 是这个端的人能带的标签（比如 [\"销售\", \"仓库\", \"会计\"]）：定了以后，后台左边这个端下面的「配置」文件夹里就多出人员页（people_title、tags_title 是这一页和标签在那里的叫法，比如“员工”“职责”），搭建者在那里手工建账号、点选标签、换密码、停用，不用再为管人另做一个端；一个人带着哪些标签在他的 tag 属性里，用顿号连着（销售、仓库），端里的函数读 req.member.tag 来决定每种标签能做什么。"),
+            spec::<SetEnd>("set_end", Scope::Structure, "新建或修改一个端（草稿，发布后生效）。不同的人要用不同的界面时（学生端、老师端、门店端），给每一种人建一个端：name 是它的文件夹名和网址（/<name>/），title 是给人看的名字，enter 是谁能进：public（默认）、members（登录的会员都能进）或一句只看会员的条件，比如 member.kind == 'teacher'（属性用 set_member_data 设）；没登录的访客会被带去登录，不符合条件的会员会被拒绝，端里的页面和函数不用自己检查。端的页面用 write_site_file 写在 <name>/ 下，比如 teacher/index.html。数据是整个环境共用的，各个端读写同一批集合；账号却是每个端自己的：在哪个端注册或被建的就是哪个端的，到别的端就是没登录的访客（accounts 让一个端改用另一个端的账号，signup 让访客能在这个端自己注册）。tags 是这个端的人能带的标签（比如 [\"销售\", \"仓库\", \"会计\"]）：定了以后，后台左边这个端下面的「配置」文件夹里就多出人员页（people_title、tags_title 是这一页和标签在那里的叫法，比如“员工”“职责”），搭建者在那里手工建账号、点选标签、换密码、停用，不用再为管人另做一个端；一个人带着哪些标签在他的 tag 属性里，用顿号连着（销售、仓库），端里的函数读 req.member.tag 来决定每种标签能做什么。"),
             spec::<DeleteEnd>("delete_end", Scope::Structure, "删除一个端，连同它文件夹里的所有文件（草稿，发布后才真正删除）。"),
             spec::<NoArgs>("list_services", Scope::Read, "列出搭建者在 设置 → 外部服务 里登记的外部服务：name（函数里 services.call、services.hmac、services.sign、services.verify 用它）、base（请求只能发到这个地址下面）、auth（密钥怎么加到请求上：bearer、header、query、basic，或 none 不自动加）、has_key（填了密钥没有）、can_sign（有签名用的私钥）、can_verify（有验签用的公钥）、note。密钥本身谁也看不到，你也不能登记或修改外部服务：缺的请管理员去设置里登记。"),
             spec::<NoArgs>("list_timers", Scope::Read, "列出定时任务：名字、调用哪个函数（path）、多久一次（every_minutes，每天定点的还有 at 和 tz_offset_minutes）、状态，以及上一次运行的时间（UTC）和有没有出错（last_run；出错的原因用 function_log 看）。last_run 里还有 ms（这一轮用了多少毫秒）、slices（这一轮调了几次，一轮最多 20 次）和 unfinished（这一轮用完了还没做完：一轮接一轮都是 true，说明活来得比做得快，要让每次多做一些，或者让它跑得更勤）。"),
@@ -90,7 +90,7 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<NoArgs>("list_routines", Scope::Read, "列出例行任务：名字、交给助手的话、时间、发布方式、谁设的、状态。"),
             spec::<DeleteRoutine>("delete_routine", Scope::Structure, "删掉一个例行任务（草稿，发布后才停）。"),
             spec::<DeleteTimer>("delete_timer", Scope::Structure, "删除一个定时任务（草稿，发布后才停止运行）。"),
-            spec::<ListMembers>("list_members", Scope::Read, "列出网站的注册会员（不含密码）：可按状态 active/disabled 和关键词筛选。"),
+            spec::<ListMembers>("list_members", Scope::Read, "列出会员账号（不含密码）：每个账号属于一个端（end，网站本身是空的）。可按端 end、状态 active/disabled 和关键词筛选。"),
             spec::<SetMemberData>("set_member_data", Scope::Write, "给一个会员设属性（立即生效）：属性是你自己定的键值，比如 {\"kind\": \"teacher\", \"class\": 3}，系统不管它的含义。规则里用 member.kind 读它（集合的 update、delete 规则，端的进门条件），页面模板里是 {{ member.kind }}，函数里是 req.member.kind。给出的键被修改，值写 null 是去掉，其余不动。会员自己改不了属性。"),
             spec::<CreateMember>("create_member", Scope::Write, "给一个人建会员账号（立即生效）：账号由你发、不让访客自己注册的系统（公司的员工）用它。email 是他登录用的账号：一个邮箱，或者没有邮箱的人用一个名字（2 到 40 个字，没有空格）；password 至少 6 位，由你告诉他，以后看不到；name 是名字；data 是一开始的属性。不受访客注册的限速，也不会替他登录。"),
             spec::<SetMemberPassword>("set_member_password", Scope::Write, "给一个会员换密码（立即生效）：他忘了密码时用。至少 6 位；他原来登录着的地方都会退出。"),
@@ -275,7 +275,7 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
         "list_ends" => parse::<NoArgs>(name, args).and_then(|_| crate::ends::list(conn, &app.name(conn, true), &|n| crate::ends::url(app, conn, n))),
         "set_end" => {
             let a: SetEnd = parse(name, args)?;
-            let change = crate::ends::Change { title: a.title, enter: a.enter, tags: a.tags, people_title: a.people_title, tags_title: a.tags_title };
+            let change = crate::ends::Change { title: a.title, enter: a.enter, tags: a.tags, people_title: a.people_title, tags_title: a.tags_title, accounts: a.accounts, signup: a.signup };
             crate::ends::set(conn, actor, &a.name, change, check_note(&a.note)?)
         }
         "delete_end" => {
@@ -317,7 +317,8 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
         }
         "list_members" => {
             let a: ListMembers = parse(name, args)?;
-            crate::members::list(conn, a.status.as_deref(), a.query.as_deref(), a.limit.unwrap_or(50), a.offset.unwrap_or(0))
+            let end = a.end.as_deref().map(|e| site_word(e).to_string());
+            crate::members::list(conn, a.status.as_deref(), a.query.as_deref(), a.limit.unwrap_or(50), a.offset.unwrap_or(0), end.as_deref())
         }
         "set_member_data" => {
             let a: SetMemberData = parse(name, args)?;
@@ -334,7 +335,8 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
             };
             given.insert("email".into(), json!(a.email));
             given.insert("name".into(), json!(a.name.unwrap_or_default()));
-            let id = crate::members::create(conn, &Value::Object(given), &crate::members::password_to_set(&a.password)?)?;
+            let end = account_owner(conn, a.end.as_deref().unwrap_or_default())?;
+            let id = crate::members::create(conn, &Value::Object(given), &crate::members::password_to_set(&a.password)?, &end)?;
             Ok(crate::members::any_by_id(conn, id).unwrap_or(Value::Null))
         }
         "set_member_password" => {
@@ -387,4 +389,26 @@ fn check_note(note: &str) -> Result<&str, String> {
         return Err("note 太长：最多 200 个字符，请缩短。".into());
     }
     Ok(note)
+}
+
+/// "site" (and its other names) is the site's own surface, `""`.
+fn site_word(end: &str) -> &str {
+    match end.trim() {
+        "site" | "网站" => "",
+        e => e,
+    }
+}
+
+/// The surface an account made for `end` belongs to: a surface that keeps accounts of its own (the site, or one
+/// whose `accounts` is not set). One that takes another's accounts makes them there.
+fn account_owner(conn: &crate::db::Connection, end: &str) -> Result<String, String> {
+    let end = site_word(end);
+    if end.is_empty() {
+        return Ok(String::new());
+    }
+    let ends = crate::ends::load(conn, true);
+    if !ends.iter().any(|e| e.name == end) {
+        return Err(format!("没有叫“{end}”的端。网站本身写 site。"));
+    }
+    Ok(crate::ends::accounts_in(&ends, end))
 }

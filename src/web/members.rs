@@ -67,7 +67,8 @@ fn status_of(e: &str) -> StatusCode {
 /// or Err(message), None when member login is off. `device`: the token the browser was left before, if any.
 // ponytail: signing up leaves no token, only logging in does; leave one there too if members who never logged
 // in a second time are kept out by a flood.
-async fn enter(app: &Shared, which: &str, f: &AccountForm, who: String, device: Option<String>) -> Option<Result<(String, Option<String>), String>> {
+/// `at`: the page it was asked from (or the one it returns to), whose surface's accounts are the ones meant.
+async fn enter(app: &Shared, which: &str, f: &AccountForm, who: String, device: Option<String>, at: String) -> Option<Result<(String, Option<String>), String>> {
     let (a, which) = (app.clone(), which.to_string());
     let (email, password, name) = (f.email.clone(), f.password.clone(), f.name.clone());
     fn failed<T>(e: tokio::task::JoinError) -> Option<Result<T, String>> {
@@ -76,14 +77,19 @@ async fn enter(app: &Shared, which: &str, f: &AccountForm, who: String, device: 
     // A login is counted first; when many addresses are guessing at its email it then waits its turn, holding
     // no lock and no thread.
     let mut begun = None;
+    // Whose accounts: the surface of the page the visitor is on, or the one they go back to.
+    let owner = {
+        let a = a.clone();
+        tokio::task::spawn_blocking(move || crate::ends::accounts_at(&a.read(), at.trim_start_matches('/'), false)).await.unwrap_or_default()
+    };
     if which == "login" {
-        let (a, email, who, shown) = (a.clone(), email.clone(), who.clone(), device.clone());
+        let (a, email, who, shown, owner) = (a.clone(), email.clone(), who.clone(), device.clone(), owner.clone());
         let attempt = crate::auth::begin(move || {
             let conn = a.conn();
             if !members::login_enabled(&conn, false) {
                 return Ok(None);
             }
-            members::login_begin_known(&conn, &email, &who, shown.as_deref()).map(Some)
+            members::login_begin_known(&conn, &email, &who, shown.as_deref(), &owner).map(Some)
         })
         .await;
         match attempt {
@@ -111,7 +117,7 @@ async fn enter(app: &Shared, which: &str, f: &AccountForm, who: String, device: 
                 (token, left)
             }));
         }
-        if !members::signup_enabled(&a.conn(), false) {
+        if !crate::ends::signup_open(&a.conn(), &owner) {
             return None;
         }
         let email = match members::signup_begin(&a.conn(), &email, &password, &who) {
@@ -119,7 +125,7 @@ async fn enter(app: &Shared, which: &str, f: &AccountForm, who: String, device: 
             Err(e) => return Some(Err(e)),
         };
         let hash = crate::auth::hash_password(&password);
-        Some(members::signup_finish(&a.conn(), &email, &hash, &name).map(|token| (token, None)))
+        Some(members::signup_finish(&a.conn(), &email, &hash, &name, &owner).map(|token| (token, None)))
     })
     .await
     .unwrap_or_else(failed)
@@ -140,7 +146,8 @@ pub async fn form(
     if which != "login" && which != "signup" {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match enter(&app, &which, &f, client(&headers, peer), session::cookie_value(&headers, DEVICE_COOKIE)).await {
+    let at = Some(crate::pages::safe_next(&f.next)).filter(|n| !n.is_empty()).unwrap_or_else(|| sent_from(&headers));
+    match enter(&app, &which, &f, client(&headers, peer), session::cookie_value(&headers, DEVICE_COOKIE), at).await {
         None => StatusCode::NOT_FOUND.into_response(),
         Some(Ok((token, left))) => {
             let next = crate::pages::safe_next(&f.next);
@@ -197,6 +204,17 @@ async fn logout_form(app: Shared, addr: Address, headers: HeaderMap) -> Response
     ([(header::SET_COOKIE, clear_cookie(&addr))], Redirect::to("/")).into_response()
 }
 
+/// The path of the page a request was sent from (`Referer`, on this server), `/` when it does not say: the page
+/// whose surface's accounts a sign-in or a sign-up means.
+pub fn sent_from(headers: &HeaderMap) -> String {
+    headers
+        .get(header::REFERER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|r| r.parse::<axum::http::Uri>().ok())
+        .map(|u| u.path().to_string())
+        .unwrap_or_else(|| "/".to_string())
+}
+
 /// A member's session as a request carries it: the cookie a browser holds, or the token a client without
 /// cookies (a mini-program, an app) sends as `Authorization: Bearer`. API keys (`hc_…`) are not sessions.
 pub fn session_token(headers: &HeaderMap) -> Option<String> {
@@ -246,7 +264,14 @@ pub async fn api(
             // What the client was left the last time it logged in: a browser's cookie, or `device` in the body
             // from a client that keeps no cookies.
             let device = v["device"].as_str().map(String::from).or_else(|| session::cookie_value(&headers, DEVICE_COOKIE));
-            match enter(&app, &which, &f, client(&headers, peer), device).await {
+            // `end` says whose accounts a client without a page means (an app, a mini-program); a page's script
+            // need not: the page it runs on says it.
+            let at = match v["end"].as_str() {
+                Some(end) if !matches!(end, "" | "site" | "网站") => format!("/{end}/"),
+                Some(_) => "/".to_string(),
+                None => sent_from(&headers),
+            };
+            match enter(&app, &which, &f, client(&headers, peer), device, at).await {
                 None => not_found(),
                 Some(Ok((token, left))) => {
                     let a = app.clone();
@@ -275,11 +300,11 @@ pub async fn api(
 /// `POST /api/v1/members/upload`: a logged-in member's file, in a multipart field named `file`. It is theirs:
 /// see `media`'s word on members' files for who may open it.
 pub async fn upload(State(app): State<Shared>, headers: HeaderMap, form: axum::extract::Multipart) -> Response {
-    let token = session_token(&headers);
+    let (token, at) = (session_token(&headers), sent_from(&headers));
     let a = app.clone();
     let who = tokio::task::spawn_blocking(move || {
         let conn = a.read();
-        members::login_enabled(&conn, false).then(|| token.and_then(|t| members::from_token(&conn, &t)).map(|m| m.id))
+        members::login_enabled(&conn, false).then(|| token.and_then(|t| members::at(&conn, &t, &at)).map(|m| m.id))
     })
     .await
     .ok()
@@ -303,15 +328,17 @@ pub async fn upload(State(app): State<Shared>, headers: HeaderMap, form: axum::e
     }
 }
 
+/// `GET /api/v1/members/me`: who is signed in, as the page asking takes accounts: an account of another surface
+/// is nobody there.
 pub async fn me(State(app): State<Shared>, headers: HeaderMap) -> Response {
-    let token = session_token(&headers);
+    let (token, at) = (session_token(&headers), sent_from(&headers));
     let found = tokio::task::spawn_blocking(move || {
         // Two lookups and no write: a reader's.
         let conn = app.read();
         if !members::login_enabled(&conn, false) {
             return None;
         }
-        Some(token.and_then(|t| members::from_token(&conn, &t)).map(|m| members::member_json(&m)))
+        Some(token.and_then(|t| members::at(&conn, &t, &at)).map(|m| members::member_json(&m)))
     })
     .await
     .ok()
@@ -335,12 +362,15 @@ pub async fn submit_form(
     let who_client = client(&headers, peer);
     let token = session::cookie_value(&headers, COOKIE);
     let next = pairs.iter().find(|(k, _)| k == "next").map(|(_, v)| crate::pages::safe_next(v)).unwrap_or_default();
+    let sent = sent_from(&headers);
+    // The member as the page the form was on takes accounts (or the one it goes back to).
+    let at = if next.is_empty() { sent } else { next.clone() };
     let a = app.clone();
     let done = tokio::task::spawn_blocking(move || {
         let conn = a.conn();
         let def = crate::changes::live_def(&conn, &collection).map_err(|_| format!("没有可以提交的“{collection}”。"))?;
         let data = typed_form(&def, &pairs)?;
-        let who = match crate::access::viewer(&conn, None, token.as_deref()) {
+        let who = match crate::access::viewer(&conn, None, token.as_deref(), &at) {
             crate::access::Viewer::Member(id) => crate::access::Submitter::Member(id),
             _ => crate::access::Submitter::Public(who_client),
         };

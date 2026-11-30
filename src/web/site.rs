@@ -73,7 +73,8 @@ async fn shown(app: Shared, req: Request) -> Response {
                 // The member cookie only personalises the live site when member login is live.
                 let member = member_token
                     .filter(|_| crate::members::login_enabled(&conn, false))
-                    .and_then(|t| crate::members::from_token(&conn, &t))
+                    // An account of another surface is a visitor on this page.
+                    .and_then(|t| crate::members::at(&conn, &t, &path))
                     .map(|m| crate::members::member_json(&m));
                 let v = Visit { app: &a, conn: &conn, mode: Mode::Live, base: "", path: &path, query: &query, if_none_match, framers, member, lang, admin_url,
                     host, accept_language, site: Default::default() };

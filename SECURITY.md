@@ -66,15 +66,10 @@ is there.
 - **No structure and no code, whatever their role.** A page's template and a server function read any collection,
   so whoever could write one would be giving themselves the rest. A scoped admin changes records and publishes
   them; pages, collections, screens, surfaces, timers and settings are not theirs.
-- **Their surface's people, and nobody else.** Members are the site's, not one surface's, so the People page keeps
-  the line itself (`web/people.rs`, `Desk`): a scoped admin has the page only for a surface of theirs that names
-  tags, and its people are the members who carry one of them. Anyone else is answered as nobody: no tag is put on
-  them, no password set, no account turned off, and a new account is made with one of the surface's tags or not
-  at all. A member who also carries a tag from somewhere else keeps their password and stays on: that account is
-  the top account's to reset. A tag belongs to one surface: a second surface is refused a word another names, and should two name one all
-  the same (settings from before that rule) it is neither's on this page: its bearers are handed to neither
-  surface's admin, and neither puts it on anyone or takes it off.
-  The assistant of a scoped admin has none of the members tools.
+- **Their surface's people, and nobody else.** Every account belongs to one surface (see "Each surface has its
+  own accounts" below), so a scoped admin has the People page of each surface of theirs and there every account of
+  it, and nothing else: another surface's account is answered as nobody. The assistant of a scoped admin has none
+  of the members tools.
 - **Checked in the kernel**, not in the pages: a short list of tools (`tools/scoped.rs`), each checked before it
   runs and with what it lists cut down after; everything else is refused. Publishing and taking a release back
   are checked in `changes::publish` and `changes::undo` themselves, which a request, a schedule, the chat and a
@@ -313,6 +308,18 @@ against requests built as the platform documents them.
 
 - Members are a separate table with separate sessions (`hc_member`, `HttpOnly`, `SameSite=Lax`). A member session grants
   nothing in the admin or the API's write tools.
+- **Each surface has its own accounts.** An account belongs to the surface it was made on (`members.surface`;
+  `""` is the site): it signs in from that surface's pages only (another surface's account reads as an email
+  nobody has), and on any other surface's pages, functions, `members/me`, uploads and content requests it is a
+  visitor. Which surface a request is about is the page's own address for pages and functions, and the page it
+  was sent from (`Referer`, on this server) for the JSON API; an app with no page says `end` when it signs in. A
+  function makes, reads and changes only its own surface's accounts. A surface takes another's accounts only when
+  its builder says so (`set_end`'s `accounts`, one step, for the same people on two surfaces), and visitors may
+  sign up on a surface only when it says `signup: true` (the site's own sign-up is the member-signup setting).
+  Collections are shared by every surface: a rule that keeps one to a surface's accounts says
+  `member.end == 'shop'`. One session at a time per browser: signing in on another surface ends the first.
+  ponytail: an account name is unique across the whole environment, not per surface; make it per surface when
+  one person needs the same name on two surfaces.
 - **A member's email is what they typed, not an address they proved is theirs**: nothing is sent to it. A rule that
   decides who someone is must not rest on `member.email` or `member.name` (whoever signs up first with a teacher's
   address would be the teacher); use `member.id`, or an attribute an admin sets (`member.kind`).

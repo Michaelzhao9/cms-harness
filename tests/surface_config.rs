@@ -41,7 +41,7 @@ async fn a_surface_keeps_its_configuration_in_a_folder_after_its_content() {
     assert!(cfg.contains("/admin/c/shop_settings") && cfg.contains("/admin/c/areas"), "{cfg}");
     assert!(!cfg.contains("/admin/c/orders"), "content is not configuration: {cfg}");
     // Content comes first, and each is listed once.
-    assert!(page.find("/admin/c/orders").unwrap() < page.find("class=\"group config\"").unwrap(), "{page}");
+    assert!(page.find("/admin/c/orders").unwrap() < page.find("data-end=\"shop\" data-part=\"cfg\"").unwrap(), "{page}");
     assert_eq!(page.matches("/admin/c/areas").count(), 1, "{page}");
     // Folded until opened; opened, it stays so; the page it holds opens it too.
     assert!(!cfg.starts_with("<details class=\"group config\" data-end=\"shop\" data-part=\"cfg\" open"), "{cfg}");
@@ -124,7 +124,7 @@ async fn the_people_page_is_called_what_the_surface_calls_it() {
     let app = app();
     shop(&app);
     let b = builder();
-    let made = ok(&app, &b, "create_member", json!({ "email": "laozhou", "password": "abc12345", "name": "周", "note": "n" }));
+    let made = ok(&app, &b, "create_member", json!({ "email": "laozhou", "password": "abc12345", "name": "周", "end": "shop", "note": "n" }));
     ok(&app, &b, "set_member_tags", json!({ "id": made["id"], "end": "shop", "tags": ["店长"], "note": "n" }));
     let (cookie, _) = admin_session(&app, "builder").await;
     let (_, _, page) = get_with(&app, "/admin/e/shop/people", Some(&cookie)).await;
@@ -151,105 +151,41 @@ async fn session_with(app: &cms_harness::Shared, ends: &[&str]) -> (String, Stri
 }
 
 #[tokio::test]
-async fn an_admin_of_one_surface_looks_after_its_people_and_nobody_else() {
+async fn an_admin_of_one_surface_looks_after_its_own_accounts_and_nobody_elses() {
     let app = app();
     shop(&app);
     let b = builder();
     ok(&app, &b, "set_end", json!({ "name": "desk", "title": "客服端", "tags": ["客服"], "note": "n" }));
-    ok(&app, &b, "set_end", json!({ "name": "plain", "title": "会员区", "enter": "members", "note": "n" }));
-    let member = |account: &str, name: &str, tags: &[(&str, &str)]| {
-        let id = ok(&app, &b, "create_member", json!({ "email": account, "password": "abc12345", "name": name, "note": "n" }))["id"].as_i64().unwrap();
-        for (end, tag) in tags {
-            ok(&app, &b, "set_member_tags", json!({ "id": id, "end": end, "tags": [tag], "note": "n" }));
-        }
-        id
-    };
-    let (zhou, wu, chen, zheng) = (member("zhou", "周店长", &[("shop", "店长")]), member("wu", "吴客服", &[("desk", "客服")]), member("chen", "陈两边", &[("shop", "店员"), ("desk", "客服")]), member("zheng", "郑路人", &[]));
-    let s = session_with(&app, &["shop", "plain"]).await;
-    let at = |id: i64, what: &str| format!("/admin/e/shop/people/{id}/{what}");
-
-    // Their surface's people, and only those: who carries one of its tags.
+    let made = |account: &str, end: &str| ok(&app, &b, "create_member", json!({ "email": account, "password": "abc12345", "name": account, "end": end, "note": "n" }))["id"].as_i64().unwrap();
+    let (zhou, wu, zheng) = (made("zhou", "shop"), made("wu", "desk"), made("zheng", "site"));
+    let s = session_with(&app, &["shop"]).await;
+    // Their surface's accounts, and only those.
     let (status, _, page) = get_with(&app, "/admin/e/shop/people", Some(&s.0)).await;
     assert_eq!(status, StatusCode::OK, "{page}");
-    assert!(page.contains("周店长") && page.contains("陈两边") && page.contains(">2 人<"), "{page}");
-    assert!(!page.contains("吴客服") && !page.contains("郑路人") && !page.contains("客服"), "{page}");
-    assert!(page.contains("href=\"/admin/e/shop/people\"") && !page.contains("/admin/e/plain/people") && !page.contains("/admin/members"), "{page}");
-    // Another surface's page reads as a page that is not there, and so does that of a surface with no tags:
-    // nothing would say which members are its people.
+    assert!(page.contains(">zhou<") && !page.contains(">wu<") && !page.contains(">zheng<"), "{page}");
+    assert!(page.contains("href=\"/admin/e/shop/people\"") && !page.contains("/admin/e/desk/people") && !page.contains("href=\"/admin/people\""), "{page}");
+    // Another surface's page, and the site's, read as a page that is not there.
     let gone = get_with(&app, "/admin/e/nope/people", Some(&s.0)).await;
     let other = get_with(&app, "/admin/e/desk/people", Some(&s.0)).await;
     assert_eq!((other.0, &other.2), (StatusCode::NOT_FOUND, &gone.2));
-    assert_eq!(get_with(&app, "/admin/e/plain/people", Some(&s.0)).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(post_form(&app, "/admin/e/desk/people", Some(&s), &[("name", "x"), ("account", "xx"), ("password", "abc123"), ("tag", "客服")]).await.0, StatusCode::NOT_FOUND);
-
-    // Someone who is not one of theirs is nobody: no tag is put on them, no password set, and they stay on.
+    assert_eq!(get_with(&app, "/admin/people", Some(&s.0)).await.0, StatusCode::NOT_FOUND);
+    // Someone else's account is nobody: no tag, no password, not turned off.
     for who in [wu, zheng, 9999] {
         for (what, fields) in [("tags", vec![("tag", "店员"), ("on", "1")]), ("password", vec![("password", "taken-over")]), ("status", vec![("status", "disabled")])] {
-            let (status, _, body) = post_form(&app, &at(who, what), Some(&s), &fields).await;
+            let (status, _, body) = post_form(&app, &format!("/admin/e/shop/people/{who}/{what}"), Some(&s), &fields).await;
             assert!(status == StatusCode::BAD_REQUEST && body.contains(&format!("没有编号为 {who} 的用户。")), "{who} {what}: {status} {body}");
         }
     }
-    let all = ok(&app, &b, "list_members", json!({}));
-    let of = |id: i64| all["items"].as_array().unwrap().iter().find(|m| m["id"] == id).cloned().unwrap();
-    assert_eq!((&of(wu)["data"]["tag"], &of(wu)["status"], &of(zheng)["data"]["tag"]), (&json!("客服"), &json!("active"), &json!(null)), "{all}");
-    // One who also belongs elsewhere: their tags here are this admin's, the account itself is not.
-    for (what, fields) in [("password", vec![("password", "taken-over")]), ("status", vec![("status", "disabled")])] {
-        let (status, _, body) = post_form(&app, &at(chen, what), Some(&s), &fields).await;
-        assert!(status == StatusCode::BAD_REQUEST && body.contains("请找最高管理员"), "{what}: {status} {body}");
-    }
-    assert_eq!(post_form(&app, &at(chen, "tags"), Some(&s), &[("tag", "店长"), ("on", "1")]).await.0, StatusCode::SEE_OTHER);
-    // Their own: all of it.
-    assert_eq!(post_form(&app, &at(zhou, "password"), Some(&s), &[("password", "fresh789")]).await.0, StatusCode::SEE_OTHER);
-    assert_eq!(post_form(&app, &at(zhou, "status"), Some(&s), &[("status", "disabled")]).await.0, StatusCode::SEE_OTHER);
-    // A new account is one of the surface's people from the start, or it is not made.
-    let (status, _, body) = post_form(&app, "/admin/e/shop/people", Some(&s), &[("name", "小林"), ("account", "xiaolin"), ("password", "abc123")]).await;
-    assert!(status == StatusCode::BAD_REQUEST && body.contains("先点选至少一个标签"), "{status} {body}");
-    assert_eq!(post_form(&app, "/admin/e/shop/people", Some(&s), &[("name", "小林"), ("account", "xiaolin"), ("password", "abc123"), ("tag", "店员")]).await.0, StatusCode::SEE_OTHER);
-    let all = ok(&app, &b, "list_members", json!({}));
-    let rows = all["items"].as_array().unwrap();
-    assert_eq!(rows.len(), 5, "{all}");
-    let by = |account: &str| rows.iter().find(|m| m["email"] == account).cloned().unwrap();
-    assert_eq!((&by("xiaolin")["data"]["tag"], &by("zhou")["status"], &by("chen")["data"]["tag"], &by("chen")["status"]), (&json!("店员"), &json!("disabled"), &json!("客服、店长、店员"), &json!("active")), "{all}");
+    // Their own: all of it, the whole account.
+    assert_eq!(post_form(&app, &format!("/admin/e/shop/people/{zhou}/password"), Some(&s), &[("password", "fresh789")]).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(post_form(&app, &format!("/admin/e/shop/people/{zhou}/status"), Some(&s), &[("status", "disabled")]).await.0, StatusCode::SEE_OTHER);
+    // What they make is their surface's.
+    assert_eq!(post_form(&app, "/admin/e/shop/people", Some(&s), &[("name", "小林"), ("account", "xiaolin"), ("password", "abc123")]).await.0, StatusCode::SEE_OTHER);
+    let shop_people = ok(&app, &b, "list_members", json!({ "end": "shop" }));
+    assert_eq!(shop_people["total"], 2, "{shop_people}");
     // The assistant of such an admin still has none of the members tools.
     let scoped = cms_harness::auth::admin_actor("editor@test", "editor", Some(vec!["shop".into()]));
     for t in ["list_members", "create_member", "set_member_password", "set_member_tags", "set_member_status"] {
         assert!(!cms_harness::tools::offered(&scoped, t), "{t}");
     }
-}
-
-#[tokio::test]
-async fn a_tag_is_one_surfaces_and_a_shared_one_is_nobodys_to_an_admin_of_one() {
-    let app = app();
-    shop(&app);
-    let b = builder();
-    // A second surface may not name a tag the first has.
-    let why = err(&app, &b, "set_end", json!({ "name": "desk", "title": "客服端", "tags": ["客服", "店长"], "note": "n" }));
-    assert!(why.contains("标签“店长”已经是“门店端”的标签"), "{why}");
-    ok(&app, &b, "set_end", json!({ "name": "desk", "title": "客服端", "tags": ["客服"], "note": "n" }));
-    // Its own tags again are fine.
-    ok(&app, &b, "set_end", json!({ "name": "shop", "tags": ["店长", "店员"], "note": "n" }));
-    // Settings from before that rule: two surfaces naming one word. It is written as such settings were.
-    let both = json!([{ "name": "shop", "title": "门店端", "enter": "public", "tags": ["店长", "管理"] }, { "name": "desk", "title": "客服端", "enter": "public", "tags": ["客服", "管理"] }]);
-    app.conn().execute("UPDATE options SET draft = ?1 WHERE key = 'ends'", [both.to_string()]).unwrap();
-    let id = |account: &str, tag: &str| {
-        let id = ok(&app, &b, "create_member", json!({ "email": account, "password": "abc12345", "name": account, "note": "n" }))["id"].as_i64().unwrap();
-        ok(&app, &b, "set_member_data", json!({ "id": id, "data": { "tag": tag }, "note": "n" }));
-        id
-    };
-    let (boss, lead) = (id("boss", "管理"), id("lead", "店长、管理"));
-    let s = session_with(&app, &["shop"]).await;
-    let (_, _, page) = get_with(&app, "/admin/e/shop/people", Some(&s.0)).await;
-    // Whoever carries only the shared word is not handed to this admin, and the word is not theirs to give.
-    assert!(page.contains(">lead<") && !page.contains(">boss<") && !page.contains("value=\"管理\""), "{page}");
-    for what in ["password", "status"] {
-        let fields = [("password", "taken-over"), ("status", "disabled")];
-        assert_eq!(post_form(&app, &format!("/admin/e/shop/people/{boss}/{what}"), Some(&s), &fields).await.0, StatusCode::BAD_REQUEST, "{what}");
-        assert_eq!(post_form(&app, &format!("/admin/e/shop/people/{lead}/{what}"), Some(&s), &fields).await.0, StatusCode::BAD_REQUEST, "{what}");
-    }
-    assert_eq!(post_form(&app, &format!("/admin/e/shop/people/{lead}/tags"), Some(&s), &[("tag", "管理"), ("on", "0")]).await.0, StatusCode::BAD_REQUEST);
-    // Taking their own tag off leaves the shared one where it was.
-    assert_eq!(post_form(&app, &format!("/admin/e/shop/people/{lead}/tags"), Some(&s), &[("tag", "店长"), ("on", "0")]).await.0, StatusCode::SEE_OTHER);
-    let all = ok(&app, &b, "list_members", json!({}));
-    let tag = |id: i64| all["items"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap()["data"]["tag"].clone();
-    assert_eq!((tag(boss), tag(lead)), (json!("管理"), json!("管理")), "{all}");
 }

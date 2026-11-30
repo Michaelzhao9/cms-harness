@@ -126,28 +126,29 @@ async fn the_admin_nav_follows_member_login_both_ways() {
     let app = app();
     let session = admin_session(&app, "builder").await;
     let (_, _, page) = get_with(&app, "/admin", Some(&session.0)).await;
-    assert!(!page.contains("用户管理"), "no login, no 用户管理");
-    assert_eq!(get_with(&app, "/admin/members", Some(&session.0)).await.0, StatusCode::NOT_FOUND);
+    assert!(!page.contains("href=\"/admin/people\""), "no login, no members");
+    assert_eq!(get_with(&app, "/admin/people", Some(&session.0)).await.0, StatusCode::NOT_FOUND);
 
     // Turning login on (even as a draft) brings it; the page lists members.
     ok(&app, &builder(), "set_member_login", json!({"enabled": true, "note": "加登录"}));
+    // They are the site's: its People page, in its Setup folder.
     let (_, _, page) = get_with(&app, "/admin", Some(&session.0)).await;
-    assert!(page.contains("/admin/members") && page.contains("用户管理"));
+    assert!(page.contains("href=\"/admin/people\""), "{page}");
     publish_all(&app);
     signup(&app, "list@example.com").await;
-    let (s, _, page) = get_with(&app, "/admin/members", Some(&session.0)).await;
+    let (s, _, page) = get_with(&app, "/admin/people", Some(&session.0)).await;
     assert_eq!(s, StatusCode::OK);
     assert!(page.contains("list@example.com") && page.contains("停用"));
 
     // The chat can reshape it like any screen.
     ok(&app, &builder(), "set_view", json!({"name": "members", "title": "会员", "collection": "_members", "columns": ["name", "email"], "note": "精简"}));
-    let (_, _, page) = get_with(&app, "/admin/members", Some(&session.0)).await;
+    let (_, _, page) = get_with(&app, "/admin/v/members", Some(&session.0)).await;
     assert!(page.contains("<h1>会员</h1>") && !page.contains("注册时间"));
 
     // Off again: gone.
     ok(&app, &builder(), "set_member_login", json!({"enabled": false, "note": "不要登录了"}));
     let (_, _, page) = get_with(&app, "/admin", Some(&session.0)).await;
-    assert!(!page.contains("/admin/members"));
+    assert!(!page.contains("href=\"/admin/people\""));
 }
 
 #[tokio::test]
@@ -203,7 +204,7 @@ async fn a_real_collection_called_members_lives_beside_user_management() {
     // Members is separate.
     signup(&app, "m@example.com").await;
     let session = admin_session(&app, "builder").await;
-    let (_, _, page) = get_with(&app, "/admin/members", Some(&session.0)).await;
+    let (_, _, page) = get_with(&app, "/admin/people", Some(&session.0)).await;
     assert!(page.contains("m@example.com"));
     assert!(err(&app, &builder(), "create_collection", json!({"name": "_members", "title": "x", "fields": [], "note": "x"})).contains("不合法"));
 }

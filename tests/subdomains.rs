@@ -38,7 +38,7 @@ async fn page(app: &Shared, host: &str, path: &str) -> (StatusCode, String, Stri
 
 /// A site with a home and an about page, and a teachers' surface with its home, a grade page and a function; published.
 fn school(app: &Shared, enter: &str) {
-    ok(app, &builder(), "set_end", json!({"name": "teacher", "title": "老师端", "enter": enter, "note": "x"}));
+    ok(app, &builder(), "set_end", json!({"name": "teacher", "title": "老师端", "enter": enter, "accounts": "site", "note": "x"}));
     for (path, content) in [
         ("index.html", "<h1>首页</h1>"),
         ("about.html", "<h1>关于我们</h1>"),
@@ -84,7 +84,7 @@ async fn a_function_on_an_ends_subdomain_is_its_own_or_else_the_sites() {
     let (_, _, _, body) = at(&app, Method::POST, "teacher.example.com", "/_fn/site", Some(json!({})), None).await;
     assert!(body.contains("\"site\""), "{body}");
     // Another surface's function is not reached from this one's address: only the site's own are.
-    ok(&app, &builder(), "set_end", json!({"name": "student", "title": "学生端", "note": "x"}));
+    ok(&app, &builder(), "set_end", json!({"name": "student", "title": "学生端", "accounts": "site", "note": "x"}));
     ok(&app, &builder(), "write_site_file", json!({"path": "student/_fn/mine.js", "content": "export default function () { return { from: 'student' }; }", "note": "x"}));
     publish_all(&app);
     let (s, _, _, body) = at(&app, Method::POST, "teacher.example.com", "/student/_fn/mine", Some(json!({})), None).await;

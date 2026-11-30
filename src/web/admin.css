@@ -1217,3 +1217,12 @@ html:not(.js) .js-only.copy { display: none; }
   .status .word, .mini .pill .word, .status .word.in, .mini .pill .word.in { animation: none; -webkit-text-fill-color: currentColor; background: none; }
   .steps ol > li.new { animation: none; }
 }
+
+/* A People page: its count and a search on one line; each person's attributes under their account. */
+.people-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; }
+.people-top .filters { padding: 0; }
+.who .attr-edit { margin-top: 4px; }
+.who .attr-edit > summary { gap: 6px; font-size: 13px; }
+.who .attr-edit:not([open]) > summary .txt { opacity: 0; transition: opacity var(--fast) ease; }
+.who li:hover .attr-edit > summary .txt, .who .attr-edit > summary:focus-visible .txt, .who .attr-edit > summary:has(.attr) .txt { opacity: 1; }
+@media (hover: none) { .who .attr-edit:not([open]) > summary .txt { opacity: 1; } }

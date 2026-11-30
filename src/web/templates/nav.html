@@ -64,7 +64,7 @@
 <details class="group config" data-end="{{ e.name }}" data-part="cfg"{% if e.config.open %} open{% endif %}>
 <summary class="item">{{ i.icon("gear") }}<span class="label">{{ "配置"|t }}</span>{% if e.config.pending %}<span class="mk" aria-hidden="true"></span><span class="sr">{{ "有改动"|t }}</span>{% endif %}{{ i.icon("caret-down", 14) }}</summary>
 <div class="views">
-{% if e.config.people %}<a class="sub" href="{{ e.config.people.href|safe }}"{% if e.config.people.here %} aria-current="page"{% endif %}>{{ e.config.people.title or ("人员"|t) }}</a>
+{% if e.config.people %}<a class="sub" href="{{ e.config.people.href|safe }}"{% if e.config.people.here %} aria-current="page"{% endif %}>{{ (e.config.people.title or "人员")|t }}</a>
 {% endif -%}
 {% for c in e.config.items %}{{ coll(c, "sub") }}{% endfor %}</div>
 </details>
@@ -85,11 +85,13 @@
 {% else -%}
 {% for e in nav.entries %}{{ entry(e) }}{% endfor -%}
 {% endif -%}
-{% if nav.members or nav.media or nav.releases -%}
+{#- The site's accounts are its own, in its Setup folder like any surface's. A nav with no surfaces listed (no
+    tree, the folded nav) still reaches them here. -#}
+{% if (nav.members and not tree) or nav.media or nav.releases -%}
 <span class="rule" aria-hidden="true"></span>
 <span class="cap">{{ "后台"|t }}</span>
 {% endif -%}
-{% if nav.members %}{{ item("/admin/members", "members", ("用户管理"|t), "users") }}
+{% if nav.members and not tree %}{{ item("/admin/people", "members", ("会员"|t), "users") }}
 {% endif -%}
 {% if nav.media %}{{ item("/admin/media", "media", ("素材库"|t), "images") }}
 {% endif -%}

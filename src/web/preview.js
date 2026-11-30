@@ -11,7 +11,7 @@
 //                   {type:"hc:style", src, prop, value} {type:"hc:deselect"}
 // preview -> admin: {type:"hc:ready", path, changes, canBack, canForward} {type:"hc:picked", items:[{path, selector, text, change}]}
 //                   {type:"hc:navigated", path, canBack, canForward}
-//                   {type:"hc:select", src, tag, text, rect, style, menu} {type:"hc:rect", rect} {type:"hc:deselect"} {type:"hc:text", src, text}
+//                   {type:"hc:select", src, tag, text, rect, style, menu} {type:"hc:rect", rect} {type:"hc:deselect"} {type:"hc:text", src, text, was}
 // The canvas (selecting, editing text) only reports: the admin page checks and saves every edit.
 (() => {
   "use strict";
@@ -307,7 +307,7 @@
     el.removeAttribute("contenteditable");
     const text = plainText(el).replace(/\n$/, "");
     if (!keep || text === before) { if (!keep) setPlain(el, before); }
-    else send({ type: "hc:text", src: el.dataset.hcSrc, text });
+    else send({ type: "hc:text", src: el.dataset.hcSrc, text, was: before });
     redraw();
   }
   // Dragging moves an element (translate), a handle resizes it (width/height). Both apply at once to every

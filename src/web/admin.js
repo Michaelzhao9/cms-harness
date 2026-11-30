@@ -1076,8 +1076,10 @@ if (cbar && frame) {
         refreshUndo();
       }
     } else if (m.type === 'hc:text' && csel && m.src === csel.src && typeof m.text === 'string') {
-      canvasSave('/admin/canvas/text', { src: m.src, tag: csel.tag, text: m.text })
+      canvasSave('/admin/canvas/text', { src: m.src, tag: csel.tag, text: m.text, was: typeof m.was === 'string' ? m.was : '' })
         .then((out) => {
+          // A text the page shows from a record was changed there: say where, as a draft.
+          if (out.record) toast(tr('改好了', 'Changed'), tr(`改在了「${out.record.collection}」的「${out.record.field}」里，是草稿。`, `Changed in ${out.record.collection}, ${out.record.field}: a draft.`), false, true);
           // New line breaks move the positions after them: the preview has to catch up.
           if (out.reload) reloadFrames();
         })

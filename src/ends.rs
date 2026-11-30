@@ -38,6 +38,62 @@ pub struct End {
     pub people_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags_title: Option<String>,
+    /// Whose accounts it takes: none, its own (the usual: a surface's people are its own, and an account of
+    /// another surface is nobody here); or another surface's, when the same people use both (a members' area of
+    /// the site takes the site's, `""`). One step only: a surface named here keeps accounts of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<String>,
+    /// Visitors may make their own account here. Off unless said: a surface's accounts are handed out on its
+    /// People page. (The site's own sign-up is `members::signup_enabled`.)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signup: bool,
+}
+
+/// Whose accounts surface `name` takes (`""`: the site, which keeps its own), among `ends`: its own name, or the
+/// surface it borrows from. A surface that is not there takes nobody's but its own.
+pub fn accounts_in(ends: &[End], name: &str) -> String {
+    ends.iter().find(|e| e.name == name).and_then(|e| e.accounts.clone()).unwrap_or_else(|| name.to_string())
+}
+
+/// Whose accounts the page or function at site path `rel` (no leading slash) takes, on the live site or the
+/// drafts (`preview`): a member of any other surface is nobody there.
+pub fn accounts_at(conn: &Connection, rel: &str, preview: bool) -> String {
+    let ends = load(conn, preview);
+    // `/en/teacher/…` is `/teacher/…` in English: a language the site has in front of the path is not a folder.
+    let first = rel.split('/').next().unwrap_or_default();
+    let in_language = crate::langs::load(conn, preview).is_some_and(|l| l.list.iter().skip(1).any(|l| l.code == first));
+    let rel = if in_language { rel[first.len()..].trim_start_matches('/') } else { rel };
+    of(&ends, rel).map_or_else(String::new, |e| accounts_in(&ends, &e.name))
+}
+
+/// Whether visitors may make their own account among `owner`'s accounts (`""`: the site's).
+pub fn signup_open(conn: &Connection, owner: &str) -> bool {
+    if owner.is_empty() {
+        return crate::members::signup_enabled(conn, false);
+    }
+    crate::members::login_enabled(conn, false) && load(conn, false).iter().any(|e| e.name == owner && e.signup)
+}
+
+/// An older environment's accounts, all in one list, put where they belong: an account carrying the tags of
+/// exactly one surface becomes that surface's; every other one stays the site's.
+pub fn sort_old_members(conn: &Connection) -> Result<(), String> {
+    let ends: Vec<End> = load(conn, false).into_iter().chain(load(conn, true)).collect();
+    if ends.iter().all(|e| e.tags.is_empty()) {
+        return Ok(());
+    }
+    let rows: Vec<(i64, String)> = conn
+        .prepare("SELECT id, data FROM members")
+        .and_then(|mut q| q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|rows| rows.flatten().collect()))
+        .map_err(|e| e.to_string())?;
+    for (id, data) in rows {
+        let tags = crate::members::tags_of(&serde_json::from_str(&data).unwrap_or(Value::Null));
+        let mut owners: Vec<&str> = ends.iter().filter(|e| e.tags.iter().any(|t| tags.contains(t))).map(|e| e.name.as_str()).collect();
+        owners.dedup();
+        if let [only] = owners.as_slice() {
+            conn.execute("UPDATE members SET surface = ?2 WHERE id = ?1", crate::db::params![id, only]).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 /// A name the People page shows (the page's own, or what its tags are called): a few words, or none (`""` puts
@@ -58,6 +114,9 @@ pub struct Change {
     pub tags: Option<Vec<String>>,
     pub people_title: Option<String>,
     pub tags_title: Option<String>,
+    /// `""` gives the surface accounts of its own again.
+    pub accounts: Option<String>,
+    pub signup: Option<bool>,
 }
 
 /// The tags of a surface as they will be kept, or why one will not do. A tag is a short word: it is kept in a
@@ -218,7 +277,8 @@ pub fn list(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> 
             Some(_) => "published",
         };
         let (n, pending) = files(conn, &e.name, &now)?;
-        out.push(json!({ "name": e.name, "title": e.title, "path": format!("/{}/", e.name), "url": at(&e.name), "enter": e.enter, "tags": e.tags, "people_title": e.people_title, "tags_title": e.tags_title, "status": status, "files": n, "pending": pending || status != "published" }));
+        out.push(json!({ "name": e.name, "title": e.title, "path": format!("/{}/", e.name), "url": at(&e.name), "enter": e.enter, "tags": e.tags, "people_title": e.people_title, "tags_title": e.tags_title,
+            "accounts": e.accounts, "signup": e.signup, "status": status, "files": n, "pending": pending || status != "published" }));
     }
     for e in live.iter().filter(|l| !now.iter().any(|e| e.name == l.name)) {
         let (n, _) = files(conn, &e.name, &live)?;
@@ -229,7 +289,7 @@ pub fn list(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> 
 
 /// Makes a surface or changes one: a draft.
 pub fn set(conn: &Connection, actor: &Actor, name: &str, change: Change, note: &str) -> Result<Value, String> {
-    let Change { title, enter, tags, people_title, tags_title } = change;
+    let Change { title, enter, tags, people_title, tags_title, accounts, signup } = change;
     check_name(conn, name)?;
     let mut ends = load(conn, true);
     let title = title.map(|t| t.trim().to_string());
@@ -240,7 +300,7 @@ pub fn set(conn: &Connection, actor: &Actor, name: &str, change: Change, note: &
         Some(i) => i,
         None => {
             let title = title.clone().ok_or_else(|| format!("新建端“{name}”要给它一个标题（title），比如“老师端”。"))?;
-            ends.push(End { name: name.into(), title, enter: open_door(), tags: vec![], people_title: None, tags_title: None });
+            ends.push(End { name: name.into(), title, enter: open_door(), tags: vec![], people_title: None, tags_title: None, accounts: None, signup: false });
             ends.len() - 1
         }
     };
@@ -253,15 +313,28 @@ pub fn set(conn: &Connection, actor: &Actor, name: &str, change: Change, note: &
         ends[at].enter = e;
     }
     if let Some(t) = tags {
-        let tags = check_tags(t)?;
-        // A tag is one surface's: whoever looks after a surface's people (`web/people.rs`) is given those who carry
-        // its tags, and a word two surfaces shared would hand each the other's. Live surfaces count too: what is
-        // drafted away still lets people in until the next release.
-        let elsewhere = ends.iter().chain(load(conn, false).iter()).filter(|e| e.name != name).find_map(|e| e.tags.iter().find(|t| tags.contains(t)).map(|t| (t.clone(), e.title.clone())));
-        if let Some((tag, other)) = elsewhere {
-            return Err(format!("标签“{tag}”已经是“{other}”的标签：一个标签只属于一个端，给这个端换一个说法（比如前面加上端的名字）。"));
+        // A tag says what someone does on this surface; whose people they are is the account's own (`Member::surface`).
+        ends[at].tags = check_tags(t)?;
+    }
+    if let Some(from) = accounts.map(|a| a.trim().to_string()) {
+        ends[at].accounts = match from.as_str() {
+            f if f == name => None,
+            "" | "site" | "网站" => Some(String::new()),
+            f => {
+                let other = ends.iter().find(|e| e.name == f).ok_or_else(|| format!("没有叫“{f}”的端：accounts 写另一个端的名字，网站本身写 site。"))?;
+                if other.accounts.is_some() {
+                    return Err(format!("“{f}”自己用的是别的端的账号：accounts 要写一个有自己账号的端。"));
+                }
+                Some(f.to_string())
+            }
+        };
+        // A surface whose accounts another takes keeps its own.
+        if ends[at].accounts.is_some() && ends.iter().any(|e| e.accounts.as_deref() == Some(name)) {
+            return Err("别的端在用这个端的账号，它自己就不能再用别处的账号。".into());
         }
-        ends[at].tags = tags;
+    }
+    if let Some(on) = signup {
+        ends[at].signup = on;
     }
     if let Some(t) = people_title {
         ends[at].people_title = page_word(t)?;
