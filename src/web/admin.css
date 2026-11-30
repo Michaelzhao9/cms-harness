@@ -1058,3 +1058,30 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
 .review .change + .change { border-top-color: rgba(0, 0, 0, .06); }
 @media (prefers-reduced-motion: reduce) { .review .change { transition: none; } }
 .records > .note + .tabs { margin-top: 14px; }
+
+/* ---- a phone: the page first. The nav is one bar that opens, the conversation comes after the page (on the
+   workbench it is the page, and stays first). ---- */
+.navburger { display: none; }
+@media (max-width: 860px) {
+  .shell .nav { padding: 8px 10px; border-right: 0; border-bottom: 1px solid var(--hair); }
+  .nav .brand { margin: 0; }
+  .nav .navtoggle { display: none; }
+  .navburger { display: flex; margin-left: auto; cursor: pointer; }
+  .navburger .icon { transition: transform .2s var(--ease); }
+  .nav:has(.navopen:checked) .navburger .icon { transform: rotate(180deg); }
+  .nav:has(.navopen:focus-visible) .navburger { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .nav:not(:has(.navopen:checked)) > :not(.brand) { display: none; }
+  .nav:has(.navopen:checked) { padding-bottom: 12px; }
+  .shell:not(.workbench) > .main { order: 1; margin-top: 8px; }
+  .shell:not(.workbench) > .chat { order: 2; }
+  .head { padding: 18px 18px 10px; }
+  .tabs, .filters { padding-left: 18px; padding-right: 18px; }
+  .filters .find { flex: 1 1 160px; width: auto; }
+  .scroll { padding: 0 6px; }
+  .page { padding: 18px 18px 32px; }
+  .records > .set.about { margin-left: 18px; margin-right: 18px; }
+  .cfg-of { margin-left: 18px; margin-right: 18px; }
+  .cfg.one .editor { padding-left: 18px; padding-right: 18px; }
+  .cfg .editor .fields > .fd { grid-template-columns: 1fr; }
+  .menu .sheet-pop { width: min(320px, calc(100vw - 36px)); }
+}

@@ -33,6 +33,9 @@
 <input type="hidden" name="nav" value="{{ 'open' if nav.collapsed else 'collapsed' }}">
 <button type="submit" class="ib sm" aria-label="{{ ('展开导航'|t) if nav.collapsed else ('收起导航'|t) }}">{{ i.icon("sidebar-simple", 18) }}</button>
 </form>
+{#- On a phone the nav is one bar until it is opened: the page comes first. No script: a tick the bar's button sets. -#}
+<input type="checkbox" id="nav-open" class="navopen sr" aria-label="{{ '导航'|t }}">
+<label for="nav-open" class="ib navburger" aria-hidden="true">{{ i.icon("caret-down", 18) }}</label>
 </div>
 {% set tree = nav.tree and not nav.collapsed -%}
 {% if nav.ends -%}
