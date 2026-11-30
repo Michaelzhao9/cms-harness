@@ -1688,11 +1688,11 @@ QQ 没有收下这条消息（{}：{}）。	QQ did not take this message ({}: {}
 至少 6 位	At least 6 characters
 这个端没有人员页：它用不到账号。	This surface has no People page: it has no use for accounts.
 邮箱或账号	Email or account name
-配置	Configuration
+配置	Setup
 “{}”不能用：人员页的名字和标签的叫法最多 12 个字，里面不能有看不见的字符。	“{}” will not do: the People page's name and what its tags are called are at most 12 characters, with none that cannot be seen.
 这个端没有这个标签。	This surface has no such tag.
 标签“{}”已经是“{}”的标签：一个标签只属于一个端，给这个端换一个说法（比如前面加上端的名字）。	The tag “{}” is already a tag of “{}”: a tag belongs to one surface, so give this surface another word (its own name in front, say).
-发布状态	Published
+发布状态	Release
 导入导出	Import and export
 导出成表格（CSV）	Export as a sheet (CSV)
 从表格导入	Import from a sheet
@@ -1701,3 +1701,6 @@ QQ 没有收下这条消息（{}：{}）。	QQ did not take this message ({}: {}
 我的	Yours
 服务器	Server
 对话的发布方式	How the chat publishes
+{} 人	{} people
+{} 人，这里是最近的 {} 人	{} people; these are the latest {}
+记着 {} 项	{} things kept

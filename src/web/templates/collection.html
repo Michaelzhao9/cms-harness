@@ -48,7 +48,7 @@
 {% if about -%}
 {%- set kinds = {"text": "一行文字", "richtext": "一大段文字", "number": "数字", "boolean": "是 / 否", "date": "日期", "select": "几选一", "media": "图片或文件", "relation": "关联别的内容"} %}
 <details class="set about">
-<summary><span class="set-t">{{ "这种内容本身"|t }}</span><span class="set-now">{{ about.fields|length }} {{ "项"|t }}{% if about.group %} · {{ about.group }}{% endif %}</span>{{ i.icon("caret-down", 14) }}</summary>
+<summary><span class="set-t">{{ "这种内容本身"|t }}</span><span class="set-now">{{ ("记着 " ~ about.fields|length ~ " 项")|t }}{% if about.group %} · {{ about.group }}{% endif %}</span>{{ i.icon("caret-down", 14) }}</summary>
 <div class="set-body">
 <p class="by">{{ "每一条记着："|t }}{% for f in about.fields %}<span class="chip">{{ f.title }} <span class="req">{{ kinds[f.kind]|default(f.kind)|t }}</span></span>{% endfor %}</p>
 <form class="fields" method="post" action="/admin/c/{{ about.name }}/field">
