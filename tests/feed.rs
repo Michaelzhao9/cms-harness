@@ -256,7 +256,13 @@ fn on_postgres_a_change_committed_late_is_not_skipped() {
 async fn one_client_cannot_hold_every_stream() {
     let app = app();
     notes(&app, "public");
-    let open = || cms_harness::api::router(app.clone()).oneshot(Request::get("/api/v1/content/notes/changes/stream").body(axum::body::Body::empty()).unwrap());
+    // From an address of its own: the count is kept for the whole process, and the other tests here open streams
+    // of theirs at the same moment.
+    let open = || {
+        let mut req = Request::get("/api/v1/content/notes/changes/stream").body(axum::body::Body::empty()).unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([203, 0, 113, 77], 4000))));
+        cms_harness::api::router(app.clone()).oneshot(req)
+    };
     let mut held = vec![];
     for _ in 0..64 {
         let resp = open().await.unwrap();
