@@ -1635,13 +1635,19 @@ pub fn setting_title(key: &str) -> &'static str {
 
 /// `records:<collection>` in a list of targets: every record of that collection with a change waiting, as
 /// `record:<id>`; the rest as they are. A batch of records goes to publish as one line.
-pub fn expand(conn: &Connection, list: &[String]) -> Result<Vec<String>, String> {
+pub fn expand(conn: &Connection, actor: &Actor, list: &[String]) -> Result<Vec<String>, String> {
+    let reach = crate::reach::Reach::of(conn, actor);
     let mut out = vec![];
     for t in list {
         let Some(name) = t.strip_prefix("records:") else {
             out.push(t.clone());
             continue;
         };
+        // A collection outside an actor's surfaces has nothing waiting, as far as they can tell: the same words
+        // as for one that is not there, and no record of it is named.
+        if reach.as_ref().is_some_and(|r| !r.collection(name)) {
+            return Err(format!("“{t}”：集合“{name}”没有等待发布的记录改动。"));
+        }
         let fail = |e: crate::db::Error| format!("读取集合“{name}”的待发布记录失败：{e}");
         let mut stmt = conn.prepare(&format!("SELECT id FROM records WHERE collection = ?1 AND {WAITS} ORDER BY id")).map_err(fail)?;
         let ids: Vec<i64> = stmt.query_map([name], |r| r.get(0)).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;

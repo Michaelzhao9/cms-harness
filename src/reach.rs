@@ -64,6 +64,9 @@ pub struct Reach {
     all: Vec<String>,
     /// The collections their surfaces' files use.
     collections: BTreeSet<String>,
+    /// The site's languages other than its first, drafted or live: an address may begin with one (`/en/…`), and
+    /// what follows is the address itself.
+    langs: Vec<String>,
 }
 
 impl Reach {
@@ -84,7 +87,8 @@ impl Reach {
             .and_then(|mut q| q.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()))
             .unwrap_or_default();
         let collections = names.into_iter().filter(|n| texts.iter().any(|t| site_uses(t, n))).collect();
-        Some(Reach { ends, all, collections })
+        let langs = [true, false].iter().filter_map(|draft| crate::langs::load(conn, *draft)).flat_map(|l| l.list.into_iter().skip(1).map(|l| l.code)).collect();
+        Some(Reach { ends, all, collections, langs })
     }
 
     pub fn end(&self, name: &str) -> bool {
@@ -101,16 +105,37 @@ impl Reach {
         self.end(surface_of(&self.all, path))
     }
 
+    /// An address without the language it begins with, as the site reads it (`pages::Visit::respond`): `/en/x`
+    /// is `/x` in English, and the surface is whatever `x` is under.
+    fn plain<'a>(&self, path: &'a str) -> &'a str {
+        let rel = path.trim_start_matches('/');
+        let first = rel.split('/').next().unwrap_or_default();
+        if self.langs.iter().any(|code| code == first) { rel[first.len()..].trim_start_matches('/') } else { rel }
+    }
+
+    /// The surface an address is in: the one its first folder names, else the site itself.
+    fn surface(&self, path: &str) -> &str {
+        let first = crate::routes::decode(self.plain(path).split('/').next().unwrap_or_default());
+        self.all.iter().find(|n| **n == first).map_or("", String::as_str)
+    }
+
     /// A page of the site, by its address: under a surface's name it is that surface's, else the site's own.
     pub fn page(&self, path: &str) -> bool {
-        let first = crate::routes::decode(path.trim_start_matches('/').split('/').next().unwrap_or_default());
-        self.end(if self.all.contains(&first) { first.as_str() } else { "" })
+        self.end(self.surface(path))
     }
 
     /// Whether an address is in no surface's folder: the site's own files, which every surface's pages may load.
     pub fn in_no_surface(&self, path: &str) -> bool {
-        let first = crate::routes::decode(path.trim_start_matches('/').split('/').next().unwrap_or_default());
-        !self.all.contains(&first)
+        self.surface(path).is_empty()
+    }
+
+    /// An address the preview or a check is asked for: a page of theirs, or a link by a record's number
+    /// (`/_r/<id>`, which answers with where that record's page is) to a record of theirs.
+    pub fn address(&self, conn: &Connection, path: &str) -> bool {
+        match self.plain(path).trim_end_matches('/').split('/').collect::<Vec<_>>().as_slice() {
+            ["_r", id] => id.parse().is_ok_and(|id| self.record(conn, id)),
+            _ => self.page(path),
+        }
     }
 
     /// Where their first surface opens, for a page that has to show one of theirs.

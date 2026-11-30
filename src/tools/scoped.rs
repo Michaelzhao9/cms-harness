@@ -116,7 +116,7 @@ fn within(conn: &Connection, reach: &Reach, name: &str, args: &Value) -> Checked
             _ => vec![],
         }),
         "check_page" => Ok(match args["path"].as_str() {
-            Some(path) if !reach.page(path) => one("path", None, path, absent(conn, "file", path)),
+            Some(path) if !reach.address(conn, path) => one("path", None, path, absent(conn, "file", path)),
             _ => vec![],
         }),
         "list_versions" | "restore_version" => single("target"),
@@ -125,9 +125,8 @@ fn within(conn: &Connection, reach: &Reach, name: &str, args: &Value) -> Checked
             found.extend(more);
             found
         })),
-        // Checked where publishing itself is (`changes::publish`), which a request and a schedule go through too.
-        "publish" => Ok(vec![]),
-        "schedule_publish" => targets("targets"),
+        // Checked where publishing itself is too (`changes::publish`), which a request and a schedule go through.
+        "publish" | "schedule_publish" => targets("targets"),
         // Their own only: checked where cancelling itself is (`schedule::cancel`), which the page comes to as well.
         "cancel_schedule" => Ok(vec![]),
         "undo_release" => Ok(match args["release_id"].as_i64() {

@@ -267,7 +267,7 @@ pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUse
         // their first surface's.
         let reach = crate::reach::Reach::of(&app.read(), &user.actor());
         let p = match &reach {
-            Some(reach) if !reach.page(&p) => reach.first_page(),
+            Some(reach) if !reach.address(&app.read(), &p) => reach.first_page(),
             _ => p,
         };
         let chat_ctx = if chat_ctx.starts_with("page:") { format!("page:{p}") } else { chat_ctx };

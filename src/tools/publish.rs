@@ -65,7 +65,7 @@ pub(super) fn check_structure_scope(actor: &Actor, target: &Target) -> Result<()
 
 pub(super) fn publish(conn: &Connection, actor: &Actor, a: Publish) -> Result<Value, String> {
     let note = check_note(&a.note)?;
-    let targets = a.targets.map(|list| changes::expand(conn, &list)?.iter().map(|t| Target::parse(t)).collect::<Result<Vec<_>, _>>()).transpose()?;
+    let targets = a.targets.map(|list| changes::expand(conn, actor, &list)?.iter().map(|t| Target::parse(t)).collect::<Result<Vec<_>, _>>()).transpose()?;
     let release = changes::publish(conn, actor, targets.as_deref(), note)?;
     Ok(json!({ "release_id": release.id, "published": changes::describe(conn, &release.published), "skipped": release.skipped }))
 }
@@ -96,7 +96,7 @@ pub(super) fn undo_release(conn: &Connection, actor: &Actor, a: UndoRelease) -> 
 
 pub(super) fn discard_draft(conn: &Connection, actor: &Actor, a: TargetArgs) -> Result<Value, String> {
     if a.target.starts_with("records:") {
-        let all = changes::expand(conn, std::slice::from_ref(&a.target))?;
+        let all = changes::expand(conn, actor, std::slice::from_ref(&a.target))?;
         for t in &all {
             changes::discard(conn, &Target::parse(t)?)?;
         }

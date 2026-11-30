@@ -1234,7 +1234,7 @@ async fn publish_step(turn: &Turn<'_>, origin: &str, preset: Option<&Approval>, 
     let (a, act, o, t, n) = (app.clone(), actor.clone(), origin.to_string(), targets.clone(), note.clone());
     let outcome = blocking(move || -> Result<Card, String> {
         let conn = a.conn();
-        let t = crate::changes::expand(&conn, &t)?;
+        let t = crate::changes::expand(&conn, &act, &t)?;
         // The account's own setting counts for the admin at the chat, and only for one who may publish at all.
         let basis = basis.or_else(|| admin.filter(|id| act.can(Scope::Publish) && publishes_directly(&conn, *id)).map(|_| "管理员在设置里打开了「对话做完直接发布」".to_string()));
         let Some(basis) = basis else {

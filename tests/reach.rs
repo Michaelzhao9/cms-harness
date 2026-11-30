@@ -341,3 +341,86 @@ async fn their_preview_shows_their_surfaces_drafts_and_not_anothers() {
     let all = preview_base(&app, &b.0).await;
     assert_eq!(get_with(&app, &format!("{all}/student/"), None).await.0, StatusCode::OK);
 }
+
+/// A session for an admin given these surfaces, made after the top account: (cookie, csrf).
+async fn session_with(app: &Shared, ends: &[&str]) -> (String, String) {
+    admin_session(app, "builder").await;
+    let s = admin_session(app, "editor").await;
+    let (list, id): (Vec<String>, i64) = (ends.iter().map(|e| e.to_string()).collect(), id_of(app, "editor@test"));
+    auth::set_ends(&app.conn(), id, Some(&list)).unwrap();
+    s
+}
+
+#[tokio::test]
+async fn a_language_in_front_of_an_address_does_not_change_whose_surface_it_is() {
+    let app = app();
+    school(&app);
+    ok(&app, &builder(), "set_site_settings", json!({ "note": "多语言", "languages": { "list": [{ "code": "zh", "name": "中文" }, { "code": "en", "name": "English" }] } }));
+    publish_all(&app);
+    let homework = record(&app, "homework", "第一课");
+    publish_all(&app);
+
+    // An admin of the site only: the student surface is not theirs in any language, by the preview or by a check.
+    let site = session_with(&app, &[""]).await;
+    let base = preview_base(&app, &site.0).await;
+    for path in ["/student/", "/en/student/", "/en/student/app.js", "/en/teacher/"] {
+        let got = get_with(&app, &format!("{base}{path}"), None).await;
+        assert!(got.0 == StatusCode::NOT_FOUND && !got.2.contains("学生") && !got.2.contains("student secret"), "{path}: {} {}", got.0, got.2);
+    }
+    assert_eq!(get_with(&app, &format!("{base}/en/"), None).await.0, StatusCode::OK, "their own site, in English");
+    let who = auth::admin_actor("editor@test", "editor", Some(vec![String::new()]));
+    for (asked, absent) in [("/en/student/", "/en/student/zz"), ("/student/", "/student/zz")] {
+        let (theirs, missing) = (call(&app, &who, "check_page", json!({ "path": asked })).unwrap(), call(&app, &builder(), "check_page", json!({ "path": absent })).unwrap());
+        assert_eq!(theirs.to_string(), missing.to_string().replace(absent, asked), "{asked}: checked as a page that is not there");
+    }
+    // A link by a record's number answers with where that record's page is: not for a record that is not theirs.
+    let got = get_with(&app, &format!("{base}/_r/{homework}"), None).await;
+    assert!(got.0 == StatusCode::NOT_FOUND && !got.1.contains_key("location"), "{} {:?}", got.0, got.1.get("location"));
+    // The workbench shows a page of theirs whatever language the address asked for began with.
+    let page = get_with(&app, "/admin?p=/en/student/", Some(&site.0)).await.2;
+    assert!(!page.contains("/student/") && !page.contains("学生端"), "the workbench was sent to another surface");
+}
+
+#[tokio::test]
+async fn an_admin_of_one_surface_opens_it_in_every_language_and_no_other_surfaces_files() {
+    let app = app();
+    school(&app);
+    ok(&app, &builder(), "set_site_settings", json!({ "note": "多语言", "languages": { "list": [{ "code": "zh", "name": "中文" }, { "code": "en", "name": "English" }] } }));
+    publish_all(&app);
+    let s = session_with(&app, &["teacher"]).await;
+    let base = preview_base(&app, &s.0).await;
+    // Their own surface in English is theirs (the same check, seen from the other side).
+    for path in ["/teacher/", "/en/teacher/", "/en/teacher/app.js", "/site.css", "/en/site.css"] {
+        assert_eq!(get_with(&app, &format!("{base}{path}"), None).await.0, StatusCode::OK, "{path}");
+    }
+    // Another surface's file is not let through as "the site's own" because a language stands in front of it.
+    for path in ["/en/student/app.js", "/en/student/", "/student/app.js"] {
+        let got = get_with(&app, &format!("{base}{path}"), None).await;
+        assert!(got.0 == StatusCode::NOT_FOUND && !got.2.contains("student secret"), "{path}: {} {}", got.0, got.2);
+    }
+}
+
+#[test]
+fn asking_to_publish_a_collection_outside_reach_says_nothing_of_what_waits_there() {
+    let app = app();
+    school(&app);
+    let who = teacher();
+    record(&app, "grades", "三班");
+    let salary = record(&app, "salaries", "王老师");
+    // Outside with a draft waiting, outside with nothing waiting, and not there at all: the same words, and no
+    // record of theirs or anyone's is named.
+    let said = |collection: &str| call(&app, &who, "publish", json!({ "targets": [format!("records:{collection}")], "note": "发" })).unwrap_err();
+    let (waiting, idle, nowhere) = (said("salaries"), said("news"), said("nothing"));
+    assert_eq!(waiting.replace("salaries", "·"), nowhere.replace("nothing", "·"));
+    assert_eq!(idle.replace("news", "·"), nowhere.replace("nothing", "·"));
+    assert!(!waiting.contains(&format!("record:{salary}")), "{waiting}");
+    // The same from the kernel's own way in, which the assistant's publish comes through.
+    let direct = cms_harness::changes::expand(&app.conn(), &who, &["records:salaries".to_string()]).unwrap_err();
+    let missing = cms_harness::changes::expand(&app.conn(), &builder(), &["records:nothing".to_string()]).unwrap_err();
+    assert_eq!(direct, missing.replace("nothing", "salaries"));
+    // By its number, a record outside is not waiting, as one that is not there is not.
+    let by_number = |id: i64| call(&app, &who, "publish", json!({ "targets": [format!("record:{id}")], "note": "发" })).unwrap_err();
+    assert_eq!(by_number(salary).replace(&salary.to_string(), "·"), by_number(999_999).replace("999999", "·"));
+    // And their own still publishes.
+    assert!(call(&app, &who, "publish", json!({ "targets": ["records:grades"], "note": "发" })).is_ok());
+}

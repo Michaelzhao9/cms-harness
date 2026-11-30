@@ -120,7 +120,7 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
             let rel = path.trim_start_matches('/');
             let last = rel.rsplit('/').next().unwrap_or_default();
             let asset = last.contains('.') && !last.ends_with(".html") && !crate::func::is_fn_path(rel);
-            let theirs = reach.page(&path) || (asset && reach.in_no_surface(&path));
+            let theirs = reach.address(&conn, &path) || (asset && reach.in_no_surface(&path));
             if !theirs {
                 return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")], "没有这个页面。").into_response();
             }
