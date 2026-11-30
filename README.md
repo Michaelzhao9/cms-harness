@@ -104,9 +104,7 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
 
 ## ✨ What you get
 
-> 🆕 marks what is new since 0.4.
->
-> **Some of it is newer than the 0.4.0 on the Releases page, and is not in that download or the Docker image yet**; build the main branch from source for it, or wait for the next release: running the chat on a ChatGPT account or on Claude Code, the assistant asking to publish and publishing on consent given in advance, files dragged into the chat, running it from a chat app, the top account and admins with surfaces of their own, hand edits undone one by one, and the sidebar folded by surface.
+> 🆕 marks what is new in 0.4 and 0.5.
 
 ### Build with AI, safely
 
