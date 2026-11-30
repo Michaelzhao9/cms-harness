@@ -17,6 +17,11 @@ pub mod site;
 pub mod llm;
 pub mod channels;
 pub mod chatgpt;
+// Claude Code is reached over a Unix socket; where there are none, a stand-in says so.
+#[cfg(unix)]
+pub mod claude_code;
+#[cfg(not(unix))]
+#[path = "claude_code_other.rs"]
 pub mod claude_code;
 pub mod chat;
 pub mod skills;
