@@ -22,11 +22,11 @@
 <form class="stack" method="post" action="/account/login">
 {% if error %}<p class="error" role="alert">{{ error|t }}</p>{% endif %}
 <input type="hidden" name="next" value="{{ next }}">
-<label>{{ "邮箱"|t }}<input type="email" name="email" value="{{ email }}" autocomplete="email" required></label>
+<label>{{ "邮箱或账号"|t }}<input type="text" name="email" value="{{ email }}" inputmode="email" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
 <label>{{ "密码"|t }}<input type="password" name="password" autocomplete="current-password" required></label>
 <button class="btn" type="submit">{{ "登录"|t }}</button>
 </form>
-<p class="soft">{{ "还没有账号？"|t }}<a href="/account/signup{% if next %}?next={{ next|urlencode }}{% endif %}">{{ "注册"|t }}</a></p>
+{% if signup %}<p class="soft">{{ "还没有账号？"|t }}<a href="/account/signup{% if next %}?next={{ next|urlencode }}{% endif %}">{{ "注册"|t }}</a></p>{% endif %}
 {% endif %}
 </div>
 {% endblock %}

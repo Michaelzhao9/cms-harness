@@ -484,6 +484,34 @@ figcaption code { padding: 0; background: none; font-size: 11px; color: var(--mu
 .history { max-width: 720px; display: flex; flex-direction: column; gap: 14px; }
 /* A member's attributes, typed as `kind=teacher, class=3`. */
 .attrs { display: flex; align-items: center; gap: 8px; margin: 0; }
+/* A surface's People page: one row to a person, their tags picked by a click, a new account folded at the foot. */
+.people { max-width: 860px; }
+.people section { margin-top: 10px; }
+.people h2 { font-size: 13px; font-weight: 500; color: var(--muted); }
+.people .set > summary > .icon { margin-left: auto; }
+.who { margin-top: 10px; }
+.who li { flex-wrap: nowrap; gap: 14px; min-height: 64px; }
+.who li.none { color: var(--muted); }
+.who .face { flex: none; width: 38px; height: 38px; display: flex; align-items: center; justify-content: center; border-radius: 19px; background: var(--mark-tint); color: var(--mark-ink); font-size: 15px; font-weight: 600; }
+.who .name { font-size: 15px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.who .by { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.who li.off .face { background: var(--tint); color: var(--ink-3); }
+.who li.off .name { color: var(--muted); font-weight: 500; }
+.who .menu { position: relative; }
+.who .menu .pop { top: 30px; min-width: 240px; padding: 14px; }
+.who .txt { white-space: nowrap; }
+.tagpicks { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; padding: 0; border: 0; min-width: 0; }
+.tagpicks legend { margin-bottom: 8px; padding: 0; }
+.tagpicks form { margin: 0; }
+.who .tagpicks { flex-wrap: nowrap; }
+.tagpick { display: inline-flex; align-items: center; height: 30px; padding: 0 13px; border-radius: 15px; box-shadow: inset 0 0 0 1px var(--rule); background: #fff; color: var(--muted); font-size: 13px; font-weight: 500; white-space: nowrap; cursor: pointer; transition: background .15s var(--ease), color .15s var(--ease), box-shadow .15s var(--ease); }
+.tagpick:hover { color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink-3); }
+.tagpick input { position: absolute; opacity: 0; pointer-events: none; }
+.tagpick[aria-pressed="true"], .tagpick:has(input:checked) { background: var(--ink); color: #fff; box-shadow: none; font-weight: 600; }
+.tagpick:focus-visible, .tagpick:has(input:focus-visible) { outline: 2px solid var(--ink); outline-offset: 2px; }
+.people .set { border-bottom: 1px solid var(--hair); }
+.people .pair2 { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+@media (max-width: 720px) { .who li { flex-wrap: wrap; } .who .tagpicks { flex-wrap: wrap; flex-basis: 100%; padding-left: 52px; } }
 .attrs .in { height: 32px; min-width: 14em; padding: 0 10px; border: 1px solid var(--rule); border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 /* A collection as a spreadsheet: out as CSV, rows in as drafts. */
 .sheet { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 8px 28px 10px; font-size: 13px; }

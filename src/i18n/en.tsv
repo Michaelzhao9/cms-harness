@@ -779,6 +779,8 @@ name 要是一段文字，或者 null 恢复默认。	name must be text, or null
 。	.
 修改网站设置	Change site settings
 设置会员登录	Set member login
+设置访客自己注册	Set sign-up by visitors
+访客自己注册	Sign-up by visitors
 搜索 {}	Search {}
 搜索失败：{}	Search failed: {}
 备份	Backup
@@ -1678,3 +1680,11 @@ QQ 没有收下这条消息（{}：{}）。	QQ did not take this message ({}: {}
 没有这个连接。	There is no such connection.
 你管理的范围之外还有东西拦着这次发布（比如别处的内容还链接着要删的记录）：请找最高管理员。	Something outside what you manage stands in the way of this publish (other content may still link to a record being removed): ask the top admin.
 这台服务器是 Windows，还不能通过 Claude Code 跑对话：请换一种模型服务，或者把环境装在 Linux 或 macOS 上。	This server runs Windows, where the chat cannot run through Claude Code yet: pick another model service, or run the environment on Linux or macOS.
+人员	People
+标签	Tags
+新建一个账号	A new account
+换密码	New password
+还没有人。	Nobody yet.
+至少 6 位	At least 6 characters
+这个端没有人员页：它用不到账号。	This surface has no People page: it has no use for accounts.
+邮箱或账号	Email or account name

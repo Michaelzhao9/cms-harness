@@ -80,7 +80,7 @@ pub fn account_page(app: &App, conn: &Connection, which: &str, form: Value, stat
     let path = format!("/account/{which}");
     let v = Visit { app, conn, mode: Mode::Live, base: "", path: &path, query: &[], if_none_match: None, framers: "'self'".into(), member: None, lang, admin_url: "/admin".into(),
         host: String::new(), accept_language: String::new(), site: Default::default() };
-    let mut extra = json!({ "mode": which, "next": "", "email": "", "name": "", "error": null });
+    let mut extra = json!({ "mode": which, "next": "", "email": "", "name": "", "error": null, "signup": crate::members::signup_enabled(conn, false) });
     if let (Some(e), Value::Object(f)) = (extra.as_object_mut(), form) {
         e.extend(f);
     }
@@ -247,11 +247,13 @@ impl Visit<'_> {
         }
         let parts: Vec<&str> = rel.trim_end_matches('/').split('/').collect();
         if let ["account", which @ ("login" | "signup")] = parts.as_slice() {
-            if !crate::members::login_enabled(self.conn, self.mode == Mode::Preview) {
+            let preview = self.mode == Mode::Preview;
+            let signup = crate::members::signup_enabled(self.conn, preview);
+            if !crate::members::login_enabled(self.conn, preview) || (*which == "signup" && !signup) {
                 return Ok(self.not_found());
             }
             let next = self.query.iter().find(|(k, _)| k == "next").map(|(_, v)| safe_next(v)).unwrap_or_default();
-            return Ok(self.page(&self.account_template(which), json!({ "mode": which, "next": next, "email": "", "name": "", "error": null }), StatusCode::OK));
+            return Ok(self.page(&self.account_template(which), json!({ "mode": which, "next": next, "email": "", "name": "", "error": null, "signup": signup }), StatusCode::OK));
         }
         if parts == [""] {
             return Ok(self.page("_hc/home.html", json!({}), StatusCode::OK));

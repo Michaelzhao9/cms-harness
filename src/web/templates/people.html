@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block title %}{{ heading }}{% endblock %}
+{% block main %}
+{%- import "icons.html" as i %}
+<div class="page env people">
+<h1>{{ heading }}</h1>
+{% if error %}<p class="note bad" role="alert">{{ error|t }}</p>{% endif %}
+
+<section aria-labelledby="people-list">
+<h2 id="people-list">{{ summary|t }}</h2>
+<ul class="went who">
+{% for r in rows -%}
+<li{% if r.disabled %} class="off"{% endif %}>
+<span class="face" aria-hidden="true">{{ r.face }}</span>
+<span class="grow"><span class="name">{% if r.name %}{{ r.name }}{% else %}{{ r.account }}{% endif %}</span><span class="by">{{ r.account }}</span></span>
+{% if r.disabled -%}
+<span class="kind">{{ "已停用"|t }}</span>
+{%- else -%}
+{% if r.tags %}<span class="tagpicks" role="group" aria-label="{{ '标签'|t }}">
+{%- for t in r.tags %}<form method="post" action="/admin/e/{{ end }}/people/{{ r.id }}/tags"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="tag" value="{{ t.name }}"><input type="hidden" name="on" value="{{ '0' if t.on else '1' }}"><button type="submit" class="tagpick" aria-pressed="{{ 'true' if t.on else 'false' }}">{{ t.name }}</button></form>
+{%- endfor %}</span>{% endif %}
+<details class="menu" data-menu>
+<summary class="txt">{{ "换密码"|t }}</summary>
+<div class="pop form-pop">
+<form class="fields" method="post" action="/admin/e/{{ end }}/people/{{ r.id }}/password" autocomplete="off">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="fd"><label class="lb" for="pw-{{ r.id }}">{{ "新密码"|t }}</label><input class="in" id="pw-{{ r.id }}" type="text" name="password" minlength="{{ min }}" maxlength="200" autocapitalize="none" spellcheck="false" autocomplete="off" placeholder="{{ ('至少 ' ~ min ~ ' 位')|t }}" required></div>
+<div class="actions"><button type="submit" class="btn">{{ "保存"|t }}</button></div>
+</form>
+</div>
+</details>
+{%- endif %}
+<form method="post" action="/admin/e/{{ end }}/people/{{ r.id }}/status"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="status" value="{{ 'active' if r.disabled else 'disabled' }}"><button type="submit" class="txt">{{ ("恢复"|t) if r.disabled else ("停用"|t) }}</button></form>
+</li>
+{% else -%}
+<li class="none">{{ "还没有人。"|t }}</li>
+{% endfor -%}
+</ul>
+
+<details class="set"{% if error or not rows %} open{% endif %}>
+<summary><span class="set-t">{{ "新建一个账号"|t }}</span>{{ i.icon("caret-down", 14) }}</summary>
+<div class="set-body">
+<form class="fields" method="post" action="/admin/e/{{ end }}/people" autocomplete="off">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="pair2">
+<div class="fd"><label class="lb" for="p-name">{{ "名字"|t }}</label><input class="in" id="p-name" type="text" name="name" value="{{ typed.name }}" maxlength="80" required></div>
+<div class="fd"><label class="lb" for="p-account">{{ "账号"|t }}</label><input class="in" id="p-account" type="text" name="account" value="{{ typed.account }}" maxlength="254" autocapitalize="none" spellcheck="false" required></div>
+<div class="fd"><label class="lb" for="p-password">{{ "密码"|t }}</label><input class="in" id="p-password" type="text" name="password" minlength="{{ min }}" maxlength="200" autocapitalize="none" spellcheck="false" autocomplete="off" placeholder="{{ ('至少 ' ~ min ~ ' 位')|t }}" required></div>
+</div>
+{% if tags -%}
+<fieldset class="tagpicks"><legend class="lb">{{ "标签"|t }}</legend>
+{% for t in tags %}<label class="tagpick"><input type="checkbox" name="tag" value="{{ t }}"{% if typed.tags and t in typed.tags %} checked{% endif %}><span>{{ t }}</span></label>
+{% endfor -%}
+</fieldset>
+{%- endif %}
+<div class="actions"><button type="submit" class="btn">{{ "新建"|t }}</button></div>
+</form>
+</div>
+</details>
+</section>
+</div>
+{% endblock %}

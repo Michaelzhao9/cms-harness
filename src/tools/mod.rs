@@ -76,11 +76,12 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<NoArgs>("get_site_settings", Scope::Read, "读取网站的前端设置：import_map（浏览器里 import 的包从哪个网址加载）和 script_origins（网站允许加载脚本的其他来源，默认 https://esm.sh）。"),
             spec::<SetSiteSettings>("set_site_settings", Scope::Structure, "修改网站的设置（草稿，发布后生效）：name 是站点名称（网页标题、内置页面和后台都用它），import_map、script_origins 管前端脚本。只传要改的项，传 null 恢复默认。例：用 React 时 import_map 设为 {\"imports\": {\"react\": \"https://esm.sh/react@19\", \"react/jsx-runtime\": \"https://esm.sh/react@19/jsx-runtime\", \"react-dom/client\": \"https://esm.sh/react-dom@19/client\"}}。"),
             spec::<SetMemberLogin>("set_member_login", Scope::Structure, "打开或关闭网站的会员注册和登录（草稿，发布后生效）。打开后网站有 /account/signup、/account/login 页面和 /api/v1/members/* 接口；退出登录是 POST /account/logout，页面里写成 <form method=\"post\" action=\"/account/logout\"><button>退出</button></form>，写成链接是打不开的；模板里 member 是当前登录的会员；后台左边会自动出现「用户管理」，关闭后它自动消失；要改它的样子，用 set_view 并写 collection: \"_members\"（字段 email、name、status、created_at、last_login）。网站要做登录功能时用它，不要自己建会员集合。"),
+            spec::<SetMemberSignup>("set_member_signup", Scope::Structure, "打开或关闭访客自己注册（草稿，发布后生效）。会员登录打开时默认是开的；账号都由你发的网站（员工系统：函数里用 members.create 建账号）把它关掉：/account/signup 和注册接口就没有了，登录照常。"),
             spec::<CheckPage>("check_page", Scope::Read, "检查草稿里的一个页面，就像预览会显示的那样：渲染有没有报错（带原因）、站内链接和引用的文件有没有指向不存在的地方、标题和各级小标题，以及该补的东西（没有 title、没有 viewport、图片没有 alt 等）。还有线上不会执行的东西（will_not_work：写在页面里的脚本、标签上的 onclick、来自没被允许的网站的脚本和样式，每条带着怎么改）。写完或改完页面后调用它，ok 不是 true 就先修好。path 是页面的网址，比如 / 或 /about。member 让它以某个会员的身份看这个页面，会员不必真的存在（{\"name\": \"王老师\", \"kind\": \"teacher\"}）；door 是这个人上线后在这个端门口会遇到什么：open、login（被带去登录）或 refused（被拒绝）。"),
             spec::<RunFunction>("run_function", Scope::Read, "试运行草稿里的一个服务器端函数，什么都不会真的写入：返回它的回答（status、body）、console.log 的内容和出错原因。函数是 _fn 文件夹下的站点文件，网址去掉扩展名：_fn/add.js 是 /_fn/add，teacher/_fn/grade.js 是 /teacher/_fn/grade。写完函数先用它试一遍。method 默认 GET；body 是请求内容；member_id 让它以某个已有的会员的身份运行，member 给一个假想的会员（{\"email\": \"t@example.com\", \"kind\": \"teacher\"}），还没有人注册时就能试。函数在一个端里时，先过这个端的门：进不去的人得到的是门的回答（401 或 403），和线上一样。headers 是请求头（req.headers），raw 是请求内容的原文（req.raw），要验别的服务发来的签名时用它们来试。timer: true 让它像定时任务那样被调用（req.method 是 \"TIMER\"，有 req.timer，没有会员，不过端的门），这时 path 可以是没有网址的文件（/_fn/_jobs/sweep）。函数里除了 db、reply、notify，还有 crypto（randomUUID、random(n)、sha256、hmac、equal）、services（调搭建者登记的外部服务：call、hmac、sign、verify；试运行不会真的发请求，hmac、sign 给的是假签名）和 req.headers、req.raw、req.ip；函数文件可以 import 别的函数文件（import { x } from \"./_lib.js\"，相对路径、写出扩展名，只能是 _fn 文件夹里的 .js、.mjs、.ts），名字或所在文件夹以 _ 开头的是模块，没有网址，只给别的函数引入或给定时任务调用。"),
             spec::<FunctionLog>("function_log", Scope::Read, "线上的函数最近出错或写了日志的运行：时间、网址、状态、用时、出错原因、console.log 的内容。path 只看某一个函数。"),
             spec::<NoArgs>("list_ends", Scope::Read, "列出这个环境里的端：第一个是网站本身（name 为空，网址 /），其余每个端是一个有名字的文件夹（文件写在 <name>/ 下，网址 /<name>/），带标题、谁能进（enter）、状态和文件数。"),
-            spec::<SetEnd>("set_end", Scope::Structure, "新建或修改一个端（草稿，发布后生效）。不同的人要用不同的界面时（学生端、老师端、门店端），给每一种人建一个端：name 是它的文件夹名和网址（/<name>/），title 是给人看的名字，enter 是谁能进：public（默认）、members（登录的会员都能进）或一句只看会员的条件，比如 member.kind == 'teacher'（属性用 set_member_data 设）；没登录的访客会被带去登录，不符合条件的会员会被拒绝，端里的页面和函数不用自己检查。端的页面用 write_site_file 写在 <name>/ 下，比如 teacher/index.html。数据是整个环境共用的，各个端读写同一批集合。"),
+            spec::<SetEnd>("set_end", Scope::Structure, "新建或修改一个端（草稿，发布后生效）。不同的人要用不同的界面时（学生端、老师端、门店端），给每一种人建一个端：name 是它的文件夹名和网址（/<name>/），title 是给人看的名字，enter 是谁能进：public（默认）、members（登录的会员都能进）或一句只看会员的条件，比如 member.kind == 'teacher'（属性用 set_member_data 设）；没登录的访客会被带去登录，不符合条件的会员会被拒绝，端里的页面和函数不用自己检查。端的页面用 write_site_file 写在 <name>/ 下，比如 teacher/index.html。数据是整个环境共用的，各个端读写同一批集合。tags 是这个端的人能带的标签（比如 [\"销售\", \"仓库\", \"会计\"]）：定了以后，后台左边这个端的下面就多出「人员」页，搭建者在那里手工建账号、点选标签、换密码、停用，不用再为管人另做一个端；一个人带着哪些标签在他的 tag 属性里，用顿号连着（销售、仓库），端里的函数读 req.member.tag 来决定每种标签能做什么。"),
             spec::<DeleteEnd>("delete_end", Scope::Structure, "删除一个端，连同它文件夹里的所有文件（草稿，发布后才真正删除）。"),
             spec::<NoArgs>("list_services", Scope::Read, "列出搭建者在 设置 → 外部服务 里登记的外部服务：name（函数里 services.call、services.hmac、services.sign、services.verify 用它）、base（请求只能发到这个地址下面）、auth（密钥怎么加到请求上：bearer、header、query、basic，或 none 不自动加）、has_key（填了密钥没有）、can_sign（有签名用的私钥）、can_verify（有验签用的公钥）、note。密钥本身谁也看不到，你也不能登记或修改外部服务：缺的请管理员去设置里登记。"),
             spec::<NoArgs>("list_timers", Scope::Read, "列出定时任务：名字、调用哪个函数（path）、多久一次（every_minutes，每天定点的还有 at 和 tz_offset_minutes）、状态，以及上一次运行的时间（UTC）和有没有出错（last_run；出错的原因用 function_log 看）。last_run 里还有 ms（这一轮用了多少毫秒）、slices（这一轮调了几次，一轮最多 20 次）和 unfinished（这一轮用完了还没做完：一轮接一轮都是 true，说明活来得比做得快，要让每次多做一些，或者让它跑得更勤）。"),
@@ -91,6 +92,9 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<DeleteTimer>("delete_timer", Scope::Structure, "删除一个定时任务（草稿，发布后才停止运行）。"),
             spec::<ListMembers>("list_members", Scope::Read, "列出网站的注册会员（不含密码）：可按状态 active/disabled 和关键词筛选。"),
             spec::<SetMemberData>("set_member_data", Scope::Write, "给一个会员设属性（立即生效）：属性是你自己定的键值，比如 {\"kind\": \"teacher\", \"class\": 3}，系统不管它的含义。规则里用 member.kind 读它（集合的 update、delete 规则，端的进门条件），页面模板里是 {{ member.kind }}，函数里是 req.member.kind。给出的键被修改，值写 null 是去掉，其余不动。会员自己改不了属性。"),
+            spec::<CreateMember>("create_member", Scope::Write, "给一个人建会员账号（立即生效）：账号由你发、不让访客自己注册的系统（公司的员工）用它。email 是他登录用的账号：一个邮箱，或者没有邮箱的人用一个名字（2 到 40 个字，没有空格）；password 至少 6 位，由你告诉他，以后看不到；name 是名字；data 是一开始的属性。不受访客注册的限速，也不会替他登录。"),
+            spec::<SetMemberPassword>("set_member_password", Scope::Write, "给一个会员换密码（立即生效）：他忘了密码时用。至少 6 位；他原来登录着的地方都会退出。"),
+            spec::<SetMemberTags>("set_member_tags", Scope::Write, "设一个会员带着某个端的哪些标签（立即生效）：end 是端的名字，tags 是这个端的标签（set_end 的 tags 定的）里他该有的那几个，[] 是一个都不带；别的端的标签不动。标签存在会员的 tag 属性里，用顿号连着（销售、仓库），函数里是 req.member.tag。"),
             spec::<SetMemberStatus>("set_member_status", Scope::Write, "停用或恢复一个会员（立即生效）：停用后他不能登录，已登录的会话也会失效。"),
             spec::<UploadMedia>("upload_media", Scope::Write, "上传图片或 PDF（base64，最大 5 MB）：返回 /uploads/ 路径，可填进 media 字段；图片还返回存下来的宽、高和字节数。照片不用先处理：存的时候会自动扶正、去掉拍摄地点等信息、把最长边缩到 2560 以内并压缩。"),
             spec::<NoArgs>("list_site_files", Scope::Read, "列出网站的源文件：状态、字节数和行数（有草稿时按草稿）。不含内容，读内容用 get_site_file。"),
@@ -255,6 +259,10 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
             let a: SetMemberLogin = parse(name, args)?;
             crate::members::set_login(conn, actor, a.enabled, check_note(&a.note)?)
         }
+        "set_member_signup" => {
+            let a: SetMemberSignup = parse(name, args)?;
+            crate::members::set_signup(conn, actor, a.enabled, check_note(&a.note)?)
+        }
         "check_page" => {
             let a: CheckPage = parse(name, args)?;
             crate::check::page(app, conn, &a.path, a.member.as_ref())
@@ -267,7 +275,7 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
         "list_ends" => parse::<NoArgs>(name, args).and_then(|_| crate::ends::list(conn, &app.name(conn, true), &|n| crate::ends::url(app, conn, n))),
         "set_end" => {
             let a: SetEnd = parse(name, args)?;
-            crate::ends::set(conn, actor, &a.name, a.title, a.enter, check_note(&a.note)?)
+            crate::ends::set(conn, actor, &a.name, a.title, a.enter, a.tags, check_note(&a.note)?)
         }
         "delete_end" => {
             let a: DeleteEnd = parse(name, args)?;
@@ -314,6 +322,32 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
             let a: SetMemberData = parse(name, args)?;
             check_note(&a.note)?;
             crate::members::set_data(conn, a.id, &a.data)
+        }
+        "create_member" => {
+            let a: CreateMember = parse(name, args)?;
+            check_note(&a.note)?;
+            let mut given = match a.data {
+                None | Some(Value::Null) => serde_json::Map::new(),
+                Some(Value::Object(o)) => o,
+                Some(_) => return Err("data 要是一个对象，比如 {\"tag\": \"销售\"}。".into()),
+            };
+            given.insert("email".into(), json!(a.email));
+            given.insert("name".into(), json!(a.name.unwrap_or_default()));
+            let id = crate::members::create(conn, &Value::Object(given), &crate::members::password_to_set(&a.password)?)?;
+            Ok(crate::members::any_by_id(conn, id).unwrap_or(Value::Null))
+        }
+        "set_member_password" => {
+            let a: SetMemberPassword = parse(name, args)?;
+            check_note(&a.note)?;
+            crate::members::set_password(conn, a.id, &crate::members::password_to_set(&a.password)?)?;
+            Ok(json!({ "id": a.id }))
+        }
+        "set_member_tags" => {
+            let a: SetMemberTags = parse(name, args)?;
+            check_note(&a.note)?;
+            let ends = crate::ends::load(conn, true);
+            let end = ends.iter().find(|e| e.name == a.end).ok_or_else(|| format!("没有叫“{}”的端。", a.end))?;
+            crate::members::set_tags(conn, a.id, &end.tags, &a.tags)
         }
         "set_member_status" => {
             let a: SetMemberStatus = parse(name, args)?;

@@ -2,6 +2,7 @@
 
 pub mod address;
 pub mod members;
+pub mod people;
 pub mod admin;
 pub mod canvas;
 pub mod chat;
@@ -82,6 +83,10 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/members", get(content::members_list))
         .route("/admin/members/{id}/status", post(content::member_status))
         .route("/admin/members/{id}/data", post(content::member_data))
+        .route("/admin/e/{end}/people", get(people::list).post(people::create))
+        .route("/admin/e/{end}/people/{id}/tags", post(people::tags))
+        .route("/admin/e/{end}/people/{id}/password", post(people::password))
+        .route("/admin/e/{end}/people/{id}/status", post(people::status))
         .route("/admin/r/{id}", get(content::record).post(content::save).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
         .route("/admin/r/{id}/delete", post(content::delete))
         .route("/admin/r/{id}/discard", post(content::discard))

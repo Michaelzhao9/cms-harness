@@ -49,6 +49,13 @@ pub(super) struct SetMemberLogin {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct SetMemberSignup {
+    pub(super) enabled: bool,
+    pub(super) note: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct CheckPage {
     /// The page's address: "/" is the home page, "/about" is about.html. A query may follow: "/news?page=2".
     pub(super) path: String,
@@ -133,6 +140,10 @@ pub(super) struct SetEnd {
     /// attributes set with set_member_data; == != < <= > >=, and, or, not). The email and name are what the member
     /// typed when signing up, never checked: let people in by an attribute an admin set, not by these.
     pub(super) enter: Option<String>,
+    /// The tags its people can carry, like ["销售", "仓库", "会计"]: the admin then has a People page under this
+    /// surface (accounts made by hand, tags picked by a click). A member's tags are in the attribute `tag`, joined
+    /// by 、: a function reads req.member.tag and decides what each tag may do. [] takes them away.
+    pub(super) tags: Option<Vec<String>>,
     pub(super) note: String,
 }
 
@@ -161,6 +172,40 @@ pub(super) struct ListMembers {
     pub(super) query: Option<String>,
     pub(super) limit: Option<i64>,
     pub(super) offset: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CreateMember {
+    /// What they log in with: an email, or a plain account name (2 to 40 characters, no spaces) for someone with
+    /// no mailbox.
+    pub(super) email: String,
+    /// At least 6 characters. Tell it to them yourself: it is never shown again.
+    pub(super) password: String,
+    pub(super) name: Option<String>,
+    /// Attributes to start with, like {"tag": "销售、仓库"}.
+    pub(super) data: Option<Value>,
+    pub(super) note: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SetMemberPassword {
+    pub(super) id: i64,
+    /// At least 6 characters.
+    pub(super) password: String,
+    pub(super) note: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SetMemberTags {
+    pub(super) id: i64,
+    /// The surface whose tags these are (its name, as in set_end).
+    pub(super) end: String,
+    /// Which of that surface's tags the member carries from now on; [] is none of them.
+    pub(super) tags: Vec<String>,
+    pub(super) note: String,
 }
 
 #[derive(Deserialize, JsonSchema)]

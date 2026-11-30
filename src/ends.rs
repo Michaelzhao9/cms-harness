@@ -28,6 +28,29 @@ pub struct End {
     /// the member such as `member.kind == 'teacher'` (see `rules`).
     #[serde(default = "open_door")]
     pub enter: String,
+    /// The tags its people can carry (`销售`, `仓库`): the kernel gives them no meaning, the surface's own functions
+    /// read them off the member (`members::TAGS`). A surface that names some gets a People page in the admin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+/// The tags of a surface as they will be kept, or why one will not do. A tag is a short word: it is kept in a
+/// list joined by `、`, so it holds none of what such a list is split on.
+fn check_tags(tags: Vec<String>) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = vec![];
+    for t in tags {
+        let t = t.trim().to_string();
+        if t.is_empty() || t.chars().count() > 20 || crate::schema::unseen(&t) || t.chars().any(|c| c.is_whitespace() || crate::members::TAG_BREAKS.contains(&c)) {
+            return Err(format!("标签“{t}”不能用：标签是 1 到 20 个字的一个词，中间没有空格、顿号、逗号、分号、加号、斜杠和竖线。"));
+        }
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    if out.len() > 20 {
+        return Err("一个端最多 20 个标签。".into());
+    }
+    Ok(out)
 }
 
 /// What a surface answers someone at its door.
@@ -169,7 +192,7 @@ pub fn list(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> 
             Some(_) => "published",
         };
         let (n, pending) = files(conn, &e.name, &now)?;
-        out.push(json!({ "name": e.name, "title": e.title, "path": format!("/{}/", e.name), "url": at(&e.name), "enter": e.enter, "status": status, "files": n, "pending": pending || status != "published" }));
+        out.push(json!({ "name": e.name, "title": e.title, "path": format!("/{}/", e.name), "url": at(&e.name), "enter": e.enter, "tags": e.tags, "status": status, "files": n, "pending": pending || status != "published" }));
     }
     for e in live.iter().filter(|l| !now.iter().any(|e| e.name == l.name)) {
         let (n, _) = files(conn, &e.name, &live)?;
@@ -179,7 +202,7 @@ pub fn list(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> 
 }
 
 /// Makes a surface or changes one: a draft.
-pub fn set(conn: &Connection, actor: &Actor, name: &str, title: Option<String>, enter: Option<String>, note: &str) -> Result<Value, String> {
+pub fn set(conn: &Connection, actor: &Actor, name: &str, title: Option<String>, enter: Option<String>, tags: Option<Vec<String>>, note: &str) -> Result<Value, String> {
     check_name(conn, name)?;
     let mut ends = load(conn, true);
     let title = title.map(|t| t.trim().to_string());
@@ -190,7 +213,7 @@ pub fn set(conn: &Connection, actor: &Actor, name: &str, title: Option<String>, 
         Some(i) => i,
         None => {
             let title = title.clone().ok_or_else(|| format!("新建端“{name}”要给它一个标题（title），比如“老师端”。"))?;
-            ends.push(End { name: name.into(), title, enter: open_door() });
+            ends.push(End { name: name.into(), title, enter: open_door(), tags: vec![] });
             ends.len() - 1
         }
     };
@@ -202,8 +225,11 @@ pub fn set(conn: &Connection, actor: &Actor, name: &str, title: Option<String>, 
         crate::rules::check_member(conn, &e).map_err(|why| format!("端的进门条件（enter）“{e}”写得不对：{why}"))?;
         ends[at].enter = e;
     }
-    if ends[at].enter != "public" && !crate::members::login_enabled(conn, true) {
-        return Err("不是所有人都能进的端要先有会员账号：先用 set_member_login 打开会员注册和登录。".into());
+    if let Some(t) = tags {
+        ends[at].tags = check_tags(t)?;
+    }
+    if (ends[at].enter != "public" || !ends[at].tags.is_empty()) && !crate::members::login_enabled(conn, true) {
+        return Err("不是所有人都能进的端、有人员标签的端要先有会员账号：先用 set_member_login 打开会员登录。".into());
     }
     save(conn, actor, &ends, note)?;
     let all = list(conn, "", &|n| format!("/{n}/"))?;

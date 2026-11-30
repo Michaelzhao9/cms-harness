@@ -355,7 +355,7 @@ pub(super) fn wrap_project(app: &App, conn: &Connection, actor: &Actor, a: WrapP
     let tx = conn.unchecked_transaction().map_err(fail)?;
     let ends = crate::ends::load(&tx, true);
     if !end.is_empty() && (a.title.is_some() || !ends.iter().any(|e| e.name == end)) {
-        crate::ends::set(&tx, actor, end, a.title, None, note)?;
+        crate::ends::set(&tx, actor, end, a.title, None, None, note)?;
     }
     let mut deleted = 0;
     if a.replace {

@@ -316,6 +316,15 @@ against requests built as the platform documents them.
   A member's browser that logged in before is known the same way (`hc_member_device`, `HttpOnly`, `SameSite=Lax`);
   a client without cookies gets the token as `device` in the login answer and sends it back. Disabling a member
   forgets their browsers.
+- **Accounts that are handed out** (a surface's People page, the `create_member` and `set_member_password` tools, a
+  function's `members.create` and `members.setPassword`): the password may be as short as 6 characters and the
+  account may be a plain name with no `@` (`laoli`), since staff are told theirs by whoever made it. What stands
+  between such a password and a guesser is the same count as for every login, and a name without an `@` is not
+  answered ahead of it: 5 failures from one client address in 15 minutes lock that address out, and an account
+  guessed at from many addresses is slowed. A site that hands accounts out can close sign-up by visitors
+  (`set_member_signup`), so nobody makes one for themselves. Setting someone's password ends every session they
+  had and forgets their browsers. These tools act on people at once: the chat assistant is not given them, and
+  who may make a function call `members.create` is that function's to decide.
   Also 10 sign-ups per client per hour and 20 public submissions per client per hour. A member, who signed up and
   can be disabled, writes (adds, changes, removes) up to 120 times a minute and 2000 an hour, enough for a class
   graded at a sitting or a chat, not for a flood. Disabling a member ends their sessions.

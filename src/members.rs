@@ -10,6 +10,10 @@ use std::sync::LazyLock;
 
 pub const COOKIE: &str = "hc_member";
 pub const MIN_PASSWORD: usize = 10;
+/// The shortest password that may be set for a member by someone else (a function's `members.create` and
+/// `members.setPassword`: a staff screen handing out accounts). Shorter than what a stranger signing up must
+/// pick: who gets such an account is decided by the function, and guesses at a login are still counted.
+pub const MIN_SET_PASSWORD: usize = 6;
 const MAX_SIGNUPS_PER_HOUR: i64 = 10;
 const MAX_SIGNUPS_ALL_PER_HOUR: i64 = 600;
 pub const BAD_LOGIN: &str = "邮箱或密码不正确。";
@@ -50,6 +54,19 @@ fn db(e: crate::db::Error) -> String {
 /// admin shows Members as soon as the chat turns login on).
 pub fn login_enabled(conn: &Connection, effective: bool) -> bool {
     changes::setting(conn, "member_login", effective) == json!(true)
+}
+
+/// Whether a visitor can make their own account. On wherever login is, unless it was turned off: a site whose
+/// accounts are all handed out (by a function's `members.create`) has no sign-up page.
+pub fn signup_enabled(conn: &Connection, effective: bool) -> bool {
+    login_enabled(conn, effective) && changes::setting(conn, "member_signup", effective) != json!(false)
+}
+
+/// Opens or closes sign-up by visitors as a draft; it goes live with the next release.
+pub fn set_signup(conn: &Connection, actor: &Actor, enabled: bool, note: &str) -> Result<Value, String> {
+    let target = Target::Setting("member_signup".into());
+    changes::save_draft(conn, actor, &target, &json!(enabled), note)?;
+    Ok(json!({ "signup": enabled, "status": changes::target_status(conn, &target)? }))
 }
 
 /// Turns member login on or off as a draft; it goes live with the next release.
@@ -93,6 +110,53 @@ fn check_email(email: &str) -> Result<String, String> {
         return Err("邮箱格式不对。".into());
     }
     Ok(e)
+}
+
+/// What an account that is handed out may be called: an email, or a plain name for someone with no mailbox
+/// (`laoli`, `小周`). Kept as emails are, in lower case; 2 to 40 characters with no space in them. A visitor
+/// signing up is still asked for an email.
+fn check_account(name: &str) -> Result<String, String> {
+    let n = auth::normalize_email(name);
+    if n.contains('@') {
+        return check_email(&n);
+    }
+    if !(2..=40).contains(&n.chars().count()) || n.chars().any(char::is_whitespace) || crate::schema::unseen(&n) {
+        return Err("账号要是一个邮箱，或者 2 到 40 个字、中间没有空格的名字。".into());
+    }
+    Ok(n)
+}
+
+/// The attribute a member's tags are kept in, as text joined by `、` (`销售、仓库`): what a surface's People page
+/// writes and its functions read (`req.member.tag`). An attribute like any other: rules and pages see it too.
+pub const TAGS: &str = "tag";
+/// What separates tags in that text when it is read: whatever a hand may have typed between them.
+pub const TAG_BREAKS: [char; 9] = ['、', ',', '，', ';', '；', '+', '/', '|', '\\'];
+
+/// The tags in a member's attributes (`data`, or a member as `member_json` gives one).
+pub fn tags_of(data: &Value) -> Vec<String> {
+    let text = data[TAGS].as_str().unwrap_or_default();
+    let mut out: Vec<String> = vec![];
+    for t in text.split(|c: char| c.is_whitespace() || TAG_BREAKS.contains(&c)).filter(|t| !t.is_empty()) {
+        if !out.iter().any(|o| o == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// Sets which of a surface's tags (`of_end`) a member carries: `on`, in the surface's order. The tags they carry
+/// from other surfaces stay as they are. Disabled members too: what they carry is waiting when they come back.
+pub fn set_tags(conn: &Connection, id: i64, of_end: &[String], on: &[String]) -> Result<Value, String> {
+    if let Some(stray) = on.iter().find(|t| !of_end.contains(t)) {
+        return Err(format!("这个端没有“{stray}”这个标签：它的标签是 {}。", of_end.join("、")));
+    }
+    let stored: Option<String> = conn.query_row("SELECT data FROM members WHERE id = ?1", [id], |r| r.get(0)).optional().map_err(db)?;
+    let data: Value = serde_json::from_str(&stored.ok_or_else(|| format!("没有编号为 {id} 的用户。"))?).unwrap_or_default();
+    let mut tags: Vec<String> = tags_of(&data).into_iter().filter(|t| !of_end.contains(t)).collect();
+    tags.extend(of_end.iter().filter(|t| on.contains(t)).cloned());
+    let value = if tags.is_empty() { Value::Null } else { json!(tags.join("、")) };
+    set_data(conn, id, &json!({ TAGS: value }))?;
+    Ok(json!({ "id": id, "tags": tags }))
 }
 
 fn attempts(conn: &Connection, key: &str, window: &str) -> Result<i64, String> {
@@ -350,6 +414,14 @@ pub fn set_data(conn: &Connection, id: i64, patch: &Value) -> Result<Value, Stri
     let patch = patch.as_object().ok_or("属性要是一个对象，比如 {\"kind\": \"teacher\"}；值写 null 是去掉这个属性。")?;
     let stored: Option<String> = conn.query_row("SELECT data FROM members WHERE id = ?1", [id], |r| r.get(0)).optional().map_err(db)?;
     let mut data: serde_json::Map<String, Value> = serde_json::from_str(&stored.ok_or_else(|| format!("没有编号为 {id} 的用户。"))?).unwrap_or_default();
+    patched(&mut data, patch)?;
+    let data = Value::Object(data);
+    conn.execute("UPDATE members SET data = ?2 WHERE id = ?1", params![id, data.to_string()]).map_err(db)?;
+    Ok(json!({ "id": id, "data": data }))
+}
+
+/// `data` with `patch` laid over it, or why an attribute in it will not do.
+fn patched(data: &mut serde_json::Map<String, Value>, patch: &serde_json::Map<String, Value>) -> Result<(), String> {
     for (key, value) in patch {
         if !attribute_name(key) {
             return Err(format!("属性名“{key}”不能用：属性名用小写字母开头，后接小写字母、数字或下划线，并且不能是 {}。", NOT_ATTRIBUTES.join("、")));
@@ -368,9 +440,7 @@ pub fn set_data(conn: &Connection, id: i64, patch: &Value) -> Result<Value, Stri
     if data.len() > MAX_ATTRIBUTES {
         return Err(format!("一个用户的属性最多 {MAX_ATTRIBUTES} 个。"));
     }
-    let data = Value::Object(data);
-    conn.execute("UPDATE members SET data = ?2 WHERE id = ?1", params![id, data.to_string()]).map_err(db)?;
-    Ok(json!({ "id": id, "data": data }))
+    Ok(())
 }
 
 /// Members for the admin and the `list_members` tool. Never includes password hashes.
@@ -399,6 +469,58 @@ pub fn list(conn: &Connection, status: Option<&str>, query: Option<&str>, limit:
         .map_err(db)?;
     let items: Vec<Value> = rows.collect::<Result<_, _>>().map_err(db)?;
     Ok(json!({ "items": items, "total": total }))
+}
+
+/// The hash of a password someone else sets for a member, or why it will not do. Slow on purpose (Argon2): made
+/// before the database is asked anything.
+pub fn password_to_set(password: &str) -> Result<String, String> {
+    if password.chars().count() < MIN_SET_PASSWORD {
+        return Err(format!("密码至少 {MIN_SET_PASSWORD} 个字符。"));
+    }
+    Ok(auth::hash_password(password))
+}
+
+/// Makes a member on someone else's word (a function's `members.create`): no session is opened and sign-up's
+/// pace does not apply, since no visitor is asking. `given`: `email` (an email, or a plain account name: see
+/// `check_account`), optionally `name`; every other key is an
+/// attribute, checked as `set_data` checks them (`password` is not one: it came as `password_hash`, from
+/// `password_to_set`). Returns the new member's id.
+pub fn create(conn: &Connection, given: &Value, password_hash: &str) -> Result<i64, String> {
+    let given = given.as_object().ok_or("members.create 要一个对象：{email, password, name}，其余的键是这个会员的属性。")?;
+    let text = |key: &str| given.get(key).and_then(Value::as_str).unwrap_or_default();
+    let email = check_account(text("email"))?;
+    let name: String = text("name").trim().chars().take(80).collect();
+    // Checked before anything is stored: an account refused for an attribute is not left behind.
+    let mut data = serde_json::Map::new();
+    patched(&mut data, &given.iter().filter(|(k, _)| !["email", "password", "name"].contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect())?;
+    let made = conn.query_row("INSERT INTO members(email, password_hash, name, data) VALUES (?1, ?2, ?3, ?4) RETURNING id", params![email, password_hash, name, Value::Object(data).to_string()], |r| r.get::<_, i64>(0));
+    match made {
+        Ok(id) => Ok(id),
+        Err(e) if e.is_constraint() => Err("这个账号已经有人用了。".into()),
+        Err(e) => Err(db(e)),
+    }
+}
+
+/// Gives a member a new password on someone else's word (a function's `members.setPassword`: the member forgot
+/// theirs). Every session they had ends, as when they change it themselves.
+pub fn set_password(conn: &Connection, id: i64, password_hash: &str) -> Result<(), String> {
+    if conn.execute("UPDATE members SET password_hash = ?2 WHERE id = ?1", params![id, password_hash]).map_err(db)? == 0 {
+        return Err(format!("没有编号为 {id} 的用户。"));
+    }
+    conn.execute("DELETE FROM member_sessions WHERE member_id = ?1", [id]).map_err(db)?;
+    auth::forget_devices(conn, &format!("member:{id}")).map_err(db)?;
+    Ok(())
+}
+
+/// A member whatever their status, as a function that manages accounts sees them: `status` says whether they
+/// are disabled (`by_id` does not find those).
+pub fn any_by_id(conn: &Connection, id: i64) -> Option<Value> {
+    let found = conn.query_row("SELECT id, email, name, data, status FROM members WHERE id = ?1", [id], |r| Ok((row_member(r)?, r.get::<_, String>(4)?))).optional().ok().flatten();
+    found.map(|(m, status)| {
+        let mut v = member_json(&m);
+        v["status"] = json!(status);
+        v
+    })
 }
 
 /// Disables or re-enables a member; disabling ends their sessions at once.

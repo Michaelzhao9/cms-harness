@@ -8,6 +8,7 @@
 //! export default function (req) {          // req: method, path, query, body, member, headers, raw, ip, timer
 //!   const id = db.create("orders", { item: req.body.item, code: crypto.random(8) });
 //!   members.set(req.member.id, { buyer: true });   // an attribute rules, doors and pages read
+//!   members.create({ email, password, name });     // an account handed out (a staff screen); also setPassword, setStatus
 //!   return { id };                          // or reply(403, { error: "…" })
 //! }
 //! ```
@@ -489,7 +490,7 @@ impl Clock {
 }
 
 /// What a script asks that changes something: what a run on a reader may not do.
-const WRITES: [&str; 5] = ["create", "update", "delete", "set_member", "notify"];
+const WRITES: [&str; 8] = ["create", "update", "delete", "set_member", "create_member", "set_member_password", "set_member_status", "notify"];
 
 /// What the script's thread sends to this one.
 enum ToHost {
@@ -514,6 +515,9 @@ globalThis.db = Object.freeze({
 globalThis.members = Object.freeze({
   get: (id) => __call('member', [id]),
   set: (id, data) => __call('set_member', [id, data]),
+  create: (data) => __call('create_member', [data]),
+  setPassword: (id, password) => __call('set_member_password', [id, password]),
+  setStatus: (id, status) => __call('set_member_status', [id, status]),
 });
 globalThis.crypto = Object.freeze({
   randomUUID: () => __call('crypto', ['uuid']),
@@ -646,6 +650,15 @@ fn drafted(conn: &Connection, def: &CollectionDef, id: i64) -> Result<Option<Liv
     .map_err(db)
 }
 
+/// The arguments of `members.create(data)` and `members.setPassword(id, password)` with the password replaced by
+/// its hash, as `data_call` takes them: `[data, hash]` and `[id, hash]`. Whatever else the script put second is
+/// dropped: a hash never comes from the script.
+fn hashed(op: &str, args: Value) -> Result<Value, String> {
+    let password = if op == "create_member" { &args[0]["password"] } else { &args[1] };
+    let hash = crate::members::password_to_set(password.as_str().ok_or("密码要是一段文字。")?)?;
+    Ok(json!([args[0], hash]))
+}
+
 /// One data call from the script. Writes are live at once, checked like any write, and recorded under `actor`.
 /// `timer`: the environment called it, not someone on the site. A trial run (`dry`) reads the drafts, as the
 /// site will be once they are published.
@@ -653,10 +666,26 @@ fn drafted(conn: &Connection, def: &CollectionDef, id: i64) -> Result<Option<Liv
 fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: bool, actor: &str, owner: Option<i64>, timer: bool) -> Result<Value, String> {
     // Members are not a collection. Who a member is stays theirs; the attributes a builder gave them are what a
     // function may set, under the checks of the admin's `set_member_data`.
-    if matches!(op, "member" | "set_member") {
+    // Handing accounts out is a function's to do as well (a staff screen): making one, a new password for someone
+    // who forgot theirs, turning one off and on again. Who may ask for that is the function's to decide.
+    // The password of both comes hashed already (`hashed`), in the place the script put the password.
+    if op == "create_member" {
+        let id = crate::members::create(conn, &args[0], args[1].as_str().unwrap_or_default())?;
+        return Ok(crate::members::by_id(conn, id).map_or(Value::Null, |m| crate::members::member_json(&m)));
+    }
+    if matches!(op, "member" | "set_member" | "set_member_password" | "set_member_status") {
         let id = args[0].as_i64().ok_or_else(|| format!("会员的编号要是整数，收到的是 {}。", args[0]))?;
-        if op == "set_member" {
-            crate::members::set_data(conn, id, &args[1])?;
+        match op {
+            "set_member" => {
+                crate::members::set_data(conn, id, &args[1])?;
+            }
+            "set_member_password" => crate::members::set_password(conn, id, args[1].as_str().unwrap_or_default())?,
+            "set_member_status" => {
+                crate::members::set_status(conn, id, args[1].as_str().ok_or("status 只能是 active 或 disabled。")?)?;
+                // A disabled member is not found by `members.get`: this answer is how the function sees them.
+                return Ok(crate::members::any_by_id(conn, id).unwrap_or(Value::Null));
+            }
+            _ => {}
         }
         return Ok(crate::members::by_id(conn, id).map_or(Value::Null, |m| crate::members::member_json(&m)));
     }
@@ -976,6 +1005,16 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                                     _ => Err("services 只有 call、hmac、sign、verify。".into()),
                                 };
                             }
+                            // A password a function sets is hashed here, before any SQL: Argon2 is slow on purpose,
+                            // and that time is not the script running.
+                            let a = if matches!(op.as_str(), "create_member" | "set_member_password") {
+                                let waited = Instant::now();
+                                let a = hashed(&op, a)?;
+                                clock.wait(waited.elapsed());
+                                a
+                            } else {
+                                a
+                            };
                             // The SQL it runs is on the run's clock too: a statement still going then is stopped.
                             at.stop_at(Some(clock.deadline())).map_err(db)?;
                             // On Postgres a statement that fails spoils everything up to the nearest savepoint.

@@ -318,7 +318,7 @@ export default function (req) {
 ```
 
 - 数据：`db.query(集合, {filter, sort, limit, offset, search, owner})`、`db.get(集合, 编号)`、`db.create(集合, 数据)`（第三个参数 `{owner: 会员编号}` 让记录归那个会员，像他自己加的一样）、`db.update(集合, 编号, 数据)`（第四个参数 `{version}` 是读到的 `_version`：这期间记录被改过就失败，不会盖掉）、`db.delete(集合, 编号)`。给 `db.create` 一个数组就一次写多条（最多 500 条，只算一次数据读写，全部写入或一条都不写），返回编号的数组。写入照样算在这次运行的半秒里，不过 500 条在 Postgres 上也只要几十毫秒，SQLite 上几毫秒，一次运行写得下几千条。`db.query` 返回 `{items, total, more}`；传 `total: false` 就不数总数，返回 `{items, more}`，集合很大时快得多。读写的是线上的数据，写入立即生效，和别的写入一样要通过字段校验，历史里记在 `fn:<文件>` 名下。函数不受集合访问规则的限制：谁能做什么，由函数自己判断。
-- 会员：`members.get(编号)` 返回这个会员的 `id`、`email`、`name` 和属性，`members.set(编号, {kind: "teacher"})` 设属性（值写 `null` 是去掉）；会员是谁（邮箱、名字、密码）函数改不了。
+- 会员：`members.get(编号)` 返回这个会员的 `id`、`email`、`name` 和属性，`members.set(编号, {kind: "teacher"})` 设属性（值写 `null` 是去掉）；会员是谁（邮箱、名字、密码）函数改不了。 账号由你发、不让访客自己注册的系统（公司的员工后台）还可以：`members.create({email, password, name, 其余的键是属性})` 建一个账号（密码至少 6 位，不受访客注册每小时 10 个的限制，不会替他登录），`members.setPassword(编号, 新密码)` 给忘了密码的人换一个（他原来登录着的地方都退出），`members.setStatus(编号, "disabled" 或 "active")` 停用、恢复一个账号（停用的人登录不了，`members.get` 也找不到他）。谁能让函数这么做，照样要在函数里自己判断。
 - 汇总：`db.aggregate(集合, {filter, group_by, sum, avg, min, max})`。分组时一次列 100 组（`group_limit` 最多 1000），`group_total` 是一共有多少组，没列完用 `group_offset` 接着取。
 - 通知：`notify("库存不足：" + item)` 发到 **设置 → 通知** 里接好的群，一次运行最多 5 条；运行不算数（出错、试运行）就不发。
 - 回答：返回值就是 JSON；要别的状态码用 `reply(状态码, 内容)`。
@@ -337,7 +337,9 @@ export default function (req) {
 <details>
 <summary><b>会员和访问规则</b></summary>
 
-`set_member_login` 打开访客账号后，网站就有 `/account/signup`、`/account/login`、`/account/logout` 页面和 `/api/v1/members/*` 接口，后台左边出现「用户管理」。会员不能登录后台。
+`set_member_login` 打开访客账号后，网站就有 `/account/signup`、`/account/login`、`/account/logout` 页面和 `/api/v1/members/*` 接口，后台左边出现「用户管理」。会员不能登录后台。 账号都由你发的网站，用 `set_member_signup` 把访客自己注册关掉：`/account/signup` 和注册接口就没有了，登录照常。
+
+一个端的使用者是你发账号的人（公司的员工）时，给 `set_end` 的 `tags` 写上他们的几种职责（`["销售", "仓库", "会计"]`）：后台左边这个端的下面、它的内容之后，会自动多出「人员」页（不写 `tags` 也会有：只要这个端有门，或者它的文件里读了登录的人），在那里新建账号（一个邮箱，或者没有邮箱的人用一个名字；密码至少 6 位）、点选标签、换密码、停用。一个人的标签存在他的 `tag` 属性里，用顿号连着（`销售、仓库`），端里的函数读 `req.member.tag` 决定每种标签能做什么；harness 自己不管标签的含义。对应的工具是 `create_member`、`set_member_password`、`set_member_tags`。
 
 每个集合可以设定：
 - 谁能看（`read`）：`public` 所有人、`members` 登录会员、`owner` 每个会员只看自己的、`private` 只有后台和接口密钥（默认），或一句条件，比如 `record.open == true or record.owner == member.id`。条件同时是列表的过滤器：每个人的列表、总数里只有自己能看的那些。搜索不按条件过滤：用条件来读的集合，访客和会员一律搜不到（只有接口密钥搜得到），它的记录也没有自己的页面。
@@ -430,6 +432,8 @@ export default function (req) {
 | `get_site_settings` / `set_site_settings` | read / structure | 站点名称、语言、模板文字翻译、import map、脚本来源 |
 | `translation_status` / `set_translation` | read / write | 缺翻译和过期的内容；写翻译 |
 | `set_member_login` | structure | 打开或关闭会员账号 |
+| `set_member_signup` | structure | 打开或关闭访客自己注册（登录不变） |
+| `create_member` `set_member_password` `set_member_tags` | write | 手工建会员账号、换密码、设某个端的标签 |
 | `list_ends` / `set_end` `delete_end` | read / structure | 列出端；新建、修改（标题、谁能进）、删除一个端（连同它的文件） |
 | `list_members` / `set_member_status` `set_member_data` | read / write | 列出会员；停用或恢复、设置属性 |
 | `upload_media` | write | 上传图片或 PDF，返回路径和存下来的宽高 |

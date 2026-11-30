@@ -98,6 +98,28 @@ fn nav_entries(collections: &[Value], current: &str) -> Vec<Value> {
 pub use crate::reach::site_uses;
 use crate::reach::site_texts;
 
+/// What in a surface's files says it deals with who is signed in: a function reading the member or handing accounts
+/// out, a page signing someone in or showing who they are.
+const MEMBER_MARKS: [&str; 8] = ["req.member", "members.get(", "members.set(", "members.create(", "/api/v1/members/", "/account/login", "{{ member", "if member"];
+
+/// Whether a surface has people of its own to look after, so that the admin brings its People page up by itself:
+/// it names tags, not everyone may enter it, or its files deal with who is signed in. Nobody has to ask for the
+/// page; a surface that is only pages for anyone has none.
+pub fn has_people(end: &Value, texts: &[(String, String)]) -> bool {
+    end["tags"].as_array().is_some_and(|t| !t.is_empty())
+        || end["enter"].as_str().is_some_and(|e| e != "public")
+        || texts.iter().any(|(_, text)| MEMBER_MARKS.iter().any(|m| text.contains(m)))
+}
+
+/// The surface `name` as the admin lists it, when it has a People page (`has_people`): never the site itself,
+/// whose members are on the Members page.
+pub fn people_of(conn: &Connection, site_name: &str, name: &str) -> Option<Value> {
+    let end = ends_of(conn, site_name, &|n| format!("/{n}/")).into_iter().find(|e| !name.is_empty() && e["name"] == name && e["status"] != "deleting")?;
+    let folder = format!("{name}/");
+    let texts: Vec<(String, String)> = site_texts(conn).into_iter().filter(|(p, _)| p.starts_with(&folder)).collect();
+    has_people(&end, &texts).then_some(end)
+}
+
 /// The nav. It keeps itself tight: an item is there while it is useful and gone when it is not.
 /// `has_media`: there are uploaded files.
 /// The nav context every admin page passes to `base.html`. `current` names the page: `web`, `env`, `c:<name>`,
@@ -164,8 +186,13 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
     if tree {
         for (i, e) in ends.iter_mut().enumerate() {
             let mine: Vec<Value> = collections.iter().zip(&used).filter(|(_, u)| u[i]).map(|(c, _)| c.clone()).collect();
-            let key = format!("end_{}", e["name"].as_str().unwrap_or_default());
-            e["open"] = json!(user.prefs[&key] == "open" || (alone && user.prefs[&key] != "closed") || mine.iter().any(|c| shown(c, current)));
+            let name = e["name"].as_str().unwrap_or_default().to_string();
+            let key = format!("end_{name}");
+            // A surface with people of its own has a People page, listed after its content.
+            let people = !name.is_empty() && e["status"] != "deleting" && has_people(e, &texts[i]);
+            let at_people = current == format!("p:{name}");
+            e["people"] = json!(people.then(|| json!({ "href": format!("/admin/e/{name}/people"), "here": at_people })));
+            e["open"] = json!(user.prefs[&key] == "open" || (alone && user.prefs[&key] != "closed") || at_people || mine.iter().any(|c| shown(c, current)));
             e["fresh"] = json!(mine.iter().map(|c| c["fresh"].as_i64().unwrap_or(0)).sum::<i64>());
             let mut entries = nav_entries(&mine, current);
             // A surface whose content is all one section: the surface is the folder, a second one inside it
@@ -466,7 +493,7 @@ fn describe(app: &App, p: &Value, target: &Target) -> (Vec<String>, Vec<Value>, 
             let summary = (changed && !keys.is_empty()).then(|| format!("改了{}", keys.join("、")));
             (vec![what.to_string(), title], vec![], summary)
         }
-        Target::Setting(key) if key == "member_login" => {
+        Target::Setting(key) if key == "member_login" || key == "member_signup" => {
             let on = |v: Value| if v == json!(true) { "开" } else { "关" };
             let conn = app.conn();
             let (old, new) = (on(crate::changes::setting(&conn, key, false)), on(crate::changes::setting(&conn, key, true)));
