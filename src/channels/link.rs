@@ -33,6 +33,15 @@ const REMEMBERED: usize = 200;
 pub enum Kind {
     Weixin,
     Telegram,
+    // The ones that call in (`hooked`).
+    Feishu,
+    Dingtalk,
+    Wecom,
+    Slack,
+    Discord,
+    Whatsapp,
+    Line,
+    Qq,
 }
 
 impl Kind {
@@ -40,11 +49,19 @@ impl Kind {
         match self {
             Kind::Weixin => "weixin",
             Kind::Telegram => "telegram",
+            Kind::Feishu => "feishu",
+            Kind::Dingtalk => "dingtalk",
+            Kind::Wecom => "wecom",
+            Kind::Slack => "slack",
+            Kind::Discord => "discord",
+            Kind::Whatsapp => "whatsapp",
+            Kind::Line => "line",
+            Kind::Qq => "qq",
         }
     }
 
     pub fn parse(s: &str) -> Option<Kind> {
-        [Kind::Weixin, Kind::Telegram].into_iter().find(|k| k.as_str() == s)
+        [Kind::Weixin, Kind::Telegram].into_iter().chain(super::hooked::ALL).find(|k| k.as_str() == s)
     }
 
     /// What people call it.
@@ -52,6 +69,14 @@ impl Kind {
         match self {
             Kind::Weixin => "微信",
             Kind::Telegram => "Telegram",
+            Kind::Feishu => "飞书",
+            Kind::Dingtalk => "钉钉",
+            Kind::Wecom => "企业微信",
+            Kind::Slack => "Slack",
+            Kind::Discord => "Discord",
+            Kind::Whatsapp => "WhatsApp",
+            Kind::Line => "LINE",
+            Kind::Qq => "QQ",
         }
     }
 }
@@ -406,6 +431,8 @@ pub fn start(app: &Shared, id: i64) {
         match c.kind {
             Kind::Weixin => weixin_worker(a, c).await,
             Kind::Telegram => telegram_worker(a, c).await,
+            // The others call in: nothing waits for them.
+            _ => {}
         }
     });
     if let Some(old) = app.channels.lock().unwrap_or_else(|e| e.into_inner()).insert(id, task.abort_handle()) {
@@ -429,7 +456,7 @@ fn pause(failures: u32) -> Duration {
 
 /// What went wrong with a platform, kept on the connection; a sign-in that ended also turns the connection off.
 /// True when the worker should stop.
-fn failed_call(app: &Shared, id: i64, kind: Kind, fault: &Fault) -> bool {
+pub(super) fn failed_call(app: &Shared, id: i64, kind: Kind, fault: &Fault) -> bool {
     let conn = app.conn();
     match fault {
         Fault::SignedOut => {
@@ -511,7 +538,7 @@ async fn weixin_worker(app: Shared, c: Connection) {
 }
 
 /// Whether `given` is the pairing secret, compared without telling how much of it was right.
-fn pairs(secret: &str, given: &str) -> bool {
+pub(super) fn pairs(secret: &str, given: &str) -> bool {
     let (a, b) = (secret.as_bytes(), given.as_bytes());
     !a.is_empty() && a.len() == b.len() && a.iter().zip(b).fold(0u8, |differ, (x, y)| differ | (x ^ y)) == 0
 }

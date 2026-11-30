@@ -5,12 +5,24 @@
 //! (Tencent's iLink Bot API, signed in to by scanning a QR code) and `telegram` (the Bot API). They know nothing
 //! of conversations, admins or consent; what a message becomes is decided in `link`, which ties one chat-app
 //! account to one admin and runs the worker that waits for its messages.
+//!
+//! The other platforms (`feishu`, `slack`, `dingtalk`, `wecom`, `whatsapp`, `line`, `discord`, `qq`) are not
+//! asked: they call in, each to its connection's own address, and `hooked` is what they share.
 
 pub mod assist;
+pub mod dingtalk;
+pub mod discord;
+pub mod feishu;
+pub mod hooked;
+pub mod line;
 pub mod link;
+pub mod qq;
 pub mod signin;
+pub mod slack;
 pub mod telegram;
+pub mod wecom;
 pub mod weixin;
+pub mod whatsapp;
 
 /// What a call to a platform failed with, as far as it changes what to do next.
 #[derive(Debug, Clone, PartialEq, Eq)]
