@@ -10,8 +10,12 @@ ammonia = "4"
 argon2 = "0.5"
 axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
+encoding_rs = "0.8"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 hex = "0.4"
+# Chat apps: WeChat's media is AES-128-ECB, and a sign-in is shown as a QR code drawn here.
+aes = "0.8"
+qrcodegen = "1.8"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1"] }
 instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }

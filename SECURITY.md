@@ -93,14 +93,19 @@ within a week.
   submitted or owns, one a visitor, member or function of the site has written to (its history says who), and a
   live record of a collection that keeps no history; and, on a site that holds any such content, whatever a tool
   answers that is not known to be admin-written (a page drawn by `check_page`, a trial run, a sum over a
-  collection, any tool's error) and the text of elements the admin picked in the preview. A link to the admin can
+  collection, any tool's error) and the text of elements the admin picked in the preview. A file the admin attaches
+  marks it too, unless it is a picture: the text of a PDF, a Word, Excel or PowerPoint file, a text file or an
+  archive was written by whoever wrote the file, and it reaches the model as quoted material under the file's name
+  (a PDF sent whole to a provider that reads PDFs counts the same). A file nothing could be read of brings nothing
+  in and marks nothing. A link to the admin can
   carry a record's number as context and nothing else. From then on, for as long as that conversation lasts,
   every publish that would have gone live on an agreement is a request whose card says why; the admin's click
   publishes as always. A new conversation starts unmarked. A draft a marked conversation leaves waiting is
   remembered: until a person publishes or drops it, any conversation that reads anything is marked too, so text
   cannot be handed on through a draft. Every direct publish shows on its card what went live and on what basis,
   with "take this publish back", which puts live what was there before, as the admin.
-  What this does not cover: what the admin types, pastes or attaches themselves is theirs; text a page's own
+  What this does not cover: what the admin types or pastes themselves is theirs, and so is a picture they attach
+  (words written in a picture are read by the model like the rest of it); text a page's own
   script fetched from another site, when the admin then picks it, is judged like the rest of the site; which
   drafts marked conversations left is kept in memory and forgotten on restart. The mark errs on the side of
   asking: on a site with members or visitor submissions a page check marks the conversation even when that page
@@ -144,6 +149,37 @@ within a week.
 - What the admin is looking at (a page, picked elements) reaches the model as quoted data in the user turn, capped
   at 500 characters, never in the system prompt.
 - Model calls run outside the database lock, so a slow or failing model never blocks the admin.
+
+## Chat apps (WeChat, Telegram)
+
+A builder can connect a chat app to their own account (Settings → 连接聊天软件, or the assistant's
+`connect_chat_app`, which only a builder's chat has). A message sent there starts a turn of the assistant as that
+admin, with the role the account has at that moment. Neither channel has been run against the real service yet:
+both are tested against stand-ins that speak the documented protocols.
+
+- **One person per connection.** WeChat: whoever scanned the QR code, writing to the bot directly. Telegram: the
+  first person to open the pairing link (`t.me/<bot>?start=<secret>`, 256 random bits, compared in constant time,
+  shown only to the admin who added the bot); the secret pairs once. Everyone else is ignored; a stranger writing
+  to an unpaired bot is told at most once an hour how pairing works. Group chats are never heard.
+- **Anyone holding the phone is the admin.** There is no second factor on a message: a connected, unlocked phone
+  can do what that admin's chat can. Publishing still asks every time unless the admin agreed beforehand, exactly
+  as in the back office; the words 同意 / 先不发布 / 撤回 decide only while this conversation has something
+  waiting, and only about a request or a publish of this conversation's own.
+- **Credentials.** The WeChat bot token and the Telegram bot token are sealed in the `connections` table with the
+  environment's key (as outside services are), are never put back into a page, a tool result or the model's
+  context, and the Telegram token is typed into a password field on a card, not into the conversation. A database
+  moved to a server with another key has to connect again.
+- **Where it calls.** Only `ilinkai.weixin.qq.com` and hosts under `weixin.qq.com`, `wx.qq.com`, `qlogo.cn`,
+  `qpic.cn` over https for WeChat (a host the service hands back is checked against that list; redirects are not
+  followed, since they would carry the token), and `api.telegram.org` for Telegram. Both are polled from the
+  server: nothing new listens for the platforms, so there is no inbound webhook to forge.
+- **What comes in is sized like an upload.** Pictures and files sent in a chat app go through the same reading and
+  limits as files attached in the back office, and count as text from outside in the same way.
+- **What goes out.** The assistant's replies, its questions and its publish requests. Records it read may be in
+  those replies, as they may be in the back-office chat: they now also pass through Tencent's or Telegram's
+  servers. Do not connect a chat app in an environment whose data may not leave the server.
+- Disconnecting stops the worker, forgets the credentials and clears that conversation. Removing the admin's
+  account silences their connections.
 
 ## Members (the website's visitors)
 
@@ -574,7 +610,10 @@ something happens. What keeps that from being turned against the server or the g
 
 A JPEG, PNG or WebP that carries EXIF (a phone's photo: where and when it was taken, the device) is stored without
 it, upright, so a published photo does not give away a location. The copy a chat attachment sends to the model
-provider is made the same way, at 1568 pixels at most. A PNG that is kept byte for byte (small, or see-through) keeps
+provider is made the same way, at 1568 pixels at most. Any other file attached in the chat is not stored: it is
+read in memory, within limits (10 files and 30 MB a message, 20 MB a file; nothing is unpacked onto disk, and an
+archive is inflated only as far as the text asked of it), and what goes to the model provider is the text read
+out of it, cut to 20,000 characters a file, or the PDF itself where the provider reads PDFs. A PNG that is kept byte for byte (small, or see-through) keeps
 its text chunks. Files uploaded before this was added are as they were.
 
 A decoded picture takes tens to hundreds of megabytes whatever its file weighs, so at most two are open at once:

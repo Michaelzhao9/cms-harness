@@ -395,6 +395,8 @@ pub struct Client {
     pub model: String,
     pub base_url: String,
     pub data_dir: PathBuf,
+    /// The service turned a request with a file down: files go as their text from then on (as `llm::Anthropic`).
+    pub files_as_text: std::sync::atomic::AtomicBool,
 }
 
 /// The one namespace the tools go in: this route takes function tools grouped in a namespace.
@@ -409,8 +411,13 @@ impl Client {
                 match (m.role, b) {
                     (Role::User, Block::Text(t)) => parts.push(json!({"type": "input_text", "text": t})),
                     (Role::User, Block::Image { media_type, data_base64 }) => {
-                        parts.push(json!({"type": "input_image", "image_url": format!("data:{media_type};base64,{data_base64}")}))
+                        parts.push(json!({"type": "input_image", "image_url": crate::llm::data_url(media_type, data_base64)}))
                     }
+                    (Role::User, Block::Document { name, media_type, data_base64, note, .. }) if self.reads_pdf() => {
+                        parts.push(json!({"type": "input_file", "filename": name, "file_data": crate::llm::data_url(media_type, data_base64)}));
+                        parts.push(json!({"type": "input_text", "text": note}));
+                    }
+                    (Role::User, Block::Document { text, .. }) => parts.push(json!({"type": "input_text", "text": text})),
                     (Role::Assistant, Block::Text(t)) => parts.push(json!({"type": "output_text", "text": t})),
                     (_, Block::ToolResult { tool_use_id, content, .. }) => input.push(json!({"type": "function_call_output", "call_id": tool_use_id, "output": content})),
                     (_, Block::ToolUse { id, name, input: args }) => {
@@ -511,6 +518,10 @@ impl Model for Client {
         true
     }
 
+    fn reads_pdf(&self) -> bool {
+        !self.files_as_text.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn send<'a>(&'a self, system: &'a str, tools: &'a [ToolDef], messages: &'a [Message]) -> BoxFut<'a, Result<Reply, String>> {
         // This route only streams.
         self.stream(system, tools, messages, std::sync::Arc::new(|_| {}))
@@ -519,22 +530,31 @@ impl Model for Client {
     fn stream<'a>(&'a self, system: &'a str, tools: &'a [ToolDef], messages: &'a [Message], on_text: TextSink) -> BoxFut<'a, Result<Reply, String>> {
         Box::pin(async move {
             let token = access_token(&self.data_dir).await?;
-            // No retries here: a request the plan turned away is not to be sent again as it was.
-            let mut resp = http_for(Duration::from_secs(600))
-                .post(format!("{}/responses", self.base_url.trim_end_matches('/')))
-                .bearer_auth(token)
-                .json(&self.body(system, tools, messages))
-                .send()
-                .await
-                .map_err(|e| format!("连不上模型接口：{e}"))?;
-            if !resp.status().is_success() {
+            // No retries here: a request the plan turned away is not to be sent again as it was. One with a file in
+            // it that the service does not take is sent once more, with the file's text in its place.
+            let mut resp = loop {
+                let resp = http_for(Duration::from_secs(600))
+                    .post(format!("{}/responses", self.base_url.trim_end_matches('/')))
+                    .bearer_auth(&token)
+                    .json(&self.body(system, tools, messages))
+                    .send()
+                    .await
+                    .map_err(|e| format!("连不上模型接口：{e}"))?;
+                if resp.status().is_success() {
+                    break resp;
+                }
                 let status = resp.status().as_u16();
                 let text = resp.text().await.unwrap_or_default();
                 let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                let code = v["error"]["code"].as_str().unwrap_or_default();
+                if crate::llm::turned_down(status) && !code.starts_with("subscription_sharing") && self.reads_pdf() && crate::llm::has_files(messages) {
+                    self.files_as_text.store(true, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
                 // Before a stream opens the answer is not always the API's usual error object.
                 let said = v["error"]["message"].as_str().or(v["detail"].as_str()).map(str::to_string).unwrap_or_else(|| text.chars().take(300).collect());
-                return Err(refusal(Some(status), v["error"]["code"].as_str().unwrap_or_default(), &said));
-            }
+                return Err(refusal(Some(status), code, &said));
+            };
             let mut state = Stream::default();
             let mut buf: Vec<u8> = Vec::new();
             while let Some(chunk) = resp.chunk().await.map_err(|e| format!("模型流中断了：{e}"))? {

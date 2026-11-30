@@ -23,7 +23,11 @@
 <div class="log" id="chat-log" data-log>
 {% include "chat_log.html" %}
 </div>
-<form class="composer" method="post" action="/admin/chat" enctype="multipart/form-data" data-composer>
+{#- Files come in three ways (dragged onto the chat, pasted into the box, picked with the paperclip) and wait in
+    one list above the box. Without the script the paperclip still sends them with the form. -#}
+<div class="drop" data-drop aria-hidden="true"><span>{{ i.icon("paperclip", 20) }}{{ "松手添加"|t }}</span></div>
+<p class="sr" role="status" aria-live="polite" data-file-status></p>
+<form class="composer" method="post" action="/admin/chat" enctype="multipart/form-data" data-composer data-max-files="{{ chat.limits.files }}" data-max-file="{{ chat.limits.file }}" data-max-total="{{ chat.limits.total }}">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <input type="hidden" name="ctx" value="{{ ctx }}" data-ctx>
 <div class="status" role="status" aria-live="polite">
@@ -34,11 +38,12 @@
 </div>
 <div class="input">
 <button type="submit" class="ib round only-floating" formaction="/admin/prefs" formenctype="application/x-www-form-urlencoded" formnovalidate name="chat" value="mini" aria-label="{{ '收成小按钮'|t }}">{{ i.icon("caret-down", 14) }}</button>
+<ul class="files" aria-label="{{ '要发送的文件'|t }}" data-file-list hidden></ul>
 <div class="chips" data-chips hidden></div>
 <label class="sr" for="ask">{{ "要改什么"|t }}</label>
-<textarea id="ask" name="text" rows="2" placeholder="{{ ('正在处理…'|t) if chat.running else ('想改什么，直接说。图片可以附上。'|t) }}"{% if chat.running or not chat.model %} disabled{% endif %} data-ask></textarea>
+<textarea id="ask" name="text" rows="2" placeholder="{{ ('正在处理…'|t) if chat.running else ('想改什么，直接说。文件和图片可以拖进来。'|t) }}"{% if chat.running or not chat.model %} disabled{% endif %} data-ask></textarea>
 <div class="tools">
-<label class="ib attach" aria-label="{{ '添加图片'|t }}"><input type="file" name="files" accept="image/png,image/jpeg,image/gif,image/webp" multiple class="sr" data-files>{{ i.icon("paperclip", 18) }}</label>
+<label class="ib attach" aria-label="{{ '添加文件'|t }}"><input type="file" name="files" multiple class="sr" data-files>{{ i.icon("paperclip", 18) }}</label>
 <button type="button" class="ib js-only" aria-label="{{ '在预览里点选元素'|t }}" aria-pressed="false" data-pick>{{ i.icon("cursor", 18) }}</button>
 <button type="submit" class="ib only-floating" formaction="/admin/prefs" formenctype="application/x-www-form-urlencoded" formnovalidate name="chat" value="docked" aria-label="{{ '展开成左侧聊天栏'|t }}">{{ i.icon("arrows-out", 17) }}</button>
 <span class="grow"></span>

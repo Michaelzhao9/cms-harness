@@ -164,6 +164,7 @@ fn row_of(path: &str) -> Option<&'static str> {
         "skills" => "s-skills",
         "address" => "s-address",
         "hooks" => "s-hooks",
+        "channels" => "s-channels",
         "services" => "s-services",
         _ => return None,
     })
@@ -248,6 +249,8 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
         "open": extra.open,
         // Where messages go is the builder's to see: an address is a way into someone's group.
         "hooks": if builder { crate::hooks::section(app) } else { Value::Null },
+        // Which chat apps reach the assistant, and as whom.
+        "channels": if builder { super::channels::section(app, user) } else { Value::Null },
         // As are the services functions may call: what they are and where, never their keys.
         "services": if builder { crate::services::section(app) } else { Value::Null },
         "database": if builder { database_section(app) } else { Value::Null },
@@ -282,6 +285,11 @@ pub(super) fn address_refused(app: &App, user: &AdminUser, error: String, typed:
 /// The page after a switch, shown right here: the next request on this address may already be redirected.
 pub(super) fn address_saved(app: &App, user: &AdminUser) -> Result<Out, Out> {
     settings_page(app, user, Extra { saved: "address".into(), ..Default::default() })
+}
+
+/// A chat-app form refused: nothing typed is put back, a token least of all.
+pub(super) fn channels_refused(app: &App, user: &AdminUser, error: String) -> Result<Out, Out> {
+    settings_page(app, user, Extra { error: Some(error), open: Some("s-channels"), ..Default::default() })
 }
 
 pub(super) fn subdomains_saved(app: &App, user: &AdminUser) -> Result<Out, Out> {

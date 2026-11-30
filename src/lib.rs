@@ -7,6 +7,7 @@ pub mod check;
 pub mod query;
 pub mod api;
 pub mod media;
+pub mod attach;
 pub mod tools;
 pub mod render;
 pub mod requests;
@@ -14,6 +15,7 @@ pub mod routines;
 pub mod rules;
 pub mod site;
 pub mod llm;
+pub mod channels;
 pub mod chatgpt;
 pub mod claude_code;
 pub mod chat;
@@ -77,6 +79,8 @@ pub struct App {
     pub old_admin_until: Mutex<Option<Instant>>,
     /// The one-time answer `/_hc/ping` gives while a switch checks that the new admin address reaches us.
     pub ping_nonce: Mutex<Option<String>>,
+    /// The workers waiting for chat-app connections' messages, by connection (`channels::link`).
+    pub channels: Mutex<std::collections::HashMap<i64, tokio::task::AbortHandle>>,
     /// The ChatGPT sign-in a builder has been offered and has not come back from.
     pub chatgpt: Mutex<chatgpt::Attempt>,
     /// Rendered live pages, kept until something they read is published again.
@@ -127,6 +131,7 @@ impl App {
             old_admin_until: Mutex::new(None),
             ping_nonce: Mutex::new(None),
             chatgpt: Mutex::default(),
+            channels: Mutex::default(),
             cache: cache::Cache::default(),
             fn_writes: Mutex::default(),
             fn_turns: Mutex::default(),

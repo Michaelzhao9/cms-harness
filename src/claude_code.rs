@@ -186,16 +186,23 @@ async fn serve_tools(listener: tokio::net::UnixListener, tools: Vec<ToolDef>, ev
     }
 }
 
-/// What a person's message holds, as Claude Code reads it on its input.
-fn said_by_user(m: &Message) -> Vec<Value> {
-    m.content
-        .iter()
-        .filter_map(|b| match b {
-            Block::Text(t) => Some(json!({"type": "text", "text": t})),
-            Block::Image { media_type, data_base64 } => Some(json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data_base64}})),
-            _ => None,
-        })
-        .collect()
+/// What a person's message holds, as Claude Code reads it on its input. `files`: a document goes as the file
+/// itself, else as the text read out of it.
+fn said_by_user(m: &Message, files: bool) -> Vec<Value> {
+    let mut out = vec![];
+    for b in &m.content {
+        match b {
+            Block::Text(t) => out.push(json!({"type": "text", "text": t})),
+            Block::Image { media_type, data_base64 } => out.push(json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data_base64}})),
+            Block::Document { name, media_type, data_base64, note, .. } if files => {
+                out.push(json!({"type": "document", "source": {"type": "base64", "media_type": media_type, "data": &**data_base64}, "title": name}));
+                out.push(json!({"type": "text", "text": note}));
+            }
+            Block::Document { text, .. } => out.push(json!({"type": "text", "text": text})),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// A conversation written out, for a Claude Code session that was not there for it.
@@ -209,6 +216,7 @@ fn record(messages: &[Message]) -> String {
                 (_, Block::ToolUse { id, name, input }) => out.push_str(&format!("\n[You called {name} ({id}) with {input}]\n")),
                 (_, Block::ToolResult { tool_use_id, content, is_error }) => out.push_str(&format!("\n[{} of {tool_use_id}] {content}\n", if *is_error { "Error" } else { "Result" })),
                 (_, Block::Image { .. }) => out.push_str("\n[A picture, not shown again]\n"),
+                (_, Block::Document { text, .. }) => out.push_str(&format!("\n[The admin attached a file] {text}\n")),
                 _ => {}
             }
         }
@@ -374,9 +382,15 @@ impl Run {
 pub struct Client {
     pub model: String,
     pub data_dir: PathBuf,
+    /// Claude Code did not take a message with a file in it: files go as their text from then on (as `llm::Anthropic`).
+    pub files_as_text: std::sync::atomic::AtomicBool,
 }
 
 impl Model for Client {
+    fn reads_pdf(&self) -> bool {
+        !self.files_as_text.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn send<'a>(&'a self, system: &'a str, tools: &'a [ToolDef], messages: &'a [Message]) -> BoxFut<'a, Result<Reply, String>> {
         self.stream(system, tools, messages, std::sync::Arc::new(|_| {}))
     }
@@ -394,8 +408,15 @@ impl Model for Client {
             let mut run = match waiting {
                 // The process that asked is still there: hand it the results and let it go on.
                 Some(mut run) => {
-                    // Anything the admin said along with an answer goes with the first result.
-                    let also: String = last.content.iter().filter_map(|b| if let Block::Text(t) = b { Some(format!("\n\n[The admin adds] {t}")) } else { None }).collect();
+                    // Anything the admin said along with an answer goes with the first result; a file, as its text.
+                    let also: String = last
+                        .content
+                        .iter()
+                        .filter_map(|b| match b {
+                            Block::Text(t) | Block::Document { text: t, .. } => Some(format!("\n\n[The admin adds] {t}")),
+                            _ => None,
+                        })
+                        .collect();
                     for (i, (id, content, is_error)) in brought.iter().enumerate() {
                         run.results.insert((*id).clone(), (format!("{content}{}", if i == 0 { also.as_str() } else { "" }), *is_error));
                     }
@@ -404,27 +425,49 @@ impl Model for Client {
                 // A new message in a conversation Claude Code holds: the same session goes on.
                 None if brought.is_empty() => {
                     let session = SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).get(&mark(before)).cloned();
-                    let mut content = said_by_user(last);
+                    let mut content = said_by_user(last, self.reads_pdf());
                     if session.is_none() && !before.is_empty() {
                         content.insert(0, json!({"type": "text", "text": record(before)}));
                     }
-                    Run::start(&self.model, &self.data_dir, system, tools, session, content).await?
+                    let mut run = Run::start(&self.model, &self.data_dir, system, tools, session, content).await?;
+                    if !(self.reads_pdf() && crate::llm::has_files(std::slice::from_ref(last))) {
+                        run
+                    } else {
+                        // A message with a file in it that Claude Code does not take: said once more in a session of
+                        // its own (the first may hold the message it choked on), with the file's text in its place.
+                        match run.next(&on_text).await {
+                            Ok(reply) => return Ok(self.keep(run, reply, messages)),
+                            Err(e) if e == NOT_SIGNED_IN => return Err(e),
+                            Err(_) => {
+                                self.files_as_text.store(true, std::sync::atomic::Ordering::Relaxed);
+                                Run::start(&self.model, &self.data_dir, system, tools, None, vec![json!({"type": "text", "text": record(messages)})]).await?
+                            }
+                        }
+                    }
                 }
                 // The process that asked is gone (the server restarted, or the wait was too long): a new one reads
                 // what happened, results included.
                 None => Run::start(&self.model, &self.data_dir, system, tools, None, vec![json!({"type": "text", "text": record(messages)})]).await?,
             };
             let reply = run.next(&on_text).await?;
-            run.touched = Instant::now();
-            if reply.stop == Stop::ToolUse {
-                WAITING.lock().unwrap_or_else(|e| e.into_inner()).push(run);
-            } else {
-                let mut after = messages.to_vec();
-                after.push(Message { role: Role::Assistant, content: reply.content.clone() });
-                SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(mark(&after), run.session.clone());
-            }
-            Ok(reply)
+            Ok(self.keep(run, reply, messages))
         })
+    }
+}
+
+impl Client {
+    /// After a reply: a run that waits for tool results is kept to be handed them, and one that ended its turn is
+    /// remembered as the session that holds the conversation so far.
+    fn keep(&self, mut run: Run, reply: Reply, messages: &[Message]) -> Reply {
+        run.touched = Instant::now();
+        if reply.stop == Stop::ToolUse {
+            WAITING.lock().unwrap_or_else(|e| e.into_inner()).push(run);
+        } else {
+            let mut after = messages.to_vec();
+            after.push(Message { role: Role::Assistant, content: reply.content.clone() });
+            SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(mark(&after), run.session.clone());
+        }
+        reply
     }
 }
 

@@ -14,11 +14,12 @@ use std::path::{Path, PathBuf};
 /// What only matters for a while moves too, so the environment goes on where it was: the failed logins being
 /// counted (an address that was locked out stays so for its quarter of an hour), and when each timer last ran
 /// (`timer_runs`: without it every timer would count as new, and a time that came due during the move be skipped).
-pub const TABLES: [&str; 37] = [
+pub const TABLES: [&str; 38] = [
     "admins", "admin_sessions", "preview_tokens", "api_keys", "collections", "record_feed", "records", "views", "site_files", "site_settings",
     "options", "members", "member_sessions", "member_attempts", "login_attempts", "notes", "releases", "versions", "url_history",
     "schedules", "web_search", "shield_events", "fn_log", "hooks", "hook_outbox", "llm_settings", "skills", "skill_files", "timer_runs",
     "known_devices", "publish_requests", "routine_state", "routine_runs", "member_files", "file_uses", "services", "hand_edits",
+    "connections",
 ];
 
 /// How many rows each table had, in the order of `TABLES`.

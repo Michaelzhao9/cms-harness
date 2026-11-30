@@ -40,10 +40,15 @@ def message(blocks, stop):
 
 session = arg('--resume') or arg('--session-id')
 user = json.loads(sys.stdin.readline())['message']['content']
-text = ' '.join(b.get('text', '[image]') for b in user)
+text = ' '.join(b.get('text') or f"[{b['type']}]" for b in user)
 with open(os.environ['FAKE_LOG'], 'a') as log:
     log.write(json.dumps({'args': args, 'user': text, 'cwd': os.getcwd(), 'system': open(arg('--system-prompt-file')).read() if arg('--system-prompt-file') else None,
                           'env': sorted(k for k in os.environ if k.startswith(('ANTHROPIC', 'CLAUDE')))}, ensure_ascii=False) + '\n')
+
+# A message with a file in it that this Claude Code does not take.
+if any(b['type'] == 'document' and 'refuse' in b.get('title', '') for b in user):
+    out({'type': 'result', 'subtype': 'success', 'is_error': True, 'result': 'Could not process the document'})
+    sys.exit(1)
 
 if 'fail' in text:
     out({'type': 'result', 'subtype': 'success', 'is_error': True, 'result': 'Failed to authenticate: OAuth session expired'})

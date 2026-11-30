@@ -6,6 +6,7 @@ use serde_json::{json, Map, Value};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -80,8 +81,8 @@ impl Settings {
         match self.provider {
             Provider::Anthropic => Arc::new(Anthropic::new(self.clone())),
             Provider::OpenAi => Arc::new(OpenAiCompatible::new(self.clone())),
-            Provider::ChatGpt => Arc::new(crate::chatgpt::Client { model: self.model.clone(), base_url: self.base_url.clone(), data_dir: data_dir.into() }),
-            Provider::ClaudeCode => Arc::new(crate::claude_code::Client { model: self.model.clone(), data_dir: data_dir.into() }),
+            Provider::ChatGpt => Arc::new(crate::chatgpt::Client { model: self.model.clone(), base_url: self.base_url.clone(), data_dir: data_dir.into(), files_as_text: AtomicBool::new(false) }),
+            Provider::ClaudeCode => Arc::new(crate::claude_code::Client { model: self.model.clone(), data_dir: data_dir.into(), files_as_text: AtomicBool::new(false) }),
         }
     }
 }
@@ -96,6 +97,10 @@ pub enum Role {
 pub enum Block {
     Text(String),
     Image { media_type: String, data_base64: String },
+    /// A file a person attached that some providers read themselves (a PDF). Such a provider is sent the file and
+    /// `note` (what it is, and that its content is material); any other is sent `text` in its place: what was read
+    /// out of the file here, or the plain statement that nothing could be.
+    Document { name: String, media_type: String, data_base64: Arc<str>, note: String, text: String },
     ToolUse { id: String, name: String, input: Value },
     ToolResult { tool_use_id: String, content: String, is_error: bool },
     /// Any other block (thinking, citations-bearing text, server blocks): sent back exactly as received.
@@ -182,6 +187,11 @@ pub trait Model: Send + Sync {
         false
     }
 
+    /// Whether a PDF goes to this model as the file itself (`Block::Document`); when not, its text does.
+    fn reads_pdf(&self) -> bool {
+        false
+    }
+
     fn send<'a>(&'a self, system: &'a str, tools: &'a [ToolDef], messages: &'a [Message]) -> BoxFut<'a, Result<Reply, String>>;
 
     /// Like `send`, reporting visible text as it arrives. Providers that cannot stream deliver it all at the end.
@@ -202,8 +212,36 @@ fn http() -> reqwest::Client {
     reqwest::Client::builder().timeout(REQUEST_TIMEOUT).redirect(reqwest::redirect::Policy::none()).build().expect("http client")
 }
 
+/// Whether any message carries a file for the provider to read.
+pub(crate) fn has_files(messages: &[Message]) -> bool {
+    messages.iter().any(|m| m.content.iter().any(|b| matches!(b, Block::Document { .. })))
+}
+
+/// The address of a file's content, as OpenAI's interfaces take it.
+pub(crate) fn data_url(media_type: &str, data_base64: &str) -> String {
+    format!("data:{media_type};base64,{data_base64}")
+}
+
+/// Whether a service that answered `status` turned the request itself down (too large, a part it does not take),
+/// as it does a file it will not read: not who asked, how often, or a fault of its own.
+pub(crate) fn turned_down(status: u16) -> bool {
+    matches!(status, 400 | 413 | 415 | 422)
+}
+
+/// A request that did not go through: the status when the service answered, and words for a person.
+struct Failed {
+    status: Option<u16>,
+    said: String,
+}
+
+impl From<Failed> for String {
+    fn from(f: Failed) -> String {
+        f.said
+    }
+}
+
 /// Sends with up to two retries on 429, 5xx and connection errors, honouring `retry-after` (capped at 30 s).
-async fn send_with_retries(build: impl Fn() -> reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
+async fn send_with_retries(build: impl Fn() -> reqwest::RequestBuilder) -> Result<reqwest::Response, Failed> {
     let mut attempt = 0;
     loop {
         let wait = match build().send().await {
@@ -214,12 +252,12 @@ async fn send_with_retries(build: impl Fn() -> reqwest::RequestBuilder) -> Resul
                 let after = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
                 let body = r.text().await.unwrap_or_default();
                 if !retryable || attempt >= MAX_RETRIES {
-                    return Err(format!("模型接口返回 {}：{}", status.as_u16(), error_message(&body)));
+                    return Err(Failed { status: Some(status.as_u16()), said: format!("模型接口返回 {}：{}", status.as_u16(), error_message(&body)) });
                 }
                 after.map(Duration::from_secs).unwrap_or(Duration::from_secs(1 << attempt))
             }
             Err(e) if attempt < MAX_RETRIES && e.is_connect() => Duration::from_secs(1 << attempt),
-            Err(e) => return Err(format!("连不上模型接口：{e}")),
+            Err(e) => return Err(Failed { status: None, said: format!("连不上模型接口：{e}") }),
         };
         tokio::time::sleep(wait.min(MAX_RETRY_WAIT)).await;
         attempt += 1;
@@ -236,11 +274,15 @@ fn error_message(body: &str) -> String {
 pub struct Anthropic {
     settings: Settings,
     http: reqwest::Client,
+    /// The service turned a request with a file down: files go as their text from then on.
+    // ponytail: remembered until the model is set again or the server restarts, whatever the refusal was about
+    // (one PDF too long for the model sends the next, short one as text too). Remember it by file if that hurts.
+    files_as_text: AtomicBool,
 }
 
 impl Anthropic {
     pub fn new(settings: Settings) -> Anthropic {
-        Anthropic { settings, http: http() }
+        Anthropic { settings, http: http(), files_as_text: AtomicBool::new(false) }
     }
 
     pub fn body(&self, system: &str, tools: &[ToolDef], messages: &[Message], stream: bool) -> Value {
@@ -249,7 +291,7 @@ impl Anthropic {
             "max_tokens": MAX_TOKENS,
             "output_config": {"effort": "medium"},
             "fallbacks": "default",
-            "messages": messages.iter().map(anthropic_message).collect::<Vec<_>>(),
+            "messages": messages.iter().map(|m| anthropic_message(m, self.reads_pdf())).collect::<Vec<_>>(),
         });
         if !system.is_empty() {
             body["system"] = json!(system);
@@ -268,7 +310,19 @@ impl Anthropic {
         body
     }
 
-    async fn post(&self, body: &Value) -> Result<reqwest::Response, String> {
+    /// Posts the conversation. A request with a file in it that the service turns down is sent once more with the
+    /// file's text in its place.
+    async fn ask(&self, system: &str, tools: &[ToolDef], messages: &[Message], stream: bool) -> Result<reqwest::Response, String> {
+        match self.post(&self.body(system, tools, messages, stream)).await {
+            Err(Failed { status: Some(status), .. }) if turned_down(status) && self.reads_pdf() && has_files(messages) => {
+                self.files_as_text.store(true, Ordering::Relaxed);
+                Ok(self.post(&self.body(system, tools, messages, stream)).await?)
+            }
+            other => Ok(other?),
+        }
+    }
+
+    async fn post(&self, body: &Value) -> Result<reqwest::Response, Failed> {
         let url = format!("{}/v1/messages", self.settings.base_url.trim_end_matches('/'));
         let key = self.settings.api_key.clone().unwrap_or_default();
         send_with_retries(|| {
@@ -284,27 +338,33 @@ impl Anthropic {
     }
 }
 
-fn anthropic_message(m: &Message) -> Value {
+/// A message as the Messages API takes it; `files` says whether a document goes as the file or as its text.
+fn anthropic_message(m: &Message, files: bool) -> Value {
     let role = match m.role {
         Role::User => "user",
         Role::Assistant => "assistant",
     };
-    let content: Vec<Value> = m
-        .content
-        .iter()
-        .map(|b| match b {
+    let mut out: Vec<Value> = vec![];
+    for b in &m.content {
+        let block = match b {
             Block::Text(t) => json!({"type": "text", "text": t}),
             Block::Image { media_type, data_base64 } => {
                 json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data_base64}})
             }
+            Block::Document { name, media_type, data_base64, note, .. } if files => {
+                out.push(json!({"type": "document", "source": {"type": "base64", "media_type": media_type, "data": &**data_base64}, "title": name}));
+                json!({"type": "text", "text": note})
+            }
+            Block::Document { text, .. } => json!({"type": "text", "text": text}),
             Block::ToolUse { id, name, input } => json!({"type": "tool_use", "id": id, "name": name, "input": input}),
             Block::ToolResult { tool_use_id, content, is_error } => {
                 json!({"type": "tool_result", "tool_use_id": tool_use_id, "content": content, "is_error": is_error})
             }
             Block::Opaque(v) => v.clone(),
-        })
-        .collect();
-    json!({"role": role, "content": content})
+        };
+        out.push(block);
+    }
+    json!({"role": role, "content": out})
 }
 
 fn has_only(o: &Map<String, Value>, keys: &[&str]) -> bool {
@@ -439,9 +499,13 @@ impl StreamState {
 }
 
 impl Model for Anthropic {
+    fn reads_pdf(&self) -> bool {
+        !self.files_as_text.load(Ordering::Relaxed)
+    }
+
     fn send<'a>(&'a self, system: &'a str, tools: &'a [ToolDef], messages: &'a [Message]) -> BoxFut<'a, Result<Reply, String>> {
         Box::pin(async move {
-            let resp = self.post(&self.body(system, tools, messages, false)).await?;
+            let resp = self.ask(system, tools, messages, false).await?;
             let v: Value = resp.json().await.map_err(|e| format!("模型接口的回复读不懂：{e}"))?;
             Ok(parse_anthropic(v))
         })
@@ -449,7 +513,7 @@ impl Model for Anthropic {
 
     fn stream<'a>(&'a self, system: &'a str, tools: &'a [ToolDef], messages: &'a [Message], on_text: TextSink) -> BoxFut<'a, Result<Reply, String>> {
         Box::pin(async move {
-            let mut resp = self.post(&self.body(system, tools, messages, true)).await?;
+            let mut resp = self.ask(system, tools, messages, true).await?;
             let mut state = StreamState::default();
             let mut buf: Vec<u8> = Vec::new();
             while let Some(chunk) = resp.chunk().await.map_err(|e| format!("模型流中断了：{e}"))? {
@@ -485,11 +549,13 @@ pub(crate) fn find_event_end(buf: &[u8]) -> Option<usize> {
 pub struct OpenAiCompatible {
     settings: Settings,
     http: reqwest::Client,
+    /// As for `Anthropic`: the service turned a request with a file down.
+    files_as_text: AtomicBool,
 }
 
 impl OpenAiCompatible {
     pub fn new(settings: Settings) -> OpenAiCompatible {
-        OpenAiCompatible { settings, http: http() }
+        OpenAiCompatible { settings, http: http(), files_as_text: AtomicBool::new(false) }
     }
 
     pub fn body(&self, system: &str, tools: &[ToolDef], messages: &[Message]) -> Value {
@@ -498,7 +564,7 @@ impl OpenAiCompatible {
             out.push(json!({"role": "system", "content": system}));
         }
         for m in messages {
-            openai_messages(m, &mut out);
+            openai_messages(m, self.reads_pdf(), &mut out);
         }
         let mut body = json!({"model": self.settings.model, "max_tokens": MAX_TOKENS, "messages": out});
         if !tools.is_empty() {
@@ -511,7 +577,7 @@ impl OpenAiCompatible {
     }
 }
 
-fn openai_messages(m: &Message, out: &mut Vec<Value>) {
+fn openai_messages(m: &Message, files: bool, out: &mut Vec<Value>) {
     match m.role {
         Role::User => {
             let mut parts = Vec::new();
@@ -519,8 +585,13 @@ fn openai_messages(m: &Message, out: &mut Vec<Value>) {
                 match b {
                     Block::Text(t) => parts.push(json!({"type": "text", "text": t})),
                     Block::Image { media_type, data_base64 } => {
-                        parts.push(json!({"type": "image_url", "image_url": {"url": format!("data:{media_type};base64,{data_base64}")}}))
+                        parts.push(json!({"type": "image_url", "image_url": {"url": data_url(media_type, data_base64)}}))
                     }
+                    Block::Document { name, media_type, data_base64, note, .. } if files => {
+                        parts.push(json!({"type": "file", "file": {"filename": name, "file_data": data_url(media_type, data_base64)}}));
+                        parts.push(json!({"type": "text", "text": note}));
+                    }
+                    Block::Document { text, .. } => parts.push(json!({"type": "text", "text": text})),
                     Block::ToolResult { tool_use_id, content, .. } => {
                         out.push(json!({"role": "tool", "tool_call_id": tool_use_id, "content": content}))
                     }
@@ -584,18 +655,35 @@ pub fn parse_openai(v: Value) -> Result<Reply, String> {
 }
 
 impl Model for OpenAiCompatible {
+    /// OpenAI's own service takes a PDF as a file. The many services that speak its chat API mostly do not, and
+    /// each in its own way where they do: they get the text.
+    fn reads_pdf(&self) -> bool {
+        let host = self.settings.base_url.trim_start_matches("https://").split('/').next().unwrap_or_default();
+        host == "api.openai.com" && !self.files_as_text.load(Ordering::Relaxed)
+    }
+
     fn send<'a>(&'a self, system: &'a str, tools: &'a [ToolDef], messages: &'a [Message]) -> BoxFut<'a, Result<Reply, String>> {
         Box::pin(async move {
             let url = format!("{}/chat/completions", self.settings.base_url.trim_end_matches('/'));
-            let body = self.body(system, tools, messages);
-            let resp = send_with_retries(|| {
-                let req = self.http.post(&url).header("content-type", "application/json").json(&body);
-                match &self.settings.api_key {
-                    Some(k) => req.bearer_auth(k),
-                    None => req,
+            let url = &url;
+            let post = |body: Value| async move {
+                send_with_retries(|| {
+                    let req = self.http.post(url).header("content-type", "application/json").json(&body);
+                    match &self.settings.api_key {
+                        Some(k) => req.bearer_auth(k),
+                        None => req,
+                    }
+                })
+                .await
+            };
+            let resp = match post(self.body(system, tools, messages)).await {
+                // A request with a file in it that the service turns down: once more, with the file's text in its place.
+                Err(Failed { status: Some(status), .. }) if turned_down(status) && self.reads_pdf() && has_files(messages) => {
+                    self.files_as_text.store(true, Ordering::Relaxed);
+                    post(self.body(system, tools, messages)).await?
                 }
-            })
-            .await?;
+                other => other?,
+            };
             let v: Value = resp.json().await.map_err(|e| format!("模型接口的回复读不懂：{e}"))?;
             parse_openai(v)
         })

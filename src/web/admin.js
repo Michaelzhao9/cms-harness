@@ -129,11 +129,225 @@ function renderChips() {
   chipsBox.hidden = picked.length === 0;
 }
 
-async function sendMessage(body) {
+// ---------- files for the next message ----------
+// Dragged onto the chat, pasted into the box or picked with the paperclip: they wait in one list above the box,
+// each on a card that is there at once. Previews are data: addresses (the admin's policy allows no blob: ones).
+
+const fileInput = $('[data-files]');
+const fileList = $('[data-file-list]');
+const fileStatus = $('[data-file-status]');
+const limits = { files: Number(composer?.dataset.maxFiles) || 10, file: Number(composer?.dataset.maxFile) || Infinity, total: Number(composer?.dataset.maxTotal) || Infinity };
+/** The files waiting to be sent: `{ file, card, bar }`. */
+let waiting = [];
+let sending = false;
+
+const sizeText = (n) => (n < 1048576 ? `${Math.ceil(n / 1024)} KB` : `${(n / 1048576).toFixed(1).replace(/\.0$/, '')} MB`);
+/** Pictures the chat takes as pictures; anything else gets a label. */
+const PICTURE = /^image\/(png|jpeg|gif|webp)$/;
+const KINDS = { pdf: 'PDF', doc: 'DOC', docx: 'DOC', xls: 'XLS', xlsx: 'XLS', ppt: 'PPT', pptx: 'PPT', zip: 'ZIP' };
+
+function kindOf(file) {
+  const ext = (/\.([a-z0-9]{1,8})$/i.exec(file.name)?.[1] || '').toLowerCase();
+  return KINDS[ext] || (ext && ext.length <= 4 ? ext.toUpperCase() : 'FILE');
+}
+
+/** Says something to a screen reader, without interrupting. */
+function say(text) {
+  if (fileStatus) fileStatus.textContent = text;
+}
+
+/** A card for `entry.file`: its name and size at once; a picture's thumbnail fades in when it has been read. */
+function fileCard(entry) {
+  const { file } = entry;
+  const el = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    e.className = cls;
+    if (text) e.textContent = text;
+    return e;
+  };
+  const card = el('li', 'fcard');
+  const pic = el('span', 'pic');
+  const what = el('span', 'what');
+  const name = el('span', 'name', file.name);
+  name.title = file.name;
+  what.append(name, el('span', 'meta', sizeText(file.size)));
+  const bar = el('progress', '');
+  bar.max = 1;
+  bar.value = 0;
+  bar.hidden = true;
+  bar.setAttribute('aria-label', tr(`正在上传 ${file.name}`, `Uploading ${file.name}`));
+  const x = el('button', 'x', '×');
+  x.type = 'button';
+  x.setAttribute('aria-label', tr(`去掉 ${file.name}`, `Remove ${file.name}`));
+  x.addEventListener('click', () => {
+    if (sending) return;
+    waiting = waiting.filter((w) => w !== entry);
+    card.remove();
+    fileList.hidden = waiting.length === 0;
+    say(tr(`去掉了 ${file.name}，还有 ${waiting.length} 个文件。`, `Removed ${file.name}; ${waiting.length} file(s) left.`));
+    (fileList.querySelector('.x') || ask)?.focus();
+  });
+  card.append(pic, what, bar, x);
+  if (PICTURE.test(file.type)) {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.alt = '';
+      img.onload = () => {
+        img.onload = null;
+        // A whole photo as a data: address is tens of megabytes: the card keeps a small copy of it.
+        const scale = Math.max(96 / img.naturalWidth, 96 / img.naturalHeight);
+        if (scale < 1) {
+          const c = document.createElement('canvas');
+          c.width = Math.round(img.naturalWidth * scale);
+          c.height = Math.round(img.naturalHeight * scale);
+          c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+          img.src = c.toDataURL('image/webp', 0.8);
+        }
+        pic.replaceChildren(img);
+        requestAnimationFrame(() => img.classList.add('in'));
+      };
+      img.onerror = () => (pic.textContent = kindOf(file));
+      img.src = reader.result;
+    };
+    reader.onerror = () => (pic.textContent = kindOf(file));
+    reader.readAsDataURL(file);
+  } else {
+    pic.textContent = kindOf(file);
+  }
+  return Object.assign(entry, { card, bar });
+}
+
+/** Adds files to the list, as far as one message can carry them; what does not fit is said, not sent. */
+function addFiles(files, folders = 0) {
+  if (!composer || !fileList || sending) return;
+  showError('');
+  const no = [];
+  if (folders) no.push(tr('文件夹不能直接加：先压缩成 zip 再拖进来。', 'A folder cannot be added as it is: zip it first.'));
+  let total = waiting.reduce((n, w) => n + w.file.size, 0);
+  let added = 0;
+  for (const file of files) {
+    if (waiting.length >= limits.files) {
+      no.push(tr(`一条消息最多附 ${limits.files} 个文件，多出来的没有加上。`, `A message takes at most ${limits.files} files; the rest were not added.`));
+      break;
+    }
+    if (!file.size) no.push(tr(`「${file.name}」是空的，没有加上。`, `“${file.name}” is empty and was not added.`));
+    else if (file.size > limits.file) no.push(tr(`「${file.name}」有 ${sizeText(file.size)}，没有加上：一个文件最多 ${sizeText(limits.file)}。`, `“${file.name}” is ${sizeText(file.size)} and was not added: a file can be ${sizeText(limits.file)} at most.`));
+    else if (total + file.size > limits.total) no.push(tr(`「${file.name}」没有加上：一条消息的文件加起来最多 ${sizeText(limits.total)}。`, `“${file.name}” was not added: the files of one message can be ${sizeText(limits.total)} together at most.`));
+    else {
+      total += file.size;
+      const entry = fileCard({ file });
+      waiting.push(entry);
+      fileList.append(entry.card);
+      added += 1;
+    }
+  }
+  fileList.hidden = waiting.length === 0;
+  if (no.length) showError(no.join(' '));
+  if (added) say(tr(`加了 ${added} 个文件，一共 ${waiting.length} 个。`, `Added ${added} file(s), ${waiting.length} in all.`));
+  if (mode() === 'mini') setMode('floating', true);
+  else if (ask && !ask.disabled) ask.focus();
+}
+
+/** While the files go up: the cards show how far each has got, and nothing in the box changes under them. */
+function setSending(on, failed) {
+  sending = on;
+  composer.classList.toggle('sending', on);
+  if (ask) ask.readOnly = on;
+  const sendBtn = $('.send', composer);
+  if (sendBtn) sendBtn.disabled = on || running;
+  for (const w of waiting) {
+    w.bar.hidden = !on;
+    if (on) w.bar.value = 0;
+    w.card.classList.toggle('failed', !!failed);
+  }
+}
+
+/** The request carries the files one after another: each card fills as its own bytes go out. */
+function showProgress(loaded, total) {
+  const sent = (loaded / (total || 1)) * waiting.reduce((n, w) => n + w.file.size, 0);
+  let before = 0;
+  for (const w of waiting) {
+    w.bar.value = Math.max(0, Math.min(1, (sent - before) / w.file.size));
+    before += w.file.size;
+  }
+}
+
+/** `send` for a body with files in it: the same answer, and how much has gone up meanwhile (`fetch` cannot tell). */
+function upload(url, body, onProgress) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open('POST', url);
+    x.setRequestHeader('x-hc-fetch', '1');
+    x.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded, e.total);
+    x.onload = () => {
+      if (x.status >= 200 && x.status < 300) resolve();
+      else if (x.status === 413) reject(new Error(tr('这些文件加起来太大，没有发出去。去掉几个再发。', 'These files are too large together and were not sent. Remove some and send again.')));
+      else reject(new Error(x.responseText || tr(`出错了（${x.status}）`, `Something went wrong (${x.status})`)));
+    };
+    x.onerror = () => reject(new Error(tr('没有发出去：网络断了，或者服务器没有回应。文件还在，可以再发一次。', 'Not sent: the network dropped, or the server did not answer. The files are still here; send again.')));
+    x.send(body);
+  });
+}
+
+fileInput?.addEventListener('change', () => {
+  addFiles([...fileInput.files]);
+  // The list holds them now; emptied, the input can be given the same file again.
+  fileInput.value = '';
+});
+
+ask?.addEventListener('paste', (e) => {
+  const data = e.clipboardData;
+  const files = [...(data?.files || [])];
+  // A sheet or a document copies its cells as text and as a picture of them: that paste is the text.
+  if (!files.length || (data.types.includes('text/plain') && data.types.includes('text/html'))) return;
+  e.preventDefault();
+  addFiles(files);
+});
+
+// Dragging: while files are over the page, letting go anywhere is this page's to handle (the browser would open
+// the file in place of the admin); over the chat it adds them, elsewhere it does nothing. A file input keeps its
+// own way of taking a drop.
+let dragEnds = 0;
+
+function dragging(over) {
+  document.documentElement.classList.toggle('file-drag', over !== null);
+  if (chat && chat.classList.contains('dropping') !== !!over) {
+    chat.classList.toggle('dropping', !!over);
+    if (over) say(tr('松手，把文件加进对话。', 'Let go to add the files to the chat.'));
+  }
+  clearTimeout(dragEnds);
+  // No event says the drag left the window or was given up: it is over when `dragover` stops coming.
+  if (over !== null) dragEnds = setTimeout(() => dragging(null), 600);
+}
+
+const dragsFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files') && !e.target.closest?.('input[type=file]');
+
+document.addEventListener('dragover', (e) => {
+  if (!dragsFiles(e)) return;
+  e.preventDefault();
+  const over = !!chat?.contains(e.target);
+  e.dataTransfer.dropEffect = over ? 'copy' : 'none';
+  dragging(over);
+});
+
+document.addEventListener('drop', (e) => {
+  if (!dragsFiles(e)) return;
+  e.preventDefault();
+  const over = !!chat?.contains(e.target);
+  dragging(null);
+  if (!over) return;
+  const items = [...(e.dataTransfer.items || [])].filter((i) => i.kind === 'file');
+  const folders = items.filter((i) => i.webkitGetAsEntry?.()?.isDirectory);
+  const files = items.length ? items.filter((i) => !folders.includes(i)).map((i) => i.getAsFile()).filter(Boolean) : [...e.dataTransfer.files];
+  addFiles(files, folders.length);
+});
+
+async function sendMessage(body, onProgress) {
   showError('');
   askToNotify();
   try {
-    await send('/admin/chat', body);
+    await (onProgress ? upload('/admin/chat', body, onProgress) : send('/admin/chat', body));
   } catch (e) {
     showError(e.message);
     return false;
@@ -148,10 +362,10 @@ function setRunning(on) {
   shell?.classList.toggle('busy', on);
   if (ask) {
     ask.disabled = on;
-    ask.placeholder = on ? tr('正在处理…', 'Working…') : tr('想改什么，直接说。图片可以附上。', 'Say what to change. You can attach images.');
+    ask.placeholder = on ? tr('正在处理…', 'Working…') : tr('想改什么，直接说。文件和图片可以拖进来。', 'Say what to change. Drop in files and pictures.');
   }
   const sendBtn = $('.send', composer || document);
-  if (sendBtn) sendBtn.disabled = on;
+  if (sendBtn) sendBtn.disabled = on || sending;
 }
 
 composer?.addEventListener('submit', async (e) => {
@@ -160,11 +374,22 @@ composer?.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (action === '/admin/prefs') return setMode(by.value, true);
   if (action === '/admin/chat/stop') return send('/admin/chat/stop', form({})).catch((err) => showError(err.message));
+  if (sending) return;
   const body = new FormData(composer);
   body.set('ctx', ctxText());
-  if (!String(body.get('text') || '').trim() && !$('[data-files]')?.files.length) return;
-  if (await sendMessage(body)) {
+  // The files are the list's, not the input's (which is empty once the list took them).
+  body.delete('files');
+  for (const w of waiting) body.append('files', w.file, w.file.name);
+  if (!String(body.get('text') || '').trim() && !waiting.length) return;
+  const withFiles = waiting.length > 0;
+  if (withFiles) setSending(true);
+  const sent = await sendMessage(body, withFiles ? showProgress : null);
+  if (withFiles) setSending(false, !sent);
+  if (sent) {
     composer.reset();
+    waiting = [];
+    fileList?.replaceChildren();
+    if (fileList) fileList.hidden = true;
     picked = [];
     renderChips();
     if (ctxInput) ctxInput.value = currentCtx;
@@ -187,8 +412,9 @@ document.addEventListener('submit', async (e) => {
   if (log?.contains(f) && f.action.endsWith('/admin/chat')) {
     e.preventDefault();
     sendMessage(new FormData(f, e.submitter));
-  } else if ((log?.contains(f) || f.matches('[data-standing]')) && /\/admin\/(requests\/\d+\/(approve|decline)|chat\/approval\/revoke|chat\/undo\/\d+)$/.test(f.action)) {
-    // A request's yes or no, taking back a standing approval or a direct publish: the log is drawn again with the outcome.
+  } else if ((log?.contains(f) || f.matches('[data-standing]')) && /\/admin\/(requests\/\d+\/(approve|decline)|chat\/approval\/revoke|chat\/undo\/\d+|settings\/channels\/(pin|dismiss|telegram))$/.test(f.action)) {
+    // A request's yes or no, taking back a standing approval or a direct publish, a step of connecting a chat app:
+    // the log is drawn again with the outcome.
     e.preventDefault();
     const body = new FormData(f, e.submitter);
     body.set('csrf', csrf);
@@ -1224,6 +1450,41 @@ document.addEventListener('submit', async (e) => {
   const k = $('#m-key');
   if (k) k.value = key;
 });
+
+// ---------- settings: chat apps ----------
+
+// While a sign-in or a pairing waits on the phone, ask now and then whether it moved, and draw it again when it
+// did: the QR code gives way to "scanned", to the digits field, to "connected", with nothing to click. Settings
+// shows it in its own section, the chat on a card.
+{
+  let seen = null;
+  const waiting = () => $('#s-channels[data-watch]') || (log && $('.connect[data-watch]', log));
+  if (waiting() || log) {
+    setInterval(async () => {
+      const box = waiting();
+      if (!box) seen = null;
+      if (!box || document.hidden) return;
+      try {
+        const { rev } = await (await fetch('/admin/settings/channels/state', { credentials: 'same-origin' })).json();
+        if (seen !== null && rev !== seen) {
+          if (box.id !== 's-channels') fetchView();
+          else {
+            const page = await (await fetch('/admin/settings', { credentials: 'same-origin' })).text();
+            const fresh = $('#s-channels', new DOMParser().parseFromString(page, 'text/html'));
+            if (fresh) {
+              fresh.open = true;
+              box.replaceWith(fresh);
+              localTimes(fresh);
+            }
+          }
+        }
+        seen = rev;
+      } catch {
+        // The next ask will tell.
+      }
+    }, 2000);
+  }
+}
 
 // Scheduled publishing: the time field is in the browser's zone, the server keeps UTC.
 for (const tz of document.querySelectorAll('[data-tz]')) tz.value = String(-new Date().getTimezoneOffset());

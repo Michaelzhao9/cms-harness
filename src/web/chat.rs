@@ -106,8 +106,10 @@ fn cards_view(app: &App, cards: &[crate::chat::Card]) -> Vec<Value> {
                 if let crate::chat::Card::Request { id, .. } = card {
                     v["state"] = json!(crate::requests::get(&conn, *id).ok().flatten().map_or_else(|| "expired".to_string(), |r| r.status));
                 }
-                let (crate::chat::Card::Request { targets, .. } | crate::chat::Card::Published { targets, .. }) = card;
-                v["targets"] = json!(crate::changes::describe(&conn, targets));
+                match card {
+                    crate::chat::Card::Request { targets, .. } | crate::chat::Card::Published { targets, .. } => v["targets"] = json!(crate::changes::describe(&conn, targets)),
+                    crate::chat::Card::Connect { app: kind, admin } => v["now"] = super::channels::card(app, &conn, *admin, kind),
+                }
                 v
             })
             .collect()
@@ -155,7 +157,7 @@ fn turns(app: &App, c: &Conversation, order: &[String]) -> Vec<Value> {
             json!({
                 "k": i + 1,
                 "text": t.text,
-                "images": t.images,
+                "files": t.files.iter().map(|f| json!({ "name": f.name, "size": crate::attach::size_text(f.size), "picture": f.picture, "badge": f.badge, "note": f.note })).collect::<Vec<_>>(),
                 "steps": steps,
                 "replies": replies(msgs),
                 "changes": changes.iter().map(|ch| change_line(app, ch, order)).collect::<Vec<_>>(),
@@ -215,6 +217,8 @@ pub fn view(app: &App, user: &AdminUser) -> Value {
         // The admin's account publishes directly (Settings), and what holds a direct publish back in this conversation.
         "always": always,
         "outside": c.outside,
+        // What one message may carry, for the page to say before anything is sent.
+        "limits": { "files": crate::attach::MAX_FILES, "file": crate::attach::MAX_FILE_BYTES, "total": crate::attach::MAX_MESSAGE_BYTES },
         "status": { "label": t(&label), "step": steps_now },
         "pending": order.len(),
         "summary": { "changes": last_changes.len(), "places": places.join(if lang == crate::i18n::Lang::En { ", " } else { "、" }) },
@@ -320,11 +324,33 @@ pub async fn post(State(app): State<Shared>, Extension(user): Extension<AdminUse
         Ok(p) => p,
         Err(o) => return o.into_response(),
     };
-    let attachments = posted.files.iter().filter(|(input, _, _)| input == "files").map(|(_, name, bytes)| Attachment { filename: name.clone(), bytes: bytes.clone() }).collect();
     let ctx = Some(posted.one("ctx").trim().to_string()).filter(|c| !c.is_empty());
-    match chat::start(app.clone(), &user, posted.one("text").to_string(), attachments, ctx) {
+    let text = posted.one("text").to_string();
+    let attachments = posted.files.into_iter().filter(|(input, _, _)| input == "files").map(|(_, filename, bytes)| Attachment { filename, bytes }).collect();
+    // Reading what was attached (a long PDF, a large sheet) takes a moment: not on the threads that answer requests.
+    let (a, u) = (app.clone(), user.clone());
+    let started = tokio::task::spawn_blocking(move || chat::start(a, &u, text, attachments, ctx)).await.unwrap_or_else(|e| Err(e.to_string()));
+    match started {
         Ok(()) => done(&addr, &headers),
-        Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, crate::i18n::tr(crate::i18n::Lang::of_prefs(&user.prefs), &e).into_owned()).into_response(),
+    }
+}
+
+/// How long a browser may keep a picture of the chat: it is named by its content, so it never changes. Private:
+/// what an admin showed the assistant is for that admin's browser, not for a cache others share.
+const PICTURE_CACHE: &str = "private, max-age=31536000, immutable";
+
+/// `GET /admin/chat/picture/<name>`: a picture attached in this admin's own conversation, for its log: small with
+/// `?small=1`, else as the media library keeps it. Any other name, another admin's picture included, is not found.
+pub async fn picture(State(app): State<Shared>, Extension(user): Extension<AdminUser>, axum::extract::Path(name): axum::extract::Path<String>, Query(q): Query<Vec<(String, String)>>) -> Response {
+    if !app.chat.has_picture(&user.token_hash, &name) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let small = q.iter().any(|(k, _)| k == "small");
+    let found = tokio::task::spawn_blocking(move || if small { crate::media::thumb(&app, &name, crate::media::WIDTHS[0]) } else { crate::media::read(&app, &name) }).await.ok().flatten();
+    match found {
+        Some((bytes, kind)) => ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, PICTURE_CACHE)], bytes).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 

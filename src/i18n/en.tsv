@@ -1487,3 +1487,60 @@ Claude Code 报了错。	Claude Code reported an error.
 你在设置里打开了「对话做完直接发布」：助手在这次对话里改的，做完就上线。	You turned on “Publish directly when the chat is done” in Settings: what the assistant changes in this conversation goes live when it is done.
 {}（{} 条记录）	{} ({} records)
 没有这个文件。	No such file.
+松手添加	Let go to add
+看大图：	Open the picture: 
+要发送的文件	Files to send
+添加文件	Add files
+想改什么，直接说。文件和图片可以拖进来。	Say what to change. Drop in files and pictures.
+附件「{}」	the attachment “{}”
+只读了前 {} 字	only the first {} characters were read
+这份 PDF 是扫描件，读不出文字	this PDF is a scan: no text could be read
+这份 PDF 加了密，读不出文字	this PDF is encrypted: no text could be read
+这份 PDF 读不出来，文件可能是坏的	this PDF could not be read; the file may be damaged
+这份 PDF 的文字用的是读不出来的字体编码	the text of this PDF is in a font encoding that cannot be read
+这种文件的内容读不出来	the content of this kind of file cannot be read
+这是个空文件	the file is empty
+里面没有文字	there is no text in it
+这条消息的附件已经太长，这个文件没有读	the attachments of this message are already too long: this file was not read
+老格式的 Office 文件读不出来，请另存为 .docx、.xlsx、.pptx 或 PDF 再发	an old-format Office file cannot be read: save it as .docx, .xlsx, .pptx or PDF and send it again
+这个压缩包是坏的，读不出来	the archive is damaged and cannot be read
+里面有 {} 个文件，太多了，没有读	it holds {} files, too many: not read
+一条消息最多附 {} 个文件，这次有 {} 个：请分几次发。	A message takes at most {} files and this one has {}: send them in several messages.
+“{}”太大：一个文件最多 {} MB。	“{}” is too large: a file can be {} MB at most.
+这些文件加起来太大：一条消息的附件一共最多 {} MB，请分几次发。	These files are too large together: the attachments of one message can be {} MB in all. Send them in several messages.
+附件	Attachments
+连接聊天软件	Chat apps
+个连接	connected
+没有连接	None connected
+在微信或 Telegram 里给机器人发消息，就和在后台的对话框里说话一样：它替你改草稿、把结果回给你，发布照样要你同意。只有你本人连上的那个账号说的话才算数，别人找到这个机器人也指挥不了它。	Message a bot in WeChat or Telegram and it is the same as typing in the admin's chat box: it changes drafts for you and tells you the result, and publishing still needs your yes. Only the account you connected yourself is heard; anyone else who finds the bot cannot make it do anything.
+还差一步：点开配对链接	One step left: open the pairing link
+上一条消息	Last message
+连上了，还没有收到过消息	Connected; no message yet
+用装了 Telegram 的手机扫这个码，或者直接	Scan this with a phone that has Telegram, or 
+点开配对链接	open the pairing link
+，然后在 Telegram 里按「开始」。谁点开它，机器人以后就听谁的，所以不要把这个码发给别人。	, then press Start in Telegram. Whoever opens it is the one the bot will listen to, so do not pass this code on.
+断开	Disconnect
+微信连上了。	WeChat is connected.
+现在到微信里给这个机器人发一句话，比如“在吗”。之后想改什么，直接在那里说。	Now send the bot a message in WeChat, a hello will do. After that, say there what you want changed.
+扫到了，请在手机上点确认。	Scanned. Confirm on your phone.
+手机上显示了几位数字，填在这里：	Your phone shows some digits. Type them here:
+用手机微信扫这个码。	Scan this code with WeChat on your phone.
+手机上显示的数字	The digits on your phone
+连上的是一个单独的机器人，不是你的微信号本身。微信的规矩是：要你先给它发消息，它才能回，而且只能在你最后一条消息之后的 24 小时内回。这个功能微信还在逐步开放，扫码后如果提示不支持，说明你的微信还没有轮到。	What connects is a bot of its own, not your WeChat account. WeChat's rules: you message it first, and it can answer only within 24 hours of your last message. WeChat is still rolling this out; if scanning says it is not supported, your WeChat does not have it yet.
+不连了	Cancel
+连接微信	Connect WeChat
+会出现一个二维码，用手机微信扫一下。	A QR code appears; scan it with WeChat on your phone.
+连接 Telegram	Connect Telegram
+三步：① 在 Telegram 里找到 @BotFather，给它发 /newbot，照它说的起个名字。② 把它给你的那一长串口令贴在下面。③ 点开随后出现的配对链接。	Three steps: 1. In Telegram, find @BotFather, send it /newbot and name the bot as it asks. 2. Paste the long token it gives you below. 3. Open the pairing link that then appears.
+BotFather 给的口令	The token from BotFather
+只在这里填一次，保存后不会再显示	Typed here once; never shown again after saving
+等得太久了，这次没有连上。要连的话请重新点一次「连接微信」。	That took too long and nothing was connected. To connect, press "Connect WeChat" again.
+这个微信机器人已经连在这里了。	This WeChat bot is already connected here.
+二维码过期了好几次，或者数字输错太多次。请过一会儿重新点「连接微信」。	The QR code ran out several times, or the digits were wrong too often. Press "Connect WeChat" again in a while.
+请填手机微信上显示的那几位数字。	Type the digits WeChat shows on your phone.
+现在没有正在进行的微信连接：请重新点一次「连接微信」。	No WeChat connection is under way: press "Connect WeChat" again.
+请把 @BotFather 给的口令贴进来。	Paste the token @BotFather gave you.
+Telegram 不认这个口令：请检查是不是从 @BotFather 完整复制的。	Telegram does not accept this token: check that it was copied whole from @BotFather.
+Telegram 说问得太频繁了，请过一会儿再试。	Telegram says it is being asked too often. Try again in a while.
+连上了。到那边给机器人发一句话试试。	Connected. Send the bot a message there to try it.
+这次连接已经结束。	This attempt to connect is over.

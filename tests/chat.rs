@@ -322,12 +322,10 @@ async fn without_a_model_the_chat_says_so() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn image_attachments_are_uploaded_and_other_files_refused() {
+async fn image_attachments_are_uploaded_to_the_media_library() {
     let app = app();
     let m = with_model(&app, Scripted { replies: Mutex::new(VecDeque::from([done("看到了")])), ..Default::default() });
     let u = admin("builder");
-    let err = chat::start(app.clone(), &u, "看".into(), vec![chat::Attachment { filename: "a.exe".into(), bytes: vec![1, 2] }], None).unwrap_err();
-    assert!(err.contains("不是图片"));
     let png = {
         let mut buf = std::io::Cursor::new(Vec::new());
         image::RgbImage::new(2, 2).write_to(&mut buf, image::ImageFormat::Png).unwrap();

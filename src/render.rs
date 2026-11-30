@@ -17,6 +17,7 @@ static ADMIN: LazyLock<Environment<'static>> = LazyLock::new(|| {
     for (name, source) in [
         ("login.html", include_str!("web/templates/login.html")),
         ("icons.html", include_str!("web/templates/icons.html")),
+        ("chat_apps.html", include_str!("web/templates/chat_apps.html")),
         ("base.html", include_str!("web/templates/base.html")),
         ("nav.html", include_str!("web/templates/nav.html")),
         ("home.html", include_str!("web/templates/home.html")),

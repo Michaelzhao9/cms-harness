@@ -1,5 +1,6 @@
 {#- The conversation, also sent whole by the event stream. Needs `chat` (web::chat::view) and `csrf`. -#}
 {%- import "icons.html" as i -%}
+{%- import "chat_apps.html" as apps -%}
 {%- if not chat.turns -%}
 {%- if not chat.model -%}
 <div class="setup">
@@ -19,7 +20,12 @@
 {%- else -%}
 {%- for t in chat.turns %}
 <div class="turn">
-{% if t.text or t.images %}<div class="bubble">{{ t.text }}{% if t.images %}<span class="att">{{ "附了"|t }} {{ t.images }} {{ "张图"|t }}</span>{% endif %}</div>{% endif %}
+{#- What was attached is shown by address (web::chat::picture), never inside this HTML: the log is sent whole on every event. -#}
+{% if t.text or t.files %}<div class="bubble">{{ t.text }}{% if t.files %}<ul class="atts" aria-label="{{ '附件'|t }}">
+{%- for f in t.files %}<li class="att{% if f.picture %} pic{% endif %}">
+{%- if f.picture %}<a href="/admin/chat/picture/{{ f.picture }}" target="_blank" rel="noopener" aria-label="{{ '看大图：'|t }}{{ f.name }}"><img src="/admin/chat/picture/{{ f.picture }}?small=1" alt="{{ f.name }}" width="72" height="72" loading="lazy" decoding="async"></a>
+{%- else %}<span class="kind" aria-hidden="true">{{ f.badge }}</span><span class="what"><span class="name">{{ f.name }}</span><span class="meta">{{ f.size }}{% if f.note %} · {{ f.note|t }}{% endif %}</span></span>{% endif %}</li>
+{%- endfor %}</ul>{% endif %}</div>{% endif %}
 {% if loop.last and chat.tasks -%}
 <ul class="tasks" aria-label="{{ '任务清单'|t }}">
 {% for k in chat.tasks %}<li{% if k.done %} class="done"{% endif %}>{% if k.done %}{{ i.icon("check", 13) }}<span class="sr">{{ "做完了："|t }}</span>{% else %}<span class="todo" aria-hidden="true"></span>{% endif %}<span>{{ k.text }}</span></li>
@@ -64,6 +70,17 @@
 {% elif card.state == "declined" %}<p class="by">{{ "没有同意，改动还是草稿。"|t }}</p>
 {% elif card.state == "void" %}<p class="by">{{ "草稿在申请以后又改过，这张申请作废了。"|t }}</p>
 {% else %}<p class="by">{{ "没人处理，已经过期。"|t }}</p>{% endif %}
+</div>
+{% elif card.kind == "connect" %}
+{%- set n = card.now -%}
+<div class="consent connect"{% if n.watch %} data-watch{% endif %}>
+<p class="q">{{ ("连接 Telegram" if card.app == "telegram" else "连接微信")|t }}</p>
+{% if n.signing %}<div class="signing">{{ apps.signing(n.signing, csrf) }}</div>
+{% elif n.pairing %}{{ apps.pairing(n.pairing) }}
+{% elif n.form %}{{ apps.telegram(csrf, "tg-token-" ~ t.k ~ "-" ~ loop.index) }}
+{% elif n.connected %}<p class="by">{{ "连上了。到那边给机器人发一句话试试。"|t }}</p>
+{% elif n.note %}<p class="by bad">{{ n.note|t }}</p>
+{% else %}<p class="by">{{ "这次连接已经结束。"|t }}</p>{% endif %}
 </div>
 {% else %}
 <div class="consent done"><p class="q">{{ "已直接发布"|t }}{{ "，依据："|t }}{{ card.basis|t }}</p>

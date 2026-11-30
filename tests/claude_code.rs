@@ -41,7 +41,7 @@ async fn the_chat_runs_through_claude_code_and_keeps_its_own_tools() {
     std::env::remove_var("FAKE_SIGNED_OUT");
 
     let data = dir.join("data");
-    let model = Client { model: "sonnet".into(), data_dir: data.clone() };
+    let model = Client { model: "sonnet".into(), data_dir: data.clone(), files_as_text: false.into() };
     let heard = Arc::new(Mutex::new(String::new()));
     let h = heard.clone();
     let sink: cms_harness::llm::TextSink = Arc::new(move |t: &str| h.lock().unwrap().push_str(t));
@@ -90,6 +90,18 @@ async fn the_chat_runs_through_claude_code_and_keeps_its_own_tools() {
     let user = fresh[2]["user"].as_str().unwrap();
     assert!(user.contains("[The admin] 加一条新闻") && user.contains("[You] 加好了") && user.ends_with("标题改短"), "{user}");
     assert!(fresh[2]["system"].is_null());
+
+    // ---- a PDF goes in as the file itself; one Claude Code does not take is said again as its text ----
+    let pdf = |name: &str| Block::Document { name: name.into(), media_type: "application/pdf".into(), data_base64: "JVBERi0=".into(), note: "（上面是附件）".into(), text: "（附件的文字）「报价单」".into() };
+    assert!(model.reads_pdf());
+    model.send("", &tools(), &[Message { role: Role::User, content: vec![pdf("报价.pdf"), Block::Text("照着改".into())] }]).await.unwrap();
+    assert_eq!(log(&said)[3]["user"], "[document] （上面是附件） 照着改");
+    model.send("", &tools(), &[Message { role: Role::User, content: vec![pdf("refuse.pdf"), Block::Text("照着改".into())] }]).await.unwrap();
+    let retried = log(&said);
+    assert_eq!(retried[4]["user"], "[document] （上面是附件） 照着改", "tried as the file");
+    let user = retried[5]["user"].as_str().unwrap();
+    assert!(user.contains("（附件的文字）「报价单」") && user.contains("照着改") && !user.contains("[document]"), "{user}: then as what was read out of it");
+    assert!(!model.reads_pdf(), "and files go as text from then on");
 
     // ---- not signed in any more: said plainly ----
     let e = model.send("", &tools(), &[Message::user_text("fail")]).await.unwrap_err();

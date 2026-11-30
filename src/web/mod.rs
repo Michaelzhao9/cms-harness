@@ -9,6 +9,7 @@ pub mod content;
 pub mod func;
 pub mod gzip;
 pub mod session;
+pub mod channels;
 pub mod settings;
 pub mod sheet;
 pub mod shield;
@@ -64,7 +65,8 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/source", get(toolbox::source))
         .route("/admin/hand", get(canvas::hand_list))
         .route("/admin/hand/{id}/undo", post(canvas::hand_undo))
-        .route("/admin/chat", post(chat::post).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
+        .route("/admin/chat", post(chat::post).layer(DefaultBodyLimit::max(crate::attach::BODY_LIMIT)))
+        .route("/admin/chat/picture/{name}", get(chat::picture))
         .route("/admin/chat/new", post(chat::new))
         .route("/admin/chat/stop", post(chat::stop))
         .route("/admin/chat/approval/revoke", post(chat::revoke))
@@ -114,6 +116,12 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/settings/skills/{name}/{action}", post(settings::skill_action))
         .route("/admin/settings/address", post(address::switch))
         .route("/admin/settings/subdomains", post(address::subdomains_switch))
+        .route("/admin/settings/channels/weixin", post(channels::weixin_start))
+        .route("/admin/settings/channels/pin", post(channels::pin))
+        .route("/admin/settings/channels/dismiss", post(channels::dismiss))
+        .route("/admin/settings/channels/state", get(channels::state))
+        .route("/admin/settings/channels/telegram", post(channels::telegram_add))
+        .route("/admin/settings/channels/{id}/delete", post(channels::remove))
         .route("/admin/settings/hooks", post(settings::add_hook))
         .route("/admin/settings/hooks/{id}/test", post(settings::test_hook))
         .route("/admin/settings/hooks/{id}/delete", post(settings::remove_hook))
