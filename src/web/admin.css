@@ -1000,10 +1000,12 @@ body.signin { background: #efeff1; }
 .cfg .editor .fd > :is(.was, .hint, .thumbs, iframe, textarea, input[type='file']) { grid-column: 1 / -1; }
 .cfg .editor .fd > fieldset { grid-column: 1 / -1; }
 .cfg .editor .check { grid-column: 1 / -1; flex-direction: row-reverse; justify-content: space-between; gap: 20px; font-size: 14px; font-weight: 500; cursor: pointer; }
-.cfg .editor .check input[type='checkbox'] { appearance: none; -webkit-appearance: none; flex: none; position: relative; width: 38px; height: 26px; margin: 0; border: 0; border-radius: 999px; background: var(--rule); cursor: pointer; transition: background .15s ease; }
-.cfg .editor .check input[type='checkbox']::after { content: ''; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 10px; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .25); transition: transform .15s ease; }
+.cfg .editor .check input[type='checkbox'] { appearance: none; -webkit-appearance: none; flex: none; position: relative; width: 38px; height: 26px; margin: 0; border: 0; border-radius: 999px; background: var(--rule); cursor: pointer; transition: background-color var(--fast) ease; }
+.cfg .editor .check input[type='checkbox']::after { content: ''; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 10px; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .25); transition: transform .16s var(--ease-move); }
 .cfg .editor .check input[type='checkbox']:checked { background: var(--ink); }
 .cfg .editor .check input[type='checkbox']:checked::after { transform: translateX(18px); }
+/* A switch does not give under a press as a tick box does: its knob crossing over is the answer. */
+.cfg .editor .check input[type='checkbox']:active { transform: none; }
 .cfg .editor .check input[type='checkbox']:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .cfg.one { flex-direction: column; flex-wrap: nowrap; align-items: stretch; }
 .cfg.one .records { display: contents; }
@@ -1011,7 +1013,7 @@ body.signin { background: #efeff1; }
 .cfg.one .editor { flex: none; width: 100%; max-width: 680px; padding: 8px 28px 28px; border: 0; background: none; }
 .cfg.one .editor-head:not(:has(> span)) { display: none; }
 .cfg.one .about { margin: 12px 28px 28px; }
-@media (prefers-reduced-motion: reduce) { .cfg .editor .check input[type='checkbox'], .cfg .editor .check input[type='checkbox']::after { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .cfg .editor .check input[type='checkbox']::after { transition: none; } }
 .env .cfg-of { margin: 0 0 4px; }
 .cfg-of a:hover { color: var(--ink); }
 .nav .config .sub .mk { margin-left: auto; }
@@ -1057,15 +1059,18 @@ select.in:not([multiple]) { appearance: none; -webkit-appearance: none; padding-
   background: #fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%236e6e73' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5'/%3E%3C/svg%3E") right 12px center / 12px no-repeat; }
 /* A tick and a dot drawn here, so they are the same on every system: empty is a quiet outline, chosen is ink. */
 input[type='checkbox'], input[type='radio'] { appearance: none; -webkit-appearance: none; flex: none; width: 18px; height: 18px; margin: 0; border: 1.5px solid var(--ink-3);
-  background: #fff center / 12px no-repeat; cursor: pointer; vertical-align: -4px; transition: background-color var(--fast) ease, border-color var(--fast) ease, border-width var(--fast) ease, transform var(--fast) ease; }
+  background: #fff center / 12px no-repeat; cursor: pointer; vertical-align: -4px; transition: background-color var(--fast) ease, border-color var(--fast) ease, transform var(--fast) var(--ease); }
 input[type='checkbox'] { border-radius: 8px; }
 input[type='radio'] { border-radius: 999px; }
 :is(input[type='checkbox'], input[type='radio']):hover { border-color: var(--ink); }
-:is(input[type='checkbox'], input[type='radio']):active { transform: scale(.92); }
+:is(input[type='checkbox'], input[type='radio']):active { transform: scale(.96); }
 input[type='checkbox']:checked { border-color: var(--ink); background-color: var(--ink);
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 6.4 5 8.8l4.6-5.4'/%3E%3C/svg%3E"); }
-input[type='radio']:checked { border-color: var(--ink); border-width: 5.5px; }
+/* The dot is drawn like the tick, a white mark on ink: choosing one changes colour and nothing changes size. */
+input[type='radio']:checked { border-color: var(--ink); background-color: var(--ink);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Ccircle cx='6' cy='6' r='3.5' fill='%23fff'/%3E%3C/svg%3E"); }
 :is(input[type='checkbox'], input[type='radio']):disabled { border-color: var(--rule); background-color: var(--tint); cursor: default; }
+input[type='radio']:checked:disabled { background-color: var(--rule); }
 .check { cursor: pointer; }
 .radio { cursor: pointer; }
 .radio:hover { background: rgba(0, 0, 0, .025); }
@@ -1127,7 +1132,7 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
 /* The room around the menu is for its shadow, which the clip would otherwise cut. */
 @keyframes pop-in { from { clip-path: inset(-40px -40px 100% -40px); } to { clip-path: inset(-40px); } }
 @media (prefers-reduced-motion: reduce) {
-  :is(.btn, .btn2, .ib, .txt, .tagpick, .radio, .tabs a, .nav .item, .nav .sub, .menu .pop a, .set > summary, .swatch, .seg button, .in, input, .table tbody tr) { transition: none; }
+  :is(.btn, .btn2, .ib, .txt, .tagpick, .radio, .tabs a, .nav .item, .nav .sub, .menu .pop a, .set > summary, .swatch, .seg button, .in, .table tbody tr) { transition: none; }
   :is(.btn, .btn2, .ib, .tagpick, .swatch, input, .pen-btn, .pt, .mini-btn, .cb, .hand-undo, .cpop button, .halt, .send):active { transform: none; }
   .nav summary > .icon, .steps summary .icon, .navburger .icon { transition: none; }
 }
