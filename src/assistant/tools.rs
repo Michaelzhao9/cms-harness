@@ -97,7 +97,11 @@ fn files(conn: &Connection, surface: &str, mode: Mode) -> Vec<String> {
     let Ok(mut stmt) = conn.prepare(&format!("SELECT path FROM site_files WHERE {there} ORDER BY path")) else { return vec![] };
     let all: Vec<String> = stmt.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default();
     let ends = crate::ends::load(conn, mode == Mode::Preview);
-    all.into_iter().filter(|p| crate::func::is_fn_path(p) && crate::ends::of(&ends, p).map_or("", |e| e.name.as_str()) == surface).collect()
+    // The system's own back end (`appdata`, `_server/_fn/`) is every surface's: what its routes run, the
+    // assistant may call too, through the same door.
+    all.into_iter()
+        .filter(|p| crate::func::is_fn_path(p) && (crate::site::is_server_path(p) || (!crate::site::is_server_path(p) && crate::ends::of(&ends, p).map_or("", |e| e.name.as_str()) == surface)))
+        .collect()
 }
 
 /// A function file's path without its extension, when it is a script.
