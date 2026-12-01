@@ -95,6 +95,7 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<CreateMember>("create_member", Scope::Write, "给一个人建会员账号（立即生效）：账号由你发、不让访客自己注册的系统（公司的员工）用它。email 是他登录用的账号：一个邮箱，或者没有邮箱的人用一个名字（2 到 40 个字，没有空格）；password 至少 6 位，由你告诉他，以后看不到；name 是名字；data 是一开始的属性。不受访客注册的限速，也不会替他登录。"),
             spec::<SetMemberPassword>("set_member_password", Scope::Write, "给一个会员换密码（立即生效）：他忘了密码时用。至少 6 位；他原来登录着的地方都会退出。"),
             spec::<SetMemberTags>("set_member_tags", Scope::Write, "设一个会员带着某个端的哪些标签（立即生效）：end 是端的名字，tags 是这个端的标签（set_end 的 tags 定的）里他该有的那几个，[] 是一个都不带；别的端的标签不动。标签存在会员的 tag 属性里，用顿号连着（销售、仓库），函数里是 req.member.tag。"),
+            spec::<MoveMember>("move_member", Scope::Write, "把一个会员挪到另一个端（立即生效）：end 是要去的端，网站本身写 site。去一个用别的端账号的端，就是挪到那个端。他的编号、属性和名下的内容都跟着走；原来登录着的地方要重新登录。那个端里已经有同名账号时不挪。"),
             spec::<SetMemberStatus>("set_member_status", Scope::Write, "停用或恢复一个会员（立即生效）：停用后他不能登录，已登录的会话也会失效。"),
             spec::<UploadMedia>("upload_media", Scope::Write, "上传图片或 PDF（base64，最大 5 MB）：返回 /uploads/ 路径，可填进 media 字段；图片还返回存下来的宽、高和字节数。照片不用先处理：存的时候会自动扶正、去掉拍摄地点等信息、把最长边缩到 2560 以内并压缩。"),
             spec::<NoArgs>("list_site_files", Scope::Read, "列出网站的源文件：状态、字节数和行数（有草稿时按草稿）。不含内容，读内容用 get_site_file。"),
@@ -351,6 +352,12 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
             let ends = crate::ends::load(conn, true);
             let end = ends.iter().find(|e| e.name == a.end).ok_or_else(|| format!("没有叫“{}”的端。", a.end))?;
             crate::members::set_tags(conn, a.id, &end.tags, &a.tags)
+        }
+        "move_member" => {
+            let a: MoveMember = parse(name, args)?;
+            check_note(&a.note)?;
+            let to = account_owner(conn, &a.end)?;
+            crate::members::move_to(conn, a.id, &to)
         }
         "set_member_status" => {
             let a: SetMemberStatus = parse(name, args)?;

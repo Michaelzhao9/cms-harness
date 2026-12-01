@@ -147,15 +147,60 @@ async fn each_people_page_holds_its_own_surfaces_accounts() {
 }
 
 #[tokio::test]
-async fn an_older_environments_accounts_go_where_their_tags_say() {
+async fn an_older_environments_accounts_are_split_where_their_tags_tell_them_apart() {
     let app = app();
     setup(&app);
+    let b = builder();
+    // Teachers and students share some people; a notice board has no tags at all.
+    ok(&app, &b, "set_end", json!({ "name": "teach", "title": "老师端", "enter": "members", "tags": ["老师"], "note": "n" }));
+    ok(&app, &b, "set_end", json!({ "name": "learn", "title": "学生端", "enter": "members", "tags": ["学生", "家长"], "note": "n" }));
+    ok(&app, &b, "set_end", json!({ "name": "board", "title": "公告板", "enter": "members", "note": "n" }));
+    ok(&app, &b, "create_member", json!({ "email": "wang", "password": "abc12345", "data": { "tag": "老师、家长" }, "note": "n" }));
+    ok(&app, &b, "create_member", json!({ "email": "xiaoming", "password": "abc12345", "data": { "tag": "学生" }, "note": "n" }));
+    publish_all(&app);
     let conn = app.conn();
-    // As an older environment had them: every account the site's, the shop's people told by its tag.
+    // As an older environment had them: one list, every account the site's, every surface taking it.
     conn.execute_batch("UPDATE members SET surface = ''").unwrap();
-    cms_harness::ends::sort_old_members(&conn).unwrap();
-    let ends: Vec<(String, String)> = conn.prepare("SELECT email, surface FROM members ORDER BY id").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
-    assert_eq!(ends, vec![("visitor@example.com".into(), "".into()), ("laozhou".into(), "shop".into())]);
+    for column in ["published", "draft"] {
+        conn.execute(&format!("UPDATE options SET {column} = replace({column}, '\"accounts\":\"\"', '\"x\":0') WHERE key = 'ends'"), []).unwrap();
+    }
+    cms_harness::ends::split_old_list(&conn).unwrap();
+    let where_: Vec<(String, String)> = conn.prepare("SELECT email, surface FROM members ORDER BY id").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+    // The shop's man is the shop's; the teacher who is also a parent ties teachers and students together, so they
+    // stay on the site's list with everyone else.
+    assert_eq!(where_, vec![("visitor@example.com".into(), "".into()), ("laozhou".into(), "shop".into()), ("wang".into(), "".into()), ("xiaoming".into(), "".into())]);
+    let accounts = |name: &str| cms_harness::ends::load(&conn, true).into_iter().find(|e| e.name == name).unwrap().accounts;
+    assert_eq!(accounts("shop"), None, "its own");
+    for shared in ["teach", "learn", "board"] {
+        assert_eq!(accounts(shared), Some(String::new()), "{shared} takes the site's, so nobody is shut out");
+    }
+    assert_eq!(accounts("club"), Some("".into()), "as it was");
+}
+
+#[tokio::test]
+async fn an_account_is_moved_to_another_surface_and_signs_in_there() {
+    let app = app();
+    setup(&app);
+    let b = builder();
+    let id = ok(&app, &reader(), "list_members", json!({ "end": "site" }))["items"][0]["id"].as_i64().unwrap();
+    let before = sign_in(&app, "/", "visitor@example.com").await.unwrap();
+    // By hand, from the site's People page: the shop is offered, the club (which takes the site's) is not.
+    let session = admin_session(&app, "editor").await;
+    let (_, _, page) = get_with(&app, "/admin/people", Some(&session.0)).await;
+    assert!(page.contains("value=\"shop\"") && !page.contains("value=\"club\""), "{page}");
+    assert_eq!(post_form(&app, &format!("/admin/people/{id}/move"), Some(&session), &[("to", "shop")]).await.0, StatusCode::SEE_OTHER);
+    assert!(sign_in(&app, "/shop/", "visitor@example.com").await.is_ok() && sign_in(&app, "/", "visitor@example.com").await.is_err());
+    let page = |path: &'static str, cookie: String| {
+        let app = app.clone();
+        async move { ask(&app, Request::get(path), path, Some(&cookie), None).await.2 }
+    };
+    assert!(page("/", before).await.contains("who:nobody"), "signed out where it was");
+    // A name the surface already has is not moved onto it; the AI moves it back.
+    ok(&app, &b, "create_member", json!({ "email": "laozhou", "password": "abc12345", "note": "n" }));
+    let lz = ok(&app, &reader(), "list_members", json!({ "end": "shop", "query": "laozhou" }))["items"][0]["id"].as_i64().unwrap();
+    assert!(err(&app, &b, "move_member", json!({ "id": lz, "end": "site", "note": "n" })).contains("已经有叫 laozhou"));
+    ok(&app, &b, "move_member", json!({ "id": id, "end": "site", "note": "n" }));
+    assert!(sign_in(&app, "/", "visitor@example.com").await.is_ok());
 }
 
 #[tokio::test]

@@ -597,6 +597,27 @@ pub fn any_by_id(conn: &Connection, id: i64) -> Option<Value> {
 }
 
 /// Disables or re-enables a member; disabling ends their sessions at once.
+/// Moves an account to `surface` (`""`: the site), as it is: its number, attributes and the records it owns go with
+/// it. Where it was signed in it is signed out, since there it is nobody now. Refused when the surface already has
+/// an account of that name.
+pub fn move_to(conn: &Connection, id: i64, surface: &str) -> Result<Value, String> {
+    let (email, was): (String, String) = conn
+        .query_row("SELECT email, surface FROM members WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(db)?
+        .ok_or_else(|| format!("没有编号为 {id} 的用户。"))?;
+    if was != surface {
+        let taken: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM members WHERE email = ?1 AND surface = ?2)", params![&email, surface], |r| r.get(0)).map_err(db)?;
+        if taken {
+            return Err(format!("那里已经有叫 {email} 的账号了，换个名字再挪。"));
+        }
+        conn.execute("UPDATE members SET surface = ?2 WHERE id = ?1", params![id, surface]).map_err(db)?;
+        conn.execute("DELETE FROM member_sessions WHERE member_id = ?1", [id]).map_err(db)?;
+        auth::forget_devices(conn, &format!("member:{id}")).map_err(db)?;
+    }
+    any_by_id(conn, id).ok_or_else(|| format!("没有编号为 {id} 的用户。"))
+}
+
 pub fn set_status(conn: &Connection, id: i64, status: &str) -> Result<Value, String> {
     if status != "active" && status != "disabled" {
         return Err("status 只能是 active 或 disabled。".into());

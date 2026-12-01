@@ -340,7 +340,7 @@ export default function (req) {
 
 `set_member_login` 打开访客账号后，网站就有 `/account/signup`、`/account/login`、`/account/logout` 页面和 `/api/v1/members/*` 接口，网站的账号出现在后台左边「网站」下面的「配置」里，叫「会员」。会员不能登录后台。 账号都由你发的网站，用 `set_member_signup` 把访客自己注册关掉：`/account/signup` 和注册接口就没有了，登录照常。
 
-**每个端有自己的账号。**账号在哪个端建、在哪个端注册，就是哪个端的，账号名也只要在这个端里不重复（网站和门店端可以各有一个 `admin`）：只能在那个端的页面上登录，到了别的端的页面、函数和内容接口里就是没登录的访客。确实是同一批人要用两个端时（网站的会员中心、学生端和家长端），用 `set_end` 的 `accounts` 让一个端改用另一个端的账号；`signup: true` 让访客能在某个端自己注册。集合仍然是所有端共用的，规则里写 `member.end == 'shop'` 就只给某个端的账号用。
+**每个端有自己的账号。**账号在哪个端建、在哪个端注册，就是哪个端的，账号名也只要在这个端里不重复（网站和门店端可以各有一个 `admin`）；`move_member` 或人员页上的「移到…」可以把账号挪到别的端。以前的版本所有端共用一份名单：升级时按各端的标签分开，分不清的端（没有标签，或者它的人也带着别的端的标签）先继续用网站的名单，等把人挪过去。账号只能在那个端的页面上登录，到了别的端的页面、函数和内容接口里就是没登录的访客。确实是同一批人要用两个端时（网站的会员中心、学生端和家长端），用 `set_end` 的 `accounts` 让一个端改用另一个端的账号；`signup: true` 让访客能在某个端自己注册。集合仍然是所有端共用的，规则里写 `member.end == 'shop'` 就只给某个端的账号用。
 
 一个端的使用者是你发账号的人（公司的员工）时，给 `set_end` 的 `tags` 写上他们的几种职责（`["销售", "仓库", "会计"]`）：后台左边这个端的下面、它的内容之后，会自动多出「人员」页（不写 `tags` 也会有：只要这个端有门，或者它的文件里读了登录的人），在那里新建账号（一个邮箱，或者没有邮箱的人用一个名字；密码至少 6 位）、点选标签、换密码、停用。一个人的标签存在他的 `tag` 属性里，用顿号连着（`销售、仓库`），端里的函数读 `req.member.tag` 决定每种标签能做什么；harness 自己不管标签的含义。对应的工具是 `create_member`、`set_member_password`、`set_member_tags`。
 
@@ -440,7 +440,7 @@ export default function (req) {
 | `set_member_signup` | structure | 打开或关闭访客自己注册（登录不变） |
 | `create_member` `set_member_password` `set_member_tags` | write | 手工建会员账号、换密码、设某个端的标签 |
 | `list_ends` / `set_end` `delete_end` | read / structure | 列出端；新建、修改（标题、谁能进）、删除一个端（连同它的文件） |
-| `list_members` / `set_member_status` `set_member_data` | read / write | 列出会员；停用或恢复、设置属性 |
+| `list_members` / `set_member_status` `set_member_data` `move_member` | read / write | 列出会员；停用或恢复、设置属性、挪到别的端 |
 | `upload_media` | write | 上传图片或 PDF，返回路径和存下来的宽高 |
 
 所有密钥都能读。改结构、界面、网站文件和站点说明需要 `structure`。
