@@ -478,9 +478,26 @@ pub fn set_style(doc: &Value, key: &str, fp: &str, page: Option<&str>, tier: &st
     Ok(doc)
 }
 
-/// The rule of one element's properties, or `None` when none of them is valid.
-fn rule(key: &str, props: &Map<String, Value>) -> Option<String> {
-    let decls: Vec<String> = props.iter().filter_map(|(p, v)| v.as_str().and_then(|v| check(p, v).ok()).map(|v| format!("{p}:{v} !important"))).collect();
+/// Type larger than this, set for every width in a record's own layout, grows with the screen up to its size.
+const FLUID_ABOVE: f64 = 24.0;
+/// The width at which such type reaches the size it was given.
+const FLUID_FULL_AT: f64 = 600.0;
+
+/// A size of type set for every width, as a narrow screen gets it: large type made while looking at a desktop
+/// scales down with the screen (the whole of it from `FLUID_FULL_AT` px up), so a heading does not fill a phone.
+/// Text of reading size stays as set.
+fn fluid(value: String) -> String {
+    match value.strip_suffix("px").and_then(|n| n.parse::<f64>().ok()).filter(|n| *n > FLUID_ABOVE) {
+        Some(n) => format!("min({value},{}vw)", (n / FLUID_FULL_AT * 10000.0).round() / 100.0),
+        None => value,
+    }
+}
+
+/// The rule of one element's properties, or `None` when none of them is valid. `scaled`: the size of its type is
+/// `fluid`.
+fn rule(key: &str, props: &Map<String, Value>, scaled: bool) -> Option<String> {
+    let value = |p: &str, v: String| if scaled && p == "font-size" { fluid(v) } else { v };
+    let decls: Vec<String> = props.iter().filter_map(|(p, v)| v.as_str().and_then(|v| check(p, v).ok()).map(|v| format!("{p}:{} !important", value(p, v)))).collect();
     if decls.is_empty() {
         return None;
     }
@@ -503,13 +520,26 @@ fn rule(key: &str, props: &Map<String, Value>) -> Option<String> {
 /// The stylesheet of every hand edit that applies on the page at `page` (its address), or `None` when there
 /// are none. Edits for that page only come after the ones for every page, so they win.
 pub fn css(doc: &Value, page: &str) -> Option<String> {
+    sheet(doc, page, false)
+}
+
+/// The stylesheet of a record's own layout (`PAGE`), for that record's page. It is made on one page, most often
+/// at the width of a desktop, and a phone must still be able to read it with nobody having laid the page out
+/// for a phone: where things are placed and how large they are drawn is kept by width already (what was done at
+/// one width is not done at another, where the content is in reading order), and large type set for every width
+/// scales with the screen (`fluid`).
+pub fn page_css(doc: &Value) -> Option<String> {
+    sheet(doc, "", true)
+}
+
+fn sheet(doc: &Value, page: &str, own: bool) -> Option<String> {
     let els: &Map<String, Value> = doc["els"].as_object()?;
     let mut out = String::new();
     for (tier, media) in TIERS {
         let mut rules = String::new();
         for scope in [None, Some(page)] {
             for (key, el) in els {
-                if let Some(r) = styles(el, scope)[tier].as_object().and_then(|props| rule(key, props)) {
+                if let Some(r) = styles(el, scope)[tier].as_object().and_then(|props| rule(key, props, own && tier == "all")) {
                     rules.push_str(&r);
                 }
             }

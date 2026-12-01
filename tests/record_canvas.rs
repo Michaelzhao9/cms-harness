@@ -338,10 +338,10 @@ async fn an_element_of_the_template_is_styled_for_one_record_alone() {
     let (_, _, info) = get_with(&app, "/admin/canvas/info?src=news%2F_item.html%235&page=%2Fnews%2Fa", Some(&s.0)).await;
     assert_eq!(serde_json::from_str::<Value>(&info).unwrap()["record"], a);
     // The title of this one record, moved and coloured on its own page.
-    for (tier, prop, value) in [("mobile", "font-size", "28px"), ("all", "color", "#0044cc")] {
+    for (tier, prop, value) in [("mobile", "font-size", "28px"), ("all", "color", "#0044cc"), ("all", "font-size", "72px"), ("all", "letter-spacing", "0.02em")] {
         sent(&app, &s, "/admin/canvas/style", &[("src", "news/_item.html#5"), ("tag", "h1"), ("tier", tier), ("prop", prop), ("value", value), ("page", "/news/a")]).await;
     }
-    assert_eq!(stored(&app, a)["_page"]["els"]["news/_item.html#5"]["style"], json!({ "all": { "color": "#0044cc" }, "mobile": { "font-size": "28px" } }));
+    assert_eq!(stored(&app, a)["_page"]["els"]["news/_item.html#5"]["style"], json!({ "all": { "color": "#0044cc", "font-size": "72px", "letter-spacing": "0.02em" }, "mobile": { "font-size": "28px" } }));
     assert_eq!(stored(&app, b).get("_page"), None);
     assert!(!ok(&app, &reader(), "list_pending", json!({})).to_string().contains("setting:canvas"));
     let (_, _, info) = get_with(&app, "/admin/canvas/info?src=news%2F_item.html%235&page=%2Fnews%2Fa", Some(&s.0)).await;
@@ -349,10 +349,12 @@ async fn an_element_of_the_template_is_styled_for_one_record_alone() {
     let (_, _, mine) = get_with(&app, &format!("{base}/news/a"), Some(&s.0)).await;
     let (_, _, theirs) = get_with(&app, &format!("{base}/news/b"), Some(&s.0)).await;
     assert!(mine.contains("color:#0044cc") && mine.contains("<h1 data-hc-src=\"news/_item.html#5\" data-hc=\""), "{mine}");
+    // Large type set for every width scales down with a narrow screen, unless a size was set for that width.
+    assert!(mine.contains("font-size:min(72px,12vw) !important") && mine.contains("font-size:28px !important"), "{mine}");
     assert!(!theirs.contains("#0044cc") && !theirs.contains("data-hc=\""), "{theirs}");
     // That width put back as the wider ones have it, from this record's page.
     sent(&app, &s, "/admin/canvas/reset", &[("src", "news/_item.html#5"), ("tier", "mobile"), ("page", "/news/a")]).await;
-    assert_eq!(stored(&app, a)["_page"]["els"]["news/_item.html#5"]["style"], json!({ "all": { "color": "#0044cc" } }));
+    assert_eq!(stored(&app, a)["_page"]["els"]["news/_item.html#5"]["style"], json!({ "all": { "color": "#0044cc", "font-size": "72px", "letter-spacing": "0.02em" } }));
     // Said otherwise (no page), the edit is the template's, for every record: a hand edit of the site.
     sent(&app, &s, "/admin/canvas/style", &[("src", "news/_item.html#5"), ("tag", "h1"), ("prop", "font-weight"), ("value", "900")]).await;
     assert!(ok(&app, &reader(), "list_pending", json!({})).to_string().contains("setting:canvas"));

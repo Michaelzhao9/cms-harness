@@ -507,7 +507,7 @@ impl Visit<'_> {
             html.insert_str(at, &format!("<style data-hc-canvas>{css}</style>"));
         }
         // A record's own page: the record's own layout, after the site's so it wins.
-        if let Some(css) = extra_id.and_then(|id| crate::canvas::css(&site::record_layout(self.conn, self.mode, id), self.path)) {
+        if let Some(css) = extra_id.and_then(|id| crate::canvas::page_css(&site::record_layout(self.conn, self.mode, id))) {
             let at = crate::canvas::head_end(&html);
             html.insert_str(at, &format!("<style data-hc-canvas>{css}</style>"));
         }
