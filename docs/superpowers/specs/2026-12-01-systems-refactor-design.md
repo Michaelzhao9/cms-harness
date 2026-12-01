@@ -61,6 +61,12 @@ stock, loans, staff; live today as 星河公司管理).
   beside each table, a plain description the back office draws its forms from, so editing by hand still needs no
   learning (`manual-editing-zero-learning`).
 - **Accounts belong to the system**, each person with roles; each 端 decides which roles come in ("我觉得是系统吧").
+  Settled 2026-12-01: in a system with one list of people (every new one), the roles, the people page and what
+  they are called are the system's, set once (`set_people`); an 端 keeps only its door (`enter`), sign-up, its
+  look and its own assistant. The test: "if the system got one more 端, would it want the same one?" yes → system.
+  System `site` from before, and an 端 moved out into a system of its own, keep each 端's people as they were.
+- **The sidebar's foot** (settled 2026-12-01): above the rule, what the system shown runs on (its people, media,
+  releases, timers); below it, what the whole server runs on (operations, settings).
 - Back-office admins and their three roles (top admin, admin, editor) stay the harness's, over systems instead of
   surfaces.
 
