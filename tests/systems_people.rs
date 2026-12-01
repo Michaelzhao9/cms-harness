@@ -46,3 +46,23 @@ fn an_end_of_a_system_with_one_list_of_people_is_not_moved_away() {
     let e = err(&app, &b, "move_end", json!({ "name": "office", "to": "other", "new_title": "别的", "confirm": "office", "note": "t" }));
     assert!(e.contains("共用一份人员名单"), "{e}");
 }
+
+#[test]
+fn an_end_moved_into_a_system_of_its_own_brings_its_people_as_the_system_s_list() {
+    let app = app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    let b = builder();
+    ok(&app, &b, "set_member_login", json!({ "enabled": true, "note": "t" }));
+    ok(&app, &b, "set_end", json!({ "name": "login", "title": "公司管理", "accounts": "login", "tags": ["销售", "仓库"], "people_title": "员工", "note": "t" }));
+    ok(&app, &b, "publish", json!({ "note": "t" }));
+    let made = ok(&app, &b, "create_member", json!({ "email": "laowang", "password": "pass-123456", "name": "老王", "end": "login", "note": "t" }));
+    ok(&app, &b, "set_member_tags", json!({ "id": made["id"], "end": "login", "tags": ["仓库"], "note": "t" }));
+    let moved = ok(&app, &b, "move_end", json!({ "name": "login", "to": "company", "new_title": "公司管理", "confirm": "login", "note": "t" }));
+    assert_eq!(moved["people"], "system", "{moved}");
+    // One list now, the system's: listed without naming an 端, with the tags the 端 had.
+    let all = ok(&app, &b, "list_members", json!({ "system": "company" }));
+    assert!(all.to_string().contains("老王") && all.to_string().contains("仓库"), "{all}");
+    let ends = ok(&app, &b, "list_ends", json!({ "system": "company" }));
+    assert_eq!(ends[0]["tags"], json!(["销售", "仓库"]), "{ends}");
+    assert!(err(&app, &b, "set_end", json!({ "system": "company", "name": "login", "tags": ["会计"], "note": "t" })).contains("set_people"));
+}

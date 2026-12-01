@@ -279,6 +279,33 @@ pub fn people(conn: &Connection) -> Option<People> {
     })
 }
 
+/// Makes the people of 端 `end`, the only 端 of the system on `conn`, the system's one list (`shared_people`): its
+/// accounts become the list's, its tags and names the system's (`People`), and it keeps only its door. Left as it
+/// is (each 端 its own people) when a rule of the system names an 端's accounts (`member.end`), which would then
+/// mean nobody. Whether it was done.
+pub fn share_people(conn: &Connection, end: &str) -> Result<bool, String> {
+    let fail = |e: crate::db::Error| format!("把人员改成系统的一份名单失败：{e}");
+    let named: i64 = conn.query_row("SELECT count(*) FROM collections WHERE coalesce(draft, '') LIKE '%member.end%' OR coalesce(published, '') LIKE '%member.end%'", [], |r| r.get(0)).map_err(fail)?;
+    let ends: Vec<End> = serde_json::from_value(changes::setting(conn, KEY, true)).unwrap_or_default();
+    if named > 0 || ends.len() != 1 || ends[0].name != end {
+        return Ok(false);
+    }
+    let people = People { title: ends[0].people_title.clone(), tags: ends[0].tags.clone(), tags_title: ends[0].tags_title.clone() };
+    conn.execute("UPDATE members SET surface = '' WHERE surface = ?1", [end]).map_err(fail)?;
+    conn.execute("INSERT INTO site_settings(key, value) VALUES ('accounts', 'system') ON CONFLICT(key) DO UPDATE SET value = 'system'", []).map_err(fail)?;
+    conn.execute("INSERT INTO site_settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2", crate::db::params![PEOPLE, json!(people).to_string()]).map_err(fail)?;
+    // The 端 as stored, live and drafted: its door only.
+    for column in ["published", "draft"] {
+        let kept: Option<String> = conn.query_row(&format!("SELECT {column} FROM options WHERE key = ?1"), [KEY], |r| r.get(0)).optional().map_err(fail)?.flatten();
+        let Some(mut list) = kept.and_then(|text| serde_json::from_str::<Vec<End>>(&text).ok()) else { continue };
+        for e in list.iter_mut() {
+            (e.tags, e.people_title, e.tags_title, e.accounts) = (vec![], None, None, None);
+        }
+        conn.execute(&format!("UPDATE options SET {column} = ?2 WHERE key = ?1"), crate::db::params![KEY, json!(list).to_string()]).map_err(fail)?;
+    }
+    Ok(true)
+}
+
 /// Sets what the system's people are called and which tags they can carry (`People`), at once. A tag taken away
 /// stays on whoever carries it until changed (`set_member_tags`), as on an 端's.
 pub fn set_people(conn: &Connection, title: Option<String>, tags: Option<Vec<String>>, tags_title: Option<String>) -> Result<Value, String> {

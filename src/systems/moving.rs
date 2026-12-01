@@ -56,8 +56,18 @@ pub fn move_end(app: &App, end: &str, to: &str, new_title: Option<&str>) -> Resu
     let moved = carry_over(app, &from, &target, end, !made);
     if moved.is_err() && made {
         let _ = take_out(app, to, target);
+        return moved;
     }
-    moved
+    // A system made for it holds this 端 alone: its people are the system's one list, as in any system made new.
+    let mut moved = moved?;
+    if made {
+        let shared = crate::ends::share_people(&target.conn(), end)?;
+        // What is kept of its 端 is read again.
+        target.cache.wrote();
+        target.cache.clear();
+        moved["people"] = json!(if shared { "system" } else { "end" });
+    }
+    Ok(moved)
 }
 
 fn carry_over(app: &App, from: &System, target: &System, end: &str, back_up_target: bool) -> Result<Value, String> {
