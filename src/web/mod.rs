@@ -175,8 +175,8 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/static/logo.svg", get(logo))
         .route("/_hc/preview.js", get(site::preview_js))
         .route("/_hc/preview.css", get(site::preview_css))
-        .route("/_hc/preview/", get(site::preview))
-        .route("/_hc/preview/{*rest}", get(site::preview))
+        .route("/_hc/preview/", axum::routing::any(site::preview))
+        .route("/_hc/preview/{*rest}", axum::routing::any(site::preview))
         .route("/_hc/ping", get(address::ping))
         .route("/_hc/chat/{id}/{key}", axum::routing::any(channels::hook))
         .route("/account/{which}", get(site::serve).post(members::form))
@@ -344,7 +344,10 @@ async fn guarded(app: Shared, mut req: Request, next: Next, browser: crate::i18n
     // Every browser write (admin, member forms, site submissions, a member's change or removal) must come from the
     // address it was sent to when the
     // browser says where it comes from. Only the bearer-key API is exempt: keys, not cookies, authorise it.
-    let keyed = ["/api/v1/tools", "/api/v1/site", "/api/v1/media"].iter().any(|p| path == *p || path.starts_with(&format!("{p}/"))) || path == "/mcp";
+    let keyed = ["/api/v1/tools", "/api/v1/site", "/api/v1/media"].iter().any(|p| path == *p || path.starts_with(&format!("{p}/"))) || path == "/mcp"
+        // The preview frame's calls to drafted routes: trials that keep nothing, authorised by the token in the
+        // address, never by a cookie.
+        || path.starts_with("/_hc/preview/");
     if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) && !keyed {
         let here = req.extensions().get::<Address>().map_or(app.origin.as_str(), |a| a.here.as_str());
         if let Some(origin) = req.headers().get(header::ORIGIN) {
@@ -400,6 +403,7 @@ async fn guarded(app: Shared, mut req: Request, next: Next, browser: crate::i18n
             }
             let secure = req.extensions().get::<Address>().is_some_and(Address::secure);
             let name = sys.name.clone();
+            let user = crate::auth::AdminUser { ends: crate::systems::narrowed(&user.ends, &sys), ..user };
             req.extensions_mut().insert(Sys(sys));
             req.extensions_mut().insert(user);
             let mut resp = next.run(req).await;

@@ -98,8 +98,11 @@ impl Who {
                 call
             }
             Who::Member(id) => {
-                let accounts = crate::ends::accounts_at(conn, call.path.trim_start_matches('/'), false);
-                call.member = crate::members::by_id(conn, *id).and_then(|m| m.on(&accounts)).map(|m| crate::members::member_json(&m));
+                // The system's own back end (`_server/`) is every 端's of the system: the member is themselves there.
+                let path = call.path.trim_start_matches('/');
+                let found = crate::members::by_id(conn, *id);
+                let found = if path.starts_with(&format!("{}/", crate::appdata::SERVER)) { found } else { found.and_then(|m| m.on(&crate::ends::accounts_at(conn, path, false))) };
+                call.member = found.map(|m| crate::members::member_json(&m));
                 call
             }
         }

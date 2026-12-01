@@ -677,6 +677,12 @@ pub fn reaches(actor: &crate::auth::Actor, sys: &System) -> bool {
     mine.iter().any(|m| theirs.contains(m))
 }
 
+/// The 端 of `ends` that are on `sys`'s side: the site itself (the empty name) is system `site`'s alone, so on another
+/// system it gives nothing (that system's root, its back end, is not the site's).
+pub fn narrowed(ends: &Option<Vec<String>>, sys: &System) -> Option<Vec<String>> {
+    ends.as_ref().map(|e| e.iter().filter(|n| sys.name == SITE || !n.is_empty()).cloned().collect())
+}
+
 /// Whether `actor` may work on `sys` here: as `reaches` says, and on `site` when they reach no system at all (their
 /// 端 are gone, or they were given none), where they are shown nothing.
 pub fn may(app: &App, actor: &crate::auth::Actor, sys: &System) -> bool {

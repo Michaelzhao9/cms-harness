@@ -1115,7 +1115,12 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                             at.stop_at(Some(clock.deadline())).map_err(db)?;
                             // On Postgres a statement that fails spoils everything up to the nearest savepoint.
                             let one = at.savepoint("hc_fn_call").map_err(db)?;
-                            let accounts = crate::ends::accounts_at(at, call.path.trim_start_matches('/'), dry);
+                            // The system's own back end answers no one 端: the accounts are those of whoever calls it.
+                            let path = call.path.trim_start_matches('/');
+                            let accounts = match call.member.as_ref().and_then(|m| m["end"].as_str()) {
+                                Some(own) if path.starts_with(&format!("{}/", crate::appdata::SERVER)) => own.to_string(),
+                                _ => crate::ends::accounts_at(at, path, dry),
+                            };
                             let out = data_call(at, sys, &op, &a, dry, &actor, owner, call.timer.is_some(), &accounts, &mark);
                             match one.release() {
                                 Ok(()) => out,

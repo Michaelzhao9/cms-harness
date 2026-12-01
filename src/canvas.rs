@@ -1407,6 +1407,9 @@ pub fn bake(doc: &Value, path: &str, src: &str) -> Option<String> {
     edited.sort();
     let (mut w, _) = written(src);
     let mut marks = vec![];
+    // An element's key is its place in the file when it was edited: after an element went in above it, another one
+    // may be marked under the same id already. A new mark takes an id no element carries.
+    let mut taken: std::collections::HashSet<String> = all.iter().flat_map(|t| attrs(src, t)).filter(|a| a.name == STYLED).map(|a| a.value).collect();
     for (n, key) in edited {
         let tag = &all[n - 1];
         let id = match attrs(src, tag).into_iter().find(|a| a.name == STYLED) {
@@ -1414,8 +1417,10 @@ pub fn bake(doc: &Value, path: &str, src: &str) -> Option<String> {
             // Written by someone else in some other way: left alone.
             Some(_) => continue,
             None => {
-                marks.push((tag.name_end, id(&key)));
-                id(&key)
+                let fresh = (0..).map(|i| if i == 0 { id(&key) } else { id(&format!("{key}~{i}")) }).find(|c| !taken.contains(c)).expect("an id is free");
+                taken.insert(fresh.clone());
+                marks.push((tag.name_end, fresh.clone()));
+                fresh
             }
         };
         let el = &doc["els"][&key];

@@ -155,3 +155,18 @@ export default function () {
     let rows = ok(&app, &builder(), "app_data", json!({ "sql": "SELECT count(*) AS n FROM products" }));
     assert_eq!(rows, json!([{ "n": 0 }]), "nothing after the rollback is written on its own");
 }
+
+#[tokio::test]
+async fn the_preview_tries_a_drafted_route_with_its_own_method_and_keeps_nothing() {
+    let app = app();
+    back_end(&app);
+    let s = admin_session(&app, "builder").await;
+    let base = preview_base(&app, &s.0).await;
+    let req = axum::http::Request::post(format!("{base}/api/products")).header("content-type", "application/json").header("origin", "null").body(axum::body::Body::from(r#"{"name":"试的"}"#)).unwrap();
+    let resp = tower::ServiceExt::oneshot(cms_harness::api::router(app.clone()), req).await.unwrap();
+    let status = resp.status();
+    let body = http_body_util::BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+    assert_eq!(status.as_u16(), 200, "{}", String::from_utf8_lossy(&body));
+    let (_, _, live) = get(&app, "/api/products", None).await;
+    assert_eq!(live, json!({ "items": [] }), "a trial keeps nothing: {live}");
+}

@@ -67,9 +67,10 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, back_up_targ
     if back_up_target {
         backups.push(crate::backup::save_system(app, target)?);
     }
-    // Both writers, always in the order of the systems' names: two moves the other way round never wait for
-    // each other.
-    let (s, t): (Writer<'_>, Writer<'_>) = if from.name < target.name {
+    // Both writers, always in the order everything takes them (`App::systems`: `site` first, then by name): two
+    // moves the other way round, or a move and a whole restore, never wait for each other.
+    let order = |s: &crate::System| (s.name != crate::systems::SITE, s.name.clone());
+    let (s, t): (Writer<'_>, Writer<'_>) = if order(from) < order(target) {
         let s = from.conn();
         (s, target.conn())
     } else {

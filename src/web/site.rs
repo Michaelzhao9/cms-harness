@@ -127,6 +127,14 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
     let (_, query, _) = parts(&req);
     let lang = crate::i18n::for_visitor(req.headers(), req.uri().query());
     let picked = crate::i18n::from_query(req.uri().query());
+    // A drafted route may be called with any method (a trial: nothing it writes is kept); the rest is read only.
+    let method = req.method().as_str().to_string();
+    let body: serde_json::Value = if method == "GET" || method == "HEAD" {
+        serde_json::Value::Null
+    } else {
+        let bytes = axum::body::to_bytes(req.into_body(), crate::access::MAX_SUBMIT_BYTES).await.unwrap_or_default();
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    };
     let a = app.clone();
     tokio::task::spawn_blocking(move || {
         // The token is checked on a connection that only reads: whatever is sent here as a token makes no writer
@@ -166,11 +174,14 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
         // One of the system's drafted routes, called from the preview frame: its function as a trial that keeps
         // nothing.
         // It reads a throwaway copy of the system's own data with the drafted migrations applied (`appdata::draft`).
-        if let Some((func, params)) = crate::appdata::routes(&conn, false).ok().flatten().and_then(|rs| crate::appdata::find(&rs, "GET", &path).map(|(r, p)| (crate::appdata::func_path(r), p))) {
-            let call = crate::func::Call { method: "GET".into(), path: func, query: query.clone(), params, ..Default::default() };
+        if let Some((func, params)) = crate::appdata::routes(&conn, false).ok().flatten().and_then(|rs| crate::appdata::find(&rs, &method, &path).map(|(r, p)| (crate::appdata::func_path(r), p))) {
+            let call = crate::func::Call { method: method.clone(), path: func, query: query.clone(), params, body: body.clone(), ..Default::default() };
             let mut resp = super::func::respond(&site, &conn, Mode::Preview, call);
             resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             return resp;
+        }
+        if method != "GET" && method != "HEAD" {
+            return (StatusCode::METHOD_NOT_ALLOWED, "预览里只能打开页面。").into_response();
         }
         // A function called from the preview frame: the draft script, as a trial that keeps nothing.
         if crate::func::is_fn_path(path.trim_start_matches('/')) {

@@ -200,6 +200,7 @@ pub fn call_in(app: &App, sys: &crate::System, actor: &Actor, name: &str, args: 
     if !crate::systems::may(app, actor, sys) {
         return Err(format!("没有叫“{}”的系统：list_systems 列出这个环境里的系统。", sys.name));
     }
+    let actor = &Actor { ends: crate::systems::narrowed(&actor.ends, sys), ..actor.clone() };
     // What only reads runs on a reader: the assistant looking through a large collection holds up no write of the
     // site's (an order, a login). The rest takes its turn at the writer.
     let run = |conn: &Connection| match crate::reach::Reach::of(conn, actor) {

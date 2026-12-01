@@ -32,7 +32,7 @@
   }
 
   // An absolute site path, moved under the preview; server routes and other hosts stay.
-  const SITE_PATH = /^\/(?![\/\\]|(?:admin|api|uploads|_hc|mcp)(?:[\/?#]|$))/;
+  const SITE_PATH = /^\/(?![\/\\]|(?:admin|api\/v1|uploads|_hc|mcp)(?:[\/?#]|$))/;
   // Once the frame's address is the live one, a request written relative to the page would leave the preview.
   const fromPage = (u) => {
     if (!LIVE || typeof u !== "string" || /^([a-z][a-z0-9+.-]*:|[\/#?])/i.test(u) || !u) return u;
