@@ -236,8 +236,6 @@ input[type='email'], input[type='password'], input[type='text'], input:not([type
 .status .now { flex-grow: 1; min-width: 0; display: flex; align-items: baseline; gap: 10px; overflow: hidden; white-space: nowrap; }
 .status .label { overflow: hidden; text-overflow: ellipsis; font-size: 13px; font-weight: 500; }
 .status .step { font-size: 12px; color: var(--muted); }
-.spin { flex-shrink: 0; width: 16px; height: 16px; border-radius: 999px; background: conic-gradient(from 0deg, transparent, var(--mark));
-  mask: radial-gradient(farthest-side, transparent calc(100% - 2.5px), #000 calc(100% - 2px)); animation: hcspin 1s linear infinite; }
 .stop { flex-shrink: 0; height: 32px; display: flex; align-items: center; gap: 6px; padding: 0 12px; border-radius: 999px; background: rgba(16, 16, 24, .08); font-size: 13px; white-space: nowrap; }
 .mini { display: none; }
 @keyframes hcspin { to { transform: rotate(360deg); } }
@@ -407,8 +405,7 @@ html:not(.js) .chat-floating .chat.has-log .log { display: flex; max-height: 40v
 .head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 22px 28px 12px; }
 .head h1 { font-size: 22px; font-weight: 600; letter-spacing: -.02em; }
 .head .sum { flex-grow: 1; font-size: 13px; color: var(--muted); }
-.btn, .btn2 { height: 32px; display: inline-flex; align-items: center; gap: 7px; border-radius: 10px; font-size: 13px; white-space: nowrap;
-  transition: background .16s var(--ease), box-shadow .16s var(--ease), transform .08s var(--ease); }
+.btn, .btn2 { height: 32px; display: inline-flex; align-items: center; gap: 7px; border-radius: 10px; font-size: 13px; white-space: nowrap; }
 .btn { padding: 0 14px; background: var(--ink); color: #fff; font-weight: 500; box-shadow: inset 0 1px 0 rgba(255, 255, 255, .16), 0 1px 2px rgba(0, 0, 0, .2); }
 .btn2 { padding: 0 12px; border: 0; background: #fff; color: var(--ink); font-weight: 500; box-shadow: inset 0 0 0 1px var(--rule), 0 1px 1px rgba(0, 0, 0, .04); }
 .txt { font-size: 13px; color: var(--muted); }
@@ -457,8 +454,7 @@ html:not(.js) .chat-floating .chat.has-log .log { display: flex; max-height: 40v
 .fd { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .lb { font-size: 13px; font-weight: 500; color: var(--ink-2); }
 .req { margin-left: 6px; font-size: 11px; font-weight: 400; color: var(--muted); }
-:is(input, select, textarea).in { width: 100%; height: 34px; padding: 0 12px; border: 1px solid var(--rule); border-radius: 10px; background: #fff; font-size: 13px;
-  transition: border-color .16s var(--ease), box-shadow .16s var(--ease); }
+:is(input, select, textarea).in { width: 100%; height: 34px; padding: 0 12px; border: 1px solid var(--rule); border-radius: 10px; background: #fff; font-size: 13px; }
 textarea.in { height: auto; padding: 10px 12px; line-height: 1.6; resize: vertical; }
 textarea.in.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 select.in[multiple] { height: auto; min-height: 96px; padding: 6px 8px; }
@@ -545,7 +541,7 @@ figcaption code { padding: 0; background: none; font-size: 11px; color: var(--mu
 .tagpicks legend { margin-bottom: 8px; padding: 0; }
 .tagpicks form { margin: 0; }
 .who .tagpicks { flex-wrap: nowrap; }
-.tagpick { display: inline-flex; align-items: center; height: 30px; padding: 0 13px; border-radius: 999px; box-shadow: inset 0 0 0 1px var(--rule); background: #fff; color: var(--muted); font-size: 13px; font-weight: 500; white-space: nowrap; cursor: pointer; transition: background .15s var(--ease), color .15s var(--ease), box-shadow .15s var(--ease); }
+.tagpick { display: inline-flex; align-items: center; height: 30px; padding: 0 13px; border-radius: 999px; box-shadow: inset 0 0 0 1px var(--rule); background: #fff; color: var(--muted); font-size: 13px; font-weight: 500; white-space: nowrap; cursor: pointer; }
 .tagpick:hover { color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink-3); }
 .tagpick input { position: absolute; opacity: 0; pointer-events: none; }
 .tagpick[aria-pressed="true"], .tagpick:has(input:checked) { background: var(--ink); color: #fff; box-shadow: none; font-weight: 500; }
@@ -741,7 +737,7 @@ body.signin { background: #efeff1; }
 .signin-form form { display: flex; flex-direction: column; gap: 16px; }
 .signin-form .fd { display: flex; flex-direction: column; gap: 7px; }
 .signin-form label { font-size: 13px; font-weight: 500; color: var(--ink-2); }
-.signin-form input { height: 46px; border-radius: 10px; border-color: var(--rule); transition: border-color .2s var(--ease), box-shadow .2s var(--ease); }
+.signin-form input { height: 46px; border-radius: 10px; border-color: var(--rule); }
 .signin-form input:hover { border-color: #b8b8be; }
 .signin-form input:focus-visible { outline: none; border-color: var(--ink); box-shadow: 0 0 0 4px rgba(29, 29, 31, .08); }
 .signin-error { margin: 0; padding: 10px 12px; border-radius: 10px; background: #fdeceb; color: var(--bad); font-size: 13px; font-weight: 500; }
@@ -898,7 +894,7 @@ body.signin { background: #efeff1; }
 @keyframes hc-vt-out { to { opacity: 0; } }
 @keyframes hc-vt-in { from { opacity: 0; } }
 .pen-tools:not([hidden]) { animation: hc-from-right .16s var(--ease); transform-origin: right center; }
-.cmenu[open] > .cpop { animation: hc-drop .16s var(--ease); transform-origin: left top; }
+.cmenu[open] > .cpop { animation: hc-drop var(--pop) var(--ease); transform-origin: left top; }
 @keyframes hc-rise { from { opacity: 0; transform: translateY(6px) scale(.97); } }
 @keyframes hc-drop { from { opacity: 0; transform: translateY(-4px) scale(.97); } }
 @keyframes hc-from-right { from { opacity: 0; transform: translateX(4px) scale(.97); } }
@@ -964,7 +960,7 @@ body.signin { background: #efeff1; }
 .hand-stuck { flex: none; margin: 10px 10px 0 0; font-size: 12px; color: var(--ink-3); cursor: help; }
 /* ---- a new page by hand ---- */
 .newpage { position: absolute; z-index: 8; top: 12px; left: 0; right: 0; margin: 0 auto; width: min(360px, calc(100% - 24px)); display: flex; flex-direction: column; gap: 12px; padding: 18px;
-  border-radius: 16px; background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, .08), 0 24px 56px -20px rgba(0, 0, 0, .4); animation: hc-rise .16s var(--ease); }
+  border-radius: 16px; background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, .08), 0 24px 56px -20px rgba(0, 0, 0, .4); animation: hc-rise var(--pop) var(--ease); }
 .newpage[hidden] { display: none; }
 .np-head { margin: 0; font-size: 15px; font-weight: 600; color: var(--ink); }
 .np-f { display: flex; flex-direction: column; gap: 5px; font-size: 13px; }
@@ -1054,8 +1050,9 @@ body.signin { background: #efeff1; }
 
 /* ---- the finish: every control answers the hand the same way ----
    Hover says "this can be pressed", a press gives a little, the keyboard's ring is one ink line, and what is
-   chosen is ink. One pace for all of it (--fast), so nothing feels quicker or slower than its neighbour. */
-:root { --fast: .14s; --ring: 0 0 0 3px rgba(0, 0, 0, .08); }
+   chosen is ink. One pace for all of it (--fast), so nothing feels quicker or slower than its neighbour. One more
+   pace is named beside it, --pop, for a small menu or a card coming in. */
+:root { --fast: .14s; --pop: .16s; --ring: 0 0 0 3px rgba(0, 0, 0, .08); }
 :is(.btn, .btn2, .ib, .txt, .tagpick, .radio, .menu .pop a, .set > summary, .swatch) {
   transition: background-color var(--fast) ease, color var(--fast) ease, border-color var(--fast) ease, box-shadow var(--fast) ease, transform var(--fast) var(--ease); }
 /* Underline tabs and flat options change colour and never give under a press. */
@@ -1305,22 +1302,21 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
   transition: background-color var(--fast) ease, transform var(--fast) var(--ease), opacity var(--fast) var(--ease), visibility 0s; }
 .halt:hover { background: rgba(0, 0, 0, .1); }
 .halt:active { transform: scale(.96); }
-.halt .halo { position: absolute; inset: 0; border-radius: 999px; border: 2px solid transparent; border-top-color: var(--ink); border-right-color: var(--ink); animation: hc-turn .8s linear infinite; }
-@keyframes hc-turn { to { transform: rotate(360deg); } }
+.halt .halo { position: absolute; inset: 0; border-radius: 999px; border: 2px solid transparent; border-top-color: var(--ink); border-right-color: var(--ink); animation: hcspin .8s linear infinite; }
 /* The send button and the stop button stand in one place and change over by fading. The one not in use cannot be
    pressed, is hidden once it has faded (so Tab never lands on it), and its ring does not turn. */
 .composer .halt { margin-left: -32px; }
 .chat-floating .composer .halt { margin: 0 -4px 0 -40px; }
 .shell:not(.busy) .composer .halt, .busy .composer .send { opacity: 0; visibility: hidden; pointer-events: none; transition-delay: 0s, 0s, 0s, var(--fast); }
 .shell:not(.busy) .composer .halo { animation-play-state: paused; }
-.chat-docked .status :is(.spin, .stop) { display: none; }
+.chat-docked .status .stop { display: none; }
 .chat-docked .status { min-height: 26px; }
 .chat-docked .status .label { font-size: 13px; color: var(--ink-2); }
 .chat-floating .halt { width: 42px; height: 42px; }
 .chat-floating.busy .composer .input { display: flex; }
 .chat-floating.busy .composer .input > :not(.tools), .chat-floating.busy .composer .tools > :not(.halt, .send) { display: none; }
 .chat-floating.busy .composer .tools { margin-left: 6px; }
-.chat-floating.busy .status :is(.spin, .stop) { display: none; }
+.chat-floating.busy .status .stop { display: none; }
 .chat-floating.busy .composer .input { flex: 0 0 auto; }
 .composer textarea { max-height: 168px; overflow-y: auto; }
 .send { transition: background-color var(--fast) ease, transform var(--fast) var(--ease), opacity var(--fast) var(--ease), visibility 0s; }
