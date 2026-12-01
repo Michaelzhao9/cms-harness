@@ -134,8 +134,14 @@ pub fn nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &s
     // apart below; a system other than `site` has no site of its own, and it is taken out again there.
     let root = sys.name == crate::systems::SITE;
     let mut ends = listed(conn, "", &|n| format!("/{n}/"), true);
-    // Member login is on (live or drafted): the site has accounts, and its People page.
-    let members = root && crate::members::login_enabled(conn, true);
+    // The system's people page, at the foot with the rest of what the system runs on: a system with one list of
+    // people has it always; system `site` while member login is on (live or drafted), for the site's own accounts.
+    let shared = crate::ends::people(conn);
+    let members = shared.is_some() || (root && crate::members::login_enabled(conn, true));
+    let members_title = match &shared {
+        Some(p) => p.title.clone().unwrap_or_else(|| "人员".into()),
+        None => "会员".into(),
+    };
     // The site's files split by surface (the site itself first: what is outside every surface's folder), each path
     // taken relative to its surface's folder, so `site_uses` reads a surface as it reads the site.
     let mut texts: Vec<Vec<(String, String)>> = vec![vec![]; ends.len().max(1)];
@@ -157,6 +163,7 @@ pub fn nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &s
         "chat_aside": aside,
         // The site's accounts are on its own People page, in its Setup folder; this says only that there are some.
         "members": members,
+        "members_title": members_title,
         // Media once something was uploaded; Releases lives in Publish and Settings, shown here only while open.
         "media": has_media || current == "media",
         "releases": current == "releases",
@@ -224,7 +231,8 @@ pub fn nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &s
             // Its accounts are its own (`people`): the site's while member login is on, another surface's when it
             // has people to look after, unless it takes another surface's accounts.
             let site = name.is_empty();
-            let people = builds && if site { members } else { e["status"] != "deleting" && e["accounts"].is_null() && has_people(e, &texts[i]) };
+            // (The site's, and a system's one list, are at the foot of the nav instead.)
+            let people = builds && !site && shared.is_none() && e["status"] != "deleting" && e["accounts"].is_null() && has_people(e, &texts[i]);
             let at_people = current == if site { "members".to_string() } else { format!("p:{name}") };
             // Its name, who may enter and its removal are a page of the same folder, for an admin: so every
             // surface has the folder for them.
@@ -278,7 +286,7 @@ pub fn nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &s
         out["media"] = json!(false);
     }
     // The site's people are an admin's, and one with surfaces has them when the site is among those.
-    if !builds || user.ends.as_ref().is_some_and(|mine| !mine.iter().any(String::is_empty)) {
+    if !builds || (shared.is_none() && user.ends.as_ref().is_some_and(|mine| !mine.iter().any(String::is_empty))) {
         out["members"] = json!(false);
     }
     out

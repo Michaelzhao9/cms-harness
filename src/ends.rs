@@ -226,11 +226,78 @@ pub fn load(conn: &Connection, preview: bool) -> Vec<End> {
     // A system with one list of people (`systems::People::Shared`): every 端 that names no other takes the
     // system's accounts, the list with the empty name.
     if shared_people(conn) {
+        // Its people are the system's: the tags they carry, and what the page and the tags are called, are one for
+        // every 端 (`people`), whatever an 端 kept of its own from before.
+        let people = people_from(conn, &ends);
         for e in ends.iter_mut().filter(|e| e.accounts.is_none()) {
             e.accounts = Some(String::new());
         }
+        for e in ends.iter_mut() {
+            e.tags = people.tags.clone();
+            e.people_title = people.title.clone();
+            e.tags_title = people.tags_title.clone();
+        }
     }
     ends
+}
+
+/// The people of a system with one list of them (`shared_people`): what their page is called, the tags they can
+/// carry, what those are called. Not a draft: like the accounts themselves, it holds as soon as it is set.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+pub struct People {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags_title: Option<String>,
+}
+
+const PEOPLE: &str = "people";
+
+/// The system's people as set (`set_people`); before that, what its 端 had each set (`ends`, as stored): every tag
+/// one of them named, the first names given.
+fn people_from(conn: &Connection, ends: &[End]) -> People {
+    let set: Option<String> = conn.query_row("SELECT value FROM site_settings WHERE key = ?1", [PEOPLE], |r| r.get(0)).optional().ok().flatten();
+    if let Some(people) = set.and_then(|text| serde_json::from_str(&text).ok()) {
+        return people;
+    }
+    let mut tags: Vec<String> = vec![];
+    for t in ends.iter().flat_map(|e| e.tags.iter()) {
+        if !tags.contains(t) {
+            tags.push(t.clone());
+        }
+    }
+    People { title: ends.iter().find_map(|e| e.people_title.clone()), tags, tags_title: ends.iter().find_map(|e| e.tags_title.clone()) }
+}
+
+/// The people of the system on `conn` (`People`); `None` for a system whose 端 keep people of their own.
+pub fn people(conn: &Connection) -> Option<People> {
+    shared_people(conn).then(|| {
+        let stored: Vec<End> = serde_json::from_value(changes::setting(conn, KEY, true)).unwrap_or_default();
+        people_from(conn, &stored)
+    })
+}
+
+/// Sets what the system's people are called and which tags they can carry (`People`), at once. A tag taken away
+/// stays on whoever carries it until changed (`set_member_tags`), as on an 端's.
+pub fn set_people(conn: &Connection, title: Option<String>, tags: Option<Vec<String>>, tags_title: Option<String>) -> Result<Value, String> {
+    let mut people = people(conn).ok_or("这个系统的每个端各有自己的人员：标签和人员页的名字在端上设（set_end 的 tags、people_title、tags_title）。")?;
+    if let Some(t) = title {
+        people.title = page_word(t)?;
+    }
+    if let Some(t) = tags {
+        people.tags = check_tags(t)?;
+    }
+    if let Some(t) = tags_title {
+        people.tags_title = page_word(t)?;
+    }
+    if !people.tags.is_empty() && !crate::members::login_enabled(conn, true) {
+        return Err("有人员标签就要有会员账号：先用 set_member_login 打开会员登录。".into());
+    }
+    let text = json!(people).to_string();
+    conn.execute("INSERT INTO site_settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2", crate::db::params![PEOPLE, text]).map_err(|e| format!("保存人员设置失败：{e}"))?;
+    Ok(json!(people))
 }
 
 /// Whether the system on `conn` keeps one list of people for all its 端 (`systems::People::Shared`).
@@ -303,6 +370,20 @@ fn check_name(conn: &Connection, name: &str) -> Result<(), String> {
 
 fn save(conn: &Connection, actor: &Actor, ends: &[End], note: &str) -> Result<(), String> {
     let target = Target::Setting(KEY.into());
+    // The system's people are kept once (`people`), not on each 端 that `load` laid them on.
+    let mut ends = ends.to_vec();
+    if let Some(people) = people(conn) {
+        for e in ends.iter_mut() {
+            (e.tags, e.people_title, e.tags_title) = (vec![], None, None);
+            e.accounts = e.accounts.take().filter(|a| !a.is_empty());
+        }
+        // Kept once on the system before its 端 forget theirs.
+        let set: bool = conn.query_row("SELECT count(*) FROM site_settings WHERE key = ?1", [PEOPLE], |r| r.get::<_, i64>(0)).map(|n| n > 0).unwrap_or(false);
+        if !set {
+            conn.execute("INSERT INTO site_settings(key, value) VALUES (?1, ?2)", crate::db::params![PEOPLE, json!(people).to_string()]).map_err(|e| format!("保存人员设置失败：{e}"))?;
+        }
+    }
+    let ends = ends.as_slice();
     if !ends.is_empty() {
         changes::save_draft(conn, actor, &target, &json!(ends), note)
     } else if changes::target_status(conn, &target)? != "deleted" {
@@ -378,6 +459,9 @@ pub fn list(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String, roo
 pub fn set(conn: &Connection, actor: &Actor, name: &str, change: Change, note: &str) -> Result<Value, String> {
     let Change { title, enter, tags, people_title, tags_title, accounts, signup } = change;
     check_name(conn, name)?;
+    if shared_people(conn) && (tags.is_some() || people_title.is_some() || tags_title.is_some() || accounts.is_some()) {
+        return Err("这个系统只有一份人员名单，所有端共用：人员的标签和人员页的名字是整个系统的，用 set_people 设；端只管谁能进（enter）和能不能自己注册（signup）。".into());
+    }
     let mut ends = load(conn, true);
     let title = title.map(|t| t.trim().to_string());
     if title.as_deref().is_some_and(|t| t.is_empty() || t.chars().count() > 40 || crate::schema::unseen(t)) {

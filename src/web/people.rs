@@ -62,6 +62,15 @@ impl Desk {
         if user.role != "builder" {
             return None;
         }
+        // A system with one list of people: one page, the system's, for whoever works on the system.
+        if let Some(people) = crate::ends::people(&app.sys.read()) {
+            if !end.is_empty() {
+                return None;
+            }
+            let title = crate::systems::list(&app.app).ok().and_then(|l| l.as_array().into_iter().flatten().find(|s| s["name"] == app.sys.name.as_str()).and_then(|s| s["title"].as_str().map(String::from))).unwrap_or_else(|| app.sys.name.clone());
+            let found = json!({ "name": "", "title": title, "people_title": people.title.as_deref().unwrap_or("人员"), "tags_title": people.tags_title, "tags": people.tags });
+            return Some(Desk { name: String::new(), end: found, tags: people.tags, as_whole: AdminUser { ends: None, ..user.clone() }, targets: vec![] });
+        }
         if user.ends.as_ref().is_some_and(|mine| !mine.iter().any(|m| m == end)) {
             return None;
         }

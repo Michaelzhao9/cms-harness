@@ -113,24 +113,18 @@
 {% for d in nav.data %}<a class="item" href="{{ d.href|safe }}"{% if d.here %} aria-current="page"{% endif %} title="{{ d.title }}">{{ i.icon("clipboard-text") }}<span class="label">{{ d.title }}</span><span class="num">{{ d.count }}</span></a>
 {% endfor -%}
 {% endif -%}
-{#- The site's accounts are its own, in its Setup folder like any surface's. A nav with no surfaces listed
-    still reaches them here. -#}
-{% if (nav.members and flat) or nav.media or nav.releases -%}
-<span class="rule" aria-hidden="true"></span>
-<span class="cap">{{ "后台"|t }}</span>
-{% endif -%}
-{% if nav.members and flat %}{{ item("/admin/people", "members", ("会员"|t), "users") }}
+{#- At the foot, what the system shown runs on: its people, its media, its releases, what it does by the clock.
+    Below the rule, what the whole server runs on. -#}
+<span class="push" aria-hidden="true"></span>
+{% if nav.members %}{{ item("/admin/people", "members", nav.members_title|t, "users") }}
 {% endif -%}
 {% if nav.media %}{{ item("/admin/media", "media", ("素材库"|t), "images") }}
 {% endif -%}
 {% if nav.releases %}{{ item("/admin/releases", "releases", ("发布记录"|t), "clock-counter-clockwise") }}
 {% endif -%}
-{#- What the environment does by the clock, then what the server is doing, for whoever runs the whole
-    environment: just above Settings. -#}
-{#- Set apart at the foot by a rule: what runs the environment, not what is in it. -#}
-<span class="rule foot" aria-hidden="true"></span>
 {% if nav.timers %}{{ item("/admin/timers", "timers", ("定时任务"|t), "clock") }}
 {% endif -%}
+<span class="rule foot" aria-hidden="true"></span>
 {% if nav.ops %}{{ item("/admin/ops", "ops", ("运维"|t), "pulse") }}
 {% endif -%}
 <div class="foot-row">

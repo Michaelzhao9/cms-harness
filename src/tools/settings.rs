@@ -265,7 +265,9 @@ pub(super) struct SetMemberPassword {
 #[serde(deny_unknown_fields)]
 pub(super) struct SetMemberTags {
     pub(super) id: i64,
-    /// The surface whose tags these are (its name, as in set_end).
+    /// The surface whose tags these are (its name, as in set_end); left out in a system with one list of people,
+    /// whose tags are the system's (set_people).
+    #[serde(default)]
     pub(super) end: String,
     /// Which of that surface's tags the member carries from now on; [] is none of them.
     pub(super) tags: Vec<String>,
@@ -478,4 +480,16 @@ pub(super) fn set_site_notes(conn: &Connection, actor: &Actor, a: SetSiteNotes) 
     }
     changes::save_draft(conn, actor, &Target::Notes, &json!(a.text), note)?;
     Ok(json!({ "status": changes::target_status(conn, &Target::Notes)? }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SetPeople {
+    /// What the people page is called (员工, 学员); "" puts the admin's own word back.
+    pub(super) title: Option<String>,
+    /// The tags a person of this system can carry, the whole list (["销售", "仓库"]).
+    pub(super) tags: Option<Vec<String>>,
+    /// What the tags are called on that page (岗位, 职责); "" puts the admin's own word back.
+    pub(super) tags_title: Option<String>,
+    pub(super) note: String,
 }

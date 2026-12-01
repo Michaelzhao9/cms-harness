@@ -117,7 +117,7 @@ async fn the_back_office_shows_one_system_with_a_switch_at_the_top() {
     assert!(titles(&app, "b").contains(&"后台加的".to_string()), "{:?}", titles(&app, "b"));
     assert!(!titles(&app, "site").contains(&"后台加的".to_string()));
     // B's people, and the members per system and 端 on the operations page.
-    let (_, _, people) = get_with(&app, "/admin/e/bend/people", Some(&on_b)).await;
+    let (_, _, people) = get_with(&app, "/admin/people", Some(&on_b)).await;
     assert!(people.contains("worker@b.test"), "{people}");
     // (The server learns the 端 there are every half minute.)
     app.ops.surfaces(vec!["bend".into()]);

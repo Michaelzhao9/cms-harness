@@ -100,7 +100,7 @@ input[type='email'], input[type='password'], input[type='text'], input:not([type
 .collapsed .nav .item { width: 34px; padding: 0; justify-content: center; }
 .collapsed .nav :is(.label, .num, .cap) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .collapsed .nav .rule { width: 20px; margin: 10px 0; background: rgba(0, 0, 0, .12); }
-.nav .rule.foot, .collapsed .nav .rule.foot { margin-top: auto; }
+.nav .push { flex: 0 0 auto; margin-top: auto; }
 .collapsed .nav .mk { position: absolute; top: 5px; right: 5px; width: 7px; height: 7px; border-radius: 6px; }
 
 /* ---- the chat: one component, three sizes (shell class chat-docked | chat-floating | chat-mini) ---- */

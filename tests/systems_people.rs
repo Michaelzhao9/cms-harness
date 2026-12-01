@@ -11,14 +11,19 @@ fn a_new_system_has_one_list_of_people_for_all_its_ends() {
     let b = builder();
     ok(&app, &b, "create_system", json!({ "name": "staff", "title": "员工管理", "note": "t" }));
     ok(&app, &b, "set_member_login", json!({ "system": "staff", "enabled": true, "note": "t" }));
-    for (end, title) in [("office", "办公室"), ("store", "库房")] {
-        ok(&app, &b, "set_end", json!({ "system": "staff", "name": end, "title": title, "enter": "members", "tags": ["销售", "仓库"], "note": "t" }));
-    }
+    // The tags are the system's, set once; an 端 says only whom it lets in.
+    ok(&app, &b, "set_people", json!({ "system": "staff", "title": "员工", "tags": ["销售", "仓库"], "tags_title": "岗位", "note": "t" }));
+    ok(&app, &b, "set_end", json!({ "system": "staff", "name": "office", "title": "办公室", "enter": "members", "note": "t" }));
+    ok(&app, &b, "set_end", json!({ "system": "staff", "name": "store", "title": "库房", "enter": "member.tag == '仓库'", "note": "t" }));
+    let e = err(&app, &b, "set_end", json!({ "system": "staff", "name": "store", "tags": ["会计"], "note": "t" }));
+    assert!(e.contains("set_people"), "{e}");
     ok(&app, &b, "publish", json!({ "system": "staff", "note": "t" }));
-    let made = ok(&app, &b, "create_member", json!({ "system": "staff", "email": "laowang", "password": "pass-123456", "name": "老王", "end": "office", "note": "t" }));
-    ok(&app, &b, "set_member_tags", json!({ "system": "staff", "id": made["id"], "end": "office", "tags": ["仓库"], "note": "t" }));
+    let made = ok(&app, &b, "create_member", json!({ "system": "staff", "email": "laowang", "password": "pass-123456", "name": "老王", "note": "t" }));
+    ok(&app, &b, "set_member_tags", json!({ "system": "staff", "id": made["id"], "tags": ["仓库"], "note": "t" }));
     let at_store = ok(&app, &b, "list_members", json!({ "system": "staff", "end": "store" }));
     assert!(at_store.to_string().contains("老王"), "the same person is in the other 端's list: {at_store}");
+    let ends = ok(&app, &b, "list_ends", json!({ "system": "staff" }));
+    assert!(ends.as_array().unwrap().iter().all(|e| e["tags"] == json!(["销售", "仓库"]) && e["people_title"] == "员工"), "every 端 shows the system's: {ends}");
     // The site, as an environment from before has it, keeps each 端's own people.
     ok(&app, &b, "set_member_login", json!({ "enabled": true, "note": "t" }));
     for end in ["a", "c"] {

@@ -90,7 +90,9 @@ fn snapshot(app: &Office) -> Result<Value, String> {
                 e["enter"] = l["enter"].clone();
                 e["files"] = l["files"].clone();
                 e["pending"] = l["pending"].clone();
-                e["people"] = json!(people.get(&name).copied().unwrap_or(0));
+                // The accounts it takes: its own, or the list it shares (a system with one list of people).
+                let owner = l["accounts"].as_str().map_or(name.clone(), String::from);
+                e["people"] = json!(people.get(&owner).copied().unwrap_or(0));
                 e["system"] = json!(sys.name);
             }
         }
