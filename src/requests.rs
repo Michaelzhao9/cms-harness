@@ -38,7 +38,16 @@ fn parse(list: &[String]) -> Result<Vec<Target>, String> {
     list.iter().map(|t| Target::parse(t)).collect()
 }
 
-const COLUMNS: &str = "id, targets, note, origin, actor, status, created_at, release_id, decided_by";
+/// Which requests have lapsed: nobody decided on them in time. Worked out as a request is read, whatever is
+/// stored, so none is ever shown or approved late, and reading one writes nothing: a read connection can ask.
+fn lapsed() -> String {
+    format!("status = 'pending' AND created_at <= datetime('now', '-{EXPIRES_DAYS} days')")
+}
+
+/// The columns `row` reads, the status as it is now.
+fn columns() -> String {
+    format!("id, targets, note, origin, actor, CASE WHEN {} THEN 'expired' ELSE status END, created_at, release_id, decided_by", lapsed())
+}
 
 fn row(r: &crate::db::Row) -> crate::db::Result<Request> {
     let targets: String = r.get(1)?;
@@ -72,25 +81,13 @@ pub fn create(conn: &Connection, actor: &Actor, targets: &[String], note: &str, 
     Ok(id)
 }
 
-/// Requests nobody decided on in time lapse. Asked before every read, so none is ever shown or approved late.
-fn expire(conn: &Connection) -> Result<(), String> {
-    conn.execute(
-        &format!("UPDATE publish_requests SET status = 'expired', decided_at = datetime('now') WHERE status = 'pending' AND created_at <= datetime('now', '-{EXPIRES_DAYS} days')"),
-        [],
-    )
-    .map(drop)
-    .map_err(db)
-}
-
 pub fn get(conn: &Connection, id: i64) -> Result<Option<Request>, String> {
-    expire(conn)?;
-    conn.query_row(&format!("SELECT {COLUMNS} FROM publish_requests WHERE id = ?1"), [id], row).optional().map_err(db)
+    conn.query_row(&format!("SELECT {} FROM publish_requests WHERE id = ?1", columns()), [id], row).optional().map_err(db)
 }
 
 /// The requests waiting for a person, oldest first.
 pub fn open(conn: &Connection) -> Result<Vec<Request>, String> {
-    expire(conn)?;
-    let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM publish_requests WHERE status = 'pending' ORDER BY id")).map_err(db)?;
+    let mut stmt = conn.prepare(&format!("SELECT {} FROM publish_requests WHERE status = 'pending' AND NOT ({}) ORDER BY id", columns(), lapsed())).map_err(db)?;
     let rows = stmt.query_map([], row).map_err(db)?;
     rows.collect::<crate::db::Result<_>>().map_err(db)
 }
@@ -113,7 +110,7 @@ fn pending(conn: &Connection, id: i64) -> Result<Request, String> {
 
 fn decide(conn: &Connection, id: i64, status: &str, who: &Actor, release: Option<i64>) -> Result<(), String> {
     conn.execute(
-        "UPDATE publish_requests SET status = ?2, decided_by = ?3, release_id = ?4, decided_at = datetime('now') WHERE id = ?1 AND status = 'pending'",
+        &format!("UPDATE publish_requests SET status = ?2, decided_by = ?3, release_id = ?4, decided_at = datetime('now') WHERE id = ?1 AND status = 'pending' AND NOT ({})", lapsed()),
         params![id, status, who.name, release],
     )
     .map(drop)

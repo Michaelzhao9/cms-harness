@@ -165,6 +165,12 @@ async fn a_connection_ends_with_its_admin_and_with_the_old_password() {
     let id = again(&app);
     cms_harness::web::session::change_password(&app.conn(), admin, "another-pass", "a-third-pass", "").unwrap();
     assert!(link::get(&app.conn(), id).is_none(), "a new password ends it");
+    // Ended from the admin's pages: the worker and the conversation go with the row.
+    let id = again(&app);
+    let conn = app.conn();
+    link::end(&app, &conn, &link::of_admin(&conn, admin));
+    drop(conn);
+    assert!(link::get(&app.conn(), id).is_none());
     // The account removed, and the next one made: SQLite gives it the same number, and the phone that was paired
     // with the old account must not speak as the new one.
     let id = again(&app);
@@ -174,6 +180,12 @@ async fn a_connection_ends_with_its_admin_and_with_the_old_password() {
     assert!(says(&app, id, "加一条新闻").await[0].text.contains("账号已经不在了"));
     assert!(link::list(&app.conn()).unwrap().is_empty());
     // A database made before the row was tied to its admin does not drop it by itself: making an admin does.
+    // On SQLite only: Postgres never gives a number out again, so there the old account's number is nobody's.
+    let conn = app.conn();
+    if conn.engine() != cms_harness::db::Engine::Sqlite {
+        return;
+    }
+    drop(conn);
     let id = again(&app);
     let conn = app.conn();
     conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
@@ -183,12 +195,6 @@ async fn a_connection_ends_with_its_admin_and_with_the_old_password() {
     cms_harness::auth::create_admin(&conn, "third@test", "builder", Some("secret-pass")).unwrap();
     assert!(link::get(&conn, id).is_none(), "left without its admin, it is gone before the number is given out again");
     drop(conn);
-    // Ended from the admin's pages: the worker and the conversation go with the row.
-    let id = again(&app);
-    let conn = app.conn();
-    link::end(&app, &conn, &link::of_admin(&conn, admin));
-    drop(conn);
-    assert!(link::get(&app.conn(), id).is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]

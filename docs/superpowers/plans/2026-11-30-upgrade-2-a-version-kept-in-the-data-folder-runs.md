@@ -15,7 +15,6 @@
 - Work in the worktree `/Users/hongjiazhao/Desktop/code/cms-harness/.claude/worktrees/upgrade-base`, branch `worktree-upgrade-base`. Other sessions commit to `main` in the main checkout: never commit, stash, reset or switch branches there.
 - Toolchain: `cargo +1.98.0 … --locked`, with `CARGO_BUILD_JOBS=6` and `-- --test-threads=4`. Never change `Cargo.lock`, never add a dependency, leave `.cargo/config.toml` as it is.
 - Before the last task is done, the whole suite passes three ways: SQLite (`CARGO_BUILD_JOBS=6 cargo +1.98.0 test --locked --no-fail-fast -- --test-threads=4`), SQLite on a file (`HC_TEST_FILE=1` and the same command), Postgres (`HC_TEST_DATABASE_URL="postgres://postgres:$(docker inspect hc-pg --format '{{range .Config.Env}}{{println .}}{{end}}' | sed -n 's/^POSTGRES_PASSWORD=//p')@127.0.0.1:5433/postgres"` and the same command; the server is the Docker container `hc-pg`; never print the password). Then `CARGO_BUILD_JOBS=6 cargo +1.98.0 clippy --all-targets --locked -- -D warnings` is clean.
-- Known before this plan, on `main` too, and not this plan's to fix: `tests/channels_link.rs` fails two tests on a SQLite file and three on Postgres (“a read connection was asked to write”, and a foreign key on `connections`). Anything else that fails is this plan's.
 - Test first: write the test, run it, see it fail for the stated reason, then implement.
 - No `unsafe`. No new dependency.
 - Nothing kept in the data folder is run before `kept` has checked it again. A version string is joined to a path only after `parse` accepted it (digits and dots: it cannot name another folder).
@@ -1147,7 +1146,7 @@ Expected: `test result: ok. 7 passed`.
 - [ ] **Step 7: The whole suite, three ways, and clippy**
 
 Run the three commands and clippy of “Global Constraints”.
-Expected: everything passes except the `tests/channels_link.rs` failures named there; clippy is clean.
+Expected: everything passes; clippy is clean.
 
 - [ ] **Step 8: Commit**
 
