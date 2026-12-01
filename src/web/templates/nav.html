@@ -37,7 +37,11 @@
 <input type="checkbox" id="nav-open" class="navopen sr" aria-label="{{ '导航'|t }}">
 <label for="nav-open" class="ib navburger" aria-hidden="true">{{ i.icon("caret-down", 18) }}</label>
 </div>
+{#- `tree`: the surfaces fold their content open (the nav at its full width). `flat`: an environment listed as
+    one run of collections, with no surfaces to put them under. Folded narrow, a nav with surfaces is still its
+    surfaces, not that run. -#}
 {% set tree = nav.tree and not nav.collapsed -%}
+{% set flat = not nav.tree -%}
 {% if nav.ends -%}
 {% if nav.many -%}
 {% if nav.env -%}
@@ -76,22 +80,25 @@
 {% else -%}
 {{ item("/admin", "web", ("网页"|t), "browser") }}
 {% endif -%}
-{% if not tree or nav.entries -%}
+{% if flat or nav.entries -%}
 <span class="rule" aria-hidden="true"></span>
-<span class="cap">{{ ("还没用上的内容" if tree else "内容与表单")|t }}</span>
+<span class="cap">{{ ("内容与表单" if flat else "还没用上的内容")|t }}</span>
 {% endif -%}
-{% if nav.collapsed -%}
+{% if flat and nav.collapsed -%}
 {% for c in nav.collections %}{{ coll(c) }}{% endfor -%}
+{% elif nav.collapsed -%}
+{#- Folded narrow there is no room for a group to open: what no surface uses is listed one by one. -#}
+{% for e in nav.entries %}{% if e.group %}{% for c in e.items %}{{ coll(c) }}{% endfor %}{% else %}{{ coll(e) }}{% endif %}{% endfor -%}
 {% else -%}
 {% for e in nav.entries %}{{ entry(e) }}{% endfor -%}
 {% endif -%}
-{#- The site's accounts are its own, in its Setup folder like any surface's. A nav with no surfaces listed (no
-    tree, the folded nav) still reaches them here. -#}
-{% if (nav.members and not tree) or nav.media or nav.releases -%}
+{#- The site's accounts are its own, in its Setup folder like any surface's. A nav with no surfaces listed
+    still reaches them here. -#}
+{% if (nav.members and flat) or nav.media or nav.releases -%}
 <span class="rule" aria-hidden="true"></span>
 <span class="cap">{{ "后台"|t }}</span>
 {% endif -%}
-{% if nav.members and not tree %}{{ item("/admin/people", "members", ("会员"|t), "users") }}
+{% if nav.members and flat %}{{ item("/admin/people", "members", ("会员"|t), "users") }}
 {% endif -%}
 {% if nav.media %}{{ item("/admin/media", "media", ("素材库"|t), "images") }}
 {% endif -%}
