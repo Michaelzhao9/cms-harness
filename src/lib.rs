@@ -51,6 +51,7 @@ pub mod services;
 pub mod shield;
 pub mod timers;
 pub mod tls;
+pub mod upgrade;
 pub mod web;
 pub mod wrap;
 
