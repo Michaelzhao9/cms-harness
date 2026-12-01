@@ -8,7 +8,7 @@
 // does the same for fetch() and XMLHttpRequest, and reports paths without the prefix.
 //
 // admin -> preview: {type:"hc:activate", n} {type:"hc:pick", on} {type:"hc:back"} {type:"hc:forward"} {type:"hc:mark-color", color}
-//                   {type:"hc:style", src, prop, value} {type:"hc:deselect"} {type:"hc:edit", src}
+//                   {type:"hc:style", src, prop, value} {type:"hc:deselect"} {type:"hc:edit", src} {type:"hc:scroll-back"}
 // preview -> admin: {type:"hc:ready", path, changes, canBack, canForward} {type:"hc:picked", items:[{path, selector, text, change}]}
 //                   {type:"hc:navigated", path, canBack, canForward}
 //                   {type:"hc:select", src, tag, text, rect, style, menu, own} {type:"hc:rect", rect} {type:"hc:deselect"} {type:"hc:text", src, text, was, field, next}
@@ -61,9 +61,32 @@
   else if (navType === "back_forward" && hist.stack[hist.i + 1] === here) hist.i += 1;
   else if (navType === "reload" && hist.stack[hist.i] === here) { /* same entry */ }
   else { hist.stack = hist.stack.slice(0, hist.i + 1); hist.stack.push(here); hist.i = hist.stack.length - 1; }
+  // Where the page shown before this one was scrolled to (noted below, a moment after each scroll). The note is
+  // taken out of what is kept: a page that is never scrolled is at its top.
+  const leftAt = hist.at;
+  delete hist.at;
   const save = () => { try { window.name = KEY + JSON.stringify(hist); } catch (e) { /* ignore */ } };
   save();
   const where = () => ({ path: path(), canBack: hist.i > 0, canForward: hist.i < hist.stack.length - 1 });
+  let scrollNoted = 0;
+  const noteScroll = () => {
+    clearTimeout(scrollNoted);
+    scrollNoted = setTimeout(() => { hist.at = { path: path(), x: scrollX, y: scrollY }; save(); }, 150);
+  };
+  // The admin loaded this same page again itself, after a change (hc:scroll-back): back to where it was scrolled
+  // to, at once, so the page looks as if it had never left. A page still loading its pictures may not be that
+  // long yet: once more when it is, unless the person has scrolled since.
+  const scrollBack = () => {
+    if (!leftAt || typeof leftAt.path !== "string" || leftAt.path.split("#")[0] !== path().split("#")[0]) return;
+    const go = () => scrollTo({ left: Number(leftAt.x) || 0, top: Number(leftAt.y) || 0, behavior: "instant" });
+    go();
+    hist.at = leftAt;
+    save();
+    const got = scrollY;
+    if (Math.abs(got - (Number(leftAt.y) || 0)) > 1 && document.readyState !== "complete") {
+      window.addEventListener("load", () => { if (Math.abs(scrollY - got) <= 1) go(); }, { once: true });
+    }
+  };
 
   // ---- markers ----
   const overlay = document.createElement("div");
@@ -707,6 +730,7 @@
       if (el) { el.scrollIntoView({ block: "nearest" }); select(el); startEdit(el); }
     }
     else if (m.type === "hc:place" && typeof m.src === "string") placeAt(m.src, Number(m.x) || 0, Number(m.y) || 0, Number(m.sx) || 0, Number(m.sy) || 0);
+    else if (m.type === "hc:scroll-back") scrollBack();
     else if (m.type === "hc:mark-color" && typeof m.color === "string" && CSS.supports("color", m.color)) {
       document.documentElement.style.setProperty("--mark", m.color);
     }
@@ -721,6 +745,7 @@
     document.documentElement.appendChild(overlay);
     window.addEventListener("scroll", () => redraw(true), true);
     window.addEventListener("resize", redraw);
+    window.addEventListener("scroll", noteScroll, { passive: true });
     if (document.body) new MutationObserver(redraw).observe(document.body, { childList: true, subtree: true, characterData: true });
     if (window.ResizeObserver) new ResizeObserver(redraw).observe(document.documentElement);
     draw();

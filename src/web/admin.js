@@ -913,10 +913,18 @@ function navTo(path) {
 
 // Loaded again without the `#…` of its address: set to the address it is already at with one, a browser only
 // scrolls and loads nothing, and the preview would go on showing what was there before the change.
+// The page comes back where it was scrolled to (`keepAt`: the preview is asked once it is ready), and the
+// preview dims a little until then (`reloading`, admin.css) so the swap is not a hard cut.
+let keepAt = null; // the address being loaded again
+const lit = () => stage?.classList.remove('reloading');
 function reloadFrames() {
+  const path = (page.path || stage?.dataset.path || '/').split('#')[0];
+  keepAt = path;
+  stage?.classList.add('reloading');
   for (const f of $$('[data-frame]')) {
-    const path = page.path || stage?.dataset.path || '/';
-    f.src = ((f.dataset.frame === 'live' ? liveBase : previewBase) + path).split('#')[0];
+    // Whatever comes back, even a page that cannot answer, ends the dimming.
+    f.addEventListener('load', lit, { once: true });
+    f.src = (f.dataset.frame === 'live' ? liveBase : previewBase) + path;
   }
 }
 
@@ -1163,6 +1171,10 @@ window.addEventListener('message', (e) => {
     setPage(m.path);
   } else if (m.type === 'hc:ready') {
     setPage(m.path);
+    lit();
+    // Loaded again by this page, the same page goes back where it was scrolled to; any other starts at its top.
+    if (keepAt != null && String(m.path).split('#')[0] === keepAt) post({ type: 'hc:scroll-back' });
+    keepAt = null;
     // Opening another page is a step on the line, unless the line itself (or a change being shown) brought it.
     const shown = walking || want != null;
     if (walking) {
