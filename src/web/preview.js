@@ -521,7 +521,9 @@
       drag = null;
       guides = [];
       document.documentElement.classList.remove("hc-dragging");
-      if (d.kind === "move") swallowNext();
+      // The click that ends any drag does nothing. The handles stay on the page now, so the one that ends a
+      // resize lands on a handle, which is no element: unswallowed, it would let the selection go.
+      swallowNext();
       const t = getT(d.el);
       const moved = t[0] !== d.t0[0] || t[1] !== d.t0[1];
       if (d.kind === "move" && moved) send({ type: "hc:move", src: d.el.dataset.hcSrc, x: t[0], y: t[1], from: d.t0 });
