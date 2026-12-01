@@ -67,6 +67,29 @@ impl System {
         Ok(held)
     }
 
+    /// Its own data's connection closed, and kept closed (nothing opens it again) until what this returns is
+    /// dropped: for whoever moves `app.db` from under it (a restore, a move). Taken after the system's writer, as
+    /// everywhere; one held by a run that waits for that writer is not waited for long: the caller is told to try
+    /// again instead.
+    pub fn close_app(&self) -> Result<MutexGuard<'_, Option<Connection>>, String> {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match self.app.try_lock() {
+                Ok(mut held) => {
+                    held.take();
+                    return Ok(held);
+                }
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    let mut held = e.into_inner();
+                    held.take();
+                    return Ok(held);
+                }
+                Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(std::sync::TryLockError::WouldBlock) => return Err(format!("系统“{}”自己的数据（app.db）一直有运行在用，这次没有动它：稍后再试。", self.name)),
+            }
+        }
+    }
+
     /// The system `name` over `conn`, with its files under `dir`, in the environment whose data folder is `home`.
     pub fn new(name: &str, home: PathBuf, dir: PathBuf, conn: Connection) -> System {
         // One for each core, four at least and eight at most: each is a connection the database keeps open, with a
@@ -543,6 +566,8 @@ pub fn convert(app: &App, name: &str, engine: &str) -> Result<Value, String> {
             crate::backup::remove_db(&file);
         }
     };
+    // Its own data (`app.db`) stays where it is: it is a SQLite file of its folder whichever engine the system is on
+    // (`appdata`).
     let saved = match crate::backup::save_system(app, &sys) {
         Ok(p) => p,
         Err(e) => {
@@ -586,8 +611,9 @@ pub fn convert(app: &App, name: &str, engine: &str) -> Result<Value, String> {
     Ok(json!({ "name": name, "engine": engine, "backup": saved.file_name().map(|f| f.to_string_lossy().into_owned()) }))
 }
 
-/// Deletes system `name` and everything in it, for good: its database, its uploads, its line in the ledger. A
-/// backup of it is taken first (`backup::save_system`), and nothing is deleted when that fails. `site` stays.
+/// Deletes system `name` and everything in it, for good: its database, its uploads, its own data (`app.db`, in its
+/// folder), its line in the ledger. A backup of it, its own data included, is taken first (`backup::save_system`),
+/// and nothing is deleted when that fails. `site` stays.
 pub fn delete(app: &App, name: &str) -> Result<Value, String> {
     if name == SITE {
         return Err("系统 site 不能删。".into());

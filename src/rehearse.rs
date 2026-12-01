@@ -545,7 +545,8 @@ impl Copy {
     /// Copies system `site`'s database: SQLite to a file in a folder of the data folder, Postgres to a schema
     /// beside the data in the same database, so that what only Postgres would trip over shows in the rehearsal;
     /// and the ledger into the same folder (`LEDGER_COPY`). What a run that never finished left behind goes
-    /// first. Uploaded files are not copied: the copy's pages name them and the rehearsal reads none.
+    /// first. Uploaded files are not copied: the copy's pages name them and the rehearsal reads none. Nor is a
+    /// system's own data (`app.db`): a rehearsal links scripts and runs none, and no version changes its tables.
     // ponytail: system `site` only: the pages a version is checked by are its pages. Copy every system if another
     // system's pages must pass the rehearsal too.
     fn make(app: &App) -> Result<Copy, String> {
@@ -854,7 +855,11 @@ fn save_before(conn: &Connection, data: &Path, version: &str, what: &str, stamp:
 }
 
 /// Saves the ledger and every system before the switch to `version` (decision 11 of the systems plan), each
-/// checked; uploaded files are not saved: a switch does not touch them. Returns where system `site`'s went.
+/// checked, and each system's own data (`app.db`) when it has some; uploaded files are not saved: a switch does not
+/// touch them. Returns where system `site`'s went.
+// ponytail: the own data is copied through a connection of its own (one state of the file), without taking it from
+// the runs that may still write it on a reader while the writers are held; hold `System::close_app` here too if a
+// switch must see it frozen.
 fn save_all_before(systems: &[(&str, &Connection)], ledger: &Connection, data: &Path, version: &str) -> Result<PathBuf, String> {
     let stamp: String = ledger.query_row("SELECT strftime('%Y%m%d-%H%M%S', 'now')", [], |r| r.get(0)).map_err(db)?;
     let mut site = None;
@@ -868,6 +873,11 @@ fn save_all_before(systems: &[(&str, &Connection)], ledger: &Connection, data: &
                 site = Some(path.clone());
             }
             made.push(path);
+            // Its own data beside it, when it has some (`appdata`): `…-app-<stamp>.db`, kept and let go with the rest.
+            let app = data.join("backups").join(format!("before-upgrade-{version}-{}app-{stamp}.db", if what.is_empty() { String::new() } else { format!("{what}-") }));
+            if crate::appdata::copy(data, name, &app).inspect_err(|_| crate::backup::remove_db(&app))? {
+                made.push(app);
+            }
         }
         Ok::<_, String>(())
     })();
@@ -1096,6 +1106,20 @@ mod tests {
             assert!(check_saved(&conn, &path).unwrap_err().contains("读不出来"));
             assert!(check_saved(&conn, &data.join("backups/none.db")).is_err());
         }
+    }
+
+    #[test]
+    fn a_switch_saves_each_system_s_own_data_too() {
+        let data = dir("own-data");
+        let all = databases();
+        let conn = &all[0];
+        crate::appdata::open(&data, "shop").unwrap().execute_batch("CREATE TABLE p(name TEXT); INSERT INTO p VALUES ('鼓');").unwrap();
+        save_all_before(&[("site", conn), ("shop", conn)], conn, &data, "0.6.0").unwrap();
+        let saved: Vec<String> = std::fs::read_dir(data.join("backups")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let own: Vec<&String> = saved.iter().filter(|n| n.contains("app-")).collect();
+        assert!(own.len() == 1 && own[0].starts_with("before-upgrade-0.6.0-system-shop-app-"), "site has none, shop's is saved: {saved:?}");
+        let rows: i64 = Connection::open(data.join("backups").join(own[0])).unwrap().query_row("SELECT count(*) FROM p", [], |r| r.get(0)).unwrap();
+        assert_eq!((rows, saved.len()), (1, 4), "{saved:?}");
     }
 
     #[test]

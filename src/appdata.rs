@@ -66,6 +66,8 @@ pub fn copy(home: &Path, name: &str, to: &Path) -> Result<bool, String> {
     }
     let c = Connection::open(&from).map_err(|e| format!("打不开系统 {name} 自己的数据：{e}"))?;
     let _ = std::fs::remove_file(to);
+    // The owner's alone, as every copy of a database the harness makes.
+    crate::store::private_file(to).map_err(|e| format!("复制系统 {name} 自己的数据失败：{e}"))?;
     c.execute("VACUUM INTO ?1", [to.to_string_lossy().as_ref()]).map_err(|e| format!("复制系统 {name} 自己的数据失败：{e}"))?;
     Ok(true)
 }
@@ -120,6 +122,34 @@ impl Drop for Draft {
             let _ = std::fs::remove_file(f);
         }
     }
+}
+
+/// Whether system `name`'s own data has tables of its own (beyond the migrations' record).
+pub fn has_tables(home: &Path, name: &str) -> Result<bool, String> {
+    let from = path(home, name);
+    if !from.exists() {
+        return Ok(false);
+    }
+    let tables = Connection::open(&from).and_then(|c| c.tables()).map_err(|e| format!("打不开系统 {name} 自己的数据：{e}"))?;
+    Ok(tables.iter().any(|t| !t.starts_with("_hc_") && !t.starts_with("sqlite_")))
+}
+
+/// Moves an `app.db` that no connection has open from `from` to `to`, with its log if one was left; whatever log was
+/// at `to` goes first, so it is never read into the file moved in.
+pub fn relocate(from: &Path, to: &Path) -> Result<(), String> {
+    let side = |p: &Path, s: &str| PathBuf::from(format!("{}{s}", p.display()));
+    for s in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(side(to, s));
+    }
+    if let Some(dir) = to.parent() {
+        crate::store::private_dir(dir).map_err(|e| format!("建不了 {}：{e}", dir.display()))?;
+    }
+    std::fs::rename(from, to).map_err(|e| format!("挪不动 {}：{e}", from.display()))?;
+    if side(from, "-wal").exists() {
+        std::fs::rename(side(from, "-wal"), side(to, "-wal")).map_err(|e| format!("挪不动 {}-wal：{e}", from.display()))?;
+    }
+    let _ = std::fs::remove_file(side(from, "-shm"));
+    Ok(())
 }
 
 /// How a script wants the answer of `sql(…)`.

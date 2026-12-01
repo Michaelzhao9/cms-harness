@@ -3,8 +3,13 @@
 //! accounts (with their sessions, devices, files and chat-app connections, its assistant), the collections only
 //! it uses with their records, history, search entries and the uploads they show, its timers and hand edits.
 //! Its address stays the same: an 端's name is one across the environment.
+//!
+//! A system's own data (`app.db`, `appdata`) is the whole system's: its tables are not any one 端's, so it is never
+//! split. When the system the 端 leaves has tables there, the move is refused, unless the 端 is that system's only
+//! front end (another system than `site`, whose site at `/` is one too): then the system's back end goes whole with
+//! it, `app.db` and the `_server/` files that make and answer it.
 
-use super::{create_with, take_out, System, Writer};
+use super::{create_with, take_out, System, Writer, SITE};
 use crate::db::{Connection, OptionalExtension, Value as Cell};
 use crate::ends::{self, End};
 use crate::reach;
@@ -57,7 +62,7 @@ pub fn move_end(app: &App, end: &str, to: &str, new_title: Option<&str>) -> Resu
 
 fn carry_over(app: &App, from: &System, target: &System, end: &str, back_up_target: bool) -> Result<Value, String> {
     // Refused on what is there now, before a backup is taken for nothing.
-    plan(&from.read(), &target.read(), end)?;
+    plan(from, target, &from.read(), &target.read(), end)?;
     let mut backups = vec![crate::backup::save_system(app, from)?];
     if back_up_target {
         backups.push(crate::backup::save_system(app, target)?);
@@ -71,15 +76,32 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, back_up_targ
         let t = target.conn();
         (from.conn(), t)
     };
-    let plan = plan(&s, &t, end)?;
-    let copied = copy_uploads(from, target, &s, &plan)?;
-    let done = carry(&s, &t, from, target, &plan);
+    let plan = plan(from, target, &s, &t, end)?;
+    // The own data goes as a file, closed on both sides (after the writers, as everywhere), before the rows: back
+    // where it was if they do not go.
+    let (own, theirs) = (crate::appdata::path(&from.home, &from.name), crate::appdata::path(&target.home, &target.name));
+    let closed = match plan.app {
+        true => Some((from.close_app()?, target.close_app()?)),
+        false => None,
+    };
+    if closed.is_some() {
+        crate::appdata::relocate(&own, &theirs).map_err(|e| format!("没有挪：{e}。两个系统都和之前一样。"))?;
+    }
+    let copied = copy_uploads(from, target, &s, &plan);
+    let done = copied.as_ref().map_err(String::clone).and_then(|_| carry(&s, &t, from, target, &plan));
     let Ok(counts) = done else {
-        for f in &copied {
+        for f in copied.iter().flatten() {
             let _ = std::fs::remove_file(f);
+        }
+        if closed.is_some() {
+            if let Err(e) = crate::appdata::relocate(&theirs, &own) {
+                eprintln!("系统“{}”自己的数据没能挪回去，在 {}：{e}", from.name, theirs.display());
+            }
         }
         return Err(format!("没有挪：{}。两个系统都和之前一样。", done.err().unwrap_or_default()));
     };
+    let copied = copied.unwrap_or_default();
+    drop(closed);
     drop((s, t));
     // A member's file is the member's: it went with them. (An upload of the back office may be shown elsewhere
     // too, and stays where it was as well.)
@@ -92,7 +114,7 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, back_up_targ
     target.cache.clear();
     Ok(json!({
         "end": end, "from": from.name, "to": target.name, "files": plan.files, "collections": plan.collections,
-        "records": counts.records, "members": counts.members, "uploads": copied.len(), "owners_cleared": counts.owners_cleared,
+        "records": counts.records, "members": counts.members, "uploads": copied.len(), "owners_cleared": counts.owners_cleared, "app_data": plan.app,
         "backups": backups.iter().filter_map(|p| p.file_name()).map(|f| f.to_string_lossy().into_owned()).collect::<Vec<_>>(),
     }))
 }
@@ -100,8 +122,10 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, back_up_targ
 /// What a move takes, or why it cannot be made.
 struct Plan {
     end: String,
-    /// The `LIKE` pattern of its folder's paths.
-    folder: String,
+    /// The `LIKE` patterns of the paths that go: its folder's, and `_server/`'s with the own data.
+    folders: Vec<String>,
+    /// The system's own data (`app.db`) and back end go with it.
+    app: bool,
     files: usize,
     collections: Vec<String>,
     views: Vec<String>,
@@ -109,7 +133,7 @@ struct Plan {
     member_files: Vec<String>,
 }
 
-fn plan(s: &Connection, t: &Connection, end: &str) -> Result<Plan, String> {
+fn plan(from: &System, target: &System, s: &Connection, t: &Connection, end: &str) -> Result<Plan, String> {
     let entries: Vec<End> = ends::load(s, true).into_iter().chain(ends::load(s, false)).collect();
     // Its accounts go with it, so they must be its own, and nobody else's.
     if let Some(e) = entries.iter().find(|e| e.name == end && e.accounts.is_some()) {
@@ -125,11 +149,28 @@ fn plan(s: &Connection, t: &Connection, end: &str) -> Result<Plan, String> {
     if ends::load(t, true).iter().chain(&ends::load(t, false)).any(|e| e.name == end) {
         return Err(format!("要去的系统里已经有叫“{end}”的端了。"));
     }
-    let folder = format!("{}/%", end.replace('_', "\\_"));
+    // The own data is the whole system's: it goes whole with the system's only front end, or the move is refused.
+    let app = crate::appdata::has_tables(&from.home, &from.name)?;
+    if app {
+        let only = from.name != SITE && entries.iter().all(|e| e.name == end);
+        if !only {
+            return Err(format!("系统“{}”有自己的数据（app.db 里的表），那是整个系统的，拆不开：只有系统里唯一的端才能挪走，并且带着它和后端（_server/）一起走。", from.name));
+        }
+        if crate::appdata::has_tables(&target.home, &target.name)? {
+            return Err(format!("要去的系统“{}”也有自己的数据（app.db 里的表），两份合不到一起：挪进一个新系统（new_title 写它的标题）。", target.name));
+        }
+    }
+    let mut folders = vec![format!("{}/%", end.replace('_', "\\_"))];
+    if app {
+        folders.push(format!("{}/%", crate::appdata::SERVER.replace('_', "\\_")));
+    }
     let count = |c: &Connection, sql: &str, args: Vec<Cell>| c.query_row(sql, args, |r| r.get::<_, i64>(0)).map_err(db);
-    let files = count(s, "SELECT count(*) FROM site_files WHERE path LIKE ?1 ESCAPE '\\'", vec![Cell::Text(folder.clone())])?;
-    if count(t, "SELECT count(*) FROM site_files WHERE path LIKE ?1 ESCAPE '\\'", vec![Cell::Text(folder.clone())])? > 0 {
-        return Err(format!("要去的系统里已经有 {end}/ 下面的文件了，没有动它们：先删掉那些文件再挪。"));
+    let mut args = vec![];
+    let files = count(s, &format!("SELECT count(*) FROM site_files WHERE {}", in_folders(&folders, &mut args)), args)?;
+    for (folder, name) in folders.iter().zip([end, crate::appdata::SERVER]) {
+        if count(t, "SELECT count(*) FROM site_files WHERE path LIKE ?1 ESCAPE '\\'", vec![Cell::Text(folder.clone())])? > 0 {
+            return Err(format!("要去的系统里已经有 {name}/ 下面的文件了，没有动它们：先删掉那些文件再挪。"));
+        }
     }
 
     // The collections its files use. One also used by another 端 (or the site) would be split: refused, with who.
@@ -200,12 +241,29 @@ fn plan(s: &Connection, t: &Connection, end: &str) -> Result<Plan, String> {
     }
     // Its timers, by name.
     let timers = |c: &Connection| crate::timers::load(c, true).into_iter().chain(crate::timers::load(c, false)).map(|t| (t.name, t.path)).collect::<Vec<_>>();
-    let mine: BTreeSet<String> = timers(s).into_iter().filter(|(_, p)| in_folder(end, p)).map(|(n, _)| n).collect();
+    let mine: BTreeSet<String> = timers(s).into_iter().filter(|(_, p)| goes(end, app, p)).map(|(n, _)| n).collect();
     if let Some((n, _)) = timers(t).into_iter().find(|(n, _)| mine.contains(n)) {
         return Err(format!("要去的系统里已经有叫“{n}”的定时任务了：先改掉一边的名字再挪。"));
     }
     let member_files = column(s, "SELECT name FROM member_files WHERE member_id IN (SELECT id FROM members WHERE surface = ?1)", vec![Cell::Text(end.into())])?;
-    Ok(Plan { end: end.to_string(), folder, files: files as usize, collections, views, member_files })
+    Ok(Plan { end: end.to_string(), folders, app, files: files as usize, collections, views, member_files })
+}
+
+/// Whether a function's address goes with 端 `end`: in its folder, or in `_server/` when the back end goes too.
+fn goes(end: &str, app: bool, path: &str) -> bool {
+    in_folder(end, path) || (app && in_folder(crate::appdata::SERVER, path))
+}
+
+/// `path` in one of `folders` (`LIKE` patterns), numbered on from the `args` there are.
+fn in_folders(folders: &[String], args: &mut Vec<Cell>) -> String {
+    let each: Vec<String> = folders
+        .iter()
+        .map(|f| {
+            args.push(Cell::Text(f.clone()));
+            format!("path LIKE ?{} ESCAPE '\\'", args.len())
+        })
+        .collect();
+    format!("({})", each.join(" OR "))
 }
 
 /// Whether a function's address (`/shop/_fn/x`) is in 端 `end`'s folder.
@@ -260,19 +318,19 @@ fn carry(s: &Connection, t: &Connection, from: &System, target: &System, plan: &
     let ts = t.unchecked_transaction().map_err(db)?;
     let ss = s.unchecked_transaction().map_err(db)?;
     let end = Cell::Text(plan.end.clone());
-    let folder = Cell::Text(plan.folder.clone());
     // Each table and which of its rows go: (table, condition, its arguments, whether its `id` is kept).
     let mut args = vec![];
     let coll = within(&plan.collections, &mut args);
     let by_coll = (coll, args);
     let mut named: Vec<String> = plan.collections.iter().map(|c| format!("collection:{c}")).collect();
     named.extend(plan.views.iter().map(|v| format!("view:{v}")));
-    let mut vargs = vec![folder.clone()];
+    let mut vargs = vec![];
+    let in_files = in_folders(&plan.folders, &mut vargs);
     let vlist = within(&plan.collections, &mut vargs);
     let nlist = within(&named, &mut vargs);
-    let versions = format!(
-        "target IN (SELECT 'record:' || id FROM records WHERE collection IN ({vlist})) OR target IN (SELECT 'file:' || path FROM site_files WHERE path LIKE ?1 ESCAPE '\\') OR target IN ({nlist})"
-    );
+    let versions = format!("target IN (SELECT 'record:' || id FROM records WHERE collection IN ({vlist})) OR target IN (SELECT 'file:' || path FROM site_files WHERE {in_files}) OR target IN ({nlist})");
+    let mut fargs = vec![];
+    let files = in_folders(&plan.folders, &mut fargs);
     let mut vw = vec![];
     let views = within(&plan.views, &mut vw);
     let mine = "SELECT id FROM members WHERE surface = ?1";
@@ -289,7 +347,7 @@ fn carry(s: &Connection, t: &Connection, from: &System, target: &System, plan: &
         ("records", format!("collection IN ({})", by_coll.0), by_coll.1.clone(), true),
         ("file_uses", format!("record IN (SELECT id FROM records WHERE collection IN ({}))", by_coll.0), by_coll.1.clone(), true),
         ("url_history", format!("collection IN ({})", by_coll.0), by_coll.1.clone(), true),
-        ("site_files", "path LIKE ?1 ESCAPE '\\'".into(), vec![folder.clone()], true),
+        ("site_files", files, fargs, true),
     ];
     // Upload addresses are the system's own (`System::upload_url`): those in what moves are made the new one's.
     let rebased = |cols: &[String], row: &mut [Cell], which: &[&str]| {
@@ -350,7 +408,7 @@ fn carry(s: &Connection, t: &Connection, from: &System, target: &System, plan: &
     // (member login, the scripts it may load) is brought where the other system has none of it.
     let end_name = plan.end.clone();
     move_option(&ss, &ts, ends::KEY, &|doc| part_list(doc, &|e| e["name"] == end_name.as_str()), put_list)?;
-    move_option(&ss, &ts, crate::timers::KEY, &|doc| part_list(doc, &|t| t["path"].as_str().is_some_and(|p| in_folder(&end_name, p))), put_list)?;
+    move_option(&ss, &ts, crate::timers::KEY, &|doc| part_list(doc, &|t| t["path"].as_str().is_some_and(|p| goes(&end_name, plan.app, p))), put_list)?;
     let records: BTreeSet<i64> = column(&ts, &format!("SELECT id FROM records WHERE collection IN ({})", by_coll.0), by_coll.1.clone())?.into_iter().collect();
     let edited = |key: &str| {
         let path = key.rsplit_once('#').map_or(key, |(p, _)| p);
@@ -418,7 +476,8 @@ fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan) -> 
     for (p, d) in rows(s, &format!("SELECT published, draft FROM records WHERE collection IN ({coll})"), args, |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)))? {
         texts.extend([p, d]);
     }
-    let files = rows(s, "SELECT path, published, draft FROM site_files WHERE path LIKE ?1 ESCAPE '\\'", vec![Cell::Text(plan.folder.clone())], |r| {
+    let mut fargs = vec![];
+    let files = rows(s, &format!("SELECT path, published, draft FROM site_files WHERE {}", in_folders(&plan.folders, &mut fargs)), fargs, |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
     })?;
     for (path, p, d) in files {

@@ -5,7 +5,8 @@
 //! other: SQLite writes a consistent copy of itself (`VACUUM INTO`), Postgres is copied into a new SQLite file
 //! (`convert`). A backup from before systems (`harness.db`, everything in one database) restores too, as system
 //! `site` and the ledger: its ledger is taken out as an environment's is at its first start of this version
-//! (`store::convert_old`). Restoring checks the archive first, keeps a backup of what it replaces under
+//! (`store::convert_old`). Each system's own data (`systems/<name>/app.db`, `appdata`) goes with it when it has some,
+//! copied as SQLite copies itself; an archive without it (an older one) restores as well. Restoring checks the archive first, keeps a backup of what it replaces under
 //! `<data>/backups/`, then puts the databases in: SQLite swaps the files, Postgres takes its rows in one
 //! transaction.
 
@@ -22,6 +23,11 @@ const OLD: &str = "harness.db";
 /// Where system `name`'s database is in an archive.
 fn db_entry(name: &str) -> String {
     format!("systems/{name}/data.db")
+}
+
+/// Where system `name`'s own data (`appdata`) is in an archive.
+fn app_entry(name: &str) -> String {
+    format!("systems/{name}/app.db")
 }
 
 /// Where system `name`'s uploads are in an archive: `site`'s where they always were.
@@ -41,7 +47,8 @@ pub struct Part<'a> {
     pub uploads: PathBuf,
 }
 
-/// Writes an archive to `out`: the `ledger` when there is one (a whole backup), and each of `parts`.
+/// Writes an archive to `out`: the `ledger` when there is one (a whole backup), and each of `parts` with its own
+/// data (`appdata`, in the environment whose data folder is `data_dir`) when it has some.
 pub fn write(ledger: Option<&Connection>, parts: &[Part], data_dir: &Path, out: impl Write + Seek) -> Result<(), String> {
     let mut dbs: Vec<(String, PathBuf)> = vec![];
     let result = (|| {
@@ -53,6 +60,11 @@ pub fn write(ledger: Option<&Connection>, parts: &[Part], data_dir: &Path, out: 
             let tmp = data_dir.join(format!(".backup-{}.db", rand_suffix()));
             dbs.push((db_entry(p.name), tmp.clone()));
             save_db(p.conn, &tmp)?;
+            let app = data_dir.join(format!(".backup-{}.db", rand_suffix()));
+            dbs.push((app_entry(p.name), app.clone()));
+            if !crate::appdata::copy(data_dir, p.name, &app)? {
+                dbs.pop();
+            }
         }
         let uploads: Vec<(String, PathBuf)> = parts.iter().map(|p| (uploads_entry(p.name), p.uploads.clone())).collect();
         let systems: Vec<serde_json::Value> = parts.iter().map(|p| serde_json::json!({ "name": p.name, "title": p.title })).collect();
@@ -248,11 +260,18 @@ fn chrono_now() -> String {
 pub struct Unpacked {
     ledger: Option<PathBuf>,
     systems: Vec<(String, String, PathBuf)>,
+    /// The own data (`appdata`) of those systems of it that have some, by name.
+    apps: Vec<(String, PathBuf)>,
 }
 
 impl Unpacked {
     fn remove(&self) {
-        self.ledger.iter().chain(self.systems.iter().map(|(_, _, f)| f)).for_each(|f| remove_db(f));
+        self.ledger.iter().chain(self.systems.iter().map(|(_, _, f)| f)).chain(self.apps.iter().map(|(_, f)| f)).for_each(|f| remove_db(f));
+    }
+
+    /// The archive's own data of system `name`, if it has some.
+    fn app(&self, name: &str) -> Option<&Path> {
+        self.apps.iter().find(|(n, _)| n == name).map(|(_, f)| f.as_path())
     }
 }
 
@@ -261,21 +280,32 @@ fn system_named(name: &str) -> bool {
     name == SITE || crate::systems::check_name(name).is_ok()
 }
 
-/// What an entry of an archive is: (a database, of which system: `None` the ledger), else (an upload, of which
-/// system, its name under that system's uploads). `None`: nothing of ours.
-#[allow(clippy::type_complexity)]
-fn entry(name: &str) -> Option<(Option<Option<String>>, Option<(String, String)>)> {
+/// What an entry of an archive is.
+#[derive(Debug, PartialEq)]
+enum Entry {
+    /// The manifest, a folder.
+    Other,
+    /// A database, of which system: `None` the ledger.
+    Db(Option<String>),
+    /// A system's own data (`appdata`).
+    App(String),
+    /// An upload: of which system, its name under that system's uploads.
+    Upload(String, String),
+}
+
+/// What an entry of an archive is; `None`: nothing of ours.
+fn entry(name: &str) -> Option<Entry> {
     if name == LEDGER {
-        return Some((Some(None), None));
+        return Some(Entry::Db(None));
     }
     if name == OLD {
-        return Some((Some(Some(SITE.into())), None));
+        return Some(Entry::Db(Some(SITE.into())));
     }
     if ["backup.json", "uploads/", "systems/"].contains(&name) {
-        return Some((None, None));
+        return Some(Entry::Other);
     }
     if let Some(u) = name.strip_prefix("uploads/") {
-        return kept_name(u).then(|| (None, Some((SITE.into(), u.to_string()))));
+        return kept_name(u).then(|| Entry::Upload(SITE.into(), u.to_string()));
     }
     let rest = name.strip_prefix("systems/")?;
     let (sys, rest) = rest.split_once('/')?;
@@ -283,9 +313,10 @@ fn entry(name: &str) -> Option<(Option<Option<String>>, Option<(String, String)>
         return None;
     }
     match rest {
-        "" | "uploads/" => Some((None, None)),
-        "data.db" => Some((Some(Some(sys.into())), None)),
-        _ => rest.strip_prefix("uploads/").filter(|u| kept_name(u) && sys != SITE).map(|u| (None, Some((sys.into(), u.to_string())))),
+        "" | "uploads/" => Some(Entry::Other),
+        "data.db" => Some(Entry::Db(Some(sys.into()))),
+        "app.db" => Some(Entry::App(sys.into())),
+        _ => rest.strip_prefix("uploads/").filter(|u| kept_name(u) && sys != SITE).map(|u| Entry::Upload(sys.into(), u.to_string())),
     }
 }
 
@@ -306,18 +337,17 @@ pub fn unpack(bytes: &[u8], data_dir: &Path, only: Option<&str>) -> Result<Unpac
     // (entry, of which system: `None` the ledger)
     let mut dbs: Vec<(String, Option<String>)> = vec![];
     let mut upload_names: Vec<(String, String, String)> = vec![];
+    let mut apps: Vec<String> = vec![];
     for i in 0..zip.len() {
         let f = zip.by_index_raw(i).map_err(|e| bad(&e))?;
         total = total.saturating_add(f.size());
         let name = f.name().map_err(|e| bad(&e))?.to_string();
-        let Some((db, upload)) = entry(&name) else {
-            return Err(format!("备份里有不认识的文件“{name}”：这不是 CMS Harness 导出的备份。"));
-        };
-        if let Some(of) = db {
-            dbs.push((name.clone(), of));
-        }
-        if let Some((sys, u)) = upload {
-            upload_names.push((name.clone(), sys, u));
+        match entry(&name) {
+            None => return Err(format!("备份里有不认识的文件“{name}”：这不是 CMS Harness 导出的备份。")),
+            Some(Entry::Other) => {}
+            Some(Entry::Db(of)) => dbs.push((name.clone(), of)),
+            Some(Entry::App(sys)) => apps.push(sys),
+            Some(Entry::Upload(sys, u)) => upload_names.push((name.clone(), sys, u)),
         }
     }
     let old = dbs.iter().any(|(n, _)| n == OLD);
@@ -354,7 +384,7 @@ pub fn unpack(bytes: &[u8], data_dir: &Path, only: Option<&str>) -> Result<Unpac
         (Some(sys), Some(of)) => sys == of,
         (Some(_), None) => false,
     };
-    let mut unpacked = Unpacked { ledger: None, systems: vec![] };
+    let mut unpacked = Unpacked { ledger: None, systems: vec![], apps: vec![] };
     for (_, of) in dbs.iter().filter(|(_, of)| wanted(of)) {
         match of {
             None => unpacked.ledger = Some(crate::store::ledger_file(data_dir).with_extension(&suffix)),
@@ -366,6 +396,9 @@ pub fn unpack(bytes: &[u8], data_dir: &Path, only: Option<&str>) -> Result<Unpac
                 }
                 let title = titles.iter().find(|(n, _)| n == sys).map_or_else(|| sys.clone(), |(_, t)| t.clone());
                 unpacked.systems.push((sys.clone(), title, file.with_extension(&suffix)));
+                if apps.contains(sys) {
+                    unpacked.apps.push((sys.clone(), crate::appdata::path(data_dir, sys).with_extension(&suffix)));
+                }
             }
         }
     }
@@ -409,6 +442,10 @@ pub fn unpack(bytes: &[u8], data_dir: &Path, only: Option<&str>) -> Result<Unpac
         }
         for (_, _, to) in &unpacked.systems {
             crate::store::open(&to.to_string_lossy()).map_err(|e| unreadable(&e))?.checkpoint().map_err(|e| e.to_string())?;
+        }
+        for (sys, to) in &unpacked.apps {
+            write(&mut zip, &app_entry(sys), to)?;
+            Connection::open(to).and_then(|c| c.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))).map_err(|e| unreadable(&e))?;
         }
         Ok(())
     })();
@@ -468,6 +505,23 @@ fn put(conn: &mut Connection, from: &Path, sqlite: bool, saved: &Path, ledger: b
     swapped
 }
 
+/// System `name`'s own data as the archive has it (`from`), with no connection open on it: what is there now is set
+/// aside as `app.db.before-restore-<time>` beside it (never deleted), then the archive's is moved in. An archive
+/// without one (an older one, or of a system that had none) leaves none there: the data and the back end restored
+/// are of one moment, and the published migrations make its tables again, empty, when it is next used.
+fn put_app(home: &Path, name: &str, from: Option<&Path>) -> Result<(), String> {
+    let at = crate::appdata::path(home, name);
+    if at.exists() {
+        let stamp = chrono_now().replace(':', "-");
+        let mut aside = at.with_file_name(format!("app.db.before-restore-{stamp}"));
+        if aside.exists() {
+            aside = at.with_file_name(format!("app.db.before-restore-{stamp}-{}", rand_suffix()));
+        }
+        crate::appdata::relocate(&at, &aside).map_err(|e| format!("系统“{name}”自己的数据没能放到一边：{e}"))?;
+    }
+    from.map_or(Ok(()), |f| crate::appdata::relocate(f, &at).map_err(|e| format!("换上系统“{name}”备份里自己的数据失败：{e}")))
+}
+
 /// A backup of the ledger and these systems as they are now, before a restore replaces them:
 /// `<data>/backups/<name>-<time>.zip`.
 fn before_restore(app: &crate::App, name: &str, titles: &[(String, String)], ledger: Option<&Connection>, held: &[(&crate::System, &Connection)]) -> Result<PathBuf, String> {
@@ -507,7 +561,8 @@ fn settle(sys: Option<&crate::System>, conn: &Connection, data_dir: &Path, went_
 /// the files and reopens them; Postgres: one transaction each, which readers see all of or none of). Each system
 /// of the archive goes into the system of its name, kept where it is now; one the harness does not hold is made,
 /// a SQLite file of its own; one the harness holds and the archive does not is taken out of it (its data stays
-/// where it was, and in the backup taken before). Returns where the backup of the old environment went.
+/// where it was, and in the backup taken before). Each restored system's own data is put back as the archive has
+/// it (`put_app`). Returns where the backup of the old environment went.
 pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
     let systems = app.systems();
     let in_memory = |conn: &Connection| conn.path() == Some("");
@@ -531,6 +586,17 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
     let _closed: Vec<Option<crate::Paused>> = systems.iter().zip(&sqlite).map(|(s, sqlite)| sqlite.then(|| s.pause_readers())).collect();
     let _closed_ledger = app.ledger().pause_readers();
     let mut held: Vec<crate::Writer> = systems.iter().map(|s| s.conn()).collect();
+    // Their own data closed too, each after its writer and before the ledger's, before anything changes: it is
+    // moved from under them.
+    let restored = |s: &crate::System| unpacked.systems.iter().any(|(n, _, _)| *n == s.name);
+    let closed_apps: Result<Vec<_>, String> = systems.iter().filter(|s| restored(s)).map(|s| s.close_app()).collect();
+    let _closed_apps = match closed_apps {
+        Ok(c) => c,
+        Err(e) => {
+            unpacked.remove();
+            return Err(e);
+        }
+    };
     let mut ledger = app.ledger().conn();
     let went_to: Vec<Vec<(String, String)>> = held.iter().map(|c| crate::services::hosts(c)).collect();
     let pairs: Vec<(&crate::System, &Connection)> = systems.iter().zip(&held).map(|(s, c)| (&**s, &**c)).collect();
@@ -556,7 +622,9 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
             break;
         }
     }
-    let ledger_in = done.and_then(|()| put(&mut ledger, &ledger_file, true, &saved, true));
+    let ledger_in = done
+        .and_then(|()| put(&mut ledger, &ledger_file, true, &saved, true))
+        .and_then(|()| unpacked.systems.iter().try_for_each(|(name, _, _)| put_app(&app.data_dir, name, unpacked.app(name))));
     unpacked.remove();
     ledger_in?;
     // The ledger lists the systems there are now, each where it is kept: a held one where it was, a new one in its file.
@@ -614,7 +682,9 @@ pub fn restore_system_live(app: &crate::App, name: &str, bytes: &[u8]) -> Result
         }
         let unpacked = unpack(bytes, &app.data_dir, Some(name))?;
         let (_, title, file) = &unpacked.systems[0];
-        let opened = swap_file(file, &at).and_then(|()| crate::store::open(&at.to_string_lossy()).map_err(|e| format!("打开恢复后的数据库失败：{e}")));
+        let opened = swap_file(file, &at)
+            .and_then(|()| put_app(&app.data_dir, name, unpacked.app(name)))
+            .and_then(|()| crate::store::open(&at.to_string_lossy()).map_err(|e| format!("打开恢复后的数据库失败：{e}")));
         unpacked.remove();
         let conn = opened?;
         settle(None, &conn, &app.data_dir, &[])?;
@@ -633,6 +703,13 @@ pub fn restore_system_live(app: &crate::App, name: &str, bytes: &[u8]) -> Result
     let sqlite = sys.conn().engine() == Engine::Sqlite;
     let _closed = sqlite.then(|| sys.pause_readers());
     let mut conn = sys.conn();
+    let _closed_app = match sys.close_app() {
+        Ok(c) => c,
+        Err(e) => {
+            unpacked.remove();
+            return Err(e);
+        }
+    };
     let went_to = crate::services::hosts(&conn);
     let saved = match before_restore(app, &format!("before-restore-{name}"), &titles, None, &[(&sys, &conn)]) {
         Ok(p) => p,
@@ -641,7 +718,7 @@ pub fn restore_system_live(app: &crate::App, name: &str, bytes: &[u8]) -> Result
             return Err(e);
         }
     };
-    let put_in = put(&mut conn, &unpacked.systems[0].2, sqlite, &saved, false);
+    let put_in = put(&mut conn, &unpacked.systems[0].2, sqlite, &saved, false).and_then(|()| put_app(&app.data_dir, name, unpacked.app(name)));
     unpacked.remove();
     put_in?;
     settle(Some(&sys), &conn, &app.data_dir, &went_to)?;
