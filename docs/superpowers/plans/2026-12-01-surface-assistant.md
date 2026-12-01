@@ -37,6 +37,10 @@
 12. **A member's connection ends** when the member is turned off, moved to another surface, given a new password, or gone (the worker finds out at its next poll, a message meanwhile is refused at the turn), and at a restore, as an admin's does.
 13. **Tool names** are `read_<function>` / `change_<function>`, the function's path under `_fn` with `/` written `__`; a clash or an over-long name gets a number.
 
+14. **Markdown** (spec, commit after fed1cc5): each assistant message carries `html` = `render::reply_html(text)`; every WeChat answer, admins' and members', goes out through the new `render::reply_plain`. `streaming` stays raw.
+15. **The shape the first client reads** (relayed by the starting session): `messages` hold only user and assistant lines (the calls are `steps`, each with `after`); `pending.function` and a step's `function` name the file (`shelf/_fn/books`); the WeChat state is one of `none`, `waiting`, `code`, `connected`, with `say` and `since`, the finer stage in `stage`. Events stay unnamed `message` events carrying the whole state (the client listens to those too).
+16. **An admin with only some surfaces gives a public https model address** (found by a security review): the page echoes what the address answered, and such an admin does not set the environment's own model, so the address must not reach this machine or a private network. Whole-environment admins may point it anywhere, as with the environment's own model setting.
+
 ## File Structure
 
 | File | Responsibility |
