@@ -1950,3 +1950,19 @@ versions/state.json 写不进去：{}	versions/state.json could not be written: 
 保存角色失败：{}	Could not save the role: {}
 “{}”是编辑：账号由管理员来管。	“{}” is an editor: accounts are managed by admins.
 最高管理员的密码只能由他自己改。	Only a top admin changes their own password.
+AI 助理	AI assistant
+已保存，这个端的 AI 助理打开了。	Saved. This surface's AI assistant is on.
+已关掉。	Turned off.
+关掉	Turn off
+这个端准备好了没有	Whether this surface is ready
+函数	Functions
+页面	Pages
+好了	Ready
+还没有	Not yet
+这个端还没有函数	This surface has no functions yet
+{} 个函数里有 {} 个写了助理能做什么	Of {} functions, {} say what the assistant may do
+页面里接上了对话框	Its pages call the assistant
+页面里还没有接对话框	Its pages do not call the assistant yet
+请填型号。	Fill in the model's name.
+用这三项试了一次，没有成功：{}	Tried once with these three and it did not work: {}
+等了 {} 秒，这个地址没有回答：请检查接口地址。	Waited {} seconds and this address did not answer: check the address.

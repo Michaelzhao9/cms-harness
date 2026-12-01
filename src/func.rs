@@ -1187,9 +1187,35 @@ pub fn compute(script: &str, records: &[Value]) -> Result<Vec<Value>, String> {
 /// drafts or from what is published), and its handler is not called. Nothing is read or written meanwhile: a data
 /// call made while the file loads is refused.
 pub fn declared(conn: &Connection, mode: Mode, name: &str, source: &str, export: &str) -> Result<Value, String> {
+    use sha2::{Digest, Sha256};
     let made = prepared(name, source)?;
     let mut modules = gather(conn, mode, name, &made.imports, None)?;
     modules.push((name.to_string(), made.js.to_string()));
+    // Worked out once for each content the file and what it imports have had: a surface's declarations are asked
+    // for at every turn of every member's assistant, and they change only when something is published.
+    // ponytail: emptied whole at `MAX_DECLARED`; an LRU if a site ever has more declarations than that.
+    const MAX_DECLARED: usize = 2000;
+    type Kept = std::collections::HashMap<[u8; 32], Result<Value, String>>;
+    static KEPT: std::sync::LazyLock<std::sync::Mutex<Kept>> = std::sync::LazyLock::new(Default::default);
+    let mut hash = Sha256::new().chain_update(export).chain_update([0]);
+    for (file, js) in &modules {
+        hash = hash.chain_update(file).chain_update([0]).chain_update(js).chain_update([0]);
+    }
+    let key: [u8; 32] = hash.finalize().into();
+    if let Some(hit) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
+    let out = evaluate(name, modules, export);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.len() >= MAX_DECLARED {
+        kept.clear();
+    }
+    kept.insert(key, out.clone());
+    out
+}
+
+/// `declared`, once the file and what it imports are in hand (the file itself last among `modules`).
+fn evaluate(name: &str, modules: Vec<(String, String)>, export: &str) -> Result<Value, String> {
     // A file of its own beside the function, so that `./` in it means the function's folder.
     let (dir, file) = name.rsplit_once('/').map_or(("", name), |(dir, file)| (dir, file));
     let asker = format!("{dir}{}__hc_declared.js", if dir.is_empty() { "" } else { "/" });

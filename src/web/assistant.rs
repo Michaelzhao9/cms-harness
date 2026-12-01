@@ -60,12 +60,12 @@ fn asking(app: &App, headers: &HeaderMap, ip: &str) -> Result<Who, (StatusCode, 
 
 type Seen = Option<Extension<super::Visitor>>;
 
-async fn who(app: &Shared, headers: &HeaderMap, visitor: Seen) -> Result<Who, Response> {
+async fn who(app: &Shared, headers: &HeaderMap, visitor: Seen) -> Result<Who, Box<Response>> {
     let (a, h, ip) = (app.clone(), headers.clone(), visitor.map(|Extension(v)| v.0).unwrap_or_default());
     match tokio::task::spawn_blocking(move || asking(&a, &h, &ip)).await {
         Ok(Ok(who)) => Ok(who),
-        Ok(Err((status, why))) => Err(refuse(status, why)),
-        Err(e) => Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())),
+        Ok(Err((status, why))) => Err(Box::new(refuse(status, why))),
+        Err(e) => Err(Box::new(refuse(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))),
     }
 }
 
@@ -80,7 +80,7 @@ fn seen(app: &Shared, who: &Who) -> Value {
 pub async fn state(State(app): State<Shared>, visitor: Seen, headers: HeaderMap) -> Response {
     match who(&app, &headers, visitor).await {
         Ok(who) => fine(tokio::task::spawn_blocking(move || seen(&app, &who)).await.unwrap_or(Value::Null)),
-        Err(refused) => refused,
+        Err(refused) => *refused,
     }
 }
 
@@ -89,7 +89,7 @@ pub async fn state(State(app): State<Shared>, visitor: Seen, headers: HeaderMap)
 pub async fn say(State(app): State<Shared>, visitor: Seen, headers: HeaderMap, req: Request) -> Response {
     let who = match who(&app, &headers, visitor).await {
         Ok(who) => who,
-        Err(refused) => return refused,
+        Err(refused) => return *refused,
     };
     let json = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("application/json"));
     let (text, files) = if json {
@@ -114,7 +114,7 @@ pub async fn say(State(app): State<Shared>, visitor: Seen, headers: HeaderMap, r
 pub async fn decide(State(app): State<Shared>, visitor: Seen, headers: HeaderMap, Path((what, id)): Path<(String, String)>) -> Response {
     let who = match who(&app, &headers, visitor).await {
         Ok(who) => who,
-        Err(refused) => return refused,
+        Err(refused) => return *refused,
     };
     let done = match what.as_str() {
         "approve" => assistant::approve(&app, &who, &id),
@@ -131,7 +131,7 @@ pub async fn decide(State(app): State<Shared>, visitor: Seen, headers: HeaderMap
 pub async fn act(State(app): State<Shared>, visitor: Seen, headers: HeaderMap, Path(what): Path<String>) -> Response {
     let who = match who(&app, &headers, visitor).await {
         Ok(who) => who,
-        Err(refused) => return refused,
+        Err(refused) => return *refused,
     };
     match what.as_str() {
         "stop" => fine(json!({ "ok": true, "stopped": assistant::stop(&app, &who.key) })),
@@ -150,7 +150,7 @@ pub async fn events(State(app): State<Shared>, visitor: Seen, headers: HeaderMap
     use axum::response::sse::{Event, KeepAlive, Sse};
     let who = match who(&app, &headers, visitor).await {
         Ok(who) => who,
-        Err(refused) => return refused,
+        Err(refused) => return *refused,
     };
     let parse = |s: &str| s.split_once('-').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
     let since = q.iter().find(|(k, _)| k == "since").map(|(_, v)| v.as_str());
@@ -186,7 +186,7 @@ pub async fn events(State(app): State<Shared>, visitor: Seen, headers: HeaderMap
 pub async fn weixin_state(State(app): State<Shared>, visitor: Seen, headers: HeaderMap) -> Response {
     match who(&app, &headers, visitor).await {
         Ok(who) => fine(tokio::task::spawn_blocking(move || assistant::weixin::state(&app, who.member)).await.unwrap_or(Value::Null)),
-        Err(refused) => refused,
+        Err(refused) => *refused,
     }
 }
 
@@ -196,7 +196,7 @@ pub async fn weixin_state(State(app): State<Shared>, visitor: Seen, headers: Hea
 pub async fn weixin_start(State(app): State<Shared>, visitor: Seen, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     let who = match who(&app, &headers, visitor).await {
         Ok(who) => who,
-        Err(refused) => return refused,
+        Err(refused) => return *refused,
     };
     let digits = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["digits"].as_str().map(|d| d.trim().to_string())).filter(|d| !d.is_empty());
     match digits {
@@ -218,7 +218,7 @@ pub async fn weixin_start(State(app): State<Shared>, visitor: Seen, headers: Hea
 pub async fn weixin_end(State(app): State<Shared>, visitor: Seen, headers: HeaderMap) -> Response {
     match who(&app, &headers, visitor).await {
         Ok(who) => fine(json!({ "ok": true, "disconnected": tokio::task::spawn_blocking(move || assistant::weixin::disconnect(&app, who.member)).await.unwrap_or(false) })),
-        Err(refused) => refused,
+        Err(refused) => *refused,
     }
 }
 
