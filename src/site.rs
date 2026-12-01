@@ -43,7 +43,7 @@ fn ext(path: &str) -> &str {
     path.rsplit_once('.').map_or("", |(_, e)| e)
 }
 
-fn is_script(path: &str) -> bool {
+pub(crate) fn is_script(path: &str) -> bool {
     matches!(ext(path), "js" | "mjs" | "jsx" | "ts" | "tsx")
 }
 

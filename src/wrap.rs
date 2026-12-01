@@ -199,10 +199,10 @@ fn strong_call(before: &str, path: &str) -> bool {
     b.ends_with("fetch(") || b.ends_with("baseURL:") || b.ends_with("baseUrl:") || opened(b) || (called(b) && (path == "/api" || path.starts_with("/api/")))
 }
 
-/// A script with two kinds of string moved, and every other string left alone (only the project knows what it
-/// means): the exact address of one of the project's files (`"/assets/logo.png"`) goes under the surface, and an
-/// address plainly asked of the project's back end (`fetch("/api/todos")`) goes under the surface's functions
-/// (`/shop/_fn/api/todos`), where a function written here can answer it without the script being touched again.
+/// A script with the exact addresses of the project's own files (`"/assets/logo.png"`) moved under the surface, and
+/// every other string left alone (only the project knows what it means). An address plainly asked of the project's
+/// back end (`fetch("/api/todos")`) is counted and NOT moved: the front end is never changed to fit the harness; the
+/// system's back end grows routes at the addresses it already calls (`appdata`, `read_front_end`).
 fn rebase_script(path: &str, js: &str, base: &str, names: &HashSet<String>, files: &mut usize, calls: &mut usize) -> String {
     let mut out = String::with_capacity(js.len() + 64);
     let mut copied = 0;
@@ -216,7 +216,7 @@ fn rebase_script(path: &str, js: &str, base: &str, names: &HashSet<String>, file
             base.to_string()
         } else if plain(path) && !already_here(path) && !names_a_file(path) && strong_call(&js[..at - 1], path) {
             *calls += 1;
-            format!("{base}/{}", crate::func::DIR)
+            continue;
         } else {
             continue;
         };
@@ -804,4 +804,119 @@ fn script(p: &mut Problems, file: &str, js: &str, strings: &Strings, folder: &st
             p.unsure.push(json!({ "file": file, "at": abs, "near": near, "what": "分不清：可能是要调用的后端地址，也可能是应用自己的页面地址。是后端地址的话，像 backend 那样补。" }));
         }
     }
+}
+
+
+/// One thing a front end asks of a back end, as its own files say it.
+#[derive(serde::Serialize)]
+struct Asked {
+    method: String,
+    address: String,
+    /// How it asks: fetch, a client library, a form, a stream.
+    by: String,
+    /// The files that ask it.
+    files: Vec<String>,
+    /// The code around the first place it is asked, to read what it sends and what it reads of the answer.
+    near: String,
+    /// Whether the method is written plainly (`sure`) or guessed (`guess`).
+    method_is: &'static str,
+}
+
+/// The method a call names: from the call itself (`.post(`), or a `method:` written just after the address.
+fn method_of(before: &str, after: &str) -> (String, &'static str) {
+    let b = before.trim_end();
+    for (m, w) in [("POST", ".post("), ("PUT", ".put("), ("PATCH", ".patch("), ("DELETE", ".delete("), ("GET", ".get("), ("HEAD", ".head(")] {
+        if b.ends_with(w) {
+            return (m.into(), "sure");
+        }
+    }
+    // Only this call's own options: up to the end of its statement, never the next call's.
+    let own = after.split([';', '\n']).next().unwrap_or_default();
+    let head: String = own.chars().take(240).collect::<String>().to_ascii_lowercase();
+    if let Some(i) = head.find("method") {
+        let rest = &head[i..];
+        for m in ["post", "put", "patch", "delete", "get"] {
+            if rest.chars().take(30).collect::<String>().contains(m) {
+                return (m.to_ascii_uppercase(), "sure");
+            }
+        }
+    }
+    if opened(b) {
+        let tail: String = b.chars().rev().take(40).collect::<String>().chars().rev().collect::<String>().to_ascii_uppercase();
+        for m in ["POST", "PUT", "PATCH", "DELETE", "GET"] {
+            if tail.contains(&format!("\"{m}\"")) || tail.contains(&format!("'{m}'")) {
+                return (m.into(), "sure");
+            }
+        }
+    }
+    ("GET".into(), "guess")
+}
+
+/// Everything the front end of a system (one 端, or every 端 when `end` is empty) asks of a back end, read from its
+/// drafted files: what its scripts fetch or post, what its forms send, what it streams. For the AI to grow the
+/// back end at exactly those addresses. Writes nothing.
+pub fn read_front_end(conn: &Connection, end: &str) -> Result<Value, String> {
+    use crate::site::Mode;
+    let paths: Vec<String> = conn
+        .prepare("SELECT path FROM site_files WHERE draft_deleted = 0 AND coalesce(draft, published) IS NOT NULL ORDER BY path")
+        .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().collect()))
+        .map_err(|e| format!("读取站点文件失败：{e}"))?;
+    let folder = if end.is_empty() { String::new() } else { format!("{end}/") };
+    let mut found: Vec<Asked> = vec![];
+    let mut add = |method: String, address: String, by: &str, file: &str, near: String, method_is: &'static str| {
+        match found.iter_mut().find(|a| a.method == method && a.address == address) {
+            Some(a) => {
+                if !a.files.iter().any(|f| f == file) {
+                    a.files.push(file.to_string());
+                }
+            }
+            None => found.push(Asked { method, address, by: by.to_string(), files: vec![file.to_string()], near, method_is }),
+        }
+    };
+    for path in paths.iter().filter(|p| p.starts_with(&folder) && !p.starts_with(crate::appdata::SERVER) && !crate::func::is_fn_path(p)) {
+        let Some(text) = crate::site::file(conn, Mode::Preview, path)? else { continue };
+        if crate::site::is_script(path) {
+            for (at, lit) in literals(path, &text).all {
+                let address = lit.split('#').next().unwrap_or_default();
+                if address.is_empty() || at == 0 || already_here(address) || names_a_file(address.split('?').next().unwrap_or_default()) {
+                    continue;
+                }
+                let local = address.starts_with('/') || address.starts_with("./") || address.starts_with("../");
+                if !local || !(called(&text[..at - 1]) || strong_call(&text[..at - 1], address)) {
+                    continue;
+                }
+                let before = &text[..at - 1];
+                let by = if before.trim_end().ends_with("EventSource(") { "stream" } else if before.trim_end().ends_with("WebSocket(") { "socket" } else if before.trim_end().ends_with("fetch(") { "fetch" } else { "client" };
+                let (method, sure) = method_of(before, &text[at..]);
+                add(method, address.to_string(), by, path, around(&text, at, address.len()).to_string(), sure);
+            }
+        } else if path.ends_with(".html") {
+            let lower = text.to_ascii_lowercase();
+            let mut from = 0;
+            while let Some(i) = lower[from..].find("<form") {
+                let start = from + i;
+                let end_tag = lower[start..].find('>').map_or(lower.len(), |j| start + j);
+                let tag = &text[start..end_tag];
+                let attr = |name: &str| {
+                    let l = tag.to_ascii_lowercase();
+                    l.find(&format!("{name}=")).map(|k| {
+                        let v = &tag[k + name.len() + 1..];
+                        let q = v.chars().next().unwrap_or(' ');
+                        if q == '"' || q == '\'' { v[1..].split(q).next().unwrap_or_default().to_string() } else { v.split([' ', '>']).next().unwrap_or_default().to_string() }
+                    })
+                };
+                let action = attr("action").unwrap_or_default();
+                let method = attr("method").unwrap_or_else(|| "GET".into()).to_ascii_uppercase();
+                // The fields it sends: the names of its inputs, up to the end of the form.
+                let close = lower[end_tag..].find("</form").map_or(lower.len(), |j| end_tag + j);
+                let near: String = text[start..close].chars().take(600).collect();
+                if action.starts_with('/') && !already_here(&action) {
+                    add(method, action, "form", path, near, "sure");
+                }
+                from = end_tag.max(start + 5);
+            }
+        }
+    }
+    let n = found.len();
+    Ok(json!({ "asks": found, "count": n, "note": "这些是前端文件里写着要请求的地址。后端照着它们在 _server/routes.json 里接住，回答的样子看 near 里前端读了哪些字段。method_is 是 guess 的，打开文件确认一下。" }))
 }
