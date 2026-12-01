@@ -8,6 +8,7 @@
 //!   cms-harness restore <file.zip>                      replace the whole site with a backup (stop the server first)
 //!   cms-harness convert <source> [--replace]            copy everything from another database into this one
 //!   cms-harness export <dir>                            write the live site as static files (set HC_ORIGIN to its address)
+//!   cms-harness take-out <system> [dir]                 take a system out to live on its own: front end, own data, interface
 //!   cms-harness version                                 print the version that runs here
 //!   cms-harness rehearse <copy>                         what this version makes of a rehearsal's copy of the data (run by a rehearsal)
 //!
@@ -44,6 +45,7 @@ const USAGE: &str = "用法：
   cms-harness convert <来源> [--replace]               把另一个数据库（postgres://… 或 SQLite 文件）的全部内容复制进现在用的数据库；
                                                        现在的数据库要是空的，--replace 则先另存一份再替换
   cms-harness export <目录> [系统]                     把一个系统（不写是 site）的线上网站导出成静态文件（HC_ORIGIN 设成它要放的网址）
+  cms-harness take-out <系统> [目录]                   把一个系统整个拿出去，独立运行：前端、它自己的数据、接口说明，不带 harness 的任何东西
   cms-harness version                                  打印在这里运行的版本";
 
 fn env(name: &str, default: &str) -> String {
@@ -61,7 +63,7 @@ fn main() -> ExitCode {
     // Check the command before anything is created on disk.
     let known = match args.first().map(String::as_str) {
         None => true,
-        Some("admin" | "key" | "admin-origin" | "restore" | "export" | "convert" | "rehearse") => args.len() >= 2,
+        Some("admin" | "key" | "admin-origin" | "restore" | "export" | "take-out" | "convert" | "rehearse") => args.len() >= 2,
         Some("backup" | "version") => true,
         Some(_) => false,
     };
@@ -288,6 +290,25 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     let _ = std::fs::remove_file(&out);
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("take-out") => {
+            let app = harness(ledger, conn, data, &port, url);
+            let named = args[1].as_str();
+            let dir = PathBuf::from(args.get(2).cloned().unwrap_or_else(|| format!("{named}-taken-out")));
+            let Some(sys) = app.system(named) else {
+                eprintln!("没有叫“{named}”的系统。");
+                return ExitCode::FAILURE;
+            };
+            match tokio::runtime::Runtime::new().map_err(|e| e.to_string()).and_then(|rt| rt.block_on(cms_harness::export::take_out(&app, &sys, &dir))) {
+                Ok(t) => {
+                    println!("系统 {named} 已经拿出到 {}：{} 个页面，{} 个文件，{} 张自己的数据表，{} 个后端地址写在 INTERFACE.md。", dir.display(), t.site.pages, t.site.files, t.tables, t.routes);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
                     eprintln!("{e}");
                     ExitCode::FAILURE
                 }

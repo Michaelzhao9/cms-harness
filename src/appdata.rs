@@ -56,6 +56,20 @@ pub fn open(home: &Path, name: &str) -> Result<Connection, String> {
     Ok(conn)
 }
 
+/// A consistent copy of system `name`'s own data into `to` (a backup, a system taken out), made through a
+/// connection of the harness's own: the system's connection is confined to its file and may not write another.
+/// Nothing when the system has none yet.
+pub fn copy(home: &Path, name: &str, to: &Path) -> Result<bool, String> {
+    let from = path(home, name);
+    if !from.exists() {
+        return Ok(false);
+    }
+    let c = Connection::open(&from).map_err(|e| format!("打不开系统 {name} 自己的数据：{e}"))?;
+    let _ = std::fs::remove_file(to);
+    c.execute("VACUUM INTO ?1", [to.to_string_lossy().as_ref()]).map_err(|e| format!("复制系统 {name} 自己的数据失败：{e}"))?;
+    Ok(true)
+}
+
 /// How a script wants the answer of `sql(…)`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Want {

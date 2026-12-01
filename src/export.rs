@@ -141,3 +141,44 @@ pub async fn export(app: &Shared, sys: &crate::System, dir: &Path) -> Result<Sum
     }
     Ok(summary)
 }
+
+/// What `take_out` wrote.
+pub struct TakenOut {
+    pub site: Summary,
+    pub tables: usize,
+    pub routes: usize,
+}
+
+/// System `sys` taken out of the harness into `dir`, to live on its own: its front end as served (`site/`, the pages
+/// rendered as visitors get them, its files and uploads), its own data (`data/app.db`, the tables its back end made),
+/// what its front end asks of a back end (`INTERFACE.md`, from `_server/interface.md`) and a `README.md` saying all
+/// this. Nothing of the harness goes with it: no ledger, no accounts of the back office, no keys, no `_server/` code.
+/// Whoever takes it gives it a back end of their own that answers what `INTERFACE.md` lists.
+pub async fn take_out(app: &Shared, sys: &crate::System, dir: &Path) -> Result<TakenOut, String> {
+    if dir.exists() && std::fs::read_dir(dir).map(|mut d| d.next().is_some()).unwrap_or(false) {
+        return Err(format!("{} 不是空的：拿出去的东西要放进一个空文件夹。", dir.display()));
+    }
+    let site = export(app, sys, &dir.join("site")).await?;
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).map_err(|e| format!("建不了 {}：{e}", data.display()))?;
+    let (interface, routes, tables) = {
+        let conn = sys.conn();
+        let interface = crate::site::file(&conn, crate::site::Mode::Live, crate::appdata::INTERFACE)?.unwrap_or_default();
+        let routes = crate::appdata::routes(&conn, true)?.unwrap_or_default();
+        let held = sys.app(&conn)?;
+        let app_db = held.as_ref().ok_or("系统自己的数据现在开不了。")?;
+        crate::appdata::copy(&sys.home, &sys.name, &data.join("app.db"))?;
+        let tables = crate::appdata::describe(app_db)?["tables"].as_array().map_or(0, Vec::len);
+        (interface, routes, tables)
+    };
+    let listed: String = routes.iter().map(|r| format!("- {} {}\n", r.method, r.path)).collect();
+    let interface_text = if interface.trim().is_empty() { format!("# 接口\n\n这个系统没有写接口说明。它的前端请求这些地址：\n\n{listed}") } else { interface };
+    std::fs::write(dir.join("INTERFACE.md"), interface_text).map_err(|e| e.to_string())?;
+    let readme = format!(
+        "# {name}\n\n从 harness 里拿出来的系统，可以完全独立运行。\n\n- `site/`：前端，就是访客看到的样子（页面、文件、上传的图片），放到任何能放网站的地方就能打开。\n- `data/app.db`：这个系统自己的数据（{tables} 张表），一个 SQLite 文件。\n- `INTERFACE.md`：前端要向后端请求的地址（{n} 个）。要让登录、提交、查询这些功能继续工作，照着它给前端配一个后端，用 `data/app.db` 里的数据回答。\n\n里面没有 harness 的东西：没有后台账号、没有密钥、没有 harness 的代码。\n",
+        name = sys.name,
+        n = routes.len()
+    );
+    std::fs::write(dir.join("README.md"), readme).map_err(|e| e.to_string())?;
+    Ok(TakenOut { site, tables, routes: routes.len() })
+}
