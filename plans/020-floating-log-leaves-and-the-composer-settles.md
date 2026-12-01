@@ -1,6 +1,6 @@
 # 020 — Let the floating log leave the way it came, and let the composer settle when the answer is done
 
-- **Status**: TODO
+- **Status**: DONE (executed 2026-12-01: 2a7c44a)
 - **Commit**: e27fe57 (written against the working tree on top of e27fe57, which has uncommitted motion changes in `src/web/admin.css` and `src/web/admin.js`; if the quoted code is not found, STOP)
 - **Severity**: MEDIUM
 - **Category**: Missed opportunities

@@ -1,6 +1,6 @@
 # 004 — Update the chat log in place instead of redrawing it on every event
 
-- **Status**: TODO
+- **Status**: DONE (executed 2026-12-01: 8ba25af)
 - **Commit**: e27fe57 (written against the working tree on top of e27fe57, which has uncommitted motion changes in `src/web/admin.css` and `src/web/admin.js`; if the quoted code is not found, STOP)
 - **Severity**: HIGH
 - **Category**: Interruptibility + Performance

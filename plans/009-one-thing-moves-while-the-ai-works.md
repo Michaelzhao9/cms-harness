@@ -1,6 +1,6 @@
 # 009 — Let one thing move while the assistant works
 
-- **Status**: TODO
+- **Status**: DONE (executed 2026-12-01: 4f15753)
 - **Commit**: e27fe57 (written against the working tree on top of e27fe57, which has uncommitted motion changes in `src/web/admin.css` and `src/web/admin.js`; if the quoted code is not found, STOP)
 - **Severity**: MEDIUM
 - **Category**: Purpose + Performance + Accessibility

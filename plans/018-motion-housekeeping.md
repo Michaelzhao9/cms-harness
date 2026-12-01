@@ -1,6 +1,6 @@
 # 018 — Motion housekeeping: remove what never runs, name the two paces, make the comments true
 
-- **Status**: TODO
+- **Status**: DONE (executed 2026-12-01: a0f8d37; the unused `.login` rules stay (a test asserts on them); `--fold` not added (folds are now a .15s/.2s pair))
 - **Commit**: e27fe57 (written against the working tree on top of e27fe57, which has uncommitted motion changes in
   `src/web/admin.css`, `admin.js`, `ops.css`, `preview.js`)
 - **Severity**: LOW

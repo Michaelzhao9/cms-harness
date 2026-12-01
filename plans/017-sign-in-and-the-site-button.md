@@ -1,6 +1,6 @@
 # 017 — Tighten the sign-in press, the sign-in dot and the public site's button
 
-- **Status**: TODO
+- **Status**: DONE (executed 2026-12-01: 5e1bbba)
 - **Commit**: e27fe57 (written against the working tree on top of e27fe57, which has uncommitted motion changes in
   `src/web/admin.css`, `admin.js`, `ops.css`, `preview.js`; find code by the quoted text, not the line number; if the
   quoted code is not found, STOP)

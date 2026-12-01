@@ -1,6 +1,6 @@
 # 003 — The element bar is there at once, and its menus close like menus
 
-- **Status**: TODO
+- **Status**: DONE (executed 2026-12-01: cf4fd4d)
 - **Commit**: e27fe57 (written against the working tree on top of e27fe57, which has uncommitted motion changes in `src/web/admin.css`, `admin.js`, `ops.css`, `preview.js`; find code by the quoted text, and if it is not found, STOP)
 - **Severity**: HIGH
 - **Category**: Purpose & frequency, Physicality & origin

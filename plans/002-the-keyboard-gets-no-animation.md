@@ -1,6 +1,6 @@
 # 002 — What the keyboard asks for is there at once
 
-- **Status**: TODO
+- **Status**: DONE (executed 2026-12-01: 7c3c83f)
 - **Commit**: e27fe57 (written against the working tree on top of e27fe57, which has uncommitted motion changes in `src/web/admin.css`, `admin.js`, `ops.css`, `preview.js`; find code by the quoted text, and if it is not found, STOP)
 - **Severity**: HIGH
 - **Category**: Purpose & frequency

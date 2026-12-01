@@ -1,6 +1,6 @@
 # 001 — The chat's size is known the moment it is asked for
 
-- **Status**: TODO
+- **Status**: DONE (executed 2026-12-01: 023bed2)
 - **Commit**: e27fe57 (written against the working tree on top of e27fe57, which has uncommitted motion changes in `src/web/admin.css`, `admin.js`, `ops.css`, `preview.js`; find code by the quoted text, and if it is not found, STOP)
 - **Severity**: HIGH
 - **Category**: Interruptibility

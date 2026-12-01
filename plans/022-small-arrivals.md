@@ -1,6 +1,6 @@
 # 022 — Give six things that pop in the smallest entrance
 
-- **Status**: TODO
+- **Status**: DONE (executed 2026-12-01: 42eb5db)
 - **Commit**: e27fe57 (written against the working tree on top of e27fe57, which has uncommitted motion changes in
   `src/web/admin.css`, `admin.js`, `ops.css`, `preview.js`; find code by the quoted text, not the line number; if the
   quoted code is not found, STOP)

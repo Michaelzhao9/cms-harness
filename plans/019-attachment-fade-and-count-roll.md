@@ -1,6 +1,6 @@
 # 019 — Make the attachment thumbnail's fade run, and keep the pending count's roll from starting over
 
-- **Status**: TODO
+- **Status**: DONE (executed 2026-12-01: bc73cf3)
 - **Commit**: e27fe57 (written against the working tree on top of e27fe57, which has uncommitted motion changes in `src/web/admin.css` and `src/web/admin.js`; if the quoted code is not found, STOP)
 - **Severity**: LOW
 - **Category**: Interruptibility

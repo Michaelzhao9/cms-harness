@@ -1,6 +1,6 @@
 # 013 — Reduced motion keeps the fades
 
-- **Status**: TODO
+- **Status**: DONE (executed 2026-12-01: 9bd9551; the floating log left out: plan 020 already fades it under reduced motion)
 - **Commit**: e27fe57 (written against the working tree on top of e27fe57, which has uncommitted motion changes in `src/web/admin.css`, `admin.js`, `ops.css`, `preview.js`; find code by the quoted text, and if it is not found, STOP)
 - **Severity**: MEDIUM
 - **Category**: Accessibility
