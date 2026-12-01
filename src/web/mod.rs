@@ -4,6 +4,7 @@ pub mod address;
 pub mod members;
 pub mod ops;
 pub mod people;
+pub mod assistant;
 pub mod admin;
 pub mod canvas;
 pub mod chat;
@@ -102,6 +103,8 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/e/{end}/people/{id}/{what}", post(people::act))
         .route("/admin/people", get(people::site_list).post(people::site_create))
         .route("/admin/people/{id}/{what}", post(people::site_act))
+        .route("/admin/e/{end}/assistant", get(assistant::show).post(assistant::save))
+        .route("/admin/assistant", get(assistant::site_show).post(assistant::site_save))
         .route("/admin/r/{id}", get(content::record).post(content::save).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
         .route("/admin/r/{id}/delete", post(content::delete))
         .route("/admin/r/{id}/discard", post(content::discard))
@@ -131,6 +134,7 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/settings/admins/{id}/reset", post(settings::reset_admin))
         .route("/admin/settings/admins/{id}/delete", post(settings::remove_admin))
         .route("/admin/settings/admins/{id}/ends", post(settings::set_admin_ends))
+        .route("/admin/settings/admins/{id}/role", post(settings::set_admin_role))
         .route("/admin/settings/appearance", post(settings::appearance))
         .route("/admin/settings/model", post(settings::save_model))
         .route("/admin/settings/model/detect", post(settings::detect_models))
@@ -175,6 +179,12 @@ pub fn router(app: Shared) -> Router {
         .route("/api/v1/members/me", get(members::me))
         .route("/api/v1/members/upload", post(members::upload).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
         .route("/api/v1/members/{which}", post(members::api))
+        .route(crate::assistant::API, get(assistant::state))
+        .route("/api/v1/assistant/say", post(assistant::say).layer(DefaultBodyLimit::max(crate::attach::BODY_LIMIT)))
+        .route("/api/v1/assistant/events", get(assistant::events))
+        .route("/api/v1/assistant/weixin", get(assistant::weixin_state).post(assistant::weixin_start).delete(assistant::weixin_end))
+        .route("/api/v1/assistant/{what}/{id}", post(assistant::decide))
+        .route("/api/v1/assistant/{what}", post(assistant::act))
         .fallback(site::serve)
         .with_state(app)
 }
@@ -336,13 +346,16 @@ async fn guarded(app: Shared, mut req: Request, next: Next, browser: crate::i18n
     }
 }
 
-/// Whether a page of the back office is one an admin with surfaces of their own may open. A short list: their
-/// surfaces in the workbench, the content those use, publishing, the chat, and their own account. Everything
-/// else in the back office is the whole environment's.
+/// Whether a page of the back office is one an account with surfaces of its own may open. A short list: their
+/// surfaces in the workbench, the content those use, publishing, the chat, and their own account. An admin has
+/// besides what their surfaces are built and run with: each surface's basics and people, new kinds of content,
+/// the tools page, the timers and the operations of their surfaces, and the editors they manage. Everything else
+/// in the back office is the whole environment's.
 fn scoped_page(app: &Shared, user: &session::AdminUser, method: &Method, path: &str) -> bool {
     let conn = app.read();
     let Some(reach) = crate::reach::Reach::of(&conn, &user.actor()) else { return true };
     let get = matches!(*method, Method::GET | Method::HEAD);
+    let builds = reach.builds();
     let rest: Vec<&str> = path.strip_prefix("/admin").unwrap_or_default().trim_matches('/').split('/').collect();
     match rest.as_slice() {
         [""] => get,
@@ -358,10 +371,25 @@ fn scoped_page(app: &Shared, user: &session::AdminUser, method: &Method, path: &
         ["c", name] | ["c", name, "new" | "export.csv" | "import"] => reach.collection(name),
         ["v", name] => reach.view(&conn, name),
         ["r", id, ..] => id.parse().is_ok_and(|id| reach.record(&conn, id)),
-        // A surface of theirs has its People page; whom it shows them is the page's to keep (`people::Desk`).
+        // From here on, an admin's. A surface of theirs has its People page; whom it shows them is the page's to
+        // keep (`people::Desk`).
+        _ if !builds => false,
         ["e", end, "people", ..] => !end.is_empty() && reach.end(end),
         // The site's people, when the site is one of theirs.
         ["people", ..] => reach.end(""),
+        // A surface's assistant is set by an admin who has that surface (`assistant::desk` says so again).
+        ["e", end, "assistant"] => !end.is_empty() && reach.end(end),
+        ["assistant"] => reach.end(""),
+        ["e", end, "basics"] => get && !end.is_empty() && reach.owns(end),
+        ["basics"] => get && reach.owns(""),
+        ["c", name, "field" | "about"] => !get && reach.collection(name),
+        ["new", "content"] | ["env", "fit"] | ["tools"] => get,
+        // What these change is checked where it is changed, by the tool each of them calls (`tools::scoped`).
+        ["env", "end" | "wrap" | "collection"] | ["tools", _] => !get,
+        // The pages cut themselves down to their surfaces (`ops::may`, `admin::timers`).
+        ["timers"] | ["ops"] | ["ops", "data"] | ["env", "routine", _] => get,
+        // The editors within their reach (`settings::manages`).
+        ["settings", "admins"] | ["settings", "admins", _, "reset" | "delete" | "ends"] => !get,
         _ => false,
     }
 }

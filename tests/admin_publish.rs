@@ -277,7 +277,7 @@ async fn the_last_builder_cannot_be_removed() {
     // Adding an existing email would demote or reset it: refused.
     let (status, _, page) = post_form(&app, "/admin/settings/admins", Some(&s), &[("email", "Builder@Test"), ("role", "editor")]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(page.contains("已经是管理员"), "{page}");
+    assert!(page.contains("已经有账号了"), "{page}");
     assert_eq!(user_of(&app, &s.0).role, "builder");
     assert_eq!(post_form(&app, "/admin/settings/admins", Some(&s), &[("email", "x@test"), ("role", "owner")]).await.0, StatusCode::BAD_REQUEST);
 

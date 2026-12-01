@@ -1,5 +1,6 @@
-//! The back office divided: an admin given surfaces of their own manages the content those surfaces use, and is
-//! told nothing of the rest, by any way in: the tools, the pages, the preview, publishing, the assistant.
+//! The back office divided: an editor given surfaces of their own manages the content those surfaces use, and is
+//! told nothing of the rest, by any way in: the tools, the pages, the preview, publishing, the assistant. (An
+//! admin given surfaces builds inside them as well: `tests/roles.rs`.)
 mod common;
 use axum::http::StatusCode;
 use cms_harness::auth::{self, Actor, Scope};
@@ -33,9 +34,9 @@ fn record(app: &Shared, collection: &str, title: &str) -> i64 {
     ok(app, &builder(), "create_record", json!({ "collection": collection, "data": { "title": title }, "note": "加" }))["id"].as_i64().unwrap()
 }
 
-/// An admin of the teacher surface, as the kernel sees them.
+/// An editor of the teacher surface, as the kernel sees them.
 fn teacher() -> Actor {
-    auth::admin_actor("teacher@test", "builder", Some(vec!["teacher".into()]))
+    auth::admin_actor("teacher@test", "editor", Some(vec!["teacher".into()]))
 }
 
 fn call(app: &Shared, who: &Actor, tool: &str, args: Value) -> Result<Value, String> {
@@ -43,10 +44,11 @@ fn call(app: &Shared, who: &Actor, tool: &str, args: Value) -> Result<Value, Str
 }
 
 #[test]
-fn a_scoped_admin_changes_no_structure_whatever_their_role() {
+fn surfaces_take_no_right_away_and_the_role_alone_says_who_builds() {
     let who = teacher();
     assert!(who.can(Scope::Write) && who.can(Scope::Publish) && !who.can(Scope::Structure));
     assert!(auth::admin_actor("b@test", "builder", None).can(Scope::Structure), "the whole environment: as before");
+    assert!(auth::admin_actor("b@test", "builder", Some(vec!["teacher".into()])).can(Scope::Structure), "an admin of one surface builds in it");
 }
 
 #[test]
@@ -220,7 +222,8 @@ fn surfaces_are_read_as_they_are_now_and_a_bad_row_gives_none() {
         let ends = auth::ends_of(&app.conn(), id);
         cms_harness::tools::call(&app, &auth::admin_actor(email, "builder", ends), "list_collections", json!({})).unwrap().as_array().unwrap().len()
     };
-    assert_eq!((sees("lead@test", lead), sees("top@test", top)), (2, 5));
+    // The two their surface uses and, being an admin, the one nothing uses yet.
+    assert_eq!((sees("lead@test", lead), sees("top@test", top)), (3, 5));
     // The top account has everything, always; and a reset changes neither who is top nor anyone's surfaces.
     assert!(auth::set_ends(&app.conn(), top, Some(&[])).is_err());
     auth::create_admin(&app.conn(), "lead@test", "editor", Some("secret-pass-3")).unwrap();

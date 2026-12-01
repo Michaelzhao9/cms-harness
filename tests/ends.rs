@@ -258,3 +258,27 @@ fn a_comparison_with_an_attribute_the_member_does_not_have_is_not_true() {
     assert_eq!(door("member.kind == null or member.kind != 'guest'", json!({"name": "小王"})), "open");
     assert_eq!(door("member.kind != 'guest'", json!({"name": "小王", "kind": "teacher"})), "open");
 }
+
+#[test]
+fn a_surface_takes_the_sites_accounts_by_either_spelling_and_its_own_back_by_its_own_name() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "set_end", json!({ "name": "club", "title": "会员中心", "note": "建" }));
+    ok(&app, &b, "set_end", json!({ "name": "shop", "title": "门店", "note": "建" }));
+    let accounts = |name: &str| cms_harness::ends::load(&app.conn(), true).into_iter().find(|e| e.name == name).unwrap().accounts;
+    assert_eq!(accounts("club"), None, "left out: its own");
+    // "" and "site" are the same thing: the site's accounts, kept as the empty name.
+    for site in ["", "site", "网站"] {
+        ok(&app, &b, "set_end", json!({ "name": "club", "accounts": "shop", "note": "借门店的" }));
+        assert_eq!(accounts("club"), Some("shop".to_string()));
+        ok(&app, &b, "set_end", json!({ "name": "club", "accounts": site, "note": "借网站的" }));
+        assert_eq!(accounts("club"), Some(String::new()), "{site:?} is the site's");
+    }
+    // Its own name gives it its own accounts again; what the tool tells its caller says so, and not that "" does.
+    ok(&app, &b, "set_end", json!({ "name": "club", "accounts": "club", "note": "用回自己的" }));
+    assert_eq!(accounts("club"), None);
+    let spec = cms_harness::tools::specs().iter().find(|s| s.name == "set_end").unwrap();
+    let told = spec.schema["properties"]["accounts"]["description"].as_str().unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(told.contains("\"\" is the site's too") && told.contains("write this surface's own name") && !told.contains("\"\" gives it"), "{told}");
+    assert!(spec.description.contains("要换回它自己的账号，就写它自己的名字"));
+}

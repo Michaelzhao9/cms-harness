@@ -44,7 +44,7 @@ pub async fn call(app: &Shared, admin: i64, name: &str, input: &Value) -> Result
     match name {
         CONNECT => match input["app"].as_str() {
             Some("weixin") => {
-                signin::begin(app, admin).await?;
+                signin::begin(app, link::Owner::Admin(admin)).await?;
                 Ok(("二维码已经显示在对话里的卡片上。请管理员用手机微信扫码，并在手机上点确认；手机上如果显示几位数字，填进卡片。卡片会自己变成“连上了”，不用他再回来告诉你。".into(), Some(Card::Connect { app: "weixin".into(), admin })))
             }
             Some("telegram") => Ok(("对话里出现了一张填口令的卡片。告诉管理员：在 Telegram 里找 @BotFather，发 /newbot，照它说的起名字，把它给的口令填进卡片，再扫卡片上出现的配对码、在 Telegram 里按「开始」。口令只填在卡片里。".into(), Some(Card::Connect { app: "telegram".into(), admin }))),
@@ -63,7 +63,7 @@ pub async fn call(app: &Shared, admin: i64, name: &str, input: &Value) -> Result
                 .map(|c| json!({ "id": c.id, "app": c.kind.as_str(), "admin_id": c.admin_id, "yours": c.admin_id == admin, "working": c.state == "on", "note": c.note,
                     "waiting_for_pairing": c.peer.is_empty(), "last_message_at": c.last_at }))
                 .collect();
-            let signing = signin::shown(app, admin).map(|s| s["stage"].clone());
+            let signing = signin::shown(app, link::Owner::Admin(admin)).map(|s| s["stage"].clone());
             Ok((json!({ "connections": rows, "weixin_sign_in": signing }).to_string(), None))
         }
         DISCONNECT => {

@@ -102,7 +102,7 @@ fn page(app: &crate::App, user: &AdminUser, open: &str, values: &Map<String, Val
     let none = Map::new();
     let list: Vec<Value> = tools::specs()
         .iter()
-        .filter(|s| actor.can(s.scope) && !ELSEWHERE.contains(&s.name))
+        .filter(|s| actor.can(s.scope) && tools::offered(&actor, s.name) && !ELSEWHERE.contains(&s.name))
         .map(|s| json!({ "name": s.name, "description": s.description, "writes": s.scope != crate::auth::Scope::Read, "fields": fields(s, if s.name == open { values } else { &none }) }))
         .collect();
     let shown = result.map(|r| serde_json::to_string_pretty(r).unwrap_or_default());
@@ -156,7 +156,7 @@ pub async fn run(State(app): State<Shared>, Extension(user): Extension<AdminUser
     };
     blocking(move || {
         let actor = user.actor();
-        let Some(spec) = tools::specs().iter().find(|s| s.name == name && actor.can(s.scope) && !ELSEWHERE.contains(&s.name)) else {
+        let Some(spec) = tools::specs().iter().find(|s| s.name == name && actor.can(s.scope) && tools::offered(&actor, s.name) && !ELSEWHERE.contains(&s.name)) else {
             return Err(Out::Fail(StatusCode::NOT_FOUND, "没有这个工具，或者你的角色不能用它。".into()));
         };
         // What the form held, to show again beside the result.

@@ -1,13 +1,17 @@
-//! How the back office is divided. The account that made the environment is the top one: it appoints the other
-//! admins and may give each the surfaces they manage. An admin given surfaces sees those and the content their
-//! pages use, and is told nothing of the rest: not that it is there, and not how much of it there is.
+//! How the back office is divided. Its accounts are three roles, each managing the next: the top admin (the
+//! account that made the environment), admins, and editors. An admin or an editor may be given surfaces: they
+//! are then shown those and the content their pages use, and are offered nothing of the rest.
 //!
-//! What is theirs follows from the site's own files: a collection is within reach when a file of one of their
-//! surfaces uses it. So a scoped admin never writes those files, nor anything else that is code or structure
-//! (`auth::AdminUser::actor` takes that right away): a page's template and a server function read any collection,
-//! and whoever could write one would be giving themselves the rest.
+//! What is theirs follows from the site's own files: a file is of the surface whose folder it is in, and a
+//! collection is within reach when a file of one of their surfaces uses it.
+//!
+//! For an admin this is what the back office shows and offers, not a wall around data. An admin writes the
+//! templates and the server functions of their surfaces, and a template or a function can read any collection:
+//! making someone an admin is trusting them with that. The wall is the editor's role, which writes no template,
+//! no function and no structure (`auth::role_scopes`), so an editor with surfaces reaches only what the pages of
+//! those surfaces already use, and is not told that anything else is there.
 
-use crate::auth::Actor;
+use crate::auth::{Actor, Scope};
 use crate::changes::Target;
 use crate::db::{Connection, OptionalExtension};
 use std::collections::BTreeSet;
@@ -40,7 +44,7 @@ pub fn site_uses(texts: &[(String, String)], name: &str) -> bool {
 /// files. Naming one is not using a collection that carries the same word: a page that signs people in at
 /// `/api/v1/members/login` says nothing of a collection called `members`, nor of one called `login`. (The content
 /// API is not among them: `/api/v1/content/news` does read `news`.)
-const OUR_OWN: [&str; 3] = ["/api/v1/members", "/account/", "/_hc/"];
+const OUR_OWN: [&str; 4] = ["/api/v1/members", "/api/v1/assistant", "/account/", "/_hc/"];
 
 /// A file's text without the harness's own addresses in it, each taken out whole, to the end of its path.
 fn besides_our_own(text: &str) -> std::borrow::Cow<'_, str> {
@@ -83,8 +87,10 @@ pub struct Reach {
     ends: Vec<String>,
     /// Every surface there is, to tell whose folder a file is in.
     all: Vec<String>,
-    /// The collections their surfaces' files use.
+    /// The collections their surfaces' files use; for an admin also those no surface's file uses yet.
     collections: BTreeSet<String>,
+    /// Whether they are an admin: one who changes templates, functions and structure inside their surfaces.
+    builds: bool,
     /// The site's languages other than its first, as drafted (what the preview and a check read): an address
     /// may begin with one (`/en/…`), and what follows is the address itself.
     langs: Vec<String>,
@@ -95,25 +101,51 @@ impl Reach {
     pub fn of(conn: &Connection, actor: &Actor) -> Option<Reach> {
         let ends = actor.ends.clone()?;
         let all = surfaces(conn);
-        // Each of their surfaces' files, by surface, with the path as that surface has it.
-        let mut texts: Vec<Vec<(String, String)>> = vec![vec![]; ends.len()];
+        let builds = actor.can(Scope::Structure);
+        // Every surface's files, by surface, with the path as that surface has it.
+        let mut texts: std::collections::BTreeMap<String, Vec<(String, String)>> = Default::default();
         for (path, text) in site_texts(conn) {
             let surface = surface_of(&all, &path);
-            if let Some(i) = ends.iter().position(|e| e == surface) {
-                texts[i].push((inside(surface, &path).to_string(), text));
-            }
+            texts.entry(surface.to_string()).or_default().push((inside(surface, &path).to_string(), text));
         }
         let names: Vec<String> = conn
             .prepare("SELECT name FROM collections WHERE deleted = 0 OR draft IS NOT NULL")
             .and_then(|mut q| q.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()))
             .unwrap_or_default();
-        let collections = names.into_iter().filter(|n| texts.iter().any(|t| site_uses(t, n))).collect();
+        // A collection is theirs when a file of one of their surfaces uses it. One that no file of any surface
+        // uses belongs to no surface yet: every admin has it, so that the collection an admin has just made does
+        // not vanish from its maker before a page uses it. It becomes a surface's with the first file that uses
+        // it. An editor is never shown one: nothing of theirs uses it. Nor is an admin who has no surface at all.
+        let mine = |n: &str| ends.iter().any(|e| texts.get(e).is_some_and(|t| site_uses(t, n)));
+        let nobodys = |n: &str| builds && !ends.is_empty() && !texts.values().any(|t| site_uses(t, n));
+        let collections = names.into_iter().filter(|n| mine(n) || nobodys(n)).collect();
         let langs = crate::langs::load(conn, true).into_iter().flat_map(|l| l.list.into_iter().skip(1).map(|l| l.code)).collect();
-        Some(Reach { ends, all, collections, langs })
+        Some(Reach { ends, all, collections, langs, builds })
     }
 
     pub fn end(&self, name: &str) -> bool {
         self.ends.iter().any(|e| e == name)
+    }
+
+    /// Whether they are an admin, who builds inside their surfaces, and not an editor.
+    pub fn builds(&self) -> bool {
+        self.builds
+    }
+
+    /// A surface of theirs that is there: the site, or one that has been made. Making a surface and removing one
+    /// are for those who have the whole environment.
+    pub fn owns(&self, name: &str) -> bool {
+        self.end(name) && (name.is_empty() || self.all.iter().any(|a| a == name))
+    }
+
+    /// The surfaces are kept as one list (`ends`), drafted and published as one thing. For an admin it is theirs
+    /// to publish, or to drop the draft of, when every surface that differs between the draft and what is live is
+    /// one of theirs; a draft that also carries another surface's change waits for whoever has that surface.
+    fn surfaces_changed(&self, conn: &Connection) -> bool {
+        let (draft, live) = (crate::ends::load(conn, true), crate::ends::load(conn, false));
+        let differs = |name: &String| draft.iter().find(|e| e.name == *name) != live.iter().find(|e| e.name == *name);
+        let mut changed = draft.iter().chain(&live).map(|e| &e.name).filter(|n| differs(n)).peekable();
+        self.builds && changed.peek().is_some() && changed.all(|n| self.owns(n))
     }
 
     /// The surfaces they were given, as named when given.
@@ -191,9 +223,11 @@ impl Reach {
             .is_some_and(|def| def["collection"].as_str().is_some_and(|c| self.collection(c)))
     }
 
-    /// Something that is drafted and published. The site's notes and its settings belong to the whole environment.
+    /// Something that is drafted and published. The site's notes and its settings belong to the whole environment,
+    /// but for the list of surfaces while only theirs differ in it (`surfaces_changed`).
     pub fn target(&self, conn: &Connection, target: &Target) -> bool {
         match target {
+            Target::Setting(key) if key == crate::ends::KEY => self.surfaces_changed(conn),
             Target::Collection(name) => self.collection(name),
             Target::Record(id) => self.record(conn, *id),
             Target::View(name) => self.view(conn, name),
@@ -210,12 +244,18 @@ impl Reach {
         }
     }
 
+    /// Something as it was published, for its history and for taking a release back: as `named`, but never a
+    /// setting. A setting is one document for many surfaces, and an older one would bring back what the others had.
+    pub fn kept(&self, conn: &Connection, target: &str) -> bool {
+        !target.starts_with("setting:") && self.named(conn, target)
+    }
+
     /// A release, when everything it changed is within reach: one that also changed something else is not theirs
     /// to see or to take back.
     pub fn release(&self, conn: &Connection, id: i64) -> bool {
         let targets: Vec<String> =
             conn.prepare("SELECT target FROM versions WHERE release_id = ?1").and_then(|mut q| q.query_map([id], |r| r.get(0)).map(|rows| rows.flatten().collect())).unwrap_or_default();
-        !targets.is_empty() && targets.iter().all(|t| self.named(conn, t))
+        !targets.is_empty() && targets.iter().all(|t| self.kept(conn, t))
     }
 }
 

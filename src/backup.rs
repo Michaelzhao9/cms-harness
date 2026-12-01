@@ -151,7 +151,7 @@ pub fn unpack(bytes: &[u8], db_path: &Path, data_dir: &Path) -> Result<Unpacked,
             .query_row("SELECT count(*) FROM admins WHERE role = 'builder'", [], |r| r.get(0))
             .map_err(|e| format!("备份里的数据库不完整：{e}"))?;
         if builders == 0 {
-            return Err("备份里没有搭建者账号，恢复后就没人能管理后台了：没有恢复。".into());
+            return Err("备份里没有管理员账号，恢复后就没人能管理后台了：没有恢复。".into());
         }
         conn.checkpoint().map_err(|e| e.to_string())?;
         Ok(())
@@ -246,9 +246,10 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
     }
     // A backup is the whole database, logins included. None comes back: a session that was ended since, a browser
     // an account was known by, a preview link, a chat app that was paired with an account (one disconnected since
-    // would speak as its admin again; each worker stops when it finds its connection gone). Whoever restored logs
+    // would speak as its admin again; each worker stops when it finds its connection gone), nor one a member
+    // paired with their surface's assistant. Whoever restored logs
     // in again, like everyone else.
-    conn.execute_batch("DELETE FROM admin_sessions; DELETE FROM member_sessions; DELETE FROM known_devices; DELETE FROM preview_tokens; DELETE FROM login_attempts; DELETE FROM connections;")
+    conn.execute_batch("DELETE FROM admin_sessions; DELETE FROM member_sessions; DELETE FROM known_devices; DELETE FROM preview_tokens; DELETE FROM login_attempts; DELETE FROM connections; DELETE FROM member_connections;")
         .map_err(|e| format!("恢复后清理登录失败：{e}"))?;
     // Nor does a key go anywhere it did not go before (`services::bind_keys`).
     crate::services::bind_keys(&conn, &app.data_dir, Some(&went_to))?;

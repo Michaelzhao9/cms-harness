@@ -416,7 +416,7 @@ fn load(conn: &Connection, name: &str) -> Result<Service, String> {
     })
     .optional()
     .map_err(db)?
-    .ok_or_else(|| format!("没有叫“{name}”的外部服务：外部服务由搭建者在 设置 → 外部服务 里登记，用 list_services 看有哪些。"))
+    .ok_or_else(|| format!("没有叫“{name}”的外部服务：外部服务由管理员在 设置 → 外部服务 里登记，用 list_services 看有哪些。"))
 }
 
 // ---- calling ----

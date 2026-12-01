@@ -168,13 +168,15 @@ fn structure(conn: &Connection) -> anyhow::Result<()> {
         conn.execute_batch("ALTER TABLE admins ADD COLUMN prefs TEXT NOT NULL DEFAULT '{}'")?;
     }
     // Who manages what (`reach`): the surfaces an admin was given (none: the whole environment), and which account
-    // is the top one. In a database from before, the first builder there is made it: that is who set it up.
+    // is the top one. In a database from before, the first builder there is made it: that is who set it up. The
+    // top account is an admin, always (`auth::create_admin`): one kept as an editor from before is made one.
     if !conn.has_column("admins", "ends")? {
         conn.execute_batch("ALTER TABLE admins ADD COLUMN ends TEXT; ALTER TABLE admins ADD COLUMN top INTEGER NOT NULL DEFAULT 0;")?;
     }
     conn.execute_batch(
         "UPDATE admins SET top = 1 WHERE id = (SELECT min(id) FROM admins WHERE role = 'builder') AND NOT EXISTS (SELECT 1 FROM admins WHERE top = 1);
-         UPDATE admins SET ends = NULL WHERE top = 1;",
+         UPDATE admins SET ends = NULL WHERE top = 1;
+         UPDATE admins SET role = 'builder' WHERE top = 1 AND role <> 'builder';",
     )?;
     // Record pages: each record's slug (live, and a pending change), and the slugs records used to have.
     if !conn.has_column("records", "slug")? {
@@ -223,6 +225,7 @@ fn structure(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch(crate::routines::SCHEMA)?;
     conn.execute_batch(crate::hand::SCHEMA)?;
     conn.execute_batch(crate::channels::link::SCHEMA)?;
+    conn.execute_batch(crate::assistant::SCHEMA)?;
     // These two make their tables when first used; made here as well, every database has every table (`convert`).
     crate::llm::ensure_table(conn).map_err(|e| anyhow::anyhow!(e))?;
     // Secrets the settings pages save are kept sealed (`services::seal_own`), each in a column of its own: the

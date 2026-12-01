@@ -1,7 +1,7 @@
 //! cms-harness: one binary, one SQLite file (or a Postgres database).
 //!
 //!   cms-harness                                         serve on 127.0.0.1 (one server to a SQLite data folder)
-//!   cms-harness admin <email> [builder|editor]          create an admin or reset its password
+//!   cms-harness admin <email> [admin|editor]            create an admin or an editor, or reset its password
 //!   cms-harness key <name> [write] [structure] [publish] print a new API key once
 //!   cms-harness admin-origin <url|off>                  put the admin on its own address, or back on the site's
 //!   cms-harness backup [file.zip]                       write the whole site (database and uploads) to a zip
@@ -35,7 +35,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "用法：
   cms-harness                                          启动服务
-  cms-harness admin <邮箱> [builder|editor]            新建管理员，或重置他的密码
+  cms-harness admin <邮箱> [admin|editor]              新建管理员（admin）或编辑（editor），或重置他的密码
   cms-harness key <名字> [write] [structure] [publish]  生成一把接口密钥（只显示一次）
   cms-harness admin-origin <网址|off>                  把后台放到自己的网址上；off 切回和网站同一个网址
   cms-harness backup [文件.zip]                        把整站（数据库和上传的文件）备份成一个 zip
@@ -160,14 +160,16 @@ fn main() -> ExitCode {
             serve(conn, data, port)
         }
         Some("admin") => {
-            let (Some(email), role) = (args.get(1), args.get(2).map(String::as_str).unwrap_or("builder")) else {
+            let (Some(email), role) = (args.get(1), args.get(2).map(String::as_str).unwrap_or("admin")) else {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
             };
             let chosen = std::env::var("HC_ADMIN_PASSWORD").ok().filter(|p| !p.is_empty());
             match auth::create_admin(&conn, email, role, chosen.as_deref()) {
                 Ok(password) if chosen.is_none() => {
-                    println!("管理员 {email}（{role}）的密码：{password}");
+                    // The role is said as the back office calls it; `builder`, its name from before, is still read.
+                    let role = if auth::stored_role(role) == Some("editor") { "编辑" } else { "管理员" };
+                    println!("{role} {email} 的密码：{password}");
                     println!("它只显示这一次，请马上保存。");
                     ExitCode::SUCCESS
                 }
@@ -441,6 +443,7 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
         // Releases: the download sources are asked once a day which one is the newest.
         tokio::spawn(cms_harness::release::run(app.clone()));
         cms_harness::channels::link::start_all(&app);
+        cms_harness::assistant::weixin::start_all(&app);
         let tls = match cms_harness::tls::Settings::from_env() {
             Ok(t) => t,
             Err(e) => {

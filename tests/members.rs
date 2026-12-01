@@ -156,7 +156,7 @@ async fn admins_can_disable_from_the_members_page() {
     let app = app();
     login_on(&app);
     signup(&app, "x@example.com").await;
-    let session = admin_session(&app, "editor").await;
+    let session = admin_session(&app, "builder").await;
     let id = ok(&app, &builder(), "list_members", json!({}))["items"][0]["id"].as_i64().unwrap().to_string();
     let (s, _, _) = post_form(&app, &format!("/admin/members/{id}/status"), Some(&session), &[("status", "disabled")]).await;
     assert_eq!(s, StatusCode::SEE_OTHER);

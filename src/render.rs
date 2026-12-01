@@ -30,6 +30,7 @@ static ADMIN: LazyLock<Environment<'static>> = LazyLock::new(|| {
         ("publish.html", include_str!("web/templates/publish.html")),
         ("releases.html", include_str!("web/templates/releases.html")),
         ("basics.html", include_str!("web/templates/basics.html")),
+        ("assistant.html", include_str!("web/templates/assistant.html")),
         ("new.html", include_str!("web/templates/new.html")),
         ("timers.html", include_str!("web/templates/timers.html")),
         ("fit.html", include_str!("web/templates/fit.html")),
@@ -292,5 +293,222 @@ mod reply_tests {
         assert_eq!(reply_html("[x](https://a.example/\"onmouseover=\"alert(1))"), "<p><a href=\"https:&#x2f;&#x2f;a.example&#x2f;&quot;onmouseover=&quot;alert(1\" target=\"_blank\" rel=\"noopener noreferrer\">x</a>)</p>");
         // A quotation and a rule.
         assert_eq!(reply_html("> 原话\n> 第二行\n\n---\n完"), "<blockquote>原话<br>第二行</blockquote><hr><p>完</p>");
+    }
+}
+
+/// A reply's marks (`reply_html`'s) turned into what reads well as plain text in a chat app that shows none, as
+/// WeChat: a heading is its own line in 【】, emphasis and code marks go and their words stay, a list item gets `• `
+/// or its number, a table is one line per row (`heading: value` pairs joined with `，`), a link is
+/// `label（address）`, a code block keeps its lines without the fences, a rule is a blank line, and a run of blank
+/// lines is one.
+pub fn reply_plain(text: &str) -> String {
+    /// `**bold**` and `*slanted*` without their stars, by `reply_html`'s rules.
+    fn unmarked(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(a) = rest.find("**") {
+            let Some(len) = rest[a + 2..].find("**").filter(|len| *len > 0) else { break };
+            out.push_str(&unslanted(&rest[..a]));
+            out.push_str(&unslanted(&rest[a + 2..a + 2 + len]));
+            rest = &rest[a + 4 + len..];
+        }
+        out.push_str(&unslanted(rest));
+        out
+    }
+    fn unslanted(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(a) = rest.find('*') {
+            let after = &rest[a + 1..];
+            let close = after.find('*').filter(|len| *len > 0 && !after.starts_with(char::is_whitespace) && !after[..*len].ends_with(char::is_whitespace));
+            match close {
+                Some(len) => {
+                    out.push_str(&rest[..a]);
+                    out.push_str(&after[..len]);
+                    rest = &after[len + 1..];
+                }
+                None => {
+                    out.push_str(&rest[..a + 1]);
+                    rest = after;
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+    /// `[label](address)` as `label（address）`, where `reply_html` would make it a link.
+    fn unlinked(text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(a) = rest.find('[') {
+            let found = rest[a + 1..].find("](").and_then(|mid| {
+                let (label, tail) = (&rest[a + 1..a + 1 + mid], &rest[a + 3 + mid..]);
+                let end = tail.find(')')?;
+                let url = tail[..end].trim();
+                let outside = url.starts_with("https://") || url.starts_with("http://");
+                let ok = (outside || (url.starts_with('/') && !url.starts_with("//"))) && !label.is_empty() && !label.contains('[') && !url.contains(char::is_whitespace);
+                ok.then(|| (label, url, a + 3 + mid + end + 1))
+            });
+            match found {
+                Some((label, url, next)) => {
+                    out.push_str(&unmarked(&rest[..a]));
+                    out.push_str(&format!("{}（{url}）", unmarked(label)));
+                    rest = &rest[next..];
+                }
+                None => {
+                    out.push_str(&unmarked(&rest[..a + 1]));
+                    rest = &rest[a + 1..];
+                }
+            }
+        }
+        out.push_str(&unmarked(rest));
+        out
+    }
+    /// One line's marks gone: code first, its words kept as they are.
+    fn inline(line: &str) -> String {
+        let mut out = String::new();
+        let mut rest = line;
+        while let Some(a) = rest.find('`') {
+            let Some(len) = rest[a + 1..].find('`') else { break };
+            out.push_str(&unlinked(&rest[..a]));
+            out.push_str(&rest[a + 1..a + 1 + len]);
+            rest = &rest[a + 2 + len..];
+        }
+        out.push_str(&unlinked(rest));
+        out
+    }
+    fn item(line: &str) -> Option<(bool, &str)> {
+        let line = line.trim_start();
+        if let Some(text) = ["- ", "* ", "• "].iter().find_map(|m| line.strip_prefix(m)) {
+            return Some((false, text));
+        }
+        let digits = line.chars().take_while(char::is_ascii_digit).count();
+        (digits > 0 && digits < 4).then(|| line[digits..].strip_prefix(". ").or_else(|| line[digits..].strip_prefix("、"))).flatten().map(|text| (true, text))
+    }
+    fn row(line: &str) -> Option<Vec<&str>> {
+        let inner = line.trim().strip_prefix('|')?.strip_suffix('|')?;
+        Some(inner.split('|').map(str::trim).collect())
+    }
+    /// A table's rows as lines: under a heading, each cell named by its column.
+    fn table(out: &mut Vec<String>, rows: &[Vec<&str>]) {
+        let rule = |r: &Vec<&str>| !r.is_empty() && r.iter().all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':'));
+        let head = (rows.len() > 1 && rule(&rows[1])).then(|| &rows[0]);
+        for r in rows.iter().skip(if head.is_some() { 2 } else { 0 }).filter(|r| !rule(r)) {
+            let cells: Vec<String> = match head {
+                Some(h) => r.iter().enumerate().map(|(i, c)| match h.get(i).map(|h| inline(h)).filter(|h| !h.is_empty()) {
+                    Some(name) => format!("{name}: {}", inline(c)),
+                    None => inline(c),
+                }).collect(),
+                None => r.iter().map(|c| inline(c)).collect(),
+            };
+            out.push(cells.join("，"));
+        }
+    }
+    let mut out: Vec<String> = vec![];
+    let (mut code, mut rows, mut number): (bool, Vec<Vec<&str>>, usize) = (false, vec![], 0);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if code {
+            if trimmed.starts_with("```") {
+                code = false;
+            } else {
+                out.push(line.to_string());
+            }
+            continue;
+        }
+        if let Some(cells) = row(line) {
+            rows.push(cells);
+            continue;
+        }
+        if !rows.is_empty() {
+            table(&mut out, &std::mem::take(&mut rows));
+        }
+        let listed = item(line);
+        number = match listed {
+            Some((true, _)) => number + 1,
+            _ => 0,
+        };
+        let heading = trimmed.trim_start_matches('#');
+        if trimmed.starts_with("```") {
+            code = true;
+        } else if trimmed.is_empty() {
+            out.push(String::new());
+        } else if let Some((ordered, text)) = listed {
+            out.push(if ordered { format!("{number}. {}", inline(text)) } else { format!("• {}", inline(text)) });
+        } else if let Some(text) = trimmed.strip_prefix("> ").or_else(|| (trimmed == ">").then_some("")) {
+            out.push(inline(text));
+        } else if trimmed.starts_with('#') && heading.starts_with(' ') {
+            out.push(format!("【{}】", inline(heading.trim())));
+        } else if trimmed.len() >= 3 && ["-", "*", "_"].iter().any(|c| trimmed.replace(c, "").is_empty()) {
+            out.push(String::new());
+        } else {
+            out.push(inline(line));
+        }
+    }
+    if !rows.is_empty() {
+        table(&mut out, &rows);
+    }
+    // One blank line at most between two, none at the ends.
+    let mut kept: Vec<String> = vec![];
+    for line in out {
+        if !(line.trim().is_empty() && kept.last().is_none_or(|l: &String| l.trim().is_empty())) {
+            kept.push(line);
+        }
+    }
+    while kept.last().is_some_and(|l| l.trim().is_empty()) {
+        kept.pop();
+    }
+    kept.join("\n")
+}
+
+#[cfg(test)]
+mod plain_tests {
+    use super::reply_plain;
+
+    #[test]
+    fn a_heading_is_its_own_line_in_brackets() {
+        assert_eq!(reply_plain("## 小结\n两行"), "【小结】\n两行");
+    }
+
+    #[test]
+    fn emphasis_and_code_marks_go_and_their_words_stay() {
+        assert_eq!(reply_plain("按你说的**没有发布**，这是*强调*，改 `index.html`；2 * 3 * 4 和 a**b"), "按你说的没有发布，这是强调，改 index.html；2 * 3 * 4 和 a**b");
+        assert_eq!(reply_plain("`**不加粗**`"), "**不加粗**", "inside code nothing is a mark");
+    }
+
+    #[test]
+    fn list_items_get_a_dot_or_their_number() {
+        assert_eq!(reply_plain("- 北郊\n* 城南\n• 东区"), "• 北郊\n• 城南\n• 东区");
+        assert_eq!(reply_plain("1. 先改\n1. 再发布\n3、最后看"), "1. 先改\n2. 再发布\n3. 最后看");
+    }
+
+    #[test]
+    fn a_table_is_one_line_per_row() {
+        assert_eq!(reply_plain("| 区域 | 配送费 |\n|---|---|\n| 城南 | **3 元** |\n| 北郊 | 6 元 |"), "区域: 城南，配送费: 3 元\n区域: 北郊，配送费: 6 元");
+        assert_eq!(reply_plain("| a | b |\n| c | d |"), "a，b\nc，d", "without a heading, the cells");
+    }
+
+    #[test]
+    fn a_link_is_its_label_and_address() {
+        assert_eq!(reply_plain("看[文档](https://example.com/a)和[订单](/shop/orders)"), "看文档（https://example.com/a）和订单（/shop/orders）");
+        assert_eq!(reply_plain("[x](javascript:alert(1))"), "[x](javascript:alert(1))", "what is no link stays as typed");
+    }
+
+    #[test]
+    fn a_code_block_keeps_its_lines_without_the_fences() {
+        assert_eq!(reply_plain("改成：\n```js\nlet a = **1**;\n  - y\n```\n好了"), "改成：\nlet a = **1**;\n  - y\n好了");
+    }
+
+    #[test]
+    fn a_rule_is_a_blank_line_and_blank_lines_run_together() {
+        assert_eq!(reply_plain("上面\n---\n下面"), "上面\n\n下面");
+        assert_eq!(reply_plain("一\n\n\n\n二\n\n"), "一\n\n二");
+        assert_eq!(reply_plain("> 引用的话\n正文"), "引用的话\n正文");
+    }
+
+    #[test]
+    fn a_mixed_reply_reads_well_as_plain_text() {
+        let reply = "## 借书结果\n\n已经借好了，**还剩 1 本**。\n\n| 书名 | 还剩 |\n|---|---|\n| 三体 | 1 |\n\n接下来：\n1. 到[图书角](/shelf/)取书\n2. 一个月内还\n\n---\n有问题再问我。";
+        assert_eq!(reply_plain(reply), "【借书结果】\n\n已经借好了，还剩 1 本。\n\n书名: 三体，还剩: 1\n\n接下来：\n1. 到图书角（/shelf/）取书\n2. 一个月内还\n\n有问题再问我。");
     }
 }

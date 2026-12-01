@@ -47,7 +47,7 @@ pub fn section(app: &App, user: &AdminUser) -> Value {
         })
         .collect();
     let kinds: Vec<Value> = hooked::ALL.into_iter().filter_map(offered).collect();
-    json!({ "list": list, "signing": signin::shown(app, user.id), "kinds": kinds })
+    json!({ "list": list, "signing": signin::shown(app, link::Owner::Admin(user.id)), "kinds": kinds })
 }
 
 /// A platform's steps, one a line, with the connection's address where it goes.
@@ -75,7 +75,7 @@ fn setup(app: &App, c: &link::Connection) -> Option<Value> {
 pub fn card(app: &App, conn: &crate::db::Connection, admin: i64, kind: &str) -> Value {
     let mine = |k: Kind| link::list(conn).unwrap_or_default().into_iter().rev().find(|c| c.admin_id == admin && c.kind == k);
     if kind == "weixin" {
-        return match (signin::shown(app, admin), mine(Kind::Weixin)) {
+        return match (signin::shown(app, link::Owner::Admin(admin)), mine(Kind::Weixin)) {
             (Some(s), _) => json!({ "watch": s["waiting"], "signing": s }),
             (None, Some(c)) => json!({ "connected": c.state == "on", "note": c.note }),
             (None, None) => json!({ "over": true }),
@@ -102,7 +102,7 @@ pub fn card(app: &App, conn: &crate::db::Connection, admin: i64, kind: &str) -> 
 
 /// The answer for an admin who may not change this, if `user` is one.
 fn not_builder(user: &AdminUser) -> Option<Response> {
-    (user.role != "builder").then(|| (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有搭建者（builder）可以改这项设置。", user.email)).into_response())
+    (user.role != "builder").then(|| (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有管理员可以改这项设置。", user.email)).into_response())
 }
 
 /// Whether the page's script sent this (a card in the chat), which wants words back and not a page.
@@ -131,7 +131,7 @@ pub async fn weixin_start(State(app): State<Shared>, Extension(user): Extension<
     if let Some(no) = not_builder(&user) {
         return no;
     }
-    let started = signin::begin(&app, user.id).await;
+    let started = signin::begin(&app, link::Owner::Admin(user.id)).await;
     answer(app, user, plain, started).await
 }
 
@@ -145,7 +145,7 @@ pub async fn pin(State(app): State<Shared>, Extension(user): Extension<AdminUser
     let digits: String = posted.one("digits").chars().filter(char::is_ascii_digit).collect();
     let done = if digits.is_empty() {
         Err("请填手机微信上显示的那几位数字。".to_string())
-    } else if signin::pin(&app, user.id, digits) {
+    } else if signin::pin(&app, link::Owner::Admin(user.id), digits) {
         Ok(())
     } else {
         Err("现在没有正在进行的微信连接：请重新点一次「连接微信」。".to_string())
@@ -159,7 +159,7 @@ pub async fn dismiss(State(app): State<Shared>, Extension(user): Extension<Admin
     if let Err(o) = content::checked(&user, req).await {
         return o.into_response();
     }
-    signin::dismiss(&app, user.id);
+    signin::dismiss(&app, link::Owner::Admin(user.id));
     answer(app, user, plain, Ok(())).await
 }
 
@@ -171,7 +171,7 @@ pub async fn state(State(app): State<Shared>, Extension(user): Extension<AdminUs
     if user.role != "builder" {
         return Json(json!({ "rev": "" })).into_response();
     }
-    let rev = signin::rev(&app, user.id);
+    let rev = signin::rev(&app, link::Owner::Admin(user.id));
     let a = app.clone();
     let (who, top) = (user.id, user.top);
     let rows = tokio::task::spawn_blocking(move || {

@@ -231,7 +231,7 @@ async fn the_environment_page_shows_routines_and_a_run_can_be_read() {
     app.set_model(Arc::new(adds_and_publishes(draft)));
     run_at(&app, T0).await;
     run_at(&app, T0 + 3600).await;
-    let session = admin_session(&app, "editor").await;
+    let session = admin_session(&app, "builder").await;
     let (_, _, page) = get_with(&app, "/admin/timers", Some(&session.0)).await;
     assert!(page.contains("daily") && page.contains("加一条新闻") && page.contains("做完了"), "{page}");
     let id = cms_harness::routines::runs(&app.conn(), Some("daily"), 1).unwrap()[0]["id"].as_i64().unwrap();

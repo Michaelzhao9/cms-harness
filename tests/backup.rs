@@ -99,7 +99,7 @@ fn bad_archives_change_nothing() {
     std::fs::create_dir_all(&empty).unwrap();
     let nobody = App::new(store::open(empty.join("harness.db").to_str().unwrap()).unwrap(), empty, "http://127.0.0.1:4200".into(), "x".into());
     let e = backup::restore_live(&app, &archive(&nobody)).unwrap_err();
-    assert!(e.contains("没有搭建者"), "{e}");
+    assert!(e.contains("没有管理员"), "{e}");
     assert_eq!(titles(&app), ["备份之前的笔记"], "the site is untouched");
     assert!(!dir.join("backups").exists(), "no safety copy for a refused restore");
     let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| n.contains("restore")).collect();

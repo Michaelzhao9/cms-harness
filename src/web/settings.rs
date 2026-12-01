@@ -1,8 +1,12 @@
 //! Settings: access (URLs and API keys), the chat model, skills, site notes, look, and accounts.
-//! Keys, admin management, the chat model and skills write system tables directly (the only admin writes
-//! outside `tools::call`); they need the builder role and CSRF. Site notes go through `set_site_notes`.
-//! The admins are the top account's alone: it appoints them and gives each the surfaces they manage (`reach`).
-//! An admin with surfaces of their own is given this page's two personal rows and no word of the rest.
+//! Keys, the accounts, the chat model and skills write system tables directly (the only admin writes
+//! outside `tools::call`); they need an admin and CSRF. Site notes go through `set_site_notes`.
+//!
+//! The accounts are three roles, each managing the next (`manages`): the top admin appoints admins and editors,
+//! an admin looks after the editors whose surfaces are within their own, an editor manages nobody. What belongs
+//! to the whole environment (the model, keys, addresses, the upgrade) is for admins who have all of it; backup
+//! and restore are the top admin's alone. An account with surfaces of its own is given its two personal rows,
+//! an admin also the editors row, and no word of the rest.
 
 use super::admin::MARKS;
 use super::content::{self, Out, Posted};
@@ -21,8 +25,10 @@ const ENV_MODEL: &str = "对话用的模型由服务器的环境变量（LLM_PRO
 const NEW_URL_NEEDS_KEY: &str = "换了接口地址：请重新填一次密钥。保存过的密钥只会发给原来的地址。";
 /// A skill zip upload: the 20 MB download cap plus room for the form.
 pub const SKILL_BODY_LIMIT: usize = skills::MAX_DOWNLOAD + 1024 * 1024;
-const LAST_BUILDER: &str = "至少要留一位搭建者（builder）：请先添加另一位搭建者，再删除这个账号。";
-const TOP_ONLY: &str = "只有最高管理员可以添加、重设、删除管理员，和决定谁管理什么。";
+const LAST_BUILDER: &str = "至少要留一位管理员：请先添加另一位管理员，再删除这个账号。";
+const TOP_ONLY: &str = "只有最高管理员可以添加管理员，和把一个账号改成管理员或编辑。你可以添加编辑。";
+const TOP_OWN_PASSWORD: &str = "最高管理员的密码只能由他自己改。";
+const ADMINS_ONLY: &str = "账号由管理员来管：编辑不能添加、重设或删除账号。";
 const TOP_STAYS: &str = "最高管理员的账号不能删除：整个环境归它管理，别的管理员也由它任命。";
 const TOP_HAS_ALL: &str = "最高管理员管理整个环境，不能只分给它几个端。";
 
@@ -122,14 +128,81 @@ fn scope_label(s: Scope) -> &'static str {
     }
 }
 
-/// What an account may do, as its own row says it. One with surfaces of its own changes no structure, whatever
-/// its role.
+/// What an account may do, as its own row says it.
 fn role_label(user: &AdminUser) -> &'static str {
-    match user.role.as_str() {
-        _ if !user.whole() => "管理分给你的端，可以改内容和发布",
-        "builder" => "搭建者，可以改结构和发布",
-        _ => "编辑，可以改内容和发布",
+    match (user.top, user.role.as_str(), user.whole()) {
+        (true, ..) => "最高管理员，什么都可以做",
+        (_, "builder", true) => "管理员，可以改页面、结构和内容",
+        (_, "builder", false) => "管理员，管理分给你的端：可以改页面、结构和内容",
+        (_, _, true) => "编辑，可以改内容和发布",
+        (_, _, false) => "编辑，管理分给你的端：可以改内容和发布",
     }
+}
+
+/// An account as its row has it.
+struct Account {
+    id: i64,
+    email: String,
+    role: String,
+    top: bool,
+    ends: Option<Vec<String>>,
+}
+
+impl Account {
+    fn read(r: &crate::db::Row) -> crate::db::Result<Account> {
+        Ok(Account { id: r.get(0)?, email: r.get(1)?, role: r.get(2)?, top: r.get(3)?, ends: crate::reach::parse(r.get(4)?) })
+    }
+
+    fn by_id(conn: &crate::db::Connection, id: i64) -> Result<Option<Account>, Out> {
+        conn.query_row("SELECT id, email, role, top, ends FROM admins WHERE id = ?1", [id], Account::read).optional().map_err(db)
+    }
+}
+
+/// Whether surfaces (`None`: the whole environment) lie within what `user` has themselves.
+fn within(user: &AdminUser, ends: &Option<Vec<String>>) -> bool {
+    match (&user.ends, ends) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(mine), Some(theirs)) => theirs.iter().all(|e| mine.contains(e)),
+    }
+}
+
+/// One layer manages the next. The top admin manages every other account. An admin manages the editors whose
+/// reach does not go beyond their own: an editor with the whole environment, or with a surface the admin lacks,
+/// is the top admin's. Admins do not manage each other, an editor manages nobody, and nobody manages themselves
+/// or the top account here.
+fn manages(user: &AdminUser, a: &Account) -> bool {
+    a.id != user.id && !a.top && (user.top || (user.role == "builder" && a.role == "editor" && within(user, &a.ends)))
+}
+
+/// Account `id` when it is `user`'s to manage. Any other, the top account and an admin's fellow admins among
+/// them, is answered exactly as one that does not exist: asking by number tells nothing of who is there.
+fn managed(conn: &crate::db::Connection, user: &AdminUser, id: i64) -> Result<Result<Account, String>, Out> {
+    Ok(Account::by_id(conn, id)?.filter(|a| manages(user, a)).ok_or_else(|| format!("账号 {id} 不存在：请刷新页面。")))
+}
+
+/// The accounts row of the page, for an admin: the accounts they see (the top admin all of them, an admin the
+/// editors they manage) and the surfaces they may give.
+fn accounts_section(conn: &crate::db::Connection, user: &AdminUser) -> Result<(Vec<Value>, Vec<Value>), Out> {
+    let all = surfaces(conn);
+    let mut stmt = conn.prepare("SELECT id, email, role, top, ends FROM admins ORDER BY id").map_err(db)?;
+    let rows: Vec<Account> = stmt.query_map([], Account::read).map_err(db)?.collect::<crate::db::Result<_>>().map_err(db)?;
+    let listed = rows
+        .into_iter()
+        .filter(|a| user.top || manages(user, a))
+        .map(|a| {
+            // Each surface by its title; one that is no surface any more by the name it was given under.
+            let manages = a.ends.as_ref().map(|names| {
+                let title = |n: &String| all.iter().find(|s| s["name"] == **n).map_or(json!(n), |s| s["title"].clone());
+                names.iter().map(|n| json!({ "name": n, "title": title(n) })).collect::<Vec<_>>()
+            });
+            json!({ "id": a.id, "email": a.email, "role": if a.role == "builder" { "管理员" } else { "编辑" }, "editor": a.role != "builder", "me": a.id == user.id,
+                "top": a.top, "ends": a.ends, "manages": manages })
+        })
+        .collect();
+    // Only surfaces they have themselves are theirs to give.
+    let mine = all.into_iter().filter(|s| user.ends.as_ref().is_none_or(|m| m.iter().any(|e| s["name"] == e.as_str()))).collect();
+    Ok((listed, mine))
 }
 
 /// Every surface there is, drafted or live, as the admins' forms offer them: the site itself first, its name
@@ -144,21 +217,24 @@ fn surfaces(conn: &crate::db::Connection) -> Vec<Value> {
     std::iter::once(json!({ "name": "", "title": "" })).chain(all.into_iter().map(|e| json!({ "name": e.name, "title": e.title }))).collect()
 }
 
-/// What an admins form chose: `None` for the whole environment, or the surfaces ticked. Only surfaces there are
-/// can be given, and at least one: an admin with none would open the back office onto nothing.
-fn chosen(conn: &crate::db::Connection, posted: &Posted) -> Result<Option<Vec<String>>, String> {
+/// What an accounts form chose: `None` for the whole environment, or the surfaces ticked. Only surfaces there are
+/// can be given, and at least one: an account with none would open the back office onto nothing. Whoever gives
+/// gives only what they have: one with surfaces of their own cannot give the whole environment, and a surface
+/// they lack is answered as one that is not there.
+fn chosen(conn: &crate::db::Connection, user: &AdminUser, posted: &Posted) -> Result<Option<Vec<String>>, String> {
     match posted.one("reach") {
-        "whole" => Ok(None),
+        "whole" if user.whole() => Ok(None),
+        "whole" => Err("你管理的是其中几个端，不能把整个环境分给别人：请勾选你管理的端。".into()),
         "ends" => {
             let mut picked = posted.fields.get("end").cloned().unwrap_or_default();
             picked.sort();
             picked.dedup();
-            let known = surfaces(conn);
+            let known: Vec<Value> = surfaces(conn).into_iter().filter(|k| within(user, &Some(vec![k["name"].as_str().unwrap_or_default().to_string()]))).collect();
             if let Some(name) = picked.iter().find(|p| !known.iter().any(|k| k["name"] == **p)) {
                 return Err(format!("没有“{name}”这个端：请刷新页面再选。"));
             }
             if picked.is_empty() {
-                return Err("请至少勾选一个端。要让这位管理员管理全部，请选“整个环境”。".into());
+                return Err("请至少勾选一个端。".into());
             }
             Ok(Some(picked))
         }
@@ -239,12 +315,20 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
         "saved": extra.saved,
         "open": extra.open,
     });
+    let builder = user.role == "builder";
+    // An admin has the accounts they manage, whatever their own reach.
+    if builder {
+        let (admins, surfaces) = accounts_section(&app.conn(), user)?;
+        ctx["accounts"] = json!({ "top": user.top, "whole": user.whole() });
+        ctx["admins"] = json!(admins);
+        ctx["surfaces"] = json!(surfaces);
+        ctx["revealed"] = json!(extra.revealed.map(|(email, password)| json!({ "email": email, "password": password })));
+    }
     // An account with surfaces of its own is given nothing else: what the page is not given, it cannot show.
     if !user.whole() {
         return Ok(Out::Page(status, "settings.html", content::shell(app, user, "settings", ctx)));
     }
-    let builder = user.role == "builder";
-    let (keys, admins, surfaces) = {
+    let keys = {
         let conn = app.conn();
         let mut stmt = conn.prepare("SELECT id, name, scopes, created_at, revoked FROM api_keys ORDER BY id DESC").map_err(db)?;
         let keys: Vec<Value> = stmt
@@ -262,26 +346,7 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
             .map_err(db)?
             .collect::<crate::db::Result<_>>()
             .map_err(db)?;
-        // Who the admins are, and what each manages, is the top account's to see.
-        let surfaces = if user.top { surfaces(&conn) } else { vec![] };
-        let mut stmt = conn.prepare(if user.top { "SELECT id, email, role, top, ends FROM admins ORDER BY id" } else { "SELECT id, email, role, top, ends FROM admins WHERE 1 = 0" }).map_err(db)?;
-        let admins: Vec<Value> = stmt
-            .query_map([], |r| {
-                let id: i64 = r.get(0)?;
-                let role: String = r.get(2)?;
-                let ends = crate::reach::parse(r.get(4)?);
-                // Each surface by its title; one that is no surface any more by the name it was given under.
-                let manages = ends.as_ref().map(|names| {
-                    let title = |n: &String| surfaces.iter().find(|s| s["name"] == **n).map_or(json!(n), |s| s["title"].clone());
-                    names.iter().map(|n| json!({ "name": n, "title": title(n) })).collect::<Vec<_>>()
-                });
-                Ok(json!({ "id": id, "email": r.get::<_, String>(1)?, "role": if role == "builder" { "搭建者" } else { "编辑" }, "me": id == user.id,
-                    "top": r.get::<_, bool>(3)?, "ends": ends, "manages": manages }))
-            })
-            .map_err(db)?
-            .collect::<crate::db::Result<_>>()
-            .map_err(db)?;
-        (keys, admins, surfaces)
+        keys
     };
     let notes = content::tool(app, user, "get_site_notes", json!({})).map_err(content::internal)?;
     let site = content::tool(app, user, "get_site_settings", json!({})).map_err(content::internal)?;
@@ -305,9 +370,6 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
         "langs": langs_section(app),
         "site_name_draft": site["name"]["value"].as_str().unwrap_or_default(),
         "name_status": site["name"]["status"],
-        "admins": admins,
-        "surfaces": surfaces,
-        "revealed": extra.revealed.map(|(email, password)| json!({ "email": email, "password": password })),
         // Where messages go is the builder's to see: an address is a way into someone's group.
         "hooks": if builder { crate::hooks::section(app) } else { Value::Null },
         // Which chat apps reach the assistant, and as whom.
@@ -372,7 +434,7 @@ async fn handle(app: Shared, user: AdminUser, req: Request, builder_only: bool, 
     let row = row_of(req.uri().path());
     // Before the body is read: a restore may be a gigabyte, and an editor's is not held in memory to be refused.
     if builder_only && user.role != "builder" {
-        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有搭建者（builder）可以改这项设置。", user.email)).into_response();
+        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有管理员可以改这项设置。", user.email)).into_response();
     }
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
@@ -475,11 +537,12 @@ pub async fn change_password(State(app): State<Shared>, Extension(user): Extensi
     .await
 }
 
-/// Appointing admins is the top account's alone: said before the form is read, to any other account alike.
 const BACKUP_TOP_ONLY: &str = "只有最高管理员可以备份和恢复：备份里是整个环境，所有管理员的账号也在里面。";
 
-fn not_top(user: &AdminUser) -> Option<Response> {
-    (!user.top).then(|| (StatusCode::FORBIDDEN, TOP_ONLY).into_response())
+/// The accounts are an admin's to manage: said to an editor before the form is read. Which accounts an admin
+/// manages is each handler's to ask (`managed`).
+fn not_admin(user: &AdminUser) -> Option<Response> {
+    (user.role != "builder").then(|| (StatusCode::FORBIDDEN, ADMINS_ONLY).into_response())
 }
 
 /// Ends what an account had under way, as a new password does: each session's conversation, and its chat apps.
@@ -493,22 +556,29 @@ fn under_way<'a>(app: &'a App, conn: &'a crate::db::Connection, id: i64) -> impl
     }
 }
 
+/// `POST /admin/settings/admins`: a new account. The top admin makes admins and editors; an admin makes editors,
+/// with surfaces they have themselves.
 pub async fn add_admin(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
-    if let Some(no) = not_top(&user) {
+    if let Some(no) = not_admin(&user) {
         return no;
     }
     handle(app, user, req, false, |app, user, posted| {
         let email = auth::normalize_email(posted.one("email"));
-        let role = posted.one("role");
+        // A form that names no role adds an editor: the least that an account can be.
+        let role = Some(posted.one("role")).filter(|r| !r.is_empty()).unwrap_or("editor");
+        if !user.top && auth::stored_role(role) != Some("editor") {
+            return refused(app, user, TOP_ONLY.into());
+        }
         // `create_admin` resets an existing admin (password and role): adding must never do that.
         let made = {
             let conn = app.conn();
             let exists = conn.query_row("SELECT 1 FROM admins WHERE lower(email) = ?1", [&email], |_| Ok(())).optional().map_err(db)?.is_some();
-            // A form that says nothing of surfaces adds an admin for the whole environment. What it does say is
-            // read before the account is made: a refused choice makes nobody.
-            let ends = if posted.one("reach").is_empty() { Ok(None) } else { chosen(&conn, &posted) };
+            // A form that says nothing of surfaces adds an account for the whole environment, from one who has it
+            // to give. What it does say is read before the account is made: a refused choice makes nobody.
+            let ends = if posted.one("reach").is_empty() && user.whole() { Ok(None) } else { chosen(&conn, user, &posted) };
             match ends {
-                _ if exists => Err(format!("“{email}”已经是管理员了：要给他新密码，请用列表里的“重设密码”。")),
+                // Said the same of any address in use, whoever's it is.
+                _ if exists => Err(format!("“{email}”已经有账号了：要给他新密码，请用列表里的“重设密码”，列表里没有的请找最高管理员。")),
                 Err(e) => Err(e),
                 Ok(ends) => auth::create_admin(&conn, &email, role, None).and_then(|password| {
                     if ends.is_some() {
@@ -528,26 +598,26 @@ pub async fn add_admin(State(app): State<Shared>, Extension(user): Extension<Adm
 }
 
 pub async fn reset_admin(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
-    if let Some(no) = not_top(&user) {
+    if let Some(no) = not_admin(&user) {
         return no;
     }
     handle(app, user, req, false, move |app, user, _| {
-        // The top account's own password too: nobody else gets this far.
         if id == user.id {
             return refused(app, user, "要改自己的密码，请用上面的“修改密码”，它需要原密码。".into());
         }
         let done = {
             let conn = app.conn();
-            match conn.query_row("SELECT email, role FROM admins WHERE id = ?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional().map_err(db)? {
+            match (about_the_top(&conn, user, id, TOP_OWN_PASSWORD)?, managed(&conn, user, id)?) {
+                (Some(top), _) => Err(top),
                 // The role is the stored one, never the form's.
-                Some((email, role)) => {
+                (None, Ok(a)) => {
                     let end = under_way(app, &conn, id);
-                    auth::create_admin(&conn, &email, &role, None).map(|p| {
+                    auth::create_admin(&conn, &a.email, &a.role, None).map(|p| {
                         end();
-                        (email, p)
+                        (a.email, p)
                     })
                 }
-                None => Err(format!("管理员 {id} 不存在：请刷新页面。")),
+                (None, Err(e)) => Err(e),
             }
         };
         match done {
@@ -558,19 +628,24 @@ pub async fn reset_admin(State(app): State<Shared>, Extension(user): Extension<A
     .await
 }
 
-/// `POST /admin/settings/admins/<id>/ends`: the surfaces an admin manages, or the whole environment again (the
-/// top account only, and never for itself).
+/// What a top admin is told when a form is about a top account, their own or another's (there may be more than
+/// one): no top account is narrowed, changed or removed here by anyone.
+fn about_the_top(conn: &crate::db::Connection, user: &AdminUser, id: i64, said: &str) -> Result<Option<String>, Out> {
+    Ok((user.top && Account::by_id(conn, id)?.is_some_and(|a| a.top)).then(|| said.to_string()))
+}
+
+/// `POST /admin/settings/admins/<id>/ends`: the surfaces an account manages, or the whole environment again.
 pub async fn set_admin_ends(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
-    if let Some(no) = not_top(&user) {
+    if let Some(no) = not_admin(&user) {
         return no;
     }
     handle(app, user, req, false, move |app, user, posted| {
         let done = {
             let conn = app.conn();
-            match conn.query_row("SELECT top FROM admins WHERE id = ?1", [id], |r| r.get::<_, bool>(0)).optional().map_err(db)? {
-                None => Err(format!("管理员 {id} 不存在：请刷新页面。")),
-                Some(true) => Err(TOP_HAS_ALL.to_string()),
-                Some(false) => chosen(&conn, &posted).and_then(|ends| {
+            match (about_the_top(&conn, user, id, TOP_HAS_ALL)?, managed(&conn, user, id)?) {
+                (Some(top), _) => Err(top),
+                (None, Err(e)) => Err(e),
+                (None, Ok(_)) => chosen(&conn, user, &posted).and_then(|ends| {
                     let mut now = auth::ends_of(&conn, id);
                     if let Some(list) = &mut now {
                         list.sort();
@@ -594,21 +669,53 @@ pub async fn set_admin_ends(State(app): State<Shared>, Extension(user): Extensio
     .await
 }
 
+/// `POST /admin/settings/admins/<id>/role`: an editor made an admin, or an admin an editor. The top admin's alone.
+pub async fn set_admin_role(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
+    if !user.top {
+        return (StatusCode::FORBIDDEN, TOP_ONLY).into_response();
+    }
+    handle(app, user, req, false, move |app, user, posted| {
+        let done = {
+            let conn = app.conn();
+            match (about_the_top(&conn, user, id, "最高管理员的角色不能改。")?, managed(&conn, user, id)?) {
+                (Some(top), _) => Err(top),
+                (None, Err(e)) => Err(e),
+                (None, Ok(a)) if auth::stored_role(posted.one("role")) == Some(a.role.as_str()) => Ok(()),
+                // What they may do changes: what they had under way does not go on with the old rights.
+                (None, Ok(_)) => {
+                    let end = under_way(app, &conn, id);
+                    auth::set_role(&conn, id, posted.one("role")).map(|()| end())
+                }
+            }
+        };
+        match done {
+            Ok(()) => Ok(Out::Go("/admin/settings?saved=role#s-admins".into())),
+            Err(e) => refused(app, user, e),
+        }
+    })
+    .await
+}
+
 pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
-    if let Some(no) = not_top(&user) {
+    if let Some(no) = not_admin(&user) {
         return no;
     }
     handle(app, user, req, false, move |app, user, posted| {
-        let found = app.conn().query_row("SELECT email, top FROM admins WHERE id = ?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))).optional().map_err(db)?;
-        let email = match found {
-            None => return refused(app, user, format!("管理员 {id} 不存在：请刷新页面。")),
+        let found = {
+            let conn = app.conn();
             // Nobody removes the top account, itself included: there would be nobody left to appoint anyone.
-            Some((_, true)) => return refused(app, user, TOP_STAYS.into()),
-            Some((email, false)) => email,
+            match (about_the_top(&conn, user, id, TOP_STAYS)?, managed(&conn, user, id)?) {
+                (Some(top), _) => Err(top),
+                (None, found) => found,
+            }
+        };
+        let email = match found {
+            Ok(a) => a.email,
+            Err(e) => return refused(app, user, e),
         };
         if posted.one("confirm") != "1" {
             let ctx = json!({
-                "heading": format!("删除管理员 {email}？"),
+                "heading": format!("删除账号 {email}？"),
                 "message": "删除后这个账号不能再登录后台，它的登录也会马上失效。要恢复只能重新添加。",
                 "action": format!("/admin/settings/admins/{id}/delete"),
                 "back": "/admin/settings",
@@ -625,7 +732,7 @@ pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<
                 .map_err(db)?;
             if n > 0 {
                 // What their assistant was in the middle of ends with them. The number may be given to the next
-                // administrator: no browser of this one's is theirs, and no chat app paired with this one speaks
+                // account: no browser of this one's is theirs, and no chat app paired with this one speaks
                 // as them.
                 end();
                 crate::auth::forget_devices(&conn, &format!("admin:{id}")).map_err(db)?;
@@ -633,7 +740,7 @@ pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<
             let exists = conn.query_row("SELECT 1 FROM admins WHERE id = ?1", [id], |_| Ok(())).optional().map_err(db)?.is_some();
             match (n, exists) {
                 (0, true) => Err(LAST_BUILDER.to_string()),
-                (0, false) => Err(format!("管理员 {id} 不存在：请刷新页面。")),
+                (0, false) => Err(format!("账号 {id} 不存在：请刷新页面。")),
                 _ => Ok(()),
             }
         };
@@ -734,7 +841,7 @@ pub async fn detect_models(State(app): State<Shared>, Extension(user): Extension
         Err(o) => return o.into_response(),
     };
     if user.role != "builder" {
-        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有搭建者（builder）可以改这项设置。", user.email)).into_response();
+        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有管理员可以改这项设置。", user.email)).into_response();
     }
     let a = app.clone();
     let p = posted_form(&posted);
@@ -823,7 +930,7 @@ async fn chatgpt_form<F: std::future::Future<Output = Result<String, String>>>(a
         Err(o) => return o.into_response(),
     };
     if user.role != "builder" {
-        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有搭建者（builder）可以改这项设置。", user.email)).into_response();
+        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有管理员可以改这项设置。", user.email)).into_response();
     }
     let done = if app.env_model.get().is_some() { Err(ENV_MODEL.to_string()) } else { f(app.clone(), posted).await };
     let mut resp = content::blocking(move || match done {
@@ -1047,7 +1154,7 @@ pub async fn test_hook(State(app): State<Shared>, Extension(user): Extension<Adm
         return o.into_response();
     }
     if user.role != "builder" {
-        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有搭建者（builder）可以改这项设置。", user.email)).into_response();
+        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有管理员可以改这项设置。", user.email)).into_response();
     }
     match crate::hooks::test(&app, id).await {
         Ok(()) => Out::Go("/admin/settings?saved=hooksent#s-hooks".into()).into_response(),
@@ -1098,7 +1205,7 @@ pub async fn install_skill(State(app): State<Shared>, Extension(user): Extension
         Err(o) => return o.into_response(),
     };
     if user.role != "builder" {
-        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有搭建者（builder）可以安装技能。", user.email)).into_response();
+        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有管理员可以安装技能。", user.email)).into_response();
     }
     let upload = posted.files.iter().find(|(input, _, _)| input == "zip");
     let url = posted.one("url").trim().to_string();

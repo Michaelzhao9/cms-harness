@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}{{ of|t }} · {{ "AI 助理"|t }}{% endblock %}
+{% block main %}
+{%- import "icons.html" as i %}
+{#- A surface's assistant: the model its members' own assistants run on. Three fields and nothing else; filled in
+    is on, empty is off. What the surface lets its assistant do is written in the surface itself, not here. -#}
+<div class="page env basics">
+<p class="cfg-of">{{ i.icon("gear", 15) }}{{ of|t }} · {{ "配置"|t }}</p>
+<h1>{{ "AI 助理"|t }}</h1>
+{% if error %}<p class="note bad" role="alert">{{ error|t }}</p>{% endif %}
+{% if saved == "on" %}<p class="note good" role="status">{{ "已保存，这个端的 AI 助理打开了。"|t }}</p>{% endif %}
+{% if saved == "off" %}<p class="note good" role="status">{{ "已关掉。"|t }}</p>{% endif %}
+
+<section aria-label="{{ '这个端准备好了没有'|t }}">
+<ul class="went">
+<li><span class="grow"><span class="name">{{ "函数"|t }}</span><span class="by">{{ functions|t }}</span></span><span class="kind{% if not functions_ready %} pending{% endif %}">{{ ("好了" if functions_ready else "还没有")|t }}</span></li>
+<li><span class="grow"><span class="name">{{ "页面"|t }}</span><span class="by">{{ pages|t }}</span></span><span class="kind{% if not pages_ready %} pending{% endif %}">{{ ("好了" if pages_ready else "还没有")|t }}</span></li>
+</ul>
+</section>
+
+<section aria-label="{{ '模型'|t }}">
+<form class="fields" method="post" action="{{ here|safe }}" autocomplete="off">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="fd"><label class="lb" for="ai-url">{{ "接口地址"|t }}</label><input class="in mono" id="ai-url" type="url" name="base_url" value="{{ base_url }}" list="ai-known" placeholder="{{ 'https://…'|t }}" autocapitalize="none" spellcheck="false">
+<datalist id="ai-known">{% for p in presets %}<option value="{{ p.base_url }}">{{ p.name|t }}</option>
+{% endfor %}</datalist></div>
+<div class="fd"><label class="lb" for="ai-key">{{ "密钥"|t }}</label><input class="in" id="ai-key" type="password" name="key" autocomplete="off" placeholder="{{ ('已保存，不显示。要换就重新填'|t) if key_set else ('这家服务给你的 API 密钥'|t) }}"></div>
+<div class="fd"><label class="lb" for="ai-model">{{ "型号"|t }}</label><input class="in mono" id="ai-model" type="text" name="model" value="{{ model }}" placeholder="{{ '比如 claude-opus-5-5'|t }}" autocapitalize="none" spellcheck="false"></div>
+<div class="actions"><button type="submit" class="btn">{{ "保存"|t }}</button>{% if on %}<button type="submit" class="btn2" name="off" value="1" formnovalidate>{{ "关掉"|t }}</button>{% endif %}</div>
+</form>
+</section>
+</div>
+{% endblock %}

@@ -16,7 +16,7 @@
 <li><span class="grow"><span class="name">{{ "网址"|t }}</span><span class="by"><code>{{ end.url or end.path }}</code></span></span><span class="kind{% if st != 'published' %} pending{% endif %}">{{ status[st]|t }}</span></li>
 <li><span class="grow"><span class="name">{{ "文件"|t }}</span><span class="by">{{ end.files }} {{ "file" if lang == "en" and end.files == 1 else ("个文件"|t) }}</span></span>{% if end.status != "deleting" %}<a class="txt" href="/admin/env/fit?end={{ end.name }}">{{ "适配情况"|t }}</a>{% endif %}</li>
 {% if not mine -%}
-<li><span class="grow"><span class="name">{{ "名字"|t }}</span><span class="by">{{ end.title }}</span></span>{% if not end.name %}<a class="txt" href="/admin/settings">{{ "在设置里改"|t }}</a>{% endif %}</li>
+<li><span class="grow"><span class="name">{{ "名字"|t }}</span><span class="by">{{ end.title }}</span></span>{% if not end.name and can_remove %}<a class="txt" href="/admin/settings">{{ "在设置里改"|t }}</a>{% endif %}</li>
 <li><span class="grow"><span class="name">{{ "谁能进"|t }}</span><span class="by">{% if end.enter == "public" %}{{ "所有人都能进"|t }}{% elif end.enter == "members" %}{{ "登录的会员才能进"|t }}{% else %}{{ "符合条件的会员才能进："|t }}<span class="mono">{{ end.enter }}</span>{% endif %}</span></span></li>
 {%- endif %}
 </ul>
@@ -38,6 +38,8 @@
 <div class="actions"><button type="submit" class="btn">{{ "保存"|t }}</button></div>
 </form>
 </section>
+{% endif -%}
+{% if mine and can_remove -%}
 
 <section aria-labelledby="b-del">
 <h2 id="b-del">{{ "删除这个端"|t }}</h2>

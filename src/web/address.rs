@@ -225,7 +225,7 @@ pub async fn subdomains_switch(State(app): State<Shared>, Extension(user): Exten
         Err(o) => return o.into_response(),
     };
     if user.role != "builder" {
-        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有搭建者（builder）可以改网址。", user.email)).into_response();
+        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有管理员可以改网址。", user.email)).into_response();
     }
     let host = host_key(&app.origin);
     let name = host.split(':').next().unwrap_or_default().to_string();
@@ -318,7 +318,7 @@ pub async fn switch(State(app): State<Shared>, Extension(user): Extension<AdminU
         Err(o) => return o.into_response(),
     };
     if user.role != "builder" {
-        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有搭建者（builder）可以改网址。", user.email)).into_response();
+        return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有管理员可以改网址。", user.email)).into_response();
     }
     let typed = posted.one("admin_origin").trim().to_string();
     let chosen: Result<Option<String>, String> = if app.env_admin_origin.get().is_some() {

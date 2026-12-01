@@ -6,7 +6,7 @@
 <div class="setup">
 <h2>{{ "还没有配置对话用的模型"|t }}</h2>
 {% if chat.builder %}<p>{{ "到"|t }}<a href="/admin/settings#s-model">{{ "设置 → 对话用的模型"|t }}</a>{{ "选一家服务、填上密钥；也可以在服务器上设置环境变量 LLM_API_KEY 后重启。"|t }}</p>
-{%- else %}<p>{{ "请搭建者到"|t }}<a href="/admin/settings#s-model">{{ "设置 → 对话用的模型"|t }}</a>{{ "里配置，或者在服务器上设置环境变量 LLM_API_KEY。"|t }}</p>{% endif %}
+{%- else %}<p>{{ "请管理员到"|t }}<a href="/admin/settings#s-model">{{ "设置 → 对话用的模型"|t }}</a>{{ "里配置，或者在服务器上设置环境变量 LLM_API_KEY。"|t }}</p>{% endif %}
 <p class="small">{{ "不用对话时，后台的其他功能照常可用。"|t }}</p>
 </div>
 {%- else -%}
