@@ -920,6 +920,12 @@ body.signin { background: #efeff1; }
 ::view-transition-old(stage) { animation: none; }
 ::view-transition-new(stage) { animation: hc-vt-in var(--vt-swap) var(--ease) both; }
 :root:has(.stage:is(.w-tablet, .w-mobile, .v-split))::view-transition-old(stage), :root:has(.stage:is(.w-tablet, .w-mobile, .v-split))::view-transition-new(stage) { width: 100%; height: 100%; object-fit: none; object-position: center top; }
+/* The preview changing width (`vt-width`, admin.js): the pane stays and the picture in it changes. The two
+   pictures do not agree, so the old one fades out while the new one fades in, both in the first part of the
+   way, as the chat's do; the toolbar above is simply as it is now. */
+.vt-width::view-transition-old(main) { display: none; }
+.vt-width::view-transition-old(stage) { animation: hc-vt-out var(--vt-swap) var(--ease) both; }
+.vt-width::view-transition-new(stage) { animation: hc-vt-in var(--vt-swap) var(--ease) both; }
 /* The preview loaded again after a change dims a little while the new page comes and lights up when it is
    there, so the swap is not a hard cut on a fully lit page. admin.js marks the stage (`reloading`) from the
    reload until the page answers. */

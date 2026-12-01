@@ -29,7 +29,7 @@
 <details class="menu" data-menu>
 <summary class="ib wide" aria-label="{{ '预览宽度：'|t }}{{ names[width] }}">{{ i.icon(icons[width], 17) }}{{ i.icon("caret-down", 10) }}</summary>
 <div class="pop" role="menu">
-{% for w in ["desktop", "tablet", "mobile"] %}<a role="menuitemradio" href="{{ links[w]|safe }}" aria-checked="{{ 'true' if width == w else 'false' }}">{{ i.icon(icons[w], 17) }}{{ names[w] }}{{ "宽度"|t }}</a>
+{% for w in ["desktop", "tablet", "mobile"] %}<a role="menuitemradio" href="{{ links[w]|safe }}" data-w="{{ w }}" data-label="{{ '预览宽度：'|t }}{{ names[w] }}" aria-checked="{{ 'true' if width == w else 'false' }}">{{ i.icon(icons[w], 17) }}{{ names[w] }}{{ "宽度"|t }}</a>
 {% endfor -%}
 </div>
 </details>

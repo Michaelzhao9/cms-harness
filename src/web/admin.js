@@ -55,17 +55,17 @@ function mode() {
 
 /** Runs `change` as an animated transition where the browser can (the old and new layouts morph into each
  * other), else at once. Nothing moves for people who asked for less motion. `kind` marks the page while it runs
- * (`vt-chat`: the chat is changing size), for what admin.css moves only then. */
+ * (`vt-chat`: the chat is changing size; `vt-width`: the preview is changing width), for what admin.css moves only then. */
 let moving = null;
 function animate(change, kind) {
   if (!document.startViewTransition || calm()) return change();
   const root = document.documentElement;
-  root.classList.remove('vt-nav', 'vt-chat');
+  root.classList.remove('vt-nav', 'vt-chat', 'vt-width');
   if (kind) root.classList.add(kind);
   const t = (moving = document.startViewTransition(change));
   // One that is cut short by the next (two quick presses) ends at once: that is its promise turned down.
   t.ready.catch(() => {});
-  return t.finished.catch(() => {}).finally(() => { if (moving === t) root.classList.remove('vt-nav', 'vt-chat'); });
+  return t.finished.catch(() => {}).finally(() => { if (moving === t) root.classList.remove('vt-nav', 'vt-chat', 'vt-width'); });
 }
 
 /** Whether the person asked their system for less motion. */
@@ -1454,6 +1454,57 @@ if (stage) {
   fitFrames();
   new ResizeObserver(fitFrames).observe(stage);
 }
+
+// The preview's width. Desktop, tablet and phone are links that load the whole admin again, and still do without
+// this script. Here the stage changes width where it stands: the preview keeps its page and its place, and the
+// two pictures change places in one short motion (admin.css, `vt-width`). The width lives in the address (`w`),
+// where the links put it, and everything else that carries it on is told.
+const WIDTHS = ['desktop', 'tablet', 'mobile'];
+function setWidth(a, w) {
+  stage.classList.remove(...WIDTHS.map((x) => `w-${x}`));
+  stage.classList.add(`w-${w}`);
+  fitFrames();
+  // The menu says the new width: its button's picture and name, and the item that is checked.
+  const menu = a.closest('details');
+  for (const item of $$('a[data-w]', menu)) item.setAttribute('aria-checked', String(item === a));
+  const summary = $('summary', menu);
+  summary.setAttribute('aria-label', a.dataset.label);
+  $('svg', summary).replaceWith($('svg', a).cloneNode(true));
+  menu.removeAttribute('open');
+  const url = new URL(location.href);
+  url.searchParams.set('w', w);
+  history.replaceState(null, '', url);
+  const field = $('[data-address] input[name="w"]');
+  if (field) field.value = w;
+  // The view's other links (side by side, the live site) keep the width they are followed at.
+  for (const link of $$('.main a[href]:not([data-w])')) {
+    const u = new URL(link.href);
+    if (u.origin !== location.origin || u.pathname !== '/admin' || !u.searchParams.has('w')) continue;
+    u.searchParams.set('w', w);
+    link.href = u.pathname + u.search;
+  }
+  // Hand edits are saved for the width being looked at, and for all widths again until said otherwise.
+  const tier = cbar?.querySelector('[data-c-tier]');
+  if (tier) tier.dataset.tier = w;
+  tierOnly = false;
+}
+document.addEventListener('click', (e) => {
+  const a = e.target.closest?.('a[data-w]');
+  const w = a?.dataset.w;
+  if (!a || !stage || !WIDTHS.includes(w) || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  if (stage.classList.contains(`w-${w}`)) return a.closest('details')?.removeAttribute('open');
+  // What is selected was measured at the old width: it lets go, as it did when the page loaded again.
+  post({ type: 'hc:deselect' });
+  closeBar();
+  animate(() => {
+    try {
+      setWidth(a, w);
+    } catch {
+      location.href = a.href;
+    }
+  }, 'vt-width');
+});
 
 // The bar's own width and height. They change only when what it holds does (fillBar), so they are measured once
 // after that and not at every move.
