@@ -1046,6 +1046,8 @@ body.signin { background: #efeff1; }
 .btn2:hover { background: var(--tint); }
 .btn2:active { background: #ececf0; box-shadow: inset 0 0 0 1px var(--rule); }
 .ib:hover { background: rgba(0, 0, 0, .05); }
+/* The sidebar's button stays pressed from the press until the sidebar has moved, however long the server takes. */
+.shell[data-folding] form[action="/admin/prefs"]:has(input[name="nav"]) .ib { background: rgba(0, 0, 0, .08); }
 :is(.btn, .btn2, .ib, .tagpick, .swatch, .pen-btn, .pt, .mini-btn, .cb:not(.size), .hand-undo, .cpop button):active { transform: scale(.97); }
 .txt { text-underline-offset: 3px; }
 .txt:hover { text-decoration: underline; text-decoration-color: var(--rule); }

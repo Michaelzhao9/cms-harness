@@ -65,7 +65,7 @@ function animate(change, kind) {
   const t = (moving = document.startViewTransition(change));
   // One that is cut short by the next (two quick presses) ends at once: that is its promise turned down.
   t.ready.catch(() => {});
-  t.finished.catch(() => {}).finally(() => { if (moving === t) root.classList.remove('vt-nav', 'vt-chat'); });
+  return t.finished.catch(() => {}).finally(() => { if (moving === t) root.classList.remove('vt-nav', 'vt-chat'); });
 }
 
 /** Whether the person asked their system for less motion. */
@@ -115,24 +115,30 @@ function setMode(m, focus, still) {
 }
 
 // The sidebar folds narrow and opens where it stands. The page is not loaded again (its preview would go blank):
-// the choice is saved, the sidebar's own markup is asked for as the server draws it at the other width, and the
-// two change places in one motion (admin.css, `vt-nav`). Without this script, or when any of it fails, the
-// button's form posts as it always did.
+// the choice is saved and, in the same request, the page comes back as the server draws it at the other width; the
+// sidebar's markup is taken from it, and the two change places in one motion (admin.css, `vt-nav`). Without this
+// script, or when any of it fails, the button's form posts as it always did.
 document.addEventListener('submit', async (e) => {
   const f = e.target;
   const to = f.elements?.nav?.value;
   if (!shell || f.getAttribute('action') !== '/admin/prefs' || !['collapsed', 'open'].includes(to)) return;
   e.preventDefault();
+  // One fold at a time: its motion cannot be turned around half-way, so a press while it is under way waits for
+  // nothing and does nothing. The button stays pressed for as long (admin.css), which says why.
   if (shell.dataset.folding) return;
-  shell.dataset.folding = '1';
+  shell.dataset.folding = to;
   const forms = 'form[action="/admin/prefs"]:has(input[name="nav"])';
+  // A server that does not answer is not waited for: the form goes the old way.
+  const patience = new AbortController();
+  const late = setTimeout(() => patience.abort(), 4000);
   try {
-    await send('/admin/prefs', form({ nav: to }));
-    const res = await fetch(location.href, { credentials: 'same-origin', headers: { accept: 'text/html' } });
+    // One request: the choice is saved, and the answer is this page again as the server draws it now (a post
+    // from a form is sent back to the page it came from).
+    const res = await fetch('/admin/prefs', { method: 'POST', body: form({ nav: to }), credentials: 'same-origin', signal: patience.signal });
     const next = new DOMParser().parseFromString(await res.text(), 'text/html');
     const nav = next.querySelector('.nav');
-    if (!res.ok || !nav) throw new Error('no sidebar in the answer');
-    animate(() => {
+    if (!res.ok || !nav || new URL(res.url).pathname !== location.pathname) throw new Error('not this page with its sidebar');
+    await animate(() => {
       $('.nav').innerHTML = nav.innerHTML;
       shell.classList.toggle('collapsed', to === 'collapsed');
       // The buttons outside the sidebar say and ask for the other thing now.
@@ -142,6 +148,7 @@ document.addEventListener('submit', async (e) => {
   } catch {
     f.submit();
   } finally {
+    clearTimeout(late);
     delete shell.dataset.folding;
   }
 });
