@@ -229,6 +229,85 @@ impl State {
     }
 }
 
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// The program the server's supervisor (systemd, Docker) starts. It is never changed, and nothing older
+/// than it is run: it is the line whoever installed it drew.
+#[derive(Clone, Debug)]
+pub struct Installed {
+    pub path: PathBuf,
+    pub version: String,
+    /// Whether this process is it. A version it ran in its place is not.
+    pub is_me: bool,
+}
+
+/// What a program does first.
+#[derive(Debug, PartialEq)]
+pub enum Start {
+    /// Go on as itself.
+    Go,
+    /// Go on as the version being switched to: it confirms once its checks pass (`confirm`), or gives up (`give_up`).
+    Trying,
+    /// Run this kept program in this process's place.
+    Run(PathBuf),
+    /// Do not start, and say this.
+    Refuse(String),
+}
+
+fn below(version: &str, floor: &Option<String>) -> bool {
+    floor.as_deref().is_some_and(|f| older(version, f))
+}
+
+/// Which version runs, as the state of the data folder has it: the five steps every start begins with, the
+/// first that fits. `me` is the version deciding, `serving` whether it is starting the server (a command
+/// beside a switch that is under way must not take the version being tried for one that failed).
+pub fn decide(data: &Path, me: &str, installed: &Installed, key: Option<&[u8]>, serving: bool) -> Result<Start, String> {
+    // 1. No version was ever kept here.
+    let Some(mut state) = State::load(data)? else {
+        return Ok(Start::Go);
+    };
+    // 2. This is the version being switched to.
+    if state.trying.as_deref() == Some(me) {
+        return Ok(Start::Trying);
+    }
+    // 3. The installed program hands over to the current version, when that one may run. Only the installed
+    // program does, so one version cannot hand over to another and round again.
+    if installed.is_me && state.current != me && !older(&state.current, me) {
+        let fit = if below(&state.current, &state.floor) {
+            Err(format!("它低于这个数据库能退到的最低版本 {}", state.floor.clone().unwrap_or_default()))
+        } else {
+            kept(data, &state.current, key).map(drop)
+        };
+        match fit {
+            Ok(()) => return Ok(Start::Run(versions(data).join(&state.current).join(PROGRAM))),
+            Err(why) => eprintln!("没有换成 {} 运行（{why}），仍以 {me} 运行。", state.current),
+        }
+    }
+    let before = state.clone();
+    // 4. A version was being tried and never confirmed: its checks did not pass, or it stopped as it started.
+    if serving {
+        if let Some(tried) = state.trying.take() {
+            state.bad.push(Bad { version: tried, reason: "切换没有完成：这个版本没有通过检查，或者一启动就停了。".into(), at: now(), more: Map::new() });
+        }
+    }
+    // 5. The installed program was replaced by hand, or the image was updated: it is the current version now.
+    if installed.is_me && older(&state.current, me) {
+        state.current = me.to_string();
+        state.confirmed.retain(|v| v != me);
+        state.confirmed.push(me.to_string());
+    }
+    if state != before {
+        state.save(data)?;
+    }
+    if below(me, &state.floor) {
+        let floor = state.floor.unwrap_or_default();
+        return Ok(Start::Refuse(format!("这个数据库已经被更新的版本用过，最低只能用 {floor}；这个程序是 {me}，读不了它，所以没有启动。请装上 {floor} 或更新的版本。")));
+    }
+    Ok(Start::Go)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +409,98 @@ mod tests {
         assert_eq!(State::load(&dir("no-state")).unwrap(), None);
         std::fs::write(&file, "{").unwrap();
         assert!(State::load(&data).unwrap_err().contains("读不懂"));
+    }
+
+    fn on(version: &str, is_me: bool) -> Installed {
+        Installed { path: "/opt/cms-harness".into(), version: version.into(), is_me }
+    }
+
+    /// A version laid out in the data folder as `keep` leaves one.
+    fn lay(data: &Path, version: &str) {
+        let (notes, signature) = signed(version, b"program", None);
+        let dir = versions(data).join(version);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(PROGRAM), b"program").unwrap();
+        std::fs::write(dir.join(NOTES), notes).unwrap();
+        std::fs::write(dir.join(SIGNATURE), signature).unwrap();
+    }
+
+    fn state(data: &Path, state: Value) {
+        std::fs::create_dir_all(versions(data)).unwrap();
+        std::fs::write(versions(data).join("state.json"), state.to_string()).unwrap();
+    }
+
+    #[test]
+    fn with_no_state_the_program_just_starts() {
+        let key = public();
+        assert_eq!(decide(&dir("d-none"), "0.5.1", &on("0.5.1", true), Some(&key[..]), true), Ok(Start::Go));
+    }
+
+    #[test]
+    fn the_version_being_tried_knows_it_is() {
+        let (data, key) = (dir("d-trying"), public());
+        state(&data, serde_json::json!({ "current": "0.5.1", "trying": "0.6.0" }));
+        assert_eq!(decide(&data, "0.6.0", &on("0.5.1", false), Some(&key[..]), true), Ok(Start::Trying));
+        assert_eq!(State::load(&data).unwrap().unwrap().trying.as_deref(), Some("0.6.0"), "nothing is written yet");
+    }
+
+    #[test]
+    fn the_installed_program_hands_over_to_the_current_version() {
+        let (data, key) = (dir("d-run"), public());
+        lay(&data, "0.6.0");
+        state(&data, serde_json::json!({ "current": "0.6.0" }));
+        assert_eq!(decide(&data, "0.5.1", &on("0.5.1", true), Some(&key[..]), true), Ok(Start::Run(versions(&data).join("0.6.0").join(PROGRAM))));
+        // Only the installed program hands over: a version it ran goes on as itself, so nothing can go round.
+        assert_eq!(decide(&data, "0.5.5", &on("0.5.1", false), Some(&key[..]), true), Ok(Start::Go));
+    }
+
+    #[test]
+    fn a_current_version_that_does_not_check_out_is_not_run() {
+        let (data, key) = (dir("d-changed"), public());
+        lay(&data, "0.6.0");
+        std::fs::write(versions(&data).join("0.6.0").join(PROGRAM), b"progran").unwrap();
+        state(&data, serde_json::json!({ "current": "0.6.0" }));
+        assert_eq!(decide(&data, "0.5.1", &on("0.5.1", true), Some(&key[..]), true), Ok(Start::Go), "a changed file");
+        assert_eq!(decide(&data, "0.5.1", &on("0.5.1", true), None, true), Ok(Start::Go), "no key to check it with");
+        // Below the floor: neither the current version nor this one may run on the database.
+        let data = dir("d-floor");
+        lay(&data, "0.6.0");
+        state(&data, serde_json::json!({ "current": "0.6.0", "floor": "0.7.0" }));
+        match decide(&data, "0.5.1", &on("0.5.1", true), Some(&key[..]), true) {
+            Ok(Start::Refuse(why)) => assert!(why.contains("0.7.0"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_current_version_older_than_the_installed_program_gives_way_to_it() {
+        let (data, key) = (dir("d-older"), public());
+        lay(&data, "0.5.0");
+        state(&data, serde_json::json!({ "current": "0.5.0", "confirmed": ["0.4.0", "0.5.0"] }));
+        assert_eq!(decide(&data, "0.5.1", &on("0.5.1", true), Some(&key[..]), false), Ok(Start::Go));
+        let now = State::load(&data).unwrap().unwrap();
+        assert_eq!((now.current.as_str(), now.confirmed), ("0.5.1", vec!["0.4.0".to_string(), "0.5.0".into(), "0.5.1".into()]));
+    }
+
+    #[test]
+    fn a_version_that_did_not_confirm_is_put_aside_when_the_server_starts() {
+        let (data, key) = (dir("d-bad"), public());
+        state(&data, serde_json::json!({ "current": "0.5.1", "trying": "0.6.0" }));
+        // A command beside a switch that is under way leaves it alone.
+        assert_eq!(decide(&data, "0.5.1", &on("0.5.1", true), Some(&key[..]), false), Ok(Start::Go));
+        assert_eq!(State::load(&data).unwrap().unwrap().trying.as_deref(), Some("0.6.0"));
+        assert_eq!(decide(&data, "0.5.1", &on("0.5.1", true), Some(&key[..]), true), Ok(Start::Go));
+        let now = State::load(&data).unwrap().unwrap();
+        assert_eq!((now.trying, now.bad[0].version.as_str(), now.current.as_str()), (None, "0.6.0", "0.5.1"));
+        assert!(now.bad[0].reason.contains("没有完成") && now.bad[0].at > 0);
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_read_is_an_error_not_a_guess() {
+        let (data, key) = (dir("d-broken"), public());
+        std::fs::create_dir_all(versions(&data)).unwrap();
+        std::fs::write(versions(&data).join("state.json"), "{").unwrap();
+        assert!(decide(&data, "0.5.1", &on("0.5.1", true), Some(&key[..]), true).is_err());
     }
 
     #[test]
