@@ -73,6 +73,27 @@ for (const d of $$('.nav details[data-end]')) {
   $('summary', d).addEventListener('click', () => send('/admin/prefs', form({ end: d.dataset.end, part: d.dataset.part || '', fold: d.open ? 'closed' : 'open' })).catch(() => {}));
 }
 
+// A surface that comes open with the page it holds folds open, and the one left behind folds shut, as on a click
+// of its caret: the folds are put back as the last page of this tab left them before anything is painted, then
+// let go. A page that was already painted (a browser that does not hold the first paint for this script) or a
+// person who asked for less motion gets them as they are.
+{
+  const folds = $$('.nav details[data-end]');
+  const key = (d) => `${d.dataset.end}/${d.dataset.part || ''}`;
+  let before = null;
+  try {
+    before = JSON.parse(sessionStorage.getItem('hc-folds'));
+    window.addEventListener('pagehide', () => sessionStorage.setItem('hc-folds', JSON.stringify(folds.filter((d) => d.open).map(key))));
+  } catch { /* no storage: no memory of the last page */ }
+  const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  const moved = Array.isArray(before) && !still && !performance.getEntriesByType('paint').length ? folds.filter((d) => d.open !== before.includes(key(d))) : [];
+  const flip = () => moved.forEach((d) => { d.open = !d.open; });
+  if (moved.length) {
+    flip();
+    requestAnimationFrame(() => requestAnimationFrame(flip));
+  }
+}
+
 function openLog(open) {
   chat?.classList.toggle('open', open && log && log.children.length > 0 && !!log.textContent.trim());
 }
