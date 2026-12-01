@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+{% block title %}{{ heading }}{% endblock %}
+{% block main %}
+{%- import "icons.html" as i %}
+<div class="content">
+<section class="records" aria-label="{{ heading }}">
+<header class="head">
+<h1>{{ heading }}</h1>
+<span class="sum">{{ summary|t }}</span>
+{% if can_change %}<a class="btn" href="{{ base|safe }}?new=1">{{ i.icon("plus", 16) }}{{ "新建"|t }}</a>{% endif %}
+</header>
+{% if error %}<p class="note bad" role="alert">{{ error|t }}</p>{% endif %}
+{% if deleted -%}
+<form class="note good" role="status" method="post" action="{{ deleted.undo|safe }}">
+<input type="hidden" name="csrf" value="{{ csrf }}">{{ "已删除一行，立即生效。"|t }} <button type="submit" class="txt">{{ "撤销"|t }}</button>
+</form>
+{%- endif %}
+<form class="filters" method="get">
+<div class="fd find"><label class="sr" for="q-search">{{ "搜索"|t }}</label><input class="in" id="q-search" type="search" name="q" value="{{ q }}" placeholder="{{ '搜索'|t }}"></div>
+{% for f in filters -%}
+<div class="fd"><label class="lb" for="q-{{ f.name }}">{{ f.title }}</label>
+<select class="in" id="q-{{ f.name }}" name="{{ f.name }}">{% for o in f.options %}<option value="{{ o.value }}"{% if o.value == f.value %} selected{% endif %}>{{ o.label|t }}</option>{% endfor %}</select></div>
+{% endfor -%}
+{% if sort %}<input type="hidden" name="sort" value="{{ sort }}"><input type="hidden" name="dir" value="{{ dir }}">{% endif %}
+<button type="submit" class="btn2">{{ i.icon("funnel", 16) }}{{ "筛选"|t }}</button>
+</form>
+{% if list_error %}<p class="note bad" role="alert">{{ list_error|t }}</p>{% endif %}
+<div class="scroll">
+<table class="table">
+<thead><tr>{% for c in columns %}<th scope="col"><a href="{{ c.href|safe }}">{{ c.label }}{% if c.sorted == "asc" %} ↑{% elif c.sorted == "desc" %} ↓{% endif %}</a></th>{% endfor %}</tr></thead>
+<tbody>
+{% for r in rows -%}
+<tr class="row{% if r.current %} on{% endif %}">
+{%- for c in r.cells %}<td{% if loop.first %} class="lead"{% endif %}{% if c.text %} title="{{ c.text }}"{% endif %}>
+{%- if loop.first %}<a href="{{ r.href|safe }}">{% endif %}
+{%- if c.thumb %}<img class="thumb sm" src="{{ c.thumb }}?w=384" alt="">{% endif %}
+{%- if c.text %}{{ c.text|t }}{% elif loop.first %}#{{ r.key }}{% else %}<span class="muted">{{ "未填"|t }}</span>{% endif %}
+{%- if loop.first %}</a>{% endif %}</td>{% endfor %}
+</tr>
+{% else -%}
+<tr><td class="empty" colspan="{{ columns|length or 1 }}">{{ ("没有找到符合条件的内容。"|t) if searched else ("这里还没有内容。"|t) }}</td></tr>
+{% endfor -%}
+</tbody>
+</table>
+</div>
+{% if pager -%}
+<nav class="pager" aria-label="{{ '分页'|t }}">
+{% if pager.prev %}<a href="{{ pager.prev|safe }}">{{ "上一页"|t }}</a>{% endif %}
+<span>{{ ("第 " ~ pager.page ~ " / " ~ pager.pages ~ " 页")|t }}</span>
+{% if pager.next %}<a href="{{ pager.next|safe }}">{{ "下一页"|t }}</a>{% endif %}
+</nav>
+{% endif -%}
+</section>
+{% if form -%}
+<section class="editor" aria-label="{{ ('改这一行'|t) if form.key is not none else ('新的一行'|t) }}">
+<div class="editor-head">
+<h2>{{ form.title|t }}</h2>
+<a class="ib" href="{{ base|safe }}" aria-label="{{ '关闭'|t }}">{{ i.icon("x", 16) }}</a>
+</div>
+{% if form.error %}<p class="note bad" role="alert">{{ form.error|t }}</p>{% endif %}
+{% if form.saved %}<p class="note good" role="status">{{ "已保存，立即生效。"|t }}</p>{% endif %}
+{% if form.undone %}<p class="note good" role="status">{{ "已撤销，立即生效。"|t }}</p>{% endif %}
+{% if form.gone -%}
+<p class="note pending">{{ "这一行已经删掉了：要找回来，在下面的改动记录里撤销删除。"|t }}</p>
+{%- elif can_change -%}
+<form class="fields" data-dirty method="post" action="{{ form.action|safe }}" enctype="multipart/form-data">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+{% if form.key is not none %}<input type="hidden" name="seen" value="{{ form.seen }}">{% endif %}
+{% for f in form.fields -%}
+<div class="fd">
+{%- if f.kind == "yes_no" %}
+<label class="check"><input type="hidden" name="{{ f.name }}" value="0"><input type="checkbox" id="f-{{ f.column }}" name="{{ f.name }}" value="1"{% if f.checked %} checked{% endif %}>{{ f.label }}</label>
+{%- else %}
+<label class="lb" for="f-{{ f.column }}">{{ f.label }}</label>
+{%- if f.kind == "long_text" %}
+<textarea class="in" id="f-{{ f.column }}" name="{{ f.name }}" rows="5">
+{{ f.value }}</textarea>
+{%- elif f.kind == "number" or f.kind == "money" %}
+<input class="in" id="f-{{ f.column }}" type="number" step="{{ '0.01' if f.kind == 'money' else 'any' }}" name="{{ f.name }}" value="{{ f.value }}">
+{%- elif f.kind == "date" %}
+<input class="in" id="f-{{ f.column }}" type="date" name="{{ f.name }}" value="{{ f.value }}">
+{%- elif f.kind == "datetime" %}
+<input class="in" id="f-{{ f.column }}" type="datetime-local" step="1" name="{{ f.name }}" value="{{ f.value }}">
+{%- elif f.kind == "choice" or f.kind == "link" %}
+<select class="in" id="f-{{ f.column }}" name="{{ f.name }}">
+<option value="">{{ "未选"|t }}</option>
+{% for o in f.options %}<option value="{{ o.value }}"{% if o.value == f.value %} selected{% endif %}>{{ o.label }}</option>{% endfor %}
+</select>
+{%- elif f.kind == "picture" or f.kind == "file" %}
+{% if f.thumb %}<div class="thumbs"><img class="thumb" src="{{ f.thumb }}?w=384" alt="{{ f.label }}"></div>{% endif %}
+<input class="in" id="f-{{ f.column }}" type="text" name="{{ f.name }}" value="{{ f.value }}">
+<label class="hint" for="u-{{ f.column }}">{{ "或者上传新文件："|t }}</label>
+<input id="u-{{ f.column }}" type="file" name="upload.{{ f.column }}" accept="{{ 'image/jpeg,image/png,image/gif,image/webp' if f.kind == 'picture' else 'image/jpeg,image/png,image/gif,image/webp,application/pdf' }}">
+{%- else %}
+<input class="in" id="f-{{ f.column }}" type="text" name="{{ f.name }}" value="{{ f.value }}">
+{%- endif %}
+{%- endif %}
+</div>
+{% endfor -%}
+<div class="actions">
+<button type="submit" class="btn" data-dirty-only>{{ "保存"|t }}</button>
+<button type="reset" class="txt" data-dirty-only>{{ "取消"|t }}</button>
+<span class="dirty" data-dirty-count hidden></span>
+</div>
+<span class="hint">{{ "保存后立即生效；每次改动都记在下面，点一下就能撤销。"|t }}</span>
+</form>
+{%- endif %}
+{% if form.key is not none and not form.gone and can_change -%}
+<div class="more"><form method="post" action="{{ form.delete|safe }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="txt bad">{{ "删除这一行"|t }}</button></form></div>
+{%- endif %}
+{% if form.history -%}
+<h3>{{ "改动记录"|t }}</h3>
+<ul class="plain compact">
+{% for h in form.history -%}
+<li><span class="ttl">{{ h.text|t }}</span><span class="sub">{{ h.actor }} · {{ h.at }}</span>
+{%- for c in h.changes %}<span class="was">{{ c.label }}{{ "："|t }}<s>{{ c.old|t if c.old else ("未填"|t) }}</s> → <b>{{ c.new|t if c.new else ("未填"|t) }}</b></span>{% endfor %}
+{%- if h.can_undo %}<form method="post" action="{{ h.undo|safe }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="txt">{{ "撤销"|t }}</button></form>{% elif h.undone %}<span class="muted">{{ "已撤销"|t }}</span>{% endif %}</li>
+{% endfor -%}
+</ul>
+{%- endif %}
+</section>
+{%- endif %}
+</div>
+{% endblock %}

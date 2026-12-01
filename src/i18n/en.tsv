@@ -2000,3 +2000,25 @@ AI 助理	AI assistant
 “{}”不在任何端的文件夹里：{}	"{}" is in no surface's folder: {}
 这次对话换到了系统	This conversation moved to system
 打开这个系统	Open this system
+已删除一行，立即生效。	One row was deleted. It took effect at once.
+没有找到符合条件的内容。	Nothing matches.
+这里还没有内容。	Nothing here yet.
+改这一行	Change this row
+新的一行	New row
+已保存，立即生效。	Saved. It took effect at once.
+已撤销，立即生效。	Undone. It took effect at once.
+这一行已经删掉了：要找回来，在下面的改动记录里撤销删除。	This row was deleted: to bring it back, undo the deletion in its changes below.
+保存后立即生效；每次改动都记在下面，点一下就能撤销。	Saving takes effect at once; every change is listed below and can be undone with one click.
+删除这一行	Delete this row
+改动记录	Changes
+已撤销	Undone
+撤销了一次改动	Undid a change
+新增了这一行	Added this row
+删除了这一行	Deleted this row
+改了这一行	Changed this row
+“{}”要填一个数字。	"{}" takes a number.
+“{}”要填金额，比如 12.50。	"{}" takes an amount, such as 12.50.
+“{}”只能选给出的几项。	"{}" takes one of the choices given.
+这一行在你打开之后被改过：请刷新页面看到最新的内容后再改。你填的内容还在下面。	This row was changed after you opened it: reload the page to see it as it is now, then change it. What you typed is still below.
+这一行在那次改动之后又被改过：不能直接撤销，先看看它现在的样子。	This row was changed again after that: it cannot simply be undone. Look at it as it is now first.
+这次改动已经撤销过了。	This change was already undone.

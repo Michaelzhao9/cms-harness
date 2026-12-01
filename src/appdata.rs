@@ -91,7 +91,7 @@ impl Want {
     }
 }
 
-fn param(v: &Value) -> Result<Sql, String> {
+pub(crate) fn param(v: &Value) -> Result<Sql, String> {
     Ok(match v {
         Value::Null => Sql::Null,
         Value::Bool(b) => Sql::Integer(i64::from(*b)),
@@ -105,7 +105,7 @@ fn param(v: &Value) -> Result<Sql, String> {
     })
 }
 
-fn json_of(v: &Sql) -> Value {
+pub(crate) fn json_of(v: &Sql) -> Value {
     match v {
         Sql::Null => Value::Null,
         Sql::Integer(i) => json!(i),

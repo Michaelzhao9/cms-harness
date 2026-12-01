@@ -25,6 +25,7 @@ static ADMIN: LazyLock<Environment<'static>> = LazyLock::new(|| {
         ("chat_log.html", include_str!("web/templates/chat_log.html")),
         ("collection.html", include_str!("web/templates/collection.html")),
         ("record.html", include_str!("web/templates/record.html")),
+        ("rows.html", include_str!("web/templates/rows.html")),
         ("media.html", include_str!("web/templates/media.html")),
         ("confirm.html", include_str!("web/templates/confirm.html")),
         ("publish.html", include_str!("web/templates/publish.html")),

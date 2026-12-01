@@ -106,6 +106,13 @@
 {% else -%}
 {% for e in nav.entries %}{{ entry(e) }}{% endfor -%}
 {% endif -%}
+{#- The system's own data: the tables its forms show, each a list to change by hand. -#}
+{% if nav.data -%}
+<span class="rule" aria-hidden="true"></span>
+<span class="cap">{{ "数据"|t }}</span>
+{% for d in nav.data %}<a class="item" href="{{ d.href|safe }}"{% if d.here %} aria-current="page"{% endif %} title="{{ d.title }}">{{ i.icon("clipboard-text") }}<span class="label">{{ d.title }}</span><span class="num">{{ d.count }}</span></a>
+{% endfor -%}
+{% endif -%}
 {#- The site's accounts are its own, in its Setup folder like any surface's. A nav with no surfaces listed
     still reaches them here. -#}
 {% if (nav.members and flat) or nav.media or nav.releases -%}

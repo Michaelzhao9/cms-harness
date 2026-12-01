@@ -269,6 +269,7 @@ pub fn nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &s
     let whole = user.ends.is_none();
     out["make"] = json!(whole && user.actor().can(crate::auth::Scope::Structure));
     out["many"] = json!(!alone && tree);
+    out["data"] = json!(data_nav(sys, conn, user, current));
     // What the environment does by the clock is an admin's to see: all of it, or their surfaces' (`timers`).
     out["timers"] = json!(builds);
     ends.retain(|e| theirs(e));
@@ -281,6 +282,28 @@ pub fn nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &s
         out["members"] = json!(false);
     }
     out
+}
+
+/// The system's own tables its forms show (`appforms`), each with how many rows it has; a table its migrations have
+/// not made yet is left out. `current` is `d:<table>` on a table's own page.
+// ponytail: counts every shown table on every page of the back office; drop the counts if a table grows large.
+fn data_nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &str) -> Vec<Value> {
+    if !crate::systems::reaches(&user.actor(), sys) {
+        return vec![];
+    }
+    let forms = crate::appforms::forms(conn).unwrap_or_default();
+    if forms.is_empty() {
+        return vec![];
+    }
+    let Ok(held) = sys.app(conn) else { return vec![] };
+    let Some(app) = held.as_ref() else { return vec![] };
+    forms
+        .iter()
+        .filter_map(|f| {
+            let count: i64 = app.query_row(&format!("SELECT count(*) FROM \"{}\"", f.table), [], |r| r.get(0)).ok()?;
+            Some(json!({ "title": f.title, "href": format!("/admin/d/{}", f.table), "count": count, "here": current == format!("d:{}", f.table) }))
+        })
+        .collect()
 }
 
 /// Every surface as the admin shows it: `ends::list` plus where it opens in the workbench.

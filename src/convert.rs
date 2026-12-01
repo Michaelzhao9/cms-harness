@@ -16,11 +16,11 @@ use std::path::{Path, PathBuf};
 /// each timer last ran (`timer_runs`: without it every timer would count as new, and a time that came due during
 /// the move be skipped). `site_settings` and `known_devices` are in the ledger as well: the ledger's rows of them
 /// are the harness's (`store::LEDGER_ROWS`: its two settings, admins' browsers), a system's the system's.
-pub const SYSTEM_TABLES: [&str; 30] = [
+pub const SYSTEM_TABLES: [&str; 31] = [
     "collections", "record_feed", "records", "views", "site_files", "site_settings", "options", "members", "member_sessions",
     "member_attempts", "notes", "releases", "versions", "url_history", "schedules", "fn_log", "hooks", "hook_outbox", "timer_runs",
     "known_devices", "publish_requests", "routine_state", "routine_runs", "member_files", "file_uses", "services", "hand_edits",
-    "surface_assistants", "member_connections", "assistant_notes",
+    "surface_assistants", "member_connections", "assistant_notes", "app_history",
 ];
 
 /// Every table of the harness's ledger (`store::setup_ledger`), each before the ones that point at it.

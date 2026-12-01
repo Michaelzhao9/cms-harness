@@ -1,0 +1,411 @@
+//! The back office over a system's own tables (`appforms`): each table `forms.json` shows has a list (search,
+//! filters by its choices and yes/no fields, sorting, pages) and a form to add, change and delete a row, which goes
+//! live at once, with the row's changes listed and each one taken back with a click. Every read and write is the
+//! `app_rows` tool, as the signed-in admin.
+
+use super::content::{blocking, checked, internal, param, query_string, said_error, shell, tool, Out, Params, Posted};
+use super::session::AdminUser;
+use super::Office;
+use crate::appforms::{Field, Form};
+use crate::auth::Scope;
+use axum::extract::{Path, Query, Request};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Extension;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+
+const PER_PAGE: i64 = 20;
+/// For each link field, the rows it may point at: (key, name).
+type Links = HashMap<String, Vec<(String, String)>>;
+const STALE: &str = "这一行在你打开之后被改过：请刷新页面看到最新的内容后再改。你填的内容还在下面。";
+
+fn missing() -> Out {
+    Out::Fail(StatusCode::NOT_FOUND, "没有这个页面。".into())
+}
+
+/// The form of `table`, or no page.
+fn form_of(app: &Office, table: &str) -> Result<Form, Out> {
+    crate::appforms::form(&app.sys.read(), table).map_err(internal)?.ok_or_else(missing)
+}
+
+/// `app_rows` as the admin; what is not theirs is no page.
+fn rows(app: &Office, user: &AdminUser, args: Value) -> Result<Value, String> {
+    tool(app, user, "app_rows", args)
+}
+
+fn not_theirs(e: String) -> Out {
+    if e == crate::reach::NOT_THEIRS { missing() } else { internal(e) }
+}
+
+/// A key as an address has it.
+fn key_text(key: &Value) -> String {
+    match key {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn enc(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// What a value is in a form's input.
+fn to_input(f: &Field, v: &Value) -> String {
+    match (f.kind.as_str(), v) {
+        (_, Value::Null) => String::new(),
+        ("yes_no", v) => if v.as_f64().is_some_and(|n| n != 0.0) || v == "1" || v == true { "1" } else { "0" }.into(),
+        ("money", Value::Number(n)) => format!("{:.2}", n.as_f64().unwrap_or_default()),
+        ("datetime", Value::String(s)) => s.replacen(' ', "T", 1),
+        (_, Value::String(s)) => s.clone(),
+        (_, other) => other.to_string(),
+    }
+}
+
+/// What an input means for the column: empty is nothing, a number is a number.
+fn from_input(f: &Field, raw: &str) -> Result<Value, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(Value::Null);
+    }
+    let number = || raw.parse::<i64>().map(Value::from).or_else(|_| raw.parse::<f64>().map(Value::from)).map_err(|_| format!("“{}”要填一个数字。", f.label));
+    Ok(match f.kind.as_str() {
+        "number" => number()?,
+        "money" => json!((raw.parse::<f64>().map_err(|_| format!("“{}”要填金额，比如 12.50。", f.label))? * 100.0).round() / 100.0),
+        "yes_no" => json!(i64::from(raw == "1")),
+        "datetime" => json!(raw.replacen('T', " ", 1)),
+        "link" => raw.parse::<i64>().map_or_else(|_| json!(raw), Value::from),
+        "choice" if !f.options.iter().any(|o| o == raw) => return Err(format!("“{}”只能选给出的几项。", f.label)),
+        _ => json!(raw),
+    })
+}
+
+/// A value as the list and the history say it.
+fn show(f: &Field, v: &Value, links: &HashMap<String, String>) -> String {
+    match (f.kind.as_str(), v) {
+        (_, Value::Null) => String::new(),
+        ("yes_no", _) => if to_input(f, v) == "1" { "是" } else { "否" }.into(),
+        ("money", Value::Number(n)) => format!("{:.2}", n.as_f64().unwrap_or_default()),
+        ("link", v) => links.get(&key_text(v)).cloned().unwrap_or_else(|| key_text(v)),
+        ("long_text", Value::String(s)) if s.chars().count() > 80 => format!("{}…", s.chars().take(80).collect::<String>()),
+        (_, v) => key_text(v),
+    }
+}
+
+/// An uploaded picture's address, to show it small.
+fn thumb(f: &Field, v: &Value) -> Option<String> {
+    v.as_str().filter(|p| f.kind == "picture" && p.starts_with("/uploads/") && !p.ends_with(".pdf")).map(str::to_string)
+}
+
+/// A row's name: its title column, else its key.
+fn title_of(form: &Form, row: &Value, key: &Value) -> String {
+    form.title_column.as_deref().and_then(|c| row.get(c)).map(key_text).filter(|t| !t.is_empty()).unwrap_or_else(|| format!("#{}", key_text(key)))
+}
+
+/// The rows a link field may point at, (key, name), from its table: named by that table's own title column.
+fn links_of(app: &Office, user: &AdminUser, form: &Form) -> Links {
+    let mut out = HashMap::new();
+    for f in form.fields.iter().filter(|f| f.kind == "link") {
+        let Some(to) = f.to.as_deref() else { continue };
+        let target = crate::appforms::form(&app.sys.read(), to).ok().flatten();
+        let order = target.as_ref().and_then(|t| t.title_column.clone()).map(|c| format!("{c} asc"));
+        // ponytail: the first 200 rows of the linked table; a picker that searches when one table outgrows that.
+        let found = rows(app, user, json!({ "table": to, "limit": 200, "order": order })).unwrap_or_default();
+        let choices = found["items"].as_array().into_iter().flatten().map(|i| {
+            let name = target.as_ref().map_or_else(|| format!("#{}", key_text(&i["key"])), |t| title_of(t, &i["row"], &i["key"]));
+            (key_text(&i["key"]), name)
+        });
+        out.insert(f.column.clone(), choices.collect());
+    }
+    out
+}
+
+/// The list of a table, and the form shown beside it.
+fn list_ctx(app: &Office, user: &AdminUser, form: &Form, params: &Params, current: Option<&str>) -> Result<(Value, Links), Out> {
+    let base = format!("/admin/d/{}", form.table);
+    let page = param(params, "page").parse::<i64>().unwrap_or(1).max(1);
+    let q = param(params, "q").trim().to_string();
+    let mut kept: Vec<(String, String)> = vec![("q".into(), q.clone())];
+    // Filters: one control for each choice and yes/no field.
+    let (mut filter, mut filters) = (Map::new(), vec![]);
+    for f in form.fields.iter().filter(|f| matches!(f.kind.as_str(), "choice" | "yes_no")) {
+        let name = format!("f_{}", f.column);
+        let value = param(params, &name).to_string();
+        if !value.is_empty() {
+            filter.insert(f.column.clone(), if f.kind == "yes_no" { json!(i64::from(value == "1")) } else { json!(value) });
+        }
+        let options: Vec<Value> = match f.kind.as_str() {
+            "yes_no" => vec![json!({ "value": "", "label": "全部" }), json!({ "value": "1", "label": "是" }), json!({ "value": "0", "label": "否" })],
+            _ => std::iter::once(json!({ "value": "", "label": "全部" })).chain(f.options.iter().map(|o| json!({ "value": o, "label": o }))).collect(),
+        };
+        filters.push(json!({ "name": name, "title": f.label, "value": value, "options": options }));
+        kept.push((name, value));
+    }
+    // Sorting: by a field the list shows, a click on its heading; a second click turns it round.
+    let sort = param(params, "sort").to_string();
+    let desc = param(params, "dir") == "desc";
+    let order = form.field(&sort).map(|_| format!("{sort} {}", if desc { "desc" } else { "asc" }));
+    let mut args = json!({ "table": form.table, "limit": PER_PAGE, "offset": (page - 1) * PER_PAGE, "search": q, "filter": filter });
+    if let Some(o) = &order {
+        args["order"] = json!(o);
+    }
+    let (items, total, list_error) = match rows(app, user, args) {
+        Ok(r) => (r["items"].as_array().cloned().unwrap_or_default(), r["total"].as_i64().unwrap_or(0), None),
+        Err(e) if e == crate::reach::NOT_THEIRS => return Err(missing()),
+        Err(e) => (vec![], 0, Some(e)),
+    };
+    let links = links_of(app, user, form);
+    let named: HashMap<String, HashMap<String, String>> = links.iter().map(|(c, l)| (c.clone(), l.iter().cloned().collect())).collect();
+    let none = HashMap::new();
+    // The columns: the row's name first, then what fits on a line (a long text does not).
+    let mut shown: Vec<&Field> = form.fields.iter().filter(|f| f.kind != "long_text").collect();
+    if let Some(i) = form.title_column.as_deref().and_then(|c| shown.iter().position(|f| f.column == c)) {
+        let f = shown.remove(i);
+        shown.insert(0, f);
+    }
+    shown.truncate(6);
+    let kept_ref = |extra: &[(&str, &str)]| -> String {
+        let mut q: Vec<(&str, &str)> = kept.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        q.extend_from_slice(extra);
+        format!("{base}{}", query_string(&q))
+    };
+    let columns: Vec<Value> = shown
+        .iter()
+        .map(|f| {
+            let on = sort == f.column;
+            let dir = if on && !desc { "desc" } else { "asc" };
+            json!({ "label": f.label, "href": kept_ref(&[("sort", f.column.as_str()), ("dir", dir)]), "sorted": on.then_some(if desc { "desc" } else { "asc" }) })
+        })
+        .collect();
+    let list: Vec<Value> = items
+        .iter()
+        .map(|i| {
+            let key = key_text(&i["key"]);
+            let cells: Vec<Value> = shown.iter().map(|f| json!({ "text": show(f, &i["row"][&f.column], named.get(&f.column).unwrap_or(&none)), "thumb": thumb(f, &i["row"][&f.column]) })).collect();
+            json!({ "key": key, "href": format!("{base}/{}", enc(&key)), "cells": cells, "current": current == Some(key.as_str()) })
+        })
+        .collect();
+    let pages = ((total + PER_PAGE - 1) / PER_PAGE).max(1);
+    let sorted: Vec<(&str, &str)> = if order.is_some() { vec![("sort", sort.as_str()), ("dir", if desc { "desc" } else { "asc" })] } else { vec![] };
+    let at = |n: i64| {
+        let n = n.to_string();
+        let mut extra = sorted.clone();
+        extra.push(("page", if n == "1" { "" } else { &n }));
+        kept_ref(&extra)
+    };
+    let pager = (pages > 1).then(|| json!({ "page": page, "pages": pages, "prev": (page > 1).then(|| at(page - 1)), "next": (page < pages).then(|| at(page + 1)) }));
+    // A row just deleted: its undo, right where the admin lands.
+    let deleted = match (param(params, "deleted"), param(params, "change").parse::<i64>()) {
+        (k, Ok(id)) if !k.is_empty() => Some(json!({ "undo": format!("{base}/{}/undo/{id}", enc(k)) })),
+        _ => None,
+    };
+    let ctx = json!({
+        "heading": form.title, "summary": format!("{total} 条"), "table": form.table, "base": base, "q": q,
+        "searched": !q.is_empty() || !filters.iter().all(|f| f["value"] == ""), "filters": filters, "sort": order.as_ref().map(|_| &sort), "dir": if desc { "desc" } else { "asc" },
+        "columns": columns, "rows": list, "pager": pager, "list_error": list_error, "deleted": deleted,
+        "can_change": user.actor().can(Scope::Write), "error": said_error(user, params),
+    });
+    Ok((ctx, links))
+}
+
+/// What was typed into a form that was refused, to show again.
+struct Typed {
+    raw: HashMap<String, Vec<String>>,
+    error: String,
+    status: StatusCode,
+    seen: Option<String>,
+}
+
+/// The form's fields, holding `row` (or what was typed).
+fn fields(form: &Form, row: &Value, typed: Option<&Typed>, links: &Links) -> Vec<Value> {
+    form.fields
+        .iter()
+        .map(|f| {
+            let name = format!("v.{}", f.column);
+            let value = typed.and_then(|t| t.raw.get(&name)).and_then(|v| v.last().cloned()).unwrap_or_else(|| to_input(f, &row[&f.column]));
+            let options: Vec<Value> = match f.kind.as_str() {
+                "choice" => f.options.iter().map(|o| json!({ "value": o, "label": o })).collect(),
+                "link" => links.get(&f.column).into_iter().flatten().map(|(k, n)| json!({ "value": k, "label": n })).collect(),
+                _ => vec![],
+            };
+            json!({ "name": name, "column": f.column, "label": f.label, "kind": f.kind, "value": value, "checked": value == "1", "options": options, "thumb": thumb(f, &row[&f.column]) })
+        })
+        .collect()
+}
+
+/// A row's mark, to tell a form opened on an older copy of it.
+fn seen(row: &Value) -> String {
+    crate::auth::sha256_hex(&row.to_string())[..16].to_string()
+}
+
+/// A row's kept changes, in words.
+fn history_of(form: &Form, entries: &Value, base: &str, links: &Links, may: bool) -> Vec<Value> {
+    let named: HashMap<String, HashMap<String, String>> = links.iter().map(|(c, l)| (c.clone(), l.iter().cloned().collect())).collect();
+    let none = HashMap::new();
+    entries
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| {
+            let text = match (e["undoes"].as_i64(), e["what"].as_str()) {
+                (Some(_), _) => "撤销了一次改动",
+                (None, Some("add")) => "新增了这一行",
+                (None, Some("delete")) => "删除了这一行",
+                _ => "改了这一行",
+            };
+            let changes: Vec<Value> = form
+                .fields
+                .iter()
+                .filter(|f| e["before"].is_object() && e["after"].is_object() && e["before"][&f.column] != e["after"][&f.column])
+                .map(|f| {
+                    let l = named.get(&f.column).unwrap_or(&none);
+                    json!({ "label": f.label, "old": show(f, &e["before"][&f.column], l), "new": show(f, &e["after"][&f.column], l) })
+                })
+                .collect();
+            let undone = e["undone"] == true;
+            json!({ "text": text, "actor": e["actor"], "at": e["at"], "changes": changes, "undone": undone, "can_undo": may && !undone,
+                "undo": format!("{base}/{}/undo/{}", enc(&key_text(&e["key"])), e["id"]) })
+        })
+        .collect()
+}
+
+/// The list, with the form of row `key` (or a new row's) beside it.
+fn page(app: &Office, user: &AdminUser, table: &str, params: &Params, key: Option<&str>, typed: Option<Typed>) -> Result<Out, Out> {
+    let form = form_of(app, table)?;
+    let (mut ctx, links) = list_ctx(app, user, &form, params, key)?;
+    let base = format!("/admin/d/{}", form.table);
+    let may = ctx["can_change"] == true;
+    let status = typed.as_ref().map_or(StatusCode::OK, |t| t.status);
+    match key {
+        Some(key) => {
+            let history = rows(app, user, json!({ "table": table, "action": "history", "key": key })).map_err(not_theirs)?;
+            let found = rows(app, user, json!({ "table": table, "action": "get", "key": key }));
+            // A row that is gone keeps its page while its history does: deleting it is taken back there.
+            let row = match found {
+                Ok(row) => Some(row),
+                Err(_) if history.as_array().is_some_and(|h| !h.is_empty()) => None,
+                Err(_) => return Err(missing()),
+            };
+            let at = format!("{base}/{}", enc(key));
+            let shown = row.clone().unwrap_or(Value::Null);
+            ctx["form"] = json!({
+                "key": key, "title": row.as_ref().map_or_else(|| format!("#{key}"), |r| title_of(&form, r, &json!(key))), "gone": row.is_none(),
+                "fields": fields(&form, &shown, typed.as_ref(), &links), "action": at, "delete": format!("{at}/delete"),
+                "seen": typed.as_ref().and_then(|t| t.seen.clone()).unwrap_or_else(|| seen(&shown)),
+                "error": typed.as_ref().map(|t| &t.error), "saved": typed.is_none() && param(params, "saved") == "1", "undone": typed.is_none() && param(params, "undone") == "1",
+                "history": history_of(&form, &history, &base, &links, may),
+            });
+        }
+        None if typed.is_some() || (param(params, "new") == "1" && may) => {
+            ctx["form"] = json!({ "key": null, "title": "新的一行", "fields": fields(&form, &json!({}), typed.as_ref(), &links), "action": base, "error": typed.as_ref().map(|t| &t.error) });
+        }
+        None => {}
+    }
+    Ok(Out::Page(status, "rows.html", shell(app, user, &format!("d:{}", form.table), ctx)))
+}
+
+/// The columns a posted form gives values for: every field it carries (a file sent for a picture or file field is
+/// stored and its address taken); only those that changed from `current` when there is one.
+fn values_of(app: &Office, user: &AdminUser, form: &Form, posted: &Posted, current: Option<&Value>) -> Result<Map<String, Value>, String> {
+    let mut out = Map::new();
+    for f in &form.fields {
+        let Some(raw) = posted.fields.get(&format!("v.{}", f.column)).and_then(|v| v.last()) else { continue };
+        let new = from_input(f, raw)?;
+        match current {
+            Some(row) if from_input(f, &to_input(f, &row[&f.column])).ok().as_ref() == Some(&new) => {}
+            None if new.is_null() => {}
+            _ => drop(out.insert(f.column.clone(), new)),
+        }
+    }
+    for (input, file, bytes) in &posted.files {
+        let Some(f) = input.strip_prefix("upload.").and_then(|c| form.field(c)).filter(|f| matches!(f.kind.as_str(), "picture" | "file")) else { continue };
+        if !user.actor().can(Scope::Write) {
+            return Err(format!("“{}”没有权限上传：需要 write 权限。", user.email));
+        }
+        out.insert(f.column.clone(), json!(crate::media::store_upload(&app.sys, file, bytes)?));
+    }
+    Ok(out)
+}
+
+fn save_blocking(app: &Office, user: &AdminUser, table: &str, key: Option<&str>, posted: Posted) -> Result<Out, Out> {
+    let form = form_of(app, table)?;
+    let base = format!("/admin/d/{}", form.table);
+    let retry = |status: StatusCode, error: String| page(app, user, table, &vec![], key, Some(Typed { raw: posted.fields.clone(), error, status, seen: Some(posted.one("seen").to_string()) }));
+    let Some(key) = key else {
+        let values = match values_of(app, user, &form, &posted, None) {
+            Ok(v) => v,
+            Err(e) => return retry(StatusCode::BAD_REQUEST, e),
+        };
+        return match rows(app, user, json!({ "table": table, "action": "add", "values": values })) {
+            Ok(r) => Ok(Out::Go(format!("{base}/{}?saved=1", enc(&key_text(&r["key"]))))),
+            Err(e) => retry(StatusCode::BAD_REQUEST, e),
+        };
+    };
+    let current = rows(app, user, json!({ "table": table, "action": "get", "key": key })).map_err(|_| missing())?;
+    if posted.one("seen") != seen(&current) {
+        return retry(StatusCode::CONFLICT, STALE.into());
+    }
+    let values = match values_of(app, user, &form, &posted, Some(&current)) {
+        Ok(v) => v,
+        Err(e) => return retry(StatusCode::BAD_REQUEST, e),
+    };
+    if values.is_empty() {
+        return Ok(Out::Go(format!("{base}/{}", enc(key))));
+    }
+    match rows(app, user, json!({ "table": table, "action": "change", "key": key, "values": values })) {
+        Ok(r) => Ok(Out::Go(format!("{base}/{}?saved=1", enc(&key_text(&r["key"]))))),
+        Err(e) => retry(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// Runs `action` on row `key` and goes where it leads; a refusal is said on the row's page.
+fn act(app: &Office, user: &AdminUser, table: &str, key: &str, args: Value) -> Result<Out, Out> {
+    let form = form_of(app, table)?;
+    let base = format!("/admin/d/{}", form.table);
+    match rows(app, user, args) {
+        Ok(r) if r.get("deleted").is_some() => Ok(Out::Go(format!("{base}{}", query_string(&[("deleted", key), ("change", &r["history"].to_string())])))),
+        // Taking back an added row leaves no row to show.
+        Ok(r) if r["row"].is_null() => Ok(Out::Go(base)),
+        Ok(r) => Ok(Out::Go(format!("{base}/{}?undone=1", enc(&key_text(&r["key"]))))),
+        Err(e) if e == crate::reach::NOT_THEIRS => Err(missing()),
+        Err(error) => page(app, user, table, &vec![], Some(key), Some(Typed { raw: HashMap::new(), error, status: StatusCode::BAD_REQUEST, seen: None })),
+    }
+}
+
+// ---- routes ----
+
+pub async fn list(app: Office, Extension(user): Extension<AdminUser>, Path(table): Path<String>, Query(params): Query<Params>) -> Response {
+    blocking(move || page(&app, &user, &table, &params, None, None)).await
+}
+
+pub async fn row(app: Office, Extension(user): Extension<AdminUser>, Path((table, key)): Path<(String, String)>, Query(params): Query<Params>) -> Response {
+    blocking(move || page(&app, &user, &table, &params, Some(&key), None)).await
+}
+
+pub async fn add(app: Office, Extension(user): Extension<AdminUser>, Path(table): Path<String>, req: Request) -> Response {
+    match checked(&user, req).await {
+        Ok(posted) => blocking(move || save_blocking(&app, &user, &table, None, posted)).await,
+        Err(o) => o.into_response(),
+    }
+}
+
+pub async fn save(app: Office, Extension(user): Extension<AdminUser>, Path((table, key)): Path<(String, String)>, req: Request) -> Response {
+    match checked(&user, req).await {
+        Ok(posted) => blocking(move || save_blocking(&app, &user, &table, Some(&key), posted)).await,
+        Err(o) => o.into_response(),
+    }
+}
+
+pub async fn delete(app: Office, Extension(user): Extension<AdminUser>, Path((table, key)): Path<(String, String)>, req: Request) -> Response {
+    match checked(&user, req).await {
+        Ok(_) => blocking(move || act(&app, &user, &table, &key, json!({ "table": table, "action": "delete", "key": key }))).await,
+        Err(o) => o.into_response(),
+    }
+}
+
+pub async fn undo(app: Office, Extension(user): Extension<AdminUser>, Path((table, key, id)): Path<(String, String, i64)>, req: Request) -> Response {
+    match checked(&user, req).await {
+        Ok(_) => blocking(move || act(&app, &user, &table, &key, json!({ "table": table, "action": "undo", "change_id": id }))).await,
+        Err(o) => o.into_response(),
+    }
+}
