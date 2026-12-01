@@ -45,8 +45,12 @@ let running = shell?.classList.contains('busy') || false;
 let picked = [];
 let asked = false;
 
+// The chat's size as it was asked for. The class on the shell follows it inside a transition, a frame later, so
+// what comes right after a change (opening the conversation, putting the cursor in the box) asks this.
+let chatMode = ['docked', 'floating', 'mini'].find((m) => shell?.classList.contains(`chat-${m}`)) || 'docked';
+
 function mode() {
-  return ['docked', 'floating', 'mini'].find((m) => shell.classList.contains(`chat-${m}`)) || 'docked';
+  return chatMode;
 }
 
 /** Runs `change` as an animated transition where the browser can (the old and new layouts morph into each
@@ -87,10 +91,11 @@ function dismiss(t) {
 }
 
 function setMode(m, focus) {
-  if (!shell || mode() === m) return;
+  if (!shell || chatMode === m) return;
+  chatMode = m;
   animate(() => {
     shell.classList.remove('chat-docked', 'chat-floating', 'chat-mini');
-    shell.classList.add(`chat-${m}`);
+    shell.classList.add(`chat-${chatMode}`);
   }, 'vt-chat');
   // On a page where the conversation steps aside by itself, opening it is for now: what the admin chose is kept.
   if (!('chatAside' in shell.dataset)) send('/admin/prefs', form({ chat: m })).catch(() => {});
