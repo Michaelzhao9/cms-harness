@@ -1112,6 +1112,11 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
   @starting-style { .chat-floating .chat.open :is(.log, .chat-bar) { opacity: 0; translate: 0 8px; } }
   /* (When it opens because the chat itself is changing size, it comes with that one motion, not with its own.) */
   .vt-chat .chat-floating .chat.open :is(.log, .chat-bar) { transition: none; }
+  /* What the keyboard asks for is there at once: admin.js marks the page `keys` for that moment, and a menu or a
+     fold opened from its focused summary (Enter, Space) does not unroll. */
+  .keys :is(.menu, .cmenu)::details-content, .keys .chat-floating .chat.open :is(.log, .chat-bar) { transition: none; }
+  :is(.menu, .cmenu):has(> summary:focus-visible) > :is(.pop, .cpop) { animation: none; transition: none; }
+  .shell details:has(> summary:focus-visible)::details-content { transition: none; }
 }
 /* The room around the menu is for its shadow, which the clip would otherwise cut. */
 @keyframes pop-in { from { clip-path: inset(-40px -40px 100% -40px); } to { clip-path: inset(-40px); } }

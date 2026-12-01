@@ -73,6 +73,15 @@ function calm() {
   return !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 }
 
+/** Runs `fn` for the keyboard: nothing eases, the result is there at once. The page is marked `keys` until the
+ * frame after next, and admin.css switches its entrances and exits off under that mark. */
+function atOnce(fn) {
+  const root = document.documentElement;
+  root.classList.add('keys');
+  fn();
+  requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove('keys')));
+}
+
 /** Takes a note off the screen the way it came, quicker, and closes the room it took so the ones above it
  * settle down instead of jumping. */
 function dismiss(t) {
@@ -90,13 +99,16 @@ function dismiss(t) {
   ).finished.then(() => t.remove(), () => t.remove());
 }
 
-function setMode(m, focus) {
+function setMode(m, focus, still) {
   if (!shell || chatMode === m) return;
   chatMode = m;
-  animate(() => {
+  const change = () => {
     shell.classList.remove('chat-docked', 'chat-floating', 'chat-mini');
     shell.classList.add(`chat-${chatMode}`);
-  }, 'vt-chat');
+  };
+  // (`still`: asked for from the keyboard, so it does not morph.)
+  if (still) change();
+  else animate(change, 'vt-chat');
   // On a page where the conversation steps aside by itself, opening it is for now: what the admin chose is kept.
   if (!('chatAside' in shell.dataset)) send('/admin/prefs', form({ chat: m })).catch(() => {});
   if (focus && m !== 'mini') setTimeout(() => ask?.focus(), 0);
@@ -578,12 +590,14 @@ log?.addEventListener('click', async (e) => {
 document.addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k' && chat) {
     e.preventDefault();
-    if (mode() === 'mini') setMode('floating', true);
-    else ask?.focus();
+    atOnce(() => {
+      if (mode() === 'mini') setMode('floating', true, true);
+      else ask?.focus();
+    });
   }
   if (e.key === 'Escape') {
     if (pickOn) setPick(false);
-    $$('details[data-menu][open]').forEach((d) => d.removeAttribute('open'));
+    atOnce(() => $$('details[data-menu][open]').forEach((d) => d.removeAttribute('open')));
   }
 });
 
