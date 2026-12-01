@@ -75,8 +75,8 @@ input[type='email'], input[type='password'], input[type='text'], input:not([type
 /* A site section folds: its summary looks like any item, the caret turns when open. */
 .nav .group > summary { list-style: none; cursor: pointer; }
 .nav .group > summary::-webkit-details-marker { display: none; }
-.nav .group > summary > .icon:last-child { flex-shrink: 0; color: var(--muted); transition: transform .2s var(--ease); transform: rotate(-90deg); }
-.nav .group[open] > summary > .icon:last-child { transform: none; }
+.nav .group > summary > .icon:last-child { flex-shrink: 0; color: var(--muted); transition: transform .15s var(--ease); transform: rotate(-90deg); }
+.nav .group[open] > summary > .icon:last-child { transform: none; transition-duration: .2s; }
 .nav .group .sub .num { margin-left: auto; }
 /* A surface's configuration: the last folder under it, told from its content by a dashed rule and a gear. */
 .nav .config { margin-top: 6px; padding-top: 6px; border-top: 1px dashed rgba(0, 0, 0, .28); }
@@ -91,8 +91,8 @@ input[type='email'], input[type='password'], input[type='text'], input:not([type
   border-radius: 10px; color: var(--muted); list-style: none; cursor: pointer; }
 .nav .surface > details > summary::-webkit-details-marker { display: none; }
 .nav .surface > details > summary:hover { background: rgba(0, 0, 0, .05); color: #000; }
-.nav .surface > details > summary > .icon { transition: transform .2s var(--ease); transform: rotate(-90deg); }
-.nav .surface > details[open] > summary > .icon { transform: none; }
+.nav .surface > details > summary > .icon { transition: transform .15s var(--ease); transform: rotate(-90deg); }
+.nav .surface > details[open] > summary > .icon { transform: none; transition-duration: .2s; }
 .nav .surface > details > .views { gap: 2px; margin-top: 0; }
 
 /* Collapsed: an icon rail. Labels stay for screen readers. */
@@ -143,8 +143,8 @@ input[type='email'], input[type='password'], input[type='text'], input:not([type
 .steps summary { display: inline-flex; align-items: center; gap: 8px; list-style: none; cursor: pointer; font-size: 13px; color: var(--muted); }
 .steps summary::-webkit-details-marker { display: none; }
 .steps summary b { color: var(--ink); font-weight: 500; }
-.steps summary .icon { transition: transform .2s var(--ease); }
-.steps[open] summary .icon { transform: rotate(90deg); }
+.steps summary .icon { transition: transform .15s var(--ease); }
+.steps[open] summary .icon { transform: rotate(90deg); transition-duration: .2s; }
 .steps ol { margin: 10px 0 0 5px; padding: 2px 0 2px 16px; list-style: none; display: flex; flex-direction: column; gap: 9px; border-left: 1px solid var(--rule); font-size: 13px; }
 .step { position: relative; display: flex; gap: 10px; color: var(--ink-2); }
 .step .dot { position: absolute; left: -20px; top: 6px; width: 7px; height: 7px; border-radius: 6px; background: #efeff1; box-shadow: 0 0 0 1px var(--ink-3); }
@@ -587,8 +587,8 @@ figcaption code { padding: 0; background: none; font-size: 11px; color: var(--mu
 .set-t { flex-shrink: 0; font-size: 14px; font-weight: 500; color: var(--ink); }
 .set-now { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--muted); }
 .set-now.todo { color: var(--mark-ink); font-weight: 500; }
-.set > summary > .icon { color: var(--ink-3); transition: transform .2s var(--ease); }
-.set[open] > summary > .icon { transform: rotate(180deg); }
+.set > summary > .icon { color: var(--ink-3); transition: transform .15s var(--ease); }
+.set[open] > summary > .icon { transform: rotate(180deg); transition-duration: .2s; }
 .set[open] > summary .set-t { font-weight: 500; }
 .set > summary:hover .set-t { color: #000; }
 .set-body { display: flex; flex-direction: column; gap: 14px; padding: 2px 0 26px; }
@@ -1091,15 +1091,16 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
 .set > summary:active { background: rgba(0, 0, 0, .045); }
 .set[open] > summary:hover { background: none; }
 /* ---- folding ----
-   What opens in place folds open and folds shut again: its height grows from nothing, and nothing fades. That is
+   What opens in place folds open and folds shut again: its height grows from nothing, and nothing fades.
+   It folds shut a little quicker than it folds open, and its caret turns in the same time. That is
    every fold of the admin (a surface and a folder in the sidebar, a settings row, a person's attributes, the
    steps of a reply), where the browser can size to `auto`; a menu unrolls downward from its button. A surface
    that comes open with the page it holds folds the same way (admin.js). */
 @media (prefers-reduced-motion: no-preference) {
   @supports (interpolate-size: allow-keywords) {
     :root { interpolate-size: allow-keywords; }
-    .shell details:not(.menu, .cmenu)::details-content { display: flow-root; block-size: 0; overflow: clip; overflow-clip-margin: 2px; transition: block-size .2s var(--ease), content-visibility .2s allow-discrete; }
-    .shell details:not(.menu, .cmenu)[open]::details-content { block-size: auto; }
+    .shell details:not(.menu, .cmenu)::details-content { display: flow-root; block-size: 0; overflow: clip; overflow-clip-margin: 2px; transition: block-size .15s var(--ease), content-visibility .15s allow-discrete; }
+    .shell details:not(.menu, .cmenu)[open]::details-content { block-size: auto; transition-duration: .2s; }
   }
   /* A menu of the element bar is not a fold: it hangs out of the flow. It leaves as any menu does, fading where
      it hangs. (Rules of its own, beside the toolbar menus' rule and not merged into it.) */
@@ -1170,8 +1171,8 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
   .nav .brand { margin: 0; }
   .nav .navtoggle { display: none; }
   .navburger { display: flex; margin-left: auto; cursor: pointer; }
-  .navburger .icon { transition: transform .2s var(--ease); }
-  .nav:has(.navopen:checked) .navburger .icon { transform: rotate(180deg); }
+  .navburger .icon { transition: transform .15s var(--ease); }
+  .nav:has(.navopen:checked) .navburger .icon { transform: rotate(180deg); transition-duration: .2s; }
   .nav:has(.navopen:focus-visible) .navburger { outline: 2px solid var(--ink); outline-offset: 2px; }
   .nav:not(:has(.navopen:checked)) > :not(.brand) { display: none; }
   .nav:has(.navopen:checked) { padding-bottom: 12px; }
@@ -1336,8 +1337,8 @@ html:not(.js) .js-only.copy { display: none; }
   @media (max-width: 860px) {
     @supports (interpolate-size: allow-keywords) {
       .shell .nav { overflow: clip; transition: block-size .2s var(--ease); }
-      .shell .nav:not(:has(.navopen:checked)) { block-size: 53px; }
-      .nav > :not(.brand) { transition: display .2s allow-discrete; }
+      .shell .nav:not(:has(.navopen:checked)) { block-size: 53px; transition-duration: .15s; }
+      .nav > :not(.brand) { transition: display .15s allow-discrete; }
     }
   }
 }
