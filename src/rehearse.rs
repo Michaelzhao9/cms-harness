@@ -592,7 +592,8 @@ fn one_run(program: &Path, data: &Path, copy: &str, deadline: Instant) -> Result
     if !status.success() {
         return Err(Stop::Died(format!("{status}：{}", said())));
     }
-    serde_json::from_str(out.trim()).map_err(|e| Stop::Died(format!("它的报告读不懂（{e}）：{}", said())))
+    // The report is the last line it printed.
+    serde_json::from_str(out.trim().lines().last().unwrap_or_default()).map_err(|e| Stop::Died(format!("它的报告读不懂（{e}）：{}", said())))
 }
 
 /// A rehearsal of `version`, when there can be one, and which way it goes.
@@ -690,15 +691,19 @@ fn save(data: &Path, report: &Report) -> Result<(), String> {
 }
 
 /// The versions this environment can go back to from the one running: confirmed here before (or the
-/// installed program), older than this one, and still runnable (kept, not below the floor, not older than
-/// the installed program).
+/// installed program), older than this one, not below the floor of the database, not older than the installed
+/// program, and still on disk. A list to choose from: a kept program is checked in full (`upgrade::runnable`)
+/// when it is rehearsed and again when it is switched to.
 pub fn back_to(data: &Path) -> Vec<String> {
-    let me = upgrade::me();
-    let mut all = upgrade::State::load(data).ok().flatten().map(|s| s.confirmed).unwrap_or_default();
-    all.push(upgrade::installed().version);
+    let (me, installed) = (upgrade::me(), upgrade::installed());
+    let state = upgrade::State::load(data).ok().flatten().unwrap_or_default();
+    let mut all = state.confirmed.clone();
+    all.push(installed.version.clone());
     all.sort_by_key(|v| upgrade::parse(v));
     all.dedup();
-    all.into_iter().filter(|v| upgrade::older(v, &me) && upgrade::runnable(data, v).is_ok()).collect()
+    let on_disk = |v: &String| *v == installed.version || upgrade::versions(data).join(v).join(upgrade::PROGRAM).is_file();
+    let allowed = |v: &String| upgrade::older(v, &me) && !upgrade::older(v, &installed.version) && !state.floor.as_deref().is_some_and(|floor| upgrade::older(v, floor));
+    all.into_iter().filter(|v| allowed(v) && on_disk(v)).collect()
 }
 
 /// The check a version being switched to makes of the live site before it takes over: the same pages and

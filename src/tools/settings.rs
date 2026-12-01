@@ -56,6 +56,13 @@ pub(super) struct SetMemberSignup {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct RehearseUpgrade {
+    /// The version to rehearse, as "0.6.0": one already kept on this server.
+    pub(super) version: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct CheckPage {
     /// The page's address: "/" is the home page, "/about" is about.html. A query may follow: "/news?page=2".
     pub(super) path: String,
