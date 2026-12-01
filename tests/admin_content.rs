@@ -251,10 +251,12 @@ async fn edit_errors_keep_the_values_typed() {
     assert!(body.contains("value=\"我新打的标题\"") && body.contains("value=\"我写的说明\""), "{body}");
     assert_eq!(record(&app, other)["status"], "published");
 
-    // A required field emptied.
-    let (status, _, body) = post_form(&app, &format!("/admin/r/{other}"), Some(&s), &[("seen", &seen), ("title", ""), ("score", "12.5")]).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body.contains("必填的") && body.contains("value=\"12.5\""), "{body}");
+    // A required field emptied: a draft may wait for it, and publishing is where it is asked for.
+    let (status, _, _) = post_form(&app, &format!("/admin/r/{other}"), Some(&s), &[("seen", &seen), ("title", ""), ("score", "12.5")]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let why = err(&app, &builder(), "publish", json!({ "note": "发布" }));
+    assert!(why.contains(&format!("record:{other}")) && why.contains("必填的"), "{why}");
+    ok(&app, &editor(), "discard_draft", json!({ "target": format!("record:{other}"), "note": "不改了" }));
 
     // Someone else saved after this form was opened.
     app.conn().execute("UPDATE records SET updated_at = '2000-01-01 00:00:00' WHERE id = ?1", [other]).unwrap();

@@ -300,7 +300,8 @@ pub(super) fn create_record(app: &App, conn: &Connection, actor: &Actor, a: Crea
     if def.single && changes::record_count(conn, &a.collection)? > 0 {
         return Err(format!("集合“{}”是单例集合，已经有一条记录：请用 update_record 修改它。", a.collection));
     }
-    let doc = crate::schema::fill_defaults(&def, normalize(&def, &json!({}), &a.data)?)?;
+    // A draft may wait for its required fields: publishing asks for them (`changes::verify`).
+    let doc = crate::schema::fill_defaults(&def, crate::schema::normalize_draft(&def, &json!({}), &a.data)?)?;
     crate::media::check_fields(&app.data_dir.join("uploads"), &def, &a.data)?;
     changes::check_unique(conn, &def, None, &doc, false)?;
     check_relations(conn, &def, &doc)?;
@@ -332,7 +333,7 @@ pub(super) fn update_record(app: &App, conn: &Connection, actor: &Actor, a: Upda
         }
         (None, None) => json!({}),
     };
-    let doc = own_links(conn, &app.origin, &def, normalize(&def, &base, &a.data)?);
+    let doc = own_links(conn, &app.origin, &def, crate::schema::normalize_draft(&def, &base, &a.data)?);
     crate::media::check_fields(&app.data_dir.join("uploads"), &def, &a.data)?;
     changes::check_unique(conn, &def, Some(a.id), &doc, false)?;
     check_relations(conn, &def, &a.data)?;

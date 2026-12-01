@@ -478,6 +478,17 @@ fn is_empty(v: &Value) -> bool {
 /// Merges `changes` over `base`, validates and sanitises every declared field, checks required ones.
 /// Keys in `base` that the definition no longer declares are carried through untouched.
 pub fn normalize(def: &CollectionDef, base: &Value, changes: &Value) -> Result<Value, String> {
+    normalized(def, base, changes, true)
+}
+
+/// `normalize` for a draft a person or the assistant is still writing: every value is checked and cleaned, but a
+/// required field may wait. Publishing checks what goes live with `normalize` (`changes::verify`), and says then
+/// which field is missing.
+pub fn normalize_draft(def: &CollectionDef, base: &Value, changes: &Value) -> Result<Value, String> {
+    normalized(def, base, changes, false)
+}
+
+fn normalized(def: &CollectionDef, base: &Value, changes: &Value, complete: bool) -> Result<Value, String> {
     let empty = serde_json::Map::new();
     let changes = changes.as_object().ok_or("要写入的内容必须是 JSON 对象：请传入形如 {\"字段名\": 值} 的对象。")?;
     let base = base.as_object().unwrap_or(&empty);
@@ -491,7 +502,7 @@ pub fn normalize(def: &CollectionDef, base: &Value, changes: &Value) -> Result<V
             out.insert(f.name.clone(), check_value(f, v)?);
         }
         // explicit null/empty always fails a required field; an absent key passes only with a default
-        if f.required && out.get(&f.name).map_or(f.default.is_none(), is_empty) {
+        if complete && f.required && out.get(&f.name).map_or(f.default.is_none(), is_empty) {
             return Err(format!("字段“{}”是必填的：请提供一个非空的值。", f.name));
         }
     }
