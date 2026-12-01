@@ -256,15 +256,15 @@ impl Releases {
     async fn asked(&self, app: &Shared, http: &reqwest::Client) -> Option<Answer> {
         let answer = self.ask(http).await?;
         let (me, app) = (self.clone(), app.clone());
-        let written = tokio::task::spawn_blocking(move || me.write(&app, &answer).map(|()| answer)).await;
-        match written {
-            Ok(Ok(answer)) => Some(answer),
-            Ok(Err(e)) => {
+        // An answer that could not be written down is still the answer: a download goes on, and `upgrade::keep`
+        // says what is wrong with the data folder.
+        let written = tokio::task::spawn_blocking(move || {
+            if let Err(e) = me.write(&app, &answer) {
                 eprintln!("{e}");
-                None
             }
-            Err(_) => None,
-        }
+            answer
+        });
+        written.await.ok()
     }
 
     /// Asks the sources now which release is the newest, and gives what is known after that. Sources that
