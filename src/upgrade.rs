@@ -15,9 +15,11 @@ pub const PROGRAM: &str = "cms-harness";
 pub const NOTES: &str = "latest.json";
 pub const SIGNATURE: &str = "latest.json.sig";
 
-/// The Ed25519 key release notes are signed with. None until the first signed release is made (part 4 of
-/// the upgrade work sets it): until then no package is accepted.
-const PUBLIC_KEY: Option<[u8; 32]> = None;
+/// The Ed25519 key release notes are signed with, its public half in hex (made 2026-12-01; the private half is
+/// only in the release workflow's secrets). The release check looks for these 64 characters in the source
+/// (`scripts/upgrade-package.py --key-in`), so a package this program would not trust is never published.
+/// It must not change once a release is out: installed servers believe only this one.
+const PUBLIC_KEY: &str = "30b95d892d1bb129cd88d23aab369687cc80ac3e0bfe793c030050e854253a07";
 
 /// The key this program checks signatures with. A test build takes one from `HC_TEST_UPGRADE_KEY` (hex).
 pub fn key() -> Option<Vec<u8>> {
@@ -26,7 +28,7 @@ pub fn key() -> Option<Vec<u8>> {
             return Some(key);
         }
     }
-    PUBLIC_KEY.map(|k| k.to_vec())
+    hex::decode(PUBLIC_KEY).ok().filter(|k| k.len() == 32)
 }
 
 /// The version this program is. A test build runs one build as several versions: with `HC_TEST_UPGRADE_KEY`
