@@ -1316,8 +1316,8 @@ html:not(.js) .js-only.copy { display: none; }
 .thought { max-height: 4.9em; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; padding-left: 12px; border-left: 2px solid var(--rule);
   font-size: 12px; line-height: 1.6; color: var(--muted); overflow-wrap: anywhere; white-space: pre-wrap;
   -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, .35) 0, #000 1.6em); mask-image: linear-gradient(180deg, rgba(0, 0, 0, .35) 0, #000 1.6em); }
-/* A step that has just been taken arrives (the script marks it); the ones before it stay put, though the log is
-   drawn afresh on every event. */
+/* A step that has just been taken arrives (the script marks it); the ones before it stay put: the log is changed
+   in place, never drawn afresh. */
 .steps ol > li.new { animation: hc-step-in .28s var(--ease); }
 @keyframes hc-step-in { from { opacity: 0; transform: translateY(3px); } }
 @media (prefers-reduced-motion: reduce) {
@@ -1343,6 +1343,9 @@ html:not(.js) .js-only.copy { display: none; }
   .note { animation: hc-settle .2s var(--ease) both; }
   /* (Not inside the conversation, which is drawn again as the answer comes: it would start over each time.) */
   [data-log] .note { animation: none; }
+  /* A message just sent settles in once, with the start of its answer (admin.js marks it); the ones above it
+     stay put. */
+  [data-log] .turn.arrive { animation: hc-settle .2s var(--ease); }
   /* On a phone the nav folds down from its bar and back up: its rows stay until it has closed over them. */
   @media (max-width: 860px) {
     @supports (interpolate-size: allow-keywords) {

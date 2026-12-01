@@ -622,20 +622,75 @@ function fetchView() {
   once.onerror = () => once.close();
 }
 
+/** What the server last wrote for an element of the log: the live one may have been opened, marked or pressed since. */
+const wrote = new WeakMap();
+/** The log's HTML as it was last drawn, and the folds of steps the person closed while this answer is written. */
+let drawn = null;
+const shut = new Set();
+/** The parts of the log that are changed from inside, so that what did not change in them stays as it is. */
+const KEPT = '.turn, details.steps, .steps > summary, .steps > ol, .reply.live';
+
+/** Makes `live` hold what `next` holds and touches only what differs. A child that is the same as last time is
+ * left alone: its picture is not loaded again, its entrance is not cut, its fold stays as the person left it.
+ * One of the parts above is changed from inside; anything else is replaced. Children are matched by place, so one
+ * put in before others redraws the ones after it, as the whole log was redrawn before. */
+function redraw(live, next) {
+  const from = [...live.children];
+  const to = [...next.children];
+  to.forEach((b, i) => {
+    const a = from[i];
+    const html = b.outerHTML;
+    if (!a) live.append(b);
+    else if ((wrote.get(a) ?? a.outerHTML) !== html) {
+      if (a.tagName === b.tagName && a.matches(KEPT) && b.matches(KEPT)) redraw(a, b);
+      else a.replaceWith(b);
+    }
+    wrote.set(a?.isConnected ? a : b, html);
+  });
+  from.slice(to.length).forEach((a) => a.remove());
+}
+
+// A fold of steps the person closes while the answer is being written stays closed: noted on the click (as the
+// sidebar's folds are), which comes before the fold has changed.
+log?.addEventListener('click', (e) => {
+  const d = e.target.closest('.steps > summary')?.parentElement;
+  if (!d || !running) return;
+  if (d.open) shut.add(d.dataset.k);
+  else shut.delete(d.dataset.k);
+});
+// What has arrived has arrived: opening the conversation again does not play it a second time.
+for (const over of ['animationend', 'animationcancel']) log?.addEventListener(over, (e) => e.target.classList?.remove('new', 'arrive'));
+
 function apply(view) {
   if (!shell || !log) return;
   const was = running;
   shell.dataset.chatId = view.id;
-  const open = new Set($$('details[data-k][open]', log).map((d) => d.dataset.k));
-  const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-  const stepsBefore = log.querySelectorAll('.steps li').length;
-  log.innerHTML = view.html;
-  // Only what is new arrives: the log is drawn afresh each time, and what was there already should not move.
-  if (stepsBefore) [...log.querySelectorAll('.steps li')].slice(stepsBefore).forEach((li) => li.classList.add('new'));
-  chat.classList.toggle('has-log', !!$('.turn', log));
-  for (const d of $$('details[data-k]', log)) if (open.has(d.dataset.k)) d.open = true;
-  if (nearBottom || view.running) log.scrollTop = log.scrollHeight;
-  markActive();
+  if (view.html !== drawn) {
+    drawn = view.html;
+    const open = new Set($$('details[data-k][open]', log).map((d) => d.dataset.k));
+    const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+    const stepsBefore = log.querySelectorAll('.steps li').length;
+    const turnsBefore = log.querySelectorAll('.turn').length;
+    const next = document.createElement('template');
+    next.innerHTML = view.html;
+    // (An answer with no element in it is an error's text: shown as it is.)
+    if (next.content.children.length) redraw(log, next.content);
+    else log.innerHTML = view.html;
+    // Only what is new arrives: a step just taken, a message just sent. What was there already does not move.
+    [...log.querySelectorAll('.steps li')].slice(stepsBefore).forEach((li) => li.classList.add('new'));
+    [...log.querySelectorAll('.turn')].slice(turnsBefore).forEach((t) => t.classList.add('arrive'));
+    // The cursor is made again with the paragraph it ends: its pulse is set to the page's clock, so it goes on
+    // from where it was instead of starting over.
+    for (const a of log.getAnimations?.({ subtree: true }) || []) if (a.animationName === 'hcpulse') a.startTime = 0;
+    chat.classList.toggle('has-log', !!$('.turn', log));
+    for (const d of $$('details[data-k]', log)) {
+      if (shut.has(d.dataset.k)) d.open = false;
+      else if (open.has(d.dataset.k)) d.open = true;
+    }
+    if (nearBottom || view.running) log.scrollTop = log.scrollHeight;
+    markActive();
+  }
+  if (!view.running) shut.clear();
   setRunning(view.running);
   if (!view.model && ask) ask.disabled = true;
   for (const el of $$('[data-status-label]')) el.textContent = view.status.label;
