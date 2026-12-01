@@ -186,7 +186,7 @@ fn turns(app: &App, c: &Conversation, order: &[String], marks: &HashMap<i64, &st
 }
 
 /// Everything the chat shows, for templates and the event stream.
-/// The first word the box shows for each kind of work; the script goes on through its own list from there.
+/// The word the box shows for each kind of work.
 const PHASE_WORDS: [(&str, &str); 6] = [("think", "思考中"), ("read", "翻看内容"), ("write", "搭建中"), ("check", "检查一遍"), ("ask", "等你回答"), ("reply", "组织语言")];
 
 /// The end of the model's thinking aloud, as much as a glance takes in: its last few lines, cut at a character.

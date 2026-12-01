@@ -1319,14 +1319,10 @@ html:not(.js) .js-only.copy { display: none; }
 .chat-docked .composer:focus-within { box-shadow: 0 0 0 1px var(--ink-3), 0 0 0 4px rgba(0, 0, 0, .05), 0 10px 24px -14px rgba(16, 16, 24, .18); }
 .composer textarea::placeholder { color: var(--ink-3); }
 
-/* ---- while a turn runs: a word for the kind of work, lit by a slow glint, changing as the work goes on; the
-   step beside it; and, before the reply begins, the end of what the model is turning over, going by. ---- */
-.status .word, .mini .pill .word { flex: none; font-size: 13px; font-weight: 500; color: var(--ink);
-  background: linear-gradient(100deg, var(--ink) 0%, var(--ink) 38%, var(--ink-3) 50%, var(--ink) 62%, var(--ink) 100%) 0 0 / 240% 100%;
-  -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; animation: hc-glint 2.2s linear infinite; }
-@keyframes hc-glint { from { background-position: 120% 0; } to { background-position: -120% 0; } }
-.status .word.in, .mini .pill .word.in { animation: hc-glint 2.2s linear infinite, hc-word-in .24s var(--ease); }
-@keyframes hc-word-in { from { opacity: 0; transform: translateY(4px); } }
+/* ---- while a turn runs: a word for the kind of work, in plain ink, changing only when the work does (admin.js
+   brings the new word in); the step beside it; and, before the reply begins, the end of what the model is
+   turning over, going by. ---- */
+.status .word, .mini .pill .word { flex: none; font-size: 13px; font-weight: 500; color: var(--ink); }
 .status .now { gap: 8px; }
 .status .label:not(:empty)::before { content: '·'; margin-right: 8px; color: var(--ink-3); }
 .status .label { font-weight: 400; color: var(--muted); }
@@ -1336,12 +1332,9 @@ html:not(.js) .js-only.copy { display: none; }
   -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, .35) 0, #000 1.6em); mask-image: linear-gradient(180deg, rgba(0, 0, 0, .35) 0, #000 1.6em); }
 /* A step that has just been taken arrives (the script marks it); the ones before it stay put: the log is changed
    in place, never drawn afresh. */
-.steps ol > li.new { animation: hc-step-in .28s var(--ease); }
+.steps ol > li.new { animation: hc-step-in .18s var(--ease); }
 @keyframes hc-step-in { from { opacity: 0; transform: translateY(3px); } }
-@media (prefers-reduced-motion: reduce) {
-  .status .word, .mini .pill .word, .status .word.in, .mini .pill .word.in { animation: none; -webkit-text-fill-color: currentColor; background: none; }
-  .steps ol > li.new { animation: none; }
-}
+@media (prefers-reduced-motion: reduce) { .steps ol > li.new { animation: none; } }
 
 /* A People page: its count and a search on one line; each person's attributes under their account. */
 .people-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; }

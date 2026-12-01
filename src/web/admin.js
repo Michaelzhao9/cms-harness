@@ -73,6 +73,13 @@ function calm() {
   return !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 }
 
+/** The curve everything here arrives, leaves and answers with: `--ease` of admin.css, read once. */
+let easeCurve;
+function easeOut() {
+  if (!easeCurve) easeCurve = getComputedStyle(document.documentElement).getPropertyValue('--ease').trim() || 'ease-out';
+  return easeCurve;
+}
+
 /** Runs `fn` for the keyboard: nothing eases, the result is there at once. The page is marked `keys` until the
  * frame after next, and admin.css switches its entrances and exits off under that mark. */
 function atOnce(fn) {
@@ -722,45 +729,26 @@ function apply(view) {
   if (was && !view.running) ended(view);
 }
 
-// While a turn runs the box says what kind of work is under way, in words that change as it goes on: a list for
-// each kind (`view.status.phase`), walked through at a reading pace. The step itself is said beside the word.
-const PHASE_WORDS = {
-  think: [['思考中', 'Thinking'], ['琢磨一下', 'Turning it over'], ['理一理思路', 'Sorting it out'], ['想想怎么做', 'Working out how'], ['斟酌细节', 'Weighing the details']],
-  read: [['翻看内容', 'Looking through'], ['查一查', 'Looking it up'], ['核对现状', 'Checking what is there'], ['找相关的地方', 'Finding where it is']],
-  write: [['搭建中', 'Building'], ['动手改', 'Making the change'], ['一处处落实', 'Putting it in place'], ['细细打磨', 'Finishing it']],
-  check: [['检查一遍', 'Checking it over'], ['核对结果', 'Checking the result']],
-  ask: [['等你回答', 'Waiting for you']],
-  reply: [['组织语言', 'Putting it into words'], ['写回复', 'Writing the reply']],
-};
+// While a turn runs the box says what kind of work is under way in one word (`view.status.phase`, and the
+// server's word for it). The word changes when the kind of work does, and only then. The step itself is said
+// beside the word.
 let phase = '';
-let phaseAt = 0;
-let phaseTimer = null;
 
 function showWord(text) {
   for (const el of $$('[data-status-word]')) {
     if (el.textContent === text) continue;
     el.textContent = text;
-    // The new word comes in; the animation is restarted by taking the class off and on.
-    el.classList.remove('in');
-    void el.offsetWidth;
-    el.classList.add('in');
+    // The new word comes in once, from just below. One that is still coming in is dropped first, so a second
+    // change never starts on top of it.
+    el.getAnimations?.().forEach((a) => a.cancel());
+    if (!calm()) el.animate?.([{ opacity: 0, transform: 'translateY(4px)' }, { opacity: 1, transform: 'none' }], { duration: 160, easing: easeOut() });
   }
 }
 
-function setPhase(next, first) {
+function setPhase(next, word) {
   if (next === phase) return;
   phase = next;
-  phaseAt = 0;
-  clearInterval(phaseTimer);
-  phaseTimer = null;
-  if (!next) return;
-  const words = PHASE_WORDS[next] || PHASE_WORDS.think;
-  showWord(first || tr(...words[0]));
-  if (words.length < 2) return;
-  phaseTimer = setInterval(() => {
-    phaseAt = (phaseAt + 1) % words.length;
-    showWord(tr(...words[phaseAt]));
-  }, 2600);
+  if (next) showWord(word);
 }
 
 function setPending(n) {
