@@ -49,11 +49,11 @@ async fn another_system_has_no_site_of_its_own_by_tool() {
     ok(&app, &builder(), "create_member", b(json!({"end": "bend", "email": "a@b.test", "password": "long-enough-1", "note": "x"})));
     assert!(err(&app, &builder(), "write_site_file", b(json!({"path": "about.html", "content": "x", "note": "x"}))).contains("“about.html”不在任何端的文件夹里"));
     // The system's back end has a folder of its own at the root, in no 端 and never served.
-    ok(&app, &builder(), "write_site_file", b(json!({"path": "_server/routes.json", "content": "{}", "note": "x"})));
+    ok(&app, &builder(), "write_site_file", b(json!({"path": "_server/routes.json", "content": "[]", "note": "x"})));
     assert!(err(&app, &builder(), "write_site_file", b(json!({"path": "_serverx/a.json", "content": "{}", "note": "x"}))).contains("不在任何端"));
-    ok(&app, &builder(), "write_site_file", json!({"path": "_server/routes.json", "content": "{\"secret\": 1}", "note": "x"}));
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/secret.json", "content": "{\"secret\": 1}", "note": "x"}));
     ok(&app, &builder(), "publish", json!({"note": "x"}));
-    let (s, _, body) = get_with(&app, "/_server/routes.json", None).await;
+    let (s, _, body) = get_with(&app, "/_server/secret.json", None).await;
     assert!(s == StatusCode::NOT_FOUND && !body.contains("secret"), "{s} {body}");
     assert_eq!(ok(&app, &reader(), "list_ends", json!({}))[0]["files"], 0, "the back end's folder is not the site's own");
     assert_eq!(cms_harness::ends::list(&app.system("b").unwrap().read(), "", &|n| format!("/{n}/"), false).unwrap().as_array().unwrap().len(), 1);
