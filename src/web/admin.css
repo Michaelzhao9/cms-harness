@@ -880,8 +880,8 @@ body.signin { background: #efeff1; }
 ::view-transition-new(chat), ::view-transition-new(nav) { animation: none; width: 100%; height: 100%; object-fit: none; object-position: left top; }
 ::view-transition-group(chat), ::view-transition-group(nav) { overflow: clip; }
 /* The chat changing size (`vt-chat`, admin.js) keeps its composer in view while its box changes: the column folds
-   down into the bar, the bar into the round button, and back. The old picture leaves quickly, the new one
-   follows; neither is stretched. */
+   down into the bar, the bar into the round button, and back. Its picture as it was and its picture as it is change
+   over together in the first part of the way, so that it never dims; neither is stretched. */
 .vt-chat::view-transition-old(chat), .vt-chat::view-transition-new(chat) { display: block; object-position: center bottom; mix-blend-mode: plus-lighter; }
 .vt-chat::view-transition-old(chat) { animation: hc-vt-out var(--vt-swap) var(--ease) both; }
 .vt-chat::view-transition-new(chat) { animation: hc-vt-in var(--vt-swap) var(--ease) both; }
