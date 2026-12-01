@@ -66,6 +66,7 @@ pub(super) fn shell(app: &Office, user: &AdminUser, current: &str, mut ctx: Valu
     ctx["chat"] = super::chat::view_in(app, user);
     ctx["site_name"] = json!(name);
     ctx["csrf"] = json!(user.csrf);
+    ctx["system"] = json!(app.sys.name);
     ctx["nav"] = nav;
     // The systems they may switch between, at the top of the sidebar: only when there are several.
     let theirs = crate::systems::reachable(app, &user.actor());

@@ -8,6 +8,31 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 document.documentElement.classList.add('js');
 
+// Every write says which system its page shows (`?system=`): another tab may have switched the back office since,
+// and a save here must still land in the system this page is of.
+const SYSTEM = document.body.dataset.system || '';
+const withSystem = (u) => {
+  if (!SYSTEM) return u;
+  try {
+    const x = new URL(u, location.href);
+    if (x.origin !== location.origin || !x.pathname.startsWith('/admin') || x.searchParams.has('system')) return u;
+    x.searchParams.set('system', SYSTEM);
+    return x.pathname + x.search + x.hash;
+  } catch (e) { return u; }
+};
+{
+  const realFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => (typeof input === 'string' && init && init.method && init.method !== 'GET' ? realFetch(withSystem(input), init) : realFetch(input, init));
+  document.addEventListener('submit', (e) => {
+    const f = e.target;
+    if (!(f instanceof HTMLFormElement)) return;
+    const by = e.submitter && e.submitter.hasAttribute('formaction') ? e.submitter : null;
+    if (((by && by.getAttribute('formmethod')) || f.method || '').toLowerCase() !== 'post') return;
+    if (by) by.setAttribute('formaction', withSystem(by.getAttribute('formaction')));
+    else f.setAttribute('action', withSystem(f.getAttribute('action') || location.pathname + location.search));
+  }, true);
+}
+
 const shell = $('.shell');
 const chat = $('[data-chat]');
 const csrf = $('input[name=csrf]')?.value || '';

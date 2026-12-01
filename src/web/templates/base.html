@@ -11,7 +11,7 @@
 <link rel="stylesheet" href="/admin/static/admin.css?v={{ css_v }}">
 <script type="module" src="/admin/static/admin.js?v={{ js_v }}" blocking="render"></script>
 </head>
-<body class="mark-{{ nav.mark }}">
+<body class="mark-{{ nav.mark }}"{% if system %} data-system="{{ system }}"{% endif %}>
 <div class="shell chat-{{ nav.chat }}{% if nav.collapsed %} collapsed{% endif %}{% if chat.running %} busy{% endif %}{% if workbench %} workbench{% endif %}" data-chat-id="{{ chat.id }}"{% if nav.chat_aside %} data-chat-aside{% endif %}>
 {% include "nav.html" %}
 {% include "chat.html" %}
