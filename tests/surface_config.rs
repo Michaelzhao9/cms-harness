@@ -40,8 +40,9 @@ async fn a_surface_keeps_its_configuration_in_a_folder_after_its_content() {
     assert!(cfg.contains("href=\"/admin/e/shop/people\">员工</a>"), "{cfg}");
     assert!(cfg.contains("/admin/c/shop_settings") && cfg.contains("/admin/c/areas"), "{cfg}");
     assert!(!cfg.contains("/admin/c/orders"), "content is not configuration: {cfg}");
-    // Content comes first, and each is listed once.
-    assert!(page.find("/admin/c/orders").unwrap() < page.find("data-end=\"shop\" data-part=\"cfg\"").unwrap(), "{page}");
+    // Its content is the system's data, listed once under 数据, after the 端; each is listed once.
+    assert!(page.find("data-end=\"shop\" data-part=\"cfg\"").unwrap() < page.find("/admin/c/orders").unwrap(), "{page}");
+    assert_eq!(page.matches("/admin/c/orders").count(), 1, "{page}");
     assert_eq!(page.matches("/admin/c/areas").count(), 1, "{page}");
     // Folded until opened; opened, it stays so; the page it holds opens it too.
     assert!(!cfg.starts_with("<details class=\"group config\" data-end=\"shop\" data-part=\"cfg\" open"), "{cfg}");
@@ -65,11 +66,13 @@ async fn folded_narrow_the_nav_is_still_its_surfaces() {
     assert_eq!(post_form(&app, "/admin/prefs", Some(&session), &[("nav", "collapsed")]).await.0, StatusCode::SEE_OTHER);
     let (_, _, page) = get_with(&app, "/admin/settings", Some(&session.0)).await;
     let nav = &page[page.find("<nav class=\"nav\"").unwrap()..page.find("</nav>").unwrap()];
-    // The surface is there; what belongs to it is not laid out beside it as a run of entries of its own.
+    // The surface is there; what it is set up with stays in its folder, out of the narrow run.
     assert!(nav.contains("title=\"门店端\""), "{nav}");
-    for theirs in ["/admin/c/orders", "/admin/c/shop_settings", "/admin/c/areas"] {
-        assert!(!nav.contains(theirs), "{theirs} is the shop's, and the folded nav lists it apart: {nav}");
+    for theirs in ["/admin/c/shop_settings", "/admin/c/areas"] {
+        assert!(!nav.contains(theirs), "{theirs} is the shop's set-up: {nav}");
     }
+    // Its content is the system's data, listed one by one like any.
+    assert!(nav.contains("/admin/c/orders"), "{nav}");
     // What no surface uses is still reached, as it is with the nav open; and there is no list of everyone.
     assert!(nav.contains("/admin/c/spare"), "{nav}");
     assert!(!nav.contains("内容与表单"), "{nav}");

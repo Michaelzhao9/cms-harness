@@ -211,13 +211,6 @@ pub fn nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &s
     let reached: Vec<bool> = used.iter().map(|u| u.iter().zip(&ends).any(|(used, e)| *used && theirs(e))).collect();
     let unused_too = user.ends.as_ref().is_none_or(|mine| builds && !mine.is_empty());
     let reached: Vec<bool> = reached.into_iter().zip(&used).map(|(r, u)| r || (unused_too && !u.contains(&true))).collect();
-    let rest: Vec<Value> = if !unused_too {
-        vec![]
-    } else if tree {
-        collections.iter().zip(&used).filter(|(_, u)| !u.contains(&true)).map(|(c, _)| c.clone()).collect()
-    } else {
-        collections.iter().zip(&reached).filter(|(_, r)| user.ends.is_none() || **r).map(|(c, _)| c.clone()).collect()
-    };
     let collections: Vec<Value> = collections.into_iter().zip(&reached).filter(|(_, r)| user.ends.is_none() || **r).map(|(c, _)| c).collect();
     let used: Vec<Vec<bool>> = used.into_iter().zip(&reached).filter(|(_, r)| user.ends.is_none() || **r).map(|(u, _)| u).collect();
     if tree {
@@ -225,7 +218,7 @@ pub fn nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &s
             // What the surface uses is its content, or its configuration: what it is set up with (`config` on a
             // collection, as whoever built it said) and the people it has to look after. Those are one folder,
             // listed last, so that nobody takes a setting for content.
-            let (set_up, mine): (Vec<Value>, Vec<Value>) = collections.iter().zip(&used).filter(|(_, u)| u[i]).map(|(c, _)| c.clone()).partition(|c| c["config"] == true);
+            let set_up: Vec<Value> = collections.iter().zip(&used).filter(|(c, u)| u[i] && c["config"] == true).map(|(c, _)| c.clone()).collect();
             let name = e["name"].as_str().unwrap_or_default().to_string();
             let key = format!("end_{name}");
             // Its accounts are its own (`people`): the site's while member login is on, another surface's when it
@@ -254,23 +247,18 @@ pub fn nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &s
                     "pending": set_up.iter().any(|c| c["pending"] == true),
                 });
             }
-            e["open"] = json!(user.prefs[&key] == "open" || (alone && user.prefs[&key] != "closed") || in_config || mine.iter().any(|c| shown(c, current)));
-            e["fresh"] = json!(mine.iter().chain(&set_up).map(|c| c["fresh"].as_i64().unwrap_or(0)).sum::<i64>());
-            let mut entries = nav_entries(&mine, current);
-            // A surface whose content is all one section: the surface is the folder, a second one inside it
-            // would only be a row to click through.
-            if let [only] = entries.as_slice() {
-                if let Some(mut items) = only["items"].as_array().cloned() {
-                    // Each is listed as a collection of its own, no longer as a member of the section.
-                    items.iter_mut().for_each(|c| c["group"] = Value::Null);
-                    entries = items;
-                }
-            }
-            e["entries"] = json!(entries);
+            // Its content is the system's data, listed once under 数据 (below): an 端 is a door, and keeps here
+            // only what it is set up with.
+            e["open"] = json!(user.prefs[&key] == "open" || (alone && user.prefs[&key] != "closed") || in_config);
+            e["fresh"] = json!(set_up.iter().map(|c| c["fresh"].as_i64().unwrap_or(0)).sum::<i64>());
+            e["entries"] = json!([]);
         }
     }
     out["tree"] = json!(tree);
-    out["entries"] = json!(nav_entries(&rest, current));
+    // The system's data: every collection but what an 端 is set up with (its 配置), whichever 端 shows it, with
+    // the tables of its own back end after them (`data`).
+    let content: Vec<Value> = collections.iter().zip(&used).filter(|(c, u)| !(c["config"] == true && u.contains(&true))).map(|(c, _)| c.clone()).collect();
+    out["entries"] = json!(nav_entries(&content, current));
     out["collections"] = json!(collections);
     // The list's heading, once there is more than one surface to choose between, or for whoever may make one:
     // the plus beside it opens the page that does (and the one beside the content's heading, a kind of content).

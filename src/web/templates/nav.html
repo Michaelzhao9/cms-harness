@@ -94,25 +94,20 @@
 {% else -%}
 {{ item("/admin", "web", ("网页"|t), "browser") }}
 {% endif -%}
-{% if flat or nav.entries -%}
+{#- The system's data: its content, whichever 端 shows it, and the tables of its own back end. An 端 above is a
+    door; what it shows lives here. -#}
+{% if nav.entries or nav.data -%}
 <span class="rule" aria-hidden="true"></span>
-<span class="cap">{{ ("内容与表单" if flat else "还没用上的内容")|t }}</span>
+<span class="cap">{{ "数据"|t }}</span>
 {% endif -%}
-{% if flat and nav.collapsed -%}
-{% for c in nav.collections %}{{ coll(c) }}{% endfor -%}
-{% elif nav.collapsed -%}
-{#- Folded narrow there is no room for a group to open: what no surface uses is listed one by one. -#}
+{% if nav.collapsed -%}
+{#- Folded narrow there is no room for a group to open: listed one by one. -#}
 {% for e in nav.entries %}{% if e.group %}{% for c in e.items %}{{ coll(c) }}{% endfor %}{% else %}{{ coll(e) }}{% endif %}{% endfor -%}
 {% else -%}
 {% for e in nav.entries %}{{ entry(e) }}{% endfor -%}
 {% endif -%}
-{#- The system's own data: the tables its forms show, each a list to change by hand. -#}
-{% if nav.data -%}
-<span class="rule" aria-hidden="true"></span>
-<span class="cap">{{ "数据"|t }}</span>
 {% for d in nav.data %}<a class="item" href="{{ d.href|safe }}"{% if d.here %} aria-current="page"{% endif %} title="{{ d.title }}">{{ i.icon("clipboard-text") }}<span class="label">{{ d.title }}</span><span class="num">{{ d.count }}</span></a>
 {% endfor -%}
-{% endif -%}
 {#- At the foot, what the system shown runs on: its people, its media, its releases, what it does by the clock.
     Below the rule, what the whole server runs on. -#}
 <span class="push" aria-hidden="true"></span>

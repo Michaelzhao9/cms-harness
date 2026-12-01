@@ -68,7 +68,7 @@ async fn nav_lists_collections_and_their_views() {
     assert_eq!(status, StatusCode::OK);
     assert_clean(&body);
     for needle in [
-        "href=\"/admin\"", "网站", "还没用上的内容", "href=\"/admin/c/news\"", "新闻", "href=\"/admin/c/products\"", "产品",
+        "href=\"/admin\"", "网站", ">数据<", "href=\"/admin/c/news\"", "新闻", "href=\"/admin/c/products\"", "产品",
         "href=\"/admin/v/news_by_date\"", "新闻（按日期）",
         "href=\"/admin/settings\"", "设置", "aria-current=\"page\"",
     ] {
@@ -305,73 +305,50 @@ fn school(app: &cms_harness::Shared) {
     publish_all(app);
 }
 
-/// The part of `page` from surface `title`'s row to the end of what folds under it.
-fn under<'a>(page: &'a str, title: &str) -> &'a str {
-    let row = &page[..page.find(&format!(">{title}<")).unwrap_or_else(|| panic!("no {title} in {page}"))];
-    let start = row.rfind("<div class=\"surface\">").unwrap_or_else(|| panic!("{title} does not fold: {page}"));
-    let rest = &page[start..];
-    &rest[..rest.find("</details>\n</div>").unwrap_or_else(|| panic!("{rest}"))]
-}
-
 #[tokio::test]
-async fn each_surface_folds_open_to_the_content_its_files_use() {
+async fn content_is_the_system_s_data_listed_once_whichever_surface_shows_it() {
     let app = app();
     school(&app);
     let (cookie, _) = admin_session(&app, "builder").await;
     let (_, _, page) = get_with(&app, "/admin/settings", Some(&cookie)).await;
     assert_clean(&page);
-    // Used by a surface's function only: under that surface, not under the site.
-    assert!(under(&page, "老师端").contains("href=\"/admin/c/grades\""), "{page}");
-    assert!(!under(&page, "学生端").contains("/admin/c/grades") && !under(&page, "网站").contains("/admin/c/grades"), "{page}");
-    // Used by two surfaces: under both.
-    assert!(under(&page, "老师端").contains("/admin/c/lessons") && under(&page, "学生端").contains("/admin/c/lessons"), "{page}");
-    assert!(under(&page, "网站").contains("/admin/c/news") && !under(&page, "老师端").contains("/admin/c/news"), "{page}");
-    // Used by none: in the last section, marked, and only there.
-    assert_eq!(page.matches("/admin/c/archive").count(), 1, "{page}");
-    let rest = &page[page.find(">还没用上的内容<").expect("the last section")..];
-    assert!(rest.contains("class=\"item unused\" href=\"/admin/c/archive\""), "{rest}");
-    assert!(!page.contains(">内容与表单<"), "{page}");
-    // The surface's name still opens it in the workbench; the caret is its own control.
-    assert!(under(&page, "老师端").contains("href=\"/admin?p=/teacher/\""), "{page}");
-    assert!(page.contains("<details data-end=\"teacher\">\n<summary aria-label=\"老师端的内容\">"), "{page}");
-    // Folded, none open on a page none of them holds.
-    assert!(!page.contains("data-end=\"teacher\" open") && !page.contains("data-end=\"student\" open"), "{page}");
+    // Every collection once, under 数据: used by one 端, by two, by the site, by none.
+    let data = &page[page.find(">数据<").expect("the data section")..];
+    for name in ["grades", "lessons", "news", "archive"] {
+        assert_eq!(page.matches(&format!("/admin/c/{name}\"")).count(), 1, "{name}: {page}");
+        assert!(data.contains(&format!("/admin/c/{name}\"")), "{name} is the system's data: {data}");
+    }
+    // What no page uses yet is marked.
+    assert!(data.contains("class=\"item unused\" href=\"/admin/c/archive\""), "{data}");
+    assert!(!page.contains(">内容与表单<") && !page.contains(">还没用上的内容<"), "{page}");
+    // A 端 is a door: its name opens it in the workbench, and what folds under it is its 配置, no content.
+    assert!(page.contains("href=\"/admin?p=/teacher/\""), "{page}");
+    let fold = &page[page.find("<details data-end=\"teacher\">").expect("its fold")..];
+    let fold = &fold[..fold.find("</details>\n</div>").unwrap()];
+    assert!(fold.contains("配置") && !fold.contains("/admin/c/"), "{fold}");
 }
 
 #[tokio::test]
-async fn the_surface_holding_the_page_is_open_and_the_others_stay_as_left() {
+async fn a_surface_s_fold_is_remembered_for_its_admin() {
     let app = app();
     school(&app);
     let b = admin_session(&app, "builder").await;
-    let (_, _, page) = get_with(&app, "/admin/c/grades", Some(&b.0)).await;
-    assert!(page.contains("data-end=\"teacher\" open") && !page.contains("data-end=\"student\" open"), "{page}");
-    // Lessons are under both surfaces: both open.
-    let (_, _, page) = get_with(&app, "/admin/c/lessons", Some(&b.0)).await;
-    assert!(page.contains("data-end=\"teacher\" open") && page.contains("data-end=\"student\" open"), "{page}");
-    // So does the workbench showing a surface's pages.
-    let (_, _, page) = get_with(&app, "/admin?p=/teacher/", Some(&b.0)).await;
-    assert!(page.contains("data-end=\"teacher\" open") && !page.contains("data-end=\"student\" open"), "{page}");
-
     // A fold is remembered for this admin; the script gets no page back.
     let (status, _, _) = post_form_with(&app, "/admin/prefs", Some(&b), &[("end", "student"), ("fold", "open")], &[("x-hc-fetch", "1")]).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(user(&app, &b.0).prefs["end_student"], "open");
-    let (_, _, page) = get_with(&app, "/admin/settings", Some(&b.0)).await;
-    assert!(page.contains("data-end=\"student\" open") && !page.contains("data-end=\"teacher\" open"), "{page}");
     // Without the script, the form goes back to the page.
     assert_eq!(post_form(&app, "/admin/prefs", Some(&b), &[("end", "student"), ("fold", "closed")]).await.0, StatusCode::SEE_OTHER);
-    let (_, _, page) = get_with(&app, "/admin/settings", Some(&b.0)).await;
-    assert!(!page.contains("data-end=\"student\" open"), "{page}");
+    assert_eq!(user(&app, &b.0).prefs["end_student"], "closed");
     // The site itself is a surface too; a made-up one or a made-up state is refused.
     assert_eq!(post_form(&app, "/admin/prefs", Some(&b), &[("end", ""), ("fold", "open")]).await.0, StatusCode::SEE_OTHER);
-    assert!(get_with(&app, "/admin/settings", Some(&b.0)).await.2.contains("data-end=\"\" open"));
     assert_eq!(post_form(&app, "/admin/prefs", Some(&b), &[("end", "nobody"), ("fold", "open")]).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(post_form(&app, "/admin/prefs", Some(&b), &[("end", "student"), ("fold", "wide")]).await.0, StatusCode::BAD_REQUEST);
     assert!(user(&app, &b.0).prefs.get("end_nobody").is_none());
 }
 
 #[tokio::test]
-async fn a_folded_surface_still_shows_new_submissions() {
+async fn new_submissions_show_on_their_data() {
     let app = app();
     school(&app);
     let id = record(&app, "grades", "张三");
@@ -379,15 +356,13 @@ async fn a_folded_surface_still_shows_new_submissions() {
     app.conn().execute("UPDATE records SET submitted_at = '2026-01-01T00:00:00Z' WHERE id = ?1", [id.as_i64().unwrap()]).unwrap();
     let (cookie, _) = admin_session(&app, "builder").await;
     let (_, _, page) = get_with(&app, "/admin/settings", Some(&cookie)).await;
-    assert!(!page.contains("data-end=\"teacher\" open"), "{page}");
-    let row = under(&page, "老师端");
-    let row = &row[..row.find("<details").unwrap()];
+    let row = &page[page.find("href=\"/admin/c/grades\"").unwrap()..];
+    let row = &row[..row.find("</a>").unwrap()];
     assert!(row.contains("<span class=\"fresh\">1 条新</span>"), "{row}");
-    assert!(!under(&page, "学生端").contains("条新"), "{page}");
 }
 
 #[tokio::test]
-async fn the_site_alone_is_a_surface_too_with_its_content_folded_under_it() {
+async fn the_site_alone_is_a_surface_too_and_its_content_is_data() {
     let app = app();
     news(&app);
     products(&app);
@@ -395,42 +370,30 @@ async fn the_site_alone_is_a_surface_too_with_its_content_folded_under_it() {
     publish_all(&app);
     let b = admin_session(&app, "builder").await;
     let (_, _, page) = get_with(&app, "/admin/settings", Some(&b.0)).await;
-    // One folder, open until this admin folds it: there is nothing else its content could be behind.
-    let site = under(&page, "网站");
-    assert!(site.contains("<details data-end=\"\" open>") && site.contains("class=\"item\" href=\"/admin/c/news\""), "{page}");
-    assert!(!site.contains("/admin/c/products"), "what the site does not show is not under it: {site}");
-    let rest = &page[page.find(">还没用上的内容<").expect("the last section")..];
-    assert!(rest.contains("href=\"/admin/c/products\"") && !rest.contains("/admin/c/news"), "{rest}");
+    let data = &page[page.find(">数据<").expect("the data section")..];
+    assert!(data.contains("class=\"item\" href=\"/admin/c/news\"") && data.contains("class=\"item unused\" href=\"/admin/c/products\""), "{data}");
     assert!(!page.contains(">内容与表单<"), "the old flat list is gone: {page}");
     // With one surface the heading is there for its plus alone (this admin may make another); the page that
     // listed everything at once is gone.
     assert!(page.contains("data-ends") && page.contains("href=\"/admin/new/end\"") && !page.contains("href=\"/admin/env\""), "{page}");
-    // Folded by the admin, it stays folded, and comes open for the page it holds.
-    assert_eq!(post_form_with(&app, "/admin/prefs", Some(&b), &[("end", ""), ("fold", "closed")], &[("x-hc-fetch", "1")]).await.0, StatusCode::NO_CONTENT);
-    assert!(!get_with(&app, "/admin/settings", Some(&b.0)).await.2.contains("data-end=\"\" open"));
-    assert!(get_with(&app, "/admin/c/news", Some(&b.0)).await.2.contains("data-end=\"\" open"));
 }
 
 #[tokio::test]
-async fn a_surface_with_one_section_lists_its_content_without_a_second_folder() {
+async fn the_data_keeps_its_sections() {
     let app = app();
     school(&app);
-    // Both of the teachers' collections are in one section; the students' surface uses one of them.
     for name in ["lessons", "grades"] {
         ok(&app, &builder(), "update_collection", json!({ "name": name, "group": "教务", "note": "归到一组" }));
     }
-    // The site uses two sections, so there the sections stay.
     ok(&app, &builder(), "update_collection", json!({ "name": "news", "group": "校园", "note": "归到一组" }));
-    ok(&app, &builder(), "create_collection", json!({ "name": "events", "title": "活动", "group": "活动", "public_read": true, "fields": [{ "name": "title", "title": "名称", "type": "text" }], "note": "建" }));
-    ok(&app, &builder(), "write_site_file", json!({ "path": "events.html", "content": "{% for e in collection('events') %}{{ e.title }}{% endfor %}", "note": "写" }));
     publish_all(&app);
     let (cookie, _) = admin_session(&app, "builder").await;
     let (_, _, page) = get_with(&app, "/admin/settings", Some(&cookie)).await;
-    let teacher = under(&page, "老师端");
-    assert!(teacher.contains("/admin/c/lessons") && teacher.contains("/admin/c/grades"), "{teacher}");
-    assert!(!teacher.contains("class=\"group\"") && !teacher.contains(">教务<"), "the surface is the folder: {teacher}");
-    let site = under(&page, "网站");
-    assert!(site.contains(">校园<") && site.contains(">活动<") && site.matches("class=\"group\"").count() == 2, "{site}");
+    let data = &page[page.find(">数据<").expect("the data section")..];
+    assert!(data.contains(">教务<") && data.contains(">校园<"), "{data}");
+    let teaching = &data[data.find(">教务<").unwrap()..];
+    let teaching = &teaching[..teaching.find("</details>").unwrap()];
+    assert!(teaching.contains("/admin/c/lessons") && teaching.contains("/admin/c/grades"), "{teaching}");
 }
 
 #[tokio::test]
