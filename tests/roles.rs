@@ -116,6 +116,8 @@ fn a_limited_admin_changes_nothing_outside_their_surfaces() {
         ("set_end", json!({ "name": "student", "title": "改", "note": "改" })),
         ("set_end", json!({ "name": "brand_new", "title": "新的", "note": "建" })),
         ("set_end", json!({ "name": "teacher", "accounts": "student", "note": "借账号" })),
+        ("set_end", json!({ "name": "teacher", "accounts": "", "note": "借网站的账号" })),
+        ("set_end", json!({ "name": "teacher", "accounts": "site", "note": "借网站的账号" })),
         ("delete_end", json!({ "name": "teacher", "note": "删" })),
         ("check_end", json!({ "end": "student" })),
         ("check_end", json!({ "end": "" })),

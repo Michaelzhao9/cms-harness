@@ -173,8 +173,15 @@ fn within(conn: &Connection, reach: &Reach, name: &str, args: &Value) -> Checked
             _ => vec![],
         }),
         // A surface of theirs that is already there: its name, its door, its tags. It takes no other surface's
-        // accounts but one of theirs. Making a surface and removing one are the whole environment's.
-        "set_end" => refuse_unless(args["name"].as_str().is_none_or(|n| !n.is_empty() && reach.owns(n)) && args["accounts"].as_str().is_none_or(|a| a.is_empty() || reach.owns(a))),
+        // accounts but one of theirs, the site's among them when the site is theirs (`ends::set` reads "",
+        // "site" and "网站" as the site). Making a surface and removing one are the whole environment's.
+        "set_end" => {
+            let takes = |from: &str| match from.trim() {
+                "" | "site" | "网站" => reach.owns(""),
+                other => reach.owns(other),
+            };
+            refuse_unless(args["name"].as_str().is_none_or(|n| !n.is_empty() && reach.owns(n)) && args["accounts"].as_str().is_none_or(takes))
+        }
         "check_end" => refuse_unless(reach.owns(args["end"].as_str().unwrap_or_default().trim())),
         // A whole project goes into a surface's own folder. The site itself has no folder of its own to keep a
         // project inside, so that stays with those who have every surface.
