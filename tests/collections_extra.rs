@@ -21,6 +21,15 @@ fn argument_errors_name_the_parameter() {
 }
 
 #[test]
+fn no_tool_is_listed_twice() {
+    // A model API refuses a request whose tools share a name: one duplicate breaks every chat turn.
+    let mut seen = std::collections::HashSet::new();
+    for spec in cms_harness::tools::specs() {
+        assert!(seen.insert(spec.name), "{} is listed twice", spec.name);
+    }
+}
+
+#[test]
 fn every_listed_tool_is_implemented() {
     let app = app();
     for spec in cms_harness::tools::specs() {

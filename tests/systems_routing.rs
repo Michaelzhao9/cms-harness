@@ -187,3 +187,42 @@ async fn the_tools_take_their_system_over_the_api() {
     let (_, v) = post_json(&app, "/mcp", Some(&key), json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "query_records", "arguments": {"system": "b", "collection": "news"}}})).await;
     assert!(v.to_string().contains("b 的新闻"), "{v}");
 }
+
+#[tokio::test]
+async fn another_system_s_routes_answer_its_pages_and_its_account_pages_sign_in_there() {
+    let app = app_at("https://example.com");
+    two(&app);
+    for (path, content) in [
+        ("_server/_fn/orders.js", "export default function () { return { orders: 'b 的订单' }; }"),
+        ("_server/routes.json", r#"[{"method": "GET", "path": "/orders", "fn": "orders"}, {"method": "GET", "path": "/*", "fn": "orders"}]"#),
+    ] {
+        ok(&app, &builder(), "write_site_file", json!({"system": "b", "path": path, "content": content, "note": "x"}));
+    }
+    ok(&app, &builder(), "publish", json!({"system": "b", "note": "x"}));
+    // Asked by B's page in its folder: B's route.
+    let (s, _, body) = ask(&app, Method::GET, "example.com", "/orders", Some("https://example.com/bend/"), None, None).await;
+    assert_eq!((s, body.contains("b 的订单")), (StatusCode::OK, true), "{body}");
+    // Asked by nobody's page, or a harness address under B's catch-all: never B's.
+    let (_, _, body) = ask(&app, Method::GET, "example.com", "/orders", None, None, None).await;
+    assert!(!body.contains("b 的订单"), "{body}");
+    let (_, _, body) = ask(&app, Method::GET, "example.com", "/_hc/anything", Some("https://example.com/bend/"), None, None).await;
+    assert!(!body.contains("b 的订单"), "{body}");
+    // On B's own address the route is matched as the page asked it.
+    let _ = app.env_end_subdomains.set(true);
+    let (s, _, body) = ask(&app, Method::GET, "bend.example.com", "/orders", None, None, None).await;
+    assert_eq!((s, body.contains("b 的订单")), (StatusCode::OK, true), "{body}");
+    let _ = app.env_end_subdomains.set(false);
+    // An app without pages names its 端.
+    let req = Request::builder().uri("/api/v1/content/news").header(header::HOST, "example.com").header("x-hc-end", "bend").body(axum::body::Body::empty()).unwrap();
+    let news = String::from_utf8_lossy(&cms_harness::api::router(app.clone()).oneshot(req).await.unwrap().into_body().collect().await.unwrap().to_bytes()).into_owned();
+    assert_eq!(serde_json::from_str::<Value>(&news).unwrap()["items"][0]["title"], "b 的新闻", "{news}");
+    // The built-in sign-in page, sent for B's page, signs in to B.
+    signup(&app, "example.com", "https://example.com/bend/", "worker@b.test").await;
+    let req = Request::builder().method(Method::POST).uri("/account/login").header(header::HOST, "example.com")
+        .header(header::REFERER, "https://example.com/account/login?next=%2Fbend%2F").header(header::ORIGIN, "https://example.com")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(axum::body::Body::from("email=worker%40b.test&password=long-enough-1&next=%2Fbend%2F")).unwrap();
+    let resp = cms_harness::api::router(app.clone()).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "signed in, sent back to B's page");
+    assert_eq!(resp.headers()[header::LOCATION], "/bend/");
+}

@@ -32,11 +32,14 @@ pub async fn serve(State(app): State<Shared>, req: Request) -> Response {
         return (StatusCode::NOT_FOUND, "没有这个页面。").into_response();
     }
     // One of the system's routes: the address its front end calls, answered by the function the route names.
+    // On an 端's own address the route is matched as its front end asked it (`/orders`), not as the folder it was put
+    // under (`/bend/orders`).
+    let asked = req.extensions().get::<super::address::Moved>().map_or_else(|| path.clone(), |m| m.0.split(['?', '#']).next().unwrap_or("/").to_string());
     let sys = super::Sys::of(&app, req.extensions());
     let method = req.method().as_str().to_string();
     let found = tokio::task::spawn_blocking(move || {
         let conn = sys.read();
-        crate::appdata::routes(&conn, true).ok().flatten().and_then(|routes| crate::appdata::find(&routes, &method, &path).map(|(r, p)| (crate::appdata::func_path(r), p)))
+        crate::appdata::routes(&conn, true).ok().flatten().and_then(|routes| crate::appdata::find(&routes, &method, &asked).map(|(r, p)| (crate::appdata::func_path(r), p)))
     })
     .await
     .ok()

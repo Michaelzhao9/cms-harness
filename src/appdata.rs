@@ -315,6 +315,10 @@ pub fn reserved(path: &str) -> bool {
 
 /// The route that answers `method` on `path`, with the parameters its pattern took.
 pub fn find<'a>(routes: &'a [Route], method: &str, path: &str) -> Option<(&'a Route, Map<String, Value>)> {
+    // The harness's own addresses are never a system's, whatever a pattern (`/*`, `/:a/:b`) would take.
+    if reserved(path) {
+        return None;
+    }
     let asked: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
     routes.iter().filter(|r| r.method == "*" || r.method == method || (method == "HEAD" && r.method == "GET")).find_map(|r| {
         let pattern: Vec<&str> = r.path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();

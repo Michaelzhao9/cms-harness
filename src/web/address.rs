@@ -129,7 +129,7 @@ pub fn plan(app: &App, host: &str, method: &Method, path: &str, query: Option<&s
 /// `site`'s, `/uploads/~<system>/…` another system's); on an 端's own address (`Plan::End`) that 端's; a path every address shares
 /// (`shared_path`) by the 端 of the page it was sent from (`sent`, `members::sent_from`); any other by the 端 its
 /// first segment names. Else system `site`.
-pub fn system_for(app: &App, plan: &Plan, method: &Method, path: &str, sent: &str) -> std::sync::Arc<crate::System> {
+pub fn system_for(app: &App, plan: &Plan, method: &Method, path: &str, query: Option<&str>, sent: &str) -> std::sync::Arc<crate::System> {
     let of_end = |name: &str| crate::ends::find(app, name).map(|(sys, _)| sys);
     if let Some(rest) = path.strip_prefix("/uploads/") {
         let other = rest.strip_prefix('~').and_then(|r| r.split('/').next()).and_then(|name| app.system(name));
@@ -139,11 +139,33 @@ pub fn system_for(app: &App, plan: &Plan, method: &Method, path: &str, sent: &st
         let name = origin.split_once("://").and_then(|(_, host)| host.split('.').next()).unwrap_or_default();
         return of_end(name).unwrap_or_else(|| app.site());
     }
-    let page = if shared_path(method, path) { sent } else { path };
+    let first_of = |page: &str| crate::routes::decode(page.trim_start_matches('/').split('/').next().unwrap_or_default());
+    if shared_path(method, path) {
+        // Said outright beats the page it came from: the account pages carry where they go back to (`next`). (An app
+        // without pages names its 端 in a header: `members::sent_from`.)
+        let page = (path.starts_with("/account/")).then(|| param(query, "next")).flatten().filter(|n| n.starts_with('/')).unwrap_or_else(|| sent.to_string());
+        return of_end(&first_of(&page)).unwrap_or_else(|| app.site());
+    }
     // ponytail: a site language's prefix is not looked through (`/en/bend/` is the site's): another system's 端 in
     // another language is reached on its subdomain. Skip a language code here if systems get languages of their own.
-    let first = crate::routes::decode(page.trim_start_matches('/').split('/').next().unwrap_or_default());
-    of_end(&first).unwrap_or_else(|| app.site())
+    if let Some(sys) = of_end(&first_of(path)) {
+        return sys;
+    }
+    // An address no 端 names, asked by a page of another system's 端 (`fetch('/orders')` from `/bend/`): that system's,
+    // when one of its routes answers it; else the site's (a link to the site's `/about`).
+    let theirs = of_end(&first_of(sent)).filter(|s| s.name != crate::systems::SITE).filter(|s| {
+        let conn = s.read();
+        crate::appdata::routes(&conn, true).ok().flatten().is_some_and(|routes| crate::appdata::find(&routes, method.as_str(), path).is_some())
+    });
+    theirs.unwrap_or_else(|| app.site())
+}
+
+/// One parameter of a query string, decoded.
+pub fn param(query: Option<&str>, key: &str) -> Option<String> {
+    query?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then(|| crate::routes::decode(&v.replace('+', " ")))
+    })
 }
 
 /// `scheme://host[:port]`, http(s), lowercase, nothing after: the only shape stored or put into a header.

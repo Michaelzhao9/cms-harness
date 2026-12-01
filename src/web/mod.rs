@@ -503,7 +503,7 @@ pub async fn security_headers(State(app): State<Shared>, mut req: Request, next:
     let sent = members::sent_from(req.headers());
     let (admin, on, plan, ours, language, sys) = tokio::task::spawn_blocking(move || {
         let plan = address::plan(&a, &host, &method, &p, query.as_deref());
-        let sys = address::system_for(&a, &plan, &method, &p, &sent);
+        let sys = address::system_for(&a, &plan, &method, &p, query.as_deref(), &sent);
         (a.admin_address(), crate::ends::on_subdomains(&a), plan, crate::serve::ours(&a, &host), address::language_origin(&a, &host), sys)
     })
     .await

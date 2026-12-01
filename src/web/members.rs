@@ -226,6 +226,9 @@ async fn logout_form(app: Arc<System>, addr: Address, headers: HeaderMap) -> Res
 /// subdomains): the surface's name. A header, not an extension: the handlers that ask `sent_from` hold the headers.
 pub const AT_SURFACE: &str = "x-hc-surface";
 
+/// The request header in which a client without pages (an app, a mini-program) names the 端 it is for.
+pub const NAMED_END: &str = "x-hc-end";
+
 /// Says in the request at which surface's own address it came in (`origin`: `https://teacher.example.com`), or
 /// that it came in at none. The front door calls it for every request, so the header is its word alone: one a
 /// client sent is dropped.
@@ -244,7 +247,12 @@ pub fn at_surface(headers: &mut HeaderMap, origin: Option<&str>) {
 /// - Nothing at all (`""`) when the request names no page: an app, a mini-program. A sign-in then means the
 ///   site's accounts unless it says `end`, and a session is its own account (`members::at`).
 pub fn sent_from(headers: &HeaderMap) -> String {
-    let page = headers.get(header::REFERER).and_then(|v| v.to_str().ok()).and_then(|r| r.parse::<axum::http::Uri>().ok()).map(|u| u.path().to_string());
+    let uri = headers.get(header::REFERER).and_then(|v| v.to_str().ok()).and_then(|r| r.parse::<axum::http::Uri>().ok());
+    // A form on the built-in account pages is sent for the page it goes back to (`/account/login?next=/bend/x`).
+    let back = uri.as_ref().filter(|u| u.path().starts_with("/account/")).and_then(|u| super::address::param(u.query(), "next")).filter(|n| n.starts_with('/'));
+    // An app or a mini-program has no page: it names its 端 (`X-HC-End: bend`).
+    let named = headers.get(NAMED_END).and_then(|v| v.to_str().ok()).filter(|e| !e.is_empty() && !e.contains('/')).map(|e| format!("/{e}/"));
+    let page = back.or(named).or_else(|| uri.map(|u| u.path().to_string()));
     match headers.get(AT_SURFACE).and_then(|v| v.to_str().ok()) {
         Some(surface) => format!("/{surface}{}", page.as_deref().unwrap_or("/")),
         None => page.unwrap_or_default(),
