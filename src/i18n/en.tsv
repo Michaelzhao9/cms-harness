@@ -1891,3 +1891,16 @@ versions/state.json 写不进去：{}	versions/state.json could not be written: 
 切换没有完成：这个版本没有通过检查，或者一启动就停了。	The switch was not completed: this version did not pass its checks, or stopped as it started.
 没能换成 {} 运行：{}	Could not run {} in this program's place: {}
 打不开数据库：{}	Could not open the database: {}
+更新中\tUpdating
+更新\tUpdate
+再试\tTry again
+有新版本\tA new version:
+有新版本，可以更新\tA new version is ready
+这一版修了安全问题，建议尽快更新。\tThis version fixes a security problem: update soon.
+上次没有更新成功：\tThe last update did not go through:
+点一下就自动更新：先在数据的副本上演练，通过了才切换。网站会停一小会儿，数据不会被改动，更新后随时可以退回。\tOne press updates by itself: it is rehearsed on a copy of the data first and switched only if that passes. The site stops for a moment, no data is changed, and you can go back afterwards.
+现在更新\tUpdate now
+正在下载新版本\tDownloading the new version
+正在数据的副本上演练新版本\tRehearsing the new version on a copy of the data
+正在切换到新版本，网站会停一小会儿\tSwitching to the new version: the site stops for a moment
+演练没有通过，所以没有更新，网站照常运行。{}\tThe rehearsal did not pass, so nothing was updated and the site runs as before. {}

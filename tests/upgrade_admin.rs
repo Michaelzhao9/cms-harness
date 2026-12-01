@@ -7,7 +7,7 @@ use cms_harness::auth::{Actor, Scope};
 use common::*;
 use serde_json::json;
 
-const POSTS: [&str; 3] = ["/admin/upgrade/rehearse", "/admin/upgrade/switch", "/admin/upgrade/back"];
+const POSTS: [&str; 4] = ["/admin/upgrade/rehearse", "/admin/upgrade/switch", "/admin/upgrade/back", "/admin/upgrade/now"];
 
 #[tokio::test]
 async fn only_a_builder_of_the_whole_environment_starts_them() {
@@ -47,7 +47,7 @@ async fn the_report_says_where_things_stand_and_what_is_refused_says_why() {
     let (status, _, page) = get_with(&app, "/admin/upgrade/report", Some(&builder.0)).await;
     let now: serde_json::Value = serde_json::from_str(&page).unwrap();
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(now, json!({ "current": me, "installed": me, "rehearsing": null, "report": null, "back": [], "floor": null, "bad": [] }));
+    assert_eq!(now, json!({ "current": me, "installed": me, "rehearsing": null, "report": null, "back": [], "floor": null, "bad": [], "now": null }));
 
     // Nothing to rehearse or switch to: each says so, and starts nothing.
     let (status, _, said) = post_form(&app, "/admin/upgrade/rehearse", Some(&builder), &[("version", "99.0.0")]).await;
@@ -81,4 +81,33 @@ async fn the_assistant_rehearses_for_such_a_builder_and_a_key_does_not() {
     assert!(status == StatusCode::OK && names.contains(&"check_page") && !names.contains(&"rehearse_upgrade"), "{names:?}");
     let (status, said) = post_json(&app, "/api/v1/tools/rehearse_upgrade", Some(&key), json!({ "version": "99.0.0" })).await;
     assert!(status == StatusCode::BAD_REQUEST && said.to_string().contains("不能演练"), "{status} {said}");
+}
+
+#[tokio::test]
+async fn a_newer_release_puts_the_update_button_beside_settings_for_who_may_upgrade() {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let app = app();
+    let builder = admin_session(&app, "builder").await;
+    let editor = admin_session(&app, "editor").await;
+    let (_, _, page) = get_with(&app, "/admin/releases", Some(&builder.0)).await;
+    assert!(!page.contains("/admin/upgrade/now"), "nothing newer is known: {page}");
+
+    // A newer release as the daily look leaves it: the notes and their signature, in `versions/seen.json`.
+    // (A test build takes the key it believes from the environment.)
+    let pair = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    std::env::set_var("HC_TEST_UPGRADE_KEY", hex::encode(pair.public_key().as_ref()));
+    let notes = json!({ "version": "99.0.0", "security": true, "files": {} }).to_string();
+    let seen = json!({ "notes": notes, "signature": hex::encode(pair.sign(notes.as_bytes()).as_ref()), "at": 1, "source": "GitHub" });
+    std::fs::create_dir_all(app.data_dir.join("versions")).unwrap();
+    std::fs::write(app.data_dir.join("versions/seen.json"), seen.to_string()).unwrap();
+
+    let (_, _, page) = get_with(&app, "/admin/releases", Some(&builder.0)).await;
+    assert!(page.contains("action=\"/admin/upgrade/now\"") && page.contains("99.0.0") && page.contains("修了安全问题"), "{page}");
+    // Not for someone who may not upgrade.
+    let (_, _, page) = get_with(&app, "/admin/releases", Some(&editor.0)).await;
+    assert!(!page.contains("/admin/upgrade/now") && !page.contains("99.0.0"), "{page}");
+    // A version that failed here says why, and can be tried again.
+    std::fs::write(app.data_dir.join("versions/state.json"), json!({ "current": "0.5.1", "bad": [{ "version": "99.0.0", "reason": "演练没有通过", "at": 2 }] }).to_string()).unwrap();
+    let (_, _, page) = get_with(&app, "/admin/releases", Some(&builder.0)).await;
+    assert!(page.contains("class=\"updbtn failed\"") && page.contains("演练没有通过"), "{page}");
 }

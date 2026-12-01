@@ -68,6 +68,24 @@ function setMode(m, focus) {
   if (focus && m !== 'mini') setTimeout(() => ask?.focus(), 0);
 }
 
+// An upgrade under way from the nav's button: the page comes back by itself when it is over, however it went.
+// While the versions change over nobody answers; that is waited through.
+if ($('[data-updating]')) {
+  const ask = async () => {
+    try {
+      const r = await fetch('/admin/upgrade/report', { headers: { accept: 'application/json' } });
+      if (r.ok) {
+        const now = (await r.json()).now;
+        if (!now || now.failed) return location.reload();
+      }
+    } catch {
+      /* changing over */
+    }
+    setTimeout(ask, 2500);
+  };
+  setTimeout(ask, 2500);
+}
+
 // A surface in the nav folds on its own (<details>); this only remembers how the admin left it. Saved on the
 // click, not on `toggle`, which also fires for one that comes open with the page.
 for (const d of $$('.nav details[data-end]')) {

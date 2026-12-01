@@ -52,6 +52,7 @@ pub async fn report(State(app): State<Shared>, Extension(user): Extension<AdminU
         Ok(Out::Json(json!({
             "current": crate::upgrade::me(), "installed": crate::upgrade::installed().version, "rehearsing": rehearse::busy(),
             "report": rehearse::last(data), "back": rehearse::back_to(data), "floor": state.floor, "bad": state.bad,
+            "now": progress().map(|(text, failed)| json!({ "text": text, "failed": failed })),
         })))
     })
     .await;
@@ -93,4 +94,60 @@ pub async fn switch(State(app): State<Shared>, Extension(user): Extension<AdminU
 /// the upgrade stays.
 pub async fn back(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     act(app, user, req, |app, posted| switch_to(app, posted, true)).await
+}
+
+/// Where a press of the nav's update button has got to: the step under way, or (`true`) why it stopped. Kept
+/// in memory: an upgrade that went through replaced this process, and one that did not is said until the
+/// next press.
+static NOW: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
+
+pub fn progress() -> Option<(String, bool)> {
+    NOW.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn say(text: &str, failed: bool) {
+    *NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some((text.to_string(), failed));
+}
+
+/// `POST /admin/upgrade/now`: the whole upgrade from one press. The newest release is downloaded and kept
+/// (unless it is kept already), rehearsed on a copy of the data, and switched to only when the rehearsal
+/// passed; a version that then does not come up is replaced by the one before it (`upgrade::give_up`). Answers
+/// at once by going back to Settings: `GET /admin/upgrade/report` says where it has got to (`now`).
+pub async fn now(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+    if !allowed(&user) {
+        return (StatusCode::FORBIDDEN, WHOLE_ONLY).into_response();
+    }
+    if let Err(o) = content::checked(&user, req).await {
+        return o.into_response();
+    }
+    let under_way = matches!(progress(), Some((_, false))) || rehearse::busy().is_some();
+    if !under_way {
+        say("正在下载新版本", false);
+        tokio::spawn(async move {
+            if let Err(why) = whole(app).await {
+                say(&why, true);
+            }
+        });
+    }
+    axum::response::Redirect::to("/admin/settings").into_response()
+}
+
+/// Download, rehearse, switch: each only after the one before it went well.
+async fn whole(app: Shared) -> Result<(), String> {
+    let data = app.data_dir.clone();
+    let kept = tokio::task::spawn_blocking(move || crate::release::known(&data).filter(|k| k.newer && k.kept)).await.map_err(|e| e.to_string())?;
+    let version = match kept {
+        Some(known) => known.notes.version,
+        None => crate::release::fetch(&app).await?.version,
+    };
+    say("正在数据的副本上演练新版本", false);
+    let (a, v) = (app.clone(), version.clone());
+    let report = tokio::task::spawn_blocking(move || rehearse::rehearse(&a, &v)).await.map_err(|e| e.to_string())??;
+    if !report.passed {
+        let first = report.problems.first().map(|p| format!("{}：{}", p.what, p.error)).or(report.error).unwrap_or_default();
+        return Err(format!("演练没有通过，所以没有更新，网站照常运行。{first}"));
+    }
+    say("正在切换到新版本，网站会停一小会儿", false);
+    tokio::task::spawn_blocking(move || rehearse::switch(app, &version, false, false)).await.map_err(|e| e.to_string())??;
+    Ok(())
 }

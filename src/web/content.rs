@@ -66,6 +66,20 @@ pub(super) fn shell(app: &App, user: &AdminUser, current: &str, mut ctx: Value) 
     ctx["site_name"] = json!(name);
     ctx["csrf"] = json!(user.csrf);
     ctx["nav"] = nav;
+    // A newer release the daily look has seen, for whoever may upgrade: the nav offers it beside Settings.
+    // ponytail: read from the data folder, with the kept program checked, on every page such a builder opens
+    // while an update waits; keep the answer for a minute if that ever shows.
+    if user.role == "builder" && user.whole() {
+        if let Some(known) = crate::release::known(&app.data_dir).filter(|k| k.newer) {
+            // One press's own word first; else what the last try of this version left behind.
+            let bad = crate::upgrade::State::load(&app.data_dir).ok().flatten().and_then(|s| s.bad.into_iter().rev().find(|b| b.version == known.notes.version)).map(|b| b.reason);
+            let (text, failed) = match super::upgrade::progress() {
+                Some((text, failed)) => (Some(text), failed),
+                None => (bad.clone(), bad.is_some()),
+            };
+            ctx["update"] = json!({ "version": known.notes.version, "security": known.notes.security, "busy": text.is_some() && !failed, "failed": failed, "text": text });
+        }
+    }
     let lang = crate::i18n::Lang::of_prefs(&user.prefs);
     ctx["lang"] = json!(lang.code());
     ctx["html_lang"] = json!(lang.html());

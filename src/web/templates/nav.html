@@ -114,5 +114,25 @@
 {% endif -%}
 {% if nav.ops %}{{ item("/admin/ops", "ops", ("运维"|t), "pulse") }}
 {% endif -%}
+<div class="foot-row">
 {{ item("/admin/settings", "settings", ("设置"|t), "sliders-horizontal") }}
+{#- A newer release is known: a yellow button at the right of Settings. One press on what it opens does the
+    whole upgrade; while it runs the button says so, and the page comes back by itself (admin.js). -#}
+{% if update -%}
+{% if update.busy -%}
+<span class="upd busy" role="status" title="{{ update.text|t }}" data-updating>{{ "更新中"|t }}</span>
+{% else -%}
+<details class="menu upd" data-menu>
+<summary class="updbtn{% if update.failed %} failed{% endif %}" aria-label="{{ '有新版本，可以更新'|t }}">{{ ("再试" if update.failed else "更新")|t }}</summary>
+<div class="pop updpop">
+<p class="updhead">{{ "有新版本"|t }} {{ update.version }}</p>
+{% if update.security %}<p class="updnote">{{ "这一版修了安全问题，建议尽快更新。"|t }}</p>{% endif %}
+{% if update.failed %}<p class="updwhy">{{ "上次没有更新成功："|t }}{{ update.text|t }}</p>{% endif %}
+<p class="updnote">{{ "点一下就自动更新：先在数据的副本上演练，通过了才切换。网站会停一小会儿，数据不会被改动，更新后随时可以退回。"|t }}</p>
+<form method="post" action="/admin/upgrade/now"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="btn">{{ "现在更新"|t }}</button></form>
+</div>
+</details>
+{% endif -%}
+{% endif -%}
+</div>
 </nav>

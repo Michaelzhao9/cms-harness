@@ -151,6 +151,7 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/upgrade/rehearse", post(upgrade::start))
         .route("/admin/upgrade/switch", post(upgrade::switch))
         .route("/admin/upgrade/back", post(upgrade::back))
+        .route("/admin/upgrade/now", post(upgrade::now))
         .route("/admin/login", get(login_page).post(login))
         .route("/admin/logout", post(logout))
         .route("/admin/static/admin.css", get(css))

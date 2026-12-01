@@ -1314,3 +1314,22 @@ html:not(.js) .js-only.copy { display: none; }
   .table .st-deleting { background: var(--bad); }
 }
 @media (min-width: 861px) { .table :is(.st-changed, .st-deleting, .st-draft) { display: none; } }
+
+/* ---- a newer version: the yellow button at the right of Settings ---- */
+.nav .foot-row { position: relative; flex-shrink: 0; display: flex; align-items: center; }
+.nav .foot-row > .item { flex: 1 1 auto; min-width: 0; }
+.nav .upd { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); }
+.nav .updbtn, .nav .upd.busy { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 999px; font-size: 12px; white-space: nowrap; }
+.nav .updbtn { background: var(--mark); color: #111; font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, .14); transition: transform var(--fast) var(--ease), filter var(--fast) ease; }
+.nav .updbtn:hover { filter: brightness(1.05); }
+.nav .updbtn:active { transform: scale(.96); }
+.nav .updbtn.failed { background: #fff; box-shadow: inset 0 0 0 1.5px var(--mark); }
+.nav .upd.busy { color: var(--muted); box-shadow: inset 0 0 0 1px var(--rule); }
+.nav .updpop { top: auto; bottom: calc(100% + 10px); right: -8px; width: 216px; gap: 8px; padding: 12px; font-size: 12px; line-height: 1.55; color: var(--ink-2); box-shadow: 0 0 0 1px rgba(0, 0, 0, .08), 0 16px 40px -12px rgba(0, 0, 0, .3); }
+.nav .updhead { font-size: 13px; font-weight: 600; color: var(--ink); }
+.nav .updwhy { color: var(--bad); overflow-wrap: anywhere; }
+.nav .updpop .btn { width: 100%; justify-content: center; }
+.menu.upd[open] > .pop { animation: none; }
+/* Folded narrow there is room for a mark, not for the button: open the nav to press it. */
+.collapsed .nav .upd { right: 3px; top: 3px; transform: none; pointer-events: none; }
+.collapsed .nav .updbtn, .collapsed .nav .upd.busy { width: 9px; height: 9px; padding: 0; font-size: 0; background: var(--mark); box-shadow: 0 0 0 2px #f0f0f2; }
