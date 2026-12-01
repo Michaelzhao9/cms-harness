@@ -132,6 +132,10 @@ pub fn save_db(conn: &Connection, to: &Path) -> Result<(), String> {
 /// writing. A database in memory has the writer alone.
 pub fn export_live(app: &crate::App, out: impl Write + Seek) -> Result<(), String> {
     let systems = app.systems();
+    // A system listed but not held (it did not open at start) is not in this backup: said, not hidden.
+    for (name, _) in crate::systems::locations(&app.ledger().read()).into_iter().filter(|(n, _)| !systems.iter().any(|s| s.name == *n)) {
+        eprintln!("整个环境的备份里没有系统“{name}”：它启动时没能打开。");
+    }
     write_live(app, &systems.iter().map(|s| &**s).collect::<Vec<_>>(), true, out)
 }
 
@@ -538,6 +542,12 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
     // its readers are paused: a read would wait for the writer held below).
     let listed = crate::systems::locations(&app.ledger().read());
     let titles = crate::systems::titles(&app.ledger().read());
+    // A system listed but not held (it did not open at start) would be in no backup taken now, and gone from the
+    // list afterwards with its data left behind: nothing is done until it opens again.
+    if let Some((name, _)) = listed.iter().find(|(n, _)| !systems.iter().any(|s| s.name == *n)) {
+        unpacked.remove();
+        return Err(format!("系统“{name}”启动时没能打开，现在恢复整个环境会把它的数据丢在一边：先让它能打开（看服务器日志），再恢复。"));
+    }
     // No reader stays on a file that is about to go: they are closed, and open again on the one put in. Before the
     // writers are taken: a run on a reader that goes on to write waits for the writer, and is waited for. The
     // systems' writers are taken before the ledger's, as everywhere (`App::ledger`).
@@ -573,7 +583,15 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
             Some(i) => put(&mut held[i], file, &saved, false),
             None => {
                 let at = crate::store::system_file(&app.data_dir, name);
-                swap_file(file, &at).and_then(|()| crate::store::open(&at.to_string_lossy()).map_err(|e| format!("打开恢复后的数据库失败：{e}")).map(|c| made.push((name.clone(), title.clone(), c))))
+                // Whatever is already there (a system's data the ledger lost) is kept beside it, never replaced.
+                let aside = || -> Result<(), String> {
+                    if at.exists() {
+                        let to = at.with_file_name(format!("data.db.before-restore-{}-{}", chrono_now().replace(':', "-"), rand_suffix()));
+                        std::fs::rename(&at, &to).map_err(|e| format!("“{name}”的位置上已经有数据，没能放到一边：{e}"))?;
+                    }
+                    Ok(())
+                };
+                aside().and_then(|()| swap_file(file, &at)).and_then(|()| crate::store::open(&at.to_string_lossy()).map_err(|e| format!("打开恢复后的数据库失败：{e}")).map(|c| made.push((name.clone(), title.clone(), c))))
             }
         };
         if done.is_err() {
@@ -584,12 +602,14 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
         .and_then(|()| put(&mut ledger, &ledger_file, &saved, true))
         .and_then(|()| unpacked.systems.iter().try_for_each(|(name, _, _)| put_app(&app.data_dir, name, unpacked.app(name))));
     unpacked.remove();
-    ledger_in?;
+    ledger_in.map_err(|e| format!("{e}。恢复只做了一部分：恢复前的整个环境备份在 {}，用它再恢复一次就回到恢复之前。", saved.display()))?;
     // The ledger lists the systems there are now, each where it is kept: a held one where it was, a new one in its file.
     let fail = |e: crate::db::Error| format!("恢复后记下系统失败：{e}");
     let names: Vec<&String> = unpacked.systems.iter().map(|(n, _, _)| n).collect();
     for (name, title, _) in &unpacked.systems {
-        let location = listed.iter().find(|(n, _)| n == name).map_or(format!("systems/{name}/data.db"), |(_, l)| l.clone());
+        // A held one stays where it is kept; one made here is in its own file.
+        let held_here = systems.iter().any(|s| s.name == *name);
+        let location = listed.iter().find(|(n, _)| n == name && held_here).map_or(format!("systems/{name}/data.db"), |(_, l)| l.clone());
         // An archive that names no title for it (one from before systems) keeps the one it has here.
         let title = if title == name { titles.iter().find(|(n, _)| n == name).map_or(title, |(_, t)| t) } else { title };
         ledger
