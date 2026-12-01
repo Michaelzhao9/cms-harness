@@ -891,11 +891,11 @@ body.signin { background: #efeff1; }
 .vt-nav::view-transition-new(nav) { animation: hc-vt-in var(--vt-swap) var(--ease) both; }
 @keyframes hc-vt-out { to { opacity: 0; } }
 @keyframes hc-vt-in { from { opacity: 0; } }
-.pen-tools:not([hidden]) { animation: hc-from-right .18s var(--ease); transform-origin: right center; }
+.pen-tools:not([hidden]) { animation: hc-from-right .16s var(--ease); transform-origin: right center; }
 .cmenu[open] > .cpop { animation: hc-drop .16s var(--ease); transform-origin: left top; }
 @keyframes hc-rise { from { opacity: 0; transform: translateY(6px) scale(.97); } }
 @keyframes hc-drop { from { opacity: 0; transform: translateY(-4px) scale(.97); } }
-@keyframes hc-from-right { from { opacity: 0; transform: translateX(8px) scale(.97); } }
+@keyframes hc-from-right { from { opacity: 0; transform: translateX(4px) scale(.97); } }
 @media (prefers-reduced-motion: reduce) {
   ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
   .pen-tools, .cpop { animation: none !important; }
@@ -1106,7 +1106,7 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
    What opens in place folds open and folds shut again: its height grows from nothing, and nothing fades.
    It folds shut a little quicker than it folds open, and its caret turns in the same time. That is
    every fold of the admin (a surface and a folder in the sidebar, a settings row, a person's attributes, the
-   steps of a reply), where the browser can size to `auto`; a menu unrolls downward from its button. A surface
+   steps of a reply), where the browser can size to `auto`; a menu is not a fold: it comes out of its button (below). A surface
    that comes open with the page it holds folds the same way (admin.js). */
 @media (prefers-reduced-motion: no-preference) {
   @supports (interpolate-size: allow-keywords) {
@@ -1120,10 +1120,22 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
     .cmenu::details-content { opacity: 0; pointer-events: none; transition: opacity .1s var(--ease), content-visibility .1s allow-discrete; }
     .cmenu[open]::details-content { opacity: 1; pointer-events: auto; transition-duration: 0s; }
   }
-  .menu[open] > .pop { animation: pop-in .16s var(--ease); }
+  /* A menu comes out of its button: it fades in while it grows a little from the corner nearest the button, and
+     fades out where it stands. Both are transitions, so a menu opened again while it is still closing carries on
+     from where it is instead of starting over. The fade is on the content box of the <details>, which is always
+     there to ease; the growing is on the menu itself, which goes back to its small size only once nothing of it
+     can be seen (.08s into the .1s fade), ready for the next opening. A browser without ::details-content opens
+     and closes them at once. */
   @supports selector(::details-content) {
-    .menu::details-content { opacity: 0; pointer-events: none; transition: opacity .1s ease, content-visibility .1s allow-discrete; }
-    .menu[open]::details-content { opacity: 1; pointer-events: auto; transition-duration: 0s; }
+    .menu::details-content { opacity: 0; pointer-events: none; transition: opacity .1s var(--ease), content-visibility .1s allow-discrete; }
+    .menu[open]::details-content { opacity: 1; pointer-events: auto; transition-duration: .16s; }
+    .menu > .pop { transform-origin: right top; transition: transform .16s var(--ease); }
+    .menu:not([open]) > .pop { transform: translateY(-4px) scale(.97); transition: transform 0s .08s; }
+    @starting-style { .menu[open] > .pop { transform: translateY(-4px) scale(.97); } }
+    /* The update card opens upward from its button at the foot of the sidebar. */
+    .menu.upd > .pop { transform-origin: right bottom; }
+    .menu.upd:not([open]) > .pop { transform: translateY(4px) scale(.97); }
+    @starting-style { .menu.upd[open] > .pop { transform: translateY(4px) scale(.97); } }
   }
   /* The conversation above the floating bar comes up out of the bar. */
   .chat-floating .chat.open :is(.log, .chat-bar) { transition: opacity .16s ease, translate .2s var(--ease); }
@@ -1136,8 +1148,6 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
   :is(.menu, .cmenu):has(> summary:focus-visible) > :is(.pop, .cpop) { animation: none; transition: none; }
   .shell details:has(> summary:focus-visible)::details-content { transition: none; }
 }
-/* The room around the menu is for its shadow, which the clip would otherwise cut. */
-@keyframes pop-in { from { clip-path: inset(-40px -40px 100% -40px); } to { clip-path: inset(-40px); } }
 @media (prefers-reduced-motion: reduce) {
   :is(.btn, .btn2, .ib, .txt, .tagpick, .radio, .tabs a, .nav .item, .nav .sub, .menu .pop a, .set > summary, .swatch, .seg button, .in, .table tbody tr) { transition: none; }
   :is(.btn, .btn2, .ib, .tagpick, .swatch, input, .pen-btn, .pt, .mini-btn, .cb, .hand-undo, .cpop button, .halt, .send):active { transform: none; }
@@ -1396,8 +1406,6 @@ html:not(.js) .js-only.copy { display: none; }
 .nav .updhead { font-size: 13px; font-weight: 600; color: var(--ink); }
 .nav .updwhy { color: var(--bad); overflow-wrap: anywhere; }
 .nav .updpop .btn { width: 100%; justify-content: center; }
-.menu.upd[open] > .pop { animation: none; }
-@media (prefers-reduced-motion: no-preference) { .menu.upd[open] > .pop { animation: hc-rise .16s var(--ease); transform-origin: right bottom; } }
 /* Folded narrow there is room for a mark, not for the button: open the nav to press it. */
 .collapsed .nav .upd { right: 3px; top: 3px; transform: none; pointer-events: none; }
 .collapsed .nav .updbtn, .collapsed .nav .upd.busy { width: 9px; height: 9px; padding: 0; font-size: 0; background: var(--mark); box-shadow: 0 0 0 2px #f0f0f2; }
