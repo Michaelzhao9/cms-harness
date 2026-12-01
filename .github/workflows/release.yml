@@ -2,11 +2,45 @@ name: Release
 on:
   push:
     tags: ["v*"]
+# What a job may do with the repository is read it, unless the job says more.
 permissions:
-  contents: write
-  packages: write
+  contents: read
 jobs:
+  # Every other job waits for this one: a release that fails here publishes nothing.
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The secrets a release needs are set
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          UPGRADE_SIGNING_KEY: ${{ secrets.UPGRADE_SIGNING_KEY }}
+        run: |
+          for secret in GITEE_TOKEN UPGRADE_SIGNING_KEY; do
+            [ -n "${!secret}" ] || { echo "::error::The secret $secret is not set, so nothing is published. See docs/release-setup.zh-CN.md."; exit 1; }
+          done
+          curl -sS --fail -o /dev/null -H "Authorization: Bearer $GITEE_TOKEN" https://gitee.com/api/v5/repos/mr_z1111/cms-harness \
+            || { echo "::error::Gitee does not accept GITEE_TOKEN, so nothing is published."; exit 1; }
+      - name: The notes are about this tag, and the program trusts the signing key
+        env:
+          UPGRADE_SIGNING_KEY: ${{ secrets.UPGRADE_SIGNING_KEY }}
+        run: python3 scripts/upgrade-package.py check "$GITHUB_REF_NAME" --key-in src
+      - name: Signing and packaging work on this runner
+        run: bash scripts/upgrade-package-test.sh
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The rule behind going back a version: the last release still reads a database this version set up.
+      - name: The last release reads this version's database
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir prev
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern '*linux-x86_64.tar.gz' --dir prev
+          tar xzf prev/*.tar.gz -C prev
+          HC_PREVIOUS_BINARY="$(ls "$PWD"/prev/*/cms-harness)" cargo test --locked --test previous_release -- --nocapture
+  # The two actions that are not GitHub's own are fixed to a commit here and in `check`: what they build is what gets signed.
   binaries:
+    needs: check
     strategy:
       fail-fast: false
       matrix:
@@ -18,10 +52,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package
         shell: bash
@@ -32,12 +66,70 @@ jobs:
           [ -f "$bin.exe" ] && bin="$bin.exe"
           cp "$bin" LICENSE README.md README.zh-CN.md "$dir/"
           if [ "${{ runner.os }}" = "Windows" ]; then 7z a "$dir.zip" "$dir" >/dev/null; else tar czf "$dir.tar.gz" "$dir"; fi
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          files: cms-harness-*.*
-          generate_release_notes: true
-  docker:
+          name: ${{ matrix.name }}
+          path: |
+            cms-harness-*.tar.gz
+            cms-harness-*.zip
+          if-no-files-found: error
+  # Publishes only when every platform was built. Gitee first: a release that Gitee does not take is not on GitHub either.
+  publish:
+    needs: binaries
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: archives
+          merge-multiple: true
+      # The program in an upgrade package is the one in the download for people, byte for byte.
+      - name: Sign the notes and make the upgrade packages
+        env:
+          UPGRADE_SIGNING_KEY: ${{ secrets.UPGRADE_SIGNING_KEY }}
+        run: |
+          programs=()
+          for platform in linux-x86_64 linux-arm64 macos-arm64; do
+            mkdir -p "programs/$platform"
+            tar xzf "archives/cms-harness-$GITHUB_REF_NAME-$platform.tar.gz" -C "programs/$platform" --strip-components 1
+            programs+=("$platform=programs/$platform/cms-harness")
+          done
+          python3 scripts/upgrade-package.py build "$GITHUB_REF_NAME" "$(git log -1 --format=%cs)" dist "${programs[@]}" --key-in src
+      # Gitee does not follow GitHub by itself, and a release there needs its tag. The tag is forced, so a tag
+      # that was moved after a failed release is moved on Gitee too; main is not.
+      - name: Push main and the tag to Gitee
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          git -c credential.helper='!f() { echo username=mr_z1111; echo "password=$GITEE_TOKEN"; }; f' \
+            push https://gitee.com/mr_z1111/cms-harness.git refs/remotes/origin/main:refs/heads/main "+refs/tags/$GITHUB_REF_NAME"
+      - name: Publish on Gitee
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: bash scripts/gitee-release.sh "$GITHUB_REF_NAME" "$(git rev-parse HEAD)" dist
+      # `gh release create` keeps the release a draft until every file is attached.
+      - name: Publish on GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=(archives/cms-harness-* dist/*)
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" --generate-notes --verify-tag
+          fi
+          # The address the program reads, without signing in.
+          curl -sS --fail -L --retry 5 --retry-delay 5 --retry-all-errors "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest.json" | cmp - dist/latest.json
+  docker:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
