@@ -46,7 +46,7 @@ fn name_for(typed: &str, letter: char, taken: &dyn Fn(&str) -> bool) -> String {
 }
 
 /// Back to `to` with what went wrong, shown at the top of that page.
-fn failed(user: &AdminUser, to: &str, why: &str) -> Out {
+pub(super) fn failed(user: &AdminUser, to: &str, why: &str) -> Out {
     let sep = if to.contains('?') { '&' } else { '?' };
     Out::Go(format!("{to}{sep}error={}&said={}", percent_encoding::utf8_percent_encode(why, percent_encoding::NON_ALPHANUMERIC), content::said_to(user, why)))
 }
@@ -239,13 +239,14 @@ pub async fn field_add(State(app): State<Shared>, Extension(user): Extension<Adm
             Ok(d) => d,
             Err(e) => return Ok(failed(&user, &back, &e)),
         };
-        let f = match field(&name_for(title, 'f', &|n| def.field(n).is_some()), title, posted.one("kind"), posted.one("options")) {
+        // Everything a field can be, as the form that changes one reads it (`shape::typed`).
+        let f = match super::shape::typed(&app, &posted, &name_for(title, 'f', &|n| def.field(n).is_some()), title, None) {
             Ok(f) => f,
             Err(e) => return Ok(failed(&user, &back, &e)),
         };
         match content::tool(&app, &user, "update_collection", json!({ "name": name, "add_fields": [f], "note": NOTE })) {
             Ok(_) => Ok(Out::Go(back)),
-            Err(e) => Ok(failed(&user, &back, &e)),
+            Err(e) => Ok(failed(&user, &back, &super::shape::plain(&def, &f, &e))),
         }
     })
     .await

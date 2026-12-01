@@ -13,6 +13,7 @@ pub mod gzip;
 pub mod session;
 pub mod channels;
 pub mod settings;
+pub mod shape;
 pub mod sheet;
 pub mod shield;
 pub mod simple;
@@ -66,6 +67,11 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/env/collection", post(simple::collection_new))
         .route("/admin/c/{name}/field", post(simple::field_add))
         .route("/admin/c/{name}/about", post(simple::collection_about))
+        .route("/admin/c/{name}/field/{field}", post(shape::field_change))
+        .route("/admin/c/{name}/field/{field}/delete", post(shape::field_delete))
+        .route("/admin/c/{name}/fields/order", post(shape::fields_order))
+        .route("/admin/c/{name}/access", post(shape::access))
+        .route("/admin/c/{name}/delete", post(shape::collection_delete))
         .route("/admin/navlinks", get(simple::nav_list))
         .route("/admin/navlinks/add", post(canvas::nav_add))
         .route("/admin/tools", get(toolbox::show))

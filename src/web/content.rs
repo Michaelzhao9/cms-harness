@@ -156,7 +156,7 @@ fn to_raw(f: &FieldDef, v: &Value) -> Vec<String> {
 }
 
 /// What a field's form strings mean as a value. Empty strings are the "rendered but nothing chosen" markers.
-fn from_raw(f: &FieldDef, raw: &[String]) -> Value {
+pub(super) fn from_raw(f: &FieldDef, raw: &[String]) -> Value {
     if f.kind == FieldType::Boolean {
         return json!(raw.last().is_some_and(|s| s == "true"));
     }
