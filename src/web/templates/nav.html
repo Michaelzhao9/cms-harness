@@ -105,9 +105,11 @@
 {% endif -%}
 {#- What the environment does by the clock, then what the server is doing, for whoever runs the whole
     environment: just above Settings. -#}
-{% if nav.timers %}{{ item("/admin/timers", "timers", ("定时任务"|t), "clock", "item end") }}
+{#- Set apart at the foot by a rule: what runs the environment, not what is in it. -#}
+<span class="rule foot" aria-hidden="true"></span>
+{% if nav.timers %}{{ item("/admin/timers", "timers", ("定时任务"|t), "clock") }}
 {% endif -%}
-{% if nav.ops %}{{ item("/admin/ops", "ops", ("运维"|t), "pulse", "item" if nav.timers else "item end") }}
+{% if nav.ops %}{{ item("/admin/ops", "ops", ("运维"|t), "pulse") }}
 {% endif -%}
-{{ item("/admin/settings", "settings", ("设置"|t), "sliders-horizontal", "item" if nav.ops or nav.timers else "item end") }}
+{{ item("/admin/settings", "settings", ("设置"|t), "sliders-horizontal") }}
 </nav>

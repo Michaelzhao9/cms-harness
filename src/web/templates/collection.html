@@ -102,7 +102,7 @@
 {% for r in sec.rows -%}
 <li class="card{% if r.current %} on{% endif %}">
 {%- if r.link %}<a class="cover" href="/admin/r/{{ r.id }}">{% else %}<div class="cover">{% endif %}
-{%- if r.image %}<img src="/uploads/{{ r.image }}?w=384" alt="" loading="lazy">{% else %}<span class="noimg" aria-hidden="true">{{ i.icon("image", 22) }}</span>{% endif %}
+{%- if r.image %}<img src="/uploads/{{ r.image }}?w=384" alt="" loading="lazy">{% else %}<span class="noimg" aria-hidden="true">{{ i.icon("image", 20) }}</span>{% endif %}
 {%- if r.link %}</a>{% else %}</div>{% endif %}
 <div class="body">
 {% if r.link %}<a class="ttl" href="/admin/r/{{ r.id }}">{{ r.title }}</a>{% else %}<span class="ttl">{{ r.title }}</span>{% endif %}

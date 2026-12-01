@@ -6,7 +6,7 @@
 <form class="only-docked" method="post" action="/admin/prefs">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <input type="hidden" name="nav" value="{{ 'open' if nav.collapsed else 'collapsed' }}">
-<button type="submit" class="ib" aria-label="{{ ('展开导航'|t) if nav.collapsed else ('收起导航'|t) }}">{{ i.icon("sidebar-simple", 20) }}</button>
+<button type="submit" class="ib" aria-label="{{ ('展开导航'|t) if nav.collapsed else ('收起导航'|t) }}">{{ i.icon("sidebar-simple", 18) }}</button>
 </form>
 <span class="title only-floating">{{ "对话"|t }}</span>
 <span class="grow"></span>
@@ -25,7 +25,7 @@
 </div>
 {#- Files come in three ways (dragged onto the chat, pasted into the box, picked with the paperclip) and wait in
     one list above the box. Without the script the paperclip still sends them with the form. -#}
-<div class="drop" data-drop aria-hidden="true"><span>{{ i.icon("paperclip", 20) }}{{ "松手添加"|t }}</span></div>
+<div class="drop" data-drop aria-hidden="true"><span>{{ i.icon("paperclip", 18) }}{{ "松手添加"|t }}</span></div>
 <p class="sr" role="status" aria-live="polite" data-file-status></p>
 <form class="composer" method="post" action="/admin/chat" enctype="multipart/form-data" data-composer data-max-files="{{ chat.limits.files }}" data-max-file="{{ chat.limits.file }}" data-max-total="{{ chat.limits.total }}">
 <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -58,6 +58,6 @@
 <form class="mini" method="post" action="/admin/prefs" data-mini>
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <span class="pill" role="status" data-mini-pill><span class="word" data-status-word>{{ chat.status.word }}</span><span class="step" data-mini-step>{% if chat.status.step %}{{ chat.status.step }}{% endif %}</span></span>
-<button type="submit" class="mini-btn" name="chat" value="floating" aria-label="{{ '打开对话'|t }}" aria-keyshortcuts="Meta+K Control+K">{{ i.icon("sparkle", 22) }}<span class="ring" aria-hidden="true"></span>{% if chat.pending %}<span class="badge" data-pending-badge>{{ chat.pending }}</span>{% else %}<span class="badge" data-pending-badge hidden></span>{% endif %}</button>
+<button type="submit" class="mini-btn" name="chat" value="floating" aria-label="{{ '打开对话'|t }}" aria-keyshortcuts="Meta+K Control+K">{{ i.icon("sparkle", 20) }}<span class="ring" aria-hidden="true"></span>{% if chat.pending %}<span class="badge" data-pending-badge>{{ chat.pending }}</span>{% else %}<span class="badge" data-pending-badge hidden></span>{% endif %}</button>
 </form>
 </aside>

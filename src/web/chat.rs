@@ -297,7 +297,9 @@ fn routes(app: &App) -> Vec<String> {
 
 pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, Query(q): Query<Vec<(String, String)>>) -> Response {
     let get = |k: &str| q.iter().rev().find(|(key, _)| key == k).map_or("", |(_, v)| v.as_str()).to_string();
-    let (p, w, v, marks) = (preview_path(&get("p")), get("w"), get("v"), get("marks") != "0");
+    // What was changed is no longer marked on the page (the owner took the switch out): the list of changes and
+    // the publish review say it.
+    let (p, w, v, marks) = (preview_path(&get("p")), get("w"), get("v"), false);
     let width = if matches!(w.as_str(), "tablet" | "mobile") { w } else { "desktop".into() };
     let version = if matches!(v.as_str(), "live" | "split") { v } else { "draft".into() };
     let published = get("published") == "1";
