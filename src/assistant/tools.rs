@@ -339,7 +339,8 @@ pub fn defs(tools: &[Offered]) -> Vec<ToolDef> {
                 name: t.tool.clone(),
                 description: format!("读取，直接做（只是查看，它写的东西都不会留下）。{}", t.says),
                 input_schema: json!({ "type": "object", "properties": {
-                    "query": { "type": "object", "description": "查询参数（网址 ? 后面的那些），没有就不写。", "additionalProperties": { "type": "string" } }
+                    "query": { "type": "object", "description": "查询参数（网址 ? 后面的那些），没有就不写。", "additionalProperties": { "type": "string" } },
+                    "params": { "type": "object", "description": "系统后端（_server）的函数要的地址参数，比如 {\"id\": \"12\"}；别的函数不用写。" }
                 } }),
             },
             Kind::Change => ToolDef {
@@ -347,7 +348,8 @@ pub fn defs(tools: &[Offered]) -> Vec<ToolDef> {
                 description: format!("改动：先给本人看，本人同意了才真的做。{}", t.says),
                 input_schema: json!({ "type": "object", "properties": {
                     "summary": { "type": "string", "description": "一句话说清这一步要做什么，给本人看，用他说话的语言。" },
-                    "body": { "type": "object", "description": "这次调用的内容（POST 的 JSON）。" }
+                    "body": { "type": "object", "description": "这次调用的内容（POST 的 JSON）。" },
+                    "params": { "type": "object", "description": "系统后端（_server）的函数要的地址参数，比如 {\"id\": \"12\"}；别的函数不用写。" }
                 }, "required": ["summary", "body"] }),
             },
         })

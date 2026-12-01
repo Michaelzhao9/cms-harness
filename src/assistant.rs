@@ -181,6 +181,8 @@ pub struct Pending {
     pub function: String,
     pub path: String,
     pub body: Value,
+    /// The route parameters it was called with (`req.params`), for the system's own back end.
+    pub params: serde_json::Map<String, Value>,
     /// The model's sentence about it. They approve the call, not this.
     pub summary: String,
     /// What the function would answer, as its trial run did.
@@ -471,7 +473,7 @@ pub fn approve(app: &Shared, who: &Who, id: &str) -> Result<(), String> {
     })?;
     let (app, who) = (app.clone(), who.clone());
     tokio::spawn(async move {
-        let call = Call { method: "POST".into(), path: pending.path.clone(), raw: pending.body.to_string(), body: pending.body.clone(), ip: who.ip.clone(), assistant: true, ..Default::default() };
+        let call = Call { method: "POST".into(), path: pending.path.clone(), raw: pending.body.to_string(), body: pending.body.clone(), params: pending.params.clone(), ip: who.ip.clone(), assistant: true, ..Default::default() };
         let (status, body) = crate::calls::as_member(who.sys.clone(), call, who.member).await;
         let mut results = pending.results;
         let said = format!("本人同意了，这一步已经做了。功能的回答：{}", json!({ "status": status, "body": body }));
@@ -567,6 +569,11 @@ fn system_prompt(conn: &Connection, who: &Who, about: &str) -> String {
 }
 
 /// A read's query as the function gets it: an object of text.
+/// What a call to the system's own back end (`_server/_fn`) fills its route's parameters with (`req.params`).
+fn params_of(input: &Value) -> serde_json::Map<String, Value> {
+    input["params"].as_object().cloned().unwrap_or_default()
+}
+
 fn query_of(input: &Value) -> Vec<(String, String)> {
     input["query"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), String::from))).collect()
 }
@@ -678,7 +685,7 @@ async fn run(app: Shared, who: Who, id: u64, model: Arc<dyn Model>) {
                 tools::Kind::Read => {
                     // A read runs as a trial: whatever the function tries to write is not kept, whatever it or its
                     // description says. Nobody was asked about it.
-                    let call = Call { method: "GET".into(), path: offered.path.clone(), query: query_of(&input), ip: who.ip.clone(), assistant: true, ..Default::default() };
+                    let call = Call { method: "GET".into(), path: offered.path.clone(), query: query_of(&input), params: params_of(&input), ip: who.ip.clone(), assistant: true, ..Default::default() };
                     let (status, body) = crate::calls::rehearse_as(who.sys.clone(), call, who.member).await;
                     let outcome = if status < 400 { "ok" } else { "failed" };
                     app.assistant.update(&key, id, |c| c.log.push(Entry::Step { kind: "read", function, outcome, status: Some(status) }));
@@ -696,7 +703,7 @@ async fn run(app: Shared, who: Who, id: u64, model: Arc<dyn Model>) {
                         continue;
                     }
                     // Tried out first, keeping nothing: one that would fail is not put before the person.
-                    let call = Call { method: "POST".into(), path: offered.path.clone(), raw, body: body.clone(), ip: who.ip.clone(), assistant: true, ..Default::default() };
+                    let call = Call { method: "POST".into(), path: offered.path.clone(), raw, body: body.clone(), params: params_of(&input), ip: who.ip.clone(), assistant: true, ..Default::default() };
                     let (status, would) = crate::calls::rehearse_as(who.sys.clone(), call, who.member).await;
                     if status >= 400 {
                         app.assistant.update(&key, id, |c| c.log.push(Entry::Step { kind: "change", function, outcome: "failed", status: Some(status) }));
@@ -704,7 +711,7 @@ async fn run(app: Shared, who: Who, id: u64, model: Arc<dyn Model>) {
                         results.push(answer(crate::chat::within_reading(said), true));
                         continue;
                     }
-                    parked = Some(Pending { id: hex::encode(rand::random::<[u8; 8]>()), tool_use: tool_use.clone(), function, path: offered.path.clone(), body, summary: summary.chars().take(500).collect(), would, since: Instant::now(), results: vec![] });
+                    parked = Some(Pending { id: hex::encode(rand::random::<[u8; 8]>()), tool_use: tool_use.clone(), function, path: offered.path.clone(), params: params_of(&input), body, summary: summary.chars().take(500).collect(), would, since: Instant::now(), results: vec![] });
                 }
             }
         }
