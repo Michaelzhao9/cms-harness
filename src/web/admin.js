@@ -195,6 +195,24 @@ if ($('[data-updating]')) {
   setTimeout(ask, 2500);
 }
 
+// A menu opens under its button, to the left of the button's right edge. One that would reach past the edge of
+// the panel it is in (the page, the conversation) is moved back inside, and is no wider than the panel: placed
+// by measuring, since where the button sits depends on how wide everything beside it is. (Measured while the
+// menu is still growing out of its right corner, admin.css: its right edge is where it will be, its left edge is
+// not yet, so the left is taken from the width it is laid out at.)
+document.addEventListener('toggle', (e) => {
+  const d = e.target;
+  const pop = d.matches?.('details.menu[open]') && $(':scope > .pop', d);
+  if (!pop) return;
+  pop.style.translate = '';
+  const box = (d.closest('.main, .chat') || document.documentElement).getBoundingClientRect();
+  pop.style.maxWidth = `${Math.floor(box.width - 16)}px`;
+  const { right } = pop.getBoundingClientRect();
+  const r = { left: right - pop.offsetWidth, right };
+  const dx = Math.max(box.left + 8 - r.left, 0) || Math.min(box.right - 8 - r.right, 0);
+  if (dx) pop.style.translate = `${Math.round(dx)}px 0`;
+}, true);
+
 // A surface in the nav folds on its own (<details>); this only remembers how the admin left it. Saved on the
 // click, not on `toggle`, which also fires for one that comes open with the page.
 // (Heard on the page, not on each fold: the sidebar's markup is replaced when it changes width.)

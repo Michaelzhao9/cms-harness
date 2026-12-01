@@ -133,7 +133,7 @@
 <tbody>
 {% for r in sec.rows -%}
 <tr class="row{% if r.current %} on{% endif %}">
-{%- for c in r.cells %}<td{% if loop.first %} class="lead"{% endif %}>
+{%- for c in r.cells %}<td{% if loop.first %} class="lead"{% endif %}{% if c.text %} title="{{ c.text }}"{% endif %}>
 {%- if loop.first and r.link %}<a href="/admin/r/{{ r.id }}">{% endif %}
 {%- if c.thumb %}<img class="thumb sm" src="/uploads/{{ c.thumb }}?w=384" alt="">{% endif %}
 {%- if config and c.bool is not none %}<span class="yn{% if c.bool %} y{% endif %}">{{ c.text|t }}</span>{% elif c.text %}{{ c.text }}{% elif loop.first %}#{{ r.id }}{% else %}<span class="muted">{{ "未填"|t }}</span>{% endif %}
