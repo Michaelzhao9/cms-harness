@@ -181,8 +181,9 @@ async fn an_upgrade_leaves_every_account_signing_in_where_it_did() {
     // As an older environment had them: one list of accounts for every surface, and no word of whose each is.
     // (The index that names the column goes first, or SQLite will not let the column go.)
     old.conn().execute_batch("DROP INDEX IF EXISTS members_account; ALTER TABLE members DROP COLUMN surface").unwrap();
+    // The first server is kept to the end: on Postgres a test's database is gone when the connection that
+    // made it closes (`Connection::open_scratch`).
     let app = app_on(another_server(&old).expect("a database a second server can open"));
-    drop(old);
 
     // Everyone signs in from the site and from a surface, as they did.
     for account in ["visitor@example.com", "laozhou", "wang@example.com"] {
