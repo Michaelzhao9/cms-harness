@@ -7,7 +7,7 @@
 <div class="page ops" data-ops data-csrf="{{ csrf }}">
 <header class="ops-top">
 <h1>{{ "运维"|t }}</h1>
-<p class="ops-bar" role="status"><span class="led" data-led></span><b data-state>{{ "正在读取"|t }}</b><span class="osep"></span><span>{{ "已运行"|t }} <b data-uptime>–</b></span><span class="osep"></span><span data-build>–</span><span class="ogrow"></span><span class="beat" data-beat>{{ "每 3 秒更新"|t }}</span></p>
+<p class="ops-bar"><span class="ops-now" role="status"><span class="led" data-led></span><b data-state>{{ "正在读取"|t }}</b></span><span class="osep"></span><span>{{ "已运行"|t }} <b data-uptime>–</b></span><span class="osep"></span><span data-build>–</span><span class="ogrow"></span><span class="beat" data-beat>{{ "每 3 秒更新"|t }}</span></p>
 </header>
 {% if error %}<p class="note bad" role="alert">{{ error|t }}</p>{% endif %}
 

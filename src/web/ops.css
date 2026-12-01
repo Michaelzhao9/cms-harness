@@ -17,12 +17,18 @@
 .ops-bar b { color: #fff; font-weight: 600; }
 .ops-bar .osep { flex-shrink: 0; width: 1px; height: 14px; background: rgba(255, 255, 255, .22); }
 .ops-bar .beat { color: rgba(255, 255, 255, .5); }
-.led { flex-shrink: 0; width: 8px; height: 8px; border-radius: 999px; background: #8e8e93; }
-.led.ok { background: #30d158; box-shadow: 0 0 0 3px rgba(48, 209, 88, .22); animation: ops-lamp 2.4s ease-in-out infinite; }
-.led.uneasy { background: #ffd60a; box-shadow: 0 0 0 3px rgba(255, 214, 10, .22); }
-.led.down { background: #ff453a; box-shadow: 0 0 0 3px rgba(255, 69, 58, .26); }
+.ops-now { display: flex; align-items: center; gap: 12px; }
+/* A lamp is still while all is well. One that is uneasy or down breathes: the ring around it swells and fades, so
+   what moves on this page is what needs looking at. */
+.led { position: relative; flex-shrink: 0; width: 8px; height: 8px; border-radius: 999px; background: #8e8e93; }
+.led.ok { background: #30d158; box-shadow: 0 0 0 3px rgba(48, 209, 88, .22); }
+.led.uneasy { background: #ffd60a; }
+.led.down { background: #ff453a; }
 .led.idle { background: transparent; box-shadow: inset 0 0 0 1.5px #8e8e93; }
-@keyframes ops-lamp { 50% { box-shadow: 0 0 0 6px rgba(48, 209, 88, 0); } }
+.led:is(.uneasy, .down)::after { content: ''; position: absolute; inset: -3px; border-radius: 999px; background: rgba(255, 214, 10, .22); }
+.led.down::after { background: rgba(255, 69, 58, .26); }
+@media (prefers-reduced-motion: no-preference) { .led:is(.uneasy, .down)::after { animation: ops-lamp 2.4s ease-in-out infinite; } }
+@keyframes ops-lamp { 50% { transform: scale(1.43); opacity: 0; } }
 
 /* ---- six readings ---- */
 .tiles { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
@@ -91,7 +97,8 @@
 .readout dt { flex: 0 0 6.5em; color: var(--muted); }
 .readout dd { flex: 1 1 0; min-width: 0; margin: 0; display: flex; align-items: center; justify-content: flex-end; gap: 10px; font: 12px/1.4 var(--mono); color: var(--ink); text-align: right; }
 .meter { flex: 0 0 72px; height: 6px; border-radius: 999px; background: rgba(0, 0, 0, .08); overflow: hidden; }
-.meter i { display: block; width: 0; height: 100%; border-radius: 999px; background: var(--ink); transition: width .3s var(--ease); }
+/* The fill is a square bar scaled from the left; the track's round ends clip it. */
+.meter i { display: block; width: 100%; height: 100%; background: var(--ink); transform: scaleX(0); transform-origin: left; transition: transform .24s var(--ease); }
 .meter i.high { background: var(--bad); }
 
 /* ---- the shield ---- */
@@ -101,7 +108,7 @@
 .bars li { display: grid; grid-template-columns: 7em 1fr 4.5em; align-items: center; gap: 10px; min-height: 28px; font-size: 13px; }
 .bars li.muted, .rows li.muted { display: block; padding: 6px 0; font-size: 13px; }
 .bars .obar { height: 8px; border-radius: 999px; background: rgba(0, 0, 0, .06); overflow: hidden; }
-.bars .obar i { display: block; height: 100%; border-radius: 999px; background: var(--ink); transition: width .3s var(--ease); }
+.bars .obar i { display: block; height: 100%; border-radius: 999px; background: var(--ink); }
 .bars b { font: 600 12px/1 var(--mono); text-align: right; }
 .rows li { display: flex; align-items: center; gap: 12px; min-height: 36px; border-top: 1px solid var(--line); font-size: 13px; }
 .rows li:first-child { border-top: 0; }
@@ -140,6 +147,6 @@
   .ops-bar .beat, .ops-bar .ogrow { display: none; }
   .ends .omini { width: 64px; }
 }
-@media (prefers-reduced-motion: reduce) { .led.ok { animation: none; } .meter i, .bars .obar i { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .meter i { transition: none; } }
 /* Who is shut out can be many: the list keeps to a few rows' height and scrolls. */
 .rows.tall { max-height: 296px; overflow-y: auto; }

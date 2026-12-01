@@ -88,7 +88,7 @@ function start() {
     const bar = $(`[data-m="${name}"]`);
     if (!bar) return;
     const share = of ? Math.min(used / of, 1) : 0;
-    bar.style.width = `${(share * 100).toFixed(1)}%`;
+    bar.style.transform = `scaleX(${share.toFixed(3)})`;
     bar.classList.toggle('high', share > 0.9);
     bar.parentElement.hidden = !of;
   }
@@ -162,24 +162,35 @@ function start() {
     for (const svg of root.querySelectorAll('[data-spark]')) trace(svg, d.series[svg.dataset.spark], 120, 32);
     chart(d.series);
 
-    // Each surface, then the back office and the API.
-    list('ends', d.ends.map((e) => [e.name, e.state, e.minute, e.n, e.title, e.url, e.people]), () => d.ends.map((e) => {
+    // Each surface, then the back office and the API. The rows are built again only when the surfaces or a lamp
+    // changed; between those, their numbers are written into the rows that are there, so a lamp that breathes is
+    // not started over every three seconds.
+    list('ends', d.ends.map((e) => [e.name, e.state, e.title, e.url]), () => d.ends.map((e) => {
       const sys = e.name === 'admin' || e.name === 'api';
       const title = e.name === 'admin' ? tr('后台', 'Back office') : e.name === 'api' ? tr('接口', 'API') : e.name === '' ? (e.title || tr('网站', 'Site')) : (e.title || e.name);
       const where = e.name === 'admin' ? '/admin' : e.name === 'api' ? '/api · /mcp' : (e.url || `/${e.name}/`);
-      const mini = shape('svg', { class: 'omini', viewBox: '0 0 120 32', preserveAspectRatio: 'none', 'aria-hidden': 'true' });
-      trace(mini, e.n, 120, 32);
       const lamp = el('span', `led ${e.state}`);
       lamp.title = { ok: tr('正常', 'Normal'), uneasy: tr('有请求出错', 'Some requests failed'), down: tr('多数请求在出错', 'Most requests are failing'), idle: tr('10 分钟内没有请求', 'No requests in 10 minutes') }[e.state];
       return el('tr', sys ? 'sys' : '', null, [
         el('td', '', null, [el('div', 'owho', null, [lamp, el('span', '', null, [el('b', '', title), el('small', '', where)])])]),
-        el('td', 'onum', num(e.minute.n)),
-        el('td', `onum${e.minute.failed ? ' bad' : ''}`, num(e.minute.failed)),
-        el('td', 'onum', e.minute.n ? String(e.minute.ms) : '–'),
-        el('td', '', null, [mini]),
-        el('td', 'onum', sys ? '–' : num(e.people)),
+        el('td', 'onum'),
+        el('td', 'onum'),
+        el('td', 'onum'),
+        el('td', '', null, [shape('svg', { class: 'omini', viewBox: '0 0 120 32', preserveAspectRatio: 'none', 'aria-hidden': 'true' })]),
+        el('td', 'onum'),
       ]);
     }));
+    d.ends.forEach((e, i) => {
+      const cells = $('[data-ends]').children[i]?.children;
+      if (!cells || cells.length < 6) return;
+      const put = (cell, text) => { if (cell.textContent !== text) cell.textContent = text; };
+      put(cells[1], num(e.minute.n));
+      put(cells[2], num(e.minute.failed));
+      cells[2].classList.toggle('bad', !!e.minute.failed);
+      put(cells[3], e.minute.n ? String(e.minute.ms) : '–');
+      trace(cells[4].firstElementChild, e.n, 120, 32);
+      put(cells[5], e.name === 'admin' || e.name === 'api' ? '–' : num(e.people));
+    });
 
     // The server.
     set('host', sv.origin);
