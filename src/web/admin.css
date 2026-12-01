@@ -330,6 +330,7 @@ html:not(.js) .chat-floating .chat.has-log .log { display: flex; max-height: 40v
   box-shadow: 0 0 0 1px rgba(0, 0, 0, .08), 0 16px 40px -14px rgba(0, 0, 0, .35); }
 .menu .pop a { display: flex; align-items: center; gap: 10px; height: 30px; padding: 0 10px; border-radius: 10px; font-size: 13px; color: var(--ink-2); }
 .menu .pop a:hover { background: var(--panel); }
+.menu .pop a:active { background: rgba(0, 0, 0, .08); }
 .menu .pop a[aria-checked='true'] { color: var(--ink); font-weight: 500; }
 .versions { display: flex; align-items: center; }
 .versions > a:not(.ib) { height: 32px; display: flex; align-items: center; padding: 0 7px; font-size: 13px; color: var(--muted); }
@@ -930,6 +931,7 @@ body.signin { background: #efeff1; }
 .hand-row { display: flex; align-items: flex-start; gap: 6px; border-radius: 10px; }
 .hand-row:hover { background: var(--panel); }
 .hand-what { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 9px 10px; border: 0; border-radius: 10px; background: transparent; color: var(--ink-2); font: inherit; font-size: 13px; line-height: 1.45; text-align: left; cursor: pointer; }
+.hand-what:active { background: rgba(0, 0, 0, .045); }
 .hand-kind { font-weight: 500; color: var(--ink); }
 .hand-el, .hand-diff, .hand-note { max-width: 100%; overflow-wrap: anywhere; }
 .hand-tag { margin-right: 2px; color: var(--muted); }
@@ -1036,10 +1038,12 @@ body.signin { background: #efeff1; }
    Hover says "this can be pressed", a press gives a little, the keyboard's ring is one ink line, and what is
    chosen is ink. One pace for all of it (--fast), so nothing feels quicker or slower than its neighbour. */
 :root { --fast: .14s; --ring: 0 0 0 3px rgba(0, 0, 0, .08); }
-:is(.btn, .btn2, .ib, .txt, .tagpick, .radio, .tabs a, .menu .pop a, .set > summary, .swatch, .seg button) {
+:is(.btn, .btn2, .ib, .txt, .tagpick, .radio, .menu .pop a, .set > summary, .swatch) {
   transition: background-color var(--fast) ease, color var(--fast) ease, border-color var(--fast) ease, box-shadow var(--fast) ease, transform var(--fast) var(--ease); }
-/* The glass buttons and the tools of the element bar give under the hand like every other button. */
-:is(.pen-btn, .pt, .mini-btn, .cb:not(.size), .hand-undo, .cpop button) { transition: background-color var(--fast) ease, transform var(--fast) var(--ease); }
+/* Underline tabs and flat options change colour and never give under a press. */
+:is(.tabs a, .seg button) { transition: background-color var(--fast) ease, color var(--fast) ease, border-color var(--fast) ease, box-shadow var(--fast) ease; }
+/* The glass buttons, the tools of the element bar and the small round buttons give under the hand like every other button. */
+:is(.pen-btn, .pt, .mini-btn, .cb:not(.size), .hand-undo, .cpop button, .navigator button, .navigator .take, .chip button, .fcard .x, .pubbed a) { transition: background-color var(--fast) ease, transform var(--fast) var(--ease); }
 .btn:hover { background: #2c2c30; }
 .btn:active { background: #000; box-shadow: inset 0 1px 2px rgba(0, 0, 0, .5); }
 .btn.danger:hover { background: color-mix(in srgb, var(--bad) 86%, #000); }
@@ -1048,10 +1052,12 @@ body.signin { background: #efeff1; }
 .ib:hover { background: rgba(0, 0, 0, .05); }
 /* The sidebar's button stays pressed from the press until the sidebar has moved, however long the server takes. */
 .shell[data-folding] form[action="/admin/prefs"]:has(input[name="nav"]) .ib { background: rgba(0, 0, 0, .08); }
-:is(.btn, .btn2, .ib, .tagpick, .swatch, .pen-btn, .pt, .mini-btn, .cb:not(.size), .hand-undo, .cpop button):active { transform: scale(.97); }
+:is(.btn, .btn2, .ib, .tagpick, .swatch, .pen-btn, .pt, .mini-btn, .cb:not(.size), .hand-undo, .cpop button, .navigator button, .navigator .take, .chip button, .fcard .x, .reply .copy, .pubbed a):active { transform: scale(.97); }
 .txt { text-underline-offset: 3px; }
 .txt:hover { text-decoration: underline; text-decoration-color: var(--rule); }
 .nav :is(.item, .sub):not([aria-current='page']):hover { background: rgba(0, 0, 0, .04); }
+/* A row darkens under a press and does not shrink; it answers at once, with no fade. */
+.nav :is(.item, .sub):not([aria-current='page']):active { background: rgba(0, 0, 0, .07); }
 .tabs a:hover { color: var(--ink); }
 button:disabled, .btn[aria-disabled='true'] { transform: none; }
 
@@ -1150,7 +1156,7 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
 }
 @media (prefers-reduced-motion: reduce) {
   :is(.btn, .btn2, .ib, .txt, .tagpick, .radio, .tabs a, .nav .item, .nav .sub, .menu .pop a, .set > summary, .swatch, .seg button, .in, .table tbody tr) { transition: none; }
-  :is(.btn, .btn2, .ib, .tagpick, .swatch, input, .pen-btn, .pt, .mini-btn, .cb, .hand-undo, .cpop button, .halt, .send):active { transform: none; }
+  :is(.btn, .btn2, .ib, .tagpick, .swatch, input, .pen-btn, .pt, .mini-btn, .cb, .hand-undo, .cpop button, .halt, .send, .navigator button, .navigator .take, .chip button, .fcard .x, .reply .copy, .pubbed a):active { transform: none; }
   .nav summary > .icon, .steps summary .icon, .navburger .icon { transition: none; }
 }
 
@@ -1295,7 +1301,7 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
 .reply hr { width: 100%; height: 1px; margin: 4px 0; border: 0; background: var(--hair); }
 .reply li > code, .reply p > code { background: rgba(0, 0, 0, .05); }
 /* A reply's copy button: there when the reply is pointed at or reached by the keyboard, out of the way otherwise. */
-.reply .copy { align-self: flex-start; height: 22px; margin-top: -2px; padding: 0 8px; border-radius: 8px; font-size: 12px; color: var(--muted); opacity: 0; transition: opacity var(--fast) ease, background-color var(--fast) ease, color var(--fast) ease; }
+.reply .copy { align-self: flex-start; height: 22px; margin-top: -2px; padding: 0 8px; border-radius: 8px; font-size: 12px; color: var(--muted); opacity: 0; transition: opacity var(--fast) ease, background-color var(--fast) ease, color var(--fast) ease, transform var(--fast) var(--ease); }
 .reply:hover .copy, .reply .copy:focus-visible { opacity: 1; }
 .reply .copy:hover { background: rgba(0, 0, 0, .05); color: var(--ink); }
 @media (hover: none) { .reply .copy { opacity: 1; } }
@@ -1342,7 +1348,7 @@ html:not(.js) .js-only.copy { display: none; }
 .people-top .filters { padding: 0; }
 .who .attr-edit { margin-top: 4px; }
 .who .attr-edit > summary { gap: 6px; font-size: 13px; }
-.who .attr-edit:not([open]) > summary .txt { opacity: 0; transition: opacity var(--fast) ease; }
+.who .attr-edit:not([open]) > summary .txt { opacity: 0; }
 .who li:hover .attr-edit > summary .txt, .who .attr-edit > summary:focus-visible .txt, .who .attr-edit > summary:has(.attr) .txt { opacity: 1; }
 @media (hover: none) { .who .attr-edit:not([open]) > summary .txt { opacity: 1; } }
 
@@ -1397,8 +1403,8 @@ html:not(.js) .js-only.copy { display: none; }
 .nav .foot-row > .item { flex: 1 1 auto; min-width: 0; }
 .nav .upd { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); }
 .nav .updbtn, .nav .upd.busy { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 999px; font-size: 12px; white-space: nowrap; }
-.nav .updbtn { background: var(--mark); color: #111; font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, .14); transition: transform var(--fast) var(--ease), filter var(--fast) ease; }
-.nav .updbtn:hover { filter: brightness(1.05); }
+.nav .updbtn { background: var(--mark); color: #111; font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, .14); transition: transform var(--fast) var(--ease), background-color var(--fast) ease; }
+.nav .updbtn:hover { background-color: color-mix(in srgb, var(--mark) 92%, #fff); }
 .nav .updbtn:active { transform: scale(.96); }
 .nav .updbtn.failed { background: #fff; box-shadow: inset 0 0 0 1.5px var(--mark); }
 .nav .upd.busy { color: var(--muted); box-shadow: inset 0 0 0 1px var(--rule); }
