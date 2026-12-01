@@ -113,6 +113,7 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<EditSiteFile>("edit_site_file", Scope::Structure, "改一个网站文件里的一处，不用把整个文件重写一遍（草稿，发布后上线）：find 是文件里现有的一段文字，要一字不差；replace 是换成什么。find 必须只对上一处，对上多处时多带一点前后的文字，或者传 all: true 全部替换。改完的文件和 write_site_file 一样检查语法。打包过的大脚本、只改一个地址或一个词的时候用它；check_end 的 near 就是可以拿来当 find 的原文。"),
             spec::<DeleteSiteFile>("delete_site_file", Scope::Structure, "删除一个网站文件：从没发布过的立刻消失，已上线的在发布删除后才消失。"),
             spec::<WrapProject>("wrap_project", Scope::Structure, "把一个现成的项目整个包进一个端（草稿，发布后上线）：zip 里可以是构建好的网站，也可以是整个项目文件夹。它会自己找出要对外提供的那一层（有 dist、build、out 就用它），把写死从 / 开始的地址改到这个端的网址下，把脚本里调用它自己后端的地址（fetch(\"/api/…\") 这种）指到这个端的函数下（/<end>/_fn/api/…，之后在那里写函数来接，不用再动打包好的脚本），把写在页面里的脚本移成文件，带别的框架花括号的页面按原样输出，自己管网址的项目多放一份首页来回答它里面的所有地址；放不进来的文件（源码、服务器端代码、不认识的类型、太大的）不会让整个包失败，而是列在结果里。end 是端的名字（新的端要给 title；留空是网站本身，什么地址都不改，只有系统 site 有网站本身）。replace: true 时，这个端里新包没有的旧文件标记为待删除（_fn 下的函数保留）。结果里的 check 就是 check_end 的结果：ok 不是 true 就照 problems 一条条补，再用 check_end 查，直到通过。大包可以把 zip 原样 POST 到 /api/v1/ends/wrap?system=...&end=...&title=...&note=...（system 不写是 site）。"),
+            spec::<NoArgs>("check_system", Scope::Read, "检查这个系统在草稿里的后端（_server/），什么都不写：routes.json 里每个地址都有函数、每个地址都写进了 _server/interface.md、迁移按顺序在一个空数据库上做得成、_server/forms.json 里的表都有迁移建过。搭完或改完后端用它看一眼，problems 不是空的就先改好。"),
             spec::<AppData>("app_data", Scope::Read, "系统自己的数据（app.db）：不带 sql 时，列出它有哪些表、每张表的列和行数、已经做过哪些迁移；带 sql 时，运行一条只读的查询（SELECT 或 WITH，最多 1000 行），params 按顺序填进 ? 。系统的后端写在站点文件 _server/ 下面：_server/routes.json 把前端要请求的地址对到函数（[{\"method\":\"GET\",\"path\":\"/api/products/:id\",\"fn\":\"product\"}]，函数是 _server/_fn/product.js，地址里 :id 这样的部分在 req.params 里）；_server/migrations/001-起名.sql 建表、改表（按文件名顺序，发布后第一次用到数据时生效）；函数里用 sql(\"SELECT …\", [参数])、sql.one(…)、sql.run(\"INSERT …\", […]) 读写这些表，只能碰本系统自己的数据。"),
             spec::<CheckEnd>("check_end", Scope::Read, "适配自检：把一个端（end 留空是网站本身，只有系统 site 有）在草稿里的每个页面、样式和脚本查一遍，说出它现在还不能照原样工作的每一处，每一处带着在哪个文件（file）、是什么（what）、怎么补（fix），脚本里的问题还带着那一处的原文（near）：没有首页、渲染报错、链接和文件指向不存在的地方、页面要调用却没有东西接的后端地址（要写成 _fn 下的函数）、要连别的服务器、脚本和样式来自还没允许的网站、写在页面里不会执行的脚本和事件、浏览器找不到的 import。ok 为 true 才算包好了；unsure 里是分不清的（可能是后端地址，也可能是应用自己的页面地址），不挡 ok，看 near 自己判断。包进来一个项目之后、改完一个端之后都用它。它不开浏览器，运行起来才出的错看不到。结果里的 assistant 说这个端给会员的 AI 助理准备得怎么样（functions 个函数里助理能用 usable 个、opted_out 个写了 export const assistant = false 不让它用；有没有 about；页面有没有接 /api/v1/assistant；faults 是读不了的声明）：它不算问题，不影响 ok。"),
             spec::<UploadSiteBundle>("upload_site_bundle", Scope::Structure, "一次上传一个网站文件的 zip（比如 Vite、Next 导出的静态网站，图片和字体一起）作为草稿：每个文件都按 write_site_file 的规则检查，解压后最大 50 MB。有一个文件不合格，整个包都不收，并列出所有问题。replace: true 时，线上有而包里没有的文件会同时标记为待删除；否则保持不变。只有一层顶层文件夹且里面有 index.html 时会去掉这层；目录和 macOS 元数据会跳过。大包也可以把 zip 原样 POST 到 /api/v1/site/bundle?system=...&note=...&replace=1。"),
@@ -552,6 +553,7 @@ fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, na
             }
             wrap_project(app, sys, conn, actor, a)
         }
+        "check_system" => parse::<NoArgs>(name, args).and_then(|_| crate::appdata::check(conn)),
         "app_data" => {
             let a: AppData = parse(name, args)?;
             let held = sys.app(conn)?;

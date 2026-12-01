@@ -98,3 +98,23 @@ export default function (req) {
     let (status, _, _) = get(&app, "/api/products", None).await;
     assert_eq!(status.as_u16(), 200);
 }
+
+#[tokio::test]
+async fn the_back_end_is_checked_as_a_whole_before_it_goes_live() {
+    let app = app();
+    back_end(&app);
+    let b = builder();
+    let seen = ok(&app, &b, "check_system", json!({}));
+    assert_eq!(seen["ok"], false, "no interface description yet: {seen}");
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/interface.md", "content": "# 接口\n\n- GET /api/products：全部产品\n- POST /api/products：加一个，带 name、price\n- GET /api/products/:id：一个产品\n", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/routes.json", "content": r#"[{"method":"GET","path":"/api/products","fn":"products"},{"method":"POST","path":"/api/products","fn":"products"},{"method":"GET","path":"/api/products/:id","fn":"products"},{"method":"GET","path":"/api/orders","fn":"orders"}]"#, "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/002-bad.sql", "content": "ALTER TABLE nothing ADD COLUMN x TEXT;", "note": "t" }));
+    let seen = ok(&app, &b, "check_system", json!({}));
+    let problems = seen["problems"].to_string();
+    assert!(problems.contains("/api/orders") && problems.contains("orders.js"), "{seen}");
+    assert!(problems.contains("002-bad.sql"), "{seen}");
+    ok(&app, &b, "delete_site_file", json!({ "path": "_server/migrations/002-bad.sql", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/routes.json", "content": r#"[{"method":"GET","path":"/api/products","fn":"products"},{"method":"POST","path":"/api/products","fn":"products"},{"method":"GET","path":"/api/products/:id","fn":"products"}]"#, "note": "t" }));
+    let seen = ok(&app, &b, "check_system", json!({}));
+    assert_eq!(seen["ok"], true, "{seen}");
+}

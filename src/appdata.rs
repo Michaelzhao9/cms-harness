@@ -51,6 +51,8 @@ pub fn open(home: &Path, name: &str) -> Result<Connection, String> {
     conn.use_wal();
     conn.execute_batch("CREATE TABLE IF NOT EXISTS _hc_migrations(name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')));")
         .map_err(|e| format!("系统 {name} 的数据没法准备好：{e}"))?;
+    // Whatever runs here (migrations, scripts) reaches this file and nothing else.
+    conn.confine().map_err(|e| format!("系统 {name} 的数据没法准备好：{e}"))?;
     Ok(conn)
 }
 
@@ -294,6 +296,11 @@ pub fn migrate(conn: &Connection, app: &Connection) -> Result<Vec<String>, Strin
         if had {
             continue;
         }
+        // The connection itself refuses another file or a pragma (`Connection::confine`); the migrations' record is
+        // the harness's.
+        if text.to_ascii_lowercase().contains("_hc_migrations") {
+            return Err(format!("迁移 {name} 不能碰迁移记录（_hc_migrations），没有做。"));
+        }
         let tx = app.unchecked_transaction().map_err(|e| e.to_string())?;
         app.execute_batch(&text).map_err(|e| format!("迁移 {name} 没有成功，已经撤回，后面的迁移也没有做：{e}"))?;
         app.execute("INSERT INTO _hc_migrations(name) VALUES (?1)", [name.as_str()]).map_err(|e| e.to_string())?;
@@ -318,6 +325,71 @@ pub fn describe(app: &Connection) -> Result<Value, String> {
         .map_err(|e| e.to_string())?;
     Ok(json!({ "tables": out, "migrations": applied }))
 }
+
+/// The interface description: what the front end may call. Leaves with a system taken out.
+pub const INTERFACE: &str = "_server/interface.md";
+
+/// The drafted back end of a system checked as a whole, writing nothing: each route reaches a function, each route
+/// is described in `interface.md`, the migrations apply in order to an empty database, and each table `forms.json`
+/// names is made by them. What is wrong, in plain sentences; empty when all is well.
+pub fn check(conn: &Connection) -> Result<Value, String> {
+    use crate::site::Mode;
+    let mut problems: Vec<String> = vec![];
+    let routes = match crate::site::file(conn, Mode::Preview, ROUTES)? {
+        None => vec![],
+        Some(text) => match parse_routes(&text) {
+            Ok(r) => r,
+            Err(e) => {
+                problems.push(e);
+                vec![]
+            }
+        },
+    };
+    for r in &routes {
+        if crate::func::file_of(conn, Mode::Preview, &func_path(r)).is_none() {
+            problems.push(format!("{} {} 要运行的函数 {SERVER}/{}/{}.js 不存在。", r.method, r.path, crate::func::DIR, r.func));
+        }
+    }
+    let described = crate::site::file(conn, Mode::Preview, INTERFACE)?.unwrap_or_default();
+    if !routes.is_empty() && described.trim().is_empty() {
+        problems.push(format!("还没有接口说明：在 {INTERFACE} 里把每个地址写清楚（地址、方法、要带什么、回答什么、谁能用），系统被拿出去时它跟着走。"));
+    } else {
+        for r in &routes {
+            if !described.contains(&r.path) {
+                problems.push(format!("接口说明 {INTERFACE} 里没有写 {} {}。", r.method, r.path));
+            }
+        }
+    }
+    // The migrations, drafted, in order, on an empty database: what a new copy of the system would make.
+    let paths: Vec<String> = conn
+        .prepare("SELECT path FROM site_files WHERE draft_deleted = 0 AND coalesce(draft, published) IS NOT NULL AND path LIKE '_server/migrations/%' ORDER BY path")
+        .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().collect()))
+        .map_err(|e| e.to_string())?;
+    let empty = Connection::open_in_memory().map_err(|e| e.to_string())?;
+    empty.confine().map_err(|e| e.to_string())?;
+    for p in paths.iter().filter(|p| p.ends_with(".sql")) {
+        let text = crate::site::file(conn, Mode::Preview, p)?.unwrap_or_default();
+        if let Err(e) = empty.execute_batch(&text) {
+            problems.push(format!("迁移 {} 在一个空的数据库上做不成：{e}", p.trim_start_matches(MIGRATIONS)));
+            break;
+        }
+    }
+    let tables = empty.tables().map_err(|e| e.to_string())?;
+    if let Some(text) = crate::site::file(conn, Mode::Preview, FORMS)? {
+        if let Ok(Value::Array(forms)) = serde_json::from_str::<Value>(&text) {
+            for f in forms {
+                let t = f["table"].as_str().unwrap_or_default();
+                if !tables.iter().any(|x| x == t) {
+                    problems.push(format!("{FORMS} 里的表“{t}”没有哪个迁移建过。"));
+                }
+            }
+        }
+    }
+    Ok(json!({ "ok": problems.is_empty(), "problems": problems, "routes": routes.len(), "tables": tables }))
+}
+
+/// How the back office shows the system's own tables.
+pub const FORMS: &str = "_server/forms.json";
 
 #[cfg(test)]
 mod tests {
@@ -367,6 +439,11 @@ mod tests {
         assert!(read(&app, "WITH x AS (SELECT 1) DELETE FROM p", &Value::Null).is_err());
         assert_eq!(read(&app, "SELECT count(*) AS n FROM p", &Value::Null).unwrap()[0]["n"], 1);
         assert!(sql(&app, "INSERT INTO p(name) VALUES ('ok')", &Value::Null, Want::Run).is_ok(), "the connection writes again after a read");
+        // Nothing reaches another file, whatever path the SQL takes: not even through a batch, as a migration runs.
+        let other = dir.join("other.db");
+        assert!(app.execute_batch(&format!("ATTACH '{}' AS o", other.display())).is_err());
+        assert!(app.execute_batch("PRAGMA writable_schema = 1").is_err());
+        assert!(!other.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

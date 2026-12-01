@@ -863,6 +863,23 @@ impl Connection {
 
     /// Readers and the writer stop blocking each other, which on Postgres they never do. In-memory databases
     /// cannot use WAL; that is not an error.
+    /// Keeps this connection to its own file: no attaching another database, and no pragma but the few the harness
+    /// itself uses (`query_only`, the journal mode, listing a table's columns). Whatever SQL it is given — a
+    /// system's migrations, a script's `sql(…)` — is refused there by SQLite itself, not by reading the text.
+    /// (Postgres: nothing to do here; a schema of its own is what keeps it apart.)
+    pub fn confine(&self) -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        if let Inner::Sqlite(c) = &self.inner {
+            c.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
+                AuthAction::Pragma { pragma_name, .. } if !matches!(pragma_name, "query_only" | "journal_mode" | "table_info" | "table_xinfo") => Authorization::Deny,
+                _ if ctx.database_name.is_some_and(|d| d != "main" && d != "temp") => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+        }
+        Ok(())
+    }
+
     pub fn use_wal(&self) {
         if let Inner::Sqlite(_) = self.inner {
             let _ = self.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()));
