@@ -153,8 +153,8 @@ pub(super) struct SetEnd {
     pub(super) tags: Option<Vec<String>>,
     /// Whose accounts it takes: left out, its own (the usual: each surface has its own people, and an account of
     /// another surface is nobody here). Another surface's name, or "site" for the site's own, when the very same
-    /// people use both, like a members' area of the site that logs in with the site's accounts; "" gives it its
-    /// own again.
+    /// people use both, like a members' area of the site that logs in with the site's accounts. "" is the site's
+    /// too, the same as "site". To give it its own accounts again, write this surface's own name.
     pub(super) accounts: Option<String>,
     /// true: visitors may make their own account on this surface (its people are not all handed out on its People
     /// page). Off unless said.

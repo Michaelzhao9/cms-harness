@@ -24,8 +24,14 @@ fn admin_is_created_then_reset() {
     assert_eq!(first.len(), 20);
     assert!(first.chars().all(|c| c.is_ascii_alphanumeric()));
     assert_eq!(create_admin(&conn, "a@example.com", "editor", Some("chosen-password")).unwrap(), "chosen-password");
+    // The first account is the top admin, and stays an admin whatever a reset asks.
     let (count, role): (i64, String) = conn.query_row("SELECT count(*), max(role) FROM admins", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-    assert_eq!((count, role.as_str()), (1, "editor"));
+    assert_eq!((count, role.as_str()), (1, "builder"));
+    // Any later account takes the role a reset gives it; `admin` is the role's name, kept as `builder`.
+    create_admin(&conn, "c@example.com", "admin", Some("another-password")).unwrap();
+    create_admin(&conn, "c@example.com", "editor", Some("another-password")).unwrap();
+    assert_eq!(conn.query_row("SELECT role FROM admins WHERE email = 'c@example.com'", [], |r| r.get::<_, String>(0)).unwrap(), "editor");
+    conn.execute("DELETE FROM admins WHERE email = 'c@example.com'", []).unwrap();
     let hash: String = conn.query_row("SELECT password_hash FROM admins", [], |r| r.get(0)).unwrap();
     assert!(verify_password(&hash, "chosen-password"));
     assert!(create_admin(&conn, "b@example.com", "root", None).is_err());

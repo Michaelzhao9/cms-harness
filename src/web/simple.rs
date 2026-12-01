@@ -148,7 +148,8 @@ pub async fn end_delete(State(app): State<Shared>, Extension(user): Extension<Ad
 /// handed over as a zip) and a kind of content, for whoever may build.
 pub async fn new_page(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(what): Path<String>, Query(q): Query<Vec<(String, String)>>) -> Response {
     blocking(move || {
-        if !matches!(what.as_str(), "end" | "content") || !user.actor().can(crate::auth::Scope::Structure) {
+        // A kind of content is any admin's to make; a surface, theirs who has the whole environment.
+        if !matches!(what.as_str(), "end" | "content") || user.role != "builder" || (what == "end" && !user.whole()) {
             return Err(Out::Fail(StatusCode::NOT_FOUND, "没有这个页面。".into()));
         }
         let ctx = json!({ "what": what, "error": content::said_error(&user, &q) });
@@ -157,14 +158,18 @@ pub async fn new_page(State(app): State<Shared>, Extension(user): Extension<Admi
     .await
 }
 
-/// A surface's basics: what it is called, who may enter, where it is, and its removal.
+/// A surface's basics: what it is called, who may enter, where it is, and its removal. An admin's page: an editor
+/// changes nothing of a surface, and is not shown the page.
 fn basics_page(app: &crate::App, user: &AdminUser, end: &str, q: &[(String, String)]) -> Result<Out, Out> {
+    if user.role != "builder" {
+        return Err(Out::Fail(StatusCode::NOT_FOUND, "没有这个页面。".into()));
+    }
     let found = {
         let conn = app.conn();
         super::admin::ends_of(&conn, &app.name(&conn, true), &|n| crate::ends::url(app, &conn, n)).into_iter().find(|e| e["name"] == end)
     };
     let this = found.ok_or_else(|| Out::Fail(StatusCode::NOT_FOUND, "没有这个端。".into()))?;
-    let ctx = json!({ "end": this, "can_build": user.actor().can(crate::auth::Scope::Structure), "error": content::said_error(user, q), "done": q.iter().any(|(k, _)| k == "done") });
+    let ctx = json!({ "end": this, "can_build": true, "can_remove": user.whole(), "error": content::said_error(user, q), "done": q.iter().any(|(k, _)| k == "done") });
     Ok(Out::Page(StatusCode::OK, "basics.html", content::shell(app, user, &format!("a:{end}"), ctx)))
 }
 

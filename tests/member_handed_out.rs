@@ -215,7 +215,7 @@ async fn a_surface_names_its_tags_and_the_admin_hands_out_accounts_under_it() {
     assert_eq!(login_at(&app, "staff", "laoli", "new456").await, StatusCode::OK);
 
     // The People page: under each surface that names tags, in the nav and at its address.
-    let session = admin_session(&app, "editor").await;
+    let session = admin_session(&app, "builder").await;
     let (s, _, people) = get_with(&app, "/admin/e/staff/people", Some(&session.0)).await;
     assert_eq!(s, StatusCode::OK);
     assert!(people.contains("老李") && people.contains("laoli") && people.contains("/admin/e/staff/people/1/tags") && people.contains("/admin/e/shop/people"), "the page, and the nav's link to the other surface's: {people}");
@@ -269,7 +269,7 @@ async fn the_people_page_comes_by_itself_for_a_surface_that_deals_with_who_is_si
     ok(&app, &builder(), "set_end", json!({"name": "club", "title": "会员区", "enter": "members", "note": "x"}));
     ok(&app, &builder(), "set_end", json!({"name": "leaflet", "title": "宣传页", "note": "x"}));
     ok(&app, &builder(), "write_site_file", json!({"path": "leaflet/index.html", "content": "<h1>欢迎</h1>", "note": "x"}));
-    let session = admin_session(&app, "editor").await;
+    let session = admin_session(&app, "builder").await;
     let (s, _, page) = get_with(&app, "/admin/e/desk/people", Some(&session.0)).await;
     assert_eq!(s, StatusCode::OK, "drafts count: the page is there while the surface is being built");
     assert!(page.contains("/admin/e/club/people") && !page.contains("/admin/e/leaflet/people"), "the nav lists it under each surface that needs it: {page}");

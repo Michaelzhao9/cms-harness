@@ -165,6 +165,11 @@ async fn send_text(app: &Shared, req: Request<axum::body::Body>) -> (StatusCode,
 /// Returns the `hc_admin=<token>` cookie pair and the session's CSRF token.
 pub async fn admin_session(app: &Shared, role: &str) -> (String, String) {
     let email = format!("{role}@test");
+    // The first account an environment gets is its top admin, an admin whatever role is asked: an editor comes
+    // after one.
+    if role == "editor" && app.conn().query_row("SELECT count(*) FROM admins", [], |r| r.get::<_, i64>(0)).unwrap() == 0 {
+        cms_harness::auth::create_admin(&app.conn(), "top@test", "builder", Some("secret-pass")).unwrap();
+    }
     cms_harness::auth::create_admin(&app.conn(), &email, role, Some("secret-pass")).unwrap();
     let (status, headers, body) = post_form(app, "/admin/login", None, &[("email", &email), ("password", "secret-pass")]).await;
     assert_eq!(status, StatusCode::SEE_OTHER, "login failed: {body}");

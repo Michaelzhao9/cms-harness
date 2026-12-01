@@ -1,6 +1,8 @@
 //! The operations page (`/admin/ops`): the server and every surface as they are now, and what the shield caught.
-//! For whoever runs the whole environment as a builder: it shows visitors' addresses and can refuse one. It
-//! changes nothing else, and the page reads its numbers again every few seconds (`ops.js`).
+//! An admin's page. One who has the whole environment sees all of it: it shows visitors' addresses and can refuse
+//! one. One with surfaces of their own sees how those surfaces are doing and nothing of the server they share with
+//! the rest: not its readings, not its traffic, not the shield, not the block list. It changes nothing else, and
+//! the page reads its numbers again every few seconds (`ops.js`).
 
 use super::content::{self, Out};
 use crate::auth::AdminUser;
@@ -15,18 +17,26 @@ use std::time::Instant;
 pub const CSS: &str = include_str!("ops.css");
 pub const JS: &str = include_str!("ops.js");
 
-/// Those who may open it: builders with the whole environment.
-fn may(user: &AdminUser) -> Result<(), Out> {
-    match user.role == "builder" && user.whole() {
-        true => Ok(()),
+/// Those who may open it: admins. `Some(surfaces)` for one who is shown only their own surfaces' part.
+fn may(user: &AdminUser) -> Result<Option<Vec<String>>, Out> {
+    match user.role == "builder" {
+        true => Ok(user.ends.clone()),
         false => Err(Out::Fail(StatusCode::NOT_FOUND, "没有这个页面。".into())),
+    }
+}
+
+/// What belongs to the whole server, for those who have the whole environment: to anyone else it is not there.
+fn whole(user: &AdminUser) -> Result<(), Out> {
+    match may(user)? {
+        None => Ok(()),
+        Some(_) => Err(Out::Fail(StatusCode::NOT_FOUND, "没有这个页面。".into())),
     }
 }
 
 pub async fn page(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
     content::blocking(move || {
-        may(&user)?;
-        let ctx = json!({ "error": content::said_error(&user, &q), "ops_v": *VERSION, "origin": app.origin });
+        let whole = may(&user)?.is_none();
+        let ctx = json!({ "error": content::said_error(&user, &q), "ops_v": *VERSION, "origin": app.origin, "whole": whole });
         Ok(Out::Page(StatusCode::OK, "ops.html", content::shell(&app, &user, "ops", ctx)))
     })
     .await
@@ -35,8 +45,15 @@ pub async fn page(State(app): State<Shared>, Extension(user): Extension<AdminUse
 /// Everything the page draws, as it is now.
 pub async fn data(State(app): State<Shared>, Extension(user): Extension<AdminUser>) -> Response {
     let mut resp = content::blocking(move || {
-        may(&user)?;
-        Ok(Out::Json(snapshot(&app).map_err(content::internal)?))
+        let all = snapshot(&app).map_err(content::internal)?;
+        Ok(Out::Json(match may(&user)? {
+            None => all,
+            // Their surfaces' rows and how long each slot of a row's line is: nothing else leaves the server.
+            Some(mine) => {
+                let theirs = |e: &&Value| e["name"].as_str().is_some_and(|n| mine.iter().any(|m| m == n) && !e["title"].is_null());
+                json!({ "step": all["step"], "ends": all["ends"].as_array().into_iter().flatten().filter(theirs).collect::<Vec<_>>() })
+            }
+        }))
     })
     .await;
     resp.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
@@ -97,7 +114,7 @@ pub async fn block(State(app): State<Shared>, Extension(user): Extension<AdminUs
         Err(o) => return o.into_response(),
     };
     content::blocking(move || {
-        may(&user)?;
+        whole(&user)?;
         let (client, on) = (posted.one("client").to_string(), posted.one("on") != "0");
         let conn = app.conn();
         match shield::block(&conn, &client, on, &format!("{} · {}", user.email, posted.one("note").trim())) {

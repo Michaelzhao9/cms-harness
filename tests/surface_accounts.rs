@@ -113,7 +113,8 @@ async fn signing_up_is_open_only_where_it_is_said() {
 async fn each_people_page_holds_its_own_surfaces_accounts() {
     let app = app();
     setup(&app);
-    let (cookie, _) = admin_session(&app, "builder").await;
+    let session = admin_session(&app, "builder").await;
+    let cookie = session.0.clone();
     let (_, _, site) = get_with(&app, "/admin/people", Some(&cookie)).await;
     assert!(site.contains("visitor@example.com") && !site.contains("laozhou") && site.contains("网站 · 配置"), "{site}");
     let (_, _, shop) = get_with(&app, "/admin/e/shop/people", Some(&cookie)).await;
@@ -126,7 +127,6 @@ async fn each_people_page_holds_its_own_surfaces_accounts() {
     let (s, h, _) = get_with(&app, "/admin/members", Some(&cookie)).await;
     assert_eq!((s, h[header::LOCATION].to_str().unwrap()), (StatusCode::PERMANENT_REDIRECT, "/admin/people"));
     // A page acts only on its own accounts: the site's account is nobody on the shop's page.
-    let session = admin_session(&app, "editor").await;
     let id = ok(&app, &reader(), "list_members", json!({ "end": "site" }))["items"][0]["id"].as_i64().unwrap();
     let (s, _, body) = post_form(&app, &format!("/admin/e/shop/people/{id}/status"), Some(&session), &[("status", "disabled")]).await;
     assert!(s == StatusCode::BAD_REQUEST && body.contains(&format!("没有编号为 {id} 的用户。")), "{s} {body}");
@@ -185,7 +185,7 @@ async fn an_account_is_moved_to_another_surface_and_signs_in_there() {
     let id = ok(&app, &reader(), "list_members", json!({ "end": "site" }))["items"][0]["id"].as_i64().unwrap();
     let before = sign_in(&app, "/", "visitor@example.com").await.unwrap();
     // By hand, from the site's People page: the shop is offered, the club (which takes the site's) is not.
-    let session = admin_session(&app, "editor").await;
+    let session = admin_session(&app, "builder").await;
     let (_, _, page) = get_with(&app, "/admin/people", Some(&session.0)).await;
     assert!(page.contains("value=\"shop\"") && !page.contains("value=\"club\""), "{page}");
     assert_eq!(post_form(&app, &format!("/admin/people/{id}/move"), Some(&session), &[("to", "shop")]).await.0, StatusCode::SEE_OTHER);

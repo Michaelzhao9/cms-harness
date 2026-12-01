@@ -291,7 +291,7 @@ async fn the_sign_up_page_is_there_where_signing_up_is_open() {
 async fn saving_one_attribute_leaves_the_others_as_they_were() {
     let app = app();
     setup(&app);
-    let session = admin_session(&app, "editor").await;
+    let session = admin_session(&app, "builder").await;
     // A function kept a staff code and a phone number as text.
     let lin = ok(&app, &builder(), "create_member", json!({ "email": "xiaolin", "password": "abc12345", "end": "shop", "data": { "code": "007", "phone": "13800138000", "on": "true" }, "note": "n" }));
     let id = lin["id"].as_i64().unwrap();

@@ -9,7 +9,8 @@
 //! password is replaced, someone who left is turned off, an attribute a rule reads is set. Every step is a tool
 //! call, as everywhere in the admin; what a tag lets its bearer do is the surface's own functions' to decide.
 //!
-//! An admin with surfaces of their own has the page of each of theirs, and there every account of it.
+//! An admin with surfaces of their own has the page of each of theirs, and there every account of it. An editor
+//! has no such page: a surface's people are an admin's to look after.
 
 use super::content::{blocking, internal, shell, tool, Out};
 use super::session::AdminUser;
@@ -56,8 +57,11 @@ struct Desk {
 
 impl Desk {
     /// The desk, or `None` when there is no such page for this admin: no such surface, one with no people to look
-    /// after, one that takes another's accounts, or one that is not theirs.
+    /// after, one that takes another's accounts, one that is not theirs, or an editor asking.
     fn at(app: &App, user: &AdminUser, end: &str) -> Option<Desk> {
+        if user.role != "builder" {
+            return None;
+        }
         if user.ends.as_ref().is_some_and(|mine| !mine.iter().any(|m| m == end)) {
             return None;
         }
