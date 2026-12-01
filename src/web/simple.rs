@@ -3,11 +3,12 @@
 //! programs need (`teacher`, `f2`) are made here, not asked for. Everything goes through the tools the chat uses,
 //! so the same checks apply and the same drafts result.
 
+use super::Office;
 use super::content::{self, blocking, internal, Out};
 use super::session::AdminUser;
 use crate::site::{self, Mode};
-use crate::{canvas, Shared};
-use axum::extract::{Path, Query, Request, State};
+use crate::canvas;
+use axum::extract::{Path, Query, Request};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
@@ -79,7 +80,7 @@ const NEW_CONTENT: &str = "/admin/new/content";
 
 /// `POST /admin/env/end`: makes a surface, or changes one (`name` given). A title, an address and who may enter
 /// (`keep`, for one that exists: as it is, which is how a surface with a condition at its door is renamed).
-pub async fn end_save(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn end_save(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -103,13 +104,13 @@ pub async fn end_save(State(app): State<Shared>, Extension(user): Extension<Admi
             if !address.is_empty() && (!plain || slug(address).is_none()) {
                 return Ok(failed(&user, &back, "网址只能用英文字母、数字和下划线，以字母开头，比如 teacher。也可以留空，由系统来定。"));
             }
-            let ends = crate::ends::load(&app.conn(), true);
+            let ends = crate::ends::load(&app.sys.conn(), true);
             name_for(if address.is_empty() { title } else { address }, 'e', &|n| ends.iter().any(|e| e.name == n))
         } else {
             existing.to_string()
         };
         // A surface only members may enter needs member accounts: turned on with it, said in the same breath.
-        if enter == "members" && !crate::members::login_enabled(&app.conn(), true) {
+        if enter == "members" && !crate::members::login_enabled(&app.sys.conn(), true) {
             if let Err(e) = content::tool(&app, &user, "set_member_login", json!({ "enabled": true, "note": NOTE })) {
                 return Ok(failed(&user, &back, &e));
             }
@@ -127,7 +128,7 @@ pub async fn end_save(State(app): State<Shared>, Extension(user): Extension<Admi
 }
 
 /// `POST /admin/env/end/<name>/delete`: removes a surface (a draft, like making one).
-pub async fn end_delete(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(name): Path<String>, req: Request) -> Response {
+pub async fn end_delete(app: Office, Extension(user): Extension<AdminUser>, Path(name): Path<String>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -136,7 +137,7 @@ pub async fn end_delete(State(app): State<Shared>, Extension(user): Extension<Ad
         let _ = posted;
         match content::tool(&app, &user, "delete_end", json!({ "name": name, "note": NOTE })) {
             // One that is live waits for a publish, and its page says so; one that was only drafted is gone.
-            Ok(_) if crate::ends::load(&app.conn(), false).iter().any(|e| e.name == name) => Ok(Out::Go(format!("{}?done=1", basics_of(&name)))),
+            Ok(_) if crate::ends::load(&app.sys.conn(), false).iter().any(|e| e.name == name) => Ok(Out::Go(format!("{}?done=1", basics_of(&name)))),
             Ok(_) => Ok(Out::Go("/admin".into())),
             Err(e) => Ok(failed(&user, &basics_of(&name), &e)),
         }
@@ -146,7 +147,7 @@ pub async fn end_delete(State(app): State<Shared>, Extension(user): Extension<Ad
 
 /// `GET /admin/new/end` and `/admin/new/content`: the forms that make a surface (three things, or a project
 /// handed over as a zip) and a kind of content, for whoever may build.
-pub async fn new_page(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(what): Path<String>, Query(q): Query<Vec<(String, String)>>) -> Response {
+pub async fn new_page(app: Office, Extension(user): Extension<AdminUser>, Path(what): Path<String>, Query(q): Query<Vec<(String, String)>>) -> Response {
     blocking(move || {
         // A kind of content is any admin's to make; a surface, theirs who has the whole environment.
         if !matches!(what.as_str(), "end" | "content") || user.role != "builder" || (what == "end" && !user.whole()) {
@@ -160,12 +161,12 @@ pub async fn new_page(State(app): State<Shared>, Extension(user): Extension<Admi
 
 /// A surface's basics: what it is called, who may enter, where it is, and its removal. An admin's page: an editor
 /// changes nothing of a surface, and is not shown the page.
-fn basics_page(app: &crate::App, user: &AdminUser, end: &str, q: &[(String, String)]) -> Result<Out, Out> {
+fn basics_page(app: &Office, user: &AdminUser, end: &str, q: &[(String, String)]) -> Result<Out, Out> {
     if user.role != "builder" {
         return Err(Out::Fail(StatusCode::NOT_FOUND, "没有这个页面。".into()));
     }
     let found = {
-        let conn = app.conn();
+        let conn = app.sys.conn();
         super::admin::ends_of(&conn, &app.name(&conn, true), &|n| crate::ends::url(app, n)).into_iter().find(|e| e["name"] == end)
     };
     let this = found.ok_or_else(|| Out::Fail(StatusCode::NOT_FOUND, "没有这个端。".into()))?;
@@ -174,18 +175,18 @@ fn basics_page(app: &crate::App, user: &AdminUser, end: &str, q: &[(String, Stri
 }
 
 /// `GET /admin/e/<end>/basics`.
-pub async fn basics(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(end): Path<String>, Query(q): Query<Vec<(String, String)>>) -> Response {
+pub async fn basics(app: Office, Extension(user): Extension<AdminUser>, Path(end): Path<String>, Query(q): Query<Vec<(String, String)>>) -> Response {
     blocking(move || basics_page(&app, &user, &end, &q)).await
 }
 
 /// `GET /admin/basics`: the site's.
-pub async fn basics_site(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
+pub async fn basics_site(app: Office, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
     blocking(move || basics_page(&app, &user, "", &q)).await
 }
 
 /// `POST /admin/env/collection`: makes a kind of content from its name and its fields (`ft` title, `fk` kind,
 /// `fo` options, one of each per field; rows left empty are skipped).
-pub async fn collection_new(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn collection_new(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -217,7 +218,7 @@ pub async fn collection_new(State(app): State<Shared>, Extension(user): Extensio
             fields.push(json!({ "name": "title", "title": "标题", "type": "text", "required": true }));
         }
         let name = {
-            let conn = app.conn();
+            let conn = app.sys.conn();
             name_for(title, 'c', &|n| crate::changes::collection_view(&conn, n).ok().flatten().is_some())
         };
         match content::tool(&app, &user, "create_collection", json!({ "name": name, "title": title, "fields": fields, "note": NOTE })) {
@@ -229,7 +230,7 @@ pub async fn collection_new(State(app): State<Shared>, Extension(user): Extensio
 }
 
 /// `POST /admin/c/<name>/field`: adds one field to a kind of content.
-pub async fn field_add(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(name): Path<String>, req: Request) -> Response {
+pub async fn field_add(app: Office, Extension(user): Extension<AdminUser>, Path(name): Path<String>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -240,7 +241,7 @@ pub async fn field_add(State(app): State<Shared>, Extension(user): Extension<Adm
             Ok(t) => t,
             Err(e) => return Ok(failed(&user, &back, &e)),
         };
-        let def = match crate::changes::effective_def(&app.conn(), &name) {
+        let def = match crate::changes::effective_def(&app.sys.conn(), &name) {
             Ok(d) => d,
             Err(e) => return Ok(failed(&user, &back, &e)),
         };
@@ -259,7 +260,7 @@ pub async fn field_add(State(app): State<Shared>, Extension(user): Extension<Adm
 
 /// `POST /admin/c/<name>/about`: what a kind of content is called, and the group it sits under in the admin's
 /// own navigation (empty: on its own).
-pub async fn collection_about(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(name): Path<String>, req: Request) -> Response {
+pub async fn collection_about(app: Office, Extension(user): Extension<AdminUser>, Path(name): Path<String>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -308,10 +309,10 @@ pub(super) fn nav_file(conn: &crate::db::Connection, address: &str) -> Result<Op
 
 /// `GET /admin/navlinks?p=<page address>`: the links of the site's navigation as the workbench lists them, a
 /// fragment of HTML.
-pub async fn nav_list(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
+pub async fn nav_list(app: Office, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
     blocking(move || {
         let address = q.iter().find(|(k, _)| k == "p").map_or("/", |(_, v)| v.as_str());
-        let found = nav_file(&app.conn(), address).map_err(internal)?;
+        let found = nav_file(&app.sys.conn(), address).map_err(internal)?;
         let links: Vec<Value> = found
             .iter()
             .flat_map(|(file, source)| canvas::nav_links(source).into_iter().map(move |(n, text, href)| json!({ "src": format!("{file}#{n}"), "text": text, "href": href })))

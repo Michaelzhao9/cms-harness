@@ -186,7 +186,8 @@ function start() {
     list('ends', d.ends.map((e) => [e.name, e.state, e.title, e.url]), () => d.ends.map((e) => {
       const sys = e.name === 'admin' || e.name === 'api';
       const title = e.name === 'admin' ? tr('后台', 'Back office') : e.name === 'api' ? tr('接口', 'API') : e.name === '' ? (e.title || tr('网站', 'Site')) : (e.title || e.name);
-      const where = e.name === 'admin' ? '/admin' : e.name === 'api' ? '/api · /mcp' : (e.url || `/${e.name}/`);
+      // Of a system other than the one an environment starts with: its name goes in front.
+      const where = e.name === 'admin' ? '/admin' : e.name === 'api' ? '/api · /mcp' : (e.system && e.system !== 'site' ? `${e.system} · ` : '') + (e.url || `/${e.name}/`);
       const lamp = el('span', `led ${e.state}`);
       lamp.title = { ok: tr('正常', 'Normal'), uneasy: tr('有请求出错', 'Some requests failed'), down: tr('多数请求在出错', 'Most requests are failing'), idle: tr('10 分钟内没有请求', 'No requests in 10 minutes') }[e.state];
       return el('tr', sys ? 'sys' : '', null, [

@@ -106,6 +106,27 @@ tables, connections, the request path, the traps).
     conversation key `web:~<system>/<surface>:<member>`, `site`'s unchanged); members' WeChat stays `site`'s, refused on another system
     until task 6. Still `site`'s until tasks 5 and 6: the back office, the admin's preview, timers, schedules,
     routines, hooks, sweeps, the feed's pruning, export. The member cookie has one name for all systems.
+15. **The back office and the tools per system (task 5).** Whom a system is for: `systems::reaches` (one with the
+    whole environment: every system; one given 端: a system holding one of them, drafted or live, the site itself
+    `""` being `site`'s) and `systems::may` (also `site` for one who reaches none, where they are shown nothing).
+    A call or a page that names no system is on `systems::for_actor`: `site` for the whole environment, else `site`
+    when it is theirs, else the first system holding one of their 端 (`App::systems` lists `site` first, then by
+    name). A system they may not work on is answered as one that is not there: a tool says no such system, a page
+    404. Every system tool's spec shows `system` (`tools::SYSTEM_ARG`); the harness's own tools (`list_systems`,
+    `create_system`, `delete_system`, `rehearse_upgrade`) do not. The back office and the chat call
+    `tools::call_in(app, sys, …)`, which drops any `system` in the arguments. **The system shown** is the one the
+    address names (`?system=<name>` on any back-office address, which the switch's links are), kept per browser
+    in the cookie `hc_system`, else `for_actor`'s; `guard` puts it in `web::Sys` for the admin's pages, and the
+    handlers take `web::Office` (the harness, derefs to `App`, and `sys`). The switch is at the top of the sidebar
+    when the admin reaches more than one system. Picking another system by address ends the admin's conversation
+    when it is not running. **The admin's chat** is about the system of the page it was started on
+    (`Conversation::system`, set by its first message, `chat::start_in`); its tools get that system and are not
+    told `system`; a routine's run is about its own system; a chat app's conversation starts on the admin's
+    `for_actor` system. **The preview** token carries its system (`preview_tokens.system`, ledger). **Settings**:
+    notes, name, languages, hooks and services are the shown system's; a key revoked cancels its waiting schedules
+    in every system. **Ops** lists every system's 端 with its system and its accounts; the server's readings sum
+    every system's readers, caches and files. The chat's `left` drafts (`chat::Store::left`) are named with their
+    system (`<system>/<target>`).
 
 ## Tasks
 

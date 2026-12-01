@@ -240,16 +240,16 @@ fn lookup(ledger: &Connection, token: &str) -> Option<(AdminUser, bool)> {
 // address, and the token in the path is the whole permission: reading drafts, nothing else. Each workbench page
 // gets a fresh one. It dies with its session (logout, password change) and after an hour without use.
 
-/// A new preview token for the session with this token hash.
-pub fn issue_preview(ledger: &Connection, token_hash: &str) -> Result<String, String> {
+/// A new preview token for the session with this token hash, of the pages of system `system`.
+pub fn issue_preview(ledger: &Connection, token_hash: &str, system: &str) -> Result<String, String> {
     let db = |e: crate::db::Error| format!("保存预览链接失败：{e}");
     ledger.execute("DELETE FROM preview_tokens WHERE expires_at <= datetime('now')", []).map_err(db)?;
     let mut bytes = [0u8; 16];
     OsRng.fill_bytes(&mut bytes);
     let token = hex::encode(bytes);
     ledger.execute(
-        "INSERT INTO preview_tokens(token_hash, session, expires_at, created_at) VALUES(?1, ?2, datetime('now', '+1 hour'), datetime('now'))",
-        params![sha256_hex(&token), token_hash],
+        "INSERT INTO preview_tokens(token_hash, session, expires_at, created_at, system) VALUES(?1, ?2, datetime('now', '+1 hour'), datetime('now'), ?3)",
+        params![sha256_hex(&token), token_hash, system],
     )
         .map_err(db)?;
     Ok(token)
@@ -298,6 +298,15 @@ pub fn preview_lang(ledger: &Connection, token: &str) -> Option<crate::i18n::Lan
         )
         .ok()?;
     prefs["lang"].as_str().and_then(crate::i18n::Lang::parse)
+}
+
+/// The system whose pages a preview token shows.
+pub fn preview_system(ledger: &Connection, token: &str) -> String {
+    ledger
+        .query_row("SELECT system FROM preview_tokens WHERE token_hash = ?1", [sha256_hex(token)], |r| r.get::<_, Option<String>>(0))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| crate::systems::SITE.to_string())
 }
 
 /// The admin a preview token was made for, as an actor with the surfaces they have now.

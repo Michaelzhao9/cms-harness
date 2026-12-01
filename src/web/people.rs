@@ -12,10 +12,10 @@
 //! An admin with surfaces of their own has the page of each of theirs, and there every account of it. An editor
 //! has no such page: a surface's people are an admin's to look after.
 
+use super::Office;
 use super::content::{blocking, internal, shell, tool, Out};
 use super::session::AdminUser;
-use crate::{App, Shared};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
@@ -58,7 +58,7 @@ struct Desk {
 impl Desk {
     /// The desk, or `None` when there is no such page for this admin: no such surface, one with no people to look
     /// after, one that takes another's accounts, one that is not theirs, or an editor asking.
-    fn at(app: &App, user: &AdminUser, end: &str) -> Option<Desk> {
+    fn at(app: &Office, user: &AdminUser, end: &str) -> Option<Desk> {
         if user.role != "builder" {
             return None;
         }
@@ -66,7 +66,7 @@ impl Desk {
             return None;
         }
         let found = {
-            let conn = app.conn();
+            let conn = app.sys.conn();
             if end.is_empty() {
                 crate::members::login_enabled(&conn, true).then(|| json!({ "name": "", "title": "网站", "people_title": "会员" }))
             } else {
@@ -75,7 +75,7 @@ impl Desk {
         }?;
         let tags: Vec<String> = found["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(String::from)).collect();
         let targets = {
-            let conn = app.conn();
+            let conn = app.sys.conn();
             let mine = |name: &str| user.ends.as_ref().is_none_or(|m| m.iter().any(|x| x == name));
             let site = crate::members::login_enabled(&conn, true).then(|| (String::new(), "网站".to_string()));
             site.into_iter()
@@ -87,15 +87,15 @@ impl Desk {
     }
 
     /// The surface's accounts, matching `q` when there is one: (those shown, how many there are).
-    fn members(&self, app: &App, q: &str) -> Result<(Vec<Value>, i64), String> {
+    fn members(&self, app: &Office, q: &str) -> Result<(Vec<Value>, i64), String> {
         let list = tool(app, &self.as_whole, "list_members", json!({ "limit": SHOWN, "end": as_tool(&self.name), "query": q }))?;
         Ok((list["items"].as_array().cloned().unwrap_or_default(), list["total"].as_i64().unwrap_or(0)))
     }
 
     /// Account `id` when it is this surface's; any other is answered as nobody.
-    fn member(&self, app: &App, id: i64) -> Result<Value, String> {
+    fn member(&self, app: &Office, id: i64) -> Result<Value, String> {
         let nobody = || format!("没有编号为 {id} 的用户。");
-        let found = crate::members::any_by_id(&app.conn(), id).ok_or_else(nobody)?;
+        let found = crate::members::any_by_id(&app.sys.conn(), id).ok_or_else(nobody)?;
         if found["end"] != self.name.as_str() {
             return Err(nobody());
         }
@@ -105,7 +105,7 @@ impl Desk {
 
 /// The surface's page, or 404 when there is none for this admin. `q`: what the search box holds; `tag`: the one
 /// tag whose people alone are shown ("" for all).
-fn page(app: &App, user: &AdminUser, end: &str, q: &str, tag: &str, error: Option<String>, typed: Value) -> Result<Out, Out> {
+fn page(app: &Office, user: &AdminUser, end: &str, q: &str, tag: &str, error: Option<String>, typed: Value) -> Result<Out, Out> {
     let Some(desk) = Desk::at(app, user, end) else { return Err(Out::Fail(StatusCode::NOT_FOUND, NO_PAGE.into())) };
     let (members, total) = desk.members(app, q).map_err(internal)?;
     let tags = &desk.tags;
@@ -160,13 +160,13 @@ fn page(app: &App, user: &AdminUser, end: &str, q: &str, tag: &str, error: Optio
 type Asked = Query<HashMap<String, String>>;
 
 /// `GET /admin/e/<end>/people`.
-pub async fn list(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(end): Path<String>, Query(q): Asked) -> Response {
+pub async fn list(app: Office, Extension(user): Extension<AdminUser>, Path(end): Path<String>, Query(q): Asked) -> Response {
     let (tag, q) = (q.get("tag").cloned().unwrap_or_default(), q.get("q").cloned().unwrap_or_default());
     blocking(move || page(&app, &user, &end, q.trim(), &tag, None, Value::Null)).await
 }
 
 /// `GET /admin/people`: the site's.
-pub async fn site_list(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Asked) -> Response {
+pub async fn site_list(app: Office, Extension(user): Extension<AdminUser>, Query(q): Asked) -> Response {
     let (tag, q) = (q.get("tag").cloned().unwrap_or_default(), q.get("q").cloned().unwrap_or_default());
     blocking(move || page(&app, &user, "", q.trim(), &tag, None, Value::Null)).await
 }
@@ -180,7 +180,7 @@ fn one<'a>(f: &'a Posted, key: &str) -> &'a str {
 
 /// Runs `act` at the surface's desk for a form post that carries the admin's token, then shows the page again:
 /// with what went wrong and what was typed (never a password), or afresh.
-async fn posted(app: Shared, user: AdminUser, end: String, f: Posted, act: impl FnOnce(&App, &Desk, &Posted) -> Result<Value, String> + Send + 'static) -> Response {
+async fn posted(app: Office, user: AdminUser, end: String, f: Posted, act: impl FnOnce(&Office, &Desk, &Posted) -> Result<Value, String> + Send + 'static) -> Response {
     if let Err(s) = super::session::check_csrf(&user, one(&f, "csrf")) {
         return s.into_response();
     }
@@ -200,7 +200,7 @@ async fn posted(app: Shared, user: AdminUser, end: String, f: Posted, act: impl 
     .await
 }
 
-fn new_account(app: &App, desk: &Desk, f: &Posted) -> Result<Value, String> {
+fn new_account(app: &Office, desk: &Desk, f: &Posted) -> Result<Value, String> {
     let tags: Vec<&str> = f.iter().filter(|(k, _)| k == "tag").map(|(_, v)| v.as_str()).collect();
     // Checked before the account is made: an account is not left behind by tags that will not do.
     if tags.iter().any(|t| !desk.tags.iter().any(|a| a == *t)) {
@@ -213,7 +213,7 @@ fn new_account(app: &App, desk: &Desk, f: &Posted) -> Result<Value, String> {
     tool(app, &desk.as_whole, "set_member_tags", json!({ "id": made["id"], "end": desk.name, "tags": tags, "note": "后台设标签" }))
 }
 
-fn tag(app: &App, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
+fn tag(app: &Office, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
     let member = desk.member(app, id)?;
     let (tag, on) = (one(f, "tag"), one(f, "on") == "1");
     if !desk.tags.iter().any(|t| t == tag) {
@@ -226,13 +226,13 @@ fn tag(app: &App, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
     tool(app, &desk.as_whole, "set_member_tags", json!({ "id": id, "end": desk.name, "tags": now, "note": "后台设标签" }))
 }
 
-fn password(app: &App, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
+fn password(app: &Office, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
     desk.member(app, id)?;
     tool(app, &desk.as_whole, "set_member_password", json!({ "id": id, "password": one(f, "password"), "note": "后台换密码" }))
 }
 
 /// To another surface of this admin's (`to`; `""` is the site).
-fn move_to(app: &App, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
+fn move_to(app: &Office, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
     desk.member(app, id)?;
     let to = one(f, "to");
     if !desk.targets.iter().any(|(name, _)| name == to) {
@@ -241,7 +241,7 @@ fn move_to(app: &App, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String>
     tool(app, &desk.as_whole, "move_member", json!({ "id": id, "end": as_tool(to), "note": "后台把账号挪到别的端" }))
 }
 
-fn status(app: &App, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
+fn status(app: &Office, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
     desk.member(app, id)?;
     let to = if one(f, "status") == "active" { "active" } else { "disabled" };
     tool(app, &desk.as_whole, "set_member_status", json!({ "id": id, "status": to, "note": if to == "active" { "后台恢复会员" } else { "后台停用会员" } }))
@@ -249,7 +249,7 @@ fn status(app: &App, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> 
 
 /// The account's attributes as the page sends them, one by one: a name (`k`) and a value (`v`) each. What is sent
 /// is the whole set besides the tags: an attribute left out, or with its value cleared, goes.
-fn data(app: &App, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
+fn data(app: &Office, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
     let member = desk.member(app, id)?;
     let field = |name: &str| f.iter().filter(|(k, _)| k == name).map(|(_, v)| v.trim().to_string()).collect::<Vec<_>>();
     let mut patch = Map::new();
@@ -265,27 +265,27 @@ fn data(app: &App, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
 }
 
 /// `POST /admin/e/<end>/people`: a new account with the tags ticked.
-pub async fn create(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(end): Path<String>, axum::Form(f): axum::Form<Posted>) -> Response {
+pub async fn create(app: Office, Extension(user): Extension<AdminUser>, Path(end): Path<String>, axum::Form(f): axum::Form<Posted>) -> Response {
     posted(app, user, end, f, new_account).await
 }
 
 /// `POST /admin/people`: a new account of the site.
-pub async fn site_create(State(app): State<Shared>, Extension(user): Extension<AdminUser>, axum::Form(f): axum::Form<Posted>) -> Response {
+pub async fn site_create(app: Office, Extension(user): Extension<AdminUser>, axum::Form(f): axum::Form<Posted>) -> Response {
     posted(app, user, String::new(), f, new_account).await
 }
 
 /// `POST /admin/e/<end>/people/<id>/<what>` and `/admin/people/<id>/<what>`: one tag put on (`on=1`) or taken off,
 /// a new password, turned off or on again, its attributes.
-pub async fn act(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path((end, id, what)): Path<(String, i64, String)>, axum::Form(f): axum::Form<Posted>) -> Response {
+pub async fn act(app: Office, Extension(user): Extension<AdminUser>, Path((end, id, what)): Path<(String, i64, String)>, axum::Form(f): axum::Form<Posted>) -> Response {
     doing(app, user, end, id, what, f).await
 }
 
-pub async fn site_act(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path((id, what)): Path<(i64, String)>, axum::Form(f): axum::Form<Posted>) -> Response {
+pub async fn site_act(app: Office, Extension(user): Extension<AdminUser>, Path((id, what)): Path<(i64, String)>, axum::Form(f): axum::Form<Posted>) -> Response {
     doing(app, user, String::new(), id, what, f).await
 }
 
-async fn doing(app: Shared, user: AdminUser, end: String, id: i64, what: String, f: Posted) -> Response {
-    let step: fn(&App, &Desk, i64, &Posted) -> Result<Value, String> = match what.as_str() {
+async fn doing(app: Office, user: AdminUser, end: String, id: i64, what: String, f: Posted) -> Response {
+    let step: fn(&Office, &Desk, i64, &Posted) -> Result<Value, String> = match what.as_str() {
         "tags" => tag,
         "password" => password,
         "status" => status,

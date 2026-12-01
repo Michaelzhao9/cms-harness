@@ -4,10 +4,11 @@
 //! the rest: not its readings, not its traffic, not the shield, not the block list. It changes nothing else, and
 //! the page reads its numbers again every few seconds (`ops.js`).
 
+use super::Office;
 use super::content::{self, Out};
 use crate::auth::AdminUser;
-use crate::{shield, App, Shared};
-use axum::extract::{Query, Request, State};
+use crate::shield;
+use axum::extract::{Query, Request};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
@@ -33,7 +34,7 @@ fn whole(user: &AdminUser) -> Result<(), Out> {
     }
 }
 
-pub async fn page(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
+pub async fn page(app: Office, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
     content::blocking(move || {
         let whole = may(&user)?.is_none();
         let ctx = json!({ "error": content::said_error(&user, &q), "ops_v": *VERSION, "origin": app.origin, "whole": whole });
@@ -43,7 +44,7 @@ pub async fn page(State(app): State<Shared>, Extension(user): Extension<AdminUse
 }
 
 /// Everything the page draws, as it is now.
-pub async fn data(State(app): State<Shared>, Extension(user): Extension<AdminUser>) -> Response {
+pub async fn data(app: Office, Extension(user): Extension<AdminUser>) -> Response {
     let mut resp = content::blocking(move || {
         let all = snapshot(&app).map_err(content::internal)?;
         Ok(Out::Json(match may(&user)? {
@@ -60,41 +61,56 @@ pub async fn data(State(app): State<Shared>, Extension(user): Extension<AdminUse
     resp
 }
 
-fn snapshot(app: &App) -> Result<Value, String> {
+fn snapshot(app: &Office) -> Result<Value, String> {
     let now = Instant::now();
     let mut out = app.ops.snapshot(now);
-    let conn = app.read();
-    // Each surface as the builder named it, where it answers, and how many accounts it holds.
-    let listed = crate::ends::list(&conn, &app.name(&conn, false), &|n| crate::ends::url(app, n))?;
-    let mut people = std::collections::HashMap::new();
-    {
-        let fail = |e: crate::db::Error| format!("读取会员失败：{e}");
-        let mut st = conn.prepare("SELECT surface, count(*) FROM members GROUP BY surface").map_err(fail)?;
-        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(fail)? {
-            let (surface, n) = row.map_err(fail)?;
-            people.insert(surface, n);
+    // Each surface of every system as the builder named it, where it answers, and how many accounts it holds.
+    let (mut database_bytes, mut readers, mut cache_bytes, mut waiting) = (0u64, (0, 0, 0), 0, 0);
+    let mut engines = vec![];
+    for sys in app.systems() {
+        let conn = sys.read();
+        let listed = crate::ends::list(&conn, &app.name(&conn, false), &|n| crate::ends::url(app, n))?;
+        let mut people = std::collections::HashMap::new();
+        {
+            let fail = |e: crate::db::Error| format!("读取会员失败：{e}");
+            let mut st = conn.prepare("SELECT surface, count(*) FROM members GROUP BY surface").map_err(fail)?;
+            for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(fail)? {
+                let (surface, n) = row.map_err(fail)?;
+                people.insert(surface, n);
+            }
         }
-    }
-    for e in out["ends"].as_array_mut().into_iter().flatten() {
-        let name = e["name"].as_str().unwrap_or_default().to_string();
-        if let Some(l) = listed.as_array().into_iter().flatten().find(|l| l["name"] == name.as_str()) {
-            e["title"] = l["title"].clone();
-            e["url"] = if name.is_empty() { json!(app.origin) } else { l["url"].clone() };
-            e["enter"] = l["enter"].clone();
-            e["files"] = l["files"].clone();
-            e["pending"] = l["pending"].clone();
-            e["people"] = json!(people.get(&name).copied().unwrap_or(0));
+        for e in out["ends"].as_array_mut().into_iter().flatten() {
+            let name = e["name"].as_str().unwrap_or_default().to_string();
+            // The site itself (the empty name) is system `site`'s.
+            if name.is_empty() && sys.name != crate::systems::SITE {
+                continue;
+            }
+            if let Some(l) = listed.as_array().into_iter().flatten().find(|l| l["name"] == name.as_str()) {
+                e["title"] = l["title"].clone();
+                e["url"] = if name.is_empty() { json!(app.origin) } else { l["url"].clone() };
+                e["enter"] = l["enter"].clone();
+                e["files"] = l["files"].clone();
+                e["pending"] = l["pending"].clone();
+                e["people"] = json!(people.get(&name).copied().unwrap_or(0));
+                e["system"] = json!(sys.name);
+            }
         }
+        let (made, idle, most) = sys.readers();
+        readers = (readers.0 + made, readers.1 + idle, readers.2 + most);
+        database_bytes += conn.path().filter(|p| !p.is_empty()).and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len());
+        engines.push(if conn.server().is_some() { "Postgres" } else { "SQLite" });
+        cache_bytes += sys.cache.bytes();
+        waiting += sys.service_waits.load(std::sync::atomic::Ordering::Relaxed);
     }
-    let (made, idle, most) = app.readers();
-    let file = conn.path().filter(|p| !p.is_empty());
+    engines.dedup();
+    let (made, idle, most) = readers;
     out["server"] = json!({
         "connections": crate::serve::CONNECTIONS.load(std::sync::atomic::Ordering::Relaxed),
-        "database": if conn.server().is_some() { "Postgres" } else { "SQLite" },
-        "database_bytes": file.and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()),
+        "database": engines.join(" · "),
+        "database_bytes": (database_bytes > 0).then_some(database_bytes),
         "readers": { "open": made, "busy": made.saturating_sub(idle), "most": most },
-        "cache_bytes": app.cache.bytes(),
-        "waiting": app.service_waits.load(std::sync::atomic::Ordering::Relaxed),
+        "cache_bytes": cache_bytes,
+        "waiting": waiting,
         "channels": app.channels.lock().unwrap_or_else(|e| e.into_inner()).len(),
         "https": app.secure_cookies,
         "origin": app.origin,
@@ -109,7 +125,7 @@ fn snapshot(app: &App) -> Result<Value, String> {
 }
 
 /// Puts an address on the block list or takes it off (`on`: `1` or `0`).
-pub async fn block(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn block(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),

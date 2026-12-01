@@ -4,12 +4,13 @@
 //! as the logged-in admin, so the tool's checks apply and a draft results. What a tool refuses is said back with
 //! fields called what people call them.
 
+use super::Office;
 use super::content::{self, blocking, internal, Out, Posted};
 use super::session::AdminUser;
 use super::simple::{failed, named};
 use crate::schema::{CollectionDef, FieldDef, FieldType};
-use crate::{changes, Shared};
-use axum::extract::{Path, Query, Request, State};
+use crate::changes;
+use axum::extract::{Path, Query, Request};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
@@ -30,7 +31,7 @@ pub(super) fn plain(def: &CollectionDef, now: &FieldDef, said: &str) -> String {
 /// from (`target`), one or several (`many`), whether it must be filled in (`required`) and may not repeat
 /// (`unique`), and what a new record starts with (`default`). `was` is the field as it stands, when it exists:
 /// what the form leaves out of `kind` and `target` stays as it was.
-pub(super) fn typed(app: &crate::App, posted: &Posted, name: &str, title: &str, was: Option<&FieldDef>) -> Result<FieldDef, String> {
+pub(super) fn typed(app: &Office, posted: &Posted, name: &str, title: &str, was: Option<&FieldDef>) -> Result<FieldDef, String> {
     use FieldType::*;
     let kind = match (posted.one("kind"), was) {
         ("", Some(f)) => f.kind,
@@ -46,7 +47,7 @@ pub(super) fn typed(app: &crate::App, posted: &Posted, name: &str, title: &str, 
     let target = match kind {
         Relation => {
             let t = Some(posted.one("target").trim()).filter(|t| !t.is_empty()).or(was.and_then(|f| f.target.as_deref())).unwrap_or_default();
-            if !crate::schema::valid_name(t) || changes::collection_view(&app.conn(), t)?.is_none() {
+            if !crate::schema::valid_name(t) || changes::collection_view(&app.sys.conn(), t)?.is_none() {
                 return Err("选一下它连到哪种内容。".into());
             }
             Some(t.to_string())
@@ -86,7 +87,7 @@ pub(super) fn typed(app: &crate::App, posted: &Posted, name: &str, title: &str, 
 
 /// `POST /admin/c/<name>/field/<field>`: changes one field: its title, what it holds, and the rest `typed` reads.
 /// Records that cannot follow a change of what it holds keep the field as it was: the tool says which.
-pub async fn field_change(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path((name, field)): Path<(String, String)>, req: Request) -> Response {
+pub async fn field_change(app: Office, Extension(user): Extension<AdminUser>, Path((name, field)): Path<(String, String)>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -119,7 +120,7 @@ fn agreed(posted: &Posted, q: &[(String, String)], n: i64) -> bool {
 
 /// `POST /admin/c/<name>/field/<field>/delete`: takes a field away. When records hold something in it the page
 /// asks first, saying how many; the answer names that number, so one that changed meanwhile is asked again.
-pub async fn field_delete(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path((name, field)): Path<(String, String)>, Query(q): Query<Vec<(String, String)>>, req: Request) -> Response {
+pub async fn field_delete(app: Office, Extension(user): Extension<AdminUser>, Path((name, field)): Path<(String, String)>, Query(q): Query<Vec<(String, String)>>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -131,7 +132,7 @@ pub async fn field_delete(State(app): State<Shared>, Extension(user): Extension<
         if def.fields.len() == 1 {
             return Ok(failed(&user, &back, "这是最后一个字段：一种内容至少要有一个字段。整个都不要了的话，可以删掉这种内容。"));
         }
-        let held = changes::affected_by_removal(&app.conn(), &name, std::slice::from_ref(&field)).map_err(internal)?;
+        let held = changes::affected_by_removal(&app.sys.conn(), &name, std::slice::from_ref(&field)).map_err(internal)?;
         if held > 0 && !agreed(&posted, &q, held) {
             let ctx = json!({
                 "heading": format!("删除字段“{}”？", f.title),
@@ -156,7 +157,7 @@ pub async fn field_delete(State(app): State<Shared>, Extension(user): Extension<
 
 /// `POST /admin/c/<name>/fields/order`: the order forms and lists show the fields in. Either one field moved one
 /// place (`field`, and `dir` of `up` or `down`), or the whole order (`order`, names with commas between).
-pub async fn fields_order(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(name): Path<String>, req: Request) -> Response {
+pub async fn fields_order(app: Office, Extension(user): Extension<AdminUser>, Path(name): Path<String>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -197,7 +198,7 @@ pub async fn fields_order(State(app): State<Shared>, Extension(user): Extension<
 
 /// `POST /admin/c/<name>/delete`: takes a kind of content away. The page always asks first, saying how many
 /// records it holds and what becomes of them; the answer names that number.
-pub async fn collection_delete(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(name): Path<String>, Query(q): Query<Vec<(String, String)>>, req: Request) -> Response {
+pub async fn collection_delete(app: Office, Extension(user): Extension<AdminUser>, Path(name): Path<String>, Query(q): Query<Vec<(String, String)>>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -206,7 +207,7 @@ pub async fn collection_delete(State(app): State<Shared>, Extension(user): Exten
         let back = format!("/admin/c/{name}");
         let def = content::collection(&app, &name)?;
         let (count, status) = {
-            let conn = app.conn();
+            let conn = app.sys.conn();
             (changes::record_count(&conn, &name).map_err(internal)?, changes::collection_status(&conn, &name).map_err(internal)?)
         };
         if !agreed(&posted, &q, count) {
@@ -246,7 +247,7 @@ const CHANGE: [&str; 3] = ["none", "owner", "members"];
 
 /// `POST /admin/c/<name>/access`: who may read the records on the site, add one from it, change one and remove
 /// one (`read`, `create`, `update`, `delete`), each one of a few choices or `keep`.
-pub async fn access(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(name): Path<String>, req: Request) -> Response {
+pub async fn access(app: Office, Extension(user): Extension<AdminUser>, Path(name): Path<String>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -267,7 +268,7 @@ pub async fn access(State(app): State<Shared>, Extension(user): Extension<AdminU
             }
         }
         // A choice that names members needs member accounts: turned on with it, as a surface's door does.
-        if members && !crate::members::login_enabled(&app.conn(), true) {
+        if members && !crate::members::login_enabled(&app.sys.conn(), true) {
             if let Err(e) = content::tool(&app, &user, "set_member_login", json!({ "enabled": true, "note": NOTE })) {
                 return Ok(failed(&user, &back, &e));
             }

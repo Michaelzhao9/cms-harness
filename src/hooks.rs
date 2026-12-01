@@ -5,7 +5,8 @@
 //! nobody. `deliver_due` sends what waits, one message a round for each destination, and never to an address
 //! inside the private network. Only a builder adds a destination, in Settings: no tool does.
 
-use crate::{App, Shared};
+use crate::{Shared, System};
+use std::sync::Arc;
 use base64::Engine;
 use crate::db::{params, Connection};
 use serde_json::{json, Value};
@@ -482,11 +483,11 @@ pub async fn deliver_due(app: &Shared) -> usize {
     n
 }
 
-/// Send a test: one message to one destination, now.
-pub async fn test(app: &Shared, id: i64) -> Result<(), String> {
-    let a = app.clone();
+/// Send a test: one message to one destination of system `sys`, now.
+pub async fn test(app: &Shared, sys: &Arc<System>, id: i64) -> Result<(), String> {
+    let (a, s) = (app.clone(), sys.clone());
     let read = tokio::task::spawn_blocking(move || {
-        let conn = a.conn();
+        let conn = s.conn();
         let row = conn.query_row("SELECT kind, url, secret, url_sealed, secret_sealed FROM hooks WHERE id = ?1", [id], |r| Ok((r.get::<_, String>(0)?, opened(r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))));
         row.map(|r| (r, a.name(&conn, false))).map_err(|_| "没有这个去处，可能已经删掉了。".to_string())
     });
@@ -495,8 +496,8 @@ pub async fn test(app: &Shared, id: i64) -> Result<(), String> {
         Some(url) => post(&kind, &url, message(&url, secret.as_deref(), &site, "test", "这是一条测试消息：通知已经接通。", &json!({}), now())).await,
         None => Err(lost()),
     };
-    let (a, kept) = (app.clone(), sent.clone());
-    let _ = tokio::task::spawn_blocking(move || mark(&a.conn(), id, &kept)).await;
+    let (s, kept) = (sys.clone(), sent.clone());
+    let _ = tokio::task::spawn_blocking(move || mark(&s.conn(), id, &kept)).await;
     sent
 }
 
@@ -509,9 +510,9 @@ pub async fn run(app: Shared) {
     }
 }
 
-/// The settings page's part: the destinations and the events to choose from.
-pub fn section(app: &App) -> Value {
-    json!({ "list": list(&app.conn()), "events": EVENTS.map(|(k, name)| json!({ "key": k, "name": name, "on": matches!(k, "submit" | "publish" | "timer" | "publish_request" | "routine" | "upgrade") })) })
+/// The settings page's part: system `sys`'s destinations and the events to choose from.
+pub fn section(sys: &System) -> Value {
+    json!({ "list": list(&sys.conn()), "events": EVENTS.map(|(k, name)| json!({ "key": k, "name": name, "on": matches!(k, "submit" | "publish" | "timer" | "publish_request" | "routine" | "upgrade") })) })
 }
 
 #[cfg(test)]

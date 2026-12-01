@@ -608,7 +608,7 @@ async fn a_database_moved_without_the_servers_key_asks_for_each_secret_again() {
     assert_eq!((listed["host"].as_str(), listed["last_ok"].as_bool()), (Some(""), Some(false)));
     assert!(listed["last_note"].as_str().unwrap().contains("再加一次"), "{listed}");
     assert!(english(listed["last_note"].as_str().unwrap()).contains("add it again"), "{listed}");
-    assert!(hooks::test(&app, hook).await.unwrap_err().contains("再加一次"));
+    assert!(hooks::test(&app, &app.site(), hook).await.unwrap_err().contains("再加一次"));
     hooks::fire(&app.conn(), "publish", "发布了", json!({}));
     assert_eq!(hooks::deliver_due(&app).await, 1);
     let note: String = app.conn().query_row("SELECT last_note FROM hooks WHERE id = ?1", [hook], |r| r.get(0)).unwrap();

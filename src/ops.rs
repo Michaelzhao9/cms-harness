@@ -381,7 +381,7 @@ pub async fn run(app: crate::Shared) {
         n = n.wrapping_add(1);
         let _ = tokio::task::spawn_blocking(move || {
             if names {
-                a.ops.surfaces(crate::ends::load(&a.read(), false).into_iter().map(|e| e.name).collect());
+                a.ops.surfaces(a.systems().iter().flat_map(|s| crate::ends::load(&s.read(), false)).map(|e| e.name).collect());
             }
             a.ops.sample(&a.data_dir, Instant::now());
         })

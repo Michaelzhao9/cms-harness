@@ -103,7 +103,7 @@ pub fn plan(app: &App, host: &str, method: &Method, path: &str, query: Option<&s
         // The admin's own address, or a language's, may be a subdomain of the site too.
         let bare = host.split(':').next().unwrap_or_default();
         let theirs = app.admin_address().is_some_and(|a| host_key(&a) == host)
-            || crate::langs::load(&app.read(), false).is_some_and(|l| l.list.iter().any(|l| l.domain.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(bare))));
+            || crate::langs::load(&app.site().read(), false).is_some_and(|l| l.list.iter().any(|l| l.domain.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(bare))));
         return match (theirs, name) {
             (true, _) => Plan::Stay,
             (false, "www") => Plan::Redirect(format!("{}{path}{q}", app.origin)),
@@ -169,7 +169,7 @@ pub fn language_origin(app: &App, host: &str) -> Option<String> {
         return None;
     }
     let name = here.split(':').next().unwrap_or_default();
-    let langs = crate::langs::load(&app.read(), false)?;
+    let langs = crate::langs::load(&app.site().read(), false)?;
     let theirs = langs.list.iter().any(|l| l.domain.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(name)));
     theirs.then(|| format!("{}://{here}", app.origin.split_once("://").map_or("http", |(scheme, _)| scheme)))
 }
@@ -240,7 +240,7 @@ pub fn route(app: &App, admin: Option<String>, subdomains: bool, req: &Request) 
 
 /// `POST /admin/settings/subdomains`: `mode=on` (each surface on its own subdomain) or `mode=off`. Builders only. On is saved only
 /// once a name made up under the site's host resolves to where the site does: the wildcard record is there.
-pub async fn subdomains_switch(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn subdomains_switch(app: super::Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -333,7 +333,7 @@ async fn reaches_us(app: &App, origin: &str) -> Result<(), String> {
 
 /// `POST /admin/settings/address`: `mode=same`, or `mode=separate` with `admin_origin`. Builders only.
 /// separate is saved only after the new address answers the ping. The old address keeps answering for `GRACE`.
-pub async fn switch(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn switch(app: super::Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -381,7 +381,7 @@ pub fn section(app: &App, typed: Option<String>) -> serde_json::Value {
         let scheme = app.origin.split_once("://").map_or("https", |(s, _)| s);
         format!("{scheme}://admin.{}", site.strip_prefix("www.").unwrap_or(&site))
     });
-    let ends = crate::ends::load(&app.read(), false);
+    let ends = crate::ends::load(&app.site().read(), false);
     let example = ends.first().map_or("teacher", |e| e.name.as_str()).to_string();
     serde_json::json!({
         "site": app.origin,

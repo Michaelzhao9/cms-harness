@@ -8,6 +8,7 @@
 //! and restore are the top admin's alone. An account with surfaces of its own is given its two personal rows,
 //! an admin also the editors row, and no word of the rest.
 
+use super::Office;
 use super::admin::MARKS;
 use super::content::{self, Out, Posted};
 use super::session::{self, AdminUser};
@@ -34,7 +35,7 @@ const TOP_HAS_ALL: &str = "最高管理员管理整个环境，不能只分给�
 
 /// The chat model section: the environment's setting (read-only) or what a builder saved, the services to pick
 /// from, and the models a detect found. The key is never read into the page, only whether one is saved.
-fn model_section(app: &App, form: &ModelForm, builder: bool) -> Value {
+fn model_section(app: &Office, form: &ModelForm, builder: bool) -> Value {
     let provider = |p: llm::Provider| if p == llm::Provider::Anthropic { "Anthropic" } else { "兼容 OpenAI 的接口" };
     if let Some(env) = app.env_model.get() {
         return json!({ "env": { "provider": provider(env.provider), "model": env.model, "base_url": env.base_url, "key_set": env.api_key.is_some() } });
@@ -61,7 +62,7 @@ fn model_section(app: &App, form: &ModelForm, builder: bool) -> Value {
 /// (the callback is always `127.0.0.1`, on whichever computer the browser runs).
 // ponytail: decided by the address the server was started with. A local server whose admin lives on another
 // address of its own still comes back here, signed in, and shows the sign-in page first.
-fn chatgpt_returns_here(app: &App) -> Option<String> {
+fn chatgpt_returns_here(app: &Office) -> Option<String> {
     let origin = reqwest::Url::parse(&app.origin).ok()?;
     let local = origin.scheme() == "http" && matches!(origin.host_str()?, "127.0.0.1" | "localhost");
     local.then(|| format!("http://127.0.0.1:{}{}", origin.port_or_known_default().unwrap_or(80), chatgpt::CALLBACK))
@@ -69,7 +70,7 @@ fn chatgpt_returns_here(app: &App) -> Option<String> {
 
 /// The ChatGPT sign-in as the model section shows it: who is signed in, or the link that starts one. The link is
 /// the same one for as long as its attempt is young, so the page can be opened again while the person is away.
-fn chatgpt_section(app: &App, builder: bool) -> Value {
+fn chatgpt_section(app: &Office, builder: bool) -> Value {
     let login = chatgpt::load(&app.data_dir);
     let here = chatgpt_returns_here(app);
     let url = (builder && !login.signed_in() && app.env_model.get().is_none())
@@ -100,7 +101,7 @@ struct ModelForm {
     models: Option<Vec<llm::ModelInfo>>,
 }
 
-fn skill_list(app: &App) -> Vec<Value> {
+fn skill_list(app: &Office) -> Vec<Value> {
     skills::list(&app.ledger().read())
         .unwrap_or_default()
         .into_iter()
@@ -110,7 +111,7 @@ fn skill_list(app: &App) -> Vec<Value> {
 }
 
 /// The admin's own default chat size (the Appearance choice), not this session's.
-fn chat_default(app: &App, user: &AdminUser) -> String {
+fn chat_default(app: &Office, user: &AdminUser) -> String {
     app.ledger()
         .read()
         .query_row("SELECT json_extract(prefs, '$.chat') FROM admins WHERE id = ?1", [user.id], |r| r.get::<_, Option<String>>(0))
@@ -184,8 +185,8 @@ fn managed(ledger: &crate::db::Connection, user: &AdminUser, id: i64) -> Result<
 
 /// The accounts row of the page, for an admin: the accounts they see (the top admin all of them, an admin the
 /// editors they manage) and the surfaces they may give.
-fn accounts_section(app: &App, user: &AdminUser) -> Result<(Vec<Value>, Vec<Value>), Out> {
-    let all = surfaces(&app.read());
+fn accounts_section(app: &Office, user: &AdminUser) -> Result<(Vec<Value>, Vec<Value>), Out> {
+    let all = surfaces(&app.sys.read());
     let ledger = app.ledger().read();
     let mut stmt = ledger.prepare("SELECT id, email, role, top, ends FROM admins ORDER BY id").map_err(db)?;
     let rows: Vec<Account> = stmt.query_map([], Account::read).map_err(db)?.collect::<crate::db::Result<_>>().map_err(db)?;
@@ -302,8 +303,8 @@ fn at_row(out: Result<Out, Out>, row: Option<&'static str>) -> Result<Out, Out> 
     out.map(open).map_err(open)
 }
 
-fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> {
-    let nav = super::admin::nav(&app.conn(), user, "settings", !crate::media::list(app).is_empty());
+fn settings_page(app: &Office, user: &AdminUser, extra: Extra) -> Result<Out, Out> {
+    let nav = super::admin::nav(&app.sys.conn(), user, "settings", !crate::media::list(&app.sys).is_empty());
     let status = if extra.error.is_some() { StatusCode::BAD_REQUEST } else { StatusCode::OK };
     // What every account is given: its own look and its own account.
     let mut ctx = json!({
@@ -373,11 +374,11 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
         "site_name_draft": site["name"]["value"].as_str().unwrap_or_default(),
         "name_status": site["name"]["status"],
         // Where messages go is the builder's to see: an address is a way into someone's group.
-        "hooks": if builder { crate::hooks::section(app) } else { Value::Null },
+        "hooks": if builder { crate::hooks::section(&app.sys) } else { Value::Null },
         // Which chat apps reach the assistant, and as whom.
         "channels": if builder { super::channels::section(app, user) } else { Value::Null },
         // As are the services functions may call: what they are and where, never their keys.
-        "services": if builder { crate::services::section(app) } else { Value::Null },
+        "services": if builder { crate::services::section(&app.sys) } else { Value::Null },
         "database": if builder { database_section(app) } else { Value::Null },
     });
     if let (Some(all), Value::Object(more)) = (ctx.as_object_mut(), whole) {
@@ -388,8 +389,8 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
 
 /// Which database the environment is on: SQLite and its file with its size, or Postgres and where it is. The
 /// address's user and password are in neither.
-fn database_section(app: &App) -> Value {
-    let conn = app.conn();
+fn database_section(app: &Office) -> Value {
+    let conn = app.sys.conn();
     if let Some(place) = conn.server() {
         return json!({ "engine": "Postgres", "place": place });
     }
@@ -401,30 +402,30 @@ fn database_section(app: &App) -> Value {
     json!({ "engine": "SQLite", "place": file, "size": size })
 }
 
-fn refused(app: &App, user: &AdminUser, error: String) -> Result<Out, Out> {
+fn refused(app: &Office, user: &AdminUser, error: String) -> Result<Out, Out> {
     settings_page(app, user, Extra { error: Some(error), ..Default::default() })
 }
 
 /// The Address form refused, with what was typed.
-pub(super) fn address_refused(app: &App, user: &AdminUser, error: String, typed: String) -> Result<Out, Out> {
+pub(super) fn address_refused(app: &Office, user: &AdminUser, error: String, typed: String) -> Result<Out, Out> {
     settings_page(app, user, Extra { error: Some(error), address: Some(typed), open: Some("s-address"), ..Default::default() })
 }
 
 /// The page after a switch, shown right here: the next request on this address may already be redirected.
-pub(super) fn address_saved(app: &App, user: &AdminUser) -> Result<Out, Out> {
+pub(super) fn address_saved(app: &Office, user: &AdminUser) -> Result<Out, Out> {
     settings_page(app, user, Extra { saved: "address".into(), ..Default::default() })
 }
 
 /// A chat-app form refused: nothing typed is put back, a token least of all.
-pub(super) fn channels_refused(app: &App, user: &AdminUser, error: String) -> Result<Out, Out> {
+pub(super) fn channels_refused(app: &Office, user: &AdminUser, error: String) -> Result<Out, Out> {
     settings_page(app, user, Extra { error: Some(error), open: Some("s-channels"), ..Default::default() })
 }
 
-pub(super) fn subdomains_saved(app: &App, user: &AdminUser) -> Result<Out, Out> {
+pub(super) fn subdomains_saved(app: &Office, user: &AdminUser) -> Result<Out, Out> {
     settings_page(app, user, Extra { saved: "subdomains".into(), ..Default::default() })
 }
 
-pub async fn page(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
+pub async fn page(app: Office, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
     let saved = q.into_iter().find(|(k, _)| k == "saved").map(|(_, v)| v).unwrap_or_default();
     // A ChatGPT sign-in that came back by itself and failed says why here, once.
     let error = if saved == "chatgpt-failed" && user.whole() { app.chatgpt.lock().unwrap_or_else(|e| e.into_inner()).failed.take() } else { None };
@@ -432,7 +433,7 @@ pub async fn page(State(app): State<Shared>, Extension(user): Extension<AdminUse
 }
 
 /// Reads and checks the form, then the role, then runs `f`. Every answer is `no-store`: some carry a secret.
-async fn handle(app: Shared, user: AdminUser, req: Request, builder_only: bool, f: impl FnOnce(&App, &AdminUser, Posted) -> Result<Out, Out> + Send + 'static) -> Response {
+async fn handle(app: Office, user: AdminUser, req: Request, builder_only: bool, f: impl FnOnce(&Office, &AdminUser, Posted) -> Result<Out, Out> + Send + 'static) -> Response {
     let row = row_of(req.uri().path());
     // Before the body is read: a restore may be a gigabyte, and an editor's is not held in memory to be refused.
     if builder_only && user.role != "builder" {
@@ -447,7 +448,7 @@ async fn handle(app: Shared, user: AdminUser, req: Request, builder_only: bool, 
     resp
 }
 
-pub async fn create_key(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn create_key(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     handle(app, user, req, true, |app, user, posted| {
         let name = posted.one("name").trim().to_string();
         if name.is_empty() {
@@ -474,7 +475,7 @@ pub async fn create_key(State(app): State<Shared>, Extension(user): Extension<Ad
     .await
 }
 
-pub async fn revoke_key(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
+pub async fn revoke_key(app: Office, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
     handle(app, user, req, true, move |app, user, posted| {
         if posted.one("confirm") != "1" {
             let name: String = app.ledger().read().query_row("SELECT name FROM api_keys WHERE id = ?1", [id], |r| r.get(0)).unwrap_or_else(|_| format!("密钥 {id}"));
@@ -487,10 +488,12 @@ pub async fn revoke_key(State(app): State<Shared>, Extension(user): Extension<Ad
             });
             return Ok(Out::Page(StatusCode::OK, "confirm.html", content::shell(app, user, "settings", ctx)));
         }
-        // The site's writer first, then the ledger's (`App::ledger`).
-        let site = app.conn();
-        let done = auth::revoke_key(&app.ledger().conn(), &site, id);
-        drop(site);
+        // What it left waiting in each system goes with it: each system's writer first, then the ledger's
+        // (`App::ledger`).
+        let done = app.systems().iter().try_for_each(|sys| {
+            let conn = sys.conn();
+            auth::revoke_key(&app.ledger().conn(), &conn, id)
+        });
         match done {
             Ok(()) => Ok(Out::Go("/admin/settings".into())),
             Err(e) => refused(app, user, e),
@@ -499,7 +502,7 @@ pub async fn revoke_key(State(app): State<Shared>, Extension(user): Extension<Ad
     .await
 }
 
-pub async fn save_notes(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn save_notes(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     handle(app, user, req, false, |app, user, posted| {
         let text = posted.one("text").replace("\r\n", "\n");
         match content::tool(app, user, "set_site_notes", json!({ "text": text, "note": posted.note(NOTES_NOTE) })) {
@@ -510,7 +513,7 @@ pub async fn save_notes(State(app): State<Shared>, Extension(user): Extension<Ad
     .await
 }
 
-pub async fn save_name(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn save_name(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     handle(app, user, req, false, |app, user, posted| {
         let name = posted.one("name").trim().to_string();
         match content::tool(app, user, "set_site_settings", json!({ "name": name, "note": "后台修改站点名称" })) {
@@ -521,7 +524,7 @@ pub async fn save_name(State(app): State<Shared>, Extension(user): Extension<Adm
     .await
 }
 
-pub async fn change_password(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn change_password(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     handle(app, user, req, false, |app, user, posted| {
         let done = {
             let ledger = app.ledger().conn();
@@ -563,7 +566,7 @@ fn under_way<'a>(app: &'a App, ledger: &'a crate::db::Connection, id: i64) -> im
 
 /// `POST /admin/settings/admins`: a new account. The top admin makes admins and editors; an admin makes editors,
 /// with surfaces they have themselves.
-pub async fn add_admin(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn add_admin(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     if let Some(no) = not_admin(&user) {
         return no;
     }
@@ -579,7 +582,7 @@ pub async fn add_admin(State(app): State<Shared>, Extension(user): Extension<Adm
             // A form that says nothing of surfaces adds an account for the whole environment, from one who has it
             // to give. What it does say is read before the account is made: a refused choice makes nobody. (Read
             // before the ledger's writer is taken: a system's is never waited for while holding it.)
-            let ends = if posted.one("reach").is_empty() && user.whole() { Ok(None) } else { chosen(&app.read(), user, &posted) };
+            let ends = if posted.one("reach").is_empty() && user.whole() { Ok(None) } else { chosen(&app.sys.read(), user, &posted) };
             let ledger = app.ledger().conn();
             let exists = ledger.query_row("SELECT 1 FROM admins WHERE lower(email) = ?1", [&email], |_| Ok(())).optional().map_err(db)?.is_some();
             match ends {
@@ -603,7 +606,7 @@ pub async fn add_admin(State(app): State<Shared>, Extension(user): Extension<Adm
     .await
 }
 
-pub async fn reset_admin(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
+pub async fn reset_admin(app: Office, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
     if let Some(no) = not_admin(&user) {
         return no;
     }
@@ -641,13 +644,13 @@ fn about_the_top(ledger: &crate::db::Connection, user: &AdminUser, id: i64, said
 }
 
 /// `POST /admin/settings/admins/<id>/ends`: the surfaces an account manages, or the whole environment again.
-pub async fn set_admin_ends(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
+pub async fn set_admin_ends(app: Office, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
     if let Some(no) = not_admin(&user) {
         return no;
     }
     handle(app, user, req, false, move |app, user, posted| {
         let done = {
-            let picked = chosen(&app.read(), user, &posted);
+            let picked = chosen(&app.sys.read(), user, &posted);
             let ledger = app.ledger().conn();
             match (about_the_top(&ledger, user, id, TOP_HAS_ALL)?, managed(&ledger, user, id)?) {
                 (Some(top), _) => Err(top),
@@ -677,7 +680,7 @@ pub async fn set_admin_ends(State(app): State<Shared>, Extension(user): Extensio
 }
 
 /// `POST /admin/settings/admins/<id>/role`: an editor made an admin, or an admin an editor. The top admin's alone.
-pub async fn set_admin_role(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
+pub async fn set_admin_role(app: Office, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
     if !user.top {
         return (StatusCode::FORBIDDEN, TOP_ONLY).into_response();
     }
@@ -703,7 +706,7 @@ pub async fn set_admin_role(State(app): State<Shared>, Extension(user): Extensio
     .await
 }
 
-pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
+pub async fn remove_admin(app: Office, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
     if let Some(no) = not_admin(&user) {
         return no;
     }
@@ -760,7 +763,7 @@ pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<
     .await
 }
 
-pub async fn appearance(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn appearance(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -793,7 +796,7 @@ pub async fn appearance(State(app): State<Shared>, Extension(user): Extension<Ad
 
 /// The form's service, address and key as settings for the model client. A saved key is only reused for the
 /// address it was saved with, so a changed address cannot carry it elsewhere.
-fn form_settings(app: &App, posted: &Posted) -> Result<(String, llm::Settings), String> {
+fn form_settings(app: &Office, posted: &Posted) -> Result<(String, llm::Settings), String> {
     let id = posted.one("preset");
     let p = llm::preset(id).ok_or("不认识这个模型服务。")?;
     let base_url = Some(posted.one("base_url").trim()).filter(|u| !u.is_empty()).unwrap_or(p.base_url).trim_end_matches('/').to_string();
@@ -815,7 +818,7 @@ fn posted_form(posted: &Posted) -> ModelForm {
     ModelForm { preset: Some(posted.one("preset").to_string()), base_url: Some(posted.one("base_url").trim().to_string()), models: None }
 }
 
-pub async fn save_model(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn save_model(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     handle(app, user, req, true, |app, user, posted| {
         let refuse = |error: String| settings_page(app, user, Extra { error: Some(error), model: posted_form(&posted), ..Default::default() });
         if app.env_model.get().is_some() {
@@ -842,7 +845,7 @@ pub async fn save_model(State(app): State<Shared>, Extension(user): Extension<Ad
 }
 
 /// Asks the service which models the key can use and shows them to pick from. Spends the key, so builders only.
-pub async fn detect_models(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn detect_models(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -912,12 +915,12 @@ fn chatgpt_saved(first: bool) -> &'static str {
 /// `GET /auth/callback`: where OpenAI sends the browser back when it runs on this server's own computer. Open to
 /// anyone, as a callback is, and worth nothing without the `state` of the attempt a builder started; any other
 /// request for this address is the site's.
-pub async fn chatgpt_callback(State(app): State<Shared>, req: Request) -> Response {
+pub async fn chatgpt_callback(app: Office, req: Request) -> Response {
     let cb = chatgpt::Callback::pasted(req.uri().query().unwrap_or_default());
     if !app.chatgpt.lock().unwrap_or_else(|e| e.into_inner()).pending.as_ref().is_some_and(|p| p.is(&cb.state)) {
-        return super::site::serve(State(app), req).await;
+        return super::site::serve(State(app.app.clone()), req).await;
     }
-    let to = match chatgpt_done(&app, cb).await {
+    let to = match chatgpt_done(&app.app, cb).await {
         Ok(first) => chatgpt_saved(first).to_string(),
         Err(e) => {
             app.chatgpt.lock().unwrap_or_else(|e| e.into_inner()).failed = Some(e);
@@ -931,7 +934,7 @@ pub async fn chatgpt_callback(State(app): State<Shared>, req: Request) -> Respon
 }
 
 /// The form's check, the builder's role, then `f`: the ChatGPT forms' work waits on OpenAI, so it is not `handle`'s.
-async fn chatgpt_form<F: std::future::Future<Output = Result<String, String>>>(app: Shared, user: AdminUser, req: Request, f: impl FnOnce(Shared, Posted) -> F) -> Response {
+async fn chatgpt_form<F: std::future::Future<Output = Result<String, String>>>(app: Office, user: AdminUser, req: Request, f: impl FnOnce(Shared, Posted) -> F) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -939,7 +942,7 @@ async fn chatgpt_form<F: std::future::Future<Output = Result<String, String>>>(a
     if user.role != "builder" {
         return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有管理员可以改这项设置。", user.email)).into_response();
     }
-    let done = if app.env_model.get().is_some() { Err(ENV_MODEL.to_string()) } else { f(app.clone(), posted).await };
+    let done = if app.env_model.get().is_some() { Err(ENV_MODEL.to_string()) } else { f(app.app.clone(), posted).await };
     let mut resp = content::blocking(move || match done {
         Ok(to) => Ok(Out::Go(to)),
         Err(e) => settings_page(&app, &user, Extra { error: Some(e), open: Some("s-model"), model: ModelForm { preset: Some("chatgpt".into()), ..Default::default() }, ..Default::default() }),
@@ -950,7 +953,7 @@ async fn chatgpt_form<F: std::future::Future<Output = Result<String, String>>>(a
 }
 
 /// The address the browser stopped at, pasted in: how a sign-in comes back to a server on another computer.
-pub async fn chatgpt_finish(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn chatgpt_finish(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     chatgpt_form(app, user, req, |app, posted| async move {
         let pasted = posted.one("pasted").trim().to_string();
         if pasted.is_empty() {
@@ -961,7 +964,7 @@ pub async fn chatgpt_finish(State(app): State<Shared>, Extension(user): Extensio
     .await
 }
 
-pub async fn chatgpt_sign_out(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn chatgpt_sign_out(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     chatgpt_form(app, user, req, |app, _| async move {
         let confirmed = chatgpt::sign_out(&app.data_dir).await?;
         Ok(format!("/admin/settings?saved={}#s-model", if confirmed { "chatgpt-out" } else { "chatgpt-out-unsure" }))
@@ -970,7 +973,7 @@ pub async fn chatgpt_sign_out(State(app): State<Shared>, Extension(user): Extens
 }
 
 /// Forgets the account, so the next sign-in can be with another one.
-pub async fn chatgpt_forget(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn chatgpt_forget(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     chatgpt_form(app, user, req, |app, _| async move {
         chatgpt::forget(&app.data_dir)?;
         app.chatgpt.lock().unwrap_or_else(|e| e.into_inner()).pending = None;
@@ -982,7 +985,7 @@ pub async fn chatgpt_forget(State(app): State<Shared>, Extension(user): Extensio
 // ---- skills ----
 
 /// `POST /admin/settings/backup`: the whole site as a zip download (builders only).
-pub async fn download_backup(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn download_backup(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     if let Err(o) = content::checked(&user, req).await {
         return o.into_response();
     }
@@ -1001,7 +1004,7 @@ pub async fn download_backup(State(app): State<Shared>, Extension(user): Extensi
         let file = crate::store::private_file(&path).map_err(|e| format!("备份失败：{e}"))?;
         let sending = Sending(path.clone());
         crate::backup::export_live(&app, std::io::BufWriter::new(file))?;
-        let date: String = app.read().query_row("SELECT strftime('%Y%m%d-%H%M', 'now')", [], |r| r.get(0)).unwrap_or_default();
+        let date: String = app.sys.read().query_row("SELECT strftime('%Y%m%d-%H%M', 'now')", [], |r| r.get(0)).unwrap_or_default();
         Ok::<_, String>((sending, date))
     })
     .await
@@ -1046,7 +1049,7 @@ impl Drop for Sending {
 }
 
 /// `POST /admin/settings/restore`: replaces the whole site with an uploaded backup (builders only, confirmed).
-pub async fn restore_backup(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn restore_backup(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     // Before the body is read: see `download_backup`.
     if !user.top {
         return (StatusCode::FORBIDDEN, BACKUP_TOP_ONLY).into_response();
@@ -1066,8 +1069,8 @@ pub async fn restore_backup(State(app): State<Shared>, Extension(user): Extensio
     .await
 }
 
-fn langs_section(app: &App) -> Value {
-    let conn = app.conn();
+fn langs_section(app: &Office) -> Value {
+    let conn = app.sys.conn();
     let draft = crate::langs::load(&conn, true);
     let status = crate::changes::target_status(&conn, &crate::changes::Target::Setting("languages".into())).unwrap_or("deleted");
     match draft {
@@ -1077,7 +1080,7 @@ fn langs_section(app: &App) -> Value {
 }
 
 /// `POST /admin/settings/languages`: the site's languages, a draft until published (builders only).
-pub async fn save_languages(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn save_languages(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     handle(app, user, req, true, |app, user, posted| {
         let get = |k: &str| posted.fields.get(k).cloned().unwrap_or_default();
         let (codes, names, domains, fallbacks) = (get("code"), get("name"), get("domain"), get("fallback"));
@@ -1101,7 +1104,7 @@ pub async fn save_languages(State(app): State<Shared>, Extension(user): Extensio
     .await
 }
 
-fn web_section(app: &App) -> Value {
+fn web_section(app: &Office) -> Value {
     let cfg = crate::websearch::load(&app.ledger().read());
     let on = cfg.as_ref().map_or("searxng", |c| c.provider.code());
     let providers: Vec<Value> = ["searxng", "brave", "tavily"]
@@ -1117,7 +1120,7 @@ fn web_section(app: &App) -> Value {
 }
 
 /// `POST /admin/settings/web-search`: turns web search for the chat on or off (builders only).
-pub async fn save_web_search(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn save_web_search(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     handle(app, user, req, true, |app, user, posted| {
         let saved = crate::websearch::save(&app.ledger().conn(), posted.one("provider"), posted.one("base_url"), posted.one("key"), posted.one("enabled") == "1");
         match saved {
@@ -1131,10 +1134,10 @@ pub async fn save_web_search(State(app): State<Shared>, Extension(user): Extensi
 // ---- Notifications ----
 
 /// `POST /admin/settings/hooks`: adds a destination for messages (builders only).
-pub async fn add_hook(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn add_hook(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     handle(app, user, req, true, |app, user, posted| {
         let events = posted.fields.get("event").cloned().unwrap_or_default();
-        let added = crate::hooks::add(&app.conn(), posted.one("url"), posted.one("secret"), &events);
+        let added = crate::hooks::add(&app.sys.conn(), posted.one("url"), posted.one("secret"), &events);
         match added {
             Ok(_) => Ok(Out::Go("/admin/settings?saved=hook#s-hooks".into())),
             Err(e) => refused(app, user, e),
@@ -1144,9 +1147,9 @@ pub async fn add_hook(State(app): State<Shared>, Extension(user): Extension<Admi
 }
 
 /// `POST /admin/settings/hooks/<id>/delete` (builders only).
-pub async fn remove_hook(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
+pub async fn remove_hook(app: Office, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
     handle(app, user, req, true, move |app, user, _| {
-        let removed = crate::hooks::remove(&app.conn(), id);
+        let removed = crate::hooks::remove(&app.sys.conn(), id);
         match removed {
             Ok(()) => Ok(Out::Go("/admin/settings#s-hooks".into())),
             Err(e) => refused(app, user, e),
@@ -1156,14 +1159,14 @@ pub async fn remove_hook(State(app): State<Shared>, Extension(user): Extension<A
 }
 
 /// `POST /admin/settings/hooks/<id>/test`: sends one message now and says how it went (builders only).
-pub async fn test_hook(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
+pub async fn test_hook(app: Office, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
     if let Err(o) = content::checked(&user, req).await {
         return o.into_response();
     }
     if user.role != "builder" {
         return (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有管理员可以改这项设置。", user.email)).into_response();
     }
-    match crate::hooks::test(&app, id).await {
+    match crate::hooks::test(&app.app, &app.sys, id).await {
         Ok(()) => Out::Go("/admin/settings?saved=hooksent#s-hooks".into()).into_response(),
         Err(e) => content::blocking(move || settings_page(&app, &user, Extra { error: Some(format!("测试消息没发出去：{e}")), open: Some("s-hooks"), ..Default::default() })).await,
     }
@@ -1173,7 +1176,7 @@ pub async fn test_hook(State(app): State<Shared>, Extension(user): Extension<Adm
 
 /// `POST /admin/settings/services`: registers a service functions may call, or changes one; a key left empty
 /// stays as it was (builders only).
-pub async fn save_service(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn save_service(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     handle(app, user, req, true, |app, user, posted| {
         let form = crate::services::Form {
             name: posted.one("name").into(),
@@ -1185,7 +1188,7 @@ pub async fn save_service(State(app): State<Shared>, Extension(user): Extension<
             verify_key: posted.one("verify_key").into(),
             note: posted.one("note").into(),
         };
-        let saved = crate::services::save(&app.conn(), &app.data_dir, &form);
+        let saved = crate::services::save(&app.sys.conn(), &app.data_dir, &form);
         match saved {
             Ok(()) => Ok(Out::Go("/admin/settings?saved=service#s-services".into())),
             Err(e) => refused(app, user, e),
@@ -1195,9 +1198,9 @@ pub async fn save_service(State(app): State<Shared>, Extension(user): Extension<
 }
 
 /// `POST /admin/settings/services/<name>/delete` (builders only).
-pub async fn remove_service(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(name): Path<String>, req: Request) -> Response {
+pub async fn remove_service(app: Office, Extension(user): Extension<AdminUser>, Path(name): Path<String>, req: Request) -> Response {
     handle(app, user, req, true, move |app, user, _| {
-        let removed = crate::services::remove(&app.conn(), &name);
+        let removed = crate::services::remove(&app.sys.conn(), &name);
         match removed {
             Ok(()) => Ok(Out::Go("/admin/settings#s-services".into())),
             Err(e) => refused(app, user, e),
@@ -1206,7 +1209,7 @@ pub async fn remove_service(State(app): State<Shared>, Extension(user): Extensio
     .await
 }
 
-pub async fn install_skill(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn install_skill(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -1231,7 +1234,7 @@ pub async fn install_skill(State(app): State<Shared>, Extension(user): Extension
     .await
 }
 
-pub async fn skill_action(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path((name, action)): Path<(String, String)>, req: Request) -> Response {
+pub async fn skill_action(app: Office, Extension(user): Extension<AdminUser>, Path((name, action)): Path<(String, String)>, req: Request) -> Response {
     handle(app, user, req, true, move |app, user, posted| {
         let done = match action.as_str() {
             "enable" | "disable" => skills::set_enabled(&app.ledger().conn(), &name, action == "enable"),

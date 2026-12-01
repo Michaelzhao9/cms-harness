@@ -936,6 +936,10 @@ body.signin { background: #efeff1; }
 
 /* Content the site does not show yet: quieter in the nav, explained on its page. */
 .nav .item.unused .label { color: var(--muted); }
+.nav .menu.sys { margin-bottom: 6px; }
+.nav .menu.sys > summary { font-weight: 600; }
+.nav .menu.sys > summary .label { flex: 1; }
+.nav .menu.sys .pop { top: 36px; left: 0; right: auto; }
 .unused-note { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin: 0 28px 14px; padding: 12px 14px; border-radius: 10px; background: var(--tint); font-size: 13px; }
 .unused-note p { margin: 0; flex: 1 1 280px; }
 .unused-note form { margin: 0; }

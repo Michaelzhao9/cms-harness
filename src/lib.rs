@@ -207,9 +207,11 @@ impl App {
         self.systems.read().unwrap_or_else(|e| e.into_inner()).get(name).cloned()
     }
 
-    /// Every system the harness holds, by name.
+    /// Every system the harness holds: `site` first, then the others by name.
     pub fn systems(&self) -> Vec<Arc<System>> {
-        self.systems.read().unwrap_or_else(|e| e.into_inner()).values().cloned().collect()
+        let mut all: Vec<Arc<System>> = self.systems.read().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        all.sort_by_key(|s| s.name != systems::SITE);
+        all
     }
 
     /// Holds `system` from now on (`systems::create`, `systems::open_all`).

@@ -1,13 +1,14 @@
 //! Content screens: collection and view lists, the record form, the media library.
 //! Lists come from `query_records`; every write is a tool call with the logged-in admin's actor.
 
+use super::Office;
 use super::admin::nav;
 use super::page;
 use super::session::{self, AdminUser};
 use crate::auth::Scope;
 use crate::schema::{project, strip_tags, Action, CollectionDef, FieldDef, FieldType, ViewDef};
-use crate::{changes, media, tools, App, Shared};
-use axum::extract::{FromRequest, Multipart, Path, Query, Request, State};
+use crate::{changes, media, tools};
+use axum::extract::{FromRequest, Multipart, Path, Query, Request};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Extension, Form};
@@ -52,20 +53,27 @@ pub(super) async fn blocking(f: impl FnOnce() -> Result<Out, Out> + Send + 'stat
     out.unwrap_or_else(|o| o).into_response()
 }
 
-pub(super) fn tool(app: &App, user: &AdminUser, name: &str, args: Value) -> Result<Value, String> {
-    tools::call(app, &user.actor(), name, args)
+pub(super) fn tool(app: &Office, user: &AdminUser, name: &str, args: Value) -> Result<Value, String> {
+    tools::call_in(app, &app.sys, &user.actor(), name, args)
 }
 
 /// The context `base.html` needs around a page's own.
-pub(super) fn shell(app: &App, user: &AdminUser, current: &str, mut ctx: Value) -> Value {
+pub(super) fn shell(app: &Office, user: &AdminUser, current: &str, mut ctx: Value) -> Value {
     let (nav, name) = {
-        let conn = app.conn();
-        (nav(&conn, user, current, !crate::media::list(app).is_empty()), app.name(&conn, false))
+        let conn = app.sys.conn();
+        (nav(&conn, user, current, !crate::media::list(&app.sys).is_empty()), app.name(&conn, false))
     };
-    ctx["chat"] = super::chat::view(app, user);
+    ctx["chat"] = super::chat::view_in(app, user);
     ctx["site_name"] = json!(name);
     ctx["csrf"] = json!(user.csrf);
     ctx["nav"] = nav;
+    // The systems they may switch between, at the top of the sidebar: only when there are several.
+    let theirs = crate::systems::reachable(app, &user.actor());
+    if theirs.len() > 1 {
+        let listed = crate::systems::list(app).unwrap_or_default();
+        let title = |n: &str| listed.as_array().into_iter().flatten().find(|s| s["name"] == n).and_then(|s| s["title"].as_str()).unwrap_or(n).to_string();
+        ctx["nav"]["systems"] = theirs.iter().map(|s| json!({ "name": s.name, "title": title(&s.name), "here": s.name == app.sys.name })).collect();
+    }
     // A newer release the daily look has seen, for whoever may upgrade: the nav offers it beside Settings.
     // ponytail: read from the data folder, with the kept program checked, on every page such a builder opens
     // while an update waits; keep the answer for a minute if that ever shows.
@@ -114,8 +122,8 @@ fn query_string(pairs: &[(&str, &str)]) -> String {
     if parts.is_empty() { String::new() } else { format!("?{}", parts.join("&")) }
 }
 
-pub(super) fn collection(app: &App, name: &str) -> Result<CollectionDef, Out> {
-    match changes::collection_view(&app.conn(), name) {
+pub(super) fn collection(app: &Office, name: &str) -> Result<CollectionDef, Out> {
+    match changes::collection_view(&app.sys.conn(), name) {
         Ok(Some((def, _))) => Ok(def),
         Ok(None) => Err(Out::Fail(StatusCode::NOT_FOUND, format!("集合“{name}”不存在或已删除。"))),
         Err(e) => Err(internal(e)),
@@ -206,7 +214,7 @@ pub(super) fn show(f: &FieldDef, v: &Value) -> String {
 // ---- the list ----
 
 /// The list part of a collection or view page. `current` is the record open beside it.
-fn list_ctx(app: &App, user: &AdminUser, def: &CollectionDef, view: Option<&ViewDef>, params: &Params, current: Option<i64>) -> Result<Value, Out> {
+fn list_ctx(app: &Office, user: &AdminUser, def: &CollectionDef, view: Option<&ViewDef>, params: &Params, current: Option<i64>) -> Result<Value, Out> {
     let base = match view {
         Some(v) => format!("/admin/v/{}", v.name),
         None => format!("/admin/c/{}", def.name),
@@ -402,14 +410,14 @@ struct Typed {
 }
 
 /// `(value, label)` for every record of a relation's target: id plus its first text field.
-fn relation_choices(app: &App, user: &AdminUser, f: &FieldDef) -> Result<Vec<(String, String)>, String> {
+fn relation_choices(app: &Office, user: &AdminUser, f: &FieldDef) -> Result<Vec<(String, String)>, String> {
     let target = f.target.as_deref().unwrap_or_default();
     // A relation that points into a collection outside an admin's surfaces offers nothing to choose from: the
     // field keeps what it holds, as it does when its collection is gone.
-    if crate::reach::Reach::of(&app.read(), &user.actor()).is_some_and(|reach| !reach.collection(target)) {
+    if crate::reach::Reach::of(&app.sys.read(), &user.actor()).is_some_and(|reach| !reach.collection(target)) {
         return Ok(vec![]);
     }
-    let Some((tdef, _)) = changes::collection_view(&app.conn(), target)? else { return Ok(vec![]) };
+    let Some((tdef, _)) = changes::collection_view(&app.sys.conn(), target)? else { return Ok(vec![]) };
     let label = tdef.fields.iter().find(|f| f.kind == FieldType::Text).map(|f| f.name.as_str());
     // ponytail: the newest 100 records only (query_records' page cap); a search field is the upgrade when targets grow.
     let found = tool(app, user, "query_records", json!({ "collection": target, "limit": 100 }))?;
@@ -426,11 +434,11 @@ fn relation_choices(app: &App, user: &AdminUser, f: &FieldDef) -> Result<Vec<(St
 }
 
 /// One entry per field for `record.html`: which widget, what it holds, its choices and its unpublished change.
-fn form_fields(app: &App, user: &AdminUser, def: &CollectionDef, raw: &HashMap<String, Vec<String>>, marks: &Map<String, Value>) -> Result<Vec<Value>, String> {
+fn form_fields(app: &Office, user: &AdminUser, def: &CollectionDef, raw: &HashMap<String, Vec<String>>, marks: &Map<String, Value>) -> Result<Vec<Value>, String> {
     // The uploads are the whole environment's: an admin with surfaces of their own picks none of them from a
     // list (pictures for another surface's unpublished content are among them) and uploads what a record needs.
     let uploads: Vec<(String, String)> = if user.whole() && def.fields.iter().any(|f| f.kind == FieldType::Media) {
-        media::list(app).into_iter().map(|(n, _)| (format!("/uploads/{n}"), n)).collect()
+        media::list(&app.sys).into_iter().map(|(n, _)| (format!("{}{n}", app.sys.upload_url()), n)).collect()
     } else {
         vec![]
     };
@@ -487,13 +495,13 @@ fn raw_of(def: &CollectionDef, doc: &Value, typed: Option<&Typed>) -> HashMap<St
     raw
 }
 
-fn new_form(app: &App, user: &AdminUser, def: &CollectionDef, typed: Option<&Typed>) -> Result<Value, Out> {
+fn new_form(app: &Office, user: &AdminUser, def: &CollectionDef, typed: Option<&Typed>) -> Result<Value, Out> {
     let raw = raw_of(def, &project(def, &json!({})), typed);
     let fields = form_fields(app, user, def, &raw, &Map::new()).map_err(internal)?;
     Ok(json!({ "id": null, "title": "新建记录", "fields": fields, "note": typed.map_or(CREATE_NOTE, |t| t.note.as_str()), "error": typed.map(|t| &t.error) }))
 }
 
-fn collection_page(app: &App, user: &AdminUser, name: &str, params: &Params, typed: Option<Typed>) -> Result<Out, Out> {
+fn collection_page(app: &Office, user: &AdminUser, name: &str, params: &Params, typed: Option<Typed>) -> Result<Out, Out> {
     let def = collection(app, name)?;
     let mut ctx = list_ctx(app, user, &def, None, params, None)?;
     let status = typed.as_ref().map_or(StatusCode::OK, |t| t.status);
@@ -511,7 +519,7 @@ fn collection_page(app: &App, user: &AdminUser, name: &str, params: &Params, typ
     Ok(Out::Page(status, "collection.html", shell(app, user, &format!("c:{name}"), ctx)))
 }
 
-fn view_page(app: &App, user: &AdminUser, name: &str, params: &Params) -> Result<Out, Out> {
+fn view_page(app: &Office, user: &AdminUser, name: &str, params: &Params) -> Result<Out, Out> {
     let views = tool(app, user, "list_views", json!({})).map_err(internal)?;
     let view: ViewDef = views
         .as_array()
@@ -540,9 +548,9 @@ pub(super) struct Row {
     seen: String,
 }
 
-pub(super) fn load(app: &App, id: i64) -> Result<Row, Out> {
+pub(super) fn load(app: &Office, id: i64) -> Result<Row, Out> {
     let found = app
-        .conn()
+        .sys.conn()
         .query_row(
             "SELECT collection, published, draft, draft_deleted, updated_at FROM records WHERE id = ?1 AND (published IS NOT NULL OR draft IS NOT NULL)",
             [id],
@@ -558,9 +566,9 @@ pub(super) fn load(app: &App, id: i64) -> Result<Row, Out> {
 }
 
 /// (draft-else-live document, live document), both in the current definition's shape.
-pub(super) fn docs(app: &App, def: &CollectionDef, row: &Row) -> Result<(Value, Option<Value>), Out> {
+pub(super) fn docs(app: &Office, def: &CollectionDef, row: &Row) -> Result<(Value, Option<Value>), Out> {
     let live = match &row.published {
-        Some(p) => Some(project(def, &changes::to_current(&app.conn(), &row.collection, p).map_err(internal)?)),
+        Some(p) => Some(project(def, &changes::to_current(&app.sys.conn(), &row.collection, p).map_err(internal)?)),
         None => None,
     };
     let current = match (&row.draft, &live) {
@@ -589,8 +597,8 @@ fn short_text(s: &str) -> String {
 
 /// For a multilingual site: each language other than the default, with every translated field's source, text and
 /// state (`missing`, `stale`, `done`), the language's slug and whether the record is hidden there.
-fn translations_of(app: &App, def: &CollectionDef, row: &Row, current: &Value) -> Value {
-    let conn = app.conn();
+fn translations_of(app: &Office, def: &CollectionDef, row: &Row, current: &Value) -> Value {
+    let conn = app.sys.conn();
     let Some(langs) = crate::langs::load(&conn, true) else { return json!([]) };
     // The stored draft (or live copy) holds the translations; `current` is the projected document.
     let raw = row.draft.clone().or_else(|| row.published.clone()).unwrap_or(Value::Null);
@@ -615,7 +623,7 @@ fn translations_of(app: &App, def: &CollectionDef, row: &Row, current: &Value) -
     json!(out)
 }
 
-fn record_page(app: &App, user: &AdminUser, id: i64, params: &Params, typed: Option<Typed>) -> Result<Out, Out> {
+fn record_page(app: &Office, user: &AdminUser, id: i64, params: &Params, typed: Option<Typed>) -> Result<Out, Out> {
     let row = load(app, id)?;
     let def = collection(app, &row.collection)?;
     let (current, live) = docs(app, &def, &row)?;
@@ -632,7 +640,7 @@ fn record_page(app: &App, user: &AdminUser, id: i64, params: &Params, typed: Opt
     let fields = form_fields(app, user, &def, &raw, &marks).map_err(internal)?;
     let title = record_title(&def, &current, id);
     let (slug, url) = {
-        let conn = app.conn();
+        let conn = app.sys.conn();
         let slug: Option<String> = conn.query_row("SELECT coalesce(draft_slug, slug) FROM records WHERE id = ?1", [id], |r| r.get(0)).ok().flatten();
         (slug, crate::routes::url_for(&conn, crate::site::Mode::Preview, &def, id, &current))
     };
@@ -642,7 +650,7 @@ fn record_page(app: &App, user: &AdminUser, id: i64, params: &Params, typed: Opt
     // Where its texts are written on a page: its own page, or the system's page for a record that has none
     // (`/_r/<id>` leads to either in the preview). Only where the preview can draw it: what visitors may read.
     let on_page = {
-        let conn = app.conn();
+        let conn = app.sys.conn();
         crate::site::visible_scope(&conn, crate::site::Mode::Preview, &def.name, crate::access::Viewer::Anon, None).ok().flatten().is_some()
     };
     ctx["form"] = json!({
@@ -658,7 +666,7 @@ fn record_page(app: &App, user: &AdminUser, id: i64, params: &Params, typed: Opt
 }
 
 /// `POST /admin/r/<id>/translation/<lang>`: one language's text for a record, as a draft.
-pub async fn save_translation(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path((id, lang)): Path<(i64, String)>, req: Request) -> Response {
+pub async fn save_translation(app: Office, Extension(user): Extension<AdminUser>, Path((id, lang)): Path<(i64, String)>, req: Request) -> Response {
     let posted = match checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -742,13 +750,13 @@ pub(super) async fn checked(user: &AdminUser, req: Request) -> Result<Posted, Ou
 
 /// Stores the files sent for media fields and puts their paths into `data`: a single field takes the new
 /// path, a multiple one gets it appended. The first refused file is the error.
-fn store_files(app: &App, user: &AdminUser, def: &CollectionDef, posted: &Posted, current: &Value, data: &mut Map<String, Value>) -> Result<(), String> {
+fn store_files(app: &Office, user: &AdminUser, def: &CollectionDef, posted: &Posted, current: &Value, data: &mut Map<String, Value>) -> Result<(), String> {
     for (input, file, bytes) in &posted.files {
         let Some(f) = input.strip_prefix("upload:").and_then(|n| def.field(n)).filter(|f| f.kind == FieldType::Media) else { continue };
         if !user.actor().can(Scope::Write) {
             return Err(format!("“{}”没有权限上传：需要 write 权限。", user.email));
         }
-        let path = json!(media::store_upload(app, file, bytes)?);
+        let path = json!(media::store_upload(&app.sys, file, bytes)?);
         let value = if f.multiple {
             let mut list = match data.get(&f.name).unwrap_or(&current[&f.name]) {
                 Value::Array(a) => a.clone(),
@@ -764,7 +772,7 @@ fn store_files(app: &App, user: &AdminUser, def: &CollectionDef, posted: &Posted
     Ok(())
 }
 
-fn save_blocking(app: &App, user: &AdminUser, id: i64, posted: Posted) -> Result<Out, Out> {
+fn save_blocking(app: &Office, user: &AdminUser, id: i64, posted: Posted) -> Result<Out, Out> {
     let row = load(app, id)?;
     let def = collection(app, &row.collection)?;
     let note = posted.note(EDIT_NOTE);
@@ -788,7 +796,7 @@ fn save_blocking(app: &App, user: &AdminUser, id: i64, posted: Posted) -> Result
         return retry(StatusCode::BAD_REQUEST, e);
     }
     // The address segment, when the form carries one and it changed.
-    let slug_now: Option<String> = app.conn().query_row("SELECT coalesce(draft_slug, slug) FROM records WHERE id = ?1", [id], |r| r.get(0)).ok().flatten();
+    let slug_now: Option<String> = app.sys.conn().query_row("SELECT coalesce(draft_slug, slug) FROM records WHERE id = ?1", [id], |r| r.get(0)).ok().flatten();
     let slug = Some(posted.one("_slug").trim().to_string()).filter(|s| !s.is_empty() && Some(s) != slug_now.as_ref());
     if data.is_empty() && slug.is_none() {
         return Ok(Out::Go(format!("/admin/r/{id}")));
@@ -803,7 +811,7 @@ fn save_blocking(app: &App, user: &AdminUser, id: i64, posted: Posted) -> Result
     }
 }
 
-fn create_blocking(app: &App, user: &AdminUser, name: &str, posted: Posted) -> Result<Out, Out> {
+fn create_blocking(app: &Office, user: &AdminUser, name: &str, posted: Posted) -> Result<Out, Out> {
     let def = collection(app, name)?;
     let note = posted.note(CREATE_NOTE);
     let retry = |error: String| {
@@ -828,7 +836,7 @@ fn create_blocking(app: &App, user: &AdminUser, name: &str, posted: Posted) -> R
 /// Runs `delete_record` or `discard_draft`; a record that is gone afterwards sends you back to its list.
 /// Deleting or discarding a record that was never published removes it for good, so both ask first: the
 /// confirmation posts to `/delete` with `confirm=1`.
-fn finish_blocking(app: &App, user: &AdminUser, id: i64, posted: Posted, delete: bool) -> Result<Out, Out> {
+fn finish_blocking(app: &Office, user: &AdminUser, id: i64, posted: Posted, delete: bool) -> Result<Out, Out> {
     let row = load(app, id)?;
     if row.published.is_none() && posted.one("confirm") != "1" {
         let def = collection(app, &row.collection)?;
@@ -855,13 +863,15 @@ fn finish_blocking(app: &App, user: &AdminUser, id: i64, posted: Posted, delete:
     }
 }
 
-fn media_page(app: &App, user: &AdminUser, error: Option<String>) -> Result<Out, Out> {
-    let files: Vec<Value> = media::list(app).into_iter().map(|(name, image)| json!({ "name": name, "image": image })).collect();
+fn media_page(app: &Office, user: &AdminUser, error: Option<String>) -> Result<Out, Out> {
+    // As the address has it after `/uploads/`: another system's are under `~<name>/`.
+    let under = app.sys.upload_url().trim_start_matches("/uploads/").to_string();
+    let files: Vec<Value> = media::list(&app.sys).into_iter().map(|(name, image)| json!({ "name": format!("{under}{name}"), "image": image })).collect();
     let status = if error.is_some() { StatusCode::BAD_REQUEST } else { StatusCode::OK };
     Ok(Out::Page(status, "media.html", shell(app, user, "media", json!({ "files": files, "error": error, "max_mb": media::MAX_BYTES >> 20 }))))
 }
 
-fn upload_blocking(app: &App, user: &AdminUser, posted: Posted) -> Result<Out, Out> {
+fn upload_blocking(app: &Office, user: &AdminUser, posted: Posted) -> Result<Out, Out> {
     if !user.actor().can(Scope::Write) {
         return Err(Out::Fail(StatusCode::FORBIDDEN, format!("“{}”没有权限上传：需要 write 权限。", user.email)));
     }
@@ -870,7 +880,7 @@ fn upload_blocking(app: &App, user: &AdminUser, posted: Posted) -> Result<Out, O
         return media_page(app, user, Some("没有收到文件：请先选择要上传的图片或 PDF。".into()));
     }
     for (_, name, bytes) in files {
-        if let Err(e) = media::store_upload(app, name, bytes) {
+        if let Err(e) = media::store_upload(&app.sys, name, bytes) {
             return media_page(app, user, Some(e));
         }
     }
@@ -879,7 +889,7 @@ fn upload_blocking(app: &App, user: &AdminUser, posted: Posted) -> Result<Out, O
 
 // ---- routes ----
 
-pub async fn collection_list(State(app): State<Shared>, Extension(mut user): Extension<AdminUser>, Path(name): Path<String>, Query(params): Query<Params>) -> Response {
+pub async fn collection_list(app: Office, Extension(mut user): Extension<AdminUser>, Path(name): Path<String>, Query(params): Query<Params>) -> Response {
     blocking(move || {
         // Opening the list marks its submissions as seen, so the nav's "N new" clears.
         if crate::schema::valid_name(&name) {
@@ -891,15 +901,15 @@ pub async fn collection_list(State(app): State<Shared>, Extension(mut user): Ext
 }
 
 /// `GET /admin/members`: Members.
-pub async fn members_list(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(params): Query<Params>) -> Response {
+pub async fn members_list(app: Office, Extension(user): Extension<AdminUser>, Query(params): Query<Params>) -> Response {
     blocking(move || members_page(&app, &user, &params, None)).await
 }
 
-pub async fn view_list(State(app): State<Shared>, Extension(mut user): Extension<AdminUser>, Path(name): Path<String>, Query(params): Query<Params>) -> Response {
+pub async fn view_list(app: Office, Extension(mut user): Extension<AdminUser>, Path(name): Path<String>, Query(params): Query<Params>) -> Response {
     blocking(move || {
         // A screen over a collection shows its submissions: opening it clears that collection's "N new" too.
         let over: Option<String> = app
-            .conn()
+            .sys.conn()
             .query_row("SELECT json_extract(coalesce(draft, published), '$.collection') FROM views WHERE name = ?1", [&name], |r| r.get(0))
             .ok()
             .flatten();
@@ -912,7 +922,7 @@ pub async fn view_list(State(app): State<Shared>, Extension(mut user): Extension
 }
 
 /// Records that this admin has looked at `collection`'s submissions.
-fn mark_seen(app: &App, user: &mut AdminUser, collection: &str) {
+fn mark_seen(app: &Office, user: &mut AdminUser, collection: &str) {
     let ledger = app.ledger().conn();
     if let Ok(now) = ledger.query_row("SELECT datetime('now')", [], |r| r.get::<_, String>(0)) {
         if super::session::set_admin_pref(&ledger, user.id, &format!("seen_{collection}"), &now).is_ok() {
@@ -921,43 +931,43 @@ fn mark_seen(app: &App, user: &mut AdminUser, collection: &str) {
     }
 }
 
-pub async fn record(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, Query(params): Query<Params>) -> Response {
+pub async fn record(app: Office, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, Query(params): Query<Params>) -> Response {
     blocking(move || record_page(&app, &user, id, &params, None)).await
 }
 
-pub async fn save(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
+pub async fn save(app: Office, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
     match checked(&user, req).await {
         Ok(posted) => blocking(move || save_blocking(&app, &user, id, posted)).await,
         Err(o) => o.into_response(),
     }
 }
 
-pub async fn create(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(name): Path<String>, req: Request) -> Response {
+pub async fn create(app: Office, Extension(user): Extension<AdminUser>, Path(name): Path<String>, req: Request) -> Response {
     match checked(&user, req).await {
         Ok(posted) => blocking(move || create_blocking(&app, &user, &name, posted)).await,
         Err(o) => o.into_response(),
     }
 }
 
-pub async fn delete(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
+pub async fn delete(app: Office, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
     match checked(&user, req).await {
         Ok(posted) => blocking(move || finish_blocking(&app, &user, id, posted, true)).await,
         Err(o) => o.into_response(),
     }
 }
 
-pub async fn discard(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
+pub async fn discard(app: Office, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
     match checked(&user, req).await {
         Ok(posted) => blocking(move || finish_blocking(&app, &user, id, posted, false)).await,
         Err(o) => o.into_response(),
     }
 }
 
-pub async fn media_library(State(app): State<Shared>, Extension(user): Extension<AdminUser>) -> Response {
+pub async fn media_library(app: Office, Extension(user): Extension<AdminUser>) -> Response {
     blocking(move || media_page(&app, &user, None)).await
 }
 
-pub async fn upload(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn upload(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     match checked(&user, req).await {
         Ok(posted) => blocking(move || upload_blocking(&app, &user, posted)).await,
         Err(o) => o.into_response(),
@@ -967,9 +977,9 @@ pub async fn upload(State(app): State<Shared>, Extension(user): Extension<AdminU
 const MEMBER_PAGE: i64 = 20;
 
 /// Members: the site's members. Its title and columns come from a view named `members` when the chat made one.
-pub(super) fn members_page(app: &App, user: &AdminUser, params: &Params, error: Option<String>) -> Result<Out, Out> {
+pub(super) fn members_page(app: &Office, user: &AdminUser, params: &Params, error: Option<String>) -> Result<Out, Out> {
     let (live, on) = {
-        let conn = app.conn();
+        let conn = app.sys.conn();
         (crate::members::login_enabled(&conn, false), crate::members::login_enabled(&conn, true))
     };
     if !on {
@@ -1049,7 +1059,7 @@ pub(super) fn members_page(app: &App, user: &AdminUser, params: &Params, error: 
 /// The screen over the members the chat made, when there is one, and where this page is: at that screen's
 /// address, else on the site's People page. (`/admin/members` only sends on to People, without what was asked:
 /// a tab, a search or a page linked there would be lost.)
-fn members_screen(app: &App, user: &AdminUser) -> Result<(Option<ViewDef>, String), Out> {
+fn members_screen(app: &Office, user: &AdminUser) -> Result<(Option<ViewDef>, String), Out> {
     let views = tool(app, user, "list_views", json!({})).map_err(internal)?;
     let custom: Option<ViewDef> = views
         .as_array()
@@ -1069,7 +1079,7 @@ fn url_escape(s: &str) -> String {
 /// a value (`v`) each, a value left empty taking its attribute away; typed as one line (`data`:
 /// `kind=teacher, class=3`) they are read as before. Either way what is sent is the whole set: an attribute left
 /// out is removed.
-pub async fn member_data(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, axum::Form(posted): axum::Form<Vec<(String, String)>>) -> Response {
+pub async fn member_data(app: Office, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, axum::Form(posted): axum::Form<Vec<(String, String)>>) -> Response {
     let field = |name: &str| posted.iter().filter(|(k, _)| k == name).map(|(_, v)| v.clone()).collect::<Vec<_>>();
     if let Err(s) = super::session::check_csrf(&user, field("csrf").first().map_or("", String::as_str)) {
         return s.into_response();
@@ -1085,7 +1095,7 @@ pub async fn member_data(State(app): State<Shared>, Extension(user): Extension<A
         // What the member has now: an attribute that was not typed again goes, and one that is text stays text.
         // Read from the member's own row: a list is a page of members, and this one may be on a later page.
         let had: Map<String, Value> =
-            app.conn().query_row("SELECT data FROM members WHERE id = ?1", [id], |r| r.get::<_, String>(0)).ok().and_then(|d| serde_json::from_str(&d).ok()).unwrap_or_default();
+            app.sys.conn().query_row("SELECT data FROM members WHERE id = ?1", [id], |r| r.get::<_, String>(0)).ok().and_then(|d| serde_json::from_str(&d).ok()).unwrap_or_default();
         let typed = |key: &str, value: &str| crate::members::typed_attribute(value, had.get(key));
         let mut patch = Map::new();
         match &pairs {
@@ -1126,7 +1136,7 @@ pub struct MemberStatusForm {
 }
 
 /// `POST /admin/members/<id>/status`: disables or restores a member, then back to the list.
-pub async fn member_status(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, axum::Form(f): axum::Form<MemberStatusForm>) -> Response {
+pub async fn member_status(app: Office, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, axum::Form(f): axum::Form<MemberStatusForm>) -> Response {
     if let Err(s) = super::session::check_csrf(&user, &f.csrf) {
         return s.into_response();
     }

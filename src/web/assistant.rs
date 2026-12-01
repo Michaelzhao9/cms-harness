@@ -16,7 +16,7 @@ use super::session::AdminUser;
 use crate::assistant::{self, Who};
 use crate::chat::Attachment;
 use super::Sys;
-use crate::{App, Shared};
+use crate::Shared;
 use std::sync::Arc;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -277,11 +277,11 @@ fn here(end: &str) -> String {
 
 /// The surface as the admin lists it, when this admin may set its assistant: an admin (not an editor) whose
 /// surfaces include it. Any other asking, and a surface that is not there, get the same answer: no such page.
-fn desk(app: &App, user: &AdminUser, end: &str) -> Option<Value> {
+fn desk(app: &super::Office, user: &AdminUser, end: &str) -> Option<Value> {
     if user.role != "builder" || user.ends.as_ref().is_some_and(|mine| !mine.iter().any(|m| m == end)) {
         return None;
     }
-    let conn = app.conn();
+    let conn = app.sys.conn();
     super::admin::ends_of(&conn, &app.name(&conn, true), &|n| format!("/{n}/")).into_iter().find(|e| e["name"] == end && e["status"] != "deleting")
 }
 
@@ -292,10 +292,10 @@ struct Typed {
     model: String,
 }
 
-fn page(app: &App, user: &AdminUser, end: &str, error: Option<String>, typed: Option<Typed>, saved: &str) -> Result<Out, Out> {
+fn page(app: &super::Office, user: &AdminUser, end: &str, error: Option<String>, typed: Option<Typed>, saved: &str) -> Result<Out, Out> {
     let Some(found) = desk(app, user, end) else { return Err(Out::Fail(StatusCode::NOT_FOUND, NO_PAGE.into())) };
     let (now, ready) = {
-        let conn = app.conn();
+        let conn = app.sys.conn();
         (assistant::saved(&conn, end), assistant::tools::ready(&conn, end, crate::site::Mode::Live))
     };
     let (usable, out) = (ready["usable"].as_u64().unwrap_or(0), ready["opted_out"].as_u64().unwrap_or(0));
@@ -332,26 +332,26 @@ fn page(app: &App, user: &AdminUser, end: &str, error: Option<String>, typed: Op
 type Asked = Query<std::collections::HashMap<String, String>>;
 
 /// `GET /admin/e/<surface>/assistant`.
-pub async fn show(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(end): Path<String>, Query(q): Asked) -> Response {
+pub async fn show(app: super::Office, Extension(user): Extension<AdminUser>, Path(end): Path<String>, Query(q): Asked) -> Response {
     blocking(move || page(&app, &user, &end, None, None, q.get("saved").map_or("", String::as_str))).await
 }
 
 /// `GET /admin/assistant`: the site's.
-pub async fn site_show(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Asked) -> Response {
+pub async fn site_show(app: super::Office, Extension(user): Extension<AdminUser>, Query(q): Asked) -> Response {
     blocking(move || page(&app, &user, "", None, None, q.get("saved").map_or("", String::as_str))).await
 }
 
 /// `POST /admin/e/<surface>/assistant`: the three, checked with one small request before they are kept; all
 /// three empty, or the button that says so, turns the assistant off.
-pub async fn save(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(end): Path<String>, req: Request) -> Response {
+pub async fn save(app: super::Office, Extension(user): Extension<AdminUser>, Path(end): Path<String>, req: Request) -> Response {
     saving(app, user, end, req).await
 }
 
-pub async fn site_save(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn site_save(app: super::Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     saving(app, user, String::new(), req).await
 }
 
-async fn saving(app: Shared, user: AdminUser, end: String, req: Request) -> Response {
+async fn saving(app: super::Office, user: AdminUser, end: String, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -366,7 +366,7 @@ async fn saving(app: Shared, user: AdminUser, end: String, req: Request) -> Resp
         if desk(&a, &u, &e).is_none() {
             return Err(Out::Fail(StatusCode::NOT_FOUND, NO_PAGE.into()));
         }
-        let conn = a.conn();
+        let conn = a.sys.conn();
         if off {
             return match assistant::turn_off(&conn, &e) {
                 Ok(()) => Err(Out::Go(format!("{}?saved=off", here(&e)))),
@@ -395,7 +395,7 @@ async fn saving(app: Shared, user: AdminUser, end: String, req: Request) -> Resp
     // One small request with the three: what is wrong is said, and nothing is kept.
     let checked = assistant::check(&settings, &app.data_dir).await;
     let t = typed();
-    blocking(move || match checked.and_then(|()| assistant::keep(&app.conn(), &end, &settings)) {
+    blocking(move || match checked.and_then(|()| assistant::keep(&app.sys.conn(), &end, &settings)) {
         Ok(()) => Ok(Out::Go(format!("{}?saved=on", here(&end)))),
         Err(why) => page(&app, &user, &end, Some(why), t, ""),
     })

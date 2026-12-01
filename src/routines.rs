@@ -216,7 +216,7 @@ pub async fn run_one(app: crate::Shared, r: Routine, time: std::time::Duration) 
         None => ("no_admin", 0, Some(format!("设这个例行任务的管理员 {} 已经不在了。", r.by)), None, None, Value::Null),
         Some(actor) => {
             let approval = (r.publish == "direct").then(|| r.approval.clone().map(crate::chat::Approval::Words)).flatten();
-            match crate::chat::unattended(app.clone(), actor, &r.name, &r.instruction, approval, MAX_STEPS, time).await {
+            match crate::chat::unattended(app.clone(), &app.site(), actor, &r.name, &r.instruction, approval, MAX_STEPS, time).await {
                 Err(e) => ("no_model", 0, Some(e), None, None, Value::Null),
                 Ok(ran) => {
                     let request = ran.cards.iter().rev().find_map(|c| if let crate::chat::Card::Request { id, .. } = c { Some(*id) } else { None });

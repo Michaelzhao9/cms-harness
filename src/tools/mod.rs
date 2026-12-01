@@ -43,7 +43,7 @@ fn spec<T: JsonSchema>(name: &'static str, scope: Scope, description: &'static s
 pub fn specs() -> &'static [ToolSpec] {
     static SPECS: OnceLock<Vec<ToolSpec>> = OnceLock::new();
     SPECS.get_or_init(|| {
-        vec![
+        let mut all = vec![
             spec::<NoArgs>("list_collections", Scope::Read, "列出所有集合（不含已删除的），带状态和记录数。"),
             spec::<NameArgs>("get_collection", Scope::Read, "查看一个集合的定义（有草稿时返回草稿）、状态和记录数。"),
             spec::<CreateCollection>("create_collection", Scope::Structure, "新建集合草稿：名字、标题和字段列表。发布后才对外生效。config: true 表示它是用到它的那个端的配置（设置表、仓库或品类这类名单），后台把它列在那个端下面的「配置」文件夹里，不和业务内容混在一起。"),
@@ -112,11 +112,47 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<WrapProject>("wrap_project", Scope::Structure, "把一个现成的项目整个包进一个端（草稿，发布后上线）：zip 里可以是构建好的网站，也可以是整个项目文件夹。它会自己找出要对外提供的那一层（有 dist、build、out 就用它），把写死从 / 开始的地址改到这个端的网址下，把脚本里调用它自己后端的地址（fetch(\"/api/…\") 这种）指到这个端的函数下（/<end>/_fn/api/…，之后在那里写函数来接，不用再动打包好的脚本），把写在页面里的脚本移成文件，带别的框架花括号的页面按原样输出，自己管网址的项目多放一份首页来回答它里面的所有地址；放不进来的文件（源码、服务器端代码、不认识的类型、太大的）不会让整个包失败，而是列在结果里。end 是端的名字（新的端要给 title；留空是网站本身，什么地址都不改）。replace: true 时，这个端里新包没有的旧文件标记为待删除（_fn 下的函数保留）。结果里的 check 就是 check_end 的结果：ok 不是 true 就照 problems 一条条补，再用 check_end 查，直到通过。大包可以把 zip 原样 POST 到 /api/v1/ends/wrap?end=...&title=...&note=...。"),
             spec::<CheckEnd>("check_end", Scope::Read, "适配自检：把一个端（end 留空是网站本身）在草稿里的每个页面、样式和脚本查一遍，说出它现在还不能照原样工作的每一处，每一处带着在哪个文件（file）、是什么（what）、怎么补（fix），脚本里的问题还带着那一处的原文（near）：没有首页、渲染报错、链接和文件指向不存在的地方、页面要调用却没有东西接的后端地址（要写成 _fn 下的函数）、要连别的服务器、脚本和样式来自还没允许的网站、写在页面里不会执行的脚本和事件、浏览器找不到的 import。ok 为 true 才算包好了；unsure 里是分不清的（可能是后端地址，也可能是应用自己的页面地址），不挡 ok，看 near 自己判断。包进来一个项目之后、改完一个端之后都用它。它不开浏览器，运行起来才出的错看不到。结果里的 assistant 说这个端给会员的 AI 助理准备得怎么样（functions 个函数里助理能用 usable 个、opted_out 个写了 export const assistant = false 不让它用；有没有 about；页面有没有接 /api/v1/assistant；faults 是读不了的声明）：它不算问题，不影响 ok。"),
             spec::<UploadSiteBundle>("upload_site_bundle", Scope::Structure, "一次上传一个网站文件的 zip（比如 Vite、Next 导出的静态网站，图片和字体一起）作为草稿：每个文件都按 write_site_file 的规则检查，解压后最大 50 MB。有一个文件不合格，整个包都不收，并列出所有问题。replace: true 时，线上有而包里没有的文件会同时标记为待删除；否则保持不变。只有一层顶层文件夹且里面有 index.html 时会去掉这层；目录和 macOS 元数据会跳过。大包也可以把 zip 原样 POST 到 /api/v1/site/bundle?note=...&replace=1。"),
-        ]
+        ];
+        // Every tool of a system says which system it is about (`call`).
+        for spec in all.iter_mut().filter(|s| !HARNESS.contains(&s.name)) {
+            if let Some(props) = spec.schema["properties"].as_object_mut() {
+                props.insert("system".into(), json!({ "type": "string", "description": SYSTEM_ARG }));
+            } else {
+                spec.schema["properties"] = json!({ "system": { "type": "string", "description": SYSTEM_ARG } });
+            }
+        }
+        all
     })
 }
 
+/// What a tool's `system` argument is.
+pub const SYSTEM_ARG: &str = "在哪个系统里做（list_systems 列出它们）；不写是 site，只管几个端的管理员不写是他的端所在的系统。";
+
 pub fn call(app: &App, actor: &Actor, name: &str, args: Value) -> Result<Value, String> {
+    checked(actor, name)?;
+    let mut args = if args.is_null() { json!({}) } else { args };
+    // Which system the call is for: `system`, else the actor's own (`systems::for_actor`).
+    let named = match args.as_object_mut().and_then(|a| a.remove("system")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().to_string()),
+        Some(_) => return Err("system 要写系统的名字（list_systems 列出它们）。".into()),
+    };
+    // The systems themselves are the harness's: no system's connection is held for them.
+    if HARNESS.contains(&name) {
+        return match name {
+            "rehearse_upgrade" => rehearse(app, actor, args),
+            _ => systems_tool(app, actor, name, args),
+        };
+    }
+    let sys = crate::systems::for_actor(app, actor, named.as_deref())?;
+    call_in(app, &sys, actor, name, args)
+}
+
+/// The tools that are the harness's own, about no one system.
+const HARNESS: [&str; 4] = ["list_systems", "create_system", "delete_system", "rehearse_upgrade"];
+
+/// Whether `actor` may call tool `name` at all.
+fn checked(actor: &Actor, name: &str) -> Result<&'static ToolSpec, String> {
     let spec = specs().iter().find(|s| s.name == name).ok_or_else(|| {
         let all: Vec<_> = specs().iter().map(|s| s.name).collect();
         format!("没有名为“{name}”的工具，可用工具：{}。", all.join("、"))
@@ -128,44 +164,39 @@ pub fn call(app: &App, actor: &Actor, name: &str, args: Value) -> Result<Value, 
     if !people_allowed(actor, name) {
         return Err(format!("“{}”是编辑：账号由管理员来管。", actor.name));
     }
+    Ok(spec)
+}
+
+/// A rehearsal takes minutes, on a copy: it holds no connection of the server's meanwhile.
+fn rehearse(app: &App, actor: &Actor, args: Value) -> Result<Value, String> {
+    let a: RehearseUpgrade = parse("rehearse_upgrade", args)?;
+    if !offered(actor, "rehearse_upgrade") {
+        return Err(format!("“{}”不能演练升级：只有管理整个环境的管理员在对话里可以。", actor.name));
+    }
+    let report = crate::rehearse::rehearse(app, &a.version)?;
+    serde_json::to_value(report).map_err(|e| e.to_string())
+}
+
+/// `call` on system `sys`, as the back office's pages and the admin's chat call a tool: about the system they
+/// show, whatever `system` the arguments name.
+pub fn call_in(app: &App, sys: &crate::System, actor: &Actor, name: &str, args: Value) -> Result<Value, String> {
     let mut args = if args.is_null() { json!({}) } else { args };
-    // Which system the call is for: `system`, else `site` (decision 5 of the systems plan).
-    let named = match args.as_object_mut().and_then(|a| a.remove("system")) {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.trim().to_string()),
-        Some(_) => return Err("system 要写系统的名字（list_systems 列出它们）。".into()),
-    };
-    // The systems themselves are the harness's: no system's connection is held for them.
-    if ["list_systems", "create_system", "delete_system"].contains(&name) {
-        return systems_tool(app, actor, name, args);
+    if let Some(a) = args.as_object_mut() {
+        a.remove("system");
     }
-    let sys = match named.as_deref() {
-        None | Some("") => app.system(crate::systems::SITE).ok_or("没有系统 site。")?,
-        Some(n) => app.system(n).ok_or_else(|| format!("没有叫“{n}”的系统：list_systems 列出这个环境里的系统。"))?,
-    };
-    // ponytail: an admin with surfaces of their own names a system only when one of their surfaces is in it; which
-    // system they get by default, and their reach in it, come with task 5 of the systems plan.
-    if let (Some(mine), Some(_)) = (&actor.ends, named.as_deref().filter(|n| *n != crate::systems::SITE && !n.is_empty())) {
-        let theirs = crate::ends::load(&sys.read(), true);
-        if !theirs.iter().any(|e| mine.contains(&e.name)) {
-            return Err(format!("“{}”管的端不在系统“{}”里。", actor.name, sys.name));
-        }
+    if HARNESS.contains(&name) {
+        return call(app, actor, name, args);
     }
-    // A rehearsal takes minutes, on a copy: it holds no connection of the server's meanwhile.
-    if name == "rehearse_upgrade" {
-        let a: RehearseUpgrade = parse(name, args)?;
-        if !offered(actor, name) {
-            return Err(format!("“{}”不能演练升级：只有管理整个环境的管理员在对话里可以。", actor.name));
-        }
-        let report = crate::rehearse::rehearse(app, &a.version)?;
-        return serde_json::to_value(report).map_err(|e| e.to_string());
+    checked(actor, name)?;
+    if !crate::systems::may(app, actor, sys) {
+        return Err(format!("没有叫“{}”的系统：list_systems 列出这个环境里的系统。", sys.name));
     }
     // What only reads runs on a reader: the assistant looking through a large collection holds up no write of the
     // site's (an order, a login). The rest takes its turn at the writer.
     let run = |conn: &Connection| match crate::reach::Reach::of(conn, actor) {
         // An admin with surfaces of their own: only what is within them (`scoped`).
-        Some(reach) => scoped::call(app, &sys, conn, actor, &reach, name, args.clone()),
-        None => dispatch(app, &sys, conn, actor, name, args.clone()),
+        Some(reach) => scoped::call(app, sys, conn, actor, &reach, name, args.clone()),
+        None => dispatch(app, sys, conn, actor, name, args.clone()),
     };
     let out = if ON_READER.contains(&name) { run(&sys.read()) } else { run(&sys.conn()) };
     out
@@ -203,20 +234,11 @@ fn systems_tool(app: &App, actor: &Actor, name: &str, args: Value) -> Result<Val
 
 /// `call` on a connection the caller holds, for a write that is one step of something the caller does around it.
 /// The same checks: who may call the tool, and what is within their reach.
-pub(crate) fn call_on(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value) -> Result<Value, String> {
-    let spec = specs().iter().find(|s| s.name == name).ok_or_else(|| format!("没有名为“{name}”的工具。"))?;
-    if !actor.can(spec.scope) {
-        let need = serde_json::to_value(spec.scope).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
-        return Err(format!("“{}”没有权限调用“{name}”：需要 {need} 权限。", actor.name));
-    }
-    if !people_allowed(actor, name) {
-        return Err(format!("“{}”是编辑：账号由管理员来管。", actor.name));
-    }
-    // ponytail: on system `site`, as every caller of it is today (the back office's pages); they name their
-    // system with task 5 of the systems plan.
+pub(crate) fn call_on(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, name: &str, args: Value) -> Result<Value, String> {
+    checked(actor, name)?;
     match crate::reach::Reach::of(conn, actor) {
-        Some(reach) => scoped::call(app, app, conn, actor, &reach, name, args),
-        None => dispatch(app, app, conn, actor, name, args),
+        Some(reach) => scoped::call(app, sys, conn, actor, &reach, name, args),
+        None => dispatch(app, sys, conn, actor, name, args),
     }
 }
 

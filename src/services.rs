@@ -397,8 +397,8 @@ pub fn list(conn: &Connection) -> Vec<Value> {
 }
 
 /// The settings page's part.
-pub fn section(app: &crate::App) -> Value {
-    json!({ "list": list(&app.conn()), "auth": AUTH.map(|(k, label)| json!({ "key": k, "label": label })) })
+pub fn section(sys: &crate::System) -> Value {
+    json!({ "list": list(&sys.conn()), "auth": AUTH.map(|(k, label)| json!({ "key": k, "label": label })) })
 }
 
 struct Service {

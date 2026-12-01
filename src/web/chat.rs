@@ -1,6 +1,7 @@
 //! The workbench: the site preview page, and the chat on every admin page — posting a message, starting over,
 //! stopping, the event stream, and the view that both the templates and `admin.js` render.
 
+use super::Office;
 use super::address::Address;
 use super::admin::back_to;
 use super::content::{self, Out};
@@ -8,8 +9,7 @@ use super::session::AdminUser;
 use crate::changes::{self, Target};
 use crate::chat::{self, Attachment, Change, Conversation};
 use crate::llm::{Block, Role};
-use crate::{App, Shared};
-use axum::extract::{Query, Request, State};
+use axum::extract::{Query, Request};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Extension;
@@ -36,7 +36,7 @@ fn page_of(path: &str) -> Option<String> {
 /// published or dropped), where it is, the old and new value, and where clicking goes. And the entry of the write
 /// that made it, with what can be done with it (`marks`: `hand::marks`): taken back, done again, or neither, as it
 /// went live.
-fn change_line(app: &App, ch: &Change, order: &[String], marks: &HashMap<i64, &str>) -> Value {
+fn change_line(app: &Office, ch: &Change, order: &[String], marks: &HashMap<i64, &str>) -> Value {
     let n = order.iter().position(|t| *t == ch.target).map(|i| i + 1);
     let entry = ch.hand.filter(|id| marks.contains_key(id));
     let target = Target::parse(&ch.target);
@@ -100,12 +100,12 @@ fn replies(messages: &[crate::llm::Message]) -> Vec<String> {
 
 /// A turn's cards, each request with where it stands now, and what each puts live as a person reads it (`lines`:
 /// where it is, and where clicking goes).
-fn cards_view(app: &App, cards: &[crate::chat::Card]) -> Vec<Value> {
+fn cards_view(app: &Office, cards: &[crate::chat::Card]) -> Vec<Value> {
     if cards.is_empty() {
         return vec![];
     }
     let mut out: Vec<Value> = {
-        let conn = app.conn();
+        let conn = app.sys.conn();
         cards
             .iter()
             .map(|card| {
@@ -144,7 +144,7 @@ fn cards_view(app: &App, cards: &[crate::chat::Card]) -> Vec<Value> {
 
 /// The conversation as the chat shows it: one entry per admin message with its steps, replies and changes;
 /// the last one also carries what is happening right now.
-fn turns(app: &App, c: &Conversation, order: &[String], marks: &HashMap<i64, &str>) -> Vec<Value> {
+fn turns(app: &Office, c: &Conversation, order: &[String], marks: &HashMap<i64, &str>) -> Vec<Value> {
     let count = c.turns.len();
     c.turns
         .iter()
@@ -200,10 +200,17 @@ fn thought(thinking: &str) -> String {
     tail.trim().to_string()
 }
 
-pub fn view(app: &App, user: &AdminUser) -> Value {
+/// `view_in` on the system of the admin's conversation, else their own (`systems::for_actor`).
+pub fn view(app: &crate::Shared, user: &AdminUser) -> Value {
+    let own = crate::systems::for_actor(app, &user.actor(), None).unwrap_or_else(|_| app.site());
+    view_in(&Office { app: app.clone(), sys: chat::system_of(app, &user.token_hash, &own) }, user)
+}
+
+/// The chat as a page of system `app.sys` shows it.
+pub fn view_in(app: &Office, user: &AdminUser) -> Value {
     let c = app.chat.get(&user.token_hash);
     let (order, always, marks) = {
-        let conn = app.conn();
+        let conn = app.sys.conn();
         let ids: Vec<i64> = c.changes.iter().filter_map(|ch| ch.hand).collect();
         let marks = crate::hand::marks(&conn, &ids).unwrap_or_default();
         let order = changes::pending_order(&conn).unwrap_or_default();
@@ -284,8 +291,8 @@ fn preview_path(p: &str) -> String {
 }
 
 /// Pages a site file serves, for the address bar's suggestions.
-fn routes(app: &App) -> Vec<String> {
-    let conn = app.conn();
+fn routes(app: &Office) -> Vec<String> {
+    let conn = app.sys.conn();
     let Ok(mut st) = conn.prepare("SELECT path FROM site_files WHERE path LIKE '%.html' AND (published IS NOT NULL OR draft IS NOT NULL) ORDER BY path") else { return vec![] };
     let paths: Vec<String> = st.query_map([], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default();
     let mut out: Vec<String> = paths.iter().filter_map(|p| page_of(p)).collect();
@@ -295,7 +302,7 @@ fn routes(app: &App) -> Vec<String> {
     out
 }
 
-pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, Query(q): Query<Vec<(String, String)>>) -> Response {
+pub async fn home(app: Office, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, Query(q): Query<Vec<(String, String)>>) -> Response {
     let get = |k: &str| q.iter().rev().find(|(key, _)| key == k).map_or("", |(_, v)| v.as_str()).to_string();
     // What was changed is no longer marked on the page (the owner took the switch out): the list of changes and
     // the publish review say it.
@@ -308,7 +315,7 @@ pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUse
     content::blocking(move || {
         // An admin with surfaces of their own is shown a page of theirs: asked for another, or for none, they get
         // their first surface's.
-        let reach = crate::reach::Reach::of(&app.read(), &user.actor());
+        let reach = crate::reach::Reach::of(&app.sys.read(), &user.actor());
         let p = match &reach {
             Some(reach) if p == "/" && !reach.page(&p) => reach.first_page(),
             _ => p,
@@ -316,7 +323,7 @@ pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUse
         let chat_ctx = if chat_ctx.starts_with("page:") { format!("page:{p}") } else { chat_ctx };
         let link = |w: &str, v: &str, m: bool| format!("/admin?p={p}&w={w}&v={v}&marks={}", if m { 1 } else { 0 });
         // Drafts come from the admin's own preview entry; live is the live site itself (on its own origin in separate).
-        let token = super::session::issue_preview(&app.ledger().conn(), &user.token_hash).map_err(content::internal)?;
+        let token = super::session::issue_preview(&app.ledger().conn(), &user.token_hash, &app.sys.name).map_err(content::internal)?;
         let preview_base = format!("/_hc/preview/{token}");
         // Only a checked origin goes into the page unescaped.
         let live_base = if addr.admin.is_some() { super::address::normalize(&app.origin).unwrap_or_default() } else { String::new() };
@@ -332,18 +339,18 @@ pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUse
             "version": version,
             "marks": marks,
             "routes": routes(&app).into_iter().filter(|page| reach.as_ref().is_none_or(|r| r.page(page))).collect::<Vec<_>>(),
-            "theirs": reach.as_ref().is_none_or(|r| r.address(&app.read(), &p)),
+            "theirs": reach.as_ref().is_none_or(|r| r.address(&app.sys.read(), &p)),
             // The kinds of content that have a page for each record: one is made from the preview and written on
             // its own page (`canvas::new_record`).
             // Writing content is an editor's work too; the canvas is not for an admin with surfaces of their own.
             "creatable": if reach.is_none() && user.actor().can(crate::auth::Scope::Write) {
-                crate::routes::routable(&app.read(), crate::site::Mode::Preview).into_iter().map(|(def, _)| json!({ "name": def.name, "title": def.title })).collect()
+                crate::routes::routable(&app.sys.read(), crate::site::Mode::Preview).into_iter().map(|(def, _)| json!({ "name": def.name, "title": def.title })).collect()
             } else {
                 vec![]
             },
             "published": published,
             // Hand edits are to pages, which an admin with surfaces of their own does not change.
-            "hand": if reach.is_some() { 0 } else { crate::hand::count(&app.conn()).unwrap_or(0) },
+            "hand": if reach.is_some() { 0 } else { crate::hand::count(&app.sys.conn()).unwrap_or(0) },
             "chat_ctx": chat_ctx,
             "q": { "marks": if marks { "1" } else { "0" } },
             // Links that change one setting of the view and keep the rest.
@@ -382,7 +389,7 @@ fn done(addr: &Address, headers: &HeaderMap) -> Response {
     }
 }
 
-pub async fn post(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, req: Request) -> Response {
+pub async fn post(app: Office, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, req: Request) -> Response {
     let headers = req.headers().clone();
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
@@ -393,7 +400,7 @@ pub async fn post(State(app): State<Shared>, Extension(user): Extension<AdminUse
     let attachments = posted.files.into_iter().filter(|(input, _, _)| input == "files").map(|(_, filename, bytes)| Attachment { filename, bytes }).collect();
     // Reading what was attached (a long PDF, a large sheet) takes a moment: not on the threads that answer requests.
     let (a, u) = (app.clone(), user.clone());
-    let started = tokio::task::spawn_blocking(move || chat::start(a, &u, text, attachments, ctx)).await.unwrap_or_else(|e| Err(e.to_string()));
+    let started = tokio::task::spawn_blocking(move || chat::start_in(a.app.clone(), &a.sys, &u, text, attachments, ctx)).await.unwrap_or_else(|e| Err(e.to_string()));
     match started {
         Ok(()) => done(&addr, &headers),
         Err(e) => (StatusCode::BAD_REQUEST, crate::i18n::tr(crate::i18n::Lang::of_prefs(&user.prefs), &e).into_owned()).into_response(),
@@ -406,33 +413,35 @@ const PICTURE_CACHE: &str = "private, max-age=31536000, immutable";
 
 /// `GET /admin/chat/picture/<name>`: a picture attached in this admin's own conversation, for its log: small with
 /// `?small=1`, else as the media library keeps it. Any other name, another admin's picture included, is not found.
-pub async fn picture(State(app): State<Shared>, Extension(user): Extension<AdminUser>, axum::extract::Path(name): axum::extract::Path<String>, Query(q): Query<Vec<(String, String)>>) -> Response {
+pub async fn picture(app: Office, Extension(user): Extension<AdminUser>, axum::extract::Path(name): axum::extract::Path<String>, Query(q): Query<Vec<(String, String)>>) -> Response {
     if !app.chat.has_picture(&user.token_hash, &name) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let small = q.iter().any(|(k, _)| k == "small");
-    let found = tokio::task::spawn_blocking(move || if small { crate::media::thumb(&app, &name, crate::media::WIDTHS[0]) } else { crate::media::read(&app, &name) }).await.ok().flatten();
+    // Kept among the uploads of the system the conversation is about.
+    let sys = chat::system_of(&app, &user.token_hash, &app.sys);
+    let found = tokio::task::spawn_blocking(move || if small { crate::media::thumb(&sys, &name, crate::media::WIDTHS[0]) } else { crate::media::read(&sys, &name) }).await.ok().flatten();
     match found {
         Some((bytes, kind)) => ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, PICTURE_CACHE)], bytes).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
-pub async fn new(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, req: Request) -> Response {
+pub async fn new(app: Office, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, req: Request) -> Response {
     let headers = req.headers().clone();
     if let Err(o) = content::checked(&user, req).await {
         return o.into_response();
     }
-    chat::reset(&app, &user.token_hash);
+    chat::reset(&app.app, &user.token_hash);
     done(&addr, &headers)
 }
 
-pub async fn stop(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, req: Request) -> Response {
+pub async fn stop(app: Office, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, req: Request) -> Response {
     let headers = req.headers().clone();
     if let Err(o) = content::checked(&user, req).await {
         return o.into_response();
     }
-    chat::stop(&app, &user.token_hash);
+    chat::stop(&app.app, &user.token_hash);
     done(&addr, &headers)
 }
 
@@ -446,7 +455,7 @@ fn mine(user: &AdminUser, r: &crate::requests::Request) -> bool {
 /// `POST /admin/requests/<id>/approve`: the admin says yes, and publishes the request as themselves. With `keep=1`
 /// ("Yes, and publish directly for the rest of this conversation") their conversation gets a standing approval. The conversation it came from, if it
 /// is theirs, is told.
-pub async fn approve(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, axum::extract::Path(id): axum::extract::Path<i64>, req: Request) -> Response {
+pub async fn approve(app: Office, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, axum::extract::Path(id): axum::extract::Path<i64>, req: Request) -> Response {
     let headers = req.headers().clone();
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
@@ -454,7 +463,7 @@ pub async fn approve(State(app): State<Shared>, Extension(user): Extension<Admin
     };
     let (a, actor) = (app.clone(), user.actor());
     let done_ = tokio::task::spawn_blocking(move || {
-        let conn = a.conn();
+        let conn = a.sys.conn();
         let asked = crate::requests::get(&conn, id)?;
         crate::requests::approve(&conn, &a.ledger().read(), &actor, id).map(|release| (asked, release))
     })
@@ -463,9 +472,9 @@ pub async fn approve(State(app): State<Shared>, Extension(user): Extension<Admin
     match done_ {
         Ok((asked, release)) => {
             if asked.as_ref().is_some_and(|r| mine(&user, r)) {
-                chat::notice(&app, &user.token_hash, format!("（管理员同意了发布申请 #{id}，已经上线：第 {} 次发布。）", release.id));
+                chat::notice(&app.app, &user.token_hash, format!("（管理员同意了发布申请 #{id}，已经上线：第 {} 次发布。）", release.id));
                 if posted.one("keep") == "1" {
-                    chat::approve_conversation(&app, &user.token_hash);
+                    chat::approve_conversation(&app.app, &user.token_hash);
                 }
             }
             done(&addr, &headers)
@@ -475,14 +484,14 @@ pub async fn approve(State(app): State<Shared>, Extension(user): Extension<Admin
 }
 
 /// `POST /admin/requests/<id>/decline`: the admin says no. The drafts stay.
-pub async fn decline(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, axum::extract::Path(id): axum::extract::Path<i64>, req: Request) -> Response {
+pub async fn decline(app: Office, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, axum::extract::Path(id): axum::extract::Path<i64>, req: Request) -> Response {
     let headers = req.headers().clone();
     if let Err(o) = content::checked(&user, req).await {
         return o.into_response();
     }
     let (a, actor) = (app.clone(), user.actor());
     let done_ = tokio::task::spawn_blocking(move || {
-        let conn = a.conn();
+        let conn = a.sys.conn();
         let asked = crate::requests::get(&conn, id)?;
         crate::requests::decline(&conn, &actor, id).map(|_| asked)
     })
@@ -491,7 +500,7 @@ pub async fn decline(State(app): State<Shared>, Extension(user): Extension<Admin
     match done_ {
         Ok(asked) => {
             if asked.as_ref().is_some_and(|r| mine(&user, r)) {
-                chat::notice(&app, &user.token_hash, format!("（管理员没有同意发布申请 #{id}，改动还是草稿。）"));
+                chat::notice(&app.app, &user.token_hash, format!("（管理员没有同意发布申请 #{id}，改动还是草稿。）"));
             }
             done(&addr, &headers)
         }
@@ -500,12 +509,12 @@ pub async fn decline(State(app): State<Shared>, Extension(user): Extension<Admin
 }
 
 /// `POST /admin/chat/approval/revoke`: the conversation's standing approval is taken back.
-pub async fn revoke(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, req: Request) -> Response {
+pub async fn revoke(app: Office, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, req: Request) -> Response {
     let headers = req.headers().clone();
     if let Err(o) = content::checked(&user, req).await {
         return o.into_response();
     }
-    chat::revoke_approval(&app, &user.token_hash);
+    chat::revoke_approval(&app.app, &user.token_hash);
     done(&addr, &headers)
 }
 
@@ -513,17 +522,18 @@ pub async fn revoke(State(app): State<Shared>, Extension(user): Extension<AdminU
 /// conversation. What that release changed goes back to what it was before and is published as the admin, with
 /// their rights; what was changed again since is left as it is and named on the card. If that cannot be published,
 /// nothing is taken back.
-pub async fn undo(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, axum::extract::Path(release): axum::extract::Path<i64>, req: Request) -> Response {
+pub async fn undo(app: Office, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, axum::extract::Path(release): axum::extract::Path<i64>, req: Request) -> Response {
     let headers = req.headers().clone();
     if let Err(o) = content::checked(&user, req).await {
         return o.into_response();
     }
-    if !chat::published_here(&app, &user.token_hash, release) {
+    if !chat::published_here(&app.app, &user.token_hash, release) {
         return (StatusCode::CONFLICT, "这次对话里没有这次直接发布，或者它已经撤回过了。").into_response();
     }
-    let (a, actor) = (app.clone(), user.actor());
+    // The publish was made in the system the conversation is about.
+    let (a, sys, actor) = (app.clone(), chat::system_of(&app, &user.token_hash, &app.sys), user.actor());
     let done_ = tokio::task::spawn_blocking(move || {
-        let conn = a.conn();
+        let conn = sys.conn();
         let (back, left) = changes::undo(&conn, &actor, release, &format!("撤回第 {release} 次发布"))?;
         if back.is_empty() {
             return Err("这次发布的东西之后都又改过了，没有可以撤回的：可以到“发布记录”里一样一样恢复。".to_string());
@@ -542,8 +552,8 @@ pub async fn undo(State(app): State<Shared>, Extension(user): Extension<AdminUse
     .unwrap_or_else(|e| Err(e.to_string()));
     match done_ {
         Ok(left) => {
-            chat::notice(&app, &user.token_hash, format!("（管理员撤回了第 {release} 次发布：线上回到了那次发布之前的样子。）"));
-            chat::undone(&app, &user.token_hash, release, left);
+            chat::notice(&app.app, &user.token_hash, format!("（管理员撤回了第 {release} 次发布：线上回到了那次发布之前的样子。）"));
+            chat::undone(&app.app, &user.token_hash, release, left);
             done(&addr, &headers)
         }
         Err(e) => (StatusCode::CONFLICT, e).into_response(),
@@ -561,7 +571,7 @@ fn parse_seen(s: &str) -> Option<(u64, u64)> {
 /// Server-sent events: one held-open stream per tab while a turn runs. It sends the conversation view at once
 /// (unless the browser already has this revision) and again every time it changes, so streamed text arrives as
 /// it is written. `since` (or `Last-Event-ID` after a reconnect) is the revision the browser has.
-pub async fn events(State(app): State<Shared>, Extension(user): Extension<AdminUser>, headers: HeaderMap, Query(q): Query<Vec<(String, String)>>) -> Response {
+pub async fn events(app: Office, Extension(user): Extension<AdminUser>, headers: HeaderMap, Query(q): Query<Vec<(String, String)>>) -> Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
     let get = |k: &str| q.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
     let seen = headers.get("last-event-id").and_then(|v| v.to_str().ok()).or_else(|| get("since")).and_then(parse_seen);
@@ -576,7 +586,7 @@ pub async fn events(State(app): State<Shared>, Extension(user): Extension<AdminU
                 continue; // nothing new yet: keep waiting (the keep-alive comment holds the line open)
             }
             let (a, u) = (app.clone(), user.clone());
-            let mut view = tokio::task::spawn_blocking(move || view(&a, &u)).await.unwrap_or(Value::Null);
+            let mut view = tokio::task::spawn_blocking(move || view_in(&a, &u)).await.unwrap_or(Value::Null);
             view["html"] = json!(log_html(&view));
             view["turns"] = Value::Null;
             let event = Event::default().id(view["id"].as_str().unwrap_or_default()).retry(Duration::from_millis(RETRY_MS as u64)).data(view.to_string());

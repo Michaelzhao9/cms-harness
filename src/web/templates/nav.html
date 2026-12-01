@@ -37,6 +37,15 @@
 <input type="checkbox" id="nav-open" class="navopen sr" aria-label="{{ '导航'|t }}">
 <label for="nav-open" class="ib navburger" aria-hidden="true">{{ i.icon("caret-down", 18) }}</label>
 </div>
+{#- The system shown, and the others to switch to: only when there are several. -#}
+{% if nav.systems -%}
+<details class="menu sys" data-menu>
+<summary class="item" title="{{ '系统'|t }}">{{ i.icon("columns") }}<span class="label">{% for s in nav.systems %}{% if s.here %}{{ s.title }}{% endif %}{% endfor %}</span>{{ i.icon("caret-down", 14) }}</summary>
+<div class="pop" role="menu" aria-label="{{ '系统'|t }}">
+{% for s in nav.systems %}<a href="/admin?system={{ s.name }}" role="menuitemradio" aria-checked="{{ 'true' if s.here else 'false' }}">{{ s.title }}</a>
+{% endfor %}</div>
+</details>
+{% endif -%}
 {#- What waits to be published, and the way to its review: under the name, on every page. With nothing
     waiting it stays, quiet, so the nav does not jump. -#}
 <a class="btn publish{% if not chat.pending %} idle{% endif %}" href="/admin/publish" data-publish="nav" title="{{ '发布'|t }}">{{ i.icon("arrow-up", 16) }}<span class="label">{{ "发布"|t }}</span><span class="count">{{ chat.pending }}</span></a>

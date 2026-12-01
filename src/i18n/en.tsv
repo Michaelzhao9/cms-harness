@@ -1985,3 +1985,4 @@ AI 助理	AI assistant
 等了 {} 秒，这个地址没有回答：请检查接口地址。	Waited {} seconds and this address did not answer: check the address.
 接口地址要是 https:// 开头、在公网上的地址。	The address must start with https:// and be on the internet.
 找不到 {} 这个地址：请检查接口地址。	Could not find {}: check the address.
+系统	System

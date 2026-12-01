@@ -114,14 +114,14 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
         if ending && !session::use_preview(&a.ledger().conn(), &token) {
             return gone();
         }
-        // Whom the token was made for, as the ledger has them now.
-        let (actor, admin_lang) = {
+        // Whom the token was made for, as the ledger has them now, and the system whose pages it shows.
+        let (actor, admin_lang, system) = {
             let ledger = a.ledger().read();
-            (session::preview_actor(&ledger, &token), session::preview_lang(&ledger, &token))
+            (session::preview_actor(&ledger, &token), session::preview_lang(&ledger, &token), session::preview_system(&ledger, &token))
         };
+        // A system gone, or one the admin no longer reaches, is nothing to them.
+        let Some(site) = a.system(&system).filter(|s| actor.as_ref().is_some_and(|actor| crate::systems::may(&a, actor, s))) else { return gone() };
         // On the writer from here: a function called from the frame runs on it.
-        // ponytail: the preview is system `site`'s; each system's with task 5 of the systems plan.
-        let site = a.site();
         let conn = site.conn();
         // The preview of an admin with surfaces of their own shows those surfaces' drafts: a page or a function of
         // another surface is not there for them. What pages load from the site's own folders (a stylesheet, a

@@ -1,11 +1,11 @@
 //! Admin pages: the shared nav, the shell's home page, the nav preference, the publish review and the release history.
 
+use super::Office;
 use super::content::{self, Out};
 use super::session::{self, AdminUser};
 use crate::auth::Scope;
 use crate::changes::{self, Target};
-use crate::{App, Shared};
-use axum::extract::{Query, Request, State};
+use axum::extract::{Query, Request};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Extension, Form};
@@ -326,11 +326,11 @@ fn admins_only(user: &AdminUser) -> Result<(), Out> {
 /// `GET /admin/timers`: what the environment does by the clock: the functions it calls, the routines the
 /// assistant carries out, and how the last runs went. An admin with surfaces of their own is shown the timers
 /// whose function is in one of their surfaces' folders, and the routines that run as them.
-pub async fn timers(State(app): State<Shared>, Extension(user): Extension<AdminUser>) -> Response {
+pub async fn timers(app: Office, Extension(user): Extension<AdminUser>) -> Response {
     content::blocking(move || {
         admins_only(&user)?;
         let (timers, routines, runs) = {
-            let conn = app.conn();
+            let conn = app.sys.conn();
             let reach = crate::reach::Reach::of(&conn, &user.actor());
             let mut timers = crate::timers::list(&conn).map_err(content::internal)?;
             let mut routines = crate::routines::list(&conn).map_err(content::internal)?;
@@ -368,13 +368,13 @@ pub struct FitQuery {
 
 /// `GET /admin/env/fit?end=<name>`: whether a surface works as it stands in the drafts (empty name: the site itself).
 /// `GET /admin/env/routine/<id>`: what one run of a routine did, step by step.
-pub async fn routine_run(State(app): State<Shared>, Extension(user): Extension<AdminUser>, axum::extract::Path(id): axum::extract::Path<i64>) -> Response {
+pub async fn routine_run(app: Office, Extension(user): Extension<AdminUser>, axum::extract::Path(id): axum::extract::Path<i64>) -> Response {
     content::blocking(move || {
         admins_only(&user)?;
-        let found = crate::routines::runs(&app.conn(), None, 200).map_err(content::internal)?.into_iter().find(|r| r["id"] == id);
+        let found = crate::routines::runs(&app.sys.conn(), None, 200).map_err(content::internal)?.into_iter().find(|r| r["id"] == id);
         // A run of a routine that is not theirs is answered as one that is not there.
         let found = found.filter(|run| {
-            let conn = app.conn();
+            let conn = app.sys.conn();
             user.whole() || crate::routines::load(&conn, true).iter().chain(&crate::routines::load(&conn, false)).any(|r| r.by == user.email && run["name"] == r.name.as_str())
         });
         let mut run = found.ok_or_else(|| Out::Fail(StatusCode::NOT_FOUND, format!("没有编号为 {id} 的例行任务运行记录（每个例行任务只留最近 20 次）。")))?;
@@ -384,7 +384,7 @@ pub async fn routine_run(State(app): State<Shared>, Extension(user): Extension<A
     .await
 }
 
-pub async fn fit(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<FitQuery>) -> Response {
+pub async fn fit(app: Office, Extension(user): Extension<AdminUser>, Query(q): Query<FitQuery>) -> Response {
     content::blocking(move || {
         let check = content::tool(&app, &user, "check_end", json!({ "end": q.end })).map_err(|e| Out::Fail(StatusCode::NOT_FOUND, e))?;
         Ok(fit_page(&app, &user, q.end.trim(), Value::Null, check))
@@ -394,7 +394,7 @@ pub async fn fit(State(app): State<Shared>, Extension(user): Extension<AdminUser
 
 /// `POST /admin/env/wrap` (multipart: `csrf`, `file`, `end`, `title`, `replace`): a project the builder already
 /// has is brought into a surface; the answer is how it fits. The same tool and scope check as `wrap_project`.
-pub async fn wrap(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn wrap(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -418,9 +418,9 @@ pub async fn wrap(State(app): State<Shared>, Extension(user): Extension<AdminUse
 
 /// The page that says how a surface fits: what a hand-over did (`report`, when it just happened) and what is still
 /// missing (`check`).
-fn fit_page(app: &App, user: &AdminUser, end: &str, report: Value, check: Value) -> Out {
+fn fit_page(app: &Office, user: &AdminUser, end: &str, report: Value, check: Value) -> Out {
     let this = {
-        let conn = app.conn();
+        let conn = app.sys.conn();
         ends_of(&conn, &app.name(&conn, true), &|n| crate::ends::url(app, n)).into_iter().find(|e| e["name"] == end).unwrap_or(Value::Null)
     };
     let ctx = json!({ "end": this, "report": report, "check": check });
@@ -459,7 +459,7 @@ pub(super) fn back_to(origin: &str, headers: &HeaderMap) -> String {
         .to_string()
 }
 
-pub async fn prefs(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Extension(addr): Extension<super::address::Address>, headers: HeaderMap, Form(f): Form<PrefsForm>) -> Response {
+pub async fn prefs(app: Office, Extension(user): Extension<AdminUser>, Extension(addr): Extension<super::address::Address>, headers: HeaderMap, Form(f): Form<PrefsForm>) -> Response {
     if let Err(s) = session::check_csrf(&user, &f.csrf) {
         return (s, "表单已失效，请刷新页面后再试。").into_response();
     }
@@ -472,7 +472,7 @@ pub async fn prefs(State(app): State<Shared>, Extension(user): Extension<AdminUs
     };
     let a = app.clone();
     let saved = tokio::task::spawn_blocking(move || {
-        let conn = a.conn();
+        let conn = a.sys.conn();
         // Only a surface there is (drafted or live) is remembered, so the preferences hold no names made up.
         if folds && !f.end.is_empty() && ![true, false].iter().any(|draft| crate::ends::load(&conn, *draft).iter().any(|e| e.name == f.end)) {
             return Err((StatusCode::BAD_REQUEST, "没有这个端。".to_string()));
@@ -537,7 +537,7 @@ fn line(s: &str) -> String {
 
 /// Where a pending change sits, and old against new for each field it changes. Anything that cannot be read
 /// any more (a collection gone meanwhile) falls back to the pending entry's own title.
-fn describe(app: &App, p: &Value, target: &Target) -> (Vec<String>, Vec<Value>, Option<String>) {
+fn describe(app: &Office, p: &Value, target: &Target) -> (Vec<String>, Vec<Value>, Option<String>) {
     let title = p["title"].as_str().unwrap_or_default().to_string();
     let changed = p["kind"] == "changed";
     match target {
@@ -558,7 +558,7 @@ fn describe(app: &App, p: &Value, target: &Target) -> (Vec<String>, Vec<Value>, 
             (vec![def.title.clone(), content::record_title(&def, &current, *id)], pairs, None)
         }
         Target::Notes => {
-            let texts: Option<(Option<String>, Option<String>)> = app.conn().query_row("SELECT published, draft FROM notes WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).ok();
+            let texts: Option<(Option<String>, Option<String>)> = app.sys.conn().query_row("SELECT published, draft FROM notes WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).ok();
             let text = |j: Option<String>| j.and_then(|j| serde_json::from_str::<String>(&j).ok()).unwrap_or_default();
             let (old, new) = texts.map(|(o, n)| (text(o), text(n))).unwrap_or_default();
             // A first version has nothing to strike through.
@@ -573,14 +573,14 @@ fn describe(app: &App, p: &Value, target: &Target) -> (Vec<String>, Vec<Value>, 
         }
         Target::Setting(key) if key == "member_login" || key == "member_signup" => {
             let on = |v: Value| if v == json!(true) { "开" } else { "关" };
-            let conn = app.conn();
+            let conn = app.sys.conn();
             let (old, new) = (on(crate::changes::setting(&conn, key, false)), on(crate::changes::setting(&conn, key, true)));
             (vec!["设置".into(), title], vec![json!({ "field": "状态", "old": changed.then_some(old), "new": new })], None)
         }
         // The import map and script origins decide what code the live site runs: the reviewer sees every entry that
         // changes, each in full, never a cut-off dump that padding could push the dangerous line out of.
         Target::Setting(key) => {
-            let conn = app.conn();
+            let conn = app.sys.conn();
             let (old, new) = (crate::changes::setting(&conn, key, false), crate::changes::setting(&conn, key, true));
             (vec!["设置".into(), title], setting_pairs(key, &old, &new), None)
         }
@@ -612,12 +612,12 @@ fn missing_scopes(actor: &crate::auth::Actor, target: &Target) -> String {
 
 /// The review: every pending change, a box for each one the admin may publish, and the dry run of the default
 /// release (everything they may publish). `checked` is what a refused form had ticked; `None` ticks all.
-fn publish_page(app: &App, user: &AdminUser, checked: Option<&[String]>, note: &str, error: Option<String>) -> Result<Out, Out> {
+fn publish_page(app: &Office, user: &AdminUser, checked: Option<&[String]>, note: &str, error: Option<String>) -> Result<Out, Out> {
     let actor = user.actor();
     let pending = content::tool(app, user, "list_pending", json!({})).map_err(content::internal)?;
     // The newest change to each draft, which its row offers to take back (the server checks it when asked).
     let newest = {
-        let conn = app.conn();
+        let conn = app.sys.conn();
         crate::hand::count(&conn).and_then(|_| crate::hand::newest(&conn)).map_err(content::internal)?
     };
     let mut items = vec![];
@@ -643,7 +643,7 @@ fn publish_page(app: &App, user: &AdminUser, checked: Option<&[String]>, note: &
     } else if publishable.is_empty() {
         json!({ "ok": false, "problems": ["这些改动你都没有权限发布。"] })
     } else {
-        match changes::dry_run_publish(&app.conn(), &app.ledger().read(), &actor, Some(&publishable)) {
+        match changes::dry_run_publish(&app.sys.conn(), &app.ledger().read(), &actor, Some(&publishable)) {
             Ok(_) => json!({ "ok": true }),
             Err(e) => {
                 let rest = e.strip_prefix("发布被拦下，什么都没有上线。").unwrap_or(&e);
@@ -653,7 +653,7 @@ fn publish_page(app: &App, user: &AdminUser, checked: Option<&[String]>, note: &
     };
     let status = if error.is_some() { StatusCode::BAD_REQUEST } else { StatusCode::OK };
     let can_publish = actor.can(crate::auth::Scope::Publish);
-    let conn = app.conn();
+    let conn = app.sys.conn();
     // An admin with surfaces of their own sees the schedules they set and the requests wholly within reach.
     let reach = crate::reach::Reach::of(&conn, &actor);
     let schedules: Vec<Value> =
@@ -727,19 +727,19 @@ fn releases(conn: &Connection, actor: &crate::auth::Actor, only: Option<i64>) ->
     Ok(out)
 }
 
-fn releases_page(app: &App, user: &AdminUser, restored: bool, error: Option<String>) -> Result<Out, Out> {
-    let list = releases(&app.conn(), &user.actor(), None).map_err(|e| content::internal(format!("读取发布记录失败：{e}")))?;
+fn releases_page(app: &Office, user: &AdminUser, restored: bool, error: Option<String>) -> Result<Out, Out> {
+    let list = releases(&app.sys.conn(), &user.actor(), None).map_err(|e| content::internal(format!("读取发布记录失败：{e}")))?;
     let status = if error.is_some() { StatusCode::BAD_REQUEST } else { StatusCode::OK };
     let ctx = json!({ "releases": list, "restored": restored, "error": error, "restore_note": RESTORE_NOTE });
     Ok(Out::Page(status, "releases.html", content::shell(app, user, "releases", ctx)))
 }
 
-pub async fn publish_review(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
+pub async fn publish_review(app: Office, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
     let done = q.iter().find(|(k, _)| k == "done").and_then(|(_, v)| v.parse::<i64>().ok());
     content::blocking(move || match done {
         None => publish_page(&app, &user, None, PUBLISH_NOTE, None),
         Some(id) => {
-            let list = releases(&app.conn(), &user.actor(), Some(id)).map_err(|e| content::internal(format!("读取发布记录失败：{e}")))?;
+            let list = releases(&app.sys.conn(), &user.actor(), Some(id)).map_err(|e| content::internal(format!("读取发布记录失败：{e}")))?;
             let release = list.into_iter().next().ok_or_else(|| Out::Fail(StatusCode::NOT_FOUND, format!("没有编号为 {id} 的发布记录。")))?;
             Ok(Out::Page(StatusCode::OK, "publish.html", content::shell(&app, &user, "publish", json!({ "done": release }))))
         }
@@ -747,7 +747,7 @@ pub async fn publish_review(State(app): State<Shared>, Extension(user): Extensio
     .await
 }
 
-pub async fn publish(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn publish(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -771,7 +771,7 @@ pub async fn publish(State(app): State<Shared>, Extension(user): Extension<Admin
 
 /// `POST /admin/publish/schedule`: the checked changes go live at the time given (in the browser's zone, `tz` minutes
 /// ahead of UTC; admin.js fills it in, UTC without it).
-pub async fn schedule(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn schedule(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
@@ -779,12 +779,12 @@ pub async fn schedule(State(app): State<Shared>, Extension(user): Extension<Admi
     content::blocking(move || schedule_blocking(&app, &user, &posted)).await
 }
 
-fn schedule_blocking(app: &App, user: &AdminUser, posted: &content::Posted) -> Result<Out, Out> {
+fn schedule_blocking(app: &Office, user: &AdminUser, posted: &content::Posted) -> Result<Out, Out> {
     let targets = posted.fields.get("target").cloned().unwrap_or_default();
     let note = posted.note(PUBLISH_NOTE);
     let tz = posted.one("tz").trim().parse::<i64>().unwrap_or(0).clamp(-14 * 60, 14 * 60);
     let made = {
-        let conn = app.conn();
+        let conn = app.sys.conn();
         crate::schedule::normalize(&conn, posted.one("at"), tz).and_then(|at| crate::schedule::create(&conn, &user.actor(), &at, Some(targets.clone()), &note))
     };
     match made {
@@ -794,7 +794,7 @@ fn schedule_blocking(app: &App, user: &AdminUser, posted: &content::Posted) -> R
 }
 
 /// `POST /admin/publish/schedule/<id>/cancel`.
-pub async fn cancel_schedule(State(app): State<Shared>, Extension(user): Extension<AdminUser>, axum::extract::Path(id): axum::extract::Path<i64>, req: Request) -> Response {
+pub async fn cancel_schedule(app: Office, Extension(user): Extension<AdminUser>, axum::extract::Path(id): axum::extract::Path<i64>, req: Request) -> Response {
     if let Err(o) = content::checked(&user, req).await {
         return o.into_response();
     }
@@ -803,7 +803,7 @@ pub async fn cancel_schedule(State(app): State<Shared>, Extension(user): Extensi
             return publish_page(&app, &user, None, PUBLISH_NOTE, Some("你没有发布权限，不能取消定时发布。".into()));
         }
         // The lock is released before the page below takes it again.
-        let cancelled = crate::schedule::cancel(&app.conn(), &user.actor(), id);
+        let cancelled = crate::schedule::cancel(&app.sys.conn(), &user.actor(), id);
         match cancelled {
             Ok(()) => Ok(Out::Go("/admin/publish".into())),
             Err(e) => publish_page(&app, &user, None, PUBLISH_NOTE, Some(e)),
@@ -812,12 +812,12 @@ pub async fn cancel_schedule(State(app): State<Shared>, Extension(user): Extensi
     .await
 }
 
-pub async fn release_history(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
+pub async fn release_history(app: Office, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
     let restored = q.iter().any(|(k, v)| k == "restored" && v == "1");
     content::blocking(move || releases_page(&app, &user, restored, None)).await
 }
 
-pub async fn restore(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn restore(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),

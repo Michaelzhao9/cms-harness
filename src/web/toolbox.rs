@@ -2,12 +2,13 @@
 //! form per tool, made from the tool's own schema, run as the logged-in admin with the same checks. Nothing the
 //! assistant can do is out of a person's reach, and a tool added later is here without anything written for it.
 
+use super::Office;
 use super::content::{self, blocking, internal, Out};
 use super::session::AdminUser;
 use crate::changes::Target;
 use crate::site::{self, Mode};
-use crate::{hand, tools, Shared};
-use axum::extract::{Path, Query, Request, State};
+use crate::{hand, tools};
+use axum::extract::{Path, Query, Request};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Extension;
@@ -62,6 +63,8 @@ fn fields(spec: &tools::ToolSpec, values: &Map<String, Value>) -> Vec<Value> {
         .as_object()
         .into_iter()
         .flatten()
+        // The page is about the system the back office shows: the form does not ask which.
+        .filter(|(name, _)| *name != "system")
         .map(|(name, schema)| {
             json!({
                 // A note is asked of every change; left empty here, it is `NOTE`.
@@ -97,7 +100,7 @@ fn arguments(spec: &tools::ToolSpec, posted: &content::Posted) -> Result<Value, 
 
 /// The page: every tool the admin may use, each a form. `open` is the tool shown open, `values` what its fields
 /// hold, `result` or `error` what running it gave.
-fn page(app: &crate::App, user: &AdminUser, open: &str, values: &Map<String, Value>, result: Option<&Value>, error: Option<String>, status: StatusCode) -> Out {
+fn page(app: &Office, user: &AdminUser, open: &str, values: &Map<String, Value>, result: Option<&Value>, error: Option<String>, status: StatusCode) -> Out {
     let actor = user.actor();
     let none = Map::new();
     let list: Vec<Value> = tools::specs()
@@ -112,7 +115,7 @@ fn page(app: &crate::App, user: &AdminUser, open: &str, values: &Map<String, Val
 
 /// `GET /admin/tools`: the forms. `?tool=<name>` opens one, and `path`, `name`, `id` or `collection` fills the field
 /// of that name; a file to write that names its `path` alone comes with the file's draft, ready to edit.
-pub async fn show(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
+pub async fn show(app: Office, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
     blocking(move || {
         // A link says which form and what it is about, never what to do to it: a form that came filled in (what to
         // write, the note that lets it run) would run as someone else wrote it at one press of the button.
@@ -121,7 +124,7 @@ pub async fn show(State(app): State<Shared>, Extension(user): Extension<AdminUse
         let open = q.iter().find(|(k, _)| k == "tool").map_or("", |(_, v)| v.as_str());
         if let (true, Some(path), false) = (open == "write_site_file", values.get("path").and_then(Value::as_str), values.contains_key("content")) {
             if !site::is_binary(path) {
-                if let Some(content) = site::file(&app.conn(), Mode::Preview, path).map_err(internal)? {
+                if let Some(content) = site::file(&app.sys.conn(), Mode::Preview, path).map_err(internal)? {
                     values.insert("content".into(), json!(content));
                 }
             }
@@ -132,11 +135,11 @@ pub async fn show(State(app): State<Shared>, Extension(user): Extension<AdminUse
 }
 
 /// `GET /admin/source?p=<page address>`: the form that edits the source of the file behind that page.
-pub async fn source(State(app): State<Shared>, Extension(_user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
+pub async fn source(app: Office, Extension(_user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
     blocking(move || {
         let address = q.iter().find(|(k, _)| k == "p").map_or("/", |(_, v)| v.as_str());
         let rel = address.split(['?', '#']).next().unwrap_or_default().trim_start_matches('/');
-        let conn = app.conn();
+        let conn = app.sys.conn();
         for file in crate::pages::candidates(rel) {
             if site::check_path(&file).is_ok() && site::file(&conn, Mode::Preview, &file).map_err(internal)?.is_some() {
                 return Ok(Out::Go(format!("/admin/tools?tool=write_site_file&path={}#t-write_site_file", percent_encoding::utf8_percent_encode(&file, percent_encoding::NON_ALPHANUMERIC))));
@@ -149,7 +152,7 @@ pub async fn source(State(app): State<Shared>, Extension(_user): Extension<Admin
 }
 
 /// `POST /admin/tools/<name>`: runs the tool as this admin with what the form holds, and shows what it gave.
-pub async fn run(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(name): Path<String>, req: Request) -> Response {
+pub async fn run(app: Office, Extension(user): Extension<AdminUser>, Path(name): Path<String>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return axum::response::IntoResponse::into_response(o),
@@ -168,12 +171,12 @@ pub async fn run(State(app): State<Shared>, Extension(user): Extension<AdminUser
         // A site file written by hand is a hand edit like one made on the canvas: listed, and taken back there.
         let file = args["path"].as_str().filter(|_| matches!(spec.name, "write_site_file" | "edit_site_file" | "delete_site_file")).filter(|p| site::check_path(p).is_ok()).map(String::from);
         let before = match &file {
-            Some(p) => Some(hand::before(&app.conn(), &[Target::File(p.clone())]).map_err(internal)?),
+            Some(p) => Some(hand::before(&app.sys.conn(), &[Target::File(p.clone())]).map_err(internal)?),
             None => None,
         };
-        let out = tools::call(&app, &actor, spec.name, args);
+        let out = tools::call_in(&app, &app.sys, &actor, spec.name, args);
         if let (Some(before), Some(p), Ok(_)) = (before, &file, &out) {
-            hand::record(&app.conn(), &actor, before, &json!({ "kind": "file", "file": p, "tool": spec.name })).map_err(internal)?;
+            hand::record(&app.sys.conn(), &actor, before, &json!({ "kind": "file", "file": p, "tool": spec.name })).map_err(internal)?;
         }
         Ok(match out {
             Ok(result) => page(&app, &user, &name, &values, Some(&result), None, StatusCode::OK),

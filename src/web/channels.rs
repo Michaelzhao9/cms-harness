@@ -111,7 +111,7 @@ fn scripted(req: &Request) -> bool {
 }
 
 /// Back to the section, or the Settings page with what went wrong; for the page's script, just the words.
-async fn answer(app: Shared, user: AdminUser, plain: bool, done: Result<(), String>) -> Response {
+async fn answer(app: super::Office, user: AdminUser, plain: bool, done: Result<(), String>) -> Response {
     let mut resp = match done {
         Ok(()) if plain => StatusCode::NO_CONTENT.into_response(),
         Ok(()) => Redirect::to(SECTION).into_response(),
@@ -123,7 +123,7 @@ async fn answer(app: Shared, user: AdminUser, plain: bool, done: Result<(), Stri
 }
 
 /// `POST /admin/settings/channels/weixin`: asks WeChat for a QR code and starts following the sign-in.
-pub async fn weixin_start(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn weixin_start(State(app): State<Shared>, office: super::Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let plain = scripted(&req);
     if let Err(o) = content::checked(&user, req).await {
         return o.into_response();
@@ -132,11 +132,11 @@ pub async fn weixin_start(State(app): State<Shared>, Extension(user): Extension<
         return no;
     }
     let started = signin::begin(&app, link::Owner::Admin(user.id)).await;
-    answer(app, user, plain, started).await
+    answer(office, user, plain, started).await
 }
 
 /// `POST /admin/settings/channels/pin`: the digits the phone shows.
-pub async fn pin(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn pin(State(app): State<Shared>, office: super::Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let plain = scripted(&req);
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
@@ -150,17 +150,17 @@ pub async fn pin(State(app): State<Shared>, Extension(user): Extension<AdminUser
     } else {
         Err("现在没有正在进行的微信连接：请重新点一次「连接微信」。".to_string())
     };
-    answer(app, user, plain, done).await
+    answer(office, user, plain, done).await
 }
 
 /// `POST /admin/settings/channels/dismiss`: puts a finished or failed sign-in's card away.
-pub async fn dismiss(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn dismiss(State(app): State<Shared>, office: super::Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let plain = scripted(&req);
     if let Err(o) = content::checked(&user, req).await {
         return o.into_response();
     }
     signin::dismiss(&app, link::Owner::Admin(user.id));
-    answer(app, user, plain, Ok(())).await
+    answer(office, user, plain, Ok(())).await
 }
 
 /// `GET /admin/settings/channels/state`: a word that changes whenever what the section shows for this admin
@@ -186,7 +186,7 @@ pub async fn state(State(app): State<Shared>, Extension(user): Extension<AdminUs
 
 /// `POST /admin/settings/channels/telegram`: a bot's token, checked with Telegram and kept sealed; the bot then
 /// waits for the admin to open its pairing link.
-pub async fn telegram_add(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn telegram_add(State(app): State<Shared>, office: super::Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let plain = scripted(&req);
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
@@ -214,12 +214,12 @@ pub async fn telegram_add(State(app): State<Shared>, Extension(user): Extension<
         Ok(())
     }
     .await;
-    answer(app, user, plain, added).await
+    answer(office, user, plain, added).await
 }
 
 /// `POST /admin/settings/channels/add`: a platform that calls in, by what its console gave. The platform is asked
 /// whether the credentials are good before anything is kept.
-pub async fn add(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
+pub async fn add(State(app): State<Shared>, office: super::Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let plain = scripted(&req);
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
@@ -235,7 +235,7 @@ pub async fn add(State(app): State<Shared>, Extension(user): Extension<AdminUser
         }
         None => Err("没有这种聊天软件。".to_string()),
     };
-    answer(app, user, plain, added).await
+    answer(office, user, plain, added).await
 }
 
 /// Any request to `/_hc/chat/<id>/<key>`: a platform calling in to its connection. Nobody is signed in here:
@@ -249,7 +249,7 @@ pub async fn hook(State(app): State<Shared>, Path((id, key)): Path<(i64, String)
 }
 
 /// `POST /admin/settings/channels/<id>/delete`: the connection is forgotten and its worker stops.
-pub async fn remove(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
+pub async fn remove(State(app): State<Shared>, office: super::Office, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
     let plain = scripted(&req);
     if let Err(o) = content::checked(&user, req).await {
         return o.into_response();
@@ -265,5 +265,5 @@ pub async fn remove(State(app): State<Shared>, Extension(user): Extension<AdminU
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
-    answer(app, user, plain, done).await
+    answer(office, user, plain, done).await
 }

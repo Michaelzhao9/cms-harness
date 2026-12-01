@@ -4,14 +4,15 @@
 //! is escaped. Edits are drafts like any other change, and each one is written down (`hand`), so the admin can
 //! show what was changed by hand and take any of it back.
 
+use super::Office;
 use super::content::{blocking, internal, Out};
 use super::session::{self, AdminUser};
 use crate::changes::{self, Target};
 use crate::db::Connection;
 use crate::schema::{CollectionDef, FieldDef, FieldType};
 use crate::site::{self, Mode};
-use crate::{canvas, hand, Shared};
-use axum::extract::{Path, State};
+use crate::{canvas, hand};
+use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::{Extension, Form};
@@ -179,7 +180,7 @@ fn save_page(conn: &Connection, user: &AdminUser, id: i64, page: &Value) -> Resu
 
 /// Puts the checked new content of an element's source into its draft, as one hand edit that can be taken back:
 /// a page's file, or a record's rich text. Returns the entry, which the page puts on its line of operations.
-fn stage(app: &crate::App, conn: &Connection, user: &AdminUser, path: &str, new: &str, what: &Value) -> Result<Option<i64>, Out> {
+fn stage(app: &Office, conn: &Connection, user: &AdminUser, path: &str, new: &str, what: &Value) -> Result<Option<i64>, Out> {
     let Some((id, field)) = canvas::record_of(path) else {
         site::check_file(path, new).map_err(bad)?;
         let before = hand::before(conn, &[Target::File(path.to_string())]).map_err(internal)?;
@@ -197,7 +198,7 @@ fn stage(app: &crate::App, conn: &Connection, user: &AdminUser, path: &str, new:
     let target = Target::Record(id);
     let before = hand::before(conn, std::slice::from_ref(&target)).map_err(internal)?;
     // `update_record` checks it as it checks every write of a record: who may, and within whose reach.
-    crate::tools::call_on(app, conn, &user.actor(), "update_record", json!({ "id": id, "data": { field: new }, "note": TYPED_NOTE })).map_err(bad)?;
+    crate::tools::call_on(app, &app.sys, conn, &user.actor(), "update_record", json!({ "id": id, "data": { field: new }, "note": TYPED_NOTE })).map_err(bad)?;
     hand::record(conn, &user.actor(), before, what).map_err(internal)
 }
 
@@ -381,10 +382,10 @@ fn may_edit(user: &AdminUser) -> Result<(), Out> {
 }
 
 /// Sets or clears one style property of one element, for one width tier.
-pub async fn style(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Form(f): Form<StyleForm>) -> Response {
+pub async fn style(app: Office, Extension(user): Extension<AdminUser>, Form(f): Form<StyleForm>) -> Response {
     blocking(move || {
         allowed(&user, &f.csrf)?;
-        let conn = app.conn();
+        let conn = app.sys.conn();
         let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
         let k = key(&path, &tag);
         let fp = canvas::fingerprint(&source, &tag);
@@ -406,14 +407,14 @@ pub async fn style(State(app): State<Shared>, Extension(user): Extension<AdminUs
 /// Replaces the text of one element: of a record's field when the preview traced it there (`field`), in a record's
 /// rich text when the element is one of its own, in its template when the page writes it there, else in the
 /// record it came from (`from_record`).
-pub async fn text(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Form(f): Form<TextForm>) -> Response {
+pub async fn text(app: Office, Extension(user): Extension<AdminUser>, Form(f): Form<TextForm>) -> Response {
     blocking(move || {
         session::check_csrf(&user, &f.csrf).map_err(|s| Out::Fail(s, "表单已失效，请刷新页面后再试。".into()))?;
         // A text the preview traced to its record: written there, whatever the page around it is.
         if !f.field.is_empty() {
             return typed_field(&app, &user, &f);
         }
-        let conn = app.conn();
+        let conn = app.sys.conn();
         let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
         // Writing a record's text is an editor's work; changing a page is a builder's.
         let body = canvas::record_of(&path).is_some();
@@ -480,11 +481,11 @@ pub async fn text(State(app): State<Shared>, Extension(user): Extension<AdminUse
 /// (`text` then says the page cannot be changed there). Answers as `text` does, with what was changed.
 // ponytail: found by its value, not traced through the template; a text that two records share is left to the
 // chat or the record's own page. Trace outputs in the preview's render if that turns out common.
-fn from_record(app: &crate::App, user: &AdminUser, was: &str, text: &str) -> Result<Out, String> {
+fn from_record(app: &Office, user: &AdminUser, was: &str, text: &str) -> Result<Out, String> {
     // The preview sends a text as its element held it: the template's own line wrap and indentation around
     // `{{ … }}` are not part of what the record holds.
     let (was, text) = (was.trim(), text.trim());
-    let conn = app.conn();
+    let conn = app.sys.conn();
     // A cheap first look in the database, by the text's longest run that JSON and HTML write as it is; then
     // field by field.
     let run = was.split(['&', '<', '>', '"', '\\', '\n', '\t']).max_by_key(|s| s.len()).unwrap_or_default();
@@ -529,8 +530,8 @@ fn from_record(app: &crate::App, user: &AdminUser, was: &str, text: &str) -> Res
     let target = Target::Record(*id);
     let before = hand::before(&conn, std::slice::from_ref(&target))?;
     drop(conn);
-    crate::tools::call(app, &user.actor(), "update_record", json!({ "id": id, "data": { field: text }, "note": "在预览里直接改文字" }))?;
-    let conn = app.conn();
+    crate::tools::call_in(app, &app.sys, &user.actor(), "update_record", json!({ "id": id, "data": { field: text }, "note": "在预览里直接改文字" }))?;
+    let conn = app.sys.conn();
     let what = json!({ "kind": "record", "label": format!("{collection} · {title}"), "new": text.chars().take(200).collect::<String>() });
     let entry = hand::record(&conn, &user.actor(), before, &what)?;
     done(&conn, json!({ "reload": true, "entry": entry, "record": { "id": id, "collection": collection, "field": title } })).map_err(|_| "".to_string())
@@ -565,13 +566,13 @@ fn record_doc(conn: &Connection, id: i64) -> Option<Written> {
 /// operations. `update_record` checks it as it checks every write (who may, what the field takes). A record that
 /// has never been live takes its address from its title while it is being written: the answer then says where
 /// its page is now (`path`).
-fn write_field(app: &crate::App, user: &AdminUser, rec: &Written, field: &FieldDef, value: Value, said: &str) -> Result<Out, Out> {
+fn write_field(app: &Office, user: &AdminUser, rec: &Written, field: &FieldDef, value: Value, said: &str) -> Result<Out, Out> {
     let Written { id, def, doc: was } = rec;
     let id = *id;
     let target = Target::Record(id);
-    let before = hand::before(&app.conn(), std::slice::from_ref(&target)).map_err(internal)?;
-    crate::tools::call(app, &user.actor(), "update_record", json!({ "id": id, "data": { field.name.as_str(): value }, "note": TYPED_NOTE })).map_err(bad)?;
-    let conn = app.conn();
+    let before = hand::before(&app.sys.conn(), std::slice::from_ref(&target)).map_err(internal)?;
+    crate::tools::call_in(app, &app.sys, &user.actor(), "update_record", json!({ "id": id, "data": { field.name.as_str(): value }, "note": TYPED_NOTE })).map_err(bad)?;
+    let conn = app.sys.conn();
     let mut now = was.clone();
     now[field.name.as_str()] = value;
     let path = match crate::routes::follow_title(&conn, def, id, was, &now).map_err(internal)? {
@@ -600,8 +601,8 @@ fn field_of(conn: &Connection, of: &str) -> Result<(Written, FieldDef), Out> {
 
 /// A text typed into an element that shows one field of one record and nothing else: the field's new value.
 /// Typed where a rich text goes, each line is a paragraph; ended with Enter, the next paragraph begins after them.
-fn typed_field(app: &crate::App, user: &AdminUser, f: &TextForm) -> Result<Out, Out> {
-    let (rec, field) = field_of(&app.conn(), &f.field)?;
+fn typed_field(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> {
+    let (rec, field) = field_of(&app.sys.conn(), &f.field)?;
     match field.kind {
         FieldType::Text => write_field(app, user, &rec, &field, json!(f.text.trim()), &f.text),
         FieldType::Richtext => {
@@ -613,7 +614,7 @@ fn typed_field(app: &crate::App, user: &AdminUser, f: &TextForm) -> Result<Out, 
                 new.push_str("<p></p>");
             }
             let what = json!({ "kind": "record", "label": format!("{} · {}", rec.def.title, field.title), "new": f.text.trim().chars().take(200).collect::<String>() });
-            let conn = app.conn();
+            let conn = app.sys.conn();
             let entry = stage(app, &conn, user, &path, &new, &what)?;
             follow_canvas(&conn, user, &path, old, &new)?;
             done(&conn, json!({ "reload": true, "entry": entry, "edit": next.map(|n| format!("{path}#{n}")) }))
@@ -640,7 +641,7 @@ fn body_place(conn: &Connection, src: &str, field: &str) -> Result<Option<(Strin
 /// Adds `markup` (one element) to a record's rich text, where `body_place` said, with the look it starts with in
 /// the record's own layout. Answers as `add` does.
 #[allow(clippy::too_many_arguments)]
-fn add_to_body(app: &crate::App, conn: &Connection, user: &AdminUser, path: &str, source: &str, after: Option<usize>, markup: &str, look: &[(&str, &str)], added: &str) -> Result<Out, Out> {
+fn add_to_body(app: &Office, conn: &Connection, user: &AdminUser, path: &str, source: &str, after: Option<usize>, markup: &str, look: &[(&str, &str)], added: &str) -> Result<Out, Out> {
     let tags = canvas::tags(source);
     // After the outermost block around the element clicked: rich text has no block made to hold others.
     let end = after.and_then(|n| tags.get(n - 1)).and_then(|clicked| {
@@ -682,11 +683,11 @@ pub struct RecordForm {
 
 /// Makes a record from the preview: a draft of a kind of content that has a page for each record, with nothing
 /// in it yet. Answers with where its own page is, for the preview to open and the person to write on.
-pub async fn new_record(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Form(f): Form<RecordForm>) -> Response {
+pub async fn new_record(app: Office, Extension(user): Extension<AdminUser>, Form(f): Form<RecordForm>) -> Response {
     blocking(move || {
         session::check_csrf(&user, &f.csrf).map_err(|s| Out::Fail(s, "表单已失效，请刷新页面后再试。".into()))?;
         let def = {
-            let conn = app.conn();
+            let conn = app.sys.conn();
             let def = changes::effective_def(&conn, &f.collection).map_err(bad)?;
             if crate::routes::template(&conn, Mode::Preview, &def.name).is_none() {
                 return Err(bad(format!("「{}」还没有自己的网页，所以不能在预览里新建：请到它的列表里新建，或者在对话里说给它做一个网页。", def.title)));
@@ -695,9 +696,9 @@ pub async fn new_record(State(app): State<Shared>, Extension(user): Extension<Ad
         };
         // `create_record` checks who may, like every other way of making one. A draft may wait for the fields it
         // must have: publishing asks for them.
-        let made = crate::tools::call(&app, &user.actor(), "create_record", json!({ "collection": def.name, "data": {}, "note": RECORD_NOTE })).map_err(bad)?;
+        let made = crate::tools::call_in(&app, &app.sys, &user.actor(), "create_record", json!({ "collection": def.name, "data": {}, "note": RECORD_NOTE })).map_err(bad)?;
         let id = made["id"].as_i64().ok_or_else(|| internal("新建的内容没有编号。".into()))?;
-        let conn = app.conn();
+        let conn = app.sys.conn();
         let rec = record_doc(&conn, id).ok_or_else(|| internal("找不到刚新建的内容。".into()))?;
         let path = crate::routes::url_for(&conn, Mode::Preview, &def, id, &rec.doc).ok_or_else(|| internal("刚新建的内容没有网址。".into()))?;
         // It had no draft before: taking the entry back sets the record aside.
@@ -720,13 +721,13 @@ pub struct ElementForm {
 
 /// Removes an element from its template, puts a copy of it right after itself, or trades its place with the
 /// element before or after it. Hand edits of the elements that move go with them.
-pub async fn element_action(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Form(f): Form<ElementForm>) -> Response {
+pub async fn element_action(app: Office, Extension(user): Extension<AdminUser>, Form(f): Form<ElementForm>) -> Response {
     blocking(move || {
         allowed(&user, &f.csrf)?;
         if !["duplicate", "remove", "earlier", "later"].contains(&f.action.as_str()) {
             return Err(bad("只能复制（duplicate）、删除（remove）、往前移（earlier）或往后移（later）。"));
         }
-        let conn = app.conn();
+        let conn = app.sys.conn();
         let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
         let mut what = what(&f.action, &path, &source, &tag);
         let entry = if matches!(f.action.as_str(), "earlier" | "later") {
@@ -762,10 +763,10 @@ pub struct LinkForm {
 }
 
 /// Points a link at another address.
-pub async fn link(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Form(f): Form<LinkForm>) -> Response {
+pub async fn link(app: Office, Extension(user): Extension<AdminUser>, Form(f): Form<LinkForm>) -> Response {
     blocking(move || {
         allowed(&user, &f.csrf)?;
-        let conn = app.conn();
+        let conn = app.sys.conn();
         let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
         let (new, old) = canvas::set_link(&source, tag.n, &f.href).map_err(bad)?;
         let mut what = what("link", &path, &source, &tag);
@@ -792,11 +793,11 @@ pub struct AddForm {
 }
 
 /// Adds an element with the pen. Returns its `src`, so the preview can put it where the click was.
-pub async fn add(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Form(f): Form<AddForm>) -> Response {
+pub async fn add(app: Office, Extension(user): Extension<AdminUser>, Form(f): Form<AddForm>) -> Response {
     blocking(move || {
         allowed(&user, &f.csrf)?;
         let en = crate::i18n::Lang::of_prefs(&user.prefs) == crate::i18n::Lang::En;
-        let conn = app.conn();
+        let conn = app.sys.conn();
         if let Some((path, source, after)) = body_place(&conn, &f.src, &f.field)? {
             let (markup, look) = canvas::new_body_element(&f.kind, en).ok_or_else(|| bad(format!("不能添加“{}”。", f.kind)))?;
             return add_to_body(&app, &conn, &user, &path, &source, after, markup, look, &f.kind);
@@ -812,7 +813,7 @@ pub async fn add(State(app): State<Shared>, Extension(user): Extension<AdminUser
 
 /// Uploads an image and adds it with the pen (`mode=add`, into the element `src` like `add`), or points the
 /// `<img>` at `src` to it (`mode=replace`). Multipart: `csrf`, `src`, `mode`, `file`.
-pub async fn image(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: axum::extract::Request) -> Response {
+pub async fn image(app: Office, Extension(user): Extension<AdminUser>, req: axum::extract::Request) -> Response {
     let posted = match super::content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return axum::response::IntoResponse::into_response(o),
@@ -832,7 +833,7 @@ pub async fn image(State(app): State<Shared>, Extension(user): Extension<AdminUs
         let field = posted.one("field").to_string();
         // Nothing is stored for an element that is not there, or that is not an image to replace.
         {
-            let conn = app.conn();
+            let conn = app.sys.conn();
             if replace || body_place(&conn, &src, &field)?.is_none() {
                 let (_, _, tag) = element(&conn, &src, posted.one("tag"))?;
                 if replace && tag.name != "img" {
@@ -841,12 +842,12 @@ pub async fn image(State(app): State<Shared>, Extension(user): Extension<AdminUs
             }
         }
         // Uploads are checked by their content: images and PDFs. Only an image fits here.
-        let url = crate::media::store_upload(&app, name, bytes).map_err(bad)?;
+        let url = crate::media::store_upload(&app.sys, name, bytes).map_err(bad)?;
         if url.ends_with(".pdf") {
             return Err(bad("这里只能用图片，不能用 PDF。"));
         }
         // Read and write the template under one lock, so nothing written meanwhile is lost.
-        let conn = app.conn();
+        let conn = app.sys.conn();
         if !replace {
             if let Some((path, source, after)) = body_place(&conn, &src, &field)? {
                 let (markup, look) = canvas::body_image(&url).map_err(bad)?;
@@ -884,9 +885,9 @@ pub struct InfoQuery {
 /// What the bar shows about the selected element: how many pages share it (its file is a layout or a
 /// fragment), the widths at which it has edits of its own, where it points when it is a link, and, for an
 /// element of a template on a record's own page, that record (`record`): it can be styled for this record alone.
-pub async fn info(State(app): State<Shared>, axum::extract::Query(q): axum::extract::Query<InfoQuery>) -> Response {
+pub async fn info(app: Office, axum::extract::Query(q): axum::extract::Query<InfoQuery>) -> Response {
     blocking(move || {
-        let conn = app.conn();
+        let conn = app.sys.conn();
         let (path, source, tag) = element(&conn, &q.src, "")?;
         let k = key(&path, &tag);
         let body = canvas::record_of(&path).map(|(id, _)| id);
@@ -934,13 +935,13 @@ pub struct ResetForm {
 }
 
 /// Drops the element's edits for one width, so it looks as the wider widths make it ("reset to desktop").
-pub async fn reset(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Form(f): Form<ResetForm>) -> Response {
+pub async fn reset(app: Office, Extension(user): Extension<AdminUser>, Form(f): Form<ResetForm>) -> Response {
     blocking(move || {
         allowed(&user, &f.csrf)?;
         if !["tablet", "mobile"].contains(&f.tier.as_str()) {
             return Err(bad("只能恢复平板（tablet）或手机（mobile）宽度。"));
         }
-        let conn = app.conn();
+        let conn = app.sys.conn();
         let (path, source, tag) = element(&conn, &f.src, "")?;
         let k = key(&path, &tag);
         let (label, fp) = (canvas::label(&source, &tag), canvas::fingerprint(&source, &tag));
@@ -966,9 +967,9 @@ pub async fn reset(State(app): State<Shared>, Extension(user): Extension<AdminUs
 // ---- what was changed by hand, and taking it back ----
 
 /// The list of hand edits the workbench shows: a fragment of HTML, newest first.
-pub async fn hand_list(State(app): State<Shared>, Extension(user): Extension<AdminUser>) -> Response {
+pub async fn hand_list(app: Office, Extension(user): Extension<AdminUser>) -> Response {
     blocking(move || {
-        let shown = hand::list(&app.conn()).map_err(internal)?;
+        let shown = hand::list(&app.sys.conn()).map_err(internal)?;
         let entries: Vec<Value> = shown
             .into_iter()
             .map(|s| json!({ "id": s.entry.id, "at": s.entry.at, "actor": s.entry.actor, "what": s.entry.what, "undo": s.undo, "along": s.along }))
@@ -1036,13 +1037,13 @@ fn said(lang: crate::i18n::Lang, e: &hand::Entry) -> String {
 
 /// Takes one change back (the assistant's or one by hand). A style edit sets each property back to what it was,
 /// whatever else changed since; an edit that rewrote drafts puts them back, with the later edits of those drafts.
-pub async fn hand_undo(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, Form(f): Form<TakeBackForm>) -> Response {
+pub async fn hand_undo(app: Office, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, Form(f): Form<TakeBackForm>) -> Response {
     blocking(move || take_back(&app, &user, id, &f, false)).await
 }
 
 /// Does a change that was taken back again: a style edit sets each property to what the edit made it; an edit that
 /// rewrote drafts puts back what it had left there, with the edits taken back together with it.
-pub async fn hand_redo(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, Form(f): Form<TakeBackForm>) -> Response {
+pub async fn hand_redo(app: Office, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, Form(f): Form<TakeBackForm>) -> Response {
     blocking(move || take_back(&app, &user, id, &f, true)).await
 }
 
@@ -1050,9 +1051,9 @@ pub async fn hand_redo(State(app): State<Shared>, Extension(user): Extension<Adm
 /// one that is not there; every draft it rewrites must be one they may change. Asking for what is already so is
 /// done at once (the page's line of operations may hold a step undone from elsewhere). When others go with it and
 /// the admin did not agree to that many, nothing is done and the answer says which (`ask`).
-fn take_back(app: &Shared, user: &AdminUser, id: i64, f: &TakeBackForm, redo: bool) -> Result<Out, Out> {
+fn take_back(app: &Office, user: &AdminUser, id: i64, f: &TakeBackForm, redo: bool) -> Result<Out, Out> {
     session::check_csrf(user, &f.csrf).map_err(|s| Out::Fail(s, "表单已失效，请刷新页面后再试。".into()))?;
-    let conn = app.conn();
+    let conn = app.sys.conn();
     let actor = user.actor();
     let reach = crate::reach::Reach::of(&conn, &actor);
     let within = |t: &str| reach.as_ref().is_none_or(|r| Target::parse(t).is_ok_and(|t| r.target(&conn, &t)));
@@ -1149,7 +1150,7 @@ fn address_of(file: &str) -> String {
 
 /// Makes a new page by hand: a file like the pages beside it (same layout), with its title, as a draft. With
 /// `nav`, a link to it is added after the last link of the layout's navigation.
-pub async fn new_page(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Form(f): Form<PageForm>) -> Response {
+pub async fn new_page(app: Office, Extension(user): Extension<AdminUser>, Form(f): Form<PageForm>) -> Response {
     blocking(move || {
         allowed(&user, &f.csrf)?;
         let title = super::simple::named(&f.title, "给网页起个标题（最多 80 个字）。").map_err(bad)?;
@@ -1163,7 +1164,7 @@ pub async fn new_page(State(app): State<Shared>, Extension(user): Extension<Admi
         let file = format!("{address}.html");
         site::check_path(&file).map_err(bad)?;
         let en = crate::i18n::Lang::of_prefs(&user.prefs) == crate::i18n::Lang::En;
-        let conn = app.conn();
+        let conn = app.sys.conn();
         if site::file(&conn, Mode::Preview, &file).map_err(internal)?.is_some() || site::file(&conn, Mode::Preview, &format!("{address}/index.html")).map_err(internal)?.is_some() {
             return Err(bad(format!("已经有 /{address} 这个网页了：换一个网址，或者直接打开它来改。")));
         }
@@ -1210,11 +1211,11 @@ pub struct NavForm {
 }
 
 /// Adds a link to the site's navigation: its name and where it goes.
-pub async fn nav_add(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Form(f): Form<NavForm>) -> Response {
+pub async fn nav_add(app: Office, Extension(user): Extension<AdminUser>, Form(f): Form<NavForm>) -> Response {
     blocking(move || {
         allowed(&user, &f.csrf)?;
         let title = super::simple::named(&f.title, "给这一项起个名字（最多 80 个字）。").map_err(bad)?;
-        let conn = app.conn();
+        let conn = app.sys.conn();
         let entry = link_in_nav(&app, &conn, &user, if f.p.is_empty() { "/" } else { &f.p }, title, &f.href).map_err(bad)?;
         done(&conn, json!({ "entry": entry }))
     })
@@ -1223,7 +1224,7 @@ pub async fn nav_add(State(app): State<Shared>, Extension(user): Extension<Admin
 
 /// Adds a link named `title` to `url` where the page at `address` keeps the site's navigation: a copy of the
 /// last link there, renamed and pointed. Returns its entry; `Err` says why not.
-fn link_in_nav(app: &crate::App, conn: &Connection, user: &AdminUser, address: &str, title: &str, url: &str) -> Result<Option<i64>, String> {
+fn link_in_nav(app: &Office, conn: &Connection, user: &AdminUser, address: &str, title: &str, url: &str) -> Result<Option<i64>, String> {
     let none = "没有找到网站的导航（页面用的版式里要有 <nav>，里面有链接），所以没有加：可以在对话里说把它加到哪里。";
     let (layout, source) = super::simple::nav_file(conn, address)?.ok_or(none)?;
     let last = canvas::nav_link(&source).ok_or(none)?;

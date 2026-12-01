@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS site_settings(key TEXT PRIMARY KEY, value TEXT NOT NU
 CREATE TABLE IF NOT EXISTS admin_sessions(token_hash TEXT PRIMARY KEY, admin_id INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
   csrf TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), expires_at TEXT NOT NULL, prefs TEXT NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS preview_tokens(token_hash TEXT PRIMARY KEY,
-  session TEXT NOT NULL REFERENCES admin_sessions(token_hash) ON DELETE CASCADE, expires_at TEXT NOT NULL, created_at TEXT);
+  session TEXT NOT NULL REFERENCES admin_sessions(token_hash) ON DELETE CASCADE, expires_at TEXT NOT NULL, created_at TEXT, system TEXT);
 CREATE TABLE IF NOT EXISTS login_attempts(key TEXT NOT NULL, at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE INDEX IF NOT EXISTS login_attempts_key ON login_attempts(key, at);
 CREATE INDEX IF NOT EXISTS login_attempts_at ON login_attempts(at);
@@ -178,6 +178,10 @@ fn ledger_structure(conn: &Connection) -> anyhow::Result<()> {
     conn.number_rows("login_attempts")?;
     if !conn.has_column("preview_tokens", "created_at")? {
         conn.execute_batch("ALTER TABLE preview_tokens ADD COLUMN created_at TEXT")?;
+    }
+    // Which system a preview shows (none: `site`).
+    if !conn.has_column("preview_tokens", "system")? {
+        conn.execute_batch("ALTER TABLE preview_tokens ADD COLUMN system TEXT")?;
     }
     // Databases from before per-admin preferences lack the column.
     if !conn.has_column("admins", "prefs")? {

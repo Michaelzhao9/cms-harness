@@ -265,8 +265,10 @@ fn word(text: &str) -> Option<&'static str> {
 /// The request this conversation is waiting on a person for, if any.
 fn waiting_request(app: &Shared, key: &str) -> Option<i64> {
     let asked = app.chat.get(key).cards.iter().rev().find_map(|c| if let Card::Request { id, .. } = c { Some(*id) } else { None })?;
-    // Reading a request lapses those nobody decided on in time: a write, so the writer's connection.
-    let conn = app.conn();
+    // Reading a request lapses those nobody decided on in time: a write, so the writer's connection. Of the system
+    // the conversation is about.
+    let sys = chat::system_of(app, key, &app.site());
+    let conn = sys.conn();
     crate::requests::get(&conn, asked).ok().flatten().filter(|r| r.status == "pending").map(|r| r.id)
 }
 
@@ -293,8 +295,11 @@ fn decide_now(app: &Shared, id: i64, what: &str) -> String {
     };
     let Some((user, c)) = found else { return "这个连接已经断开了。".into() };
     let Some(user) = user else { return "这个连接的管理员账号已经不在了。".into() };
-    let conn = app.conn();
     let (key, actor) = (c.conversation(), user.actor());
+    // In the system the conversation is about.
+    let Ok(sys) = crate::systems::for_actor(app, &actor, None) else { return "这个连接的管理员账号已经不在了。".into() };
+    let sys = chat::system_of(app, &key, &sys);
+    let conn = sys.conn();
     let Some((verb, n)) = what.split_once(':').and_then(|(v, n)| Some((v, n.parse::<i64>().ok()?))) else { return "没看懂这个操作。".into() };
     match verb {
         "yes" | "no" => {
@@ -475,8 +480,13 @@ pub async fn at_once(app: &Shared, id: i64, mut msg: Incoming) -> Result<Turn, V
     let before = (was.messages.len(), was.cards.len(), was.changes.len());
     // Off the worker's own thread: reading the files sent takes a while, and a file that makes the reader fall
     // over must not take the connection with it.
+    // About the admin's own system (`systems::for_actor`), until the conversation is about one.
     let (a, u) = (app.clone(), user.clone());
-    let started = tokio::task::spawn_blocking(move || chat::start(a, &u, msg.text, msg.files, None)).await;
+    let started = tokio::task::spawn_blocking(move || {
+        let shown = crate::systems::for_actor(&a, &u.actor(), None)?;
+        chat::start_in(a, &shown, &u, msg.text, msg.files, None)
+    })
+    .await;
     match started.unwrap_or_else(|_| Err("发来的文件读不了，这条消息没有处理。".into())) {
         Ok(()) => Ok(Turn { conversation: app.chat.version(&key).0, key, before }),
         Err(e) => said(e),

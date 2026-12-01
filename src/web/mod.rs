@@ -200,6 +200,30 @@ impl Sys {
     }
 }
 
+/// The back office as a page of it works: the harness, and the system it shows (`guarded` picks it). Derefs to
+/// the harness; what is a system's is `sys`'s.
+#[derive(Clone)]
+pub struct Office {
+    pub app: Shared,
+    pub sys: std::sync::Arc<crate::System>,
+}
+
+impl std::ops::Deref for Office {
+    type Target = App;
+
+    fn deref(&self) -> &App {
+        &self.app
+    }
+}
+
+impl axum::extract::FromRequestParts<Shared> for Office {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, app: &Shared) -> Result<Office, Self::Rejection> {
+        Ok(Office { app: app.clone(), sys: Sys::of(app, &parts.extensions) })
+    }
+}
+
 /// Who is asking, as the shield counts them (`client_key`), for the handlers that count what they hand out.
 #[derive(Clone, Debug)]
 pub struct Visitor(pub String);
@@ -340,21 +364,59 @@ async fn guarded(app: Shared, mut req: Request, next: Next, browser: crate::i18n
     match tokio::task::spawn_blocking(move || session::current(&a, &headers)).await.ok().flatten() {
         Some(user) => {
             let lang = crate::i18n::Lang::of_prefs(&user.prefs);
+            // The system the back office shows: the one the address names (`?system=`), else the one last picked
+            // (`SYSTEM_COOKIE`), else the admin's own (`systems::for_actor`).
+            let named = system_named(req.uri().query());
+            let picked = crate::auth::cookie_value(req.headers(), SYSTEM_COOKIE);
+            let (a, u, n) = (app.clone(), user.actor(), named.clone());
+            let shown = tokio::task::spawn_blocking(move || match n {
+                Some(n) => crate::systems::for_actor(&a, &u, Some(&n)).ok(),
+                None => crate::systems::for_actor(&a, &u, picked.as_deref()).or_else(|_| crate::systems::for_actor(&a, &u, None)).ok(),
+            })
+            .await
+            .ok()
+            .flatten();
+            // A system they may not work on is answered as one that is not there.
+            let Some(sys) = shown else { return (lang, (StatusCode::NOT_FOUND, "没有这个页面。").into_response()) };
             // An admin with surfaces of their own opens the pages that show what is theirs, and no other: a page
             // outside them, and a page that is not there, get the same answer.
             if user.ends.is_some() {
-                let (a, u, method, path) = (app.clone(), user.clone(), req.method().clone(), req.uri().path().to_string());
-                let theirs = tokio::task::spawn_blocking(move || scoped_page(&a, &u, &method, &path)).await.unwrap_or(false);
+                let (s, u, method, path) = (sys.clone(), user.clone(), req.method().clone(), req.uri().path().to_string());
+                let theirs = tokio::task::spawn_blocking(move || scoped_page(&s, &u, &method, &path)).await.unwrap_or(false);
                 if !theirs {
                     return (lang, (StatusCode::NOT_FOUND, "没有这个页面。").into_response());
                 }
             }
+            // Picked by the address: kept for the pages after, and a conversation about another system ends.
+            let switched = named.is_some() && crate::auth::cookie_value(req.headers(), SYSTEM_COOKIE).as_deref() != Some(sys.name.as_str());
+            if switched && !app.chat.version(&user.token_hash).2 {
+                crate::chat::reset(&app, &user.token_hash);
+            }
+            let secure = req.extensions().get::<Address>().is_some_and(Address::secure);
+            let name = sys.name.clone();
+            req.extensions_mut().insert(Sys(sys));
             req.extensions_mut().insert(user);
-            (lang, next.run(req).await)
+            let mut resp = next.run(req).await;
+            if switched {
+                let cookie = format!("{SYSTEM_COOKIE}={name}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000{}", if secure { "; Secure" } else { "" });
+                if let Ok(v) = HeaderValue::from_str(&cookie) {
+                    resp.headers_mut().append(header::SET_COOKIE, v);
+                }
+            }
+            (lang, resp)
         }
         None if matches!(*req.method(), Method::GET | Method::HEAD) => (browser, Redirect::to("/admin/login").into_response()),
         None => (browser, (StatusCode::UNAUTHORIZED, "没有登录或登录已过期，请重新登录后再提交。").into_response()),
     }
+}
+
+/// The cookie that keeps which system the back office shows.
+pub const SYSTEM_COOKIE: &str = "hc_system";
+
+/// The system an address of the back office names: `?system=<name>`.
+pub fn system_named(query: Option<&str>) -> Option<String> {
+    // A system's name is letters, digits and `-`: nothing in it is encoded.
+    query?.split('&').find_map(|kv| kv.strip_prefix("system=")).map(str::to_string).filter(|v| !v.is_empty())
 }
 
 /// Whether a page of the back office is one an account with surfaces of its own may open. A short list: their
@@ -362,8 +424,8 @@ async fn guarded(app: Shared, mut req: Request, next: Next, browser: crate::i18n
 /// besides what their surfaces are built and run with: each surface's basics and people, new kinds of content,
 /// the tools page, the timers and the operations of their surfaces, and the editors they manage. Everything else
 /// in the back office is the whole environment's.
-fn scoped_page(app: &Shared, user: &session::AdminUser, method: &Method, path: &str) -> bool {
-    let conn = app.read();
+fn scoped_page(sys: &crate::System, user: &session::AdminUser, method: &Method, path: &str) -> bool {
+    let conn = sys.read();
     let Some(reach) = crate::reach::Reach::of(&conn, &user.actor()) else { return true };
     let get = matches!(*method, Method::GET | Method::HEAD);
     let builds = reach.builds();
@@ -541,7 +603,7 @@ async fn logo() -> Response {
 async fn login_page(State(app): State<Shared>, uri: axum::http::Uri, headers: HeaderMap) -> Response {
     let picked = crate::i18n::from_query(uri.query());
     let lang = crate::i18n::for_visitor(&headers, uri.query());
-    let name = app.name(&app.read(), false);
+    let name = app.name(&app.site().read(), false);
     let resp = page(StatusCode::OK, "login.html", json!({ "site_name": name, "lang": lang.code(), "html_lang": lang.html() }));
     match picked {
         Some(l) => ([(header::SET_COOKIE, crate::i18n::remember(l))], resp).into_response(),
@@ -565,7 +627,7 @@ async fn login(State(app): State<Shared>, Extension(addr): Extension<Address>, p
     let device = session::cookie_value(&headers, session::DEVICE_COOKIE);
     // No admin has an address without an @: answered at once, no password checked.
     if !f.email.contains('@') {
-        return page(StatusCode::UNAUTHORIZED, "login.html", json!({ "site_name": app.name(&app.read(), false), "error": session::BAD_LOGIN, "lang": lang.code(), "html_lang": lang.html() }));
+        return page(StatusCode::UNAUTHORIZED, "login.html", json!({ "site_name": app.name(&app.site().read(), false), "error": session::BAD_LOGIN, "lang": lang.code(), "html_lang": lang.html() }));
     }
     let (a, email, shown) = (app.clone(), f.email.clone(), device.clone());
     let begun = crate::auth::begin(move || session::login_begin_known(&a.ledger().conn(), &email, &client, shown.as_deref())).await;
@@ -613,7 +675,7 @@ async fn login(State(app): State<Shared>, Extension(addr): Extension<Address>, p
                 session::BAD_LOGIN => StatusCode::UNAUTHORIZED,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
-            page(status, "login.html", json!({ "site_name": app.name(&app.conn(), false), "error": e, "lang": lang.code(), "html_lang": lang.html() }))
+            page(status, "login.html", json!({ "site_name": app.name(&app.site().read(), false), "error": e, "lang": lang.code(), "html_lang": lang.html() }))
         }
     }
 }

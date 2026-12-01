@@ -474,3 +474,44 @@ pub fn delete(app: &App, name: &str) -> Result<Value, String> {
     }
     Ok(json!({ "name": name, "deleted": true, "backup": saved.file_name().map(|f| f.to_string_lossy().into_owned()) }))
 }
+
+/// Whether `actor` may work on `sys`: one who has the whole environment may on every system; one given 端 of their
+/// own on a system holding one of them, drafted or live (the site itself, the empty name, is system `site`'s).
+pub fn reaches(actor: &crate::auth::Actor, sys: &System) -> bool {
+    let Some(mine) = &actor.ends else { return true };
+    if sys.name == SITE && mine.iter().any(String::is_empty) {
+        return true;
+    }
+    let theirs = crate::reach::surfaces(&sys.read());
+    mine.iter().any(|m| theirs.contains(m))
+}
+
+/// Whether `actor` may work on `sys` here: as `reaches` says, and on `site` when they reach no system at all (their
+/// 端 are gone, or they were given none), where they are shown nothing.
+pub fn may(app: &App, actor: &crate::auth::Actor, sys: &System) -> bool {
+    reaches(actor, sys) || (sys.name == SITE && reachable(app, actor).is_empty())
+}
+
+/// The systems `actor` may work on (`reaches`), `site` first.
+pub fn reachable(app: &App, actor: &crate::auth::Actor) -> Vec<Arc<System>> {
+    app.systems().into_iter().filter(|s| reaches(actor, s)).collect()
+}
+
+/// The system a call or a page of `actor`'s is for: `named` when they may work on it; with none named, `site` when
+/// they may, else the first system holding one of their 端 (decision 13 of the systems plan). One who reaches no
+/// system at all is on `site`, where they are shown nothing.
+pub fn for_actor(app: &App, actor: &crate::auth::Actor, named: Option<&str>) -> Result<Arc<System>, String> {
+    match named.filter(|n| !n.is_empty()) {
+        Some(n) => {
+            let not_theirs = || format!("没有叫“{n}”的系统：list_systems 列出这个环境里的系统。");
+            let sys = app.system(n).ok_or_else(not_theirs)?;
+            // One they may not work on is answered as one that is not there.
+            if !may(app, actor, &sys) {
+                return Err(not_theirs());
+            }
+            Ok(sys)
+        }
+        None if actor.ends.is_none() => Ok(app.site()),
+        None => Ok(reachable(app, actor).into_iter().next().unwrap_or_else(|| app.site())),
+    }
+}

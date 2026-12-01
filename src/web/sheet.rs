@@ -1,11 +1,11 @@
 //! A collection as a spreadsheet: out as CSV, and rows in as drafts. Managing data by hand, in bulk, with the tool
 //! people already have.
 
+use super::Office;
 use super::content::{self, Out};
 use super::session::AdminUser;
 use crate::schema::{CollectionDef, FieldDef, FieldType};
-use crate::{App, Shared};
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Request};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
@@ -83,7 +83,7 @@ fn chosen(def: &CollectionDef, params: &[(String, String)]) -> Value {
     Value::Object(out)
 }
 
-fn csv_of(app: &App, user: &AdminUser, def: &CollectionDef, params: &[(String, String)]) -> Result<String, String> {
+fn csv_of(app: &Office, user: &AdminUser, def: &CollectionDef, params: &[(String, String)]) -> Result<String, String> {
     let mut out = String::from("\u{feff}");
     // The record's own state is `_status`: a collection may have a field called status.
     let head: Vec<String> = ["id", "_status"].iter().map(|s| s.to_string()).chain(def.fields.iter().map(|f| quoted(&f.name))).collect();
@@ -112,7 +112,7 @@ fn csv_of(app: &App, user: &AdminUser, def: &CollectionDef, params: &[(String, S
 }
 
 /// `GET /admin/c/<name>/export.csv`, of the records the address chooses (`chosen`): all of them by default.
-pub async fn export(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(name): Path<String>, axum::extract::Query(params): axum::extract::Query<Vec<(String, String)>>) -> Response {
+pub async fn export(app: Office, Extension(user): Extension<AdminUser>, Path(name): Path<String>, axum::extract::Query(params): axum::extract::Query<Vec<(String, String)>>) -> Response {
     let done = tokio::task::spawn_blocking(move || {
         let def = content::collection(&app, &name)?;
         csv_of(&app, &user, &def, &params).map(|csv| (def.name, csv)).map_err(content::internal)
@@ -233,7 +233,7 @@ fn rows_of(def: &CollectionDef, text: &str) -> Result<Vec<Value>, Vec<String>> {
 
 /// `POST /admin/c/<name>/import`: a CSV file's rows become draft records. Every row is checked first: one that
 /// does not fit and nothing comes in.
-pub async fn import(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(name): Path<String>, req: Request) -> Response {
+pub async fn import(app: Office, Extension(user): Extension<AdminUser>, Path(name): Path<String>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
         Err(o) => return o.into_response(),
