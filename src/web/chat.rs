@@ -207,8 +207,10 @@ pub fn view(app: &crate::Shared, user: &AdminUser) -> Value {
     view_in(&Office { app: app.clone(), sys: chat::system_of(app, &user.token_hash, &own) }, user)
 }
 
-/// The chat as a page of system `app.sys` shows it.
-pub fn view_in(app: &Office, user: &AdminUser) -> Value {
+/// The chat as a page of system `app.sys` shows it: its cards are of the conversation's own system
+/// (`chat::system_of`), which a `switch_system` may have made another than the page's.
+pub fn view_in(shown: &Office, user: &AdminUser) -> Value {
+    let app = &Office { app: shown.app.clone(), sys: chat::system_of(&shown.app, &user.token_hash, &shown.sys) };
     let c = app.chat.get(&user.token_hash);
     let (order, always, marks) = {
         let conn = app.sys.conn();
@@ -253,6 +255,7 @@ pub fn view_in(app: &Office, user: &AdminUser) -> Value {
     let places: Vec<String> = places.iter().take(3).map(|p| t(p)).collect();
     json!({
         "id": format!("{}-{}", c.id, c.revision),
+        "system": app.sys.name,
         "running": c.running,
         "stopped": c.stopped,
         "error": c.error.as_deref().map(t),

@@ -67,10 +67,10 @@
 {% elif card.others %}<p class="small">{{ "要发布的东西里，有不是助手在这次对话里改的，所以这次发布请你点一下同意。"|t }}</p>{% endif %}
 <ul class="went">{% for l in card.lines %}<li><a class="txt" href="{{ l.href|safe }}">{% for x in l.crumb %}{% if not loop.first %} · {% endif %}{{ x|t }}{% endfor %}</a></li>{% endfor %}</ul>
 {% if card.state == "pending" %}
-<form method="post" action="/admin/requests/{{ card.id }}/approve"><input type="hidden" name="csrf" value="{{ csrf }}">
+<form method="post" action="/admin/requests/{{ card.id }}/approve?system={{ chat.system }}"><input type="hidden" name="csrf" value="{{ csrf }}">
 <button class="btn" type="submit">{{ "同意发布"|t }}</button>
 {% if not card.outside and not chat.approval and not chat.always %}<button class="btn2" type="submit" name="keep" value="1">{{ "同意，并且这次对话里以后都直接发布"|t }}</button>{% endif %}</form>
-<form method="post" action="/admin/requests/{{ card.id }}/decline"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="txt" type="submit">{{ "先不发布"|t }}</button></form>
+<form method="post" action="/admin/requests/{{ card.id }}/decline?system={{ chat.system }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="txt" type="submit">{{ "先不发布"|t }}</button></form>
 {% elif card.state == "approved" %}<p class="by">{{ "已同意并发布。"|t }}</p>
 {% elif card.state == "declined" %}<p class="by">{{ "没有同意，改动还是草稿。"|t }}</p>
 {% elif card.state == "void" %}<p class="by">{{ "草稿在申请以后又改过，这张申请作废了。"|t }}</p>
