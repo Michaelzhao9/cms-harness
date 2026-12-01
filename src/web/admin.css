@@ -342,8 +342,13 @@ html:not(.js) .chat-floating .chat.has-log .log { display: flex; max-height: 40v
 .btn.publish.idle { background: transparent; color: var(--muted); box-shadow: inset 0 0 0 1px var(--rule); }
 .btn.publish.idle:hover { background: rgba(0, 0, 0, .04); color: var(--ink); }
 .btn.publish.idle .count { display: none; }
-.collapsed .nav .btn.publish { width: 34px; padding: 0; justify-content: center; }
-.collapsed .nav .btn.publish .label, .collapsed .nav .btn.publish.idle { display: none; }
+.btn.publish > .icon { display: none; }
+/* Folded narrow it is one of the rail's buttons: the same box as the rows under it, an arrow for the word,
+   and what waits as a small count on its corner. */
+.collapsed .nav .btn.publish { position: relative; width: 34px; height: 34px; margin: 2px 0 6px; padding: 0; justify-content: center; }
+.collapsed .nav .btn.publish > .icon { display: block; }
+.collapsed .nav .btn.publish .count { position: absolute; top: -5px; right: -7px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
+  font-size: 11px; line-height: 18px; text-align: center; box-shadow: 0 0 0 2px #f0f0f2; }
 .btn.publish .count { padding: 0 6px; border-radius: 10px; background: var(--mark); color: var(--ink); font-size: 12px; line-height: 18px; }
 .stage { position: relative; flex-grow: 1; display: flex; flex-direction: column; min-height: 0; background: var(--panel); }
 .frames { flex-grow: 1; display: flex; gap: 1px; min-height: 0; }

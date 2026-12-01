@@ -39,7 +39,7 @@
 </div>
 {#- What waits to be published, and the way to its review: under the name, on every page. With nothing
     waiting it stays, quiet, so the nav does not jump. -#}
-<a class="btn publish{% if not chat.pending %} idle{% endif %}" href="/admin/publish" data-publish="nav"{% if nav.collapsed %} title="{{ '发布'|t }}"{% endif %}><span class="label">{{ "发布"|t }}</span><span class="count">{{ chat.pending }}</span></a>
+<a class="btn publish{% if not chat.pending %} idle{% endif %}" href="/admin/publish" data-publish="nav" title="{{ '发布'|t }}">{{ i.icon("arrow-up", 16) }}<span class="label">{{ "发布"|t }}</span><span class="count">{{ chat.pending }}</span></a>
 {#- `tree`: the surfaces fold their content open (the nav at its full width). `flat`: an environment listed as
     one run of collections, with no surfaces to put them under. Folded narrow, a nav with surfaces is still its
     surfaces, not that run. -#}
