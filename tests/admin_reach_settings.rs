@@ -493,7 +493,7 @@ async fn an_admin_with_surfaces_is_given_only_their_own_rows_of_settings() {
         // The headings of what is the server's are not there to hint at it.
         assert_eq!(page.matches("class=\"set-g\"").count(), if admin { 2 } else { 1 }, "{email}");
         // Nothing that is the whole environment's, anywhere on the page.
-        for text in ["boss@test", "新站名草稿", "这是给对话看的规矩", "仓库的钥匙", "hooks.example.com", "SQLite", "Postgres"] {
+        for text in ["boss@test", "新站名草稿", "这是给对话看的规矩", "仓库的钥匙", "hooks.example.com", "SQLite"] {
             assert!(!page.contains(text), "{text} shown to {email}");
         }
         // Nor, among the settings themselves, what the other rows are called, that there is more than was given, or

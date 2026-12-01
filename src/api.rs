@@ -84,7 +84,6 @@ async fn search(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, 
     let at = crate::web::members::sent_from(&h);
     let a = app.clone();
     let done = tokio::task::spawn_blocking(move || {
-        // Only reads, on Postgres too: the index is brought up to date by whoever writes (`search::refresh`).
         let conn = sys.read();
         let viewer = crate::access::viewer(&conn, keyed(&a, key.as_deref()), token.as_deref(), &at);
         let hits = crate::search::search(&conn, &q, only.as_deref(), viewer, limit)?;

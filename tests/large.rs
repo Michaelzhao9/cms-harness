@@ -4,7 +4,6 @@
 mod common;
 
 use cms_harness::changes;
-use cms_harness::db::Engine;
 use cms_harness::Shared;
 use common::*;
 use serde_json::{json, Value};
@@ -80,13 +79,9 @@ fn a_release_checks_the_relations_it_could_have_broken() {
     assert!(e.contains(&format!("record:{stray}")) && e.contains(&format!("record:{second}")), "{e}");
 }
 
-/// The plan of `sql`, in the engine's own words, one step a line.
+/// SQLite's plan of `sql`, one step a line.
 fn plan(conn: &cms_harness::db::Connection, sql: &str) -> Vec<String> {
-    let (explain, column) = match conn.engine() {
-        Engine::Sqlite => ("EXPLAIN QUERY PLAN", 3),
-        Engine::Postgres => ("EXPLAIN", 0),
-    };
-    conn.prepare(&format!("{explain} {sql}")).unwrap().query_map([], |r| r.get::<_, String>(column)).unwrap().collect::<Result<_, _>>().unwrap()
+    conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap().query_map([], |r| r.get::<_, String>(3)).unwrap().collect::<Result<_, _>>().unwrap()
 }
 
 #[test]
@@ -94,13 +89,9 @@ fn what_waits_and_how_many_there_are_is_read_from_an_index() {
     let app = app();
     let conn = app.conn();
     assert!(conn.has_index("records_pending"), "the records that wait are kept in an index of their own");
-    // Postgres reads a table this small straight through whatever indexes it has; SQLite's plan does not depend
-    // on how much there is, so it is the one asked.
-    if conn.engine() != Engine::Sqlite {
-        return;
-    }
+    // SQLite's plan does not depend on how much there is.
     let per_collection = format!("SELECT name, {}, {} FROM collections", changes::count_sql("name"), changes::waiting_sql("name"));
-    for sql in [changes::pending_records_sql(conn.engine()), per_collection] {
+    for sql in [changes::pending_records_sql(), per_collection] {
         let sql = sql.as_str();
         let steps = plan(&conn, sql);
         let whole_table: Vec<&String> = steps.iter().filter(|s| s.contains("records") && !s.contains("INDEX")).collect();
@@ -118,10 +109,8 @@ fn clearing_old_attempts_goes_by_when_they_were_made() {
     for table in ["member_attempts", "login_attempts"] {
         let conn = if table == "login_attempts" { app.ledger().conn() } else { app.conn() };
         assert!(conn.has_index(&format!("{table}_at")), "{table}");
-        if conn.engine() == Engine::Sqlite {
-            let steps = plan(&conn, &format!("DELETE FROM {table} WHERE at <= datetime('now', '-1 hour')"));
-            assert!(steps.iter().all(|s| s.contains("INDEX")), "{steps:#?}");
-        }
+        let steps = plan(&conn, &format!("DELETE FROM {table} WHERE at <= datetime('now', '-1 hour')"));
+        assert!(steps.iter().all(|s| s.contains("INDEX")), "{steps:#?}");
     }
 }
 

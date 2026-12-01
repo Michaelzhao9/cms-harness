@@ -188,7 +188,7 @@ is there.
 - Instead of a key, a builder can sign in with a ChatGPT account (OpenAI's sign-in for open-source apps: this
   installation registers as a client of its own, with PKCE, a `state` and a nonce per attempt, and the ID token's
   signature, issuer, audience, nonce and expiry checked). The tokens live in `<HC_DATA>/chatgpt.json`, readable by
-  the server's user only: not in the database, so not in a backup or a converted copy, and never rendered. The
+  the server's user only: not in the database, so not in a backup, and never rendered. The
   callback (`/auth/callback`, on `127.0.0.1` as that flow requires) is open like any callback and does nothing
   without the `state` of an attempt a builder started within the hour; the code it carries is useless without the
   verifier, which never leaves the server. Requests go only to the public Responses API. Signing out revokes the
@@ -628,8 +628,7 @@ that. What one address can do to the line is bounded: it has one run at the writ
 that write wait in a line of their own, holding nothing, so a burst from one client queues behind itself and
 other addresses' writes get in between. Runs that only read are not held to this. Keep functions short, and read a function's running time (`run_function` reports `ms`) before publishing it.
 A timer's job that asks to go on holds the writer for one run at a time, and other writes get in between.
-Servers sharing one Postgres database take turns with their runs the same way, and a run waits for its turn
-before its 500 ms start. A SQLite data folder has one server: a second one started on it stops.
+A SQLite data folder has one server: a second one started on it stops.
 
 What only reads does not stand in that line: the site's pages and files, the content API's GETs, search and
 `/api/v1/members/me` are answered on read-only connections of their own (one for each core, eight at most;
@@ -637,13 +636,10 @@ What only reads does not stand in that line: the site's pages and files, the con
 and does not wait for a function or a publish to finish. Measured on SQLite, with one visitor calling a 450 ms
 function twice a second: other visitors' pages took 0.2 ms at the median and 0.4 ms at the 99th percentile, and
 the same with sixteen such visitors. (With one connection for everything, as it was and as `HC_READERS=0` still
-makes it: 0.4 s and 1.3 s with one, 7 s and 13 s with sixteen.) On Postgres, 1.5 ms and 2.6 ms either way
-(with one connection: 0.4 s at the median with one, 6.7 s with sixteen).
+makes it: 0.4 s and 1.3 s with one, 7 s and 13 s with sixteen.)
 
-A read still waits in three cases: for a free reader, when more reads are in progress than there are readers;
-for the writer, where there are no readers (`HC_READERS=0`, or a database kept in memory); and on Postgres, for
-a publish that removes a field's index, until that publish is done (Postgres locks a table against reads to drop
-an index).
+A read still waits in two cases: for a free reader, when more reads are in progress than there are readers,
+and for the writer, where there are no readers (`HC_READERS=0`, or a database kept in memory).
 
 ## Outside services (外部服务)
 
@@ -708,55 +704,28 @@ services' keys and the other saved secrets are encrypted with, is `0600`. A data
 folder that already exists keeps the mode it has: run `chmod 700` on the data directory if other people have
 accounts on the machine. Other systems are left to their defaults.
 
-## The database (SQLite or Postgres)
+## The database (SQLite)
 
-The environment is on one database, chosen when the server starts: the SQLite file in the data folder, or the
-Postgres database `HC_DATABASE_URL` points at.
+The environment is on one database, the SQLite file in the data folder.
 
-- **Nothing a request carries becomes SQL.** Values are bound (SQLite), or written in as literals by one function
-  (Postgres, `db::pg::inline`: quotes doubled, in a session set so that a backslash is a backslash and text is
-  UTF-8; text with a NUL is refused). A name cannot be bound, so the few that are written into a statement (a
+- **Nothing a request carries becomes SQL.** Values are bound. A name cannot be bound, so the few that are written into a statement (a
   collection, a field, the collection a relation points at, a language's code) are checked twice: when they are
   saved (lowercase letters, digits and `_`), and again each time a definition or the languages are read from the
   database, so one that got there some other way (a restored backup, a file changed by hand) is not read at all.
   A filter or a sort can name only a field its collection declares, and an access rule is compiled, with its
   words bound.
-- **The Postgres address, with its password, lives in that environment variable and nowhere else.** It is not
-  written into the database, a backup, or the data folder. The server never prints or logs it: messages name the
-  variable, and an error from the connection gives the reason (which may name the user), not the address.
-  **Settings → Database** shows builders the host and the database's name, never the user or the password;
-  editors do not see the row.
-- **`cms-harness convert postgres://…` takes an address as an argument.** Like any argument it is in your shell's
-  history and in the machine's process list while the command runs. Run it where that is acceptable, and the
-  command itself does not repeat the address in what it prints.
-- **TLS to Postgres is what the address says** (`sslmode`, as libpq reads it). `verify-full` encrypts and checks
-  that the certificate is signed by a root the server trusts (the roots browsers trust, built in, or the file
-  `sslrootcert` names) and carries the host name in the address (in its subjectAltName); `verify-ca` checks the
-  signature only; `require` and `prefer` encrypt without checking, so they keep out someone who listens but not
-  someone who stands in between and answers; with `sslrootcert`, `require` checks as `verify-ca` does, as libpq's
-  does. An address without `sslmode` is plain, as before: keep the server and Postgres on one machine or one
-  private network then. A certificate that signs itself is trusted when `sslrootcert` holds that very
-  certificate; its dates are not checked then. The password is sent with SCRAM inside TLS, without channel
-  binding.
-- **Values are written into the SQL text** on Postgres (escaped by this project, not sent apart as parameters).
-  If you turn on statement logging in Postgres, its log will hold what the statements hold, password hashes
-  included.
-- **Whoever can read the database can read everything in it**, on either engine: content, drafts, password
+- **Whoever can read the database can read everything in it**: content, drafts, password
   hashes. Except the secrets the settings save: outside services' keys, the chat model's key, the web search's
   key, and where notifications go with their signing secrets are encrypted with the server's own key
   (`HC_SECRET_KEY`, or `secret.key` in the data folder, which is in no backup), each in a column of its own. One
   that an older version stored is read as it is, and is encrypted the next time it is saved. A database moved to
   another server without that key keeps these settings but not the secrets: each says it has to be entered again.
   That is also true of the copies: a backup zip, the
-  `backups/` folder a restore or `convert --replace` writes to, and `harness.before-postgres-<time>.db`, the
-  SQLite file kept after the environment moved itself to Postgres. Delete that file once you no longer want it.
+  `backups/` folder a restore writes to.
 - **A restore brings back no login.** A backup is the whole database, sessions included; after a restore every
   admin and member session, known browser, preview link and chat-app connection is gone, so one that was ended since the backup stays
   ended, and whoever restored logs in again. Admins and API keys are as they were in the backup: a key revoked
   since, or an admin removed since, is back, and is yours to revoke or remove again.
-- **Moving is all or nothing.** The copy runs in one transaction and compares row counts table by table before
-  it is kept. Two servers started at once on one empty Postgres database wait for each other (an advisory lock),
-  so the tables are made once and the SQLite file moves in once.
 
 ## Notifications (webhooks)
 

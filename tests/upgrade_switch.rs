@@ -1,6 +1,5 @@
 //! Upgrading and going back, with the built program and a real browser's requests: a rehearsal on a copy, the
-//! switch, a version that does not pass handing back, and nothing written before or since ever missing. On
-//! SQLite, or with `HC_TEST_DATABASE_URL` on a Postgres database made for each test.
+//! switch, a version that does not pass handing back, and nothing written before or since ever missing.
 #![cfg(unix)]
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
@@ -29,13 +28,11 @@ impl Drop for Running {
     }
 }
 
-/// One environment of one test: its data folder, its address, on Postgres its database, and a builder's browser.
+/// One environment of one test: its data folder, its address, and a builder's browser.
 struct Site {
     data: PathBuf,
     origin: String,
     port: u16,
-    /// Postgres: the server's address and the database made there for this test.
-    database: Option<(String, String)>,
     /// Switches of the test build, set for every program started here.
     env: Vec<(&'static str, &'static str)>,
     client: reqwest::Client,
@@ -50,22 +47,8 @@ impl Site {
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(data.join("versions")).unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let database = std::env::var("HC_TEST_DATABASE_URL").ok().map(|url| {
-            let made = format!("hc_switch_{}_{}", name.replace('-', "_"), std::process::id());
-            let conn = cms_harness::db::Connection::open_scratch(&url).unwrap();
-            let _ = conn.execute_batch(&format!("DROP DATABASE IF EXISTS {made} WITH (FORCE)"));
-            conn.execute_batch(&format!("CREATE DATABASE {made}")).unwrap();
-            (url, made)
-        });
         let client = reqwest::Client::builder().user_agent(AGENT).redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(30)).build().unwrap();
-        Site { data, origin: format!("http://127.0.0.1:{port}"), port, database, env: env.to_vec(), client, session: Default::default(), key: Default::default() }
-    }
-
-    /// The address of this test's own database on the Postgres server.
-    fn database_url(&self) -> Option<String> {
-        let (url, made) = self.database.as_ref()?;
-        let (server, _) = url.split('?').next().unwrap().rsplit_once('/').unwrap();
-        Some(format!("{server}/{made}"))
+        Site { data, origin: format!("http://127.0.0.1:{port}"), port, env: env.to_vec(), client, session: Default::default(), key: Default::default() }
     }
 
     /// This build's program kept as `version`, signed, as an upgrade package leaves one.
@@ -104,9 +87,6 @@ impl Site {
             .env("HC_ADMIN_PASSWORD", PASSWORD);
         for name in ["HC_DB", "HC_DATABASE_URL", "HC_TLS", "HC_INSTALLED_PATH", "HC_INSTALLED_VERSION", "HC_TEST_UPGRADE_FAIL", "HC_TEST_UPGRADE_CRASH", "HC_TEST_REHEARSE_FAIL", "HC_TEST_REHEARSE_PAGES"] {
             c.env_remove(name);
-        }
-        if let Some(url) = self.database_url() {
-            c.env("HC_DATABASE_URL", url);
         }
         c.envs(self.env.iter().copied());
         c
@@ -253,24 +233,15 @@ impl Site {
         names
     }
 
-    /// Whether the rehearsal left its copy behind: the folder, or on Postgres the schema.
+    /// Whether the rehearsal left its copy behind: the folder.
     fn copy_left(&self) -> bool {
-        let schema = self.database_url().is_some_and(|url| {
-            let conn = cms_harness::db::Connection::open_scratch(&url).unwrap();
-            conn.query_row("SELECT count(*) FROM pg_namespace WHERE nspname = 'hc_rehearsal'", [], |r| r.get::<_, i64>(0)).unwrap() > 0
-        });
-        schema || self.data.join(".rehearsal").exists()
+        self.data.join(".rehearsal").exists()
     }
 }
 
 impl Drop for Site {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.data);
-        if let Some((url, made)) = &self.database {
-            if let Ok(conn) = cms_harness::db::Connection::open_scratch(url) {
-                let _ = conn.execute_batch(&format!("DROP DATABASE IF EXISTS {made} WITH (FORCE)"));
-            }
-        }
     }
 }
 

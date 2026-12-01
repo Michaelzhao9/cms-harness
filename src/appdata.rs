@@ -15,9 +15,6 @@
 //! What it is not: a place for the harness's own data, or for another system's. A script reaches only its own
 //! system's `app.db`, and only through one statement at a time of the kinds `STATEMENTS` lists: no attaching
 //! another file, no changing the shape of a table (that is a migration's to do), no pragmas.
-//!
-//! ponytail: `app.db` is SQLite for every system, a Postgres one included; give it a schema of the system's
-//! Postgres when one system's own data outgrows one file.
 
 use crate::db::{Connection, Value as Sql};
 use serde_json::{json, Map, Value};

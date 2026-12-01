@@ -3,7 +3,6 @@
 mod common;
 
 use axum::http::StatusCode;
-use cms_harness::db::{Connection, Engine};
 use cms_harness::{store, Shared};
 use common::*;
 use serde_json::json;
@@ -30,13 +29,9 @@ fn slow_records(app: &Shared) -> i64 {
 async fn a_data_call_whose_sql_runs_past_the_limit_is_stopped_there() {
     let app = app();
     slow_function(&app);
-    // Writing a record of `slow` takes seconds: SQLite counts to fifty million, Postgres sleeps.
-    let (slow, gone) = match app.conn().engine() {
-        Engine::Sqlite => ("CREATE TRIGGER slow AFTER INSERT ON records WHEN new.collection = 'slow' BEGIN
-            SELECT count(*) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 50000000) SELECT x FROM c); END;", "DROP TRIGGER slow"),
-        Engine::Postgres => ("CREATE FUNCTION hc_slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(5); RETURN NEW; END $$;
-            CREATE TRIGGER slow AFTER INSERT ON records FOR EACH ROW WHEN (NEW.collection = 'slow') EXECUTE FUNCTION hc_slow();", "DROP TRIGGER slow ON records"),
-    };
+    // Writing a record of `slow` takes seconds: SQLite counts to fifty million.
+    let (slow, gone) = ("CREATE TRIGGER slow AFTER INSERT ON records WHEN new.collection = 'slow' BEGIN
+            SELECT count(*) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 50000000) SELECT x FROM c); END;", "DROP TRIGGER slow");
     app.conn().execute_batch(slow).unwrap();
     let started = Instant::now();
     let (status, body) = post_json(&app, "/_fn/slow", None, json!({})).await;
@@ -143,27 +138,22 @@ fn a_second_server_on_one_sqlite_data_folder_is_refused() {
     drop(first);
     drop(start(&dir, &[]).unwrap());
 
-    // Several servers on one Postgres database are meant, even with one data folder.
-    let Ok(url) = std::env::var("HC_TEST_DATABASE_URL") else { return };
-    let helper = Connection::open_scratch(&url).unwrap();
-    let schema = format!("hc_two_{:016x}", rand::random::<u64>());
-    helper.execute_batch(&format!("CREATE SCHEMA {schema}")).unwrap();
-    let shared = format!("{url}{}options=-c%20search_path%3D{schema}", if url.contains('?') { '&' } else { '?' });
-    let (pg, both) = (temp_dir(), [("HC_DATABASE_URL", shared.as_str())]);
-    let one = start(&pg, &both).unwrap();
-    let two = start(&pg, &both).unwrap_or_else(|said| panic!("a second server on Postgres starts: {said}"));
-    drop((one, two));
-    helper.execute_batch(&format!("DROP SCHEMA {schema} CASCADE")).unwrap();
+}
+
+#[test]
+fn an_environment_set_to_postgres_does_not_start_and_is_told_how_to_move() {
+    let said = start(&temp_dir(), &[("HC_DATABASE_URL", "postgres://u:p@127.0.0.1:1/db")]).err().expect("a server on Postgres does not start");
+    assert!(said.contains("不再支持 Postgres") && said.contains("restore"), "{said}");
 }
 
 // ---- 3: a backup from the admin does not hold the writer ----
 
-/// An app as a server has it, with a data folder: on Postgres, or on a SQLite file (a backup of a database in
-/// memory cannot be restored into it). One published note.
+/// An app as a server has it, with a data folder, on a SQLite file (a backup of a database in memory cannot be
+/// restored into it). One published note.
 fn site() -> Shared {
     let dir = temp_dir();
     std::fs::create_dir_all(dir.join("uploads")).unwrap();
-    let conn = if std::env::var("HC_TEST_DATABASE_URL").is_ok() { common::store() } else { store::open(dir.join("harness.db").to_str().unwrap()).unwrap() };
+    let conn = store::open(dir.join("harness.db").to_str().unwrap()).unwrap();
     let app = cms_harness::App::new(common::file_ledger(&dir), conn, dir, "http://127.0.0.1:4200".into(), "测试站".into());
     ok(&app, &builder(), "create_collection", json!({ "name": "notes", "title": "笔记", "read": "public", "note": "建", "fields": [{ "name": "title", "title": "标题", "type": "text" }] }));
     note(&app, "备份之前");

@@ -176,11 +176,6 @@ async fn deleting_a_system_takes_the_admins_own_sentence_naming_it() {
         assert!(results(&m)[0].1, "{typed}");
         assert!(app.system("shop").is_some(), "{typed}");
     }
-    // Converting takes it too.
-    let m = script(&app, vec![tool("v", "convert_system", json!({"name": "shop", "engine": "postgres", "note": "x"})), done("要先问")]);
-    chat::start(app.clone(), &u, "换个数据库".into(), vec![], None).unwrap();
-    idle(&app, &u.token_hash).await;
-    assert!(results(&m)[0].0.contains("ask_user"));
     // The admin's own sentence: it is deleted.
     let m = script(&app, vec![del(Some("把 shop 系统删掉")), done("删了")]);
     chat::start(app.clone(), &u, "我确定，把 shop 系统删掉。".into(), vec![], None).unwrap();
@@ -227,7 +222,7 @@ async fn an_admin_who_is_not_the_top_account_has_no_system_tools() {
     chat::start(app.clone(), &u, "你好".into(), vec![], None).unwrap();
     idle(&app, &u.token_hash).await;
     let offered = m.seen.lock().unwrap()[0].0.clone();
-    for t in ["create_system", "delete_system", "convert_system", "switch_system"] {
+    for t in ["create_system", "delete_system", "switch_system"] {
         assert!(offered.iter().any(|o| o == t), "the top account has {t}");
     }
     // `approval` is the chat's, on the two that take it.
@@ -240,7 +235,7 @@ async fn an_admin_who_is_not_the_top_account_has_no_system_tools() {
     chat::start(app.clone(), &other, "你好".into(), vec![], None).unwrap();
     idle(&app, &other.token_hash).await;
     let offered = m.seen.lock().unwrap()[1].0.clone();
-    for t in ["list_systems", "create_system", "delete_system", "convert_system", "move_end"] {
+    for t in ["list_systems", "create_system", "delete_system", "move_end"] {
         assert!(!offered.iter().any(|o| o == t), "an admin who is not the top account has no {t}");
     }
 }

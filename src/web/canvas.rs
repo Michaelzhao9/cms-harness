@@ -505,9 +505,9 @@ fn from_record(app: &Office, user: &AdminUser, was: &str, text: &str) -> Result<
     // field by field.
     let run = was.split(['&', '<', '>', '"', '\\', '\n', '\t']).max_by_key(|s| s.len()).unwrap_or_default();
     let like = format!("%{}%", run.replace('%', "\\%").replace('_', "\\_"));
-    let sql = format!("SELECT id, collection, coalesce(draft, published) FROM records WHERE coalesce(draft, published) {} ?1 ESCAPE '\\' LIMIT 20", conn.engine().like());
+    let sql = "SELECT id, collection, coalesce(draft, published) FROM records WHERE coalesce(draft, published) LIKE ?1 ESCAPE '\\' LIMIT 20";
     let rows: Vec<(i64, String, Option<String>)> = conn
-        .prepare(&sql)
+        .prepare(sql)
         .and_then(|mut q| q.query_map([&like], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|rows| rows.flatten().collect()))
         .map_err(|e| e.to_string())?;
     // A field that is the text, or else (a paragraph of a long text, of a rich text) holds it once: its new value.

@@ -88,9 +88,6 @@ pub struct App {
     site: Arc<System>,
     /// Every system the harness holds, by name (`system`).
     systems: RwLock<BTreeMap<String, Arc<System>>>,
-    /// The Postgres server (`HC_DATABASE_URL`) a system may be kept on, in a schema of its own (`systems::create`).
-    /// Unset: every new system is a SQLite file.
-    pub postgres: OnceLock<String>,
     /// Admin chat conversations, in memory only.
     pub chat: chat::Store,
     /// The surfaces' assistants: each member's conversation, and what else they keep in memory. Nothing in it is
@@ -162,14 +159,13 @@ impl App {
         services::home(&data_dir);
         let shield = shield::Shield::default();
         shield.load(&ledger);
-        if let Err(e) = systems::register_site(&ledger, &site_name, site.engine()) {
+        if let Err(e) = systems::register_site(&ledger, &site_name) {
             eprintln!("没能把系统 site 记进系统列表：{e}");
         }
         let site = Arc::new(System::new("site", data_dir.clone(), data_dir.clone(), site));
         Arc::new(App {
             ledger: System::new("ledger", data_dir.clone(), data_dir.clone(), ledger),
             systems: RwLock::new(BTreeMap::from([(site.name.clone(), site.clone())])),
-            postgres: OnceLock::new(),
             site,
             shield,
             data_dir,

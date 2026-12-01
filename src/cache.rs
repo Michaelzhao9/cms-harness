@@ -77,58 +77,6 @@ CREATE TRIGGER IF NOT EXISTS epochs_options_insert AFTER INSERT ON options WHEN 
   INSERT INTO epochs VALUES ('settings', 1) ON CONFLICT(key) DO UPDATE SET n = n + 1;
 END;";
 
-/// The same for Postgres, where a trigger calls a function: one per table, which looks at what happened (`TG_OP`)
-/// and bumps what SQLite's triggers on that table bump, on the same conditions.
-pub const PG_TRIGGERS: &str = r#"
-CREATE OR REPLACE FUNCTION hc_bump(k text) RETURNS void LANGUAGE sql AS $$
-  INSERT INTO epochs VALUES (k, 1) ON CONFLICT (key) DO UPDATE SET n = epochs.n + 1 $$;
-
-CREATE OR REPLACE FUNCTION hc_epochs_records() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-  IF TG_OP = 'DELETE' THEN
-    PERFORM hc_bump('c:' || OLD.collection), hc_bump('records');
-  ELSIF TG_OP = 'INSERT' THEN
-    IF NEW.published IS NOT NULL THEN PERFORM hc_bump('c:' || NEW.collection), hc_bump('records'); END IF;
-  ELSIF NEW.published IS NOT NULL OR OLD.published IS NOT NULL THEN
-    PERFORM hc_bump('c:' || NEW.collection), hc_bump('records');
-  END IF;
-  RETURN NULL;
-END $$;
-CREATE OR REPLACE TRIGGER epochs_records AFTER INSERT OR UPDATE OF published, slug OR DELETE ON records
-  FOR EACH ROW EXECUTE FUNCTION hc_epochs_records();
-
-CREATE OR REPLACE FUNCTION hc_epochs_collections() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-  PERFORM hc_bump('c:' || NEW.name), hc_bump('routes');
-  RETURN NULL;
-END $$;
-CREATE OR REPLACE TRIGGER epochs_collections AFTER UPDATE OF published, deleted ON collections
-  FOR EACH ROW EXECUTE FUNCTION hc_epochs_collections();
-
-CREATE OR REPLACE FUNCTION hc_epochs_files() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-  IF TG_OP = 'DELETE' THEN
-    PERFORM hc_bump('f:' || OLD.path), hc_bump('routes');
-  ELSIF TG_OP = 'INSERT' THEN
-    IF NEW.published IS NOT NULL THEN PERFORM hc_bump('f:' || NEW.path), hc_bump('routes'); END IF;
-  ELSE
-    PERFORM hc_bump('f:' || NEW.path);
-    IF NEW.path LIKE '%_item.html' OR (OLD.published IS NULL) <> (NEW.published IS NULL) THEN PERFORM hc_bump('routes'); END IF;
-  END IF;
-  RETURN NULL;
-END $$;
-CREATE OR REPLACE TRIGGER epochs_files AFTER INSERT OR UPDATE OF published OR DELETE ON site_files
-  FOR EACH ROW EXECUTE FUNCTION hc_epochs_files();
-
-CREATE OR REPLACE FUNCTION hc_epochs_options() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-  IF TG_OP = 'UPDATE' OR NEW.published IS NOT NULL THEN PERFORM hc_bump('settings'); END IF;
-  RETURN NULL;
-END $$;
-CREATE OR REPLACE TRIGGER epochs_options AFTER INSERT OR UPDATE OF published ON options
-  FOR EACH ROW EXECUTE FUNCTION hc_epochs_options();
-"#;
-
 /// How long what this server read of the database is trusted for a hit (`Recent`): the longest a page another
 /// server outdated is still served here.
 pub const FRESH: Duration = Duration::from_millis(100);

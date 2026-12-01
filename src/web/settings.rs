@@ -387,13 +387,9 @@ fn settings_page(app: &Office, user: &AdminUser, extra: Extra) -> Result<Out, Ou
     Ok(Out::Page(status, "settings.html", content::shell(app, user, "settings", ctx)))
 }
 
-/// Which database the environment is on: SQLite and its file with its size, or Postgres and where it is. The
-/// address's user and password are in neither.
+/// The environment's database: SQLite, its file and its size.
 fn database_section(app: &Office) -> Value {
     let conn = app.sys.conn();
-    if let Some(place) = conn.server() {
-        return json!({ "engine": "Postgres", "place": place });
-    }
     let file = conn.path().filter(|p| !p.is_empty());
     let size = file.and_then(|p| std::fs::metadata(p).ok()).map(|m| match m.len() {
         n if n < 1 << 20 => format!("{} KB", n.div_ceil(1024)),

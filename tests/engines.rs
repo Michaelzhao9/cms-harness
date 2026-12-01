@@ -1,6 +1,5 @@
-//! What both engines must answer alike where, left to themselves, they would not: the order of text and of
-//! missing values, the case of what a person searches for, numbers against text, a document's fields read by
-//! type. What is expected here is what SQLite answers; with `HC_TEST_DATABASE_URL` set the same test asks Postgres.
+//! What SQLite answers where an engine left to itself might not: the order of text and of missing values, the case
+//! of what a person searches for, numbers against text, a document's fields read by type.
 
 mod common;
 
@@ -156,9 +155,8 @@ fn an_index_follows_its_field_to_another_type() {
     let before = index(&conn);
     def.fields[0].kind = cms_harness::schema::FieldType::Number;
     changes::sync_indexes(&conn, &def).unwrap();
-    // Postgres's index says how the field is compared, so it is made again; SQLite's is the same for every type.
-    let made_again = conn.engine() == cms_harness::db::Engine::Postgres;
-    assert_eq!(index(&conn) != before, made_again, "{}", index(&conn));
-    let (sql, params) = cms_harness::query::live_sql(conn.engine(), &def, &cms_harness::query::parse_params(&def, &[("name__gte".into(), "2".into())]).unwrap().0);
+    // SQLite's index is the same for every type.
+    assert_eq!(index(&conn), before);
+    let (sql, params) = cms_harness::query::live_sql(&def, &cms_harness::query::parse_params(&def, &[("name__gte".into(), "2".into())]).unwrap().0);
     assert!(conn.prepare(&sql).unwrap().query_map(cms_harness::db::params_from_iter(params), |r| r.get::<_, i64>(0)).unwrap().all(|r| r.is_ok()));
 }

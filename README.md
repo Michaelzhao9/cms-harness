@@ -5,7 +5,7 @@
 <h3 align="center">An admin you never have to learn. Say what to do, or what to change.<br>Every change is a draft. Nothing goes live without your yes.</h3>
 
 <p align="center">
-  Pages, back end, data, accounts, the AI chat and the API in <b>one download of about 13 MB</b> and <b>one SQLite file</b> (or Postgres, if you want it).<br>
+  Pages, back end, data, accounts, the AI chat and the API in <b>one download of about 13 MB</b> and <b>one SQLite file</b>.<br>
   No Node, no Redis, no build step.
 </p>
 
@@ -44,7 +44,7 @@ Not happy with a detail? Don't write a prompt for it. **Drag it, resize it or re
 
 | 🛡️ Live only with your yes | 📦 Nothing to set up | 🧩 More than a website | 🌐 Pages you own |
 | --- | --- | --- | --- |
-| Content, pages, server functions, settings and admin screens are all drafts. You see every change, old against new, and uncheck what you don't want. Every release is kept and can be put back. | One executable serves the site, the admin, the chat, member accounts and the API. Data is one SQLite file, or Postgres. Back the whole site up as one zip. | One environment holds many surfaces: a screen for each kind of user, each with its own rule for who may enter, over shared data. The back end is sandboxed functions, and a mini program or an app uses the same API. | HTML, CSS and JavaScript, with templates, JSX and TypeScript, React or Vue from an import map, and no bundler. Or export everything as static files. |
+| Content, pages, server functions, settings and admin screens are all drafts. You see every change, old against new, and uncheck what you don't want. Every release is kept and can be put back. | One executable serves the site, the admin, the chat, member accounts and the API. Data is one SQLite file. Back the whole site up as one zip. | One environment holds many surfaces: a screen for each kind of user, each with its own rule for who may enter, over shared data. The back end is sandboxed functions, and a mini program or an app uses the same API. | HTML, CSS and JavaScript, with templates, JSX and TypeScript, React or Vue from an import map, and no bundler. Or export everything as static files. |
 
 ## How it compares
 
@@ -127,7 +127,7 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
 - 🔌 **The front end stays as it is; the back end fits it.** A front end someone else built comes in untouched: the AI reads what it asks of a back end (`read_front_end`) and grows, in the system, the back end that answers exactly that. A system's back end lives under `_server/`: `routes.json` maps addresses to functions, `migrations/` shape its own tables (`app.db`), functions read and write them with `sql(…)`, and `interface.md` describes every address. `check_system` checks the whole back end.
 - 📦 **Taken out, it lives on.** `cms-harness take-out <system>` writes the pages as visitors get them, the system's own data and its interface description, and nothing of the harness; give it a back end of your own that answers the interface.
 - 👥 **One list of people per system.** In a system made new, each person has one account with their roles; each 端 lets in the roles it lets in.
-- 🤖 **The AI makes, enters and deletes systems.** Deleting or converting one happens only on the admin's own sentence naming it.
+- 🤖 **The AI makes, enters and deletes systems.** Deleting one happens only on the admin's own sentence naming it.
 
 ### More than a website: one environment, many surfaces &nbsp;<sup>new in 0.3</sup>
 
@@ -160,7 +160,7 @@ Hand edits are drafts too, like everything else.
 
 - 🔗 **A page for every record, automatically.** Write one detail template and every record of a collection gets its own page at a clean address (`/news/drum-contest`; Chinese titles stay Chinese). Change a slug or a category and the old address redirects forever. Links in text point at the record, not the address, so they never break, and a publish that would leave a dead link is stopped.
 - 🌏 **Any number of languages.** One record, many languages: text is translated; images, dates and prices are shared. Each language gets its own addresses (`/en/…` or its own domain), fallbacks, hreflang, and localized dates and money. Out-of-date translations are flagged, and the chat can keep every language in sync as drafts.
-- ⚡ **Dynamic, at static speed.** Live pages are cached, and a publish recomputes exactly the pages it touched. `cms-harness export` writes the whole site as static files for any CDN. 🆕 Pages and API reads have database connections of their own and do not wait for writes, and publishing 20,000 records takes about half a second on SQLite and five seconds on Postgres.
+- ⚡ **Dynamic, at static speed.** Live pages are cached, and a publish recomputes exactly the pages it touched. `cms-harness export` writes the whole site as static files for any CDN. 🆕 Pages and API reads have database connections of their own and do not wait for writes, and publishing 20,000 records takes about half a second.
 - 🧩 **Your stack, no build step.** HTML with `{{ }}` templates, plus CSS, JavaScript, JSX and TypeScript transpiled on the fly. React, Vue or Three.js load through an import map. You can also upload a site built with Vite.
 - 🖼️ **Photos need no preparing.** An uploaded photo is stored upright, without where and when it was taken, with its long edge at 2560 at most, and compressed (a 7 MB photo is kept at about 0.5 MB). A photo saved as a PNG becomes a JPEG; pictures you can see through and small ones are kept as they are. In a page, `{{ img(item.cover, alt=item.title) }}` writes the whole tag: smaller copies at every width, its size, lazy loading. `{{ item.cover|thumb(640) }}` gives just an address. A picture attached in the chat reaches the model as a small copy and is kept in the media library, so the assistant can put it on a page.
 - 🔎 **Full-text search.** `search("query")` in a page, `GET /api/v1/search` and a `search` tool. Chinese works without a dictionary, and visitors only ever find what they may open.
@@ -171,7 +171,7 @@ Hand edits are drafts too, like everything else.
 - 🗂️ **Manage any data directly.** Every collection's list can be searched (text anywhere in a record, drafts too), exported as CSV, and filled from a CSV whose rows arrive as drafts. Every row is checked before anything comes in: one that does not fit and nothing does. In an export, text a spreadsheet would run as a formula is defused. 🆕 Or just tell the chat: *"mark every order waiting to ship as shipped"*, *"take 10% off every price"*. The assistant picks the records by any field, changes them as one batch of drafts (the same values, or worked out per record by a small script), tells you how many and shows a few before and after, and you approve the batch with one click. A release that went wrong is undone in one step. Publishing never puts a draft over a field the site changed after it (an order a customer cancelled meanwhile): it stops and names the record.
 - ⏰ **Scheduled publishing.** Pick a time on the review page. It goes through the same checks and history as a normal publish.
 - 💾 **Backup and restore.** The whole site (database and uploads) as one zip, from **Settings → Backup** or `cms-harness backup`. A restore checks the archive and saves the current site first. In the back office, backing up and restoring are the top account's alone 🆕: a backup is the whole environment, every admin's account included.
-- 🗄️ **SQLite or Postgres.** 🆕 One file by default. Set `HC_DATABASE_URL` and the whole environment is on Postgres: the first start moves everything across by itself, and `cms-harness convert` brings it back. A backup made on one restores into the other. Connections use TLS as `sslmode` in the address says.
+- 🗄️ **SQLite.** One file, no database server to run. Backups are one zip of that file and the uploads.
 - 🗺️ **SEO basics, done.** `sitemap.xml` and `robots.txt` follow every publish, in every language.
 - 🈶 **Chinese and English.** The admin switches in Settings, and the chat replies in the admin's language.
 
@@ -217,7 +217,7 @@ Or use REST: `GET /api/v1/tools` lists the tools this key can call with their pa
 ## 🔧 Under the hood
 
 - About 31,000 lines of Rust: [axum](https://github.com/tokio-rs/axum), SQLite (bundled, with full-text search), [minijinja](https://github.com/mitsuhiko/minijinja) for templates, [oxc](https://oxc.rs) to transpile JSX and TypeScript, and [QuickJS](https://bellard.org/quickjs/) (through [rquickjs](https://github.com/DelSkayn/rquickjs)) to run server functions.
-- More than 750 tests, run with clippy on every push to main; the same suite passes on Postgres.
+- More than 750 tests, run with clippy on every push to main.
 - Answers are gzipped for a client that takes them.
 - The admin is server-rendered HTML with plain JavaScript and a strict Content-Security-Policy. There is no front-end build.
 - Passwords are hashed with Argon2id. The details are in [SECURITY.md](SECURITY.md).
@@ -236,7 +236,6 @@ Or use REST: `GET /api/v1/tools` lists the tools this key can call with their pa
 | `cms-harness backup [file.zip]` | the whole site (database and uploads) as one zip |
 | `cms-harness restore <file.zip>` | replace the site with a backup (stop the server first) |
 | `cms-harness export <dir>` | write the live site as static files (set `HC_ORIGIN` to where they will be served) |
-| `cms-harness convert <source> [--replace]` | copy everything from another database (`postgres://…` or a SQLite file) into the one in use |
 
 The back office has three roles, each managing the next. The **top admin** (the account that made the environment) may do anything, and alone backs up, restores and appoints admins. An **admin** changes pages, functions, structure and content, sees operations and timers, and manages editors; one who has the whole environment also has its settings (keys, the model, skills, where notifications go, which outside services functions may call) and the upgrade. An **editor** writes and publishes content, and nothing else.
 
@@ -244,32 +243,13 @@ The back office has three roles, each managing the next. The **top admin** (the 
 </details>
 
 <details>
-<summary><b>The database: SQLite or Postgres</b></summary>
+<summary><b>The database: SQLite</b></summary>
 
-The database is a choice for the whole environment, made when the server starts. Everything in the environment (every surface, the admin, the API, backups) is on the one that was chosen.
-
-- **SQLite** (the default): nothing to set. The database is one file, `<HC_DATA>/harness.db`. One server uses a data folder: a second one started on it stops and says another is using it. The commands (`backup`, `admin`, `key`, …) work beside a running server.
-- **Postgres**: set `HC_DATABASE_URL=postgres://user:password@host:5432/database`. Postgres 14 or newer. The database must exist; the tables are made on the first start.
-- **TLS to Postgres**: add `sslmode` to the address, as libpq reads it. `?sslmode=verify-full` encrypts and checks that the server's certificate is signed by someone trusted and carries the host name in the address; `verify-ca` checks the signature but not the name; `require` encrypts without checking; `prefer` encrypts when the server can, else goes on in plain; `disable` is plain. Without `sslmode` the connection is plain, as before: keep the server and Postgres on one machine or one private network then. The certificate is checked against the roots browsers trust (built in), or against your own CA with `&sslrootcert=/path/ca.crt` (then `require` checks the signature too, as libpq does); a certificate that signs itself can be given there as it is. The name must be in the certificate's subjectAltName, as browsers require; a name only in its CN is not read. Every connection (the writer, the readers, conversion, backup) is opened the same way.
-
-**Changing over is the environment's own job.** Start the server with `HC_DATABASE_URL` pointing at an empty Postgres database while the data folder still holds the SQLite file, and it copies everything across before it serves: content, drafts, history, accounts, sessions, settings. It says on stderr what it is doing, how many rows went, and how long it took. The search index is made again, row counts are compared table by table, and it all happens in one transaction: if anything fails, Postgres is left empty, the SQLite file is untouched, and the server stops and says why. Afterwards the SQLite file is kept as `harness.before-postgres-<time>.db`, which nothing opens again. Any command does this, not only the server, so `cms-harness admin` on a new Postgres does not start a second, empty site. Uploads stay where they are, in the data folder. Once it has moved, starting without `HC_DATABASE_URL` does not open an empty site: the server stops and says the environment is on Postgres now.
-
-A Postgres database that already holds something is never filled this way: the server uses it, and says on stderr that the SQLite file beside it is not in use. To put a database's contents somewhere explicitly, in either direction:
-
-```bash
-# back to SQLite: unset HC_DATABASE_URL, then
-cms-harness convert postgres://user:password@host:5432/database
-# or into the database in use, from a SQLite file or another Postgres
-cms-harness convert /path/to/harness.db
-```
-
-`convert` copies into the database the environment is set to use. That database must be empty; with `--replace` it is saved to `<HC_DATA>/backups/` first and then replaced. The source is neither emptied nor renamed. Stop the server first, and copy the `uploads` folder yourself when the source belongs to another data folder.
-
-**Backups are the same on both.** A backup is always a zip holding a SQLite file and the uploads, so one made on SQLite restores into Postgres and the other way round.
+- **SQLite**: nothing to set. The database is one file, `<HC_DATA>/harness.db`. One server uses a data folder: a second one started on it stops and says another is using it. The commands (`backup`, `admin`, `key`, …) work beside a running server.
 
 **What a record costs.** A live record is stored as its document and, unless its collection sets `history: false` or `search: false`, also as a version in history and an entry in the full-text index. Small records written one at a time came to about 1.4 KB each on SQLite. Deleting records does not make a SQLite file smaller: SQLite keeps the space for what is written next, and history keeps what was deleted.
 
-**What still differs.** Search finds the same records on both, but ranks them differently (BM25 on SQLite, how often the words appear on Postgres). Postgres cannot store text with a NUL character in it. On Postgres a backup and a restore copy every row instead of copying one file, so they take longer and hold the largest table in memory. Pages and API reads have database connections of their own on both (`HC_READERS`) and do not wait for a write; writes, function runs among them, take turns on one connection. A SQLite file has one writer at a time, and a write waits up to 5 seconds for another process that is writing to it; on Postgres a write waits for the rows another transaction holds, and two servers on one database are not kept from reading a record before each changes it. Function runs on servers sharing one Postgres database take turns, as they do on one server: a run waits for another's to end before its 500 ms start. **Settings → Database** shows which one the environment is on.
+**Reads and writes.** Pages and API reads have database connections of their own (`HC_READERS`) and do not wait for a write; writes, function runs among them, take turns on one connection. A SQLite file has one writer at a time, and a write waits up to 5 seconds for another process that is writing to it.
 </details>
 
 <details>
@@ -324,7 +304,7 @@ export default function (req) {
 }
 ```
 
-- Data: `db.query(collection, {filter, sort, limit, offset, search, owner})`, `db.get(collection, id)`, `db.create(collection, data)` (a third argument `{owner: memberId}` makes the records that member's, as if they had added them), `db.update(collection, id, data)` (a fourth argument `{version}`, the `_version` read, makes it fail instead of overwriting a change made since), `db.delete(collection, id)`. Given a list, `db.create` writes many records at once (up to 500, one data call, all of them or none) and answers the list of their ids. The writing still counts against the run's half second, but 500 take only some tens of milliseconds on Postgres and a few on SQLite, so a run fits a few thousand. `db.query` answers `{items, total, more}`; with `total: false` it does not count and answers `{items, more}`, which on a large collection is much faster. They read and write live data. A write is live at once, passes the same field checks as any other, and is recorded in history under `fn:<file>`. A function is not bound by a collection's access rules: it decides who may do what.
+- Data: `db.query(collection, {filter, sort, limit, offset, search, owner})`, `db.get(collection, id)`, `db.create(collection, data)` (a third argument `{owner: memberId}` makes the records that member's, as if they had added them), `db.update(collection, id, data)` (a fourth argument `{version}`, the `_version` read, makes it fail instead of overwriting a change made since), `db.delete(collection, id)`. Given a list, `db.create` writes many records at once (up to 500, one data call, all of them or none) and answers the list of their ids. The writing still counts against the run's half second, but 500 take only a few milliseconds on SQLite, so a run fits a few thousand. `db.query` answers `{items, total, more}`; with `total: false` it does not count and answers `{items, more}`, which on a large collection is much faster. They read and write live data. A write is live at once, passes the same field checks as any other, and is recorded in history under `fn:<file>`. A function is not bound by a collection's access rules: it decides who may do what.
 - Members: `members.get(id)` answers that member's `id`, `email`, `name` and attributes; `members.set(id, {kind: "teacher"})` sets attributes (a `null` removes one). Who a member is (email, name, password) a function cannot change. Where accounts are handed out and visitors do not sign up (a company's staff screen) there is also `members.create({email, password, name, every other key an attribute})` to make an account (a password of 6 characters or more; sign-up's ten an hour does not apply; nobody is signed in by it), `members.setPassword(id, password)` for someone who forgot theirs (wherever they were signed in ends), and `members.setStatus(id, "disabled" or "active")` to turn an account off and on again (off: they cannot log in and `members.get` does not find them). Who may make a function do this is still the function's to decide.
 - Totals: `db.aggregate(collection, {filter, group_by, sum, avg, min, max})`. Grouped, one answer lists 100 groups (`group_limit` up to 1000); `group_total` says how many there are, and `group_offset` asks for the next ones.
 - Notifications: `notify("low stock: " + item)` goes to the groups set in **Settings → Notifications**, five a run at most. A run that does not count (it failed, or it was a trial) sends nothing.
@@ -469,7 +449,6 @@ Every key can read. Changing structure, screens, site files and notes needs `str
 | `HC_PORT` | `4200` | port |
 | `HC_DATA` | `data` | data folder, uploads included (`/data` in the Docker image) |
 | `HC_DB` | `<HC_DATA>/harness.db` | where a data folder from before systems kept its one database; converted at the first start into `ledger.db` and `systems/site/data.db` |
-| `HC_DATABASE_URL` | unset | `postgres://user:password@host:port/database` puts the whole environment on Postgres instead of the SQLite file; add `?sslmode=verify-full` (and `&sslrootcert=/path/ca.crt` for your own CA) for TLS |
 | `HC_READERS` | one for each core, 8 at most | how many read-only database connections answer pages and API reads, beside the one that writes; `0` for none (everything then shares the one connection) |
 | `HC_ORIGIN` | `http://127.0.0.1:<port>` | the public address, exactly as the browser shows it |
 | `HC_SITE_NAME` | `CMS Harness` | the name until one is set in Settings |

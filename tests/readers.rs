@@ -1,7 +1,7 @@
 //! Readers of their own: a request that only reads gets one of a few read-only connections, so it waits neither
 //! for the one writer (a function in the middle of its run, a publish) nor for other readers. Asked here of a
-//! database more than one connection can open: a SQLite file, or Postgres when `HC_TEST_DATABASE_URL` is set. A
-//! database in memory has no readers, and reads there use the writer as they always did.
+//! database more than one connection can open: a SQLite file. A database in memory has no readers, and reads
+//! there use the writer as they always did.
 
 mod common;
 

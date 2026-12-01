@@ -475,14 +475,11 @@
 <div class="set-body">
 <dl class="facts">
 <div><dt>{{ "数据库"|t }}</dt><dd>{{ database.engine }}</dd></div>
-{% if database.engine == "Postgres" -%}
-<div><dt>{{ "服务器和库名"|t }}</dt><dd>{{ database.place }}</dd></div>
-{%- elif database.place -%}
+{% if database.place -%}
 <div><dt>{{ "文件"|t }}</dt><dd>{{ database.place }}</dd></div>
 <div><dt>{{ "大小"|t }}</dt><dd>{{ database.size }}</dd></div>
 {%- endif %}
 </dl>
-<p class="small">{{ "整个环境用同一个数据库，由服务器启动时的环境变量 HC_DATABASE_URL 决定，这里只能看：不设是 SQLite，设成 postgres://… 是 Postgres。换成 Postgres 后第一次启动，原来的内容会自动转过去；换回 SQLite 用 cms-harness convert。"|t }}</p>
 </div>
 </details>
 

@@ -170,7 +170,7 @@ async fn a_connection_ends_with_its_admin_and_with_the_old_password() {
     let id = again(&app);
     cms_harness::web::session::change_password(&app.ledger().conn(), admin, "another-pass", "a-third-pass", "").unwrap();
     assert!(link::get(&app.ledger().conn(), id).is_none(), "a new password ends it");
-    // The account removed, and the next one made: SQLite gives it the same number (Postgres the next), and the
+    // The account removed, and the next one made: SQLite gives it the same number, and the
     // phone that was paired with the old account must not speak as the new one.
     let id = again(&app);
     app.ledger().conn().execute("DELETE FROM admins WHERE id = ?1", [admin]).unwrap();
@@ -182,14 +182,9 @@ async fn a_connection_ends_with_its_admin_and_with_the_old_password() {
     let id = again(&app);
     let conn = app.ledger().conn();
     let next: i64 = conn.query_row("SELECT max(id) FROM admins", [], |r| r.get(0)).unwrap();
-    if conn.engine() == cms_harness::db::Engine::Postgres {
-        conn.execute_batch("ALTER TABLE connections DROP CONSTRAINT connections_admin_id_fkey;").unwrap();
-        conn.execute("DELETE FROM admins WHERE id = ?1", [next]).unwrap();
-    } else {
-        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
-        conn.execute("DELETE FROM admins WHERE id = ?1", [next]).unwrap();
-        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-    }
+    conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    conn.execute("DELETE FROM admins WHERE id = ?1", [next]).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
     assert!(link::get(&conn, id).is_some());
     cms_harness::auth::create_admin(&conn, "third@test", "builder", Some("secret-pass")).unwrap();
     assert!(link::get(&conn, id).is_none(), "left without its admin, it is gone before the number is given out again");

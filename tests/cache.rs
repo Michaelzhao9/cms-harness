@@ -108,8 +108,7 @@ async fn signed_in_members_and_the_preview_are_never_cached() {
     assert_eq!(fetch(&app, &format!("{base}/")).await.0, "", "the preview has no cache");
 }
 
-/// A hit asks the database nothing while the counters this server last read are fresh (`cache::FRESH`): on
-/// Postgres each question is a trip to the server, and every hit made one. A write here outdates them at once.
+/// A hit asks the database nothing while the counters this server last read are fresh (`cache::FRESH`). A write here outdates them at once.
 #[test]
 fn a_hit_asks_the_database_nothing_while_the_counters_it_knows_are_fresh() {
     let app = pooled_app();

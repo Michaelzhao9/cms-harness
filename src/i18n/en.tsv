@@ -787,15 +787,6 @@ name 要是一段文字，或者 null 恢复默认。	name must be text, or null
 请先选择一个备份文件（.zip）。	Choose a backup file (.zip) first.
 恢复会替换现在的全部内容：请先勾选确认。	A restore replaces everything: tick the box to confirm.
 复制数据库失败：{}	Could not copy the database: {}
-数据库地址里的 sslmode={} 不认识：可以是 disable、prefer、require、verify-ca 或 verify-full。	The database address has sslmode={}, which is not known: it can be disable, prefer, require, verify-ca or verify-full.
-读不了 sslrootcert 指定的证书 {}：{}	Could not read the certificate sslrootcert names, {}: {}
-sslrootcert 指定的 {} 里没有可用的证书：{}	{}, which sslrootcert names, holds no certificate that can be used: {}
-Postgres 服务器的证书上没有地址里的这个主机名，按 sslmode=verify-full 不连接：地址里要写证书上的名字（证书的 subjectAltName 里的名字，CN 不算）。	The Postgres server's certificate does not carry the host name in the address, so sslmode=verify-full does not connect: write the name on the certificate in the address (a name in its subjectAltName; the CN does not count).
-Postgres 服务器的证书不是由信任的机构签发的，不连接：用 sslrootcert=<文件> 指定给它签名的 CA 证书（它自己签发自己的，就指定它本身）。	The Postgres server's certificate is not signed by anyone trusted, so it does not connect: name the CA certificate that signed it with sslrootcert=<file> (or the certificate itself, if it signs itself).
-Postgres 服务器的证书没有通过检查，不连接：{}	The Postgres server's certificate did not pass the check, so it does not connect: {}
-和 Postgres 服务器建立加密连接没有成功：{}	Could not set up an encrypted connection to the Postgres server: {}
-这个 Postgres 服务器不接受加密连接，而 sslmode 要求加密：给服务器配上 TLS，或者把 sslmode 改成 prefer 或 disable。	This Postgres server does not take encrypted connections, and sslmode asks for one: set up TLS on the server, or change sslmode to prefer or disable.
-这个 Postgres 服务器只接受加密连接：在数据库地址里加上 sslmode=require（还要检查证书就用 sslmode=verify-full）。服务器说：{}	This Postgres server takes encrypted connections only: add sslmode=require to the database address (sslmode=verify-full to check its certificate too). The server says: {}
 写备份失败：{}	Could not write the backup: {}
 备份文件读不出来：{}。请选择 CMS Harness 导出的 zip 备份。	Could not read the backup: {}. Choose a zip backup made by CMS Harness.
 备份里有不认识的文件“{}”：这不是 CMS Harness 导出的备份。	The backup holds an unknown file “{}”: it is not a CMS Harness backup.
@@ -811,12 +802,9 @@ Postgres 服务器的证书没有通过检查，不连接：{}	The Postgres serv
 这个数据库在内存里，不能恢复。	This database lives in memory and cannot be restored.
 复制表 {} 时出错：{}	Copying table {} failed: {}
 表 {} 复制后行数对不上：来源 {} 行，这边 {} 行	Table {} does not have the same rows after the copy: {} in the source, {} here
-搜索索引没有建全：线上记录 {} 条，索引里 {} 条	The search index is incomplete: {} live records, {} indexed
 数据库	Database
-服务器和库名	Server and database
 文件	File
 大小	Size
-整个环境用同一个数据库，由服务器启动时的环境变量 HC_DATABASE_URL 决定，这里只能看：不设是 SQLite，设成 postgres://… 是 Postgres。换成 Postgres 后第一次启动，原来的内容会自动转过去；换回 SQLite 用 cms-harness convert。	The whole environment is on one database, chosen by the server's HC_DATABASE_URL variable when it starts and read-only here: unset is SQLite, postgres://… is Postgres. The first start after switching to Postgres moves everything across by itself; to go back to SQLite, use cms-harness convert.
 打开恢复后的数据库失败：{}。恢复前的整站备份在 {}。	Could not open the restored database: {}. The site as it was before is saved at {}.
 或者定时发布	Or publish later
 定时发布	Scheduled publishing
@@ -1828,8 +1816,6 @@ QQ 没有收下这条消息（{}：{}）。	QQ did not take this message ({}: {}
 这个数据库在内存里，没有可以演练的副本。	This database is in memory: there is no copy of it to rehearse on.
 磁盘不够放一份数据库副本：要 {} MB，只剩 {} MB。腾出空间再演练。	The disk has no room for a copy of the database: {} MB are needed and {} MB are free. Make room, then rehearse.
 建不了演练用的目录 {}：{}	Could not make the rehearsal's folder {}: {}
-演练要用 HC_DATABASE_URL 再连一次这个 Postgres，而它没有设。	A rehearsal connects to this Postgres once more through HC_DATABASE_URL, which is not set.
-这个数据库没有读连接，不能复制。	This database has no read connections, so it cannot be copied.
 现在这个版本自己在副本上就没查成：{}	The version that runs now could not check the copy itself: {}
 到 10 分钟，现在这个版本自己还没把副本查完，所以没有演练。	After 10 minutes the version that runs now had not finished checking the copy itself, so nothing was rehearsed.
 到 10 分钟还没有做完，已经停下。	It was not done after 10 minutes, and was stopped.

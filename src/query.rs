@@ -3,7 +3,7 @@
 //! expression indexes can match them.
 
 use crate::schema::{normalize, project, valid_name, CollectionDef, FieldDef, FieldType};
-use crate::db::{params_from_iter, Value as Sql, Connection, Engine};
+use crate::db::{params_from_iter, Value as Sql, Connection};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,7 +214,7 @@ pub fn parse_filter_in(def: &CollectionDef, filter: &Value, any: bool) -> Result
 }
 
 /// What a field's value is compared as. SQLite's `json_extract` hands over a number, a text or NULL and compares
-/// by what it got; Postgres must be told, and is told from the field's declared type.
+/// by what it got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// A number, or a relation's record id.
@@ -234,37 +234,17 @@ impl Kind {
             _ => Kind::Text,
         }
     }
-
-    /// A piece of text only this kind's index has in its definition, as the engine words it. (SQLite's index is
-    /// the same whatever the kind.)
-    pub fn mark(self, engine: Engine) -> &'static str {
-        match (engine, self) {
-            (Engine::Sqlite, _) => "",
-            (Engine::Postgres, Kind::Number) => "::numeric",
-            (Engine::Postgres, Kind::Truth) => "'true'",
-            (Engine::Postgres, Kind::Text) => "COLLATE",
-        }
-    }
 }
 
-/// Field `name` of the JSON document in `col`, as SQL to compare, sort, group or index by. The one place that
-/// knows how each engine reads a document.
-/// - SQLite: `json_extract`, whose value carries its own type.
-/// - Postgres: a number (NULL when the document holds something else there, where a bare cast would fail the
-///   whole query), 1 or 0, or text compared byte by byte as SQLite compares it. Read as `json`, not `jsonb`: a
-///   list then comes out as the text it was stored as, which is what `json_extract` gives.
-pub fn field(engine: Engine, col: &str, name: &str, kind: Kind) -> String {
-    match (engine, kind) {
-        (Engine::Sqlite, _) => format!("json_extract({col},'$.{name}')"),
-        (Engine::Postgres, Kind::Number) => format!("(CASE WHEN json_typeof(({col})::json->'{name}') = 'number' THEN (({col})::json->>'{name}')::numeric END)"),
-        (Engine::Postgres, Kind::Truth) => format!("(CASE ({col})::json->>'{name}' WHEN 'true' THEN 1 WHEN 'false' THEN 0 END)"),
-        (Engine::Postgres, Kind::Text) => format!("((({col})::json->>'{name}') COLLATE \"C\")"),
-    }
+/// Field `name` of the JSON document in `col`, as SQL to compare, sort, group or index by: `json_extract`, whose
+/// value carries its own type.
+pub fn field(col: &str, name: &str) -> String {
+    format!("json_extract({col},'$.{name}')")
 }
 
-/// The name a field's index goes by (`field:draft` for the one over drafts): `hc:<collection>:<field>`. Postgres
-/// keeps 63 bytes of a name, so a longer one is cut and ends in a few digits of its own hash: still its own, the
-/// same every time and on both engines, and still starting `hc:<collection>:`. (A database from before has the
+/// The name a field's index goes by (`field:draft` for the one over drafts): `hc:<collection>:<field>`. One longer
+/// than 63 bytes is cut and ends in a few digits of its own hash (so the names indexes already have stay): still
+/// its own, the same every time, and still starting `hc:<collection>:`. (A database from before has the
 /// long names: `changes::sync_all_indexes` makes its indexes again under these when the server starts.)
 pub fn index_name(collection: &str, field: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -276,66 +256,44 @@ pub fn index_name(collection: &str, field: &str) -> String {
     format!("{}~{}", &name[..54], &hex::encode(Sha256::digest(&name))[..8])
 }
 
-/// What a field's index is declared on: `field` of the live document. On Postgres in the order lists are sorted in
-/// (nothing first), so a sorted list can be read along the index in either direction.
-pub fn indexed(engine: Engine, name: &str, kind: Kind) -> String {
-    let on = field(engine, "published", name, kind);
-    match engine {
-        Engine::Sqlite => on,
-        Engine::Postgres => format!("{on} NULLS FIRST"),
-    }
+/// What a field's index is declared on: `field` of the live document.
+pub fn indexed(name: &str) -> String {
+    field("published", name)
 }
 
-fn expr(engine: Engine, def: &CollectionDef, field_name: &str, col: &str) -> Result<String, String> {
+fn expr(field_name: &str, col: &str) -> Result<String, String> {
     if field_name == "id" {
         return Ok("id".into());
     }
     if !valid_name(field_name) {
         return Err(format!("字段名“{field_name}”不合法，不能用于查询。"));
     }
-    Ok(field(engine, col, field_name, def.field(field_name).map_or(Kind::Text, Kind::of)))
+    Ok(field(col, field_name))
 }
 
 /// A condition on a field of many values (a list in the document), checked by `check_filter`: whether the list has
 /// `v` (eq), has not (ne), has any of `v` (in), or is empty (null: true).
-fn many(engine: Engine, col: &str, f: &FieldDef, op: Op, v: &Value, params: &mut Vec<Sql>) -> String {
+fn many(col: &str, f: &FieldDef, op: Op, v: &Value, params: &mut Vec<Sql>) -> String {
     let name = &f.name;
     let values: Vec<&Value> = match v {
         Value::Array(l) => l.iter().collect(),
         one => vec![one],
     };
-    match engine {
-        Engine::Sqlite => {
-            let list = format!("json_each({col}, '$.{name}')");
-            let empty = format!("(CASE json_type({col}, '$.{name}') WHEN 'array' THEN json_array_length({col}, '$.{name}') = 0 ELSE 1 END)");
-            let marks = vec!["?"; values.len()].join(", ");
-            let has = format!("EXISTS (SELECT 1 FROM {list} WHERE value IN ({marks}))");
-            match op {
-                Op::Null if v == &Value::Bool(true) => return empty,
-                Op::Null => return format!("NOT {empty}"),
-                _ => {}
-            }
-            params.extend(values.iter().map(|one| to_sql(one).expect("checked by check_filter")));
-            if op == Op::Ne { format!("NOT {has}") } else { has }
-        }
-        Engine::Postgres => {
-            let list = format!("(({col})::jsonb->'{name}')");
-            let empty = format!("(CASE jsonb_typeof({list}) WHEN 'array' THEN jsonb_array_length({list}) = 0 ELSE true END)");
-            let cast = if matches!(f.kind, FieldType::Relation) { "bigint" } else { "text" };
-            match op {
-                Op::Null if v == &Value::Bool(true) => return empty,
-                Op::Null => return format!("NOT {empty}"),
-                _ => {}
-            }
-            let any = values.iter().map(|_| format!("coalesce({list} @> to_jsonb(?::{cast}), false)")).collect::<Vec<_>>().join(" OR ");
-            params.extend(values.iter().map(|one| to_sql(one).expect("checked by check_filter")));
-            if op == Op::Ne { format!("NOT ({any})") } else { format!("({any})") }
-        }
+    let list = format!("json_each({col}, '$.{name}')");
+    let empty = format!("(CASE json_type({col}, '$.{name}') WHEN 'array' THEN json_array_length({col}, '$.{name}') = 0 ELSE 1 END)");
+    let marks = vec!["?"; values.len()].join(", ");
+    let has = format!("EXISTS (SELECT 1 FROM {list} WHERE value IN ({marks}))");
+    match op {
+        Op::Null if v == &Value::Bool(true) => return empty,
+        Op::Null => return format!("NOT {empty}"),
+        _ => {}
     }
+    params.extend(values.iter().map(|one| to_sql(one).expect("checked by check_filter")));
+    if op == Op::Ne { format!("NOT {has}") } else { has }
 }
 
 /// (column, WHERE clause, parameters) shared by the page query and the count query.
-fn build(engine: Engine, def: &CollectionDef, q: &Query, live: bool) -> Result<(&'static str, String, Vec<Sql>), String> {
+fn build(def: &CollectionDef, q: &Query, live: bool) -> Result<(&'static str, String, Vec<Sql>), String> {
     if !valid_name(&def.name) {
         return Err(format!("集合名“{}”不合法，不能用于查询。", def.name));
     }
@@ -350,21 +308,19 @@ fn build(engine: Engine, def: &CollectionDef, q: &Query, live: bool) -> Result<(
         wh.push_str(&format!(" AND {col} IS NOT NULL"));
     }
     let mut params = vec![];
-    let like = engine.like();
     for (field, op, v) in &q.filters {
         check_filter(def, field, *op, v, q.scan)?;
         let fd = def.field(field);
         if let Some(f) = fd.filter(|f| f.multiple) {
-            wh.push_str(&format!(" AND {}", many(engine, col, f, *op, v, &mut params)));
+            wh.push_str(&format!(" AND {}", many(col, f, *op, v, &mut params)));
             continue;
         }
-        let e = expr(engine, def, field, col)?;
+        let e = expr(field, col)?;
         let text = fd.is_some_and(|f| Kind::of(f) == Kind::Text);
         match (op, v) {
             // Text that is blank is not filled in either.
             (Op::Null, v) if text => {
-                let trim = if engine == Engine::Postgres { "btrim" } else { "trim" };
-                wh.push_str(&if v == &Value::Bool(true) { format!(" AND ({e} IS NULL OR {trim}({e}) = '')") } else { format!(" AND ({e} IS NOT NULL AND {trim}({e}) <> '')") });
+                wh.push_str(&if v == &Value::Bool(true) { format!(" AND ({e} IS NULL OR trim({e}) = '')") } else { format!(" AND ({e} IS NOT NULL AND trim({e}) <> '')") });
                 continue;
             }
             (Op::Null, v) => {
@@ -386,7 +342,7 @@ fn build(engine: Engine, def: &CollectionDef, q: &Query, live: bool) -> Result<(
                 if let Sql::Text(s) = &p {
                     p = Sql::Text(format!("%{}%", s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
                 }
-                like
+                "LIKE"
             }
         };
         wh.push_str(&format!(" AND {e} {sql} ?{}", if *op == Op::Contains { " ESCAPE '\\'" } else { "" }));
@@ -402,7 +358,7 @@ fn build(engine: Engine, def: &CollectionDef, q: &Query, live: bool) -> Result<(
         params.push(Sql::Integer(owner));
     }
     if let Some(text) = q.search.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        wh.push_str(&format!(" AND {col} {like} ? ESCAPE '\\'"));
+        wh.push_str(&format!(" AND {col} LIKE ? ESCAPE '\\'"));
         params.push(Sql::Text(format!("%{}%", text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))));
     }
     if !q.status.is_empty() {
@@ -430,14 +386,13 @@ fn build(engine: Engine, def: &CollectionDef, q: &Query, live: bool) -> Result<(
     Ok((col, wh, params))
 }
 
-/// The index the live view is pinned to: SQLite otherwise prefers `records_collection`. (Postgres chooses for
-/// itself and takes no such hint.) The best is one of the collection's `indexes` whose leading fields the list
+/// The index the live view is pinned to: SQLite otherwise prefers `records_collection`. The best is one of the collection's `indexes` whose leading fields the list
 /// compares for equality, and whose next one it filters or sorts by. Else a field's own: the first compared for
 /// equality, else the first filtered, else the sorted one.
 /// A count has no order: `sorted` is false for it, so a sort alone does not send it through an index, where it
 /// would open every record of the collection to see that it is live.
-fn pinned(engine: Engine, def: &CollectionDef, q: &Query, live: bool, sorted: bool) -> Option<String> {
-    if engine != Engine::Sqlite || !live {
+fn pinned(def: &CollectionDef, q: &Query, live: bool, sorted: bool) -> Option<String> {
+    if !live {
         return None;
     }
     let equal = |f: &str| q.filters.iter().any(|(g, op, _)| g == f && *op == Op::Eq);
@@ -468,20 +423,15 @@ fn from(index: Option<&str>) -> String {
 }
 
 /// The page query and its parameters (limit and offset last). Fails only on filters or sorts the definition does not allow.
-fn page_sql(engine: Engine, def: &CollectionDef, q: &Query, live: bool, index: Option<&str>) -> Result<(String, Vec<Sql>), String> {
-    let (col, wh, mut params) = build(engine, def, q, live)?;
+fn page_sql(def: &CollectionDef, q: &Query, live: bool, index: Option<&str>) -> Result<(String, Vec<Sql>), String> {
+    let (col, wh, mut params) = build(def, q, live)?;
     let order = match &q.sort {
         None => "id DESC".to_string(),
         Some((f, desc)) => {
             check_field(def, f, q.scan)?;
             // Records without the field come first going up and last going down, as SQLite has it unasked.
-            let d = match (engine, *desc) {
-                (Engine::Sqlite, false) => "ASC",
-                (Engine::Sqlite, true) => "DESC",
-                (Engine::Postgres, false) => "ASC NULLS FIRST",
-                (Engine::Postgres, true) => "DESC NULLS LAST",
-            };
-            format!("{} {d}, id {}", expr(engine, def, f, col)?, if *desc { "DESC" } else { "ASC" })
+            let d = if *desc { "DESC" } else { "ASC" };
+            format!("{} {d}, id {d}", expr(f, col)?)
         }
     };
     params.push(Sql::Integer(q.limit));
@@ -494,19 +444,19 @@ fn page_sql(engine: Engine, def: &CollectionDef, q: &Query, live: bool, index: O
 
 /// The SQL of the live view's page, as `run` would ask it without knowing which index to use. Panics if the query
 /// was not checked (`parse_params` / `parse_filter` do that).
-pub fn live_sql(engine: Engine, def: &CollectionDef, q: &Query) -> (String, Vec<Sql>) {
-    page_sql(engine, def, q, true, pinned(engine, def, q, true, true).as_deref()).expect("query was checked against the definition")
+pub fn live_sql(def: &CollectionDef, q: &Query) -> (String, Vec<Sql>) {
+    page_sql(def, q, true, pinned(def, q, true, true).as_deref()).expect("query was checked against the definition")
 }
 
 /// The statement that counts what `q` matches, whatever its sort, limit and offset.
-fn count_sql(engine: Engine, def: &CollectionDef, q: &Query, live: bool, index: Option<&str>) -> Result<(String, Vec<Sql>), String> {
-    let (_, wh, params) = build(engine, def, q, live)?;
+fn count_sql(def: &CollectionDef, q: &Query, live: bool, index: Option<&str>) -> Result<(String, Vec<Sql>), String> {
+    let (_, wh, params) = build(def, q, live)?;
     Ok((format!("SELECT count(*) FROM {} WHERE {wh}", from(index)), params))
 }
 
 /// The SQL that counts the live view, likewise. Panics like `live_sql`.
-pub fn live_count_sql(engine: Engine, def: &CollectionDef, q: &Query) -> (String, Vec<Sql>) {
-    count_sql(engine, def, q, true, pinned(engine, def, q, true, false).as_deref()).expect("query was checked against the definition")
+pub fn live_count_sql(def: &CollectionDef, q: &Query) -> (String, Vec<Sql>) {
+    count_sql(def, q, true, pinned(def, q, true, false).as_deref()).expect("query was checked against the definition")
 }
 
 /// A field's index is made at publish, and a trial run asks the live view through a draft's definition: the
@@ -524,8 +474,7 @@ pub fn run(conn: &Connection, def: &CollectionDef, q: &Query, live: bool) -> Res
         let total = q.offset + rows.len() as i64;
         return Ok((rows, total));
     }
-    let engine = conn.engine();
-    let (count, params) = count_sql(engine, def, q, live, made(conn, pinned(engine, def, q, live, false)).as_deref())?;
+    let (count, params) = count_sql(def, q, live, made(conn, pinned(def, q, live, false)).as_deref())?;
     let total: i64 = conn.query_row(&count, params_from_iter(&params), |r| r.get(0)).map_err(|e| format!("查询集合“{}”失败：{e}", def.name))?;
     Ok((rows, total))
 }
@@ -548,9 +497,8 @@ pub fn rows(conn: &Connection, def: &CollectionDef, q: &Query, live: bool) -> Re
 }
 
 fn rows_unchecked(conn: &Connection, def: &CollectionDef, q: &Query, live: bool) -> Result<Vec<Row>, String> {
-    let engine = conn.engine();
-    let index = made(conn, pinned(engine, def, q, live, true));
-    let (sql, page_params) = page_sql(engine, def, q, live, index.as_deref())?;
+    let index = made(conn, pinned(def, q, live, true));
+    let (sql, page_params) = page_sql(def, q, live, index.as_deref())?;
     let err = |e: crate::db::Error| format!("查询集合“{}”失败：{e}", def.name);
     let mut stmt = conn.prepare(&sql).map_err(err)?;
     let rows = stmt
@@ -590,10 +538,9 @@ const MAX_GROUPS: usize = 1000;
 /// in all or by group: `{count, sum: {field: n}, …}` or `{count, group_total, groups: [{value, count, sum: {…}}, …]}`.
 /// `q`'s sort, limit and offset play no part.
 pub fn totals(conn: &Connection, def: &CollectionDef, q: &Query, live: bool, t: &Totals) -> Result<Value, String> {
-    let engine = conn.engine();
-    let (col, wh, params) = build(engine, def, q, live)?;
+    let (col, wh, params) = build(def, q, live)?;
     let number = |name: &String, what: &str| match def.field(name).map(|f| (f.kind, f.multiple)) {
-        Some((FieldType::Number, false)) => expr(engine, def, name, col),
+        Some((FieldType::Number, false)) => expr(name, col),
         Some(_) => Err(format!("字段“{name}”不是数字，不能{what}：只有 number 类型的字段可以。")),
         None => Err(format!("集合“{}”没有字段“{name}”：请检查字段名。", def.name)),
     };
@@ -616,8 +563,8 @@ pub fn totals(conn: &Connection, def: &CollectionDef, q: &Query, live: bool, t: 
         let _ = len;
     }
     let group = match &t.group_by {
-        Some(_) if by_part.is_some() => by_part.as_ref().map(|(name, len)| Ok::<_, String>((format!("substr({}, 1, {len})", expr(engine, def, name, col)?), Kind::Text))).transpose()?,
-        Some(name) if def.field(name).is_some_and(|f| !f.multiple) => Some((expr(engine, def, name, col)?, def.field(name).map_or(Kind::Text, Kind::of))),
+        Some(_) if by_part.is_some() => by_part.as_ref().map(|(name, len)| Ok::<_, String>(format!("substr({}, 1, {len})", expr(name, col)?))).transpose()?,
+        Some(name) if def.field(name).is_some_and(|f| !f.multiple) => Some(expr(name, col)?),
         Some(name) if def.field(name).is_some() => return Err(format!("字段“{name}”一条记录里有多个值，不能用来分组。")),
         Some(name) => return Err(format!("集合“{}”没有字段“{name}”：请检查字段名。", def.name)),
         None => None,
@@ -632,7 +579,7 @@ pub fn totals(conn: &Connection, def: &CollectionDef, q: &Query, live: bool, t: 
         }
         Ok(Value::Object(out))
     };
-    let Some((group, kind)) = group else {
+    let Some(group) = group else {
         let sql = format!("SELECT count(*){picks} FROM records WHERE {wh}");
         return conn
             .query_row(&sql, params_from_iter(&params), |r| {
@@ -648,23 +595,17 @@ pub fn totals(conn: &Connection, def: &CollectionDef, q: &Query, live: bool, t: 
     }
     let count: i64 = conn.query_row(&format!("SELECT count(*) FROM records WHERE {wh}"), params_from_iter(&params), |r| r.get(0)).map_err(err)?;
     // Records without the field are the first of the groups of one size, as SQLite sorts them unasked.
-    let nulls = match engine {
-        Engine::Sqlite => "",
-        Engine::Postgres => " NULLS FIRST",
-    };
-    let sql = format!("SELECT {group}, count(*){picks} FROM records WHERE {wh} GROUP BY 1 ORDER BY 2 DESC, 1{nulls} LIMIT {limit} OFFSET {offset}");
+    let sql = format!("SELECT {group}, count(*){picks} FROM records WHERE {wh} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT {limit} OFFSET {offset}");
     let mut st = conn.prepare(&sql).map_err(err)?;
     let groups = st
         .query_map(params_from_iter(&params), |r| {
             let mut out = line(r, 2)?;
-            out["value"] = match (r.get_ref(0)?, kind) {
-                (Sql::Null, _) => Value::Null,
-                (Sql::Integer(n), _) => serde_json::json!(n),
-                (Sql::Real(n), _) => serde_json::json!(n),
-                // Postgres sends every value as text: a number is read back as one.
-                (Sql::Text(t), Kind::Number | Kind::Truth) if engine == Engine::Postgres => t.parse::<i64>().map(Value::from).unwrap_or_else(|_| serde_json::json!(t.parse::<f64>().ok())),
-                (Sql::Text(t), _) => serde_json::json!(t),
-                (Sql::Blob(_), _) => Value::Null,
+            out["value"] = match r.get_ref(0)? {
+                Sql::Null => Value::Null,
+                Sql::Integer(n) => serde_json::json!(n),
+                Sql::Real(n) => serde_json::json!(n),
+                Sql::Text(t) => serde_json::json!(t),
+                Sql::Blob(_) => Value::Null,
             };
             out["count"] = serde_json::json!(r.get::<_, i64>(1)?);
             Ok(out)

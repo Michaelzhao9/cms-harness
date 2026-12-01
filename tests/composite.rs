@@ -3,7 +3,6 @@
 
 mod common;
 
-use cms_harness::db::Engine;
 use cms_harness::query;
 use cms_harness::Shared;
 use common::*;
@@ -61,12 +60,11 @@ fn it_is_made_when_the_collection_goes_live_and_dropped_when_it_is_left_out() {
     assert!(!app.conn().has_index(&name(&["org", "due"])));
 }
 
-/// The SQLite plan of the live list `q` asks for. Postgres chooses its plan by what it has counted, so its plan
-/// for a handful of records says nothing about many: only SQLite is asked.
+/// The SQLite plan of the live list `q` asks for.
 fn plan(app: &Shared, q: &query::Query) -> Vec<String> {
     let conn = app.conn();
     let def = cms_harness::changes::live_def(&conn, "tasks").unwrap();
-    let (sql, params) = query::live_sql(conn.engine(), &def, q);
+    let (sql, params) = query::live_sql(&def, q);
     let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
     let steps: Vec<String> = stmt.query_map(cms_harness::db::params_from_iter(params), |r| r.get::<_, String>(3)).unwrap().collect::<Result<_, _>>().unwrap();
     steps
@@ -92,9 +90,6 @@ fn a_list_is_read_along_the_index_that_fits_it_best() {
     let app = app();
     tasks(&app, json!([["org", "status"], ["org", "due"]]));
     publish_all(&app);
-    if app.conn().engine() != Engine::Sqlite {
-        return;
-    }
     use query::Op::*;
     let along = |steps: &[String], index: &str| steps.iter().any(|s| s.contains(&format!("INDEX {}", query::index_name("tasks", index))));
 

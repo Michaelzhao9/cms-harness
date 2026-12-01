@@ -22,7 +22,6 @@ instant-acme = { version = "0.8", default-features = false, features = ["ring", 
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 percent-encoding = "2"
 rand = "0.8"
-postgres = "0.19"
 rquickjs = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ring = "0.17"
@@ -36,7 +35,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal
 minijinja = { version = "2", features = ["fuel", "urlencode"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-webpki-roots = "1"
 oxc = { version = "=0.160.0", default-features = false, features = ["semantic", "transformer", "codegen", "ast_visit"] }
 zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 

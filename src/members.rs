@@ -223,28 +223,23 @@ pub fn signup_begin(conn: &Connection, email: &str, password: &str, client: &str
 
 /// Makes an account's name unique on its surface, not in the whole environment: two surfaces may each have an
 /// `admin`. A database from before had it unique everywhere, written into the table itself: SQLite's table is
-/// made again without it (as SQLite says to change a table, its sessions kept), Postgres's constraint dropped.
+/// made again without it (as SQLite says to change a table, its sessions kept).
 pub fn one_name_per_surface(conn: &Connection) -> anyhow::Result<()> {
-    match conn.engine() {
-        crate::db::Engine::Sqlite => {
-            let sql: String = conn.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'members'", [], |r| r.get(0))?;
-            if let (Some(open), true) = (sql.find('('), sql.contains("email TEXT NOT NULL UNIQUE")) {
-                let made = format!("CREATE TABLE members_new{}", sql[open..].replacen("email TEXT NOT NULL UNIQUE", "email TEXT NOT NULL", 1));
-                let seq = conn.last_id("members")?;
-                // Foreign keys are off while the table is away, or dropping it would take every session with it.
-                conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
-                // One transaction that is kept only if every account and every column is still there (`store::guarded`).
-                let rebuilt = crate::store::guarded(conn, |conn| {
-                    Ok(conn.execute_batch(&format!("{made}; INSERT INTO members_new SELECT * FROM members; DROP TABLE members; ALTER TABLE members_new RENAME TO members;"))?)
-                });
-                conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-                rebuilt?;
-                if let Some(n) = seq {
-                    conn.set_last_id("members", n)?;
-                }
-            }
+    let sql: String = conn.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'members'", [], |r| r.get(0))?;
+    if let (Some(open), true) = (sql.find('('), sql.contains("email TEXT NOT NULL UNIQUE")) {
+        let made = format!("CREATE TABLE members_new{}", sql[open..].replacen("email TEXT NOT NULL UNIQUE", "email TEXT NOT NULL", 1));
+        let seq = conn.last_id("members")?;
+        // Foreign keys are off while the table is away, or dropping it would take every session with it.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        // One transaction that is kept only if every account and every column is still there (`store::guarded`).
+        let rebuilt = crate::store::guarded(conn, |conn| {
+            Ok(conn.execute_batch(&format!("{made}; INSERT INTO members_new SELECT * FROM members; DROP TABLE members; ALTER TABLE members_new RENAME TO members;"))?)
+        });
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        rebuilt?;
+        if let Some(n) = seq {
+            conn.set_last_id("members", n)?;
         }
-        crate::db::Engine::Postgres => conn.execute_batch("ALTER TABLE members DROP CONSTRAINT IF EXISTS members_email_key;")?,
     }
     Ok(conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS members_account ON members(surface, email);")?)
 }
@@ -521,7 +516,7 @@ pub fn list(conn: &Connection, status: Option<&str>, query: Option<&str>, limit:
     // escape is named: Postgres escapes with a backslash unasked, SQLite with nothing.
     let like = query.map(str::trim).filter(|q| !q.is_empty()).map(|q| format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
     let limit = limit.clamp(1, 200);
-    let filter = format!("(?1 IS NULL OR status = ?1) AND (?2 IS NULL OR email {0} ?2 ESCAPE '\\' OR name {0} ?2 ESCAPE '\\') AND (?3 IS NULL OR surface = ?3)", conn.engine().like());
+    let filter = "(?1 IS NULL OR status = ?1) AND (?2 IS NULL OR email LIKE ?2 ESCAPE '\\' OR name LIKE ?2 ESCAPE '\\') AND (?3 IS NULL OR surface = ?3)";
     let total: i64 = conn.query_row(&format!("SELECT count(*) FROM members WHERE {filter}"), params![status, like, surface], |r| r.get(0)).map_err(db)?;
     let mut st = conn
         .prepare(&format!("SELECT id, email, name, status, created_at, last_login, data, surface FROM members WHERE {filter} ORDER BY id DESC LIMIT ?4 OFFSET ?5"))

@@ -479,15 +479,11 @@ pub(crate) fn pointed_at(conn: &Connection, collection: &str, id: i64) -> Result
     for (name, def) in changes::live_defs(conn)? {
         for f in def.fields.iter().filter(|f| f.kind == FieldType::Relation && f.target.as_deref() == Some(collection) && crate::schema::valid_name(&f.name)) {
             // The field holds one id or a list of them.
-            let sql = match conn.engine() {
-                crate::db::Engine::Sqlite => format!(
-                    "SELECT 1 FROM records, json_each(CASE json_type(published,'$.{0}') WHEN 'array' THEN json_extract(published,'$.{0}') \
-                     ELSE json_array(json_extract(published,'$.{0}')) END) AS v WHERE collection = ?1 AND published IS NOT NULL AND v.value = ?2 LIMIT 1",
-                    f.name
-                ),
-                // `@>`: a list holds the value, or the value is it.
-                crate::db::Engine::Postgres => format!("SELECT 1 FROM records WHERE collection = ?1 AND published IS NOT NULL AND published::jsonb->'{}' @> to_jsonb(?2) LIMIT 1", f.name),
-            };
+            let sql = format!(
+                "SELECT 1 FROM records, json_each(CASE json_type(published,'$.{0}') WHEN 'array' THEN json_extract(published,'$.{0}') \
+                 ELSE json_array(json_extract(published,'$.{0}')) END) AS v WHERE collection = ?1 AND published IS NOT NULL AND v.value = ?2 LIMIT 1",
+                f.name
+            );
             if conn.query_row(&sql, params![name, id], |_| Ok(())).optional().map_err(db)?.is_some() {
                 return Ok(true);
             }

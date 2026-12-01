@@ -220,14 +220,10 @@ fn an_older_database_keeps_its_accounts_and_sessions_when_names_go_per_surface()
     let app = app();
     let conn = app.conn();
     // As an older version made the table: the name unique everywhere, in the table itself.
-    let old = if conn.engine() == cms_harness::db::Engine::Postgres {
-        "DROP INDEX members_account; ALTER TABLE members ADD CONSTRAINT members_email_key UNIQUE(email);"
-    } else {
-        "PRAGMA foreign_keys = OFF;
+    let old = "PRAGMA foreign_keys = OFF;
          CREATE TABLE old(id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','disabled')), created_at TEXT NOT NULL DEFAULT (datetime('now')), last_login TEXT, data TEXT NOT NULL DEFAULT '{}', surface TEXT NOT NULL DEFAULT '');
          DROP TABLE members; ALTER TABLE old RENAME TO members;
-         PRAGMA foreign_keys = ON;"
-    };
+         PRAGMA foreign_keys = ON;";
     conn.execute_batch(old).unwrap();
     conn.execute_batch(
         "INSERT INTO members(email, password_hash, surface) VALUES ('laozhou', 'x', 'shop');
