@@ -228,8 +228,9 @@ const NOT_PUBLIC: &str = "接口地址要是 https:// 开头、在公网上的�
 
 /// Whether an address is a public one: https, and every address its name has is on the internet (not this machine,
 /// not a private, shared or link-local network).
-// ponytail: the name is looked up here and again when the request goes out, so a name that changes its answer in
-// between is not caught; connect to the address checked here if that is ever a concern.
+// ponytail: checked when saved, not at every model call: a name that later answers with a private address is not
+// caught (the turns' requests go to it, and only the model's reply comes back, to a member). Pin the checked address
+// in the model's client (`reqwest::ClientBuilder::resolve`) if that is ever a concern.
 async fn public_only(base_url: &str) -> Result<(), String> {
     use std::net::IpAddr;
     fn public(ip: IpAddr) -> bool {
@@ -239,8 +240,11 @@ async fn public_only(base_url: &str) -> Result<(), String> {
                 !(v.is_loopback() || v.is_private() || v.is_link_local() || v.is_unspecified() || v.is_broadcast() || v.is_documentation() || o[0] == 0 || (o[0] == 100 && (o[1] & 0xc0) == 64))
             }
             IpAddr::V6(v) => {
-                let s = v.segments()[0];
-                !(v.is_loopback() || v.is_unspecified() || (s & 0xfe00) == 0xfc00 || (s & 0xffc0) == 0xfe80) && v.to_ipv4_mapped().is_none_or(|m| public(IpAddr::V4(m)))
+                let seg = v.segments();
+                let s = seg[0];
+                // NAT64 and 6to4 carry an IPv4 address inside: refused rather than unpacked.
+                let wrapped = (s == 0x64 && seg[1] == 0xff9b) || s == 0x2002 || (seg[..6].iter().all(|x| *x == 0) && !v.is_loopback() && !v.is_unspecified());
+                !(v.is_loopback() || v.is_unspecified() || wrapped || (s & 0xfe00) == 0xfc00 || (s & 0xffc0) == 0xfe80) && v.to_ipv4_mapped().is_none_or(|m| public(IpAddr::V4(m)))
             }
         }
     }
