@@ -44,7 +44,6 @@
 </details>
 {% endif -%}
 <button type="button" class="ib warn js-only" aria-label="{{ '手动调整的提示'|t }}" data-warn hidden>{{ i.icon("warning", 16) }}<span class="n" data-warn-n></span></button>
-<a class="btn publish" href="/admin/publish" data-publish{% if not chat.pending %} hidden{% endif %}>{{ "发布"|t }}<span class="count">{{ chat.pending }}</span></a>
 </header>
 <div class="stage w-{{ width }} v-{{ version }}{% if not marks %} nomarks{% endif %}" data-stage data-preview="{{ preview_base|safe }}" data-live="{{ live_base|safe }}" data-path="{{ path|safe }}">
 {% if version == "draft" and chat.builder -%}

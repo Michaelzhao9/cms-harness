@@ -141,11 +141,15 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
             None => texts[0].push((path, text)),
         }
     }
+    let aside = matches!(current, "timers" | "ops" | "settings");
     let mut out = json!({
         "current": current,
         "collapsed": user.prefs["nav"] == "collapsed",
         "mark": mark,
-        "chat": user.prefs["chat"].as_str().filter(|c| CHAT_MODES.contains(c)).unwrap_or("docked"),
+        // On the pages that run the environment (timers, operations, settings) the conversation steps aside to
+        // its small button: nothing there is changed by talking. For that page only; the admin's choice is kept.
+        "chat": if aside { "mini" } else { user.prefs["chat"].as_str().filter(|c| CHAT_MODES.contains(c)).unwrap_or("docked") },
+        "chat_aside": aside,
         // The site's accounts are on its own People page, in its Setup folder; this says only that there are some.
         "members": members,
         // Media once something was uploaded; Releases lives in Publish and Settings, shown here only while open.

@@ -63,7 +63,8 @@ function setMode(m, focus) {
     shell.classList.remove('chat-docked', 'chat-floating', 'chat-mini');
     shell.classList.add(`chat-${m}`);
   });
-  send('/admin/prefs', form({ chat: m })).catch(() => {});
+  // On a page where the conversation steps aside by itself, opening it is for now: what the admin chose is kept.
+  if (!('chatAside' in shell.dataset)) send('/admin/prefs', form({ chat: m })).catch(() => {});
   if (focus && m !== 'mini') setTimeout(() => ask?.focus(), 0);
 }
 
@@ -599,7 +600,9 @@ function setPhase(next, first) {
 
 function setPending(n) {
   for (const el of $$('[data-publish]')) {
-    el.hidden = !n;
+    // The one in the nav stays where it is, quiet when nothing waits.
+    if (el.dataset.publish === 'nav') el.classList.toggle('idle', !n);
+    else el.hidden = !n;
     const c = $('.count', el);
     if (c) c.textContent = n;
   }

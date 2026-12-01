@@ -37,6 +37,9 @@
 <input type="checkbox" id="nav-open" class="navopen sr" aria-label="{{ '导航'|t }}">
 <label for="nav-open" class="ib navburger" aria-hidden="true">{{ i.icon("caret-down", 18) }}</label>
 </div>
+{#- What waits to be published, and the way to its review: under the name, on every page. With nothing
+    waiting it stays, quiet, so the nav does not jump. -#}
+<a class="btn publish{% if not chat.pending %} idle{% endif %}" href="/admin/publish" data-publish="nav"{% if nav.collapsed %} title="{{ '发布'|t }}"{% endif %}><span class="label">{{ "发布"|t }}</span><span class="count">{{ chat.pending }}</span></a>
 {#- `tree`: the surfaces fold their content open (the nav at its full width). `flat`: an environment listed as
     one run of collections, with no surfaces to put them under. Folded narrow, a nav with surfaces is still its
     surfaces, not that run. -#}
@@ -79,9 +82,9 @@
 {% else -%}
 {{ item("/admin", "web", ("网页"|t), "browser") }}
 {% endif -%}
-{% if flat or nav.entries or nav.make -%}
+{% if flat or nav.entries -%}
 <span class="rule" aria-hidden="true"></span>
-<span class="cap">{{ ("内容与表单" if flat else "还没用上的内容")|t }}{% if nav.make %}<a class="ib add" href="/admin/new/content" title="{{ '新建一种内容'|t }}" aria-label="{{ '新建一种内容'|t }}"{% if nav.current == "new:content" %} aria-current="page"{% endif %}>{{ i.icon("plus", 14) }}</a>{% endif %}</span>
+<span class="cap">{{ ("内容与表单" if flat else "还没用上的内容")|t }}</span>
 {% endif -%}
 {% if flat and nav.collapsed -%}
 {% for c in nav.collections %}{{ coll(c) }}{% endfor -%}

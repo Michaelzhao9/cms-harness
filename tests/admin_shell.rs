@@ -459,17 +459,20 @@ async fn on_a_phone_the_conversation_is_the_bar_at_the_bottom() {
     let phone = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
     let desk = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
     // A column on a computer, as always; on a phone there is no side to dock it to.
-    let (_, _, page) = get_as(&app, "/admin/settings", &s.0, desk).await;
+    let (_, _, page) = get_as(&app, "/admin/releases", &s.0, desk).await;
     assert!(page.contains("class=\"shell chat-docked\""), "{page}");
-    let (_, _, page) = get_as(&app, "/admin/settings", &s.0, phone).await;
+    let (_, _, page) = get_as(&app, "/admin/releases", &s.0, phone).await;
     assert!(page.contains("class=\"shell chat-floating\""), "{page}");
+    // On Settings the conversation steps aside to its small button, on either.
+    let (_, _, page) = get_as(&app, "/admin/settings", &s.0, phone).await;
+    assert!(page.contains("class=\"shell chat-mini\"") && page.contains("data-chat-aside"), "{page}");
     // The phone's nav is one bar that a tick opens, with no script.
     assert!(page.contains("<input type=\"checkbox\" id=\"nav-open\" class=\"navopen sr\"") && page.contains("<label for=\"nav-open\" class=\"ib navburger\""), "{page}");
     // Chosen as a column for the account: still the bar on the phone, and the computer is not changed by it.
     assert_eq!(post_form(&app, "/admin/prefs", Some(&s), &[("chat", "docked")]).await.0, StatusCode::SEE_OTHER);
-    assert!(get_as(&app, "/admin/settings", &s.0, phone).await.2.contains("class=\"shell chat-floating\""));
-    assert!(get_as(&app, "/admin/settings", &s.0, desk).await.2.contains("class=\"shell chat-docked\""));
+    assert!(get_as(&app, "/admin/releases", &s.0, phone).await.2.contains("class=\"shell chat-floating\""));
+    assert!(get_as(&app, "/admin/releases", &s.0, desk).await.2.contains("class=\"shell chat-docked\""));
     // Folded to its round button on the phone, it stays folded.
     assert_eq!(post_form(&app, "/admin/prefs", Some(&s), &[("chat", "mini")]).await.0, StatusCode::SEE_OTHER);
-    assert!(get_as(&app, "/admin/settings", &s.0, phone).await.2.contains("class=\"shell chat-mini\""));
+    assert!(get_as(&app, "/admin/releases", &s.0, phone).await.2.contains("class=\"shell chat-mini\""));
 }
