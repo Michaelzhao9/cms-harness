@@ -333,7 +333,6 @@ function fileCard(entry) {
           img.src = c.toDataURL('image/webp', 0.8);
         }
         pic.replaceChildren(img);
-        requestAnimationFrame(() => img.classList.add('in'));
       };
       img.onerror = () => (pic.textContent = kindOf(file));
       img.src = reader.result;
@@ -757,8 +756,9 @@ function setPending(n) {
     if (el.dataset.publish === 'nav') el.classList.toggle('idle', !n);
     else el.hidden = !n;
     const c = $('.count', el);
-    // The number that changed rolls in, so a change that landed is seen to land.
-    if (c && c.textContent !== String(n) && n && !calm()) c.animate?.([{ opacity: 0, transform: 'translateY(4px)' }, { opacity: 1, transform: 'none' }], { duration: 200, easing: 'cubic-bezier(.23, 1, .32, 1)' });
+    // The number that changed rolls in, so a change that landed is seen to land. A roll still under way is left
+    // to finish with the new number in it: it never starts over.
+    if (c && c.textContent !== String(n) && n && !calm() && c.animate && !c.getAnimations().length) c.animate([{ opacity: 0, transform: 'translateY(4px)' }, { opacity: 1, transform: 'none' }], { duration: 200, easing: easeOut() });
     if (c) c.textContent = n;
   }
   const badge = $('[data-pending-badge]');
