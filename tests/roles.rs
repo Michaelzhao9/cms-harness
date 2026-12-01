@@ -71,7 +71,7 @@ fn a_limited_admin_changes_templates_functions_and_structure_in_their_surfaces()
     ok(&app, &who, "update_collection", json!({ "name": "grades", "add_fields": [{ "name": "score", "title": "分数", "type": "number" }], "note": "加字段" }));
     ok(&app, &who, "set_view", json!({ "name": "grades_board", "title": "成绩榜", "collection": "grades", "columns": ["title"], "note": "建" }));
     ok(&app, &who, "set_end", json!({ "name": "teacher", "title": "教师端", "note": "改名" }));
-    assert_eq!(ok(&app, &who, "check_end", json!({ "end": "teacher" }))["ok"].is_boolean(), true);
+    assert!(ok(&app, &who, "check_end", json!({ "end": "teacher" }))["ok"].is_boolean());
     // What waits is theirs to publish, the surface's new name among it.
     let pending: Vec<String> = ok(&app, &who, "list_pending", json!({})).as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
     for t in ["file:teacher/index.html", "file:teacher/_fn/grade.js", "collection:grades", "view:grades_board", "setting:ends"] {
