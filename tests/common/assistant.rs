@@ -4,6 +4,7 @@
 use super::*;
 use cms_harness::llm::{Block, BoxFut, Message, Model, Reply, Stop, ToolDef, Usage};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const KEY: &str = "sk-shelf-SECRET-9f3a";
@@ -49,7 +50,10 @@ pub fn shelf(app: &Shared) -> (i64, i64) {
     file("club/index.html", "<p>读书会</p>");
     file("shelf/_fn/_lib.js", "export const has = (m, t) => !!m && String(m.tag || \"\").split(\"、\").includes(t);\nexport default () => ({ module: true });");
     file("shelf/_fn/books.js", BOOKS);
-    file("shelf/_fn/secret.js", "export default () => ({ secret: \"undeclared\" });");
+    // Keeps the assistant out: an address another service calls.
+    file("shelf/_fn/secret.js", "export const assistant = false;\nexport default () => ({ secret: \"kept out\" });");
+    // Says nothing for the assistant: what it is told is written from the source.
+    file("shelf/_fn/hours.js", "// 开放时间：GET 回答哪几天开门。\nexport default () => ({ open: [\"周一\", \"周三\"] });");
     file("shelf/_fn/peek.js", "export const assistant = { read: \"看一眼书架（会记一笔）。\" };\nexport default (req) => { db.create(\"loans\", { book: \"peek\", who: \"x\" }); return { peeked: true }; };");
     file("shelf/_fn/_assistant.js", "export const about = \"这是图书角：大家在这里借书。借书前先看还剩几本。\";");
     file("club/_fn/notes.js", "export const assistant = { change: \"记一条读书笔记，body 是 { text }。\" };\nexport default (req) => ({ noted: (req.body || {}).text || null });");
@@ -134,6 +138,15 @@ pub struct Scripted {
     pub tools: Mutex<Vec<Vec<ToolDef>>>,
     pub heard: Mutex<Vec<Vec<Message>>>,
     pub reads_pdf: bool,
+    /// The sources it was asked to describe a function from, apart from the conversation.
+    pub described: Mutex<Vec<String>>,
+    /// Asked to describe a function, it cannot be reached.
+    pub describe_fails: AtomicBool,
+}
+
+/// What the scripted model writes of a function: its file's name and first line, as it was sent them.
+pub fn written(source: &str) -> String {
+    source.lines().skip(1).take(2).collect::<Vec<_>>().join(" ").replace('"', "'")
 }
 
 impl Scripted {
@@ -172,6 +185,16 @@ impl Model for Scripted {
 
     fn send<'a>(&'a self, system: &'a str, tools: &'a [ToolDef], messages: &'a [Message]) -> BoxFut<'a, Result<Reply, String>> {
         Box::pin(async move {
+            // Asked to write what a function does: answered apart from the script.
+            if system.starts_with("你在给一个 AI 助理写说明书") {
+                let source: String = messages.iter().flat_map(|m| &m.content).filter_map(|b| if let Block::Text(t) = b { Some(t.clone()) } else { None }).collect();
+                self.described.lock().unwrap().push(source.clone());
+                if self.describe_fails.load(Ordering::Relaxed) {
+                    return Err("连不上模型接口：stand-in".to_string());
+                }
+                let said = written(&source);
+                return Ok(done(&format!("{{\"read\": \"写好的说明（读）{said}\", \"change\": \"写好的说明（改）{said}\"}}")));
+            }
             self.systems.lock().unwrap().push(system.to_string());
             self.tools.lock().unwrap().push(tools.to_vec());
             self.heard.lock().unwrap().push(messages.to_vec());

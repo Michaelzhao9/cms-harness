@@ -399,8 +399,6 @@ pub struct Call {
     /// The member's own assistant is calling for them (`assistant`): `req.assistant` is true, and what the run
     /// writes is marked so in its history. Never read from a request: only the kernel sets it.
     pub assistant: bool,
-    /// The run may not write: an assistant's read, which nobody was asked about. A write it asks for is refused.
-    pub reads_only: bool,
 }
 
 /// Headers a script is not shown: what proves who is asking (a member's session, a key) and what a proxy in front
@@ -951,14 +949,6 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                     }
                 }
                 Ok(ToHost::Data(op, args)) => {
-                    if WRITES.contains(&op.as_str()) && call.reads_only {
-                        // Said to the script, which wrote nothing: the read goes on, or fails, without the write.
-                        let refused = json!({ "error": "这次调用是助理替本人做的读取，没有问过本人，所以不能写数据或发通知。要写的事声明成 change，助理会先问本人；只是顺手记一笔的，req.assistant 为 true 时跳过。" });
-                        if answer.send(refused.to_string()).is_err() {
-                            break Err("运行环境意外结束了。".to_string());
-                        }
-                        continue;
-                    }
                     if WRITES.contains(&op.as_str()) {
                         if let (Some(on), None) = (reading, writer.get()) {
                             if asked == 0 && !on.at_once {
@@ -1182,15 +1172,22 @@ pub fn compute(script: &str, records: &[Value]) -> Result<Vec<Value>, String> {
     }
 }
 
+/// A function file as the engine takes it, with everything it imports, each file before whatever imports it and
+/// the file itself last: (file, script). What the file is, whole, as `mode` sees it.
+pub fn whole(conn: &Connection, mode: Mode, name: &str, source: &str) -> Result<Vec<(String, String)>, String> {
+    let made = prepared(name, source)?;
+    let mut modules = gather(conn, mode, name, &made.imports, None)?;
+    modules.push((name.to_string(), made.js.to_string()));
+    Ok(modules)
+}
+
 /// What the function file `name` exports as `export` (`export const assistant = {…}`), as JSON; null when it
 /// exports no such thing. The file is loaded in the sandbox as for a run, with what it imports (`mode`: from the
 /// drafts or from what is published), and its handler is not called. Nothing is read or written meanwhile: a data
 /// call made while the file loads is refused.
 pub fn declared(conn: &Connection, mode: Mode, name: &str, source: &str, export: &str) -> Result<Value, String> {
     use sha2::{Digest, Sha256};
-    let made = prepared(name, source)?;
-    let mut modules = gather(conn, mode, name, &made.imports, None)?;
-    modules.push((name.to_string(), made.js.to_string()));
+    let modules = whole(conn, mode, name, source)?;
     // Worked out once for each content the file and what it imports have had: a surface's declarations are asked
     // for at every turn of every member's assistant, and they change only when something is published.
     // ponytail: emptied whole at `MAX_DECLARED`; an LRU if a site ever has more declarations than that.
@@ -1357,7 +1354,7 @@ pub(crate) fn trial(conn: &Connection, uploads: &Path, a: RunFunction) -> Result
         return Err(format!("请求的内容太大：线上最多收 {} KB。", MAX_BODY / 1024));
     }
     let body = body.unwrap_or_else(|| if raw.is_empty() { Value::Null } else { serde_json::from_str(&raw).unwrap_or_else(|_| json!(raw)) });
-    let call = Call { method: method.as_deref().unwrap_or("GET").to_ascii_uppercase(), path: path.to_string(), query, body, member, headers, raw, ip: "127.0.0.1".into(), timer: None, assistant: false, reads_only: false };
+    let call = Call { method: method.as_deref().unwrap_or("GET").to_ascii_uppercase(), path: path.to_string(), query, body, member, headers, raw, ip: "127.0.0.1".into(), timer: None, assistant: false };
     Ok(done(run(conn, uploads, &name, &source, &call, true)))
 }
 

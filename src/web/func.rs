@@ -156,7 +156,7 @@ pub async fn live(app: Shared, req: Request) -> Response {
     let raw = String::from_utf8_lossy(&bytes).into_owned();
     let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
     let ip = super::client_key(&parts.headers, peer, super::trust_proxy());
-    let call = Call { method, path, query, body, member: None, headers, raw, ip, timer: None, assistant: false, reads_only: false };
+    let call = Call { method, path, query, body, member: None, headers, raw, ip, timer: None, assistant: false };
     response(run_live(app, call, Who::Session { token, site_path }).await)
 }
 

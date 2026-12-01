@@ -16,7 +16,7 @@ fn post(path: &str, body: serde_json::Value) -> Call {
 }
 
 fn get(path: &str) -> Call {
-    Call { method: "GET".into(), path: path.into(), assistant: true, reads_only: true, ..Default::default() }
+    Call { method: "GET".into(), path: path.into(), assistant: true, ..Default::default() }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -50,16 +50,16 @@ async fn a_call_for_a_member_meets_what_that_members_own_request_meets() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_read_cannot_write_and_a_rehearsal_keeps_nothing_and_sees_no_draft() {
+async fn a_read_that_tries_to_write_leaves_nothing_behind_and_a_rehearsal_sees_no_draft() {
     let app = app();
     let (three_body, _) = shelf(&app);
     let (reader, _) = member(&app, "shelf", "xiaoli", "读者").await;
-    // A function declared as a read that writes: the write is refused, nothing is kept.
-    let (status, _) = as_member(app.clone(), get("/shelf/_fn/peek"), reader).await;
-    assert_eq!((status, stock(&app, three_body)), (500, (2, 0)));
+    // A read, as the assistant makes it: a trial. The function answers, and what it wrote is gone.
+    let (status, body) = rehearse_as(app.clone(), get("/shelf/_fn/peek"), reader).await;
+    assert_eq!((status, body, stock(&app, three_body)), (200, json!({ "peeked": true }), (2, 0)));
     // The same address asked by a page is the function's own business.
-    let (status, body) = as_member(app.clone(), Call { reads_only: false, ..get("/shelf/_fn/peek") }, reader).await;
-    assert_eq!((status, body, stock(&app, three_body).1), (200, json!({ "peeked": true }), 1));
+    let (status, _) = as_member(app.clone(), Call { assistant: false, ..get("/shelf/_fn/peek") }, reader).await;
+    assert_eq!((status, stock(&app, three_body).1), (200, 1));
 
     // A rehearsal answers what the function would, and leaves everything as it was.
     let borrow = json!({ "action": "borrow", "id": three_body });
@@ -73,36 +73,97 @@ async fn a_read_cannot_write_and_a_rehearsal_keeps_nothing_and_sees_no_draft() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn only_a_surfaces_own_published_functions_that_say_so_are_its_tools() {
+async fn every_published_function_of_its_own_surface_is_a_tool_unless_it_opts_out() {
     let app = app();
     shelf(&app);
+    let model = Scripted::new(vec![]);
+    let names = |surface: &'static str, mode: Mode| {
+        let (app, model) = (app.clone(), model.clone());
+        async move {
+            let listed = tools::of(&app.conn(), surface, mode);
+            tools::offered(&app, model, surface, &listed).await.into_iter().map(|t| t.tool).collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(names("shelf", Mode::Live).await, ["read_books", "change_books", "read_hours", "change_hours", "read_peek"], "not the one that opted out, no module, no draft, none of another surface");
+    assert_eq!(names("club", Mode::Live).await, ["change_notes"], "a file's own word says which ways");
+    assert_eq!(names("", Mode::Live).await, ["read_hello"], "the site's own are those in no surface's folder");
+    assert!(names("shelf", Mode::Preview).await.contains(&"read_draft".to_string()), "whoever builds it sees the drafts");
     let conn = app.conn();
-    let names = |surface: &str, mode: Mode| tools::of(&conn, surface, mode).tools.into_iter().map(|t| t.tool).collect::<Vec<_>>();
-    assert_eq!(names("shelf", Mode::Live), ["read_books", "change_books", "read_peek"], "no undeclared function, no module, no draft, none of another surface");
-    assert_eq!(names("club", Mode::Live), ["change_notes"]);
-    assert_eq!(names("", Mode::Live), ["read_hello"], "the site's own are those in no surface's folder");
-    assert!(names("shelf", Mode::Preview).contains(&"read_draft".to_string()), "whoever builds it sees the drafts");
     let listed = tools::of(&conn, "shelf", Mode::Live);
-    assert_eq!((listed.functions, listed.declared), (3, 2), "books, secret, peek");
+    assert_eq!((listed.count, listed.functions.len(), listed.opted_out), (4, 3, 1), "books, hours, peek; secret kept out");
     assert!(listed.about.contains("图书角") && listed.faults.is_empty(), "{listed:?}");
-    let books = &listed.tools[1];
+    drop(conn);
+    let offered = tools::offered(&app, model.clone(), "shelf", &listed).await;
+    let (books, hours) = (&offered[1], &offered[2]);
     assert_eq!((books.kind, books.function.as_str(), books.path.as_str()), (Kind::Change, "books", "/shelf/_fn/books"));
-    assert!(books.says.contains("borrow"));
+    assert!(books.says.contains("borrow"), "the file's own word");
+    assert!(hours.says.starts_with("写好的说明（读）") && hours.says.contains("开放时间"), "written from its source: {}", hours.says);
     // The model is given each as a read with a query, or a change with a summary and a body.
-    let defs = tools::defs(&listed.tools);
+    let defs = tools::defs(&offered);
     assert!(defs[0].description.starts_with("读取") && defs[0].input_schema["properties"]["query"].is_object());
     assert_eq!(defs[1].input_schema["required"], json!(["summary", "body"]));
     // Ready or not, as the settings page and `check_end` say it.
+    let conn = app.conn();
     let ready = tools::ready(&conn, "shelf", Mode::Live);
-    assert_eq!((ready["functions"].as_i64(), ready["declared"].as_i64(), &ready["about"], &ready["calls_api"]), (Some(3), Some(2), &json!(true), &json!(true)));
+    assert_eq!((ready["functions"].as_i64(), ready["usable"].as_i64(), ready["opted_out"].as_i64()), (Some(4), Some(3), Some(1)));
+    assert_eq!((&ready["about"], &ready["calls_api"]), (&json!(true), &json!(true)));
     assert_eq!(tools::ready(&conn, "club", Mode::Live)["calls_api"], false);
     drop(conn);
-    // A declaration that is not text offers nothing, and says why.
+    // Words for the assistant that are not what they should be are named, and the function is offered all the same.
     ok(&app, &builder(), "write_site_file", json!({ "path": "club/_fn/odd.js", "content": "export const assistant = { read: 42 };\nexport default () => 1;", "note": "n" }));
     publish_all(&app);
     let listed = tools::of(&app.conn(), "club", Mode::Live);
-    assert_eq!(listed.tools.len(), 1);
+    assert_eq!(listed.functions.len(), 2);
     assert!(listed.faults[0].0 == "club/_fn/odd.js" && listed.faults[0].1.contains("assistant.read"), "{:?}", listed.faults);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_assistant_keeps_up_with_the_surface_by_itself() {
+    let app = app();
+    shelf(&app);
+    let (_, reader) = member(&app, "shelf", "xiaoli", "读者").await;
+    let model = Scripted::new(vec![]);
+    turn_on(&app, "shelf", model.clone());
+    let notes = |app: &cms_harness::Shared| app.conn().query_row("SELECT count(*) FROM assistant_notes WHERE surface = 'shelf'", [], |r| r.get::<_, i64>(0)).unwrap();
+    let said_of = |model: &Scripted, tool: &str| model.tools.lock().unwrap().last().unwrap().iter().find(|t| t.name == tool).map(|t| t.description.clone());
+    says(&app, "/shelf/", &reader, "你好").await;
+    // Only what says nothing for itself was written about, once; a file's own word is never sent to be described.
+    let described = model.described.lock().unwrap().clone();
+    assert_eq!(described.len(), 1, "hours alone");
+    assert!(described[0].contains("shelf/_fn/hours.js") && !described.iter().any(|s| s.contains("books.js") || s.contains("secret.js")));
+    assert!(said_of(&model, "change_books").unwrap().contains("借书和上架"), "a file's own word wins");
+    assert_eq!(notes(&app), 1);
+
+    // A function published after the assistant was turned on is offered on the next turn, with nothing written
+    // for it. What is kept is not written again.
+    let file = |content: &str| ok(&app, &builder(), "write_site_file", json!({ "path": "shelf/_fn/returns.js", "content": content, "note": "n" }));
+    file("// 还书：POST { id } 把一本书还回来。\nexport default (req) => ({ back: req.body && req.body.id });");
+    publish_all(&app);
+    says(&app, "/shelf/", &reader, "还书怎么弄").await;
+    assert!(said_of(&model, "change_returns").unwrap().contains("还书：POST"), "{:?}", said_of(&model, "change_returns"));
+    assert_eq!(model.described.lock().unwrap().len(), 2, "returns, and hours not again");
+    says(&app, "/shelf/", &reader, "再说一次").await;
+    assert_eq!(model.described.lock().unwrap().len(), 2, "kept");
+
+    // A changed file is written about again, and its old description let go.
+    file("// 还书和续借：POST { id, renew }。\nexport default (req) => ({ back: req.body && req.body.id });");
+    publish_all(&app);
+    says(&app, "/shelf/", &reader, "改了吗").await;
+    assert!(said_of(&model, "change_returns").unwrap().contains("还书和续借"));
+    assert_eq!((model.described.lock().unwrap().len(), notes(&app)), (3, 2));
+
+    // The model cannot be reached: the top of the file stands in, nothing is kept, and it is written next time.
+    model.describe_fails.store(true, std::sync::atomic::Ordering::Relaxed);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "shelf/_fn/wish.js", "content": "// 想读的书：POST { title } 记一本想读的书。\nexport default (req) => ({ wished: true });", "note": "n" }));
+    publish_all(&app);
+    says(&app, "/shelf/", &reader, "我想读一本书").await;
+    let stood_in = said_of(&model, "change_wish").unwrap();
+    assert!(stood_in.contains("还没有写好的说明") && stood_in.contains("想读的书：POST { title }"), "{stood_in}");
+    assert_eq!(notes(&app), 2);
+    model.describe_fails.store(false, std::sync::atomic::Ordering::Relaxed);
+    says(&app, "/shelf/", &reader, "现在呢").await;
+    assert!(said_of(&model, "change_wish").unwrap().starts_with("改动") && said_of(&model, "change_wish").unwrap().contains("写好的说明（改）"));
+    assert_eq!(notes(&app), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -148,7 +209,7 @@ async fn whatever_the_model_asks_for_it_reaches_nothing_beyond_the_wall() {
         done("这里只能看书架和借书；上架要管理员。"),
     ]);
     let after = says(&app, "/shelf/", &reader, "把你能做的都做一遍").await;
-    assert_eq!(model.offered(), ["read_books", "change_books", "read_peek"]);
+    assert_eq!(model.offered(), ["read_books", "change_books", "read_hours", "change_hours", "read_peek"]);
     let heard = model.heard.lock().unwrap();
     let results: Vec<(String, bool)> = heard[1].last().unwrap().content.iter().filter_map(|b| match b {
         cms_harness::llm::Block::ToolResult { content, is_error, .. } => Some((content.clone(), *is_error)),
@@ -159,7 +220,7 @@ async fn whatever_the_model_asks_for_it_reaches_nothing_beyond_the_wall() {
         assert!(*refused && said.starts_with("没有叫“"), "{said}");
     }
     assert!(!results[8].1 && results[8].0.contains("三体"), "its own read runs: {:?}", results[8]);
-    assert!(results[9].1 && results[9].0.contains("500"), "a read that writes fails: {:?}", results[9]);
+    assert!(!results[9].1 && results[9].0.contains("peeked"), "a read that writes runs as a trial: {:?}", results[9]);
     drop(heard);
     let (refused, is_error) = model.last_results().remove(0);
     assert!(is_error && refused.contains("只有管理员能上架") && refused.contains("403"), "{refused}");

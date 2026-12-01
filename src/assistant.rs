@@ -1,10 +1,11 @@
 //! A surface's assistant: every member's own AI, inside that member's rights.
 //!
 //! The kernel provides the wall and the pipes and no interface. The wall: a member's assistant can call only the
-//! published functions of that member's surface that say so (`tools`), as that member, through the door a page's
-//! request comes through (`web::func::as_member`); whatever a function refuses the person, it refuses their
-//! assistant. The gate: a read runs at once and cannot write; a change is never run by the model. The kernel
-//! tries it out (`web::func::rehearse_as`, which keeps nothing), parks it as the conversation's pending action,
+//! published functions of that member's surface (`tools`; all of them, unless a file opts out), as that member,
+//! through the door a page's request comes through (`web::func::as_member`); whatever a function refuses the
+//! person, it refuses their assistant. The gate: a read runs at once, as a trial that keeps nothing it writes
+//! (`web::func::rehearse_as`); a change is never run by the model. The kernel tries it out the same way, parks it
+//! as the conversation's pending action,
 //! and only a request with that member's own session (`approve`), or a reply from their own paired WeChat
 //! account (`weixin`), runs it, once. Nothing the model writes is read as an approval, and nothing in a file is.
 //!
@@ -35,7 +36,9 @@ CREATE TABLE IF NOT EXISTS surface_assistants(surface TEXT PRIMARY KEY, base_url
 CREATE TABLE IF NOT EXISTS member_connections(id INTEGER PRIMARY KEY AUTOINCREMENT,
   member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE, surface TEXT NOT NULL,
   peer TEXT NOT NULL DEFAULT '', sealed TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'on', note TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL DEFAULT (datetime('now')), last_at TEXT);";
+  created_at TEXT NOT NULL DEFAULT (datetime('now')), last_at TEXT);
+CREATE TABLE IF NOT EXISTS assistant_notes(key TEXT PRIMARY KEY, surface TEXT NOT NULL, read TEXT, change TEXT,
+  made_at TEXT NOT NULL DEFAULT (datetime('now')));";
 
 /// Where a surface's page talks to its assistant.
 pub const API: &str = "/api/v1/assistant";
@@ -557,7 +560,9 @@ async fn run(app: Shared, who: Who, id: u64, model: Arc<dyn Model>) {
         (listed, system)
     })
     .await;
-    let defs = tools::defs(&listed.tools);
+    // What the model is told of each function, written from its source the first time a turn needs it.
+    let offered = tools::offered(&app, model.clone(), &who.surface, &listed).await;
+    let defs = tools::defs(&offered);
     let finish = |note: Option<String>| {
         app.assistant.update(&key, id, |c| {
             c.running = false;
@@ -634,8 +639,8 @@ async fn run(app: Shared, who: Who, id: u64, model: Arc<dyn Model>) {
                 results.push(answer("这一步没有做：前面有一件改动在等本人同意，一次只能等一件。等它定了再提。".into(), true));
                 continue;
             }
-            // The wall: a name that is not one of this surface's declared functions is nothing at all.
-            let Some(offered) = listed.tools.iter().find(|t| t.tool == name) else {
+            // The wall: a name that is not one of this surface's own functions is nothing at all.
+            let Some(offered) = offered.iter().find(|t| t.tool == name) else {
                 results.push(answer(format!("没有叫“{name}”的工具。"), true));
                 continue;
             };
@@ -647,8 +652,10 @@ async fn run(app: Shared, who: Who, id: u64, model: Arc<dyn Model>) {
             let function = offered.function.clone();
             match offered.kind {
                 tools::Kind::Read => {
-                    let call = Call { method: "GET".into(), path: offered.path.clone(), query: query_of(&input), ip: who.ip.clone(), assistant: true, reads_only: true, ..Default::default() };
-                    let (status, body) = crate::web::func::as_member(app.clone(), call, who.member).await;
+                    // A read runs as a trial: whatever the function tries to write is not kept, whatever it or its
+                    // description says. Nobody was asked about it.
+                    let call = Call { method: "GET".into(), path: offered.path.clone(), query: query_of(&input), ip: who.ip.clone(), assistant: true, ..Default::default() };
+                    let (status, body) = crate::web::func::rehearse_as(app.clone(), call, who.member).await;
                     let outcome = if status < 400 { "ok" } else { "failed" };
                     app.assistant.update(&key, id, |c| c.log.push(Entry::Step { kind: "read", function, outcome, status: Some(status) }));
                     results.push(answer(crate::chat::within_reading(json!({ "status": status, "body": body }).to_string()), status >= 400));

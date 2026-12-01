@@ -1960,7 +1960,8 @@ AI 助理	AI assistant
 好了	Ready
 还没有	Not yet
 这个端还没有函数	This surface has no functions yet
-{} 个函数里有 {} 个写了助理能做什么	Of {} functions, {} say what the assistant may do
+助理能用 {} 个函数	The assistant can use {} functions
+助理能用 {} 个函数，{} 个不让它用	The assistant can use {} functions; {} keep it out
 页面里接上了对话框	Its pages call the assistant
 页面里还没有接对话框	Its pages do not call the assistant yet
 请填型号。	Fill in the model's name.

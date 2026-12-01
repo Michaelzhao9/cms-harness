@@ -118,10 +118,10 @@ async fn saving_checks_the_three_with_one_request_and_never_shows_the_key() {
         assert!(page.contains(field), "{field}");
     }
     assert_eq!(page.matches("<input class=\"in").count(), 3);
-    assert!(page.contains("3 个函数里有 2 个写了助理能做什么") && page.contains("页面里接上了对话框"), "the shelf is ready");
+    assert!(page.contains("助理能用 3 个函数，1 个不让它用") && page.contains("页面里接上了对话框"), "the shelf is ready");
     assert!(!page.contains("关掉"), "nothing to turn off yet");
     let (_, _, club) = get_with(&app, "/admin/e/club/assistant", Some(&top.0)).await;
-    assert!(club.contains("1 个函数里有 1 个写了助理能做什么") && club.contains("页面里还没有接对话框"));
+    assert!(club.contains("助理能用 1 个函数<") && club.contains("页面里还没有接对话框"));
     // The known services are offered for the address; an account's own sign-in is not among them.
     let known = &page[page.find("<datalist").unwrap()..page.find("</datalist>").unwrap()];
     assert!(known.contains("api.deepseek.com") && known.contains("api.anthropic.com") && !known.contains("chatgpt") && !known.contains("Claude Code"), "{known}");
@@ -178,7 +178,7 @@ async fn the_site_has_one_too_and_check_end_says_how_ready_a_surface_is() {
     assert_eq!((status, headers["location"].to_str().unwrap()), (StatusCode::SEE_OTHER, "/admin/assistant?saved=on"));
     assert!(cms_harness::assistant::on(&app.conn(), "") && !cms_harness::assistant::on(&app.conn(), "shelf"));
     let (_, _, page) = get_with(&app, "/admin/assistant", Some(&top.0)).await;
-    assert!(page.contains("1 个函数里有 1 个写了助理能做什么") && page.contains("页面里还没有接对话框"));
+    assert!(page.contains("助理能用 1 个函数<") && page.contains("页面里还没有接对话框"));
     // The button that turns it off.
     let (_, headers, _) = post_form(&app, "/admin/assistant", Some(&top), &[("base_url", &base), ("model", "shelf-model"), ("off", "1")]).await;
     assert_eq!(headers["location"].to_str().unwrap(), "/admin/assistant?saved=off");
@@ -186,12 +186,14 @@ async fn the_site_has_one_too_and_check_end_says_how_ready_a_surface_is() {
 
     // `check_end` says the same of the drafts, without making it a problem.
     let check = ok(&app, &builder(), "check_end", json!({ "end": "shelf" }));
-    assert_eq!(check["assistant"]["functions"], 4, "the draft counts here: {}", check["assistant"]);
-    assert_eq!((&check["assistant"]["declared"], &check["assistant"]["about"], &check["assistant"]["calls_api"]), (&json!(3), &json!(true), &json!(true)));
+    assert_eq!(check["assistant"]["functions"], 5, "the draft counts here: {}", check["assistant"]);
+    assert_eq!((&check["assistant"]["usable"], &check["assistant"]["opted_out"]), (&json!(4), &json!(1)));
+    assert_eq!((&check["assistant"]["about"], &check["assistant"]["calls_api"]), (&json!(true), &json!(true)));
     let club = ok(&app, &builder(), "check_end", json!({ "end": "club" }));
     assert_eq!((&club["assistant"]["calls_api"], &club["ok"]), (&json!(false), &json!(true)), "{club}");
     // A declaration that cannot be used is named there.
     ok(&app, &builder(), "write_site_file", json!({ "path": "club/_fn/odd.js", "content": "export const assistant = \"读\";\nexport default () => 1;", "note": "n" }));
     let club = ok(&app, &builder(), "check_end", json!({ "end": "club" }));
     assert_eq!(club["assistant"]["faults"][0]["file"], "club/_fn/odd.js");
+    assert_eq!(club["assistant"]["usable"], 2, "offered all the same, with a written description");
 }

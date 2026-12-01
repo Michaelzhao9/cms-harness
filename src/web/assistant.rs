@@ -254,7 +254,7 @@ fn page(app: &App, user: &AdminUser, end: &str, error: Option<String>, typed: Op
         let conn = app.conn();
         (assistant::saved(&conn, end), assistant::tools::ready(&conn, end, crate::site::Mode::Live))
     };
-    let (functions, declared) = (ready["functions"].as_u64().unwrap_or(0), ready["declared"].as_u64().unwrap_or(0));
+    let (usable, out) = (ready["usable"].as_u64().unwrap_or(0), ready["opted_out"].as_u64().unwrap_or(0));
     let presets: Vec<Value> = crate::llm::PRESETS
         .iter()
         .filter(|p| !p.base_url.is_empty() && matches!(p.provider, crate::llm::Provider::Anthropic | crate::llm::Provider::OpenAi))
@@ -270,8 +270,12 @@ fn page(app: &App, user: &AdminUser, end: &str, error: Option<String>, typed: Op
         "base_url": typed.base_url,
         "model": typed.model,
         "presets": presets,
-        "functions": if functions == 0 { "这个端还没有函数".to_string() } else { format!("{functions} 个函数里有 {declared} 个写了助理能做什么") },
-        "functions_ready": declared > 0,
+        "functions": match (usable, out) {
+            (0, 0) => "这个端还没有函数".to_string(),
+            (n, 0) => format!("助理能用 {n} 个函数"),
+            (n, o) => format!("助理能用 {n} 个函数，{o} 个不让它用"),
+        },
+        "functions_ready": usable > 0,
         "pages": if ready["calls_api"] == true { "页面里接上了对话框" } else { "页面里还没有接对话框" },
         "pages_ready": ready["calls_api"] == true,
         "error": error,

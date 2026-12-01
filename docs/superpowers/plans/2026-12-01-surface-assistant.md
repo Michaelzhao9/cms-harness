@@ -4,7 +4,7 @@
 
 **Goal:** Every member of a surface gets an assistant that can call only that surface's own published functions, as that member, with every change parked until that member approves it.
 
-**Architecture:** A new module `assistant` beside `chat` (its own store, conversations, tools, settings; no state or rights shared with the back office's assistant). Its tools are made from declarations inside the surface's published function files, and each call goes through the function door in `web/func.rs` with `member` set. The member-facing HTTP API and the back office's one settings page live in `web/assistant.rs`; a member's WeChat connection reuses `channels/weixin.rs`, `channels/signin.rs` and the poll loop of `channels/link.rs`.
+**Architecture:** A new module `assistant` beside `chat` (its own store, conversations, tools, settings; no state or rights shared with the back office's assistant). Its tools are every published function of the surface that does not opt out, each described by the surface's own model from its source unless the file says it itself, and each call goes through the function door in `web/func.rs` with `member` set. The member-facing HTTP API and the back office's one settings page live in `web/assistant.rs`; a member's WeChat connection reuses `channels/weixin.rs`, `channels/signin.rs` and the poll loop of `channels/link.rs`.
 
 **Tech Stack:** Rust 1.98, axum 0.8, rquickjs (the functions' sandbox), SQLite / Postgres through `crate::db`, minijinja templates.
 
@@ -24,7 +24,7 @@
 ## Decisions the spec left open (smallest honest answer each)
 
 1. **The member side is written beside `chat.rs`, not by generalising it.** `chat::Conversation` and `chat::run` carry drafts, publishing, cards, standing approvals, text-from-outside tracking, web search and skills; none of it exists for a member, and a type that served both would make the admin side harder to read and easier to break. Shared instead: `llm`, `attach`, one helper lifted out of `chat::start` (`chat::read_file`: a non-picture attachment as the model gets it), `chat::Attachment` / `chat::Attached`, and the WeChat poll loop.
-2. **A `read` call cannot write.** The spec says a read "runs at once"; it does not say what happens when a function declared as a read writes on GET. A write (or `notify`) asked for during an assistant's read is refused inside the run, so "not approved, not done" holds by construction and not by the builder's declaration. A function that logs on GET can skip it when `req.assistant` is true.
+2. **A read is a trial** (spec since fed1cc5). The spec's `dry` would read the drafts, which a member must never see; a read runs as `func::rehearse` instead: live data, published modules, nothing kept, nothing sent to an outside service. So a read that writes succeeds and leaves nothing behind, and a read that needs an outside service's answer gets `{status: 0, trial: true}`. Rehearsals run at the writer (`ponytail`: assistants' reads queue there; run them on a reader with writes discarded if that shows).
 3. **The trial run reads what is live.** `func::run` with `dry` reads the drafts (definitions, records, modules), which a member must never see. A third way of running is added (`func::rehearse`): published modules, live data, nothing kept, nothing sent to an outside service (`services.call` answers `{status: 0, trial: true}` as in `run_function`).
 4. **After an approval the turn carries on by itself** (the function's real answer goes back to the model, which says what happened or proposes the next step, each change again asking first). After a decline the model is not called: the refusal is recorded and read with the person's next message.
 5. **A WeChat reply is read with a strict word list of its own** (`同意` / `不要` and close forms), the way `link::word` reads a publish decision. The spec names `chat::approves`; that function reads "publish when done" clauses and would not read `同意`.
@@ -46,7 +46,7 @@
 | `src/assistant/weixin.rs` (new) | `member_connections`, a member's sign-in and worker, WeChat replies |
 | `src/web/assistant.rs` (new) | `/api/v1/assistant/*` for members; `/admin/…/assistant` settings page |
 | `src/web/templates/assistant.html` (new) | The settings page |
-| `src/func.rs` | `Call.assistant` / `Call.reads_only`, `rehearse`, `declared`, history note |
+| `src/func.rs` | `Call.assistant`, `rehearse`, `whole`, `declared`, history note |
 | `src/web/func.rs` | The door as data (`Said`), `as_member`, `rehearse_as` |
 | `src/chat.rs` | `read_file` lifted out of `start`; a section in `RULES` |
 | `src/channels/link.rs`, `signin.rs` | The poll loop over a `Wire`; a sign-in for an `Owner` |
@@ -64,14 +64,14 @@
 **Files:** Modify `src/func.rs`, `src/web/func.rs`. Test: `tests/assistant_wall.rs` (first tests), `tests/common/assistant.rs`.
 
 **Interfaces — produces:**
-- `func::Call { …, assistant: bool, reads_only: bool }` (`req.assistant` in the script).
+- `func::Call { …, assistant: bool }` (`req.assistant` in the script).
 - `func::rehearse(conn, uploads, name, source, call) -> Outcome`: live reads, nothing kept or sent.
 - `func::declared(conn, mode, name, source, export: &str) -> Result<Value, String>`: an export of a function file as JSON, evaluated in the sandbox with no data calls.
 - `web::func::as_member(app: Shared, call: Call, member: i64) -> (u16, Value)` (async): the live path of `web::func::live` with the member read by id at the connection that runs.
 - `web::func::rehearse_as(app: Shared, call: Call, member: i64) -> (u16, Value)` (async).
 
-- [ ] Write `tests/common/assistant.rs`: `shelf(app)` publishes a surface `shelf` (enter: members, tags 管理员 / 读者) with collections `books` (title, stock) and `loans`; files `shelf/_fn/books.js` (GET lists; POST `{action: "borrow" | "add"}`; `add` wants the tag 管理员; borrowing with no stock answers 400; `export const assistant = { read: …, change: … }`), `shelf/_fn/secret.js` (no declaration), `shelf/_fn/_lib.js` (module), `shelf/_fn/_assistant.js` (`export const about`), `shelf/_fn/peek.js` (declared `read`, writes on GET), `shelf/index.html`; a second surface `club` with `club/_fn/notes.js` declared for itself; a draft-only `shelf/_fn/draft.js`. `member(app, surface, name, tags) -> (id, cookie)` makes an account and a session. `Scripted` model with `replies` and what it was sent.
-- [ ] Failing tests: a call `as_member` passes the door exactly as a page's request does (401 for a member of another surface, 403 without the tag the function wants, 200 with it); `req.assistant` is true; a record it writes has the note marking it; `reads_only` refuses a write and keeps nothing; `rehearse` answers what the function would and leaves the row count and stock unchanged; `rehearse` does not see a draft record.
+- [ ] Write `tests/common/assistant.rs`: `shelf(app)` publishes a surface `shelf` (enter: members, tags 管理员 / 读者) with collections `books` (title, stock) and `loans`; files `shelf/_fn/books.js` (GET lists; POST `{action: "borrow" | "add"}`; `add` wants the tag 管理员; borrowing with no stock answers 400; `export const assistant = { read: …, change: … }`), `shelf/_fn/secret.js` (opts out), `shelf/_fn/hours.js` (says nothing: described), `shelf/_fn/_lib.js` (module), `shelf/_fn/_assistant.js` (`export const about`), `shelf/_fn/peek.js` (declared `read`, writes on GET), `shelf/index.html`; a second surface `club` with `club/_fn/notes.js` declared for itself; a draft-only `shelf/_fn/draft.js`. `member(app, surface, name, tags) -> (id, cookie)` makes an account and a session. `Scripted` model with `replies` and what it was sent.
+- [ ] Failing tests: a call `as_member` passes the door exactly as a page's request does (401 for a member of another surface, 403 without the tag the function wants, 200 with it); `req.assistant` is true; a record it writes has the note marking it; `rehearse` answers what the function would and leaves the row count and stock unchanged; `rehearse` does not see a draft record.
 - [ ] Implement: `Ran::Answered` carries `(u16, Value)`; `admit` (door + `file_of`) shared by the live and the rehearsed path; `run_as` takes `How { Live, Draft, Rehearse }`; `data_call` gets the note's tail.
 - [ ] Run `functions`, `fn_runtime`, `fn_readers`, `fn_many`, `timers`, `services` tests: unchanged behaviour.
 - [ ] Commit.
@@ -90,19 +90,19 @@
 - [ ] Implement the table, sealing (`assistant:<surface>:api_key@<base_url>`), the page (three fields, the address's suggestions, 保存, 关掉 when on), `scoped_page` entries, nav entry, English lines.
 - [ ] Commit.
 
-### Task 3: Tools from declarations
+### Task 3: Tools from the surface's functions, described by its own model (redone after the spec change of fed1cc5)
 
-**Files:** Create `src/assistant/tools.rs`. Test: `tests/assistant_wall.rs`.
+The spec changed while this was being built: every published function is the assistant's unless its file says `export const assistant = false`; what the model is told about a function is written from its source by the surface's own model, kept per version; reads run as trials. Tasks 1 and 3 were redone for it.
+
+**Files:** Create `src/assistant/tools.rs`. Modify `src/assistant.rs` (the table `assistant_notes`, reads through `rehearse_as`), `src/convert.rs`. Test: `tests/assistant_wall.rs`.
 
 **Interfaces — produces:**
-- `tools::Offered { tool: String, kind: Kind (Read | Change), function: String, path: String, says: String }`.
-- `tools::of(conn, surface, mode) -> Listed { tools: Vec<Offered>, about: String, functions: usize, declared: usize, faults: Vec<(String, String)> }`.
-- `tools::defs(&[Offered]) -> Vec<llm::ToolDef>` (read: `{query?: object}`; change: `{summary: string, body: object}`).
-- `tools::ready(conn, surface, mode) -> Value` (`{functions, declared, about, calls_api, faults}`).
+- `tools::of(conn, surface, mode) -> Listed { functions: Vec<Function>, about, count, opted_out, faults }`; `Function { function, path, said: Said }`; `Said::Own { read, change }` (the file's own words) or `Said::Unsaid { key, source, opening }` (key: sha256 of the surface and the file with what it imports).
+- `tools::offered(app, model, surface, &Listed) -> Vec<Offered>` (async): kept descriptions from `assistant_notes`, the missing ones written by the model (four at a time), kept, the surface's outdated ones let go; one that cannot be written is stood in for by the file's leading comment and first lines and not kept.
+- `tools::defs(&[Offered]) -> Vec<llm::ToolDef>`; `tools::ready(conn, surface, mode) -> {functions, usable, opted_out, about, calls_api, faults}`.
 
-- [ ] Failing tests: `shelf` offers `read_books`, `change_books`, `read_peek` and nothing for `secret`, `_lib`, the draft, or `club`'s; the site (`""`) offers only the root `_fn`; `about` is read from `_assistant.js`; a declaration that is not text is a fault and offers nothing.
-- [ ] Implement with a cache keyed by the hash of the file and what it imports.
-- [ ] Commit.
+- [x] Tests: `shelf` offers `read_books`, `change_books`, `read_hours`, `change_hours`, `read_peek`, nothing for `secret` (opted out), `_lib`, the draft or `club`'s; the site offers its root `_fn`; a file's own word wins; words that cannot be read are named and the function is offered with a written description. Keeping up: a function published after the assistant was on is offered next turn with a description, written once and kept; a changed file is described again and its old description let go; with the model unreachable the top of the file stands in, nothing is kept, and it is written the next time. A read that tries to write leaves nothing behind.
+- [x] Commit.
 
 ### Task 4: The conversation, the turn, the gate, the member API
 
@@ -138,8 +138,8 @@
 
 **Files:** Modify `src/wrap.rs`, `src/tools/mod.rs`, `src/chat.rs` (`RULES`), `README.md`, `README.zh-CN.md`. Test: `tests/assistant_settings.rs` (readiness in `check_end`), existing `wrap` tests.
 
-- [ ] Failing test: `check_end` of `shelf` carries `assistant: {functions, declared, about, calls_api, faults}` and stays `ok`.
-- [ ] Implement; write the section "让一个端能用 AI 助理" (declarations, `_assistant.js`, `req.assistant`, the API, what a chat bar must show for a pending action).
+- [ ] Failing test: `check_end` of `shelf` carries `assistant: {functions, usable, opted_out, about, calls_api, faults}` and stays `ok`.
+- [ ] Implement; write the section "让一个端能用 AI 助理" (nothing to write; opting out; saying it better; `_assistant.js`, `req.assistant`, the API, what a chat bar must show for a pending action).
 - [ ] Commit.
 
 ### Task 7: The whole suite, three ways; clippy; pictures
