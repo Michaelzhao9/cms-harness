@@ -160,6 +160,16 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
         }
         // A ?lang= link wins, then the admin's own language, then the browser's.
         let lang = picked.or(admin_lang).unwrap_or(lang);
+        // One of the system's drafted routes, called from the preview frame: its function as a trial that keeps
+        // nothing, on the system's own data as it is (what it writes there is undone).
+        // ponytail: migrations still in the drafts are not applied to what a preview's route reads; give previews a
+        // draft copy of the system's own data when a back end is built mostly in the preview.
+        if let Some((func, params)) = crate::appdata::routes(&conn, false).ok().flatten().and_then(|rs| crate::appdata::find(&rs, "GET", &path).map(|(r, p)| (crate::appdata::func_path(r), p))) {
+            let call = crate::func::Call { method: "GET".into(), path: func, query: query.clone(), params, ..Default::default() };
+            let mut resp = super::func::respond(&site, &conn, Mode::Preview, call);
+            resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+            return resp;
+        }
         // A function called from the preview frame: the draft script, as a trial that keeps nothing.
         if crate::func::is_fn_path(path.trim_start_matches('/')) {
             let call = crate::func::Call { method: "GET".into(), path: path.clone(), query: query.clone(), ..Default::default() };
