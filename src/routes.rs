@@ -317,8 +317,8 @@ pub fn check_pattern(def: &CollectionDef, p: &str) -> Result<(), String> {
                 (f, Some("slug" | "id")) if def.field(f).is_some_and(|d| d.kind == FieldType::Relation && !d.multiple) => {}
                 _ => return bad(&format!("{{{inner}}} 不是这个集合的单值字段、或关联字段的 .slug。")),
             }
-        } else if seg.is_empty() || !seg.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c)) || seg.starts_with('_') {
-            return bad("每一段只能用字母、数字和 - _ .，不能以 _ 开头。");
+        } else if seg.is_empty() || !seg.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c)) || seg.starts_with('_') || seg.chars().all(|c| c == '.') {
+            return bad("每一段只能用字母、数字和 - _ .，不能以 _ 开头，也不能只是点。");
         }
     }
     if names != 1 {

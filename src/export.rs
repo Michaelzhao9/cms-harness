@@ -49,6 +49,10 @@ async fn get_on(app: &Shared, path: &str, host: Option<&str>) -> Result<(StatusC
 }
 
 fn write(to: &Path, bytes: &[u8]) -> Result<(), String> {
+    // Every file goes inside the folder asked for: an address with a `..` in it never climbs out.
+    if to.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(format!("不写到输出文件夹外面：{}", to.display()));
+    }
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
     }

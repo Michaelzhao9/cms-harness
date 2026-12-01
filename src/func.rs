@@ -1172,6 +1172,8 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
     // Kept only when the run ended well and is not a trial.
     let keep = !trial && out.error.is_none() && out.status < 400;
     // The system's own data first: when it cannot be kept, neither is the rest.
+    // ponytail: two files, no two-phase commit: if the rest then fails to keep, the run is reported failed while
+    // what it wrote to the system's own data stays. Rare (the rest is a savepoint release); a journal if it bites.
     if let Some(app) = app_held.as_ref().and_then(|g| g.as_ref()) {
         let ended = app.execute_batch(if keep && again == Again::No { "COMMIT" } else { "ROLLBACK" });
         if let (true, Err(e)) = (keep, ended) {
