@@ -310,7 +310,11 @@ html:not(.js) .chat-floating .chat.has-log .log { display: flex; max-height: 40v
 /* ---- the workbench: preview toolbar and stage ---- */
 .main { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; }
 .bar { display: flex; align-items: center; gap: 14px; min-height: 52px; padding: 0 14px; border-bottom: 1px solid var(--hair); }
-.bar.tools { gap: 8px; padding: 0 12px; }
+/* The workbench's bar never squeezes a word onto two lines or pushes its last button out of the page: what does
+   not fit goes to a second row. */
+.bar.tools { flex-shrink: 0; flex-wrap: wrap; gap: 4px 8px; padding: 6px 12px; }
+.bar.tools > * { flex-shrink: 0; white-space: nowrap; }
+.bar.tools > .address { flex-shrink: 1; }
 .bar form { margin: 0; }
 .hist { display: flex; }
 .hist .ib { width: 30px; }
@@ -435,7 +439,7 @@ html:not(.js) .chat-floating .chat.has-log .log { display: flex; max-height: 40v
   border-left: 1px solid var(--hair); }
 .editor-head { display: flex; align-items: center; gap: 10px; }
 .editor-head h2 { flex-grow: 1; min-width: 0; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
-.editor-head > span { font-size: 12px; }
+.editor-head > span { flex-shrink: 0; font-size: 12px; white-space: nowrap; }
 .fields { display: flex; flex-direction: column; gap: 16px; }
 .fd { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .lb { font-size: 13px; font-weight: 500; color: var(--ink-2); }
@@ -513,7 +517,13 @@ figcaption code { padding: 0; background: none; font-size: 11px; color: var(--mu
 .people h2 { font-size: 13px; font-weight: 500; color: var(--muted); }
 .people .set > summary > .icon { margin-left: auto; }
 .who { margin-top: 10px; }
-.who li { flex-wrap: nowrap; gap: 14px; min-height: 64px; }
+/* A person's row: who they are and what can be done with the account on one line, their tags on the next,
+   under the name. However many tags a surface has and however narrow the page, nothing shares a line it does
+   not fit on: the name keeps its room beside the face, the tags wrap, and the actions drop below as one group
+   before they would touch. */
+.who li { flex-wrap: wrap; align-items: flex-start; gap: 6px 14px; min-height: 64px; }
+.who li > .grow { flex: 1 1 120px; min-width: 0; }
+.who .acts { display: flex; align-items: center; gap: 14px; margin: 2px 0 0 auto; }
 .who li.none { color: var(--muted); }
 .who .face { flex: none; width: 38px; height: 38px; display: flex; align-items: center; justify-content: center; border-radius: 999px; background: var(--mark-tint); color: var(--mark-ink); font-size: 15px; font-weight: 600; }
 .who .name { font-size: 15px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -521,12 +531,12 @@ figcaption code { padding: 0; background: none; font-size: 11px; color: var(--mu
 .who li.off .face { background: var(--tint); color: var(--ink-3); }
 .who li.off .name { color: var(--muted); font-weight: 500; }
 .who .menu { position: relative; }
-.who .menu .pop { top: 30px; min-width: 240px; padding: 14px; }
+.who .menu .pop { top: 30px; min-width: min(240px, 100vw - 32px); padding: 14px; }
 .who .txt { white-space: nowrap; }
 .tagpicks { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; padding: 0; border: 0; min-width: 0; }
 .tagpicks legend { margin-bottom: 8px; padding: 0; }
 .tagpicks form { margin: 0; }
-.who .tagpicks { flex-wrap: nowrap; }
+.who .tagpicks { order: 9; flex: 1 1 100%; padding-left: 52px; }
 .tagpick { display: inline-flex; align-items: center; height: 30px; padding: 0 13px; border-radius: 999px; box-shadow: inset 0 0 0 1px var(--rule); background: #fff; color: var(--muted); font-size: 13px; font-weight: 500; white-space: nowrap; cursor: pointer; transition: background .15s var(--ease), color .15s var(--ease), box-shadow .15s var(--ease); }
 .tagpick:hover { color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink-3); }
 .tagpick input { position: absolute; opacity: 0; pointer-events: none; }
@@ -534,12 +544,6 @@ figcaption code { padding: 0; background: none; font-size: 11px; color: var(--mu
 .tagpick:focus-visible, .tagpick:has(input:focus-visible) { outline: 2px solid var(--ink); outline-offset: 2px; }
 .people .set { border-bottom: 1px solid var(--hair); }
 .people .pair2 { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
-/* A phone: the face, the name and the two small actions on one line; the tags under the name. */
-@media (max-width: 720px) {
-  .who li:not(.none) { display: grid; grid-template-columns: 38px minmax(0, 1fr) auto auto; column-gap: 12px; row-gap: 10px; align-items: center; }
-  .who li > .face { align-self: start; }
-  .who .tagpicks { grid-row: 2; grid-column: 2 / -1; flex-wrap: wrap; }
-}
 .attrs .in { height: 32px; min-width: 14em; padding: 0 10px; border: 1px solid var(--rule); border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 /* A collection as a spreadsheet: out as CSV, rows in as drafts. */
 .sheet { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 8px 28px 10px; font-size: 13px; }
@@ -759,8 +763,8 @@ body.signin { background: #efeff1; }
 
 /* ---- scheduled publishing ---- */
 .review .later { display: flex; flex-direction: column; gap: 6px; padding-top: 14px; border-top: 1px solid var(--hair); }
-.review .later .field-row { display: flex; gap: 8px; }
-.review .later .in { flex-grow: 1; }
+.review .later .field-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.review .later .in { flex: 1 1 200px; min-width: 0; }
 .schedules { margin-top: 28px; }
 .schedules h2 { font-size: 16px; }
 .schedules ul { display: flex; flex-direction: column; }
@@ -932,7 +936,7 @@ body.signin { background: #efeff1; }
 .pick { margin: 0; padding: 0; border: 0; display: flex; flex-direction: column; gap: 8px; }
 .pick .req { margin-left: 6px; font-size: 12px; color: var(--muted); }
 .frow { display: grid; grid-template-columns: minmax(0, 1.1fr) 132px minmax(0, 1.4fr); gap: 8px; }
-.menu .form-pop { width: 300px; padding: 16px; gap: 12px; }
+.menu .form-pop { width: min(300px, 100vw - 32px); padding: 16px; gap: 12px; }
 .txt.bad { color: var(--bad); }
 @media (max-width: 640px) { .frow { grid-template-columns: 1fr; } }
 .records > .set.about { margin: 12px 28px 0; }
@@ -1071,7 +1075,7 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
 .filters .find { width: 240px; }
 .filters .find .in { padding-left: 34px; background: #fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%238e8e93' stroke-width='1.6' stroke-linecap='round'%3E%3Ccircle cx='7' cy='7' r='4.5'/%3E%3Cpath d='m10.5 10.5 3 3'/%3E%3C/svg%3E") 11px center / 15px no-repeat; }
 .filters .find .in::-webkit-search-cancel-button { cursor: pointer; }
-.menu .sheet-pop { width: 320px; gap: 16px; }
+.menu .sheet-pop { width: min(320px, 100vw - 32px); gap: 16px; }
 .menu .sheet-pop > a.btn2 { height: 38px; justify-content: center; border-radius: 8px; color: var(--ink); }
 .menu .sheet-pop > a.btn2:hover { background: rgba(0, 0, 0, .03); }
 .menu .sheet-pop form { padding-top: 14px; border-top: 1px solid var(--hair); }
@@ -1122,7 +1126,6 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
   .cfg-of { margin-left: 18px; margin-right: 18px; }
   .cfg.one .editor { padding-left: 18px; padding-right: 18px; }
   .cfg .editor .fields > .fd { grid-template-columns: 1fr; }
-  .menu .sheet-pop { width: min(320px, calc(100vw - 36px)); }
 }
 /* On a phone the conversation is the bar at the bottom (`session::on_this_device`): a thumb's reach, the page
    above it, and room under the page so its last line is not behind the bar. */
@@ -1138,21 +1141,28 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
 /* The workbench's bar on a phone: its controls on one row, the address under them, nothing cut off or broken
    into one character a line; the pen for editing by hand stands clear of the conversation's bar. */
 @media (max-width: 860px) {
-  .bar.tools { flex-wrap: wrap; gap: 4px 6px; padding: 6px 10px; }
-  .bar.tools > * { flex-shrink: 0; white-space: nowrap; }
-  .bar.tools .address { order: 9; flex: 1 1 100%; max-width: none; margin: 0 0 2px; }
+  .bar.tools { gap: 4px 6px; padding: 6px 10px; }
+  .bar.tools .address { order: 9; flex: 1 1 200px; max-width: none; margin: 0; }
+  .bar.tools .publish { order: 10; }
   .chat-floating .pen { right: 14px; bottom: calc(80px + env(safe-area-inset-bottom, 0px)); }
   .chat-floating .navigator { bottom: calc(84px + env(safe-area-inset-bottom, 0px)); }
 }
+/* With the conversation docked beside it the workbench is narrow long before the window is: there too the
+   address goes to the second row, beside the publish button, and the change navigator stands to the left,
+   clear of the pen. */
+@media (min-width: 861px) and (max-width: 1180px) {
+  .chat-docked .bar.tools .address { order: 9; flex: 1 1 200px; max-width: none; margin: 0; }
+  .chat-docked .bar.tools .publish { order: 10; }
+  .chat-docked .navigator { left: 16px; transform: none; }
+}
 @media (max-width: 860px) {
-  .bar.tools { flex-shrink: 0; }
   /* Over a page of text, glass lets the text through and the two read as one: on a phone the bar is solid. */
   .chat-floating .composer { background: #fff; backdrop-filter: none; }
 }
 @media (max-width: 860px) {
   /* Rows of a list page: the name on its own line, what can be done with it in one row under it. */
   .env .went li { gap: 6px 12px; }
-  .env .went li > .grow { flex: 1 1 100%; }
+  .env .went:not(.who) li > .grow { flex: 1 1 100%; }
   .env .went li > .kind { min-width: 0; margin-left: auto; }
 }
 /* A table in a reply: read as a table, scrolled sideways when it is wider than the conversation. */
@@ -1166,8 +1176,9 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
 .table td.attrcell { max-width: 30em; overflow: visible; white-space: normal; padding-top: 8px; padding-bottom: 8px; }
 .attr-edit > summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; list-style: none; cursor: pointer; }
 .attr-edit > summary::-webkit-details-marker { display: none; }
-.attr { display: inline-flex; align-items: baseline; gap: 6px; height: 26px; padding: 0 10px; border-radius: 999px; background: var(--tint); font-size: 13px; color: var(--ink); line-height: 26px; }
-.attr .k { font-size: 12px; color: var(--muted); }
+.attr { display: inline-block; max-width: 100%; min-width: 0; height: 26px; padding: 0 10px; border-radius: 999px; background: var(--tint); font-size: 13px; color: var(--ink); line-height: 26px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attr .k { margin-right: 6px; font-size: 12px; color: var(--muted); }
 .attr-edit > summary .attr + .txt { margin-left: 4px; }
 .attr-edit[open] > summary .txt { display: none; }
 .attr-edit > .fields { width: min(320px, 100%); margin: 10px 0 6px; padding: 14px; border-radius: 12px; background: #fff; box-shadow: 0 0 0 1px var(--hair), 0 8px 24px -12px rgba(16, 16, 24, .18); gap: 12px; }

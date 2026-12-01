@@ -20,6 +20,11 @@ function start() {
     for (const kid of kids || []) if (kid) node.append(kid);
     return node;
   };
+  /** The same element with its whole text as its title: for a line that may be cut with an ellipsis. */
+  const named = (node) => {
+    node.title = node.textContent;
+    return node;
+  };
   const shape = (tag, attrs) => {
     const node = document.createElementNS(SVG, tag);
     for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
@@ -172,7 +177,7 @@ function start() {
       const lamp = el('span', `led ${e.state}`);
       lamp.title = { ok: tr('正常', 'Normal'), uneasy: tr('有请求出错', 'Some requests failed'), down: tr('多数请求在出错', 'Most requests are failing'), idle: tr('10 分钟内没有请求', 'No requests in 10 minutes') }[e.state];
       return el('tr', sys ? 'sys' : '', null, [
-        el('td', '', null, [el('div', 'owho', null, [lamp, el('span', '', null, [el('b', '', title), el('small', '', where)])])]),
+        el('td', '', null, [el('div', 'owho', null, [lamp, el('span', '', null, [named(el('b', '', title)), named(el('small', '', where))])])]),
         el('td', 'onum', num(e.minute.n)),
         el('td', `onum${e.minute.failed ? ' bad' : ''}`, num(e.minute.failed)),
         el('td', 'onum', e.minute.n ? String(e.minute.ms) : '–'),

@@ -149,7 +149,7 @@ async fn the_admin_sets_attributes_by_hand_on_the_members_page() {
     // On the site's People page (its accounts are the site's), shown as labelled values, each with a field of its
     // own to change it in.
     let (_, _, page) = get_with(&app, "/admin/people", Some(&session.0)).await;
-    assert!(page.contains("<span class=\"attr\"><span class=\"k\">class</span>3</span>") && page.contains(&format!("action=\"/admin/people/{id}/data\"")), "{page}");
+    assert!(page.contains("<span class=\"attr\" title=\"class 3\"><span class=\"k\">class</span>3</span>") && page.contains(&format!("action=\"/admin/people/{id}/data\"")), "{page}");
     assert!(page.contains("<input type=\"hidden\" name=\"k\" value=\"kind\">") && page.contains("name=\"v\" value=\"teacher\""), "{page}");
     let (s, _, body) = post_form(&app, &format!("/admin/members/{id}/data"), Some(&session), &[("data", "Bad Key=1")]).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");

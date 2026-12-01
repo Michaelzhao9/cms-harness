@@ -67,6 +67,21 @@ function setMode(m, focus) {
   if (focus && m !== 'mini') setTimeout(() => ask?.focus(), 0);
 }
 
+// A menu opens under its button, to the left of the button's right edge. One that would reach past the edge of
+// the panel it is in (the page, the conversation) is moved back inside, and is no wider than the panel: placed
+// by measuring, since where the button sits depends on how wide everything beside it is.
+document.addEventListener('toggle', (e) => {
+  const d = e.target;
+  const pop = d.matches?.('details.menu[open]') && $(':scope > .pop', d);
+  if (!pop) return;
+  pop.style.translate = '';
+  const box = (d.closest('.main, .chat') || document.documentElement).getBoundingClientRect();
+  pop.style.maxWidth = `${Math.floor(box.width - 16)}px`;
+  const r = pop.getBoundingClientRect();
+  const dx = Math.max(box.left + 8 - r.left, 0) || Math.min(box.right - 8 - r.right, 0);
+  if (dx) pop.style.translate = `${Math.round(dx)}px 0`;
+}, true);
+
 // A surface in the nav folds on its own (<details>); this only remembers how the admin left it. Saved on the
 // click, not on `toggle`, which also fires for one that comes open with the page.
 for (const d of $$('.nav details[data-end]')) {
