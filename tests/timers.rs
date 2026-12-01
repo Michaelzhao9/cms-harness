@@ -181,12 +181,12 @@ fn a_function_is_tried_the_way_a_timer_would_call_it() {
 }
 
 #[tokio::test]
-async fn the_environment_page_lists_the_timers() {
+async fn the_timers_page_lists_the_timers() {
     let app = app();
     let session = admin_session(&app, "builder").await;
     let cookie = session.0.clone();
-    let (_, _, env) = get_with(&app, "/admin/env", Some(&cookie)).await;
-    assert!(!env.contains("env-timers"), "no timers, no list");
+    let (_, _, env) = get_with(&app, "/admin/timers", Some(&cookie)).await;
+    assert!(!env.contains("t-timers") && env.contains("还没有定时任务"), "no timers, no list: {env}");
 
     file(&app, "_fn/_jobs/sweep.js", "export default () => 1");
     file(&app, "_fn/_jobs/broken.js", "export default () => { throw new Error('x') }");
@@ -198,12 +198,13 @@ async fn the_environment_page_lists_the_timers() {
     run_due(&app, T0 + 10 * MIN);
 
     let (_, _, home) = get_with(&app, "/admin", Some(&cookie)).await;
-    assert!(home.contains("href=\"/admin/env\""), "the page is in the nav once there is a timer to see");
-    let (s, _, env) = get_with(&app, "/admin/env", Some(&cookie)).await;
+    // The page is in the nav, directly above the operations page.
+    let at = home.find("href=\"/admin/timers\"").expect("the page is in the nav");
+    assert!(at < home.find("href=\"/admin/ops\"").unwrap() && home[at..home.find("href=\"/admin/ops\"").unwrap()].matches("<a ").count() == 1, "{home}");
+    let (s, _, env) = get_with(&app, "/admin/timers", Some(&cookie)).await;
     assert_eq!(s, StatusCode::OK);
-    assert!(env.find("env-ends").unwrap() < env.find("env-timers").unwrap() && env.find("env-timers").unwrap() < env.find("env-data").unwrap(), "after the surfaces");
     let row = |name: &str| {
-        let list = &env[env.find("env-timers").unwrap()..];
+        let list = &env[env.find("t-timers").unwrap()..];
         let row = &list[list.find(&format!("<span class=\"name\">{name}</span>")).unwrap_or_else(|| panic!("{name} is listed: {list}"))..];
         row[..row.find("</li>").unwrap()].to_string()
     };
@@ -218,8 +219,8 @@ async fn the_environment_page_lists_the_timers() {
 
     // In English, nothing of the list is left in Chinese.
     assert_eq!(post_form(&app, "/admin/settings/appearance", Some(&session), &[("lang", "en")]).await.0, StatusCode::SEE_OTHER);
-    let (_, _, en) = get_with(&app, "/admin/env", Some(&cookie)).await;
-    let part = &en[en.find("env-timers").unwrap()..en.find("env-data").unwrap()];
+    let (_, _, en) = get_with(&app, "/admin/timers", Some(&cookie)).await;
+    let part = &en[en.find("<h1>").unwrap()..en.find("</main>").unwrap()];
     assert!(part.contains("Timers") && part.contains("Every 10 min") && part.contains("Daily at 03:30 (UTC+8)"), "{part}");
     assert!(!part.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c) || "，。（）".contains(c)), "{part}");
 }

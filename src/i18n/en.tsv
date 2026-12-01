@@ -1010,10 +1010,8 @@ record:{} 还被 {} 链接着，删掉会留下死链：请先改掉那个链接
 关闭并排对比	Close side by side
 环境	Environment
 端	Surfaces
-这个环境里的每一个端和它们共用的数据。端是给一类人用的一组页面，有自己的网址和进入规则；数据不属于哪个端，谁都按规则读写。	Every surface in this environment and the data they share. A surface is a set of pages for one kind of person, with its own address and its own rule for who may enter. Data belongs to no surface: each reads and writes it as the rules allow.
 登录的会员才能进	Members only
 所有人都能进	Open to everyone
-要新建一个端，在对话里说给谁用、要做什么。	To add a surface, tell the chat who it is for and what it should do.
 定时任务	Timers
 每 {} 分钟一次	Every {} min
 每天 {}（{}）	Daily at {} ({})
@@ -1022,9 +1020,7 @@ record:{} 还被 {} 链接着，删掉会留下死链：请先改掉那个链接
 还没有运行过	Not run yet
 上次运行出错了，原因在函数的运行记录里。	The last run failed. The reason is in the function log.
 数据	Data
-单页	Single
 条	records
-还没有数据。	No data yet.
 防护	Protection
 标准	Standard
 上限	Limits
@@ -1208,7 +1204,6 @@ Bark、ntfy（ntfy.sh）、Server酱、PushPlus：填它们给你的推送地址
 正在跑	Running
 发布申请	Publish request
 ，等你同意。	, waiting for your yes.
-回到环境	Back to the environment
 去处理发布申请	Go to the publish requests
 每周一 {}（{}）	Mondays at {} ({})
 每周二 {}（{}）	Tuesdays at {} ({})
@@ -1352,11 +1347,24 @@ Basic 认证（密钥填 用户名:密码）	Basic authentication (key is user:p
 登录的会员	Members who are logged in
 删除这个端	Delete this surface
 手动新建一个端	Make a surface by hand
-三项就够	three things
 老师端	Teachers
 会顺便打开会员注册和登录	turns member sign-up and login on as well
-建好以后，到「网页」里打开它，用「新建网页」加页面，或者在对话里说要放什么。	Once it is made, open it under Pages and add pages with New page, or tell the chat what goes there.
 手动新建一种内容	Make a kind of content by hand
+新建一个端	New surface
+新建一种内容	New kind of content
+基本信息	Basics
+在设置里改	Change it in Settings
+符合条件的会员	Members who fit a condition
+条件是在对话里定的，要改也在对话里说。现在的条件：	The condition was set in the chat; ask there to change it. It is now: 
+它的网页和文件会一起删掉，账号和数据留着。删除先是草稿：发布以后才生效。	Its pages and files go with it; accounts and data stay. Deleting is a draft first: it takes effect when published.
+端是给一类人用的一组页面，有自己的网址和进入规则。要新建一个端，在对话里说给谁用、要做什么；也可以在这里自己建。	A surface is a set of pages for one kind of person, with its own address and entry rule. To make one, say in the chat who it is for and what it should do; or make it here yourself.
+建好以后，它就在左边的列表里：点开它，用「新建网页」加页面，或者在对话里说要放什么。	Once made, it is in the list on the left: open it and add pages with “New page”, or say in the chat what to put there.
+像建一张表格：起个名字，说每一条要记哪些东西。也可以在对话里说要记什么。	Like setting up a spreadsheet: give it a name and say what each entry should record. Or say in the chat what you want to keep.
+没有人来也要做的事，到时间自己去做。要加一个、改一个或者停掉一个，在对话里说。	Things that must happen with nobody visiting are done when their time comes. To add, change or stop one, say so in the chat.
+还没有定时任务。在对话里说要它定时做什么，比如“每天早上八点把过期的报名清掉”。	No timers yet. Say in the chat what should happen on a schedule, for example “clear expired sign-ups every morning at eight”.
+定时运行的函数	Functions on a timer
+到时间，助手照着这句话去做。	When the time comes, the assistant does what this sentence says.
+回到定时任务	Back to timers
 像建一张表格	like a spreadsheet
 叫什么	What it is called
 报名表	Sign-ups

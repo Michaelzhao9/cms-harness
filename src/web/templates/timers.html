@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}{{ "定时任务"|t }}{% endblock %}
+{% block main %}
+{%- set status = {"draft": "草稿", "changed": "有改动", "deleting": "待删除", "published": "已发布"} %}
+<div class="page env">
+<h1>{{ "定时任务"|t }}</h1>
+<p class="lede">{{ "没有人来也要做的事，到时间自己去做。要加一个、改一个或者停掉一个，在对话里说。"|t }}</p>
+{% if not timers and not routines %}<section><p class="empty">{{ "还没有定时任务。在对话里说要它定时做什么，比如“每天早上八点把过期的报名清掉”。"|t }}</p></section>{% endif %}
+
+{% if timers -%}
+<section aria-labelledby="t-timers">
+<h2 id="t-timers">{{ "定时运行的函数"|t }}</h2>
+<ul class="went">
+{% for t in timers -%}
+<li>
+<span class="grow"><span class="name">{{ t.name }}</span><span class="by">{{ t.often|t }}{{ "，"|t }}{% if t.last_run %}{{ "上次运行"|t }} <time datetime="{{ t.last_run.at|replace(' ', 'T') }}Z" data-utc>{{ t.last_run.at }} UTC</time>{% else %}{{ "还没有运行过"|t }}{% endif %}</span>
+{%- if t.last_run and t.last_run.failed %}<span class="by bad">{{ "上次运行出错了，原因在函数的运行记录里。"|t }}</span>{% endif %}</span>
+<code>{{ t.path }}</code>
+<span class="kind{% if t.status != 'published' %} pending{% endif %}">{{ status[t.status]|t }}</span>
+</li>
+{% endfor -%}
+</ul>
+</section>
+
+{% endif -%}
+{% if routines -%}
+<section aria-labelledby="t-routines">
+<h2 id="t-routines">{{ "例行任务"|t }}</h2>
+<p class="by">{{ "到时间，助手照着这句话去做。"|t }}</p>
+<ul class="went">
+{% for r in routines -%}
+<li>
+<span class="grow"><span class="name">{{ r.name }}</span><span class="by">{{ r.instruction }}</span>
+<span class="by">{{ r.often|t }}{{ "，"|t }}{% if r.publish == "direct" %}{{ "做完直接发布"|t }}{% else %}{{ "做完等你同意"|t }}{% endif %}{{ "，"|t }}{{ r.by }}</span></span>
+<span class="kind{% if r.status != 'published' %} pending{% endif %}">{{ status[r.status]|t }}</span>
+</li>
+{% endfor -%}
+</ul>
+{% if routine_runs -%}
+<h3>{{ "最近的运行"|t }}</h3>
+<ul class="went">
+{% for x in routine_runs -%}
+<li><span class="grow"><a class="name" href="/admin/env/routine/{{ x.id }}">{{ x.name }}</a><span class="by"><time datetime="{{ x.started_at|replace(' ', 'T') }}Z" data-utc>{{ x.started_at }} UTC</time>{% if x.error %}{{ "，"|t }}{{ x.error }}{% endif %}</span></span>
+<span class="kind{% if x.status != 'ok' %} pending{% endif %}">{{ x.status_label|t }}</span></li>
+{% endfor -%}
+</ul>
+{% endif -%}
+</section>
+{% endif -%}
+</div>
+{% endblock %}

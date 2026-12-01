@@ -19,8 +19,8 @@ async fn a_surface_is_made_from_a_name_and_who_may_enter() {
     let app = app();
     let s = admin_session(&app, "builder").await;
     // No address given, and a name no address can be read from: one is made up.
-    assert_eq!(posted(&app, &s, "/admin/env/end", &[("title", "老师端"), ("address", ""), ("enter", "members")]).await, "/admin/env?done=end");
-    assert_eq!(posted(&app, &s, "/admin/env/end", &[("title", "门店"), ("address", "/Shop/"), ("enter", "public")]).await, "/admin/env?done=end");
+    assert_eq!(posted(&app, &s, "/admin/env/end", &[("title", "老师端"), ("address", ""), ("enter", "members")]).await, "/admin/e/e1/basics?done=1");
+    assert_eq!(posted(&app, &s, "/admin/env/end", &[("title", "门店"), ("address", "/Shop/"), ("enter", "public")]).await, "/admin/e/shop/basics?done=1");
     let ends = ok(&app, &reader(), "list_ends", json!({})).to_string();
     assert!(ends.contains("\"e1\"") && ends.contains("老师端") && ends.contains("\"shop\""), "{ends}");
     // Members only: member accounts came on with it, as a draft.
@@ -30,13 +30,24 @@ async fn a_surface_is_made_from_a_name_and_who_may_enter() {
     posted(&app, &s, "/admin/env/end", &[("name", "shop"), ("title", "门店端"), ("enter", "public")]).await;
     assert!(ok(&app, &reader(), "list_ends", json!({})).to_string().contains("门店端"));
     let back = posted(&app, &s, "/admin/env/end", &[("title", ""), ("enter", "public")]).await;
-    assert!(back.starts_with("/admin/env?error="), "{back}");
+    assert!(back.starts_with("/admin/new/end?error="), "{back}");
     let (_, _, page) = get_with(&app, &back, Some(&s.0)).await;
     assert!(page.contains("给这个端起个名字"), "the reason is on the page");
     let back = posted(&app, &s, "/admin/env/end", &[("title", "x"), ("address", "has space"), ("enter", "public")]).await;
-    assert!(back.starts_with("/admin/env?error="), "{back}");
+    assert!(back.starts_with("/admin/new/end?error="), "{back}");
+    // What is wrong with a surface that exists is said on its own page.
+    let back = posted(&app, &s, "/admin/env/end", &[("name", "shop"), ("title", ""), ("enter", "public")]).await;
+    assert!(back.starts_with("/admin/e/shop/basics?error="), "{back}");
+    // A door with a condition keeps it when the surface is renamed on its page (`keep`); a new one has to choose.
+    ok(&app, &builder(), "set_end", json!({"name": "shop", "enter": "member.kind == 'staff'", "note": "x"}));
+    posted(&app, &s, "/admin/env/end", &[("name", "shop"), ("title", "门店"), ("enter", "keep")]).await;
+    let ends = ok(&app, &reader(), "list_ends", json!({})).to_string();
+    assert!(ends.contains("member.kind == 'staff'") && ends.contains("\"门店\""), "{ends}");
+    assert!(posted(&app, &s, "/admin/env/end", &[("title", "新的"), ("enter", "keep")]).await.starts_with("/admin/new/end?error="));
+    posted(&app, &s, "/admin/env/end", &[("name", "shop"), ("title", "门店端"), ("enter", "public")]).await;
 
-    posted(&app, &s, "/admin/env/end/shop/delete", &[]).await;
+    // Never published, it is gone at once, and there is no page of it left to go back to.
+    assert_eq!(posted(&app, &s, "/admin/env/end/shop/delete", &[]).await, "/admin");
     assert!(!ok(&app, &reader(), "list_ends", json!({})).to_string().contains("门店端"));
 }
 
@@ -111,7 +122,7 @@ async fn a_link_cannot_put_words_in_the_admins_mouth() {
     let app = app();
     let s = admin_session(&app, "builder").await;
     // An address someone sends: what it says would show as the admin's own error message.
-    let (_, _, page) = get_with(&app, "/admin/env?error=PLANTED%EF%BC%9A%E8%AF%B7%E9%87%8D%E6%96%B0%E7%99%BB%E5%BD%95", Some(&s.0)).await;
+    let (_, _, page) = get_with(&app, "/admin/new/end?error=PLANTED%EF%BC%9A%E8%AF%B7%E9%87%8D%E6%96%B0%E7%99%BB%E5%BD%95", Some(&s.0)).await;
     assert!(!page.contains("PLANTED"), "{page}");
     // What the admin itself said went wrong still shows.
     let (status, h, _) = post_form(&app, "/admin/env/end", Some(&s), &[("title", ""), ("enter", "public")]).await;

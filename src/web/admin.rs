@@ -122,8 +122,9 @@ pub fn people_of(conn: &Connection, site_name: &str, name: &str) -> Option<Value
 
 /// The nav. It keeps itself tight: an item is there while it is useful and gone when it is not.
 /// `has_media`: there are uploaded files.
-/// The nav context every admin page passes to `base.html`. `current` names the page: `web`, `env`, `c:<name>`,
-/// `v:<view>`, `media`, `publish`, `releases`, `tools` or `settings`. It also carries the admin's look: `mark` (a
+/// The nav context every admin page passes to `base.html`. `current` names the page: `web`, `c:<name>`,
+/// `v:<view>`, `a:<surface>` (its basics), `p:<surface>` (its people), `timers`, `media`, `publish`, `releases`,
+/// `tools` or `settings`. It also carries the admin's look: `mark` (a
 /// `MARKS` key) and `chat` (`docked`, `floating` or `mini`).
 pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) -> Value {
     let mark = user.prefs["mark"].as_str().filter(|m| MARKS.iter().any(|(k, _)| k == m)).unwrap_or("yellow");
@@ -200,12 +201,16 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
             let site = name.is_empty();
             let people = if site { members } else { e["status"] != "deleting" && e["accounts"].is_null() && has_people(e, &texts[i]) };
             let at_people = current == if site { "members".to_string() } else { format!("p:{name}") };
-            let in_config = at_people || set_up.iter().any(|c| shown(c, current));
-            if people || !set_up.is_empty() {
+            // Its name, who may enter and its removal are a page of the same folder, for whoever has the whole
+            // environment in hand: so every surface has the folder for them.
+            let at_basics = current == format!("a:{name}");
+            let in_config = at_people || at_basics || set_up.iter().any(|c| shown(c, current));
+            if people || !set_up.is_empty() || user.ends.is_none() {
                 let mut items = set_up.clone();
                 items.sort_by_key(|c| (c["position"].as_i64().unwrap_or(i64::MAX), c["name"].as_str().unwrap_or_default().to_string()));
                 let (href, title) = if site { ("/admin/people".to_string(), json!("会员")) } else { (format!("/admin/e/{name}/people"), e["people_title"].clone()) };
                 e["config"] = json!({
+                    "basics": user.ends.is_none().then(|| json!({ "href": if site { "/admin/basics".to_string() } else { format!("/admin/e/{name}/basics") }, "here": at_basics })),
                     "items": items,
                     "people": people.then(|| json!({ "href": href, "here": at_people, "title": title })),
                     "open": in_config || user.prefs[format!("cfg_{name}")] == "open",
@@ -230,11 +235,13 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
     out["tree"] = json!(tree);
     out["entries"] = json!(nav_entries(&rest, current));
     out["collections"] = json!(collections);
-    // The Environment page and the list's heading, once there is more than the site itself: with one there is
-    // nothing to choose between. A timer is listed on that page, so one of those brings it into the nav too.
-    // (The Environment page is the whole environment's: an admin with surfaces of their own has the heading only.)
-    out["many"] = json!(!alone && tree || user.ends.is_none() && [true, false].iter().any(|draft| !crate::timers::load(conn, *draft).is_empty()));
-    out["env"] = json!(user.ends.is_none());
+    // The list's heading, once there is more than one surface to choose between, or for whoever may make one:
+    // the plus beside it opens the page that does (and the one beside the content's heading, a kind of content).
+    let whole = user.ends.is_none();
+    out["make"] = json!(whole && user.actor().can(crate::auth::Scope::Structure));
+    out["many"] = json!(!alone && tree);
+    // What the environment does by the clock is the whole environment's to see.
+    out["timers"] = json!(whole);
     ends.retain(|e| theirs(e));
     out["ends"] = json!(ends);
     if user.ends.is_some() {
@@ -245,7 +252,7 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
 }
 
 /// Every surface as the admin shows it: `ends::list` plus where it opens in the workbench.
-fn ends_of(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> Vec<Value> {
+pub(super) fn ends_of(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> Vec<Value> {
     let Ok(Value::Array(list)) = crate::ends::list(conn, site_name, at) else { return vec![] };
     list.into_iter()
         .map(|mut e| {
@@ -258,7 +265,7 @@ fn ends_of(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> V
         .collect()
 }
 
-/// How often a timer or a routine runs, as the Environment page says it.
+/// How often a timer or a routine runs, as the Timers page says it.
 fn often(timer: &Value) -> String {
     let every = timer["every_minutes"].as_i64().unwrap_or_default();
     let Some(at) = timer["at"].as_str() else { return format!("每 {every} 分钟一次") };
@@ -285,12 +292,19 @@ fn run_status(status: &str) -> &'static str {
     }
 }
 
-/// `GET /admin/env`: the environment at a glance: every surface, the timers, and the data they share.
-pub async fn env(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
+/// `GET /admin/env`: the page that listed everything at once is gone. Each surface's name and door are in its
+/// own Setup folder, making one is the plus beside the list, and the timers have a page: the old address opens
+/// the back office's first page.
+pub async fn env() -> Redirect {
+    Redirect::to("/admin")
+}
+
+/// `GET /admin/timers`: what the environment does by the clock: the functions it calls, the routines the
+/// assistant carries out, and how the last runs went.
+pub async fn timers(State(app): State<Shared>, Extension(user): Extension<AdminUser>) -> Response {
     content::blocking(move || {
-        let (ends, timers, routines, runs, collections) = {
+        let (timers, routines, runs) = {
             let conn = app.conn();
-            let ends = ends_of(&conn, &app.name(&conn, true), &|n| crate::ends::url(&app, &conn, n));
             let mut timers = crate::timers::list(&conn).map_err(content::internal)?;
             for t in timers.as_array_mut().into_iter().flatten() {
                 t["often"] = json!(often(t));
@@ -303,12 +317,9 @@ pub async fn env(State(app): State<Shared>, Extension(user): Extension<AdminUser
             for r in &mut runs {
                 r["status_label"] = json!(run_status(r["status"].as_str().unwrap_or_default()));
             }
-            (ends, timers, routines, runs, nav_collections(&conn).map_err(|e| content::internal(format!("读取集合失败：{e}")))?)
+            (timers, routines, runs)
         };
-        let said = |k: &str| q.iter().find(|(key, _)| key == k).map(|(_, v)| v.chars().take(600).collect::<String>());
-        let ctx = json!({ "ends": ends, "timers": timers, "routines": routines, "routine_runs": runs, "collections": collections,
-            "can_build": user.actor().can(crate::auth::Scope::Structure), "error": content::said_error(&user, &q), "done": said("done").is_some() });
-        Ok(Out::Page(StatusCode::OK, "env.html", content::shell(&app, &user, "env", ctx)))
+        Ok(Out::Page(StatusCode::OK, "timers.html", content::shell(&app, &user, "timers", json!({ "timers": timers, "routines": routines, "routine_runs": runs }))))
     })
     .await
 }
@@ -326,7 +337,7 @@ pub async fn routine_run(State(app): State<Shared>, Extension(user): Extension<A
         let found = crate::routines::runs(&app.conn(), None, 200).map_err(content::internal)?.into_iter().find(|r| r["id"] == id);
         let mut run = found.ok_or_else(|| Out::Fail(StatusCode::NOT_FOUND, format!("没有编号为 {id} 的例行任务运行记录（每个例行任务只留最近 20 次）。")))?;
         run["status_label"] = json!(run_status(run["status"].as_str().unwrap_or_default()));
-        Ok(Out::Page(StatusCode::OK, "routine_run.html", content::shell(&app, &user, "env", json!({ "run": run }))))
+        Ok(Out::Page(StatusCode::OK, "routine_run.html", content::shell(&app, &user, "timers", json!({ "run": run }))))
     })
     .await
 }
@@ -371,7 +382,7 @@ fn fit_page(app: &App, user: &AdminUser, end: &str, report: Value, check: Value)
         ends_of(&conn, &app.name(&conn, true), &|n| crate::ends::url(app, &conn, n)).into_iter().find(|e| e["name"] == end).unwrap_or(Value::Null)
     };
     let ctx = json!({ "end": this, "report": report, "check": check });
-    Out::Page(StatusCode::OK, "fit.html", content::shell(app, user, "env", ctx))
+    Out::Page(StatusCode::OK, "fit.html", content::shell(app, user, &format!("a:{end}"), ctx))
 }
 
 #[derive(Deserialize)]

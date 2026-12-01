@@ -11,8 +11,8 @@
   "base": "对话补不了这一条：把项目按这个端的网址重新构建，再包一次；或者把它包成网站本身。",
   "outside_frame": "现在做不到：这里的页面不能嵌入别的网站。可以改成一个指向它的链接。"} %}
 <div class="page env fit">
-<p class="by"><a href="/admin/env">{{ "环境"|t }}</a></p>
-<h1>{{ end.title if end.name else ("网站"|t) }}</h1>
+<p class="cfg-of"><a href="{{ ("/admin/e/" ~ end.name ~ "/basics") if end.name else "/admin/basics" }}">{{ end.title if end.name else ("网站"|t) }} · {{ "配置"|t }}</a></p>
+<h1>{{ "适配情况"|t }}</h1>
 <p class="lede">{% if check.ok %}{{ "它在草稿里已经能照原样工作。"|t }}{% else %}{{ "它还有地方要补，补完才能照原样工作。"|t }}{% endif %} <code>{{ end.path }}</code></p>
 
 <section aria-labelledby="fit-left">

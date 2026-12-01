@@ -15,7 +15,7 @@
 {% for c in run.transcript.cards %}<p class="by">{% if c.kind == "request" %}{{ "发布申请"|t }} #{{ c.id }}{{ "，等你同意。"|t }}{% else %}{{ "已直接发布"|t }}{{ "，依据："|t }}{{ c.basis }}{% endif %}</p>
 {% endfor %}
 {% endif %}
-<div class="actions"><a class="btn2" href="/admin/env">{{ "回到环境"|t }}</a>{% if run.request_id %}<a class="txt" href="/admin/publish">{{ "去处理发布申请"|t }}</a>{% endif %}</div>
+<div class="actions"><a class="btn2" href="/admin/timers">{{ "回到定时任务"|t }}</a>{% if run.request_id %}<a class="txt" href="/admin/publish">{{ "去处理发布申请"|t }}</a>{% endif %}</div>
 </section>
 </div>
 {% endblock %}

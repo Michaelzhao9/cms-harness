@@ -387,7 +387,7 @@ fn link(event: &str, data: &Value) -> Option<String> {
         "submit" => data["collection"].as_str().map(|c| format!("/admin/c/{c}")),
         "member" => Some("/admin/people".into()),
         "publish" => Some("/admin/releases".into()),
-        "timer" => Some("/admin/env".into()),
+        "timer" => Some("/admin/timers".into()),
         _ => None,
     }
 }

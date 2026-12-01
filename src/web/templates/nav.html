@@ -43,12 +43,9 @@
 {% set tree = nav.tree and not nav.collapsed -%}
 {% set flat = not nav.tree -%}
 {% if nav.ends -%}
-{% if nav.many -%}
-{% if nav.env -%}
-{{ item("/admin/env", "env", ("环境"|t), "puzzle") }}
-<span class="rule" aria-hidden="true"></span>
-{% endif -%}
-<span class="cap" data-ends>{{ "端"|t }}</span>
+{#- The list's heading; the plus beside it makes a surface (by hand, or from a project handed over). -#}
+{% if nav.many or nav.make -%}
+<span class="cap" data-ends>{{ "端"|t }}{% if nav.make %}<a class="ib add" href="/admin/new/end" title="{{ '新建一个端'|t }}" aria-label="{{ '新建一个端'|t }}"{% if nav.current == "new:end" %} aria-current="page"{% endif %}>{{ i.icon("plus", 14) }}</a>{% endif %}</span>
 {% endif -%}
 {% for e in nav.ends -%}
 {%- set label = e.title if e.name else ("网站"|t) -%}
@@ -68,6 +65,8 @@
 <details class="group config" data-end="{{ e.name }}" data-part="cfg"{% if e.config.open %} open{% endif %}>
 <summary class="item">{{ i.icon("gear") }}<span class="label">{{ "配置"|t }}</span>{% if e.config.pending %}<span class="mk" aria-hidden="true"></span><span class="sr">{{ "有改动"|t }}</span>{% endif %}{{ i.icon("caret-down", 14) }}</summary>
 <div class="views">
+{% if e.config.basics %}<a class="sub" href="{{ e.config.basics.href|safe }}"{% if e.config.basics.here %} aria-current="page"{% endif %}>{{ "基本信息"|t }}</a>
+{% endif -%}
 {% if e.config.people %}<a class="sub" href="{{ e.config.people.href|safe }}"{% if e.config.people.here %} aria-current="page"{% endif %}>{{ (e.config.people.title or "人员")|t }}</a>
 {% endif -%}
 {% for c in e.config.items %}{{ coll(c, "sub") }}{% endfor %}</div>
@@ -80,9 +79,9 @@
 {% else -%}
 {{ item("/admin", "web", ("网页"|t), "browser") }}
 {% endif -%}
-{% if flat or nav.entries -%}
+{% if flat or nav.entries or nav.make -%}
 <span class="rule" aria-hidden="true"></span>
-<span class="cap">{{ ("内容与表单" if flat else "还没用上的内容")|t }}</span>
+<span class="cap">{{ ("内容与表单" if flat else "还没用上的内容")|t }}{% if nav.make %}<a class="ib add" href="/admin/new/content" title="{{ '新建一种内容'|t }}" aria-label="{{ '新建一种内容'|t }}"{% if nav.current == "new:content" %} aria-current="page"{% endif %}>{{ i.icon("plus", 14) }}</a>{% endif %}</span>
 {% endif -%}
 {% if flat and nav.collapsed -%}
 {% for c in nav.collections %}{{ coll(c) }}{% endfor -%}
@@ -104,8 +103,11 @@
 {% endif -%}
 {% if nav.releases %}{{ item("/admin/releases", "releases", ("发布记录"|t), "clock-counter-clockwise") }}
 {% endif -%}
-{#- What the server is doing, for whoever runs the whole environment: just above Settings. -#}
-{% if nav.ops %}{{ item("/admin/ops", "ops", ("运维"|t), "pulse", "item end") }}
+{#- What the environment does by the clock, then what the server is doing, for whoever runs the whole
+    environment: just above Settings. -#}
+{% if nav.timers %}{{ item("/admin/timers", "timers", ("定时任务"|t), "clock", "item end") }}
 {% endif -%}
-{{ item("/admin/settings", "settings", ("设置"|t), "sliders-horizontal", "item" if nav.ops else "item end") }}
+{% if nav.ops %}{{ item("/admin/ops", "ops", ("运维"|t), "pulse", "item" if nav.timers else "item end") }}
+{% endif -%}
+{{ item("/admin/settings", "settings", ("设置"|t), "sliders-horizontal", "item" if nav.ops or nav.timers else "item end") }}
 </nav>

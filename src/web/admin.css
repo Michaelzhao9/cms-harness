@@ -65,7 +65,10 @@ input[type='email'], input[type='password'], input[type='text'], input:not([type
 .nav :is(.item, .sub)[aria-current='page'] { background: rgba(0, 0, 0, .065); color: var(--ink); font-weight: 600; }
 .nav .label { flex-grow: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nav .num { font-size: 12px; font-weight: 400; color: var(--muted); }
-.nav .cap { padding: 0 10px 6px; font-size: 12px; color: var(--muted); }
+.nav .cap { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; min-height: 28px; padding: 0 2px 2px 10px; font-size: 12px; color: var(--muted); }
+/* The plus beside a heading makes one more of what the heading lists. */
+.nav .cap .add { width: 28px; height: 28px; color: var(--muted); }
+.nav .cap .add:hover, .nav .cap .add[aria-current='page'] { background: rgba(0, 0, 0, .05); color: #000; }
 .nav .rule { flex-shrink: 0; height: 1px; margin: 12px 10px; background: rgba(0, 0, 0, .10); }
 .nav .views { display: flex; flex-direction: column; margin: 2px 0 6px 19px; padding-left: 12px; border-left: 1px solid rgba(0, 0, 0, .12); }
 .nav .sub { display: flex; align-items: center; min-height: 32px; padding: 0 10px; border-radius: 8px; color: var(--ink-2); font-size: 13px; }
@@ -393,7 +396,7 @@ html:not(.js) .chat-floating .chat.has-log .log { display: flex; max-height: 40v
 .btn2 { padding: 0 14px; border: 1px solid var(--rule); background: transparent; color: var(--ink); font-weight: 500; }
 .txt { font-size: 13px; color: var(--muted); }
 .txt:hover { color: var(--ink); }
-.txt.bad { color: var(--bad); }
+.txt.bad, .btn2.bad { color: var(--bad); }
 
 /* Flat text tabs with an underline, never filled chips. */
 .tabs { display: flex; gap: 22px; padding: 0 28px; border-bottom: 1px solid var(--hair); font-size: 14px; }
@@ -861,6 +864,11 @@ body.signin { background: #efeff1; }
 }
 /* The work area changes size, not content: no ghost of the old page while it moves. */
 ::view-transition-old(main) { display: none; }
+/* The sidebar is the same sidebar on the next page: it is there at once, as it is, with no picture of the old one
+   fading into it. What changed in it folds (admin.js); when its width changes it is uncovered, not stretched. */
+::view-transition-group(nav) { overflow: clip; }
+::view-transition-old(nav) { display: none; }
+::view-transition-new(nav) { animation: none; width: 100%; height: 100%; object-fit: none; object-position: left top; }
 ::view-transition-new(main) { animation: none; width: 100%; height: 100%; object-fit: cover; object-position: left top; }
 
 /* Content the site does not show yet: quieter in the nav, explained on its page. */
@@ -965,7 +973,8 @@ body.signin { background: #efeff1; }
 .cfg.one .editor-head:not(:has(> span)) { display: none; }
 .cfg.one .about { margin: 12px 28px 28px; }
 @media (prefers-reduced-motion: reduce) { .cfg .editor .check input[type='checkbox'], .cfg .editor .check input[type='checkbox']::after { transition: none; } }
-.people .cfg-of { margin: 0 0 4px; }
+.env .cfg-of { margin: 0 0 4px; }
+.cfg-of a:hover { color: var(--ink); }
 .nav .config .sub .mk { margin-left: auto; }
 .nav .config .sub .mk ~ :is(.num, .fresh) { margin-left: 8px; }
 .tally { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 6px; padding: 0; list-style: none; }
@@ -1033,21 +1042,26 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
 .note { border-radius: 10px; padding: 11px 14px; line-height: 1.55; }
 .note.good { background: #e9f5ed; }
 
-/* Settings rows: the whole row answers, and a row opens and closes instead of jumping (where the browser can). */
+/* Settings rows: the whole row answers. */
 .set > summary { margin: 0 -12px; padding: 0 12px; border-radius: 10px; }
 .set > summary:hover { background: rgba(0, 0, 0, .025); }
 .set > summary:active { background: rgba(0, 0, 0, .045); }
 .set[open] > summary:hover { background: none; }
+/* ---- folding ----
+   What opens in place folds open and folds shut again: its height grows from nothing, and nothing fades. That is
+   every fold of the admin (a surface and a folder in the sidebar, a settings row, a person's attributes, the
+   steps of a reply), where the browser can size to `auto`; a menu unrolls downward from its button. A surface
+   that comes open with the page it holds folds the same way (admin.js). */
 @media (prefers-reduced-motion: no-preference) {
   @supports (interpolate-size: allow-keywords) {
     :root { interpolate-size: allow-keywords; }
-    :is(.set, .nav .surface > details, .nav .group)::details-content { block-size: 0; overflow: clip; transition: block-size .26s var(--ease), content-visibility .26s allow-discrete; }
-    :is(.set, .nav .surface > details, .nav .group)[open]::details-content { block-size: auto; }
+    .shell details:not(.menu)::details-content { display: flow-root; block-size: 0; overflow: clip; overflow-clip-margin: 2px; transition: block-size .22s var(--ease), content-visibility .22s allow-discrete; }
+    .shell details:not(.menu)[open]::details-content { block-size: auto; }
   }
-  .menu[open] > .pop { animation: pop-in .14s var(--ease); }
+  .menu[open] > .pop { animation: pop-in .16s var(--ease); }
 }
-@keyframes pop-in { from { opacity: 0; transform: translateY(-4px) scale(.98); } }
-.menu .pop { transform-origin: top right; }
+/* The room around the menu is for its shadow, which the clip would otherwise cut. */
+@keyframes pop-in { from { clip-path: inset(-40px -40px 100% -40px); } to { clip-path: inset(-40px); } }
 @media (prefers-reduced-motion: reduce) {
   :is(.btn, .btn2, .ib, .txt, .tagpick, .radio, .tabs a, .nav .item, .nav .sub, .menu .pop a, .set > summary, .swatch, .seg button, .in, input, .table tbody tr) { transition: none; }
   :is(.btn, .btn2, .ib, .tagpick, .swatch, input):active { transform: none; }
@@ -1136,7 +1150,7 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
   .chat-floating .composer { background: #fff; backdrop-filter: none; }
 }
 @media (max-width: 860px) {
-  /* The Environment page's rows: the name on its own line, what can be done with it in one row under it. */
+  /* Rows of a list page: the name on its own line, what can be done with it in one row under it. */
   .env .went li { gap: 6px 12px; }
   .env .went li > .grow { flex: 1 1 100%; }
   .env .went li > .kind { min-width: 0; margin-left: auto; }
@@ -1246,22 +1260,24 @@ html:not(.js) .js-only.copy { display: none; }
 @media (hover: none) { .who .attr-edit:not([open]) > summary .txt { opacity: 1; } }
 
 /* ---- motion: what arrives settles in; nothing moves for its own sake ----
-   A page's content comes in once as the page opens (a short rise, no blur); a note slides in from where it sits;
-   on a phone the nav opens downward. All of it at one gentle ease, and none of it for people who asked for less. */
+   A page's content comes in once as the page opens (a short rise, no blur); a note slides in from where it sits.
+   All of it at one gentle ease, and none of it for people who asked for less. */
 @media (prefers-reduced-motion: no-preference) {
   .main > :is(.page, .content, .records) { animation: hc-settle .32s var(--ease) both; }
   .workbench .main > * { animation: none; }
   .toast { animation: hc-note-in .28s var(--ease) both; }
   .note { animation: hc-settle .24s var(--ease) both; }
-  .set[open] > .set-body { animation: hc-settle .22s var(--ease) both; }
-  .attr-edit[open] > .fields, .who .menu[open] .pop { animation: pop-in .16s var(--ease); }
+  /* On a phone the nav folds down from its bar and back up: its rows stay until it has closed over them. */
   @media (max-width: 860px) {
-    .nav:has(.navopen:checked) > :not(.brand) { animation: hc-drop .22s var(--ease) both; }
+    @supports (interpolate-size: allow-keywords) {
+      .shell .nav { overflow: clip; transition: block-size .22s var(--ease); }
+      .shell .nav:not(:has(.navopen:checked)) { block-size: 53px; }
+      .nav > :not(.brand) { transition: display .22s allow-discrete; }
+    }
   }
 }
 @keyframes hc-settle { from { opacity: 0; transform: translateY(6px); } }
 @keyframes hc-note-in { from { opacity: 0; transform: translateY(10px) scale(.98); } }
-@keyframes hc-drop { from { opacity: 0; transform: translateY(-6px); } }
 
 /* ---- a phone's tables: the first column stays while the rest scrolls sideways, so a row is never anonymous ---- */
 @media (max-width: 860px) {

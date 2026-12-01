@@ -144,23 +144,31 @@ async fn the_admin_lists_every_end_and_opens_each_in_the_workbench() {
 
     let (_, _, home) = get_with(&app, "/admin", Some(&cookie)).await;
     assert!(home.contains("href=\"/admin?p=/teacher/\""), "the nav links to the end: {home}");
-    assert!(home.contains("老师端") && home.contains("data-ends") && home.contains("href=\"/admin/env\""));
+    // The plus beside the list's heading makes a surface; each surface's basics are in its own Setup folder.
+    assert!(home.contains("老师端") && home.contains("data-ends") && home.contains("href=\"/admin/new/end\""));
+    assert!(home.contains("href=\"/admin/e/teacher/basics\"") && home.contains("href=\"/admin/basics\""), "{home}");
 
-    let (s, _, env) = get_with(&app, "/admin/env", Some(&cookie)).await;
+    let (s, _, basics) = get_with(&app, "/admin/e/teacher/basics", Some(&cookie)).await;
     assert_eq!(s, StatusCode::OK);
-    // The teachers' surface is published but one of its pages is not yet: the overview says so, on its own row.
-    for text in ["老师端", "/teacher/", "测试站", "<span class=\"kind pending\">有改动</span>"] {
-        assert!(env.contains(text), "{text} missing from the overview: {env}");
+    // The teachers' surface is published but one of its pages is not yet: its page says so.
+    for text in ["老师端", "/teacher/", "<span class=\"kind pending\">有改动</span>", "action=\"/admin/env/end/teacher/delete\""] {
+        assert!(basics.replace("&#x2f;", "/").contains(text), "{text} missing from its basics: {basics}");
     }
-    assert!(get_with(&app, "/admin/env", None).await.0 != StatusCode::OK, "the overview needs a session");
+    assert!(get_with(&app, "/admin/e/teacher/basics", None).await.0 != StatusCode::OK, "the page needs a session");
+    assert_eq!(get_with(&app, "/admin/e/nothere/basics", Some(&cookie)).await.0, StatusCode::NOT_FOUND);
+    // The site is a surface too: its page is there, with nothing to rename or remove on it.
+    let (s, _, site) = get_with(&app, "/admin/basics", Some(&cookie)).await;
+    assert!(s == StatusCode::OK && site.contains("测试站") && site.contains("所有人都能进") && !site.contains("/delete\""), "{site}");
+    // The page that listed everything is gone: its address opens the back office.
+    let (s, h, _) = get_with(&app, "/admin/env", Some(&cookie)).await;
+    assert!(s.is_redirection() && h["location"] == "/admin", "{s}");
+    assert!(get_with(&app, "/admin/env", None).await.0 != StatusCode::OK);
 
-    // Who may enter is said as it is: a door with a condition is not "open to everyone".
+    // Who may enter is said as it is: a door with a condition is not "open to everyone", and saving the page
+    // keeps the condition.
     ok(&app, &builder(), "set_end", json!({"name": "staff", "title": "教务端", "enter": "member.kind == 'staff'", "note": "x"}));
-    let (_, _, env) = get_with(&app, "/admin/env", Some(&cookie)).await;
-    let list = &env[env.find("class=\"went\"").expect("the list of ends")..];
-    let row = &list[list.find("教务端").expect("the new end is listed")..];
-    let row = &row[..row.find("</li>").unwrap()];
-    assert!(row.contains("member.kind == &#x27;staff&#x27;") && !row.contains("所有人都能进"), "{row}");
+    let (_, _, staff) = get_with(&app, "/admin/e/staff/basics", Some(&cookie)).await;
+    assert!(staff.contains("member.kind == &#x27;staff&#x27;") && staff.contains("value=\"keep\" checked") && !staff.contains("所有人都能进"), "{staff}");
 }
 
 #[tokio::test]
@@ -168,9 +176,13 @@ async fn an_environment_with_one_end_keeps_its_plain_nav() {
     let app = app();
     file(&app, "index.html", "<h1>首页</h1>");
     publish_all(&app);
+    // Nothing to switch between: no heading over the one surface, unless this admin may make another.
+    let (cookie, _) = admin_session(&app, "editor").await;
+    let (_, _, home) = get_with(&app, "/admin", Some(&cookie)).await;
+    assert!(!home.contains("data-ends") && !home.contains("/admin/env") && !home.contains("/admin/new/"), "{home}");
     let (cookie, _) = admin_session(&app, "builder").await;
     let (_, _, home) = get_with(&app, "/admin", Some(&cookie)).await;
-    assert!(!home.contains("data-ends") && !home.contains("/admin/env"), "nothing to switch between: no list of ends");
+    assert!(home.contains("data-ends") && home.contains("href=\"/admin/new/end\"") && !home.contains("/admin/env\""), "{home}");
 }
 
 #[tokio::test]
