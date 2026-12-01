@@ -342,9 +342,10 @@ fn mending_what_the_check_names_makes_it_pass() {
     ]);
     assert!(has(&out["check"], "backend", "/api/orders") && has(&out["check"], "bare_import", "preact"), "{out}");
 
-    // What the builder does next: a function answers where the call was pointed, the package gets an address.
-    // The project's own script is not touched.
-    ok(&app, &builder(), "write_site_file", json!({ "path": "shop/_fn/api/orders.js", "content": "export default function () { return [] }", "note": "订单接口" }));
+    // What the builder does next: the system's back end answers the address as the page calls it, the package gets
+    // an address. The project's own script is not touched.
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/_fn/orders.js", "content": "export default function () { return [] }", "note": "订单接口" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/routes.json", "content": r#"[{"method": "GET", "path": "/api/orders", "fn": "orders"}]"#, "note": "订单接口" }));
     ok(&app, &builder(), "set_site_settings", json!({ "import_map": { "imports": { "preact": "https://esm.sh/preact@10" } }, "note": "preact" }));
     let check = ok(&app, &reader(), "check_end", json!({ "end": "shop" }));
     assert_eq!(check["ok"], true, "{check}");
@@ -368,7 +369,7 @@ fn an_end_without_a_home_page_or_that_does_not_exist_is_said_so() {
 }
 
 #[test]
-fn calls_to_the_projects_own_back_end_are_pointed_at_functions_of_the_end() {
+fn calls_to_the_projects_own_back_end_are_left_as_they_are_and_answered_by_the_system() {
     let app = app();
     let js = "fetch(\"/api/todos\").then(r => r.json());\n\
 fetch(`/api/todos/${id}/toggle`, { method: \"POST\" });\n\
@@ -379,27 +380,29 @@ fetch(\"/api/v1/content/news\");\n\
 fetch(\"/data/list.json\");\n";
     let out = wrap(&app, "shop", Some("商店"), &[("index.html", b"<script type=\"module\" src=\"app.js\"></script>"), ("app.js", js.as_bytes()), ("data/list.json", b"[]")]);
     let now = src(&app, "shop/app.js");
-    assert!(now.contains("fetch(\"/shop/_fn/api/todos\")"), "{now}");
-    assert!(now.contains("fetch(`/shop/_fn/api/todos/${id}/toggle`"), "{now}");
-    assert!(now.contains("baseURL: \"/shop/_fn/api\""), "{now}");
-    assert!(now.contains("http.get(\"/todos\")") && now.contains("router.get(\"/about\", show)"), "what may be a page of the app is left alone: {now}");
+    // The front end stays as it is: the back end grows to fit it.
+    assert!(now.contains("fetch(\"/api/todos\")") && now.contains("fetch(`/api/todos/${id}/toggle`") && now.contains("baseURL: \"/api\""), "{now}");
     assert!(now.contains("fetch(\"/api/v1/content/news\")"), "the environment's own API is already here: {now}");
     assert!(now.contains("fetch(\"/shop/data/list.json\")"), "a file is a file: {now}");
-    assert_eq!(out["adapted"]["calls"], 3, "{out}");
 
-    // The check asks for the functions, by the file to write, and shows the call as it stands in the script.
+    // The check asks for a route in the system's back end, and shows the call as it stands in the script.
     let check = &out["check"];
-    let p = check["problems"].as_array().unwrap().iter().find(|p| p["kind"] == "backend" && p["at"] == "/shop/_fn/api/todos").unwrap_or_else(|| panic!("{check}"));
-    assert!(p["fix"].as_str().unwrap().contains("shop/_fn/api/todos.js"), "{p}");
-    assert!(p["near"].as_str().unwrap().contains("fetch(\"/shop/_fn/api/todos\").then"), "{p}");
+    let p = check["problems"].as_array().unwrap().iter().find(|p| p["kind"] == "backend" && p["at"] == "/api/todos").unwrap_or_else(|| panic!("{check}"));
+    assert!(p["fix"].as_str().unwrap().contains("_server/routes.json") && p["fix"].as_str().unwrap().contains("页面不改"), "{p}");
+    assert!(p["near"].as_str().unwrap().contains("fetch(\"/api/todos\").then"), "{p}");
     // What cannot be told apart from a page of the app is said, and does not stand in the way.
     assert!(check["unsure"].to_string().contains("/todos"), "{check}");
+
+    // Routed in the back end, the calls are answered.
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/_fn/todos.js", "content": "export default function (req) { return { id: req.params.id ?? null } }", "note": "清单" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/routes.json", "content": r#"[{"method": "GET", "path": "/api/todos", "fn": "todos"}, {"method": "POST", "path": "/api/todos/:id/toggle", "fn": "todos"}]"#, "note": "清单" }));
+    let again = ok(&app, &reader(), "check_end", json!({ "end": "shop" }));
+    assert!(!again["problems"].as_array().unwrap().iter().any(|p| p["kind"] == "backend"), "{again}");
 
     // One function answers its address and everything below it.
     ok(&app, &builder(), "write_site_file", json!({ "path": "shop/_fn/api.js", "content": "export default function (req) { return { path: req.path, method: req.method } }", "note": "接口" }));
     let run = ok(&app, &reader(), "run_function", json!({ "path": "/shop/_fn/api/todos/12/toggle", "method": "POST" }));
     assert_eq!((run["status"].as_i64(), run["body"]["path"].as_str(), run["file"].as_str()), (Some(200), Some("/shop/_fn/api/todos/12/toggle"), Some("shop/_fn/api.js")), "{run}");
-    assert_eq!(ok(&app, &reader(), "check_end", json!({ "end": "shop" }))["ok"], true);
 
     // A function of its own for a deeper address wins over the one above it.
     ok(&app, &builder(), "write_site_file", json!({ "path": "shop/_fn/api/todos.js", "content": "export default function () { return { deeper: true } }", "note": "清单接口" }));
@@ -440,7 +443,7 @@ fn strings_in_a_script_are_found_by_reading_it_as_a_script() {
     let js = "const s = \"a\\nb\"; fetch(`/api/todos`); const logo = \"/logo.png\"; const re = /[\"'`]/g; /* it's */ const base = `/shop`; history.pushState({}, '', base);";
     let out = wrap(&app, "shop", Some("商店"), &[("index.html", b"<script type=\"module\" src=\"app.js\"></script>"), ("app.js", js.as_bytes()), ("logo.png", PNG)]);
     let now = src(&app, "shop/app.js");
-    assert!(now.contains("fetch(`/shop/_fn/api/todos`)") && now.contains("logo = \"/shop/logo.png\""), "{now}");
+    assert!(now.contains("fetch(`/api/todos`)") && now.contains("logo = \"/shop/logo.png\""), "{now}");
     assert!(now.contains("const s = \"a\\nb\";") && now.contains("const re = /[\"'`]/g; /* it's */ const base = `/shop`;"), "nothing else is touched: {now}");
     assert!(!has(&out["check"], "base", "/shop/"), "it names its own address, so it was built for it: {out}");
 }

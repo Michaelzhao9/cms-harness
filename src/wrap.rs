@@ -519,12 +519,18 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
     mine.sort();
 
     // Whether something in the drafts answers an address: a file, a page, a function, the environment's own routes.
+    // The system's back end, drafted: a route there answers the address the front end calls, as it calls it.
+    let routes = crate::appdata::routes(conn, false).ok().flatten().unwrap_or_default();
+    let routed = |path: &str, method: &str| crate::appdata::find(&routes, method, path).is_some();
     let answers = |path: &str| {
         let rel = path.trim_start_matches('/');
         ["api/v1/", "uploads/", "account/", "_hc/"].iter().any(|p| rel.starts_with(p))
             || all.contains(rel)
             || candidates(rel).iter().any(|c| all.contains(c))
             || crate::func::file_of(conn, Mode::Preview, path).is_some()
+            || ["GET", "POST", "PUT", "PATCH", "DELETE"].iter().any(|m| routed(path, m))
+            // A client's base (`axios.create({ baseURL: "/api" })`): the routes below it answer what it asks.
+            || routes.iter().any(|r| r.path.starts_with(&format!("{}/", path.trim_end_matches('/'))))
     };
     let allowed = script_origins(conn, true);
     let map = saved_map(conn, true).unwrap_or(Value::Null);
@@ -576,7 +582,7 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
             page_source(&mut p, path, &html, &allowed);
             forms(&mut p, path, &html, &fn_hint, &answers, &|at: &str| {
                 let rel = at.trim_start_matches('/');
-                ["api/v1/", "account/"].iter().any(|p| rel.starts_with(p)) || crate::func::file_of(conn, Mode::Preview, at).is_some()
+                ["api/v1/", "account/"].iter().any(|p| rel.starts_with(p)) || crate::func::file_of(conn, Mode::Preview, at).is_some() || routed(at, "POST")
             });
         } else if path.ends_with(".css") {
             let css = site::file(conn, Mode::Preview, path)?.unwrap_or_default();
@@ -692,7 +698,8 @@ fn forms(p: &mut Problems, file: &str, html: &str, fn_hint: &str, answers: &dyn 
         }
         let what = if post { format!("表单用 POST 提交到 {abs}，这里没有东西接：网站页面只接受 GET。") } else { format!("表单提交到的地址不存在：{abs}") };
         let name = abs.trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("form");
-        p.add("form", file, &abs, what, format!("写一个函数来接它（比如 {fn_hint}{name}.js，网址是 /{fn_hint}{name}；表单的字段在 req.body 里），再用 edit_site_file 把 action 换成函数的网址；要存的数据建成集合。"));
+        let method = if post { "POST" } else { "GET" };
+        p.add("form", file, &abs, what, format!("页面不改，在系统的后端接住它：_server/routes.json 加一条 {{\"method\":\"{method}\",\"path\":\"{abs}\",\"fn\":\"{name}\"}}，写 _server/_fn/{name}.js（表单的字段在 req.body 里，用 sql(…) 读写本系统的表，表用 _server/migrations/ 建），再写进 _server/interface.md。"));
     }
 }
 
@@ -796,8 +803,8 @@ fn script(p: &mut Problems, file: &str, js: &str, strings: &Strings, folder: &st
             let fix = if crate::func::is_fn_path(abs.trim_matches('/')) {
                 format!("写出函数 {}.js 来接它：它下面的地址（比如 {abs}/12）也由这个函数接，用 req.path 和 req.method 分辨。它要存的数据建成集合。", abs.trim_matches('/'))
             } else {
-                let name = abs.rsplit('/').next().unwrap_or("api");
-                format!("写一个函数来接它（比如 {fn_hint}{name}.js，网址是 /{fn_hint}{name}），再用 edit_site_file 把这处调用换成函数的网址（find 用 near 里的原文）；它要存的数据建成集合。")
+                let name = abs.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("api");
+                format!("页面不改，在系统的后端接住它：_server/routes.json 加一条把 {abs} 对到函数的路由（方法看 near 里怎么调；地址里变化的部分写成 :id），写 _server/_fn/{name}.js（用 sql(…) 读写本系统的表，表用 _server/migrations/ 建，回答的样子照 near 里前端读的字段），再写进 _server/interface.md。read_front_end 列出这个端要的全部地址。")
             };
             p.near("backend", file, &abs, format!("页面要调用的后端地址没有东西接：{abs}"), fix, Some(near));
         } else if asked && p.seen.insert(("unsure".into(), file.into(), abs.clone())) {

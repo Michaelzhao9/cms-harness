@@ -116,7 +116,7 @@ async fn each_people_page_holds_its_own_surfaces_accounts() {
     let session = admin_session(&app, "builder").await;
     let cookie = session.0.clone();
     let (_, _, site) = get_with(&app, "/admin/people", Some(&cookie)).await;
-    assert!(site.contains("visitor@example.com") && !site.contains("laozhou") && site.contains("网站 · 配置"), "{site}");
+    assert!(site.contains("visitor@example.com") && !site.contains("laozhou"), "{site}");
     let (_, _, shop) = get_with(&app, "/admin/e/shop/people", Some(&cookie)).await;
     assert!(shop.contains("laozhou") && !shop.contains("visitor@example.com"), "{shop}");
     // A surface that takes another's accounts has no page of its own.

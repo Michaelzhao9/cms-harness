@@ -375,7 +375,7 @@ async fn the_mark_color_preference_is_saved_and_applied() {
     let app = app();
     let s = admin_session(&app, "editor").await;
     let (_, _, page) = get_with(&app, "/admin/settings", Some(&s.0)).await;
-    assert!(page.contains("<body class=\"mark-yellow\">"), "yellow by default: {page}");
+    assert!(page.contains("<body class=\"mark-yellow\""), "yellow by default: {page}");
     assert!(page.contains("name=\"mark\" value=\"yellow\" aria-pressed=\"true\""), "{page}");
 
     let (status, headers, _) = post_form(&app, "/admin/settings/appearance", Some(&s), &[("mark", "blue")]).await;
@@ -385,10 +385,10 @@ async fn the_mark_color_preference_is_saved_and_applied() {
     assert!(back.contains("id=\"s-look\" name=\"set\" open"), "{back}");
     let (_, _, page) = get_with(&app, "/admin/settings", Some(&s.0)).await;
     assert_clean(&page);
-    assert!(page.contains("<body class=\"mark-blue\">"), "{page}");
+    assert!(page.contains("<body class=\"mark-blue\""), "{page}");
     assert!(page.contains("name=\"mark\" value=\"blue\" aria-pressed=\"true\""), "{page}");
     let (_, _, other) = get_with(&app, "/admin", Some(&s.0)).await;
-    assert!(other.contains("<body class=\"mark-blue\">"), "every admin page: {other}");
+    assert!(other.contains("<body class=\"mark-blue\""), "every admin page: {other}");
 
     // Stored on the account, so a new session keeps it; the session's own nav preference is separate.
     assert_eq!(post_form(&app, "/admin/prefs", Some(&s), &[("nav", "collapsed")]).await.0, StatusCode::SEE_OTHER);

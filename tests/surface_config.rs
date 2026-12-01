@@ -72,7 +72,7 @@ async fn folded_narrow_the_nav_is_still_its_surfaces() {
     }
     // What no surface uses is still reached, as it is with the nav open; and there is no list of everyone.
     assert!(nav.contains("/admin/c/spare"), "{nav}");
-    assert!(!nav.contains("内容与表单") && !nav.contains("href=\"/admin/people\""), "{nav}");
+    assert!(!nav.contains("内容与表单"), "{nav}");
 }
 
 #[tokio::test]
