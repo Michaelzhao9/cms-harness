@@ -276,7 +276,7 @@ async fn site_routes_serve_published_whatever_the_request_carries() {
 
     let (cookie, _) = admin_session(&app, "builder").await;
     // The old Task 6 preview key of this very session, as a browser might still hold it.
-    let hash = cms_harness::web::session::from_cookie(&app.conn(), &{ let mut m = HeaderMap::new(); m.insert(header::COOKIE, cookie.parse().unwrap()); m }).unwrap().token_hash;
+    let hash = cms_harness::web::session::from_cookie(&app.ledger().conn(), &{ let mut m = HeaderMap::new(); m.insert(header::COOKIE, cookie.parse().unwrap()); m }).unwrap().token_hash;
     use sha2::Digest;
     let old_key = format!("hc_preview={}", hex::encode(sha2::Sha256::digest(format!("hc-preview:{hash}").as_bytes())));
     let both = format!("{cookie}; {old_key}");
@@ -406,7 +406,7 @@ async fn a_foreign_or_expired_preview_token_gets_nothing() {
         assert_eq!(h[header::CACHE_CONTROL], "no-store", "{bad}");
     }
     // An expired token is dead, even with the admin's cookie.
-    app.conn().execute("UPDATE preview_tokens SET expires_at = datetime('now', '-1 minute')", []).unwrap();
+    app.ledger().conn().execute("UPDATE preview_tokens SET expires_at = datetime('now', '-1 minute')", []).unwrap();
     let (status, _, body) = page(&app, &format!("{base}/"), &[("cookie", &cookie)]).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.contains("预览") && !body.contains("v2"), "{body}");

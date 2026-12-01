@@ -97,19 +97,21 @@ pub fn cancel(conn: &Connection, actor: &Actor, id: i64) -> Result<(), String> {
     }
 }
 
-/// The person a schedule acts as, with the permissions they have now: an admin by email, or a key by name.
-pub(crate) fn actor_now(conn: &Connection, name: &str) -> Option<Actor> {
+/// The person a schedule acts as, with the permissions they have now: an admin by email, or a key by name, as
+/// the ledger has them.
+pub(crate) fn actor_now(ledger: &Connection, name: &str) -> Option<Actor> {
     if let Some(key) = name.strip_prefix("key:") {
-        let scopes: String = conn.query_row("SELECT scopes FROM api_keys WHERE name = ?1 AND revoked = 0 ORDER BY id DESC LIMIT 1", [key], |r| r.get(0)).optional().ok()??;
+        let scopes: String = ledger.query_row("SELECT scopes FROM api_keys WHERE name = ?1 AND revoked = 0 ORDER BY id DESC LIMIT 1", [key], |r| r.get(0)).optional().ok()??;
         return Some(Actor { name: name.to_string(), scopes: serde_json::from_str(&scopes).ok()?, admin: false, ends: None });
     }
     // Their role and their surfaces as they are now, not as they were when this was set.
-    let (role, ends): (String, Option<String>) = conn.query_row("SELECT role, ends FROM admins WHERE email = ?1", [name], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok()??;
+    let (role, ends): (String, Option<String>) = ledger.query_row("SELECT role, ends FROM admins WHERE email = ?1", [name], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok()??;
     Some(crate::auth::admin_actor(name, &role, crate::reach::parse(ends)))
 }
 
-/// Runs every waiting schedule whose time has come, oldest first. Returns how many ran.
-pub fn run_due(conn: &Connection) -> Result<usize, String> {
+/// Runs every waiting schedule of the system on `conn` whose time has come, oldest first, as the person the
+/// `ledger` says set it. Returns how many ran.
+pub fn run_due(ledger: &Connection, conn: &Connection) -> Result<usize, String> {
     let due: Vec<(i64, Option<String>, String, String)> = {
         let mut stmt = conn
             .prepare("SELECT id, targets, note, actor FROM schedules WHERE status = 'waiting' AND at <= datetime('now') ORDER BY at, id")
@@ -119,7 +121,7 @@ pub fn run_due(conn: &Connection) -> Result<usize, String> {
     };
     for (id, targets, note, actor) in &due {
         let outcome = (|| -> Result<i64, String> {
-            let who = actor_now(conn, actor).filter(|a| a.can(Scope::Publish)).ok_or_else(|| format!("“{actor}”已经不在了或没有发布权限了。"))?;
+            let who = actor_now(ledger, actor).filter(|a| a.can(Scope::Publish)).ok_or_else(|| format!("“{actor}”已经不在了或没有发布权限了。"))?;
             let list = match targets {
                 Some(t) => Some(
                     serde_json::from_str::<Vec<String>>(t)
@@ -130,7 +132,7 @@ pub fn run_due(conn: &Connection) -> Result<usize, String> {
                 ),
                 None => None,
             };
-            Ok(crate::changes::publish(conn, &who, list.as_deref(), note)?.id)
+            Ok(crate::changes::publish(conn, ledger, &who, list.as_deref(), note)?.id)
         })();
         let (status, result, release) = match outcome {
             Ok(rid) => ("done", None, Some(rid)),

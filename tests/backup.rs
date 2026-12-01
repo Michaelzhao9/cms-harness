@@ -11,8 +11,8 @@ fn site(postgres: bool) -> (Shared, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("hc-backup-{:016x}", rand::random::<u64>()));
     std::fs::create_dir_all(dir.join("uploads")).unwrap();
     let conn = if postgres { common::store() } else { store::open(dir.join("harness.db").to_str().unwrap()).unwrap() };
-    let app = App::new(conn, dir.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
-    cms_harness::auth::create_admin(&app.conn(), "owner@test", "builder", Some("secret-pass")).unwrap();
+    let app = App::new(common::file_ledger(&dir), conn, dir.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
+    cms_harness::auth::create_admin(&app.ledger().conn(), "owner@test", "builder", Some("secret-pass")).unwrap();
     ok(&app, &builder(), "create_collection", json!({ "name": "notes", "title": "笔记", "read": "public", "note": "建",
         "fields": [{ "name": "title", "title": "标题", "type": "text" }] }));
     ok(&app, &builder(), "create_record", json!({ "collection": "notes", "note": "写", "data": { "title": "备份之前的笔记" } }));
@@ -28,7 +28,7 @@ fn file_app() -> (Shared, std::path::PathBuf) {
 
 fn archive(app: &Shared) -> Vec<u8> {
     let mut out = Cursor::new(Vec::new());
-    backup::export(&app.conn(), &app.data_dir, &mut out).unwrap();
+    backup::export(&app.ledger().conn(), &app.conn(), &app.data_dir, &mut out).unwrap();
     out.into_inner()
 }
 
@@ -44,7 +44,7 @@ fn a_backup_holds_the_database_and_the_uploads() {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
     let mut names: Vec<String> = zip.file_names().map(|n| n.unwrap().to_string()).collect();
     names.sort();
-    assert_eq!(names, ["backup.json", "harness.db", "uploads/ab12cd.png"]);
+    assert_eq!(names, ["backup.json", "ledger.db", "systems/site/data.db", "uploads/ab12cd.png"]);
     let mut manifest = String::new();
     zip.by_name("backup.json").unwrap().read_to_string(&mut manifest).unwrap();
     assert!(manifest.contains("\"app\": \"cms-harness\""), "{manifest}");
@@ -86,7 +86,7 @@ fn bad_archives_change_nothing() {
     let good_db = std::fs::read(dir.join("harness.db")).unwrap_or_default();
     for (bytes, needle) in [
         (b"not a zip".to_vec(), "读不出来"),
-        (zip_of(&[("backup.json", b"{}")]), "没有 harness.db"),
+        (zip_of(&[("backup.json", b"{}")]), "没有数据库"),
         (zip_of(&[("harness.db", &good_db), ("../evil.sh", b"x")]), "不认识的文件"),
         (zip_of(&[("harness.db", &good_db), ("uploads/../x.png", b"x")]), "不认识的文件"),
         (zip_of(&[("harness.db", b"garbage, not sqlite")]), "打不开"),
@@ -97,7 +97,7 @@ fn bad_archives_change_nothing() {
     // A backup without a builder would lock everyone out.
     let empty = std::env::temp_dir().join(format!("hc-nobody-{:016x}", rand::random::<u64>()));
     std::fs::create_dir_all(&empty).unwrap();
-    let nobody = App::new(store::open(empty.join("harness.db").to_str().unwrap()).unwrap(), empty, "http://127.0.0.1:4200".into(), "x".into());
+    let nobody = App::new(common::file_ledger(&empty), store::open(empty.join("harness.db").to_str().unwrap()).unwrap(), empty, "http://127.0.0.1:4200".into(), "x".into());
     let e = backup::restore_live(&app, &archive(&nobody)).unwrap_err();
     assert!(e.contains("没有管理员"), "{e}");
     assert_eq!(titles(&app), ["备份之前的笔记"], "the site is untouched");
@@ -166,9 +166,10 @@ async fn a_restore_brings_back_no_login() {
     assert_eq!(get_with(&app, "/admin", Some(&cookie)).await.0, axum::http::StatusCode::OK);
     // The backup is taken while they are logged in; they log out; the backup comes back.
     let bytes = archive(&app);
-    app.conn().execute("DELETE FROM admin_sessions", []).unwrap();
+    app.ledger().conn().execute("DELETE FROM admin_sessions", []).unwrap();
     backup::restore_live(&app, &bytes).unwrap();
     assert_ne!(get_with(&app, "/admin", Some(&cookie)).await.0, axum::http::StatusCode::OK, "a session that was ended stays ended");
-    let left: i64 = app.conn().query_row("SELECT (SELECT count(*) FROM admin_sessions) + (SELECT count(*) FROM member_sessions) + (SELECT count(*) FROM known_devices) + (SELECT count(*) FROM preview_tokens)", [], |r| r.get(0)).unwrap();
-    assert_eq!(left, 0);
+    let ledger: i64 = app.ledger().conn().query_row("SELECT (SELECT count(*) FROM admin_sessions) + (SELECT count(*) FROM known_devices) + (SELECT count(*) FROM preview_tokens)", [], |r| r.get(0)).unwrap();
+    let site: i64 = app.conn().query_row("SELECT (SELECT count(*) FROM member_sessions) + (SELECT count(*) FROM known_devices)", [], |r| r.get(0)).unwrap();
+    assert_eq!((ledger, site), (0, 0));
 }

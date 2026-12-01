@@ -18,9 +18,27 @@ pub fn file_db() -> cms_harness::db::Connection {
     cms_harness::db::Connection::open(temp_dir().join("harness.db")).unwrap()
 }
 
-/// `db()` with the tables in it.
+/// `db()` with a system's tables in it.
 pub fn store() -> cms_harness::db::Connection {
     store::setup(db()).unwrap()
+}
+
+/// A ledger for one test, set up: always SQLite, in memory, or in a file of its own in `dir` when the test runs
+/// on a file (`HC_TEST_FILE`) or on Postgres (`HC_TEST_DATABASE_URL`), as a server keeps it beside the systems.
+pub fn ledger_in(dir: &std::path::Path) -> cms_harness::db::Connection {
+    let on_file = std::env::var("HC_TEST_FILE").is_ok() || std::env::var("HC_TEST_DATABASE_URL").is_ok();
+    let conn = if on_file { cms_harness::db::Connection::open(dir.join("ledger.db")).unwrap() } else { cms_harness::db::Connection::open_in_memory().unwrap() };
+    store::setup_ledger(conn).unwrap()
+}
+
+/// The ledger in a file in `dir`, as a server keeps it (`store::ledger_file`): for what needs one (a restore).
+pub fn file_ledger(dir: &std::path::Path) -> cms_harness::db::Connection {
+    store::open_ledger(&cms_harness::store::ledger_file(dir).to_string_lossy()).unwrap()
+}
+
+/// `ledger_in` a folder of its own.
+pub fn ledger() -> cms_harness::db::Connection {
+    ledger_in(&temp_dir())
 }
 
 fn temp_dir() -> std::path::PathBuf {
@@ -32,21 +50,27 @@ fn temp_dir() -> std::path::PathBuf {
 /// An app at its own public address (`https://example.com`).
 #[allow(dead_code)]
 pub fn app_at(origin: &str) -> Shared {
-    App::new(store::setup(db()).unwrap(), temp_dir(), origin.into(), "测试站".into())
+    let dir = temp_dir();
+    App::new(ledger_in(&dir), store::setup(db()).unwrap(), dir, origin.into(), "测试站".into())
 }
 
+/// An app whose system `site` is `conn` (set up here), with a ledger of its own beside it: the two are different
+/// databases, as on a server.
 pub fn app_on(conn: cms_harness::db::Connection) -> Shared {
-    App::new(store::setup(conn).unwrap(), temp_dir(), "http://127.0.0.1:4200".into(), "测试站".into())
+    let dir = temp_dir();
+    App::new(ledger_in(&dir), store::setup(conn).unwrap(), dir, "http://127.0.0.1:4200".into(), "测试站".into())
 }
 
 pub fn app() -> Shared {
     app_on(db())
 }
 
-/// `app()` on a database more than one connection can open, so its reads go through the readers: Postgres when
-/// `HC_TEST_DATABASE_URL` is set, else a SQLite file.
+/// `app()` on databases more than one connection can open, so its reads go through the readers: Postgres when
+/// `HC_TEST_DATABASE_URL` is set, else a SQLite file; the ledger in a file.
 pub fn pooled_app() -> Shared {
-    app_on(if std::env::var("HC_TEST_DATABASE_URL").is_ok() { db() } else { file_db() })
+    let dir = temp_dir();
+    let site = if std::env::var("HC_TEST_DATABASE_URL").is_ok() { db() } else { file_db() };
+    App::new(file_ledger(&dir), store::setup(site).unwrap(), dir, "http://127.0.0.1:4200".into(), "测试站".into())
 }
 
 /// A writer of its own on the database `app` is on, as another server on it has one: `None` for a database in
@@ -66,6 +90,12 @@ pub fn another_server(app: &Shared) -> Option<cms_harness::db::Connection> {
         }
     };
     Some(cms_harness::store::open(&target).unwrap())
+}
+
+/// The ledger `app` is on, opened again as another server would: `None` for one in memory.
+pub fn another_ledger(app: &Shared) -> Option<cms_harness::db::Connection> {
+    let path = app.ledger().conn().path().map(String::from)?;
+    (!path.is_empty()).then(|| cms_harness::store::open_ledger(&path).unwrap())
 }
 
 use cms_harness::auth::{Actor, Scope};
@@ -137,7 +167,7 @@ pub async fn post_json(app: &Shared, path: &str, key: Option<&str>, body: Value)
 }
 
 pub fn key(app: &Shared, scopes: &[Scope]) -> String {
-    cms_harness::auth::create_key(&app.conn(), "test", scopes).unwrap()
+    cms_harness::auth::create_key(&app.ledger().conn(), "test", scopes).unwrap()
 }
 
 pub async fn post_raw(app: &Shared, path: &str, key: Option<&str>, body: &str) -> (StatusCode, Value) {
@@ -167,16 +197,16 @@ pub async fn admin_session(app: &Shared, role: &str) -> (String, String) {
     let email = format!("{role}@test");
     // The first account an environment gets is its top admin, an admin whatever role is asked: an editor comes
     // after one.
-    if role == "editor" && app.conn().query_row("SELECT count(*) FROM admins", [], |r| r.get::<_, i64>(0)).unwrap() == 0 {
-        cms_harness::auth::create_admin(&app.conn(), "top@test", "builder", Some("secret-pass")).unwrap();
+    if role == "editor" && app.ledger().conn().query_row("SELECT count(*) FROM admins", [], |r| r.get::<_, i64>(0)).unwrap() == 0 {
+        cms_harness::auth::create_admin(&app.ledger().conn(), "top@test", "builder", Some("secret-pass")).unwrap();
     }
-    cms_harness::auth::create_admin(&app.conn(), &email, role, Some("secret-pass")).unwrap();
+    cms_harness::auth::create_admin(&app.ledger().conn(), &email, role, Some("secret-pass")).unwrap();
     let (status, headers, body) = post_form(app, "/admin/login", None, &[("email", &email), ("password", "secret-pass")]).await;
     assert_eq!(status, StatusCode::SEE_OTHER, "login failed: {body}");
     let cookie = headers[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
     let mut h = HeaderMap::new();
     h.insert(header::COOKIE, cookie.parse().unwrap());
-    let csrf = cms_harness::web::session::from_cookie(&app.conn(), &h).unwrap().csrf;
+    let csrf = cms_harness::web::session::from_cookie(&app.ledger().conn(), &h).unwrap().csrf;
     (cookie, csrf)
 }
 

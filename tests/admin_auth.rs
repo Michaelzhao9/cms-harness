@@ -20,7 +20,7 @@ fn cookie_pair(h: &HeaderMap) -> String {
 #[tokio::test]
 async fn login_sets_a_strict_http_only_cookie_and_redirects() {
     let app = app();
-    auth::create_admin(&app.conn(), "a@test", "builder", Some("secret-pass")).unwrap();
+    auth::create_admin(&app.ledger().conn(), "a@test", "builder", Some("secret-pass")).unwrap();
     let (status, h, _) = login(&app, "a@test", "secret-pass").await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(location(&h), "/admin");
@@ -31,7 +31,7 @@ async fn login_sets_a_strict_http_only_cookie_and_redirects() {
     // Only the hash of the token is stored.
     let token = cookie_pair(&h)["hc_admin=".len()..].to_string();
     assert_eq!(token.len(), 64);
-    let stored: String = app.conn().query_row("SELECT token_hash FROM admin_sessions", [], |r| r.get(0)).unwrap();
+    let stored: String = app.ledger().conn().query_row("SELECT token_hash FROM admin_sessions", [], |r| r.get(0)).unwrap();
     assert_ne!(stored, token);
     let (status, _, body) = get_with(&app, "/admin", Some(&cookie_pair(&h))).await;
     assert_eq!(status, StatusCode::OK);
@@ -42,9 +42,9 @@ async fn login_sets_a_strict_http_only_cookie_and_redirects() {
 async fn https_origin_adds_secure_and_hsts() {
     let dir = std::env::temp_dir().join(format!("cms-harness-test-https-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let app = App::new(common::store(), dir, "https://cms.example".into(), "站".into());
+    let app = App::new(common::ledger_in(&dir), common::store(), dir, "https://cms.example".into(), "站".into());
     assert!(app.secure_cookies);
-    auth::create_admin(&app.conn(), "a@test", "builder", Some("secret-pass")).unwrap();
+    auth::create_admin(&app.ledger().conn(), "a@test", "builder", Some("secret-pass")).unwrap();
     let (status, h, _) = login(&app, "a@test", "secret-pass").await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert!(h[header::SET_COOKIE].to_str().unwrap().contains("; Secure"));
@@ -58,7 +58,7 @@ async fn https_origin_adds_secure_and_hsts() {
 #[tokio::test]
 async fn wrong_password_and_unknown_email_look_the_same() {
     let app = app();
-    auth::create_admin(&app.conn(), "a@test", "builder", Some("secret-pass")).unwrap();
+    auth::create_admin(&app.ledger().conn(), "a@test", "builder", Some("secret-pass")).unwrap();
     let (s1, _, wrong) = login(&app, "a@test", "nope").await;
     let (s2, _, unknown) = login(&app, "nobody@test", "nope").await;
     assert_eq!((s1, s2), (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED));
@@ -69,7 +69,7 @@ async fn wrong_password_and_unknown_email_look_the_same() {
 #[tokio::test]
 async fn five_failures_lock_the_address_for_fifteen_minutes() {
     let app = app();
-    auth::create_admin(&app.conn(), "a@test", "builder", Some("secret-pass")).unwrap();
+    auth::create_admin(&app.ledger().conn(), "a@test", "builder", Some("secret-pass")).unwrap();
     for _ in 0..5 {
         assert_eq!(login(&app, "a@test", "nope").await.0, StatusCode::UNAUTHORIZED);
     }
@@ -78,13 +78,13 @@ async fn five_failures_lock_the_address_for_fifteen_minutes() {
     assert!(h.get(header::SET_COOKIE).is_none());
     assert!(body.contains("15 分钟"), "{body}");
     // Attempts older than 15 minutes no longer count.
-    app.conn().execute("UPDATE login_attempts SET at = datetime('now', '-16 minutes')", []).unwrap();
+    app.ledger().conn().execute("UPDATE login_attempts SET at = datetime('now', '-16 minutes')", []).unwrap();
     assert_eq!(login(&app, "a@test", "secret-pass").await.0, StatusCode::SEE_OTHER);
 }
 
 #[test]
 fn the_client_key_is_what_is_locked_and_success_takes_back_only_its_own_try() {
-    let conn = common::store();
+    let conn = common::ledger();
     auth::create_admin(&conn, "a@test", "builder", Some("secret-pass")).unwrap();
     auth::create_admin(&conn, "b@test", "builder", Some("secret-pass")).unwrap();
     for _ in 0..4 {
@@ -131,9 +131,9 @@ async fn admin_pages_need_a_session() {
 async fn expired_sessions_are_absent_and_deleted() {
     let app = app();
     let s = admin_session(&app, "builder").await;
-    app.conn().execute("UPDATE admin_sessions SET expires_at = datetime('now', '-1 minute')", []).unwrap();
+    app.ledger().conn().execute("UPDATE admin_sessions SET expires_at = datetime('now', '-1 minute')", []).unwrap();
     assert_eq!(get_with(&app, "/admin", Some(&s.0)).await.0, StatusCode::SEE_OTHER);
-    let left: i64 = app.conn().query_row("SELECT count(*) FROM admin_sessions", [], |r| r.get(0)).unwrap();
+    let left: i64 = app.ledger().conn().query_row("SELECT count(*) FROM admin_sessions", [], |r| r.get(0)).unwrap();
     assert_eq!(left, 0);
 }
 
@@ -199,8 +199,8 @@ async fn security_headers_are_on_every_response() {
 #[tokio::test]
 async fn emails_are_case_insensitive() {
     let app = app();
-    auth::create_admin(&app.conn(), "  A@Example.com ", "builder", Some("secret-pass")).unwrap();
-    let stored: String = app.conn().query_row("SELECT email FROM admins", [], |r| r.get(0)).unwrap();
+    auth::create_admin(&app.ledger().conn(), "  A@Example.com ", "builder", Some("secret-pass")).unwrap();
+    let stored: String = app.ledger().conn().query_row("SELECT email FROM admins", [], |r| r.get(0)).unwrap();
     assert_eq!(stored, "a@example.com");
     assert_eq!(login(&app, "a@example.com", "secret-pass").await.0, StatusCode::SEE_OTHER);
     assert_eq!(login(&app, " A@EXAMPLE.COM", "secret-pass").await.0, StatusCode::SEE_OTHER);
@@ -209,13 +209,13 @@ async fn emails_are_case_insensitive() {
 #[tokio::test]
 async fn old_mixed_case_admins_still_log_in_and_reset() {
     let app = app();
-    app.conn().execute("INSERT INTO admins(email, password_hash, role) VALUES('Old@Example.com', ?1, 'builder')", [auth::hash_password("old-pass")]).unwrap();
+    app.ledger().conn().execute("INSERT INTO admins(email, password_hash, role) VALUES('Old@Example.com', ?1, 'builder')", [auth::hash_password("old-pass")]).unwrap();
     let (_, h, _) = login(&app, "old@example.com", "old-pass").await;
     let old_session = cookie_pair(&h);
     assert_eq!(get_with(&app, "/admin", Some(&old_session)).await.0, StatusCode::OK);
     // Resetting the password updates that row instead of adding a second admin.
-    auth::create_admin(&app.conn(), "OLD@example.com", "editor", Some("new-pass")).unwrap();
-    let count: i64 = app.conn().query_row("SELECT count(*) FROM admins", [], |r| r.get(0)).unwrap();
+    auth::create_admin(&app.ledger().conn(), "OLD@example.com", "editor", Some("new-pass")).unwrap();
+    let count: i64 = app.ledger().conn().query_row("SELECT count(*) FROM admins", [], |r| r.get(0)).unwrap();
     assert_eq!(count, 1);
     assert_eq!(get_with(&app, "/admin", Some(&old_session)).await.0, StatusCode::SEE_OTHER, "a reset ends the sessions");
     assert_eq!(login(&app, "old@example.com", "old-pass").await.0, StatusCode::UNAUTHORIZED);
@@ -231,14 +231,14 @@ async fn changing_the_password_ends_other_sessions() {
     let user = {
         let mut hm = HeaderMap::new();
         hm.insert(header::COOKIE, kept.0.parse().unwrap());
-        session::from_cookie(&app.conn(), &hm).unwrap()
+        session::from_cookie(&app.ledger().conn(), &hm).unwrap()
     };
     assert_eq!(user.actor().name, "builder@test");
     assert!(user.actor().admin);
-    assert!(session::change_password(&app.conn(), user.id, "wrong", "brand-new-pass", &user.token_hash).is_err());
-    assert!(session::change_password(&app.conn(), user.id, "secret-pass", "short", &user.token_hash).is_err());
+    assert!(session::change_password(&app.ledger().conn(), user.id, "wrong", "brand-new-pass", &user.token_hash).is_err());
+    assert!(session::change_password(&app.ledger().conn(), user.id, "secret-pass", "short", &user.token_hash).is_err());
     assert_eq!(get_with(&app, "/admin", Some(&other)).await.0, StatusCode::OK, "a failed change ends nothing");
-    session::change_password(&app.conn(), user.id, "secret-pass", "brand-new-pass", &user.token_hash).unwrap();
+    session::change_password(&app.ledger().conn(), user.id, "secret-pass", "brand-new-pass", &user.token_hash).unwrap();
     assert_eq!(get_with(&app, "/admin", Some(&other)).await.0, StatusCode::SEE_OTHER);
     assert_eq!(get_with(&app, "/admin", Some(&kept.0)).await.0, StatusCode::OK);
     assert_eq!(login(&app, "builder@test", "secret-pass").await.0, StatusCode::UNAUTHORIZED);
@@ -247,7 +247,7 @@ async fn changing_the_password_ends_other_sessions() {
 
 #[test]
 fn csrf_check_compares_the_whole_token() {
-    let conn = common::store();
+    let conn = common::ledger();
     auth::create_admin(&conn, "a@test", "builder", Some("secret-pass")).unwrap();
     let token = session::login(&conn, "a@test", "secret-pass", "unknown").unwrap();
     let mut h = HeaderMap::new();
@@ -277,7 +277,7 @@ async fn a_planted_cookie_with_the_same_name_does_not_log_the_admin_out() {
     let (cookie, _) = admin_session(&app, "builder").await;
     let mut h = axum::http::HeaderMap::new();
     h.insert(axum::http::header::COOKIE, format!("hc_admin=planted; {cookie}").parse().unwrap());
-    assert!(cms_harness::web::session::from_cookie(&app.conn(), &h).is_some());
+    assert!(cms_harness::web::session::from_cookie(&app.ledger().conn(), &h).is_some());
 }
 
 #[tokio::test]
@@ -300,13 +300,13 @@ async fn the_old_password_is_not_there_to_guess_at() {
     let user = {
         let mut hm = HeaderMap::new();
         hm.insert(header::COOKIE, cookie.parse().unwrap());
-        session::from_cookie(&app.conn(), &hm).unwrap()
+        session::from_cookie(&app.ledger().conn(), &hm).unwrap()
     };
     for _ in 0..5 {
-        assert!(session::change_password(&app.conn(), user.id, "a-guess", "brand-new-pass", &user.token_hash).unwrap_err().contains("原密码不正确"));
+        assert!(session::change_password(&app.ledger().conn(), user.id, "a-guess", "brand-new-pass", &user.token_hash).unwrap_err().contains("原密码不正确"));
     }
     // Whoever holds a stolen session gets five tries, then none, the right one included.
-    let e = session::change_password(&app.conn(), user.id, "secret-pass", "brand-new-pass", &user.token_hash).unwrap_err();
+    let e = session::change_password(&app.ledger().conn(), user.id, "secret-pass", "brand-new-pass", &user.token_hash).unwrap_err();
     assert!(e.contains("太多次"), "{e}");
     assert_eq!(login(&app, "builder@test", "secret-pass").await.0, StatusCode::SEE_OTHER, "and logging in is not held up by it");
 }

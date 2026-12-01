@@ -107,8 +107,8 @@ pub const DIRECT_PREF: &str = "publish";
 /// Whether this admin turned on "publish directly when the chat is done" for their account. Read from the account
 /// itself each time a publish is decided, so turning it off holds at once, and so that nothing laid over the
 /// account's preferences for one session can stand in for it.
-pub fn publishes_directly(conn: &Connection, admin_id: i64) -> bool {
-    conn.query_row("SELECT prefs FROM admins WHERE id = ?1", [admin_id], |r| r.get::<_, String>(0))
+pub fn publishes_directly(ledger: &Connection, admin_id: i64) -> bool {
+    ledger.query_row("SELECT prefs FROM admins WHERE id = ?1", [admin_id], |r| r.get::<_, String>(0))
         .ok()
         .and_then(|p| serde_json::from_str::<Value>(&p).ok())
         .is_some_and(|p| p[DIRECT_PREF] == "direct")
@@ -993,7 +993,7 @@ fn system_prompt(app: &Shared, actor: &Actor) -> (String, bool) {
         .flatten()
         .flatten()
         .and_then(|j| serde_json::from_str(&j).ok());
-    let skills = crate::skills::enabled(&conn);
+    let skills = crate::skills::enabled(&app.ledger().read());
     let langs = crate::langs::load(&conn, true);
     drop(conn);
     let mut out = String::from(RULES);
@@ -1281,7 +1281,7 @@ async fn run_tool(turn: &Turn<'_>, tool_id: &str, name: &str, input: &Value) -> 
     let mut source = None;
     let web = if name == crate::websearch::WEB_SEARCH || name == crate::websearch::FETCH_PAGE {
         let a2 = app.clone();
-        let cfg = blocking(move || crate::websearch::active(&a2.conn())).await;
+        let cfg = blocking(move || crate::websearch::active(&a2.ledger().read())).await;
         Some(match (cfg, name) {
             (None, _) => Err("联网搜索已经关掉了。".to_string()),
             (Some(c), crate::websearch::WEB_SEARCH) => {
@@ -1307,8 +1307,8 @@ async fn run_tool(turn: &Turn<'_>, tool_id: &str, name: &str, input: &Value) -> 
     let result = if let Some(r) = web { r } else {
         let (result, from) = blocking(move || {
             let result = match n.as_str() {
-                USE_SKILL => crate::skills::read(&a.conn(), i["name"].as_str().unwrap_or(""), "SKILL.md"),
-                READ_SKILL_FILE => crate::skills::read(&a.conn(), i["name"].as_str().unwrap_or(""), i["path"].as_str().unwrap_or("")),
+                USE_SKILL => crate::skills::read(&a.ledger().read(), i["name"].as_str().unwrap_or(""), "SKILL.md"),
+                READ_SKILL_FILE => crate::skills::read(&a.ledger().read(), i["name"].as_str().unwrap_or(""), i["path"].as_str().unwrap_or("")),
                 _ => tools::call(&a, &act, &n, i.clone()),
             };
             let from = brought(&a, &n, &i, &result);
@@ -1400,19 +1400,19 @@ async fn publish_step(turn: &Turn<'_>, origin: &str, preset: Option<&Approval>, 
         let conn = a.conn();
         let t = crate::changes::expand(&conn, &act, &t)?;
         // The account's own setting counts for the admin at the chat, and only for one who may publish at all.
-        let basis = basis.or_else(|| admin.filter(|id| act.can(Scope::Publish) && publishes_directly(&conn, *id)).map(|_| "管理员在设置里打开了「对话做完直接发布」".to_string()));
+        let basis = basis.or_else(|| admin.filter(|id| act.can(Scope::Publish) && publishes_directly(&a.ledger().read(), *id)).map(|_| "管理员在设置里打开了「对话做完直接发布」".to_string()));
         let Some(basis) = basis else {
-            return crate::requests::create(&conn, &act, &t, &n, &o).map(|rid| Card::Request { id: rid, targets: t, note: n, outside: vec![], others: false });
+            return crate::requests::create(&conn, &a.ledger().read(), &act, &t, &n, &o).map(|rid| Card::Request { id: rid, targets: t, note: n, outside: vec![], others: false });
         };
         // What was agreed to beforehand is this conversation's own work, done before any text from outside came in.
         let now = waiting(&conn)?;
         let others = !t.iter().all(|x| now.get(x).is_some_and(|(word, _)| conv.mine.get(x) == Some(word)));
         let outside = if left_waiting(&a, &conn) && conv.outside.is_empty() { vec![LEFT.to_string()] } else { conv.outside.clone() };
         if others || !outside.is_empty() {
-            return crate::requests::create(&conn, &act, &t, &n, &o).map(|rid| Card::Request { id: rid, targets: t, note: n, outside, others });
+            return crate::requests::create(&conn, &a.ledger().read(), &act, &t, &n, &o).map(|rid| Card::Request { id: rid, targets: t, note: n, outside, others });
         }
         let list = t.iter().map(|x| crate::changes::Target::parse(x)).collect::<Result<Vec<_>, _>>()?;
-        let release = crate::changes::publish(&conn, &act, Some(&list), &format!("已提前批准（依据：{basis}）：{n}"))?;
+        let release = crate::changes::publish(&conn, &a.ledger().read(), &act, Some(&list), &format!("已提前批准（依据：{basis}）：{n}"))?;
         Ok(Card::Published { release: release.id, targets: release.published, basis, undone: None })
     })
     .await;
@@ -1484,7 +1484,7 @@ async fn run(app: Shared, token: String, id: u64, actor: Actor, model: Arc<dyn c
     // Web search, when a builder turned it on: the tools, and how to treat what they bring back.
     let web = {
         let a = app.clone();
-        blocking(move || crate::websearch::active(&a.conn())).await
+        blocking(move || crate::websearch::active(&a.ledger().read())).await
     };
     if web.is_some() {
         tools_list.extend(crate::websearch::tool_defs());

@@ -49,7 +49,7 @@ fn script(app: &Shared, replies: Vec<Reply>) -> Arc<Scripted> {
 
 /// An admin of `role` and a connection of theirs whose paired person is `5`.
 fn connected(app: &Shared, role: &str) -> i64 {
-    let conn = app.conn();
+    let conn = app.ledger().conn();
     cms_harness::auth::create_admin(&conn, &format!("{role}@test"), role, Some("secret-pass")).unwrap();
     let admin: i64 = conn.query_row("SELECT id FROM admins WHERE email = ?1", [format!("{role}@test")], |r| r.get(0)).unwrap();
     link::create(&conn, Kind::Telegram, admin, "5", &json!({ "token": "42:secret-token" })).unwrap()
@@ -139,48 +139,48 @@ async fn a_question_is_put_with_its_options_and_a_number_answers_it() {
 async fn a_connection_speaks_only_for_an_admin_who_is_still_there_and_keeps_its_secret_sealed() {
     let app = app();
     let id = connected(&app, "editor");
-    let c = link::get(&app.conn(), id).unwrap();
+    let c = link::get(&app.ledger().conn(), id).unwrap();
     assert_eq!((c.kind, c.peer.as_str(), c.state.as_str()), (Kind::Telegram, "5", "on"));
     assert_eq!(c.secret().unwrap()["token"], "42:secret-token");
-    let raw: String = app.conn().query_row("SELECT sealed FROM connections WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+    let raw: String = app.ledger().conn().query_row("SELECT sealed FROM connections WHERE id = ?1", [id], |r| r.get(0)).unwrap();
     assert!(!raw.contains("secret-token"), "not readable in the database");
     // The admin is removed: the connection does nothing for anyone.
-    app.conn().execute("DELETE FROM admins WHERE id = ?1", [c.admin_id]).unwrap();
+    app.ledger().conn().execute("DELETE FROM admins WHERE id = ?1", [c.admin_id]).unwrap();
     script(&app, vec![done("不该说到这里")]);
     assert!(says(&app, id, "加一条新闻").await[0].text.contains("账号已经不在了"));
     assert!(link::decide(&app, id, "yes:1").await.contains("已经断开"));
-    assert!(link::get(&app.conn(), id).is_none(), "the connection went with the account");
+    assert!(link::get(&app.ledger().conn(), id).is_none(), "the connection went with the account");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_ends_with_its_admin_and_with_the_old_password() {
     let app = app();
     let id = connected(&app, "builder");
-    let admin = link::get(&app.conn(), id).unwrap().admin_id;
+    let admin = link::get(&app.ledger().conn(), id).unwrap().admin_id;
     // Paired again, by whichever admin there is now.
     let again = |app: &Shared| {
-        let conn = app.conn();
+        let conn = app.ledger().conn();
         let admin: i64 = conn.query_row("SELECT max(id) FROM admins", [], |r| r.get(0)).unwrap();
         link::create(&conn, Kind::Telegram, admin, "5", &json!({ "token": "42:secret-token" })).unwrap()
     };
     // A reset: whoever had the old password may have paired a chat app of their own.
-    cms_harness::auth::create_admin(&app.conn(), "builder@test", "builder", Some("another-pass")).unwrap();
-    assert!(link::get(&app.conn(), id).is_none(), "a reset ends it, like the account's sessions");
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("another-pass")).unwrap();
+    assert!(link::get(&app.ledger().conn(), id).is_none(), "a reset ends it, like the account's sessions");
     // The admin's own change of password.
     let id = again(&app);
-    cms_harness::web::session::change_password(&app.conn(), admin, "another-pass", "a-third-pass", "").unwrap();
-    assert!(link::get(&app.conn(), id).is_none(), "a new password ends it");
+    cms_harness::web::session::change_password(&app.ledger().conn(), admin, "another-pass", "a-third-pass", "").unwrap();
+    assert!(link::get(&app.ledger().conn(), id).is_none(), "a new password ends it");
     // The account removed, and the next one made: SQLite gives it the same number (Postgres the next), and the
     // phone that was paired with the old account must not speak as the new one.
     let id = again(&app);
-    app.conn().execute("DELETE FROM admins WHERE id = ?1", [admin]).unwrap();
-    cms_harness::auth::create_admin(&app.conn(), "next@test", "builder", Some("secret-pass")).unwrap();
+    app.ledger().conn().execute("DELETE FROM admins WHERE id = ?1", [admin]).unwrap();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "next@test", "builder", Some("secret-pass")).unwrap();
     script(&app, vec![done("不该说到这里")]);
     assert!(says(&app, id, "加一条新闻").await[0].text.contains("账号已经不在了"));
-    assert!(link::list(&app.conn()).unwrap().is_empty());
+    assert!(link::list(&app.ledger().conn()).unwrap().is_empty());
     // A database made before the row was tied to its admin does not drop it by itself: making an admin does.
     let id = again(&app);
-    let conn = app.conn();
+    let conn = app.ledger().conn();
     let next: i64 = conn.query_row("SELECT max(id) FROM admins", [], |r| r.get(0)).unwrap();
     if conn.engine() == cms_harness::db::Engine::Postgres {
         conn.execute_batch("ALTER TABLE connections DROP CONSTRAINT connections_admin_id_fkey;").unwrap();
@@ -196,11 +196,11 @@ async fn a_connection_ends_with_its_admin_and_with_the_old_password() {
     drop(conn);
     // Ended from the admin's pages: the worker and the conversation go with the row.
     let id = again(&app);
-    let conn = app.conn();
+    let conn = app.ledger().conn();
     let third: i64 = conn.query_row("SELECT max(id) FROM admins", [], |r| r.get(0)).unwrap();
     link::end(&app, &conn, &link::of_admin(&conn, third));
     drop(conn);
-    assert!(link::get(&app.conn(), id).is_none());
+    assert!(link::get(&app.ledger().conn(), id).is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -281,11 +281,11 @@ async fn a_telegram_bot_pairs_by_its_link_once_and_then_hears_only_that_person()
     let app = app();
     let m = script(&app, vec![done("你好，我在。想改什么？")]);
     let admin: i64 = {
-        let conn = app.conn();
+        let conn = app.ledger().conn();
         cms_harness::auth::create_admin(&conn, "builder@test", "builder", Some("secret-pass")).unwrap();
         conn.query_row("SELECT id FROM admins WHERE email = 'builder@test'", [], |r| r.get(0)).unwrap()
     };
-    let id = link::create(&app.conn(), Kind::Telegram, admin, "", &json!({ "token": "42:secret-token", "pair": "s3cret_-", "offset": 0 })).unwrap();
+    let id = link::create(&app.ledger().conn(), Kind::Telegram, admin, "", &json!({ "token": "42:secret-token", "pair": "s3cret_-", "offset": 0 })).unwrap();
     let message = |n: i64, from: i64, text: &str| json!([{ "update_id": n, "message": { "chat": { "id": from, "type": "private" }, "from": { "id": from }, "text": text } }]);
     s.lock().unwrap().updates.extend([
         message(1, 99, "/start guessed"),
@@ -303,7 +303,7 @@ async fn a_telegram_bot_pairs_by_its_link_once_and_then_hears_only_that_person()
     assert!(to(99)[0].contains("还没有配对"));
     assert!(to(5)[0].contains("连上了") && to(5)[1].contains("你好，我在"), "{:?}", to(5));
     assert_eq!(*m.heard.lock().unwrap(), ["在吗 <b>"], "only the paired person reaches the assistant");
-    let c = link::get(&app.conn(), id).unwrap();
+    let c = link::get(&app.ledger().conn(), id).unwrap();
     assert_eq!(c.peer, "5");
     let secret = c.secret().unwrap();
     assert!(secret["pair"].is_null() && secret["offset"] == 7, "the link pairs once, and what was read is not read again: {secret}");

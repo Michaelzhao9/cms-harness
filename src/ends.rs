@@ -184,29 +184,23 @@ const TAKEN: [&str; 6] = ["admin", "api", "uploads", "mcp", "account", "sitemap"
 /// surfaces on subdomains: every live surface answers at its own name under the site's host (`teacher.example.com`), the site at
 /// the host itself. `HC_END_SUBDOMAINS` decides when set, else what Settings → Address saved.
 pub fn on_subdomains(app: &crate::App) -> bool {
+    let ledger = app.ledger();
     match app.env_end_subdomains.get() {
         Some(on) => *on,
-        None => app.end_subdomains.get(app.cache.writes(), || saved_subdomains(&app.read())).is_some_and(|(on, _)| on),
+        // As this server last read it, never before the ledger's own last write (as `App::admin_address`).
+        None => app.end_subdomains.get(ledger.cache.writes(), || saved_subdomains(&ledger.read())).is_some_and(|(on, _)| on),
     }
 }
 
-/// `on_subdomains` for a caller already holding a connection: asked on that one, never on another.
-pub fn on_subdomains_in(app: &crate::App, conn: &Connection) -> bool {
-    match app.env_end_subdomains.get() {
-        Some(on) => *on,
-        None => app.end_subdomains.get(app.cache.writes(), || saved_subdomains(conn)).is_some_and(|(on, _)| on),
-    }
+/// What Settings → Address saved, in the ledger; `None` when it could not be read.
+pub fn saved_subdomains(ledger: &Connection) -> Option<bool> {
+    ledger.query_row("SELECT value FROM site_settings WHERE key = 'end_subdomains'", [], |r| r.get::<_, String>(0)).optional().ok().map(|v| v.as_deref() == Some("1"))
 }
 
-/// What Settings → Address saved; `None` when it could not be read.
-pub fn saved_subdomains(conn: &Connection) -> Option<bool> {
-    conn.query_row("SELECT value FROM site_settings WHERE key = 'end_subdomains'", [], |r| r.get::<_, String>(0)).optional().ok().map(|v| v.as_deref() == Some("1"))
-}
-
-pub fn save_subdomains(conn: &Connection, on: bool) -> Result<(), String> {
+pub fn save_subdomains(ledger: &Connection, on: bool) -> Result<(), String> {
     let done = match on {
-        true => conn.execute("INSERT INTO site_settings(key, value) VALUES('end_subdomains', '1') ON CONFLICT(key) DO UPDATE SET value = '1'", []),
-        false => conn.execute("DELETE FROM site_settings WHERE key = 'end_subdomains'", []),
+        true => ledger.execute("INSERT INTO site_settings(key, value) VALUES('end_subdomains', '1') ON CONFLICT(key) DO UPDATE SET value = '1'", []),
+        false => ledger.execute("DELETE FROM site_settings WHERE key = 'end_subdomains'", []),
     };
     done.map(drop).map_err(|e| format!("保存网址设置失败：{e}"))
 }
@@ -220,8 +214,8 @@ pub fn origin_of(app: &crate::App, name: &str) -> String {
 }
 
 /// Where surface `name` opens: its own subdomain under surfaces on subdomains, else its folder on the site.
-pub fn url(app: &crate::App, conn: &Connection, name: &str) -> String {
-    if on_subdomains_in(app, conn) { format!("{}/", origin_of(app, name)) } else { format!("/{name}/") }
+pub fn url(app: &crate::App, name: &str) -> String {
+    if on_subdomains(app) { format!("{}/", origin_of(app, name)) } else { format!("/{name}/") }
 }
 
 /// The surface of the live site, or of the drafts (`preview`).

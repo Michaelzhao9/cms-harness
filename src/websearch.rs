@@ -59,8 +59,8 @@ fn key_owner(p: Provider) -> String {
 
 /// The saved settings, on or off. The key is the one an older version stored as it was, else the sealed one; without
 /// a key when that no longer opens (`services::LOST`).
-pub fn load(conn: &Connection) -> Option<Config> {
-    conn.query_row("SELECT provider, base_url, api_key, enabled, api_key_sealed FROM web_search WHERE id = 1", [], |r| {
+pub fn load(ledger: &Connection) -> Option<Config> {
+    ledger.query_row("SELECT provider, base_url, api_key, enabled, api_key_sealed FROM web_search WHERE id = 1", [], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, bool>(3)?, r.get::<_, Option<String>>(4)?))
     })
     .optional()
@@ -74,12 +74,12 @@ pub fn load(conn: &Connection) -> Option<Config> {
 }
 
 /// The settings when web search is on.
-pub fn active(conn: &Connection) -> Option<Config> {
-    load(conn).filter(|c| c.enabled)
+pub fn active(ledger: &Connection) -> Option<Config> {
+    load(ledger).filter(|c| c.enabled)
 }
 
 /// Saves the settings. An empty `key` keeps the saved one, unless the service changed. The key is stored sealed.
-pub fn save(conn: &Connection, provider: &str, base_url: &str, key: &str, enabled: bool) -> Result<(), String> {
+pub fn save(ledger: &Connection, provider: &str, base_url: &str, key: &str, enabled: bool) -> Result<(), String> {
     let p = Provider::parse(provider).ok_or("请选一个搜索服务：SearXNG、Brave 或 Tavily。")?;
     let base_url = base_url.trim().trim_end_matches('/');
     let base_url = match p {
@@ -87,7 +87,7 @@ pub fn save(conn: &Connection, provider: &str, base_url: &str, key: &str, enable
         Provider::Searxng if enabled || !base_url.is_empty() => return Err("SearXNG 要填它的网址，比如 http://127.0.0.1:8888。".into()),
         _ => None,
     };
-    let saved = load(conn);
+    let saved = load(ledger);
     let key = Some(key.trim().to_string())
         .filter(|k| !k.is_empty())
         .or_else(|| saved.filter(|s| s.provider == p).and_then(|s| s.api_key));
@@ -95,7 +95,7 @@ pub fn save(conn: &Connection, provider: &str, base_url: &str, key: &str, enable
         return Err(format!("{} 需要密钥。", name(p)));
     }
     let sealed = key.as_deref().map(|k| crate::services::seal_own(&key_owner(p), k)).transpose()?;
-    conn.execute(
+    ledger.execute(
         "INSERT INTO web_search(id, provider, base_url, api_key, enabled, api_key_sealed) VALUES (1, ?1, ?2, NULL, ?4, ?3)
          ON CONFLICT(id) DO UPDATE SET provider = ?1, base_url = ?2, api_key = NULL, enabled = ?4, api_key_sealed = ?3",
         params![p.code(), base_url, sealed, enabled],

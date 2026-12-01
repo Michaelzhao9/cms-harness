@@ -501,7 +501,7 @@ async fn a_site_at_a_public_address_answers_only_under_its_own_names() {
     assert_ne!(status(Some("teacher.example.com")).await, StatusCode::MISDIRECTED_REQUEST);
     // The admin's own address, once it has one.
     assert_eq!(status(Some("admin.example.net")).await, StatusCode::MISDIRECTED_REQUEST);
-    cms_harness::web::address::save(&app.conn(), Some("https://admin.example.net")).unwrap();
+    cms_harness::web::address::save(&app.ledger().conn(), Some("https://admin.example.net")).unwrap();
     assert_ne!(ask(&app, "/admin/login", Some("admin.example.net"), None).await.0, StatusCode::MISDIRECTED_REQUEST);
 
     // A site whose address is `www.` answers under the bare name too.
@@ -517,10 +517,11 @@ async fn a_site_at_a_public_address_answers_only_under_its_own_names() {
 
 /// Every stored value of the three tables that hold a secret, as one text.
 fn stored(app: &Shared) -> String {
-    let conn = app.conn();
     let mut all = String::new();
     for (table, columns) in [("llm_settings", "api_key, api_key_sealed"), ("web_search", "api_key, api_key_sealed"), ("hooks", "url, secret, url_sealed, secret_sealed")] {
         let n = columns.split(", ").count();
+        // The model's and web search's settings are the ledger's; the hooks, the site's.
+        let conn = if table == "hooks" { app.conn() } else { app.ledger().conn() };
         let mut st = conn.prepare(&format!("SELECT {columns} FROM {table}")).unwrap();
         let rows: Vec<String> = st.query_map([], |r| Ok((0..n).map(|i| r.get::<_, Option<String>>(i).unwrap().unwrap_or_default()).collect::<Vec<_>>().join(" | "))).unwrap().map(Result::unwrap).collect();
         all.push_str(&format!("{table}: {}\n", rows.join("\n")));
@@ -531,8 +532,8 @@ fn stored(app: &Shared) -> String {
 #[test]
 fn the_secrets_the_settings_save_are_sealed_and_what_an_older_version_stored_still_reads() {
     let app = app();
-    llm::save(&app.conn(), "deepseek", "", "deepseek-chat", Some("sk-model-secret")).unwrap();
-    websearch::save(&app.conn(), "brave", "", "brave-secret", true).unwrap();
+    llm::save(&app.ledger().conn(), "deepseek", "", "deepseek-chat", Some("sk-model-secret")).unwrap();
+    websearch::save(&app.ledger().conn(), "brave", "", "brave-secret", true).unwrap();
     hooks::add(&app.conn(), "https://hooks.example.com/in/abc123", "signing-secret", &["publish".to_string()]).unwrap();
     let at_rest = stored(&app);
     for plain in ["sk-model-secret", "brave-secret", "hooks.example.com", "abc123", "signing-secret"] {
@@ -540,60 +541,64 @@ fn the_secrets_the_settings_save_are_sealed_and_what_an_older_version_stored_sti
     }
     assert_eq!(at_rest.matches("v1:").count(), 4, "{at_rest}");
     // They read back as what was typed.
-    assert_eq!(llm::load_saved(&app.conn()).unwrap().unwrap().1.api_key.as_deref(), Some("sk-model-secret"));
-    assert_eq!(websearch::active(&app.conn()).unwrap().api_key.as_deref(), Some("brave-secret"));
+    assert_eq!(llm::load_saved(&app.ledger().conn()).unwrap().unwrap().1.api_key.as_deref(), Some("sk-model-secret"));
+    assert_eq!(websearch::active(&app.ledger().conn()).unwrap().api_key.as_deref(), Some("brave-secret"));
     let hook = &hooks::list(&app.conn())[0];
     assert_eq!((hook["host"].as_str(), hook["signed"].as_bool()), (Some("hooks.example.com"), Some(true)));
     // Saving again without typing the key keeps it, sealed for where it goes now.
-    let again = llm::save(&app.conn(), "deepseek", "", "deepseek-reasoner", None).unwrap();
+    let again = llm::save(&app.ledger().conn(), "deepseek", "", "deepseek-reasoner", None).unwrap();
     assert_eq!(again.api_key.as_deref(), Some("sk-model-secret"));
     assert!(!stored(&app).contains("sk-model-secret"));
 
     // What an older version wrote, as it was typed: read as it is, and sealed the next time it is saved.
     {
+        let ledger = app.ledger().conn();
+        ledger.execute("UPDATE llm_settings SET api_key = 'sk-from-before', api_key_sealed = NULL", []).unwrap();
+        ledger.execute("UPDATE web_search SET api_key = 'brave-from-before', api_key_sealed = NULL", []).unwrap();
+        drop(ledger);
         let conn = app.conn();
-        conn.execute("UPDATE llm_settings SET api_key = 'sk-from-before', api_key_sealed = NULL", []).unwrap();
-        conn.execute("UPDATE web_search SET api_key = 'brave-from-before', api_key_sealed = NULL", []).unwrap();
         conn.execute("INSERT INTO hooks(kind, url, secret, events) VALUES ('custom', 'https://before.example.com/hook', 'old-secret', '[\"publish\"]')", []).unwrap();
     }
-    assert_eq!(llm::load_saved(&app.conn()).unwrap().unwrap().1.api_key.as_deref(), Some("sk-from-before"));
-    assert_eq!(websearch::active(&app.conn()).unwrap().api_key.as_deref(), Some("brave-from-before"));
+    assert_eq!(llm::load_saved(&app.ledger().conn()).unwrap().unwrap().1.api_key.as_deref(), Some("sk-from-before"));
+    assert_eq!(websearch::active(&app.ledger().conn()).unwrap().api_key.as_deref(), Some("brave-from-before"));
     let hosts: Vec<String> = hooks::list(&app.conn()).iter().map(|h| h["host"].as_str().unwrap().to_string()).collect();
     assert_eq!(hosts, ["hooks.example.com", "before.example.com"]);
-    llm::save(&app.conn(), "deepseek", "", "deepseek-chat", None).unwrap();
-    websearch::save(&app.conn(), "brave", "", "", true).unwrap();
+    llm::save(&app.ledger().conn(), "deepseek", "", "deepseek-chat", None).unwrap();
+    websearch::save(&app.ledger().conn(), "brave", "", "", true).unwrap();
     let at_rest = stored(&app);
     assert!(!at_rest.contains("sk-from-before") && !at_rest.contains("brave-from-before"), "{at_rest}");
-    assert_eq!(llm::load_saved(&app.conn()).unwrap().unwrap().1.api_key.as_deref(), Some("sk-from-before"));
-    assert_eq!(websearch::active(&app.conn()).unwrap().api_key.as_deref(), Some("brave-from-before"));
+    assert_eq!(llm::load_saved(&app.ledger().conn()).unwrap().unwrap().1.api_key.as_deref(), Some("sk-from-before"));
+    assert_eq!(websearch::active(&app.ledger().conn()).unwrap().api_key.as_deref(), Some("brave-from-before"));
 }
 
 #[tokio::test]
 async fn a_database_moved_without_the_servers_key_asks_for_each_secret_again() {
     use base64::Engine;
     let app = app();
-    llm::save(&app.conn(), "deepseek", "", "deepseek-chat", Some("sk-model-secret")).unwrap();
-    websearch::save(&app.conn(), "brave", "", "brave-secret", true).unwrap();
+    llm::save(&app.ledger().conn(), "deepseek", "", "deepseek-chat", Some("sk-model-secret")).unwrap();
+    websearch::save(&app.ledger().conn(), "brave", "", "brave-secret", true).unwrap();
     let hook = hooks::add(&app.conn(), "https://hooks.example.com/in/abc123", "", &["publish".to_string()]).unwrap();
     // As another server's key sealed them: nothing here opens it.
     let theirs = format!("v1:{}", base64::engine::general_purpose::STANDARD.encode([7u8; 60]));
     {
+        let ledger = app.ledger().conn();
+        ledger.execute("UPDATE llm_settings SET api_key_sealed = ?1", [&theirs]).unwrap();
+        ledger.execute("UPDATE web_search SET api_key_sealed = ?1", [&theirs]).unwrap();
+        drop(ledger);
         let conn = app.conn();
-        conn.execute("UPDATE llm_settings SET api_key_sealed = ?1", [&theirs]).unwrap();
-        conn.execute("UPDATE web_search SET api_key_sealed = ?1", [&theirs]).unwrap();
         conn.execute("UPDATE hooks SET url_sealed = ?1", [&theirs]).unwrap();
     }
     // The chat model: its settings are there, the key is not, and saving without one says why.
-    let (preset, saved) = llm::load_saved(&app.conn()).unwrap().unwrap();
+    let (preset, saved) = llm::load_saved(&app.ledger().conn()).unwrap().unwrap();
     assert_eq!((preset.as_str(), saved.model.as_str(), saved.api_key), ("deepseek", "deepseek-chat", None));
-    let why = llm::save(&app.conn(), "deepseek", "", "deepseek-chat", None).unwrap_err();
+    let why = llm::save(&app.ledger().conn(), "deepseek", "", "deepseek-chat", None).unwrap_err();
     assert!(why.contains("secret.key") && why.contains("重新填"), "{why}");
     let english = |said: &str| cms_harness::i18n::tr(cms_harness::i18n::Lang::En, said).into_owned();
     assert!(english(&why).contains("Enter the key again"), "{}", english(&why));
-    llm::save(&app.conn(), "deepseek", "", "deepseek-chat", Some("sk-typed-again")).unwrap();
-    assert_eq!(llm::load_saved(&app.conn()).unwrap().unwrap().1.api_key.as_deref(), Some("sk-typed-again"));
+    llm::save(&app.ledger().conn(), "deepseek", "", "deepseek-chat", Some("sk-typed-again")).unwrap();
+    assert_eq!(llm::load_saved(&app.ledger().conn()).unwrap().unwrap().1.api_key.as_deref(), Some("sk-typed-again"));
     // Web search: still on, and a search says the key has to be entered again rather than asking the service without one.
-    let cfg = websearch::active(&app.conn()).unwrap();
+    let cfg = websearch::active(&app.ledger().conn()).unwrap();
     assert_eq!(cfg.api_key, None);
     let why = websearch::search(&cfg, "anything", 3).await.unwrap_err();
     assert!(why.contains("secret.key") && why.contains("重新填"), "{why}");

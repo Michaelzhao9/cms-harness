@@ -162,9 +162,9 @@ async fn a_platform_that_calls_in_is_connected_paired_heard_and_answered() {
     assert!(status == StatusCode::BAD_REQUEST && body.contains("飞书不认这组 App ID 和 App Secret") && !body.contains("wrong\""), "{status}");
     assert!(post_form(&app, "/admin/settings/channels/add", Some(&boss), &[("kind", "feishu"), ("app_id", "cli_1")]).await.2.contains("请填「App Secret」"));
     assert_eq!(post_form(&app, "/admin/settings/channels/add", Some(&boss), &[("kind", "nothing")]).await.0, StatusCode::BAD_REQUEST);
-    assert!(link::list(&app.conn()).unwrap().is_empty(), "nothing is kept of a refused one");
+    assert!(link::list(&app.ledger().conn()).unwrap().is_empty(), "nothing is kept of a refused one");
     assert_eq!(post_form(&app, "/admin/settings/channels/add", Some(&boss), &fields).await.0, StatusCode::SEE_OTHER);
-    let c = link::list(&app.conn()).unwrap().pop().unwrap();
+    let c = link::list(&app.ledger().conn()).unwrap().pop().unwrap();
     let secret = c.secret().unwrap();
     let (hook, code) = (secret["hook"].as_str().unwrap().to_string(), secret["pair"].as_str().unwrap().to_string());
     assert!(c.kind == Kind::Feishu && c.peer.is_empty() && hook.len() == 32 && code.len() == 16);
@@ -172,7 +172,7 @@ async fn a_platform_that_calls_in_is_connected_paired_heard_and_answered() {
     let shown = settings(boss.0.clone()).await;
     assert!(shown.contains(&url.replace('/', "&#x2f;")) && shown.contains(&code) && shown.contains("data-watch"), "the address and the code, to the admin whose it is");
     assert!(!shown.contains("fs-secret") && !shown.contains("fs-token") && !shown.contains("fs-encrypt"), "what was typed is not put back");
-    cms_harness::auth::create_admin(&app.conn(), "second@test", "builder", Some("secret-pass")).unwrap();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "second@test", "builder", Some("secret-pass")).unwrap();
     let (_, headers, _) = post_form(&app, "/admin/login", None, &[("email", "second@test"), ("password", "secret-pass")]).await;
     let theirs = settings(headers["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string()).await;
     assert!(theirs.contains("飞书") && !theirs.contains("builder@test") && !theirs.contains(&hook) && !theirs.contains(&code), "another builder sees that it exists, not whose it is or how to pair with it");
@@ -190,7 +190,7 @@ async fn a_platform_that_calls_in_is_connected_paired_heard_and_answered() {
     let mut forged = feishu_message("m0", "ou_boss", "p2p", &code);
     forged["header"]["token"] = json!("not-the-token");
     assert_eq!(calls_in(&app, &url, json_type, &[], feishu_wrapped(&forged)).await.0, StatusCode::UNAUTHORIZED);
-    assert!(link::get(&app.conn(), c.id).unwrap().peer.is_empty(), "a forged request pairs nobody");
+    assert!(link::get(&app.ledger().conn(), c.id).unwrap().peer.is_empty(), "a forged request pairs nobody");
 
     let now = card().await;
     assert!(now.contains(&code) && now.contains("data-watch") && !now.contains("name=\"app_secret\""), "the card moved on to the address and the code");
@@ -202,10 +202,10 @@ async fn a_platform_that_calls_in_is_connected_paired_heard_and_answered() {
     until("the stranger is told how to pair", async || !told("feishu", "ou_stranger").is_empty()).await;
     calls_in(&app, &url, json_type, &[], feishu_wrapped(&feishu_message("m3", "ou_boss", "group", &code))).await;
     calls_in(&app, &url, json_type, &[], feishu_wrapped(&feishu_message("m4", "ou_boss", "p2p", &format!(" {code} ")))).await;
-    until("the one who sent the code is paired", async || link::get(&app.conn(), c.id).unwrap().peer == "ou_boss").await;
+    until("the one who sent the code is paired", async || link::get(&app.ledger().conn(), c.id).unwrap().peer == "ou_boss").await;
     until("and told so", async || told("feishu", "ou_boss").iter().any(|m| m["content"].as_str().unwrap().contains("连上了"))).await;
     calls_in(&app, &url, json_type, &[], feishu_wrapped(&feishu_message("m5", "ou_stranger", "p2p", &code))).await;
-    assert!(link::get(&app.conn(), c.id).unwrap().secret().unwrap()["pair"].is_null(), "the code is used up");
+    assert!(link::get(&app.ledger().conn(), c.id).unwrap().secret().unwrap()["pair"].is_null(), "the code is used up");
     assert!(!settings(boss.0.clone()).await.contains(&hook), "paired: the address is no longer shown");
     assert!(card().await.contains("连上了") && !card().await.contains(&hook));
 
@@ -225,7 +225,7 @@ async fn a_platform_that_calls_in_is_connected_paired_heard_and_answered() {
     let slack_fields = [("kind", "slack"), ("bot_token", "xoxb-good"), ("signing_secret", "sl-signing")];
     assert!(post_form(&app, "/admin/settings/channels/add", Some(&boss), &[("kind", "slack"), ("bot_token", "xoxb-bad"), ("signing_secret", "sl-signing")]).await.2.contains("Slack 不认这个 Token"));
     assert_eq!(post_form(&app, "/admin/settings/channels/add", Some(&boss), &slack_fields).await.0, StatusCode::SEE_OTHER);
-    let s = link::list(&app.conn()).unwrap().into_iter().find(|c| c.kind == Kind::Slack).unwrap();
+    let s = link::list(&app.ledger().conn()).unwrap().into_iter().find(|c| c.kind == Kind::Slack).unwrap();
     let secret = s.secret().unwrap();
     assert_eq!(secret["bot_user"], "UBOT", "what the platform said of the bot is kept");
     let (url, code) = (format!("/_hc/chat/{}/{}", s.id, secret["hook"].as_str().unwrap()), secret["pair"].as_str().unwrap().to_string());
@@ -234,7 +234,7 @@ async fn a_platform_that_calls_in_is_connected_paired_heard_and_answered() {
     assert_eq!(calls_in(&app, &url, json_type, &[], body.clone()).await.0, StatusCode::UNAUTHORIZED, "not signed");
     assert_eq!(calls_in(&app, &url, json_type, &slack_signed("something else"), body.clone()).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(calls_in(&app, &url, json_type, &slack_signed(&body), body).await.0, StatusCode::OK);
-    until("paired on Slack", async || link::get(&app.conn(), s.id).unwrap().peer == "UBOSS").await;
+    until("paired on Slack", async || link::get(&app.ledger().conn(), s.id).unwrap().peer == "UBOSS").await;
     model.0.lock().unwrap().extend([
         calls("a", "create_record", json!({ "collection": "news", "data": { "title": "开业" }, "note": "加一条" })),
         calls("p", "publish", json!({ "targets": ["records:news"], "note": "加一条新闻" })),

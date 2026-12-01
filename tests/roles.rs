@@ -240,17 +240,17 @@ type Session = (String, String);
 
 /// Signs in to a new account: `ends` are its surfaces, `None` the whole environment. The first made is the top one.
 async fn account(app: &Shared, email: &str, role: &str, ends: Option<&[&str]>) -> Session {
-    auth::create_admin(&app.conn(), email, role, Some("secret-pass")).unwrap();
+    auth::create_admin(&app.ledger().conn(), email, role, Some("secret-pass")).unwrap();
     if let Some(list) = ends {
-        let id: i64 = app.conn().query_row("SELECT id FROM admins WHERE email = ?1", [email], |r| r.get(0)).unwrap();
-        auth::set_ends(&app.conn(), id, Some(&list.iter().map(|s| s.to_string()).collect::<Vec<_>>())).unwrap();
+        let id: i64 = app.ledger().conn().query_row("SELECT id FROM admins WHERE email = ?1", [email], |r| r.get(0)).unwrap();
+        auth::set_ends(&app.ledger().conn(), id, Some(&list.iter().map(|s| s.to_string()).collect::<Vec<_>>())).unwrap();
     }
     let (status, headers, body) = post_form(app, "/admin/login", None, &[("email", email), ("password", "secret-pass")]).await;
     assert_eq!(status, StatusCode::SEE_OTHER, "login failed: {body}");
     let cookie = headers[axum::http::header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
     let mut h = axum::http::HeaderMap::new();
     h.insert(axum::http::header::COOKIE, cookie.parse().unwrap());
-    let csrf = cms_harness::web::session::from_cookie(&app.conn(), &h).unwrap().csrf;
+    let csrf = cms_harness::web::session::from_cookie(&app.ledger().conn(), &h).unwrap().csrf;
     (cookie, csrf)
 }
 
@@ -320,7 +320,7 @@ async fn an_editor_is_refused_by_address_what_is_an_admins() {
     // Nothing came of any of it.
     assert!(ok(&app, &builder(), "list_pending", json!({})).as_array().unwrap().is_empty());
     assert_eq!(ok(&app, &builder(), "list_members", json!({}))["total"], 0);
-    assert_eq!(app.conn().query_row("SELECT count(*) FROM admins", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+    assert_eq!(app.ledger().conn().query_row("SELECT count(*) FROM admins", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
 }
 
 #[tokio::test]
@@ -389,7 +389,7 @@ async fn a_limited_admins_operations_and_timers_show_their_surfaces_only() {
     assert!(page.contains("data-ends") && !page.contains("data-chart") && !page.contains("id=\"shield\"") && !page.contains("/admin/ops/block") && !page.contains("data-v=\"cpu\""));
     assert!(get_with(&app, "/admin/ops", Some(&top.0)).await.2.contains("id=\"shield\""));
     assert_eq!(post_form(&app, "/admin/ops/block", Some(&admin), &[("client", "203.0.113.7"), ("on", "1")]).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(app.conn().query_row("SELECT count(*) FROM shield_blocked", [], |r| r.get::<_, i64>(0)).unwrap_or(0), 0);
+    assert_eq!(app.ledger().conn().query_row("SELECT count(*) FROM shield_blocked", [], |r| r.get::<_, i64>(0)).unwrap_or(0), 0);
     // The timers: the one that calls a function of their surface.
     let (_, _, page) = get_with(&app, "/admin/timers", Some(&admin.0)).await;
     assert!(page.contains(">sweep<") && !page.contains("tidy") && !page.contains("student"), "{page}");

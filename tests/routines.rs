@@ -16,7 +16,7 @@ fn daily(extra: Value) -> Value {
 #[test]
 fn an_admin_sets_one_and_it_is_a_draft_until_published() {
     let app = app();
-    cms_harness::auth::create_admin(&app.conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
     ok(&app, &builder(), "set_routine", daily(json!({})));
     let listed = ok(&app, &reader(), "list_routines", json!({}));
     assert_eq!(listed[0]["status"], "draft");

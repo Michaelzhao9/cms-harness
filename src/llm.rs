@@ -965,8 +965,8 @@ pub fn default_model(provider: Provider, models: &[ModelInfo]) -> Option<String>
 
 // ---------- Settings saved from the admin ----------
 
-pub(crate) fn ensure_table(conn: &crate::db::Connection) -> Result<(), String> {
-    conn.execute(
+pub(crate) fn ensure_table(ledger: &crate::db::Connection) -> Result<(), String> {
+    ledger.execute(
         "CREATE TABLE IF NOT EXISTS llm_settings (id INTEGER PRIMARY KEY CHECK (id = 1), preset TEXT NOT NULL, base_url TEXT NOT NULL,
          model TEXT NOT NULL, api_key TEXT, updated_at TEXT NOT NULL DEFAULT (datetime('now')), api_key_sealed TEXT)",
         [],
@@ -983,10 +983,9 @@ fn key_owner(base_url: &str) -> String {
 /// What the admin saved, if anything: (preset id, settings). The key is the one an older version stored as it
 /// was, else the sealed one; none when that no longer opens (the database came from another server without its
 /// `secret.key`), and it is asked for again like a key never entered.
-pub fn load_saved(conn: &crate::db::Connection) -> Result<Option<(String, Settings)>, String> {
-    ensure_table(conn)?;
+pub fn load_saved(ledger: &crate::db::Connection) -> Result<Option<(String, Settings)>, String> {
     use crate::db::OptionalExtension;
-    conn.query_row("SELECT preset, base_url, model, api_key, api_key_sealed FROM llm_settings WHERE id = 1", [], |r| {
+    ledger.query_row("SELECT preset, base_url, model, api_key, api_key_sealed FROM llm_settings WHERE id = 1", [], |r| {
         let (preset_id, base_url): (String, String) = (r.get(0)?, r.get(1)?);
         let provider = preset(&preset_id).map(|p| p.provider).unwrap_or(Provider::OpenAi);
         let sealed: Option<String> = r.get(4)?;
@@ -998,7 +997,7 @@ pub fn load_saved(conn: &crate::db::Connection) -> Result<Option<(String, Settin
 }
 
 /// Saves the admin's choice. `api_key: None` keeps the key already saved (the form never shows it back).
-pub fn save(conn: &crate::db::Connection, preset_id: &str, base_url: &str, model: &str, api_key: Option<&str>) -> Result<Settings, String> {
+pub fn save(ledger: &crate::db::Connection, preset_id: &str, base_url: &str, model: &str, api_key: Option<&str>) -> Result<Settings, String> {
     let p = preset(preset_id).ok_or("不认识这个模型服务。")?;
     let base_url = if base_url.trim().is_empty() { p.base_url } else { base_url.trim() };
     // Claude Code is a program on this server, not an address.
@@ -1008,22 +1007,21 @@ pub fn save(conn: &crate::db::Connection, preset_id: &str, base_url: &str, model
     if model.trim().is_empty() {
         return Err("请选一个模型，或者直接填模型名。".into());
     }
-    ensure_table(conn)?;
     let key = match api_key.map(str::trim).filter(|k| !k.is_empty()) {
         // A sign-in has no key, and another service's is not kept beside it.
         _ if matches!(p.provider, Provider::ChatGpt | Provider::ClaudeCode) => None,
         Some(k) => Some(k.to_string()),
-        None => load_saved(conn)?.and_then(|(_, s)| s.api_key),
+        None => load_saved(ledger)?.and_then(|(_, s)| s.api_key),
     };
     if p.needs_key && key.is_none() {
         // A key is saved but does not open here: said so, rather than as if none had ever been entered.
-        let kept = conn.query_row("SELECT api_key_sealed IS NOT NULL FROM llm_settings WHERE id = 1 AND preset = ?1", [preset_id], |r| r.get::<_, bool>(0));
+        let kept = ledger.query_row("SELECT api_key_sealed IS NOT NULL FROM llm_settings WHERE id = 1 AND preset = ?1", [preset_id], |r| r.get::<_, bool>(0));
         return Err(if kept.unwrap_or(false) { format!("{} 的密钥{}请把密钥重新填一遍。", p.name, crate::services::LOST) } else { format!("{} 需要密钥。", p.name) });
     }
     // Stored sealed, in a column of its own; the one an older version reads is left empty.
     let base_url = base_url.trim_end_matches('/');
     let sealed = key.as_deref().map(|k| crate::services::seal_own(&key_owner(base_url), k)).transpose()?;
-    conn.execute(
+    ledger.execute(
         "INSERT INTO llm_settings (id, preset, base_url, model, api_key, api_key_sealed) VALUES (1, ?1, ?2, ?3, NULL, ?4)
          ON CONFLICT(id) DO UPDATE SET preset = ?1, base_url = ?2, model = ?3, api_key = NULL, api_key_sealed = ?4, updated_at = datetime('now')",
         crate::db::params![preset_id, base_url, model.trim(), sealed],
@@ -1033,6 +1031,6 @@ pub fn save(conn: &crate::db::Connection, preset_id: &str, base_url: &str, model
 }
 
 /// Environment settings win (the server operator's choice); otherwise what the admin saved.
-pub fn effective(conn: &crate::db::Connection) -> Option<Settings> {
-    Settings::from_env().or_else(|| load_saved(conn).ok().flatten().map(|(_, s)| s))
+pub fn effective(ledger: &crate::db::Connection) -> Option<Settings> {
+    Settings::from_env().or_else(|| load_saved(ledger).ok().flatten().map(|(_, s)| s))
 }

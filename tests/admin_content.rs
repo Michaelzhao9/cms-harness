@@ -377,7 +377,7 @@ async fn an_editor_cannot_reach_structure_actions() {
     // The session's own actor is the one the forms write with; structure tools refuse it.
     let mut h = HeaderMap::new();
     h.insert(header::COOKIE, s.0.parse().unwrap());
-    let actor = session::from_cookie(&app.conn(), &h).unwrap().actor();
+    let actor = session::from_cookie(&app.ledger().conn(), &h).unwrap().actor();
     let e = cms_harness::tools::call(&app, &actor, "create_collection", json!({ "name": "sneaky", "title": "偷偷建", "note": "n",
         "fields": [{ "name": "title", "title": "标题", "type": "text" }] })).unwrap_err();
     assert!(e.contains("structure"), "{e}");

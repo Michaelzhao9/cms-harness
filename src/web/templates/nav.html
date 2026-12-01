@@ -130,7 +130,8 @@
 <p class="updhead">{{ "有新版本"|t }} {{ update.version }}</p>
 {% if update.security %}<p class="updnote">{{ "这一版修了安全问题，建议尽快更新。"|t }}</p>{% endif %}
 {% if update.failed %}<p class="updwhy">{{ "上次没有更新成功："|t }}{{ update.text|t }}</p>{% endif %}
-<p class="updnote">{{ "点一下就自动更新：先在数据的副本上演练，通过了才切换。网站会停一小会儿，数据不会被改动，更新后随时可以退回。"|t }}</p>
+{% if update.one_way %}<p class="updnote">{{ "点一下就自动更新：先在数据的副本上演练，通过了才切换。网站会停一小会儿。这一版改了数据的存放方式，更新后不能直接退回以前的版本：要退回，用更新前自动做的备份（数据目录的 backups 里）恢复。"|t }}</p>
+{% else %}<p class="updnote">{{ "点一下就自动更新：先在数据的副本上演练，通过了才切换。网站会停一小会儿，数据不会被改动，更新后随时可以退回。"|t }}</p>{% endif %}
 <form method="post" action="/admin/upgrade/now"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="btn">{{ "现在更新"|t }}</button></form>
 </div>
 </details>

@@ -1,5 +1,5 @@
-//! The harness as a container of systems, as it stands after the first step: one system, `site`, over the one
-//! database, and the ledger on that same database until it gets a file of its own.
+//! The harness as a container of systems: one system, `site`, and the harness's ledger beside it, in a database
+//! of its own.
 mod common;
 
 #[test]
@@ -12,14 +12,23 @@ fn the_one_system_is_site() {
 }
 
 #[test]
-fn the_ledger_and_site_see_the_same_data_for_now() {
+fn the_ledger_and_site_are_apart() {
     let app = common::app();
     app.ledger().conn().execute("INSERT INTO site_settings (key, value) VALUES ('shape', 'ledger')", []).unwrap();
     let site = app.system("site").unwrap();
-    let seen: String = site.read().query_row("SELECT value FROM site_settings WHERE key = 'shape'", [], |r| r.get(0)).unwrap();
-    assert_eq!(seen, "ledger");
-    let seen: String = app.read().query_row("SELECT value FROM site_settings WHERE key = 'shape'", [], |r| r.get(0)).unwrap();
-    assert_eq!(seen, "ledger", "`app.read()` is system `site`");
+    let seen = |conn: &cms_harness::db::Connection| conn.query_row("SELECT count(*) FROM site_settings WHERE key = 'shape'", [], |r| r.get::<_, i64>(0)).unwrap();
+    // One at a time: a database in memory has no readers, and a read holds its writer.
+    let in_ledger = seen(&app.ledger().read());
+    let in_site = seen(&site.read());
+    let in_app = seen(&app.read());
+    assert_eq!((in_ledger, in_site, in_app), (1, 0, 0), "`app.read()` is system `site`, not the ledger");
+    // The ledger's tables are nowhere in the system, and the system's nowhere in the ledger.
+    assert!(site.read().query_row("SELECT count(*) FROM admins", [], |r| r.get::<_, i64>(0)).is_err());
+    assert!(app.ledger().read().query_row("SELECT count(*) FROM records", [], |r| r.get::<_, i64>(0)).is_err());
+    // Each has its own count of writes: a write to the ledger does not outdate the site's pages.
+    let before = app.cache.writes();
+    drop(app.ledger().conn());
+    assert_eq!(app.cache.writes(), before);
 }
 
 #[test]

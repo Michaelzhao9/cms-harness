@@ -388,8 +388,8 @@ impl Shield {
     }
 
     /// The block list as saved (`blocked`), read into what every request is checked against.
-    pub fn load(&self, conn: &Connection) {
-        let listed = blocked(conn).unwrap_or_default().iter().filter_map(|b| b["client"].as_str().map(String::from)).collect();
+    pub fn load(&self, ledger: &Connection) {
+        let listed = blocked(ledger).unwrap_or_default().iter().filter_map(|b| b["client"].as_str().map(String::from)).collect();
         self.state.lock().unwrap_or_else(|e| e.into_inner()).config.blocked = listed;
     }
 
@@ -704,16 +704,16 @@ pub fn leading_zero_bits(hash: &[u8]) -> u32 {
 }
 
 /// Records one stopped request; a week of them is kept.
-pub fn log(conn: &Connection, client: &str, kind: &str, path: &str, ua: &str) {
+pub fn log(ledger: &Connection, client: &str, kind: &str, path: &str, ua: &str) {
     let short = |s: &str, n: usize| s.chars().take(n).collect::<String>();
-    let _ = conn.execute("INSERT INTO shield_events(client, kind, path, ua) VALUES (?1, ?2, ?3, ?4)", params![client, kind, short(path, 200), short(ua, 200)]);
-    let _ = conn.execute("DELETE FROM shield_events WHERE at < datetime('now', '-7 days')", []);
+    let _ = ledger.execute("INSERT INTO shield_events(client, kind, path, ua) VALUES (?1, ?2, ?3, ?4)", params![client, kind, short(path, 200), short(ua, 200)]);
+    let _ = ledger.execute("DELETE FROM shield_events WHERE at < datetime('now', '-7 days')", []);
 }
 
 /// The newest stopped requests, as the operations page shows them.
-pub fn events(conn: &Connection, limit: i64) -> Result<Vec<Value>, String> {
+pub fn events(ledger: &Connection, limit: i64) -> Result<Vec<Value>, String> {
     let fail = |e: crate::db::Error| format!("读取防护记录失败：{e}");
-    let mut st = conn.prepare("SELECT at, client, kind, path, ua FROM shield_events ORDER BY id DESC LIMIT ?1").map_err(fail)?;
+    let mut st = ledger.prepare("SELECT at, client, kind, path, ua FROM shield_events ORDER BY id DESC LIMIT ?1").map_err(fail)?;
     let rows = st
         .query_map([limit], |r| Ok(json!({ "at": r.get::<_, String>(0)?, "client": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?, "path": r.get::<_, String>(3)?, "ua": r.get::<_, String>(4)? })))
         .map_err(fail)?;
@@ -721,11 +721,11 @@ pub fn events(conn: &Connection, limit: i64) -> Result<Vec<Value>, String> {
 }
 
 /// The clients that were stopped most in the last day: each with how often, when last, and for what.
-pub fn offenders(conn: &Connection, limit: i64) -> Result<Vec<Value>, String> {
+pub fn offenders(ledger: &Connection, limit: i64) -> Result<Vec<Value>, String> {
     let fail = |e: crate::db::Error| format!("读取防护记录失败：{e}");
-    let mut st = conn.prepare("SELECT client, count(*) AS n, max(at) FROM shield_events WHERE at > datetime('now', '-1 days') GROUP BY client ORDER BY n DESC, client LIMIT ?1").map_err(fail)?;
+    let mut st = ledger.prepare("SELECT client, count(*) AS n, max(at) FROM shield_events WHERE at > datetime('now', '-1 days') GROUP BY client ORDER BY n DESC, client LIMIT ?1").map_err(fail)?;
     let mut top: Vec<Value> = st.query_map([limit], |r| Ok(json!({ "client": r.get::<_, String>(0)?, "n": r.get::<_, i64>(1)?, "last": r.get::<_, String>(2)?, "kinds": {} }))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
-    let mut st = conn.prepare("SELECT client, kind, count(*) FROM shield_events WHERE at > datetime('now', '-1 days') GROUP BY client, kind").map_err(fail)?;
+    let mut st = ledger.prepare("SELECT client, kind, count(*) FROM shield_events WHERE at > datetime('now', '-1 days') GROUP BY client, kind").map_err(fail)?;
     let kinds: Vec<(String, String, i64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
     for (client, kind, n) in kinds {
         if let Some(o) = top.iter_mut().find(|o| o["client"] == client.as_str()) {
@@ -741,9 +741,9 @@ pub fn address(text: &str) -> Option<String> {
 }
 
 /// The block list: addresses that get nothing from the site, newest first.
-pub fn blocked(conn: &Connection) -> Result<Vec<Value>, String> {
+pub fn blocked(ledger: &Connection) -> Result<Vec<Value>, String> {
     let fail = |e: crate::db::Error| format!("读取封禁名单失败：{e}");
-    let mut st = conn.prepare("SELECT client, at, note FROM shield_blocked ORDER BY at DESC, client").map_err(fail)?;
+    let mut st = ledger.prepare("SELECT client, at, note FROM shield_blocked ORDER BY at DESC, client").map_err(fail)?;
     let rows = st.query_map([], |r| Ok(json!({ "client": r.get::<_, String>(0)?, "at": r.get::<_, String>(1)?, "note": r.get::<_, String>(2)? }))).map_err(fail)?;
     rows.collect::<Result<_, _>>().map_err(fail)
 }
@@ -752,18 +752,18 @@ pub fn blocked(conn: &Connection) -> Result<Vec<Value>, String> {
 pub const MAX_BLOCKED: i64 = 2000;
 
 /// Puts `client` (an address) on the block list, or takes it off. The caller reads the list in again (`Shield::load`).
-pub fn block(conn: &Connection, client: &str, on: bool, note: &str) -> Result<String, String> {
+pub fn block(ledger: &Connection, client: &str, on: bool, note: &str) -> Result<String, String> {
     let fail = |e: crate::db::Error| format!("保存封禁名单失败：{e}");
     let key = address(client).ok_or_else(|| format!("“{}”不是一个 IP 地址：填 203.0.113.7 或 2001:db8::1 这样的地址。", client.chars().take(60).collect::<String>()))?;
     if !on {
-        conn.execute("DELETE FROM shield_blocked WHERE client = ?1", params![key]).map_err(fail)?;
+        ledger.execute("DELETE FROM shield_blocked WHERE client = ?1", params![key]).map_err(fail)?;
         return Ok(key);
     }
-    let held: i64 = conn.query_row("SELECT count(*) FROM shield_blocked", [], |r| r.get(0)).map_err(fail)?;
+    let held: i64 = ledger.query_row("SELECT count(*) FROM shield_blocked", [], |r| r.get(0)).map_err(fail)?;
     if held >= MAX_BLOCKED {
         return Err(format!("封禁名单最多 {MAX_BLOCKED} 个地址：先解封不再需要的。"));
     }
-    conn.execute("INSERT INTO shield_blocked(client, note) VALUES (?1, ?2) ON CONFLICT(client) DO NOTHING", params![key, note.chars().take(200).collect::<String>()]).map_err(fail)?;
+    ledger.execute("INSERT INTO shield_blocked(client, note) VALUES (?1, ?2) ON CONFLICT(client) DO NOTHING", params![key, note.chars().take(200).collect::<String>()]).map_err(fail)?;
     Ok(key)
 }
 

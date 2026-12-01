@@ -164,7 +164,7 @@ fn site() -> Shared {
     let dir = temp_dir();
     std::fs::create_dir_all(dir.join("uploads")).unwrap();
     let conn = if std::env::var("HC_TEST_DATABASE_URL").is_ok() { common::store() } else { store::open(dir.join("harness.db").to_str().unwrap()).unwrap() };
-    let app = cms_harness::App::new(conn, dir, "http://127.0.0.1:4200".into(), "测试站".into());
+    let app = cms_harness::App::new(common::file_ledger(&dir), conn, dir, "http://127.0.0.1:4200".into(), "测试站".into());
     ok(&app, &builder(), "create_collection", json!({ "name": "notes", "title": "笔记", "read": "public", "note": "建", "fields": [{ "name": "title", "title": "标题", "type": "text" }] }));
     note(&app, "备份之前");
     app
@@ -215,7 +215,7 @@ async fn a_backup_from_the_admin_lets_writes_through_and_restores() {
     let bytes = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
     let mut names: Vec<String> = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap().file_names().map(|n| n.unwrap().to_string()).collect();
     names.sort();
-    assert_eq!(names, ["backup.json", "harness.db", "uploads/ab12cd.png"]);
+    assert_eq!(names, ["backup.json", "ledger.db", "systems/site/data.db", "uploads/ab12cd.png"]);
     // It is a backup like any other: it brings back the site as it was, and the upload.
     std::fs::remove_file(&pipe).unwrap();
     assert_eq!(notes(&app).len(), 2);

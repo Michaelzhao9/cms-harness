@@ -73,7 +73,7 @@ async fn many_members_behind_one_address_get_in_at_once() {
 async fn administrators_at_one_address_get_in_at_once() {
     let app = app();
     for i in 0..8 {
-        cms_harness::auth::create_admin(&app.conn(), &format!("a{i}@test"), "editor", Some("secret-pass")).unwrap();
+        cms_harness::auth::create_admin(&app.ledger().conn(), &format!("a{i}@test"), "editor", Some("secret-pass")).unwrap();
     }
     let answers = at_once(8, |i| {
         let a = app.clone();

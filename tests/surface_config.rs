@@ -173,11 +173,11 @@ async fn the_people_page_is_called_what_the_surface_calls_it() {
 async fn session_with(app: &cms_harness::Shared, ends: &[&str]) -> (String, String) {
     admin_session(app, "builder").await;
     let s = admin_session(app, "editor").await;
-    let id: i64 = app.conn().query_row("SELECT id FROM admins WHERE email = 'editor@test'", [], |r| r.get(0)).unwrap();
+    let id: i64 = app.ledger().conn().query_row("SELECT id FROM admins WHERE email = 'editor@test'", [], |r| r.get(0)).unwrap();
     let list: Vec<String> = ends.iter().map(|e| e.to_string()).collect();
-    cms_harness::auth::set_ends(&app.conn(), id, Some(&list)).unwrap();
+    cms_harness::auth::set_ends(&app.ledger().conn(), id, Some(&list)).unwrap();
     // A surface's people are an admin's to look after.
-    cms_harness::auth::set_role(&app.conn(), id, "admin").unwrap();
+    cms_harness::auth::set_role(&app.ledger().conn(), id, "admin").unwrap();
     s
 }
 

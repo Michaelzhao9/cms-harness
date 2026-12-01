@@ -114,8 +114,9 @@ fn what_waits_and_how_many_there_are_is_read_from_an_index() {
 #[test]
 fn clearing_old_attempts_goes_by_when_they_were_made() {
     let app = app();
-    let conn = app.conn();
+    // Members' tries are counted in the site's database, admins' in the ledger.
     for table in ["member_attempts", "login_attempts"] {
+        let conn = if table == "login_attempts" { app.ledger().conn() } else { app.conn() };
         assert!(conn.has_index(&format!("{table}_at")), "{table}");
         if conn.engine() == Engine::Sqlite {
             let steps = plan(&conn, &format!("DELETE FROM {table} WHERE at <= datetime('now', '-1 hour')"));

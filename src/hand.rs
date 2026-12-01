@@ -569,7 +569,8 @@ mod tests {
         let live = write(&conn, &actor, "a.html", "<p>one</p>", "text").unwrap();
         let dropped = write(&conn, &actor, "b.html", "<p>two</p>", "text").unwrap();
         changes::discard(&conn, &Target::File("b.html".into())).unwrap();
-        changes::publish(&conn, &actor, None, "go").unwrap();
+        let ledger = crate::store::setup_ledger(Connection::open_in_memory().unwrap()).unwrap();
+        changes::publish(&conn, &ledger, &actor, None, "go").unwrap();
         assert!(list(&conn).unwrap().is_empty());
         assert!(get(&conn, live).unwrap().unwrap().published(), "what went live is kept, to say so");
         assert!(get(&conn, dropped).unwrap().is_none(), "what was dropped is forgotten");

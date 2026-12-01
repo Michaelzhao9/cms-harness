@@ -34,7 +34,7 @@ fn admin_with_a_browser(conn: &Connection, email: &str) -> String {
 
 #[test]
 fn a_browser_that_logged_in_before_gets_in_through_a_flood() {
-    let conn = store();
+    let conn = ledger();
     let device = admin_with_a_browser(&conn, "a@test");
     flood_admin(&conn, "a@test");
     // The same person from a browser that was never here stands in the line like everyone else.
@@ -51,7 +51,7 @@ fn a_browser_that_logged_in_before_gets_in_through_a_flood() {
 
 #[test]
 fn the_token_is_no_key_and_wrong_passwords_spend_it() {
-    let conn = store();
+    let conn = ledger();
     let device = admin_with_a_browser(&conn, "a@test");
     for _ in 0..5 {
         let attempt = session::login_begin_known(&conn, "a@test", "5.5.5.5", Some(&device)).unwrap();
@@ -66,7 +66,7 @@ fn the_token_is_no_key_and_wrong_passwords_spend_it() {
 
 #[test]
 fn a_token_is_known_for_its_own_account_only() {
-    let conn = store();
+    let conn = ledger();
     let device = admin_with_a_browser(&conn, "a@test");
     auth::create_admin(&conn, "b@test", "editor", Some("secret-pass")).unwrap();
     assert!(!session::login_begin_known(&conn, "b@test", "9.9.9.9", Some(&device)).unwrap().known);
@@ -76,7 +76,7 @@ fn a_token_is_known_for_its_own_account_only() {
 
 #[test]
 fn a_new_password_from_the_command_line_forgets_the_browsers() {
-    let conn = store();
+    let conn = ledger();
     let device = admin_with_a_browser(&conn, "a@test");
     assert!(session::login_begin_known(&conn, "a@test", "9.9.9.9", Some(&device)).unwrap().known);
     // What `cms-harness admin <email>` does: whoever had the old password, and a browser of theirs, is out.
@@ -86,7 +86,7 @@ fn a_new_password_from_the_command_line_forgets_the_browsers() {
 
 #[test]
 fn an_account_keeps_its_ten_newest_browsers() {
-    let conn = store();
+    let conn = ledger();
     let first = admin_with_a_browser(&conn, "a@test");
     let more: Vec<String> = (0..10).map(|_| auth::remember_device(&conn, "admin:1", None).unwrap().unwrap()).collect();
     assert!(!session::login_begin_known(&conn, "a@test", "9.9.9.9", Some(&first)).unwrap().known, "the oldest made room");
@@ -102,9 +102,10 @@ fn a_member_s_browser_gets_in_through_a_flood_too() {
     let who = attempt.who().unwrap();
     members::login_finish(&conn, "m@example.com", attempt, true).unwrap();
     let device = auth::remember_device(&conn, &who, None).unwrap().unwrap();
-    // An administrator's token of the same number is another account's.
-    auth::create_admin(&conn, "a@test", "builder", Some("secret-pass")).unwrap();
-    let admins = auth::remember_device(&conn, "admin:1", None).unwrap().unwrap();
+    // An administrator's token of the same number is another account's, and kept in the ledger, not here.
+    let ledger = ledger();
+    auth::create_admin(&ledger, "a@test", "builder", Some("secret-pass")).unwrap();
+    let admins = auth::remember_device(&ledger, "admin:1", None).unwrap().unwrap();
 
     let mut turned_away = false;
     for i in 0..200 {
@@ -151,7 +152,7 @@ async fn send_json(app: &cms_harness::Shared, path: &str, body: Value, cookie: O
 #[tokio::test]
 async fn the_admin_login_leaves_a_token_and_takes_it_back() {
     let app = app();
-    auth::create_admin(&app.conn(), "a@test", "builder", Some("secret-pass")).unwrap();
+    auth::create_admin(&app.ledger().conn(), "a@test", "builder", Some("secret-pass")).unwrap();
     let fields = [("email", "a@test"), ("password", "secret-pass")];
     let (status, headers, _) = post_form(&app, "/admin/login", None, &fields).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
@@ -160,7 +161,7 @@ async fn the_admin_login_leaves_a_token_and_takes_it_back() {
     assert!(left.contains("HttpOnly") && left.contains("SameSite=Strict") && left.contains("Path=/admin/login"), "{left}");
     let device = left.split(';').next().unwrap().to_string();
 
-    flood_admin(&app.conn(), "a@test");
+    flood_admin(&app.ledger().conn(), "a@test");
     let (status, _, _) = post_form(&app, "/admin/login", None, &fields).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "a browser nobody knows is told to come back");
     let (status, headers, _) = post_form_with(&app, "/admin/login", None, &fields, &[("cookie", &device)]).await;
@@ -223,13 +224,15 @@ async fn a_member_login_leaves_a_token_as_a_cookie_or_in_the_answer() {
 /// stays as full as they made it, so each of the owner's logins does not hand them a fresh run of fast guesses.
 #[test]
 fn a_login_that_gets_in_leaves_the_guessers_where_they_were() {
-    let conn = store();
+    let conn = ledger();
     let device = admin_with_a_browser(&conn, "a@test");
     flood_admin(&conn, "a@test");
     let attempt = session::login_begin_known(&conn, "a@test", "9.9.9.9", Some(&device)).unwrap();
     session::login_finish(&conn, "a@test", attempt, true, "zh").unwrap();
     assert_eq!(session::login_begin(&conn, "a@test", "6.6.6.6").err(), Some(auth::BUSY.to_string()), "an admin's login");
 
+    // A member is the site's: their line is counted there.
+    let conn = store();
     members::signup(&conn, "m@example.com", "long-enough-1", "小王", "9.9.9.9").unwrap();
     for i in 0..200 {
         match members::login_begin(&conn, "m@example.com", &format!("7.7.{}.{}", i / 5, i % 5)) {

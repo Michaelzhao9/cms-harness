@@ -364,7 +364,7 @@ async fn a_telegram_worker_moves_past_what_it_does_not_hear_and_hears_stop_while
     let m = Arc::new(Scripted { gate: Some(gate.clone()), ..Default::default() });
     app.set_model(m.clone());
     let id = {
-        let conn = app.conn();
+        let conn = app.ledger().conn();
         cms_harness::auth::create_admin(&conn, "builder@test", "builder", Some("secret-pass")).unwrap();
         let admin: i64 = conn.query_row("SELECT id FROM admins WHERE email = 'builder@test'", [], |r| r.get(0)).unwrap();
         link::create(&conn, Kind::Telegram, admin, "5", &json!({ "token": "42:secret-token", "offset": 0 })).unwrap()
@@ -399,7 +399,7 @@ fn the_assistant_disconnects_a_chat_app_where_reads_use_the_writer() {
         let _in = rt.enter();
         let app = app();
         let (admin, id) = {
-            let conn = app.conn();
+            let conn = app.ledger().conn();
             cms_harness::auth::create_admin(&conn, "builder@test", "builder", Some("secret-pass")).unwrap();
             let admin: i64 = conn.query_row("SELECT id FROM admins WHERE email = 'builder@test'", [], |r| r.get(0)).unwrap();
             (admin, link::create(&conn, Kind::Telegram, admin, "5", &json!({ "token": "42:secret-token" })).unwrap())
@@ -411,7 +411,7 @@ fn the_assistant_disconnects_a_chat_app_where_reads_use_the_writer() {
     };
     rt.shutdown_background();
     assert!(matches!(out, Ok(Ok(_))), "it waited for the writer it was already holding: {:?}", out.map(|r| r.map(|(said, _)| said)));
-    assert!(link::get(&app.conn(), id).is_none());
+    assert!(link::get(&app.ledger().conn(), id).is_none());
 }
 
 // ---- pages from the web, and a wrapped project ----

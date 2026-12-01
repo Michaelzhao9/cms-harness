@@ -8,34 +8,51 @@
 use crate::db::{Connection, Engine, Value};
 use std::path::{Path, PathBuf};
 
-/// Every table that holds what people made or did, each before the ones that point at it. `store::setup` makes
-/// them all, and a test holds this list to that. Not here, because triggers keep them from these and they are
-/// made again rather than copied: the full-text index (`search`…) and the page cache's counters (`epochs`).
-/// What only matters for a while moves too, so the environment goes on where it was: the failed logins being
-/// counted (an address that was locked out stays so for its quarter of an hour), and when each timer last ran
-/// (`timer_runs`: without it every timer would count as new, and a time that came due during the move be skipped).
-pub const TABLES: [&str; 42] = [
-    "admins", "admin_sessions", "preview_tokens", "api_keys", "collections", "record_feed", "records", "views", "site_files", "site_settings",
-    "options", "members", "member_sessions", "member_attempts", "login_attempts", "notes", "releases", "versions", "url_history",
-    "schedules", "web_search", "shield_events", "shield_blocked", "fn_log", "hooks", "hook_outbox", "llm_settings", "skills", "skill_files", "timer_runs",
+/// Every table of a system that holds what people made or did, each before the ones that point at it.
+/// `store::setup` makes them all, and a test holds this list to that. Not here, because triggers keep them from
+/// these and they are made again rather than copied: the full-text index (`search`…) and the page cache's
+/// counters (`epochs`). What only matters for a while moves too, so the environment goes on where it was: the
+/// failed logins being counted (an address that was locked out stays so for its quarter of an hour), and when
+/// each timer last ran (`timer_runs`: without it every timer would count as new, and a time that came due during
+/// the move be skipped). `site_settings` and `known_devices` are in the ledger as well: the ledger's rows of them
+/// are the harness's (`store::LEDGER_ROWS`: its two settings, admins' browsers), a system's the system's.
+pub const SYSTEM_TABLES: [&str; 30] = [
+    "collections", "record_feed", "records", "views", "site_files", "site_settings", "options", "members", "member_sessions",
+    "member_attempts", "notes", "releases", "versions", "url_history", "schedules", "fn_log", "hooks", "hook_outbox", "timer_runs",
     "known_devices", "publish_requests", "routine_state", "routine_runs", "member_files", "file_uses", "services", "hand_edits",
-    "connections", "surface_assistants", "member_connections", "assistant_notes",
+    "surface_assistants", "member_connections", "assistant_notes",
 ];
 
-/// How many rows each table had, in the order of `TABLES`.
+/// Every table of the harness's ledger (`store::setup_ledger`), each before the ones that point at it.
+pub const LEDGER_TABLES: [&str; 14] = [
+    "admins", "admin_sessions", "preview_tokens", "api_keys", "login_attempts", "llm_settings", "web_search", "shield_events",
+    "shield_blocked", "skills", "skill_files", "connections", "known_devices", "site_settings",
+];
+
+/// The ledger's tables no system has: SQL naming one of them runs on the ledger, never on a system.
+pub fn ledger_only() -> impl Iterator<Item = &'static str> {
+    LEDGER_TABLES.into_iter().filter(|t| !SYSTEM_TABLES.contains(t))
+}
+
+/// Every table of either kind, once.
+pub fn all_tables() -> Vec<&'static str> {
+    SYSTEM_TABLES.into_iter().chain(ledger_only()).collect()
+}
+
+/// How many rows each table had, in the order of `SYSTEM_TABLES`.
 pub type Counts = Vec<(&'static str, i64)>;
 
 fn db(e: crate::db::Error) -> String {
     e.to_string()
 }
 
-/// Whether there is a row in any of the tables.
+/// Whether there is a row in any of a system's tables.
 pub fn holds_data(conn: &Connection) -> Result<bool, String> {
-    let any = TABLES.map(|table| format!("EXISTS(SELECT 1 FROM {table})")).join(" OR ");
+    let any = SYSTEM_TABLES.map(|table| format!("EXISTS(SELECT 1 FROM {table})")).join(" OR ");
     conn.query_row(&format!("SELECT {any}"), [], |r| r.get(0)).map_err(db)
 }
 
-/// Copies every row of every table from `from` to `to`, in one transaction on `to`: all of it arrives or `to` is
+/// Copies every row of every table of a system from `from` to `to`, in one transaction on `to`: all of it arrives or `to` is
 /// as it was. `to` must hold nothing, unless `replace` says this takes the place of what it holds. Both have been
 /// through `store::setup`. Returns how many rows each table had.
 pub fn copy_all(from: &Connection, to: &Connection, replace: bool) -> Result<Counts, String> {
@@ -51,23 +68,23 @@ pub fn copy_all(from: &Connection, to: &Connection, replace: bool) -> Result<Cou
         // changed again and again in one transaction costs the square of the times. What they keep is made
         // again below. (It also makes other servers' writes wait until the copy is in.) SQLite's cost little,
         // and index each record as it lands.
-        for table in TABLES {
+        for table in SYSTEM_TABLES {
             tx.execute_batch(&format!("ALTER TABLE {table} DISABLE TRIGGER USER")).map_err(db)?;
         }
     }
     if replace {
-        for table in TABLES.iter().rev() {
+        for table in SYSTEM_TABLES.iter().rev() {
             tx.execute(&format!("DELETE FROM {table}"), []).map_err(db)?;
         }
     } else if holds_data(&tx)? {
         return Err("要写入的数据库里已经有内容，没有动它。要用来源整个替换它，请明确说替换（convert 命令加 --replace）".into());
     }
     let mut counts = vec![];
-    for table in TABLES {
+    for table in SYSTEM_TABLES {
         counts.push((table, copy_table(from, &tx, table).map_err(|e| format!("复制表 {table} 时出错：{e}"))?));
     }
     if postgres {
-        for table in TABLES {
+        for table in SYSTEM_TABLES {
             tx.execute_batch(&format!("ALTER TABLE {table} ENABLE TRIGGER USER")).map_err(db)?;
         }
     } else {
@@ -89,7 +106,7 @@ pub fn copy_all(from: &Connection, to: &Connection, replace: bool) -> Result<Cou
     // The proof, before any of it is kept: each table has the rows it had there, and every live record is indexed,
     // but for those of a collection search leaves out (`search: false`).
     let count = |conn: &Connection, of: &str| conn.query_row(&format!("SELECT count(*) FROM {of}"), [], |r| r.get::<_, i64>(0)).map_err(db);
-    for table in TABLES {
+    for table in SYSTEM_TABLES {
         let (theirs, ours) = (count(from, table)?, count(&tx, table)?);
         if theirs != ours {
             return Err(format!("表 {table} 复制后行数对不上：来源 {theirs} 行，这边 {ours} 行"));
@@ -101,6 +118,24 @@ pub fn copy_all(from: &Connection, to: &Connection, replace: bool) -> Result<Cou
     }
     tx.commit().map_err(db)?;
     Ok(counts)
+}
+
+/// Copies every row of `tables` from `from` into `to`, where they are empty, in one transaction on `to`, and
+/// checks each table arrived whole. For tables no trigger or index of ours looks after: the ledger's.
+pub(crate) fn copy_tables(from: &Connection, to: &Connection, tables: &[&str]) -> Result<(), String> {
+    let _view = from.unchecked_transaction().map_err(db)?;
+    if from.engine() == Engine::Postgres {
+        from.execute_batch("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").map_err(db)?;
+    }
+    let tx = to.unchecked_transaction().map_err(db)?;
+    for table in tables {
+        let copied = copy_table(from, &tx, table).map_err(|e| format!("复制表 {table} 时出错：{e}"))?;
+        let have: i64 = tx.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).map_err(db)?;
+        if have != copied {
+            return Err(format!("表 {table} 复制后行数对不上：来源 {copied} 行，这边 {have} 行"));
+        }
+    }
+    tx.commit().map_err(db)
 }
 
 /// One table: every row, in the columns both databases have, and the numbering of its rows carried on.
@@ -182,15 +217,8 @@ pub fn summary(counts: &[(&str, i64)]) -> String {
 /// Opens the environment's database at `target` and sets it up. When that is a Postgres database with nothing in
 /// it and `file` is the SQLite database the environment has been in, everything moves across first (`adopt`).
 pub fn open(target: &str, file: &Path) -> Result<Connection, String> {
-    // An environment that moved to Postgres keeps its old file under another name (`adopt`). Opened on SQLite
-    // again it would start empty and look wiped: that is a missing HC_DATABASE_URL, not a new environment.
-    if !crate::db::is_postgres(target) && !file.exists() {
-        if let Some(kept) = moved_away(file) {
-            return Err(format!(
-                "这个环境已经搬到 Postgres 了：数据目录里没有现用的 SQLite 文件，只有搬走前留下的 {}。启动时要设 HC_DATABASE_URL 指向那个 Postgres。真要回到 SQLite，先在设着 HC_DATABASE_URL 时做一次备份，再去掉它，用 cms-harness convert <Postgres 地址> 把内容转回来。",
-                kept.display()
-            ));
-        }
+    if !crate::db::is_postgres(target) {
+        not_moved(file)?;
     }
     let conn = crate::store::connect(target).map_err(db)?;
     // Held from before the tables are made until the move is over: of two servers starting at once, the second
@@ -200,6 +228,18 @@ pub fn open(target: &str, file: &Path) -> Result<Connection, String> {
     adopt(&conn, file)?;
     conn.unlock().map_err(db)?;
     Ok(conn)
+}
+
+/// An environment that moved to Postgres keeps its old file under another name (`adopt`). Opened on SQLite again
+/// it would start empty and look wiped: that is a missing HC_DATABASE_URL, not a new environment.
+pub(crate) fn not_moved(file: &Path) -> Result<(), String> {
+    match moved_away(file).filter(|_| !file.exists()) {
+        Some(kept) => Err(format!(
+            "这个环境已经搬到 Postgres 了：数据目录里没有现用的 SQLite 文件，只有搬走前留下的 {}。启动时要设 HC_DATABASE_URL 指向那个 Postgres。真要回到 SQLite，先在设着 HC_DATABASE_URL 时做一次备份，再去掉它，用 cms-harness convert <Postgres 地址> 把内容转回来。",
+            kept.display()
+        )),
+        None => Ok(()),
+    }
 }
 
 /// The copy `adopt` left beside `file` when the environment moved to Postgres, if there is one.
@@ -253,10 +293,10 @@ pub fn adopt(to: &Connection, file: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `cms-harness convert <source>`: everything from `source`, a `postgres://…` address or the path of a SQLite
+/// `cms-harness convert <source>`: everything of a system from `source`, a `postgres://…` address or the path of a SQLite
 /// file, into `to`. With `replace`, what `to` holds is saved first, as a restore saves it: the rows each table
 /// had, and where that copy went.
-pub fn pull(source: &str, to: &Connection, data_dir: &Path, replace: bool) -> Result<(Counts, Option<PathBuf>), String> {
+pub fn pull(source: &str, ledger: &Connection, to: &Connection, data_dir: &Path, replace: bool) -> Result<(Counts, Option<PathBuf>), String> {
     let address = crate::db::is_postgres(source);
     // An address holds a password: it is not said back.
     let shown = if address { "来源的 Postgres 数据库".to_string() } else { format!(" SQLite 文件 {source}") };
@@ -265,7 +305,7 @@ pub fn pull(source: &str, to: &Connection, data_dir: &Path, replace: bool) -> Re
         return Err(format!("找不到{shown}"));
     }
     let from = crate::store::open(source).map_err(|e| format!("打不开{shown}：{e}"))?;
-    let saved = if replace && holds_data(to)? { Some(crate::backup::safety_copy(to, data_dir)?) } else { None };
+    let saved = if replace && holds_data(to)? { Some(crate::backup::safety_copy(ledger, to, data_dir)?) } else { None };
     Ok((copy_all(&from, to, replace)?, saved))
 }
 
@@ -282,10 +322,10 @@ mod tests {
         }
         for conn in databases {
             let conn = crate::store::setup(conn).unwrap();
-            let mut copied = TABLES.to_vec();
+            let mut copied = SYSTEM_TABLES.to_vec();
             copied.sort();
             let made: Vec<String> = conn.tables().unwrap().into_iter().filter(|t| !t.starts_with("search") && t != "epochs").collect();
-            assert_eq!(made, copied, "a new table goes into TABLES, after the tables it points at");
+            assert_eq!(made, copied, "a new table of a system goes into SYSTEM_TABLES, after the tables it points at");
             assert!(!holds_data(&conn).unwrap(), "setting up puts no rows in");
             // What `copy_table` counts on: a row's own number is called `id`, and nothing is a BLOB.
             if conn.engine() == Engine::Sqlite {
@@ -293,5 +333,14 @@ mod tests {
                 assert_eq!(odd, 0);
             }
         }
+    }
+
+    #[test]
+    fn every_table_of_the_ledger_is_listed() {
+        let conn = crate::store::setup_ledger(Connection::open_in_memory().unwrap()).unwrap();
+        let mut listed = LEDGER_TABLES.to_vec();
+        listed.sort();
+        assert_eq!(conn.tables().unwrap(), listed, "a new table of the ledger goes into LEDGER_TABLES, after the tables it points at");
+        assert!(!conn.tables().unwrap().iter().any(|t| t == "records"), "the ledger holds no system's data");
     }
 }

@@ -23,29 +23,29 @@ async fn log_in(app: &Shared, email: &str, password: &str) -> Session {
 
 /// Makes an admin and signs in as them. The first one made in a test is the top account.
 async fn sign_in(app: &Shared, email: &str, role: &str) -> Session {
-    auth::create_admin(&app.conn(), email, role, Some("secret-pass")).unwrap();
+    auth::create_admin(&app.ledger().conn(), email, role, Some("secret-pass")).unwrap();
     log_in(app, email, "secret-pass").await
 }
 
 fn user(app: &Shared, cookie: &str) -> session::AdminUser {
     let mut h = HeaderMap::new();
     h.insert(header::COOKIE, cookie.parse().unwrap());
-    session::from_cookie(&app.conn(), &h).expect("the session is still there")
+    session::from_cookie(&app.ledger().conn(), &h).expect("the session is still there")
 }
 
 fn id_of(app: &Shared, email: &str) -> i64 {
-    app.conn().query_row("SELECT id FROM admins WHERE email = ?1", [email], |r| r.get(0)).unwrap()
+    app.ledger().conn().query_row("SELECT id FROM admins WHERE email = ?1", [email], |r| r.get(0)).unwrap()
 }
 
 fn ends_of(app: &Shared, email: &str) -> Option<Vec<String>> {
     let id = id_of(app, email);
-    auth::ends_of(&app.conn(), id)
+    auth::ends_of(&app.ledger().conn(), id)
 }
 
 /// Gives an admin surfaces as the kernel does, without the screen.
 fn give(app: &Shared, email: &str, list: &[&str]) {
     let id = id_of(app, email);
-    auth::set_ends(&app.conn(), id, names(list).as_deref()).unwrap();
+    auth::set_ends(&app.ledger().conn(), id, names(list).as_deref()).unwrap();
 }
 
 fn names(list: &[&str]) -> Option<Vec<String>> {
@@ -77,7 +77,7 @@ fn line<'a>(page: &'a str, email: &str) -> &'a str {
 
 /// Every admin as the table has them, the password and the surfaces included, and how many sessions there are.
 fn accounts(app: &Shared) -> (Vec<String>, i64, i64) {
-    let conn = app.conn();
+    let conn = app.ledger().conn();
     let rows = conn
         .prepare("SELECT email || ' ' || role || ' ' || password_hash || ' ' || coalesce(ends, 'whole') FROM admins ORDER BY id")
         .unwrap()
@@ -159,7 +159,7 @@ async fn staff(app: &Shared) -> (Session, Session, Session, Session) {
     surface(app, "student", "学生端");
     give(app, "desk@test", &["teacher"]);
     for (email, ends) in [("marks@test", vec!["teacher"]), ("pupils@test", vec!["student"]), ("both@test", vec!["teacher", "student"])] {
-        auth::create_admin(&app.conn(), email, "editor", Some("secret-pass")).unwrap();
+        auth::create_admin(&app.ledger().conn(), email, "editor", Some("secret-pass")).unwrap();
         give(app, email, &ends);
     }
     (boss, second, desk, pen)
@@ -375,13 +375,13 @@ async fn the_top_account_is_an_admin_whatever_role_is_asked() {
     // The first account made is the top one, and the top one may do anything: it is never kept as an editor.
     let boss = sign_in(&app, "boss@test", "editor").await;
     assert!(user(&app, &boss.0).top && user(&app, &boss.0).role == "builder");
-    auth::create_admin(&app.conn(), "boss@test", "editor", Some("secret-pass")).unwrap();
+    auth::create_admin(&app.ledger().conn(), "boss@test", "editor", Some("secret-pass")).unwrap();
     let boss = log_in(&app, "boss@test", "secret-pass").await;
     assert!(user(&app, &boss.0).role == "builder", "a reset does not make it one either");
     // `admin` is the role's name; `builder`, its name from before, is still read.
-    auth::create_admin(&app.conn(), "only@test", "admin", Some("secret-pass")).unwrap();
-    auth::create_admin(&app.conn(), "old@test", "builder", Some("secret-pass")).unwrap();
-    assert!(auth::create_admin(&app.conn(), "odd@test", "owner", Some("secret-pass")).unwrap_err().contains("admin（管理员）或 editor（编辑）"));
+    auth::create_admin(&app.ledger().conn(), "only@test", "admin", Some("secret-pass")).unwrap();
+    auth::create_admin(&app.ledger().conn(), "old@test", "builder", Some("secret-pass")).unwrap();
+    assert!(auth::create_admin(&app.ledger().conn(), "odd@test", "owner", Some("secret-pass")).unwrap_err().contains("admin（管理员）或 editor（编辑）"));
     let page = settings(&app, &boss).await;
     assert!(line(&page, "only@test").contains("管理员 · ") && line(&page, "old@test").contains("管理员 · "));
     // With the top account always there, another admin can always go.
@@ -401,7 +401,7 @@ async fn changing_an_admins_surfaces_ends_what_they_had_under_way() {
     let to = format!("/admin/settings/admins/{}/ends", theirs.id);
     // A conversation in each of their sessions, and a chat app each, with a conversation of its own.
     let connect = |admin: i64| {
-        let id = link::create(&app.conn(), Kind::Telegram, admin, "peer", &json!({ "token": "t" })).unwrap();
+        let id = link::create(&app.ledger().conn(), Kind::Telegram, admin, "peer", &json!({ "token": "t" })).unwrap();
         chat::notice(&app, &format!("channel:{id}"), "x".into());
         id
     };
@@ -422,18 +422,18 @@ async fn changing_an_admins_surfaces_ends_what_they_had_under_way() {
         assert!(talking(&theirs.token_hash) && talking(&format!("channel:{their_app}")), "{step}");
         assert_eq!(post_form(&app, &to, Some(&boss), &fields).await.0, StatusCode::SEE_OTHER, "{step}");
         assert!(!talking(&theirs.token_hash), "{step}: their conversation is over");
-        assert!(link::get(&app.conn(), their_app).is_none() && !talking(&format!("channel:{their_app}")), "{step}: their chat app is disconnected");
+        assert!(link::get(&app.ledger().conn(), their_app).is_none() && !talking(&format!("channel:{their_app}")), "{step}: their chat app is disconnected");
         // They stay signed in, on the same session; nobody else is touched.
         assert_eq!(user(&app, &second.0).token_hash, theirs.token_hash, "{step}");
         assert_eq!(get_with(&app, "/admin/settings", Some(&second.0)).await.0, StatusCode::OK, "{step}");
-        assert!(talking(&mine.token_hash) && link::get(&app.conn(), my_app).is_some() && talking(&format!("channel:{my_app}")), "{step}: the top account's own goes on");
+        assert!(talking(&mine.token_hash) && link::get(&app.ledger().conn(), my_app).is_some() && talking(&format!("channel:{my_app}")), "{step}: the top account's own goes on");
     }
 
     // Saved as it already is: nothing is interrupted.
     assert_eq!(post_form(&app, &to, Some(&boss), &[("reach", "ends"), ("end", "teacher"), ("end", "")]).await.0, StatusCode::SEE_OTHER);
     let (_, their_app) = begin();
     assert_eq!(post_form(&app, &to, Some(&boss), &[("reach", "ends"), ("end", ""), ("end", "teacher")]).await.0, StatusCode::SEE_OTHER);
-    assert!(talking(&theirs.token_hash) && link::get(&app.conn(), their_app).is_some());
+    assert!(talking(&theirs.token_hash) && link::get(&app.ledger().conn(), their_app).is_some());
 }
 
 #[tokio::test]
@@ -470,7 +470,7 @@ async fn an_admin_with_surfaces_is_given_only_their_own_rows_of_settings() {
     surface(&app, "teacher", "老师端");
     surface(&app, "student", "学生端");
     // Things of the whole environment that the page would show a builder.
-    auth::create_key(&app.conn(), "仓库的钥匙", &[Scope::Read]).unwrap();
+    auth::create_key(&app.ledger().conn(), "仓库的钥匙", &[Scope::Read]).unwrap();
     ok(&app, &builder(), "set_site_notes", json!({ "text": "这是给对话看的规矩", "note": "写说明" }));
     ok(&app, &builder(), "set_site_settings", json!({ "name": "新站名草稿", "note": "改名" }));
     cms_harness::hooks::add(&app.conn(), "https://hooks.example.com/in", "", &["publish".to_string()]).unwrap();
@@ -596,7 +596,7 @@ async fn two_top_admins_each_have_everything_and_neither_changes_the_other() {
     let second = sign_in(&app, "second@test", "builder").await;
     sign_in(&app, "pen@test", "editor").await;
     // A second top account is made outside the back office; nothing here assumes there is only one.
-    app.conn().execute("UPDATE admins SET top = 1 WHERE email = 'second@test'", []).unwrap();
+    app.ledger().conn().execute("UPDATE admins SET top = 1 WHERE email = 'second@test'", []).unwrap();
     let before = accounts(&app);
     assert_eq!(before.1, 2);
     for (me, other) in [(&first, "second@test"), (&second, "first@test")] {
@@ -624,7 +624,7 @@ async fn two_top_admins_each_have_everything_and_neither_changes_the_other() {
     }
     assert_eq!(accounts(&app), before);
     // A reset on the command line keeps both top and both admins.
-    auth::create_admin(&app.conn(), "second@test", "editor", Some("secret-pass")).unwrap();
+    auth::create_admin(&app.ledger().conn(), "second@test", "editor", Some("secret-pass")).unwrap();
     let again = user(&app, &log_in(&app, "second@test", "secret-pass").await.0);
     assert!(again.top && again.role == "builder");
 }

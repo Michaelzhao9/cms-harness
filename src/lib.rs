@@ -78,9 +78,10 @@ pub struct App {
     pub site_name: String,
     /// The origin is https: cookies get `Secure` and responses get HSTS.
     pub secure_cookies: bool,
-    /// The harness's own database: admins, keys, the shield and the rest that is no system's (`ledger`).
-    // ponytail: the ledger is the same database as system `site` until it gets a file of its own (phase 1, task 2).
-    ledger: Arc<System>,
+    /// The harness's own database, always SQLite: admins, keys, the shield and the rest that is no system's
+    /// (`ledger`). Its page cache is never asked for a page; its count of writes is what readings of the ledger
+    /// kept in memory go by (`admin_address`, `ends::on_subdomains`).
+    ledger: System,
     /// System `site`, also in `systems`: what `App` derefs to, so code written before systems reaches it unchanged.
     site: Arc<System>,
     /// Every system the harness holds, by name (`system`).
@@ -149,15 +150,16 @@ impl App {
         crate::changes::setting(conn, "site_name", draft).as_str().map_or_else(|| self.site_name.clone(), String::from)
     }
 
-    /// The harness over `conn`: its ledger, and system `site` with its files under `data_dir`.
-    pub fn new(conn: Connection, data_dir: PathBuf, origin: String, site_name: String) -> Shared {
+    /// The harness over its `ledger` and system `site`, with the files under `data_dir` (both set up:
+    /// `store::setup_ledger`, `store::setup`; `store::open_environment` opens a data folder's).
+    pub fn new(ledger: Connection, site: Connection, data_dir: PathBuf, origin: String, site_name: String) -> Shared {
         // Where the server's own key is, for the parts that seal a secret with only a connection in hand.
         services::home(&data_dir);
         let shield = shield::Shield::default();
-        shield.load(&conn);
-        let site = Arc::new(System::new("site", data_dir.clone(), conn));
+        shield.load(&ledger);
+        let site = Arc::new(System::new("site", data_dir.clone(), site));
         Arc::new(App {
-            ledger: site.clone(),
+            ledger: System::new("ledger", data_dir.clone(), ledger),
             systems: RwLock::new(BTreeMap::from([(site.name.clone(), site.clone())])),
             site,
             shield,
@@ -181,7 +183,9 @@ impl App {
         })
     }
 
-    /// The harness's own database, apart from every system's data.
+    /// The harness's own database, apart from every system's data. A connection to it is called `ledger` in the
+    /// code (`tests/ledger_apart.rs`). Taking both writers, a system's comes first: never wait for a system's
+    /// connection while holding the ledger's writer (a restore takes them in that order).
     pub fn ledger(&self) -> &System {
         &self.ledger
     }

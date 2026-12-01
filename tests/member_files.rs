@@ -149,13 +149,13 @@ async fn a_backup_carries_members_files_and_an_export_leaves_them_out() {
     let dir = std::env::temp_dir().join(format!("hc-member-files-{:016x}", rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
     let conn = if std::env::var("HC_TEST_DATABASE_URL").is_ok() { common::store() } else { cms_harness::store::open(dir.join("harness.db").to_str().unwrap()).unwrap() };
-    let app = cms_harness::App::new(conn, dir.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
-    cms_harness::auth::create_admin(&app.conn(), "owner@test", "builder", Some("secret-pass")).unwrap();
+    let app = cms_harness::App::new(common::file_ledger(&dir), conn, dir.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
+    cms_harness::auth::create_admin(&app.ledger().conn(), "owner@test", "builder", Some("secret-pass")).unwrap();
     school(&app);
     let a = signup(&app, "a@example.com").await;
     let path = upload(&app, Some(&a), &png(1)).await.1["result"]["path"].as_str().unwrap().to_string();
     let mut out = std::io::Cursor::new(Vec::new());
-    cms_harness::backup::export(&app.conn(), &app.data_dir, &mut out).unwrap();
+    cms_harness::backup::export(&app.ledger().conn(), &app.conn(), &app.data_dir, &mut out).unwrap();
     let bytes = out.into_inner();
     let zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice())).unwrap();
     let name = format!("uploads{}", &path["/uploads".len()..]);

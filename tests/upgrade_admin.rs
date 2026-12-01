@@ -31,7 +31,7 @@ async fn only_a_builder_of_the_whole_environment_starts_them() {
     let (status, _, page) = get_with(&app, "/admin/upgrade/report", Some(&builder.0)).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     // (To them the admin answers for what is the whole environment's as for what is not there.)
-    app.conn().execute("UPDATE admins SET ends = '[\"shop\"]' WHERE email = 'builder@test'", []).unwrap();
+    app.ledger().conn().execute("UPDATE admins SET ends = '[\"shop\"]' WHERE email = 'builder@test'", []).unwrap();
     let refused = |status: StatusCode| status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND;
     assert!(refused(get_with(&app, "/admin/upgrade/report", Some(&builder.0)).await.0));
     for path in POSTS {

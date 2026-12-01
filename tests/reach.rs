@@ -186,56 +186,56 @@ fn they_publish_and_take_back_only_what_is_within_reach() {
 
     // A request to publish something outside is not there for them to approve or refuse.
     let second = record(&app, "homework", "第二课");
-    let request = cms_harness::requests::create(&app.conn(), &builder(), &[format!("record:{second}")], "助手申请", "chat:x").unwrap();
-    let approved = cms_harness::requests::approve(&app.conn(), &who, request).map(drop);
+    let request = cms_harness::requests::create(&app.conn(), &app.ledger().read(), &builder(), &[format!("record:{second}")], "助手申请", "chat:x").unwrap();
+    let approved = cms_harness::requests::approve(&app.conn(), &app.ledger().read(), &who, request).map(drop);
     let declined = cms_harness::requests::decline(&app.conn(), &who, request);
     for decided in [approved, declined] {
         assert!(decided.unwrap_err().contains("没有编号为"));
     }
     assert_eq!(cms_harness::requests::get(&app.conn(), request).unwrap().unwrap().status, "pending");
     // And they cannot ask for it either: there is nothing of that name waiting, for them.
-    assert!(cms_harness::requests::create(&app.conn(), &who, &[format!("record:{second}")], "申请", "chat:y").unwrap_err().contains("没有待发布的改动"));
+    assert!(cms_harness::requests::create(&app.conn(), &app.ledger().read(), &who, &[format!("record:{second}")], "申请", "chat:y").unwrap_err().contains("没有待发布的改动"));
 }
 
 fn id_of(app: &Shared, email: &str) -> i64 {
-    app.conn().query_row("SELECT id FROM admins WHERE email = ?1", [email], |r| r.get(0)).unwrap()
+    app.ledger().conn().query_row("SELECT id FROM admins WHERE email = ?1", [email], |r| r.get(0)).unwrap()
 }
 
 fn is_top(app: &Shared, email: &str) -> bool {
-    app.conn().query_row("SELECT top FROM admins WHERE email = ?1", [email], |r| r.get(0)).unwrap()
+    app.ledger().conn().query_row("SELECT top FROM admins WHERE email = ?1", [email], |r| r.get(0)).unwrap()
 }
 
 #[test]
 fn surfaces_are_read_as_they_are_now_and_a_bad_row_gives_none() {
     let app = app();
     school(&app);
-    auth::create_admin(&app.conn(), "top@test", "builder", Some("secret-pass-1")).unwrap();
-    auth::create_admin(&app.conn(), "lead@test", "builder", Some("secret-pass-2")).unwrap();
+    auth::create_admin(&app.ledger().conn(), "top@test", "builder", Some("secret-pass-1")).unwrap();
+    auth::create_admin(&app.ledger().conn(), "lead@test", "builder", Some("secret-pass-2")).unwrap();
     let (top, lead) = (id_of(&app, "top@test"), id_of(&app, "lead@test"));
     assert!(is_top(&app, "top@test") && !is_top(&app, "lead@test"), "whoever was first made the environment");
-    assert_eq!(auth::ends_of(&app.conn(), lead), None, "nobody gave them surfaces: the whole environment, as before");
+    assert_eq!(auth::ends_of(&app.ledger().conn(), lead), None, "nobody gave them surfaces: the whole environment, as before");
 
-    auth::set_ends(&app.conn(), lead, Some(&["teacher".to_string()])).unwrap();
-    assert_eq!(auth::ends_of(&app.conn(), lead), Some(vec!["teacher".to_string()]));
+    auth::set_ends(&app.ledger().conn(), lead, Some(&["teacher".to_string()])).unwrap();
+    assert_eq!(auth::ends_of(&app.ledger().conn(), lead), Some(vec!["teacher".to_string()]));
     // Whoever acts as them acts with the surfaces they have at that moment.
     let sees = |email: &str, id: i64| {
-        let ends = auth::ends_of(&app.conn(), id);
+        let ends = auth::ends_of(&app.ledger().conn(), id);
         cms_harness::tools::call(&app, &auth::admin_actor(email, "builder", ends), "list_collections", json!({})).unwrap().as_array().unwrap().len()
     };
     // The two their surface uses and, being an admin, the one nothing uses yet.
     assert_eq!((sees("lead@test", lead), sees("top@test", top)), (3, 5));
     // The top account has everything, always; and a reset changes neither who is top nor anyone's surfaces.
-    assert!(auth::set_ends(&app.conn(), top, Some(&[])).is_err());
-    auth::create_admin(&app.conn(), "lead@test", "editor", Some("secret-pass-3")).unwrap();
-    assert_eq!(auth::ends_of(&app.conn(), lead), Some(vec!["teacher".to_string()]));
+    assert!(auth::set_ends(&app.ledger().conn(), top, Some(&[])).is_err());
+    auth::create_admin(&app.ledger().conn(), "lead@test", "editor", Some("secret-pass-3")).unwrap();
+    assert_eq!(auth::ends_of(&app.ledger().conn(), lead), Some(vec!["teacher".to_string()]));
     assert!(is_top(&app, "top@test") && !is_top(&app, "lead@test"));
     // A row that is not a list of names is no surface at all, never all of them.
-    app.conn().execute("UPDATE admins SET ends = 'garbage' WHERE email = 'lead@test'", []).unwrap();
-    assert_eq!(auth::ends_of(&app.conn(), lead), Some(vec![]));
+    app.ledger().conn().execute("UPDATE admins SET ends = 'garbage' WHERE email = 'lead@test'", []).unwrap();
+    assert_eq!(auth::ends_of(&app.ledger().conn(), lead), Some(vec![]));
     assert_eq!(sees("lead@test", lead), 0);
     // Back to the whole environment.
-    auth::set_ends(&app.conn(), lead, None).unwrap();
-    assert_eq!(auth::ends_of(&app.conn(), lead), None);
+    auth::set_ends(&app.ledger().conn(), lead, None).unwrap();
+    assert_eq!(auth::ends_of(&app.ledger().conn(), lead), None);
 }
 
 /// A session for an admin of the teacher surface: (cookie, csrf).
@@ -243,7 +243,7 @@ async fn teacher_session(app: &Shared) -> (String, String) {
     // The builder comes first and is the top account.
     admin_session(app, "builder").await;
     let s = admin_session(app, "editor").await;
-    let conn = app.conn();
+    let conn = app.ledger().conn();
     let id: i64 = conn.query_row("SELECT id FROM admins WHERE email = 'editor@test'", [], |r| r.get(0)).unwrap();
     auth::set_ends(&conn, id, Some(&["teacher".to_string()])).unwrap();
     s
@@ -356,7 +356,7 @@ async fn session_with(app: &Shared, ends: &[&str]) -> (String, String) {
     admin_session(app, "builder").await;
     let s = admin_session(app, "editor").await;
     let (list, id): (Vec<String>, i64) = (ends.iter().map(|e| e.to_string()).collect(), id_of(app, "editor@test"));
-    auth::set_ends(&app.conn(), id, Some(&list)).unwrap();
+    auth::set_ends(&app.ledger().conn(), id, Some(&list)).unwrap();
     s
 }
 
@@ -459,7 +459,7 @@ async fn what_they_are_shown_in_passing_is_cut_down_to_what_is_theirs() {
     let user = {
         let mut h = axum::http::HeaderMap::new();
         h.insert(axum::http::header::COOKIE, s.0.parse().unwrap());
-        cms_harness::web::session::from_cookie(&app.conn(), &h).unwrap()
+        cms_harness::web::session::from_cookie(&app.ledger().conn(), &h).unwrap()
     };
 
     // The count of what waits to be published, on every page and in every event of the chat: theirs alone.
@@ -471,10 +471,10 @@ async fn what_they_are_shown_in_passing_is_cut_down_to_what_is_theirs() {
 
     // A request that is not theirs is not there, whatever became of it: its number tells nothing of how it ended.
     let homework = record(&app, "homework", "第四课");
-    let decided = cms_harness::requests::create(&app.conn(), &builder(), &[format!("record:{homework}")], "申请", "chat:x").unwrap();
-    cms_harness::requests::approve(&app.conn(), &builder(), decided).unwrap();
+    let decided = cms_harness::requests::create(&app.conn(), &app.ledger().read(), &builder(), &[format!("record:{homework}")], "申请", "chat:x").unwrap();
+    cms_harness::requests::approve(&app.conn(), &app.ledger().read(), &builder(), decided).unwrap();
     for id in [decided, 999_999] {
-        let approve = cms_harness::requests::approve(&app.conn(), &who, id).map(drop).unwrap_err();
+        let approve = cms_harness::requests::approve(&app.conn(), &app.ledger().read(), &who, id).map(drop).unwrap_err();
         let decline = cms_harness::requests::decline(&app.conn(), &who, id).unwrap_err();
         assert!(approve.starts_with("没有编号为") && decline.starts_with("没有编号为"), "{approve} / {decline}");
     }
@@ -538,26 +538,26 @@ async fn a_chat_app_connection_is_its_own_admins_and_the_top_accounts() {
     use cms_harness::channels::link::{self, Kind};
     let app = app();
     let boss = admin_session(&app, "builder").await;
-    cms_harness::auth::create_admin(&app.conn(), "second@test", "builder", Some("secret-pass")).unwrap();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "second@test", "builder", Some("secret-pass")).unwrap();
     let (_, headers, _) = post_form(&app, "/admin/login", None, &[("email", "second@test"), ("password", "secret-pass")]).await;
     let cookie = headers["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
     let page = get_with(&app, "/admin/settings", Some(&cookie)).await.2;
     let second = (cookie, page.split("name=\"csrf\" value=\"").nth(1).and_then(|r| r.split('"').next()).unwrap().to_string());
     let (top, other) = (id_of(&app, "builder@test"), id_of(&app, "second@test"));
-    let of_top = link::create(&app.conn(), Kind::Telegram, top, "5", &json!({ "token": "t1" })).unwrap();
-    let of_other = link::create(&app.conn(), Kind::Telegram, other, "6", &json!({ "token": "t2" })).unwrap();
+    let of_top = link::create(&app.ledger().conn(), Kind::Telegram, top, "5", &json!({ "token": "t1" })).unwrap();
+    let of_other = link::create(&app.ledger().conn(), Kind::Telegram, other, "6", &json!({ "token": "t2" })).unwrap();
     // Another builder is not shown the top account's connection and cannot take it away: to them it is not there.
     assert!(!page.contains(&format!("/admin/settings/channels/{of_top}/delete")));
     let (theirs, none) = (post_form_with(&app, &format!("/admin/settings/channels/{of_top}/delete"), Some(&second), &[], &[("x-hc-fetch", "1")]).await, post_form_with(&app, "/admin/settings/channels/999999/delete", Some(&second), &[], &[("x-hc-fetch", "1")]).await);
     assert_eq!((theirs.0, theirs.2), (none.0, none.2));
-    assert!(link::get(&app.conn(), of_top).is_some());
+    assert!(link::get(&app.ledger().conn(), of_top).is_some());
     // Their own they remove; the top account removes anyone's.
-    let own = link::create(&app.conn(), Kind::Telegram, other, "7", &json!({ "token": "t3" })).unwrap();
+    let own = link::create(&app.ledger().conn(), Kind::Telegram, other, "7", &json!({ "token": "t3" })).unwrap();
     assert_eq!(post_form(&app, &format!("/admin/settings/channels/{own}/delete"), Some(&second), &[]).await.0, StatusCode::SEE_OTHER);
     assert!(get_with(&app, "/admin/settings", Some(&boss.0)).await.2.contains(&format!("/admin/settings/channels/{of_other}/delete")));
     assert_eq!(post_form(&app, &format!("/admin/settings/channels/{of_other}/delete"), Some(&boss), &[]).await.0, StatusCode::SEE_OTHER);
-    let gone = link::get(&app.conn(), of_other).is_none();
-    let also = link::get(&app.conn(), own).is_none();
+    let gone = link::get(&app.ledger().conn(), of_other).is_none();
+    let also = link::get(&app.ledger().conn(), own).is_none();
     assert!(gone && also);
 }
 

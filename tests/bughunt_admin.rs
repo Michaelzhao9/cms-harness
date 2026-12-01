@@ -106,9 +106,9 @@ async fn an_admin_whose_surfaces_are_all_gone_still_opens_the_workbench() {
     // The first account is the top one, which has everything; the next can be given surfaces.
     admin_session(&app, "builder").await;
     let s = admin_session(&app, "editor").await;
-    let id: i64 = app.conn().query_row("SELECT id FROM admins WHERE email = 'editor@test'", [], |r| r.get(0)).unwrap();
+    let id: i64 = app.ledger().conn().query_row("SELECT id FROM admins WHERE email = 'editor@test'", [], |r| r.get(0)).unwrap();
     // Given a surface that has since been deleted.
-    cms_harness::auth::set_ends(&app.conn(), id, Some(&["teacher".to_string()])).unwrap();
+    cms_harness::auth::set_ends(&app.ledger().conn(), id, Some(&["teacher".to_string()])).unwrap();
     let (status, _, page) = get_with(&app, "/admin", Some(&s.0)).await;
     assert_eq!(status, StatusCode::OK, "{page}");
 }

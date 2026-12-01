@@ -34,7 +34,7 @@ fn dir() -> PathBuf {
 }
 
 fn on(conn: Connection, data: &Path) -> Shared {
-    App::new(conn, data.to_path_buf(), "http://127.0.0.1:4200".into(), "测试站".into())
+    App::new(common::file_ledger(data), conn, data.to_path_buf(), "http://127.0.0.1:4200".into(), "测试站".into())
 }
 
 /// Every row of every table that is copied, each value through `show`, sorted.
@@ -155,11 +155,13 @@ async fn fill(app: &Shared) -> Made {
     assert_eq!(get_with(app, "/_fn/hello?name=fill", None).await.0, StatusCode::OK);
 
     // What only the settings pages write.
+    let ledger = app.ledger().conn();
+    cms_harness::llm::save(&ledger, "anthropic", "", "claude-test", Some("sk-test")).unwrap();
+    cms_harness::websearch::save(&ledger, "brave", "", "brave-key", true).unwrap();
+    cms_harness::skills::install(&ledger, vec![("SKILL.md".into(), "---\nname: tone\ndescription: 文案的语气\n---\n说人话。".into())], "upload", "builder@test").unwrap();
+    cms_harness::shield::log(&ledger, "203.0.113.9", "probe", "/wp-login.php", "curl/8");
+    drop(ledger);
     let conn = app.conn();
-    cms_harness::llm::save(&conn, "anthropic", "", "claude-test", Some("sk-test")).unwrap();
-    cms_harness::websearch::save(&conn, "brave", "", "brave-key", true).unwrap();
-    cms_harness::skills::install(&conn, vec![("SKILL.md".into(), "---\nname: tone\ndescription: 文案的语气\n---\n说人话。".into())], "upload", "builder@test").unwrap();
-    cms_harness::shield::log(&conn, "203.0.113.9", "probe", "/wp-login.php", "curl/8");
     conn.execute("INSERT INTO site_settings(key, value) VALUES ('kept', '是')", []).unwrap();
     let top: i64 = conn.query_row("SELECT max(id) FROM records", [], |r| r.get(0)).unwrap();
     assert!(top < gone, "the deleted record's row is gone");
@@ -206,12 +208,12 @@ async fn everything_arrives_and_the_site_answers_the_same() {
     for to in engines() {
         let counts = copy_all(&ends.last().unwrap().conn(), &to, false).unwrap();
         let rows = |table: &str| counts.iter().find(|(t, _)| *t == table).unwrap().1;
-        assert_eq!((rows("records"), rows("members"), rows("url_history"), rows("skill_files"), rows("schedules"), rows("timer_runs")), (4, 1, 1, 1, 1, 1), "{counts:?}");
+        assert_eq!((rows("records"), rows("members"), rows("url_history"), rows("schedules"), rows("timer_runs")), (4, 1, 1, 1, 1), "{counts:?}");
         assert!(rows("hook_outbox") > 0 && rows("versions") > rows("releases"), "{counts:?}");
         ends.push(on(to, &data));
     }
     let original = dump(&ends[0].conn());
-    assert!(original.values().filter(|rows| !rows.is_empty()).count() >= 24, "nearly every table has rows: {:?}", original.iter().filter(|(_, rows)| rows.is_empty()).map(|(t, _)| t).collect::<Vec<_>>());
+    assert!(original.values().filter(|rows| !rows.is_empty()).count() >= 19, "most of a system's tables have rows: {:?}", original.iter().filter(|(_, rows)| rows.is_empty()).map(|(t, _)| t).collect::<Vec<_>>());
     for end in &ends[1..] {
         let copy = dump(&end.conn());
         for (table, rows) in &original {
@@ -281,7 +283,7 @@ async fn a_database_that_holds_something_is_refused_unless_it_is_to_be_replaced(
 fn a_copy_that_fails_changes_nothing() {
     // A row the other side's rules refuse, in a table that comes after others.
     let from = sqlite();
-    from.execute_batch("INSERT INTO admins(email, password_hash, role) VALUES ('a@test', 'x', 'builder');
+    from.execute_batch("INSERT INTO collections(name) VALUES ('kept');
         PRAGMA ignore_check_constraints = ON;
         INSERT INTO members(email, password_hash, status) VALUES ('m@test', 'x', 'asleep');").unwrap();
     for to in engines() {

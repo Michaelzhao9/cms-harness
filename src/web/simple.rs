@@ -166,7 +166,7 @@ fn basics_page(app: &crate::App, user: &AdminUser, end: &str, q: &[(String, Stri
     }
     let found = {
         let conn = app.conn();
-        super::admin::ends_of(&conn, &app.name(&conn, true), &|n| crate::ends::url(app, &conn, n)).into_iter().find(|e| e["name"] == end)
+        super::admin::ends_of(&conn, &app.name(&conn, true), &|n| crate::ends::url(app, n)).into_iter().find(|e| e["name"] == end)
     };
     let this = found.ok_or_else(|| Out::Fail(StatusCode::NOT_FOUND, "没有这个端。".into()))?;
     let ctx = json!({ "end": this, "can_build": true, "can_remove": user.whole(), "error": content::said_error(user, q), "done": q.iter().any(|(k, _)| k == "done") });

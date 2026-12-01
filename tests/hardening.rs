@@ -117,7 +117,7 @@ fn an_address_made_up_under_the_admins_static_folder_is_counted() {
 
 #[test]
 fn an_address_on_the_block_list_gets_nothing_from_the_site() {
-    let conn = store();
+    let conn = ledger();
     let s = Shield::default();
     let t = Instant::now();
     assert_eq!(shield::block(&conn, " 203.0.113.7 ", true, "scanner").unwrap(), "203.0.113.7");
@@ -211,10 +211,10 @@ async fn an_address_is_blocked_and_unblocked_from_the_operations_page() {
 #[tokio::test]
 async fn a_wrong_admin_password_is_on_record_with_its_address() {
     let app = app();
-    cms_harness::auth::create_admin(&app.conn(), "boss@test", "builder", Some("secret-pass")).unwrap();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "boss@test", "builder", Some("secret-pass")).unwrap();
     let (status, _, _) = post_form(&app, "/admin/login", None, &[("email", "boss@test"), ("password", "guess")]).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let events = shield::events(&app.conn(), 10).unwrap();
+    let events = shield::events(&app.ledger().conn(), 10).unwrap();
     assert_eq!((events[0]["kind"].as_str(), events[0]["path"].as_str()), (Some("login"), Some("/admin/login")), "{events:?}");
 }
 
@@ -298,9 +298,9 @@ async fn a_members_wrong_password_is_on_record_with_its_address() {
     publish_all(&app);
     let (status, _) = post_json(&app, "/api/v1/members/login", None, serde_json::json!({ "email": "amy@example.com", "password": "not-this-one" })).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let events = shield::events(&app.conn(), 10).unwrap();
+    let events = shield::events(&app.ledger().conn(), 10).unwrap();
     assert_eq!((events[0]["kind"].as_str(), events[0]["path"].as_str()), (Some("login"), Some("/account/login")), "{events:?}");
     // The right one leaves nothing more.
     let (status, _) = post_json(&app, "/api/v1/members/login", None, serde_json::json!({ "email": "amy@example.com", "password": "abc12345" })).await;
-    assert_eq!((status, shield::events(&app.conn(), 10).unwrap().len()), (StatusCode::OK, 1));
+    assert_eq!((status, shield::events(&app.ledger().conn(), 10).unwrap().len()), (StatusCode::OK, 1));
 }

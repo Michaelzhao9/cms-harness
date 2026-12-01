@@ -291,9 +291,9 @@ fn a_server_that_stops_leaves_the_database_in_one_file() {
 #[tokio::test]
 async fn after_a_restore_readers_read_the_restored_database() {
     let app = site();
-    cms_harness::auth::create_admin(&app.conn(), "owner@test", "builder", Some("secret-pass")).unwrap();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "owner@test", "builder", Some("secret-pass")).unwrap();
     let mut backup = std::io::Cursor::new(Vec::new());
-    cms_harness::backup::export(&app.conn(), &app.data_dir, &mut backup).unwrap();
+    cms_harness::backup::export(&app.ledger().conn(), &app.conn(), &app.data_dir, &mut backup).unwrap();
     let (s, _) = post_json(&app, "/api/v1/content/news", None, json!({ "title": "After the backup" })).await;
     assert_eq!(s, StatusCode::CREATED);
     // Readers are open, and have read the database that is about to go.
@@ -316,7 +316,7 @@ async fn after_a_restore_readers_read_the_restored_database() {
 async fn without_readers_a_read_uses_the_writer() {
     let dir = std::env::temp_dir().join(format!("cms-harness-test-{:016x}", rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
-    let memory = cms_harness::App::new(cms_harness::store::setup(Connection::open_in_memory().unwrap()).unwrap(), dir, "http://127.0.0.1:4200".into(), "测试站".into());
+    let memory = cms_harness::App::new(cms_harness::store::setup_ledger(Connection::open_in_memory().unwrap()).unwrap(), cms_harness::store::setup(Connection::open_in_memory().unwrap()).unwrap(), dir, "http://127.0.0.1:4200".into(), "测试站".into());
     assert!(memory.conn().readers().is_none(), "a database in memory cannot be opened twice");
     // Told to have none (`HC_READERS=0`), a database that could have readers is read the same way.
     let none = pooled_app();

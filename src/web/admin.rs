@@ -421,7 +421,7 @@ pub async fn wrap(State(app): State<Shared>, Extension(user): Extension<AdminUse
 fn fit_page(app: &App, user: &AdminUser, end: &str, report: Value, check: Value) -> Out {
     let this = {
         let conn = app.conn();
-        ends_of(&conn, &app.name(&conn, true), &|n| crate::ends::url(app, &conn, n)).into_iter().find(|e| e["name"] == end).unwrap_or(Value::Null)
+        ends_of(&conn, &app.name(&conn, true), &|n| crate::ends::url(app, n)).into_iter().find(|e| e["name"] == end).unwrap_or(Value::Null)
     };
     let ctx = json!({ "end": this, "report": report, "check": check });
     Out::Page(StatusCode::OK, "fit.html", content::shell(app, user, &format!("a:{end}"), ctx))
@@ -481,7 +481,8 @@ pub async fn prefs(State(app): State<Shared>, Extension(user): Extension<AdminUs
         if folds && crate::reach::Reach::of(&conn, &user.actor()).is_some_and(|reach| !reach.end(&f.end)) {
             return Err((StatusCode::BAD_REQUEST, "没有这个端。".to_string()));
         }
-        session::set_pref(&conn, &user.token_hash, &key, &value).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+        drop(conn);
+        session::set_pref(&a.ledger().conn(), &user.token_hash, &key, &value).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
     })
     .await
     .unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, format!("服务器内部错误：{e}"))));
@@ -642,7 +643,7 @@ fn publish_page(app: &App, user: &AdminUser, checked: Option<&[String]>, note: &
     } else if publishable.is_empty() {
         json!({ "ok": false, "problems": ["这些改动你都没有权限发布。"] })
     } else {
-        match changes::dry_run_publish(&app.conn(), &actor, Some(&publishable)) {
+        match changes::dry_run_publish(&app.conn(), &app.ledger().read(), &actor, Some(&publishable)) {
             Ok(_) => json!({ "ok": true }),
             Err(e) => {
                 let rest = e.strip_prefix("发布被拦下，什么都没有上线。").unwrap_or(&e);

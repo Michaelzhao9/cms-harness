@@ -34,7 +34,7 @@ async fn chat_turn(app: &Shared, session: &(String, String), text: &str) {
     assert!(s.is_redirection() || s.is_success(), "{s} {body}");
     let mut h = HeaderMap::new();
     h.insert(header::COOKIE, session.0.parse().unwrap());
-    let token = cms_harness::web::session::from_cookie(&app.conn(), &h).unwrap().token_hash;
+    let token = cms_harness::web::session::from_cookie(&app.ledger().conn(), &h).unwrap().token_hash;
     for _ in 0..500 {
         let c = app.chat.get(&token);
         if !c.running {

@@ -278,7 +278,7 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
         "set_translation" => set_translation(conn, actor, &app.origin, parse(name, args)?),
         "translation_status" => translation_status(conn, parse(name, args)?),
         "list_pending" => parse::<NoArgs>(name, args).and_then(|_| pending_view(conn)),
-        "publish" => publish(conn, actor, parse(name, args)?),
+        "publish" => publish(conn, &app.ledger().read(), actor, parse(name, args)?),
         "list_versions" => list_versions(conn, parse(name, args)?),
         "restore_version" => restore_version(conn, actor, parse(name, args)?),
         "layout_record" => layout_record(conn, actor, parse(name, args)?),
@@ -323,7 +323,7 @@ fn dispatch(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value
             let a: FunctionLog = parse(name, args)?;
             crate::func::log(conn, a.path.as_deref(), a.limit.unwrap_or(20))
         }
-        "list_ends" => parse::<NoArgs>(name, args).and_then(|_| crate::ends::list(conn, &app.name(conn, true), &|n| crate::ends::url(app, conn, n))),
+        "list_ends" => parse::<NoArgs>(name, args).and_then(|_| crate::ends::list(conn, &app.name(conn, true), &|n| crate::ends::url(app, n))),
         "set_end" => {
             let a: SetEnd = parse(name, args)?;
             let change = crate::ends::Change { title: a.title, enter: a.enter, tags: a.tags, people_title: a.people_title, tags_title: a.tags_title, accounts: a.accounts, signup: a.signup };

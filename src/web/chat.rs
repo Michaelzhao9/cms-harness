@@ -115,7 +115,7 @@ fn cards_view(app: &App, cards: &[crate::chat::Card]) -> Vec<Value> {
                 }
                 match card {
                     crate::chat::Card::Request { targets, .. } | crate::chat::Card::Published { targets, .. } => v["targets"] = json!(crate::changes::describe(&conn, targets)),
-                    crate::chat::Card::Connect { app: kind, admin } => v["now"] = super::channels::card(app, &conn, *admin, kind),
+                    crate::chat::Card::Connect { app: kind, admin } => v["now"] = super::channels::card(app, *admin, kind),
                 }
                 v
             })
@@ -212,7 +212,7 @@ pub fn view(app: &App, user: &AdminUser) -> Value {
             Some(reach) => order.into_iter().filter(|t| reach.named(&conn, t)).collect(),
             None => order,
         };
-        (order, user.actor().can(crate::auth::Scope::Publish) && chat::publishes_directly(&conn, user.id), marks)
+        (order, user.actor().can(crate::auth::Scope::Publish) && chat::publishes_directly(&app.ledger().read(), user.id), marks)
     };
     let turns = turns(app, &c, &order, &marks);
     let current = c.turns.last();
@@ -316,7 +316,7 @@ pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUse
         let chat_ctx = if chat_ctx.starts_with("page:") { format!("page:{p}") } else { chat_ctx };
         let link = |w: &str, v: &str, m: bool| format!("/admin?p={p}&w={w}&v={v}&marks={}", if m { 1 } else { 0 });
         // Drafts come from the admin's own preview entry; live is the live site itself (on its own origin in separate).
-        let token = super::session::issue_preview(&app.conn(), &user.token_hash).map_err(content::internal)?;
+        let token = super::session::issue_preview(&app.ledger().conn(), &user.token_hash).map_err(content::internal)?;
         let preview_base = format!("/_hc/preview/{token}");
         // Only a checked origin goes into the page unescaped.
         let live_base = if addr.admin.is_some() { super::address::normalize(&app.origin).unwrap_or_default() } else { String::new() };
@@ -456,7 +456,7 @@ pub async fn approve(State(app): State<Shared>, Extension(user): Extension<Admin
     let done_ = tokio::task::spawn_blocking(move || {
         let conn = a.conn();
         let asked = crate::requests::get(&conn, id)?;
-        crate::requests::approve(&conn, &actor, id).map(|release| (asked, release))
+        crate::requests::approve(&conn, &a.ledger().read(), &actor, id).map(|release| (asked, release))
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
@@ -529,7 +529,7 @@ pub async fn undo(State(app): State<Shared>, Extension(user): Extension<AdminUse
             return Err("这次发布的东西之后都又改过了，没有可以撤回的：可以到“发布记录”里一样一样恢复。".to_string());
         }
         let list = back.iter().map(|t| Target::parse(t)).collect::<Result<Vec<_>, _>>()?;
-        if let Err(e) = changes::publish(&conn, &actor, Some(&list), &format!("撤回第 {release} 次发布")) {
+        if let Err(e) = changes::publish(&conn, &a.ledger().read(), &actor, Some(&list), &format!("撤回第 {release} 次发布")) {
             // Nothing half done: the drafts put back are dropped again.
             for t in &list {
                 let _ = changes::discard(&conn, t);

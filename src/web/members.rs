@@ -75,7 +75,7 @@ async fn enter(app: &Shared, which: &str, f: &AccountForm, who: String, device: 
     // stopped and an admin's wrong passwords (once a minute for an address, like those).
     if matches!(&done, Some(Err(e)) if e == members::BAD_LOGIN || e == members::LOCKED) && app.shield.may_log(&client, "login", std::time::Instant::now()) {
         let (a, ua) = (app.clone(), headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string());
-        let _ = tokio::task::spawn_blocking(move || crate::shield::log(&a.conn(), &client, "login", "/account/login", &ua)).await;
+        let _ = tokio::task::spawn_blocking(move || crate::shield::log(&a.ledger().conn(), &client, "login", "/account/login", &ua)).await;
     }
     done
 }
@@ -401,7 +401,7 @@ pub async fn submit_form(
         let conn = a.conn();
         let def = crate::changes::live_def(&conn, &collection).map_err(|_| format!("没有可以提交的“{collection}”。"))?;
         let data = typed_form(&def, &pairs)?;
-        let who = match crate::access::viewer(&conn, None, token.as_deref(), &at) {
+        let who = match crate::access::viewer(&conn, false, token.as_deref(), &at) {
             crate::access::Viewer::Member(id) => crate::access::Submitter::Member(id),
             _ => crate::access::Submitter::Public(who_client),
         };

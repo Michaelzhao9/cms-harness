@@ -78,7 +78,7 @@ async fn separate_addresses_route_by_host() {
     let app = app();
     site_with_a_page(&app);
     let s = admin_session(&app, "builder").await;
-    address::save(&app.conn(), Some(ADMIN)).unwrap();
+    address::save(&app.ledger().conn(), Some(ADMIN)).unwrap();
     assert_eq!(app.admin_address().as_deref(), Some(ADMIN));
 
     // Admin paths on the site host do not exist, whatever the request carries. No Host counts as the site's.
@@ -135,7 +135,7 @@ async fn separate_addresses_route_by_host() {
     assert_eq!(on(&app, SITE_HOST, &draft, None, None, &[]).await.0, StatusCode::NOT_FOUND);
     assert_eq!(on(&app, ADMIN_HOST, "/_hc/preview.js", None, None, &[]).await.0, StatusCode::OK);
     // Admin posts carry the admin's origin.
-    let csrf = { let mut m = HeaderMap::new(); m.insert(header::COOKIE, cookie.parse().unwrap()); cms_harness::web::session::from_cookie(&app.conn(), &m).unwrap().csrf };
+    let csrf = { let mut m = HeaderMap::new(); m.insert(header::COOKIE, cookie.parse().unwrap()); cms_harness::web::session::from_cookie(&app.ledger().conn(), &m).unwrap().csrf };
     let (status, _, _) = on(&app, ADMIN_HOST, "/admin/prefs", Some(&cookie), Some(&[("nav", "collapsed"), ("csrf", &csrf)]), &[("origin", ADMIN)]).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     // Settings name each address for what it is, and say nothing about the shared-address risk.
@@ -230,7 +230,7 @@ async fn the_environment_overrides_the_saved_choice() {
 
     // `off` forces one address over a saved separate.
     let other = common::app();
-    address::save(&other.conn(), Some(ADMIN)).unwrap();
+    address::save(&other.ledger().conn(), Some(ADMIN)).unwrap();
     other.env_admin_origin.set(None).unwrap();
     assert_eq!(other.admin_address(), None);
     assert_eq!(on(&other, SITE_HOST, "/admin/login", None, None, &[]).await.0, StatusCode::OK);
@@ -247,8 +247,8 @@ async fn the_cli_recovers_a_locked_out_admin_without_a_restart() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("https://admin.example.com/admin"), "{}", String::from_utf8_lossy(&out.stdout));
     // The running server reads the choice from the database again within `cache::FRESH`: no restart.
-    let db = dir.join("harness.db");
-    let app = cms_harness::App::new(cms_harness::store::open(db.to_str().unwrap()).unwrap(), dir.clone(), SITE.into(), "站".into());
+    let env = cms_harness::store::open_environment(&dir, &dir.join("harness.db"), None, true).unwrap();
+    let app = cms_harness::App::new(env.ledger, env.site, dir.clone(), SITE.into(), "站".into());
     assert_eq!(app.admin_address().as_deref(), Some("https://admin.example.com"));
     assert_eq!(on(&app, SITE_HOST, "/admin/login", None, None, &[]).await.0, StatusCode::NOT_FOUND);
 

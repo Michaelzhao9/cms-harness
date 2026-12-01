@@ -59,7 +59,7 @@ async fn searxng() -> String {
 #[test]
 fn settings_need_what_each_service_needs_and_keep_the_key() {
     let app = app();
-    let conn = app.conn();
+    let conn = app.ledger().conn();
     assert!(websearch::active(&conn).is_none(), "off by default");
     assert!(websearch::save(&conn, "brave", "", "", true).unwrap_err().contains("需要密钥"));
     assert!(websearch::save(&conn, "searxng", "", "", true).unwrap_err().contains("网址"));
@@ -93,7 +93,7 @@ async fn the_chat_gets_the_tools_only_when_a_builder_turns_them_on() {
     assert!(!m.seen.lock().unwrap()[0].0.iter().any(|t| t == "web_search"), "off: no tools");
 
     let base = searxng().await;
-    websearch::save(&app.conn(), "searxng", &base, "", true).unwrap();
+    websearch::save(&app.ledger().conn(), "searxng", &base, "", true).unwrap();
     m.replies.lock().unwrap().extend([
         tool("1", "web_search", json!({ "query": "釉色" })),
         tool("2", "fetch_page", json!({ "url": format!("{base}/search?q=x") })),
@@ -126,7 +126,7 @@ async fn only_builders_change_it() {
     let b = admin_session(&app, "builder").await;
     let (status, _, _) = post_form(&app, "/admin/settings/web-search", Some(&b), &[("provider", "brave"), ("key", "k"), ("enabled", "1")]).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    assert!(websearch::active(&app.conn()).is_some());
+    assert!(websearch::active(&app.ledger().conn()).is_some());
     let (_, _, page) = get_with(&app, "/admin/settings", Some(&b.0)).await;
     assert!(page.contains("id=\"s-web\"") && !page.contains("value=\"k\""), "the key is never shown");
 }

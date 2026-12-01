@@ -77,28 +77,28 @@ impl Attempt {
 /// (`login_finish` removes the count when the password matches). Fails with `LOCKED` when the client address has
 /// failed too often, with `auth::BUSY` when too many wait to try this email (see `auth::attempt`). The caller
 /// waits `Attempt::wait`, verifies outside the database lock, then calls `login_finish`.
-pub fn login_begin(conn: &Connection, email: &str, client_key: &str) -> Result<Attempt, String> {
-    login_begin_known(conn, email, client_key, None)
+pub fn login_begin(ledger: &Connection, email: &str, client_key: &str) -> Result<Attempt, String> {
+    login_begin_known(ledger, email, client_key, None)
 }
 
 /// `login_begin`, from a browser that presents the token it was left the last time it logged in (`device`): when
 /// the token is this account's, the limits on strangers are not in its way (`auth::device_turn`).
-pub fn login_begin_known(conn: &Connection, email: &str, client_key: &str, device: Option<&str>) -> Result<Attempt, String> {
+pub fn login_begin_known(ledger: &Connection, email: &str, client_key: &str, device: Option<&str>) -> Result<Attempt, String> {
     let db = |e: crate::db::Error| format!("读取数据库失败：{e}");
     let email = auth::normalize_email(email);
     let (email_key, client_key) = (format!("email:{email}"), format!("ip:{client_key}"));
-    conn.execute("DELETE FROM login_attempts WHERE at <= datetime('now', '-15 minutes')", []).map_err(db)?;
-    let found: Option<(i64, String)> = conn
+    ledger.execute("DELETE FROM login_attempts WHERE at <= datetime('now', '-15 minutes')", []).map_err(db)?;
+    let found: Option<(i64, String)> = ledger
         .query_row("SELECT id, password_hash FROM admins WHERE lower(email) = ?1 ORDER BY id LIMIT 1", [&email], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
         .map_err(db)?;
     let device = match &found {
-        Some((id, _)) => auth::device_turn(conn, &format!("admin:{id}"), device).map_err(db)?,
+        Some((id, _)) => auth::device_turn(ledger, &format!("admin:{id}"), device).map_err(db)?,
         None => None,
     };
     let (rows, wait) = match &device {
         Some(_) => ([0, 0], std::time::Duration::ZERO),
-        None => match auth::attempt(conn, "login_attempts", &email_key, &client_key).map_err(db)? {
+        None => match auth::attempt(ledger, "login_attempts", &email_key, &client_key).map_err(db)? {
             auth::Turn::Go { rows, wait } => (rows, wait),
             auth::Turn::Locked => return Err(LOCKED.into()),
             auth::Turn::Busy => return Err(auth::BUSY.into()),
@@ -117,26 +117,26 @@ pub fn dummy_hash() -> &'static str {
 /// Records the outcome and opens a session when the password matched. Returns the cookie token; only its hash is
 /// stored. The error is `BAD_LOGIN` for both unknown emails and wrong passwords.
 /// `lang` becomes the admin's language when they have not chosen one (the browser's language at first login).
-pub fn login_finish(conn: &Connection, _email: &str, attempt: Attempt, ok: bool, lang: &str) -> Result<String, String> {
+pub fn login_finish(ledger: &Connection, _email: &str, attempt: Attempt, ok: bool, lang: &str) -> Result<String, String> {
     let db = |e: crate::db::Error| format!("读取数据库失败：{e}");
     // A failure was already counted by `login_begin`: it now counts against the address.
     let Some((admin_id, _)) = attempt.found.as_ref().filter(|_| ok).cloned() else {
-        auth::failed(conn, "login_attempts", attempt.rows).map_err(db)?;
+        auth::failed(ledger, "login_attempts", attempt.rows).map_err(db)?;
         return Err(BAD_LOGIN.into());
     };
     // Only this attempt's own rows go: the email's line stays as full as the guessers made it, or each login of the
     // owner's would hand them a fresh run of fast guesses. It empties by itself in a quarter of an hour.
-    conn.execute("DELETE FROM login_attempts WHERE rowid IN (?1, ?2)", params![attempt.rows[0], attempt.rows[1]]).map_err(db)?;
+    ledger.execute("DELETE FROM login_attempts WHERE rowid IN (?1, ?2)", params![attempt.rows[0], attempt.rows[1]]).map_err(db)?;
     if let Some(device) = &attempt.device {
-        auth::device_ok(conn, device).map_err(db)?;
+        auth::device_ok(ledger, device).map_err(db)?;
     }
-    conn.execute("DELETE FROM admin_sessions WHERE expires_at <= datetime('now')", []).map_err(db)?;
-    let prefs: String = conn.query_row("SELECT prefs FROM admins WHERE id = ?1", [admin_id], |r| r.get(0)).map_err(db)?;
+    ledger.execute("DELETE FROM admin_sessions WHERE expires_at <= datetime('now')", []).map_err(db)?;
+    let prefs: String = ledger.query_row("SELECT prefs FROM admins WHERE id = ?1", [admin_id], |r| r.get(0)).map_err(db)?;
     if parse_prefs(&prefs)["lang"].is_null() {
-        conn.execute("UPDATE admins SET prefs = ?2 WHERE id = ?1", params![admin_id, with_pref(&prefs, "lang", lang)]).map_err(db)?;
+        ledger.execute("UPDATE admins SET prefs = ?2 WHERE id = ?1", params![admin_id, with_pref(&prefs, "lang", lang)]).map_err(db)?;
     }
     let token = random_hex();
-    conn.execute(
+    ledger.execute(
         "INSERT INTO admin_sessions(token_hash, admin_id, csrf, expires_at) VALUES(?1, ?2, ?3, datetime('now', '+30 days'))",
         params![sha256_hex(&token), admin_id, random_hex()],
     )
@@ -145,19 +145,19 @@ pub fn login_finish(conn: &Connection, _email: &str, attempt: Attempt, ok: bool,
 }
 
 /// `login_begin`, verify, `login_finish` in one go, without the wait (tests and the CLI; request handlers split it).
-pub fn login(conn: &Connection, email: &str, password: &str, client_key: &str) -> Result<String, String> {
-    let attempt = login_begin(conn, email, client_key)?;
+pub fn login(ledger: &Connection, email: &str, password: &str, client_key: &str) -> Result<String, String> {
+    let attempt = login_begin(ledger, email, client_key)?;
     let ok = auth::verify_password(attempt.found.as_ref().map_or(dummy_hash(), |f| f.1.as_str()), password);
-    login_finish(conn, email, attempt, ok, "zh")
+    login_finish(ledger, email, attempt, ok, "zh")
 }
 
-pub fn logout(conn: &Connection, token_hash: &str) {
-    let _ = conn.execute("DELETE FROM admin_sessions WHERE token_hash = ?1", [token_hash]);
+pub fn logout(ledger: &Connection, token_hash: &str) {
+    let _ = ledger.execute("DELETE FROM admin_sessions WHERE token_hash = ?1", [token_hash]);
 }
 
 /// The logged-in admin, or `None`. An expired session is deleted when seen.
-pub fn from_cookie(conn: &Connection, headers: &HeaderMap) -> Option<AdminUser> {
-    cookie_values(headers, COOKIE).iter().find_map(|t| from_token(conn, t))
+pub fn from_cookie(ledger: &Connection, headers: &HeaderMap) -> Option<AdminUser> {
+    cookie_values(headers, COOKIE).iter().find_map(|t| from_token(ledger, t))
 }
 
 /// Whether the request comes from a phone, by what the browser says of itself.
@@ -183,35 +183,35 @@ pub fn current(app: &crate::App, headers: &HeaderMap) -> Option<AdminUser> {
     if tokens.is_empty() {
         return None;
     }
-    let read = app.read();
-    if read.is_writer() {
-        return tokens.iter().find_map(|t| from_token(&read, t)).map(|u| on_this_device(u, headers));
+    let ledger = app.ledger().read();
+    if ledger.is_writer() {
+        return tokens.iter().find_map(|t| from_token(&ledger, t)).map(|u| on_this_device(u, headers));
     }
-    let found = tokens.iter().find_map(|t| lookup(&read, t));
-    drop(read);
+    let found = tokens.iter().find_map(|t| lookup(&ledger, t));
+    drop(ledger);
     match found {
         Some((user, true)) => Some(on_this_device(user, headers)),
         Some((user, false)) => {
-            logout(&app.conn(), &user.token_hash);
+            logout(&app.ledger().conn(), &user.token_hash);
             None
         }
         None => None,
     }
 }
 
-fn from_token(conn: &Connection, token: &str) -> Option<AdminUser> {
-    let (user, live) = lookup(conn, token)?;
+fn from_token(ledger: &Connection, token: &str) -> Option<AdminUser> {
+    let (user, live) = lookup(ledger, token)?;
     if !live {
-        logout(conn, &user.token_hash);
+        logout(ledger, &user.token_hash);
         return None;
     }
     Some(user)
 }
 
 /// The admin a session token belongs to, and whether the session is still good.
-fn lookup(conn: &Connection, token: &str) -> Option<(AdminUser, bool)> {
+fn lookup(ledger: &Connection, token: &str) -> Option<(AdminUser, bool)> {
     let token_hash = sha256_hex(token);
-    conn.query_row(
+    ledger.query_row(
             "SELECT a.id, a.email, a.role, s.csrf, a.prefs, s.prefs, s.expires_at > datetime('now'), a.ends, a.top
              FROM admin_sessions s JOIN admins a ON a.id = s.admin_id WHERE s.token_hash = ?1",
             [&token_hash],
@@ -241,13 +241,13 @@ fn lookup(conn: &Connection, token: &str) -> Option<(AdminUser, bool)> {
 // gets a fresh one. It dies with its session (logout, password change) and after an hour without use.
 
 /// A new preview token for the session with this token hash.
-pub fn issue_preview(conn: &Connection, token_hash: &str) -> Result<String, String> {
+pub fn issue_preview(ledger: &Connection, token_hash: &str) -> Result<String, String> {
     let db = |e: crate::db::Error| format!("保存预览链接失败：{e}");
-    conn.execute("DELETE FROM preview_tokens WHERE expires_at <= datetime('now')", []).map_err(db)?;
+    ledger.execute("DELETE FROM preview_tokens WHERE expires_at <= datetime('now')", []).map_err(db)?;
     let mut bytes = [0u8; 16];
     OsRng.fill_bytes(&mut bytes);
     let token = hex::encode(bytes);
-    conn.execute(
+    ledger.execute(
         "INSERT INTO preview_tokens(token_hash, session, expires_at, created_at) VALUES(?1, ?2, datetime('now', '+1 hour'), datetime('now'))",
         params![sha256_hex(&token), token_hash],
     )
@@ -258,11 +258,11 @@ pub fn issue_preview(conn: &Connection, token_hash: &str) -> Result<String, Stri
 /// Whether a preview token is live (and its session too), asked without writing anything: `Some(true)` when it
 /// runs out within half an hour and `use_preview` should keep it alive, `Some(false)` when it is good as it is.
 /// What is not shaped like a token asks the database nothing.
-pub fn preview_live(conn: &Connection, token: &str) -> Option<bool> {
+pub fn preview_live(ledger: &Connection, token: &str) -> Option<bool> {
     if !(token.len() == 32 && token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) {
         return None;
     }
-    conn.query_row(
+    ledger.query_row(
         "SELECT expires_at < datetime('now', '+30 minutes') FROM preview_tokens
          WHERE token_hash = ?1 AND expires_at > datetime('now') AND coalesce(created_at, expires_at) > datetime('now', '-8 hours')
          AND session IN (SELECT token_hash FROM admin_sessions WHERE expires_at > datetime('now'))",
@@ -274,9 +274,9 @@ pub fn preview_live(conn: &Connection, token: &str) -> Option<bool> {
 
 /// True when the token is live (and its session too); each use keeps it alive for another hour, at most 8 hours
 /// after it was issued: a draft script that reads the token out of its URL cannot keep it alive for weeks.
-pub fn use_preview(conn: &Connection, token: &str) -> bool {
+pub fn use_preview(ledger: &Connection, token: &str) -> bool {
     let ok = token.len() == 32 && token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    ok && conn
+    ok && ledger
         .execute(
             "UPDATE preview_tokens SET expires_at = CASE WHEN datetime('now', '+1 hour') < datetime(coalesce(created_at, expires_at), '+8 hours')
                THEN datetime('now', '+1 hour') ELSE datetime(coalesce(created_at, expires_at), '+8 hours') END
@@ -288,8 +288,8 @@ pub fn use_preview(conn: &Connection, token: &str) -> bool {
 }
 
 /// The language of the admin a preview token belongs to: the preview shows built-in pages the way the admin reads.
-pub fn preview_lang(conn: &Connection, token: &str) -> Option<crate::i18n::Lang> {
-    let prefs = conn
+pub fn preview_lang(ledger: &Connection, token: &str) -> Option<crate::i18n::Lang> {
+    let prefs = ledger
         .query_row(
             "SELECT a.prefs, s.prefs FROM preview_tokens p JOIN admin_sessions s ON s.token_hash = p.session
              JOIN admins a ON a.id = s.admin_id WHERE p.token_hash = ?1",
@@ -301,8 +301,8 @@ pub fn preview_lang(conn: &Connection, token: &str) -> Option<crate::i18n::Lang>
 }
 
 /// The admin a preview token was made for, as an actor with the surfaces they have now.
-pub fn preview_actor(conn: &Connection, token: &str) -> Option<auth::Actor> {
-    conn.query_row(
+pub fn preview_actor(ledger: &Connection, token: &str) -> Option<auth::Actor> {
+    ledger.query_row(
         "SELECT a.email, a.role, a.ends FROM preview_tokens p JOIN admin_sessions s ON s.token_hash = p.session
          JOIN admins a ON a.id = s.admin_id WHERE p.token_hash = ?1",
         [sha256_hex(token)],
@@ -312,21 +312,21 @@ pub fn preview_actor(conn: &Connection, token: &str) -> Option<auth::Actor> {
 }
 
 /// Stores one string preference on the admin account, kept across sessions.
-pub fn set_admin_pref(conn: &Connection, admin_id: i64, key: &str, value: &str) -> Result<(), String> {
-    set_pref_in(conn, "admins", "id", crate::db::Value::Integer(admin_id), key, value)
+pub fn set_admin_pref(ledger: &Connection, admin_id: i64, key: &str, value: &str) -> Result<(), String> {
+    set_pref_in(ledger, "admins", "id", crate::db::Value::Integer(admin_id), key, value)
 }
 
 /// Stores one string preference in the session's `prefs`.
-pub fn set_pref(conn: &Connection, token_hash: &str, key: &str, value: &str) -> Result<(), String> {
-    set_pref_in(conn, "admin_sessions", "token_hash", crate::db::Value::Text(token_hash.into()), key, value)
+pub fn set_pref(ledger: &Connection, token_hash: &str, key: &str, value: &str) -> Result<(), String> {
+    set_pref_in(ledger, "admin_sessions", "token_hash", crate::db::Value::Text(token_hash.into()), key, value)
 }
 
 /// Sets one preference in the `prefs` of the row of `table` whose `column` is `id`, if there is such a row.
-fn set_pref_in(conn: &Connection, table: &str, column: &str, id: crate::db::Value, key: &str, value: &str) -> Result<(), String> {
+fn set_pref_in(ledger: &Connection, table: &str, column: &str, id: crate::db::Value, key: &str, value: &str) -> Result<(), String> {
     let db = |e: crate::db::Error| format!("保存偏好失败：{e}");
-    let prefs: Option<String> = conn.query_row(&format!("SELECT prefs FROM {table} WHERE {column} = ?1"), [&id], |r| r.get(0)).optional().map_err(db)?;
+    let prefs: Option<String> = ledger.query_row(&format!("SELECT prefs FROM {table} WHERE {column} = ?1"), [&id], |r| r.get(0)).optional().map_err(db)?;
     let Some(prefs) = prefs else { return Ok(()) };
-    conn.execute(&format!("UPDATE {table} SET prefs = ?1 WHERE {column} = ?2"), params![with_pref(&prefs, key, value), id]).map(drop).map_err(db)
+    ledger.execute(&format!("UPDATE {table} SET prefs = ?1 WHERE {column} = ?2"), params![with_pref(&prefs, key, value), id]).map(drop).map_err(db)
 }
 
 pub fn check_csrf(user: &AdminUser, form_token: &str) -> Result<(), StatusCode> {
@@ -341,15 +341,15 @@ pub fn check_csrf(user: &AdminUser, form_token: &str) -> Result<(), StatusCode> 
 /// sessions are ended, so a turn their assistant is on ends too.
 // ponytail: `cms-harness admin <email>` on the command line is another process and cannot end a running turn;
 // it stops at the turn's own cap. Check the session in `chat::halted` if that ever matters.
-pub fn tokens_of(conn: &Connection, id: i64) -> Vec<String> {
-    let Ok(mut q) = conn.prepare("SELECT token_hash FROM admin_sessions WHERE admin_id = ?1") else { return vec![] };
+pub fn tokens_of(ledger: &Connection, id: i64) -> Vec<String> {
+    let Ok(mut q) = ledger.prepare("SELECT token_hash FROM admin_sessions WHERE admin_id = ?1") else { return vec![] };
     q.query_map([id], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
 }
 
 /// Sets a new password and ends every other session of this admin.
-pub fn change_password(conn: &Connection, admin_id: i64, old: &str, new: &str, keep_token_hash: &str) -> Result<(), String> {
+pub fn change_password(ledger: &Connection, admin_id: i64, old: &str, new: &str, keep_token_hash: &str) -> Result<(), String> {
     let db = |e: crate::db::Error| format!("读取数据库失败：{e}");
-    let hash: String = conn
+    let hash: String = ledger
         .query_row("SELECT password_hash FROM admins WHERE id = ?1", [admin_id], |r| r.get(0))
         .optional()
         .map_err(db)?
@@ -357,23 +357,23 @@ pub fn change_password(conn: &Connection, admin_id: i64, old: &str, new: &str, k
     // Five wrong tries in 15 minutes, then none: a session someone else holds is not a way to guess the password
     // (and each try is a hash, made while the caller holds the database).
     let key = format!("old-password:{admin_id}");
-    let tried: i64 = conn.query_row("SELECT count(*) FROM login_attempts WHERE key = ?1 AND at > datetime('now', '-15 minutes')", [&key], |r| r.get(0)).map_err(db)?;
+    let tried: i64 = ledger.query_row("SELECT count(*) FROM login_attempts WHERE key = ?1 AND at > datetime('now', '-15 minutes')", [&key], |r| r.get(0)).map_err(db)?;
     if tried >= 5 {
         return Err("原密码输错太多次了：请 15 分钟后再试。".into());
     }
     if !auth::verify_password(&hash, old) {
-        conn.execute("INSERT INTO login_attempts(key) VALUES (?1)", [&key]).map_err(db)?;
+        ledger.execute("INSERT INTO login_attempts(key) VALUES (?1)", [&key]).map_err(db)?;
         return Err("原密码不正确，请重新输入。".into());
     }
     if new.chars().count() < 8 {
         return Err("新密码至少要 8 个字符，请换一个更长的密码。".into());
     }
-    conn.execute("UPDATE admins SET password_hash = ?1 WHERE id = ?2", params![auth::hash_password(new), admin_id]).map_err(db)?;
-    conn.execute("DELETE FROM admin_sessions WHERE admin_id = ?1 AND token_hash != ?2", params![admin_id, keep_token_hash]).map_err(db)?;
+    ledger.execute("UPDATE admins SET password_hash = ?1 WHERE id = ?2", params![auth::hash_password(new), admin_id]).map_err(db)?;
+    ledger.execute("DELETE FROM admin_sessions WHERE admin_id = ?1 AND token_hash != ?2", params![admin_id, keep_token_hash]).map_err(db)?;
     // Whoever had the old password may have had a browser the account was known by.
-    auth::forget_devices(conn, &format!("admin:{admin_id}")).map_err(db)?;
+    auth::forget_devices(ledger, &format!("admin:{admin_id}")).map_err(db)?;
     // Or a chat app paired with the account: its worker stops when it finds the connection gone.
-    conn.execute("DELETE FROM connections WHERE admin_id = ?1", [admin_id]).map_err(db)?;
+    ledger.execute("DELETE FROM connections WHERE admin_id = ?1", [admin_id]).map_err(db)?;
     Ok(())
 }
 

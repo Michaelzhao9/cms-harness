@@ -53,7 +53,10 @@ fn set(p: &Mutex<Pending>, stage: &'static str, note: &str) {
 pub async fn begin(app: &Shared, admin: Owner) -> Result<(), String> {
     let login = weixin::Login::start().await?;
     let svg = super::qr_svg(&login.show)?;
-    let stamp = stamp(&app.read(), admin);
+    let stamp = match admin {
+        Owner::Admin(_) => stamp(&app.ledger().read(), admin),
+        Owner::Member(_) => stamp(&app.read(), admin),
+    };
     let p = Arc::new(Mutex::new(Pending { show: login.show.clone(), svg, stage: "wait", note: String::new(), pin: None, rev: 1, began: Instant::now() }));
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(who(app, admin), p.clone());
     tokio::spawn(follow(app.clone(), admin, p, login, stamp));
@@ -64,6 +67,7 @@ pub async fn begin(app: &Shared, admin: Owner) -> Result<(), String> {
 /// is gone as well once they are turned off.
 pub(crate) fn stamp(conn: &crate::db::Connection, owner: Owner) -> Option<String> {
     use crate::db::OptionalExtension;
+    // `conn` is the ledger for an admin, the member's system for a member.
     let (sql, id) = match owner {
         Owner::Admin(id) => ("SELECT password_hash FROM admins WHERE id = ?1", id),
         Owner::Member(id) => ("SELECT password_hash FROM members WHERE id = ?1 AND status = 'active'", id),
@@ -143,13 +147,18 @@ async fn follow(app: Shared, admin: Owner, p: Arc<Mutex<Pending>>, mut login: we
                 // A sign-in begun before the account was removed or given a new password is not finished after
                 // it: whoever began it may be the one the new password was meant to keep out.
                 let made = tokio::task::spawn_blocking(move || {
-                    let conn = a.conn();
-                    if began_as.is_none() || stamp(&conn, admin) != began_as {
-                        return Err("这个账号的密码在扫码期间改过了，或者账号已经不在了，所以没有连接。请重新点一次「连接微信」。".to_string());
-                    }
+                    let changed = |conn: &crate::db::Connection| began_as.is_none() || stamp(conn, admin) != began_as;
+                    let refused = "这个账号的密码在扫码期间改过了，或者账号已经不在了，所以没有连接。请重新点一次「连接微信」。".to_string();
+                    // Checked and kept on the one writer: of the account's own database, the ledger's for an admin.
                     match admin {
-                        Owner::Admin(id) => link::create(&conn, Kind::Weixin, id, &peer, &secret),
-                        Owner::Member(id) => crate::assistant::weixin::keep(&a, &conn, id, &peer, secret),
+                        Owner::Admin(id) => {
+                            let ledger = a.ledger().conn();
+                            if changed(&ledger) { Err(refused) } else { link::create(&ledger, Kind::Weixin, id, &peer, &secret) }
+                        }
+                        Owner::Member(id) => {
+                            let conn = a.conn();
+                            if changed(&conn) { Err(refused) } else { crate::assistant::weixin::keep(&a, &conn, id, &peer, secret) }
+                        }
                     }
                 })
                 .await

@@ -11,14 +11,14 @@ fn requested(app: &cms_harness::Shared, origin: &str) -> (i64, i64) {
     news(app);
     publish_all(app);
     let id = ok(app, &builder(), "create_record", json!({"collection": "news", "data": {"title": "a", "slug": "a"}, "note": "x"}))["id"].as_i64().unwrap();
-    let rid = requests::create(&app.conn(), &builder(), &[format!("record:{id}")], "加一条", origin).unwrap();
+    let rid = requests::create(&app.conn(), &app.ledger().read(), &builder(), &[format!("record:{id}")], "加一条", origin).unwrap();
     (id, rid)
 }
 
 fn token_hash(app: &cms_harness::Shared, cookie: &str) -> String {
     let mut h = axum::http::HeaderMap::new();
     h.insert(axum::http::header::COOKIE, cookie.parse().unwrap());
-    cms_harness::web::session::from_cookie(&app.conn(), &h).unwrap().token_hash
+    cms_harness::web::session::from_cookie(&app.ledger().conn(), &h).unwrap().token_hash
 }
 
 #[tokio::test]
@@ -81,7 +81,7 @@ async fn an_editor_saying_yes_to_structure_is_told_why_not() {
     let app = app();
     let session = admin_session(&app, "editor").await;
     news(&app);
-    let rid = requests::create(&app.conn(), &builder(), &["collection:news".to_string()], "新集合", "chat:x").unwrap();
+    let rid = requests::create(&app.conn(), &app.ledger().read(), &builder(), &["collection:news".to_string()], "新集合", "chat:x").unwrap();
     let (status, _, body) = post_form(&app, &format!("/admin/requests/{rid}/approve"), Some(&session), &[]).await;
     assert!(status != axum::http::StatusCode::SEE_OTHER || body.contains("权限"), "{status} {body}");
     assert_eq!(requests::get(&app.conn(), rid).unwrap().unwrap().status, "pending");

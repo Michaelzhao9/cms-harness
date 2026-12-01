@@ -51,7 +51,7 @@ fn with_model(app: &Shared, replies: Vec<Reply>, gate: Option<Arc<Notify>>) -> A
 fn token_hash(app: &Shared, cookie: &str) -> String {
     let mut h = HeaderMap::new();
     h.insert(header::COOKIE, cookie.parse().unwrap());
-    cms_harness::web::session::from_cookie(&app.conn(), &h).unwrap().token_hash
+    cms_harness::web::session::from_cookie(&app.ledger().conn(), &h).unwrap().token_hash
 }
 
 async fn idle(app: &Shared, token: &str) -> chat::Conversation {
@@ -311,13 +311,13 @@ async fn model_settings_save_without_echoing_the_key_and_only_builders_may() {
     assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
     assert_eq!(h[header::LOCATION], "/admin/settings?saved=model#s-model");
     assert!(app.model().is_some(), "the chat uses the saved model at once");
-    let (_, saved) = llm::load_saved(&app.conn()).unwrap().unwrap();
+    let (_, saved) = llm::load_saved(&app.ledger().conn()).unwrap().unwrap();
     assert_eq!((saved.model.as_str(), saved.api_key.as_deref()), ("gpt-test-1", Some("sk-very-secret-123")));
     let (_, _, page) = get_with(&app, "/admin/settings?saved=model", Some(&b.0)).await;
     assert!(!page.contains("sk-very-secret-123") && page.contains("gpt-test-1") && page.contains("已保存，不显示"), "{page}");
     // Saving again without a key keeps the saved one.
     post_form(&app, "/admin/settings/model", Some(&b), &[("preset", "openai"), ("model", "gpt-test-2")]).await;
-    assert_eq!(llm::load_saved(&app.conn()).unwrap().unwrap().1.api_key.as_deref(), Some("sk-very-secret-123"));
+    assert_eq!(llm::load_saved(&app.ledger().conn()).unwrap().unwrap().1.api_key.as_deref(), Some("sk-very-secret-123"));
     // Detect against a server that is not there: an error, the key never in the page.
     let (status, _, page) = post_form(&app, "/admin/settings/model/detect", Some(&b), &[("preset", "custom"), ("base_url", "http://127.0.0.1:9/v1"), ("key", "sk-typed-456")]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -369,7 +369,7 @@ async fn a_skill_installed_by_upload_is_listed_and_the_chat_sees_it() {
     idle(&app, &token).await;
     assert!(m.seen.lock().unwrap()[0].0.contains("brand-voice"));
     // The chat itself has no way to install one.
-    let actor = cms_harness::web::session::from_cookie(&app.conn(), &{
+    let actor = cms_harness::web::session::from_cookie(&app.ledger().conn(), &{
         let mut h = HeaderMap::new();
         h.insert(header::COOKIE, s.0.parse().unwrap());
         h
@@ -385,9 +385,9 @@ async fn a_skill_installed_by_upload_is_listed_and_the_chat_sees_it() {
     assert_eq!(status, StatusCode::OK);
     assert_clean(&page);
     assert!(page.contains("删除技能“brand-voice”？") && page.contains("name=\"confirm\" value=\"1\""), "{page}");
-    assert_eq!(cms_harness::skills::list(&app.conn()).unwrap().len(), 1);
+    assert_eq!(cms_harness::skills::list(&app.ledger().conn()).unwrap().len(), 1);
     assert_eq!(post_form(&app, "/admin/settings/skills/brand-voice/delete", Some(&s), &[("confirm", "1")]).await.0, StatusCode::SEE_OTHER);
-    assert!(cms_harness::skills::list(&app.conn()).unwrap().is_empty());
+    assert!(cms_harness::skills::list(&app.ledger().conn()).unwrap().is_empty());
     // A broken upload is refused with the page.
     let (status, _, page) = post_multipart(&app, "/admin/settings/skills/install", &s, &[], &[("zip", "x.zip", b"not a zip")]).await;
     assert!(status == StatusCode::BAD_REQUEST && page.contains("压缩包打不开"), "{page}");

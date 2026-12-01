@@ -460,7 +460,7 @@ Every key can read. Changing structure, screens, site files and notes needs `str
 | `HC_HOST` | `127.0.0.1` | address to listen on (`0.0.0.0` in the Docker image) |
 | `HC_PORT` | `4200` | port |
 | `HC_DATA` | `data` | data folder, uploads included (`/data` in the Docker image) |
-| `HC_DB` | `<HC_DATA>/harness.db` | database file (SQLite) |
+| `HC_DB` | `<HC_DATA>/harness.db` | where a data folder from before systems kept its one database; converted at the first start into `ledger.db` and `systems/site/data.db` |
 | `HC_DATABASE_URL` | unset | `postgres://user:password@host:port/database` puts the whole environment on Postgres instead of the SQLite file; add `?sslmode=verify-full` (and `&sslrootcert=/path/ca.crt` for your own CA) for TLS |
 | `HC_READERS` | one for each core, 8 at most | how many read-only database connections answer pages and API reads, beside the one that writes; `0` for none (everything then shares the one connection) |
 | `HC_ORIGIN` | `http://127.0.0.1:<port>` | the public address, exactly as the browser shows it |

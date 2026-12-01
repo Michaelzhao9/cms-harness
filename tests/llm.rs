@@ -264,7 +264,7 @@ fn every_preset_is_usable_and_saved_settings_keep_the_key() {
         // Claude Code is a program on the server, not an address.
         assert!(p.id == "custom" || p.id == "claude-code" || p.base_url.starts_with("https://") || p.base_url.starts_with("http://localhost"), "{}", p.id);
     }
-    let conn = common::db();
+    let conn = common::ledger();
     // A key is saved sealed with the server's own key, which lives in its data folder: an app says where that is.
     let _app = common::app();
     assert_eq!(load_saved(&conn).unwrap(), None);

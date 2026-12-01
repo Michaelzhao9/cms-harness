@@ -19,12 +19,12 @@ const SECTION: &str = "/admin/settings#s-channels";
 /// What the Settings page shows of chat apps for `user`: every connection (whose it is, how it stands), the
 /// pairing link of a Telegram bot of their own that nobody has paired with yet, and their sign-in under way.
 pub fn section(app: &App, user: &AdminUser) -> Value {
-    let conn = app.conn();
-    let emails: HashMap<i64, String> = conn
+    let ledger = app.ledger().read();
+    let emails: HashMap<i64, String> = ledger
         .prepare("SELECT id, email FROM admins")
         .and_then(|mut q| q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|rows| rows.flatten().collect()))
         .unwrap_or_default();
-    let list: Vec<Value> = link::list(&conn)
+    let list: Vec<Value> = link::list(&ledger)
         .unwrap_or_default()
         .into_iter()
         // Their own, and for the top account everyone's: which chat apps another admin has connected, and how
@@ -72,8 +72,8 @@ fn setup(app: &App, c: &link::Connection) -> Option<Value> {
 
 /// What a chat's "connect" card shows now for the admin it was made for: the sign-in under way, the token field,
 /// the pairing code, or that it is connected. `watch`: something is still expected to move by itself.
-pub fn card(app: &App, conn: &crate::db::Connection, admin: i64, kind: &str) -> Value {
-    let mine = |k: Kind| link::list(conn).unwrap_or_default().into_iter().rev().find(|c| c.admin_id == admin && c.kind == k);
+pub fn card(app: &App, admin: i64, kind: &str) -> Value {
+    let mine = |k: Kind| link::list(&app.ledger().read()).unwrap_or_default().into_iter().rev().find(|c| c.admin_id == admin && c.kind == k);
     if kind == "weixin" {
         return match (signin::shown(app, link::Owner::Admin(admin)), mine(Kind::Weixin)) {
             (Some(s), _) => json!({ "watch": s["waiting"], "signing": s }),
@@ -175,7 +175,7 @@ pub async fn state(State(app): State<Shared>, Extension(user): Extension<AdminUs
     let a = app.clone();
     let (who, top) = (user.id, user.top);
     let rows = tokio::task::spawn_blocking(move || {
-        link::list(&a.read()).unwrap_or_default().iter().filter(|c| c.admin_id == who || top).map(|c| format!("{}{}{}", c.id, c.peer.is_empty(), c.state)).collect::<String>()
+        link::list(&a.ledger().read()).unwrap_or_default().iter().filter(|c| c.admin_id == who || top).map(|c| format!("{}{}{}", c.id, c.peer.is_empty(), c.state)).collect::<String>()
     })
     .await
     .unwrap_or_default();
@@ -207,7 +207,7 @@ pub async fn telegram_add(State(app): State<Shared>, Extension(user): Extension<
         })?;
         let secret = json!({ "token": token, "username": bot.username, "pair": crate::auth::random_hex(), "offset": 0 });
         let (a, admin) = (app.clone(), user.id);
-        let id = tokio::task::spawn_blocking(move || link::create(&a.conn(), Kind::Telegram, admin, "", &secret)).await.map_err(|e| e.to_string())??;
+        let id = tokio::task::spawn_blocking(move || link::create(&a.ledger().conn(), Kind::Telegram, admin, "", &secret)).await.map_err(|e| e.to_string())??;
         // The menu is a nicety: a bot without one works the same.
         let _ = telegram::commands(&token, &[("new", "开始一段新对话"), ("stop", "让正在做的事停下")]).await;
         link::start(&app, id);
@@ -260,7 +260,7 @@ pub async fn remove(State(app): State<Shared>, Extension(user): Extension<AdminU
     let (a, who, top) = (app.clone(), user.id, user.top);
     // Its own admin's to take away, and the top account's: to another builder it is not there.
     let done = tokio::task::spawn_blocking(move || {
-        let theirs = link::get(&a.read(), id).is_some_and(|c| c.admin_id == who || top);
+        let theirs = link::get(&a.ledger().read(), id).is_some_and(|c| c.admin_id == who || top);
         if theirs { link::disconnect(&a, id).map(drop) } else { Err("没有这个连接。".to_string()) }
     })
     .await

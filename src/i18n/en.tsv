@@ -1882,6 +1882,7 @@ versions/state.json 写不进去：{}	versions/state.json could not be written: 
 这一版修了安全问题，建议尽快更新。\tThis version fixes a security problem: update soon.
 上次没有更新成功：\tThe last update did not go through:
 点一下就自动更新：先在数据的副本上演练，通过了才切换。网站会停一小会儿，数据不会被改动，更新后随时可以退回。\tOne press updates by itself: it is rehearsed on a copy of the data first and switched only if that passes. The site stops for a moment, no data is changed, and you can go back afterwards.
+点一下就自动更新：先在数据的副本上演练，通过了才切换。网站会停一小会儿。这一版改了数据的存放方式，更新后不能直接退回以前的版本：要退回，用更新前自动做的备份（数据目录的 backups 里）恢复。	One press updates by itself: it is rehearsed on a copy of the data first and switched only if that passes. The site stops for a moment. This release changes how the data is kept, so you cannot simply go back to an earlier version afterwards: to go back, restore the backup taken before the update (in the data folder's backups).
 现在更新\tUpdate now
 正在下载新版本\tDownloading the new version
 正在数据的副本上演练新版本\tRehearsing the new version on a copy of the data

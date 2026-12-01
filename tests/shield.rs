@@ -152,7 +152,7 @@ async fn a_probe_is_refused_and_recorded_and_the_admin_shows_nothing_of_it() {
     let app = app();
     assert_eq!(fetch(&app, "/wp-login.php", CHROME).await.0, StatusCode::FORBIDDEN);
     assert_eq!(fetch(&app, "/", CHROME).await.0, StatusCode::FORBIDDEN, "the same client's next request");
-    let events = shield::events(&app.conn(), 10).unwrap();
+    let events = shield::events(&app.ledger().conn(), 10).unwrap();
     assert_eq!((events[0]["kind"].as_str(), events[0]["path"].as_str()), (Some("probe"), Some("/wp-login.php")), "{events:?}");
 
     // Protection is not something the admin shows or sets: it is on, as the code says.
@@ -196,8 +196,8 @@ fn the_level_out_of_the_box_is_the_full_one() {
     assert!(c.block_ai && c.block_tools && c.per_minute <= 240 && c.pages_per_minute <= 40);
     // Nothing saved in the database turns it down.
     let app = app();
-    app.conn().execute("INSERT INTO site_settings(key, value) VALUES ('shield', '{\"mode\":\"off\"}')", []).unwrap();
-    let again = cms_harness::App::new(common::store(), std::env::temp_dir(), "http://127.0.0.1:4200".into(), "x".into());
+    app.ledger().conn().execute("INSERT INTO site_settings(key, value) VALUES ('shield', '{\"mode\":\"off\"}')", []).unwrap();
+    let again = cms_harness::App::new(common::ledger(), common::store(), std::env::temp_dir(), "http://127.0.0.1:4200".into(), "x".into());
     assert_eq!(again.shield.config().mode, Mode::Standard);
 }
 

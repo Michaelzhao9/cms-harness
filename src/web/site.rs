@@ -107,13 +107,18 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
     tokio::task::spawn_blocking(move || {
         // The token is checked on a connection that only reads: whatever is sent here as a token makes no writer
         // wait. A good one that is about to run out is kept alive, which is the one write.
-        let ending = { session::preview_live(&a.read(), &token) };
+        let ending = { session::preview_live(&a.ledger().read(), &token) };
         let Some(ending) = ending else { return gone() };
-        // On the writer from here: a function called from the frame runs on it.
-        let conn = a.conn();
-        if ending && !session::use_preview(&conn, &token) {
+        if ending && !session::use_preview(&a.ledger().conn(), &token) {
             return gone();
         }
+        // Whom the token was made for, as the ledger has them now.
+        let (actor, admin_lang) = {
+            let ledger = a.ledger().read();
+            (session::preview_actor(&ledger, &token), session::preview_lang(&ledger, &token))
+        };
+        // On the writer from here: a function called from the frame runs on it.
+        let conn = a.conn();
         // The preview of an admin with surfaces of their own shows those surfaces' drafts: a page or a function of
         // another surface is not there for them. What pages load from the site's own folders (a stylesheet, a
         // script, a picture) is let through, since their pages may use it; another surface's files are not.
@@ -122,7 +127,7 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
         let mut path = path;
         // The address asked for, when another stands in for it.
         let mut asked = None;
-        if let Some(reach) = session::preview_actor(&conn, &token).and_then(|actor| crate::reach::Reach::of(&conn, &actor)) {
+        if let Some(reach) = actor.and_then(|actor| crate::reach::Reach::of(&conn, &actor)) {
             let rel = reach.plain(&path);
             // A file of the site's own, at exactly this address: not a page, not a function.
             let asset = !rel.ends_with(".html") && !crate::func::is_fn_path(rel) && site::exists(&conn, Mode::Preview, rel);
@@ -131,7 +136,7 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
             }
         }
         // A ?lang= link wins, then the admin's own language, then the browser's.
-        let lang = picked.or_else(|| session::preview_lang(&conn, &token)).unwrap_or(lang);
+        let lang = picked.or(admin_lang).unwrap_or(lang);
         // A function called from the preview frame: the draft script, as a trial that keeps nothing.
         if crate::func::is_fn_path(path.trim_start_matches('/')) {
             let call = crate::func::Call { method: "GET".into(), path: path.clone(), query: query.clone(), ..Default::default() };

@@ -268,7 +268,7 @@ pub fn normalize_email(email: &str) -> String {
     email.trim().to_lowercase()
 }
 
-pub fn create_admin(conn: &Connection, email: &str, role: &str, password: Option<&str>) -> Result<String, String> {
+pub fn create_admin(ledger: &Connection, email: &str, role: &str, password: Option<&str>) -> Result<String, String> {
     let email = normalize_email(email);
     if email.is_empty() {
         return Err("邮箱不能为空，请提供管理员邮箱。".into());
@@ -288,24 +288,24 @@ pub fn create_admin(conn: &Connection, email: &str, role: &str, password: Option
     // password may have had one). Older databases may hold mixed-case emails: reset that row
     // rather than adding a second admin. It also forgets failed logins, the address's own among them (they do
     // not say whose they were), so whoever was just given the password gets in at once.
-    let saved = conn
+    let saved = ledger
         .execute("DELETE FROM login_attempts", [])
-        .and_then(|_| conn.execute("DELETE FROM admin_sessions WHERE admin_id IN (SELECT id FROM admins WHERE lower(email) = ?1)", [&email]))
-        .and_then(|_| conn.execute("DELETE FROM known_devices WHERE who IN (SELECT 'admin:' || id FROM admins WHERE lower(email) = ?1)", [&email]))
+        .and_then(|_| ledger.execute("DELETE FROM admin_sessions WHERE admin_id IN (SELECT id FROM admins WHERE lower(email) = ?1)", [&email]))
+        .and_then(|_| ledger.execute("DELETE FROM known_devices WHERE who IN (SELECT 'admin:' || id FROM admins WHERE lower(email) = ?1)", [&email]))
         // A chat app paired with the account speaks as it, like a session: it goes too (`channels::link::end`).
-        .and_then(|_| conn.execute("DELETE FROM connections WHERE admin_id IN (SELECT id FROM admins WHERE lower(email) = ?1)", [&email]))
+        .and_then(|_| ledger.execute("DELETE FROM connections WHERE admin_id IN (SELECT id FROM admins WHERE lower(email) = ?1)", [&email]))
         // And one whose admin is gone, before the next admin can be given that admin's number: a database made
         // before the row was tied to its admin has no `ON DELETE CASCADE` to do it.
-        .and_then(|_| conn.execute("DELETE FROM connections WHERE admin_id NOT IN (SELECT id FROM admins)", []))
+        .and_then(|_| ledger.execute("DELETE FROM connections WHERE admin_id NOT IN (SELECT id FROM admins)", []))
         // The top account is an admin whatever is asked: it may do anything, always.
-        .and_then(|_| conn.execute("UPDATE admins SET password_hash = ?2, role = CASE WHEN top = 1 THEN 'builder' ELSE ?3 END WHERE lower(email) = ?1", params![email, hash, role]))
+        .and_then(|_| ledger.execute("UPDATE admins SET password_hash = ?2, role = CASE WHEN top = 1 THEN 'builder' ELSE ?3 END WHERE lower(email) = ?1", params![email, hash, role]))
         // The first admin there ever is made the environment: the top account. A reset changes neither that nor the
         // surfaces an admin was given.
         .and_then(|n| {
             if n > 0 {
                 Ok(n)
             } else {
-                conn.execute(
+                ledger.execute(
                     "INSERT INTO admins(email, password_hash, role, top) VALUES(?1, ?2, CASE WHEN (SELECT count(*) FROM admins) = 0 THEN 'builder' ELSE ?3 END, (SELECT CASE WHEN count(*) = 0 THEN 1 ELSE 0 END FROM admins))",
                     params![email, hash, role],
                 )
@@ -332,12 +332,12 @@ fn key_hash(key: &str) -> String {
     sha256_hex(key)
 }
 
-pub fn create_key(conn: &Connection, name: &str, scopes: &[Scope]) -> Result<String, String> {
+pub fn create_key(ledger: &Connection, name: &str, scopes: &[Scope]) -> Result<String, String> {
     let mut bytes = [0u8; 20];
     OsRng.fill_bytes(&mut bytes);
     let key = format!("hc_{}", hex::encode(bytes));
     let scopes = serde_json::to_string(scopes).map_err(|e| e.to_string())?;
-    conn.execute(
+    ledger.execute(
         "INSERT INTO api_keys(name, key_hash, scopes) VALUES(?1, ?2, ?3)",
         params![name, key_hash(&key), scopes],
     )
@@ -345,8 +345,8 @@ pub fn create_key(conn: &Connection, name: &str, scopes: &[Scope]) -> Result<Str
     Ok(key)
 }
 
-pub fn actor_from_key(conn: &Connection, bearer: &str) -> Option<Actor> {
-    let (name, scopes): (String, String) = conn
+pub fn actor_from_key(ledger: &Connection, bearer: &str) -> Option<Actor> {
+    let (name, scopes): (String, String) = ledger
         .query_row(
             "SELECT name, scopes FROM api_keys WHERE key_hash = ?1 AND revoked = 0",
             [key_hash(bearer)],
@@ -356,19 +356,17 @@ pub fn actor_from_key(conn: &Connection, bearer: &str) -> Option<Actor> {
     Some(Actor { name: format!("key:{name}"), scopes: serde_json::from_str(&scopes).ok()?, admin: false, ends: None })
 }
 
-pub fn revoke_key(conn: &Connection, id: i64) -> Result<(), String> {
-    match conn.execute("UPDATE api_keys SET revoked = 1 WHERE id = ?1", [id]) {
-        Ok(0) => Err(format!("密钥 {id} 不存在，请检查密钥编号。")),
-        // What it left waiting goes with it. A schedule knows its key by name (`schedule::actor_now`), and a new
-        // key may take the name: it would run with that key's permissions.
-        // ponytail: two live keys of one name still share their schedules; give schedules the key's id if
-        // builders ever keep such pairs with different permissions.
-        Ok(_) => conn
-            .execute("UPDATE schedules SET status = 'cancelled' WHERE status = 'waiting' AND actor = 'key:' || (SELECT name FROM api_keys WHERE id = ?1)", [id])
-            .map(|_| ())
-            .map_err(|e| format!("吊销密钥 {id} 失败：{e}")),
-        Err(e) => Err(format!("吊销密钥 {id} 失败：{e}")),
-    }
+pub fn revoke_key(ledger: &Connection, site: &Connection, id: i64) -> Result<(), String> {
+    use crate::db::OptionalExtension;
+    let fail = |e: crate::db::Error| format!("吊销密钥 {id} 失败：{e}");
+    let name: Option<String> = ledger.query_row("SELECT name FROM api_keys WHERE id = ?1", [id], |r| r.get(0)).optional().map_err(fail)?;
+    let Some(name) = name else { return Err(format!("密钥 {id} 不存在，请检查密钥编号。")) };
+    ledger.execute("UPDATE api_keys SET revoked = 1 WHERE id = ?1", [id]).map_err(fail)?;
+    // What it left waiting goes with it. A schedule knows its key by name (`schedule::actor_now`), and a new
+    // key may take the name: it would run with that key's permissions.
+    // ponytail: two live keys of one name still share their schedules; give schedules the key's id if
+    // builders ever keep such pairs with different permissions.
+    site.execute("UPDATE schedules SET status = 'cancelled' WHERE status = 'waiting' AND actor = ?1", [format!("key:{name}")]).map(drop).map_err(fail)
 }
 
 #[cfg(test)]
@@ -432,17 +430,17 @@ pub fn admin_actor(email: &str, role: &str, ends: Option<Vec<String>>) -> Actor 
 
 /// The surfaces an admin manages, by the account's number, as the row has them now: `None` when the whole
 /// environment is theirs, or when there is no such admin.
-pub fn ends_of(conn: &Connection, admin_id: i64) -> Option<Vec<String>> {
+pub fn ends_of(ledger: &Connection, admin_id: i64) -> Option<Vec<String>> {
     use crate::db::OptionalExtension;
-    crate::reach::parse(conn.query_row("SELECT ends FROM admins WHERE id = ?1", [admin_id], |r| r.get::<_, Option<String>>(0)).optional().ok().flatten().flatten())
+    crate::reach::parse(ledger.query_row("SELECT ends FROM admins WHERE id = ?1", [admin_id], |r| r.get::<_, Option<String>>(0)).optional().ok().flatten().flatten())
 }
 
 /// Gives an admin the surfaces they manage, or with `None` the whole environment again. Never the top account:
 /// it has everything, always. The names are kept as given: one that is no surface (yet) opens nothing.
-pub fn set_ends(conn: &Connection, admin_id: i64, ends: Option<&[String]>) -> Result<(), String> {
+pub fn set_ends(ledger: &Connection, admin_id: i64, ends: Option<&[String]>) -> Result<(), String> {
     let fail = |e: crate::db::Error| format!("保存管理范围失败：{e}");
     let json = ends.map(|list| serde_json::json!(list).to_string());
-    match conn.execute("UPDATE admins SET ends = ?2 WHERE id = ?1 AND top = 0", params![admin_id, json]).map_err(fail)? {
+    match ledger.execute("UPDATE admins SET ends = ?2 WHERE id = ?1 AND top = 0", params![admin_id, json]).map_err(fail)? {
         0 => Err("没有这位管理员，或者他是最高管理员：最高管理员管理整个环境，不能划范围。".into()),
         _ => Ok(()),
     }
@@ -450,9 +448,9 @@ pub fn set_ends(conn: &Connection, admin_id: i64, ends: Option<&[String]>) -> Re
 
 /// Makes an account an admin or an editor (`role` as `stored_role` reads it). Never the top account's: it is an
 /// admin, always.
-pub fn set_role(conn: &Connection, admin_id: i64, role: &str) -> Result<(), String> {
+pub fn set_role(ledger: &Connection, admin_id: i64, role: &str) -> Result<(), String> {
     let role = stored_role(role).ok_or_else(|| format!("未知角色「{role}」，角色只能是 admin（管理员）或 editor（编辑）。"))?;
-    match conn.execute("UPDATE admins SET role = ?2 WHERE id = ?1 AND top = 0", params![admin_id, role]).map_err(|e| format!("保存角色失败：{e}"))? {
+    match ledger.execute("UPDATE admins SET role = ?2 WHERE id = ?1 AND top = 0", params![admin_id, role]).map_err(|e| format!("保存角色失败：{e}"))? {
         0 => Err("没有这个账号，或者它是最高管理员：最高管理员的角色不能改。".into()),
         _ => Ok(()),
     }

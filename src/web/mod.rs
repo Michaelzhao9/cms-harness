@@ -216,7 +216,7 @@ pub async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Respo
 
 /// Writes one stopped request down (`shield_events`).
 async fn noted(app: Shared, client: String, kind: &'static str, path: String, ua: String) {
-    let _ = tokio::task::spawn_blocking(move || crate::shield::log(&app.conn(), &client, kind, &path, &ua)).await;
+    let _ = tokio::task::spawn_blocking(move || crate::shield::log(&app.ledger().conn(), &client, kind, &path, &ua)).await;
 }
 
 async fn guard_in(app: Shared, mut req: Request, next: Next) -> Response {
@@ -553,7 +553,7 @@ async fn login(State(app): State<Shared>, Extension(addr): Extension<Address>, p
         return page(StatusCode::UNAUTHORIZED, "login.html", json!({ "site_name": app.name(&app.read(), false), "error": session::BAD_LOGIN, "lang": lang.code(), "html_lang": lang.html() }));
     }
     let (a, email, shown) = (app.clone(), f.email.clone(), device.clone());
-    let begun = crate::auth::begin(move || session::login_begin_known(&a.conn(), &email, &client, shown.as_deref())).await;
+    let begun = crate::auth::begin(move || session::login_begin_known(&a.ledger().conn(), &email, &client, shown.as_deref())).await;
     let done = match begun {
         Err(e) => Err(e),
         Ok(attempt) => {
@@ -568,9 +568,9 @@ async fn login(State(app): State<Shared>, Extension(addr): Extension<Address>, p
                 let _permit = permit;
                 let ok = crate::auth::verify_password(attempt.found.as_ref().map_or(session::dummy_hash(), |x| x.1.as_str()), &f.password);
                 let who = attempt.who();
-                let token = session::login_finish(&a.conn(), &f.email, attempt, ok, lang.code())?;
+                let token = session::login_finish(&a.ledger().conn(), &f.email, attempt, ok, lang.code())?;
                 // Logged in: the browser is left a token to be known by. Not having one costs it nothing today.
-                let left = who.and_then(|who| crate::auth::remember_device(&a.conn(), &who, device.as_deref()).ok().flatten());
+                let left = who.and_then(|who| crate::auth::remember_device(&a.ledger().conn(), &who, device.as_deref()).ok().flatten());
                 Ok((token, left))
             })
             .await
@@ -615,6 +615,6 @@ async fn logout(State(app): State<Shared>, Extension(user): Extension<AdminUser>
     }
     crate::chat::reset(&app, &user.token_hash);
     let a = app.clone();
-    let _ = tokio::task::spawn_blocking(move || session::logout(&a.conn(), &user.token_hash)).await;
+    let _ = tokio::task::spawn_blocking(move || session::logout(&a.ledger().conn(), &user.token_hash)).await;
     ([(header::SET_COOKIE, session::clear_cookie(addr.secure()))], Redirect::to("/admin/login")).into_response()
 }

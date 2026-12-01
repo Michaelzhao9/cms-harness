@@ -77,7 +77,10 @@ pub(super) fn shell(app: &App, user: &AdminUser, current: &str, mut ctx: Value) 
                 Some((text, failed)) => (Some(text), failed),
                 None => (bad.clone(), bad.is_some()),
             };
-            ctx["update"] = json!({ "version": known.notes.version, "security": known.notes.security, "busy": text.is_some() && !failed, "failed": failed, "text": text });
+            // A release that changes what it is given so that no older version can read it says so: going back
+            // across it is by the backup taken before (`store::convert_old`).
+            let one_way = known.notes.back_to.as_deref() == Some(known.notes.version.as_str());
+            ctx["update"] = json!({ "version": known.notes.version, "security": known.notes.security, "one_way": one_way, "busy": text.is_some() && !failed, "failed": failed, "text": text });
         }
     }
     let lang = crate::i18n::Lang::of_prefs(&user.prefs);
@@ -910,9 +913,9 @@ pub async fn view_list(State(app): State<Shared>, Extension(mut user): Extension
 
 /// Records that this admin has looked at `collection`'s submissions.
 fn mark_seen(app: &App, user: &mut AdminUser, collection: &str) {
-    let conn = app.conn();
-    if let Ok(now) = conn.query_row("SELECT datetime('now')", [], |r| r.get::<_, String>(0)) {
-        if super::session::set_admin_pref(&conn, user.id, &format!("seen_{collection}"), &now).is_ok() {
+    let ledger = app.ledger().conn();
+    if let Ok(now) = ledger.query_row("SELECT datetime('now')", [], |r| r.get::<_, String>(0)) {
+        if super::session::set_admin_pref(&ledger, user.id, &format!("seen_{collection}"), &now).is_ok() {
             user.prefs[format!("seen_{collection}")] = json!(now);
         }
     }

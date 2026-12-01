@@ -183,7 +183,7 @@ async fn a_builder_signs_in_with_chatgpt_and_the_chat_runs_on_the_plan() {
         assert_eq!(std::fs::metadata(app.data_dir.join("chatgpt.json")).unwrap().permissions().mode() & 0o777, 0o600, "the server's user only");
     }
     // It is the chat's model now, with the first model the account lists, and the key column holds nothing.
-    let (preset, saved) = cms_harness::llm::load_saved(&app.conn()).unwrap().unwrap();
+    let (preset, saved) = cms_harness::llm::load_saved(&app.ledger().conn()).unwrap().unwrap();
     assert_eq!((preset.as_str(), saved.model.as_str(), saved.api_key), ("chatgpt", "gpt-big", None));
     let (_, _, page) = get_with(&app, "/admin/settings?saved=chatgpt-first", Some(&boss.0)).await;
     assert!(page.contains("你正在用自己的 ChatGPT 套餐") && page.contains("me@example.test") && page.contains(chatgpt::USAGE_URL) && !page.contains("at-1"), "who, where usage is managed, and no token");

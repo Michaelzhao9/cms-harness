@@ -217,7 +217,7 @@ pub async fn connect(app: &Shared, kind: Kind, admin: i64, given: &HashMap<Strin
     secret["hook"] = json!(crate::auth::random_hex()[..32]);
     secret["pair"] = json!(crate::auth::random_hex()[..16]);
     let a = app.clone();
-    tokio::task::spawn_blocking(move || link::create(&a.conn(), kind, admin, "", &secret)).await.map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || link::create(&a.ledger().conn(), kind, admin, "", &secret)).await.map_err(|e| e.to_string())?
 }
 
 /// The address a connection's platform is given, under the environment's own.
@@ -245,7 +245,7 @@ fn seen<T>(app: &Shared, id: i64, f: impl FnOnce(&mut Seen) -> T) -> T {
 pub async fn arrived(app: &Shared, id: i64, key: &str, asked: Asked<'_>) -> Answer {
     let missing = Answer { status: 404, ..Answer::ok() };
     let a = app.clone();
-    let Some(c) = tokio::task::spawn_blocking(move || link::get(&a.read(), id)).await.ok().flatten() else { return missing };
+    let Some(c) = tokio::task::spawn_blocking(move || link::get(&a.ledger().read(), id)).await.ok().flatten() else { return missing };
     let Some(secret) = c.secret().filter(|_| is(c.kind)) else { return missing };
     if !link::pairs(secret["hook"].as_str().unwrap_or_default(), key) {
         return missing;
@@ -277,7 +277,7 @@ pub async fn arrived(app: &Shared, id: i64, key: &str, asked: Asked<'_>) -> Answ
 async fn handle(app: Shared, id: i64, e: Event) {
     // Read again: the events of one request may pair and then speak.
     let a = app.clone();
-    let Some(c) = tokio::task::spawn_blocking(move || link::get(&a.read(), id)).await.ok().flatten() else { return };
+    let Some(c) = tokio::task::spawn_blocking(move || link::get(&a.ledger().read(), id)).await.ok().flatten() else { return };
     let Some(mut secret) = c.secret() else { return };
     if !e.private || c.state != "on" {
         return;
@@ -285,7 +285,7 @@ async fn handle(app: Shared, id: i64, e: Event) {
     if e.from.is_empty() {
         // DingTalk, for one, does not say who wrote until the app is published: said where the admin will look.
         let a = app.clone();
-        let _ = tokio::task::spawn_blocking(move || link::mark(&a.conn(), id, "on", "收到了一条消息，但那边没有说是谁发的，所以没有理它：应用还没有发布（上线）时会这样。")).await;
+        let _ = tokio::task::spawn_blocking(move || link::mark(&a.ledger().conn(), id, "on", "收到了一条消息，但那边没有说是谁发的，所以没有理它：应用还没有发布（上线）时会这样。")).await;
         return;
     }
     let say = |text: &str| Outgoing { text: text.to_string(), buttons: vec![] };
@@ -295,10 +295,10 @@ async fn handle(app: Shared, id: i64, e: Event) {
             secret["pair"] = Value::Null;
             let (a, from, kept) = (app.clone(), e.from.clone(), secret.clone());
             let paired = tokio::task::spawn_blocking(move || {
-                let conn = a.conn();
+                let ledger = a.ledger().conn();
                 // Whoever was first: a second sender of the code finds the place taken.
-                let free = link::get(&conn, id).is_some_and(|c| c.peer.is_empty());
-                free && link::set_secret(&conn, id, &kept).is_ok() && link::set_peer(&conn, id, &from).is_ok()
+                let free = link::get(&ledger, id).is_some_and(|c| c.peer.is_empty());
+                free && link::set_secret(&ledger, id, &kept).is_ok() && link::set_peer(&ledger, id, &from).is_ok()
             })
             .await
             .unwrap_or(false);

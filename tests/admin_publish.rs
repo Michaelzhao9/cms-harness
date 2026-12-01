@@ -16,8 +16,10 @@ fn location(h: &HeaderMap) -> &str {
     h[header::LOCATION].to_str().unwrap()
 }
 
+/// A count from the site's database, or from the ledger when `sql` is about admins or keys.
 fn count(app: &Shared, sql: &str) -> i64 {
-    app.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+    let ledger = ["admins", "api_keys"].iter().any(|t| sql.contains(&format!("FROM {t}")));
+    if ledger { app.ledger().conn().query_row(sql, [], |r| r.get(0)).unwrap() } else { app.conn().query_row(sql, [], |r| r.get(0)).unwrap() }
 }
 
 fn create(app: &Shared, data: Value) -> i64 {
@@ -55,7 +57,7 @@ fn snapshot(app: &Shared) -> String {
 fn user_of(app: &Shared, cookie: &str) -> session::AdminUser {
     let mut h = HeaderMap::new();
     h.insert(header::COOKIE, cookie.parse().unwrap());
-    session::from_cookie(&app.conn(), &h).unwrap()
+    session::from_cookie(&app.ledger().conn(), &h).unwrap()
 }
 
 async fn login(app: &Shared, email: &str, password: &str) -> StatusCode {
@@ -140,11 +142,11 @@ async fn the_dry_run_changes_nothing() {
         { "name": "rank", "title": "排序", "type": "number", "index": true, "default": 0 }] }));
 
     let before = snapshot(&app);
-    let release = changes::dry_run_publish(&app.conn(), &builder(), None).unwrap();
+    let release = changes::dry_run_publish(&app.conn(), &app.ledger().read(), &builder(), None).unwrap();
     assert!(release.published.contains(&"collection:news".to_string()) && release.published.len() == 3, "{release:?}");
     assert_eq!(snapshot(&app), before, "a passing dry run writes nothing");
     let only = [Target::Record(a)];
-    assert_eq!(changes::dry_run_publish(&app.conn(), &editor(), Some(&only)).unwrap().published, ["record:".to_string() + &a.to_string()]);
+    assert_eq!(changes::dry_run_publish(&app.conn(), &app.ledger().read(), &editor(), Some(&only)).unwrap().published, ["record:".to_string() + &a.to_string()]);
     assert_eq!(snapshot(&app), before);
 
     let s = admin_session(&app, "builder").await;
@@ -156,7 +158,7 @@ async fn the_dry_run_changes_nothing() {
     // A duplicate slug slipped past the draft-time check: the review shows the problem, and still nothing is written.
     app.conn().execute("INSERT INTO records(collection, draft) VALUES('news', '{\"title\":\"C\",\"slug\":\"a\"}')", []).unwrap();
     let before = snapshot(&app);
-    let e = changes::dry_run_publish(&app.conn(), &builder(), None).unwrap_err();
+    let e = changes::dry_run_publish(&app.conn(), &app.ledger().read(), &builder(), None).unwrap_err();
     assert!(e.contains("必须唯一"), "{e}");
     let (status, _, page) = get_with(&app, "/admin/publish", Some(&s.0)).await;
     assert_eq!(status, StatusCode::OK);
@@ -173,7 +175,7 @@ async fn editors_cannot_manage_keys_or_admins() {
     let b = admin_session(&app, "builder").await;
     let e = admin_session(&app, "editor").await;
     let key_id: i64 = {
-        auth::create_key(&app.conn(), "已有", &[Scope::Read]).unwrap();
+        auth::create_key(&app.ledger().conn(), "已有", &[Scope::Read]).unwrap();
         count(&app, "SELECT max(id) FROM api_keys")
     };
     let builder_id = user_of(&app, &b.0).id;
@@ -185,7 +187,7 @@ async fn editors_cannot_manage_keys_or_admins() {
         (format!("/admin/settings/admins/{builder_id}/delete"), vec![("confirm", "1")]),
     ];
     let state = |app: &Shared| {
-        let conn = app.conn();
+        let conn = app.ledger().conn();
         // Every row of a table as one text (joined here: each engine has its own name for that).
         let all = |sql: &str| conn.prepare(sql).unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect::<Vec<_>>().join(",");
         (all("SELECT name || revoked FROM api_keys ORDER BY id"), all("SELECT email || role || password_hash FROM admins ORDER BY id"))
@@ -231,7 +233,7 @@ async fn a_new_key_is_shown_once() {
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     let key = format!("hc_{}", between(&page, "hc_", "<"));
     assert_eq!(key.len(), 43, "{key}");
-    let actor = auth::actor_from_key(&app.conn(), &key).unwrap();
+    let actor = auth::actor_from_key(&app.ledger().conn(), &key).unwrap();
     assert_eq!((actor.name.as_str(), actor.scopes.as_slice()), ("key:我的 agent", &[Scope::Read, Scope::Write, Scope::Publish][..]));
     assert!(page.contains("只显示这一次"), "{page}");
 
@@ -254,7 +256,7 @@ async fn a_new_key_is_shown_once() {
     let id = count(&app, "SELECT max(id) FROM api_keys");
     let (status, headers, _) = post_form(&app, &format!("/admin/settings/keys/{id}/revoke"), Some(&s), &[("confirm", "1")]).await;
     assert_eq!((status, location(&headers)), (StatusCode::SEE_OTHER, "/admin/settings"));
-    assert!(auth::actor_from_key(&app.conn(), &key).is_none());
+    assert!(auth::actor_from_key(&app.ledger().conn(), &key).is_none());
     let (_, _, page) = get_with(&app, "/admin/settings", Some(&s.0)).await;
     assert!(page.contains("已吊销"), "{page}");
 }
@@ -265,7 +267,7 @@ async fn the_last_builder_cannot_be_removed() {
     let s = admin_session(&app, "builder").await;
     admin_session(&app, "editor").await;
     let me = user_of(&app, &s.0).id;
-    let editor_id: i64 = app.conn().query_row("SELECT id FROM admins WHERE email = 'editor@test'", [], |r| r.get(0)).unwrap();
+    let editor_id: i64 = app.ledger().conn().query_row("SELECT id FROM admins WHERE email = 'editor@test'", [], |r| r.get(0)).unwrap();
 
     // The only builder here made the environment: it is the top account, which nobody removes, itself included.
     // (The last builder that is not the top account: tests/admin_reach_settings.rs.)
@@ -391,7 +393,7 @@ async fn the_mark_color_preference_is_saved_and_applied() {
     // Stored on the account, so a new session keeps it; the session's own nav preference is separate.
     assert_eq!(post_form(&app, "/admin/prefs", Some(&s), &[("nav", "collapsed")]).await.0, StatusCode::SEE_OTHER);
     assert_eq!(login(&app, "editor@test", "secret-pass").await, StatusCode::SEE_OTHER);
-    let token: String = app.conn().query_row("SELECT prefs FROM admins WHERE email = 'editor@test'", [], |r| r.get(0)).unwrap();
+    let token: String = app.ledger().conn().query_row("SELECT prefs FROM admins WHERE email = 'editor@test'", [], |r| r.get(0)).unwrap();
     assert_eq!(serde_json::from_str::<Value>(&token).unwrap(), json!({ "mark": "blue", "lang": "zh" }), "the first login also keeps the browser's language");
     let u = user_of(&app, &s.0);
     assert_eq!((u.prefs["mark"].as_str(), u.prefs["nav"].as_str()), (Some("blue"), Some("collapsed")));
@@ -494,11 +496,11 @@ fn an_old_database_gets_the_admin_prefs_column() {
         conn.execute_batch("CREATE TABLE admins(id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, role TEXT NOT NULL);
             INSERT INTO admins(email, password_hash, role) VALUES('old@test', 'x', 'builder');").unwrap();
     }
-    let conn = cms_harness::store::open(path.to_str().unwrap()).unwrap();
+    let conn = cms_harness::store::open_ledger(path.to_str().unwrap()).unwrap();
     let prefs: String = conn.query_row("SELECT prefs FROM admins", [], |r| r.get(0)).unwrap();
     assert_eq!(prefs, "{}");
     drop(conn);
-    cms_harness::store::open(path.to_str().unwrap()).unwrap();
+    cms_harness::store::open_ledger(path.to_str().unwrap()).unwrap();
     let _ = std::fs::remove_file(&path);
 }
 
@@ -508,8 +510,8 @@ async fn revoking_a_key_and_removing_an_admin_ask_first() {
     let s = admin_session(&app, "builder").await;
     admin_session(&app, "editor").await;
     key(&app, &[Scope::Write]);
-    let key_id: i64 = app.conn().query_row("SELECT id FROM api_keys", [], |r| r.get(0)).unwrap();
-    let editor_id: i64 = app.conn().query_row("SELECT id FROM admins WHERE email = 'editor@test'", [], |r| r.get(0)).unwrap();
+    let key_id: i64 = app.ledger().conn().query_row("SELECT id FROM api_keys", [], |r| r.get(0)).unwrap();
+    let editor_id: i64 = app.ledger().conn().query_row("SELECT id FROM admins WHERE email = 'editor@test'", [], |r| r.get(0)).unwrap();
     let (status, _, page) = post_form(&app, &format!("/admin/settings/keys/{key_id}/revoke"), Some(&s), &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("确认吊销") && page.contains("name=\"confirm\""));

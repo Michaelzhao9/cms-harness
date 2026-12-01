@@ -1146,17 +1146,17 @@ fn live_copy_of(
 
 /// Publishes pending changes in one transaction: all of the actor's, or only the listed ones.
 /// Nothing goes live unless the whole release passes verification.
-pub fn publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: &str) -> Result<Release, String> {
-    run_publish(conn, actor, only, note, true)
+pub fn publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Option<&[Target]>, note: &str) -> Result<Release, String> {
+    run_publish(conn, ledger, actor, only, note, true)
 }
 
 /// Runs `publish` with all its checks inside a transaction that is always rolled back: what would go live,
 /// or the problems that would stop it. Nothing is written.
-pub fn dry_run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>) -> Result<Release, String> {
-    run_publish(conn, actor, only, "试运行", false)
+pub fn dry_run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Option<&[Target]>) -> Result<Release, String> {
+    run_publish(conn, ledger, actor, only, "试运行", false)
 }
 
-fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: &str, commit: bool) -> Result<Release, String> {
+fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Option<&[Target]>, note: &str, commit: bool) -> Result<Release, String> {
     let mut all = pending_targets(conn)?;
     // An actor with surfaces of their own publishes what is within them: the rest is not waiting, as far as they
     // can tell. Here, and not only at the tool, because a request and a schedule publish through this too.
@@ -1404,7 +1404,8 @@ fn run_publish(conn: &Connection, actor: &Actor, only: Option<&[Target]>, note: 
     check_views(&tx, &views, &scope, &mut problems)?;
     crate::site::check_live(&tx, &mut problems)?;
     crate::timers::check_live(&tx, &mut problems);
-    crate::routines::check_live(&tx, &mut problems);
+    // Who sets routines is the ledger's to say: one whose admin is gone would never run.
+    crate::routines::check_live(&tx, ledger, &mut problems);
     let reach = crate::reach::Reach::of(&tx, actor);
     check_links(&tx, reach.as_ref(), &released, &live_files, &gone_ids, &mut problems)?;
     // The checks above look at the whole site as it would be: for an actor with surfaces of their own, a problem

@@ -39,17 +39,17 @@ async fn service() -> (String, Seen) {
 type Session = (String, String);
 
 async fn account(app: &cms_harness::Shared, email: &str, role: &str, ends: Option<&[&str]>) -> Session {
-    auth::create_admin(&app.conn(), email, role, Some("secret-pass")).unwrap();
+    auth::create_admin(&app.ledger().conn(), email, role, Some("secret-pass")).unwrap();
     if let Some(list) = ends {
-        let id: i64 = app.conn().query_row("SELECT id FROM admins WHERE email = ?1", [email], |r| r.get(0)).unwrap();
-        auth::set_ends(&app.conn(), id, Some(&list.iter().map(|s| s.to_string()).collect::<Vec<_>>())).unwrap();
+        let id: i64 = app.ledger().conn().query_row("SELECT id FROM admins WHERE email = ?1", [email], |r| r.get(0)).unwrap();
+        auth::set_ends(&app.ledger().conn(), id, Some(&list.iter().map(|s| s.to_string()).collect::<Vec<_>>())).unwrap();
     }
     let (status, headers, body) = post_form(app, "/admin/login", None, &[("email", email), ("password", "secret-pass")]).await;
     assert_eq!(status, StatusCode::SEE_OTHER, "login failed: {body}");
     let cookie = headers[axum::http::header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
     let mut h = HeaderMap::new();
     h.insert(axum::http::header::COOKIE, cookie.parse().unwrap());
-    let csrf = cms_harness::web::session::from_cookie(&app.conn(), &h).unwrap().csrf;
+    let csrf = cms_harness::web::session::from_cookie(&app.ledger().conn(), &h).unwrap().csrf;
     (cookie, csrf)
 }
 
@@ -152,7 +152,7 @@ async fn saving_checks_the_three_with_one_request_and_never_shows_the_key() {
     // The page never shows the key again; the back office's own model setting is another thing and untouched.
     let (_, _, page) = get_with(&app, &format!("{at}?saved=on"), Some(&top.0)).await;
     assert!(page.contains("已保存") && page.contains("已保存，不显示") && page.contains("关掉") && !page.contains(KEY));
-    assert!(cms_harness::llm::load_saved(&app.conn()).unwrap().is_none());
+    assert!(cms_harness::llm::load_saved(&app.ledger().conn()).unwrap().is_none());
     // Saving again without typing the key keeps it, for the same address only.
     let (status, _, _) = post_form(&app, at, Some(&top), &[("base_url", &base), ("model", "shelf-model"), ("key", "")]).await;
     assert_eq!(status, StatusCode::SEE_OTHER);

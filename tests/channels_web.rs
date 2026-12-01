@@ -152,8 +152,8 @@ async fn a_builder_connects_wechat_by_qr_code_and_telegram_by_its_token() {
     until("wrong digits are asked for again", async || s.lock().unwrap().digits.contains(&"1357".to_string()) && section(&page(boss.0.clone()).await).contains("name=\"digits\"")).await;
     post_form(&app, "/admin/settings/channels/pin", Some(&boss), &[("digits", "24 68")]).await;
     until("it is connected", async || section(&page(boss.0.clone()).await).contains("微信连上了")).await;
-    let all = link::list(&app.conn()).unwrap();
-    let boss_id: i64 = app.conn().query_row("SELECT id FROM admins WHERE email = 'builder@test'", [], |r| r.get(0)).unwrap();
+    let all = link::list(&app.ledger().conn()).unwrap();
+    let boss_id: i64 = app.ledger().conn().query_row("SELECT id FROM admins WHERE email = 'builder@test'", [], |r| r.get(0)).unwrap();
     assert_eq!((all.len(), all[0].kind, all[0].peer.as_str(), all[0].admin_id), (1, Kind::Weixin, "owner@im.wechat", boss_id), "whoever scanned, for whoever was signed in");
     let secret = all[0].secret().unwrap();
     assert_eq!((secret["token"].as_str(), secret["bot_id"].as_str()), (Some("bot-token-1"), Some("abc@im.bot")));
@@ -167,12 +167,12 @@ async fn a_builder_connects_wechat_by_qr_code_and_telegram_by_its_token() {
     assert!(status == StatusCode::BAD_REQUEST && body.contains("Telegram 不认这个口令") && !body.contains("not-a-token"), "{status}");
     assert_eq!(post_form(&app, "/admin/settings/channels/telegram", Some(&boss), &[("token", " 42:secret-token ")]).await.0, StatusCode::SEE_OTHER);
     let shown = page(boss.0.clone()).await;
-    let tg = link::list(&app.conn()).unwrap().into_iter().find(|c| c.kind == Kind::Telegram).unwrap();
+    let tg = link::list(&app.ledger().conn()).unwrap().into_iter().find(|c| c.kind == Kind::Telegram).unwrap();
     let pair = tg.secret().unwrap()["pair"].as_str().unwrap().to_string();
     assert!(section(&shown).contains(&format!("https:&#x2f;&#x2f;t.me&#x2f;site_helper_bot?start={pair}")) && section(&shown).contains("data-watch"), "{}", section(&shown));
     assert!(!shown.contains("secret-token"), "the token is not put back into any page");
     // Another builder sees that the connection exists, and not the link that would pair them with this admin.
-    cms_harness::auth::create_admin(&app.conn(), "second@test", "builder", Some("secret-pass")).unwrap();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "second@test", "builder", Some("secret-pass")).unwrap();
     let (_, headers, _) = post_form(&app, "/admin/login", None, &[("email", "second@test"), ("password", "secret-pass")]).await;
     let second = headers["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
     let theirs = page(second).await;
@@ -180,7 +180,7 @@ async fn a_builder_connects_wechat_by_qr_code_and_telegram_by_its_token() {
 
     // ---- disconnecting ----
     assert_eq!(post_form(&app, &format!("/admin/settings/channels/{}/delete", tg.id), Some(&boss), &[]).await.0, StatusCode::SEE_OTHER);
-    assert!(link::get(&app.conn(), tg.id).is_none());
+    assert!(link::get(&app.ledger().conn(), tg.id).is_none());
     assert!(!section(&page(boss.0.clone()).await).contains("site_helper_bot"));
 
     // ---- the assistant does it from the chat: a card to scan or to fill, never a secret through the model ----

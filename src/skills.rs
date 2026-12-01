@@ -14,8 +14,8 @@ pub const MAX_SKILL_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_FILES: usize = 500;
 pub const MAX_FILE: usize = 1024 * 1024;
 
-pub(crate) fn ensure_tables(conn: &Connection) -> Result<(), String> {
-    conn.execute_batch(
+pub(crate) fn ensure_tables(ledger: &Connection) -> Result<(), String> {
+    ledger.execute_batch(
         "CREATE TABLE IF NOT EXISTS skills (name TEXT PRIMARY KEY, description TEXT NOT NULL, source TEXT NOT NULL,
             enabled INTEGER NOT NULL DEFAULT 1, installed_by TEXT NOT NULL, installed_at TEXT NOT NULL DEFAULT (datetime('now')));
          CREATE TABLE IF NOT EXISTS skill_files (skill TEXT NOT NULL REFERENCES skills(name) ON DELETE CASCADE, path TEXT NOT NULL,
@@ -95,11 +95,10 @@ pub fn files_from_zip(bytes: &[u8], subdir: Option<&str>) -> Result<Vec<(String,
 }
 
 /// Saves a skill from its files, replacing any skill with the same name.
-pub fn install(conn: &Connection, files: Vec<(String, String)>, source: &str, by: &str) -> Result<Skill, String> {
-    ensure_tables(conn)?;
+pub fn install(ledger: &Connection, files: Vec<(String, String)>, source: &str, by: &str) -> Result<Skill, String> {
     let md = files.iter().find(|(p, _)| p == "SKILL.md").ok_or("技能里没有 SKILL.md。")?;
     let (name, description, _) = parse_skill_md(&md.1)?;
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let tx = ledger.unchecked_transaction().map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM skill_files WHERE skill = ?1", [&name]).map_err(|e| e.to_string())?;
     tx.execute(
         "INSERT INTO skills (name, description, source, installed_by) VALUES (?1, ?2, ?3, ?4)
@@ -111,12 +110,11 @@ pub fn install(conn: &Connection, files: Vec<(String, String)>, source: &str, by
         tx.execute("INSERT INTO skill_files (skill, path, content) VALUES (?1, ?2, ?3)", params![name, path, content]).map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())?;
-    list(conn)?.into_iter().find(|s| s.name == name).ok_or_else(|| "技能保存后没找到。".into())
+    list(ledger)?.into_iter().find(|s| s.name == name).ok_or_else(|| "技能保存后没找到。".into())
 }
 
-pub fn list(conn: &Connection) -> Result<Vec<Skill>, String> {
-    ensure_tables(conn)?;
-    let mut st = conn
+pub fn list(ledger: &Connection) -> Result<Vec<Skill>, String> {
+    let mut st = ledger
         .prepare(
             "SELECT s.name, s.description, s.source, s.enabled, s.installed_at, (SELECT count(*) FROM skill_files f WHERE f.skill = s.name)
              FROM skills s ORDER BY s.name",
@@ -130,38 +128,35 @@ pub fn list(conn: &Connection) -> Result<Vec<Skill>, String> {
     rows.collect::<Result<_, _>>().map_err(|e| format!("读取技能失败：{e}"))
 }
 
-pub fn set_enabled(conn: &Connection, name: &str, enabled: bool) -> Result<(), String> {
-    ensure_tables(conn)?;
-    match conn.execute("UPDATE skills SET enabled = ?2 WHERE name = ?1", params![name, enabled]).map_err(|e| e.to_string())? {
+pub fn set_enabled(ledger: &Connection, name: &str, enabled: bool) -> Result<(), String> {
+    match ledger.execute("UPDATE skills SET enabled = ?2 WHERE name = ?1", params![name, enabled]).map_err(|e| e.to_string())? {
         0 => Err(format!("没有名为“{name}”的技能。")),
         _ => Ok(()),
     }
 }
 
-pub fn remove(conn: &Connection, name: &str) -> Result<(), String> {
-    ensure_tables(conn)?;
-    conn.execute("DELETE FROM skill_files WHERE skill = ?1", [name]).map_err(|e| e.to_string())?;
-    match conn.execute("DELETE FROM skills WHERE name = ?1", [name]).map_err(|e| e.to_string())? {
+pub fn remove(ledger: &Connection, name: &str) -> Result<(), String> {
+    ledger.execute("DELETE FROM skill_files WHERE skill = ?1", [name]).map_err(|e| e.to_string())?;
+    match ledger.execute("DELETE FROM skills WHERE name = ?1", [name]).map_err(|e| e.to_string())? {
         0 => Err(format!("没有名为“{name}”的技能。")),
         _ => Ok(()),
     }
 }
 
 /// One file of an enabled skill. `SKILL.md` returns the instructions without the front matter, plus the file list.
-pub fn read(conn: &Connection, name: &str, path: &str) -> Result<Value, String> {
-    ensure_tables(conn)?;
-    let enabled: Option<bool> = conn.query_row("SELECT enabled FROM skills WHERE name = ?1", [name], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+pub fn read(ledger: &Connection, name: &str, path: &str) -> Result<Value, String> {
+    let enabled: Option<bool> = ledger.query_row("SELECT enabled FROM skills WHERE name = ?1", [name], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
     if enabled != Some(true) {
         return Err(format!("没有启用名为“{name}”的技能。"));
     }
-    let content: Option<String> = conn
+    let content: Option<String> = ledger
         .query_row("SELECT content FROM skill_files WHERE skill = ?1 AND path = ?2", [name, path], |r| r.get(0))
         .optional()
         .map_err(|e| e.to_string())?;
     let content = content.ok_or_else(|| format!("技能“{name}”里没有“{path}”。"))?;
     if path == "SKILL.md" {
         let (_, _, body) = parse_skill_md(&content)?;
-        let mut st = conn.prepare("SELECT path FROM skill_files WHERE skill = ?1 AND path != 'SKILL.md' ORDER BY path").map_err(|e| e.to_string())?;
+        let mut st = ledger.prepare("SELECT path FROM skill_files WHERE skill = ?1 AND path != 'SKILL.md' ORDER BY path").map_err(|e| e.to_string())?;
         let others: Vec<String> = st.query_map([name], |r| r.get(0)).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
         return Ok(json!({"name": name, "instructions": body, "files": others}));
     }
@@ -169,8 +164,8 @@ pub fn read(conn: &Connection, name: &str, path: &str) -> Result<Value, String> 
 }
 
 /// Enabled skills for the chat's system prompt: (name, description).
-pub fn enabled(conn: &Connection) -> Vec<(String, String)> {
-    list(conn).unwrap_or_default().into_iter().filter(|s| s.enabled).map(|s| (s.name, s.description)).collect()
+pub fn enabled(ledger: &Connection) -> Vec<(String, String)> {
+    list(ledger).unwrap_or_default().into_iter().filter(|s| s.enabled).map(|s| (s.name, s.description)).collect()
 }
 
 // ---------- Download ----------

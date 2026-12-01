@@ -19,7 +19,7 @@ fn passwords_hash_and_verify() {
 
 #[test]
 fn admin_is_created_then_reset() {
-    let conn = common::store();
+    let conn = common::ledger();
     let first = create_admin(&conn, "a@example.com", "builder", None).unwrap();
     assert_eq!(first.len(), 20);
     assert!(first.chars().all(|c| c.is_ascii_alphanumeric()));
@@ -40,7 +40,8 @@ fn admin_is_created_then_reset() {
 
 #[test]
 fn keys_authenticate_until_revoked() {
-    let conn = common::store();
+    let conn = common::ledger();
+    let site = common::store();
     let key = create_key(&conn, "ci", &[Scope::Write]).unwrap();
     assert!(key.starts_with("hc_") && key.len() == 43);
     assert!(key[3..].chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
@@ -50,8 +51,8 @@ fn keys_authenticate_until_revoked() {
     assert_eq!(actor.name, "key:ci");
     assert!(actor.can(Scope::Read) && actor.can(Scope::Write) && !actor.can(Scope::Publish) && !actor.admin);
     assert!(actor_from_key(&conn, "hc_0000").is_none());
-    assert!(revoke_key(&conn, 99).is_err());
-    revoke_key(&conn, 1).unwrap();
+    assert!(revoke_key(&conn, &site, 99).is_err());
+    revoke_key(&conn, &site, 1).unwrap();
     assert!(actor_from_key(&conn, &key).is_none());
 }
 

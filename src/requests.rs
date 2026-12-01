@@ -66,9 +66,9 @@ fn row(r: &crate::db::Row) -> crate::db::Result<Request> {
 
 /// Asks to publish `targets` as `actor`. The problems a real publish would stop at are the error, and no request is
 /// made then. Destinations that take `publish_request` are told.
-pub fn create(conn: &Connection, actor: &Actor, targets: &[String], note: &str, origin: &str) -> Result<i64, String> {
+pub fn create(conn: &Connection, ledger: &Connection, actor: &Actor, targets: &[String], note: &str, origin: &str) -> Result<i64, String> {
     let list = parse(targets)?;
-    changes::dry_run_publish(conn, actor, Some(&list))?;
+    changes::dry_run_publish(conn, ledger, actor, Some(&list))?;
     let fingerprint = changes::fingerprint(conn, &list)?;
     let id: i64 = conn
         .query_row(
@@ -151,7 +151,7 @@ fn waiting_for(conn: &Connection, approver: &Actor, id: i64) -> Result<Request, 
     pending(conn, id)
 }
 
-pub fn approve(conn: &Connection, approver: &Actor, id: i64) -> Result<Release, String> {
+pub fn approve(conn: &Connection, ledger: &Connection, approver: &Actor, id: i64) -> Result<Release, String> {
     let r = waiting_for(conn, approver, id)?;
     let list = parse(&r.targets)?;
     let asked: String = conn.query_row("SELECT fingerprint FROM publish_requests WHERE id = ?1", [id], |x| x.get(0)).map_err(db)?;
@@ -159,7 +159,7 @@ pub fn approve(conn: &Connection, approver: &Actor, id: i64) -> Result<Release, 
         decide(conn, id, "void", approver, None)?;
         return Err("这些草稿在申请以后又改过，这张申请作废了：请让助手重新申请。".into());
     }
-    let release = changes::publish(conn, approver, Some(&list), &format!("助手申请：{}", r.note))?;
+    let release = changes::publish(conn, ledger, approver, Some(&list), &format!("助手申请：{}", r.note))?;
     decide(conn, id, "approved", approver, Some(release.id))?;
     Ok(release)
 }

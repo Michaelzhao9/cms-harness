@@ -213,7 +213,7 @@ fn data_dir() -> std::path::PathBuf {
 }
 
 fn app_on(conn: Connection, dir: &std::path::Path) -> Shared {
-    cms_harness::App::new(conn, dir.to_path_buf(), "http://127.0.0.1:4200".into(), "测试站".into())
+    cms_harness::App::new(common::file_ledger(dir), conn, dir.to_path_buf(), "http://127.0.0.1:4200".into(), "测试站".into())
 }
 
 /// An app on a SQLite file in its data directory.
@@ -315,7 +315,7 @@ fn only_the_owner_can_read_the_database_the_uploads_and_a_backup() {
     let png = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==").unwrap();
     cms_harness::media::store_upload(&app, "dot.png", &png).unwrap();
     assert_eq!(mode(&dir.join("uploads")), 0o700, "the uploads folder");
-    let zip = cms_harness::backup::safety_copy(&app.conn(), &dir).unwrap();
+    let zip = cms_harness::backup::safety_copy(&app.ledger().conn(), &app.conn(), &dir).unwrap();
     assert_eq!((mode(&zip), mode(zip.parent().unwrap())), (0o600, 0o700), "a backup and its folder");
     // A database an older version made readable by everyone is tightened when it is opened.
     let old = dir.join("old.db");
@@ -339,7 +339,7 @@ fn wrong_admin_password(conn: &Connection, email: &str, client: &str) -> Result<
 #[test]
 fn a_stranger_at_another_address_cannot_lock_an_administrator_out() {
     use cms_harness::web::session;
-    let conn = store();
+    let conn = ledger();
     cms_harness::auth::create_admin(&conn, "a@test", "builder", Some("secret-pass")).unwrap();
     for stranger in ["6.6.6.1", "6.6.6.2", "6.6.6.3"] {
         for _ in 0..5 {
@@ -355,7 +355,7 @@ fn a_stranger_at_another_address_cannot_lock_an_administrator_out() {
 #[test]
 fn an_email_many_addresses_guess_at_is_slowed_not_locked() {
     use cms_harness::web::session;
-    let conn = store();
+    let conn = ledger();
     cms_harness::auth::create_admin(&conn, "a@test", "builder", Some("secret-pass")).unwrap();
     for address in 0..10 {
         for _ in 0..5 {
@@ -397,7 +397,7 @@ fn an_email_many_addresses_guess_at_is_slowed_not_locked() {
 #[test]
 fn setting_a_password_from_the_command_line_clears_the_attempts() {
     use cms_harness::web::session;
-    let conn = store();
+    let conn = ledger();
     cms_harness::auth::create_admin(&conn, "a@test", "builder", Some("secret-pass")).unwrap();
     for _ in 0..5 {
         wrong_admin_password(&conn, "a@test", "1.2.3.4").unwrap();

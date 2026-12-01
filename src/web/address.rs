@@ -154,10 +154,10 @@ pub fn language_origin(app: &App, host: &str) -> Option<String> {
 }
 
 /// Saves the choice: an admin origin for separate addresses, `None` for one address.
-pub fn save(conn: &Connection, origin: Option<&str>) -> Result<(), String> {
+pub fn save(ledger: &Connection, origin: Option<&str>) -> Result<(), String> {
     let done = match origin {
-        Some(o) => conn.execute("INSERT INTO site_settings(key, value) VALUES('admin_origin', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1", [o]),
-        None => conn.execute("DELETE FROM site_settings WHERE key = 'admin_origin'", []),
+        Some(o) => ledger.execute("INSERT INTO site_settings(key, value) VALUES('admin_origin', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1", [o]),
+        None => ledger.execute("DELETE FROM site_settings WHERE key = 'admin_origin'", []),
     };
     done.map(drop).map_err(|e| format!("保存网址设置失败：{e}"))
 }
@@ -247,7 +247,7 @@ pub async fn subdomains_switch(State(app): State<Shared>, Extension(user): Exten
             Ok(on) => on,
             Err(e) => return super::settings::address_refused(&app, &user, e, String::new()),
         };
-        crate::ends::save_subdomains(&app.conn(), on).map_err(content::internal)?;
+        crate::ends::save_subdomains(&app.ledger().conn(), on).map_err(content::internal)?;
         super::settings::subdomains_saved(&app, &user)
     })
     .await;
@@ -339,7 +339,7 @@ pub async fn switch(State(app): State<Shared>, Extension(user): Extension<AdminU
             Ok(c) => c,
             Err(e) => return super::settings::address_refused(&app, &user, e, typed),
         };
-        save(&app.conn(), chosen.as_deref()).map_err(content::internal)?;
+        save(&app.ledger().conn(), chosen.as_deref()).map_err(content::internal)?;
         let mut until = app.old_admin_until.lock().unwrap_or_else(|e| e.into_inner());
         *until = chosen.as_ref().map(|_| Instant::now() + GRACE);
         drop(until);

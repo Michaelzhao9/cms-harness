@@ -11,11 +11,15 @@ fn creates_all_tables_and_is_idempotent() {
         cms_harness::db::Engine::Sqlite => &["search", "search_config", "search_content", "search_data", "search_docsize", "search_idx", "search_skip"],
         cms_harness::db::Engine::Postgres => &["search", "search_skip", "search_stale"],
     };
-    let mut expected = vec!["admin_sessions", "admins", "api_keys", "assistant_notes", "collections", "connections", "epochs", "file_uses", "fn_log", "hand_edits", "hook_outbox", "hooks", "known_devices", "llm_settings", "login_attempts", "member_attempts", "member_connections", "member_files", "member_sessions", "members", "notes", "options", "preview_tokens", "publish_requests", "record_feed", "records", "releases", "routine_runs", "routine_state", "schedules", "services", "shield_blocked", "shield_events", "site_files", "site_settings", "skill_files", "skills", "surface_assistants", "timer_runs", "url_history", "versions", "views", "web_search"];
+    let mut expected = vec!["assistant_notes", "collections", "epochs", "file_uses", "fn_log", "hand_edits", "hook_outbox", "hooks", "known_devices", "member_attempts", "member_connections", "member_files", "member_sessions", "members", "notes", "options", "publish_requests", "record_feed", "records", "releases", "routine_runs", "routine_state", "schedules", "services", "site_files", "site_settings", "surface_assistants", "timer_runs", "url_history", "versions", "views"];
     expected.extend(search);
     expected.sort();
-    assert_eq!(names, expected);
-    conn.execute_batch(store::SCHEMA).unwrap(); // second run must not fail
+    assert_eq!(names, expected, "a system's database holds nothing of the ledger's");
+    conn.execute_batch(store::SYSTEM_SCHEMA).unwrap(); // second run must not fail
+    // The ledger: its own tables, and two that both kinds have (a system's rows of them are the system's).
+    let ledger = common::ledger();
+    assert_eq!(ledger.tables().unwrap(), ["admin_sessions", "admins", "api_keys", "connections", "known_devices", "llm_settings", "login_attempts", "preview_tokens", "shield_blocked", "shield_events", "site_settings", "skill_files", "skills", "web_search"]);
+    ledger.execute_batch(store::LEDGER_SCHEMA).unwrap();
 }
 
 #[test]

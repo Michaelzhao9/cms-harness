@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 fn user(app: &cms_harness::Shared, cookie: &str) -> session::AdminUser {
     let mut h = HeaderMap::new();
     h.insert(header::COOKIE, cookie.parse().unwrap());
-    session::from_cookie(&app.conn(), &h).unwrap()
+    session::from_cookie(&app.ledger().conn(), &h).unwrap()
 }
 
 fn nav_of(app: &cms_harness::Shared, cookie: &str) -> Value {

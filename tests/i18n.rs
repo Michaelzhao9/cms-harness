@@ -73,15 +73,15 @@ async fn the_admin_switches_to_english_and_back() {
 #[tokio::test]
 async fn the_first_login_keeps_the_browsers_language() {
     let app = app();
-    cms_harness::auth::create_admin(&app.conn(), "en@test", "editor", Some("secret-pass")).unwrap();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "en@test", "editor", Some("secret-pass")).unwrap();
     let fields = [("email", "en@test"), ("password", "secret-pass")];
     let (status, _, _) = post_form_with(&app, "/admin/login", None, &fields, &[("accept-language", "en-GB,en;q=0.9")]).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    let lang: String = app.conn().query_row("SELECT json_extract(prefs, '$.lang') FROM admins WHERE email = 'en@test'", [], |r| r.get(0)).unwrap();
+    let lang: String = app.ledger().conn().query_row("SELECT json_extract(prefs, '$.lang') FROM admins WHERE email = 'en@test'", [], |r| r.get(0)).unwrap();
     assert_eq!(lang, "en");
     // A later login from a Chinese browser keeps the saved choice.
     post_form_with(&app, "/admin/login", None, &fields, &[("accept-language", "zh-CN")]).await;
-    let lang: String = app.conn().query_row("SELECT json_extract(prefs, '$.lang') FROM admins WHERE email = 'en@test'", [], |r| r.get(0)).unwrap();
+    let lang: String = app.ledger().conn().query_row("SELECT json_extract(prefs, '$.lang') FROM admins WHERE email = 'en@test'", [], |r| r.get(0)).unwrap();
     assert_eq!(lang, "en");
     // The login page itself follows the browser.
     let (_, page) = get_lang(&app, "/admin/login", None, "en-US").await;

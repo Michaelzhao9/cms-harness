@@ -1,4 +1,4 @@
-//! cms-harness: one binary, one SQLite file (or a Postgres database).
+//! cms-harness: one binary; its ledger and each system's data in SQLite files (or a system's in Postgres).
 //!
 //!   cms-harness                                         serve on 127.0.0.1 (one server to a SQLite data folder)
 //!   cms-harness admin <email> [admin|editor]            create an admin or an editor, or reset its password
@@ -11,9 +11,11 @@
 //!   cms-harness version                                 print the version that runs here
 //!   cms-harness rehearse <copy>                         what this version makes of a rehearsal's copy of the data (run by a rehearsal)
 //!
-//! Settings come from the environment: HC_PORT (4200), HC_DATA (data), HC_DB (<HC_DATA>/harness.db),
-//! HC_DATABASE_URL (postgres://user:password@host:port/database, instead of the SQLite file; an empty one takes
-//! over what the SQLite file holds when it is first opened; `?sslmode=verify-full` and the like for TLS),
+//! Settings come from the environment: HC_PORT (4200), HC_DATA (data: the ledger is `ledger.db` in it, system
+//! `site` `systems/site/data.db`), HC_DB (<HC_DATA>/harness.db: where an environment from before systems kept its
+//! one database, converted at the first start of this version), HC_DATABASE_URL (postgres://user:password@host:port/database,
+//! system `site` there instead of its SQLite file; an empty one takes over what the SQLite file holds when it is
+//! first opened; `?sslmode=verify-full` and the like for TLS),
 //! HC_HOST (127.0.0.1; 0.0.0.0 in a container), HC_ORIGIN (http://127.0.0.1:<port>), HC_SITE_NAME (CMS Harness),
 //! HC_ADMIN_PASSWORD (for `admin`),
 //! HC_TRUST_PROXY (set to 1 behind a reverse proxy so login rate limits use X-Forwarded-For),
@@ -30,7 +32,7 @@ use cms_harness::web::address;
 use cms_harness::db::Engine;
 use cms_harness::{api, auth, backup, changes, convert, rehearse, store, upgrade, App};
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "用法：
@@ -97,20 +99,18 @@ fn main() -> ExitCode {
         println!("{}", upgrade::me());
         return ExitCode::SUCCESS;
     }
-    // The SQLite file, which is the database unless an address says Postgres. The address holds a password:
-    // messages name the variable instead.
-    let file = env("HC_DB", &data.join("harness.db").to_string_lossy());
-    let (db, shown) = match std::env::var("HC_DATABASE_URL").ok().filter(|v| !v.trim().is_empty()) {
-        Some(url) => (url, "HC_DATABASE_URL".to_string()),
-        None => (file.clone(), file.clone()),
-    };
+    // Where an environment from before systems kept its one database, and the Postgres address, when system `site`
+    // is there. The address holds a password: messages name the variable instead.
+    let file = PathBuf::from(env("HC_DB", &data.join("harness.db").to_string_lossy()));
+    let url = std::env::var("HC_DATABASE_URL").ok().filter(|v| !v.trim().is_empty());
+    let shown = if url.is_some() { "HC_DATABASE_URL".to_string() } else { data.display().to_string() };
     if let Err(e) = store::private_dir(&data) {
         eprintln!("无法创建数据目录 {}：{e}", data.display());
         return ExitCode::FAILURE;
     }
     // One server to a SQLite data folder: two would take turns at the file's one writer, each stalling the other.
     // Held until the process ends. The commands work beside a server; several servers on one Postgres are meant.
-    let _alone = if args.is_empty() && !cms_harness::db::is_postgres(&db) {
+    let _alone = if args.is_empty() && url.is_none() {
         use std::fs::TryLockError;
         match std::fs::File::create(data.join("server.lock")).map_err(TryLockError::Error).and_then(|lock| lock.try_lock().map(|()| lock)) {
             Ok(lock) => Some(lock),
@@ -126,14 +126,25 @@ fn main() -> ExitCode {
     } else {
         None
     };
+    // A version being switched to looks at the live pages of an environment from before systems before it converts
+    // it (`store::convert_old`): when they do not pass, the version before it takes the database back as it was.
+    let mut checked = false;
+    if trying {
+        if let Ok(Some(old)) = store::old_layout(&data, &file, url.as_deref()) {
+            let looked = store::setup(old).map_err(|e| e.to_string()).and_then(|conn| rehearse::before_confirm(&conn, &data));
+            if let Err(e) = looked {
+                eprintln!("这个版本没有通过检查：{e}");
+                eprintln!("{}", upgrade::give_up(&data, &e));
+                return ExitCode::FAILURE;
+            }
+            checked = true;
+        }
+    }
     // Whatever opens the environment first on an empty Postgres moves the SQLite file's contents in, so no
     // command can start filling it beside them. `convert` is told what to copy.
-    let opened = match args.first().map(String::as_str) {
-        Some("convert") => store::open(&db).map_err(|e| e.to_string()),
-        _ => convert::open(&db, Path::new(&file)),
-    };
-    let conn = match opened {
-        Ok(c) => c,
+    let adopt = args.first().map(String::as_str) != Some("convert");
+    let environment = match store::open_environment(&data, &file, url.as_deref(), adopt) {
+        Ok(e) => e,
         Err(e) => {
             eprintln!("无法打开数据库 {shown}：{e}");
             // A version being switched to that cannot open the database hands back to the one before it.
@@ -143,21 +154,26 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let store::Environment { ledger, site: conn } = environment;
 
     match args.first().map(String::as_str) {
         None => {
             // A version being switched to has changed the structure by now (guarded, `store::setup`). It looks
             // at the live pages, and only when they pass is it the current version and are the doors opened;
             // otherwise the installed program takes this process back, and goes on to the version before.
+            // ponytail: an environment converted from before systems that then fails `confirm` (its state file
+            // cannot be written) hands back to a version that cannot read it; going back is by the backup taken
+            // before the conversion. Undo the conversion here if that is ever seen.
             if trying {
-                if let Err(e) = rehearse::before_confirm(&conn, &data).and_then(|()| upgrade::confirm(&data)) {
+                let looked = if checked { Ok(()) } else { rehearse::before_confirm(&conn, &data) };
+                if let Err(e) = looked.and_then(|()| upgrade::confirm(&data)) {
                     eprintln!("这个版本没有通过检查：{e}");
                     drop(conn);
                     eprintln!("{}", upgrade::give_up(&data, &e));
                     return ExitCode::FAILURE;
                 }
             }
-            serve(conn, data, port)
+            serve(ledger, conn, data, port)
         }
         Some("admin") => {
             let (Some(email), role) = (args.get(1), args.get(2).map(String::as_str).unwrap_or("admin")) else {
@@ -165,7 +181,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             let chosen = std::env::var("HC_ADMIN_PASSWORD").ok().filter(|p| !p.is_empty());
-            match auth::create_admin(&conn, email, role, chosen.as_deref()) {
+            match auth::create_admin(&ledger, email, role, chosen.as_deref()) {
                 Ok(password) if chosen.is_none() => {
                     // The role is said as the back office calls it; `builder`, its name from before, is still read.
                     let role = if auth::stored_role(role) == Some("editor") { "编辑" } else { "管理员" };
@@ -198,7 +214,7 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            match auth::create_key(&conn, name, &scopes) {
+            match auth::create_key(&ledger, name, &scopes) {
                 Ok(key) => {
                     println!("{key}");
                     ExitCode::SUCCESS
@@ -222,7 +238,7 @@ fn main() -> ExitCode {
                     }
                 },
             };
-            if let Err(e) = address::save(&conn, chosen.as_deref()) {
+            if let Err(e) = address::save(&ledger, chosen.as_deref()) {
                 eprintln!("{e}");
                 return ExitCode::FAILURE;
             }
@@ -250,7 +266,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match backup::export(&conn, &data, file) {
+            match backup::export(&ledger, &conn, &data, file) {
                 Ok(()) => {
                     println!("已备份到 {out}");
                     ExitCode::SUCCESS
@@ -264,7 +280,7 @@ fn main() -> ExitCode {
         }
         Some("export") => {
             let origin = env("HC_ORIGIN", &format!("http://127.0.0.1:{port}"));
-            let app = App::new(conn, data, origin.trim_end_matches('/').to_string(), env("HC_SITE_NAME", "CMS Harness"));
+            let app = App::new(ledger, conn, data, origin.trim_end_matches('/').to_string(), env("HC_SITE_NAME", "CMS Harness"));
             let dir = PathBuf::from(&args[1]);
             let done = tokio::runtime::Runtime::new().map_err(|e| e.to_string()).and_then(|rt| rt.block_on(cms_harness::export::export(&app, &dir)));
             match done {
@@ -289,16 +305,15 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            // On Postgres the unpacked database waits where the SQLite file would be.
-            let db_path = PathBuf::from(&file);
-            let restored = backup::unpack(&bytes, &db_path, &data).and_then(|unpacked| {
-                let saved = backup::safety_copy(&conn, &data)?;
-                if conn.engine() == Engine::Postgres {
-                    backup::copy_in(unpacked, &conn)?;
-                } else {
-                    drop(conn);
-                    backup::swap_in(unpacked, &db_path)?;
-                    store::open(&db).map_err(|e| format!("打开恢复后的数据库失败：{e}"))?;
+            let restored = backup::unpack(&bytes, &data).and_then(|unpacked| {
+                let saved = backup::safety_copy(&ledger, &conn, &data)?;
+                drop(ledger);
+                let postgres = conn.engine() == Engine::Postgres;
+                backup::put_in(unpacked, &data, conn)?;
+                let reopened = |e: anyhow::Error| format!("打开恢复后的数据库失败：{e}");
+                store::open_ledger(&store::ledger_file(&data).to_string_lossy()).map_err(reopened)?;
+                if !postgres {
+                    store::open(&store::system_file(&data, "site").to_string_lossy()).map_err(reopened)?;
                 }
                 Ok(saved)
             });
@@ -321,7 +336,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             let started = std::time::Instant::now();
-            match convert::pull(source, &conn, &data, replace) {
+            match convert::pull(source, &ledger, &conn, &data, replace) {
                 Ok((counts, saved)) => {
                     println!("已全部复制进现在的数据库（{shown}）：{}，用时 {:.1} 秒。", convert::summary(&counts), started.elapsed().as_secs_f64());
                     if let Some(saved) = saved {
@@ -344,7 +359,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> ExitCode {
+fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection, data: PathBuf, port: String) -> ExitCode {
     if let Err(e) = changes::sync_all_indexes(&conn) {
         eprintln!("重建字段索引失败：{e}");
         return ExitCode::FAILURE;
@@ -361,7 +376,7 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
             }
         },
     };
-    let app = App::new(conn, data, origin.trim_end_matches('/').to_string(), env("HC_SITE_NAME", "CMS Harness"));
+    let app = App::new(ledger, conn, data, origin.trim_end_matches('/').to_string(), env("HC_SITE_NAME", "CMS Harness"));
     if let Some(o) = admin_origin {
         let _ = app.env_admin_origin.set(o);
     }
@@ -390,10 +405,10 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
     if let Err(e) = cms_harness::services::bind_keys(&app.conn(), &app.data_dir, None) {
         eprintln!("外部服务的密钥没有绑定到主机上：{e}");
     }
-    let model = cms_harness::llm::effective(&app.conn());
+    let model = cms_harness::llm::effective(&app.ledger().conn());
     // A saved key that does not open here is said at start, not left to look like a model without a key.
     let sealed = "SELECT api_key_sealed IS NOT NULL FROM llm_settings WHERE id = 1";
-    if model.as_ref().is_some_and(|s| s.api_key.is_none()) && app.conn().query_row(sealed, [], |r| r.get::<_, bool>(0)).unwrap_or(false) {
+    if model.as_ref().is_some_and(|s| s.api_key.is_none()) && app.ledger().conn().query_row(sealed, [], |r| r.get::<_, bool>(0)).unwrap_or(false) {
         eprintln!("对话模型的密钥{}请到后台的设置里把密钥重新填一遍。", cms_harness::services::LOST);
     }
     if let Some(settings) = model {
@@ -423,7 +438,9 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
                     if let Err(e) = cms_harness::feed::prune(&a.conn()) {
                         eprintln!("清理变化记录出错：{e}");
                     }
-                    cms_harness::schedule::run_due(&a.conn())
+                    // The site's writer first, then the ledger (`App::ledger`).
+                    let conn = a.conn();
+                    cms_harness::schedule::run_due(&a.ledger().read(), &conn)
                 })
                 .await
                 {

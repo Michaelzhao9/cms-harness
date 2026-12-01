@@ -63,10 +63,10 @@ pub(super) fn check_structure_scope(actor: &Actor, target: &Target) -> Result<()
     Err(format!("“{}”没有权限改动“{target}”：它属于结构，需要 structure 权限。", actor.name))
 }
 
-pub(super) fn publish(conn: &Connection, actor: &Actor, a: Publish) -> Result<Value, String> {
+pub(super) fn publish(conn: &Connection, ledger: &Connection, actor: &Actor, a: Publish) -> Result<Value, String> {
     let note = check_note(&a.note)?;
     let targets = a.targets.map(|list| changes::expand(conn, actor, &list)?.iter().map(|t| Target::parse(t)).collect::<Result<Vec<_>, _>>()).transpose()?;
-    let release = changes::publish(conn, actor, targets.as_deref(), note)?;
+    let release = changes::publish(conn, ledger, actor, targets.as_deref(), note)?;
     Ok(json!({ "release_id": release.id, "published": changes::describe(conn, &release.published), "skipped": release.skipped }))
 }
 

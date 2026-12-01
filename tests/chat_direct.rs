@@ -39,7 +39,7 @@ fn admin(role: &str) -> AdminUser {
 fn session_user(app: &Shared, cookie: &str) -> AdminUser {
     let mut h = axum::http::HeaderMap::new();
     h.insert(axum::http::header::COOKIE, cookie.parse().unwrap());
-    cms_harness::web::session::from_cookie(&app.conn(), &h).unwrap()
+    cms_harness::web::session::from_cookie(&app.ledger().conn(), &h).unwrap()
 }
 
 /// One turn: the admin says `text` (looking at `ctx`), the assistant makes `calls` one after another and ends.
@@ -136,7 +136,7 @@ async fn the_button_publishes_what_the_conversation_changes_from_then_on() {
     assert!(outside.is_empty() && !others, "a plain request gives no reason");
     assert!(live_titles(&app).is_empty());
     // "Yes, and publish directly for the rest of this conversation".
-    cms_harness::requests::approve(&app.conn(), &builder(), *rid).unwrap();
+    cms_harness::requests::approve(&app.conn(), &app.ledger().read(), &builder(), *rid).unwrap();
     chat::approve_conversation(&app, &u.token_hash);
     let c = turn(&app, &u, "再加一条", vec![add("第二条"), publish(&[record(first + 1)])]).await;
     assert_eq!(live_titles(&app), ["第一条", "第二条"]);
@@ -148,10 +148,10 @@ async fn the_account_setting_publishes_what_the_conversation_changed_until_it_is
     let app = site();
     let session = admin_session(&app, "builder").await;
     let u = session_user(&app, &session.0);
-    assert!(!chat::publishes_directly(&app.conn(), u.id), "off until the admin turns it on");
+    assert!(!chat::publishes_directly(&app.ledger().conn(), u.id), "off until the admin turns it on");
     let (status, _, _) = post_form(&app, "/admin/settings/appearance", Some(&session), &[("publish", "direct")]).await;
     assert_eq!(status, axum::http::StatusCode::SEE_OTHER);
-    assert!(chat::publishes_directly(&app.conn(), u.id));
+    assert!(chat::publishes_directly(&app.ledger().conn(), u.id));
     let (_, _, page) = get_with(&app, "/admin/settings", Some(&session.0)).await;
     assert!(page.contains("对话做完直接发布") && page.contains(r#"name="publish" value="direct" aria-pressed="true""#), "the setting shows as on");
 
@@ -176,13 +176,13 @@ async fn nothing_but_the_admins_own_settings_form_turns_the_account_setting_on()
     let app = site();
     let session = admin_session(&app, "builder").await;
     let u = session_user(&app, &session.0);
-    let on = |app: &Shared| chat::publishes_directly(&app.conn(), u.id);
+    let on = |app: &Shared| chat::publishes_directly(&app.ledger().conn(), u.id);
 
     // The form for the chat's size and the nav takes no such choice.
     let (status, _, _) = post_form(&app, "/admin/prefs", Some(&session), &[("publish", "direct")]).await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     // A preference of one session, laid over the account's for display, is not the account's.
-    cms_harness::web::session::set_pref(&app.conn(), &u.token_hash, chat::DIRECT_PREF, "direct").unwrap();
+    cms_harness::web::session::set_pref(&app.ledger().conn(), &u.token_hash, chat::DIRECT_PREF, "direct").unwrap();
     assert_eq!(session_user(&app, &session.0).prefs[chat::DIRECT_PREF], "direct", "the session's view of the preferences holds it");
     // The Settings form without the session's token, or with a key instead of a session.
     let (status, _, _) = post_form(&app, "/admin/settings/appearance", Some(&(session.0.clone(), "wrong".into())), &[("publish", "direct")]).await;
@@ -193,7 +193,7 @@ async fn nothing_but_the_admins_own_settings_form_turns_the_account_setting_on()
     let other = admin_session(&app, "editor").await;
     post_form(&app, "/admin/settings/appearance", Some(&other), &[("publish", "direct")]).await;
     let other = session_user(&app, &other.0).id;
-    assert!(chat::publishes_directly(&app.conn(), other));
+    assert!(chat::publishes_directly(&app.ledger().conn(), other));
     // No tool takes it, by any name a tool has for a setting.
     for (tool, args) in [
         ("set_site_settings", json!({"publish": "direct", "note": "x"})),
@@ -218,7 +218,7 @@ async fn an_editor_gets_no_more_from_the_setting_than_an_editor_may_publish() {
     let session = admin_session(&app, "editor").await;
     let u = session_user(&app, &session.0);
     post_form(&app, "/admin/settings/appearance", Some(&session), &[("publish", "direct")]).await;
-    assert!(chat::publishes_directly(&app.conn(), u.id));
+    assert!(chat::publishes_directly(&app.ledger().conn(), u.id));
     // A page the builder drafted waits; the editor's assistant may not change structure, so it cannot be its own.
     ok(&app, &builder(), "write_site_file", json!({"path": "about.html", "content": "<h1>关于</h1>", "note": "x"}));
     let first = next_id(&app);
@@ -359,7 +359,7 @@ async fn after_reading_text_from_outside_a_publish_asks_and_says_why() {
         }),
         ("the log of the live functions", "运行记录", |_| vec![("function_log", json!({}))]),
         ("a page from the web", "网上", |app| {
-            cms_harness::websearch::save(&app.conn(), "brave", "", "k", true).unwrap();
+            cms_harness::websearch::save(&app.ledger().conn(), "brave", "", "k", true).unwrap();
             vec![("fetch_page", json!({"url": "http://127.0.0.1:9/notes"}))]
         }),
     ];
@@ -379,7 +379,7 @@ async fn after_reading_text_from_outside_a_publish_asks_and_says_why() {
         assert!(html.contains("这次对话读过外面来的内容（") && html.contains("所以这次发布请你点一下同意"), "{what}: the card says why");
         assert!(!html.contains(r#"name="keep""#), "{what}: no promise of direct publishing that would not be kept");
         // The admin's click is the admin's decision: it publishes as always.
-        cms_harness::requests::approve(&app.conn(), &builder(), *rid).unwrap();
+        cms_harness::requests::approve(&app.conn(), &app.ledger().read(), &builder(), *rid).unwrap();
         live.push("这次的".into());
         assert_eq!(live_titles(&app), live, "{what}");
     }
@@ -457,13 +457,13 @@ async fn a_new_conversation_starts_clean() {
     let u = admin("builder");
     let c = reads_then_publishes(&app, &u, None, vec![("get_record", json!({"id": entry}))]).await;
     let Card::Request { id: rid, .. } = last_card(&c) else { panic!("{:?}", c.cards) };
-    cms_harness::requests::approve(&app.conn(), &builder(), *rid).unwrap();
+    cms_harness::requests::approve(&app.conn(), &app.ledger().read(), &builder(), *rid).unwrap();
     // The same conversation goes on asking: the text is still in it.
     let more = next_id(&app);
     let c = turn(&app, &u, "再加一条", vec![add("还是这次对话"), publish(&[record(more)])]).await;
     let Card::Request { id: rid, outside, .. } = last_card(&c) else { panic!("{:?}", c.cards) };
     assert!(!outside.is_empty());
-    cms_harness::requests::approve(&app.conn(), &builder(), *rid).unwrap();
+    cms_harness::requests::approve(&app.conn(), &app.ledger().read(), &builder(), *rid).unwrap();
     // A new one has read nothing, and nothing the old one drafted is left waiting.
     chat::reset(&app, &u.token_hash);
     let fresh = next_id(&app);
@@ -491,7 +491,7 @@ async fn a_draft_left_by_a_conversation_that_read_from_outside_is_not_passed_on_
     let Card::Request { id: rid, outside, .. } = last_card(&c) else { panic!("{:?}", c.cards) };
     assert!(outside[0].contains("留下"), "{outside:?}");
     assert!(live_titles(&app).is_empty());
-    cms_harness::requests::approve(&app.conn(), &builder(), *rid).unwrap();
+    cms_harness::requests::approve(&app.conn(), &app.ledger().read(), &builder(), *rid).unwrap();
     // Once a person has dealt with what was left (published it, or dropped it), a new conversation is clean again.
     ok(&app, &builder(), "discard_draft", json!({"target": "file:notes.html"}));
     let third = AdminUser { token_hash: "tok-third".into(), ..admin("builder") };

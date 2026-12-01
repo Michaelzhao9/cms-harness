@@ -376,6 +376,25 @@ pub fn at_start(data: &Path, serving: bool) -> Result<bool, String> {
     }
 }
 
+/// Nothing older than `version` may run on this data folder again: what it holds was changed in a way older
+/// versions cannot read (`store::convert_old`). The floor only rises; a folder with no state yet starts one with
+/// `version` as the current one, as `switch` does.
+pub fn raise_floor(data: &Path, version: &str) -> Result<(), String> {
+    let had = State::load(data)?;
+    let mut state = had.clone().unwrap_or_default();
+    if state.current.is_empty() {
+        state.current = version.to_string();
+        state.confirmed.push(version.to_string());
+    }
+    if !below(version, &state.floor) {
+        state.floor = Some(version.to_string());
+    }
+    match had.as_ref() == Some(&state) {
+        true => Ok(()),
+        false => state.save(data),
+    }
+}
+
 /// The version being switched to has passed its checks: it is the current version from here on.
 pub fn confirm(data: &Path) -> Result<(), String> {
     let (me, key) = (me(), key());

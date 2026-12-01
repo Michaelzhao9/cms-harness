@@ -557,7 +557,7 @@ async fn send_files(app: &Shared, session: &(String, String), text: &str, files:
 fn token_of(app: &Shared, cookie: &str) -> String {
     let mut h = axum::http::HeaderMap::new();
     h.insert(header::COOKIE, cookie.parse().unwrap());
-    cms_harness::web::session::from_cookie(&app.conn(), &h).unwrap().token_hash
+    cms_harness::web::session::from_cookie(&app.ledger().conn(), &h).unwrap().token_hash
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -140,14 +140,14 @@ fn failed(e: db::Error) -> String {
     format!("读写连接失败：{e}")
 }
 
-pub fn list(conn: &db::Connection) -> Result<Vec<Connection>, String> {
-    let mut q = conn.prepare(&format!("SELECT {COLUMNS} FROM connections ORDER BY id")).map_err(failed)?;
+pub fn list(ledger: &db::Connection) -> Result<Vec<Connection>, String> {
+    let mut q = ledger.prepare(&format!("SELECT {COLUMNS} FROM connections ORDER BY id")).map_err(failed)?;
     let rows = q.query_map([], row).map_err(failed)?.collect::<db::Result<Vec<_>>>().map_err(failed)?;
     Ok(rows)
 }
 
-pub fn get(conn: &db::Connection, id: i64) -> Option<Connection> {
-    conn.query_row(&format!("SELECT {COLUMNS} FROM connections WHERE id = ?1"), [id], row).optional().ok().flatten()
+pub fn get(ledger: &db::Connection, id: i64) -> Option<Connection> {
+    ledger.query_row(&format!("SELECT {COLUMNS} FROM connections WHERE id = ?1"), [id], row).optional().ok().flatten()
 }
 
 fn seal(secret: &Value) -> Result<String, String> {
@@ -155,53 +155,53 @@ fn seal(secret: &Value) -> Result<String, String> {
 }
 
 /// Keeps a new connection and gives its number.
-pub fn create(conn: &db::Connection, kind: Kind, admin_id: i64, peer: &str, secret: &Value) -> Result<i64, String> {
-    conn.query_row("INSERT INTO connections (kind, admin_id, peer, sealed) VALUES (?1, ?2, ?3, ?4) RETURNING id", db::params![kind.as_str(), admin_id, peer, seal(secret)?], |r| r.get(0)).map_err(failed)
+pub fn create(ledger: &db::Connection, kind: Kind, admin_id: i64, peer: &str, secret: &Value) -> Result<i64, String> {
+    ledger.query_row("INSERT INTO connections (kind, admin_id, peer, sealed) VALUES (?1, ?2, ?3, ?4) RETURNING id", db::params![kind.as_str(), admin_id, peer, seal(secret)?], |r| r.get(0)).map_err(failed)
 }
 
-pub fn set_secret(conn: &db::Connection, id: i64, secret: &Value) -> Result<(), String> {
-    conn.execute("UPDATE connections SET sealed = ?2 WHERE id = ?1", db::params![id, seal(secret)?]).map(|_| ()).map_err(failed)
+pub fn set_secret(ledger: &db::Connection, id: i64, secret: &Value) -> Result<(), String> {
+    ledger.execute("UPDATE connections SET sealed = ?2 WHERE id = ?1", db::params![id, seal(secret)?]).map(|_| ()).map_err(failed)
 }
 
-pub fn set_peer(conn: &db::Connection, id: i64, peer: &str) -> Result<(), String> {
-    conn.execute("UPDATE connections SET peer = ?2 WHERE id = ?1", db::params![id, peer]).map(|_| ()).map_err(failed)
+pub fn set_peer(ledger: &db::Connection, id: i64, peer: &str) -> Result<(), String> {
+    ledger.execute("UPDATE connections SET peer = ?2 WHERE id = ?1", db::params![id, peer]).map(|_| ()).map_err(failed)
 }
 
 /// Says how a connection stands: `on` with nothing to say, or what went wrong.
-pub fn mark(conn: &db::Connection, id: i64, state: &str, note: &str) {
-    let _ = conn.execute("UPDATE connections SET state = ?2, note = ?3 WHERE id = ?1", db::params![id, state, note]);
+pub fn mark(ledger: &db::Connection, id: i64, state: &str, note: &str) {
+    let _ = ledger.execute("UPDATE connections SET state = ?2, note = ?3 WHERE id = ?1", db::params![id, state, note]);
 }
 
-fn heard(conn: &db::Connection, id: i64) {
-    let _ = conn.execute("UPDATE connections SET last_at = datetime('now') WHERE id = ?1", [id]);
+fn heard(ledger: &db::Connection, id: i64) {
+    let _ = ledger.execute("UPDATE connections SET last_at = datetime('now') WHERE id = ?1", [id]);
 }
 
-pub fn remove(conn: &db::Connection, id: i64) -> Result<bool, String> {
-    conn.execute("DELETE FROM connections WHERE id = ?1", [id]).map(|n| n > 0).map_err(failed)
+pub fn remove(ledger: &db::Connection, id: i64) -> Result<bool, String> {
+    ledger.execute("DELETE FROM connections WHERE id = ?1", [id]).map(|n| n > 0).map_err(failed)
 }
 
 /// The connections of one admin, by number.
-pub fn of_admin(conn: &db::Connection, admin_id: i64) -> Vec<i64> {
-    list(conn).unwrap_or_default().into_iter().filter(|c| c.admin_id == admin_id).map(|c| c.id).collect()
+pub fn of_admin(ledger: &db::Connection, admin_id: i64) -> Vec<i64> {
+    list(ledger).unwrap_or_default().into_iter().filter(|c| c.admin_id == admin_id).map(|c| c.id).collect()
 }
 
 /// Ends these connections: a paired chat app is a way in to an account like a logged-in browser, and goes when the
 /// account does or when it is given a new password. An admin's number may be given to the next admin (SQLite
 /// numbers them so), and a connection left behind would then speak as that one.
-pub fn end(app: &crate::App, conn: &db::Connection, ids: &[i64]) {
+pub fn end(app: &crate::App, ledger: &db::Connection, ids: &[i64]) {
     for id in ids {
         if let Some(task) = app.channels.lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
             task.abort();
         }
         app.chat.reset(&format!("channel:{id}"));
-        let _ = remove(conn, *id);
+        let _ = remove(ledger, *id);
     }
 }
 
 /// The admin a connection speaks as, as they are now: their role today, not the day they connected. `None` once
 /// the account is gone, and the connection then says nothing for anyone.
-fn admin(conn: &db::Connection, c: &Connection) -> Option<AdminUser> {
-    conn.query_row("SELECT email, role, prefs, ends, top FROM admins WHERE id = ?1", [c.admin_id], |r| {
+fn admin(ledger: &db::Connection, c: &Connection) -> Option<AdminUser> {
+    ledger.query_row("SELECT email, role, prefs, ends, top FROM admins WHERE id = ?1", [c.admin_id], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, bool>(4)?))
     })
     .optional()
@@ -287,9 +287,13 @@ pub async fn decide(app: &Shared, id: i64, what: &str) -> String {
 }
 
 fn decide_now(app: &Shared, id: i64, what: &str) -> String {
+    let found = {
+        let ledger = app.ledger().read();
+        get(&ledger, id).map(|c| (admin(&ledger, &c), c))
+    };
+    let Some((user, c)) = found else { return "这个连接已经断开了。".into() };
+    let Some(user) = user else { return "这个连接的管理员账号已经不在了。".into() };
     let conn = app.conn();
-    let Some(c) = get(&conn, id) else { return "这个连接已经断开了。".into() };
-    let Some(user) = admin(&conn, &c) else { return "这个连接的管理员账号已经不在了。".into() };
     let (key, actor) = (c.conversation(), user.actor());
     let Some((verb, n)) = what.split_once(':').and_then(|(v, n)| Some((v, n.parse::<i64>().ok()?))) else { return "没看懂这个操作。".into() };
     match verb {
@@ -300,7 +304,7 @@ fn decide_now(app: &Shared, id: i64, what: &str) -> String {
                 return "这里没有这张发布申请。".into();
             }
             if verb == "yes" {
-                match crate::requests::approve(&conn, &actor, n) {
+                match crate::requests::approve(&conn, &app.ledger().read(), &actor, n) {
                     Ok(release) => {
                         chat::notice(app, &key, format!("（管理员同意了发布申请 #{n}，已经上线：第 {} 次发布。）", release.id));
                         "已发布，线上已经是新的了。".into()
@@ -330,7 +334,7 @@ fn decide_now(app: &Shared, id: i64, what: &str) -> String {
                 return "这次发布的东西之后都又改过了，没有可以撤回的。".into();
             }
             let Ok(list) = back.iter().map(|t| crate::changes::Target::parse(t)).collect::<Result<Vec<_>, _>>() else { return "没有撤回。".into() };
-            if let Err(e) = crate::changes::publish(&conn, &actor, Some(&list), &note) {
+            if let Err(e) = crate::changes::publish(&conn, &app.ledger().read(), &actor, Some(&list), &note) {
                 // Nothing half done: the drafts put back are dropped again.
                 list.iter().for_each(|t| drop(crate::changes::discard(&conn, t)));
                 return format!("没有撤回：{e}");
@@ -423,9 +427,9 @@ pub async fn at_once(app: &Shared, id: i64, mut msg: Incoming) -> Result<Turn, V
     let said = |text: String| Err(say(text));
     let a = app.clone();
     let found = tokio::task::spawn_blocking(move || {
-        let conn = a.conn();
-        heard(&conn, id);
-        get(&conn, id).and_then(|c| admin(&conn, &c))
+        let ledger = a.ledger().conn();
+        heard(&ledger, id);
+        get(&ledger, id).and_then(|c| admin(&ledger, &c))
     })
     .await
     .ok()
@@ -508,7 +512,7 @@ impl Turn {
 
 /// Starts the worker of every connection that is on. Called once when the server starts.
 pub fn start_all(app: &Shared) {
-    let on: Vec<i64> = list(&app.conn()).unwrap_or_default().into_iter().filter(|c| c.state == "on").map(|c| c.id).collect();
+    let on: Vec<i64> = list(&app.ledger().read()).unwrap_or_default().into_iter().filter(|c| c.state == "on").map(|c| c.id).collect();
     on.into_iter().for_each(|id| start(app, id));
 }
 
@@ -516,7 +520,7 @@ pub fn start_all(app: &Shared) {
 pub fn start(app: &Shared, id: i64) {
     let a = app.clone();
     let task = tokio::spawn(async move {
-        let Some(c) = get(&a.conn(), id) else { return };
+        let Some(c) = get(&a.ledger().read(), id) else { return };
         match c.kind {
             Kind::Weixin => weixin_worker(a, c).await,
             Kind::Telegram => telegram_worker(a, c).await,
@@ -535,7 +539,7 @@ pub fn disconnect(app: &Shared, id: i64) -> Result<bool, String> {
         task.abort();
     }
     chat::reset(app, &format!("channel:{id}"));
-    remove(&app.conn(), id)
+    remove(&app.ledger().conn(), id)
 }
 
 /// How long to wait after a failed call, by how many have failed in a row: the reference clients' pace.
@@ -546,15 +550,15 @@ fn pause(failures: u32) -> Duration {
 /// What went wrong with a platform, kept on the connection; a sign-in that ended also turns the connection off.
 /// True when the worker should stop.
 pub(super) fn failed_call(app: &Shared, id: i64, kind: Kind, fault: &Fault) -> bool {
-    let conn = app.conn();
+    let ledger = app.ledger().conn();
     match fault {
         Fault::SignedOut => {
-            mark(&conn, id, "expired", &format!("{}那边的登录失效了：请断开后重新连接一次。", kind.title()));
+            mark(&ledger, id, "expired", &format!("{}那边的登录失效了：请断开后重新连接一次。", kind.title()));
             true
         }
         Fault::Slow(_) => false,
         Fault::Other(e) => {
-            mark(&conn, id, "on", e);
+            mark(&ledger, id, "on", e);
             false
         }
     }
@@ -586,7 +590,7 @@ impl Wire for OfAdmin {
     type Turn = Turn;
 
     fn gone(&self, app: &Shared) -> bool {
-        get(&app.read(), self.0).is_none()
+        get(&app.ledger().read(), self.0).is_none()
     }
 
     fn failed(&self, app: &Shared, fault: &Fault) -> bool {
@@ -594,7 +598,7 @@ impl Wire for OfAdmin {
     }
 
     fn keep(&self, app: &Shared, secret: &Value) {
-        let _ = set_secret(&app.conn(), self.0, secret);
+        let _ = set_secret(&app.ledger().conn(), self.0, secret);
     }
 
     async fn heard(&self, app: &Shared, msg: Incoming) -> Result<Turn, Vec<Outgoing>> {
@@ -622,7 +626,7 @@ async fn weixin_says<W: Wire>(app: &Shared, wire: &W, account: &weixin::Account,
 }
 
 async fn weixin_worker(app: Shared, c: Connection) {
-    let Some(secret) = c.secret() else { return mark(&app.conn(), c.id, "expired", crate::services::LOST) };
+    let Some(secret) = c.secret() else { return mark(&app.ledger().conn(), c.id, "expired", crate::services::LOST) };
     weixin_loop(app, OfAdmin(c.id), c.peer, secret).await
 }
 
@@ -725,12 +729,12 @@ async fn telegram_says(app: &Shared, id: i64, token: &str, chat: i64, replies: V
 }
 
 async fn telegram_worker(app: Shared, c: Connection) {
-    let Some(mut secret) = c.secret() else { return mark(&app.conn(), c.id, "expired", crate::services::LOST) };
+    let Some(mut secret) = c.secret() else { return mark(&app.ledger().conn(), c.id, "expired", crate::services::LOST) };
     let token = secret["token"].as_str().unwrap_or_default().to_string();
     let mut peer = c.peer.clone();
     let (mut failures, mut hinted) = (0u32, None::<Instant>);
     loop {
-        let gone = get(&app.read(), c.id).is_none();
+        let gone = get(&app.ledger().read(), c.id).is_none();
         if gone {
             return;
         }
@@ -751,7 +755,7 @@ async fn telegram_worker(app: Shared, c: Connection) {
         // Confirmed before they are handled: a message that makes the server fall over must not be handed out
         // again and again.
         secret["offset"] = json!(next);
-        let _ = set_secret(&app.conn(), c.id, &secret);
+        let _ = set_secret(&app.ledger().conn(), c.id, &secret);
         for (_, event) in events {
             match event {
                 telegram::Event::Message { chat, from, private, text, sent } => {
@@ -766,9 +770,9 @@ async fn telegram_worker(app: Shared, c: Connection) {
                             secret["pair"] = Value::Null;
                             secret["chat"] = json!(chat);
                             {
-                                let conn = app.conn();
-                                let _ = set_secret(&conn, c.id, &secret);
-                                let _ = set_peer(&conn, c.id, &peer);
+                                let ledger = app.ledger().conn();
+                                let _ = set_secret(&ledger, c.id, &secret);
+                                let _ = set_peer(&ledger, c.id, &peer);
                             }
                             let _ = telegram::send(&token, chat, "连上了。以后在这里说想改什么，就和在后台的对话框里说一样。", &[]).await;
                         } else if hinted.is_none_or(|t| t.elapsed() >= HINT_EVERY) {

@@ -55,6 +55,32 @@ tables, connections, the request path, the traps).
    be lent out through the map's lock). Tasks 4 and 5 move callers to `app.system(…)` / the request's system; the
    deref goes when none is left.
 
+8. **The ledger in its own file (task 2).** `data/ledger.db`, always SQLite; system `site` is `data/systems/site/data.db`
+   (or `HC_DATABASE_URL`). Uploads stay at `data/uploads/` until a task moves them. `HC_DB` now only names where an
+   environment from before systems kept its one database (converted at start, `store::convert_old`; the old file
+   is kept as `harness.before-systems-<time>.db`, the backup as `backups/before-systems-<time>.zip`). The
+   conversion raises `versions/state.json`'s floor to its own version, so nothing older is switched to again; the
+   release that carries it must also have `back_to` = its own version in its notes (the update panel then says
+   that going back is by the backup).
+9. **Which tables.** `convert::LEDGER_TABLES` / `SYSTEM_TABLES` (`convert::ledger_only()`, `all_tables()`).
+   `site_settings` and `known_devices` are in both: the ledger's rows are `store::LEDGER_ROWS`: settings `admin_origin`
+   and `end_subdomains`, and devices `admin:<id>`. The shield, model settings, web search, skills and admins' chat
+   apps (`connections`) are the ledger's; the surface assistant's tables (`surface_assistants`,
+   `member_connections`, `assistant_notes`) a system's.
+10. **Names and lock order.** A connection to the ledger is called `ledger`, and a function working on the ledger
+    takes `ledger: &Connection` (`tests/ledger_apart.rs` holds `src/` to it). Never wait for a system's connection
+    while holding the ledger's writer: a restore takes a system's writer, then the ledger's. Read what a system
+    says first (`web/settings.rs`' `chosen`), then take the ledger.
+11. **Backups (until task 6).** An archive is `ledger.db` + `systems/site/data.db` + uploads (`backup.json` format
+    2); an archive from before systems (`harness.db`, format 1) still restores: its ledger is split out as at a
+    conversion. A switch's saved copy (`before-upgrade-…db`) is system `site` alone; a rehearsal copies the ledger
+    too, to `.rehearsal/ledger.db`, and a copy from before systems is split there by the version rehearsed.
+12. **Gone from inside a publish.** A publish sees one system, never the ledger: a routine whose admin is gone is
+    no longer refused at publish (it fails when it runs, `no_admin`), and a content request's key is checked by
+    the caller (`access::viewer` takes `keyed`). A version being switched to checks the old database's pages before
+    it converts it, so a failed check hands back an unconverted folder (a failure of `confirm` after that does not:
+    ponytail in `main.rs`).
+
 ## Tasks
 
 ### Task 1 — `System`: the database handles and per-database state, moved off `App` (no behaviour change)

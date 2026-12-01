@@ -50,7 +50,7 @@ const T0: i64 = 1_800_000_000;
 fn routine(app: &cms_harness::Shared, publish: &str) -> i64 {
     news(app);
     publish_all(app);
-    cms_harness::auth::create_admin(&app.conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
     let mut args = json!({"name": "daily", "instruction": "加一条新闻", "every_minutes": 60, "note": "x"});
     if publish == "direct" {
         args["publish"] = json!("direct");
@@ -168,9 +168,9 @@ async fn one_set_to_publish_directly_asks_once_its_run_read_what_visitors_wrote(
 async fn an_admins_account_setting_does_not_make_their_routine_publish_directly() {
     let app = app();
     let draft = routine(&app, "ask");
-    let id: i64 = app.conn().query_row("SELECT id FROM admins WHERE email = 'builder@test'", [], |r| r.get(0)).unwrap();
-    cms_harness::web::session::set_admin_pref(&app.conn(), id, cms_harness::chat::DIRECT_PREF, "direct").unwrap();
-    assert!(cms_harness::chat::publishes_directly(&app.conn(), id));
+    let id: i64 = app.ledger().conn().query_row("SELECT id FROM admins WHERE email = 'builder@test'", [], |r| r.get(0)).unwrap();
+    cms_harness::web::session::set_admin_pref(&app.ledger().conn(), id, cms_harness::chat::DIRECT_PREF, "direct").unwrap();
+    assert!(cms_harness::chat::publishes_directly(&app.ledger().conn(), id));
     app.set_model(Arc::new(makes_and_publishes(draft + 1, vec![])));
     run_at(&app, T0).await;
     run_at(&app, T0 + 3600).await;
@@ -205,7 +205,7 @@ async fn a_run_stops_at_its_step_cap() {
 async fn it_stops_when_its_admin_is_gone() {
     let app = app();
     let draft = routine(&app, "ask");
-    app.conn().execute("DELETE FROM admins WHERE email = 'builder@test'", []).unwrap();
+    app.ledger().conn().execute("DELETE FROM admins WHERE email = 'builder@test'", []).unwrap();
     let m = Arc::new(adds_and_publishes(draft));
     app.set_model(m.clone());
     run_at(&app, T0).await;

@@ -158,7 +158,9 @@ fn a_command_run_as_the_version_being_tried_leaves_the_switch_alone() {
     let folder = Folder::new("beside");
     // Going back to the installed program is under way, and a command it runs meanwhile cannot open the database.
     folder.set(json!({ "current": NEWER, "trying": MINE, "confirmed": [MINE, NEWER] }));
-    let out = folder.command(Path::new(INSTALLED)).env("HC_DB", folder.0.join("no-such-folder/harness.db")).args(["key", "k"]).output().unwrap();
+    // (A folder where the ledger's file should be: nothing opens it.)
+    std::fs::create_dir_all(folder.0.join("ledger.db")).unwrap();
+    let out = folder.command(Path::new(INSTALLED)).args(["key", "k"]).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("无法打开数据库"), "{out:?}");
     let state = folder.state();
     assert_eq!((&state["trying"], &state["bad"]), (&json!(MINE), &Value::Null), "only the server that is switching says how it went");

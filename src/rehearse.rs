@@ -28,9 +28,11 @@ const GRACE: Duration = Duration::from_secs(20);
 const QUICK: Duration = Duration::from_secs(30);
 /// Postgres: the schema the copy is in, beside the data in the same database.
 pub const SCHEMA: &str = "hc_rehearsal";
-/// SQLite: the copy's folder in the data folder, and the file in it.
+/// SQLite: the copy's folder in the data folder, and the file in it. The copy of the ledger is `ledger.db` in the
+/// same folder, on either engine (`ledger_copy`): what every version from systems on looks for there.
 const FOLDER: &str = ".rehearsal";
 const COPY: &str = "harness.db";
+const LEDGER_COPY: &str = "ledger.db";
 /// Copies of the database kept from before a switch.
 const SAVED: usize = 3;
 
@@ -215,13 +217,22 @@ fn rows(conn: &Connection, table: &str, columns: &[String]) -> crate::db::Result
     Ok(out)
 }
 
-/// The data as it is before a change of structure.
-fn before(conn: &Connection) -> crate::db::Result<Vec<Table>> {
-    let mut all = vec![];
-    for name in tables(conn)? {
-        let columns = conn.columns(&name)?;
-        let rows = rows(conn, &name, &columns)?;
-        all.push(Table { name, columns, rows });
+/// The data as it is before a change of structure, in the databases `conns` together: a table both have (the
+/// ledger and a system share two) is one table of the rows of both.
+fn before(conns: &[&Connection]) -> crate::db::Result<Vec<Table>> {
+    let mut all: Vec<Table> = vec![];
+    for conn in conns {
+        for name in tables(conn)? {
+            let columns = conn.columns(&name)?;
+            let rows = rows(conn, &name, &columns)?;
+            match all.iter_mut().find(|t| t.name == name) {
+                Some(table) => table.rows.extend(rows),
+                None => all.push(Table { name, columns, rows }),
+            }
+        }
+    }
+    for table in &mut all {
+        table.rows.sort_unstable();
     }
     Ok(all)
 }
@@ -244,20 +255,31 @@ fn gone(before: &[u64], now: &[u64]) -> usize {
 /// What a change of structure did that it may not do: every table that was there is still there with the
 /// columns it had, and every row it held is still in it with the same values in those columns. Rows and
 /// columns it added are its own business.
-fn touched(conn: &Connection, before: &[Table]) -> crate::db::Result<Vec<String>> {
-    let there = conn.tables()?;
+/// A table may have moved from one of `conns` to another (the ledger out of the one database of an environment
+/// from before systems): it is looked for in all of them.
+fn touched(conns: &[&Connection], before: &[Table]) -> crate::db::Result<Vec<String>> {
+    let mut there = vec![];
+    for conn in conns {
+        there.push(conn.tables()?);
+    }
     let mut out = vec![];
-    for table in before {
-        if !there.contains(&table.name) {
+    'tables: for table in before {
+        let holding: Vec<&Connection> = conns.iter().zip(&there).filter(|(_, t)| t.contains(&table.name)).map(|(c, _)| *c).collect();
+        if holding.is_empty() {
             out.push(format!("表 {} 不见了。", table.name));
             continue;
         }
-        let have = conn.columns(&table.name)?;
-        if let Some(column) = table.columns.iter().find(|c| !have.contains(c)) {
-            out.push(format!("表 {} 的列 {column} 不见了。", table.name));
-            continue;
+        let mut now = vec![];
+        for conn in holding {
+            let have = conn.columns(&table.name)?;
+            if let Some(column) = table.columns.iter().find(|c| !have.contains(c)) {
+                out.push(format!("表 {} 的列 {column} 不见了。", table.name));
+                continue 'tables;
+            }
+            now.extend(rows(conn, &table.name, &table.columns)?);
         }
-        let missing = gone(&table.rows, &rows(conn, &table.name, &table.columns)?);
+        now.sort_unstable();
+        let missing = gone(&table.rows, &now);
         if missing > 0 {
             out.push(format!("表 {} 原有的 {} 行里，有 {missing} 行被改动或删掉了。", table.name, table.rows.len()));
         }
@@ -341,25 +363,56 @@ fn check(conn: &Connection, mode: Mode, deadline: Option<Instant>, found: &mut F
 }
 
 /// One version's whole look at a copy: the change of structure, what it did to the data, then the site,
-/// live and (when anything waits to be published) with the drafts laid over it.
-fn found_on(conn: Connection, me: &str, deadline: Option<Instant>) -> Found {
+/// live and (when anything waits to be published) with the drafts laid over it. `ledger` is where the copy of
+/// the ledger is: a copy from before systems has its ledger inside it, and it is taken out to there, as the
+/// first start of this version does with the database itself (`store::convert_old`).
+fn found_on(conn: Connection, ledger: &Path, me: &str, deadline: Option<Instant>) -> Found {
     let mut found = Found { version: me.to_string(), ..Default::default() };
-    let was = match before(&conn) {
+    let old = match conn.tables() {
+        Ok(tables) => tables.iter().any(|t| t == "admins"),
+        Err(e) => {
+            found.structure = Some(format!("副本读不出来：{e}"));
+            return found;
+        }
+    };
+    let opened = match old {
+        true => Ok(None),
+        false => crate::store::connect(&ledger.to_string_lossy()).map(Some),
+    };
+    let ledger_conn = match opened {
+        Ok(l) => l,
+        Err(e) => {
+            found.structure = Some(format!("账本的副本打不开：{e}"));
+            return found;
+        }
+    };
+    let was = match before(&[Some(&conn), ledger_conn.as_ref()].into_iter().flatten().collect::<Vec<_>>()) {
         Ok(was) => was,
         Err(e) => {
             found.structure = Some(format!("副本读不出来：{e}"));
             return found;
         }
     };
-    // The same call that changes the real database at a switch: one transaction, kept or undone whole.
-    let conn = match crate::store::setup(conn) {
-        Ok(conn) => conn,
+    // The same calls that change the real databases: each one transaction, kept or undone whole.
+    let changed = (|| -> Result<(Connection, Connection), String> {
+        let setup = |e: anyhow::Error| e.to_string();
+        if old {
+            let conn = crate::store::setup(crate::store::setup_ledger(conn).map_err(setup)?).map_err(setup)?;
+            crate::store::write_ledger(&conn, ledger)?;
+            crate::store::take_ledger_out(&conn)?;
+            return Ok((crate::store::open_ledger(&ledger.to_string_lossy()).map_err(setup)?, conn));
+        }
+        let ledger = crate::store::setup_ledger(ledger_conn.expect("opened when not old")).map_err(setup)?;
+        Ok((ledger, crate::store::setup(conn).map_err(setup)?))
+    })();
+    let (ledger, conn) = match changed {
+        Ok(both) => both,
         Err(e) => {
-            found.structure = Some(e.to_string());
+            found.structure = Some(e);
             return found;
         }
     };
-    found.data = touched(&conn, &was).unwrap_or_else(|e| vec![format!("改完结构以后副本读不出来：{e}")]);
+    found.data = touched(&[&conn, &ledger], &was).unwrap_or_else(|e| vec![format!("改完结构以后副本读不出来：{e}")]);
     // With nothing pending the drafts are the live site: drawn once.
     let pending = crate::changes::pending_order(&conn).map_or(true, |p| !p.is_empty());
     for mode in [Mode::Live, Mode::Preview] {
@@ -387,13 +440,15 @@ pub fn on_copy(data: &Path, copy: &str) -> Result<Found, String> {
         return Err("测试：这个版本故意在演练时停下。".into());
     }
     let deadline = std::env::var("HC_REHEARSE_SECONDS").ok().and_then(|s| s.parse().ok()).map(|s| Instant::now() + Duration::from_secs(s));
+    let ledger = data.join(FOLDER).join(LEDGER_COPY);
+    crate::store::private_dir(&data.join(FOLDER)).map_err(|e| format!("建不了演练用的目录：{e}"))?;
     let conn = match std::env::var("HC_DATABASE_URL").ok().filter(|v| !v.trim().is_empty()) {
         Some(url) if copy == SCHEMA => Connection::open_schema(&url, copy).map_err(|e| format!("打不开演练用的副本：{e}"))?,
         Some(_) => return Err(format!("演练只在这个数据库里名叫 {SCHEMA} 的副本上做，不在“{copy}”上。")),
         None if Path::new(copy) == copy_file(data) && Path::new(copy).is_file() => crate::store::connect(copy).map_err(|e| format!("打不开演练用的副本：{e}"))?,
         None => return Err(format!("演练只在 {} 这份副本上做，不在“{copy}”上：它会改掉所给数据库的结构。", copy_file(data).display())),
     };
-    Ok(found_on(conn, &me, deadline))
+    Ok(found_on(conn, &ledger, &me, deadline))
 }
 
 /// Why a program run on the copy has nothing to show.
@@ -487,19 +542,21 @@ struct Copy {
 }
 
 impl Copy {
-    /// Copies the database: SQLite to a file in a folder of the data folder, Postgres to a schema beside the
-    /// data in the same database, so that what only Postgres would trip over shows in the rehearsal. What a
-    /// run that never finished left behind goes first. Uploaded files are not copied: the copy's pages name
-    /// them and the rehearsal reads none.
+    /// Copies system `site`'s database: SQLite to a file in a folder of the data folder, Postgres to a schema
+    /// beside the data in the same database, so that what only Postgres would trip over shows in the rehearsal;
+    /// and the ledger into the same folder (`LEDGER_COPY`). What a run that never finished left behind goes
+    /// first. Uploaded files are not copied: the copy's pages name them and the rehearsal reads none.
+    // ponytail: system `site` only. Copy every system when there are several (phase 1, task 6).
     fn make(app: &App) -> Result<Copy, String> {
         let (path, more) = {
             let conn = app.read();
             (conn.path().map(String::from), conn.readers())
         };
+        let folder = app.data_dir.join(FOLDER);
+        let ledger = || crate::backup::save_db(&app.ledger().conn(), &folder.join(LEDGER_COPY));
         match path.as_deref() {
             Some("") => Err("这个数据库在内存里，没有可以演练的副本。".into()),
             Some(path) => {
-                let folder = app.data_dir.join(FOLDER);
                 let _ = std::fs::remove_dir_all(&folder);
                 // The copy is no larger than the file and its log; a tenth over, and room to go on working.
                 let size: u64 = ["", "-wal"].iter().filter_map(|s| std::fs::metadata(format!("{path}{s}")).ok()).map(|m| m.len()).sum();
@@ -508,10 +565,11 @@ impl Copy {
                     return Err(format!("磁盘不够放一份数据库副本：要 {} MB，只剩 {} MB。腾出空间再演练。", needed >> 20, free >> 20));
                 }
                 crate::store::private_dir(&folder).map_err(|e| format!("建不了演练用的目录 {}：{e}", folder.display()))?;
-                let copy = Copy { name: copy_file(&app.data_dir).to_string_lossy().into_owned(), folder: Some(folder), schema: None };
+                let copy = Copy { name: copy_file(&app.data_dir).to_string_lossy().into_owned(), folder: Some(folder.clone()), schema: None };
                 // A connection of its own, as a backup has: the writer goes on writing meanwhile.
                 let own = Connection::open(path).map_err(|e| format!("复制数据库失败：{e}"))?;
                 crate::backup::save_db(&own, Path::new(&copy.name))?;
+                ledger()?;
                 Ok(copy)
             }
             None => {
@@ -526,8 +584,11 @@ impl Copy {
                 let to = crate::store::setup(to).map_err(|e| format!("复制数据库失败：{e}"));
                 // From here the schema is there: whatever happens next, it is dropped with this.
                 let drop_with = Connection::open_schema(&url, SCHEMA).map_err(|e| format!("复制数据库失败：{e}"))?;
-                let copy = Copy { name: SCHEMA.into(), folder: None, schema: Some(drop_with) };
+                let _ = std::fs::remove_dir_all(&folder);
+                crate::store::private_dir(&folder).map_err(|e| format!("建不了演练用的目录 {}：{e}", folder.display()))?;
+                let copy = Copy { name: SCHEMA.into(), folder: Some(folder.clone()), schema: Some(drop_with) };
                 crate::convert::copy_all(&from, &to?, false).map_err(|e| format!("复制数据库失败：{e}"))?;
+                ledger()?;
                 Ok(copy)
             }
         }
@@ -733,7 +794,7 @@ pub fn check_saved(live: &Connection, saved: &Path) -> Result<(), String> {
     let copy = Connection::open(saved).map_err(unread)?;
     let (there, theirs) = (live.tables().map_err(db)?, copy.tables().map_err(unread)?);
     let count = |conn: &Connection, table: &str| conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0));
-    for table in crate::convert::TABLES.into_iter().filter(|t| there.iter().any(|x| x == t)) {
+    for table in crate::convert::SYSTEM_TABLES.into_iter().filter(|t| there.iter().any(|x| x == t)) {
         if !theirs.iter().any(|x| x == table) {
             return Err(format!("另存的数据库 {} 里没有表 {table}", saved.display()));
         }
@@ -764,8 +825,10 @@ fn keep_newest(dir: &Path, keep: usize) {
     }
 }
 
-/// Saves the database as one SQLite file under `backups/` before the switch to `version`, and checks what
-/// was saved. Uploaded files are not saved: a switch does not touch them.
+/// Saves system `site`'s database as one SQLite file under `backups/` before the switch to `version`, and checks
+/// what was saved. Uploaded files are not saved: a switch does not touch them.
+// ponytail: system `site` alone, not the ledger (a switch to a version that changes the ledger's structure only
+// adds to it); save every database when backups do (phase 1, task 6).
 fn save_before(conn: &Connection, data: &Path, version: &str) -> Result<PathBuf, String> {
     let dir = data.join("backups");
     crate::store::private_dir(&dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
@@ -929,7 +992,7 @@ mod tests {
         }
         all.into_iter()
             .map(|conn| {
-                let conn = crate::store::setup(conn).unwrap();
+                let conn = crate::store::setup_ledger(conn).unwrap();
                 conn.execute_batch("INSERT INTO site_settings(key, value) VALUES ('a', '1'), ('b', '2'), ('c', '2'); INSERT INTO login_attempts(key) VALUES ('x'), ('x');").unwrap();
                 conn
             })
@@ -939,30 +1002,30 @@ mod tests {
     #[test]
     fn a_change_of_structure_that_only_adds_touches_nothing() {
         for conn in databases() {
-            let was = before(&conn).unwrap();
+            let was = before(&[&conn]).unwrap();
             conn.execute_batch("ALTER TABLE site_settings ADD COLUMN extra TEXT; UPDATE site_settings SET extra = 'new'; INSERT INTO site_settings(key, value) VALUES ('d', '4'); CREATE TABLE more(id INTEGER PRIMARY KEY)").unwrap();
-            assert_eq!(touched(&conn, &was).unwrap(), Vec::<String>::new());
+            assert_eq!(touched(&[&conn], &was).unwrap(), Vec::<String>::new());
             // Setting up again, as a rehearsal of the same version does, is such a change.
-            let conn = crate::store::setup(conn).unwrap();
-            assert_eq!(touched(&conn, &was).unwrap(), Vec::<String>::new());
+            let conn = crate::store::setup_ledger(conn).unwrap();
+            assert_eq!(touched(&[&conn], &was).unwrap(), Vec::<String>::new());
         }
     }
 
     #[test]
     fn a_change_of_structure_that_changes_old_data_is_caught() {
         for conn in databases() {
-            let was = before(&conn).unwrap();
+            let was = before(&[&conn]).unwrap();
             // The count stays the same: counting rows would not see it.
             conn.execute_batch("UPDATE site_settings SET value = '3' WHERE key = 'b'").unwrap();
-            let said = touched(&conn, &was).unwrap();
+            let said = touched(&[&conn], &was).unwrap();
             assert!(said.len() == 1 && said[0].contains("site_settings") && said[0].contains("3 行") && said[0].contains("1 行"), "{said:?}");
             conn.execute_batch("UPDATE site_settings SET value = '2' WHERE key = 'b'; DELETE FROM login_attempts WHERE rowid = (SELECT min(rowid) FROM login_attempts)").unwrap();
-            let said = touched(&conn, &was).unwrap();
+            let said = touched(&[&conn], &was).unwrap();
             assert!(said.len() == 1 && said[0].contains("login_attempts"), "one of two rows alike: {said:?}");
             conn.execute_batch("ALTER TABLE site_settings DROP COLUMN value").unwrap();
-            assert!(touched(&conn, &was).unwrap().iter().any(|s| s.contains("site_settings") && s.contains("value")));
+            assert!(touched(&[&conn], &was).unwrap().iter().any(|s| s.contains("site_settings") && s.contains("value")));
             conn.execute_batch("DROP TABLE login_attempts").unwrap();
-            assert!(touched(&conn, &was).unwrap().iter().any(|s| s.contains("login_attempts") && s.contains("不见了")));
+            assert!(touched(&[&conn], &was).unwrap().iter().any(|s| s.contains("login_attempts") && s.contains("不见了")));
         }
     }
 
@@ -1010,7 +1073,7 @@ mod tests {
 
     #[test]
     fn a_page_or_a_function_that_does_not_work_is_found_live_and_in_the_drafts() {
-        let app = App::new(crate::store::setup(Connection::open_in_memory().unwrap()).unwrap(), dir("check"), "http://127.0.0.1:4200".into(), "测试站".into());
+        let app = App::new(crate::store::setup_ledger(Connection::open_in_memory().unwrap()).unwrap(), crate::store::setup(Connection::open_in_memory().unwrap()).unwrap(), dir("check"), "http://127.0.0.1:4200".into(), "测试站".into());
         let builder = crate::auth::admin_actor("b@test", "builder", None);
         let write = |path: &str, content: &str| crate::tools::call(&app, &builder, "write_site_file", json!({ "path": path, "content": content, "note": "n" })).unwrap();
         write("index.html", "<h1>fine</h1>");

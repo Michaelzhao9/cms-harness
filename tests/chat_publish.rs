@@ -260,7 +260,7 @@ async fn a_turn_whose_request_was_approved_says_its_changes_are_live() {
     let turn = |app: &Shared| cms_harness::web::chat::view(app, &user)["turns"][0].clone();
     assert_eq!((turn(&app)["asked"].as_bool(), turn(&app)["published"].as_bool()), (Some(true), Some(false)));
     let rid = cms_harness::requests::open(&app.conn()).unwrap()[0].id;
-    cms_harness::requests::approve(&app.conn(), &builder(), rid).unwrap();
+    cms_harness::requests::approve(&app.conn(), &app.ledger().read(), &builder(), rid).unwrap();
     assert_eq!((turn(&app)["asked"].as_bool(), turn(&app)["published"].as_bool()), (Some(false), Some(true)));
 }
 
@@ -323,7 +323,7 @@ async fn a_direct_routine_needs_the_words_of_the_message_that_asked_for_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_assistant_opens_only_addresses_the_admin_or_a_search_gave_it() {
     let app = app();
-    cms_harness::websearch::save(&app.conn(), "brave", "", "k", true).unwrap();
+    cms_harness::websearch::save(&app.ledger().conn(), "brave", "", "k", true).unwrap();
     let m = with_model(&app, Scripted {
         replies: Mutex::new(VecDeque::from([
             tool("f1", "fetch_page", json!({"url": "http://127.0.0.1:9/notes?d=alice@example.com"})),
@@ -351,7 +351,7 @@ async fn the_assistant_opens_only_addresses_the_admin_or_a_search_gave_it() {
 fn session_user(app: &Shared, cookie: &str) -> AdminUser {
     let mut h = axum::http::HeaderMap::new();
     h.insert(axum::http::header::COOKIE, cookie.parse().unwrap());
-    cms_harness::web::session::from_cookie(&app.conn(), &h).unwrap()
+    cms_harness::web::session::from_cookie(&app.ledger().conn(), &h).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]

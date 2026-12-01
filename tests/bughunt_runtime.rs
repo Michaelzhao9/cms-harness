@@ -30,7 +30,7 @@ fn a_request_is_read_on_a_connection_that_only_reads() {
     news(&app);
     publish_all(&app);
     let id = ok(&app, &builder(), "create_record", json!({"collection": "news", "data": {"title": "a", "slug": "a"}, "note": "x"}))["id"].as_i64().unwrap();
-    let rid = requests::create(&app.conn(), &builder(), &[format!("record:{id}")], "加一条", "chat:x").unwrap();
+    let rid = requests::create(&app.conn(), &app.ledger().read(), &builder(), &[format!("record:{id}")], "加一条", "chat:x").unwrap();
     // A chat app asks whether its request still waits, on a reader: asking must not need to write.
     assert_eq!(requests::get(&app.read(), rid).unwrap().unwrap().status, "pending");
     assert_eq!(requests::open(&app.read()).unwrap().iter().map(|r| r.id).collect::<Vec<_>>(), [rid]);
@@ -38,7 +38,7 @@ fn a_request_is_read_on_a_connection_that_only_reads() {
     app.conn().execute("UPDATE publish_requests SET created_at = datetime('now', '-8 days') WHERE id = ?1", [rid]).unwrap();
     assert_eq!(requests::get(&app.read(), rid).unwrap().unwrap().status, "expired");
     assert!(requests::open(&app.read()).unwrap().is_empty());
-    assert!(requests::approve(&app.conn(), &builder(), rid).unwrap_err().contains("过期"));
+    assert!(requests::approve(&app.conn(), &app.ledger().read(), &builder(), rid).unwrap_err().contains("过期"));
     let kept: String = app.conn().query_row("SELECT status FROM publish_requests WHERE id = ?1", [rid], |r| r.get(0)).unwrap();
     assert_eq!(kept, "expired");
 }

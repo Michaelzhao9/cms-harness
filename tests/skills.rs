@@ -42,7 +42,7 @@ fn a_zip_yields_the_skill_folder_text_files_only() {
 
 #[test]
 fn install_list_read_disable_and_remove() {
-    let conn = common::db();
+    let conn = common::ledger();
     let s = install(&conn, vec![("SKILL.md".into(), MD.into()), ("reference/tone.md".into(), "tone guide".into())], "upload", "b@test").unwrap();
     assert_eq!((s.name.as_str(), s.enabled, s.files), ("brand-voice", true, 2));
     let top = read(&conn, "brand-voice", "SKILL.md").unwrap();

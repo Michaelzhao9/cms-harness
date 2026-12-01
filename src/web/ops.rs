@@ -65,7 +65,7 @@ fn snapshot(app: &App) -> Result<Value, String> {
     let mut out = app.ops.snapshot(now);
     let conn = app.read();
     // Each surface as the builder named it, where it answers, and how many accounts it holds.
-    let listed = crate::ends::list(&conn, &app.name(&conn, false), &|n| crate::ends::url(app, &conn, n))?;
+    let listed = crate::ends::list(&conn, &app.name(&conn, false), &|n| crate::ends::url(app, n))?;
     let mut people = std::collections::HashMap::new();
     {
         let fail = |e: crate::db::Error| format!("读取会员失败：{e}");
@@ -100,9 +100,10 @@ fn snapshot(app: &App) -> Result<Value, String> {
         "origin": app.origin,
     });
     let mut status = app.shield.status(now);
-    status["listed"] = json!(shield::blocked(&conn)?);
-    status["events"] = json!(shield::events(&conn, 40)?);
-    status["offenders"] = json!(shield::offenders(&conn, 12)?);
+    let ledger = app.ledger().read();
+    status["listed"] = json!(shield::blocked(&ledger)?);
+    status["events"] = json!(shield::events(&ledger, 40)?);
+    status["offenders"] = json!(shield::offenders(&ledger, 12)?);
     out["shield"] = status;
     Ok(out)
 }
@@ -116,10 +117,10 @@ pub async fn block(State(app): State<Shared>, Extension(user): Extension<AdminUs
     content::blocking(move || {
         whole(&user)?;
         let (client, on) = (posted.one("client").to_string(), posted.one("on") != "0");
-        let conn = app.conn();
-        match shield::block(&conn, &client, on, &format!("{} · {}", user.email, posted.one("note").trim())) {
+        let ledger = app.ledger().conn();
+        match shield::block(&ledger, &client, on, &format!("{} · {}", user.email, posted.one("note").trim())) {
             Ok(_) => {
-                app.shield.load(&conn);
+                app.shield.load(&ledger);
                 Ok(Out::Go("/admin/ops#shield".into()))
             }
             Err(why) => Ok(Out::Go(format!("/admin/ops?error={}&said={}#shield", percent_encoding::utf8_percent_encode(&why, percent_encoding::NON_ALPHANUMERIC), content::said_to(&user, &why)))),

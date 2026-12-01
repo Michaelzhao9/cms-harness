@@ -85,7 +85,7 @@ async fn search(State(app): State<Shared>, Query(p): Params, v: Option<Extension
     let done = tokio::task::spawn_blocking(move || {
         // Only reads, on Postgres too: the index is brought up to date by whoever writes (`search::refresh`).
         let conn = a.read();
-        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref(), &at);
+        let viewer = crate::access::viewer(&conn, keyed(&a, key.as_deref()), token.as_deref(), &at);
         let hits = crate::search::search(&conn, &q, only.as_deref(), viewer, limit)?;
         // The records behind the hits and where each lives, read a collection at a time, not a hit at a time.
         let mut ids: std::collections::BTreeMap<&str, Vec<i64>> = Default::default();
@@ -141,7 +141,7 @@ async fn submit(State(app): State<Shared>, Path(c): Path<String>, peer: Option<a
     let at = crate::web::members::sent_from(&h);
     let done = tokio::task::spawn_blocking(move || {
         let conn = app.conn();
-        let who = match crate::access::viewer(&conn, None, token.as_deref(), &at) {
+        let who = match crate::access::viewer(&conn, false, token.as_deref(), &at) {
             crate::access::Viewer::Member(id) => crate::access::Submitter::Member(id),
             _ => crate::access::Submitter::Public(client),
         };
@@ -202,7 +202,7 @@ async fn written(
     let at = crate::web::members::sent_from(&h);
     let done = tokio::task::spawn_blocking(move || {
         let conn = app.conn();
-        let who = match crate::access::viewer(&conn, None, token.as_deref(), &at) {
+        let who = match crate::access::viewer(&conn, false, token.as_deref(), &at) {
             crate::access::Viewer::Member(id) => crate::access::Submitter::Member(id),
             _ => crate::access::Submitter::Public(client),
         };
@@ -241,7 +241,7 @@ async fn read(app: Shared, collection: String, id: Option<i64>, params: Vec<(Str
     let done = tokio::task::spawn_blocking(move || {
         // Who is asking (a key, a member's session) is looked up, never written down: a reader's work.
         let conn = a.read();
-        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref(), &at);
+        let viewer = crate::access::viewer(&conn, keyed(&a, key.as_deref()), token.as_deref(), &at);
         let (public, got) = read_blocking(&conn, &collection, id, &params, viewer);
         (public, got, viewer == crate::access::Viewer::Key)
     })
@@ -346,7 +346,7 @@ async fn changes(State(app): State<Shared>, Path(c): Path<String>, Query(p): Par
 async fn follow(app: Shared, c: String, p: Vec<(String, String)>, key: Option<String>, token: Option<String>, at: String) -> (bool, Result<Value, Fail>, bool) {
     tokio::task::spawn_blocking(move || {
         let conn = app.read();
-        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref(), &at);
+        let viewer = crate::access::viewer(&conn, keyed(&app, key.as_deref()), token.as_deref(), &at);
         let (public, got) = feed_blocking(&conn, &c, &p, viewer);
         (public, got, viewer == crate::access::Viewer::Key)
     })
@@ -646,11 +646,11 @@ async fn member_file(app: Shared, name: String, h: HeaderMap) -> Response {
         // Who is asking and what they may read is looked up, never written: a reader's work.
         let conn = app.read();
         let (owner, bytes, content_type) = media::read_member_file(&app, &conn, &name)?;
-        let viewer = crate::access::viewer(&conn, key.as_deref(), token.as_deref(), &at);
+        let viewer = crate::access::viewer(&conn, keyed(&app, key.as_deref()), token.as_deref(), &at);
         let open = match viewer {
             crate::access::Viewer::Key => true,
             crate::access::Viewer::Member(id) if id == owner => true,
-            _ if crate::web::session::from_cookie(&conn, &h).is_some() => true,
+            _ if crate::web::session::from_cookie(&app.ledger().read(), &h).is_some() => true,
             _ => holders(&conn, &name).into_iter().any(|(id, collection)| read_blocking(&conn, &collection, Some(id), &[], viewer).1.is_ok()),
         };
         open.then_some((bytes, content_type))
@@ -686,7 +686,7 @@ fn holders(conn: &Connection, name: &str) -> Vec<(i64, String)> {
 async fn upload(State(app): State<Shared>, headers: HeaderMap, form: Multipart) -> Response {
     let key = bearer(&headers);
     let a = app.clone();
-    let authed = tokio::task::spawn_blocking(move || key.and_then(|k| actor_from_key(&a.read(), &k))).await.ok().flatten();
+    let authed = tokio::task::spawn_blocking(move || key.and_then(|k| actor_from_key(&a.ledger().read(), &k))).await.ok().flatten();
     let Some(actor) = authed else {
         return error_response(StatusCode::UNAUTHORIZED, "上传需要密钥：请在 Authorization 头里带上有效的 Bearer 密钥。".into());
     };
@@ -731,12 +731,17 @@ pub async fn one_file(mut form: Multipart) -> Result<(String, Vec<u8>), Box<Resp
 
 // ---- tools over REST and MCP ----
 
+/// Whether `key` is one the ledger knows, not revoked.
+fn keyed(app: &crate::App, key: Option<&str>) -> bool {
+    key.is_some_and(|k| actor_from_key(&app.ledger().read(), k).is_some())
+}
+
 /// The actor behind the request's key, or a 401 response. A key is looked up by a reader: a wrong one is refused,
 /// and the list of tools given, without waiting for the writer. (A tool then takes the writer itself.)
 async fn actor(app: &Shared, headers: &HeaderMap) -> Result<Actor, Box<Response>> {
     let key = bearer(headers);
     let a = app.clone();
-    tokio::task::spawn_blocking(move || key.and_then(|k| actor_from_key(&a.read(), &k)))
+    tokio::task::spawn_blocking(move || key.and_then(|k| actor_from_key(&a.ledger().read(), &k)))
         .await
         .ok()
         .flatten()

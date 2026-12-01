@@ -344,7 +344,7 @@ async fn image_attachments_are_uploaded_to_the_media_library() {
 async fn installed_skills_are_offered_and_readable() {
     let app = app();
     let md = "---\nname: brand-voice\ndescription: 用品牌语气写文案\n---\n\n句子要短。\n";
-    cms_harness::skills::install(&app.conn(), vec![("SKILL.md".into(), md.into())], "upload", "b@test").unwrap();
+    cms_harness::skills::install(&app.ledger().conn(), vec![("SKILL.md".into(), md.into())], "upload", "b@test").unwrap();
     let m = with_model(&app, Scripted {
         replies: Mutex::new(VecDeque::from([tool("s1", "use_skill", json!({"name": "brand-voice"})), done("好")])),
         ..Default::default()
@@ -435,7 +435,7 @@ async fn page_context_is_capped() {
 fn user_of(app: &Shared, cookie: &str) -> AdminUser {
     let mut h = axum::http::HeaderMap::new();
     h.insert(axum::http::header::COOKIE, cookie.parse().unwrap());
-    cms_harness::web::session::from_cookie(&app.conn(), &h).unwrap()
+    cms_harness::web::session::from_cookie(&app.ledger().conn(), &h).unwrap()
 }
 
 fn title(app: &Shared, id: i64) -> Value {

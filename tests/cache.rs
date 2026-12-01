@@ -137,7 +137,7 @@ async fn another_servers_publish_outdates_the_pages_here_within_the_bound() {
     publish_all(&app);
     assert_eq!(fetch(&app, "/").await.0, "miss");
     assert_eq!(fetch(&app, "/").await.0, "hit");
-    let other = cms_harness::App::new(another_server(&app).expect("a database two servers can open"), app.data_dir.clone(), app.origin.clone(), "测试站".into());
+    let other = cms_harness::App::new(another_ledger(&app).expect("a ledger two servers can open"), another_server(&app).expect("a database two servers can open"), app.data_dir.clone(), app.origin.clone(), "测试站".into());
     write(&other, "index.html", "<p>two</p>");
     publish_all(&other);
     tokio::time::sleep(cms_harness::cache::FRESH).await;

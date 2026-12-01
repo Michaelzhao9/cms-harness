@@ -39,7 +39,7 @@ fn model_section(app: &App, form: &ModelForm, builder: bool) -> Value {
     if let Some(env) = app.env_model.get() {
         return json!({ "env": { "provider": provider(env.provider), "model": env.model, "base_url": env.base_url, "key_set": env.api_key.is_some() } });
     }
-    let saved = llm::load_saved(&app.conn()).ok().flatten();
+    let saved = llm::load_saved(&app.ledger().read()).ok().flatten();
     let preset = form.preset.clone().or_else(|| saved.as_ref().map(|(p, _)| p.clone())).unwrap_or_else(|| "anthropic".into());
     let base_url = form.base_url.clone().unwrap_or_else(|| saved.as_ref().filter(|(p, _)| *p == preset).map(|(_, s)| s.base_url.clone()).unwrap_or_default());
     let model = saved.as_ref().map(|(_, s)| s.model.clone()).unwrap_or_default();
@@ -101,7 +101,7 @@ struct ModelForm {
 }
 
 fn skill_list(app: &App) -> Vec<Value> {
-    skills::list(&app.conn())
+    skills::list(&app.ledger().read())
         .unwrap_or_default()
         .into_iter()
         .map(|s| json!({ "name": s.name, "description": s.description, "source": s.source, "enabled": s.enabled,
@@ -111,7 +111,8 @@ fn skill_list(app: &App) -> Vec<Value> {
 
 /// The admin's own default chat size (the Appearance choice), not this session's.
 fn chat_default(app: &App, user: &AdminUser) -> String {
-    app.conn()
+    app.ledger()
+        .read()
         .query_row("SELECT json_extract(prefs, '$.chat') FROM admins WHERE id = ?1", [user.id], |r| r.get::<_, Option<String>>(0))
         .ok()
         .flatten()
@@ -153,8 +154,8 @@ impl Account {
         Ok(Account { id: r.get(0)?, email: r.get(1)?, role: r.get(2)?, top: r.get(3)?, ends: crate::reach::parse(r.get(4)?) })
     }
 
-    fn by_id(conn: &crate::db::Connection, id: i64) -> Result<Option<Account>, Out> {
-        conn.query_row("SELECT id, email, role, top, ends FROM admins WHERE id = ?1", [id], Account::read).optional().map_err(db)
+    fn by_id(ledger: &crate::db::Connection, id: i64) -> Result<Option<Account>, Out> {
+        ledger.query_row("SELECT id, email, role, top, ends FROM admins WHERE id = ?1", [id], Account::read).optional().map_err(db)
     }
 }
 
@@ -177,15 +178,16 @@ fn manages(user: &AdminUser, a: &Account) -> bool {
 
 /// Account `id` when it is `user`'s to manage. Any other, the top account and an admin's fellow admins among
 /// them, is answered exactly as one that does not exist: asking by number tells nothing of who is there.
-fn managed(conn: &crate::db::Connection, user: &AdminUser, id: i64) -> Result<Result<Account, String>, Out> {
-    Ok(Account::by_id(conn, id)?.filter(|a| manages(user, a)).ok_or_else(|| format!("账号 {id} 不存在：请刷新页面。")))
+fn managed(ledger: &crate::db::Connection, user: &AdminUser, id: i64) -> Result<Result<Account, String>, Out> {
+    Ok(Account::by_id(ledger, id)?.filter(|a| manages(user, a)).ok_or_else(|| format!("账号 {id} 不存在：请刷新页面。")))
 }
 
 /// The accounts row of the page, for an admin: the accounts they see (the top admin all of them, an admin the
 /// editors they manage) and the surfaces they may give.
-fn accounts_section(conn: &crate::db::Connection, user: &AdminUser) -> Result<(Vec<Value>, Vec<Value>), Out> {
-    let all = surfaces(conn);
-    let mut stmt = conn.prepare("SELECT id, email, role, top, ends FROM admins ORDER BY id").map_err(db)?;
+fn accounts_section(app: &App, user: &AdminUser) -> Result<(Vec<Value>, Vec<Value>), Out> {
+    let all = surfaces(&app.read());
+    let ledger = app.ledger().read();
+    let mut stmt = ledger.prepare("SELECT id, email, role, top, ends FROM admins ORDER BY id").map_err(db)?;
     let rows: Vec<Account> = stmt.query_map([], Account::read).map_err(db)?.collect::<crate::db::Result<_>>().map_err(db)?;
     let listed = rows
         .into_iter()
@@ -308,7 +310,7 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
         "builder": false,
         "marks": MARKS.iter().map(|(k, label)| json!({ "key": k, "label": label, "on": nav["mark"] == *k })).collect::<Vec<_>>(),
         "chat_default": chat_default(app, user),
-        "publish_direct": crate::chat::publishes_directly(&app.conn(), user.id),
+        "publish_direct": crate::chat::publishes_directly(&app.ledger().read(), user.id),
         "email": user.email,
         "role": role_label(user),
         "error": extra.error,
@@ -318,7 +320,7 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
     let builder = user.role == "builder";
     // An admin has the accounts they manage, whatever their own reach.
     if builder {
-        let (admins, surfaces) = accounts_section(&app.conn(), user)?;
+        let (admins, surfaces) = accounts_section(app, user)?;
         ctx["accounts"] = json!({ "top": user.top, "whole": user.whole() });
         ctx["admins"] = json!(admins);
         ctx["surfaces"] = json!(surfaces);
@@ -329,8 +331,8 @@ fn settings_page(app: &App, user: &AdminUser, extra: Extra) -> Result<Out, Out> 
         return Ok(Out::Page(status, "settings.html", content::shell(app, user, "settings", ctx)));
     }
     let keys = {
-        let conn = app.conn();
-        let mut stmt = conn.prepare("SELECT id, name, scopes, created_at, revoked FROM api_keys ORDER BY id DESC").map_err(db)?;
+        let ledger = app.ledger().read();
+        let mut stmt = ledger.prepare("SELECT id, name, scopes, created_at, revoked FROM api_keys ORDER BY id DESC").map_err(db)?;
         let keys: Vec<Value> = stmt
             .query_map([], |r| {
                 let scopes: Vec<Scope> = serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default();
@@ -463,7 +465,7 @@ pub async fn create_key(State(app): State<Shared>, Extension(user): Extension<Ad
                 None => return refused(app, user, format!("不认识的权限“{s}”：可选 write、structure、publish（read 总是包含）。")),
             }
         }
-        let made = auth::create_key(&app.conn(), &name, &scopes);
+        let made = auth::create_key(&app.ledger().conn(), &name, &scopes);
         match made {
             Ok(key) => settings_page(app, user, Extra { new_key: Some((name, key)), ..Default::default() }),
             Err(e) => refused(app, user, e),
@@ -475,7 +477,7 @@ pub async fn create_key(State(app): State<Shared>, Extension(user): Extension<Ad
 pub async fn revoke_key(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(id): Path<i64>, req: Request) -> Response {
     handle(app, user, req, true, move |app, user, posted| {
         if posted.one("confirm") != "1" {
-            let name: String = app.conn().query_row("SELECT name FROM api_keys WHERE id = ?1", [id], |r| r.get(0)).unwrap_or_else(|_| format!("密钥 {id}"));
+            let name: String = app.ledger().read().query_row("SELECT name FROM api_keys WHERE id = ?1", [id], |r| r.get(0)).unwrap_or_else(|_| format!("密钥 {id}"));
             let ctx = json!({
                 "heading": format!("吊销密钥“{name}”？"),
                 "message": "吊销后，用这把密钥的 agent 和程序立刻失去访问，不能恢复；要再接入，得新建一把。",
@@ -485,7 +487,10 @@ pub async fn revoke_key(State(app): State<Shared>, Extension(user): Extension<Ad
             });
             return Ok(Out::Page(StatusCode::OK, "confirm.html", content::shell(app, user, "settings", ctx)));
         }
-        let done = auth::revoke_key(&app.conn(), id);
+        // The site's writer first, then the ledger's (`App::ledger`).
+        let site = app.conn();
+        let done = auth::revoke_key(&app.ledger().conn(), &site, id);
+        drop(site);
         match done {
             Ok(()) => Ok(Out::Go("/admin/settings".into())),
             Err(e) => refused(app, user, e),
@@ -519,14 +524,14 @@ pub async fn save_name(State(app): State<Shared>, Extension(user): Extension<Adm
 pub async fn change_password(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     handle(app, user, req, false, |app, user, posted| {
         let done = {
-            let conn = app.conn();
+            let ledger = app.ledger().conn();
             // What the account's other sessions and its chat apps were in the middle of ends with the old password,
             // as it does when a builder resets it: whoever else had it may have started that.
-            let theirs: Vec<String> = session::tokens_of(&conn, user.id).into_iter().filter(|t| *t != user.token_hash).collect();
-            let apps = crate::channels::link::of_admin(&conn, user.id);
-            session::change_password(&conn, user.id, posted.one("old"), posted.one("new"), &user.token_hash).inspect(|_| {
+            let theirs: Vec<String> = session::tokens_of(&ledger, user.id).into_iter().filter(|t| *t != user.token_hash).collect();
+            let apps = crate::channels::link::of_admin(&ledger, user.id);
+            session::change_password(&ledger, user.id, posted.one("old"), posted.one("new"), &user.token_hash).inspect(|_| {
                 theirs.iter().for_each(|t| app.chat.reset(t));
-                crate::channels::link::end(app, &conn, &apps);
+                crate::channels::link::end(app, &ledger, &apps);
             })
         };
         match done {
@@ -547,12 +552,12 @@ fn not_admin(user: &AdminUser) -> Option<Response> {
 
 /// Ends what an account had under way, as a new password does: each session's conversation, and its chat apps.
 /// The sessions themselves stay. What there is to end is collected now; the answer ends it, after the change.
-fn under_way<'a>(app: &'a App, conn: &'a crate::db::Connection, id: i64) -> impl FnOnce() + 'a {
-    let theirs = session::tokens_of(conn, id);
-    let apps = crate::channels::link::of_admin(conn, id);
+fn under_way<'a>(app: &'a App, ledger: &'a crate::db::Connection, id: i64) -> impl FnOnce() + 'a {
+    let theirs = session::tokens_of(ledger, id);
+    let apps = crate::channels::link::of_admin(ledger, id);
     move || {
         theirs.iter().for_each(|t| app.chat.reset(t));
-        crate::channels::link::end(app, conn, &apps);
+        crate::channels::link::end(app, ledger, &apps);
     }
 }
 
@@ -571,19 +576,20 @@ pub async fn add_admin(State(app): State<Shared>, Extension(user): Extension<Adm
         }
         // `create_admin` resets an existing admin (password and role): adding must never do that.
         let made = {
-            let conn = app.conn();
-            let exists = conn.query_row("SELECT 1 FROM admins WHERE lower(email) = ?1", [&email], |_| Ok(())).optional().map_err(db)?.is_some();
             // A form that says nothing of surfaces adds an account for the whole environment, from one who has it
-            // to give. What it does say is read before the account is made: a refused choice makes nobody.
-            let ends = if posted.one("reach").is_empty() && user.whole() { Ok(None) } else { chosen(&conn, user, &posted) };
+            // to give. What it does say is read before the account is made: a refused choice makes nobody. (Read
+            // before the ledger's writer is taken: a system's is never waited for while holding it.)
+            let ends = if posted.one("reach").is_empty() && user.whole() { Ok(None) } else { chosen(&app.read(), user, &posted) };
+            let ledger = app.ledger().conn();
+            let exists = ledger.query_row("SELECT 1 FROM admins WHERE lower(email) = ?1", [&email], |_| Ok(())).optional().map_err(db)?.is_some();
             match ends {
                 // Said the same of any address in use, whoever's it is.
                 _ if exists => Err(format!("“{email}”已经有账号了：要给他新密码，请用列表里的“重设密码”，列表里没有的请找最高管理员。")),
                 Err(e) => Err(e),
-                Ok(ends) => auth::create_admin(&conn, &email, role, None).and_then(|password| {
+                Ok(ends) => auth::create_admin(&ledger, &email, role, None).and_then(|password| {
                     if ends.is_some() {
-                        let id: i64 = conn.query_row("SELECT id FROM admins WHERE lower(email) = ?1", [&email], |r| r.get(0)).map_err(|e| format!("读取数据库失败：{e}"))?;
-                        auth::set_ends(&conn, id, ends.as_deref())?;
+                        let id: i64 = ledger.query_row("SELECT id FROM admins WHERE lower(email) = ?1", [&email], |r| r.get(0)).map_err(|e| format!("读取数据库失败：{e}"))?;
+                        auth::set_ends(&ledger, id, ends.as_deref())?;
                     }
                     Ok(password)
                 }),
@@ -606,13 +612,13 @@ pub async fn reset_admin(State(app): State<Shared>, Extension(user): Extension<A
             return refused(app, user, "要改自己的密码，请用上面的“修改密码”，它需要原密码。".into());
         }
         let done = {
-            let conn = app.conn();
-            match (about_the_top(&conn, user, id, TOP_OWN_PASSWORD)?, managed(&conn, user, id)?) {
+            let ledger = app.ledger().conn();
+            match (about_the_top(&ledger, user, id, TOP_OWN_PASSWORD)?, managed(&ledger, user, id)?) {
                 (Some(top), _) => Err(top),
                 // The role is the stored one, never the form's.
                 (None, Ok(a)) => {
-                    let end = under_way(app, &conn, id);
-                    auth::create_admin(&conn, &a.email, &a.role, None).map(|p| {
+                    let end = under_way(app, &ledger, id);
+                    auth::create_admin(&ledger, &a.email, &a.role, None).map(|p| {
                         end();
                         (a.email, p)
                     })
@@ -630,8 +636,8 @@ pub async fn reset_admin(State(app): State<Shared>, Extension(user): Extension<A
 
 /// What a top admin is told when a form is about a top account, their own or another's (there may be more than
 /// one): no top account is narrowed, changed or removed here by anyone.
-fn about_the_top(conn: &crate::db::Connection, user: &AdminUser, id: i64, said: &str) -> Result<Option<String>, Out> {
-    Ok((user.top && Account::by_id(conn, id)?.is_some_and(|a| a.top)).then(|| said.to_string()))
+fn about_the_top(ledger: &crate::db::Connection, user: &AdminUser, id: i64, said: &str) -> Result<Option<String>, Out> {
+    Ok((user.top && Account::by_id(ledger, id)?.is_some_and(|a| a.top)).then(|| said.to_string()))
 }
 
 /// `POST /admin/settings/admins/<id>/ends`: the surfaces an account manages, or the whole environment again.
@@ -641,12 +647,13 @@ pub async fn set_admin_ends(State(app): State<Shared>, Extension(user): Extensio
     }
     handle(app, user, req, false, move |app, user, posted| {
         let done = {
-            let conn = app.conn();
-            match (about_the_top(&conn, user, id, TOP_HAS_ALL)?, managed(&conn, user, id)?) {
+            let picked = chosen(&app.read(), user, &posted);
+            let ledger = app.ledger().conn();
+            match (about_the_top(&ledger, user, id, TOP_HAS_ALL)?, managed(&ledger, user, id)?) {
                 (Some(top), _) => Err(top),
                 (None, Err(e)) => Err(e),
-                (None, Ok(_)) => chosen(&conn, user, &posted).and_then(|ends| {
-                    let mut now = auth::ends_of(&conn, id);
+                (None, Ok(_)) => picked.and_then(|ends| {
+                    let mut now = auth::ends_of(&ledger, id);
                     if let Some(list) = &mut now {
                         list.sort();
                     }
@@ -656,8 +663,8 @@ pub async fn set_admin_ends(State(app): State<Shared>, Extension(user): Extensio
                     }
                     // Given, narrowed, widened or taken back: a conversation or a chat app begun under the old
                     // surfaces does not go on under the new ones.
-                    let end = under_way(app, &conn, id);
-                    auth::set_ends(&conn, id, ends.as_deref()).map(|()| end())
+                    let end = under_way(app, &ledger, id);
+                    auth::set_ends(&ledger, id, ends.as_deref()).map(|()| end())
                 }),
             }
         };
@@ -676,15 +683,15 @@ pub async fn set_admin_role(State(app): State<Shared>, Extension(user): Extensio
     }
     handle(app, user, req, false, move |app, user, posted| {
         let done = {
-            let conn = app.conn();
-            match (about_the_top(&conn, user, id, "最高管理员的角色不能改。")?, managed(&conn, user, id)?) {
+            let ledger = app.ledger().conn();
+            match (about_the_top(&ledger, user, id, "最高管理员的角色不能改。")?, managed(&ledger, user, id)?) {
                 (Some(top), _) => Err(top),
                 (None, Err(e)) => Err(e),
                 (None, Ok(a)) if auth::stored_role(posted.one("role")) == Some(a.role.as_str()) => Ok(()),
                 // What they may do changes: what they had under way does not go on with the old rights.
                 (None, Ok(_)) => {
-                    let end = under_way(app, &conn, id);
-                    auth::set_role(&conn, id, posted.one("role")).map(|()| end())
+                    let end = under_way(app, &ledger, id);
+                    auth::set_role(&ledger, id, posted.one("role")).map(|()| end())
                 }
             }
         };
@@ -702,9 +709,9 @@ pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<
     }
     handle(app, user, req, false, move |app, user, posted| {
         let found = {
-            let conn = app.conn();
+            let ledger = app.ledger().conn();
             // Nobody removes the top account, itself included: there would be nobody left to appoint anyone.
-            match (about_the_top(&conn, user, id, TOP_STAYS)?, managed(&conn, user, id)?) {
+            match (about_the_top(&ledger, user, id, TOP_STAYS)?, managed(&ledger, user, id)?) {
                 (Some(top), _) => Err(top),
                 (None, found) => found,
             }
@@ -724,10 +731,10 @@ pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<
             return Ok(Out::Page(StatusCode::OK, "confirm.html", content::shell(app, user, "settings", ctx)));
         }
         let removed = {
-            let conn = app.conn();
-            let end = under_way(app, &conn, id);
+            let ledger = app.ledger().conn();
+            let end = under_way(app, &ledger, id);
             // One statement, so two removals at once cannot both pass the count.
-            let n = conn
+            let n = ledger
                 .execute("DELETE FROM admins WHERE id = ?1 AND top = 0 AND (role != 'builder' OR (SELECT count(*) FROM admins WHERE role = 'builder') > 1)", [id])
                 .map_err(db)?;
             if n > 0 {
@@ -735,9 +742,9 @@ pub async fn remove_admin(State(app): State<Shared>, Extension(user): Extension<
                 // account: no browser of this one's is theirs, and no chat app paired with this one speaks
                 // as them.
                 end();
-                crate::auth::forget_devices(&conn, &format!("admin:{id}")).map_err(db)?;
+                crate::auth::forget_devices(&ledger, &format!("admin:{id}")).map_err(db)?;
             }
-            let exists = conn.query_row("SELECT 1 FROM admins WHERE id = ?1", [id], |_| Ok(())).optional().map_err(db)?.is_some();
+            let exists = ledger.query_row("SELECT 1 FROM admins WHERE id = ?1", [id], |_| Ok(())).optional().map_err(db)?.is_some();
             match (n, exists) {
                 (0, true) => Err(LAST_BUILDER.to_string()),
                 (0, false) => Err(format!("账号 {id} 不存在：请刷新页面。")),
@@ -769,9 +776,9 @@ pub async fn appearance(State(app): State<Shared>, Extension(user): Extension<Ad
     };
     // The chat size also applies to this session at once; the next login starts with it.
     let saved = tokio::task::spawn_blocking(move || {
-        let conn = app.conn();
-        session::set_admin_pref(&conn, user.id, key, &value)?;
-        if key == "chat" { session::set_pref(&conn, &user.token_hash, key, &value) } else { Ok(()) }
+        let ledger = app.ledger().conn();
+        session::set_admin_pref(&ledger, user.id, key, &value)?;
+        if key == "chat" { session::set_pref(&ledger, &user.token_hash, key, &value) } else { Ok(()) }
     })
         .await
         .unwrap_or_else(|e| Err(format!("服务器内部错误：{e}")));
@@ -793,7 +800,7 @@ fn form_settings(app: &App, posted: &Posted) -> Result<(String, llm::Settings), 
     // A ChatGPT sign-in pays for one API only: the address is not the form's to choose.
     let base_url = if p.provider == llm::Provider::ChatGpt { chatgpt::api_url() } else { base_url };
     let typed = Some(posted.one("key").trim()).filter(|k| !k.is_empty()).map(str::to_string);
-    let saved = llm::load_saved(&app.conn())?.map(|(_, s)| s);
+    let saved = llm::load_saved(&app.ledger().read())?.map(|(_, s)| s);
     let api_key = match (typed, saved) {
         // A sign-in, not a key: `detect_models` puts its token here for the one request.
         _ if matches!(p.provider, llm::Provider::ChatGpt | llm::Provider::ClaudeCode) => None,
@@ -822,7 +829,7 @@ pub async fn save_model(State(app): State<Shared>, Extension(user): Extension<Ad
             return refuse("请先点「Continue with ChatGPT」登录，再保存。".into());
         }
         let model = Some(posted.one("model_name").trim()).filter(|m| !m.is_empty()).unwrap_or(posted.one("model"));
-        let saved = llm::save(&app.conn(), &preset, &settings.base_url, model, settings.api_key.as_deref());
+        let saved = llm::save(&app.ledger().conn(), &preset, &settings.base_url, model, settings.api_key.as_deref());
         match saved {
             Ok(s) => {
                 app.set_model(s.client(&app.data_dir));
@@ -881,10 +888,10 @@ async fn chatgpt_done(app: &Shared, cb: chatgpt::Callback) -> Result<bool, Strin
     let models = llm::list_models(&llm::Settings { provider: llm::Provider::ChatGpt, api_key: Some(token), model: String::new(), base_url: base_url.clone() }).await?;
     let a = app.clone();
     tokio::task::spawn_blocking(move || {
-        let conn = a.conn();
-        let kept = llm::load_saved(&conn)?.filter(|(preset, _)| preset == "chatgpt").map(|(_, s)| s.model);
+        let ledger = a.ledger().conn();
+        let kept = llm::load_saved(&ledger)?.filter(|(preset, _)| preset == "chatgpt").map(|(_, s)| s.model);
         let model = kept.or_else(|| models.first().map(|m| m.id.clone())).unwrap_or_default();
-        let settings = llm::save(&conn, "chatgpt", &base_url, &model, None)?;
+        let settings = llm::save(&ledger, "chatgpt", &base_url, &model, None)?;
         a.set_model(settings.client(&a.data_dir));
         Ok::<_, String>(())
     })
@@ -1095,7 +1102,7 @@ pub async fn save_languages(State(app): State<Shared>, Extension(user): Extensio
 }
 
 fn web_section(app: &App) -> Value {
-    let cfg = crate::websearch::load(&app.conn());
+    let cfg = crate::websearch::load(&app.ledger().read());
     let on = cfg.as_ref().map_or("searxng", |c| c.provider.code());
     let providers: Vec<Value> = ["searxng", "brave", "tavily"]
         .iter()
@@ -1112,7 +1119,7 @@ fn web_section(app: &App) -> Value {
 /// `POST /admin/settings/web-search`: turns web search for the chat on or off (builders only).
 pub async fn save_web_search(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     handle(app, user, req, true, |app, user, posted| {
-        let saved = crate::websearch::save(&app.conn(), posted.one("provider"), posted.one("base_url"), posted.one("key"), posted.one("enabled") == "1");
+        let saved = crate::websearch::save(&app.ledger().conn(), posted.one("provider"), posted.one("base_url"), posted.one("key"), posted.one("enabled") == "1");
         match saved {
             Ok(()) => Ok(Out::Go("/admin/settings?saved=web#s-web".into())),
             Err(e) => refused(app, user, e),
@@ -1215,7 +1222,7 @@ pub async fn install_skill(State(app): State<Shared>, Extension(user): Extension
         None => skills::download(&url).await.map(|f| (f, url.clone())),
     };
     content::blocking(move || {
-        let installed = got.and_then(|(files, source)| skills::install(&app.conn(), files, &source, &user.email));
+        let installed = got.and_then(|(files, source)| skills::install(&app.ledger().conn(), files, &source, &user.email));
         match installed {
             Ok(_) => Ok(Out::Go("/admin/settings?saved=skill#s-skills".into())),
             Err(e) => refused(&app, &user, e),
@@ -1227,8 +1234,8 @@ pub async fn install_skill(State(app): State<Shared>, Extension(user): Extension
 pub async fn skill_action(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path((name, action)): Path<(String, String)>, req: Request) -> Response {
     handle(app, user, req, true, move |app, user, posted| {
         let done = match action.as_str() {
-            "enable" | "disable" => skills::set_enabled(&app.conn(), &name, action == "enable"),
-            "delete" if posted.one("confirm") == "1" => skills::remove(&app.conn(), &name),
+            "enable" | "disable" => skills::set_enabled(&app.ledger().conn(), &name, action == "enable"),
+            "delete" if posted.one("confirm") == "1" => skills::remove(&app.ledger().conn(), &name),
             "delete" => {
                 let ctx = json!({
                     "heading": format!("删除技能“{name}”？"),

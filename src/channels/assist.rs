@@ -40,7 +40,7 @@ pub fn tools() -> Vec<ToolDef> {
 /// Runs one of these for the admin at the chat: what to tell the model, and a card to show when there is one.
 pub async fn call(app: &Shared, admin: i64, name: &str, input: &Value) -> Result<(String, Option<Card>), String> {
     let a = app.clone();
-    let listed = move || link::list(&a.conn());
+    let listed = move || link::list(&a.ledger().read());
     match name {
         CONNECT => match input["app"].as_str() {
             Some("weixin") => {
@@ -73,7 +73,7 @@ pub async fn call(app: &Shared, admin: i64, name: &str, input: &Value) -> Result
             let theirs = move || {
                 // Read and let go of before the connection is taken away: where there are no readers the read holds
                 // the writer, which disconnecting needs.
-                let theirs = link::get(&a.read(), id).is_some_and(|c| c.admin_id == admin || top);
+                let theirs = link::get(&a.ledger().read(), id).is_some_and(|c| c.admin_id == admin || top);
                 if theirs { link::disconnect(&a, id) } else { Ok(false) }
             };
             match tokio::task::spawn_blocking(theirs).await.map_err(|e| e.to_string())?? {
@@ -88,5 +88,5 @@ pub async fn call(app: &Shared, admin: i64, name: &str, input: &Value) -> Result
 /// Whether this admin is the top account, as the row says now.
 async fn is_top(app: &Shared, admin: i64) -> bool {
     let a = app.clone();
-    tokio::task::spawn_blocking(move || a.read().query_row("SELECT top FROM admins WHERE id = ?1", [admin], |r| r.get::<_, bool>(0)).unwrap_or(false)).await.unwrap_or(false)
+    tokio::task::spawn_blocking(move || a.ledger().read().query_row("SELECT top FROM admins WHERE id = ?1", [admin], |r| r.get::<_, bool>(0)).unwrap_or(false)).await.unwrap_or(false)
 }

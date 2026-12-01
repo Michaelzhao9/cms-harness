@@ -80,7 +80,9 @@ fn sent(s: &Shared) -> Vec<(String, String)> {
 }
 
 fn rows(app: &cms_harness::Shared, table: &str) -> i64 {
-    app.conn().query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap()
+    // Admins' chat apps are the ledger's; members' the site's.
+    let conn = if table == "connections" { app.ledger().conn() } else { app.conn() };
+    conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -100,8 +102,8 @@ async fn a_member_connects_their_own_wechat_says_is_asked_and_approves_there() {
     let (reader_id, reader) = member(&app, "shelf", "xiaoli", "读者").await;
     let (_, keeper) = member(&app, "shelf", "laowang", "管理员").await;
     // An admin's own connection, from before any of this.
-    cms_harness::auth::create_admin(&app.conn(), "boss@test", "builder", Some("secret-pass")).unwrap();
-    let admins = link::create(&app.conn(), link::Kind::Telegram, 1, "5", &json!({ "token": "42:secret-token" })).unwrap();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "boss@test", "builder", Some("secret-pass")).unwrap();
+    let admins = link::create(&app.ledger().conn(), link::Kind::Telegram, 1, "5", &json!({ "token": "42:secret-token" })).unwrap();
     let wx = |method: &str, cookie: String, body: Option<Value>| {
         let (app, req) = (app.clone(), match method { "POST" => Request::post("/api/v1/assistant/weixin"), "DELETE" => Request::delete("/api/v1/assistant/weixin"), _ => Request::get("/api/v1/assistant/weixin") });
         async move { ask(&app, req, "/shelf/", Some(&cookie), body).await }
@@ -180,12 +182,12 @@ async fn a_member_connects_their_own_wechat_says_is_asked_and_approves_there() {
 
     // The admin's connection was never touched by any of it.
     assert_eq!(rows(&app, "connections"), 1);
-    assert!(link::get(&app.conn(), admins).is_some_and(|c| c.admin_id == 1 && c.peer == "5" && c.state == "on"));
+    assert!(link::get(&app.ledger().conn(), admins).is_some_and(|c| c.admin_id == 1 && c.peer == "5" && c.state == "on"));
 
     // An admin's own WeChat gets the back office's assistant's Markdown as plain text too.
     let chat = Scripted::new(vec![done("## 改好了\n**首页标题**已经改短，`草稿`还没发布。")]);
     app.set_model(chat);
-    let boss = link::create(&app.conn(), link::Kind::Weixin, 1, "boss@im.wechat", &json!({ "token": "bot-token-2", "bot_id": "admin@im.bot", "base_url": base, "cursor": "" })).unwrap();
+    let boss = link::create(&app.ledger().conn(), link::Kind::Weixin, 1, "boss@im.wechat", &json!({ "token": "bot-token-2", "bot_id": "admin@im.bot", "base_url": base, "cursor": "" })).unwrap();
     link::start(&app, boss);
     says_in_wechat(&s, "a1", "boss@im.wechat", "把首页标题改短");
     until("the admin is answered in plain text", async || sent(&s).iter().any(|(to, text)| to == "boss@im.wechat" && text == "【改好了】\n首页标题已经改短，草稿还没发布。")).await;

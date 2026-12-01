@@ -142,10 +142,10 @@ pub fn list(conn: &Connection) -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
-/// At publish: a routine whose admin is gone would never run.
-pub fn check_live(conn: &Connection, problems: &mut Vec<String>) {
+/// At publish: a routine whose admin is gone (as the `ledger` has them) would never run.
+pub fn check_live(conn: &Connection, ledger: &Connection, problems: &mut Vec<String>) {
     for r in load(conn, false) {
-        if crate::schedule::actor_now(conn, &r.by).is_none() {
+        if crate::schedule::actor_now(ledger, &r.by).is_none() {
             problems.push(format!("例行任务“{}”是 {} 设的，这位管理员已经不在了：请重新设它，或者删掉。", r.name, r.by));
         }
     }
@@ -207,7 +207,8 @@ pub async fn run_one(app: crate::Shared, r: Routine, time: std::time::Duration) 
         let conn = a.conn();
         let id: i64 = conn.query_row("INSERT INTO routine_runs(name) VALUES (?1) RETURNING id", [&name], |x| x.get(0)).unwrap_or(0);
         let failed: bool = conn.query_row("SELECT failed FROM routine_state WHERE name = ?1", [&name], |x| x.get(0)).unwrap_or(false);
-        (id, crate::schedule::actor_now(&conn, &by), failed)
+        drop(conn);
+        (id, crate::schedule::actor_now(&a.ledger().read(), &by), failed)
     })
     .await
     .unwrap_or((0, None, false));
