@@ -37,7 +37,6 @@ async fn another_system_has_no_site_of_its_own_by_tool() {
         ("upload_site_bundle", json!({"zip_base64": ZIP_ROOT, "note": "x"})),
         ("wrap_project", json!({"end": "", "zip_base64": ZIP_ROOT, "note": "x"})),
         ("check_end", json!({"end": ""})),
-        ("create_member", json!({"email": "a@b.test", "password": "long-enough-1", "note": "x"})),
     ] {
         let e = err(&app, &builder(), tool, b(args));
         assert!(e.contains("网站本身") && e.contains("set_end"), "{tool}: {e}");
@@ -78,8 +77,11 @@ async fn another_system_has_no_site_of_its_own_in_the_back_office() {
     let (s, _, page) = get_with(&app, "/admin?system=b", Some(&cookie)).await;
     assert_eq!(s, StatusCode::OK, "{page}");
     assert!(page.contains("这个系统还没有端") && page.contains("href=\"/admin/new/end\""), "{page}");
-    assert!(!page.contains("data-frame=\"draft\"") && !page.contains("href=\"/admin/basics\"") && !page.contains("href=\"/admin/people\""), "{page}");
-    for path in ["/admin/basics", "/admin/people", "/admin/assistant"] {
+    assert!(!page.contains("data-frame=\"draft\"") && !page.contains("href=\"/admin/basics\""), "{page}");
+    // Its people are the system's, one list for all its 端: their page is B's own.
+    assert!(page.contains("href=\"/admin/people\""), "{page}");
+    assert_eq!(get_with(&app, "/admin/people", Some(&b)).await.0, StatusCode::OK);
+    for path in ["/admin/basics", "/admin/assistant"] {
         assert_eq!(get_with(&app, path, Some(&b)).await.0, StatusCode::NOT_FOUND, "{path}");
         assert_eq!(get_with(&app, path, Some(&cookie)).await.0, StatusCode::OK, "{path} is site's");
     }
