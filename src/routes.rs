@@ -432,7 +432,7 @@ pub struct Found {
 }
 
 /// Collections and their definitions as `mode` sees them, that have a detail template.
-fn routable(conn: &Connection, mode: Mode) -> Vec<(CollectionDef, String)> {
+pub(crate) fn routable(conn: &Connection, mode: Mode) -> Vec<(CollectionDef, String)> {
     let names: Vec<String> = conn
         .prepare("SELECT name FROM collections ORDER BY name")
         .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())

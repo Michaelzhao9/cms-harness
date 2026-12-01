@@ -762,7 +762,7 @@ async fn list_tools(State(app): State<Shared>, headers: HeaderMap) -> Response {
     };
     let list: Vec<Value> = tools::specs()
         .iter()
-        .filter(|s| actor.can(s.scope))
+        .filter(|s| actor.can(s.scope) && tools::offered(&actor, s.name))
         .map(|s| json!({ "name": s.name, "description": s.description, "scope": scope_name(s.scope), "inputSchema": s.schema }))
         .collect();
     Json(json!({ "ok": true, "tools": list })).into_response()
@@ -877,7 +877,7 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
         "tools/list" => {
             let list: Vec<Value> = tools::specs()
                 .iter()
-                .filter(|s| actor.can(s.scope))
+                .filter(|s| actor.can(s.scope) && tools::offered(&actor, s.name))
                 .map(|s| json!({ "name": s.name, "description": s.description, "inputSchema": s.schema }))
                 .collect();
             rpc_result(&id, json!({ "tools": list }))

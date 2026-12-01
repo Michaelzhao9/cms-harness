@@ -1835,3 +1835,59 @@ QQ 没有收下这条消息（{}：{}）。	QQ did not take this message ({}: {}
 那里已经有叫 {} 的账号了，换个名字再挪。	There is already an account called {} there: rename it first.
 把会员 #{} 挪到 {}	Move member #{} to {}
 后台把账号挪到别的端	Moved an account to another surface in the admin
+# Upgrading and going back: what the admin's handlers and a rehearsal's report say.
+升级和退回是整个环境的事：只有管理整个环境的搭建者（builder）可以做。	Upgrading and going back are the whole environment's: only a builder who manages all of it can do them.
+切换版本时网站会停一小会儿：请先确认。	The site stops for a moment while the version is switched: please confirm first.
+{} 的演练或切换正在进行，等它结束再试。	A rehearsal of {} or a switch to it is under way: try again when it is over.
+现在运行的就是 {}。	{} is the version that runs now.
+这个数据库在内存里，没有可以演练的副本。	This database is in memory: there is no copy of it to rehearse on.
+磁盘不够放一份数据库副本：要 {} MB，只剩 {} MB。腾出空间再演练。	The disk has no room for a copy of the database: {} MB are needed and {} MB are free. Make room, then rehearse.
+建不了演练用的目录 {}：{}	Could not make the rehearsal's folder {}: {}
+演练要用 HC_DATABASE_URL 再连一次这个 Postgres，而它没有设。	A rehearsal connects to this Postgres once more through HC_DATABASE_URL, which is not set.
+这个数据库没有读连接，不能复制。	This database has no read connections, so it cannot be copied.
+现在这个版本自己在副本上就没查成：{}	The version that runs now could not check the copy itself: {}
+到 10 分钟，现在这个版本自己还没把副本查完，所以没有演练。	After 10 minutes the version that runs now had not finished checking the copy itself, so nothing was rehearsed.
+到 10 分钟还没有做完，已经停下。	It was not done after 10 minutes, and was stopped.
+找不到正在运行的程序文件：{}	Could not find the file of the program that is running: {}
+演练没能开始：{}	The rehearsal could not begin: {}
+这个系统上不能在后台切换版本，请手动替换程序。	On this system the version cannot be switched from the admin: replace the program by hand.
+{} 不比现在运行的 {} 旧，不是退回。	{} is not older than {}, which runs now: that is not going back.
+{} 不比现在运行的 {} 新，不是升级。	{} is not newer than {}, which runs now: that is not an upgrade.
+先演练这个版本，演练通过了才能切换。	Rehearse this version first: it is switched to only after a rehearsal that passed.
+最近一次演练没有通过，所以不切换。{}	The last rehearsal did not pass, so nothing is switched. {}
+最近一次演练没有查完（查了 {} 项，还有 {} 项没查）：要照样切换，请明确确认。	The last rehearsal ran out of time ({} items checked, {} not): to switch all the same, confirm that expressly.
+切换没能开始：{}	The switch could not begin: {}
+切换没能开始。	The switch could not begin.
+另存的数据库 {} 读不出来：{}	The saved copy of the database {} cannot be read: {}
+另存的数据库 {} 没有写出来	The saved copy of the database {} was not written
+另存的数据库 {} 里没有表 {}	The saved copy of the database {} has no table {}
+另存的数据库 {} 里表 {} 是 {} 行，原库是 {} 行	In the saved copy of the database {}, table {} has {} rows and the database has {}
+{}，所以没有切换。	{}, so nothing was switched.
+表 {} 不见了。	Table {} is gone.
+表 {} 的列 {} 不见了。	Table {}: column {} is gone.
+表 {} 原有的 {} 行里，有 {} 行被改动或删掉了。	Table {}: of the {} rows it held, {} were changed or deleted.
+副本读不出来：{}	The copy cannot be read: {}
+改完结构以后副本读不出来：{}	The copy cannot be read after its structure was changed: {}
+没能运行 {}：{}	Could not run {}: {}
+它的报告读不懂（{}）：{}	Its report cannot be read ({}): {}
+演练没有通过：{}	The rehearsal did not pass: {}
+{} 个页面或脚本在这个版本下出错，第一个是 {}：{}	{} pages or scripts fail under this version; the first is {}: {}
+打不开演练用的副本：{}	Could not open the rehearsal's copy: {}
+这个数据库已经被更新的版本用过，最低只能用 {}，不能换成 {}。	A newer version has used this database: {} is the oldest that can run on it, so it cannot go to {}.
+{} 比装在服务器上的程序（{}）还旧，不会运行它。	{} is older than the program installed on the server ({}): it is not run.
+“{}”不是一个版本号。	“{}” is not a version.
+读不到 {}：{}	Could not read {}: {}
+{} 里放的是 {}，不是 {}。	{} holds {}, not {}.
+这个程序里还没有编进核对签名用的公钥，不能核对升级包。	This program carries no public key to check signatures with yet, so it cannot check an upgrade package.
+版本说明的签名不对：它不是 cms-harness 的发布流程签的，或者被改过。	The signature of the release notes is wrong: they were not signed by cms-harness's release, or were changed.
+版本说明读不懂：{}	The release notes cannot be read: {}
+版本说明里的版本号“{}”不是 1.2.3 这样的。	The version in the release notes, “{}”, is not of the form 1.2.3.
+这个平台不能在后台升级，请手动替换程序。	This platform cannot be upgraded from the admin: replace the program by hand.
+这个版本没有 {} 的程序。	This version has no program for {}.
+程序文件和版本说明里的校验值对不上：文件不完整，或者被改过。	The program file does not match the checksum in the release notes: it is incomplete, or was changed.
+versions/state.json 读不懂：{}	versions/state.json cannot be read: {}
+versions/state.json 读不了：{}	versions/state.json could not be read: {}
+versions/state.json 写不进去：{}	versions/state.json could not be written: {}
+切换没有完成：这个版本没有通过检查，或者一启动就停了。	The switch was not completed: this version did not pass its checks, or stopped as it started.
+没能换成 {} 运行：{}	Could not run {} in this program's place: {}
+打不开数据库：{}	Could not open the database: {}

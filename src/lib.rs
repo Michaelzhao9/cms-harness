@@ -9,6 +9,7 @@ pub mod api;
 pub mod media;
 pub mod attach;
 pub mod tools;
+pub mod rehearse;
 pub mod render;
 pub mod requests;
 pub mod routines;

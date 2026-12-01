@@ -19,7 +19,7 @@
 //!
 //! Where the engines differ:
 //! - `open_in_memory`, `path`: SQLite's database is one file (or memory) named by a path; Postgres has no path.
-//!   `open_scratch` is Postgres's throwaway database.
+//!   `open_scratch` is Postgres's throwaway database, `open_schema` a schema of a database that stays until dropped.
 //! - `enforce_foreign_keys`, `use_wal`, `checkpoint`, `trim_log`: SQLite pragmas; Postgres needs none of them.
 //! - `columns`, `tables`, `indexes`: SQLite's `pragma_table_info` and `sqlite_master`, or Postgres's catalogs.
 //! - `number_rows`: SQLite numbers the rows of every table (`rowid`); a Postgres table gets a column of that name.
@@ -651,6 +651,16 @@ impl Connection {
     /// connection closes.
     pub fn open_scratch(url: &str) -> Result<Connection> {
         Ok(Connection::new(Inner::Postgres(pg::Client::open_scratch(url)?)))
+    }
+
+    /// Postgres: the schema `name` of the database at `url` and nothing else of it, made when it is not there:
+    /// a copy of the data beside the data (`rehearse`). Not dropped when the connection closes. A name is
+    /// lowercase letters, digits and `_`.
+    pub fn open_schema(url: &str, name: &str) -> Result<Connection> {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') || !pg::is_url(url) {
+            return Err(Error::Other(format!("\"{name}\" is not the name of a schema of a Postgres database")));
+        }
+        Ok(Connection::new(Inner::Postgres(pg::Client::open_schema(url, name)?)))
     }
 
     pub fn engine(&self) -> Engine {

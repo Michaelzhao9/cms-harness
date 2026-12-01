@@ -322,14 +322,21 @@ pub fn installed() -> Installed {
 #[cfg(unix)]
 fn run(program: &Path, installed: &Installed) -> String {
     use std::os::unix::process::CommandExt;
-    let mut command = std::process::Command::new(program);
+    let mut command = command(program, installed);
     command.args(std::env::args_os().skip(1));
+    format!("没能换成 {} 运行：{}", program.display(), command.exec())
+}
+
+/// `program` (a kept version's, or the installed one) with this process's environment, told who the installed
+/// program is: how one version starts another, in its place (`run`) or beside it (a rehearsal).
+pub fn command(program: &Path, installed: &Installed) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
     if program == installed.path {
         command.env_remove("HC_INSTALLED_PATH").env_remove("HC_INSTALLED_VERSION");
     } else {
         command.env("HC_INSTALLED_PATH", &installed.path).env("HC_INSTALLED_VERSION", &installed.version);
     }
-    format!("没能换成 {} 运行：{}", program.display(), command.exec())
+    command
 }
 
 #[cfg(not(unix))]
@@ -344,6 +351,8 @@ pub fn at_start(data: &Path, serving: bool) -> Result<bool, String> {
     let (me, installed, key) = (me(), installed(), key());
     match decide(data, &me, &installed, key.as_deref(), serving) {
         Ok(Start::Go) => Ok(false),
+        // A test build can be told to stop here, as a version that breaks as it starts would: nothing is written.
+        Ok(Start::Trying) if serving && cfg!(debug_assertions) && std::env::var("HC_TEST_UPGRADE_CRASH").is_ok_and(|v| v == me) => Err("测试：这个版本故意一启动就停。".into()),
         Ok(Start::Trying) => Ok(serving),
         Ok(Start::Refuse(why)) => Err(why),
         // ponytail: the file `decide` checked is run by its name, so whoever can write to the data folder
@@ -409,6 +418,70 @@ pub fn give_up(data: &Path, reason: &str) -> String {
         return "这个程序就是装好的程序，没有别的可以换回去。".into();
     }
     run(&installed.path, &installed)
+}
+
+/// The program of `version`, when this environment may run it now: a version, not below the floor of the
+/// database, not older than the installed program, and either the installed program itself or a kept one
+/// that checks out. Asked before every run of another version, a rehearsal's as much as a switch's.
+pub fn runnable(data: &Path, version: &str) -> Result<PathBuf, String> {
+    runnable_as(data, version, &installed(), key().as_deref())
+}
+
+fn runnable_as(data: &Path, version: &str, installed: &Installed, key: Option<&[u8]>) -> Result<PathBuf, String> {
+    if parse(version).is_none() {
+        return Err(format!("“{version}”不是一个版本号。"));
+    }
+    let floor = State::load(data)?.and_then(|s| s.floor);
+    if below(version, &floor) {
+        return Err(format!("这个数据库已经被更新的版本用过，最低只能用 {}，不能换成 {version}。", floor.unwrap_or_default()));
+    }
+    if older(version, &installed.version) {
+        return Err(format!("{version} 比装在服务器上的程序（{}）还旧，不会运行它。", installed.version));
+    }
+    if version == installed.version {
+        return Ok(installed.path.clone());
+    }
+    kept(data, version, key)?;
+    Ok(versions(data).join(version).join(PROGRAM))
+}
+
+/// Starts the switch to `version`: writes down that it is being tried and runs it in this process's place. It
+/// confirms itself once its checks pass, or hands back (`confirm`, `give_up`). Returns only when it could not
+/// be run, with why: then nothing was switched, and the version and the reason are among the ones that failed.
+pub fn switch(data: &Path, version: &str) -> String {
+    let (me, installed) = (me(), installed());
+    let program = match runnable(data, version) {
+        Ok(p) => p,
+        Err(why) => return why,
+    };
+    let mut state = match State::load(data) {
+        Ok(s) => s.unwrap_or_default(),
+        Err(why) => return why,
+    };
+    // Going back before any package was kept cannot be; a state that starts here starts as `keep` starts one.
+    if state.current.is_empty() {
+        state.current = me.clone();
+        state.confirmed.push(me);
+    }
+    state.trying = Some(version.to_string());
+    if let Err(why) = state.save(data) {
+        return why;
+    }
+    let why = run(&program, &installed);
+    state.trying = None;
+    state.bad.push(Bad { version: version.to_string(), reason: why.clone(), at: now(), more: Map::new() });
+    if let Err(e) = state.save(data) {
+        eprintln!("{e}");
+    }
+    why
+}
+
+/// Writes down that `version` failed here and why, once: a later failure takes the place of an earlier one.
+pub fn mark_bad(data: &Path, version: &str, reason: &str) -> Result<(), String> {
+    let mut state = State::load(data)?.unwrap_or_default();
+    state.bad.retain(|b| b.version != version);
+    state.bad.push(Bad { version: version.to_string(), reason: reason.to_string(), at: now(), more: Map::new() });
+    state.save(data)
 }
 
 /// Leaves on disk the current version, the two confirmed before it, the one being tried and any newer than
@@ -635,6 +708,36 @@ mod tests {
         assert!(left("0.2.0") && left("0.3.0") && left("0.4.0"));
         assert!(left("0.5.0"), "kept and not tried yet");
         assert!(left("notes-of-mine"), "not a version: not this program's to remove");
+    }
+
+    #[test]
+    fn another_version_may_run_only_when_it_is_kept_and_not_too_old() {
+        let (data, key) = (dir("runnable"), public());
+        let key = Some(key.as_slice());
+        lay(&data, "0.6.0");
+        lay(&data, "0.4.0");
+        state(&data, serde_json::json!({ "current": "0.5.1", "floor": "0.5.0" }));
+        let installed = on("0.5.1", false);
+        assert_eq!(runnable_as(&data, "0.6.0", &installed, key), Ok(versions(&data).join("0.6.0").join(PROGRAM)));
+        assert_eq!(runnable_as(&data, "0.5.1", &installed, key), Ok(PathBuf::from("/opt/cms-harness")), "the installed program is run from where it is installed");
+        assert!(runnable_as(&data, "0.4.0", &installed, key).unwrap_err().contains("0.5.0"), "below the floor of the database");
+        assert!(runnable_as(&data, "0.7.0", &installed, key).is_err(), "never kept");
+        assert!(runnable_as(&data, "../0.6.0", &installed, key).unwrap_err().contains("版本号"));
+        std::fs::write(versions(&data).join("0.6.0").join(PROGRAM), b"progran").unwrap();
+        assert!(runnable_as(&data, "0.6.0", &installed, key).unwrap_err().contains("校验值"), "checked again before every run");
+        // Nothing older than the installed program runs, whatever the floor says.
+        state(&data, serde_json::json!({ "current": "0.5.1" }));
+        assert!(runnable_as(&data, "0.4.0", &on("0.5.1", false), key).unwrap_err().contains("装在服务器上"));
+    }
+
+    #[test]
+    fn a_version_that_failed_is_written_down_once() {
+        let data = dir("mark-bad");
+        mark_bad(&data, "0.6.0", "first").unwrap();
+        mark_bad(&data, "0.7.0", "other").unwrap();
+        mark_bad(&data, "0.6.0", "second").unwrap();
+        let bad: Vec<(String, String)> = State::load(&data).unwrap().unwrap().bad.into_iter().map(|b| (b.version, b.reason)).collect();
+        assert_eq!(bad, vec![("0.7.0".to_string(), "other".to_string()), ("0.6.0".into(), "second".into())]);
     }
 
     #[test]

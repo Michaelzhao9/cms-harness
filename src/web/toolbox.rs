@@ -13,8 +13,9 @@ use axum::response::Response;
 use axum::Extension;
 use serde_json::{json, Map, Value};
 
-/// Tools that take a whole file as base64: each has an upload form of its own in the admin.
-const ELSEWHERE: [&str; 3] = ["upload_media", "upload_site_bundle", "wrap_project"];
+/// Tools that take a whole file as base64: each has an upload form of its own in the admin. And the rehearsal
+/// of an upgrade, which the admin starts and waits for elsewhere (`web::upgrade`): it runs for minutes.
+const ELSEWHERE: [&str; 4] = ["upload_media", "upload_site_bundle", "wrap_project", "rehearse_upgrade"];
 
 /// What a change made here is noted as when the person writes no note of their own.
 const NOTE: &str = "后台手动操作";

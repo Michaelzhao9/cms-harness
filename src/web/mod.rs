@@ -18,6 +18,7 @@ pub mod shield;
 pub mod simple;
 pub mod site;
 pub mod toolbox;
+pub mod upgrade;
 
 use crate::{render, App, Shared};
 use address::Address;
@@ -146,6 +147,10 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/settings/hooks/{id}/delete", post(settings::remove_hook))
         .route("/admin/settings/services", post(settings::save_service))
         .route("/admin/settings/services/{name}/delete", post(settings::remove_service))
+        .route("/admin/upgrade/report", get(upgrade::report))
+        .route("/admin/upgrade/rehearse", post(upgrade::start))
+        .route("/admin/upgrade/switch", post(upgrade::switch))
+        .route("/admin/upgrade/back", post(upgrade::back))
         .route("/admin/login", get(login_page).post(login))
         .route("/admin/logout", post(logout))
         .route("/admin/static/admin.css", get(css))
