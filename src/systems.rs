@@ -431,7 +431,21 @@ pub fn open_all(app: &App) -> Result<(), String> {
 /// Makes a new system: its own database (`engine` `sqlite`, the default: `systems/<name>/data.db`; `postgres`: the
 /// schema `sys_<name>` of the environment's Postgres) with a system's tables, its folder for uploads, and its line
 /// in the ledger. Empty: no 端, no pages, no accounts.
+/// `people`: how its 端 take accounts — `Shared` (one list of people for the whole system, each with their roles,
+/// every 端 letting in whom it lets in: a system made new) or `PerEnd` (each 端 its own list, as an 端 moved in
+/// from `site` brings it).
 pub fn create(app: &App, name: &str, title: &str, engine: Option<&str>) -> Result<Value, String> {
+    create_with(app, name, title, engine, People::Shared)
+}
+
+/// How a system's 端 take accounts (`create`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum People {
+    Shared,
+    PerEnd,
+}
+
+pub fn create_with(app: &App, name: &str, title: &str, engine: Option<&str>, people: People) -> Result<Value, String> {
     check_name(name)?;
     let title = title.trim();
     if title.is_empty() || title.chars().count() > 40 || crate::schema::unseen(title) {
@@ -477,6 +491,11 @@ pub fn create(app: &App, name: &str, title: &str, engine: Option<&str>) -> Resul
         drop(conn);
         undo();
         return Err(format!("记下新系统失败：{e}"));
+    }
+    if people == People::Shared {
+        // One list of people for the whole system (`ends::load`): its 端 take the system's accounts unless one says
+        // otherwise.
+        let _ = conn.execute("INSERT INTO site_settings(key, value) VALUES ('accounts', 'system') ON CONFLICT(key) DO UPDATE SET value = 'system'", []);
     }
     app.add_system(Arc::new(System::new(name, app.data_dir.clone(), dir, conn)));
     Ok(json!({ "name": name, "title": title, "engine": engine }))

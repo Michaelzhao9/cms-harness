@@ -4,7 +4,7 @@
 //! it uses with their records, history, search entries and the uploads they show, its timers and hand edits.
 //! Its address stays the same: an 端's name is one across the environment.
 
-use super::{create, take_out, System, Writer};
+use super::{create_with, take_out, System, Writer};
 use crate::db::{Connection, OptionalExtension, Value as Cell};
 use crate::ends::{self, End};
 use crate::reach;
@@ -40,7 +40,7 @@ pub fn move_end(app: &App, end: &str, to: &str, new_title: Option<&str>) -> Resu
             if app.system(to).is_some() {
                 return Err(format!("已经有叫“{to}”的系统了：挪进它就不要写 new_title。"));
             }
-            create(app, to, title, None)?;
+            create_with(app, to, title, None, super::People::PerEnd)?;
             true
         }
         None => false,

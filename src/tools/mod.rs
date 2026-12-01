@@ -484,7 +484,11 @@ fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, na
         }
         "list_members" => {
             let a: ListMembers = parse(name, args)?;
-            let end = a.end.as_deref().map(|e| site_word(e).to_string());
+            // A 端 lists the people it takes: its own, or the list it shares (a system with one list of people).
+            let end = match a.end.as_deref() {
+                Some(e) => Some(account_owner(sys, conn, site_word(e))?),
+                None => None,
+            };
             crate::members::list(conn, a.status.as_deref(), a.query.as_deref(), a.limit.unwrap_or(50), a.offset.unwrap_or(0), end.as_deref())
         }
         "set_member_data" => {

@@ -222,7 +222,20 @@ pub fn url(app: &crate::App, name: &str) -> String {
 // ponytail: read from the database on every site request, like the languages; keep them on the App behind the
 // `ends` epoch if this ever shows up in a profile.
 pub fn load(conn: &Connection, preview: bool) -> Vec<End> {
-    serde_json::from_value(changes::setting(conn, KEY, preview)).unwrap_or_default()
+    let mut ends: Vec<End> = serde_json::from_value(changes::setting(conn, KEY, preview)).unwrap_or_default();
+    // A system with one list of people (`systems::People::Shared`): every 端 that names no other takes the
+    // system's accounts, the list with the empty name.
+    if shared_people(conn) {
+        for e in ends.iter_mut().filter(|e| e.accounts.is_none()) {
+            e.accounts = Some(String::new());
+        }
+    }
+    ends
+}
+
+/// Whether the system on `conn` keeps one list of people for all its 端 (`systems::People::Shared`).
+pub fn shared_people(conn: &Connection) -> bool {
+    conn.query_row("SELECT value FROM site_settings WHERE key = 'accounts'", [], |r| r.get::<_, String>(0)).is_ok_and(|v| v == "system")
 }
 
 /// The live 端 called `name` and the system it belongs to, in whichever system has it: an 端's name is one across
