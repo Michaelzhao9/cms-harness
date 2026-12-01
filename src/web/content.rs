@@ -23,7 +23,7 @@ const DELETE_NOTE: &str = "后台手动删除";
 pub(super) const CSRF_FAIL: &str = "表单已失效，请刷新页面后再试。";
 const STALE: &str = "这条记录在你打开之后被改过：请刷新页面看到最新内容后再改。你填的内容还在下面。";
 
-type Params = Vec<(String, String)>;
+pub(super) type Params = Vec<(String, String)>;
 
 /// How a handler ends.
 pub(super) enum Out {
@@ -111,12 +111,12 @@ pub(crate) fn said_error(user: &AdminUser, params: &[(String, String)]) -> Optio
     (!text.is_empty() && get("said") == said_to(user, text)).then(|| text.chars().take(600).collect())
 }
 
-fn param<'a>(params: &'a Params, key: &str) -> &'a str {
+pub(super) fn param<'a>(params: &'a Params, key: &str) -> &'a str {
     params.iter().rev().find(|(k, _)| k == key).map_or("", |(_, v)| v.as_str())
 }
 
 /// `?a=1&b=2` from the non-empty pairs, percent-encoded; empty when there are none.
-fn query_string(pairs: &[(&str, &str)]) -> String {
+pub(super) fn query_string(pairs: &[(&str, &str)]) -> String {
     let enc = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
     let parts: Vec<String> = pairs.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect();
     if parts.is_empty() { String::new() } else { format!("?{}", parts.join("&")) }

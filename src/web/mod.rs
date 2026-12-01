@@ -9,6 +9,7 @@ pub mod admin;
 pub mod canvas;
 pub mod chat;
 pub mod content;
+pub mod rows;
 pub mod func;
 pub mod gzip;
 pub mod session;
@@ -107,6 +108,10 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/assistant", get(assistant::site_show).post(assistant::site_save))
         .route("/admin/r/{id}", get(content::record).post(content::save).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
         .route("/admin/r/{id}/delete", post(content::delete))
+        .route("/admin/d/{table}", get(rows::list).post(rows::add).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
+        .route("/admin/d/{table}/{key}", get(rows::row).post(rows::save).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
+        .route("/admin/d/{table}/{key}/delete", post(rows::delete))
+        .route("/admin/d/{table}/{key}/undo/{id}", post(rows::undo))
         .route("/admin/r/{id}/discard", post(content::discard))
         .route("/admin/r/{id}/translation/{lang}", post(content::save_translation))
         .route("/admin/media", get(content::media_library).post(content::upload).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
@@ -445,6 +450,8 @@ fn scoped_page(sys: &crate::System, user: &session::AdminUser, method: &Method, 
         ["c", name] | ["c", name, "new" | "export.csv" | "import"] => reach.collection(name),
         ["v", name] => reach.view(&conn, name),
         ["r", id, ..] => id.parse().is_ok_and(|id| reach.record(&conn, id)),
+        // The system's own data is the system's, an editor's to change too (`app_rows` checks they reach it).
+        ["d", ..] => true,
         // From here on, an admin's. A surface of theirs has its People page; whom it shows them is the page's to
         // keep (`people::Desk`).
         _ if !builds => false,

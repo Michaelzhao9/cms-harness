@@ -7,6 +7,7 @@ pub mod check;
 pub mod query;
 pub mod api;
 pub mod appdata;
+pub mod appforms;
 pub mod media;
 pub mod attach;
 pub mod tools;

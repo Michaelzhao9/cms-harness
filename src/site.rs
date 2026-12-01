@@ -126,6 +126,9 @@ pub fn check_file_within(path: &str, content: &str, max_text: usize) -> Result<(
     if path == crate::appdata::ROUTES {
         crate::appdata::parse_routes(content)?;
     }
+    if path == crate::appforms::FORMS {
+        crate::appforms::parse(content)?;
+    }
     if crate::func::is_fn_path(path) && !matches!(ext(path), "js" | "mjs" | "ts") {
         return Err(format!("站点文件“{path}”不能放在 _fn 文件夹里：那里只放服务器端的函数（.js 或 .ts），页面和样式放在别处。"));
     }

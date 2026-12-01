@@ -146,6 +146,9 @@ fn within(conn: &Connection, reach: &Reach, name: &str, args: &Value) -> Checked
             Some(id) if !reach.release(conn, id) => one("release_id", None, &id.to_string(), absent(conn, "releases", "")),
             _ => vec![],
         }),
+        // The system's own data is the system's, not one 端's: whoever works on the system changes its rows, an
+        // editor too (`tools::dispatch` checks they reach it).
+        "app_rows" => Ok(vec![]),
         // From here on, what an admin has inside their surfaces.
         _ if !builds => Err(()),
         // A file made or replaced: only in their own folders, and said the same of any other place.
@@ -267,10 +270,10 @@ pub(super) fn call(app: &App, sys: &crate::System, conn: &Connection, actor: &Ac
 
 /// Whether an actor with surfaces of their own has this tool at all: what the assistant is offered.
 pub fn has(actor: &Actor, name: &str) -> bool {
-    const CONTENT: [&str; 28] = [
+    const CONTENT: [&str; 29] = [
         "list_collections", "get_collection", "create_record", "update_record", "delete_record", "get_record", "query_records", "change_records", "aggregate_records", "search",
         "set_translation", "translation_status", "list_pending", "publish", "list_versions", "restore_version", "discard_draft", "list_views", "list_ends", "list_site_files",
-        "get_site_file", "check_page", "upload_media", "schedule_publish", "list_schedules", "cancel_schedule", "list_releases", "undo_release",
+        "get_site_file", "check_page", "upload_media", "schedule_publish", "list_schedules", "cancel_schedule", "list_releases", "undo_release", "app_rows",
     ];
     const BUILDING: [&str; 18] = [
         "write_site_file", "edit_site_file", "delete_site_file", "run_function", "function_log", "create_collection", "update_collection", "delete_collection", "set_view",

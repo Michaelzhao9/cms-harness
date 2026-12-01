@@ -275,6 +275,7 @@ fn system_structure(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch(crate::routines::SCHEMA)?;
     conn.execute_batch(crate::hand::SCHEMA)?;
     conn.execute_batch(crate::assistant::SCHEMA)?;
+    conn.execute_batch(crate::appforms::SCHEMA)?;
     // Secrets saved sealed, each in a column of its own (as `ledger_structure` says).
     for (table, column) in [("hooks", "url_sealed"), ("hooks", "secret_sealed")] {
         if !conn.has_column(table, column)? {
