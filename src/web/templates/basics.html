@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}{{ end.title if end.name else ("网站"|t) }} · {{ "基本信息"|t }}{% endblock %}
+{% block main %}
+{%- import "icons.html" as i %}
+{%- set status = {"draft": "草稿", "changed": "有改动", "deleting": "待删除", "published": "已发布"} %}
+{%- set st = "changed" if (end.pending and end.status == "published") else end.status %}
+{%- set mine = can_build and end.name and end.status != "deleting" %}
+<div class="page env basics">
+<p class="cfg-of">{{ i.icon("gear", 15) }}{{ end.title if end.name else ("网站"|t) }} · {{ "配置"|t }}</p>
+<h1>{{ "基本信息"|t }}</h1>
+{% if error %}<p class="note bad" role="alert">{{ error|t }}</p>{% endif %}
+{% if done %}<p class="note good" role="status">{{ "已经改好了，是草稿：发布以后才上线。"|t }}</p>{% endif %}
+
+<section aria-label="{{ '网址'|t }}">
+<ul class="went">
+<li><span class="grow"><span class="name">{{ "网址"|t }}</span><span class="by"><code>{{ end.url or end.path }}</code></span></span><span class="kind{% if st != 'published' %} pending{% endif %}">{{ status[st]|t }}</span></li>
+<li><span class="grow"><span class="name">{{ "文件"|t }}</span><span class="by">{{ end.files }} {{ "file" if lang == "en" and end.files == 1 else ("个文件"|t) }}</span></span>{% if end.status != "deleting" %}<a class="txt" href="/admin/env/fit?end={{ end.name }}">{{ "适配情况"|t }}</a>{% endif %}</li>
+{% if not mine -%}
+<li><span class="grow"><span class="name">{{ "名字"|t }}</span><span class="by">{{ end.title }}</span></span>{% if not end.name %}<a class="txt" href="/admin/settings">{{ "在设置里改"|t }}</a>{% endif %}</li>
+<li><span class="grow"><span class="name">{{ "谁能进"|t }}</span><span class="by">{% if end.enter == "public" %}{{ "所有人都能进"|t }}{% elif end.enter == "members" %}{{ "登录的会员才能进"|t }}{% else %}{{ "符合条件的会员才能进："|t }}<span class="mono">{{ end.enter }}</span>{% endif %}</span></span></li>
+{%- endif %}
+</ul>
+</section>
+{% if mine -%}
+
+<section aria-label="{{ '名字'|t }}">
+<form class="fields" method="post" action="/admin/env/end">
+<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="name" value="{{ end.name }}">
+<div class="fd"><label class="lb" for="b-title">{{ "名字"|t }}</label><input class="in" id="b-title" name="title" value="{{ end.title }}" maxlength="40" required autocomplete="off"></div>
+<fieldset class="pick"><legend class="lb">{{ "谁能进"|t }}</legend>
+<label class="check"><input type="radio" name="enter" value="public"{% if end.enter == "public" %} checked{% endif %}>{{ "所有人"|t }}</label>
+<label class="check"><input type="radio" name="enter" value="members"{% if end.enter == "members" %} checked{% endif %}>{{ "登录的会员"|t }}</label>
+{% if end.enter not in ["public", "members"] -%}
+<label class="check"><input type="radio" name="enter" value="keep" checked>{{ "符合条件的会员"|t }}</label>
+<p class="hint">{{ "条件是在对话里定的，要改也在对话里说。现在的条件："|t }}<span class="mono">{{ end.enter }}</span></p>
+{%- endif %}
+</fieldset>
+<div class="actions"><button type="submit" class="btn">{{ "保存"|t }}</button></div>
+</form>
+</section>
+
+<section aria-labelledby="b-del">
+<h2 id="b-del">{{ "删除这个端"|t }}</h2>
+<p class="by">{{ "它的网页和文件会一起删掉，账号和数据留着。删除先是草稿：发布以后才生效。"|t }}</p>
+<form method="post" action="/admin/env/end/{{ end.name }}/delete">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button type="submit" class="btn2 bad">{{ "删除这个端"|t }}</button>
+</form>
+</section>
+{%- endif %}
+</div>
+{% endblock %}

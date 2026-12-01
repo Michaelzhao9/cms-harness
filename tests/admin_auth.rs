@@ -284,7 +284,7 @@ async fn a_planted_cookie_with_the_same_name_does_not_log_the_admin_out() {
 async fn admin_pages_are_not_kept_by_the_browser() {
     let app = app();
     let (cookie, _) = admin_session(&app, "builder").await;
-    for page in ["/admin", "/admin/settings", "/admin/env"] {
+    for page in ["/admin", "/admin/settings", "/admin/timers", "/admin/basics"] {
         let (status, h, _) = get_with(&app, page, Some(&cookie)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         assert!(h[header::CACHE_CONTROL].to_str().unwrap().contains("no-store"), "{page}: drafts, members and the form token stay out of the history");

@@ -402,8 +402,9 @@ async fn the_site_alone_is_a_surface_too_with_its_content_folded_under_it() {
     let rest = &page[page.find(">还没用上的内容<").expect("the last section")..];
     assert!(rest.contains("href=\"/admin/c/products\"") && !rest.contains("/admin/c/news"), "{rest}");
     assert!(!page.contains(">内容与表单<"), "the old flat list is gone: {page}");
-    // With one surface there is nothing to choose between: no list heading, no Environment page.
-    assert!(!page.contains("data-ends") && !page.contains("href=\"/admin/env\""), "{page}");
+    // With one surface the heading is there for its plus alone (this admin may make another); the page that
+    // listed everything at once is gone.
+    assert!(page.contains("data-ends") && page.contains("href=\"/admin/new/end\"") && !page.contains("href=\"/admin/env\""), "{page}");
     // Folded by the admin, it stays folded, and comes open for the page it holds.
     assert_eq!(post_form_with(&app, "/admin/prefs", Some(&b), &[("end", ""), ("fold", "closed")], &[("x-hc-fetch", "1")]).await.0, StatusCode::NO_CONTENT);
     assert!(!get_with(&app, "/admin/settings", Some(&b.0)).await.2.contains("data-end=\"\" open"));

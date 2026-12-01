@@ -68,7 +68,17 @@ fn field(name: &str, title: &str, kind: &str, options: &str) -> Result<Value, St
     Ok(f)
 }
 
-/// `POST /admin/env/end`: makes a surface, or changes one (`name` given). A title, an address and who may enter.
+/// Where a surface's basics are: the site's at `/admin/basics`, another's under its name.
+fn basics_of(end: &str) -> String {
+    if end.is_empty() { "/admin/basics".to_string() } else { format!("/admin/e/{end}/basics") }
+}
+
+/// The pages a plus in the sidebar opens.
+const NEW_END: &str = "/admin/new/end";
+const NEW_CONTENT: &str = "/admin/new/content";
+
+/// `POST /admin/env/end`: makes a surface, or changes one (`name` given). A title, an address and who may enter
+/// (`keep`, for one that exists: as it is, which is how a surface with a condition at its door is renamed).
 pub async fn end_save(State(app): State<Shared>, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     let posted = match content::checked(&user, req).await {
         Ok(p) => p,
@@ -76,19 +86,22 @@ pub async fn end_save(State(app): State<Shared>, Extension(user): Extension<Admi
     };
     blocking(move || {
         let enter = posted.one("enter");
+        let existing = posted.one("name").trim();
+        // What went wrong is said on the page the form was on: the surface's own, or the one that makes one.
+        let named_well = !existing.is_empty() && existing.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let back = if named_well { basics_of(existing) } else { NEW_END.to_string() };
         let title = match named(posted.one("title"), "给这个端起个名字，比如 老师端。") {
             Ok(t) => t,
-            Err(e) => return Ok(failed(&user, "/admin/env", &e)),
+            Err(e) => return Ok(failed(&user, &back, &e)),
         };
-        if !matches!(enter, "public" | "members") {
-            return Ok(failed(&user, "/admin/env", "选一下谁能进：所有人，或者登录的会员。"));
+        if !matches!(enter, "public" | "members") && !(enter == "keep" && named_well) {
+            return Ok(failed(&user, &back, "选一下谁能进：所有人，或者登录的会员。"));
         }
-        let existing = posted.one("name").trim();
         let name = if existing.is_empty() {
             let address = posted.one("address").trim();
             let plain = address.trim_matches('/').chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
             if !address.is_empty() && (!plain || slug(address).is_none()) {
-                return Ok(failed(&user, "/admin/env", "网址只能用英文字母、数字和下划线，以字母开头，比如 teacher。也可以留空，由系统来定。"));
+                return Ok(failed(&user, &back, "网址只能用英文字母、数字和下划线，以字母开头，比如 teacher。也可以留空，由系统来定。"));
             }
             let ends = crate::ends::load(&app.conn(), true);
             name_for(if address.is_empty() { title } else { address }, 'e', &|n| ends.iter().any(|e| e.name == n))
@@ -98,12 +111,16 @@ pub async fn end_save(State(app): State<Shared>, Extension(user): Extension<Admi
         // A surface only members may enter needs member accounts: turned on with it, said in the same breath.
         if enter == "members" && !crate::members::login_enabled(&app.conn(), true) {
             if let Err(e) = content::tool(&app, &user, "set_member_login", json!({ "enabled": true, "note": NOTE })) {
-                return Ok(failed(&user, "/admin/env", &e));
+                return Ok(failed(&user, &back, &e));
             }
         }
-        match content::tool(&app, &user, "set_end", json!({ "name": name, "title": title, "enter": enter, "note": NOTE })) {
-            Ok(_) => Ok(Out::Go("/admin/env?done=end".into())),
-            Err(e) => Ok(failed(&user, "/admin/env", &e)),
+        let mut args = json!({ "name": name, "title": title, "note": NOTE });
+        if enter != "keep" {
+            args["enter"] = json!(enter);
+        }
+        match content::tool(&app, &user, "set_end", args) {
+            Ok(_) => Ok(Out::Go(format!("{}?done=1", basics_of(&name)))),
+            Err(e) => Ok(failed(&user, &back, &e)),
         }
     })
     .await
@@ -118,11 +135,47 @@ pub async fn end_delete(State(app): State<Shared>, Extension(user): Extension<Ad
     blocking(move || {
         let _ = posted;
         match content::tool(&app, &user, "delete_end", json!({ "name": name, "note": NOTE })) {
-            Ok(_) => Ok(Out::Go("/admin/env?done=end".into())),
-            Err(e) => Ok(failed(&user, "/admin/env", &e)),
+            // One that is live waits for a publish, and its page says so; one that was only drafted is gone.
+            Ok(_) if crate::ends::load(&app.conn(), false).iter().any(|e| e.name == name) => Ok(Out::Go(format!("{}?done=1", basics_of(&name)))),
+            Ok(_) => Ok(Out::Go("/admin".into())),
+            Err(e) => Ok(failed(&user, &basics_of(&name), &e)),
         }
     })
     .await
+}
+
+/// `GET /admin/new/end` and `/admin/new/content`: the forms that make a surface (three things, or a project
+/// handed over as a zip) and a kind of content, for whoever may build.
+pub async fn new_page(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(what): Path<String>, Query(q): Query<Vec<(String, String)>>) -> Response {
+    blocking(move || {
+        if !matches!(what.as_str(), "end" | "content") || !user.actor().can(crate::auth::Scope::Structure) {
+            return Err(Out::Fail(StatusCode::NOT_FOUND, "没有这个页面。".into()));
+        }
+        let ctx = json!({ "what": what, "error": content::said_error(&user, &q) });
+        Ok(Out::Page(StatusCode::OK, "new.html", content::shell(&app, &user, &format!("new:{what}"), ctx)))
+    })
+    .await
+}
+
+/// A surface's basics: what it is called, who may enter, where it is, and its removal.
+fn basics_page(app: &crate::App, user: &AdminUser, end: &str, q: &[(String, String)]) -> Result<Out, Out> {
+    let found = {
+        let conn = app.conn();
+        super::admin::ends_of(&conn, &app.name(&conn, true), &|n| crate::ends::url(app, &conn, n)).into_iter().find(|e| e["name"] == end)
+    };
+    let this = found.ok_or_else(|| Out::Fail(StatusCode::NOT_FOUND, "没有这个端。".into()))?;
+    let ctx = json!({ "end": this, "can_build": user.actor().can(crate::auth::Scope::Structure), "error": content::said_error(user, q), "done": q.iter().any(|(k, _)| k == "done") });
+    Ok(Out::Page(StatusCode::OK, "basics.html", content::shell(app, user, &format!("a:{end}"), ctx)))
+}
+
+/// `GET /admin/e/<end>/basics`.
+pub async fn basics(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(end): Path<String>, Query(q): Query<Vec<(String, String)>>) -> Response {
+    blocking(move || basics_page(&app, &user, &end, &q)).await
+}
+
+/// `GET /admin/basics`: the site's.
+pub async fn basics_site(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Query<Vec<(String, String)>>) -> Response {
+    blocking(move || basics_page(&app, &user, "", &q)).await
 }
 
 /// `POST /admin/env/collection`: makes a kind of content from its name and its fields (`ft` title, `fk` kind,
@@ -135,7 +188,7 @@ pub async fn collection_new(State(app): State<Shared>, Extension(user): Extensio
     blocking(move || {
         let title = match named(posted.one("title"), "给这种内容起个名字，比如 报名表。") {
             Ok(t) => t,
-            Err(e) => return Ok(failed(&user, "/admin/env", &e)),
+            Err(e) => return Ok(failed(&user, NEW_CONTENT, &e)),
         };
         let many = |k: &str| posted.fields.get(k).cloned().unwrap_or_default();
         let (titles, kinds, options) = (many("ft"), many("fk"), many("fo"));
@@ -146,13 +199,13 @@ pub async fn collection_new(State(app): State<Shared>, Extension(user): Extensio
             }
             let ft = match named(ft, "") {
                 Ok(t) => t,
-                Err(e) => return Ok(failed(&user, "/admin/env", &e)),
+                Err(e) => return Ok(failed(&user, NEW_CONTENT, &e)),
             };
             let taken = |n: &str| fields.iter().any(|f| f["name"] == n);
             let name = name_for(ft, 'f', &taken);
             match field(&name, ft, kinds.get(i).map_or("text", String::as_str), options.get(i).map_or("", String::as_str)) {
                 Ok(f) => fields.push(f),
-                Err(e) => return Ok(failed(&user, "/admin/env", &e)),
+                Err(e) => return Ok(failed(&user, NEW_CONTENT, &e)),
             }
         }
         if fields.is_empty() {
@@ -164,7 +217,7 @@ pub async fn collection_new(State(app): State<Shared>, Extension(user): Extensio
         };
         match content::tool(&app, &user, "create_collection", json!({ "name": name, "title": title, "fields": fields, "note": NOTE })) {
             Ok(_) => Ok(Out::Go(format!("/admin/c/{name}"))),
-            Err(e) => Ok(failed(&user, "/admin/env", &e)),
+            Err(e) => Ok(failed(&user, NEW_CONTENT, &e)),
         }
     })
     .await
@@ -184,7 +237,7 @@ pub async fn field_add(State(app): State<Shared>, Extension(user): Extension<Adm
         };
         let def = match crate::changes::effective_def(&app.conn(), &name) {
             Ok(d) => d,
-            Err(e) => return Ok(failed(&user, "/admin/env", &e)),
+            Err(e) => return Ok(failed(&user, &back, &e)),
         };
         let f = match field(&name_for(title, 'f', &|n| def.field(n).is_some()), title, posted.one("kind"), posted.one("options")) {
             Ok(f) => f,

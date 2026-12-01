@@ -518,12 +518,12 @@ async fn post_multipart(app: &Shared, path: &str, cookie: &str, parts: &[(&str, 
 }
 
 #[tokio::test]
-async fn a_builder_hands_a_project_over_on_the_environment_page_and_sees_how_it_fits() {
+async fn a_builder_hands_a_project_over_on_the_new_surface_page_and_sees_how_it_fits() {
     let app = app();
     let s = admin_session(&app, "builder").await;
-    let (_, _, env) = get_with(&app, "/admin/env", Some(&s.0)).await;
-    assert!(env.contains("action=\"/admin/env/wrap\"") && env.contains("enctype=\"multipart/form-data\""), "the hand-over form is on the page");
-    assert!(env.contains("href=\"/admin/env/fit?end=\""), "the site itself can be checked too");
+    let (_, _, new) = get_with(&app, "/admin/new/end", Some(&s.0)).await;
+    assert!(new.contains("action=\"/admin/env/wrap\"") && new.contains("enctype=\"multipart/form-data\""), "the hand-over form is on the page");
+    assert!(get_with(&app, "/admin/basics", Some(&s.0)).await.2.contains("href=\"/admin/env/fit?end=\""), "the site itself can be checked too");
 
     let zip = zip_of(&[
         ("proj/src/main.ts", b"export {}"),
@@ -547,9 +547,9 @@ async fn a_builder_hands_a_project_over_on_the_environment_page_and_sees_how_it_
     // able to put words into the chat box.
     assert!(page.contains("name=\"text\" value=\"") && page.contains("check_end") && !page.contains("ask="), "one click hands the rest to the chat: {page}");
 
-    // The same picture later, from the list of surface.
-    let (_, _, env) = get_with(&app, "/admin/env", Some(&s.0)).await;
-    assert!(env.contains("href=\"/admin/env/fit?end=shop\""), "{env}");
+    // The same picture later, from the surface's own page.
+    let (_, _, basics) = get_with(&app, "/admin/e/shop/basics", Some(&s.0)).await;
+    assert!(basics.contains("href=\"/admin/env/fit?end=shop\""), "{basics}");
     let (status, _, fit) = get_with(&app, "/admin/env/fit?end=shop", Some(&s.0)).await;
     let fit = fit.replace("&#x2f;", "/");
     assert_eq!(status, StatusCode::OK);
@@ -567,8 +567,7 @@ async fn a_builder_hands_a_project_over_on_the_environment_page_and_sees_how_it_
 async fn an_editor_sees_the_check_but_cannot_hand_a_project_over() {
     let app = app();
     let s = admin_session(&app, "editor").await;
-    let (_, _, env) = get_with(&app, "/admin/env", Some(&s.0)).await;
-    assert!(!env.contains("/admin/env/wrap"), "{env}");
+    assert_eq!(get_with(&app, "/admin/new/end", Some(&s.0)).await.0, StatusCode::NOT_FOUND, "no page to make a surface on");
     let zip = zip_of(&[("index.html", b"<h1>hi</h1>")]);
     let (status, _) = post_multipart(&app, "/admin/env/wrap", &s.0, &[("csrf", None, s.1.as_bytes()), ("end", None, b"shop"), ("title", None, b"Shop"), ("file", Some("p.zip"), &zip)]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -592,9 +591,12 @@ async fn the_fit_page_is_in_english_for_an_admin_who_reads_english() {
     assert!(page.contains("<html lang=\"en\">"));
     let left: Vec<String> = page.replace("测试站", "").replace("语言 / Language", "").replace(">中文<", "><").split(['<', '>', '"']).filter(|piece| piece.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))).map(String::from).collect();
     assert_eq!(left, Vec::<String>::new(), "the fit page still shows Chinese");
-    let (_, _, env) = get_with(&app, "/admin/env", Some(&s.0)).await;
-    let left: Vec<String> = env.replace("测试站", "").replace("语言 / Language", "").replace(">中文<", "><").split(['<', '>', '"']).filter(|piece| piece.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))).map(String::from).collect();
-    assert_eq!(left, Vec::<String>::new(), "the environment page still shows Chinese");
+    for path in ["/admin/new/end", "/admin/new/content", "/admin/e/shop/basics", "/admin/basics"] {
+        let (status, _, page) = get_with(&app, path, Some(&s.0)).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let left: Vec<String> = page.replace("测试站", "").replace("语言 / Language", "").replace(">中文<", "><").split(['<', '>', '"']).filter(|piece| piece.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))).map(String::from).collect();
+        assert_eq!(left, Vec::<String>::new(), "{path} still shows Chinese");
+    }
 }
 
 #[test]

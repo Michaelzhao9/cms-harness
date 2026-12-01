@@ -56,22 +56,31 @@ async fn a_surface_keeps_its_configuration_in_a_folder_after_its_content() {
 }
 
 #[tokio::test]
-async fn a_surface_with_nothing_to_set_up_has_no_folder() {
+async fn a_surface_with_nothing_to_set_up_has_only_its_basics_in_the_folder() {
     let app = app();
     let b = builder();
     ok(&app, &b, "set_end", json!({ "name": "blog", "title": "博客", "note": "n" }));
     ok(&app, &b, "create_collection", json!({ "name": "posts", "title": "文章", "note": "n", "fields": [{ "name": "title", "title": "标题", "type": "text" }] }));
     ok(&app, &b, "write_site_file", json!({ "path": "blog/index.html", "content": "{% for p in collection('posts') %}{{ p.title }}{% endfor %}", "note": "n" }));
     let (cookie, _) = admin_session(&app, "builder").await;
+    // The folder of the blog as the nav of a page draws it.
+    let folder = |page: &str| {
+        let from = page.find("<details class=\"group config\" data-end=\"blog\"").expect("the blog's Configuration folder");
+        page[from..from + page[from..].find("</details>").unwrap()].to_string()
+    };
+    // Its name, its door and its removal are a page of the folder; its content is not in it.
     let (_, _, page) = get_with(&app, "/admin/settings", Some(&cookie)).await;
-    assert!(page.contains("/admin/c/posts") && !page.contains("class=\"group config\""), "{page}");
-    // Marking it is all it takes, and unmarking puts it back with the content.
+    assert!(folder(&page).contains("href=\"/admin/e/blog/basics\"") && !folder(&page).contains("/admin/c/posts") && page.contains("/admin/c/posts"), "{page}");
+    // The page it names comes with the folder open around it.
+    let (_, _, basics) = get_with(&app, "/admin/e/blog/basics", Some(&cookie)).await;
+    assert!(folder(&basics).contains("data-part=\"cfg\" open") && folder(&basics).contains("href=\"/admin/e/blog/basics\" aria-current=\"page\""), "{basics}");
+    // Marking a collection is all it takes to put it there, and unmarking puts it back with the content.
     ok(&app, &b, "update_collection", json!({ "name": "posts", "config": true, "note": "n" }));
     let (_, _, page) = get_with(&app, "/admin/settings", Some(&cookie)).await;
-    assert!(page.contains("<details class=\"group config\" data-end=\"blog\""), "{page}");
+    assert!(folder(&page).contains("/admin/c/posts"), "{page}");
     ok(&app, &b, "update_collection", json!({ "name": "posts", "config": false, "note": "n" }));
     let (_, _, page) = get_with(&app, "/admin/settings", Some(&cookie)).await;
-    assert!(!page.contains("class=\"group config\""), "{page}");
+    assert!(!folder(&page).contains("/admin/c/posts"), "{page}");
 }
 
 #[tokio::test]

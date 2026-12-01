@@ -259,7 +259,7 @@ async fn the_back_office_shows_them_their_surface_as_if_there_were_no_other() {
     assert_eq!(status, StatusCode::OK);
     let nav = &page[page.find("<nav class=\"nav\"").unwrap()..page.find("</nav>").unwrap()];
     assert!(nav.contains("老师端") && nav.contains("/admin/c/grades") && nav.contains("/admin/c/lessons"), "{nav}");
-    for hidden in ["学生端", "student", "homework", "作业", "salaries", "工资", "news", "新闻", "还没用上的内容", "/admin/env", "素材库", "data-ends"] {
+    for hidden in ["学生端", "student", "homework", "作业", "salaries", "工资", "news", "新闻", "还没用上的内容", "/admin/env", "/admin/new/", "/admin/timers", "基本信息", "素材库", "data-ends"] {
         assert!(!nav.contains(hidden), "{hidden} in {nav}");
     }
 
@@ -268,7 +268,7 @@ async fn the_back_office_shows_them_their_surface_as_if_there_were_no_other() {
         assert_eq!(get_with(&app, path, Some(&s.0)).await.0, StatusCode::OK, "{path}");
     }
     let nowhere = get_with(&app, "/admin/c/nothing_at_all", Some(&s.0)).await;
-    for path in ["/admin/c/homework", "/admin/c/salaries", "/admin/c/news", &format!("/admin/r/{homework}"), "/admin/r/999999", "/admin/env", "/admin/members", "/admin/media", "/admin/tools", "/admin/hand", "/admin/source", "/admin/navlinks", "/admin/c/homework/export.csv"] {
+    for path in ["/admin/c/homework", "/admin/c/salaries", "/admin/c/news", &format!("/admin/r/{homework}"), "/admin/r/999999", "/admin/env", "/admin/timers", "/admin/new/end", "/admin/new/content", "/admin/basics", "/admin/e/teacher/basics", "/admin/members", "/admin/media", "/admin/tools", "/admin/hand", "/admin/source", "/admin/navlinks", "/admin/c/homework/export.csv"] {
         let got = get_with(&app, path, Some(&s.0)).await;
         assert_eq!((got.0, got.2.as_str()), (nowhere.0, nowhere.2.as_str()), "{path}");
     }
