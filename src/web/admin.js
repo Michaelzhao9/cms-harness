@@ -666,7 +666,9 @@ function toast(title, text, failed, withChanges, link = null) {
     a.textContent = link.label;
     acts.append(a);
   }
+  // The chat is beside the page already: no button to open it.
   const openChat = document.createElement('button');
+  openChat.hidden = mode() === 'docked';
   openChat.type = 'button';
   openChat.className = 'btn2';
   openChat.textContent = tr('打开对话', 'Open chat');
@@ -1287,7 +1289,7 @@ if (cbar && frame) {
       canvasSave('/admin/canvas/text', { src: m.src, tag: csel.tag, text: m.text, was: typeof m.was === 'string' ? m.was : '', pieces })
         .then((out) => {
           // A text the page shows from a record was changed there: say where, as a draft.
-          if (out.record) toast(tr('改好了', 'Changed'), tr(`改在了「${out.record.collection}」的「${out.record.field}」里，是草稿。`, `Changed in ${out.record.collection}, ${out.record.field}: a draft.`), false, true);
+          if (out.record) toast(tr('改好了', 'Changed'), tr(`改在了「${out.record.collection}」的「${out.record.field}」里，是草稿。`, `Changed in ${out.record.collection}, ${out.record.field}: a draft.`), false, false, { href: `/admin/r/${out.record.id}`, label: tr('打开这条', 'Open it') });
           // New line breaks move the positions after them: the preview has to catch up.
           if (out.reload) reloadFrames();
         })

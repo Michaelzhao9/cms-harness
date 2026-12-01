@@ -1,6 +1,7 @@
 {#- What was changed by hand on the drafts, newest first: a fragment the workbench puts into its panel. -#}
 {%- set kinds = {"style": "改了样式", "text": "改了文字", "link": "改了链接", "remove": "删除了元素", "duplicate": "复制了一份", "earlier": "往前移了一位", "later": "往后移了一位", "add": "添加了元素", "record": "改了内容", "image": "换了图片", "page": "新建了网页", "nav": "在导航里加了链接", "file": "改了源码", "chat": "助手改的"} %}
 {%- set props = {"color": "文字颜色", "background-color": "背景颜色", "border-color": "边框颜色", "font-size": "字号", "font-weight": "粗细", "font-style": "斜体", "text-decoration-line": "下划线", "text-align": "对齐", "line-height": "行高", "letter-spacing": "字距", "border-radius": "圆角", "border-width": "边框", "padding": "内边距", "opacity": "不透明度", "box-shadow": "阴影", "translate": "位置", "width": "宽", "height": "高", "z-index": "层级", "display": "隐藏"} %}
+{%- set els = {"h1": "标题", "h2": "标题", "h3": "标题", "h4": "标题", "h5": "标题", "h6": "标题", "p": "段落", "a": "链接", "button": "按钮", "img": "图片", "li": "列表项", "ul": "列表", "ol": "列表", "nav": "导航", "header": "页头", "footer": "页脚", "section": "区块", "div": "区块", "span": "文字", "label": "文字", "strong": "文字", "em": "文字", "b": "文字", "i": "文字", "small": "文字", "figure": "图片", "video": "视频", "table": "表格", "form": "表单", "input": "输入框", "textarea": "输入框"} %}
 {%- set tiers = {"desktop": "电脑", "tablet": "平板", "mobile": "手机"} %}
 {%- set added = {"text": "文字", "rect": "矩形", "circle": "圆形", "line": "线", "button": "按钮", "image": "图片"} %}
 {% if not entries -%}
@@ -12,7 +13,7 @@
 <li class="hand-row">
 <button type="button" class="hand-what"{% if w.src %} data-hand-src="{{ w.src }}"{% endif %}{% if w.path %} data-hand-page="{{ w.path }}"{% endif %}>
 <span class="hand-kind">{{ kinds[w.kind]|default("手动改动")|t }}{% if w.kind == "add" and w.added %} · {{ added[w.added]|default(w.added)|t }}{% endif %}</span>
-{% if w.el %}<span class="hand-el"><code>{{ w.el.tag }}</code>{% if w.el.text %} “{{ w.el.text }}”{% endif %}</span>{% endif %}
+{% if w.el %}<span class="hand-el"><span class="hand-tag">{{ els[w.el.tag]|default("元素")|t }}</span>{% if w.el.text %} “{{ w.el.text }}”{% endif %}</span>{% endif %}
 {% if w.kind == "style" -%}
 {% for c in w.changes %}<span class="hand-diff">{{ props[c.prop]|default(c.prop)|t }}{% if c.tier != "all" %}（{{ tiers[c.tier]|default(c.tier)|t }}）{% endif %}：<s>{{ c.old if c.old is not none else ("原样"|t) }}</s> → <b>{{ c.new if c.new is not none else ("原样"|t) }}</b></span>
 {% endfor -%}
@@ -30,7 +31,7 @@
 {%- elif w.kind == "record" -%}
 <span class="hand-diff">{{ w.label }} → <b>{{ w.new }}</b></span>
 {%- endif %}
-<span class="hand-by"><time datetime="{{ e.at|replace(' ', 'T') }}Z" data-utc>{{ e.at }} UTC</time> · {{ e.actor }}</span>
+<span class="hand-by"><time datetime="{{ e.at|replace(' ', 'T') }}Z" data-utc>{{ e.at }} UTC</time> · {{ e.actor|who|t }}</span>
 </button>
 {% if can_edit -%}
 {% if e.undo -%}

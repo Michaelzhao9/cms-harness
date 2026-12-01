@@ -309,7 +309,7 @@ against requests built as the platform documents them.
 - Members are a separate table with separate sessions (`hc_member`, `HttpOnly`, `SameSite=Lax`). A member session grants
   nothing in the admin or the API's write tools.
 - **Each surface has its own accounts.** An account belongs to the surface it was made on (`members.surface`;
-  `""` is the site): it signs in from that surface's pages only (another surface's account reads as an email
+  `""` is the site), and its name is unique on that surface only (`members_account`): it signs in from that surface's pages only (another surface's account reads as an email
   nobody has), and on any other surface's pages, functions, `members/me`, uploads and content requests it is a
   visitor. Which surface a request is about is the page's own address for pages and functions, and the page it
   was sent from (`Referer`, on this server) for the JSON API; an app with no page says `end` when it signs in. A

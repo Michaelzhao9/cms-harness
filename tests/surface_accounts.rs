@@ -141,6 +141,9 @@ async fn each_people_page_holds_its_own_surfaces_accounts() {
     // The search finds by name or account.
     let (_, _, found) = get_with(&app, "/admin/e/shop/people?q=lin", Some(&cookie)).await;
     assert!(found.contains("xiaolin") && !found.contains("laozhou"), "{found}");
+    // A tag's count shows its people alone.
+    let (_, _, tagged) = get_with(&app, "/admin/e/shop/people?tag=%E5%BA%97%E5%91%98", Some(&cookie)).await;
+    assert!(tagged.contains("laozhou") && !tagged.contains("xiaolin") && tagged.contains("aria-current"), "{tagged}");
 }
 
 #[tokio::test]
@@ -153,4 +156,48 @@ async fn an_older_environments_accounts_go_where_their_tags_say() {
     cms_harness::ends::sort_old_members(&conn).unwrap();
     let ends: Vec<(String, String)> = conn.prepare("SELECT email, surface FROM members ORDER BY id").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
     assert_eq!(ends, vec![("visitor@example.com".into(), "".into()), ("laozhou".into(), "shop".into())]);
+}
+
+#[tokio::test]
+async fn an_account_name_is_unique_on_its_surface_only() {
+    let app = app();
+    setup(&app);
+    let b = builder();
+    // The site and the shop may each have a `laozhou`; one surface may not have two.
+    ok(&app, &b, "create_member", json!({ "email": "laozhou", "password": "abc12345", "name": "网站的周", "note": "n" }));
+    let again = err(&app, &b, "create_member", json!({ "email": "laozhou", "password": "abc12345", "end": "shop", "note": "n" }));
+    assert!(again.contains("已经有人用了"), "{again}");
+    assert!(sign_in(&app, "/", "laozhou").await.is_ok() && sign_in(&app, "/shop/", "laozhou").await.is_ok());
+}
+
+#[test]
+fn an_older_database_keeps_its_accounts_and_sessions_when_names_go_per_surface() {
+    let app = app();
+    let conn = app.conn();
+    // As an older version made the table: the name unique everywhere, in the table itself.
+    let old = if conn.engine() == cms_harness::db::Engine::Postgres {
+        "DROP INDEX members_account; ALTER TABLE members ADD CONSTRAINT members_email_key UNIQUE(email);"
+    } else {
+        "PRAGMA foreign_keys = OFF;
+         CREATE TABLE old(id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','disabled')), created_at TEXT NOT NULL DEFAULT (datetime('now')), last_login TEXT, data TEXT NOT NULL DEFAULT '{}', surface TEXT NOT NULL DEFAULT '');
+         DROP TABLE members; ALTER TABLE old RENAME TO members;
+         PRAGMA foreign_keys = ON;"
+    };
+    conn.execute_batch(old).unwrap();
+    conn.execute_batch(
+        "INSERT INTO members(email, password_hash, surface) VALUES ('laozhou', 'x', 'shop');
+         INSERT INTO member_sessions(token_hash, member_id, expires_at) SELECT 't', id, datetime('now', '+1 day') FROM members WHERE email = 'laozhou';",
+    )
+    .unwrap();
+    let id: i64 = conn.query_row("SELECT id FROM members WHERE email = 'laozhou'", [], |r| r.get(0)).unwrap();
+    cms_harness::members::one_name_per_surface(&conn).unwrap();
+    let sessions: i64 = conn.query_row("SELECT count(*) FROM member_sessions WHERE member_id = ?1", [id], |r| r.get(0)).unwrap();
+    assert_eq!(sessions, 1, "the account's session is still there");
+    conn.execute_batch("INSERT INTO members(email, password_hash, surface) VALUES ('laozhou', 'y', '')").unwrap();
+    assert!(conn.execute_batch("INSERT INTO members(email, password_hash, surface) VALUES ('laozhou', 'z', 'shop')").is_err());
+    // Numbers are not given twice: the next comes after the last there was.
+    let next: i64 = conn.query_row("SELECT max(id) FROM members", [], |r| r.get(0)).unwrap();
+    assert!(next > id);
+    // Run again, it changes nothing.
+    cms_harness::members::one_name_per_surface(&conn).unwrap();
 }

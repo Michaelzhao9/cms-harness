@@ -105,7 +105,8 @@ async fn a_two_step_tool_loop_updates_a_record_and_records_steps_and_a_change() 
     let c = idle(&app, &u.token_hash).await;
     assert_eq!(c.error, None);
     assert_eq!(c.steps.iter().map(|s| s.kind).collect::<Vec<_>>(), vec![StepKind::Read, StepKind::Write]);
-    assert_eq!(c.steps[1].label, format!("修改记录 #{id}"));
+    // Told by its number and what it is in.
+    assert_eq!(c.steps[1].label, format!("修改记录 #{id} · 新闻"));
     assert_eq!(c.changes.len(), 1);
     assert_eq!((c.changes[0].target.as_str(), c.changes[0].field.as_str()), (format!("record:{id}").as_str(), "title"));
     assert_eq!((c.changes[0].before.clone(), c.changes[0].after.clone()), (json!("旧标题"), json!("新标题")));

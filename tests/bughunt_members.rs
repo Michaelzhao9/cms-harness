@@ -179,7 +179,8 @@ async fn an_upgrade_leaves_every_account_signing_in_where_it_did() {
     ok(&old, &b, "create_member", json!({ "email": "wang@example.com", "password": "abc12345", "data": { "kind": "teacher" }, "note": "n" }));
     publish_all(&old);
     // As an older environment had them: one list of accounts for every surface, and no word of whose each is.
-    old.conn().execute_batch("ALTER TABLE members DROP COLUMN surface").unwrap();
+    // (The index that names the column goes first, or SQLite will not let the column go.)
+    old.conn().execute_batch("DROP INDEX IF EXISTS members_account; ALTER TABLE members DROP COLUMN surface").unwrap();
     let app = app_on(another_server(&old).expect("a database a second server can open"));
     drop(old);
 

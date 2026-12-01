@@ -1182,6 +1182,23 @@ struct Turn<'a> {
 /// A step's input as the admin reads it: a collection by what people call it, not by its name in the database
 /// (`shop_areas` is the builder's word, the title is the owner's). One that has no title yet keeps its name.
 async fn in_words(app: &Shared, tool: &str, input: &Value) -> Value {
+    // A record is told by its number and what it is in: "#7 · 门店设置".
+    if matches!(tool, "get_record" | "update_record" | "delete_record") {
+        let Some(id) = input["id"].as_i64() else { return input.clone() };
+        let a = app.clone();
+        let title = tokio::task::spawn_blocking(move || {
+            let sql = "SELECT json_extract(coalesce(c.draft, c.published), '$.title') FROM records r JOIN collections c ON c.name = r.collection WHERE r.id = ?1";
+            a.read().query_row(sql, [id], |r| r.get::<_, Option<String>>(0)).ok().flatten()
+        })
+        .await
+        .ok()
+        .flatten();
+        let mut said = input.clone();
+        if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
+            said["id"] = json!(format!("{id} · {title}"));
+        }
+        return said;
+    }
     let key = match tool {
         "query_records" | "aggregate_records" | "create_record" | "change_records" => "collection",
         "get_collection" | "update_collection" | "delete_collection" => "name",

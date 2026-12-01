@@ -256,7 +256,8 @@ fn word(text: &str) -> Option<&'static str> {
 /// The request this conversation is waiting on a person for, if any.
 fn waiting_request(app: &Shared, key: &str) -> Option<i64> {
     let asked = app.chat.get(key).cards.iter().rev().find_map(|c| if let Card::Request { id, .. } = c { Some(*id) } else { None })?;
-    let conn = app.read();
+    // Reading a request lapses those nobody decided on in time: a write, so the writer's connection.
+    let conn = app.conn();
     crate::requests::get(&conn, asked).ok().flatten().filter(|r| r.status == "pending").map(|r| r.id)
 }
 

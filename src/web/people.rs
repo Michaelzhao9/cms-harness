@@ -87,8 +87,9 @@ impl Desk {
     }
 }
 
-/// The surface's page, or 404 when there is none for this admin. `q`: what the search box holds.
-fn page(app: &App, user: &AdminUser, end: &str, q: &str, error: Option<String>, typed: Value) -> Result<Out, Out> {
+/// The surface's page, or 404 when there is none for this admin. `q`: what the search box holds; `tag`: the one
+/// tag whose people alone are shown ("" for all).
+fn page(app: &App, user: &AdminUser, end: &str, q: &str, tag: &str, error: Option<String>, typed: Value) -> Result<Out, Out> {
     let Some(desk) = Desk::at(app, user, end) else { return Err(Out::Fail(StatusCode::NOT_FOUND, NO_PAGE.into())) };
     let (members, total) = desk.members(app, q).map_err(internal)?;
     let tags = &desk.tags;
@@ -108,15 +109,26 @@ fn page(app: &App, user: &AdminUser, end: &str, q: &str, error: Option<String>, 
     // The first made comes first: a list people are added to reads top to bottom.
     rows.reverse();
     // How many carry each tag (those turned off are not counted): the page's first line.
-    let carrying = |t: &str| rows.iter().filter(|r| r["disabled"] == false && r["tags"].as_array().is_some_and(|a| a.iter().any(|x| x["name"] == t && x["on"] == true))).count();
+    let carries = |r: &Value, t: &str| r["tags"].as_array().is_some_and(|a| a.iter().any(|x| x["name"] == t && x["on"] == true));
+    let carrying = |t: &str| rows.iter().filter(|r| r["disabled"] == false && carries(r, t)).count();
+    let tally: Vec<Value> = tags.iter().map(|t| json!({ "name": t, "n": carrying(t), "on": t == tag })).collect();
+    let tag = if tags.iter().any(|t| t == tag) { tag } else { "" };
+    if !tag.is_empty() {
+        rows.retain(|r| carries(r, tag));
+    }
     let ctx = json!({
         "end": end,
         "here": here(end),
         "heading": desk.end["people_title"].as_str().unwrap_or("人员"),
         "of": desk.end["title"].as_str().unwrap_or(end),
         "tags_title": desk.end["tags_title"].as_str().unwrap_or("标签"),
-        "tally": tags.iter().map(|t| json!({ "name": t, "n": carrying(t) })).collect::<Vec<_>>(),
-        "summary": if total > SHOWN { format!("{total} 人，这里是最近的 {SHOWN} 人") } else { format!("{total} 人") },
+        "tally": tally,
+        "tag": tag,
+        "summary": match (tag.is_empty(), total > SHOWN) {
+            (false, _) => format!("{} 人", rows.len()),
+            (true, true) => format!("{total} 人，这里是最近的 {SHOWN} 人"),
+            (true, false) => format!("{total} 人"),
+        },
         "q": q,
         "tags": tags,
         "rows": rows,
@@ -132,14 +144,14 @@ type Asked = Query<HashMap<String, String>>;
 
 /// `GET /admin/e/<end>/people`.
 pub async fn list(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Path(end): Path<String>, Query(q): Asked) -> Response {
-    let q = q.get("q").cloned().unwrap_or_default();
-    blocking(move || page(&app, &user, &end, q.trim(), None, Value::Null)).await
+    let (tag, q) = (q.get("tag").cloned().unwrap_or_default(), q.get("q").cloned().unwrap_or_default());
+    blocking(move || page(&app, &user, &end, q.trim(), &tag, None, Value::Null)).await
 }
 
 /// `GET /admin/people`: the site's.
 pub async fn site_list(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Query(q): Asked) -> Response {
-    let q = q.get("q").cloned().unwrap_or_default();
-    blocking(move || page(&app, &user, "", q.trim(), None, Value::Null)).await
+    let (tag, q) = (q.get("tag").cloned().unwrap_or_default(), q.get("q").cloned().unwrap_or_default());
+    blocking(move || page(&app, &user, "", q.trim(), &tag, None, Value::Null)).await
 }
 
 /// A form's fields as posted: a name may come more than once (the tags ticked, an attribute's name and value).
@@ -161,7 +173,7 @@ async fn posted(app: Shared, user: AdminUser, end: String, f: Posted, act: impl 
             Ok(_) => Ok(Out::Go(here(&end))),
             Err(e) => {
                 let typed = json!({ "account": one(&f, "account"), "name": one(&f, "name"), "tags": f.iter().filter(|(k, _)| k == "tag").map(|(_, v)| v.clone()).collect::<Vec<_>>() });
-                page(&app, &user, &end, "", Some(e), typed).map(|out| match out {
+                page(&app, &user, &end, "", "", Some(e), typed).map(|out| match out {
                     Out::Page(_, name, ctx) => Out::Page(StatusCode::BAD_REQUEST, name, ctx),
                     other => other,
                 })

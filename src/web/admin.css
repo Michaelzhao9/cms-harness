@@ -506,6 +506,7 @@ figcaption code { padding: 0; background: none; font-size: 11px; color: var(--mu
 /* A surface's People page: one row to a person, their tags picked by a click, a new account folded at the foot. */
 .people { max-width: 860px; }
 .people section { margin-top: 10px; }
+.people > section:first-of-type { margin-top: 0; padding-top: 0; }
 .people h2 { font-size: 13px; font-weight: 500; color: var(--muted); }
 .people .set > summary > .icon { margin-left: auto; }
 .who { margin-top: 10px; }
@@ -879,6 +880,7 @@ body.signin { background: #efeff1; }
 .hand-what { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 9px 10px; border: 0; border-radius: 10px; background: transparent; color: var(--ink-2); font: inherit; font-size: 13px; line-height: 1.45; text-align: left; cursor: pointer; }
 .hand-kind { font-weight: 600; color: var(--ink); }
 .hand-el, .hand-diff, .hand-note { max-width: 100%; overflow-wrap: anywhere; }
+.hand-tag { margin-right: 2px; color: var(--muted); }
 .hand-el code, .hand-diff code { padding: 1px 5px; border-radius: 6px; background: rgba(16, 16, 24, .06); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 .hand-diff s { color: var(--ink-3); }
 .hand-diff b { font-weight: 600; color: var(--ink); }
@@ -967,8 +969,13 @@ body.signin { background: #efeff1; }
 .nav .config .sub .mk { margin-left: auto; }
 .nav .config .sub .mk ~ :is(.num, .fresh) { margin-left: 8px; }
 .tally { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 6px; padding: 0; list-style: none; }
-.tally li { display: flex; align-items: baseline; gap: 8px; padding: 10px 16px; border-radius: 12px; background: #fff; box-shadow: 0 0 0 1px var(--hair); font-size: 13px; color: var(--ink-2); }
+.tally a { display: flex; align-items: baseline; gap: 8px; padding: 10px 16px; border-radius: 12px; background: #fff; box-shadow: 0 0 0 1px var(--hair); font-size: 13px; color: var(--ink-2); text-decoration: none; transition: box-shadow var(--fast) ease, background-color var(--fast) ease, transform var(--fast) ease; }
+.tally a:hover { box-shadow: 0 0 0 1px var(--ink-3); }
+.tally a:active { transform: scale(.98); }
 .tally b { font-size: 20px; font-weight: 700; color: var(--ink); }
+/* The tag whose people alone are shown: pressed in, pressed again to show everyone. */
+.tally a[aria-current] { background: var(--ink); box-shadow: none; color: rgba(255, 255, 255, .72); }
+.tally a[aria-current] b { color: #fff; }
 
 /* ---- the finish: every control answers the hand the same way ----
    Hover says "this can be pressed", a press gives a little, the keyboard's ring is one ink line, and what is
@@ -1266,5 +1273,14 @@ html:not(.js) .js-only.copy { display: none; }
   .head .btn, .head .btn2, .head .menu > summary { height: 36px; }
   .editor { padding: 18px; }
   .who li { padding: 12px 0; }
-  .tally li { padding: 8px 12px; }
+  .tally a { padding: 8px 12px; }
+  /* A phone: whether a row is published shows by its name, not in a column off the screen. */
+  .table .st { display: none; }
+  /* A few columns fit the screen; many still scroll, each cell one line. */
+  .table { min-width: 0; }
+  .table td { white-space: nowrap; max-width: 14em; overflow: hidden; text-overflow: ellipsis; }
+  .table :is(.st-changed, .st-deleting, .st-draft) { display: inline-block; width: 7px; height: 7px; margin-left: 8px; vertical-align: middle; border-radius: 2px; background: var(--mark); }
+  .table .st-draft { background: none; box-shadow: inset 0 0 0 1.5px var(--ink-2); border-radius: 999px; }
+  .table .st-deleting { background: var(--bad); }
 }
+@media (min-width: 861px) { .table :is(.st-changed, .st-deleting, .st-draft) { display: none; } }

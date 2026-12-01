@@ -49,9 +49,9 @@
 {% endif -%}
 {% if version == "draft" -%}
 <details class="menu hand js-only" data-menu data-hand>
-<summary class="ib wide" aria-label="{{ '手动改动：看每一处改了什么，可以单独撤销'|t }}">{{ i.icon("pencil-simple", 16) }}<span class="n" data-hand-n{% if not hand %} hidden{% endif %}>{{ hand }}</span></summary>
+<summary class="ib wide" aria-label="{{ '改动：看每一处改了什么，可以单独撤销'|t }}">{{ i.icon("pencil-simple", 16) }}<span class="n" data-hand-n{% if not hand %} hidden{% endif %}>{{ hand }}</span></summary>
 <div class="pop hand-pop" aria-live="polite">
-<p class="hand-head">{{ "手动改动"|t }}<span>{{ "发布之前，每一处都能单独撤销"|t }}</span></p>
+<p class="hand-head">{{ "改动"|t }}<span>{{ "发布之前，每一处都能单独撤销"|t }}</span></p>
 <div data-hand-list></div>
 </div>
 </details>
