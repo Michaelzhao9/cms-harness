@@ -27,9 +27,11 @@ p { margin: 0; }
 form.stack { display: flex; flex-direction: column; gap: 16px; margin: 24px 0 20px; }
 form.stack label { display: flex; flex-direction: column; gap: 6px; font-size: 14px; font-weight: 500; color: var(--soft); }
 form.stack input { font: inherit; height: 46px; padding: 0 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--ink); }
+/* The press and the hover keep the admin's pace and curve (its --fast and --ease), written out: this page cannot read them. */
 .btn { font: inherit; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 46px; padding: 0 20px; border: 0; border-radius: 10px;
-  background: var(--ink); color: var(--bg); text-decoration: none; cursor: pointer; transition: transform .2s, opacity .2s; }
+  background: var(--ink); color: var(--bg); text-decoration: none; cursor: pointer; transition: transform .14s cubic-bezier(.23, 1, .32, 1), opacity .14s ease; }
 .btn:hover { opacity: .88; } .btn:active { transform: scale(.98); }
+@media (prefers-reduced-motion: reduce) { .btn { transition: opacity .14s ease; } .btn:active { transform: none; } }
 .error { margin: 0; padding: 10px 12px; border-radius: 10px; background: color-mix(in srgb, var(--bad) 10%, transparent); color: var(--bad); font-size: 14px; }
 @media (max-width: 640px) {
   .wrap { padding: 0 20px; } .lang { top: 14px; right: 14px; }

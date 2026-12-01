@@ -740,9 +740,9 @@ body.signin { background: #efeff1; }
 .signin-form input:focus-visible { outline: none; border-color: var(--ink); box-shadow: 0 0 0 4px rgba(29, 29, 31, .08); }
 .signin-error { margin: 0; padding: 10px 12px; border-radius: 10px; background: #fdeceb; color: var(--bad); font-size: 13px; font-weight: 500; }
 .signin-form button { height: 46px; margin-top: 6px; border-radius: 10px; background: var(--ink); color: #fff; font-weight: 500;
-  transition: transform .2s var(--ease), background .2s var(--ease); }
+  transition: transform var(--fast) var(--ease), background-color var(--fast) ease; }
 .signin-form button:hover { background: #000; }
-.signin-form button:active { transform: scale(.985); }
+.signin-form button:active { transform: scale(.98); }
 .signin-note { font-size: 13px; line-height: 1.6; color: var(--muted); }
 .signin-foot { font-size: 12px; color: var(--ink-3); text-align: center; }
 ::selection { background: color-mix(in srgb, var(--mark) 38%, #fff); }
@@ -760,10 +760,10 @@ body.signin { background: #efeff1; }
 .art-pic { display: block; flex-grow: 1; min-height: 60px; margin: 4px 0; border-radius: 10px;
   background: linear-gradient(135deg, color-mix(in srgb, var(--mark) 30%, #fff), color-mix(in srgb, var(--mark) 8%, #fff)); }
 .art-dot { position: absolute; top: -13px; left: -13px; width: 30px; height: 30px; border-radius: 999px; background: var(--mark);
-  box-shadow: 0 0 0 5px #fff, 0 6px 14px -4px rgba(16, 16, 24, .3); animation: art-dot .6s cubic-bezier(.3, 1.5, .5, 1) .95s both; }
+  box-shadow: 0 0 0 5px #fff, 0 6px 14px -4px rgba(16, 16, 24, .3); animation: art-dot .4s var(--ease) .95s both; }
 .art-line { font-size: 22px; line-height: 1.35; font-weight: 600; letter-spacing: -.02em; text-align: center; color: var(--ink); text-wrap: balance; }
 @keyframes art-in { from { opacity: 0; transform: translateY(28px); filter: blur(8px); } to { opacity: 1; transform: none; filter: none; } }
-@keyframes art-dot { from { opacity: 0; transform: scale(.5); } to { transform: scale(1); } }
+@keyframes art-dot { from { opacity: 0; transform: scale(.9); } to { transform: scale(1); } }
 @media (prefers-reduced-motion: reduce) { .art-draft, .art-dot { animation: none; } }
 @media (max-width: 900px) { .signin-grid { grid-template-columns: 1fr; padding: 0; } .signin-art { display: none; }
   .signin-form { border-radius: 0; box-shadow: none; padding: 20px 20px 24px; min-height: 100vh; } .signin-head h1 { font-size: 26px; } }
@@ -1155,7 +1155,7 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
 }
 @media (prefers-reduced-motion: reduce) {
   :is(.btn, .btn2, .ib, .txt, .tagpick, .radio, .tabs a, .nav .item, .nav .sub, .menu .pop a, .set > summary, .swatch, .seg button, .in, .table tbody tr) { transition: none; }
-  :is(.btn, .btn2, .ib, .tagpick, .swatch, input, .pen-btn, .pt, .mini-btn, .cb, .hand-undo, .cpop button, .halt, .send, .navigator button, .navigator .take, .chip button, .fcard .x, .reply .copy, .pubbed a):active { transform: none; }
+  :is(.btn, .btn2, .ib, .tagpick, .swatch, input, .pen-btn, .pt, .mini-btn, .cb, .hand-undo, .cpop button, .halt, .send, .navigator button, .navigator .take, .chip button, .fcard .x, .reply .copy, .pubbed a, .signin-form button):active { transform: none; }
   .nav summary > .icon, .steps summary .icon, .navburger .icon { transition: none; }
 }
 
