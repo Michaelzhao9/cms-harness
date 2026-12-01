@@ -89,6 +89,9 @@
 {% elif n.note %}<p class="by bad">{{ n.note|t }}</p>
 {% else %}<p class="by">{{ "这次连接已经结束。"|t }}</p>{% endif %}
 </div>
+{% elif card.kind == "system" %}
+<div class="consent done"><p class="q">{{ "这次对话换到了系统"|t }}「{{ card.title }}」</p>
+<a class="btn2" href="/admin?system={{ card.name }}">{{ "打开这个系统"|t }}</a></div>
 {% else %}
 <div class="consent done"><p class="q">{{ "已直接发布"|t }}{{ "，依据："|t }}{{ card.basis|t }}</p>
 <ul class="went">{% for l in card.lines %}<li><a class="txt" href="{{ l.href|safe }}">{% for x in l.crumb %}{% if not loop.first %} · {% endif %}{{ x|t }}{% endfor %}</a></li>{% endfor %}</ul>

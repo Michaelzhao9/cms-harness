@@ -812,7 +812,8 @@ async fn site_bundle(State(app): State<Shared>, Query(p): Params, headers: Heade
     let param = |k: &str| p.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
     let replace = matches!(param("replace").as_str(), "1" | "true");
     let hand = matches!(param("replace_hand_edits").as_str(), "1" | "true");
-    let args = json!({ "zip_base64": base64::engine::general_purpose::STANDARD.encode(&body), "note": param("note"), "replace": replace, "replace_hand_edits": hand });
+    let system = Some(param("system")).filter(|s| !s.is_empty());
+    let args = json!({ "system": system, "zip_base64": base64::engine::general_purpose::STANDARD.encode(&body), "note": param("note"), "replace": replace, "replace_hand_edits": hand });
     match run_tool(&app, actor, "upload_site_bundle".into(), args).await {
         Ok(result) => Json(json!({ "ok": true, "result": result })).into_response(),
         Err(e) => error_response(StatusCode::BAD_REQUEST, e),
@@ -830,7 +831,7 @@ async fn wrap_project(State(app): State<Shared>, Query(p): Params, headers: Head
     let param = |k: &str| p.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     let yes = |k: &str| matches!(param(k).as_deref(), Some("1" | "true"));
     let args = json!({
-        "end": param("end").unwrap_or_default(), "title": param("title"), "note": param("note").unwrap_or_default(),
+        "system": param("system"), "end": param("end").unwrap_or_default(), "title": param("title"), "note": param("note").unwrap_or_default(),
         "zip_base64": base64::engine::general_purpose::STANDARD.encode(&body), "replace": yes("replace"), "replace_hand_edits": yes("replace_hand_edits"),
     });
     match run_tool(&app, actor, "wrap_project".into(), args).await {

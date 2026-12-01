@@ -387,9 +387,10 @@ async fn guarded(app: Shared, mut req: Request, next: Next, browser: crate::i18n
                     return (lang, (StatusCode::NOT_FOUND, "没有这个页面。").into_response());
                 }
             }
-            // Picked by the address: kept for the pages after, and a conversation about another system ends.
+            // Picked by the address: kept for the pages after, and a conversation about another system ends (one the
+            // chat itself moved here, `switch_system`, goes on).
             let switched = named.is_some() && crate::auth::cookie_value(req.headers(), SYSTEM_COOKIE).as_deref() != Some(sys.name.as_str());
-            if switched && !app.chat.version(&user.token_hash).2 {
+            if switched && !app.chat.version(&user.token_hash).2 && app.chat.get(&user.token_hash).system != sys.name {
                 crate::chat::reset(&app, &user.token_hash);
             }
             let secure = req.extensions().get::<Address>().is_some_and(Address::secure);

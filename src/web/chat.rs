@@ -116,6 +116,7 @@ fn cards_view(app: &Office, cards: &[crate::chat::Card]) -> Vec<Value> {
                 match card {
                     crate::chat::Card::Request { targets, .. } | crate::chat::Card::Published { targets, .. } => v["targets"] = json!(crate::changes::describe(&conn, targets)),
                     crate::chat::Card::Connect { app: kind, admin } => v["now"] = super::channels::card(app, *admin, kind),
+                    crate::chat::Card::System { .. } => {}
                 }
                 v
             })

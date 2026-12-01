@@ -1988,3 +1988,10 @@ AI 助理	AI assistant
 系统	System
 只备份这个系统	Back up this system only
 只恢复这个系统，别的系统不动	Restore this system only; the others stay as they are
+查看所有系统	Listing systems
+新建系统 {}	Creating system {}
+删除系统 {}	Deleting system {}
+把系统 {} 换到 {}	Moving system {} to {}
+换到系统 {}	Switching to system {}
+这次对话换到了系统	This conversation moved to system
+打开这个系统	Open this system

@@ -397,6 +397,7 @@ fn outcome(before: (usize, usize, usize), c: &chat::Conversation) -> Vec<Outgoin
                 text: format!("已经发布 {} 处改动（依据：{basis}）。回复「撤回」可以撤回这次发布。", targets.len()),
                 buttons: vec![("撤回这次发布".into(), format!("undo:{release}"))],
             }),
+            Card::System { name, title } => out.push(Outgoing { text: format!("这次对话换到了系统「{title}」（{name}）：接下来说的都在它里面做。"), buttons: vec![] }),
             // A connect card is never made in a chat app's own conversation.
             Card::Published { .. } | Card::Connect { .. } => {}
         }

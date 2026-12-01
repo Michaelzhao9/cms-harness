@@ -611,3 +611,37 @@ fn an_end_that_is_only_an_api_has_no_home_page_to_miss() {
     ok(&app, &builder(), "set_end", json!({ "name": "empty", "title": "空", "note": "x" }));
     assert!(has(&ok(&app, &reader(), "check_end", json!({ "end": "empty" })), "entry", "index.html"));
 }
+
+// ---- into a system other than site ----
+
+/// A project goes into the system named: by the tools API, by the raw-zip address and by the new-surface page of
+/// that system. Nothing of it lands in `site`.
+#[tokio::test]
+async fn a_project_is_taken_into_another_system() {
+    let app = app();
+    let s = admin_session(&app, "builder").await;
+    ok(&app, &builder(), "create_system", json!({ "name": "shop", "title": "小店", "note": "x" }));
+    let in_sys = |sys: &str, path: &str| cms_harness::tools::call(&app, &reader(), "get_site_file", json!({ "system": sys, "path": path })).is_ok();
+    let key = key(&app, &[Scope::Read, Scope::Structure]);
+    // The tools API.
+    let mut a = args("one", Some("一"), &[("index.html", b"<h1>one</h1>")]);
+    a["system"] = json!("shop");
+    let (status, out) = post_json(&app, "/api/v1/tools/wrap_project", Some(&key), a).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    // The raw zip.
+    let req = Request::post("/api/v1/ends/wrap?system=shop&end=two&title=%E4%BA%8C&note=wrap")
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(header::AUTHORIZATION, format!("Bearer {key}"))
+        .body(axum::body::Body::from(zip_of(&[("index.html", b"<h1>two</h1>")])))
+        .unwrap();
+    let resp = cms_harness::api::router(app.clone()).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    // The new-surface page of system shop.
+    let zip = zip_of(&[("index.html", b"<h1>three</h1>")]);
+    let (status, page) = post_multipart(&app, "/admin/env/wrap?system=shop", &s.0, &[("csrf", None, s.1.as_bytes()), ("end", None, b"three"), ("title", None, "三".as_bytes()), ("file", Some("p.zip"), &zip)]).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    for end in ["one", "two", "three"] {
+        let path = format!("{end}/index.html");
+        assert!(in_sys("shop", &path) && !in_sys("site", &path), "{end}");
+    }
+}
