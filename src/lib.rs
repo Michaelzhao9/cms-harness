@@ -42,6 +42,7 @@ pub mod canvas;
 pub mod export;
 pub mod feed;
 pub mod func;
+pub mod calls;
 pub mod hand;
 pub mod hooks;
 pub mod i18n;

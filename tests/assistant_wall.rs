@@ -6,7 +6,7 @@ use axum::http::{Request, StatusCode};
 use cms_harness::assistant::tools::{self, Kind};
 use cms_harness::func::Call;
 use cms_harness::site::Mode;
-use cms_harness::web::func::{as_member, rehearse_as};
+use cms_harness::calls::{as_member, rehearse_as};
 use common::assistant::*;
 use common::*;
 use serde_json::json;
