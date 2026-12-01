@@ -229,6 +229,15 @@ pub(super) struct SetMemberTags {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct MoveMember {
+    pub(super) id: i64,
+    /// The surface it goes to; site for the site itself.
+    pub(super) end: String,
+    pub(super) note: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct SetMemberStatus {
     pub(super) id: i64,
     /// active or disabled

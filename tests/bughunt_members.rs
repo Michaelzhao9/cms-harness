@@ -164,7 +164,7 @@ async fn on_its_own_subdomain_a_surfaces_account_is_itself_on_the_json_api() {
 }
 
 #[tokio::test]
-async fn an_upgrade_leaves_every_account_signing_in_where_it_did() {
+async fn an_upgrade_gives_a_surface_its_people_where_its_tags_tell_them_and_shuts_nobody_out() {
     // A database a second connection can open: the upgrade is a newer server opening it.
     let old = pooled_app();
     let b = builder();
@@ -181,12 +181,19 @@ async fn an_upgrade_leaves_every_account_signing_in_where_it_did() {
     // As an older environment had them: one list of accounts for every surface, and no word of whose each is.
     // (The index that names the column goes first, or SQLite will not let the column go.)
     old.conn().execute_batch("DROP INDEX IF EXISTS members_account; ALTER TABLE members DROP COLUMN surface").unwrap();
+    // The first server is kept to the end: on Postgres a test's database is gone when the connection that
+    // made it closes (`Connection::open_scratch`).
     let app = app_on(another_server(&old).expect("a database a second server can open"));
-    drop(old);
 
-    // Everyone signs in from the site and from a surface, as they did.
-    for account in ["visitor@example.com", "laozhou", "wang@example.com"] {
-        for from in ["/", "/shop/", "/teacher/"] {
+    // The shop's man, told by the shop's tag, is the shop's now: he signs in there and nowhere else.
+    sign_in(&app, "/shop/", "laozhou").await.unwrap();
+    for from in ["/", "/teacher/"] {
+        assert!(sign_in(&app, from, "laozhou").await.is_err(), "laozhou from {from}");
+    }
+    // The teachers' surface has no tags to tell its people by: it goes on taking the site's list, so the site's
+    // people sign in from the site and from there, as they did.
+    for account in ["visitor@example.com", "wang@example.com"] {
+        for from in ["/", "/teacher/"] {
             sign_in(&app, from, account).await.unwrap_or_else(|e| panic!("{account} from {from}: {e}"));
         }
     }
@@ -194,22 +201,23 @@ async fn an_upgrade_leaves_every_account_signing_in_where_it_did() {
         let app = app.clone();
         async move { ask(&app, Request::get(path), &browser(path, Some(&cookie)), None).await }
     };
-    // And is let in where the doors let them in before: the shop takes anyone signed in, the teachers' only a teacher.
     let (zhou, wang) = (sign_in(&app, "/shop/", "laozhou").await.unwrap(), sign_in(&app, "/teacher/", "wang@example.com").await.unwrap());
-    assert!(page("/", zhou.clone()).await.2.contains("who:laozhou@"));
-    assert!(page("/shop/", zhou.clone()).await.2.contains("who:laozhou@"));
-    assert!(page("/shop/", wang.clone()).await.2.contains("who:wang@example.com@"));
-    assert!(page("/teacher/", wang).await.2.contains("who:wang@example.com@"));
-    assert_eq!(page("/teacher/", zhou).await.0, StatusCode::FORBIDDEN, "the door's condition is asked of them, as before");
-    // Nobody was moved, each surface that was there goes on taking the one list, and nothing waits to be published.
-    let people = ok(&app, &reader(), "list_members", json!({ "end": "site" }));
-    assert_eq!(people["total"], 3, "{people}");
+    assert!(page("/shop/", zhou.clone()).await.2.contains("who:laozhou@shop"));
+    assert!(page("/", zhou).await.2.contains("who:nobody"));
+    assert!(page("/teacher/", wang.clone()).await.2.contains("who:wang@example.com@"), "the door's condition is asked of them, as before");
+    assert!(page("/shop/", wang).await.0.is_redirection(), "the site's account is nobody on the shop");
+    // Where each one is now, and nothing waits to be published.
+    assert_eq!(ok(&app, &reader(), "list_members", json!({ "end": "site" }))["total"], 2);
+    assert_eq!(ok(&app, &reader(), "list_members", json!({ "end": "shop" }))["total"], 1);
     let ends = ok(&app, &reader(), "list_ends", json!({}));
-    for e in &ends.as_array().unwrap()[1..] {
-        assert_eq!((&e["accounts"], &e["status"], &e["pending"]), (&json!(""), &json!("published"), &json!(false)), "{e}");
+    let end = |name: &str| ends.as_array().unwrap().iter().find(|e| e["name"] == name).cloned().unwrap();
+    for (name, accounts) in [("shop", Value::Null), ("teacher", json!(""))] {
+        let e = end(name);
+        assert_eq!((&e["accounts"], &e["status"], &e["pending"]), (&accounts, &json!("published"), &json!(false)), "{e}");
     }
     // A surface made from now on has accounts of its own.
     assert!(ok(&app, &b, "set_end", json!({ "name": "depot", "title": "仓库端", "note": "n" }))["accounts"].is_null());
+    drop(old);
 }
 
 #[tokio::test]

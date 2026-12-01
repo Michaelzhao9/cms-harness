@@ -184,12 +184,11 @@ fn structure(conn: &Connection) -> anyhow::Result<()> {
     if !conn.has_column("members", "data")? {
         conn.execute_batch("ALTER TABLE members ADD COLUMN data TEXT NOT NULL DEFAULT '{}'")?;
     }
-    // Each account is one surface's (`""`: the site's). An older environment had one list for every surface:
-    // its accounts are all the site's now, and each surface it has goes on taking them, so that everyone signs
-    // in exactly where they did (`ends::keep_one_list`). Nobody is moved.
+    // Each account is one surface's (`""`: the site's). An older environment had one list for every surface: it
+    // is split where its people can be told apart by their tags, and shared where not (`ends::split_old_list`).
     if !conn.has_column("members", "surface")? {
         conn.execute_batch("ALTER TABLE members ADD COLUMN surface TEXT NOT NULL DEFAULT ''")?;
-        crate::ends::keep_one_list(conn).map_err(|e| anyhow::anyhow!(e))?;
+        crate::ends::split_old_list(conn).map_err(|e| anyhow::anyhow!(e))?;
     }
     // Each record's version: raised whenever its live copy changes, by whatever changed it.
     if !conn.has_column("records", "version")? {

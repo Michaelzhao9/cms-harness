@@ -1063,6 +1063,7 @@ fn step_label(name: &str, input: &Value) -> String {
         "function_log" => "查看函数的运行记录".into(),
         "list_ends" => "查看所有端".into(),
         "set_member_data" => format!("给会员 #{} 设属性", s("id")),
+        "move_member" => format!("把会员 #{} 挪到 {}", s("id"), s("end")),
         "set_end" => format!("建立端 {}", s("name")),
         "delete_end" => format!("删除端 {}", s("name")),
         "list_timers" => "查看定时任务".into(),

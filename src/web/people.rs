@@ -49,6 +49,9 @@ struct Desk {
     /// The admin as the tools see them here: with the whole environment, since the members tools are the whole
     /// environment's. Which accounts the page may touch is decided here: this surface's own.
     as_whole: AdminUser,
+    /// Where an account here can be moved to: the other surfaces with accounts of their own that this admin looks
+    /// after, the site among them (`""`), each with its title.
+    targets: Vec<(String, String)>,
 }
 
 impl Desk {
@@ -67,7 +70,16 @@ impl Desk {
             }
         }?;
         let tags: Vec<String> = found["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(String::from)).collect();
-        Some(Desk { name: end.to_string(), end: found, tags, as_whole: AdminUser { ends: None, ..user.clone() } })
+        let targets = {
+            let conn = app.conn();
+            let mine = |name: &str| user.ends.as_ref().is_none_or(|m| m.iter().any(|x| x == name));
+            let site = crate::members::login_enabled(&conn, true).then(|| (String::new(), "网站".to_string()));
+            site.into_iter()
+                .chain(crate::ends::load(&conn, true).into_iter().filter(|e| e.accounts.is_none()).map(|e| (e.name, e.title)))
+                .filter(|(name, _)| name != end && mine(name))
+                .collect()
+        };
+        Some(Desk { name: end.to_string(), end: found, tags, as_whole: AdminUser { ends: None, ..user.clone() }, targets })
     }
 
     /// The surface's accounts, matching `q` when there is one: (those shown, how many there are).
@@ -132,6 +144,7 @@ fn page(app: &App, user: &AdminUser, end: &str, q: &str, tag: &str, error: Optio
         "q": q,
         "tags": tags,
         "rows": rows,
+        "targets": desk.targets.iter().map(|(name, title)| json!({ "name": name, "title": title })).collect::<Vec<_>>(),
         "error": error,
         "typed": typed,
         "min": crate::members::MIN_SET_PASSWORD,
@@ -214,6 +227,16 @@ fn password(app: &App, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String
     tool(app, &desk.as_whole, "set_member_password", json!({ "id": id, "password": one(f, "password"), "note": "后台换密码" }))
 }
 
+/// To another surface of this admin's (`to`; `""` is the site).
+fn move_to(app: &App, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
+    desk.member(app, id)?;
+    let to = one(f, "to");
+    if !desk.targets.iter().any(|(name, _)| name == to) {
+        return Err("不能挪到那里：那个端没有自己的账号，或者不归你管。".into());
+    }
+    tool(app, &desk.as_whole, "move_member", json!({ "id": id, "end": as_tool(to), "note": "后台把账号挪到别的端" }))
+}
+
 fn status(app: &App, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
     desk.member(app, id)?;
     let to = if one(f, "status") == "active" { "active" } else { "disabled" };
@@ -263,6 +286,7 @@ async fn doing(app: Shared, user: AdminUser, end: String, id: i64, what: String,
         "password" => password,
         "status" => status,
         "data" => data,
+        "move" => move_to,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     posted(app, user, end, f, move |app, desk, f| step(app, desk, id, f)).await

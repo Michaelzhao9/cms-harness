@@ -1806,3 +1806,11 @@ QQ 没有收下这条消息（{}：{}）。	QQ did not take this message ({}: {}
 输入框	Input
 元素	Element
 接入的 AI「{}」	Connected AI “{}”
+移到…	Move to…
+挪到哪个端	Which surface
+编号、属性和名下的内容都跟着走；他要在那个端重新登录。	Its number, attributes and what it owns go with it; they sign in again there.
+挪过去	Move
+不能挪到那里：那个端没有自己的账号，或者不归你管。	It cannot go there: that surface has no accounts of its own, or is not yours.
+那里已经有叫 {} 的账号了，换个名字再挪。	There is already an account called {} there: rename it first.
+把会员 #{} 挪到 {}	Move member #{} to {}
+后台把账号挪到别的端	Moved an account to another surface in the admin

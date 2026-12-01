@@ -88,41 +88,40 @@ pub fn signup_at(conn: &Connection, next: &str, preview: bool) -> bool {
     signup_among(conn, &accounts_at(conn, crate::pages::safe_next(next).trim_start_matches('/'), preview), preview)
 }
 
-/// An older environment had one list of accounts for every surface. Each surface there is at the upgrade goes on
-/// taking that list, now the site's (`accounts: ""`), live and drafted alike, and no account is moved: everyone
-/// signs in where they did and is let in where the doors let them. Written straight into the option, not as a
-/// draft: it is how the site already works, and nothing of it waits to be published. A surface is given accounts
-/// of its own afterwards by whoever builds it (`set_end`'s `accounts`).
-pub fn keep_one_list(conn: &Connection) -> Result<(), String> {
-    for column in ["published", "draft"] {
-        let kept: Option<String> = conn.query_row(&format!("SELECT {column} FROM options WHERE key = ?1"), [KEY], |r| r.get(0)).optional().map_err(|e| e.to_string())?.flatten();
-        let Some(mut ends) = kept.and_then(|text| serde_json::from_str::<Vec<End>>(&text).ok()) else { continue };
-        for e in ends.iter_mut().filter(|e| e.accounts.is_none()) {
-            e.accounts = Some(String::new());
-        }
-        conn.execute(&format!("UPDATE options SET {column} = ?2 WHERE key = ?1"), crate::db::params![KEY, json!(ends).to_string()]).map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-/// An older environment's accounts, all in one list, put where they belong: an account carrying the tags of
-/// exactly one surface becomes that surface's; every other one stays the site's.
-pub fn sort_old_members(conn: &Connection) -> Result<(), String> {
+/// An older environment had one list of accounts for every surface. At the upgrade each surface gets accounts of
+/// its own wherever its people can be told apart: an account carrying the tags of exactly one surface becomes that
+/// surface's, its number, sessions and records with it. A surface with no tags to tell its people by, or whose
+/// tags some account carries together with another surface's (the same people use both, like teachers and
+/// students), goes on taking the site's list (`accounts: ""`), so nobody is shut out; its people can be moved
+/// later (`members::move_to`). Live and drafted alike, written straight into the option: it is how the site
+/// already works, and nothing of it waits to be published.
+pub fn split_old_list(conn: &Connection) -> Result<(), String> {
     let ends: Vec<End> = load(conn, false).into_iter().chain(load(conn, true)).collect();
-    if ends.iter().all(|e| e.tags.is_empty()) {
-        return Ok(());
-    }
     let rows: Vec<(i64, String)> = conn
         .prepare("SELECT id, data FROM members")
         .and_then(|mut q| q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|rows| rows.flatten().collect()))
         .map_err(|e| e.to_string())?;
+    let mut shared: std::collections::BTreeSet<String> = ends.iter().filter(|e| e.tags.is_empty()).map(|e| e.name.clone()).collect();
+    let mut owned: Vec<(i64, String)> = vec![];
     for (id, data) in rows {
         let tags = crate::members::tags_of(&serde_json::from_str(&data).unwrap_or(Value::Null));
-        let mut owners: Vec<&str> = ends.iter().filter(|e| e.tags.iter().any(|t| tags.contains(t))).map(|e| e.name.as_str()).collect();
-        owners.dedup();
-        if let [only] = owners.as_slice() {
-            conn.execute("UPDATE members SET surface = ?2 WHERE id = ?1", crate::db::params![id, only]).map_err(|e| e.to_string())?;
+        let owners: std::collections::BTreeSet<String> = ends.iter().filter(|e| e.tags.iter().any(|t| tags.contains(t))).map(|e| e.name.clone()).collect();
+        match owners.len() {
+            0 => {}
+            1 => owned.extend(owners.into_iter().map(|o| (id, o))),
+            _ => shared.extend(owners),
         }
+    }
+    for (id, owner) in owned.into_iter().filter(|(_, o)| !shared.contains(o)) {
+        conn.execute("UPDATE members SET surface = ?2 WHERE id = ?1", crate::db::params![id, owner]).map_err(|e| e.to_string())?;
+    }
+    for column in ["published", "draft"] {
+        let kept: Option<String> = conn.query_row(&format!("SELECT {column} FROM options WHERE key = ?1"), [KEY], |r| r.get(0)).optional().map_err(|e| e.to_string())?.flatten();
+        let Some(mut list) = kept.and_then(|text| serde_json::from_str::<Vec<End>>(&text).ok()) else { continue };
+        for e in list.iter_mut().filter(|e| e.accounts.is_none() && shared.contains(&e.name)) {
+            e.accounts = Some(String::new());
+        }
+        conn.execute(&format!("UPDATE options SET {column} = ?2 WHERE key = ?1"), crate::db::params![KEY, json!(list).to_string()]).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
