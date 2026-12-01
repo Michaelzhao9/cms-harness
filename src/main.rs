@@ -8,6 +8,7 @@
 //!   cms-harness restore <file.zip>                      replace the whole site with a backup (stop the server first)
 //!   cms-harness convert <source> [--replace]            copy everything from another database into this one
 //!   cms-harness export <dir>                            write the live site as static files (set HC_ORIGIN to its address)
+//!   cms-harness version                                 print the version that runs here
 //!
 //! Settings come from the environment: HC_PORT (4200), HC_DATA (data), HC_DB (<HC_DATA>/harness.db),
 //! HC_DATABASE_URL (postgres://user:password@host:port/database, instead of the SQLite file; an empty one takes
@@ -26,7 +27,7 @@
 
 use cms_harness::web::address;
 use cms_harness::db::Engine;
-use cms_harness::{api, auth, backup, changes, convert, store, App};
+use cms_harness::{api, auth, backup, changes, convert, store, upgrade, App};
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -40,7 +41,8 @@ const USAGE: &str = "用法：
   cms-harness restore <文件.zip>                       用备份替换整站（先停掉正在运行的服务）
   cms-harness convert <来源> [--replace]               把另一个数据库（postgres://… 或 SQLite 文件）的全部内容复制进现在用的数据库；
                                                        现在的数据库要是空的，--replace 则先另存一份再替换
-  cms-harness export <目录>                            把线上网站导出成静态文件（HC_ORIGIN 设成它要放的网址）";
+  cms-harness export <目录>                            把线上网站导出成静态文件（HC_ORIGIN 设成它要放的网址）
+  cms-harness version                                  打印在这里运行的版本";
 
 fn env(name: &str, default: &str) -> String {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| default.to_string())
@@ -58,7 +60,7 @@ fn main() -> ExitCode {
     let known = match args.first().map(String::as_str) {
         None => true,
         Some("admin" | "key" | "admin-origin" | "restore" | "export" | "convert") => args.len() >= 2,
-        Some("backup") => true,
+        Some("backup" | "version") => true,
         Some(_) => false,
     };
     if !known {
@@ -67,6 +69,19 @@ fn main() -> ExitCode {
     }
     let port = env("HC_PORT", "4200");
     let data = PathBuf::from(env("HC_DATA", "data"));
+    // Which version runs here is settled before anything of the environment is opened: the version the data
+    // folder names takes this process's place, and every command runs as it too (`upgrade`).
+    let trying = match upgrade::at_start(&data, args.is_empty()) {
+        Ok(trying) => trying,
+        Err(why) => {
+            eprintln!("{why}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if args.first().map(String::as_str) == Some("version") {
+        println!("{}", upgrade::me());
+        return ExitCode::SUCCESS;
+    }
     // The SQLite file, which is the database unless an address says Postgres. The address holds a password:
     // messages name the variable instead.
     let file = env("HC_DB", &data.join("harness.db").to_string_lossy());
@@ -106,12 +121,28 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => {
             eprintln!("无法打开数据库 {shown}：{e}");
+            // A version being switched to that cannot open the database hands back to the one before it.
+            if trying {
+                eprintln!("{}", upgrade::give_up(&data, &format!("打不开数据库：{e}")));
+            }
             return ExitCode::FAILURE;
         }
     };
 
     match args.first().map(String::as_str) {
-        None => serve(conn, data, port),
+        None => {
+            // ponytail: a version being switched to confirms as soon as the database has opened (its change of
+            // structure is guarded, `store::setup`). The check of every page goes before this with the rehearsal.
+            if trying {
+                if let Err(e) = upgrade::confirm(&data) {
+                    eprintln!("这个版本没有通过检查：{e}");
+                    drop(conn);
+                    eprintln!("{}", upgrade::give_up(&data, &e));
+                    return ExitCode::FAILURE;
+                }
+            }
+            serve(conn, data, port)
+        }
         Some("admin") => {
             let (Some(email), role) = (args.get(1), args.get(2).map(String::as_str).unwrap_or("builder")) else {
                 eprintln!("{USAGE}");

@@ -308,6 +308,124 @@ pub fn decide(data: &Path, me: &str, installed: &Installed, key: Option<&[u8]>, 
     Ok(Start::Go)
 }
 
+/// The installed program: this process, unless the one that ran it in its place handed on who that is.
+pub fn installed() -> Installed {
+    match (std::env::var_os("HC_INSTALLED_PATH"), std::env::var("HC_INSTALLED_VERSION")) {
+        (Some(path), Ok(version)) => Installed { path: path.into(), version, is_me: false },
+        _ => Installed { path: std::env::current_exe().unwrap_or_default(), version: me(), is_me: true },
+    }
+}
+
+/// Runs `program` in this process's place: the same process, arguments and environment, told who the
+/// installed program is (the installed program itself is told nothing, as its supervisor starts it).
+/// Returns only when it could not be run, with why.
+#[cfg(unix)]
+fn run(program: &Path, installed: &Installed) -> String {
+    use std::os::unix::process::CommandExt;
+    let mut command = std::process::Command::new(program);
+    command.args(std::env::args_os().skip(1));
+    if program == installed.path {
+        command.env_remove("HC_INSTALLED_PATH").env_remove("HC_INSTALLED_VERSION");
+    } else {
+        command.env("HC_INSTALLED_PATH", &installed.path).env("HC_INSTALLED_VERSION", &installed.version);
+    }
+    format!("没能换成 {} 运行：{}", program.display(), command.exec())
+}
+
+#[cfg(not(unix))]
+fn run(program: &Path, _: &Installed) -> String {
+    format!("这个系统上不能换成 {} 运行", program.display())
+}
+
+/// The first thing the program does, before it opens anything: runs the version the data folder names in
+/// this process's place, or goes on. Ok(true): this is the version being switched to, starting the server
+/// (a command run as that version beside the switch is no part of it). Err: do not start.
+pub fn at_start(data: &Path, serving: bool) -> Result<bool, String> {
+    let (me, installed, key) = (me(), installed(), key());
+    match decide(data, &me, &installed, key.as_deref(), serving) {
+        Ok(Start::Go) => Ok(false),
+        Ok(Start::Trying) => Ok(serving),
+        Ok(Start::Refuse(why)) => Err(why),
+        // ponytail: the file `decide` checked is run by its name, so whoever can write to the data folder
+        // between the two could still change it. Run the bytes that were checked (a descriptor, or a copy
+        // nobody else can write) if that gap has to close.
+        Ok(Start::Run(program)) => {
+            // Back here only when it could not be run (a data folder programs may not run from, say).
+            eprintln!("{}，仍以 {me} 运行。", run(&program, &installed));
+            match State::load(data) {
+                Ok(Some(state)) if below(&me, &state.floor) => Err(format!("这个数据库最低只能用 {}，这个程序是 {me}，所以没有启动。", state.floor.unwrap_or_default())),
+                _ => Ok(false),
+            }
+        }
+        // A state nobody can read stops no site: the installed program is what runs.
+        Err(e) => {
+            eprintln!("{e}：照常以 {me} 运行。");
+            Ok(false)
+        }
+    }
+}
+
+/// The version being switched to has passed its checks: it is the current version from here on.
+pub fn confirm(data: &Path) -> Result<(), String> {
+    let (me, key) = (me(), key());
+    if cfg!(debug_assertions) && std::env::var("HC_TEST_UPGRADE_FAIL").is_ok_and(|v| v == me) {
+        return Err("测试：这个版本故意不通过检查。".into());
+    }
+    let Some(mut state) = State::load(data)? else {
+        return Ok(());
+    };
+    if state.trying.as_deref() != Some(me.as_str()) {
+        return Ok(());
+    }
+    state.trying = None;
+    state.current = me.clone();
+    state.confirmed.retain(|v| v != &me);
+    state.confirmed.push(me.clone());
+    // The floor only rises: the database keeps what the newest version confirmed here made of it.
+    let back_to = kept(data, &me, key.as_deref()).ok().and_then(|n| n.back_to);
+    if let Some(back_to) = back_to.filter(|b| parse(b) > state.floor.as_deref().and_then(parse)) {
+        state.floor = Some(back_to);
+    }
+    state.save(data)?;
+    prune(data, &state);
+    Ok(())
+}
+
+/// The version being switched to cannot go on: why is written down, and the installed program runs in its
+/// place, which goes on to the current version by its own first steps (so a kept program is checked before
+/// it runs in one place only). Returns only when that could not be run, with why.
+pub fn give_up(data: &Path, reason: &str) -> String {
+    let (me, installed) = (me(), installed());
+    if let Ok(Some(mut state)) = State::load(data) {
+        if state.trying.as_deref() == Some(me.as_str()) {
+            state.trying = None;
+            state.bad.push(Bad { version: me, reason: reason.to_string(), at: now(), more: Map::new() });
+            if let Err(e) = state.save(data) {
+                eprintln!("{e}");
+            }
+        }
+    }
+    if installed.is_me {
+        return "这个程序就是装好的程序，没有别的可以换回去。".into();
+    }
+    run(&installed.path, &installed)
+}
+
+/// Leaves on disk the current version, the two confirmed before it, the one being tried and any newer than
+/// the current one (kept, not tried yet); older ones go. Only folders named as versions are this program's.
+fn prune(data: &Path, state: &State) {
+    let Ok(dirs) = std::fs::read_dir(versions(data)) else {
+        return;
+    };
+    for dir in dirs.flatten() {
+        let name = dir.file_name().to_string_lossy().into_owned();
+        let stays = state.confirmed.iter().rev().take(3).any(|v| v == &name) || state.trying.as_deref() == Some(name.as_str()) || !older(&name, &state.current);
+        if parse(&name).is_some() && !stays {
+            let _ = std::fs::remove_dir_all(dir.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,6 +619,22 @@ mod tests {
         std::fs::create_dir_all(versions(&data)).unwrap();
         std::fs::write(versions(&data).join("state.json"), "{").unwrap();
         assert!(decide(&data, "0.5.1", &on("0.5.1", true), Some(&key[..]), true).is_err());
+    }
+
+    #[test]
+    fn the_current_version_and_the_two_before_it_stay_on_disk() {
+        let data = dir("prune");
+        for v in ["0.1.0", "0.2.0", "0.3.0", "0.4.0", "0.5.0"] {
+            lay(&data, v);
+        }
+        std::fs::create_dir_all(versions(&data).join("notes-of-mine")).unwrap();
+        let state = State { current: "0.4.0".into(), confirmed: vec!["0.1.0".into(), "0.2.0".into(), "0.3.0".into(), "0.4.0".into()], ..State::default() };
+        prune(&data, &state);
+        let left = |v: &str| versions(&data).join(v).exists();
+        assert!(!left("0.1.0"), "older than the two before the current one");
+        assert!(left("0.2.0") && left("0.3.0") && left("0.4.0"));
+        assert!(left("0.5.0"), "kept and not tried yet");
+        assert!(left("notes-of-mine"), "not a version: not this program's to remove");
     }
 
     #[test]
