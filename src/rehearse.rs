@@ -292,8 +292,10 @@ fn check(conn: &Connection, mode: Mode, deadline: Option<Instant>, found: &mut F
         // Whether it draws, not what it looks like: a picture's size is not looked up.
         let draws = |ctx: Value| site::render(conn, Path::new(""), mode, path, ctx).map(drop);
         let (what, result) = if path == "_item.html" || path.ends_with("/_item.html") {
-            // A detail template is drawn as the page of the first record a visitor may open, of each
-            // collection it serves; not at all while there is none.
+            // A detail template is drawn as the page of a record a visitor may open, of each collection it
+            // serves; not at all while there is none.
+            // ponytail: the first record of each collection, as a publish checks it; every record if a
+            // version ever fails on some records' pages and not on others'.
             let mut result = Ok(());
             for (def, _) in record_pages.iter().filter(|(def, template)| template == path && def.access.is_public()) {
                 let first: Option<(i64, String)> = conn
