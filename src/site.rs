@@ -18,6 +18,15 @@ pub const BINARY_EXTENSIONS: [&str; 13] = ["png", "jpg", "jpeg", "gif", "webp", 
 /// Path prefixes the server's own routes use; `mcp` is reserved as a whole path.
 const RESERVED: [&str; 4] = ["admin/", "api/", "uploads/", "_hc/"];
 pub const MAX_PATH: usize = 200;
+
+/// The folder at the root of every system that holds its back end (`_server/routes.json`, its migrations, …): in
+/// no 端, and never sent to a visitor as a page or a file.
+pub const SERVER_DIR: &str = "_server";
+
+/// Whether a site path (no leading slash) is in `SERVER_DIR`.
+pub fn is_server_path(path: &str) -> bool {
+    path.strip_prefix(SERVER_DIR).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
 pub const MAX_FILE_BYTES: usize = 1 << 20;
 /// A binary file's decoded size: enough for fonts, images and short clips.
 pub const MAX_BINARY_BYTES: usize = 5 << 20;

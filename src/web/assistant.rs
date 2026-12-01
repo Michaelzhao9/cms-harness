@@ -273,7 +273,7 @@ fn desk(app: &super::Office, user: &AdminUser, end: &str) -> Option<Value> {
         return None;
     }
     let conn = app.sys.conn();
-    super::admin::ends_of(&conn, &app.name(&conn, true), &|n| format!("/{n}/")).into_iter().find(|e| e["name"] == end && e["status"] != "deleting")
+    super::admin::ends_of(&app.sys, &conn, &app.name(&conn, true), &|n| format!("/{n}/")).into_iter().find(|e| e["name"] == end && e["status"] != "deleting")
 }
 
 /// What was typed into the form, to show it again when it is refused: never the key.

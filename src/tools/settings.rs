@@ -93,6 +93,22 @@ pub(super) struct DeleteSystem {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct MoveEnd {
+    /// The 端 to move.
+    pub(super) name: String,
+    /// The system it goes to: an existing one, or a new one made by `new_title`.
+    pub(super) to: String,
+    /// The title of a new system called `to`, made for it.
+    #[serde(default)]
+    pub(super) new_title: Option<String>,
+    /// The 端's name again: that it is to be moved.
+    pub(super) confirm: String,
+    /// Why it is moved, in one sentence.
+    pub(super) note: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RehearseUpgrade {
     /// The version to rehearse, as "0.6.0": one already kept on this server.
     pub(super) version: String,

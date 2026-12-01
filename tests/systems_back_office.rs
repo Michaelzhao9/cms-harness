@@ -64,7 +64,7 @@ fn titles(app: &Shared, sys: &str) -> Vec<String> {
 fn every_tool_of_a_system_says_which_system_it_is_about() {
     for spec in cms_harness::tools::specs() {
         let has = spec.schema["properties"].get("system").is_some();
-        let harness = ["list_systems", "create_system", "convert_system", "delete_system", "rehearse_upgrade"].contains(&spec.name);
+        let harness = ["list_systems", "create_system", "convert_system", "delete_system", "move_end", "rehearse_upgrade"].contains(&spec.name);
         assert_eq!(has, !harness, "{}", spec.name);
     }
     // The admin's chat is about one system: its tools are not asked which.

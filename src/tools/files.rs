@@ -298,13 +298,14 @@ pub(super) fn delete_site_file(conn: &Connection, actor: &Actor, a: DeleteSiteFi
     Ok(json!({ "path": a.path, "status": file_status(conn, &a.path)? }))
 }
 
-pub(super) fn upload_site_bundle(conn: &Connection, actor: &Actor, a: UploadSiteBundle) -> Result<Value, String> {
+pub(super) fn upload_site_bundle(sys: &crate::System, conn: &Connection, actor: &Actor, a: UploadSiteBundle) -> Result<Value, String> {
     let note = check_note(&a.note)?;
     let files = crate::site::read_bundle(&zip_bytes(&a.zip_base64)?)?;
     if files.is_empty() {
         return Err("压缩包里没有文件。".into());
     }
     let paths: Vec<String> = files.iter().map(|(p, _)| p.clone()).collect();
+    crate::ends::check_inside(&sys.name, conn, &paths)?;
     let canvas = follow_hand_edits(conn, &files, a.replace_hand_edits)?;
     let fail = |e: crate::db::Error| format!("写入站点文件失败：{e}");
     let tx = conn.unchecked_transaction().map_err(fail)?;

@@ -153,7 +153,8 @@ pub async fn new_page(app: Office, Extension(user): Extension<AdminUser>, Path(w
         if !matches!(what.as_str(), "end" | "content") || user.role != "builder" || (what == "end" && !user.whole()) {
             return Err(Out::Fail(StatusCode::NOT_FOUND, "没有这个页面。".into()));
         }
-        let ctx = json!({ "what": what, "error": content::said_error(&user, &q) });
+        // Only system `site` has a site of its own to put a project into.
+        let ctx = json!({ "what": what, "root": app.sys.name == crate::systems::SITE, "error": content::said_error(&user, &q) });
         Ok(Out::Page(StatusCode::OK, "new.html", content::shell(&app, &user, &format!("new:{what}"), ctx)))
     })
     .await
@@ -167,7 +168,7 @@ fn basics_page(app: &Office, user: &AdminUser, end: &str, q: &[(String, String)]
     }
     let found = {
         let conn = app.sys.conn();
-        super::admin::ends_of(&conn, &app.name(&conn, true), &|n| crate::ends::url(app, n)).into_iter().find(|e| e["name"] == end)
+        super::admin::ends_of(&app.sys, &conn, &app.name(&conn, true), &|n| crate::ends::url(app, n)).into_iter().find(|e| e["name"] == end)
     };
     let this = found.ok_or_else(|| Out::Fail(StatusCode::NOT_FOUND, "没有这个端。".into()))?;
     let ctx = json!({ "end": this, "can_build": true, "can_remove": user.whole(), "error": content::said_error(user, q), "done": q.iter().any(|(k, _)| k == "done") });

@@ -69,7 +69,7 @@ fn snapshot(app: &Office) -> Result<Value, String> {
     let mut engines = vec![];
     for sys in app.systems() {
         let conn = sys.read();
-        let listed = crate::ends::list(&conn, &app.name(&conn, false), &|n| crate::ends::url(app, n))?;
+        let listed = crate::ends::list(&conn, &app.name(&conn, false), &|n| crate::ends::url(app, n), sys.name == crate::systems::SITE)?;
         let mut people = std::collections::HashMap::new();
         {
             let fail = |e: crate::db::Error| format!("读取会员失败：{e}");

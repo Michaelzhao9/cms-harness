@@ -73,19 +73,22 @@ fn two_systems_never_meet() {
     assert_eq!((hits("b"), hits("site")), (1, 0));
     // A member.
     ok(&app, &builder(), "set_member_login", json!({"system": "b", "enabled": true, "note": "x"}));
-    ok(&app, &builder(), "create_member", json!({"system": "b", "email": "worker@b.test", "password": "long-enough-1", "note": "x"}));
+    // (B has no site of its own: what it holds is in its 端.)
+    ok(&app, &builder(), "set_end", json!({"system": "b", "name": "bend", "title": "乙端", "note": "x"}));
+    ok(&app, &builder(), "create_member", json!({"system": "b", "end": "bend", "email": "worker@b.test", "password": "long-enough-1", "note": "x"}));
     let members = |sys: &str| ok(&app, &builder(), "list_members", json!({"system": sys}))["total"].as_i64().unwrap();
     assert_eq!((members("b"), members("site")), (1, 0));
     // A site file.
-    ok(&app, &builder(), "write_site_file", json!({"system": "b", "path": "about.html", "content": "<h1>B</h1>", "note": "x"}));
-    assert!(ok(&app, &reader(), "get_site_file", json!({"system": "b", "path": "about.html"}))["content"].as_str().unwrap().contains("B"));
-    assert!(err(&app, &reader(), "get_site_file", json!({"path": "about.html"})).contains("about.html"));
+    ok(&app, &builder(), "write_site_file", json!({"system": "b", "path": "bend/about.html", "content": "<h1>B</h1>", "note": "x"}));
+    assert!(ok(&app, &reader(), "get_site_file", json!({"system": "b", "path": "bend/about.html"}))["content"].as_str().unwrap().contains("B"));
+    assert!(err(&app, &reader(), "get_site_file", json!({"path": "bend/about.html"})).contains("about.html"));
     // A function's `db` call: the same function in both, each reading and writing its own.
+    let folder = |sys: &str| if sys == "b" { "bend/" } else { "" };
     for sys in ["site", "b"] {
-        ok(&app, &builder(), "write_site_file", json!({"system": sys, "path": "_fn/titles.js", "note": "x",
+        ok(&app, &builder(), "write_site_file", json!({"system": sys, "path": format!("{}_fn/titles.js", folder(sys)), "note": "x",
             "content": "export default function () { db.create('news', { title: '函数写的' }); return db.query('news', { sort: 'id' }).items.map(n => n.title) }"}));
     }
-    let ran = |sys: &str| ok(&app, &reader(), "run_function", json!({"system": sys, "path": "/_fn/titles"}))["body"].clone();
+    let ran = |sys: &str| ok(&app, &reader(), "run_function", json!({"system": sys, "path": format!("/{}_fn/titles", folder(sys))}))["body"].clone();
     assert_eq!(ran("b"), json!(["长城脚下的新闻", "函数写的"]));
     assert_eq!(ran("site"), json!(["网站的新闻", "函数写的"]));
     // An upload: in the system's own folder, at its own address.

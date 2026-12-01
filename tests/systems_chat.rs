@@ -83,7 +83,8 @@ async fn the_chat_makes_a_system_and_builds_in_it_in_the_same_turn() {
     let m = script(&app, vec![
         tool("t1", "create_system", json!({"name": "shop", "title": "小店", "note": "新系统"})),
         tool("t2", "switch_system", json!({"name": "shop"})),
-        tool("t3", "write_site_file", json!({"path": "index.html", "content": "<h1>小店</h1>", "note": "首页"})),
+        tool("t3", "set_end", json!({"name": "shop", "title": "小店", "note": "店"})),
+        tool("t4", "write_site_file", json!({"path": "shop/index.html", "content": "<h1>小店</h1>", "note": "首页"})),
         done("小店系统建好了，首页是草稿。"),
         done("还在小店里。"),
     ]);
@@ -93,8 +94,8 @@ async fn the_chat_makes_a_system_and_builds_in_it_in_the_same_turn() {
     assert_eq!(c.error, None, "{:?}", c.steps);
     assert!(c.steps.iter().all(|s| s.error.is_none()), "{:?}", c.steps);
     // The file is the new system's, not the old one's; the conversation is on the new one now.
-    assert!(has_file(&app, "shop", "index.html"));
-    assert!(!has_file(&app, "site", "index.html"));
+    assert!(has_file(&app, "shop", "shop/index.html"));
+    assert!(!has_file(&app, "site", "shop/index.html"));
     assert_eq!(c.system, "shop");
     // The model is told where it is now.
     let switched = m.seen.lock().unwrap()[2].2.clone();
@@ -190,6 +191,35 @@ async fn deleting_a_system_takes_the_admins_own_sentence_naming_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn moving_an_end_takes_the_admins_own_sentence_naming_it() {
+    let app = app();
+    let u = top(&app);
+    ok(&app, &builder(), "set_end", json!({"name": "staff", "title": "员工端", "note": "x"}));
+    let mv = |approval: Option<&str>| {
+        let mut a = json!({"name": "staff", "to": "office", "new_title": "办公系统", "confirm": "staff", "note": "拆出去"});
+        if let Some(q) = approval {
+            a["approval"] = json!(q);
+        }
+        tool("m", "move_end", a)
+    };
+    // Without the admin's words, or with words naming another 端, nothing moves.
+    for (typed, quote) in [("看看端", None), ("把 shop 端挪到新系统", Some("把 shop 端挪到新系统"))] {
+        let m = script(&app, vec![mv(quote), done("要先问")]);
+        chat::start(app.clone(), &u, typed.into(), vec![], None).unwrap();
+        idle(&app, &u.token_hash).await;
+        assert!(results(&m)[0].1 && results(&m)[0].0.contains("ask_user"), "{typed}");
+        assert!(app.system("office").is_none(), "{typed}");
+    }
+    // The admin's own sentence naming the 端 (by its title here): it moves.
+    let m = script(&app, vec![mv(Some("把员工端单独拆成一个系统")), done("挪好了")]);
+    chat::start(app.clone(), &u, "把员工端单独拆成一个系统。".into(), vec![], None).unwrap();
+    let c = idle(&app, &u.token_hash).await;
+    assert!(!results(&m)[0].1, "{:?} {:?}", results(&m), c.steps);
+    assert!(app.system("office").is_some());
+    assert_eq!(ok(&app, &reader(), "list_ends", json!({"system": "office"}))[0]["name"], "staff");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_admin_who_is_not_the_top_account_has_no_system_tools() {
     let app = app();
     let u = top(&app);
@@ -210,7 +240,7 @@ async fn an_admin_who_is_not_the_top_account_has_no_system_tools() {
     chat::start(app.clone(), &other, "你好".into(), vec![], None).unwrap();
     idle(&app, &other.token_hash).await;
     let offered = m.seen.lock().unwrap()[1].0.clone();
-    for t in ["list_systems", "create_system", "delete_system", "convert_system"] {
+    for t in ["list_systems", "create_system", "delete_system", "convert_system", "move_end"] {
         assert!(!offered.iter().any(|o| o == t), "an admin who is not the top account has no {t}");
     }
 }

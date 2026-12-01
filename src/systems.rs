@@ -9,6 +9,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
+mod moving;
+pub use moving::move_end;
+
 /// One database as the server holds it, and the state that belongs to that database and to no other.
 pub struct System {
     /// What the system is called: `site` for the one an environment has from the start.
@@ -554,6 +557,13 @@ pub fn delete(app: &App, name: &str) -> Result<Value, String> {
         return Err(format!("没有叫“{name}”的系统。现有的系统：{}。", known.join("、")));
     };
     let saved = crate::backup::save_system(app, &system)?;
+    take_out(app, name, system)?;
+    Ok(json!({ "name": name, "deleted": true, "backup": saved.file_name().map(|f| f.to_string_lossy().into_owned()) }))
+}
+
+/// System `name` gone from the harness with everything in it, with no backup: what `delete` does once it has one,
+/// and what undoes a system just made for a move that failed (`move_end`).
+fn take_out(app: &App, name: &str, system: Arc<System>) -> Result<(), String> {
     // Taken out first, so no new request or call finds it; then its line in the ledger, without holding its
     // connection (`App::ledger`).
     app.remove_system(name);
@@ -576,7 +586,7 @@ pub fn delete(app: &App, name: &str) -> Result<Value, String> {
     if let Err(e) = std::fs::remove_dir_all(&dir) {
         eprintln!("系统“{name}”的文件夹 {} 没删掉：{e}", dir.display());
     }
-    Ok(json!({ "name": name, "deleted": true, "backup": saved.file_name().map(|f| f.to_string_lossy().into_owned()) }))
+    Ok(())
 }
 
 /// Whether `actor` may work on `sys`: one who has the whole environment may on every system; one given 端 of their

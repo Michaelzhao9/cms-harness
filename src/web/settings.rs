@@ -304,7 +304,7 @@ fn at_row(out: Result<Out, Out>, row: Option<&'static str>) -> Result<Out, Out> 
 }
 
 fn settings_page(app: &Office, user: &AdminUser, extra: Extra) -> Result<Out, Out> {
-    let nav = super::admin::nav(&app.sys.conn(), user, "settings", !crate::media::list(&app.sys).is_empty());
+    let nav = super::admin::nav(&app.sys, &app.sys.conn(), user, "settings", !crate::media::list(&app.sys).is_empty());
     let status = if extra.error.is_some() { StatusCode::BAD_REQUEST } else { StatusCode::OK };
     // What every account is given: its own look and its own account.
     let mut ctx = json!({

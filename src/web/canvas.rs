@@ -1165,6 +1165,7 @@ pub async fn new_page(app: Office, Extension(user): Extension<AdminUser>, Form(f
         site::check_path(&file).map_err(bad)?;
         let en = crate::i18n::Lang::of_prefs(&user.prefs) == crate::i18n::Lang::En;
         let conn = app.sys.conn();
+        crate::ends::check_inside(&app.sys.name, &conn, std::slice::from_ref(&file)).map_err(bad)?;
         if site::file(&conn, Mode::Preview, &file).map_err(internal)?.is_some() || site::file(&conn, Mode::Preview, &format!("{address}/index.html")).map_err(internal)?.is_some() {
             return Err(bad(format!("已经有 /{address} 这个网页了：换一个网址，或者直接打开它来改。")));
         }

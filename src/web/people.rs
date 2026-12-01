@@ -67,17 +67,18 @@ impl Desk {
         }
         let found = {
             let conn = app.sys.conn();
+            // Only system `site` has a site of its own, with accounts of its own.
             if end.is_empty() {
-                crate::members::login_enabled(&conn, true).then(|| json!({ "name": "", "title": "网站", "people_title": "会员" }))
+                (app.sys.name == crate::systems::SITE && crate::members::login_enabled(&conn, true)).then(|| json!({ "name": "", "title": "网站", "people_title": "会员" }))
             } else {
-                super::admin::people_of(&conn, &app.name(&conn, true), end).filter(|e| e["accounts"].is_null())
+                super::admin::people_of(&app.sys, &conn, &app.name(&conn, true), end).filter(|e| e["accounts"].is_null())
             }
         }?;
         let tags: Vec<String> = found["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(String::from)).collect();
         let targets = {
             let conn = app.sys.conn();
             let mine = |name: &str| user.ends.as_ref().is_none_or(|m| m.iter().any(|x| x == name));
-            let site = crate::members::login_enabled(&conn, true).then(|| (String::new(), "网站".to_string()));
+            let site = (app.sys.name == crate::systems::SITE && crate::members::login_enabled(&conn, true)).then(|| (String::new(), "网站".to_string()));
             site.into_iter()
                 .chain(crate::ends::load(&conn, true).into_iter().filter(|e| e.accounts.is_none()).map(|e| (e.name, e.title)))
                 .filter(|(name, _)| name != end && mine(name))

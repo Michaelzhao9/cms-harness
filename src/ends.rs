@@ -306,6 +306,8 @@ fn files(conn: &Connection, name: &str, others: &[End]) -> Result<(i64, bool), S
     let mut stmt = conn.prepare("SELECT path, draft IS NOT NULL OR draft_deleted <> 0, draft_deleted FROM site_files WHERE draft IS NOT NULL OR published IS NOT NULL").map_err(fail)?;
     let rows: Vec<(String, bool, bool)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
     let mine = |path: &str| match name {
+        // The back end's folder is no 端's, the site's neither.
+        _ if crate::site::is_server_path(path) => false,
         "" => of(others, path).is_none(),
         n => path.strip_prefix(n).is_some_and(|rest| rest.starts_with('/')),
     };
@@ -313,12 +315,35 @@ fn files(conn: &Connection, name: &str, others: &[End]) -> Result<(i64, bool), S
     Ok((own.iter().filter(|(_, _, deleting)| !deleting).count() as i64, own.iter().any(|(_, pending, _)| *pending)))
 }
 
-/// Every surface with its address, who may enter, how far along it is and how many files it holds; the site first.
-pub fn list(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> Result<Value, String> {
+/// Why a system other than `site` has no site of its own: only `site` answers `/`, the rest answer under their 端.
+pub fn no_root(system: &str) -> String {
+    format!("系统“{system}”没有“网站本身”这个端：只有系统 site 回答网址 /，别的系统只有有名字的端。页面和函数写在端的文件夹里（<端>/index.html、<端>/_fn/…）；还没有端就先用 set_end 建一个。")
+}
+
+/// Whether `paths` may be written in system `system`: anywhere in `site`; elsewhere only inside a folder of one of
+/// its 端, drafted or live (a file outside them would be served to nobody), or in its back end's folder
+/// (`site::SERVER_DIR`), which every system has.
+pub fn check_inside(system: &str, conn: &Connection, paths: &[String]) -> Result<(), String> {
+    if system == crate::systems::SITE {
+        return Ok(());
+    }
+    let ends: Vec<String> = load(conn, true).into_iter().chain(load(conn, false)).map(|e| e.name).collect();
+    let inside = |p: &str| crate::site::is_server_path(p) || p.split_once('/').is_some_and(|(first, rest)| !rest.is_empty() && ends.iter().any(|e| e == first));
+    match paths.iter().find(|p| !inside(p)) {
+        Some(p) => Err(format!("“{p}”不在任何端的文件夹里：{}", no_root(system))),
+        None => Ok(()),
+    }
+}
+
+/// Every surface with its address, who may enter, how far along it is and how many files it holds; the site first
+/// when there is one (`root`: system `site` alone has one).
+pub fn list(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String, root: bool) -> Result<Value, String> {
     let (live, now) = (load(conn, false), load(conn, true));
     let mut out = vec![];
-    let (n, pending) = files(conn, "", &now)?;
-    out.push(json!({ "name": "", "title": site_name, "path": "/", "enter": "public", "status": "published", "files": n, "pending": pending }));
+    if root {
+        let (n, pending) = files(conn, "", &now)?;
+        out.push(json!({ "name": "", "title": site_name, "path": "/", "enter": "public", "status": "published", "files": n, "pending": pending }));
+    }
     for e in &now {
         let status = match live.iter().find(|l| l.name == e.name) {
             None => "draft",
@@ -407,7 +432,7 @@ pub fn set(conn: &Connection, actor: &Actor, name: &str, change: Change, note: &
         return Err("不是所有人都能进的端、有人员标签的端要先有会员账号：先用 set_member_login 打开会员登录。".into());
     }
     save(conn, actor, &ends, note)?;
-    let all = list(conn, "", &|n| format!("/{n}/"))?;
+    let all = list(conn, "", &|n| format!("/{n}/"), false)?;
     Ok(all.as_array().into_iter().flatten().find(|e| e["name"] == name).cloned().unwrap_or(Value::Null))
 }
 

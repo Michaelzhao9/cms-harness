@@ -189,6 +189,9 @@ input[type='email'], input[type='password'], input[type='text'], input:not([type
 .setup p { font-size: 13px; color: var(--ink-2); }
 .setup a { text-decoration: underline; text-underline-offset: 3px; }
 .empty form { margin: 0; }
+.noend { margin: auto; max-width: 440px; padding: 24px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+.noend h2 { font-size: 20px; line-height: 1.3; font-weight: 600; letter-spacing: -.02em; }
+.noend p { font-size: 14px; color: var(--ink-2); }
 .tip { width: 100%; display: flex; align-items: center; gap: 10px; padding: 12px 2px; border-top: 1px solid var(--hair); text-align: left; font-size: 14px; }
 .tip .icon { color: var(--ink-3); }
 .tip:hover .icon { color: var(--ink); }

@@ -113,8 +113,8 @@ pub fn has_people(end: &Value, texts: &[(String, String)]) -> bool {
 
 /// The surface `name` as the admin lists it, when it has a People page (`has_people`): never the site itself,
 /// whose members are on the Members page.
-pub fn people_of(conn: &Connection, site_name: &str, name: &str) -> Option<Value> {
-    let end = ends_of(conn, site_name, &|n| format!("/{n}/")).into_iter().find(|e| !name.is_empty() && e["name"] == name && e["status"] != "deleting")?;
+pub fn people_of(sys: &crate::System, conn: &Connection, site_name: &str, name: &str) -> Option<Value> {
+    let end = ends_of(sys, conn, site_name, &|n| format!("/{n}/")).into_iter().find(|e| !name.is_empty() && e["name"] == name && e["status"] != "deleting")?;
     let folder = format!("{name}/");
     let texts: Vec<(String, String)> = site_texts(conn).into_iter().filter(|(p, _)| p.starts_with(&folder)).collect();
     has_people(&end, &texts).then_some(end)
@@ -126,13 +126,16 @@ pub fn people_of(conn: &Connection, site_name: &str, name: &str) -> Option<Value
 /// `v:<view>`, `a:<surface>` (its basics), `p:<surface>` (its people), `ai:<surface>` (its assistant), `timers`, `media`, `publish`, `releases`,
 /// `tools` or `settings`. It also carries the admin's look: `mark` (a
 /// `MARKS` key) and `chat` (`docked`, `floating` or `mini`).
-pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) -> Value {
+pub fn nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &str, has_media: bool) -> Value {
     let mark = user.prefs["mark"].as_str().filter(|m| MARKS.iter().any(|(k, _)| k == m)).unwrap_or("yellow");
     // An admin builds and runs what they are given; an editor changes its content.
     let builds = user.role == "builder";
-    let mut ends = ends_of(conn, "", &|n| format!("/{n}/"));
+    // Listed with the site's own place first, whatever the system, so that the files outside every 端 are told
+    // apart below; a system other than `site` has no site of its own, and it is taken out again there.
+    let root = sys.name == crate::systems::SITE;
+    let mut ends = listed(conn, "", &|n| format!("/{n}/"), true);
     // Member login is on (live or drafted): the site has accounts, and its People page.
-    let members = crate::members::login_enabled(conn, true);
+    let members = root && crate::members::login_enabled(conn, true);
     // The site's files split by surface (the site itself first: what is outside every surface's folder), each path
     // taken relative to its surface's folder, so `site_uses` reads a surface as it reads the site.
     let mut texts: Vec<Vec<(String, String)>> = vec![vec![]; ends.len().max(1)];
@@ -175,6 +178,19 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
             (c, used)
         })
         .unzip();
+    // A system other than `site`: what is outside its 端 is served to nobody, so it uses nothing.
+    let (collections, used) = if root {
+        (collections, used)
+    } else {
+        ends.remove(0);
+        texts.remove(0);
+        let used: Vec<Vec<bool>> = used.into_iter().map(|u| u[1..].to_vec()).collect();
+        let collections = collections.into_iter().zip(&used).map(|(mut c, u)| {
+            c["unused"] = json!(!u.contains(&true));
+            c
+        });
+        (collections.collect(), used)
+    };
     // Each surface folds open to the content its files use (content two use is under both); what none uses is
     // left for the last section. The site alone is a surface like any other: one folder, with its content in it.
     // A surface comes open while it holds the page shown, else as this admin left it; the only surface there is
@@ -268,8 +284,13 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
 }
 
 /// Every surface as the admin shows it: `ends::list` plus where it opens in the workbench.
-pub(super) fn ends_of(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> Vec<Value> {
-    let Ok(Value::Array(list)) = crate::ends::list(conn, site_name, at) else { return vec![] };
+/// Only system `site` has the site itself among them.
+pub(super) fn ends_of(sys: &crate::System, conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String) -> Vec<Value> {
+    listed(conn, site_name, at, sys.name == crate::systems::SITE)
+}
+
+fn listed(conn: &Connection, site_name: &str, at: &dyn Fn(&str) -> String, root: bool) -> Vec<Value> {
+    let Ok(Value::Array(list)) = crate::ends::list(conn, site_name, at, root) else { return vec![] };
     list.into_iter()
         .map(|mut e| {
             e["href"] = json!(match e["name"].as_str().unwrap_or_default() {
@@ -421,7 +442,7 @@ pub async fn wrap(app: Office, Extension(user): Extension<AdminUser>, req: Reque
 fn fit_page(app: &Office, user: &AdminUser, end: &str, report: Value, check: Value) -> Out {
     let this = {
         let conn = app.sys.conn();
-        ends_of(&conn, &app.name(&conn, true), &|n| crate::ends::url(app, n)).into_iter().find(|e| e["name"] == end).unwrap_or(Value::Null)
+        ends_of(&app.sys, &conn, &app.name(&conn, true), &|n| crate::ends::url(app, n)).into_iter().find(|e| e["name"] == end).unwrap_or(Value::Null)
     };
     let ctx = json!({ "end": this, "report": report, "check": check });
     Out::Page(StatusCode::OK, "fit.html", content::shell(app, user, &format!("a:{end}"), ctx))

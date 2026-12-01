@@ -61,7 +61,7 @@ pub(super) fn tool(app: &Office, user: &AdminUser, name: &str, args: Value) -> R
 pub(super) fn shell(app: &Office, user: &AdminUser, current: &str, mut ctx: Value) -> Value {
     let (nav, name) = {
         let conn = app.sys.conn();
-        (nav(&conn, user, current, !crate::media::list(&app.sys).is_empty()), app.name(&conn, false))
+        (nav(&app.sys, &conn, user, current, !crate::media::list(&app.sys).is_empty()), app.name(&conn, false))
     };
     ctx["chat"] = super::chat::view_in(app, user);
     ctx["site_name"] = json!(name);

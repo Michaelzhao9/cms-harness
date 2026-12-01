@@ -408,10 +408,10 @@ async fn the_mark_color_preference_is_saved_and_applied() {
     // The chat mode is stored and handed to the templates.
     assert_eq!(post_form(&app, "/admin/settings/appearance", Some(&s), &[("chat", "floating")]).await.0, StatusCode::SEE_OTHER);
     let u = user_of(&app, &s.0);
-    assert_eq!(admin::nav(&app.conn(), &u, "media", false)["chat"], "floating");
+    assert_eq!(admin::nav(&app.site(), &app.conn(), &u, "media", false)["chat"], "floating");
     // On the pages that run the environment it steps aside to its small button, whatever was chosen.
     for aside in ["settings", "ops", "timers"] {
-        assert_eq!(admin::nav(&app.conn(), &u, aside, false)["chat"], "mini", "{aside}");
+        assert_eq!(admin::nav(&app.site(), &app.conn(), &u, aside, false)["chat"], "mini", "{aside}");
     }
     let (_, _, page) = get_with(&app, "/admin/settings", Some(&s.0)).await;
     assert!(page.contains("name=\"chat\" value=\"floating\" aria-pressed=\"true\""), "{page}");

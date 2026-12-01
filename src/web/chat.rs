@@ -297,7 +297,8 @@ fn routes(app: &Office) -> Vec<String> {
     let Ok(mut st) = conn.prepare("SELECT path FROM site_files WHERE path LIKE '%.html' AND (published IS NOT NULL OR draft IS NOT NULL) ORDER BY path") else { return vec![] };
     let paths: Vec<String> = st.query_map([], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default();
     let mut out: Vec<String> = paths.iter().filter_map(|p| page_of(p)).collect();
-    if !out.iter().any(|p| p == "/") {
+    // Only system `site` answers `/`.
+    if app.sys.name == crate::systems::SITE && !out.iter().any(|p| p == "/") {
         out.insert(0, "/".into());
     }
     out
@@ -321,6 +322,13 @@ pub async fn home(app: Office, Extension(user): Extension<AdminUser>, Extension(
             Some(reach) if p == "/" && !reach.page(&p) => reach.first_page(),
             _ => p,
         };
+        // A system other than `site` has no page at `/`: it opens on its first 端, or says it has none yet.
+        let first = (app.sys.name != crate::systems::SITE && p == "/").then(|| crate::ends::load(&app.sys.read(), true).into_iter().next().map(|e| format!("/{}/", e.name)));
+        let (p, no_end) = match first {
+            Some(Some(at)) => (at, false),
+            Some(None) => (p, true),
+            None => (p, false),
+        };
         let chat_ctx = if chat_ctx.starts_with("page:") { format!("page:{p}") } else { chat_ctx };
         let link = |w: &str, v: &str, m: bool| format!("/admin?p={p}&w={w}&v={v}&marks={}", if m { 1 } else { 0 });
         // Drafts come from the admin's own preview entry; live is the live site itself (on its own origin in separate).
@@ -330,6 +338,7 @@ pub async fn home(app: Office, Extension(user): Extension<AdminUser>, Extension(
         let live_base = if addr.admin.is_some() { super::address::normalize(&app.origin).unwrap_or_default() } else { String::new() };
         let ctx = json!({
             "workbench": true,
+            "no_end": no_end,
             "path": p,
             "home": p == "/",
             "preview_base": preview_base,

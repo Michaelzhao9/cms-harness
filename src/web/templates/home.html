@@ -64,11 +64,15 @@
 </form>
 {% endif -%}
 <div class="frames">
+{% if no_end -%}
+<div class="noend"><h2>{{ "这个系统还没有端"|t }}</h2><p>{{ "系统里的网页都在端里：先建一个端，再在里面做网页。点左边「端」旁边的加号，或者在对话里说要做什么。"|t }}</p>{% if nav.make %}<a class="btn" href="/admin/new/end">{{ "新建一个端"|t }}</a>{% endif %}</div>
+{%- else -%}
 {% if version != "live" -%}
 <div class="frame">{% if version == "split" %}<span class="tag">{{ "草稿"|t }}</span>{% endif %}<iframe class="preview" sandbox="allow-scripts allow-forms allow-popups" src="{{ draft_src|safe }}" title="{{ '网站预览：草稿'|t }}" data-frame="draft"></iframe></div>
 {%- endif %}
 {% if version != "draft" -%}
 <div class="frame">{% if version == "split" %}<span class="tag">{{ "线上"|t }}</span>{% endif %}<iframe class="preview" sandbox="allow-scripts allow-forms allow-popups" src="{{ live_src|safe }}" title="{{ '网站预览：线上'|t }}" data-frame="live"></iframe></div>
+{%- endif %}
 {%- endif %}
 </div>
 <div class="navigator" role="toolbar" aria-label="{{ '在改动之间跳转'|t }}" data-navigator hidden>

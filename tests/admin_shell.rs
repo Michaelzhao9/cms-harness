@@ -12,7 +12,7 @@ fn user(app: &cms_harness::Shared, cookie: &str) -> session::AdminUser {
 
 fn nav_of(app: &cms_harness::Shared, cookie: &str) -> Value {
     let u = user(app, cookie);
-    admin::nav(&app.conn(), &u, "web", false)
+    admin::nav(&app.site(), &app.conn(), &u, "web", false)
 }
 
 fn products(app: &cms_harness::Shared) {

@@ -1993,5 +1993,10 @@ AI 助理	AI assistant
 删除系统 {}	Deleting system {}
 把系统 {} 换到 {}	Moving system {} to {}
 换到系统 {}	Switching to system {}
+把端 {} 挪到系统 {}	Moving surface {} to system {}
+这个系统还没有端	This system has no surface yet
+系统里的网页都在端里：先建一个端，再在里面做网页。点左边「端」旁边的加号，或者在对话里说要做什么。	A system's pages are all in its surfaces: make a surface first, then the pages in it. Press the plus beside Surfaces on the left, or say in the chat what it is for.
+系统“{}”没有“网站本身”这个端：只有系统 site 回答网址 /，别的系统只有有名字的端。页面和函数写在端的文件夹里（<端>/index.html、<端>/_fn/…）；还没有端就先用 set_end 建一个。	System "{}" has no site of its own: only system site answers at /, the others have only named surfaces. Pages and functions go in a surface's folder (<surface>/index.html, <surface>/_fn/…); with no surface yet, make one first.
+“{}”不在任何端的文件夹里：{}	"{}" is in no surface's folder: {}
 这次对话换到了系统	This conversation moved to system
 打开这个系统	Open this system

@@ -56,8 +56,9 @@ fn whole(app: &Shared) -> Vec<u8> {
 fn a_timer_of_b_runs_on_b() {
     let (app, _) = two();
     let job = "export default function (req) { db.create('notes', { title: '定时写的' }); }";
-    ok(&app, &builder(), "write_site_file", json!({"system": "b", "path": "_fn/_jobs/tick.js", "content": job, "note": "x"}));
-    ok(&app, &builder(), "set_timer", json!({"system": "b", "name": "tick", "path": "/_fn/_jobs/tick", "every_minutes": 10, "note": "x"}));
+    ok(&app, &builder(), "set_end", json!({"system": "b", "name": "bend", "title": "乙端", "note": "x"}));
+    ok(&app, &builder(), "write_site_file", json!({"system": "b", "path": "bend/_fn/_jobs/tick.js", "content": job, "note": "x"}));
+    ok(&app, &builder(), "set_timer", json!({"system": "b", "name": "tick", "path": "/bend/_fn/_jobs/tick", "every_minutes": 10, "note": "x"}));
     ok(&app, &builder(), "publish", json!({"system": "b", "note": "x"}));
     assert_eq!(cms_harness::timers::run_due(&app, T0), 0, "a new timer counts from now");
     assert_eq!(cms_harness::timers::run_due(&app, T0 + 10 * MIN + 1), 1);

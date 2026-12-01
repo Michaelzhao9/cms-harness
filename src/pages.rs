@@ -229,7 +229,7 @@ impl Visit<'_> {
         }
         for name in candidates(rel) {
             // Detail templates are pages for records, not pages of their own; a function's source is never sent.
-            if site::check_path(&name).is_err() || name == "_item.html" || name.ends_with("/_item.html") || crate::func::is_fn_path(&name) {
+            if site::check_path(&name).is_err() || name == "_item.html" || name.ends_with("/_item.html") || crate::func::is_fn_path(&name) || site::is_server_path(&name) {
                 continue;
             }
             if let Some(content) = site::file(self.conn, self.mode, &name)? {
