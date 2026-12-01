@@ -15,6 +15,8 @@ fn server() -> (Shared, PathBuf) {
     let app = App::new(file_ledger(&dir), store::open(dir.join("harness.db").to_str().unwrap()).unwrap(), dir.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
     cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
     ok(&app, &builder(), "create_system", json!({ "name": "shop", "title": "店", "note": "x" }));
+    // Each 端 its own people, as a system an 端 was moved into has them: one of them may move on.
+    app.system("shop").unwrap().conn().execute("DELETE FROM site_settings WHERE key = 'accounts'", []).unwrap();
     (app, dir)
 }
 

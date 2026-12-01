@@ -29,3 +29,15 @@ fn a_new_system_has_one_list_of_people_for_all_its_ends() {
     let at_c = ok(&app, &b, "list_members", json!({ "end": "c" }));
     assert!(!at_c.to_string().contains("只在 a"), "{at_c}");
 }
+
+#[test]
+fn an_end_of_a_system_with_one_list_of_people_is_not_moved_away() {
+    let app = app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    let b = builder();
+    ok(&app, &b, "create_system", json!({ "name": "staff", "title": "员工管理", "note": "t" }));
+    ok(&app, &b, "set_end", json!({ "system": "staff", "name": "office", "title": "办公室", "note": "t" }));
+    ok(&app, &b, "publish", json!({ "system": "staff", "note": "t" }));
+    let e = err(&app, &b, "move_end", json!({ "name": "office", "to": "other", "new_title": "别的", "confirm": "office", "note": "t" }));
+    assert!(e.contains("共用一份人员名单"), "{e}");
+}

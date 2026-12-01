@@ -134,6 +134,11 @@ struct Plan {
 }
 
 fn plan(from: &System, target: &System, s: &Connection, t: &Connection, end: &str) -> Result<Plan, String> {
+    // A system with one list of people for all its 端 (`systems::People::Shared`) cannot give one 端 away without
+    // splitting that list: refused, in words. (Such a system is a separate system already.)
+    if ends::shared_people(s) {
+        return Err(format!("系统“{}”里所有的端共用一份人员名单：挪走一个端会把名单拆开，没有挪。这个系统本来就是单独的；要另起一套，新建一个系统，在那里建端。", from.name));
+    }
     let entries: Vec<End> = ends::load(s, true).into_iter().chain(ends::load(s, false)).collect();
     // Its accounts go with it, so they must be its own, and nobody else's.
     if let Some(e) = entries.iter().find(|e| e.name == end && e.accounts.is_some()) {

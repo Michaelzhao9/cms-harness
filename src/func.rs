@@ -959,7 +959,10 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                     }
                 }
                 Ok(ToHost::Data(op, args)) => {
-                    if WRITES.contains(&op.as_str()) {
+                    // The system's own data is taken after the writer, never before: a run on a reader that comes to
+                    // `sql` moves to the writer first, as a write does, so two runs never wait on each other with one
+                    // holding each. (A preview's trial uses a copy of its own and takes nothing.)
+                    if WRITES.contains(&op.as_str()) || (op == "sql" && !dry) {
                         if let (Some(on), None) = (reading, writer.get()) {
                             if asked == 0 && !on.at_once {
                                 wrote = true;
