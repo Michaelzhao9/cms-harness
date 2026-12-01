@@ -1349,35 +1349,45 @@ const ALIGNS = ['left', 'center', 'right'];
 // narrower pane shows it scaled down, the way a thumbnail would. Tablet and phone previews are their real width.
 const DESKTOP = 1024;
 let frameScale = 1;
+let barQueued = false; // the bar is waiting to be put in place in the next frame (placeBarSoon)
 function fitFrames() {
   frameScale = 1;
-  for (const f of $$('.preview')) {
-    const box = f.parentElement;
-    const fit = stage.classList.contains('w-desktop') && box.clientWidth < DESKTOP;
-    const s = fit ? box.clientWidth / DESKTOP : 1;
+  const desktop = stage.classList.contains('w-desktop');
+  // Every pane is measured before any is changed: a write between two measurements would make the browser lay
+  // the page out again for the second preview of a side-by-side view.
+  const panes = $$('.preview').map((f) => ({ f, box: f.parentElement, w: f.parentElement.clientWidth, h: f.parentElement.clientHeight }));
+  for (const { f, box, w, h } of panes) {
+    const fit = desktop && w < DESKTOP;
+    const s = fit ? w / DESKTOP : 1;
     f.style.flex = fit ? 'none' : '';
     f.style.width = fit ? `${DESKTOP}px` : '';
-    f.style.height = fit ? `${box.clientHeight / s}px` : '';
+    f.style.height = fit ? `${h / s}px` : '';
     f.style.transform = fit ? `scale(${s})` : '';
     f.style.transformOrigin = fit ? '0 0' : '';
     box.style.overflow = fit ? 'hidden' : '';
     box.style.justifyContent = fit ? 'flex-start' : '';
     if (f === frame) frameScale = s;
   }
+  // The bar over the selected element sits by the scale just set.
+  placeBarSoon();
 }
 if (stage) {
   fitFrames();
   new ResizeObserver(fitFrames).observe(stage);
 }
 
+// The bar's own width and height. They change only when what it holds does (fillBar), so they are measured once
+// after that and not at every move.
+let barSize = null;
 function placeBar() {
   if (!cbar || !csel || !frame) return;
+  if (!barSize && !cbar.hidden) barSize = { w: cbar.offsetWidth, h: cbar.offsetHeight };
   const fr = frame.getBoundingClientRect();
   const st = stage.getBoundingClientRect();
   const s = frameScale;
   const r = { x: csel.rect.x * s, y: csel.rect.y * s, w: csel.rect.w * s, h: csel.rect.h * s };
-  const h = cbar.offsetHeight || 40;
-  const w = cbar.offsetWidth || 420;
+  const h = barSize?.h || 40;
+  const w = barSize?.w || 420;
   let top = fr.top - st.top + r.y - h - 14;
   if (top < 8) top = fr.top - st.top + r.y + r.h + 40;
   const left = Math.max(8, Math.min(fr.left - st.left + r.x - 4, st.width - w - 8));
@@ -1385,7 +1395,19 @@ function placeBar() {
   cbar.style.left = `${Math.round(left)}px`;
 }
 
+/** Puts the bar in place once, in the next frame, however many times it is asked before then: a window being
+ * resized reports several sizes between two frames. */
+function placeBarSoon() {
+  if (barQueued) return;
+  barQueued = true;
+  requestAnimationFrame(() => {
+    barQueued = false;
+    placeBar();
+  });
+}
+
 function fillBar() {
+  barSize = null;
   const s = csel.style;
   $('[data-c-size]', cbar).value = parseInt(s.fontSize, 10) || '';
   for (const b of $$('[data-c-toggle]', cbar)) {
@@ -1482,7 +1504,7 @@ if (cbar && frame) {
       else if (m.key === 'duplicate') canvasElement('duplicate');
     }
   });
-  window.addEventListener('resize', placeBar);
+  window.addEventListener('resize', placeBarSoon);
   $('[data-c-size]', cbar).addEventListener('change', (e) => {
     const n = Number(e.target.value);
     if (n >= 6 && n <= 400) canvasSet('font-size', `${n}px`);
