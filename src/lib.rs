@@ -86,6 +86,9 @@ pub struct App {
     site: Arc<System>,
     /// Every system the harness holds, by name (`system`).
     systems: RwLock<BTreeMap<String, Arc<System>>>,
+    /// The Postgres server (`HC_DATABASE_URL`) a system may be kept on, in a schema of its own (`systems::create`).
+    /// Unset: every new system is a SQLite file.
+    pub postgres: OnceLock<String>,
     /// Admin chat conversations, in memory only.
     pub chat: chat::Store,
     /// The surfaces' assistants: each member's conversation, and what else they keep in memory. Nothing in it is
@@ -157,10 +160,14 @@ impl App {
         services::home(&data_dir);
         let shield = shield::Shield::default();
         shield.load(&ledger);
-        let site = Arc::new(System::new("site", data_dir.clone(), site));
+        if let Err(e) = systems::register_site(&ledger, &site_name, site.engine()) {
+            eprintln!("没能把系统 site 记进系统列表：{e}");
+        }
+        let site = Arc::new(System::new("site", data_dir.clone(), data_dir.clone(), site));
         Arc::new(App {
-            ledger: System::new("ledger", data_dir.clone(), ledger),
+            ledger: System::new("ledger", data_dir.clone(), data_dir.clone(), ledger),
             systems: RwLock::new(BTreeMap::from([(site.name.clone(), site.clone())])),
+            postgres: OnceLock::new(),
             site,
             shield,
             data_dir,
@@ -190,6 +197,11 @@ impl App {
         &self.ledger
     }
 
+    /// System `site`: the one every environment has, and the one a request or a call that names none is for.
+    pub fn site(&self) -> Arc<System> {
+        self.site.clone()
+    }
+
     /// The system called `name`, if the harness holds one.
     pub fn system(&self, name: &str) -> Option<Arc<System>> {
         self.systems.read().unwrap_or_else(|e| e.into_inner()).get(name).cloned()
@@ -198,6 +210,16 @@ impl App {
     /// Every system the harness holds, by name.
     pub fn systems(&self) -> Vec<Arc<System>> {
         self.systems.read().unwrap_or_else(|e| e.into_inner()).values().cloned().collect()
+    }
+
+    /// Holds `system` from now on (`systems::create`, `systems::open_all`).
+    pub(crate) fn add_system(&self, system: Arc<System>) {
+        self.systems.write().unwrap_or_else(|e| e.into_inner()).insert(system.name.clone(), system);
+    }
+
+    /// Holds system `name` no longer: what still has it finishes on it (`systems::delete`).
+    pub(crate) fn remove_system(&self, name: &str) -> Option<Arc<System>> {
+        self.systems.write().unwrap_or_else(|e| e.into_inner()).remove(name)
     }
 
     /// The chat model, when one is configured.

@@ -18,6 +18,8 @@ CREATE INDEX IF NOT EXISTS login_attempts_at ON login_attempts(at);
 CREATE TABLE IF NOT EXISTS known_devices(id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT NOT NULL UNIQUE, who TEXT NOT NULL,
   failures INTEGER NOT NULL DEFAULT 0, at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE INDEX IF NOT EXISTS known_devices_who ON known_devices(who);
+CREATE TABLE IF NOT EXISTS systems(name TEXT PRIMARY KEY, title TEXT NOT NULL, engine TEXT NOT NULL, location TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')));
 ";
 
 /// One system's own tables.

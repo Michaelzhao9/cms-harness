@@ -28,22 +28,22 @@ async fn a_call_for_a_member_meets_what_that_members_own_request_meets() {
     let (outsider, _) = member(&app, "club", "zhang", "").await;
 
     // A read, as the function answers that member; the function is told it is their assistant asking.
-    let (status, body) = as_member(app.clone(), get("/shelf/_fn/books"), reader).await;
+    let (status, body) = as_member(app.site(), get("/shelf/_fn/books"), reader).await;
     assert_eq!((status, body["assistant"] == true, body["books"].as_array().unwrap().len()), (200, true, 2), "{body}");
     // What the function refuses the person, it refuses their assistant, in the function's own words.
     let add = json!({ "action": "add", "title": "围城", "stock": 1 });
-    assert_eq!(as_member(app.clone(), post("/shelf/_fn/books", add.clone()), reader).await, (403, json!({ "error": "只有管理员能上架。" })));
-    assert_eq!(as_member(app.clone(), post("/shelf/_fn/books", add), keeper).await.0, 200);
+    assert_eq!(as_member(app.site(), post("/shelf/_fn/books", add.clone()), reader).await, (403, json!({ "error": "只有管理员能上架。" })));
+    assert_eq!(as_member(app.site(), post("/shelf/_fn/books", add), keeper).await.0, 200);
     // A member of another surface is nobody at this one's door, as their page's request would be; so is nobody.
     for nobody in [outsider, 999_999] {
-        assert_eq!(as_member(app.clone(), get("/shelf/_fn/books"), nobody).await.0, 401);
+        assert_eq!(as_member(app.site(), get("/shelf/_fn/books"), nobody).await.0, 401);
     }
     // A function that is not published, and a module, are not there.
     for path in ["/shelf/_fn/draft", "/shelf/_fn/_lib"] {
-        assert_eq!(as_member(app.clone(), get(path), reader).await.0, 404, "{path}");
+        assert_eq!(as_member(app.site(), get(path), reader).await.0, 404, "{path}");
     }
     // What such a call writes says in its history whose assistant did it.
-    assert_eq!(as_member(app.clone(), post("/shelf/_fn/books", json!({ "action": "borrow", "id": three_body })), reader).await.0, 200);
+    assert_eq!(as_member(app.site(), post("/shelf/_fn/books", json!({ "action": "borrow", "id": three_body })), reader).await.0, 200);
     assert_eq!(stock(&app, three_body), (1, 1));
     let marked: i64 = app.conn().query_row("SELECT count(*) FROM versions WHERE note LIKE ?1", [format!("%会员 #{reader} 的助理代办%")], |r| r.get(0)).unwrap();
     assert!(marked >= 2, "the book and the loan: {marked}");
@@ -55,21 +55,21 @@ async fn a_read_that_tries_to_write_leaves_nothing_behind_and_a_rehearsal_sees_n
     let (three_body, _) = shelf(&app);
     let (reader, _) = member(&app, "shelf", "xiaoli", "读者").await;
     // A read, as the assistant makes it: a trial. The function answers, and what it wrote is gone.
-    let (status, body) = rehearse_as(app.clone(), get("/shelf/_fn/peek"), reader).await;
+    let (status, body) = rehearse_as(app.site(), get("/shelf/_fn/peek"), reader).await;
     assert_eq!((status, body, stock(&app, three_body)), (200, json!({ "peeked": true }), (2, 0)));
     // The same address asked by a page is the function's own business.
-    let (status, _) = as_member(app.clone(), Call { assistant: false, ..get("/shelf/_fn/peek") }, reader).await;
+    let (status, _) = as_member(app.site(), Call { assistant: false, ..get("/shelf/_fn/peek") }, reader).await;
     assert_eq!((status, stock(&app, three_body).1), (200, 1));
 
     // A rehearsal answers what the function would, and leaves everything as it was.
     let borrow = json!({ "action": "borrow", "id": three_body });
-    let (status, would) = rehearse_as(app.clone(), post("/shelf/_fn/books", borrow.clone()), reader).await;
+    let (status, would) = rehearse_as(app.site(), post("/shelf/_fn/books", borrow.clone()), reader).await;
     assert_eq!((status, &would["left"], stock(&app, three_body)), (200, &json!(1), (2, 1)), "{would}");
     // It reads what is live: a draft an admin left on the book is not shown to a member.
     ok(&app, &builder(), "update_record", json!({ "id": three_body, "data": { "stock": 99 }, "note": "n" }));
-    assert_eq!(rehearse_as(app.clone(), post("/shelf/_fn/books", borrow), reader).await.1["left"], 1);
+    assert_eq!(rehearse_as(app.site(), post("/shelf/_fn/books", borrow), reader).await.1["left"], 1);
     // And meets the same door: nobody is refused before anything runs.
-    assert_eq!(rehearse_as(app.clone(), post("/shelf/_fn/books", json!({})), 999_999).await.0, 401);
+    assert_eq!(rehearse_as(app.site(), post("/shelf/_fn/books", json!({})), 999_999).await.0, 401);
 }
 
 #[tokio::test(flavor = "multi_thread")]

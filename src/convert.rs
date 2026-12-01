@@ -24,9 +24,9 @@ pub const SYSTEM_TABLES: [&str; 30] = [
 ];
 
 /// Every table of the harness's ledger (`store::setup_ledger`), each before the ones that point at it.
-pub const LEDGER_TABLES: [&str; 14] = [
+pub const LEDGER_TABLES: [&str; 15] = [
     "admins", "admin_sessions", "preview_tokens", "api_keys", "login_attempts", "llm_settings", "web_search", "shield_events",
-    "shield_blocked", "skills", "skill_files", "connections", "known_devices", "site_settings",
+    "shield_blocked", "skills", "skill_files", "connections", "known_devices", "site_settings", "systems",
 ];
 
 /// The ledger's tables no system has: SQL naming one of them runs on the ledger, never on a system.

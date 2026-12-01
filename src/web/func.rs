@@ -91,5 +91,5 @@ pub async fn live(app: Shared, req: Request) -> Response {
     let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
     let ip = super::client_key(&parts.headers, peer, super::trust_proxy());
     let call = Call { method, path, query, body, member: None, headers, raw, ip, timer: None, assistant: false };
-    response(calls::run_live(app, call, Who::Session { token, site_path }).await)
+    response(calls::run_live(app.site(), call, Who::Session { token, site_path }).await)
 }

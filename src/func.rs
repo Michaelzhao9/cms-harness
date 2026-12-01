@@ -33,7 +33,6 @@ use crate::{access, changes, query};
 use rquickjs::{Context, Ctx, Function, Module, Promise, Runtime};
 use crate::db::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -668,7 +667,7 @@ fn hashed(op: &str, args: Value) -> Result<Value, String> {
 #[allow(clippy::too_many_arguments)]
 /// `accounts`: whose accounts the function's surface takes (`ends::accounts_at`): the only ones it can make, read
 /// or change; any other is nobody to it. `mark`: what is added to the note of each write (an assistant's call).
-fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: bool, actor: &str, owner: Option<i64>, timer: bool, accounts: &str, mark: &str) -> Result<Value, String> {
+fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry: bool, actor: &str, owner: Option<i64>, timer: bool, accounts: &str, mark: &str) -> Result<Value, String> {
     // Members are not a collection. Who a member is stays theirs; the attributes a builder gave them are what a
     // function may set, under the checks of the admin's `set_member_data`.
     // Handing accounts out is a function's to do as well (a staff screen): making one, a new password for someone
@@ -783,7 +782,7 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
             let (mut docs, mut refused) = (Vec::with_capacity(list.len()), None);
             for data in list {
                 let doc = normalize(&def, &json!({}), data).and_then(|d| fill_defaults(&def, d)).map(|d| access::clean(&def, d));
-                match doc.and_then(|doc| crate::media::check_fields(uploads, &def, data).map(|()| doc)) {
+                match doc.and_then(|doc| crate::media::check_fields(sys, &def, data).map(|()| doc)) {
                     Ok(doc) => docs.push(doc),
                     Err(e) => {
                         refused = Some((docs.len(), e));
@@ -808,7 +807,7 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
             let Live { text, draft, .. } = stored(conn, &def, id)?.ok_or_else(|| format!("集合“{collection}”里没有线上的记录 {id}。"))?;
             let old: Value = serde_json::from_str(&text).map_err(|e| format!("记录 {id} 的内容已损坏：{e}"))?;
             let doc = access::clean(&def, normalize(&def, &old, &args[2])?);
-            crate::media::check_fields(uploads, &def, &args[2])?;
+            crate::media::check_fields(sys, &def, &args[2])?;
             // `db.update(collection, id, data, { version })`: refused when the record moved on since that version.
             access::write_live(conn, &def, id, &text, draft.as_deref(), &args[2], &doc, args[3]["version"].as_i64(), actor, &format!("函数修改{mark}")).map_err(|(_, e)| e)?;
             Ok(json!(id))
@@ -863,16 +862,16 @@ fn crypto(args: &Value) -> Result<Value, String> {
 /// A live run that asks to call a service before it has written anything stops there (`Again::OnReader`): the
 /// writer is not held while a service is waited for. A trial run (`dry`) sends nothing to a service and signs
 /// nothing for real: a draft reaches nothing outside before a person publishes it.
-pub fn run(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, dry: bool) -> Outcome {
-    run_as(conn, uploads, name, source, call, if dry { How::Draft } else { How::Live }, None)
+pub fn run(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call, dry: bool) -> Outcome {
+    run_as(conn, sys, name, source, call, if dry { How::Draft } else { How::Live }, None)
 }
 
 /// A live run that keeps nothing: the published function against the live data, as it would go at this moment,
 /// with everything it writes undone and nothing sent to an outside service (as in a trial run). What a member's
 /// assistant shows that member before they approve a change. Unlike a trial run (`run` with `dry`) it reads no
 /// draft: a member is never shown what is not published.
-pub fn rehearse(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call) -> Outcome {
-    run_as(conn, uploads, name, source, call, How::Rehearse, None)
+pub fn rehearse(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call) -> Outcome {
+    run_as(conn, sys, name, source, call, How::Rehearse, None)
 }
 
 /// How a run goes about it.
@@ -890,11 +889,11 @@ enum How {
 /// is stopped there, having written nothing (`Again::AtWriter`): it is to be run again at the writer. Unless it has
 /// called a service by then (it is not run again: the service would be asked twice), or `at_once`: then it moves
 /// to the writer, takes its turn there, and goes on, reading and writing there from then on.
-pub fn run_reading(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, on: &OnReader<'_>) -> Outcome {
-    run_as(conn, uploads, name, source, call, How::Live, Some(on))
+pub fn run_reading(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call, on: &OnReader<'_>) -> Outcome {
+    run_as(conn, sys, name, source, call, How::Live, Some(on))
 }
 
-fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, how: How, reading: Option<&OnReader<'_>>) -> Outcome {
+fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call, how: How, reading: Option<&OnReader<'_>>) -> Outcome {
     // `dry`: the drafts are what it reads. `trial`: nothing it does counts.
     let (dry, trial) = (how == How::Draft, how != How::Live);
     // What the run writes is kept or undone as one; a write that fails undoes only itself, so the script can carry on.
@@ -935,8 +934,8 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
     // The writer a run on a reader moves to, and its part of the run there: declared first, dropped last.
     let writer: std::cell::OnceCell<Option<crate::Writer<'_>>> = std::cell::OnceCell::new();
     let mut moved: Option<crate::db::Savepoint<'_>> = None;
-    // Where its keys open, beside the uploads.
-    let data_dir = uploads.parent().unwrap_or(uploads);
+    // Where its keys open: the data folder's own key.
+    let data_dir = sys.home.as_path();
     let (mut logs, mut calls, mut told, mut wrote, mut asked, mut again) = (vec![], 0, 0, false, 0, Again::No);
     let result = match spawned {
         Err(e) => Err(format!("启动运行环境失败：{e}")),
@@ -1064,7 +1063,7 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                             // On Postgres a statement that fails spoils everything up to the nearest savepoint.
                             let one = at.savepoint("hc_fn_call").map_err(db)?;
                             let accounts = crate::ends::accounts_at(at, call.path.trim_start_matches('/'), dry);
-                            let out = data_call(at, uploads, &op, &a, dry, &actor, owner, call.timer.is_some(), &accounts, &mark);
+                            let out = data_call(at, sys, &op, &a, dry, &actor, owner, call.timer.is_some(), &accounts, &mark);
                             match one.release() {
                                 Ok(()) => out,
                                 Err(e) => out.and(Err(db(e))),
@@ -1295,7 +1294,7 @@ pub(crate) struct RunFunction {
 }
 
 /// `run_function`: a trial run of the draft at `path`. Nothing it writes is kept.
-pub(crate) fn trial(conn: &Connection, uploads: &Path, a: RunFunction) -> Result<Value, String> {
+pub(crate) fn trial(conn: &Connection, sys: &crate::System, a: RunFunction) -> Result<Value, String> {
     let RunFunction { path, method, query, body, member_id, member: as_member, headers, raw, timer } = a;
     let (path, timer) = (path.as_str(), timer.unwrap_or(false));
     if !path.starts_with('/') {
@@ -1323,7 +1322,7 @@ pub(crate) fn trial(conn: &Connection, uploads: &Path, a: RunFunction) -> Result
             return Err(format!("timer: true 是环境自己在调用，没有请求，函数只会收到 req.timer：不要再给 {}。", sent.join("、")));
         }
         let call = Call { method: "TIMER".into(), path: path.to_string(), timer: Some(crate::timers::stamp(conn, "run_function", None)), ..Default::default() };
-        return Ok(done(run(conn, uploads, &name, &source, &call, true)));
+        return Ok(done(run(conn, sys, &name, &source, &call, true)));
     }
     let member = match (member_id, as_member) {
         (Some(_), Some(_)) => return Err("member 和 member_id 只给一个：member_id 是已有的会员，member 是一个假想的会员。".into()),
@@ -1355,7 +1354,7 @@ pub(crate) fn trial(conn: &Connection, uploads: &Path, a: RunFunction) -> Result
     }
     let body = body.unwrap_or_else(|| if raw.is_empty() { Value::Null } else { serde_json::from_str(&raw).unwrap_or_else(|_| json!(raw)) });
     let call = Call { method: method.as_deref().unwrap_or("GET").to_ascii_uppercase(), path: path.to_string(), query, body, member, headers, raw, ip: "127.0.0.1".into(), timer: None, assistant: false };
-    Ok(done(run(conn, uploads, &name, &source, &call, true)))
+    Ok(done(run(conn, sys, &name, &source, &call, true)))
 }
 
 /// `a=1&b=%E5%B0%8F` as pairs of text.

@@ -62,6 +62,26 @@ pub fn save_old(conn: &Connection, data_dir: &Path) -> Result<PathBuf, String> {
     written.map(|()| path)
 }
 
+/// One system alone: its database (as `systems/<name>/data.db`, a SQLite file) and its uploads, kept as
+/// `<data>/backups/system-<name>-<time>.zip` before it is deleted (`systems::delete`); returns where.
+// ponytail: format 2 without a ledger, which a restore of the whole refuses; restoring one system alone comes with
+// task 6 of the systems plan.
+pub fn save_system(system: &crate::System, data_dir: &Path) -> Result<PathBuf, String> {
+    let dir = data_dir.join("backups");
+    crate::store::private_dir(&dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
+    let path = dir.join(format!("system-{}-{}.zip", system.name, chrono_now().replace(':', "-")));
+    let tmp = data_dir.join(format!(".backup-{}.db", rand_suffix()));
+    let written = save_db(&system.conn(), &tmp).and_then(|()| {
+        let file = crate::store::private_file(&path).map_err(|e| format!("写备份失败：{e}"))?;
+        write_zip(&[(&format!("systems/{}/data.db", system.name), &tmp)], 2, &system.uploads(), file)
+    });
+    remove_db(&tmp);
+    if written.is_err() {
+        let _ = std::fs::remove_file(&path);
+    }
+    written.map(|()| path)
+}
+
 /// Writes everything `conn` holds to `to` as one SQLite file, replacing what is there: the database of a backup,
 /// and the copy kept before a switch of version or rehearsed on (`rehearse`).
 pub fn save_db(conn: &Connection, to: &Path) -> Result<(), String> {

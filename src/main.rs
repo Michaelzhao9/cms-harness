@@ -173,7 +173,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
-            serve(ledger, conn, data, port)
+            serve(ledger, conn, data, port, url)
         }
         Some("admin") => {
             let (Some(email), role) = (args.get(1), args.get(2).map(String::as_str).unwrap_or("admin")) else {
@@ -359,7 +359,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection, data: PathBuf, port: String) -> ExitCode {
+fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection, data: PathBuf, port: String, url: Option<String>) -> ExitCode {
     if let Err(e) = changes::sync_all_indexes(&conn) {
         eprintln!("重建字段索引失败：{e}");
         return ExitCode::FAILURE;
@@ -379,6 +379,14 @@ fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection,
     let app = App::new(ledger, conn, data, origin.trim_end_matches('/').to_string(), env("HC_SITE_NAME", "CMS Harness"));
     if let Some(o) = admin_origin {
         let _ = app.env_admin_origin.set(o);
+    }
+    if let Some(url) = url {
+        let _ = app.postgres.set(url);
+    }
+    // Every system the ledger lists, beside `site`.
+    if let Err(e) = cms_harness::systems::open_all(&app) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
     }
     match std::env::var("HC_END_SUBDOMAINS").ok().as_deref().map(str::trim) {
         None | Some("") => {}

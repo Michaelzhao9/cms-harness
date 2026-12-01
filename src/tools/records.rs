@@ -318,7 +318,7 @@ pub(super) fn translation_status(conn: &Connection, a: TranslationStatus) -> Res
     Ok(json!(out))
 }
 
-pub(super) fn create_record(app: &App, conn: &Connection, actor: &Actor, a: CreateRecord) -> Result<Value, String> {
+pub(super) fn create_record(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, a: CreateRecord) -> Result<Value, String> {
     let note = check_note(&a.note)?;
     let def = changes::effective_def(conn, &a.collection)?;
     if def.single && changes::record_count(conn, &a.collection)? > 0 {
@@ -326,7 +326,7 @@ pub(super) fn create_record(app: &App, conn: &Connection, actor: &Actor, a: Crea
     }
     // A draft may wait for its required fields: publishing asks for them (`changes::verify`).
     let doc = crate::schema::fill_defaults(&def, crate::schema::normalize_draft(&def, &json!({}), &a.data)?)?;
-    crate::media::check_fields(&app.data_dir.join("uploads"), &def, &a.data)?;
+    crate::media::check_fields(sys, &def, &a.data)?;
     changes::check_unique(conn, &def, None, &doc, false)?;
     check_relations(conn, &def, &doc)?;
     let doc = own_links(conn, &app.origin, &def, doc);
@@ -341,7 +341,7 @@ pub(super) fn create_record(app: &App, conn: &Connection, actor: &Actor, a: Crea
     Ok(json!({ "id": id, "slug": slug, "status": load_record(conn, id)?.status() }))
 }
 
-pub(super) fn update_record(app: &App, conn: &Connection, actor: &Actor, a: UpdateRecord) -> Result<Value, String> {
+pub(super) fn update_record(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, a: UpdateRecord) -> Result<Value, String> {
     let note = check_note(&a.note)?;
     let row = load_record(conn, a.id)?;
     if row.status() == "deleting" {
@@ -351,7 +351,7 @@ pub(super) fn update_record(app: &App, conn: &Connection, actor: &Actor, a: Upda
     // Only a live copy: it follows the live definition, drafts follow the one in force for drafts.
     let base = draft_of(conn, a.id, &row)?;
     let doc = own_links(conn, &app.origin, &def, crate::schema::normalize_draft(&def, &base, &a.data)?);
-    crate::media::check_fields(&app.data_dir.join("uploads"), &def, &a.data)?;
+    crate::media::check_fields(sys, &def, &a.data)?;
     changes::check_unique(conn, &def, Some(a.id), &doc, false)?;
     check_relations(conn, &def, &a.data)?;
     // The change and the new address, or neither: an address that is refused is answered with nothing written.
@@ -613,7 +613,7 @@ pub(super) fn pending_view(conn: &Connection) -> Result<Value, String> {
 }
 
 /// `change_records`: every record chosen, changed as one, or none of them. Drafts, like every admin write.
-pub(super) fn change_records(app: &App, conn: &Connection, actor: &Actor, a: ChangeRecords) -> Result<Value, String> {
+pub(super) fn change_records(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, a: ChangeRecords) -> Result<Value, String> {
     let note = check_note(&a.note)?;
     let removing = a.delete == Some(true);
     if usize::from(a.set.is_some()) + usize::from(a.script.is_some()) + usize::from(removing) + usize::from(a.owner_to.is_some()) != 1 {
@@ -713,7 +713,6 @@ pub(super) fn change_records(app: &App, conn: &Connection, actor: &Actor, a: Cha
         }
         _ => unreachable!("one of the three, checked above"),
     };
-    let uploads = app.data_dir.join("uploads");
     let (mut changed, mut sample) = (0, vec![]);
     for ((r, base), data) in rows.iter().zip(&bases).zip(&wanted) {
         let at = |e: String| format!("记录 {}：{e} 什么都没有改。", r.id);
@@ -729,7 +728,7 @@ pub(super) fn change_records(app: &App, conn: &Connection, actor: &Actor, a: Cha
         if doc == *base {
             continue;
         }
-        crate::media::check_fields(&uploads, &def, &data).map_err(at)?;
+        crate::media::check_fields(sys, &def, &data).map_err(at)?;
         changes::check_unique(&tx, &def, Some(r.id), &doc, false).map_err(at)?;
         check_relations(&tx, &def, &data).map_err(at)?;
         changes::save_draft(&tx, actor, &Target::Record(r.id), &doc, note).map_err(at)?;

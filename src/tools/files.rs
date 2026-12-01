@@ -12,7 +12,7 @@ pub(super) struct UploadMedia {
     pub(super) data_base64: String,
 }
 
-pub(super) fn upload_media(app: &App, a: UploadMedia) -> Result<Value, String> {
+pub(super) fn upload_media(sys: &crate::System, a: UploadMedia) -> Result<Value, String> {
     use base64::Engine;
     // Reject before decoding: base64 is 4/3 the size of the bytes.
     // Some clients wrap base64 at 76 characters; line breaks and spaces are not part of the data.
@@ -26,7 +26,7 @@ pub(super) fn upload_media(app: &App, a: UploadMedia) -> Result<Value, String> {
     if bytes.len() > crate::media::MAX_BYTES_INLINE {
         return Err(format!("“{}”太大：通过工具上传最大 {} MB，更大的文件请用 POST /api/v1/media。", a.filename, crate::media::MAX_BYTES_INLINE >> 20));
     }
-    Ok(crate::media::stored(app, crate::media::store_upload(app, &a.filename, &bytes)?))
+    Ok(crate::media::stored(sys, crate::media::store_upload(sys, &a.filename, &bytes)?))
 }
 
 // ---- site files ----

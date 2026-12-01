@@ -126,7 +126,7 @@ fn a_function_reads_the_version_and_may_write_on_it() {
         let conn = app.conn();
         let (name, source) = cms_harness::func::find(&conn, cms_harness::site::Mode::Live, "/_fn/edit", false).unwrap();
         let call = cms_harness::func::Call { method: "POST".into(), path: "/_fn/edit".into(), body, ..Default::default() };
-        cms_harness::func::run(&conn, &app.data_dir.join("uploads"), &name, &source, &call, false)
+        cms_harness::func::run(&conn, &app, &name, &source, &call, false)
     };
     let done = run(json!({"id": id, "text": "b"}));
     assert_eq!(done.status, 200, "{:?}", done.error);

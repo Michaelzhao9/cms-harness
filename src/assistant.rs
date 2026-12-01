@@ -465,7 +465,7 @@ pub fn approve(app: &Shared, who: &Who, id: &str) -> Result<(), String> {
     let (app, who) = (app.clone(), who.clone());
     tokio::spawn(async move {
         let call = Call { method: "POST".into(), path: pending.path.clone(), raw: pending.body.to_string(), body: pending.body.clone(), ip: who.ip.clone(), assistant: true, ..Default::default() };
-        let (status, body) = crate::calls::as_member(app.clone(), call, who.member).await;
+        let (status, body) = crate::calls::as_member(app.site(), call, who.member).await;
         let mut results = pending.results;
         let said = format!("本人同意了，这一步已经做了。功能的回答：{}", json!({ "status": status, "body": body }));
         results.push(Block::ToolResult { tool_use_id: pending.tool_use, content: crate::chat::within_reading(said), is_error: status >= 400 });
@@ -672,7 +672,7 @@ async fn run(app: Shared, who: Who, id: u64, model: Arc<dyn Model>) {
                     // A read runs as a trial: whatever the function tries to write is not kept, whatever it or its
                     // description says. Nobody was asked about it.
                     let call = Call { method: "GET".into(), path: offered.path.clone(), query: query_of(&input), ip: who.ip.clone(), assistant: true, ..Default::default() };
-                    let (status, body) = crate::calls::rehearse_as(app.clone(), call, who.member).await;
+                    let (status, body) = crate::calls::rehearse_as(app.site(), call, who.member).await;
                     let outcome = if status < 400 { "ok" } else { "failed" };
                     app.assistant.update(&key, id, |c| c.log.push(Entry::Step { kind: "read", function, outcome, status: Some(status) }));
                     results.push(answer(crate::chat::within_reading(json!({ "status": status, "body": body }).to_string()), status >= 400));
@@ -690,7 +690,7 @@ async fn run(app: Shared, who: Who, id: u64, model: Arc<dyn Model>) {
                     }
                     // Tried out first, keeping nothing: one that would fail is not put before the person.
                     let call = Call { method: "POST".into(), path: offered.path.clone(), raw, body: body.clone(), ip: who.ip.clone(), assistant: true, ..Default::default() };
-                    let (status, would) = crate::calls::rehearse_as(app.clone(), call, who.member).await;
+                    let (status, would) = crate::calls::rehearse_as(app.site(), call, who.member).await;
                     if status >= 400 {
                         app.assistant.update(&key, id, |c| c.log.push(Entry::Step { kind: "change", function, outcome: "failed", status: Some(status) }));
                         let said = format!("试了一下，这一步现在做不成，没有去问本人。功能的回答：{}", json!({ "status": status, "body": would }));

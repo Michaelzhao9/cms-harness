@@ -56,6 +56,31 @@ pub(super) struct SetMemberSignup {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct CreateSystem {
+    /// Its name: lowercase letters, digits and `-`, at most 32, such as "staff".
+    pub(super) name: String,
+    /// What people call it, such as "员工管理系统".
+    pub(super) title: String,
+    /// "sqlite" (the default: a database file of its own) or "postgres" (a schema of its own on the environment's
+    /// Postgres, when it has one).
+    pub(super) engine: Option<String>,
+    /// Why it is made, in one sentence.
+    pub(super) note: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DeleteSystem {
+    /// The system to delete.
+    pub(super) name: String,
+    /// Its name again: that the whole system is to go, for good.
+    pub(super) confirm: String,
+    /// Why it is deleted, in one sentence.
+    pub(super) note: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RehearseUpgrade {
     /// The version to rehearse, as "0.6.0": one already kept on this server.
     pub(super) version: String,

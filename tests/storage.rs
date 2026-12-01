@@ -32,7 +32,7 @@ fn written_by_a_function(app: &Shared) -> i64 {
     let conn = app.conn();
     let job = cms_harness::func::find(&conn, cms_harness::site::Mode::Live, "/_fn/put", false).unwrap();
     let call = cms_harness::func::Call { method: "POST".into(), path: "/_fn/put".into(), ..Default::default() };
-    let done = cms_harness::func::run(&conn, &app.data_dir.join("uploads"), &job.0, &job.1, &call, false);
+    let done = cms_harness::func::run(&conn, app, &job.0, &job.1, &call, false);
     done.body["id"].as_i64().unwrap()
 }
 

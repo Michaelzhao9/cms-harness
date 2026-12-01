@@ -51,14 +51,22 @@ fn temp_dir() -> std::path::PathBuf {
 #[allow(dead_code)]
 pub fn app_at(origin: &str) -> Shared {
     let dir = temp_dir();
-    App::new(ledger_in(&dir), store::setup(db()).unwrap(), dir, origin.into(), "测试站".into())
+    on_server(App::new(ledger_in(&dir), store::setup(db()).unwrap(), dir, origin.into(), "测试站".into()))
+}
+
+/// The app told of the Postgres server the tests run on, if they do: a system may be made there.
+fn on_server(app: Shared) -> Shared {
+    if let Ok(url) = std::env::var("HC_TEST_DATABASE_URL") {
+        let _ = app.postgres.set(url);
+    }
+    app
 }
 
 /// An app whose system `site` is `conn` (set up here), with a ledger of its own beside it: the two are different
 /// databases, as on a server.
 pub fn app_on(conn: cms_harness::db::Connection) -> Shared {
     let dir = temp_dir();
-    App::new(ledger_in(&dir), store::setup(conn).unwrap(), dir, "http://127.0.0.1:4200".into(), "测试站".into())
+    on_server(App::new(ledger_in(&dir), store::setup(conn).unwrap(), dir, "http://127.0.0.1:4200".into(), "测试站".into()))
 }
 
 pub fn app() -> Shared {
@@ -70,7 +78,7 @@ pub fn app() -> Shared {
 pub fn pooled_app() -> Shared {
     let dir = temp_dir();
     let site = if std::env::var("HC_TEST_DATABASE_URL").is_ok() { db() } else { file_db() };
-    App::new(file_ledger(&dir), store::setup(site).unwrap(), dir, "http://127.0.0.1:4200".into(), "测试站".into())
+    on_server(App::new(file_ledger(&dir), store::setup(site).unwrap(), dir, "http://127.0.0.1:4200".into(), "测试站".into()))
 }
 
 /// A writer of its own on the database `app` is on, as another server on it has one: `None` for a database in

@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 /// A live run of `source` as the function `_fn/t.js`, for member 7.
 fn call(app: &Shared, source: &str, body: Value) -> Outcome {
     let call = Call { method: "POST".into(), path: "/_fn/t".into(), body, member: Some(json!({"id": 7, "email": "m@example.com", "name": ""})), ..Default::default() };
-    run(&app.conn(), &app.data_dir.join("uploads"), "_fn/t.js", source, &call, false)
+    run(&app.conn(), app, "_fn/t.js", source, &call, false)
 }
 
 fn ids(out: &Outcome) -> Vec<i64> {

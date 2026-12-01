@@ -32,7 +32,7 @@ async fn what_a_timer_writes_is_no_visitors_submission() {
     let conn = app.conn();
     let (name, source) = cms_harness::func::find(&conn, cms_harness::site::Mode::Live, "/_fn/_jobs/fill", true).unwrap();
     let call = cms_harness::func::Call { method: "TIMER".into(), path: "/_fn/_jobs/fill".into(), timer: Some(json!({"name": "fill"})), ..Default::default() };
-    let ran = cms_harness::func::run(&conn, &app.data_dir.join("uploads"), &name, &source, &call, false);
+    let ran = cms_harness::func::run(&conn, &app, &name, &source, &call, false);
     assert!(ran.error.is_none(), "{:?}", ran.error);
     drop(conn);
     assert_eq!(cms_harness::access::new_submissions(&app.conn(), "logs", None), 0, "two records, no visitor's");

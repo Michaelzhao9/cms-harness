@@ -10,7 +10,7 @@
 //! someone else has one.
 
 use crate::db::OptionalExtension;
-use crate::App;
+use crate::System;
 use image::{DynamicImage, ImageDecoder, ImageEncoder};
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
@@ -196,12 +196,13 @@ pub fn for_model(bytes: &[u8]) -> Option<(&'static str, Vec<u8>)> {
     encode(&img, !clear, 80, None).map(|b| (if clear { "image/png" } else { "image/jpeg" }, b))
 }
 
-/// Validates and stores the bytes; returns `/uploads/<name>`. The claimed filename is only used in messages.
-pub fn store_upload(app: &App, filename: &str, bytes: &[u8]) -> Result<String, String> {
+/// Validates and stores the bytes in `sys`'s uploads; returns `/uploads/<name>` (another system than `site`:
+/// `/uploads/~<system>/<name>`, `System::upload_url`). The claimed filename is only used in messages.
+pub fn store_upload(sys: &System, filename: &str, bytes: &[u8]) -> Result<String, String> {
     let (bytes, ext) = checked(filename, bytes)?;
     let name = format!("{}.{ext}", &hex::encode(Sha256::digest(&bytes))[..32]);
-    put(&app.data_dir.join("uploads"), &name, filename, &bytes)?;
-    Ok(format!("/uploads/{name}"))
+    put(&sys.uploads(), &name, filename, &bytes)?;
+    Ok(format!("{}{name}", sys.upload_url()))
 }
 
 /// What is kept of an upload, once it is known to be one of the accepted formats within the limits: (bytes, extension).
@@ -257,9 +258,9 @@ pub const QUOTA: &str = "上传太多了";
 /// What every member's files may take together.
 const ALL_MEMBERS_BYTES: i64 = 20 << 30;
 
-pub fn store_member_upload(app: &App, member: i64, filename: &str, bytes: &[u8]) -> Result<String, String> {
+pub fn store_member_upload(sys: &System, member: i64, filename: &str, bytes: &[u8]) -> Result<String, String> {
     let db = |e: crate::db::Error| format!("读取数据库失败：{e}");
-    let (today, total, everyone): (i64, i64, i64) = app
+    let (today, total, everyone): (i64, i64, i64) = sys
         .read()
         .query_row(
             "SELECT count(CASE WHEN created_at > datetime('now', '-1 day') THEN 1 END), coalesce(sum(bytes), 0), (SELECT coalesce(sum(bytes), 0) FROM member_files)
@@ -284,21 +285,26 @@ pub fn store_member_upload(app: &App, member: i64, filename: &str, bytes: &[u8])
     hash.update(format!("member:{member}:"));
     hash.update(&bytes);
     let name = format!("{}.{ext}", &hex::encode(hash.finalize())[..32]);
-    put(&app.data_dir.join("uploads").join(MEMBER_DIR), &name, filename, &bytes)?;
+    put(&sys.uploads().join(MEMBER_DIR), &name, filename, &bytes)?;
     // The same file again is the one already there, counted once.
-    app.conn()
+    sys.conn()
         .execute("INSERT INTO member_files(name, member_id, bytes) VALUES (?1, ?2, ?3) ON CONFLICT(name) DO NOTHING", crate::db::params![name, member, bytes.len() as i64])
         .map_err(db)?;
-    Ok(format!("{MEMBER_PREFIX}{name}"))
+    Ok(format!("{}{MEMBER_DIR}/{name}", sys.upload_url()))
 }
 
-/// The names of members' files a text mentions (`/uploads/m/<name>`), wherever in it: a media field, or a picture
-/// in rich text.
+/// The names of members' files a text mentions (`/uploads/m/<name>`, or another system's `/uploads/~<system>/m/<name>`),
+/// wherever in it: a media field, or a picture in rich text.
 pub fn member_files_in(text: &str) -> Vec<&str> {
     let mut out: Vec<&str> = text
-        .match_indices(MEMBER_PREFIX)
-        .filter_map(|(at, _)| {
-            let rest = &text[at + MEMBER_PREFIX.len()..];
+        .match_indices("/uploads/")
+        .filter_map(|(at, found)| {
+            let mut rest = &text[at + found.len()..];
+            if let Some(after) = rest.strip_prefix('~') {
+                let name = after.find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')).unwrap_or(after.len());
+                rest = after[name..].strip_prefix('/')?;
+            }
+            let rest = rest.strip_prefix("m/")?;
             let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.')).unwrap_or(rest.len());
             known(&rest[..end]).map(|_| &rest[..end])
         })
@@ -334,9 +340,9 @@ pub fn note_new_uses(conn: &crate::db::Connection, ids: &[i64], docs: &[String])
 /// Removes members' files that no live record has held for a day. Returns how many went.
 // ponytail: a file only a draft holds (an admin who put a member's file in a draft) counts as unused; count drafts
 // in `note_uses` too if that ever matters.
-pub fn sweep(app: &App) -> Result<usize, String> {
+pub fn sweep(sys: &System) -> Result<usize, String> {
     let db = |e: crate::db::Error| format!("读取数据库失败：{e}");
-    let conn = app.conn();
+    let conn = sys.conn();
     let names: Vec<String> = conn
         .prepare(&format!(
             "SELECT name FROM member_files f WHERE created_at < datetime('now', '{UNUSED_FOR}')
@@ -347,7 +353,7 @@ pub fn sweep(app: &App) -> Result<usize, String> {
         .map_err(db)?
         .collect::<Result<_, _>>()
         .map_err(db)?;
-    let dir = app.data_dir.join("uploads").join(MEMBER_DIR);
+    let dir = sys.uploads().join(MEMBER_DIR);
     for name in &names {
         let _ = std::fs::remove_file(dir.join(name));
         conn.execute("DELETE FROM member_files WHERE name = ?1", [name]).map_err(db)?;
@@ -357,10 +363,10 @@ pub fn sweep(app: &App) -> Result<usize, String> {
 }
 
 /// A member's file: (its owner, bytes, content type), when there is one by that name.
-pub fn read_member_file(app: &App, conn: &crate::db::Connection, name: &str) -> Option<(i64, Vec<u8>, &'static str)> {
+pub fn read_member_file(sys: &System, conn: &crate::db::Connection, name: &str) -> Option<(i64, Vec<u8>, &'static str)> {
     let ct = known(name)?;
     let owner: i64 = conn.query_row("SELECT member_id FROM member_files WHERE name = ?1", [name], |r| r.get(0)).ok()?;
-    Some((owner, std::fs::read(app.data_dir.join("uploads").join(MEMBER_DIR).join(name)).ok()?, ct))
+    Some((owner, std::fs::read(sys.uploads().join(MEMBER_DIR).join(name)).ok()?, ct))
 }
 
 /// The content type of a stored file's name; only `<32 lowercase hex>.<ext>` is one.
@@ -371,21 +377,23 @@ fn known(name: &str) -> Option<&'static str> {
 }
 
 /// `name` is the part after `/uploads/`; only `<32 lowercase hex>.<ext>` is accepted.
-pub fn read(app: &App, name: &str) -> Option<(Vec<u8>, &'static str)> {
+pub fn read(sys: &System, name: &str) -> Option<(Vec<u8>, &'static str)> {
     let ct = known(name)?;
-    Some((std::fs::read(app.data_dir.join("uploads").join(name)).ok()?, ct))
+    Some((std::fs::read(sys.uploads().join(name)).ok()?, ct))
 }
 
-/// What `data` puts into the media fields of `def` must be there: a path under `/uploads/` names a stored file,
-/// and one that is not in the folder was never uploaded. An address on another site is not looked for.
+/// What `data` puts into the media fields of `def` must be there: a path under `sys`'s uploads (`/uploads/`, or
+/// `/uploads/~<system>/` for another system than `site`) names a stored file, and one that is not in the folder was
+/// never uploaded. An address on another site is not looked for.
 /// Asked where a value comes in, not of what is already stored: a record keeps a file that has since gone.
-pub fn check_fields(uploads: &Path, def: &crate::schema::CollectionDef, data: &serde_json::Value) -> Result<(), String> {
+pub fn check_fields(sys: &System, def: &crate::schema::CollectionDef, data: &serde_json::Value) -> Result<(), String> {
+    let (uploads, url) = (sys.uploads(), sys.upload_url());
     for f in def.fields.iter().filter(|f| f.kind == crate::schema::FieldType::Media) {
         let given = &data[&f.name];
         let all = given.as_array().map_or(std::slice::from_ref(given), Vec::as_slice);
         for path in all.iter().filter_map(|v| v.as_str()) {
             // A width asked for after the name (`?w=640`) is still that file.
-            let Some(name) = path.strip_prefix("/uploads/").map(|rest| rest.split(['?', '#']).next().unwrap_or_default()) else { continue };
+            let Some(name) = path.strip_prefix(url.as_str()).map(|rest| rest.split(['?', '#']).next().unwrap_or_default()) else { continue };
             let (dir, name) = match name.strip_prefix("m/") {
                 Some(own) => (uploads.join(MEMBER_DIR), own),
                 None => (uploads.to_path_buf(), name),
@@ -405,7 +413,7 @@ pub fn check_fields(uploads: &Path, def: &crate::schema::CollectionDef, data: &s
 // file it is, is asked there (`own_files`), of the text as it will be stored.
 /// A media field takes only a file uploaded here: a picture kept on another site would tell whoever keeps it who
 /// opens the page, and could be changed after an admin read it.
-pub fn check_sent(app: &App, conn: &crate::db::Connection, collection: &str, data: &serde_json::Value) -> Result<(), String> {
+pub fn check_sent(sys: &System, conn: &crate::db::Connection, collection: &str, data: &serde_json::Value) -> Result<(), String> {
     match crate::changes::live_def(conn, collection) {
         Ok(def) if def.access.create != crate::schema::Create::None || def.access.create_rule.is_some() || def.access.update.is_some() => {
             for f in def.fields.iter().filter(|f| f.kind == crate::schema::FieldType::Media) {
@@ -415,7 +423,7 @@ pub fn check_sent(app: &App, conn: &crate::db::Connection, collection: &str, dat
                     return Err(format!("字段“{}”只能填上传后得到的路径（/uploads/ 开头）：请先上传文件。", f.name));
                 }
             }
-            check_fields(&app.data_dir.join("uploads"), &def, data)
+            check_fields(sys, &def, data)
         }
         _ => Ok(()),
     }
@@ -437,17 +445,18 @@ pub fn own_files(conn: &crate::db::Connection, doc: &str, old: Option<&str>, mem
 }
 
 /// A stored picture's (width, height, bytes), read from the file's header.
-pub fn info(app: &App, name: &str) -> Option<(u32, u32, u64)> {
-    size_in(&app.data_dir.join("uploads"), name)
+pub fn info(sys: &System, name: &str) -> Option<(u32, u32, u64)> {
+    size_in(&sys.uploads(), name)
 }
 
 /// What an upload answers with: where the file is and, for a picture, what was kept of it (which for a photo is not
 /// what was sent: upright, within the size limit, compressed).
-pub fn stored(app: &App, path: String) -> serde_json::Value {
-    let name = path.trim_start_matches("/uploads/");
+pub fn stored(sys: &System, path: String) -> serde_json::Value {
+    let url = sys.upload_url();
+    let name = path.strip_prefix(url.as_str()).unwrap_or(&path);
     let found = match name.strip_prefix("m/") {
-        Some(own) => size_in(&app.data_dir.join("uploads").join(MEMBER_DIR), own),
-        None => info(app, name),
+        Some(own) => size_in(&sys.uploads().join(MEMBER_DIR), own),
+        None => info(sys, name),
     };
     match found {
         Some((width, height, bytes)) => serde_json::json!({ "path": path, "width": width, "height": height, "bytes": bytes }),
@@ -464,8 +473,8 @@ pub fn size_in(uploads: &Path, name: &str) -> Option<(u32, u32, u64)> {
 }
 
 /// Stored uploads as `(name, is image)`, newest first. A missing folder is an empty list.
-pub fn list(app: &App) -> Vec<(String, bool)> {
-    let Ok(dir) = std::fs::read_dir(app.data_dir.join("uploads")) else { return vec![] };
+pub fn list(sys: &System) -> Vec<(String, bool)> {
+    let Ok(dir) = std::fs::read_dir(sys.uploads()) else { return vec![] };
     let mut files: Vec<(std::time::SystemTime, String)> = dir
         .filter_map(|e| e.ok())
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.file_name().into_string().ok()?)))
@@ -487,15 +496,15 @@ pub fn snap_width(w: u32) -> u32 {
 /// An uploaded image no wider than `width`, made once and kept under `data_dir/thumbs/`. PNG stays PNG (logos and
 /// cut-outs keep their edges and transparency); JPEG and WebP become JPEG. An image already narrow enough, a GIF
 /// (it may move) or a PDF comes back as it is.
-pub fn thumb(app: &App, name: &str, width: u32) -> Option<(Vec<u8>, &'static str)> {
-    let (bytes, ct) = read(app, name)?;
+pub fn thumb(sys: &System, name: &str, width: u32) -> Option<(Vec<u8>, &'static str)> {
+    let (bytes, ct) = read(sys, name)?;
     if !WIDTHS.contains(&width) || !matches!(ct, "image/jpeg" | "image/png" | "image/webp") {
         return Some((bytes, ct));
     }
     let png = ct == "image/png";
     let (out_ct, out_ext) = if png { ("image/png", "png") } else { ("image/jpeg", "jpg") };
     // The name is the file's hash, so a thumbnail never goes stale.
-    let dir = app.data_dir.join("thumbs");
+    let dir = sys.thumbs();
     let cached = dir.join(format!("{}-{width}.{out_ext}", name.split('.').next()?));
     if let Ok(b) = std::fs::read(&cached) {
         return Some((b, out_ct));

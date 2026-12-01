@@ -65,7 +65,7 @@ async fn waiting_for_the_writer_before_the_run_is_not_on_its_clock() {
     let ahead = std::thread::spawn(move || match other {
         Some(conn) => {
             let theirs = "export default () => { db.create('slow', { n: 2 }); const end = Date.now() + 450; while (Date.now() < end) {} return {} }";
-            let out = cms_harness::func::run(&conn, std::path::Path::new("."), "_fn/theirs.js", theirs, &Default::default(), false);
+            let out = cms_harness::func::run(&conn, &here, "_fn/theirs.js", theirs, &Default::default(), false);
             assert_eq!(out.error, None);
         }
         None => {

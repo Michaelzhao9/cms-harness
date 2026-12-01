@@ -222,9 +222,9 @@ fn trimmed(conn: &Connection, actor: &Actor, reach: &Reach, name: &str, answer: 
 }
 
 /// Runs a tool for an actor who has surfaces of their own.
-pub(super) fn call(app: &App, conn: &Connection, actor: &Actor, reach: &Reach, name: &str, mut args: Value) -> Result<Value, String> {
+pub(super) fn call(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, reach: &Reach, name: &str, mut args: Value) -> Result<Value, String> {
     match within(conn, reach, name, &args) {
-        Ok(()) => Ok(trimmed(conn, actor, reach, name, dispatch(app, conn, actor, name, args)?)),
+        Ok(()) => Ok(trimmed(conn, actor, reach, name, dispatch(app, sys, conn, actor, name, args)?)),
         Err(None) => Err(NOT_THEIRS.into()),
         // The tool, about things that are not there in place of every one that is outside; and what it says,
         // about what was asked. Nothing outside reach is left in what the tool is given.
@@ -257,7 +257,7 @@ pub(super) fn call(app: &App, conn: &Connection, actor: &Actor, reach: &Reach, n
                     }
                 })
             };
-            match dispatch(app, conn, actor, name, args) {
+            match dispatch(app, sys, conn, actor, name, args) {
                 Ok(v) => serde_json::from_str(&said(trimmed(conn, actor, reach, name, v).to_string())).map_err(|_| NOT_THEIRS.to_string()),
                 Err(e) => Err(said(e)),
             }

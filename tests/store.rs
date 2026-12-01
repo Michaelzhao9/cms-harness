@@ -18,7 +18,7 @@ fn creates_all_tables_and_is_idempotent() {
     conn.execute_batch(store::SYSTEM_SCHEMA).unwrap(); // second run must not fail
     // The ledger: its own tables, and two that both kinds have (a system's rows of them are the system's).
     let ledger = common::ledger();
-    assert_eq!(ledger.tables().unwrap(), ["admin_sessions", "admins", "api_keys", "connections", "known_devices", "llm_settings", "login_attempts", "preview_tokens", "shield_blocked", "shield_events", "site_settings", "skill_files", "skills", "web_search"]);
+    assert_eq!(ledger.tables().unwrap(), ["admin_sessions", "admins", "api_keys", "connections", "known_devices", "llm_settings", "login_attempts", "preview_tokens", "shield_blocked", "shield_events", "site_settings", "skill_files", "skills", "systems", "web_search"]);
     ledger.execute_batch(store::LEDGER_SCHEMA).unwrap();
 }
 

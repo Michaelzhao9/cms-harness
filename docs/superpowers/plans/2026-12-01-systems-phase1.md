@@ -80,6 +80,20 @@ tables, connections, the request path, the traps).
     the caller (`access::viewer` takes `keyed`). A version being switched to checks the old database's pages before
     it converts it, so a failed check hands back an unconverted folder (a failure of `confirm` after that does not:
     ponytail in `main.rs`).
+13. **Many systems (task 3).** The ledger's `systems(name, title, engine, location, created_at)` lists them; `site`
+    is put in it by `App::new` (`systems/site/data.db`, or `HC_DATABASE_URL`). A new one is `systems/<name>/data.db`
+    (location relative to the data folder) or, with `engine: "postgres"`, the schema `sys_<name>` (`-` as `_`) of
+    the server `App::postgres` names (`HC_DATABASE_URL`); its folder `systems/<name>/` holds its `uploads/` and
+    `thumbs/`. `site`'s `dir` stays the data folder, so its uploads stay at `data/uploads/` (task 6 may move them).
+    `System::home` is the data folder, where a function's services find the server's key. Names: lowercase
+    letters, digits and `-`, a letter first, no `-` last, at most 32; `site` and `ledger` reserved. Made or deleted
+    by the top account alone (looked up in the ledger by the actor's email; no key). Delete: confirm is the name
+    again; a backup first (`backups/system-<name>-<time>.zip`: format 2 without a ledger, restored alone with task
+    6), then it is taken out of `App` (no new request finds it), its ledger row deleted, its schema dropped or folder
+    removed. `main` opens every listed system at start (`systems::open_all`). **Every tool takes `system`** (taken
+    out of the arguments in `tools::call`; default `site`) from this task on, so tests and `/mcp`, `/api/v1/tools`
+    reach any system; task 5 still shows it in the tool specs, gives `Reach` per system and the default for an
+    admin whose 端 are elsewhere. Meanwhile an admin with 端 of their own may name only a system holding one.
 
 ## Tasks
 
