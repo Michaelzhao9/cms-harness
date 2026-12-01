@@ -346,8 +346,9 @@ html:not(.js) .chat-floating .chat.has-log .log { display: flex; max-height: 40v
 .versions .ib[aria-pressed='true'], .marks[aria-pressed='true'] { color: var(--mark-ink); background: none; }
 .marks { width: 30px; }
 .btn.publish { flex-shrink: 0; height: 32px; margin: 4px 0 2px; padding: 0 8px 0 12px; justify-content: space-between; }
-.btn.publish.idle { background: transparent; color: var(--muted); box-shadow: inset 0 0 0 1px var(--rule); }
-.btn.publish.idle:hover { background: rgba(0, 0, 0, .04); color: var(--ink); }
+/* Nothing waiting: a solid grey button, there but quiet. */
+.btn.publish.idle { background: #e5e5ea; color: var(--muted); box-shadow: none; }
+.btn.publish.idle:hover { background: #dcdce1; color: var(--ink); }
 .btn.publish.idle .count { display: none; }
 .btn.publish > .icon { display: none; }
 /* Folded narrow it is one of the rail's buttons: the same box as the rows under it, an arrow for the word,
@@ -936,10 +937,16 @@ body.signin { background: #efeff1; }
 
 /* Content the site does not show yet: quieter in the nav, explained on its page. */
 .nav .item.unused .label { color: var(--muted); }
-.nav .menu.sys { margin-bottom: 6px; }
-.nav .menu.sys > summary { font-weight: 600; }
-.nav .menu.sys > summary .label { flex: 1; }
-.nav .menu.sys .pop { top: 36px; left: 0; right: auto; }
+/* The system switch is the name beside the logo: the same words and weight as the name it replaces, a caret
+   after them, and a light ground under the finger. */
+.brand .menu.sys { flex: 1 1 auto; min-width: 0; }
+.brand .menu.sys > summary { display: flex; align-items: center; gap: 4px; max-width: 100%; margin-left: -6px; padding: 4px 6px; border-radius: 8px; list-style: none; cursor: pointer; font-weight: 600; }
+.brand .menu.sys > summary::-webkit-details-marker { display: none; }
+.brand .menu.sys > summary .label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.brand .menu.sys > summary .icon { flex-shrink: 0; color: var(--muted); }
+.brand .menu.sys > summary:hover, .brand .menu.sys[open] > summary { background: rgba(0, 0, 0, .05); }
+.brand .menu.sys .pop { top: 34px; left: -6px; right: auto; min-width: 200px; }
+.collapsed .nav .brand .menu.sys { display: none; }
 .unused-note { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin: 0 28px 14px; padding: 12px 14px; border-radius: 10px; background: var(--tint); font-size: 13px; }
 .unused-note p { margin: 0; flex: 1 1 280px; }
 .unused-note form { margin: 0; }
