@@ -3,7 +3,7 @@
 use crate::calls::{self, Ran, Said, Who};
 use crate::func::{self, Call};
 use crate::site::Mode;
-use crate::{App, Shared};
+use crate::Shared;
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -48,9 +48,9 @@ fn body_of(headers: &HeaderMap, bytes: &[u8]) -> Result<Value, &'static str> {
 
 /// Runs the function a request names and answers for it. `mode`: the live site runs published scripts and keeps
 /// what they write; the admin's preview runs the drafts as trials.
-pub fn respond(app: &App, conn: &Connection, mode: Mode, call: Call) -> Response {
+pub fn respond(sys: &crate::System, conn: &Connection, mode: Mode, call: Call) -> Response {
     let asked = call.path.clone();
-    match calls::respond_as(app, conn, mode, call, &asked, None) {
+    match calls::respond_as(sys, conn, mode, call, &asked, None) {
         Ran::Answered(resp, _) => response(resp),
         Ran::Writes | Ran::Fetches => refuse(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED),
     }
@@ -91,5 +91,5 @@ pub async fn live(app: Shared, req: Request) -> Response {
     let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
     let ip = super::client_key(&parts.headers, peer, super::trust_proxy());
     let call = Call { method, path, query, body, member: None, headers, raw, ip, timer: None, assistant: false };
-    response(calls::run_live(app.site(), call, Who::Session { token, site_path }).await)
+    response(calls::run_live(super::Sys::of(&app, &parts.extensions), call, Who::Session { token, site_path }).await)
 }

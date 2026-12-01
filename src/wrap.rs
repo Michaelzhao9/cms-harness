@@ -503,7 +503,7 @@ fn names_a_file(path: &str) -> bool {
 
 /// Everything about one surface (empty name: the site itself) that keeps it from working as it stands in the drafts,
 /// each with where it is and what to do. Read from the files and the server's own render, with no browser.
-pub fn check(app: &App, conn: &Connection, end: &str) -> Result<Value, String> {
+pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Result<Value, String> {
     let ends = crate::ends::load(conn, true);
     if !end.is_empty() && !ends.iter().any(|e| e.name == end) {
         let known: Vec<&str> = ends.iter().map(|e| e.name.as_str()).collect();
@@ -560,9 +560,9 @@ pub fn check(app: &App, conn: &Connection, end: &str) -> Result<Value, String> {
             // A folder's `index.html` answers at the folder; `reindex.html` is a page of its own.
             let folder = path.strip_suffix("index.html").filter(|d| d.is_empty() || d.ends_with('/'));
             let url = format!("/{}", folder.or(path.strip_suffix(".html")).unwrap_or(path));
-            let (status, body) = crate::pages::draft(app, conn, &url);
+            let (status, body) = crate::pages::draft(app, sys, conn, &url);
             let html = String::from_utf8_lossy(&body).into_owned();
-            let seen = crate::check::inspect(app, conn, &url, status, &html);
+            let seen = crate::check::inspect(app, sys, conn, &url, status, &html);
             if status == 500 {
                 p.add("render", path, &url, format!("页面渲染出错：{}", seen["error"].as_str().unwrap_or_default()), "按出错原因改这个文件。页面里的 {{ }} 如果是别的框架的写法，用 {% raw %} 和 {% endraw %} 把整页包起来。".into());
                 continue;

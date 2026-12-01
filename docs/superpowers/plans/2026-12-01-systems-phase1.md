@@ -94,6 +94,18 @@ tables, connections, the request path, the traps).
     out of the arguments in `tools::call`; default `site`) from this task on, so tests and `/mcp`, `/api/v1/tools`
     reach any system; task 5 still shows it in the tool specs, gives `Reach` per system and the default for an
     admin whose 端 are elsewhere. Meanwhile an admin with 端 of their own may name only a system holding one.
+14. **Routing (task 4).** `web::Sys` is the request's system, set in `security_headers` by
+    `address::system_for`, in this order: an upload by its address (`/uploads/…` `site`'s whatever page asks,
+    `/uploads/~<name>/…` that system's, an unknown name `site`'s and so not found); an 端's own host (`Plan::End`);
+    a shared path (`address::shared_path`, so also a form's `POST /<collection>/new`) by the 端 of
+    `members::sent_from`; else the 端 the first path segment names; else `site`. A site language's prefix is not
+    looked through (`/en/bend/` is `site`'s). Another system's media paths are `/uploads/~<name>/<file>` and
+    `/uploads/~<name>/m/<file>` as stored in its records (`System::upload_url`; `media::member_files_in` reads
+    both). An 端 name's uniqueness is checked on `set_end` and `wrap_project` (`ends::taken_elsewhere`), reading
+    the other systems while this one's writer is held. The surface assistant's `Who` carries its system (its
+    conversation key `web:~<system>/<surface>:<member>`, `site`'s unchanged); members' WeChat stays `site`'s, refused on another system
+    until task 6. Still `site`'s until tasks 5 and 6: the back office, the admin's preview, timers, schedules,
+    routines, hooks, sweeps, the feed's pruning, export. The member cookie has one name for all systems.
 
 ## Tasks
 

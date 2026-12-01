@@ -77,16 +77,16 @@ fn target(page: &str, raw: &str) -> Option<String> {
 }
 
 /// Whether an address answers in the drafts.
-fn exists(app: &App, conn: &Connection, path: &str) -> bool {
+fn exists(app: &App, sys: &crate::System, conn: &Connection, path: &str) -> bool {
     match path.strip_prefix("/uploads/") {
         // A member's file is kept apart from the media library's.
-        Some(name) if name.starts_with("m/") => crate::media::read_member_file(app, conn, &name[2..]).is_some(),
-        Some(name) => crate::media::read(app, name).is_some(),
-        None => crate::pages::draft(app, conn, path).0 != 404,
+        Some(name) if name.starts_with("m/") => crate::media::read_member_file(sys, conn, &name[2..]).is_some(),
+        Some(name) => crate::media::read(sys, name).is_some(),
+        None => crate::pages::draft(app, sys, conn, path).0 != 404,
     }
 }
 
-pub fn page(app: &App, conn: &Connection, path: &str, member: Option<&Value>) -> Result<Value, String> {
+pub fn page(app: &App, sys: &crate::System, conn: &Connection, path: &str, member: Option<&Value>) -> Result<Value, String> {
     if !path.starts_with('/') || path.len() > 300 {
         return Err("path 是页面的网址，以 / 开头：比如 / 是首页，/about 是 about.html。".into());
     }
@@ -97,8 +97,8 @@ pub fn page(app: &App, conn: &Connection, path: &str, member: Option<&Value>) ->
     let (at, query) = path.split_once('?').unwrap_or((path, ""));
     // One person for the template, for the rules its lists pass and for the door.
     let member = member.map(|m| crate::members::tried(conn, m));
-    let (status, body) = crate::pages::draft_as(app, conn, at, &crate::func::pairs(query), member.clone());
-    let mut out = inspect(app, conn, at, status, &String::from_utf8_lossy(&body));
+    let (status, body) = crate::pages::draft_as(app, sys, conn, at, &crate::func::pairs(query), member.clone());
+    let mut out = inspect(app, sys, conn, at, status, &String::from_utf8_lossy(&body));
     out["path"] = json!(path);
     // What the surface this page is in will say to this visitor or member once it is live.
     out["door"] = json!(match crate::ends::door(conn, &crate::ends::load(conn, true), at.trim_start_matches('/'), member.as_ref()) {
@@ -110,7 +110,7 @@ pub fn page(app: &App, conn: &Connection, path: &str, member: Option<&Value>) ->
 }
 
 /// What `page` says of a page already rendered (`status`, `html`): for a caller that needs the render itself too.
-pub fn inspect(app: &App, conn: &Connection, path: &str, status: u16, html: &str) -> Value {
+pub fn inspect(app: &App, sys: &crate::System, conn: &Connection, path: &str, status: u16, html: &str) -> Value {
     if status == 500 {
         return json!({ "path": path, "status": 500, "ok": false, "error": text(html, 800) });
     }
@@ -136,7 +136,7 @@ pub fn inspect(app: &App, conn: &Connection, path: &str, status: u16, html: &str
     let images_sent_whole = named("img")
         .filter(|t| attr(t, "srcset").is_none())
         .filter_map(|t| attr(t, "src"))
-        .filter(|src| src.strip_prefix("/uploads/").and_then(|name| crate::media::info(app, name)).is_some_and(|(w, _, _)| w > 828))
+        .filter(|src| src.strip_prefix(sys.upload_url().as_str()).and_then(|name| crate::media::info(sys, name)).is_some_and(|(w, _, _)| w > 828))
         .count();
 
     let (mut links, mut files): (Vec<String>, Vec<String>) = (vec![], vec![]);
@@ -159,8 +159,8 @@ pub fn inspect(app: &App, conn: &Connection, path: &str, status: u16, html: &str
         files.truncate(MAX_TARGETS);
         links.truncate(MAX_TARGETS - files.len());
     }
-    let broken: Vec<String> = links.into_iter().filter(|l| !exists(app, conn, l)).collect();
-    let missing: Vec<String> = files.into_iter().filter(|f| !exists(app, conn, f)).collect();
+    let broken: Vec<String> = links.into_iter().filter(|l| !exists(app, sys, conn, l)).collect();
+    let missing: Vec<String> = files.into_iter().filter(|f| !exists(app, sys, conn, f)).collect();
 
     if title.is_empty() {
         warnings.push("页面没有 <title>：浏览器标签和搜索结果里会没有名字。".into());

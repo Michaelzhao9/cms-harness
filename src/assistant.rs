@@ -359,8 +359,10 @@ impl Store {
 }
 
 /// Whose turn it is, and where.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Who {
+    /// The system the surface is in: its data, its functions, its accounts.
+    pub sys: Arc<crate::System>,
     /// The surface whose assistant it is (`""`: the site's).
     pub surface: String,
     /// The member, by number: who they are is read again at every call, as they are then.
@@ -372,15 +374,20 @@ pub struct Who {
 }
 
 impl Who {
-    /// The member's conversation in the browser: one for each member of each surface.
-    pub fn in_browser(surface: &str, member: i64, ip: &str) -> Who {
-        Who { surface: surface.to_string(), member, key: format!("web:{surface}:{member}"), ip: ip.to_string() }
+    /// The member's conversation in the browser: one for each member of each surface of each system.
+    pub fn in_browser(sys: Arc<crate::System>, surface: &str, member: i64, ip: &str) -> Who {
+        // `site`'s as before systems; another system's names it, since every system has a surface `""`.
+        let key = match sys.name.as_str() {
+            crate::systems::SITE => format!("web:{surface}:{member}"),
+            name => format!("web:~{name}/{surface}:{member}"),
+        };
+        Who { sys, surface: surface.to_string(), member, key, ip: ip.to_string() }
     }
 }
 
 /// The model that answers for `surface`, when its assistant is on.
-fn model_of(app: &Shared, surface: &str) -> Option<Arc<dyn Model>> {
-    let settings = saved(&app.read(), surface)?;
+fn model_of(app: &Shared, who: &Who) -> Option<Arc<dyn Model>> {
+    let settings = saved(&who.sys.read(), &who.surface)?;
     let stand_in = app.assistant.stand_in.read().unwrap_or_else(|e| e.into_inner()).clone();
     Some(stand_in.unwrap_or_else(|| settings.client(&app.data_dir)))
 }
@@ -418,7 +425,7 @@ fn message(model: &dyn Model, text: &str, files: &[Attachment]) -> (Vec<Block>, 
 /// The member says something: their words and files become the next turn, which runs in the background. What was
 /// waiting for their approval is dropped: they wrote something else instead of approving it.
 pub fn say(app: &Shared, who: &Who, text: &str, files: Vec<Attachment>) -> Result<(), String> {
-    let model = model_of(app, &who.surface).ok_or(OFF)?;
+    let model = model_of(app, who).ok_or(OFF)?;
     let text = text.trim();
     if text.is_empty() && files.is_empty() {
         return Err("请先写点什么。".into());
@@ -451,7 +458,7 @@ pub fn say(app: &Shared, who: &Who, text: &str, files: Vec<Attachment>) -> Resul
 /// The member approves what is pending, by its id: it runs, once, as them, and the turn carries on from its
 /// answer. Only whoever holds that member's own session, or writes from their own paired account, gets here.
 pub fn approve(app: &Shared, who: &Who, id: &str) -> Result<(), String> {
-    let model = model_of(app, &who.surface).ok_or(OFF)?;
+    let model = model_of(app, who).ok_or(OFF)?;
     let (conversation, pending) = app.assistant.with(&who.key, |c| match c.pending.take() {
         Some(p) if p.id == id && !c.running => {
             (c.error, c.stopped, c.running) = (None, false, true);
@@ -465,7 +472,7 @@ pub fn approve(app: &Shared, who: &Who, id: &str) -> Result<(), String> {
     let (app, who) = (app.clone(), who.clone());
     tokio::spawn(async move {
         let call = Call { method: "POST".into(), path: pending.path.clone(), raw: pending.body.to_string(), body: pending.body.clone(), ip: who.ip.clone(), assistant: true, ..Default::default() };
-        let (status, body) = crate::calls::as_member(app.site(), call, who.member).await;
+        let (status, body) = crate::calls::as_member(who.sys.clone(), call, who.member).await;
         let mut results = pending.results;
         let said = format!("本人同意了，这一步已经做了。功能的回答：{}", json!({ "status": status, "body": body }));
         results.push(Block::ToolResult { tool_use_id: pending.tool_use, content: crate::chat::within_reading(said), is_error: status >= 400 });
@@ -568,16 +575,16 @@ fn query_of(input: &Value) -> Vec<(String, String)> {
 /// tried out and parked. Ends when the model has nothing more to do, when a change is parked, or at a limit.
 async fn run(app: Shared, who: Who, id: u64, model: Arc<dyn Model>) {
     let key = who.key.clone();
-    let (a, w) = (app.clone(), who.clone());
+    let w = who.clone();
     let (listed, system) = blocking(move || {
-        let conn = a.read();
+        let conn = w.sys.read();
         let listed = tools::of(&conn, &w.surface, crate::site::Mode::Live);
         let system = system_prompt(&conn, &w, &listed.about);
         (listed, system)
     })
     .await;
     // What the model is told of each function, written from its source the first time a turn needs it.
-    let offered = tools::offered(&app, model.clone(), &who.surface, &listed).await;
+    let offered = tools::offered(&who.sys, model.clone(), &who.surface, &listed).await;
     let defs = tools::defs(&offered);
     let finish = |note: Option<String>| {
         app.assistant.update(&key, id, |c| {
@@ -672,7 +679,7 @@ async fn run(app: Shared, who: Who, id: u64, model: Arc<dyn Model>) {
                     // A read runs as a trial: whatever the function tries to write is not kept, whatever it or its
                     // description says. Nobody was asked about it.
                     let call = Call { method: "GET".into(), path: offered.path.clone(), query: query_of(&input), ip: who.ip.clone(), assistant: true, ..Default::default() };
-                    let (status, body) = crate::calls::rehearse_as(app.site(), call, who.member).await;
+                    let (status, body) = crate::calls::rehearse_as(who.sys.clone(), call, who.member).await;
                     let outcome = if status < 400 { "ok" } else { "failed" };
                     app.assistant.update(&key, id, |c| c.log.push(Entry::Step { kind: "read", function, outcome, status: Some(status) }));
                     results.push(answer(crate::chat::within_reading(json!({ "status": status, "body": body }).to_string()), status >= 400));
@@ -690,7 +697,7 @@ async fn run(app: Shared, who: Who, id: u64, model: Arc<dyn Model>) {
                     }
                     // Tried out first, keeping nothing: one that would fail is not put before the person.
                     let call = Call { method: "POST".into(), path: offered.path.clone(), raw, body: body.clone(), ip: who.ip.clone(), assistant: true, ..Default::default() };
-                    let (status, would) = crate::calls::rehearse_as(app.site(), call, who.member).await;
+                    let (status, would) = crate::calls::rehearse_as(who.sys.clone(), call, who.member).await;
                     if status >= 400 {
                         app.assistant.update(&key, id, |c| c.log.push(Entry::Step { kind: "change", function, outcome: "failed", status: Some(status) }));
                         let said = format!("试了一下，这一步现在做不成，没有去问本人。功能的回答：{}", json!({ "status": status, "body": would }));

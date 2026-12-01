@@ -81,7 +81,7 @@ async fn every_published_function_of_its_own_surface_is_a_tool_unless_it_opts_ou
         let (app, model) = (app.clone(), model.clone());
         async move {
             let listed = tools::of(&app.conn(), surface, mode);
-            tools::offered(&app, model, surface, &listed).await.into_iter().map(|t| t.tool).collect::<Vec<_>>()
+            tools::offered(&app.site(), model, surface, &listed).await.into_iter().map(|t| t.tool).collect::<Vec<_>>()
         }
     };
     assert_eq!(names("shelf", Mode::Live).await, ["read_books", "change_books", "read_hours", "change_hours", "read_peek"], "not the one that opted out, no module, no draft, none of another surface");
@@ -93,7 +93,7 @@ async fn every_published_function_of_its_own_surface_is_a_tool_unless_it_opts_ou
     assert_eq!((listed.count, listed.functions.len(), listed.opted_out), (4, 3, 1), "books, hours, peek; secret kept out");
     assert!(listed.about.contains("图书角") && listed.faults.is_empty(), "{listed:?}");
     drop(conn);
-    let offered = tools::offered(&app, model.clone(), "shelf", &listed).await;
+    let offered = tools::offered(&app.site(), model.clone(), "shelf", &listed).await;
     let (books, hours) = (&offered[1], &offered[2]);
     assert_eq!((books.kind, books.function.as_str(), books.path.as_str()), (Kind::Change, "books", "/shelf/_fn/books"));
     assert!(books.says.contains("borrow"), "the file's own word");

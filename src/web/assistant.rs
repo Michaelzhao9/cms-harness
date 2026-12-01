@@ -15,7 +15,9 @@ use super::members::{sent_from, session_token};
 use super::session::AdminUser;
 use crate::assistant::{self, Who};
 use crate::chat::Attachment;
+use super::Sys;
 use crate::{App, Shared};
+use std::sync::Arc;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -39,9 +41,9 @@ fn fine(v: Value) -> Response {
 /// Who is asking and of which surface's assistant; or the refusal. The surface is the one the page that sent the
 /// request is in (a client that names no page: the one its account belongs to); the member is the session's
 /// account as that surface takes accounts.
-fn asking(app: &App, headers: &HeaderMap, ip: &str) -> Result<Who, (StatusCode, &'static str)> {
+fn asking(sys: &Arc<crate::System>, headers: &HeaderMap, ip: &str) -> Result<Who, (StatusCode, &'static str)> {
     const NONE: (StatusCode, &str) = (StatusCode::NOT_FOUND, "这里没有打开 AI 助理。");
-    let conn = app.read();
+    let conn = sys.read();
     if !crate::members::login_enabled(&conn, false) {
         return Err(NONE);
     }
@@ -55,13 +57,22 @@ fn asking(app: &App, headers: &HeaderMap, ip: &str) -> Result<Who, (StatusCode, 
         return Err(NONE);
     }
     let member = member.ok_or((StatusCode::UNAUTHORIZED, crate::members::NOT_LOGGED_IN))?;
-    Ok(Who::in_browser(&surface, member.id, ip))
+    Ok(Who::in_browser(sys.clone(), &surface, member.id, ip))
 }
 
 type Seen = Option<Extension<super::Visitor>>;
 
-async fn who(app: &Shared, headers: &HeaderMap, visitor: Seen) -> Result<Who, Box<Response>> {
-    let (a, h, ip) = (app.clone(), headers.clone(), visitor.map(|Extension(v)| v.0).unwrap_or_default());
+/// The member asking about their own WeChat: only system `site`'s for now.
+// ponytail: members' WeChat connections are kept in system `site`; each system's with task 6 of the systems plan.
+async fn weixin_who(sys: &Arc<crate::System>, headers: &HeaderMap, visitor: Seen) -> Result<Who, Box<Response>> {
+    if sys.name != crate::systems::SITE {
+        return Err(Box::new(refuse(StatusCode::NOT_FOUND, "这里还不能连微信。")));
+    }
+    who(sys, headers, visitor).await
+}
+
+async fn who(sys: &Arc<crate::System>, headers: &HeaderMap, visitor: Seen) -> Result<Who, Box<Response>> {
+    let (a, h, ip) = (sys.clone(), headers.clone(), visitor.map(|Extension(v)| v.0).unwrap_or_default());
     match tokio::task::spawn_blocking(move || asking(&a, &h, &ip)).await {
         Ok(Ok(who)) => Ok(who),
         Ok(Err((status, why))) => Err(Box::new(refuse(status, why))),
@@ -77,8 +88,8 @@ fn seen(app: &Shared, who: &Who) -> Value {
 }
 
 /// `GET /api/v1/assistant`: `{ on, id, busy, messages, streaming, error, pending, weixin }`.
-pub async fn state(State(app): State<Shared>, visitor: Seen, headers: HeaderMap) -> Response {
-    match who(&app, &headers, visitor).await {
+pub async fn state(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, visitor: Seen, headers: HeaderMap) -> Response {
+    match who(&sys, &headers, visitor).await {
         Ok(who) => fine(tokio::task::spawn_blocking(move || seen(&app, &who)).await.unwrap_or(Value::Null)),
         Err(refused) => *refused,
     }
@@ -86,8 +97,8 @@ pub async fn state(State(app): State<Shared>, visitor: Seen, headers: HeaderMap)
 
 /// `POST /api/v1/assistant/say`: what the member says, as a form with `text` and any files (multipart), or as
 /// JSON `{ "text": "…" }`. Starts a turn; its progress is read from the state or the event stream.
-pub async fn say(State(app): State<Shared>, visitor: Seen, headers: HeaderMap, req: Request) -> Response {
-    let who = match who(&app, &headers, visitor).await {
+pub async fn say(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, visitor: Seen, headers: HeaderMap, req: Request) -> Response {
+    let who = match who(&sys, &headers, visitor).await {
         Ok(who) => who,
         Err(refused) => return *refused,
     };
@@ -111,8 +122,8 @@ pub async fn say(State(app): State<Shared>, visitor: Seen, headers: HeaderMap, r
 
 /// `POST /api/v1/assistant/approve/<id>` and `…/decline/<id>`: the member's own word about the change that waits.
 /// Their session is the approval: nothing else is.
-pub async fn decide(State(app): State<Shared>, visitor: Seen, headers: HeaderMap, Path((what, id)): Path<(String, String)>) -> Response {
-    let who = match who(&app, &headers, visitor).await {
+pub async fn decide(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, visitor: Seen, headers: HeaderMap, Path((what, id)): Path<(String, String)>) -> Response {
+    let who = match who(&sys, &headers, visitor).await {
         Ok(who) => who,
         Err(refused) => return *refused,
     };
@@ -128,8 +139,8 @@ pub async fn decide(State(app): State<Shared>, visitor: Seen, headers: HeaderMap
 }
 
 /// `POST /api/v1/assistant/stop` and `…/new`: stop the turn under way; start the conversation over.
-pub async fn act(State(app): State<Shared>, visitor: Seen, headers: HeaderMap, Path(what): Path<String>) -> Response {
-    let who = match who(&app, &headers, visitor).await {
+pub async fn act(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, visitor: Seen, headers: HeaderMap, Path(what): Path<String>) -> Response {
+    let who = match who(&sys, &headers, visitor).await {
         Ok(who) => who,
         Err(refused) => return *refused,
     };
@@ -146,9 +157,9 @@ pub async fn act(State(app): State<Shared>, visitor: Seen, headers: HeaderMap, P
 /// `GET /api/v1/assistant/events`: the state again whenever it changes, as server-sent events (each event's data
 /// is what `GET /api/v1/assistant` answers): words as they come (`streaming`), each read (`messages`), a change
 /// that waits (`pending`), the end (`busy` false). It ends when the member is no longer that surface's.
-pub async fn events(State(app): State<Shared>, visitor: Seen, headers: HeaderMap, Query(q): Query<Vec<(String, String)>>) -> Response {
+pub async fn events(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, visitor: Seen, headers: HeaderMap, Query(q): Query<Vec<(String, String)>>) -> Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
-    let who = match who(&app, &headers, visitor).await {
+    let who = match who(&sys, &headers, visitor).await {
         Ok(who) => who,
         Err(refused) => return *refused,
     };
@@ -166,7 +177,7 @@ pub async fn events(State(app): State<Shared>, visitor: Seen, headers: HeaderMap
             }
             let (a, w) = (app.clone(), who.clone());
             // Whoever was turned off or moved since reads nothing more.
-            let view = tokio::task::spawn_blocking(move || crate::members::by_id(&a.read(), w.member).map(|_| seen(&a, &w))).await.ok().flatten()?;
+            let view = tokio::task::spawn_blocking(move || crate::members::by_id(&w.sys.read(), w.member).map(|_| seen(&a, &w))).await.ok().flatten()?;
             // Their own surface, checked where the conversation is named: the key holds it.
             let event = Event::default().id(format!("{id}-{rev}")).retry(Duration::from_millis(RETRY_MS)).data(view.to_string());
             // A model streams a few characters at a time and each event carries the state whole: what arrives
@@ -183,8 +194,8 @@ pub async fn events(State(app): State<Shared>, visitor: Seen, headers: HeaderMap
 }
 
 /// `GET /api/v1/assistant/weixin`: where the member's own WeChat stands.
-pub async fn weixin_state(State(app): State<Shared>, visitor: Seen, headers: HeaderMap) -> Response {
-    match who(&app, &headers, visitor).await {
+pub async fn weixin_state(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, visitor: Seen, headers: HeaderMap) -> Response {
+    match weixin_who(&sys, &headers, visitor).await {
         Ok(who) => fine(tokio::task::spawn_blocking(move || assistant::weixin::state(&app, who.member)).await.unwrap_or(Value::Null)),
         Err(refused) => *refused,
     }
@@ -193,8 +204,8 @@ pub async fn weixin_state(State(app): State<Shared>, visitor: Seen, headers: Hea
 /// `POST /api/v1/assistant/weixin`: starts connecting the member's WeChat and answers what to draw as a QR code
 /// (`qr`, and the same drawn plainly as `svg`). With `{ "digits": "…" }` it passes on the digits their phone shows
 /// to the sign-in under way.
-pub async fn weixin_start(State(app): State<Shared>, visitor: Seen, headers: HeaderMap, body: axum::body::Bytes) -> Response {
-    let who = match who(&app, &headers, visitor).await {
+pub async fn weixin_start(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, visitor: Seen, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let who = match weixin_who(&sys, &headers, visitor).await {
         Ok(who) => who,
         Err(refused) => return *refused,
     };
@@ -215,8 +226,8 @@ pub async fn weixin_start(State(app): State<Shared>, visitor: Seen, headers: Hea
 }
 
 /// `DELETE /api/v1/assistant/weixin`: disconnects it, and puts away a sign-in under way.
-pub async fn weixin_end(State(app): State<Shared>, visitor: Seen, headers: HeaderMap) -> Response {
-    match who(&app, &headers, visitor).await {
+pub async fn weixin_end(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, visitor: Seen, headers: HeaderMap) -> Response {
+    match weixin_who(&sys, &headers, visitor).await {
         Ok(who) => fine(json!({ "ok": true, "disconnected": tokio::task::spawn_blocking(move || assistant::weixin::disconnect(&app, who.member)).await.unwrap_or(false) })),
         Err(refused) => *refused,
     }

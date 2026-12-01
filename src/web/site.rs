@@ -61,7 +61,9 @@ async fn shown(app: Shared, req: Request) -> Response {
     // A page kept for visitors, while this server's reading of what was published since is fresh (`Cache::peek`):
     // answered here, with no database connection and no thread to wait on one. (With a member's cookie the member
     // is looked up first, which takes a reader.)
-    let hit = member_token.is_none().then(|| app.cache.peek(&cache_key(lang, &host, &path, &query, &crate::pages::vary(&app, &framers, &accept_language)))).flatten();
+    // The system the page is of, as the front door decided (`super::Sys`).
+    let sys = super::Sys::of(&app, req.extensions());
+    let hit = member_token.is_none().then(|| sys.cache.peek(&cache_key(lang, &host, &path, &query, &crate::pages::vary(&sys, &framers, &accept_language)))).flatten();
     let resp = match hit {
         Some(hit) => kept(hit, if_none_match.as_deref()),
         None => {
@@ -69,14 +71,14 @@ async fn shown(app: Shared, req: Request) -> Response {
             let read = tokio::task::spawn_blocking(move || {
                 // A live page only reads: what it renders is kept in memory (`cache`), and nothing is written down
                 // about the visit. So it is answered on a reader, whatever the writer is busy with.
-                let conn = a.read();
+                let conn = sys.read();
                 // The member cookie only personalises the live site when member login is live.
                 let member = member_token
                     .filter(|_| crate::members::login_enabled(&conn, false))
                     // An account of another surface is a visitor on this page.
                     .and_then(|t| crate::members::at(&conn, &t, &path))
                     .map(|m| crate::members::member_json(&m));
-                let v = Visit { app: &a, conn: &conn, mode: Mode::Live, base: "", path: &path, query: &query, if_none_match, framers, member, lang, admin_url,
+                let v = Visit { app: &a, sys: &sys, conn: &conn, mode: Mode::Live, base: "", path: &path, query: &query, if_none_match, framers, member, lang, admin_url,
                     host, accept_language, site: Default::default() };
                 v.respond()
             });
@@ -118,7 +120,9 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
             (session::preview_actor(&ledger, &token), session::preview_lang(&ledger, &token))
         };
         // On the writer from here: a function called from the frame runs on it.
-        let conn = a.conn();
+        // ponytail: the preview is system `site`'s; each system's with task 5 of the systems plan.
+        let site = a.site();
+        let conn = site.conn();
         // The preview of an admin with surfaces of their own shows those surfaces' drafts: a page or a function of
         // another surface is not there for them. What pages load from the site's own folders (a stylesheet, a
         // script, a picture) is let through, since their pages may use it; another surface's files are not.
@@ -140,13 +144,13 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
         // A function called from the preview frame: the draft script, as a trial that keeps nothing.
         if crate::func::is_fn_path(path.trim_start_matches('/')) {
             let call = crate::func::Call { method: "GET".into(), path: path.clone(), query: query.clone(), ..Default::default() };
-            let mut resp = super::func::respond(&a, &conn, Mode::Preview, call);
+            let mut resp = super::func::respond(&site, &conn, Mode::Preview, call);
             // The frame is sandboxed (an opaque origin): its fetch() is a cross-origin request.
             resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             return resp;
         }
         let base = format!("/_hc/preview/{token}");
-        let v = Visit { app: &a, conn: &conn, mode: Mode::Preview, base: &base, path: &path, query: &query, if_none_match: None, framers: "'self'".into(), member: None, lang, admin_url: "/admin".into(),
+        let v = Visit { app: &a, sys: &site, conn: &conn, mode: Mode::Preview, base: &base, path: &path, query: &query, if_none_match: None, framers: "'self'".into(), member: None, lang, admin_url: "/admin".into(),
             host: String::new(), accept_language: String::new(), site: Default::default() };
         let resp = v.respond();
         // The site's "not found" page may say which address was asked for (a multilingual site names it in each

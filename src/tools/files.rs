@@ -342,9 +342,12 @@ pub(super) fn zip_bytes(zip_base64: &str) -> Result<Vec<u8>, String> {
     base64::engine::general_purpose::STANDARD.decode(&data).map_err(|e| format!("zip_base64 不是有效的 base64：{e}。"))
 }
 
-pub(super) fn wrap_project(app: &App, conn: &Connection, actor: &Actor, a: WrapProject) -> Result<Value, String> {
+pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, a: WrapProject) -> Result<Value, String> {
     let note = check_note(&a.note)?;
     let end = a.end.trim();
+    if !end.is_empty() {
+        crate::ends::taken_elsewhere(app, &sys.name, end)?;
+    }
     let wrapped = crate::wrap::prepare(end, &zip_bytes(&a.zip_base64)?)?;
     if wrapped.files.is_empty() {
         return Err(format!("这个项目里没有一个文件能放进来：{}", wrapped.report["skipped"]));
@@ -383,6 +386,6 @@ pub(super) fn wrap_project(app: &App, conn: &Connection, actor: &Actor, a: WrapP
     out["written"] = json!(written);
     out["unchanged"] = json!(paths.len() - written);
     out["deleted"] = json!(deleted);
-    out["check"] = crate::wrap::check(app, conn, end)?;
+    out["check"] = crate::wrap::check(app, sys, conn, end)?;
     Ok(out)
 }

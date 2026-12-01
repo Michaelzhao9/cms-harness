@@ -189,6 +189,17 @@ pub fn router(app: Shared) -> Router {
         .with_state(app)
 }
 
+/// The system a request is for, decided once at the front door (`security_headers`, `address::system_for`).
+#[derive(Clone)]
+pub struct Sys(pub std::sync::Arc<crate::System>);
+
+impl Sys {
+    /// The system a request's extensions carry; system `site` where the front door set none.
+    pub fn of(app: &App, ext: &axum::http::Extensions) -> std::sync::Arc<crate::System> {
+        ext.get::<Sys>().map_or_else(|| app.site(), |s| s.0.clone())
+    }
+}
+
 /// Who is asking, as the shield counts them (`client_key`), for the handlers that count what they hand out.
 #[derive(Clone, Debug)]
 pub struct Visitor(pub String);
@@ -416,19 +427,23 @@ pub async fn security_headers(State(app): State<Shared>, mut req: Request, next:
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string).or_else(|| req.uri().authority().map(|a| a.to_string())).unwrap_or_default();
     let (method, query) = (req.method().clone(), req.uri().query().map(str::to_string));
     let p = path.clone();
-    let (admin, on, plan, ours, language) = tokio::task::spawn_blocking(move || {
-        (a.admin_address(), crate::ends::on_subdomains(&a), address::plan(&a, &host, &method, &p, query.as_deref()), crate::serve::ours(&a, &host), address::language_origin(&a, &host))
+    // Which surface's own address this is, for the handlers that hold only the headers (`members::sent_from`):
+    // the door's word alone, so one a client sent is dropped here.
+    members::at_surface(req.headers_mut(), None);
+    let sent = members::sent_from(req.headers());
+    let (admin, on, plan, ours, language, sys) = tokio::task::spawn_blocking(move || {
+        let plan = address::plan(&a, &host, &method, &p, query.as_deref());
+        let sys = address::system_for(&a, &plan, &method, &p, &sent);
+        (a.admin_address(), crate::ends::on_subdomains(&a), plan, crate::serve::ours(&a, &host), address::language_origin(&a, &host), sys)
     })
     .await
-    .unwrap_or((None, false, address::Plan::Stay, true, None));
+    .unwrap_or_else(|_| (None, false, address::Plan::Stay, true, None, app.site()));
+    req.extensions_mut().insert(Sys(sys));
     let bare = || Address { admin: None, here: app.origin.clone(), shared: None };
     // A name that is not this environment's was pointed here by someone else: nothing is answered under it.
     if !ours {
         return headers(&app, &bare(), &path, (StatusCode::MISDIRECTED_REQUEST, "这个网址不是这个站点的。\nThis address is not served here.").into_response());
     }
-    // Which surface's own address this is, for the handlers that hold only the headers (`members::sent_from`):
-    // the door's word alone, so one a client sent is dropped here.
-    members::at_surface(req.headers_mut(), None);
     match plan {
         address::Plan::Stay => {}
         address::Plan::Redirect(to) => return headers(&app, &bare(), &path, (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, to)]).into_response()),

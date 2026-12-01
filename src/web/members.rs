@@ -5,7 +5,9 @@
 use super::address::Address;
 use super::{client_key, session};
 use crate::members::{self, COOKIE};
-use crate::Shared;
+use super::Sys;
+use crate::{Shared, System};
+use std::sync::Arc;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -26,6 +28,8 @@ pub struct AccountForm {
     next: String,
 }
 
+// ponytail: one cookie name for every system: on one host (端 by folder) signing in to another system's 端
+// replaces the session the browser had. Name the cookie by system if people use two systems in one browser.
 fn cookie(token: &str, addr: &Address) -> String {
     format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000{}{}", addr.domain(), if addr.secure() { "; Secure" } else { "" })
 }
@@ -68,9 +72,10 @@ fn status_of(e: &str) -> StatusCode {
 // ponytail: signing up leaves no token, only logging in does; leave one there too if members who never logged
 // in a second time are kept out by a flood.
 /// `at`: the page it was asked from (or the one it returns to), whose surface's accounts are the ones meant.
-async fn enter(app: &Shared, which: &str, f: &AccountForm, who: String, device: Option<String>, at: String, headers: &HeaderMap) -> Option<Result<(String, Option<String>), String>> {
+#[allow(clippy::too_many_arguments)]
+async fn enter(app: &Shared, sys: &Arc<System>, which: &str, f: &AccountForm, who: String, device: Option<String>, at: String, headers: &HeaderMap) -> Option<Result<(String, Option<String>), String>> {
     let client = who.clone();
-    let done = entered(app, which, f, who, device, at).await;
+    let done = entered(sys, which, f, who, device, at).await;
     // A wrong password, or one try too many: on record with the address it came from, beside what the shield
     // stopped and an admin's wrong passwords (once a minute for an address, like those).
     if matches!(&done, Some(Err(e)) if e == members::BAD_LOGIN || e == members::LOCKED) && app.shield.may_log(&client, "login", std::time::Instant::now()) {
@@ -80,7 +85,7 @@ async fn enter(app: &Shared, which: &str, f: &AccountForm, who: String, device: 
     done
 }
 
-async fn entered(app: &Shared, which: &str, f: &AccountForm, who: String, device: Option<String>, at: String) -> Option<Result<(String, Option<String>), String>> {
+async fn entered(app: &Arc<System>, which: &str, f: &AccountForm, who: String, device: Option<String>, at: String) -> Option<Result<(String, Option<String>), String>> {
     let (a, which) = (app.clone(), which.to_string());
     let (email, password, name) = (f.email.clone(), f.password.clone(), f.name.clone());
     fn failed<T>(e: tokio::task::JoinError) -> Option<Result<T, String>> {
@@ -148,18 +153,19 @@ pub async fn form(
     State(app): State<Shared>,
     Path(which): Path<String>,
     Extension(addr): Extension<Address>,
+    Extension(Sys(sys)): Extension<Sys>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Form(f): Form<AccountForm>,
 ) -> Response {
     if which == "logout" {
-        return logout_form(app, addr, headers).await;
+        return logout_form(sys, addr, headers).await;
     }
     if which != "login" && which != "signup" {
         return StatusCode::NOT_FOUND.into_response();
     }
     let at = Some(crate::pages::safe_next(&f.next)).filter(|n| !n.is_empty()).unwrap_or_else(|| sent_from(&headers));
-    match enter(&app, &which, &f, client(&headers, peer), session::cookie_value(&headers, DEVICE_COOKIE), at, &headers).await {
+    match enter(&app, &sys, &which, &f, client(&headers, peer), session::cookie_value(&headers, DEVICE_COOKIE), at, &headers).await {
         None => StatusCode::NOT_FOUND.into_response(),
         Some(Ok((token, left))) => {
             let next = crate::pages::safe_next(&f.next);
@@ -171,13 +177,13 @@ pub async fn form(
             let form = json!({ "error": e, "email": f.email, "name": f.name, "next": crate::pages::safe_next(&f.next) });
             let status = status_of(&e);
             let lang = crate::i18n::for_visitor(&headers, None);
-            tokio::task::spawn_blocking(move || crate::pages::account_page(&a, &a.conn(), &which, form, status, lang)).await.unwrap_or_else(|e| e.to_string().into_response())
+            tokio::task::spawn_blocking(move || crate::pages::account_page(&a, &sys, &sys.conn(), &which, form, status, lang)).await.unwrap_or_else(|e| e.to_string().into_response())
         }
     }
 }
 
 /// `POST /api/v1/members/password` with `{"password": the old one, "new_password": …}`, from a member's session.
-async fn change_password(app: &Shared, headers: &HeaderMap, client: String, body: &[u8]) -> Result<(), String> {
+async fn change_password(app: &Arc<System>, headers: &HeaderMap, client: String, body: &[u8]) -> Result<(), String> {
     let v: Value = serde_json::from_slice(body).unwrap_or_default();
     let (old, new) = (v["password"].as_str().unwrap_or_default().to_string(), v["new_password"].as_str().unwrap_or_default().to_string());
     // Refused before anything is counted: a new password too short says nothing about the old one.
@@ -209,7 +215,7 @@ fn leaving(mut resp: Response, left: Option<String>, addr: &Address) -> Response
     resp
 }
 
-async fn logout_form(app: Shared, addr: Address, headers: HeaderMap) -> Response {
+async fn logout_form(app: Arc<System>, addr: Address, headers: HeaderMap) -> Response {
     if let Some(t) = session::cookie_value(&headers, COOKIE) {
         let _ = tokio::task::spawn_blocking(move || members::logout(&app.conn(), &t)).await;
     }
@@ -257,12 +263,13 @@ pub async fn api(
     State(app): State<Shared>,
     Path(which): Path<String>,
     Extension(addr): Extension<Address>,
+    Extension(Sys(sys)): Extension<Sys>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let a = app.clone();
-    let on = tokio::task::spawn_blocking(move || members::login_enabled(&a.conn(), false)).await.unwrap_or(false);
+    let s = sys.clone();
+    let on = tokio::task::spawn_blocking(move || members::login_enabled(&s.conn(), false)).await.unwrap_or(false);
     if !on {
         return not_found();
     }
@@ -270,7 +277,7 @@ pub async fn api(
         // `{"everywhere": true}` ends every session the member has, not only this one.
         "logout" if serde_json::from_slice::<Value>(&body).is_ok_and(|v| v["everywhere"] == true) => {
             let token = session_token(&headers).unwrap_or_default();
-            match tokio::task::spawn_blocking(move || members::logout_everywhere(&app.conn(), &token)).await.unwrap_or_else(|e| Err(e.to_string())) {
+            match tokio::task::spawn_blocking(move || members::logout_everywhere(&sys.conn(), &token)).await.unwrap_or_else(|e| Err(e.to_string())) {
                 Ok(Some(ended)) => ([(header::SET_COOKIE, clear_cookie(&addr))], Json(json!({ "ok": true, "ended": ended }))).into_response(),
                 Ok(None) => (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": members::NOT_LOGGED_IN }))).into_response(),
                 Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
@@ -278,11 +285,11 @@ pub async fn api(
         }
         "logout" => {
             if let Some(t) = session_token(&headers) {
-                let _ = tokio::task::spawn_blocking(move || members::logout(&app.conn(), &t)).await;
+                let _ = tokio::task::spawn_blocking(move || members::logout(&sys.conn(), &t)).await;
             }
             ([(header::SET_COOKIE, clear_cookie(&addr))], Json(json!({ "ok": true }))).into_response()
         }
-        "password" => match change_password(&app, &headers, client(&headers, peer), &body).await {
+        "password" => match change_password(&sys, &headers, client(&headers, peer), &body).await {
             Ok(()) => Json(json!({ "ok": true })).into_response(),
             Err(e) => (status_of(&e), Json(json!({ "ok": false, "error": e }))).into_response(),
         },
@@ -301,11 +308,11 @@ pub async fn api(
                 Some(_) => "/".to_string(),
                 None => sent_from(&headers),
             };
-            match enter(&app, &which, &f, client(&headers, peer), device, at, &headers).await {
+            match enter(&app, &sys, &which, &f, client(&headers, peer), device, at, &headers).await {
                 None => not_found(),
                 Some(Ok((token, left))) => {
-                    let a = app.clone();
-                    let me = tokio::task::spawn_blocking(move || members::from_token(&a.conn(), &token).map(|m| (members::member_json(&m), token))).await.ok().flatten();
+                    let s = sys.clone();
+                    let me = tokio::task::spawn_blocking(move || members::from_token(&s.conn(), &token).map(|m| (members::member_json(&m), token))).await.ok().flatten();
                     match me {
                         // A page's script never needs the token: only a client that asks for it gets it, and no cookie.
                         // The same goes for what it is to be known by next time: `device`, to send back with a login.
@@ -329,7 +336,7 @@ pub async fn api(
 
 /// `POST /api/v1/members/upload`: a logged-in member's file, in a multipart field named `file`. It is theirs:
 /// see `media`'s word on members' files for who may open it.
-pub async fn upload(State(app): State<Shared>, headers: HeaderMap, form: axum::extract::Multipart) -> Response {
+pub async fn upload(Extension(Sys(app)): Extension<Sys>, headers: HeaderMap, form: axum::extract::Multipart) -> Response {
     let (token, at) = (session_token(&headers), sent_from(&headers));
     let a = app.clone();
     let who = tokio::task::spawn_blocking(move || {
@@ -360,7 +367,7 @@ pub async fn upload(State(app): State<Shared>, headers: HeaderMap, form: axum::e
 
 /// `GET /api/v1/members/me`: who is signed in, as the page asking takes accounts: an account of another surface
 /// is nobody there.
-pub async fn me(State(app): State<Shared>, headers: HeaderMap) -> Response {
+pub async fn me(Extension(Sys(app)): Extension<Sys>, headers: HeaderMap) -> Response {
     let (token, at) = (session_token(&headers), sent_from(&headers));
     let found = tokio::task::spawn_blocking(move || {
         // Two lookups and no write: a reader's.
@@ -383,7 +390,7 @@ pub async fn me(State(app): State<Shared>, headers: HeaderMap) -> Response {
 /// collection's `create` rule allows it. Fields arrive as text and are typed by the live definition. On success
 /// it goes back to `next` (or `/`) with `?sent=1`.
 pub async fn submit_form(
-    State(app): State<Shared>,
+    Extension(Sys(app)): Extension<Sys>,
     Path(collection): Path<String>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,

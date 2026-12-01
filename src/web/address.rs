@@ -89,7 +89,7 @@ pub fn plan(app: &App, host: &str, method: &Method, path: &str, query: Option<&s
         if first.is_empty() {
             return Plan::Stay;
         }
-        return match crate::ends::load(&app.read(), false).iter().find(|e| e.name == first) {
+        return match crate::ends::find(app, &first).map(|(_, e)| e) {
             Some(e) => {
                 let rest = &trimmed[raw.len()..];
                 Plan::Redirect(format!("{}{}{q}", crate::ends::origin_of(app, &e.name), if rest.is_empty() { "/" } else { rest }))
@@ -98,7 +98,7 @@ pub fn plan(app: &App, host: &str, method: &Method, path: &str, query: Option<&s
         };
     }
     let Some(name) = host.strip_suffix(&format!(".{site}")).filter(|n| !n.is_empty() && !n.contains('.')) else { return Plan::Stay };
-    let found = crate::ends::load(&app.read(), false).into_iter().find(|e| e.name == name);
+    let found = crate::ends::find(app, name).map(|(_, e)| e);
     let Some(end) = found else {
         // The admin's own address, or a language's, may be a subdomain of the site too.
         let bare = host.split(':').next().unwrap_or_default();
@@ -123,6 +123,27 @@ pub fn plan(app: &App, host: &str, method: &Method, path: &str, query: Option<&s
         return Plan::End { origin, path: None };
     }
     Plan::End { origin, path: Some(format!("{folder}{path}{q}")) }
+}
+
+/// The system a request is for (decision 5 of the systems plan): an upload by its address (`/uploads/…` is
+/// `site`'s, `/uploads/~<system>/…` another system's); on an 端's own address (`Plan::End`) that 端's; a path every address shares
+/// (`shared_path`) by the 端 of the page it was sent from (`sent`, `members::sent_from`); any other by the 端 its
+/// first segment names. Else system `site`.
+pub fn system_for(app: &App, plan: &Plan, method: &Method, path: &str, sent: &str) -> std::sync::Arc<crate::System> {
+    let of_end = |name: &str| crate::ends::find(app, name).map(|(sys, _)| sys);
+    if let Some(rest) = path.strip_prefix("/uploads/") {
+        let other = rest.strip_prefix('~').and_then(|r| r.split('/').next()).and_then(|name| app.system(name));
+        return other.unwrap_or_else(|| app.site());
+    }
+    if let Plan::End { origin, .. } = plan {
+        let name = origin.split_once("://").and_then(|(_, host)| host.split('.').next()).unwrap_or_default();
+        return of_end(name).unwrap_or_else(|| app.site());
+    }
+    let page = if shared_path(method, path) { sent } else { path };
+    // ponytail: a site language's prefix is not looked through (`/en/bend/` is the site's): another system's 端 in
+    // another language is reached on its subdomain. Skip a language code here if systems get languages of their own.
+    let first = crate::routes::decode(page.trim_start_matches('/').split('/').next().unwrap_or_default());
+    of_end(&first).unwrap_or_else(|| app.site())
 }
 
 /// `scheme://host[:port]`, http(s), lowercase, nothing after: the only shape stored or put into a header.

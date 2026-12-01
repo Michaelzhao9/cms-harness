@@ -1,6 +1,7 @@
 //! HTTP routes. One small function per route; database work runs on the blocking pool.
 
 use crate::auth::{actor_from_key, Actor, Scope};
+use crate::web::Sys;
 use crate::{changes, media, query, tools, App, Shared};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
@@ -57,8 +58,8 @@ fn db(e: impl std::fmt::Display) -> Fail {
     (StatusCode::INTERNAL_SERVER_ERROR, format!("读取数据库失败：{e}"))
 }
 
-async fn list(State(app): State<Shared>, Path(c): Path<String>, Query(p): Params, v: Option<Extension<crate::web::Visitor>>, h: HeaderMap) -> Response {
-    read(app, c, None, p, &h, v).await
+async fn list(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, Path(c): Path<String>, Query(p): Params, v: Option<Extension<crate::web::Visitor>>, h: HeaderMap) -> Response {
+    read(app, sys, c, None, p, &h, v).await
 }
 
 /// the shield's budget of records for the content API: `got` is refused (429) when it takes `visitor` (who has no key)
@@ -74,7 +75,7 @@ fn metered(app: &App, visitor: Option<&crate::web::Visitor>, keyed: bool, got: R
 
 /// `GET /api/v1/search?q=…&collection=…&limit=…`: published records matching `q` that the caller may read (a key
 /// sees every live collection, a member what members may see, anyone else the public ones).
-async fn search(State(app): State<Shared>, Query(p): Params, v: Option<Extension<crate::web::Visitor>>, h: HeaderMap) -> Response {
+async fn search(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, Query(p): Params, v: Option<Extension<crate::web::Visitor>>, h: HeaderMap) -> Response {
     let get = |k: &str| p.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     let (q, only) = (get("q").unwrap_or_default(), get("collection"));
     let limit = get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(20).clamp(1, 50);
@@ -84,7 +85,7 @@ async fn search(State(app): State<Shared>, Query(p): Params, v: Option<Extension
     let a = app.clone();
     let done = tokio::task::spawn_blocking(move || {
         // Only reads, on Postgres too: the index is brought up to date by whoever writes (`search::refresh`).
-        let conn = a.read();
+        let conn = sys.read();
         let viewer = crate::access::viewer(&conn, keyed(&a, key.as_deref()), token.as_deref(), &at);
         let hits = crate::search::search(&conn, &q, only.as_deref(), viewer, limit)?;
         // The records behind the hits and where each lives, read a collection at a time, not a hit at a time.
@@ -131,7 +132,7 @@ async fn search(State(app): State<Shared>, Query(p): Params, v: Option<Extension
 
 /// `POST /api/v1/content/<collection>`: a visitor or a logged-in member adds a record, when the collection's
 /// `create` rule allows it. It is live at once.
-async fn submit(State(app): State<Shared>, Path(c): Path<String>, peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>, h: HeaderMap, body: Bytes) -> Response {
+async fn submit(Extension(Sys(sys)): Extension<Sys>, Path(c): Path<String>, peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>, h: HeaderMap, body: Bytes) -> Response {
     let data: Value = match serde_json::from_slice(&body) {
         Ok(Value::Object(o)) => Value::Object(o),
         _ => return error_response(StatusCode::BAD_REQUEST, "请提交一个 JSON 对象，例如 {\"name\": \"小王\"}。".into()),
@@ -140,12 +141,12 @@ async fn submit(State(app): State<Shared>, Path(c): Path<String>, peer: Option<a
     let token = crate::web::members::session_token(&h);
     let at = crate::web::members::sent_from(&h);
     let done = tokio::task::spawn_blocking(move || {
-        let conn = app.conn();
+        let conn = sys.conn();
         let who = match crate::access::viewer(&conn, false, token.as_deref(), &at) {
             crate::access::Viewer::Member(id) => crate::access::Submitter::Member(id),
             _ => crate::access::Submitter::Public(client),
         };
-        crate::media::check_sent(&app, &conn, &c, &data)?;
+        crate::media::check_sent(&sys, &conn, &c, &data)?;
         crate::access::submit(&conn, &c, &data, &who)
     })
     .await;
@@ -163,7 +164,7 @@ type Peer = Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAd
 
 /// `PATCH /api/v1/content/<collection>/<id>`: a member changes the fields sent, when the collection's `update`
 /// rule allows it. Live at once.
-async fn change(State(app): State<Shared>, Path((c, id)): Path<(String, String)>, peer: Peer, h: HeaderMap, body: Bytes) -> Response {
+async fn change(Extension(Sys(sys)): Extension<Sys>, Path((c, id)): Path<(String, String)>, peer: Peer, h: HeaderMap, body: Bytes) -> Response {
     let mut data = match serde_json::from_slice(&body) {
         Ok(Value::Object(o)) => o,
         _ => return error_response(StatusCode::BAD_REQUEST, "请提交一个 JSON 对象，里面只放要改的字段，例如 {\"name\": \"小王\"}。".into()),
@@ -176,8 +177,8 @@ async fn change(State(app): State<Shared>, Path((c, id)): Path<(String, String)>
         None => h.get(header::IF_MATCH).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().trim_start_matches("W/").trim_matches('"').parse().ok()),
     };
     let data = Value::Object(data);
-    let a = app.clone();
-    written(app, id, peer, h, move |conn, id, who| {
+    let a = sys.clone();
+    written(sys, id, peer, h, move |conn, id, who| {
         crate::media::check_sent(&a, conn, &c, &data).map_err(|e| (crate::access::Refusal::Invalid, e))?;
         crate::access::update(conn, &c, id, &data, who, expect)
     })
@@ -185,13 +186,13 @@ async fn change(State(app): State<Shared>, Path((c, id)): Path<(String, String)>
 }
 
 /// `DELETE /api/v1/content/<collection>/<id>`: a member removes a record, when the `delete` rule allows it.
-async fn remove(State(app): State<Shared>, Path((c, id)): Path<(String, String)>, peer: Peer, h: HeaderMap) -> Response {
-    written(app, id, peer, h, move |conn, id, who| crate::access::delete(conn, &c, id, who)).await
+async fn remove(Extension(Sys(sys)): Extension<Sys>, Path((c, id)): Path<(String, String)>, peer: Peer, h: HeaderMap) -> Response {
+    written(sys, id, peer, h, move |conn, id, who| crate::access::delete(conn, &c, id, who)).await
 }
 
 /// Runs a member's or visitor's write to one record and answers for it.
 async fn written(
-    app: Shared, id: String, peer: Peer, h: HeaderMap,
+    app: std::sync::Arc<crate::System>, id: String, peer: Peer, h: HeaderMap,
     write: impl FnOnce(&Connection, i64, &crate::access::Submitter) -> Result<(), crate::access::Refused> + Send + 'static,
 ) -> Response {
     use crate::access::Refusal;
@@ -226,21 +227,21 @@ async fn written(
     }
 }
 
-async fn one(State(app): State<Shared>, Path((c, id)): Path<(String, String)>, Query(p): Params, v: Option<Extension<crate::web::Visitor>>, h: HeaderMap) -> Response {
+async fn one(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, Path((c, id)): Path<(String, String)>, Query(p): Params, v: Option<Extension<crate::web::Visitor>>, h: HeaderMap) -> Response {
     match id.parse() {
-        Ok(id) => read(app, c, Some(id), p, &h, v).await,
+        Ok(id) => read(app, sys, c, Some(id), p, &h, v).await,
         Err(_) => error_response(StatusCode::NOT_FOUND, format!("记录“{id}”不存在：记录编号是整数。")),
     }
 }
 
-async fn read(app: Shared, collection: String, id: Option<i64>, params: Vec<(String, String)>, h: &HeaderMap, visitor: Option<Extension<crate::web::Visitor>>) -> Response {
+async fn read(app: Shared, sys: std::sync::Arc<crate::System>, collection: String, id: Option<i64>, params: Vec<(String, String)>, h: &HeaderMap, visitor: Option<Extension<crate::web::Visitor>>) -> Response {
     let key = bearer(h);
     let token = crate::web::members::session_token(h);
     let at = crate::web::members::sent_from(h);
     let a = app.clone();
     let done = tokio::task::spawn_blocking(move || {
         // Who is asking (a key, a member's session) is looked up, never written down: a reader's work.
-        let conn = a.read();
+        let conn = sys.read();
         let viewer = crate::access::viewer(&conn, keyed(&a, key.as_deref()), token.as_deref(), &at);
         let (public, got) = read_blocking(&conn, &collection, id, &params, viewer);
         (public, got, viewer == crate::access::Viewer::Key)
@@ -327,9 +328,9 @@ fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(Stri
 
 /// `GET /api/v1/content/<collection>/changes?after=N`: what changed after `after` (the `cursor` of a list, or of
 /// the last answer), as this reader may see it. Without `after`: nothing yet, and where to start from now.
-async fn changes(State(app): State<Shared>, Path(c): Path<String>, Query(p): Params, v: Option<Extension<crate::web::Visitor>>, h: HeaderMap) -> Response {
+async fn changes(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, Path(c): Path<String>, Query(p): Params, v: Option<Extension<crate::web::Visitor>>, h: HeaderMap) -> Response {
     let (key, token, at) = (bearer(&h), crate::web::members::session_token(&h), crate::web::members::sent_from(&h));
-    let (public, result, keyed) = follow(app.clone(), c, p, key, token, at).await;
+    let (public, result, keyed) = follow(app.clone(), sys, c, p, key, token, at).await;
     let result = metered(&app, v.as_deref(), keyed, result);
     let mut resp = match result {
         Ok(v) => Json(v).into_response(),
@@ -343,9 +344,9 @@ async fn changes(State(app): State<Shared>, Path(c): Path<String>, Query(p): Par
 
 /// `feed_blocking` on the blocking pool, for whoever `key` or `token` say is asking now; and whether that is a
 /// valid key (whose reads are not counted).
-async fn follow(app: Shared, c: String, p: Vec<(String, String)>, key: Option<String>, token: Option<String>, at: String) -> (bool, Result<Value, Fail>, bool) {
+async fn follow(app: Shared, sys: std::sync::Arc<crate::System>, c: String, p: Vec<(String, String)>, key: Option<String>, token: Option<String>, at: String) -> (bool, Result<Value, Fail>, bool) {
     tokio::task::spawn_blocking(move || {
-        let conn = app.read();
+        let conn = sys.read();
         let viewer = crate::access::viewer(&conn, keyed(&app, key.as_deref()), token.as_deref(), &at);
         let (public, got) = feed_blocking(&conn, &c, &p, viewer);
         (public, got, viewer == crate::access::Viewer::Key)
@@ -472,7 +473,7 @@ struct Following {
 /// Where the feed is now, as this server last read it: one look serves every stream that asks within
 /// `cache::FRESH`, so a thousand streams with nothing to say cost a few queries a second between them, not a
 /// thousand. `None` when it could not be read.
-async fn feed_now(app: &Shared, writes: u64) -> Option<i64> {
+async fn feed_now(app: &std::sync::Arc<crate::System>, writes: u64) -> Option<i64> {
     if let Some(at) = app.feed_at.fresh(writes) {
         return Some(at);
     }
@@ -492,7 +493,7 @@ async fn feed_now(app: &Shared, writes: u64) -> Option<i64> {
 /// and goes on from where it was.
 // ponytail: a member logged out through another server on the same database keeps an idle stream (and is sent
 // nothing) until the next change or this server's next write; look again every so often if that ever matters.
-async fn stream(State(app): State<Shared>, Path(c): Path<String>, Query(mut p): Params, peer: Peer, h: HeaderMap) -> Response {
+async fn stream(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, Path(c): Path<String>, Query(mut p): Params, peer: Peer, h: HeaderMap) -> Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
     use futures_util::StreamExt;
     let client = crate::web::client_key(&h, peer.map(|axum::Extension(axum::extract::ConnectInfo(a))| a), crate::web::trust_proxy());
@@ -507,9 +508,9 @@ async fn stream(State(app): State<Shared>, Path(c): Path<String>, Query(mut p): 
     }
     let (key, token, at) = (bearer(&h), crate::web::members::session_token(&h), crate::web::members::sent_from(&h));
     let visitor = crate::web::Visitor(client);
-    let writes = app.cache.writes();
+    let writes = sys.cache.writes();
     // The first answer says whether this reader may follow the collection at all, before a stream is opened.
-    let (public, first, keyed) = follow(app.clone(), c.clone(), p.clone(), key.clone(), token.clone(), at.clone()).await;
+    let (public, first, keyed) = follow(app.clone(), sys.clone(), c.clone(), p.clone(), key.clone(), token.clone(), at.clone()).await;
     let first = match metered(&app, Some(&visitor), keyed, first) {
         Ok(v) => v,
         Err((s, m)) => return error_response(s, m),
@@ -517,7 +518,7 @@ async fn stream(State(app): State<Shared>, Path(c): Path<String>, Query(mut p): 
     let event = |v: &Value| Event::default().id(v["cursor"].to_string()).data(v.to_string());
     let start = Following { cursor: first["cursor"].as_i64().unwrap_or(0), hurry: first["more"] == true, done: false, started: std::time::Instant::now(), writes, _slot: slot };
     let later = futures_util::stream::unfold(start, move |mut f| {
-        let (app, c, mut p, key, token, visitor, at) = (app.clone(), c.clone(), p.clone(), key.clone(), token.clone(), visitor.clone(), at.clone());
+        let (app, sys, c, mut p, key, token, visitor, at) = (app.clone(), sys.clone(), c.clone(), p.clone(), key.clone(), token.clone(), visitor.clone(), at.clone());
         async move {
             p.retain(|(k, _)| k != "after");
             loop {
@@ -528,14 +529,14 @@ async fn stream(State(app): State<Shared>, Path(c): Path<String>, Query(mut p): 
                     tokio::time::sleep(STREAM_POLL).await;
                 }
                 // Nothing was written here and the feed is where this stream left it: nothing to look for.
-                let writes = app.cache.writes();
-                if !f.hurry && writes == f.writes && feed_now(&app, writes).await.is_some_and(|at| at <= f.cursor) {
+                let writes = sys.cache.writes();
+                if !f.hurry && writes == f.writes && feed_now(&sys, writes).await.is_some_and(|at| at <= f.cursor) {
                     continue;
                 }
                 f.writes = writes;
                 let mut asked = p.clone();
                 asked.push(("after".into(), f.cursor.to_string()));
-                let (_, got, keyed) = follow(app.clone(), c.clone(), asked, key.clone(), token.clone(), at.clone()).await;
+                let (_, got, keyed) = follow(app.clone(), sys.clone(), c.clone(), asked, key.clone(), token.clone(), at.clone()).await;
                 match got {
                     Ok(v) => {
                         let news = ["items", "removed"].iter().any(|k| v[k].as_array().is_some_and(|a| !a.is_empty()));
@@ -609,15 +610,23 @@ fn expand_items(conn: &Connection, def: &crate::schema::CollectionDef, items: &m
     Ok(())
 }
 
-async fn serve(State(app): State<Shared>, Path(name): Path<String>, Query(p): Params, h: HeaderMap) -> Response {
+async fn serve(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, Path(name): Path<String>, Query(p): Params, h: HeaderMap) -> Response {
+    // Another system's are under `~<its name>/` (`System::upload_url`), the site's right here.
+    let name = match name.strip_prefix('~') {
+        Some(rest) => match rest.strip_prefix(&format!("{}/", sys.name)).filter(|_| sys.name != crate::systems::SITE) {
+            Some(name) => name.to_string(),
+            None => return error_response(StatusCode::NOT_FOUND, "文件不存在：请检查 /uploads/ 后面的文件名。".into()),
+        },
+        None => name,
+    };
     if let Some(own) = name.strip_prefix(&format!("{}/", media::MEMBER_DIR)) {
-        return member_file(app, own.to_string(), h).await;
+        return member_file(app, sys, own.to_string(), h).await;
     }
     // `?w=640`: a copy no wider than that (one of media::WIDTHS); anything else is the original.
     let width = p.iter().find(|(k, _)| k == "w").and_then(|(_, v)| v.parse::<u32>().ok());
     let found = tokio::task::spawn_blocking(move || match width {
-        Some(w) => media::thumb(&app, &name, w),
-        None => media::read(&app, &name),
+        Some(w) => media::thumb(&sys, &name, w),
+        None => media::read(&sys, &name),
     })
     .await
     .ok()
@@ -638,14 +647,14 @@ async fn serve(State(app): State<Shared>, Path(name): Path<String>, Query(p): Pa
 
 /// `/uploads/m/<name>`: a member's file, for them, an admin, a key, or whoever may read a live record that holds
 /// it. Anyone else is told it is not there, as for a name that never was.
-async fn member_file(app: Shared, name: String, h: HeaderMap) -> Response {
+async fn member_file(app: Shared, sys: std::sync::Arc<crate::System>, name: String, h: HeaderMap) -> Response {
     let key = bearer(&h);
     let token = crate::web::members::session_token(&h);
     let at = crate::web::members::sent_from(&h);
     let found = tokio::task::spawn_blocking(move || {
         // Who is asking and what they may read is looked up, never written: a reader's work.
-        let conn = app.read();
-        let (owner, bytes, content_type) = media::read_member_file(&app, &conn, &name)?;
+        let conn = sys.read();
+        let (owner, bytes, content_type) = media::read_member_file(&sys, &conn, &name)?;
         let viewer = crate::access::viewer(&conn, keyed(&app, key.as_deref()), token.as_deref(), &at);
         let open = match viewer {
             crate::access::Viewer::Key => true,
@@ -683,7 +692,7 @@ fn holders(conn: &Connection, name: &str) -> Vec<(i64, String)> {
 }
 
 /// `POST /api/v1/media`: one multipart field named `file`.
-async fn upload(State(app): State<Shared>, headers: HeaderMap, form: Multipart) -> Response {
+async fn upload(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, headers: HeaderMap, form: Multipart) -> Response {
     let key = bearer(&headers);
     let a = app.clone();
     let authed = tokio::task::spawn_blocking(move || key.and_then(|k| actor_from_key(&a.ledger().read(), &k))).await.ok().flatten();
@@ -697,7 +706,7 @@ async fn upload(State(app): State<Shared>, headers: HeaderMap, form: Multipart) 
         Ok(f) => f,
         Err(refused) => return *refused,
     };
-    match tokio::task::spawn_blocking(move || media::store_upload(&app, &name, &bytes).map(|path| media::stored(&app, path))).await {
+    match tokio::task::spawn_blocking(move || media::store_upload(&sys, &name, &bytes).map(|path| media::stored(&sys, path))).await {
         Ok(Ok(kept)) => Json(json!({ "ok": true, "result": kept })).into_response(),
         Ok(Err(e)) => error_response(StatusCode::BAD_REQUEST, e),
         Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("保存文件失败：{e}")),

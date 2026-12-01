@@ -225,6 +225,32 @@ pub fn load(conn: &Connection, preview: bool) -> Vec<End> {
     serde_json::from_value(changes::setting(conn, KEY, preview)).unwrap_or_default()
 }
 
+/// The live 端 called `name` and the system it belongs to, in whichever system has it: an 端's name is one across
+/// the environment (`taken_elsewhere`).
+/// Each system's list as that system last read it (`System::ends`), so a request costs no query for it.
+pub fn find(app: &crate::App, name: &str) -> Option<(std::sync::Arc<crate::System>, End)> {
+    if name.is_empty() {
+        return None;
+    }
+    app.systems().into_iter().find_map(|sys| {
+        let live = sys.ends.get(sys.cache.writes(), || Some(load(&sys.read(), false))).map(|(l, _)| l).unwrap_or_default();
+        let found = live.into_iter().find(|e| e.name == name);
+        found.map(|e| (sys, e))
+    })
+}
+
+/// Why `name` cannot be an 端 of system `here`: another system has an 端 of that name, live or drafted.
+/// Asked while `here`'s writer is held: the others are read on their readers.
+pub fn taken_elsewhere(app: &crate::App, here: &str, name: &str) -> Result<(), String> {
+    for sys in app.systems().into_iter().filter(|s| s.name != here) {
+        let conn = sys.read();
+        if load(&conn, false).iter().chain(load(&conn, true).iter()).any(|e| e.name == name) {
+            return Err(format!("系统“{}”里已经有叫“{name}”的端了：端的名字在整个环境里只能用一次，换一个名字。", sys.name));
+        }
+    }
+    Ok(())
+}
+
 /// The surface a site path (without its leading slash) is in, when it is in one. Read as the routes read a request:
 /// `/%74eacher/…` is `/teacher/…`.
 pub fn of<'a>(ends: &'a [End], rel: &str) -> Option<&'a End> {

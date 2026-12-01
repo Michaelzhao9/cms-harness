@@ -296,7 +296,8 @@ pub(crate) async fn heard(app: &Shared, id: i64, mut msg: Incoming) -> Result<Tu
     .ok()
     .flatten();
     let Some(c) = found else { return said("这个连接的账号已经用不了了，所以这里什么也做不了。") };
-    let who = Who { surface: c.surface.clone(), member: c.member_id, key: c.conversation(), ip: String::new() };
+    // ponytail: a member's WeChat is system `site`'s; each system's with task 6 of the systems plan.
+    let who = Who { sys: app.site(), surface: c.surface.clone(), member: c.member_id, key: c.conversation(), ip: String::new() };
     let text = msg.text.trim().to_string();
     match text.as_str() {
         "/new" | "新对话" | "重新开始" => {

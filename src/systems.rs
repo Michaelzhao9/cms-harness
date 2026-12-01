@@ -30,6 +30,8 @@ pub struct System {
     pub cache: cache::Cache,
     /// Where the change feed is, as last read: what every open stream asks before it looks for itself (`api`).
     pub feed_at: cache::Recent<i64>,
+    /// Its live 端, as last read: what the front door asks of every system for every request (`ends::find`).
+    pub ends: cache::Recent<Vec<crate::ends::End>>,
     /// The functions (by address) whose last run wrote: they go straight to the writer. The rest start on a reader.
     pub fn_writes: Mutex<std::collections::HashSet<String>>,
     /// The client addresses with a function run at the writer, or waiting for their turn at one (`web::func`).
@@ -57,6 +59,7 @@ impl System {
             conn: Mutex::new(conn),
             cache: cache::Cache::default(),
             feed_at: Default::default(),
+            ends: Default::default(),
             fn_writes: Mutex::default(),
             fn_turns: Mutex::default(),
             service_waits: Default::default(),

@@ -13,7 +13,6 @@
 use crate::db::{self, Connection, OptionalExtension};
 use crate::llm::{Message, Model, ToolDef};
 use crate::site::Mode;
-use crate::Shared;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -257,7 +256,7 @@ fn kept(conn: &Connection, key: &str) -> Option<Ways> {
 /// Every way the listed functions are offered, with what the model is told about each: the file's own words, a
 /// description kept from before, or one written now by the surface's model and kept. One that cannot be written
 /// now is stood in for by the top of the file, and written next time.
-pub async fn offered(app: &Shared, model: Arc<dyn Model>, surface: &str, listed: &Listed) -> Vec<Offered> {
+pub async fn offered(app: &Arc<crate::System>, model: Arc<dyn Model>, surface: &str, listed: &Listed) -> Vec<Offered> {
     use futures_util::StreamExt;
     let (a, keys) = (app.clone(), listed.functions.iter().filter_map(|f| if let Said::Unsaid { key, .. } = &f.said { Some(key.clone()) } else { None }).collect::<Vec<_>>());
     let had: Vec<Option<Ways>> = tokio::task::spawn_blocking(move || {

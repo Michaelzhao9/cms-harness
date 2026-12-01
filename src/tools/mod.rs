@@ -371,7 +371,7 @@ fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, na
         }
         "check_page" => {
             let a: CheckPage = parse(name, args)?;
-            crate::check::page(app, conn, &a.path, a.member.as_ref())
+            crate::check::page(app, sys, conn, &a.path, a.member.as_ref())
         }
         "run_function" => crate::func::trial(conn, sys, parse(name, args)?),
         "function_log" => {
@@ -381,6 +381,7 @@ fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, na
         "list_ends" => parse::<NoArgs>(name, args).and_then(|_| crate::ends::list(conn, &app.name(conn, true), &|n| crate::ends::url(app, n))),
         "set_end" => {
             let a: SetEnd = parse(name, args)?;
+            crate::ends::taken_elsewhere(app, &sys.name, &a.name)?;
             let change = crate::ends::Change { title: a.title, enter: a.enter, tags: a.tags, people_title: a.people_title, tags_title: a.tags_title, accounts: a.accounts, signup: a.signup };
             crate::ends::set(conn, actor, &a.name, change, check_note(&a.note)?)
         }
@@ -478,10 +479,10 @@ fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, na
         "edit_site_file" => edit_site_file(conn, actor, parse(name, args)?),
         "delete_site_file" => delete_site_file(conn, actor, parse(name, args)?),
         "upload_site_bundle" => upload_site_bundle(conn, actor, parse(name, args)?),
-        "wrap_project" => wrap_project(app, conn, actor, parse(name, args)?),
+        "wrap_project" => wrap_project(app, sys, conn, actor, parse(name, args)?),
         "check_end" => {
             let a: CheckEnd = parse(name, args)?;
-            crate::wrap::check(app, conn, a.end.trim())
+            crate::wrap::check(app, sys, conn, a.end.trim())
         }
         _ => Err(format!("工具“{name}”{NOT_IMPLEMENTED}：它出现在工具列表里却没有处理逻辑，请联系开发者。")),
     }

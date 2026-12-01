@@ -19,16 +19,16 @@ pub struct Gzipped(pub axum::body::Bytes);
 
 /// The draft of the page (or file) at `path`, as the preview renders it: (status, body). For `check_page`, which
 /// looks at what was just written without a browser.
-pub fn draft(app: &App, conn: &Connection, path: &str) -> (u16, Vec<u8>) {
-    draft_as(app, conn, path, &[], None)
+pub fn draft(app: &App, sys: &crate::System, conn: &Connection, path: &str) -> (u16, Vec<u8>) {
+    draft_as(app, sys, conn, path, &[], None)
 }
 
 /// `draft`, asked for with a query and as a member would see the page (`member` as templates get it): a member
 /// who need not exist, so a page behind a login can be looked at before anything is published and anyone has
 /// signed up.
-pub fn draft_as(app: &App, conn: &Connection, path: &str, query: &[(String, String)], member: Option<Value>) -> (u16, Vec<u8>) {
+pub fn draft_as(app: &App, sys: &crate::System, conn: &Connection, path: &str, query: &[(String, String)], member: Option<Value>) -> (u16, Vec<u8>) {
     use futures_util::FutureExt;
-    let v = Visit { app, conn, mode: Mode::Preview, base: "", path, query, if_none_match: None, framers: "'self'".into(), member, lang: crate::i18n::Lang::Zh,
+    let v = Visit { app, sys, conn, mode: Mode::Preview, base: "", path, query, if_none_match: None, framers: "'self'".into(), member, lang: crate::i18n::Lang::Zh,
         admin_url: "/admin".into(), host: String::new(), accept_language: String::new(), site: Default::default() };
     let resp = v.respond();
     let status = resp.status().as_u16();
@@ -51,6 +51,8 @@ fn reserved(rel: &str) -> bool {
 /// One request: which mode, which file or built-in template.
 pub(crate) struct Visit<'a> {
     pub(crate) app: &'a App,
+    /// The system the page is of: its page cache, its uploads.
+    pub(crate) sys: &'a crate::System,
     pub(crate) conn: &'a Connection,
     pub(crate) mode: Mode,
     /// The preview's prefix (`/_hc/preview/<token>`); empty on the live site.
@@ -82,9 +84,9 @@ pub(crate) struct SiteNow {
 }
 
 /// The built-in sign-up or login page after a form post (`which` is "login" or "signup"), with an error.
-pub fn account_page(app: &App, conn: &Connection, which: &str, form: Value, status: StatusCode, lang: crate::i18n::Lang) -> Response {
+pub fn account_page(app: &App, sys: &crate::System, conn: &Connection, which: &str, form: Value, status: StatusCode, lang: crate::i18n::Lang) -> Response {
     let path = format!("/account/{which}");
-    let v = Visit { app, conn, mode: Mode::Live, base: "", path: &path, query: &[], if_none_match: None, framers: "'self'".into(), member: None, lang, admin_url: "/admin".into(),
+    let v = Visit { app, sys, conn, mode: Mode::Live, base: "", path: &path, query: &[], if_none_match: None, framers: "'self'".into(), member: None, lang, admin_url: "/admin".into(),
         host: String::new(), accept_language: String::new(), site: Default::default() };
     let mut extra = json!({ "mode": which, "next": "", "email": "", "name": "", "error": null, "signup": crate::ends::signup_at(conn, form["next"].as_str().unwrap_or_default(), false) });
     if let (Some(e), Value::Object(f)) = (extra.as_object_mut(), form) {
@@ -106,8 +108,8 @@ pub(crate) fn cache_key(lang: crate::i18n::Lang, host: &str, path: &str, query: 
 /// What a kept page depends on beside its address: who may frame it (the admin's own address, which a switch in
 /// Settings changes without publishing anything), and, on a site in several languages, the languages the
 /// visitor's browser asks for (`wanted`), since a page may offer one of them.
-pub(crate) fn vary(app: &App, framers: &str, accept_language: &str) -> String {
-    let wants = if app.many_langs.load(std::sync::atomic::Ordering::Relaxed) { wanted(accept_language) } else { String::new() };
+pub(crate) fn vary(sys: &crate::System, framers: &str, accept_language: &str) -> String {
+    let wants = if sys.many_langs.load(std::sync::atomic::Ordering::Relaxed) { wanted(accept_language) } else { String::new() };
     format!("{framers}|{wants}")
 }
 
@@ -158,7 +160,7 @@ impl Visit<'_> {
     pub(crate) fn respond(&self) -> Response {
         // A page kept for visitors is answered before anything else is read: what decided it the first time (the
         // site's languages, the surface doors, which file answers the address) is among what it depends on.
-        if let Some(hit) = self.cache_key().and_then(|k| self.app.cache.get(self.conn, &k)) {
+        if let Some(hit) = self.cache_key().and_then(|k| self.sys.cache.get(self.conn, &k)) {
             return kept(hit, self.if_none_match.as_deref());
         }
         let rel = self.path.strip_prefix('/').unwrap_or(self.path);
@@ -169,7 +171,7 @@ impl Visit<'_> {
         let mut rel = rel.to_string();
         let langs = crate::langs::load(self.conn, self.mode == Mode::Preview);
         if self.mode == Mode::Live {
-            self.app.many_langs.store(langs.is_some(), std::sync::atomic::Ordering::Relaxed);
+            self.sys.many_langs.store(langs.is_some(), std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(langs) = langs {
             let host = self.host.split(':').next().unwrap_or_default();
@@ -195,13 +197,13 @@ impl Visit<'_> {
 
     /// The cache key of this request (`cache_key`): only live pages for visitors who are not signed in.
     fn cache_key(&self) -> Option<String> {
-        (self.mode == Mode::Live && self.member.is_none()).then(|| cache_key(self.lang, &self.host, self.path, self.query, &vary(self.app, &self.framers, &self.accept_language)))
+        (self.mode == Mode::Live && self.member.is_none()).then(|| cache_key(self.lang, &self.host, self.path, self.query, &vary(self.sys, &self.framers, &self.accept_language)))
     }
 
     /// Keeps an answer for the visitors after this one, under `key`, until something in `deps` is published again.
     fn keep(&self, key: String, mut resp: Response, deps: std::collections::BTreeSet<String>, body: Vec<u8>) -> Response {
         let headers = resp.headers().iter().filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string()))).collect();
-        if let Some(gz) = self.app.cache.put(self.conn, key, deps, resp.status().as_u16(), headers, body) {
+        if let Some(gz) = self.sys.cache.put(self.conn, key, deps, resp.status().as_u16(), headers, body) {
             resp.extensions_mut().insert(Gzipped(gz));
         }
         resp.headers_mut().insert("x-cms-cache", HeaderValue::from_static("miss"));
@@ -488,7 +490,7 @@ impl Visit<'_> {
         if let (Some(c), Value::Object(extra)) = (ctx.as_object_mut(), extra) {
             c.extend(extra);
         }
-        let rendered = match site::render(self.conn, &self.app.data_dir.join("uploads"), self.mode, template, ctx) {
+        let rendered = match site::render(self.conn, &self.sys.uploads(), self.mode, template, ctx) {
             Ok(r) => r,
             Err(e) => return self.failed(&format!("{template}：{e}")),
         };
