@@ -23,6 +23,7 @@ mod scoped;
 use collections::*;
 use records::*;
 pub(crate) use records::save_layout;
+pub(crate) use files::new_page_file;
 use publish::*;
 use settings::*;
 use files::*;
@@ -110,6 +111,7 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<NoArgs>("list_site_files", Scope::Read, "列出网站的源文件：状态、字节数和行数（有草稿时按草稿）。不含内容，读内容用 get_site_file。"),
             spec::<PathArgs>("get_site_file", Scope::Read, "按路径读一个网站文件：内容（有草稿时返回草稿）和状态。"),
             spec::<WriteSiteFile>("write_site_file", Scope::Structure, "新建或替换一个网站文件的草稿，发布后上线。最多 2000 个文件。路径：相对路径，字母（区分大小写）、数字和 . _ / -，不能有 ..，最长 200 个字符，不能在 admin/ api/ uploads/ _hc/ 下，也不能叫 mcp。文本文件（html css js mjs jsx ts tsx json svg txt md xml webmanifest map）：content 是文字，最大 1 MB。二进制文件（png jpg jpeg gif webp avif ico woff woff2 ttf otf mp4 webm）：content 是标准 base64，解码后最大 5 MB。`.html` 是 minijinja 模板，按路径访问（/about 对应 about.html 或 about/index.html），可以 extends 或 include 其他文件，用 collection(名字, filter?, sort?, limit?, offset?) 和 record(集合, 编号) 读线上内容，还有 site、request、member。`.jsx/.ts/.tsx` 会转换后提供（去掉 TypeScript，JSX 走 react/jsx-runtime）。写入时检查语法。用户在画板上手动调整过的元素（get_site_file 返回的 hand_edits）要保留：改写会让它们对不上时，工具不写入，先问用户。"),
+            spec::<NewPage>("new_page", Scope::Structure, "新建一个网页（草稿，发布后上线），一开始就是这个端自己的样子：和它旁边的页面用同一个版式（extends 同一个 layout），或者照它首页的样子，头部、导航、页脚、字体颜色都一样，中间是空的，只有标题。title 是标题，address 是网址（/pricing、/teacher/help；系统 site 以外的系统要写在端的文件夹里）。返回文件路径（path）、网址（address）和写好的内容。要在中间放什么，再用 edit_site_file 改。"),
             spec::<EditSiteFile>("edit_site_file", Scope::Structure, "改一个网站文件里的一处，不用把整个文件重写一遍（草稿，发布后上线）：find 是文件里现有的一段文字，要一字不差；replace 是换成什么。find 必须只对上一处，对上多处时多带一点前后的文字，或者传 all: true 全部替换。改完的文件和 write_site_file 一样检查语法。打包过的大脚本、只改一个地址或一个词的时候用它；check_end 的 near 就是可以拿来当 find 的原文。"),
             spec::<DeleteSiteFile>("delete_site_file", Scope::Structure, "删除一个网站文件：从没发布过的立刻消失，已上线的在发布删除后才消失。"),
             spec::<WrapProject>("wrap_project", Scope::Structure, "把一个现成的项目整个包进一个端（草稿，发布后上线）：zip 里可以是构建好的网站，也可以是整个项目文件夹。它会自己找出要对外提供的那一层（有 dist、build、out 就用它），把写死从 / 开始的地址改到这个端的网址下，把脚本里调用它自己后端的地址（fetch(\"/api/…\") 这种）指到这个端的函数下（/<end>/_fn/api/…，之后在那里写函数来接，不用再动打包好的脚本），把写在页面里的脚本移成文件，带别的框架花括号的页面按原样输出，自己管网址的项目多放一份首页来回答它里面的所有地址；放不进来的文件（源码、服务器端代码、不认识的类型、太大的）不会让整个包失败，而是列在结果里。end 是端的名字（新的端要给 title；留空是网站本身，什么地址都不改，只有系统 site 有网站本身）。replace: true 时，这个端里新包没有的旧文件标记为待删除（_fn 下的函数保留）。结果里的 check 就是 check_end 的结果：ok 不是 true 就照 problems 一条条补，再用 check_end 查，直到通过。大包可以把 zip 原样 POST 到 /api/v1/ends/wrap?system=...&end=...&title=...&note=...（system 不写是 site）。"),
@@ -546,6 +548,7 @@ fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, na
             crate::ends::check_inside(&sys.name, conn, std::slice::from_ref(&a.path))?;
             write_site_file(conn, actor, a)
         }
+        "new_page" => new_page(&sys.name, conn, actor, parse(name, args)?),
         "edit_site_file" => {
             let a: EditSiteFile = parse(name, args)?;
             crate::ends::check_inside(&sys.name, conn, std::slice::from_ref(&a.path))?;

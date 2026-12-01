@@ -1355,6 +1355,8 @@ async function canvasPut(src, tag, tier, prop, value, scope) {
   if (prop === 'border-width') post({ type: 'hc:style', src, prop: 'border-style', value: value ? 'solid' : '' });
   // The tag name lets the server refuse when another element now sits at this position.
   const out = await canvasSave('/admin/canvas/style', { src, tag, tier, prop, value, page: scope || '' });
+  // A look a publish wrote into the page's file was taken out of the file: the preview shows the file again.
+  if (out.reload) reloadFrames();
   return out.old ?? '';
 }
 
@@ -1916,7 +1918,8 @@ if (newPage && frame) {
     const f = newPage.elements;
     if (!f.title) return;
     try {
-      const out = await canvasSave('/admin/pages/new', { title: f.title.value, address: f.address.value, nav: f.nav.checked ? '1' : '' });
+      // It goes into the 端 of the page being looked at.
+      const out = await canvasSave('/admin/pages/new', { title: f.title.value, address: f.address.value, nav: f.nav.checked ? '1' : '', p: pageAddress() });
       show(false);
       newPage.reset();
       navTo(out.path);
@@ -2029,6 +2032,18 @@ if (pen && frame) {
           reloadFrames();
         })
         .catch((err) => toast(tr('没加上', 'Not added'), err.message, true));
+    } else if (m.type === 'hc:drop' && m.file instanceof Blob && typeof m.src === 'string') {
+      // A picture dragged or pasted into the page: uploaded, then put where it landed (or in place of the
+      // picture it was dropped on), selected for its handles.
+      const field = typeof m.field === 'string' ? m.field : '';
+      canvasImage(m.src, m.replace ? 'replace' : 'add', m.file, typeof m.tag === 'string' ? m.tag : '', m.replace ? '' : field)
+        .then((out) => {
+          placing = { src: out.src, x: m.replace ? null : m.x ?? null, y: m.y ?? null, sx: m.sx, sy: m.sy };
+          reloadFrames();
+        })
+        .catch((err) => toast(tr('图片没放上', 'Picture not placed'), err.message, true));
+    } else if (m.type === 'hc:drop' && m.refused) {
+      toast(tr('只能放图片', 'Pictures only'), tr('拖进来的不是图片：JPG、PNG、WebP、GIF 都可以。', 'What was dropped is not a picture: JPG, PNG, WebP or GIF.'), true);
     } else if (m.type === 'hc:ready' && placing) {
       post(Object.assign({ type: 'hc:place' }, placing));
       placing = null;

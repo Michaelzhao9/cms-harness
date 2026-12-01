@@ -153,6 +153,7 @@ fn within(conn: &Connection, reach: &Reach, name: &str, args: &Value) -> Checked
         _ if !builds => Err(()),
         // A file made or replaced: only in their own folders, and said the same of any other place.
         "write_site_file" => refuse_unless(args["path"].as_str().is_none_or(|p| reach.file(p))),
+        "new_page" => refuse_unless(args["address"].as_str().is_none_or(|a| reach.file(&format!("{}.html", a.trim().trim_matches('/'))))),
         "edit_site_file" | "delete_site_file" | "run_function" => Ok(file("path")),
         // One function's log when it names one; what it lists is cut down afterwards either way.
         "function_log" => Ok(file("path")),
@@ -275,8 +276,8 @@ pub fn has(actor: &Actor, name: &str) -> bool {
         "set_translation", "translation_status", "list_pending", "publish", "list_versions", "restore_version", "discard_draft", "list_views", "list_ends", "list_site_files",
         "get_site_file", "check_page", "upload_media", "schedule_publish", "list_schedules", "cancel_schedule", "list_releases", "undo_release", "app_rows",
     ];
-    const BUILDING: [&str; 18] = [
-        "write_site_file", "edit_site_file", "delete_site_file", "run_function", "function_log", "create_collection", "update_collection", "delete_collection", "set_view",
+    const BUILDING: [&str; 19] = [
+        "new_page", "write_site_file", "edit_site_file", "delete_site_file", "run_function", "function_log", "create_collection", "update_collection", "delete_collection", "set_view",
         "delete_view", "layout_record", "set_end", "check_end", "wrap_project", "list_services", "list_timers", "list_routines", "get_site_settings",
     ];
     CONTENT.contains(&name) || (actor.can(crate::auth::Scope::Structure) && BUILDING.contains(&name))

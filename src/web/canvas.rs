@@ -26,6 +26,9 @@ const PAGE_NOTE: &str = "手动新建网页";
 const RECORD_NOTE: &str = "在预览里新建";
 const TYPED_NOTE: &str = "在页面上直接写";
 
+/// The elements of a page that Enter ends with a new paragraph after them.
+const GOES_ON: [&str; 9] = ["p", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote"];
+
 /// Steps of one action (a drag, a preset's five properties) arrive one by one: within this many seconds they
 /// are one entry.
 const ONE_ACTION: u32 = 10;
@@ -397,6 +400,13 @@ pub async fn style(app: Office, Extension(user): Extension<AdminUser>, Form(f): 
         // What it was, so the admin can undo this edit.
         let was = canvas::current(&old, &k, page, &f.tier, &f.prop);
         let value = Some(f.value.as_str()).filter(|v| !v.trim().is_empty());
+        // Cleared with nothing waiting for it: what a publish wrote into the file for it comes out of the file.
+        if let (None, None, Sheet::Site) = (value, &was, at) {
+            if let Some((new, was)) = canvas::unbake(&source, &tag, page, &f.tier, &f.prop) {
+                let entry = stage(&app, &conn, &user, &path, &new, &what("unstyle", &path, &source, &tag))?;
+                return done(&conn, json!({ "old": was, "entry": entry, "reload": true }));
+            }
+        }
         let doc = canvas::set_style(&old, &k, &fp, page, &f.tier, &f.prop, value).map_err(bad)?;
         let entry = put_styles(&conn, &user, at, &old, &doc, &k, &canvas::label(&source, &tag), &fp)?;
         done(&conn, json!({ "old": was, "entry": entry }))
@@ -418,8 +428,13 @@ pub async fn text(app: Office, Extension(user): Extension<AdminUser>, Form(f): F
         let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
         // Writing a record's text is an editor's work; changing a page is a builder's.
         let body = canvas::record_of(&path).is_some();
-        // A paragraph of a record's rich text left with nothing in it goes.
-        if body && f.text.trim().is_empty() {
+        // A paragraph of a record's rich text left with nothing in it goes; so does one of a page, when what was in
+        // it was written there as plain words.
+        let paragraph = ["p", "li"].contains(&tag.name.as_str()) && canvas::set_text(&source, tag.n, "").is_ok();
+        if f.text.trim().is_empty() && (body || (paragraph && f.pieces.is_empty())) {
+            if !body {
+                may_edit(&user)?;
+            }
             let (new, from, by) = canvas::restructure(&source, tag.n, false).map_err(bad)?;
             let entry = stage(&app, &conn, &user, &path, &new, &what("remove", &path, &source, &tag))?;
             shift_canvas(&conn, &user, &path, from, by)?;
@@ -443,10 +458,10 @@ pub async fn text(app: Office, Extension(user): Extension<AdminUser>, Form(f): F
                 other.map_err(bad)?
             }
         };
-        // Ended with Enter in a record's rich text: the next paragraph (or item of the list) begins right after
-        // this one, empty, for the preview to go on writing in.
+        // Ended with Enter in a record's rich text, or in a paragraph, heading or item a page writes: the next
+        // paragraph (or item of the list) begins right after this one, empty, for the preview to go on writing in.
         let mut next = None;
-        if body && f.next == "1" {
+        if f.next == "1" && (body || GOES_ON.contains(&tag.name.as_str())) {
             let end = canvas::tags(&new).into_iter().nth(tag.n - 1).and_then(|t| canvas::element_range(&new, &t)).map(|(_, end)| end);
             if let Some(end) = end {
                 next = Some(canvas::tags(&new[..end]).len() + 1);
@@ -912,6 +927,12 @@ pub async fn info(app: Office, axum::extract::Query(q): axum::extract::Query<Inf
             Some(_) => vec![],
             None => canvas::tiers_of(&changes::setting(&conn, canvas::KEY, true), &k, &q.page),
         };
+        // And those a publish wrote into its file.
+        for tier in canvas::written_tiers(&source, &tag, &q.page) {
+            if !tiers.contains(&tier) {
+                tiers.push(tier);
+            }
+        }
         if let Some(id) = body.or(own) {
             for tier in canvas::tiers_of(&Sheet::Record(id).doc(&conn), &k, "") {
                 if !tiers.contains(&tier) {
@@ -959,7 +980,12 @@ pub async fn reset(app: Office, Extension(user): Extension<AdminUser>, Form(f): 
                 entry = put_styles(&conn, &user, at, &old, &doc, &k, &label, &fp)?.or(entry);
             }
         }
-        done(&conn, json!({ "entry": entry }))
+        // What a publish wrote into the file for that width comes out of it too.
+        let written = canvas::record_of(&path).is_none().then(|| canvas::unbake_tier(&source, &tag, &f.tier)).flatten();
+        if let Some(new) = &written {
+            entry = stage(&app, &conn, &user, &path, new, &what("unstyle", &path, &source, &tag))?.or(entry);
+        }
+        done(&conn, json!({ "entry": entry, "reload": written.is_some() }))
     })
     .await
 }
@@ -1014,6 +1040,7 @@ fn said(lang: crate::i18n::Lang, e: &hand::Entry) -> String {
     let kind = match w["kind"].as_str().unwrap_or_default() {
         "chat" => return format!("{}{}", tr(lang, "助手："), tr(lang, w["label"].as_str().unwrap_or_default())),
         "style" => "改了样式",
+        "unstyle" => "去掉了样式",
         "text" => "改了文字",
         "link" => "改了链接",
         "remove" => "删除了元素",
@@ -1137,52 +1164,22 @@ pub struct PageForm {
     /// `1`: also add a link to it where the site's navigation is.
     #[serde(default)]
     nav: String,
+    /// The page being looked at: a new page goes into its 端.
+    #[serde(default)]
+    p: String,
 }
 
-/// The address a page file answers at: `about.html` at `/about`, `shop/index.html` at `/shop/`.
-fn address_of(file: &str) -> String {
-    let stem = file.strip_suffix(".html").unwrap_or(file);
-    match stem.strip_suffix("index") {
-        Some(dir) if dir.is_empty() || dir.ends_with('/') => format!("/{dir}"),
-        _ => format!("/{stem}"),
-    }
-}
-
-/// Makes a new page by hand: a file like the pages beside it (same layout), with its title, as a draft. With
-/// `nav`, a link to it is added after the last link of the layout's navigation.
+/// Makes a new page by hand: a file in the look of the pages beside it (`tools::new_page_file`), in the 端 of the
+/// page being looked at, with its title, as a draft. With `nav`, a link to it is added after the last link of the
+/// layout's navigation.
 pub async fn new_page(app: Office, Extension(user): Extension<AdminUser>, Form(f): Form<PageForm>) -> Response {
     blocking(move || {
         allowed(&user, &f.csrf)?;
         let title = super::simple::named(&f.title, "给网页起个标题（最多 80 个字）。").map_err(bad)?;
-        let address = f.address.trim().trim_matches('/');
-        if address.is_empty() {
-            return Err(bad("写上网页的网址，比如 /pricing。"));
-        }
-        if address.rsplit('/').next().is_some_and(|name| name.contains('.')) {
-            return Err(bad("网址里不用写扩展名：写 /pricing 就行。"));
-        }
-        let file = format!("{address}.html");
-        site::check_path(&file).map_err(bad)?;
         let en = crate::i18n::Lang::of_prefs(&user.prefs) == crate::i18n::Lang::En;
-        let conn = app.sys.conn();
-        crate::ends::check_inside(&app.sys.name, &conn, std::slice::from_ref(&file)).map_err(bad)?;
-        if site::file(&conn, Mode::Preview, &file).map_err(internal)?.is_some() || site::file(&conn, Mode::Preview, &format!("{address}/index.html")).map_err(internal)?.is_some() {
-            return Err(bad(format!("已经有 /{address} 这个网页了：换一个网址，或者直接打开它来改。")));
-        }
-        changes::check_file_count(&conn, std::slice::from_ref(&file)).map_err(bad)?;
-        // Made like the home page of the folder it is in (a surface has its own layout), else like the site's.
-        let dir = address.rsplit_once('/').map_or(String::new(), |(d, _)| format!("{d}/"));
-        let mut sample = None;
-        for near in [format!("{dir}index.html"), "index.html".to_string()] {
-            sample = site::file(&conn, Mode::Preview, &near).map_err(internal)?;
-            if sample.is_some() {
-                break;
-            }
-        }
         let hint = if en { "A new page. Click any text to change it, or tell the chat what goes here." } else { "这是新网页。点一下文字就能改，或者在对话里说这里要放什么。" };
-        let content = canvas::page_like(sample.as_deref(), title, hint);
-        let url = address_of(&file);
-        site::check_file(&file, &content).map_err(bad)?;
+        let conn = app.sys.conn();
+        let (file, url, content) = crate::tools::new_page_file(&app.sys.name, &conn, title, &f.address, &f.p, hint).map_err(bad)?;
         let before = hand::before(&conn, &[Target::File(file.clone())]).map_err(internal)?;
         changes::stage_file(&conn, &user.actor(), &file, &content, PAGE_NOTE).map_err(internal)?;
         let entry = hand::record(&conn, &user.actor(), before, &json!({ "kind": "page", "path": url, "title": title })).map_err(internal)?;
@@ -1245,7 +1242,7 @@ fn link_in_nav(app: &Office, conn: &Connection, user: &AdminUser, address: &str,
 
 #[cfg(test)]
 mod tests {
-    use super::address_of;
+    use crate::canvas::address_of;
 
     #[test]
     fn a_page_file_answers_at_its_address() {

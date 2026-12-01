@@ -123,6 +123,72 @@ pub(super) struct EditSiteFile {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct NewPage {
+    /// The page's title, as people read it.
+    pub(super) title: String,
+    /// Its address: `/pricing`, `/teacher/help`.
+    pub(super) address: String,
+    pub(super) note: String,
+}
+
+/// A new page at `address` in the look of the pages beside it (`canvas::page_like`): its file, the address it
+/// answers at and what is written in it. Not stored. An address outside every 端's folder goes into the 端 of the
+/// page at `near` (the one someone was looking at). `hint`: the words its empty middle starts with.
+pub(crate) fn new_page_file(sys: &str, conn: &Connection, title: &str, address: &str, near: &str, hint: &str) -> Result<(String, String, String), String> {
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > 80 {
+        return Err("给网页起个标题（最多 80 个字）。".into());
+    }
+    let mut address = address.trim().trim_matches('/').to_string();
+    if address.is_empty() {
+        return Err("写上网页的网址，比如 /pricing。".into());
+    }
+    if address.rsplit('/').next().is_some_and(|name| name.contains('.')) {
+        return Err("网址里不用写扩展名：写 /pricing 就行。".into());
+    }
+    let ends = crate::ends::load(conn, true);
+    if crate::ends::of(&ends, &address).is_none() {
+        if let Some(end) = crate::ends::of(&ends, near.trim_start_matches('/')) {
+            address = format!("{}/{address}", end.name);
+        }
+    }
+    let file = format!("{address}.html");
+    crate::site::check_path(&file)?;
+    crate::ends::check_inside(sys, conn, std::slice::from_ref(&file))?;
+    let preview = crate::site::Mode::Preview;
+    if crate::site::file(conn, preview, &file)?.is_some() || crate::site::file(conn, preview, &format!("{address}/index.html"))?.is_some() {
+        return Err(format!("已经有 /{address} 这个网页了：换一个网址，或者直接打开它来改。"));
+    }
+    changes::check_file_count(conn, std::slice::from_ref(&file))?;
+    // In the look of the home page of its folder, else of its 端's, else of the site's.
+    let dir = address.rsplit_once('/').map_or(String::new(), |(d, _)| format!("{d}/"));
+    let end_home = crate::ends::of(&ends, &address).map(|e| format!("{}/index.html", e.name));
+    let mut sample = None;
+    for near in std::iter::once(format!("{dir}index.html")).chain(end_home).chain(["index.html".to_string()]) {
+        sample = crate::site::file(conn, preview, &near)?;
+        if sample.is_some() {
+            break;
+        }
+    }
+    // A frame that does not hold together without its middle: a plain page.
+    let mut content = crate::canvas::page_like(sample.as_deref(), title, hint);
+    if crate::site::check_file(&file, &content).is_err() {
+        content = crate::canvas::page_like(None, title, hint);
+    }
+    crate::site::check_file(&file, &content)?;
+    let url = crate::canvas::address_of(&file);
+    Ok((file, url, content))
+}
+
+pub(super) fn new_page(sys: &str, conn: &Connection, actor: &Actor, a: NewPage) -> Result<Value, String> {
+    let note = check_note(&a.note)?;
+    let (file, url, content) = new_page_file(sys, conn, &a.title, &a.address, "", "")?;
+    changes::stage_file(conn, actor, &file, &content, note)?;
+    Ok(json!({ "path": file, "address": url, "content": content, "status": file_status(conn, &file)? }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct DeleteSiteFile {
     pub(super) path: String,
     pub(super) note: String,

@@ -972,8 +972,8 @@ pub fn add_markup(src: &str, n: usize, markup: &str) -> Result<(String, usize), 
 
 // ---- pages ----
 
-/// The blocks a template fills: (name, what it puts there), in the order written.
-fn blocks(src: &str) -> Vec<(String, String)> {
+/// The blocks a template fills: (name, where what it puts there begins, what it puts there), in the order written.
+fn blocks(src: &str) -> Vec<(String, usize, String)> {
     let mut out = vec![];
     let mut rest = src;
     while let Some(at) = rest.find("{%") {
@@ -982,29 +982,102 @@ fn blocks(src: &str) -> Vec<(String, String)> {
         let tail = &after[close + 2..];
         if let Some(name) = after[..close].trim_end_matches('-').trim().strip_prefix("block ") {
             let end = tail.find("endblock").map_or(tail.len(), |e| tail[..e].rfind("{%").unwrap_or(e));
-            out.push((name.trim().to_string(), tail[..end].to_string()));
+            out.push((name.trim().to_string(), src.len() - tail.len(), tail[..end].to_string()));
         }
         rest = tail;
     }
     out
 }
 
+/// Blocks that are parts of a page's head, not of what it shows.
+const HEAD_BLOCKS: [&str; 8] = ["title", "style", "styles", "head", "meta", "script", "scripts", "description"];
+
+/// The block a template that extends a layout puts its content in: the one with the most in it that is not a part
+/// of the head.
+fn main_block(src: &str) -> Option<(String, usize)> {
+    blocks(src).into_iter().filter(|(n, _, _)| !HEAD_BLOCKS.contains(&n.as_str())).max_by_key(|(_, _, c)| c.len()).map(|(n, at, _)| (n, at))
+}
+
+/// The elements written right inside `from..to` of `src` (not inside one another): (tag, start, end).
+fn children<'a>(src: &str, all: &'a [Tag], from: usize, to: usize) -> Vec<(&'a Tag, usize, usize)> {
+    let mut out = vec![];
+    let mut at = from;
+    for t in all.iter().filter(|t| t.start >= from && t.start < to) {
+        if t.start < at {
+            continue;
+        }
+        let (s, e) = element_range(src, t).unwrap_or((t.start, t.open_end));
+        out.push((t, s, e));
+        at = e.max(t.open_end);
+    }
+    out
+}
+
+/// The inside of the element `tag` opens: (where it begins, where its closing tag begins).
+fn inner(src: &str, tag: &Tag) -> Option<(usize, usize)> {
+    let (_, end) = element_range(src, tag)?;
+    src[..end].rfind("</").filter(|c| *c >= tag.open_end).map(|c| (tag.open_end, c))
+}
+
+/// A whole page (`sample`, one that stands alone) made into a new one in its look: the same head, header,
+/// navigation and footer, its `<title>` the new title, and `body` where its own content was: inside its `<main>`
+/// when it has one, else in place of what stands between its header and its footer. `None` when it has no body to
+/// tell those apart in.
+fn framed(sample: &str, title: &str, body: &str) -> Option<String> {
+    let all = tags(sample);
+    let (from, to, put) = match all.iter().find(|t| t.name == "main") {
+        Some(main) => {
+            let (a, b) = inner(sample, main)?;
+            (a, b, format!("\n{body}\n"))
+        }
+        None => {
+            // What wraps the whole page (a `<div id="app">`) is gone into until its header and footer show.
+            const ASIDE: [&str; 6] = ["script", "style", "link", "noscript", "template", "meta"];
+            let (mut a, mut b) = inner(sample, all.iter().find(|t| t.name == "body")?)?;
+            loop {
+                let kids: Vec<_> = children(sample, &all, a, b).into_iter().filter(|(t, _, _)| !ASIDE.contains(&t.name.as_str())).collect();
+                match kids.as_slice() {
+                    [(t, s, e)] if all.iter().any(|o| o.start > *s && o.start < *e && ["header", "nav", "footer"].contains(&o.name.as_str())) => (a, b) = inner(sample, t)?,
+                    _ => {
+                        let first = kids.iter().position(|(t, _, _)| !["header", "nav"].contains(&t.name.as_str()))?;
+                        let last = kids.iter().rposition(|(t, _, _)| t.name != "footer")?;
+                        if last < first {
+                            // Nothing but a header and a footer: the content goes between them.
+                            let at = kids.get(first).map_or(b, |k| k.1);
+                            break (at, at, format!("<main>\n{body}\n</main>\n"));
+                        }
+                        break (kids[first].1, kids[last].2, format!("<main>\n{body}\n</main>"));
+                    }
+                }
+            }
+        }
+    };
+    let mut out = format!("{}{put}{}", &sample[..from], &sample[to..]);
+    // Its title, in the head before any of that.
+    if let Some((a, b)) = all.iter().find(|t| t.name == "title").and_then(|t| inner(sample, t)).filter(|(_, b)| *b <= from) {
+        out = format!("{}{title}{}", &out[..a], &out[b..]);
+    }
+    Some(out)
+}
+
 /// A page a person adds by hand, made like `sample` (a page the site already has): it extends the same layout,
-/// fills the block that page fills, and titles itself the way that page does. With no sample to go by, or one
-/// that stands alone, a whole plain page. `title` and `hint` are text, not markup.
+/// fills the block that page fills, and titles itself the way that page does. A sample that stands alone lends its
+/// whole frame (`framed`). With no sample to go by, a whole plain page. `title` and `hint` are text, not markup.
 pub fn page_like(sample: Option<&str>, title: &str, hint: &str) -> String {
     let (title, hint) = (escape_text(title), escape_text(hint));
     let body = format!("<section>\n<h1>{title}</h1>\n<p>{hint}</p>\n</section>");
     let layout = sample.and_then(|s| s.trim_start().starts_with("{%").then(|| crate::site::referenced(s)).and_then(|r| r.into_iter().next()).filter(|_| s.contains("extends")));
     let (Some(sample), Some(layout)) = (sample, layout) else {
+        if let Some(page) = sample.and_then(|s| framed(s, &title, &body)) {
+            return page;
+        }
         return format!("<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n</head>\n<body>\n<main>\n{body}\n</main>\n</body>\n</html>\n");
     };
     let blocks = blocks(sample);
-    let head = ["title", "style", "styles", "head", "meta", "script", "scripts", "description"];
-    // The block the sample puts its content in: the one with the most in it that is not a part of the head.
-    let main = blocks.iter().filter(|(n, _)| !head.contains(&n.as_str())).max_by_key(|(_, c)| c.len()).map_or("main", |(n, _)| n.as_str());
+    let main = main_block(sample).map_or_else(|| "main".to_string(), |(n, _)| n);
+    let main = main.as_str();
     let mut out = format!("{{% extends \"{layout}\" %}}\n");
-    if let Some((_, was)) = blocks.iter().find(|(n, _)| n == "title") {
+    if let Some((_, _, was)) = blocks.iter().find(|(n, _, _)| n == "title") {
         // "About · " keeps its separator: the layout writes the site's name after it.
         let sep: String = was.trim_end().chars().rev().take_while(|c| "·-|—–:".contains(*c)).collect();
         let tail = if sep.is_empty() { String::new() } else { format!(" {sep} ") };
@@ -1012,6 +1085,15 @@ pub fn page_like(sample: Option<&str>, title: &str, hint: &str) -> String {
     }
     out.push_str(&format!("{{% block {main} %}}\n{body}\n{{% endblock %}}\n"));
     out
+}
+
+/// The address a page file answers at: `about.html` at `/about`, `shop/index.html` at `/shop/`.
+pub fn address_of(file: &str) -> String {
+    let stem = file.strip_suffix(".html").unwrap_or(file);
+    match stem.strip_suffix("index") {
+        Some(dir) if dir.is_empty() || dir.ends_with('/') => format!("/{dir}"),
+        _ => format!("/{stem}"),
+    }
 }
 
 /// The link a new navigation link is made as a copy of: the last one inside the first `<nav>` of `src` whose
@@ -1151,6 +1233,238 @@ pub fn pages_using(files: &[(String, String)], path: &str) -> usize {
         false
     };
     files.iter().filter(|(p, _)| p.ends_with(".html") && (!used.contains(p.as_str()) || p.ends_with("_item.html")) && reaches(p)).count()
+}
+
+// ---- written into the files at publish ----
+
+/// Where a file keeps the hand edits written into it at publish (`bake`), between these two comments: one
+/// stylesheet for every page, and one for each page an edit was made for alone (drawn there only, by
+/// `request.path`). Ordinary markup of the file: a system taken out carries it, and the AI reads and changes it.
+const EDITS_OPEN: &str = "<!-- hc:edits -->";
+const EDITS_CLOSE: &str = "<!-- /hc:edits -->";
+/// The attribute an element written into carries; its rules name it by it.
+pub const STYLED: &str = "data-hc-style";
+
+/// What was written into a file: (page, "" for every page; element; width) → properties.
+type Written = std::collections::BTreeMap<(String, String, String), Map<String, Value>>;
+
+/// One element's properties for one width, as the file keeps them. At no specificity (`:where`), so an edit made
+/// on the canvas since (`[data-hc]`) wins over it in the preview, and important, so it wins over the page's own.
+fn written_rule(id: &str, tier: &str, props: &Map<String, Value>) -> Option<String> {
+    let mut decls: Vec<String> = props.iter().filter_map(|(p, v)| v.as_str().and_then(|v| check(p, v).ok()).map(|v| format!("{p}:{v} !important"))).collect();
+    if decls.is_empty() {
+        return None;
+    }
+    if props.contains_key("border-width") {
+        decls.push("border-style:solid !important".into());
+    }
+    if props.contains_key("width") || props.contains_key("height") {
+        decls.push("box-sizing:border-box !important;max-width:none !important".into());
+    }
+    // A stacking order needs a position: not an important one, so a sticky or fixed one the page gives it wins.
+    if props.contains_key("z-index") {
+        decls.push("position:relative".into());
+    }
+    let rule = format!(":where([{STYLED}=\"{id}\"]){{{}}}", decls.join(";"));
+    let media = TIERS.iter().find(|(t, _)| *t == tier)?.1;
+    Some(if media.is_empty() { rule } else { format!("@media {media}{{{rule}}}") })
+}
+
+/// A line `written_rule` wrote, read back: (element, width, properties).
+fn read_rule(line: &str) -> Option<(String, String, Map<String, Value>)> {
+    let (tier, rule) = match line.strip_prefix("@media ") {
+        Some(rest) => {
+            let (media, rule) = rest.split_once('{')?;
+            (TIERS.iter().find(|(_, m)| *m == media)?.0, rule.strip_suffix('}')?)
+        }
+        None => ("all", line),
+    };
+    let (id, decls) = rule.strip_prefix(":where([data-hc-style=\"")?.split_once("\"]){")?;
+    let mut props = Map::new();
+    for decl in decls.strip_suffix('}')?.split(';') {
+        let Some((p, v)) = decl.split_once(':') else { continue };
+        if let (true, Ok(v)) = (PROPS.contains(&p), check(p, v.trim_end_matches(" !important"))) {
+            props.insert(p.to_string(), json!(v));
+        }
+    }
+    Some((id.to_string(), tier.to_string(), props))
+}
+
+/// What was written into `src` at earlier publishes, and where it stands.
+fn written(src: &str) -> (Written, Option<(usize, usize)>) {
+    let mut out = Written::new();
+    let Some((a, b)) = src.find(EDITS_OPEN).and_then(|a| src[a..].find(EDITS_CLOSE).map(|e| (a, a + e + EDITS_CLOSE.len()))) else { return (out, None) };
+    let mut rest = &src[a..b];
+    while let Some(at) = rest.find("<style data-hc-edits") {
+        rest = &rest[at + "<style data-hc-edits".len()..];
+        let Some(gt) = rest.find('>') else { break };
+        let page = rest[..gt].trim().strip_prefix("=\"").and_then(|p| p.strip_suffix('"')).map_or(String::new(), |p| p.replace("&lt;", "<").replace("&quot;", "\"").replace("&amp;", "&"));
+        let end = rest.find("</style>").unwrap_or(rest.len()).max(gt + 1);
+        for (id, tier, props) in rest[gt + 1..end].lines().filter_map(|l| read_rule(l.trim())) {
+            out.entry((page.clone(), id, tier)).or_default().extend(props);
+        }
+        rest = &rest[end..];
+    }
+    (out, Some((a, b)))
+}
+
+/// The markup of what is written into a file: nothing when nothing is.
+fn region(w: &Written) -> String {
+    let mut pages: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+    for ((page, id, tier), props) in w {
+        if let Some(rule) = written_rule(id, tier, props) {
+            pages.entry(page.as_str()).or_default().push(rule);
+        }
+    }
+    if pages.is_empty() {
+        return String::new();
+    }
+    let mut out = EDITS_OPEN.to_string();
+    for (page, rules) in pages {
+        let named = if page.is_empty() { String::new() } else { format!("=\"{}\"", attr(page)) };
+        let sheet = format!("<style data-hc-edits{named}>\n{}\n</style>", rules.join("\n"));
+        if page.is_empty() {
+            out.push_str(&sheet);
+            continue;
+        }
+        let quoted = |p: &str| serde_json::to_string(p).unwrap_or_default();
+        let at = match page {
+            "/" => format!("request.path == {}", quoted(page)),
+            _ => format!("request.path == {} or request.path == {}", quoted(page), quoted(&format!("{page}/"))),
+        };
+        out.push_str(&format!("{{% if {at} %}}{sheet}{{% endif %}}"));
+    }
+    out.push_str(EDITS_CLOSE);
+    out
+}
+
+/// Where a file that has none yet takes what is written into it: before `</head>`; in a template that extends a
+/// layout, at the start of its content block; else at the start of its body, or of the file.
+fn edits_at(src: &str) -> usize {
+    let lower = src.to_ascii_lowercase();
+    if let Some(at) = lower.find("</head>") {
+        return at;
+    }
+    if src.trim_start().starts_with("{%") && src.contains("extends") {
+        if let Some((_, at)) = main_block(src) {
+            return at;
+        }
+    }
+    if let Some(body) = tags(src).into_iter().find(|t| t.name == "body") {
+        return body.open_end;
+    }
+    match lower.trim_start().starts_with("<!doctype") {
+        true => lower.find('>').map_or(0, |g| g + 1),
+        false => 0,
+    }
+}
+
+/// `src` with what is written into it replaced by `w`.
+fn put_written(src: &str, w: &Written) -> String {
+    let new = region(w);
+    match written(src).1 {
+        Some((a, b)) => format!("{}{new}{}", &src[..a], &src[b..]),
+        None if new.is_empty() => src.to_string(),
+        None => {
+            let at = edits_at(src);
+            format!("{}{new}{}", &src[..at], &src[at..])
+        }
+    }
+}
+
+/// The hand edits of the file at `path` (in `doc`), written into its source `src`, so that the page carries them by
+/// itself: each element edited carries `data-hc-style`, and its styles become rules of the file's own, over what
+/// earlier publishes wrote there. `None` when none of them is on an element of the file any more.
+pub fn bake(doc: &Value, path: &str, src: &str) -> Option<String> {
+    let all = tags(src);
+    let mut edited: Vec<(usize, String)> = resolve(doc, path, src, &all).into_iter().collect();
+    if edited.is_empty() {
+        return None;
+    }
+    edited.sort();
+    let (mut w, _) = written(src);
+    let mut marks = vec![];
+    for (n, key) in edited {
+        let tag = &all[n - 1];
+        let id = match attrs(src, tag).into_iter().find(|a| a.name == STYLED) {
+            Some(a) if !a.value.is_empty() && a.value.bytes().all(|b| b.is_ascii_hexdigit()) => a.value,
+            // Written by someone else in some other way: left alone.
+            Some(_) => continue,
+            None => {
+                marks.push((tag.name_end, id(&key)));
+                id(&key)
+            }
+        };
+        let el = &doc["els"][&key];
+        let scopes = std::iter::once((String::new(), &el["style"])).chain(el["pages"].as_object().into_iter().flatten().map(|(p, s)| (page_key(p).to_string(), s)));
+        for (page, style) in scopes {
+            for (tier, props) in style.as_object().into_iter().flatten() {
+                if let Some(props) = props.as_object() {
+                    w.entry((page.clone(), id.clone(), tier.clone())).or_default().extend(props.clone());
+                }
+            }
+        }
+    }
+    let mut out = src.to_string();
+    for (at, id) in marks.into_iter().rev() {
+        out.insert_str(at, &format!(" {STYLED}=\"{id}\""));
+    }
+    Some(put_written(&out, &w))
+}
+
+/// Takes `prop` for `tier` (on every page, or on `page` alone) out of what an earlier publish wrote into `src` for
+/// the element `tag`, so it looks as its page makes it again: the new source and the value it had. `None` when
+/// nothing of the kind is written there.
+pub fn unbake(src: &str, tag: &Tag, page: Option<&str>, tier: &str, prop: &str) -> Option<(String, String)> {
+    let id = attrs(src, tag).into_iter().find(|a| a.name == STYLED)?.value;
+    let (mut w, _) = written(src);
+    let k = (page.map_or(String::new(), |p| page_key(p).to_string()), id, tier.to_string());
+    let props = w.get_mut(&k)?;
+    let was = props.remove(prop)?.as_str().unwrap_or_default().to_string();
+    if props.is_empty() {
+        w.remove(&k);
+    }
+    Some((put_written(src, &w), was))
+}
+
+/// The widths (other than `all`) for which an earlier publish wrote looks into `src` for the element `tag`, on every
+/// page or on `page`.
+pub fn written_tiers(src: &str, tag: &Tag, page: &str) -> Vec<String> {
+    let Some(id) = attrs(src, tag).into_iter().find(|a| a.name == STYLED).map(|a| a.value) else { return vec![] };
+    let w = written(src).0;
+    TIERS
+        .iter()
+        .filter(|(t, _)| *t != "all")
+        .filter(|(t, _)| ["", page_key(page)].iter().any(|p| w.contains_key(&(p.to_string(), id.clone(), t.to_string()))))
+        .map(|(t, _)| t.to_string())
+        .collect()
+}
+
+/// Takes everything an earlier publish wrote into `src` for the element `tag` at width `tier` (on every page and on
+/// each one) out of it, as `reset_tier` does with the edits that wait. `None` when nothing is written there.
+pub fn unbake_tier(src: &str, tag: &Tag, tier: &str) -> Option<String> {
+    let id = attrs(src, tag).into_iter().find(|a| a.name == STYLED)?.value;
+    let mut w = written(src).0;
+    let before = w.len();
+    w.retain(|(_, i, t), _| !(*i == id && t == tier));
+    (w.len() < before).then(|| put_written(src, &w))
+}
+
+/// The files the hand edits in `doc` are on, each once.
+pub fn edited_files(doc: &Value) -> Vec<String> {
+    let mut out: Vec<String> = doc["els"].as_object().into_iter().flatten().filter_map(|(k, _)| parse_src(k).map(|(p, _)| p.to_string())).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `doc` without the edits of the file at `path`.
+pub fn without_file(doc: &Value, path: &str) -> Value {
+    let mut doc = doc.clone();
+    if let Some(els) = doc["els"].as_object_mut() {
+        els.retain(|k, _| parse_src(k).is_none_or(|(p, _)| p != path));
+    }
+    doc
 }
 
 #[cfg(test)]
@@ -1386,5 +1700,79 @@ mod pieces_tests {
         // An entity the browser shows as a character is kept as written when that piece did not change.
         let amp = "<p>A &amp; B <em>c</em></p>";
         assert_eq!(set_pieces(amp, 1, &["A & B ".into(), "d".into()]).unwrap(), "<p>A &amp; B <em>d</em></p>");
+    }
+}
+
+#[cfg(test)]
+mod written_tests {
+    use super::*;
+
+    #[test]
+    fn a_new_page_takes_the_frame_of_a_page_that_stands_alone() {
+        let home = "<!doctype html><html><head><title>首页 · 星河</title><link rel=\"stylesheet\" href=\"site.css\"></head><body><header><nav><a href=\"/\">首页</a></nav></header><div class=\"hero\">大图</div><section>{% for n in collection('news') %}{{ n.title }}{% endfor %}</section><footer>版权</footer><script src=\"app.js\"></script></body></html>";
+        let page = page_like(Some(home), "关于", "写点什么");
+        assert!(page.contains("<title>关于</title><link rel=\"stylesheet\" href=\"site.css\">"), "{page}");
+        assert!(page.contains("<header><nav><a href=\"/\">首页</a></nav></header><main>\n<section>\n<h1>关于</h1>\n<p>写点什么</p>\n</section>\n</main><footer>版权</footer><script src=\"app.js\"></script>"), "{page}");
+        assert!(!page.contains("大图") && !page.contains("collection"), "{page}");
+        // A page with a `<main>` keeps all but what is in it; one wrapped whole in a block is gone into.
+        let main = "<html><head><title>t</title></head><body><header>头</header><main><p>旧</p></main><footer>脚</footer></body></html>";
+        assert!(page_like(Some(main), "新", "").contains("<header>头</header><main>\n<section>\n<h1>新</h1>\n<p></p>\n</section>\n</main><footer>脚</footer>"));
+        let app = "<html><body><div id=\"app\"><header>头</header><p>旧</p><footer>脚</footer></div></body></html>";
+        let out = page_like(Some(app), "新", "");
+        assert!(out.contains("<div id=\"app\"><header>头</header><main>") && out.contains("</main><footer>脚</footer></div>") && !out.contains("旧"), "{out}");
+        // Nothing to go by: a plain page.
+        assert!(page_like(Some("<p>只有一段</p>"), "新", "").starts_with("<!doctype html>"));
+    }
+
+    #[test]
+    fn edits_are_written_into_the_file_and_taken_out_again() {
+        let src = "<!doctype html><html><head><title>t</title></head><body><h1 class=\"a\">甲</h1><p>乙</p></body></html>";
+        let fp = |src: &str, n: usize| fingerprint(src, &tags(src)[n - 1]);
+        let doc = set_style(&json!({}), "a.html#5", &fp(src, 5), None, "all", "color", Some("#ff0000")).unwrap();
+        let doc = set_style(&doc, "a.html#5", &fp(src, 5), None, "mobile", "font-size", Some("20px")).unwrap();
+        let doc = set_style(&doc, "a.html#6", &fp(src, 6), Some("/about/"), "all", "z-index", Some("2")).unwrap();
+        let out = bake(&doc, "a.html", src).unwrap();
+        let (h1, p) = (id("a.html#5"), id("a.html#6"));
+        assert!(out.contains(&format!("<h1 data-hc-style=\"{h1}\" class=\"a\">甲</h1><p data-hc-style=\"{p}\">乙</p>")), "{out}");
+        let sheet = format!(
+            "<!-- hc:edits --><style data-hc-edits>\n:where([data-hc-style=\"{h1}\"]){{color:#ff0000 !important}}\n@media (max-width: 599.98px){{:where([data-hc-style=\"{h1}\"]){{font-size:20px !important}}}}\n</style>\
+             {{% if request.path == \"/about\" or request.path == \"/about/\" %}}<style data-hc-edits=\"/about\">\n:where([data-hc-style=\"{p}\"]){{z-index:2 !important;position:relative}}\n</style>{{% endif %}}<!-- /hc:edits --></head>"
+        );
+        assert!(out.contains(&sheet), "{out}");
+        assert!(crate::site::check_file("a.html", &out).is_ok());
+        // An edit is not on any element of the file: nothing to write.
+        assert!(bake(&doc, "b.html", src).is_none());
+
+        // Edited again after that publish: the same element, the same rules, the newer value.
+        let n = tags(&out).iter().position(|t| t.name == "h1").unwrap() + 1;
+        let again = set_style(&json!({}), &format!("a.html#{n}"), &fp(&out, n), None, "all", "color", Some("#00ff00")).unwrap();
+        let out = bake(&again, "a.html", &out).unwrap();
+        assert!(out.contains(&format!(":where([data-hc-style=\"{h1}\"]){{color:#00ff00 !important}}")) && !out.contains("#ff0000"), "{out}");
+        assert_eq!(out.matches("data-hc-style=\"").count(), 2 + 3, "two elements, three rules");
+        let tag = tags(&out)[n - 1].clone();
+        assert_eq!(written_tiers(&out, &tag, "/"), ["mobile"]);
+
+        // Taken out: one property, a whole width, the rest; with nothing left, nothing of it is in the file.
+        // Each time on the element as the new source has it: what is written sits before it.
+        let h1_of = |src: &str| tags(src).into_iter().find(|t| t.name == "h1").unwrap();
+        let (out, was) = unbake(&out, &tag, None, "all", "color").unwrap();
+        assert_eq!(was, "#00ff00");
+        assert!(unbake(&out, &h1_of(&out), None, "all", "color").is_none());
+        let out = unbake_tier(&out, &h1_of(&out), "mobile").unwrap();
+        assert!(written_tiers(&out, &h1_of(&out), "/").is_empty() && out.contains("hc:edits"), "{out}");
+        let p_tag = tags(&out).into_iter().find(|t| t.name == "p").unwrap();
+        let (out, _) = unbake(&out, &p_tag, Some("/about"), "all", "z-index").unwrap();
+        assert!(!out.contains("hc:edits") && out.contains("</title></head>"), "{out}");
+    }
+
+    #[test]
+    fn a_template_that_extends_takes_them_in_its_content_block() {
+        let src = "{% extends 'l.html' %}{% block title %}T{% endblock %}{% block main %}<p>甲</p>{% endblock %}";
+        let doc = set_style(&json!({}), "a.html#1", &fingerprint(src, &tags(src)[0]), None, "all", "color", Some("#111")).unwrap();
+        let out = bake(&doc, "a.html", src).unwrap();
+        assert!(out.contains("{% block title %}T{% endblock %}{% block main %}<!-- hc:edits --><style data-hc-edits>"), "{out}");
+        assert!(crate::site::check_file("a.html", &out).is_ok());
+        assert_eq!(edited_files(&doc), ["a.html"]);
+        assert!(without_file(&doc, "a.html")["els"].as_object().unwrap().is_empty());
     }
 }

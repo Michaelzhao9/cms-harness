@@ -1144,6 +1144,34 @@ fn live_copy_of(
     }
 }
 
+/// Writes the hand edits waiting in `setting:canvas` into the drafts of the files they are on (`canvas::bake`),
+/// takes them out of it, and adds those files to the release (`chosen`). A file that has a draft of its own which
+/// is not being published stops the release: what goes live would not be what was looked at. One outside the
+/// actor's reach keeps its edits waiting.
+fn bake_canvas(tx: &Connection, actor: &Actor, chosen: &mut Vec<Target>) -> Result<(), String> {
+    let doc = setting(tx, crate::canvas::KEY, true);
+    let mut rest = doc.clone();
+    let reach = crate::reach::Reach::of(tx, actor);
+    for path in crate::canvas::edited_files(&doc) {
+        let target = Target::File(path.clone());
+        if reach.as_ref().is_some_and(|r| !r.target(tx, &target)) {
+            continue;
+        }
+        rest = crate::canvas::without_file(&rest, &path);
+        // A file that is gone, or going: its edits go with it.
+        let Some(src) = crate::site::file(tx, crate::site::Mode::Preview, &path)? else { continue };
+        let Some(new) = crate::canvas::bake(&doc, &path, &src).filter(|new| *new != src) else { continue };
+        if !chosen.contains(&target) {
+            if target_status(tx, &target)? != "published" {
+                return Err(format!("手动调整要写进 {path}，可它自己还有没发布的改动：请把 file:{path} 和 setting:canvas 一起发布。"));
+            }
+            chosen.push(target);
+        }
+        stage_file(tx, actor, &path, &new, "把手动调整写进网页文件")?;
+    }
+    save_draft(tx, actor, &Target::Setting(crate::canvas::KEY.into()), &rest, "手动调整已写进网页文件")
+}
+
 /// Publishes pending changes in one transaction: all of the actor's, or only the listed ones.
 /// Nothing goes live unless the whole release passes verification.
 pub fn publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Option<&[Target]>, note: &str) -> Result<Release, String> {
@@ -1256,6 +1284,10 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
 
     let fail = |e: crate::db::Error| format!("发布失败：{e}");
     let tx = conn.unchecked_transaction().map_err(fail)?;
+    // Hand edits go live written into the files they are on: the live site needs nothing kept apart for them.
+    if chosen.contains(&Target::Setting(crate::canvas::KEY.into())) {
+        bake_canvas(&tx, actor, &mut chosen)?;
+    }
     // The collection and the draft's starting point of every record in the release, read together: a trip to the
     // database for each thousand records rather than several for each one.
     let record_ids: Vec<i64> = chosen.iter().filter_map(|t| if let Target::Record(id) = t { Some(*id) } else { None }).collect();
