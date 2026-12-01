@@ -610,6 +610,9 @@ pub fn check(app: &App, conn: &Connection, end: &str) -> Result<Value, String> {
     Ok(json!({
         "end": end, "ok": ok, "pages": pages.min(MAX_PAGES), "files": mine.len(), "problems": p.list,
         "more": if more > 0 { json!(more) } else { Value::Null }, "unsure": p.unsure, "notes": notes,
+        // How ready the surface is for its members' assistant, as the drafts stand. Never a problem: a surface
+        // need not have one.
+        "assistant": crate::assistant::tools::ready(conn, end, Mode::Preview),
         "not_checked": "这是不开浏览器的检查：脚本运行起来才出的错、登录以后才看得到的内容、脚本里拼出来的地址，它看不到。",
     }))
 }
