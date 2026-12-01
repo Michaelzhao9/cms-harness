@@ -288,7 +288,12 @@ pub fn nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &s
 /// not made yet is left out. `current` is `d:<table>` on a table's own page.
 // ponytail: counts every shown table on every page of the back office; drop the counts if a table grows large.
 fn data_nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &str) -> Vec<Value> {
-    if !crate::systems::reaches(&user.actor(), sys) {
+    // As `systems::reaches`, on the connection the page already holds: asking for another one could wait on it.
+    let theirs = user.ends.as_ref().is_none_or(|mine| (sys.name == crate::systems::SITE && mine.iter().any(String::is_empty)) || {
+        let all = crate::reach::surfaces(conn);
+        mine.iter().any(|m| all.contains(m))
+    });
+    if !theirs {
         return vec![];
     }
     let forms = crate::appforms::forms(conn).unwrap_or_default();
