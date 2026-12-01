@@ -1,0 +1,159 @@
+//! A system's own data (`app.db`) goes wherever the rest of the system goes: into a whole backup and a one-system
+//! backup, back out of them on a restore (what it was set aside, never lost), into the backup a delete takes, and
+//! with the only 端 of its system on a move; a move that would split it is refused.
+mod common;
+use cms_harness::{backup, store, App, Shared};
+use common::*;
+use serde_json::json;
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+
+/// A server on files (a restore needs them), its top account made, with system `shop` beside `site`.
+fn server() -> (Shared, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("hc-appbackup-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = App::new(file_ledger(&dir), store::open(dir.join("harness.db").to_str().unwrap()).unwrap(), dir.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "create_system", json!({ "name": "shop", "title": "店", "note": "x" }));
+    (app, dir)
+}
+
+/// Runs `sql` on system `name`'s own data, through the connection the system holds.
+fn on_app(app: &Shared, name: &str, sql: &str) {
+    let sys = app.system(name).unwrap();
+    let conn = sys.conn();
+    let held = sys.app(&conn).unwrap();
+    held.as_ref().unwrap().execute_batch(sql).unwrap();
+}
+
+/// The names in system `name`'s table `p`, as the system reads them.
+fn names(app: &Shared, name: &str) -> Vec<String> {
+    let sys = app.system(name).unwrap();
+    let conn = sys.conn();
+    let held = sys.app(&conn).unwrap();
+    let rows = cms_harness::appdata::sql(held.as_ref().unwrap(), "SELECT name FROM p ORDER BY id", &serde_json::Value::Null, cms_harness::appdata::Want::All);
+    rows.map(|r| r.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect()).unwrap_or_default()
+}
+
+/// The files set aside beside system `name`'s own data.
+fn aside(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let folder = dir.join("systems").join(name);
+    std::fs::read_dir(folder).unwrap().flatten().map(|e| e.path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("app.db.before-restore-")).collect()
+}
+
+fn entries(bytes: &[u8]) -> Vec<String> {
+    let zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    zip.file_names().map(|n| n.unwrap().to_string()).collect()
+}
+
+#[test]
+fn a_whole_backup_brings_each_system_s_own_data_back_and_sets_aside_what_it_replaced() {
+    let (app, dir) = server();
+    on_app(&app, "shop", "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO p(name) VALUES ('鼓');");
+    on_app(&app, "site", "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO p(name) VALUES ('站');");
+    let mut out = Cursor::new(Vec::new());
+    backup::export_live(&app, &mut out).unwrap();
+    let bytes = out.into_inner();
+    let listed = entries(&bytes);
+    assert!(listed.contains(&"systems/shop/app.db".into()) && listed.contains(&"systems/site/app.db".into()), "{listed:?}");
+
+    on_app(&app, "shop", "INSERT INTO p(name) VALUES ('备份之后');");
+    on_app(&app, "site", "DELETE FROM p;");
+    backup::restore_live(&app, &bytes).unwrap();
+    assert_eq!((names(&app, "shop"), names(&app, "site")), (vec!["鼓".to_string()], vec!["站".to_string()]));
+    // What it replaced is beside it, whole.
+    let set = aside(&dir, "shop");
+    assert_eq!(set.len(), 1, "{set:?}");
+    let kept: i64 = cms_harness::db::Connection::open(&set[0]).unwrap().query_row("SELECT count(*) FROM p", [], |r| r.get(0)).unwrap();
+    assert_eq!(kept, 2);
+    // The system goes on writing its own data.
+    on_app(&app, "shop", "INSERT INTO p(name) VALUES ('恢复之后');");
+    assert_eq!(names(&app, "shop"), ["鼓", "恢复之后"]);
+}
+
+#[test]
+fn one_system_s_backup_brings_its_own_data_back() {
+    let (app, dir) = server();
+    on_app(&app, "shop", "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO p(name) VALUES ('鼓');");
+    let mut out = Cursor::new(Vec::new());
+    backup::export_system(&app, &app.system("shop").unwrap(), &mut out).unwrap();
+    let bytes = out.into_inner();
+    on_app(&app, "shop", "UPDATE p SET name = '改了';");
+    backup::restore_system_live(&app, "shop", &bytes).unwrap();
+    assert_eq!(names(&app, "shop"), ["鼓"]);
+    assert_eq!(aside(&dir, "shop").len(), 1);
+}
+
+#[test]
+fn an_older_archive_without_own_data_restores_and_sets_the_current_one_aside() {
+    let (app, dir) = server();
+    let mut out = Cursor::new(Vec::new());
+    backup::export_system(&app, &app.system("shop").unwrap(), &mut out).unwrap();
+    // As an older version wrote it: no `app.db` in it.
+    let mut zip = zip::ZipArchive::new(Cursor::new(out.into_inner())).unwrap();
+    let mut older = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).unwrap();
+        let name = f.name().unwrap().to_string();
+        if name.ends_with("app.db") {
+            continue;
+        }
+        let mut body = vec![];
+        f.read_to_end(&mut body).unwrap();
+        older.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        older.write_all(&body).unwrap();
+    }
+    let older = older.finish().unwrap().into_inner();
+    assert!(!entries(&older).iter().any(|n| n.ends_with("app.db")));
+    on_app(&app, "shop", "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO p(name) VALUES ('之后');");
+    backup::restore_system_live(&app, "shop", &older).unwrap();
+    assert!(names(&app, "shop").is_empty(), "the data is of the archive's moment: it had none");
+    assert_eq!(aside(&dir, "shop").len(), 1, "what was there is kept");
+}
+
+#[test]
+fn a_deleted_system_comes_back_with_its_own_data() {
+    let (app, dir) = server();
+    on_app(&app, "shop", "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO p(name) VALUES ('鼓');");
+    let out = ok(&app, &builder(), "delete_system", json!({ "name": "shop", "confirm": "shop", "note": "x" }));
+    assert!(!dir.join("systems/shop").exists(), "its folder, its own data with it, is gone");
+    let saved = dir.join("backups").join(out["backup"].as_str().unwrap());
+    let bytes = std::fs::read(&saved).unwrap();
+    assert!(entries(&bytes).contains(&"systems/shop/app.db".into()));
+    backup::restore_system_live(&app, "shop", &bytes).unwrap();
+    assert_eq!(names(&app, "shop"), ["鼓"]);
+}
+
+#[test]
+fn the_only_end_of_a_system_takes_its_own_data_and_back_end_along() {
+    let (app, dir) = server();
+    ok(&app, &builder(), "set_end", json!({ "system": "shop", "name": "b", "title": "乙", "note": "x" }));
+    ok(&app, &builder(), "write_site_file", json!({ "system": "shop", "path": "b/index.html", "content": "<h1>乙</h1>", "note": "x" }));
+    ok(&app, &builder(), "write_site_file", json!({ "system": "shop", "path": "_server/migrations/001-p.sql", "content": "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT);", "note": "x" }));
+    ok(&app, &builder(), "publish", json!({ "system": "shop", "note": "x" }));
+    on_app(&app, "shop", "INSERT INTO p(name) VALUES ('鼓');");
+    let out = ok(&app, &builder(), "move_end", json!({ "name": "b", "to": "staff", "new_title": "员工", "confirm": "b", "note": "x" }));
+    assert_eq!(out["app_data"], true, "{out}");
+    assert!(!dir.join("systems/shop/app.db").exists());
+    assert_eq!(names(&app, "staff"), ["鼓"]);
+    let files = ok(&app, &reader(), "list_site_files", json!({ "system": "staff" })).to_string();
+    assert!(files.contains("_server/migrations/001-p.sql") && files.contains("b/index.html"), "{files}");
+}
+
+#[test]
+fn a_move_that_would_split_a_system_s_own_data_is_refused() {
+    let (app, _) = server();
+    for end in ["a", "b"] {
+        ok(&app, &builder(), "set_end", json!({ "system": "shop", "name": end, "title": end, "note": "x" }));
+    }
+    on_app(&app, "shop", "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO p(name) VALUES ('鼓');");
+    let e = err(&app, &builder(), "move_end", json!({ "name": "b", "to": "staff", "new_title": "员工", "confirm": "b", "note": "x" }));
+    assert!(e.contains("app.db") && e.contains("唯一"), "{e}");
+    assert!(app.system("staff").is_none());
+    assert_eq!(names(&app, "shop"), ["鼓"], "nothing moved");
+    // `site`'s site at `/` is a front end too: its one 端 does not take the data either.
+    ok(&app, &builder(), "set_end", json!({ "name": "c", "title": "丙", "note": "x" }));
+    on_app(&app, "site", "CREATE TABLE q(id INTEGER PRIMARY KEY);");
+    let e = err(&app, &builder(), "move_end", json!({ "name": "c", "to": "other", "new_title": "别的", "confirm": "c", "note": "x" }));
+    assert!(e.contains("app.db"), "{e}");
+}
