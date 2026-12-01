@@ -7,9 +7,12 @@
 <div class="page ops" data-ops data-csrf="{{ csrf }}">
 <header class="ops-top">
 <h1>{{ "运维"|t }}</h1>
-<p class="ops-bar"><span class="ops-now" role="status"><span class="led" data-led></span><b data-state>{{ "正在读取"|t }}</b></span><span class="osep"></span><span>{{ "已运行"|t }} <b data-uptime>–</b></span><span class="osep"></span><span data-build>–</span><span class="ogrow"></span><span class="beat" data-beat>{{ "每 3 秒更新"|t }}</span></p>
+<p class="ops-bar"><span class="ops-now" role="status"><span class="led" data-led></span><b data-state>{{ "正在读取"|t }}</b></span>{% if whole %}<span class="osep"></span><span>{{ "已运行"|t }} <b data-uptime>–</b></span><span class="osep"></span><span data-build>–</span>{% endif %}<span class="ogrow"></span><span class="beat" data-beat>{{ "每 3 秒更新"|t }}</span></p>
 </header>
 {% if error %}<p class="note bad" role="alert">{{ error|t }}</p>{% endif %}
+{#- An admin with surfaces of their own is shown how those are doing; the server they share with the rest, its
+    traffic and the shield are for those who have the whole environment. -#}
+{% if whole %}
 
 <section class="tiles" aria-label="{{ '现在'|t }}">
 <article class="tile"><h2>{{ "请求"|t }}</h2><p class="big"><b data-v="rps">–</b><span>{{ "次 / 秒"|t }}</span></p><p class="osub" data-v="rps-sub">&nbsp;</p><svg class="spark" data-spark="n" viewBox="0 0 120 32" preserveAspectRatio="none" aria-hidden="true"></svg></article>
@@ -25,6 +28,7 @@
 <div class="chart"><span class="ymax" data-ymax>0</span><svg data-chart viewBox="0 0 1200 220" preserveAspectRatio="none" role="img" aria-label="{{ '最近 10 分钟的请求、拦截和出错'|t }}"></svg></div>
 <p class="xaxis" aria-hidden="true"><span>{{ "10 分钟前"|t }}</span><span>{{ "5 分钟前"|t }}</span><span>{{ "现在"|t }}</span></p>
 </section>
+{% endif %}
 
 <div class="cols">
 <section class="panel" aria-labelledby="ops-ends">
@@ -34,6 +38,7 @@
 <tbody data-ends><tr><td colspan="6" class="muted">{{ "正在读取"|t }}</td></tr></tbody>
 </table>
 </section>
+{% if whole %}
 
 <section class="panel" aria-labelledby="ops-server">
 <div class="panel-head"><h2 id="ops-server">{{ "服务器"|t }}</h2><span class="osum" data-v="host">&nbsp;</span></div>
@@ -50,7 +55,9 @@
 <div><dt>{{ "累计"|t }}</dt><dd data-v="total">–</dd></div>
 </dl>
 </section>
+{% endif %}
 </div>
+{% if whole %}
 
 <section class="panel" id="shield" aria-labelledby="ops-shield">
 <div class="panel-head"><h2 id="ops-shield">{{ i.icon("shield", 17) }}{{ "防护"|t }}</h2><span class="osum" data-v="shield-sum">&nbsp;</span></div>
@@ -86,5 +93,6 @@
 <tbody data-events><tr><td colspan="5" class="muted">{{ "还没有记录。"|t }}</td></tr></tbody>
 </table></div>
 </section>
+{% endif %}
 </div>
 {% endblock %}

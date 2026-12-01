@@ -128,6 +128,8 @@ pub fn people_of(conn: &Connection, site_name: &str, name: &str) -> Option<Value
 /// `MARKS` key) and `chat` (`docked`, `floating` or `mini`).
 pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) -> Value {
     let mark = user.prefs["mark"].as_str().filter(|m| MARKS.iter().any(|(k, _)| k == m)).unwrap_or("yellow");
+    // An admin builds and runs what they are given; an editor changes its content.
+    let builds = user.role == "builder";
     let mut ends = ends_of(conn, "", &|n| format!("/{n}/"));
     // Member login is on (live or drafted): the site has accounts, and its People page.
     let members = crate::members::login_enabled(conn, true);
@@ -155,8 +157,8 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
         // Media once something was uploaded; Releases lives in Publish and Settings, shown here only while open.
         "media": has_media || current == "media",
         "releases": current == "releases",
-        // The operations page is for whoever builds with the whole environment in hand (`ops::may`).
-        "ops": user.role == "builder" && user.whole(),
+        // The operations page is an admin's: all of it, or their surfaces' part of it (`ops::may`).
+        "ops": builds,
     });
     // Which surfaces use each collection (in `texts` order). A database error leaves the nav without collections
     // rather than failing the page.
@@ -177,18 +179,21 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
     // left for the last section. The site alone is a surface like any other: one folder, with its content in it.
     // A surface comes open while it holds the page shown, else as this admin left it; the only surface there is
     // starts open, since there is nothing else its content could be hidden behind.
-    // An admin with surfaces of their own is shown those, as if there were no others: not the rest of the surfaces,
-    // not the content only the rest use, not what nothing uses yet.
+    // An account with surfaces of its own is shown those, as if there were no others: not the rest of the surfaces,
+    // not the content only the rest use. What nothing uses yet is shown to an admin who has a surface (it is any
+    // admin's until a page uses it, `reach::Reach::of`), never to an editor.
     let theirs = |e: &Value| user.ends.as_ref().is_none_or(|mine| mine.iter().any(|m| e["name"] == m.as_str()));
     let alone = ends.iter().filter(|e| theirs(e)).count() == 1;
     let tree = !ends.is_empty();
     let reached: Vec<bool> = used.iter().map(|u| u.iter().zip(&ends).any(|(used, e)| *used && theirs(e))).collect();
-    let rest: Vec<Value> = if user.ends.is_some() {
+    let unused_too = builds && user.ends.as_ref().is_none_or(|mine| !mine.is_empty());
+    let reached: Vec<bool> = reached.into_iter().zip(&used).map(|(r, u)| r || (unused_too && !u.contains(&true))).collect();
+    let rest: Vec<Value> = if !unused_too {
         vec![]
     } else if tree {
         collections.iter().zip(&used).filter(|(_, u)| !u.contains(&true)).map(|(c, _)| c.clone()).collect()
     } else {
-        collections.clone()
+        collections.iter().zip(&reached).filter(|(_, r)| user.ends.is_none() || **r).map(|(c, _)| c.clone()).collect()
     };
     let collections: Vec<Value> = collections.into_iter().zip(&reached).filter(|(_, r)| user.ends.is_none() || **r).map(|(c, _)| c).collect();
     let used: Vec<Vec<bool>> = used.into_iter().zip(&reached).filter(|(_, r)| user.ends.is_none() || **r).map(|(u, _)| u).collect();
@@ -203,18 +208,18 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
             // Its accounts are its own (`people`): the site's while member login is on, another surface's when it
             // has people to look after, unless it takes another surface's accounts.
             let site = name.is_empty();
-            let people = if site { members } else { e["status"] != "deleting" && e["accounts"].is_null() && has_people(e, &texts[i]) };
+            let people = builds && if site { members } else { e["status"] != "deleting" && e["accounts"].is_null() && has_people(e, &texts[i]) };
             let at_people = current == if site { "members".to_string() } else { format!("p:{name}") };
-            // Its name, who may enter and its removal are a page of the same folder, for whoever has the whole
-            // environment in hand: so every surface has the folder for them.
+            // Its name, who may enter and its removal are a page of the same folder, for an admin: so every
+            // surface has the folder for them.
             let at_basics = current == format!("a:{name}");
             let in_config = at_people || at_basics || set_up.iter().any(|c| shown(c, current));
-            if people || !set_up.is_empty() || user.ends.is_none() {
+            if people || !set_up.is_empty() || builds {
                 let mut items = set_up.clone();
                 items.sort_by_key(|c| (c["position"].as_i64().unwrap_or(i64::MAX), c["name"].as_str().unwrap_or_default().to_string()));
                 let (href, title) = if site { ("/admin/people".to_string(), json!("会员")) } else { (format!("/admin/e/{name}/people"), e["people_title"].clone()) };
                 e["config"] = json!({
-                    "basics": user.ends.is_none().then(|| json!({ "href": if site { "/admin/basics".to_string() } else { format!("/admin/e/{name}/basics") }, "here": at_basics })),
+                    "basics": builds.then(|| json!({ "href": if site { "/admin/basics".to_string() } else { format!("/admin/e/{name}/basics") }, "here": at_basics })),
                     "items": items,
                     "people": people.then(|| json!({ "href": href, "here": at_people, "title": title })),
                     "open": in_config || user.prefs[format!("cfg_{name}")] == "open",
@@ -244,12 +249,15 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
     let whole = user.ends.is_none();
     out["make"] = json!(whole && user.actor().can(crate::auth::Scope::Structure));
     out["many"] = json!(!alone && tree);
-    // What the environment does by the clock is the whole environment's to see.
-    out["timers"] = json!(whole);
+    // What the environment does by the clock is an admin's to see: all of it, or their surfaces' (`timers`).
+    out["timers"] = json!(builds);
     ends.retain(|e| theirs(e));
     out["ends"] = json!(ends);
     if user.ends.is_some() {
         out["media"] = json!(false);
+    }
+    // The site's people are an admin's, and one with surfaces has them when the site is among those.
+    if !builds || user.ends.as_ref().is_some_and(|mine| !mine.iter().any(String::is_empty)) {
         out["members"] = json!(false);
     }
     out
@@ -303,21 +311,41 @@ pub async fn env() -> Redirect {
     Redirect::to("/admin")
 }
 
+/// An admin's page, or 404: what the environment does by the clock is not an editor's.
+fn admins_only(user: &AdminUser) -> Result<(), Out> {
+    match user.role == "builder" {
+        true => Ok(()),
+        false => Err(Out::Fail(StatusCode::NOT_FOUND, "没有这个页面。".into())),
+    }
+}
+
 /// `GET /admin/timers`: what the environment does by the clock: the functions it calls, the routines the
-/// assistant carries out, and how the last runs went.
+/// assistant carries out, and how the last runs went. An admin with surfaces of their own is shown the timers
+/// whose function is in one of their surfaces' folders, and the routines that run as them.
 pub async fn timers(State(app): State<Shared>, Extension(user): Extension<AdminUser>) -> Response {
     content::blocking(move || {
+        admins_only(&user)?;
         let (timers, routines, runs) = {
             let conn = app.conn();
+            let reach = crate::reach::Reach::of(&conn, &user.actor());
             let mut timers = crate::timers::list(&conn).map_err(content::internal)?;
+            let mut routines = crate::routines::list(&conn).map_err(content::internal)?;
+            let mut runs = crate::routines::runs(&conn, None, 20).map_err(content::internal)?;
+            if let Some(reach) = &reach {
+                if let Some(list) = timers.as_array_mut() {
+                    list.retain(|t| t["path"].as_str().is_some_and(|p| reach.file(p)));
+                }
+                if let Some(list) = routines.as_array_mut() {
+                    list.retain(|r| r["by"] == user.email.as_str());
+                }
+                runs.retain(|run| routines.as_array().is_some_and(|mine| mine.iter().any(|r| r["name"] == run["name"])));
+            }
             for t in timers.as_array_mut().into_iter().flatten() {
                 t["often"] = json!(often(t));
             }
-            let mut routines = crate::routines::list(&conn).map_err(content::internal)?;
             for r in routines.as_array_mut().into_iter().flatten() {
                 r["often"] = json!(often(r));
             }
-            let mut runs = crate::routines::runs(&conn, None, 20).map_err(content::internal)?;
             for r in &mut runs {
                 r["status_label"] = json!(run_status(r["status"].as_str().unwrap_or_default()));
             }
@@ -338,7 +366,13 @@ pub struct FitQuery {
 /// `GET /admin/env/routine/<id>`: what one run of a routine did, step by step.
 pub async fn routine_run(State(app): State<Shared>, Extension(user): Extension<AdminUser>, axum::extract::Path(id): axum::extract::Path<i64>) -> Response {
     content::blocking(move || {
+        admins_only(&user)?;
         let found = crate::routines::runs(&app.conn(), None, 200).map_err(content::internal)?.into_iter().find(|r| r["id"] == id);
+        // A run of a routine that is not theirs is answered as one that is not there.
+        let found = found.filter(|run| {
+            let conn = app.conn();
+            user.whole() || crate::routines::load(&conn, true).iter().chain(&crate::routines::load(&conn, false)).any(|r| r.by == user.email && run["name"] == r.name.as_str())
+        });
         let mut run = found.ok_or_else(|| Out::Fail(StatusCode::NOT_FOUND, format!("没有编号为 {id} 的例行任务运行记录（每个例行任务只留最近 20 次）。")))?;
         run["status_label"] = json!(run_status(run["status"].as_str().unwrap_or_default()));
         Ok(Out::Page(StatusCode::OK, "routine_run.html", content::shell(&app, &user, "timers", json!({ "run": run }))))

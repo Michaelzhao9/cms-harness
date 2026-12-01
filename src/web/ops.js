@@ -109,6 +109,8 @@ function start() {
   const empty = {};
   for (const name of ['ends', 'stops', 'out', 'offenders', 'listed', 'events']) {
     const box = $(`[data-${name}]`);
+    // An admin with surfaces of their own is given the surfaces' table alone.
+    if (!box) continue;
     empty[name] = box.firstElementChild.cloneNode(true);
     box.dataset.empty = '1';
   }
@@ -130,15 +132,24 @@ function start() {
   }
 
   function draw(d) {
-    const m = d.minute, mc = d.machine, sv = d.server, sh = d.shield;
+    // `whole`: the page of an admin of the whole environment. One with surfaces of their own is sent their
+    // surfaces' rows and nothing of the server.
+    const m = d.minute, mc = d.machine, sv = d.server, sh = d.shield, whole = !!sv;
     // The strip.
     const down = d.ends.some((e) => e.state === 'down');
     const state = down ? ['down', tr('有端在出错', 'A surface is failing')]
-      : m.failed ? ['uneasy', tr('有请求出错', 'Some requests failed')]
-      : sh.surge ? ['uneasy', tr('流量激增，正在验证访客', 'Surge: visitors are being checked')]
+      : d.ends.some((e) => e.state === 'uneasy') || (whole && m.failed) ? ['uneasy', tr('有请求出错', 'Some requests failed')]
+      : whole && sh.surge ? ['uneasy', tr('流量激增，正在验证访客', 'Surge: visitors are being checked')]
       : ['ok', tr('运行正常', 'Running normally')];
     $('[data-led]').className = `led ${state[0]}`;
     $('[data-state]').textContent = state[1];
+    if (whole) readings(d);
+    surfaces(d);
+    if (whole) server(d);
+  }
+
+  function readings(d) {
+    const m = d.minute, mc = d.machine;
     $('[data-uptime]').textContent = span(d.uptime);
     $('[data-build]').textContent = `v${mc.version} · ${mc.os}/${mc.arch} · PID ${mc.pid}`;
 
@@ -161,7 +172,9 @@ function start() {
     set('rss-sub', mc.memory ? `${tr('这台机器共', 'of')} ${bytes(mc.memory)}` : tr('本程序占用', 'this process'));
     for (const svg of root.querySelectorAll('[data-spark]')) trace(svg, d.series[svg.dataset.spark], 120, 32);
     chart(d.series);
+  }
 
+  function surfaces(d) {
     // Each surface, then the back office and the API. The rows are built again only when the surfaces or a lamp
     // changed; between those, their numbers are written into the rows that are there, so a lamp that breathes is
     // not started over every three seconds.
@@ -191,7 +204,10 @@ function start() {
       trace(cells[4].firstElementChild, e.n, 120, 32);
       put(cells[5], e.name === 'admin' || e.name === 'api' ? '–' : num(e.people));
     });
+  }
 
+  function server(d) {
+    const mc = d.machine, sv = d.server, sh = d.shield;
     // The server.
     set('host', sv.origin);
     set('connections', num(sv.connections));

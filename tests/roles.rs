@@ -234,7 +234,163 @@ fn a_limited_admin_sees_the_timers_of_their_surfaces_and_the_routines_they_set()
     assert!(ok(&app, &who, "list_routines", json!({})).as_array().unwrap().is_empty(), "another admin's routine is not theirs");
 }
 
+type Session = (String, String);
+
+/// Signs in to a new account: `ends` are its surfaces, `None` the whole environment. The first made is the top one.
+async fn account(app: &Shared, email: &str, role: &str, ends: Option<&[&str]>) -> Session {
+    auth::create_admin(&app.conn(), email, role, Some("secret-pass")).unwrap();
+    if let Some(list) = ends {
+        let id: i64 = app.conn().query_row("SELECT id FROM admins WHERE email = ?1", [email], |r| r.get(0)).unwrap();
+        auth::set_ends(&app.conn(), id, Some(&list.iter().map(|s| s.to_string()).collect::<Vec<_>>())).unwrap();
+    }
+    let (status, headers, body) = post_form(app, "/admin/login", None, &[("email", email), ("password", "secret-pass")]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "login failed: {body}");
+    let cookie = headers[axum::http::header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+    let mut h = axum::http::HeaderMap::new();
+    h.insert(axum::http::header::COOKIE, cookie.parse().unwrap());
+    let csrf = cms_harness::web::session::from_cookie(&app.conn(), &h).unwrap().csrf;
+    (cookie, csrf)
+}
+
+/// The school with people to look after on the site and on the teacher surface, and its three kinds of account.
+async fn staffed(app: &Shared) -> (Session, Session, Session, Session) {
+    school(app);
+    ok(app, &builder(), "set_member_login", json!({ "enabled": true, "note": "开" }));
+    ok(app, &builder(), "set_end", json!({ "name": "teacher", "enter": "members", "note": "关门" }));
+    ok(app, &builder(), "set_end", json!({ "name": "student", "enter": "members", "note": "关门" }));
+    publish_all(app);
+    let top = account(app, "top@test", "builder", None).await;
+    let admin = account(app, "lead@test", "builder", Some(&["teacher"])).await;
+    let editor = account(app, "writer@test", "editor", None).await;
+    let marker = account(app, "marker@test", "editor", Some(&["teacher"])).await;
+    (top, admin, editor, marker)
+}
+
+fn nav_of(page: &str) -> &str {
+    &page[page.find("<nav class=\"nav\"").expect("a sidebar")..page.find("</nav>").unwrap()]
+}
+
 #[tokio::test]
-async fn placeholder_for_http_checks() {
-    let _ = StatusCode::OK;
+async fn an_editor_is_refused_by_address_what_is_an_admins() {
+    let app = app();
+    let (top, _, editor, marker) = staffed(&app).await;
+    // The pages are there for the top admin: what follows is refused for who asks, not for a wrong address.
+    for page in ["/admin/people", "/admin/e/teacher/people", "/admin/timers", "/admin/ops", "/admin/ops/data", "/admin/basics", "/admin/e/teacher/basics", "/admin/new/content", "/admin/new/end"] {
+        assert_eq!(get_with(&app, page, Some(&top.0)).await.0, StatusCode::OK, "{page}");
+        for who in [&editor, &marker] {
+            assert_eq!(get_with(&app, page, Some(&who.0)).await.0, StatusCode::NOT_FOUND, "{page}");
+        }
+    }
+    for who in [&editor, &marker] {
+        // Neither menu offers any of it.
+        let (_, _, home) = get_with(&app, "/admin/c/grades", Some(&who.0)).await;
+        for hidden in ["/admin/timers", "/admin/ops", "/people", "/basics", "/admin/new/"] {
+            assert!(!nav_of(&home).contains(hidden), "{hidden} is in an editor's menu");
+        }
+        // A surface's people, by a form posted by hand.
+        for path in ["/admin/people", "/admin/e/teacher/people"] {
+            let (status, _, _) = post_form(&app, path, Some(who), &[("account", "new@test.com"), ("password", "secret1"), ("name", "新")]).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        }
+        // Structure, templates and functions, by the forms and by the tools page.
+        for (path, fields) in [
+            ("/admin/env/collection", vec![("title", "报名表")]),
+            ("/admin/env/end", vec![("name", "teacher"), ("title", "改"), ("enter", "public")]),
+            ("/admin/c/grades/field", vec![("title", "电话"), ("kind", "text")]),
+            ("/admin/tools/write_site_file", vec![("f.path", "teacher/x.html"), ("f.content", "<p>x</p>"), ("f.note", "写")]),
+            ("/admin/tools/set_timer", vec![("f.name", "t"), ("f.path", "/teacher/_fn/sweep"), ("f.every_minutes", "5"), ("f.note", "建")]),
+            ("/admin/ops/block", vec![("client", "203.0.113.7"), ("on", "1")]),
+        ] {
+            let (status, headers, body) = post_form(&app, path, Some(who), &fields).await;
+            let refused = status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN || headers.get("location").is_some_and(|l| l.to_str().unwrap().contains("error=")) || body.contains("没有权限");
+            assert!(refused, "{path}: {status} {body}");
+        }
+        // Every setting of the whole environment, and the accounts.
+        for path in ["keys", "model", "web-search", "languages", "hooks", "services", "address", "subdomains", "channels/add", "skills/x/enable", "backup", "restore", "admins", "admins/1/reset", "admins/1/ends", "admins/1/delete"] {
+            let (status, _, _) = post_form(&app, &format!("/admin/settings/{path}"), Some(who), &[("name", "x"), ("email", "x@test"), ("role", "editor")]).await;
+            assert!(status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND, "{path}: {status}");
+        }
+        for path in ["rehearse", "switch", "back", "now"] {
+            let (status, _, _) = post_form(&app, &format!("/admin/upgrade/{path}"), Some(who), &[("version", "0.0.1")]).await;
+            assert!(status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND, "upgrade/{path}: {status}");
+        }
+    }
+    // Nothing came of any of it.
+    assert!(ok(&app, &builder(), "list_pending", json!({})).as_array().unwrap().is_empty());
+    assert_eq!(ok(&app, &builder(), "list_members", json!({}))["total"], 0);
+    assert_eq!(app.conn().query_row("SELECT count(*) FROM admins", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+}
+
+#[tokio::test]
+async fn a_limited_admin_opens_the_pages_of_their_surfaces_and_no_others() {
+    let app = app();
+    let (_, admin, _, _) = staffed(&app).await;
+    for page in ["/admin/e/teacher/basics", "/admin/e/teacher/people", "/admin/new/content", "/admin/tools", "/admin/timers", "/admin/ops", "/admin/env/fit?end=teacher", "/admin/c/salaries"] {
+        assert_eq!(get_with(&app, page, Some(&admin.0)).await.0, StatusCode::OK, "{page}");
+    }
+    for page in ["/admin/e/student/basics", "/admin/e/student/people", "/admin/basics", "/admin/people", "/admin/new/end", "/admin/env/fit?end=student", "/admin/c/homework", "/admin/media", "/admin/hand"] {
+        assert_eq!(get_with(&app, page, Some(&admin.0)).await.0, StatusCode::NOT_FOUND, "{page}");
+    }
+    // The menu: their surface with its Setup folder, what nothing uses yet, the timers and operations.
+    let (_, _, page) = get_with(&app, "/admin/c/grades", Some(&admin.0)).await;
+    let nav = nav_of(&page);
+    for shown in ["老师端", "/admin/e/teacher/basics", "/admin/e/teacher/people", "/admin/c/salaries", "/admin/timers", "/admin/ops"] {
+        assert!(nav.contains(shown), "{shown} is not in {nav}");
+    }
+    for hidden in ["学生端", "student", "homework", "news", "/admin/new/end", "/admin/basics\"", "/admin/people\""] {
+        assert!(!nav.contains(hidden), "{hidden} is in {nav}");
+    }
+    // The tools page lists what they have, and a tool run there is checked like any other.
+    let (_, _, tools) = get_with(&app, "/admin/tools", Some(&admin.0)).await;
+    assert!(tools.contains("t-write_site_file") && tools.contains("t-set_end") && !tools.contains("t-delete_end") && !tools.contains("t-set_timer") && !tools.contains("t-set_site_notes"));
+    let (status, _, body) = post_form(&app, "/admin/tools/write_site_file", Some(&admin), &[("f.path", "teacher/by-hand.html"), ("f.content", "<p>手写</p>"), ("f.note", "写")]).await;
+    assert!(status.is_success() || status.is_redirection(), "{status} {body}");
+    assert_eq!(ok(&app, &builder(), "get_site_file", json!({ "path": "teacher/by-hand.html" }))["status"], "draft");
+    let (_, _, body) = post_form(&app, "/admin/tools/write_site_file", Some(&admin), &[("f.path", "student/by-hand.html"), ("f.content", "<p>手写</p>"), ("f.note", "写")]).await;
+    assert!(body.contains("不在你管理的范围里"), "{body}");
+    assert!(cms_harness::tools::call(&app, &builder(), "get_site_file", json!({ "path": "student/by-hand.html" })).is_err());
+    // Their surface's name, from its own page; and a kind of content made by hand.
+    let (status, headers, _) = post_form(&app, "/admin/env/end", Some(&admin), &[("name", "teacher"), ("title", "教师端"), ("enter", "keep")]).await;
+    assert_eq!((status, headers["location"].to_str().unwrap()), (StatusCode::SEE_OTHER, "/admin/e/teacher/basics?done=1"));
+    let (_, headers, _) = post_form(&app, "/admin/env/end", Some(&admin), &[("name", "student"), ("title", "改"), ("enter", "keep")]).await;
+    assert!(headers["location"].to_str().unwrap().contains("error="));
+    assert_eq!(post_form(&app, "/admin/env/end/teacher/delete", Some(&admin), &[]).await.0, StatusCode::NOT_FOUND);
+    let (status, headers, _) = post_form(&app, "/admin/env/collection", Some(&admin), &[("title", "notices")]).await;
+    assert_eq!((status, headers["location"].to_str().unwrap()), (StatusCode::SEE_OTHER, "/admin/c/notices"));
+    assert_eq!(get_with(&app, "/admin/c/notices", Some(&admin.0)).await.0, StatusCode::OK);
+    // No setting of the whole environment, no backup, no upgrade.
+    for path in ["keys", "model", "web-search", "languages", "hooks", "services", "address", "backup", "restore", "notes", "name"] {
+        assert_eq!(post_form(&app, &format!("/admin/settings/{path}"), Some(&admin), &[("name", "x")]).await.0, StatusCode::NOT_FOUND, "{path}");
+    }
+    assert_eq!(post_form(&app, "/admin/upgrade/now", Some(&admin), &[]).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_limited_admins_operations_and_timers_show_their_surfaces_only() {
+    let app = app();
+    let (top, admin, _, _) = staffed(&app).await;
+    // The server's own round tells the counters which surfaces there are; here it is told by hand.
+    app.ops.surfaces(vec!["teacher".into(), "student".into()]);
+    let data = |s: &Session| {
+        let (app, cookie) = (app.clone(), s.0.clone());
+        async move { serde_json::from_str::<Value>(&get_with(&app, "/admin/ops/data", Some(&cookie)).await.2).unwrap() }
+    };
+    let all = data(&top).await;
+    assert!(names(&all["ends"]).len() >= 5 && all["server"].is_object() && all["shield"].is_object() && all["machine"].is_object(), "{all}");
+    let theirs = data(&admin).await;
+    assert_eq!(names(&theirs["ends"]), ["teacher"]);
+    assert_eq!(theirs["ends"][0]["title"], "老师端");
+    let keys: Vec<&String> = theirs.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["ends", "step"], "nothing of the server leaves it");
+    // The page has the surfaces' table and none of the server's parts; an address cannot be blocked from it.
+    let (_, _, page) = get_with(&app, "/admin/ops", Some(&admin.0)).await;
+    assert!(page.contains("data-ends") && !page.contains("data-chart") && !page.contains("id=\"shield\"") && !page.contains("/admin/ops/block") && !page.contains("data-v=\"cpu\""));
+    assert!(get_with(&app, "/admin/ops", Some(&top.0)).await.2.contains("id=\"shield\""));
+    assert_eq!(post_form(&app, "/admin/ops/block", Some(&admin), &[("client", "203.0.113.7"), ("on", "1")]).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(app.conn().query_row("SELECT count(*) FROM shield_blocked", [], |r| r.get::<_, i64>(0)).unwrap_or(0), 0);
+    // The timers: the one that calls a function of their surface.
+    let (_, _, page) = get_with(&app, "/admin/timers", Some(&admin.0)).await;
+    assert!(page.contains(">sweep<") && !page.contains("tidy") && !page.contains("student"), "{page}");
+    let (_, _, page) = get_with(&app, "/admin/timers", Some(&top.0)).await;
+    assert!(page.contains(">sweep<") && page.contains(">tidy<"));
 }
