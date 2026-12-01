@@ -58,6 +58,16 @@ pub fn respond(sys: &crate::System, conn: &Connection, mode: Mode, call: Call) -
 
 /// A live request to a function: any method, a small body, the member from their cookie.
 pub async fn live(app: Shared, req: Request) -> Response {
+    run(app, req, None).await
+}
+
+/// A live request to one of the system's routes (`appdata`): the route's function runs, with what its pattern took
+/// as `req.params`.
+pub async fn routed(app: Shared, req: Request, func_path: String, params: serde_json::Map<String, Value>) -> Response {
+    run(app, req, Some((func_path, params))).await
+}
+
+async fn run(app: Shared, req: Request, route: Option<(String, serde_json::Map<String, Value>)>) -> Response {
     let (parts, body) = req.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, func::MAX_BODY).await else {
         return refuse(StatusCode::PAYLOAD_TOO_LARGE, "请求的内容太大了。");
@@ -90,6 +100,10 @@ pub async fn live(app: Shared, req: Request) -> Response {
     let raw = String::from_utf8_lossy(&bytes).into_owned();
     let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
     let ip = super::client_key(&parts.headers, peer, super::trust_proxy());
-    let call = Call { method, path, query, body, member: None, headers, raw, ip, timer: None, assistant: false };
-    response(calls::run_live(super::Sys::of(&app, &parts.extensions), call, Who::Session { token, site_path }).await)
+    let (path, params, who) = match route {
+        Some((to, params)) => (to, params, Who::Page { token, page: super::members::sent_from(&parts.headers) }),
+        None => (path, Default::default(), Who::Session { token, site_path }),
+    };
+    let call = Call { method, path, query, body, member: None, headers, raw, ip, timer: None, assistant: false, params };
+    response(calls::run_live(super::Sys::of(&app, &parts.extensions), call, who).await)
 }

@@ -25,6 +25,25 @@ pub async fn preview_css() -> Response {
 /// The site: always the published version, whoever asks and whatever cookies or headers come along. Drafts are
 /// only ever rendered under the admin's preview entry (`preview`).
 pub async fn serve(State(app): State<Shared>, req: Request) -> Response {
+    let path = req.uri().path().to_string();
+    // A system's back end is reached through its routes only: its files are never sent, its functions never called
+    // by their own address.
+    if path.trim_start_matches('/').split('/').next() == Some(crate::appdata::SERVER) {
+        return (StatusCode::NOT_FOUND, "没有这个页面。").into_response();
+    }
+    // One of the system's routes: the address its front end calls, answered by the function the route names.
+    let sys = super::Sys::of(&app, req.extensions());
+    let method = req.method().as_str().to_string();
+    let found = tokio::task::spawn_blocking(move || {
+        let conn = sys.read();
+        crate::appdata::routes(&conn, true).ok().flatten().and_then(|routes| crate::appdata::find(&routes, &method, &path).map(|(r, p)| (crate::appdata::func_path(r), p)))
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some((func, params)) = found {
+        return super::func::routed(app, req, func, params).await;
+    }
     // A server function's address: the script is run, never sent.
     if crate::func::is_fn_path(req.uri().path().trim_start_matches('/')) {
         return super::func::live(app, req).await;

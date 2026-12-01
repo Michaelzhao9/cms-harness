@@ -84,12 +84,19 @@ pub enum Who {
     /// A member's assistant, calling for them (`as_member`): that member as they are now, when the function's
     /// surface takes their account; otherwise nobody, as for a page of another surface.
     Member(i64),
+    /// A request to one of the system's routes (`appdata`): the member behind its session as the page it was sent
+    /// from takes accounts (`members::sent_from`), for a route's address names no 端.
+    Page { token: Option<String>, page: String },
 }
 
 impl Who {
     fn ready(&self, conn: &Connection, mut call: Call) -> Call {
         match self {
             Who::Session { token, site_path } => ready(conn, call, token.as_deref(), site_path.as_deref()),
+            Who::Page { token, page } => {
+                call.member = member(conn, token.as_deref(), page);
+                call
+            }
             Who::Member(id) => {
                 let accounts = crate::ends::accounts_at(conn, call.path.trim_start_matches('/'), false);
                 call.member = crate::members::by_id(conn, *id).and_then(|m| m.on(&accounts)).map(|m| crate::members::member_json(&m));

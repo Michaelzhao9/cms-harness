@@ -6,6 +6,7 @@ pub mod changes;
 pub mod check;
 pub mod query;
 pub mod api;
+pub mod appdata;
 pub mod media;
 pub mod attach;
 pub mod tools;

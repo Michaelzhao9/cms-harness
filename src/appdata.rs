@@ -1,0 +1,372 @@
+//! A system's own data: the tables its back end makes, kept apart from what the harness keeps for the system.
+//!
+//! Each system has a second database, `app.db` in its folder (`systems/<name>/app.db`): nothing of the harness is in
+//! it, only the tables its migrations make and the rows its back end writes. It is what leaves with a system taken
+//! out (with its front end and its interface description), and what a system's functions reach with `sql(…)`.
+//!
+//! The back end lives in the system's site files, under `_server/`, drafted, published and versioned like any other
+//! file:
+//! - `_server/routes.json`: the addresses the front end calls, each to a function (`_server/_fn/<name>.js`, a server
+//!   function like any other). `[{ "method": "GET", "path": "/api/products/:id", "fn": "products" }]`: a segment
+//!   `:name` is a parameter (`req.params.name`), a last segment `*` takes the rest (`req.params["*"]`).
+//! - `_server/migrations/<NNN>-<what>.sql`: the shape of `app.db`, in the order of their names. A migration is
+//!   applied once, when it is published, and remembered in `_hc_migrations` inside `app.db`.
+//!
+//! What it is not: a place for the harness's own data, or for another system's. A script reaches only its own
+//! system's `app.db`, and only through one statement at a time of the kinds `STATEMENTS` lists: no attaching
+//! another file, no changing the shape of a table (that is a migration's to do), no pragmas.
+//!
+//! ponytail: `app.db` is SQLite for every system, a Postgres one included; give it a schema of the system's
+//! Postgres when one system's own data outgrows one file.
+
+use crate::db::{Connection, Value as Sql};
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+
+/// The folder of a system's back end, among its site files.
+pub const SERVER: &str = "_server";
+/// The routes file.
+pub const ROUTES: &str = "_server/routes.json";
+/// Where the migrations are.
+pub const MIGRATIONS: &str = "_server/migrations/";
+/// Most routes one system may have.
+const MAX_ROUTES: usize = 500;
+/// Most rows `sql(…)` hands back at once.
+pub const MAX_ROWS: usize = 1000;
+/// What a script may run on `app.db`: reading and changing rows.
+const STATEMENTS: [&str; 6] = ["select", "with", "insert", "update", "delete", "replace"];
+
+/// Where system `name`'s own data is, in the environment whose data folder is `home`.
+pub fn path(home: &Path, name: &str) -> PathBuf {
+    home.join("systems").join(name).join("app.db")
+}
+
+/// Opens (making it when it is not there yet) system `name`'s `app.db`, with the table that remembers migrations.
+pub fn open(home: &Path, name: &str) -> Result<Connection, String> {
+    let file = path(home, name);
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建不了系统 {name} 的数据文件夹：{e}"))?;
+    }
+    let conn = Connection::open(&file).map_err(|e| format!("打不开系统 {name} 自己的数据（app.db）：{e}"))?;
+    conn.use_wal();
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS _hc_migrations(name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')));")
+        .map_err(|e| format!("系统 {name} 的数据没法准备好：{e}"))?;
+    Ok(conn)
+}
+
+/// How a script wants the answer of `sql(…)`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    /// Every row, as objects by column name.
+    All,
+    /// The first row, or null.
+    One,
+    /// How many rows changed, and the last id made.
+    Run,
+}
+
+impl Want {
+    pub fn parse(s: &str) -> Want {
+        match s {
+            "one" => Want::One,
+            "run" => Want::Run,
+            _ => Want::All,
+        }
+    }
+}
+
+fn param(v: &Value) -> Result<Sql, String> {
+    Ok(match v {
+        Value::Null => Sql::Null,
+        Value::Bool(b) => Sql::Integer(i64::from(*b)),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => Sql::Integer(i),
+            None => Sql::Real(n.as_f64().unwrap_or_default()),
+        },
+        Value::String(s) => Sql::Text(s.clone()),
+        // A list or an object is stored as its JSON: what `json_extract` reads.
+        other => Sql::Text(other.to_string()),
+    })
+}
+
+fn json_of(v: &Sql) -> Value {
+    match v {
+        Sql::Null => Value::Null,
+        Sql::Integer(i) => json!(i),
+        Sql::Real(f) => json!(f),
+        Sql::Text(t) => json!(t),
+        Sql::Blob(b) => json!(format!("<{} 字节>", b.len())),
+    }
+}
+
+/// Whether `text` is one statement of the kinds a script may run.
+fn allowed(text: &str) -> Result<(), String> {
+    let t = text.trim().trim_end_matches(';').trim();
+    let first = t.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default().to_ascii_lowercase();
+    if !STATEMENTS.contains(&first.as_str()) {
+        return Err(format!("sql 只能读和改数据（{}）：建表、改表结构要写成迁移，放在 {MIGRATIONS} 下面，发布时生效。", STATEMENTS.join("、")));
+    }
+    // One statement: a `;` with something after it, outside quotes, is a second.
+    let (mut quote, mut ended) = (None::<char>, false);
+    for c in t.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' || c == '`' => quote = Some(c),
+            None if c == ';' => ended = true,
+            None if ended && !c.is_whitespace() => return Err("sql 一次只能有一条语句。".into()),
+            None => {}
+        }
+    }
+    let lower = t.to_ascii_lowercase();
+    if ["attach ", "detach ", "pragma ", "_hc_migrations", "load_extension"].iter().any(|w| lower.contains(w)) {
+        return Err("sql 不能连别的数据库、改设置，也不能碰迁移记录。".into());
+    }
+    Ok(())
+}
+
+/// Runs one statement a script sent: `params` fill its `?` in order.
+pub fn sql(conn: &Connection, text: &str, params: &Value, want: Want) -> Result<Value, String> {
+    allowed(text)?;
+    let values: Vec<Sql> = match params {
+        Value::Null => vec![],
+        Value::Array(a) => a.iter().map(param).collect::<Result<_, _>>()?,
+        _ => return Err("sql 的第二个参数要是一个列表：按顺序填进语句里的 ?。".into()),
+    };
+    let fail = |e: crate::db::Error| format!("sql 没有运行成功：{e}");
+    if want == Want::Run {
+        let changed = conn.execute(text, values).map_err(fail)?;
+        let last: i64 = conn.query_row("SELECT last_insert_rowid()", [], |r| r.get(0)).map_err(fail)?;
+        return Ok(json!({ "changes": changed, "last_id": last }));
+    }
+    let mut st = conn.prepare(text).map_err(fail)?;
+    let rows: Vec<Value> = st
+        .query_map(values, |r| {
+            let mut o = Map::new();
+            for (i, name) in r.names().iter().enumerate() {
+                o.insert(name.clone(), json_of(r.get_ref(i)?));
+            }
+            Ok(Value::Object(o))
+        })
+        .map_err(fail)?
+        .take(MAX_ROWS + 1)
+        .collect::<Result<_, _>>()
+        .map_err(fail)?;
+    if want == Want::One {
+        return Ok(rows.into_iter().next().unwrap_or(Value::Null));
+    }
+    if rows.len() > MAX_ROWS {
+        return Err(format!("sql 一次最多返回 {MAX_ROWS} 行：加上 LIMIT，分几次取。"));
+    }
+    Ok(Value::Array(rows))
+}
+
+/// One query that can only read: the database itself refuses any write while it runs (`query_only`), whatever the
+/// statement says (`WITH … DELETE` included).
+pub fn read(conn: &Connection, text: &str, params: &Value) -> Result<Value, String> {
+    conn.execute_batch("PRAGMA query_only = ON").map_err(|e| e.to_string())?;
+    let out = sql(conn, text, params, Want::All);
+    let reset = conn.execute_batch("PRAGMA query_only = OFF").map_err(|e| e.to_string());
+    let out = out.map_err(|e| if e.contains("readonly") || e.contains("read-only") || e.contains("query_only") { "这里只能查询，不能改数据。".to_string() } else { e })?;
+    reset.map(|()| out)
+}
+
+/// One address of a system's back end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub method: String,
+    pub path: String,
+    /// The function it runs: `_server/_fn/<fn>`.
+    pub func: String,
+}
+
+/// Reads `routes.json` as written. An unreadable file is said so, never taken for no routes at all.
+pub fn parse_routes(text: &str) -> Result<Vec<Route>, String> {
+    let v: Value = serde_json::from_str(text).map_err(|e| format!("{ROUTES} 读不懂（要是一个 JSON 列表）：{e}"))?;
+    let list = v.as_array().ok_or_else(|| format!("{ROUTES} 要是一个列表：[{{\"method\": \"GET\", \"path\": \"/api/x\", \"fn\": \"x\"}}]。"))?;
+    if list.len() > MAX_ROUTES {
+        return Err(format!("{ROUTES} 最多 {MAX_ROUTES} 条。"));
+    }
+    let mut out = vec![];
+    for (i, r) in list.iter().enumerate() {
+        let method = r["method"].as_str().unwrap_or("GET").trim().to_ascii_uppercase();
+        let path = r["path"].as_str().unwrap_or_default().trim().to_string();
+        let func = r["fn"].as_str().unwrap_or_default().trim().trim_end_matches(".js").to_string();
+        if !["GET", "POST", "PUT", "PATCH", "DELETE", "*"].contains(&method.as_str()) {
+            return Err(format!("{ROUTES} 第 {} 条：method 只能是 GET、POST、PUT、PATCH、DELETE 或 *。", i + 1));
+        }
+        if !path.starts_with('/') {
+            return Err(format!("{ROUTES} 第 {} 条：path 要以 / 开头。", i + 1));
+        }
+        if reserved(&path) {
+            return Err(format!("{ROUTES} 第 {} 条：{path} 是 harness 自己的地址，不能拿来用。", i + 1));
+        }
+        if func.is_empty() || func.contains("..") || func.starts_with('/') {
+            return Err(format!("{ROUTES} 第 {} 条：fn 写函数的名字，就是 {SERVER}/{}/ 下面的文件名（不带 .js）。", i + 1, crate::func::DIR));
+        }
+        out.push(Route { method, path, func });
+    }
+    Ok(out)
+}
+
+/// The harness's own addresses: no system's route may take them.
+pub fn reserved(path: &str) -> bool {
+    let first = path.trim_start_matches('/').split('/').next().unwrap_or_default();
+    ["admin", "_hc", "mcp", "account", "uploads", SERVER].contains(&first) || path.starts_with("/api/v1/") || path == "/api/v1"
+}
+
+/// The route that answers `method` on `path`, with the parameters its pattern took.
+pub fn find<'a>(routes: &'a [Route], method: &str, path: &str) -> Option<(&'a Route, Map<String, Value>)> {
+    let asked: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    routes.iter().filter(|r| r.method == "*" || r.method == method || (method == "HEAD" && r.method == "GET")).find_map(|r| {
+        let pattern: Vec<&str> = r.path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+        let mut params = Map::new();
+        for (i, seg) in pattern.iter().enumerate() {
+            if *seg == "*" && i + 1 == pattern.len() {
+                params.insert("*".into(), json!(asked.get(i..).map(|rest| rest.join("/")).unwrap_or_default()));
+                return Some((r, params));
+            }
+            let got = asked.get(i)?;
+            match seg.strip_prefix(':') {
+                Some(name) => drop(params.insert(name.to_string(), json!(percent_decode(got)))),
+                None if seg == got => {}
+                None => return None,
+            }
+        }
+        (pattern.len() == asked.len()).then_some((r, params))
+    })
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The function address a route runs.
+pub fn func_path(route: &Route) -> String {
+    format!("/{SERVER}/{}/{}", crate::func::DIR, route.func)
+}
+
+/// The routes of system `conn` as published (`live`) or as drafted. None when it has no routes file.
+pub fn routes(conn: &Connection, live: bool) -> Result<Option<Vec<Route>>, String> {
+    let mode = if live { crate::site::Mode::Live } else { crate::site::Mode::Preview };
+    match crate::site::file(conn, mode, ROUTES)? {
+        Some(text) => parse_routes(&text).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The migrations among the published files, in order of name, with their text.
+fn published_migrations(conn: &Connection) -> Result<Vec<(String, String)>, String> {
+    let paths: Vec<String> = conn
+        .prepare("SELECT path FROM site_files WHERE published IS NOT NULL AND path LIKE '_server/migrations/%' ORDER BY path")
+        .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().collect()))
+        .map_err(|e| format!("读不出迁移：{e}"))?;
+    let mut out = vec![];
+    for p in paths.into_iter().filter(|p| p.starts_with(MIGRATIONS) && p.ends_with(".sql")) {
+        if let Some(text) = crate::site::file(conn, crate::site::Mode::Live, &p)? {
+            out.push((p, text));
+        }
+    }
+    Ok(out)
+}
+
+/// Applies, in order, the published migrations `app` has not had yet, each as one transaction: one that fails is
+/// rolled back and stops the rest, and says which. What was applied, by name.
+pub fn migrate(conn: &Connection, app: &Connection) -> Result<Vec<String>, String> {
+    let mut done = vec![];
+    for (path, text) in published_migrations(conn)? {
+        let name = path.trim_start_matches(MIGRATIONS).to_string();
+        let had: bool = app.query_row("SELECT count(*) FROM _hc_migrations WHERE name = ?1", [name.as_str()], |r| r.get::<_, i64>(0)).map(|n| n > 0).map_err(|e| e.to_string())?;
+        if had {
+            continue;
+        }
+        let tx = app.unchecked_transaction().map_err(|e| e.to_string())?;
+        app.execute_batch(&text).map_err(|e| format!("迁移 {name} 没有成功，已经撤回，后面的迁移也没有做：{e}"))?;
+        app.execute("INSERT INTO _hc_migrations(name) VALUES (?1)", [name.as_str()]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        done.push(name);
+    }
+    Ok(done)
+}
+
+/// The tables of `app` (its own, not the migrations' record) and their columns, for the AI and the back office.
+pub fn describe(app: &Connection) -> Result<Value, String> {
+    let tables = app.tables().map_err(|e| e.to_string())?;
+    let mut out = vec![];
+    for t in tables.into_iter().filter(|t| !t.starts_with("_hc_") && !t.starts_with("sqlite_")) {
+        let columns = app.columns(&t).map_err(|e| e.to_string())?;
+        let rows: i64 = app.query_row(&format!("SELECT count(*) FROM \"{}\"", t.replace('"', "\"\"")), [], |r| r.get(0)).unwrap_or(0);
+        out.push(json!({ "table": t, "columns": columns, "rows": rows }));
+    }
+    let applied: Vec<String> = app
+        .prepare("SELECT name FROM _hc_migrations ORDER BY name")
+        .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().collect()))
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "tables": out, "migrations": applied }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_rows_are_read_and_changed_one_statement_at_a_time() {
+        assert!(allowed("SELECT * FROM t WHERE a = ?").is_ok());
+        assert!(allowed("insert into t(a) values ('x;y');").is_ok());
+        assert!(allowed("WITH x AS (SELECT 1) SELECT * FROM x").is_ok());
+        assert!(allowed("DROP TABLE t").is_err());
+        assert!(allowed("CREATE TABLE t(a)").is_err());
+        assert!(allowed("SELECT 1; DELETE FROM t").is_err());
+        assert!(allowed("ATTACH 'x.db' AS x").is_err());
+        assert!(allowed("select * from _hc_migrations").is_err());
+    }
+
+    #[test]
+    fn routes_take_parameters_and_the_rest() {
+        let r = parse_routes(r#"[{"method":"GET","path":"/api/products/:id","fn":"product"},{"path":"/files/*","fn":"files"},{"method":"POST","path":"/api/orders","fn":"orders.js"}]"#).unwrap();
+        let (hit, p) = find(&r, "GET", "/api/products/12").unwrap();
+        assert_eq!((hit.func.as_str(), p["id"].as_str()), ("product", Some("12")));
+        let (hit, p) = find(&r, "GET", "/files/a/b%20c.txt").unwrap();
+        assert_eq!((hit.func.as_str(), p["*"].as_str()), ("files", Some("a/b%20c.txt")));
+        assert_eq!(find(&r, "POST", "/api/orders").unwrap().0.func, "orders");
+        assert!(find(&r, "GET", "/api/orders").is_none());
+        assert!(find(&r, "GET", "/api/products").is_none());
+        assert!(parse_routes(r#"[{"path":"/admin/x","fn":"x"}]"#).is_err());
+        assert!(parse_routes(r#"[{"path":"/api/v1/content/x","fn":"x"}]"#).is_err());
+        assert!(parse_routes(r#"[{"path":"/x","fn":"../y"}]"#).is_err());
+        assert!(parse_routes("not json").is_err());
+    }
+
+    #[test]
+    fn sql_reads_and_writes_its_own_tables() {
+        let dir = std::env::temp_dir().join(format!("hc-appdata-{}", std::process::id()));
+        let app = open(&dir, "s").unwrap();
+        app.execute_batch("CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT, price REAL)").unwrap();
+        let made = sql(&app, "INSERT INTO p(name, price) VALUES (?, ?)", &json!(["鼓", 12.5]), Want::Run).unwrap();
+        assert_eq!(made["changes"], 1);
+        let all = sql(&app, "SELECT * FROM p", &Value::Null, Want::All).unwrap();
+        assert_eq!(all[0]["name"], "鼓");
+        let one = sql(&app, "SELECT name FROM p WHERE id = ?", &json!([made["last_id"]]), Want::One).unwrap();
+        assert_eq!(one["name"], "鼓");
+        assert_eq!(sql(&app, "SELECT * FROM p WHERE id = 99", &Value::Null, Want::One).unwrap(), Value::Null);
+        // A read is a read, whatever the statement looks like.
+        assert!(read(&app, "WITH x AS (SELECT 1) DELETE FROM p", &Value::Null).is_err());
+        assert_eq!(read(&app, "SELECT count(*) AS n FROM p", &Value::Null).unwrap()[0]["n"], 1);
+        assert!(sql(&app, "INSERT INTO p(name) VALUES ('ok')", &Value::Null, Want::Run).is_ok(), "the connection writes again after a read");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

@@ -394,6 +394,11 @@ pub struct Row {
 }
 
 impl Row {
+    /// The names of the row's columns, in order.
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
     fn read(row: &rusqlite::Row<'_>, names: &Rc<[String]>) -> Row {
         let value = |i| match row.get_ref_unwrap(i) {
             ValueRef::Null => Value::Null,

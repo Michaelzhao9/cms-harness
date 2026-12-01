@@ -1,0 +1,100 @@
+//! A system's own back end: tables made by its migrations, functions reading and writing them with `sql(…)`, and
+//! routes answering the addresses its front end calls.
+mod common;
+use common::*;
+use serde_json::json;
+
+fn back_end(app: &cms_harness::Shared) {
+    let b = builder();
+    ok(app, &b, "write_site_file", json!({ "path": "_server/migrations/001-products.sql", "content": "CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL);", "note": "t" }));
+    ok(app, &b, "write_site_file", json!({ "path": "_server/_fn/products.js", "content": r#"
+export default function (req) {
+  if (req.method === "POST") {
+    if (!req.body || !req.body.name) return reply(400, { error: "name" });
+    const made = sql.run("INSERT INTO products(name, price) VALUES (?, ?)", [req.body.name, req.body.price ?? null]);
+    if (req.body.fail) throw new Error("after the write");
+    return { id: made.last_id };
+  }
+  if (req.params.id) return sql.one("SELECT * FROM products WHERE id = ?", [Number(req.params.id)]) ?? reply(404, { error: "none" });
+  return { items: sql("SELECT * FROM products ORDER BY id") };
+}
+"#, "note": "t" }));
+    ok(app, &b, "write_site_file", json!({ "path": "_server/routes.json", "content": r#"[
+  {"method": "GET", "path": "/api/products", "fn": "products"},
+  {"method": "POST", "path": "/api/products", "fn": "products"},
+  {"method": "GET", "path": "/api/products/:id", "fn": "products"}
+]"#, "note": "t" }));
+    publish_all(app);
+}
+
+#[tokio::test]
+async fn a_front_end_s_own_addresses_are_answered_from_the_system_s_own_tables() {
+    let app = app();
+    back_end(&app);
+    let (status, _, body) = get(&app, "/api/products", None).await;
+    assert_eq!((status.as_u16(), body.clone()), (200, json!({ "items": [] })), "{body}");
+    let (status, made) = post_json(&app, "/api/products", None, json!({ "name": "卡洪鼓", "price": 680 })).await;
+    assert_eq!(status.as_u16(), 200, "{made}");
+    let (_, _, one) = get(&app, &format!("/api/products/{}", made["id"]), None).await;
+    assert_eq!((one["name"].as_str(), one["price"].as_f64()), (Some("卡洪鼓"), Some(680.0)), "{one}");
+    let (status, _, _) = get(&app, "/api/products/99", None).await;
+    assert_eq!(status.as_u16(), 404);
+    // The tables are the system's own data, which the AI can look at.
+    let seen = ok(&app, &builder(), "app_data", json!({}));
+    assert_eq!(seen["tables"][0]["table"], "products", "{seen}");
+    assert_eq!(seen["tables"][0]["rows"], 1, "{seen}");
+    assert_eq!(seen["migrations"], json!(["001-products.sql"]));
+    let rows = ok(&app, &builder(), "app_data", json!({ "sql": "SELECT name FROM products WHERE price > ?", "params": [100] }));
+    assert_eq!(rows, json!([{ "name": "卡洪鼓" }]));
+    assert!(err(&app, &builder(), "app_data", json!({ "sql": "DELETE FROM products" })).contains("只能查询"));
+    assert!(err(&app, &builder(), "app_data", json!({ "sql": "WITH x AS (SELECT 1) DELETE FROM products" })).contains("只能查询"));
+    assert_eq!(ok(&app, &builder(), "app_data", json!({}))["tables"][0]["rows"], 1, "nothing was deleted");
+}
+
+#[tokio::test]
+async fn a_run_that_fails_keeps_nothing_it_wrote_in_the_system_s_own_data() {
+    let app = app();
+    back_end(&app);
+    let (status, _) = post_json(&app, "/api/products", None, json!({ "name": "坏的", "fail": true })).await;
+    assert_eq!(status.as_u16(), 500);
+    let (status, _) = post_json(&app, "/api/products", None, json!({})).await;
+    assert_eq!(status.as_u16(), 400);
+    let (_, _, body) = get(&app, "/api/products", None).await;
+    assert_eq!(body, json!({ "items": [] }), "nothing of a failed or refused run is kept: {body}");
+}
+
+#[tokio::test]
+async fn the_back_end_is_reached_through_its_routes_only() {
+    let app = app();
+    back_end(&app);
+    for path in ["/_server/_fn/products", "/_server/routes.json", "/_server/migrations/001-products.sql"] {
+        let (status, _, _) = get(&app, path, None).await;
+        assert_eq!(status.as_u16(), 404, "{path}");
+    }
+    // A route may not take the harness's own addresses.
+    let e = err(&app, &builder(), "write_site_file", json!({ "path": "_server/routes.json", "content": r#"[{"path": "/admin/x", "fn": "products"}]"#, "note": "t" }));
+    let _ = e;
+}
+
+#[tokio::test]
+async fn a_function_may_only_read_and_change_rows_of_its_own_tables() {
+    let app = app();
+    back_end(&app);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/_fn/evil.js", "content": r#"
+export default function (req) {
+  const tried = {};
+  for (const s of ["DROP TABLE products", "ATTACH 'x.db' AS x", "PRAGMA writable_schema = 1", "SELECT 1; DELETE FROM products", "SELECT * FROM _hc_migrations"]) {
+    try { sql(s); tried[s] = "ran"; } catch (e) { tried[s] = "refused"; }
+  }
+  return tried;
+}
+"#, "note": "t" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/routes.json", "content": r#"[{"path": "/evil", "fn": "evil"}, {"path": "/api/products", "fn": "products"}]"#, "note": "t" }));
+    publish_all(&app);
+    let (_, _, tried) = get(&app, "/evil", None).await;
+    for (s, v) in tried.as_object().unwrap() {
+        assert_eq!(v, "refused", "{s}");
+    }
+    let (status, _, _) = get(&app, "/api/products", None).await;
+    assert_eq!(status.as_u16(), 200);
+}

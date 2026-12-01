@@ -398,6 +398,8 @@ pub struct Call {
     /// The member's own assistant is calling for them (`assistant`): `req.assistant` is true, and what the run
     /// writes is marked so in its history. Never read from a request: only the kernel sets it.
     pub assistant: bool,
+    /// What a route's pattern took from the address (`appdata::find`): `req.params`.
+    pub params: serde_json::Map<String, Value>,
 }
 
 /// Headers a script is not shown: what proves who is asking (a member's session, a key) and what a proxy in front
@@ -535,6 +537,10 @@ globalThis.services = Object.freeze({
   verify: (name, text, signature, options) => __call('service_crypto', ['verify', name, text, signature, options ?? {}]),
 });
 globalThis.reply = (status, body) => ({ __reply: true, status, body });
+globalThis.sql = Object.freeze(Object.assign((text, params) => __call('sql', [String(text), params ?? [], 'all']), {
+  one: (text, params) => __call('sql', [String(text), params ?? [], 'one']),
+  run: (text, params) => __call('sql', [String(text), params ?? [], 'run']),
+}));
 globalThis.notify = (text) => __call('notify', [String(text)]);
 {
   const line = (...parts) => __log(parts.map(p => typeof p === 'string' ? p : JSON.stringify(p)).join(' '));
@@ -917,7 +923,7 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
         Err(e) => return failed(e, vec![]),
     };
     let query: serde_json::Map<String, Value> = call.query.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-    let req = json!({ "method": call.method, "path": call.path, "query": query, "body": call.body, "member": call.member, "headers": call.headers, "raw": call.raw, "ip": call.ip, "timer": call.timer, "assistant": call.assistant }).to_string();
+    let req = json!({ "method": call.method, "path": call.path, "query": query, "body": call.body, "member": call.member, "headers": call.headers, "raw": call.raw, "ip": call.ip, "timer": call.timer, "assistant": call.assistant, "params": call.params }).to_string();
     let owner = call.member.as_ref().and_then(|m| m["id"].as_i64());
     let actor = format!("fn:{}", name.rsplit_once('.').map_or(name, |(stem, _)| stem));
     // What an assistant's call writes says so in its history: whose assistant, and that they approved it.
@@ -926,6 +932,9 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
         _ => String::new(),
     };
 
+    // The system's own data (`appdata`), taken at the run's first `sql` and held to its end: what the run writes
+    // there is kept or undone with the rest of it.
+    let mut app_held: Option<std::sync::MutexGuard<'_, Option<Connection>>> = None;
     let (to_host, from_script) = channel();
     let (answer, answers) = channel();
     let script = name.to_string();
@@ -977,6 +986,24 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                     calls += u32::from(op != "crypto" && op != "service");
                     let out = if calls > MAX_CALLS {
                         Err(format!("这次运行读写数据超过了 {MAX_CALLS} 次：把查询合并，或者分几次请求来做。"))
+                    } else if op == "sql" {
+                        let opened = match app_held.as_ref() {
+                            Some(_) => Ok(()),
+                            None => sys.app(writer.get().and_then(Option::as_deref).unwrap_or(conn)).and_then(|g| {
+                                g.as_ref().map_or(Ok(()), |c| c.execute_batch("BEGIN IMMEDIATE").map_err(|e| format!("系统自己的数据现在开不了：{e}")))?;
+                                app_held = Some(g);
+                                Ok(())
+                            }),
+                        };
+                        opened.and_then(|()| {
+                            let app = app_held.as_ref().and_then(|g| g.as_ref()).ok_or("系统自己的数据现在开不了。")?;
+                            let a: Value = serde_json::from_str(&args).map_err(|e| e.to_string())?;
+                            app.stop_at(Some(clock.deadline())).map_err(db)?;
+                            let want = crate::appdata::Want::parse(a[2].as_str().unwrap_or("all"));
+                            let out = crate::appdata::sql(app, a[0].as_str().unwrap_or_default(), &a[1], want);
+                            let _ = app.stop_at(None);
+                            out
+                        })
                     } else if op == "notify" {
                         // Written down inside the savepoint: a run that does not count tells nobody.
                         told += 1;
@@ -1113,6 +1140,18 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
     (out.wrote, out.again) = (wrote, again);
     // Kept only when the run ended well and is not a trial.
     let keep = !trial && out.error.is_none() && out.status < 400;
+    // The system's own data first: when it cannot be kept, neither is the rest.
+    if let Some(app) = app_held.as_ref().and_then(|g| g.as_ref()) {
+        let ended = app.execute_batch(if keep && again == Again::No { "COMMIT" } else { "ROLLBACK" });
+        if let (true, Err(e)) = (keep, ended) {
+            whole.rollback();
+            drop(moved.take());
+            out = failed(format!("系统自己的数据没有存下来：{e}"), std::mem::take(&mut out.logs));
+            out.ms = started.elapsed().as_millis() as u64;
+            return out;
+        }
+    }
+    drop(app_held);
     if !keep {
         drop(moved.take());
         whole.rollback();
@@ -1353,7 +1392,7 @@ pub(crate) fn trial(conn: &Connection, sys: &crate::System, a: RunFunction) -> R
         return Err(format!("请求的内容太大：线上最多收 {} KB。", MAX_BODY / 1024));
     }
     let body = body.unwrap_or_else(|| if raw.is_empty() { Value::Null } else { serde_json::from_str(&raw).unwrap_or_else(|_| json!(raw)) });
-    let call = Call { method: method.as_deref().unwrap_or("GET").to_ascii_uppercase(), path: path.to_string(), query, body, member, headers, raw, ip: "127.0.0.1".into(), timer: None, assistant: false };
+    let call = Call { method: method.as_deref().unwrap_or("GET").to_ascii_uppercase(), path: path.to_string(), query, body, member, headers, raw, ip: "127.0.0.1".into(), timer: None, assistant: false, params: Default::default() };
     Ok(done(run(conn, sys, &name, &source, &call, true)))
 }
 

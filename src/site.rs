@@ -12,7 +12,7 @@ use std::io::Read;
 use std::sync::{mpsc, Arc, Mutex};
 
 /// Text extensions a site file may have.
-pub const EXTENSIONS: [&str; 14] = ["html", "css", "js", "mjs", "jsx", "ts", "tsx", "json", "svg", "txt", "md", "xml", "webmanifest", "map"];
+pub const EXTENSIONS: [&str; 15] = ["html", "css", "js", "mjs", "jsx", "ts", "tsx", "json", "svg", "txt", "md", "xml", "webmanifest", "map", "sql"];
 /// Binary extensions: stored as base64, served as bytes.
 pub const BINARY_EXTENSIONS: [&str; 13] = ["png", "jpg", "jpeg", "gif", "webp", "avif", "ico", "woff", "woff2", "ttf", "otf", "mp4", "webm"];
 /// Path prefixes the server's own routes use; `mcp` is reserved as a whole path.
@@ -119,6 +119,13 @@ pub fn check_file(path: &str, content: &str) -> Result<(), String> {
 /// `check_file` with another ceiling for text files: a wrapped project's built scripts often pass 1 MB.
 pub fn check_file_within(path: &str, content: &str, max_text: usize) -> Result<(), String> {
     check_path(path)?;
+    // A system's migrations are the only SQL among its files, and its routes are checked as they are written.
+    if ext(path) == "sql" && !path.starts_with(crate::appdata::MIGRATIONS) {
+        return Err(format!("“{path}”：.sql 文件只能放在 {} 下面，是系统自己数据的迁移。", crate::appdata::MIGRATIONS));
+    }
+    if path == crate::appdata::ROUTES {
+        crate::appdata::parse_routes(content)?;
+    }
     if crate::func::is_fn_path(path) && !matches!(ext(path), "js" | "mjs" | "ts") {
         return Err(format!("站点文件“{path}”不能放在 _fn 文件夹里：那里只放服务器端的函数（.js 或 .ts），页面和样式放在别处。"));
     }

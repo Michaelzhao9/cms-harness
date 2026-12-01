@@ -44,9 +44,29 @@ pub struct System {
     /// The site is in several languages, as the last page drawn found it: a kept page then depends on the
     /// languages a browser asks for (`pages::vary`).
     pub many_langs: AtomicBool,
+    /// Its own data (`appdata`): opened the first time something asks for it.
+    // ponytail: one connection behind a lock for the system's own data, reads included; give it readers like the
+    // system's database when its back end reads a lot at once.
+    app: Mutex<Option<Connection>>,
 }
 
 impl System {
+    /// Its own data (`appdata`), opened (and made) on first use, with every published migration it has not had yet
+    /// applied first (`conn`: this system's own database, where the migrations are files). Held for as long as the
+    /// guard lives: one at a time.
+    // ponytail: migrations are applied when the data is next used after a publish, not at the publish itself, so a
+    // migration that fails says so then (and stops there, undone); try them on a copy at publish when that matters.
+    pub fn app(&self, conn: &Connection) -> Result<std::sync::MutexGuard<'_, Option<Connection>>, String> {
+        let mut held = self.app.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_none() {
+            *held = Some(crate::appdata::open(&self.home, &self.name)?);
+        }
+        if let Some(app) = held.as_ref() {
+            crate::appdata::migrate(conn, app)?;
+        }
+        Ok(held)
+    }
+
     /// The system `name` over `conn`, with its files under `dir`, in the environment whose data folder is `home`.
     pub fn new(name: &str, home: PathBuf, dir: PathBuf, conn: Connection) -> System {
         // One for each core, four at least and eight at most: each is a connection the database keeps open, with a
@@ -67,6 +87,7 @@ impl System {
             fn_turns: Mutex::default(),
             service_waits: Default::default(),
             many_langs: Default::default(),
+            app: Mutex::new(None),
         }
     }
 
