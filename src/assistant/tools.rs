@@ -30,6 +30,9 @@ const DESCRIBE_FOR: Duration = Duration::from_secs(90);
 // its first turn after a publish slow. Write them in the background after a publish if that is felt.
 const AT_ONCE: usize = 4;
 
+/// What is said of a function's read (GET) and of its change (POST); `None` where it is not offered that way.
+type Ways = (Option<String>, Option<String>);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Called with GET, at once, as a trial.
@@ -222,7 +225,7 @@ const DESCRIBE: &str = "你在给一个 AI 助理写说明书。助理替这个�
 
 /// The model's answer read as a description: the JSON it was asked for, or, when it wrote something else, all of
 /// it for both ways.
-fn read_described(text: &str) -> (Option<String>, Option<String>) {
+fn read_described(text: &str) -> Ways {
     let cut = |s: &str| s.trim().chars().take(MAX_SAYS).collect::<String>();
     let found = text.find('{').zip(text.rfind('}')).filter(|(a, b)| a < b).and_then(|(a, b)| serde_json::from_str::<Value>(&text[a..=b]).ok());
     match found {
@@ -238,7 +241,7 @@ fn read_described(text: &str) -> (Option<String>, Option<String>) {
 }
 
 /// A description of one function, written by the surface's model; or why it could not be.
-async fn describe(model: &dyn Model, source: &str) -> Result<(Option<String>, Option<String>), String> {
+async fn describe(model: &dyn Model, source: &str) -> Result<Ways, String> {
     let asked = [Message::user_text(format!("```js\n{source}\n```"))];
     match tokio::time::timeout(DESCRIBE_FOR, model.send(DESCRIBE, &[], &asked)).await {
         Err(_) => Err("写说明超时了。".into()),
@@ -247,7 +250,7 @@ async fn describe(model: &dyn Model, source: &str) -> Result<(Option<String>, Op
     }
 }
 
-fn kept(conn: &Connection, key: &str) -> Option<(Option<String>, Option<String>)> {
+fn kept(conn: &Connection, key: &str) -> Option<Ways> {
     conn.query_row("SELECT read, change FROM assistant_notes WHERE key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten()
 }
 
@@ -257,7 +260,7 @@ fn kept(conn: &Connection, key: &str) -> Option<(Option<String>, Option<String>)
 pub async fn offered(app: &Shared, model: Arc<dyn Model>, surface: &str, listed: &Listed) -> Vec<Offered> {
     use futures_util::StreamExt;
     let (a, keys) = (app.clone(), listed.functions.iter().filter_map(|f| if let Said::Unsaid { key, .. } = &f.said { Some(key.clone()) } else { None }).collect::<Vec<_>>());
-    let had: Vec<Option<(Option<String>, Option<String>)>> = tokio::task::spawn_blocking(move || {
+    let had: Vec<Option<Ways>> = tokio::task::spawn_blocking(move || {
         let conn = a.read();
         keys.iter().map(|k| kept(&conn, k)).collect()
     })
@@ -272,7 +275,7 @@ pub async fn offered(app: &Shared, model: Arc<dyn Model>, surface: &str, listed:
             Said::Own { .. } => None,
         })
         .collect();
-    let written: Vec<(String, Result<(Option<String>, Option<String>), String>)> = futures_util::stream::iter(wanted)
+    let written: Vec<(String, Result<Ways, String>)> = futures_util::stream::iter(wanted)
         .map(|(key, source)| {
             let model = model.clone();
             async move { (key, describe(model.as_ref(), &source).await) }
@@ -283,7 +286,7 @@ pub async fn offered(app: &Shared, model: Arc<dyn Model>, surface: &str, listed:
     // Kept, and the descriptions of this surface's files as they were before let go.
     let (a, s, current) = (app.clone(), surface.to_string(), listed.functions.iter().filter_map(|f| if let Said::Unsaid { key, .. } = &f.said { Some(key.clone()) } else { None }).collect::<Vec<_>>());
     let fresh: Vec<(String, Option<String>, Option<String>)> = written.iter().filter_map(|(key, r)| r.as_ref().ok().map(|(read, change)| (key.clone(), read.clone(), change.clone()))).collect();
-    let notes: Vec<Option<(Option<String>, Option<String>)>> = tokio::task::spawn_blocking(move || {
+    let notes: Vec<Option<Ways>> = tokio::task::spawn_blocking(move || {
         let conn = a.conn();
         for (key, read, change) in &fresh {
             let _ = conn.execute(
