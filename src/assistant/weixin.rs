@@ -132,24 +132,30 @@ pub fn disconnect(app: &Shared, member: i64) -> bool {
     end(app, &app.conn(), member) || signing
 }
 
-/// Where the member's WeChat stands, for the surface's page: `none`; a sign-in under way (`waiting` for the scan
-/// with `qr` to draw and the same drawn plainly as `svg`, `scanned`, `digits` asked on the phone, `failed` with
-/// why); or `connected` since when (`expired` once WeChat no longer takes the sign-in).
+/// Where the member's WeChat stands, for the surface's page. `state` is one of four: `none`, `waiting` (draw `svg`,
+/// or `qr` as a QR code of the page's own), `code` (the phone shows digits: ask for them) or `connected` (`since`
+/// when). `say` is one sentence for the person; `stage` says it finer (`wait`, `scanned`, `digits`, `failed`,
+/// `connected`, `expired`).
 pub fn state(app: &Shared, member: i64) -> Value {
     let owner = Owner::Member(member);
     let signing = signin::shown(app, owner);
     if signing.as_ref().is_some_and(|s| s["stage"] == "done") {
         signin::dismiss(app, owner);
     } else if let Some(s) = signing {
-        let stage = match s["stage"].as_str().unwrap_or_default() {
-            "wait" => "waiting",
-            other => other,
+        let stage = s["stage"].as_str().unwrap_or_default().to_string();
+        let (state, say) = match stage.as_str() {
+            "wait" => ("waiting", "用微信扫这个二维码。".to_string()),
+            "scanned" => ("waiting", "扫好了，请在手机上点确认。".to_string()),
+            "digits" => ("code", "手机上显示了几个数字，请填在这里。".to_string()),
+            _ => ("none", s["note"].as_str().unwrap_or("这次没有连上，请重新开始。").to_string()),
         };
-        return json!({ "state": stage, "qr": s["qr"], "svg": s["svg"], "note": s["note"] });
+        let drawn = state == "waiting";
+        return json!({ "state": state, "stage": stage, "say": say, "since": null, "svg": if drawn { s["svg"].clone() } else { Value::Null }, "qr": if drawn { s["qr"].clone() } else { Value::Null } });
     }
     match of_member(&app.read(), member) {
-        Some(c) => json!({ "state": if c.state == "on" { "connected" } else { "expired" }, "since": crate::query::iso(&c.created_at), "note": c.note }),
-        None => json!({ "state": "none" }),
+        Some(c) if c.state == "on" => json!({ "state": "connected", "stage": "connected", "say": "已经连上微信。", "since": crate::query::iso(&c.created_at), "svg": null, "qr": null }),
+        Some(c) => json!({ "state": "none", "stage": "expired", "say": c.note, "since": null, "svg": null, "qr": null }),
+        None => json!({ "state": "none", "stage": "none", "say": "", "since": null, "svg": null, "qr": null }),
     }
 }
 

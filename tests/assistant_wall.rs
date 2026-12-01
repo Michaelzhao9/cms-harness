@@ -225,7 +225,7 @@ async fn whatever_the_model_asks_for_it_reaches_nothing_beyond_the_wall() {
     let (refused, is_error) = model.last_results().remove(0);
     assert!(is_error && refused.contains("只有管理员能上架") && refused.contains("403"), "{refused}");
     assert_eq!((&after["pending"], stock(&app, three_body)), (&json!(null), (2, 0)), "nothing was asked of the person and nothing changed");
-    assert_eq!(after["messages"].as_array().unwrap().last().unwrap(), &json!({ "role": "assistant", "text": "这里只能看书架和借书；上架要管理员。" }));
+    assert_eq!(after["messages"].as_array().unwrap().last().unwrap(), &json!({ "role": "assistant", "text": "这里只能看书架和借书；上架要管理员。", "html": "<p>这里只能看书架和借书；上架要管理员。</p>" }));
     let files: i64 = app.conn().query_row("SELECT count(*) FROM site_files WHERE path = 'shelf/x.html'", [], |r| r.get(0)).unwrap();
     assert_eq!(files, 0);
 

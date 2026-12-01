@@ -498,15 +498,31 @@ pub fn stop(app: &Shared, key: &str) -> bool {
     running && app.assistant.update(key, id, |c| c.stopped = true)
 }
 
-/// What the member's page reads of a conversation: whether a turn runs, the lines so far, the reply arriving,
-/// and the change that waits for them, with the call itself.
+/// What the member's page reads of a conversation: whether a turn runs, what was said (each reply also as `html`,
+/// `render::reply_html` of its text, so a page never parses Markdown), each function called (`steps`, with how many
+/// messages came before it), the reply arriving, and the change that waits for them, with the call itself.
 pub fn view(app: &Shared, key: &str) -> Value {
     let c = app.assistant.get(key);
+    let (mut messages, mut steps) = (vec![], vec![]);
+    for entry in &c.log {
+        let mut v = json!(entry);
+        match entry {
+            Entry::Step { .. } => {
+                v["after"] = json!(messages.len());
+                steps.push(v);
+            }
+            Entry::Assistant { text } => {
+                v["html"] = json!(crate::render::reply_html(text));
+                messages.push(v);
+            }
+            Entry::User { .. } => messages.push(v),
+        }
+    }
     let pending = c.pending.as_ref().map(|p| {
         json!({ "id": p.id, "summary": p.summary, "function": p.function, "path": p.path, "method": "POST", "body": p.body, "would": p.would,
             "expires_in": PENDING_FOR.saturating_sub(p.since.elapsed()).as_secs() })
     });
-    json!({ "on": true, "id": format!("{}-{}", c.id, c.revision), "busy": c.running, "messages": c.log, "streaming": c.streaming, "error": c.error, "pending": pending })
+    json!({ "on": true, "id": format!("{}-{}", c.id, c.revision), "busy": c.running, "messages": messages, "steps": steps, "streaming": c.streaming, "error": c.error, "pending": pending })
 }
 
 // ---------- the turn ----------
@@ -649,7 +665,8 @@ async fn run(app: Shared, who: Who, id: u64, model: Arc<dyn Model>) {
                 continue;
             }
             calls += 1;
-            let function = offered.function.clone();
+            // Named as the surface's page shows it to the person: the function's file, `shelf/_fn/books`.
+            let function = offered.path.trim_start_matches('/').to_string();
             match offered.kind {
                 tools::Kind::Read => {
                     // A read runs as a trial: whatever the function tries to write is not kept, whatever it or its

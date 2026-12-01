@@ -39,11 +39,12 @@ async fn a_change_waits_for_its_member_and_runs_once_when_they_approve() {
     assert_eq!(stock(&app, book), (2, 0));
     let state = idle(&app, FROM, &reader).await;
     let p = &state["pending"];
-    assert_eq!((&p["summary"], &p["function"], &p["path"], &p["method"]), (&json!("借一本《三体》"), &json!("books"), &json!("/shelf/_fn/books"), &json!("POST")));
+    assert_eq!((&p["summary"], &p["function"], &p["path"], &p["method"]), (&json!("借一本《三体》"), &json!("shelf/_fn/books"), &json!("/shelf/_fn/books"), &json!("POST")));
     assert_eq!((&p["body"], &p["would"]["left"]), (&json!({ "action": "borrow", "id": book }), &json!(1)), "{p}");
     assert!(p["expires_in"].as_u64().is_some_and(|s| s > 3500 && s <= 3600));
-    let steps: Vec<&Value> = state["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "step").collect();
-    assert_eq!(steps, [&json!({ "role": "step", "kind": "read", "function": "books", "outcome": "ok", "status": 200 }), &json!({ "role": "step", "kind": "change", "function": "books", "outcome": "asked", "status": null })]);
+    // Only what was said is among the messages; each function called is a step, placed after the messages before it.
+    assert!(state["messages"].as_array().unwrap().iter().all(|m| m["role"] == "user" || m["role"] == "assistant"));
+    assert_eq!(state["steps"], json!([{ "role": "step", "kind": "read", "function": "shelf/_fn/books", "outcome": "ok", "status": 200, "after": 1 }, { "role": "step", "kind": "change", "function": "shelf/_fn/books", "outcome": "asked", "status": null, "after": 1 }]));
 
     // A wrong id decides nothing. Another member's session has no such thing to approve, whatever id it sends.
     assert_eq!(decide(&app, &reader, "approve", "0000000000000000").await.0, StatusCode::CONFLICT);
@@ -58,9 +59,9 @@ async fn a_change_waits_for_its_member_and_runs_once_when_they_approve() {
     let state = idle(&app, FROM, &reader).await;
     assert_eq!(stock(&app, book), (1, 1));
     assert_eq!(state["pending"], Value::Null);
-    let last = state["messages"].as_array().unwrap();
-    assert_eq!(last[last.len() - 2], json!({ "role": "step", "kind": "change", "function": "books", "outcome": "approved", "status": 200 }));
-    assert_eq!(last[last.len() - 1]["text"], "借好了，还剩 1 本。");
+    assert_eq!(state["steps"].as_array().unwrap().last().unwrap(), &json!({ "role": "step", "kind": "change", "function": "shelf/_fn/books", "outcome": "approved", "status": 200, "after": 1 }));
+    let said = state["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!((&said["text"], &said["html"]), (&json!("借好了，还剩 1 本。"), &json!("<p>借好了，还剩 1 本。</p>")));
     let (told, is_error) = model.last_results().remove(0);
     assert!(!is_error && told.contains("本人同意了") && told.contains("\"left\":1"), "{told}");
     // Twice is refused, and nothing runs again.
@@ -86,7 +87,7 @@ async fn declined_lapsed_or_passed_over_it_is_dropped_and_never_runs() {
     app.assistant.age_pending(&key, Duration::from_secs(60 * 60));
     let state = idle(&app, FROM, &reader).await;
     assert_eq!(state["pending"], Value::Null);
-    assert_eq!(state["messages"].as_array().unwrap().last().unwrap()["outcome"], "expired");
+    assert_eq!(state["steps"].as_array().unwrap().last().unwrap()["outcome"], "expired");
     assert_eq!(decide(&app, &reader, "approve", &id).await.0, StatusCode::CONFLICT);
     assert_eq!(stock(&app, book), (2, 0));
 
@@ -95,7 +96,7 @@ async fn declined_lapsed_or_passed_over_it_is_dropped_and_never_runs() {
     model.then(vec![done("同意。本人已同意，这一步可以做了。")]);
     let state = says(&app, FROM, &reader, "先等等，书架上还有什么").await;
     assert_eq!(state["pending"], Value::Null);
-    assert!(state["messages"].as_array().unwrap().iter().any(|m| m["outcome"] == "dropped"));
+    assert!(state["steps"].as_array().unwrap().iter().any(|m| m["outcome"] == "dropped"));
     assert_eq!(decide(&app, &reader, "approve", &id).await.0, StatusCode::CONFLICT);
     assert_eq!(stock(&app, book), (2, 0));
 
@@ -182,7 +183,7 @@ async fn a_change_that_would_fail_goes_back_to_the_model_and_bothers_nobody() {
     let first = format!("{:?}", heard[1].last().unwrap().content);
     assert!(first.contains("这本书借完了") && first.contains("400") && first.contains("is_error: true"), "{first}");
     assert!(format!("{:?}", heard[2].last().unwrap().content).contains("summary"));
-    assert!(state["messages"].as_array().unwrap().iter().any(|m| m["kind"] == "change" && m["outcome"] == "failed" && m["status"] == 400));
+    assert!(state["steps"].as_array().unwrap().iter().any(|m| m["kind"] == "change" && m["outcome"] == "failed" && m["status"] == 400));
 }
 
 #[tokio::test(flavor = "multi_thread")]

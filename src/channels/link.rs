@@ -609,7 +609,8 @@ impl Wire for OfAdmin {
 /// Sends a message's answers to the person in WeChat. True when the sign-in turned out to be over.
 async fn weixin_says<W: Wire>(app: &Shared, wire: &W, account: &weixin::Account, to: &str, context: &str, replies: Vec<Outgoing>) -> bool {
     for reply in replies {
-        for piece in super::split(&reply.text, weixin::MAX_TEXT) {
+        // WeChat shows no Markdown: the marks are made into plain text that reads well (`render::reply_plain`).
+        for piece in super::split(&crate::render::reply_plain(&reply.text), weixin::MAX_TEXT) {
             if let Err(fault) = weixin::send(account, to, context, &piece).await {
                 return wire.failed(app, &fault);
             }

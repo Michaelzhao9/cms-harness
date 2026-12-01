@@ -108,16 +108,16 @@ async fn a_member_connects_their_own_wechat_says_is_asked_and_approves_there() {
     };
 
     // Nothing yet; nobody without a session of this surface starts one.
-    assert_eq!(wx("GET", reader.clone(), None).await, (StatusCode::OK, json!({ "state": "none" })));
+    assert_eq!(wx("GET", reader.clone(), None).await, (StatusCode::OK, json!({ "state": "none", "stage": "none", "say": "", "since": null, "svg": null, "qr": null })));
     assert_eq!(ask(&app, Request::post("/api/v1/assistant/weixin"), "/shelf/", None, None).await.0, StatusCode::UNAUTHORIZED);
     // They start: the surface is told what to draw, and where the scan stands as it goes.
     s.lock().unwrap().statuses = vec![json!({ "status": "wait" }), json!({ "status": "need_verifycode" })];
     let (status, begun) = wx("POST", reader.clone(), None).await;
     assert_eq!((status, &begun["state"], &begun["qr"]), (StatusCode::OK, &json!("waiting"), &json!("https://liteapp.weixin.qq.com/q/1")), "{begun}");
-    assert!(begun["svg"].as_str().unwrap().starts_with("<svg"));
-    until("the phone asks for digits", async || wx("GET", reader.clone(), None).await.1["state"] == "digits").await;
+    assert!(begun["svg"].as_str().unwrap().starts_with("<svg") && begun["say"].as_str().unwrap().contains("扫"));
+    until("the phone asks for digits", async || wx("GET", reader.clone(), None).await.1["state"] == "code").await;
     // Another member's state is their own.
-    assert_eq!(wx("GET", keeper.clone(), None).await.1, json!({ "state": "none" }));
+    assert_eq!(wx("GET", keeper.clone(), None).await.1, json!({ "state": "none", "stage": "none", "say": "", "since": null, "svg": null, "qr": null }));
     assert_eq!(wx("POST", keeper.clone(), Some(json!({ "digits": "2468" }))).await.0, StatusCode::CONFLICT, "they have no sign-in under way");
     // The digits go on, and the phone confirms: connected, as this member's, the bot's token sealed.
     s.lock().unwrap().statuses = vec![json!({ "status": "confirmed", "bot_token": "bot-token-1", "ilink_bot_id": "shelf@im.bot", "baseurl": format!("{base}/"), "ilink_user_id": "xiaoli@im.wechat" })];
@@ -151,7 +151,8 @@ async fn a_member_connects_their_own_wechat_says_is_asked_and_approves_there() {
     until("it is done and said", async || sent(&s).iter().any(|(_, text)| text == "借好了，还剩 1 本。")).await;
     assert_eq!(stock(&app, book), (1, 1));
     // With nothing waiting, the same word is a word for the assistant.
-    model.then(vec![done("现在没有等你同意的事。")]);
+    // (Said with Markdown marks: WeChat gets the words, without the marks.)
+    model.then(vec![done("**现在**没有等你同意的事。")]);
     says_in_wechat(&s, "m4", "xiaoli@im.wechat", "同意");
     until("it is only a word now", async || sent(&s).iter().any(|(_, text)| text == "现在没有等你同意的事。")).await;
     assert_eq!(stock(&app, book), (1, 1));
@@ -167,7 +168,7 @@ async fn a_member_connects_their_own_wechat_says_is_asked_and_approves_there() {
     s.lock().unwrap().statuses = vec![json!({ "status": "wait" })];
     assert_eq!(wx("POST", keeper.clone(), None).await.1["state"], "waiting");
     assert_eq!(wx("DELETE", keeper.clone(), None).await.1, json!({ "ok": true, "disconnected": true }));
-    assert_eq!(wx("GET", keeper.clone(), None).await.1, json!({ "state": "none" }));
+    assert_eq!(wx("GET", keeper.clone(), None).await.1, json!({ "state": "none", "stage": "none", "say": "", "since": null, "svg": null, "qr": null }));
 
     // The member is turned off: the connection ends, and what the account writes then is answered by nobody.
     ok(&app, &builder(), "set_member_status", json!({ "id": reader_id, "status": "disabled", "note": "n" }));
@@ -180,4 +181,12 @@ async fn a_member_connects_their_own_wechat_says_is_asked_and_approves_there() {
     // The admin's connection was never touched by any of it.
     assert_eq!(rows(&app, "connections"), 1);
     assert!(link::get(&app.conn(), admins).is_some_and(|c| c.admin_id == 1 && c.peer == "5" && c.state == "on"));
+
+    // An admin's own WeChat gets the back office's assistant's Markdown as plain text too.
+    let chat = Scripted::new(vec![done("## 改好了\n**首页标题**已经改短，`草稿`还没发布。")]);
+    app.set_model(chat);
+    let boss = link::create(&app.conn(), link::Kind::Weixin, 1, "boss@im.wechat", &json!({ "token": "bot-token-2", "bot_id": "admin@im.bot", "base_url": base, "cursor": "" })).unwrap();
+    link::start(&app, boss);
+    says_in_wechat(&s, "a1", "boss@im.wechat", "把首页标题改短");
+    until("the admin is answered in plain text", async || sent(&s).iter().any(|(to, text)| to == "boss@im.wechat" && text == "【改好了】\n首页标题已经改短，草稿还没发布。")).await;
 }

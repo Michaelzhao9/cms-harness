@@ -162,6 +162,17 @@ async fn saving_checks_the_three_with_one_request_and_never_shows_the_key() {
     assert_eq!(seen.lock().unwrap().last().unwrap().0, "", "another address is not sent the key kept for this one");
     assert!(seen.lock().unwrap().iter().all(|(_, body)| !body.to_string().contains(KEY)), "the key is in no message");
 
+    // An admin who has only some surfaces gives a public https address: nothing is asked of this machine or its
+    // network for them, and nothing is kept.
+    let keeper = account(&app, "keeper@test", "builder", Some(&["shelf"])).await;
+    let before = seen.lock().unwrap().len();
+    for address in [base.as_str(), &base.replace("http://", "https://"), "https://localhost/v1", "https://10.0.0.8/v1", "https://[::1]/v1"] {
+        let (status, _, refused) = post_form(&app, at, Some(&keeper), &[("base_url", address), ("model", "shelf-model"), ("key", KEY)]).await;
+        assert!(status == StatusCode::BAD_REQUEST && refused.contains("在公网上的地址"), "{address}: {status}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), before, "no request went out");
+    assert!(row(&app, "shelf").unwrap().starts_with(&base), "what was saved stays");
+
     // Empty turns it off.
     let (status, headers, _) = post_form(&app, at, Some(&top), &[("base_url", ""), ("model", ""), ("key", "")]).await;
     assert_eq!((status, headers["location"].to_str().unwrap()), (StatusCode::SEE_OTHER, "/admin/e/shelf/assistant?saved=off"));

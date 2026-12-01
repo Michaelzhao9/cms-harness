@@ -224,6 +224,35 @@ pub async fn weixin_end(State(app): State<Shared>, visitor: Seen, headers: Heade
 
 // ---------- the back office's page ----------
 
+const NOT_PUBLIC: &str = "接口地址要是 https:// 开头、在公网上的地址。";
+
+/// Whether an address is a public one: https, and every address its name has is on the internet (not this machine,
+/// not a private, shared or link-local network).
+// ponytail: the name is looked up here and again when the request goes out, so a name that changes its answer in
+// between is not caught; connect to the address checked here if that is ever a concern.
+async fn public_only(base_url: &str) -> Result<(), String> {
+    use std::net::IpAddr;
+    fn public(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v) => {
+                let o = v.octets();
+                !(v.is_loopback() || v.is_private() || v.is_link_local() || v.is_unspecified() || v.is_broadcast() || v.is_documentation() || o[0] == 0 || (o[0] == 100 && (o[1] & 0xc0) == 64))
+            }
+            IpAddr::V6(v) => {
+                let s = v.segments()[0];
+                !(v.is_loopback() || v.is_unspecified() || (s & 0xfe00) == 0xfc00 || (s & 0xffc0) == 0xfe80) && v.to_ipv4_mapped().is_none_or(|m| public(IpAddr::V4(m)))
+            }
+        }
+    }
+    let url = reqwest::Url::parse(base_url).map_err(|_| NOT_PUBLIC.to_string())?;
+    let host = url.host_str().filter(|_| url.scheme() == "https").ok_or(NOT_PUBLIC)?.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_lowercase();
+    let found: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), url.port_or_known_default().unwrap_or(443))).await.map_err(|_| format!("找不到 {host} 这个地址：请检查接口地址。"))?.collect();
+    if found.is_empty() || found.iter().any(|a| !public(a.ip())) {
+        return Err(NOT_PUBLIC.into());
+    }
+    Ok(())
+}
+
 const NO_PAGE: &str = "没有这个页面。";
 
 /// Where the page is: the site's at `/admin/assistant`, a surface's under its name.
@@ -339,6 +368,15 @@ async fn saving(app: Shared, user: AdminUser, end: String, req: Request) -> Resp
         Ok(Err(out)) => return out.into_response(),
         Err(e) => return content::internal(e.to_string()).into_response(),
     };
+    // An admin who has only some surfaces is not one who sets the environment's own model: the address they give
+    // is a public https one, so that this page is no way to ask the server's own network something and read the
+    // answer. Whoever has the whole environment may point it anywhere, a model on this machine included.
+    if user.ends.is_some() {
+        if let Err(why) = public_only(&settings.base_url).await {
+            let t = typed();
+            return blocking(move || page(&app, &user, &end, Some(why), t, "")).await;
+        }
+    }
     // One small request with the three: what is wrong is said, and nothing is kept.
     let checked = assistant::check(&settings, &app.data_dir).await;
     let t = typed();
