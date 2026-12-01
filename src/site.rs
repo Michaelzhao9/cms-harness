@@ -977,18 +977,25 @@ fn environment(asker: Asker, last: LastRead, mode: Mode) -> Environment<'static>
         let recs = a.records(Ask::Records { collection: name, filter: Value::Null, sort: None, limit: 1, offset: 0, id: Some(id) })?;
         Ok(recs.into_iter().next().map_or(minijinja::Value::from(()), |r| to_template(r, &l)))
     });
+    // A value that is nothing (a field nobody filled in) prints nothing: the engine's own word for it is "None",
+    // which no page means to show.
+    fn print(out: &mut minijinja::Output, state: &minijinja::State, value: &minijinja::Value) -> Result<(), minijinja::Error> {
+        if value.is_none() { Ok(()) } else { minijinja::escape_formatter(out, state, value) }
+    }
     if mode == Mode::Preview {
         env.set_formatter(move |out, state, value| {
             let mark = last.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|(v, _)| v == value).map(|(_, n)| n);
             if let Some(n) = mark {
                 out.write_str(&format!("{VAL_OPEN}{n}{VAL_MID}"))?;
             }
-            minijinja::escape_formatter(out, state, value)?;
+            print(out, state, value)?;
             if mark.is_some() {
                 out.write_str(&VAL_CLOSE.to_string())?;
             }
             Ok(())
         });
+    } else {
+        env.set_formatter(print);
     }
     env
 }

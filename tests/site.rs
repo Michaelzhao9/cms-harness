@@ -418,6 +418,23 @@ async fn a_foreign_or_expired_preview_token_gets_nothing() {
 }
 
 #[tokio::test]
+async fn a_field_left_empty_prints_nothing() {
+    let app = app();
+    news(&app);
+    ok(&app, &builder(), "update_collection", json!({ "name": "news", "public_read": true, "note": "公开" }));
+    let id = record(&app, "news", json!({ "title": "只有标题" }));
+    write(&app, "index.html", &format!("<!doctype html><html><head><title>t</title></head><body><b>{{{{ record('news', {id}).title }}}}</b><i>{{{{ record('news', {id}).body }}}}</i></body></html>"));
+    publish_all(&app);
+    // Not the engine's own word for nothing ("None"), live or in the preview.
+    let (_, _, live) = page(&app, "/", &[]).await;
+    assert!(live.contains("<b>只有标题</b><i></i>"), "{live}");
+    let (cookie, _) = admin_session(&app, "builder").await;
+    let base = preview_base(&app, &cookie).await;
+    let (_, _, draft) = page(&app, &format!("{base}/"), &[]).await;
+    assert!(!draft.contains("None"), "{draft}");
+}
+
+#[tokio::test]
 async fn changed_values_are_marked_in_preview_without_changing_template_logic() {
     let app = app();
     news(&app);
