@@ -293,7 +293,6 @@ html:not(.js) .chat-floating .chat.has-log .log { display: flex; max-height: 40v
 .mini .pill { display: none; align-items: center; gap: 8px; height: 36px; padding: 0 16px; border-radius: 999px; white-space: nowrap; font-size: 13px; font-weight: 500;
   background: linear-gradient(180deg, rgba(255, 255, 255, .62), rgba(255, 255, 255, .46)); backdrop-filter: blur(22px) saturate(1.8); box-shadow: 0 0 0 1px rgba(16, 16, 24, .08), 0 12px 28px -14px rgba(16, 16, 24, .3); }
 .busy .mini .pill { display: flex; }
-.mini .pill .label { animation: hcpulse 1.6s ease-in-out infinite; }
 .mini .pill .step { color: var(--muted); font-weight: 400; }
 
 /* Toasts: what a finished turn changed, a publish. */
@@ -764,7 +763,7 @@ body.signin { background: #efeff1; }
   box-shadow: 0 0 0 5px #fff, 0 6px 14px -4px rgba(16, 16, 24, .3); animation: art-dot .6s cubic-bezier(.3, 1.5, .5, 1) .95s both; }
 .art-line { font-size: 22px; line-height: 1.35; font-weight: 600; letter-spacing: -.02em; text-align: center; color: var(--ink); text-wrap: balance; }
 @keyframes art-in { from { opacity: 0; transform: translateY(28px); filter: blur(8px); } to { opacity: 1; transform: none; filter: none; } }
-@keyframes art-dot { from { transform: scale(0); } to { transform: scale(1); } }
+@keyframes art-dot { from { opacity: 0; transform: scale(.5); } to { transform: scale(1); } }
 @media (prefers-reduced-motion: reduce) { .art-draft, .art-dot { animation: none; } }
 @media (max-width: 900px) { .signin-grid { grid-template-columns: 1fr; padding: 0; } .signin-art { display: none; }
   .signin-form { border-radius: 0; box-shadow: none; padding: 20px 20px 24px; min-height: 100vh; } .signin-head h1 { font-size: 26px; } }
@@ -859,31 +858,58 @@ body.signin { background: #efeff1; }
 .tr-source { display: block; margin: 2px 0 6px; color: var(--muted); }
 .translation .ask-ai { margin-top: 6px; }
 
-/* ---- motion: the chat's sizes, the nav and page changes morph instead of jumping ---- */
-@view-transition { navigation: auto; }
+/* ---- motion: the chat's sizes and the sidebar's fold morph instead of jumping ----
+   One motion, one pace (--vt) and one curve for everything that moves with it: the sidebar's edge, the chat and
+   the work area travel together. Going from page to page is not one of them: that is immediate. admin.js runs
+   these and marks the page while one does (`vt-nav`: the sidebar folds; `vt-chat`: the chat changes size). */
+:root { --vt: .24s; }
 .nav { view-transition-name: nav; }
 .chat { view-transition-name: chat; }
 .main { view-transition-name: main; }
 .pen { view-transition-name: pen; }
-::view-transition-group(*) { animation-duration: .26s; animation-timing-function: var(--ease-drawer); }
-::view-transition-old(chat), ::view-transition-new(chat) { height: 100%; object-fit: cover; }
-.pen-tools:not([hidden]) { animation: hc-rise .22s var(--ease); transform-origin: right center; }
+.frames { view-transition-name: stage; }
+::view-transition-group(*) { animation-duration: var(--vt); animation-timing-function: var(--ease-drawer); }
+/* What only moves is not redrawn: the chat beside a folding sidebar, the sidebar beside a chat that changes
+   size, are there as they are, with no picture of before fading over them. */
+::view-transition-old(chat), ::view-transition-old(nav) { display: none; }
+::view-transition-new(chat), ::view-transition-new(nav) { animation: none; width: 100%; height: 100%; object-fit: none; object-position: left top; }
+::view-transition-group(chat), ::view-transition-group(nav) { overflow: clip; }
+/* The chat changing size (`vt-chat`, admin.js) keeps its composer in view while its box changes: the column folds
+   down into the bar, the bar into the round button, and back. The old picture leaves quickly, the new one
+   follows; neither is stretched. */
+.vt-chat::view-transition-old(chat), .vt-chat::view-transition-new(chat) { display: block; object-position: center bottom; mix-blend-mode: normal; }
+.vt-chat::view-transition-old(chat) { animation: hc-vt-out calc(var(--vt) * .45) ease both; }
+.vt-chat::view-transition-new(chat) { animation: hc-vt-in calc(var(--vt) * .6) ease calc(var(--vt) * .25) both; }
+/* The sidebar folding narrow or opening (`vt-nav`): its edge travels over its words, and the rail's icons and
+   the full list change places under it. */
+.vt-nav::view-transition-old(nav) { display: block; width: 100%; height: 100%; object-fit: none; object-position: left top; animation: hc-vt-out calc(var(--vt) * .6) ease both; }
+.vt-nav::view-transition-new(nav) { animation: hc-vt-in calc(var(--vt) * .6) ease both; }
+@keyframes hc-vt-out { to { opacity: 0; } }
+@keyframes hc-vt-in { from { opacity: 0; } }
+.pen-tools:not([hidden]) { animation: hc-from-right .18s var(--ease); transform-origin: right center; }
 .cbar:not([hidden]) { animation: hc-rise .16s var(--ease); transform-origin: left bottom; }
-.cpop { animation: hc-rise .14s var(--ease); transform-origin: left top; }
+.cpop { animation: hc-drop .16s var(--ease); transform-origin: left top; }
 @keyframes hc-rise { from { opacity: 0; transform: translateY(6px) scale(.97); } }
+@keyframes hc-drop { from { opacity: 0; transform: translateY(-4px) scale(.97); } }
+@keyframes hc-from-right { from { opacity: 0; transform: translateX(8px) scale(.97); } }
 @media (prefers-reduced-motion: reduce) {
   ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
   .pen-tools, .cbar, .cpop { animation: none !important; }
 }
-/* The work area changes size, not content: no ghost of the old page while it moves. */
-::view-transition-old(main) { display: none; }
-/* The sidebar is the same sidebar on the next page: it is there at once, as it is, with no picture of the old one
-   fading into it. What changed in it folds (admin.js); when its width changes it is uncovered, not stretched. */
-::view-transition-group(nav) { overflow: clip; }
-::view-transition-old(nav) { display: none; }
-::view-transition-new(nav) { animation: none; width: 100%; height: 100%; object-fit: none; object-position: left top; }
-::view-transition-group(main) { overflow: clip; }
-::view-transition-new(main) { animation: none; width: 100%; height: 100%; object-fit: none; object-position: left top; }
+/* The work area is pushed, not stretched: the page as it was keeps its left edge on what moves it and travels
+   whole, then gives way to the page as it is, which has waited under it. */
+::view-transition-group(main) { overflow: clip; border-radius: 14px; }
+::view-transition-old(main), ::view-transition-new(main) { width: 100%; height: 100%; object-fit: none; object-position: left top; mix-blend-mode: normal; }
+::view-transition-old(main) { z-index: 1; animation: hc-vt-out calc(var(--vt) * .4) ease calc(var(--vt) * .6) both; }
+::view-transition-new(main) { animation: none; }
+/* The preview inside it is a picture of the site at the width of its pane: it grows and shrinks with the pane
+   as one picture (the old one and the new one agree at every size between). A tablet's or a phone's preview
+   keeps its real width in the middle instead. */
+::view-transition-group(stage) { overflow: clip; }
+::view-transition-old(stage), ::view-transition-new(stage) { height: auto; mix-blend-mode: normal; }
+::view-transition-old(stage) { animation: none; }
+::view-transition-new(stage) { animation: hc-vt-in calc(var(--vt) * .5) ease both; }
+:root:has(.stage:is(.w-tablet, .w-mobile, .v-split))::view-transition-old(stage), :root:has(.stage:is(.w-tablet, .w-mobile, .v-split))::view-transition-new(stage) { width: 100%; height: 100%; object-fit: none; object-position: center top; }
 
 /* Content the site does not show yet: quieter in the nav, explained on its page. */
 .nav .item.unused .label { color: var(--muted); }
@@ -1004,15 +1030,17 @@ body.signin { background: #efeff1; }
    Hover says "this can be pressed", a press gives a little, the keyboard's ring is one ink line, and what is
    chosen is ink. One pace for all of it (--fast), so nothing feels quicker or slower than its neighbour. */
 :root { --fast: .14s; --ring: 0 0 0 3px rgba(0, 0, 0, .08); }
-:is(.btn, .btn2, .ib, .txt, .tagpick, .radio, .tabs a, .nav .item, .nav .sub, .menu .pop a, .set > summary, .swatch, .seg button) {
-  transition: background-color var(--fast) ease, color var(--fast) ease, border-color var(--fast) ease, box-shadow var(--fast) ease, transform var(--fast) ease; }
+:is(.btn, .btn2, .ib, .txt, .tagpick, .radio, .tabs a, .menu .pop a, .set > summary, .swatch, .seg button) {
+  transition: background-color var(--fast) ease, color var(--fast) ease, border-color var(--fast) ease, box-shadow var(--fast) ease, transform var(--fast) var(--ease); }
+/* The glass buttons and the tools of the element bar give under the hand like every other button. */
+:is(.pen-btn, .pt, .mini-btn, .cb:not(.size), .hand-undo, .cpop button) { transition: background-color var(--fast) ease, transform var(--fast) var(--ease); }
 .btn:hover { background: #2c2c30; }
-.btn:active { background: #000; box-shadow: inset 0 1px 2px rgba(0, 0, 0, .5); transform: translateY(1px); }
+.btn:active { background: #000; box-shadow: inset 0 1px 2px rgba(0, 0, 0, .5); }
 .btn.danger:hover { background: color-mix(in srgb, var(--bad) 86%, #000); }
 .btn2:hover { background: var(--tint); }
-.btn2:active { background: #ececf0; box-shadow: inset 0 0 0 1px var(--rule); transform: translateY(1px); }
+.btn2:active { background: #ececf0; box-shadow: inset 0 0 0 1px var(--rule); }
 .ib:hover { background: rgba(0, 0, 0, .05); }
-:is(.btn, .btn2, .ib, .tagpick, .swatch):active { transform: scale(.97); }
+:is(.btn, .btn2, .ib, .tagpick, .swatch, .pen-btn, .pt, .mini-btn, .cb:not(.size), .hand-undo, .cpop button):active { transform: scale(.97); }
 .txt { text-underline-offset: 3px; }
 .txt:hover { text-decoration: underline; text-decoration-color: var(--rule); }
 .nav :is(.item, .sub):not([aria-current='page']):hover { background: rgba(0, 0, 0, .04); }
@@ -1052,7 +1080,7 @@ input[type='file']::file-selector-button { height: 32px; margin-right: 10px; pad
 input[type='file']::file-selector-button:hover { border-color: var(--ink-3); background: rgba(0, 0, 0, .03); }
 
 /* Lists: the row under the pointer is told apart, and the one being edited stays so. */
-.table tbody tr { transition: background-color var(--fast) ease; }
+
 .table tbody tr.row:hover { background: rgba(0, 0, 0, .022); }
 .table tbody tr.row.on:hover { background: var(--panel); }
 .note { border-radius: 10px; padding: 11px 14px; line-height: 1.55; }
@@ -1075,12 +1103,20 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
     .shell details:not(.menu)[open]::details-content { block-size: auto; }
   }
   .menu[open] > .pop { animation: pop-in .16s var(--ease); }
+  @supports selector(::details-content) {
+    .menu::details-content { opacity: 0; pointer-events: none; transition: opacity .1s ease, content-visibility .1s allow-discrete; }
+    .menu[open]::details-content { opacity: 1; pointer-events: auto; transition-duration: 0s; }
+  }
+  /* The conversation above the floating bar comes up out of the bar. */
+  .chat-floating .chat.open :is(.log, .chat-bar) { transition: opacity .16s ease, translate .2s var(--ease); }
+  @starting-style { .chat-floating .chat.open :is(.log, .chat-bar) { opacity: 0; translate: 0 8px; } }
 }
 /* The room around the menu is for its shadow, which the clip would otherwise cut. */
 @keyframes pop-in { from { clip-path: inset(-40px -40px 100% -40px); } to { clip-path: inset(-40px); } }
 @media (prefers-reduced-motion: reduce) {
   :is(.btn, .btn2, .ib, .txt, .tagpick, .radio, .tabs a, .nav .item, .nav .sub, .menu .pop a, .set > summary, .swatch, .seg button, .in, input, .table tbody tr) { transition: none; }
-  :is(.btn, .btn2, .ib, .tagpick, .swatch, input):active { transform: none; }
+  :is(.btn, .btn2, .ib, .tagpick, .swatch, input, .pen-btn, .pt, .mini-btn, .cb, .hand-undo, .cpop button, .halt, .send):active { transform: none; }
+  .nav summary > .icon, .steps summary .icon, .navburger .icon { transition: none; }
 }
 
 /* ---- lists of content ---- */
@@ -1193,9 +1229,9 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
    While a turn runs, the send button is a ring that turns around a small square: a press stops the turn. What is
    being done is said in one quiet line above the box; the ring is the only thing that moves. */
 .halt { position: relative; flex: none; width: 30px; height: 30px; display: none; align-items: center; justify-content: center; border-radius: 999px; background: rgba(0, 0, 0, .06); color: var(--ink);
-  transition: background-color var(--fast) ease, transform var(--fast) ease; }
+  transition: background-color var(--fast) ease, transform var(--fast) var(--ease); }
 .halt:hover { background: rgba(0, 0, 0, .1); }
-.halt:active { transform: scale(.94); }
+.halt:active { transform: scale(.96); }
 .halt .halo { position: absolute; inset: 0; border-radius: 999px; border: 2px solid transparent; border-top-color: var(--ink); border-right-color: var(--ink); animation: hc-turn .8s linear infinite; }
 @keyframes hc-turn { to { transform: rotate(360deg); } }
 .busy .composer .halt { display: flex; }
@@ -1209,9 +1245,9 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
 .chat-floating.busy .status :is(.spin, .stop) { display: none; }
 .chat-floating.busy .composer .input { flex: 0 0 auto; }
 .composer textarea { max-height: 168px; overflow-y: auto; }
-.send { transition: background-color var(--fast) ease, transform var(--fast) ease, opacity var(--fast) ease; }
+.send { transition: background-color var(--fast) ease, transform var(--fast) var(--ease), opacity var(--fast) ease; }
 .send:not(:disabled):hover { background: #000; }
-.send:not(:disabled):active { transform: scale(.94); }
+.send:not(:disabled):active { transform: scale(.96); }
 @media (prefers-reduced-motion: reduce) { .halt .halo { animation-duration: 2.4s; } }
 /* What a reply is made of: a heading, code kept as typed, a link, a quotation, a rule. */
 .reply .h { font-size: 14px; font-weight: 500; color: var(--ink); margin-top: 4px; }
@@ -1276,17 +1312,20 @@ html:not(.js) .js-only.copy { display: none; }
 @media (hover: none) { .who .attr-edit:not([open]) > summary .txt { opacity: 1; } }
 
 /* ---- motion: what arrives settles in; nothing moves for its own sake ----
-   A page's content comes in once as the page opens (a short rise, no blur); a note slides in from where it sits.
+   A note settles in from where it sits, a toast comes up and leaves the way it came (admin.js); a page itself
+   is there at once.
    All of it at one gentle ease, and none of it for people who asked for less. */
 @media (prefers-reduced-motion: no-preference) {
   .toast { animation: hc-note-in .28s var(--ease) both; }
   .note { animation: hc-settle .2s var(--ease) both; }
+  /* (Not inside the conversation, which is drawn again as the answer comes: it would start over each time.) */
+  [data-log] .note { animation: none; }
   /* On a phone the nav folds down from its bar and back up: its rows stay until it has closed over them. */
   @media (max-width: 860px) {
     @supports (interpolate-size: allow-keywords) {
-      .shell .nav { overflow: clip; transition: block-size .22s var(--ease); }
+      .shell .nav { overflow: clip; transition: block-size .2s var(--ease); }
       .shell .nav:not(:has(.navopen:checked)) { block-size: 53px; }
-      .nav > :not(.brand) { transition: display .22s allow-discrete; }
+      .nav > :not(.brand) { transition: display .2s allow-discrete; }
     }
   }
 }
@@ -1330,6 +1369,7 @@ html:not(.js) .js-only.copy { display: none; }
 .nav .updwhy { color: var(--bad); overflow-wrap: anywhere; }
 .nav .updpop .btn { width: 100%; justify-content: center; }
 .menu.upd[open] > .pop { animation: none; }
+@media (prefers-reduced-motion: no-preference) { .menu.upd[open] > .pop { animation: hc-rise .16s var(--ease); transform-origin: right bottom; } }
 /* Folded narrow there is room for a mark, not for the button: open the nav to press it. */
 .collapsed .nav .upd { right: 3px; top: 3px; transform: none; pointer-events: none; }
 .collapsed .nav .updbtn, .collapsed .nav .upd.busy { width: 9px; height: 9px; padding: 0; font-size: 0; background: var(--mark); box-shadow: 0 0 0 2px #f0f0f2; }

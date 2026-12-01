@@ -174,7 +174,7 @@
     selected = n;
     redraw();
     const first = marks().find((el) => Number(el.dataset.hcChange) === n);
-    if (scroll && first) (first.firstElementChild || first.parentElement || first).scrollIntoView({ block: "center", behavior: "smooth" });
+    if (scroll && first) (first.firstElementChild || first.parentElement || first).scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
   };
 
   // ---- picking elements for the chat ----
@@ -631,7 +631,7 @@
       if (el) {
         // Vertically only: an element that runs off the side must not scroll the page sideways.
         const r = el.getBoundingClientRect();
-        scrollTo({ top: scrollY + r.top - (innerHeight - r.height) / 2, behavior: "smooth" });
+        scrollTo({ top: scrollY + r.top - (innerHeight - r.height) / 2, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
         setTimeout(() => select(el), 350);
       }
     }

@@ -50,11 +50,40 @@ function mode() {
 }
 
 /** Runs `change` as an animated transition where the browser can (the old and new layouts morph into each
- * other), else at once. Nothing moves for people who asked for less motion. */
-function animate(change) {
-  const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-  if (!document.startViewTransition || still) return change();
-  document.startViewTransition(change);
+ * other), else at once. Nothing moves for people who asked for less motion. `kind` marks the page while it runs
+ * (`vt-chat`: the chat is changing size), for what admin.css moves only then. */
+let moving = null;
+function animate(change, kind) {
+  if (!document.startViewTransition || calm()) return change();
+  const root = document.documentElement;
+  root.classList.remove('vt-nav', 'vt-chat');
+  if (kind) root.classList.add(kind);
+  const t = (moving = document.startViewTransition(change));
+  // One that is cut short by the next (two quick presses) ends at once: that is its promise turned down.
+  t.ready.catch(() => {});
+  t.finished.catch(() => {}).finally(() => { if (moving === t) root.classList.remove('vt-nav', 'vt-chat'); });
+}
+
+/** Whether the person asked their system for less motion. */
+function calm() {
+  return !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+}
+
+/** Takes a note off the screen the way it came, quicker, and closes the room it took so the ones above it
+ * settle down instead of jumping. */
+function dismiss(t) {
+  if (!t.isConnected || t.dataset.leaving) return;
+  if (calm() || !t.animate) return t.remove();
+  t.dataset.leaving = '1';
+  t.style.overflow = 'hidden';
+  const s = getComputedStyle(t);
+  t.animate(
+    [
+      { opacity: 1, height: s.height, paddingTop: s.paddingTop, paddingBottom: s.paddingBottom, marginBottom: '0px' },
+      { opacity: 0, height: '0px', paddingTop: '0px', paddingBottom: '0px', marginBottom: `-${getComputedStyle(t.parentElement).rowGap || '0px'}` },
+    ],
+    { duration: 180, easing: 'cubic-bezier(.23, 1, .32, 1)' },
+  ).finished.then(() => t.remove(), () => t.remove());
 }
 
 function setMode(m, focus) {
@@ -62,11 +91,43 @@ function setMode(m, focus) {
   animate(() => {
     shell.classList.remove('chat-docked', 'chat-floating', 'chat-mini');
     shell.classList.add(`chat-${m}`);
-  });
+  }, 'vt-chat');
   // On a page where the conversation steps aside by itself, opening it is for now: what the admin chose is kept.
   if (!('chatAside' in shell.dataset)) send('/admin/prefs', form({ chat: m })).catch(() => {});
   if (focus && m !== 'mini') setTimeout(() => ask?.focus(), 0);
 }
+
+// The sidebar folds narrow and opens where it stands. The page is not loaded again (its preview would go blank):
+// the choice is saved, the sidebar's own markup is asked for as the server draws it at the other width, and the
+// two change places in one motion (admin.css, `vt-nav`). Without this script, or when any of it fails, the
+// button's form posts as it always did.
+document.addEventListener('submit', async (e) => {
+  const f = e.target;
+  const to = f.elements?.nav?.value;
+  if (!shell || f.getAttribute('action') !== '/admin/prefs' || !['collapsed', 'open'].includes(to)) return;
+  e.preventDefault();
+  if (shell.dataset.folding) return;
+  shell.dataset.folding = '1';
+  const forms = 'form[action="/admin/prefs"]:has(input[name="nav"])';
+  try {
+    await send('/admin/prefs', form({ nav: to }));
+    const res = await fetch(location.href, { credentials: 'same-origin', headers: { accept: 'text/html' } });
+    const next = new DOMParser().parseFromString(await res.text(), 'text/html');
+    const nav = next.querySelector('.nav');
+    if (!res.ok || !nav) throw new Error('no sidebar in the answer');
+    animate(() => {
+      $('.nav').innerHTML = nav.innerHTML;
+      shell.classList.toggle('collapsed', to === 'collapsed');
+      // The buttons outside the sidebar say and ask for the other thing now.
+      const theirs = [...next.querySelectorAll(forms)];
+      $$(forms).forEach((mine, k) => { if (theirs[k] && !mine.closest('.nav')) mine.innerHTML = theirs[k].innerHTML; });
+    }, 'vt-nav');
+  } catch {
+    f.submit();
+  } finally {
+    delete shell.dataset.folding;
+  }
+});
 
 // An upgrade under way from the nav's button: the page comes back by itself when it is over, however it went.
 // While the versions change over nobody answers; that is waited through.
@@ -88,9 +149,11 @@ if ($('[data-updating]')) {
 
 // A surface in the nav folds on its own (<details>); this only remembers how the admin left it. Saved on the
 // click, not on `toggle`, which also fires for one that comes open with the page.
-for (const d of $$('.nav details[data-end]')) {
-  $('summary', d).addEventListener('click', () => send('/admin/prefs', form({ end: d.dataset.end, part: d.dataset.part || '', fold: d.open ? 'closed' : 'open' })).catch(() => {}));
-}
+// (Heard on the page, not on each fold: the sidebar's markup is replaced when it changes width.)
+document.addEventListener('click', (e) => {
+  const d = e.target.closest?.('.nav details[data-end] > summary')?.parentElement;
+  if (d) send('/admin/prefs', form({ end: d.dataset.end, part: d.dataset.part || '', fold: d.open ? 'closed' : 'open' })).catch(() => {});
+});
 
 // A surface that comes open with the page it holds folds open, and the one left behind folds shut, as on a click
 // of its caret: the folds are put back as the last page of this tab left them before anything is painted, then
@@ -102,7 +165,10 @@ for (const d of $$('.nav details[data-end]')) {
   let before = null;
   try {
     before = JSON.parse(sessionStorage.getItem('hc-folds'));
-    window.addEventListener('pagehide', () => sessionStorage.setItem('hc-folds', JSON.stringify(folds.filter((d) => d.open).map(key))));
+    // (Folded narrow the sidebar shows no folds: what was remembered stays.)
+    window.addEventListener('pagehide', () => {
+      if (!shell?.classList.contains('collapsed')) sessionStorage.setItem('hc-folds', JSON.stringify($$('.nav details[data-end]').filter((d) => d.open).map(key)));
+    });
   } catch { /* no storage: no memory of the last page */ }
   const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
   const moved = Array.isArray(before) && !still && !performance.getEntriesByType('paint').length ? folds.filter((d) => d.open !== before.includes(key(d))) : [];
@@ -622,6 +688,8 @@ function setPending(n) {
     if (el.dataset.publish === 'nav') el.classList.toggle('idle', !n);
     else el.hidden = !n;
     const c = $('.count', el);
+    // The number that changed rolls in, so a change that landed is seen to land.
+    if (c && c.textContent !== String(n) && n && !calm()) c.animate?.([{ opacity: 0, transform: 'translateY(4px)' }, { opacity: 1, transform: 'none' }], { duration: 200, easing: 'cubic-bezier(.23, 1, .32, 1)' });
     if (c) c.textContent = n;
   }
   const badge = $('[data-pending-badge]');
@@ -683,7 +751,7 @@ function toast(title, text, failed, withChanges, link = null) {
   close.className = 'ib sm';
   close.setAttribute('aria-label', tr('关闭', 'Close'));
   close.textContent = '×';
-  close.addEventListener('click', () => t.remove());
+  close.addEventListener('click', () => dismiss(t));
   top.append(badge, strong, close);
   const p = document.createElement('p');
   p.textContent = text;
@@ -695,7 +763,7 @@ function toast(title, text, failed, withChanges, link = null) {
     look.className = 'btn';
     look.textContent = tr('看看改了哪里', 'See what changed');
     look.addEventListener('click', () => {
-      t.remove();
+      dismiss(t);
       const first = $$('.turn', log).pop()?.querySelector('.chg');
       if (first) goToChange(first);
     });
@@ -715,7 +783,7 @@ function toast(title, text, failed, withChanges, link = null) {
   openChat.className = 'btn2';
   openChat.textContent = tr('打开对话', 'Open chat');
   openChat.addEventListener('click', () => {
-    t.remove();
+    dismiss(t);
     if (mode() === 'mini') setMode('floating', true);
     if (mode() === 'floating') openLog(true);
     ask?.focus();
@@ -723,7 +791,7 @@ function toast(title, text, failed, withChanges, link = null) {
   acts.append(openChat);
   t.append(top, p, acts);
   box.append(t);
-  setTimeout(() => t.remove(), 12000);
+  setTimeout(() => dismiss(t), 12000);
 }
 
 if (running) listen();
@@ -1788,7 +1856,7 @@ if (pubbed) {
   const url = new URL(location.href);
   url.searchParams.delete('published');
   history.replaceState(null, '', url);
-  setTimeout(() => pubbed.remove(), 6000);
+  setTimeout(() => dismiss(pubbed), 6000);
 }
 
 // ---------- forms that show their buttons only once changed ----------

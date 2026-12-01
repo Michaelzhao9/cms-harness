@@ -91,7 +91,7 @@
 .readout dt { flex: 0 0 6.5em; color: var(--muted); }
 .readout dd { flex: 1 1 0; min-width: 0; margin: 0; display: flex; align-items: center; justify-content: flex-end; gap: 10px; font: 12px/1.4 var(--mono); color: var(--ink); text-align: right; }
 .meter { flex: 0 0 72px; height: 6px; border-radius: 999px; background: rgba(0, 0, 0, .08); overflow: hidden; }
-.meter i { display: block; width: 0; height: 100%; border-radius: 999px; background: var(--ink); transition: width .5s var(--ease); }
+.meter i { display: block; width: 0; height: 100%; border-radius: 999px; background: var(--ink); transition: width .3s var(--ease); }
 .meter i.high { background: var(--bad); }
 
 /* ---- the shield ---- */
@@ -101,7 +101,7 @@
 .bars li { display: grid; grid-template-columns: 7em 1fr 4.5em; align-items: center; gap: 10px; min-height: 28px; font-size: 13px; }
 .bars li.muted, .rows li.muted { display: block; padding: 6px 0; font-size: 13px; }
 .bars .obar { height: 8px; border-radius: 999px; background: rgba(0, 0, 0, .06); overflow: hidden; }
-.bars .obar i { display: block; height: 100%; border-radius: 999px; background: var(--ink); transition: width .5s var(--ease); }
+.bars .obar i { display: block; height: 100%; border-radius: 999px; background: var(--ink); transition: width .3s var(--ease); }
 .bars b { font: 600 12px/1 var(--mono); text-align: right; }
 .rows li { display: flex; align-items: center; gap: 12px; min-height: 36px; border-top: 1px solid var(--line); font-size: 13px; }
 .rows li:first-child { border-top: 0; }
