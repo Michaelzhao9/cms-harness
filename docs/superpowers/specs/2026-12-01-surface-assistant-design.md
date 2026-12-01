@@ -20,6 +20,9 @@ Xinghe site), but nothing here knows that surface: this is a capability of the h
   show there: it is built into Xinghe itself. Everyone connects their own AI; fully separate."
 - On who draws the chat box (I had proposed the harness adding one bar to every surface): "No. Every surface has its
   own look, otherwise it is not decoupled. Solve the decoupling yourself. A surface is a surface."
+- Later the same day: "Make it so that when new features are added in the future, the AI adapts by itself." (And, for
+  his own company's surface: its chat bar is to look like the harness's and sit at the bottom. That is that
+  surface's choice of look, made in that surface, not a kernel interface.)
 
 ## The division (this is the decoupling)
 
@@ -46,12 +49,14 @@ the request was sent from, as the members API does). Its tools are exactly these
    `fetch` does (`src/web/func.rs`, `func::Call` with `member` set to this member), so whatever the function refuses
    that person, it refuses their assistant, by construction and not by a rule the model is asked to follow. No
    function of another surface, no draft, no private module, no collection API, no admin tool, no outside address.
-2. Only functions that say so. A function file that wants to be usable declares it (below); the rest do not exist
-   for the assistant.
+2. Every published function of the surface, unless its file opts out (below). This adds no right: the member's own
+   browser can already ask for any of them.
 3. Reading what the person attached to a message.
 
-**Reading runs; changing waits.** A function is offered in up to two ways: `read` (it is called with GET) and
-`change` (it is called with POST and a JSON body). A `read` call runs at once. A `change` call is never run by the
+**Reading runs; changing waits.** A function is offered in two ways: `read` (it is called with GET) and `change`
+(it is called with POST and a JSON body). A `read` call runs at once, **as a trial** (`dry`: whatever it tries to
+write is not kept), so nothing can be changed through a read whatever the function or its description says. A
+`change` call is never run by the
 model: the kernel parks it as a *pending action* and the turn stops there. Only a request carrying that member's
 own session (the approve endpoint, or a WeChat reply from the paired account) runs it, once; declining, a new
 message from the person, or an hour passing drops it. The model cannot approve: nothing it writes is ever read as
@@ -73,24 +78,38 @@ Limits, as kernel constants with a `ponytail:` note each (no settings for them: 
 and function calls per turn, turns per member per hour, attachment sizes as the back office's chat has them, one
 pending action per conversation.
 
-## How a surface says what its assistant may do
+## How the assistant knows what a surface can do, and keeps up with it
 
-Beside the code, in the function file itself, so it is drafted, published and restored with it:
+Nobody has to write anything for the assistant when a surface grows. A function published tomorrow is usable by
+the assistant tomorrow:
 
-```js
-// login/_fn/task.js
-export const assistant = {
-  read: null,                         // or a sentence: what a GET answers
-  change: "仓库的任务。body 是 { action, id, … }：accept 接单；ship 发货，还要 warehouse、carrier、tracking、boxes；return 退回，要 note；unship 撤销发出。",
-};
-```
+- **What it is told about a function** is, by default, a description the kernel has the surface's own model write
+  from that function's published source (and the modules it imports): what a GET answers, what a POST does, the
+  shape of its body, what it refuses. Written once per version of the file, kept, and written again when the file
+  changes; made when first needed, not at publish (a publish never waits for a model). `ponytail:` if the model
+  cannot be reached, the file's leading comment and its first lines stand in until it can.
+- **A file may say it better itself**, and then that is used instead:
 
-and, for the whole surface, an optional private module `<surface>/_fn/_assistant.js` exporting `about`: what this
-surface is, its words, what to be careful with. Both are plain text for the model, in the surface's own language.
-The kernel reads them from the published files (evaluated in the same sandbox as functions, cached by the file's
-version); it adds, by itself, who the person is (name, tags, the date) and the fixed rules. Whoever builds the
-surface writes these: an outside agent over the tools API, or the back office's assistant, which must be told how
-(its instructions and the builder documentation get a short section: making a surface assistant-ready).
+  ```js
+  // login/_fn/task.js
+  export const assistant = {
+    read: null,     // or a sentence: what a GET answers; null: there is nothing to read here
+    change: "仓库的任务。body 是 { action, id, … }：accept 接单；ship 发货，还要 warehouse、carrier、tracking、boxes；return 退回，要 note；unship 撤销发出。",
+  };
+  ```
+
+- **A file may opt out**: `export const assistant = false` (an address another service calls, say).
+- **The surface as a whole** may add an optional private module `<surface>/_fn/_assistant.js` exporting `about`: what
+  this surface is, its words, what to be careful with.
+
+All of it is plain text for the model, drafted, published and restored with the code it sits beside. Safety never
+rests on it: a wrong description can make the assistant clumsy, not powerful (reads are trials, changes wait for
+the person, and the function itself decides what this member may do). The kernel adds, by itself, who the person is
+(name, tags, the date) and the fixed rules. The back office's assistant and the builder documentation get a short
+section on this, so that whoever builds a surface knows it needs nothing, and how to say more.
+
+Because the approval card a surface draws shows *the call itself* (function, body, field by field), a surface's
+interface does not change either when a function is added.
 
 `req.assistant` is `true` in a call the assistant made, for a function that wants to answer it differently. Every
 record such a call writes is marked in its history as the assistant's, approved by that member.
@@ -142,8 +161,8 @@ draft: like the environment's own model setting it takes effect when saved. Who 
 reach includes the surface, as the roles of `2026-12-01-account-roles-design.md` have it. The key is typed by a
 person on this page only: no tool sets it and it never passes through a model.
 
-The page says, in one line each and nothing more, whether the surface is ready: how many of its functions declare
-something for the assistant, and whether its pages call the API. `check_end` reports the same.
+The page says, in one line each and nothing more, whether the surface is ready: how many of its functions the
+assistant can use (and how many opted out), and whether its pages call the API. `check_end` reports the same.
 
 ## Not in this work
 
@@ -160,13 +179,16 @@ something for the assistant, and whether its pages call the API. `check_end` rep
 
 With a scripted stand-in for the model (as the chat's existing tests have) and a stand-in for iLink:
 
-- The wall: the assistant of a member of surface A cannot reach a function of surface B, an undeclared function, a
-  draft, a private module; a member without the tag a function wants is refused through the assistant exactly as
+- The wall: the assistant of a member of surface A cannot reach a function of surface B, one that opted out, a
+  draft, a private module; a read that tries to write leaves nothing behind; a member without the tag a function wants is refused through the assistant exactly as
   through the page; a member of another surface, or nobody, gets 401; off surface gets 404.
 - The gate: a `change` is not run until approved; the trial run writes nothing; approve runs it once (twice, or
   after decline, or after an hour: refused); another member's session cannot approve it; nothing the model writes
   approves it, and neither does text inside an attached file; in WeChat only the paired account's reply does.
 - The key is in no response, event, log line or model message.
+- Keeping up: a function published after the assistant was switched on is offered on the next turn with a
+  description, with nothing written for it; a changed file gets a new description; a file's own `assistant` text
+  wins over the written one; with the model unreachable the stand-in is used.
 - Files: each kind `attach.rs` reads arrives as it does in the back office's chat; an unreadable one is said so.
 - WeChat: a member connects, says, is asked, approves; turning the member off ends it; an admin's connections are
   untouched by any of this.
