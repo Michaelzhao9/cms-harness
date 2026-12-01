@@ -176,6 +176,8 @@ async fn session_with(app: &cms_harness::Shared, ends: &[&str]) -> (String, Stri
     let id: i64 = app.conn().query_row("SELECT id FROM admins WHERE email = 'editor@test'", [], |r| r.get(0)).unwrap();
     let list: Vec<String> = ends.iter().map(|e| e.to_string()).collect();
     cms_harness::auth::set_ends(&app.conn(), id, Some(&list)).unwrap();
+    // A surface's people are an admin's to look after.
+    cms_harness::auth::set_role(&app.conn(), id, "admin").unwrap();
     s
 }
 

@@ -141,7 +141,7 @@ async fn the_admin_sets_attributes_by_hand_on_the_members_page() {
     login_on(&app);
     let (_, id) = member(&app, "t@example.com", json!({})).await;
     give(&app, id, json!({"old": "x"}));
-    let session = admin_session(&app, "editor").await;
+    let session = admin_session(&app, "builder").await;
     let (s, _, body) = post_form(&app, &format!("/admin/members/{id}/data"), Some(&session), &[("data", "kind=teacher, class=3，senior=true")]).await;
     assert_eq!(s, StatusCode::SEE_OTHER, "{body}");
     let listed = ok(&app, &reader(), "list_members", json!({}));

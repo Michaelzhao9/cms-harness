@@ -186,7 +186,7 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
     let alone = ends.iter().filter(|e| theirs(e)).count() == 1;
     let tree = !ends.is_empty();
     let reached: Vec<bool> = used.iter().map(|u| u.iter().zip(&ends).any(|(used, e)| *used && theirs(e))).collect();
-    let unused_too = builds && user.ends.as_ref().is_none_or(|mine| !mine.is_empty());
+    let unused_too = user.ends.as_ref().is_none_or(|mine| builds && !mine.is_empty());
     let reached: Vec<bool> = reached.into_iter().zip(&used).map(|(r, u)| r || (unused_too && !u.contains(&true))).collect();
     let rest: Vec<Value> = if !unused_too {
         vec![]

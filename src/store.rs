@@ -168,13 +168,15 @@ fn structure(conn: &Connection) -> anyhow::Result<()> {
         conn.execute_batch("ALTER TABLE admins ADD COLUMN prefs TEXT NOT NULL DEFAULT '{}'")?;
     }
     // Who manages what (`reach`): the surfaces an admin was given (none: the whole environment), and which account
-    // is the top one. In a database from before, the first builder there is made it: that is who set it up.
+    // is the top one. In a database from before, the first builder there is made it: that is who set it up. The
+    // top account is an admin, always (`auth::create_admin`): one kept as an editor from before is made one.
     if !conn.has_column("admins", "ends")? {
         conn.execute_batch("ALTER TABLE admins ADD COLUMN ends TEXT; ALTER TABLE admins ADD COLUMN top INTEGER NOT NULL DEFAULT 0;")?;
     }
     conn.execute_batch(
         "UPDATE admins SET top = 1 WHERE id = (SELECT min(id) FROM admins WHERE role = 'builder') AND NOT EXISTS (SELECT 1 FROM admins WHERE top = 1);
-         UPDATE admins SET ends = NULL WHERE top = 1;",
+         UPDATE admins SET ends = NULL WHERE top = 1;
+         UPDATE admins SET role = 'builder' WHERE top = 1 AND role <> 'builder';",
     )?;
     // Record pages: each record's slug (live, and a pending change), and the slugs records used to have.
     if !conn.has_column("records", "slug")? {
