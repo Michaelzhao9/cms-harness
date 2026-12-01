@@ -55,14 +55,25 @@ impl System {
     /// applied first (`conn`: this system's own database, where the migrations are files). Held for as long as the
     /// guard lives: one at a time.
     // ponytail: migrations are applied when the data is next used after a publish, not at the publish itself, so a
-    // migration that fails says so then (and stops there, undone); try them on a copy at publish when that matters.
+    // migration that fails says so then (all of them undone); try them on a copy at publish when that matters.
     pub fn app(&self, conn: &Connection) -> Result<std::sync::MutexGuard<'_, Option<Connection>>, String> {
         let mut held = self.app.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
             *held = Some(crate::appdata::open(&self.home, &self.name)?);
         }
         if let Some(app) = held.as_ref() {
-            crate::appdata::migrate(conn, app)?;
+            // Data it already holds is copied aside before its tables change.
+            let backup = || {
+                if !crate::appdata::has_tables(&self.home, &self.name)? {
+                    return Ok(());
+                }
+                let stamp: String = app.query_row("SELECT strftime('%Y%m%d-%H%M%S', 'now')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+                let dir = self.home.join("backups");
+                std::fs::create_dir_all(&dir).map_err(|e| format!("建不了备份文件夹：{e}"))?;
+                let to = dir.join(format!("before-migration-{}-app-{stamp}.db", self.name));
+                crate::appdata::copy(&self.home, &self.name, &to).map(drop).map_err(|e| format!("改表之前没能备份系统 {} 自己的数据，迁移没有做：{e}", self.name))
+            };
+            crate::appdata::migrate(conn, app, backup)?;
         }
         Ok(held)
     }

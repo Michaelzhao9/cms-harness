@@ -159,3 +159,31 @@ fn a_move_that_would_split_a_system_s_own_data_is_refused() {
     let e = err(&app, &builder(), "move_end", json!({ "name": "c", "to": "other", "new_title": "别的", "confirm": "c", "note": "x" }));
     assert!(e.contains("app.db"), "{e}");
 }
+
+#[test]
+fn migrations_are_applied_all_or_none_after_the_data_is_copied_aside() {
+    let (app, dir) = server();
+    let b = builder();
+    let migration = |name: &str, sql: &str| {
+        ok(&app, &b, "write_site_file", json!({ "system": "shop", "path": format!("_server/migrations/{name}"), "content": sql, "note": "x" }));
+    };
+    migration("001-p.sql", "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT);");
+    ok(&app, &b, "publish", json!({ "system": "shop", "note": "x" }));
+    on_app(&app, "shop", "INSERT INTO p(name) VALUES ('鼓');");
+    // 002 would empty the table; 003 fails: neither is kept.
+    migration("002-drop.sql", "DROP TABLE p; CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT, price REAL);");
+    migration("003-bad.sql", "ALTER TABLE nothing ADD COLUMN x;");
+    ok(&app, &b, "publish", json!({ "system": "shop", "note": "x" }));
+    let e = err(&app, &b, "app_data", json!({ "system": "shop" }));
+    assert!(e.contains("003-bad.sql") && e.contains("全部撤回"), "{e}");
+    let raw = cms_harness::db::Connection::open(dir.join("systems/shop/app.db")).unwrap();
+    let kept: Vec<String> = raw.prepare("SELECT name FROM p").unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap().flatten().collect();
+    assert_eq!(kept, vec!["鼓".to_string()], "002 was undone with 003");
+    let saved: Vec<_> = std::fs::read_dir(dir.join("backups")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("before-migration-shop-app-")).collect();
+    assert_eq!(saved.len(), 1, "copied aside before its tables changed: {saved:?}");
+    // A migration may not end the transaction it runs in.
+    ok(&app, &b, "delete_site_file", json!({ "system": "shop", "path": "_server/migrations/003-bad.sql", "note": "x" }));
+    migration("002-drop.sql", "ALTER TABLE p ADD COLUMN price REAL; COMMIT;");
+    ok(&app, &b, "publish", json!({ "system": "shop", "note": "x" }));
+    assert!(err(&app, &b, "app_data", json!({ "system": "shop" })).contains("COMMIT"));
+}

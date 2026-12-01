@@ -1016,8 +1016,18 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                             let a: Value = serde_json::from_str(&args).map_err(|e| e.to_string())?;
                             app.stop_at(Some(clock.deadline())).map_err(db)?;
                             let want = crate::appdata::Want::parse(a[2].as_str().unwrap_or("all"));
+                            // The run's transaction is the run's: a statement that ended it (`INSERT OR ROLLBACK`
+                            // on a conflict) ends the run, and nothing after it is written on its own.
+                            let ended = "这次运行的数据改动被一条语句整个撤回了（比如 OR ROLLBACK），这次运行不再写任何东西。";
+                            if !app.in_transaction() {
+                                let _ = app.stop_at(None);
+                                return Err(ended.into());
+                            }
                             let out = crate::appdata::sql(app, a[0].as_str().unwrap_or_default(), &a[1], want);
                             let _ = app.stop_at(None);
+                            if !app.in_transaction() {
+                                return Err(ended.into());
+                            }
                             out
                         })
                     } else if op == "notify" {

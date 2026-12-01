@@ -135,3 +135,23 @@ fn a_back_end_still_in_the_drafts_can_be_tried_before_its_tables_are_published()
     let left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("preview")).collect();
     assert!(left.is_empty(), "{left:?}");
 }
+
+#[tokio::test]
+async fn a_statement_that_ends_the_run_s_transaction_ends_the_run() {
+    let app = app();
+    back_end(&app);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/_fn/products.js", "content": r#"
+export default function () {
+  sql.run("INSERT INTO products(id, name) VALUES (1, 'a')");
+  try { sql.run("INSERT OR ROLLBACK INTO products(id, name) VALUES (1, 'b')"); } catch (e) {}
+  sql.run("INSERT INTO products(id, name) VALUES (2, 'c')");
+  return { ok: true };
+}
+"#, "note": "t" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/routes.json", "content": r#"[{"method": "POST", "path": "/api/products", "fn": "products"}]"#, "note": "t" }));
+    publish_all(&app);
+    let (status, _) = post_json(&app, "/api/products", None, json!({})).await;
+    assert_eq!(status.as_u16(), 500);
+    let rows = ok(&app, &builder(), "app_data", json!({ "sql": "SELECT count(*) AS n FROM products" }));
+    assert_eq!(rows, json!([{ "n": 0 }]), "nothing after the rollback is written on its own");
+}

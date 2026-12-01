@@ -386,10 +386,11 @@ fn published_migrations(conn: &Connection) -> Result<Vec<(String, String)>, Stri
     Ok(out)
 }
 
-/// Applies, in order, the published migrations `app` has not had yet, each as one transaction: one that fails is
-/// rolled back and stops the rest, and says which. What was applied, by name.
-pub fn migrate(conn: &Connection, app: &Connection) -> Result<Vec<String>, String> {
-    let mut done = vec![];
+/// Applies, in order, the published migrations `app` has not had yet, all in one transaction: one that fails undoes
+/// them all and says which. `before` runs first, only when there is something to apply (the caller's backup). What
+/// was applied, by name.
+pub fn migrate(conn: &Connection, app: &Connection, before: impl FnOnce() -> Result<(), String>) -> Result<Vec<String>, String> {
+    let mut pending = vec![];
     for (path, text) in published_migrations(conn)? {
         let name = path.trim_start_matches(MIGRATIONS).to_string();
         let had: bool = app.query_row("SELECT count(*) FROM _hc_migrations WHERE name = ?1", [name.as_str()], |r| r.get::<_, i64>(0)).map(|n| n > 0).map_err(|e| e.to_string())?;
@@ -401,13 +402,23 @@ pub fn migrate(conn: &Connection, app: &Connection) -> Result<Vec<String>, Strin
         if text.to_ascii_lowercase().contains("_hc_migrations") {
             return Err(format!("迁移 {name} 不能碰迁移记录（_hc_migrations），没有做。"));
         }
-        let tx = app.unchecked_transaction().map_err(|e| e.to_string())?;
-        app.execute_batch(&text).map_err(|e| format!("迁移 {name} 没有成功，已经撤回，后面的迁移也没有做：{e}"))?;
-        app.execute("INSERT INTO _hc_migrations(name) VALUES (?1)", [name.as_str()]).map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-        done.push(name);
+        pending.push((name, text));
     }
-    Ok(done)
+    if pending.is_empty() {
+        return Ok(vec![]);
+    }
+    before()?;
+    let tx = app.unchecked_transaction().map_err(|e| e.to_string())?;
+    for (name, text) in &pending {
+        app.execute_batch(text).map_err(|e| format!("迁移 {name} 没有成功，这一批迁移全部撤回了：{e}"))?;
+        // A migration may not end the transaction itself (`COMMIT;`): what it did before that is kept, unrecorded.
+        if !app.in_transaction() {
+            return Err(format!("迁移 {name} 自己结束了事务（迁移里不能写 COMMIT、ROLLBACK、BEGIN）：数据可能只改了一半，改之前的备份在 backups 文件夹里。"));
+        }
+        app.execute("INSERT INTO _hc_migrations(name) VALUES (?1)", [name.as_str()]).map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(pending.into_iter().map(|(name, _)| name).collect())
 }
 
 /// The tables of `app` (its own, not the migrations' record) and their columns, for the AI and the back office.

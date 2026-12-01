@@ -752,7 +752,7 @@ impl Connection {
     }
 
     /// Whether a transaction is open.
-    fn in_transaction(&self) -> bool {
+    pub fn in_transaction(&self) -> bool {
         match &self.inner {
             Inner::Sqlite(c) => !c.is_autocommit(),
             Inner::Postgres(_) => self.in_tx.get(),
