@@ -19,9 +19,9 @@
 {% for r in rows -%}
 <li{% if r.disabled %} class="off"{% endif %}>
 <span class="face" aria-hidden="true">{{ r.face }}</span>
-<span class="grow"><span class="name">{% if r.name %}{{ r.name }}{% else %}{{ r.account }}{% endif %}</span><span class="by">{{ r.account }}</span>
+<span class="grow"><span class="name" title="{{ r.name or r.account }}">{% if r.name %}{{ r.name }}{% else %}{{ r.account }}{% endif %}</span><span class="by" title="{{ r.account }}">{{ r.account }}</span>
 <details class="attr-edit">
-<summary>{% for a in r.attrs %}<span class="attr"><span class="k">{{ a.key }}</span>{{ a.value }}</span>{% endfor %}<span class="txt">{{ ("改属性"|t) if r.attrs else ("加属性"|t) }}</span></summary>
+<summary>{% for a in r.attrs %}<span class="attr" title="{{ a.key }} {{ a.value }}"><span class="k">{{ a.key }}</span>{{ a.value }}</span>{% endfor %}<span class="txt">{{ ("改属性"|t) if r.attrs else ("加属性"|t) }}</span></summary>
 <form class="fields" method="post" action="{{ here|safe }}/{{ r.id }}/data"><input type="hidden" name="csrf" value="{{ csrf }}">
 {% for a in r.attrs -%}
 <div class="fd"><label class="lb" for="a-{{ r.id }}-{{ loop.index }}">{{ a.key }}</label><input type="hidden" name="k" value="{{ a.key }}"><input class="in" id="a-{{ r.id }}-{{ loop.index }}" type="text" name="v" value="{{ a.value }}" autocomplete="off" spellcheck="false"></div>
@@ -33,12 +33,13 @@
 <div class="actions"><button type="submit" class="btn">{{ "保存"|t }}</button></div>
 </form>
 </details></span>
+{% if r.tags and not r.disabled %}<span class="tagpicks" role="group" aria-label="{{ tags_title|t }}">
+{%- for t in r.tags %}<form method="post" action="{{ here|safe }}/{{ r.id }}/tags"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="tag" value="{{ t.name }}"><input type="hidden" name="on" value="{{ '0' if t.on else '1' }}"><button type="submit" class="tagpick" aria-pressed="{{ 'true' if t.on else 'false' }}">{{ t.name }}</button></form>
+{%- endfor %}</span>{% endif %}
+<span class="acts">
 {% if r.disabled -%}
 <span class="kind">{{ "已停用"|t }}</span>
 {%- else -%}
-{% if r.tags %}<span class="tagpicks" role="group" aria-label="{{ tags_title|t }}">
-{%- for t in r.tags %}<form method="post" action="{{ here|safe }}/{{ r.id }}/tags"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="tag" value="{{ t.name }}"><input type="hidden" name="on" value="{{ '0' if t.on else '1' }}"><button type="submit" class="tagpick" aria-pressed="{{ 'true' if t.on else 'false' }}">{{ t.name }}</button></form>
-{%- endfor %}</span>{% endif %}
 <details class="menu" data-menu>
 <summary class="txt">{{ "换密码"|t }}</summary>
 <div class="pop form-pop">
@@ -66,6 +67,7 @@
 </details>
 {%- endif %}
 <form method="post" action="{{ here|safe }}/{{ r.id }}/status"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="status" value="{{ 'active' if r.disabled else 'disabled' }}"><button type="submit" class="txt">{{ ("恢复"|t) if r.disabled else ("停用"|t) }}</button></form>
+</span>
 </li>
 {% else -%}
 <li class="none">{{ "还没有人。"|t }}</li>
