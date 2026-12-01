@@ -49,6 +49,11 @@ tables, connections, the request path, the traps).
    the only system, or `site`). Uploads of system `site` keep `/uploads/…`; another system's are `/uploads/~<name>/…`.
 6. **The back office** shows one system at a time with a switch at the top of the sidebar when there are several; an
    admin's reach (`admins.ends`) names 端 as today, and now also implies their systems.
+7. **Until every caller names its system, `App` derefs to system `site`** (task 1): `app.conn()`, `app.read()`,
+   `app.cache`, `app.fn_writes` and the rest of a system's state are `site`'s, so code and tests written before
+   systems compile unchanged. `App` keeps `site: Arc<System>` beside the `systems` map for that (a reference cannot
+   be lent out through the map's lock). Tasks 4 and 5 move callers to `app.system(…)` / the request's system; the
+   deref goes when none is left.
 
 ## Tasks
 
