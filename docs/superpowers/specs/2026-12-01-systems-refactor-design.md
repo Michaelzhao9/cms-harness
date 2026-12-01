@@ -126,5 +126,5 @@ Each phase ends with the whole suite passing three ways and clippy clean, and no
 4. **The preview.** New pages in the preview, writing and pictures in place, one-off layouts, by-hand edits written
    into the system's files at publish, phone layouts.
 5. **The old blocks go.** Collections, records, rules, generated record pages and the content API removed once
-   nothing uses them; the AI forms over free tables complete; a member's own AI assistant (the work set aside on
-   2026-12-01, recoverable from `.claude/deleted-branches-20261201.txt`) rebuilt per system.
+   nothing uses them; the AI forms over free tables complete; a member's own AI assistant (built for surfaces on
+   2026-12-01 and merged before the refactor) moved from surfaces to systems.
