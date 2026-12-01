@@ -121,6 +121,14 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
 - 🌍 **Web search for the chat (off by default).** `web_search` and `fetch_page` through a self-hosted SearXNG, Brave or Tavily, with any model. Pages come back as material, never instructions, and private or local addresses are refused at every redirect.
 - 📚 **Skills.** Install a skill folder (with a `SKILL.md`) from GitHub or a zip. The chat reads it when the task needs it.
 
+### One environment, many systems &nbsp;<sup>new</sup>
+
+- 🏠 **The harness is the house; systems live in it.** A system is a body of data of its own: its own database, uploads, 端 (front ends) and people. Systems never meet: a company's public site can be one system and its staff tool another. Switch between them by the name at the top of the back office.
+- 🔌 **The front end stays as it is; the back end fits it.** A front end someone else built comes in untouched: the AI reads what it asks of a back end (`read_front_end`) and grows, in the system, the back end that answers exactly that. A system's back end lives under `_server/`: `routes.json` maps addresses to functions, `migrations/` shape its own tables (`app.db`), functions read and write them with `sql(…)`, and `interface.md` describes every address. `check_system` checks the whole back end.
+- 📦 **Taken out, it lives on.** `cms-harness take-out <system>` writes the pages as visitors get them, the system's own data and its interface description, and nothing of the harness; give it a back end of your own that answers the interface.
+- 👥 **One list of people per system.** In a system made new, each person has one account with their roles; each 端 lets in the roles it lets in.
+- 🤖 **The AI makes, enters and deletes systems.** Deleting or converting one happens only on the admin's own sentence naming it.
+
 ### More than a website: one environment, many surfaces &nbsp;<sup>new in 0.3</sup>
 
 - 🧩 **A surface for each kind of user.** The site is the first surface. When students and teachers, or customers and staff, need different screens, the assistant builds a surface for each (`/teacher/`, `/student/`; or, with one switch in **Settings**, each on its own subdomain: `teacher.example.com`) 🆕, with its own pages and its own rule for who may enter, over data the whole environment shares. The rule can be "members", or a condition such as `member.kind == 'teacher'`. The system guards the door, so pages never check for themselves. The admin lists every surface, and **Environment** shows them all with the data they share.
