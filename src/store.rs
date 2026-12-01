@@ -225,6 +225,7 @@ fn structure(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch(crate::routines::SCHEMA)?;
     conn.execute_batch(crate::hand::SCHEMA)?;
     conn.execute_batch(crate::channels::link::SCHEMA)?;
+    conn.execute_batch(crate::assistant::SCHEMA)?;
     // These two make their tables when first used; made here as well, every database has every table (`convert`).
     crate::llm::ensure_table(conn).map_err(|e| anyhow::anyhow!(e))?;
     // Secrets the settings pages save are kept sealed (`services::seal_own`), each in a column of its own: the

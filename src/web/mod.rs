@@ -4,6 +4,7 @@ pub mod address;
 pub mod members;
 pub mod ops;
 pub mod people;
+pub mod assistant;
 pub mod admin;
 pub mod canvas;
 pub mod chat;
@@ -96,6 +97,8 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/e/{end}/people/{id}/{what}", post(people::act))
         .route("/admin/people", get(people::site_list).post(people::site_create))
         .route("/admin/people/{id}/{what}", post(people::site_act))
+        .route("/admin/e/{end}/assistant", get(assistant::show).post(assistant::save))
+        .route("/admin/assistant", get(assistant::site_show).post(assistant::site_save))
         .route("/admin/r/{id}", get(content::record).post(content::save).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
         .route("/admin/r/{id}/delete", post(content::delete))
         .route("/admin/r/{id}/discard", post(content::discard))
@@ -170,6 +173,12 @@ pub fn router(app: Shared) -> Router {
         .route("/api/v1/members/me", get(members::me))
         .route("/api/v1/members/upload", post(members::upload).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
         .route("/api/v1/members/{which}", post(members::api))
+        .route(crate::assistant::API, get(assistant::state))
+        .route("/api/v1/assistant/say", post(assistant::say).layer(DefaultBodyLimit::max(crate::attach::BODY_LIMIT)))
+        .route("/api/v1/assistant/events", get(assistant::events))
+        .route("/api/v1/assistant/weixin", get(assistant::weixin_state).post(assistant::weixin_start).delete(assistant::weixin_end))
+        .route("/api/v1/assistant/{what}/{id}", post(assistant::decide))
+        .route("/api/v1/assistant/{what}", post(assistant::act))
         .fallback(site::serve)
         .with_state(app)
 }
@@ -362,6 +371,9 @@ fn scoped_page(app: &Shared, user: &session::AdminUser, method: &Method, path: &
         ["e", end, "people", ..] => !end.is_empty() && reach.end(end),
         // The site's people, when the site is one of theirs.
         ["people", ..] => reach.end(""),
+        // A surface's assistant is set by an admin who has that surface (`assistant::desk` says so again).
+        ["e", end, "assistant"] => !end.is_empty() && reach.end(end),
+        ["assistant"] => reach.end(""),
         ["e", end, "basics"] => get && !end.is_empty() && reach.owns(end),
         ["basics"] => get && reach.owns(""),
         ["c", name, "field" | "about"] => !get && reach.collection(name),

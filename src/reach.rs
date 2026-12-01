@@ -44,7 +44,7 @@ pub fn site_uses(texts: &[(String, String)], name: &str) -> bool {
 /// files. Naming one is not using a collection that carries the same word: a page that signs people in at
 /// `/api/v1/members/login` says nothing of a collection called `members`, nor of one called `login`. (The content
 /// API is not among them: `/api/v1/content/news` does read `news`.)
-const OUR_OWN: [&str; 3] = ["/api/v1/members", "/account/", "/_hc/"];
+const OUR_OWN: [&str; 4] = ["/api/v1/members", "/api/v1/assistant", "/account/", "/_hc/"];
 
 /// A file's text without the harness's own addresses in it, each taken out whole, to the end of its path.
 fn besides_our_own(text: &str) -> std::borrow::Cow<'_, str> {

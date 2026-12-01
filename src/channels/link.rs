@@ -30,6 +30,15 @@ const HINT_EVERY: Duration = Duration::from_secs(60 * 60);
 /// Messages already handled, by the service's id for them: WeChat sends some twice.
 const REMEMBERED: usize = 200;
 
+/// Whose a WeChat sign-in is, and the connection it ends in: an admin's, to the back office's assistant; or a
+/// member's, to their own surface's (`assistant::weixin`). The two are kept apart: different tables, different
+/// conversations, different rights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Owner {
+    Admin(i64),
+    Member(i64),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Weixin,
@@ -230,7 +239,7 @@ pub struct Outgoing {
     pub buttons: Vec<(String, String)>,
 }
 
-fn say(text: impl Into<String>) -> Vec<Outgoing> {
+pub(crate) fn say(text: impl Into<String>) -> Vec<Outgoing> {
     vec![Outgoing { text: text.into(), buttons: vec![] }]
 }
 
@@ -551,12 +560,58 @@ pub(super) fn failed_call(app: &Shared, id: i64, kind: Kind, fault: &Fault) -> b
     }
 }
 
+/// What the WeChat worker asks of whoever its connection belongs to: an admin (`OfAdmin`), or a member of a
+/// surface (`assistant::weixin`). The worker speaks the protocol; this says what a message becomes and where the
+/// connection is kept.
+pub(crate) trait Wire: Clone + Send + Sync + 'static {
+    /// A turn a message started, still running.
+    type Turn: Send + 'static;
+    /// The connection is no more: nothing further is asked of the service.
+    fn gone(&self, app: &Shared) -> bool;
+    /// Writes down what went wrong with the service; true when the worker should stop.
+    fn failed(&self, app: &Shared, fault: &Fault) -> bool;
+    /// Keeps the credentials, where the poll left off among them.
+    fn keep(&self, app: &Shared, secret: &Value);
+    /// A message from the paired person: answered at once (`Err`), or the turn it started.
+    fn heard(&self, app: &Shared, msg: Incoming) -> impl std::future::Future<Output = Result<Self::Turn, Vec<Outgoing>>> + Send;
+    /// Waits for a turn and says what it came to; `typing` is called every few seconds meanwhile.
+    fn ended<F: std::future::Future<Output = ()> + Send>(&self, app: &Shared, turn: Self::Turn, typing: impl Fn() -> F + Send) -> impl std::future::Future<Output = Vec<Outgoing>> + Send;
+}
+
+/// An admin's connection, by its number.
+#[derive(Clone)]
+struct OfAdmin(i64);
+
+impl Wire for OfAdmin {
+    type Turn = Turn;
+
+    fn gone(&self, app: &Shared) -> bool {
+        get(&app.read(), self.0).is_none()
+    }
+
+    fn failed(&self, app: &Shared, fault: &Fault) -> bool {
+        failed_call(app, self.0, Kind::Weixin, fault)
+    }
+
+    fn keep(&self, app: &Shared, secret: &Value) {
+        let _ = set_secret(&app.conn(), self.0, secret);
+    }
+
+    async fn heard(&self, app: &Shared, msg: Incoming) -> Result<Turn, Vec<Outgoing>> {
+        at_once(app, self.0, msg).await
+    }
+
+    async fn ended<F: std::future::Future<Output = ()> + Send>(&self, app: &Shared, turn: Turn, typing: impl Fn() -> F + Send) -> Vec<Outgoing> {
+        turn.ended(app, typing).await
+    }
+}
+
 /// Sends a message's answers to the person in WeChat. True when the sign-in turned out to be over.
-async fn weixin_says(app: &Shared, id: i64, account: &weixin::Account, to: &str, context: &str, replies: Vec<Outgoing>) -> bool {
+async fn weixin_says<W: Wire>(app: &Shared, wire: &W, account: &weixin::Account, to: &str, context: &str, replies: Vec<Outgoing>) -> bool {
     for reply in replies {
         for piece in super::split(&reply.text, weixin::MAX_TEXT) {
             if let Err(fault) = weixin::send(account, to, context, &piece).await {
-                return failed_call(app, id, Kind::Weixin, &fault);
+                return wire.failed(app, &fault);
             }
             // The service drops messages sent too close together.
             tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -566,22 +621,27 @@ async fn weixin_says(app: &Shared, id: i64, account: &weixin::Account, to: &str,
 }
 
 async fn weixin_worker(app: Shared, c: Connection) {
-    let Some(mut secret) = c.secret() else { return mark(&app.conn(), c.id, "expired", crate::services::LOST) };
+    let Some(secret) = c.secret() else { return mark(&app.conn(), c.id, "expired", crate::services::LOST) };
+    weixin_loop(app, OfAdmin(c.id), c.peer, secret).await
+}
+
+/// Waits for the messages of one WeChat connection and answers them, until the connection is gone or its sign-in
+/// is over. `peer`: the one person who is heard. `secret`: the bot's credentials and where the poll left off.
+pub(crate) async fn weixin_loop<W: Wire>(app: Shared, wire: W, peer: String, mut secret: Value) {
     let field = |s: &Value, k: &str| s[k].as_str().unwrap_or_default().to_string();
-    let account = weixin::Account { token: field(&secret, "token"), bot_id: field(&secret, "bot_id"), base_url: field(&secret, "base_url"), user_id: c.peer.clone() };
+    let account = weixin::Account { token: field(&secret, "token"), bot_id: field(&secret, "bot_id"), base_url: field(&secret, "base_url"), user_id: peer.clone() };
     let (mut hold, mut failures, mut seen) = (None, 0u32, VecDeque::<String>::new());
     loop {
-        // The row is the connection: gone (disconnected, its admin removed or given a new password, here or from
+        // The row is the connection: gone (disconnected, its account removed or given a new password, here or from
         // the command line), nothing more is asked of the service.
-        let gone = get(&app.read(), c.id).is_none();
-        if gone {
+        if wire.gone(&app) {
             return;
         }
         let cursor = field(&secret, "cursor");
         let polled = match weixin::updates(&account, &cursor, hold).await {
             Ok(p) => p,
             Err(fault) => {
-                if failed_call(&app, c.id, Kind::Weixin, &fault) {
+                if wire.failed(&app, &fault) {
                     return;
                 }
                 failures += 1;
@@ -593,7 +653,7 @@ async fn weixin_worker(app: Shared, c: Connection) {
         hold = polled.hold.or(hold);
         for u in polled.updates {
             // Only the person who scanned, writing to the bot directly; and each message once.
-            if u.from != c.peer || u.in_group || seen.contains(&u.id) {
+            if u.from != peer || u.in_group || seen.contains(&u.id) {
                 continue;
             }
             seen.push_back(u.id.clone());
@@ -614,18 +674,18 @@ async fn weixin_worker(app: Shared, c: Connection) {
                     },
                 }
             }
-            match at_once(&app, c.id, msg).await {
+            match wire.heard(&app, msg).await {
                 Err(said) => {
-                    if weixin_says(&app, c.id, &account, &u.from, &u.context, said).await {
+                    if weixin_says(&app, &wire, &account, &u.from, &u.context, said).await {
                         return;
                     }
                 }
                 // Waited for apart from the asking: the person's next message ("停") is read while the turn runs.
                 Ok(turn) => {
-                    let (a, id, acct, to, context) = (app.clone(), c.id, account.clone(), u.from.clone(), u.context.clone());
+                    let (a, w, acct, to, context) = (app.clone(), wire.clone(), account.clone(), u.from.clone(), u.context.clone());
                     tokio::spawn(async move {
-                        let replies = turn.ended(&a, || weixin::typing(&acct, &to, &context, true)).await;
-                        weixin_says(&a, id, &acct, &to, &context, replies).await;
+                        let replies = w.ended(&a, turn, || weixin::typing(&acct, &to, &context, true)).await;
+                        weixin_says(&a, &w, &acct, &to, &context, replies).await;
                     });
                 }
             }
@@ -634,7 +694,7 @@ async fn weixin_worker(app: Shared, c: Connection) {
         // between the two takes them in again, never loses them.
         if let Some(next) = polled.cursor.filter(|n| *n != cursor) {
             secret["cursor"] = json!(next);
-            let _ = set_secret(&app.conn(), c.id, &secret);
+            wire.keep(&app, &secret);
         }
     }
 }

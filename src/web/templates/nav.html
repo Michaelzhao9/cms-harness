@@ -72,6 +72,8 @@
 {% endif -%}
 {% if e.config.people %}<a class="sub" href="{{ e.config.people.href|safe }}"{% if e.config.people.here %} aria-current="page"{% endif %}>{{ (e.config.people.title or "人员")|t }}</a>
 {% endif -%}
+{% if e.config.assistant %}<a class="sub" href="{{ e.config.assistant.href|safe }}"{% if e.config.assistant.here %} aria-current="page"{% endif %}>{{ "AI 助理"|t }}</a>
+{% endif -%}
 {% for c in e.config.items %}{{ coll(c, "sub") }}{% endfor %}</div>
 </details>
 {% endif %}</div>

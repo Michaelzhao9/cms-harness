@@ -25,6 +25,7 @@ pub mod claude_code;
 #[path = "claude_code_other.rs"]
 pub mod claude_code;
 pub mod chat;
+pub mod assistant;
 pub mod skills;
 pub mod websearch;
 pub mod members;
@@ -80,6 +81,9 @@ pub struct App {
     conn: Mutex<Connection>,
     /// Admin chat conversations, in memory only.
     pub chat: chat::Store,
+    /// The surfaces' assistants: each member's conversation, and what else they keep in memory. Nothing in it is
+    /// the back office's assistant's, and nothing of that one's is in it.
+    pub assistant: assistant::Store,
     model: RwLock<Option<Arc<dyn llm::Model>>>,
     /// The chat model the server's environment sets (`LLM_*`), set once at startup; Settings shows it read-only.
     pub env_model: OnceLock<llm::Settings>,
@@ -158,6 +162,7 @@ impl App {
             site_name,
             conn: Mutex::new(conn),
             chat: chat::Store::default(),
+            assistant: assistant::Store::default(),
             model: RwLock::new(None),
             env_model: OnceLock::new(),
             env_admin_origin: OnceLock::new(),

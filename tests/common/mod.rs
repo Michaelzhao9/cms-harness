@@ -245,3 +245,4 @@ pub fn assert_only_admin_js(page: &str) {
         assert!(!page.contains(bad), "page contains {bad}: {page}");
     }
 }
+pub mod assistant;

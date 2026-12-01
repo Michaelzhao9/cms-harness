@@ -30,6 +30,7 @@ static ADMIN: LazyLock<Environment<'static>> = LazyLock::new(|| {
         ("publish.html", include_str!("web/templates/publish.html")),
         ("releases.html", include_str!("web/templates/releases.html")),
         ("basics.html", include_str!("web/templates/basics.html")),
+        ("assistant.html", include_str!("web/templates/assistant.html")),
         ("new.html", include_str!("web/templates/new.html")),
         ("timers.html", include_str!("web/templates/timers.html")),
         ("fit.html", include_str!("web/templates/fit.html")),

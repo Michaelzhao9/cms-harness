@@ -396,6 +396,11 @@ pub struct Call {
     pub ip: String,
     /// `{name, due}` when it is the environment calling, on a timer: there is no visitor and no request then.
     pub timer: Option<Value>,
+    /// The member's own assistant is calling for them (`assistant`): `req.assistant` is true, and what the run
+    /// writes is marked so in its history. Never read from a request: only the kernel sets it.
+    pub assistant: bool,
+    /// The run may not write: an assistant's read, which nobody was asked about. A write it asks for is refused.
+    pub reads_only: bool,
 }
 
 /// Headers a script is not shown: what proves who is asking (a member's session, a key) and what a proxy in front
@@ -664,8 +669,8 @@ fn hashed(op: &str, args: Value) -> Result<Value, String> {
 /// site will be once they are published.
 #[allow(clippy::too_many_arguments)]
 /// `accounts`: whose accounts the function's surface takes (`ends::accounts_at`): the only ones it can make, read
-/// or change; any other is nobody to it.
-fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: bool, actor: &str, owner: Option<i64>, timer: bool, accounts: &str) -> Result<Value, String> {
+/// or change; any other is nobody to it. `mark`: what is added to the note of each write (an assistant's call).
+fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: bool, actor: &str, owner: Option<i64>, timer: bool, accounts: &str, mark: &str) -> Result<Value, String> {
     // Members are not a collection. Who a member is stays theirs; the attributes a builder gave them are what a
     // function may set, under the checks of the admin's `set_member_data`.
     // Handing accounts out is a function's to do as well (a staff screen): making one, a new password for someone
@@ -792,11 +797,11 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
                 return Err(if many.is_some() { format!("第 {} 条：{e}", i + 1) } else { e });
             }
             if many.is_none() {
-                return access::insert_live(conn, &def, &docs, owner, !timer, actor, "函数写入").map(|ids| json!(ids[0]));
+                return access::insert_live(conn, &def, &docs, owner, !timer, actor, &format!("函数写入{mark}")).map(|ids| json!(ids[0]));
             }
             // The savepoint around a data call is kept whatever the call answers: a list's writes need one of their own.
             let all = conn.savepoint("hc_fn_many").map_err(db)?;
-            let ids = access::insert_live(conn, &def, &docs, owner, !timer, actor, "函数写入")?;
+            let ids = access::insert_live(conn, &def, &docs, owner, !timer, actor, &format!("函数写入{mark}"))?;
             all.release().map_err(db)?;
             Ok(json!(ids))
         }
@@ -807,13 +812,13 @@ fn data_call(conn: &Connection, uploads: &Path, op: &str, args: &Value, dry: boo
             let doc = access::clean(&def, normalize(&def, &old, &args[2])?);
             crate::media::check_fields(uploads, &def, &args[2])?;
             // `db.update(collection, id, data, { version })`: refused when the record moved on since that version.
-            access::write_live(conn, &def, id, &text, draft.as_deref(), &args[2], &doc, args[3]["version"].as_i64(), actor, "函数修改").map_err(|(_, e)| e)?;
+            access::write_live(conn, &def, id, &text, draft.as_deref(), &args[2], &doc, args[3]["version"].as_i64(), actor, &format!("函数修改{mark}")).map_err(|(_, e)| e)?;
             Ok(json!(id))
         }
         "delete" => {
             let id = id_of(&args[1])?;
             let Live { text, .. } = stored(conn, &def, id)?.ok_or_else(|| format!("集合“{collection}”里没有线上的记录 {id}。"))?;
-            access::remove_live(conn, &def, id, &text, actor, "函数删除").map_err(|(_, e)| e)?;
+            access::remove_live(conn, &def, id, &text, actor, &format!("函数删除{mark}")).map_err(|(_, e)| e)?;
             Ok(json!(id))
         }
         other => Err(format!("没有叫 db.{other} 的操作。")),
@@ -861,7 +866,26 @@ fn crypto(args: &Value) -> Result<Value, String> {
 /// writer is not held while a service is waited for. A trial run (`dry`) sends nothing to a service and signs
 /// nothing for real: a draft reaches nothing outside before a person publishes it.
 pub fn run(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, dry: bool) -> Outcome {
-    run_as(conn, uploads, name, source, call, dry, None)
+    run_as(conn, uploads, name, source, call, if dry { How::Draft } else { How::Live }, None)
+}
+
+/// A live run that keeps nothing: the published function against the live data, as it would go at this moment,
+/// with everything it writes undone and nothing sent to an outside service (as in a trial run). What a member's
+/// assistant shows that member before they approve a change. Unlike a trial run (`run` with `dry`) it reads no
+/// draft: a member is never shown what is not published.
+pub fn rehearse(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call) -> Outcome {
+    run_as(conn, uploads, name, source, call, How::Rehearse, None)
+}
+
+/// How a run goes about it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum How {
+    /// What is published, kept.
+    Live,
+    /// A trial against the drafts: nothing kept, nothing sent outside.
+    Draft,
+    /// What is published, with nothing kept and nothing sent outside (`rehearse`).
+    Rehearse,
 }
 
 /// `run` on a reader, beside other runs: a run that only reads needs no turn at the writer. One that asks to write
@@ -869,10 +893,12 @@ pub fn run(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &C
 /// called a service by then (it is not run again: the service would be asked twice), or `at_once`: then it moves
 /// to the writer, takes its turn there, and goes on, reading and writing there from then on.
 pub fn run_reading(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, on: &OnReader<'_>) -> Outcome {
-    run_as(conn, uploads, name, source, call, false, Some(on))
+    run_as(conn, uploads, name, source, call, How::Live, Some(on))
 }
 
-fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, dry: bool, reading: Option<&OnReader<'_>>) -> Outcome {
+fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Call, how: How, reading: Option<&OnReader<'_>>) -> Outcome {
+    // `dry`: the drafts are what it reads. `trial`: nothing it does counts.
+    let (dry, trial) = (how == How::Draft, how != How::Live);
     // What the run writes is kept or undone as one; a write that fails undoes only itself, so the script can carry on.
     // With no transaction around it the run is one of its own, and on SQLite that takes the write lock before the
     // script starts, while waiting for another process that is writing is still possible: SQLite refuses at once
@@ -894,9 +920,14 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
         Err(e) => return failed(e, vec![]),
     };
     let query: serde_json::Map<String, Value> = call.query.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-    let req = json!({ "method": call.method, "path": call.path, "query": query, "body": call.body, "member": call.member, "headers": call.headers, "raw": call.raw, "ip": call.ip, "timer": call.timer }).to_string();
+    let req = json!({ "method": call.method, "path": call.path, "query": query, "body": call.body, "member": call.member, "headers": call.headers, "raw": call.raw, "ip": call.ip, "timer": call.timer, "assistant": call.assistant }).to_string();
     let owner = call.member.as_ref().and_then(|m| m["id"].as_i64());
     let actor = format!("fn:{}", name.rsplit_once('.').map_or(name, |(stem, _)| stem));
+    // What an assistant's call writes says so in its history: whose assistant, and that they approved it.
+    let mark = match (call.assistant, owner) {
+        (true, Some(id)) => format!("（会员 #{id} 的助理代办，本人同意）"),
+        _ => String::new(),
+    };
 
     let (to_host, from_script) = channel();
     let (answer, answers) = channel();
@@ -920,6 +951,14 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                     }
                 }
                 Ok(ToHost::Data(op, args)) => {
+                    if WRITES.contains(&op.as_str()) && call.reads_only {
+                        // Said to the script, which wrote nothing: the read goes on, or fails, without the write.
+                        let refused = json!({ "error": "这次调用是助理替本人做的读取，没有问过本人，所以不能写数据或发通知。要写的事声明成 change，助理会先问本人；只是顺手记一笔的，req.assistant 为 true 时跳过。" });
+                        if answer.send(refused.to_string()).is_err() {
+                            break Err("运行环境意外结束了。".to_string());
+                        }
+                        continue;
+                    }
                     if WRITES.contains(&op.as_str()) {
                         if let (Some(on), None) = (reading, writer.get()) {
                             if asked == 0 && !on.at_once {
@@ -961,7 +1000,7 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                             // deadline left from before that wait nothing more would be written here, quietly.
                             let _ = at.stop_at(Some(clock.deadline()));
                             crate::hooks::fire(at, "notify", &text, json!({ "function": call.path }));
-                            if dry && logs.len() < MAX_LOG_LINES {
+                            if trial && logs.len() < MAX_LOG_LINES {
                                 logs.push(format!("notify（试运行，不会真的发）：{}", text.chars().take(400).collect::<String>()));
                             }
                             Ok(Value::Null)
@@ -969,7 +1008,7 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                     } else if op == "service" {
                         if wrote {
                             Err("这次运行已经写过数据，写过以后不能再调外部服务：先调外部服务，再写数据。".to_string())
-                        } else if reading.is_none() && !dry {
+                        } else if reading.is_none() && !trial {
                             again = Again::OnReader;
                             break Err("这次运行要调外部服务，换到只读的连接上重新运行。".to_string());
                         } else if asked >= MAX_SERVICE_CALLS {
@@ -980,7 +1019,7 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                             let a: Value = serde_json::from_str(&args).unwrap_or_default();
                             // Reading the service is SQL on the run's clock, which a wait before may have moved on.
                             let _ = at.stop_at(Some(clock.deadline()));
-                            let out = match (dry, reading) {
+                            let out = match (trial, reading) {
                                 // A trial: everything is checked, nothing is sent.
                                 (true, _) | (_, None) => crate::services::call(at, data_dir, &a, false),
                                 (false, Some(on)) => match Waiting::take(on) {
@@ -1000,8 +1039,8 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                                 };
                                 let method = a[2]["method"].as_str().map_or_else(|| if a[2]["json"].is_null() && a[2]["form"].is_null() && a[2]["body"].is_null() { "GET".into() } else { "POST".into() }, str::to_ascii_uppercase);
                                 let path: String = a[1].as_str().unwrap_or_default().chars().take(200).collect();
-                                let trial = if dry { "（试运行，没有真的发）" } else { "" };
-                                logs.push(format!("services.call {} {method} {path} → {said}（{} 毫秒）{trial}", a[0].as_str().unwrap_or_default(), waited.elapsed().as_millis()));
+                                let tried = if trial { "（试运行，没有真的发）" } else { "" };
+                                logs.push(format!("services.call {} {method} {path} → {said}（{} 毫秒）{tried}", a[0].as_str().unwrap_or_default(), waited.elapsed().as_millis()));
                             }
                             out
                         }
@@ -1014,8 +1053,8 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                                 at.stop_at(Some(clock.deadline())).map_err(db)?;
                                 // A trial signs nothing for real: a signature is as good as the key to whoever gets it.
                                 return match a[0].as_str() {
-                                    Some("hmac") => crate::services::hmac(at, data_dir, &a, !dry),
-                                    Some("sign") => crate::services::sign(at, data_dir, &a, !dry),
+                                    Some("hmac") => crate::services::hmac(at, data_dir, &a, !trial),
+                                    Some("sign") => crate::services::sign(at, data_dir, &a, !trial),
                                     Some("verify") => crate::services::verify(at, &a),
                                     _ => Err("services 只有 call、hmac、sign、verify。".into()),
                                 };
@@ -1035,7 +1074,7 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                             // On Postgres a statement that fails spoils everything up to the nearest savepoint.
                             let one = at.savepoint("hc_fn_call").map_err(db)?;
                             let accounts = crate::ends::accounts_at(at, call.path.trim_start_matches('/'), dry);
-                            let out = data_call(at, uploads, &op, &a, dry, &actor, owner, call.timer.is_some(), &accounts);
+                            let out = data_call(at, uploads, &op, &a, dry, &actor, owner, call.timer.is_some(), &accounts, &mark);
                             match one.release() {
                                 Ok(()) => out,
                                 Err(e) => out.and(Err(db(e))),
@@ -1084,7 +1123,7 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
     };
     (out.wrote, out.again) = (wrote, again);
     // Kept only when the run ended well and is not a trial.
-    let keep = !dry && out.error.is_none() && out.status < 400;
+    let keep = !trial && out.error.is_none() && out.status < 400;
     if !keep {
         drop(moved.take());
         whole.rollback();
@@ -1141,6 +1180,42 @@ pub fn compute(script: &str, records: &[Value]) -> Result<Vec<Value>, String> {
         Ok(Value::Array(out)) if out.len() == records.len() => Ok(out),
         _ => Err("script 没有给每条记录一个结果。".into()),
     }
+}
+
+/// What the function file `name` exports as `export` (`export const assistant = {…}`), as JSON; null when it
+/// exports no such thing. The file is loaded in the sandbox as for a run, with what it imports (`mode`: from the
+/// drafts or from what is published), and its handler is not called. Nothing is read or written meanwhile: a data
+/// call made while the file loads is refused.
+pub fn declared(conn: &Connection, mode: Mode, name: &str, source: &str, export: &str) -> Result<Value, String> {
+    let made = prepared(name, source)?;
+    let mut modules = gather(conn, mode, name, &made.imports, None)?;
+    modules.push((name.to_string(), made.js.to_string()));
+    // A file of its own beside the function, so that `./` in it means the function's folder.
+    let (dir, file) = name.rsplit_once('/').map_or(("", name), |(dir, file)| (dir, file));
+    let asker = format!("{dir}{}__hc_declared.js", if dir.is_empty() { "" } else { "/" });
+    let source = format!("import * as m from \"./{file}\";\nexport default function () {{ return m[{}] ?? null; }}", json!(export));
+    let clock = Clock::new(TIME);
+    let (to_host, from_script) = channel();
+    let (answer, answers) = channel();
+    std::thread::Builder::new()
+        .name("hc-declared".into())
+        .stack_size(4 * STACK)
+        .spawn(move || engine(asker, source, modules, "null".into(), clock, to_host, answers))
+        .map_err(|e| format!("启动运行环境失败：{e}"))?;
+    let text = loop {
+        match from_script.recv_timeout(TIME + Duration::from_secs(2)) {
+            Ok(ToHost::Log(_)) => {}
+            Ok(ToHost::Data(..)) => {
+                if answer.send(json!({ "error": "读函数文件的声明时不能读写数据：把这些放进函数里面。" }).to_string()).is_err() {
+                    break Err("运行环境意外结束了。".to_string());
+                }
+            }
+            Ok(ToHost::Done(r)) => break r,
+            Err(RecvTimeoutError::Timeout) => break Err(too_long()),
+            Err(RecvTimeoutError::Disconnected) => break Err("运行环境意外结束了。".to_string()),
+        }
+    }?;
+    serde_json::from_str(&text).map_err(|e| format!("声明读不出来：{e}"))
 }
 
 /// Writes a run down when there is something to see: it failed, or the script logged.
@@ -1256,7 +1331,7 @@ pub(crate) fn trial(conn: &Connection, uploads: &Path, a: RunFunction) -> Result
         return Err(format!("请求的内容太大：线上最多收 {} KB。", MAX_BODY / 1024));
     }
     let body = body.unwrap_or_else(|| if raw.is_empty() { Value::Null } else { serde_json::from_str(&raw).unwrap_or_else(|_| json!(raw)) });
-    let call = Call { method: method.as_deref().unwrap_or("GET").to_ascii_uppercase(), path: path.to_string(), query, body, member, headers, raw, ip: "127.0.0.1".into(), timer: None };
+    let call = Call { method: method.as_deref().unwrap_or("GET").to_ascii_uppercase(), path: path.to_string(), query, body, member, headers, raw, ip: "127.0.0.1".into(), timer: None, assistant: false, reads_only: false };
     Ok(done(run(conn, uploads, &name, &source, &call, true)))
 }
 

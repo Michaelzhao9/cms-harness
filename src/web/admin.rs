@@ -123,7 +123,7 @@ pub fn people_of(conn: &Connection, site_name: &str, name: &str) -> Option<Value
 /// The nav. It keeps itself tight: an item is there while it is useful and gone when it is not.
 /// `has_media`: there are uploaded files.
 /// The nav context every admin page passes to `base.html`. `current` names the page: `web`, `c:<name>`,
-/// `v:<view>`, `a:<surface>` (its basics), `p:<surface>` (its people), `timers`, `media`, `publish`, `releases`,
+/// `v:<view>`, `a:<surface>` (its basics), `p:<surface>` (its people), `ai:<surface>` (its assistant), `timers`, `media`, `publish`, `releases`,
 /// `tools` or `settings`. It also carries the admin's look: `mark` (a
 /// `MARKS` key) and `chat` (`docked`, `floating` or `mini`).
 pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) -> Value {
@@ -213,7 +213,10 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
             // Its name, who may enter and its removal are a page of the same folder, for an admin: so every
             // surface has the folder for them.
             let at_basics = current == format!("a:{name}");
-            let in_config = at_people || at_basics || set_up.iter().any(|c| shown(c, current));
+            // Its assistant's settings (the model's address, key and name) are a page of the folder too, right
+            // below its people: an admin's, like the rest of what the surface runs on.
+            let at_assistant = current == format!("ai:{name}");
+            let in_config = at_people || at_basics || at_assistant || set_up.iter().any(|c| shown(c, current));
             if people || !set_up.is_empty() || builds {
                 let mut items = set_up.clone();
                 items.sort_by_key(|c| (c["position"].as_i64().unwrap_or(i64::MAX), c["name"].as_str().unwrap_or_default().to_string()));
@@ -222,6 +225,7 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
                     "basics": builds.then(|| json!({ "href": if site { "/admin/basics".to_string() } else { format!("/admin/e/{name}/basics") }, "here": at_basics })),
                     "items": items,
                     "people": people.then(|| json!({ "href": href, "here": at_people, "title": title })),
+                    "assistant": (builds && e["status"] != "deleting").then(|| json!({ "href": if site { "/admin/assistant".to_string() } else { format!("/admin/e/{name}/assistant") }, "here": at_assistant })),
                     "open": in_config || user.prefs[format!("cfg_{name}")] == "open",
                     "pending": set_up.iter().any(|c| c["pending"] == true),
                 });

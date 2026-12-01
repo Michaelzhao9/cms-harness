@@ -700,7 +700,7 @@ impl Posted {
     }
 }
 
-async fn read_posted(req: Request) -> Result<Posted, Out> {
+pub(super) async fn read_posted(req: Request) -> Result<Posted, Out> {
     let multipart = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("multipart/form-data"));
     let mut posted = Posted::default();
     if !multipart {

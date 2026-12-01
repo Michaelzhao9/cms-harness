@@ -19,6 +19,18 @@ fn refuse(status: StatusCode, why: &str) -> Response {
     answer(status.as_u16(), &json!({ "error": why }))
 }
 
+/// What a function answered, before it is a response: the status and the body. A page's request gets it as a
+/// response; a member's assistant, which calls through this same door, reads it as it is.
+pub type Said = (u16, Value);
+
+fn said(status: StatusCode, why: &str) -> Said {
+    (status.as_u16(), json!({ "error": why }))
+}
+
+fn response((status, body): Said) -> Response {
+    answer(status, &body)
+}
+
 
 /// `a=1&b=%E5%B0%8F` as an object of text.
 fn form(text: &str) -> Value {
@@ -46,7 +58,7 @@ fn body_of(headers: &HeaderMap, bytes: &[u8]) -> Result<Value, &'static str> {
 pub fn respond(app: &App, conn: &Connection, mode: Mode, call: Call) -> Response {
     let asked = call.path.clone();
     match respond_as(app, conn, mode, call, &asked, None) {
-        Ran::Answered(resp, _) => resp,
+        Ran::Answered(resp, _) => response(resp),
         Ran::Writes | Ran::Fetches => refuse(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED),
     }
 }
@@ -54,7 +66,7 @@ pub fn respond(app: &App, conn: &Connection, mode: Mode, call: Call) -> Response
 /// How a run went: answered (and, on a reader, what is left to write down in the log); or it asked to write on a
 /// reader and is to run again at the writer; or it asked for a service at the writer and is to run again on a reader.
 enum Ran {
-    Answered(Response, Option<Box<(Call, func::Outcome)>>),
+    Answered(Said, Option<Box<(Call, func::Outcome)>>),
     Writes,
     Fetches,
 }
@@ -62,17 +74,25 @@ enum Ran {
 /// `asked`: the address the request came for, which `call.path` is not when the site's function answers on a
 /// surface's own address (`ready`). It is the address a function is remembered by when it writes (`App::fn_writes`),
 /// for that is all a request has to look it up by before it has a connection.
-fn respond_as(app: &App, conn: &Connection, mode: Mode, call: Call, asked: &str, reading: Option<&func::OnReader<'_>>) -> Ran {
+/// The door every call to a function comes through, and the file that answers it; or the refusal. A surface only
+/// members may enter: its functions are behind the same door as its pages.
+fn admit(conn: &Connection, mode: Mode, call: &Call) -> Result<(String, String), Said> {
     let rel = call.path.trim_start_matches('/');
-    // A surface only members may enter: its functions are behind the same door as its pages.
     if mode == Mode::Live {
         match crate::ends::door(conn, &crate::ends::load(conn, false), rel, call.member.as_ref()) {
             crate::ends::Door::Open => {}
-            crate::ends::Door::Login => return Ran::Answered(refuse(StatusCode::UNAUTHORIZED, "请先登录。"), None),
-            crate::ends::Door::Refused => return Ran::Answered(refuse(StatusCode::FORBIDDEN, "你的账号不能用这个功能。"), None),
+            crate::ends::Door::Login => return Err(said(StatusCode::UNAUTHORIZED, "请先登录。")),
+            crate::ends::Door::Refused => return Err(said(StatusCode::FORBIDDEN, "你的账号不能用这个功能。")),
         }
     }
-    let Some((name, source)) = func::file_of(conn, mode, &call.path) else { return Ran::Answered(refuse(StatusCode::NOT_FOUND, "没有这个功能。"), None) };
+    func::file_of(conn, mode, &call.path).ok_or_else(|| said(StatusCode::NOT_FOUND, "没有这个功能。"))
+}
+
+fn respond_as(app: &App, conn: &Connection, mode: Mode, call: Call, asked: &str, reading: Option<&func::OnReader<'_>>) -> Ran {
+    let (name, source) = match admit(conn, mode, &call) {
+        Ok(found) => found,
+        Err(refused) => return Ran::Answered(refused, None),
+    };
     let uploads = app.data_dir.join("uploads");
     let out = match reading {
         Some(on) => func::run_reading(conn, &uploads, &name, &source, &call, on),
@@ -85,9 +105,9 @@ fn respond_as(app: &App, conn: &Connection, mode: Mode, call: Call, asked: &str,
     }
     let resp = match (&out.error, mode) {
         // The script's own words go to the log (and to the builder in preview), never to a visitor.
-        (Some(_), Mode::Live) => refuse(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED),
-        (Some(e), Mode::Preview) => answer(500, &json!({ "error": e, "logs": out.logs })),
-        (None, _) => answer(out.status, &out.body),
+        (Some(_), Mode::Live) => said(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED),
+        (Some(e), Mode::Preview) => (500, json!({ "error": e, "logs": out.logs })),
+        (None, _) => (out.status, out.body.clone()),
     };
     match (mode, reading.is_some()) {
         (Mode::Live, false) => {
@@ -136,15 +156,70 @@ pub async fn live(app: Shared, req: Request) -> Response {
     let raw = String::from_utf8_lossy(&bytes).into_owned();
     let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
     let ip = super::client_key(&parts.headers, peer, super::trust_proxy());
-    let call = Call { method, path, query, body, member: None, headers, raw, ip, timer: None };
-    let failed = |e: tokio::task::JoinError| refuse(StatusCode::INTERNAL_SERVER_ERROR, &format!("服务器内部错误：{e}"));
+    let call = Call { method, path, query, body, member: None, headers, raw, ip, timer: None, assistant: false, reads_only: false };
+    response(run_live(app, call, Who::Session { token, site_path }).await)
+}
+
+/// Whose call it is: how the member behind it is found, at the connection the function runs on.
+#[derive(Clone)]
+enum Who {
+    /// A request: the member behind its session, if any; and on a surface's own address the site's function when
+    /// the surface has none at that path (`ready`).
+    Session { token: Option<String>, site_path: Option<String> },
+    /// A member's assistant, calling for them (`as_member`): that member as they are now, when the function's
+    /// surface takes their account; otherwise nobody, as for a page of another surface.
+    Member(i64),
+}
+
+impl Who {
+    fn ready(&self, app: &App, conn: &Connection, mut call: Call) -> Call {
+        match self {
+            Who::Session { token, site_path } => ready(app, conn, call, token.as_deref(), site_path.as_deref()),
+            Who::Member(id) => {
+                let accounts = crate::ends::accounts_at(conn, call.path.trim_start_matches('/'), false);
+                call.member = crate::members::by_id(conn, *id).and_then(|m| m.on(&accounts)).map(|m| crate::members::member_json(&m));
+                call
+            }
+        }
+    }
+}
+
+/// A call a member's assistant makes for them, through the door a page's request comes through (`admit`) and run
+/// the same way: whatever the function refuses that person, it refuses their assistant.
+pub async fn as_member(app: Shared, call: Call, member: i64) -> Said {
+    run_live(app, call, Who::Member(member)).await
+}
+
+/// What a call would answer if it ran now, through the same door, with nothing it writes kept and nothing sent
+/// outside (`func::rehearse`): what a member is shown before they approve a change.
+pub async fn rehearse_as(app: Shared, call: Call, member: i64) -> Said {
+    tokio::task::spawn_blocking(move || {
+        let conn = app.conn();
+        let call = Who::Member(member).ready(&app, &conn, call);
+        let (name, source) = match admit(&conn, Mode::Live, &call) {
+            Ok(found) => found,
+            Err(refused) => return refused,
+        };
+        let out = func::rehearse(&conn, &app.data_dir.join("uploads"), &name, &source, &call);
+        match out.error {
+            Some(_) => said(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED),
+            None => (out.status, out.body),
+        }
+    })
+    .await
+    .unwrap_or_else(|e| said(StatusCode::INTERNAL_SERVER_ERROR, &format!("服务器内部错误：{e}")))
+}
+
+/// A live call, run: on a reader when it only reads, at the writer when it writes.
+async fn run_live(app: Shared, call: Call, who: Who) -> Said {
+    let failed = |e: tokio::task::JoinError| said(StatusCode::INTERNAL_SERVER_ERROR, &format!("服务器内部错误：{e}"));
     // A function that only reads runs on a reader, beside the others; one that writes waits its turn at the
     // writer. Which is which is learnt from its runs (`App::fn_writes`): one that asks to write on a reader is
     // stopped there, having written nothing, and run again at the writer.
     let known = app.fn_writes.lock().unwrap_or_else(|e| e.into_inner()).contains(&call.path);
     if !known {
-        let (a, c, t, s) = (app.clone(), call.clone(), token.clone(), site_path.clone());
-        match tokio::task::spawn_blocking(move || on_reader(&a, &c, t.as_deref(), s.as_deref(), false)).await {
+        let (a, c, w) = (app.clone(), call.clone(), who.clone());
+        match tokio::task::spawn_blocking(move || on_reader(&a, &c, &w, false)).await {
             Ok(Some(resp)) => return resp,
             Ok(None) => {}
             Err(e) => return failed(e),
@@ -157,7 +232,7 @@ pub async fn live(app: Shared, req: Request) -> Response {
         let _turn = turn;
         let ran = {
             let conn = app.conn();
-            let to_run = ready(&app, &conn, call.clone(), token.as_deref(), site_path.as_deref());
+            let to_run = who.ready(&app, &conn, call.clone());
             respond_as(&app, &conn, Mode::Live, to_run, &call.path, None)
         };
         match ran {
@@ -166,9 +241,9 @@ pub async fn live(app: Shared, req: Request) -> Response {
             // writer only when it starts to write: it is known to call a service first and write after.
             Ran::Fetches => {
                 let _ = app.fn_writes.lock().unwrap_or_else(|e| e.into_inner()).remove(&call.path);
-                on_reader(&app, &call, token.as_deref(), site_path.as_deref(), true).unwrap_or_else(|| refuse(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED))
+                on_reader(&app, &call, &who, true).unwrap_or_else(|| said(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED))
             }
-            Ran::Writes => refuse(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED),
+            Ran::Writes => said(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED),
         }
     })
     .await
@@ -178,12 +253,12 @@ pub async fn live(app: Shared, req: Request) -> Response {
 /// A live run on a reader, answered; `None` when it asked to write and is to run again at the writer (its address
 /// is then remembered as one that writes). With `at_once` it is not run again: it moves to the writer itself when
 /// it first writes.
-fn on_reader(app: &App, call: &Call, token: Option<&str>, site_path: Option<&str>, at_once: bool) -> Option<Response> {
+fn on_reader(app: &App, call: &Call, who: &Who, at_once: bool) -> Option<Said> {
     let ran = {
         let reader = app.read();
         let upgrade = || (!reader.is_writer()).then(|| app.conn());
         let on = app.on_reader(&upgrade, at_once);
-        respond_as(app, &reader, Mode::Live, ready(app, &reader, call.clone(), token, site_path), &call.path, Some(&on))
+        respond_as(app, &reader, Mode::Live, who.ready(app, &reader, call.clone()), &call.path, Some(&on))
     };
     match ran {
         Ran::Answered(resp, logged) => {
@@ -203,7 +278,7 @@ fn on_reader(app: &App, call: &Call, token: Option<&str>, site_path: Option<&str
             writes.insert(call.path.clone());
             None
         }
-        _ => Some(refuse(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED)),
+        _ => Some(said(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED)),
     }
 }
 
