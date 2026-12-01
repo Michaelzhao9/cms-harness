@@ -54,12 +54,24 @@ fn target(page: &str, raw: &str) -> Option<String> {
     if path.is_empty() || path.starts_with("//") || path.split('/').next().is_some_and(|first| first.contains(':')) {
         return None;
     }
-    let abs = if path.starts_with('/') {
+    let joined = if path.starts_with('/') {
         path.to_string()
     } else {
         // Beside the page: `about` on `/shop/index` is `/shop/about`.
-        format!("{}/{}", page.rsplit_once('/').map_or("", |(dir, _)| dir), path.trim_start_matches("./"))
+        format!("{}/{}", page.rsplit_once('/').map_or("", |(dir, _)| dir), path)
     };
+    // As the browser walks it: `.` stays, `..` goes up, and never above the site.
+    let mut parts: Vec<&str> = vec![];
+    for part in joined.split('/').skip(1) {
+        match part {
+            "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    let abs = format!("/{}", parts.join("/"));
     // The server's own pages and the preview's helpers are not the site's.
     (!["/_hc/", "/admin", "/api/", "/mcp"].iter().any(|p| abs.starts_with(p))).then_some(abs)
 }
@@ -67,6 +79,8 @@ fn target(page: &str, raw: &str) -> Option<String> {
 /// Whether an address answers in the drafts.
 fn exists(app: &App, conn: &Connection, path: &str) -> bool {
     match path.strip_prefix("/uploads/") {
+        // A member's file is kept apart from the media library's.
+        Some(name) if name.starts_with("m/") => crate::media::read_member_file(app, conn, &name[2..]).is_some(),
         Some(name) => crate::media::read(app, name).is_some(),
         None => crate::pages::draft(app, conn, path).0 != 404,
     }

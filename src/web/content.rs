@@ -952,13 +952,7 @@ pub(super) fn members_page(app: &App, user: &AdminUser, params: &Params, error: 
         return Err(Out::Fail(StatusCode::NOT_FOUND, "网站没有打开会员登录，所以没有用户管理。".into()));
     }
     let def = crate::members::members_def();
-    let views = tool(app, user, "list_views", json!({})).map_err(internal)?;
-    let custom: Option<ViewDef> = views
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|v| v["definition"]["collection"] == crate::members::MEMBERS)
-        .and_then(|v| serde_json::from_value(v["definition"].clone()).ok());
+    let (custom, base) = members_screen(app, user)?;
     let heading = custom.as_ref().map_or_else(|| "用户管理".to_string(), |v| v.title.clone());
     let names: Vec<String> = custom.as_ref().map_or_else(|| def.fields.iter().map(|f| f.name.clone()).collect(), |v| v.columns.clone());
     let columns: Vec<&crate::schema::FieldDef> = names.iter().filter_map(|n| def.field(n)).collect();
@@ -1008,7 +1002,7 @@ pub(super) fn members_page(app: &App, user: &AdminUser, params: &Params, error: 
         if page > 1 {
             parts.push(format!("page={page}"));
         }
-        if parts.is_empty() { "/admin/members".to_string() } else { format!("/admin/members?{}", parts.join("&")) }
+        if parts.is_empty() { base.clone() } else { format!("{base}?{}", parts.join("&")) }
     };
     let pages = ((total + MEMBER_PAGE - 1) / MEMBER_PAGE).max(1);
     let tabs: Vec<Value> = [("", "全部"), ("active", "正常"), ("disabled", "已停用")].iter().map(|(k, l)| json!({ "href": href(k, 1), "label": l, "on": *k == tab })).collect();
@@ -1026,6 +1020,21 @@ pub(super) fn members_page(app: &App, user: &AdminUser, params: &Params, error: 
             "prev": (page > 1).then(|| href(tab, page - 1)), "next": (page < pages).then(|| href(tab, page + 1)) })),
     });
     Ok(Out::Page(StatusCode::OK, "members.html", shell(app, user, "members", ctx)))
+}
+
+/// The screen over the members the chat made, when there is one, and where this page is: at that screen's
+/// address, else on the site's People page. (`/admin/members` only sends on to People, without what was asked:
+/// a tab, a search or a page linked there would be lost.)
+fn members_screen(app: &App, user: &AdminUser) -> Result<(Option<ViewDef>, String), Out> {
+    let views = tool(app, user, "list_views", json!({})).map_err(internal)?;
+    let custom: Option<ViewDef> = views
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|v| v["definition"]["collection"] == crate::members::MEMBERS)
+        .and_then(|v| serde_json::from_value(v["definition"].clone()).ok());
+    let base = custom.as_ref().map_or_else(|| "/admin/people".to_string(), |v| format!("/admin/v/{}", v.name));
+    Ok((custom, base))
 }
 
 fn url_escape(s: &str) -> String {
@@ -1049,28 +1058,25 @@ pub async fn member_data(State(app): State<Shared>, Extension(user): Extension<A
             Out::Page(_, name, ctx) => Out::Page(StatusCode::BAD_REQUEST, name, ctx),
             other => other,
         });
-        let typed = |value: &str| match value {
-            "true" => json!(true),
-            "false" => json!(false),
-            v => v.parse::<i64>().map(Value::from).or_else(|_| v.parse::<f64>().map(Value::from)).unwrap_or_else(|_| json!(v)),
-        };
+        // What the member has now: an attribute that was not typed again goes, and one that is text stays text.
+        // Read from the member's own row: a list is a page of members, and this one may be on a later page.
+        let had: Map<String, Value> =
+            app.conn().query_row("SELECT data FROM members WHERE id = ?1", [id], |r| r.get::<_, String>(0)).ok().and_then(|d| serde_json::from_str(&d).ok()).unwrap_or_default();
+        let typed = |key: &str, value: &str| crate::members::typed_attribute(value, had.get(key));
         let mut patch = Map::new();
         match &pairs {
             Some(pairs) => pairs.iter().for_each(|(k, v)| {
-                patch.insert(k.clone(), typed(v));
+                patch.insert(k.clone(), typed(k, v));
             }),
             None => {
                 for pair in line.split([',', '，', '\n']).map(str::trim).filter(|p| !p.is_empty()) {
                     let Some((key, value)) = pair.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else {
                         return refuse(format!("“{pair}”看不懂：属性写成 名字=值，多个用逗号隔开，比如 kind=teacher, class=3。"));
                     };
-                    patch.insert(key.to_string(), typed(value));
+                    patch.insert(key.to_string(), typed(key, value));
                 }
             }
         }
-        // An attribute the member has that was not typed again goes.
-        let listed = tool(&app, &user, "list_members", json!({ "limit": 200 })).map_err(internal)?;
-        let had = listed["items"].as_array().into_iter().flatten().find(|m| m["id"] == id).and_then(|m| m["data"].as_object().cloned()).unwrap_or_default();
         // The line above is read back as it was shown: a value that holds a comma or a line break would come back
         // as several attributes (`city=x, kind=teacher`, where a function kept what a member typed as their city).
         if let Some((key, value)) = had.iter().filter(|_| pairs.is_none()).find(|(_, v)| v.as_str().is_some_and(|s| s.contains([',', '，', '\n']))) {
@@ -1080,7 +1086,7 @@ pub async fn member_data(State(app): State<Shared>, Extension(user): Extension<A
             patch.insert(key, Value::Null);
         }
         match tool(&app, &user, "set_member_data", json!({ "id": id, "data": patch, "note": "后台修改会员属性" })) {
-            Ok(_) => Ok(Out::Go("/admin/members".into())),
+            Ok(_) => Ok(Out::Go(members_screen(&app, &user)?.1)),
             Err(e) => refuse(e),
         }
     })
@@ -1103,7 +1109,7 @@ pub async fn member_status(State(app): State<Shared>, Extension(user): Extension
     blocking(move || {
         let note = if f.status == "disabled" { "后台停用会员" } else { "后台恢复会员" };
         match tool(&app, &user, "set_member_status", json!({ "id": id, "status": f.status, "note": note })) {
-            Ok(_) => Ok(Out::Go("/admin/members".into())),
+            Ok(_) => Ok(Out::Go(members_screen(&app, &user)?.1)),
             Err(e) => members_page(&app, &user, &vec![], Some(e)),
         }
     })

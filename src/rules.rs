@@ -5,7 +5,8 @@
 //! record.owner == member.id and data.stars == record.stars
 //! ```
 //!
-//! `record.<field>`, `record.id`, `record.owner`; `member` (logged in), `member.id`, `member.email`, `member.name`;
+//! `record.<field>`, `record.id`, `record.owner`; `member` (logged in), `member.id`, `member.email`, `member.name`,
+//! `member.end` (the surface the account is one of; `''` for the site), `member.<attribute>`;
 //! `data.<field>`; numbers, 'text', true, false, null; `== != < <= > >=`; `and or not` (also `&& || !`); brackets.
 //!
 //! A rule may also look past the record in hand:
@@ -27,7 +28,7 @@ use serde_json::Value;
 
 pub const MAX_LEN: usize = 500;
 
-const PATHS: &str = "record.字段、record.id、record.owner、data.字段、member、member.id、member.email、member.name、member.属性、now、today、exists(集合, 条件)";
+const PATHS: &str = "record.字段、record.id、record.owner、data.字段、member、member.id、member.email、member.name、member.end、member.属性、now、today、exists(集合, 条件)";
 /// How many times one rule may look elsewhere: each `exists` and each step along a relation is a query of its own.
 const MAX_REACH: usize = 4;
 /// Values an `in [...]` may list.
@@ -382,8 +383,10 @@ impl Compiler<'_> {
             ("now", []) => return Ok(self.clock("%Y-%m-%dT%H:%M:%SZ")),
             ("today", []) => return Ok(self.clock("%Y-%m-%d")),
             ("member", []) => return Ok(self.given(self.member, "id")),
-            ("member", [f]) if matches!(f.as_str(), "id" | "email" | "name") || crate::members::attribute_name(f) => return Ok(self.given(self.member, f)),
-            ("member", [f, ..]) => return Err(format!("member 没有“{f}”：能用的是 member.id、member.email、member.name 和你给会员设的属性。")),
+            // `end`: the surface the account is one of (`''`: the site). Collections are shared by every surface, so
+            // this is how a rule keeps one to a surface's people.
+            ("member", [f]) if matches!(f.as_str(), "id" | "email" | "name" | "end") || crate::members::attribute_name(f) => return Ok(self.given(self.member, f)),
+            ("member", [f, ..]) => return Err(format!("member 没有“{f}”：能用的是 member.id、member.email、member.name、member.end（账号属于哪个端）和你给会员设的属性。")),
             ("it", _) if self.inner.is_none() => return Err("it 只能写在 exists(集合, 条件) 的条件里：它指那个集合里的一条记录。".into()),
             ("record" | "data", _) if door && self.inner.is_none() => {
                 return Err(format!("端的进门条件里不能用“{w}”：这里只看来的人是谁，能用的是 member、member.id、member.email、member.name、member.属性，以及 exists(集合, 条件)。"))

@@ -27,6 +27,9 @@ const MAX_TASKS: usize = 20;
 pub const USE_SKILL: &str = "use_skill";
 pub const READ_SKILL_FILE: &str = "read_skill_file";
 const CHANGE_FIELDS: usize = 5;
+/// A conversation nothing has changed in for this long is forgotten (`Store::forget_idle`): as long as an admin's
+/// session lasts.
+const FORGOTTEN_AFTER: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -164,6 +167,8 @@ pub struct Conversation {
     /// that only this conversation's tool calls wrote, with the word for the draft they left (`waiting`). An
     /// agreement made beforehand covers these and nothing else that waits.
     mine: HashMap<String, u64>,
+    /// When it last changed (`Store::forget_idle`).
+    touched: Option<std::time::Instant>,
 }
 
 impl Conversation {
@@ -228,11 +233,24 @@ impl Store {
         self.conversations.lock().unwrap_or_else(|e| e.into_inner()).get(token_hash).cloned().unwrap_or_default()
     }
 
+    /// Forgets the conversations nothing has changed in for `idle`. A session that ran out without a logout
+    /// leaves its conversation behind, pictures and files included, and nothing else would ever take it away. A
+    /// chat app's conversation is kept: it goes with its connection.
+    pub fn forget_idle(&self, idle: std::time::Duration) {
+        let mut all = self.conversations.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|key, c| c.running || key.starts_with("channel:") || c.touched.is_none_or(|t| t.elapsed() < idle));
+    }
+
     fn with<T>(&self, token_hash: &str, f: impl FnOnce(&mut Conversation) -> T) -> T {
+        // Looked at when a conversation begins, which is as often as they are left behind.
+        if !self.conversations.lock().unwrap_or_else(|e| e.into_inner()).contains_key(token_hash) {
+            self.forget_idle(FORGOTTEN_AFTER);
+        }
         let mut all = self.conversations.lock().unwrap_or_else(|e| e.into_inner());
         let conv = all.entry(token_hash.to_string()).or_insert_with(|| Conversation { id: self.next_id.fetch_add(1, Ordering::Relaxed) + 1, ..Default::default() });
         let out = f(conv);
         conv.revision += 1;
+        conv.touched = Some(std::time::Instant::now());
         drop(all);
         self.changed.notify_waiters();
         out
@@ -245,6 +263,7 @@ impl Store {
             Some(c) if c.id == id => {
                 f(c);
                 c.revision += 1;
+                c.touched = Some(std::time::Instant::now());
                 drop(all);
                 self.changed.notify_waiters();
                 true
@@ -656,7 +675,7 @@ pub fn start(app: Shared, user: &AdminUser, text: String, attachments: Vec<Attac
             return Err("上一条还在处理，请等它结束再发。".to_string());
         }
         let mut content = std::mem::take(&mut c.pending_results);
-        content.extend(std::mem::take(&mut c.notices).into_iter().map(Block::Text));
+        let notices: Vec<Block> = std::mem::take(&mut c.notices).into_iter().map(Block::Text).collect();
         // A new request starts with no plan; an answer to the model's question carries on with the one it had.
         if c.pending_ask.is_none() {
             c.tasks.clear();
@@ -676,8 +695,12 @@ pub fn start(app: Shared, user: &AdminUser, text: String, attachments: Vec<Attac
         if let Some(ask) = c.pending_ask.take() {
             let answer = blocks.iter().filter_map(|b| if let Block::Text(t) = b { Some(t.as_str()) } else { None }).collect::<Vec<_>>().join("\n");
             content.push(Block::ToolResult { tool_use_id: ask, content: format!("用户的回答：{answer}"), is_error: false });
+            // Every answer to the model's calls first, and only then words: a provider refuses a message with
+            // words between two answers.
+            content.extend(notices);
             content.extend(blocks.into_iter().filter(|b| matches!(b, Block::Image { .. } | Block::Document { .. })));
         } else {
+            content.extend(notices);
             content.extend(blocks);
         }
         c.question = None;
@@ -1115,6 +1138,32 @@ fn diff(target: &str, before: &Value, after: &Value) -> Vec<Change> {
     out
 }
 
+/// How much of one tool's answer goes back to the model, in bytes. It stays in the conversation for good, so an
+/// answer larger than the model can read (a picture's file read as text, a built script) would have every request
+/// after it refused, not only the next one.
+// ponytail: each answer by itself. Many large ones still fill what the model can read, and then the admin has to
+// start a new conversation; drop the oldest answers from what is sent if that is seen.
+pub const TOOL_RESULT_BYTES: usize = 200_000;
+
+/// A tool's answer as the model gets it: whole, or its beginning and the plain statement that the rest was left out.
+fn within_reading(mut content: String) -> String {
+    if content.len() <= TOOL_RESULT_BYTES {
+        return content;
+    }
+    let all = content.len();
+    let mut end = TOOL_RESULT_BYTES;
+    while !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    content.truncate(end);
+    content.push_str(&format!(
+        "\n（这个结果太长，后面的没有给出：一共 {} KB，这里只是前 {} KB。要看其余的，把范围缩小再查（limit、filter，或者只取要的那一条）；大文件不要整个读，用 edit_site_file 改其中一处。）",
+        all / 1024,
+        end / 1024
+    ));
+    content
+}
+
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(f).await.expect("tool task panicked")
 }
@@ -1286,11 +1335,11 @@ async fn run_tool(turn: &Turn<'_>, tool_id: &str, name: &str, input: &Value) -> 
                 c.steps.push(Step { kind, label, error: None });
                 c.changes.extend(changes);
             });
-            Block::ToolResult { tool_use_id: tool_id.into(), content: v.to_string(), is_error: false }
+            Block::ToolResult { tool_use_id: tool_id.into(), content: within_reading(v.to_string()), is_error: false }
         }
         Err(e) => {
             app.chat.update(token, id, |c| c.steps.push(Step { kind, label, error: Some(e.clone()) }));
-            Block::ToolResult { tool_use_id: tool_id.into(), content: e, is_error: true }
+            Block::ToolResult { tool_use_id: tool_id.into(), content: within_reading(e), is_error: true }
         }
     }
 }
@@ -1454,12 +1503,24 @@ async fn run(app: Shared, token: String, id: u64, actor: Actor, model: Arc<dyn c
                 return;
             }
         };
-        let stop = reply.stop.clone();
+        let mut reply = reply;
         let uses: Vec<(String, String, Value)> = reply.tool_uses().map(|(i, n, v)| (i.to_string(), n.to_string(), v.clone())).collect();
+        // A reply that says it stopped for its tools and calls none has simply ended.
+        let stop = if reply.stop == Stop::ToolUse && uses.is_empty() { Stop::EndTurn } else { reply.stop.clone() };
+        // Only a reply that stopped for its tools has them run. In one that was cut short, refused or ended, a
+        // call is left out of the history (the last may be half written): it would never get its answer, and
+        // every provider refuses a history with a call nobody answered, from then on.
+        if stop != Stop::ToolUse {
+            reply.content.retain(|b| !matches!(b, Block::ToolUse { .. }) && !matches!(b, Block::Opaque(v) if v["type"] == "tool_use"));
+        }
+        let said = reply.into_message();
         if !app.chat.update(&token, id, |c| {
             c.streaming.clear();
             c.thinking.clear();
-            c.messages.push(reply.into_message());
+            // Nor is a reply with nothing in it kept: no provider takes an empty message back.
+            if !said.content.is_empty() {
+                c.messages.push(said);
+            }
         }) {
             return;
         }

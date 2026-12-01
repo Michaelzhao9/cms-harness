@@ -82,14 +82,16 @@ pub fn plan(app: &App, host: &str, method: &Method, path: &str, query: Option<&s
         if !on || side(path) != Side::Site || shared_path(method, path) {
             return Plan::Stay;
         }
-        let raw = path.trim_start_matches('/').split('/').next().unwrap_or_default();
+        // However many slashes it began with: what follows the surface's name is cut from the same trimmed path.
+        let trimmed = path.trim_start_matches('/');
+        let raw = trimmed.split('/').next().unwrap_or_default();
         let first = crate::routes::decode(raw);
         if first.is_empty() {
             return Plan::Stay;
         }
         return match crate::ends::load(&app.read(), false).iter().find(|e| e.name == first) {
             Some(e) => {
-                let rest = &path[1 + raw.len()..];
+                let rest = &trimmed[raw.len()..];
                 Plan::Redirect(format!("{}{}{q}", crate::ends::origin_of(app, &e.name), if rest.is_empty() { "/" } else { rest }))
             }
             None => Plan::Stay,
@@ -136,6 +138,19 @@ fn host_key(s: &str) -> String {
     let s = s.to_ascii_lowercase();
     let host = s.split_once("://").map_or(s.as_str(), |(_, h)| h);
     host.strip_suffix(":443").or_else(|| host.strip_suffix(":80")).unwrap_or(host).to_string()
+}
+
+/// The origin of a language's own domain (the languages' `domain`), when `host` is one: a page there is posted
+/// from it, so it is the address a browser's write must come from. The site's own host is asked nothing.
+pub fn language_origin(app: &App, host: &str) -> Option<String> {
+    let (site, here) = (host_key(&app.origin), host_key(host));
+    if here.is_empty() || here == site {
+        return None;
+    }
+    let name = here.split(':').next().unwrap_or_default();
+    let langs = crate::langs::load(&app.read(), false)?;
+    let theirs = langs.list.iter().any(|l| l.domain.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(name)));
+    theirs.then(|| format!("{}://{here}", app.origin.split_once("://").map_or("http", |(scheme, _)| scheme)))
 }
 
 /// Saves the choice: an admin origin for separate addresses, `None` for one address.

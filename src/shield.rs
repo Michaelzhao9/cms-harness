@@ -1,13 +1,17 @@
 //! The shield: the kernel guards everything the environment serves, whoever built it and however. A page the AI wrote
 //! a minute ago is behind the same door as the rest, and nothing a site file, a tool call or a setting can open
-//! it. It has no page in the admin and nothing to switch: the level is `Config::default()` below, and changing
-//! it means changing this file.
+//! it. There is nothing to switch: the level is `Config::default()` below, and changing it means changing this
+//! file. The operations page (`/admin/ops`) shows what it caught.
 //!
 //! What it does, cheapest first, all decided in memory before a request reaches a handler:
 //! - the block list, and clients shut out for a while (a scanner's path, a request shaped like an attack, asking
 //!   for one missing address after another, or going over the limit again and again);
 //! - a count of requests per client per minute, the admin's own paths included (they are slowed, never shut out);
-//! - crawlers that say who they are: search engines pass, AI crawlers and scripting tools do not get pages;
+//! - crawlers that say who they are: search engines pass, and so do AI assistants reading a page for the person
+//!   who asked them and the indexes AI search answers from (`AI_READERS`); crawlers that collect pages in bulk to
+//!   train models on, and scripting tools, do not get pages. A name is only a name: everyone who gives one shares
+//!   that name's pages for the minute, from however many addresses, so taking a crawler's name buys a scraper
+//!   less than coming as a browser would;
 //! - a proof-of-work challenge for a client that reads page after page (or for every visitor, in strict mode):
 //!   a real browser pays a fraction of a second once, a crawler pays it on every address it comes from, and one
 //!   that goes on reading fast is asked again, for more work each time;
@@ -19,7 +23,11 @@
 //!   challenge, every such visitor is challenged for a while, so a flood of clients that run no script gets a
 //!   page of a few hundred bytes instead of the site.
 //!
-//! A client is its address; an IPv6 client is its /64, which is what one subscriber is given.
+//! A client is its address; an IPv6 client is its /64, which is what one subscriber is given. One that is shut
+//! out again is shut out for twice as long each time, a day at most.
+//!
+//! One thing is kept in the database and read for it: the block list (`shield_blocked`), which the top admin
+//! fills on the operations page from what was caught. It can only refuse more, never less, and never the admin.
 //!
 //! What it cannot do: a flood from thousands of addresses has to be stopped upstream (the host, a CDN), and a
 //! crawler driving real browsers through many addresses gets through, slower and at a cost.
@@ -36,6 +44,7 @@ pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS shield_events(id INTEGER PRIMARY KEY, at TEXT NOT NULL DEFAULT (datetime('now')), client TEXT NOT NULL,
   kind TEXT NOT NULL, path TEXT NOT NULL, ua TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS shield_events_at ON shield_events(at);
+CREATE TABLE IF NOT EXISTS shield_blocked(client TEXT PRIMARY KEY, at TEXT NOT NULL DEFAULT (datetime('now')), note TEXT NOT NULL DEFAULT '');
 ";
 
 /// Leading zero bits a challenge's hash needs: about 65,000 hashes, a fraction of a second in a browser.
@@ -49,6 +58,13 @@ const WINDOW: Duration = Duration::from_secs(60);
 const STRIKES: u32 = 3;
 const SHUT_OUT: Duration = Duration::from_secs(10 * 60);
 const PROBE_SHUT_OUT: Duration = Duration::from_secs(60 * 60);
+/// The longest a client is shut out, however often it comes back, and how long its earlier times are remembered.
+const LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
+/// Pages a minute for everyone who gives one crawler's name, together.
+// ponytail: a name is taken on trust up to this many pages a minute from all addresses at once, so the real
+// crawler can be made to wait a minute by someone using its name. Checking the address against what each crawler
+// publishes (reverse DNS, address lists) is the upgrade.
+pub const NAMED_PAGES: u32 = 300;
 /// Events kept: a week, and no more than this many a minute however many clients misbehave.
 const EVENTS_A_MINUTE: u32 = 60;
 // ponytail: every client seen in the last hour is one small entry; past this many the ones not seen this minute
@@ -125,25 +141,40 @@ pub enum Verdict {
     Challenge,
 }
 
-/// Crawlers that collect pages for AI models, by the name they give. Also listed in `robots.txt`.
-pub const AI_CRAWLERS: [&str; 16] = [
-    "GPTBot", "OAI-SearchBot", "ClaudeBot", "Claude-Web", "anthropic-ai", "CCBot", "Bytespider", "PerplexityBot", "Amazonbot", "meta-externalagent",
-    "Diffbot", "cohere-ai", "omgili", "ImagesiftBot", "YouBot", "Timpibot",
+/// Crawlers that collect pages in bulk for AI models to be trained on, by the name they give: refused, and listed
+/// in `robots.txt`.
+pub const AI_CRAWLERS: [&str; 13] = [
+    "GPTBot", "ClaudeBot", "Claude-Web", "anthropic-ai", "CCBot", "Bytespider", "Amazonbot", "meta-externalagent", "Diffbot", "cohere-ai", "omgili", "ImagesiftBot",
+    "Timpibot",
+];
+/// AI assistants reading a page for the person who asked them, and the indexes AI search answers from: they read
+/// on like search engines, so the site can be found and quoted by an assistant.
+pub const AI_READERS: [&str; 10] = [
+    "ChatGPT-User", "OAI-SearchBot", "Claude-User", "Claude-SearchBot", "PerplexityBot", "Perplexity-User", "DuckAssistBot", "MistralAI-User", "YouBot",
+    "meta-externalfetcher",
 ];
 const SEARCH_ENGINES: [&str; 9] = ["Googlebot", "bingbot", "Baiduspider", "YandexBot", "DuckDuckBot", "Sogou", "360Spider", "Applebot", "Slurp"];
 const TOOLS: [&str; 16] = [
     "python-requests", "python-urllib", "aiohttp", "httpx", "Scrapy", "curl/", "Wget", "Go-http-client", "libwww-perl", "Java/", "node-fetch", "axios/",
     "HeadlessChrome", "PhantomJS", "Puppeteer", "Playwright",
 ];
-/// Paths only a vulnerability scanner asks this server for.
-const PROBES: [&str; 14] = [
-    ".php", "/.env", "/.git", "/.aws", "/.ssh", "/wp-admin", "/wp-content", "/wp-includes", "/phpmyadmin", "/cgi-bin/", "/actuator/", "/.DS_Store", "/xmlrpc",
-    "/etc/passwd",
-];
+/// Whether `path` is one only a vulnerability scanner asks this server for. Whole names between slashes, so a
+/// page of the site whose own name begins like one (`/posts/phpmyadmin-tips`) is still a page.
+fn probing(path: &str) -> bool {
+    const NAMES: [&str; 11] = ["wp-admin", "wp-content", "wp-includes", "phpmyadmin", "xmlrpc", ".git", ".gitignore", ".aws", ".ssh", ".ds_store", ".env"];
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".php") || ["/cgi-bin/", "/actuator/", "/etc/passwd"].iter().any(|p| lower.contains(p)) || lower.split('/').any(|name| NAMES.contains(&name) || name.starts_with(".env."))
+}
 
 fn named(ua: &str, names: &[&str]) -> bool {
     let ua = ua.to_ascii_lowercase();
     names.iter().any(|n| ua.contains(&n.to_ascii_lowercase()))
+}
+
+/// The search engine or AI reader `ua` says it is.
+fn reader(ua: &str) -> Option<&'static str> {
+    let ua = ua.to_ascii_lowercase();
+    SEARCH_ENGINES.iter().chain(&AI_READERS).find(|n| ua.contains(&n.to_ascii_lowercase())).copied()
 }
 
 #[derive(Clone, Copy)]
@@ -169,17 +200,32 @@ struct Client {
     /// Requests with a key, counted apart from `hits`: an agent at work from an address does not use up what a
     /// person browsing from the same address may ask for.
     keyed: u32,
+    /// How many times it was shut out.
+    outs: u8,
+    /// The admin's own paths, previews and uploads, counted apart from the site's static files: an afternoon of
+    /// previews does not use up what the live site's pages may load.
+    own: u32,
 }
 
 impl Client {
     fn new(now: Instant) -> Client {
-        Client { since: now, seen: now, logged: None, hits: 0, assets: 0, pages: 0, strikes: 0, out_until: None, struck: false, records: 0, level: BITS, misses: 0, keyed: 0 }
+        Client { since: now, seen: now, logged: None, hits: 0, assets: 0, pages: 0, strikes: 0, out_until: None, struck: false, records: 0, level: BITS, misses: 0, keyed: 0, outs: 0, own: 0 }
+    }
+
+    fn out(&self, now: Instant) -> bool {
+        self.out_until.is_some_and(|until| now < until)
+    }
+
+    /// Shut out from `now`: for `base` the first time, twice as long each time after, `LONGEST` at most.
+    fn shut(&mut self, base: Duration, now: Instant) {
+        (self.strikes, self.out_until) = (0, Some(now + base.saturating_mul(1 << self.outs.min(8)).min(LONGEST)));
+        self.outs = self.outs.saturating_add(1);
     }
 
     /// A new window once the last one is over.
     fn roll(&mut self, now: Instant) {
         if now.saturating_duration_since(self.since) >= WINDOW {
-            (self.since, self.hits, self.assets, self.pages, self.struck, self.records, self.misses, self.keyed) = (now, 0, 0, 0, false, 0, 0, 0);
+            (self.since, self.hits, self.assets, self.pages, self.struck, self.records, self.misses, self.keyed, self.own) = (now, 0, 0, 0, false, 0, 0, 0, 0);
         }
     }
 }
@@ -227,9 +273,10 @@ pub fn key_of(ip: std::net::IpAddr) -> String {
 /// pages escape, nothing runs a shell), so this is not what keeps them out: it tells a scanner from a visitor.
 /// The list is short on purpose: text a person might type into a search box is not on it.
 pub fn hostile(target: &str) -> bool {
-    const SIGNS: [&str; 18] = [
+    const SIGNS: [&str; 24] = [
         "../", "..\\", "\0", "<script", "union select", "union all select", "information_schema", "xp_cmdshell", "${jndi:", "<?php", "/bin/sh", "cmd.exe",
-        "' or '1'='1", " or 1=1", "waitfor delay", "into outfile", "load_file(", "onerror=",
+        "' or '1'='1", " or 1=1", "waitfor delay", "into outfile", "load_file(", "onerror=", "pg_sleep(", "/proc/self/", "php://", "<svg/onload", "<iframe",
+        "javascript:",
     ];
     // Twice: `%252e%252e%252f` is `../` to whatever decodes once more.
     let once = percent_encoding::percent_decode_str(target).decode_utf8_lossy().into_owned();
@@ -261,6 +308,8 @@ struct State {
     /// Pages asked for this window by visitors without a pass, and until when a surge has everyone challenged.
     surge: (Option<Instant>, u32),
     strict_until: Option<Instant>,
+    /// Pages this window for each crawler's name, from everyone who gives it.
+    named: HashMap<&'static str, (Instant, u32)>,
 }
 
 impl State {
@@ -287,7 +336,7 @@ pub struct Shield {
 
 impl Default for Shield {
     fn default() -> Self {
-        Shield { state: Mutex::new(State { config: Config::default(), clients: HashMap::new(), networks: HashMap::new(), swept: None, logged: (None, 0), surge: (None, 0), strict_until: None }), secret: rand::random() }
+        Shield { state: Mutex::new(State { config: Config::default(), clients: HashMap::new(), networks: HashMap::new(), swept: None, logged: (None, 0), surge: (None, 0), strict_until: None, named: HashMap::new() }), secret: rand::random() }
     }
 }
 
@@ -311,7 +360,8 @@ enum Class {
 
 fn class(method: &str, path: &str) -> Class {
     let under = |p: &str| path == p || path.starts_with(&format!("{p}/"));
-    if under("/admin/static") || matches!(path, "/_hc/shield.js" | "/_hc/preview.js" | "/_hc/preview.css") {
+    // By name, not by folder: an address under `/admin/static/` that is none of these is looked up like any other.
+    if matches!(path, "/admin/static/admin.css" | "/admin/static/admin.js" | "/admin/static/logo.svg" | "/admin/static/ops.css" | "/admin/static/ops.js" | "/_hc/shield.js" | "/_hc/preview.js" | "/_hc/preview.css") {
         Class::Free
     } else if under("/admin") || under("/_hc") || under("/uploads") {
         Class::Own
@@ -337,6 +387,28 @@ impl Shield {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).config = config;
     }
 
+    /// The block list as saved (`blocked`), read into what every request is checked against.
+    pub fn load(&self, conn: &Connection) {
+        let listed = blocked(conn).unwrap_or_default().iter().filter_map(|b| b["client"].as_str().map(String::from)).collect();
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).config.blocked = listed;
+    }
+
+    /// What the shield holds now, for the operations page: its level, how many clients it is counting, whether a
+    /// surge has everyone challenged (seconds left), and who is shut out (the fifty with longest to go).
+    pub fn status(&self, now: Instant) -> Value {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let left = |until: Instant| until.saturating_duration_since(now).as_secs();
+        let mut out: Vec<(u64, &String, u8)> = st.clients.iter().filter(|(_, c)| c.out(now)).map(|(k, c)| (c.out_until.map_or(0, left), k, c.outs)).collect();
+        out.sort_by_key(|o| std::cmp::Reverse(o.0));
+        json!({
+            "mode": st.config.mode, "per_minute": st.config.per_minute, "pages_per_minute": st.config.pages_per_minute,
+            "clients": st.clients.len(), "networks": st.networks.len(), "surge": st.strict_until.map_or(0, left),
+            "out_count": out.len(),
+            "out": out.iter().take(50).map(|(left, client, times)| json!({ "client": client, "left": left, "times": times })).collect::<Vec<_>>(),
+            "blocked": st.config.blocked,
+        })
+    }
+
     /// What to do with one request for `target` (its path, and its query when it has one). `passed`: the work of
     /// the solved challenge it carries, in bits. `page_made`: a browser says a page made it ask (another site's
     /// page, or a tag or script of any page), so its visitor did not choose to: such a request is refused like
@@ -353,8 +425,13 @@ impl Shield {
         // engine is turned away, not shut out; nor is a visitor whose browser was sent here by a page (an
         // `<img>` in someone's email or on another site would shut out everyone who opened it).
         if path.starts_with(TRAP) {
-            if !named(ua, &SEARCH_ENGINES) && !page_made {
-                st.clients.entry(client.to_string()).or_insert_with(|| Client::new(now)).out_until = Some(now + PROBE_SHUT_OUT);
+            if reader(ua).is_none() && !page_made {
+                let c = st.clients.entry(client.to_string()).or_insert_with(|| Client::new(now));
+                c.seen = now;
+                // Once for a visit: one that goes on following the link while it is shut out stays out as long.
+                if !c.out(now) {
+                    c.shut(PROBE_SHUT_OUT, now);
+                }
             }
             return Verdict::Blocked("trap");
         }
@@ -368,13 +445,14 @@ impl Shield {
         }
         if st.swept.is_none_or(|s| now.saturating_duration_since(s) > WINDOW) {
             st.swept = Some(now);
-            st.clients.retain(|_, c| now.saturating_duration_since(c.seen) < SHUT_OUT.max(PROBE_SHUT_OUT));
+            // One that was shut out is remembered for a day, so that coming back costs it more.
+            st.clients.retain(|_, c| c.out(now) || now.saturating_duration_since(c.seen) < if c.outs > 0 { LONGEST } else { PROBE_SHUT_OUT });
             st.networks.retain(|_, n| now.saturating_duration_since(n.seen) < WINDOW);
         }
         if st.clients.len() >= MAX_CLIENTS && !st.clients.contains_key(client) {
             // Room is made rather than the newcomer going uncounted: whoever was not seen this minute is forgotten,
             // then everyone who is not shut out (their counts start again), and only then the shut out too.
-            let out = |c: &Client| c.out_until.is_some_and(|until| now < until);
+            let out = |c: &Client| c.out(now);
             st.clients.retain(|_, c| out(c) || now.saturating_duration_since(c.seen) < WINDOW);
             if st.clients.len() >= MAX_CLIENTS {
                 st.clients.retain(|_, c| out(c));
@@ -389,41 +467,25 @@ impl Shield {
         let (per_minute, pages_per_minute, mode, block_ai, block_tools) = (st.config.per_minute, st.config.pages_per_minute, st.config.mode, st.config.block_ai, st.config.block_tools);
         // The paths that stay open to an address that is shut out: the people behind it may be running the site.
         let kept = matches!(kind, Class::Keyed | Class::Own);
-        let surging = st.surging(kind == Class::Page && passed.is_none() && !named(ua, &SEARCH_ENGINES), now);
-        // The network's window: what all its addresses did together.
-        let (net_flooding, net_pages) = match network(client) {
-            Some(key) => {
-                let n = st.networks.entry(key).or_insert_with(|| Net::new(now));
-                n.roll(now);
-                if matches!(kind, Class::Page | Class::Other) {
-                    n.hits += 1;
-                }
-                if kind == Class::Page {
-                    n.pages += 1;
-                }
-                (n.hits > per_minute.saturating_mul(NETWORK), n.pages)
-            }
-            None => (false, 0),
-        };
         let c = st.clients.entry(client.to_string()).or_insert_with(|| Client::new(now));
         c.seen = now;
         // The bearer-key API answers nothing without a valid key: an agent working fast there is slowed (429), never
         // shut out, and a shut-out address keeps it (its key's owner may be publishing). The admin likewise.
-        if c.out_until.is_some_and(|until| now < until) && !kept {
+        if c.out(now) && !kept {
             return Verdict::Blocked("out");
         }
         if !kept {
             c.out_until = None;
         }
-        let lower = path.to_ascii_lowercase();
-        let probe = !kept && PROBES.iter().any(|p| if *p == ".php" { lower.ends_with(p) } else { lower.contains(p) });
+        let probe = !kept && probing(path);
         // A request shaped like an attack is refused, and three of them shut the client out: one odd search does
         // not. The admin and the key API take any text (a page's source may hold all of these).
-        if !kept && !probe && hostile(target) {
+        // The same goes for the two attacks that travel in the browser's name instead (Log4Shell, Shellshock).
+        if !kept && !probe && (hostile(target) || ua.contains("${jndi:") || ua.contains("() {")) {
             if !cross_site {
                 c.strikes += 1;
                 if c.strikes >= STRIKES {
-                    (c.strikes, c.out_until) = (0, Some(now + SHUT_OUT));
+                    c.shut(SHUT_OUT, now);
                 }
             }
             return Verdict::Blocked("attack");
@@ -432,7 +494,7 @@ impl Shield {
         // but the visitor is not shut out for what someone else's page made their browser ask. The header can be
         // forged, so such a request is counted like any other: a scanner that sends it gains only the usual limit.
         if probe && !cross_site {
-            c.out_until = Some(now + PROBE_SHUT_OUT);
+            c.shut(PROBE_SHUT_OUT, now);
             return Verdict::Blocked("probe");
         }
         c.roll(now);
@@ -440,7 +502,7 @@ impl Shield {
             Class::Asset if !probe => (&mut c.assets, per_minute.saturating_mul(ASSETS)),
             // A preview reloads a whole page with all its files after every change: room for that, and still a
             // bound on what one address can make the server look up.
-            Class::Own => (&mut c.assets, per_minute.saturating_mul(ASSETS).saturating_mul(OWN)),
+            Class::Own => (&mut c.own, per_minute.saturating_mul(ASSETS).saturating_mul(OWN)),
             Class::Keyed => (&mut c.keyed, per_minute.saturating_mul(5)),
             _ => (&mut c.hits, per_minute),
         };
@@ -456,12 +518,28 @@ impl Shield {
                 c.struck = true;
                 c.strikes += 1;
                 if c.strikes >= STRIKES {
-                    (c.strikes, c.out_until) = (0, Some(now + SHUT_OUT));
+                    c.shut(SHUT_OUT, now);
                     return Verdict::Blocked("flood");
                 }
             }
             return Verdict::Limited;
         }
+        // The network's window: what all its addresses did together. Counted here, after the client's own limit:
+        // what one address is refused does not count against its neighbours, nor (below) towards a surge.
+        let (net_flooding, net_pages) = match network(client) {
+            Some(key) => {
+                let n = st.networks.entry(key).or_insert_with(|| Net::new(now));
+                n.roll(now);
+                if matches!(kind, Class::Page | Class::Other) {
+                    n.hits += 1;
+                }
+                if kind == Class::Page {
+                    n.pages += 1;
+                }
+                (n.hits > per_minute.saturating_mul(NETWORK), n.pages)
+            }
+            None => (false, 0),
+        };
         // A network over its count waits a minute; none of its addresses is shut out for it (they may be many
         // people).
         if net_flooding {
@@ -479,9 +557,18 @@ impl Shield {
         if block_tools && named(ua, &TOOLS) {
             return Verdict::Blocked("tool");
         }
-        if named(ua, &SEARCH_ENGINES) {
-            return Verdict::Pass;
+        // A search engine or an AI reader is not asked to solve anything: it shares its name's pages for the minute
+        // with everyone else who gives that name.
+        if let Some(name) = reader(ua) {
+            let n = st.named.entry(name).or_insert((now, 0));
+            if now.saturating_duration_since(n.0) >= WINDOW {
+                *n = (now, 0);
+            }
+            n.1 += 1;
+            return if n.1 > NAMED_PAGES { Verdict::Limited } else { Verdict::Pass };
         }
+        let surging = st.surging(passed.is_none(), now);
+        let Some(c) = st.clients.get_mut(client) else { return Verdict::Pass };
         c.pages += 1;
         match passed {
             // Passed with enough work: on, unless it reads far faster than a person; then asked again, for more.
@@ -513,7 +600,8 @@ impl Shield {
         if c.misses <= MISSES {
             return false;
         }
-        (c.misses, c.out_until) = (0, Some(now + SHUT_OUT));
+        c.misses = 0;
+        c.shut(SHUT_OUT, now);
         true
     }
 
@@ -622,8 +710,7 @@ pub fn log(conn: &Connection, client: &str, kind: &str, path: &str, ua: &str) {
     let _ = conn.execute("DELETE FROM shield_events WHERE at < datetime('now', '-7 days')", []);
 }
 
-/// The newest stopped requests. Nothing in the admin shows them (protection has no page there): they are read
-/// from the database by whoever looks into an incident, and by the tests.
+/// The newest stopped requests, as the operations page shows them.
 pub fn events(conn: &Connection, limit: i64) -> Result<Vec<Value>, String> {
     let fail = |e: crate::db::Error| format!("读取防护记录失败：{e}");
     let mut st = conn.prepare("SELECT at, client, kind, path, ua FROM shield_events ORDER BY id DESC LIMIT ?1").map_err(fail)?;
@@ -631,6 +718,53 @@ pub fn events(conn: &Connection, limit: i64) -> Result<Vec<Value>, String> {
         .query_map([limit], |r| Ok(json!({ "at": r.get::<_, String>(0)?, "client": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?, "path": r.get::<_, String>(3)?, "ua": r.get::<_, String>(4)? })))
         .map_err(fail)?;
     rows.collect::<Result<_, _>>().map_err(fail)
+}
+
+/// The clients that were stopped most in the last day: each with how often, when last, and for what.
+pub fn offenders(conn: &Connection, limit: i64) -> Result<Vec<Value>, String> {
+    let fail = |e: crate::db::Error| format!("读取防护记录失败：{e}");
+    let mut st = conn.prepare("SELECT client, count(*) AS n, max(at) FROM shield_events WHERE at > datetime('now', '-1 days') GROUP BY client ORDER BY n DESC, client LIMIT ?1").map_err(fail)?;
+    let mut top: Vec<Value> = st.query_map([limit], |r| Ok(json!({ "client": r.get::<_, String>(0)?, "n": r.get::<_, i64>(1)?, "last": r.get::<_, String>(2)?, "kinds": {} }))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
+    let mut st = conn.prepare("SELECT client, kind, count(*) FROM shield_events WHERE at > datetime('now', '-1 days') GROUP BY client, kind").map_err(fail)?;
+    let kinds: Vec<(String, String, i64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
+    for (client, kind, n) in kinds {
+        if let Some(o) = top.iter_mut().find(|o| o["client"] == client.as_str()) {
+            o["kinds"][kind] = json!(n);
+        }
+    }
+    Ok(top)
+}
+
+/// An address as the shield counts it (`key_of`), when `text` is one.
+pub fn address(text: &str) -> Option<String> {
+    text.trim().parse::<std::net::IpAddr>().ok().map(key_of)
+}
+
+/// The block list: addresses that get nothing from the site, newest first.
+pub fn blocked(conn: &Connection) -> Result<Vec<Value>, String> {
+    let fail = |e: crate::db::Error| format!("读取封禁名单失败：{e}");
+    let mut st = conn.prepare("SELECT client, at, note FROM shield_blocked ORDER BY at DESC, client").map_err(fail)?;
+    let rows = st.query_map([], |r| Ok(json!({ "client": r.get::<_, String>(0)?, "at": r.get::<_, String>(1)?, "note": r.get::<_, String>(2)? }))).map_err(fail)?;
+    rows.collect::<Result<_, _>>().map_err(fail)
+}
+
+/// The most addresses the block list holds: it is looked through on every request.
+pub const MAX_BLOCKED: i64 = 2000;
+
+/// Puts `client` (an address) on the block list, or takes it off. The caller reads the list in again (`Shield::load`).
+pub fn block(conn: &Connection, client: &str, on: bool, note: &str) -> Result<String, String> {
+    let fail = |e: crate::db::Error| format!("保存封禁名单失败：{e}");
+    let key = address(client).ok_or_else(|| format!("“{}”不是一个 IP 地址：填 203.0.113.7 或 2001:db8::1 这样的地址。", client.chars().take(60).collect::<String>()))?;
+    if !on {
+        conn.execute("DELETE FROM shield_blocked WHERE client = ?1", params![key]).map_err(fail)?;
+        return Ok(key);
+    }
+    let held: i64 = conn.query_row("SELECT count(*) FROM shield_blocked", [], |r| r.get(0)).map_err(fail)?;
+    if held >= MAX_BLOCKED {
+        return Err(format!("封禁名单最多 {MAX_BLOCKED} 个地址：先解封不再需要的。"));
+    }
+    conn.execute("INSERT INTO shield_blocked(client, note) VALUES (?1, ?2) ON CONFLICT(client) DO NOTHING", params![key, note.chars().take(200).collect::<String>()]).map_err(fail)?;
+    Ok(key)
 }
 
 /// `robots.txt` lines that turn AI crawlers away, for the ones that ask first.

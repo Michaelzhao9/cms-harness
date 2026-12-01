@@ -404,7 +404,14 @@ impl Model for Client {
                 let mut all = WAITING.lock().unwrap_or_else(|e| e.into_inner());
                 // Whoever never came back is let go.
                 all.retain(|r| r.touched.elapsed() < IDLE);
-                all.iter().position(|r| brought.iter().any(|(id, ..)| r.asked.iter().any(|a| a.0 == **id))).map(|i| all.swap_remove(i))
+                let asked = all.iter().position(|r| brought.iter().any(|(id, ..)| r.asked.iter().any(|a| a.0 == **id))).map(|i| all.swap_remove(i));
+                // So is one whose calls the chat answered without coming back with the answers (the admin stopped
+                // the turn, or it ran into its cap): they are in the history before this message, and nobody will
+                // bring them now.
+                let answered: std::collections::HashSet<&str> =
+                    before.iter().flat_map(|m| &m.content).filter_map(|b| if let Block::ToolResult { tool_use_id, .. } = b { Some(tool_use_id.as_str()) } else { None }).collect();
+                all.retain(|r| !r.asked.iter().any(|a| answered.contains(a.0.as_str())));
+                asked
             };
             let mut run = match waiting {
                 // The process that asked is still there: hand it the results and let it go on.

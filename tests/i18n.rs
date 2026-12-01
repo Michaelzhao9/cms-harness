@@ -55,7 +55,7 @@ async fn the_admin_switches_to_english_and_back() {
         "columns": ["title", "kind"], "filters": ["kind"], "sort": "-id", "actions": ["create", "edit"] }));
     ok(&app, &builder(), "set_member_login", serde_json::json!({ "enabled": true, "note": "login" }));
     let record = format!("/admin/r/{id}");
-    let pages = ["/admin", "/admin/settings", "/admin/publish", "/admin/media", "/admin/c/posts", record.as_str(), "/admin/v/board", "/admin/releases"];
+    let pages = ["/admin", "/admin/settings", "/admin/publish", "/admin/media", "/admin/c/posts", record.as_str(), "/admin/v/board", "/admin/releases", "/admin/ops"];
     check_english(&app, &s, &pages).await;
     // After publishing: release history, published records, the members screen.
     publish_all(&app);

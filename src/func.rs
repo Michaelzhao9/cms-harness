@@ -931,7 +931,9 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                             let waited = Instant::now();
                             let taken = match writer.get_or_init(on.writer) {
                                 Some(w) => w.savepoint("hc_fn").and_then(|s| w.take_turn().map(|()| Some(s))),
-                                None => conn.take_turn().map(|()| None),
+                                // The connection it is on is the writer. A deadline left on it from before a wait
+                                // for a service is past by now, and is not what this wait is counted by.
+                                None => conn.stop_at(None).and_then(|()| conn.take_turn()).map(|()| None),
                             };
                             clock.wait(waited.elapsed());
                             match taken {
@@ -954,6 +956,10 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
                         if told > MAX_NOTIFY {
                             Err(format!("一次运行最多发 {MAX_NOTIFY} 条通知。"))
                         } else {
+                            // Written down by the run's clock as it is now: a wait since the last data call (for a
+                            // service, on this very connection where there are no readers) moved it on, and by the
+                            // deadline left from before that wait nothing more would be written here, quietly.
+                            let _ = at.stop_at(Some(clock.deadline()));
                             crate::hooks::fire(at, "notify", &text, json!({ "function": call.path }));
                             if dry && logs.len() < MAX_LOG_LINES {
                                 logs.push(format!("notify（试运行，不会真的发）：{}", text.chars().take(400).collect::<String>()));
@@ -1063,14 +1069,18 @@ fn run_as(conn: &Connection, uploads: &Path, name: &str, source: &str, call: &Ca
     let mut out = match result {
         Err(e) => failed(e, logs),
         Ok(text) if text.len() > MAX_REPLY => failed(format!("返回的内容太大：最多 {} KB。", MAX_REPLY / 1024), logs),
-        Ok(text) => {
-            let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            let (status, body) = match v.get("__reply").and_then(Value::as_bool) {
-                Some(true) => (v["status"].as_u64().filter(|s| (200..600).contains(s)).unwrap_or(200) as u16, v["body"].clone()),
-                _ => (200, v),
-            };
-            Outcome { status, body, logs, ..Default::default() }
-        }
+        // The engine wrote the answer as JSON, so all that keeps it from being read is how deep it goes. Answered
+        // as nothing at all, the visitor would get `null` and what the run wrote would be kept.
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Err(e) => failed(format!("返回的内容读不出来（嵌套太深？最多 128 层）：{e}"), logs),
+            Ok(v) => {
+                let (status, body) = match v.get("__reply").and_then(Value::as_bool) {
+                    Some(true) => (v["status"].as_u64().filter(|s| (200..600).contains(s)).unwrap_or(200) as u16, v["body"].clone()),
+                    _ => (200, v),
+                };
+                Outcome { status, body, logs, ..Default::default() }
+            }
+        },
     };
     (out.wrote, out.again) = (wrote, again);
     // Kept only when the run ended well and is not a trial.

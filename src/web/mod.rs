@@ -2,6 +2,7 @@
 
 pub mod address;
 pub mod members;
+pub mod ops;
 pub mod people;
 pub mod admin;
 pub mod canvas;
@@ -99,6 +100,11 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/publish/schedule/{id}/cancel", post(admin::cancel_schedule))
         .route("/admin/releases", get(admin::release_history))
         .route("/admin/restore", post(admin::restore))
+        .route("/admin/ops", get(ops::page))
+        .route("/admin/ops/data", get(ops::data))
+        .route("/admin/ops/block", post(ops::block))
+        .route("/admin/static/ops.css", get(ops::css))
+        .route("/admin/static/ops.js", get(ops::js))
         .route("/admin/settings", get(settings::page))
         .route("/admin/settings/keys", post(settings::create_key))
         .route("/admin/settings/keys/{id}/revoke", post(settings::revoke_key))
@@ -166,28 +172,37 @@ pub fn trust_proxy() -> bool {
     *TRUST
 }
 
-/// Around every route (mounted in `api::router`). The shield first; then every browser request that writes
+/// Around every route (mounted in `api::router`), behind the shield (`security_headers`): every browser request that writes
 /// (anything but GET, HEAD, OPTIONS) must come from our own origin when it says where it comes from, and every
 /// `/admin` path except the login page and static files needs a session, whose user lands in the request
 /// extensions. A client that keeps asking for addresses that are not there is counted on the way out.
-pub async fn guard(State(app): State<Shared>, mut req: Request, next: Next) -> Response {
+pub async fn guard(State(app): State<Shared>, req: Request, next: Next) -> Response {
+    use axum::body::HttpBody;
+    let (began, path) = (std::time::Instant::now(), req.uri().path().to_string());
+    let resp = guard_in(app.clone(), req, next).await;
+    // The page that shows these counts asks for them every few seconds: not counted, or it would draw itself.
+    if path != "/admin/ops/data" {
+        app.ops.record(&path, resp.status().as_u16(), resp.body().size_hint().exact().unwrap_or(0), began.elapsed(), std::time::Instant::now());
+    }
+    resp
+}
+
+/// Writes one stopped request down (`shield_events`).
+async fn noted(app: Shared, client: String, kind: &'static str, path: String, ua: String) {
+    let _ = tokio::task::spawn_blocking(move || crate::shield::log(&app.conn(), &client, kind, &path, &ua)).await;
+}
+
+async fn guard_in(app: Shared, mut req: Request, next: Next) -> Response {
     let peer = req.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0);
     let client = client_key(req.headers(), peer, trust_proxy());
-    let record = |app: Shared, client: String, kind: &'static str, path: String, ua: String| async move {
-        let _ = tokio::task::spawn_blocking(move || crate::shield::log(&app.conn(), &client, kind, &path, &ua)).await;
-    };
-    if let Some((stopped, noted)) = shielded(&app, &req, &client) {
-        if let Some((client, kind, path, ua)) = noted {
-            record(app.clone(), client, kind, path, ua).await;
-        }
-        return stopped;
-    }
+    let record = noted;
     req.extensions_mut().insert(Visitor(client.clone()));
     let browser = crate::i18n::for_visitor(req.headers(), req.uri().query());
     let counts = crate::shield::Shield::counts_misses(req.method().as_str(), req.uri().path());
     let (path, ua) = (req.uri().path().to_string(), req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string());
     let (lang, resp) = guarded(app.clone(), req, next, browser).await;
     if counts && resp.status() == StatusCode::NOT_FOUND && app.shield.missed(&client, std::time::Instant::now()) {
+        app.ops.stopped("scan", std::time::Instant::now());
         record(app, client, "scan", path, ua).await;
     }
     plain_in(lang, resp).await
@@ -223,7 +238,10 @@ fn shielded(app: &Shared, req: &Request, client: &str) -> Option<(Response, Opti
             ("limited", resp)
         }
         // Shut out for a while: said once when it began, not on every request after.
-        Verdict::Blocked("out") => return Some((refuse(StatusCode::FORBIDDEN, "已拒绝访问。\nAccess refused."), None)),
+        Verdict::Blocked("out") => {
+            app.ops.stopped("out", now);
+            return Some((refuse(StatusCode::FORBIDDEN, "已拒绝访问。\nAccess refused."), None));
+        }
         Verdict::Blocked(why) => (why, refuse(StatusCode::FORBIDDEN, "已拒绝访问。\nAccess refused.")),
         Verdict::Challenge => {
             let headers = [
@@ -235,6 +253,7 @@ fn shielded(app: &Shared, req: &Request, client: &str) -> Option<(Response, Opti
             ("challenge", (StatusCode::FORBIDDEN, headers, shield::challenge_page(&seed, bits)).into_response())
         }
     };
+    app.ops.stopped(kind, now);
     let record = app.shield.may_log(&client, kind, now).then_some((client, kind, path, ua));
     Some((resp, record))
 }
@@ -336,22 +355,41 @@ fn scoped_page(app: &Shared, user: &session::AdminUser, method: &Method, path: &
 pub async fn security_headers(State(app): State<Shared>, mut req: Request, next: Next) -> Response {
     let a = app.clone();
     let path = req.uri().path().to_string();
+    // The shield, before anything is read for the request: what it refuses costs no thread and no query, whatever
+    // host or path it names.
+    let began = std::time::Instant::now();
+    let peer = req.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0);
+    let client = client_key(req.headers(), peer, trust_proxy());
+    if let Some((stopped, record)) = shielded(&app, &req, &client) {
+        if let Some((client, kind, path, ua)) = record {
+            noted(app.clone(), client, kind, path, ua).await;
+        }
+        app.ops.record(&path, stopped.status().as_u16(), 0, began.elapsed(), std::time::Instant::now());
+        let bare = Address { admin: None, here: app.origin.clone(), shared: None };
+        return headers(&app, &bare, &path, stopped);
+    }
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string).or_else(|| req.uri().authority().map(|a| a.to_string())).unwrap_or_default();
     let (method, query) = (req.method().clone(), req.uri().query().map(str::to_string));
     let p = path.clone();
-    let (admin, on, plan, ours) = tokio::task::spawn_blocking(move || (a.admin_address(), crate::ends::on_subdomains(&a), address::plan(&a, &host, &method, &p, query.as_deref()), crate::serve::ours(&a, &host)))
-        .await
-        .unwrap_or((None, false, address::Plan::Stay, true));
+    let (admin, on, plan, ours, language) = tokio::task::spawn_blocking(move || {
+        (a.admin_address(), crate::ends::on_subdomains(&a), address::plan(&a, &host, &method, &p, query.as_deref()), crate::serve::ours(&a, &host), address::language_origin(&a, &host))
+    })
+    .await
+    .unwrap_or((None, false, address::Plan::Stay, true, None));
     let bare = || Address { admin: None, here: app.origin.clone(), shared: None };
     // A name that is not this environment's was pointed here by someone else: nothing is answered under it.
     if !ours {
         return headers(&app, &bare(), &path, (StatusCode::MISDIRECTED_REQUEST, "这个网址不是这个站点的。\nThis address is not served here.").into_response());
     }
+    // Which surface's own address this is, for the handlers that hold only the headers (`members::sent_from`):
+    // the door's word alone, so one a client sent is dropped here.
+    members::at_surface(req.headers_mut(), None);
     match plan {
         address::Plan::Stay => {}
         address::Plan::Redirect(to) => return headers(&app, &bare(), &path, (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, to)]).into_response()),
         address::Plan::Missing => return headers(&app, &bare(), &path, (StatusCode::NOT_FOUND, "这个网址上没有端。").into_response()),
         address::Plan::End { origin, path: moved } => {
+            members::at_surface(req.headers_mut(), Some(&origin));
             req.extensions_mut().insert(address::EndHost(origin));
             if let Some(to) = moved.and_then(|to| to.parse::<axum::http::Uri>().ok()) {
                 let from = req.uri().path_and_query().map_or("/", |p| p.as_str()).to_string();
@@ -360,10 +398,15 @@ pub async fn security_headers(State(app): State<Shared>, mut req: Request, next:
             }
         }
     }
-    let addr = match address::route(&app, admin, on, &req) {
+    let mut addr = match address::route(&app, admin, on, &req) {
         Ok(addr) => addr,
         Err(resp) => return headers(&app, &bare(), &path, *resp),
     };
+    // On a language's own domain a form is posted from that domain, and a member's cookie is that domain's:
+    // the site's host means nothing to a browser there.
+    if let (Some(origin), false) = (language, req.extensions().get::<address::EndHost>().is_some()) {
+        (addr.here, addr.shared) = (origin, None);
+    }
     req.extensions_mut().insert(addr.clone());
     let resp = next.run(req).await;
     headers(&app, &addr, &path, resp)
@@ -387,7 +430,7 @@ fn headers(app: &App, addr: &Address, path: &str, mut resp: Response) -> Respons
     if (path == "/admin" || path.starts_with("/admin/")) && !path.starts_with("/admin/static/") && !h.contains_key(header::CACHE_CONTROL) {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
-    if path.starts_with("/admin") {
+    if path == "/admin" || path.starts_with("/admin/") {
         // separate: the live view frames the site's origin.
         let csp = match &addr.admin {
             Some(_) => HeaderValue::from_str(&ADMIN_CSP.replace("frame-src 'self';", &format!("frame-src 'self' {};", app.origin))).ok(),
@@ -406,7 +449,7 @@ pub fn client_key(headers: &HeaderMap, peer: Option<SocketAddr>, trust_proxy: bo
     let forwarded = || headers.get_all("x-forwarded-for").iter().next_back()?.to_str().ok()?.rsplit(',').next()?.trim().parse::<std::net::IpAddr>().ok();
     // The server listens on loopback only, so a loopback peer is the reverse proxy in front: the address it appended
     // last is the visitor. Without this every visitor would share one rate-limit key.
-    let via_local_proxy = peer.is_some_and(|p| p.ip().is_loopback());
+    let via_local_proxy = peer.is_some_and(|p| p.ip().to_canonical().is_loopback());
     match (trust_proxy || via_local_proxy, forwarded()) {
         (true, Some(ip)) => crate::shield::key_of(ip),
         _ => peer.map_or_else(|| "unknown".into(), |a| crate::shield::key_of(a.ip())),
@@ -456,6 +499,7 @@ struct LoginForm {
 
 async fn login(State(app): State<Shared>, Extension(addr): Extension<Address>, peer: Option<Extension<ConnectInfo<SocketAddr>>>, headers: HeaderMap, Form(f): Form<LoginForm>) -> Response {
     let client = client_key(&headers, peer.map(|Extension(ConnectInfo(a))| a), trust_proxy());
+    let (who, ua) = (client.clone(), headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string());
     let lang = crate::i18n::for_visitor(&headers, None);
     // The token this browser was left the last time it logged in, if it was here before.
     let device = session::cookie_value(&headers, session::DEVICE_COOKIE);
@@ -499,6 +543,11 @@ async fn login(State(app): State<Shared>, Extension(addr): Extension<Address>, p
             resp
         }
         Err(e) => {
+            // A password that was wrong, or one try too many: on record with the address it came from, beside
+            // what the shield stopped (once a minute for an address, like those).
+            if matches!(e.as_str(), session::BAD_LOGIN | session::LOCKED) && app.shield.may_log(&who, "login", std::time::Instant::now()) {
+                noted(app.clone(), who, "login", "/admin/login".into(), ua).await;
+            }
             let status = match e.as_str() {
                 session::LOCKED | crate::auth::BUSY | crate::auth::CROWDED => StatusCode::TOO_MANY_REQUESTS,
                 session::BAD_LOGIN => StatusCode::UNAUTHORIZED,

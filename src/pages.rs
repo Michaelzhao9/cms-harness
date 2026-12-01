@@ -37,6 +37,12 @@ pub fn draft_as(app: &App, conn: &Connection, path: &str, query: &[(String, Stri
     (status, body)
 }
 
+/// The answer for a server route that is not there (`/admin/static/x`, `/_hc/y`): a few bytes. Not the site's own
+/// 404 page, which would be drawn and kept once for every address someone makes up.
+fn unserved() -> Response {
+    (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], "没有这个页面。").into_response()
+}
+
 /// Server routes the site never answers for.
 fn reserved(rel: &str) -> bool {
     rel == "mcp" || ["admin", "api", "uploads", "_hc"].iter().any(|p| rel == *p || rel.starts_with(&format!("{p}/")))
@@ -80,7 +86,7 @@ pub fn account_page(app: &App, conn: &Connection, which: &str, form: Value, stat
     let path = format!("/account/{which}");
     let v = Visit { app, conn, mode: Mode::Live, base: "", path: &path, query: &[], if_none_match: None, framers: "'self'".into(), member: None, lang, admin_url: "/admin".into(),
         host: String::new(), accept_language: String::new(), site: Default::default() };
-    let mut extra = json!({ "mode": which, "next": "", "email": "", "name": "", "error": null, "signup": crate::members::signup_enabled(conn, false) });
+    let mut extra = json!({ "mode": which, "next": "", "email": "", "name": "", "error": null, "signup": crate::ends::signup_at(conn, form["next"].as_str().unwrap_or_default(), false) });
     if let (Some(e), Value::Object(f)) = (extra.as_object_mut(), form) {
         e.extend(f);
     }
@@ -89,12 +95,27 @@ pub fn account_page(app: &App, conn: &Connection, which: &str, form: Value, stat
 
 /// The cache key of a live request from a visitor who is not signed in. The site's language is not in it: that
 /// follows from the host and the path, which are, and the site's languages, a setting.
-pub(crate) fn cache_key(lang: crate::i18n::Lang, host: &str, path: &str, query: &[(String, String)]) -> String {
+pub(crate) fn cache_key(lang: crate::i18n::Lang, host: &str, path: &str, query: &[(String, String)], vary: &str) -> String {
     // Each name and value spelled so that it cannot be read as two: `a=1&b=2` in one value is not `a=1`, `b=2`.
     let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
     let mut q: Vec<String> = query.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect();
     q.sort();
-    format!("{}|{host}|{path}?{}", lang.code(), q.join("&"))
+    format!("{}|{vary}|{host}|{path}?{}", lang.code(), q.join("&"))
+}
+
+/// What a kept page depends on beside its address: who may frame it (the admin's own address, which a switch in
+/// Settings changes without publishing anything), and, on a site in several languages, the languages the
+/// visitor's browser asks for (`wanted`), since a page may offer one of them.
+pub(crate) fn vary(app: &App, framers: &str, accept_language: &str) -> String {
+    let wants = if app.many_langs.load(std::sync::atomic::Ordering::Relaxed) { wanted(accept_language) } else { String::new() };
+    format!("{framers}|{wants}")
+}
+
+/// The languages a browser asks for, as far as a page may depend on them: the first three, lowercase, each a
+/// plain tag. Short, so that what a client makes up cannot fill the cache with copies of one page.
+pub(crate) fn wanted(accept_language: &str) -> String {
+    let tags = accept_language.split(',').filter_map(|t| t.split(';').next()).map(|t| t.trim().to_ascii_lowercase());
+    tags.filter(|t| !t.is_empty() && t.len() <= 12 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).take(3).collect::<Vec<_>>().join(",")
 }
 
 /// A page from the cache, as it was sent the first time; or, to a browser that already has this very copy (a
@@ -142,11 +163,15 @@ impl Visit<'_> {
         }
         let rel = self.path.strip_prefix('/').unwrap_or(self.path);
         if reserved(rel.trim_end_matches('/')) {
-            return self.not_found();
+            return unserved();
         }
         // A multilingual site: the language comes from the host (a language's own domain) or the first path segment.
         let mut rel = rel.to_string();
-        if let Some(langs) = crate::langs::load(self.conn, self.mode == Mode::Preview) {
+        let langs = crate::langs::load(self.conn, self.mode == Mode::Preview);
+        if self.mode == Mode::Live {
+            self.app.many_langs.store(langs.is_some(), std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(langs) = langs {
             let host = self.host.split(':').next().unwrap_or_default();
             let by_domain = langs.list.iter().find(|l| l.domain.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(host))).map(|l| l.code.clone());
             let first = rel.split('/').next().unwrap_or_default().to_string();
@@ -160,7 +185,7 @@ impl Visit<'_> {
             *self.site.borrow_mut() = Some(SiteNow { langs, cur, rest: rel.clone() });
         }
         if reserved(rel.trim_end_matches('/')) {
-            return self.not_found();
+            return unserved();
         }
         match self.route(&rel) {
             Ok(resp) => resp,
@@ -170,7 +195,7 @@ impl Visit<'_> {
 
     /// The cache key of this request (`cache_key`): only live pages for visitors who are not signed in.
     fn cache_key(&self) -> Option<String> {
-        (self.mode == Mode::Live && self.member.is_none()).then(|| cache_key(self.lang, &self.host, self.path, self.query))
+        (self.mode == Mode::Live && self.member.is_none()).then(|| cache_key(self.lang, &self.host, self.path, self.query, &vary(self.app, &self.framers, &self.accept_language)))
     }
 
     /// Keeps an answer for the visitors after this one, under `key`, until something in `deps` is published again.
@@ -240,6 +265,16 @@ impl Visit<'_> {
                     None => resp,
                 });
             }
+            "llms.txt" => {
+                let text = site::llms(self.conn, &self.app.origin, &self.app.name(self.conn, false))?;
+                let resp = self.finish(([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], text.clone()).into_response(), None);
+                let mut deps = site::sitemap_deps(self.conn)?;
+                deps.insert("settings".into());
+                return Ok(match self.cache_key() {
+                    Some(key) => self.keep(key, resp, deps, text.into_bytes()),
+                    None => resp,
+                });
+            }
             "robots.txt" => {
                 return Ok(self.finish(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], format!("{}{}", crate::shield::robots(&self.app.shield.config()), site::robots(&self.app.origin))).into_response(), None));
             }
@@ -248,7 +283,7 @@ impl Visit<'_> {
         let parts: Vec<&str> = rel.trim_end_matches('/').split('/').collect();
         if let ["account", which @ ("login" | "signup")] = parts.as_slice() {
             let preview = self.mode == Mode::Preview;
-            let signup = crate::members::signup_enabled(self.conn, preview);
+            let signup = crate::ends::signup_at(self.conn, self.query.iter().find(|(k, _)| k == "next").map_or("", |(_, v)| v.as_str()), preview);
             if !crate::members::login_enabled(self.conn, preview) || (*which == "signup" && !signup) {
                 return Ok(self.not_found());
             }
@@ -416,8 +451,10 @@ impl Visit<'_> {
             ctx["_site_lang"] = json!(s.cur);
             ctx["_strings"] = crate::changes::setting(self.conn, "strings", self.mode == Mode::Preview)[&code].clone();
             // The visitor's browser prefers another of the site's languages: templates may offer it.
-            let wants = self.accept_language.split(',').filter_map(|t| t.split(';').next()).map(|t| t.trim().to_ascii_lowercase());
+            // From `wanted`, which the kept page's key holds: two browsers that get one copy were offered the same.
+            let wants = wanted(&self.accept_language);
             let suggested = wants
+                .split(',')
                 .filter_map(|t| s.langs.list.iter().find(|l| l.code == t || t.starts_with(&format!("{}-", l.code))).map(|l| l.code.clone()))
                 .next()
                 .filter(|c| *c != code);

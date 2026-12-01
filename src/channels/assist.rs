@@ -70,9 +70,11 @@ pub async fn call(app: &Shared, admin: i64, name: &str, input: &Value) -> Result
             let id = input["id"].as_i64().ok_or("id 要是 list_chat_apps 里的编号。")?;
             let (a, top) = (app.clone(), is_top(app, admin).await);
             // Another admin's connection is not there for them.
-            let theirs = move || match link::get(&a.read(), id).is_some_and(|c| c.admin_id == admin || top) {
-                true => link::disconnect(&a, id),
-                false => Ok(false),
+            let theirs = move || {
+                // Read and let go of before the connection is taken away: where there are no readers the read holds
+                // the writer, which disconnecting needs.
+                let theirs = link::get(&a.read(), id).is_some_and(|c| c.admin_id == admin || top);
+                if theirs { link::disconnect(&a, id) } else { Ok(false) }
             };
             match tokio::task::spawn_blocking(theirs).await.map_err(|e| e.to_string())?? {
                 true => Ok(("断开了。".into(), None)),

@@ -82,12 +82,21 @@ pub enum Event {
     Pressed { id: String, chat: i64, from: i64, data: String },
 }
 
-/// One poll's worth: each event with the number that confirms it. The next poll asks from the highest number
-/// plus one; asking so tells the service the earlier ones arrived.
-pub async fn updates(token: &str, offset: i64) -> Result<Vec<(i64, Event)>, Fault> {
+/// One poll's worth: each event with the number that confirms it, and the number the next poll asks from (none
+/// when nothing came). Asking from there tells the service the earlier ones arrived. It is one past the highest
+/// number that came, heard or not: what is passed over (another bot's message, an anonymous admin's in a group)
+/// would otherwise be handed out again at once, poll after poll.
+pub async fn poll(token: &str, offset: i64) -> Result<(Vec<(i64, Event)>, Option<i64>), Fault> {
     let body = json!({ "offset": offset, "timeout": HOLD, "allowed_updates": ["message", "callback_query"] });
     let list = call(token, "getUpdates", body, Duration::from_secs(HOLD + 10)).await?;
-    Ok(list.as_array().into_iter().flatten().filter_map(|u| Some((u["update_id"].as_i64()?, event(u)?))).collect())
+    let all = || list.as_array().into_iter().flatten();
+    let next = all().filter_map(|u| u["update_id"].as_i64()).max().map(|n| n + 1);
+    Ok((all().filter_map(|u| Some((u["update_id"].as_i64()?, event(u)?))).collect(), next))
+}
+
+/// The events of one poll, without where the next one starts.
+pub async fn updates(token: &str, offset: i64) -> Result<Vec<(i64, Event)>, Fault> {
+    poll(token, offset).await.map(|(events, _)| events)
 }
 
 fn event(u: &Value) -> Option<Event> {

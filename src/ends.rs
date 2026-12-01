@@ -7,7 +7,7 @@
 
 use crate::auth::Actor;
 use crate::changes::{self, Target};
-use crate::db::Connection;
+use crate::db::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -59,6 +59,8 @@ pub fn accounts_in(ends: &[End], name: &str) -> String {
 /// drafts (`preview`): a member of any other surface is nobody there.
 pub fn accounts_at(conn: &Connection, rel: &str, preview: bool) -> String {
     let ends = load(conn, preview);
+    // Where a login goes back to comes with whatever follows the path: `shop?tab=1` is a page of `shop`.
+    let rel = rel.split(['?', '#']).next().unwrap_or_default();
     // `/en/teacher/…` is `/teacher/…` in English: a language the site has in front of the path is not a folder.
     let first = rel.split('/').next().unwrap_or_default();
     let in_language = crate::langs::load(conn, preview).is_some_and(|l| l.list.iter().skip(1).any(|l| l.code == first));
@@ -68,10 +70,39 @@ pub fn accounts_at(conn: &Connection, rel: &str, preview: bool) -> String {
 
 /// Whether visitors may make their own account among `owner`'s accounts (`""`: the site's).
 pub fn signup_open(conn: &Connection, owner: &str) -> bool {
+    signup_among(conn, owner, false)
+}
+
+/// `signup_open`, on the live site or the drafts (`preview`).
+fn signup_among(conn: &Connection, owner: &str, preview: bool) -> bool {
     if owner.is_empty() {
-        return crate::members::signup_enabled(conn, false);
+        return crate::members::signup_enabled(conn, preview);
     }
-    crate::members::login_enabled(conn, false) && load(conn, false).iter().any(|e| e.name == owner && e.signup)
+    crate::members::login_enabled(conn, preview) && load(conn, preview).iter().any(|e| e.name == owner && e.signup)
+}
+
+/// Whether the built-in account pages offer signing up to someone on their way to `next` (as the page's address
+/// has it, unchecked): whether the accounts that page takes are open to it, which is what the sign-up itself
+/// asks (`web::members`). The site's own switch says nothing of a surface's accounts, nor a surface's of the site's.
+pub fn signup_at(conn: &Connection, next: &str, preview: bool) -> bool {
+    signup_among(conn, &accounts_at(conn, crate::pages::safe_next(next).trim_start_matches('/'), preview), preview)
+}
+
+/// An older environment had one list of accounts for every surface. Each surface there is at the upgrade goes on
+/// taking that list, now the site's (`accounts: ""`), live and drafted alike, and no account is moved: everyone
+/// signs in where they did and is let in where the doors let them. Written straight into the option, not as a
+/// draft: it is how the site already works, and nothing of it waits to be published. A surface is given accounts
+/// of its own afterwards by whoever builds it (`set_end`'s `accounts`).
+pub fn keep_one_list(conn: &Connection) -> Result<(), String> {
+    for column in ["published", "draft"] {
+        let kept: Option<String> = conn.query_row(&format!("SELECT {column} FROM options WHERE key = ?1"), [KEY], |r| r.get(0)).optional().map_err(|e| e.to_string())?.flatten();
+        let Some(mut ends) = kept.and_then(|text| serde_json::from_str::<Vec<End>>(&text).ok()) else { continue };
+        for e in ends.iter_mut().filter(|e| e.accounts.is_none()) {
+            e.accounts = Some(String::new());
+        }
+        conn.execute(&format!("UPDATE options SET {column} = ?2 WHERE key = ?1"), crate::db::params![KEY, json!(ends).to_string()]).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// An older environment's accounts, all in one list, put where they belong: an account carrying the tags of
@@ -170,7 +201,6 @@ pub fn on_subdomains_in(app: &crate::App, conn: &Connection) -> bool {
 
 /// What Settings → Address saved; `None` when it could not be read.
 pub fn saved_subdomains(conn: &Connection) -> Option<bool> {
-    use crate::db::OptionalExtension;
     conn.query_row("SELECT value FROM site_settings WHERE key = 'end_subdomains'", [], |r| r.get::<_, String>(0)).optional().ok().map(|v| v.as_deref() == Some("1"))
 }
 
@@ -300,6 +330,18 @@ pub fn set(conn: &Connection, actor: &Actor, name: &str, change: Change, note: &
         Some(i) => i,
         None => {
             let title = title.clone().ok_or_else(|| format!("新建端“{name}”要给它一个标题（title），比如“老师端”。"))?;
+            // A surface that was removed left its accounts where they were: nobody's way in while it is gone, and
+            // everybody's way in again under a new surface of its name. The name is given out once none of them
+            // can sign in: turned off, they are on the new surface's People page to see, and to turn on again.
+            // (A surface still live, its removal only drafted, is put back with the accounts it has.)
+            if !load(conn, false).iter().any(|e| e.name == name) {
+                let left: i64 = conn.query_row("SELECT count(*) FROM members WHERE surface = ?1 AND status = 'active'", [name], |r| r.get(0)).map_err(|e| format!("读取数据库失败：{e}"))?;
+                if left > 0 {
+                    return Err(format!(
+                        "以前有过一个叫“{name}”的端，它的 {left} 个账号还在、还能登录：新的端用这个名字，这些人就都能进来。换一个名字；或者先把这些账号停用（list_members 的 end 写 {name} 能看到它们，set_member_status 停用），再用这个名字。"
+                    ));
+                }
+            }
             ends.push(End { name: name.into(), title, enter: open_door(), tags: vec![], people_title: None, tags_title: None, accounts: None, signup: false });
             ends.len() - 1
         }
@@ -358,6 +400,11 @@ pub fn delete(conn: &Connection, actor: &Actor, name: &str, note: &str) -> Resul
         let known: Vec<&str> = ends.iter().map(|e| e.name.as_str()).collect();
         return Err(format!("没有叫“{name}”的端。现有的端：{}。", if known.is_empty() { "只有网站本身".to_string() } else { known.join("、") }));
     };
+    // Its accounts stay when it goes (nobody's accounts are deleted), and a surface that takes them would go on
+    // letting those people in, with no People page left on which to turn one of them off.
+    if let Some(other) = ends.iter().find(|e| e.accounts.as_deref() == Some(name)) {
+        return Err(format!("“{0}”用的是“{name}”的账号：删掉“{name}”，“{0}”的人还照常登录，却没有地方管他们的账号了。先让“{0}”改用自己的账号或别的端的（set_end 的 accounts），再删“{name}”。", other.name));
+    }
     ends.remove(at);
     let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
     let mut stmt = conn

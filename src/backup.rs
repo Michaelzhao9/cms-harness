@@ -213,7 +213,9 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
     let unpacked = unpack(bytes, &db_path, &app.data_dir)?;
     // On SQLite no reader stays on the file that is about to go: they are closed, and open again on the one put in.
     // Before the writer is taken: a run on a reader that goes on to write waits for the writer, and is waited for.
-    let _closed = (app.conn().engine() == Engine::Sqlite).then(|| app.pause_readers());
+    // (Asked in a statement of its own: the writer asked which engine this is would be held to the end of the next.)
+    let sqlite = app.conn().engine() == Engine::Sqlite;
+    let _closed = sqlite.then(|| app.pause_readers());
     let mut conn = app.conn();
     let went_to = crate::services::hosts(&conn);
     let saved = match safety_copy(&conn, &app.data_dir) {
@@ -245,6 +247,8 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
     // Nor does a key go anywhere it did not go before (`services::bind_keys`).
     crate::services::bind_keys(&conn, &app.data_dir, Some(&went_to))?;
     app.cache.clear();
+    // The block list is the restored database's now: what requests are checked against follows it.
+    app.shield.load(&conn);
     crate::changes::sync_all_indexes(&conn)?;
     if let Some(settings) = crate::llm::effective(&conn) {
         app.set_model(settings.client(&app.data_dir));

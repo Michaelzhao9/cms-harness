@@ -24,10 +24,12 @@ const RETRY_MS: u32 = 300;
 
 /// The site page a site file serves, when it is one: `index.html` → `/`, `news/index.html` → `/news/`, `about.html` → `/about`.
 fn page_of(path: &str) -> Option<String> {
-    if let Some(dir) = path.strip_suffix("index.html") {
-        return Some(format!("/{dir}"));
+    let stem = path.strip_suffix(".html")?;
+    match stem.strip_suffix("index") {
+        // Its folder's page; `shop/reindex.html` is a page of its own.
+        Some(dir) if dir.is_empty() || dir.ends_with('/') => Some(format!("/{dir}")),
+        _ => Some(stem).filter(|p| !p.starts_with('_') && *p != "404").map(|p| format!("/{p}")),
     }
-    path.strip_suffix(".html").filter(|p| !p.starts_with('_') && *p != "404").map(|p| format!("/{p}"))
 }
 
 /// One change line for the chat's change list: its number (its target's place in `list_pending`, none once
@@ -273,12 +275,12 @@ fn log_html(view: &Value) -> String {
 
 /// The preview path asked for: a site path, never another origin or the admin.
 fn preview_path(p: &str) -> String {
-    let ok = p.starts_with('/')
-        && !p.starts_with("//")
-        && !p.starts_with("/admin")
-        && p.len() <= 200
-        && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-._~%".contains(&b));
-    if ok { p.to_string() } else { "/".into() }
+    // An address in Chinese (a record's, made from its title) arrives decoded: it goes on as a browser writes it,
+    // so that nothing but the characters below is ever put into the page.
+    let long = p.len() > 200;
+    let p: String = p.bytes().map(|b| if b.is_ascii() { char::from(b).to_string() } else { format!("%{b:02X}") }).collect();
+    let ok = p.starts_with('/') && !p.starts_with("//") && !p.starts_with("/admin") && !long && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-._~%".contains(&b));
+    if ok { p } else { "/".into() }
 }
 
 /// Pages a site file serves, for the address bar's suggestions.
@@ -345,7 +347,10 @@ pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUse
         // Which surface the preview is in: the one whose folder the path is under, else the site.
         if let Some(ends) = ctx["nav"]["ends"].as_array_mut() {
             let inside = ends.iter().position(|e| e["name"].as_str().is_some_and(|n| !n.is_empty() && p.trim_start_matches('/').split('/').next() == Some(n)));
-            ends[inside.unwrap_or(0)]["here"] = json!(true);
+            // (An admin whose surfaces are all gone is shown none.)
+            if let Some(end) = ends.get_mut(inside.unwrap_or(0)) {
+                end["here"] = json!(true);
+            }
         }
         Ok(Out::Page(StatusCode::OK, "home.html", ctx))
     })
@@ -589,6 +594,8 @@ mod tests {
         assert_eq!(page_of("about.html").as_deref(), Some("/about"));
         assert_eq!(page_of("style.css"), None);
         assert_eq!(page_of("404.html"), None);
+        assert_eq!(page_of("shop/reindex.html").as_deref(), Some("/shop/reindex"));
+        assert_eq!(preview_path("/news/你好"), "/news/%E4%BD%A0%E5%A5%BD");
         for bad in ["", "https://x.example/", "//x.example", "/admin/settings", "/a\"b", "/a b"] {
             assert_eq!(preview_path(bad), "/", "{bad}");
         }

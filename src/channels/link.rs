@@ -256,7 +256,8 @@ fn word(text: &str) -> Option<&'static str> {
 /// The request this conversation is waiting on a person for, if any.
 fn waiting_request(app: &Shared, key: &str) -> Option<i64> {
     let asked = app.chat.get(key).cards.iter().rev().find_map(|c| if let Card::Request { id, .. } = c { Some(*id) } else { None })?;
-    let conn = app.read();
+    // Reading a request lapses those nobody decided on in time: a write, so the writer's connection.
+    let conn = app.conn();
     crate::requests::get(&conn, asked).ok().flatten().filter(|r| r.status == "pending").map(|r| r.id)
 }
 
@@ -390,7 +391,27 @@ fn outcome(before: (usize, usize, usize), c: &chat::Conversation) -> Vec<Outgoin
 
 /// A message from the paired person: a decision when one is waited for, a word to the conversation itself
 /// (`/new`, `/stop`), or a turn of the assistant. `typing` is called every few seconds while a turn runs.
-pub async fn incoming<F: std::future::Future<Output = ()>>(app: &Shared, id: i64, mut msg: Incoming, typing: impl Fn() -> F) -> Vec<Outgoing> {
+pub async fn incoming<F: std::future::Future<Output = ()>>(app: &Shared, id: i64, msg: Incoming, typing: impl Fn() -> F) -> Vec<Outgoing> {
+    match at_once(app, id, msg).await {
+        Ok(turn) => turn.ended(app, typing).await,
+        Err(said) => said,
+    }
+}
+
+/// A turn of the assistant that a message started and that is still running.
+pub struct Turn {
+    key: String,
+    /// Which conversation it runs in: one begun anew meanwhile (`/new`, a disconnect) is not this turn's to speak of.
+    conversation: u64,
+    /// How long the conversation's lists were before it.
+    before: (usize, usize, usize),
+}
+
+/// `incoming`, as far as it is answered at once: `Err` is that answer; `Ok` is the turn the message started, to
+/// be waited for (`Turn::ended`). A worker that asks its platform for messages waits apart from the asking, so
+/// that the person's next message ("停") is read while the turn runs.
+pub async fn at_once(app: &Shared, id: i64, mut msg: Incoming) -> Result<Turn, Vec<Outgoing>> {
+    let said = |text: String| Err(say(text));
     let a = app.clone();
     let found = tokio::task::spawn_blocking(move || {
         let conn = a.conn();
@@ -400,15 +421,15 @@ pub async fn incoming<F: std::future::Future<Output = ()>>(app: &Shared, id: i64
     .await
     .ok()
     .flatten();
-    let Some(user) = found else { return say("这个连接的管理员账号已经不在了，所以这里什么也做不了。") };
+    let Some(user) = found else { return said("这个连接的管理员账号已经不在了，所以这里什么也做不了。".into()) };
     let key = user.token_hash.clone();
     let text = msg.text.trim().to_string();
     match text.as_str() {
         "/new" | "新对话" | "重新开始" => {
             chat::reset(app, &key);
-            return say("好，开始一段新的对话。之前没发布的草稿都还在。");
+            return said("好，开始一段新的对话。之前没发布的草稿都还在。".into());
         }
-        "/stop" | "停" | "停下" => return say(if chat::stop(app, &key) { "好，停下了。" } else { "现在没有在做的事。" }),
+        "/stop" | "停" | "停下" => return said(if chat::stop(app, &key) { "好，停下了。" } else { "现在没有在做的事。" }.into()),
         _ => {}
     }
     let was = app.chat.get(&key);
@@ -417,19 +438,19 @@ pub async fn incoming<F: std::future::Future<Output = ()>>(app: &Shared, id: i64
         match word(&text) {
             Some("undo") => {
                 if let Some(release) = last_published(app, &key) {
-                    return say(decide(app, id, &format!("undo:{release}")).await);
+                    return said(decide(app, id, &format!("undo:{release}")).await);
                 }
             }
             Some(verb) => {
                 if let Some(request) = waiting_request(app, &key) {
-                    return say(decide(app, id, &format!("{verb}:{request}")).await);
+                    return said(decide(app, id, &format!("{verb}:{request}")).await);
                 }
             }
             None => {}
         }
     }
     if was.running {
-        return say("上一条还在处理，等它做完再说下一件（回复「停」可以让它停下）。");
+        return said("上一条还在处理，等它做完再说下一件（回复「停」可以让它停下）。".into());
     }
     // A number answers the assistant's question with that option.
     if let Some(option) = was.question.as_ref().and_then(|q| text.parse::<usize>().ok().and_then(|n| q.options.get(n.wrapping_sub(1)))) {
@@ -443,24 +464,35 @@ pub async fn incoming<F: std::future::Future<Output = ()>>(app: &Shared, id: i64
     // over must not take the connection with it.
     let (a, u) = (app.clone(), user.clone());
     let started = tokio::task::spawn_blocking(move || chat::start(a, &u, msg.text, msg.files, None)).await;
-    if let Err(e) = started.unwrap_or_else(|_| Err("发来的文件读不了，这条消息没有处理。".into())) {
-        return say(e);
+    match started.unwrap_or_else(|_| Err("发来的文件读不了，这条消息没有处理。".into())) {
+        Ok(()) => Ok(Turn { conversation: app.chat.version(&key).0, key, before }),
+        Err(e) => said(e),
     }
-    let (began, mut shown) = (Instant::now(), None::<Instant>);
-    loop {
-        if shown.is_none_or(|t| t.elapsed() >= TYPING) {
-            typing().await;
-            shown = Some(Instant::now());
+}
+
+impl Turn {
+    /// Waits for the turn and says what it came to. `typing` is called every few seconds meanwhile.
+    pub async fn ended<F: std::future::Future<Output = ()>>(self, app: &Shared, typing: impl Fn() -> F) -> Vec<Outgoing> {
+        let (began, mut shown) = (Instant::now(), None::<Instant>);
+        loop {
+            if shown.is_none_or(|t| t.elapsed() >= TYPING) {
+                typing().await;
+                shown = Some(Instant::now());
+            }
+            tokio::time::sleep(LOOK).await;
+            if !app.chat.version(&self.key).2 {
+                break;
+            }
+            if began.elapsed() > TURN_WAIT {
+                return say("这件事还在做，时间比较长。做完以后发一句话过来，我告诉你结果；回复「停」可以让它停下。");
+            }
         }
-        tokio::time::sleep(LOOK).await;
-        if !app.chat.version(&key).2 {
-            break;
+        let c = app.chat.get(&self.key);
+        if c.id != self.conversation {
+            return vec![];
         }
-        if began.elapsed() > TURN_WAIT {
-            return say("这件事还在做，时间比较长。做完以后发一句话过来，我告诉你结果；回复「停」可以让它停下。");
-        }
+        outcome(self.before, &c)
     }
-    outcome(before, &app.chat.get(&key))
 }
 
 // ---------- the workers ----------
@@ -519,6 +551,20 @@ pub(super) fn failed_call(app: &Shared, id: i64, kind: Kind, fault: &Fault) -> b
     }
 }
 
+/// Sends a message's answers to the person in WeChat. True when the sign-in turned out to be over.
+async fn weixin_says(app: &Shared, id: i64, account: &weixin::Account, to: &str, context: &str, replies: Vec<Outgoing>) -> bool {
+    for reply in replies {
+        for piece in super::split(&reply.text, weixin::MAX_TEXT) {
+            if let Err(fault) = weixin::send(account, to, context, &piece).await {
+                return failed_call(app, id, Kind::Weixin, &fault);
+            }
+            // The service drops messages sent too close together.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+    }
+    false
+}
+
 async fn weixin_worker(app: Shared, c: Connection) {
     let Some(mut secret) = c.secret() else { return mark(&app.conn(), c.id, "expired", crate::services::LOST) };
     let field = |s: &Value, k: &str| s[k].as_str().unwrap_or_default().to_string();
@@ -568,22 +614,24 @@ async fn weixin_worker(app: Shared, c: Connection) {
                     },
                 }
             }
-            let (acct, to, context) = (account.clone(), u.from.clone(), u.context.clone());
-            let replies = incoming(&app, c.id, msg, || weixin::typing(&acct, &to, &context, true)).await;
-            'send: for reply in replies {
-                for piece in super::split(&reply.text, weixin::MAX_TEXT) {
-                    if let Err(fault) = weixin::send(&account, &u.from, &u.context, &piece).await {
-                        if failed_call(&app, c.id, Kind::Weixin, &fault) {
-                            return;
-                        }
-                        break 'send;
+            match at_once(&app, c.id, msg).await {
+                Err(said) => {
+                    if weixin_says(&app, c.id, &account, &u.from, &u.context, said).await {
+                        return;
                     }
-                    // The service drops messages sent too close together.
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                }
+                // Waited for apart from the asking: the person's next message ("停") is read while the turn runs.
+                Ok(turn) => {
+                    let (a, id, acct, to, context) = (app.clone(), c.id, account.clone(), u.from.clone(), u.context.clone());
+                    tokio::spawn(async move {
+                        let replies = turn.ended(&a, || weixin::typing(&acct, &to, &context, true)).await;
+                        weixin_says(&a, id, &acct, &to, &context, replies).await;
+                    });
                 }
             }
         }
-        // Kept only after the messages were handled: a crash between the two handles them again, never loses them.
+        // Kept only after the messages were taken in (a turn one of them started may still be running): a crash
+        // between the two takes them in again, never loses them.
         if let Some(next) = polled.cursor.filter(|n| *n != cursor) {
             secret["cursor"] = json!(next);
             let _ = set_secret(&app.conn(), c.id, &secret);
@@ -597,6 +645,24 @@ pub(super) fn pairs(secret: &str, given: &str) -> bool {
     !a.is_empty() && a.len() == b.len() && a.iter().zip(b).fold(0u8, |differ, (x, y)| differ | (x ^ y)) == 0
 }
 
+/// Sends a message's answers to a Telegram chat. True when the bot's token turned out to be no good any more.
+async fn telegram_says(app: &Shared, id: i64, token: &str, chat: i64, replies: Vec<Outgoing>) -> bool {
+    for reply in replies {
+        // Cut before the text is made plain, so a cut never lands inside `&amp;`.
+        let pieces = super::split(&reply.text, telegram::MAX_TEXT - 600);
+        let last = pieces.len().saturating_sub(1);
+        for (i, piece) in pieces.iter().enumerate() {
+            let buttons: Vec<(&str, &str)> = if i == last { reply.buttons.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect() } else { vec![] };
+            if let Err(fault) = telegram::send(token, chat, &telegram::plain(piece), &buttons).await {
+                if failed_call(app, id, Kind::Telegram, &fault) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 async fn telegram_worker(app: Shared, c: Connection) {
     let Some(mut secret) = c.secret() else { return mark(&app.conn(), c.id, "expired", crate::services::LOST) };
     let token = secret["token"].as_str().unwrap_or_default().to_string();
@@ -608,8 +674,8 @@ async fn telegram_worker(app: Shared, c: Connection) {
             return;
         }
         let offset = secret["offset"].as_i64().unwrap_or(0);
-        let events = match telegram::updates(&token, offset).await {
-            Ok(e) => e,
+        let (events, next) = match telegram::poll(&token, offset).await {
+            Ok(polled) => polled,
             Err(fault) => {
                 if failed_call(&app, c.id, Kind::Telegram, &fault) {
                     return;
@@ -620,7 +686,7 @@ async fn telegram_worker(app: Shared, c: Connection) {
             }
         };
         failures = 0;
-        let Some(next) = events.iter().map(|e| e.0 + 1).max() else { continue };
+        let Some(next) = next else { continue };
         // Confirmed before they are handled: a message that makes the server fall over must not be handed out
         // again and again.
         secret["offset"] = json!(next);
@@ -664,18 +730,20 @@ async fn telegram_worker(app: Shared, c: Connection) {
                     if msg.text.is_empty() && msg.files.is_empty() && msg.lost.is_empty() {
                         continue;
                     }
-                    let replies = incoming(&app, c.id, msg, || telegram::typing(&token, chat)).await;
-                    for reply in replies {
-                        // Cut before the text is made plain, so a cut never lands inside `&amp;`.
-                        let pieces = super::split(&reply.text, telegram::MAX_TEXT - 600);
-                        let last = pieces.len().saturating_sub(1);
-                        for (i, piece) in pieces.iter().enumerate() {
-                            let buttons: Vec<(&str, &str)> = if i == last { reply.buttons.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect() } else { vec![] };
-                            if let Err(fault) = telegram::send(&token, chat, &telegram::plain(piece), &buttons).await {
-                                if failed_call(&app, c.id, Kind::Telegram, &fault) {
-                                    return;
-                                }
+                    match at_once(&app, c.id, msg).await {
+                        Err(said) => {
+                            if telegram_says(&app, c.id, &token, chat, said).await {
+                                return;
                             }
+                        }
+                        // Waited for apart from the asking: the person's next message ("停") is read while the
+                        // turn runs.
+                        Ok(turn) => {
+                            let (a, id, t) = (app.clone(), c.id, token.clone());
+                            tokio::spawn(async move {
+                                let replies = turn.ended(&a, || telegram::typing(&t, chat)).await;
+                                telegram_says(&a, id, &t, chat, replies).await;
+                            });
                         }
                     }
                 }

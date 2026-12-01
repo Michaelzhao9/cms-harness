@@ -296,6 +296,18 @@
     mixed = kids.some((c) => c.localName !== "br");
     if (mixed && !kids.every((c) => INLINE.has(c.localName) && !c.querySelector("br"))) return;
     editing = el;
+    // The file's own line wraps and indentation are in the text too. Where the page draws them as one space they
+    // are made one space before the edit begins, and none at the ends: else each would be saved as a line break
+    // someone typed.
+    if (!mixed && ["normal", "nowrap"].includes(getComputedStyle(el).whiteSpace)) {
+      for (const n of Array.from(el.childNodes)) {
+        if (n.nodeType !== 3) continue;
+        let text = n.data.replace(/[ \t\n\r\f]+/g, " ");
+        if (!n.previousSibling || n.previousSibling.nodeName === "BR") text = text.replace(/^ /, "");
+        if (!n.nextSibling || n.nextSibling.nodeName === "BR") text = text.replace(/ $/, "");
+        if (text !== n.data) n.data = text;
+      }
+    }
     before = plainText(el);
     piecesBefore = textNodes(el).map((n) => n.data);
     el.setAttribute("data-hc-editing", "");

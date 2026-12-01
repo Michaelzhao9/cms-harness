@@ -150,6 +150,8 @@ pub fn nav(conn: &Connection, user: &AdminUser, current: &str, has_media: bool) 
         // Media once something was uploaded; Releases lives in Publish and Settings, shown here only while open.
         "media": has_media || current == "media",
         "releases": current == "releases",
+        // The operations page is for whoever builds with the whole environment in hand (`ops::may`).
+        "ops": user.role == "builder" && user.whole(),
     });
     // Which surfaces use each collection (in `texts` order). A database error leaves the nav without collections
     // rather than failing the page.
@@ -697,6 +699,11 @@ pub async fn publish(State(app): State<Shared>, Extension(user): Extension<Admin
         Err(o) => return o.into_response(),
     };
     content::blocking(move || {
+        // A time typed into the form means "then", whichever button sent it: Enter in the time field takes the
+        // form's first button, which is this one.
+        if !posted.one("at").trim().is_empty() {
+            return schedule_blocking(&app, &user, &posted);
+        }
         let targets = posted.fields.get("target").cloned().unwrap_or_default();
         let note = posted.note(PUBLISH_NOTE);
         // Always a list: an absent `targets` would mean "everything".
@@ -715,20 +722,21 @@ pub async fn schedule(State(app): State<Shared>, Extension(user): Extension<Admi
         Ok(p) => p,
         Err(o) => return o.into_response(),
     };
-    content::blocking(move || {
-        let targets = posted.fields.get("target").cloned().unwrap_or_default();
-        let note = posted.note(PUBLISH_NOTE);
-        let tz = posted.one("tz").trim().parse::<i64>().unwrap_or(0).clamp(-14 * 60, 14 * 60);
-        let made = {
-            let conn = app.conn();
-            crate::schedule::normalize(&conn, posted.one("at"), tz).and_then(|at| crate::schedule::create(&conn, &user.actor(), &at, Some(targets.clone()), &note))
-        };
-        match made {
-            Ok(_) => Ok(Out::Go("/admin/publish?scheduled=1".into())),
-            Err(e) => publish_page(&app, &user, Some(&targets), &note, Some(e)),
-        }
-    })
-    .await
+    content::blocking(move || schedule_blocking(&app, &user, &posted)).await
+}
+
+fn schedule_blocking(app: &App, user: &AdminUser, posted: &content::Posted) -> Result<Out, Out> {
+    let targets = posted.fields.get("target").cloned().unwrap_or_default();
+    let note = posted.note(PUBLISH_NOTE);
+    let tz = posted.one("tz").trim().parse::<i64>().unwrap_or(0).clamp(-14 * 60, 14 * 60);
+    let made = {
+        let conn = app.conn();
+        crate::schedule::normalize(&conn, posted.one("at"), tz).and_then(|at| crate::schedule::create(&conn, &user.actor(), &at, Some(targets.clone()), &note))
+    };
+    match made {
+        Ok(_) => Ok(Out::Go("/admin/publish?scheduled=1".into())),
+        Err(e) => publish_page(app, user, Some(&targets), &note, Some(e)),
+    }
 }
 
 /// `POST /admin/publish/schedule/<id>/cancel`.

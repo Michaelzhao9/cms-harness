@@ -107,6 +107,10 @@ impl Drop for Decoding {
 fn decode(bytes: &[u8]) -> Option<Decoded> {
     let turn = Decoding::turn();
     let mut decoder = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+    // Asked before any of it is opened up: a picture of a few megabytes can be billions of pixels, and whoever
+    // calls this first (a chat attachment, before `store_upload` refuses it) would hold them all in memory.
+    let (width, height) = decoder.dimensions();
+    check_pixels(width, height).ok()?;
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let exif = decoder.exif_metadata().ok().flatten().is_some();
     let icc = decoder.icc_profile().ok().flatten();

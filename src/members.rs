@@ -425,9 +425,15 @@ fn row_member(r: &crate::db::Row) -> crate::db::Result<Member> {
 }
 
 /// The member behind a session token as the page or function at site path `at` sees them: an account of the
-/// surface whose accounts it takes, or nobody.
+/// surface whose accounts it takes, or nobody. No path at all (`""`) is a request that names no page, as an app
+/// sends them (`web::members::sent_from`): it said whose accounts it meant when it signed in, and its session is
+/// that account wherever it asks from.
 pub fn at(conn: &Connection, token: &str, at: &str) -> Option<Member> {
-    from_token(conn, token)?.on(&crate::ends::accounts_at(conn, at.trim_start_matches('/'), false))
+    let member = from_token(conn, token)?;
+    if at.is_empty() {
+        return Some(member);
+    }
+    member.on(&crate::ends::accounts_at(conn, at.trim_start_matches('/'), false))
 }
 
 /// An active member by id.
@@ -465,6 +471,18 @@ pub fn set_data(conn: &Connection, id: i64, patch: &Value) -> Result<Value, Stri
     let data = Value::Object(data);
     conn.execute("UPDATE members SET data = ?2 WHERE id = ?1", params![id, data.to_string()]).map_err(db)?;
     Ok(json!({ "id": id, "data": data }))
+}
+
+/// An attribute's value as an admin's form sends it, which is as text: true, false, a number, or the text. One
+/// that was text (`had`) stays text whatever it reads like: a staff code `007` a function kept is not the number
+/// 7 once the form it was shown in is saved, with every attribute in it sent back. `nan` and `inf` are words.
+pub fn typed_attribute(text: &str, had: Option<&Value>) -> Value {
+    match text {
+        _ if had.is_some_and(Value::is_string) => json!(text),
+        "true" => json!(true),
+        "false" => json!(false),
+        t => t.parse::<i64>().map(Value::from).ok().or_else(|| t.parse::<f64>().ok().filter(|n| n.is_finite()).map(Value::from)).unwrap_or_else(|| json!(t)),
+    }
 }
 
 /// `data` with `patch` laid over it, or why an attribute in it will not do.

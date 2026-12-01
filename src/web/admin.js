@@ -426,7 +426,10 @@ document.addEventListener('submit', async (e) => {
   const f = e.target;
   if (log?.contains(f) && f.action.endsWith('/admin/chat')) {
     e.preventDefault();
-    sendMessage(new FormData(f, e.submitter));
+    // The log as the event stream redraws it carries no token of its own: this page's goes with the form.
+    const body = new FormData(f, e.submitter);
+    body.set('csrf', csrf);
+    sendMessage(body);
   } else if ((log?.contains(f) || f.matches('[data-standing]')) && /\/admin\/(requests\/\d+\/(approve|decline)|chat\/approval\/revoke|chat\/undo\/\d+|settings\/channels\/(pin|dismiss|telegram|add))$/.test(f.action)) {
     // A request's yes or no, taking back a standing approval or a direct publish, a step of connecting a chat app:
     // the log is drawn again with the outcome.
@@ -712,10 +715,12 @@ function navTo(path) {
   frame.src = previewBase + path;
 }
 
+// Loaded again without the `#…` of its address: set to the address it is already at with one, a browser only
+// scrolls and loads nothing, and the preview would go on showing what was there before the change.
 function reloadFrames() {
   for (const f of $$('[data-frame]')) {
     const path = page.path || stage?.dataset.path || '/';
-    f.src = (f.dataset.frame === 'live' ? liveBase : previewBase) + path;
+    f.src = ((f.dataset.frame === 'live' ? liveBase : previewBase) + path).split('#')[0];
   }
 }
 
@@ -981,7 +986,12 @@ window.addEventListener('message', (e) => {
     if (want != null && page.changes.includes(want)) activate(want);
     want = null;
   } else if (m.type === 'hc:picked') {
-    picked = (m.items || []).slice(0, 10);
+    // The frame runs the site's own scripts too: what it names is taken as a few short strings and nothing else.
+    const short = (v) => (typeof v === 'string' ? v.slice(0, 300) : '');
+    picked = (Array.isArray(m.items) ? m.items : [])
+      .filter((p) => p && typeof p === 'object')
+      .slice(0, 10)
+      .map((p) => ({ path: short(p.path), selector: short(p.selector), text: short(p.text), change: Number.isInteger(p.change) ? p.change : null }));
     renderChips();
     if (mode() === 'mini') setMode('floating', true);
     else ask?.focus();

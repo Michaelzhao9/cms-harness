@@ -44,7 +44,8 @@ fn body_of(headers: &HeaderMap, bytes: &[u8]) -> Result<Value, &'static str> {
 /// Runs the function a request names and answers for it. `mode`: the live site runs published scripts and keeps
 /// what they write; the admin's preview runs the drafts as trials.
 pub fn respond(app: &App, conn: &Connection, mode: Mode, call: Call) -> Response {
-    match respond_as(app, conn, mode, call, None) {
+    let asked = call.path.clone();
+    match respond_as(app, conn, mode, call, &asked, None) {
         Ran::Answered(resp, _) => resp,
         Ran::Writes | Ran::Fetches => refuse(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED),
     }
@@ -58,7 +59,10 @@ enum Ran {
     Fetches,
 }
 
-fn respond_as(app: &App, conn: &Connection, mode: Mode, call: Call, reading: Option<&func::OnReader<'_>>) -> Ran {
+/// `asked`: the address the request came for, which `call.path` is not when the site's function answers on a
+/// surface's own address (`ready`). It is the address a function is remembered by when it writes (`App::fn_writes`),
+/// for that is all a request has to look it up by before it has a connection.
+fn respond_as(app: &App, conn: &Connection, mode: Mode, call: Call, asked: &str, reading: Option<&func::OnReader<'_>>) -> Ran {
     let rel = call.path.trim_start_matches('/');
     // A surface only members may enter: its functions are behind the same door as its pages.
     if mode == Mode::Live {
@@ -89,7 +93,7 @@ fn respond_as(app: &App, conn: &Connection, mode: Mode, call: Call, reading: Opt
         (Mode::Live, false) => {
             func::record(conn, &call, &out);
             let mut writes = app.fn_writes.lock().unwrap_or_else(|e| e.into_inner());
-            if out.wrote { writes.insert(call.path.clone()) } else { writes.remove(&call.path) };
+            if out.wrote { writes.insert(asked.to_string()) } else { writes.remove(asked) };
             Ran::Answered(resp, None)
         }
         // The log is written at the writer, once the reader is given back.
@@ -153,8 +157,8 @@ pub async fn live(app: Shared, req: Request) -> Response {
         let _turn = turn;
         let ran = {
             let conn = app.conn();
-            let call = ready(&app, &conn, call.clone(), token.as_deref(), site_path.as_deref());
-            respond_as(&app, &conn, Mode::Live, call, None)
+            let to_run = ready(&app, &conn, call.clone(), token.as_deref(), site_path.as_deref());
+            respond_as(&app, &conn, Mode::Live, to_run, &call.path, None)
         };
         match ran {
             Ran::Answered(resp, _) => resp,
@@ -179,7 +183,7 @@ fn on_reader(app: &App, call: &Call, token: Option<&str>, site_path: Option<&str
         let reader = app.read();
         let upgrade = || (!reader.is_writer()).then(|| app.conn());
         let on = app.on_reader(&upgrade, at_once);
-        respond_as(app, &reader, Mode::Live, ready(app, &reader, call.clone(), token, site_path), Some(&on))
+        respond_as(app, &reader, Mode::Live, ready(app, &reader, call.clone(), token, site_path), &call.path, Some(&on))
     };
     match ran {
         Ran::Answered(resp, logged) => {
@@ -228,11 +232,13 @@ impl Drop for Turn {
 }
 
 /// `call` with its member, and on a surface's own address the site's function when the surface has none at that path.
+/// The member is looked up for the function that will run: the site's function knows the site's accounts on a
+/// surface's address too, as it does at the site's own, and another surface's account is nobody to it.
 fn ready(app: &App, conn: &Connection, mut call: Call, token: Option<&str>, site_path: Option<&str>) -> Call {
-    call.member = member(app, conn, token, &call.path);
     if let Some(site) = site_path.filter(|_| func::file_of(conn, Mode::Live, &call.path).is_none()) {
         call.path = site.to_string();
     }
+    call.member = member(app, conn, token, &call.path);
     call
 }
 

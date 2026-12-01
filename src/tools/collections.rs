@@ -311,7 +311,13 @@ pub(super) fn update_collection(conn: &Connection, actor: &Actor, a: UpdateColle
             .find(|f| f.name == c.name)
             .ok_or_else(|| format!("字段“{}”不存在：无法修改，请检查字段名。", c.name))?;
         if let Some(v) = c.title { f.title = v }
-        if let Some(v) = c.kind { f.kind = v }
+        if let Some(v) = c.kind {
+            // A relation that becomes something else points nowhere any more: no parameter could say so.
+            if v != FieldType::Relation && c.target.is_none() {
+                f.target = None;
+            }
+            f.kind = v;
+        }
         if let Some(v) = c.required { f.required = v }
         if let Some(v) = c.unique { f.unique = v }
         if let Some(v) = c.index { f.index = v }

@@ -231,8 +231,9 @@ async fn a_kept_page_is_answered_without_the_database_only_while_what_this_serve
     app.shield.set_config(shield::Config { mode: shield::Mode::Off, ..Default::default() });
     write(&app, "index.html", "<html><body>home</body></html>");
     publish_all(&app);
-    // The key of `/` for a visitor with no language of their own, asked under no host.
-    let key = "zh||/?";
+    // The key of `/` for a visitor with no language of their own, asked under no host: after the language come
+    // who may frame the page (the site itself) and the languages the browser asks for (none said).
+    let key = "zh|'self'|||/?";
     assert!(app.cache.peek(key).is_none(), "nothing kept yet");
     assert_eq!(ask(&app, "/", None, None).await.1["x-cms-cache"], "miss");
     // A request reads the counters; for a moment after (`cache::FRESH`) they are known to be current. Asked a few

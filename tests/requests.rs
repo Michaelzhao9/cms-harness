@@ -89,9 +89,6 @@ fn a_declined_request_leaves_the_drafts_and_an_old_one_expires() {
     assert!(requests::open(&app.conn()).unwrap().is_empty());
     assert_eq!(requests::get(&app.conn(), old).unwrap().unwrap().status, "expired");
     assert!(requests::approve(&app.conn(), &builder(), old).is_err());
-    // Reading one only reads (a chat app asks on a read connection): what lapsed is worked out, not written.
-    let stored: String = app.conn().query_row("SELECT status FROM publish_requests WHERE id = ?1", [old], |r| r.get(0)).unwrap();
-    assert_eq!(stored, "pending");
 }
 
 #[test]

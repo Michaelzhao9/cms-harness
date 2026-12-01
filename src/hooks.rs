@@ -416,7 +416,10 @@ pub async fn deliver_due(app: &Shared) -> usize {
     let a = app.clone();
     let read = tokio::task::spawn_blocking(move || {
         let admin = a.admin_address().unwrap_or_else(|| a.origin.clone());
-        let conn = a.conn();
+        // Looked for on a reader, every few seconds: a round with nothing to send takes no writer, and so does
+        // not count as a write here (`Cache::wrote`), after which every open change stream and the page cache
+        // would look at the database again.
+        let conn = a.read();
         let due: Vec<Due> = conn
             .prepare(
                 "SELECT o.id, o.hook_id, h.kind, h.url, h.secret, o.event, o.text, o.data, o.attempts, h.url_sealed, h.secret_sealed FROM hook_outbox o JOIN hooks h ON h.id = o.hook_id
@@ -431,9 +434,24 @@ pub async fn deliver_due(app: &Shared) -> usize {
                 rows.collect()
             })
             .unwrap_or_default();
-        (a.name(&conn, false), admin, due)
+        let site = a.name(&conn, false);
+        // Given back before the writer is asked for: where there are no readers this is the writer.
+        drop(conn);
+        if due.is_empty() {
+            return (site, admin, due);
+        }
+        // Each is taken before it is sent, by putting its time off: of two servers on one database that found the
+        // same message, only the one that moved it sends it. One taken and never sent (the server stopped) is due
+        // again after the minute.
+        let conn = a.conn();
+        let taken = |d: &Due| matches!(conn.execute("UPDATE hook_outbox SET next_at = datetime('now', '+1 minutes') WHERE id = ?1 AND next_at <= datetime('now')", [d.id]), Ok(1));
+        let due = due.into_iter().filter(taken).collect();
+        (site, admin, due)
     });
     let Ok((site, admin, due)) = read.await else { return 0 };
+    if due.is_empty() {
+        return 0;
+    }
     let sending = due.iter().map(|d| {
         let text = match link(&d.event, &d.data) {
             Some(path) => format!("{}\n{admin}{path}", d.text),

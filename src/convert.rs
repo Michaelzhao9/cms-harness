@@ -14,10 +14,10 @@ use std::path::{Path, PathBuf};
 /// What only matters for a while moves too, so the environment goes on where it was: the failed logins being
 /// counted (an address that was locked out stays so for its quarter of an hour), and when each timer last ran
 /// (`timer_runs`: without it every timer would count as new, and a time that came due during the move be skipped).
-pub const TABLES: [&str; 38] = [
+pub const TABLES: [&str; 39] = [
     "admins", "admin_sessions", "preview_tokens", "api_keys", "collections", "record_feed", "records", "views", "site_files", "site_settings",
     "options", "members", "member_sessions", "member_attempts", "login_attempts", "notes", "releases", "versions", "url_history",
-    "schedules", "web_search", "shield_events", "fn_log", "hooks", "hook_outbox", "llm_settings", "skills", "skill_files", "timer_runs",
+    "schedules", "web_search", "shield_events", "shield_blocked", "fn_log", "hooks", "hook_outbox", "llm_settings", "skills", "skill_files", "timer_runs",
     "known_devices", "publish_requests", "routine_state", "routine_runs", "member_files", "file_uses", "services", "hand_edits",
     "connections",
 ];
@@ -76,15 +76,18 @@ pub fn copy_all(from: &Connection, to: &Connection, replace: bool) -> Result<Cou
         let copied = from.last_id("record_feed").map_err(db)?.unwrap_or(0);
         tx.execute("DELETE FROM record_feed WHERE id > ?1", [copied]).map_err(db)?;
     }
-    crate::search::rebuild(&tx).map_err(db)?;
-    // Field indexes follow the collections, and those are other collections now.
+    // Field indexes follow the collections, and those are other collections now. So does which of them search
+    // leaves out (`search_skip` is made from the definitions, not copied): before the search index is made again,
+    // so that it is made of the ones that came in.
     for (name, _) in tx.indexes().map_err(db)?.into_iter().filter(|(name, _)| name.starts_with("hc:")) {
         tx.execute(&format!("DROP INDEX \"{name}\""), []).map_err(db)?;
     }
     crate::changes::sync_all_indexes(&tx)?;
+    crate::search::rebuild(&tx).map_err(db)?;
     // Every page any server has cached was made from what is gone, and every page depends on this counter.
     tx.execute("INSERT INTO epochs VALUES ('settings', 1) ON CONFLICT (key) DO UPDATE SET n = epochs.n + 1", []).map_err(db)?;
-    // The proof, before any of it is kept: each table has the rows it had there, and every live record is indexed.
+    // The proof, before any of it is kept: each table has the rows it had there, and every live record is indexed,
+    // but for those of a collection search leaves out (`search: false`).
     let count = |conn: &Connection, of: &str| conn.query_row(&format!("SELECT count(*) FROM {of}"), [], |r| r.get::<_, i64>(0)).map_err(db);
     for table in TABLES {
         let (theirs, ours) = (count(from, table)?, count(&tx, table)?);
@@ -92,7 +95,7 @@ pub fn copy_all(from: &Connection, to: &Connection, replace: bool) -> Result<Cou
             return Err(format!("表 {table} 复制后行数对不上：来源 {theirs} 行，这边 {ours} 行"));
         }
     }
-    let (live, indexed) = (count(&tx, "records WHERE published IS NOT NULL")?, count(&tx, "search")?);
+    let (live, indexed) = (count(&tx, "records WHERE published IS NOT NULL AND collection NOT IN (SELECT collection FROM search_skip)")?, count(&tx, "search")?);
     if live != indexed {
         return Err(format!("搜索索引没有建全：线上记录 {live} 条，索引里 {indexed} 条"));
     }

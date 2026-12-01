@@ -433,9 +433,11 @@ HSTS goes with every https answer.
 ## Protection
 
 Every request passes one door before any handler sees it, so whatever is built in the environment is behind it
-without doing anything. It is always on. It has no page and no setting in the admin, and no tool, API key, site
-file or admin account can change it: its level is set in the code (`Config::default` in `src/shield.rs`), and
-changing it means building and deploying again. Nothing saved in the database is read for it.
+without doing anything. It is always on. It has no setting in the admin, and no tool, API key, site file or
+admin account can change its level: that is set in the code (`Config::default` in `src/shield.rs`), and changing
+it means building and deploying again. One thing saved in the database is read for it, the block list below,
+which can only refuse more. It runs before anything is read for a request: what it refuses costs no thread and
+no query, whatever host or path the request names. The operations page (`/admin/ops`) shows what it caught.
 
 - **Rate limit.** A client gets 240 requests a minute for pages, API calls and functions (5 times that on the
   bearer-key API). Going over answers 429 with `Retry-After: 60`; going over in three separate minutes shuts the
@@ -452,9 +454,20 @@ changing it means building and deploying again. Nothing saved in the database is
   on every such path and held to the rate limit, it only escapes the hour. A request without the header is
   treated as a scanner's. Browsers leave the header out over plain http, so there a cross-site request can still
   shut a visitor out: serve the site over https.
-- **Crawlers that say who they are.** Search engines always pass. AI crawlers (GPTBot, ClaudeBot, Bytespider and
-  others, also listed in `robots.txt`) and scripting tools (python-requests, Scrapy, curl, headless browsers) get no
-  pages. The API is not affected.
+- **Crawlers that say who they are.** Search engines pass, and so do AI assistants reading a page for the person
+  who asked them and the indexes AI search answers from (ChatGPT-User, OAI-SearchBot, Claude-User,
+  Claude-SearchBot, PerplexityBot and others: `AI_READERS`), so the site can be found and quoted by an assistant;
+  `/llms.txt` lists the live site's public pages for them. Crawlers that collect pages in bulk to train models on
+  (GPTBot, ClaudeBot, Bytespider and others, also listed in `robots.txt`) and scripting tools (python-requests,
+  Scrapy, curl, headless browsers) get no pages. The API is not affected. A name is only a name, and anyone can
+  give one: everyone who gives the same crawler's name shares 300 pages a minute between them, from however many
+  addresses, on top of each address's own limit. So taking a crawler's name gets a scraper less than coming as a
+  browser would; what it can do is make the real crawler wait a minute (429), which crawlers do.
+- **Coming back.** A client that is shut out again is shut out for twice as long each time (an hour, two, four),
+  a day at most; what it did is remembered for a day.
+- **What one address is refused costs nobody else.** Requests refused for an address's own limit do not count
+  towards its network's limit or towards a surge: one address cannot make its neighbours wait or put every
+  visitor behind the challenge.
 - **Challenge.** A client that opens more than 40 pages in a minute, or every visitor in strict mode, first solves
   a proof of work in the browser (about a second, once every 12 hours). The pass is signed, bound to the client's
   address and browser, and checked without server state. No outside service is involved. A client that passed
@@ -504,16 +517,27 @@ changing it means building and deploying again. Nothing saved in the database is
   when the server begins to wait for a request, so a connection kept open that says nothing more is closed after
   them. Each piece of a request's body must arrive within 30 seconds of the one before and the whole body within
   10 minutes; past either the request fails and its connection closes. How long an answer goes on is not limited
-  (a stream of changes stays open for its hour). One address may hold
+  (a stream of changes stays open for its hour), but an answer whose client takes none of it for a minute is
+  given up and its connection closed: asking and then not reading holds nothing for longer. One address may hold
   64 connections at once and begin 8 TLS greetings at once (the reverse proxy in front excepted), 1,024 TLS
   greetings may be under way, and 8,192 connections in all: past that a new one is closed at once rather than
   the process running out of file handles.
 - **Sign-ups and members' files.** One address may make 10 accounts an hour, all addresses together 600; all
   members' files together may take 20 GB (each member 200 MB), so accounts made in bulk cannot fill the disk.
-- **Block list.** Addresses listed in the code get nothing, except the admin, so an admin cannot be locked out.
+- **Block list.** Addresses on the block list get nothing from the site; the admin's own paths stay open to
+  them, so an admin cannot be locked out. A builder with the whole environment adds and removes addresses on the
+  operations page (an IPv6 address counts as its /64; 2,000 at most), each with who put it there. The list is
+  kept in the database (`shield_blocked`) and travels with a backup. No tool can change it, so the assistant and
+  API keys cannot.
 - **Record.** What was stopped (time, reason, address, path, user agent) is kept for 7 days in the database
-  (`shield_events`): one record a minute per client and reason, at most 60 a minute in all. The admin does not
-  show it.
+  (`shield_events`): one record a minute per client and reason, at most 60 a minute in all. A wrong admin
+  password, or one try too many, is recorded the same way (`login`). The operations page shows the newest, and
+  the addresses stopped most in the last day.
+- **The operations page** (`/admin/ops`, builders with the whole environment; everyone else gets the same 404 as
+  for a page that is not there). It shows the server (requests, response times, failures, memory, disk,
+  connections), each surface's share, and what the shield stopped, read again every few seconds. Its counts are
+  kept in memory in rings of fixed size and decide nothing. Everything it shows from a request (a path, what a
+  client calls itself) is written into the page as text, never as markup.
 - **Refusals.** On the API (`/api/…`, `/mcp`) and on functions (`…/_fn/…`) a refusal is JSON,
   `{"ok": false, "error": …}`, with the same status (and `Retry-After` on a 429); elsewhere it is plain text, and
   the challenge is a page.
