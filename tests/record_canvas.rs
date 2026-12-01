@@ -387,3 +387,101 @@ async fn a_text_a_template_hides_when_empty_keeps_its_place_on_the_records_own_p
     let live = get_text(&app, &path).await;
     assert!(live.contains("<h1>无题</h1>") && !live.contains("class=\"b\""), "{live}");
 }
+
+#[tokio::test]
+async fn the_assistants_tool_lays_out_one_record_and_nothing_else() {
+    let app = app();
+    news_site(&app, false);
+    let s = admin_session(&app, "builder").await;
+    let (a, _) = written(&app, &s, "a", "甲\n乙").await;
+    let (b, _) = written(&app, &s, "b", "丙").await;
+    publish_all(&app);
+    let body = |n: usize| format!("_hc/r/{a}/body.html#{n}");
+    // Asked without anything to set, it says what the page is made of: the record's own text, and the template.
+    let seen = ok(&app, &builder(), "layout_record", json!({ "page": "/news/a" }));
+    assert_eq!((&seen["id"], &seen["page"], &seen["changed"]), (&json!(a), &json!("/news/a"), &json!(false)), "{seen}");
+    let els = seen["elements"].as_array().unwrap();
+    assert!(els.contains(&json!({ "element": body(2), "in": "正文（body）", "tag": "p", "text": "乙" })), "{seen}");
+    assert!(els.iter().any(|e| e["element"] == "news/_item.html#5" && e["in"] == "模板" && e["tag"] == "h1"), "{seen}");
+    assert!(!els.iter().any(|e| e["tag"] == "html" || e["tag"] == "title"), "{seen}");
+    // It lays this record out: an element of the template and one of the body, by width.
+    let done = ok(&app, &builder(), "layout_record", json!({ "id": a, "note": "标题下移，第二段标红", "set": [
+        { "element": "news/_item.html#5", "width": "desktop", "style": { "translate": "0px 40px", "font-size": "64px" } },
+        { "element": body(2), "style": { "color": "#aa0000", "opacity": 0.8 } }] }));
+    assert_eq!((&done["changed"], &done["status"]), (&json!(true), &json!("changed")), "{done}");
+    assert!(done["elements"].as_array().unwrap().contains(&json!({ "element": body(2), "in": "正文（body）", "tag": "p", "text": "乙", "style": { "all": { "color": "#aa0000", "opacity": "0.8" } } })), "{done}");
+    assert_eq!(stored(&app, a)["_page"]["els"]["news/_item.html#5"]["style"], json!({ "desktop": { "translate": "0px 40px", "font-size": "64px" } }));
+    // Nothing else changed: not the other record, not the template, not the site's own hand edits, not its fields.
+    assert_eq!(stored(&app, b).get("_page"), None);
+    assert_eq!(ok(&app, &reader(), "get_site_file", json!({ "path": "news/_item.html" }))["content"], ITEM);
+    let pending: Vec<String> = ok(&app, &reader(), "list_pending", json!({})).as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
+    assert_eq!(pending, [format!("record:{a}")]);
+    assert_eq!(data(&app, a)["body"], "<p>甲</p><p>乙</p>");
+    // The preview shows it on this record's page, and a person goes on from there with the canvas.
+    let base = preview_base(&app, &s.0).await;
+    let (_, _, page) = get_with(&app, &format!("{base}/news/a"), Some(&s.0)).await;
+    assert!(page.contains("color:#aa0000") && page.contains("translate:0px 40px"), "{page}");
+    sent(&app, &s, "/admin/canvas/style", &[("src", &body(2)), ("tag", "p"), ("prop", "color"), ("value", "")]).await;
+    assert_eq!(stored(&app, a)["_page"]["els"][body(2)]["style"], json!({ "all": { "opacity": "0.8" } }));
+    // The checks of a hand edit: an element that is there, a property and a value from the lists, a note.
+    for (args, why) in [
+        (json!({ "id": a, "note": "n", "set": [{ "element": body(9), "style": { "color": "#000000" } }] }), "没有元素"),
+        (json!({ "id": a, "note": "n", "set": [{ "element": "index.html#1", "style": { "color": "#000000" } }] }), "没有元素"),
+        (json!({ "id": a, "note": "n", "set": [{ "element": body(1), "style": { "position": "fixed" } }] }), "position"),
+        (json!({ "id": a, "note": "n", "set": [{ "element": body(1), "style": { "color": "red; background: url(x)" } }] }), "color"),
+        (json!({ "id": a, "note": "n", "set": [{ "element": body(1), "width": "watch", "style": { "color": "#000000" } }] }), "watch"),
+        (json!({ "id": a, "set": [{ "element": body(1), "style": { "color": "#000000" } }] }), "note"),
+        (json!({ "page": "/nowhere" }), "不是哪一条记录"),
+        (json!({}), "哪一条"),
+    ] {
+        let said = err(&app, &builder(), "layout_record", args.clone());
+        assert!(said.contains(why), "{args}: {said}");
+    }
+    // Laying a page out is a builder's, as on the canvas.
+    assert!(err(&app, &editor(), "layout_record", json!({ "id": a })).contains("权限"));
+    // Put back as it was, the record has no layout of its own left.
+    ok(&app, &builder(), "layout_record", json!({ "id": a, "note": "都恢复", "set": [
+        { "element": "news/_item.html#5", "width": "desktop", "style": { "translate": null, "font-size": null } },
+        { "element": body(2), "style": { "opacity": null } }] }));
+    assert_eq!(stored(&app, a).get("_page"), None);
+}
+
+#[tokio::test]
+async fn a_record_with_no_page_of_its_own_is_written_on_the_systems_page() {
+    let app = app();
+    let fields = json!([{ "name": "title", "title": "标题", "type": "text" }, { "name": "body", "title": "正文", "type": "richtext" }]);
+    ok(&app, &builder(), "create_collection", json!({ "name": "tips", "title": "小贴士", "read": "public", "note": "n", "fields": fields }));
+    ok(&app, &builder(), "create_collection", json!({ "name": "memos", "title": "内部备忘", "note": "n", "fields": fields }));
+    publish_all(&app);
+    let id = ok(&app, &editor(), "create_record", json!({ "collection": "tips", "note": "n", "data": { "title": "一" } }))["id"].as_i64().unwrap();
+    let memo = ok(&app, &editor(), "create_record", json!({ "collection": "memos", "note": "n", "data": { "title": "二" } }))["id"].as_i64().unwrap();
+    let s = admin_session(&app, "editor").await;
+    let base = preview_base(&app, &s.0).await;
+    // Its form leads to the page; the HTML itself is behind "advanced", closed.
+    let (status, _, form) = get_with(&app, &format!("/admin/r/{id}"), Some(&s.0)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(form.contains(&format!("href=\"/admin?p=/_r/{id}\"")) && form.contains("<details class=\"rt-adv\">") && form.contains("name=\"body\""), "{form}");
+    // No page shows it record by record: in the preview the system's own page draws it, to be written on.
+    let (status, _, page) = get_with(&app, &format!("{base}/_r/{id}"), Some(&s.0)).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page.contains(&format!("<h1 data-hc-src=\"_hc/record.html#1\" data-hc-field=\"{id}:title\" data-hc-own=\"text\"")), "{page}");
+    assert!(page.contains(&format!("data-hc-field=\"{id}:body\" data-hc-own=\"rich\" data-hc-hint=\"正文\" data-hc-empty")), "{page}");
+    sent(&app, &s, "/admin/canvas/text", &[("src", "_hc/record.html#2"), ("tag", "div"), ("field", &format!("{id}:body")), ("text", "写在系统的页面上")]).await;
+    assert_eq!(data(&app, id)["body"], "<p>写在系统的页面上</p>");
+    let (_, _, page) = get_with(&app, &format!("{base}/_r/{id}"), Some(&s.0)).await;
+    assert!(page.contains(&format!("<p data-hc-src=\"_hc/r/{id}/body.html#1\">写在系统的页面上</p>")), "{page}");
+    // The system's page itself is not anyone's to restyle; what is in the body is the record's, as on any page.
+    let b = admin_session(&app, "builder").await;
+    let (status, _, why) = post_form(&app, "/admin/canvas/style", Some(&b), &[("src", "_hc/record.html#1"), ("prop", "color"), ("value", "#ff0000")]).await;
+    assert!(status == StatusCode::BAD_REQUEST && why.contains("系统自带"), "{why}");
+    sent(&app, &b, "/admin/canvas/style", &[("src", &format!("_hc/r/{id}/body.html#1")), ("tag", "p"), ("prop", "color"), ("value", "#ff0000")]).await;
+    let (_, _, page) = get_with(&app, &format!("{base}/_r/{id}"), Some(&s.0)).await;
+    assert!(page.contains("color:#ff0000"), "{page}");
+    // Visitors have no such page, published or not.
+    publish_all(&app);
+    assert_eq!(get_with(&app, &format!("/_r/{id}"), None).await.0, StatusCode::NOT_FOUND);
+    // What visitors may not read the preview does not draw: its form says so and shows the HTML at once.
+    assert_eq!(get_with(&app, &format!("{base}/_r/{memo}"), Some(&s.0)).await.0, StatusCode::NOT_FOUND);
+    let (_, _, form) = get_with(&app, &format!("/admin/r/{memo}"), Some(&s.0)).await;
+    assert!(!form.contains("/admin?p=/_r/") && form.contains("<details class=\"rt-adv\" open>"), "{form}");
+}

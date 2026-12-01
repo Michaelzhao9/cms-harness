@@ -241,7 +241,7 @@ impl Visit<'_> {
         let found = match segments.as_slice() {
             [r, id] if r == "_r" => match id.parse::<i64>().ok().and_then(|id| crate::routes::by_id_in(self.conn, self.mode, id, viewer, self.current().as_ref())) {
                 Some(f) => return Ok(self.redirect(&f.canonical)),
-                None => return Ok(self.not_found()),
+                None => return Ok(id.parse::<i64>().ok().and_then(|id| self.record_alone(id)).unwrap_or_else(|| self.not_found())),
             },
             [one] if one.is_empty() => None,
             _ => crate::routes::resolve_in(self.conn, self.mode, &segments, viewer, self.current().as_ref()),
@@ -309,6 +309,28 @@ impl Visit<'_> {
             return Ok((StatusCode::NOT_FOUND, headers, "没有这个文件。").into_response());
         }
         Ok(self.not_found())
+    }
+
+    /// In a preview, a record whose kind of content has no page for each record, drawn by the system's own page
+    /// (`_hc/record.html`) so that its texts can be written on a page all the same: as its own page is for a
+    /// record that has one. Only what this preview may read of it anyway (`site::visible_scope`).
+    // ponytail: a record of a kind of content visitors cannot read is not drawn here, and is written in its
+    // form. Drawing it takes a preview that reads as the admin who is signed in, within that admin's reach.
+    fn record_alone(&self, id: i64) -> Option<Response> {
+        if self.mode != Mode::Preview {
+            return None;
+        }
+        let sql = "SELECT collection FROM records WHERE id = ?1 AND draft_deleted = 0 AND coalesce(draft, published) IS NOT NULL";
+        let collection: String = self.conn.query_row(sql, [id], |r| r.get(0)).ok()?;
+        let viewer = crate::access::Viewer::of(self.member.as_ref());
+        let (def, _) = site::visible_scope(self.conn, self.mode, &collection, viewer, self.member.as_ref()).ok()??;
+        let fields: Vec<Value> = def
+            .fields
+            .iter()
+            .filter(|f| !f.multiple && matches!(f.kind, crate::schema::FieldType::Text | crate::schema::FieldType::Richtext))
+            .map(|f| json!({ "name": f.name, "title": f.title, "rich": f.kind == crate::schema::FieldType::Richtext }))
+            .collect();
+        Some(self.drawn("_hc/record.html", json!({ "route": { "collection": collection, "id": id }, "fields": fields, "kind": def.title }), StatusCode::OK, false))
     }
 
     /// The page that answers every address without a file in the surface `rel` is in (or in the site itself).

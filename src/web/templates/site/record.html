@@ -1,0 +1,18 @@
+{#- A record whose kind of content has no page for each record yet, drawn in the admin's preview so that its
+    texts can be written on a page all the same: each single text and rich text, under what the field is called.
+    The elements name themselves (`data-hc-src`) so that the preview's canvas takes them as places to write;
+    being the system's own page, their look cannot be changed. -#}
+{% extends "_hc/layout.html" %}
+{% block title %}{{ kind }} · {% endblock %}
+{% block main %}
+<div class="wrap">
+<p class="soft">{{ "这类内容还没有自己的网页。这里先把这一条的文字画出来，可以直接在上面写。"|t }}</p>
+{% for f in fields %}
+<p class="soft" style="margin-top:32px;font-size:13px">{{ f.title }}</p>
+{% if f.rich %}<div data-hc-src="_hc/record.html#{{ loop.index }}">{{ item[f.name] }}</div>
+{% elif loop.first %}<h1 data-hc-src="_hc/record.html#{{ loop.index }}">{{ item[f.name] }}</h1>
+{% else %}<p data-hc-src="_hc/record.html#{{ loop.index }}">{{ item[f.name] }}</p>
+{% endif %}
+{% endfor %}
+</div>
+{% endblock %}

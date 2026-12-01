@@ -1922,3 +1922,15 @@ versions/state.json 写不进去：{}	versions/state.json could not be written: 
 这一页是另一种语言（{}）的，在页面上写的字还存不进它的翻译里：请打开这条内容，在翻译里改。	This page is in another language ({}): what is typed on it cannot be saved into that translation yet. Open the record and change its translation.
 只在这一条内容的页面上	On this one record’s page only
 没有名为“{}”的工具。	There is no tool named “{}”.
+这类内容还没有自己的网页。这里先把这一条的文字画出来，可以直接在上面写。	This kind of content has no page of its own yet. This one’s texts are drawn here, and can be written on.
+这是系统自带的页面，它本身的样子改不了：上面的字可以点两下改，正文里面的东西都能改。	This is the system’s own page and its look cannot be changed: double-click a text to change it, and everything inside the body can be changed.
+在页面上写	Write on the page
+打开这一条的页面，直接在上面写字、放图片，写一处存一处，都是草稿。	Opens this record’s page: write and place pictures right on it. Each change is saved as a draft.
+这类内容访客看不到，预览里画不出来：在下面的“高级”里写。	Visitors cannot read this kind of content, so the preview cannot draw it: write it under Advanced below.
+先把这一条存下来，就能打开它的页面，直接在上面写。	Save this record first; then its page opens and can be written on.
+高级：直接改 HTML	Advanced: edit the HTML
+这一页没有元素“{}”：先不带 set 调用一次，看这一页有哪些元素。	This page has no element “{}”: call once without set to see what the page is made of.
+“{}”不是哪一条记录自己的页面：请给这条记录的编号（id），或它的页面地址。	“{}” is not a record’s own page: give the record’s number (id), or its page’s address.
+请说是哪一条记录：给它的编号（id），或它自己的页面地址（page）。	Say which record: its number (id), or the address of its own page (page).
+“{}”的值要写成文字，比如 "24px"；null 是恢复原样。现在是 {}。	The value of “{}” is written as text, such as "24px"; null puts it back. It is {} now.
+记录 {} 的内容已损坏。	Record {} is damaged.

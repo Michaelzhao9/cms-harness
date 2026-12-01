@@ -230,6 +230,12 @@ pub fn record_path(id: i64, field: &str) -> String {
     format!("_hc/r/{id}/{field}.html")
 }
 
+/// The elements of a source that a page draws and the canvas can name: its start tags but for those that are
+/// not drawn (`UNMARKED`) or whose name the template builds.
+pub fn elements(src: &str) -> Vec<Tag> {
+    tags(src).into_iter().filter(|t| !UNMARKED.contains(&t.name.as_str()) && !t.name.contains('{')).collect()
+}
+
 /// The record and field a `record_path` names.
 pub fn record_of(path: &str) -> Option<(i64, &str)> {
     let (digits, field) = path.strip_prefix("_hc/r/")?.strip_suffix(".html")?.split_once('/')?;

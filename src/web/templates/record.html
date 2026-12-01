@@ -33,10 +33,21 @@
 <textarea class="in" id="f-{{ f.name }}" name="{{ f.name }}" rows="4"{% if f.required %} required{% endif %}>
 {{ f.value }}</textarea>
 {%- elif f.kind == "richtext" %}
+{% if f.value %}<iframe class="rt" sandbox srcdoc="{{ f.value }}" title="{{ f.title }}{{ '预览'|t }}"></iframe>{% endif %}
+{% if form.page -%}
+<a class="btn2 rt-write" href="/admin?p={{ form.page|safe }}">{{ "在页面上写"|t }}</a>
+<span class="hint">{{ "打开这一条的页面，直接在上面写字、放图片，写一处存一处，都是草稿。"|t }}</span>
+{%- elif form.id -%}
+<span class="hint">{{ "这类内容访客看不到，预览里画不出来：在下面的“高级”里写。"|t }}</span>
+{%- else -%}
+<span class="hint">{{ "先把这一条存下来，就能打开它的页面，直接在上面写。"|t }}</span>
+{%- endif %}
+<details class="rt-adv"{% if not form.page %} open{% endif %}>
+<summary>{{ "高级：直接改 HTML"|t }}</summary>
 <textarea class="in code" id="f-{{ f.name }}" name="{{ f.name }}" rows="8">
 {{ f.value }}</textarea>
 <span class="hint">{{ "这里是 HTML 源码，保存时会清理掉脚本和不安全的标签。"|t }}</span>
-{% if f.value %}<iframe class="rt" sandbox srcdoc="{{ f.value }}" title="{{ f.title }}{{ '预览'|t }}"></iframe>{% endif %}
+</details>
 {%- elif f.kind == "number" %}
 <input class="in" id="f-{{ f.name }}" type="number" step="any" name="{{ f.name }}" value="{{ f.value }}"{% if f.required %} required{% endif %}>
 {%- elif f.kind == "date" %}

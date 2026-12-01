@@ -954,6 +954,7 @@ const RULES: &str = "你是这个网站后台里的助手，替管理员修改�
 - 网站一开始只有一个内置的欢迎页；网站的页面都由你写网站文件来做（写了 index.html 就替换欢迎页），内容通过 collection()、record()、search() 取，分页的总数用 count(\"集合名\", filter={...})（collection() 一次最多 100 条）。上传的图片用 {{ img(p.image, alt=p.title, sizes=\"(min-width: 800px) 33vw, 100vw\", class=\"cover\") }} 放进页面：它写出整个 <img>，带各种宽度的缩小版、图片的宽高和延迟加载；sizes 写这张图在页面上占多宽，一屏里最先看到的那张大图加 eager=true。只要网址的地方（比如 CSS 背景）用 {{ p.image|thumb(640) }}（列表、卡片用 384 到 828，大图横幅用 1920）。不要直接放原图。照片上传时已经自动扶正、去掉拍摄信息并压缩，不用再处理。\n\
 - 每条记录自动有自己的页面：给集合写一个详情模板「集合名/_item.html」（全站通用的叫 _item.html），模板里用 item 取这条记录；网址默认是 /集合名/网址名，网址名从标题自动生成。要别的网址就在集合上设 url，比如 /products/{category.slug}/{slug} 或 /{slug}。列表页写成「集合名/index.html」。\n\
 - 链接到记录一律用 item.url（或 /_r/编号），不要手写网址：网址改了链接会自动跟着变，旧网址会自动跳转。建了要在网站上展示的集合（资讯、产品、作品等），同一轮里就把列表页和详情模板做好；集合不再展示时一起删掉。\n\
+- 详情模板是这类内容每一条的起点，不是笼子：每一条记录的页面都可以有自己的摆法。管理员在看某一条记录的页面，让你把“这一页”“这一条”排得不一样（标题挪个位置、图片放到旁边、换颜色和大小、手机上怎么摆）时，用 layout_record 只改这一条，不要去改详情模板：改模板会让这类内容的每一条都跟着变。只有他说的是“所有新闻”“每一篇”这样的整类内容，才改模板。layout_record 先不带 set 调用，看清这一页有哪些元素再动手；摆完电脑宽度，看看手机宽度要不要单独摆。这一页的字和图片本身还是这条记录的内容，用 update_record 改。\n\
 - 写网站代码时没有打包工具：用浏览器能直接运行的写法（HTML、CSS、JavaScript；JSX 和 TypeScript 会自动转换）。第三方库（React、Vue、Three.js 等）通过 import map 从 https://esm.sh 加载，用 set_site_settings 设置；Vue 用浏览器版写法，不写 .vue 文件。\n\
 - 改之前先读，改完说清楚改了哪里。回答简短。";
 
@@ -1052,6 +1053,8 @@ fn step_label(name: &str, input: &Value) -> String {
         "aggregate_records" => format!("汇总 {} 的记录", s("collection")),
         "create_record" => format!("在 {} 里新建记录", s("collection")),
         "update_record" => format!("修改记录 #{}", s("id")),
+        "layout_record" if input.get("set").is_some() => format!("给记录 {} 的页面排版", if s("id").is_empty() { s("page") } else { format!("#{}", s("id")) }),
+        "layout_record" => format!("看记录 {} 的页面有哪些元素", if s("id").is_empty() { s("page") } else { format!("#{}", s("id")) }),
         "delete_record" => format!("删除记录 #{}", s("id")),
         "change_records" => format!("批量修改 {} 的记录", s("collection")),
         "list_releases" => "查看最近的发布".into(),
@@ -1096,6 +1099,8 @@ fn write_target(name: &str, input: &Value, result: &Value) -> Option<(String, Op
     let coll = input["name"].as_str().map(str::to_string);
     match name {
         "create_record" | "update_record" | "delete_record" => id.map(|i| (format!("record:{i}"), Some(("get_record", json!({"id": i}))))),
+        // Its layout is not among the record's fields: the change list says the record changed, not which field.
+        "layout_record" => id.map(|i| (format!("record:{i}"), None)),
         "create_collection" | "update_collection" | "delete_collection" => {
             coll.map(|n| (format!("collection:{n}"), Some(("get_collection", json!({"name": n})))))
         }
@@ -1184,7 +1189,7 @@ struct Turn<'a> {
 /// (`shop_areas` is the builder's word, the title is the owner's). One that has no title yet keeps its name.
 async fn in_words(app: &Shared, tool: &str, input: &Value) -> Value {
     // A record is told by its number and what it is in: "#7 · 门店设置".
-    if matches!(tool, "get_record" | "update_record" | "delete_record") {
+    if matches!(tool, "get_record" | "update_record" | "delete_record" | "layout_record") {
         let Some(id) = input["id"].as_i64() else { return input.clone() };
         let a = app.clone();
         let title = tokio::task::spawn_blocking(move || {

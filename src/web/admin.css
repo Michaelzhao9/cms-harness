@@ -1337,3 +1337,6 @@ html:not(.js) .js-only.copy { display: none; }
 /* The "+" card: the kinds of content a new record can be made of, before the new page's own fields. */
 .np-kinds { display: flex; flex-wrap: wrap; gap: 8px; }
 .np-kinds + .np-hint { margin-bottom: 14px; }
+.rt-write { align-self: flex-start; }
+.rt-adv > summary { cursor: pointer; color: var(--soft, #6e6e73); font-size: 13px; }
+.rt-adv[open] > summary { margin-bottom: 8px; }

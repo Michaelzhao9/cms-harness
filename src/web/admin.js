@@ -1689,7 +1689,7 @@ if (warnBtn && frame) {
       warnBtn.hidden = !warnings.length;
       $('[data-warn-n]', warnBtn).textContent = warnings.length;
       const list = warnings.map((w) => WARN_TEXT[w.kind]()).join(tr('；', '; '));
-      warnBtn.title = tr(`这个宽度下：${list}。点一下看下一处。`, `At this width: ${list}. Click to see the next one.`);
+      warnBtn.title = tr(`这个宽度下：${list}。点一下看下一处；接了对话模型时，对话框里会替你写好一句话，按发送让助手来调。`, `At this width: ${list}. Click to see the next one; with a model connected, a sentence for the assistant is written in the chat box, ready to send.`);
     } else if (e.data.type === 'hc:ready') {
       warnings = [];
       warnBtn.hidden = true;
@@ -1700,6 +1700,15 @@ if (warnBtn && frame) {
     const w = warnings[warnAt % warnings.length];
     warnAt += 1;
     post({ type: 'hc:focus', src: w.src });
+    // With a model connected, the same in words for the assistant, one press away: never over what is being
+    // written in the box, and nothing at all where no model is (the page is fixed by hand as before).
+    if (ask && !ask.disabled && !ask.value.trim()) {
+      const names = { desktop: tr('电脑', 'desktop'), tablet: tr('平板', 'tablet'), mobile: tr('手机', 'phone') };
+      const at = names[(stage?.className.match(/\bw-(desktop|tablet|mobile)\b/) || [])[1]] || names.desktop;
+      const what = [...new Set(warnings.map((x) => WARN_TEXT[x.kind]()))].join(tr('、', ', '));
+      ask.value = tr(`${pageAddress()} 这一页在${at}宽度下有 ${warnings.length} 处摆得不合适（${what}）。只调这一页在这个宽度下的摆法，别的宽度和别的页面不要动。`, `The page ${pageAddress()} has ${warnings.length} things that do not fit at ${at} width (${what}). Change only how this page is laid out at this width; leave other widths and other pages alone.`);
+      fitAsk();
+    }
     // Which problem this one is, in the button itself.
     $('[data-warn-n]', warnBtn).textContent = `${WARN_TEXT[w.kind]()} ${((warnAt - 1) % warnings.length) + 1}/${warnings.length}`;
   });

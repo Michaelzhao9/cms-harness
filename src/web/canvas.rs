@@ -91,6 +91,8 @@ fn element(conn: &Connection, src: &str, expect: &str) -> Result<(String, String
             rec.def.field(field).filter(|f| f.kind == FieldType::Richtext && !f.multiple).ok_or_else(|| bad(gone))?;
             (canvas::record_path(id, field), n, rec.doc[field].as_str().unwrap_or_default().to_string(), gone)
         }
+        // The system's own page for a record that has none (`pages::record_alone`).
+        None if src.starts_with("_hc/record.html#") => return Err(bad("这是系统自带的页面，它本身的样子改不了：上面的字可以点两下改，正文里面的东西都能改。")),
         None => {
             let (path, n) = canvas::parse_src(src).ok_or_else(|| bad("不认识这个元素：请刷新预览再选。"))?;
             let source = site::file(conn, Mode::Preview, path).map_err(internal)?.ok_or_else(|| bad("这个元素所在的文件已经不在了：请刷新预览。"))?;
@@ -172,18 +174,7 @@ fn record_at(conn: &Connection, page: &str) -> Option<i64> {
 
 /// Puts a record's own layout into the record's draft (none at all when it holds nothing).
 fn save_page(conn: &Connection, user: &AdminUser, id: i64, page: &Value) -> Result<(), Out> {
-    let rec = record_doc(conn, id).ok_or_else(|| bad("这条内容已经不在了：请刷新预览。"))?;
-    let mut doc = rec.doc.clone();
-    let Some(map) = doc.as_object_mut() else { return Err(internal("这条内容已损坏。".into())) };
-    if page["els"].as_object().is_none_or(|m| m.is_empty()) {
-        map.remove(canvas::PAGE);
-    } else {
-        map.insert(canvas::PAGE.into(), page.clone());
-    }
-    if doc == rec.doc {
-        return Ok(());
-    }
-    changes::save_draft(conn, &user.actor(), &Target::Record(id), &doc, NOTE).map_err(internal)
+    crate::tools::save_layout(conn, &user.actor(), id, page, NOTE).map(drop).map_err(bad)
 }
 
 /// Puts the checked new content of an element's source into its draft, as one hand edit that can be taken back:

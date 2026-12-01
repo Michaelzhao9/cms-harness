@@ -636,7 +636,14 @@ fn record_page(app: &App, user: &AdminUser, id: i64, params: &Params, typed: Opt
     let typed_slug = typed.as_ref().and_then(|t| t.raw.get("_slug")).and_then(|v| v.last()).cloned();
     let translations = translations_of(app, &def, &row, &current);
     let mut ctx = list_ctx(app, user, &def, None, &vec![], Some(id))?;
+    // Where its texts are written on a page: its own page, or the system's page for a record that has none
+    // (`/_r/<id>` leads to either in the preview). Only where the preview can draw it: what visitors may read.
+    let on_page = {
+        let conn = app.conn();
+        crate::site::visible_scope(&conn, crate::site::Mode::Preview, &def.name, crate::access::Viewer::Anon, None).ok().flatten().is_some()
+    };
     ctx["form"] = json!({
+        "page": on_page.then(|| format!("/_r/{id}")),
         "id": id, "title": title, "status": status, "status_label": status_label(status), "fields": fields,
         "slug": typed_slug.or(slug), "url": url, "translations": translations,
         "seen": typed.as_ref().and_then(|t| t.seen.as_deref()).unwrap_or(&row.seen),

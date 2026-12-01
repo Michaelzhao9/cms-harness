@@ -99,6 +99,30 @@ pub(super) struct ChangeRecords {
     pub(super) note: String,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LayoutRecord {
+    /// The record, by its number.
+    pub(super) id: Option<i64>,
+    /// Or by the address of its own page, as the admin sees it in the preview: `/news/opening`.
+    pub(super) page: Option<String>,
+    /// What to set. Leave out to only look: the answer lists the page's elements and what each has now.
+    pub(super) set: Option<Vec<LayoutEdit>>,
+    /// What this is for, in a few words: needed with `set`.
+    pub(super) note: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LayoutEdit {
+    /// The element, by the name the answer gives it (`element`).
+    pub(super) element: String,
+    /// all (every width, the default), desktop, tablet or mobile.
+    pub(super) width: Option<String>,
+    /// `{"property": "value"}`; null puts a property back as it was.
+    pub(super) style: serde_json::Map<String, Value>,
+}
+
 pub(super) struct RecRow {
     pub(super) collection: String,
     pub(super) published: Option<String>,
@@ -324,15 +348,8 @@ pub(super) fn update_record(app: &App, conn: &Connection, actor: &Actor, a: Upda
         return Err(format!("记录 {} 正等待删除，不能修改：如要保留它，请先用 discard_draft 放弃删除。", a.id));
     }
     let def = changes::effective_def(conn, &row.collection)?;
-    let base: Value = match (&row.draft, &row.published) {
-        (Some(d), _) => serde_json::from_str(d).map_err(|e| format!("记录 {} 的内容已损坏：{e}", a.id))?,
-        (None, Some(p)) => {
-            // Only a live copy: it follows the live definition, drafts follow the one in force for drafts.
-            let live: Value = serde_json::from_str(p).map_err(|e| format!("记录 {} 的内容已损坏：{e}", a.id))?;
-            changes::to_current(conn, &row.collection, &live)?
-        }
-        (None, None) => json!({}),
-    };
+    // Only a live copy: it follows the live definition, drafts follow the one in force for drafts.
+    let base = draft_of(conn, a.id, &row)?;
     let doc = own_links(conn, &app.origin, &def, crate::schema::normalize_draft(&def, &base, &a.data)?);
     crate::media::check_fields(&app.data_dir.join("uploads"), &def, &a.data)?;
     changes::check_unique(conn, &def, Some(a.id), &doc, false)?;
@@ -345,6 +362,116 @@ pub(super) fn update_record(app: &App, conn: &Connection, actor: &Actor, a: Upda
     }
     work.release().map_err(|e| format!("写入失败：{e}"))?;
     Ok(json!({ "id": a.id, "status": load_record(conn, a.id)?.status() }))
+}
+
+/// A record's draft as the next write finds it: the draft, else the live copy as the definition in force for
+/// drafts reads it.
+fn draft_of(conn: &Connection, id: i64, row: &RecRow) -> Result<Value, String> {
+    match (&row.draft, &row.published) {
+        (Some(d), _) => serde_json::from_str(d).map_err(|e| format!("记录 {id} 的内容已损坏：{e}")),
+        (None, Some(p)) => changes::to_current(conn, &row.collection, &serde_json::from_str(p).map_err(|e| format!("记录 {id} 的内容已损坏：{e}"))?),
+        (None, None) => Ok(json!({})),
+    }
+}
+
+/// Puts a record's own layout (`canvas::PAGE`: how the elements of its own page are placed and styled for this
+/// one record) into the record's draft, or takes it out when it holds nothing. Returns whether the draft changed.
+/// The layout is not a field: the rest of the record is left exactly as it is.
+pub(crate) fn save_layout(conn: &Connection, actor: &Actor, id: i64, page: &Value, note: &str) -> Result<bool, String> {
+    let row = load_record(conn, id)?;
+    if row.status() == "deleting" {
+        return Err(format!("记录 {id} 正等待删除，不能修改：如要保留它，请先用 discard_draft 放弃删除。"));
+    }
+    let was = draft_of(conn, id, &row)?;
+    let mut doc = was.clone();
+    let Some(map) = doc.as_object_mut() else { return Err(format!("记录 {id} 的内容已损坏。")) };
+    if page["els"].as_object().is_none_or(|m| m.is_empty()) {
+        map.remove(crate::canvas::PAGE);
+    } else {
+        map.insert(crate::canvas::PAGE.into(), page.clone());
+    }
+    if doc == was {
+        return Ok(false);
+    }
+    changes::save_draft(conn, actor, &Target::Record(id), &doc, note)?;
+    Ok(true)
+}
+
+/// The most elements of a record's page `layout_record` lists.
+const MAX_ELEMENTS: usize = 300;
+
+/// Lays out one record's own page, and nothing else: sets styles of its elements in the record's own layout, with
+/// the checks a hand edit on the preview's canvas passes (`canvas::set_style`: the element must be there, the
+/// property and the value from the fixed lists). Without `set` it only answers. The answer lists the page's
+/// elements, those of the record's rich text and those of its collection's detail template, each with the name
+/// `set` takes and the styles this record gives it.
+pub(super) fn layout_record(conn: &Connection, actor: &Actor, a: LayoutRecord) -> Result<Value, String> {
+    use crate::site::Mode;
+    let id = match (a.id, a.page.as_deref()) {
+        (Some(id), _) => id,
+        (None, Some(page)) => {
+            let path = page.split(['?', '#']).next().unwrap_or_default();
+            let segments: Vec<String> = path.trim_matches('/').split('/').map(crate::routes::decode).collect();
+            crate::routes::resolve(conn, Mode::Preview, &segments, crate::access::Viewer::of(None))
+                .map(|found| found.id)
+                .ok_or_else(|| format!("“{page}”不是哪一条记录自己的页面：请给这条记录的编号（id），或它的页面地址。"))?
+        }
+        (None, None) => return Err("请说是哪一条记录：给它的编号（id），或它自己的页面地址（page）。".into()),
+    };
+    let row = load_record(conn, id)?;
+    let def = changes::effective_def(conn, &row.collection)?;
+    let doc = draft_of(conn, id, &row)?;
+    // Where the page's elements are written: each rich text of the record, and its collection's detail template.
+    let mut sources: Vec<(String, String, String)> = def
+        .fields
+        .iter()
+        .filter(|f| f.kind == FieldType::Richtext && !f.multiple)
+        .map(|f| (crate::canvas::record_path(id, &f.name), doc[&f.name].as_str().unwrap_or_default().to_string(), format!("{}（{}）", f.title, f.name)))
+        .collect();
+    if let Some(template) = crate::routes::template(conn, Mode::Preview, &row.collection) {
+        if let Some(source) = crate::site::file(conn, Mode::Preview, &template)? {
+            sources.push((template, source, "模板".into()));
+        }
+    }
+    let was = doc[crate::canvas::PAGE].clone();
+    let mut page = was.clone();
+    for edit in a.set.iter().flatten() {
+        let unknown = || format!("这一页没有元素“{}”：先不带 set 调用一次，看这一页有哪些元素。", edit.element);
+        let (path, n) = edit.element.rsplit_once('#').and_then(|(path, n)| Some((path, n.parse::<usize>().ok().filter(|n| *n > 0)?))).ok_or_else(unknown)?;
+        let (_, source, _) = sources.iter().find(|(p, _, _)| p == path).ok_or_else(unknown)?;
+        let tag = crate::canvas::elements(source).into_iter().find(|t| t.n == n).ok_or_else(unknown)?;
+        let key = format!("{path}#{n}");
+        let fp = crate::canvas::fingerprint(source, &tag);
+        for (prop, value) in &edit.style {
+            let value = match value {
+                Value::Null => None,
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                other => return Err(format!("“{prop}”的值要写成文字，比如 \"24px\"；null 是恢复原样。现在是 {other}。")),
+            };
+            page = crate::canvas::set_style(&page, &key, &fp, None, edit.width.as_deref().unwrap_or("all"), prop, value.as_deref())?;
+        }
+    }
+    let mut changed = false;
+    if page != was {
+        let note = check_note(a.note.as_deref().unwrap_or_default())?;
+        changed = save_layout(conn, actor, id, &page, note)?;
+    }
+    let mut elements = vec![];
+    for (path, source, of) in &sources {
+        let all = crate::canvas::elements(source);
+        let named = crate::canvas::resolve(&page, path, source, &all);
+        for tag in all.iter().take(MAX_ELEMENTS.saturating_sub(elements.len())) {
+            let label = crate::canvas::label(source, tag);
+            let mut el = json!({ "element": format!("{path}#{}", tag.n), "in": of, "tag": label["tag"], "text": label["text"] });
+            if let Some(key) = named.get(&tag.n) {
+                el["style"] = page["els"][key]["style"].clone();
+            }
+            elements.push(el);
+        }
+    }
+    let url = crate::routes::url_for(conn, Mode::Preview, &def, id, &doc);
+    Ok(json!({ "id": id, "page": url, "changed": changed, "status": load_record(conn, id)?.status(), "elements": elements }))
 }
 
 pub(super) fn delete_record(conn: &Connection, actor: &Actor, a: DeleteRecord) -> Result<Value, String> {
