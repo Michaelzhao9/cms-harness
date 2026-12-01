@@ -90,6 +90,14 @@ impl Client {
         Ok(client)
     }
 
+    /// The schema `schema` of the database at `url`, made when it is not there, and nothing else of the database:
+    /// where a copy of the data is rehearsed on. Whoever made it drops it. The name goes into SQL as it is.
+    pub fn open_schema(url: &str, schema: &str) -> Result<Client> {
+        let mut client = Client::connect(url, format!("{SESSION} CREATE SCHEMA IF NOT EXISTS {schema}; SET search_path = {schema}; {COMPAT}"), None)?;
+        client.schema = Some(schema.to_string());
+        Ok(client)
+    }
+
     /// How one more connection to the same database (and schema) is opened, for reading only: a transaction on
     /// it is read-only unless it says otherwise, and nothing here says otherwise.
     pub fn again(&self) -> impl Fn() -> Result<Client> + Send + Sync {

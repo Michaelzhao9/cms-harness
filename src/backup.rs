@@ -15,20 +15,26 @@ const MAX_UNPACKED: u64 = 8 << 30;
 /// Writes the backup of `conn` and `data_dir/uploads` to `out`.
 pub fn export(conn: &Connection, data_dir: &Path, out: impl Write + Seek) -> Result<(), String> {
     let tmp = data_dir.join(format!(".backup-{}.db", rand_suffix()));
+    let result = save_db(conn, &tmp).and_then(|()| write_zip(&tmp, &data_dir.join("uploads"), out));
     remove_db(&tmp);
+    result
+}
+
+/// Writes everything `conn` holds to `to` as one SQLite file, replacing what is there: the database of a backup,
+/// and the copy kept before a switch of version or rehearsed on (`rehearse`).
+pub fn save_db(conn: &Connection, to: &Path) -> Result<(), String> {
+    remove_db(to);
     // The copy is everything the database holds: the empty file made here, the owner's alone, is what gets filled.
-    crate::store::private_file(&tmp).map_err(|e| format!("复制数据库失败：{e}"))?;
+    crate::store::private_file(to).map_err(|e| format!("复制数据库失败：{e}"))?;
     let copied = match conn.engine() {
-        Engine::Sqlite => conn.execute("VACUUM INTO ?1", [&*tmp.to_string_lossy()]).map(drop).map_err(|e| e.to_string()),
-        // No file to copy: every row goes into a new SQLite database, closed with its log folded in before it is zipped.
-        Engine::Postgres => crate::store::open(&tmp.to_string_lossy()).map_err(|e| e.to_string()).and_then(|copy| {
+        Engine::Sqlite => conn.execute("VACUUM INTO ?1", [&*to.to_string_lossy()]).map(drop).map_err(|e| e.to_string()),
+        // No file to copy: every row goes into a new SQLite database, closed with its log folded in.
+        Engine::Postgres => crate::store::open(&to.to_string_lossy()).map_err(|e| e.to_string()).and_then(|copy| {
             crate::convert::copy_all(conn, &copy, false)?;
             copy.checkpoint().map_err(|e| e.to_string())
         }),
     };
-    let result = copied.map_err(|e| format!("复制数据库失败：{e}")).and_then(|()| write_zip(&tmp, &data_dir.join("uploads"), out));
-    remove_db(&tmp);
-    result
+    copied.map_err(|e| format!("复制数据库失败：{e}"))
 }
 
 /// `export` for a running server, on a connection of its own as the command line has, so the writer is not held
@@ -165,7 +171,7 @@ pub fn unpack(bytes: &[u8], db_path: &Path, data_dir: &Path) -> Result<Unpacked,
     Ok(Unpacked { db: tmp })
 }
 
-fn remove_db(path: &Path) {
+pub(crate) fn remove_db(path: &Path) {
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
     }

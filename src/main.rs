@@ -9,6 +9,7 @@
 //!   cms-harness convert <source> [--replace]            copy everything from another database into this one
 //!   cms-harness export <dir>                            write the live site as static files (set HC_ORIGIN to its address)
 //!   cms-harness version                                 print the version that runs here
+//!   cms-harness rehearse <copy>                         what this version makes of a rehearsal's copy of the data (run by a rehearsal)
 //!
 //! Settings come from the environment: HC_PORT (4200), HC_DATA (data), HC_DB (<HC_DATA>/harness.db),
 //! HC_DATABASE_URL (postgres://user:password@host:port/database, instead of the SQLite file; an empty one takes
@@ -27,7 +28,7 @@
 
 use cms_harness::web::address;
 use cms_harness::db::Engine;
-use cms_harness::{api, auth, backup, changes, convert, store, upgrade, App};
+use cms_harness::{api, auth, backup, changes, convert, rehearse, store, upgrade, App};
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -59,7 +60,7 @@ fn main() -> ExitCode {
     // Check the command before anything is created on disk.
     let known = match args.first().map(String::as_str) {
         None => true,
-        Some("admin" | "key" | "admin-origin" | "restore" | "export" | "convert") => args.len() >= 2,
+        Some("admin" | "key" | "admin-origin" | "restore" | "export" | "convert" | "rehearse") => args.len() >= 2,
         Some("backup" | "version") => true,
         Some(_) => false,
     };
@@ -69,6 +70,20 @@ fn main() -> ExitCode {
     }
     let port = env("HC_PORT", "4200");
     let data = PathBuf::from(env("HC_DATA", "data"));
+    // A rehearsal asks this very program what it makes of a copy of the data, whichever version the data folder
+    // names: answered before that is looked at, and without opening the environment. One line of JSON.
+    if args.first().map(String::as_str) == Some("rehearse") {
+        return match rehearse::on_copy(&data, &args[1]) {
+            Ok(found) => {
+                println!("{}", serde_json::to_string(&found).unwrap_or_default());
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                eprintln!("{why}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     // Which version runs here is settled before anything of the environment is opened: the version the data
     // folder names takes this process's place, and every command runs as it too (`upgrade`).
     let trying = match upgrade::at_start(&data, args.is_empty()) {
@@ -131,10 +146,11 @@ fn main() -> ExitCode {
 
     match args.first().map(String::as_str) {
         None => {
-            // ponytail: a version being switched to confirms as soon as the database has opened (its change of
-            // structure is guarded, `store::setup`). The check of every page goes before this with the rehearsal.
+            // A version being switched to has changed the structure by now (guarded, `store::setup`). It looks
+            // at the live pages, and only when they pass is it the current version and are the doors opened;
+            // otherwise the installed program takes this process back, and goes on to the version before.
             if trying {
-                if let Err(e) = upgrade::confirm(&data) {
+                if let Err(e) = rehearse::before_confirm(&conn, &data).and_then(|()| upgrade::confirm(&data)) {
                     eprintln!("这个版本没有通过检查：{e}");
                     drop(conn);
                     eprintln!("{}", upgrade::give_up(&data, &e));
