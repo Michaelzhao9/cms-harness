@@ -992,7 +992,8 @@ mod tests {
         }
         all.into_iter()
             .map(|conn| {
-                let conn = crate::store::setup_ledger(conn).unwrap();
+                // Both kinds of tables, as one database from before systems has them.
+                let conn = crate::store::setup(crate::store::setup_ledger(conn).unwrap()).unwrap();
                 conn.execute_batch("INSERT INTO site_settings(key, value) VALUES ('a', '1'), ('b', '2'), ('c', '2'); INSERT INTO login_attempts(key) VALUES ('x'), ('x');").unwrap();
                 conn
             })

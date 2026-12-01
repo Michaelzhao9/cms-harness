@@ -324,9 +324,9 @@ async fn an_empty_postgres_takes_over_what_the_sqlite_file_holds() {
     adopt(&pg, &file).unwrap();
     // A file beside a Postgres that already holds something is left alone, and so is what Postgres holds.
     std::fs::copy(&kept[0], &file).unwrap();
-    pg.execute("DELETE FROM shield_events", []).unwrap();
+    pg.execute("DELETE FROM url_history", []).unwrap();
     adopt(&pg, &file).unwrap();
-    assert!(file.exists() && kept_files(&data).len() == 1 && dump(&pg)["shield_events"].is_empty());
+    assert!(file.exists() && kept_files(&data).len() == 1 && dump(&pg)["url_history"].is_empty());
 }
 
 /// Needs Postgres: runs when `HC_TEST_DATABASE_URL` is set.
