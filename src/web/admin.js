@@ -89,21 +89,38 @@ function atOnce(fn) {
   requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove('keys')));
 }
 
-/** Takes a note off the screen the way it came, quicker, and closes the room it took so the ones above it
- * settle down instead of jumping. */
+/** Takes a note off the screen the way it came: it sinks back down and fades, from wherever it is at that moment
+ * (one that is still arriving turns round where it is), and then the notes above it slide down into the room it
+ * left. Nothing is squeezed. For people who asked for less motion it only fades, and the others step down. */
 function dismiss(t) {
   if (!t.isConnected || t.dataset.leaving) return;
-  if (calm() || !t.animate) return t.remove();
+  if (!t.animate) return t.remove();
   t.dataset.leaving = '1';
-  t.style.overflow = 'hidden';
-  const s = getComputedStyle(t);
+  const quiet = calm();
+  // Where it is now is read before its arriving is stopped, so that stopping it moves nothing.
+  const { opacity, translate, transform } = getComputedStyle(t);
+  const [x = '0px', y = '0px'] = translate === 'none' ? [] : translate.split(' ');
+  t.getAnimations().forEach((a) => a.cancel());
+  const gone = () => {
+    if (!t.isConnected) return;
+    const rest = [...t.parentElement.children].filter((el) => el !== t);
+    const tops = rest.map((el) => el.getBoundingClientRect().top);
+    t.remove();
+    if (quiet) return;
+    const move = getComputedStyle(document.documentElement).getPropertyValue('--ease-move').trim() || 'ease-in-out';
+    rest.forEach((el, k) => {
+      const dy = tops[k] - el.getBoundingClientRect().top;
+      // Added to whatever else moves it, so a note that is itself arriving or leaving is not thrown off.
+      if (Math.abs(dy) > 0.5) el.animate([{ translate: `0 ${dy}px` }, { translate: '0 0' }], { duration: 200, easing: move, composite: 'add' });
+    });
+  };
   t.animate(
     [
-      { opacity: 1, height: s.height, paddingTop: s.paddingTop, paddingBottom: s.paddingBottom, marginBottom: '0px' },
-      { opacity: 0, height: '0px', paddingTop: '0px', paddingBottom: '0px', marginBottom: `-${getComputedStyle(t.parentElement).rowGap || '0px'}` },
+      { opacity, translate, transform },
+      { opacity: 0, translate: quiet ? translate : `${x} calc(${y} + 10px)`, transform },
     ],
-    { duration: 180, easing: 'cubic-bezier(.23, 1, .32, 1)' },
-  ).finished.then(() => t.remove(), () => t.remove());
+    { duration: quiet ? 120 : 160, easing: quiet ? 'ease' : easeOut(), fill: 'forwards' },
+  ).finished.then(gone, gone);
 }
 
 function setMode(m, focus, still) {
