@@ -122,6 +122,9 @@ pub fn call(app: &App, actor: &Actor, name: &str, args: Value) -> Result<Value, 
         let need = serde_json::to_value(spec.scope).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
         return Err(format!("“{}”没有权限调用“{name}”：需要 {need} 权限。", actor.name));
     }
+    if !people_allowed(actor, name) {
+        return Err(format!("“{}”是编辑：账号由管理员来管。", actor.name));
+    }
     let args = if args.is_null() { json!({}) } else { args };
     // A rehearsal takes minutes, on a copy: it holds no connection of the server's meanwhile.
     if name == "rehearse_upgrade" {
@@ -153,20 +156,35 @@ pub(crate) fn call_on(app: &App, conn: &Connection, actor: &Actor, name: &str, a
         let need = serde_json::to_value(spec.scope).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
         return Err(format!("“{}”没有权限调用“{name}”：需要 {need} 权限。", actor.name));
     }
+    if !people_allowed(actor, name) {
+        return Err(format!("“{}”是编辑：账号由管理员来管。", actor.name));
+    }
     match crate::reach::Reach::of(conn, actor) {
         Some(reach) => scoped::call(app, conn, actor, &reach, name, args),
         None => dispatch(app, conn, actor, name, args),
     }
 }
 
+/// The tools that list and change a surface's own accounts.
+const PEOPLE: [&str; 7] = ["list_members", "create_member", "set_member_data", "set_member_password", "set_member_tags", "move_member", "set_member_status"];
+
+/// A surface's people are an admin's to look after, never an editor's: a signed-in account needs an admin's rights
+/// for the tools above. A key is not an account of the back office and keeps what its scopes give it.
+fn people_allowed(actor: &Actor, name: &str) -> bool {
+    !PEOPLE.contains(&name) || !actor.admin || actor.can(Scope::Structure)
+}
+
 /// Whether an actor has a tool at all, by who they are and what they manage: one with surfaces of their own has
 /// the short list.
 pub fn offered(actor: &Actor, name: &str) -> bool {
+    if !people_allowed(actor, name) {
+        return false;
+    }
     // A rehearsal is the whole environment's, and a signed-in admin's: no key starts one.
     if name == "rehearse_upgrade" {
         return actor.admin && actor.ends.is_none();
     }
-    actor.ends.is_none() || scoped::has(name)
+    actor.ends.is_none() || scoped::has(actor, name)
 }
 
 /// Tools that only read, on a reader's connection. (Search on Postgres brings its index up to date first, and the

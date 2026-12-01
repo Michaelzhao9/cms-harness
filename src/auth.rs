@@ -406,15 +406,12 @@ impl AdminUser {
     }
 }
 
-/// An admin as an actor: their role's rights, over the surfaces they were given. One who was given surfaces
-/// changes no structure and writes no code, whatever their role: a page's template and a server function read any
-/// collection, so writing one would be reaching past the surfaces (`reach`).
+/// An account of the back office as an actor: its role's rights, over the surfaces it was given. An admin keeps
+/// every right inside their surfaces, structure and code among them: making someone an admin is trusting them,
+/// and the surfaces say what the back office shows and offers them, not what data their code can read. The
+/// account that changes no template, no function and no structure is the editor, by its role (`role_scopes`).
 pub fn admin_actor(email: &str, role: &str, ends: Option<Vec<String>>) -> Actor {
-    let mut scopes = role_scopes(role);
-    if ends.is_some() {
-        scopes.retain(|s| *s != Scope::Structure);
-    }
-    Actor { name: email.to_string(), scopes, admin: true, ends }
+    Actor { name: email.to_string(), scopes: role_scopes(role), admin: true, ends }
 }
 
 /// The surfaces an admin manages, by the account's number, as the row has them now: `None` when the whole

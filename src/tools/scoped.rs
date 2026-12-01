@@ -1,10 +1,16 @@
-//! The tools as an admin with surfaces of their own may call them (`reach`). A short list, and nothing outside it:
-//! what they can read and change is the content their surfaces use, and each tool is checked against that before
-//! it runs and has what it lists cut down to it after. Anything else is the whole environment's and is refused.
+//! The tools as an account with surfaces of its own may call them (`reach`). A short list, and nothing outside it:
+//! each tool is checked against what is theirs before it runs and has what it lists cut down to it after.
+//! Anything else is the whole environment's and is refused.
+//!
+//! An editor with surfaces reads and changes the content their surfaces use. An admin with surfaces has, besides,
+//! the files of their surfaces (pages, templates, server functions), the collections and screens those use, the
+//! collections nothing uses yet, and their surfaces' own settings.
 //!
 //! What is outside their surfaces is answered exactly as what does not exist, so that asking tells them nothing.
 //! Exactly, by how it is made: the tool is run about a stand-in that is known not to exist, and what it says of
-//! the stand-in is what they are told of the thing they asked about.
+//! the stand-in is what they are told of the thing they asked about. Only where a tool would make the thing asked
+//! about (a file written outside their folders, a surface that is not theirs) is it refused outright, with the
+//! same words whether or not anything is there.
 
 use super::*;
 use crate::reach::{Reach, NOT_THEIRS};
@@ -69,6 +75,8 @@ fn other_target(conn: &Connection, asked: &str) -> Option<String> {
 
 /// Whether the call is about something within reach.
 fn within(conn: &Connection, reach: &Reach, name: &str, args: &Value) -> Checked {
+    // An admin builds inside their surfaces; an editor has the tools that read and change content.
+    let builds = reach.builds();
     let one = |key: &'static str, at: Option<usize>, asked: &str, stand_in: String| vec![Outside { key, at, asked: asked.to_string(), stand_in }];
     // Each gives what it found outside reach: nothing, when the thing is theirs or was not said (the tool answers
     // for a missing argument as it does for anyone).
@@ -100,6 +108,12 @@ fn within(conn: &Connection, reach: &Reach, name: &str, args: &Value) -> Checked
         Ok(found)
     };
     let single = |key: &'static str| -> Result<Vec<Outside>, ()> { args[key].as_str().map_or(Ok(vec![]), |t| target(key, None, t)) };
+    // A file that is there to be read, changed or run: one outside their folders is answered as one that is not.
+    let file = |key: &'static str| match args[key].as_str() {
+        Some(path) if !reach.file(path) => one(key, None, path, absent(conn, "file", path)),
+        _ => vec![],
+    };
+    let refuse_unless = |theirs: bool| if theirs { Ok(vec![]) } else { Err(()) };
     let found: Result<Vec<Outside>, ()> = match name {
         // What they list is cut down afterwards (`trimmed`).
         "list_collections" | "list_views" | "list_ends" | "list_site_files" | "list_pending" | "list_releases" | "list_schedules" | "upload_media" => Ok(vec![]),
@@ -111,14 +125,13 @@ fn within(conn: &Connection, reach: &Reach, name: &str, args: &Value) -> Checked
         "update_record" | "delete_record" | "get_record" | "set_translation" => Ok(record("id")),
         // One collection when it names one; every result is checked afterwards either way.
         "search" => Ok(collection("collection")),
-        "get_site_file" => Ok(match args["path"].as_str() {
-            Some(path) if !reach.file(path) => one("path", None, path, absent(conn, "file", path)),
-            _ => vec![],
-        }),
+        "get_site_file" => Ok(file("path")),
         "check_page" => Ok(match args["path"].as_str() {
             Some(path) if !reach.address(conn, path) => one("path", None, path, absent(conn, "file", path)),
             _ => vec![],
         }),
+        // History is kept of things, never of a setting (`Reach::kept`).
+        "list_versions" | "restore_version" if args["target"].as_str().is_some_and(|t| t.starts_with("setting:")) => Err(()),
         "list_versions" | "restore_version" => single("target"),
         // It takes one target, a list of them, or both: all of both.
         "discard_draft" => targets("targets").and_then(|mut found| single("target").map(|more| {
@@ -133,6 +146,43 @@ fn within(conn: &Connection, reach: &Reach, name: &str, args: &Value) -> Checked
             Some(id) if !reach.release(conn, id) => one("release_id", None, &id.to_string(), absent(conn, "releases", "")),
             _ => vec![],
         }),
+        // From here on, what an admin has inside their surfaces.
+        _ if !builds => Err(()),
+        // A file made or replaced: only in their own folders, and said the same of any other place.
+        "write_site_file" => refuse_unless(args["path"].as_str().is_none_or(|p| reach.file(p))),
+        "edit_site_file" | "delete_site_file" | "run_function" => Ok(file("path")),
+        // One function's log when it names one; what it lists is cut down afterwards either way.
+        "function_log" => Ok(file("path")),
+        // A new collection is used by nothing yet, and so is theirs (`Reach::of`).
+        // What the site loads scripts from and which services there are, is what a page or a function is written
+        // against: read, not changed.
+        "create_collection" | "list_services" | "get_site_settings" | "list_timers" | "list_routines" => Ok(vec![]),
+        "update_collection" | "delete_collection" => Ok(collection("name")),
+        // A screen of a collection of theirs, and never one that would replace somebody else's of that name.
+        "set_view" => match args["name"].as_str() {
+            Some(v) if count(conn, "SELECT count(*) FROM views WHERE name = ?1", v) > 0 && !reach.view(conn, v) => Err(()),
+            _ => Ok(collection("collection")),
+        },
+        "delete_view" => Ok(match args["name"].as_str() {
+            Some(v) if !reach.view(conn, v) => one("name", None, v, absent(conn, "view", v)),
+            _ => vec![],
+        }),
+        "layout_record" => Ok(match (args["id"].as_i64(), args["page"].as_str()) {
+            (Some(_), _) => record("id"),
+            (None, Some(page)) if !reach.address(conn, page) => one("page", None, page, absent(conn, "file", page)),
+            _ => vec![],
+        }),
+        // A surface of theirs that is already there: its name, its door, its tags. It takes no other surface's
+        // accounts but one of theirs. Making a surface and removing one are the whole environment's.
+        "set_end" => refuse_unless(args["name"].as_str().is_none_or(|n| !n.is_empty() && reach.owns(n)) && args["accounts"].as_str().is_none_or(|a| a.is_empty() || reach.owns(a))),
+        "check_end" => refuse_unless(reach.owns(args["end"].as_str().unwrap_or_default().trim())),
+        // A whole project goes into a surface's own folder. The site itself has no folder of its own to keep a
+        // project inside, so that stays with those who have every surface.
+        "wrap_project" => refuse_unless(args["end"].as_str().map(str::trim).is_some_and(|e| !e.is_empty() && reach.owns(e))),
+        // ponytail: timers and routines are each one list, published as one setting of the whole environment, so
+        // setting and removing one (`set_timer`, `set_routine`, …) stay with admins of the whole environment, as
+        // does `upload_site_bundle`, which writes anywhere in the site. Check each timer's function and each
+        // file's folder against reach here when an admin of one surface needs them.
         _ => Err(()),
     };
     match found {
@@ -157,6 +207,9 @@ fn trimmed(conn: &Connection, actor: &Actor, reach: &Reach, name: &str, answer: 
         "list_releases" => keep(&|r| r["id"].as_i64().is_some_and(|id| reach.release(conn, id))),
         "list_schedules" => keep(&|s| s["actor"] == actor.name.as_str()),
         "search" => keep(&|h| h["collection"].as_str().is_some_and(|c| reach.collection(c))),
+        // A timer is of the surface whose folder holds the function it calls; a routine is of the admin it runs as.
+        "list_timers" | "function_log" => keep(&|t| t["path"].as_str().is_some_and(|p| reach.file(p))),
+        "list_routines" => keep(&|r| r["by"] == actor.name.as_str()),
         _ => answer,
     }
 }
@@ -206,11 +259,15 @@ pub(super) fn call(app: &App, conn: &Connection, actor: &Actor, reach: &Reach, n
 }
 
 /// Whether an actor with surfaces of their own has this tool at all: what the assistant is offered.
-pub fn has(name: &str) -> bool {
-    [
+pub fn has(actor: &Actor, name: &str) -> bool {
+    const CONTENT: [&str; 28] = [
         "list_collections", "get_collection", "create_record", "update_record", "delete_record", "get_record", "query_records", "change_records", "aggregate_records", "search",
         "set_translation", "translation_status", "list_pending", "publish", "list_versions", "restore_version", "discard_draft", "list_views", "list_ends", "list_site_files",
         "get_site_file", "check_page", "upload_media", "schedule_publish", "list_schedules", "cancel_schedule", "list_releases", "undo_release",
-    ]
-    .contains(&name)
+    ];
+    const BUILDING: [&str; 18] = [
+        "write_site_file", "edit_site_file", "delete_site_file", "run_function", "function_log", "create_collection", "update_collection", "delete_collection", "set_view",
+        "delete_view", "layout_record", "set_end", "check_end", "wrap_project", "list_services", "list_timers", "list_routines", "get_site_settings",
+    ];
+    CONTENT.contains(&name) || (actor.can(crate::auth::Scope::Structure) && BUILDING.contains(&name))
 }

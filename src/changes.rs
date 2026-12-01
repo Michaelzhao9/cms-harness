@@ -1588,7 +1588,7 @@ pub fn undo(conn: &Connection, actor: &Actor, release: i64, note: &str) -> Resul
         stmt.query_map([release], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
     // A release that changed anything outside an actor's surfaces is not theirs to take back, and is answered as
     // one that is not there. Here too: the chat and a chat app take a publish back without going through a tool.
-    let theirs = crate::reach::Reach::of(conn, actor).is_none_or(|reach| rows.iter().all(|(t, _, _)| reach.named(conn, t)));
+    let theirs = crate::reach::Reach::of(conn, actor).is_none_or(|reach| rows.iter().all(|(t, _, _)| reach.kept(conn, t)));
     if rows.is_empty() || !theirs {
         return Err(format!("第 {release} 次发布没有可以撤回的改动：编号不对，或者它改的内容不留历史。用 list_releases 看最近的发布。"));
     }
