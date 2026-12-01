@@ -72,13 +72,43 @@
 }
 ```
 
-`back_to` 是程序还能在这个版本的数据库上运行的最旧版本。不写就是没有限制，一直到第一个带升级功能的版本。签名在旁边的 `latest.json.sig` 里，签的是这个文件的全部字节。
+`back_to` 是程序还能在这个版本的数据库上运行的最旧版本。不写就是没有限制，一直到第一个带升级功能的版本。签名在旁边的 `latest.json.sig` 里，签的是这个文件的全部字节：64 个字节的 Ed25519 签名，不另外编码。
 
-**升级包。** 每个平台一个：`cms-harness-<版本>-<平台>.upgrade.zip`，里面是 `cms-harness`、`latest.json`、`latest.json.sig`。联网升级和上传升级用的是同一个文件。给人手动下载的 `tar.gz` 照旧。
+**版本说明里的每一项从哪里来。** 人写的四项（`security`、`back_to`、`notes` 的两句）放在仓库根目录的 `release.json` 里，和 `Cargo.toml` 的版本号一起改：
 
-**发布流程**（`.github/workflows/release.yml`）在各平台编译完以后多一个任务：跑“上一个发布的程序读新数据库”的测试，收齐程序文件，写出版本说明，用 `openssl` 签名，打出升级包，把版本说明、签名、升级包传到 GitHub Releases，再传一份到 Gitee 的发行版。
+```json
+{
+  "version": "0.6.0",
+  "security": true,
+  "back_to": "0.5.0",
+  "notes": { "zh": "一句话说明", "en": "One line" }
+}
+```
+
+发布流程一开始就核对：`release.json` 的 `version`、`Cargo.toml` 的版本号、标签（`v0.6.0`）三样是同一个版本，`security` 是 true 或 false，两句说明各是一行字，没有不认识的项。有一样不对，这次发版什么都不发。所以忘了写这一版的说明，发不出去，不会把上一版的说明带出去。其余的是算出来的：`date` 是打标签的那次提交的日期，`files` 里是各平台程序文件的 SHA-256 和大小。
+
+**升级包。** 每个平台一个：`cms-harness-<标签>-<平台>.upgrade.zip`（如 `cms-harness-v0.6.0-linux-x86_64.upgrade.zip`，名字里的版本带 `v`，和给人下载的 `tar.gz` 一样），里面是 `cms-harness`、`latest.json`、`latest.json.sig`，没有别的。里面的程序和同一版 `tar.gz` 里的是同一个文件。联网升级和上传升级用的是同一个文件。给人手动下载的 `tar.gz` 照旧。Windows 没有升级包。
+
+**发布流程**（`.github/workflows/release.yml`）分三段，前一段不过，后面的都不做：
+
+1. **检查。** 两个密钥（`GITEE_TOKEN`、`UPGRADE_SIGNING_KEY`）都在，Gitee 认这个令牌；`release.json` 说的是这个标签；签名钥匙的公钥（64 个十六进制字符）在 `src/` 的某个 `.rs` 文件里，也就是程序认这把钥匙；打包的脚本在这台机器上用一把临时钥匙跑一遍自己的测试；跑“上一个发布的程序读新数据库”的测试。
+2. **编译**四个平台，打出给人下载的 `tar.gz` 和 `zip`。有一个平台没编译出来，就不发布。
+3. **发布。** 从 `tar.gz` 里取出程序文件，写出版本说明，用 `openssl` 签名并验一遍，打出升级包（`scripts/upgrade-package.py`）；把 `main` 和标签推到 Gitee；把版本说明、签名、升级包传到 Gitee 的同名发行版（`scripts/gitee-release.sh`）；最后在 GitHub 上发布，带上这些文件和给人下载的包。先 Gitee 后 GitHub：Gitee 没收下的版本，GitHub 上也不会有。
+
+两边都不会有发到一半的版本被程序看见。GitHub 这边，`gh release create` 先建草稿，文件传齐了才公开。Gitee 没有草稿，所以 `latest.json` 最后一个传；重新跑的时候先删它，再换别的文件。**Gitee 上一个发行版没有 `latest.json`，就是还没传完，程序把它当成这一边没有回答。** 发布这一段可以原样重跑：同一个标签写出的 `latest.json` 每个字节都一样。两边传完以后，流程各自不登录把文件再取一遍，和传上去的逐字节比对。
+
+Docker 镜像在检查通过以后构建，不等发布这一段。
 
 **下载源**写死在程序里，两个：Gitee 和 GitHub。每个下载源都给出同样的东西：`latest.json`、`latest.json.sig` 和各平台的升级包。程序同时向两边要 `latest.json` 和它的签名，哪一边先给出签名对得上的，就从哪一边下载升级包；下载失败再换另一边。国内的服务器自然落到 Gitee，国外的自然落到 GitHub。不判断地区，也没有设置。
+
+地址都不用登录，2026-11-30 用 `curl` 在真实的公开仓库上验证过。`<文件>` 是 `latest.json`、`latest.json.sig`，或者 `cms-harness-v<版本>-<平台>.upgrade.zip`（版本取自 `latest.json`）。两边都要跟着跳转（各两次）。
+
+- **GitHub**，最新版本的文件一步到位：`https://github.com/Michaelzhao9/cms-harness/releases/latest/download/<文件>`。没有这个文件是 404。
+- **Gitee** 没有 `latest/download` 这种地址（试过，是 404），要两步：
+  1. `GET https://gitee.com/api/v5/repos/mr_z1111/cms-harness/releases/latest`，回答是 JSON，取里面的 `tag_name`（如 `v0.6.0`）。仓库里还没有发行版时是 404。不带令牌时每个 IP 每小时 60 次（回答头里的 `X-RateLimit-Limit`）。
+  2. `https://gitee.com/mr_z1111/cms-harness/releases/download/<tag_name>/<文件>`。最后跳到 `foruda.gitee.com` 上一个带时效的地址。它不理会 `Range`，每次都给整个文件。
+
+Gitee 的限制（它的帮助中心“创建 Release”一页）：单个附件不超过 100 MB，一个仓库的附件加起来不超过 1 GB；个数没有写上限。现在一个平台的程序压缩后约 15 MB，一个版本的三个升级包约 45 MB，大约 20 个版本占满。程序只从 Gitee 下载最新的版本，所以到时候删掉旧版本的升级包就行；这一步还没做，传不上去时发布流程会失败，GitHub 上也不会发。
 
 **程序接受一个新的升级包的条件，四条都要满足：**
 
@@ -220,6 +250,9 @@ AI 为此只多一个工具：`rehearse_upgrade`，把已经存下来的新版�
 - `src/tools.rs`：`rehearse_upgrade` 工具。
 - `src/hooks.rs`：新增“有新版本”这种事件。
 - `.github/workflows/ci.yml`、`release.yml`：上一个发布的程序读新数据库的测试；签名、升级包、传到 Gitee。
+- `release.json`：这一版的说明里人写的那几项。
+- `scripts/upgrade-package.py`：核对 `release.json`，写版本说明，签名，打升级包。`scripts/upgrade-package-test.sh` 用一把临时钥匙把它真跑一遍。
+- `scripts/gitee-release.sh`：把这些文件传到 Gitee 的发行版。
 - `README.md`、`README.zh-CN.md`：升级和退回怎么做，手动升的步骤，以及“只加不删”这条给贡献者的规矩。
 
 不加新的依赖：签名用已有的 `ring`，下载用 `reqwest`，校验值用 `sha2`，zip 用 `zip`。
@@ -250,12 +283,12 @@ AI 为此只多一个工具：`rehearse_upgrade`，把已经存下来的新版�
 
 ## 需要作者做一次的事
 
-1. 在 Gitee 建一个公开的仓库放发行版。仓库的地址要写进程序，所以后台那一页动工之前要有它。
-2. 在 Gitee 生成一个只用来发版的私人令牌。
-3. 把这个令牌和签名私钥放进 GitHub 仓库的发布密钥。
+1. 在 Gitee 建一个公开的仓库放发行版。仓库的地址要写进程序，所以后台那一页动工之前要有它。（已有：`gitee.com/mr_z1111/cms-harness`。）
+2. 在 Gitee 生成一个只用来发版的私人令牌。（已做，在 GitHub 的密钥 `GITEE_TOKEN` 里。）
+3. 生成签名钥匙，私钥放进 GitHub 的密钥 `UPGRADE_SIGNING_KEY`，公钥交给写程序的人编进程序。
 4. 确认 GitHub 账号开着两步验证。
 
-每一步怎么点，实现时另写一份说明。
+第 3 步的两条命令，以及每次发版前要改的 `release.json`，写在 `docs/release-setup.zh-CN.md`。
 
 ## 第一个带这套功能的版本
 

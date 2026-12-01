@@ -1,0 +1,8 @@
+{
+  "version": "0.5.1",
+  "security": false,
+  "notes": {
+    "zh": "修好了 Windows 上的编译。",
+    "en": "Fixes the Windows build."
+  }
+}
