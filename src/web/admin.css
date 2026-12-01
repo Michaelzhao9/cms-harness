@@ -859,16 +859,21 @@ body.signin { background: #efeff1; }
 .translation .ask-ai { margin-top: 6px; }
 
 /* ---- motion: the chat's sizes and the sidebar's fold morph instead of jumping ----
-   One motion, one pace (--vt) and one curve for everything that moves with it: the sidebar's edge, the chat and
-   the work area travel together. Going from page to page is not one of them: that is immediate. admin.js runs
-   these and marks the page while one does (`vt-nav`: the sidebar folds; `vt-chat`: the chat changes size). */
-:root { --vt: .24s; }
+   One motion: the boxes (the sidebar's edge, the chat, the work area, the preview in it) travel together, at one
+   pace (--vt) and on one curve, and what is inside them changes over in the first part of the way (--vt-swap), so
+   that everything arrives already as it will be. The sidebar is a drawer and moves like one; the chat changing
+   size is a thing on screen taking another shape, which starts and ends gently and is given a little longer.
+   Going from page to page is not one of these: that is immediate. admin.js runs them and marks the page while one
+   does (`vt-nav`: the sidebar folds; `vt-chat`: the chat changes size). */
+:root { --vt: .24s; --vt-swap: calc(var(--vt) * .6); }
+:root.vt-chat { --vt: .28s; }
 .nav { view-transition-name: nav; }
 .chat { view-transition-name: chat; }
 .main { view-transition-name: main; }
 .pen { view-transition-name: pen; }
 .frames { view-transition-name: stage; }
 ::view-transition-group(*) { animation-duration: var(--vt); animation-timing-function: var(--ease-drawer); }
+.vt-chat::view-transition-group(*) { animation-timing-function: var(--ease-move); }
 /* What only moves is not redrawn: the chat beside a folding sidebar, the sidebar beside a chat that changes
    size, are there as they are, with no picture of before fading over them. */
 ::view-transition-old(chat), ::view-transition-old(nav) { display: none; }
@@ -877,13 +882,13 @@ body.signin { background: #efeff1; }
 /* The chat changing size (`vt-chat`, admin.js) keeps its composer in view while its box changes: the column folds
    down into the bar, the bar into the round button, and back. The old picture leaves quickly, the new one
    follows; neither is stretched. */
-.vt-chat::view-transition-old(chat), .vt-chat::view-transition-new(chat) { display: block; object-position: center bottom; mix-blend-mode: normal; }
-.vt-chat::view-transition-old(chat) { animation: hc-vt-out calc(var(--vt) * .45) ease both; }
-.vt-chat::view-transition-new(chat) { animation: hc-vt-in calc(var(--vt) * .6) ease calc(var(--vt) * .25) both; }
+.vt-chat::view-transition-old(chat), .vt-chat::view-transition-new(chat) { display: block; object-position: center bottom; mix-blend-mode: plus-lighter; }
+.vt-chat::view-transition-old(chat) { animation: hc-vt-out var(--vt-swap) var(--ease) both; }
+.vt-chat::view-transition-new(chat) { animation: hc-vt-in var(--vt-swap) var(--ease) both; }
 /* The sidebar folding narrow or opening (`vt-nav`): its edge travels over its words, and the rail's icons and
    the full list change places under it. */
-.vt-nav::view-transition-old(nav) { display: block; width: 100%; height: 100%; object-fit: none; object-position: left top; animation: hc-vt-out calc(var(--vt) * .6) ease both; }
-.vt-nav::view-transition-new(nav) { animation: hc-vt-in calc(var(--vt) * .6) ease both; }
+.vt-nav::view-transition-old(nav) { display: block; width: 100%; height: 100%; object-fit: none; object-position: left top; animation: hc-vt-out var(--vt-swap) var(--ease) both; }
+.vt-nav::view-transition-new(nav) { animation: hc-vt-in var(--vt-swap) var(--ease) both; }
 @keyframes hc-vt-out { to { opacity: 0; } }
 @keyframes hc-vt-in { from { opacity: 0; } }
 .pen-tools:not([hidden]) { animation: hc-from-right .18s var(--ease); transform-origin: right center; }
@@ -895,11 +900,11 @@ body.signin { background: #efeff1; }
   ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
   .pen-tools, .cpop { animation: none !important; }
 }
-/* The work area is pushed, not stretched: the page as it was keeps its left edge on what moves it and travels
-   whole, then gives way to the page as it is, which has waited under it. */
+/* The work area is pushed, not stretched: the page as it was keeps its left edge on what moves it and gives way,
+   over the first part of the way, to the page as it is, which is whole under it. */
 ::view-transition-group(main) { overflow: clip; border-radius: 14px; }
 ::view-transition-old(main), ::view-transition-new(main) { width: 100%; height: 100%; object-fit: none; object-position: left top; mix-blend-mode: normal; }
-::view-transition-old(main) { z-index: 1; animation: hc-vt-out calc(var(--vt) * .4) ease calc(var(--vt) * .6) both; }
+::view-transition-old(main) { z-index: 1; animation: hc-vt-out var(--vt-swap) var(--ease) both; }
 ::view-transition-new(main) { animation: none; }
 /* The preview inside it is a picture of the site at the width of its pane: it grows and shrinks with the pane
    as one picture (the old one and the new one agree at every size between). A tablet's or a phone's preview
@@ -907,7 +912,7 @@ body.signin { background: #efeff1; }
 ::view-transition-group(stage) { overflow: clip; }
 ::view-transition-old(stage), ::view-transition-new(stage) { height: auto; mix-blend-mode: normal; }
 ::view-transition-old(stage) { animation: none; }
-::view-transition-new(stage) { animation: hc-vt-in calc(var(--vt) * .5) ease both; }
+::view-transition-new(stage) { animation: hc-vt-in var(--vt-swap) var(--ease) both; }
 :root:has(.stage:is(.w-tablet, .w-mobile, .v-split))::view-transition-old(stage), :root:has(.stage:is(.w-tablet, .w-mobile, .v-split))::view-transition-new(stage) { width: 100%; height: 100%; object-fit: none; object-position: center top; }
 
 /* Content the site does not show yet: quieter in the nav, explained on its page. */
