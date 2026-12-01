@@ -588,3 +588,43 @@ async fn the_admins_row_reads_in_english() {
     let account = &page[page.find("id=\"s-account\"").unwrap()..];
     assert!(account.contains("Editor, for the surfaces given to you"), "what their account's row says they may do");
 }
+
+#[tokio::test]
+async fn two_top_admins_each_have_everything_and_neither_changes_the_other() {
+    let app = app();
+    let first = sign_in(&app, "first@test", "builder").await;
+    let second = sign_in(&app, "second@test", "builder").await;
+    sign_in(&app, "pen@test", "editor").await;
+    // A second top account is made outside the back office; nothing here assumes there is only one.
+    app.conn().execute("UPDATE admins SET top = 1 WHERE email = 'second@test'", []).unwrap();
+    let before = accounts(&app);
+    assert_eq!(before.1, 2);
+    for (me, other) in [(&first, "second@test"), (&second, "first@test")] {
+        let now = user(&app, &me.0);
+        assert!(now.top && now.whole() && now.role == "builder");
+        // Everything is theirs: every account listed, both marked as top, and the backup.
+        let page = settings(&app, me).await;
+        assert_eq!(listed(&page), ["first@test", "second@test", "pen@test"]);
+        assert!(line(&page, other).contains("最高管理员") && !line(&page, other).contains("<form"), "{}", line(&page, other));
+        assert!(page.contains("id=\"s-backup\"") && line(&page, "pen@test").contains("改成管理员"));
+        // Neither changes the other, by any form posted by hand.
+        let id = id_of(&app, other);
+        for (path, fields, said) in [
+            ("reset", vec![], "最高管理员的密码只能由他自己改"),
+            ("delete", vec![("confirm", "1")], "最高管理员的账号不能删除"),
+            ("ends", vec![("reach", "ends"), ("end", "")], "最高管理员管理整个环境"),
+            ("role", vec![("role", "editor")], "最高管理员的角色不能改"),
+        ] {
+            let (status, _, page) = post_form(&app, &format!("/admin/settings/admins/{id}/{path}"), Some(me), &fields).await;
+            assert!(status == StatusCode::BAD_REQUEST && page.contains(said) && !page.contains("class=\"secret\""), "{path}: {status}");
+        }
+        // And each manages the rest as the one top admin does.
+        let pen = id_of(&app, "pen@test");
+        assert_eq!(post_form(&app, &format!("/admin/settings/admins/{pen}/ends"), Some(me), &[("reach", "whole")]).await.0, StatusCode::SEE_OTHER);
+    }
+    assert_eq!(accounts(&app), before);
+    // A reset on the command line keeps both top and both admins.
+    auth::create_admin(&app.conn(), "second@test", "editor", Some("secret-pass")).unwrap();
+    let again = user(&app, &log_in(&app, "second@test", "secret-pass").await.0);
+    assert!(again.top && again.role == "builder");
+}

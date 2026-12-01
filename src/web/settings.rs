@@ -27,6 +27,7 @@ const NEW_URL_NEEDS_KEY: &str = "换了接口地址：请重新填一次密钥�
 pub const SKILL_BODY_LIMIT: usize = skills::MAX_DOWNLOAD + 1024 * 1024;
 const LAST_BUILDER: &str = "至少要留一位管理员：请先添加另一位管理员，再删除这个账号。";
 const TOP_ONLY: &str = "只有最高管理员可以添加管理员，和把一个账号改成管理员或编辑。你可以添加编辑。";
+const TOP_OWN_PASSWORD: &str = "最高管理员的密码只能由他自己改。";
 const ADMINS_ONLY: &str = "账号由管理员来管：编辑不能添加、重设或删除账号。";
 const TOP_STAYS: &str = "最高管理员的账号不能删除：整个环境归它管理，别的管理员也由它任命。";
 const TOP_HAS_ALL: &str = "最高管理员管理整个环境，不能只分给它几个端。";
@@ -606,16 +607,17 @@ pub async fn reset_admin(State(app): State<Shared>, Extension(user): Extension<A
         }
         let done = {
             let conn = app.conn();
-            match managed(&conn, user, id)? {
+            match (about_the_top(&conn, user, id, TOP_OWN_PASSWORD)?, managed(&conn, user, id)?) {
+                (Some(top), _) => Err(top),
                 // The role is the stored one, never the form's.
-                Ok(a) => {
+                (None, Ok(a)) => {
                     let end = under_way(app, &conn, id);
                     auth::create_admin(&conn, &a.email, &a.role, None).map(|p| {
                         end();
                         (a.email, p)
                     })
                 }
-                Err(e) => Err(e),
+                (None, Err(e)) => Err(e),
             }
         };
         match done {
@@ -626,7 +628,8 @@ pub async fn reset_admin(State(app): State<Shared>, Extension(user): Extension<A
     .await
 }
 
-/// What the top admin is told when a form is about their own account: it is not theirs to narrow or remove.
+/// What a top admin is told when a form is about a top account, their own or another's (there may be more than
+/// one): no top account is narrowed, changed or removed here by anyone.
 fn about_the_top(conn: &crate::db::Connection, user: &AdminUser, id: i64, said: &str) -> Result<Option<String>, Out> {
     Ok((user.top && Account::by_id(conn, id)?.is_some_and(|a| a.top)).then(|| said.to_string()))
 }
