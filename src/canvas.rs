@@ -17,6 +17,12 @@ use std::collections::HashMap;
 /// The drafted option holding every hand edit.
 pub const KEY: &str = "canvas";
 
+/// Where a record keeps its own layout, in its own document: the same shape as the hand edits of the site, for
+/// the elements of its rich text (`record_path`) and for the templates' elements on its own page. Not a field
+/// (no field's name begins with `_`): it is a draft, published, versioned and restored with the record, kept
+/// through every write (`schema::normalize`) and left out of what a reader gets (`schema::project`).
+pub const PAGE: &str = "_page";
+
 /// Width tiers, with the media query each one's edits sit under (`all` has none).
 pub const TIERS: [(&str, &str); 4] = [
     ("all", ""),
@@ -224,13 +230,41 @@ pub fn record_path(id: i64, field: &str) -> String {
     format!("_hc/r/{id}/{field}.html")
 }
 
+/// The record and field a `record_path` names.
+pub fn record_of(path: &str) -> Option<(i64, &str)> {
+    let (digits, field) = path.strip_prefix("_hc/r/")?.strip_suffix(".html")?.split_once('/')?;
+    let id: i64 = digits.parse().ok().filter(|id: &i64| *id > 0 && id.to_string() == digits)?;
+    crate::schema::valid_name(field).then_some((id, field))
+}
+
 /// A `src` that names an element of a record's rich text: (record, field, position).
 pub fn parse_record_src(src: &str) -> Option<(i64, &str, usize)> {
     let (path, digits) = src.rsplit_once('#')?;
     let n: usize = digits.parse().ok().filter(|n: &usize| *n > 0 && n.to_string() == digits)?;
-    let (digits, field) = path.strip_prefix("_hc/r/")?.strip_suffix(".html")?.split_once('/')?;
-    let id: i64 = digits.parse().ok().filter(|id: &i64| *id > 0 && id.to_string() == digits)?;
-    crate::schema::valid_name(field).then_some((id, field, n))
+    record_of(path).map(|(id, field)| (id, field, n))
+}
+
+/// The key of an edit, whichever kind of source its element is in: (path, position).
+fn parse_key(key: &str) -> Option<(&str, usize)> {
+    parse_src(key).or_else(|| {
+        let (path, _) = key.rsplit_once('#')?;
+        parse_record_src(key).map(|(_, _, n)| (path, n))
+    })
+}
+
+/// After the element at position `n` of `path`, with the `held` start tags it holds, was copied to position `to`
+/// (`restructure`, once `shift` made room): the copy is styled like the original, element by element.
+pub fn copy_edits(doc: &Value, path: &str, n: usize, to: usize, held: usize, src: &str) -> Value {
+    let mut doc = doc.clone();
+    let tags = tags(src);
+    for i in 0..held {
+        let Some(el) = doc["els"].get(format!("{path}#{}", n + i)).cloned() else { continue };
+        let Some(tag) = tags.get(to + i - 1) else { continue };
+        let mut el = el;
+        el["fp"] = json!(fingerprint(src, tag));
+        doc["els"][format!("{path}#{}", to + i)] = el;
+    }
+    doc
 }
 
 /// Where each of `doc`'s edits for the file at `path` lands in `src` now: position → edit key. An edit whose
@@ -239,7 +273,7 @@ pub fn resolve(doc: &Value, path: &str, src: &str, tags: &[Tag]) -> HashMap<usiz
     let mut out = HashMap::new();
     let Some(els) = doc["els"].as_object() else { return out };
     for (key, el) in els {
-        let Some((p, n)) = parse_src(key) else { continue };
+        let Some((p, n)) = parse_key(key) else { continue };
         if p != path {
             continue;
         }
@@ -764,7 +798,7 @@ pub fn trade(doc: &Value, path: &str, at: usize, a: usize, b: usize) -> Value {
     let Some(els) = doc["els"].as_object() else { return doc };
     let mut out = Map::new();
     for (key, el) in els {
-        let to = match parse_src(key).filter(|(p, _)| *p == path).map(|(_, n)| n) {
+        let to = match parse_key(key).filter(|(p, _)| *p == path).map(|(_, n)| n) {
             Some(n) if (at..at + a).contains(&n) => format!("{path}#{}", n + b),
             Some(n) if (at + a..at + a + b).contains(&n) => format!("{path}#{}", n - a),
             _ => key.clone(),
@@ -782,7 +816,7 @@ pub fn shift(doc: &Value, path: &str, from: usize, by: isize) -> Value {
     let Some(els) = doc["els"].as_object() else { return doc };
     let mut out = Map::new();
     for (key, el) in els {
-        let moved = parse_src(key).filter(|(p, n)| *p == path && *n >= from).map(|(_, n)| n);
+        let moved = parse_key(key).filter(|(p, n)| *p == path && *n >= from).map(|(_, n)| n);
         match moved {
             Some(n) if by < 0 && n < from + by.unsigned_abs() => {}
             Some(n) => {
@@ -809,6 +843,33 @@ pub fn new_element(kind: &str, en: bool) -> Option<&'static str> {
         "button" => "<a href=\"#\" style=\"display:inline-block;padding:12px 24px;border-radius:999px;background:#1d1d1f;color:#fff;text-decoration:none\">按钮</a>",
         _ => return None,
     })
+}
+
+/// The look an element starts with: properties and their values.
+pub type Look = &'static [(&'static str, &'static str)];
+
+/// What the pen adds inside a record's rich text: the element alone, since rich text keeps no style of its own,
+/// and the look it starts with, which goes into the record's own layout (`PAGE`) for every width.
+pub fn new_body_element(kind: &str, en: bool) -> Option<(&'static str, Look)> {
+    const BOX: [(&str, &str); 4] = [("width", "160px"), ("height", "100px"), ("border-radius", "8px"), ("background-color", "#e5e5ea")];
+    const ROUND: [(&str, &str); 4] = [("width", "100px"), ("height", "100px"), ("border-radius", "999px"), ("background-color", "#e5e5ea")];
+    const LINE: [(&str, &str); 3] = [("width", "200px"), ("border-width", "1px"), ("border-color", "#1d1d1f")];
+    const BUTTON: [(&str, &str); 5] = [("padding", "12px"), ("border-radius", "999px"), ("background-color", "#1d1d1f"), ("color", "#ffffff"), ("text-decoration-line", "none")];
+    Some(match kind {
+        "text" if en => ("<p>Double-click to edit</p>", &[]),
+        "button" if en => ("<a href=\"#\">Button</a>", &BUTTON),
+        "text" => ("<p>双击改文字</p>", &[]),
+        "rect" => ("<div></div>", &BOX),
+        "circle" => ("<div></div>", &ROUND),
+        "line" => ("<hr>", &LINE),
+        "button" => ("<a href=\"#\">按钮</a>", &BUTTON),
+        _ => return None,
+    })
+}
+
+/// The markup of an image added inside a record's rich text, and the width it starts with.
+pub fn body_image(url: &str) -> Result<(String, Look), String> {
+    Ok((format!("<img src=\"{}\" alt=\"\">", upload_url(url)?), &[("width", "240px")]))
 }
 
 /// An uploaded file's address, the only image source the canvas writes into a template.
@@ -955,7 +1016,7 @@ pub fn remap(doc: &Value, path: &str, old: &str, new: &str) -> (Value, Vec<Strin
     let mut out = Map::new();
     let mut lost = vec![];
     for (key, el) in els {
-        match parse_src(key) {
+        match parse_key(key) {
             Some((p, n)) if p == path => {
                 // The element is the k-th one with its fingerprint. It is found again when the new source has
                 // exactly one such element, or as many as before (then the k-th); otherwise it is ambiguous.
@@ -992,7 +1053,7 @@ pub fn edits_of(doc: &Value, path: &str) -> Vec<Value> {
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(k, _)| parse_src(k).is_some_and(|(p, _)| p == path))
+        .filter(|(k, _)| parse_key(k).is_some_and(|(p, _)| p == path))
         .map(|(k, el)| json!({ "element": k, "is": el["fp"], "style": el["style"] }))
         .collect()
 }

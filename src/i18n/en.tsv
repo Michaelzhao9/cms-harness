@@ -1911,10 +1911,14 @@ versions/state.json 写不进去：{}	versions/state.json could not be written: 
 在页面上直接写	Written on the page
 这里显示的内容已经变了，不能直接写：请刷新预览再试。	What is shown here has changed, so it cannot be written on: reload the preview and try again.
 这个元素已经不在这条内容里了：请刷新预览。	This element is no longer in this record: reload the preview.
-正文里的这个元素现在只能点两下改文字；拖动、缩放、样式和画笔还没有接到正文里。	For now only the words of this element change (double-click it); moving, resizing, styles and the pen do not reach the body yet.
 「{}」还没有自己的网页，所以不能在预览里新建：请到它的列表里新建，或者在对话里说给它做一个网页。	“{}” has no page of its own yet, so it cannot be made in the preview: make it in its list, or ask the chat to build a page for it.
-新建「{}」要先填「{}」，这在页面上填不了：请到它的列表里新建。	A new “{}” needs “{}” filled in first, which cannot be done on the page: make it in its list.
 新建的内容没有编号。	The new record has no number.
 找不到刚新建的内容。	The record just made cannot be found.
 刚新建的内容没有网址。	The record just made has no address.
 读取网址名失败：{}	Could not read the address name: {}
+这条内容已经不在了：请刷新预览。	This record is no longer there: reload the preview.
+这条内容已损坏。	This record is damaged.
+这样改完，正文里会有网页上不能有的东西，所以没有改。	After this change the text would hold something a page may not have, so nothing was changed.
+这一页是另一种语言（{}）的，在页面上写的字还存不进它的翻译里：请打开这条内容，在翻译里改。	This page is in another language ({}): what is typed on it cannot be saved into that translation yet. Open the record and change its translation.
+只在这一条内容的页面上	On this one record’s page only
+没有名为“{}”的工具。	There is no tool named “{}”.

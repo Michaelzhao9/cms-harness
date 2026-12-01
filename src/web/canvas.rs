@@ -66,31 +66,42 @@ pub struct TextForm {
     #[serde(default)]
     pieces: String,
     /// `<record>:<field>`, when the element said it shows that field of that record and nothing else
-    /// (`data-hc-field`): the text is that field's new value.
+    /// (`data-hc-field`): the text is that field's new value. With `@<language>` after it the page was in another
+    /// of the site's languages.
     #[serde(default)]
     field: String,
+    /// `1`: the text was ended with Enter in a record's rich text, so the next paragraph begins after it.
+    #[serde(default)]
+    next: String,
 }
 
 fn bad(msg: impl Into<String>) -> Out {
     Out::Fail(StatusCode::BAD_REQUEST, msg.into())
 }
 
-/// The draft source of the element named by `src` and its tag, or why it cannot be edited.
-/// `expect` is the tag name the admin saw (empty: not checked): when the file changed meanwhile and another
+/// The draft source of the element named by `src` and its tag, or why it cannot be edited: an element of a site
+/// file, or of a record's rich text (`canvas::record_path`), whose "file" is that field of the record's draft.
+/// `expect` is the tag name the admin saw (empty: not checked): when the source changed meanwhile and another
 /// element now sits there, nothing is edited.
 fn element(conn: &Connection, src: &str, expect: &str) -> Result<(String, String, canvas::Tag), Out> {
-    // ponytail: of an element in a record's rich text only the words change so far (`typed_element`); its style,
-    // its place and the pen come with the record's own layout.
-    if canvas::parse_record_src(src).is_some() {
-        return Err(bad("正文里的这个元素现在只能点两下改文字；拖动、缩放、样式和画笔还没有接到正文里。"));
-    }
-    let (path, n) = canvas::parse_src(src).ok_or_else(|| bad("不认识这个元素：请刷新预览再选。"))?;
-    let source = site::file(conn, Mode::Preview, path).map_err(internal)?.ok_or_else(|| bad("这个元素所在的文件已经不在了：请刷新预览。"))?;
-    let tag = canvas::tags(&source).into_iter().nth(n - 1).ok_or_else(|| bad("这个元素已经不在文件里了：请刷新预览。"))?;
+    let (path, n, source, gone) = match canvas::parse_record_src(src) {
+        Some((id, field, n)) => {
+            let gone = "这个元素已经不在这条内容里了：请刷新预览。";
+            let rec = record_doc(conn, id).ok_or_else(|| bad(gone))?;
+            rec.def.field(field).filter(|f| f.kind == FieldType::Richtext && !f.multiple).ok_or_else(|| bad(gone))?;
+            (canvas::record_path(id, field), n, rec.doc[field].as_str().unwrap_or_default().to_string(), gone)
+        }
+        None => {
+            let (path, n) = canvas::parse_src(src).ok_or_else(|| bad("不认识这个元素：请刷新预览再选。"))?;
+            let source = site::file(conn, Mode::Preview, path).map_err(internal)?.ok_or_else(|| bad("这个元素所在的文件已经不在了：请刷新预览。"))?;
+            (path.to_string(), n, source, "这个元素已经不在文件里了：请刷新预览。")
+        }
+    };
+    let tag = canvas::tags(&source).into_iter().nth(n - 1).ok_or_else(|| bad(gone))?;
     if !expect.is_empty() && !expect.eq_ignore_ascii_case(&tag.name) {
         return Err(bad("这个元素已经变了（文件刚被改过）：请刷新预览再选。"));
     }
-    Ok((path.to_string(), source, tag))
+    Ok((path, source, tag))
 }
 
 /// The one spelling of an element's key.
@@ -118,43 +129,170 @@ fn what(kind: &str, path: &str, source: &str, tag: &canvas::Tag) -> Value {
     json!({ "kind": kind, "src": key(path, tag), "el": canvas::label(source, tag) })
 }
 
-/// Puts the checked new content of a page's file into its draft, as one hand edit that can be taken back. Returns
-/// the entry, which the page puts on its line of operations.
-fn stage(conn: &Connection, user: &AdminUser, path: &str, new: &str, what: &Value) -> Result<Option<i64>, Out> {
-    site::check_file(path, new).map_err(bad)?;
-    let before = hand::before(conn, &[Target::File(path.to_string())]).map_err(internal)?;
-    changes::stage_file(conn, &user.actor(), path, new, NOTE).map_err(internal)?;
+/// Where the styles of an element are kept: the site's hand edits (`setting:canvas`), or one record's own layout
+/// (`canvas::PAGE` in its document).
+#[derive(Clone, Copy, PartialEq)]
+enum Sheet {
+    Site,
+    Record(i64),
+}
+
+impl Sheet {
+    /// For an element of the source at `path`, styled wherever it is drawn (`page` None) or on the page at `page`
+    /// only. The elements of a record's rich text are that record's; so is any element styled for one page only
+    /// when that page is a record's own.
+    fn of(conn: &Connection, path: &str, page: Option<&str>) -> Sheet {
+        match canvas::record_of(path) {
+            Some((id, _)) => Sheet::Record(id),
+            None => page.and_then(|p| record_at(conn, p)).map_or(Sheet::Site, Sheet::Record),
+        }
+    }
+
+    fn doc(self, conn: &Connection) -> Value {
+        match self {
+            Sheet::Site => changes::setting(conn, canvas::KEY, true),
+            Sheet::Record(id) => site::record_layout(conn, Mode::Preview, id),
+        }
+    }
+
+    fn save(self, conn: &Connection, user: &AdminUser, doc: &Value) -> Result<(), Out> {
+        match self {
+            Sheet::Site => save_canvas(conn, user, doc),
+            Sheet::Record(id) => save_page(conn, user, id, doc),
+        }
+    }
+}
+
+/// The record whose own page is at the address `page` in the preview, when it is one.
+fn record_at(conn: &Connection, page: &str) -> Option<i64> {
+    let path = page.split(['?', '#']).next().unwrap_or_default();
+    let segments: Vec<String> = path.trim_matches('/').split('/').map(crate::routes::decode).collect();
+    crate::routes::resolve(conn, Mode::Preview, &segments, crate::access::Viewer::of(None)).map(|found| found.id)
+}
+
+/// Puts a record's own layout into the record's draft (none at all when it holds nothing).
+fn save_page(conn: &Connection, user: &AdminUser, id: i64, page: &Value) -> Result<(), Out> {
+    let rec = record_doc(conn, id).ok_or_else(|| bad("这条内容已经不在了：请刷新预览。"))?;
+    let mut doc = rec.doc.clone();
+    let Some(map) = doc.as_object_mut() else { return Err(internal("这条内容已损坏。".into())) };
+    if page["els"].as_object().is_none_or(|m| m.is_empty()) {
+        map.remove(canvas::PAGE);
+    } else {
+        map.insert(canvas::PAGE.into(), page.clone());
+    }
+    if doc == rec.doc {
+        return Ok(());
+    }
+    changes::save_draft(conn, &user.actor(), &Target::Record(id), &doc, NOTE).map_err(internal)
+}
+
+/// Puts the checked new content of an element's source into its draft, as one hand edit that can be taken back:
+/// a page's file, or a record's rich text. Returns the entry, which the page puts on its line of operations.
+fn stage(app: &crate::App, conn: &Connection, user: &AdminUser, path: &str, new: &str, what: &Value) -> Result<Option<i64>, Out> {
+    let Some((id, field)) = canvas::record_of(path) else {
+        site::check_file(path, new).map_err(bad)?;
+        let before = hand::before(conn, &[Target::File(path.to_string())]).map_err(internal)?;
+        changes::stage_file(conn, &user.actor(), path, new, NOTE).map_err(internal)?;
+        return hand::record(conn, &user.actor(), before, what).map_err(internal);
+    };
+    let gone = || bad("这条内容已经不在了：请刷新预览。");
+    let rec = record_doc(conn, id).ok_or_else(gone)?;
+    // Rich text is cleaned as it is written. What the cleaning would take away would move the positions the
+    // edit was worked out with: such an edit is not made.
+    let clean = crate::schema::check_value(rec.def.field(field).ok_or_else(gone)?, &json!(new)).map_err(bad)?;
+    if canvas::tags(clean.as_str().unwrap_or_default()).len() != canvas::tags(new).len() {
+        return Err(bad("这样改完，正文里会有网页上不能有的东西，所以没有改。"));
+    }
+    let target = Target::Record(id);
+    let before = hand::before(conn, std::slice::from_ref(&target)).map_err(internal)?;
+    // `update_record` checks it as it checks every write of a record: who may, and within whose reach.
+    crate::tools::call_on(app, conn, &user.actor(), "update_record", json!({ "id": id, "data": { field: new }, "note": TYPED_NOTE })).map_err(bad)?;
     hand::record(conn, &user.actor(), before, what).map_err(internal)
 }
 
-/// After a file's elements moved: the style edits behind positions `from` on move by `by` with them.
+/// Rewrites the style edits of the elements of `path` after its source changed (`how`): in the site's hand edits
+/// for a file; for a record's rich text in the record's own layout, where it is one more step of the hand edit
+/// just written (the entry is of the two together, and taking it back puts both back).
+fn restyle(conn: &Connection, user: &AdminUser, path: &str, how: impl FnOnce(&Value) -> Value) -> Result<(), Out> {
+    let at = Sheet::of(conn, path, None);
+    let doc = at.doc(conn);
+    let moved = how(&doc);
+    if moved == doc {
+        return Ok(());
+    }
+    at.save(conn, user, &moved)?;
+    if let Sheet::Record(id) = at {
+        let target = Target::Record(id).to_string();
+        if let Some(e) = hand::latest(conn, &user.actor(), ONE_ACTION).map_err(internal)?.filter(|e| e.about == [target]) {
+            hand::extend(conn, e.id, &e.what).map_err(internal)?;
+        }
+    }
+    Ok(())
+}
+
+/// After a source's elements moved: the style edits behind positions `from` on move by `by` with them.
 fn shift_canvas(conn: &Connection, user: &AdminUser, path: &str, from: usize, by: isize) -> Result<(), Out> {
-    let doc = changes::setting(conn, canvas::KEY, true);
-    let moved = canvas::shift(&doc, path, from, by);
-    if moved != doc {
-        save_canvas(conn, user, &moved)?;
-    }
-    Ok(())
+    restyle(conn, user, path, |doc| canvas::shift(doc, path, from, by))
 }
 
-/// After a file was rewritten: the style edits of its elements follow them into the new source.
+/// After a source was rewritten: the style edits of its elements follow them into the new source.
 fn follow_canvas(conn: &Connection, user: &AdminUser, path: &str, old: &str, new: &str) -> Result<(), Out> {
-    let doc = changes::setting(conn, canvas::KEY, true);
-    let (moved, _) = canvas::remap(&doc, path, old, new);
-    if moved != doc {
-        save_canvas(conn, user, &moved)?;
-    }
-    Ok(())
+    restyle(conn, user, path, |doc| canvas::remap(doc, path, old, new).0)
 }
 
-/// After two elements of a file traded places (`canvas::swap`): their style edits go with them, by position.
+/// After two elements of a source traded places (`canvas::swap`): their style edits go with them, by position.
 fn trade_canvas(conn: &Connection, user: &AdminUser, path: &str, [at, a, b]: [usize; 3]) -> Result<(), Out> {
-    let doc = changes::setting(conn, canvas::KEY, true);
-    let moved = canvas::trade(&doc, path, at, a, b);
-    if moved != doc {
-        save_canvas(conn, user, &moved)?;
+    restyle(conn, user, path, |doc| canvas::trade(doc, path, at, a, b))
+}
+
+/// Saves an element's styles where they are kept (`at`) and writes the change down. In the site's hand edits each
+/// property is taken back on its own (`note_styles`). In a record's own layout the change is an edit of the
+/// record's draft like any other, taken back by putting the draft back; the steps of one action (a drag, a
+/// preset's five properties) are one entry, and a step that sets a value back to what the entry found takes that
+/// change out of it again.
+// ponytail: an undo from the keyboard that comes later than `ONE_ACTION` after the edit is written down as a
+// change of its own, not taken out of the entry it undoes. Match it to that entry if people trip over it.
+#[allow(clippy::too_many_arguments)]
+fn put_styles(conn: &Connection, user: &AdminUser, at: Sheet, old: &Value, new: &Value, key: &str, label: &Value, fp: &str) -> Result<Option<i64>, Out> {
+    let Sheet::Record(id) = at else {
+        save_canvas(conn, user, new)?;
+        return note_styles(conn, user, old, new, key, label, fp);
+    };
+    let (was, now) = (styles_of(old, key), styles_of(new, key));
+    let steps: Vec<Value> = was
+        .keys()
+        .chain(now.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter(|k| was.get(k) != now.get(k))
+        .map(|k| json!({ "tier": k.1, "prop": k.2, "old": was.get(k), "new": now.get(k) }))
+        .collect();
+    if steps.is_empty() {
+        return Ok(None);
     }
-    Ok(())
+    let actor = user.actor();
+    let fresh = hand::latest(conn, &actor, ONE_ACTION).map_err(internal)?.filter(|e| e.what["kind"] == "style" && e.what["src"] == key && e.what["rec"] == id);
+    let before = hand::before(conn, &[Target::Record(id)]).map_err(internal)?;
+    save_page(conn, user, id, new)?;
+    let Some(mut entry) = fresh else {
+        let what = json!({ "kind": "style", "src": key, "el": label, "fp": fp, "rec": id, "changes": steps });
+        return hand::record(conn, &actor, before, &what).map_err(internal);
+    };
+    if let Some(list) = entry.what["changes"].as_array_mut() {
+        for step in steps {
+            match list.iter().position(|c| c["tier"] == step["tier"] && c["prop"] == step["prop"]) {
+                Some(i) if list[i]["old"] == step["new"] => drop(list.remove(i)),
+                Some(i) => list[i]["new"] = step["new"].clone(),
+                None => list.push(step),
+            }
+        }
+    }
+    if entry.what["changes"].as_array().is_some_and(|list| list.is_empty()) {
+        hand::remove(conn, entry.id).map_err(internal)?;
+        return Ok(None);
+    }
+    hand::extend(conn, entry.id, &entry.what).map_err(internal)?;
+    Ok(Some(entry.id))
 }
 
 /// Every style value of one element in a canvas document: (page it is limited to, width, property) → value.
@@ -259,66 +397,89 @@ pub async fn style(State(app): State<Shared>, Extension(user): Extension<AdminUs
         let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
         let k = key(&path, &tag);
         let fp = canvas::fingerprint(&source, &tag);
-        let old = changes::setting(&conn, canvas::KEY, true);
-        // What it was, so the admin can undo this edit.
         let page = Some(f.page.as_str()).filter(|p| !p.is_empty());
+        let at = Sheet::of(&conn, &path, page);
+        // In a record's own layout an edit is of that record's page already.
+        let page = page.filter(|_| at == Sheet::Site);
+        let old = at.doc(&conn);
+        // What it was, so the admin can undo this edit.
         let was = canvas::current(&old, &k, page, &f.tier, &f.prop);
         let value = Some(f.value.as_str()).filter(|v| !v.trim().is_empty());
         let doc = canvas::set_style(&old, &k, &fp, page, &f.tier, &f.prop, value).map_err(bad)?;
-        save_canvas(&conn, &user, &doc)?;
-        let entry = note_styles(&conn, &user, &old, &doc, &k, &canvas::label(&source, &tag), &fp)?;
+        let entry = put_styles(&conn, &user, at, &old, &doc, &k, &canvas::label(&source, &tag), &fp)?;
         done(&conn, json!({ "old": was, "entry": entry }))
     })
     .await
 }
 
-/// Replaces the text of one element: in its template when the page writes it there, else in the record it came
-/// from (`from_record`).
+/// Replaces the text of one element: of a record's field when the preview traced it there (`field`), in a record's
+/// rich text when the element is one of its own, in its template when the page writes it there, else in the
+/// record it came from (`from_record`).
 pub async fn text(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Form(f): Form<TextForm>) -> Response {
     blocking(move || {
         session::check_csrf(&user, &f.csrf).map_err(|s| Out::Fail(s, "表单已失效，请刷新页面后再试。".into()))?;
         // A text the preview traced to its record: written there, whatever the page around it is.
         if !f.field.is_empty() {
-            return typed_field(&app, &user, &f.field, &f.text);
-        }
-        if let Some(at) = canvas::parse_record_src(&f.src) {
-            return typed_element(&app, &user, at, &f);
+            return typed_field(&app, &user, &f);
         }
         let conn = app.conn();
         let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
+        // Writing a record's text is an editor's work; changing a page is a builder's.
+        let body = canvas::record_of(&path).is_some();
+        // A paragraph of a record's rich text left with nothing in it goes.
+        if body && f.text.trim().is_empty() {
+            let (new, from, by) = canvas::restructure(&source, tag.n, false).map_err(bad)?;
+            let entry = stage(&app, &conn, &user, &path, &new, &what("remove", &path, &source, &tag))?;
+            shift_canvas(&conn, &user, &path, from, by)?;
+            return done(&conn, json!({ "reload": true, "entry": entry }));
+        }
         let written = match serde_json::from_str::<Vec<String>>(&f.pieces) {
             // Words between tags: the tags stay, so nothing moves.
-            Ok(pieces) => canvas::set_pieces(&source, tag.n, &pieces).map(|new| (new, tag.n, 0)),
-            Err(_) => canvas::set_text(&source, tag.n, &f.text),
+            Ok(pieces) => canvas::set_pieces_of(&source, tag.n, &pieces, !body).map(|new| (new, tag.n, 0)),
+            Err(_) => canvas::set_text_of(&source, tag.n, &f.text, !body),
         };
-        // A text the page shows from data: changed where it is kept, the record, as a draft. An editor may do
-        // that; changing the page itself is a builder's.
-        let (new, from, by) = match written {
-            Err(why) if !f.was.trim().is_empty() => {
+        // A text the page shows from data: changed where it is kept, the record, as a draft.
+        let (mut new, from, by) = match written {
+            Err(why) if !body && !f.was.trim().is_empty() => {
                 drop(conn);
                 return from_record(&app, &user, &f.was, &f.text).map_err(|_| bad(why));
             }
             other => {
-                may_edit(&user)?;
+                if !body {
+                    may_edit(&user)?;
+                }
                 other.map_err(bad)?
             }
         };
+        // Ended with Enter in a record's rich text: the next paragraph (or item of the list) begins right after
+        // this one, empty, for the preview to go on writing in.
+        let mut next = None;
+        if body && f.next == "1" {
+            let end = canvas::tags(&new).into_iter().nth(tag.n - 1).and_then(|t| canvas::element_range(&new, &t)).map(|(_, end)| end);
+            if let Some(end) = end {
+                next = Some(canvas::tags(&new[..end]).len() + 1);
+                new.insert_str(end, if tag.name == "li" { "<li></li>" } else { "<p></p>" });
+            }
+        }
         let mut what = what("text", &path, &source, &tag);
         what["new"] = json!(f.text.chars().take(200).collect::<String>());
-        let entry = stage(&conn, &user, &path, &new, &what)?;
+        let entry = stage(&app, &conn, &user, &path, &new, &what)?;
         // Line breaks are tags: the edits after it move. Its fingerprint holds its text: its own edits follow.
-        let old = changes::setting(&conn, canvas::KEY, true);
-        let mut doc = canvas::shift(&old, &path, from, by);
         let k = key(&path, &tag);
-        if doc["els"].get(&k).is_some() {
-            let tag = canvas::tags(&new).into_iter().nth(tag.n - 1).ok_or_else(|| internal("改完文字后找不到这个元素。".into()))?;
-            doc["els"][&k]["fp"] = json!(canvas::fingerprint(&new, &tag));
-        }
-        if doc != old {
-            save_canvas(&conn, &user, &doc)?;
-        }
+        restyle(&conn, &user, &path, |doc| {
+            let mut doc = canvas::shift(doc, &path, from, by);
+            if let Some(n) = next {
+                doc = canvas::shift(&doc, &path, n, 1);
+            }
+            if doc["els"].get(&k).is_some() {
+                if let Some(tag) = canvas::tags(&new).into_iter().nth(tag.n - 1) {
+                    doc["els"][&k]["fp"] = json!(canvas::fingerprint(&new, &tag));
+                }
+            }
+            doc
+        })?;
         // The preview's positions moved too: it reloads.
-        done(&conn, json!({ "reload": by != 0, "entry": entry }))
+        done(&conn, json!({ "reload": by != 0 || next.is_some(), "entry": entry, "edit": next.map(|n| format!("{path}#{n}")) }))
     })
     .await
 }
@@ -389,7 +550,8 @@ fn html(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-/// A record as its draft has it (its live copy when nothing waits), with its collection's definition.
+/// A record as its draft has it (its live copy when nothing waits, as the definition in force for drafts reads
+/// it), with its collection's definition.
 struct Written {
     id: i64,
     def: CollectionDef,
@@ -398,14 +560,20 @@ struct Written {
 
 /// Record `id`, to be written on a page. None when it is not there or waits to be deleted.
 fn record_doc(conn: &Connection, id: i64) -> Option<Written> {
-    let (collection, doc): (String, Option<String>) =
-        conn.query_row("SELECT collection, coalesce(draft, published) FROM records WHERE id = ?1 AND draft_deleted = 0", [id], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
-    Some(Written { id, def: changes::effective_def(conn, &collection).ok()?, doc: serde_json::from_str(&doc?).ok()? })
+    let (collection, draft, live): (String, Option<String>, Option<String>) =
+        conn.query_row("SELECT collection, draft, published FROM records WHERE id = ?1 AND draft_deleted = 0", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok()?;
+    let doc = match (draft, live) {
+        (Some(draft), _) => serde_json::from_str(&draft).ok()?,
+        (None, Some(live)) => changes::to_current(conn, &collection, &serde_json::from_str(&live).ok()?).ok()?,
+        (None, None) => return None,
+    };
+    Some(Written { id, def: changes::effective_def(conn, &collection).ok()?, doc })
 }
 
-/// Writes `value` into one field of a record: a draft, and a hand edit like any other, on the line of operations. `update_record` checks it as it checks every write (who may, what the field
-/// takes; rich text is cleaned there). A record that has never been live takes its address from its title while
-/// it is being written: the answer then says where its page is now (`path`).
+/// Writes `value` into one text field of a record: a draft, and a hand edit like any other, on the line of
+/// operations. `update_record` checks it as it checks every write (who may, what the field takes). A record that
+/// has never been live takes its address from its title while it is being written: the answer then says where
+/// its page is now (`path`).
 fn write_field(app: &crate::App, user: &AdminUser, rec: &Written, field: &FieldDef, value: Value, said: &str) -> Result<Out, Out> {
     let Written { id, def, doc: was } = rec;
     let id = *id;
@@ -424,38 +592,95 @@ fn write_field(app: &crate::App, user: &AdminUser, rec: &Written, field: &FieldD
     done(&conn, json!({ "reload": true, "entry": entry, "path": path }))
 }
 
-/// A text typed into an element that shows one field of one record and nothing else (`of`: `<record>:<field>`):
-/// the field's new value. Typed where a rich text goes, each line is a paragraph.
-fn typed_field(app: &crate::App, user: &AdminUser, of: &str, text: &str) -> Result<Out, Out> {
+/// The record and field a `data-hc-field` names (`<record>:<field>`), or why nothing is written there. A page in
+/// another of the site's languages (`@<language>`) shows translations.
+// ponytail: a text typed on such a page should become that language's translation; until it does it is refused
+// in words, not written into the default language's text.
+fn field_of(conn: &Connection, of: &str) -> Result<(Written, FieldDef), Out> {
     let no = || bad("这里显示的内容已经变了，不能直接写：请刷新预览再试。");
+    if let Some((_, lang)) = of.split_once('@') {
+        return Err(bad(format!("这一页是另一种语言（{lang}）的，在页面上写的字还存不进它的翻译里：请打开这条内容，在翻译里改。")));
+    }
     let (id, name) = of.split_once(':').and_then(|(id, name)| Some((id.parse::<i64>().ok()?, name))).ok_or_else(no)?;
-    let rec = record_doc(&app.conn(), id).ok_or_else(no)?;
+    let rec = record_doc(conn, id).ok_or_else(no)?;
     let field = rec.def.field(name).filter(|f| !f.multiple).ok_or_else(no)?.clone();
-    let value = match field.kind {
-        FieldType::Text => json!(text.trim()),
-        FieldType::Richtext => json!(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| format!("<p>{}</p>", html(l))).collect::<String>()),
-        _ => return Err(no()),
-    };
-    write_field(app, user, &rec, &field, value, text)
+    Ok((rec, field))
 }
 
-/// A text typed into one element of a record's rich text (`canvas::record_path`): that element's words change in
-/// the record, the rest of the field stays as written.
-fn typed_element(app: &crate::App, user: &AdminUser, (id, name, n): (i64, &str, usize), f: &TextForm) -> Result<Out, Out> {
-    let gone = || bad("这个元素已经不在这条内容里了：请刷新预览。");
-    let rec = record_doc(&app.conn(), id).ok_or_else(gone)?;
-    let field = rec.def.field(name).filter(|f| f.kind == FieldType::Richtext && !f.multiple).ok_or_else(gone)?.clone();
-    let source = rec.doc[name].as_str().unwrap_or_default();
-    let tag = canvas::tags(source).into_iter().nth(n - 1).ok_or_else(gone)?;
-    if !f.tag.is_empty() && !f.tag.eq_ignore_ascii_case(&tag.name) {
-        return Err(bad("这个元素已经变了（文件刚被改过）：请刷新预览再选。"));
+/// A text typed into an element that shows one field of one record and nothing else: the field's new value.
+/// Typed where a rich text goes, each line is a paragraph; ended with Enter, the next paragraph begins after them.
+fn typed_field(app: &crate::App, user: &AdminUser, f: &TextForm) -> Result<Out, Out> {
+    let (rec, field) = field_of(&app.conn(), &f.field)?;
+    match field.kind {
+        FieldType::Text => write_field(app, user, &rec, &field, json!(f.text.trim()), &f.text),
+        FieldType::Richtext => {
+            let path = canvas::record_path(rec.id, &field.name);
+            let old = rec.doc[field.name.as_str()].as_str().unwrap_or_default();
+            let mut new: String = f.text.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| format!("<p>{}</p>", html(l))).collect();
+            let next = (f.next == "1" && !new.is_empty()).then(|| canvas::tags(&new).len() + 1);
+            if next.is_some() {
+                new.push_str("<p></p>");
+            }
+            let what = json!({ "kind": "record", "label": format!("{} · {}", rec.def.title, field.title), "new": f.text.trim().chars().take(200).collect::<String>() });
+            let conn = app.conn();
+            let entry = stage(app, &conn, user, &path, &new, &what)?;
+            follow_canvas(&conn, user, &path, old, &new)?;
+            done(&conn, json!({ "reload": true, "entry": entry, "edit": next.map(|n| format!("{path}#{n}")) }))
+        }
+        _ => Err(bad("这里显示的内容已经变了，不能直接写：请刷新预览再试。")),
     }
-    let new = match serde_json::from_str::<Vec<String>>(&f.pieces) {
-        Ok(pieces) => canvas::set_pieces_of(source, n, &pieces, false),
-        Err(_) => canvas::set_text_of(source, n, &f.text, false).map(|(new, _, _)| new),
+}
+
+/// Where the pen adds on a record's own page: into that record's rich text, right after the block that holds the
+/// element clicked when that is in it (`src`), else at its end (`field`, the rich text the page said is its own).
+/// None when neither names one: the pen then adds to the page's template, as on any page.
+fn body_place(conn: &Connection, src: &str, field: &str) -> Result<Option<(String, String, Option<usize>)>, Out> {
+    if canvas::parse_record_src(src).is_some() {
+        let (path, source, tag) = element(conn, src, "")?;
+        return Ok(Some((path, source, Some(tag.n))));
     }
-    .map_err(bad)?;
-    write_field(app, user, &rec, &field, json!(new), &f.text)
+    if field.is_empty() {
+        return Ok(None);
+    }
+    let (rec, field) = field_of(conn, field)?;
+    Ok((field.kind == FieldType::Richtext).then(|| (canvas::record_path(rec.id, &field.name), rec.doc[field.name.as_str()].as_str().unwrap_or_default().to_string(), None)))
+}
+
+/// Adds `markup` (one element) to a record's rich text, where `body_place` said, with the look it starts with in
+/// the record's own layout. Answers as `add` does.
+#[allow(clippy::too_many_arguments)]
+fn add_to_body(app: &crate::App, conn: &Connection, user: &AdminUser, path: &str, source: &str, after: Option<usize>, markup: &str, look: &[(&str, &str)], added: &str) -> Result<Out, Out> {
+    let tags = canvas::tags(source);
+    // After the outermost block around the element clicked: rich text has no block made to hold others.
+    let end = after.and_then(|n| tags.get(n - 1)).and_then(|clicked| {
+        let mut top = None;
+        for t in &tags {
+            let range = canvas::element_range(source, t).unwrap_or((t.start, t.open_end));
+            if top.is_none_or(|(_, end)| t.start >= end) {
+                top = Some(range);
+            }
+            if t.n == clicked.n {
+                break;
+            }
+        }
+        top.map(|(_, end)| end)
+    });
+    let end = end.unwrap_or(source.len());
+    let n = canvas::tags(&source[..end]).len() + 1;
+    let new = format!("{}{markup}{}", &source[..end], &source[end..]);
+    let src = format!("{path}#{n}");
+    let entry = stage(app, conn, user, path, &new, &json!({ "kind": "add", "src": src, "added": added }))?;
+    restyle(conn, user, path, |doc| {
+        let mut doc = canvas::shift(doc, path, n, 1);
+        if let Some(tag) = canvas::tags(&new).into_iter().nth(n - 1) {
+            let fp = canvas::fingerprint(&new, &tag);
+            for (prop, value) in look {
+                doc = canvas::set_style(&doc, &src, &fp, None, "all", prop, Some(value)).unwrap_or(doc);
+            }
+        }
+        doc
+    })?;
+    done(conn, json!({ "src": src, "entry": entry }))
 }
 
 #[derive(Deserialize)]
@@ -464,45 +689,22 @@ pub struct RecordForm {
     collection: String,
 }
 
-/// What a record made from the preview starts with: nothing, but for the fields that must be filled in, which get
-/// something a person sees on the page and changes there.
-// ponytail: a guess per kind of field; a required date, picture or relation has none, and such a record is made
-// in its form. A draft that may wait for its required fields until it is published would need no guesses.
-fn starter(def: &CollectionDef, en: bool) -> Result<Value, String> {
-    let untitled = if en { "Untitled" } else { "未命名" };
-    let mut data = serde_json::Map::new();
-    for f in def.fields.iter().filter(|f| f.required && f.default.is_none()) {
-        let v = match f.kind {
-            _ if f.multiple => None,
-            FieldType::Text => Some(json!(untitled)),
-            FieldType::Richtext => Some(json!(format!("<p>{untitled}</p>"))),
-            FieldType::Number => Some(json!(0)),
-            FieldType::Boolean => Some(json!(false)),
-            FieldType::Select => f.options.first().map(|o| json!(o)),
-            _ => None,
-        };
-        data.insert(f.name.clone(), v.ok_or_else(|| format!("新建「{}」要先填「{}」，这在页面上填不了：请到它的列表里新建。", def.title, f.title))?);
-    }
-    Ok(Value::Object(data))
-}
-
 /// Makes a record from the preview: a draft of a kind of content that has a page for each record, with nothing
 /// in it yet. Answers with where its own page is, for the preview to open and the person to write on.
 pub async fn new_record(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Form(f): Form<RecordForm>) -> Response {
     blocking(move || {
         session::check_csrf(&user, &f.csrf).map_err(|s| Out::Fail(s, "表单已失效，请刷新页面后再试。".into()))?;
-        let en = crate::i18n::Lang::of_prefs(&user.prefs) == crate::i18n::Lang::En;
-        let (def, data) = {
+        let def = {
             let conn = app.conn();
             let def = changes::effective_def(&conn, &f.collection).map_err(bad)?;
             if crate::routes::template(&conn, Mode::Preview, &def.name).is_none() {
                 return Err(bad(format!("「{}」还没有自己的网页，所以不能在预览里新建：请到它的列表里新建，或者在对话里说给它做一个网页。", def.title)));
             }
-            let data = starter(&def, en).map_err(bad)?;
-            (def, data)
+            def
         };
-        // `create_record` checks who may and what the record must hold, like every other way of making one.
-        let made = crate::tools::call(&app, &user.actor(), "create_record", json!({ "collection": def.name, "data": data, "note": RECORD_NOTE })).map_err(bad)?;
+        // `create_record` checks who may, like every other way of making one. A draft may wait for the fields it
+        // must have: publishing asks for them.
+        let made = crate::tools::call(&app, &user.actor(), "create_record", json!({ "collection": def.name, "data": {}, "note": RECORD_NOTE })).map_err(bad)?;
         let id = made["id"].as_i64().ok_or_else(|| internal("新建的内容没有编号。".into()))?;
         let conn = app.conn();
         let rec = record_doc(&conn, id).ok_or_else(|| internal("找不到刚新建的内容。".into()))?;
@@ -540,13 +742,18 @@ pub async fn element_action(State(app): State<Shared>, Extension(user): Extensio
             let (new, traded) = canvas::swap(&source, tag.n, f.action == "earlier").map_err(bad)?;
             // Kept with the entry, so that taking it back moves the style edits back the same way.
             what["traded"] = json!(traded);
-            let entry = stage(&conn, &user, &path, &new, &what)?;
+            let entry = stage(&app, &conn, &user, &path, &new, &what)?;
             trade_canvas(&conn, &user, &path, traded)?;
             entry
         } else {
             let (new, from, by) = canvas::restructure(&source, tag.n, f.action == "duplicate").map_err(bad)?;
-            let entry = stage(&conn, &user, &path, &new, &what)?;
-            shift_canvas(&conn, &user, &path, from, by)?;
+            let entry = stage(&app, &conn, &user, &path, &new, &what)?;
+            // In a record's rich text an element's look is all in the record's layout: the copy takes it along.
+            let copied = f.action == "duplicate" && canvas::record_of(&path).is_some();
+            restyle(&conn, &user, &path, |doc| {
+                let doc = canvas::shift(doc, &path, from, by);
+                if copied { canvas::copy_edits(&doc, &path, tag.n, from, by.unsigned_abs(), &new) } else { doc }
+            })?;
             entry
         };
         done(&conn, json!({ "entry": entry }))
@@ -573,7 +780,7 @@ pub async fn link(State(app): State<Shared>, Extension(user): Extension<AdminUse
         let mut what = what("link", &path, &source, &tag);
         what["old"] = json!(old);
         what["new"] = json!(f.href.trim());
-        let entry = stage(&conn, &user, &path, &new, &what)?;
+        let entry = stage(&app, &conn, &user, &path, &new, &what)?;
         done(&conn, json!({ "entry": entry }))
     })
     .await
@@ -583,9 +790,14 @@ pub async fn link(State(app): State<Shared>, Extension(user): Extension<AdminUse
 pub struct AddForm {
     csrf: String,
     /// The element clicked: the new one goes into it, or into the nearest block around it.
+    #[serde(default)]
     src: String,
     /// `text`, `rect`, `circle`, `line` or `button`.
     kind: String,
+    /// On a record's own page, the rich text the page said is that record's (`data-hc-field`): what the pen
+    /// adds there is the record's, not the template's.
+    #[serde(default)]
+    field: String,
 }
 
 /// Adds an element with the pen. Returns its `src`, so the preview can put it where the click was.
@@ -594,9 +806,13 @@ pub async fn add(State(app): State<Shared>, Extension(user): Extension<AdminUser
         allowed(&user, &f.csrf)?;
         let en = crate::i18n::Lang::of_prefs(&user.prefs) == crate::i18n::Lang::En;
         let conn = app.conn();
+        if let Some((path, source, after)) = body_place(&conn, &f.src, &f.field)? {
+            let (markup, look) = canvas::new_body_element(&f.kind, en).ok_or_else(|| bad(format!("不能添加“{}”。", f.kind)))?;
+            return add_to_body(&app, &conn, &user, &path, &source, after, markup, look, &f.kind);
+        }
         let (path, source, tag) = element(&conn, &f.src, "")?;
         let (new, n) = canvas::add(&source, tag.n, &f.kind, en).map_err(bad)?;
-        let entry = stage(&conn, &user, &path, &new, &json!({ "kind": "add", "src": format!("{path}#{n}"), "added": f.kind }))?;
+        let entry = stage(&app, &conn, &user, &path, &new, &json!({ "kind": "add", "src": format!("{path}#{n}"), "added": f.kind }))?;
         shift_canvas(&conn, &user, &path, n, 1)?;
         done(&conn, json!({ "src": format!("{path}#{n}"), "entry": entry }))
     })
@@ -622,11 +838,15 @@ pub async fn image(State(app): State<Shared>, Extension(user): Extension<AdminUs
             "add" => false,
             _ => return Err(bad("只能添加（add）或替换（replace）图片。")),
         };
+        let field = posted.one("field").to_string();
         // Nothing is stored for an element that is not there, or that is not an image to replace.
         {
-            let (_, _, tag) = element(&app.conn(), &src, posted.one("tag"))?;
-            if replace && tag.name != "img" {
-                return Err(bad("只有图片能换图片。"));
+            let conn = app.conn();
+            if replace || body_place(&conn, &src, &field)?.is_none() {
+                let (_, _, tag) = element(&conn, &src, posted.one("tag"))?;
+                if replace && tag.name != "img" {
+                    return Err(bad("只有图片能换图片。"));
+                }
             }
         }
         // Uploads are checked by their content: images and PDFs. Only an image fits here.
@@ -636,6 +856,12 @@ pub async fn image(State(app): State<Shared>, Extension(user): Extension<AdminUs
         }
         // Read and write the template under one lock, so nothing written meanwhile is lost.
         let conn = app.conn();
+        if !replace {
+            if let Some((path, source, after)) = body_place(&conn, &src, &field)? {
+                let (markup, look) = canvas::body_image(&url).map_err(bad)?;
+                return add_to_body(&app, &conn, &user, &path, &source, after, &markup, look, "image");
+            }
+        }
         let (path, source, tag) = element(&conn, &src, posted.one("tag"))?;
         let (new, n) = if replace {
             (canvas::replace_image(&source, tag.n, &url).map_err(bad)?, tag.n)
@@ -646,7 +872,7 @@ pub async fn image(State(app): State<Shared>, Extension(user): Extension<AdminUs
             true => what("image", &path, &source, &tag),
             false => json!({ "kind": "add", "src": format!("{path}#{n}"), "added": "image" }),
         };
-        let entry = stage(&conn, &user, &path, &new, &what)?;
+        let entry = stage(&app, &conn, &user, &path, &new, &what)?;
         // A replaced image keeps its place (its fingerprint ignores `src`); an added one moves those after it.
         if !replace {
             shift_canvas(&conn, &user, &path, n, 1)?;
@@ -665,27 +891,43 @@ pub struct InfoQuery {
 }
 
 /// What the bar shows about the selected element: how many pages share it (its file is a layout or a
-/// fragment), the widths at which it has edits of its own, and where it points when it is a link.
+/// fragment), the widths at which it has edits of its own, where it points when it is a link, and, for an
+/// element of a template on a record's own page, that record (`record`): it can be styled for this record alone.
 pub async fn info(State(app): State<Shared>, axum::extract::Query(q): axum::extract::Query<InfoQuery>) -> Response {
     blocking(move || {
-        // An element of a record's rich text is on that record's pages only, and has no styles of its own yet.
-        if canvas::parse_record_src(&q.src).is_some() {
-            return Ok(Out::Json(json!({ "pages": 1, "tiers": [], "href": null })));
-        }
         let conn = app.conn();
         let (path, source, tag) = element(&conn, &q.src, "")?;
         let k = key(&path, &tag);
-        let mut stmt = conn
-            .prepare("SELECT path, coalesce(draft, published) FROM site_files WHERE draft_deleted = 0 AND path LIKE '%.html'")
-            .map_err(|e| internal(e.to_string()))?;
-        let files: Vec<(String, String)> = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
-            .map_err(|e| internal(e.to_string()))?
-            .filter_map(|r| r.ok())
-            .map(|(p, j)| (p, j.and_then(|j| serde_json::from_str::<String>(&j).ok()).unwrap_or_default()))
-            .collect();
-        let doc = changes::setting(&conn, canvas::KEY, true);
-        Ok(Out::Json(json!({ "pages": canvas::pages_using(&files, &path), "tiers": canvas::tiers_of(&doc, &k, &q.page), "href": canvas::link_of(&source, &tag) })))
+        let body = canvas::record_of(&path).map(|(id, _)| id);
+        let own = record_at(&conn, &q.page);
+        let pages = match body {
+            Some(_) => 1,
+            None => {
+                let mut stmt = conn
+                    .prepare("SELECT path, coalesce(draft, published) FROM site_files WHERE draft_deleted = 0 AND path LIKE '%.html'")
+                    .map_err(|e| internal(e.to_string()))?;
+                let files: Vec<(String, String)> = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+                    .map_err(|e| internal(e.to_string()))?
+                    .filter_map(|r| r.ok())
+                    .map(|(p, j)| (p, j.and_then(|j| serde_json::from_str::<String>(&j).ok()).unwrap_or_default()))
+                    .collect();
+                canvas::pages_using(&files, &path)
+            }
+        };
+        // Its edits for a width may be the site's, or this record's.
+        let mut tiers = match body {
+            Some(_) => vec![],
+            None => canvas::tiers_of(&changes::setting(&conn, canvas::KEY, true), &k, &q.page),
+        };
+        if let Some(id) = body.or(own) {
+            for tier in canvas::tiers_of(&Sheet::Record(id).doc(&conn), &k, "") {
+                if !tiers.contains(&tier) {
+                    tiers.push(tier);
+                }
+            }
+        }
+        Ok(Out::Json(json!({ "pages": pages, "tiers": tiers, "href": canvas::link_of(&source, &tag), "record": own.filter(|_| body.is_none()) })))
     })
     .await
 }
@@ -695,6 +937,9 @@ pub struct ResetForm {
     csrf: String,
     src: String,
     tier: String,
+    /// The address of the page being looked at: on a record's own page, that record's edits for the width go too.
+    #[serde(default)]
+    page: String,
 }
 
 /// Drops the element's edits for one width, so it looks as the wider widths make it ("reset to desktop").
@@ -707,10 +952,21 @@ pub async fn reset(State(app): State<Shared>, Extension(user): Extension<AdminUs
         let conn = app.conn();
         let (path, source, tag) = element(&conn, &f.src, "")?;
         let k = key(&path, &tag);
-        let old = changes::setting(&conn, canvas::KEY, true);
-        let doc = canvas::reset_tier(&old, &k, &f.tier);
-        save_canvas(&conn, &user, &doc)?;
-        let entry = note_styles(&conn, &user, &old, &doc, &k, &canvas::label(&source, &tag), &canvas::fingerprint(&source, &tag))?;
+        let (label, fp) = (canvas::label(&source, &tag), canvas::fingerprint(&source, &tag));
+        // Where the element has edits: the site's (for a template's element), and the record's whose page this is.
+        let mut sheets = vec![Sheet::of(&conn, &path, None)];
+        let own = Sheet::of(&conn, &path, Some(f.page.as_str()).filter(|p| !p.is_empty()));
+        if !sheets.contains(&own) {
+            sheets.push(own);
+        }
+        let mut entry = None;
+        for at in sheets {
+            let old = at.doc(&conn);
+            let doc = canvas::reset_tier(&old, &k, &f.tier);
+            if styles_of(&doc, &k) != styles_of(&old, &k) {
+                entry = put_styles(&conn, &user, at, &old, &doc, &k, &label, &fp)?.or(entry);
+            }
+        }
         done(&conn, json!({ "entry": entry }))
     })
     .await
@@ -832,7 +1088,9 @@ fn take_back(app: &Shared, user: &AdminUser, id: i64, f: &TakeBackForm, redo: bo
         return done(&conn, json!({ "ask": others.len(), "which": others.iter().map(|e| said(lang, e)).collect::<Vec<_>>() }));
     }
     let said_done = if redo { "redone" } else { "undone" };
-    if entry.what["kind"] == "style" {
+    // A style edit of the site's hand edits is taken back property by property; one in a record's own layout
+    // (`rec`) is an edit of the record's draft, put back like any other.
+    if entry.what["kind"] == "style" && entry.what["rec"].is_null() {
         let lost = || bad("找不到这个元素了（它所在的文件之后被改过）：这处样式改动撤销不了，可以在画板上重新调，或者在「发布」里放弃手动调整。");
         let path = entry.what["src"].as_str().and_then(canvas::parse_src).map(|(p, _)| p.to_string()).ok_or_else(lost)?;
         let source = site::file(&conn, Mode::Preview, &path).map_err(internal)?.ok_or_else(lost)?;
@@ -940,7 +1198,7 @@ pub async fn new_page(State(app): State<Shared>, Extension(user): Extension<Admi
         if f.nav == "1" {
             // The reason goes out inside JSON, where nothing translates it on the way.
             let lang = crate::i18n::Lang::of_prefs(&user.prefs);
-            nav = json!(match link_in_nav(&conn, &user, &url, title, &url) {
+            nav = json!(match link_in_nav(&app, &conn, &user, &url, title, &url) {
                 Ok(_) => String::new(),
                 Err(why) => crate::i18n::tr(lang, &why).into_owned(),
             });
@@ -966,7 +1224,7 @@ pub async fn nav_add(State(app): State<Shared>, Extension(user): Extension<Admin
         allowed(&user, &f.csrf)?;
         let title = super::simple::named(&f.title, "给这一项起个名字（最多 80 个字）。").map_err(bad)?;
         let conn = app.conn();
-        let entry = link_in_nav(&conn, &user, if f.p.is_empty() { "/" } else { &f.p }, title, &f.href).map_err(bad)?;
+        let entry = link_in_nav(&app, &conn, &user, if f.p.is_empty() { "/" } else { &f.p }, title, &f.href).map_err(bad)?;
         done(&conn, json!({ "entry": entry }))
     })
     .await
@@ -974,7 +1232,7 @@ pub async fn nav_add(State(app): State<Shared>, Extension(user): Extension<Admin
 
 /// Adds a link named `title` to `url` where the page at `address` keeps the site's navigation: a copy of the
 /// last link there, renamed and pointed. Returns its entry; `Err` says why not.
-fn link_in_nav(conn: &Connection, user: &AdminUser, address: &str, title: &str, url: &str) -> Result<Option<i64>, String> {
+fn link_in_nav(app: &crate::App, conn: &Connection, user: &AdminUser, address: &str, title: &str, url: &str) -> Result<Option<i64>, String> {
     let none = "没有找到网站的导航（页面用的版式里要有 <nav>，里面有链接），所以没有加：可以在对话里说把它加到哪里。";
     let (layout, source) = super::simple::nav_file(conn, address)?.ok_or(none)?;
     let last = canvas::nav_link(&source).ok_or(none)?;
@@ -987,7 +1245,7 @@ fn link_in_nav(conn: &Connection, user: &AdminUser, address: &str, title: &str, 
         Out::Fail(_, why) => why,
         _ => "没能保存导航。".to_string(),
     };
-    let entry = stage(conn, user, &layout, &new, &what).map_err(out)?;
+    let entry = stage(app, conn, user, &layout, &new, &what).map_err(out)?;
     shift_canvas(conn, user, &layout, at, by).map_err(out)?;
     Ok(entry)
 }

@@ -34,3 +34,5 @@ html.hc-tool, html.hc-tool * { cursor: crosshair !important; }
 /* A place that shows a record's text and has none yet: the field's name, so a person sees where to write. */
 [data-hc-empty] { min-height: 1.4em; }
 [data-hc-empty]::before { content: attr(data-hc-hint); opacity: .38; }
+/* A paragraph just begun has nothing in it yet: it still has a line to write on. */
+[data-hc-editing] { min-height: 1.2em; }

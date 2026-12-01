@@ -240,6 +240,18 @@ pub fn rewrite(conn: &Connection, id: i64, what: &Value) -> Result<(), String> {
     conn.execute("UPDATE hand_edits SET what = ?1, at = datetime('now') WHERE id = ?2", params![what.to_string(), id]).map(drop).map_err(db)
 }
 
+/// A further step of the same action joined entry `id`, which keeps drafts: it says anew what it was, and what it
+/// left behind is its drafts as they are now.
+pub fn extend(conn: &Connection, id: i64, what: &Value) -> Result<(), String> {
+    let Some(mut e) = get(conn, id)? else { return Ok(()) };
+    e.what = what.clone();
+    for s in &mut e.states {
+        s.after = print_now(conn, &s.target)?;
+    }
+    store(conn, &e)?;
+    conn.execute("UPDATE hand_edits SET at = datetime('now') WHERE id = ?1", [id]).map(drop).map_err(db)
+}
+
 pub fn remove(conn: &Connection, id: i64) -> Result<(), String> {
     conn.execute("DELETE FROM hand_edits WHERE id = ?1", [id]).map(drop).map_err(db)
 }

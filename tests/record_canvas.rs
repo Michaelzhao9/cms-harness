@@ -1,8 +1,11 @@
-//! A record written on its own page: made from the preview, its title and body typed there, kept in that record.
+//! A record written on its own page: made from the preview, its title and body typed there, its body's elements
+//! added, moved and styled with the preview's tools, all of it kept in that one record.
 mod common;
-use axum::http::StatusCode;
+use axum::http::{header, Request, StatusCode};
 use common::*;
+use http_body_util::BodyExt;
 use serde_json::{json, Value};
+use tower::ServiceExt;
 
 /// A record's page: its title alone in an element, its body alone in another (on lines of its own), and the
 /// title once more as part of a sentence.
@@ -29,6 +32,27 @@ fn data(app: &cms_harness::Shared, id: i64) -> Value {
     ok(app, &reader(), "get_record", json!({ "id": id }))["data"].clone()
 }
 
+/// The record's whole draft as it is stored, its own layout included.
+fn stored(app: &cms_harness::Shared, id: i64) -> Value {
+    let doc: String = app.conn().query_row("SELECT coalesce(draft, published) FROM records WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+    serde_json::from_str(&doc).unwrap()
+}
+
+/// A post that must be answered 200: its JSON.
+async fn sent(app: &cms_harness::Shared, s: &(String, String), path: &str, fields: &[(&str, &str)]) -> Value {
+    let (status, _, body) = post_form(app, path, Some(s), fields).await;
+    assert_eq!(status, StatusCode::OK, "{path} {fields:?}: {body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+/// A record with a title and the paragraphs `lines` in its body, made and written as a person does it on the page.
+async fn written(app: &cms_harness::Shared, s: &(String, String), title: &str, lines: &str) -> (i64, String) {
+    let (id, _) = made(app, s).await;
+    let out = sent(app, s, "/admin/canvas/text", &[("src", "news/_item.html#5"), ("field", &format!("{id}:title")), ("text", title)]).await;
+    sent(app, s, "/admin/canvas/text", &[("src", "news/_item.html#6"), ("field", &format!("{id}:body")), ("text", lines)]).await;
+    (id, out["path"].as_str().unwrap().to_string())
+}
+
 #[tokio::test]
 async fn a_record_made_from_the_preview_is_written_on_its_own_page() {
     let app = app();
@@ -47,10 +71,11 @@ async fn a_record_made_from_the_preview_is_written_on_its_own_page() {
     // there is nothing there yet. A text inside a sentence, or in the head, is not marked.
     let (status, _, page) = get_with(&app, &format!("{base}{path}"), Some(&s.0)).await;
     assert_eq!(status, StatusCode::OK, "{page}");
-    assert!(page.contains(&format!("<h1 data-hc-src=\"news/_item.html#5\" data-hc-field=\"{id}:title\" data-hc-hint=\"标题\" data-hc-empty")), "{page}");
-    assert!(page.contains(&format!("data-hc-field=\"{id}:body\" data-hc-hint=\"正文\" data-hc-empty")), "{page}");
+    assert!(page.contains(&format!("<h1 data-hc-src=\"news/_item.html#5\" data-hc-field=\"{id}:title\" data-hc-own=\"text\" data-hc-hint=\"标题\" data-hc-empty")), "{page}");
+    assert!(page.contains(&format!("data-hc-field=\"{id}:body\" data-hc-own=\"rich\" data-hc-hint=\"正文\" data-hc-empty")), "{page}");
     assert_eq!(page.matches("data-hc-field").count(), 2, "{page}");
     assert!(page.contains("<title></title>"), "{page}");
+    assert!(!page.chars().any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c)), "{page}");
 
     // The title typed on the page goes into this record, and gives the record its address.
     let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "news/_item.html#5"), ("tag", "h1"), ("field", &format!("{id}:title")), ("text", "一")]).await;
@@ -61,18 +86,18 @@ async fn a_record_made_from_the_preview_is_written_on_its_own_page() {
     assert_eq!(data(&app, id)["title"], "一");
 
     // The body typed into the empty place: each line a paragraph, what was typed kept as text.
-    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "news/_item.html#6"), ("tag", "div"), ("field", &format!("{id}:body")), ("text", "第一段\n\n第二段 <b>")]).await;
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "news/_item.html#6"), ("tag", "div"), ("field", &format!("{id}:body")), ("text", "第一段\n\n第二段 <b> 50%")]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(data(&app, id)["body"], "<p>第一段</p><p>第二段 &lt;b&gt;</p>");
+    assert_eq!(data(&app, id)["body"], "<p>第一段</p><p>第二段 &lt;b&gt; 50%</p>");
 
     // Each paragraph is now an element of this record's body, and is changed there by its own name.
     let (_, _, page) = get_with(&app, &format!("{base}/news/一-3"), Some(&s.0)).await;
     let second = format!("_hc/r/{id}/body.html#2");
-    assert!(page.contains(&format!("<p data-hc-src=\"{second}\">第二段 &lt;b&gt;</p>")), "{page}");
+    assert!(page.contains(&format!("<p data-hc-src=\"{second}\">第二段 &lt;b&gt; 50%</p>")), "{page}");
     assert!(!page.contains("data-hc-empty"), "{page}");
-    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", &second), ("tag", "p"), ("text", "改过的第二段")]).await;
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", &second), ("tag", "p"), ("text", "改过的第二段，打 {8} 折")]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(data(&app, id)["body"], "<p>第一段</p><p>改过的第二段</p>");
+    assert_eq!(data(&app, id)["body"], "<p>第一段</p><p>改过的第二段，打 {8} 折</p>");
     // The element must still be what the person saw.
     let (status, _, _) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", &second), ("tag", "h2"), ("text", "x")]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -86,7 +111,7 @@ async fn a_record_made_from_the_preview_is_written_on_its_own_page() {
     // Published, a visitor reads it, with none of the preview's marks.
     publish_all(&app);
     let live = get_text(&app, "/news/一-3").await;
-    assert!(live.contains("<h1>一</h1><div class=\"body\">\n  <p>第一段</p><p>改过的第二段</p>\n</div>"), "{live}");
+    assert!(live.contains("<h1>一</h1><div class=\"body\">\n  <p>第一段</p><p>改过的第二段，打 {8} 折</p>\n</div>"), "{live}");
     assert!(!live.contains("data-hc-"), "{live}");
     // Once it has been live its address stays where it is when the title changes.
     let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "news/_item.html#5"), ("field", &format!("{id}:title")), ("text", "开业")]).await;
@@ -95,26 +120,46 @@ async fn a_record_made_from_the_preview_is_written_on_its_own_page() {
 }
 
 #[tokio::test]
-async fn what_cannot_be_written_on_a_page_is_refused() {
+async fn a_draft_waits_for_what_it_must_have_and_publishing_asks_for_it() {
     let app = app();
     news_site(&app, true);
     let s = admin_session(&app, "editor").await;
-    // A title that must be filled in starts as a placeholder, which the address does not keep.
+    // A title that must be filled in is not made up: the draft has none yet.
     let (id, path) = made(&app, &s).await;
-    assert_eq!(data(&app, id)["title"], "未命名");
-    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "news/_item.html#5"), ("field", &format!("{id}:title")), ("text", "开业")]).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_ne!(path, "/news/开业");
-    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["path"], "/news/开业");
-    // Emptied again, it is refused by the record's own rule, in words.
-    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "news/_item.html#5"), ("field", &format!("{id}:title")), ("text", " ")]).await;
-    assert!(status == StatusCode::BAD_REQUEST && body.contains("必填"), "{body}");
+    assert_eq!((data(&app, id)["title"].clone(), path.clone()), (Value::Null, format!("/news/{id}")));
+    // Publishing says what is missing, and nothing goes live.
+    let why = err(&app, &builder(), "publish", json!({ "note": "发布" }));
+    assert!(why.contains(&format!("record:{id}")) && why.contains("必填"), "{why}");
+    assert_eq!(get_with(&app, &path, None).await.0, StatusCode::NOT_FOUND);
+    // Written on the page, it goes live.
+    let out = sent(&app, &s, "/admin/canvas/text", &[("src", "news/_item.html#5"), ("field", &format!("{id}:title")), ("text", "open")]).await;
+    assert_eq!(out["path"], "/news/open");
+    publish_all(&app);
+    assert!(get_text(&app, "/news/open").await.contains("<h1>open</h1>"));
+    // What visitors write to the site is still whole or refused: only a draft waits.
+    ok(&app, &builder(), "update_collection", json!({ "name": "news", "create": "public", "note": "访客可以投稿" }));
+    publish_all(&app);
+    let (status, answer) = post_json(&app, "/api/v1/content/news", None, json!({ "body": "<p>没有标题</p>" })).await;
+    assert!(status.is_client_error() && answer.to_string().contains("必填"), "{status} {answer}");
+}
+
+#[tokio::test]
+async fn what_cannot_be_written_on_a_page_is_refused() {
+    let app = app();
+    news_site(&app, false);
+    let s = admin_session(&app, "editor").await;
+    let (id, _) = made(&app, &s).await;
     // Only a text is typed on a page; a field or a record that is not there is said to be so.
     for field in [format!("{id}:day"), format!("{id}:nope"), "999:title".to_string(), "x".to_string()] {
         let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "news/_item.html#5"), ("field", &field), ("text", "x")]).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {body}");
     }
     assert_eq!(post_form(&app, "/admin/canvas/text", Some(&s), &[("src", &format!("_hc/r/{id}/body.html#1")), ("text", "x")]).await.0, StatusCode::BAD_REQUEST);
+    // A page in another of the site's languages shows translations: what is typed there is not written into the
+    // default language's text.
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "news/_item.html#5"), ("field", &format!("{id}:title@en")), ("text", "Opening")]).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.contains("另一种语言"), "{body}");
+    assert_eq!(data(&app, id)["title"], Value::Null);
     // A kind of content no page shows record by record is made in its list, not here.
     ok(&app, &builder(), "create_collection", json!({ "name": "notes", "title": "便签", "note": "n", "fields": [{ "name": "text", "title": "内容", "type": "text" }] }));
     let (status, _, body) = post_form(&app, "/admin/canvas/record", Some(&s), &[("collection", "notes")]).await;
@@ -125,15 +170,218 @@ async fn what_cannot_be_written_on_a_page_is_refused() {
 }
 
 #[tokio::test]
-async fn the_page_offers_the_kinds_of_content_that_have_pages() {
+async fn an_editor_writes_paragraph_after_paragraph_and_styles_stay_a_builders() {
     let app = app();
     news_site(&app, false);
     ok(&app, &builder(), "create_collection", json!({ "name": "notes", "title": "便签", "note": "n", "fields": [{ "name": "text", "title": "内容", "type": "text" }] }));
-    let s = admin_session(&app, "builder").await;
+    // The "+" offers an editor the kinds of content that have a page for each record, and no new page.
+    let s = admin_session(&app, "editor").await;
     let (status, _, page) = get_with(&app, "/admin", Some(&s.0)).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(page.contains("data-newrec=\"news\"") && !page.contains("data-newrec=\"notes\""), "{page}");
-    // Where the workbench has no canvas (an editor's), it is not offered.
+    assert!(page.contains("data-newrec=\"news\"") && !page.contains("data-newrec=\"notes\"") && !page.contains("name=\"address\""), "{page}");
+    let (id, _) = made(&app, &s).await;
+    let body = |n: usize| format!("_hc/r/{id}/body.html#{n}");
+    // Ended with Enter, a text is followed by the next paragraph, which the page goes on writing in.
+    let out = sent(&app, &s, "/admin/canvas/text", &[("src", "news/_item.html#6"), ("field", &format!("{id}:body")), ("text", "一"), ("next", "1")]).await;
+    assert_eq!((out["edit"].as_str(), data(&app, id)["body"].as_str()), (Some(body(2).as_str()), Some("<p>一</p><p></p>")), "{out}");
+    let out = sent(&app, &s, "/admin/canvas/text", &[("src", &body(2)), ("tag", "p"), ("text", "二"), ("next", "1")]).await;
+    assert_eq!((out["edit"].as_str(), data(&app, id)["body"].as_str()), (Some(body(3).as_str()), Some("<p>一</p><p>二</p><p></p>")), "{out}");
+    // Enter in the middle: the new paragraph comes right after the one it was pressed in.
+    let out = sent(&app, &s, "/admin/canvas/text", &[("src", &body(1)), ("tag", "p"), ("text", "一"), ("next", "1")]).await;
+    assert_eq!((out["edit"].as_str(), data(&app, id)["body"].as_str()), (Some(body(2).as_str()), Some("<p>一</p><p></p><p>二</p><p></p>")), "{out}");
+    // A paragraph left with nothing in it goes.
+    sent(&app, &s, "/admin/canvas/text", &[("src", &body(4)), ("tag", "p"), ("text", "")]).await;
+    sent(&app, &s, "/admin/canvas/text", &[("src", &body(2)), ("tag", "p"), ("text", " ")]).await;
+    assert_eq!(data(&app, id)["body"], "<p>一</p><p>二</p>");
+    // Styles, the pen, copying and deleting are layout: a builder's.
+    for (path, fields) in [
+        ("/admin/canvas/style", vec![("src", body(1)), ("prop", "color".to_string()), ("value", "#ff0000".to_string())]),
+        ("/admin/canvas/add", vec![("src", body(1)), ("kind", "rect".to_string())]),
+        ("/admin/canvas/element", vec![("src", body(1)), ("action", "remove".to_string())]),
+    ] {
+        let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        assert_eq!(post_form(&app, path, Some(&s), &fields).await.0, StatusCode::FORBIDDEN, "{path}");
+    }
+    assert_eq!(stored(&app, id).get("_page"), None);
+}
+
+/// A multipart POST with the admin session: fields, then one image file `file`.
+async fn post_image(app: &cms_harness::Shared, s: &(String, String), fields: &[(&str, &str)]) -> Value {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(4, 3).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let b = "XBOUNDARYX";
+    let mut body = vec![];
+    for (name, value) in fields.iter().chain([("csrf", s.1.as_str())].iter()) {
+        body.extend(format!("--{b}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
+    }
+    body.extend(format!("--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
+    body.extend(png.into_inner());
+    body.extend(format!("\r\n--{b}--\r\n").as_bytes());
+    let req = Request::post("/admin/canvas/image").header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={b}")).header(header::COOKIE, s.0.as_str());
+    let resp = cms_harness::api::router(app.clone()).oneshot(req.body(axum::body::Body::from(body)).unwrap()).await.unwrap();
+    let status = resp.status();
+    let text = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    assert_eq!(status, StatusCode::OK, "{text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+#[tokio::test]
+async fn the_previews_tools_reach_a_records_body_and_its_layout_is_its_own() {
+    let app = app();
+    news_site(&app, false);
+    let s = admin_session(&app, "builder").await;
+    let base = preview_base(&app, &s.0).await;
+    let (other, _) = written(&app, &s, "other", "别的一条").await;
+    let (id, path) = written(&app, &s, "mine", "一\n二").await;
+    assert_eq!(path, "/news/mine");
+    let body = |n: usize| format!("_hc/r/{id}/body.html#{n}");
+    let field = format!("{id}:body");
+
+    // The pen, clicked on the page around the body: what it adds is this record's, at the end of its body.
+    let out = sent(&app, &s, "/admin/canvas/add", &[("src", "news/_item.html#5"), ("field", &field), ("kind", "text")]).await;
+    assert_eq!(out["src"], body(3));
+    // Clicked on a paragraph: right after it. A shape is the element alone; its look is in the record's layout.
+    let out = sent(&app, &s, "/admin/canvas/add", &[("src", &body(1)), ("field", &field), ("kind", "rect")]).await;
+    assert_eq!(out["src"], body(2));
+    assert_eq!(data(&app, id)["body"], "<p>一</p><div></div><p>二</p><p>双击改文字</p>");
+    assert_eq!(stored(&app, id)["_page"]["els"][body(2)]["style"]["all"], json!({ "width": "160px", "height": "100px", "border-radius": "8px", "background-color": "#e5e5ea" }));
+    assert_eq!(ok(&app, &reader(), "get_site_file", json!({ "path": "news/_item.html" }))["content"], ITEM);
+
+    // Dragged and resized at the width of a desktop, coloured for every width.
+    sent(&app, &s, "/admin/canvas/style", &[("src", &body(2)), ("tag", "div"), ("tier", "desktop"), ("prop", "translate"), ("value", "40px 12px")]).await;
+    sent(&app, &s, "/admin/canvas/style", &[("src", &body(2)), ("tag", "div"), ("tier", "desktop"), ("prop", "width"), ("value", "320px")]).await;
+    sent(&app, &s, "/admin/canvas/style", &[("src", &body(1)), ("tag", "p"), ("prop", "color"), ("value", "#ff0000")]).await;
+    let (_, _, info) = get_with(&app, &format!("/admin/canvas/info?src={}&page=%2Fnews%2Fmine", body(2).replace('#', "%23")), Some(&s.0)).await;
+    assert_eq!(serde_json::from_str::<Value>(&info).unwrap(), json!({ "pages": 1, "tiers": ["desktop"], "href": null, "record": null }));
+
+    // A copy looks like what it copies; what moves takes its look along; what goes takes it away.
+    sent(&app, &s, "/admin/canvas/element", &[("src", &body(2)), ("tag", "div"), ("action", "duplicate")]).await;
+    assert_eq!(stored(&app, id)["_page"]["els"][body(3)]["style"], stored(&app, id)["_page"]["els"][body(2)]["style"]);
+    sent(&app, &s, "/admin/canvas/element", &[("src", &body(1)), ("tag", "p"), ("action", "later")]).await;
+    assert_eq!(data(&app, id)["body"], "<div></div><p>一</p><div></div><p>二</p><p>双击改文字</p>");
+    assert_eq!(stored(&app, id)["_page"]["els"][body(2)]["style"]["all"]["color"], "#ff0000");
+    let gone = sent(&app, &s, "/admin/canvas/element", &[("src", &body(3)), ("tag", "div"), ("action", "remove")]).await;
+    assert_eq!(data(&app, id)["body"], "<div></div><p>一</p><p>二</p><p>双击改文字</p>");
+    assert_eq!(stored(&app, id)["_page"]["els"].as_object().unwrap().keys().collect::<Vec<_>>(), [&body(1), &body(2)]);
+    // Taken back, the element and its look are there again, as one.
+    sent(&app, &s, &format!("/admin/hand/{}/undo", gone["entry"]), &[]).await;
+    assert_eq!(data(&app, id)["body"], "<div></div><p>一</p><div></div><p>二</p><p>双击改文字</p>");
+    assert_eq!(stored(&app, id)["_page"]["els"][body(3)]["style"]["desktop"]["width"], "320px");
+    sent(&app, &s, &format!("/admin/hand/{}/redo", gone["entry"]), &[]).await;
+    assert_eq!(data(&app, id)["body"], "<div></div><p>一</p><p>二</p><p>双击改文字</p>");
+
+    // A button and where it goes; a picture, and another put in its place.
+    let button = sent(&app, &s, "/admin/canvas/add", &[("src", &body(4)), ("field", &field), ("kind", "button")]).await;
+    assert_eq!(button["src"], body(5));
+    sent(&app, &s, "/admin/canvas/link", &[("src", &body(5)), ("tag", "a"), ("href", "/about")]).await;
+    let picture = post_image(&app, &s, &[("src", "news/_item.html#6"), ("field", &field), ("mode", "add")]).await;
+    assert_eq!(picture["src"], body(6));
+    post_image(&app, &s, &[("src", &body(6)), ("tag", "img"), ("mode", "replace")]).await;
+    let html = data(&app, id)["body"].as_str().unwrap().to_string();
+    assert!(html.contains("<a href=\"/about\"") && html.contains("<img src=\"/uploads/") && !html.contains("style="), "{html}");
+    assert_eq!(stored(&app, id)["_page"]["els"][body(6)]["style"]["all"], json!({ "width": "240px" }));
+    // Words between the tags of a paragraph change, the tags stay.
+    ok(&app, &editor(), "update_record", json!({ "id": id, "note": "n", "data": { "body": html.replace("<p>二</p>", "<p>二<strong>重</strong>点</p>") } }));
+    sent(&app, &s, "/admin/canvas/text", &[("src", &body(3)), ("tag", "p"), ("text", "x"), ("pieces", "[\"两\",\"要\",\"点\"]")]).await;
+    assert!(data(&app, id)["body"].as_str().unwrap().contains("<p>两<strong>要</strong>点</p>"));
+
+    // Its page in the preview: the layout is one stylesheet for this page, placement at the width it was made at.
+    let (_, _, page) = get_with(&app, &format!("{base}/news/mine"), Some(&s.0)).await;
+    let hc = |html: &str, n: usize| html.split(&format!("data-hc-src=\"{}\" data-hc=\"", body(n))).nth(1).map(|rest| rest[..10].to_string());
+    let (shape, para) = (hc(&page, 1).expect(&page), hc(&page, 2).expect(&page));
+    assert!(page.contains(&format!("[data-hc=\"{para}\"]{{color:#ff0000 !important}}")), "{page}");
+    assert!(page.contains("@media (min-width: 1024px){") && page.contains("translate:40px 12px !important") && page.contains("width:320px !important"), "{page}");
+    // Narrower than that the shape is where the reading order puts it, at the size it was added with.
+    assert_eq!(page.matches("translate:").count(), 1, "{page}");
+    assert!(page.contains("width:160px !important") && page.find("width:160px").unwrap() < page.find("@media").unwrap(), "{page}");
+    // The other record's page has none of it.
+    let (_, _, theirs) = get_with(&app, &format!("{base}/news/other"), Some(&s.0)).await;
+    assert!(!theirs.contains("data-hc-canvas") && !theirs.contains("data-hc=\""), "{theirs}");
+    assert_eq!(stored(&app, other).get("_page"), None);
+    // Nothing of it is a hand edit of the site: the records alone wait to be published.
+    let pending: Vec<String> = ok(&app, &reader(), "list_pending", json!({})).as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
+    assert!(!pending.iter().any(|t| t.starts_with("setting:") || t.starts_with("file:")), "{pending:?}");
+
+    // Published: a visitor gets the layout with the record, and nothing of the preview.
+    publish_all(&app);
+    let live = get_text(&app, "/news/mine").await;
+    assert!(live.contains(&format!("<div data-hc=\"{shape}\"></div><p data-hc=\"{para}\">一</p>")) && live.contains("translate:40px 12px") && !live.contains("data-hc-src"), "{live}");
+    assert!(!get_text(&app, "/news/other").await.contains("data-hc"));
+    // What reads the record gets its fields, not its layout.
+    let (_, _, api) = get(&app, &format!("/api/v1/content/news/{id}"), None).await;
+    assert!(api.to_string().contains("<div></div>") && !api.to_string().contains("_page"), "{api}");
+
+    // A writer that knows nothing of the layout (the form, the assistant, a key) keeps it.
+    ok(&app, &editor(), "update_record", json!({ "id": id, "note": "改日期", "data": { "day": "2026-12-20" } }));
+    assert_eq!(stored(&app, id)["_page"]["els"][body(1)]["style"]["desktop"]["width"], "320px");
+    publish_all(&app);
+    assert!(get_text(&app, "/news/mine").await.contains("translate:40px 12px"));
+    // Its versions hold it: an older one put back brings its layout back with its text.
+    sent(&app, &s, "/admin/canvas/style", &[("src", &body(1)), ("tag", "div"), ("tier", "desktop"), ("prop", "translate"), ("value", "0px 300px")]).await;
+    publish_all(&app);
+    let versions = ok(&app, &reader(), "list_versions", json!({ "target": format!("record:{id}") }));
+    let first = versions.as_array().unwrap().iter().map(|v| v["id"].as_i64().unwrap()).min().unwrap();
+    ok(&app, &editor(), "restore_version", json!({ "target": format!("record:{id}"), "version_id": first, "note": "回到第一版" }));
+    assert_eq!(stored(&app, id)["_page"]["els"][body(1)]["style"]["desktop"]["translate"], "40px 12px");
+}
+
+#[tokio::test]
+async fn an_element_of_the_template_is_styled_for_one_record_alone() {
+    let app = app();
+    news_site(&app, false);
+    let s = admin_session(&app, "builder").await;
+    let base = preview_base(&app, &s.0).await;
+    let (a, _) = written(&app, &s, "a", "甲").await;
+    let (b, _) = written(&app, &s, "b", "乙").await;
+    publish_all(&app);
+    // On a record's own page the bar is told so: an edit there is this record's unless said otherwise.
+    let (_, _, info) = get_with(&app, "/admin/canvas/info?src=news%2F_item.html%235&page=%2Fnews%2Fa", Some(&s.0)).await;
+    assert_eq!(serde_json::from_str::<Value>(&info).unwrap()["record"], a);
+    // The title of this one record, moved and coloured on its own page.
+    for (tier, prop, value) in [("mobile", "font-size", "28px"), ("all", "color", "#0044cc")] {
+        sent(&app, &s, "/admin/canvas/style", &[("src", "news/_item.html#5"), ("tag", "h1"), ("tier", tier), ("prop", prop), ("value", value), ("page", "/news/a")]).await;
+    }
+    assert_eq!(stored(&app, a)["_page"]["els"]["news/_item.html#5"]["style"], json!({ "all": { "color": "#0044cc" }, "mobile": { "font-size": "28px" } }));
+    assert_eq!(stored(&app, b).get("_page"), None);
+    assert!(!ok(&app, &reader(), "list_pending", json!({})).to_string().contains("setting:canvas"));
+    let (_, _, info) = get_with(&app, "/admin/canvas/info?src=news%2F_item.html%235&page=%2Fnews%2Fa", Some(&s.0)).await;
+    assert_eq!(serde_json::from_str::<Value>(&info).unwrap()["tiers"], json!(["mobile"]));
+    let (_, _, mine) = get_with(&app, &format!("{base}/news/a"), Some(&s.0)).await;
+    let (_, _, theirs) = get_with(&app, &format!("{base}/news/b"), Some(&s.0)).await;
+    assert!(mine.contains("color:#0044cc") && mine.contains("<h1 data-hc-src=\"news/_item.html#5\" data-hc=\""), "{mine}");
+    assert!(!theirs.contains("#0044cc") && !theirs.contains("data-hc=\""), "{theirs}");
+    // That width put back as the wider ones have it, from this record's page.
+    sent(&app, &s, "/admin/canvas/reset", &[("src", "news/_item.html#5"), ("tier", "mobile"), ("page", "/news/a")]).await;
+    assert_eq!(stored(&app, a)["_page"]["els"]["news/_item.html#5"]["style"], json!({ "all": { "color": "#0044cc" } }));
+    // Said otherwise (no page), the edit is the template's, for every record: a hand edit of the site.
+    sent(&app, &s, "/admin/canvas/style", &[("src", "news/_item.html#5"), ("tag", "h1"), ("prop", "font-weight"), ("value", "900")]).await;
+    assert!(ok(&app, &reader(), "list_pending", json!({})).to_string().contains("setting:canvas"));
+    publish_all(&app);
+    let (live_a, live_b) = (get_text(&app, "/news/a").await, get_text(&app, "/news/b").await);
+    assert!(live_a.contains("color:#0044cc") && live_a.contains("font-weight:900"), "{live_a}");
+    assert!(!live_b.contains("#0044cc") && live_b.contains("font-weight:900"), "{live_b}");
+}
+
+#[tokio::test]
+async fn a_text_a_template_hides_when_empty_keeps_its_place_on_the_records_own_page() {
+    let app = app();
+    news_site(&app, false);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "news/_item.html", "note": "n",
+        "content": "<!doctype html><html><head><title>t</title></head><body><h1>{{ item.title or '无题' }}</h1>{% if item.body %}<div class=\"b\">{{ item.body|safe }}</div>{% endif %}</body></html>" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "note": "n",
+        "content": "<!doctype html><html><head><title>t</title></head><body>{% for n in collection('news') %}<a href=\"{{ n.url }}\">{{ n.title }}</a>{% if n.body %}<i>{{ n.body|safe }}</i>{% endif %}{% endfor %}</body></html>" }));
     let s = admin_session(&app, "editor").await;
-    assert!(!get_with(&app, "/admin", Some(&s.0)).await.2.contains("data-newrec"));
+    let base = preview_base(&app, &s.0).await;
+    let (id, path) = made(&app, &s).await;
+    // In the preview, on the record's own page, there is a place to write each of them.
+    let (_, _, page) = get_with(&app, &format!("{base}{path}"), Some(&s.0)).await;
+    assert!(page.contains(&format!("data-hc-field=\"{id}:title\" data-hc-own=\"text\" data-hc-hint=\"标题\" data-hc-empty")) && !page.contains("无题"), "{page}");
+    assert!(page.contains(&format!("class=\"b\" data-hc-field=\"{id}:body\" data-hc-own=\"rich\" data-hc-hint=\"正文\" data-hc-empty")), "{page}");
+    // A page that lists it shows what a visitor would: nothing for what is empty, and no name of a field.
+    let (_, _, list) = get_with(&app, &format!("{base}/"), Some(&s.0)).await;
+    assert!(!list.contains("<i") && !list.contains("data-hc-hint"), "{list}");
+    // Visitors see nothing of an empty text, as the template says.
+    publish_all(&app);
+    let live = get_text(&app, &path).await;
+    assert!(live.contains("<h1>无题</h1>") && !live.contains("class=\"b\""), "{live}");
 }

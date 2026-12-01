@@ -335,10 +335,8 @@ pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUse
             "theirs": reach.as_ref().is_none_or(|r| r.address(&app.read(), &p)),
             // The kinds of content that have a page for each record: one is made from the preview and written on
             // its own page (`canvas::new_record`).
-            // ponytail: offered where the workbench has its canvas today, to a builder of the whole environment.
-            // The server lets an editor write a record's text on a page; the page's side of that is still part of
-            // the style bar an editor does not get, and comes apart from it when editors get the canvas for content.
-            "creatable": if reach.is_none() && user.role == "builder" {
+            // Writing content is an editor's work too; the canvas is not for an admin with surfaces of their own.
+            "creatable": if reach.is_none() && user.actor().can(crate::auth::Scope::Write) {
                 crate::routes::routable(&app.read(), crate::site::Mode::Preview).into_iter().map(|(def, _)| json!({ "name": def.name, "title": def.title })).collect()
             } else {
                 vec![]

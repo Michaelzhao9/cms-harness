@@ -427,6 +427,7 @@ impl Visit<'_> {
     /// `page`, kept for the next visitors when `keep` says it may be.
     fn drawn(&self, template: &str, extra: Value, status: StatusCode, keep: bool) -> Response {
         let query: serde_json::Map<String, Value> = self.query.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        let extra_id = extra["route"]["id"].as_i64();
         let mut ctx = json!({
             "site": { "name": self.app.name(self.conn, self.mode == Mode::Preview), "origin": self.app.origin },
             "request": { "path": self.path, "query": query },
@@ -502,6 +503,11 @@ impl Visit<'_> {
         }
         // Hand edits from the preview's canvas: one stylesheet, after the page's own head so it wins.
         if let Some(css) = crate::canvas::css(&crate::changes::setting(self.conn, crate::canvas::KEY, self.mode == Mode::Preview), self.path) {
+            let at = crate::canvas::head_end(&html);
+            html.insert_str(at, &format!("<style data-hc-canvas>{css}</style>"));
+        }
+        // A record's own page: the record's own layout, after the site's so it wins.
+        if let Some(css) = extra_id.and_then(|id| crate::canvas::css(&site::record_layout(self.conn, self.mode, id), self.path)) {
             let at = crate::canvas::head_end(&html);
             html.insert_str(at, &format!("<style data-hc-canvas>{css}</style>"));
         }

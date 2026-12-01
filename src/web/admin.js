@@ -1082,6 +1082,51 @@ if (pickBtn) {
 
 const cbar = $('[data-cbar]');
 let csel = null; // {src, tag, text, rect, style}
+
+// Typing into a text of the page is everyone's who may write content; the bar below, with styles and layout, is
+// a builder's. So what was typed is saved here, whether or not there is a bar.
+let typedIn = null; // the element selected last: {src, tag}
+let goOn = null; // the paragraph to go on writing in once the preview has loaded again
+if (frame) {
+  window.addEventListener('message', (e) => {
+    if (e.source !== frame.contentWindow || typeof e.data !== 'object' || !e.data) return;
+    const m = e.data;
+    if (m.type === 'hc:select' && typeof m.src === 'string') typedIn = { src: m.src, tag: String(m.tag || '') };
+    else if (m.type === 'hc:ready' && goOn) {
+      post({ type: 'hc:edit', src: goOn });
+      goOn = null;
+    } else if (m.type === 'hc:text' && m.refused) {
+      toast(tr('只能改文字', 'Only the words change'), tr('这段文字里夹着加粗、链接之类的格式：可以改里面的字，格式要在对话里说。', 'This text has bold, links or the like inside: its words change here, its formatting in the chat.'), true);
+    } else if (m.type === 'hc:text' && typeof m.src === 'string' && typeof m.text === 'string') {
+      const pieces = Array.isArray(m.pieces) ? JSON.stringify(m.pieces) : '';
+      // The element said it shows one field of one record: the text is written there.
+      const field = typeof m.field === 'string' ? m.field : '';
+      const tag = typedIn?.src === m.src ? typedIn.tag : '';
+      canvasSave('/admin/canvas/text', { src: m.src, tag, text: m.text, was: typeof m.was === 'string' ? m.was : '', pieces, field, next: m.next ? '1' : '' })
+        .then((out) => {
+          goOn = typeof out.edit === 'string' ? out.edit : null;
+          // A record that was never live took its address from the title just written: its page is there now.
+          if (out.path) return navTo(out.path);
+          // A text the page shows from a record was changed there: say where, as a draft.
+          if (out.record) toast(tr('改好了', 'Changed'), tr(`改在了「${out.record.collection}」的「${out.record.field}」里，是草稿。`, `Changed in ${out.record.collection}, ${out.record.field}: a draft.`), false, false, { href: `/admin/r/${out.record.id}`, label: tr('打开这条', 'Open it') });
+          // New line breaks move the positions after them: the preview has to catch up.
+          if (out.reload) reloadFrames();
+        })
+        .catch((err) => {
+          reloadFrames();
+          // Refused here (template code, data it cannot place): the same edit, written for the chat, one press away.
+          const was = typeof m.was === 'string' ? m.was.trim() : '';
+          if (err.status === 400 && was && !field && !m.src.startsWith('_hc/r/') && ask && !ask.value.trim()) {
+            ask.value = tr(`在 ${pageAddress()} 这一页，把“${was}”改成“${m.text.trim()}”`, `On ${pageAddress()}, change “${was}” to “${m.text.trim()}”`);
+            fitAsk();
+            toast(tr('这段字要在对话里改', 'This text changes in the chat'), tr('它来自模板或数据，预览里改不了。已经替你写进对话框，按发送就改。', 'It comes from a template or data, so the preview cannot change it. The edit is written in the chat box: press send.'), true);
+            return;
+          }
+          toast(tr('文字没改成', 'Text not changed'), err.message, true);
+        });
+    }
+  });
+}
 let tierOnly = false;
 
 function canvasTier() {
@@ -1171,9 +1216,10 @@ async function canvasUndo(redo) {
 }
 
 /** Uploads an image for the canvas: added at `src` (`mode` add) or put into the `<img>` at `src` (replace). */
-async function canvasImage(src, mode, file, tag = '') {
+async function canvasImage(src, mode, file, tag = '', field = '') {
   const body = new FormData();
   body.set('csrf', csrf);
+  body.set('field', field);
   body.set('src', src);
   body.set('mode', mode);
   body.set('tag', tag);
@@ -1270,10 +1316,15 @@ function fillBar() {
   tierBtn.setAttribute('aria-pressed', String(tierOnly));
   const scope = $('[data-c-scope]', cbar);
   const pages = csel.pages || 1;
-  scope.hidden = pages < 2;
-  scope.textContent = onlyThisPage ? tr('只改这一页', 'This page only') : tr(`共用 · ${pages} 页`, `Shared · ${pages} pages`);
+  // On a record's own page an element of the template can be styled for this record alone, or for all of them.
+  const own = csel.own || csel.record != null;
+  scope.hidden = (pages < 2 && !own) || csel.src.startsWith('_hc/r/');
+  if (own) scope.textContent = onlyThisPage ? tr('只改这一条', 'This one only') : tr('每一条都改', 'Every one');
+  else scope.textContent = onlyThisPage ? tr('只改这一页', 'This page only') : tr(`共用 · ${pages} 页`, `Shared · ${pages} pages`);
   scope.setAttribute('aria-pressed', String(onlyThisPage));
-  scope.title = tr('这个元素在共用的模板里，改了会影响所有用它的页面。点一下改成只改这一页。', 'This element is in a shared template: edits change every page using it. Click to edit this page only.');
+  scope.title = own
+    ? tr('这个元素来自这类内容共用的模板。现在改的只是这一条的页面；点一下改成每一条都改。', 'This element is in the template every record of this kind shares. Edits now change this one record’s page only; click to change every one.')
+    : tr('这个元素在共用的模板里，改了会影响所有用它的页面。点一下改成只改这一页。', 'This element is in a shared template: edits change every page using it. Click to edit this page only.');
   $('[data-c-image]', cbar).hidden = csel.tag !== 'img';
   // A link whose address is written in the page (not one that comes from data) can be pointed elsewhere.
   const linkMenu = $('[data-c-linkmenu]', cbar);
@@ -1292,7 +1343,7 @@ async function canvasInfo() {
     const res = await fetch(`/admin/canvas/info?src=${encodeURIComponent(sel.src)}&page=${encodeURIComponent(pageAddress())}`, { credentials: 'same-origin' });
     if (!res.ok || csel !== sel) return;
     Object.assign(sel, await res.json());
-    post({ type: 'hc:shared', on: sel.pages > 1 });
+    post({ type: 'hc:shared', on: sel.pages > 1 && !(sel.record != null && onlyThisPage) });
     fillBar();
   } catch {
     // The bar works without it.
@@ -1310,8 +1361,10 @@ if (cbar && frame) {
     const m = e.data;
     if (m.type === 'hc:select' && typeof m.src === 'string') {
       const same = csel?.src === m.src;
-      csel = { src: m.src, tag: String(m.tag || ''), text: String(m.text || ''), rect: m.rect || {}, style: m.style || {}, pages: same ? csel.pages : 1, tiers: same ? csel.tiers : [] };
-      if (!same) onlyThisPage = false;
+      csel = { src: m.src, tag: String(m.tag || ''), text: String(m.text || ''), rect: m.rect || {}, style: m.style || {}, pages: same ? csel.pages : 1, tiers: same ? csel.tiers : [], own: !!m.own, record: same ? csel.record : null };
+      // A record's own page is that record's to lay out: an edit there is of this one record unless said otherwise.
+      // Known as the element is selected, before the drag that may come with the same press is saved.
+      if (!same) onlyThisPage = !!m.own;
       fillBar();
       cbar.hidden = false;
       placeBar();
@@ -1327,33 +1380,6 @@ if (cbar && frame) {
         undone.length = 0;
         refreshUndo();
       }
-    } else if (m.type === 'hc:text' && m.refused) {
-      toast(tr('只能改文字', 'Only the words change'), tr('这段文字里夹着加粗、链接之类的格式：可以改里面的字，格式要在对话里说。', 'This text has bold, links or the like inside: its words change here, its formatting in the chat.'), true);
-    } else if (m.type === 'hc:text' && csel && m.src === csel.src && typeof m.text === 'string') {
-      const pieces = Array.isArray(m.pieces) ? JSON.stringify(m.pieces) : '';
-      // The element said it shows one field of one record: the text is written there.
-      const field = typeof m.field === 'string' ? m.field : '';
-      canvasSave('/admin/canvas/text', { src: m.src, tag: csel.tag, text: m.text, was: typeof m.was === 'string' ? m.was : '', pieces, field })
-        .then((out) => {
-          // A record that was never live took its address from the title just written: its page is there now.
-          if (out.path) return navTo(out.path);
-          // A text the page shows from a record was changed there: say where, as a draft.
-          if (out.record) toast(tr('改好了', 'Changed'), tr(`改在了「${out.record.collection}」的「${out.record.field}」里，是草稿。`, `Changed in ${out.record.collection}, ${out.record.field}: a draft.`), false, false, { href: `/admin/r/${out.record.id}`, label: tr('打开这条', 'Open it') });
-          // New line breaks move the positions after them: the preview has to catch up.
-          if (out.reload) reloadFrames();
-        })
-        .catch((err) => {
-          reloadFrames();
-          // Refused here (template code, data it cannot place): the same edit, written for the chat, one press away.
-          const was = typeof m.was === 'string' ? m.was.trim() : '';
-          if (err.status === 400 && was && !field && ask && !ask.value.trim()) {
-            ask.value = tr(`在 ${pageAddress()} 这一页，把“${was}”改成“${m.text.trim()}”`, `On ${pageAddress()}, change “${was}” to “${m.text.trim()}”`);
-            fitAsk();
-            toast(tr('这段字要在对话里改', 'This text changes in the chat'), tr('它来自模板或数据，预览里改不了。已经替你写进对话框，按发送就改。', 'It comes from a template or data, so the preview cannot change it. The edit is written in the chat box: press send.'), true);
-            return;
-          }
-          toast(tr('文字没改成', 'Text not changed'), err.message, true);
-        });
     } else if (m.type === 'hc:move' && typeof m.src === 'string') {
       // Where things sit is an edit of the width being looked at.
       canvasStep(m.src, [{ tier: width(), prop: 'translate', value: `${Number(m.x) || 0}px ${Number(m.y) || 0}px` }]);
@@ -1408,12 +1434,13 @@ if (cbar && frame) {
   });
   $('[data-c-scope]', cbar).addEventListener('click', () => {
     onlyThisPage = !onlyThisPage;
+    if (csel) post({ type: 'hc:shared', on: csel.pages > 1 && !(csel.record != null && onlyThisPage) });
     fillBar();
   });
   $('[data-c-reset]', cbar).addEventListener('click', async () => {
     if (!csel) return;
     try {
-      await canvasSave('/admin/canvas/reset', { src: csel.src, tier: width() });
+      await canvasSave('/admin/canvas/reset', { src: csel.src, tier: width(), page: pageAddress() });
       reloadFrames();
     } catch (err) {
       toast(tr('没恢复成', 'Not reset'), err.message, true);
@@ -1607,7 +1634,7 @@ if (newPage && frame) {
   const show = (on) => {
     newPage.hidden = !on;
     opener.setAttribute('aria-expanded', String(on));
-    if (on) newPage.elements.title.focus();
+    if (on) (newPage.elements.title || $('[data-newrec]', newPage))?.focus();
   };
   opener.addEventListener('click', () => show(newPage.hidden));
   $('[data-newpage-close]', newPage).addEventListener('click', () => show(false));
@@ -1630,6 +1657,7 @@ if (newPage && frame) {
   newPage.addEventListener('submit', async (e) => {
     e.preventDefault();
     const f = newPage.elements;
+    if (!f.title) return;
     try {
       const out = await canvasSave('/admin/pages/new', { title: f.title.value, address: f.address.value, nav: f.nav.checked ? '1' : '' });
       show(false);
@@ -1725,7 +1753,9 @@ if (pen && frame) {
     const chosen = $('[data-tool][aria-pressed="true"]', pen)?.dataset.tool;
     if (m.type === 'hc:add' && typeof m.src === 'string' && chosen && m.kind === chosen) {
       pick(null);
-      const adding = chosen === 'image' ? (penImage ? canvasImage(m.src, 'add', penImage) : Promise.reject(new Error(tr('先选一张图片。', 'Choose an image first.')))) : canvasSave('/admin/canvas/add', { src: m.src, kind: chosen });
+      // On a record's own page the preview names that record's rich text: what is added goes into it.
+      const field = typeof m.field === 'string' ? m.field : '';
+      const adding = chosen === 'image' ? (penImage ? canvasImage(m.src, 'add', penImage, '', field) : Promise.reject(new Error(tr('先选一张图片。', 'Choose an image first.')))) : canvasSave('/admin/canvas/add', { src: m.src, kind: chosen, field });
       penImage = null;
       adding
         .then((out) => {

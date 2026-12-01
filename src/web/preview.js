@@ -8,10 +8,10 @@
 // does the same for fetch() and XMLHttpRequest, and reports paths without the prefix.
 //
 // admin -> preview: {type:"hc:activate", n} {type:"hc:pick", on} {type:"hc:back"} {type:"hc:forward"} {type:"hc:mark-color", color}
-//                   {type:"hc:style", src, prop, value} {type:"hc:deselect"}
+//                   {type:"hc:style", src, prop, value} {type:"hc:deselect"} {type:"hc:edit", src}
 // preview -> admin: {type:"hc:ready", path, changes, canBack, canForward} {type:"hc:picked", items:[{path, selector, text, change}]}
 //                   {type:"hc:navigated", path, canBack, canForward}
-//                   {type:"hc:select", src, tag, text, rect, style, menu} {type:"hc:rect", rect} {type:"hc:deselect"} {type:"hc:text", src, text, was, field}
+//                   {type:"hc:select", src, tag, text, rect, style, menu, own} {type:"hc:rect", rect} {type:"hc:deselect"} {type:"hc:text", src, text, was, field, next}
 // The canvas (selecting, editing text) only reports: the admin page checks and saves every edit.
 (() => {
   "use strict";
@@ -265,7 +265,9 @@
     const cs = getComputedStyle(el);
     const style = {};
     for (const k of STYLE) style[k] = cs[k];
-    send({ type: "hc:select", src: el.dataset.hcSrc, tag: el.localName, text: (el.innerText || "").trim().slice(0, 200), rect: rectOfSel(), style, menu: !!menu });
+    // On a record's own page (the server marks that record's texts there) an edit is of this one record first.
+    const own = !!document.querySelector("[data-hc-own]");
+    send({ type: "hc:select", src: el.dataset.hcSrc, tag: el.localName, text: (el.innerText || "").trim().slice(0, 200), rect: rectOfSel(), style, menu: !!menu, own });
     redraw();
   }
   function deselect(tell) {
@@ -294,6 +296,10 @@
   let wasEmpty = false; // it showed a record's field that had nothing in it yet (the server marks those)
   // The record and field an element shows and nothing else (the server says so): a text typed there is that field.
   const fieldOf = (el) => el.dataset.hcField || "";
+  // An element of a record's rich text: what a person writes, paragraph after paragraph.
+  const inBody = (el) => (el.dataset.hcSrc || "").startsWith("_hc/r/");
+  // Ended with Enter there, a text is followed by the next paragraph: the admin adds it and says which to go on in.
+  const goesOn = (el, enter) => !!enter && (inBody(el) || !!fieldOf(el));
   function startEdit(el) {
     const kids = Array.from(el.querySelectorAll("*"));
     mixed = kids.some((c) => c.localName !== "br");
@@ -325,7 +331,7 @@
     s.addRange(r);
     redraw();
   }
-  function finishEdit(keep) {
+  function finishEdit(keep, enter) {
     const el = editing;
     if (!el) return;
     editing = null;
@@ -337,13 +343,19 @@
       const same = now.length === piecesBefore.length && now.every((t, i) => t === piecesBefore[i]);
       // Something but the words changed (a piece emptied away, markup made): put it back as it was.
       if (!keep || same || now.length !== piecesBefore.length) { if (!same) textNodes(el).forEach((n, i) => (n.data = piecesBefore[i] ?? "")); if (keep && !same) send({ type: "hc:text", src: el.dataset.hcSrc, refused: true }); }
-      else send({ type: "hc:text", src: el.dataset.hcSrc, pieces: now, text: plainText(el), was: before, field: fieldOf(el) });
+      else send({ type: "hc:text", src: el.dataset.hcSrc, pieces: now, text: plainText(el), was: before, field: fieldOf(el), next: goesOn(el, enter) });
       redraw();
       return;
     }
     const text = plainText(el).replace(/\n$/, "");
-    if (!keep || text === before) { if (!keep) setPlain(el, before); }
-    else send({ type: "hc:text", src: el.dataset.hcSrc, text, was: before, field: fieldOf(el) });
+    // A paragraph of a record's text begun and left with nothing in it is taken out again.
+    if (inBody(el) && !text.trim() && !before.trim()) send({ type: "hc:text", src: el.dataset.hcSrc, text: "", was: "", field: "" });
+    else if (!keep || text === before) {
+      if (!keep) setPlain(el, before);
+      // Nothing changed, but Enter still goes on to the next paragraph.
+      else if (goesOn(el, enter) && inBody(el)) send({ type: "hc:text", src: el.dataset.hcSrc, text, was: before, field: "", next: true });
+    }
+    else send({ type: "hc:text", src: el.dataset.hcSrc, text, was: before, field: fieldOf(el), next: goesOn(el, enter) });
     redraw();
   }
   // Inside a mixed text, only words go in: pasted markup becomes its text, and Enter ends the edit.
@@ -501,7 +513,9 @@
       };
       const near = () => [...document.querySelectorAll("body [data-hc-src]")].filter((el) => el.getBoundingClientRect().width).sort((a, b) => dist(a) - dist(b))[0];
       const at = document.elementsFromPoint(e.clientX, e.clientY).map(sourceOf).find(Boolean) || near();
-      if (at) send({ type: "hc:add", kind: tool, src: at.dataset.hcSrc, x: e.clientX + scrollX, y: e.clientY + scrollY, sx: scrollX, sy: scrollY });
+      // On a record's own page what is added is that record's: it goes into the record's rich text.
+      const own = document.querySelector('[data-hc-own="rich"]');
+      if (at) send({ type: "hc:add", kind: tool, src: at.dataset.hcSrc, field: own ? own.dataset.hcField : "", x: e.clientX + scrollX, y: e.clientY + scrollY, sx: scrollX, sy: scrollY });
       setTool(null);
       return;
     }
@@ -534,7 +548,7 @@
   document.addEventListener("keydown", (e) => {
     if (editing) {
       if (e.key === "Escape") { e.preventDefault(); finishEdit(false); }
-      else if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); finishEdit(true); }
+      else if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); finishEdit(true, true); }
       return;
     }
     if (picking || !sel || inControl(e.target)) return;
@@ -620,6 +634,11 @@
         scrollTo({ top: scrollY + r.top - (innerHeight - r.height) / 2, behavior: "smooth" });
         setTimeout(() => select(el), 350);
       }
+    }
+    else if (m.type === "hc:edit" && typeof m.src === "string") {
+      // The paragraph that begins after one ended with Enter: writing goes on in it.
+      const el = document.querySelector(`[data-hc-src="${CSS.escape(m.src)}"]`);
+      if (el) { el.scrollIntoView({ block: "nearest" }); select(el); startEdit(el); }
     }
     else if (m.type === "hc:place" && typeof m.src === "string") placeAt(m.src, Number(m.x) || 0, Number(m.y) || 0, Number(m.sx) || 0, Number(m.sy) || 0);
     else if (m.type === "hc:mark-color" && typeof m.color === "string" && CSS.supports("color", m.color)) {

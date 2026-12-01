@@ -18,6 +18,7 @@
 {% for c in w.changes %}<span class="hand-diff">{{ props[c.prop]|default(c.prop)|t }}{% if c.tier != "all" %}（{{ tiers[c.tier]|default(c.tier)|t }}）{% endif %}：<s>{{ c.old if c.old is not none else ("原样"|t) }}</s> → <b>{{ c.new if c.new is not none else ("原样"|t) }}</b></span>
 {% endfor -%}
 {% if w.page %}<span class="hand-note">{{ "只在这一页："|t }} {{ w.page }}</span>{% endif %}
+{% if w.rec %}<span class="hand-note">{{ "只在这一条内容的页面上"|t }}</span>{% endif %}
 {%- elif w.kind == "text" -%}
 <span class="hand-diff">→ <b>{{ w.new }}</b></span>
 {%- elif w.kind == "link" -%}

@@ -23,6 +23,7 @@ async fn the_previous_release_serves_a_database_this_version_made() {
         eprintln!("HC_PREVIOUS_BINARY is not set: not checked.");
         return;
     };
+    let (laid, old_key);
     // A data folder made and written by this version, then closed.
     let dir = std::env::temp_dir().join(format!("cms-harness-previous-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -35,7 +36,17 @@ async fn the_previous_release_serves_a_database_this_version_made() {
         ok(&app, &builder(), "create_record", json!({ "collection": "news", "note": "n", "data": { "title": "开业", "slug": "open" } }));
         ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "note": "首页",
             "content": "{% for n in collection('news') %}[{{ n.title }}]{% endfor %}" }));
+        // A record with a layout of its own (`_page` in its document, which the last release has never heard of):
+        // a paragraph of its body moved on its own page, as the preview's canvas does it.
+        ok(&app, &builder(), "write_site_file", json!({ "path": "news/_item.html", "note": "每条的网页", "content": "<h1>{{ item.title }}</h1><div>{{ item.body }}</div>" }));
+        laid = ok(&app, &builder(), "create_record", json!({ "collection": "news", "note": "n", "data": { "title": "laid", "slug": "laid", "body": "<p>正文一段</p>" } }))["id"].as_i64().unwrap();
+        let s = admin_session(&app, "builder").await;
+        let moved = [("src", format!("_hc/r/{laid}/body.html#1")), ("tag", "p".into()), ("tier", "desktop".into()), ("prop", "translate".into()), ("value", "30px 10px".into())];
+        let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &moved.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>()).await;
+        assert_eq!(status, 200, "{body}");
         publish_all(&app);
+        assert!(get_text(&app, "/news/laid").await.contains("translate:30px 10px"));
+        old_key = key(&app, &[cms_harness::auth::Scope::Write]);
         app.conn().checkpoint().unwrap();
     }
 
@@ -73,8 +84,29 @@ async fn the_previous_release_serves_a_database_this_version_made() {
     assert_eq!(login.status(), 200);
     let api = client.get(format!("{origin}/api/v1/content/news")).send().await.unwrap();
     assert_eq!(api.status(), 200);
-    assert!(api.text().await.unwrap().contains("开业"));
+    let listed = api.text().await.unwrap();
+    assert!(listed.contains("开业") && listed.contains("laid") && !listed.contains("_page"), "{listed}");
+    // The record with a layout of its own: the last release draws it from its template, body in reading order,
+    // and shows nothing of the layout.
+    let page = client.get(format!("{origin}/news/laid")).send().await.unwrap();
+    assert_eq!(page.status(), 200);
+    let page = page.text().await.unwrap();
+    assert!(page.contains("<h1>laid</h1>") && page.contains("正文一段") && !page.contains("translate"), "{page}");
+    // Changing another of its fields there keeps the layout it does not know.
+    let changed = client
+        .post(format!("{origin}/api/v1/tools/update_record"))
+        .bearer_auth(&old_key)
+        .json(&json!({ "id": laid, "note": "老版本改标签", "data": { "tag": "公司" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(changed.status(), 200, "{}", changed.text().await.unwrap_or_default());
 
     drop(running);
+    let conn = cms_harness::store::open(&dir.join("harness.db").to_string_lossy()).unwrap();
+    let draft: String = conn.query_row("SELECT draft FROM records WHERE id = ?1", [laid], |r| r.get(0)).unwrap();
+    let draft: serde_json::Value = serde_json::from_str(&draft).unwrap();
+    assert_eq!((draft["tag"].as_str(), draft["_page"]["els"][format!("_hc/r/{laid}/body.html#1")]["style"]["desktop"]["translate"].as_str()), (Some("公司"), Some("30px 10px")), "{draft}");
+    drop(conn);
     let _ = std::fs::remove_dir_all(&dir);
 }

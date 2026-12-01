@@ -471,7 +471,7 @@ enum Answer {
 }
 
 /// One field of a record for a template: (name, value, is rich text, change mark, and for a text a person may type
-/// on the page, what the field is called).
+/// on the page, `<field>[@<language>];<what the field is called>`).
 type Shown = (String, Value, bool, Option<usize>, Option<String>);
 
 /// One record for a template.
@@ -498,8 +498,11 @@ struct Server<'c> {
     member: Option<Value>,
     /// What the render read, for the page cache: `f:<path>`, `c:<collection>`, `records`.
     deps: std::collections::BTreeSet<String>,
-    /// Hand edits (`canvas`) as this render's mode sees them; loaded on first need.
+    /// Hand edits (`canvas`) as this render's mode sees them, with those of the record whose own page this is
+    /// (`own`) for the templates' elements; loaded on first need.
     canvas: Option<Value>,
+    /// The layout of the record whose own page is drawn (`record_layout`), or null.
+    own: Value,
     /// The hand edits that are live, for a preview to tell which ones wait; loaded on first need.
     canvas_live: Option<Value>,
     /// The language records are shown in, on a multilingual site.
@@ -541,7 +544,20 @@ impl Server<'_> {
                     Some(n) => Some((n, self.canvas_live.get_or_insert_with(|| crate::changes::setting(self.conn, crate::canvas::KEY, false)).clone())),
                     None => None,
                 };
-                let canvas = self.canvas.get_or_insert_with(|| crate::changes::setting(self.conn, crate::canvas::KEY, self.mode == Mode::Preview));
+                let own = &self.own;
+                let canvas = self.canvas.get_or_insert_with(|| {
+                    let mut doc = crate::changes::setting(self.conn, crate::canvas::KEY, self.mode == Mode::Preview);
+                    // An element of a template styled for this one record carries its id on this record's page.
+                    for (key, el) in own["els"].as_object().into_iter().flatten().filter(|(key, _)| crate::canvas::parse_src(key).is_some()) {
+                        if doc["els"].get(key).is_none() {
+                            if !doc["els"].is_object() {
+                                doc = json!({ "els": {} });
+                            }
+                            doc["els"][key] = el.clone();
+                        }
+                    }
+                    doc
+                });
                 let source = crate::canvas::annotate(&path, &source, canvas, self.mode == Mode::Preview, mark.as_ref().map(|(n, live)| (*n, live)));
                 let Some(n) = self.mark(&format!("file:{path}"))? else { return Ok(Answer::File(Some(source))) };
                 self.files_changed.push(n);
@@ -642,9 +658,12 @@ impl Server<'_> {
         // In a preview a record's texts say which record and field they are (`finish` puts it on the element that
         // holds one), and the elements of a rich text are named like a template's, so typing on the page changes
         // the record.
-        // ponytail: only in the site's default language; a page in another language shows translations, and typing
-        // there should change the translation. Until it does, such a page is changed in the record's form.
-        let typed = self.mode == Mode::Preview && lang.is_none();
+        // ponytail: a page in another language shows translations, and typing there should change the translation.
+        // Until it does, its texts say which language they are in (`@<code>`), which the canvas refuses in words,
+        // and its rich text is drawn as written: no element of it is named, and the record's own layout, made for
+        // the default language's text, is not applied.
+        let typed = self.mode == Mode::Preview;
+        let other = lang.as_ref().map(|l| format!("@{}", l.code)).unwrap_or_default();
         for (mut row, url) in rows.into_iter().zip(urls) {
             if let Some(l) = &lang {
                 row.doc = crate::langs::localize(&def, &row.raw, &l.chain, &l.default);
@@ -673,9 +692,10 @@ impl Server<'_> {
                         self.deps.insert("records".into());
                     }
                     let shown = crate::routes::expand_refs_in(self.conn, self.mode, html, self.viewer, self.lang.as_ref());
-                    v = Value::String(if typed { crate::canvas::annotate(&crate::canvas::record_path(row.id, &f.name), &shown, &Value::Null, true, None) } else { shown });
+                    // Its elements carry what the record's own layout says of them (`canvas::PAGE`), live too.
+                    v = Value::String(if lang.is_none() { crate::canvas::annotate(&crate::canvas::record_path(row.id, &f.name), &shown, &row.raw[crate::canvas::PAGE], typed, None) } else { shown });
                 }
-                let on_page = (typed && !f.multiple && matches!(f.kind, FieldType::Text | FieldType::Richtext)).then(|| f.title.clone());
+                let on_page = (typed && !f.multiple && matches!(f.kind, FieldType::Text | FieldType::Richtext)).then(|| format!("{}{other};{}", f.name, f.title));
                 fields.push((f.name.clone(), v, f.kind == FieldType::Richtext, mark.filter(|_| changed), on_page));
             }
             out.push(Rec(fields));
@@ -693,9 +713,13 @@ const REG_OPEN: char = '\u{E003}';
 const REG_MID: char = '\u{E004}';
 const REG_END_HEAD: char = '\u{E005}';
 const REG_CLOSE: char = '\u{E006}';
+/// What a text with nothing in it is, on its record's own page in a preview: something, so a template that draws
+/// the text's element only when there is a text still draws it, and a person has a place to write. `finish`
+/// takes it out again like every marker.
+const EMPTY: char = '\u{E007}';
 
 fn is_marker(c: char) -> bool {
-    ('\u{E000}'..='\u{E006}').contains(&c)
+    ('\u{E000}'..='\u{E007}').contains(&c)
 }
 
 fn strip_marker_chars(v: &mut Value) {
@@ -708,7 +732,8 @@ fn strip_marker_chars(v: &mut Value) {
 }
 
 /// What a preview says about a field's value where a page prints it: the pending change it is part of, and, for a
-/// text a person may type on the page, `<record>:<field>;<what the field is called>`.
+/// text a person may type on the page, `<record>:<field>[@<language>]`, followed on the record's own page by
+/// `;<rich or text>;<what the field is called>`.
 #[derive(Debug, Clone, PartialEq)]
 struct Mark {
     change: Option<usize>,
@@ -746,18 +771,27 @@ impl Object for Record {
     }
 }
 
-fn to_template(rec: Rec, last: &LastRead) -> minijinja::Value {
+fn to_template(rec: Rec, last: &LastRead, own: bool) -> minijinja::Value {
     let mut values = BTreeMap::new();
     let mut marks = BTreeMap::new();
     let id = rec.0.first().and_then(|(_, id, ..)| id.as_i64());
     for (name, mut v, rich, change, called) in rec.0 {
         strip_marker_chars(&mut v);
+        // On its own page (`own`), a text with nothing in it keeps its place (`EMPTY`).
+        if own && called.is_some() && (v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())) {
+            v = Value::String(EMPTY.to_string());
+        }
         // Rich text was cleaned when it was written: it renders as HTML.
         let value = match (&v, rich) {
             (Value::String(s), true) => minijinja::Value::from_safe_string(s.clone()),
             _ => minijinja::Value::from_serialize(&v),
         };
-        let field = called.zip(id).map(|(called, id)| format!("{id}:{name};{}", called.replace(is_marker, "")));
+        // On the record's own page it also says which kind of text it is (the pen adds into the rich one) and
+        // what the field is called (an empty place shows it).
+        let field = called.zip(id).map(|(called, id)| {
+            let (of, title) = called.split_once(';').unwrap_or((&called, ""));
+            if own { format!("{id}:{of};{};{}", if rich { "rich" } else { "text" }, title.replace(is_marker, "")) } else { format!("{id}:{of}") }
+        });
         if change.is_some() || field.is_some() {
             marks.insert(name.clone(), Mark { change, field });
         }
@@ -973,7 +1007,7 @@ fn environment(asker: Asker, last: LastRead, mode: Mode) -> Environment<'static>
         kwargs.assert_all_used()?;
         let filter = serde_json::to_value(&filter).map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
         let recs = a.records(Ask::Records { collection: name, filter, sort, limit, offset, id: None })?;
-        Ok(minijinja::Value::from(recs.into_iter().map(|r| to_template(r, &l)).collect::<Vec<_>>()))
+        Ok(minijinja::Value::from(recs.into_iter().map(|r| to_template(r, &l, false)).collect::<Vec<_>>()))
     });
     let a = asker.clone();
     // count("news", filter={...}): how many records collection() would list, for page numbers.
@@ -992,12 +1026,12 @@ fn environment(asker: Asker, last: LastRead, mode: Mode) -> Environment<'static>
         let limit = kwargs.get::<Option<i64>>("limit")?.unwrap_or(20).clamp(1, 50) as usize;
         kwargs.assert_all_used()?;
         let recs = a.records(Ask::Search { q, collection, limit })?;
-        Ok(minijinja::Value::from(recs.into_iter().map(|r| to_template(r, &l)).collect::<Vec<_>>()))
+        Ok(minijinja::Value::from(recs.into_iter().map(|r| to_template(r, &l, false)).collect::<Vec<_>>()))
     });
     let (a, l) = (asker, last.clone());
     env.add_function("record", move |name: String, id: i64| {
         let recs = a.records(Ask::Records { collection: name, filter: Value::Null, sort: None, limit: 1, offset: 0, id: Some(id) })?;
-        Ok(recs.into_iter().next().map_or(minijinja::Value::from(()), |r| to_template(r, &l)))
+        Ok(recs.into_iter().next().map_or(minijinja::Value::from(()), |r| to_template(r, &l, false)))
     });
     // A value that is nothing (a field nobody filled in) prints nothing: the engine's own word for it is "None",
     // which no page means to show.
@@ -1033,12 +1067,23 @@ fn draw(kept: &Kept, page: &str, ctx: Value) -> Result<String, String> {
                 .asker
                 .records(Ask::Records { collection: c.to_string(), filter: Value::Null, sort: None, limit: 1, offset: 0, id: Some(id) })
                 .map_err(|e| template_error(&e))?;
-            let item = recs.into_iter().next().map_or(minijinja::Value::from(()), |r| to_template(r, &kept.last));
+            let item = recs.into_iter().next().map_or(minijinja::Value::from(()), |r| to_template(r, &kept.last, true));
             minijinja::context! { item => item, ..ctx_value }
         }
         _ => ctx_value,
     };
     kept.env.get_template(page).and_then(|t| t.render(ctx_value)).map_err(|e| template_error(&e))
+}
+
+/// A record's own layout as `mode` sees it (`canvas::PAGE` in its document): how the elements of its body, and
+/// of the templates on its own page, are placed and styled for this one record. Null when it has none.
+pub fn record_layout(conn: &Connection, mode: Mode, id: i64) -> Value {
+    let sql = match mode {
+        Mode::Live => "SELECT published FROM records WHERE id = ?1",
+        Mode::Preview => "SELECT CASE WHEN draft_deleted <> 0 THEN NULL ELSE coalesce(draft, published) END FROM records WHERE id = ?1",
+    };
+    let doc: Option<String> = conn.query_row(sql, [id], |r| r.get(0)).optional().ok().flatten().flatten();
+    doc.and_then(|d| serde_json::from_str::<Value>(&d).ok()).map_or(Value::Null, |mut d| d[crate::canvas::PAGE].take())
 }
 
 /// A rendered page. In preview, `page_changes` are the marks of changed files that shaped the whole page
@@ -1058,7 +1103,8 @@ pub fn render(conn: &Connection, uploads: &std::path::Path, mode: Mode, page: &s
     let member = Some(ctx["member"].clone()).filter(Value::is_object);
     let viewer = crate::access::Viewer::of(member.as_ref());
     let mut server = Server { conn, uploads, mode, page: page.to_string(), order: None, files_changed: vec![], asks: 0, viewer, member, deps: Default::default(),
-        lang: serde_json::from_value(ctx["_site_lang"].clone()).ok(), canvas: None, canvas_live: None };
+        lang: serde_json::from_value(ctx["_site_lang"].clone()).ok(), canvas: None, canvas_live: None,
+        own: ctx["route"]["id"].as_i64().map_or(Value::Null, |id| record_layout(conn, mode, id)) };
     let (tx, rx) = mpsc::channel::<Line>();
     // minijinja functions must be 'static, so they cannot borrow the connection: the render runs on a scoped
     // thread and asks this one, which answers until the render drops its end of the channel.
@@ -1136,11 +1182,16 @@ fn finish(html: &str) -> (String, Vec<usize>) {
                 match whole {
                     Some(at) => {
                         let esc = |s: &str| s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
-                        let (of, called) = field.split_once(';').unwrap_or((field, ""));
+                        let mut parts = field.splitn(3, ';');
+                        let (of, kind, called) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
                         let mut add = format!(" data-hc-field=\"{}\"", esc(of));
+                        // On the record's own page: which kind of text of that record this element holds.
+                        if !kind.is_empty() {
+                            add.push_str(&format!(" data-hc-own=\"{}\"", esc(kind)));
+                        }
                         // Nothing in it yet: the preview shows what the field is called there, so the place can be
                         // seen and written in.
-                        if end.is_some_and(|e| value[..e].trim().is_empty()) {
+                        if !called.is_empty() && end.is_some_and(|e| value[..e].chars().all(|c| c.is_whitespace() || is_marker(c))) {
                             add.push_str(&format!(" data-hc-hint=\"{}\" data-hc-empty", esc(called)));
                         }
                         if show {

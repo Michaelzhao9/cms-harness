@@ -143,6 +143,20 @@ pub fn call(app: &App, actor: &Actor, name: &str, args: Value) -> Result<Value, 
     run(&app.conn())
 }
 
+/// `call` on a connection the caller holds, for a write that is one step of something the caller does around it.
+/// The same checks: who may call the tool, and what is within their reach.
+pub(crate) fn call_on(app: &App, conn: &Connection, actor: &Actor, name: &str, args: Value) -> Result<Value, String> {
+    let spec = specs().iter().find(|s| s.name == name).ok_or_else(|| format!("没有名为“{name}”的工具。"))?;
+    if !actor.can(spec.scope) {
+        let need = serde_json::to_value(spec.scope).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+        return Err(format!("“{}”没有权限调用“{name}”：需要 {need} 权限。", actor.name));
+    }
+    match crate::reach::Reach::of(conn, actor) {
+        Some(reach) => scoped::call(app, conn, actor, &reach, name, args),
+        None => dispatch(app, conn, actor, name, args),
+    }
+}
+
 /// Whether an actor has a tool at all, by who they are and what they manage: one with surfaces of their own has
 /// the short list.
 pub fn offered(actor: &Actor, name: &str) -> bool {
