@@ -298,7 +298,8 @@ struct Machine {
     load: Option<[f64; 3]>,
 }
 
-/// `h:mm:ss`, `m:ss.cc` or plain seconds, as seconds.
+/// `h:mm:ss`, `m:ss.cc` or plain seconds, as seconds: how `ps` writes processor time, so only where `ps` is asked.
+#[cfg(any(not(target_os = "linux"), test))]
 fn clock(text: &str) -> Option<f64> {
     text.trim().split(':').try_fold(0.0, |all, part| Some(all * 60.0 + part.parse::<f64>().ok()?))
 }
