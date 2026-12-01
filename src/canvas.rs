@@ -1308,6 +1308,23 @@ fn written(src: &str) -> (Written, Option<(usize, usize)>) {
     (out, Some((a, b)))
 }
 
+/// A page address that can stand in a template as it is: `/`, letters, digits and `._~-%/`.
+fn plain_page(page: &str) -> bool {
+    page.starts_with('/') && page.chars().all(|c| c.is_ascii_alphanumeric() || "/._~-%".contains(c))
+}
+
+/// Text put into a template with every pair of characters that would open one of its marks split apart (a closing
+/// pair alone is plain text to it).
+fn inert(text: &str) -> String {
+    let mut out = text.to_string();
+    for (pair, split) in [("{{", "{ {"), ("{%", "{ %"), ("{#", "{ #")] {
+        while out.contains(pair) {
+            out = out.replace(pair, split);
+        }
+    }
+    out
+}
+
 /// The markup of what is written into a file: nothing when nothing is.
 fn region(w: &Written) -> String {
     let mut pages: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
@@ -1321,8 +1338,14 @@ fn region(w: &Written) -> String {
     }
     let mut out = EDITS_OPEN.to_string();
     for (page, rules) in pages {
+        // What is written here becomes part of a template: a page's address is only ever plain path characters, and
+        // nothing in the styles can open or close the template's own marks. An address that is anything else is
+        // not written at all (its edits stay a draft overlay).
+        if !page.is_empty() && !plain_page(page) {
+            continue;
+        }
         let named = if page.is_empty() { String::new() } else { format!("=\"{}\"", attr(page)) };
-        let sheet = format!("<style data-hc-edits{named}>\n{}\n</style>", rules.join("\n"));
+        let sheet = inert(&format!("<style data-hc-edits{named}>\n{}\n</style>", rules.join("\n")));
         if page.is_empty() {
             out.push_str(&sheet);
             continue;
@@ -1465,6 +1488,19 @@ pub fn without_file(doc: &Value, path: &str) -> Value {
         els.retain(|k, _| parse_src(k).is_none_or(|(p, _)| p != path));
     }
     doc
+}
+
+#[cfg(test)]
+mod template_marks {
+    use super::*;
+
+    #[test]
+    fn what_is_written_into_a_template_cannot_open_its_marks() {
+        assert!(plain_page("/news/12") && plain_page("/"));
+        assert!(!plain_page("/x{{ 7*7 }}") && !plain_page("/a\"b") && !plain_page("x"));
+        let t = inert("a {{ b }} {% if c %} {# d #} }}");
+        assert!(!t.contains("{{") && !t.contains("{%") && !t.contains("{#"), "{t}");
+    }
 }
 
 #[cfg(test)]
