@@ -118,3 +118,20 @@ async fn the_back_end_is_checked_as_a_whole_before_it_goes_live() {
     let seen = ok(&app, &b, "check_system", json!({}));
     assert_eq!(seen["ok"], true, "{seen}");
 }
+
+#[test]
+fn a_back_end_still_in_the_drafts_can_be_tried_before_its_tables_are_published() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/001-notes.sql", "content": "CREATE TABLE notes(id INTEGER PRIMARY KEY, text TEXT);", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/notes.js", "content": "export default () => { sql.run(\"INSERT INTO notes(text) VALUES ('试')\"); return { n: sql.one('SELECT count(*) AS n FROM notes').n }; }", "note": "t" }));
+    let tried = ok(&app, &b, "run_function", json!({ "path": "/_server/_fn/notes" }));
+    assert_eq!(tried["status"], 200, "{tried}");
+    assert_eq!(tried["body"]["n"], 1, "{tried}");
+    // Nothing of the trial is kept, and its copy is gone.
+    let seen = ok(&app, &b, "app_data", json!({}));
+    assert!(seen["tables"].as_array().unwrap().is_empty(), "the live data has no table until the migration is published: {seen}");
+    let dir = cms_harness::appdata::path(&app.data_dir, "site").parent().unwrap().to_path_buf();
+    let left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("preview")).collect();
+    assert!(left.is_empty(), "{left:?}");
+}

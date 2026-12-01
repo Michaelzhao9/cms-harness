@@ -935,6 +935,8 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
     // The system's own data (`appdata`), taken at the run's first `sql` and held to its end: what the run writes
     // there is kept or undone with the rest of it.
     let mut app_held: Option<std::sync::MutexGuard<'_, Option<Connection>>> = None;
+    // A preview's own copy of it, thrown away at the end of the run (`appdata::draft`).
+    let mut app_draft: Option<crate::appdata::Draft> = None;
     let (to_host, from_script) = channel();
     let (answer, answers) = channel();
     let script = name.to_string();
@@ -986,6 +988,17 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                     calls += u32::from(op != "crypto" && op != "service");
                     let out = if calls > MAX_CALLS {
                         Err(format!("这次运行读写数据超过了 {MAX_CALLS} 次：把查询合并，或者分几次请求来做。"))
+                    } else if op == "sql" && dry {
+                        // A preview's trial: a throwaway copy with the drafted migrations applied.
+                        let opened = match app_draft.as_ref() {
+                            Some(_) => Ok(()),
+                            None => crate::appdata::draft(&sys.home, &sys.name, writer.get().and_then(Option::as_deref).unwrap_or(conn)).map(|d| app_draft = Some(d)),
+                        };
+                        opened.and_then(|()| {
+                            let app = app_draft.as_ref().map(crate::appdata::Draft::conn).ok_or("草稿的数据准备不好。")?;
+                            let a: Value = serde_json::from_str(&args).map_err(|e| e.to_string())?;
+                            crate::appdata::sql(app, a[0].as_str().unwrap_or_default(), &a[1], crate::appdata::Want::parse(a[2].as_str().unwrap_or("all")))
+                        })
                     } else if op == "sql" {
                         let opened = match app_held.as_ref() {
                             Some(_) => Ok(()),
@@ -1152,6 +1165,7 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
         }
     }
     drop(app_held);
+    drop(app_draft);
     if !keep {
         drop(moved.take());
         whole.rollback();

@@ -70,6 +70,58 @@ pub fn copy(home: &Path, name: &str, to: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+/// A throwaway copy of system `name`'s own data with the migrations still in the drafts applied: what a preview's
+/// trial run reads and writes, so a back end built in the drafts can be tried before its tables are published.
+/// The file goes when the returned guard is dropped.
+// ponytail: copied whole for each trial run that asks; keep one draft copy per system when its data grows large.
+pub fn draft(home: &Path, name: &str, conn: &Connection) -> Result<Draft, String> {
+    let dir = path(home, name).parent().map(Path::to_path_buf).unwrap_or_else(|| home.to_path_buf());
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join(format!("app.preview-{:016x}.db", rand::random::<u64>()));
+    copy(home, name, &file)?;
+    let c = Connection::open(&file).map_err(|e| format!("草稿的数据准备不好：{e}"))?;
+    let guard = Draft { conn: Some(c), file };
+    let c = guard.conn.as_ref().expect("just made");
+    c.execute_batch("CREATE TABLE IF NOT EXISTS _hc_migrations(name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')));").map_err(|e| e.to_string())?;
+    c.confine().map_err(|e| e.to_string())?;
+    let paths: Vec<String> = conn
+        .prepare("SELECT path FROM site_files WHERE draft_deleted = 0 AND coalesce(draft, published) IS NOT NULL AND path LIKE '_server/migrations/%' ORDER BY path")
+        .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().collect()))
+        .map_err(|e| e.to_string())?;
+    for p in paths.iter().filter(|p| p.ends_with(".sql")) {
+        let name = p.trim_start_matches(MIGRATIONS);
+        let had: i64 = c.query_row("SELECT count(*) FROM _hc_migrations WHERE name = ?1", [name], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if had > 0 {
+            continue;
+        }
+        let text = crate::site::file(conn, crate::site::Mode::Preview, p)?.unwrap_or_default();
+        c.execute_batch(&text).map_err(|e| format!("草稿里的迁移 {name} 做不成：{e}"))?;
+        c.execute("INSERT INTO _hc_migrations(name) VALUES (?1)", [name]).map_err(|e| e.to_string())?;
+    }
+    Ok(guard)
+}
+
+/// A preview's copy of a system's own data (`draft`): removed when dropped.
+pub struct Draft {
+    conn: Option<Connection>,
+    file: PathBuf,
+}
+
+impl Draft {
+    pub fn conn(&self) -> &Connection {
+        self.conn.as_ref().expect("held until dropped")
+    }
+}
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        drop(self.conn.take());
+        for f in [self.file.clone(), self.file.with_extension("db-wal"), self.file.with_extension("db-shm")] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
 /// How a script wants the answer of `sql(…)`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Want {
