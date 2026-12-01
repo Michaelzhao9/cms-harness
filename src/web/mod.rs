@@ -125,6 +125,7 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/settings/admins/{id}/reset", post(settings::reset_admin))
         .route("/admin/settings/admins/{id}/delete", post(settings::remove_admin))
         .route("/admin/settings/admins/{id}/ends", post(settings::set_admin_ends))
+        .route("/admin/settings/admins/{id}/role", post(settings::set_admin_role))
         .route("/admin/settings/appearance", post(settings::appearance))
         .route("/admin/settings/model", post(settings::save_model))
         .route("/admin/settings/model/detect", post(settings::detect_models))

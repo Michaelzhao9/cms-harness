@@ -16,7 +16,7 @@ async fn only_a_builder_of_the_whole_environment_starts_them() {
     let editor = admin_session(&app, "editor").await;
     for path in POSTS {
         let (status, _, said) = post_form(&app, path, Some(&editor), &[("version", "99.0.0"), ("confirm", "yes")]).await;
-        assert!(status == StatusCode::FORBIDDEN && said.contains("搭建者"), "{path}: {status} {said}");
+        assert!(status == StatusCode::FORBIDDEN && said.contains("管理员"), "{path}: {status} {said}");
         // The session's token is asked for, as on every form of the admin.
         let (status, _, _) = post_form(&app, path, Some(&(builder.0.clone(), "not-the-token".into())), &[("version", "99.0.0"), ("confirm", "yes")]).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");

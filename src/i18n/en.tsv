@@ -21,7 +21,7 @@
 到	Go to
 设置 → 对话用的模型	Settings → Chat model
 选一家服务、填上密钥；也可以在服务器上设置环境变量 LLM_API_KEY 后重启。	to pick a service and paste a key, or set LLM_API_KEY on the server and restart.
-请搭建者到	Ask a builder to set it up in
+请管理员到	Ask an admin to set it up in
 里配置，或者在服务器上设置环境变量 LLM_API_KEY。	, or to set LLM_API_KEY on the server.
 不用对话时，后台的其他功能照常可用。	Everything else in the admin works without the chat.
 想改哪里，直接说	Just say what to change
@@ -85,7 +85,7 @@
 邮箱	Email
 密码	Password
 登录	Sign in
-忘记密码时，请站点的搭建者在服务器上用	Forgot your password? Ask the site's builder to reset it on the server with
+忘记密码时，请站点的管理员在服务器上用	Forgot your password? Ask the site's admin to reset it on the server with
 cms-harness admin 邮箱	cms-harness admin your-email
 重置。后台不提供自助找回。	. There is no self-service reset.
 由 CMS Harness 驱动	Powered by CMS Harness
@@ -114,7 +114,7 @@ cms-harness admin 邮箱	cms-harness admin your-email
 回到网页	Back to the website
 发布前看一遍	Review before publishing
 需要	Needs the
-权限才能发布这一项，请找搭建者。	permission to publish this; ask a builder.
+权限才能发布这一项，请找管理员。	permission to publish this; ask an admin.
 没有待发布的改动。改了内容或结构之后，会在这里一起过目。	Nothing to publish. Changes to content or structure show up here for review.
 检查通过：这些改动可以一起上线。	Checks passed: these changes can go live together.
 检查没通过，现在发布会被拦下：	Checks failed; publishing now would be stopped:
@@ -234,14 +234,11 @@ GitHub 文件夹、zip 或 SKILL.md 的链接	Link to a GitHub folder, a zip or 
 修改密码	Change password
 的新密码：	's new password:
 它只显示这一次，请马上交给对方，并请他登录后自己改掉。	It is shown only this once. Pass it on now and ask them to change it after signing in.
-管理员	Admins
+管理员	Admin
 角色	Role
 （你）	(you)
 重设密码	Reset password
-新管理员的邮箱	New admin's email
 编辑：改内容和发布	Editor: edits content and publishes
-搭建者：还能改结构、管理密钥和管理员	Builder: also changes structure and manages keys and admins
-添加管理员	Add admin
 页面不存在 ·	Page not found ·
 页面不存在	Page not found
 请检查网址，或	Check the address, or
@@ -285,7 +282,7 @@ GitHub 文件夹、zip 或 SKILL.md 的链接	Link to a GitHub folder, a zip or 
 请求不是合法的 JSON：{}	The request is not valid JSON: {}
 不支持 JSON-RPC 批量请求：请一次发送一个请求。	JSON-RPC batches are not supported: send one request at a time.
 邮箱不能为空，请提供管理员邮箱。	The email cannot be empty: give the admin's email.
-未知角色「{}」，角色只能是 builder 或 editor。	Unknown role “{}”: the role must be builder or editor.
+未知角色「{}」，角色只能是 admin（管理员）或 editor（编辑）。	Unknown role “{}”: the role must be admin or editor.
 保存管理员「{}」失败：{}	Could not save admin “{}”: {}
 创建密钥「{}」失败：{}	Could not create key “{}”: {}
 密钥 {} 不存在，请检查密钥编号。	Key {} does not exist; check the key number.
@@ -634,7 +631,7 @@ zip_base64 不是有效的 base64：{}。	zip_base64 is not valid base64: {}.
 后台已经搬到 {}：请在新网址重新打开后台再提交。	The admin moved to {}: open it there and submit again.
 找不到这个页面。	Page not found.
 在域名解析里加一条，让 {} 指向这台服务器（和 {} 一样）；在反向代理里把 {} 也转给 CMS Harness（和网站同一个端口），并原样带上 Host 头。	Add a DNS record so {} points to this server (like {}); in the reverse proxy, send {} to CMS Harness too (same port as the site) and pass the Host header unchanged.
-“{}”是编辑：只有搭建者（builder）可以改网址。	“{}” is an editor: only builders can change the addresses.
+“{}”是编辑：只有管理员可以改网址。	“{}” is an editor: only admins can change the addresses.
 请选“同一个网址”或“分开网址”。	Choose “One address” or “Separate addresses”.
 “{}”不是一个网址：要形如 https://admin.example.com，不带路径。	“{}” is not an address: it must look like https://admin.example.com, with no path.
 后台的网址不能和网站一样（{}）：要分开就换一个，比如 admin. 开头的子域名。	The admin address cannot be the site's ({}): pick another, such as an admin. subdomain.
@@ -730,15 +727,13 @@ zip_base64 不是有效的 base64：{}。	zip_base64 is not valid base64: {}.
 后台修改站点说明	Site notes edited in admin
 对话用的模型由服务器的环境变量（LLM_PROVIDER、LLM_MODEL、LLM_API_KEY）设置，这里不能改：请改环境变量后重启。	The chat model comes from server variables (LLM_PROVIDER, LLM_MODEL, LLM_API_KEY) and cannot be changed here: change them and restart.
 换了接口地址：请重新填一次密钥。保存过的密钥只会发给原来的地址。	The API address changed: enter the key again. A saved key is only sent to its original address.
-至少要留一位搭建者（builder）：请先添加另一位搭建者，再删除这个账号。	At least one builder must stay: add another builder before deleting this account.
+至少要留一位管理员：请先添加另一位管理员，再删除这个账号。	At least one admin must stay: add another admin before deleting this account.
 兼容 OpenAI 的接口	OpenAI-compatible API
 读	Read
 写	Write
-搭建者，可以改结构和发布	Builder: can change structure and publish
 编辑，可以改内容和发布	Editor: can change content and publish
-搭建者	Builder
 编辑	Editor
-“{}”是编辑：只有搭建者（builder）可以改这项设置。	“{}” is an editor: only builders can change this setting.
+“{}”是编辑：只有管理员可以改这项设置。	“{}” is an editor: only admins can change this setting.
 密钥名字不能为空：写一个能认出用途的名字，比如“我的 Claude Code”。	The key needs a name that says what it is for, such as “My Claude Code”.
 密钥名字太长：最多 60 个字符。	The key name is too long: at most 60 characters.
 不认识的权限“{}”：可选 write、structure、publish（read 总是包含）。	Unknown permission “{}”: choose write, structure or publish (read is always included).
@@ -746,15 +741,12 @@ zip_base64 不是有效的 base64：{}。	zip_base64 is not valid base64: {}.
 吊销密钥“{}”？	Revoke key “{}”?
 吊销后，用这把密钥的 agent 和程序立刻失去访问，不能恢复；要再接入，得新建一把。	Agents and programs using this key lose access at once, for good; to connect again, create a new key.
 确认吊销	Revoke
-“{}”已经是管理员了：要给他新密码，请用列表里的“重设密码”。	“{}” is already an admin: use “Reset password” in the list to give a new password.
 要改自己的密码，请用上面的“修改密码”，它需要原密码。	To change your own password, use “Change password” above; it needs the current one.
-管理员 {} 不存在：请刷新页面。	Admin {} does not exist: reload the page.
 管理员 {}	Admin {}
 这是你自己的账号，删除后你会立刻退出，	This is your own account; deleting it signs you out at once, and 
-删除管理员 {}？	Delete admin {}?
 {}删除后这个账号不能再登录后台，它的登录也会马上失效。要恢复只能重新添加。	{}the account can no longer sign in and its sessions end now. To bring it back, add it again.
 只能选列出的标记颜色（yellow、blue、green、coral、purple）、对话样子（docked、floating）或语言（zh、en）。	Choose a listed marker colour (yellow, blue, green, coral, purple), chat style (docked, floating) or language (zh, en).
-“{}”是编辑：只有搭建者（builder）可以安装技能。	“{}” is an editor: only builders can install skills.
+“{}”是编辑：只有管理员可以安装技能。	“{}” is an editor: only admins can install skills.
 上传的压缩包 {}	uploaded archive {}
 请填技能的链接，或者选一个压缩包上传。	Give a skill link, or choose an archive to upload.
 删除技能“{}”？	Delete skill “{}”?
@@ -791,7 +783,7 @@ name 要是一段文字，或者 null 恢复默认。	name must be text, or null
 下载	Download
 从备份恢复	Restore from a backup
 我知道这会用备份替换现在的全部内容	I understand this replaces everything with the backup
-“{}”是编辑：只有搭建者（builder）可以备份和恢复。	“{}” is an editor: only builders can back up and restore.
+“{}”是编辑：只有管理员可以备份和恢复。	“{}” is an editor: only admins can back up and restore.
 请先选择一个备份文件（.zip）。	Choose a backup file (.zip) first.
 恢复会替换现在的全部内容：请先勾选确认。	A restore replaces everything: tick the box to confirm.
 复制数据库失败：{}	Could not copy the database: {}
@@ -812,7 +804,7 @@ Postgres 服务器的证书没有通过检查，不连接：{}	The Postgres serv
 写入“{}”失败：{}	Could not write “{}”: {}
 备份里的数据库打不开：{}	The database in the backup does not open: {}
 备份里的数据库不完整：{}	The database in the backup is incomplete: {}
-备份里没有搭建者账号，恢复后就没人能管理后台了：没有恢复。	The backup has no builder account, so nobody could run the admin after restoring: nothing was restored.
+备份里没有管理员账号，恢复后就没人能管理后台了：没有恢复。	The backup has no admin account, so nobody could run the back office after restoring: nothing was restored.
 创建上传目录失败：{}	Could not create the uploads folder: {}
 换上备份的数据库失败：{}	Could not put the backup's database in place: {}
 创建备份目录失败：{}	Could not create the backups folder: {}
@@ -1673,29 +1665,22 @@ QQ 说问得太频繁了，请过一会儿再试。	QQ says it is being asked to
 QQ 没有给出访问凭证（{}：{}）。	QQ did not give an access token ({}: {}).
 QQ 的访问凭证过期了，下一条消息会重新取。	QQ's access token has expired; the next message fetches a new one.
 QQ 没有收下这条消息（{}：{}）。	QQ did not take this message ({}: {}).
-只有最高管理员可以添加、重设、删除管理员，和决定谁管理什么。	Only the top admin can add, reset or delete admins, and decide who manages what.
 最高管理员的账号不能删除：整个环境归它管理，别的管理员也由它任命。	The top admin's account cannot be deleted: it manages the whole environment and appoints the other admins.
 最高管理员管理整个环境，不能只分给它几个端。	The top admin manages the whole environment and cannot be limited to a few surfaces.
 没有这位管理员，或者他是最高管理员：最高管理员管理整个环境，不能划范围。	There is no such admin, or it is the top admin: the top admin manages the whole environment and cannot be limited.
 保存管理范围失败：{}	Could not save what the admin manages: {}
-管理分给你的端，可以改内容和发布	Manages the surfaces given to you: can change content and publish
 没有“{}”这个端：请刷新页面再选。	There is no surface “{}”: reload the page and choose again.
-请至少勾选一个端。要让这位管理员管理全部，请选“整个环境”。	Tick at least one surface. To let this admin manage everything, choose “The whole environment”.
 请选“整个环境”，或者选“只管理选中的端”再勾选。	Choose “The whole environment”, or choose “Only the surfaces ticked” and tick them.
 删除后这个账号不能再登录后台，它的登录也会马上失效。要恢复只能重新添加。	Once deleted, the account can no longer sign in and its sessions end now. To bring it back, add it again.
 管理范围	What they manage
 整个环境	The whole environment
 只管理选中的端	Only the surfaces ticked
 管理哪些端	Which surfaces
-已保存。这位管理员下次打开页面，就按新的范围来；范围变了的话，他进行到一半的对话会结束，连着的聊天软件要重新连接。	Saved. It applies the next time this admin opens a page. If what they manage changed, a conversation they were in the middle of ends, and their chat apps need connecting again.
-你是最高管理员：别的管理员由你任命。每个人管理整个环境，还是只管理其中几个端，也由你决定。	You are the top admin: you appoint the other admins, and you decide whether each manages the whole environment or only some of its surfaces.
-只管理几个端的管理员：只看得到分给他的端，和这些端的页面用到的内容；可以改记录、发布记录；不能改页面、结构和设置；也不会知道后台里还有别的东西。	An admin who manages only some surfaces sees just those surfaces and the content their pages use; can change records and publish them; cannot change pages, structure or settings; and is not shown that anything else exists.
 最高管理员	Top admin
 管理整个环境	Manages the whole environment
 只管理	Manages only
 还没有分到端，什么也看不到	No surface given yet: sees nothing
 改管理范围	Change what they manage
-搭建者：还能改结构、密钥和设置	Builder: also changes structure, keys and settings
 这件事不在你管理的范围里：需要的话请找最高管理员。	This is outside what you manage: ask the top admin if you need it.
 没有这个页面。	There is no such page.
 没有编号为 {} 的发布申请。	There is no publish request numbered {}.
@@ -1836,7 +1821,7 @@ QQ 没有收下这条消息（{}：{}）。	QQ did not take this message ({}: {}
 把会员 #{} 挪到 {}	Move member #{} to {}
 后台把账号挪到别的端	Moved an account to another surface in the admin
 # Upgrading and going back: what the admin's handlers and a rehearsal's report say.
-升级和退回是整个环境的事：只有管理整个环境的搭建者（builder）可以做。	Upgrading and going back are the whole environment's: only a builder who manages all of it can do them.
+升级和退回是整个环境的事：只有管理整个环境的管理员可以做。	Upgrading and going back are the whole environment's: only an admin who manages all of it can do them.
 切换版本时网站会停一小会儿：请先确认。	The site stops for a moment while the version is switched: please confirm first.
 {} 的演练或切换正在进行，等它结束再试。	A rehearsal of {} or a switch to it is under way: try again when it is over.
 现在运行的就是 {}。	{} is the version that runs now.
@@ -1934,3 +1919,33 @@ versions/state.json 写不进去：{}	versions/state.json could not be written: 
 请说是哪一条记录：给它的编号（id），或它自己的页面地址（page）。	Say which record: its number (id), or the address of its own page (page).
 “{}”的值要写成文字，比如 "24px"；null 是恢复原样。现在是 {}。	The value of “{}” is written as text, such as "24px"; null puts it back. It is {} now.
 记录 {} 的内容已损坏。	Record {} is damaged.
+最高管理员，什么都可以做	Top admin: can do anything
+管理员，可以改页面、结构和内容	Admin: can change pages, structure and content
+管理员，管理分给你的端：可以改页面、结构和内容	Admin, for the surfaces given to you: can change pages, structure and content
+编辑，管理分给你的端：可以改内容和发布	Editor, for the surfaces given to you: can change content and publish
+管理员和编辑	Admins and editors
+编辑账号	Editors
+你是最高管理员：管理员和编辑都由你任命。每个人管理整个环境，还是只管理其中几个端，也由你决定。	You are the top admin: you appoint the admins and the editors, and you decide whether each manages the whole environment or only some of its surfaces.
+管理员：在自己管理的范围里改页面、结构和内容，也管理这个范围里的编辑。编辑：只改内容和发布。备份和恢复只有你能做。	An admin changes pages, structure and content in what they manage, and looks after the editors within it. An editor only changes content and publishes. Backup and restore are yours alone.
+编辑由你来添加：编辑只改内容和发布，不能改页面和结构。	You add the editors: an editor changes content and publishes, never pages or structure.
+你管理哪些端，就能把哪些端分给编辑。	You can give an editor the surfaces you manage yourself.
+已保存。他下次打开页面，就按新的范围来；范围变了的话，他进行到一半的对话会结束，连着的聊天软件要重新连接。	Saved. It applies the next time they open a page. If what they manage changed, a conversation they were in the middle of ends, and their chat apps have to be connected again.
+已保存。他下次打开页面，就按新的角色来；他进行到一半的对话会结束，连着的聊天软件要重新连接。	Saved. The new role applies the next time they open a page. A conversation they were in the middle of ends, and their chat apps have to be connected again.
+新账号的邮箱	New account's email
+新编辑的邮箱	New editor's email
+管理员：还能改页面和结构，管理编辑	Admin: also changes pages and structure, and manages editors
+添加账号	Add account
+添加编辑	Add editor
+改成管理员	Make admin
+改成编辑	Make editor
+只有最高管理员可以添加管理员，和把一个账号改成管理员或编辑。你可以添加编辑。	Only the top admin can add an admin, or turn an account into an admin or an editor. You can add editors.
+账号由管理员来管：编辑不能添加、重设或删除账号。	Accounts are managed by admins: an editor cannot add, reset or delete one.
+账号 {} 不存在：请刷新页面。	Account {} does not exist: reload the page.
+你管理的是其中几个端，不能把整个环境分给别人：请勾选你管理的端。	You manage some of the surfaces, so the whole environment is not yours to give: tick surfaces you manage.
+请至少勾选一个端。	Tick at least one surface.
+“{}”已经有账号了：要给他新密码，请用列表里的“重设密码”，列表里没有的请找最高管理员。	“{}” already has an account: use “Reset password” in the list to give a new password, or ask the top admin if they are not in your list.
+删除账号 {}？	Delete account {}?
+最高管理员的角色不能改。	The top admin's role cannot be changed.
+没有这个账号，或者它是最高管理员：最高管理员的角色不能改。	There is no such account, or it is the top admin, whose role cannot be changed.
+保存角色失败：{}	Could not save the role: {}
+“{}”是编辑：账号由管理员来管。	“{}” is an editor: accounts are managed by admins.

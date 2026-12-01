@@ -102,7 +102,7 @@ pub fn card(app: &App, conn: &crate::db::Connection, admin: i64, kind: &str) -> 
 
 /// The answer for an admin who may not change this, if `user` is one.
 fn not_builder(user: &AdminUser) -> Option<Response> {
-    (user.role != "builder").then(|| (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有搭建者（builder）可以改这项设置。", user.email)).into_response())
+    (user.role != "builder").then(|| (StatusCode::FORBIDDEN, format!("“{}”是编辑：只有管理员可以改这项设置。", user.email)).into_response())
 }
 
 /// Whether the page's script sent this (a card in the chat), which wants words back and not a page.

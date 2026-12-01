@@ -151,7 +151,7 @@ pub fn unpack(bytes: &[u8], db_path: &Path, data_dir: &Path) -> Result<Unpacked,
             .query_row("SELECT count(*) FROM admins WHERE role = 'builder'", [], |r| r.get(0))
             .map_err(|e| format!("备份里的数据库不完整：{e}"))?;
         if builders == 0 {
-            return Err("备份里没有搭建者账号，恢复后就没人能管理后台了：没有恢复。".into());
+            return Err("备份里没有管理员账号，恢复后就没人能管理后台了：没有恢复。".into());
         }
         conn.checkpoint().map_err(|e| e.to_string())?;
         Ok(())

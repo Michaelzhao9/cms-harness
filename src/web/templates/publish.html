@@ -37,7 +37,7 @@
 {% endfor -%}
 {% if it.summary %}<span class="pair">{{ it.summary|t }}</span>{% endif %}
 <span class="by">{{ it.actor|who|t }}{% if it.note %}{{ "："|t }}{{ it.note|t }}{% endif %}</span>
-{% if not it.can %}<span class="by">{{ "需要"|t }} {{ it.need|t }} {{ "权限才能发布这一项，请找搭建者。"|t }}</span>{% endif %}
+{% if not it.can %}<span class="by">{{ "需要"|t }} {{ it.need|t }} {{ "权限才能发布这一项，请找管理员。"|t }}</span>{% endif %}
 {%- if it.can %}</label>{% else %}</div>{% endif %}
 <span class="row-acts"><a class="txt" href="{{ it.href|safe }}">{{ "去看看"|t }}</a>{% if it.entry %}<button type="button" class="txt js-only" data-take-back="{{ it.entry }}">{{ "撤销这处"|t }}</button>{% endif %}</span>
 </div>

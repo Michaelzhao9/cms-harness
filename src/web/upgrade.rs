@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Extension;
 use serde_json::{json, Value};
 
-const WHOLE_ONLY: &str = "升级和退回是整个环境的事：只有管理整个环境的搭建者（builder）可以做。";
+const WHOLE_ONLY: &str = "升级和退回是整个环境的事：只有管理整个环境的管理员可以做。";
 
 fn allowed(user: &AdminUser) -> bool {
     user.role == "builder" && user.whole()

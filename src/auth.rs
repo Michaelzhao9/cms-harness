@@ -36,6 +36,18 @@ impl Actor {
     }
 }
 
+/// The role as it is kept: an admin is `builder` (its name from before the roles were called 管理员 and 编辑), an
+/// editor `editor`. `admin` is taken for an admin wherever a role is typed. `None` for anything else.
+pub fn stored_role(typed: &str) -> Option<&'static str> {
+    match typed {
+        "admin" | "builder" => Some("builder"),
+        "editor" => Some("editor"),
+        _ => None,
+    }
+}
+
+/// What a role may do: an admin everything, an editor everything but structure (templates, functions, collections,
+/// screens, a surface's settings).
 pub fn role_scopes(role: &str) -> Vec<Scope> {
     match role {
         "builder" => vec![Scope::Read, Scope::Write, Scope::Structure, Scope::Publish],
@@ -261,9 +273,9 @@ pub fn create_admin(conn: &Connection, email: &str, role: &str, password: Option
     if email.is_empty() {
         return Err("邮箱不能为空，请提供管理员邮箱。".into());
     }
-    if role_scopes(role).is_empty() {
-        return Err(format!("未知角色「{role}」，角色只能是 builder 或 editor。"));
-    }
+    let Some(role) = stored_role(role) else {
+        return Err(format!("未知角色「{role}」，角色只能是 admin（管理员）或 editor（编辑）。"));
+    };
     let password = match password {
         Some(p) => p.to_string(),
         None => {
@@ -285,14 +297,18 @@ pub fn create_admin(conn: &Connection, email: &str, role: &str, password: Option
         // And one whose admin is gone, before the next admin can be given that admin's number: a database made
         // before the row was tied to its admin has no `ON DELETE CASCADE` to do it.
         .and_then(|_| conn.execute("DELETE FROM connections WHERE admin_id NOT IN (SELECT id FROM admins)", []))
-        .and_then(|_| conn.execute("UPDATE admins SET password_hash = ?2, role = ?3 WHERE lower(email) = ?1", params![email, hash, role]))
+        // The top account is an admin whatever is asked: it may do anything, always.
+        .and_then(|_| conn.execute("UPDATE admins SET password_hash = ?2, role = CASE WHEN top = 1 THEN 'builder' ELSE ?3 END WHERE lower(email) = ?1", params![email, hash, role]))
         // The first admin there ever is made the environment: the top account. A reset changes neither that nor the
         // surfaces an admin was given.
         .and_then(|n| {
             if n > 0 {
                 Ok(n)
             } else {
-                conn.execute("INSERT INTO admins(email, password_hash, role, top) VALUES(?1, ?2, ?3, (SELECT CASE WHEN count(*) = 0 THEN 1 ELSE 0 END FROM admins))", params![email, hash, role])
+                conn.execute(
+                    "INSERT INTO admins(email, password_hash, role, top) VALUES(?1, ?2, CASE WHEN (SELECT count(*) FROM admins) = 0 THEN 'builder' ELSE ?3 END, (SELECT CASE WHEN count(*) = 0 THEN 1 ELSE 0 END FROM admins))",
+                    params![email, hash, role],
+                )
             }
         });
     saved.map_err(|e| format!("保存管理员「{email}」失败：{e}"))?;
@@ -428,6 +444,16 @@ pub fn set_ends(conn: &Connection, admin_id: i64, ends: Option<&[String]>) -> Re
     let json = ends.map(|list| serde_json::json!(list).to_string());
     match conn.execute("UPDATE admins SET ends = ?2 WHERE id = ?1 AND top = 0", params![admin_id, json]).map_err(fail)? {
         0 => Err("没有这位管理员，或者他是最高管理员：最高管理员管理整个环境，不能划范围。".into()),
+        _ => Ok(()),
+    }
+}
+
+/// Makes an account an admin or an editor (`role` as `stored_role` reads it). Never the top account's: it is an
+/// admin, always.
+pub fn set_role(conn: &Connection, admin_id: i64, role: &str) -> Result<(), String> {
+    let role = stored_role(role).ok_or_else(|| format!("未知角色「{role}」，角色只能是 admin（管理员）或 editor（编辑）。"))?;
+    match conn.execute("UPDATE admins SET role = ?2 WHERE id = ?1 AND top = 0", params![admin_id, role]).map_err(|e| format!("保存角色失败：{e}"))? {
+        0 => Err("没有这个账号，或者它是最高管理员：最高管理员的角色不能改。".into()),
         _ => Ok(()),
     }
 }
