@@ -33,7 +33,28 @@ pub fn site_texts(conn: &Connection) -> Vec<(String, String)> {
 /// one surface's files, their paths taken relative to its folder.
 pub fn site_uses(texts: &[(String, String)], name: &str) -> bool {
     let quoted = [format!("\"{name}\""), format!("'{name}'"), format!("/{name}/"), format!("/{name}\""), format!("/{name}'")];
-    texts.iter().any(|(path, text)| path.starts_with(&format!("{name}/")) || quoted.iter().any(|q| text.contains(q.as_str())))
+    texts.iter().any(|(path, text)| path.starts_with(&format!("{name}/")) || { let text = besides_our_own(text); quoted.iter().any(|q| text.contains(q.as_str())) })
+}
+
+/// The harness's own addresses a page may call or link to: the accounts' API, the built-in account pages, its own
+/// files. Naming one is not using a collection that carries the same word: a page that signs people in at
+/// `/api/v1/members/login` says nothing of a collection called `members`, nor of one called `login`. (The content
+/// API is not among them: `/api/v1/content/news` does read `news`.)
+const OUR_OWN: [&str; 3] = ["/api/v1/members", "/account/", "/_hc/"];
+
+/// A file's text without the harness's own addresses in it, each taken out whole, to the end of its path.
+fn besides_our_own(text: &str) -> std::borrow::Cow<'_, str> {
+    if !OUR_OWN.iter().any(|own| text.contains(own)) {
+        return text.into();
+    }
+    let (mut out, mut rest) = (String::with_capacity(text.len()), text);
+    while let Some((at, own)) = OUR_OWN.iter().filter_map(|own| rest.find(own).map(|at| (at, own))).min_by_key(|(at, _)| *at) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + own.len()..];
+        rest = &after[after.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.'))).unwrap_or(after.len())..];
+    }
+    out.push_str(rest);
+    out.into()
 }
 
 /// Every surface there is, drafted or live, by name; the site itself is not among them (its name is empty).
@@ -218,6 +239,25 @@ mod tests {
         assert_eq!(surface_of(&all, "teacher"), "");
         assert_eq!(surface_of(&all, "index.html"), "");
         assert_eq!((inside("teacher", "teacher/index.html"), inside("", "index.html")), ("index.html", "index.html"));
+    }
+
+    #[test]
+    fn calling_the_harness_own_addresses_is_not_using_a_collection() {
+        let files = |text: &str| vec![("app.js".to_string(), text.to_string())];
+        // A page that signs people in, on a site that also has a collection called `members` (a band's players):
+        // the sign-in is not a use of it, nor of a collection called `login`.
+        let door = files("await fetch('/api/v1/members/login', { method: 'POST' }); fetch(\"/api/v1/members/logout\")");
+        assert!(!site_uses(&door, "members"));
+        assert!(!site_uses(&door, "login") && !site_uses(&door, "logout"));
+        // The built-in account pages and the harness's own files, likewise.
+        let links = files("<a href=\"/account/login\">登录</a> <script src='/_hc/members'></script>");
+        assert!(!site_uses(&links, "login") && !site_uses(&links, "account") && !site_uses(&links, "members"));
+        // What does use a collection still does: its name, a link to its pages, the content API, also beside a
+        // call of the harness's own.
+        assert!(site_uses(&files("{% for m in collection(\"members\") %}"), "members"));
+        assert!(site_uses(&files("<a href=\"/members/li-lei\">"), "members"));
+        assert!(site_uses(&files("fetch('/api/v1/content/members')"), "members"));
+        assert!(site_uses(&files("fetch('/api/v1/members/me'); location = '/members/'"), "members"));
     }
 
     #[test]

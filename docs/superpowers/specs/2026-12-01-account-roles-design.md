@@ -103,6 +103,11 @@ they are called:
 - An approval step before an editor's publish (decided: editors publish).
 - Anything about a surface's own accounts.
 - More roles, or rights picked one by one.
+- A wall around each account's AI assistant. The owner raised it the same day ("每一个人的 AI 助理都应该根据账号做完全的
+  隔离 想碰都碰不到") and then set it aside ("这个就暂时先不用管了"). What is true today, for when it comes back: a
+  conversation is one per login and nobody else's; the AI has the person's own rights and reach; the AI's notes
+  are one set for the whole environment; and an admin's AI, like the admin, can write a template that reads any
+  collection.
 
 ## Tests
 
