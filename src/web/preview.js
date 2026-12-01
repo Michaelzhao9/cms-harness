@@ -82,92 +82,132 @@
     const box = r.getBoundingClientRect();
     return box.width || box.height ? box : el.getBoundingClientRect();
   };
-  const place = (node, box, pad) => {
-    node.style.left = (box.left - pad) + "px";
-    node.style.top = (box.top - pad) + "px";
-    node.style.width = (box.width + pad * 2) + "px";
-    node.style.height = (box.height + pad * 2) + "px";
+  // The overlay's boxes are made once and kept: a draw moves them, and makes or takes away only what came or
+  // went. A box is moved by transform, which costs the page no layout, and its size is written only when it
+  // changed. So a drag or a scroll with something selected rebuilds nothing, and a ring can fade to its active look.
+  const make = (cls) => {
+    const node = document.createElement("div");
+    node.className = cls;
+    node.hidden = true;
+    return overlay.appendChild(node);
   };
+  const put = (node, x, y, w, h) => {
+    const at = `translate3d(${x}px, ${y}px, 0)`;
+    if (node.hcAt !== at) { node.hcAt = at; node.style.transform = at; }
+    const size = w == null ? "" : w + " " + h;
+    if (size && node.hcSize !== size) { node.hcSize = size; node.style.width = w + "px"; node.style.height = h + "px"; }
+    node.hidden = false;
+  };
+  // As many boxes of one kind as there are things to outline.
+  const fit = (pool, n, cls) => {
+    while (pool.length < n) pool.push(make(cls));
+    while (pool.length > n) pool.pop().remove();
+  };
+  const rings = new Map(); // a marked element -> its ring and its dot (two elements can carry one change number)
+  const hoverBox = make("hc-hover");
+  const sames = []; // boxes for the other elements from the selected one's template line
+  const selBox = make("hc-sel");
+  const SPOTS = [[0, 0], [.5, 0], [1, 0], [0, .5], [1, .5], [0, 1], [.5, 1], [1, 1]];
+  const handles = SPOTS.map(([x, y]) => {
+    const h = make("hc-handle");
+    h.dataset.dir = (y === 0 ? "n" : y === 1 ? "s" : "") + (x === 0 ? "w" : x === 1 ? "e" : "");
+    return h;
+  });
+  const sizeTag = make("hc-size");
+  const guideX = make("hc-guide v"), guideY = make("hc-guide h");
+  const pickedBoxes = [];
+  let drawn = false; // something is outlined now
 
   const draw = () => {
     const list = marks();
+    const hov = picking && hovered ? hovered : null;
+    const on = sel && sel.isConnected ? sel : null;
     // A page that moves by itself (an animation, a ticker) brings us here every frame: with nothing to outline
     // and nothing outlined, that is all that happens.
-    if (!list.length && !overlay.firstChild && !(picking && hovered) && !(sel && sel.isConnected) && !guides.length && !picked.length) return;
-    overlay.textContent = "";
-    for (const el of list) {
+    if (!list.length && !drawn && !hov && !on && !guides.length && !picked.length) return;
+
+    // Everything is measured first and written after: a write between two measurements makes the browser lay
+    // the page out again for the second.
+    const markRects = list.map(rectOf);
+    const hovRect = hov && hov.getBoundingClientRect();
+    // While it is dragged, the selected element's template line is the list found when the drag began.
+    const others = on ? (drag && drag.el === on ? drag.same : Array.from(sameAs(on))).filter((el) => el !== on) : [];
+    const otherRects = others.map((el) => el.getBoundingClientRect());
+    const b = on && on.getBoundingClientRect();
+    const pickedRects = picked.map((el) => el.getBoundingClientRect());
+
+    const live = new Set();
+    list.forEach((el, i) => {
+      const box = markRects[i];
+      if (!box.width && !box.height) return;
+      live.add(el);
+      let m = rings.get(el);
+      if (!m) rings.set(el, (m = { ring: make("hc-box"), tip: make("hc-dot") }));
       const n = Number(el.dataset.hcChange);
       const active = n === selected || n === pointed;
-      const box = rectOf(el);
-      if (!box.width && !box.height) continue;
-      const ring = document.createElement("div");
-      ring.className = "hc-box" + (active ? " active" : "");
-      place(ring, box, 2);
-      overlay.appendChild(ring);
-      const tip = document.createElement("div");
-      tip.className = active ? "hc-pin" : "hc-dot";
-      if (active) tip.textContent = String(n);
-      tip.style.left = (box.left - 2) + "px";
-      tip.style.top = (box.top - 2) + "px";
-      overlay.appendChild(tip);
+      m.ring.classList.toggle("active", active);
+      put(m.ring, box.left - 2, box.top - 2, box.width + 4, box.height + 4);
+      const cls = active ? "hc-pin" : "hc-dot", text = active ? String(n) : "";
+      if (m.tip.className !== cls) m.tip.className = cls;
+      if (m.tip.textContent !== text) m.tip.textContent = text;
+      put(m.tip, box.left - 2, box.top - 2);
+    });
+    for (const [el, m] of rings) {
+      if (live.has(el)) continue;
+      m.ring.remove();
+      m.tip.remove();
+      rings.delete(el);
     }
-    if (picking && hovered) {
-      const h = document.createElement("div");
-      h.className = "hc-hover";
-      place(h, hovered.getBoundingClientRect(), 0);
-      overlay.appendChild(h);
-    }
-    if (sel && sel.isConnected) {
-      for (const el of document.querySelectorAll(`[data-hc-src="${CSS.escape(sel.dataset.hcSrc)}"]`)) {
-        if (el === sel) continue;
-        const o = document.createElement("div");
-        o.className = "hc-same";
-        place(o, el.getBoundingClientRect(), 0);
-        overlay.appendChild(o);
-      }
-      const b = sel.getBoundingClientRect();
-      const box = document.createElement("div");
-      box.className = "hc-sel" + (sharedSel ? " shared" : "");
+
+    if (hov) put(hoverBox, hovRect.left, hovRect.top, hovRect.width, hovRect.height);
+    else hoverBox.hidden = true;
+
+    fit(sames, others.length, "hc-same");
+    otherRects.forEach((r, i) => put(sames[i], r.left, r.top, r.width, r.height));
+
+    // A text being edited keeps its box and loses the handles and the size.
+    const grips = !!on && !editing;
+    if (on) {
+      selBox.classList.toggle("shared", sharedSel);
       overlay.classList.toggle("hc-shared", sharedSel);
-      place(box, b, 3);
-      overlay.appendChild(box);
-      if (!editing) {
-        for (const [x, y] of [[0, 0], [.5, 0], [1, 0], [0, .5], [1, .5], [0, 1], [.5, 1], [1, 1]]) {
-          const h = document.createElement("div");
-          h.className = "hc-handle";
-          h.dataset.dir = (y === 0 ? "n" : y === 1 ? "s" : "") + (x === 0 ? "w" : x === 1 ? "e" : "");
-          h.style.left = (b.left - 3 + (b.width + 6) * x) + "px";
-          h.style.top = (b.top - 3 + (b.height + 6) * y) + "px";
-          overlay.appendChild(h);
-        }
-        const size = document.createElement("div");
-        size.className = "hc-size";
-        size.textContent = Math.round(b.width) + " × " + Math.round(b.height);
-        size.style.left = (b.left + b.width / 2) + "px";
-        size.style.top = (b.bottom + 12) + "px";
-        overlay.appendChild(size);
-      }
-      reportRect();
-    }
-    for (const g of guides) {
-      const line = document.createElement("div");
-      line.className = "hc-guide";
-      if (g.x != null) Object.assign(line.style, { left: g.x + "px", top: "0px", width: "1px", height: "100%" });
-      else Object.assign(line.style, { left: "0px", top: g.y + "px", width: "100%", height: "1px" });
-      overlay.appendChild(line);
-    }
-    for (const el of picked) {
-      const p = document.createElement("div");
-      p.className = "hc-picked";
-      place(p, el.getBoundingClientRect(), 0);
-      overlay.appendChild(p);
-    }
+      put(selBox, b.left - 3, b.top - 3, b.width + 6, b.height + 6);
+    } else selBox.hidden = true;
+    handles.forEach((h, i) => {
+      if (grips) put(h, b.left - 3 + (b.width + 6) * SPOTS[i][0], b.top - 3 + (b.height + 6) * SPOTS[i][1]);
+      else h.hidden = true;
+    });
+    if (grips) {
+      const text = Math.round(b.width) + " × " + Math.round(b.height);
+      if (sizeTag.textContent !== text) sizeTag.textContent = text;
+      put(sizeTag, b.left + b.width / 2, b.bottom + 12);
+    } else sizeTag.hidden = true;
+
+    const gx = guides.find((g) => g.x != null), gy = guides.find((g) => g.y != null);
+    if (gx) put(guideX, gx.x, 0);
+    else guideX.hidden = true;
+    if (gy) put(guideY, 0, gy.y);
+    else guideY.hidden = true;
+
+    fit(pickedBoxes, picked.length, "hc-picked");
+    pickedRects.forEach((r, i) => put(pickedBoxes[i], r.left, r.top, r.width, r.height));
+
+    drawn = live.size > 0 || !!hov || !!on || guides.length > 0 || picked.length > 0;
+    if (on) reportRect(b);
   };
   let queued = false;
-  const redraw = () => {
+  let recheck = false; // something other than the scroll position changed since the checks last ran
+  // One draw per frame, however often it is asked. `quiet` is `true` only from the scroll listener: the page only
+  // scrolled, so what the checks measure is as it was and they are not run again for it.
+  const redraw = (quiet) => {
+    if (quiet !== true) recheck = true;
     if (queued) return;
     queued = true;
-    requestAnimationFrame(() => { queued = false; draw(); checkSoon(); });
+    requestAnimationFrame(() => {
+      queued = false;
+      applyDrag();
+      draw();
+      if (recheck) { recheck = false; checkSoon(); }
+    });
   };
 
   const activate = (n, scroll) => {
@@ -251,11 +291,11 @@
     return { x: b.left, y: b.top, w: b.width, h: b.height };
   };
   let lastRect = "";
-  function reportRect() {
+  // `b` is the selection's box as draw() has just measured it: it is not measured a second time.
+  function reportRect(b) {
     if (!sel) return;
-    const r = rectOfSel();
-    const key = [r.x, r.y, r.w, r.h].map(Math.round).join(",");
-    if (key !== lastRect) { lastRect = key; send({ type: "hc:rect", rect: r }); }
+    const key = [b.left, b.top, b.width, b.height].map(Math.round).join(",");
+    if (key !== lastRect) { lastRect = key; send({ type: "hc:rect", rect: { x: b.left, y: b.top, w: b.width, h: b.height } }); }
   }
   function select(el, menu) {
     if (editing && editing !== el) finishEdit(true);
@@ -369,14 +409,58 @@
   }, true);
   // Dragging moves an element (translate), a handle resizes it (width/height). Both apply at once to every
   // element from the same template line; the admin saves them for the width being looked at.
-  let drag = null; // {kind: "move"|"size", el, x0, y0, t0, w0, h0, dir, rect0, lines}
+  let drag = null; // {kind: "move"|"size", el, same, was, at, x0, y0, t0, w0, h0, dir, rect0, lines}
   let guides = [];
   const sameAs = (el) => document.querySelectorAll(`[data-hc-src="${CSS.escape(el.dataset.hcSrc)}"]`);
   const getT = (el) => {
     const t = (el.style.translate || getComputedStyle(el).translate || "none").split(" ").map(parseFloat);
     return [t[0] || 0, t[1] || 0];
   };
-  const setProp = (el, prop, v) => { for (const e of sameAs(el)) e.style.setProperty(prop, v, "important"); };
+  const setAll = (els, prop, v) => { for (const e of els) e.style.setProperty(prop, v, "important"); };
+  const setProp = (el, prop, v) => setAll(sameAs(el), prop, v);
+  // What a drag writes into an element's own style, and what stood there before it began (value and priority):
+  // a gesture that is called off puts exactly that back, and takes off what was not there.
+  const DRAGGED = ["translate", "width", "height", "max-width", "box-sizing"];
+  const inlineOf = (els) => els.map((e) => DRAGGED.map((p) => [e.style.getPropertyValue(p), e.style.getPropertyPriority(p)]));
+  const restore = (els, was) => els.forEach((e, i) => DRAGGED.forEach((p, k) => {
+    if (was[i][k][0]) e.style.setProperty(p, was[i][k][0], was[i][k][1]);
+    else e.style.removeProperty(p);
+  }));
+  // The pointer may report several times between two frames: only where it is when the frame is drawn is
+  // written, once, to the elements found when the drag began (redraw runs this before it draws).
+  function applyDrag() {
+    const d = drag;
+    if (!d || !d.at) return;
+    const { x, y, alt } = d.at;
+    d.at = null;
+    let dx = x - d.x0, dy = y - d.y0;
+    if (d.kind === "move") {
+      const r = d.rect0;
+      // Alt turns snapping off.
+      const sx = alt ? null : nearest([r.left + dx, r.left + r.width / 2 + dx, r.right + dx], d.lines.xs);
+      const sy = alt ? null : nearest([r.top + dy, r.top + r.height / 2 + dy, r.bottom + dy], d.lines.ys);
+      if (sx) dx += sx.d;
+      if (sy) dy += sy.d;
+      guides = [sx && { x: sx.at }, sy && { y: sy.at }].filter(Boolean);
+      setAll(d.same, "translate", `${Math.round(d.t0[0] + dx)}px ${Math.round(d.t0[1] + dy)}px`);
+    } else {
+      const dir = d.dir;
+      const w = dir.includes("e") ? d.w0 + dx : dir.includes("w") ? d.w0 - dx : null;
+      const h = dir.includes("s") ? d.h0 + dy : dir.includes("n") ? d.h0 - dy : null;
+      // Said once for the whole drag: these two do not change from frame to frame.
+      if (!d.began) {
+        d.began = true;
+        setAll(d.same, "box-sizing", "border-box");
+        if (w != null) setAll(d.same, "max-width", "none");
+      }
+      if (w != null) { d.w = Math.max(8, Math.round(w)); setAll(d.same, "width", d.w + "px"); }
+      if (h != null) { d.h = Math.max(8, Math.round(h)); setAll(d.same, "height", d.h + "px"); }
+      // Pulling a left or top handle keeps the opposite edge where it was.
+      const tx = d.t0[0] + (dir.includes("w") && d.w ? d.w0 - d.w : 0);
+      const ty = d.t0[1] + (dir.includes("n") && d.h ? d.h0 - d.h : 0);
+      if (tx !== d.t0[0] || ty !== d.t0[1]) setAll(d.same, "translate", `${Math.round(tx)}px ${Math.round(ty)}px`);
+    }
+  }
   const SNAP = 6;
   function snapLines(el) {
     const xs = [], ys = [];
@@ -406,7 +490,8 @@
     if (handle && sel) {
       e.preventDefault();
       const b = sel.getBoundingClientRect();
-      drag = { kind: "size", el: sel, dir: handle.dataset.dir, x0: e.clientX, y0: e.clientY, t0: getT(sel), w0: b.width, h0: b.height };
+      const same = Array.from(sameAs(sel));
+      drag = { kind: "size", el: sel, same, was: inlineOf(same), dir: handle.dataset.dir, x0: e.clientX, y0: e.clientY, t0: getT(sel), w0: b.width, h0: b.height };
       return;
     }
     if (inControl(e.target)) return;
@@ -416,39 +501,22 @@
     if (press && !drag && press.el && Math.hypot(e.clientX - press.x, e.clientY - press.y) > MOVE) {
       const el = press.el;
       select(el);
-      drag = { kind: "move", el, x0: press.x, y0: press.y, t0: getT(el), rect0: el.getBoundingClientRect(), lines: snapLines(el) };
+      const same = Array.from(sameAs(el));
+      drag = { kind: "move", el, same, was: inlineOf(same), x0: press.x, y0: press.y, t0: getT(el), rect0: el.getBoundingClientRect(), lines: snapLines(el) };
       document.documentElement.classList.add("hc-dragging");
     }
     if (!drag) return;
     e.preventDefault();
-    let dx = e.clientX - drag.x0, dy = e.clientY - drag.y0;
-    if (drag.kind === "move") {
-      const r = drag.rect0;
-      // Alt turns snapping off.
-      const sx = e.altKey ? null : nearest([r.left + dx, r.left + r.width / 2 + dx, r.right + dx], drag.lines.xs);
-      const sy = e.altKey ? null : nearest([r.top + dy, r.top + r.height / 2 + dy, r.bottom + dy], drag.lines.ys);
-      if (sx) dx += sx.d;
-      if (sy) dy += sy.d;
-      guides = [sx && { x: sx.at }, sy && { y: sy.at }].filter(Boolean);
-      setProp(drag.el, "translate", `${Math.round(drag.t0[0] + dx)}px ${Math.round(drag.t0[1] + dy)}px`);
-    } else {
-      const d = drag.dir;
-      const w = d.includes("e") ? drag.w0 + dx : d.includes("w") ? drag.w0 - dx : null;
-      const h = d.includes("s") ? drag.h0 + dy : d.includes("n") ? drag.h0 - dy : null;
-      setProp(drag.el, "box-sizing", "border-box");
-      if (w != null) { drag.w = Math.max(8, Math.round(w)); setProp(drag.el, "width", drag.w + "px"); setProp(drag.el, "max-width", "none"); }
-      if (h != null) { drag.h = Math.max(8, Math.round(h)); setProp(drag.el, "height", drag.h + "px"); }
-      // Pulling a left or top handle keeps the opposite edge where it was.
-      const tx = drag.t0[0] + (d.includes("w") && drag.w ? drag.w0 - drag.w : 0);
-      const ty = drag.t0[1] + (d.includes("n") && drag.h ? drag.h0 - drag.h : 0);
-      if (tx !== drag.t0[0] || ty !== drag.t0[1]) setProp(drag.el, "translate", `${Math.round(tx)}px ${Math.round(ty)}px`);
-    }
+    // Where the pointer is now; the next frame moves the element there (applyDrag).
+    drag.at = { x: e.clientX, y: e.clientY, alt: e.altKey };
     redraw();
   }, true);
   document.addEventListener("pointerup", () => {
     const p = press;
     press = null;
     if (drag) {
+      // The last place the pointer reported is where the element is left.
+      applyDrag();
       const d = drag;
       drag = null;
       guides = [];
@@ -466,12 +534,8 @@
   }, true);
   // A gesture the browser takes over (scrolling, a system gesture) ends ours without a save.
   document.addEventListener("pointercancel", () => {
-    // Back to where it was when the gesture began.
-    if (drag) {
-      setProp(drag.el, "translate", `${drag.t0[0]}px ${drag.t0[1]}px`);
-      if (drag.kind === "size" && drag.w != null) setProp(drag.el, "width", drag.w0 + "px");
-      if (drag.kind === "size" && drag.h != null) setProp(drag.el, "height", drag.h0 + "px");
-    }
+    // Back to exactly what it was when the gesture began.
+    if (drag) restore(drag.same, drag.was);
     press = null;
     drag = null;
     guides = [];
@@ -653,7 +717,7 @@
 
   const start = () => {
     document.documentElement.appendChild(overlay);
-    window.addEventListener("scroll", redraw, true);
+    window.addEventListener("scroll", () => redraw(true), true);
     window.addEventListener("resize", redraw);
     if (document.body) new MutationObserver(redraw).observe(document.body, { childList: true, subtree: true, characterData: true });
     if (window.ResizeObserver) new ResizeObserver(redraw).observe(document.documentElement);

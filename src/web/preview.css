@@ -1,8 +1,22 @@
 /* cms-harness preview: change markers drawn over the page. Loaded only by preview pages. */
 :root { --mark: #f5b700; }
 #hc-overlay { position: fixed; inset: 0; pointer-events: none; z-index: 2147483647; }
+/* The boxes are made once and moved by transform from the overlay's corner (preview.js, `put`). A site's own
+   `* { transition: … }` must not make them trail behind what they outline. They are drawn in this order
+   whatever order they were made in: rings, their dots, the hover box, the template's other boxes, the
+   selection, its handles and size, the guides, what was picked. */
+#hc-overlay > * { left: 0; top: 0; transition: none; animation: none; }
+#hc-overlay > [hidden] { display: none !important; }
+#hc-overlay :is(.hc-dot, .hc-pin) { z-index: 1; }
+#hc-overlay .hc-hover { z-index: 2; }
+#hc-overlay .hc-same { z-index: 3; }
+#hc-overlay .hc-sel { z-index: 4; }
+#hc-overlay .hc-handle { z-index: 5; }
+#hc-overlay .hc-size { z-index: 6; }
+#hc-overlay .hc-guide { z-index: 7; }
+#hc-overlay .hc-picked { z-index: 8; }
 #hc-overlay .hc-box { position: absolute; border-radius: 4px; box-shadow: 0 0 0 1px var(--mark); opacity: .35;
-  transition: opacity .12s ease, box-shadow .12s ease; }
+  transition: opacity .14s ease, box-shadow .14s ease; } /* .14s is the admin's --fast: its hover pace */
 #hc-overlay .hc-dot { position: absolute; width: 8px; height: 8px; margin: -4px 0 0 -4px; border-radius: 50%;
   background: var(--mark); box-shadow: 0 0 0 2px #fff; }
 #hc-overlay .hc-box.active { opacity: 1;
@@ -18,7 +32,7 @@ html.hc-picking, html.hc-picking * { cursor: crosshair !important; }
 #hc-overlay .hc-same { position: absolute; box-shadow: 0 0 0 1px rgba(10, 108, 255, .45); }
 #hc-overlay .hc-handle { position: absolute; width: 8px; height: 8px; margin: -4px 0 0 -4px; box-sizing: border-box;
   border: 1.5px solid #0a6cff; border-radius: 2px; background: #fff; }
-#hc-overlay .hc-size { position: absolute; padding: 3px 7px; border-radius: 5px; background: #0a6cff; color: #fff; transform: translateX(-50%);
+#hc-overlay .hc-size { position: absolute; padding: 3px 7px; border-radius: 5px; background: #0a6cff; color: #fff; translate: -50% 0;
   font: 600 11px/1.2 -apple-system, BlinkMacSystemFont, sans-serif; font-variant-numeric: tabular-nums; white-space: nowrap; }
 [data-hc-editing] { outline: 1.5px solid #0a6cff !important; outline-offset: 2px; cursor: text !important; }
 #hc-overlay .hc-handle { pointer-events: auto; cursor: nwse-resize; }
@@ -26,6 +40,8 @@ html.hc-picking, html.hc-picking * { cursor: crosshair !important; }
 #hc-overlay .hc-handle[data-dir="n"], #hc-overlay .hc-handle[data-dir="s"] { cursor: ns-resize; }
 #hc-overlay .hc-handle[data-dir="e"], #hc-overlay .hc-handle[data-dir="w"] { cursor: ew-resize; }
 #hc-overlay .hc-guide { position: absolute; background: #ff2d78; }
+#hc-overlay .hc-guide.v { width: 1px; height: 100%; }
+#hc-overlay .hc-guide.h { width: 100%; height: 1px; }
 html.hc-dragging, html.hc-dragging * { user-select: none !important; cursor: grabbing !important; }
 html.hc-tool, html.hc-tool * { cursor: crosshair !important; }
 #hc-overlay .hc-sel.shared { box-shadow: 0 0 0 1.5px #7c5cff; }
