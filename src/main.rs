@@ -422,6 +422,8 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
         tokio::spawn(cms_harness::routines::run(app.clone()));
         // The machine and the surfaces' names, for the page that shows what the server is doing.
         tokio::spawn(cms_harness::ops::run(app.clone()));
+        // Releases: the download sources are asked once a day which one is the newest.
+        tokio::spawn(cms_harness::release::run(app.clone()));
         cms_harness::channels::link::start_all(&app);
         let tls = match cms_harness::tls::Settings::from_env() {
             Ok(t) => t,

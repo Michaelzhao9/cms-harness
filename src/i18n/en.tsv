@@ -1192,6 +1192,19 @@ Bark、ntfy（ntfy.sh）、Server酱、PushPlus：填它们给你的推送地址
 收回	Take back
 等你同意的发布申请	Publish requests waiting for you
 例行任务没做成	A routine did not get done
+有新版本	A new version is available
+这个平台不能在后台升级，请手动替换程序。	This platform cannot be upgraded from the admin. Replace the program by hand.
+下载源现在都连不上，或者上面还没有签过名的版本。过一会儿再试，或者上传升级包。	Neither download source can be reached right now, or neither has a signed release yet. Try again later, or upload an upgrade package.
+最新的版本是 {}，不比现在运行的 {} 新。	The newest version is {}, which is not newer than {}, the one running.
+这个版本没有 {} 的程序。	This version has no program for {}.
+升级包没有下载成功。{}	The upgrade package could not be downloaded. {}
+从 {} 下载：{} 从 {} 下载：{}	From {}: {} From {}: {}
+从 {} 下载：{}	From {}: {}
+回答是 {}。	The answer was {}.
+没有连上，或者中途断了（{}）。	It could not be reached, or the connection broke off ({}).
+文件比版本说明里写的大得多，没有读完。	The file is far larger than the release notes say, and was not read to the end.
+升级包里的版本说明和下载源给出的不是同一份。	The release notes inside the package are not the ones the source gave.
+回答读不懂。	The answer could not be read.
 例行任务	Routines
 做完直接发布	Publishes directly when done
 做完等你同意	Waits for your yes when done

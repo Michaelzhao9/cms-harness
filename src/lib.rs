@@ -30,6 +30,7 @@ pub mod members;
 pub mod ops;
 pub mod pages;
 pub mod reach;
+pub mod release;
 pub mod access;
 pub mod backup;
 pub mod cache;
