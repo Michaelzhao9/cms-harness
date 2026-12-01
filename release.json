@@ -1,7 +1,7 @@
 {
-  "version": "0.6.0",
+  "version": "0.6.1",
   "security": false,
-  "back_to": "0.6.0",
+  "back_to": "0.6.1",
   "notes": {
     "zh": "后台可以一键升级和退回；每个端有自己的账号；后台界面整体打磨。",
     "en": "One-press upgrade and going back from the admin; each surface has its own accounts; a polished admin."
