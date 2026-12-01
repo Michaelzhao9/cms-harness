@@ -31,3 +31,6 @@ html.hc-tool, html.hc-tool * { cursor: crosshair !important; }
 #hc-overlay .hc-sel.shared { box-shadow: 0 0 0 1.5px #7c5cff; }
 #hc-overlay.hc-shared .hc-handle { border-color: #7c5cff; }
 #hc-overlay.hc-shared .hc-size { background: #7c5cff; }
+/* A place that shows a record's text and has none yet: the field's name, so a person sees where to write. */
+[data-hc-empty] { min-height: 1.4em; }
+[data-hc-empty]::before { content: attr(data-hc-hint); opacity: .38; }

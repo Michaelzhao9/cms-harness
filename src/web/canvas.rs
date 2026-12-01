@@ -8,6 +8,7 @@ use super::content::{blocking, internal, Out};
 use super::session::{self, AdminUser};
 use crate::changes::{self, Target};
 use crate::db::Connection;
+use crate::schema::{CollectionDef, FieldDef, FieldType};
 use crate::site::{self, Mode};
 use crate::{canvas, hand, Shared};
 use axum::extract::{Path, State};
@@ -21,6 +22,8 @@ const NOTE: &str = "在画板上手动调整";
 const UNDO_NOTE: &str = "撤销改动";
 const REDO_NOTE: &str = "重做撤销的改动";
 const PAGE_NOTE: &str = "手动新建网页";
+const RECORD_NOTE: &str = "在预览里新建";
+const TYPED_NOTE: &str = "在页面上直接写";
 
 /// Steps of one action (a drag, a preset's five properties) arrive one by one: within this many seconds they
 /// are one entry.
@@ -62,6 +65,10 @@ pub struct TextForm {
     /// The text's pieces, as JSON, when it holds bold, links and the like (`canvas::set_pieces`).
     #[serde(default)]
     pieces: String,
+    /// `<record>:<field>`, when the element said it shows that field of that record and nothing else
+    /// (`data-hc-field`): the text is that field's new value.
+    #[serde(default)]
+    field: String,
 }
 
 fn bad(msg: impl Into<String>) -> Out {
@@ -72,6 +79,11 @@ fn bad(msg: impl Into<String>) -> Out {
 /// `expect` is the tag name the admin saw (empty: not checked): when the file changed meanwhile and another
 /// element now sits there, nothing is edited.
 fn element(conn: &Connection, src: &str, expect: &str) -> Result<(String, String, canvas::Tag), Out> {
+    // ponytail: of an element in a record's rich text only the words change so far (`typed_element`); its style,
+    // its place and the pen come with the record's own layout.
+    if canvas::parse_record_src(src).is_some() {
+        return Err(bad("正文里的这个元素现在只能点两下改文字；拖动、缩放、样式和画笔还没有接到正文里。"));
+    }
     let (path, n) = canvas::parse_src(src).ok_or_else(|| bad("不认识这个元素：请刷新预览再选。"))?;
     let source = site::file(conn, Mode::Preview, path).map_err(internal)?.ok_or_else(|| bad("这个元素所在的文件已经不在了：请刷新预览。"))?;
     let tag = canvas::tags(&source).into_iter().nth(n - 1).ok_or_else(|| bad("这个元素已经不在文件里了：请刷新预览。"))?;
@@ -265,6 +277,13 @@ pub async fn style(State(app): State<Shared>, Extension(user): Extension<AdminUs
 pub async fn text(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Form(f): Form<TextForm>) -> Response {
     blocking(move || {
         session::check_csrf(&user, &f.csrf).map_err(|s| Out::Fail(s, "表单已失效，请刷新页面后再试。".into()))?;
+        // A text the preview traced to its record: written there, whatever the page around it is.
+        if !f.field.is_empty() {
+            return typed_field(&app, &user, &f.field, &f.text);
+        }
+        if let Some(at) = canvas::parse_record_src(&f.src) {
+            return typed_element(&app, &user, at, &f);
+        }
         let conn = app.conn();
         let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
         let written = match serde_json::from_str::<Vec<String>>(&f.pieces) {
@@ -323,7 +342,6 @@ fn from_record(app: &crate::App, user: &AdminUser, was: &str, text: &str) -> Res
         .prepare(&sql)
         .and_then(|mut q| q.query_map([&like], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|rows| rows.flatten().collect()))
         .map_err(|e| e.to_string())?;
-    use crate::schema::FieldType;
     // A field that is the text, or else (a paragraph of a long text, of a rich text) holds it once: its new value.
     let (mut whole, mut part): (Vec<_>, Vec<_>) = (vec![], vec![]);
     for (id, collection, doc) in rows {
@@ -337,7 +355,6 @@ fn from_record(app: &crate::App, user: &AdminUser, was: &str, text: &str) -> Res
                 continue;
             }
             // Rich text is HTML: the words are there as HTML writes them.
-            let html = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
             let (needle, new) = match f.kind {
                 FieldType::Richtext => (html(was), html(text)),
                 _ => (was.to_string(), text.to_string()),
@@ -365,6 +382,137 @@ fn from_record(app: &crate::App, user: &AdminUser, was: &str, text: &str) -> Res
     let what = json!({ "kind": "record", "label": format!("{collection} · {title}"), "new": text.chars().take(200).collect::<String>() });
     let entry = hand::record(&conn, &user.actor(), before, &what)?;
     done(&conn, json!({ "reload": true, "entry": entry, "record": { "id": id, "collection": collection, "field": title } })).map_err(|_| "".to_string())
+}
+
+/// Words as HTML writes them.
+fn html(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// A record as its draft has it (its live copy when nothing waits), with its collection's definition.
+struct Written {
+    id: i64,
+    def: CollectionDef,
+    doc: Value,
+}
+
+/// Record `id`, to be written on a page. None when it is not there or waits to be deleted.
+fn record_doc(conn: &Connection, id: i64) -> Option<Written> {
+    let (collection, doc): (String, Option<String>) =
+        conn.query_row("SELECT collection, coalesce(draft, published) FROM records WHERE id = ?1 AND draft_deleted = 0", [id], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
+    Some(Written { id, def: changes::effective_def(conn, &collection).ok()?, doc: serde_json::from_str(&doc?).ok()? })
+}
+
+/// Writes `value` into one field of a record: a draft, and a hand edit like any other, on the line of operations. `update_record` checks it as it checks every write (who may, what the field
+/// takes; rich text is cleaned there). A record that has never been live takes its address from its title while
+/// it is being written: the answer then says where its page is now (`path`).
+fn write_field(app: &crate::App, user: &AdminUser, rec: &Written, field: &FieldDef, value: Value, said: &str) -> Result<Out, Out> {
+    let Written { id, def, doc: was } = rec;
+    let id = *id;
+    let target = Target::Record(id);
+    let before = hand::before(&app.conn(), std::slice::from_ref(&target)).map_err(internal)?;
+    crate::tools::call(app, &user.actor(), "update_record", json!({ "id": id, "data": { field.name.as_str(): value }, "note": TYPED_NOTE })).map_err(bad)?;
+    let conn = app.conn();
+    let mut now = was.clone();
+    now[field.name.as_str()] = value;
+    let path = match crate::routes::follow_title(&conn, def, id, was, &now).map_err(internal)? {
+        Some(_) => crate::routes::url_for(&conn, Mode::Preview, def, id, &now),
+        None => None,
+    };
+    let what = json!({ "kind": "record", "label": format!("{} · {}", def.title, field.title), "new": said.trim().chars().take(200).collect::<String>() });
+    let entry = hand::record(&conn, &user.actor(), before, &what).map_err(internal)?;
+    done(&conn, json!({ "reload": true, "entry": entry, "path": path }))
+}
+
+/// A text typed into an element that shows one field of one record and nothing else (`of`: `<record>:<field>`):
+/// the field's new value. Typed where a rich text goes, each line is a paragraph.
+fn typed_field(app: &crate::App, user: &AdminUser, of: &str, text: &str) -> Result<Out, Out> {
+    let no = || bad("这里显示的内容已经变了，不能直接写：请刷新预览再试。");
+    let (id, name) = of.split_once(':').and_then(|(id, name)| Some((id.parse::<i64>().ok()?, name))).ok_or_else(no)?;
+    let rec = record_doc(&app.conn(), id).ok_or_else(no)?;
+    let field = rec.def.field(name).filter(|f| !f.multiple).ok_or_else(no)?.clone();
+    let value = match field.kind {
+        FieldType::Text => json!(text.trim()),
+        FieldType::Richtext => json!(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| format!("<p>{}</p>", html(l))).collect::<String>()),
+        _ => return Err(no()),
+    };
+    write_field(app, user, &rec, &field, value, text)
+}
+
+/// A text typed into one element of a record's rich text (`canvas::record_path`): that element's words change in
+/// the record, the rest of the field stays as written.
+fn typed_element(app: &crate::App, user: &AdminUser, (id, name, n): (i64, &str, usize), f: &TextForm) -> Result<Out, Out> {
+    let gone = || bad("这个元素已经不在这条内容里了：请刷新预览。");
+    let rec = record_doc(&app.conn(), id).ok_or_else(gone)?;
+    let field = rec.def.field(name).filter(|f| f.kind == FieldType::Richtext && !f.multiple).ok_or_else(gone)?.clone();
+    let source = rec.doc[name].as_str().unwrap_or_default();
+    let tag = canvas::tags(source).into_iter().nth(n - 1).ok_or_else(gone)?;
+    if !f.tag.is_empty() && !f.tag.eq_ignore_ascii_case(&tag.name) {
+        return Err(bad("这个元素已经变了（文件刚被改过）：请刷新预览再选。"));
+    }
+    let new = match serde_json::from_str::<Vec<String>>(&f.pieces) {
+        Ok(pieces) => canvas::set_pieces_of(source, n, &pieces, false),
+        Err(_) => canvas::set_text_of(source, n, &f.text, false).map(|(new, _, _)| new),
+    }
+    .map_err(bad)?;
+    write_field(app, user, &rec, &field, json!(new), &f.text)
+}
+
+#[derive(Deserialize)]
+pub struct RecordForm {
+    csrf: String,
+    collection: String,
+}
+
+/// What a record made from the preview starts with: nothing, but for the fields that must be filled in, which get
+/// something a person sees on the page and changes there.
+// ponytail: a guess per kind of field; a required date, picture or relation has none, and such a record is made
+// in its form. A draft that may wait for its required fields until it is published would need no guesses.
+fn starter(def: &CollectionDef, en: bool) -> Result<Value, String> {
+    let untitled = if en { "Untitled" } else { "未命名" };
+    let mut data = serde_json::Map::new();
+    for f in def.fields.iter().filter(|f| f.required && f.default.is_none()) {
+        let v = match f.kind {
+            _ if f.multiple => None,
+            FieldType::Text => Some(json!(untitled)),
+            FieldType::Richtext => Some(json!(format!("<p>{untitled}</p>"))),
+            FieldType::Number => Some(json!(0)),
+            FieldType::Boolean => Some(json!(false)),
+            FieldType::Select => f.options.first().map(|o| json!(o)),
+            _ => None,
+        };
+        data.insert(f.name.clone(), v.ok_or_else(|| format!("新建「{}」要先填「{}」，这在页面上填不了：请到它的列表里新建。", def.title, f.title))?);
+    }
+    Ok(Value::Object(data))
+}
+
+/// Makes a record from the preview: a draft of a kind of content that has a page for each record, with nothing
+/// in it yet. Answers with where its own page is, for the preview to open and the person to write on.
+pub async fn new_record(State(app): State<Shared>, Extension(user): Extension<AdminUser>, Form(f): Form<RecordForm>) -> Response {
+    blocking(move || {
+        session::check_csrf(&user, &f.csrf).map_err(|s| Out::Fail(s, "表单已失效，请刷新页面后再试。".into()))?;
+        let en = crate::i18n::Lang::of_prefs(&user.prefs) == crate::i18n::Lang::En;
+        let (def, data) = {
+            let conn = app.conn();
+            let def = changes::effective_def(&conn, &f.collection).map_err(bad)?;
+            if crate::routes::template(&conn, Mode::Preview, &def.name).is_none() {
+                return Err(bad(format!("「{}」还没有自己的网页，所以不能在预览里新建：请到它的列表里新建，或者在对话里说给它做一个网页。", def.title)));
+            }
+            let data = starter(&def, en).map_err(bad)?;
+            (def, data)
+        };
+        // `create_record` checks who may and what the record must hold, like every other way of making one.
+        let made = crate::tools::call(&app, &user.actor(), "create_record", json!({ "collection": def.name, "data": data, "note": RECORD_NOTE })).map_err(bad)?;
+        let id = made["id"].as_i64().ok_or_else(|| internal("新建的内容没有编号。".into()))?;
+        let conn = app.conn();
+        let rec = record_doc(&conn, id).ok_or_else(|| internal("找不到刚新建的内容。".into()))?;
+        let path = crate::routes::url_for(&conn, Mode::Preview, &def, id, &rec.doc).ok_or_else(|| internal("刚新建的内容没有网址。".into()))?;
+        // It had no draft before: taking the entry back sets the record aside.
+        let before = hand::before(&conn, &[]).map_err(internal)?.and_clean([Target::Record(id)]);
+        let entry = hand::record(&conn, &user.actor(), before, &json!({ "kind": "new", "title": def.title, "path": path })).map_err(internal)?;
+        done(&conn, json!({ "id": id, "path": path, "entry": entry }))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -520,6 +668,10 @@ pub struct InfoQuery {
 /// fragment), the widths at which it has edits of its own, and where it points when it is a link.
 pub async fn info(State(app): State<Shared>, axum::extract::Query(q): axum::extract::Query<InfoQuery>) -> Response {
     blocking(move || {
+        // An element of a record's rich text is on that record's pages only, and has no styles of its own yet.
+        if canvas::parse_record_src(&q.src).is_some() {
+            return Ok(Out::Json(json!({ "pages": 1, "tiers": [], "href": null })));
+        }
         let conn = app.conn();
         let (path, source, tag) = element(&conn, &q.src, "")?;
         let k = key(&path, &tag);
@@ -623,6 +775,7 @@ fn said(lang: crate::i18n::Lang, e: &hand::Entry) -> String {
         "add" => "添加了元素",
         "image" => "换了图片",
         "page" => "新建了网页",
+        "new" => "新建了内容",
         "nav" => "在导航里加了链接",
         "file" => "改了源码",
         "record" => return format!("{}{}", tr(lang, "改了内容："), w["label"].as_str().unwrap_or_default()),

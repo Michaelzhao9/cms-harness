@@ -1333,3 +1333,7 @@ html:not(.js) .js-only.copy { display: none; }
 /* Folded narrow there is room for a mark, not for the button: open the nav to press it. */
 .collapsed .nav .upd { right: 3px; top: 3px; transform: none; pointer-events: none; }
 .collapsed .nav .updbtn, .collapsed .nav .upd.busy { width: 9px; height: 9px; padding: 0; font-size: 0; background: var(--mark); box-shadow: 0 0 0 2px #f0f0f2; }
+
+/* The "+" card: the kinds of content a new record can be made of, before the new page's own fields. */
+.np-kinds { display: flex; flex-wrap: wrap; gap: 8px; }
+.np-kinds + .np-hint { margin-bottom: 14px; }

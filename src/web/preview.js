@@ -11,7 +11,7 @@
 //                   {type:"hc:style", src, prop, value} {type:"hc:deselect"}
 // preview -> admin: {type:"hc:ready", path, changes, canBack, canForward} {type:"hc:picked", items:[{path, selector, text, change}]}
 //                   {type:"hc:navigated", path, canBack, canForward}
-//                   {type:"hc:select", src, tag, text, rect, style, menu} {type:"hc:rect", rect} {type:"hc:deselect"} {type:"hc:text", src, text, was}
+//                   {type:"hc:select", src, tag, text, rect, style, menu} {type:"hc:rect", rect} {type:"hc:deselect"} {type:"hc:text", src, text, was, field}
 // The canvas (selecting, editing text) only reports: the admin page checks and saves every edit.
 (() => {
   "use strict";
@@ -291,6 +291,9 @@
   const textNodes = (el) => { const out = []; const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT); while (w.nextNode()) out.push(w.currentNode); return out; };
   let mixed = false; // the element being edited holds inline elements: its text is sent piece by piece
   let piecesBefore = [];
+  let wasEmpty = false; // it showed a record's field that had nothing in it yet (the server marks those)
+  // The record and field an element shows and nothing else (the server says so): a text typed there is that field.
+  const fieldOf = (el) => el.dataset.hcField || "";
   function startEdit(el) {
     const kids = Array.from(el.querySelectorAll("*"));
     mixed = kids.some((c) => c.localName !== "br");
@@ -310,6 +313,8 @@
     }
     before = plainText(el);
     piecesBefore = textNodes(el).map((n) => n.data);
+    wasEmpty = el.hasAttribute("data-hc-empty");
+    el.removeAttribute("data-hc-empty");
     el.setAttribute("data-hc-editing", "");
     el.contentEditable = mixed ? "true" : "plaintext-only";
     el.focus();
@@ -326,18 +331,19 @@
     editing = null;
     el.removeAttribute("data-hc-editing");
     el.removeAttribute("contenteditable");
+    if (wasEmpty && !plainText(el).trim()) el.setAttribute("data-hc-empty", "");
     if (mixed) {
       const now = textNodes(el).map((n) => n.data);
       const same = now.length === piecesBefore.length && now.every((t, i) => t === piecesBefore[i]);
       // Something but the words changed (a piece emptied away, markup made): put it back as it was.
       if (!keep || same || now.length !== piecesBefore.length) { if (!same) textNodes(el).forEach((n, i) => (n.data = piecesBefore[i] ?? "")); if (keep && !same) send({ type: "hc:text", src: el.dataset.hcSrc, refused: true }); }
-      else send({ type: "hc:text", src: el.dataset.hcSrc, pieces: now, text: plainText(el), was: before });
+      else send({ type: "hc:text", src: el.dataset.hcSrc, pieces: now, text: plainText(el), was: before, field: fieldOf(el) });
       redraw();
       return;
     }
     const text = plainText(el).replace(/\n$/, "");
     if (!keep || text === before) { if (!keep) setPlain(el, before); }
-    else send({ type: "hc:text", src: el.dataset.hcSrc, text, was: before });
+    else send({ type: "hc:text", src: el.dataset.hcSrc, text, was: before, field: fieldOf(el) });
     redraw();
   }
   // Inside a mixed text, only words go in: pasted markup becomes its text, and Enter ends the edit.

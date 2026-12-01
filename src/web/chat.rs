@@ -333,6 +333,16 @@ pub async fn home(State(app): State<Shared>, Extension(user): Extension<AdminUse
             "marks": marks,
             "routes": routes(&app).into_iter().filter(|page| reach.as_ref().is_none_or(|r| r.page(page))).collect::<Vec<_>>(),
             "theirs": reach.as_ref().is_none_or(|r| r.address(&app.read(), &p)),
+            // The kinds of content that have a page for each record: one is made from the preview and written on
+            // its own page (`canvas::new_record`).
+            // ponytail: offered where the workbench has its canvas today, to a builder of the whole environment.
+            // The server lets an editor write a record's text on a page; the page's side of that is still part of
+            // the style bar an editor does not get, and comes apart from it when editors get the canvas for content.
+            "creatable": if reach.is_none() && user.role == "builder" {
+                crate::routes::routable(&app.read(), crate::site::Mode::Preview).into_iter().map(|(def, _)| json!({ "name": def.name, "title": def.title })).collect()
+            } else {
+                vec![]
+            },
             "published": published,
             // Hand edits are to pages, which an admin with surfaces of their own does not change.
             "hand": if reach.is_some() { 0 } else { crate::hand::count(&app.conn()).unwrap_or(0) },

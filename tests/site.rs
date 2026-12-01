@@ -461,14 +461,15 @@ async fn changed_values_are_marked_in_preview_without_changing_template_logic() 
     let (_, _, body) = page(&app, &format!("{base}/"), &[]).await;
     // Marks only in text, never inside a tag or a raw-text element.
     assert!(body.contains("<title>新标题</title>"), "{body}");
-    assert!(body.contains(&format!("<a title=\"新标题\" href=\"{base}/n/a\">")), "{body}");
-    assert!(body.contains(&format!("<span data-hc-change=\"{na}\">新标题</span></a>")), "{body}");
+    // A record's text that is all its element holds: the element says which record and field it shows, and carries
+    // the change's mark itself.
+    assert!(body.contains(&format!("<a title=\"新标题\" href=\"{base}/n/a\" data-hc-field=\"{a}:title\" data-hc-change=\"{na}\">新标题</a>")), "{body}");
     // Template logic sees the plain values.
     assert!(body.contains("<em>TAG</em>") && body.contains("<i>42</i>"), "{body}");
-    assert!(body.contains(&format!("<div><span data-hc-change=\"{na}\"><p>新</p></span></div>")), "{body}");
-    assert!(body.contains("<u>没改</u>"), "{body}");
-    assert!(body.contains(&format!("<li><span data-hc-change=\"{nf}\">新来的</span></li>")), "{body}");
-    assert!(body.contains(&format!("<li><span data-hc-change=\"{na}\">新标题</span></li>")) && body.contains("<li>没改</li>"), "{body}");
+    assert!(body.contains(&format!("<div data-hc-field=\"{a}:body\" data-hc-change=\"{na}\"><p>新</p></div>")), "{body}");
+    assert!(body.contains(&format!("<u data-hc-field=\"{same}:title\">没改</u>")), "{body}");
+    assert!(body.contains(&format!("<li data-hc-field=\"{fresh}:title\" data-hc-change=\"{nf}\">新来的</li>")), "{body}");
+    assert!(body.contains(&format!("<li data-hc-field=\"{a}:title\" data-hc-change=\"{na}\">新标题</li>")) && body.contains(&format!("<li data-hc-field=\"{same}:title\">没改</li>")), "{body}");
     assert!(!body.chars().any(|c| ('\u{E000}'..='\u{E006}').contains(&c)), "{body}");
     // The live site is untouched.
     let (_, _, live) = page(&app, "/", &[]).await;

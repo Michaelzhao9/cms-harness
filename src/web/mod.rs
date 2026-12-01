@@ -56,6 +56,7 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/canvas/reset", post(canvas::reset))
         .route("/admin/canvas/link", post(canvas::link))
         .route("/admin/pages/new", post(canvas::new_page))
+        .route("/admin/canvas/record", post(canvas::new_record))
         .route("/admin/timers", get(admin::timers))
         .route("/admin/new/{what}", get(simple::new_page))
         .route("/admin/basics", get(simple::basics_site))

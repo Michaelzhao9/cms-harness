@@ -218,6 +218,21 @@ pub fn parse_src(src: &str) -> Option<(&str, usize)> {
     Some((path, n))
 }
 
+/// The name the rich text of a record's field goes by where a template has its path, so that its elements are
+/// named like a template's: `_hc/r/<record>/<field>.html#<n>`. `_hc/` is reserved, so no site file has such a name.
+pub fn record_path(id: i64, field: &str) -> String {
+    format!("_hc/r/{id}/{field}.html")
+}
+
+/// A `src` that names an element of a record's rich text: (record, field, position).
+pub fn parse_record_src(src: &str) -> Option<(i64, &str, usize)> {
+    let (path, digits) = src.rsplit_once('#')?;
+    let n: usize = digits.parse().ok().filter(|n: &usize| *n > 0 && n.to_string() == digits)?;
+    let (digits, field) = path.strip_prefix("_hc/r/")?.strip_suffix(".html")?.split_once('/')?;
+    let id: i64 = digits.parse().ok().filter(|id: &i64| *id > 0 && id.to_string() == digits)?;
+    crate::schema::valid_name(field).then_some((id, field, n))
+}
+
 /// Where each of `doc`'s edits for the file at `path` lands in `src` now: position → edit key. An edit whose
 /// element moved follows its fingerprint when exactly one element has it.
 pub fn resolve(doc: &Value, path: &str, src: &str, tags: &[Tag]) -> HashMap<usize, String> {
@@ -491,6 +506,13 @@ pub fn head_end(html: &str) -> usize {
 /// Returns the new source and how the positions after it move (line breaks are `<br>` tags), as `restructure`
 /// does: (the first position that moves or, when breaks went, the first of those, shift).
 pub fn set_text(src: &str, n: usize, text: &str) -> Result<(String, usize, isize), String> {
+    set_text_of(src, n, text, true)
+}
+
+/// `set_text` in a source that is a template (`template`), or in a record's rich text, where `{`, `}` and `%` are
+/// characters like any other.
+pub fn set_text_of(src: &str, n: usize, text: &str, template: bool) -> Result<(String, usize, isize), String> {
+    let code: &[char] = if template { &['<', '>', '{', '}', '%'] } else { &['<', '>'] };
     let all = tags(src);
     let tag = all.get(n.wrapping_sub(1)).ok_or("这个元素已经不在文件里了：请刷新预览。")?;
     if UNMARKED.contains(&tag.name.as_str()) || RAW.contains(&tag.name.as_str()) || VOID.contains(&tag.name.as_str()) || tag.name.contains('{') {
@@ -502,7 +524,7 @@ pub fn set_text(src: &str, n: usize, text: &str) -> Result<(String, usize, isize
     let brs = all.iter().filter(|t| t.start >= tag.open_end && t.start < close).count();
     let plain = inner.replace("<br>", "").replace("<br/>", "").replace("<br />", "");
     // Plain text only: anything that could be markup or template code is left to the chat.
-    if plain.contains(['<', '>', '{', '}', '%']) || all.iter().any(|t| t.start >= tag.open_end && t.start < close && t.name != "br") {
+    if plain.contains(code) || all.iter().any(|t| t.start >= tag.open_end && t.start < close && t.name != "br") {
         return Err("这段文字来自数据或模板代码，不能在画板上直接改：请在对话里说，或去内容里改。".into());
     }
     if text.chars().count() > 5000 {
@@ -521,6 +543,11 @@ pub fn set_text(src: &str, n: usize, text: &str) -> Result<(String, usize, isize
 /// The tags stay exactly as written; only plain text between them changes, and only when the file has as many
 /// pieces as the browser sent. Anything that is template code is left to the chat.
 pub fn set_pieces(src: &str, n: usize, pieces: &[String]) -> Result<String, String> {
+    set_pieces_of(src, n, pieces, true)
+}
+
+/// `set_pieces` in a template (`template`), or in a record's rich text (see `set_text_of`).
+pub fn set_pieces_of(src: &str, n: usize, pieces: &[String], template: bool) -> Result<String, String> {
     let all = tags(src);
     let tag = all.get(n.wrapping_sub(1)).ok_or("这个元素已经不在文件里了：请刷新预览。")?;
     if UNMARKED.contains(&tag.name.as_str()) || RAW.contains(&tag.name.as_str()) || VOID.contains(&tag.name.as_str()) || tag.name.contains('{') {
@@ -541,7 +568,7 @@ pub fn set_pieces(src: &str, n: usize, pieces: &[String]) -> Result<String, Stri
             i = next;
         }
     }
-    if inner.contains(['{', '}', '%']) {
+    if template && inner.contains(['{', '}', '%']) {
         return Err("这段文字来自数据或模板代码，不能在画板上直接改：请在对话里说，或去内容里改。".into());
     }
     if split.len() != pieces.len() {
@@ -629,7 +656,7 @@ pub fn link_of(src: &str, tag: &Tag) -> Option<String> {
 // ---- elements ----
 
 /// Elements that have no content and no closing tag.
-const VOID: [&str; 14] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr", "param"];
+pub(crate) const VOID: [&str; 14] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr", "param"];
 
 /// Byte range of the whole element that `tag` opens, up to its matching closing tag; template blocks and
 /// comments inside are skipped when matching.

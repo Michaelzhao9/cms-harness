@@ -1904,3 +1904,17 @@ versions/state.json 写不进去：{}	versions/state.json could not be written: 
 正在数据的副本上演练新版本\tRehearsing the new version on a copy of the data
 正在切换到新版本，网站会停一小会儿\tSwitching to the new version: the site stops for a moment
 演练没有通过，所以没有更新，网站照常运行。{}\tThe rehearsal did not pass, so nothing was updated and the site runs as before. {}
+新建内容	New content
+点一种，就新建一条草稿，打开它自己的网页：标题和正文在页面上点两下直接写。	Pick one: a draft is made and its own page opens. Double-click the title and the body on the page to write them.
+新建了内容	Made new content
+在预览里新建	Made in the preview
+在页面上直接写	Written on the page
+这里显示的内容已经变了，不能直接写：请刷新预览再试。	What is shown here has changed, so it cannot be written on: reload the preview and try again.
+这个元素已经不在这条内容里了：请刷新预览。	This element is no longer in this record: reload the preview.
+正文里的这个元素现在只能点两下改文字；拖动、缩放、样式和画笔还没有接到正文里。	For now only the words of this element change (double-click it); moving, resizing, styles and the pen do not reach the body yet.
+「{}」还没有自己的网页，所以不能在预览里新建：请到它的列表里新建，或者在对话里说给它做一个网页。	“{}” has no page of its own yet, so it cannot be made in the preview: make it in its list, or ask the chat to build a page for it.
+新建「{}」要先填「{}」，这在页面上填不了：请到它的列表里新建。	A new “{}” needs “{}” filled in first, which cannot be done on the page: make it in its list.
+新建的内容没有编号。	The new record has no number.
+找不到刚新建的内容。	The record just made cannot be found.
+刚新建的内容没有网址。	The record just made has no address.
+读取网址名失败：{}	Could not read the address name: {}

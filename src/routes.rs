@@ -201,6 +201,28 @@ pub fn assign(conn: &Connection, def: &CollectionDef, id: i64, doc: &Value) -> R
     Ok(slug)
 }
 
+/// A record that has never been live and whose address still comes from its title (or, with no title, from its
+/// number): when the title changes (`was` to `now`), the address follows it. Returns the new slug when it moved.
+/// A record that has been live keeps its address (a new one is a draft, `rename`), and so does one whose address
+/// someone chose.
+pub fn follow_title(conn: &Connection, def: &CollectionDef, id: i64, was: &Value, now: &Value) -> Result<Option<String>, String> {
+    let (old, new) = (base(def, id, was), base(def, id, now));
+    if old == new {
+        return Ok(None);
+    }
+    let row: Option<(Option<String>, bool)> = conn
+        .query_row("SELECT slug, published IS NOT NULL FROM records WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(|e| format!("读取网址名失败：{e}"))?;
+    let Some((Some(slug), false)) = row else { return Ok(None) };
+    // The title's own, or numbered because another record had it first.
+    let numbered = |rest: &str| rest.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    if slug != old && !slug.strip_prefix(old.as_str()).is_some_and(numbered) {
+        return Ok(None);
+    }
+    assign(conn, def, id, now).map(Some)
+}
+
 /// `assign` for new records written together (`ids`, with their `docs`), in a few statements however many they
 /// are. The first record of a base gets what `assign` would give it; the others of that base the free names after
 /// it, in order, which is what each would get were the ones before it written, while the names taken before are

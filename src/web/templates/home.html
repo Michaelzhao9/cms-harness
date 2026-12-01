@@ -22,7 +22,7 @@
 <input type="hidden" name="w" value="{{ width }}"><input type="hidden" name="v" value="{{ version }}"><input type="hidden" name="marks" value="{{ q.marks }}">
 <datalist id="routes">{% for r in routes %}<option value="{{ r|safe }}">{% endfor %}</datalist>
 {% if version == "draft" and chat.builder -%}
-<button type="button" class="ib xs js-only" aria-label="{{ '新建网页'|t }}" aria-expanded="false" aria-controls="newpage" data-newpage-open>{{ i.icon("plus", 14) }}</button>
+<button type="button" class="ib xs js-only" aria-label="{{ '新建'|t }}" aria-expanded="false" aria-controls="newpage" data-newpage-open>{{ i.icon("plus", 14) }}</button>
 {% endif -%}
 <a class="ib xs" href="{{ (draft_src if version != 'live' else live_src)|safe }}" target="_blank" rel="noopener" aria-label="{{ '在新标签页打开'|t }}" data-open>{{ i.icon("arrow-square-out", 14) }}</a>
 </form>
@@ -48,6 +48,11 @@
 <div class="stage w-{{ width }} v-{{ version }}{% if not marks %} nomarks{% endif %}" data-stage data-preview="{{ preview_base|safe }}" data-live="{{ live_base|safe }}" data-path="{{ path|safe }}">
 {% if version == "draft" and chat.builder -%}
 <form class="newpage" id="newpage" data-newpage hidden>
+{% if creatable -%}
+<p class="np-head">{{ "新建内容"|t }}</p>
+<div class="np-kinds">{% for c in creatable %}<button type="button" class="btn2" data-newrec="{{ c.name }}">{{ c.title }}</button>{% endfor %}</div>
+<p class="np-hint">{{ "点一种，就新建一条草稿，打开它自己的网页：标题和正文在页面上点两下直接写。"|t }}</p>
+{% endif -%}
 <p class="np-head">{{ "新建网页"|t }}</p>
 <label class="np-f"><span>{{ "标题"|t }}</span><input class="in" name="title" maxlength="80" required autocomplete="off" placeholder="{{ '关于我们'|t }}"></label>
 <label class="np-f"><span>{{ "网址"|t }}</span><input class="in mono" name="address" maxlength="120" required autocomplete="off" spellcheck="false" pattern="/?[A-Za-z0-9._/\-]+" placeholder="/about"></label>

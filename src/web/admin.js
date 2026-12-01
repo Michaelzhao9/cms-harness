@@ -987,7 +987,10 @@ function setHistory(canBack, canForward) {
 
 function setPage(path) {
   page.path = path;
-  if (addr && document.activeElement !== addr) addr.value = path;
+  // Shown as a person reads it: an address in Chinese is not a row of percent signs.
+  let readable = path;
+  try { readable = decodeURI(path); } catch (e) { /* as it came */ }
+  if (addr && document.activeElement !== addr) addr.value = readable;
   currentCtx = `page:${path}`;
   if (ctxInput) ctxInput.value = currentCtx;
   const strong = $('[data-address] strong');
@@ -1328,8 +1331,12 @@ if (cbar && frame) {
       toast(tr('只能改文字', 'Only the words change'), tr('这段文字里夹着加粗、链接之类的格式：可以改里面的字，格式要在对话里说。', 'This text has bold, links or the like inside: its words change here, its formatting in the chat.'), true);
     } else if (m.type === 'hc:text' && csel && m.src === csel.src && typeof m.text === 'string') {
       const pieces = Array.isArray(m.pieces) ? JSON.stringify(m.pieces) : '';
-      canvasSave('/admin/canvas/text', { src: m.src, tag: csel.tag, text: m.text, was: typeof m.was === 'string' ? m.was : '', pieces })
+      // The element said it shows one field of one record: the text is written there.
+      const field = typeof m.field === 'string' ? m.field : '';
+      canvasSave('/admin/canvas/text', { src: m.src, tag: csel.tag, text: m.text, was: typeof m.was === 'string' ? m.was : '', pieces, field })
         .then((out) => {
+          // A record that was never live took its address from the title just written: its page is there now.
+          if (out.path) return navTo(out.path);
           // A text the page shows from a record was changed there: say where, as a draft.
           if (out.record) toast(tr('改好了', 'Changed'), tr(`改在了「${out.record.collection}」的「${out.record.field}」里，是草稿。`, `Changed in ${out.record.collection}, ${out.record.field}: a draft.`), false, false, { href: `/admin/r/${out.record.id}`, label: tr('打开这条', 'Open it') });
           // New line breaks move the positions after them: the preview has to catch up.
@@ -1339,7 +1346,7 @@ if (cbar && frame) {
           reloadFrames();
           // Refused here (template code, data it cannot place): the same edit, written for the chat, one press away.
           const was = typeof m.was === 'string' ? m.was.trim() : '';
-          if (err.status === 400 && was && ask && !ask.value.trim()) {
+          if (err.status === 400 && was && !field && ask && !ask.value.trim()) {
             ask.value = tr(`在 ${pageAddress()} 这一页，把“${was}”改成“${m.text.trim()}”`, `On ${pageAddress()}, change “${was}” to “${m.text.trim()}”`);
             fitAsk();
             toast(tr('这段字要在对话里改', 'This text changes in the chat'), tr('它来自模板或数据，预览里改不了。已经替你写进对话框，按发送就改。', 'It comes from a template or data, so the preview cannot change it. The edit is written in the chat box: press send.'), true);
@@ -1607,6 +1614,19 @@ if (newPage && frame) {
   newPage.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') show(false);
   });
+  // A new record of a kind of content that has a page for each record: made as a draft, and its own page opens,
+  // to be written on.
+  for (const kind of $$('[data-newrec]', newPage)) {
+    kind.addEventListener('click', async () => {
+      try {
+        const out = await canvasSave('/admin/canvas/record', { collection: kind.dataset.newrec });
+        show(false);
+        navTo(out.path);
+      } catch (err) {
+        toast(tr('没建成', 'Not made'), err.message, true);
+      }
+    });
+  }
   newPage.addEventListener('submit', async (e) => {
     e.preventDefault();
     const f = newPage.elements;

@@ -470,8 +470,12 @@ enum Answer {
     Size(Option<(u32, u32)>),
 }
 
-/// One record for a template: (field, value, is rich text, change mark).
-struct Rec(Vec<(String, Value, bool, Option<usize>)>);
+/// One field of a record for a template: (name, value, is rich text, change mark, and for a text a person may type
+/// on the page, what the field is called).
+type Shown = (String, Value, bool, Option<usize>, Option<String>);
+
+/// One record for a template.
+struct Rec(Vec<Shown>);
 
 type Line = (Ask, mpsc::Sender<Result<Answer, String>>);
 
@@ -568,8 +572,8 @@ impl Server<'_> {
                 let mut out = vec![];
                 for hit in hits {
                     if let Some(mut rec) = found.remove(&(hit.collection.clone(), Some(hit.id))) {
-                        rec.0.push(("_collection".into(), json!(hit.collection), false, None));
-                        rec.0.push(("_snippet".into(), json!(hit.snippet), false, None));
+                        rec.0.push(("_collection".into(), json!(hit.collection), false, None, None));
+                        rec.0.push(("_snippet".into(), json!(hit.snippet), false, None, None));
                         out.push(rec);
                     }
                 }
@@ -635,6 +639,12 @@ impl Server<'_> {
         // has the translations (a translated slug among them).
         let docs: Vec<(i64, &Value)> = rows.iter().map(|row| (row.id, if lang.is_some() { &row.raw } else { &row.doc })).collect();
         let urls = crate::routes::urls_for_in(self.conn, self.mode, &def, &docs, self.lang.as_ref());
+        // In a preview a record's texts say which record and field they are (`finish` puts it on the element that
+        // holds one), and the elements of a rich text are named like a template's, so typing on the page changes
+        // the record.
+        // ponytail: only in the site's default language; a page in another language shows translations, and typing
+        // there should change the translation. Until it does, such a page is changed in the record's form.
+        let typed = self.mode == Mode::Preview && lang.is_none();
         for (mut row, url) in rows.into_iter().zip(urls) {
             if let Some(l) = &lang {
                 row.doc = crate::langs::localize(&def, &row.raw, &l.chain, &l.default);
@@ -653,8 +663,8 @@ impl Server<'_> {
                 }
                 _ => None,
             };
-            let mut fields = vec![("id".to_string(), json!(row.id), false, None)];
-            fields.push(("url".to_string(), json!(url), false, None));
+            let mut fields = vec![("id".to_string(), json!(row.id), false, None, None)];
+            fields.push(("url".to_string(), json!(url), false, None, None));
             for f in &def.fields {
                 let mut v = row.doc.get(&f.name).cloned().unwrap_or(Value::Null);
                 let changed = live_copy.as_ref().is_none_or(|old| old.get(&f.name) != Some(&v));
@@ -662,9 +672,11 @@ impl Server<'_> {
                     if html.contains("/_r/") {
                         self.deps.insert("records".into());
                     }
-                    v = Value::String(crate::routes::expand_refs_in(self.conn, self.mode, html, self.viewer, self.lang.as_ref()));
+                    let shown = crate::routes::expand_refs_in(self.conn, self.mode, html, self.viewer, self.lang.as_ref());
+                    v = Value::String(if typed { crate::canvas::annotate(&crate::canvas::record_path(row.id, &f.name), &shown, &Value::Null, true, None) } else { shown });
                 }
-                fields.push((f.name.clone(), v, f.kind == FieldType::Richtext, mark.filter(|_| changed)));
+                let on_page = (typed && !f.multiple && matches!(f.kind, FieldType::Text | FieldType::Richtext)).then(|| f.title.clone());
+                fields.push((f.name.clone(), v, f.kind == FieldType::Richtext, mark.filter(|_| changed), on_page));
             }
             out.push(Rec(fields));
         }
@@ -695,15 +707,23 @@ fn strip_marker_chars(v: &mut Value) {
     }
 }
 
-/// The value a changed field produced last, until something is printed: lets the formatter mark exactly
-/// `{{ item.field }}` while comparisons and filters see the plain value.
-type LastRead = Arc<Mutex<Option<(minijinja::Value, usize)>>>;
+/// What a preview says about a field's value where a page prints it: the pending change it is part of, and, for a
+/// text a person may type on the page, `<record>:<field>;<what the field is called>`.
+#[derive(Debug, Clone, PartialEq)]
+struct Mark {
+    change: Option<usize>,
+    field: Option<String>,
+}
 
-/// A record in a template: a map whose changed fields remember being read.
+/// The value a marked field produced last, until something is printed: lets the formatter mark exactly
+/// `{{ item.field }}` while comparisons and filters see the plain value.
+type LastRead = Arc<Mutex<Option<(minijinja::Value, Mark)>>>;
+
+/// A record in a template: a map whose marked fields remember being read.
 #[derive(Debug)]
 struct Record {
     values: BTreeMap<String, minijinja::Value>,
-    marks: BTreeMap<String, usize>,
+    marks: BTreeMap<String, Mark>,
     last: LastRead,
 }
 
@@ -715,8 +735,8 @@ impl Object for Record {
     fn get_value(self: &Arc<Self>, key: &minijinja::Value) -> Option<minijinja::Value> {
         let key = key.as_str()?;
         let v = self.values.get(key)?.clone();
-        if let Some(n) = self.marks.get(key) {
-            *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some((v.clone(), *n));
+        if let Some(m) = self.marks.get(key) {
+            *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some((v.clone(), m.clone()));
         }
         Some(v)
     }
@@ -729,15 +749,17 @@ impl Object for Record {
 fn to_template(rec: Rec, last: &LastRead) -> minijinja::Value {
     let mut values = BTreeMap::new();
     let mut marks = BTreeMap::new();
-    for (name, mut v, rich, mark) in rec.0 {
+    let id = rec.0.first().and_then(|(_, id, ..)| id.as_i64());
+    for (name, mut v, rich, change, called) in rec.0 {
         strip_marker_chars(&mut v);
         // Rich text was cleaned when it was written: it renders as HTML.
         let value = match (&v, rich) {
             (Value::String(s), true) => minijinja::Value::from_safe_string(s.clone()),
             _ => minijinja::Value::from_serialize(&v),
         };
-        if let Some(n) = mark {
-            marks.insert(name.clone(), n);
+        let field = called.zip(id).map(|(called, id)| format!("{id}:{name};{}", called.replace(is_marker, "")));
+        if change.is_some() || field.is_some() {
+            marks.insert(name.clone(), Mark { change, field });
         }
         values.insert(name, value);
     }
@@ -984,9 +1006,10 @@ fn environment(asker: Asker, last: LastRead, mode: Mode) -> Environment<'static>
     }
     if mode == Mode::Preview {
         env.set_formatter(move |out, state, value| {
-            let mark = last.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|(v, _)| v == value).map(|(_, n)| n);
-            if let Some(n) = mark {
-                out.write_str(&format!("{VAL_OPEN}{n}{VAL_MID}"))?;
+            let mark = last.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|(v, _)| v == value).map(|(_, m)| m);
+            if let Some(m) = &mark {
+                let change = m.change.map(|n| n.to_string()).unwrap_or_default();
+                out.write_str(&format!("{VAL_OPEN}{change};{}{VAL_MID}", m.field.as_deref().unwrap_or_default()))?;
             }
             print(out, state, value)?;
             if mark.is_some() {
@@ -1091,6 +1114,9 @@ fn finish(html: &str) -> (String, Vec<usize>) {
     let mut regions = vec![];
     let (mut values, mut fences): (Vec<bool>, Vec<bool>) = (vec![], vec![]);
     let mut in_head = false;
+    // Where the start tag written last ends, while nothing but blank space came after it: a value printed there
+    // may be all that element holds.
+    let mut open_at: Option<usize> = None;
     let mut i = 0;
     while i < html.len() {
         let rest = &html[i..];
@@ -1098,18 +1124,45 @@ fn finish(html: &str) -> (String, Vec<usize>) {
         match c {
             VAL_OPEN => {
                 let Some(mid) = rest.find(VAL_MID) else { i += c.len_utf8(); continue };
-                let n = rest[c.len_utf8()..mid].to_string();
+                let head = &rest[c.len_utf8()..mid];
+                let (n, field) = head.split_once(';').unwrap_or((head, ""));
                 let show = !in_head && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
-                if show {
-                    out.push_str(&format!("<span data-hc-change=\"{n}\">"));
+                // A record's text that is all its element holds (the element closes right after it): the element
+                // itself says which record and field it shows, so a person can type there, and carries the change
+                // mark instead of a span that would sit in the way of the typing.
+                let value = &rest[mid + VAL_MID.len_utf8()..];
+                let end = value.find(VAL_CLOSE);
+                let whole = open_at.take().filter(|_| !in_head && !field.is_empty() && end.is_some_and(|e| value[e + VAL_CLOSE.len_utf8()..].trim_start().starts_with("</")));
+                match whole {
+                    Some(at) => {
+                        let esc = |s: &str| s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+                        let (of, called) = field.split_once(';').unwrap_or((field, ""));
+                        let mut add = format!(" data-hc-field=\"{}\"", esc(of));
+                        // Nothing in it yet: the preview shows what the field is called there, so the place can be
+                        // seen and written in.
+                        if end.is_some_and(|e| value[..e].trim().is_empty()) {
+                            add.push_str(&format!(" data-hc-hint=\"{}\" data-hc-empty", esc(called)));
+                        }
+                        if show {
+                            add.push_str(&format!(" data-hc-change=\"{n}\""));
+                        }
+                        out.insert_str(at, &add);
+                        values.push(false);
+                    }
+                    None => {
+                        if show {
+                            out.push_str(&format!("<span data-hc-change=\"{n}\">"));
+                        }
+                        values.push(show);
+                    }
                 }
-                values.push(show);
                 i += mid + VAL_MID.len_utf8();
             }
             VAL_CLOSE => {
                 if values.pop() == Some(true) {
                     out.push_str("</span>");
                 }
+                open_at = None;
                 i += c.len_utf8();
             }
             REG_OPEN => {
@@ -1141,18 +1194,21 @@ fn finish(html: &str) -> (String, Vec<usize>) {
                     regions.push(n.parse().unwrap_or_default());
                 }
                 fences.push(show);
+                open_at = None;
                 i += body_start;
             }
             REG_CLOSE => {
                 if fences.pop() == Some(true) {
                     out.push_str("</hc-region>");
                 }
+                open_at = None;
                 i += c.len_utf8();
             }
             c if is_marker(c) => i += c.len_utf8(),
             '<' if rest.starts_with("<!--") => {
                 let end = rest.find("-->").map_or(rest.len(), |e| e + 3);
                 out.push_str(&strip_markers(&rest[..end]));
+                open_at = None;
                 i += end;
             }
             '<' if rest[1..].starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '/' || ch == '!' || ch == '?') => {
@@ -1175,6 +1231,9 @@ fn finish(html: &str) -> (String, Vec<usize>) {
                 out.push_str(&strip_markers(tag));
                 i += end;
                 let name: String = tag[1..].chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '/').collect::<String>().to_ascii_lowercase();
+                // An element the preview can select, that holds something.
+                let holds = tag.contains(" data-hc-src=\"") && tag.ends_with('>') && !tag.ends_with("/>") && !crate::canvas::VOID.contains(&name.as_str());
+                open_at = holds.then(|| out.len() - 1);
                 match name.as_str() {
                     "head" => in_head = true,
                     "/head" | "body" => in_head = false,
@@ -1189,6 +1248,9 @@ fn finish(html: &str) -> (String, Vec<usize>) {
                 }
             }
             c => {
+                if !c.is_whitespace() {
+                    open_at = None;
+                }
                 out.push(c);
                 i += c.len_utf8();
             }
