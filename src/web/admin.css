@@ -887,14 +887,13 @@ body.signin { background: #efeff1; }
 @keyframes hc-vt-out { to { opacity: 0; } }
 @keyframes hc-vt-in { from { opacity: 0; } }
 .pen-tools:not([hidden]) { animation: hc-from-right .18s var(--ease); transform-origin: right center; }
-.cbar:not([hidden]) { animation: hc-rise .16s var(--ease); transform-origin: left bottom; }
-.cpop { animation: hc-drop .16s var(--ease); transform-origin: left top; }
+.cmenu[open] > .cpop { animation: hc-drop .16s var(--ease); transform-origin: left top; }
 @keyframes hc-rise { from { opacity: 0; transform: translateY(6px) scale(.97); } }
 @keyframes hc-drop { from { opacity: 0; transform: translateY(-4px) scale(.97); } }
 @keyframes hc-from-right { from { opacity: 0; transform: translateX(8px) scale(.97); } }
 @media (prefers-reduced-motion: reduce) {
   ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
-  .pen-tools, .cbar, .cpop { animation: none !important; }
+  .pen-tools, .cpop { animation: none !important; }
 }
 /* The work area is pushed, not stretched: the page as it was keeps its left edge on what moves it and travels
    whole, then gives way to the page as it is, which has waited under it. */
@@ -1099,8 +1098,14 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
 @media (prefers-reduced-motion: no-preference) {
   @supports (interpolate-size: allow-keywords) {
     :root { interpolate-size: allow-keywords; }
-    .shell details:not(.menu)::details-content { display: flow-root; block-size: 0; overflow: clip; overflow-clip-margin: 2px; transition: block-size .2s var(--ease), content-visibility .2s allow-discrete; }
-    .shell details:not(.menu)[open]::details-content { block-size: auto; }
+    .shell details:not(.menu, .cmenu)::details-content { display: flow-root; block-size: 0; overflow: clip; overflow-clip-margin: 2px; transition: block-size .2s var(--ease), content-visibility .2s allow-discrete; }
+    .shell details:not(.menu, .cmenu)[open]::details-content { block-size: auto; }
+  }
+  /* A menu of the element bar is not a fold: it hangs out of the flow. It leaves as any menu does, fading where
+     it hangs. (Rules of its own, beside the toolbar menus' rule and not merged into it.) */
+  @supports selector(::details-content) {
+    .cmenu::details-content { opacity: 0; pointer-events: none; transition: opacity .1s var(--ease), content-visibility .1s allow-discrete; }
+    .cmenu[open]::details-content { opacity: 1; pointer-events: auto; transition-duration: 0s; }
   }
   .menu[open] > .pop { animation: pop-in .16s var(--ease); }
   @supports selector(::details-content) {
