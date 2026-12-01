@@ -134,6 +134,22 @@ Conversations: one per member per surface in the browser, and one per WeChat con
 them apart; in memory, as the back office's are. `ponytail:` a restart forgets conversations and pending actions
 (nothing half-done is lost: a pending action has done nothing yet); store them when that hurts.
 
+## Markdown, and WeChat without it
+
+Added by the owner the same evening: "支持 md。微信的话 会用比较好的形式发送 因为微信没有 md" (support Markdown;
+WeChat has no Markdown, so send there in a good-looking form).
+
+- Every assistant message in `GET /api/v1/assistant` carries `html` beside `text`: the text through
+  `render::reply_html`, the same safe subset the back office's chat shows (escaped first, only its own tags, links
+  only to the web or this site). The surface styles those tags its own way; it never has to parse Markdown, and
+  never inserts `text` as markup.
+- What goes to WeChat goes through a new `render::reply_plain`: the same marks turned into what reads well as plain
+  text in a chat app: a heading becomes its own line in 【】, emphasis and code marks are dropped (the words stay),
+  list items get `• ` or their number, a table becomes one line per row (`heading: value` pairs joined with `，`),
+  a link becomes `label（address）`, a code block keeps its lines without the fences, a rule becomes a blank line,
+  runs of blank lines become one. This applies to the back office's own WeChat connections too (today they get the
+  raw marks), not only to members'.
+
 ## Files
 
 What the person attaches is read the way the back office's chat reads it (`src/attach.rs`: PDF, Word, Excel,
@@ -189,6 +205,8 @@ With a scripted stand-in for the model (as the chat's existing tests have) and a
 - Keeping up: a function published after the assistant was switched on is offered on the next turn with a
   description, with nothing written for it; a changed file gets a new description; a file's own `assistant` text
   wins over the written one; with the model unreachable the stand-in is used.
+- Markdown: a reply's `html` is `reply_html` of its text; `reply_plain` turns each mark as listed (one test per
+  mark, and a mixed reply), and a WeChat answer, admin's and member's, goes out through it.
 - Files: each kind `attach.rs` reads arrives as it does in the back office's chat; an unreadable one is said so.
 - WeChat: a member connects, says, is asked, approves; turning the member off ends it; an admin's connections are
   untouched by any of this.
