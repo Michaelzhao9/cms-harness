@@ -79,16 +79,24 @@ async fn a_style_edit_is_a_draft_until_published() {
 
     publish_all(&app);
     let live = get_text(&app, "/").await;
-    assert!(live.contains(&format!("<h1 data-hc=\"{id}\">")), "{live}");
-    assert!(live.contains("color:#ff0000"));
-    assert!(!live.contains("data-hc-src"));
+    // Written into the page's own file: the live page carries it by itself, and nothing of it is kept apart.
+    assert!(live.contains(&format!("<h1 data-hc-style=\"{id}\">")), "{live}");
+    assert!(live.contains(&format!(":where([data-hc-style=\"{id}\"]){{color:#ff0000 !important}}")), "{live}");
+    assert!(!live.contains("data-hc-src") && !live.contains("data-hc-canvas") && !live.contains("data-hc=\""), "{live}");
+    let file = ok(&app, &reader(), "get_site_file", json!({ "path": "index.html" }));
+    assert!(file["status"] == "published" && file["content"].as_str().unwrap().contains("color:#ff0000"), "{file}");
+    let canvas = cms_harness::changes::setting(&app.conn(), "canvas", false);
+    assert!(canvas["els"].as_object().is_none_or(|m| m.is_empty()), "{canvas}");
 
-    // Clearing it is a change too; once published the page is as it was.
-    let (status, _, _) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", "index.html#5"), ("prop", "color"), ("value", "")]).await;
-    assert_eq!(status, StatusCode::OK);
+    // Clearing it is a change too: out of the file it goes; once published the page is as it was. The file now
+    // holds its edits' stylesheet in its head, so the heading is one further on.
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", "index.html#6"), ("prop", "color"), ("value", "")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let out: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((&out["old"], &out["reload"]), (&json!("#ff0000"), &json!(true)), "{out}");
     publish_all(&app);
     let live = get_text(&app, "/").await;
-    assert!(!live.contains("data-hc"), "{live}");
+    assert!(!live.contains("#ff0000") && !live.contains("hc:edits"), "{live}");
 }
 
 #[tokio::test]
@@ -126,7 +134,8 @@ async fn text_written_in_the_template_can_be_edited_and_keeps_its_style() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     publish_all(&app);
     let live = get_text(&app, "/").await;
-    assert!(live.contains(&format!("<h1 data-hc=\"{id}\">夏季&lt;新品&gt;</h1>")), "{live}");
+    assert!(live.contains(&format!("<h1 data-hc-style=\"{id}\">夏季&lt;新品&gt;</h1>")), "{live}");
+    assert!(live.contains(&format!("@media (max-width: 599.98px){{:where([data-hc-style=\"{id}\"]){{font-size:40px !important}}}}")), "{live}");
 }
 
 #[tokio::test]
@@ -198,12 +207,17 @@ async fn a_shared_element_changes_every_page_or_only_this_one() {
     let about = get_text(&app, "/about").await;
     assert!(home.contains("#111111") && !home.contains("#222222"), "{home}");
     assert!(about.contains("#111111") && about.contains("#222222"), "{about}");
-    let (_, _, body) = get_with(&app, "/admin/canvas/info?src=layout.html%235&page=%2F", Some(&s.0)).await;
-    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["tiers"], json!(["mobile"]));
-    let (status, _, _) = post_form(&app, "/admin/canvas/reset", Some(&s), &[("src", "layout.html#5"), ("tier", "mobile")]).await;
-    assert_eq!(status, StatusCode::OK);
-    let (_, _, body) = get_with(&app, "/admin/canvas/info?src=layout.html%235&page=%2F", Some(&s.0)).await;
+    // Written into the layout: two stylesheets in its head (every page, and /about alone), so its header is the
+    // 7th start tag now. The width it was hidden at is still known, and can still be reset.
+    let (_, _, body) = get_with(&app, "/admin/canvas/info?src=layout.html%237&page=%2F", Some(&s.0)).await;
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["tiers"], json!(["mobile"]), "{body}");
+    let (status, _, body) = post_form(&app, "/admin/canvas/reset", Some(&s), &[("src", "layout.html#7"), ("tier", "mobile")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, body) = get_with(&app, "/admin/canvas/info?src=layout.html%237&page=%2F", Some(&s.0)).await;
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["tiers"], json!([]));
+    assert!(about.contains("display:none"));
+    publish_all(&app);
+    assert!(!get_text(&app, "/about").await.contains("display:none"));
 }
 
 #[tokio::test]
@@ -251,4 +265,101 @@ async fn a_paragraph_of_a_rich_text_is_changed_in_its_record() {
     // A short text is not looked for inside longer ones.
     let (status, _, _) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#5"), ("text", "x"), ("was", "本店")]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+fn draft(app: &cms_harness::Shared, path: &str) -> String {
+    ok(app, &reader(), "get_site_file", json!({ "path": path }))["content"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_new_page_starts_in_the_look_of_the_end_it_is_made_in() {
+    let app = app();
+    ok(&app, &builder(), "set_end", json!({ "name": "shop", "title": "店", "note": "x" }));
+    let home = "<!doctype html><html><head><title>店</title><link rel=\"stylesheet\" href=\"/shop/site.css\"></head><body><header><nav><a href=\"/shop/\">首页</a></nav></header><section class=\"hero\">欢迎光临</section><footer>地址：城南</footer></body></html>";
+    ok(&app, &builder(), "write_site_file", json!({ "path": "shop/index.html", "content": home, "note": "x" }));
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    // Looking at the shop, "/help" is the shop's own help page.
+    let (status, _, body) = post_form(&app, "/admin/pages/new", Some(&s), &[("title", "帮助"), ("address", "/help"), ("p", "/shop/")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["path"], "/shop/help", "{body}");
+    let page = draft(&app, "shop/help.html");
+    assert!(page.contains("<title>帮助</title><link rel=\"stylesheet\" href=\"/shop/site.css\">") && page.contains("<header><nav><a href=\"/shop/\">首页</a></nav></header><main>"), "{page}");
+    assert!(page.contains("<h1>帮助</h1>") && page.contains("</main><footer>地址：城南</footer>") && !page.contains("欢迎光临"), "{page}");
+    // The preview opens on it; nothing is live yet.
+    let base = preview_base(&app, &s.0).await;
+    let (status, _, shown) = get_with(&app, &format!("{base}/shop/help"), Some(&s.0)).await;
+    assert!(status == StatusCode::OK && shown.contains("<h1 data-hc-src=\"shop/help.html#"), "{shown}");
+    assert_eq!(get_with(&app, "/shop/help", None).await.0, StatusCode::NOT_FOUND);
+    // The assistant makes one the same way.
+    let made = ok(&app, &builder(), "new_page", json!({ "title": "价格", "address": "/shop/pricing", "note": "x" }));
+    assert_eq!((&made["path"], &made["address"]), (&json!("shop/pricing.html"), &json!("/shop/pricing")), "{made}");
+    assert!(made["content"].as_str().unwrap().contains("<footer>地址：城南</footer>"), "{made}");
+    assert!(err(&app, &builder(), "new_page", json!({ "title": "价格", "address": "/shop/pricing", "note": "x" })).contains("已经有"));
+}
+
+#[tokio::test]
+async fn words_written_on_the_page_land_in_the_file_they_are_in() {
+    let app = app();
+    let w = |p: &str, c: &str| ok(&app, &builder(), "write_site_file", json!({ "path": p, "content": c, "note": "页" }));
+    w("layout.html", "<!doctype html><html><head><title>t</title></head><body><header><h2>星河</h2></header>{% block main %}{% endblock %}</body></html>");
+    w("index.html", "{% extends 'layout.html' %}{% block main %}<p>欢迎</p>{% endblock %}");
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    // The heading is the layout's (html head title body header h2): written there, the page left as it is.
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "layout.html#6"), ("text", "星河乐器"), ("tag", "h2")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(draft(&app, "layout.html").contains("<h2>星河乐器</h2>"));
+    assert_eq!(ok(&app, &reader(), "get_site_file", json!({ "path": "index.html" }))["status"], "published");
+    // The paragraph is the page's. Ended with Enter, the next paragraph begins after it, to go on writing in.
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#1"), ("text", "欢迎光临"), ("next", "1")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["edit"], "index.html#2", "{body}");
+    assert!(draft(&app, "index.html").contains("<p>欢迎光临</p><p></p>"));
+    // Left with nothing in it, that paragraph goes again.
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#2"), ("text", ""), ("was", "")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(draft(&app, "index.html").contains("<p>欢迎光临</p>{% endblock %}"), "{}", draft(&app, "index.html"));
+    // Drafts until published.
+    assert!(!get_text(&app, "/").await.contains("欢迎光临"));
+    publish_all(&app);
+    let live = get_text(&app, "/").await;
+    assert!(live.contains("<h2>星河乐器</h2>") && live.contains("<p>欢迎光临</p>"), "{live}");
+}
+
+#[tokio::test]
+async fn a_picture_dropped_in_is_placed_and_goes_live_where_it_was_put() {
+    let app = app();
+    let page = "<!doctype html><html><head><title>t</title></head><body><section><h1>甲</h1></section></body></html>";
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": page, "note": "页" }));
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    // Dropped on the heading (html head title body section h1): into the block that holds it, after it.
+    let (status, body) = post_image(&app, &s, &[("src", "index.html#6"), ("mode", "add")], &png()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["src"], "index.html#7");
+    assert!(draft(&app, "index.html").contains("<h1>甲</h1><img src=\"/uploads/"), "{}", draft(&app, "index.html"));
+    // Where it was dropped: the preview moves it there, for the width looked at; then its handles size it.
+    for (prop, value) in [("translate", "30px 40px"), ("width", "120px")] {
+        let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", "index.html#7"), ("prop", prop), ("value", value), ("tier", "desktop")]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    publish_all(&app);
+    let live = get_text(&app, "/").await;
+    let id = cms_harness::canvas::id("index.html#7");
+    assert!(live.contains(&format!("<img data-hc-style=\"{id}\" src=\"/uploads/")), "{live}");
+    assert!(live.contains(&format!("@media (min-width: 1024px){{:where([data-hc-style=\"{id}\"]){{translate:30px 40px !important;width:120px !important;box-sizing:border-box !important;max-width:none !important}}}}")), "{live}");
+    assert!(cms_harness::changes::setting(&app.conn(), "canvas", false)["els"].as_object().is_none_or(|m| m.is_empty()));
+}
+
+#[tokio::test]
+async fn hand_edits_on_a_file_with_other_changes_wait_for_them() {
+    let (app, s, _) = setup().await;
+    post_form(&app, "/admin/canvas/style", Some(&s), &[("src", "index.html#5"), ("prop", "color"), ("value", "#123456")]).await;
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": PAGE.replace("</body>", "<p>新</p></body>"), "note": "加一段" }));
+    let e = err(&app, &builder(), "publish", json!({ "targets": ["setting:canvas"], "note": "只发手动调整" }));
+    assert!(e.contains("file:index.html"), "{e}");
+    ok(&app, &builder(), "publish", json!({ "targets": ["setting:canvas", "file:index.html"], "note": "一起" }));
+    let live = get_text(&app, "/").await;
+    assert!(live.contains("color:#123456") && live.contains("<p>新</p>"), "{live}");
 }

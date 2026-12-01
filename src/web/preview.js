@@ -12,6 +12,7 @@
 // preview -> admin: {type:"hc:ready", path, changes, canBack, canForward} {type:"hc:picked", items:[{path, selector, text, change}]}
 //                   {type:"hc:navigated", path, canBack, canForward}
 //                   {type:"hc:select", src, tag, text, rect, style, menu, own} {type:"hc:rect", rect} {type:"hc:deselect"} {type:"hc:text", src, text, was, field, next}
+//                   {type:"hc:drop", file, src, tag, replace, field, x, y, sx, sy} (a picture dropped or pasted in)
 // The canvas (selecting, editing text) only reports: the admin page checks and saves every edit.
 (() => {
   "use strict";
@@ -96,6 +97,7 @@
   let picking = false;
   let hovered = null;
   let picked = [];
+  let dropOver = null; // the element a picture being dragged in would land in
 
   const marks = () => Array.from(document.querySelectorAll("[data-hc-change]"));
   // Spans may break across lines and regions have no box of their own (display:contents): measure the contents.
@@ -143,7 +145,7 @@
 
   const draw = () => {
     const list = marks();
-    const hov = picking && hovered ? hovered : null;
+    const hov = picking && hovered ? hovered : dropOver;
     const on = sel && sel.isConnected ? sel : null;
     // A page that moves by itself (an animation, a ticker) brings us here every frame: with nothing to outline
     // and nothing outlined, that is all that happens.
@@ -361,8 +363,12 @@
   const fieldOf = (el) => el.dataset.hcField || "";
   // An element of a record's rich text: what a person writes, paragraph after paragraph.
   const inBody = (el) => (el.dataset.hcSrc || "").startsWith("_hc/r/");
+  // Paragraphs, headings and items a page writes: Enter there begins the next paragraph too.
+  const PARAGRAPHS = new Set(["p", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote"]);
   // Ended with Enter there, a text is followed by the next paragraph: the admin adds it and says which to go on in.
-  const goesOn = (el, enter) => !!enter && (inBody(el) || !!fieldOf(el));
+  const goesOn = (el, enter) => !!enter && (inBody(el) || !!fieldOf(el) || PARAGRAPHS.has(el.localName));
+  // A paragraph begun and left with nothing in it is taken out again.
+  const dropsEmpty = (el) => inBody(el) || el.localName === "p" || el.localName === "li";
   function startEdit(el) {
     const kids = Array.from(el.querySelectorAll("*"));
     mixed = kids.some((c) => c.localName !== "br");
@@ -412,11 +418,11 @@
     }
     const text = plainText(el).replace(/\n$/, "");
     // A paragraph of a record's text begun and left with nothing in it is taken out again.
-    if (inBody(el) && !text.trim() && !before.trim()) send({ type: "hc:text", src: el.dataset.hcSrc, text: "", was: "", field: "" });
+    if (dropsEmpty(el) && !fieldOf(el) && !text.trim() && !before.trim()) send({ type: "hc:text", src: el.dataset.hcSrc, text: "", was: "", field: "" });
     else if (!keep || text === before) {
       if (!keep) setPlain(el, before);
       // Nothing changed, but Enter still goes on to the next paragraph.
-      else if (goesOn(el, enter) && inBody(el)) send({ type: "hc:text", src: el.dataset.hcSrc, text, was: before, field: "", next: true });
+      else if (goesOn(el, enter) && !fieldOf(el)) send({ type: "hc:text", src: el.dataset.hcSrc, text, was: before, field: "", next: true });
     }
     else send({ type: "hc:text", src: el.dataset.hcSrc, text, was: before, field: fieldOf(el), next: goesOn(el, enter) });
     redraw();
@@ -582,8 +588,10 @@
     document.documentElement.classList.toggle("hc-tool", !!tool);
   };
   function placeAt(src, x, y, sx, sy) {
-    scrollTo(sx, sy);
     const el = document.querySelector(`[data-hc-src="${CSS.escape(src)}"]`);
+    // Without a point (a pasted picture) it stays where the page puts it.
+    if (x == null) { if (el) { el.scrollIntoView({ block: "nearest" }); select(el); } return; }
+    scrollTo(sx, sy);
     if (!el) return;
     const r = el.getBoundingClientRect();
     const dx = Math.round(x - (r.left + scrollX)), dy = Math.round(y - (r.top + scrollY));
@@ -591,17 +599,20 @@
     select(el);
     send({ type: "hc:move", src, x: dx, y: dy, from: [0, 0] });
   }
+  // What is at a point of the view; on empty space, the element nearest it.
+  function elementAt(x, y) {
+    const dist = (el) => {
+      const b = el.getBoundingClientRect();
+      return Math.hypot(Math.max(b.left - x, 0, x - b.right), Math.max(b.top - y, 0, y - b.bottom));
+    };
+    const near = () => [...document.querySelectorAll("body [data-hc-src]")].filter((el) => el.getBoundingClientRect().width).sort((a, b) => dist(a) - dist(b))[0];
+    return document.elementsFromPoint(x, y).map(sourceOf).find(Boolean) || near();
+  }
   document.addEventListener("click", (e) => {
     if (tool) {
       e.preventDefault();
       e.stopPropagation();
-      // What was clicked; on empty space, the element nearest the click.
-      const dist = (el) => {
-        const b = el.getBoundingClientRect();
-        return Math.hypot(Math.max(b.left - e.clientX, 0, e.clientX - b.right), Math.max(b.top - e.clientY, 0, e.clientY - b.bottom));
-      };
-      const near = () => [...document.querySelectorAll("body [data-hc-src]")].filter((el) => el.getBoundingClientRect().width).sort((a, b) => dist(a) - dist(b))[0];
-      const at = document.elementsFromPoint(e.clientX, e.clientY).map(sourceOf).find(Boolean) || near();
+      const at = elementAt(e.clientX, e.clientY);
       // On a record's own page what is added is that record's: it goes into the record's rich text.
       const own = document.querySelector('[data-hc-own="rich"]');
       if (at) send({ type: "hc:add", kind: tool, src: at.dataset.hcSrc, field: own ? own.dataset.hcField : "", x: e.clientX + scrollX, y: e.clientY + scrollY, sx: scrollX, sy: scrollY });
@@ -617,6 +628,8 @@
     // there never reaches the canvas.
     if (e.target.closest(INTERACTIVE)) return deselect(true);
     e.preventDefault();
+    // A second click on a selected text writes in it, as a double click does.
+    if (sel === el && !editing && !el.querySelector("img, svg, video, iframe, canvas") && ((el.textContent || "").trim() || PARAGRAPHS.has(el.localName))) return startEdit(el);
     select(el);
   }, true);
   document.addEventListener("dblclick", (e) => {
@@ -663,6 +676,49 @@
     }
   }, true);
   document.addEventListener("focusout", (e) => { if (editing && e.target === editing) finishEdit(true); }, true);
+
+  // ---- pictures dragged or pasted in: the admin uploads each and places it where it landed ----
+  // Dropped on a picture, it takes that picture's place.
+  const imageIn = (files) => Array.from(files || []).find((f) => /^image\//.test(f.type));
+  const hasFiles = (e) => !!e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files");
+  function dropAt(file, x, y, point) {
+    const at = elementAt(x, y);
+    if (!at) return;
+    const own = document.querySelector('[data-hc-own="rich"]');
+    const replace = at.localName === "img";
+    send({ type: "hc:drop", file, src: at.dataset.hcSrc, tag: at.localName, replace, field: own ? own.dataset.hcField : "", x: point ? x + scrollX : null, y: point ? y + scrollY : null, sx: scrollX, sy: scrollY });
+  }
+  document.addEventListener("dragover", (e) => {
+    if (!hasFiles(e)) return;
+    // Never the browser's own drop, which would open the file in place of the page.
+    e.preventDefault();
+    if (picking) return;
+    e.dataTransfer.dropEffect = "copy";
+    const el = elementAt(e.clientX, e.clientY) || null;
+    if (el !== dropOver) { dropOver = el; redraw(); }
+  }, true);
+  document.addEventListener("dragleave", (e) => {
+    if (!e.relatedTarget && dropOver) { dropOver = null; redraw(); }
+  }, true);
+  document.addEventListener("drop", (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dropOver = null;
+    redraw();
+    if (picking) return;
+    const file = imageIn(e.dataTransfer.files);
+    if (!file) return send({ type: "hc:drop", refused: true });
+    dropAt(file, e.clientX, e.clientY, true);
+  }, true);
+  // Pasted, it goes into the selected element, else into what is in the middle of the view.
+  document.addEventListener("paste", (e) => {
+    if (editing || picking || inControl(e.target)) return;
+    const file = imageIn(e.clipboardData && e.clipboardData.files);
+    if (!file) return;
+    e.preventDefault();
+    const b = sel ? sel.getBoundingClientRect() : null;
+    dropAt(file, b ? b.left + Math.min(b.width / 2, 20) : innerWidth / 2, b ? b.top + Math.min(b.height / 2, 20) : innerHeight / 2, false);
+  }, true);
 
   // ---- checks: hand-edited elements that run off the screen, cover other content, or have tiny text ----
   // Measured at this width only, as warnings; nothing is changed.
@@ -729,7 +785,7 @@
       const el = document.querySelector(`[data-hc-src="${CSS.escape(m.src)}"]`);
       if (el) { el.scrollIntoView({ block: "nearest" }); select(el); startEdit(el); }
     }
-    else if (m.type === "hc:place" && typeof m.src === "string") placeAt(m.src, Number(m.x) || 0, Number(m.y) || 0, Number(m.sx) || 0, Number(m.sy) || 0);
+    else if (m.type === "hc:place" && typeof m.src === "string") placeAt(m.src, m.x == null ? null : Number(m.x) || 0, Number(m.y) || 0, Number(m.sx) || 0, Number(m.sy) || 0);
     else if (m.type === "hc:scroll-back") scrollBack();
     else if (m.type === "hc:mark-color" && typeof m.color === "string" && CSS.supports("color", m.color)) {
       document.documentElement.style.setProperty("--mark", m.color);

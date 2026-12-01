@@ -440,16 +440,16 @@ const SITE_ACTORS: &str = "(actor = '访客' OR actor LIKE 'member:%' OR actor L
 /// Tools whose answers hold only what admins, their keys and the environment itself wrote: structure, site files,
 /// settings, the lists of releases and versions (their notes are admins' or fixed), and writes that answer with a
 /// number and a status. A tool not listed here or in `RECORDS` is taken to answer with anything the site holds.
-const ADMINS_ONLY: [&str; 44] = [
+const ADMINS_ONLY: [&str; 45] = [
     "list_systems", "create_system", "convert_system", "delete_system", "move_end",
     "list_collections", "get_collection", "create_collection", "update_collection", "delete_collection", "create_record", "update_record",
     "delete_record", "set_translation", "list_versions", "restore_version", "discard_draft", "list_releases", "undo_release", "list_views",
     "set_view", "delete_view", "get_site_notes", "set_site_notes", "get_site_settings", "set_site_settings", "set_member_login", "set_member_signup", "list_ends",
     "set_end", "delete_end", "list_services", "list_timers", "set_timer", "delete_timer", "list_routines", "set_routine", "delete_routine",
-    "list_schedules", "upload_media", "list_site_files", "get_site_file", "write_site_file", "edit_site_file",
+    "list_schedules", "upload_media", "list_site_files", "get_site_file", "write_site_file", "edit_site_file", "new_page",
 ];
 /// Of the tools the chat has, those whose errors too speak only of site files, skills and what the assistant sent.
-const FILES: [&str; 8] = ["list_site_files", "get_site_file", "write_site_file", "edit_site_file", "delete_site_file", "upload_site_bundle", USE_SKILL, READ_SKILL_FILE];
+const FILES: [&str; 9] = ["list_site_files", "get_site_file", "write_site_file", "edit_site_file", "new_page", "delete_site_file", "upload_site_bundle", USE_SKILL, READ_SKILL_FILE];
 /// Tools that answer with records, each named by its number (`record_ids`).
 const RECORDS: [&str; 5] = ["get_record", "query_records", "search", "list_pending", "change_records"];
 
@@ -1214,6 +1214,7 @@ fn step_label(name: &str, input: &Value) -> String {
         "get_site_file" => format!("读取页面文件 {}", s("path")),
         "write_site_file" | "edit_site_file" => format!("修改页面文件 {}", s("path")),
         "delete_site_file" => format!("删除页面文件 {}", s("path")),
+        "new_page" => format!("新建网页 {}", s("address")),
         "set_view" => format!("修改界面 {}", s("name")),
         "set_site_notes" => "修改站点说明".into(),
         "set_site_settings" => "修改网站设置".into(),
@@ -1238,6 +1239,7 @@ fn write_target(name: &str, input: &Value, result: &Value) -> Option<(String, Op
             coll.map(|n| (format!("collection:{n}"), Some(("get_collection", json!({"name": n})))))
         }
         "write_site_file" | "edit_site_file" | "delete_site_file" => input["path"].as_str().map(|p| (format!("file:{p}"), None)),
+        "new_page" => result["path"].as_str().map(|p| (format!("file:{p}"), None)),
         "set_view" | "delete_view" => coll.map(|n| (format!("view:{n}"), None)),
         "set_site_notes" => Some(("notes".into(), None)),
         // ponytail: one setting per call in the change list (the name first); list each if calls often change several.
