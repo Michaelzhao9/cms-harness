@@ -1368,6 +1368,24 @@ html:not(.js) .js-only.copy { display: none; }
 }
 @keyframes hc-settle { from { opacity: 0; transform: translateY(6px); } }
 @keyframes hc-note-in { from { opacity: 0; transform: translateY(10px) scale(.98); } }
+/* ---- small arrivals: what was not there a moment ago comes into place instead of appearing ----
+   The pill that walks through a page's changes and the word that a publish went through come up a little; the
+   card of waiting files rises out of the bar under it; a form's save buttons, the count beside them and the "let
+   go" sheet over the conversation fade in; an error under the box settles in as a note does. Each only on the way
+   in, and none of it for people who asked for less. */
+@media (prefers-reduced-motion: no-preference) {
+  .navigator, .pubbed { transition: opacity .18s var(--ease), translate .18s var(--ease); }
+  .chat-floating .composer .files { transition: opacity .18s var(--ease), translate .18s var(--ease); }
+  .chat.dropping .drop { transition: opacity .12s ease; }
+  .dirty { transition: opacity .15s ease; }
+  .js form.is-dirty [data-dirty-only] { transition: background-color var(--fast) ease, color var(--fast) ease, border-color var(--fast) ease, box-shadow var(--fast) ease, transform var(--fast) var(--ease), opacity .15s ease; }
+  [data-chat-error] { animation: hc-settle .2s var(--ease) both; }
+  @starting-style {
+    .navigator, .pubbed { opacity: 0; translate: 0 6px; }
+    .chat-floating .composer .files { opacity: 0; translate: 0 8px; }
+    .chat.dropping .drop, .dirty, .js form.is-dirty [data-dirty-only] { opacity: 0; }
+  }
+}
 
 /* ---- a phone's tables: the first column stays while the rest scrolls sideways, so a row is never anonymous ---- */
 @media (max-width: 860px) {
