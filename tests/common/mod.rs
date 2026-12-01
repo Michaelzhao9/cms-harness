@@ -2,13 +2,11 @@
 use cms_harness::{store, App, Shared};
 use rand::Rng;
 
-/// An empty database for one test: SQLite in memory, or, with `HC_TEST_DATABASE_URL` set, a schema of its own on
-/// that Postgres server. With `HC_TEST_FILE` set it is a SQLite file, so every test reads through the readers
-/// as a real server does (a database in memory has none).
+/// An empty database for one test: SQLite in memory. With `HC_TEST_FILE` set it is a SQLite file, so every test
+/// reads through the readers as a real server does (a database in memory has none).
 pub fn db() -> cms_harness::db::Connection {
-    match std::env::var("HC_TEST_DATABASE_URL") {
-        Ok(url) => cms_harness::db::Connection::open_scratch(&url).unwrap(),
-        Err(_) if std::env::var("HC_TEST_FILE").is_ok() => file_db(),
+    match std::env::var("HC_TEST_FILE") {
+        Ok(_) => file_db(),
         Err(_) => cms_harness::db::Connection::open_in_memory().unwrap(),
     }
 }
@@ -23,10 +21,10 @@ pub fn store() -> cms_harness::db::Connection {
     store::setup(db()).unwrap()
 }
 
-/// A ledger for one test, set up: always SQLite, in memory, or in a file of its own in `dir` when the test runs
-/// on a file (`HC_TEST_FILE`) or on Postgres (`HC_TEST_DATABASE_URL`), as a server keeps it beside the systems.
+/// A ledger for one test, set up: in memory, or in a file of its own in `dir` when the test runs on a file
+/// (`HC_TEST_FILE`), as a server keeps it beside the systems.
 pub fn ledger_in(dir: &std::path::Path) -> cms_harness::db::Connection {
-    let on_file = std::env::var("HC_TEST_FILE").is_ok() || std::env::var("HC_TEST_DATABASE_URL").is_ok();
+    let on_file = std::env::var("HC_TEST_FILE").is_ok();
     let conn = if on_file { cms_harness::db::Connection::open(dir.join("ledger.db")).unwrap() } else { cms_harness::db::Connection::open_in_memory().unwrap() };
     store::setup_ledger(conn).unwrap()
 }
@@ -51,53 +49,32 @@ fn temp_dir() -> std::path::PathBuf {
 #[allow(dead_code)]
 pub fn app_at(origin: &str) -> Shared {
     let dir = temp_dir();
-    on_server(App::new(ledger_in(&dir), store::setup(db()).unwrap(), dir, origin.into(), "测试站".into()))
-}
-
-/// The app told of the Postgres server the tests run on, if they do: a system may be made there.
-fn on_server(app: Shared) -> Shared {
-    if let Ok(url) = std::env::var("HC_TEST_DATABASE_URL") {
-        let _ = app.postgres.set(url);
-    }
-    app
+    App::new(ledger_in(&dir), store::setup(db()).unwrap(), dir, origin.into(), "测试站".into())
 }
 
 /// An app whose system `site` is `conn` (set up here), with a ledger of its own beside it: the two are different
 /// databases, as on a server.
 pub fn app_on(conn: cms_harness::db::Connection) -> Shared {
     let dir = temp_dir();
-    on_server(App::new(ledger_in(&dir), store::setup(conn).unwrap(), dir, "http://127.0.0.1:4200".into(), "测试站".into()))
+    App::new(ledger_in(&dir), store::setup(conn).unwrap(), dir, "http://127.0.0.1:4200".into(), "测试站".into())
 }
 
 pub fn app() -> Shared {
     app_on(db())
 }
 
-/// `app()` on databases more than one connection can open, so its reads go through the readers: Postgres when
-/// `HC_TEST_DATABASE_URL` is set, else a SQLite file; the ledger in a file.
+/// `app()` on databases more than one connection can open, so its reads go through the readers: a SQLite file;
+/// the ledger in a file.
 pub fn pooled_app() -> Shared {
     let dir = temp_dir();
-    let site = if std::env::var("HC_TEST_DATABASE_URL").is_ok() { db() } else { file_db() };
-    on_server(App::new(file_ledger(&dir), store::setup(site).unwrap(), dir, "http://127.0.0.1:4200".into(), "测试站".into()))
+    App::new(file_ledger(&dir), store::setup(file_db()).unwrap(), dir, "http://127.0.0.1:4200".into(), "测试站".into())
 }
 
 /// A writer of its own on the database `app` is on, as another server on it has one: `None` for a database in
 /// memory, which nothing else can open.
 pub fn another_server(app: &Shared) -> Option<cms_harness::db::Connection> {
-    let (path, schema) = {
-        let conn = app.conn();
-        let schema = conn.server().map(|_| conn.query_row("SELECT current_schema()", [], |r| r.get::<_, String>(0)).unwrap());
-        (conn.path().map(String::from), schema)
-    };
-    let target = match (path.as_deref(), schema) {
-        (Some(""), _) => return None,
-        (Some(path), _) => path.to_string(),
-        (None, schema) => {
-            let url = std::env::var("HC_TEST_DATABASE_URL").unwrap();
-            format!("{url}{}options=-c%20search_path%3D{}", if url.contains('?') { '&' } else { '?' }, schema.unwrap())
-        }
-    };
-    Some(cms_harness::store::open(&target).unwrap())
+    let path = app.conn().path().map(String::from)?;
+    (!path.is_empty()).then(|| cms_harness::store::open(&path).unwrap())
 }
 
 /// The ledger `app` is on, opened again as another server would: `None` for one in memory.

@@ -26,10 +26,8 @@ const LIMIT: Duration = Duration::from_secs(600);
 const GRACE: Duration = Duration::from_secs(20);
 /// The check of the live pages a version makes of itself before it takes over (`before_confirm`).
 const QUICK: Duration = Duration::from_secs(30);
-/// Postgres: the schema the copy is in, beside the data in the same database.
-pub const SCHEMA: &str = "hc_rehearsal";
-/// SQLite: the copy's folder in the data folder, and the file in it. The copy of the ledger is `ledger.db` in the
-/// same folder, on either engine (`ledger_copy`): what every version from systems on looks for there.
+/// The copy's folder in the data folder, and the file in it. The copy of the ledger is `ledger.db` in the same
+/// folder (`ledger_copy`): what every version from systems on looks for there.
 const FOLDER: &str = ".rehearsal";
 const COPY: &str = "harness.db";
 const LEDGER_COPY: &str = "ledger.db";
@@ -184,34 +182,15 @@ fn rows(conn: &Connection, table: &str, columns: &[String]) -> crate::db::Result
     let names = columns.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
     let n = columns.len();
     let mut out = vec![];
-    match conn.engine() {
-        crate::db::Engine::Sqlite => {
-            let mut last = i64::MIN;
-            loop {
-                let page: Vec<(i64, u64)> = conn
-                    .prepare(&format!("SELECT rowid, {names} FROM {table} WHERE rowid > ?1 ORDER BY rowid LIMIT {PAGE}"))?
-                    .query_map([last], |r| Ok((r.get(0)?, row_number(&(1..=n).map(|i| r.get_ref(i).cloned()).collect::<crate::db::Result<Vec<_>>>()?))))?
-                    .collect::<crate::db::Result<_>>()?;
-                let Some((at, _)) = page.last() else { break };
-                last = *at;
-                out.extend(page.into_iter().map(|(_, number)| number));
-            }
-        }
-        crate::db::Engine::Postgres => {
-            // A cursor lives in a transaction; dropped, the transaction is undone and the cursor with it.
-            let tx = conn.unchecked_transaction()?;
-            tx.execute_batch(&format!("DECLARE hc_rows NO SCROLL CURSOR FOR SELECT {names} FROM {table}"))?;
-            loop {
-                let page: Vec<u64> = tx
-                    .prepare(&format!("FETCH {PAGE} FROM hc_rows"))?
-                    .query_map([], |r| Ok(row_number(&(0..n).map(|i| r.get_ref(i).cloned()).collect::<crate::db::Result<Vec<_>>>()?)))?
-                    .collect::<crate::db::Result<_>>()?;
-                if page.is_empty() {
-                    break;
-                }
-                out.extend(page);
-            }
-        }
+    let mut last = i64::MIN;
+    loop {
+        let page: Vec<(i64, u64)> = conn
+            .prepare(&format!("SELECT rowid, {names} FROM {table} WHERE rowid > ?1 ORDER BY rowid LIMIT {PAGE}"))?
+            .query_map([last], |r| Ok((r.get(0)?, row_number(&(1..=n).map(|i| r.get_ref(i).cloned()).collect::<crate::db::Result<Vec<_>>>()?))))?
+            .collect::<crate::db::Result<_>>()?;
+        let Some((at, _)) = page.last() else { break };
+        last = *at;
+        out.extend(page.into_iter().map(|(_, number)| number));
     }
     out.sort_unstable();
     Ok(out)
@@ -431,8 +410,7 @@ fn copy_file(data: &Path) -> PathBuf {
 }
 
 /// `cms-harness rehearse <copy>`: this version on the copy a rehearsal made (the file in the data folder's
-/// rehearsal folder, or on Postgres the rehearsal's schema, and nothing else: it changes the structure of
-/// what it is pointed at). It listens nowhere, sends nothing and reaches no outside service. An error is this
+/// rehearsal folder, and nothing else: it changes the structure of what it is pointed at). It listens nowhere, sends nothing and reaches no outside service. An error is this
 /// version unable to do it at all.
 pub fn on_copy(data: &Path, copy: &str) -> Result<Found, String> {
     let me = upgrade::me();
@@ -442,12 +420,10 @@ pub fn on_copy(data: &Path, copy: &str) -> Result<Found, String> {
     let deadline = std::env::var("HC_REHEARSE_SECONDS").ok().and_then(|s| s.parse().ok()).map(|s| Instant::now() + Duration::from_secs(s));
     let ledger = data.join(FOLDER).join(LEDGER_COPY);
     crate::store::private_dir(&data.join(FOLDER)).map_err(|e| format!("建不了演练用的目录：{e}"))?;
-    let conn = match std::env::var("HC_DATABASE_URL").ok().filter(|v| !v.trim().is_empty()) {
-        Some(url) if copy == SCHEMA => Connection::open_schema(&url, copy).map_err(|e| format!("打不开演练用的副本：{e}"))?,
-        Some(_) => return Err(format!("演练只在这个数据库里名叫 {SCHEMA} 的副本上做，不在“{copy}”上。")),
-        None if Path::new(copy) == copy_file(data) && Path::new(copy).is_file() => crate::store::connect(copy).map_err(|e| format!("打不开演练用的副本：{e}"))?,
-        None => return Err(format!("演练只在 {} 这份副本上做，不在“{copy}”上：它会改掉所给数据库的结构。", copy_file(data).display())),
-    };
+    if Path::new(copy) != copy_file(data) || !Path::new(copy).is_file() {
+        return Err(format!("演练只在 {} 这份副本上做，不在“{copy}”上：它会改掉所给数据库的结构。", copy_file(data).display()));
+    }
+    let conn = crate::store::connect(copy).map_err(|e| format!("打不开演练用的副本：{e}"))?;
     Ok(found_on(conn, &ledger, &me, deadline))
 }
 
@@ -537,28 +513,20 @@ struct Copy {
     /// What `cms-harness rehearse` is given.
     name: String,
     folder: Option<PathBuf>,
-    /// Postgres: a connection to drop the schema with.
-    schema: Option<Connection>,
 }
 
 impl Copy {
-    /// Copies system `site`'s database: SQLite to a file in a folder of the data folder, Postgres to a schema
-    /// beside the data in the same database, so that what only Postgres would trip over shows in the rehearsal;
-    /// and the ledger into the same folder (`LEDGER_COPY`). What a run that never finished left behind goes
+    /// Copies system `site`'s database to a file in a folder of the data folder, and the ledger into the same folder (`LEDGER_COPY`). What a run that never finished left behind goes
     /// first. Uploaded files are not copied: the copy's pages name them and the rehearsal reads none. Nor is a
     /// system's own data (`app.db`): a rehearsal links scripts and runs none, and no version changes its tables.
     // ponytail: system `site` only: the pages a version is checked by are its pages. Copy every system if another
     // system's pages must pass the rehearsal too.
     fn make(app: &App) -> Result<Copy, String> {
-        let (path, more) = {
-            let site = app.site();
-            let conn = site.read();
-            (conn.path().map(String::from), conn.readers())
-        };
+        let path = app.site().read().path().map(String::from);
         let folder = app.data_dir.join(FOLDER);
         let ledger = || crate::backup::save_db(&app.ledger().conn(), &folder.join(LEDGER_COPY));
         match path.as_deref() {
-            Some("") => Err("这个数据库在内存里，没有可以演练的副本。".into()),
+            Some("") | None => Err("这个数据库在内存里，没有可以演练的副本。".into()),
             Some(path) => {
                 let _ = std::fs::remove_dir_all(&folder);
                 // The copy is no larger than the file and its log; a tenth over, and room to go on working.
@@ -568,29 +536,10 @@ impl Copy {
                     return Err(format!("磁盘不够放一份数据库副本：要 {} MB，只剩 {} MB。腾出空间再演练。", needed >> 20, free >> 20));
                 }
                 crate::store::private_dir(&folder).map_err(|e| format!("建不了演练用的目录 {}：{e}", folder.display()))?;
-                let copy = Copy { name: copy_file(&app.data_dir).to_string_lossy().into_owned(), folder: Some(folder.clone()), schema: None };
+                let copy = Copy { name: copy_file(&app.data_dir).to_string_lossy().into_owned(), folder: Some(folder.clone()) };
                 // A connection of its own, as a backup has: the writer goes on writing meanwhile.
                 let own = Connection::open(path).map_err(|e| format!("复制数据库失败：{e}"))?;
                 crate::backup::save_db(&own, Path::new(&copy.name))?;
-                ledger()?;
-                Ok(copy)
-            }
-            None => {
-                // ponytail: the room on the Postgres server's disk is not looked at (this program cannot see
-                // it); a copy that does not fit fails as it is made, and is dropped. And the copy holds the
-                // tables and columns this version knows: what only a newer version added (after going back)
-                // is made again there by that version's rehearsal, empty.
-                let url = std::env::var("HC_DATABASE_URL").ok().filter(|v| crate::db::is_postgres(v)).ok_or("演练要用 HC_DATABASE_URL 再连一次这个 Postgres，而它没有设。")?;
-                let from = more.ok_or("这个数据库没有读连接，不能复制。")?().map_err(db)?;
-                Connection::open_schema(&url, SCHEMA).and_then(|left| left.execute_batch(&format!("DROP SCHEMA {SCHEMA} CASCADE"))).map_err(|e| format!("复制数据库失败：{e}"))?;
-                let to = Connection::open_schema(&url, SCHEMA).map_err(|e| format!("复制数据库失败：{e}"))?;
-                let to = crate::store::setup(to).map_err(|e| format!("复制数据库失败：{e}"));
-                // From here the schema is there: whatever happens next, it is dropped with this.
-                let drop_with = Connection::open_schema(&url, SCHEMA).map_err(|e| format!("复制数据库失败：{e}"))?;
-                let _ = std::fs::remove_dir_all(&folder);
-                crate::store::private_dir(&folder).map_err(|e| format!("建不了演练用的目录 {}：{e}", folder.display()))?;
-                let copy = Copy { name: SCHEMA.into(), folder: Some(folder.clone()), schema: Some(drop_with) };
-                crate::convert::copy_all(&from, &to?, false).map_err(|e| format!("复制数据库失败：{e}"))?;
                 ledger()?;
                 Ok(copy)
             }
@@ -602,9 +551,6 @@ impl Drop for Copy {
     fn drop(&mut self) {
         if let Some(folder) = &self.folder {
             let _ = std::fs::remove_dir_all(folder);
-        }
-        if let Some(conn) = &self.schema {
-            let _ = conn.execute_batch(&format!("DROP SCHEMA IF EXISTS {SCHEMA} CASCADE"));
         }
     }
 }
@@ -797,12 +743,8 @@ pub fn check_saved(live: &Connection, saved: &Path) -> Result<(), String> {
     let copy = Connection::open(saved).map_err(unread)?;
     let (there, theirs) = (live.tables().map_err(db)?, copy.tables().map_err(unread)?);
     let count = |conn: &Connection, table: &str| conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0));
-    // A copy of SQLite is the whole file; one of Postgres holds a system's tables (the ledger is never there).
-    let copied = match live.engine() {
-        crate::db::Engine::Sqlite => crate::convert::all_tables(),
-        crate::db::Engine::Postgres => crate::convert::SYSTEM_TABLES.to_vec(),
-    };
-    for table in copied.into_iter().filter(|t| there.iter().any(|x| x == t)) {
+    // A copy is the whole file.
+    for table in crate::convert::all_tables().into_iter().filter(|t| there.iter().any(|x| x == t)) {
         if !theirs.iter().any(|x| x == table) {
             return Err(format!("另存的数据库 {} 里没有表 {table}", saved.display()));
         }
@@ -1035,13 +977,10 @@ mod tests {
         assert_eq!(gone(&[], &[1]), 0);
     }
 
-    /// A set-up database with some rows in it: on SQLite, and on Postgres when `HC_TEST_DATABASE_URL` names a server.
+    /// A set-up database with some rows in it.
     fn databases() -> Vec<Connection> {
-        let mut all = vec![Connection::open_in_memory().unwrap()];
-        if let Ok(url) = std::env::var("HC_TEST_DATABASE_URL") {
-            all.push(Connection::open_scratch(&url).unwrap());
-        }
-        all.into_iter()
+        vec![Connection::open_in_memory().unwrap()]
+            .into_iter()
             .map(|conn| {
                 // Both kinds of tables, as one database from before systems has them.
                 let conn = crate::store::setup(crate::store::setup_ledger(conn).unwrap()).unwrap();
@@ -1092,7 +1031,7 @@ mod tests {
     #[test]
     fn a_saved_copy_is_one_only_when_it_opens_and_holds_every_row() {
         for conn in databases() {
-            let data = dir(&format!("saved-{:?}", conn.engine()));
+            let data = dir("saved");
             let path = save_before(&conn, &data, "0.6.0", "", "20261201-000000").unwrap();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             assert!(path.starts_with(data.join("backups")) && name.starts_with("before-upgrade-0.6.0-") && name.ends_with(".db"), "{name}");

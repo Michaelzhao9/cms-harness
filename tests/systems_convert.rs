@@ -105,7 +105,7 @@ async fn an_environment_on_sqlite_from_before_systems_converts_and_stays_convert
         app.conn().checkpoint().unwrap();
         (key, before)
     };
-    let env = store::open_environment(&dir, &old, None, true).unwrap();
+    let env = store::open_environment(&dir, &old).unwrap();
     assert!(!old.exists() && store::ledger_file(&dir).is_file() && store::system_file(&dir, "site").is_file());
     assert_eq!(files(&dir, "harness.before-systems-").len(), 1, "the old file is kept under a name nothing opens");
     let backups = files(&dir.join("backups"), "before-systems-");
@@ -119,36 +119,9 @@ async fn an_environment_on_sqlite_from_before_systems_converts_and_stays_convert
     let after = rows(&[&app.ledger().conn()]).into_iter().chain(rows(&[&app.conn()])).collect::<Vec<_>>();
     drop(app);
     // Started again: nothing more happens to it.
-    let again = store::open_environment(&dir, &old, None, true).unwrap();
+    let again = store::open_environment(&dir, &old).unwrap();
     assert_eq!(rows(&[&again.ledger]).into_iter().chain(rows(&[&again.site])).collect::<Vec<_>>(), after);
     assert_eq!((files(&dir.join("backups"), "before-systems-").len(), files(&dir, "harness.before-systems-").len()), (1, 1));
-}
-
-/// Needs Postgres: runs when `HC_TEST_DATABASE_URL` is set. The old database stays where it is as system `site`.
-#[tokio::test]
-async fn an_environment_on_postgres_from_before_systems_converts_in_place() {
-    let Ok(url) = std::env::var("HC_TEST_DATABASE_URL") else { return };
-    let scratch = Connection::open_scratch(&url).unwrap();
-    let schema: String = scratch.query_row("SELECT current_schema()", [], |r| r.get(0)).unwrap();
-    let target = format!("{url}{}options=-c%20search_path%3D{schema}", if url.contains('?') { '&' } else { '?' });
-    let dir = dir();
-    let old = dir.join("harness.db");
-    let (key, before) = {
-        let app = old_app(&target, &dir);
-        let key = fill(&app).await;
-        let before = rows(&[&app.conn()]);
-        (key, before)
-    };
-    let env = store::open_environment(&dir, &old, Some(&target), true).unwrap();
-    assert!(store::ledger_file(&dir).is_file() && !store::system_file(&dir, "site").exists());
-    assert_eq!(files(&dir.join("backups"), "before-systems-").len(), 1);
-    split_whole(&before, &env.ledger, &env.site);
-    let app = App::new(env.ledger, env.site, dir.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
-    works(&app, &key).await;
-    drop(app);
-    let again = store::open_environment(&dir, &old, Some(&target), true).unwrap();
-    assert!(!again.site.tables().unwrap().iter().any(|t| t == "admins"));
-    drop(scratch);
 }
 
 /// A conversion that stops before the ledger is put in place (as a crash would) leaves the old database as it
@@ -183,7 +156,7 @@ async fn a_conversion_stopped_half_way_leaves_the_old_database_usable() {
     // The next start does it all.
     let done = run(false);
     assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
-    let env = store::open_environment(&dir, &old, None, true).unwrap();
+    let env = store::open_environment(&dir, &old).unwrap();
     let mut probe = before.clone();
     // The command that converted it made a key.
     probe.get_mut("api_keys").unwrap().clear();

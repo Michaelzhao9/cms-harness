@@ -1,10 +1,9 @@
-//! Round four: answers compressed for browsers that take gzip, and Postgres over TLS.
+//! Round four: answers compressed for browsers that take gzip.
 
 mod common;
 
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use cms_harness::auth::Scope;
-use cms_harness::db::Connection;
 use cms_harness::Shared;
 use common::*;
 use http_body_util::BodyExt;
@@ -137,112 +136,4 @@ async fn a_compressed_file_is_still_revalidated() {
     assert_eq!(format!("W/{strong}"), weak);
     let (status, _, _) = fetch(&app, "/style.css", &[("if-none-match", &strong)]).await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
-}
-
-// ---- 2: Postgres over TLS, as `sslmode` says ----
-
-/// `url` with one more query parameter.
-fn with(url: &str, param: &str) -> String {
-    format!("{url}{}{param}", if url.contains('?') { '&' } else { '?' })
-}
-
-/// `url` with another host name.
-fn host(url: &str, name: &str) -> String {
-    let at = url.find('@').unwrap() + 1;
-    let end = at + url[at..].find([':', '/']).unwrap();
-    format!("{}{name}{}", &url[..at], &url[end..])
-}
-
-fn password(url: &str) -> &str {
-    let creds = &url["postgres://".len()..url.find('@').unwrap()];
-    creds.split_once(':').map_or("", |(_, p)| p)
-}
-
-/// Whether this connection is encrypted, as the server sees it.
-fn encrypted(conn: &Connection) -> bool {
-    conn.query_row("SELECT CASE WHEN ssl THEN 1 ELSE 0 END FROM pg_stat_ssl WHERE pid = pg_backend_pid()", [], |r| r.get::<_, i64>(0)).unwrap() == 1
-}
-
-fn refused(url: &str) -> String {
-    let e = Connection::open_scratch(url).err().unwrap_or_else(|| panic!("connected: {}", url.replace(password(url), "…"))).to_string();
-    assert!(password(url).is_empty() || !e.contains(password(url)), "the password is never said: {e}");
-    e
-}
-
-#[test]
-fn an_sslmode_libpq_does_not_have_and_a_root_that_cannot_be_read_are_said_before_connecting() {
-    // Nothing listens on port 1: these are refused before anything is asked of a server.
-    let e = refused("postgres://u:pa55-secret@127.0.0.1:1/db?sslmode=sometimes");
-    assert!(e.contains("sslmode") && e.contains("verify-full"), "{e}");
-    let e = refused("postgres://u:pa55-secret@127.0.0.1:1/db?sslmode=verify-full&sslrootcert=/nowhere/ca.pem");
-    assert!(e.contains("sslrootcert") && e.contains("/nowhere/ca.pem"), "{e}");
-}
-
-#[test]
-fn on_a_server_without_tls_prefer_falls_back_to_plain_and_require_is_refused() {
-    let Ok(url) = std::env::var("HC_TEST_DATABASE_URL") else { return };
-    assert!(!encrypted(&Connection::open_scratch(&with(&url, "sslmode=prefer")).unwrap()));
-    assert!(!encrypted(&Connection::open_scratch(&with(&url, "sslmode=disable")).unwrap()));
-    let e = refused(&with(&url, "sslmode=require"));
-    assert!(e.contains("不接受加密连接"), "{e}");
-}
-
-/// The Postgres that takes TLS only, its certificate made for `localhost` (in subjectAltName) by the CA in its
-/// `sslrootcert`, with that certificate itself beside it as `server.crt`:
-/// `postgres://user:password@localhost:port/db?sslrootcert=/path/ca.crt`.
-fn tls_url() -> Option<String> {
-    std::env::var("HC_TEST_TLS_DATABASE_URL").ok()
-}
-
-#[test]
-fn verify_full_trusts_the_very_certificate_sslrootcert_holds_and_still_checks_its_name() {
-    // What a certificate that signs itself comes to: no CA in `sslrootcert`, the server's own certificate instead.
-    let Some(url) = tls_url() else { return };
-    let (bare, root) = url.split_once("?sslrootcert=").unwrap();
-    let pinned = format!("{bare}?sslrootcert={}/server.crt", root.rsplit_once('/').unwrap().0);
-    assert!(encrypted(&Connection::open_scratch(&with(&pinned, "sslmode=verify-full")).unwrap()));
-    let elsewhere = with(&with(&host(&pinned, "elsewhere.invalid"), "hostaddr=127.0.0.1"), "sslmode=verify-full");
-    assert!(refused(&elsewhere).contains("主机名"));
-    assert!(encrypted(&Connection::open_scratch(&elsewhere.replace("verify-full", "verify-ca")).unwrap()));
-}
-
-#[test]
-fn require_encrypts_the_writer_every_reader_and_a_connection_of_its_own() {
-    let Some(url) = tls_url() else { return };
-    let url = with(&url, "sslmode=require");
-    let app = app_on(Connection::open_scratch(&url).unwrap());
-    assert!(encrypted(&app.conn()));
-    let reader = app.read();
-    assert!(reader.read_only() && encrypted(&reader));
-    drop(reader);
-    // What a backup or a conversion opens.
-    assert!(encrypted(&Connection::open(&url).unwrap()));
-}
-
-#[test]
-fn verify_full_checks_the_chain_and_the_host_name() {
-    let Some(url) = tls_url() else { return };
-    assert!(encrypted(&Connection::open_scratch(&with(&url, "sslmode=verify-full")).unwrap()));
-    // The same server, reached under a name its certificate does not carry.
-    let elsewhere = with(&host(&url, "elsewhere.invalid"), "hostaddr=127.0.0.1");
-    let e = refused(&with(&elsewhere, "sslmode=verify-full"));
-    assert!(e.contains("证书") && e.contains("主机名"), "{e}");
-    // verify-ca checks the chain only.
-    assert!(encrypted(&Connection::open_scratch(&with(&elsewhere, "sslmode=verify-ca")).unwrap()));
-    // Without its own root, the system's roots do not know who signed the certificate.
-    let bare = url.split_once('?').map_or(url.as_str(), |(u, _)| u);
-    for mode in ["verify-full", "verify-ca"] {
-        let e = refused(&with(bare, &format!("sslmode={mode}")));
-        assert!(e.contains("签发"), "{mode}: {e}");
-    }
-}
-
-#[test]
-fn a_server_that_takes_only_tls_refuses_disable_and_saying_nothing() {
-    let Some(url) = tls_url() else { return };
-    let bare = url.split_once('?').map_or(url.as_str(), |(u, _)| u);
-    for plain in [with(&url, "sslmode=disable"), bare.to_string()] {
-        let e = refused(&plain);
-        assert!(e.contains("只接受加密连接") && e.contains("sslmode=require"), "{e}");
-    }
 }

@@ -905,10 +905,9 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
     // What the run writes is kept or undone as one; a write that fails undoes only itself, so the script can carry on.
     // With no transaction around it the run is one of its own, and on SQLite that takes the write lock before the
     // script starts, while waiting for another process that is writing is still possible: SQLite refuses at once
-    // a run that has read and then wants to write while one is (`Connection::wait_for_writers`). On Postgres it
-    // waits for another server's run (`Connection::take_turn`). The clock starts after: waiting is not running.
-    // A reader takes no turn: nothing it does waits for, or holds up, another run.
-    let whole = conn.savepoint("hc_fn").and_then(|s| if reading.is_some() { Ok(s) } else { conn.take_turn().map(|()| s) });
+    // a run that has read and then wants to write while one is (`Connection::wait_for_writers`). The clock starts
+    // after: waiting is not running.
+    let whole = conn.savepoint("hc_fn");
     let clock = Clock::new(TIME);
     let started = clock.started;
     let failed = |error: String, logs: Vec<String>| Outcome { status: 500, logs, error: Some(error), ms: started.elapsed().as_millis() as u64, ..Default::default() };
@@ -972,10 +971,10 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                             // Waiting for its turn at the writer is not running, as before a run starts.
                             let waited = Instant::now();
                             let taken = match writer.get_or_init(on.writer) {
-                                Some(w) => w.savepoint("hc_fn").and_then(|s| w.take_turn().map(|()| Some(s))),
+                                Some(w) => w.savepoint("hc_fn").map(Some),
                                 // The connection it is on is the writer. A deadline left on it from before a wait
                                 // for a service is past by now, and is not what this wait is counted by.
-                                None => conn.stop_at(None).and_then(|()| conn.take_turn()).map(|()| None),
+                                None => conn.stop_at(None).map(|()| None),
                             };
                             clock.wait(waited.elapsed());
                             match taken {

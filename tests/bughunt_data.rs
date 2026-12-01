@@ -1,12 +1,10 @@
-//! What a read-through of the data layer found: a copy of an environment that leaves a collection out of search,
-//! taking a release back when it changed, deleted or first wrote something that is not a record, a new address
-//! that waits with its draft, a write refused half-way, and two values the engines read differently.
+//! What a read-through of the data layer found: taking a release back when it changed, deleted or first wrote
+//! something that is not a record, a new address that waits with its draft, a write refused half-way, and two
+//! values the engines read differently.
 
 mod common;
 
-use cms_harness::convert::copy_all;
-use cms_harness::db::Connection;
-use cms_harness::{store, Shared};
+use cms_harness::Shared;
 use common::*;
 use serde_json::{json, Value};
 
@@ -33,43 +31,8 @@ fn names(list: &Value) -> Vec<&str> {
     list.as_array().unwrap().iter().filter_map(Value::as_str).collect()
 }
 
-fn count(conn: &Connection, of: &str) -> i64 {
-    conn.query_row(&format!("SELECT count(*) FROM {of}"), [], |r| r.get(0)).unwrap()
-}
-
 fn slug(app: &Shared, id: i64) -> Value {
     ok(app, &reader(), "get_record", json!({"id": id}))["slug"].clone()
-}
-
-#[test]
-fn an_environment_with_a_collection_left_out_of_search_is_copied() {
-    let app = app();
-    pages(&app, json!({}));
-    page(&app, "找得到的");
-    ok(&app, &builder(), "create_collection", json!({"name": "readings", "title": "读数", "search": false, "note": "建",
-        "fields": [{"name": "word", "title": "词", "type": "text"}]}));
-    ok(&app, &builder(), "create_record", json!({"collection": "readings", "data": {"word": "zebra"}, "note": "写"}));
-    publish_all(&app);
-    let mut targets = vec![store::setup(Connection::open_in_memory().unwrap()).unwrap()];
-    if let Ok(url) = std::env::var("HC_TEST_DATABASE_URL") {
-        targets.push(store::setup(Connection::open_scratch(&url).unwrap()).unwrap());
-    }
-    for to in targets {
-        copy_all(&app.conn(), &to, false).unwrap();
-        assert_eq!((count(&to, "records WHERE published IS NOT NULL"), count(&to, "search"), count(&to, "search_skip")), (2, 1, 1));
-    }
-
-    // Over an environment that left the other collection out: what is searched follows what came in.
-    let other = common::app();
-    pages(&other, json!({"search": false}));
-    page(&other, "原来不搜的");
-    publish_all(&other);
-    copy_all(&app.conn(), &other.conn(), true).unwrap();
-    {
-        let to = other.conn();
-        assert_eq!((count(&to, "search"), count(&to, "search_skip")), (1, 1));
-    }
-    assert_eq!(ok(&other, &builder(), "search", json!({"q": "找得到的"})).as_array().map(Vec::len), Some(1));
 }
 
 #[test]

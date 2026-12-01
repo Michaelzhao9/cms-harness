@@ -261,8 +261,7 @@ fn run_due_in(sys: &crate::System, now: i64) -> usize {
             match seen {
                 Some((p, due, more, failed)) if p == plan && (slot > due || more) => {
                     // Written down before it runs: whatever happens to the run, this time is not run twice. Only
-                    // over what was just read: of two servers on one Postgres database, the one that finds it
-                    // already changed leaves the turn to the other. (One SQLite file has one server.)
+                    // over what was just read: whoever finds it already changed leaves the turn to the other.
                     if let Ok(0) = conn.execute("UPDATE timer_runs SET due = ?2, more = 0 WHERE name = ?1 AND due = ?3 AND more = ?4", params![t.name, slot, due, more]) {
                         continue;
                     }

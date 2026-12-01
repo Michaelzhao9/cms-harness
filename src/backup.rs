@@ -1,16 +1,14 @@
 //! Backups. A whole one is the environment: the ledger (`ledger.db`), every system's database
 //! (`systems/<name>/data.db`, a SQLite file) and uploads (system `site`'s under `uploads/`, another's under
 //! `systems/<name>/uploads/`), and `backup.json` saying when and from what. One system's backup is its database and
-//! its uploads alone, without the ledger. The same on both engines, so a backup made on one restores into the
-//! other: SQLite writes a consistent copy of itself (`VACUUM INTO`), Postgres is copied into a new SQLite file
-//! (`convert`). A backup from before systems (`harness.db`, everything in one database) restores too, as system
+//! its uploads alone, without the ledger. SQLite writes a consistent copy of itself (`VACUUM INTO`). A backup from
+//! before systems (`harness.db`, everything in one database) restores too, as system
 //! `site` and the ledger: its ledger is taken out as an environment's is at its first start of this version
 //! (`store::convert_old`). Each system's own data (`systems/<name>/app.db`, `appdata`) goes with it when it has some,
 //! copied as SQLite copies itself; an archive without it (an older one) restores as well. Restoring checks the archive first, keeps a backup of what it replaces under
-//! `<data>/backups/`, then puts the databases in: SQLite swaps the files, Postgres takes its rows in one
-//! transaction.
+//! `<data>/backups/`, then puts the databases in: it swaps the files.
 
-use crate::db::{Connection, Engine};
+use crate::db::Connection;
 use crate::systems::SITE;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -90,21 +88,7 @@ pub fn save_old(conn: &Connection, data_dir: &Path) -> Result<PathBuf, String> {
     crate::store::private_dir(&dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
     let path = dir.join(format!("before-systems-{}.zip", chrono_now().replace(':', "-")));
     let tmp = data_dir.join(format!(".backup-{}.db", rand_suffix()));
-    let copied = match conn.engine() {
-        Engine::Sqlite => save_db(conn, &tmp),
-        // Both kinds of tables in the one SQLite file, as the older version has them.
-        Engine::Postgres => (|| {
-            remove_db(&tmp);
-            crate::store::private_file(&tmp).map_err(|e| e.to_string())?;
-            let fail = |e: anyhow::Error| e.to_string();
-            let copy = crate::store::setup(crate::store::setup_ledger(Connection::open(&tmp).map_err(|e| e.to_string())?).map_err(fail)?).map_err(fail)?;
-            crate::convert::copy_all(conn, &copy, false)?;
-            crate::convert::copy_tables(conn, &copy, &crate::convert::ledger_only().collect::<Vec<_>>())?;
-            copy.checkpoint().map_err(|e| e.to_string())
-        })()
-        .map_err(|e| format!("复制数据库失败：{e}")),
-    };
-    let written = copied.and_then(|()| {
+    let written = save_db(conn, &tmp).and_then(|()| {
         let file = crate::store::private_file(&path).map_err(|e| format!("写备份失败：{e}"))?;
         write_zip(&[(OLD.into(), tmp.clone())], 1, &[("uploads/".into(), data_dir.join("uploads"))], vec![], file)
     });
@@ -128,8 +112,8 @@ fn kept(data_dir: &Path, name: &str, write: impl FnOnce(std::fs::File) -> Result
     written.map(|()| path)
 }
 
-/// One system alone, kept as `<data>/backups/system-<name>-<time>.zip` before it is deleted or moved to another
-/// engine (`systems::delete`, `systems::convert`); returns where. It restores alone (`restore_system_live`).
+/// One system alone, kept as `<data>/backups/system-<name>-<time>.zip` before it is deleted (`systems::delete`);
+/// returns where. It restores alone (`restore_system_live`).
 pub fn save_system(app: &crate::App, system: &crate::System) -> Result<PathBuf, String> {
     kept(&app.data_dir, &format!("system-{}", system.name), |file| write_live(app, &[system], false, file))
 }
@@ -140,21 +124,12 @@ pub fn save_db(conn: &Connection, to: &Path) -> Result<(), String> {
     remove_db(to);
     // The copy is everything the database holds: the empty file made here, the owner's alone, is what gets filled.
     crate::store::private_file(to).map_err(|e| format!("复制数据库失败：{e}"))?;
-    let copied = match conn.engine() {
-        Engine::Sqlite => conn.execute("VACUUM INTO ?1", [&*to.to_string_lossy()]).map(drop).map_err(|e| e.to_string()),
-        // No file to copy: every row goes into a new SQLite database, closed with its log folded in.
-        Engine::Postgres => crate::store::open(&to.to_string_lossy()).map_err(|e| e.to_string()).and_then(|copy| {
-            crate::convert::copy_all(conn, &copy, false)?;
-            copy.checkpoint().map_err(|e| e.to_string())
-        }),
-    };
-    copied.map_err(|e| format!("复制数据库失败：{e}"))
+    conn.execute("VACUUM INTO ?1", [&*to.to_string_lossy()]).map(drop).map_err(|e| format!("复制数据库失败：{e}"))
 }
 
 /// The whole backup of a running server, on connections of its own as the command line has, so no writer is held
 /// while the databases are copied and zipped: SQLite copies one state of the file while the writer goes on
-/// writing, and on Postgres a reader's transaction sees one state of the database. A database in memory has the
-/// writer alone.
+/// writing. A database in memory has the writer alone.
 pub fn export_live(app: &crate::App, out: impl Write + Seek) -> Result<(), String> {
     let systems = app.systems();
     write_live(app, &systems.iter().map(|s| &**s).collect::<Vec<_>>(), true, out)
@@ -189,15 +164,11 @@ fn write_live(app: &crate::App, systems: &[&crate::System], with_ledger: bool, o
 
 /// A connection of its own to `system`'s database; `None` where it has none to be had (in memory).
 fn own(system: &crate::System) -> crate::db::Result<Option<Connection>> {
-    let (path, more) = {
-        let conn = system.read();
-        (conn.path().map(String::from), conn.readers())
-    };
-    match (path.as_deref(), more) {
-        (Some(""), _) | (None, None) => Ok(None),
+    let path = system.read().path().map(String::from);
+    match path.as_deref() {
+        Some("") | None => Ok(None),
         // A reader cannot copy a SQLite file: `VACUUM INTO` counts as a write.
-        (Some(path), _) => Connection::open(path).map(Some),
-        (None, Some(open)) => open().map(Some),
+        Some(path) => Connection::open(path).map(Some),
     }
 }
 
@@ -481,20 +452,9 @@ fn swap_file(unpacked: &Path, db_path: &Path) -> Result<(), String> {
     moved
 }
 
-/// Postgres has no file to swap: the unpacked database's rows take the place of what `conn` holds, all of them or
-/// none.
-fn copy_in(unpacked: &Path, conn: &Connection) -> Result<(), String> {
-    let copied = crate::store::open(&unpacked.to_string_lossy()).map_err(|e| e.to_string()).and_then(|from| crate::convert::copy_all(&from, conn, true));
-    remove_db(unpacked);
-    copied.map(drop).map_err(|e| format!("换上备份的数据库失败：{e}"))
-}
-
-/// Puts an unpacked database in for `conn`, whose writer the caller holds: a SQLite file swapped (the connection
-/// closed first and opened again on the one put in), or the rows put into Postgres. `saved` is said when it fails.
-fn put(conn: &mut Connection, from: &Path, sqlite: bool, saved: &Path, ledger: bool) -> Result<(), String> {
-    if !sqlite {
-        return copy_in(from, conn);
-    }
+/// Puts an unpacked database in for `conn`, whose writer the caller holds: the file swapped (the connection closed
+/// first and opened again on the one put in). `saved` is said when it fails.
+fn put(conn: &mut Connection, from: &Path, saved: &Path, ledger: bool) -> Result<(), String> {
     let path = PathBuf::from(conn.path().unwrap_or_default());
     // Close the old connection before its files are replaced.
     *conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
@@ -532,7 +492,7 @@ fn before_restore(app: &crate::App, name: &str, titles: &[(String, String)], led
     kept(&app.data_dir, name, |file| write(ledger, &parts, &app.data_dir, file))
 }
 
-/// Where the automatic backup before a restore or a `convert --replace` goes: `<data>/backups/before-restore-<time>.zip`,
+/// Where the automatic backup before a restore goes: `<data>/backups/before-restore-<time>.zip`,
 /// of an environment that is its `ledger` and system `site` alone.
 pub fn safety_copy(ledger: &Connection, site: &Connection, data_dir: &Path) -> Result<PathBuf, String> {
     kept(data_dir, "before-restore", |file| export(ledger, site, data_dir, file))
@@ -557,8 +517,8 @@ fn settle(sys: Option<&crate::System>, conn: &Connection, data_dir: &Path, went_
 }
 
 /// Restores a running server's whole environment: unpacks and checks the archive, saves a backup of the current
-/// environment, then puts the backup's databases in while holding the writers (SQLite: closes the readers, swaps
-/// the files and reopens them; Postgres: one transaction each, which readers see all of or none of). Each system
+/// environment, then puts the backup's databases in while holding the writers (it closes the readers, swaps the
+/// files and reopens them). Each system
 /// of the archive goes into the system of its name, kept where it is now; one the harness does not hold is made,
 /// a SQLite file of its own; one the harness holds and the archive does not is taken out of it (its data stays
 /// where it was, and in the backup taken before). Each restored system's own data is put back as the archive has
@@ -578,12 +538,10 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
     // its readers are paused: a read would wait for the writer held below).
     let listed = crate::systems::locations(&app.ledger().read());
     let titles = crate::systems::titles(&app.ledger().read());
-    // On SQLite no reader stays on a file that is about to go: they are closed, and open again on the one put in.
-    // Before the writers are taken: a run on a reader that goes on to write waits for the writer, and is waited
-    // for. (Asked in a statement of its own: the writer asked which engine this is would be held to the end of
-    // the next.) The systems' writers are taken before the ledger's, as everywhere (`App::ledger`).
-    let sqlite: Vec<bool> = systems.iter().map(|s| s.conn().engine() == Engine::Sqlite).collect();
-    let _closed: Vec<Option<crate::Paused>> = systems.iter().zip(&sqlite).map(|(s, sqlite)| sqlite.then(|| s.pause_readers())).collect();
+    // No reader stays on a file that is about to go: they are closed, and open again on the one put in. Before the
+    // writers are taken: a run on a reader that goes on to write waits for the writer, and is waited for. The
+    // systems' writers are taken before the ledger's, as everywhere (`App::ledger`).
+    let _closed: Vec<crate::Paused> = systems.iter().map(|s| s.pause_readers()).collect();
     let _closed_ledger = app.ledger().pause_readers();
     let mut held: Vec<crate::Writer> = systems.iter().map(|s| s.conn()).collect();
     // Their own data closed too, each after its writer and before the ledger's, before anything changes: it is
@@ -612,7 +570,7 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
     let mut done = Ok(());
     for (name, title, file) in &unpacked.systems {
         done = match systems.iter().position(|s| s.name == *name) {
-            Some(i) => put(&mut held[i], file, sqlite[i], &saved, false),
+            Some(i) => put(&mut held[i], file, &saved, false),
             None => {
                 let at = crate::store::system_file(&app.data_dir, name);
                 swap_file(file, &at).and_then(|()| crate::store::open(&at.to_string_lossy()).map_err(|e| format!("打开恢复后的数据库失败：{e}")).map(|c| made.push((name.clone(), title.clone(), c))))
@@ -623,7 +581,7 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
         }
     }
     let ledger_in = done
-        .and_then(|()| put(&mut ledger, &ledger_file, true, &saved, true))
+        .and_then(|()| put(&mut ledger, &ledger_file, &saved, true))
         .and_then(|()| unpacked.systems.iter().try_for_each(|(name, _, _)| put_app(&app.data_dir, name, unpacked.app(name))));
     unpacked.remove();
     ledger_in?;
@@ -631,17 +589,17 @@ pub fn restore_live(app: &crate::App, bytes: &[u8]) -> Result<PathBuf, String> {
     let fail = |e: crate::db::Error| format!("恢复后记下系统失败：{e}");
     let names: Vec<&String> = unpacked.systems.iter().map(|(n, _, _)| n).collect();
     for (name, title, _) in &unpacked.systems {
-        let (engine, location) = listed.iter().find(|(n, _, _)| n == name).map_or(("sqlite".to_string(), format!("systems/{name}/data.db")), |(_, e, l)| (e.clone(), l.clone()));
+        let location = listed.iter().find(|(n, _)| n == name).map_or(format!("systems/{name}/data.db"), |(_, l)| l.clone());
         // An archive that names no title for it (one from before systems) keeps the one it has here.
         let title = if title == name { titles.iter().find(|(n, _)| n == name).map_or(title, |(_, t)| t) } else { title };
         ledger
             .execute(
-                "INSERT INTO systems(name, title, engine, location) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(name) DO UPDATE SET engine = excluded.engine, location = excluded.location",
-                crate::db::params![name, title, engine, location],
+                "INSERT INTO systems(name, title, engine, location) VALUES (?1, ?2, 'sqlite', ?3) ON CONFLICT(name) DO UPDATE SET engine = excluded.engine, location = excluded.location",
+                crate::db::params![name, title, location],
             )
             .map_err(fail)?;
     }
-    for (name, _, _) in crate::systems::locations(&ledger).into_iter().filter(|(n, _, _)| !names.contains(&n)) {
+    for (name, _) in crate::systems::locations(&ledger).into_iter().filter(|(n, _)| !names.contains(&n)) {
         ledger.execute("DELETE FROM systems WHERE name = ?1", [&name]).map_err(fail)?;
     }
     ledger.execute_batch(LOGINS).map_err(|e| format!("恢复后清理登录失败：{e}"))?;
@@ -700,8 +658,7 @@ pub fn restore_system_live(app: &crate::App, name: &str, bytes: &[u8]) -> Result
     }
     let unpacked = unpack(bytes, &app.data_dir, Some(name))?;
     let titles = crate::systems::titles(&app.ledger().read());
-    let sqlite = sys.conn().engine() == Engine::Sqlite;
-    let _closed = sqlite.then(|| sys.pause_readers());
+    let _closed = sys.pause_readers();
     let mut conn = sys.conn();
     let _closed_app = match sys.close_app() {
         Ok(c) => c,
@@ -718,7 +675,7 @@ pub fn restore_system_live(app: &crate::App, name: &str, bytes: &[u8]) -> Result
             return Err(e);
         }
     };
-    let put_in = put(&mut conn, &unpacked.systems[0].2, sqlite, &saved, false).and_then(|()| put_app(&app.data_dir, name, unpacked.app(name)));
+    let put_in = put(&mut conn, &unpacked.systems[0].2, &saved, false).and_then(|()| put_app(&app.data_dir, name, unpacked.app(name)));
     unpacked.remove();
     put_in?;
     settle(Some(&sys), &conn, &app.data_dir, &went_to)?;

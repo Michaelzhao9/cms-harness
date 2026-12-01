@@ -2,7 +2,7 @@
 
 use crate::auth::Actor;
 use crate::schema::CollectionDef;
-use crate::db::{params, Value as Sql, Connection, Engine, OptionalExtension};
+use crate::db::{params, Value as Sql, Connection, OptionalExtension};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
@@ -274,7 +274,6 @@ fn live_def_opt(conn: &Connection, name: &str) -> Result<Option<CollectionDef>, 
 }
 
 fn drop_indexes(conn: &Connection, collection: &str, keep: &[String]) -> Result<(), String> {
-    crate::feed::settle(conn)?;
     let prefix = format!("hc:{collection}:");
     let old = conn.indexes().map_err(|e| e.to_string())?;
     for (name, _) in old.into_iter().filter(|(n, _)| n.starts_with(&prefix) && !keep.contains(n)) {
@@ -286,24 +285,15 @@ fn drop_indexes(conn: &Connection, collection: &str, keep: &[String]) -> Result<
 /// Makes the field indexes of `def` match its `index` / `unique` fields: one partial expression index per field,
 /// on exactly the expression `query` filters by.
 pub fn sync_indexes(conn: &Connection, def: &CollectionDef) -> Result<(), String> {
-    crate::feed::settle(conn)?;
     let mut keep = vec![];
-    let have = conn.indexes().map_err(|e| e.to_string())?;
-    let engine = conn.engine();
     for f in def.fields.iter().filter(|f| f.index || f.unique) {
-        let kind = crate::query::Kind::of(f);
         // (its name, what it is on, which records of the collection are in it)
-        let mut wanted = vec![(crate::query::index_name(&def.name, &f.name), crate::query::indexed(engine, &f.name, kind), "")];
+        let mut wanted = vec![(crate::query::index_name(&def.name, &f.name), crate::query::indexed(&f.name), "")];
         if f.unique {
             // Drafts must not clash either (`check_unique`); only the records that have one are in this index.
-            wanted.push((crate::query::index_name(&def.name, &format!("{}:draft", f.name)), crate::query::field(engine, "draft", &f.name, kind), " AND draft IS NOT NULL"));
+            wanted.push((crate::query::index_name(&def.name, &format!("{}:draft", f.name)), crate::query::field("draft", &f.name), " AND draft IS NOT NULL"));
         }
         for (name, on, only) in wanted {
-            // Postgres's expression says how the field is compared, so an index made when the field was of another
-            // type no longer serves: it is made again.
-            if have.iter().any(|(n, sql)| *n == name && !sql.contains(kind.mark(engine))) {
-                conn.execute(&format!("DROP INDEX \"{name}\""), []).map_err(|e| format!("删除索引“{name}”失败：{e}"))?;
-            }
             conn.execute(&format!("CREATE INDEX IF NOT EXISTS \"{name}\" ON records({on}) WHERE collection = '{}'{only}", def.name), [])
                 .map_err(|e| format!("创建索引“{name}”失败：{e}"))?;
             keep.push(name);
@@ -311,13 +301,7 @@ pub fn sync_indexes(conn: &Connection, def: &CollectionDef) -> Result<(), String
     }
     for fields in &def.indexes {
         let name = crate::query::index_name(&def.name, &fields.join("+"));
-        let kinds: Vec<crate::query::Kind> = fields.iter().map(|f| def.field(f).map_or(crate::query::Kind::Text, crate::query::Kind::of)).collect();
-        // ponytail: made again only when a kind's mark is missing altogether; on Postgres an index left over from
-        // when two of its fields had swapped types is not used. Name it by its kinds if that ever happens.
-        if have.iter().any(|(n, sql)| *n == name && !kinds.iter().all(|k| sql.contains(k.mark(engine)))) {
-            conn.execute(&format!("DROP INDEX \"{name}\""), []).map_err(|e| format!("删除索引“{name}”失败：{e}"))?;
-        }
-        let on: Vec<String> = fields.iter().zip(&kinds).map(|(f, k)| crate::query::indexed(engine, f, *k)).collect();
+        let on: Vec<String> = fields.iter().map(|f| crate::query::indexed(f)).collect();
         conn.execute(&format!("CREATE INDEX IF NOT EXISTS \"{name}\" ON records({}) WHERE collection = '{}'", on.join(", "), def.name), [])
             .map_err(|e| format!("创建索引“{name}”失败：{e}"))?;
         keep.push(name);
@@ -367,8 +351,8 @@ pub fn insert_record(conn: &Connection, actor: &Actor, collection: &str, doc: &V
 /// The lookups that find another record (not `?2`) of `collection` holding `?1` in field `f`: among live values,
 /// and unless `live_only` among drafts. One statement for each, on exactly the expressions `sync_indexes` indexes:
 /// an OR over both walks the whole collection for every record written. Both names must be `valid_name`s.
-pub fn unique_sql(engine: Engine, collection: &str, f: &crate::schema::FieldDef, live_only: bool) -> Vec<String> {
-    let on = |col: &str| crate::query::field(engine, col, &f.name, crate::query::Kind::of(f));
+pub fn unique_sql(collection: &str, f: &crate::schema::FieldDef, live_only: bool) -> Vec<String> {
+    let on = |col: &str| crate::query::field(col, &f.name);
     let live = format!("SELECT id FROM records WHERE collection = '{collection}' AND id IS DISTINCT FROM ?2 AND {} = ?1 LIMIT 1", on("published"));
     let drafts = format!("SELECT id FROM records WHERE collection = '{collection}' AND id IS DISTINCT FROM ?2 AND draft IS NOT NULL AND {} = ?1 LIMIT 1", on("draft"));
     if live_only { vec![live] } else { vec![live, drafts] }
@@ -386,7 +370,7 @@ pub fn check_unique(conn: &Connection, def: &CollectionDef, id: Option<i64>, doc
         }
         let Some(p) = doc.get(&f.name).and_then(crate::query::to_sql) else { continue };
         let mut other: Option<i64> = None;
-        for sql in unique_sql(conn.engine(), &def.name, f, live_only) {
+        for sql in unique_sql(&def.name, f, live_only) {
             other = other.or(conn.query_row(&sql, params![p, id], |r| r.get(0)).optional().map_err(|e| format!("检查字段“{}”是否唯一失败：{e}", f.name))?);
         }
         if let Some(other) = other {
@@ -434,7 +418,7 @@ pub fn held_live(conn: &Connection, def: &CollectionDef, f: &crate::schema::Fiel
     if given.is_empty() {
         return Ok(vec![false; values.len()]);
     }
-    let on = crate::query::field(conn.engine(), "published", &f.name, crate::query::Kind::of(f));
+    let on = crate::query::field("published", &f.name);
     let mut k = 0;
     let mut column = |v: &Option<_>| match v {
         None => "0".to_string(),
@@ -656,11 +640,10 @@ fn names(conn: &Connection, sql: &str) -> Result<Vec<String>, String> {
 const WAITS: &str = "(draft IS NOT NULL OR draft_deleted = 1)";
 
 /// SQL for the records that wait to be published, oldest first.
-pub fn pending_records_sql(engine: Engine) -> String {
+pub fn pending_records_sql() -> String {
     // SQLite keeps no count of what an index of part of a table holds and takes it for half the table, so it
-    // would read every record instead: it is told. Postgres counts, and chooses by itself.
-    let told = if engine == Engine::Sqlite { " INDEXED BY records_pending" } else { "" };
-    format!("SELECT id FROM records{told} WHERE {WAITS} ORDER BY id")
+    // would read every record instead: it is told.
+    format!("SELECT id FROM records INDEXED BY records_pending WHERE {WAITS} ORDER BY id")
 }
 
 /// SQL for how many records the collection `name` (an SQL expression) holds, tombstones not counted. Two counts,
@@ -690,7 +673,7 @@ fn pending_targets(conn: &Connection) -> Result<Vec<Target>, String> {
     if !names(conn, "SELECT 'notes' FROM notes WHERE draft IS NOT NULL")?.is_empty() {
         out.push(Target::Notes);
     }
-    let mut stmt = conn.prepare(&pending_records_sql(conn.engine())).map_err(|e| format!("读取待发布清单失败：{e}"))?;
+    let mut stmt = conn.prepare(&pending_records_sql()).map_err(|e| format!("读取待发布清单失败：{e}"))?;
     let ids = stmt.query_map([], |r| r.get(0)).map_err(|e| format!("读取待发布清单失败：{e}"))?;
     for id in ids {
         out.push(Target::Record(id.map_err(|e| format!("读取待发布清单失败：{e}"))?));
@@ -940,7 +923,7 @@ fn unique_among(conn: &Connection, def: &CollectionDef, docs: &[(i64, Value)], p
     if !crate::schema::valid_name(&def.name) || fields.iter().any(|f| !crate::schema::valid_name(&f.name)) {
         return Err(format!("集合“{}”的名字或字段名不合法，无法检查唯一性。", def.name));
     }
-    // A value as both engines compare it: a number by what it is worth, so 5 and 5.0 are the same.
+    // A value as SQLite compares it: a number by what it is worth, so 5 and 5.0 are the same.
     let key = |v: &Value| match v {
         Value::String(s) => Some(format!("s{s}")),
         Value::Number(n) => n.as_f64().map(|f| format!("n{f}")),
@@ -951,7 +934,7 @@ fn unique_among(conn: &Connection, def: &CollectionDef, docs: &[(i64, Value)], p
     let mut failed = std::collections::HashSet::new();
     for f in fields {
         let kind = Kind::of(f);
-        let on = crate::query::field(conn.engine(), "published", &f.name, kind);
+        let on = crate::query::field("published", &f.name);
         // Only values of the field's own kind: anything else the field checks have already reported.
         let held: Vec<(i64, &Value, Sql)> = docs
             .iter()
@@ -1533,8 +1516,6 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
         let text = format!("{} 发布了 {} 处修改：{note}", actor.name, published.len());
         crate::hooks::fire(&tx, "publish", &text, serde_json::json!({ "release_id": release, "published": published, "note": note, "by": actor.name }));
         tx.commit().map_err(fail)?;
-        // Postgres indexes what went live here, not in a trigger. If this fails the next search does it.
-        let _ = crate::search::refresh(conn);
     }
     // Without a commit, dropping the transaction rolls everything back.
     Ok(Release { id: release, published, skipped })

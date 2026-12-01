@@ -222,36 +222,6 @@ async fn a_member_who_may_not_read_gets_no_stream() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
-/// Postgres: two writers, the one that began first committing last. A client that read in between must still get
-/// both, so a change is numbered as it becomes visible, not as it is written. (Today the page cache's counter
-/// keeps two writers of live records from overlapping at all; it is switched off here, so the feed is shown to
-/// keep its order by itself.)
-#[test]
-fn on_postgres_a_change_committed_late_is_not_skipped() {
-    let Ok(url) = std::env::var("HC_TEST_DATABASE_URL") else { return };
-    let conn = cms_harness::store::setup(cms_harness::db::Connection::open_scratch(&url).unwrap()).unwrap();
-    conn.execute_batch("ALTER TABLE records DISABLE TRIGGER epochs_records").unwrap();
-    let schema: String = conn.query_row("SELECT current_schema()", [], |r| r.get(0)).unwrap();
-    let open = || {
-        let mut c = postgres::Client::connect(&url, postgres::NoTls).unwrap();
-        c.batch_execute(&format!("SET search_path = {schema}")).unwrap();
-        c
-    };
-    let (mut early, mut late) = (open(), open());
-    let insert = "INSERT INTO records(collection, published) VALUES ('notes', '{}') RETURNING id";
-    early.batch_execute("BEGIN").unwrap();
-    let first: i64 = early.query_one(insert, &[]).unwrap().get(0);
-    late.batch_execute("BEGIN").unwrap();
-    let second: i64 = late.query_one(insert, &[]).unwrap().get(0);
-    late.batch_execute("COMMIT").unwrap();
-
-    let seen = cms_harness::feed::changed(&conn, "notes", 0, None, 100).unwrap();
-    assert_eq!(seen.records, [(second, false)]);
-    early.batch_execute("COMMIT").unwrap();
-    let later = cms_harness::feed::changed(&conn, "notes", seen.cursor, None, 100).unwrap();
-    assert_eq!(later.records, [(first, false)], "the change that became visible after the read comes after its cursor");
-}
-
 #[tokio::test]
 async fn one_client_cannot_hold_every_stream() {
     let app = app();

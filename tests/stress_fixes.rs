@@ -6,27 +6,17 @@ mod common;
 
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use cms_harness::auth::Scope;
-use cms_harness::db::{params, params_from_iter, Connection, Engine, Params};
+use cms_harness::db::{params, params_from_iter, Connection, Params};
 use cms_harness::{routes, Shared};
 use common::*;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-/// The query plan of `sql`, one step a line, as the engine tells it. Each has its own words, so what is asked of
-/// a plan is written once for each: SQLite says what a step looks up by, Postgres which index it reads.
+/// The query plan of `sql`, one step a line, as SQLite tells it: what each step looks up by.
 fn plan(conn: &Connection, sql: &str, params: impl Params) -> String {
-    let (explain, column) = match conn.engine() {
-        Engine::Sqlite => ("EXPLAIN QUERY PLAN", 3),
-        Engine::Postgres => {
-            // A table this small is read whole unless Postgres is told not to: with that priced out, a
-            // `Seq Scan` left in a plan is one no index could have taken the place of.
-            conn.execute_batch("SET enable_seqscan = off").unwrap();
-            ("EXPLAIN", 0)
-        }
-    };
-    let mut st = conn.prepare(&format!("{explain} {sql}")).unwrap();
-    let steps: Vec<String> = st.query_map(params, |r| r.get::<_, String>(column)).unwrap().map(Result::unwrap).collect();
+    let mut st = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    let steps: Vec<String> = st.query_map(params, |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect();
     steps.join("\n")
 }
 
@@ -37,13 +27,6 @@ fn whether_a_slug_is_taken_is_an_index_lookup() {
     let app = app();
     let conn = app.conn();
     let plan = plan(&conn, routes::TAKEN_SQL, params!["news", 1, "x"]);
-    if conn.engine() == Engine::Postgres {
-        assert!(!plan.contains("Seq Scan"), "a table is read whole:\n{plan}");
-        for index in ["records_slug", "records_draft_slug", "url_history_pkey"] {
-            assert!(plan.contains(&format!(" {index} ")), "{index} is not read:\n{plan}");
-        }
-        return;
-    }
     for step in plan.lines().filter(|l| l.contains("records") || l.contains("url_history")) {
         assert!(step.starts_with("SEARCH") && (step.contains("(collection=? AND slug=?)") || step.contains("(collection=? AND draft_slug=?)")), "not a lookup by slug: {step}\n{plan}");
     }
@@ -108,12 +91,9 @@ fn a_unique_value_is_looked_up_by_index_in_live_records_and_in_drafts() {
     let def = cms_harness::changes::live_def(&conn, "news").unwrap();
     for live_only in [true, false] {
         // The live values first, then the drafts: each in the index made for it.
-        for (sql, index) in cms_harness::changes::unique_sql(conn.engine(), "news", def.field("slug").unwrap(), live_only).iter().zip(["hc:news:slug", "hc:news:slug:draft"]) {
+        for (sql, index) in cms_harness::changes::unique_sql("news", def.field("slug").unwrap(), live_only).iter().zip(["hc:news:slug", "hc:news:slug:draft"]) {
             let plan = plan(&conn, sql, params!["x", 1]);
-            match conn.engine() {
-                Engine::Sqlite => assert!(plan.lines().all(|step| step.starts_with(&format!("SEARCH records USING INDEX {index} "))), "{sql}\n{plan}"),
-                Engine::Postgres => assert!(plan.contains(&format!(" \"{index}\" ")) && !plan.contains("Seq Scan"), "{sql}\n{plan}"),
-            }
+            assert!(plan.lines().all(|step| step.starts_with(&format!("SEARCH records USING INDEX {index} "))), "{sql}\n{plan}");
         }
     }
     drop(conn);
@@ -131,7 +111,7 @@ fn list_sql(conn: &Connection, params: &[(&str, &str)]) -> [(String, Vec<cms_har
     let def = cms_harness::changes::live_def(conn, "news").unwrap();
     let params: Vec<(String, String)> = params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     let (q, _) = cms_harness::query::parse_params(&def, &params).unwrap();
-    [cms_harness::query::live_count_sql(conn.engine(), &def, &q), cms_harness::query::live_sql(conn.engine(), &def, &q)]
+    [cms_harness::query::live_count_sql(&def, &q), cms_harness::query::live_sql(&def, &q)]
 }
 
 /// SQLite's account of them: the count's plan, whether the count reads anything out of a record (a `Column` step
@@ -149,15 +129,7 @@ fn a_list_is_counted_inside_an_index_and_read_in_order() {
     news(&app);
     publish_all(&app);
     // What follows reads SQLite's plans and the steps of its programs, and holds SQLite to the index this project
-    // pins a list to. Postgres takes no such hint and picks by its own count of the rows (with a handful, any
-    // index will do), so one thing is asked of it: a filtered list can be counted in the field's index.
-    if app.conn().engine() == Engine::Postgres {
-        let conn = app.conn();
-        let [count, _] = list_sql(&conn, &[("tag", "公司")]);
-        let plan = plan(&conn, &count.0, params_from_iter(&count.1));
-        assert!(plan.contains(" \"hc:news:tag\" ") && !plan.contains("Seq Scan"), "{plan}");
-        return;
-    }
+    // pins a list to.
     // The default list: the live records of the collection, newest first.
     let (count, opens, page) = list_plans(&app, &[]);
     assert!(count.contains("INDEX records_live") && !opens, "{count}");
@@ -272,44 +244,16 @@ async fn a_write_waits_for_another_writer_instead_of_failing() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Postgres's (runs when `HC_TEST_DATABASE_URL` is set): there is no one write lock, and what two writers can
-/// both want is a row. Another server holds the counters every live write bumps: the write waits for them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn on_postgres_a_write_waits_for_the_rows_another_writer_holds() {
-    let Ok(url) = std::env::var("HC_TEST_DATABASE_URL") else { return };
-    // One schema both open, as servers given one address open one database.
-    let helper = Connection::open_scratch(&url).unwrap();
-    let schema = format!("hc_shared_{:016x}", rand::random::<u64>());
-    helper.execute_batch(&format!("CREATE SCHEMA {schema}")).unwrap();
-    let shared = format!("{url}{}options=-c%20search_path%3D{schema}", if url.contains('?') { '&' } else { '?' });
-    let dir = data_dir();
-    let app = app_on(cms_harness::store::open(&shared).unwrap(), &dir);
-    writes_wait(&app, || another_writer(&shared, "BEGIN; UPDATE epochs SET n = n + 1;")).await;
-    drop(app);
-    helper.execute_batch(&format!("DROP SCHEMA {schema} CASCADE")).unwrap();
-    let _ = std::fs::remove_dir_all(dir);
-}
-
 #[cfg(unix)]
 #[test]
 fn only_the_owner_can_read_the_database_the_uploads_and_a_backup() {
     use std::os::unix::fs::PermissionsExt;
     let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())).permissions().mode() & 0o777;
-    // On the engine the other tests run on. Only SQLite's database is a file here; the uploads and the backups
-    // are files on both.
-    let (app, dir) = match std::env::var("HC_TEST_DATABASE_URL") {
-        Ok(_) => {
-            let dir = data_dir();
-            (app_on(store(), &dir), dir)
-        }
-        Err(_) => file_app(),
-    };
+    let (app, dir) = file_app();
     assert_eq!(mode(&dir), 0o700, "the data directory");
     news(&app);
-    if app.conn().engine() == Engine::Sqlite {
-        for name in ["harness.db", "harness.db-wal", "harness.db-shm"] {
-            assert_eq!(mode(&dir.join(name)), 0o600, "{name}");
-        }
+    for name in ["harness.db", "harness.db-wal", "harness.db-shm"] {
+        assert_eq!(mode(&dir.join(name)), 0o600, "{name}");
     }
     // A 1x1 PNG.
     let png = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==").unwrap();

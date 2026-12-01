@@ -1,6 +1,6 @@
 //! What runs by itself, and what is saved and moved, for every system: timers, routines' and hooks' rounds run in
 //! each; a backup holds the ledger and every system and restores the whole; one system is backed up and restored
-//! alone; one system is converted between SQLite and Postgres while the others stay; an export is one system's.
+//! alone; an export is one system's.
 mod common;
 
 use cms_harness::{backup, store, App, Shared};
@@ -17,12 +17,8 @@ const MIN: i64 = 60;
 fn two() -> (Shared, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("hc-systems-{:016x}", rand::random::<u64>()));
     std::fs::create_dir_all(dir.join("uploads")).unwrap();
-    let postgres = std::env::var("HC_TEST_DATABASE_URL").ok();
-    let conn = if postgres.is_some() { common::store() } else { store::open(dir.join("site.db").to_str().unwrap()).unwrap() };
+    let conn = store::open(dir.join("site.db").to_str().unwrap()).unwrap();
     let app = App::new(common::file_ledger(&dir), conn, dir.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
-    if let Some(url) = postgres {
-        let _ = app.postgres.set(url);
-    }
     cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
     ok(&app, &builder(), "create_system", json!({"name": "b", "title": "乙", "note": "x"}));
     for sys in ["site", "b"] {
@@ -116,50 +112,6 @@ fn one_system_restored_alone_leaves_the_other_as_it_was() {
     backup::restore_system_live(&app, "b", &kept).unwrap();
     assert_eq!(notes(&app, "b"), ["b 原来的"]);
     assert!(ok(&app, &builder(), "list_systems", json!({})).as_array().unwrap().iter().any(|s| s["name"] == "b"));
-}
-
-/// Needs Postgres: runs when `HC_TEST_DATABASE_URL` is set.
-#[test]
-fn converting_b_to_postgres_leaves_a_on_sqlite() {
-    let Ok(url) = std::env::var("HC_TEST_DATABASE_URL") else { return };
-    let (app, dir) = two();
-    // Names of their own: tests share the server.
-    let (a, b) = (format!("a-{:08x}", rand::random::<u32>()), format!("b-{:08x}", rand::random::<u32>()));
-    for name in [&a, &b] {
-        ok(&app, &builder(), "create_system", json!({"name": name, "title": name, "note": "x"}));
-        ok(&app, &builder(), "create_collection", json!({"system": name, "name": "notes", "title": "笔记", "note": "x", "fields": [{"name": "title", "title": "标题", "type": "text"}]}));
-        write(&app, name, &format!("{name} 原来的"));
-    }
-    let engine = |name: &str| ok(&app, &builder(), "list_systems", json!({})).as_array().unwrap().iter().find(|s| s["name"] == name).unwrap()["engine"].as_str().unwrap().to_string();
-    assert_eq!((engine(&a), engine(&b)), ("sqlite".to_string(), "sqlite".to_string()));
-    ok(&app, &builder(), "convert_system", json!({"name": b, "engine": "postgres", "note": "x"}));
-    assert_eq!((engine(&a), engine(&b)), ("sqlite".to_string(), "postgres".to_string()));
-    assert_eq!(notes(&app, &b), [format!("{b} 原来的")]);
-    write(&app, &b, "在 Postgres 上写的");
-    assert!(app.system(&b).unwrap().read().server().is_some(), "B is on Postgres now");
-    assert!(app.system(&a).unwrap().read().server().is_none(), "A stays on SQLite");
-    assert_eq!(notes(&app, &a), [format!("{a} 原来的")]);
-    assert!(!dir.join("systems").join(&b).join("data.db").exists(), "its SQLite file went, after a backup of it");
-    // And back.
-    ok(&app, &builder(), "convert_system", json!({"name": b, "engine": "sqlite", "note": "x"}));
-    assert_eq!(engine(&b), "sqlite");
-    assert_eq!(notes(&app, &b), [format!("{b} 原来的"), "在 Postgres 上写的".to_string()]);
-    let pg = cms_harness::db::Connection::open(&url).unwrap();
-    let there: i64 = pg.query_row("SELECT count(*) FROM information_schema.schemata WHERE schema_name = ?1", [cms_harness::systems::schema_of(&b)], |r| r.get(0)).unwrap();
-    assert_eq!(there, 0, "its schema went, after a backup of it");
-    // Opened again at start as the ledger says.
-    let again = App::new(store::open_ledger(dir.join("ledger.db").to_str().unwrap()).unwrap(), common::store(), dir.clone(), "http://127.0.0.1:4200".into(), "x".into());
-    let _ = again.postgres.set(url);
-    cms_harness::systems::open_all(&again).unwrap();
-    assert_eq!(notes(&again, &b).len(), 2);
-}
-
-#[test]
-fn only_the_top_account_converts_a_system_and_never_site() {
-    let (app, _) = two();
-    assert!(err(&app, &editor(), "convert_system", json!({"name": "b", "engine": "sqlite", "note": "x"})).contains("structure"));
-    assert!(err(&app, &builder(), "convert_system", json!({"name": "b", "engine": "sqlite", "note": "x"})).contains("已经"));
-    assert!(err(&app, &builder(), "convert_system", json!({"name": "site", "engine": "postgres", "note": "x"})).contains("site"));
 }
 
 #[tokio::test]

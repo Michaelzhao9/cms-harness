@@ -2,8 +2,8 @@
 //! harness keeps a small ledger of its own beside them (`App::ledger`). Here is one system as the server holds it:
 //! its writer and readers, and what the server keeps in memory about that one database.
 
-use crate::db::{self, Connection, Engine};
-use crate::{cache, func, search, App};
+use crate::db::{self, Connection};
+use crate::{cache, func, App};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -25,8 +25,7 @@ pub struct System {
     /// removes the log, and a reader cannot.
     readers: Readers,
     /// The one connection that writes: whatever may write takes its turn on it (`conn`).
-    // ponytail: one writer behind a lock, so writes (function runs among them) queue. Postgres could take several
-    // writers at once if write throughput matters.
+    // ponytail: one writer behind a lock, so writes (function runs among them) queue, as SQLite has one writer.
     conn: Mutex<Connection>,
     /// Rendered live pages, kept until something they read is published again. Its count of writes is also what
     /// the server's short-lived readings of this database go by (`cache::Recent`).
@@ -177,14 +176,6 @@ impl System {
         self.readers.back.notify_all();
     }
 
-    /// Puts `conn`, another database with the same data, in place of the one this system is on, for whoever
-    /// holds its `writer` with its readers paused (`convert`): the readers open on it from then on. Returns the one
-    /// it was on.
-    pub fn replace(&self, writer: &mut Writer<'_>, conn: Connection) -> Connection {
-        *self.readers.open.lock().unwrap_or_else(|e| e.into_inner()) = conn.readers().map(Arc::new);
-        std::mem::replace(&mut **writer, conn)
-    }
-
     /// Closes every reader, waiting for those out to come back, and opens none until what this returns is dropped:
     /// for whoever replaces the database under them (a restore). Reads meanwhile queue for the writer.
     pub fn pause_readers(&self) -> Paused<'_> {
@@ -229,10 +220,6 @@ impl Drop for Writer<'_> {
     fn drop(&mut self) {
         // SQLite: the log is kept from growing without end under readers that never all stop.
         self.0.trim_log(LOG_LIMIT);
-        // Postgres indexes what was written for search here, not in a trigger (`search::refresh`), and a reader
-        // cannot: so no writer lets go with that undone, and a search on a reader finds what was just written.
-        // (One short query when nothing changed; nothing at all on SQLite.)
-        let _ = search::refresh(&self.0);
         // What it wrote is committed: a cached page is not served on the page cache's old reading of the counters.
         self.1.wrote();
     }
@@ -385,27 +372,19 @@ pub fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The Postgres schema a system kept there is in: `sys_<name>`, its `-` as `_` (which no name has).
-pub fn schema_of(name: &str) -> String {
-    format!("sys_{}", name.replace('-', "_"))
+/// System `site` in the ledger's list, once: an environment from before the list has it too. (The ledger's
+/// `engine` column is always `sqlite`: older versions also wrote `postgres` there.)
+pub(crate) fn register_site(ledger: &Connection, title: &str) -> db::Result<()> {
+    ledger.execute("INSERT INTO systems(name, title, engine, location) VALUES (?1, ?2, 'sqlite', 'systems/site/data.db') ON CONFLICT(name) DO NOTHING", db::params![SITE, title]).map(drop)
 }
 
-/// System `site` in the ledger's list, once: an environment from before the list has it too.
-pub(crate) fn register_site(ledger: &Connection, title: &str, engine: Engine) -> db::Result<()> {
-    let (engine, location) = match engine {
-        Engine::Sqlite => ("sqlite", "systems/site/data.db"),
-        Engine::Postgres => ("postgres", "HC_DATABASE_URL"),
-    };
-    ledger.execute("INSERT INTO systems(name, title, engine, location) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(name) DO NOTHING", db::params![SITE, title, engine, location]).map(drop)
-}
-
-/// A system as the ledger lists it: (name, title, engine, location, created_at).
-type Listed = (String, String, String, String, String);
+/// A system as the ledger lists it: (name, title, location, created_at).
+type Listed = (String, String, String, String);
 
 /// The systems the ledger lists: `site`, then the others in the order they were made.
 fn listed(ledger: &Connection) -> db::Result<Vec<Listed>> {
-    let mut q = ledger.prepare("SELECT name, title, engine, location, created_at FROM systems ORDER BY name <> 'site', created_at, name")?;
-    let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+    let mut q = ledger.prepare("SELECT name, title, location, created_at FROM systems ORDER BY name <> 'site', created_at, name")?;
+    let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
     rows.collect()
 }
 
@@ -414,36 +393,28 @@ pub(crate) fn titles(ledger: &Connection) -> Vec<(String, String)> {
     listed(ledger).unwrap_or_default().into_iter().map(|(n, t, ..)| (n, t)).collect()
 }
 
-/// Each listed system's name, engine and location.
-pub(crate) fn locations(ledger: &Connection) -> Vec<(String, String, String)> {
-    listed(ledger).unwrap_or_default().into_iter().map(|(n, _, e, l, _)| (n, e, l)).collect()
+/// Each listed system's name and location.
+pub(crate) fn locations(ledger: &Connection) -> Vec<(String, String)> {
+    listed(ledger).unwrap_or_default().into_iter().map(|(n, _, l, _)| (n, l)).collect()
 }
 
-/// Every system the harness holds: its name, title, engine and when it was made.
+/// Every system the harness holds: its name, title and when it was made.
 pub fn list(app: &App) -> Result<Value, String> {
     let rows = listed(&app.ledger().read()).map_err(|e| format!("读取系统列表失败：{e}"))?;
-    Ok(Value::Array(rows.into_iter().map(|(name, title, engine, _, created_at)| json!({ "name": name, "title": title, "engine": engine, "created_at": created_at })).collect()))
+    Ok(Value::Array(rows.into_iter().map(|(name, title, _, created_at)| json!({ "name": name, "title": title, "created_at": created_at })).collect()))
 }
 
-/// The database of a system the ledger lists, opened and set up: a SQLite file under the data folder, or a schema
-/// of the Postgres server the environment is on (`App::postgres`).
-fn open(app: &App, engine: &str, location: &str) -> Result<Connection, String> {
-    let opened = match engine {
-        "postgres" => {
-            let url = app.postgres.get().ok_or("这个环境没有连 Postgres（HC_DATABASE_URL），打不开放在 Postgres 里的系统")?;
-            Connection::open_schema(url, location).map_err(|e| e.to_string()).and_then(|c| crate::store::setup(c).map_err(|e| e.to_string()))
-        }
-        _ => crate::store::open(&app.data_dir.join(location).to_string_lossy()).map_err(|e| e.to_string()),
-    };
-    opened.map_err(|e| format!("打不开数据库（{location}）：{e}"))
+/// The database of a system the ledger lists, opened and set up: a SQLite file under the data folder.
+fn open(app: &App, location: &str) -> Result<Connection, String> {
+    crate::store::open(&app.data_dir.join(location).to_string_lossy()).map_err(|e| format!("打不开数据库（{location}）：{e}"))
 }
 
 /// Opens every system the ledger lists besides `site` (which `App::new` was given): at start. One that cannot be
 /// opened is said and left out; the others are served.
 pub fn open_all(app: &App) -> Result<(), String> {
     let rows = listed(&app.ledger().read()).map_err(|e| format!("读取系统列表失败：{e}"))?;
-    for (name, _, engine, location, _) in rows.into_iter().filter(|r| r.0 != SITE) {
-        match open(app, &engine, &location) {
+    for (name, _, location, _) in rows.into_iter().filter(|r| r.0 != SITE) {
+        match open(app, &location) {
             Ok(conn) => app.add_system(Arc::new(System::new(&name, app.data_dir.clone(), app.data_dir.join("systems").join(&name), conn))),
             Err(e) => eprintln!("系统“{name}”没有打开：{e}"),
         }
@@ -451,14 +422,13 @@ pub fn open_all(app: &App) -> Result<(), String> {
     Ok(())
 }
 
-/// Makes a new system: its own database (`engine` `sqlite`, the default: `systems/<name>/data.db`; `postgres`: the
-/// schema `sys_<name>` of the environment's Postgres) with a system's tables, its folder for uploads, and its line
-/// in the ledger. Empty: no 端, no pages, no accounts.
+/// Makes a new system: its own database (`systems/<name>/data.db`) with a system's tables, its folder for uploads,
+/// and its line in the ledger. Empty: no 端, no pages, no accounts.
 /// `people`: how its 端 take accounts — `Shared` (one list of people for the whole system, each with their roles,
 /// every 端 letting in whom it lets in: a system made new) or `PerEnd` (each 端 its own list, as an 端 moved in
 /// from `site` brings it).
-pub fn create(app: &App, name: &str, title: &str, engine: Option<&str>) -> Result<Value, String> {
-    create_with(app, name, title, engine, People::Shared)
+pub fn create(app: &App, name: &str, title: &str) -> Result<Value, String> {
+    create_with(app, name, title, People::Shared)
 }
 
 /// How a system's 端 take accounts (`create`).
@@ -468,7 +438,7 @@ pub enum People {
     PerEnd,
 }
 
-pub fn create_with(app: &App, name: &str, title: &str, engine: Option<&str>, people: People) -> Result<Value, String> {
+pub fn create_with(app: &App, name: &str, title: &str, people: People) -> Result<Value, String> {
     check_name(name)?;
     let title = title.trim();
     if title.is_empty() || title.chars().count() > 40 || crate::schema::unseen(title) {
@@ -479,29 +449,14 @@ pub fn create_with(app: &App, name: &str, title: &str, engine: Option<&str>, peo
         return Err(format!("已经有叫“{name}”的系统了。"));
     }
     let dir = app.data_dir.join("systems").join(name);
-    let (engine, location) = match engine.unwrap_or("sqlite") {
-        "sqlite" => ("sqlite", format!("systems/{name}/data.db")),
-        "postgres" if app.postgres.get().is_some() => ("postgres", schema_of(name)),
-        "postgres" => return Err("这个环境没有连 Postgres（HC_DATABASE_URL）：新系统只能放在 SQLite 文件里（engine 写 sqlite 或不写）。".into()),
-        other => return Err(format!("engine 只能是 sqlite 或 postgres，不能是“{other}”。")),
-    };
+    let location = format!("systems/{name}/data.db");
     // What is there already is somebody's: a system is never made over it.
-    let left = match engine {
-        "sqlite" => app.data_dir.join(&location).exists(),
-        _ => !Connection::open_schema(app.postgres.get().map_or("", |u| u.as_str()), &location).and_then(|c| c.tables()).map_err(|e| format!("连不上 Postgres：{e}"))?.is_empty(),
-    };
-    if left {
+    if app.data_dir.join(&location).exists() {
         return Err(format!("“{name}”的位置（{location}）上已经有数据了，没有动它：换一个名字，或者先把那里的数据挪走。"));
     }
     crate::store::private_dir(&dir).map_err(|e| format!("创建系统的文件夹失败：{e}"))?;
-    let undo = || {
-        if engine == "sqlite" {
-            let _ = std::fs::remove_dir_all(&dir);
-        } else if let Some(url) = app.postgres.get() {
-            let _ = Connection::open(url).and_then(|c| c.execute_batch(&format!("DROP SCHEMA IF EXISTS {location} CASCADE")));
-        }
-    };
-    let conn = match open(app, engine, &location) {
+    let undo = || drop(std::fs::remove_dir_all(&dir));
+    let conn = match open(app, &location) {
         Ok(c) => c,
         Err(e) => {
             undo();
@@ -509,7 +464,7 @@ pub fn create_with(app: &App, name: &str, title: &str, engine: Option<&str>, peo
         }
     };
     // The new database is nobody else's yet: holding it while the ledger is written makes nobody wait.
-    let added = app.ledger().conn().execute("INSERT INTO systems(name, title, engine, location) VALUES (?1, ?2, ?3, ?4)", db::params![name, title, engine, location]);
+    let added = app.ledger().conn().execute("INSERT INTO systems(name, title, engine, location) VALUES (?1, ?2, 'sqlite', ?3)", db::params![name, title, location]);
     if let Err(e) = added {
         drop(conn);
         undo();
@@ -521,94 +476,7 @@ pub fn create_with(app: &App, name: &str, title: &str, engine: Option<&str>, peo
         let _ = conn.execute("INSERT INTO site_settings(key, value) VALUES ('accounts', 'system') ON CONFLICT(key) DO UPDATE SET value = 'system'", []);
     }
     app.add_system(Arc::new(System::new(name, app.data_dir.clone(), dir, conn)));
-    Ok(json!({ "name": name, "title": title, "engine": engine }))
-}
-
-/// Moves system `name`'s data to the other engine (`sqlite`: `systems/<name>/data.db`; `postgres`: the schema
-/// `sys_<name>` of the environment's Postgres). A backup of it is taken first (`backup::save_system`); its writer
-/// is held and its readers paused while it is copied, then the copy is put in under the same `System`
-/// (`System::replace`) and the ledger says where it is now; the old file or schema goes after. `site` is not
-/// moved here: its place follows `HC_DATABASE_URL`.
-pub fn convert(app: &App, name: &str, engine: &str) -> Result<Value, String> {
-    if name == SITE {
-        return Err("系统 site 用哪种数据库跟着服务器的设置走（HC_DATABASE_URL），不在这里换。".into());
-    }
-    let sys = app.system(name).ok_or_else(|| format!("没有叫“{name}”的系统：list_systems 列出这个环境里的系统。"))?;
-    let now = locations(&app.ledger().read()).into_iter().find(|(n, ..)| n == name).map(|(_, e, _)| e).unwrap_or_default();
-    if now == engine {
-        return Err(format!("系统“{name}”已经在 {engine} 上了。"));
-    }
-    let file = crate::store::system_file(&app.data_dir, name);
-    let (target, location) = match engine {
-        "postgres" => {
-            let url = app.postgres.get().ok_or("这个环境没有连 Postgres（HC_DATABASE_URL），系统换不到 Postgres 上。")?;
-            let schema = schema_of(name);
-            let fail = |e: db::Error| format!("连不上 Postgres：{e}");
-            if !Connection::open_schema(url, &schema).and_then(|c| c.tables()).map_err(fail)?.is_empty() {
-                return Err(format!("Postgres 里 {schema} 上已经有数据了，没有动它。"));
-            }
-            (open(app, "postgres", &schema)?, schema)
-        }
-        "sqlite" => {
-            if file.exists() {
-                return Err(format!("“{name}”的位置（{}）上已经有数据了，没有动它。", file.display()));
-            }
-            crate::store::private_dir(file.parent().unwrap_or(&app.data_dir)).map_err(|e| format!("创建系统的文件夹失败：{e}"))?;
-            (open(app, "sqlite", &format!("systems/{name}/data.db"))?, format!("systems/{name}/data.db"))
-        }
-        other => return Err(format!("engine 只能是 sqlite 或 postgres，不能是“{other}”。")),
-    };
-    // What was made for it goes again when it is not put in.
-    let undo = |target: Connection| match engine {
-        "postgres" => drop(target.execute_batch(&format!("DROP SCHEMA IF EXISTS {location} CASCADE"))),
-        _ => {
-            drop(target);
-            crate::backup::remove_db(&file);
-        }
-    };
-    // Its own data (`app.db`) stays where it is: it is a SQLite file of its folder whichever engine the system is on
-    // (`appdata`).
-    let saved = match crate::backup::save_system(app, &sys) {
-        Ok(p) => p,
-        Err(e) => {
-            undo(target);
-            return Err(e);
-        }
-    };
-    let _paused = sys.pause_readers();
-    let mut writer = sys.conn();
-    if let Err(e) = crate::convert::copy_all(&writer, &target, false).and_then(|_| crate::changes::sync_all_indexes(&target)) {
-        drop(writer);
-        undo(target);
-        return Err(format!("没有换：{e}"));
-    }
-    let old = sys.replace(&mut writer, target);
-    // Its writer is held, then the ledger's (`App::ledger`).
-    let noted = app.ledger().conn().execute("UPDATE systems SET engine = ?2, location = ?3 WHERE name = ?1", db::params![name, engine, location]);
-    if let Err(e) = noted {
-        let target = sys.replace(&mut writer, old);
-        drop(writer);
-        undo(target);
-        return Err(format!("没有换：记下系统的新位置失败：{e}"));
-    }
-    sys.cache.clear();
-    drop(writer);
-    // The old one goes: what it held is in the backup taken first.
-    match now.as_str() {
-        "postgres" => {
-            if let Err(e) = old.execute_batch(&format!("DROP SCHEMA IF EXISTS {} CASCADE", schema_of(name))) {
-                eprintln!("系统“{name}”原来的 Postgres schema 没删掉：{e}");
-            }
-        }
-        _ => {
-            let path = old.path().filter(|p| !p.is_empty()).map(PathBuf::from);
-            drop(old);
-            if let Some(path) = path {
-                crate::backup::remove_db(&path);
-            }
-        }
-    }
-    Ok(json!({ "name": name, "engine": engine, "backup": saved.file_name().map(|f| f.to_string_lossy().into_owned()) }))
+    Ok(json!({ "name": name, "title": title }))
 }
 
 /// Deletes system `name` and everything in it, for good: its database, its uploads, its own data (`app.db`, in its
@@ -633,17 +501,9 @@ fn take_out(app: &App, name: &str, system: Arc<System>) -> Result<(), String> {
     // Taken out first, so no new request or call finds it; then its line in the ledger, without holding its
     // connection (`App::ledger`).
     app.remove_system(name);
-    let engine = app.ledger().read().query_row("SELECT engine FROM systems WHERE name = ?1", [name], |r| r.get::<_, String>(0)).unwrap_or_default();
     if let Err(e) = app.ledger().conn().execute("DELETE FROM systems WHERE name = ?1", [name]) {
         app.add_system(system);
         return Err(format!("从系统列表里去掉“{name}”失败：{e}"));
-    }
-    if engine == "postgres" {
-        let _readers = system.pause_readers();
-        let dropped = system.conn().execute_batch(&format!("DROP SCHEMA IF EXISTS {} CASCADE", schema_of(name)));
-        if let Err(e) = dropped {
-            eprintln!("系统“{name}”的 Postgres schema 没删掉：{e}");
-        }
     }
     let dir = system.dir.clone();
     // ponytail: a request still holding the system finishes on it; its SQLite file is removed from under it (Unix

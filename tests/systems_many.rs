@@ -51,7 +51,6 @@ fn only_the_top_account_makes_and_deletes_systems() {
     let listed = ok(&app, &reader(), "list_systems", json!({}));
     let names: Vec<&str> = listed.as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["site", "staff-2"]);
-    assert_eq!(listed[1]["engine"], "sqlite");
     let e = err(&app, &reader(), "list_collections", json!({"system": "nobody"}));
     assert!(e.contains("没有叫“nobody”的系统"), "{e}");
 }
@@ -146,25 +145,4 @@ fn systems_are_opened_again_at_start() {
     assert!(again.system("b").is_none(), "opened at start, by the server");
     cms_harness::systems::open_all(&again).unwrap();
     assert_eq!(titles(&again, "b"), ["还在"]);
-}
-
-#[test]
-fn a_system_on_postgres_is_a_schema_of_its_own() {
-    let Ok(url) = std::env::var("HC_TEST_DATABASE_URL") else { return };
-    let app = app();
-    top(&app);
-    // A name of its own: tests share the server.
-    let name = format!("pg-{:08x}", rand::random::<u32>());
-    let made = ok(&app, &builder(), "create_system", json!({"name": name, "title": "放在 Postgres 里", "engine": "postgres", "note": "x"}));
-    assert_eq!(made["engine"], "postgres");
-    news_in(&app, &name, "在 Postgres 里");
-    assert_eq!(titles(&app, &name), ["在 Postgres 里"]);
-    let schema = cms_harness::systems::schema_of(&name);
-    let there = |schema: &str| {
-        let pg = cms_harness::db::Connection::open(&url).unwrap();
-        pg.query_row("SELECT count(*) FROM information_schema.schemata WHERE schema_name = ?1", [schema], |r| r.get::<_, i64>(0)).unwrap()
-    };
-    assert_eq!(there(&schema), 1);
-    ok(&app, &builder(), "delete_system", json!({"name": name, "confirm": name, "note": "x"}));
-    assert_eq!(there(&schema), 0, "its schema went with it");
 }

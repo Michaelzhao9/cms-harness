@@ -181,8 +181,6 @@ async fn an_upgrade_gives_a_surface_its_people_where_its_tags_tell_them_and_shut
     // As an older environment had them: one list of accounts for every surface, and no word of whose each is.
     // (The index that names the column goes first, or SQLite will not let the column go.)
     old.conn().execute_batch("DROP INDEX IF EXISTS members_account; ALTER TABLE members DROP COLUMN surface").unwrap();
-    // The first server is kept to the end: on Postgres a test's database is gone when the connection that
-    // made it closes (`Connection::open_scratch`).
     let app = app_on(another_server(&old).expect("a database a second server can open"));
 
     // The shop's man, told by the shop's tag, is the shop's now: he signs in there and nowhere else.

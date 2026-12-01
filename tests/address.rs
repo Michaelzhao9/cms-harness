@@ -247,7 +247,7 @@ async fn the_cli_recovers_a_locked_out_admin_without_a_restart() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("https://admin.example.com/admin"), "{}", String::from_utf8_lossy(&out.stdout));
     // The running server reads the choice from the database again within `cache::FRESH`: no restart.
-    let env = cms_harness::store::open_environment(&dir, &dir.join("harness.db"), None, true).unwrap();
+    let env = cms_harness::store::open_environment(&dir, &dir.join("harness.db")).unwrap();
     let app = cms_harness::App::new(env.ledger, env.site, dir.clone(), SITE.into(), "站".into());
     assert_eq!(app.admin_address().as_deref(), Some("https://admin.example.com"));
     assert_eq!(on(&app, SITE_HOST, "/admin/login", None, None, &[]).await.0, StatusCode::NOT_FOUND);

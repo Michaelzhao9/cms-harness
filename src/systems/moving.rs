@@ -45,7 +45,7 @@ pub fn move_end(app: &App, end: &str, to: &str, new_title: Option<&str>) -> Resu
             if app.system(to).is_some() {
                 return Err(format!("已经有叫“{to}”的系统了：挪进它就不要写 new_title。"));
             }
-            create_with(app, to, title, None, super::People::PerEnd)?;
+            create_with(app, to, title, super::People::PerEnd)?;
             true
         }
         None => false,

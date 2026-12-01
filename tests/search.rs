@@ -159,10 +159,7 @@ async fn a_word_in_more_records_than_are_ranked_is_found_among_the_newest() {
     let hits = cms_harness::search::search(&app.conn(), "common", Some("posts"), cms_harness::access::Viewer::Anon, 20).unwrap();
     assert_eq!(hits.len(), 20);
     let oldest_ranked: i64 = app.conn().query_row("SELECT id FROM records WHERE collection = 'posts' ORDER BY id DESC LIMIT 1 OFFSET 4999", [], |r| r.get(0)).unwrap();
-    // On SQLite only: Postgres ranks every match still.
-    if app.conn().engine() == cms_harness::db::Engine::Sqlite {
-        assert!(hits.iter().all(|h| h.id >= oldest_ranked), "ranked among the newest 5000");
-    }
+    assert!(hits.iter().all(|h| h.id >= oldest_ranked), "ranked among the newest 5000");
     let rare = cms_harness::search::search(&app.conn(), "rareword", None, cms_harness::access::Viewer::Anon, 20).unwrap();
     assert_eq!(rare.len(), 1, "a word in few records is found wherever it is, the oldest too");
 }

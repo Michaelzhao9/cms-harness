@@ -5,12 +5,8 @@ use cms_harness::store;
 fn creates_all_tables_and_is_idempotent() {
     let conn = common::store();
     let names = conn.tables().unwrap();
-    // The full-text index is FTS5's five tables on SQLite and two tables of this project's own on Postgres; on
-    // both, the list of collections left out of it.
-    let search: &[&str] = match conn.engine() {
-        cms_harness::db::Engine::Sqlite => &["search", "search_config", "search_content", "search_data", "search_docsize", "search_idx", "search_skip"],
-        cms_harness::db::Engine::Postgres => &["search", "search_skip", "search_stale"],
-    };
+    // The full-text index is FTS5's five tables, and the list of collections left out of it.
+    let search = ["search", "search_config", "search_content", "search_data", "search_docsize", "search_idx", "search_skip"];
     let mut expected = vec!["assistant_notes", "collections", "epochs", "file_uses", "fn_log", "hand_edits", "hook_outbox", "hooks", "known_devices", "member_attempts", "member_connections", "member_files", "member_sessions", "members", "notes", "options", "publish_requests", "record_feed", "records", "releases", "routine_runs", "routine_state", "schedules", "services", "site_files", "site_settings", "surface_assistants", "timer_runs", "url_history", "versions", "views"];
     expected.extend(search);
     expected.sort();

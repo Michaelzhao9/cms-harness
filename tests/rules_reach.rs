@@ -200,18 +200,13 @@ fn looking_into_another_collection_goes_by_its_index() {
         "fields": [{"name": "title", "title": "标题", "type": "text"}, {"name": "org", "title": "组织", "type": "number", "index": true}]}));
     publish_all(&app);
     let conn = app.conn();
-    // SQLite's own words; on Postgres the planner is asked the same question in its words.
     let def = cms_harness::changes::live_def(&conn, "tasks").unwrap();
     let rule = cms_harness::rules::compile(&conn, Some(&def), MEMBER_OF_ITS_ORG, Some(&json!({"id": 7})), None).unwrap();
-    let explain = match conn.engine() {
-        cms_harness::db::Engine::Sqlite => "EXPLAIN QUERY PLAN",
-        cms_harness::db::Engine::Postgres => "EXPLAIN",
-    };
-    let sql = format!("{explain} SELECT id FROM records WHERE collection = 'tasks' AND published IS NOT NULL AND {}", rule.sql);
+    let sql = format!("EXPLAIN QUERY PLAN SELECT id FROM records WHERE collection = 'tasks' AND published IS NOT NULL AND {}", rule.sql);
     let plan: Vec<String> = conn
         .prepare(&sql)
         .unwrap()
-        .query_map(cms_harness::db::params_from_iter(rule.params.clone()), |r| r.get::<_, String>(if conn.engine() == cms_harness::db::Engine::Sqlite { 3 } else { 0 }))
+        .query_map(cms_harness::db::params_from_iter(rule.params.clone()), |r| r.get::<_, String>(3))
         .unwrap()
         .map(Result::unwrap)
         .collect();

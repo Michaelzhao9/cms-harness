@@ -66,7 +66,6 @@ fn snapshot(app: &Office) -> Result<Value, String> {
     let mut out = app.ops.snapshot(now);
     // Each surface of every system as the builder named it, where it answers, and how many accounts it holds.
     let (mut database_bytes, mut readers, mut cache_bytes, mut waiting) = (0u64, (0, 0, 0), 0, 0);
-    let mut engines = vec![];
     for sys in app.systems() {
         let conn = sys.read();
         let listed = crate::ends::list(&conn, &app.name(&conn, false), &|n| crate::ends::url(app, n), sys.name == crate::systems::SITE)?;
@@ -98,15 +97,13 @@ fn snapshot(app: &Office) -> Result<Value, String> {
         let (made, idle, most) = sys.readers();
         readers = (readers.0 + made, readers.1 + idle, readers.2 + most);
         database_bytes += conn.path().filter(|p| !p.is_empty()).and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len());
-        engines.push(if conn.server().is_some() { "Postgres" } else { "SQLite" });
         cache_bytes += sys.cache.bytes();
         waiting += sys.service_waits.load(std::sync::atomic::Ordering::Relaxed);
     }
-    engines.dedup();
     let (made, idle, most) = readers;
     out["server"] = json!({
         "connections": crate::serve::CONNECTIONS.load(std::sync::atomic::Ordering::Relaxed),
-        "database": engines.join(" · "),
+        "database": "SQLite",
         "database_bytes": (database_bytes > 0).then_some(database_bytes),
         "readers": { "open": made, "busy": made.saturating_sub(idle), "most": most },
         "cache_bytes": cache_bytes,

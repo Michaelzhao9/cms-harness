@@ -2,8 +2,6 @@
 //! conversion: the last release cannot read a data folder this version has converted (its one database is now
 //! the ledger and system `site`), and it can restore that backup and serve the site from it. Runs only when
 //! `HC_PREVIOUS_BINARY` names that release's program (CI downloads it); otherwise it passes without checking.
-// ponytail: SQLite only. The same check on Postgres needs the old program pointed at this test's schema; add it
-// if a Postgres environment is ever taken back this way.
 mod common;
 use common::*;
 use serde_json::json;

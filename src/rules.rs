@@ -22,7 +22,7 @@
 
 use crate::members::Member;
 use crate::schema::{CollectionDef, FieldDef, FieldType};
-use crate::db::{params_from_iter, Value as Sql, Connection, Engine, OptionalExtension};
+use crate::db::{params_from_iter, Value as Sql, Connection, OptionalExtension};
 use crate::query::Kind;
 use serde_json::Value;
 
@@ -111,8 +111,7 @@ fn tokens(src: &str) -> Result<Vec<Tok>, String> {
 /// A compiled piece: SQL that is a truth value, SQL that is a value, or the word `null`.
 enum Expr {
     Truth(String),
-    /// With what kind of value it is, which Postgres must know to compare it (`None`: nothing, a NULL). SQLite
-    /// finds out as it goes.
+    /// With what kind of value it is, when that is known (`None`: nothing, a NULL).
     Value(String, Option<Kind>),
     Null,
 }
@@ -134,8 +133,6 @@ pub struct Compiled {
 type Lookup<'a> = &'a dyn Fn(&str) -> Option<CollectionDef>;
 
 struct Compiler<'a> {
-    /// Whose SQL to write.
-    engine: Engine,
     /// The collection the rule is on; none for the door of a surface, which is about the member alone.
     def: Option<&'a CollectionDef>,
     toks: Vec<Tok>,
@@ -161,14 +158,9 @@ fn target_of(f: &FieldDef) -> Option<String> {
     (f.kind == FieldType::Relation && !f.multiple).then(|| f.target.clone()).flatten()
 }
 
-/// SQL for yes and no. Postgres keeps truths and numbers apart.
-fn truth_word(engine: Engine, yes: bool) -> &'static str {
-    match (engine, yes) {
-        (Engine::Sqlite, true) => "1",
-        (Engine::Sqlite, false) => "0",
-        (Engine::Postgres, true) => "TRUE",
-        (Engine::Postgres, false) => "FALSE",
-    }
+/// SQL for yes and no.
+fn truth_word(yes: bool) -> &'static str {
+    if yes { "1" } else { "0" }
 }
 
 impl Compiler<'_> {
@@ -199,39 +191,24 @@ impl Compiler<'_> {
     }
 
     fn truth(&self, e: Expr) -> String {
-        match (e, self.engine) {
-            (Expr::Truth(s), _) => s,
-            (Expr::Value(s, _), Engine::Sqlite) => format!("({s} IS NOT NULL AND {s} IS NOT 0 AND {s} IS NOT '')"),
-            // The same three tests, of which a value of a known kind can fail only two.
-            (Expr::Value(_, None), Engine::Postgres) => "FALSE".into(),
-            (Expr::Value(s, Some(Kind::Text)), Engine::Postgres) => format!("({s} IS NOT NULL AND {s} <> '')"),
-            (Expr::Value(s, Some(_)), Engine::Postgres) => format!("({s} IS NOT NULL AND {s} <> 0)"),
-            (Expr::Null, _) => "NULL".into(),
+        match e {
+            Expr::Truth(s) => s,
+            Expr::Value(s, _) => format!("({s} IS NOT NULL AND {s} IS NOT 0 AND {s} IS NOT '')"),
+            Expr::Null => "NULL".into(),
         }
     }
 
-    /// A field of what was handed over with the request (`from`: the member, or the data), bound.
-    /// - SQLite: the whole JSON is bound, and `json_extract` reads the field.
-    /// - Postgres: the field's own value is bound, so its kind is known here.
+    /// A field of what was handed over with the request (`from`: the member, or the data), bound: the whole JSON is
+    /// bound, and `json_extract` reads the field.
     fn given(&mut self, from: Option<&Value>, f: &str) -> Expr {
-        if self.engine == Engine::Sqlite {
-            let p = self.bind(from.map_or(Sql::Null, |v| Sql::Text(v.to_string())));
-            return Expr::Value(format!("json_extract({p},'$.{f}')"), None);
-        }
-        match from.and_then(|v| v.get(f)) {
-            // Written out, not bound: where only its truth is asked nothing would be left to bind it to.
-            None | Some(Value::Null) => Expr::Value("NULL".into(), None),
-            Some(Value::String(t)) => self.text(t.clone()),
-            // A list or an object is its JSON, as `json_extract` gives it.
-            Some(v @ (Value::Array(_) | Value::Object(_))) => self.text(v.to_string()),
-            Some(v) => Expr::Value(self.bind(crate::query::to_sql(v).unwrap_or(Sql::Null)), Some(Kind::Number)),
-        }
+        let p = self.bind(from.map_or(Sql::Null, |v| Sql::Text(v.to_string())));
+        Expr::Value(format!("json_extract({p},'$.{f}')"), None)
     }
 
-    /// Bound text. Postgres is told to compare it byte by byte, as SQLite does.
+    /// Bound text.
     fn text(&mut self, t: String) -> Expr {
         let p = self.bind(Sql::Text(t));
-        Expr::Value(if self.engine == Engine::Postgres { format!("({p}::text COLLATE \"C\")") } else { p }, Some(Kind::Text))
+        Expr::Value(p, Some(Kind::Text))
     }
 
     fn or(&mut self) -> Result<Expr, String> {
@@ -293,43 +270,28 @@ impl Compiler<'_> {
     /// Two values compared, as SQL that is a truth.
     fn cmp(&self, left: (String, Option<Option<Kind>>), right: (String, Option<Option<Kind>>), op: &str) -> Result<String, String> {
         Ok(match (left, right, op) {
-            ((_, None), (_, None), "==" | "=") => truth_word(self.engine, true).to_string(),
-            ((_, None), (_, None), "!=") => truth_word(self.engine, false).to_string(),
+            ((_, None), (_, None), "==" | "=") => truth_word(true).to_string(),
+            ((_, None), (_, None), "!=") => truth_word(false).to_string(),
             ((_, None), (other, _), "==" | "=") | ((other, _), (_, None), "==" | "=") => format!("({other} IS NULL)"),
             ((_, None), (other, _), "!=") | ((other, _), (_, None), "!=") => format!("({other} IS NOT NULL)"),
             ((_, None), _, _) | (_, (_, None), _) => return Err(format!("null 不能用“{op}”比大小：只能用 == 或 !=。")),
-            ((l, Some(a)), (r, Some(b)), _) => {
+            ((l, Some(_)), (r, Some(_)), _) => {
                 let sql_op = match op {
                     "==" => "=",
                     "!=" => "<>",
                     o => o,
                 };
-                match (a, b) {
-                    // A number against text, which Postgres will not compare. SQLite does, and every number comes
-                    // before every text: so the answer is known unless one of them is missing.
-                    (Some(a), Some(b)) if self.engine == Engine::Postgres && (a == Kind::Text) != (b == Kind::Text) => {
-                        let yes = match op {
-                            "==" | "=" => false,
-                            "!=" => true,
-                            "<" | "<=" => b == Kind::Text,
-                            _ => a == Kind::Text,
-                        };
-                        format!("(CASE WHEN {l} IS NULL OR {r} IS NULL THEN NULL ELSE {} END)", truth_word(self.engine, yes))
-                    }
-                    _ => format!("({l} {sql_op} {r})"),
-                }
+                format!("({l} {sql_op} {r})")
             }
         })
     }
 
     /// A piece as a value to compare: its SQL and kind, or `None` for the word `null`.
     fn value(&self, e: Expr) -> (String, Option<Option<Kind>>) {
-        match (e, self.engine) {
-            (Expr::Truth(s), Engine::Sqlite) => (s, Some(None)),
-            // A truth compared as a value is 1 or 0.
-            (Expr::Truth(s), Engine::Postgres) => (format!("(CASE WHEN {s} THEN 1 WHEN NOT {s} THEN 0 END)"), Some(Some(Kind::Number))),
-            (Expr::Value(s, kind), _) => (s, Some(kind)),
-            (Expr::Null, _) => ("NULL".into(), None),
+        match e {
+            Expr::Truth(s) => (s, Some(None)),
+            Expr::Value(s, kind) => (s, Some(kind)),
+            Expr::Null => ("NULL".into(), None),
         }
     }
 
@@ -430,7 +392,7 @@ impl Compiler<'_> {
             f => match def.field(f).filter(|_| crate::schema::valid_name(f)) {
                 Some(field) => {
                     let kind = Kind::of(field);
-                    Ok((Expr::Value(crate::query::field(self.engine, &format!("{prefix}published"), f, kind), Some(kind)), target_of(field)))
+                    Ok((Expr::Value(crate::query::field(&format!("{prefix}published"), f), Some(kind)), target_of(field)))
                 }
                 None => Err(format!("规则里的 {said}.{f}：集合“{}”没有字段“{f}”。", def.name)),
             },
@@ -505,7 +467,7 @@ impl Compiler<'_> {
     fn clock(&mut self, format: &str) -> Expr {
         self.by_clock = true;
         let sql = format!("strftime('{format}','now')");
-        Expr::Value(if self.engine == Engine::Postgres { format!("({sql} COLLATE \"C\")") } else { sql }, Some(Kind::Text))
+        Expr::Value(sql, Some(Kind::Text))
     }
 }
 
@@ -515,14 +477,14 @@ pub fn other(conn: &Connection, name: &str) -> Option<CollectionDef> {
     crate::changes::live_def(conn, name).ok().or_else(|| crate::changes::collection_view(conn, name).ok().flatten().map(|(d, _)| d))
 }
 
-/// `rule` as SQL in the words of `conn`'s engine, for `member` (as `members::member_json` gives them) and the
+/// `rule` as SQL, for `member` (as `members::member_json` gives them) and the
 /// document the request would write. `def`: the collection the rule is on, or none for a rule about the member alone.
 pub fn compile(conn: &Connection, def: Option<&CollectionDef>, rule: &str, member: Option<&Value>, data: Option<&Value>) -> Result<Compiled, String> {
-    compile_for(conn.engine(), &|name| other(conn, name), def, rule, member, data, true)
+    compile_for(&|name| other(conn, name), def, rule, member, data, true)
 }
 
 /// `compile`, saying whether there is a stored record (`row`): a `create` rule has none.
-fn compile_for(engine: Engine, lookup: Lookup, def: Option<&CollectionDef>, rule: &str, member: Option<&Value>, data: Option<&Value>, row: bool) -> Result<Compiled, String> {
+fn compile_for(lookup: Lookup, def: Option<&CollectionDef>, rule: &str, member: Option<&Value>, data: Option<&Value>, row: bool) -> Result<Compiled, String> {
     let rule = rule.trim();
     if rule.is_empty() {
         return Err("规则是空的：写 public、members、owner、none，或一个条件，比如 record.owner == member.id。".into());
@@ -533,8 +495,8 @@ fn compile_for(engine: Engine, lookup: Lookup, def: Option<&CollectionDef>, rule
     let id = member.and_then(|m| m["id"].as_i64()).map_or(Sql::Null, Sql::Integer);
     let word = |sql: &str, params: Vec<Sql>| Ok(Compiled { sql: sql.into(), params, by_clock: false, reads: vec![] });
     match rule {
-        "public" => return word(truth_word(engine, true), vec![]),
-        "none" => return word(truth_word(engine, false), vec![]),
+        "public" => return word(truth_word(true), vec![]),
+        "none" => return word(truth_word(false), vec![]),
         // Whoever is logged in: a member tried out before they exist (`check_page`) may have no id.
         "members" => return word("(?1 IS NOT NULL)", vec![member.map_or(Sql::Null, |_| Sql::Integer(1))]),
         // The column, not `record.owner`: a collection may have a field of that name.
@@ -542,7 +504,7 @@ fn compile_for(engine: Engine, lookup: Lookup, def: Option<&CollectionDef>, rule
         "owner" => return Err("这里不能用 owner：owner 说的是一条已有的记录是谁提交的，这里还没有记录。".into()),
         _ => {}
     }
-    let mut c = Compiler { engine, def, toks: tokens(rule)?, at: 0, params: vec![], member, data, row, lookup, inner: None, reach: 0, by_clock: false, reads: vec![] };
+    let mut c = Compiler { def, toks: tokens(rule)?, at: 0, params: vec![], member, data, row, lookup, inner: None, reach: 0, by_clock: false, reads: vec![] };
     let whole = c.or()?;
     let sql = c.truth(whole);
     if let Some(extra) = c.peek() {
@@ -554,10 +516,9 @@ fn compile_for(engine: Engine, lookup: Lookup, def: Option<&CollectionDef>, rule
     Ok(Compiled { sql, params: c.params, by_clock: c.by_clock, reads: c.reads })
 }
 
-/// Whether `rule` can be kept on `def`: it parses and names only what exists. (Which engine's SQL it would be
-/// plays no part in that.) `lookup` finds the other collections it may name.
+/// Whether `rule` can be kept on `def`: it parses and names only what exists. `lookup` finds the other collections it may name.
 pub fn check_with(lookup: Lookup, def: &CollectionDef, rule: &str) -> Result<(), String> {
-    compile_for(Engine::Sqlite, lookup, Some(def), rule, None, None, true).map(|_| ())
+    compile_for(lookup, Some(def), rule, None, None, true).map(|_| ())
 }
 
 /// `check_with`, knowing no collection but `def`.
@@ -567,18 +528,18 @@ pub fn check(def: &CollectionDef, rule: &str) -> Result<(), String> {
 
 /// Whether `rule` can be a collection's `create` rule: it parses and looks only at the member and what is sent.
 pub fn check_create_with(lookup: Lookup, def: &CollectionDef, rule: &str) -> Result<(), String> {
-    compile_for(Engine::Sqlite, lookup, Some(def), rule, None, None, false).map(|_| ())
+    compile_for(lookup, Some(def), rule, None, None, false).map(|_| ())
 }
 
 /// Whether a `create` rule lets `member` (none: a visitor) add a record holding `data`.
 pub fn create_allows(conn: &Connection, def: &CollectionDef, rule: &str, member: Option<&Value>, data: &Value) -> Result<bool, String> {
-    let Compiled { sql, params, .. } = compile_for(conn.engine(), &|name| other(conn, name), Some(def), rule, member, Some(data), false)?;
+    let Compiled { sql, params, .. } = compile_for(&|name| other(conn, name), Some(def), rule, member, Some(data), false)?;
     conn.query_row(&format!("SELECT ({sql}) IS TRUE"), params_from_iter(params), |r| r.get(0)).map_err(|e| format!("检查规则失败：{e}"))
 }
 
 /// Whether `rule` can be the door of a surface: it parses and is about the member alone (and what the data says of them).
 pub fn check_member(conn: &Connection, rule: &str) -> Result<(), String> {
-    compile_for(Engine::Sqlite, &|name| other(conn, name), None, rule, None, None, true).map(|_| ())
+    compile_for(&|name| other(conn, name), None, rule, None, None, true).map(|_| ())
 }
 
 /// Whether a rule about the member alone lets `member` (none: a visitor) through.

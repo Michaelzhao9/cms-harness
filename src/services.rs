@@ -48,7 +48,7 @@ fn b64() -> base64::engine::GeneralPurpose {
 // ---- the server's own key ----
 
 /// The key the services' keys are encrypted with: `HC_SECRET_KEY` (32 bytes, base64), else `secret.key` in the
-/// data folder, made the first time it is needed. Servers on one Postgres database need the same one.
+/// data folder, made the first time it is needed.
 fn server_key(data_dir: &Path) -> Result<[u8; 32], String> {
     let read = |text: &str, from: &str| -> Result<[u8; 32], String> {
         b64().decode(text.trim()).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()).ok_or_else(|| format!("{from} 不是 32 个字节的 base64：外部服务的密钥解不开。"))

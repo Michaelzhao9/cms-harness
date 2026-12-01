@@ -255,17 +255,15 @@ fn a_long_index_name_is_cut_the_same_on_both_engines() {
     let names = || -> Vec<String> { conn.indexes().unwrap().into_iter().map(|(name, _)| name).filter(|n| n.starts_with("hc:")).collect() };
     let made = names();
     assert_eq!(made.len(), 2, "one over what is live and one over the drafts: {made:?}");
-    assert!(made.iter().all(|n| n.len() <= 63 && n.starts_with(&format!("hc:{c}:"))), "names Postgres keeps whole: {made:?}");
+    assert!(made.iter().all(|n| n.len() <= 63 && n.starts_with(&format!("hc:{c}:"))), "names of at most 63 bytes: {made:?}");
     // The live query names the index it reads along (SQLite): by the name it was made under.
     let def = changes::live_def(&conn, &c).unwrap();
-    let (sql, params) = cms_harness::query::live_sql(conn.engine(), &def, &cms_harness::query::parse_params(&def, &[(f.clone(), "x".into())]).unwrap().0);
+    let (sql, params) = cms_harness::query::live_sql(&def, &cms_harness::query::parse_params(&def, &[(f.clone(), "x".into())]).unwrap().0);
     let asked = || conn.prepare(&sql).unwrap().query_map(cms_harness::db::params_from_iter(params.clone()), |r| r.get::<_, i64>(0)).unwrap().all(|r| r.is_ok());
     assert!(asked(), "{sql}");
-    if conn.engine() == cms_harness::db::Engine::Sqlite {
-        assert!(made.iter().any(|n| sql.contains(&format!("INDEXED BY \"{n}\""))), "{sql}");
-    }
+    assert!(made.iter().any(|n| sql.contains(&format!("INDEXED BY \"{n}\""))), "{sql}");
 
-    // A database from before has the long name (cut by Postgres, whole in SQLite): its indexes are made again.
+    // A database from before has the long name: its indexes are made again.
     for name in &made {
         conn.execute(&format!("DROP INDEX \"{name}\""), []).unwrap();
     }

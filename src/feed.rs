@@ -29,43 +29,6 @@ CREATE TRIGGER IF NOT EXISTS records_feed_delete AFTER DELETE ON records WHEN ol
   INSERT INTO record_feed(collection, record, removed, owner) VALUES (old.collection, old.id, 1, old.owner);
 END;";
 
-/// Postgres runs transactions side by side, and one that took a number first may become visible last: a client
-/// that had read past the later number would never see the earlier change. So a change is numbered as its
-/// transaction commits, one commit at a time (key 4203), and the numbers are the order changes became visible.
-pub const PG_TRIGGERS: &str = r#"
-CREATE OR REPLACE FUNCTION hc_record_feed() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-  PERFORM pg_advisory_xact_lock(4203, hashtext(current_schema()));
-  IF TG_OP = 'DELETE' THEN
-    INSERT INTO record_feed(collection, record, removed, owner) VALUES (OLD.collection, OLD.id, 1, OLD.owner);
-  ELSE
-    INSERT INTO record_feed(collection, record, removed, owner) VALUES (NEW.collection, NEW.id, CASE WHEN NEW.published IS NULL THEN 1 ELSE 0 END, NEW.owner);
-  END IF;
-  RETURN NULL;
-END $$;
-DO $$
-BEGIN
-  -- A constraint trigger cannot be replaced: each is made once.
-  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'records'::regclass AND tgname = 'records_feed_insert') THEN
-    CREATE CONSTRAINT TRIGGER records_feed_insert AFTER INSERT ON records DEFERRABLE INITIALLY DEFERRED
-      FOR EACH ROW WHEN (NEW.published IS NOT NULL) EXECUTE FUNCTION hc_record_feed();
-    CREATE CONSTRAINT TRIGGER records_feed_update AFTER UPDATE OF published ON records DEFERRABLE INITIALLY DEFERRED
-      FOR EACH ROW WHEN (NEW.published IS DISTINCT FROM OLD.published) EXECUTE FUNCTION hc_record_feed();
-    CREATE CONSTRAINT TRIGGER records_feed_delete AFTER DELETE ON records DEFERRABLE INITIALLY DEFERRED
-      FOR EACH ROW WHEN (OLD.published IS NOT NULL) EXECUTE FUNCTION hc_record_feed();
-  END IF;
-END $$;"#;
-
-/// Postgres changes no index of `records` while changes to it wait for the commit to be numbered: this numbers
-/// them now, and the rest of the transaction's as they are made. The turn taken for it (key 4203) is held until
-/// the commit, so the numbers are still in the order the changes became visible. (SQLite: nothing waits.)
-pub fn settle(conn: &Connection) -> Result<(), String> {
-    if conn.engine() == crate::db::Engine::Postgres {
-        conn.execute_batch("SET CONSTRAINTS records_feed_insert, records_feed_update, records_feed_delete IMMEDIATE").map_err(db)?;
-    }
-    Ok(())
-}
-
 fn db(e: crate::db::Error) -> String {
     format!("读取变化失败：{e}")
 }
@@ -118,8 +81,7 @@ pub fn changed(conn: &Connection, collection: &str, after: i64, owner: Option<i6
 
 /// Forgets the changes older than `KEEP_DAYS`, and remembers how far that went.
 pub fn prune(conn: &Connection) -> Result<(), String> {
-    // The cutoff is asked first and compared as a value. Postgres takes `datetime()` for volatile, and compared with
-    // it held the writer while it went through every change kept: 80 ms at 180k changes, every 20 seconds.
+    // The cutoff is asked first and compared as a value.
     let cutoff: String = conn.query_row(&format!("SELECT datetime('now', '-{KEEP_DAYS} days')"), [], |r| r.get(0)).map_err(db)?;
     let gone: Option<i64> = conn.query_row("SELECT max(id) FROM record_feed WHERE at < ?1", [&cutoff], |r| r.get(0)).map_err(db)?;
     if let Some(n) = gone {
