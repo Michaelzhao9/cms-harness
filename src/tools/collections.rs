@@ -134,6 +134,9 @@ pub(super) struct UpdateCollection {
     pub(super) add_fields: Option<Vec<FieldDef>>,
     pub(super) change_fields: Option<Vec<FieldChange>>,
     pub(super) remove_fields: Option<Vec<String>>,
+    /// The order forms and lists show the fields in: the fields named come first, in this order, and the rest
+    /// keep theirs after them. What records hold does not change.
+    pub(super) order_fields: Option<Vec<String>>,
     /// Required when `remove_fields` would drop values: the number of records that hold them.
     pub(super) confirm: Option<i64>,
     pub(super) note: String,
@@ -335,6 +338,18 @@ pub(super) fn update_collection(conn: &Connection, actor: &Actor, a: UpdateColle
             .position(|f| &f.name == n)
             .ok_or_else(|| format!("字段“{n}”不存在：无法删除，请检查字段名。"))?;
         def.fields.remove(i);
+    }
+    if let Some(order) = a.order_fields {
+        let mut first = vec![];
+        for (i, n) in order.iter().enumerate() {
+            if order[..i].contains(n) {
+                return Err(format!("order_fields 里字段“{n}”写了两次。"));
+            }
+            let at = def.fields.iter().position(|f| &f.name == n).ok_or_else(|| format!("字段“{n}”不存在：无法排序，请检查字段名。"))?;
+            first.push(def.fields.remove(at));
+        }
+        first.append(&mut def.fields);
+        def.fields = first;
     }
     // An index over a field that goes goes with it.
     def.indexes.retain(|fields| !fields.iter().any(|f| removed.contains(f)));
