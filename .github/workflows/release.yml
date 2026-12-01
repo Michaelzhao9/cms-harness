@@ -2,9 +2,9 @@ name: Release
 on:
   push:
     tags: ["v*"]
+# What a job may do with the repository is read it, unless the job says more.
 permissions:
-  contents: write
-  packages: write
+  contents: read
 jobs:
   # Every other job waits for this one: a release that fails here publishes nothing.
   check:
@@ -27,8 +27,8 @@ jobs:
         run: python3 scripts/upgrade-package.py check "$GITHUB_REF_NAME" --key-in src
       - name: Signing and packaging work on this runner
         run: bash scripts/upgrade-package-test.sh
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The rule behind going back a version: the last release still reads a database this version set up.
       - name: The last release reads this version's database
         env:
@@ -38,6 +38,7 @@ jobs:
           gh release download --repo "$GITHUB_REPOSITORY" --pattern '*linux-x86_64.tar.gz' --dir prev
           tar xzf prev/*.tar.gz -C prev
           HC_PREVIOUS_BINARY="$(ls "$PWD"/prev/*/cms-harness)" cargo test --locked --test previous_release -- --nocapture
+  # The two actions that are not GitHub's own are fixed to a commit here and in `check`: what they build is what gets signed.
   binaries:
     needs: check
     strategy:
@@ -51,10 +52,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package
         shell: bash
@@ -76,6 +77,8 @@ jobs:
   publish:
     needs: binaries
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -124,6 +127,9 @@ jobs:
   docker:
     needs: check
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
