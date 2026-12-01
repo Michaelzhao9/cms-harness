@@ -77,7 +77,7 @@ async fn run_at(app: &cms_harness::Shared, now: i64) -> usize {
     let due = cms_harness::routines::take_due(&app.conn(), now);
     let n = due.len();
     for r in due {
-        cms_harness::routines::run_one(app.clone(), r, std::time::Duration::from_secs(5)).await;
+        cms_harness::routines::run_one(app.clone(), app.site(), r, std::time::Duration::from_secs(5)).await;
     }
     n
 }

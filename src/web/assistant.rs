@@ -62,15 +62,6 @@ fn asking(sys: &Arc<crate::System>, headers: &HeaderMap, ip: &str) -> Result<Who
 
 type Seen = Option<Extension<super::Visitor>>;
 
-/// The member asking about their own WeChat: only system `site`'s for now.
-// ponytail: members' WeChat connections are kept in system `site`; each system's with task 6 of the systems plan.
-async fn weixin_who(sys: &Arc<crate::System>, headers: &HeaderMap, visitor: Seen) -> Result<Who, Box<Response>> {
-    if sys.name != crate::systems::SITE {
-        return Err(Box::new(refuse(StatusCode::NOT_FOUND, "这里还不能连微信。")));
-    }
-    who(sys, headers, visitor).await
-}
-
 async fn who(sys: &Arc<crate::System>, headers: &HeaderMap, visitor: Seen) -> Result<Who, Box<Response>> {
     let (a, h, ip) = (sys.clone(), headers.clone(), visitor.map(|Extension(v)| v.0).unwrap_or_default());
     match tokio::task::spawn_blocking(move || asking(&a, &h, &ip)).await {
@@ -83,7 +74,7 @@ async fn who(sys: &Arc<crate::System>, headers: &HeaderMap, visitor: Seen) -> Re
 /// Everything the member's page shows: the conversation, and where their WeChat stands.
 fn seen(app: &Shared, who: &Who) -> Value {
     let mut v = assistant::view(app, &who.key);
-    v["weixin"] = assistant::weixin::state(app, who.member);
+    v["weixin"] = assistant::weixin::state(app, &who.sys, who.member);
     v
 }
 
@@ -195,8 +186,8 @@ pub async fn events(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sy
 
 /// `GET /api/v1/assistant/weixin`: where the member's own WeChat stands.
 pub async fn weixin_state(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, visitor: Seen, headers: HeaderMap) -> Response {
-    match weixin_who(&sys, &headers, visitor).await {
-        Ok(who) => fine(tokio::task::spawn_blocking(move || assistant::weixin::state(&app, who.member)).await.unwrap_or(Value::Null)),
+    match who(&sys, &headers, visitor).await {
+        Ok(who) => fine(tokio::task::spawn_blocking(move || assistant::weixin::state(&app, &who.sys, who.member)).await.unwrap_or(Value::Null)),
         Err(refused) => *refused,
     }
 }
@@ -205,30 +196,30 @@ pub async fn weixin_state(State(app): State<Shared>, Extension(Sys(sys)): Extens
 /// (`qr`, and the same drawn plainly as `svg`). With `{ "digits": "…" }` it passes on the digits their phone shows
 /// to the sign-in under way.
 pub async fn weixin_start(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, visitor: Seen, headers: HeaderMap, body: axum::body::Bytes) -> Response {
-    let who = match weixin_who(&sys, &headers, visitor).await {
+    let who = match who(&sys, &headers, visitor).await {
         Ok(who) => who,
         Err(refused) => return *refused,
     };
     let digits = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["digits"].as_str().map(|d| d.trim().to_string())).filter(|d| !d.is_empty());
     match digits {
         Some(d) => {
-            if !assistant::weixin::digits(&app, who.member, d) {
+            if !assistant::weixin::digits(&app, &who.sys, who.member, d) {
                 return refuse(StatusCode::CONFLICT, "现在没有在连接微信，请重新开始。");
             }
         }
         None => {
-            if let Err(e) = assistant::weixin::begin(&app, who.member).await {
+            if let Err(e) = assistant::weixin::begin(&app, &who.sys, who.member).await {
                 return refuse(StatusCode::BAD_GATEWAY, &e);
             }
         }
     }
-    fine(tokio::task::spawn_blocking(move || assistant::weixin::state(&app, who.member)).await.unwrap_or(Value::Null))
+    fine(tokio::task::spawn_blocking(move || assistant::weixin::state(&app, &who.sys, who.member)).await.unwrap_or(Value::Null))
 }
 
 /// `DELETE /api/v1/assistant/weixin`: disconnects it, and puts away a sign-in under way.
 pub async fn weixin_end(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, visitor: Seen, headers: HeaderMap) -> Response {
-    match weixin_who(&sys, &headers, visitor).await {
-        Ok(who) => fine(json!({ "ok": true, "disconnected": tokio::task::spawn_blocking(move || assistant::weixin::disconnect(&app, who.member)).await.unwrap_or(false) })),
+    match who(&sys, &headers, visitor).await {
+        Ok(who) => fine(json!({ "ok": true, "disconnected": tokio::task::spawn_blocking(move || assistant::weixin::disconnect(&app, &who.sys, who.member)).await.unwrap_or(false) })),
         Err(refused) => *refused,
     }
 }

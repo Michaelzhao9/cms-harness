@@ -546,10 +546,12 @@ impl Copy {
     /// beside the data in the same database, so that what only Postgres would trip over shows in the rehearsal;
     /// and the ledger into the same folder (`LEDGER_COPY`). What a run that never finished left behind goes
     /// first. Uploaded files are not copied: the copy's pages name them and the rehearsal reads none.
-    // ponytail: system `site` only. Copy every system when there are several (phase 1, task 6).
+    // ponytail: system `site` only: the pages a version is checked by are its pages. Copy every system if another
+    // system's pages must pass the rehearsal too.
     fn make(app: &App) -> Result<Copy, String> {
         let (path, more) = {
-            let conn = app.read();
+            let site = app.site();
+            let conn = site.read();
             (conn.path().map(String::from), conn.readers())
         };
         let folder = app.data_dir.join(FOLDER);
@@ -784,8 +786,8 @@ pub fn before_confirm(conn: &Connection, data: &Path) -> Result<(), String> {
     }
 }
 
-/// Whether the copy saved at `saved` is one: it opens as a database, and every table this version copies
-/// holds as many rows there as in `live`.
+/// Whether the copy saved at `saved` is one: it opens as a database, and every table this version copies (of a
+/// system or of the ledger) holds as many rows there as in `live`.
 pub fn check_saved(live: &Connection, saved: &Path) -> Result<(), String> {
     let unread = |e: crate::db::Error| format!("另存的数据库 {} 读不出来：{e}", saved.display());
     if !saved.is_file() {
@@ -794,7 +796,12 @@ pub fn check_saved(live: &Connection, saved: &Path) -> Result<(), String> {
     let copy = Connection::open(saved).map_err(unread)?;
     let (there, theirs) = (live.tables().map_err(db)?, copy.tables().map_err(unread)?);
     let count = |conn: &Connection, table: &str| conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0));
-    for table in crate::convert::SYSTEM_TABLES.into_iter().filter(|t| there.iter().any(|x| x == t)) {
+    // A copy of SQLite is the whole file; one of Postgres holds a system's tables (the ledger is never there).
+    let copied = match live.engine() {
+        crate::db::Engine::Sqlite => crate::convert::all_tables(),
+        crate::db::Engine::Postgres => crate::convert::SYSTEM_TABLES.to_vec(),
+    };
+    for table in copied.into_iter().filter(|t| there.iter().any(|x| x == t)) {
         if !theirs.iter().any(|x| x == table) {
             return Err(format!("另存的数据库 {} 里没有表 {table}", saved.display()));
         }
@@ -806,8 +813,8 @@ pub fn check_saved(live: &Connection, saved: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Leaves the `keep` newest copies saved before a switch in `dir`; older ones go. Told apart by the time
-/// their names end in.
+/// Leaves the copies of the `keep` newest switches in `dir` (a switch saves the ledger and each system, each a
+/// file of its own); older ones go. Told apart by the time their names end in.
 fn keep_newest(dir: &Path, keep: usize) {
     let stamp = |name: &str| name.strip_suffix(".db").and_then(|n| n.get(n.len().checked_sub(15)?..)).map(String::from);
     let mut saved: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
@@ -820,27 +827,56 @@ fn keep_newest(dir: &Path, keep: usize) {
         })
         .collect();
     saved.sort();
-    for (_, path) in saved.iter().rev().skip(keep) {
+    let mut times: Vec<&String> = saved.iter().map(|(t, _)| t).collect();
+    times.dedup();
+    let kept: Vec<String> = times.iter().rev().take(keep).map(|t| t.to_string()).collect();
+    for (_, path) in saved.iter().filter(|(t, _)| !kept.contains(t)) {
         crate::backup::remove_db(path);
     }
 }
 
-/// Saves system `site`'s database as one SQLite file under `backups/` before the switch to `version`, and checks
-/// what was saved. Uploaded files are not saved: a switch does not touch them.
-// ponytail: system `site` alone, not the ledger (a switch to a version that changes the ledger's structure only
-// adds to it); save every database when backups do (phase 1, task 6).
-fn save_before(conn: &Connection, data: &Path, version: &str) -> Result<PathBuf, String> {
+/// Saves one database as one SQLite file under `backups/` before the switch to `version` at `stamp`, and checks
+/// what was saved: `what` is empty for system `site` (`before-upgrade-<version>-<stamp>.db`), else `ledger` or
+/// `system-<name>` in the name.
+fn save_before(conn: &Connection, data: &Path, version: &str, what: &str, stamp: &str) -> Result<PathBuf, String> {
     let dir = data.join("backups");
     crate::store::private_dir(&dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
-    let stamp: String = conn.query_row("SELECT strftime('%Y%m%d-%H%M%S', 'now')", [], |r| r.get(0)).map_err(db)?;
-    let path = dir.join(format!("before-upgrade-{version}-{stamp}.db"));
+    let path = match what {
+        "" => dir.join(format!("before-upgrade-{version}-{stamp}.db")),
+        what => dir.join(format!("before-upgrade-{version}-{what}-{stamp}.db")),
+    };
     crate::backup::save_db(conn, &path)?;
     if let Err(e) = check_saved(conn, &path) {
         crate::backup::remove_db(&path);
         return Err(format!("{e}，所以没有切换。"));
     }
-    keep_newest(&dir, SAVED);
     Ok(path)
+}
+
+/// Saves the ledger and every system before the switch to `version` (decision 11 of the systems plan), each
+/// checked; uploaded files are not saved: a switch does not touch them. Returns where system `site`'s went.
+fn save_all_before(systems: &[(&str, &Connection)], ledger: &Connection, data: &Path, version: &str) -> Result<PathBuf, String> {
+    let stamp: String = ledger.query_row("SELECT strftime('%Y%m%d-%H%M%S', 'now')", [], |r| r.get(0)).map_err(db)?;
+    let mut site = None;
+    let mut made = vec![];
+    let saved = (|| {
+        made.push(save_before(ledger, data, version, "ledger", &stamp)?);
+        for (name, conn) in systems {
+            let what = if *name == crate::systems::SITE { String::new() } else { format!("system-{name}") };
+            let path = save_before(conn, data, version, &what, &stamp)?;
+            if what.is_empty() {
+                site = Some(path.clone());
+            }
+            made.push(path);
+        }
+        Ok::<_, String>(())
+    })();
+    if let Err(e) = saved {
+        made.iter().for_each(|p| crate::backup::remove_db(p));
+        return Err(e);
+    }
+    keep_newest(&data.join("backups"), SAVED);
+    site.ok_or_else(|| "没有系统 site。".to_string())
 }
 
 /// Switches the running server to `version`, which the last rehearsal was of and passed: `back` says which
@@ -876,16 +912,21 @@ pub fn switch(app: Shared, version: &str, back: bool, incomplete: bool) -> Resul
         .name("switch".into())
         .spawn(move || {
             let _busy = busy;
-            // The writer, held from here to the end: nothing more is written by this server.
-            let conn = app.conn();
-            let saved = save_before(&conn, &app.data_dir, &to);
+            // The writers, every system's and then the ledger's, held from here to the end: nothing more is written
+            // by this server.
+            let systems = app.systems();
+            let held: Vec<crate::Writer> = systems.iter().map(|s| s.conn()).collect();
+            let ledger = app.ledger().conn();
+            let named: Vec<(&str, &Connection)> = systems.iter().zip(&held).map(|(s, c)| (s.name.as_str(), &**c)).collect();
+            let saved = save_all_before(&named, &ledger, &app.data_dir, &to);
             let go = saved.is_ok();
             let _ = tell.send(saved);
             if !go {
                 return;
             }
             std::thread::sleep(Duration::from_millis(500));
-            let _ = conn.checkpoint();
+            held.iter().for_each(|c| drop(c.checkpoint()));
+            let _ = ledger.checkpoint();
             // Back here only when the other version could not be run at all: this one goes on.
             let why = upgrade::switch(&app.data_dir, &to);
             eprintln!("{why}，仍以 {} 运行。", upgrade::me());
@@ -1042,7 +1083,7 @@ mod tests {
     fn a_saved_copy_is_one_only_when_it_opens_and_holds_every_row() {
         for conn in databases() {
             let data = dir(&format!("saved-{:?}", conn.engine()));
-            let path = save_before(&conn, &data, "0.6.0").unwrap();
+            let path = save_before(&conn, &data, "0.6.0", "", "20261201-000000").unwrap();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             assert!(path.starts_with(data.join("backups")) && name.starts_with("before-upgrade-0.6.0-") && name.ends_with(".db"), "{name}");
             check_saved(&conn, &path).unwrap();

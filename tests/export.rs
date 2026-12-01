@@ -25,7 +25,7 @@ async fn the_live_site_becomes_static_files() {
         "file:contact.html", "file:style.css", "file:app.jsx", "file:layout.html"] }));
 
     let dir = std::env::temp_dir().join(format!("hc-export-{:016x}", rand::random::<u64>()));
-    let s = cms_harness::export::export(&app, &dir).await.unwrap();
+    let s = cms_harness::export::export(&app, &app.site(), &dir).await.unwrap();
     let read = |p: &str| std::fs::read_to_string(dir.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
     assert!(read("index.html").contains("鼓手大赛"));
     assert!(read("news/鼓手大赛.html").contains("<h1>鼓手大赛</h1>"), "record pages are files too");

@@ -63,7 +63,7 @@ pub async fn call(app: &Shared, admin: i64, name: &str, input: &Value) -> Result
                 .map(|c| json!({ "id": c.id, "app": c.kind.as_str(), "admin_id": c.admin_id, "yours": c.admin_id == admin, "working": c.state == "on", "note": c.note,
                     "waiting_for_pairing": c.peer.is_empty(), "last_message_at": c.last_at }))
                 .collect();
-            let signing = signin::shown(app, link::Owner::Admin(admin)).map(|s| s["stage"].clone());
+            let signing = signin::shown(app, &link::Owner::Admin(admin)).map(|s| s["stage"].clone());
             Ok((json!({ "connections": rows, "weixin_sign_in": signing }).to_string(), None))
         }
         DISCONNECT => {

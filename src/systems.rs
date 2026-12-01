@@ -55,7 +55,7 @@ impl System {
             name: name.to_string(),
             dir,
             home,
-            readers: Readers { open: conn.readers(), pool: Mutex::new(Pool { idle: vec![], made: 0, max }), back: Condvar::new() },
+            readers: Readers { open: Mutex::new(conn.readers().map(Arc::new)), pool: Mutex::new(Pool { idle: vec![], made: 0, max }), back: Condvar::new() },
             conn: Mutex::new(conn),
             cache: cache::Cache::default(),
             feed_at: Default::default(),
@@ -130,6 +130,14 @@ impl System {
         self.readers.back.notify_all();
     }
 
+    /// Puts `conn`, another database with the same data, in place of the one this system is on, for whoever
+    /// holds its `writer` with its readers paused (`convert`): the readers open on it from then on. Returns the one
+    /// it was on.
+    pub fn replace(&self, writer: &mut Writer<'_>, conn: Connection) -> Connection {
+        *self.readers.open.lock().unwrap_or_else(|e| e.into_inner()) = conn.readers().map(Arc::new);
+        std::mem::replace(&mut **writer, conn)
+    }
+
     /// Closes every reader, waiting for those out to come back, and opens none until what this returns is dropped:
     /// for whoever replaces the database under them (a restore). Reads meanwhile queue for the writer.
     pub fn pause_readers(&self) -> Paused<'_> {
@@ -185,8 +193,9 @@ impl Drop for Writer<'_> {
 
 /// The readers: read-only connections to the same database, opened as they are first needed.
 struct Readers {
-    /// Opens one more; `None` when no second connection can see the database (SQLite in memory).
-    open: Option<db::Opener>,
+    /// Opens one more; `None` when no second connection can see the database (SQLite in memory). Changed only
+    /// with the readers paused (`System::replace`).
+    open: Mutex<Option<Arc<db::Opener>>>,
     pool: Mutex<Pool>,
     /// Told when a reader comes back or is closed (one waiter), and when `max` changes (all of them).
     back: Condvar,
@@ -206,7 +215,7 @@ impl Readers {
 
     /// A reader, waiting for one to come back when all are out. `None` when there are none to be had.
     fn take(&self) -> Option<Connection> {
-        let open = self.open.as_ref()?;
+        let open = self.open.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
         let mut pool = self.lock();
         loop {
             if pool.max == 0 {
@@ -353,6 +362,16 @@ fn listed(ledger: &Connection) -> db::Result<Vec<Listed>> {
     rows.collect()
 }
 
+/// Each listed system's name and title.
+pub(crate) fn titles(ledger: &Connection) -> Vec<(String, String)> {
+    listed(ledger).unwrap_or_default().into_iter().map(|(n, t, ..)| (n, t)).collect()
+}
+
+/// Each listed system's name, engine and location.
+pub(crate) fn locations(ledger: &Connection) -> Vec<(String, String, String)> {
+    listed(ledger).unwrap_or_default().into_iter().map(|(n, _, e, l, _)| (n, e, l)).collect()
+}
+
 /// Every system the harness holds: its name, title, engine and when it was made.
 pub fn list(app: &App) -> Result<Value, String> {
     let rows = listed(&app.ledger().read()).map_err(|e| format!("读取系统列表失败：{e}"))?;
@@ -439,6 +458,91 @@ pub fn create(app: &App, name: &str, title: &str, engine: Option<&str>) -> Resul
     Ok(json!({ "name": name, "title": title, "engine": engine }))
 }
 
+/// Moves system `name`'s data to the other engine (`sqlite`: `systems/<name>/data.db`; `postgres`: the schema
+/// `sys_<name>` of the environment's Postgres). A backup of it is taken first (`backup::save_system`); its writer
+/// is held and its readers paused while it is copied, then the copy is put in under the same `System`
+/// (`System::replace`) and the ledger says where it is now; the old file or schema goes after. `site` is not
+/// moved here: its place follows `HC_DATABASE_URL`.
+pub fn convert(app: &App, name: &str, engine: &str) -> Result<Value, String> {
+    if name == SITE {
+        return Err("系统 site 用哪种数据库跟着服务器的设置走（HC_DATABASE_URL），不在这里换。".into());
+    }
+    let sys = app.system(name).ok_or_else(|| format!("没有叫“{name}”的系统：list_systems 列出这个环境里的系统。"))?;
+    let now = locations(&app.ledger().read()).into_iter().find(|(n, ..)| n == name).map(|(_, e, _)| e).unwrap_or_default();
+    if now == engine {
+        return Err(format!("系统“{name}”已经在 {engine} 上了。"));
+    }
+    let file = crate::store::system_file(&app.data_dir, name);
+    let (target, location) = match engine {
+        "postgres" => {
+            let url = app.postgres.get().ok_or("这个环境没有连 Postgres（HC_DATABASE_URL），系统换不到 Postgres 上。")?;
+            let schema = schema_of(name);
+            let fail = |e: db::Error| format!("连不上 Postgres：{e}");
+            if !Connection::open_schema(url, &schema).and_then(|c| c.tables()).map_err(fail)?.is_empty() {
+                return Err(format!("Postgres 里 {schema} 上已经有数据了，没有动它。"));
+            }
+            (open(app, "postgres", &schema)?, schema)
+        }
+        "sqlite" => {
+            if file.exists() {
+                return Err(format!("“{name}”的位置（{}）上已经有数据了，没有动它。", file.display()));
+            }
+            crate::store::private_dir(file.parent().unwrap_or(&app.data_dir)).map_err(|e| format!("创建系统的文件夹失败：{e}"))?;
+            (open(app, "sqlite", &format!("systems/{name}/data.db"))?, format!("systems/{name}/data.db"))
+        }
+        other => return Err(format!("engine 只能是 sqlite 或 postgres，不能是“{other}”。")),
+    };
+    // What was made for it goes again when it is not put in.
+    let undo = |target: Connection| match engine {
+        "postgres" => drop(target.execute_batch(&format!("DROP SCHEMA IF EXISTS {location} CASCADE"))),
+        _ => {
+            drop(target);
+            crate::backup::remove_db(&file);
+        }
+    };
+    let saved = match crate::backup::save_system(app, &sys) {
+        Ok(p) => p,
+        Err(e) => {
+            undo(target);
+            return Err(e);
+        }
+    };
+    let _paused = sys.pause_readers();
+    let mut writer = sys.conn();
+    if let Err(e) = crate::convert::copy_all(&writer, &target, false).and_then(|_| crate::changes::sync_all_indexes(&target)) {
+        drop(writer);
+        undo(target);
+        return Err(format!("没有换：{e}"));
+    }
+    let old = sys.replace(&mut writer, target);
+    // Its writer is held, then the ledger's (`App::ledger`).
+    let noted = app.ledger().conn().execute("UPDATE systems SET engine = ?2, location = ?3 WHERE name = ?1", db::params![name, engine, location]);
+    if let Err(e) = noted {
+        let target = sys.replace(&mut writer, old);
+        drop(writer);
+        undo(target);
+        return Err(format!("没有换：记下系统的新位置失败：{e}"));
+    }
+    sys.cache.clear();
+    drop(writer);
+    // The old one goes: what it held is in the backup taken first.
+    match now.as_str() {
+        "postgres" => {
+            if let Err(e) = old.execute_batch(&format!("DROP SCHEMA IF EXISTS {} CASCADE", schema_of(name))) {
+                eprintln!("系统“{name}”原来的 Postgres schema 没删掉：{e}");
+            }
+        }
+        _ => {
+            let path = old.path().filter(|p| !p.is_empty()).map(PathBuf::from);
+            drop(old);
+            if let Some(path) = path {
+                crate::backup::remove_db(&path);
+            }
+        }
+    }
+    Ok(json!({ "name": name, "engine": engine, "backup": saved.file_name().map(|f| f.to_string_lossy().into_owned()) }))
+}
+
 /// Deletes system `name` and everything in it, for good: its database, its uploads, its line in the ledger. A
 /// backup of it is taken first (`backup::save_system`), and nothing is deleted when that fails. `site` stays.
 pub fn delete(app: &App, name: &str) -> Result<Value, String> {
@@ -449,7 +553,7 @@ pub fn delete(app: &App, name: &str) -> Result<Value, String> {
         let known: Vec<String> = app.systems().iter().map(|s| s.name.clone()).collect();
         return Err(format!("没有叫“{name}”的系统。现有的系统：{}。", known.join("、")));
     };
-    let saved = crate::backup::save_system(&system, &app.data_dir)?;
+    let saved = crate::backup::save_system(app, &system)?;
     // Taken out first, so no new request or call finds it; then its line in the ledger, without holding its
     // connection (`App::ledger`).
     app.remove_system(name);

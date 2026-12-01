@@ -207,12 +207,10 @@ pub fn stamp(conn: &Connection, name: &str, due: Option<i64>) -> Value {
 /// still wants more). The database is held for one slice at a time, as for one visitor's call, so others get in between.
 /// One round of a timer's job: (why it failed, whether it asked to go on when the round ran out, how many times
 /// it was called).
-fn run_one(app: &App, t: &Timer, due: i64) -> (Option<String>, bool, i64) {
+fn run_one(site: &crate::System, t: &Timer, due: i64) -> (Option<String>, bool, i64) {
     for slice in 1..=MAX_AGAIN {
-        // ponytail: system `site`'s timers alone; each system's run with task 6 of the systems plan.
-        let site: &crate::System = app;
         let (call, found, mut out) = {
-            let conn = app.conn();
+            let conn = site.conn();
             let call = Call { method: "TIMER".into(), path: t.path.clone(), timer: Some(stamp(&conn, &t.name, Some(due))), ..Default::default() };
             let found = func::find(&conn, Mode::Live, &t.path, true);
             let out = match &found {
@@ -223,11 +221,11 @@ fn run_one(app: &App, t: &Timer, due: i64) -> (Option<String>, bool, i64) {
         };
         // It calls a service (Outside services) first: on a reader while it waits, at the writer once it writes.
         if let (func::Again::OnReader, Some((name, source))) = (out.again, &found) {
-            let reader = app.read();
-            let upgrade = || (!reader.is_writer()).then(|| app.conn());
-            out = func::run_reading(&reader, site, name, source, &call, &app.on_reader(&upgrade, true));
+            let reader = site.read();
+            let upgrade = || (!reader.is_writer()).then(|| site.conn());
+            out = func::run_reading(&reader, site, name, source, &call, &site.on_reader(&upgrade, true));
         }
-        let conn = app.conn();
+        let conn = site.conn();
         func::record(&conn, &call, &out);
         if out.error.is_some() || out.status >= 400 {
             return (Some(out.error.unwrap_or_else(|| format!("函数回答了 {}：{}", out.status, out.body))), false, slice as i64);
@@ -239,20 +237,26 @@ fn run_one(app: &App, t: &Timer, due: i64) -> (Option<String>, bool, i64) {
     (None, true, MAX_AGAIN as i64)
 }
 
-/// Runs every live timer that is due at `now` (Unix seconds), one after another, and returns how many ran. A
-/// timer that was due several times while the server was down runs once: what was missed is not replayed.
+/// Runs every live timer of every system that is due at `now` (Unix seconds), one after another, and returns how
+/// many ran.
 pub fn run_due(app: &App, now: i64) -> usize {
-    let timers = load(&app.conn(), false);
+    app.systems().iter().map(|sys| run_due_in(sys, now)).sum()
+}
+
+/// Runs every live timer of system `sys` that is due at `now`. A timer that was due several times while the server
+/// was down runs once: what was missed is not replayed.
+fn run_due_in(sys: &crate::System, now: i64) -> usize {
+    let timers = load(&sys.conn(), false);
     // A timer that is gone is forgotten: one made later under its name starts afresh. (The names one by one, and
     // after them a name no timer has: the engines read a JSON list each in their own way, and only SQLite takes
     // an empty one.)
     let names = format!("{}''", "?, ".repeat(timers.len()));
-    let _ = app.conn().execute(&format!("DELETE FROM timer_runs WHERE name NOT IN ({names})"), params_from_iter(timers.iter().map(|t| t.name.as_str())));
+    let _ = sys.conn().execute(&format!("DELETE FROM timer_runs WHERE name NOT IN ({names})"), params_from_iter(timers.iter().map(|t| t.name.as_str())));
     let mut ran = 0;
     for t in &timers {
         let (slot, plan) = (t.slot(now), t.plan());
         let (due, failed_before) = {
-            let conn = app.conn();
+            let conn = sys.conn();
             let seen: Option<(String, i64, bool, bool)> = conn.query_row("SELECT plan, due, more, failed FROM timer_runs WHERE name = ?1", [&t.name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional().ok().flatten();
             match seen {
                 Some((p, due, more, failed)) if p == plan && (slot > due || more) => {
@@ -276,9 +280,9 @@ pub fn run_due(app: &App, now: i64) -> usize {
             }
         };
         let started = std::time::Instant::now();
-        let (failed, more, slices) = run_one(app, t, due);
+        let (failed, more, slices) = run_one(sys, t, due);
         let ms = started.elapsed().as_millis() as i64;
-        let conn = app.conn();
+        let conn = sys.conn();
         // Said once, when it starts to fail, and not again every time it is due. Here and not in the run: what a
         // run that failed wrote is undone, its own `notify()` included.
         if let Some(why) = failed.as_ref().filter(|_| !failed_before) {

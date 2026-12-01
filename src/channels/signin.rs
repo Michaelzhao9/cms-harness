@@ -34,11 +34,11 @@ type Who = (usize, Owner);
 
 static PENDING: LazyLock<Mutex<HashMap<Who, Arc<Mutex<Pending>>>>> = LazyLock::new(Mutex::default);
 
-fn who(app: &App, admin: Owner) -> Who {
-    (app as *const App as usize, admin)
+fn who(app: &App, admin: &Owner) -> Who {
+    (app as *const App as usize, admin.clone())
 }
 
-fn pending(app: &App, admin: Owner) -> Option<Arc<Mutex<Pending>>> {
+fn pending(app: &App, admin: &Owner) -> Option<Arc<Mutex<Pending>>> {
     let mut all = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     all.retain(|_, p| p.lock().unwrap_or_else(|e| e.into_inner()).began.elapsed() < SIGN_IN_FOR * 2);
     all.get(&who(app, admin)).cloned()
@@ -53,30 +53,30 @@ fn set(p: &Mutex<Pending>, stage: &'static str, note: &str) {
 pub async fn begin(app: &Shared, admin: Owner) -> Result<(), String> {
     let login = weixin::Login::start().await?;
     let svg = super::qr_svg(&login.show)?;
-    let stamp = match admin {
-        Owner::Admin(_) => stamp(&app.ledger().read(), admin),
-        Owner::Member(_) => stamp(&app.read(), admin),
+    let stamp = match &admin {
+        Owner::Admin(_) => stamp(&app.ledger().read(), &admin),
+        Owner::Member(sys, _) => stamp(&app.system(sys).ok_or("这个系统已经不在了。")?.read(), &admin),
     };
     let p = Arc::new(Mutex::new(Pending { show: login.show.clone(), svg, stage: "wait", note: String::new(), pin: None, rev: 1, began: Instant::now() }));
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(who(app, admin), p.clone());
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(who(app, &admin), p.clone());
     tokio::spawn(follow(app.clone(), admin, p, login, stamp));
     Ok(())
 }
 
 /// What an account is known by at this moment: gone with the account, different after a new password. A member's
 /// is gone as well once they are turned off.
-pub(crate) fn stamp(conn: &crate::db::Connection, owner: Owner) -> Option<String> {
+pub(crate) fn stamp(conn: &crate::db::Connection, owner: &Owner) -> Option<String> {
     use crate::db::OptionalExtension;
     // `conn` is the ledger for an admin, the member's system for a member.
     let (sql, id) = match owner {
-        Owner::Admin(id) => ("SELECT password_hash FROM admins WHERE id = ?1", id),
-        Owner::Member(id) => ("SELECT password_hash FROM members WHERE id = ?1 AND status = 'active'", id),
+        Owner::Admin(id) => ("SELECT password_hash FROM admins WHERE id = ?1", *id),
+        Owner::Member(_, id) => ("SELECT password_hash FROM members WHERE id = ?1 AND status = 'active'", *id),
     };
     conn.query_row(sql, [id], |r| r.get(0)).optional().ok().flatten()
 }
 
 /// The admin's sign-in as a page shows it: the drawn code, the stage and what went wrong.
-pub fn shown(app: &App, admin: Owner) -> Option<Value> {
+pub fn shown(app: &App, admin: &Owner) -> Option<Value> {
     pending(app, admin).map(|p| {
         let p = p.lock().unwrap_or_else(|e| e.into_inner());
         json!({ "qr": p.show, "svg": p.svg, "stage": p.stage, "note": p.note, "waiting": !matches!(p.stage, "done" | "failed") })
@@ -84,12 +84,12 @@ pub fn shown(app: &App, admin: Owner) -> Option<Value> {
 }
 
 /// A number that moves whenever `shown` would change; 0 with no sign-in.
-pub fn rev(app: &App, admin: Owner) -> u64 {
+pub fn rev(app: &App, admin: &Owner) -> u64 {
     pending(app, admin).map_or(0, |p| p.lock().unwrap_or_else(|e| e.into_inner()).rev)
 }
 
 /// The digits the phone shows, for the next ask. False with no sign-in under way.
-pub fn pin(app: &App, admin: Owner, digits: String) -> bool {
+pub fn pin(app: &App, admin: &Owner, digits: String) -> bool {
     pending(app, admin).is_some_and(|p| {
         let mut p = p.lock().unwrap_or_else(|e| e.into_inner());
         (p.pin, p.stage, p.rev) = (Some(digits), "scanned", p.rev + 1);
@@ -98,7 +98,7 @@ pub fn pin(app: &App, admin: Owner, digits: String) -> bool {
 }
 
 /// Puts the admin's sign-in away, finished or not.
-pub fn dismiss(app: &App, admin: Owner) {
+pub fn dismiss(app: &App, admin: &Owner) {
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&who(app, admin));
 }
 
@@ -107,7 +107,7 @@ pub fn dismiss(app: &App, admin: Owner) {
 async fn follow(app: Shared, admin: Owner, p: Arc<Mutex<Pending>>, mut login: weixin::Login, began_as: Option<String>) {
     let began = Instant::now();
     // Put away, or replaced by a newer one: nobody is looking at this one any more.
-    let dropped = |p: &Arc<Mutex<Pending>>| !pending(&app, admin).is_some_and(|now| Arc::ptr_eq(&now, p));
+    let dropped = |p: &Arc<Mutex<Pending>>| !pending(&app, &admin).is_some_and(|now| Arc::ptr_eq(&now, p));
     loop {
         if dropped(&p) {
             return;
@@ -143,21 +143,22 @@ async fn follow(app: Shared, admin: Owner, p: Arc<Mutex<Pending>>, mut login: we
                     return;
                 }
                 let secret = json!({ "token": account.token, "bot_id": account.bot_id, "base_url": account.base_url, "cursor": "" });
-                let (a, peer) = (app.clone(), account.user_id.clone());
+                let (a, peer, owner) = (app.clone(), account.user_id.clone(), admin.clone());
                 // A sign-in begun before the account was removed or given a new password is not finished after
                 // it: whoever began it may be the one the new password was meant to keep out.
                 let made = tokio::task::spawn_blocking(move || {
-                    let changed = |conn: &crate::db::Connection| began_as.is_none() || stamp(conn, admin) != began_as;
+                    let changed = |conn: &crate::db::Connection| began_as.is_none() || stamp(conn, &owner) != began_as;
                     let refused = "这个账号的密码在扫码期间改过了，或者账号已经不在了，所以没有连接。请重新点一次「连接微信」。".to_string();
                     // Checked and kept on the one writer: of the account's own database, the ledger's for an admin.
-                    match admin {
+                    match &owner {
                         Owner::Admin(id) => {
                             let ledger = a.ledger().conn();
-                            if changed(&ledger) { Err(refused) } else { link::create(&ledger, Kind::Weixin, id, &peer, &secret) }
+                            if changed(&ledger) { Err(refused) } else { link::create(&ledger, Kind::Weixin, *id, &peer, &secret) }
                         }
-                        Owner::Member(id) => {
-                            let conn = a.conn();
-                            if changed(&conn) { Err(refused) } else { crate::assistant::weixin::keep(&a, &conn, id, &peer, secret) }
+                        Owner::Member(sys, id) => {
+                            let Some(sys) = a.system(sys) else { return Err(refused) };
+                            let conn = sys.conn();
+                            if changed(&conn) { Err(refused) } else { crate::assistant::weixin::keep(&a, &sys.name, &conn, *id, &peer, secret) }
                         }
                     }
                 })
@@ -165,9 +166,9 @@ async fn follow(app: Shared, admin: Owner, p: Arc<Mutex<Pending>>, mut login: we
                 .unwrap_or_else(|e| Err(e.to_string()));
                 return match made {
                     Ok(id) => {
-                        match admin {
+                        match &admin {
                             Owner::Admin(_) => link::start(&app, id),
-                            Owner::Member(_) => crate::assistant::weixin::start(&app, id),
+                            Owner::Member(sys, _) => crate::assistant::weixin::start(&app, sys, id),
                         }
                         set(&p, "done", "");
                     }

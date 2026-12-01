@@ -986,9 +986,10 @@ pub async fn chatgpt_forget(app: Office, Extension(user): Extension<AdminUser>, 
 
 /// `POST /admin/settings/backup`: the whole site as a zip download (builders only).
 pub async fn download_backup(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
-    if let Err(o) = content::checked(&user, req).await {
-        return o.into_response();
-    }
+    let only = match content::checked(&user, req).await {
+        Ok(posted) => posted.one("only") == "1",
+        Err(o) => return o.into_response(),
+    };
     // A backup is the whole database: every admin's account, which account is the top one, who manages what.
     // Whoever could take one and put an edited one back would be appointing themselves, so both are the top
     // account's alone.
@@ -1003,8 +1004,13 @@ pub async fn download_backup(app: Office, Extension(user): Extension<AdminUser>,
         let path = app.data_dir.join(format!(".download-{}.zip", hex::encode(bytes)));
         let file = crate::store::private_file(&path).map_err(|e| format!("备份失败：{e}"))?;
         let sending = Sending(path.clone());
-        crate::backup::export_live(&app, std::io::BufWriter::new(file))?;
+        // The system shown alone, or the whole environment.
+        match only {
+            true => crate::backup::export_system(&app, &app.sys, std::io::BufWriter::new(file))?,
+            false => crate::backup::export_live(&app, std::io::BufWriter::new(file))?,
+        }
         let date: String = app.sys.read().query_row("SELECT strftime('%Y%m%d-%H%M', 'now')", [], |r| r.get(0)).unwrap_or_default();
+        let date = if only { format!("{}-{date}", app.sys.name) } else { date };
         Ok::<_, String>((sending, date))
     })
     .await
@@ -1061,7 +1067,11 @@ pub async fn restore_backup(app: Office, Extension(user): Extension<AdminUser>, 
         if posted.one("confirm") != "yes" {
             return refused(app, user, "恢复会替换现在的全部内容：请先勾选确认。".into());
         }
-        match crate::backup::restore_live(app, bytes) {
+        let restored = match posted.one("only") == "1" {
+            true => crate::backup::restore_system_live(app, &app.sys.name, bytes),
+            false => crate::backup::restore_live(app, bytes),
+        };
+        match restored {
             Ok(_) => Ok(Out::Go("/admin/settings?saved=restored#s-backup".into())),
             Err(e) => refused(app, user, e),
         }

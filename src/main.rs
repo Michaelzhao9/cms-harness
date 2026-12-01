@@ -29,7 +29,6 @@
 //! to trust for it).
 
 use cms_harness::web::address;
-use cms_harness::db::Engine;
 use cms_harness::{api, auth, backup, changes, convert, rehearse, store, upgrade, App};
 
 use std::path::PathBuf;
@@ -40,11 +39,11 @@ const USAGE: &str = "用法：
   cms-harness admin <邮箱> [admin|editor]              新建管理员（admin）或编辑（editor），或重置他的密码
   cms-harness key <名字> [write] [structure] [publish]  生成一把接口密钥（只显示一次）
   cms-harness admin-origin <网址|off>                  把后台放到自己的网址上；off 切回和网站同一个网址
-  cms-harness backup [文件.zip]                        把整站（数据库和上传的文件）备份成一个 zip
-  cms-harness restore <文件.zip>                       用备份替换整站（先停掉正在运行的服务）
+  cms-harness backup [文件.zip] [系统]                 把整个环境（每个系统的数据库和上传的文件）备份成一个 zip；写了系统就只备份它
+  cms-harness restore <文件.zip> [系统]                用备份替换整个环境；写了系统就只恢复它（先停掉正在运行的服务）
   cms-harness convert <来源> [--replace]               把另一个数据库（postgres://… 或 SQLite 文件）的全部内容复制进现在用的数据库；
                                                        现在的数据库要是空的，--replace 则先另存一份再替换
-  cms-harness export <目录>                            把线上网站导出成静态文件（HC_ORIGIN 设成它要放的网址）
+  cms-harness export <目录> [系统]                     把一个系统（不写是 site）的线上网站导出成静态文件（HC_ORIGIN 设成它要放的网址）
   cms-harness version                                  打印在这里运行的版本";
 
 fn env(name: &str, default: &str) -> String {
@@ -259,6 +258,18 @@ fn main() -> ExitCode {
                 let date: String = conn.query_row("SELECT strftime('%Y%m%d-%H%M', 'now')", [], |r| r.get(0)).unwrap_or_default();
                 format!("cms-harness-backup-{date}.zip")
             });
+            let app = harness(ledger, conn, data, &port, url);
+            // One system alone when one is named after the file.
+            let one = match args.get(2) {
+                Some(name) => match app.system(name) {
+                    Some(sys) => Some(sys),
+                    None => {
+                        eprintln!("没有叫“{name}”的系统。");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
             let file = match store::private_file(std::path::Path::new(&out)) {
                 Ok(f) => f,
                 Err(e) => {
@@ -266,7 +277,11 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match backup::export(&ledger, &conn, &data, file) {
+            let made = match &one {
+                Some(sys) => backup::export_system(&app, sys, file),
+                None => backup::export_live(&app, file),
+            };
+            match made {
                 Ok(()) => {
                     println!("已备份到 {out}");
                     ExitCode::SUCCESS
@@ -279,10 +294,14 @@ fn main() -> ExitCode {
             }
         }
         Some("export") => {
-            let origin = env("HC_ORIGIN", &format!("http://127.0.0.1:{port}"));
-            let app = App::new(ledger, conn, data, origin.trim_end_matches('/').to_string(), env("HC_SITE_NAME", "CMS Harness"));
+            let app = harness(ledger, conn, data, &port, url);
             let dir = PathBuf::from(&args[1]);
-            let done = tokio::runtime::Runtime::new().map_err(|e| e.to_string()).and_then(|rt| rt.block_on(cms_harness::export::export(&app, &dir)));
+            let named = args.get(2).map_or(cms_harness::systems::SITE, String::as_str);
+            let Some(sys) = app.system(named) else {
+                eprintln!("没有叫“{named}”的系统。");
+                return ExitCode::FAILURE;
+            };
+            let done = tokio::runtime::Runtime::new().map_err(|e| e.to_string()).and_then(|rt| rt.block_on(cms_harness::export::export(&app, &sys, &dir)));
             match done {
                 Ok(s) => {
                     println!("已导出到 {}：{} 个页面，{} 个文件，{} 个上传文件。", dir.display(), s.pages, s.files, s.uploads);
@@ -305,21 +324,14 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let restored = backup::unpack(&bytes, &data).and_then(|unpacked| {
-                let saved = backup::safety_copy(&ledger, &conn, &data)?;
-                drop(ledger);
-                let postgres = conn.engine() == Engine::Postgres;
-                backup::put_in(unpacked, &data, conn)?;
-                let reopened = |e: anyhow::Error| format!("打开恢复后的数据库失败：{e}");
-                store::open_ledger(&store::ledger_file(&data).to_string_lossy()).map_err(reopened)?;
-                if !postgres {
-                    store::open(&store::system_file(&data, "site").to_string_lossy()).map_err(reopened)?;
-                }
-                Ok(saved)
-            });
+            let app = harness(ledger, conn, data, &port, url);
+            let restored = match args.get(2) {
+                Some(name) => backup::restore_system_live(&app, name, &bytes),
+                None => backup::restore_live(&app, &bytes),
+            };
             match restored {
                 Ok(saved) => {
-                    println!("已从 {} 恢复。恢复前的整站另存在 {}。", args[1], saved.display());
+                    println!("已从 {} 恢复。恢复前的数据另存在 {}。", args[1], saved.display());
                     println!("如果服务正在运行，请重启它。");
                     ExitCode::SUCCESS
                 }
@@ -357,6 +369,20 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// The harness over what a command opened, with every system the ledger lists: for the commands that work on all
+/// of them as the server does.
+fn harness(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection, data: PathBuf, port: &str, url: Option<String>) -> cms_harness::Shared {
+    let origin = env("HC_ORIGIN", &format!("http://127.0.0.1:{port}"));
+    let app = App::new(ledger, conn, data, origin.trim_end_matches('/').to_string(), env("HC_SITE_NAME", "CMS Harness"));
+    if let Some(url) = url {
+        let _ = app.postgres.set(url);
+    }
+    if let Err(e) = cms_harness::systems::open_all(&app) {
+        eprintln!("{e}");
+    }
+    app
 }
 
 fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection, data: PathBuf, port: String, url: Option<String>) -> ExitCode {
@@ -399,7 +425,7 @@ fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection,
     }
     if let Ok(n) = std::env::var("HC_READERS") {
         match n.trim().parse::<usize>() {
-            Ok(n) if n <= 64 => app.set_readers(n),
+            Ok(n) if n <= 64 => app.systems().iter().for_each(|s| s.set_readers(n)),
             _ => {
                 eprintln!("HC_READERS“{n}”要是 0 到 64 的整数：读连接的个数，0 是不用读连接。");
                 return ExitCode::FAILURE;
@@ -409,9 +435,16 @@ fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection,
     if let Some(env) = cms_harness::llm::Settings::from_env() {
         let _ = app.env_model.set(env);
     }
+    for sys in app.systems().into_iter().filter(|s| s.name != cms_harness::systems::SITE) {
+        if let Err(e) = changes::sync_all_indexes(&sys.conn()) {
+            eprintln!("系统“{}”重建字段索引失败：{e}", sys.name);
+        }
+    }
     // Keys of services sealed by an older version are bound to the host they go to (`services::bind_keys`).
-    if let Err(e) = cms_harness::services::bind_keys(&app.conn(), &app.data_dir, None) {
-        eprintln!("外部服务的密钥没有绑定到主机上：{e}");
+    for sys in app.systems() {
+        if let Err(e) = cms_harness::services::bind_keys(&sys.conn(), &app.data_dir, None) {
+            eprintln!("系统“{}”外部服务的密钥没有绑定到主机上：{e}", sys.name);
+        }
     }
     let model = cms_harness::llm::effective(&app.ledger().conn());
     // A saved key that does not open here is said at start, not left to look like a model without a key.
@@ -437,24 +470,27 @@ fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection,
             loop {
                 tick.tick().await;
                 let a = ticker.clone();
-                match tokio::task::spawn_blocking(move || {
-                    // Members' files no live record has held for a day go too.
-                    if let Err(e) = cms_harness::media::sweep(&a) {
-                        eprintln!("清理会员文件出错：{e}");
+                let ran = tokio::task::spawn_blocking(move || {
+                    // Every system, one after another.
+                    for sys in a.systems() {
+                        // Members' files no live record has held for a day go too.
+                        if let Err(e) = cms_harness::media::sweep(&sys) {
+                            eprintln!("系统“{}”清理会员文件出错：{e}", sys.name);
+                        }
+                        // Changes older than a week are forgotten.
+                        if let Err(e) = cms_harness::feed::prune(&sys.conn()) {
+                            eprintln!("系统“{}”清理变化记录出错：{e}", sys.name);
+                        }
+                        // The system's writer first, then the ledger (`App::ledger`).
+                        let conn = sys.conn();
+                        if let Err(e) = cms_harness::schedule::run_due(&a.ledger().read(), &conn) {
+                            eprintln!("系统“{}”定时发布出错：{e}", sys.name);
+                        }
                     }
-                    // Changes older than a week are forgotten.
-                    if let Err(e) = cms_harness::feed::prune(&a.conn()) {
-                        eprintln!("清理变化记录出错：{e}");
-                    }
-                    // The site's writer first, then the ledger (`App::ledger`).
-                    let conn = a.conn();
-                    cms_harness::schedule::run_due(&a.ledger().read(), &conn)
                 })
-                .await
-                {
-                    Ok(Err(e)) => eprintln!("定时发布出错：{e}"),
-                    Err(e) => eprintln!("定时发布出错：{e}"),
-                    Ok(Ok(_)) => {}
+                .await;
+                if let Err(e) = ran {
+                    eprintln!("定时发布出错：{e}");
                 }
             }
         });

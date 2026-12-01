@@ -120,9 +120,9 @@ pub struct App {
     pub ops: ops::Ops,
 }
 
-/// `app.conn()`, `app.read()`, `app.cache` and the rest of a system's are system `site`'s.
-// ponytail: an implicit default system. As requests and tools name their system (phase 1, tasks 4 and 5), their
-// callers move to `app.system(…)` and this goes.
+/// `app.conn()`, `app.read()`, `app.cache` and the rest of a system's are system `site`'s: for the tests written
+/// before systems. Nothing under `src/` goes through it any more (checked by building without it, phase 1 task 6).
+// ponytail: an implicit default system kept for the tests' `app.conn()`; give them `app.site()` and drop it.
 impl std::ops::Deref for App {
     type Target = System;
 

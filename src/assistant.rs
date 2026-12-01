@@ -234,8 +234,8 @@ pub struct Store {
     changed: tokio::sync::Notify,
     /// When each member's turns of the last hour began.
     turns: Mutex<HashMap<i64, VecDeque<Instant>>>,
-    /// The workers waiting for members' WeChat messages, by connection (`weixin`).
-    pub(crate) workers: Mutex<HashMap<i64, tokio::task::AbortHandle>>,
+    /// The workers waiting for members' WeChat messages, by system and connection (`weixin`).
+    pub(crate) workers: Mutex<HashMap<(String, i64), tokio::task::AbortHandle>>,
     /// A model that answers for every surface in place of the one its settings name.
     stand_in: RwLock<Option<Arc<dyn Model>>>,
 }

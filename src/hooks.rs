@@ -411,16 +411,33 @@ struct Due {
     attempts: i64,
 }
 
-/// Sends the oldest waiting message of every destination, when its time has come; returns how many were tried.
-/// One that fails waits a minute, then five, and is dropped after the third try; those behind it wait their turn.
+/// An event of the whole environment (an upgrade), fired into every system's hooks.
+pub fn fire_everywhere(app: &crate::App, event: &str, text: &str, data: Value) {
+    for sys in app.systems() {
+        fire(&sys.conn(), event, text, data.clone());
+    }
+}
+
+/// Sends what waits in every system (`deliver_in`); returns how many were tried.
 pub async fn deliver_due(app: &Shared) -> usize {
-    let a = app.clone();
+    let mut n = 0;
+    for sys in app.systems() {
+        n += deliver_in(app, &sys).await;
+    }
+    n
+}
+
+/// Sends the oldest waiting message of every destination of system `sys`, when its time has come; returns how many
+/// were tried. One that fails waits a minute, then five, and is dropped after the third try; those behind it wait
+/// their turn.
+async fn deliver_in(app: &Shared, sys: &Arc<System>) -> usize {
+    let (a, s) = (app.clone(), sys.clone());
     let read = tokio::task::spawn_blocking(move || {
         let admin = a.admin_address().unwrap_or_else(|| a.origin.clone());
         // Looked for on a reader, every few seconds: a round with nothing to send takes no writer, and so does
         // not count as a write here (`Cache::wrote`), after which every open change stream and the page cache
         // would look at the database again.
-        let conn = a.read();
+        let conn = s.read();
         let due: Vec<Due> = conn
             .prepare(
                 "SELECT o.id, o.hook_id, h.kind, h.url, h.secret, o.event, o.text, o.data, o.attempts, h.url_sealed, h.secret_sealed FROM hook_outbox o JOIN hooks h ON h.id = o.hook_id
@@ -444,7 +461,7 @@ pub async fn deliver_due(app: &Shared) -> usize {
         // Each is taken before it is sent, by putting its time off: of two servers on one database that found the
         // same message, only the one that moved it sends it. One taken and never sent (the server stopped) is due
         // again after the minute.
-        let conn = a.conn();
+        let conn = s.conn();
         let taken = |d: &Due| matches!(conn.execute("UPDATE hook_outbox SET next_at = datetime('now', '+1 minutes') WHERE id = ?1 AND next_at <= datetime('now')", [d.id]), Ok(1));
         let due = due.into_iter().filter(taken).collect();
         (site, admin, due)
@@ -465,9 +482,9 @@ pub async fn deliver_due(app: &Shared) -> usize {
         }
     });
     let sent = futures_util::future::join_all(sending).await;
-    let (a, n) = (app.clone(), due.len());
+    let (s, n) = (sys.clone(), due.len());
     let _ = tokio::task::spawn_blocking(move || {
-        let conn = a.conn();
+        let conn = s.conn();
         for (d, sent) in due.iter().zip(&sent) {
             let _ = match sent {
                 Err(_) if d.attempts + 1 < TRIES => conn.execute(

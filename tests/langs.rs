@@ -156,7 +156,7 @@ async fn search_sitemap_and_export_speak_every_language() {
     assert!(xml.contains("hreflang=\"ja\" href=\"http://example.jp/news/"), "{xml}");
 
     let dir = std::env::temp_dir().join(format!("hc-export-langs-{:016x}", rand::random::<u64>()));
-    cms_harness::export::export(&app, &dir).await.unwrap();
+    cms_harness::export::export(&app, &app.site(), &dir).await.unwrap();
     assert!(std::fs::read_to_string(dir.join("en/news/drum-contest.html")).unwrap().contains("<h1>Drum Contest</h1>"));
     assert!(std::fs::read_to_string(dir.join("news/鼓手大赛.html")).unwrap().contains("<h1>鼓手大赛</h1>"));
     assert!(std::fs::read_to_string(dir.join("example.jp/news/鼓手大赛.html")).unwrap().contains("ja|ltr"), "a domain language is its own folder");

@@ -300,9 +300,13 @@ async fn an_upgrade_keeps_every_record_written_before_it() {
     let state = site.state();
     assert_eq!((&state["current"], &state["confirmed"], &state["floor"], &state["bad"]), (&json!(NEWER), &json!([MINE, NEWER]), &json!(MINE), &json!([])), "{state}");
     site.all_there(&["开业", "搬家"]).await;
+    // The ledger and every system, each saved: here the ledger and system `site`.
     let saved = site.saved();
-    assert!(saved.len() == 1 && saved[0].starts_with(&format!("before-upgrade-{NEWER}-")), "{saved:?}");
-    assert_eq!(said["saved"], site.data.join("backups").join(&saved[0]).to_string_lossy().as_ref());
+    assert!(saved.len() == 2 && saved.iter().all(|s| s.starts_with(&format!("before-upgrade-{NEWER}-"))), "{saved:?}");
+    let ledger = format!("before-upgrade-{NEWER}-ledger-");
+    assert!(saved.iter().any(|s| s.starts_with(&ledger)), "{saved:?}");
+    let of_site = saved.iter().find(|s| !s.starts_with(&ledger)).unwrap();
+    assert_eq!(said["saved"], site.data.join("backups").join(of_site).to_string_lossy().as_ref());
     assert_eq!(site.cli(&["version"]), NEWER, "the installed program hands over to it from now on");
     assert_eq!(site.report().await["back"], json!([MINE]), "and the version before can be gone back to");
 }
@@ -425,7 +429,7 @@ async fn going_back_keeps_what_was_written_since_and_so_does_upgrading_again() {
     assert_eq!(site.post("/admin/upgrade/switch", &[("version", NEWER), ("confirm", "yes")]).await.0, 200);
     site.runs(NEWER).await;
     site.all_there(&["开业", "搬家", "升级之后写的", "退回之后写的"]).await;
-    assert_eq!(site.saved().len(), 3, "one copy saved before each switch");
+    assert_eq!(site.saved().len(), 6, "the ledger and system `site` saved before each switch");
 }
 
 #[tokio::test]

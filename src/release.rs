@@ -247,7 +247,7 @@ impl Releases {
         // Said after it is written down: a look that cannot write says nothing, instead of the same thing every time.
         if news && older(&upgrade::me(), &answer.notes.version) {
             let n = &answer.notes;
-            crate::hooks::fire(&app.conn(), "upgrade", &announcement(n), json!({ "version": n.version, "date": n.date, "security": n.security, "notes": n.notes }));
+            crate::hooks::fire_everywhere(app, "upgrade", &announcement(n), json!({ "version": n.version, "date": n.date, "security": n.security, "notes": n.notes }));
         }
         Ok(())
     }

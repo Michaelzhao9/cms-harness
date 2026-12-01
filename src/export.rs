@@ -1,4 +1,4 @@
-//! The live site as static files, for any static host or CDN: every public page (page files and record pages),
+//! The live site of one system as static files, for any static host or CDN: every public page (page files and record pages),
 //! every other published site file (scripts transpiled, as the site serves them), the uploads, `sitemap.xml`,
 //! `robots.txt` and a `404.html`. Pages are fetched through the server's own router, so what is written is exactly
 //! what a visitor gets. Forms, sign-in and the API still need the server; pages that use them are listed.
@@ -55,18 +55,23 @@ fn write(to: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(to, bytes).map_err(|e| format!("写入 {} 失败：{e}", to.display()))
 }
 
-/// Writes the live site into `dir`.
-pub async fn export(app: &Shared, dir: &Path) -> Result<Summary, String> {
+/// Writes system `sys`'s live site into `dir`. A system other than `site` is answered at its 端 alone: what of it
+/// is in no 端 has no address, and the site's own files (`sitemap.xml`, `robots.txt`, the not-found page) are
+/// `site`'s.
+pub async fn export(app: &Shared, sys: &crate::System, dir: &Path) -> Result<Summary, String> {
+    let site = sys.name == crate::systems::SITE;
     let (pages, files, domains) = {
-        let conn = app.conn();
+        let conn = sys.conn();
+        let ends: Vec<String> = crate::ends::load(&conn, false).into_iter().map(|e| e.name).collect();
+        let answered = |path: &str| site || ends.iter().any(|e| path.trim_start_matches('/').split('/').next() == Some(e.as_str()));
         // (path to fetch, host to send, path to write under `dir`)
         let mut pages: Vec<(String, Option<String>, String)> = vec![];
         let mut domains = vec![];
         match crate::langs::load(&conn, false) {
-            None => pages.extend(crate::site::public_paths(&conn)?.into_iter().map(|(p, _)| (p.clone(), None, p))),
+            None => pages.extend(crate::site::public_paths(&conn)?.into_iter().filter(|(p, _)| answered(p)).map(|(p, _)| (p.clone(), None, p))),
             Some(langs) => {
                 for group in crate::site::language_groups(&conn, &langs)? {
-                    for (code, path, _) in group {
+                    for (code, path, _) in group.into_iter().filter(|(_, p, _)| answered(p)) {
                         match langs.get(&code).and_then(|l| l.domain.clone()) {
                             Some(d) => {
                                 if !domains.contains(&d) {
@@ -82,8 +87,11 @@ pub async fn export(app: &Shared, dir: &Path) -> Result<Summary, String> {
         }
         let files: Vec<String> = conn
             .prepare("SELECT path FROM site_files WHERE published IS NOT NULL AND path NOT LIKE '%.html' ORDER BY path")
-            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
-            .map_err(|e| format!("读取站点文件失败：{e}"))?;
+            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect::<crate::db::Result<Vec<String>>>())
+            .map_err(|e| format!("读取站点文件失败：{e}"))?
+            .into_iter()
+            .filter(|p| answered(p))
+            .collect();
         (pages, files, domains)
     };
     let mut summary = Summary { pages: 0, files: 0, uploads: 0, need_server: vec![] };
@@ -101,7 +109,8 @@ pub async fn export(app: &Shared, dir: &Path) -> Result<Summary, String> {
     }
     // A language on its own domain is a site of its own (`<dir>/<domain>/`): it gets the shared files too.
     let roots: Vec<PathBuf> = std::iter::once(dir.to_path_buf()).chain(domains.iter().map(|d| dir.join(d))).collect();
-    for path in files.iter().map(|p| format!("/{p}")).chain(["/sitemap.xml".to_string(), "/robots.txt".to_string()]) {
+    let own: &[&str] = if site { &["/sitemap.xml", "/robots.txt"] } else { &[] };
+    for path in files.iter().map(|p| format!("/{p}")).chain(own.iter().map(|p| p.to_string())) {
         let (status, body) = get(app, &path).await?;
         if status == StatusCode::OK {
             for root in &roots {
@@ -111,16 +120,20 @@ pub async fn export(app: &Shared, dir: &Path) -> Result<Summary, String> {
         }
     }
     // The site's own 404 page, for hosts that serve 404.html.
-    let (_, body) = get(app, "/__export_missing__").await?;
-    for root in &roots {
-        write(&root.join("404.html"), &body)?;
+    if site {
+        let (_, body) = get(app, "/__export_missing__").await?;
+        for root in &roots {
+            write(&root.join("404.html"), &body)?;
+        }
     }
-    if let Ok(entries) = std::fs::read_dir(app.data_dir.join("uploads")) {
+    // At the address its pages name them by (`System::upload_url`).
+    let under = sys.upload_url().trim_start_matches('/').to_string();
+    if let Ok(entries) = std::fs::read_dir(sys.uploads()) {
         for e in entries.flatten() {
             if e.path().is_file() {
                 for root in &roots {
-                    std::fs::create_dir_all(root.join("uploads")).map_err(|err| format!("复制上传文件失败：{err}"))?;
-                    std::fs::copy(e.path(), root.join("uploads").join(e.file_name())).map_err(|err| format!("复制上传文件失败：{err}"))?;
+                    std::fs::create_dir_all(root.join(&under)).map_err(|err| format!("复制上传文件失败：{err}"))?;
+                    std::fs::copy(e.path(), root.join(&under).join(e.file_name())).map_err(|err| format!("复制上传文件失败：{err}"))?;
                 }
                 summary.uploads += 1;
             }

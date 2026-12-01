@@ -91,11 +91,11 @@ pub fn ours(app: &App, name: &str) -> bool {
         return true;
     }
     if let Some(end) = name.strip_suffix(&format!(".{site}")) {
-        if crate::ends::on_subdomains(app) && crate::ends::load(&app.read(), false).iter().any(|e| e.name == end) {
+        if crate::ends::on_subdomains(app) && app.systems().iter().any(|s| crate::ends::load(&s.read(), false).iter().any(|e| e.name == end)) {
             return true;
         }
     }
-    crate::langs::load(&app.read(), false).is_some_and(|l| l.list.iter().any(|l| l.domain.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(name))))
+    crate::langs::load(&app.site().read(), false).is_some_and(|l| l.list.iter().any(|l| l.domain.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(name))))
 }
 
 impl Certs {

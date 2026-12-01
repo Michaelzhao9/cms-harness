@@ -200,11 +200,11 @@ pub fn take_due(conn: &Connection, now: i64) -> Vec<Routine> {
 
 /// One run of `r`, within `time`, recorded in `routine_runs`. Destinations that take `routine` are told once
 /// when it starts to fail.
-pub async fn run_one(app: crate::Shared, r: Routine, time: std::time::Duration) {
+pub async fn run_one(app: crate::Shared, sys: std::sync::Arc<crate::System>, r: Routine, time: std::time::Duration) {
     use crate::db::params;
-    let (a, name, by) = (app.clone(), r.name.clone(), r.by.clone());
+    let (a, s, name, by) = (app.clone(), sys.clone(), r.name.clone(), r.by.clone());
     let (run_id, actor, failed_before) = tokio::task::spawn_blocking(move || {
-        let conn = a.conn();
+        let conn = s.conn();
         let id: i64 = conn.query_row("INSERT INTO routine_runs(name) VALUES (?1) RETURNING id", [&name], |x| x.get(0)).unwrap_or(0);
         let failed: bool = conn.query_row("SELECT failed FROM routine_state WHERE name = ?1", [&name], |x| x.get(0)).unwrap_or(false);
         drop(conn);
@@ -216,7 +216,7 @@ pub async fn run_one(app: crate::Shared, r: Routine, time: std::time::Duration) 
         None => ("no_admin", 0, Some(format!("设这个例行任务的管理员 {} 已经不在了。", r.by)), None, None, Value::Null),
         Some(actor) => {
             let approval = (r.publish == "direct").then(|| r.approval.clone().map(crate::chat::Approval::Words)).flatten();
-            match crate::chat::unattended(app.clone(), &app.site(), actor, &r.name, &r.instruction, approval, MAX_STEPS, time).await {
+            match crate::chat::unattended(app.clone(), &sys, actor, &r.name, &r.instruction, approval, MAX_STEPS, time).await {
                 Err(e) => ("no_model", 0, Some(e), None, None, Value::Null),
                 Ok(ran) => {
                     let request = ran.cards.iter().rev().find_map(|c| if let crate::chat::Card::Request { id, .. } = c { Some(*id) } else { None });
@@ -228,9 +228,9 @@ pub async fn run_one(app: crate::Shared, r: Routine, time: std::time::Duration) 
         }
     };
     let failed = matches!(status, "failed" | "no_admin" | "no_model");
-    let (a, name) = (app.clone(), r.name.clone());
+    let (s, name) = (sys.clone(), r.name.clone());
     let _ = tokio::task::spawn_blocking(move || {
-        let conn = a.conn();
+        let conn = s.conn();
         let _ = conn.execute(
             "UPDATE routine_runs SET finished_at = datetime('now'), status = ?2, steps = ?3, error = ?4, request_id = ?5, release_id = ?6, transcript = ?7 WHERE id = ?1",
             params![run_id, status, steps as i64, error, request, release, transcript.to_string()],
@@ -244,18 +244,21 @@ pub async fn run_one(app: crate::Shared, r: Routine, time: std::time::Duration) 
     .await;
 }
 
-/// The loop behind the routines. A run left marked as going by a server that stopped is let go first.
+/// The loop behind the routines, over every system. A run left marked as going by a server that stopped is let go
+/// first.
 pub async fn run(app: crate::Shared) {
     let a = app.clone();
-    let _ = tokio::task::spawn_blocking(move || a.conn().execute("UPDATE routine_state SET running = 0", [])).await;
+    let _ = tokio::task::spawn_blocking(move || a.systems().iter().for_each(|s| drop(s.conn().execute("UPDATE routine_state SET running = 0", [])))).await;
     let mut tick = tokio::time::interval(ROUND);
     loop {
         tick.tick().await;
         let a = app.clone();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        let due = tokio::task::spawn_blocking(move || take_due(&a.conn(), now)).await.unwrap_or_default();
-        for r in due {
-            tokio::spawn(run_one(app.clone(), r, MAX_TIME));
+        let due = tokio::task::spawn_blocking(move || a.systems().into_iter().map(|s| (take_due(&s.conn(), now), s.clone())).collect::<Vec<_>>()).await.unwrap_or_default();
+        for (due, sys) in due {
+            for r in due {
+                tokio::spawn(run_one(app.clone(), sys.clone(), r, MAX_TIME));
+            }
         }
     }
 }

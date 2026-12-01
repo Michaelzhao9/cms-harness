@@ -959,7 +959,8 @@ impl Connection {
                 self.execute("INSERT INTO sqlite_sequence(name, seq) SELECT name, 0 FROM sqlite_master WHERE name = ?1 AND sql LIKE '%AUTOINCREMENT%' AND name NOT IN (SELECT name FROM sqlite_sequence)", [table])?;
                 self.execute("UPDATE sqlite_sequence SET seq = ?2 WHERE name = ?1", params![table, n]).map(drop)
             }
-            Inner::Postgres(_) => self.query_row("SELECT setval(pg_get_serial_sequence(?1, 'id'), ?2)", params![table, n], |_| Ok(())),
+            // A sequence starts at 1: a count of 0 (a SQLite table that has numbered no row yet) is "next is 1".
+            Inner::Postgres(_) => self.query_row("SELECT setval(pg_get_serial_sequence(?1, 'id'), greatest(?2, 1), ?2 >= 1)", params![table, n], |_| Ok(())),
         }
     }
 

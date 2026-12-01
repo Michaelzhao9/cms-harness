@@ -33,10 +33,11 @@ const REMEMBERED: usize = 200;
 /// Whose a WeChat sign-in is, and the connection it ends in: an admin's, to the back office's assistant; or a
 /// member's, to their own surface's (`assistant::weixin`). The two are kept apart: different tables, different
 /// conversations, different rights.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Owner {
     Admin(i64),
-    Member(i64),
+    /// A member of system `.0`.
+    Member(String, i64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

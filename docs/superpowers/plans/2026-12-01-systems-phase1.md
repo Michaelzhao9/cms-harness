@@ -127,6 +127,30 @@ tables, connections, the request path, the traps).
     in every system. **Ops** lists every system's 端 with its system and its accounts; the server's readings sum
     every system's readers, caches and files. The chat's `left` drafts (`chat::Store::left`) are named with their
     system (`<system>/<target>`).
+16. **Workers, backups, convert and export per system (task 6).** The rounds go over every system, one after another:
+    scheduled publishes, the members' files swept, the change feed pruned (`main`), notifications sent
+    (`hooks::deliver_due`), timers (`timers::run_due`), routines (`routines::run`, each run about its own system),
+    the 端 the operations page counts (`ops::run`). An environment-wide event (`upgrade`) goes into every system's
+    hooks (`hooks::fire_everywhere`). Members' WeChat connections are their system's (`Owner::Member(system, id)`,
+    workers by system and connection, conversation `wx:<id>` for `site`, `wx:~<system>:<id>` for another).
+    **A whole backup** (format 2) is `ledger.db`, `systems/<name>/data.db` for every system, `site`'s uploads under
+    `uploads/` and another's under `systems/<name>/uploads/`, and `backup.json` with each system's name and title.
+    Restoring it puts each system of the archive into the system of its name, kept where it is now (its engine and
+    place unchanged); one the harness does not hold is made as a SQLite file of its own; one the harness holds and
+    the archive does not is taken out of the harness (its data stays where it was, and in the backup taken first).
+    **One system's backup** is its database and uploads without the ledger (`backup::export_system`; the backup a
+    delete takes is one); `backup::restore_system_live` restores one system alone out of it or out of a whole
+    backup, leaving the ledger and the other systems; a deleted system is made again from it. The settings page
+    offers both for the system shown (the top account alone); the command line takes a system's name after the file
+    (`backup`, `restore`, `export`). **Convert** is the top account's tool `convert_system` (`sqlite` ↔
+    `postgres`, a backup of the system first, then its database is copied into the new place and put in under the
+    same `System` while its writer is held and its readers paused (`System::replace`); the old file or schema then
+    goes). `site` is not converted this way: its place follows `HC_DATABASE_URL`, and `cms-harness convert` still
+    pulls a whole database into it. **Export** is one system's static site: a system other than `site` writes the
+    pages and files of its 端 and its uploads under `uploads/~<name>/`, without the site's `sitemap.xml`,
+    `robots.txt` and not-found page. **Before a switch of version** the ledger and every system are saved, each a
+    file `before-upgrade-<version>[-ledger|-system-<name>]-<time>.db`, all checked; the three newest switches are
+    kept. A rehearsal still copies system `site` and the ledger (ponytail in `rehearse::Copy::make`).
 
 ## Tasks
 

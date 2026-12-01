@@ -456,10 +456,12 @@
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <span class="what"><span class="lb">{{ "下载备份"|t }}</span><span class="small">{{ "也可以在服务器上运行 cms-harness backup。"|t }}</span></span>
 <button type="submit" class="btn2">{{ i.icon("download", 16) }}{{ "下载"|t }}</button>
+{% if nav.systems %}<button type="submit" class="btn2" name="only" value="1">{{ "只备份这个系统"|t }}</button>{% endif %}
 </form>
 <form class="fields" method="post" action="/admin/settings/restore" enctype="multipart/form-data">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <div class="fd"><label class="lb" for="bk-file">{{ "从备份恢复"|t }}</label><input id="bk-file" type="file" name="file" accept=".zip,application/zip" required></div>
+{% if nav.systems %}<label class="check"><input type="checkbox" name="only" value="1"> {{ "只恢复这个系统，别的系统不动"|t }}</label>{% endif %}
 <label class="check"><input type="checkbox" name="confirm" value="yes" required> {{ "我知道这会用备份替换现在的全部内容"|t }}</label>
 <div class="actions"><button type="submit" class="btn">{{ "恢复"|t }}</button></div>
 </form>

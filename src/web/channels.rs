@@ -47,7 +47,7 @@ pub fn section(app: &App, user: &AdminUser) -> Value {
         })
         .collect();
     let kinds: Vec<Value> = hooked::ALL.into_iter().filter_map(offered).collect();
-    json!({ "list": list, "signing": signin::shown(app, link::Owner::Admin(user.id)), "kinds": kinds })
+    json!({ "list": list, "signing": signin::shown(app, &link::Owner::Admin(user.id)), "kinds": kinds })
 }
 
 /// A platform's steps, one a line, with the connection's address where it goes.
@@ -75,7 +75,7 @@ fn setup(app: &App, c: &link::Connection) -> Option<Value> {
 pub fn card(app: &App, admin: i64, kind: &str) -> Value {
     let mine = |k: Kind| link::list(&app.ledger().read()).unwrap_or_default().into_iter().rev().find(|c| c.admin_id == admin && c.kind == k);
     if kind == "weixin" {
-        return match (signin::shown(app, link::Owner::Admin(admin)), mine(Kind::Weixin)) {
+        return match (signin::shown(app, &link::Owner::Admin(admin)), mine(Kind::Weixin)) {
             (Some(s), _) => json!({ "watch": s["waiting"], "signing": s }),
             (None, Some(c)) => json!({ "connected": c.state == "on", "note": c.note }),
             (None, None) => json!({ "over": true }),
@@ -145,7 +145,7 @@ pub async fn pin(State(app): State<Shared>, office: super::Office, Extension(use
     let digits: String = posted.one("digits").chars().filter(char::is_ascii_digit).collect();
     let done = if digits.is_empty() {
         Err("请填手机微信上显示的那几位数字。".to_string())
-    } else if signin::pin(&app, link::Owner::Admin(user.id), digits) {
+    } else if signin::pin(&app, &link::Owner::Admin(user.id), digits) {
         Ok(())
     } else {
         Err("现在没有正在进行的微信连接：请重新点一次「连接微信」。".to_string())
@@ -159,7 +159,7 @@ pub async fn dismiss(State(app): State<Shared>, office: super::Office, Extension
     if let Err(o) = content::checked(&user, req).await {
         return o.into_response();
     }
-    signin::dismiss(&app, link::Owner::Admin(user.id));
+    signin::dismiss(&app, &link::Owner::Admin(user.id));
     answer(office, user, plain, Ok(())).await
 }
 
@@ -171,7 +171,7 @@ pub async fn state(State(app): State<Shared>, Extension(user): Extension<AdminUs
     if user.role != "builder" {
         return Json(json!({ "rev": "" })).into_response();
     }
-    let rev = signin::rev(&app, link::Owner::Admin(user.id));
+    let rev = signin::rev(&app, &link::Owner::Admin(user.id));
     let a = app.clone();
     let (who, top) = (user.id, user.top);
     let rows = tokio::task::spawn_blocking(move || {

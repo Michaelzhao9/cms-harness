@@ -177,7 +177,7 @@ async fn a_backup_carries_members_files_and_an_export_leaves_them_out() {
 
     // A static export is for everyone: no member's file is in it.
     let site = dir.join("export-test");
-    cms_harness::export::export(&app, &site).await.unwrap();
+    cms_harness::export::export(&app, &app.site(), &site).await.unwrap();
     let all: Vec<_> = walk(&site);
     assert!(!all.iter().any(|f| f.contains(&path["/uploads/m/".len()..])), "{all:?}");
 }

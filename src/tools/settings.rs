@@ -70,6 +70,18 @@ pub(super) struct CreateSystem {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct ConvertSystem {
+    /// The system to move.
+    pub(super) name: String,
+    /// Where to: "sqlite" (a database file of its own) or "postgres" (a schema of its own on the environment's
+    /// Postgres).
+    pub(super) engine: String,
+    /// Why it is moved, in one sentence.
+    pub(super) note: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct DeleteSystem {
     /// The system to delete.
     pub(super) name: String,
