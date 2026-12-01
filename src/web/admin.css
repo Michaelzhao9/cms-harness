@@ -1179,9 +1179,17 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
   .shell details:has(> summary:focus-visible)::details-content { transition: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  :is(.btn, .btn2, .ib, .txt, .tagpick, .radio, .tabs a, .nav .item, .nav .sub, .menu .pop a, .set > summary, .swatch, .seg button, .in, .table tbody tr) { transition: none; }
-  :is(.btn, .btn2, .ib, .tagpick, .swatch, input, .pen-btn, .pt, .mini-btn, .cb, .hand-undo, .cpop button, .halt, .send, .navigator button, .navigator .take, .chip button, .fcard .x, .reply .copy, .pubbed a, .signin-form button):active { transform: none; }
+  /* Nothing gives under a press for people who asked for less motion; colours still fade as for everyone.
+     (Important, because the press rules it answers are more specific than this list.) */
+  :is(.btn, .btn2, .ib, .tagpick, .swatch, input, .pen-btn, .pt, .mini-btn, .cb, .hand-undo, .cpop button, .halt, .send, .navigator button, .navigator .take, .chip button, .fcard .x, .reply .copy, .pubbed a, .signin-form button, .tally a, .nav .updbtn):active { transform: none !important; }
   .nav summary > .icon, .steps summary .icon, .navburger .icon { transition: none; }
+  /* A menu still fades in and out, where it stands, without growing. */
+  @supports selector(::details-content) {
+    .menu::details-content { opacity: 0; pointer-events: none; transition: opacity .1s ease, content-visibility .1s allow-discrete; }
+    .menu[open]::details-content { opacity: 1; pointer-events: auto; transition-duration: .15s; }
+    /* What the keyboard opens or closes is there or gone at once, as for everyone. */
+    .keys .menu::details-content, .menu:has(> summary:focus-visible)::details-content { transition: none; }
+  }
 }
 
 /* ---- lists of content ---- */
@@ -1318,7 +1326,7 @@ input[type='file']::file-selector-button:hover { border-color: var(--ink-3); bac
 .send { transition: background-color var(--fast) ease, transform var(--fast) var(--ease), opacity var(--fast) var(--ease), visibility 0s; }
 .send:not(:disabled):hover { background: #000; }
 .send:not(:disabled):active { transform: scale(.96); }
-@media (prefers-reduced-motion: reduce) { .halt .halo { animation-duration: 2.4s; } }
+@media (prefers-reduced-motion: reduce) { .halt .halo, .mini-btn .ring { animation-duration: 2.4s; } }
 /* What a reply is made of: a heading, code kept as typed, a link, a quotation, a rule. */
 .reply .h { font-size: 14px; font-weight: 500; color: var(--ink); margin-top: 4px; }
 .reply pre { margin: 2px 0; padding: 12px 14px; overflow-x: auto; border-radius: 10px; background: #fff; box-shadow: inset 0 0 0 1px var(--hair); font-size: 12px; line-height: 1.6; }
@@ -1400,6 +1408,12 @@ html:not(.js) .js-only.copy { display: none; }
 }
 @keyframes hc-settle { from { opacity: 0; transform: translateY(6px); } }
 @keyframes hc-note-in { from { opacity: 0; transform: translateY(10px) scale(.98); } }
+/* For people who asked for less motion the same things arrive without moving: they fade in where they are. */
+@keyframes hc-fade { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .toast, .note { animation: hc-fade .15s ease both; }
+  [data-log] .note { animation: none; }
+}
 /* ---- small arrivals: what was not there a moment ago comes into place instead of appearing ----
    The pill that walks through a page's changes and the word that a publish went through come up a little; the
    card of waiting files rises out of the bar under it; a form's save buttons, the count beside them and the "let
