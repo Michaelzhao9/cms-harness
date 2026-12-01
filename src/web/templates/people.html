@@ -3,7 +3,7 @@
 {% block main %}
 {%- import "icons.html" as i %}
 <div class="page env people">
-<p class="cfg-of">{{ i.icon("gear", 15) }}{{ of|t }} · {{ "配置"|t }}</p>
+<p class="cfg-of">{% if end %}{{ i.icon("gear", 15) }}{{ of|t }} · {{ "配置"|t }}{% else %}{{ i.icon("users", 15) }}{{ of|t }}{% endif %}</p>
 <h1>{{ heading|t }}</h1>
 {% if error %}<p class="note bad" role="alert">{{ error|t }}</p>{% endif %}
 
