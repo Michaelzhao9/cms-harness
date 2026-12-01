@@ -61,7 +61,7 @@ async fn shown(app: Shared, req: Request) -> Response {
     // A page kept for visitors, while this server's reading of what was published since is fresh (`Cache::peek`):
     // answered here, with no database connection and no thread to wait on one. (With a member's cookie the member
     // is looked up first, which takes a reader.)
-    let hit = member_token.is_none().then(|| app.cache.peek(&cache_key(lang, &host, &path, &query))).flatten();
+    let hit = member_token.is_none().then(|| app.cache.peek(&cache_key(lang, &host, &path, &query, &crate::pages::vary(&app, &framers, &accept_language)))).flatten();
     let resp = match hit {
         Some(hit) => kept(hit, if_none_match.as_deref()),
         None => {

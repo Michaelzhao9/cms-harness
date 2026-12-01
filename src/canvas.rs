@@ -127,13 +127,17 @@ pub struct Attr {
 
 /// The attributes of `tag`. Template blocks between attributes are skipped; inside a value they are part of it.
 pub fn attrs(src: &str, tag: &Tag) -> Vec<Attr> {
-    let end = if src[..tag.open_end].ends_with("/>") { tag.open_end - 2 } else { tag.open_end.saturating_sub(1) };
+    // A tag the file ends inside has no `>` to leave out.
+    let head = &src[..tag.open_end];
+    let end = tag.open_end - if head.ends_with("/>") { 2 } else if head.ends_with('>') { 1 } else { 0 };
+    // A space can be wider than a byte (a full-width one, a non-breaking one pasted in): stepped over whole.
+    let wide = |at: usize| src[at..].chars().next().map_or(1, char::len_utf8);
     let mut out = vec![];
     let mut i = tag.name_end;
     while i < end {
         let from = i;
         while i < end && src[i..].starts_with(|c: char| c.is_whitespace() || c == '/') {
-            i += 1;
+            i += wide(i);
         }
         if i >= end {
             break;
@@ -148,12 +152,12 @@ pub fn attrs(src: &str, tag: &Tag) -> Vec<Attr> {
         let mut value = String::new();
         let mut j = i;
         while j < end && src[j..].starts_with(char::is_whitespace) {
-            j += 1;
+            j += wide(j);
         }
         if src[j..].starts_with('=') {
             j += 1;
             while j < end && src[j..].starts_with(char::is_whitespace) {
-                j += 1;
+                j += wide(j);
             }
             let v = &src[j..end];
             let len = match v.chars().next() {
@@ -484,8 +488,8 @@ pub fn head_end(html: &str) -> usize {
 /// Replaces the text inside the element at position `n` of `src` with `text`. Only an element whose content
 /// is plain text in the file (no tags but `<br>`, no template blocks) can be edited this way: anything else
 /// comes from data or markup the page builds.
-/// Returns the new source and how the positions after it move (line breaks are `<br>` tags): (first moved
-/// position, shift), as `restructure` does.
+/// Returns the new source and how the positions after it move (line breaks are `<br>` tags), as `restructure`
+/// does: (the first position that moves or, when breaks went, the first of those, shift).
 pub fn set_text(src: &str, n: usize, text: &str) -> Result<(String, usize, isize), String> {
     let all = tags(src);
     let tag = all.get(n.wrapping_sub(1)).ok_or("这个元素已经不在文件里了：请刷新预览。")?;
@@ -506,8 +510,10 @@ pub fn set_text(src: &str, n: usize, text: &str) -> Result<(String, usize, isize
     }
     let text = text.replace("\r\n", "\n");
     let escaped = escape_text(&text);
-    let added = text.matches('\n').count() as isize - brs as isize;
-    Ok((format!("{}{}{}", &src[..tag.open_end], escaped, &src[close..]), n + brs + 1, added))
+    let breaks = text.matches('\n').count();
+    // Breaks that went are the last of them: `shift` drops those positions and moves what follows, not the
+    // elements after the text.
+    Ok((format!("{}{}{}", &src[..tag.open_end], escaped, &src[close..]), n + 1 + brs.min(breaks), breaks as isize - brs as isize))
 }
 
 /// Replaces the words inside the element at `n` of `src`, which holds inline elements (bold, links, …), piece by
@@ -693,8 +699,9 @@ pub fn restructure(src: &str, n: usize, copy: bool) -> Result<(String, usize, is
 
 /// Moves the element at position `n` before the element just before it (`earlier`) or after the one just after
 /// it: the two trade places. Only elements written side by side can: with template code or text between them,
-/// or at the edge of what holds them, nothing moves.
-pub fn swap(src: &str, n: usize, earlier: bool) -> Result<String, String> {
+/// or at the edge of what holds them, nothing moves. Returns the new source and what traded places, for `trade`:
+/// the position the first of the two started at, and how many start tags each held.
+pub fn swap(src: &str, n: usize, earlier: bool) -> Result<(String, [usize; 3]), String> {
     let all = tags(src);
     let tag = all.get(n.wrapping_sub(1)).ok_or("这个元素已经不在文件里了：请刷新预览。")?;
     if UNMARKED.contains(&tag.name.as_str()) {
@@ -717,7 +724,28 @@ pub fn swap(src: &str, n: usize, earlier: bool) -> Result<String, String> {
     if !between.trim().is_empty() {
         return Err("它和旁边的元素之间隔着文字或模板代码，不能在画板上换位置：请在对话里说。".into());
     }
-    Ok(format!("{}{}{between}{}{}", &src[..a.0], &src[b.0..b.1], &src[a.0..a.1], &src[b.1..]))
+    let held = |r: (usize, usize)| all.iter().filter(|t| t.start >= r.0 && t.start < r.1).count();
+    let at = all.iter().find(|t| t.start == a.0).map_or(n, |t| t.n);
+    Ok((format!("{}{}{between}{}{}", &src[..a.0], &src[b.0..b.1], &src[a.0..a.1], &src[b.1..]), [at, held(a), held(b)]))
+}
+
+/// Moves the edits of the file at `path` after two elements side by side traded places (`swap`): the first
+/// started at position `at` and held `a` start tags, the second held `b`. Each edit goes with its own element,
+/// by where it was: two blocks that look alike are not told apart by their fingerprints.
+pub fn trade(doc: &Value, path: &str, at: usize, a: usize, b: usize) -> Value {
+    let mut doc = doc.clone();
+    let Some(els) = doc["els"].as_object() else { return doc };
+    let mut out = Map::new();
+    for (key, el) in els {
+        let to = match parse_src(key).filter(|(p, _)| *p == path).map(|(_, n)| n) {
+            Some(n) if (at..at + a).contains(&n) => format!("{path}#{}", n + b),
+            Some(n) if (at + a..at + a + b).contains(&n) => format!("{path}#{}", n - a),
+            _ => key.clone(),
+        };
+        out.insert(to, el.clone());
+    }
+    doc["els"] = Value::Object(out);
+    doc
 }
 
 /// Moves the edits of the file at `path` after a restructure: positions from `from` on shift by `by`; with a
@@ -908,6 +936,9 @@ pub fn remap(doc: &Value, path: &str, old: &str, new: &str) -> (Value, Vec<Strin
                 let was: Vec<usize> = fp_old.iter().enumerate().filter(|(_, f)| *f == fp).map(|(i, _)| i + 1).collect();
                 let now: Vec<usize> = fp_new.iter().enumerate().filter(|(_, f)| *f == fp).map(|(i, _)| i + 1).collect();
                 let found = match (was.iter().position(|m| *m == n), now.len()) {
+                    // Several looked alike and one is left (a copy was taken back): the one still in its place
+                    // is it, and the edits of the others go with them rather than onto it.
+                    (_, 1) if was.len() > 1 => (now[0] == n).then_some(n),
                     (_, 1) => Some(now[0]),
                     (Some(k), c) if c == was.len() => Some(now[k]),
                     _ => None,

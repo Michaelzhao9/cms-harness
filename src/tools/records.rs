@@ -305,11 +305,14 @@ pub(super) fn create_record(app: &App, conn: &Connection, actor: &Actor, a: Crea
     changes::check_unique(conn, &def, None, &doc, false)?;
     check_relations(conn, &def, &doc)?;
     let doc = own_links(conn, &app.origin, &def, doc);
+    // The record and its address, or neither: an address that is refused leaves no record behind to be made twice.
+    let work = conn.savepoint("hc_record").map_err(|e| format!("写入失败：{e}"))?;
     let id = changes::insert_record(conn, actor, &a.collection, &doc, note)?;
     let slug = match a.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => crate::routes::rename(conn, &a.collection, id, s).map(|_| s.to_string())?,
         None => crate::routes::assign(conn, &def, id, &doc)?,
     };
+    work.release().map_err(|e| format!("写入失败：{e}"))?;
     Ok(json!({ "id": id, "slug": slug, "status": load_record(conn, id)?.status() }))
 }
 
@@ -333,10 +336,13 @@ pub(super) fn update_record(app: &App, conn: &Connection, actor: &Actor, a: Upda
     crate::media::check_fields(&app.data_dir.join("uploads"), &def, &a.data)?;
     changes::check_unique(conn, &def, Some(a.id), &doc, false)?;
     check_relations(conn, &def, &a.data)?;
+    // The change and the new address, or neither: an address that is refused is answered with nothing written.
+    let work = conn.savepoint("hc_record").map_err(|e| format!("写入失败：{e}"))?;
     changes::save_draft(conn, actor, &Target::Record(a.id), &doc, note)?;
     if let Some(s) = a.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         crate::routes::rename(conn, &row.collection, a.id, s)?;
     }
+    work.release().map_err(|e| format!("写入失败：{e}"))?;
     Ok(json!({ "id": a.id, "status": load_record(conn, a.id)?.status() }))
 }
 

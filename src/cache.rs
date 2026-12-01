@@ -163,8 +163,14 @@ impl<T: Clone> Recent<T> {
 
     /// The value while it is still good, without reading it again: for whoever would rather go on without than
     /// wait for the database.
+    /// Nor does it wait for whoever is reading it again just now (`get` holds on for as long as its read takes,
+    /// which is as long as the database takes): it is asked from the async runtime, whose threads must not stop.
     pub fn fresh(&self, writes: u64) -> Option<T> {
-        let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let last = match self.last.try_lock() {
+            Ok(last) => last,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
         last.as_ref().filter(|(at, seen, _)| *seen == writes && at.elapsed() < FRESH).map(|(_, _, v)| v.clone())
     }
 

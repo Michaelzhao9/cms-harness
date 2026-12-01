@@ -389,6 +389,8 @@ fn serve(conn: cms_harness::db::Connection, data: PathBuf, port: String) -> Exit
         // Timers: live ones that are due, looked for every half minute.
         tokio::spawn(cms_harness::timers::run(app.clone()));
         tokio::spawn(cms_harness::routines::run(app.clone()));
+        // The machine and the surfaces' names, for the page that shows what the server is doing.
+        tokio::spawn(cms_harness::ops::run(app.clone()));
         cms_harness::channels::link::start_all(&app);
         let tls = match cms_harness::tls::Settings::from_env() {
             Ok(t) => t,

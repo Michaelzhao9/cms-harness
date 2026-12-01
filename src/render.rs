@@ -38,6 +38,7 @@ static ADMIN: LazyLock<Environment<'static>> = LazyLock::new(|| {
         ("settings.html", include_str!("web/templates/settings.html")),
         ("members.html", include_str!("web/templates/members.html")),
         ("people.html", include_str!("web/templates/people.html")),
+        ("ops.html", include_str!("web/templates/ops.html")),
     ] {
         env.add_template(name, source).expect("embedded admin template parses");
     }

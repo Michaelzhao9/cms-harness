@@ -264,8 +264,10 @@ pub async fn fetch(url: &str) -> Result<Value, String> {
                 break;
             }
         }
-        let raw = String::from_utf8_lossy(&bytes);
-        let (title, text) = if kind.contains("html") || raw.trim_start().starts_with('<') { page_text(&raw) } else { (String::new(), raw.to_string()) };
+        // Not every page is UTF-8 (many Chinese ones are GBK): read as an attached text file is, and only what
+        // reads as no text at all is taken byte by byte.
+        let raw = crate::attach::decode(&bytes).unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+        let (title, text) = if kind.contains("html") || raw.trim_start().starts_with('<') { page_text(&raw) } else { (String::new(), raw) };
         let text: String = text.chars().take(MAX_PAGE_CHARS).collect();
         return Ok(json!({ "note": DATA_NOTE, "url": url.as_str(), "title": title, "text": text }));
     }

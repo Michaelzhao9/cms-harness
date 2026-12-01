@@ -85,7 +85,9 @@ pub fn save_draft(conn: &Connection, actor: &Actor, target: &Target, doc: &Value
     let reset = if has_dd { ", draft_deleted = 0" } else { "" };
     // A record's draft remembers the live copy it was last written against: publishing then sees what the site
     // changed after that. Writing the draft again is deciding again, against what is live now.
-    let slug = if matches!(target, Target::Record(_)) { ", draft_slug = NULL, draft_base = published" } else { "" };
+    // A new address waits with the draft (`routes::rename`): written again, the draft keeps it. One with no draft
+    // to wait with (left by a draft dropped before `clear_draft` took it along) is not picked up by a new draft.
+    let slug = if matches!(target, Target::Record(_)) { ", draft_slug = CASE WHEN draft IS NULL THEN NULL ELSE draft_slug END, draft_base = published" } else { "" };
     let reset = format!("{reset}{slug}{}", touch(target));
     let n = conn
         .execute(
@@ -127,7 +129,7 @@ fn liveness(conn: &Connection, target: &Target) -> Result<(bool, bool), String> 
 fn clear_draft(conn: &Connection, target: &Target) -> Result<(), String> {
     let (table, key, val, has_dd) = target.row();
     let reset = if has_dd { ", draft_deleted = 0" } else { "" };
-    let reset = if matches!(target, Target::Record(_)) { format!("{reset}, draft_base = NULL, draft_owner = NULL") } else { reset.to_string() };
+    let reset = if matches!(target, Target::Record(_)) { format!("{reset}, draft_slug = NULL, draft_base = NULL, draft_owner = NULL") } else { reset.to_string() };
     let reset = format!("{reset}{}", touch(target));
     conn.execute(&format!("UPDATE {table} SET draft = NULL, draft_actor = NULL, draft_note = NULL{reset} WHERE {key} = ?1"), [val])
         .map_err(|e| db(target, e))?;
@@ -500,15 +502,17 @@ fn rewrite_drafts(conn: &Connection, name: &str, from: &CollectionDef, to: &Coll
 pub fn save_definition(conn: &Connection, actor: &Actor, new: &CollectionDef, note: &str) -> Result<(), String> {
     let target = Target::Collection(new.name.clone());
     check_structure(conn, &new.name, new)?;
-    let tx = conn.unchecked_transaction().map_err(|e| db(&target, e))?;
-    if let Some(current) = current_def(&tx, &new.name)? {
-        let stuck = rewrite_drafts(&tx, &new.name, &current, new)?;
+    // A savepoint, which is a transaction of its own when none is open: taking a release back (`undo`) puts a
+    // definition back inside its transaction.
+    let work = conn.savepoint("hc_definition").map_err(|e| db(&target, e))?;
+    if let Some(current) = current_def(conn, &new.name)? {
+        let stuck = rewrite_drafts(conn, &new.name, &current, new)?;
         if let Some(id) = stuck.first() {
             return Err(format!("记录 {id} 的草稿跟不上新的定义，改动没有保存：请先修改这条记录。"));
         }
     }
-    save_draft(&tx, actor, &target, &serde_json::json!(new), note)?;
-    tx.commit().map_err(|e| db(&target, e))
+    save_draft(conn, actor, &target, &serde_json::json!(new), note)?;
+    work.release().map_err(|e| db(&target, e))
 }
 
 /// Rejects a new definition that existing records cannot follow: values that do not convert, required fields
@@ -1566,7 +1570,14 @@ pub fn undo(conn: &Connection, actor: &Actor, release: i64, note: &str) -> Resul
         let target = Target::parse(&name)?;
         let now = slot(&tx, &target)?;
         let waiting = now.as_ref().is_some_and(|s| s.draft.is_some() || s.draft_deleted);
-        if waiting || now.and_then(|s| s.published) != doc {
+        // A deleted collection keeps its last definition in its row: nothing of it is live.
+        let deleted = match &target {
+            Target::Collection(n) => coll_row(&tx, n)?.is_some_and(|r| r.deleted),
+            _ => false,
+        };
+        // The notes cannot be deleted: the release that first wrote them leaves them as they are.
+        let stays = prev.is_none() && target == Target::Notes;
+        if waiting || stays || now.and_then(|s| s.published).filter(|_| !deleted) != doc {
             left.push(name);
             continue;
         }

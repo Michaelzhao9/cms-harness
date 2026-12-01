@@ -1,0 +1,145 @@
+/* The operations page. The admin's own ground (white, hairlines, ink) with an instrument's manners: numbers in a
+   fixed-width face, every reading on a ruled grid, one black strip that says how things are. Red is only ever
+   something stopped or failed; green is only the lamp. */
+.ops { --mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace; --line: rgba(0, 0, 0, .07); --ok: #1fa35c; --warn: #e8a100;
+  max-width: 1240px; display: flex; flex-direction: column; gap: 14px; container-type: inline-size; }
+.ops h1 { margin: 0; }
+.ops h2 { font-size: 13px; font-weight: 600; letter-spacing: .02em; }
+.ops h3 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; margin: 22px 0 8px; font-size: 13px; font-weight: 600; white-space: nowrap; }
+.ops h3 .osum { white-space: normal; }
+.ops .osum { font-size: 12px; font-weight: 400; color: var(--muted); }
+.ops .ogrow { flex-grow: 1; }
+
+/* ---- the strip ---- */
+.ops-top { display: flex; flex-direction: column; gap: 12px; }
+.ops-bar { display: flex; align-items: center; gap: 12px; min-height: 40px; padding: 0 16px; border-radius: 12px; background: var(--ink); color: rgba(255, 255, 255, .72);
+  font: 12px/1 var(--mono); white-space: nowrap; overflow-x: auto; scrollbar-width: none; }
+.ops-bar b { color: #fff; font-weight: 600; }
+.ops-bar .osep { flex-shrink: 0; width: 1px; height: 14px; background: rgba(255, 255, 255, .22); }
+.ops-bar .beat { color: rgba(255, 255, 255, .5); }
+.led { flex-shrink: 0; width: 8px; height: 8px; border-radius: 999px; background: #8e8e93; }
+.led.ok { background: #30d158; box-shadow: 0 0 0 3px rgba(48, 209, 88, .22); animation: ops-lamp 2.4s ease-in-out infinite; }
+.led.uneasy { background: #ffd60a; box-shadow: 0 0 0 3px rgba(255, 214, 10, .22); }
+.led.down { background: #ff453a; box-shadow: 0 0 0 3px rgba(255, 69, 58, .26); }
+.led.idle { background: transparent; box-shadow: inset 0 0 0 1.5px #8e8e93; }
+@keyframes ops-lamp { 50% { box-shadow: 0 0 0 6px rgba(48, 209, 88, 0); } }
+
+/* ---- six readings ---- */
+.tiles { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+.tile { position: relative; overflow: hidden; display: flex; flex-direction: column; min-height: 132px; padding: 14px 14px 0; border-radius: 14px; background: #fff;
+  box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgba(16, 16, 24, .04); }
+.tile h2 { color: var(--muted); font-weight: 500; }
+.tile .big { display: flex; align-items: baseline; gap: 6px; margin-top: 6px; }
+.tile .big b { font: 600 30px/1.1 var(--mono); letter-spacing: -.03em; color: var(--ink); }
+.tile .big span { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.tile .osub { margin-top: 2px; font: 11px/1.5 var(--mono); color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile.hot .big b { color: var(--bad); }
+.spark { display: block; width: calc(100% + 28px); height: 34px; margin: auto -14px 0; }
+.spark .area { fill: rgba(29, 29, 31, .07); stroke: none; }
+.spark .oline { fill: none; stroke: var(--ink); stroke-width: 1.4; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+.spark.bad .area { fill: rgba(179, 38, 30, .09); }
+.spark.bad .oline { stroke: var(--bad); }
+
+/* ---- panels ---- */
+.panel { padding: 14px 16px 16px; border-radius: 14px; background: #fff; box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgba(16, 16, 24, .04); min-width: 0; }
+.panel-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; margin-bottom: 10px; }
+.panel-head h2 { display: inline-flex; align-items: center; gap: 6px; }
+.panel-head h2 .icon { align-self: center; }
+.panel-head .key { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.panel-head .osum + .key { margin-left: auto; }
+.key i { width: 10px; height: 10px; border-radius: 2px; }
+.k-n { background: var(--ink); }
+.k-stop { background: var(--bad); }
+.k-fail { background: var(--warn); }
+
+/* The chart sits on ruled paper: a line every quarter of its height, a tick every minute. */
+.chart { position: relative; height: 220px; border-radius: 8px; border: 1px solid var(--line);
+  background: repeating-linear-gradient(to bottom, transparent 0 54px, var(--line) 54px 55px), repeating-linear-gradient(to right, transparent 0 calc(10% - 1px), var(--line) calc(10% - 1px) 10%); }
+.chart svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.chart .ymax { position: absolute; top: 4px; left: 8px; font: 11px/1 var(--mono); color: var(--ink-3); }
+.chart .area { fill: rgba(29, 29, 31, .06); }
+.chart .oline { fill: none; stroke: var(--ink); stroke-width: 1.6; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+.chart .ostop { fill: var(--bad); opacity: .78; }
+.chart .fail { fill: var(--warn); }
+.xaxis { display: flex; justify-content: space-between; margin-top: 6px; font: 11px/1 var(--mono); color: var(--ink-3); }
+
+.cols { display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-start; }
+.cols > :first-child { flex: 3 1 440px; }
+.cols > :last-child { flex: 2 1 280px; }
+
+/* ---- tables ---- */
+.otable { width: 100%; border-collapse: collapse; font-size: 13px; }
+.otable th { padding: 0 10px 8px 0; text-align: left; font-size: 11px; font-weight: 500; color: var(--ink-3); white-space: nowrap; }
+.otable td { padding: 9px 10px 9px 0; border-top: 1px solid var(--line); vertical-align: middle; }
+.otable :is(th, td):last-child { padding-right: 0; }
+.otable .onum { text-align: right; font-family: var(--mono); white-space: nowrap; }
+.otable td.bad { color: var(--bad); font-weight: 600; }
+.otable .omono, .rows .omono { font-family: var(--mono); font-size: 12px; }
+.ends .owho { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.ends .owho > span { display: flex; flex-direction: column; min-width: 0; }
+.ends .owho b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ends .owho small { font: 11px/1.4 var(--mono); color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ends .omini { display: block; width: 110px; height: 22px; }
+.ends .omini .oline { fill: none; stroke: var(--ink); stroke-width: 1.2; vector-effect: non-scaling-stroke; }
+.ends .omini .area { fill: rgba(29, 29, 31, .07); }
+.ends tr.sys b { font-weight: 500; color: var(--ink-2); }
+
+/* ---- the server's readout ---- */
+.readout { margin: 0; display: flex; flex-direction: column; }
+.readout div { display: flex; align-items: center; gap: 12px; min-height: 34px; border-top: 1px solid var(--line); font-size: 13px; }
+.readout div:first-child { border-top: 0; }
+.readout dt { flex: 0 0 6.5em; color: var(--muted); }
+.readout dd { flex: 1 1 0; min-width: 0; margin: 0; display: flex; align-items: center; justify-content: flex-end; gap: 10px; font: 12px/1.4 var(--mono); color: var(--ink); text-align: right; }
+.meter { flex: 0 0 72px; height: 6px; border-radius: 999px; background: rgba(0, 0, 0, .08); overflow: hidden; }
+.meter i { display: block; width: 0; height: 100%; border-radius: 999px; background: var(--ink); transition: width .5s var(--ease); }
+.meter i.high { background: var(--bad); }
+
+/* ---- the shield ---- */
+.shield-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 0 28px; }
+.shield-grid h3 { margin-top: 6px; }
+.bars, .rows { display: flex; flex-direction: column; }
+.bars li { display: grid; grid-template-columns: 7em 1fr 4.5em; align-items: center; gap: 10px; min-height: 28px; font-size: 13px; }
+.bars li.muted, .rows li.muted { display: block; padding: 6px 0; font-size: 13px; }
+.bars .obar { height: 8px; border-radius: 999px; background: rgba(0, 0, 0, .06); overflow: hidden; }
+.bars .obar i { display: block; height: 100%; border-radius: 999px; background: var(--ink); transition: width .5s var(--ease); }
+.bars b { font: 600 12px/1 var(--mono); text-align: right; }
+.rows li { display: flex; align-items: center; gap: 12px; min-height: 36px; border-top: 1px solid var(--line); font-size: 13px; }
+.rows li:first-child { border-top: 0; }
+.rows .ogrow { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+.rows .left { font: 12px/1 var(--mono); color: var(--ink-2); white-space: nowrap; }
+.owhy { display: inline-flex; align-items: center; height: 20px; margin: 1px 4px 1px 0; padding: 0 7px; border-radius: 4px; background: var(--tint); font-size: 11px; color: var(--ink-2); white-space: nowrap; }
+.owhy b { margin-left: 5px; font: 600 11px/1 var(--mono); }
+.owhy.hard { background: #fdecea; color: var(--bad); }
+.ops .act { height: 26px; padding: 0 10px; border-radius: 8px; box-shadow: inset 0 0 0 1px var(--rule); font-size: 12px; font-weight: 500; white-space: nowrap; }
+.ops .act:hover { box-shadow: inset 0 0 0 1px var(--ink); }
+.ops .act.danger { color: var(--bad); }
+.ops .listed { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.ops form.inline { display: inline; margin: 0; }
+.addr { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.addr .in { height: 38px; padding: 0 12px; border: 1px solid var(--rule); border-radius: 8px; background: #fff; font-size: 13px; }
+.addr .in.mono { flex: 0 1 220px; font-family: var(--mono); }
+.addr .in:not(.mono) { flex: 1 1 180px; min-width: 0; }
+.feed-wrap { max-height: 380px; overflow: auto; border-radius: 8px; border: 1px solid var(--line); }
+.feed { font-size: 12px; }
+.feed th { position: sticky; top: 0; padding: 8px 10px; background: #fafafa; box-shadow: 0 1px 0 var(--line); }
+.feed td { padding: 6px 10px; white-space: nowrap; }
+.feed td.path { max-width: 320px; overflow: hidden; text-overflow: ellipsis; font-family: var(--mono); }
+.feed td.ua { max-width: 260px; overflow: hidden; text-overflow: ellipsis; color: var(--ink-3); }
+.feed :is(th, td):last-child { padding-right: 10px; }
+
+/* By the page's own width, not the window's: the conversation beside it takes its share. */
+@container (max-width: 1040px) { .tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@container (max-width: 520px) { .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } .tile .big b { font-size: 26px; } }
+/* A narrow page keeps the columns that say how things are and lets the drawing and the hour go. */
+@container (max-width: 520px) { .ends :is(th, td):nth-child(5), .offenders :is(th, td):nth-child(4) { display: none; } }
+@media (max-width: 860px) {
+  .chart { height: 160px; }
+  .panel { overflow-x: auto; }
+}
+@media (max-width: 560px) {
+  .ops-bar .beat, .ops-bar .ogrow { display: none; }
+  .ends .omini { width: 64px; }
+}
+@media (prefers-reduced-motion: reduce) { .led.ok { animation: none; } .meter i, .bars .obar i { transition: none; } }
+/* Who is shut out can be many: the list keeps to a few rows' height and scrolls. */
+.rows.tall { max-height: 296px; overflow-y: auto; }

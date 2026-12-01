@@ -426,6 +426,9 @@ struct StreamState {
     stop_reason: String,
     stop_details: Value,
     usage: Usage,
+    /// A tool call whose arguments did not read as JSON, in words: the model's mistake, unless the reply turns
+    /// out to have been cut off at the limit, where the last call is simply unfinished.
+    unread: Option<String>,
 }
 
 impl StreamState {
@@ -478,8 +481,14 @@ impl StreamState {
             "content_block_stop" => {
                 let i = ev["index"].as_u64().unwrap_or(0) as usize;
                 if let Some(raw) = self.partial_json.get(i).filter(|s| !s.is_empty()) {
-                    let input: Value = serde_json::from_str(raw).map_err(|e| format!("模型给的工具参数不是合法 JSON：{e}"))?;
-                    self.blocks[i]["input"] = input;
+                    match serde_json::from_str::<Value>(raw) {
+                        Ok(input) => self.blocks[i]["input"] = input,
+                        // Why the reply stopped is only said after its blocks: judged in `finish`.
+                        Err(e) => {
+                            self.blocks[i] = Value::Null;
+                            self.unread.get_or_insert(format!("模型给的工具参数不是合法 JSON：{e}"));
+                        }
+                    }
                 }
             }
             "message_delta" => {
@@ -499,12 +508,17 @@ impl StreamState {
         Ok(())
     }
 
-    fn finish(self) -> Reply {
-        Reply {
+    /// The reply. One cut off at the limit in the middle of a tool call is a reply cut short, without that call;
+    /// arguments that do not read anywhere else are an error.
+    fn finish(self) -> Result<Reply, String> {
+        if let Some(e) = self.unread.filter(|_| self.stop_reason != "max_tokens") {
+            return Err(e);
+        }
+        Ok(Reply {
             content: self.blocks.into_iter().filter(|b| !b.is_null()).map(anthropic_block).collect(),
             stop: anthropic_stop(&self.stop_reason, &self.stop_details),
             usage: self.usage,
-        }
+        })
     }
 }
 
@@ -539,7 +553,7 @@ impl Model for Anthropic {
                     }
                 }
             }
-            Ok(state.finish())
+            state.finish()
         })
     }
 }
@@ -649,7 +663,10 @@ pub fn parse_openai(v: Value) -> Result<Reply, String> {
             input,
         });
     }
+    let called = content.iter().any(|b| matches!(b, Block::ToolUse { .. }));
     let stop = match choice["finish_reason"].as_str().unwrap_or("") {
+        // Some services say "stop", or nothing, on an answer that calls tools: the calls are what it stopped for.
+        "stop" | "" if called => Stop::ToolUse,
         "stop" => Stop::EndTurn,
         "tool_calls" | "function_call" => Stop::ToolUse,
         "length" => Stop::MaxTokens,

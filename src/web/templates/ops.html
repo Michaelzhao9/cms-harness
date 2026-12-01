@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% block title %}{{ "运维"|t }}{% endblock %}
+{% block main %}
+{%- import "icons.html" as i %}
+<link rel="stylesheet" href="/admin/static/ops.css?v={{ ops_v }}">
+<script type="module" src="/admin/static/ops.js?v={{ ops_v }}"></script>
+<div class="page ops" data-ops data-csrf="{{ csrf }}">
+<header class="ops-top">
+<h1>{{ "运维"|t }}</h1>
+<p class="ops-bar" role="status"><span class="led" data-led></span><b data-state>{{ "正在读取"|t }}</b><span class="osep"></span><span>{{ "已运行"|t }} <b data-uptime>–</b></span><span class="osep"></span><span data-build>–</span><span class="ogrow"></span><span class="beat" data-beat>{{ "每 3 秒更新"|t }}</span></p>
+</header>
+{% if error %}<p class="note bad" role="alert">{{ error|t }}</p>{% endif %}
+
+<section class="tiles" aria-label="{{ '现在'|t }}">
+<article class="tile"><h2>{{ "请求"|t }}</h2><p class="big"><b data-v="rps">–</b><span>{{ "次 / 秒"|t }}</span></p><p class="osub" data-v="rps-sub">&nbsp;</p><svg class="spark" data-spark="n" viewBox="0 0 120 32" preserveAspectRatio="none" aria-hidden="true"></svg></article>
+<article class="tile"><h2>{{ "响应时间"|t }}</h2><p class="big"><b data-v="p95">–</b><span>{{ "毫秒"|t }}</span></p><p class="osub" data-v="p95-sub">&nbsp;</p><svg class="spark" data-spark="ms" viewBox="0 0 120 32" preserveAspectRatio="none" aria-hidden="true"></svg></article>
+<article class="tile"><h2>{{ "出错"|t }}</h2><p class="big"><b data-v="failed">–</b><span>%</span></p><p class="osub" data-v="failed-sub">&nbsp;</p><svg class="spark bad" data-spark="failed" viewBox="0 0 120 32" preserveAspectRatio="none" aria-hidden="true"></svg></article>
+<article class="tile"><h2>{{ "拦截"|t }}</h2><p class="big"><b data-v="stopped">–</b><span>{{ "次 / 分"|t }}</span></p><p class="osub" data-v="stopped-sub">&nbsp;</p><svg class="spark bad" data-spark="stopped" viewBox="0 0 120 32" preserveAspectRatio="none" aria-hidden="true"></svg></article>
+<article class="tile"><h2>{{ "处理器"|t }}</h2><p class="big"><b data-v="cpu">–</b><span>%</span></p><p class="osub" data-v="cpu-sub">&nbsp;</p><svg class="spark" data-spark="cpu" viewBox="0 0 120 32" preserveAspectRatio="none" aria-hidden="true"></svg></article>
+<article class="tile"><h2>{{ "内存"|t }}</h2><p class="big"><b data-v="rss">–</b><span data-v="rss-unit">MB</span></p><p class="osub" data-v="rss-sub">&nbsp;</p><svg class="spark" data-spark="rss" viewBox="0 0 120 32" preserveAspectRatio="none" aria-hidden="true"></svg></article>
+</section>
+
+<section class="panel flow" aria-labelledby="ops-flow">
+<div class="panel-head"><h2 id="ops-flow">{{ "流量"|t }}</h2><span class="osum">{{ "最近 10 分钟，每格 5 秒"|t }}</span><span class="key"><i class="k-n"></i>{{ "请求"|t }}</span><span class="key"><i class="k-stop"></i>{{ "拦截"|t }}</span><span class="key"><i class="k-fail"></i>{{ "出错"|t }}</span></div>
+<div class="chart"><span class="ymax" data-ymax>0</span><svg data-chart viewBox="0 0 1200 220" preserveAspectRatio="none" role="img" aria-label="{{ '最近 10 分钟的请求、拦截和出错'|t }}"></svg></div>
+<p class="xaxis" aria-hidden="true"><span>{{ "10 分钟前"|t }}</span><span>{{ "5 分钟前"|t }}</span><span>{{ "现在"|t }}</span></p>
+</section>
+
+<div class="cols">
+<section class="panel" aria-labelledby="ops-ends">
+<div class="panel-head"><h2 id="ops-ends">{{ "端"|t }}</h2><span class="osum">{{ "每个端最近 1 分钟"|t }}</span></div>
+<table class="otable ends">
+<thead><tr><th>{{ "端"|t }}</th><th class="onum">{{ "请求"|t }}</th><th class="onum">{{ "出错"|t }}</th><th class="onum">{{ "平均毫秒"|t }}</th><th>{{ "10 分钟"|t }}</th><th class="onum">{{ "账号"|t }}</th></tr></thead>
+<tbody data-ends><tr><td colspan="6" class="muted">{{ "正在读取"|t }}</td></tr></tbody>
+</table>
+</section>
+
+<section class="panel" aria-labelledby="ops-server">
+<div class="panel-head"><h2 id="ops-server">{{ "服务器"|t }}</h2><span class="osum" data-v="host">&nbsp;</span></div>
+<dl class="readout">
+<div><dt>{{ "打开的连接"|t }}</dt><dd data-v="connections">–</dd></div>
+<div><dt>{{ "数据库"|t }}</dt><dd data-v="database">–</dd></div>
+<div><dt>{{ "读连接"|t }}</dt><dd><span data-v="readers">–</span><span class="meter"><i data-m="readers"></i></span></dd></div>
+<div><dt>{{ "内存"|t }}</dt><dd><span data-v="memory">–</span><span class="meter"><i data-m="memory"></i></span></dd></div>
+<div><dt>{{ "磁盘"|t }}</dt><dd><span data-v="disk">–</span><span class="meter"><i data-m="disk"></i></span></dd></div>
+<div><dt>{{ "数据文件夹"|t }}</dt><dd data-v="data">–</dd></div>
+<div><dt>{{ "页面缓存"|t }}</dt><dd data-v="cache">–</dd></div>
+<div><dt>{{ "负载"|t }}</dt><dd data-v="load">–</dd></div>
+<div><dt>{{ "启动于"|t }}</dt><dd data-v="started">–</dd></div>
+<div><dt>{{ "累计"|t }}</dt><dd data-v="total">–</dd></div>
+</dl>
+</section>
+</div>
+
+<section class="panel" id="shield" aria-labelledby="ops-shield">
+<div class="panel-head"><h2 id="ops-shield">{{ i.icon("shield", 17) }}{{ "防护"|t }}</h2><span class="osum" data-v="shield-sum">&nbsp;</span></div>
+<div class="shield-grid">
+<div>
+<h3>{{ "拦下了什么"|t }}<span class="osum">{{ "启动以来"|t }}</span></h3>
+<ul class="bars" data-stops><li class="muted">{{ "还没有拦下过请求。"|t }}</li></ul>
+</div>
+<div>
+<h3>{{ "正在封禁"|t }}<span class="osum" data-v="out-count">&nbsp;</span></h3>
+<ul class="rows tall" data-out><li class="muted">{{ "现在没有被封禁的地址。"|t }}</li></ul>
+</div>
+</div>
+
+<h3>{{ "最近 24 小时被拦最多的地址"|t }}</h3>
+<table class="otable offenders">
+<thead><tr><th>{{ "地址"|t }}</th><th class="onum">{{ "次数"|t }}</th><th>{{ "原因"|t }}</th><th>{{ "最后一次"|t }}</th><th></th></tr></thead>
+<tbody data-offenders><tr><td colspan="5" class="muted">{{ "最近 24 小时没有拦下过请求。"|t }}</td></tr></tbody>
+</table>
+
+<h3>{{ "封禁名单"|t }}<span class="osum">{{ "名单上的地址打不开网站的任何页面；后台不受影响。"|t }}</span></h3>
+<ul class="rows" data-listed><li class="muted">{{ "名单是空的。"|t }}</li></ul>
+<form class="addr" method="post" action="/admin/ops/block">
+<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="on" value="1">
+<label class="sr" for="ops-addr">{{ "要封禁的 IP 地址"|t }}</label><input class="in mono" id="ops-addr" name="client" required maxlength="64" placeholder="203.0.113.7" autocomplete="off" spellcheck="false">
+<label class="sr" for="ops-note">{{ "备注"|t }}</label><input class="in" id="ops-note" name="note" maxlength="120" placeholder="{{ '备注，可不填'|t }}">
+<button type="submit" class="btn">{{ "封禁这个地址"|t }}</button>
+</form>
+
+<h3>{{ "最近拦下的请求"|t }}</h3>
+<div class="feed-wrap"><table class="otable feed">
+<thead><tr><th>{{ "时间"|t }}</th><th>{{ "地址"|t }}</th><th>{{ "原因"|t }}</th><th>{{ "请求的路径"|t }}</th><th>{{ "自称"|t }}</th></tr></thead>
+<tbody data-events><tr><td colspan="5" class="muted">{{ "还没有记录。"|t }}</td></tr></tbody>
+</table></div>
+</section>
+</div>
+{% endblock %}

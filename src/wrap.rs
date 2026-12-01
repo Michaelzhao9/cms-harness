@@ -557,7 +557,9 @@ pub fn check(app: &App, conn: &Connection, end: &str) -> Result<Value, String> {
             if pages > MAX_PAGES {
                 continue;
             }
-            let url = format!("/{}", path.strip_suffix("index.html").unwrap_or_else(|| path.trim_end_matches(".html")));
+            // A folder's `index.html` answers at the folder; `reindex.html` is a page of its own.
+            let folder = path.strip_suffix("index.html").filter(|d| d.is_empty() || d.ends_with('/'));
+            let url = format!("/{}", folder.or(path.strip_suffix(".html")).unwrap_or(path));
             let (status, body) = crate::pages::draft(app, conn, &url);
             let html = String::from_utf8_lossy(&body).into_owned();
             let seen = crate::check::inspect(app, conn, &url, status, &html);

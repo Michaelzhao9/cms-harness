@@ -27,6 +27,7 @@ pub mod chat;
 pub mod skills;
 pub mod websearch;
 pub mod members;
+pub mod ops;
 pub mod pages;
 pub mod reach;
 pub mod access;
@@ -108,6 +109,11 @@ pub struct App {
     pub fn_turns: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// How many function runs wait for an outside service now (`func::OnReader`).
     pub service_waits: std::sync::atomic::AtomicUsize,
+    /// The site is in several languages, as the last page drawn found it: a kept page then depends on the
+    /// languages a browser asks for (`pages::vary`).
+    pub many_langs: std::sync::atomic::AtomicBool,
+    /// What the server has been doing, for the page that shows it (`/admin/ops`). Decides nothing.
+    pub ops: ops::Ops,
 }
 
 impl App {
@@ -138,9 +144,11 @@ impl App {
         // Where the server's own key is, for the parts that seal a secret with only a connection in hand.
         services::home(&data_dir);
         let readers = Readers { open: conn.readers(), pool: Mutex::new(Pool { idle: vec![], made: 0, max }), back: Condvar::new() };
+        let shield = shield::Shield::default();
+        shield.load(&conn);
         Arc::new(App {
             readers,
-            shield: shield::Shield::default(),
+            shield,
             data_dir,
             secure_cookies: origin.starts_with("https://"),
             origin,
@@ -158,6 +166,8 @@ impl App {
             fn_writes: Mutex::default(),
             fn_turns: Mutex::default(),
             service_waits: Default::default(),
+            ops: Default::default(),
+            many_langs: Default::default(),
             admin_origin: Default::default(),
             env_end_subdomains: OnceLock::new(),
             end_subdomains: Default::default(),
@@ -201,6 +211,12 @@ impl App {
     pub fn on_reader<'a>(&'a self, writer: &'a func::Upgrade<'a>, at_once: bool) -> func::OnReader<'a> {
         let most = (self.readers.lock().max / 2).max(1);
         func::OnReader { writer, at_once, waiting: &self.service_waits, most }
+    }
+
+    /// The readers now: how many are open, how many of those are idle, and how many there may be.
+    pub fn readers(&self) -> (usize, usize, usize) {
+        let pool = self.readers.lock();
+        (pool.made, pool.idle.len(), pool.max)
     }
 
     /// How many readers there may be (`HC_READERS`). With none, every read uses the writer.

@@ -1735,3 +1735,60 @@ QQ 没有收下这条消息（{}：{}）。	QQ did not take this message ({}: {}
 这处改动没有撤销，不用重做。	This change was not undone; there is nothing to redo.
 改了内容：	Changed content: 
 改了内容	Changed content
+运维	Operations
+正在读取	Reading
+已运行	Up
+每 3 秒更新	Updates every 3 s
+请求	Requests
+次 / 秒	per second
+响应时间	Response time
+毫秒	ms
+出错	Failed
+拦截	Stopped
+次 / 分	per minute
+处理器	Processor
+内存	Memory
+流量	Traffic
+最近 10 分钟，每格 5 秒	Last 10 minutes, 5 seconds a step
+最近 10 分钟的请求、拦截和出错	Requests, stopped and failed in the last 10 minutes
+10 分钟前	10 min ago
+5 分钟前	5 min ago
+现在	Now
+每个端最近 1 分钟	Each surface, last minute
+平均毫秒	Average ms
+10 分钟	10 minutes
+打开的连接	Open connections
+读连接	Readers
+磁盘	Disk
+数据文件夹	Data folder
+页面缓存	Page cache
+负载	Load
+启动于	Started
+累计	In all
+拦下了什么	What was stopped
+启动以来	Since start
+还没有拦下过请求。	Nothing has been stopped yet.
+正在封禁	Shut out now
+现在没有被封禁的地址。	No address is shut out right now.
+最近 24 小时被拦最多的地址	Addresses stopped most in the last 24 hours
+次数	Times
+最后一次	Last
+最近 24 小时没有拦下过请求。	Nothing was stopped in the last 24 hours.
+封禁名单	Block list
+名单上的地址打不开网站的任何页面；后台不受影响。	An address on the list gets no page of the site; the back office is not affected.
+名单是空的。	The list is empty.
+要封禁的 IP 地址	IP address to block
+备注	Note
+备注，可不填	Note, optional
+封禁这个地址	Block this address
+最近拦下的请求	Requests stopped lately
+时间	Time
+请求的路径	Path asked for
+自称	Calls itself
+还没有记录。	Nothing on record yet.
+“{}”不是一个 IP 地址：填 203.0.113.7 或 2001:db8::1 这样的地址。	“{}” is not an IP address: enter one like 203.0.113.7 or 2001:db8::1.
+封禁名单最多 {} 个地址：先解封不再需要的。	The block list holds {} addresses at most: unblock the ones no longer needed first.
+读取封禁名单失败：{}	Could not read the block list: {}
+保存封禁名单失败：{}	Could not save the block list: {}
+读取防护记录失败：{}	Could not read the protection record: {}
+读取会员失败：{}	Could not read the members: {}

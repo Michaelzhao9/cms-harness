@@ -421,6 +421,10 @@ pub fn check_value(f: &FieldDef, value: &Value) -> Result<Value, String> {
     let single = |v: &Value| -> Result<Value, String> {
         let bad = |why: &str| bad(v, why);
         let s = v.as_str();
+        // SQLite keeps it; Postgres cannot read a document that holds one, so every list of the collection would fail.
+        if s.is_some_and(|s| s.contains('\0')) {
+            return Err(bad("文字里不能有空字符（U+0000），请去掉它。"));
+        }
         match f.kind {
             Text => match s {
                 Some(s) if s.chars().count() <= MAX_TEXT => Ok(v.clone()),

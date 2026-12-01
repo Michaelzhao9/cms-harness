@@ -215,11 +215,7 @@ fn data(app: &App, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
     let field = |name: &str| f.iter().filter(|(k, _)| k == name).map(|(_, v)| v.trim().to_string()).collect::<Vec<_>>();
     let mut patch = Map::new();
     for (k, v) in field("k").into_iter().zip(field("v")).filter(|(k, v)| !k.is_empty() && !v.is_empty()) {
-        let typed = match v.as_str() {
-            "true" => json!(true),
-            "false" => json!(false),
-            v => v.parse::<i64>().map(Value::from).or_else(|_| v.parse::<f64>().map(Value::from)).unwrap_or_else(|_| json!(v)),
-        };
+        let typed = crate::members::typed_attribute(&v, member.get(&k));
         patch.insert(k, typed);
     }
     let had: Vec<String> = member.as_object().into_iter().flatten().map(|(k, _)| k.clone()).filter(|k| !["id", "email", "name", "status", "end", crate::members::TAGS].contains(&k.as_str())).collect();

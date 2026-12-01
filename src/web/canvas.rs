@@ -135,6 +135,16 @@ fn follow_canvas(conn: &Connection, user: &AdminUser, path: &str, old: &str, new
     Ok(())
 }
 
+/// After two elements of a file traded places (`canvas::swap`): their style edits go with them, by position.
+fn trade_canvas(conn: &Connection, user: &AdminUser, path: &str, [at, a, b]: [usize; 3]) -> Result<(), Out> {
+    let doc = changes::setting(conn, canvas::KEY, true);
+    let moved = canvas::trade(&doc, path, at, a, b);
+    if moved != doc {
+        save_canvas(conn, user, &moved)?;
+    }
+    Ok(())
+}
+
 /// Every style value of one element in a canvas document: (page it is limited to, width, property) → value.
 fn styles_of(doc: &Value, key: &str) -> std::collections::BTreeMap<(Option<String>, String, String), String> {
     let el = &doc["els"][key];
@@ -300,7 +310,9 @@ pub async fn text(State(app): State<Shared>, Extension(user): Extension<AdminUse
 // ponytail: found by its value, not traced through the template; a text that two records share is left to the
 // chat or the record's own page. Trace outputs in the preview's render if that turns out common.
 fn from_record(app: &crate::App, user: &AdminUser, was: &str, text: &str) -> Result<Out, String> {
-    let was = was.trim();
+    // The preview sends a text as its element held it: the template's own line wrap and indentation around
+    // `{{ … }}` are not part of what the record holds.
+    let (was, text) = (was.trim(), text.trim());
     let conn = app.conn();
     // A cheap first look in the database, by the text's longest run that JSON and HTML write as it is; then
     // field by field.
@@ -375,11 +387,13 @@ pub async fn element_action(State(app): State<Shared>, Extension(user): Extensio
         }
         let conn = app.conn();
         let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
-        let what = what(&f.action, &path, &source, &tag);
+        let mut what = what(&f.action, &path, &source, &tag);
         let entry = if matches!(f.action.as_str(), "earlier" | "later") {
-            let new = canvas::swap(&source, tag.n, f.action == "earlier").map_err(bad)?;
+            let (new, traded) = canvas::swap(&source, tag.n, f.action == "earlier").map_err(bad)?;
+            // Kept with the entry, so that taking it back moves the style edits back the same way.
+            what["traded"] = json!(traded);
             let entry = stage(&conn, &user, &path, &new, &what)?;
-            follow_canvas(&conn, &user, &path, &source, &new)?;
+            trade_canvas(&conn, &user, &path, traded)?;
             entry
         } else {
             let (new, from, by) = canvas::restructure(&source, tag.n, f.action == "duplicate").map_err(bad)?;
@@ -696,9 +710,15 @@ fn take_back(app: &Shared, user: &AdminUser, id: i64, f: &TakeBackForm, redo: bo
         true => hand::redo(&conn, &actor, id, REDO_NOTE),
     }
     .map_err(bad)?;
+    // Two elements that traded places, and nothing else with it: their style edits go back as they came, by
+    // position (taken back, the second is the first again).
+    let traded = (involved.len() == 1).then_some(&entry.what["traded"]).and_then(|t| serde_json::from_value::<[usize; 3]>(t.clone()).ok());
     for (p, old) in files.iter().zip(&was) {
         let now = site::file(&conn, Mode::Preview, p).map_err(internal)?.unwrap_or_default();
-        follow_canvas(&conn, user, p, old, &now)?;
+        match traded {
+            Some([at, a, b]) => trade_canvas(&conn, user, p, if redo { [at, a, b] } else { [at, b, a] })?,
+            None => follow_canvas(&conn, user, p, old, &now)?,
+        }
     }
     done(&conn, json!({ said_done: moved.len() }))
 }

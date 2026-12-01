@@ -68,7 +68,19 @@ fn status_of(e: &str) -> StatusCode {
 // ponytail: signing up leaves no token, only logging in does; leave one there too if members who never logged
 // in a second time are kept out by a flood.
 /// `at`: the page it was asked from (or the one it returns to), whose surface's accounts are the ones meant.
-async fn enter(app: &Shared, which: &str, f: &AccountForm, who: String, device: Option<String>, at: String) -> Option<Result<(String, Option<String>), String>> {
+async fn enter(app: &Shared, which: &str, f: &AccountForm, who: String, device: Option<String>, at: String, headers: &HeaderMap) -> Option<Result<(String, Option<String>), String>> {
+    let client = who.clone();
+    let done = entered(app, which, f, who, device, at).await;
+    // A wrong password, or one try too many: on record with the address it came from, beside what the shield
+    // stopped and an admin's wrong passwords (once a minute for an address, like those).
+    if matches!(&done, Some(Err(e)) if e == members::BAD_LOGIN || e == members::LOCKED) && app.shield.may_log(&client, "login", std::time::Instant::now()) {
+        let (a, ua) = (app.clone(), headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string());
+        let _ = tokio::task::spawn_blocking(move || crate::shield::log(&a.conn(), &client, "login", "/account/login", &ua)).await;
+    }
+    done
+}
+
+async fn entered(app: &Shared, which: &str, f: &AccountForm, who: String, device: Option<String>, at: String) -> Option<Result<(String, Option<String>), String>> {
     let (a, which) = (app.clone(), which.to_string());
     let (email, password, name) = (f.email.clone(), f.password.clone(), f.name.clone());
     fn failed<T>(e: tokio::task::JoinError) -> Option<Result<T, String>> {
@@ -147,7 +159,7 @@ pub async fn form(
         return StatusCode::NOT_FOUND.into_response();
     }
     let at = Some(crate::pages::safe_next(&f.next)).filter(|n| !n.is_empty()).unwrap_or_else(|| sent_from(&headers));
-    match enter(&app, &which, &f, client(&headers, peer), session::cookie_value(&headers, DEVICE_COOKIE), at).await {
+    match enter(&app, &which, &f, client(&headers, peer), session::cookie_value(&headers, DEVICE_COOKIE), at, &headers).await {
         None => StatusCode::NOT_FOUND.into_response(),
         Some(Ok((token, left))) => {
             let next = crate::pages::safe_next(&f.next);
@@ -204,15 +216,33 @@ async fn logout_form(app: Shared, addr: Address, headers: HeaderMap) -> Response
     ([(header::SET_COOKIE, clear_cookie(&addr))], Redirect::to("/")).into_response()
 }
 
-/// The path of the page a request was sent from (`Referer`, on this server), `/` when it does not say: the page
-/// whose surface's accounts a sign-in or a sign-up means.
+/// The request header in which the front door says a request came in at a surface's own address (surfaces on
+/// subdomains): the surface's name. A header, not an extension: the handlers that ask `sent_from` hold the headers.
+pub const AT_SURFACE: &str = "x-hc-surface";
+
+/// Says in the request at which surface's own address it came in (`origin`: `https://teacher.example.com`), or
+/// that it came in at none. The front door calls it for every request, so the header is its word alone: one a
+/// client sent is dropped.
+pub fn at_surface(headers: &mut HeaderMap, origin: Option<&str>) {
+    headers.remove(AT_SURFACE);
+    let name = origin.and_then(|o| o.split_once("://")).and_then(|(_, host)| host.split('.').next());
+    if let Some(Ok(name)) = name.map(axum::http::HeaderValue::from_str) {
+        headers.insert(AT_SURFACE, name);
+    }
+}
+
+/// The path of the page a request was sent from (`Referer`, on this server): the page whose surface's accounts a
+/// sign-in or a sign-up means, and on which a session is somebody or a visitor.
+/// - On a surface's own address (`at_surface`) its pages have no folder in their paths (`/grade` is
+///   `/teacher/grade`): the folder is put back.
+/// - Nothing at all (`""`) when the request names no page: an app, a mini-program. A sign-in then means the
+///   site's accounts unless it says `end`, and a session is its own account (`members::at`).
 pub fn sent_from(headers: &HeaderMap) -> String {
-    headers
-        .get(header::REFERER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|r| r.parse::<axum::http::Uri>().ok())
-        .map(|u| u.path().to_string())
-        .unwrap_or_else(|| "/".to_string())
+    let page = headers.get(header::REFERER).and_then(|v| v.to_str().ok()).and_then(|r| r.parse::<axum::http::Uri>().ok()).map(|u| u.path().to_string());
+    match headers.get(AT_SURFACE).and_then(|v| v.to_str().ok()) {
+        Some(surface) => format!("/{surface}{}", page.as_deref().unwrap_or("/")),
+        None => page.unwrap_or_default(),
+    }
 }
 
 /// A member's session as a request carries it: the cookie a browser holds, or the token a client without
@@ -271,7 +301,7 @@ pub async fn api(
                 Some(_) => "/".to_string(),
                 None => sent_from(&headers),
             };
-            match enter(&app, &which, &f, client(&headers, peer), device, at).await {
+            match enter(&app, &which, &f, client(&headers, peer), device, at, &headers).await {
                 None => not_found(),
                 Some(Ok((token, left))) => {
                     let a = app.clone();
@@ -363,8 +393,9 @@ pub async fn submit_form(
     let token = session::cookie_value(&headers, COOKIE);
     let next = pairs.iter().find(|(k, _)| k == "next").map(|(_, v)| crate::pages::safe_next(v)).unwrap_or_default();
     let sent = sent_from(&headers);
-    // The member as the page the form was on takes accounts (or the one it goes back to).
-    let at = if next.is_empty() { sent } else { next.clone() };
+    // The member as the page the form was on takes accounts. Where it goes back to says so only when the browser
+    // did not: a form on a surface's page often goes back to the site's.
+    let at = if sent.is_empty() { next.clone() } else { sent };
     let a = app.clone();
     let done = tokio::task::spawn_blocking(move || {
         let conn = a.conn();

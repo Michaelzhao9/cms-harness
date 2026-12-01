@@ -54,6 +54,13 @@ impl Routine {
         if self.every_minutes < 60 {
             return Err("every_minutes 至少是 60：例行任务最多一小时一次（每次都要调用模型）。".into());
         }
+        // The same bounds as a timer's: counted in seconds, a number past them wraps round to times nobody set.
+        if self.every_minutes > 366 * 24 * 60 {
+            return Err("every_minutes 最多是一年（527040）：例行任务最少一年跑一次。".into());
+        }
+        if !(-12 * 60..=14 * 60).contains(&self.tz_offset_minutes) {
+            return Err("tz_offset_minutes 是所在时区比 UTC 快多少分钟：北京时间 480，范围 -720 到 840。".into());
+        }
         if self.at.as_deref().is_some_and(|a| crate::timers::minutes(a).is_none()) {
             return Err("at 要写成 HH:MM，比如 08:00。".into());
         }

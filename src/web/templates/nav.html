@@ -97,5 +97,8 @@
 {% endif -%}
 {% if nav.releases %}{{ item("/admin/releases", "releases", ("发布记录"|t), "clock-counter-clockwise") }}
 {% endif -%}
-{{ item("/admin/settings", "settings", ("设置"|t), "sliders-horizontal", "item end") }}
+{#- What the server is doing, for whoever runs the whole environment: just above Settings. -#}
+{% if nav.ops %}{{ item("/admin/ops", "ops", ("运维"|t), "pulse", "item end") }}
+{% endif -%}
+{{ item("/admin/settings", "settings", ("设置"|t), "sliders-horizontal", "item" if nav.ops else "item end") }}
 </nav>

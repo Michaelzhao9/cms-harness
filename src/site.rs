@@ -323,6 +323,19 @@ pub fn language_groups(conn: &Connection, langs: &crate::langs::Languages) -> Re
     Ok(groups)
 }
 
+/// `llms.txt`: the live site's public pages as a plain list an AI assistant can read in one request, in the form
+/// assistants look for (a title, then links). The same pages as the sitemap, and current for as long.
+pub fn llms(conn: &Connection, origin: &str, name: &str) -> Result<String, String> {
+    let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = format!("# {}\n\n> {origin}\n\n## Pages\n\n", one_line(name));
+    for (url, lastmod) in public_paths(conn)? {
+        let shown = crate::routes::decode(&url).replace(['[', ']'], "");
+        out.push_str(&format!("- [{}]({origin}{}){}\n", one_line(&shown), crate::routes::encode(&url), lastmod.map_or(String::new(), |d| format!(": {d}"))));
+    }
+    out.push_str(&format!("\n## More\n\n- [Sitemap]({origin}/sitemap.xml)\n"));
+    Ok(out)
+}
+
 /// Every public page of the live site, with the date it last changed: page files (not layouts or fragments) and
 /// record pages. The sitemap and the static export list these.
 pub fn public_paths(conn: &Connection) -> Result<Vec<(String, Option<String>)>, String> {

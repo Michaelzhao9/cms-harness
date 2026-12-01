@@ -38,7 +38,16 @@ fn parse(list: &[String]) -> Result<Vec<Target>, String> {
     list.iter().map(|t| Target::parse(t)).collect()
 }
 
-const COLUMNS: &str = "id, targets, note, origin, actor, status, created_at, release_id, decided_by";
+/// Whether a request has waited past its time, as SQL.
+fn late() -> String {
+    format!("created_at <= datetime('now', '-{EXPIRES_DAYS} days')")
+}
+
+/// A request's columns as `row` takes them. One still marked as waiting past its time reads as lapsed: `expire`
+/// writes that down, but a connection that only reads cannot, and is not to answer otherwise for it.
+fn columns() -> String {
+    format!("id, targets, note, origin, actor, CASE WHEN status = 'pending' AND {} THEN 'expired' ELSE status END, created_at, release_id, decided_by", late())
+}
 
 fn row(r: &crate::db::Row) -> crate::db::Result<Request> {
     let targets: String = r.get(1)?;
@@ -73,24 +82,26 @@ pub fn create(conn: &Connection, actor: &Actor, targets: &[String], note: &str, 
 }
 
 /// Requests nobody decided on in time lapse. Asked before every read, so none is ever shown or approved late.
+/// A connection that only reads (a reader) is refused any write, so it leaves this to the writer's next read and
+/// reads the same answer meanwhile (`columns`).
 fn expire(conn: &Connection) -> Result<(), String> {
-    conn.execute(
-        &format!("UPDATE publish_requests SET status = 'expired', decided_at = datetime('now') WHERE status = 'pending' AND created_at <= datetime('now', '-{EXPIRES_DAYS} days')"),
-        [],
-    )
-    .map(drop)
-    .map_err(db)
+    if conn.read_only() {
+        return Ok(());
+    }
+    conn.execute(&format!("UPDATE publish_requests SET status = 'expired', decided_at = datetime('now') WHERE status = 'pending' AND {}", late()), [])
+        .map(drop)
+        .map_err(db)
 }
 
 pub fn get(conn: &Connection, id: i64) -> Result<Option<Request>, String> {
     expire(conn)?;
-    conn.query_row(&format!("SELECT {COLUMNS} FROM publish_requests WHERE id = ?1"), [id], row).optional().map_err(db)
+    conn.query_row(&format!("SELECT {} FROM publish_requests WHERE id = ?1", columns()), [id], row).optional().map_err(db)
 }
 
 /// The requests waiting for a person, oldest first.
 pub fn open(conn: &Connection) -> Result<Vec<Request>, String> {
     expire(conn)?;
-    let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM publish_requests WHERE status = 'pending' ORDER BY id")).map_err(db)?;
+    let mut stmt = conn.prepare(&format!("SELECT {} FROM publish_requests WHERE status = 'pending' AND NOT ({}) ORDER BY id", columns(), late())).map_err(db)?;
     let rows = stmt.query_map([], row).map_err(db)?;
     rows.collect::<crate::db::Result<_>>().map_err(db)
 }

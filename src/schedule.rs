@@ -21,6 +21,15 @@ fn db(e: crate::db::Error) -> String {
 /// in the future and within a year.
 pub fn normalize(conn: &Connection, at: &str, offset_minutes: i64) -> Result<String, String> {
     let at = at.trim().replace('T', " ");
+    // A time that says its own zone (`…Z`, `…+08:00`) would be moved by that and then by `offset_minutes` again,
+    // and go live hours early: it is given one way.
+    let zoned = at.ends_with(['Z', 'z']) || at.split_once(' ').is_some_and(|(_, time)| time.contains(['+', '-']));
+    if zoned {
+        return Err(format!("时间“{at}”里带了时区：at 只写当地的日期和时间，比如 2026-12-01 09:00，时区写在 tz_offset_minutes 里（北京时间 480）。"));
+    }
+    if !(-12 * 60..=14 * 60).contains(&offset_minutes) {
+        return Err(format!("tz_offset_minutes 是这个时间所在时区比 UTC 快多少分钟：北京时间 480，范围 -720 到 840，收到 {offset_minutes}。"));
+    }
     let (utc, future, near): (Option<String>, bool, bool) = conn
         .query_row(
             "SELECT datetime(?1, ?2), datetime(?1, ?2) > datetime('now'), datetime(?1, ?2) < datetime('now', '+366 days')",
@@ -127,7 +136,9 @@ pub fn run_due(conn: &Connection) -> Result<usize, String> {
             Ok(rid) => ("done", None, Some(rid)),
             Err(e) => ("failed", Some(e), None),
         };
-        conn.execute("UPDATE schedules SET status = ?2, result = ?3, release_id = ?4 WHERE id = ?1", params![id, status, result, release]).map_err(db)?;
+        // Only over one still waiting: of two servers on one database that both found it due, the second finds
+        // nothing left to publish, and that is not to be written over what the first one did.
+        conn.execute("UPDATE schedules SET status = ?2, result = ?3, release_id = ?4 WHERE id = ?1 AND status = 'waiting'", params![id, status, result, release]).map_err(db)?;
     }
     Ok(due.len())
 }

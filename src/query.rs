@@ -343,8 +343,10 @@ fn build(engine: Engine, def: &CollectionDef, q: &Query, live: bool) -> Result<(
     let mut wh = format!("collection = '{}'", def.name);
     // A comparison with a field is never true of a record that is not live. Where a filter makes one, the test
     // for being live is left out: with it, counting through the field's index opens every record it counts.
-    // (Having no value is true of one, so `null` is no such comparison.)
-    if !(live && q.filters.iter().any(|(f, op, _)| f != "id" && *op != Op::Null)) {
+    // (Having no value is true of one, so `null` is no such comparison; nor is `ne` on a field of many values,
+    // which a record without the list does not have either.)
+    let lacks = |f: &str, op: Op| op == Op::Null || (op == Op::Ne && def.field(f).is_some_and(|d| d.multiple));
+    if !(live && q.filters.iter().any(|(f, op, _)| f != "id" && !lacks(f, *op))) {
         wh.push_str(&format!(" AND {col} IS NOT NULL"));
     }
     let mut params = vec![];
