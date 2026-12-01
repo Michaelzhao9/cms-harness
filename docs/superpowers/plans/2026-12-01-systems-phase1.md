@@ -1,0 +1,146 @@
+# Systems refactor, phase 1: systems as containers — implementation plan
+
+> For agentic workers: carry this out task by task, test-first, committing after each task. Each task ends with the
+> whole suite green on SQLite in memory and clippy clean; the last task also runs SQLite on file and Postgres.
+
+**Goal:** the harness keeps its own small ledger apart from site data, and holds any number of systems, each with its
+own database, files, uploads, accounts, timers, hooks and caches, with requests routed to their system. Today's
+building blocks (collections, records, rules, record pages, the content API, functions) keep working *inside* each
+system, so every site that works now works after.
+
+**Spec:** `docs/superpowers/specs/2026-12-01-systems-refactor-design.md` (principles 1, 2, 5, 8; "Databases";
+"Phases", phase 1). **Map of the code:** `docs/superpowers/plans/2026-12-01-systems-phase1-map.md` (read it first:
+tables, connections, the request path, the traps).
+
+## Global constraints
+
+- Toolchain `cargo +1.98.0 … --locked`, `CARGO_BUILD_JOBS=6`, tests `-- --test-threads=4`. Three ways: plain;
+  `HC_TEST_FILE=1`; Postgres with `HC_TEST_DATABASE_URL=postgres://postgres:<password>@127.0.0.1:5433/postgres`
+  (password from `docker inspect hc-pg`, never printed). Clippy `--all-targets -- -D warnings`.
+- Interface text: Chinese first, English lines in `src/i18n/en.tsv`; plain words; the owner reads no code.
+- The kernel names no business concept; no example app's needs become built-ins.
+- Nothing is pushed, tagged or deployed. Work on branch `worktree-upgrade-base` in
+  `/Users/hongjiazhao/Desktop/code/cms-harness/.claude/worktrees/upgrade-base`. Never touch the main checkout.
+- Every `ponytail:` ceiling written where it is left.
+
+## Decisions taken for this phase (the owner decides products, not these)
+
+1. **Layout of the data folder.** `data/ledger.db` (always SQLite). Each system: `data/systems/<name>/data.db` (or a
+   Postgres schema `sys_<name>` of `HC_DATABASE_URL` when that system is on Postgres), `data/systems/<name>/uploads/`,
+   `…/thumbs/`. Harness-only things stay at the top: `versions/`, `.rehearsal/`, `backups/`, `secret.key`,
+   `chatgpt.json`, `tls/`, `claude-code/`, `server.lock`.
+2. **What an existing environment becomes.** One system named `site`, holding all its surfaces as its 端 and all
+   its data, unchanged. Splitting it (星河: 官网 and 员工管理系统) is a later, explicit step (task 7), never automatic.
+   On first start of this version an old layout is converted: ledger tables are copied into `ledger.db` and dropped
+   from the old database, which then becomes system `site` (SQLite: the file is moved under `systems/site/`;
+   Postgres: its tables stay where they are and are registered as system `site`). A backup is taken first. Going
+   back to an older version across this change is by that backup (the rehearsal and the upgrade page must say so).
+3. **Unclear tables.** `known_devices`: admin rows in the ledger, member rows in their system (same table name in
+   both). `notes` stay with the system (what the AI knows about that site), drafted as today. `publish_requests`:
+   system. `site_settings`: `admin_origin` and `end_subdomains` move to the ledger, the rest stays. `hooks`: system;
+   an environment-wide event (an upgrade) is fired into every system's hooks.
+4. **Accounts in this phase** stay per 端 inside a system, as today (the owner's rule that each surface has its own
+   people still holds for a converted environment). Accounts owned by the system, with roles, come with the move to
+   free back ends; nothing in this phase may make that harder.
+5. **Which system a request is for** is decided once, at the front door (`web::security_headers`, after the shield):
+   from the 端 the host or the first path segment names (an 端 name is unique across the environment), else system
+   `site`. Shared paths (`/api`, `/account`, `/_hc`, `/sitemap.xml`, `/robots.txt`) take the system of the 端 named
+   by host, else of `members::sent_from`, else `site`. `/mcp` and `/api/v1/tools` take a `system` argument (default:
+   the only system, or `site`). Uploads of system `site` keep `/uploads/…`; another system's are `/uploads/~<name>/…`.
+6. **The back office** shows one system at a time with a switch at the top of the sidebar when there are several; an
+   admin's reach (`admins.ends`) names 端 as today, and now also implies their systems.
+
+## Tasks
+
+### Task 1 — `System`: the database handles and per-database state, moved off `App` (no behaviour change)
+
+Files: `src/lib.rs`, new `src/systems.rs`, everything that calls `app.conn()` / `app.read()` only through those.
+- Make `struct System { name, dir, conn: Mutex<Connection>, readers, cache, feed_at, fn_writes, fn_turns,
+  many_langs, epochs/search refresh in its writer guard }` with `conn()`, `read()`, `pause_readers()`.
+- `App` holds `ledger: System`-like handles (same type, its own `cache` unused) and `systems:
+  RwLock<BTreeMap<String, Arc<System>>>`. For now both point at the one existing database: `App::new` builds the
+  ledger and system `site` over it. `app.conn()` / `app.read()` stay as "system `site`" so the code compiles
+  unchanged; add `app.ledger()` and `app.system(name)`.
+- Tests: the whole suite unchanged and green. New `tests/systems_shape.rs`: `app.system("site")` exists;
+  `app.ledger()` and `app.conn()` see the same data in this task.
+
+### Task 2 — the ledger in its own file
+
+Files: `src/store.rs` (split `structure` into `ledger_structure` and `system_structure`; `convert::TABLES` into
+`LEDGER_TABLES` and `SYSTEM_TABLES`), `src/main.rs` (open `ledger.db`), every module the map lists as touching
+ledger tables (auth, session, admin login, api keys, llm settings, web search, shield, skills, channels, settings
+sections for those), the traps (`auth.rs:351`, `backup.rs:250`, `Reach::of`, chat's `admins.prefs`,
+`site_settings` keys, `known_devices`).
+- Every query of a ledger table goes through `app.ledger()`; a test helper `ledger_tables()` + a test that walks
+  `src/` for SQL naming a ledger table on a system connection (a grep-style test like the existing layering test).
+- `tests/common`: `app()` makes a ledger and system `site` as two databases (in memory: two connections; file: two
+  files; Postgres: the ledger in SQLite, the system in the scratch schema).
+- The old-layout conversion of decision 2, with its backup first, behind `store::open_environment(data_dir)`.
+  Tests: an old single database converts (row counts kept, ledger tables gone from the system, admins still sign
+  in, members still sign in, pages and functions answer the same); a converted environment starts again unchanged;
+  a crash half-way (simulated) leaves the old database usable.
+- `previous_release.rs` and the rehearsal: the last release can no longer run on the new layout; make the rehearsal
+  convert a copy and check the new version on it, and say plainly on the upgrade page that going back across this
+  version is by the backup taken before.
+
+### Task 3 — many systems
+
+Files: `src/systems.rs`, ledger table `systems(name PRIMARY KEY, title, engine, location, created_at)`, tools
+`list_systems`, `create_system`, `delete_system` (top admin only; delete is a draft-free, confirmed, irreversible
+act with its backup first), `src/main.rs` (open every system at start).
+- A new system gets its own database (SQLite file, or `sys_<name>` schema when the environment runs Postgres and
+  the system is made so), its own folders, and `system_structure`.
+- System names: lowercase letters, digits and `-`, not `site`'s reserved words, at most 32.
+- Tests: two systems' data never meet (a record, a member, a site file, a search hit, a function's `db` call of one
+  is invisible from the other); deleting one leaves the other untouched.
+
+### Task 4 — routing to the system
+
+Files: `src/web/mod.rs` (`security_headers`), `src/web/address.rs`, `src/ends.rs` (an 端 now belongs to a system:
+the `ends` option lives in each system's `options`; names unique across systems, checked on `set_end`),
+`src/web/site.rs`, `src/web/func.rs`, `src/web/members.rs`, `src/api.rs`, `src/media.rs` (uploads paths),
+`src/web/content.rs`.
+- Decision 5. The chosen system rides in a request extension (`Sys(Arc<System>)`); handlers take it instead of
+  `app.conn()`. The page cache is the system's.
+- Tests: an 端 of system B by folder and by subdomain reaches B's pages, functions, members and uploads; the shared
+  API from B's page reaches B; an unknown 端 falls to `site`; a member of A is a visitor on B.
+
+### Task 5 — tools, the admin's chat and the back office per system
+
+Files: `src/tools/mod.rs` (a `system` argument on every system tool, defaulting as in decision 5; `Reach` per
+system), `src/chat.rs` and `src/web/chat.rs` (the conversation is about the system of the page it was started on;
+its tools get that system), `src/web/admin.rs` and the admin pages of the map's list (the system shown), templates
+(the switch at the top of the sidebar, only with more than one system; 系统 is the word), `src/web/ops.rs` (members
+per system and 端).
+- Tests: a tool call with `system: "b"` changes only B; an admin reaching only an 端 of B sees B alone and cannot
+  name A; the chat started on B's page edits B.
+
+### Task 6 — per-system workers, backups, convert and export
+
+Files: `src/main.rs` (workers loop over systems: schedules, media sweep, feed prune, hooks, timers, routines, ops),
+`src/backup.rs` (a backup holds the ledger and every system; restore of the whole; and a backup / restore of one
+system alone), `src/convert.rs` (SQLite ↔ Postgres per system; the ledger is always SQLite), `src/export.rs` (one
+system's static site), `src/release.rs` (the upgrade event fired into each system's hooks), the surface assistant
+and member WeChat connections (merged on 2026-12-01: their tables are system tables; their workers per system).
+- Tests: a timer of B runs on B; a backup restores both; one system restored alone leaves the other as it was;
+  converting B to Postgres leaves A on SQLite.
+
+### Task 7 — moving an 端 into a system of its own
+
+Files: `src/systems.rs`, tool `move_end` (top admin; a confirmed act, backup first).
+- Moves an 端's site files, its members (and their sessions, files, devices), the collections only it uses (by
+  `reach::site_uses`; a collection also used elsewhere is refused with the list, never split silently), their
+  records, versions, search entries and uploads they reference, into another system, existing or new.
+- Tests: moving 端 `b` with its own collection and members leaves `a` working and `b` working on its new system;
+  a shared collection refuses with names; a failure half-way leaves both as they were.
+
+### Task 8 — the whole suite three ways, clippy, READMEs
+
+- `README.md` / `README.zh-CN.md`: the data folder layout, systems, what an upgrade from an older version does.
+- Run all three ways and clippy; fix what fails at its root.
+
+## Done looks like
+
+The branch with eight tasks committed, all green three ways and clippy clean, and a short report in Chinese for the
+owner: what a system is now, what happened to an existing environment, what is not done yet (free back ends,
+taking in and out, the preview, removing the old blocks), and every decision above that turned out differently.
