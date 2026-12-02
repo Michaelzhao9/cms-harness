@@ -206,3 +206,54 @@ async fn a_turn_can_be_stopped_is_one_at_a_time_and_ends_at_its_limits() {
     let state = says(&app, FROM, &reader, "再读").await;
     assert!(state["error"].as_str().unwrap().contains("卡住"), "{}", state["error"]);
 }
+
+/// A model that writes half a sentence and then takes for ever.
+struct HalfThenWaits;
+
+impl cms_harness::llm::Model for HalfThenWaits {
+    fn send<'a>(&'a self, _: &'a str, _: &'a [cms_harness::llm::ToolDef], _: &'a [cms_harness::llm::Message]) -> cms_harness::llm::BoxFut<'a, Result<cms_harness::llm::Reply, String>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn stream<'a>(&'a self, _: &'a str, _: &'a [cms_harness::llm::ToolDef], _: &'a [cms_harness::llm::Message], on_text: cms_harness::llm::TextSink) -> cms_harness::llm::BoxFut<'a, Result<cms_harness::llm::Reply, String>> {
+        Box::pin(async move {
+            on_text("三体还剩两本，活着");
+            std::future::pending().await
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_it_had_written_when_stopped_stays_marked_as_cut_short() {
+    let app = app();
+    shelf(&app);
+    let (_, reader) = member(&app, "shelf", "xiaoli", "读者").await;
+    // A first turn writes what each function does (kept from then on); the model that hangs answers after that.
+    turn_on(&app, "shelf", Scripted::new(vec![done("在。")]));
+    says(&app, FROM, &reader, "在吗").await;
+    app.assistant.use_model(std::sync::Arc::new(HalfThenWaits));
+    let (status, _) = ask(&app, Request::post("/api/v1/assistant/say"), FROM, Some(&reader), Some(json!({ "text": "还有哪些书？" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    // The half sentence is written at once; the conversation is read in memory, not asked of the page.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(ask(&app, Request::post("/api/v1/assistant/stop"), FROM, Some(&reader), None).await.1["stopped"], true);
+    let state = idle(&app, FROM, &reader).await;
+    let said: Vec<&str> = state["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "assistant").map(|m| m["text"].as_str().unwrap()).collect();
+    assert_eq!(said, ["在。", "三体还剩两本，活着……（停下了）"], "{state}");
+    assert!(state["error"].is_null() && state["streaming"] == "", "{state}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_works_while_the_functions_are_still_being_described() {
+    let app = app();
+    shelf(&app);
+    let (_, reader) = member(&app, "shelf", "xiaoli", "读者").await;
+    // The model hangs from its first call: the one that writes what the functions do.
+    turn_on(&app, "shelf", Scripted::new(vec![]));
+    app.assistant.use_model(std::sync::Arc::new(HalfThenWaits));
+    assert_eq!(ask(&app, Request::post("/api/v1/assistant/say"), FROM, Some(&reader), Some(json!({ "text": "在吗" }))).await.0, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(ask(&app, Request::post("/api/v1/assistant/stop"), FROM, Some(&reader), None).await.1["stopped"], true);
+    let state = idle(&app, FROM, &reader).await;
+    assert!(state["busy"] == false && state["error"].is_null(), "{state}");
+}

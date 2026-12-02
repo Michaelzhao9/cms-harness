@@ -589,9 +589,6 @@ async fn run(app: Shared, who: Who, id: u64, model: Arc<dyn Model>) {
         (listed, system)
     })
     .await;
-    // What the model is told of each function, written from its source the first time a turn needs it.
-    let offered = tools::offered(&who.sys, model.clone(), &who.surface, &listed).await;
-    let defs = tools::defs(&offered);
     let finish = |note: Option<String>| {
         app.assistant.update(&key, id, |c| {
             c.running = false;
@@ -601,6 +598,13 @@ async fn run(app: Shared, who: Who, id: u64, model: Arc<dyn Model>) {
             }
         });
     };
+    // What the model is told of each function, written from its source the first time a turn needs it: a model
+    // call or several, which stopping the turn stops too.
+    let offered = tokio::select! {
+        o = tools::offered(&who.sys, model.clone(), &who.surface, &listed) => o,
+        _ = app.assistant.until_halted(&key, id) => return finish(None),
+    };
+    let defs = tools::defs(&offered);
     let (mut calls, mut last_asked, mut repeats) = (0usize, String::new(), 0usize);
     for _ in 0..STEPS {
         let c = app.assistant.get(&key);
@@ -622,7 +626,17 @@ async fn run(app: Shared, who: Who, id: u64, model: Arc<dyn Model>) {
                 Ok(r) => r,
                 Err(e) => return finish(Some(e)),
             },
-            _ = app.assistant.until_halted(&key, id) => return finish(None),
+            _ = app.assistant.until_halted(&key, id) => {
+                // What it had written when they stopped it stays, marked as cut short, for them and for the model.
+                app.assistant.update(&key, id, |c| {
+                    let said = c.streaming.trim().to_string();
+                    if !said.is_empty() {
+                        c.log.push(Entry::Assistant { text: format!("{said}……（停下了）") });
+                        c.messages.push(Message { role: Role::Assistant, content: vec![Block::Text(format!("{said}……（本人让我停下了）"))] });
+                    }
+                });
+                return finish(None);
+            }
         };
         let uses: Vec<(String, String, Value)> = reply.tool_uses().map(|(i, n, v)| (i.to_string(), n.to_string(), v.clone())).collect();
         let stop = if reply.stop == Stop::ToolUse && uses.is_empty() { Stop::EndTurn } else { reply.stop.clone() };
