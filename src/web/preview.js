@@ -588,12 +588,26 @@
     tool = kind || null;
     document.documentElement.classList.toggle("hc-tool", !!tool);
   };
-  function placeAt(src, x, y, sx, sy) {
+  // Pictures still loading move everything below them when they arrive: what is placed is measured once those in
+  // view or above it have (a picture further down moves nothing above it), and three seconds at most.
+  const settled = () => Promise.race([
+    Promise.all([...document.images].filter((i) => !i.complete && i.getBoundingClientRect().top < innerHeight).map((i) => new Promise((done) => {
+      i.addEventListener("load", done, { once: true });
+      i.addEventListener("error", done, { once: true });
+    }))),
+    new Promise((done) => setTimeout(done, 3000)),
+  ]);
+  async function placeAt(src, x, y, sx, sy) {
     const el = document.querySelector(`[data-hc-src="${CSS.escape(src)}"]`);
     // Without a point (a pasted picture) it stays where the page puts it.
     if (x == null) { if (el) { el.scrollIntoView({ block: "nearest" }); select(el); } return; }
     scrollTo(sx, sy);
     if (!el) return;
+    // Out of sight while it waits, so it is never seen where it is about to leave.
+    el.style.visibility = "hidden";
+    await settled();
+    el.style.visibility = "";
+    scrollTo(sx, sy);
     const r = el.getBoundingClientRect();
     const dx = Math.round(x - (r.left + scrollX)), dy = Math.round(y - (r.top + scrollY));
     setProp(el, "translate", `${dx}px ${dy}px`);
