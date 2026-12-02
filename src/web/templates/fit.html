@@ -5,7 +5,7 @@
   "entry": "没有首页", "render": "页面渲染出错", "broken_link": "链接指向不存在的页面", "missing_file": "引用的文件不存在",
   "outside_script": "脚本来自还没允许的网站", "outside_style": "样式或字体来自别的网站", "outside_frame": "嵌了别的网站",
   "outside_media": "音视频来自别的网站", "inline_script": "脚本直接写在页面里", "inline_handler": "事件写在标签里",
-  "base_tag": "页面用了 base 标签", "base": "它自己管网址，却不是为这个端的网址构建的", "backend": "要调用的后端地址没有东西接", "outside_call": "要连别的服务器",
+  "base_tag": "页面用了 base 标签", "base": "它自己管网址，却不是为这个端的网址构建的", "backend": "要调用的后端地址没有东西接", "outside_call": "要连别的服务器", "socket": "要开的 WebSocket 没有东西接",
   "bare_import": "浏览器找不到这个 import", "missing_import": "import 的文件不存在", "not_script": "import 了样式或图片"} %}
 {%- set hints = {
   "base": "前端不改：让每个端用自己的域名（设置 → 网址），或者把它包成网站本身。",
@@ -30,6 +30,8 @@
 {%- endif %}
 {% for n in check.notes %}<p class="by">{{ n|t }}</p>
 {% endfor -%}
+{% if check.seen %}<p class="by">{{ ("在预览里实际请求过 " ~ check.seen ~ " 个地址，草稿接得住 " ~ check.seen_answered ~ " 个。")|t }}</p>
+{% endif -%}
 <p class="by">{{ check.not_checked|t }}</p>
 </section>
 

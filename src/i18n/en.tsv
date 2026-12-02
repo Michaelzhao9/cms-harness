@@ -1167,6 +1167,10 @@ _fn 文件夹留给这里的服务器端函数	the _fn folder is kept for server
 项目里有 package.json，但没有找到构建结果（dist、build、out）。它如果要先构建才能在浏览器里跑，构建以后把结果再包进来。	The project has a package.json but no built output (dist, build, out) was found. If it has to be built before it runs in a browser, build it and bring the result in again.
 没放进来的是源码或服务器端的代码：这里运行的是浏览器里的页面和 _fn 下的函数。原来由服务器做的事，用函数和集合在这里重新搭。	What was left out is source or server code: what runs here is pages in the browser and the functions under _fn. What a server used to do is rebuilt here with functions and collections.
 这个端自己管网址：它里面找不到文件的地址都由它的 200.html 回答。	This surface routes itself: its 200.html answers every address in it that names no file.
+这是不开浏览器的检查：脚本运行起来才出的错、登录以后才看得到的内容、脚本里拼出来的地址，它看不到。还没有人在后台预览里打开过这个端（seen 是 0）：请管理员在预览里把每个页面点一遍、能做的操作做一遍，页面实际发出的请求会记下来，再查一次，接不住的就会列出来。	This check opens no browser: errors that only show when scripts run, content behind a login, and addresses a script puts together are beyond it. Nobody has opened this surface in the admin's preview yet (seen is 0): click through every page there and do what can be done, the calls the pages really make are kept, and checking again lists the ones nothing answers.
+脚本运行起来才出的错、登录以后才看得到的内容，这个检查看不到。页面发出的请求，只算到有人在预览里实际点到过的那些（seen）：没点到的页面和操作，它们的请求还没见过。	Errors that only show when scripts run and content behind a login are beyond this check. Of the calls the pages make, it counts those someone really reached in the preview (seen): the calls of pages and actions nobody reached have not been seen yet.
+在预览里实际请求过 {} 个地址，草稿接得住 {} 个。	In the preview it really called {} addresses; the drafts answer {} of them.
+要开的 WebSocket 没有东西接	The WebSocket it opens has nothing to answer it
 这是不开浏览器的检查：脚本运行起来才出的错、登录以后才看得到的内容、脚本里拼出来的地址，它看不到。	This check opens no browser: errors that only show when scripts run, content behind a login, and addresses a script puts together are beyond it.
 原样保留、由系统后端接住的调用	Back-end calls kept as they are, for the system's back end to answer
 这个项目自己管网址：它里面找不到文件的地址都由它的首页（index.html）回答。	This project routes itself: its home page (index.html) answers every address in it that names no file.
