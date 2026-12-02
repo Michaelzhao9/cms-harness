@@ -18,12 +18,12 @@ site must be made of.
 - **系统 (system)**: one body of data with its back end. "一个端应该算是一个数据库的感觉。比如老师学生系统 这算是一个端
   往下拓展两个前端" — the owner first called it 端 and accepted the name 系统 for it.
 - **端 (front end)**: one face of a system: its pages. 老师学生系统 has 老师端 and 学生端. A system may have one 端
-  with many roles in it ("xinghe 角色多 全都堆积在一个端里") or several 端 each for some roles.
+  with many roles in it ("角色多 全都堆积在一个端里") or several 端 each for some roles.
 - **harness**: the house, the environment that holds systems ("端依旧是一个房子或者一个环境"), with one back office and
   one AI over all of them.
 
-The 星河 site is two systems: 官网 (dynamic: news, products, members are kept up to date) and 员工管理系统 (orders,
-stock, loans, staff; live today as 星河公司管理).
+A company's site can be two systems: 官网 (dynamic: news, products, members are kept up to date) and 员工管理系统
+(orders, stock, loans, staff).
 
 ## The principles
 
@@ -114,7 +114,7 @@ front ends and checks its own work, many systems each with history, backup, take
 - How data is shared between two systems (a bridge passing named values), and when.
 - The AI's own tools for building a system (they replace `create_collection` and the like), and what outside agents
   get over MCP.
-- How the existing environment (星河: one database for both) is moved, without stopping the live site.
+- How an existing environment (one database for both) is moved, without stopping the live site.
 
 ## Phases
 

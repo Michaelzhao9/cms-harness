@@ -30,7 +30,7 @@ tables, connections, the request path, the traps).
    `…/thumbs/`. Harness-only things stay at the top: `versions/`, `.rehearsal/`, `backups/`, `secret.key`,
    `chatgpt.json`, `tls/`, `claude-code/`, `server.lock`.
 2. **What an existing environment becomes.** One system named `site`, holding all its surfaces as its 端 and all
-   its data, unchanged. Splitting it (星河: 官网 and 员工管理系统) is a later, explicit step (task 7), never automatic.
+   its data, unchanged. Splitting it (for example a company's 官网 and its staff system) is a later, explicit step (task 7), never automatic.
    On first start of this version an old layout is converted: ledger tables are copied into `ledger.db` and dropped
    from the old database, which then becomes system `site` (SQLite: the file is moved under `systems/site/`;
    Postgres: its tables stay where they are and are registered as system `site`). A backup is taken first. Going

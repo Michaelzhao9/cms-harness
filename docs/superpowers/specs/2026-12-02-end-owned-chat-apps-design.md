@@ -1,7 +1,7 @@
 # A 端 talks to a chat app itself — design
 
-Owner's decision (2026-12-02): "扫了微信链接的应该是 xinghe 而跟 harness 没有任何关系" — "我应该是也归属 xinghe 才对".
-A staff member's WeChat belongs to the 端 (星河公司管理), written in the 端's own files. The harness keeps no
+Owner's decision (2026-12-02): a staff member who links WeChat belongs to the 端, and has nothing to do with the harness.
+A staff member's WeChat belongs to the 端 (a company's staff tool), written in the 端's own files. The harness keeps no
 knowledge of WeChat for members; it gains three general abilities any 端 can use for any service.
 
 ## Harness: what is added (no WeChat in any of it)
@@ -25,7 +25,7 @@ knowledge of WeChat for members; it gains three general abilities any 端 can us
    be registered for a domain and its sub-hosts (`https://*.weixin.qq.com`), a call then naming its `host`; a call
    may set `timeout` (seconds, at most 60) and send any header but the transport ones.
 
-## Xinghe: what it writes (`login/_fn/wx.js`, `login/_fn/wx-event.js`, `assistant.js`)
+## The 端: what it writes (`login/_fn/wx.js`, `login/_fn/wx-event.js`, `assistant.js`)
 
 - `wx.js` (the page, as the member): state / begin (QR code via the service, drawn with `qr.svg`) / digits /
   disconnect. Not an AI tool (`export const assistant = false`).
@@ -44,5 +44,5 @@ An admin's own WeChat for the back office's AI stays: that is the harness's own.
 
 Rust: a fake service on 127.0.0.1 (`HC_FETCH_ALLOW_PRIVATE=1`) — a wait loops and changes its cursor, stops; a
 say runs a stand-in model and the `then` sees the answer and a pending change; decide approves it; a file is fetched
-and decrypted; secrets seal; a failed run keeps nothing. Xinghe: the local preview (4350) with a fake WeChat in
+and decrypted; secrets seal; a failed run keeps nothing. The 端: a local preview with a fake WeChat in
 node — scan, digits, text, a picture, approve a change, disconnect — then a copy of live before going live.

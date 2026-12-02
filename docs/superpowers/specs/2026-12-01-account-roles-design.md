@@ -124,7 +124,7 @@ they are called:
 
 ## The live site this was decided for
 
-www.example.com has two accounts: #1 is the top admin; #2 is `builder` with `ends = [""]` (the site
+The first site running it has two accounts: #1 is the top admin; #2 is `builder` with `ends = [""]` (the site
 only). With this change #2 becomes, with no further setting, an admin of the site alone: content, templates and
 structure of the site, and nothing of the two warehouse surfaces. That is what the owner calls "官网的最高管理员".
 Deploying there is not part of this work.

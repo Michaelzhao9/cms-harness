@@ -1,23 +1,22 @@
 # A surface's assistant: every member's own AI, inside that member's rights
 
-Decided with the owner on 2026-12-01. The first surface to use it is 星河公司管理 (the staff tool at `/login` of the
-Xinghe site), but nothing here knows that surface: this is a capability of the harness that any surface can use.
+Decided with the owner on 2026-12-01. The first surface to use it is a company's staff tool (an 端 at `/login`), but nothing here knows that surface: this is a capability of the harness that any surface can use.
 
 ## What the owner asked for (his words, translated)
 
 - "The AI in this environment has its rights strictly limited by this person's account and this person's reach. A
   black box it cannot break out of."
-- "It can do everything this employee can do. The same as the employee." And later: "Inside this separate Xinghe
+- "It can do everything this employee can do. The same as the employee." And later: "Inside this separate staff
   harness, the AI can only do what this employee can do."
 - "It can take a webhook, and the way is: the employee scans WeChat for their own AI. There is no other webhook way."
 - "The chat box is at the bottom, like the back office's chat box when the sidebar is folded."
 - "It handles Excel, PDF, pictures, any file."
 - "Before the AI does anything it must ask the user first. Not approved, not done."
-- "This surface's AI and the harness's AI are separate, like a harness wrapped in a harness. Managing Xinghe's AI
-  belongs in the back office under the Xinghe surface's own settings, right below People. The back office's harness
+- "This surface's AI and the harness's AI are separate, like a harness wrapped in a harness. Managing the staff tool's AI
+  belongs in the back office under that surface's own settings, right below People. The back office's harness
   should be able to handle this by itself."
 - On what that settings page holds: "Just the simplest API. Nothing else. Not so detailed. The webhook does not
-  show there: it is built into Xinghe itself. Everyone connects their own AI; fully separate."
+  show there: it is built into the staff tool itself. Everyone connects their own AI; fully separate."
 - On who draws the chat box (I had proposed the harness adding one bar to every surface): "No. Every surface has its
   own look, otherwise it is not decoupled. Solve the decoupling yourself. A surface is a surface."
 - Later the same day: "Make it so that when new features are added in the future, the AI adapts by itself." (And, for
@@ -188,8 +187,8 @@ assistant can use (and how many opted out), and whether its pages call the API. 
 - A member bringing their own model key.
 - Other chat platforms for members; the assistant writing first; reminders.
 - Remembering across restarts.
-- The 星河公司管理 surface's own chat bar, declarations and QR sheet: that is the second piece, done in that app
-  (`.claude/xinghe-wms/`, not in this repository) once this is in a release.
+- The staff tool's own chat bar, declarations and QR sheet: that is the second piece, done in that app (not in this
+  repository) once this is in a release.
 
 ## Tests
 
