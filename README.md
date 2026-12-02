@@ -30,25 +30,38 @@
   <a href="README.zh-CN.md">中文</a>
 </p>
 
-<p align="center">
-  <img src="docs/images/demo-en.webp" alt="Demo: a bakery's page in the preview, and the same address answered by the system's own back end as JSON; a croissant's price changed by hand in the Data table, with the change listed under it; the page showing the new price; switching to a second system, Shop staff, by the name beside the logo, its shop page listing today's pickups; its Staff page, where a role is given to a person with one click." width="100%"><br>
-  <sub>Two systems in one harness: a bakery's public site and the shop's staff tool. Everything on screen is the real program; the content was built through its own tools.</sub>
-</p>
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="#-use-it-as-the-back-end"><img src="docs/images/clip-backend-en.webp" alt="A bakery's page comes in untouched; the same address changed to /api/breads is answered by the system's own back end; the croissant's price is changed in the back office's Breads table, and the page follows."></a>
+      <h3>🧱 Use it as the back end</h3>
+      A front end comes in as it is; the API, the tables and the admin pages grow by themselves. Not a line of back end to write.
+    </td>
+    <td width="50%" valign="top">
+      <a href="#-the-preview-is-a-canvas"><img src="docs/images/clip-canvas-en.webp" alt="In the preview a heading is selected and restyled, resized and dragged, text is typed right on the page, the pen adds a button where the click was and it is renamed, the width switches to phone, and one change is undone from the list of changes."></a>
+      <h3>🎨 The preview is a canvas</h3>
+      Edit the running page as you would in Figma; what you change is written back into the code.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="#-systems-and-surfaces"><img src="docs/images/clip-systems-en.webp" alt="The name beside the logo switches from the bakery to Shop staff: the whole sidebar changes, and the shop surface, the orders table, the staff and their roles are all its own; then back to the website."></a>
+      <h3>🏠 Systems and surfaces</h3>
+      One program holds every system, none sharing data; one surface for each kind of user.
+    </td>
+    <td width="50%" valign="top">
+      <a href="#-a-back-office-that-bends"><img src="docs/images/clip-office-en.webp" alt="The Breads table has a page of its own: sorted by price, searched; a row edited by hand goes live at once; the change is listed below it and taken back with a click."></a>
+      <h3>🎛️ A back office that bends</h3>
+      Every table gets a page; what doesn't suit you changes when you say so, live only with your yes.
+    </td>
+  </tr>
+</table>
+
+<sub>Everything on screen is the real program running, and the content was built with its own tools.</sub>
 
 A front end is only half of a web product. The other half is writing the API, setting up the database, doing sign-in and permissions, then building an admin for people to manage the data; and once it is handed over, every small change comes back to the developer. CMS Harness takes that whole half:
 
-- 🧱 **Use it as the back end.** Hand-written HTML, a site built with Vite, React or Vue, a mini program or an app: it comes in untouched. The AI reads which addresses the front end calls and writes, inside the system, the API, tables and description that answer exactly those. Accounts, permissions, files, timers, notifications, search and protection are already there.
-- 🎨 **The preview is a canvas.** The page really runs in the preview, and you select, drag, resize, retype and drop pictures on it as you would in Figma, laying it out apart for desktop, tablet and phone. What you change is written back into the page files.
-- 🏠 **Systems and surfaces.** One program holds many systems: a public website, a staff tool, a school's homework app, each one a system, none seeing another's data. A system is then split by who uses it into surfaces: a student surface, a teacher surface.
-- 🎛️ **A back office that bends.** Every table gets its own page to search, filter and edit. Want a column added, a different order, a screen of its own for the warehouse? Tell the back office's AI. Every change is a draft until a person has looked it over and pressed Publish.
-
 **Who it's for:** developers and studios who build systems for clients use it to build and hand them over, and after hand-over the client changes things by asking. Schools, small companies and organisations run it on their own server: the data stays with them, protection is built in.
-
-## Why it's different
-
-| 🧱 Use it as the back end | 🎨 The preview is a canvas | 🏠 Systems and surfaces | 🎛️ A back office that bends |
-| --- | --- | --- | --- |
-| A front end someone else built comes in untouched. Whatever API it asks for, the system grows: addresses, tables, functions, and a written description of every call. Sign-in, permissions, files, search and protection need no code. | Not a screenshot: the running page. Select, drag, resize, snap, retype, swap pictures, lay out desktop, tablet and phone apart. Every hand edit can be undone on its own. | One program holds many systems, each with its own database, uploads, surfaces and people. Switch by the name beside the logo. A system can be taken out to live on its own. | A page per table, its fields in plain words. Screens, columns, filters and allowed actions change when you ask. Pages, back ends, the shape of tables and admin screens are all drafts, live only with your yes. |
 
 ## How it compares
 
@@ -109,7 +122,25 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
 
 ## 🧱 Use it as the back end
 
-Everything a web product needs from a back end is here. A front end that comes in is answered the way it already asks; there is no separate back end to write and no separate admin to build.
+> **Drop the front end in; the back end grows by itself.** Not a line of back end to write, and no separate admin to build.
+
+<p align="center"><img src="docs/images/backend-en.svg" alt="On the left, the front end that came in untouched and the addresses it calls; in the middle, the back end the system grew to fit it, all under _server/: routes.json, _fn/*.js, migrations/*.sql, interface.md, forms.json; on the right, the system's own data in data.db and the Data pages made for it in the back office; along the bottom, what is already built in: sign-in and accounts, permissions, files and pictures, timers, notifications, full-text search, live updates, outside services, protection, tokens for apps." width="100%"></p>
+
+| What you used to build | Here |
+| --- | --- |
+| An API and a server | **The AI reads what the front end asks for and grows it**: addresses, functions, tables, all under `_server/` |
+| A database and migrations, afraid to break them | **Migrations run in order, all or nothing**, with a copy of the data taken first |
+| Sign-in, sign-up, permissions | **Built in**: who may enter a surface is one condition |
+| An admin for the people who run it | **A page for every table**: search, filter, edit, every change undoable |
+| API documentation | **`interface.md` is written with it**, and `check_system` checks every line before publish |
+| A test environment | **A drafted back end already runs in the preview**, on a throwaway copy of the data |
+
+**Any front end:** hand-written HTML, React, Vue, a site built with Vite or Next, mini programs and apps.
+
+<details>
+<summary><b>Open: how the back end grows, and what else is built in</b></summary>
+
+<br>
 
 - 🔌 **A front end comes in untouched; the back end grows to fit it.** Upload a project's zip (or have your agent call `wrap_project`) and its pages and scripts keep calling the addresses they always called. The AI reads what they ask of a back end (`read_front_end`: every `fetch`, form and stream, with its method and the code around it) and writes, inside the system, the back end that answers exactly that, under `_server/`:
   - `_server/routes.json` maps an address to a function: `{"method": "GET", "path": "/api/breads", "fn": "breads"}`.
@@ -132,9 +163,26 @@ Everything a web product needs from a back end is here. A front end that comes i
 - 🛡️ **Protection built in, nothing to set.** Every page and endpoint is behind one door: rate limits by address and by network, vulnerability scanners shut out, no pages for crawlers that collect in bulk to train AI models (search engines and AI assistants reading a page for someone pass; `/llms.txt` lists the pages for them), an in-browser check for clients that read page after page, requests shaped like an attack refused, and deadlines for slow connections, with no outside service. It has no switch in the admin: neither the chat, an API key nor an admin account can change it. **Operations** shows the server (requests, response times, memory, disk), every surface, and what was stopped and from which address, live.
 - 📦 **Taken out, it lives on.** `cms-harness take-out <system>` writes the system's pages as visitors get them, its own data (`app.db`), its interface description (`INTERFACE.md`) and a README, and nothing of the harness: no accounts, no keys. Give it a back end of your own that answers the interface, and it runs without the harness.
 
+</details>
+
 ## 🎨 The preview is a canvas
 
-The preview is not a screenshot. It is the page running, drafted back end and all, and you change it right there, as you would in Figma. What you change is written back into the page files, so the published front end carries it by itself.
+> **Edit the running page as you would in Figma.** What you change is written back into the page files, not painted over them.
+
+<p align="center"><img src="docs/images/clip-canvas-en.webp" alt="In the preview a heading is selected and restyled, resized and dragged, text is typed right on the page, the pen adds a button where the click was and it is renamed, the width switches to phone, and one change is undone from the list of changes." width="100%"></p>
+
+| ✏️ Click anything to restyle it | ↔️ Drag and resize | ✍️ Write in place |
+| --- | --- | --- |
+| Size, weight, colours, alignment, corners, shadow, padding, all in one small bar | Snaps to its neighbours, arrow keys nudge, Cmd/Ctrl+Z undoes | Click twice and type, Enter starts the next paragraph, the words go back into their file |
+| **🖌️ A pen to add things** | **📱 Three widths, laid out apart** | **↩️ Every edit undoable** |
+| Text, shapes, buttons, pictures, added where you click | Desktop, tablet, phone: change one and leave the others | Every hand edit listed in words, each undone on its own, days later too |
+
+**You and the AI, together:** pick a few elements and tell the chat *"make these dark"*: it knows which ones you mean. It keeps your hand edits through its rewrites; a rewrite that would lose one waits for your yes.
+
+<details>
+<summary><b>Open: everything the canvas does</b></summary>
+
+<br>
 
 - ✏️ **Click anything to change it.** A small bar sets size, weight, colours, alignment, corners, shadow and padding. Drag, resize, copy, delete; elements snap to their neighbours (hold Alt not to), arrow keys nudge, Cmd/Ctrl+Z undoes.
 - 🖌️ **A pen to add things.** Pick text, a shape, a button or an image, and click where it goes.
@@ -149,21 +197,26 @@ The preview is not a screenshot. It is the page running, drafted back end and al
 - 🤝 **The AI knows what you did.** It sees your hand edits and carries them through its rewrites. A rewrite that would lose one is refused until you agree.
 - ⚠️ **It warns, it doesn't guess.** Hand-edited elements that end up off screen, on top of other content or with text under 12 px are counted in the toolbar, with a jump to each.
 
+</details>
+
 ## 🏠 Systems and surfaces
 
-> Three words: the **harness** is the house, the one program you deploy; a **system** is one body of data with its own back end; a **surface** (端) is one front end of a system, its pages for one kind of user. A school's homework system may have a student surface and a teacher surface; a company's staff tool may have one surface with many roles in it.
+> **One program for every web system you run.** A public website, a staff tool, a school's homework app: each one a system, none sharing data; and each system split into surfaces by who uses it.
 
-```mermaid
-flowchart TB
-  H["harness: one program<br>one back office · one AI · over every system"]
-  H --> A["system site<br>its own database · back end · people"]
-  H --> B["system Shop staff<br>its own database · back end · people"]
-  H --> C["system Homework<br>its own database · back end · people"]
-  A --> A1["surface: website /"]
-  B --> B1["surface: shop"]
-  C --> C1["surface: students"]
-  C --> C2["surface: teachers"]
-```
+<p align="center"><img src="docs/images/systems-en.svg" alt="The harness is the one program you deploy, with one back office and one AI on top; inside are three systems: site (the public website), Shop staff (the shop's own tool) and Homework (a school's homework app), each with its own database, back end and people, sharing no data; under each hang its own surfaces: website, shop, students and teachers." width="100%"></p>
+
+| Word | What it is | For example |
+| --- | --- | --- |
+| **harness** | The one program you deploy: one back office, one AI, over every system | The one on the company's server |
+| **system** | A body of data with its own back end and its own people | The website, the shop's staff tool, a homework app |
+| **surface** (端) | One front end of a system: its pages for one kind of user | The homework app's student and teacher surfaces |
+
+<p align="center"><img src="docs/images/clip-systems-en.webp" alt="The name beside the logo switches from the bakery to Shop staff: the whole sidebar changes, and the shop surface, the orders table, the staff and their roles are all its own; then back to the website." width="100%"></p>
+
+<details>
+<summary><b>Open: every rule of systems and surfaces</b></summary>
+
+<br>
 
 - 🏠 **Systems never share data.** Each has its own database, its own uploads, its own surfaces and its own people. The harness keeps only a small ledger of its own beside them: the back office's admins, keys, model settings, the list of systems. Every environment starts with the system `site`; the top account makes more by asking the chat (*"make a separate system for the staff"*). The name beside the logo switches between them, and the whole sidebar follows: that system's surfaces, its data, its people.
 - 🧩 **A surface for each kind of user.** A system's first surface may be its website (in system `site`, at `/`); more come as the people using it need them: `/teacher/`, `/student/`, or each on its own subdomain (`teacher.example.com`). Each has its own pages and its own rule for who may enter.
@@ -172,9 +225,30 @@ flowchart TB
 - 🧭 **The sidebar's foot says what is whose.** Above the rule, what the system shown runs on: its people, media, releases and timers. Below it, what the whole server runs on: operations and settings.
 - 🔀 **Systems are made, moved and deleted on the top account's own words.** `create_system`, `move_end` (a surface with its people and the content only it uses moves into another system, at the same address) and `delete_system` (a backup is taken first) are the top account's alone. The chat deletes or moves only when the admin said so in that very request, naming the system or the surface.
 
+</details>
+
 ## 🎛️ A back office that bends
 
-A traditional admin is fixed: what doesn't suit you stays that way. Here the back office is a draft like the site, and whatever doesn't suit you changes when you say so.
+> **The back office isn't fixed.** Every table gets a page; whatever doesn't suit you, tell the back office's AI and it changes. Every change is a draft until you say yes.
+
+<p align="center"><img src="docs/images/clip-office-en.webp" alt="The Breads table has a page of its own: sorted by price, searched; a row edited by hand goes live at once; the change is listed below it and taken back with a click." width="100%"></p>
+
+| You say | It does |
+| --- | --- |
+| *"Add a tracking-number column to orders"* | Adds the column; the list and the form follow, once published |
+| *"Put the ones waiting to ship first"* | Changes the table's order |
+| *"Make a screen that only shows stock"* | A new screen: which columns, how to filter, what may be done |
+| *"Mark every order waiting to ship as shipped"* | Changes the data in bulk, as drafts for you to look at |
+| *"Every morning at 8, sum up yesterday's orders as a notice"* | Does it by itself at 8, then waits for your yes |
+
+- 🛡️ **Live only with your yes.** Every change shown old against new, uncheck what you don't want; every release kept and undone in one step.
+- 👑 **One role managing the next.** Top admin, admins and editors each look after their own, and their AI assistants are held to the same.
+- 💬 **Run it from anywhere.** The back office's chat, WeChat and other chat apps, or your own agent over MCP.
+
+<details>
+<summary><b>Open: everything the back office does</b></summary>
+
+<br>
 
 - 🗂️ **A page for every table, automatically.** Each table a back end names in `forms.json` becomes a page under **Data** in the sidebar: a list to search, filter and sort, and a form per row whose fields are plain words (text, money, date, a yes/no switch, a picture, a choice, a link to another table). An edit by hand goes live at once, and every change to a row is listed under it, who and when, old against new, each taken back with one click.
 - 🗣️ **A screen that doesn't suit you? Say so.** *"Add a tracking-number column to orders"*, *"put the ones waiting to ship first"*, *"give the warehouse a screen that only shows stock"*: which columns show, what can be filtered and sorted, what actions are allowed. The assistant changes it as a draft, and you look before it goes live.
@@ -187,6 +261,8 @@ A traditional admin is fixed: what doesn't suit you stays that way. Here the bac
 - ⏰ **Things done at set times.** "Every morning at 8, sum up yesterday's orders as a notice": the assistant does it by itself, then waits for your yes, or publishes on the words you set it with. Or pick a time on the review page to publish then, with the same checks and history as a normal publish.
 - 💬 **Run it from a chat app.** WeChat, Telegram, Feishu, DingTalk, WeCom, Slack, Discord, WhatsApp, LINE and QQ can all be connected. Go to Settings → Chat apps, or just tell the assistant "connect my WeChat": WeChat is a QR code you scan (WeChat's own interface for bots; what gets connected is a separate bot, not your WeChat account); Telegram is the token @BotFather gives you, pasted into a card, then a pairing code to scan; for the others the page lists the steps to take in that platform's console and the values to fill in. From then on a message sent there is the same as one typed into the chat in the back office; publishing still waits for your yes, by a reply or a button. Only the one person who connected is listened to, and nothing said in a group is. WeChat and Telegram also take pictures and files; the others read text only for now. Everything goes through each platform's official interface; all are tested against stand-ins, and **none has yet been connected end to end by a person**; tell us what you find.
 - 🔌 **Your agent, too.** A built-in MCP server and a REST API with more than 70 tools and scoped keys (`read`, `write`, `structure`, `publish`). Every tool takes a `system` to work in.
+
+</details>
 
 ## ✨ And more
 
