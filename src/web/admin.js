@@ -1337,6 +1337,9 @@ if (frame) {
   });
 }
 let tierOnly = false;
+// A hand edit since the page last loaded: it is shown by the element's own style until then, which holds at every
+// width, so a change of width loads the page again to show what is kept for that width (`setWidth`).
+let handEdited = false;
 
 function canvasTier() {
   return tierOnly ? cbar.querySelector('[data-c-tier]').dataset.tier : 'all';
@@ -1395,6 +1398,7 @@ let refreshUndo = () => {};
 /** Applies a step's edits to the selected element, saving each; on success it can be undone. */
 async function canvasStep(src, edits) {
   if (!csel || csel.src !== src) return;
+  handEdited = true;
   const step = [];
   const scope = onlyThisPage ? pageAddress() : '';
   const tag = csel.tag;
@@ -1417,6 +1421,7 @@ async function canvasSet(prop, value) {
 async function canvasUndo(redo) {
   const step = (redo ? undone : done).pop();
   if (!step) return;
+  handEdited = true;
   try {
     for (const e of redo ? step : [...step].reverse()) await canvasPut(e.src, e.tag, e.tier, e.prop, redo ? e.value : e.old, e.scope);
     (redo ? done : undone).push(step);
@@ -1532,6 +1537,7 @@ function setWidth(a, w) {
   const tier = cbar?.querySelector('[data-c-tier]');
   if (tier) tier.dataset.tier = w;
   tierOnly = false;
+  if (handEdited) reloadFrames();
 }
 document.addEventListener('click', (e) => {
   const a = e.target.closest?.('a[data-w]');
@@ -1667,6 +1673,7 @@ if (cbar && frame) {
       closeBar();
       // A page (re)loaded: positions may have moved, so old undo steps could hit other elements.
       if (m.type === 'hc:ready') {
+        handEdited = false;
         done.length = 0;
         undone.length = 0;
         refreshUndo();
