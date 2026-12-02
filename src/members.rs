@@ -18,6 +18,8 @@ const MAX_SIGNUPS_PER_HOUR: i64 = 10;
 const MAX_SIGNUPS_ALL_PER_HOUR: i64 = 600;
 pub const BAD_LOGIN: &str = "邮箱或密码不正确。";
 pub const LOCKED: &str = "这个账号密码错了好几次，请过 5 分钟再试。";
+/// A right password for an account that is turned off.
+pub const DISABLED: &str = "这个账号已被停用。";
 /// Asked of something only a logged-in member may do, by a request that brings no live session.
 pub const NOT_LOGGED_IN: &str = "请先登录。";
 /// A password change whose old password was wrong.
@@ -47,7 +49,7 @@ impl Member {
 }
 
 /// Attribute names a member cannot carry: what the member already is, and what must never be readable.
-const NOT_ATTRIBUTES: [&str; 7] = ["id", "email", "name", "password", "password_hash", "status", "end"];
+const NOT_ATTRIBUTES: [&str; 8] = ["id", "email", "name", "password", "password_hash", "status", "end", "tags"];
 const MAX_ATTRIBUTES: usize = 30;
 
 /// Whether `key` may name an attribute.
@@ -332,7 +334,7 @@ pub fn login_finish(conn: &Connection, _email: &str, attempt: Attempt, ok: bool)
         }
         Some((_, _, status)) if ok && status != "active" => {
             auth::failed(conn, "member_attempts", attempt.rows).map_err(db)?;
-            Err("这个账号已被停用。".into())
+            Err(DISABLED.into())
         }
         _ => {
             auth::failed(conn, "member_attempts", attempt.rows).map_err(db)?;
@@ -346,6 +348,33 @@ pub fn login(conn: &Connection, email: &str, password: &str, client: &str) -> Re
     let attempt = login_begin(conn, email, client)?;
     let ok = auth::verify_password(attempt.found.as_ref().map_or(dummy_hash(), |f| f.1.as_str()), password);
     login_finish(conn, email, attempt, ok)
+}
+
+/// A login a server function asks for (`members.login`), for an account of `surface`, from `client`: the limits of
+/// `login_begin_known` (the same counts as the site's own login), the password checked, the session opened. The
+/// token and the member; or the refusal. One that would have to wait its turn in the email's line is turned away
+/// at once (`auth::BUSY`), uncounted: a function's run holds the writer, and must not hold it while it waits.
+pub fn login_for_function(conn: &Connection, account: &str, password: &str, client: &str, surface: &str) -> Result<(String, Member), String> {
+    let attempt = login_begin_known(conn, account, client, None, surface)?;
+    if !attempt.wait.is_zero() {
+        conn.execute("DELETE FROM member_attempts WHERE rowid IN (?1, ?2)", params![attempt.rows[0], attempt.rows[1]]).map_err(db)?;
+        return Err(auth::BUSY.into());
+    }
+    let ok = auth::verify_password(attempt.found.as_ref().map_or(dummy_hash(), |f| f.1.as_str()), password);
+    let token = login_finish(conn, account, attempt, ok)?;
+    let member = from_token(conn, &token).ok_or(BAD_LOGIN)?;
+    Ok((token, member))
+}
+
+/// Counts a wrong password again, as `login_begin_known` and `login_finish` count one: for a function's login whose
+/// run was then undone (an answer of 400 and up undoes everything a run wrote), so that a refusal never undoes the
+/// count that leads to a lockout.
+pub fn count_failed_login(conn: &Connection, account: &str, client: &str, surface: &str) -> Result<(), String> {
+    match login_begin_known(conn, account, client, None, surface) {
+        Ok(attempt) => auth::failed(conn, "member_attempts", attempt.rows).map_err(db),
+        // Locked already, or too many at once: nothing more to count.
+        Err(_) => Ok(()),
+    }
 }
 
 /// Ends every session of the member whose session `token` is, and forgets the browsers they are known by: a lost
@@ -444,6 +473,8 @@ pub fn member_json(m: &Member) -> Value {
     out["name"] = json!(m.name);
     // The surface the account is one of: a rule can keep something to one surface's accounts (`member.end == 'shop'`).
     out["end"] = json!(m.surface);
+    // The tags as a list beside the text they are kept in (`tag`): `'teacher' in member.tags`.
+    out["tags"] = json!(tags_of(&m.data));
     out
 }
 
@@ -530,6 +561,40 @@ pub fn list(conn: &Connection, status: Option<&str>, query: Option<&str>, limit:
         .map_err(db)?;
     let items: Vec<Value> = rows.collect::<Result<_, _>>().map_err(db)?;
     Ok(json!({ "items": items, "total": total }))
+}
+
+/// The people of `surface` (`""`: the site's, or a system's one list) as a server function lists them
+/// (`members.list`): what `member_json` gives, with `status`, `created_at` and `last_login`; never a password hash.
+/// `tag`: only those who carry it.
+// ponytail: with a tag, every account of the surface is read and the tag matched here (tags are text in `data`);
+// a table of tags if a surface ever has many thousands of people.
+pub fn list_people(conn: &Connection, surface: &str, tag: Option<&str>, status: Option<&str>, query: Option<&str>, limit: i64, offset: i64) -> Result<Value, String> {
+    let status = status.filter(|s| !s.is_empty());
+    if status.is_some_and(|s| s != "active" && s != "disabled") {
+        return Err("status 只能是 active 或 disabled。".into());
+    }
+    let like = query.map(str::trim).filter(|q| !q.is_empty()).map(|q| format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
+    let (limit, offset) = (limit.clamp(1, 200) as usize, offset.max(0) as usize);
+    let mut st = conn
+        .prepare("SELECT id, email, name, data, surface, status, created_at, last_login FROM members WHERE surface = ?1 AND (?2 IS NULL OR status = ?2) AND (?3 IS NULL OR email LIKE ?3 ESCAPE '\\' OR name LIKE ?3 ESCAPE '\\') ORDER BY id")
+        .map_err(db)?;
+    let rows = st
+        .query_map(params![surface, status, like], |r| Ok((row_member(r)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, Option<String>>(7)?)))
+        .map_err(db)?;
+    let (mut items, mut total) = (vec![], 0usize);
+    for row in rows {
+        let (m, status, created, last) = row.map_err(db)?;
+        if tag.is_some_and(|t| !tags_of(&m.data).iter().any(|x| x == t)) {
+            continue;
+        }
+        total += 1;
+        if total > offset && items.len() < limit {
+            let mut v = member_json(&m);
+            (v["status"], v["created_at"], v["last_login"]) = (json!(status), json!(created), json!(last));
+            items.push(v);
+        }
+    }
+    Ok(json!({ "items": items, "total": total, "more": offset + items.len() < total }))
 }
 
 /// The hash of a password someone else sets for a member, or why it will not do. Slow on purpose (Argon2): made

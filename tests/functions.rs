@@ -196,8 +196,11 @@ async fn posts_are_checked_like_every_other_write() {
 
     let (s, _) = call(&app, Method::POST, "/_fn/echo", Some(json!({})), &[("origin", "https://evil.example")]).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "another site cannot post to a function");
+    // JSON that is not reaches the function as nothing parsed, and it decides (its text is in req.raw).
     let bad = Request::post("/_fn/echo").header(header::CONTENT_TYPE, "application/json").body(axum::body::Body::from("{not json")).unwrap();
-    assert_eq!(cms_harness::api::router(app.clone()).oneshot(bad).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let resp = cms_harness::api::router(app.clone()).oneshot(bad).await.unwrap();
+    let v: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(v["got"], Value::Null);
 }
 
 #[tokio::test]

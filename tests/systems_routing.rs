@@ -212,8 +212,12 @@ async fn another_system_s_routes_answer_its_pages_and_its_account_pages_sign_in_
     let (s, _, body) = ask(&app, Method::GET, "bend.example.com", "/orders", None, None, None).await;
     assert_eq!((s, body.contains("b 的订单")), (StatusCode::OK, true), "{body}");
     let _ = app.env_end_subdomains.set(false);
+    // A route may claim the harness's public addresses: B's catch-all takes this one, and the harness's own
+    // answer is at `/_hc/…`.
+    let (_, _, body) = ask(&app, Method::GET, "example.com", "/api/v1/content/news", Some("https://example.com/bend/"), None, None).await;
+    assert!(body.contains("b 的订单"), "{body}");
     // An app without pages names its 端.
-    let req = Request::builder().uri("/api/v1/content/news").header(header::HOST, "example.com").header("x-hc-end", "bend").body(axum::body::Body::empty()).unwrap();
+    let req = Request::builder().uri("/_hc/api/v1/content/news").header(header::HOST, "example.com").header("x-hc-end", "bend").body(axum::body::Body::empty()).unwrap();
     let news = String::from_utf8_lossy(&cms_harness::api::router(app.clone()).oneshot(req).await.unwrap().into_body().collect().await.unwrap().to_bytes()).into_owned();
     assert_eq!(serde_json::from_str::<Value>(&news).unwrap()["items"][0]["title"], "b 的新闻", "{news}");
     // The built-in sign-in page, sent for B's page, signs in to B.

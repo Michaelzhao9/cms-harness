@@ -83,8 +83,12 @@ async fn a_function_sees_what_was_sent_but_not_the_session_or_a_key() {
     };
     let (s, v) = send(&app, post([127, 0, 0, 1])).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["headers"], json!({"content-type": "application/json", "x-shop-topic": "orders/paid"}), "lower-cased names; the session, a key and what a proxy added are left out");
-    assert!(!v.to_string().contains("secret"), "{v}");
+    assert_eq!(
+        v["headers"],
+        json!({"content-type": "application/json", "x-shop-topic": "orders/paid", "proxy-authorization": "Basic secret-proxy", "x-forwarded-for": "9.9.9.9, 203.0.113.7", "x-forwarded-proto": "https", "x-real-ip": "203.0.113.7", "forwarded": "for=203.0.113.7"}),
+        "lower-cased names, everything sent but the harness's own session and key"
+    );
+    assert!(!v.to_string().contains("secret-session") && !v.to_string().contains("secret-key"), "{v}");
     assert_eq!(v["raw"], raw, "the body exactly as it arrived");
     assert_eq!(v["body"], json!({"n": 1.5, "who": "小王"}), "and parsed, as before");
     assert_eq!(v["ip"], "203.0.113.7", "behind the proxy on this machine: the address it added, as the protection reads it");
@@ -100,7 +104,7 @@ fn the_trial_tool_sends_headers_and_a_raw_body_too() {
     file(&app, "_fn/seen.js", SEEN);
     let r = try_fn(&app, json!({"path": "/_fn/seen", "method": "POST", "headers": {"X-Sig": "abc", "Cookie": "a=b", "authorization": "Bearer x"}, "raw": "{\"a\":  1}"}));
     assert_eq!(r["status"], 200, "{r}");
-    assert_eq!(r["body"]["headers"], json!({"x-sig": "abc"}), "as it will be live: {r}");
+    assert_eq!(r["body"]["headers"], json!({"x-sig": "abc", "cookie": "a=b", "authorization": "Bearer x"}), "as it will be live: {r}");
     assert_eq!((r["body"]["raw"].as_str(), &r["body"]["body"]), (Some("{\"a\":  1}"), &json!({"a": 1})), "the raw text, and the body read from it: {r}");
     assert!(r["body"]["ip"].is_string(), "{r}");
     let r = try_fn(&app, json!({"path": "/_fn/seen", "method": "POST", "body": {"a": 1}}));

@@ -333,6 +333,7 @@ dependencies = [
  "image",
  "instant-acme",
  "minijinja",
+ "multer",
  "oxc",
  "percent-encoding",
  "qrcodegen",
