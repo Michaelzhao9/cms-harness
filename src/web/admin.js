@@ -1566,6 +1566,13 @@ function placeBar() {
   let top = fr.top - st.top + r.y - h - 14;
   if (top < 8) top = fr.top - st.top + r.y + r.h + 40;
   const left = Math.max(8, Math.min(fr.left - st.left + r.x - 4, st.width - w - 8));
+  // Never under what floats over the preview at its foot (the chat at the bottom, the pen and its tools): above
+  // the highest of them the bar crosses.
+  for (const over of $$('.chat-floating .chat, [data-pen]')) {
+    const o = over.getBoundingClientRect();
+    if (!o.width || o.left - st.left > left + w || o.right - st.left < left) continue;
+    if (top + h > o.top - st.top - 8) top = Math.max(8, Math.min(top, o.top - st.top - h - 8));
+  }
   cbar.style.top = `${Math.round(top)}px`;
   cbar.style.left = `${Math.round(left)}px`;
 }

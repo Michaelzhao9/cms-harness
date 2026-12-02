@@ -802,7 +802,8 @@ body.signin { background: #efeff1; }
 .sched.cancelled { opacity: .55; }
 
 /* ---- the canvas bar: styles for the element selected in the preview, above it ---- */
-.cbar { position: absolute; z-index: 6; display: flex; align-items: center; gap: 1px; height: 36px; box-sizing: border-box; padding: 0 4px;
+/* As wide as the preview at most: on a narrow one its buttons go on to a second line rather than out of sight. */
+.cbar { position: absolute; z-index: 6; display: flex; flex-wrap: wrap; align-items: center; gap: 1px; min-height: 36px; width: max-content; max-width: calc(100% - 16px); box-sizing: border-box; padding: 2px 4px;
   border-radius: 10px; background: #fff; color: var(--ink); font-size: 13px; white-space: nowrap;
   box-shadow: 0 0 0 1px rgba(0, 0, 0, .07), 0 8px 24px -10px rgba(16, 16, 24, .22); }
 .cbar[hidden] { display: none; }
@@ -841,24 +842,24 @@ body.signin { background: #efeff1; }
 .cpop.grid button.all { grid-column: 1 / -1; }
 
 /* ---- the pen: bottom right of the preview; opens the tools that add elements ---- */
-.pen { position: fixed; z-index: 21; right: 24px; bottom: 24px; display: flex; align-items: center; gap: 12px; }
+/* The pen's tools stand in a column above it, at the right edge: a row reached left over the chat (docked beside the
+   preview, or floating at its bottom) wherever the preview is not wide. */
+.pen { position: fixed; z-index: 21; right: 24px; bottom: 24px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
 .chat-mini .pen { right: 92px; }
 .pen-btn, .pen-tools { background: linear-gradient(180deg, rgba(255, 255, 255, .72), rgba(255, 255, 255, .56)); backdrop-filter: blur(16px) saturate(1.8);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .85), inset 0 0 0 1px rgba(255, 255, 255, .45), 0 0 0 1px rgba(16, 16, 24, .08), 0 2px 8px -2px rgba(16, 16, 24, .1), 0 24px 48px -18px rgba(16, 16, 24, .32); }
 .pen-btn { width: 56px; height: 56px; display: flex; align-items: center; justify-content: center; padding: 0; border: 0; border-radius: 999px; color: var(--ink); cursor: pointer; }
 .pen-btn[aria-expanded="true"] { background: var(--ink); color: #fff; box-shadow: 0 0 0 1px rgba(16, 16, 24, .2), 0 24px 48px -18px rgba(16, 16, 24, .42); }
-.pen-tools { height: 56px; box-sizing: border-box; display: flex; align-items: center; gap: 2px; padding: 0 8px; border-radius: 999px; }
+.pen-tools { width: 56px; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 0; border-radius: 999px; }
 .pen-tools[hidden] { display: none; }
 .pt { width: 36px; height: 36px; display: flex; align-items: center; justify-content: center; padding: 0; border: 0; border-radius: 999px; background: transparent; color: var(--ink); cursor: pointer; }
 .pt:hover, .pt[aria-pressed="true"] { background: rgba(16, 16, 24, .08); }
 .pt:disabled { color: var(--ink-3); cursor: default; background: transparent; }
-.pt-sep { width: 1px; height: 22px; margin: 0 6px; background: rgba(16, 16, 24, .12); }
+.pt-sep { width: 22px; height: 1px; margin: 6px 0; background: rgba(16, 16, 24, .12); }
 .ib.warn { width: auto; gap: 4px; padding: 0 8px; color: #b26a00; }
 .ib.warn .n { font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .cb.shared { color: #6a4be0; font-weight: 500; }
 .cb.shared[aria-pressed="true"] { background: #efeaff; }
-/* With the pen open, the change navigator moves to the left so the tools do not cover it. */
-.pen-open .navigator, .pen-open .pubbed { bottom: 92px; }
 /* ---- site languages ---- */
 .lang-rows { display: flex; flex-direction: column; gap: 6px; }
 .lang-row { display: grid; grid-template-columns: 90px 1fr 1fr 110px; gap: 8px; }
@@ -908,11 +909,10 @@ body.signin { background: #efeff1; }
 .vt-nav::view-transition-new(nav) { animation: hc-vt-in var(--vt-swap) var(--ease) both; }
 @keyframes hc-vt-out { to { opacity: 0; } }
 @keyframes hc-vt-in { from { opacity: 0; } }
-.pen-tools:not([hidden]) { animation: hc-from-right .16s var(--ease); transform-origin: right center; }
+.pen-tools:not([hidden]) { animation: hc-rise .16s var(--ease); transform-origin: center bottom; }
 .cmenu[open] > .cpop { animation: hc-drop var(--pop) var(--ease); transform-origin: left top; }
 @keyframes hc-rise { from { opacity: 0; transform: translateY(6px) scale(.97); } }
 @keyframes hc-drop { from { opacity: 0; transform: translateY(-4px) scale(.97); } }
-@keyframes hc-from-right { from { opacity: 0; transform: translateX(4px) scale(.97); } }
 @media (prefers-reduced-motion: reduce) {
   ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
   .pen-tools, .cpop { animation: none !important; }
