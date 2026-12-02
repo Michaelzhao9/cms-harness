@@ -229,7 +229,8 @@ impl Visit<'_> {
         }
         for name in candidates(rel) {
             // Detail templates are pages for records, not pages of their own; a function's source is never sent.
-            if site::check_path(&name).is_err() || name == "_item.html" || name.ends_with("/_item.html") || crate::func::is_fn_path(&name) || site::is_server_path(&name) {
+            // Nor a file kept but held back from visitors (`site::HELD_BACK`).
+            if site::check_path(&name).is_err() || name == "_item.html" || name.ends_with("/_item.html") || crate::func::is_fn_path(&name) || site::is_server_path(&name) || site::held_back(self.conn, self.mode, &name) {
                 continue;
             }
             if let Some(content) = site::file(self.conn, self.mode, &name)? {
@@ -335,19 +336,27 @@ impl Visit<'_> {
         Some(self.drawn("_hc/record.html", json!({ "route": { "collection": collection, "id": id }, "fields": fields, "kind": def.title }), StatusCode::OK, false))
     }
 
-    /// The page that answers every address without a file in the surface `rel` is in (or in the site itself).
+    /// The page that answers every address without a file in the surface `rel` is in (or in the site itself): its
+    /// `200.html`, or the home page of a front end wrapped as it came that routes itself.
     fn fallback_of(&self, rel: &str) -> String {
         let ends = crate::ends::load(self.conn, self.mode == Mode::Preview);
-        match crate::ends::of(&ends, rel) {
-            Some(e) => format!("{}/{}", e.name, site::FALLBACK),
-            None => site::FALLBACK.to_string(),
-        }
+        let dir = crate::ends::of(&ends, rel).map_or_else(String::new, |e| format!("{}/", e.name));
+        let own = format!("{dir}{}", site::FALLBACK);
+        let routes_itself = || site::as_is(self.conn, self.mode, rel).is_some_and(|(_, w)| w["routes_itself"] == true);
+        if !site::exists(self.conn, self.mode, &own) && routes_itself() { format!("{dir}index.html") } else { own }
+    }
+
+    /// A front end wrapped as it came (`site::as_is`, as `wrapped` says), when this answer puts it under its 端's
+    /// folder: always in the preview, and on the shared address. On its own domain it is at the root it was built for.
+    fn under(&self, (end, said): &(String, Value)) -> Option<Under<'_>> {
+        let shared = self.mode == Mode::Preview || !crate::ends::on_subdomains(self.app);
+        (!end.is_empty() && shared).then(|| Under { conn: self.conn, mode: self.mode, base: format!("/{end}"), routes_itself: said["routes_itself"] == true, asked: Default::default() })
     }
 
     /// The common headers of a site response.
-    fn finish(&self, mut resp: Response, script_hash: Option<&str>) -> Response {
+    fn finish(&self, mut resp: Response, inline: Option<&Inline>) -> Response {
         let h = resp.headers_mut();
-        let csp = site_csp(&script_origins(self.conn, self.mode == Mode::Preview), script_hash, self.mode == Mode::Preview, &self.framers);
+        let csp = site_csp(&script_origins(self.conn, self.mode == Mode::Preview), inline.unwrap_or(&Inline::default()), self.mode == Mode::Preview, &self.framers);
         if let Ok(v) = HeaderValue::from_str(&csp) {
             h.insert(header::CONTENT_SECURITY_POLICY, v);
         }
@@ -371,15 +380,20 @@ impl Visit<'_> {
             }
             return Ok(page);
         }
+        let under = site::as_is(self.conn, self.mode, name).and_then(|w| self.under(&w));
         let body: Vec<u8> = if site::is_binary(name) {
             site::decode_binary(&content).ok_or_else(|| format!("站点文件“{name}”已损坏：不是有效的 base64。"))?
-        } else if [".jsx", ".ts", ".tsx"].iter().any(|e| name.ends_with(e)) {
-            transpiled(name, &content)?.as_bytes().to_vec()
-        } else if self.mode == Mode::Preview && name.ends_with(".css") {
-            rewrite_css(&content, self.base).into_bytes()
         } else {
-            content.into_bytes()
+            let text = if [".jsx", ".ts", ".tsx"].iter().any(|e| name.ends_with(e)) { transpiled(name, &content)?.to_string() } else { content };
+            // Under its 端's folder, a wrapped front end's own addresses: in this answer only.
+            let text = match &under {
+                Some(u) if name.ends_with(".css") => rebase_css(&text, &u.base, &|url| u.answers(url, false)),
+                Some(u) if site::is_script(name) => crate::wrap::rebase_script(name, &text, &u.base, &|s| u.answers(s, true)),
+                _ => text,
+            };
+            if self.mode == Mode::Preview && name.ends_with(".css") { rewrite_css(&text, self.base) } else { text }.into_bytes()
         };
+        let asked = under.map(|u| u.asked.take()).unwrap_or_default();
         // A validator, so the browser revalidates instead of downloading again.
         let etag = format!("\"{}\"", &hex::encode(Sha256::digest(&body))[..16]);
         // The gzip copy goes out with the same validator made weak (`W/`): either matches.
@@ -395,7 +409,7 @@ impl Visit<'_> {
         };
         let resp = self.finish(([(header::CONTENT_TYPE, site::content_type(name)), (header::ETAG, etag.as_str())], body.clone()).into_response(), None);
         let rel = self.path.strip_prefix('/').unwrap_or(self.path);
-        let deps = candidates(rel).into_iter().chain([name.to_string()]).map(|c| format!("f:{c}")).collect();
+        let deps = candidates(rel).into_iter().chain([name.to_string()]).map(|c| format!("f:{c}")).chain(asked).collect();
         Ok(self.keep(key, resp, deps, body))
     }
 
@@ -495,6 +509,14 @@ impl Visit<'_> {
             Err(e) => return self.failed(&format!("{template}：{e}")),
         };
         let mut html = rendered.html;
+        // A page of a front end wrapped as it came: under its 端's folder, the addresses it names of its own files
+        // move under the folder in this answer, never in what is stored.
+        let wrapped = (!template.starts_with("_hc/")).then(|| site::as_is(self.conn, self.mode, template)).flatten();
+        let mut asked = std::collections::BTreeSet::new();
+        if let Some(u) = wrapped.as_ref().and_then(|w| self.under(w)) {
+            html = rebase_html(&html, &u.base, &|url| u.answers(url, false));
+            asked = u.asked.take();
+        }
         // A page in a prefixed language keeps its visitors there: links the templates wrote as `/about` lead to `/en/about`.
         if let Some(s) = self.site.borrow().as_ref().filter(|s| !s.cur.prefix.is_empty()) {
             let codes: Vec<&str> = s.langs.list.iter().map(|l| l.code.as_str()).collect();
@@ -546,22 +568,29 @@ impl Visit<'_> {
         }
         html.insert_str(site::head_insert_at(&html), &inject);
         // The trap (`shield::TRAP`): a link with nothing in it, which no person sees or reaches and robots are told
-        // to keep away from. What follows it is a crawler that reads every link on a page.
-        if self.mode == Mode::Live {
+        // to keep away from. What follows it is a crawler that reads every link on a page. Not on a page of a front
+        // end wrapped as it came, which goes out as it came.
+        if self.mode == Mode::Live && wrapped.is_none() {
             let trap = format!("<a href=\"{}{}\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\"></a>", crate::shield::TRAP, &hex::encode(Sha256::digest(self.path.as_bytes()))[..10]);
             match html.rfind("</body>") {
                 Some(at) => html.insert_str(at, &trap),
                 None => html.push_str(&trap),
             }
         }
-        let hash = map.map(|m| base64::engine::general_purpose::STANDARD.encode(Sha256::digest(m.as_bytes())));
+        // The import map, and what a wrapped page writes into itself to run: let in by hash, the page left as it is.
+        let mut inline = Inline { hashes: map.map(|m| format!("'sha256-{}'", base64::engine::general_purpose::STANDARD.encode(Sha256::digest(m.as_bytes())))).into_iter().collect(), own_base: wrapped.is_some() };
+        if wrapped.is_some() {
+            inline.hashes.extend(crate::wrap::inline_sources(&html));
+            inline.hashes.sort();
+            inline.hashes.dedup();
+        }
         let cache = self.cache_key().filter(|_| keep && !rendered.deps.contains(site::CLOCK)).map(|k| (k, html.clone()));
-        let resp = self.finish((status, Html(html)).into_response(), hash.as_deref());
+        let resp = self.finish((status, Html(html)).into_response(), Some(&inline));
         let Some((key, body)) = cache else { return resp };
         // What decides this page: what it read, and every file that could have answered this address.
         let rel = self.path.strip_prefix('/').unwrap_or(self.path);
         let mut deps = rendered.deps;
-        deps.extend(candidates(rel).into_iter().map(|c| format!("f:{c}")));
+        deps.extend(candidates(rel).into_iter().map(|c| format!("f:{c}")).chain(asked));
         // That nothing is here: also every record, any of which may come to live at this address.
         if status == StatusCode::NOT_FOUND {
             deps.insert("records".into());
@@ -744,7 +773,7 @@ fn localize_tag(tag: &str, attr: &str, prefix: &str, codes: &[&str]) -> String {
 
 /// An absolute path to a site page or file: `/x`, but not `//host/x`, and not a path the server answers itself
 /// (`/uploads/`, `/api/`, `/_hc/`, `/admin`, `/mcp`). Reads up to the end of the path in a longer text.
-pub(crate) fn site_path(url: &str) -> bool {
+fn site_path(url: &str) -> bool {
     let Some(rel) = url.strip_prefix('/') else { return false };
     let first = rel.split(|c: char| "/?#)'\"".contains(c) || c.is_whitespace()).next().unwrap_or_default();
     !rel.starts_with(['/', '\\']) && !reserved(first)
@@ -767,7 +796,7 @@ fn rewrite_html(html: &str, base: &str) -> String {
 }
 
 /// `rewrite_html` with a say in which addresses move: `moves` is asked of the text starting at each address.
-pub(crate) fn rebase_html(html: &str, base: &str, moves: &dyn Fn(&str) -> bool) -> String {
+fn rebase_html(html: &str, base: &str, moves: &dyn Fn(&str) -> bool) -> String {
     let mut out = String::with_capacity(html.len() + 512);
     let mut rest = html;
     while let Some(lt) = rest.find('<') {
@@ -853,7 +882,7 @@ fn rewrite_css(css: &str, base: &str) -> String {
 }
 
 /// `rewrite_css` with a say in which addresses move.
-pub(crate) fn rebase_css(css: &str, base: &str, moves: &dyn Fn(&str) -> bool) -> String {
+fn rebase_css(css: &str, base: &str, moves: &dyn Fn(&str) -> bool) -> String {
     let lower = css.to_ascii_lowercase();
     let b = css.as_bytes();
     let mut at: Vec<usize> = vec![];
@@ -894,20 +923,63 @@ pub(crate) fn script_origins(conn: &Connection, preview: bool) -> Vec<String> {
     }
 }
 
-/// The site's policy: scripts from the site, the allowed origins and the one inline import map; inline styles
-/// allowed so templates can style themselves. A preview also runs sandboxed, so its scripts never share the
-/// admin's origin, even when the preview is opened in its own tab.
-pub fn site_csp(origins: &[String], script_hash: Option<&str>, preview: bool, framers: &str) -> String {
+/// What a page's policy lets it run besides files: inline scripts by hash (`'sha256-…'`, and `'unsafe-hashes'` for
+/// handlers on tags); and, for a front end wrapped as it came, its own `<base>`.
+#[derive(Default)]
+pub struct Inline {
+    pub hashes: Vec<String>,
+    pub own_base: bool,
+}
+
+/// The site's policy: scripts from the site, the allowed origins and the inline scripts named by hash (the one
+/// import map; on a wrapped front end's page, what it writes into itself); inline styles allowed so templates can
+/// style themselves. A preview also runs sandboxed, so its scripts never share the admin's origin, even when the
+/// preview is opened in its own tab.
+pub fn site_csp(origins: &[String], inline: &Inline, preview: bool, framers: &str) -> String {
     let sandbox = if preview { "sandbox allow-scripts allow-forms allow-popups; " } else { "" };
     let mut scripts = String::from("'self'");
-    for o in origins {
+    for o in origins.iter().chain(&inline.hashes) {
         scripts.push(' ');
         scripts.push_str(o);
     }
-    if let Some(h) = script_hash {
-        scripts.push_str(&format!(" 'sha256-{h}'"));
+    let base = if inline.own_base { "'self'" } else { "'none'" };
+    format!("{sandbox}default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; script-src {scripts}; frame-ancestors {framers}; base-uri {base}; form-action 'self'")
+}
+
+/// A front end wrapped as it came (`site::as_is`), served under its 端's folder (`/<端>/`): the absolute addresses it
+/// names of its own files are moved under the folder in each answer (`rebase_html`, `rebase_css`,
+/// `wrap::rebase_script`), never in what is stored. Any other address (a back end's, the site's) is left alone.
+struct Under<'a> {
+    conn: &'a Connection,
+    mode: Mode,
+    /// `/<端>`.
+    base: String,
+    routes_itself: bool,
+    /// The files looked for, as a kept answer depends on them (`f:<path>`).
+    asked: std::cell::RefCell<std::collections::BTreeSet<String>>,
+}
+
+impl Under<'_> {
+    fn has(&self, path: &str) -> bool {
+        self.asked.borrow_mut().insert(format!("f:{path}"));
+        site::exists(self.conn, self.mode, path)
     }
-    format!("{sandbox}default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; script-src {scripts}; frame-ancestors {framers}; base-uri 'none'; form-action 'self'")
+
+    /// Whether the text starting at an address names what the 端 answers: one of its files, or (unless
+    /// `files_only`, for a string in a script, which may be a back end's address or a route of its own) a page of it.
+    fn answers(&self, url: &str, files_only: bool) -> bool {
+        let inside = url.strip_prefix(&self.base).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#', '"', '\'', ')']));
+        if !site_path(url) || inside {
+            return false;
+        }
+        let rel = url[1..].split(|c: char| "?#)'\"".contains(c) || c.is_whitespace()).next().unwrap_or_default();
+        let dir = &self.base[1..];
+        match (rel.rsplit('/').next().is_some_and(|last| last.contains('.')), files_only) {
+            (true, _) => self.has(&format!("{dir}/{rel}")),
+            (false, true) => false,
+            (false, false) => self.routes_itself || candidates(rel).iter().any(|c| self.has(&format!("{dir}/{c}"))) || self.has(&format!("{dir}/{}", site::FALLBACK)),
+        }
+    }
 }
 
 /// Where to go after logging in: a path on this site only, never another host.

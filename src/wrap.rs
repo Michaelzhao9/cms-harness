@@ -1,10 +1,12 @@
-//! Wrapping: a project that already exists is brought into a surface whole (`prepare`), adapted on the way in, and
-//! the environment says by itself whether it fits (`check`). Nothing here knows a framework: it works from what
-//! the files say, and what it cannot put inside it names instead of refusing the project.
+//! Wrapping: a project that already exists is brought into a surface whole (`prepare`), every file as it came, and
+//! the environment says by itself whether it fits (`check`). The front end is never changed to fit: what it needs
+//! of the place it lives in is done when it is served (`pages`), and its back end grows at the addresses it calls.
+//! Nothing here knows a framework: it works from what the files say, and what it cannot put inside it names
+//! instead of refusing the project.
 
 use crate::canvas::{attrs, tags, Tag};
-use crate::site::{self, Mode};
-use crate::pages::{candidates, rebase_css, rebase_html, saved_map, script_origins, site_path};
+use crate::site::{self, is_script, Mode};
+use crate::pages::{candidates, saved_map, script_origins};
 use crate::App;
 use crate::db::Connection;
 use serde_json::{json, Value};
@@ -25,29 +27,29 @@ const MAX_PAGES: usize = 40;
 /// A string in a script longer than this is not an address.
 const MAX_LITERAL: usize = 300;
 
-/// A project ready to be staged: its files as they will be stored (paths already inside the surface's folder), and
-/// what was done to them.
+/// A project ready to be staged: its files as they will be stored (paths already inside the surface's folder, each
+/// as it came), what was found in them, whether it routes itself, and the files no page reaches, which are kept
+/// but held back from visitors (`mark`).
 pub struct Wrapped {
     pub files: Vec<(String, String)>,
     pub report: Value,
+    pub routes_itself: bool,
+    pub held_back: Vec<String>,
 }
 
 fn ext(path: &str) -> &str {
     path.rsplit('/').next().and_then(|name| name.rsplit_once('.')).map_or("", |(_, e)| e)
 }
 
-fn is_script(path: &str) -> bool {
-    matches!(ext(path), "js" | "mjs" | "jsx" | "ts" | "tsx")
-}
-
 /// A project's own settings: never for browsers, wherever they lie, and never what makes another file reached.
 const PROJECT_FILES: [&str; 4] = ["package.json", "package-lock.json", "tsconfig.json", "jsconfig.json"];
 
-/// The scripts, data and notes (`.js`, `.json`, `.md`, …) no page reaches: named by no page, style or picture, nor
-/// by a file one of those reaches. A project's server code beside its pages (server.js, api/contact.js) is such a
-/// file, and so is its package.json. A name counts wherever it is written in the text, so what a page names stays.
-// ponytail: a file a script names only in pieces (`./pages/${name}.js`) is left out too, and listed; read the pieces
-// if projects that load their own files that way turn up.
+/// The scripts, data and notes (`.js`, `.json`, `.md`, …) no page seems to reach: named by no page, style or
+/// picture, nor by a file one of those reaches. A project's server code beside its pages (server.js,
+/// api/contact.js) is such a file, and so is its package.json. A name counts wherever it is written in the text.
+/// Only said: they go in like every other file.
+// ponytail: a file a script names only in pieces (`./pages/${name}.js`) is listed too; read the pieces if projects
+// that load their own files that way turn up.
 fn unreached(texts: &[(String, String)]) -> HashSet<String> {
     let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
     let mut left: Vec<usize> = (0..texts.len()).filter(|&i| is_script(&texts[i].0) || matches!(ext(&texts[i].0), "json" | "md")).collect();
@@ -95,8 +97,9 @@ fn root_of(names: &[&str]) -> String {
     }
 }
 
-/// Why a file of the project cannot be stored, in a few words; `None` when it can.
-fn why_not(path: &str) -> Option<String> {
+/// Why a file of the project cannot be stored at `stored` (its path inside the surface's folder), in a few words;
+/// `None` when it can.
+fn why_not(path: &str, stored: &str) -> Option<String> {
     if !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b)) {
         return Some("文件名里有空格、中文或别的符号（只能用字母、数字和 . _ / -）".into());
     }
@@ -107,12 +110,12 @@ fn why_not(path: &str) -> Option<String> {
     if crate::func::is_fn_path(path) {
         return Some("_fn 文件夹留给这里的服务器端函数".into());
     }
-    site::check_path(path).err()
+    site::check_path(stored).err()
 }
 
-/// Whether an address is already inside the surface at `base` (`/shop`): `/shop`, `/shop/…`.
-fn under(url: &str, base: &str) -> bool {
-    url.strip_prefix(base).is_some_and(|rest| rest.is_empty() || rest.starts_with(|c: char| "/?#\"')".contains(c) || c.is_whitespace()))
+/// Where a file of the project is stored: inside the surface's folder.
+fn stored(end: &str, path: &str) -> String {
+    if end.is_empty() { path.to_string() } else { format!("{end}/{path}") }
 }
 
 /// The strings of a script: where each starts and what it says, and which of them name a module to import.
@@ -199,33 +202,29 @@ fn strong_call(before: &str, path: &str) -> bool {
     b.ends_with("fetch(") || b.ends_with("baseURL:") || b.ends_with("baseUrl:") || opened(b) || (called(b) && (path == "/api" || path.starts_with("/api/")))
 }
 
-/// A script with the exact addresses of the project's own files (`"/assets/logo.png"`) moved under the surface, and
-/// every other string left alone (only the project knows what it means). An address plainly asked of the project's
-/// back end (`fetch("/api/todos")`) is counted and NOT moved: the front end is never changed to fit the harness; the
-/// system's back end grows routes at the addresses it already calls (`appdata`, `read_front_end`).
-fn rebase_script(path: &str, js: &str, base: &str, names: &HashSet<String>, files: &mut usize, calls: &mut usize) -> String {
+/// A script with the strings that are exactly the address of one of its own files (`"/assets/logo.png"`, as `moves`
+/// says) moved under `base`: for the response only, when its 端 is served under a folder (`pages`), never in what is
+/// stored. Every other string is left alone (only the project knows what it means), a call to its back end too.
+pub(crate) fn rebase_script(path: &str, js: &str, base: &str, moves: &dyn Fn(&str) -> bool) -> String {
     let mut out = String::with_capacity(js.len() + 64);
     let mut copied = 0;
-    for (at, text) in literals(path, js).all {
-        let path = text.split(['?', '#']).next().unwrap_or_default();
-        if !path.starts_with('/') || (!base.is_empty() && under(text, base)) {
-            continue;
-        }
-        let prefix = if names.contains(&path[1..]) {
-            *files += !base.is_empty() as usize;
-            base.to_string()
-        } else if plain(path) && !already_here(path) && !names_a_file(path) && strong_call(&js[..at - 1], path) {
-            *calls += 1;
-            continue;
-        } else {
-            continue;
-        };
+    for (at, _) in literals(path, js).all.into_iter().filter(|(_, text)| moves(text)) {
         out.push_str(&js[copied..at]);
-        out.push_str(&prefix);
+        out.push_str(base);
         copied = at;
     }
     out.push_str(&js[copied..]);
     out
+}
+
+/// How many strings in a script are plainly asked of the project's own back end (`fetch("/api/todos")`): left as
+/// they are, for the system's back end to answer at the same address (`appdata`, `read_front_end`).
+fn calls_in(path: &str, js: &str) -> usize {
+    let asked = |&(at, text): &(usize, &str)| {
+        let path = text.split(['?', '#']).next().unwrap_or_default();
+        path.starts_with('/') && plain(path) && !already_here(path) && !names_a_file(path) && strong_call(&js[..at - 1], path)
+    };
+    literals(path, js).all.iter().filter(|s| asked(s)).count()
 }
 
 /// Whether a script changes the address by itself and draws each address from the home page: it pushes history,
@@ -246,30 +245,60 @@ fn script_body<'a>(html: &'a str, tag: &Tag) -> (&'a str, usize) {
     (&rest[..close], tag.open_end + close)
 }
 
-/// A page with the scripts written into it moved to files beside it (`index.html` → `index.inline-1.js`): the
-/// site's policy never runs script written in a page. Returns the page and the new files.
-fn lift_scripts(page: &str, html: &str, base: &str) -> (String, Vec<(String, String)>) {
-    let stem = page.strip_suffix(".html").unwrap_or(page);
-    let (mut out, mut files, mut copied) = (String::with_capacity(html.len()), vec![], 0);
+/// The name a script written into a page is read by (`literals`): a `.js`, read as a plain script or a module,
+/// whichever it turns out to be.
+const INLINE: &str = "inline.js";
+
+/// The scripts a page writes into itself that the browser runs.
+fn inline_scripts(html: &str) -> Vec<&str> {
+    let mut out = vec![];
     for tag in tags(html).iter().filter(|t| t.name == "script") {
         let a = attrs(html, tag);
-        let attr = |name: &str| a.iter().find(|x| x.name.eq_ignore_ascii_case(name)).map(|x| x.value.as_str());
-        let (body, close) = script_body(html, tag);
-        if attr("src").is_some() || !runs(attr("type")) || body.trim().is_empty() || tag.start < copied {
-            continue;
+        let attr = |name: &str| a.iter().find(|x| x.name == name).map(|x| x.value.as_str());
+        let body = script_body(html, tag).0;
+        if attr("src").is_none() && runs(attr("type")) && !body.trim().is_empty() {
+            out.push(body);
         }
-        let name = format!("{stem}.inline-{}.js", files.len() + 1);
-        out.push_str(&html[copied..tag.open_end - 1]);
-        out.push_str(&format!(" src=\"{base}/{name}\">"));
-        copied = close;
-        files.push((name, body.trim().to_string()));
     }
-    out.push_str(&html[copied..]);
-    (out, files)
+    out
 }
 
-/// Reads a zip of a project and makes it ready for the surface `end` (empty: the site itself): picks what to serve,
-/// leaves out what cannot be stored, and adapts the rest to its new address.
+/// An event handler written on a tag (`onclick`).
+fn handler(name: &str) -> bool {
+    name.len() > 4 && name.is_char_boundary(2) && name[..2].eq_ignore_ascii_case("on") && name[2..].bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// What the site's policy must let run on a page of a front end wrapped as it came, as `script-src` sources: the
+/// hash of each script written into it (an import map and data too: the browser asks the same of them), and of each
+/// `on…` attribute's value. The page itself is never changed to fit the policy.
+// ponytail: an attribute's value is hashed as written; one with character references in it (`&quot;`) is hashed
+// otherwise by the browser and does not run. Decode them if wrapped pages turn up with such handlers.
+pub(crate) fn inline_sources(html: &str) -> Vec<String> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    // The browser reads a page's line ends as `\n` before it hashes what it runs.
+    let hash = |code: &str| format!("'sha256-{}'", base64::engine::general_purpose::STANDARD.encode(Sha256::digest(code.replace("\r\n", "\n").replace('\r', "\n"))));
+    let (mut out, mut handlers) = (vec![], false);
+    for tag in tags(html) {
+        let a = attrs(html, &tag);
+        if tag.name == "script" && !a.iter().any(|x| x.name == "src") {
+            out.push(hash(script_body(html, &tag).0));
+        }
+        for x in a.iter().filter(|x| handler(&x.name)) {
+            handlers = true;
+            out.push(hash(&x.value));
+        }
+    }
+    if handlers {
+        out.push("'unsafe-hashes'".into());
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Reads a zip of a project and makes it ready for the surface `end` (empty: the site itself): picks what to serve
+/// and leaves out what cannot be stored. What goes in goes in as it came, byte for byte.
 pub fn prepare(end: &str, bytes: &[u8]) -> Result<Wrapped, String> {
     let bad_zip = |e: zip::result::ZipError| format!("压缩包读不出来：{e}。请上传 zip 格式的压缩包。");
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(bad_zip)?;
@@ -303,7 +332,7 @@ pub fn prepare(end: &str, bytes: &[u8]) -> Result<Wrapped, String> {
             *left.entry(key).or_default() += 1;
             continue;
         };
-        if let Some(why) = why_not(path) {
+        if let Some(why) = why_not(path, &stored(end, path)) {
             skip(path, why);
             continue;
         }
@@ -333,60 +362,37 @@ pub fn prepare(end: &str, bytes: &[u8]) -> Result<Wrapped, String> {
     }
 
     let base = if end.is_empty() { String::new() } else { format!("/{end}") };
-    let (mut paths, mut calls, mut inline, mut raw_pages) = (0usize, 0usize, 0usize, 0usize);
-    // Scripts written into pages become files first, so they are adapted like every other script.
-    let mut lifted = vec![];
-    for (path, html) in texts.iter_mut().filter(|(p, _)| p.ends_with(".html")) {
-        let (page, files) = lift_scripts(path, html, &base);
-        inline += files.len();
-        *html = page;
-        lifted.extend(files);
-    }
-    texts.extend(lifted);
-    let unused = unreached(&texts);
-    texts.retain(|(p, _)| !unused.contains(p));
-    for path in &unused {
-        left.insert(path.clone(), 1);
-    }
-    let names: HashSet<String> = texts.iter().chain(&binaries).map(|(p, _)| p.clone()).collect();
-    if !base.is_empty() {
-        let count = std::cell::Cell::new(0usize);
-        let moves = |url: &str| {
-            let yes = site_path(url) && !under(url, &base);
-            count.set(count.get() + yes as usize);
-            yes
+    // Nothing is changed: what the files ask of a back end, and whether the project routes itself, is only read.
+    let mut unused: Vec<String> = unreached(&texts).into_iter().collect();
+    unused.sort();
+    let (mut calls, mut inline, mut routes) = (0usize, 0usize, false);
+    for (path, text) in &texts {
+        let (parse_as, scripts) = match path.ends_with(".html") {
+            true => (INLINE, inline_scripts(text)),
+            false if is_script(path) => (path.as_str(), vec![text.as_str()]),
+            false => continue,
         };
-        for (path, text) in texts.iter_mut() {
-            match ext(path) {
-                "html" => *text = rebase_html(text, &base, &moves),
-                "css" => *text = rebase_css(text, &base, &moves),
-                _ => {}
-            }
+        inline += if parse_as == INLINE { scripts.len() } else { 0 };
+        for js in scripts {
+            calls += calls_in(parse_as, js);
+            routes |= routes_itself(js);
         }
-        paths += count.get();
     }
-    for (path, js) in texts.iter_mut().filter(|(p, _)| is_script(p)) {
-        *js = rebase_script(path, js, &base, &names, &mut paths, &mut calls);
-    }
-    // A page with another framework's braces is not this server's template.
-    for (_, html) in texts.iter_mut().filter(|(p, html)| p.ends_with(".html") && ["{{", "{%", "{#"].iter().any(|m| html.contains(m))) {
-        *html = format!("{{% raw %}}{html}{{% endraw %}}");
-        raw_pages += 1;
-    }
-    // A project that changes the address by itself draws every address from its home page.
-    let home = texts.iter().find(|(p, _)| p == "index.html").map(|(_, html)| html.clone());
-    let fallback = texts.iter().any(|(p, js)| is_script(p) && routes_itself(js)) && !names.contains(site::FALLBACK) && home.is_some();
-    if let (true, Some(html)) = (fallback, home) {
-        texts.push((site::FALLBACK.to_string(), html));
-    }
+    // A project that changes the address by itself draws every address from its home page (`pages`).
+    let routes_itself = routes && texts.iter().any(|(p, _)| p == "index.html");
 
     let mut files = vec![];
     for (path, content) in texts.into_iter().chain(binaries) {
-        match site::check_file_within(&path, &content, MAX_TEXT) {
-            Ok(()) => files.push((if end.is_empty() { path } else { format!("{end}/{path}") }, content)),
+        // A page is the project's own, never a template of this server's (`site::as_is`): only its path is checked.
+        let at = stored(end, &path);
+        let fits = if path.ends_with(".html") { site::check_path(&at) } else { site::check_file_within(&at, &content, MAX_TEXT) };
+        match fits {
+            Ok(()) => files.push((at, content)),
             Err(e) => skipped.push(json!({ "path": path, "why": e })),
         }
     }
+    // Kept, and handed back on take-out, but not served: such files often hold passwords or keys.
+    let held_back: Vec<String> = unused.iter().map(|p| stored(end, p)).filter(|p| files.iter().any(|(f, _)| f == p)).collect();
     if files.len() > site::MAX_FILES {
         return Err(format!("这个项目有 {} 个文件，一个环境最多 {} 个。", files.len(), site::MAX_FILES));
     }
@@ -400,21 +406,46 @@ pub fn prepare(end: &str, bytes: &[u8]) -> Result<Wrapped, String> {
         notes.push("没放进来的是源码或服务器端的代码：这里运行的是浏览器里的页面和 _fn 下的函数。原来由服务器做的事，用函数和集合在这里重新搭。".into());
     }
     if !unused.is_empty() {
-        notes.push("没有页面用到的脚本、数据和说明文件（比如 server.js、package.json、README.md）也没有放进来。哪个其实是页面要用的（脚本里拼出来的文件名这里看不出），用 write_site_file 把它放进来。".into());
+        notes.push("没有页面用到的脚本、数据和说明文件（unreached 里列的，比如 server.js、config.json、package.json）也原样存进来了，拿出去时会带上，但访客打不开：它们常有密码、密钥。哪个其实是页面要用的（脚本里拼出来的文件名这里看不出），确认里面没有不该公开的东西以后，用 set_site_settings 把它从 held_back 里去掉。".into());
     }
-    if fallback && !base.is_empty() {
-        notes.push("这个项目自己管网址，所以多放了一份首页（200.html）来回答它里面所有找不到文件的地址。".into());
+    if routes_itself && !base.is_empty() {
+        notes.push("这个项目自己管网址：它里面找不到文件的地址都由它的首页（index.html）回答。".into());
     }
     let more = |n: usize| if n > MAX_LISTED { json!(n - MAX_LISTED) } else { Value::Null };
-    let (left_more, skipped_more) = (more(left.len()), more(skipped.len()));
+    let (left_more, skipped_more, unused_more) = (more(left.len()), more(skipped.len()), more(unused.len()));
     let left_out: Vec<Value> = left.into_iter().take(MAX_LISTED).map(|(path, n)| json!({ "path": path, "files": n })).collect();
     skipped.truncate(MAX_LISTED);
+    let unused: Vec<Value> = unused.into_iter().take(MAX_LISTED).map(|p| json!({ "path": p, "public": false })).collect();
     let report = json!({
         "end": end, "path": format!("{base}/"), "root": root, "files": files.len(),
-        "adapted": { "paths": paths, "calls": calls, "inline_scripts": inline, "raw_pages": raw_pages, "fallback": fallback },
+        "found": { "calls": calls, "inline_scripts": inline, "routes_itself": routes_itself },
+        "unreached": unused, "unreached_more": unused_more,
         "left_out": left_out, "left_out_more": left_more, "skipped": skipped, "skipped_more": skipped_more, "notes": notes,
     });
-    Ok(Wrapped { files, report })
+    Ok(Wrapped { files, report, routes_itself, held_back })
+}
+
+/// Records, as drafts like the files, what a wrap brought into `end` (`""`: the site itself): that it holds a front
+/// end as it came (`site::AS_IS`), whose pages are sent as they are and whose own addresses move under its folder
+/// when served there; and which of its files (`wrapped.files`) are held back from visitors (`site::HELD_BACK`).
+pub fn mark(conn: &Connection, actor: &crate::auth::Actor, end: &str, wrapped: &Wrapped, note: &str) -> Result<(), String> {
+    let save = |key: &str, doc: &Value| crate::changes::save_draft(conn, actor, &crate::changes::Target::Setting(key.into()), doc, note);
+    let now = crate::changes::setting(conn, site::AS_IS, true);
+    let mut all = if now.is_object() { now.clone() } else { json!({}) };
+    all[end] = json!({ "routes_itself": wrapped.routes_itself });
+    if all != now {
+        save(site::AS_IS, &all)?;
+    }
+    // What this wrap brings decides afresh about its own files; the rest of the list stays.
+    let now = crate::changes::setting(conn, site::HELD_BACK, true);
+    let mut held: Vec<String> = now.as_array().into_iter().flatten().filter_map(Value::as_str).filter(|p| !wrapped.files.iter().any(|(f, _)| f == p)).map(String::from).collect();
+    held.extend(wrapped.held_back.iter().cloned());
+    held.sort();
+    let held = json!(held);
+    if held != now && !(now.is_null() && held == json!([])) {
+        save(site::HELD_BACK, &held)?;
+    }
+    Ok(())
 }
 
 // ---- does it fit ----
@@ -517,6 +548,9 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
     let folder = if end.is_empty() { String::new() } else { format!("{end}/") };
     let mut mine: Vec<&String> = all.iter().filter(|p| if end.is_empty() { crate::ends::of(&ends, p).is_none() } else { p.starts_with(&folder) }).collect();
     mine.sort();
+    // A front end wrapped as it came: its pages run what they write into themselves, and the addresses it names of
+    // its own files are its folder's wherever it is served (`pages`).
+    let wrapped = site::as_is(conn, Mode::Preview, &folder);
 
     // Whether something in the drafts answers an address: a file, a page, a function, the environment's own routes.
     // The system's back end, drafted: a route there answers the address the front end calls, as it calls it.
@@ -527,6 +561,7 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
         ["api/v1/", "uploads/", "account/", "_hc/"].iter().any(|p| rel.starts_with(p))
             || all.contains(rel)
             || candidates(rel).iter().any(|c| all.contains(c))
+            || (wrapped.is_some() && candidates(rel).iter().any(|c| all.contains(&format!("{folder}{c}"))))
             || crate::func::file_of(conn, Mode::Preview, path).is_some()
             || ["GET", "POST", "PUT", "PATCH", "DELETE"].iter().any(|m| routed(path, m))
             // A client's base (`axios.create({ baseURL: "/api" })`): the routes below it answer what it asks.
@@ -548,6 +583,8 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
     }
     if all.contains(&format!("{folder}{}", site::FALLBACK)) {
         notes.push("这个端自己管网址：它里面找不到文件的地址都由它的 200.html 回答。".into());
+    } else if wrapped.as_ref().is_some_and(|(_, w)| w["routes_itself"] == true) {
+        notes.push("这个端自己管网址：它里面找不到文件的地址都由它的首页（index.html）回答。".into());
     }
     let missing_fix = || "把这个文件放进来（重新打包时带上，或用 write_site_file 写），或者改掉这处引用。".to_string();
 
@@ -564,8 +601,8 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
                 continue;
             }
             // A folder's `index.html` answers at the folder; `reindex.html` is a page of its own.
-            let folder = path.strip_suffix("index.html").filter(|d| d.is_empty() || d.ends_with('/'));
-            let url = format!("/{}", folder.or(path.strip_suffix(".html")).unwrap_or(path));
+            let dir = path.strip_suffix("index.html").filter(|d| d.is_empty() || d.ends_with('/'));
+            let url = format!("/{}", dir.or(path.strip_suffix(".html")).unwrap_or(path));
             let (status, body) = crate::pages::draft(app, sys, conn, &url);
             let html = String::from_utf8_lossy(&body).into_owned();
             let seen = crate::check::inspect(app, sys, conn, &url, status, &html);
@@ -579,7 +616,19 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
             for f in seen["missing_files"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                 p.add("missing_file", path, f, format!("页面引用的文件不存在：{f}"), missing_fix());
             }
-            page_source(&mut p, path, &html, &allowed);
+            page_source(&mut p, path, &html, &allowed, wrapped.is_some());
+            // What it writes into itself is read like its script files.
+            if wrapped.is_some() {
+                let own = site::file(conn, Mode::Preview, path)?.unwrap_or_default();
+                for js in inline_scripts(&own) {
+                    if routes_itself(js) {
+                        router.get_or_insert(path);
+                    }
+                    let strings = literals(INLINE, js);
+                    knows_base |= !end.is_empty() && strings.all.iter().any(|(_, text)| text.trim_end_matches('/') == format!("/{end}"));
+                    script(&mut p, path, js, &strings, &folder, &fn_hint, &answers, &mapped, &allowed, &all, &missing_fix);
+                }
+            }
             forms(&mut p, path, &html, &fn_hint, &answers, &|at: &str| {
                 let rel = at.trim_start_matches('/');
                 ["api/v1/", "account/"].iter().any(|p| rel.starts_with(p)) || crate::func::file_of(conn, Mode::Preview, at).is_some() || routed(at, "POST")
@@ -597,17 +646,24 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
             script(&mut p, path, &js, &strings, &folder, &fn_hint, &answers, &mapped, &allowed, &all, &missing_fix);
         }
     }
-    if let (Some(file), false, false) = (router, knows_base, end.is_empty()) {
+    // On its own domain (surfaces on subdomains) it lives at the root it was built for.
+    if let (Some(file), false, false, false) = (router, knows_base, end.is_empty(), crate::ends::on_subdomains(app)) {
         p.add(
             "base",
             file,
             &format!("/{end}/"),
             format!("这个项目自己管网址，却不知道自己住在 /{end}/ 下：打开它会是空白，或者它自己的“找不到页面”。"),
-            format!("这里改不了。请用户重新构建，把起点设成 /{end}/（Vite 的 base 写 '/{end}/'，React Router 的 basename 写 '/{end}'，Vue Router 用 createWebHistory('/{end}/')），再包一次；或者把它包成网站本身（end 留空）。"),
+            format!("前端不改。让每个端用自己的域名（设置 → 网址：每个端一个子域名），它就在自己域名的根上，不再住在 /{end}/ 下；或者把它包成网站本身（end 留空）。"),
         );
     }
     if pages > MAX_PAGES {
         notes.push(format!("这个端有 {pages} 个页面，只检查了前 {MAX_PAGES} 个。"));
+    }
+    // Kept, but not served until taken off `held_back`.
+    let held = crate::changes::setting(conn, site::HELD_BACK, true);
+    let unreached: Vec<Value> = held.as_array().into_iter().flatten().filter_map(Value::as_str).filter(|h| mine.iter().any(|m| m == h)).take(MAX_LISTED).map(|h| json!({ "path": h, "public": false })).collect();
+    if !unreached.is_empty() {
+        notes.push("unreached 里的文件存着、拿出去时会带上，但访客打不开（held_back）。哪个其实是页面要用的，确认里面没有密码、密钥以后，用 set_site_settings 把它从 held_back 里去掉。".into());
     }
     let more = p.list.len().saturating_sub(MAX_PROBLEMS);
     let ok = p.list.is_empty();
@@ -615,7 +671,7 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
     p.unsure.truncate(MAX_LISTED);
     Ok(json!({
         "end": end, "ok": ok, "pages": pages.min(MAX_PAGES), "files": mine.len(), "problems": p.list,
-        "more": if more > 0 { json!(more) } else { Value::Null }, "unsure": p.unsure, "notes": notes,
+        "more": if more > 0 { json!(more) } else { Value::Null }, "unsure": p.unsure, "unreached": unreached, "notes": notes,
         // How ready the surface is for its members' assistant, as the drafts stand. Never a problem: a surface
         // need not have one.
         "assistant": crate::assistant::tools::ready(conn, end, Mode::Preview),
@@ -623,27 +679,28 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
     }))
 }
 
-/// What a rendered page asks of the browser that the site's policy will not do, each with what to do about it:
-/// for `check_page`, which looks at one page.
-pub(crate) fn policy(html: &str, allowed: &[String]) -> Vec<Value> {
+/// What a rendered page (at `url`, drafted) asks of the browser that the site's policy will not do, each with what
+/// to do about it: for `check_page`, which looks at one page.
+pub(crate) fn policy(conn: &Connection, url: &str, html: &str, allowed: &[String]) -> Vec<Value> {
     let mut p = Problems { list: vec![], unsure: vec![], seen: HashSet::new() };
-    page_source(&mut p, "", html, allowed);
+    page_source(&mut p, "", html, allowed, site::as_is(conn, Mode::Preview, url.trim_start_matches('/')).is_some());
     p.list
 }
 
-/// What a page as rendered asks of the browser that the site's policy will not do.
-fn page_source(p: &mut Problems, file: &str, html: &str, allowed: &[String]) {
+/// What a page as rendered asks of the browser that the site's policy will not do. A page of a front end wrapped
+/// as it came (`as_is`) runs the scripts and handlers it writes into itself, and its own `<base>`.
+fn page_source(p: &mut Problems, file: &str, html: &str, allowed: &[String], as_is: bool) {
     let mut handlers: Vec<String> = vec![];
     for tag in tags(html) {
         let a = attrs(html, &tag);
         let attr = |name: &str| a.iter().find(|x| x.name.eq_ignore_ascii_case(name)).map(|x| x.value.as_str());
-        handlers.extend(a.iter().filter(|x| x.name.len() > 4 && x.name.is_char_boundary(2) && x.name[..2].eq_ignore_ascii_case("on") && x.name[2..].bytes().all(|b| b.is_ascii_alphabetic())).map(|x| x.name.to_ascii_lowercase()));
+        handlers.extend(a.iter().filter(|x| !as_is && handler(&x.name)).map(|x| x.name.to_ascii_lowercase()));
         let far = |name: &str| attr(name).and_then(outside);
         match tag.name.as_str() {
             "script" => match far("src") {
                 Some(origin) if !allowed.contains(&origin) => outside_script(p, file, &origin),
                 Some(_) => {}
-                None if attr("src").is_none() && runs(attr("type")) && !script_body(html, &tag).0.trim().is_empty() => {
+                None if !as_is && attr("src").is_none() && runs(attr("type")) && !script_body(html, &tag).0.trim().is_empty() => {
                     p.add("inline_script", file, "<script>", "页面里直接写着脚本：这里的页面不运行写在页面里的脚本。".into(), "把脚本移到一个 .js 文件里，用 <script src=\"…\"> 引用它。".into());
                 }
                 None => {}
@@ -663,7 +720,7 @@ fn page_source(p: &mut Problems, file: &str, html: &str, allowed: &[String]) {
                     p.add("outside_media", file, &origin, format!("音视频来自别的网站 {origin}：这里的页面只播放本环境里的文件。"), "把文件放进这个端（mp4、webm，一个最多 5 MB），或者改成一个指向它的链接，并告诉用户。".into());
                 }
             }
-            "base" => p.add("base_tag", file, "<base>", "页面用了 <base>：这里不认它，相对地址会按页面自己的网址算。".into(), "删掉 <base>，把页面里的相对地址写成以 / 开头的完整路径。".into()),
+            "base" if !as_is => p.add("base_tag", file, "<base>", "页面用了 <base>：这里不认它，相对地址会按页面自己的网址算。".into(), "删掉 <base>，把页面里的相对地址写成以 / 开头的完整路径。".into()),
             _ => {}
         }
     }
@@ -859,6 +916,27 @@ fn method_of(before: &str, after: &str) -> (String, &'static str) {
     ("GET".into(), "guess")
 }
 
+/// What a script asks of a back end: (method, address, how, the code around it, whether the method is sure).
+fn asks_of(path: &str, text: &str) -> Vec<(String, String, &'static str, String, &'static str)> {
+    let mut out = vec![];
+    for (at, lit) in literals(path, text).all {
+        let address = lit.split('#').next().unwrap_or_default();
+        if address.is_empty() || at == 0 || already_here(address) || names_a_file(address.split('?').next().unwrap_or_default()) {
+            continue;
+        }
+        let local = address.starts_with('/') || address.starts_with("./") || address.starts_with("../");
+        let before = &text[..at - 1];
+        if !local || !(called(before) || strong_call(before, address)) {
+            continue;
+        }
+        let b = before.trim_end();
+        let by = if b.ends_with("EventSource(") { "stream" } else if b.ends_with("WebSocket(") { "socket" } else if b.ends_with("fetch(") { "fetch" } else { "client" };
+        let (method, sure) = method_of(before, &text[at..]);
+        out.push((method, address.to_string(), by, around(text, at, address.len()).to_string(), sure));
+    }
+    out
+}
+
 /// Everything the front end of a system (one 端, or every 端 when `end` is empty) asks of a back end, read from its
 /// drafted files: what its scripts fetch or post, what its forms send, what it streams. For the AI to grow the
 /// back end at exactly those addresses. Writes nothing.
@@ -882,22 +960,17 @@ pub fn read_front_end(conn: &Connection, end: &str) -> Result<Value, String> {
     };
     for path in paths.iter().filter(|p| p.starts_with(&folder) && !p.starts_with(crate::appdata::SERVER) && !crate::func::is_fn_path(p)) {
         let Some(text) = crate::site::file(conn, Mode::Preview, path)? else { continue };
-        if crate::site::is_script(path) {
-            for (at, lit) in literals(path, &text).all {
-                let address = lit.split('#').next().unwrap_or_default();
-                if address.is_empty() || at == 0 || already_here(address) || names_a_file(address.split('?').next().unwrap_or_default()) {
-                    continue;
-                }
-                let local = address.starts_with('/') || address.starts_with("./") || address.starts_with("../");
-                if !local || !(called(&text[..at - 1]) || strong_call(&text[..at - 1], address)) {
-                    continue;
-                }
-                let before = &text[..at - 1];
-                let by = if before.trim_end().ends_with("EventSource(") { "stream" } else if before.trim_end().ends_with("WebSocket(") { "socket" } else if before.trim_end().ends_with("fetch(") { "fetch" } else { "client" };
-                let (method, sure) = method_of(before, &text[at..]);
-                add(method, address.to_string(), by, path, around(&text, at, address.len()).to_string(), sure);
+        if is_script(path) {
+            for (method, address, by, near, sure) in asks_of(path, &text) {
+                add(method, address, by, path, near, sure);
             }
         } else if path.ends_with(".html") {
+            // The scripts it writes into itself (a page wrapped as it came runs them).
+            for js in inline_scripts(&text) {
+                for (method, address, by, near, sure) in asks_of(INLINE, js) {
+                    add(method, address, by, path, near, sure);
+                }
+            }
             let lower = text.to_ascii_lowercase();
             let mut from = 0;
             while let Some(i) = lower[from..].find("<form") {

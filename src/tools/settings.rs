@@ -311,6 +311,9 @@ pub(super) struct SetSiteSettings {
     /// Template text per language, for `{{ "<text in the default language>"|t }}`: {"en": {"<that text>": "About us"}, "ja": {…}}. null to clear.
     #[serde(default, deserialize_with = "present")]
     pub(super) strings: Option<Option<Value>>,
+    /// Site files kept but never served, like ["shop/config.json"]; null for none. Leave out to keep it.
+    #[serde(default, deserialize_with = "present")]
+    pub(super) held_back: Option<Option<Value>>,
     pub(super) note: String,
 }
 
@@ -321,7 +324,7 @@ pub(super) fn get_site_settings(conn: &Connection) -> Result<Value, String> {
         Ok(json!({ "value": changes::setting(conn, k, true), "status": changes::target_status(conn, &target)? }))
     };
     Ok(json!({ "name": get("site_name")?, "languages": get("languages")?, "strings": get("strings")?,
-        "import_map": get("import_map")?, "script_origins": get("script_origins")? }))
+        "import_map": get("import_map")?, "script_origins": get("script_origins")?, "held_back": get(crate::site::HELD_BACK)? }))
 }
 
 pub(super) fn set_site_settings(conn: &Connection, actor: &Actor, a: SetSiteSettings) -> Result<Value, String> {
@@ -383,6 +386,23 @@ pub(super) fn set_site_settings(conn: &Connection, actor: &Actor, a: SetSiteSett
                 writes.push(("script_origins", Some(json!(list).to_string())));
             }
             _ => return Err("script_origins 要是一组网址，比如 [\"https://esm.sh\"]。".into()),
+        }
+    }
+    if let Some(h) = a.held_back {
+        match h.unwrap_or(Value::Null) {
+            Value::Null => writes.push((crate::site::HELD_BACK, None)),
+            Value::Array(items) => {
+                let mut list = vec![];
+                for p in items {
+                    let s = p.as_str().unwrap_or_default().trim().trim_start_matches('/');
+                    crate::site::check_path(s)?;
+                    list.push(s.to_string());
+                }
+                list.sort();
+                list.dedup();
+                writes.push((crate::site::HELD_BACK, Some(json!(list).to_string())));
+            }
+            _ => return Err("held_back 要是一组站点文件路径，比如 [\"shop/config.json\"]。".into()),
         }
     }
     // Drafts like everything else: the live site changes only when a person publishes.

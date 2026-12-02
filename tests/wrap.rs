@@ -1,5 +1,6 @@
-//! Wrapping: a project that already exists is brought into a surface whole, adapted on the way in, and the
-//! environment says by itself whether it fits (`check_end`).
+//! Wrapping: a project that already exists is brought into a surface whole, every file as it came, and the
+//! environment says by itself whether it fits (`check_end`). What it needs of the place it lives in is done when
+//! it is served, never to what is stored.
 
 mod common;
 
@@ -41,9 +42,26 @@ fn has_file(app: &Shared, path: &str) -> bool {
 }
 
 async fn status_and_text(app: &Shared, path: &str) -> (StatusCode, String) {
-    let resp = cms_harness::api::router(app.clone()).oneshot(Request::get(path).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+    let (status, _, body) = served(app, None, path).await;
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// A live answer at `path`, on `host` when given: status, policy, body.
+async fn served(app: &Shared, host: Option<&str>, path: &str) -> (StatusCode, String, Vec<u8>) {
+    let mut req = Request::get(path);
+    if let Some(h) = host {
+        req = req.header(header::HOST, h);
+    }
+    let resp = cms_harness::api::router(app.clone()).oneshot(req.body(axum::body::Body::empty()).unwrap()).await.unwrap();
     let status = resp.status();
-    (status, String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned())
+    let csp = resp.headers().get(header::CONTENT_SECURITY_POLICY).map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+    (status, csp, resp.into_body().collect().await.unwrap().to_bytes().to_vec())
+}
+
+/// How a browser names one inline script in a policy.
+fn sha(code: &str) -> String {
+    use sha2::Digest;
+    format!("'sha256-{}'", base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(code.as_bytes())))
 }
 
 /// The problems of a check, as (kind, what it says).
@@ -78,33 +96,79 @@ fn a_project_goes_into_its_own_end_as_drafts() {
     assert_eq!(out["check"]["ok"], true, "a project that needs nothing passes at once: {out}");
 }
 
-#[test]
-fn paths_written_from_the_root_are_moved_under_the_end() {
+#[tokio::test]
+async fn paths_written_from_the_root_find_the_ends_own_files_when_served_and_are_never_rewritten() {
     let app = app();
-    let out = wrap(&app, "shop", Some("商店"), &[
-        ("index.html", b"<link rel=\"stylesheet\" href=\"/assets/app.css\"><a href=\"/about\">About</a><a href=\"/shop/cart\">Cart</a><img src=\"https://img.example.com/a.png\" alt=\"\"><script type=\"module\" src=\"/assets/app.js\"></script>"),
-        ("about.html", b"<h1>About</h1>"),
-        ("cart.html", b"<h1>Cart</h1>"),
-        ("assets/app.css", b"body { background: url(/assets/bg.png) } .a { background: url(bg.png) }"),
-        ("assets/app.js", b"const logo=\"/assets/logo.png\",api='/api/items',route=\"/about\",far=\"https://x.example.com/assets/logo.png\";"),
-        ("assets/bg.png", PNG),
-        ("assets/logo.png", PNG),
+    let index: &[u8] = b"<link rel=\"stylesheet\" href=\"/assets/app.css\"><a href=\"/about\">About</a><a href=\"/shop/cart\">Cart</a><a href=\"/contact\">Site</a><img src=\"https://img.example.com/a.png\" alt=\"\"><script type=\"module\" src=\"/assets/app.js\"></script>";
+    let css: &[u8] = b"body { background: url(/assets/bg.png) } .a { background: url(bg.png) }";
+    let js: &[u8] = b"const logo=\"/assets/logo.png\",api='/api/items',route=\"/about\",far=\"https://x.example.com/assets/logo.png\";";
+    wrap(&app, "shop", Some("商店"), &[
+        ("index.html", index), ("about.html", b"<h1>About</h1>"), ("cart.html", b"<h1>Cart</h1>"),
+        ("assets/app.css", css), ("assets/app.js", js), ("assets/bg.png", PNG), ("assets/logo.png", PNG),
     ]);
-    let html = src(&app, "shop/index.html");
+    // Stored as it came.
+    assert_eq!(src(&app, "shop/index.html").as_bytes(), index);
+    assert_eq!(src(&app, "shop/assets/app.css").as_bytes(), css);
+    assert_eq!(src(&app, "shop/assets/app.js").as_bytes(), js);
+    publish_all(&app);
+
+    // Under /shop/ on the shared address, its own files are found where it names them.
+    let (_, html) = status_and_text(&app, "/shop/").await;
     assert!(html.contains("href=\"/shop/assets/app.css\"") && html.contains("src=\"/shop/assets/app.js\""), "{html}");
     assert!(html.contains("href=\"/shop/about\""), "a link to the project's own page: {html}");
     assert!(html.contains("href=\"/shop/cart\"") && !html.contains("/shop/shop/"), "a path already under the 端 stays: {html}");
+    assert!(html.contains("href=\"/contact\""), "what the 端 does not have is the site's: {html}");
     assert!(html.contains("https://img.example.com/a.png"), "{html}");
-
-    let css = src(&app, "shop/assets/app.css");
+    let (_, css) = status_and_text(&app, "/shop/assets/app.css").await;
     assert!(css.contains("url(/shop/assets/bg.png)") && css.contains("url(bg.png)"), "{css}");
-
-    let js = src(&app, "shop/assets/app.js");
-    assert!(js.contains("logo=\"/shop/assets/logo.png\""), "a string that is exactly one of the project's files: {js}");
+    let (_, js) = status_and_text(&app, "/shop/assets/app.js").await;
+    assert!(js.contains("logo=\"/shop/assets/logo.png\""), "a string that is exactly one of its files: {js}");
     assert!(js.contains("api='/api/items'") && js.contains("route=\"/about\"") && js.contains("\"https://x.example.com/assets/logo.png\""), "anything else is left alone: {js}");
-    assert!(out["adapted"]["paths"].as_i64().unwrap() >= 5, "{out}");
+    // Still nothing changed in what is stored.
+    assert_eq!(src(&app, "shop/index.html").as_bytes(), index);
 }
 
+#[tokio::test]
+async fn on_its_own_domain_a_wrapped_end_is_served_exactly_as_it_came() {
+    let app = app_at("https://example.com");
+    let index: &[u8] = b"<!doctype html><link rel=\"stylesheet\" href=\"/assets/app.css\"><h1>Shop</h1><script>window.go = 1</script><script src=\"/assets/app.js\"></script>";
+    let css: &[u8] = b"body { background: url(/assets/bg.png) }";
+    let js: &[u8] = b"const logo = \"/assets/bg.png\";";
+    wrap(&app, "shop", Some("商店"), &[("index.html", index), ("assets/app.css", css), ("assets/app.js", js), ("assets/bg.png", PNG)]);
+    publish_all(&app);
+    let _ = app.env_end_subdomains.set(true);
+    let host = Some("shop.example.com");
+    let (status, csp, body) = served(&app, host, "/").await;
+    assert_eq!((status, body.as_slice()), (StatusCode::OK, index), "{}", String::from_utf8_lossy(&body));
+    assert!(csp.contains(&sha("window.go = 1")), "{csp}");
+    assert_eq!(served(&app, host, "/assets/app.css").await.2, css);
+    assert_eq!(served(&app, host, "/assets/app.js").await.2, js);
+    assert_eq!(served(&app, host, "/assets/bg.png").await.2, PNG);
+}
+
+#[tokio::test]
+async fn a_wrapped_site_comes_back_byte_for_byte_through_take_out() {
+    let app = app();
+    let files: &[(&str, &[u8])] = &[
+        ("index.html", b"<!doctype html>\r\n<html><head><link rel=\"stylesheet\" href=\"/css/site.css\"></head><body onload=\"start()\"><div id=\"app\">{{ msg | money }} {% if %}</div>\r\n<script>function start() { document.title = 'ok' }</script><script src=\"/js/app.js\"></script></body></html>\n"),
+        ("about.html", b"<h1>About</h1>\n\n"),
+        ("css/site.css", b"h1 { color: teal }\n"),
+        ("js/app.js", b"fetch('/api/items').then(r => r.json());\n"),
+        ("logo.png", PNG),
+    ];
+    wrap(&app, "", None, files);
+    for (path, bytes) in files.iter().filter(|(p, _)| !p.ends_with(".png")) {
+        assert_eq!(src(&app, path).as_bytes(), *bytes, "{path} is stored as it came");
+    }
+    publish_all(&app);
+    let dir = std::env::temp_dir().join(format!("hc-wrap-take-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    for (path, bytes) in files {
+        assert_eq!(std::fs::read(dir.join("site").join(path)).unwrap_or_default(), *bytes, "{path} comes back as it went in");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
 #[test]
 fn the_built_output_goes_in_and_the_rest_is_reported() {
     let app = app();
@@ -131,7 +195,7 @@ fn the_built_output_goes_in_and_the_rest_is_reported() {
 }
 
 #[tokio::test]
-async fn server_code_beside_the_pages_stays_out_and_is_named() {
+async fn files_no_page_reaches_are_kept_but_held_back_until_made_public() {
     let app = app();
     let out = wrap(&app, "studio", Some("工作室"), &[
         ("studio/index.html", b"<h1>Studio</h1><script src=\"app.js\"></script>"),
@@ -143,17 +207,38 @@ async fn server_code_beside_the_pages_stays_out_and_is_named() {
         ("studio/routes/contact.js", b"module.exports = (req, res) => res.json({ ok: true })"),
         ("studio/config.json", b"{\"db_password\": \"x\"}"),
         ("studio/package.json", b"{\"main\": \"server.js\", \"dependencies\": {\"express\": \"4\"}}"),
-        ("studio/README.md", b"Run it with node server.js"),
     ]);
-    for kept in ["studio/index.html", "studio/app.js", "studio/lib/util.js", "studio/data/work.json"] {
-        assert!(has_file(&app, kept), "{kept} is what the pages use: {out}");
+    for kept in ["index.html", "app.js", "lib/util.js", "data/work.json", "server.js", "api/contact.js", "routes/contact.js", "config.json", "package.json"] {
+        assert!(has_file(&app, &format!("studio/{kept}")), "{kept} goes in as it came: {out}");
     }
-    let left = format!("{}{}", out["left_out"], out["skipped"]);
-    for gone in ["server.js", "api/contact.js", "routes/contact.js", "config.json", "package.json", "README.md"] {
-        assert!(!has_file(&app, &format!("studio/{gone}")), "{gone} is not for browsers: {out}");
-        assert!(left.contains(gone), "{gone} is named: {left}");
+    assert_eq!(src(&app, "studio/config.json"), "{\"db_password\": \"x\"}", "kept as it came");
+    let unreached = out["unreached"].to_string();
+    for named in ["server.js", "api/contact.js", "routes/contact.js", "config.json", "package.json"] {
+        assert!(unreached.contains(named), "{named} is named as reached by no page: {unreached}");
     }
+    for used in ["\"app.js\"", "lib/util.js", "data/work.json"] {
+        assert!(!unreached.contains(used), "{used} is what the pages use: {unreached}");
+    }
+    assert!(out["unreached"].as_array().unwrap().iter().all(|u| u["public"] == false), "{unreached}");
+    assert!(out["check"]["unreached"].to_string().contains("studio/config.json"), "the check lists them too: {out}");
     publish_all(&app);
+
+    // A take-out hands them back all the same.
+    let kept = cms_harness::site::held_back_files(&app.site().conn(), cms_harness::site::Mode::Live).unwrap();
+    assert!(kept.iter().any(|(p, b)| p == "studio/config.json" && b.as_slice() == b"{\"db_password\": \"x\"}"), "{kept:?}");
+    assert!(!kept.iter().any(|(p, _)| p == "studio/app.js"));
+    // Visitors get the files the pages use, and nothing of what no page reaches.
+    assert_eq!(status_and_text(&app, "/studio/data/work.json").await.0, StatusCode::OK);
+    for held in ["config.json", "server.js", "package.json", "api/contact.js"] {
+        assert_eq!(status_and_text(&app, &format!("/studio/{held}")).await.0, StatusCode::NOT_FOUND, "{held}");
+    }
+    // Made public on purpose (a file a script names in pieces, say): served from then on.
+    let held = ok(&app, &reader(), "get_site_settings", json!({}))["held_back"]["value"].clone();
+    let rest: Vec<Value> = held.as_array().unwrap().iter().filter(|p| *p != "studio/config.json").cloned().collect();
+    ok(&app, &builder(), "set_site_settings", json!({ "held_back": rest, "note": "页面要用" }));
+    publish_all(&app);
+    let (status, body) = status_and_text(&app, "/studio/config.json").await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "{\"db_password\": \"x\"}"));
     assert_eq!(status_and_text(&app, "/studio/server.js").await.0, StatusCode::NOT_FOUND);
 }
 
@@ -197,29 +282,41 @@ fn what_cannot_go_in_is_left_out_and_named_instead_of_refusing_the_project() {
 #[tokio::test]
 async fn a_page_with_curly_braces_of_its_own_is_served_as_it_is() {
     let app = app();
-    let out = wrap(&app, "shop", Some("商店"), &[("index.html", b"<div id=\"app\">{{ message }} {% if x %}</div>")]);
-    assert_eq!(out["adapted"]["raw_pages"], 1, "{out}");
+    let page: &[u8] = b"<div id=\"app\">{{ message }} {% if x %} {{ a ? b : c }} {{ n | money }}</div>";
+    let out = wrap(&app, "shop", Some("商店"), &[("index.html", page)]);
+    assert_eq!(out["check"]["ok"], true, "{out}");
+    assert_eq!(src(&app, "shop/index.html").as_bytes(), page);
     publish_all(&app);
-    let (status, page) = status_and_text(&app, "/shop/").await;
-    assert_eq!(status, StatusCode::OK, "{page}");
-    assert!(page.contains("{{ message }} {% if x %}"), "another framework's braces are not this server's template: {page}");
+    let (status, served) = status_and_text(&app, "/shop/").await;
+    assert_eq!(status, StatusCode::OK, "{served}");
+    assert_eq!(served.as_bytes(), page, "another framework's braces are not this server's template");
 }
 
-#[test]
-fn inline_scripts_move_into_files_because_the_site_never_runs_inline_script() {
+#[tokio::test]
+async fn inline_scripts_stay_in_the_page_and_the_policy_lets_exactly_them_run() {
     let app = app();
-    let out = wrap(&app, "shop", Some("商店"), &[(
-        "index.html",
-        b"<h1>hi</h1><script>window.started = 1</script><script type=\"application/ld+json\">{\"a\":1}</script><script type=\"module\">import './a.js'</script><script src=\"a.js\"></script>",
-    ), ("a.js", b"export {}")]);
-    let html = src(&app, "shop/index.html");
-    assert!(!html.contains("window.started"), "{html}");
-    assert!(html.contains("<script src=\"/shop/index.inline-1.js\"></script>"), "{html}");
-    assert!(html.contains("<script type=\"module\" src=\"/shop/index.inline-2.js\"></script>"), "{html}");
-    assert!(html.contains("<script type=\"application/ld+json\">{\"a\":1}</script>"), "data is not script: {html}");
-    assert_eq!(src(&app, "shop/index.inline-1.js"), "window.started = 1");
-    assert_eq!(out["adapted"]["inline_scripts"], 2, "{out}");
-    assert_eq!(out["check"]["ok"], true, "{out}");
+    let page: &[u8] = b"<base href=\"/\"><h1>hi</h1><button onclick=\"go()\">Go</button><script>window.started = 1</script><script type=\"application/ld+json\">{\"a\":1}</script><script type=\"module\">import './a.js'</script><script src=\"a.js\"></script>";
+    let out = wrap(&app, "shop", Some("商店"), &[("index.html", page), ("a.js", b"export {}")]);
+    assert_eq!(src(&app, "shop/index.html").as_bytes(), page, "the page is not changed");
+    assert!(!has_file(&app, "shop/index.inline-1.js"));
+    assert_eq!(out["found"]["inline_scripts"], 2, "{out}");
+    assert_eq!(out["check"]["ok"], true, "what it writes into itself runs: {out}");
+    // A page of the site's own, with a script in it, is held to the policy as before.
+    ok(&app, &builder(), "write_site_file", json!({ "path": "plain.html", "content": "<script>window.mine = 1</script>", "note": "x" }));
+    publish_all(&app);
+
+    let (status, csp, body) = served(&app, None, "/shop/").await;
+    assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8(body).unwrap();
+    assert!(body.contains("<script>window.started = 1</script>"), "{body}");
+    for allowed in [sha("window.started = 1"), sha("import './a.js'"), sha("go()"), "'unsafe-hashes'".into()] {
+        assert!(csp.contains(&allowed), "{allowed} in {csp}");
+    }
+    assert!(csp.contains("base-uri 'self'") && !csp.contains(&sha("window.mine = 1")), "{csp}");
+    let (_, csp, _) = served(&app, None, "/plain").await;
+    assert!(!csp.contains("sha256") && !csp.contains("unsafe-hashes") && csp.contains("base-uri 'none'"), "only the wrapped 端's pages: {csp}");
+    let check = ok(&app, &reader(), "check_page", json!({ "path": "/plain" }));
+    assert!(check["will_not_work"].to_string().contains("inline_script"), "{check}");
 }
 
 #[tokio::test]
@@ -229,11 +326,12 @@ async fn a_project_that_routes_itself_answers_every_address_with_its_home_page()
         ("index.html", b"<div id=\"root\"></div><script type=\"module\" src=\"/assets/app.js\"></script>"),
         ("assets/app.js", b"window.history.pushState({}, '', '/orders/12')"),
     ]);
-    assert_eq!(out["adapted"]["fallback"], true, "{out}");
+    assert_eq!(out["found"]["routes_itself"], true, "{out}");
+    assert!(!has_file(&app, "shop/200.html"), "no page is added to it");
     publish_all(&app);
     let (status, page) = status_and_text(&app, "/shop/orders/12").await;
     assert_eq!(status, StatusCode::OK);
-    assert!(page.contains("id=\"root\""), "{page}");
+    assert!(page.contains("id=\"root\"") && page.contains("src=\"/shop/assets/app.js\""), "{page}");
     assert_eq!(status_and_text(&app, "/shop/assets/missing.js").await.0, StatusCode::NOT_FOUND, "a file that is not there is still not there");
     assert_eq!(status_and_text(&app, "/elsewhere/orders").await.0, StatusCode::NOT_FOUND, "only inside the 端");
 }
@@ -264,7 +362,7 @@ fn a_new_end_needs_a_title_and_the_site_itself_takes_a_project_as_it_is() {
     assert!(!has_file(&app, "shop/index.html"), "nothing is written when the 端 cannot be made");
 
     let out = wrap(&app, "", None, &[("index.html", b"<link rel=\"stylesheet\" href=\"/assets/app.css\">"), ("assets/app.css", b"h1{}")]);
-    assert_eq!((out["path"].as_str(), out["adapted"]["paths"].as_i64()), (Some("/"), Some(0)), "{out}");
+    assert_eq!(out["path"].as_str(), Some("/"), "{out}");
     assert!(src(&app, "index.html").contains("href=\"/assets/app.css\""));
 
     let e = err(&app, &reader(), "wrap_project", args("docs", Some("文档"), &[("index.html", b"<h1>hi</h1>")]));
@@ -314,11 +412,11 @@ axios.post(\"https://api.example.com/users\", {});\n"),
     assert!(has(check, "outside_script", "https://cdn.example.com"), "{check}");
     assert!(has(check, "outside_style", "https://fonts.example.com"), "{check}");
     assert!(has(check, "outside_frame", "https://video.example.com"), "{check}");
-    assert!(has(check, "missing_file", "/shop/assets/missing.png"), "{check}");
+    assert!(has(check, "missing_file", "/assets/missing.png"), "{check}");
     assert!(has(check, "missing_file", "/shop/assets/gone.svg") || has(check, "missing_file", "/assets/gone.svg"), "{check}");
     assert!(has(check, "missing_file", "nope.png"), "{check}");
-    assert!(has(check, "broken_link", "/shop/nowhere.html"), "{check}");
-    assert!(has(check, "inline_handler", "onclick"), "{check}");
+    assert!(has(check, "broken_link", "/nowhere.html"), "{check}");
+    assert!(!has(check, "inline_handler", "onclick"), "a wrapped page runs its own handlers: {check}");
     assert!(has(check, "backend", "/api/orders"), "{check}");
     assert!(has(check, "outside_call", "https://api.example.com"), "{check}");
     assert!(has(check, "bare_import", "react"), "{check}");
@@ -383,7 +481,8 @@ fetch(\"/data/list.json\");\n";
     // The front end stays as it is: the back end grows to fit it.
     assert!(now.contains("fetch(\"/api/todos\")") && now.contains("fetch(`/api/todos/${id}/toggle`") && now.contains("baseURL: \"/api\""), "{now}");
     assert!(now.contains("fetch(\"/api/v1/content/news\")"), "the environment's own API is already here: {now}");
-    assert!(now.contains("fetch(\"/shop/data/list.json\")"), "a file is a file: {now}");
+    assert_eq!(now, js, "nothing in it is changed");
+    assert_eq!(out["found"]["calls"], 3, "{out}");
 
     // The check asks for a route in the system's back end, and shows the call as it stands in the script.
     let check = &out["check"];
@@ -425,24 +524,31 @@ fn a_project_that_routes_itself_must_know_where_it_lives() {
     // Built for /shop/: nothing to say.
     let out = wrap(&app, "shop", None, &[("index.html", page), ("assets/app.js", b"const base = \"/shop\"; history.pushState({}, '', base + '/orders')")]);
     assert_eq!(out["check"]["ok"], true, "{out}");
-    assert_eq!(out["adapted"]["fallback"], true);
+    assert_eq!(out["found"]["routes_itself"], true);
 
     // Routing behind a # needs neither a base nor a page that answers for every address.
     let out = wrap(&app, "docs", Some("文档"), &[("index.html", page), ("assets/app.js", b"const at = location.hash.slice(1); history.pushState({}, '', '#/orders')")]);
-    assert_eq!((out["check"]["ok"].as_bool(), out["adapted"]["fallback"].as_bool()), (Some(true), Some(false)), "{out}");
+    assert_eq!((out["check"]["ok"].as_bool(), out["found"]["routes_itself"].as_bool()), (Some(true), Some(false)), "{out}");
 
     // As the site itself it lives at the root it was built for.
     let out = wrap(&app, "", None, &[("index.html", page), ("assets/app.js", b"const at = location.pathname; history.pushState({}, '', '/orders')")]);
-    assert_eq!((out["check"]["ok"].as_bool(), out["adapted"]["fallback"].as_bool()), (Some(true), Some(true)), "{out}");
+    assert_eq!((out["check"]["ok"].as_bool(), out["found"]["routes_itself"].as_bool()), (Some(true), Some(true)), "{out}");
+
+    // On its own domain it lives at the root it was built for.
+    let _ = app.env_end_subdomains.set(true);
+    let out = wrap(&app, "shop", None, &[("index.html", page), ("assets/app.js", b"const at = location.pathname; history.pushState({}, '', '/orders')")]);
+    assert!(!has(&out["check"], "base", "/shop/"), "{out}");
 }
 
-#[test]
-fn strings_in_a_script_are_found_by_reading_it_as_a_script() {
+#[tokio::test]
+async fn strings_in_a_script_are_found_by_reading_it_as_a_script() {
     let app = app();
     // An escape inside a string, quotes inside a regular expression and a comment: none of them is a string's edge.
     let js = "const s = \"a\\nb\"; fetch(`/api/todos`); const logo = \"/logo.png\"; const re = /[\"'`]/g; /* it's */ const base = `/shop`; history.pushState({}, '', base);";
     let out = wrap(&app, "shop", Some("商店"), &[("index.html", b"<script type=\"module\" src=\"app.js\"></script>"), ("app.js", js.as_bytes()), ("logo.png", PNG)]);
-    let now = src(&app, "shop/app.js");
+    assert_eq!(src(&app, "shop/app.js"), js);
+    publish_all(&app);
+    let (_, now) = status_and_text(&app, "/shop/app.js").await;
     assert!(now.contains("fetch(`/api/todos`)") && now.contains("logo = \"/shop/logo.png\""), "{now}");
     assert!(now.contains("const s = \"a\\nb\";") && now.contains("const re = /[\"'`]/g; /* it's */ const base = `/shop`;"), "nothing else is touched: {now}");
     assert!(!has(&out["check"], "base", "/shop/"), "it names its own address, so it was built for it: {out}");

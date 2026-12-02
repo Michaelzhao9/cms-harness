@@ -8,7 +8,7 @@
   "base_tag": "页面用了 base 标签", "base": "它自己管网址，却不是为这个端的网址构建的", "backend": "要调用的后端地址没有东西接", "outside_call": "要连别的服务器",
   "bare_import": "浏览器找不到这个 import", "missing_import": "import 的文件不存在", "not_script": "import 了样式或图片"} %}
 {%- set hints = {
-  "base": "对话补不了这一条：把项目按这个端的网址重新构建，再包一次；或者把它包成网站本身。",
+  "base": "前端不改：让每个端用自己的域名（设置 → 网址），或者把它包成网站本身。",
   "outside_frame": "现在做不到：这里的页面不能嵌入别的网站。可以改成一个指向它的链接。"} %}
 <div class="page env fit">
 <p class="cfg-of"><a href="{{ ("/admin/e/" ~ end.name ~ "/basics") if end.name else "/admin/basics" }}">{{ end.title if end.name else ("网站"|t) }} · {{ "配置"|t }}</a></p>
@@ -38,11 +38,12 @@
 <h2 id="fit-in">{{ "这次包进来的"|t }}</h2>
 <ul class="went">
 <li><span class="grow"><span class="name">{{ "放进来的文件"|t }}</span>{% if report.root %}<span class="by">{{ "取自"|t }} <span class="mono">{{ report.root }}</span></span>{% endif %}</span><span class="kind">{{ report.files }} {{ "个"|t }}</span></li>
-{% if report.adapted.paths %}<li><span class="grow"><span class="name">{{ "改到这个端网址下的地址"|t }}</span></span><span class="kind">{{ report.adapted.paths }} {{ "处"|t }}</span></li>{% endif %}
-{% if report.adapted.calls %}<li><span class="grow"><span class="name">{{ "原样保留、由系统后端接住的调用"|t }}</span></span><span class="kind">{{ report.adapted.calls }} {{ "处"|t }}</span></li>{% endif %}
-{% if report.adapted.inline_scripts %}<li><span class="grow"><span class="name">{{ "从页面里移成文件的脚本"|t }}</span></span><span class="kind">{{ report.adapted.inline_scripts }} {{ "段"|t }}</span></li>{% endif %}
-{% if report.adapted.raw_pages %}<li><span class="grow"><span class="name">{{ "带别的框架花括号、按原样输出的页面"|t }}</span></span><span class="kind">{{ report.adapted.raw_pages }} {{ "个"|t }}</span></li>{% endif %}
-{% if report.adapted.fallback %}<li><span class="grow"><span class="name">{{ "它自己管网址：多放了一份首页来回答"|t }}</span></span><span class="kind mono">200.html</span></li>{% endif %}
+{% if report.found.calls %}<li><span class="grow"><span class="name">{{ "原样保留、由系统后端接住的调用"|t }}</span></span><span class="kind">{{ report.found.calls }} {{ "处"|t }}</span></li>{% endif %}
+{% if report.found.inline_scripts %}<li><span class="grow"><span class="name">{{ "写在页面里的脚本：原样留在页面里照常运行"|t }}</span></span><span class="kind">{{ report.found.inline_scripts }} {{ "段"|t }}</span></li>{% endif %}
+{% if report.found.routes_itself %}<li><span class="grow"><span class="name">{{ "它自己管网址：找不到文件的地址由它的首页回答"|t }}</span></span><span class="kind mono">index.html</span></li>{% endif %}
+{% if report.unreached -%}
+<li><span class="grow"><span class="name">{{ "没有页面用到的文件：原样存着，访客打不开"|t }}</span><span class="by mono">{% for u in report.unreached %}{{ u.path }}{% if not loop.last %} · {% endif %}{% endfor %}</span></span><span class="kind">{{ report.unreached|length }} {{ "个文件"|t }}</span></li>
+{%- endif %}
 {% if report.left_out -%}
 <li><span class="grow"><span class="name">{{ "没放进来：不在对外提供的那一层"|t }}</span><span class="by mono">{% for l in report.left_out %}{{ l.path }}{% if not loop.last %} · {% endif %}{% endfor %}</span></span><span class="kind">{{ report.left_out|map(attribute="files")|sum }} {{ "个文件"|t }}</span></li>
 {%- endif %}

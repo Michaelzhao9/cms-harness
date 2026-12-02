@@ -34,8 +34,14 @@ pub const MAX_FILES: usize = 2_000;
 /// Uncompressed total of one bundle.
 pub const MAX_BUNDLE_BYTES: usize = 50 << 20;
 /// The page of a folder that answers every address in it no file answers, with a 200: a project that routes
-/// itself in the browser (`/shop/orders/12` is drawn by `shop/index.html`'s script) keeps a copy of its home here.
+/// itself in the browser (`/shop/orders/12` is drawn by `shop/index.html`'s script) may keep a copy of its home here.
 pub const FALLBACK: &str = "200.html";
+/// The setting that names the 端 (`""`: the site itself) a front end was wrapped into as it came (`wrap::mark`):
+/// `{"<端>": {"routes_itself": bool}}`.
+pub const AS_IS: &str = "as_is";
+/// The setting that lists site files kept but never served (a wrapped front end's files no page reaches, which
+/// often hold passwords or keys): `["shop/config.json", …]`. Taking one off the list makes it public.
+pub const HELD_BACK: &str = "held_back";
 /// What a page depends on when a rule it read by asks the time: such a page is drawn every time.
 pub const CLOCK: &str = "clock";
 
@@ -426,6 +432,34 @@ pub fn pulled_in(conn: &Connection, mode: Mode) -> Result<std::collections::Hash
 /// The default `robots.txt`: everything but the system's own paths, and where the sitemap is.
 pub fn robots(origin: &str) -> String {
     format!("User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\nDisallow: /_hc/\nDisallow: /account/\nDisallow: /mcp\n\nSitemap: {origin}/sitemap.xml\n")
+}
+
+/// The 端 a wrapped front end lives in as it came (`AS_IS`), when `path` (no leading slash) is in one: its name
+/// (`""`: the site itself) and what was said of it. Its pages are sent as they are, never read as templates.
+pub fn as_is(conn: &Connection, mode: Mode, path: &str) -> Option<(String, Value)> {
+    let preview = mode == Mode::Preview;
+    let all = crate::changes::setting(conn, AS_IS, preview);
+    let wrapped = all.as_object().filter(|o| !o.is_empty())?;
+    let end = crate::ends::of(&crate::ends::load(conn, preview), path).map_or_else(String::new, |e| e.name.clone());
+    wrapped.get(&end).map(|v| (end, v.clone()))
+}
+
+/// Whether the site file at `path` is kept but not served (`HELD_BACK`).
+pub fn held_back(conn: &Connection, mode: Mode, path: &str) -> bool {
+    crate::changes::setting(conn, HELD_BACK, mode == Mode::Preview).as_array().is_some_and(|l| l.iter().any(|p| p.as_str() == Some(path)))
+}
+
+/// The files held back from visitors (`HELD_BACK`) as `mode` sees them, each with its bytes as stored (a binary
+/// decoded): for a take-out, which hands back every file that came in, these too.
+pub fn held_back_files(conn: &Connection, mode: Mode) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let list = crate::changes::setting(conn, HELD_BACK, mode == Mode::Preview);
+    let mut out = vec![];
+    for path in list.as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let Some(content) = file(conn, mode, path)? else { continue };
+        let bytes = if is_binary(path) { decode_binary(&content).ok_or_else(|| format!("站点文件“{path}”已损坏：不是有效的 base64。"))? } else { content.into_bytes() };
+        out.push((path.to_string(), bytes));
+    }
+    Ok(out)
 }
 
 /// A site file's content as `mode` sees it; `None` when it does not exist there.
@@ -1120,6 +1154,11 @@ pub struct Rendered {
 /// `search(q, collection?, limit?)` (published records this visitor may read, each with `_collection` and `_snippet`). Lookups run on
 /// `conn`, the caller's connection, so a render inside the publish transaction sees what is about to go live.
 pub fn render(conn: &Connection, uploads: &std::path::Path, mode: Mode, page: &str, ctx: Value) -> Result<Rendered, String> {
+    // A page of a front end wrapped as it came is its own, not a template of this server's.
+    if !page.starts_with("_hc/") && as_is(conn, mode, page).is_some() {
+        let html = file(conn, mode, page)?.ok_or_else(|| format!("没有页面“{page}”。"))?;
+        return Ok(Rendered { html, page_changes: vec![], deps: [format!("f:{page}")].into() });
+    }
     let member = Some(ctx["member"].clone()).filter(Value::is_object);
     let viewer = crate::access::Viewer::of(member.as_ref());
     let mut server = Server { conn, uploads, mode, page: page.to_string(), order: None, files_changed: vec![], asks: 0, viewer, member, deps: Default::default(),
