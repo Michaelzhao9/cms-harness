@@ -7,7 +7,7 @@
 //!   cms-harness backup [file.zip]                       write the whole site (database and uploads) to a zip
 //!   cms-harness restore <file.zip>                      replace the whole site with a backup (stop the server first)
 //!   cms-harness export <dir>                            write the live site as static files (set HC_ORIGIN to its address)
-//!   cms-harness take-out <system> [dir]                 take a system out to live on its own: front end, own data, interface
+//!   cms-harness take-out <system> [dir]                 take a system out to live on its own: front end, data, people, interface
 //!   cms-harness version                                 print the version that runs here
 //!   cms-harness rehearse <copy>                         what this version makes of a rehearsal's copy of the data (run by a rehearsal)
 //!
@@ -40,7 +40,7 @@ const USAGE: &str = "用法：
   cms-harness backup [文件.zip] [系统]                 把整个环境（每个系统的数据库和上传的文件）备份成一个 zip；写了系统就只备份它
   cms-harness restore <文件.zip> [系统]                用备份替换整个环境；写了系统就只恢复它（先停掉正在运行的服务）
   cms-harness export <目录> [系统]                     把一个系统（不写是 site）的线上网站导出成静态文件（HC_ORIGIN 设成它要放的网址）
-  cms-harness take-out <系统> [目录]                   把一个系统整个拿出去，独立运行：前端、它自己的数据、接口说明，不带 harness 的任何东西
+  cms-harness take-out <系统> [目录]                   把一个系统整个拿出去，独立运行：前端、数据、人员、接口说明，不带 harness 的任何东西
   cms-harness version                                  打印在这里运行的版本";
 
 fn env(name: &str, default: &str) -> String {
@@ -299,7 +299,7 @@ fn main() -> ExitCode {
             };
             match tokio::runtime::Runtime::new().map_err(|e| e.to_string()).and_then(|rt| rt.block_on(cms_harness::export::take_out(&app, &sys, &dir))) {
                 Ok(t) => {
-                    println!("系统 {named} 已经拿出到 {}：{} 个页面，{} 个文件，{} 张自己的数据表，{} 个后端地址写在 INTERFACE.md。", dir.display(), t.site.pages, t.site.files, t.tables, t.routes);
+                    println!("系统 {named} 已经拿出到 {}：{} 个页面，{} 个文件，{} 张自己的数据表，{} 个集合，{} 个人员账号；INTERFACE.md 列了 {} 个它自己的后端地址、{} 个要换掉的 harness 服务。", dir.display(), t.site.pages, t.site.files, t.tables, t.collections, t.people, t.calls, t.harness);
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
