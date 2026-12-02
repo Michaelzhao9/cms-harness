@@ -266,9 +266,14 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 /// Where requests may go: `https://host[:port]` and the path under it, if any, without a trailing `/`.
+/// A service registered for a domain and every host under it (`https://*.example.com`): a call names its `host`.
+const ANY: &str = "://*.";
+/// What `*` stands for while such an address is checked and compared.
+const STAND_IN: &str = "://any-host.";
+
 fn base_of(text: &str) -> Result<reqwest::Url, String> {
-    let bad = |why: &str| format!("服务的地址{why}：写成 https://api.example.com 这样，后面可以带上它的路径前缀（https://api.example.com/v1）。");
-    let url = reqwest::Url::parse(text.trim()).map_err(|_| bad("不是一个网址"))?;
+    let bad = |why: &str| format!("服务的地址{why}：写成 https://api.example.com 这样，后面可以带上它的路径前缀（https://api.example.com/v1）；一个域名下的所有主机写成 https://*.example.com。");
+    let url = reqwest::Url::parse(&text.trim().replacen(ANY, STAND_IN, 1)).map_err(|_| bad("不是一个网址"))?;
     if !(url.scheme() == "https" || url.scheme() == "http" && crate::websearch::private_allowed()) {
         return Err(bad("要以 https:// 开头"));
     }
@@ -301,7 +306,7 @@ pub fn save(conn: &Connection, data_dir: &Path, f: &Form) -> Result<(), String> 
         return Err("服务的名字用小写字母开头，只用小写字母、数字和下划线，最多 32 个字：alipay、sms、maps。".into());
     }
     let base = base_of(&f.base)?;
-    let base = base.as_str().trim_end_matches('/').to_string();
+    let base = base.as_str().trim_end_matches('/').replacen(STAND_IN, ANY, 1);
     let auth = f.auth.trim();
     if !AUTH.iter().any(|(k, _)| *k == auth) {
         return Err(format!("不认识的认证方式“{auth}”：可选 {}。", AUTH.map(|(k, _)| k).join("、")));
@@ -427,22 +432,91 @@ fn text_of(v: &Value) -> String {
 
 /// `services.call(name, path, options)`: one request to a registered service. Returns `{status, ok, headers, text,
 /// body}` (`body` is the answer read as JSON, when it is JSON). Blocks for as long as the service takes, up to
-/// `TIMEOUT`. Unless `send` is false (a trial run): then all is checked, nothing is sent, and the answer says
-/// `trial: true`.
+/// `TIMEOUT` (or the call's own `timeout`, at most `LONGEST`). Unless `send` is false (a trial run): then all is
+/// checked, nothing is sent, and the answer says `trial: true`.
 pub fn call(conn: &Connection, data_dir: &Path, args: &Value, send: bool) -> Result<Value, String> {
+    let ready = prepare(conn, data_dir, args)?;
+    if !send {
+        return Ok(json!({ "status": 0, "ok": false, "trial": true, "headers": {}, "text": "", "body": null }));
+    }
+    let hidden = ready.hidden.clone();
+    let (status, got, bytes) = block(ready.send(MAX_ANSWER))??;
+    Ok(answer(&hidden, status, got, &bytes))
+}
+
+/// The longest a call may ask to wait (`timeout`), in seconds: a service that holds a request open until it has news.
+pub const LONGEST: u64 = 60;
+
+/// A request to a registered service, checked and ready to go: where, how, and what is never to be shown back.
+pub struct Ready {
+    url: reqwest::Url,
+    method: String,
+    headers: Vec<(String, String)>,
+    body: Option<(&'static str, Vec<u8>)>,
+    timeout: Duration,
+    /// The key as it may be repeated in an answer, longest first.
+    pub hidden: Vec<String>,
+}
+
+impl Ready {
+    /// Sends it, outside any database connection: (status, headers, the answer's bytes, at most `max`).
+    pub async fn send(self, max: usize) -> Sent {
+        request(self.url, self.method, self.headers, self.body, self.timeout, max).await
+    }
+}
+
+/// What a service answered, as `services.call` gives it: the key taken out of whatever repeats it.
+pub fn answer(hidden: &[String], status: u16, got: Vec<(String, String)>, bytes: &[u8]) -> Value {
+    // Whatever repeats the key back (an echo, an error that quotes the request) does not hand it to the script.
+    let scrub = |text: String| hidden.iter().fold(text, |t, h| t.replace(h.as_str(), "***"));
+    let text = scrub(String::from_utf8_lossy(bytes).into_owned());
+    let mut heads = serde_json::Map::new();
+    for (k, v) in got {
+        let v = scrub(v);
+        match heads.get_mut(&k) {
+            Some(Value::String(had)) => *had = format!("{had}, {v}"),
+            _ => drop(heads.insert(k, json!(v))),
+        }
+    }
+    let is_json = heads.get("content-type").and_then(Value::as_str).is_some_and(|t| t.contains("json"));
+    // Some services answer JSON as text/plain: what reads as JSON is given as JSON.
+    let parsed = serde_json::from_str(&text).ok().filter(|_| is_json || text.trim_start().starts_with('{')).unwrap_or(Value::Null);
+    json!({ "status": status, "ok": (200..300).contains(&status), "headers": heads, "text": text, "body": parsed })
+}
+
+/// Checks a call (`[name, path, options]`) and makes it ready to send.
+pub fn prepare(conn: &Connection, data_dir: &Path, args: &Value) -> Result<Ready, String> {
     let name = args[0].as_str().ok_or("services.call 的第一个参数是服务的名字。")?;
     let path = args[1].as_str().ok_or("services.call 的第二个参数是路径，以 / 开头，比如 \"/v1/messages\"。")?;
     let opts = &args[2];
     let s = load(conn, name)?;
     let secret = s.secret.as_deref().map(|t| open(data_dir, &secret_owner(name, &s.base), t)).transpose()?;
     if !path.starts_with('/') || path.contains('#') || path.contains("://") {
-        return Err(format!("路径要以 / 开头，接在服务的地址后面：{}{}", s.base, "/…"));
+        return Err(format!("路径要以 / 开头，接在服务的地址后面：{}/…", s.base));
     }
-    let mut url = reqwest::Url::parse(&format!("{}{path}", s.base)).map_err(|_| format!("“{path}”接在 {} 后面不是一个网址。", s.base))?;
-    let base = reqwest::Url::parse(&s.base).map_err(|e| e.to_string())?;
+    // A service of a whole domain: the call says which host under it.
+    let host = opts.get("host").and_then(Value::as_str);
+    let base_text = match (s.base.split_once(ANY), host) {
+        (Some((scheme, rest)), Some(h)) => {
+            let domain = rest.split(['/', ':']).next().unwrap_or_default();
+            let h = h.trim().to_ascii_lowercase();
+            if !h.ends_with(&format!(".{domain}")) || !h.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') || h.contains("..") {
+                return Err(format!("host 要是 {domain} 下面的一台主机，比如 api.{domain}；收到的是 {h}。"));
+            }
+            format!("{scheme}://{h}{}", &rest[domain.len()..])
+        }
+        (Some((_, rest)), None) => {
+            let domain = rest.split(['/', ':']).next().unwrap_or_default();
+            return Err(format!("这个服务登记的是 *.{domain}：调用时用 host 说发到哪一台，比如 host: \"api.{domain}\"。"));
+        }
+        (None, Some(_)) => return Err("host 只用在登记成 https://*.域名 的服务上。".into()),
+        (None, None) => s.base.clone(),
+    };
+    let mut url = reqwest::Url::parse(&format!("{base_text}{path}")).map_err(|_| format!("“{path}”接在 {base_text} 后面不是一个网址。"))?;
+    let base = reqwest::Url::parse(&base_text).map_err(|e| e.to_string())?;
     let prefix = base.path().trim_end_matches('/');
     if url.origin() != base.origin() || !(url.path() == prefix || url.path().starts_with(&format!("{prefix}/"))) {
-        return Err(format!("请求只能发到 {} 下面。", s.base));
+        return Err(format!("请求只能发到 {base_text} 下面。"));
     }
     if let Some(q) = opts.get("query") {
         let q = q.as_object().ok_or("query 是一个对象：{ 参数名: 值 }。")?;
@@ -522,28 +596,17 @@ pub fn call(conn: &Connection, data_dir: &Path, args: &Value, send: bool) -> Res
     if url.as_str().len() + headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > 32 * 1024 {
         return Err("网址和请求头加起来太长了：最多 32 KB。".into());
     }
-    if !send {
-        return Ok(json!({ "status": 0, "ok": false, "trial": true, "headers": {}, "text": "", "body": null }));
-    }
-    let sent = block(request(url, method, headers, body))?;
-    let (status, got, bytes) = sent?;
-    // Whatever repeats the key back (an echo, an error that quotes the request) does not hand it to the script.
-    let scrub = |text: String| hidden.iter().fold(text, |t, h| t.replace(h.as_str(), "***"));
-    let text = scrub(String::from_utf8_lossy(&bytes).into_owned());
-    let mut heads = serde_json::Map::new();
-    for (k, v) in got {
-        let v = scrub(v);
-        match heads.get_mut(&k) {
-            Some(Value::String(had)) => *had = format!("{had}, {v}"),
-            _ => drop(heads.insert(k, json!(v))),
-        }
-    }
-    let is_json = heads.get("content-type").and_then(Value::as_str).is_some_and(|t| t.contains("json"));
-    let parsed = if is_json { serde_json::from_str(&text).unwrap_or(Value::Null) } else { Value::Null };
-    Ok(json!({ "status": status, "ok": (200..300).contains(&status), "headers": heads, "text": text, "body": parsed }))
+    let timeout = match opts.get("timeout").filter(|t| !t.is_null()) {
+        None => TIMEOUT,
+        Some(t) => match t.as_u64() {
+            Some(n) if (1..=LONGEST).contains(&n) => Duration::from_secs(n),
+            _ => return Err(format!("timeout 是秒数，1 到 {LONGEST}。")),
+        },
+    };
+    Ok(Ready { url, method, headers, body, timeout, hidden })
 }
 
-type Sent = Result<(u16, Vec<(String, String)>, Vec<u8>), String>;
+pub type Sent = Result<(u16, Vec<(String, String)>, Vec<u8>), String>;
 
 /// Runs a request to its end on a runtime of its own, on a thread of its own: the caller may be on a runtime's
 /// thread, or on none.
@@ -563,12 +626,12 @@ fn block(request: impl std::future::Future<Output = Sent> + Send) -> Result<Sent
     })
 }
 
-async fn request(url: reqwest::Url, method: String, headers: Vec<(String, String)>, body: Option<(&str, Vec<u8>)>) -> Sent {
+async fn request(url: reqwest::Url, method: String, headers: Vec<(String, String)>, body: Option<(&str, Vec<u8>)>, timeout: Duration, max: usize) -> Sent {
     let started = Instant::now();
     let host = url.host_str().ok_or("地址里没有主机名。")?.to_string();
     let port = url.port_or_known_default().unwrap_or(443);
     let bare = host.trim_matches(|c| c == '[' || c == ']').to_string();
-    let addrs: Vec<SocketAddr> = tokio::time::timeout(TIMEOUT, tokio::net::lookup_host((bare.as_str(), port)))
+    let addrs: Vec<SocketAddr> = tokio::time::timeout(TIMEOUT.min(timeout), tokio::net::lookup_host((bare.as_str(), port)))
         .await
         .map_err(|_| format!("找“{host}”超时了。"))?
         .map_err(|e| format!("找不到“{host}”：{e}"))?
@@ -579,7 +642,7 @@ async fn request(url: reqwest::Url, method: String, headers: Vec<(String, String
         return Err(format!("“{host}”是内网或本机地址：请求不会发到那里。"));
     }
     let http = reqwest::Client::builder()
-        .timeout(TIMEOUT.saturating_sub(started.elapsed()))
+        .timeout(timeout.saturating_sub(started.elapsed()))
         .redirect(reqwest::redirect::Policy::none())
         // A proxy would look the name up again, and go where the check above did not look.
         .no_proxy()
@@ -599,7 +662,7 @@ async fn request(url: reqwest::Url, method: String, headers: Vec<(String, String
         req = req.header(k, v);
     }
     // The address may carry a key (`query`): an error must not repeat it.
-    let mut resp = req.send().await.map_err(|e| if e.is_timeout() { format!("“{host}”超过 {} 秒没有回答。", TIMEOUT.as_secs()) } else { format!("连不上“{host}”：{}", e.without_url()) })?;
+    let mut resp = req.send().await.map_err(|e| if e.is_timeout() { format!("“{host}”超过 {} 秒没有回答。", timeout.as_secs()) } else { format!("连不上“{host}”：{}", e.without_url()) })?;
     let status = resp.status().as_u16();
     let got = resp.headers().iter().map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
     let mut bytes = Vec::new();
@@ -607,12 +670,12 @@ async fn request(url: reqwest::Url, method: String, headers: Vec<(String, String
         match resp.chunk().await {
             Ok(Some(chunk)) => {
                 bytes.extend_from_slice(&chunk);
-                if bytes.len() > MAX_ANSWER {
-                    return Err(format!("“{host}”的回答超过了 {} MB。", MAX_ANSWER / 1024 / 1024));
+                if bytes.len() > max {
+                    return Err(format!("“{host}”的回答超过了 {} MB。", max.div_ceil(1024 * 1024)));
                 }
             }
             Ok(None) => break,
-            Err(e) => return Err(if e.is_timeout() { format!("“{host}”超过 {} 秒没有回答完。", TIMEOUT.as_secs()) } else { format!("读“{host}”的回答失败：{}", e.without_url()) }),
+            Err(e) => return Err(if e.is_timeout() { format!("“{host}”超过 {} 秒没有回答完。", timeout.as_secs()) } else { format!("读“{host}”的回答失败：{}", e.without_url()) }),
         }
     }
     Ok((status, got, bytes))

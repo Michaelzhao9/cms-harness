@@ -484,6 +484,8 @@ fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection,
         tokio::spawn(cms_harness::hooks::run(app.clone()));
         // Timers: live ones that are due, looked for every half minute.
         tokio::spawn(cms_harness::timers::run(app.clone()));
+        // What functions keep going between their runs: waits on outside services, members' assistants.
+        tokio::spawn(cms_harness::relay::run(app.clone()));
         tokio::spawn(cms_harness::routines::run(app.clone()));
         // The machine and the surfaces' names, for the page that shows what the server is doing.
         tokio::spawn(cms_harness::ops::run(app.clone()));

@@ -400,6 +400,10 @@ pub struct Call {
     pub assistant: bool,
     /// What a route's pattern took from the address (`appdata::find`): `req.params`.
     pub params: serde_json::Map<String, Value>,
+    /// What came back for one of the function's waits (`relay`): `req.wait`. The environment calling.
+    pub wait: Option<Value>,
+    /// How a member's assistant's turn ended, that a function asked for (`relay`): `req.turn`. The environment calling.
+    pub turn: Option<Value>,
 }
 
 /// Headers a script is not shown: what proves who is asking (a member's session, a key) and what a proxy in front
@@ -494,7 +498,9 @@ impl Clock {
 }
 
 /// What a script asks that changes something: what a run on a reader may not do.
-const WRITES: [&str; 8] = ["create", "update", "delete", "set_member", "create_member", "set_member_password", "set_member_status", "notify"];
+const WRITES: [&str; 12] = ["create", "update", "delete", "set_member", "create_member", "set_member_password", "set_member_status", "notify", "wait_set", "wait_stop", "ask", "secret_set"];
+/// What `relay` answers: what a function keeps going between its runs.
+const RELAY: [&str; 7] = ["wait_set", "wait_stop", "wait_get", "ask", "secret_get", "secret_set", "member_stamp"];
 
 /// What the script's thread sends to this one.
 enum ToHost {
@@ -522,7 +528,25 @@ globalThis.members = Object.freeze({
   create: (data) => __call('create_member', [data]),
   setPassword: (id, password) => __call('set_member_password', [id, password]),
   setStatus: (id, status) => __call('set_member_status', [id, status]),
+  stamp: (id) => __call('member_stamp', [id]),
 });
+globalThis.waits = Object.freeze({
+  set: (key, spec) => __call('wait_set', [key, spec]),
+  stop: (key) => __call('wait_stop', [key]),
+  get: (key) => __call('wait_get', [key]),
+});
+// `ai`, not `assistant`: a file says `export const assistant = …` for the assistant's own tools.
+globalThis.ai = Object.freeze({
+  say: (member, options) => __call('ask', ['say', member, options ?? {}]),
+  decide: (member, options) => __call('ask', ['decide', member, options ?? {}]),
+  stop: (member, options) => __call('ask', ['stop', member, options ?? {}]),
+  reset: (member, options) => __call('ask', ['reset', member, options ?? {}]),
+});
+globalThis.secrets = Object.freeze({
+  get: (name) => __call('secret_get', [name]),
+  set: (name, value) => __call('secret_set', [name, value ?? null]),
+});
+globalThis.qr = Object.freeze({ svg: (text) => __call('crypto', ['qr', String(text)]) });
 globalThis.crypto = Object.freeze({
   randomUUID: () => __call('crypto', ['uuid']),
   random: (n) => __call('crypto', ['random', n]),
@@ -853,6 +877,7 @@ fn crypto(args: &Value) -> Result<Value, String> {
             _ => return Err(format!("crypto.random(n) 的 n 是要几个字节：1 到 64 的整数，收到的是 {}。", args[1])),
         },
         "sha256" => hex::encode(Sha256::digest(text(1)?)),
+        "qr" => crate::channels::qr_svg(args[1].as_str().unwrap_or_default())?,
         "hmac" => hex::encode(crate::hooks::hmac(text(1)?, text(2)?)),
         // Their digests are compared, every byte of them: the time taken says nothing of where two texts differ.
         "equal" => {
@@ -922,7 +947,7 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
         Err(e) => return failed(e, vec![]),
     };
     let query: serde_json::Map<String, Value> = call.query.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-    let req = json!({ "method": call.method, "path": call.path, "query": query, "body": call.body, "member": call.member, "headers": call.headers, "raw": call.raw, "ip": call.ip, "timer": call.timer, "assistant": call.assistant, "params": call.params }).to_string();
+    let req = json!({ "method": call.method, "path": call.path, "query": query, "body": call.body, "member": call.member, "headers": call.headers, "raw": call.raw, "ip": call.ip, "timer": call.timer, "assistant": call.assistant, "params": call.params, "wait": call.wait, "turn": call.turn }).to_string();
     let owner = call.member.as_ref().and_then(|m| m["id"].as_i64());
     let actor = format!("fn:{}", name.rsplit_once('.').map_or(name, |(stem, _)| stem));
     // What an assistant's call writes says so in its history: whose assistant, and that they approved it.
@@ -1090,6 +1115,10 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                             if op == "crypto" {
                                 return crypto(&a);
                             }
+                            if RELAY.contains(&op.as_str()) {
+                                at.stop_at(Some(clock.deadline())).map_err(db)?;
+                                return crate::relay::op(at, data_dir, &call.path, &op, &a);
+                            }
                             if op == "service_crypto" {
                                 at.stop_at(Some(clock.deadline())).map_err(db)?;
                                 // A trial signs nothing for real: a signature is as good as the key to whoever gets it.
@@ -1120,7 +1149,8 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                                 Some(own) if path.starts_with(&format!("{}/", crate::appdata::SERVER)) => own.to_string(),
                                 _ => crate::ends::accounts_at(at, path, dry),
                             };
-                            let out = data_call(at, sys, &op, &a, dry, &actor, owner, call.timer.is_some(), &accounts, &mark);
+                            let env = call.timer.is_some() || call.wait.is_some() || call.turn.is_some();
+                            let out = data_call(at, sys, &op, &a, dry, &actor, owner, env, &accounts, &mark);
                             match one.release() {
                                 Ok(()) => out,
                                 Err(e) => out.and(Err(db(e))),
@@ -1425,7 +1455,7 @@ pub(crate) fn trial(conn: &Connection, sys: &crate::System, a: RunFunction) -> R
         return Err(format!("请求的内容太大：线上最多收 {} KB。", MAX_BODY / 1024));
     }
     let body = body.unwrap_or_else(|| if raw.is_empty() { Value::Null } else { serde_json::from_str(&raw).unwrap_or_else(|_| json!(raw)) });
-    let call = Call { method: method.as_deref().unwrap_or("GET").to_ascii_uppercase(), path: path.to_string(), query, body, member, headers, raw, ip: "127.0.0.1".into(), timer: None, assistant: false, params: Default::default() };
+    let call = Call { method: method.as_deref().unwrap_or("GET").to_ascii_uppercase(), path: path.to_string(), query, body, member, headers, raw, ip: "127.0.0.1".into(), timer: None, assistant: false, params: Default::default(), wait: None, turn: None };
     Ok(done(run(conn, sys, &name, &source, &call, true)))
 }
 

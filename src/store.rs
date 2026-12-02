@@ -250,6 +250,7 @@ fn system_structure(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch(crate::hooks::SCHEMA)?;
     conn.execute_batch(crate::services::SCHEMA)?;
     conn.execute_batch(crate::timers::SCHEMA)?;
+    conn.execute_batch(crate::relay::SCHEMA)?;
     crate::timers::upgrade(conn)?;
     conn.execute_batch(crate::routines::SCHEMA)?;
     conn.execute_batch(crate::hand::SCHEMA)?;

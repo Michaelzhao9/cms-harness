@@ -207,26 +207,33 @@ pub fn stamp(conn: &Connection, name: &str, due: Option<i64>) -> Value {
 /// still wants more). The database is held for one slice at a time, as for one visitor's call, so others get in between.
 /// One round of a timer's job: (why it failed, whether it asked to go on when the round ran out, how many times
 /// it was called).
+/// Runs a published function as the environment, not a visitor (a timer, a wait's answer, an assistant's turn):
+/// no door in the way, at the writer, or on a reader while it waits for a service; written in the function log.
+/// `missing` is what the log says when no function is published at `call.path`.
+pub fn run_env(site: &crate::System, call: &Call, missing: &str) -> Outcome {
+    let (found, mut out) = {
+        let conn = site.conn();
+        let found = func::find(&conn, Mode::Live, &call.path, true);
+        let out = match &found {
+            Some((name, source)) => func::run(&conn, site, name, source, call, false),
+            None => Outcome { status: 404, error: Some(missing.to_string()), ..Default::default() },
+        };
+        (found, out)
+    };
+    // It calls a service (Outside services) first: on a reader while it waits, at the writer once it writes.
+    if let (func::Again::OnReader, Some((name, source))) = (out.again, &found) {
+        let reader = site.read();
+        let upgrade = || (!reader.is_writer()).then(|| site.conn());
+        out = func::run_reading(&reader, site, name, source, call, &site.on_reader(&upgrade, true));
+    }
+    func::record(&site.conn(), call, &out);
+    out
+}
+
 fn run_one(site: &crate::System, t: &Timer, due: i64) -> (Option<String>, bool, i64) {
     for slice in 1..=MAX_AGAIN {
-        let (call, found, mut out) = {
-            let conn = site.conn();
-            let call = Call { method: "TIMER".into(), path: t.path.clone(), timer: Some(stamp(&conn, &t.name, Some(due))), ..Default::default() };
-            let found = func::find(&conn, Mode::Live, &t.path, true);
-            let out = match &found {
-                Some((name, source)) => func::run(&conn, site, name, source, &call, false),
-                None => Outcome { status: 404, error: Some(format!("定时任务“{}”要调用的函数 {} 没有发布。", t.name, t.path)), ..Default::default() },
-            };
-            (call, found, out)
-        };
-        // It calls a service (Outside services) first: on a reader while it waits, at the writer once it writes.
-        if let (func::Again::OnReader, Some((name, source))) = (out.again, &found) {
-            let reader = site.read();
-            let upgrade = || (!reader.is_writer()).then(|| site.conn());
-            out = func::run_reading(&reader, site, name, source, &call, &site.on_reader(&upgrade, true));
-        }
-        let conn = site.conn();
-        func::record(&conn, &call, &out);
+        let call = Call { method: "TIMER".into(), path: t.path.clone(), timer: Some(stamp(&site.read(), &t.name, Some(due))), ..Default::default() };
+        let out = run_env(site, &call, &format!("定时任务“{}”要调用的函数 {} 没有发布。", t.name, t.path));
         if out.error.is_some() || out.status >= 400 {
             return (Some(out.error.unwrap_or_else(|| format!("函数回答了 {}：{}", out.status, out.body))), false, slice as i64);
         }

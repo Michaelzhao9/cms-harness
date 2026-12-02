@@ -104,6 +104,6 @@ async fn run(app: Shared, req: Request, route: Option<(String, serde_json::Map<S
         Some((to, params)) => (to, params, Who::Page { token, page: super::members::sent_from(&parts.headers) }),
         None => (path, Default::default(), Who::Session { token, site_path }),
     };
-    let call = Call { method, path, query, body, member: None, headers, raw, ip, timer: None, assistant: false, params };
+    let call = Call { method, path, query, body, member: None, headers, raw, ip, timer: None, assistant: false, params, wait: None, turn: None };
     response(calls::run_live(super::Sys::of(&app, &parts.extensions), call, who).await)
 }
