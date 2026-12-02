@@ -24,7 +24,11 @@
 //!   page of a few hundred bytes instead of the site.
 //!
 //! A client is its address; an IPv6 client is its /64, which is what one subscriber is given. One that is shut
-//! out again is shut out for twice as long each time, a day at most.
+//! out again is shut out for twice as long each time, a day at most. A call of a system's own (a function, a
+//! route, the content API) made with a member's live session is the member's instead (`learn`): counted, struck
+//! and shut out as that person wherever they call from, so an office behind one address is not one budget. The
+//! address keeps a tally of all its people's calls, `PEOPLE` times one person's, so signing in again and again
+//! does not buy an address more.
 //!
 //! One thing is kept in the database and read for it: the block list (`shield_blocked`), which the top admin
 //! fills on the operations page from what was caught. It can only refuse more, never less, and never the admin.
@@ -82,6 +86,8 @@ pub const RECORDS_PER_MINUTE: u32 = 3000;
 /// A network (an IPv4 /24, an IPv6 /48) may do this many times what one address may: many people may share one
 /// network, but one crawler spread across it may not.
 const NETWORK: u32 = 10;
+/// An address may make this many times `per_minute` calls counted per person (`learn`), all its people together.
+const PEOPLE: u32 = 25;
 /// A client that passed the challenge and reads more than this many times `pages_per_minute` is asked again,
 /// with two more bits of work each time, up to `MAX_BITS` (a few seconds in a browser).
 const AGAIN: u32 = 3;
@@ -205,11 +211,13 @@ struct Client {
     /// The admin's own paths, previews and uploads, counted apart from the site's static files: an afternoon of
     /// previews does not use up what the live site's pages may load.
     own: u32,
+    /// Calls from this address counted per person (`learn`), all of them together.
+    people: u32,
 }
 
 impl Client {
     fn new(now: Instant) -> Client {
-        Client { since: now, seen: now, logged: None, hits: 0, assets: 0, pages: 0, strikes: 0, out_until: None, struck: false, records: 0, level: BITS, misses: 0, keyed: 0, outs: 0, own: 0 }
+        Client { since: now, seen: now, logged: None, hits: 0, assets: 0, pages: 0, strikes: 0, out_until: None, struck: false, records: 0, level: BITS, misses: 0, keyed: 0, outs: 0, own: 0, people: 0 }
     }
 
     fn out(&self, now: Instant) -> bool {
@@ -225,7 +233,7 @@ impl Client {
     /// A new window once the last one is over.
     fn roll(&mut self, now: Instant) {
         if now.saturating_duration_since(self.since) >= WINDOW {
-            (self.since, self.hits, self.assets, self.pages, self.struck, self.records, self.misses, self.keyed, self.own) = (now, 0, 0, 0, false, 0, 0, 0, 0);
+            (self.since, self.hits, self.assets, self.pages, self.struck, self.records, self.misses, self.keyed, self.own, self.people) = (now, 0, 0, 0, false, 0, 0, 0, 0, 0);
         }
     }
 }
@@ -310,6 +318,9 @@ struct State {
     strict_until: Option<Instant>,
     /// Pages this window for each crawler's name, from everyone who gives it.
     named: HashMap<&'static str, (Instant, u32)>,
+    /// Who each session is, by `session_key`, as `learn` was told: the person, or none when it is no live
+    /// session; and when it was last used.
+    sessions: HashMap<String, (Option<String>, Instant)>,
 }
 
 impl State {
@@ -336,7 +347,7 @@ pub struct Shield {
 
 impl Default for Shield {
     fn default() -> Self {
-        Shield { state: Mutex::new(State { config: Config::default(), clients: HashMap::new(), networks: HashMap::new(), swept: None, logged: (None, 0), surge: (None, 0), strict_until: None, named: HashMap::new() }), secret: rand::random() }
+        Shield { state: Mutex::new(State { config: Config::default(), clients: HashMap::new(), networks: HashMap::new(), swept: None, logged: (None, 0), surge: (None, 0), strict_until: None, named: HashMap::new(), sessions: HashMap::new() }), secret: rand::random() }
     }
 }
 
@@ -356,6 +367,11 @@ enum Class {
     /// A stylesheet, script, image or font of the site.
     Asset,
     Other,
+}
+
+/// What the shield keeps of a session token: a hash, so tokens are not kept in memory longer than a request.
+fn session_key(token: &str) -> String {
+    hex::encode(&Sha256::digest(token)[..16])
 }
 
 fn class(method: &str, path: &str) -> Class {
@@ -412,9 +428,9 @@ impl Shield {
     /// What to do with one request for `target` (its path, and its query when it has one). `passed`: the work of
     /// the solved challenge it carries, in bits. `page_made`: a browser says a page made it ask (another site's
     /// page, or a tag or script of any page), so its visitor did not choose to: such a request is refused like
-    /// any other, but nobody is shut out for it.
+    /// any other, but nobody is shut out for it. `session`: the member's session token the request carries.
     #[allow(clippy::too_many_arguments)]
-    pub fn check(&self, client: &str, method: &str, target: &str, ua: &str, passed: Option<u32>, page_made: bool, now: Instant) -> Verdict {
+    pub fn check(&self, client: &str, session: Option<&str>, method: &str, target: &str, ua: &str, passed: Option<u32>, page_made: bool, now: Instant) -> Verdict {
         let path = target.split('?').next().unwrap_or_default();
         let cross_site = page_made;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -448,6 +464,8 @@ impl Shield {
             // One that was shut out is remembered for a day, so that coming back costs it more.
             st.clients.retain(|_, c| c.out(now) || now.saturating_duration_since(c.seen) < if c.outs > 0 { LONGEST } else { PROBE_SHUT_OUT });
             st.networks.retain(|_, n| now.saturating_duration_since(n.seen) < WINDOW);
+            // A person is remembered for an hour of not calling; what is no session is looked up again next minute.
+            st.sessions.retain(|_, (p, at)| now.saturating_duration_since(*at) < if p.is_some() { PROBE_SHUT_OUT } else { WINDOW });
         }
         if st.clients.len() >= MAX_CLIENTS && !st.clients.contains_key(client) {
             // Room is made rather than the newcomer going uncounted: whoever was not seen this minute is forgotten,
@@ -465,6 +483,28 @@ impl Shield {
             st.networks.clear();
         }
         let (per_minute, pages_per_minute, mode, block_ai, block_tools) = (st.config.per_minute, st.config.pages_per_minute, st.config.mode, st.config.block_ai, st.config.block_tools);
+        // A call of the system's own with a session `learn` knows is that person's from here on; the address only
+        // tallies it. A person has no network (`network` of a person is none): they are one budget from anywhere.
+        let person = match (kind, session) {
+            (Class::Other, Some(token)) => st.sessions.get_mut(&session_key(token)).and_then(|(p, at)| {
+                *at = now;
+                p.clone()
+            }),
+            _ => None,
+        };
+        let client = match &person {
+            Some(person) => {
+                let a = st.clients.entry(client.to_string()).or_insert_with(|| Client::new(now));
+                a.seen = now;
+                a.roll(now);
+                a.people += 1;
+                if a.people > per_minute.saturating_mul(PEOPLE) {
+                    return Verdict::Limited;
+                }
+                person.as_str()
+            }
+            None => client,
+        };
         // The paths that stay open to an address that is shut out: the people behind it may be running the site.
         let kept = matches!(kind, Class::Keyed | Class::Own);
         let c = st.clients.entry(client.to_string()).or_insert_with(|| Client::new(now));
@@ -612,6 +652,27 @@ impl Shield {
     pub fn counts_misses(method: &str, path: &str) -> bool {
         let program = path.starts_with("/api/") || path.split('/').any(|seg| seg == crate::func::DIR);
         matches!(class(method, path), Class::Page | Class::Other) && !program
+    }
+
+    /// Whether `method` on `path` is a call of the system's own, which a member's session makes theirs (`learn`).
+    pub fn per_person(method: &str, path: &str) -> bool {
+        class(method, path) == Class::Other
+    }
+
+    /// Whether `learn` has been told who `token` is. Only what got through is looked up, so an address sending
+    /// made-up tokens costs no more lookups than its own limit lets through.
+    pub fn knows(&self, token: &str) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.config.mode == Mode::Off || st.sessions.contains_key(&session_key(token))
+    }
+
+    /// Who `token` is: a person (a system's name and the member's id), or none when it is no live session.
+    pub fn learn(&self, token: &str, person: Option<String>, now: Instant) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.sessions.len() >= MAX_CLIENTS {
+            st.sessions.clear();
+        }
+        st.sessions.insert(session_key(token), (person, now));
     }
 
     /// Counts `records` the content API is about to give `client` (who has no key): whether that keeps it, and its

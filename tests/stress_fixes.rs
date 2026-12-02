@@ -406,7 +406,7 @@ const CHROME: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKi
 
 /// A visitor's request as the protection layer sees it; `cross_site`: their browser makes it for another site's page.
 fn visit(s: &cms_harness::shield::Shield, client: &str, path: &str, cross_site: bool) -> cms_harness::shield::Verdict {
-    s.check(client, "GET", path, CHROME, Some(cms_harness::shield::BITS), cross_site, std::time::Instant::now())
+    s.check(client, None, "GET", path, CHROME, Some(cms_harness::shield::BITS), cross_site, std::time::Instant::now())
 }
 
 #[test]

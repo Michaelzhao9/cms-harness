@@ -266,6 +266,14 @@ async fn guard_in(app: Shared, mut req: Request, next: Next) -> Response {
     let browser = crate::i18n::for_visitor(req.headers(), req.uri().query());
     let counts = crate::shield::Shield::counts_misses(req.method().as_str(), req.uri().path());
     let (path, ua) = (req.uri().path().to_string(), req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string());
+    // A member's call that got through tells the shield who the session is, so their next calls count as theirs
+    // (`Shield::learn`), not the address's: an office behind one address is many people.
+    if let Some(token) = members::session_token(req.headers()).filter(|t| crate::shield::Shield::per_person(req.method().as_str(), &path) && !app.shield.knows(t)) {
+        let sys = Sys::of(&app, req.extensions());
+        let t = token.clone();
+        let person = tokio::task::spawn_blocking(move || crate::members::from_token(&sys.read(), &t).map(|m| format!("{}#{}", sys.name, m.id))).await.ok().flatten();
+        app.shield.learn(&token, person, std::time::Instant::now());
+    }
     let (lang, resp) = guarded(app.clone(), req, next, browser).await;
     if counts && resp.status() == StatusCode::NOT_FOUND && app.shield.missed(&client, std::time::Instant::now()) {
         app.ops.stopped("scan", std::time::Instant::now());
@@ -289,7 +297,8 @@ fn shielded(app: &Shared, req: &Request, client: &str) -> Option<(Response, Opti
     // the visitor going to an address themselves).
     let page_made = req.headers().get("sec-fetch-site").is_some_and(|v| v == "cross-site") || req.headers().get("sec-fetch-dest").is_some_and(|v| v != "document");
     let target = req.uri().path_and_query().map_or(path.as_str(), |t| t.as_str());
-    let verdict = app.shield.check(&client, req.method().as_str(), target, &ua, passed, page_made, now);
+    let session = members::session_token(req.headers());
+    let verdict = app.shield.check(&client, session.as_deref(), req.method().as_str(), target, &ua, passed, page_made, now);
     // A program calling the API or a function reads its refusal as JSON, a page's visitor as words.
     let program = path == "/mcp" || path.starts_with("/api/") || crate::func::is_fn_path(path.trim_start_matches('/'));
     let refuse = |status: StatusCode, said: &'static str| match program {

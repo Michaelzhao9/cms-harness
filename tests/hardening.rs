@@ -13,7 +13,7 @@ use tower::ServiceExt;
 const CHROME: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
 
 fn get(s: &Shield, client: &str, path: &str, ua: &str, at: Instant) -> Verdict {
-    s.check(client, "GET", path, ua, None, false, at)
+    s.check(client, None, "GET", path, ua, None, false, at)
 }
 
 #[test]

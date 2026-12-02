@@ -14,7 +14,7 @@ const CHROME: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKi
 
 /// A visitor's GET of `path`.
 fn get(s: &Shield, client: &str, path: &str, ua: &str, at: Instant) -> Verdict {
-    s.check(client, "GET", path, ua, None, false, at)
+    s.check(client, None, "GET", path, ua, None, false, at)
 }
 
 /// The nonce a browser would find for a challenge.
@@ -82,7 +82,7 @@ fn reading_page_after_page_brings_the_challenge_and_solving_it_lets_the_client_t
     }
     assert_eq!(get(&s, "1.1.1.1", "/news/more", CHROME, t), Verdict::Challenge);
     assert_eq!(get(&s, "1.1.1.1", "/style.css", CHROME, t), Verdict::Pass, "a page's own files are not pages");
-    assert_eq!(s.check("1.1.1.1", "GET", "/news/more", CHROME, Some(shield::BITS), false, t), Verdict::Pass, "with the challenge solved");
+    assert_eq!(s.check("1.1.1.1", None, "GET", "/news/more", CHROME, Some(shield::BITS), false, t), Verdict::Pass, "with the challenge solved");
     let google = "Mozilla/5.0 (compatible; Googlebot/2.1)";
     for i in 0..pages + 5 {
         assert_eq!(get(&s, "66.249.1.1", &format!("/news/{i}"), google, t), Verdict::Pass, "search engines are not challenged");
@@ -246,16 +246,16 @@ fn a_client_that_reads_on_fast_after_passing_is_asked_again_for_more_work() {
     let passed = Some(shield::BITS);
     let mut asked = None;
     for i in 0..pages * 4 {
-        if s.check("1.1.1.1", "GET", &format!("/news/{i}"), CHROME, passed, false, t) == Verdict::Challenge {
+        if s.check("1.1.1.1", None, "GET", &format!("/news/{i}"), CHROME, passed, false, t) == Verdict::Challenge {
             asked = Some(i);
             break;
         }
     }
     assert_eq!(asked, Some(pages * 3), "a person reads nowhere near this fast");
-    assert_eq!(s.check("1.1.1.1", "GET", "/news/x", CHROME, passed, false, t), Verdict::Challenge, "the old pass is not enough now");
+    assert_eq!(s.check("1.1.1.1", None, "GET", "/news/x", CHROME, passed, false, t), Verdict::Challenge, "the old pass is not enough now");
     let (_, bits) = s.issue("1.1.1.1", CHROME, 1_000);
     assert_eq!(bits, shield::BITS + 2);
-    assert_eq!(s.check("1.1.1.1", "GET", "/news/y", CHROME, Some(bits), false, t), Verdict::Pass);
+    assert_eq!(s.check("1.1.1.1", None, "GET", "/news/y", CHROME, Some(bits), false, t), Verdict::Pass);
 }
 
 #[tokio::test]
@@ -311,7 +311,7 @@ fn an_ipv6_client_is_its_slash_64_and_a_mapped_ipv4_is_itself() {
 fn a_page_that_makes_a_browser_follow_the_trap_shuts_nobody_out() {
     let (s, t) = (Shield::default(), Instant::now());
     // An <img> on another site, in an email, or in a visitor's text: refused, and the visitor reads on.
-    assert_eq!(s.check("1.1.1.1", "GET", "/_hc/t/x", CHROME, None, true, t), Verdict::Blocked("trap"));
+    assert_eq!(s.check("1.1.1.1", None, "GET", "/_hc/t/x", CHROME, None, true, t), Verdict::Blocked("trap"));
     assert_eq!(get(&s, "1.1.1.1", "/about", CHROME, t), Verdict::Pass);
     // Going there oneself is what a crawler does.
     assert_eq!(get(&s, "1.1.1.1", "/_hc/t/x", CHROME, t), Verdict::Blocked("trap"));
@@ -380,7 +380,7 @@ fn a_surge_of_pages_has_every_visitor_without_a_pass_challenged_for_a_while() {
     let unix = 1_800_000_000;
     let (seed, _) = s.issue("172.16.0.1", CHROME, unix);
     let passed = s.passes(&format!("{seed}.{}", solve(&seed)), "172.16.0.1", CHROME, unix);
-    assert_eq!(s.check("172.16.0.1", "GET", "/", CHROME, passed, false, t), Verdict::Pass);
+    assert_eq!(s.check("172.16.0.1", None, "GET", "/", CHROME, passed, false, t), Verdict::Pass);
     assert_eq!(get(&s, "172.16.0.4", "/", CHROME, t + Duration::from_secs(6 * 60)), Verdict::Pass);
 }
 
@@ -390,14 +390,105 @@ fn an_agent_at_work_with_a_key_does_not_use_up_the_same_addresss_visits() {
     let limit = Config::default().per_minute;
     // An owner's agent builds through the keyed API while the owner looks at the site from the same machine.
     for i in 0..limit * 4 {
-        assert_eq!(s.check("1.1.1.1", "POST", "/mcp", "python-urllib/3.9", None, false, t), Verdict::Pass, "keyed call {i}");
+        assert_eq!(s.check("1.1.1.1", None, "POST", "/mcp", "python-urllib/3.9", None, false, t), Verdict::Pass, "keyed call {i}");
     }
     assert_eq!(get(&s, "1.1.1.1", "/api/v1/content/news", CHROME, t), Verdict::Pass, "their own count");
     assert_eq!(get(&s, "1.1.1.1", "/about", CHROME, t), Verdict::Pass);
     // The keyed paths still have a limit of their own.
     for _ in 0..limit * 2 {
-        s.check("1.1.1.1", "POST", "/mcp", "python-urllib/3.9", None, false, t);
+        s.check("1.1.1.1", None, "POST", "/mcp", "python-urllib/3.9", None, false, t);
     }
-    assert_eq!(s.check("1.1.1.1", "POST", "/mcp", "python-urllib/3.9", None, false, t), Verdict::Limited);
+    assert_eq!(s.check("1.1.1.1", None, "POST", "/mcp", "python-urllib/3.9", None, false, t), Verdict::Limited);
     assert_eq!(get(&s, "1.1.1.1", "/about", CHROME, t), Verdict::Pass, "and going over it is not the visitor's doing");
+}
+
+/// A member's call of the system's own, with their session.
+fn call(s: &Shield, client: &str, token: &str, at: Instant) -> Verdict {
+    s.check(client, Some(token), "POST", "/_fn/orders", CHROME, None, false, at)
+}
+
+#[test]
+fn people_behind_one_address_each_have_their_own_count() {
+    let (s, mut t) = (Shield::default(), Instant::now());
+    let limit = Config::default().per_minute;
+    let office = "203.0.113.7";
+    for i in 0..20 {
+        s.learn(&format!("token-{i}"), Some(format!("site#{i}")), t);
+    }
+    // Twenty people in one office, each as busy as one client may be: nobody waits.
+    for i in 0..20 {
+        for n in 0..limit {
+            assert_eq!(call(&s, office, &format!("token-{i}"), t), Verdict::Pass, "member {i}, call {n}");
+        }
+    }
+    // One goes over: only they wait, and three minutes of it shut only them out.
+    assert_eq!(call(&s, office, "token-0", t), Verdict::Limited);
+    assert_eq!(call(&s, office, "token-1", t), Verdict::Limited, "everyone's count is used up this minute");
+    for _minute in 0..3 {
+        t += Duration::from_secs(61);
+        for _ in 0..=limit {
+            call(&s, office, "token-0", t);
+        }
+    }
+    assert!(matches!(call(&s, office, "token-0", t), Verdict::Blocked(_)), "the person is shut out");
+    assert_eq!(call(&s, office, "token-1", t), Verdict::Pass, "the others go on");
+    assert_eq!(get(&s, office, "/api/v1/content/news", CHROME, t), Verdict::Pass, "and so does the address");
+    // The same session from another address is the same person.
+    assert!(matches!(call(&s, "198.51.100.1", "token-0", t), Verdict::Blocked(_)));
+}
+
+#[test]
+fn an_address_cannot_sign_in_again_and_again_to_escape_its_limit() {
+    let (s, t) = (Shield::default(), Instant::now());
+    let limit = Config::default().per_minute;
+    // A session nobody learnt is no person: counted under the address, as before.
+    for _ in 0..limit {
+        assert_eq!(call(&s, "1.1.1.1", "made-up", t), Verdict::Pass);
+    }
+    assert_eq!(call(&s, "1.1.1.1", "made-up", t), Verdict::Limited);
+    // Many sessions from one address share a count far above one person's, and no more.
+    let mut limited = 0;
+    for i in 0..30 {
+        s.learn(&format!("again-{i}"), Some(format!("site#{i}")), t);
+        for _ in 0..limit {
+            if call(&s, "2.2.2.2", &format!("again-{i}"), t) == Verdict::Limited {
+                limited += 1;
+            }
+        }
+    }
+    assert_eq!(limited, 30 * limit - 25 * limit, "everything past twenty-five people's worth waits");
+    assert_eq!(call(&s, "3.3.3.3", "again-29", t), Verdict::Pass, "the person, from another address, is not held up");
+    // Pages are the address's, session or not.
+    s.learn("page-token", Some("site#99".into()), t);
+    assert_eq!(s.check("1.1.1.1", Some("page-token"), "GET", "/api/v1/content/news", CHROME, None, false, t), Verdict::Pass, "a call is the person's");
+    assert_eq!(get(&s, "1.1.1.1", "/api/v1/content/news", CHROME, t), Verdict::Limited, "the address is still over");
+}
+
+#[tokio::test]
+async fn twenty_members_in_one_office_call_their_functions_through_the_door() {
+    use cms_harness::members;
+    let app = app();
+    ok(&app, &builder(), "write_site_file", serde_json::json!({"path": "_fn/ping.js", "content": "export default () => 'pong'", "note": "写函数"}));
+    publish_all(&app);
+    let hash = cms_harness::auth::hash_password("long-enough-1");
+    let tokens: Vec<String> = (0..20).map(|i| members::signup_finish(&app.site().conn(), &format!("m{i}@example.com"), &hash, "", "").unwrap()).collect();
+    let call = |token: &str| {
+        let req = Request::post("/_fn/ping").header(header::USER_AGENT, CHROME).header(header::AUTHORIZATION, format!("Bearer {token}")).body(axum::body::Body::empty()).unwrap();
+        let app = app.clone();
+        async move { cms_harness::api::router(app).oneshot(req).await.unwrap().status() }
+    };
+    // Every request here comes from one address: together far more than one client's minute.
+    let per = Config::default().per_minute / 8;
+    for (i, token) in tokens.iter().enumerate() {
+        for n in 0..per {
+            assert_eq!(call(token).await, StatusCode::OK, "member {i}, call {n}");
+        }
+    }
+    // One member keeps going: only they are refused.
+    let mut refused = false;
+    for _ in 0..Config::default().per_minute {
+        refused |= call(&tokens[0]).await == StatusCode::TOO_MANY_REQUESTS;
+    }
+    assert!(refused);
+    assert_eq!(call(&tokens[1]).await, StatusCode::OK, "the others go on");
 }

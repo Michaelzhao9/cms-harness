@@ -163,7 +163,7 @@ fn a_long_pending_list_tells_a_collections_records_as_one_line() {
 #[test]
 fn an_agent_on_the_key_api_is_slowed_never_shut_out() {
     let (s, t) = (Shield::default(), Instant::now());
-    let call = |at: Instant| s.check("7.7.7.7", "POST", "/api/v1/tools/query_records", "agent", None, false, at);
+    let call = |at: Instant| s.check("7.7.7.7", None, "POST", "/api/v1/tools/query_records", "agent", None, false, at);
     for minute in 0..4u64 {
         let at = t + std::time::Duration::from_secs(61 * minute);
         let limited = (0..2000).filter(|_| call(at) == Verdict::Limited).count();
@@ -171,8 +171,8 @@ fn an_agent_on_the_key_api_is_slowed_never_shut_out() {
     }
     assert_eq!(call(t + std::time::Duration::from_secs(61 * 5)), Verdict::Pass, "and not shut out after");
     // Shut out for a scanner's path, the address still reaches the key API.
-    assert!(matches!(s.check("8.8.8.8", "GET", "/.env", "x", None, false, t), Verdict::Blocked(_)));
-    assert_eq!(s.check("8.8.8.8", "POST", "/api/v1/tools/publish", "agent", None, false, t), Verdict::Pass);
+    assert!(matches!(s.check("8.8.8.8", None, "GET", "/.env", "x", None, false, t), Verdict::Blocked(_)));
+    assert_eq!(s.check("8.8.8.8", None, "POST", "/api/v1/tools/publish", "agent", None, false, t), Verdict::Pass);
 }
 
 #[test]
