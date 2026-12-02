@@ -14,6 +14,43 @@
 //                   {type:"hc:select", src, tag, text, rect, style, menu, own} {type:"hc:rect", rect} {type:"hc:deselect"} {type:"hc:text", src, text, was, field, next}
 //                   {type:"hc:drop", file, src, tag, replace, field, x, y, sx, sy} (a picture dropped or pasted in)
 // The canvas (selecting, editing text) only reports: the admin page checks and saves every edit.
+
+// In the sandbox (no allow-same-origin) reading localStorage, sessionStorage or document.cookie throws, and a page
+// that touches them at start stops dead: a blank preview. The page gets in-memory ones instead, so it runs as it
+// would for a visitor; nothing is kept after the page is left. Runs before the page's own scripts.
+(() => {
+  const memory = () => {
+    const m = new Map();
+    return {
+      getItem: (k) => (m.has(String(k)) ? m.get(String(k)) : null),
+      setItem: (k, v) => { m.set(String(k), String(v)); },
+      removeItem: (k) => { m.delete(String(k)); },
+      clear: () => { m.clear(); },
+      key: (i) => [...m.keys()][i] ?? null,
+      get length() { return m.size; },
+    };
+  };
+  for (const name of ["localStorage", "sessionStorage"]) {
+    try { window[name].getItem("hc"); } catch (e) {
+      try { Object.defineProperty(window, name, { value: memory(), configurable: true }); } catch (_) { /* left as it is */ }
+    }
+  }
+  try { void document.cookie; } catch (e) {
+    const jar = new Map();
+    try {
+      Object.defineProperty(document, "cookie", {
+        configurable: true,
+        get: () => [...jar].map(([k, v]) => `${k}=${v}`).join("; "),
+        set: (text) => {
+          const pair = String(text).split(";")[0], at = pair.indexOf("=");
+          const k = (at < 0 ? pair : pair.slice(0, at)).trim(), v = at < 0 ? "" : pair.slice(at + 1).trim();
+          if (/max-age=0|expires=thu, 01 jan 1970/i.test(text)) jar.delete(k); else if (k) jar.set(k, v);
+        },
+      });
+    } catch (_) { /* left as it is */ }
+  }
+})();
+
 (() => {
   "use strict";
   const ORIGIN = new URL(location.href).origin;

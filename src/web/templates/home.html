@@ -40,6 +40,10 @@
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <p class="as-head">{{ "预览身份"|t }}</p>
 <button type="submit" role="menuitemradio" name="as" value="all" aria-checked="{{ 'false' if seen_as.name else 'true' }}">{{ "全部权限"|t }}</button>
+{% if seen_as.roles %}<p class="as-head">{{ "按角色"|t }}</p>
+{% for r in seen_as.roles %}<button type="submit" role="menuitemradio" name="as" value="tag:{{ r.tag }}" aria-checked="{{ 'true' if r.on else 'false' }}">{{ r.tag }}</button>
+{% endfor %}{% endif -%}
+{% if seen_as.people %}<p class="as-head">{{ "按人"|t }}</p>{% endif %}
 {% for m in seen_as.people %}<button type="submit" role="menuitemradio" name="as" value="{{ m.id }}" aria-checked="{{ 'true' if m.on else 'false' }}">{{ m.name }}{% if m.tags %}<span>{{ m.tags }}</span>{% endif %}</button>
 {% endfor -%}
 </form>

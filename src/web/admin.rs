@@ -519,7 +519,7 @@ pub async fn prefs(app: Office, Extension(user): Extension<AdminUser>, Extension
         ("collapsed" | "open", "", "") => ("nav".to_string(), f.nav),
         ("", c, "") if CHAT_MODES.contains(&c) => ("chat".to_string(), f.chat),
         ("", "", "open" | "closed") => (format!("{}_{}", if f.part == "cfg" { "cfg" } else { "end" }, f.end), f.fold),
-        ("", "", "") if f.seen_as == "all" || f.seen_as.parse::<i64>().is_ok() => (format!("as_{}", app.sys.name), f.seen_as.clone()),
+        ("", "", "") if f.seen_as == "all" || f.seen_as.starts_with("tag:") || f.seen_as.parse::<i64>().is_ok() => (format!("as_{}", app.sys.name), f.seen_as.clone()),
         _ => return (StatusCode::BAD_REQUEST, "导航只能收起（collapsed）或展开（open）；对话只能是 docked、floating 或 mini。").into_response(),
     };
     let a = app.clone();
@@ -532,6 +532,12 @@ pub async fn prefs(app: Office, Extension(user): Extension<AdminUser>, Extension
         // Nor one that is not theirs: the same answer, so that asking tells nothing.
         if folds && crate::reach::Reach::of(&conn, &user.actor()).is_some_and(|reach| !reach.end(&f.end)) {
             return Err((StatusCode::BAD_REQUEST, "没有这个端。".to_string()));
+        }
+        // A role to preview as is one this system's 端 name.
+        if let Some(tag) = f.seen_as.strip_prefix("tag:") {
+            if !super::site::roles(&conn).iter().any(|t| t == tag) {
+                return Err((StatusCode::BAD_REQUEST, "这个系统里没有这个角色。".to_string()));
+            }
         }
         // A person to preview as is one of this system's, and of a surface of theirs.
         if let Ok(id) = f.seen_as.parse::<i64>() {

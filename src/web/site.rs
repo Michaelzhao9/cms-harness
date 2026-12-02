@@ -129,11 +129,11 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
     let picked = crate::i18n::from_query(req.uri().query());
     // A drafted route may be called with any method (a trial: nothing it writes is kept); the rest is read only.
     let method = req.method().as_str().to_string();
-    let body: serde_json::Value = if method == "GET" || method == "HEAD" {
-        serde_json::Value::Null
+    let (body, raw): (serde_json::Value, String) = if method == "GET" || method == "HEAD" {
+        (serde_json::Value::Null, String::new())
     } else {
         let bytes = axum::body::to_bytes(req.into_body(), crate::access::MAX_SUBMIT_BYTES).await.unwrap_or_default();
-        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+        (serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null), String::from_utf8_lossy(&bytes).into_owned())
     };
     let a = app.clone();
     tokio::task::spawn_blocking(move || {
@@ -199,6 +199,18 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
             resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             return resp;
         }
+        // The site's own sign-in forms (`/account/login`, `/signup`, `/logout`), sent from the preview: nothing is
+        // checked, the admin goes in as whom they picked (or out), and comes back to the page the form sends them to.
+        if method == "POST" {
+            if let Some(which @ ("login" | "signup" | "logout")) = path.strip_prefix("/account/") {
+                let fields = format!("/?{raw}").parse::<axum::http::Uri>().ok()
+                    .and_then(|u| axum::extract::Query::<Vec<(String, String)>>::try_from_uri(&u).ok()).map(|q| q.0).unwrap_or_default();
+                let next = fields.iter().find(|(k, _)| k == "next").map(|(_, v)| crate::pages::safe_next(v)).filter(|n| !n.is_empty()).unwrap_or_else(|| "/".into());
+                let mut out = SIGNED_OUT.lock().unwrap_or_else(|e| e.into_inner());
+                if which == "logout" { out.insert(token.clone()); } else { out.remove(&token); }
+                return Redirect::to(&format!("/_hc/preview/{token}{next}")).into_response();
+            }
+        }
         if method != "GET" && method != "HEAD" {
             return (StatusCode::METHOD_NOT_ALLOWED, "预览里只能打开页面。").into_response();
         }
@@ -239,22 +251,34 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
 // ponytail: in memory, so a restart signs every preview back in; keep it with the token in the ledger if that matters.
 static SIGNED_OUT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
 
-/// Who the preview is signed in as: the member the admin picked in the workbench (`session::preview_as`), else
-/// the stand-in.
-fn seen_as(conn: &crate::db::Connection, picked: Option<i64>) -> serde_json::Value {
-    picked.and_then(|id| crate::members::by_id(conn, id)).map_or_else(|| stand_in(conn), |m| crate::members::member_json(&m))
+/// Who the preview is signed in as, by the admin's pick in the workbench (`session::preview_as`): one of the
+/// system's people, a stand-in with one role only (to see what that role sees), else the stand-in with every role.
+fn seen_as(conn: &crate::db::Connection, picked: Option<String>) -> serde_json::Value {
+    match picked.as_deref() {
+        Some(p) if p.starts_with("tag:") => {
+            let tag = &p["tag:".len()..];
+            serde_json::json!({ "id": 0, "email": "preview", "name": format!("预览 · {tag}"), "end": "", "tag": tag })
+        }
+        Some(p) => p.parse::<i64>().ok().and_then(|id| crate::members::by_id(conn, id)).map_or_else(|| stand_in(conn), |m| crate::members::member_json(&m)),
+        None => stand_in(conn),
+    }
 }
 
 /// A stand-in carrying every role an 端 of the system names (its people's tags), so every part of a page shows.
 /// Not an account: no id, nothing it writes is kept (`Mode::Preview`).
 pub(super) fn stand_in(conn: &crate::db::Connection) -> serde_json::Value {
+    serde_json::json!({ "id": 0, "email": "preview", "name": "预览", "end": "", "tag": roles(conn).join("、") })
+}
+
+/// Every role an 端 of the system names (its people's tags), in order, once each.
+pub(super) fn roles(conn: &crate::db::Connection) -> Vec<String> {
     let mut tags: Vec<String> = vec![];
     for t in crate::ends::load(conn, true).into_iter().flat_map(|e| e.tags) {
         if !tags.contains(&t) {
             tags.push(t);
         }
     }
-    serde_json::json!({ "id": 0, "email": "preview", "name": "预览", "end": "", "tag": tags.join("、") })
+    tags
 }
 
 /// `/api/v1/members/…` asked from the preview frame: signing in (or up) always lets the admin in as whom they

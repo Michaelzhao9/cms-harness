@@ -349,12 +349,15 @@ pub async fn home(app: Office, Extension(user): Extension<AdminUser>, Extension(
                 .filter(|m| reach.as_ref().is_none_or(|r| r.end(m["end"].as_str().unwrap_or_default())))
                 .map(|m| {
                     let name = m["name"].as_str().filter(|n| !n.is_empty()).or(m["email"].as_str()).unwrap_or_default().to_string();
-                    json!({ "id": m["id"], "name": name, "tags": crate::members::tags_of(&m["data"]).join("、"), "on": picked == m["id"].as_i64() })
+                    json!({ "id": m["id"], "name": name, "tags": crate::members::tags_of(&m["data"]).join("、"), "on": picked.as_deref() == Some(m["id"].to_string().as_str()) })
                 })
                 .collect();
-            let tags = crate::ends::load(&conn, true).iter().any(|e| !e.tags.is_empty());
-            let on = people.iter().find(|m| m["on"] == true).map(|m| m["name"].clone());
-            (tags || !people.is_empty()).then(|| json!({ "people": people, "name": on }))
+            let roles: Vec<serde_json::Value> = super::site::roles(&conn).into_iter()
+                .map(|t| { let on = picked.as_deref() == Some(format!("tag:{t}").as_str()); json!({ "tag": t, "on": on }) })
+                .collect();
+            let on = people.iter().find(|m| m["on"] == true).map(|m| m["name"].clone())
+                .or_else(|| roles.iter().find(|r| r["on"] == true).map(|r| r["tag"].clone()));
+            (!roles.is_empty() || !people.is_empty()).then(|| json!({ "people": people, "roles": roles, "name": on }))
         };
         // Only a checked origin goes into the page unescaped.
         let live_base = if addr.admin.is_some() { super::address::normalize(&app.origin).unwrap_or_default() } else { String::new() };

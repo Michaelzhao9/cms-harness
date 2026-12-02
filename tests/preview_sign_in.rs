@@ -53,6 +53,21 @@ async fn the_preview_is_signed_in_as_a_stand_in_with_every_role() {
     let base = preview_base(&app, &cookie).await;
     let m: serde_json::Value = serde_json::from_str(&get_with(&app, &format!("{base}/shop/_fn/me"), None).await.2).unwrap();
     assert_eq!(m["member"]["name"], "预览", "back to every role");
+    // A role, picked in the workbench: a stand-in with that one role, to see what that role sees.
+    let (_, _, page) = get_with(&app, "/admin", Some(&cookie)).await;
+    assert!(page.contains("value=\"tag:销售\"") && page.contains("value=\"tag:仓库\""), "the workbench offers the roles");
+    assert_eq!(post_form(&app, "/admin/prefs", Some(&session), &[("as", "tag:仓库")]).await.0, axum::http::StatusCode::SEE_OTHER);
+    let base = preview_base(&app, &cookie).await;
+    let m: serde_json::Value = serde_json::from_str(&get_with(&app, &format!("{base}/shop/_fn/me"), None).await.2).unwrap();
+    assert_eq!((&m["member"]["tag"], &m["member"]["name"]), (&json!("仓库"), &json!("预览 · 仓库")), "{m}");
+    assert_eq!(post_form(&app, "/admin/prefs", Some(&session), &[("as", "tag:会计")]).await.0, axum::http::StatusCode::BAD_REQUEST, "only a role the system has");
+    // The site's own sign-in form, sent from the preview: in as the pick, back to the page it names.
+    post_json(&app, &format!("{base}/api/v1/members/logout"), None, json!({})).await;
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&get_with(&app, &format!("{base}/shop/_fn/me"), None).await.2).unwrap()["member"], json!(null));
+    let (status, headers, _) = post_form(&app, &format!("{base}/account/login"), None, &[("email", ""), ("password", ""), ("next", "/shop/")]).await;
+    assert_eq!((status, headers[axum::http::header::LOCATION].to_str().unwrap()), (axum::http::StatusCode::SEE_OTHER, format!("{base}/shop/").as_str()));
+    let m: serde_json::Value = serde_json::from_str(&get_with(&app, &format!("{base}/shop/_fn/me"), None).await.2).unwrap();
+    assert_eq!(m["member"]["tag"], "仓库", "signed in again, as the pick");
     // A page in the frame asks before a JSON call (it is sandboxed): the preview says yes.
     let req = axum::http::Request::builder().method("OPTIONS").uri(format!("{base}/shop/_fn/add"));
     let (status, headers, _) = send(&app, req, None, axum::body::Body::empty()).await;
