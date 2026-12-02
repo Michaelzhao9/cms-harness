@@ -2053,6 +2053,7 @@ function fillInsp() {
     'background-image': grad ? `linear-gradient(${grad.angle}deg,${grad.a},${grad.b})` : null,
   };
   for (const b of $$('[data-i-set]', insp)) b.setAttribute('aria-pressed', String(now[b.dataset.iSet] === b.dataset.v));
+  paintRanges(insp);
   const alt = $('[data-i-alt]', insp);
   // What a picture taken from data says of itself is kept with the data.
   alt.closest('label').hidden = typeof csel.alt !== 'string';
@@ -2353,6 +2354,7 @@ function openImageEditor() {
   img.onload = () => {
     editingImage = { src: sel.src, tag: sel.tag, png: /\.(png|webp|gif)(\?|$)/i.test(from), img, turn: 0, flipH: false, flipV: false, adjust: { brightness: 1, contrast: 1, saturate: 1 }, crop: null, ratio: '' };
     for (const r of $$('[data-adjust]', imged)) r.value = '1';
+    paintRanges(imged);
     for (const b of $$('[data-ratio]', imged)) b.setAttribute('aria-pressed', String(b.dataset.ratio === ''));
     imged.showModal();
     drawEditor(true);
@@ -2515,6 +2517,7 @@ if (imged) {
     if (!e) return;
     Object.assign(e, { turn: 0, flipH: false, flipV: false, adjust: { brightness: 1, contrast: 1, saturate: 1 }, ratio: '' });
     for (const r of $$('[data-adjust]', imged)) r.value = '1';
+    paintRanges(imged);
     for (const b of $$('[data-ratio]', imged)) b.setAttribute('aria-pressed', String(b.dataset.ratio === ''));
     drawEditor(true);
   });
@@ -2921,6 +2924,19 @@ if (pubbed) {
   history.replaceState(null, '', url);
   setTimeout(() => dismiss(pubbed), 6000);
 }
+
+// ---------- sliders: the line is filled as far as the knob ----------
+
+/** Says where a slider's knob is, as a part of its line (`--p`), so the stylesheet can fill the line up to it. */
+function paintRange(el) {
+  const min = Number(el.min) || 0, max = Number(el.max) || 100;
+  el.style.setProperty('--p', `${max > min ? ((Number(el.value) - min) / (max - min)) * 100 : 0}%`);
+}
+function paintRanges(root = document) {
+  for (const el of $$('input[type=range]', root)) paintRange(el);
+}
+document.addEventListener('input', (e) => { if (e.target instanceof HTMLInputElement && e.target.type === 'range') paintRange(e.target); });
+paintRanges();
 
 // ---------- forms that show their buttons only once changed ----------
 
