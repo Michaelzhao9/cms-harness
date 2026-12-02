@@ -114,6 +114,10 @@ async fn shown(app: Shared, req: Request) -> Response {
     }
 }
 
+/// Where the preview's script reports the calls a page made, under the preview's own address: no site file can
+/// be there (`site::check_path` keeps `_hc/` for the environment).
+const SEEN: &str = "/_hc/asked";
+
 /// `GET /_hc/preview/<token>/<path>`: the draft site for the admin's preview frame. The frame is sandboxed (an
 /// opaque origin that sends no cookie), so the token in the path is the permission; see `session::issue_preview`.
 /// The page's absolute paths are rewritten to stay under this prefix, so its stylesheets, scripts, module imports,
@@ -151,6 +155,12 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
         };
         // A system gone, or one the admin no longer reaches, is nothing to them.
         let Some(site) = a.system(&system).filter(|s| actor.as_ref().is_some_and(|actor| crate::systems::may(&a, actor, s))) else { return gone() };
+        // What the page in the frame says it asked a back end for, as it ran (`preview.js`): kept for the system's
+        // checks (`wrap::saw`). Nothing is done with it here.
+        if method == "POST" && path == SEEN {
+            crate::wrap::saw(&site, &body);
+            return (StatusCode::NO_CONTENT, [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")]).into_response();
+        }
         // On the writer from here: a function called from the frame runs on it.
         let conn = site.conn();
         // The preview of an admin with surfaces of their own shows those surfaces' drafts: a page or a function of

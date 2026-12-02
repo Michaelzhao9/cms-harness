@@ -406,6 +406,8 @@ cargo build --release
 
 **把前端接进来。** `wrap_project` 把一个项目的 zip 放进一个端：它自己找出要对外提供的那一层（`dist`、`build`、`out`），把项目自己的文件里从 `/` 开始写的地址挪到这个端的网址下，把写在页面里的脚本移成文件；脚本请求后端的地址原样不动。然后 `read_front_end` 列出页面发出的每一个请求（`fetch`、`axios`、`XMLHttpRequest`、`EventSource`、表单），每个带上请求方式、在哪些文件里、附近的代码，AI 照着写出回答它们的路由。`check_end` 说出一个端还差什么才能照原样工作。
 
+**跑起来再对一遍。** 读代码找地址总有读不到的：打包压缩过的、地址运行时才拼出来的。所以还有一层是真的看它跑：在后台预览里打开这个前端、点一遍、把能做的操作做一遍，页面实际发出的每个请求（`fetch`、`XMLHttpRequest`、`WebSocket`、`EventSource`、`sendBeacon`、表单，连同发往别的服务器的）都会记下来，同一个接口的多次调用合成一条（`/api/orders/:id`）。`read_front_end` 的 `seen` 列出它们和草稿现在接不接得住；`check_end` 把接不住的列进 `problems`，写着“预览里实际请求过”，有一个没接住就不算通过。没人在预览里打开过时（`seen` 是 0），`check_end` 会直说它的“通过”只是照代码读的。记录只在内存里，重启后重新点一遍；换了前端会自动清掉，也可以带 `forget_seen: true` 手动清。
+
 **把系统拿出去。** `cms-harness take-out <系统> [目录]` 写出它已发布的页面（访客看到的样子）、其他网站文件和上传的文件、`data/app.db`（系统自己的表和行，不带 harness 记迁移的那张表）、`data/collections/`（每个集合的定义和线上的记录）、`data/people.json`（系统的账号、标签和 Argon2id 密码哈希）、`INTERFACE.md`（页面实际请求的地址，合上 `routes.json` 和 `_server/interface.md`；请求 `/api/v1/…`、`/account/…`、`/_fn/…`、`/_hc/…` 的都标成要替换的 harness 服务，写明它原来做什么），再加一份 `README.md`。账本、后台账号、登录会话、密钥、函数代码一样不带。
 </details>
 

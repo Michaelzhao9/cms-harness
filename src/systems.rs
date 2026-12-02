@@ -53,6 +53,10 @@ pub struct System {
     /// The same, kept however old, with the count of writes it was read at: what the front door goes by before
     /// anything is read for a request (`routes_seen`). `None` until the first read.
     seen_routes: Mutex<Option<(u64, Arc<Vec<crate::appdata::Route>>)>>,
+    /// What its front ends really asked for while someone ran them in the admin's preview (`wrap::saw`).
+    // ponytail: in memory, so a restart forgets it; it is rebuilt by opening the preview again. Keep it in the
+    // system's database if what was seen must outlast the server.
+    pub asked: Mutex<Vec<crate::wrap::Seen>>,
 }
 
 impl System {
@@ -122,6 +126,7 @@ impl System {
             app: Mutex::new(None),
             live_routes: Default::default(),
             seen_routes: Mutex::new(None),
+            asked: Mutex::default(),
         }
     }
 

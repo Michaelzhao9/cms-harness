@@ -231,6 +231,10 @@ pub(super) struct CheckEnd {
     /// The surface's name; empty for the site itself.
     #[serde(default)]
     pub(super) end: String,
+    /// true: first forget the calls seen in the preview so far (`seen`), when the front end has changed since and
+    /// what an older one asked no longer counts.
+    #[serde(default)]
+    pub(super) forget_seen: bool,
 }
 
 /// (status, current content) of a site file that exists; the draft copy when there is one.
@@ -450,6 +454,10 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
         changes::save_draft(&tx, actor, &Target::Setting(crate::canvas::KEY.into()), &doc, note)?;
     }
     tx.commit().map_err(fail)?;
+    // Another front end is in now: what the one before it was seen to ask in the preview no longer counts.
+    if written > 0 || deleted > 0 {
+        crate::wrap::forget_seen(sys);
+    }
     let mut out = wrapped.report;
     out["written"] = json!(written);
     out["unchanged"] = json!(paths.len() - written);

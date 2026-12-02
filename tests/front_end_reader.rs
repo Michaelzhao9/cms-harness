@@ -148,3 +148,92 @@ fn the_self_check_does_not_pass_a_front_end_whose_socket_or_other_server_nothing
     assert_eq!(c["ok"], true, "{c:#}");
     assert_eq!(c["unsure"], json!([]), "what is answered through its base is not left in doubt: {c:#}");
 }
+
+// ---- what a front end really asks, seen in the preview ----
+
+/// The preview's own address for the builder's session: `/_hc/preview/<token>`.
+async fn preview_of(app: &cms_harness::Shared) -> String {
+    let s = admin_session(app, "builder").await;
+    let (_, _, page) = get_with(app, "/admin", Some(&s.0)).await;
+    let at = page.find("/_hc/preview/").expect("the admin frames the preview");
+    page[at..at + "/_hc/preview/".len() + 32].to_string()
+}
+
+/// What the preview's script would report of the calls a page made.
+async fn report(app: &cms_harness::Shared, base: &str, calls: Value) -> axum::http::StatusCode {
+    let req = axum::http::Request::post(format!("{base}/_hc/asked")).header(axum::http::header::CONTENT_TYPE, "text/plain").body(axum::body::Body::from(calls.to_string())).unwrap();
+    tower::ServiceExt::oneshot(cms_harness::api::router(app.clone()), req).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn what_a_page_really_asked_in_the_preview_is_kept_and_held_against_the_back_end() {
+    let app = app();
+    let b = builder();
+    // A front end whose code says nothing a reader could find: every address is put together as it runs.
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "content": "<!doctype html><html><body><script src=\"/app.js\"></script></body></html>", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "app.js", "content": "const p = ['', 'rpc', 'orders'].join('/'); window.load = (id) => window[['fe', 'tch'].join('')](p + '/' + id);", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "data.json", "content": "[]", "note": "t" }));
+    let read = ok(&app, &b, "read_front_end", json!({}));
+    assert_eq!((read["count"].as_i64(), read["seen"].as_array().map(Vec::len)), (Some(0), Some(0)), "nothing can be read from it, and nobody has run it: {read}");
+    let check = ok(&app, &b, "check_end", json!({}));
+    assert!(check["ok"] == true && check["seen"] == 0 && check["not_checked"].as_str().unwrap().contains("预览里"), "it passes only because nothing is known, and says so: {check}");
+
+    // Someone opens it in the preview and uses it: the page's script reports what it asked.
+    let base = preview_of(&app).await;
+    let calls = json!([
+        { "by": "fetch", "method": "GET", "url": "/rpc/orders/12", "page": "/" },
+        { "by": "fetch", "method": "GET", "url": "/rpc/orders/13?full=1", "page": "/" },
+        { "by": "fetch", "method": "post", "url": "/rpc/orders", "page": "/" },
+        { "by": "socket", "method": "GET", "url": "/live", "page": "/" },
+        { "by": "fetch", "method": "GET", "url": "https://api.old-home.example/v2/me", "page": "/" },
+        { "by": "fetch", "method": "GET", "url": "/data.json", "page": "/" },
+        { "by": "fetch", "method": "GET", "url": "/api/v1/content/news", "page": "/" },
+        { "by": "fetch", "method": "GET", "url": "javascript:alert(1)", "page": "/" },
+        { "by": "fetch" },
+        "not a call",
+    ]);
+    assert_eq!(report(&app, &base, calls).await, axum::http::StatusCode::NO_CONTENT);
+    let read = ok(&app, &b, "read_front_end", json!({}));
+    let seen: Vec<(String, String, i64, bool)> = read["seen"].as_array().unwrap().iter().map(|s| (s["method"].as_str().unwrap().to_string(), s["address"].as_str().unwrap().to_string(), s["times"].as_i64().unwrap(), s["answered"].as_bool().unwrap())).collect();
+    assert_eq!(
+        seen,
+        [
+            ("GET".to_string(), "/live".to_string(), 1, false),
+            ("POST".to_string(), "/rpc/orders".to_string(), 1, false),
+            ("GET".to_string(), "/rpc/orders/:id".to_string(), 2, false),
+            ("GET".to_string(), "https://api.old-home.example/v2/me".to_string(), 1, false),
+        ],
+        "each call once, with what varies taken out; a file of its own and the environment's own addresses are no back end: {read:#}"
+    );
+    // The check no longer passes, and says what was really asked.
+    let check = ok(&app, &b, "check_end", json!({}));
+    let problems: Vec<(String, String)> = check["problems"].as_array().unwrap().iter().map(|p| (p["kind"].as_str().unwrap().to_string(), p["at"].as_str().unwrap().to_string())).collect();
+    assert_eq!(check["ok"], false, "{check:#}");
+    for (kind, at) in [("backend", "/rpc/orders/12"), ("backend", "/rpc/orders"), ("socket", "/live"), ("outside_call", "https://api.old-home.example")] {
+        assert!(problems.iter().any(|(k, a)| k == kind && a == at), "{kind} {at}: {problems:?}");
+    }
+    assert!(check["problems"].to_string().contains("预览里实际请求过") && check["seen"] == 4, "{check:#}");
+
+    // Grown to answer them, the back end is found to: by the same calls, tried against the routes as drafted.
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/any.js", "content": "export default () => ({})", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/routes.json", "note": "t", "content": r#"[
+        {"method": "GET", "path": "/rpc/orders/:id", "fn": "any"}, {"method": "POST", "path": "/rpc/orders", "fn": "any"},
+        {"path": "/live", "socket": "live"}, {"method": "GET", "path": "/v2/me", "fn": "any"}]"# }));
+    let check = ok(&app, &b, "check_end", json!({}));
+    assert_eq!(check["problems"].as_array().map(|p| p.iter().map(|p| p["kind"].clone()).collect::<Vec<_>>()), Some(vec![json!("outside_call")]), "the other server is still another server: {check:#}");
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/server.json", "content": r#"{"hosts": ["https://api.old-home.example"]}"#, "note": "t" }));
+    let check = ok(&app, &b, "check_end", json!({}));
+    assert!(check["ok"] == true && check["seen"] == 4 && check["seen_answered"] == 4, "{check:#}");
+    // A route for the wrong method does not answer a call.
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/routes.json", "note": "t", "content": r#"[
+        {"method": "GET", "path": "/rpc/orders/:id", "fn": "any"}, {"method": "GET", "path": "/rpc/orders", "fn": "any"},
+        {"path": "/live", "socket": "live"}, {"method": "GET", "path": "/v2/me", "fn": "any"}]"# }));
+    assert_eq!(ok(&app, &b, "check_end", json!({}))["ok"], false);
+
+    // The front end changed: what the old one asked is forgotten when asked to be.
+    let check = ok(&app, &b, "check_end", json!({ "forget_seen": true }));
+    assert!(check["ok"] == true && check["seen"] == 0, "{check:#}");
+    // Only the preview's own address takes a report: a token nobody was given is nothing.
+    assert_ne!(report(&app, "/_hc/preview/00000000000000000000000000000000", json!([{ "by": "fetch", "method": "GET", "url": "/x", "page": "/" }])).await, axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(ok(&app, &b, "read_front_end", json!({}))["seen"], json!([]));
+}

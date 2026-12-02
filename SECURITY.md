@@ -684,6 +684,13 @@ draft until a person publishes it. What its routes add to the above:
   description is what leaves with a system taken out. A release whose migrations cannot be applied to the data as
   it is is stopped too, with nothing changed; one whose migrations would delete data is never published on an
   agreement made beforehand, only on a person's yes to a card that says what would go.
+- **What a front end asks while it runs in the preview is kept** (`/_hc/preview/<token>/_hc/asked`): the
+  preview's own script reports each call a page makes (its method and address, nothing it sends or receives),
+  and the system's checks hold its drafted back end against them. Only a preview token takes a report, so only
+  an admin's own browsing writes any; what is reported comes from the front end's own page all the same, so it
+  is taken for what a front end's files are: addresses to check, at most 400 a system, each cut to 500
+  characters, kept in memory and never run or fetched. The assistant reads them as it reads the front end's
+  files.
 - **Taken out** (`take-out`), a system carries its own tables and rows, its people with their password hashes, its
   front end and the description: no function code, no key, nothing of the ledger, and not the harness's record of
   which migrations were applied.

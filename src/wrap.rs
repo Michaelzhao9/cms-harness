@@ -762,6 +762,33 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
             );
         }
     }
+    // What it really asked for when someone ran it in the preview, and the drafts do not answer: no reading of its
+    // code is needed to know these are asked. One the reading above has said already is not said twice.
+    let seen = seen_of(sys, conn, end, false);
+    for (s, _) in seen.iter().filter(|(_, answered)| !answered) {
+        let said = |p: &Problems, kind: &str, at: &str| p.list.iter().any(|x| x["kind"] == kind && x["at"] == at);
+        let page = if s.page.is_empty() { "预览里的页面".to_string() } else { format!("页面 {}", s.page) };
+        match (outside(&s.example), s.by.as_str()) {
+            (Some(origin), _) if !hosts.contains(&origin) => {
+                if !said(&p, "outside_call", &origin) {
+                    p.add("outside_call", &s.page, &origin, format!("预览里实际请求过：{page} 要连别的服务器 {origin}（{} {}），被浏览器拦下了。", s.method, s.example), format!("页面不改。{origin} 是这个前端原来的后端的话，在 _server/server.json 的 hosts 里写上它（{{\"hosts\": [\"{origin}\"]}}），再照它请求的地址加路由。是真要连的外面的服务的话，现在连不了：告诉用户，由函数用 services.call 去连。"));
+                }
+            }
+            (origin, by) => {
+                let path = origin.map_or(s.example.as_str(), |o| &s.example[o.len()..]);
+                let kind = if by == "socket" { "socket" } else { "backend" };
+                if said(&p, kind, path) || said(&p, kind, path.trim_end_matches('/')) {
+                    continue;
+                }
+                let name = path.trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("api");
+                let fix = match by {
+                    "socket" => format!("页面不改，在 _server/routes.json 加一条 socket 路由：{{\"path\":\"{path}\",\"socket\":\"名字\",\"fn\":\"收到消息时运行的函数\"}}。"),
+                    _ => format!("页面不改，在系统的后端接住它：_server/routes.json 加一条 {{\"method\":\"{}\",\"path\":\"{}\",\"fn\":\"{name}\"}}，写 _server/_fn/{name}.js，回答的样子照前端读的字段，再写进 _server/interface.md。", s.method, s.address),
+                };
+                p.add(kind, &s.page, path, format!("预览里实际请求过：{page} 发了 {} {path}（{} 次），没有东西接。", s.method, s.times), fix);
+            }
+        }
+    }
     // On its own domain (surfaces on subdomains) it lives at the root it was built for.
     if let (Some(file), false, false, false) = (router, knows_base, end.is_empty(), crate::ends::on_subdomains(app)) {
         p.add(
@@ -791,7 +818,13 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
         // How ready the surface is for its members' assistant, as the drafts stand. Never a problem: a surface
         // need not have one.
         "assistant": crate::assistant::tools::ready(conn, end, Mode::Preview),
-        "not_checked": "这是不开浏览器的检查：脚本运行起来才出的错、登录以后才看得到的内容、脚本里拼出来的地址，它看不到。",
+        // How many calls it was seen to make in the preview, and how many of them the drafts answer.
+        "seen": seen.len(), "seen_answered": seen.iter().filter(|(_, answered)| *answered).count(),
+        "not_checked": if seen.is_empty() {
+            "这是不开浏览器的检查：脚本运行起来才出的错、登录以后才看得到的内容、脚本里拼出来的地址，它看不到。还没有人在后台预览里打开过这个端（seen 是 0）：请管理员在预览里把每个页面点一遍、能做的操作做一遍，页面实际发出的请求会记下来，再查一次，接不住的就会列出来。"
+        } else {
+            "脚本运行起来才出的错、登录以后才看得到的内容，这个检查看不到。页面发出的请求，只算到有人在预览里实际点到过的那些（seen）：没点到的页面和操作，它们的请求还没见过。"
+        },
     }))
 }
 
@@ -1211,6 +1244,121 @@ fn read_script(path: &str, text: &str) -> Reading {
     r
 }
 
+/// One thing a front end asked for while it ran in the admin's preview: what its code really did, whatever the
+/// code reads like (`saw`).
+#[derive(Clone, Debug)]
+pub struct Seen {
+    pub method: String,
+    /// The address with what varies in it taken out (`/api/notes/:id`), or another server's with its origin.
+    pub address: String,
+    /// One address it was asked at, as it was asked (`/api/notes/12`): what a route is tried against.
+    pub example: String,
+    /// How it asked: fetch, client (XMLHttpRequest, a beacon), form, stream, socket.
+    pub by: String,
+    /// The page that asked, as a visitor would have its address.
+    pub page: String,
+    pub times: u32,
+    at: std::time::SystemTime,
+}
+
+/// Most calls kept for one system, and how long one that is not asked again is kept.
+const MAX_SEEN: usize = 400;
+const SEEN_FOR: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
+/// An address with what varies in it taken out: a part that is a number, or a long run of letters and digits (an
+/// id, a token), is `:id`. So one call made for many things is kept once.
+fn shape_of(path: &str) -> String {
+    let varies = |seg: &str| !seg.is_empty() && (seg.bytes().all(|b| b.is_ascii_digit()) || (seg.len() >= 16 && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') && seg.bytes().any(|b| b.is_ascii_digit())));
+    path.split('/').map(|seg| if varies(seg) { ":id" } else { seg }).collect::<Vec<_>>().join("/")
+}
+
+/// Keeps what the preview's script reports of the calls a page made (`preview.js`): a list of
+/// `{ by, method, url, page }`, `url` a path of the site or another server's whole address. Only what could be a
+/// call to a back end is kept: the environment's own addresses are not. At most fifty of one report, each checked,
+/// since the page that sends it is the front end's own.
+pub fn saw(sys: &crate::System, reported: &Value) {
+    let now = std::time::SystemTime::now();
+    let mut seen = sys.asked.lock().unwrap_or_else(|e| e.into_inner());
+    seen.retain(|s| now.duration_since(s.at).is_ok_and(|age| age < SEEN_FOR));
+    for item in reported.as_array().into_iter().flatten().take(50) {
+        let text = |key: &str| item[key].as_str().map(str::trim).filter(|t| t.len() <= 500).unwrap_or_default().to_string();
+        let (url, page) = (text("url"), text("page"));
+        let by = match text("by").as_str() {
+            "fetch" => "fetch",
+            "form" => "form",
+            "stream" => "stream",
+            "socket" => "socket",
+            _ => "client",
+        };
+        let method = match text("method").to_ascii_uppercase().as_str() {
+            m @ ("POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS") => m.to_string(),
+            _ => "GET".to_string(),
+        };
+        let way = url.split(['?', '#']).next().unwrap_or_default();
+        let (address, example) = match outside(&url) {
+            Some(origin) if !url.starts_with("//") => {
+                let rest = way.splitn(4, '/').nth(3).map(|r| format!("/{r}")).unwrap_or_else(|| "/".into());
+                (format!("{origin}{}", shape_of(&rest)), format!("{origin}{rest}"))
+            }
+            None if way.starts_with('/') && !way.starts_with("//") && way.len() > 1 && !already_here(way) && !way.starts_with("/admin") => (shape_of(way), way.to_string()),
+            _ => continue,
+        };
+        match seen.iter_mut().find(|s| s.method == method && s.address == address) {
+            Some(s) => (s.times, s.at) = (s.times.saturating_add(1), now),
+            None => {
+                if seen.len() >= MAX_SEEN {
+                    if let Some(oldest) = seen.iter().enumerate().min_by_key(|(_, s)| s.at).map(|(i, _)| i) {
+                        seen.swap_remove(oldest);
+                    }
+                }
+                seen.push(Seen { method, address, example, by: by.to_string(), page: page.split(['?', '#']).next().unwrap_or_default().to_string(), times: 1, at: now });
+            }
+        }
+    }
+}
+
+/// Forgets what was seen of system `sys`'s front ends in the preview: when the front end has changed and what an
+/// older one asked no longer counts.
+pub fn forget_seen(sys: &crate::System) {
+    sys.asked.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// What was seen of 端 `end` (every 端 when `end` is empty and the system has others; the site itself otherwise),
+/// each with whether the drafts answer it now: (the call, answered). A call that a file of the project answers is
+/// left out: it asked for a file, not for a back end.
+fn seen_of(sys: &crate::System, conn: &Connection, end: &str, every: bool) -> Vec<(Seen, bool)> {
+    let ends = crate::ends::load(conn, true);
+    let routes = crate::appdata::routes(conn, false).ok().flatten().unwrap_or_default();
+    let hosts = crate::appdata::hosts(conn, false);
+    let seen = sys.asked.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut out = vec![];
+    for s in seen {
+        let from = crate::ends::of(&ends, s.page.trim_start_matches('/')).map_or("", |e| e.name.as_str());
+        if !every && from != end {
+            continue;
+        }
+        // Another server's: answered when the system says it answers for it, and a route takes the address.
+        let (path, ours) = match outside(&s.example) {
+            Some(origin) => (s.example[origin.len()..].to_string(), hosts.contains(&origin)),
+            None => (s.example.clone(), true),
+        };
+        let rel = path.trim_start_matches('/');
+        let file = ours && candidates(rel).iter().any(|c| site::exists(conn, Mode::Preview, c) || (!from.is_empty() && site::exists(conn, Mode::Preview, &format!("{from}/{c}"))));
+        if file {
+            continue;
+        }
+        let route = crate::appdata::find(&routes, &s.method, &path).map(|(r, _)| r);
+        let answered = ours
+            && match s.by.as_str() {
+                "socket" => route.is_some_and(|r| r.socket.is_some()),
+                _ => route.is_some() || crate::func::file_of(conn, Mode::Preview, &path).is_some(),
+            };
+        out.push((s, answered));
+    }
+    out.sort_by(|a, b| (a.1, &a.0.address, &a.0.method).cmp(&(b.1, &b.0.address, &b.0.method)));
+    out
+}
+
 /// Everything the front end of an 端 (or of every 端 when `end` is empty) says of the back end it was written for.
 struct FrontEnd {
     asks: Vec<Asked>,
@@ -1334,16 +1482,21 @@ fn front_end(conn: &Connection, end: &str) -> Result<FrontEnd, String> {
     Ok(FrontEnd { asks, bases: listed(bases, "address"), outside: listed(outside, "origin") })
 }
 
-/// Everything the front end of a system (one 端, or every 端 when `end` is empty) asks of a back end, read from its
+/// Everything the front end of a system (one 端, or every 端 when `end` is empty) asks of a back end. Read from its
 /// drafted files: what its scripts fetch or post (straight, through a client, through a helper of their own),
 /// what its forms send and its links point at, what it streams and what it opens a socket to; the bases it puts
-/// before its addresses; the other servers it names. For the AI to grow the back end at exactly those addresses.
-/// Writes nothing.
-pub fn read_front_end(conn: &Connection, end: &str) -> Result<Value, String> {
+/// before its addresses; the other servers it names. And seen (`seen`): what it really asked for while someone
+/// ran it in the admin's preview, each with whether the drafts answer it now. For the AI to grow the back end at
+/// exactly those addresses. Writes nothing.
+pub fn read_front_end(sys: &crate::System, conn: &Connection, end: &str) -> Result<Value, String> {
     let found = front_end(conn, end)?;
     let n = found.asks.len();
+    let seen: Vec<Value> = seen_of(sys, conn, end, end.is_empty())
+        .into_iter()
+        .map(|(s, answered)| json!({ "method": s.method, "address": s.address, "example": s.example, "by": s.by, "page": s.page, "times": s.times, "answered": answered }))
+        .collect();
     Ok(json!({
-        "asks": found.asks, "count": n, "bases": found.bases, "outside": found.outside,
-        "note": "这些是前端文件里写着要请求的地址（host 不是空的那些，是向 outside 里那台服务器请求的：在 hosts 里写上它以后，照 address 加路由）。后端照着它们在 _server/routes.json 里接住，回答的样子看 near 里前端读了哪些字段。method_is 是 guess 的，打开文件确认一下。joined 是 true 的地址前面还拼了别的东西（多半是 bases 里的前缀）：真正请求的是 前缀 + 地址，只有一个前缀时写在 full 里。outside 是前端里写着的别的服务器：要让本系统来回答它，在 _server/server.json 的 hosts 里写上它（{\"hosts\": [\"https://api.example.com\"]}），前端文件不用改。by 是 socket 的要一条 socket 路由。这是照着代码读出来的，不是运行出来的：地址全是运行时拼的、打包压缩过的代码，会有漏的，拿不准就打开文件看。",
+        "asks": found.asks, "count": n, "bases": found.bases, "outside": found.outside, "seen": seen,
+        "note": "这些是前端文件里写着要请求的地址（host 不是空的那些，是向 outside 里那台服务器请求的：在 hosts 里写上它以后，照 address 加路由）。后端照着它们在 _server/routes.json 里接住，回答的样子看 near 里前端读了哪些字段。method_is 是 guess 的，打开文件确认一下。joined 是 true 的地址前面还拼了别的东西（多半是 bases 里的前缀）：真正请求的是 前缀 + 地址，只有一个前缀时写在 full 里。outside 是前端里写着的别的服务器：要让本系统来回答它，在 _server/server.json 的 hosts 里写上它（{\"hosts\": [\"https://api.example.com\"]}），前端文件不用改。by 是 socket 的要一条 socket 路由。asks 是照着代码读出来的，不是运行出来的：地址全是运行时拼的、打包压缩过的代码，会有漏的。seen 是有人在后台预览里把这个前端真的跑起来时，它实际发出的请求（address 里变化的部分写成 :id，example 是其中一次的原样，answered 是草稿现在接不接得住）：这才是准的。seen 是空的，说明还没有人在预览里打开过它：请管理员在预览里把每个页面点一遍、把能做的操作做一遍，再来读一次。",
     }))
 }

@@ -240,7 +240,7 @@ pub async fn take_out(app: &Shared, sys: &crate::System, dir: &Path) -> Result<T
     let mut own: Vec<Call> = vec![];
     // ponytail: wrap's reader reads the drafted files, not the live ones; the same unless a change is waiting to be
     // published. Give it a mode if a system is ever taken out mid-change.
-    for a in crate::wrap::read_front_end(&conn, "")?["asks"].as_array().into_iter().flatten() {
+    for a in crate::wrap::read_front_end(sys, &conn, "")?["asks"].as_array().into_iter().flatten() {
         let method = a["method"].as_str().unwrap_or("GET");
         // The whole address where the front end puts a base before it (`wrap::read_front_end`).
         let path = a["full"].as_str().or(a["address"].as_str()).unwrap_or_default().split(['?', '#']).next().unwrap_or_default();

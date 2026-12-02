@@ -78,9 +78,57 @@
   };
   const inPreview = (v) => { const u = fromPage(v); return typeof u === "string" && BASE && SITE_PATH.test(u) ? BASE + u : u; };
   const realFetch = window.fetch;
-  if (realFetch) window.fetch = function (input, init) { return realFetch.call(window, inPreview(input), init); };
+
+  // What the page asks of a back end as it runs is told to the environment, which keeps it for the system's checks:
+  // a back end grown for this front end is then held against what the front end really asks, not only against
+  // what its code reads like. Told in small batches, to the preview's own address; never read back here.
+  const asked = [];
+  let telling = 0;
+  const tell = (by, method, url) => {
+    try {
+      const abs = new URL(String(url), location.href);
+      // The page's own host (the preview's, or the live one a socket is opened on) is the site: only the path counts.
+      const here = abs.host === location.host;
+      let at = here ? abs.pathname + abs.search : abs.protocol.replace(/^ws/, "http") + "//" + abs.host + abs.pathname + abs.search;
+      if (here && BASE && at.startsWith(BASE)) at = at.slice(BASE.length) || "/";
+      if (here && at.startsWith("/_hc/")) return;
+      asked.push({ by, method: String(method || "GET").toUpperCase(), url: at, page: path().split(/[?#]/)[0] });
+      if (!telling) telling = setTimeout(flush, 250);
+    } catch (e) { /* an address that cannot be read is not told */ }
+  };
+  const flush = () => {
+    telling = 0;
+    const batch = asked.splice(0, 50);
+    if (!batch.length || !BASE || !realFetch) return;
+    realFetch.call(window, BASE + "/_hc/asked", { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify(batch), keepalive: true }).catch(() => {});
+    if (asked.length) telling = setTimeout(flush, 250);
+  };
+  window.addEventListener("pagehide", flush);
+
+  if (realFetch) window.fetch = function (input, init) {
+    const url = input && typeof input === "object" && "url" in input ? input.url : input;
+    tell("fetch", (init && init.method) || (input && input.method), fromPage(url));
+    return realFetch.call(window, inPreview(input), init);
+  };
   const realOpen = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function (method, url, ...rest) { return realOpen.call(this, method, inPreview(url), ...rest); };
+  XMLHttpRequest.prototype.open = function (method, url, ...rest) { tell("client", method, fromPage(url)); return realOpen.call(this, method, inPreview(url), ...rest); };
+  // A socket, a stream and a beacon are opened as the page asks; they are only told.
+  for (const [name, by] of [["WebSocket", "socket"], ["EventSource", "stream"]]) {
+    const Real = window[name];
+    if (!Real) continue;
+    const Told = function (url, ...rest) { tell(by, "GET", url); return new Real(url, ...rest); };
+    Told.prototype = Real.prototype;
+    for (const k of ["CONNECTING", "OPEN", "CLOSING", "CLOSED"]) if (k in Real) Told[k] = Real[k];
+    try { window[name] = Told; } catch (e) { /* left as it is */ }
+  }
+  if (navigator.sendBeacon) {
+    const realBeacon = navigator.sendBeacon.bind(navigator);
+    try { navigator.sendBeacon = (url, data) => { tell("client", "POST", url); return realBeacon(url, data); }; } catch (e) { /* left as it is */ }
+  }
+  document.addEventListener("submit", (e) => {
+    const f = e.target;
+    if (f && f.getAttribute && f.getAttribute("action")) tell("form", f.getAttribute("method") || "GET", f.getAttribute("action"));
+  }, true);
 
   // The page's path as a visitor sees it: without the preview's prefix.
   const path = () => {
