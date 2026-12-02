@@ -106,6 +106,24 @@ async fn only_an_admin_who_has_the_surface_opens_its_page() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_end_nobody_signs_in_to_has_no_assistant() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "set_end", json!({ "name": "info", "title": "介绍", "note": "n" }));
+    let top = account(&app, "top@test", "builder", None).await;
+    let (_, _, page) = get_with(&app, "/admin", Some(&top.0)).await;
+    assert!(!nav_of(&page).contains("/assistant"), "no member login, no accounts: {}", nav_of(&page));
+    // Its page still opens for whoever goes there, and is marked in the sidebar while open.
+    let (status, _, page) = get_with(&app, "/admin/e/info/assistant", Some(&top.0)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(nav_of(&page).contains("/admin/e/info/assistant"));
+    // Once visitors can sign in to the site, the site has one.
+    ok(&app, &b, "set_member_login", json!({ "enabled": true, "note": "n" }));
+    let (_, _, page) = get_with(&app, "/admin", Some(&top.0)).await;
+    assert!(nav_of(&page).contains("href=\"/admin/assistant\"") && !nav_of(&page).contains("/admin/e/info/assistant"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn saving_checks_the_three_with_one_request_and_never_shows_the_key() {
     let app = app();
     shelf(&app);

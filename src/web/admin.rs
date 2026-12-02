@@ -233,6 +233,9 @@ pub fn nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &s
             // Its assistant's settings (the model's address, key and name) are a page of the folder too, right
             // below its people: an admin's, like the rest of what the surface runs on.
             let at_assistant = current == format!("ai:{name}");
+            // It talks only to someone signed in at this 端 (`web::assistant`): an 端 nobody signs in to has no
+            // use for one. Signing in is the system's one list, the site's member login, or the 端's own accounts.
+            let signs_in = shared.is_some() || if site { members } else { people || !e["accounts"].is_null() };
             let in_config = at_people || at_basics || at_assistant || set_up.iter().any(|c| shown(c, current));
             if people || !set_up.is_empty() || builds {
                 let mut items = set_up.clone();
@@ -242,7 +245,7 @@ pub fn nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &s
                     "basics": builds.then(|| json!({ "href": if site { "/admin/basics".to_string() } else { format!("/admin/e/{name}/basics") }, "here": at_basics })),
                     "items": items,
                     "people": people.then(|| json!({ "href": href, "here": at_people, "title": title })),
-                    "assistant": (builds && e["status"] != "deleting").then(|| json!({ "href": if site { "/admin/assistant".to_string() } else { format!("/admin/e/{name}/assistant") }, "here": at_assistant })),
+                    "assistant": (builds && e["status"] != "deleting" && (signs_in || at_assistant)).then(|| json!({ "href": if site { "/admin/assistant".to_string() } else { format!("/admin/e/{name}/assistant") }, "here": at_assistant })),
                     "open": in_config || user.prefs[format!("cfg_{name}")] == "open",
                     "pending": set_up.iter().any(|c| c["pending"] == true),
                 });

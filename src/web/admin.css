@@ -948,7 +948,11 @@ body.signin { background: #efeff1; }
 .brand .menu.sys > summary .label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .brand .menu.sys > summary .icon { flex-shrink: 0; color: var(--muted); }
 .brand .menu.sys > summary:hover, .brand .menu.sys[open] > summary { background: rgba(0, 0, 0, .05); }
-.brand .menu.sys .pop { top: 34px; left: -6px; right: auto; min-width: 200px; }
+/* The list of systems opens under the whole brand row, as wide as the sidebar inside it: the sidebar scrolls, so
+   anything wider than it would be cut off at its edge. */
+.brand:has(.menu.sys) { position: relative; }
+.brand .menu.sys { position: static; }
+.brand .menu.sys .pop { top: calc(100% + 4px); left: 0; right: 0; min-width: 0; }
 .collapsed .nav .brand .menu.sys { display: none; }
 .unused-note { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin: 0 28px 14px; padding: 12px 14px; border-radius: 10px; background: var(--tint); font-size: 13px; }
 .unused-note p { margin: 0; flex: 1 1 280px; }
