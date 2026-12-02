@@ -1086,7 +1086,7 @@ Webhook 地址要以 https:// 开头。	A webhook address starts with https://.
 适配情况	Fit
 把现成的项目包进来	Bring in a project you already have
 上传 zip	Upload a zip
-已经有一个做好的网站或网页应用？把它的文件夹压成 zip 交过来。构建结果会放进一个端，写死的地址自动改到这个端的网址下，放不进来的会列出来。进来以后都是草稿。	Already have a website or web app? Zip its folder and hand it over. The built output goes into a surface, addresses written from the root are moved under the surface's own address, and whatever cannot come in is listed. Everything arrives as a draft.
+已经有一个做好的网站或网页应用？把它的文件夹压成 zip 交过来。构建结果原样放进一个端，一个字节都不改，放不进来的会列出来。进来以后都是草稿。	Already have a website or web app? Zip its folder and hand it over. The built output goes into a surface exactly as it is, not a byte changed, and whatever cannot come in is listed. Everything arrives as a draft.
 项目的 zip	The project's zip
 最大 50 MB	up to 50 MB
 放进哪个端	Which surface it goes into
@@ -1100,11 +1100,10 @@ Webhook 地址要以 https:// 开头。	A webhook address starts with https://.
 这次包进来的	What just came in
 放进来的文件	Files brought in
 取自	from
-改到这个端网址下的地址	Addresses moved under this surface
-从页面里移成文件的脚本	Scripts moved out of pages into files
+写在页面里的脚本：原样留在页面里照常运行	Scripts written into pages: left in them, and they run
 段	
-带别的框架花括号、按原样输出的页面	Pages with another framework's braces, served as they are
-它自己管网址：多放了一份首页来回答	It routes itself: a copy of its home page answers
+它自己管网址：找不到文件的地址由它的首页回答	It routes itself: its home page answers every address that names no file
+没有页面用到的文件：原样存着，访客打不开	Files no page seems to use: kept as they are, not open to visitors
 没放进来：不在对外提供的那一层	Left out: not in the folder that is served
 没放进来：	Left out: 
 还差什么	What is still missing
@@ -1140,9 +1139,12 @@ _fn 文件夹留给这里的服务器端函数	the _fn folder is kept for server
 这个端自己管网址：它里面找不到文件的地址都由它的 200.html 回答。	This surface routes itself: its 200.html answers every address in it that names no file.
 这是不开浏览器的检查：脚本运行起来才出的错、登录以后才看得到的内容、脚本里拼出来的地址，它看不到。	This check opens no browser: errors that only show when scripts run, content behind a login, and addresses a script puts together are beyond it.
 原样保留、由系统后端接住的调用	Back-end calls kept as they are, for the system's back end to answer
-这个项目自己管网址，所以多放了一份首页（200.html）来回答它里面所有找不到文件的地址。	This project routes itself, so a copy of its home page (200.html) answers every address in it that names no file.
+这个项目自己管网址：它里面找不到文件的地址都由它的首页（index.html）回答。	This project routes itself: its home page (index.html) answers every address in it that names no file.
+这个端自己管网址：它里面找不到文件的地址都由它的首页（index.html）回答。	This surface routes itself: its home page (index.html) answers every address in it that names no file.
+没有页面用到的脚本、数据和说明文件（unreached 里列的，比如 server.js、config.json、package.json）也原样存进来了，拿出去时会带上，但访客打不开：它们常有密码、密钥。哪个其实是页面要用的（脚本里拼出来的文件名这里看不出），确认里面没有不该公开的东西以后，用 set_site_settings 把它从 held_back 里去掉。	Scripts, data and notes no page seems to use (listed under unreached, such as server.js, config.json, package.json) are kept as they came and go with a take-out, but visitors cannot open them: they often hold passwords or keys. If a page does use one (a file name a script puts together is beyond this check), make sure nothing in it must stay private, then take it off held_back with set_site_settings.
+unreached 里的文件存着、拿出去时会带上，但访客打不开（held_back）。哪个其实是页面要用的，确认里面没有密码、密钥以后，用 set_site_settings 把它从 held_back 里去掉。	The files under unreached are kept and go with a take-out, but visitors cannot open them (held_back). If a page does use one, make sure it holds no passwords or keys, then take it off held_back with set_site_settings.
 它自己管网址，却不是为这个端的网址构建的	It routes itself, but was not built for this surface's address
-对话补不了这一条：把项目按这个端的网址重新构建，再包一次；或者把它包成网站本身。	The chat cannot mend this one: build the project for this surface's address and bring it in again, or bring it in as the site itself.
+前端不改：让每个端用自己的域名（设置 → 网址），或者把它包成网站本身。	The front end stays as it is: give each surface its own domain (Settings → Address), or bring it in as the site itself.
 现在做不到：这里的页面不能嵌入别的网站。可以改成一个指向它的链接。	Not possible for now: pages here cannot embed another site. A link to it works.
 有人提交了内容、发布了修改时，往群里或手机上发一条消息。把地址贴进来就行，是哪一家从地址上认：飞书、企业微信、钉钉、Slack、Discord、Telegram、Teams、Google Chat，还有 Bark、ntfy、Server酱、PushPlus。别的服务填你自己的地址。	Sends a message to a group or a phone when someone submits content or a change is published. Paste the address and the service is recognised from it: Feishu (Lark), WeCom, DingTalk, Slack, Discord, Telegram, Teams, Google Chat, and the push services Bark, ntfy, ServerChan and PushPlus. For anything else, give an address of your own.
 飞书、钉钉的机器人开了签名（加签）才填	only when the Feishu or DingTalk robot has signing turned on

@@ -445,6 +445,7 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
     for (path, content) in &wrapped.files {
         written += changes::stage_file(&tx, actor, path, content, note)? as usize;
     }
+    crate::wrap::mark(&tx, actor, end, &wrapped, note)?;
     if let Some(doc) = canvas {
         changes::save_draft(&tx, actor, &Target::Setting(crate::canvas::KEY.into()), &doc, note)?;
     }

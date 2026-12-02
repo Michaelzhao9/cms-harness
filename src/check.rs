@@ -183,7 +183,7 @@ pub fn inspect(app: &App, sys: &crate::System, conn: &Connection, path: &str, st
         warnings.push(format!("{images_sent_whole} 张上传的图片是整张原图直接放上去的：改用 {{{{ img(图片, alt=…) }}}}，或者只要网址时用 {{{{ 图片|thumb(640) }}}}，访客才不用下载整张大图。"));
     }
     // Script the page carries inside itself, and what it loads from sites not allowed, never runs on the live site.
-    let will_not_work = crate::wrap::policy(html, &crate::pages::script_origins(conn, true));
+    let will_not_work = crate::wrap::policy(conn, path, html, &crate::pages::script_origins(conn, true));
     json!({
         "path": path, "status": status, "ok": broken.is_empty() && missing.is_empty() && will_not_work.is_empty(),
         "title": title, "headings": headings, "broken_links": broken, "missing_files": missing, "will_not_work": will_not_work,

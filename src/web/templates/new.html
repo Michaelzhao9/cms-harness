@@ -26,7 +26,7 @@
 
 <section aria-labelledby="new-wrap">
 <h2 id="new-wrap">{{ "把现成的项目包进来"|t }}</h2>
-<p class="lede">{{ "已经有一个做好的网站或网页应用？把它的文件夹压成 zip 交过来。构建结果会放进一个端，写死的地址自动改到这个端的网址下，放不进来的会列出来。进来以后都是草稿。"|t }}</p>
+<p class="lede">{{ "已经有一个做好的网站或网页应用？把它的文件夹压成 zip 交过来。构建结果原样放进一个端，一个字节都不改，放不进来的会列出来。进来以后都是草稿。"|t }}</p>
 <form class="fields" method="post" action="/admin/env/wrap" enctype="multipart/form-data">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <div class="fd"><label class="lb" for="w-file">{{ "项目的 zip"|t }}<span class="req">{{ "最大 50 MB"|t }}</span></label><input id="w-file" type="file" name="file" accept=".zip,application/zip" required></div>
