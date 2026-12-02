@@ -1692,6 +1692,7 @@ async function canvasInfo() {
 }
 
 function closeBar() {
+  canvasAsking(false);
   csel = null;
   if (cbar) cbar.hidden = true;
   closeCtx();
@@ -1714,6 +1715,7 @@ if (cbar && frame) {
       // A record's own page is that record's to lay out: an edit there is of this one record unless said otherwise.
       // Known as the element is selected, before the drag that may come with the same press is saved.
       if (!same) onlyThisPage = !!m.own;
+      if (!same) canvasAsking(false);
       fillBar();
       cbar.hidden = false;
       placeBar();
@@ -1878,6 +1880,23 @@ if (cbar && frame) {
   for (const b of $$('[data-c-layer]', stage)) b.addEventListener('click', () => canvasLayer(Number(b.dataset.cLayer)));
   $('[data-c-hide]', stage).addEventListener('click', canvasHide);
   $('[data-c-ai]', cbar).addEventListener('click', canvasAsk);
+  // What is written in the bar goes to the assistant as a message about this element, as if written in the chat.
+  $('[data-c-askform]', cbar).addEventListener('submit', (e) => {
+    e.preventDefault();
+    const text = $('[data-c-askinput]', cbar).value.trim();
+    if (!text || !csel || !ask || !composer) return;
+    canvasAttach();
+    ask.value = text;
+    fitAsk();
+    canvasAsking(false);
+    composer.requestSubmit();
+  });
+  $('[data-c-askinput]', cbar).addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    canvasAsking(false);
+  });
   document.addEventListener('keydown', (e) => {
     const typing = e.target.closest?.('input, textarea, [contenteditable]');
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && !typing && (done.length || undone.length)) {
@@ -2055,10 +2074,33 @@ function canvasHide() {
 }
 
 /** Hands the selected element to the chat: what is asked next is asked about it. */
-function canvasAsk() {
-  if (!csel) return;
+function canvasAttach() {
   picked = [{ path: page.path || '/', selector: `[data-hc-src="${csel.src}"]`, text: csel.text, change: null }];
   renderChips();
+}
+
+/** Shows the bar as one line to write on (`on`), or as its buttons again. */
+function canvasAsking(on) {
+  const row = cbar && $('[data-c-askform]', cbar);
+  if (!row || row.hidden === !on) return;
+  cbar.classList.toggle('asking', on);
+  row.hidden = !on;
+  // The bar is another size now: it is measured again where it is put.
+  barSize = null;
+  placeBar();
+  const input = $('[data-c-askinput]', row);
+  if (on) {
+    input.value = '';
+    input.focus({ preventScroll: true });
+  }
+}
+
+/** Asks the assistant about the selected element. Where it can answer now, the question is written right at the
+ * element, in the bar, and sent from there; else the chat is opened with the element attached. */
+function canvasAsk() {
+  if (!csel) return;
+  if (ask && !ask.disabled && !ask.value.trim() && $('[data-c-askform]', cbar)) return canvasAsking(true);
+  canvasAttach();
   if (mode() === 'mini') setMode('floating', true);
   else ask?.focus();
 }

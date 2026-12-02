@@ -266,7 +266,7 @@ async fn the_workbench_offers_the_panel_the_palette_and_the_sheets_in_both_langu
     for kind in cms_harness::canvas::kinds() {
         assert!(page.contains(&format!("data-tool=\"{kind}\"")), "the palette has no {kind}");
     }
-    for piece in ["data-insp", "data-ctxmenu", "data-lib", "data-embed", "data-imged", "data-tool=\"library\"", "data-tool=\"embed\"", "data-i-num=\"rotate\"", "data-i-filter=\"grayscale\""] {
+    for piece in ["data-insp", "data-ctxmenu", "data-lib", "data-embed", "data-imged", "data-tool=\"library\"", "data-tool=\"embed\"", "data-i-num=\"rotate\"", "data-i-filter=\"grayscale\"", "data-c-askform"] {
         assert!(page.contains(piece), "{piece}");
     }
     for font in cms_harness::canvas::FONTS {

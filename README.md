@@ -199,6 +199,7 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
 - 🎯 **Point, then say.** Pick a few elements in the preview and tell the chat *"make these dark"*: it knows which ones you mean.
 - 🧭 **Navigation as a list.** **Navigation** in the toolbar shows the menu as lines of a name and where it goes: rename, point elsewhere, move up or down, remove, add one.
 - 💾 **Hand edits are drafts, each undoable.** Until publish, the pencil in the toolbar lists every hand edit in words, and any single one can be undone, days later too. At publish it is written into the page file it belongs to, and a system taken out keeps it.
+- ✨ **Ask right at the element.** Select something and press the sparkle in its bar (or right-click → Ask AI): the bar becomes one line to write on. Type *"make it dark, a little larger"*, press Enter, and the AI changes that element.
 - 🤝 **The AI knows what you did.** It sees your hand edits and carries them through its rewrites. A rewrite that would lose one is refused until you agree.
 - ⚠️ **It warns, it doesn't guess.** Hand-edited elements that end up off screen, on top of other content or with text under 12 px are counted in the toolbar, with a jump to each.
 

@@ -147,6 +147,11 @@
 <button type="button" class="cb" aria-label="{{ '问 AI'|t }}" data-c-ai>{{ i.icon("sparkle", 16) }}</button>
 <button type="button" class="cb" aria-label="{{ '复制一份'|t }}" aria-keyshortcuts="Meta+D" data-c-copy>{{ i.icon("copy", 15) }}</button>
 <button type="button" class="cb" aria-label="{{ '删除'|t }}" aria-keyshortcuts="Delete" data-c-remove>{{ i.icon("trash", 15) }}</button>
+<form class="cask" data-c-askform hidden>
+{{ i.icon("sparkle", 16) }}
+<input type="text" maxlength="2000" autocomplete="off" placeholder="{{ '让 AI 改它：比如“换成深色，字再大一点”'|t }}" aria-label="{{ '让 AI 改这个元素'|t }}" data-c-askinput>
+<button type="submit" class="cask-go" aria-label="{{ '发送'|t }}">{{ i.icon("arrow-up", 14) }}</button>
+</form>
 </div>
 <div class="ctx" role="menu" tabindex="-1" aria-label="{{ '对这个元素'|t }}" data-ctxmenu hidden>
 <button type="button" role="menuitem" data-ctx-do="write">{{ i.icon("text-t", 15) }}{{ "改文字"|t }}<kbd>↵</kbd></button>
