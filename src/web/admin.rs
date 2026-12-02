@@ -685,6 +685,10 @@ fn publish_page(app: &Office, user: &AdminUser, checked: Option<&[String]>, note
         let conn = app.sys.conn();
         crate::hand::count(&conn).and_then(|_| crate::hand::newest(&conn)).map_err(content::internal)?
     };
+    // What each migration that waits would do to the system's own data as it is now, in words: a reviewer reads
+    // that, not SQL.
+    // ponytail: the migrations are tried here and again by the dry run below; try them once if they get slow.
+    let foreseen = crate::appdata::foresee(&app.sys.conn(), &app.sys.home, &app.sys.name);
     let mut items = vec![];
     let mut publishable = vec![];
     for p in pending.as_array().into_iter().flatten() {
@@ -693,8 +697,13 @@ fn publish_page(app: &Office, user: &AdminUser, checked: Option<&[String]>, note
         let can = changes::may_publish(&actor, &target);
         let (crumb, pairs, summary) = describe(app, p, &target);
         let entry = newest.get(name).filter(|_| actor.can(changes::own_scope(&target)));
+        let migration = match &target {
+            Target::File(path) => path.strip_prefix(crate::appdata::MIGRATIONS).and_then(|file| foreseen.iter().find(|c| c.name == file)),
+            _ => None,
+        };
         items.push(json!({
             "target": name, "kind": p["kind"], "kind_label": kind_label(p["kind"].as_str().unwrap_or_default()),
+            "did": migration.map(|c| &c.did), "loses": migration.is_some_and(|c| !c.lost.is_empty()),
             "crumb": crumb, "pairs": pairs, "summary": summary, "actor": p["actor"], "note": p["note"], "can": can,
             "checked": can && checked.is_none_or(|c| c.iter().any(|t| t == name)), "need": missing_scopes(&actor, &target),
             "entry": entry, "href": super::chat::place(&target),

@@ -257,6 +257,12 @@ fn status(app: &Office, desk: &Desk, id: i64, f: &Posted) -> Result<Value, Strin
     tool(app, &desk.as_whole, "set_member_status", json!({ "id": id, "status": to, "note": if to == "active" { "后台恢复会员" } else { "后台停用会员" } }))
 }
 
+/// For good: the page asks first (`people.html`), and the tool checks the account is the one meant.
+fn delete(app: &Office, desk: &Desk, id: i64, _: &Posted) -> Result<Value, String> {
+    let member = desk.member(app, id)?;
+    tool(app, &desk.as_whole, "delete_member", json!({ "id": id, "confirm": member["email"], "note": "后台删除账号" }))
+}
+
 /// The account's attributes as the page sends them, one by one: a name (`k`) and a value (`v`) each. What is sent
 /// is the whole set besides the tags: an attribute left out, or with its value cleared, goes.
 fn data(app: &Office, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String> {
@@ -299,6 +305,7 @@ async fn doing(app: Office, user: AdminUser, end: String, id: i64, what: String,
         "tags" => tag,
         "password" => password,
         "status" => status,
+        "delete" => delete,
         "data" => data,
         "move" => move_to,
         _ => return StatusCode::NOT_FOUND.into_response(),

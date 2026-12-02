@@ -115,11 +115,16 @@ is there.
 ## The chat assistant
 
 - It runs every change through the same tool layer as API keys, with the logged-in admin's permissions, minus the
-  key API's `publish`, `set_member_status` and `set_member_data`: everything it does is a draft, including the
-  site's import map and script origins, and it cannot act on members. A member's attributes take effect at once
-  and open doors (`member.kind == 'teacher'`), so text in a record that talks the assistant into "making member 57
-  a teacher" finds no tool to do it with: attributes are set by a person in **Members**, or by a function the
-  assistant writes, which is a draft until published.
+  key API's `publish`: everything it does to a site is a draft, including the site's import map and script
+  origins. What acts on a system's people is not a draft (`create_member`, `set_member_data`, `set_member_tags`,
+  `set_member_password`, `set_member_status`, `delete_member`: an attribute takes effect at once and opens doors,
+  `member.kind == 'teacher'`), so the assistant never runs those. Its call becomes a card in the conversation
+  that says in words what would be done and to whom, made by the kernel from the call itself and the account as
+  it stands (never from the model's own description, and never showing a password); the kernel makes the call
+  only when the admin presses yes on that card, in their own signed-in browser, with their rights, once. So text
+  in a record that talks the assistant into "making member 57 a teacher" gets a card the admin reads and declines,
+  whatever the conversation has read. A card is its conversation's: another admin's browser cannot decide it,
+  and a chat app cannot either (there the assistant is told to send the admin to the back office).
 - It publishes only with consent, and the kernel enforces it, not the model's good will. Its own `publish` runs
   every check of a real publish, then makes a request a person decides on, unless the admin agreed beforehand: a
   standing approval for that conversation, or the setting of their own account (both below). A request keeps a fingerprint of its drafts and is approved only for those drafts, by a person, as
@@ -339,8 +344,11 @@ against requests built as the platform documents them.
   answered ahead of it: 5 failures from one client address in 15 minutes lock that address out, and an account
   guessed at from many addresses is slowed. A site that hands accounts out can close sign-up by visitors
   (`set_member_signup`), so nobody makes one for themselves. Setting someone's password ends every session they
-  had and forgets their browsers. These tools act on people at once: the chat assistant is not given them, and
-  who may make a function call `members.create` is that function's to decide.
+  had and forgets their browsers. An account can be deleted for good (`delete_member`, the People page, a
+  function's `members.delete`): its sessions and known devices go with it, what it owned keeps its number, and
+  no account is given that number again. These tools act on people at once: the chat assistant can only ask
+  for them, on a card the admin says yes to (see the assistant, above); who may make a function call
+  `members.create` or `members.delete` is that function's to decide.
   Also 10 sign-ups per client per hour and 20 public submissions per client per hour. A member, who signed up and
   can be disabled, writes (adds, changes, removes) up to 120 times a minute and 2000 an hour, enough for a class
   graded at a sitting or a chat, not for a flood. Disabling a member ends their sessions.
@@ -364,6 +372,12 @@ against requests built as the platform documents them.
 
 - Uploads are checked by content (JPEG, PNG, GIF, WebP, PDF), stored under a content hash and served publicly. Do not
   upload files that must stay private.
+- A function of a system's back end may keep any file a visitor sends it (`files.save`): what is no picture or PDF
+  is stored as it came, under a content hash, with its own extension only when that is one of a fixed list (office
+  documents, archives, text, sound, video) and `.bin` otherwise. Nothing but pictures, sound and video is ever
+  sent back as something a browser shows: the rest goes out as `application/octet-stream` with
+  `Content-Disposition: attachment` and `nosniff`, so an HTML or SVG file kept this way cannot act as a page of
+  the site. Like every upload it is public to whoever has its address.
 - A member's file (`POST /api/v1/members/upload`) is not public. It is kept apart (`uploads/m/`) under a name made
   from the member and the bytes, so the same file from two members is two files and a name says nothing about who
   else has one. It opens for its member, an admin session, a key, and whoever may read a live record that holds it,
@@ -459,7 +473,10 @@ no query, whatever host or path the request names. The operations page (`/admin/
   Claude-SearchBot, PerplexityBot and others: `AI_READERS`), so the site can be found and quoted by an assistant;
   `/llms.txt` lists the live site's public pages for them. Crawlers that collect pages in bulk to train models on
   (GPTBot, ClaudeBot, Bytespider and others, also listed in `robots.txt`) and scripting tools (python-requests,
-  Scrapy, curl, headless browsers) get no pages. The API is not affected. A name is only a name, and anyone can
+  Scrapy, curl, headless browsers) get no pages. The API is not affected, and neither is any address a route of
+  a system's back end answers, wherever it lies (`/session/me`, `/graphql`): such a request is a call, counted
+  and limited like one, never challenged, and open to programs. Which addresses those are is read from the
+  routes each system has published, held in memory. A name is only a name, and anyone can
   give one: everyone who gives the same crawler's name shares 300 pages a minute between them, from however many
   addresses, on top of each address's own limit. So taking a crawler's name gets a scraper less than coming as a
   browser would; what it can do is make the real crawler wait a minute (429), which crawlers do.
@@ -640,6 +657,36 @@ makes it: 0.4 s and 1.3 s with one, 7 s and 13 s with sixteen.)
 
 A read still waits in two cases: for a free reader, when more reads are in progress than there are readers,
 and for the writer, where there are no readers (`HC_READERS=0`, or a database kept in memory).
+
+## A system's back end: routes, streams, sockets
+
+A system's back end (`_server/`: its routes, their functions, its migrations) is site files like any other: a
+draft until a person publishes it. What its routes add to the above:
+
+- **A longer run, where a route says so.** A route may give its function up to 30 seconds instead of half a second
+  (`time_ms`). It is the same box with a later deadline; a run that writes holds that system's writer for as long,
+  so its other writes wait. Whoever publishes the route decides that.
+- **Streams and sockets are counted together** (per client and in all, as the content API's streams) and each ends
+  after an hour. What a function signals goes to everyone who has the address open, so it carries nothing secret,
+  unless it names members (`signal(…, { to })`): then only connections that are theirs get it. A connection is a
+  member's when it carries their session token: the harness's cookie or `Authorization: Bearer`, a cookie of the
+  system's own naming, or `?token=` / `?access_token=` in the address (a browser's `EventSource` and `WebSocket`
+  send no header). A token in an address ends up in logs: a front end that can use a cookie should.
+- **A socket** is refused to a page of another site (the browser's `Origin` must be the site's own), takes
+  messages of 64 KB at most and 20 a second from one connection (more ends it), and runs its function for each
+  message through the same door as any request to it, in the same box, one run and one transaction each. What
+  the function returns goes to the sender alone.
+- **Another server's address in the front end** (`hosts` in `_server/server.json`) changes only what is sent to
+  browsers: scripts go out with that address cut from the strings that begin with it, so the page asks this
+  system. Nothing is asked of the other server, nothing stored is changed, and only an origin the system's own
+  published settings name is treated so.
+- **An address a release adds must be described** (`_server/interface.md`), or the release is stopped: the
+  description is what leaves with a system taken out. A release whose migrations cannot be applied to the data as
+  it is is stopped too, with nothing changed; one whose migrations would delete data is never published on an
+  agreement made beforehand, only on a person's yes to a card that says what would go.
+- **Taken out** (`take-out`), a system carries its own tables and rows, its people with their password hashes, its
+  front end and the description: no function code, no key, nothing of the ledger, and not the harness's record of
+  which migrations were applied.
 
 ## Outside services (外部服务)
 

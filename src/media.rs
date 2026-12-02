@@ -57,8 +57,41 @@ fn content_type(ext: &str) -> Option<&'static str> {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "pdf" => "application/pdf",
+        // What a function kept as it came (`store_file`): sound and video play, the rest is only ever a download.
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        e if DOWNLOADS.contains(&e) => DOWNLOAD,
         _ => return None,
     })
+}
+
+/// What a file that is only ever a download is sent as: a browser saves it, and never shows or runs it.
+pub const DOWNLOAD: &str = "application/octet-stream";
+/// The extensions a file kept as it came may keep, sent as a download; any other is kept as `.bin`.
+const DOWNLOADS: [&str; 22] = ["txt", "csv", "json", "xml", "md", "zip", "gz", "tar", "7z", "rar", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "svg", "bin"];
+
+/// Keeps a file a visitor sent to one of the system's functions (`files.save`), whatever it is. A picture or a PDF
+/// is kept as every upload is (`store_upload`: checked, a photo turned upright and made smaller). Anything else
+/// is kept as it came, byte for byte, under a name made of its content, with its own extension when that is one of
+/// `DOWNLOADS` or of the sound and video kinds, `.bin` otherwise. It is nothing the server reads or runs, and
+/// what is not a picture, sound or video goes out as a download only (`DOWNLOAD`), so it cannot act as a page of
+/// the site. Returns its address, as `store_upload` does.
+pub fn store_file(sys: &System, filename: &str, bytes: &[u8]) -> Result<String, String> {
+    if sniff(bytes).is_some() {
+        return store_upload(sys, filename, bytes);
+    }
+    if bytes.is_empty() {
+        return Err(format!("“{filename}”是空文件：请上传有内容的文件。"));
+    }
+    let ext = filename.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).filter(|e| !["jpg", "png", "gif", "webp", "pdf"].contains(&e.as_str()) && content_type(e).is_some());
+    let name = format!("{}.{}", &hex::encode(Sha256::digest(bytes))[..32], ext.as_deref().unwrap_or("bin"));
+    put(&sys.uploads(), &name, filename, bytes)?;
+    Ok(format!("{}{name}", sys.upload_url()))
 }
 
 pub fn check_pixels(width: u32, height: u32) -> Result<(), String> {

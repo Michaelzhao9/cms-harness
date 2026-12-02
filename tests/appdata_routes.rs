@@ -19,11 +19,11 @@ export default function (req) {
   return { items: sql("SELECT * FROM products ORDER BY id") };
 }
 "#, "note": "t" }));
-    ok(app, &b, "write_site_file", json!({ "path": "_server/routes.json", "content": r#"[
+    write_routes(app, "site", r#"[
   {"method": "GET", "path": "/api/products", "fn": "products"},
   {"method": "POST", "path": "/api/products", "fn": "products"},
   {"method": "GET", "path": "/api/products/:id", "fn": "products"}
-]"#, "note": "t" }));
+]"#);
     publish_all(app);
 }
 
@@ -89,7 +89,7 @@ export default function (req) {
   return tried;
 }
 "#, "note": "t" }));
-    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/routes.json", "content": r#"[{"path": "/evil", "fn": "evil"}, {"path": "/api/products", "fn": "products"}]"#, "note": "t" }));
+    write_routes(&app, "site", r#"[{"path": "/evil", "fn": "evil"}, {"path": "/api/products", "fn": "products"}]"#);
     publish_all(&app);
     let (_, _, tried) = get(&app, "/evil", None).await;
     for (s, v) in tried.as_object().unwrap() {
@@ -104,8 +104,10 @@ async fn the_back_end_is_checked_as_a_whole_before_it_goes_live() {
     let app = app();
     back_end(&app);
     let b = builder();
+    // A line about an address under it is not a line about the address itself.
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/interface.md", "content": "# 接口\n\n- GET /api/products/:id：一个产品\n", "note": "t" }));
     let seen = ok(&app, &b, "check_system", json!({}));
-    assert_eq!(seen["ok"], false, "no interface description yet: {seen}");
+    assert!(seen["ok"] == false && seen["problems"].to_string().contains("GET /api/products。"), "not every address is described: {seen}");
     ok(&app, &b, "write_site_file", json!({ "path": "_server/interface.md", "content": "# 接口\n\n- GET /api/products：全部产品\n- POST /api/products：加一个，带 name、price\n- GET /api/products/:id：一个产品\n", "note": "t" }));
     ok(&app, &b, "write_site_file", json!({ "path": "_server/routes.json", "content": r#"[{"method":"GET","path":"/api/products","fn":"products"},{"method":"POST","path":"/api/products","fn":"products"},{"method":"GET","path":"/api/products/:id","fn":"products"},{"method":"GET","path":"/api/orders","fn":"orders"}]"#, "note": "t" }));
     ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/002-bad.sql", "content": "ALTER TABLE nothing ADD COLUMN x TEXT;", "note": "t" }));

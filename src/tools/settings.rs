@@ -285,6 +285,16 @@ pub(super) struct MoveMember {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct DeleteMember {
+    pub(super) id: i64,
+    /// The account's own name (its email, or the name it signs in with), written out: it is deleted only when this
+    /// is the account `id` names.
+    pub(super) confirm: String,
+    pub(super) note: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct SetMemberStatus {
     pub(super) id: i64,
     /// active or disabled

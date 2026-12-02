@@ -108,7 +108,7 @@ async fn without_an_approval_the_assistant_asks_and_nothing_goes_live() {
     let open = cms_harness::requests::open(&app.conn()).unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].origin, format!("chat:{}", u.token_hash));
-    assert_eq!(c.cards, vec![chat::Card::Request { id: open[0].id, targets: vec![format!("record:{id}")], note: "加一条新闻".into(), outside: vec![], others: false }]);
+    assert_eq!(c.cards, vec![chat::Card::Request { id: open[0].id, targets: vec![format!("record:{id}")], note: "加一条新闻".into(), outside: vec![], others: false, lost: vec![] }]);
     let (_, said, err) = last_results(&m).pop().unwrap();
     assert!(!err && said.contains("申请"), "{said}");
 }

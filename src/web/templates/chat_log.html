@@ -63,18 +63,32 @@
 {% if card.kind == "request" %}
 <div class="consent">
 <p class="q">{{ "助手申请发布"|t }} #{{ card.id }}{{ "："|t }}{{ card.note }}</p>
+{% if card.lost %}<p class="small loses">{{ "这次发布会删掉数据，同意之前请看清楚。发布时会先把现在的数据备份一份。"|t }}</p>
+<ul class="went loses">{% for s in card.lost %}<li>{{ s|t }}</li>{% endfor %}</ul>
+{% endif %}
 {% if card.outside %}<p class="small">{{ "这次对话读过外面来的内容（"|t }}{% for s in card.outside %}{% if not loop.first %}{{ "、"|t }}{% endif %}{{ s|t }}{% endfor %}{{ "），所以这次发布请你点一下同意。"|t }}</p>
 {% elif card.others %}<p class="small">{{ "要发布的东西里，有不是助手在这次对话里改的，所以这次发布请你点一下同意。"|t }}</p>{% endif %}
 <ul class="went">{% for l in card.lines %}<li><a class="txt" href="{{ l.href|safe }}">{% for x in l.crumb %}{% if not loop.first %} · {% endif %}{{ x|t }}{% endfor %}</a></li>{% endfor %}</ul>
 {% if card.state == "pending" %}
 <form method="post" action="/admin/requests/{{ card.id }}/approve?system={{ chat.system }}"><input type="hidden" name="csrf" value="{{ csrf }}">
 <button class="btn" type="submit">{{ "同意发布"|t }}</button>
-{% if not card.outside and not chat.approval and not chat.always %}<button class="btn2" type="submit" name="keep" value="1">{{ "同意，并且这次对话里以后都直接发布"|t }}</button>{% endif %}</form>
+{% if not card.outside and not card.lost and not chat.approval and not chat.always %}<button class="btn2" type="submit" name="keep" value="1">{{ "同意，并且这次对话里以后都直接发布"|t }}</button>{% endif %}</form>
 <form method="post" action="/admin/requests/{{ card.id }}/decline?system={{ chat.system }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="txt" type="submit">{{ "先不发布"|t }}</button></form>
 {% elif card.state == "approved" %}<p class="by">{{ "已同意并发布。"|t }}</p>
 {% elif card.state == "declined" %}<p class="by">{{ "没有同意，改动还是草稿。"|t }}</p>
 {% elif card.state == "void" %}<p class="by">{{ "草稿在申请以后又改过，这张申请作废了。"|t }}</p>
 {% else %}<p class="by">{{ "没人处理，已经过期。"|t }}</p>{% endif %}
+</div>
+{% elif card.kind == "people" %}
+<div class="consent{% if card.state != 'pending' %} done{% endif %}">
+<p class="q">{{ "助手要动人员，等你点头："|t }}{{ card.what }}</p>
+{% if card.state == "pending" %}
+<form method="post" action="/admin/chat/people/{{ card.id }}/yes?system={{ chat.system }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn" type="submit">{{ "同意，现在就做"|t }}</button></form>
+<form method="post" action="/admin/chat/people/{{ card.id }}/no?system={{ chat.system }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="txt" type="submit">{{ "不要"|t }}</button></form>
+{% elif card.state == "done" %}<p class="by">{{ "已同意，已经做了。"|t }}</p>
+{% elif card.state == "declined" %}<p class="by">{{ "没有同意，什么都没做。"|t }}</p>
+{% elif card.state == "failed" %}<p class="by bad">{{ "同意了，可是没有做成："|t }}{{ card.said|t }}</p>
+{% else %}<p class="by">{{ "正在做…"|t }}</p>{% endif %}
 </div>
 {% elif card.kind == "connect" %}
 {%- set n = card.now -%}

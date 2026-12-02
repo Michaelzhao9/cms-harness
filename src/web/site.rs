@@ -38,8 +38,8 @@ pub async fn serve(State(app): State<Shared>, req: Request) -> Response {
     let sys = super::Sys::of(&app, req.extensions());
     let method = req.method().as_str().to_string();
     let found = tokio::task::spawn_blocking(move || {
-        let conn = sys.read();
-        crate::appdata::routes(&conn, true).ok().flatten().and_then(|routes| crate::appdata::find(&routes, &method, &asked).map(|(r, p)| (crate::appdata::func_path(r), p)))
+        let routes = sys.routes(&sys.read());
+        crate::appdata::find(&routes, &method, &asked).map(|(r, p)| (crate::appdata::func_path(r), p))
     })
     .await
     .ok()
@@ -185,7 +185,8 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
         // nothing.
         // It reads a throwaway copy of the system's own data with the drafted migrations applied (`appdata::draft`).
         if let Some((func, params)) = crate::appdata::routes(&conn, false).ok().flatten().and_then(|rs| crate::appdata::find(&rs, &method, &path).map(|(r, p)| (crate::appdata::func_path(r), p))) {
-            let call = crate::func::Call { method: method.clone(), path: func, query: query.clone(), params, body: body.clone(), member: member.clone(), ..Default::default() };
+            let (func, time) = crate::appdata::timed(&func);
+            let call = crate::func::Call { method: method.clone(), path: func.to_string(), query: query.clone(), params, body: body.clone(), member: member.clone(), time, ..Default::default() };
             let mut resp = super::func::respond(&site, &conn, Mode::Preview, call);
             resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             return resp;

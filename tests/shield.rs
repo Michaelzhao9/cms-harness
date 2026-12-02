@@ -492,3 +492,54 @@ async fn twenty_members_in_one_office_call_their_functions_through_the_door() {
     assert!(refused);
     assert_eq!(call(&tokens[1]).await, StatusCode::OK, "the others go on");
 }
+
+// ---- an address a system's back end answers is a call, wherever it lies ----
+
+#[test]
+fn an_address_a_route_answers_is_a_call_and_not_a_page() {
+    let (s, t) = (Shield::default(), Instant::now());
+    let routed = |client: &str, ua: &str, at: Instant| s.check_routed(client, None, "GET", "/session/me", true, ua, None, false, at);
+    // A program may ask it, as it may ask anything under /api: an app, another server, a script.
+    for ua in ["curl/8.4.0", "python-requests/2.32", "axios/1.7.2", "okhttp/4.12.0", "Go-http-client/2.0"] {
+        assert!(matches!(get(&s, ua, "/session/me", ua, t), Verdict::Blocked(_)) || ua.starts_with("okhttp"), "{ua}: unrouted, the same address is a page");
+        assert_eq!(routed(&format!("r-{ua}"), ua, t), Verdict::Pass, "{ua}");
+    }
+    // It is never answered with a challenge, which only a browser showing a page could solve.
+    let pages = Config::default().pages_per_minute;
+    for i in 0..pages + 20 {
+        assert_eq!(routed("9.9.9.9", CHROME, t), Verdict::Pass, "call {i}");
+    }
+    // And it is counted like any call: the limit of a minute holds.
+    let limit = Config::default().per_minute;
+    let mut over = Verdict::Pass;
+    for _ in 0..=limit {
+        over = routed("8.8.8.8", "curl/8.4.0", t);
+    }
+    assert_eq!(over, Verdict::Limited);
+}
+
+#[tokio::test]
+async fn a_route_outside_api_answers_a_program_as_soon_as_it_is_published() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "write_site_file", serde_json::json!({ "path": "_server/_fn/me.js", "content": "export default () => ({ me: 1 })", "note": "t" }));
+    ok(&app, &b, "write_site_file", serde_json::json!({ "path": "about.html", "content": "<h1>关于</h1>", "note": "t" }));
+    publish_all(&app);
+    // No route yet: the address is a page that is not there, and a program is turned away from pages.
+    assert_eq!(fetch(&app, "/session/me", "curl/8.4.0").await.0, StatusCode::FORBIDDEN);
+    write_routes(&app, "site", r#"[{"method": "GET", "path": "/session/me", "fn": "me"}, {"method": "GET", "path": "/v2/orders/:id", "fn": "me"}]"#);
+    publish_all(&app);
+    // Published, the very next request finds it: the shield goes by the routes the system holds now.
+    for path in ["/session/me", "/v2/orders/12"] {
+        let (status, body) = fetch(&app, path, "okhttp/4.12.0").await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, r#"{"me":1}"#), "{path}");
+        assert_eq!(fetch(&app, path, "curl/8.4.0").await.0, StatusCode::OK, "{path}");
+    }
+    // A page stays a page: programs that read pages are still turned away from it.
+    assert_eq!(fetch(&app, "/about", "curl/8.4.0").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(fetch(&app, "/about", CHROME).await.0, StatusCode::OK);
+    // Taken out of the routes, the address is a page again.
+    ok(&app, &b, "write_site_file", serde_json::json!({ "path": "_server/routes.json", "content": "[]", "note": "t" }));
+    publish_all(&app);
+    assert_eq!(fetch(&app, "/session/me", "curl/8.4.0").await.0, StatusCode::FORBIDDEN);
+}

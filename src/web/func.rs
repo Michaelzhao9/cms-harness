@@ -106,12 +106,157 @@ pub async fn routed(app: Shared, req: Request, func_path: String, params: serde_
     if let Some(name) = crate::appdata::stream_of(&func_path) {
         return stream(&app, req, name.to_string());
     }
+    if let Some((name, func)) = crate::appdata::socket_of(&func_path) {
+        return socket(app, req, name.to_string(), func, params).await;
+    }
     run(app, req, Some((func_path, params))).await
 }
 
+/// The largest message a socket takes, and the most it takes from one connection in a second: more ends it.
+const MAX_MESSAGE: usize = 64 * 1024;
+const MESSAGES_A_SECOND: u32 = 20;
+
+/// The request's headers and cookies as a script sees them (`func::hidden_header`, `func::cookie_header`): a header
+/// sent twice as one value.
+fn seen(sent: &HeaderMap) -> (serde_json::Map<String, Value>, serde_json::Map<String, Value>) {
+    let mut headers = serde_json::Map::new();
+    for (name, value) in sent.iter() {
+        let value = String::from_utf8_lossy(value.as_bytes());
+        if func::hidden_header(name.as_str(), &value) {
+            continue;
+        }
+        let value = if name == header::COOKIE { func::cookie_header(&value).into() } else { value };
+        if value.is_empty() {
+            continue;
+        }
+        match headers.get_mut(name.as_str()) {
+            Some(Value::String(had)) => *had = format!("{had}, {value}"),
+            _ => drop(headers.insert(name.as_str().to_string(), json!(value))),
+        }
+    }
+    let cookies = sent.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(func::cookies_of).collect();
+    (headers, cookies)
+}
+
+/// A socket route: a WebSocket the front end opens (`new WebSocket("/ws")`). Whatever a kept run of the system's
+/// functions sends with the signal the route names (`signal(name, data, { to })`) goes to everyone connected, or to
+/// the members it is for; each message that comes in runs the route's function, when it names one, as a request
+/// of whoever is connected (`req.method` is `"MESSAGE"`, `req.body` what was sent: JSON read as JSON, anything
+/// else as text; the headers and cookies are those the connection was opened with), and what the function
+/// returns goes back to the one who sent it. Counted with the streams, and open as long as one.
+async fn socket(app: Shared, req: Request, name: String, func: Option<String>, params: serde_json::Map<String, Value>) -> Response {
+    use axum::extract::ws::WebSocketUpgrade;
+    use axum::extract::FromRequestParts;
+    let (mut parts, _) = req.into_parts();
+    // A page of another site may not open it in a visitor's name: a browser says where the page is from.
+    let here = parts.extensions.get::<super::Address>().map_or(app.origin.clone(), |a| a.here.clone());
+    if parts.headers.get(header::ORIGIN).is_some_and(|o| o.as_bytes() != here.as_bytes()) {
+        return refuse(StatusCode::FORBIDDEN, "请求来源与这个网址不一致，已拒绝。");
+    }
+    let sys = super::Sys::of(&app, &parts.extensions);
+    let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
+    let ip = super::client_key(&parts.headers, peer, super::trust_proxy());
+    let (headers, cookies) = seen(&parts.headers);
+    let query = axum::extract::Query::<Vec<(String, String)>>::try_from_uri(&parts.uri).map(|q| q.0).unwrap_or_default();
+    let who = Who::Page { token: super::members::session_token(&parts.headers), page: super::members::sent_from(&parts.headers) };
+    let me = listener(&sys, &parts.headers, parts.uri.query());
+    let Ok(upgrade) = WebSocketUpgrade::from_request_parts(&mut parts, &()).await else {
+        return refuse(StatusCode::UPGRADE_REQUIRED, "这个地址是一条 WebSocket：页面里用 new WebSocket(…) 连它。");
+    };
+    let Some(slot) = crate::api::Slot::take(ip.clone()) else {
+        let mut resp = refuse(StatusCode::TOO_MANY_REQUESTS, "现在开着的实时连接太多了，过一会儿再连。");
+        resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+        return resp;
+    };
+    let heard = func::listen(&sys);
+    // Every message is a call like this one, with its own body.
+    let call = func.map(|path| Call { method: "MESSAGE".into(), path, query, headers, cookies, ip, params, ..Default::default() });
+    upgrade.max_message_size(MAX_MESSAGE).max_frame_size(MAX_MESSAGE).on_upgrade(move |ws| carry(sys, ws, name, call, who, me, heard, slot))
+}
+
+/// One open socket, until either side closes it or its hour is up (`socket`).
+#[allow(clippy::too_many_arguments)]
+async fn carry(sys: std::sync::Arc<crate::System>, mut ws: axum::extract::ws::WebSocket, name: String, call: Option<Call>, who: Who, me: Option<i64>, mut heard: tokio::sync::broadcast::Receiver<func::Signal>, slot: crate::api::Slot) {
+    use axum::extract::ws::Message;
+    use tokio::sync::broadcast::error::RecvError;
+    let ends = tokio::time::Instant::now() + crate::api::STREAM_LIFE;
+    let (mut second, mut count) = (std::time::Instant::now(), 0u32);
+    // What goes out: text as it is, anything else as JSON; the bytes of a `reply` made of bytes as bytes.
+    let out = |v: &Value| -> Option<Message> {
+        match func::http_reply(v) {
+            Some(Ok(http)) => Some(match String::from_utf8(http.body) {
+                Ok(text) => Message::Text(text.into()),
+                Err(e) => Message::Binary(e.into_bytes().into()),
+            }),
+            Some(Err(_)) => None,
+            None if v.is_null() => None,
+            None => Some(Message::Text(v.as_str().map_or_else(|| v.to_string(), String::from).into())),
+        }
+    };
+    loop {
+        tokio::select! {
+            got = ws.recv() => {
+                let (text, bytes): (String, Vec<u8>) = match got {
+                    Some(Ok(Message::Text(t))) => (t.to_string(), t.as_bytes().to_vec()),
+                    Some(Ok(Message::Binary(b))) => (std::str::from_utf8(&b).map(String::from).unwrap_or_default(), b.to_vec()),
+                    // Pings are answered by the socket itself.
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                };
+                if second.elapsed() >= std::time::Duration::from_secs(1) {
+                    (second, count) = (std::time::Instant::now(), 0);
+                }
+                count += 1;
+                if count > MESSAGES_A_SECOND {
+                    break;
+                }
+                let Some(call) = &call else { continue };
+                let body = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| if text.is_empty() { Value::Null } else { json!(text) });
+                let call = Call { body, raw: text, bytes: bytes.into(), ..call.clone() };
+                let (_, said) = calls::run_live(sys.clone(), call, who.clone()).await;
+                if let Some(message) = out(&said) {
+                    if ws.send(message).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            signalled = heard.recv() => match signalled {
+                Ok(s) if s.name == name && s.to.as_ref().is_none_or(|to| me.is_some_and(|me| to.contains(&me))) => {
+                    if let Some(message) = out(&s.data) {
+                        if ws.send(message).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => break,
+            },
+            _ = tokio::time::sleep_until(ends) => break,
+        }
+    }
+    drop(slot);
+}
+
+/// The member a stream or a socket is open for: the one whose session token the request carries, wherever the front
+/// end puts it — the harness's own cookie or `Authorization: Bearer`, a cookie of the system's own naming (`sid`,
+/// as its sign-in set it), or the address (`?token=`, `?access_token=`: a browser's `EventSource` and `WebSocket`
+/// can send no header). Asked once, as the connection opens.
+pub(crate) fn listener(sys: &crate::System, headers: &axum::http::HeaderMap, query: Option<&str>) -> Option<i64> {
+    let mut tokens: Vec<String> = super::members::session_token(headers).into_iter().collect();
+    tokens.extend(headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(func::cookies_of).filter_map(|(_, v)| v.as_str().map(String::from)));
+    tokens.extend(["token", "access_token"].iter().filter_map(|key| super::address::param(query, key)));
+    tokens.retain(|t| (16..=200).contains(&t.len()));
+    if tokens.is_empty() {
+        return None;
+    }
+    let conn = sys.read();
+    tokens.iter().find_map(|t| crate::members::from_token(&conn, t)).map(|m| m.id)
+}
+
 /// A stream route: server-sent events, one each time a kept run of the system's functions sends the signal the
-/// route names (`signal(name, data)`): its data as the event's (text as it is, anything else as JSON). Open as long
-/// as a stream of the content API is, and counted with those.
+/// route names (`signal(name, data, { event, id, to })`): its data as the event's (text as it is, anything else as
+/// JSON), named and numbered when the signal says so, and sent only to the members it is for when it names some.
+/// Open as long as a stream of the content API is, and counted with those.
 fn stream(app: &Shared, req: Request, name: String) -> Response {
     use axum::response::sse::{Event, KeepAlive, Sse};
     let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
@@ -121,7 +266,10 @@ fn stream(app: &Shared, req: Request, name: String) -> Response {
         resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
         return resp;
     };
-    let heard = func::listen(&super::Sys::of(app, req.extensions()));
+    let sys = super::Sys::of(app, req.extensions());
+    let heard = func::listen(&sys);
+    // Whose connection it is, for what is signalled to some members only (`signal(…, { to })`).
+    let me = listener(&sys, req.headers(), req.uri().query());
     let ends = tokio::time::Instant::now() + crate::api::STREAM_LIFE;
     let events = futures_util::stream::unfold((heard, slot), move |(mut heard, slot)| {
         let name = name.clone();
@@ -129,9 +277,16 @@ fn stream(app: &Shared, req: Request, name: String) -> Response {
             loop {
                 let got = tokio::time::timeout_at(ends, heard.recv()).await.ok()?;
                 match got {
-                    Ok((said, data)) if said == name => {
-                        let text = data.as_str().map_or_else(|| data.to_string(), String::from).replace('\r', "");
-                        return Some((Ok::<_, std::convert::Infallible>(Event::default().data(text)), (heard, slot)));
+                    Ok(s) if s.name == name && s.to.as_ref().is_none_or(|to| me.is_some_and(|me| to.contains(&me))) => {
+                        let text = s.data.as_str().map_or_else(|| s.data.to_string(), String::from).replace('\r', "");
+                        let mut event = Event::default().data(text);
+                        if let Some(called) = &s.event {
+                            event = event.event(called);
+                        }
+                        if let Some(id) = &s.id {
+                            event = event.id(id);
+                        }
+                        return Some((Ok::<_, std::convert::Infallible>(event), (heard, slot)));
                     }
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
@@ -172,30 +327,18 @@ async fn run(app: Shared, req: Request, route: Option<(String, serde_json::Map<S
         .get::<super::address::Moved>()
         .map(|m| m.0.split('?').next().unwrap_or_default().to_string())
         .filter(|p| p.starts_with(&format!("/{}/", func::DIR)));
-    // What was sent, as it was sent: the headers a script may see, a header sent twice as one value.
-    let mut headers = serde_json::Map::new();
-    for (name, value) in parts.headers.iter() {
-        let value = String::from_utf8_lossy(value.as_bytes());
-        if func::hidden_header(name.as_str(), &value) {
-            continue;
-        }
-        let value = if name == header::COOKIE { func::cookie_header(&value).into() } else { value };
-        if value.is_empty() {
-            continue;
-        }
-        match headers.get_mut(name.as_str()) {
-            Some(Value::String(had)) => *had = format!("{had}, {value}"),
-            _ => drop(headers.insert(name.as_str().to_string(), json!(value))),
-        }
-    }
-    let cookies = parts.headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(func::cookies_of).collect();
+    // What was sent, as it was sent.
+    let (headers, cookies) = seen(&parts.headers);
     let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
     let ip = super::client_key(&parts.headers, peer, super::trust_proxy());
-    let (path, params, who) = match route {
-        Some((to, params)) => (to, params, Who::Page { token, page: super::members::sent_from(&parts.headers) }),
-        None => (path, Default::default(), Who::Session { token, site_path }),
+    let (path, params, time, who) = match route {
+        Some((to, params)) => {
+            let (path, time) = crate::appdata::timed(&to);
+            (path.to_string(), params, time, Who::Page { token, page: super::members::sent_from(&parts.headers) })
+        }
+        None => (path, Default::default(), None, Who::Session { token, site_path }),
     };
-    let call = Call { method, path, query, body, headers, cookies, files, raw, bytes: bytes.to_vec().into(), ip, params, ..Default::default() };
+    let call = Call { method, path, query, body, headers, cookies, files, raw, bytes: bytes.to_vec().into(), ip, params, time, ..Default::default() };
     response(calls::run_live(sys, call, who).await)
 }
 

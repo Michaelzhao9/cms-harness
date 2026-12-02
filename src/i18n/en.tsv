@@ -663,6 +663,36 @@ zip_base64 不是有效的 base64：{}。	zip_base64 is not valid base64: {}.
 原有 {} 行	was {} lines
 {} 行，行数不变	{} lines, same count
 {} 行 → {} 行（{}）	{} lines → {} lines ({})
+新建表 {}（{}）	New table {} ({})
+新建表 {}（{} 等 {} 列）	New table {} ({} and more, {} columns)
+新建表 {}（{}），放进 {} 行	New table {} ({}), with {} rows put in
+新建表 {}（{} 等 {} 列），放进 {} 行	New table {} ({} and more, {} columns), with {} rows put in
+删掉表 {}，里面的 {} 行数据一起没了	Drops table {}: its {} rows of data go with it
+删掉空表 {}	Drops the empty table {}
+表 {} 改名叫 {}	Table {} is renamed {}
+表 {} 的列 {} 改名叫 {}	Table {}: column {} is renamed {}
+表 {} 加了列 {}	Table {} gets the columns {}
+表 {} 去掉了列 {}，{} 行里这些列的值没了	Table {} loses the columns {}: their values in {} rows are gone
+表 {} 去掉了列 {}	Table {} loses the columns {}
+表 {} 少了 {} 行	Table {} has {} fewer rows
+表 {} 多了 {} 行	Table {} has {} more rows
+表和行数都没变（比如加了索引，或者改了一些值）	No table and no count of rows changes (an index added, say, or some values changed)
+删除后这个账号再也登录不了，不能恢复；他名下的内容留着。只是暂时不让他登录的话，用停用。	Once deleted, this account can never sign in again and cannot be brought back; what it owns stays. To keep it out for a while only, turn it off instead.
+“{}”要填。	"{}" must be filled in.
+这次发布新加的地址还没有写进接口说明 file:{}：{}。把每个地址写清楚（要带什么、回答什么、谁能用），和这次一起发布：系统拿出去以后，别人照着这份说明给它配后端	The addresses this release adds are not in the interface description file:{} yet: {}. Describe each (what it takes, what it answers, who may call it) and publish it with this release: taken out, the system is given a back end by that description
+助手要动人员，等你点头：	The assistant asks to act on a person, and waits for your yes: 
+同意，现在就做	Yes, do it now
+已同意，已经做了。	Agreed, and done.
+没有同意，什么都没做。	Not agreed: nothing was done.
+同意了，可是没有做成：	Agreed, but it could not be done: 
+正在做…	Doing it…
+这次发布会删掉数据，同意之前请看清楚。发布时会先把现在的数据备份一份。	This release deletes data: read what goes before you agree. Publishing first copies the data as it is now.
+这一步会删掉数据。发布时先把现在的数据备份一份，放在数据文件夹的 backups 里。	This step deletes data. Publishing first copies the data as it is now into backups in the data folder.
+迁移 {} 在现在的数据上做不成：{}	Migration {} cannot be applied to the data as it is now: {}
+迁移 {} 做不成：里面有不许写的语句（连别的数据库、改设置，或者自己开始、结束事务，比如 COMMIT、ROLLBACK、BEGIN、SAVEPOINT）	Migration {} cannot be applied: it holds a statement that is not allowed (attaching another database, changing a setting, or beginning or ending a transaction itself, such as COMMIT, ROLLBACK, BEGIN, SAVEPOINT)
+迁移 {} 已经在这个系统的数据上做过了，现在的内容和当时不一样，再发布也不会重做一遍：把它改回原样（file:{} 用 discard_draft 放弃改动），新的改动写成下一个迁移，用一个新的文件名	Migration {} was already applied to this system's data and its text is no longer what was applied; publishing will not apply it again: put it back as it was (discard_draft on file:{}) and write the new change as the next migration, under a new file name
+迁移 {} 不能碰迁移记录（_hc_migrations），没有做。	Migration {} may not touch the record of migrations (_hc_migrations); it was not applied.
+{} {} 要运行的函数 file:{} 不在线上，也不在这次发布里：把它一起发布，或者从 {} 里去掉这个地址	{} {} runs the function file:{}, which is neither live nor part of this release: publish it too, or take the address out of {}
 站点文件	Site file
  和 	 and 
 这些改动你都没有权限发布。	You may not publish any of these changes.

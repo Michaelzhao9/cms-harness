@@ -794,6 +794,8 @@ pub struct Release {
     pub published: Vec<String>,
     /// Pending objects left alone because the actor may not publish them.
     pub skipped: Vec<String>,
+    /// The migrations it applied to the system's own data, each with what it did to the tables.
+    pub migrations: Vec<crate::appdata::Change>,
 }
 
 /// The scope that covers changes to this object: content needs write, everything else is structure.
@@ -1453,6 +1455,21 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
             ),
         );
     }
+    // A back end that changes goes live whole: no address left pointing at a function that is not there.
+    if items.iter().any(|(t, _)| matches!(t, Target::File(path) if path.starts_with(&format!("{}/", crate::appdata::SERVER)))) {
+        // The routes as they were live, when this release changes them: what it adds must be described.
+        let routes_before = items.iter().find(|(t, _)| matches!(t, Target::File(path) if path == crate::appdata::ROUTES)).map(|(_, s)| {
+            s.published.as_deref().and_then(|doc| serde_json::from_str::<String>(doc).ok()).unwrap_or_else(|| "[]".into())
+        });
+        crate::appdata::check_live(&tx, routes_before.as_deref(), &mut problems);
+    }
+    // The migrations this release puts live are applied to the system's own data now, as it is, in a transaction
+    // of its own that is kept only with the release: one the data cannot take stops the release, where it would
+    // otherwise go live with code that asks for tables that are not there.
+    let own = match conn.system() {
+        Some((home, name)) => crate::appdata::stage(&tx, &home, &name, crate::site::Mode::Live, commit, &mut problems)?,
+        None => None,
+    };
     if !problems.is_empty() {
         let mut seen = std::collections::HashSet::new();
         problems.retain(|p| seen.insert(p.clone()));
@@ -1512,13 +1529,22 @@ fn run_publish(conn: &Connection, ledger: &Connection, actor: &Actor, only: Opti
         let why = format!("随集合“{collection}”的结构改动自动转换");
         tx.execute(version, params![release, target.to_string(), live_copy(&target)?, before, actor.name, why]).map_err(fail)?;
     }
+    let mut migrations = own.as_ref().map(|o| o.did.clone()).unwrap_or_default();
     if commit {
         let text = format!("{} 发布了 {} 处修改：{note}", actor.name, published.len());
         crate::hooks::fire(&tx, "publish", &text, serde_json::json!({ "release_id": release, "published": published, "note": note, "by": actor.name }));
-        tx.commit().map_err(fail)?;
+        // The tables first: until the files follow, the code that is live has tables and columns it does not use.
+        // The other way round it would ask for ones that are not there.
+        if let Some(own) = own {
+            migrations = own.keep()?;
+        }
+        tx.commit().map_err(|e| match migrations.is_empty() {
+            true => fail(e),
+            false => format!("发布失败：{e}。系统自己的数据已经按这次的迁移改好了（多出来的表和列不影响线上），再发布一次就行。"),
+        })?;
     }
-    // Without a commit, dropping the transaction rolls everything back.
-    Ok(Release { id: release, published, skipped })
+    // Without a commit, dropping the transaction rolls everything back, and the migrations with it.
+    Ok(Release { id: release, published, skipped, migrations })
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1733,6 +1759,16 @@ pub fn expand(conn: &Connection, actor: &Actor, list: &[String]) -> Result<Vec<S
         out.extend(ids.into_iter().map(|id| format!("record:{id}")));
     }
     Ok(out)
+}
+
+/// What the migrations among `targets` would take away from the system's own data as it is now, a sentence each
+/// (`appdata::Change::lost`): what a person is told before saying yes to them, and why a publish agreed to
+/// beforehand asks all the same. Empty when they take nothing, and when they cannot be applied at all (the publish
+/// says that itself).
+pub fn would_lose(conn: &Connection, targets: &[String]) -> Vec<String> {
+    let prefix = format!("file:{}", crate::appdata::MIGRATIONS);
+    let Some((home, name)) = conn.system().filter(|_| targets.iter().any(|t| t.starts_with(&prefix))) else { return vec![] };
+    crate::appdata::foresee(conn, &home, &name).into_iter().filter(|c| targets.contains(&format!("{prefix}{}", c.name))).flat_map(|c| c.lost).collect()
 }
 
 /// Targets as a person reads them: a collection's records, when there are more than a few, as one line with

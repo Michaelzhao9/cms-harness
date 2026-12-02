@@ -386,6 +386,8 @@ pub fn check_unused(conn: &Connection, path: &str) -> Result<(), String> {
 /// One request to a function.
 #[derive(Default, Clone)]
 pub struct Call {
+    /// How long the run may take, when its route says (`appdata::Route::time`); `TIME` otherwise.
+    pub time: Option<Duration>,
     pub method: String,
     /// The address as asked for: `/teacher/_fn/grade`.
     pub path: String,
@@ -538,8 +540,23 @@ pub fn http_reply(answer: &Value) -> Option<Result<Http, String>> {
     Some(read())
 }
 
-/// What a kept run signalled (`signal(name, data)`), by system, to the streams that listen (`appdata` stream routes).
-type Signals = std::collections::HashMap<std::path::PathBuf, tokio::sync::broadcast::Sender<(String, Value)>>;
+/// One thing a kept run signalled: `signal(name, data, { event, id, to })`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Signal {
+    /// The signal: what a stream or a socket route names.
+    pub name: String,
+    pub data: Value,
+    /// What a stream calls the event (`event:` of server-sent events): a front end that listens for a named event
+    /// (`source.addEventListener("note", …)`) hears only those.
+    pub event: Option<String>,
+    /// The event's id on a stream (`id:`), which a browser sends back as `Last-Event-ID` when it connects again.
+    pub id: Option<String>,
+    /// The members it is for, by id: only connections that are theirs get it. Everyone listening, when none.
+    pub to: Option<Vec<i64>>,
+}
+
+/// What a kept run signalled (`signal(…)`), by system, to the streams and sockets that listen (`appdata` routes).
+type Signals = std::collections::HashMap<std::path::PathBuf, tokio::sync::broadcast::Sender<Signal>>;
 static SIGNALS: std::sync::LazyLock<std::sync::Mutex<Signals>> = std::sync::LazyLock::new(Default::default);
 
 /// Signals a run may send, and how large each may be.
@@ -547,13 +564,13 @@ const MAX_SIGNALS: usize = 20;
 const MAX_SIGNAL_BYTES: usize = 16 * 1024;
 
 /// Listens to the signals of `sys`: every one a kept run sends from now on.
-pub fn listen(sys: &crate::System) -> tokio::sync::broadcast::Receiver<(String, Value)> {
+pub fn listen(sys: &crate::System) -> tokio::sync::broadcast::Receiver<Signal> {
     let key = crate::appdata::path(&sys.home, &sys.name);
     SIGNALS.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert_with(|| tokio::sync::broadcast::channel(256).0).subscribe()
 }
 
 /// Sends what a kept run signalled to whoever listens to `sys`.
-fn send_signals(sys: &crate::System, sent: Vec<(String, Value)>) {
+fn send_signals(sys: &crate::System, sent: Vec<Signal>) {
     let key = crate::appdata::path(&sys.home, &sys.name);
     let mut all = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(to) = all.get(&key) {
@@ -653,7 +670,7 @@ impl Clock {
 }
 
 /// What a script asks that changes something: what a run on a reader may not do.
-const WRITES: [&str; 14] = ["create", "update", "delete", "set_member", "create_member", "set_member_password", "set_member_status", "member_login", "member_logout", "notify", "wait_set", "wait_stop", "ask", "secret_set"];
+const WRITES: [&str; 15] = ["create", "update", "delete", "set_member", "create_member", "set_member_password", "set_member_status", "delete_member", "member_login", "member_logout", "notify", "wait_set", "wait_stop", "ask", "secret_set"];
 /// What `relay` answers: what a function keeps going between its runs.
 const RELAY: [&str; 7] = ["wait_set", "wait_stop", "wait_get", "ask", "secret_get", "secret_set", "member_stamp"];
 
@@ -683,13 +700,14 @@ globalThis.members = Object.freeze({
   create: (data) => __call('create_member', [data]),
   setPassword: (id, password) => __call('set_member_password', [id, password]),
   setStatus: (id, status) => __call('set_member_status', [id, status]),
+  delete: (id) => __call('delete_member', [id]),
   stamp: (id) => __call('member_stamp', [id]),
   login: (account, password) => __call('member_login', [account, password]),
   logout: (token) => __call('member_logout', [token ?? null]),
   session: (token) => __call('member_session', [token ?? null]),
   list: (options) => __call('member_list', [options ?? {}]),
 });
-globalThis.signal = (name, data) => __call('signal', [String(name), data === undefined ? null : data]);
+globalThis.signal = (name, data, options) => __call('signal', [String(name), data === undefined ? null : data, options ?? null]);
 globalThis.files = Object.freeze({
   text: (file) => __call('file', ['text', file?.handle ?? file]),
   save: (file) => __call('file', ['save', file?.handle ?? file]),
@@ -784,7 +802,12 @@ globalThis.notify = (text) => __call('notify', [String(text)]);
 
 /// Why a run that went past `TIME` failed.
 fn too_long() -> String {
-    format!("运行超过了时间上限（{} 毫秒），已经中止。", TIME.as_millis())
+    too_long_at(TIME)
+}
+
+/// Why a run that went past its limit failed.
+fn too_long_at(limit: Duration) -> String {
+    format!("运行超过了时间上限（{} 毫秒），已经中止。", limit.as_millis())
 }
 
 /// An engine error as words: the exception the script threw, or what the engine says.
@@ -944,7 +967,7 @@ fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry
         let id = crate::members::create(conn, &args[0], args[1].as_str().unwrap_or_default(), accounts)?;
         return Ok(crate::members::by_id(conn, id).map_or(Value::Null, |m| crate::members::member_json(&m)));
     }
-    if matches!(op, "member" | "set_member" | "set_member_password" | "set_member_status") {
+    if matches!(op, "member" | "set_member" | "set_member_password" | "set_member_status" | "delete_member") {
         let id = args[0].as_i64().ok_or_else(|| format!("会员的编号要是整数，收到的是 {}。", args[0]))?;
         // Another surface's account is nobody here, said as one that is not there at all.
         if crate::members::any_by_id(conn, id).is_none_or(|m| m["end"] != accounts) {
@@ -958,6 +981,8 @@ fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry
                 crate::members::set_data(conn, id, &args[1])?;
             }
             "set_member_password" => crate::members::set_password(conn, id, args[1].as_str().unwrap_or_default())?,
+            // For good: the answer is who went.
+            "delete_member" => return crate::members::delete(conn, id),
             "set_member_status" => {
                 crate::members::set_status(conn, id, args[1].as_str().ok_or("status 只能是 active 或 disabled。")?)?;
                 // A disabled member is not found by `members.get`: this answer is how the function sees them.
@@ -1170,7 +1195,8 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
     // a run that has read and then wants to write while one is (`Connection::wait_for_writers`). The clock starts
     // after: waiting is not running.
     let whole = conn.savepoint("hc_fn");
-    let clock = Clock::new(TIME);
+    let limit = call.time.unwrap_or(TIME);
+    let clock = Clock::new(limit);
     let started = clock.started;
     let failed = |error: String, logs: Vec<String>| Outcome { status: 500, logs, error: Some(error), ms: started.elapsed().as_millis() as u64, ..Default::default() };
     let whole = match whole {
@@ -1216,7 +1242,7 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
     let data_dir = sys.home.as_path();
     let (mut logs, mut calls, mut told, mut wrote, mut asked, mut again) = (vec![], 0, 0, false, 0, Again::No);
     // What it signalled, sent once it is kept; and the wrong passwords its logins met, counted again if it is not.
-    let mut signals: Vec<(String, Value)> = vec![];
+    let mut signals: Vec<Signal> = vec![];
     let mut refused_logins: Vec<(String, String)> = vec![];
     let result = match spawned {
         Err(e) => Err(format!("启动运行环境失败：{e}")),
@@ -1313,7 +1339,14 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                             if trial && logs.len() < MAX_LOG_LINES {
                                 logs.push(format!("signal {name}（试运行，不会真的发）"));
                             }
-                            signals.push((name, a[1].clone()));
+                            // What it is called on a stream, and whom it is for: a member's id, or several.
+                            let word = |key: &str| a[2][key].as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 200 && !s.contains(['\r', '\n'])).map(String::from);
+                            let to = match &a[2]["to"] {
+                                Value::Null => None,
+                                Value::Array(ids) => Some(ids.iter().filter_map(Value::as_i64).collect()),
+                                one => Some(one.as_i64().into_iter().collect()),
+                            };
+                            signals.push(Signal { name, data: a[1].clone(), event: word("event"), id: word("id"), to });
                             Ok(Value::Null)
                         }
                     } else if op == "request_bytes" {
@@ -1335,7 +1368,7 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                                 }
                                 Ok(json!({ "path": null }))
                             }
-                            Some(f) => crate::media::store_upload(sys, &f.name, &f.bytes).map(|path| crate::media::stored(sys, path)),
+                            Some(f) => crate::media::store_file(sys, &f.name, &f.bytes).map(|path| crate::media::stored(sys, path)),
                         }
                     } else if op == "notify" {
                         // Written down inside the savepoint: a run that does not count tells nobody.
@@ -1479,6 +1512,8 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
         let _ = w.stop_at(None);
     }
     let mut out = match result {
+        // Said with the limit this run had.
+        Err(e) if e == too_long() => failed(too_long_at(limit), logs),
         Err(e) => failed(e, logs),
         Ok(text) if text.len() > MAX_REPLY => failed(format!("返回的内容太大：最多 {} KB。", MAX_REPLY / 1024), logs),
         // The engine wrote the answer as JSON, so all that keeps it from being read is how deep it goes. Answered

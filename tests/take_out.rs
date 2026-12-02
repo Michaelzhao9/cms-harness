@@ -14,7 +14,7 @@ async fn a_system_on_the_new_path_carries_its_front_end_its_data_and_its_interfa
     ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/products.js", "content": "export default () => { sql.run(\"INSERT INTO products(name) VALUES ('鼓')\"); return { items: sql('SELECT * FROM products') }; }", "note": "t" }));
     ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/stats.js", "content": "export default () => ({ n: 1 })", "note": "t" }));
     ok(&app, &b, "write_site_file", json!({ "path": "_server/routes.json", "content": r#"[{"method":"GET","path":"/api/products","fn":"products"},{"method":"GET","path":"/api/stats","fn":"stats"}]"#, "note": "t" }));
-    ok(&app, &b, "write_site_file", json!({ "path": "_server/interface.md", "content": "# 接口\n- GET /api/products：全部产品\n", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/interface.md", "content": "# 接口\n- GET /api/products：全部产品\n- GET /api/stats：统计\n", "note": "t" }));
     publish_all(&app);
     let (status, _, _) = get(&app, "/api/products", None).await;
     assert_eq!(status.as_u16(), 200);
@@ -30,6 +30,8 @@ async fn a_system_on_the_new_path_carries_its_front_end_its_data_and_its_interfa
     assert!(interface.contains("全部产品"), "what was written about the interface goes along");
     let data = rusqlite_count(&dir.join("data/app.db"));
     assert_eq!(data, 1, "the rows its back end wrote go with it");
+    let tables = cms_harness::db::Connection::open(dir.join("data/app.db")).unwrap().tables().unwrap();
+    assert_eq!(tables, ["products"], "its own tables and nothing of the harness's bookkeeping");
     // Nothing of the harness: no back-end code, no ledger, no keys.
     let all: Vec<String> = walk(&dir);
     assert!(all.iter().all(|p| !p.contains("_server") && !p.contains("ledger") && !p.contains("secret") && !p.ends_with("harness.db")), "{all:?}");

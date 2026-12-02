@@ -40,6 +40,10 @@ pub struct Field {
     pub options: Vec<String>,
     /// A link's table.
     pub to: Option<String>,
+    /// Shown in the back office, never changed there by hand: what the system itself fills in (a total, a time).
+    pub readonly: bool,
+    /// A row is not saved by hand without it.
+    pub required: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -49,6 +53,18 @@ pub struct Form {
     pub title_column: Option<String>,
     pub fields: Vec<Field>,
     pub order: Option<String>,
+    /// The columns the list shows, in this order; the back office picks by itself when none is said.
+    pub list: Vec<String>,
+}
+
+/// What a form and a field of `forms.json` may say: a key that is none of these is refused, so that nothing
+/// written there is taken for something the back office does.
+const FORM_KEYS: [&str; 6] = ["table", "title", "title_column", "order", "list", "fields"];
+const FIELD_KEYS: [&str; 7] = ["column", "label", "kind", "options", "to", "readonly", "required"];
+
+/// The first key of `v` that is not one of `known`.
+fn unknown<'a>(v: &'a Value, known: &[&str]) -> Option<&'a str> {
+    v.as_object()?.keys().map(String::as_str).find(|k| !known.contains(k))
 }
 
 impl Form {
@@ -78,8 +94,16 @@ fn order_of(s: &str) -> Option<(String, bool)> {
     (ident(&column) && parts.next().is_none()).then_some((column, desc))
 }
 
-/// Reads `forms.json` as written. An unreadable file is said so, never taken for no forms at all.
+/// Reads `forms.json` as it is being written: a key the back office does not know is refused, so that nothing is
+/// written there in the belief that it does something.
 pub fn parse(text: &str) -> Result<Vec<Form>, String> {
+    read(text, true)
+}
+
+/// Reads `forms.json`. An unreadable file is said so, never taken for no forms at all. `strict`: a key the back
+/// office does not know is refused (`parse`); a file that is already live is read without that, so one written
+/// before the keys were checked goes on showing its tables.
+fn read(text: &str, strict: bool) -> Result<Vec<Form>, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("{FORMS} 读不懂（要是一个 JSON 列表）：{e}"))?;
     let list = v.as_array().ok_or_else(|| format!("{FORMS} 要是一个列表：[{{\"table\": \"products\", \"title\": \"产品\", \"title_column\": \"name\", \"fields\": [{{\"column\": \"name\", \"label\": \"名称\", \"kind\": \"text\"}}]}}]。"))?;
     if list.len() > MAX {
@@ -88,6 +112,9 @@ pub fn parse(text: &str) -> Result<Vec<Form>, String> {
     let mut out: Vec<Form> = vec![];
     for (i, f) in list.iter().enumerate() {
         let at = |what: String| format!("{FORMS} 第 {} 项：{what}", i + 1);
+        if let Some(key) = unknown(f, &FORM_KEYS).filter(|_| strict) {
+            return Err(at(format!("没有“{key}”这一项，后台不认它：一张表能写的是 {}。", FORM_KEYS.join("、"))));
+        }
         let table = f["table"].as_str().unwrap_or_default().trim().to_string();
         if !ident(&table) {
             return Err(at("table 写表的名字（字母、数字和 _）。".into()));
@@ -110,6 +137,9 @@ pub fn parse(text: &str) -> Result<Vec<Form>, String> {
         let mut fields: Vec<Field> = vec![];
         for (j, x) in given.iter().enumerate() {
             let at = |what: &str| at(format!("第 {} 个字段：{what}", j + 1));
+            if let Some(key) = unknown(x, &FIELD_KEYS).filter(|_| strict) {
+                return Err(at(&format!("没有“{key}”这一项，后台不认它：一个字段能写的是 {}。", FIELD_KEYS.join("、"))));
+            }
             let column = x["column"].as_str().unwrap_or_default().trim().to_string();
             if !ident(&column) || fields.iter().any(|f| f.column == column) {
                 return Err(at("column 写一列的名字，每列只写一次。"));
@@ -127,10 +157,23 @@ pub fn parse(text: &str) -> Result<Vec<Form>, String> {
                 return Err(at("link 要写 to：连到同一个系统里的哪张表。"));
             }
             let label = x["label"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&column).to_string();
-            fields.push(Field { column, label, kind, options, to });
+            let flag = |key: &str| match &x[key] {
+                Value::Null => Ok(false),
+                Value::Bool(b) => Ok(*b),
+                _ => Err(at(&format!("{key} 写 true 或 false。"))),
+            };
+            fields.push(Field { column, label, kind, options, to, readonly: flag("readonly")?, required: flag("required")? });
+        }
+        let list: Vec<String> = match &f["list"] {
+            Value::Null => vec![],
+            Value::Array(columns) => columns.iter().filter_map(|c| c.as_str().map(|c| c.trim().to_string())).collect(),
+            _ => return Err(at("list 写列表里要显示的几列：[\"name\", \"price\"]。".into())),
+        };
+        if list.len() > 8 || list.iter().any(|c| !fields.iter().any(|f| f.column == *c)) {
+            return Err(at("list 里写 fields 里有的列，最多 8 列。".into()));
         }
         let title = f["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&table).to_string();
-        out.push(Form { table, title, title_column, fields, order });
+        out.push(Form { table, title, title_column, fields, order, list });
     }
     Ok(out)
 }
@@ -139,7 +182,7 @@ pub fn parse(text: &str) -> Result<Vec<Form>, String> {
 /// migrations, so the forms over them are the published ones too.
 pub fn forms(conn: &Connection) -> Result<Vec<Form>, String> {
     match crate::site::file(conn, crate::site::Mode::Live, FORMS)? {
-        Some(text) => parse(&text),
+        Some(text) => read(&text, false),
         None => Ok(vec![]),
     }
 }
@@ -224,8 +267,9 @@ pub struct Ask {
     pub offset: i64,
 }
 
-/// A page of rows: each its key and its columns, and how many there are in all.
-pub fn list(app: &Connection, form: Option<&Form>, t: &Table, ask: &Ask) -> Result<Value, String> {
+/// The rows `ask` picks, as a `WHERE` (empty for every row) and what fills its marks: its filter, and its search
+/// in the text fields a form shows (every column when the table has no form).
+fn chosen(form: Option<&Form>, t: &Table, ask: &Ask) -> Result<(String, Vec<Sql>), String> {
     let mut wheres = vec![];
     let mut values: Vec<Sql> = vec![];
     t.check(&ask.filter)?;
@@ -251,7 +295,12 @@ pub fn list(app: &Connection, form: Option<&Form>, t: &Table, ask: &Ask) -> Resu
             wheres.push(format!("({})", shown.iter().map(|c| format!("{} LIKE ?{n} ESCAPE '\\'", quote(c))).collect::<Vec<_>>().join(" OR ")));
         }
     }
-    let wheres = if wheres.is_empty() { String::new() } else { format!(" WHERE {}", wheres.join(" AND ")) };
+    Ok((if wheres.is_empty() { String::new() } else { format!(" WHERE {}", wheres.join(" AND ")) }, values))
+}
+
+/// A page of rows: each its key and its columns, and how many there are in all.
+pub fn list(app: &Connection, form: Option<&Form>, t: &Table, ask: &Ask) -> Result<Value, String> {
+    let (wheres, values) = chosen(form, t, ask)?;
     let (by, desc) = match ask.order.as_deref().or(form.and_then(|f| f.order.as_deref())) {
         Some(o) => order_of(o).filter(|(c, _)| t.has(c) || *c == t.key).ok_or_else(|| format!("排序要写表“{}”的一列，可以跟 asc 或 desc。", t.name))?,
         None => (t.key.clone(), true),
@@ -368,6 +417,86 @@ pub fn delete(conn: &Connection, app: &Connection, actor: &Actor, t: &Table, key
     Ok(json!({ "deleted": key, "history": id }))
 }
 
+/// The most rows one change or deletion of many takes at once.
+pub const MAX_MANY: usize = 1000;
+
+/// What a change of many rows does to each.
+pub enum Many<'a> {
+    /// The same values in the columns named, and columns worked out from the row itself: each a SQL expression over
+    /// its columns (`round(price * 0.9, 2)`, `upper(name)`), read by the database, never run as a statement.
+    Change { values: &'a Map<String, Value>, compute: &'a std::collections::BTreeMap<String, String> },
+    Delete,
+}
+
+/// Changes or deletes every row `ask` picks, each kept in its history like a change made one row at a time, so
+/// each can be taken back: all of them, or none when one cannot be done. More than `MAX_MANY` at once is refused
+/// with their number, to be done in parts. What was done: how many rows, and the numbers of their history entries.
+pub fn many(conn: &Connection, app: &Connection, actor: &Actor, form: Option<&Form>, t: &Table, ask: &Ask, what: Many) -> Result<Value, String> {
+    let db = |e: crate::db::Error| e.to_string();
+    if let Many::Change { values, compute } = &what {
+        t.check(values)?;
+        if let Some(c) = compute.keys().find(|c| !t.has(c)) {
+            return Err(format!("表“{}”没有“{c}”这一列。", t.name));
+        }
+        if values.is_empty() && compute.is_empty() {
+            return Err("要写 values（每一行都改成同样的值）或 compute（每一行按自己的列算：{\"price\": \"round(price * 0.9, 2)\"}）。".into());
+        }
+        // One expression each: nothing that ends it and begins something else.
+        if let Some((c, e)) = compute.iter().find(|(_, e)| e.trim().is_empty() || e.len() > 500 || e.contains(';') || e.contains("--") || e.contains("/*")) {
+            return Err(format!("compute 里“{c}”的写法“{e}”不行：写一个 SQL 表达式（比如 round(price * 0.9, 2)），不带分号和注释，最长 500 个字符。"));
+        }
+    }
+    let (wheres, picked) = chosen(form, t, ask)?;
+    let total: i64 = app.query_row(&format!("SELECT count(*) FROM {}{wheres}", quote(&t.name)), picked.clone(), |r| r.get(0)).map_err(db)?;
+    if total as usize > MAX_MANY {
+        return Err(format!("选中了 {total} 行，一次最多 {MAX_MANY} 行：把 filter 收窄一些，分几次做。"));
+    }
+    let keys: Vec<Value> = app
+        .prepare(&format!("SELECT {} FROM {}{wheres} ORDER BY 1", quote(&t.key), quote(&t.name)))
+        .and_then(|mut s| s.query_map(picked, |r| Ok(r.get_ref(0).map(json_of).unwrap_or(Value::Null))).and_then(|rows| rows.collect()))
+        .map_err(db)?;
+    // The rows in the system's own data and their history in its database: each kept only when the other is.
+    let tx = app.unchecked_transaction().map_err(db)?;
+    let kept = conn.savepoint("hc_many").map_err(db)?;
+    let text = |m: &Option<Map<String, Value>>| m.as_ref().map(|m| Value::Object(m.clone()).to_string());
+    let mut history = vec![];
+    for key in &keys {
+        let before = row(app, t, key)?.ok_or_else(|| gone(t, key))?;
+        let now = match &what {
+            Many::Delete => {
+                app.execute(&format!("DELETE FROM {} WHERE {} = ?1", quote(&t.name), quote(&t.key)), vec![param(key)?]).map_err(fail(t))?;
+                None
+            }
+            Many::Change { values, compute } => {
+                let mut sets: Vec<String> = values.keys().enumerate().map(|(i, c)| format!("{} = ?{}", quote(c), i + 1)).collect();
+                sets.extend(compute.iter().map(|(c, e)| format!("{} = ({e})", quote(c))));
+                let mut params: Vec<Sql> = values.values().map(param).collect::<Result<_, _>>()?;
+                params.push(param(key)?);
+                app.execute(&format!("UPDATE {} SET {} WHERE {} = ?{}", quote(&t.name), sets.join(", "), quote(&t.key), params.len()), params).map_err(fail(t))?;
+                // The key itself may be what changed.
+                let at = values.get(&t.key).map_or_else(|| key.clone(), |k| t.key_of(k));
+                let after = row(app, t, &at).ok().flatten().or(row(app, t, key)?);
+                if after.as_ref() == Some(&before) {
+                    continue;
+                }
+                after
+            }
+        };
+        let at = now.as_ref().and_then(|r| r.get(&t.key)).cloned().unwrap_or_else(|| key.clone());
+        let id: i64 = conn
+            .query_row("INSERT INTO app_history(actor, app_table, row_key, old_row, new_row) VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id", crate::db::params![actor.name, t.name, at.to_string(), text(&Some(before)), text(&now)], |r| r.get(0))
+            .map_err(db)?;
+        history.push(id);
+    }
+    kept.release().map_err(db)?;
+    tx.commit().map_err(db)?;
+    let done = match what {
+        Many::Delete => "deleted",
+        Many::Change { .. } => "changed",
+    };
+    Ok(json!({ done: history.len(), "picked": keys.len(), "history": history }))
+}
+
 /// One kept change, as the row's page lists it.
 fn entry(r: &crate::db::Row) -> crate::db::Result<Value> {
     let parse = |s: Option<String>| s.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
@@ -438,7 +567,8 @@ pub fn undo(conn: &Connection, app: &Connection, actor: &Actor, t: &Table, id: i
 pub struct AppRows {
     /// The table.
     pub table: String,
-    /// list (default), get, add, change, delete, history (a row's kept changes) or undo (take one back).
+    /// list (default), get, add, change, delete, history (a row's kept changes), undo (take one back, or several
+    /// with change_ids), change_many or delete_many (every row filter and search pick).
     #[serde(default)]
     pub action: Option<String>,
     /// The row's key (its primary key): for get, change, delete and history.
@@ -463,6 +593,15 @@ pub struct AppRows {
     /// undo: the number of the change (from history).
     #[serde(default)]
     pub change_id: Option<i64>,
+    /// undo: several changes at once (the `history` a change_many or delete_many answered with).
+    #[serde(default)]
+    pub change_ids: Option<Vec<i64>>,
+    /// change_many: column → a SQL expression over the row's own columns ("round(price * 0.9, 2)").
+    #[serde(default)]
+    pub compute: Option<std::collections::BTreeMap<String, String>>,
+    /// change_many, delete_many: true to mean every row of the table, when neither filter nor search is given.
+    #[serde(default)]
+    pub all: Option<bool>,
 }
 
 /// Runs `app_rows` on `app` (the system's own data), keeping history in `conn` (the system's database).
@@ -484,8 +623,33 @@ pub fn run(conn: &Connection, app: &Connection, actor: &Actor, a: AppRows) -> Re
         "change" => change(conn, app, actor, &t, &key()?, &values()),
         "delete" => delete(conn, app, actor, &t, &key()?),
         "history" => history(conn, &t, &key()?),
-        "undo" => undo(conn, app, actor, &t, a.change_id.ok_or("要写 change_id：要撤销的那次改动的编号（history 里的 id）。")?),
-        other => Err(format!("action 只能是 list、get、add、change、delete、history 或 undo，没有“{other}”。")),
+        "undo" => match &a.change_ids {
+            // The newest first, as they would be taken back by hand; what cannot be taken back is said, the rest is.
+            Some(ids) => {
+                let (mut undone, mut left) = (vec![], vec![]);
+                let mut ids = ids.clone();
+                ids.sort_unstable_by(|a, b| b.cmp(a));
+                for id in ids.into_iter().take(MAX_MANY) {
+                    match undo(conn, app, actor, &t, id) {
+                        Ok(_) => undone.push(id),
+                        Err(why) => left.push(json!({ "change_id": id, "why": why })),
+                    }
+                }
+                Ok(json!({ "undone": undone, "left": left }))
+            }
+            None => undo(conn, app, actor, &t, a.change_id.ok_or("要写 change_id：要撤销的那次改动的编号（history 里的 id）；一次撤好几个写 change_ids。")?),
+        },
+        many @ ("change_many" | "delete_many") => {
+            let ask = Ask { search: a.search.clone().unwrap_or_default(), filter: a.filter.clone().unwrap_or_default(), ..Default::default() };
+            if ask.filter.is_empty() && ask.search.trim().is_empty() && a.all != Some(true) {
+                return Err(format!("{many} 要说改哪些行：写 filter（{{列: 值}}）或 search；真要整张表都动，写 all: true。"));
+            }
+            let form = form(conn, &t.name)?;
+            let (values, compute) = (values(), a.compute.clone().unwrap_or_default());
+            let what = if many == "delete_many" { Many::Delete } else { Many::Change { values: &values, compute: &compute } };
+            self::many(conn, app, actor, form.as_ref(), &t, &ask, what)
+        }
+        other => Err(format!("action 只能是 list、get、add、change、delete、history、undo、change_many 或 delete_many，没有“{other}”。")),
     }
 }
 

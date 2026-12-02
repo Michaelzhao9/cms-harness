@@ -212,6 +212,8 @@ pub async fn take_out(app: &Shared, sys: &crate::System, dir: &Path) -> Result<T
         let held = sys.app(&conn)?;
         let app_db = held.as_ref().ok_or("系统自己的数据现在开不了。")?;
         crate::appdata::copy(&sys.home, &sys.name, &data.join("app.db"))?;
+        // The record of which migrations were applied is the harness's own bookkeeping: it stays behind.
+        crate::appdata::without_record(&data.join("app.db"))?;
         crate::appdata::describe(app_db)?["tables"].as_array().map_or(0, Vec::len)
     };
     let defs = crate::changes::live_defs(&conn)?;
@@ -240,7 +242,8 @@ pub async fn take_out(app: &Shared, sys: &crate::System, dir: &Path) -> Result<T
     // published. Give it a mode if a system is ever taken out mid-change.
     for a in crate::wrap::read_front_end(&conn, "")?["asks"].as_array().into_iter().flatten() {
         let method = a["method"].as_str().unwrap_or("GET");
-        let path = a["address"].as_str().unwrap_or_default().split(['?', '#']).next().unwrap_or_default();
+        // The whole address where the front end puts a base before it (`wrap::read_front_end`).
+        let path = a["full"].as_str().or(a["address"].as_str()).unwrap_or_default().split(['?', '#']).next().unwrap_or_default();
         let address = if path.starts_with('/') { path.to_string() } else { format!("/{}", path.trim_start_matches("./")) };
         let files: Vec<String> = a["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|f| format!("site/{f}")).collect();
         let near = a["near"].as_str().unwrap_or_default().to_string();

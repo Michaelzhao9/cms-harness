@@ -47,14 +47,21 @@ pub struct System {
     // ponytail: one connection behind a lock for the system's own data, reads included; give it readers like the
     // system's database when its back end reads a lot at once.
     app: Mutex<Option<Connection>>,
+    /// The routes of its back end as published (`appdata::routes`), as last read: what every request to the site
+    /// asks (`routes`).
+    live_routes: cache::Recent<Arc<Vec<crate::appdata::Route>>>,
+    /// The same, kept however old, with the count of writes it was read at: what the front door goes by before
+    /// anything is read for a request (`routes_seen`). `None` until the first read.
+    seen_routes: Mutex<Option<(u64, Arc<Vec<crate::appdata::Route>>)>>,
 }
 
 impl System {
     /// Its own data (`appdata`), opened (and made) on first use, with every published migration it has not had yet
     /// applied first (`conn`: this system's own database, where the migrations are files). Held for as long as the
     /// guard lives: one at a time.
-    // ponytail: migrations are applied when the data is next used after a publish, not at the publish itself, so a
-    // migration that fails says so then (all of them undone); try them on a copy at publish when that matters.
+    /// A publish applies the migrations it puts live itself, and is stopped by one that fails (`appdata::stage`);
+    /// what is found unapplied here came another way (a backup put back, a version switched), and one that fails
+    /// says so to whoever asked for the data, all of them undone.
     pub fn app(&self, conn: &Connection) -> Result<std::sync::MutexGuard<'_, Option<Connection>>, String> {
         let mut held = self.app.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
@@ -62,17 +69,7 @@ impl System {
         }
         if let Some(app) = held.as_ref() {
             // Data it already holds is copied aside before its tables change.
-            let backup = || {
-                if !crate::appdata::has_tables(&self.home, &self.name)? {
-                    return Ok(());
-                }
-                let stamp: String = app.query_row("SELECT strftime('%Y%m%d-%H%M%S', 'now')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-                let dir = self.home.join("backups");
-                std::fs::create_dir_all(&dir).map_err(|e| format!("建不了备份文件夹：{e}"))?;
-                let to = dir.join(format!("before-migration-{}-app-{stamp}.db", self.name));
-                crate::appdata::copy(&self.home, &self.name, &to).map(drop).map_err(|e| format!("改表之前没能备份系统 {} 自己的数据，迁移没有做：{e}", self.name))
-            };
-            crate::appdata::migrate(conn, app, backup)?;
+            crate::appdata::migrate(conn, app, || crate::appdata::backup(&self.home, &self.name, app))?;
         }
         Ok(held)
     }
@@ -107,6 +104,8 @@ impl System {
         // ponytail: each system gets as many readers as the server has cores; share one budget across systems if
         // many systems keep many connections open.
         let max = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(4, 8);
+        // The writer knows whose it is: a publish finds the system's own data by it.
+        conn.belongs_to(&home, name);
         System {
             name: name.to_string(),
             dir,
@@ -121,6 +120,32 @@ impl System {
             service_waits: Default::default(),
             many_langs: Default::default(),
             app: Mutex::new(None),
+            live_routes: Default::default(),
+            seen_routes: Mutex::new(None),
+        }
+    }
+
+    /// The routes of its back end as published, read again (on `conn`, one of its own connections) once what is
+    /// held is no longer fresh. A routes file that cannot be read is no routes, as when it is served.
+    pub fn routes(&self, conn: &Connection) -> Arc<Vec<crate::appdata::Route>> {
+        let writes = self.cache.writes();
+        let read = || Some(Arc::new(crate::appdata::routes(conn, true).ok().flatten().unwrap_or_default()));
+        match self.live_routes.get(writes, read) {
+            Some((routes, true)) => {
+                *self.seen_routes.lock().unwrap_or_else(|e| e.into_inner()) = Some((writes, routes.clone()));
+                routes
+            }
+            Some((routes, false)) => routes,
+            None => Arc::default(),
+        }
+    }
+
+    /// Its published routes as last read, however long ago, with no query; and whether they should be read again
+    /// (never read, or the system was written to since).
+    pub fn routes_seen(&self) -> (Arc<Vec<crate::appdata::Route>>, bool) {
+        match self.seen_routes.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some((at, routes)) => (routes.clone(), *at != self.cache.writes()),
+            None => (Arc::default(), true),
         }
     }
 

@@ -429,6 +429,9 @@ pub struct Connection {
     reader: bool,
     /// After its deadline no statement begins (`stop_at`), until the transaction ends.
     clock: Clock,
+    /// Whose database this is, when its holder said (`belongs_to`): the environment's data folder, and the name of
+    /// the system.
+    system: std::cell::RefCell<Option<(std::path::PathBuf, String)>>,
 }
 
 /// Opens one more connection to a database, for reading only (`Connection::readers`).
@@ -441,7 +444,19 @@ impl Connection {
     }
 
     fn new(inner: rusqlite::Connection) -> Connection {
-        Connection { inner, write_first: Cell::new(false), patience: Cell::new(std::time::Duration::from_secs(5)), reader: false, clock: Clock::default() }
+        Connection { inner, write_first: Cell::new(false), patience: Cell::new(std::time::Duration::from_secs(5)), reader: false, clock: Clock::default(), system: Default::default() }
+    }
+
+    /// Says whose database this is: system `name`'s, in the environment whose data folder is `home`. What works on
+    /// a system with its connection alone (a publish) finds the system's own data by it (`appdata::path`).
+    pub fn belongs_to(&self, home: &Path, name: &str) {
+        *self.system.borrow_mut() = Some((home.to_path_buf(), name.to_string()));
+    }
+
+    /// The data folder and the system this connection was said to be of (`belongs_to`); `None` for one nobody said
+    /// it of: a reader, a connection opened for one job.
+    pub fn system(&self) -> Option<(std::path::PathBuf, String)> {
+        self.system.borrow().clone()
     }
 
     /// How more connections to this database are opened, each for reading only: asked to write, one fails
@@ -599,10 +614,25 @@ impl Connection {
     /// itself uses (`query_only`, the journal mode, listing a table's columns). Whatever SQL it is given — a
     /// system's migrations, a script's `sql(…)` — is refused there by SQLite itself, not by reading the text.
     pub fn confine(&self) -> Result<()> {
+        self.confined(false)
+    }
+
+    /// `confine`, and nothing that begins or ends a transaction or a savepoint either: for the SQL of others run
+    /// inside a transaction the harness holds (a system's migrations), which can then keep no half of it with a
+    /// `COMMIT` of its own. `confine` lifts it again, and must before the harness ends the transaction itself.
+    pub fn confine_inside_transaction(&self) -> Result<()> {
+        self.confined(true)
+    }
+
+    fn confined(&self, inside_transaction: bool) -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-        self.inner.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        self.inner.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
             AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
+            AuthAction::Transaction { .. } | AuthAction::Savepoint { .. } if inside_transaction => Authorization::Deny,
             AuthAction::Pragma { pragma_name, .. } if !matches!(pragma_name, "query_only" | "journal_mode" | "table_info" | "table_xinfo") => Authorization::Deny,
+            // Where SQLite names the database for every other action, `ALTER TABLE … DROP COLUMN` names the column:
+            // an altered table is judged by the database the action itself carries.
+            AuthAction::AlterTable { database_name: "main" | "temp", .. } => Authorization::Allow,
             _ if ctx.database_name.is_some_and(|d| d != "main" && d != "temp") => Authorization::Deny,
             _ => Authorization::Allow,
         }));

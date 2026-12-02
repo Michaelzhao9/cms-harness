@@ -391,6 +391,14 @@ impl Visit<'_> {
                 Some(u) if site::is_script(name) => crate::wrap::rebase_script(name, &text, &u.base, &|s| u.answers(s, true)),
                 _ => text,
             };
+            // Another server the front end names that this system answers in its place (`appdata::hosts`): its
+            // scripts and the settings they load go out naming this system, in this answer only.
+            let hosts = if site::is_script(name) || name.ends_with(".json") { crate::appdata::hosts(self.conn, self.mode == Mode::Live) } else { vec![] };
+            let text = match hosts.is_empty() {
+                true => text,
+                false if name.ends_with(".json") => hosts.iter().fold(text, |text, h| text.replace(&format!("\"{h}"), "\"")),
+                false => crate::wrap::point_home(name, &text, &hosts),
+            };
             if self.mode == Mode::Preview && name.ends_with(".css") { rewrite_css(&text, self.base) } else { text }.into_bytes()
         };
         let asked = under.map(|u| u.asked.take()).unwrap_or_default();
@@ -409,7 +417,7 @@ impl Visit<'_> {
         };
         let resp = self.finish(([(header::CONTENT_TYPE, site::content_type(name)), (header::ETAG, etag.as_str())], body.clone()).into_response(), None);
         let rel = self.path.strip_prefix('/').unwrap_or(self.path);
-        let deps = candidates(rel).into_iter().chain([name.to_string()]).map(|c| format!("f:{c}")).chain(asked).collect();
+        let deps = candidates(rel).into_iter().chain([name.to_string(), crate::appdata::SETTINGS.to_string()]).map(|c| format!("f:{c}")).chain(asked).collect();
         Ok(self.keep(key, resp, deps, body))
     }
 
@@ -517,6 +525,13 @@ impl Visit<'_> {
             html = rebase_html(&html, &u.base, &|url| u.answers(url, false));
             asked = u.asked.take();
         }
+        // The scripts a page writes into itself name another server the system answers for, as its script files may.
+        let hosts = crate::appdata::hosts(self.conn, self.mode == Mode::Live);
+        if !hosts.is_empty() {
+            html = crate::wrap::point_home_page(&html, &hosts);
+        }
+        // Whether it has any is the settings file's to say: a page kept for later depends on it.
+        asked.insert(format!("f:{}", crate::appdata::SETTINGS));
         // A page in a prefixed language keeps its visitors there: links the templates wrote as `/about` lead to `/en/about`.
         if let Some(s) = self.site.borrow().as_ref().filter(|s| !s.cur.prefix.is_empty()) {
             let codes: Vec<&str> = s.langs.list.iter().map(|l| l.code.as_str()).collect();

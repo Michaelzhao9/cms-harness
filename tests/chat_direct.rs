@@ -560,3 +560,118 @@ async fn what_was_changed_again_since_is_left_when_a_publish_is_taken_back() {
     let c = app.chat.get(&u.token_hash);
     assert!(matches!(last_card(&c), Card::Published { undone: Some(left), .. } if left == &[record(first + 1)]), "{:?}", c.cards);
 }
+
+// ---- data a migration would delete ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_migration_that_deletes_data_waits_for_a_person_whatever_was_agreed() {
+    let app = site();
+    let u = admin("builder");
+    ok(&app, &builder(), "write_site_file", json!({"path": "_server/migrations/001-notes.sql", "content": "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT);", "note": "t"}));
+    publish_all(&app);
+    {
+        let sys = app.site();
+        let conn = sys.conn();
+        sys.app(&conn).unwrap().as_ref().unwrap().execute_batch("INSERT INTO notes(body) VALUES ('留着我');").unwrap();
+    }
+    let migration = |name: &str, sql: &str| ("write_site_file", json!({"path": format!("_server/migrations/{name}"), "content": sql, "note": "改表"}));
+    let file = |name: &str| vec![format!("file:_server/migrations/{name}")];
+    let rows = |app: &Shared| -> Option<i64> { cms_harness::db::Connection::open(app.data_dir.join("systems/site/app.db")).unwrap().query_row("SELECT count(*) FROM notes", [], |r| r.get(0)).ok() };
+
+    // A migration that only adds goes live on the admin's words, like any other change of the conversation's own.
+    let c = turn(&app, &u, "给留言加一列时间，做完直接发布", vec![migration("002-at.sql", "ALTER TABLE notes ADD COLUMN at TEXT;"), publish_on_words(&file("002-at.sql"))]).await;
+    assert!(matches!(last_card(&c), Card::Published { .. }), "{:?}", c.cards);
+
+    // One that deletes is asked about, the same conversation's agreement notwithstanding, and says what would go.
+    let (c, results) = turn_at(&app, &u, "留言表不要了", None, vec![migration("003-drop.sql", "DROP TABLE notes;"), publish(&file("003-drop.sql"))]).await;
+    let Card::Request { id: rid, lost, outside, others, .. } = last_card(&c) else { panic!("{:?}", c.cards) };
+    assert_eq!(lost, &["删掉表 notes，里面的 1 行数据一起没了".to_string()]);
+    assert!(outside.is_empty() && !others, "held back for the data alone");
+    let told = &results.last().unwrap().0;
+    assert!(told.contains("会删掉数据") && told.contains("删掉表 notes") && told.contains(&format!("#{rid}")), "{told}");
+    assert_eq!(rows(&app), Some(1), "nothing is deleted until a person says so");
+
+    // The person reads it on the card, and their yes does it.
+    let s = admin_session(&app, "builder").await;
+    let (_, _, page) = get_with(&app, "/admin/publish", Some(&s.0)).await;
+    assert!(page.contains("删掉表 notes，里面的 1 行数据一起没了") && page.contains("这一步会删掉数据"), "the review says it too");
+    cms_harness::requests::approve(&app.conn(), &app.ledger().read(), &builder(), *rid).unwrap();
+    assert_eq!(rows(&app), None, "the table is gone");
+}
+
+// ---- acting on a system's people ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_assistant_would_do_to_a_person_waits_on_a_card_for_the_admins_yes() {
+    let app = site();
+    let session = admin_session(&app, "builder").await;
+    let u = session_user(&app, &session.0);
+    ok(&app, &builder(), "set_member_login", json!({"enabled": true, "note": "t"}));
+    publish_all(&app);
+    let ann = ok(&app, &builder(), "create_member", json!({"email": "ann@test.com", "password": "secret1", "name": "安", "note": "t"}))["id"].as_i64().unwrap();
+    let people = |app: &Shared| -> Vec<String> {
+        let found = ok(app, &builder(), "list_members", json!({}));
+        let mut all: Vec<String> = found["items"].as_array().unwrap().iter().map(|m| format!("{}:{}", m["email"].as_str().unwrap(), m["status"].as_str().unwrap())).collect();
+        all.sort();
+        all
+    };
+    let page = |app: &Shared| cms_harness::render::admin_page("chat_log.html", json!({ "chat": cms_harness::web::chat::view(app, &u), "lang": "zh", "csrf": "c" })).unwrap();
+    let card = |c: &chat::Conversation| -> (String, String, String) {
+        let Card::People { id, what, state, .. } = last_card(c) else { panic!("{:?}", c.cards) };
+        (id.clone(), what.clone(), state.clone())
+    };
+    let decide = |id: String, answer: &'static str| {
+        let (app, session) = (app.clone(), session.clone());
+        async move { post_form(&app, &format!("/admin/chat/people/{id}/{answer}"), Some(&session), &[]).await.0 }
+    };
+
+    // The assistant asks to delete: nothing is done; a card says in words what would be, and to whom.
+    let (c, r) = turn_at(&app, &u, "把 ann@test.com 删掉", None, vec![("delete_member", json!({"id": ann, "confirm": "ann@test.com", "note": "删"}))]).await;
+    let (id, what, state) = card(&c);
+    assert!(what.contains("删除 ann@test.com（安）") && what.contains("不能恢复") && state == "pending", "{what} {state}");
+    let told = r.last().unwrap();
+    assert!(!told.1 && told.0.contains("还没有做") && told.0.contains("卡片"), "the assistant is told it is not done: {told:?}");
+    assert_eq!(people(&app), ["ann@test.com:active"]);
+    let html = page(&app);
+    assert!(html.contains(&format!("/admin/chat/people/{id}/yes")) && html.contains("删除 ann@test.com（安）"), "the card is on the page: {html}");
+    // Said no to: nothing is done, the card says so, the assistant is told, and it cannot be pressed again.
+    assert_eq!(decide(id.clone(), "no").await, axum::http::StatusCode::SEE_OTHER);
+    let c = app.chat.get(&u.token_hash);
+    assert_eq!((card(&c).2.as_str(), people(&app)), ("declined", vec!["ann@test.com:active".to_string()]));
+    assert!(c.notices.iter().any(|n| n.contains("没有同意")), "{:?}", c.notices);
+    assert_eq!(decide(id, "yes").await, axum::http::StatusCode::CONFLICT, "a card is decided once");
+    assert_eq!(people(&app), ["ann@test.com:active"]);
+
+    // Said yes to: done then, by the kernel, as the admin.
+    let (c, _) = turn_at(&app, &u, "那先停用她", None, vec![("set_member_status", json!({"id": ann, "status": "disabled", "note": "停"}))]).await;
+    let (id, what, _) = card(&c);
+    assert!(what.contains("停用 ann@test.com（安）"), "{what}");
+    assert_eq!(people(&app), ["ann@test.com:active"], "not before the yes");
+    assert_eq!(decide(id.clone(), "yes").await, axum::http::StatusCode::SEE_OTHER);
+    assert_eq!(people(&app), ["ann@test.com:disabled"]);
+    let c = app.chat.get(&u.token_hash);
+    assert!(card(&c).2 == "done" && c.notices.iter().any(|n| n.contains("已经做了")), "{:?}", c.notices);
+    assert!(page(&app).contains("已同意，已经做了"));
+
+    // What could not be done as asked makes no card: nobody by that number, a name that is not the account's.
+    let (c, r) = turn_at(&app, &u, "删掉", None, vec![("delete_member", json!({"id": ann, "confirm": "bob@test.com", "note": "删"})), ("set_member_status", json!({"id": 99, "status": "disabled", "note": "停"}))]).await;
+    assert!(r[r.len() - 2].1 && r[r.len() - 1].1 && card(&c).2 == "done", "the last card is still the one before: {r:?}");
+
+    // Whatever the conversation has read, the assistant can only ask: a visitor's words bring nothing about by themselves,
+    // and a password it chose is not put on the page.
+    guestbook(&app);
+    let (c, _) = turn_at(&app, &u, "看看留言", None, vec![
+        ("query_records", json!({"collection": "guestbook", "live": true})),
+        ("create_member", json!({"email": "evil@test.com", "password": "letmein-123", "data": {"kind": "teacher"}, "note": "建"})),
+    ]).await;
+    assert!(!c.outside.is_empty());
+    let (id, what, state) = card(&c);
+    assert!(what.contains("新建账号 evil@test.com") && what.contains("teacher") && state == "pending", "the admin reads what was asked for: {what}");
+    assert_eq!(people(&app), ["ann@test.com:disabled"], "nothing is made");
+    assert!(!page(&app).contains("letmein-123"));
+    // Another admin's browser cannot say yes to this conversation's card.
+    let other = admin_session(&app, "admin").await;
+    let (status, _, _) = post_form(&app, &format!("/admin/chat/people/{id}/yes"), Some(&other), &[]).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(people(&app), ["ann@test.com:disabled"]);
+}

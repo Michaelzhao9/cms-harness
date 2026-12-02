@@ -195,6 +195,7 @@ async fn another_system_s_routes_answer_its_pages_and_its_account_pages_sign_in_
     for (path, content) in [
         ("_server/_fn/orders.js", "export default function () { return { orders: 'b 的订单' }; }"),
         ("_server/routes.json", r#"[{"method": "GET", "path": "/orders", "fn": "orders"}, {"method": "GET", "path": "/*", "fn": "orders"}]"#),
+        ("_server/interface.md", "- GET /orders：订单\n- GET /*：其余的地址\n"),
     ] {
         ok(&app, &builder(), "write_site_file", json!({"system": "b", "path": path, "content": content, "note": "x"}));
     }

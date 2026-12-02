@@ -14,7 +14,10 @@
 //!   A route may take any address but the harness's own (`reserved`): `/api/v1/…`, `/account/…` and `/uploads/…`
 //!   too, when the front end was written for those; the harness's own answer there stays at `/_hc/api/v1/…` etc.
 //! - `_server/migrations/<NNN>-<what>.sql`: the shape of `app.db`, in the order of their names. A migration is
-//!   applied once, when it is published, and remembered in `_hc_migrations` inside `app.db`.
+//!   applied once, in the publish that puts it live (`stage`): on the data as it is, in a transaction kept only
+//!   with the release, so one the data cannot take stops the release and changes nothing. It is remembered in
+//!   `_hc_migrations` inside `app.db`, with a mark of its text: one changed after it was applied is not applied
+//!   again, and a publish says so.
 //!
 //! What it is not: a place for the harness's own data, or for another system's. A script reaches only its own
 //! system's `app.db`, and only through one statement at a time of the kinds `STATEMENTS` lists: no attaching
@@ -50,11 +53,26 @@ pub fn open(home: &Path, name: &str) -> Result<Connection, String> {
     }
     let conn = Connection::open(&file).map_err(|e| format!("打不开系统 {name} 自己的数据（app.db）：{e}"))?;
     conn.use_wal();
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS _hc_migrations(name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')));")
-        .map_err(|e| format!("系统 {name} 的数据没法准备好：{e}"))?;
+    record_table(&conn).map_err(|e| format!("系统 {name} 的数据没法准备好：{e}"))?;
     // Whatever runs here (migrations, scripts) reaches this file and nothing else.
     conn.confine().map_err(|e| format!("系统 {name} 的数据没法准备好：{e}"))?;
     Ok(conn)
+}
+
+/// The table that remembers which migrations a system's own data has had, each with a mark of its text (`mark`;
+/// none for one applied before marks were kept).
+fn record_table(conn: &Connection) -> Result<(), crate::db::Error> {
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS _hc_migrations(name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')), sha TEXT);")?;
+    if !conn.has_column("_hc_migrations", "sha")? {
+        conn.execute_batch("ALTER TABLE _hc_migrations ADD COLUMN sha TEXT")?;
+    }
+    Ok(())
+}
+
+/// What a migration's text is remembered by: the same for the same statements, however the file ends its lines.
+fn mark(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(text.replace("\r\n", "\n").trim().as_bytes()))
 }
 
 /// A consistent copy of system `name`'s own data into `to` (a backup, a system taken out), made through a
@@ -73,6 +91,13 @@ pub fn copy(home: &Path, name: &str, to: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+/// A copy of a system's own data (`copy`) without the harness's record of its migrations: the system's tables and
+/// rows and nothing else, as it leaves when the system is taken out.
+pub fn without_record(file: &Path) -> Result<(), String> {
+    let c = Connection::open(file).map_err(|e| format!("打不开拿出去的数据：{e}"))?;
+    c.execute_batch("DROP TABLE IF EXISTS _hc_migrations; VACUUM;").map_err(|e| format!("整理拿出去的数据失败：{e}"))
+}
+
 /// A throwaway copy of system `name`'s own data with the migrations still in the drafts applied: what a preview's
 /// trial run reads and writes, so a back end built in the drafts can be tried before its tables are published.
 /// The file goes when the returned guard is dropped.
@@ -85,21 +110,12 @@ pub fn draft(home: &Path, name: &str, conn: &Connection) -> Result<Draft, String
     let c = Connection::open(&file).map_err(|e| format!("草稿的数据准备不好：{e}"))?;
     let guard = Draft { conn: Some(c), file };
     let c = guard.conn.as_ref().expect("just made");
-    c.execute_batch("CREATE TABLE IF NOT EXISTS _hc_migrations(name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')));").map_err(|e| e.to_string())?;
+    record_table(c).map_err(|e| e.to_string())?;
     c.confine().map_err(|e| e.to_string())?;
-    let paths: Vec<String> = conn
-        .prepare("SELECT path FROM site_files WHERE draft_deleted = 0 AND coalesce(draft, published) IS NOT NULL AND path LIKE '_server/migrations/%' ORDER BY path")
-        .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().collect()))
-        .map_err(|e| e.to_string())?;
-    for p in paths.iter().filter(|p| p.ends_with(".sql")) {
-        let name = p.trim_start_matches(MIGRATIONS);
-        let had: i64 = c.query_row("SELECT count(*) FROM _hc_migrations WHERE name = ?1", [name], |r| r.get(0)).map_err(|e| e.to_string())?;
-        if had > 0 {
-            continue;
-        }
-        let text = crate::site::file(conn, crate::site::Mode::Preview, p)?.unwrap_or_default();
-        c.execute_batch(&text).map_err(|e| format!("草稿里的迁移 {name} 做不成：{e}"))?;
-        c.execute("INSERT INTO _hc_migrations(name) VALUES (?1)", [name]).map_err(|e| e.to_string())?;
+    let pending = pending(c, migrations(conn, crate::site::Mode::Preview)?, false, &mut vec![])?;
+    for (name, text) in &pending {
+        c.execute_batch(text).map_err(|e| format!("草稿里的迁移 {name} 做不成：{e}"))?;
+        c.execute("INSERT INTO _hc_migrations(name, sha) VALUES (?1, ?2)", [name.as_str(), mark(text).as_str()]).map_err(|e| e.to_string())?;
     }
     Ok(guard)
 }
@@ -279,10 +295,21 @@ pub struct Route {
     pub func: String,
     /// The signal it streams (`signal(name)`), as server-sent events, in place of a function.
     pub stream: Option<String>,
+    /// The signal it carries over a WebSocket (`signal(name)` goes to everyone connected), with `func`, when it
+    /// names one, run for each message that comes in.
+    pub socket: Option<String>,
+    /// How long its function may run, when the route gives it more than a function's usual half second (`time_ms`,
+    /// at most `MAX_TIME_MS`): a report, an import.
+    pub time: Option<std::time::Duration>,
 }
+
+/// The longest a route may let its function run.
+pub const MAX_TIME_MS: u64 = 30_000;
 
 /// Where a stream route points in place of a function (`func_path`): no function is ever there.
 const STREAMS: &str = "/_server/_stream/";
+/// Where a socket route points (`func_path`): the signal's name, then `?` and its function when it has one.
+const SOCKETS: &str = "/_server/_socket/";
 
 /// Whether `name` may name a signal: what a script passes to `signal(…)` and a route streams.
 pub fn signal_name(name: &str) -> bool {
@@ -292,6 +319,16 @@ pub fn signal_name(name: &str) -> bool {
 /// The signal a route's address (`func_path`) streams, when it is a stream.
 pub fn stream_of(func_path: &str) -> Option<&str> {
     func_path.strip_prefix(STREAMS)
+}
+
+/// The signal a route's address (`func_path`) carries over a socket, when it is one, and the address of the
+/// function run for each message that comes in, when the route names one.
+pub fn socket_of(func_path: &str) -> Option<(&str, Option<String>)> {
+    let rest = func_path.strip_prefix(SOCKETS)?;
+    Some(match rest.split_once('?') {
+        Some((name, func)) => (name, Some(format!("/{SERVER}/{}/{func}", crate::func::DIR))),
+        None => (rest, None),
+    })
 }
 
 /// Reads `routes.json` as written. An unreadable file is said so, never taken for no routes at all.
@@ -307,12 +344,24 @@ pub fn parse_routes(text: &str) -> Result<Vec<Route>, String> {
         let path = r["path"].as_str().unwrap_or_default().trim().to_string();
         let func = r["fn"].as_str().unwrap_or_default().trim().trim_end_matches(".js").to_string();
         let stream = r["stream"].as_str().map(|s| s.trim().to_string());
+        let socket = r["socket"].as_str().map(|s| s.trim().to_string());
         if let Some(name) = &stream {
-            if !func.is_empty() || method != "GET" {
+            if !func.is_empty() || method != "GET" || socket.is_some() {
                 return Err(format!("{ROUTES} 第 {} 条：stream 的路由只接 GET，也不写 fn：{{\"path\": \"/api/live\", \"stream\": \"名字\"}}。", i + 1));
             }
             if !signal_name(name) {
                 return Err(format!("{ROUTES} 第 {} 条：stream 的名字只用字母、数字和 - _ . :，最长 64 个字符。", i + 1));
+            }
+        }
+        if let Some(name) = &socket {
+            if method != "GET" {
+                return Err(format!("{ROUTES} 第 {} 条：socket 的路由不写 method（浏览器连它用的是 GET）：{{\"path\": \"/ws\", \"socket\": \"名字\", \"fn\": \"收到消息时运行的函数\"}}，fn 可以不写。", i + 1));
+            }
+            if !signal_name(name) {
+                return Err(format!("{ROUTES} 第 {} 条：socket 的名字只用字母、数字和 - _ . :，最长 64 个字符。", i + 1));
+            }
+            if func.contains("..") || func.starts_with('/') || func.contains('?') {
+                return Err(format!("{ROUTES} 第 {} 条：fn 写函数的名字，就是 {SERVER}/{}/ 下面的文件名（不带 .js）。", i + 1, crate::func::DIR));
             }
         }
         if !["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "*"].contains(&method.as_str()) {
@@ -324,10 +373,17 @@ pub fn parse_routes(text: &str) -> Result<Vec<Route>, String> {
         if reserved(&path) {
             return Err(format!("{ROUTES} 第 {} 条：{path} 是 harness 自己的地址，不能拿来用。", i + 1));
         }
-        if stream.is_none() && (func.is_empty() || func.contains("..") || func.starts_with('/')) {
+        if stream.is_none() && socket.is_none() && (func.is_empty() || func.contains("..") || func.starts_with('/')) {
             return Err(format!("{ROUTES} 第 {} 条：fn 写函数的名字，就是 {SERVER}/{}/ 下面的文件名（不带 .js）。", i + 1, crate::func::DIR));
         }
-        out.push(Route { method, path, func, stream });
+        let time = match &r["time_ms"] {
+            Value::Null => None,
+            ms => match ms.as_u64().filter(|ms| (1..=MAX_TIME_MS).contains(ms) && stream.is_none()) {
+                Some(ms) => Some(std::time::Duration::from_millis(ms)),
+                None => return Err(format!("{ROUTES} 第 {} 条：time_ms 是这条路由的函数最多能运行多少毫秒，1 到 {MAX_TIME_MS} 之间的整数；不写是 {}。", i + 1, crate::func::TIME.as_millis())),
+            },
+        };
+        out.push(Route { method, path, func, stream, socket, time });
     }
     Ok(out)
 }
@@ -394,11 +450,44 @@ pub fn max_body(conn: &Connection) -> usize {
     said.and_then(|v| v["max_body_mb"].as_f64()).filter(|mb| *mb > 0.0).map_or(crate::func::BODY, |mb| ((mb * 1048576.0) as usize).min(crate::func::MAX_SET_BODY))
 }
 
+/// A route's function address (`func_path`) as the function's own address, and how long the route lets it run.
+pub fn timed(func_path: &str) -> (&str, Option<std::time::Duration>) {
+    match func_path.split_once('#') {
+        Some((path, ms)) => (path, ms.parse().ok().map(std::time::Duration::from_millis)),
+        None => (func_path, None),
+    }
+}
+
+/// The function a route with a function runs: `_server/_fn/<fn>`, whatever else the route is.
+pub fn function_of(route: &Route) -> Option<String> {
+    (!route.func.is_empty()).then(|| format!("/{SERVER}/{}/{}", crate::func::DIR, route.func))
+}
+
+/// The other servers a system's front end was written for that the system answers itself: `hosts` in `SETTINGS`
+/// (`{"hosts": ["https://api.example.com"]}`), each an origin. As published (`live`) or as drafted. Where its
+/// scripts name one of them, they are sent out naming this system instead (`pages`), and its routes answer.
+pub fn hosts(conn: &Connection, live: bool) -> Vec<String> {
+    let mode = if live { crate::site::Mode::Live } else { crate::site::Mode::Preview };
+    let said = crate::site::file(conn, mode, SETTINGS).ok().flatten().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    said.and_then(|v| v["hosts"].as_array().cloned()).unwrap_or_default().iter().filter_map(|h| h.as_str().map(|h| h.trim().trim_end_matches('/').to_string())).filter(|h| host_origin(h)).collect()
+}
+
+/// Whether `text` is an origin a system may answer for: `http(s)://host[:port]`, nothing after it.
+pub fn host_origin(text: &str) -> bool {
+    let rest = text.strip_prefix("https://").or_else(|| text.strip_prefix("http://")).unwrap_or_default();
+    !rest.is_empty() && rest.len() <= 200 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b)) && rest.contains(|c: char| c.is_ascii_alphabetic())
+}
+
 /// The function address a route runs; for a stream, where its signal is (`stream_of`).
 pub fn func_path(route: &Route) -> String {
-    match &route.stream {
-        Some(name) => format!("{STREAMS}{name}"),
-        None => format!("/{SERVER}/{}/{}", crate::func::DIR, route.func),
+    match (&route.stream, &route.socket) {
+        (Some(name), _) => format!("{STREAMS}{name}"),
+        (None, Some(name)) if route.func.is_empty() => format!("{SOCKETS}{name}"),
+        (None, Some(name)) => format!("{SOCKETS}{name}?{}", route.func),
+        (None, None) => match route.time {
+            Some(time) => format!("/{SERVER}/{}/{}#{}", crate::func::DIR, route.func, time.as_millis()),
+            None => format!("/{SERVER}/{}/{}", crate::func::DIR, route.func),
+        },
     }
 }
 
@@ -411,54 +500,323 @@ pub fn routes(conn: &Connection, live: bool) -> Result<Option<Vec<Route>>, Strin
     }
 }
 
-/// The migrations among the published files, in order of name, with their text.
-fn published_migrations(conn: &Connection) -> Result<Vec<(String, String)>, String> {
+/// The migrations among the system's files, as published (`Mode::Live`) or as drafted, in order of name: each
+/// with its name (the file's, under `MIGRATIONS`) and its text.
+fn migrations(conn: &Connection, mode: crate::site::Mode) -> Result<Vec<(String, String)>, String> {
+    let there = match mode {
+        crate::site::Mode::Live => "published IS NOT NULL",
+        crate::site::Mode::Preview => "draft_deleted = 0 AND coalesce(draft, published) IS NOT NULL",
+    };
     let paths: Vec<String> = conn
-        .prepare("SELECT path FROM site_files WHERE published IS NOT NULL AND path LIKE '_server/migrations/%' ORDER BY path")
+        .prepare(&format!("SELECT path FROM site_files WHERE {there} AND path LIKE '_server/migrations/%' ORDER BY path"))
         .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().collect()))
         .map_err(|e| format!("读不出迁移：{e}"))?;
     let mut out = vec![];
     for p in paths.into_iter().filter(|p| p.starts_with(MIGRATIONS) && p.ends_with(".sql")) {
-        if let Some(text) = crate::site::file(conn, crate::site::Mode::Live, &p)? {
-            out.push((p, text));
+        if let Some(text) = crate::site::file(conn, mode, &p)? {
+            out.push((p.trim_start_matches(MIGRATIONS).to_string(), text));
         }
     }
     Ok(out)
 }
 
+/// Of the migrations `all`, the ones `app` has not had, in order. One it has had whose text is no longer what was
+/// applied is named in `changed`: it is not applied again. With `mark_old`, one applied before marks were kept is
+/// given the mark of its text as it is now.
+fn pending(app: &Connection, all: Vec<(String, String)>, mark_old: bool, changed: &mut Vec<String>) -> Result<Vec<(String, String)>, String> {
+    let had: std::collections::HashMap<String, Option<String>> = app
+        .prepare("SELECT name, sha FROM _hc_migrations")
+        .and_then(|mut s| s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))).map(|rows| rows.flatten().collect()))
+        .map_err(|e| e.to_string())?;
+    let mut out = vec![];
+    for (name, text) in all {
+        match had.get(&name) {
+            Some(Some(was)) if *was != mark(&text) => changed.push(name),
+            Some(Some(_)) => {}
+            Some(None) if mark_old => drop(app.execute("UPDATE _hc_migrations SET sha = ?2 WHERE name = ?1 AND sha IS NULL", [name.as_str(), mark(&text).as_str()]).map_err(|e| e.to_string())?),
+            Some(None) => {}
+            // The connection itself refuses another file or a pragma (`Connection::confine`); the migrations'
+            // record is the harness's.
+            None if text.to_ascii_lowercase().contains("_hc_migrations") => return Err(format!("迁移 {name} 不能碰迁移记录（_hc_migrations），没有做。")),
+            None => out.push((name, text)),
+        }
+    }
+    Ok(out)
+}
+
+/// What a migration did to a system's tables, in plain words: what a person reads before saying yes to it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Change {
+    /// The migration: its file's name under `MIGRATIONS`.
+    pub name: String,
+    /// A sentence for each thing it did.
+    pub did: Vec<String>,
+    /// Those of the sentences that say data went: a table or a column that held rows, rows of a table that stays.
+    pub lost: Vec<String>,
+}
+
+/// A system's own tables as they are: each with its columns, in order, and how many rows it holds.
+// ponytail: counts every row of every table around each migration; ask only the tables a migration names if a
+// system's tables grow past what a count walks in a moment.
+fn shape(app: &Connection) -> Result<Vec<(String, Vec<String>, i64)>, String> {
+    let mut out = vec![];
+    for t in app.tables().map_err(|e| e.to_string())?.into_iter().filter(|t| !t.starts_with("_hc_") && !t.starts_with("sqlite_")) {
+        let columns = app.columns(&t).map_err(|e| e.to_string())?;
+        let rows: i64 = app.query_row(&format!("SELECT count(*) FROM \"{}\"", t.replace('"', "\"\"")), [], |r| r.get(0)).unwrap_or(0);
+        out.push((t, columns, rows));
+    }
+    Ok(out)
+}
+
+/// Whether the migration `words` (its text in lowercase, cut at whatever cannot be in a name) renames `old` to
+/// `new`: a column (`RENAME [COLUMN] old TO new`) or a table (`old RENAME TO new`).
+fn renames(words: &[&str], old: &str, new: &str, column: bool) -> bool {
+    let (old, new) = (old.to_lowercase(), new.to_lowercase());
+    let is = |i: usize, w: &str| words.get(i).is_some_and(|x| *x == w);
+    (0..words.len()).filter(|i| words[*i] == "rename").any(|i| match column {
+        true => {
+            let at = if is(i + 1, "column") { i + 2 } else { i + 1 };
+            is(at, &old) && is(at + 1, "to") && is(at + 2, &new)
+        }
+        false => i > 0 && is(i - 1, &old) && is(i + 1, "to") && is(i + 2, &new),
+    })
+}
+
+/// What the migration `text` changed between two `shape`s, a sentence each, and which of them took data away. A table
+/// or a column gone while another stands in its place is renamed only where the migration says `RENAME`: taken
+/// away and made again, what it held is lost, and is said to be.
+fn told(text: &str, before: &[(String, Vec<String>, i64)], after: &[(String, Vec<String>, i64)]) -> (Vec<String>, Vec<String>) {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
+    let (mut did, mut lost) = (vec![], vec![]);
+    // What takes data away is said like the rest, and kept apart as well.
+    let mut gone_with = |did: &mut Vec<String>, sentence: String| {
+        lost.push(sentence.clone());
+        did.push(sentence);
+    };
+    let list = |names: &[&String]| names.iter().map(|n| n.as_str()).collect::<Vec<_>>().join("、");
+    let mut made: Vec<&(String, Vec<String>, i64)> = after.iter().filter(|a| !before.iter().any(|b| b.0 == a.0)).collect();
+    for (table, columns, rows) in before {
+        let Some((_, now, rows_now)) = after.iter().find(|a| a.0 == *table) else {
+            if let Some(i) = made.iter().position(|m| m.1 == *columns && m.2 == *rows && renames(&words, table, &m.0, false)) {
+                did.push(format!("表 {table} 改名叫 {}", made.remove(i).0));
+            } else if *rows > 0 {
+                gone_with(&mut did, format!("删掉表 {table}，里面的 {rows} 行数据一起没了"));
+            } else {
+                did.push(format!("删掉空表 {table}"));
+            }
+            continue;
+        };
+        let mut added: Vec<&String> = now.iter().filter(|c| !columns.contains(c)).collect();
+        let mut gone: Vec<&String> = columns.iter().filter(|c| !now.contains(c)).collect();
+        for old in gone.clone() {
+            if let Some(new) = added.iter().copied().find(|new| renames(&words, old, new, true)) {
+                did.push(format!("表 {table} 的列 {old} 改名叫 {new}"));
+                added.retain(|c| *c != new);
+                gone.retain(|c| *c != old);
+            }
+        }
+        if !added.is_empty() {
+            did.push(format!("表 {table} 加了列 {}", list(&added)));
+        }
+        if !gone.is_empty() && *rows > 0 {
+            gone_with(&mut did, format!("表 {table} 去掉了列 {}，{rows} 行里这些列的值没了", list(&gone)));
+        } else if !gone.is_empty() {
+            did.push(format!("表 {table} 去掉了列 {}", list(&gone)));
+        }
+        if rows_now < rows {
+            gone_with(&mut did, format!("表 {table} 少了 {} 行", rows - rows_now));
+        } else if rows_now > rows {
+            did.push(format!("表 {table} 多了 {} 行", rows_now - rows));
+        }
+    }
+    for (table, columns, rows) in made {
+        let shown: Vec<&String> = columns.iter().take(8).collect();
+        let more = if columns.len() > shown.len() { format!(" 等 {} 列", columns.len()) } else { String::new() };
+        let filled = if *rows > 0 { format!("，放进 {rows} 行") } else { String::new() };
+        did.push(format!("新建表 {table}（{}{more}）{filled}", list(&shown)));
+    }
+    if did.is_empty() {
+        did.push("表和行数都没变（比如加了索引，或者改了一些值）".into());
+    }
+    (did, lost)
+}
+
+/// Runs the migrations `pending` on `app`, in order, inside the transaction `app` has open, noting each in the
+/// record: what each did. One that fails stops the rest and is named (a sentence with no full stop: one of a
+/// publish's problems); the caller undoes the transaction. None of them can end it: the database refuses a
+/// `COMMIT` of theirs (`Connection::confine_inside_transaction`).
+fn apply(app: &Connection, pending: &[(String, String)]) -> Result<Vec<Change>, String> {
+    let mut out = vec![];
+    let mut before = shape(app)?;
+    for (name, text) in pending {
+        app.confine_inside_transaction().map_err(|e| e.to_string())?;
+        let ran = app.execute_batch(text);
+        app.confine().map_err(|e| e.to_string())?;
+        ran.map_err(|e| match e.to_string() {
+            e if e.contains("not authorized") => format!("迁移 {name} 做不成：里面有不许写的语句（连别的数据库、改设置，或者自己开始、结束事务，比如 COMMIT、ROLLBACK、BEGIN、SAVEPOINT）"),
+            e => format!("迁移 {name} 在现在的数据上做不成：{}", e.trim_end_matches('。')),
+        })?;
+        // The database refused whatever would end it; if it ended all the same, what ran before is kept.
+        if !app.in_transaction() {
+            return Err(format!("迁移 {name} 自己结束了事务（迁移里不能写 COMMIT、ROLLBACK、BEGIN），数据可能只改了一半"));
+        }
+        app.execute("INSERT INTO _hc_migrations(name, sha) VALUES (?1, ?2)", [name.as_str(), mark(text).as_str()]).map_err(|e| e.to_string())?;
+        let after = shape(app)?;
+        let (did, lost) = told(text, &before, &after);
+        out.push(Change { name: name.clone(), did, lost });
+        before = after;
+    }
+    Ok(out)
+}
+
+/// A copy of system `name`'s own data as it is (`app`: a connection to it), in the backups folder: taken before
+/// its tables change. Nothing when it holds no table yet.
+pub fn backup(home: &Path, name: &str, app: &Connection) -> Result<(), String> {
+    if !has_tables(home, name)? {
+        return Ok(());
+    }
+    let stamp: String = app.query_row("SELECT strftime('%Y%m%d-%H%M%S', 'now')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let dir = home.join("backups");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建不了备份文件夹：{e}"))?;
+    let to = dir.join(format!("before-migration-{name}-app-{stamp}.db"));
+    copy(home, name, &to).map(drop).map_err(|e| format!("改表之前没能备份系统 {name} 自己的数据，迁移没有做：{e}"))
+}
+
 /// Applies, in order, the published migrations `app` has not had yet, all in one transaction: one that fails undoes
 /// them all and says which. `before` runs first, only when there is something to apply (the caller's backup). What
-/// was applied, by name.
+/// was applied, by name. A publish does this itself (`stage`); this is for the data found behind its files: a
+/// backup put back, a version switched, a system from before migrations were applied at the publish.
 pub fn migrate(conn: &Connection, app: &Connection, before: impl FnOnce() -> Result<(), String>) -> Result<Vec<String>, String> {
-    let mut pending = vec![];
-    for (path, text) in published_migrations(conn)? {
-        let name = path.trim_start_matches(MIGRATIONS).to_string();
-        let had: bool = app.query_row("SELECT count(*) FROM _hc_migrations WHERE name = ?1", [name.as_str()], |r| r.get::<_, i64>(0)).map(|n| n > 0).map_err(|e| e.to_string())?;
-        if had {
-            continue;
-        }
-        // The connection itself refuses another file or a pragma (`Connection::confine`); the migrations' record is
-        // the harness's.
-        if text.to_ascii_lowercase().contains("_hc_migrations") {
-            return Err(format!("迁移 {name} 不能碰迁移记录（_hc_migrations），没有做。"));
-        }
-        pending.push((name, text));
-    }
+    let pending = pending(app, migrations(conn, crate::site::Mode::Live)?, true, &mut vec![])?;
     if pending.is_empty() {
         return Ok(vec![]);
     }
     before()?;
     let tx = app.unchecked_transaction().map_err(|e| e.to_string())?;
-    for (name, text) in &pending {
-        app.execute_batch(text).map_err(|e| format!("迁移 {name} 没有成功，这一批迁移全部撤回了：{e}"))?;
-        // A migration may not end the transaction itself (`COMMIT;`): what it did before that is kept, unrecorded.
-        if !app.in_transaction() {
-            return Err(format!("迁移 {name} 自己结束了事务（迁移里不能写 COMMIT、ROLLBACK、BEGIN）：数据可能只改了一半，改之前的备份在 backups 文件夹里。"));
-        }
-        app.execute("INSERT INTO _hc_migrations(name) VALUES (?1)", [name.as_str()]).map_err(|e| e.to_string())?;
-    }
+    let done = apply(app, &pending).map_err(|e| format!("{e}。这一批迁移全部撤回了。"))?;
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(pending.into_iter().map(|(name, _)| name).collect())
+    Ok(done.into_iter().map(|c| c.name).collect())
+}
+
+/// The migrations a release puts live, applied to the system's own data in a transaction that is still open:
+/// `keep` keeps them, dropping this undoes them. What a publish holds while the rest of the release is decided.
+pub struct Staged {
+    app: Connection,
+    /// Each migration applied here, and what it did.
+    pub did: Vec<Change>,
+}
+
+impl Staged {
+    /// Keeps what was applied: the tables are changed for good.
+    pub fn keep(mut self) -> Result<Vec<Change>, String> {
+        self.app.execute_batch("COMMIT").map_err(|e| format!("系统自己的数据没能按迁移改好，什么都没有上线：{e}"))?;
+        Ok(std::mem::take(&mut self.did))
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if self.app.in_transaction() {
+            let _ = self.app.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+/// Applies to system `name`'s own data the migrations among its files (`conn`: its database; `mode`: as published,
+/// or as drafted) that it has not had, and holds them in an open transaction (`Staged`): nothing is changed until
+/// that is kept. `None` when there is nothing to apply. What stands in the way is added to `problems`, and then
+/// nothing is held: a migration the data as it is cannot take, one already applied whose text was changed since.
+/// With `keep` the caller means to keep them: the data as it was is copied aside (`backup`), and made when the
+/// system had none; without, a system that has no data yet is tried in memory and nothing is left behind.
+pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode, keep: bool, problems: &mut Vec<String>) -> Result<Option<Staged>, String> {
+    let all = migrations(conn, mode)?;
+    if all.is_empty() {
+        return Ok(None);
+    }
+    let app = if keep || path(home, name).exists() {
+        open(home, name)?
+    } else {
+        let c = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        record_table(&c).and_then(|()| c.confine()).map_err(|e| e.to_string())?;
+        c
+    };
+    let mut changed = vec![];
+    let pending = match pending(&app, all, false, &mut changed) {
+        Ok(p) => p,
+        Err(e) => {
+            problems.push(e);
+            return Ok(None);
+        }
+    };
+    for name in &changed {
+        problems.push(format!(
+            "迁移 {name} 已经在这个系统的数据上做过了，现在的内容和当时不一样，再发布也不会重做一遍：把它改回原样（file:{MIGRATIONS}{name} 用 discard_draft 放弃改动），新的改动写成下一个迁移，用一个新的文件名"
+        ));
+    }
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    // The write lock from the start: whoever else writes this data waits, or is waited for, here and not half-way.
+    app.execute_batch("BEGIN IMMEDIATE").map_err(|e| format!("系统 {name} 自己的数据正在被别的运行改着，这次没有发布：稍后再试。（{e}）"))?;
+    let mut staged = Staged { app, did: vec![] };
+    match apply(&staged.app, &pending) {
+        Ok(did) => staged.did = did,
+        Err(e) => {
+            problems.push(e);
+            return Ok(None);
+        }
+    }
+    // The data as it was is copied aside, now that the migrations are known to apply: what is copied is what is
+    // kept so far, which the open transaction has not changed. A release stopped anyway changes no table, and
+    // gets no copy.
+    if keep && problems.is_empty() {
+        backup(home, name, &staged.app)?;
+    }
+    Ok(Some(staged))
+}
+
+/// What the migrations still in the drafts would do to system `name`'s own data as it is now, each in plain words
+/// (`Change`): they are applied and undone again. Empty when there is none waiting, or when one of them cannot be
+/// applied (a publish says why).
+pub fn foresee(conn: &Connection, home: &Path, name: &str) -> Vec<Change> {
+    stage(conn, home, name, crate::site::Mode::Preview, false, &mut vec![]).ok().flatten().map(|s| s.did.clone()).unwrap_or_default()
+}
+
+/// The back end as a release would leave it live (`conn`: inside the release): every route reaches a function that
+/// is live too (an address with no function behind it would fail for whoever calls it), and every address the
+/// release adds is in the interface description (`INTERFACE`): what goes with the system when it is taken out, for
+/// whoever gives it a back end of their own to answer by. `before`: the routes file as it was live before the
+/// release, when the release changes it; `None` when it does not, and nothing is asked of the description then.
+pub fn check_live(conn: &Connection, before: Option<&str>, problems: &mut Vec<String>) {
+    let routes = match routes(conn, true) {
+        Ok(r) => r.unwrap_or_default(),
+        Err(e) => {
+            problems.push(format!("file:{ROUTES} 上线后会出错：{}", e.trim_end_matches('。')));
+            return;
+        }
+    };
+    for r in &routes {
+        if function_of(r).is_some_and(|f| crate::func::file_of(conn, crate::site::Mode::Live, &f).is_none()) {
+            problems.push(format!(
+                "{} {} 要运行的函数 file:{SERVER}/{}/{}.js 不在线上，也不在这次发布里：把它一起发布，或者从 {ROUTES} 里去掉这个地址",
+                r.method,
+                r.path,
+                crate::func::DIR,
+                r.func
+            ));
+        }
+    }
+    let Some(before) = before else { return };
+    let had = parse_routes(before).unwrap_or_default();
+    let described = crate::site::file(conn, crate::site::Mode::Live, INTERFACE).ok().flatten().unwrap_or_default();
+    let unsaid: Vec<String> = routes.iter().filter(|r| !had.iter().any(|h| h.method == r.method && h.path == r.path) && !mentions(&described, &r.path)).map(|r| format!("{} {}", r.method, r.path)).collect();
+    if !unsaid.is_empty() {
+        problems.push(format!(
+            "这次发布新加的地址还没有写进接口说明 file:{INTERFACE}：{}。把每个地址写清楚（要带什么、回答什么、谁能用），和这次一起发布：系统拿出去以后，别人照着这份说明给它配后端",
+            unsaid.join("、")
+        ));
+    }
 }
 
 /// The tables of `app` (its own, not the migrations' record) and their columns, for the AI and the back office.
@@ -480,6 +838,12 @@ pub fn describe(app: &Connection) -> Result<Value, String> {
 /// The interface description: what the front end may call. Leaves with a system taken out.
 pub const INTERFACE: &str = "_server/interface.md";
 
+/// Whether a description names the address `path` itself: written out whole, not as the beginning of a longer one
+/// (`/api/products` is not said by a line about `/api/products/:id`).
+fn mentions(described: &str, path: &str) -> bool {
+    described.match_indices(path).any(|(at, _)| !described[at + path.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || "/:_-.*".contains(c)))
+}
+
 /// The drafted back end of a system checked as a whole, writing nothing: each route reaches a function, each route
 /// is described in `interface.md`, the migrations apply in order to an empty database, and each table `forms.json`
 /// names is made by them. What is wrong, in plain sentences; empty when all is well.
@@ -496,8 +860,8 @@ pub fn check(conn: &Connection) -> Result<Value, String> {
             }
         },
     };
-    for r in routes.iter().filter(|r| r.stream.is_none()) {
-        if crate::func::file_of(conn, Mode::Preview, &func_path(r)).is_none() {
+    for r in &routes {
+        if function_of(r).is_some_and(|f| crate::func::file_of(conn, Mode::Preview, &f).is_none()) {
             problems.push(format!("{} {} 要运行的函数 {SERVER}/{}/{}.js 不存在。", r.method, r.path, crate::func::DIR, r.func));
         }
     }
@@ -506,27 +870,29 @@ pub fn check(conn: &Connection) -> Result<Value, String> {
         problems.push(format!("还没有接口说明：在 {INTERFACE} 里把每个地址写清楚（地址、方法、要带什么、回答什么、谁能用），系统被拿出去时它跟着走。"));
     } else {
         for r in &routes {
-            if !described.contains(&r.path) {
+            if !mentions(&described, &r.path) {
                 problems.push(format!("接口说明 {INTERFACE} 里没有写 {} {}。", r.method, r.path));
             }
         }
     }
     if let Some(text) = crate::site::file(conn, Mode::Preview, SETTINGS)? {
-        if !serde_json::from_str::<Value>(&text).is_ok_and(|v| v.is_object()) {
-            problems.push(format!("{SETTINGS} 读不懂：要是一个 JSON 对象，比如 {{\"max_body_mb\": 100}}。"));
+        match serde_json::from_str::<Value>(&text) {
+            Ok(v) if v.is_object() => {
+                for h in v["hosts"].as_array().into_iter().flatten() {
+                    if !h.as_str().is_some_and(|h| host_origin(h.trim().trim_end_matches('/'))) {
+                        problems.push(format!("{SETTINGS} 的 hosts 里的 {h} 不是一个服务器的地址：要形如 https://api.example.com，不带路径。"));
+                    }
+                }
+            }
+            _ => problems.push(format!("{SETTINGS} 读不懂：要是一个 JSON 对象，比如 {{\"max_body_mb\": 100}}。")),
         }
     }
     // The migrations, drafted, in order, on an empty database: what a new copy of the system would make.
-    let paths: Vec<String> = conn
-        .prepare("SELECT path FROM site_files WHERE draft_deleted = 0 AND coalesce(draft, published) IS NOT NULL AND path LIKE '_server/migrations/%' ORDER BY path")
-        .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().collect()))
-        .map_err(|e| e.to_string())?;
     let empty = Connection::open_in_memory().map_err(|e| e.to_string())?;
     empty.confine().map_err(|e| e.to_string())?;
-    for p in paths.iter().filter(|p| p.ends_with(".sql")) {
-        let text = crate::site::file(conn, Mode::Preview, p)?.unwrap_or_default();
+    for (name, text) in migrations(conn, Mode::Preview)? {
         if let Err(e) = empty.execute_batch(&text) {
-            problems.push(format!("迁移 {} 在一个空的数据库上做不成：{e}", p.trim_start_matches(MIGRATIONS)));
+            problems.push(format!("迁移 {name} 在一个空的数据库上做不成：{e}"));
             break;
         }
     }
@@ -588,6 +954,29 @@ mod tests {
         assert!(find(&all, "GET", "/api/v1/content/x").is_some());
         assert!(parse_routes(r#"[{"path":"/x","fn":"../y"}]"#).is_err());
         assert!(parse_routes("not json").is_err());
+    }
+
+    #[test]
+    fn what_a_migration_did_is_told_from_the_tables_before_and_after() {
+        let t = |name: &str, columns: &[&str], rows: i64| (name.to_string(), columns.iter().map(|c| c.to_string()).collect::<Vec<_>>(), rows);
+        let before = [t("orders", &["id", "name", "note"], 12), t("old", &["id"], 0)];
+        // Renamed where the migration says so.
+        let (did, lost) = told("ALTER TABLE orders RENAME COLUMN note TO memo; ALTER TABLE \"old\" RENAME TO archive;", &before, &[t("orders", &["id", "name", "memo"], 12), t("archive", &["id"], 0)]);
+        assert_eq!((did, lost), (vec!["表 orders 的列 note 改名叫 memo".to_string(), "表 old 改名叫 archive".to_string()], vec![]));
+        // Taken away and made again under another name, the tables look the same and the values are gone.
+        let (did, lost) = told("ALTER TABLE orders DROP COLUMN note; ALTER TABLE orders ADD COLUMN memo TEXT; DROP TABLE old; CREATE TABLE archive(id INTEGER);", &before, &[t("orders", &["id", "name", "memo"], 12), t("archive", &["id"], 0)]);
+        assert_eq!(did, ["表 orders 加了列 memo", "表 orders 去掉了列 note，12 行里这些列的值没了", "删掉空表 old", "新建表 archive（id）"]);
+        assert_eq!(lost, ["表 orders 去掉了列 note，12 行里这些列的值没了"]);
+        // A table made again in a new shape under its own name (the way SQLite changes a column's type) is the same table.
+        let (did, lost) = told("CREATE TABLE o2(id, name, total); INSERT INTO o2 SELECT id, name, 0 FROM orders; DROP TABLE orders; ALTER TABLE o2 RENAME TO orders;", &before[..1], &[t("orders", &["id", "name", "total"], 12)]);
+        assert_eq!((did, lost.len()), (vec!["表 orders 加了列 total".to_string(), "表 orders 去掉了列 note，12 行里这些列的值没了".to_string()], 1));
+        // Rows that go, rows that come, a table too wide to list, and nothing to tell.
+        let wide: Vec<String> = (1..=10).map(|i| format!("c{i}")).collect();
+        let wide: Vec<&str> = wide.iter().map(String::as_str).collect();
+        let (did, lost) = told("", &before[..1], &[t("orders", &["id", "name", "note"], 9), t("wide", &wide, 3)]);
+        assert_eq!((did, lost), (vec!["表 orders 少了 3 行".to_string(), "新建表 wide（c1、c2、c3、c4、c5、c6、c7、c8 等 10 列），放进 3 行".to_string()], vec!["表 orders 少了 3 行".to_string()]));
+        assert_eq!(told("", &before[..1], &[t("orders", &["id", "name", "note"], 14)]), (vec!["表 orders 多了 2 行".to_string()], vec![]));
+        assert_eq!(told("CREATE INDEX i ON orders(name);", &before, &before).0, ["表和行数都没变（比如加了索引，或者改了一些值）"]);
     }
 
     #[test]

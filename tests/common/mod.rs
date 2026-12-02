@@ -121,6 +121,23 @@ pub fn news(app: &Shared) {
     ] }));
 }
 
+/// A line of interface description for each address in `routes` (a routes file's text): what a release that adds
+/// addresses must bring with it (`appdata::check_live`). For the tests that are about something else.
+pub fn interface_of(routes: &str) -> String {
+    let v: Value = serde_json::from_str(routes).unwrap_or(Value::Null);
+    v.as_array().into_iter().flatten().map(|r| format!("- {} {}\n", r["method"].as_str().unwrap_or("GET"), r["path"].as_str().unwrap_or_default())).collect()
+}
+
+/// Writes a system's routes file with a description of each address beside it (`interface_of`).
+pub fn write_routes(app: &Shared, system: &str, routes: &str) {
+    for (path, content) in [("_server/routes.json", routes.to_string()), ("_server/interface.md", interface_of(routes))] {
+        // A back end with no address left needs no word about them: an empty file is not written.
+        if !content.is_empty() {
+            ok(app, &builder(), "write_site_file", json!({ "system": system, "path": path, "content": content, "note": "t" }));
+        }
+    }
+}
+
 /// Publishes everything pending, as the builder.
 pub fn publish_all(app: &Shared) -> Value {
     ok(app, &builder(), "publish", json!({ "note": "发布" }))

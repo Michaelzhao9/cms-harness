@@ -134,7 +134,7 @@ async fn the_model_gets_publish_but_a_call_without_consent_puts_nothing_live() {
     let offered = m.seen.lock().unwrap()[0].0.clone();
     assert!(offered.iter().any(|t| t == "publish"), "it asks to publish; a person decides");
     assert!(offered.iter().any(|t| t == "ask_user") && offered.iter().any(|t| t == "create_collection"));
-    assert!(!offered.iter().any(|t| t == "set_member_status"), "acting on members stays a human's call");
+    assert!(offered.iter().any(|t| t == "set_member_status") && offered.iter().any(|t| t == "delete_member"), "it may ask to act on members: a card the admin says yes to (chat_direct)");
     let r = last_results(&m);
     assert!(r[0].2 && r[0].1.contains("targets"), "it said nothing to publish: {r:?}");
     assert!(c.steps[0].error.is_some());

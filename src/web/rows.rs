@@ -157,13 +157,19 @@ fn list_ctx(app: &Office, user: &AdminUser, form: &Form, params: &Params, curren
     let links = links_of(app, user, form);
     let named: HashMap<String, HashMap<String, String>> = links.iter().map(|(c, l)| (c.clone(), l.iter().cloned().collect())).collect();
     let none = HashMap::new();
-    // The columns: the row's name first, then what fits on a line (a long text does not).
-    let mut shown: Vec<&Field> = form.fields.iter().filter(|f| f.kind != "long_text").collect();
-    if let Some(i) = form.title_column.as_deref().and_then(|c| shown.iter().position(|f| f.column == c)) {
-        let f = shown.remove(i);
-        shown.insert(0, f);
+    // The columns: the ones the form says (`list`), in its order; else the row's name first, then what fits on a
+    // line (a long text does not).
+    let mut shown: Vec<&Field> = match form.list.is_empty() {
+        false => form.list.iter().filter_map(|c| form.field(c)).collect(),
+        true => form.fields.iter().filter(|f| f.kind != "long_text").collect(),
+    };
+    if form.list.is_empty() {
+        if let Some(i) = form.title_column.as_deref().and_then(|c| shown.iter().position(|f| f.column == c)) {
+            let f = shown.remove(i);
+            shown.insert(0, f);
+        }
+        shown.truncate(6);
     }
-    shown.truncate(6);
     let kept_ref = |extra: &[(&str, &str)]| -> String {
         let mut q: Vec<(&str, &str)> = kept.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         q.extend_from_slice(extra);
@@ -228,7 +234,10 @@ fn fields(form: &Form, row: &Value, typed: Option<&Typed>, links: &Links) -> Vec
                 "link" => links.get(&f.column).into_iter().flatten().map(|(k, n)| json!({ "value": k, "label": n })).collect(),
                 _ => vec![],
             };
-            json!({ "name": name, "column": f.column, "label": f.label, "kind": f.kind, "value": value, "checked": value == "1", "options": options, "thumb": thumb(f, &row[&f.column]) })
+            // What a field nobody changes by hand reads as, a link by the name of what it points at.
+            let named: HashMap<String, String> = links.get(&f.column).into_iter().flatten().cloned().collect();
+            json!({ "name": name, "column": f.column, "label": f.label, "kind": f.kind, "value": value, "checked": value == "1", "options": options, "thumb": thumb(f, &row[&f.column]),
+                "readonly": f.readonly, "required": f.required, "shown": show(f, &row[&f.column], &named) })
         })
         .collect()
 }
@@ -308,9 +317,13 @@ fn page(app: &Office, user: &AdminUser, table: &str, params: &Params, key: Optio
 /// stored and its address taken); only those that changed from `current` when there is one.
 fn values_of(app: &Office, user: &AdminUser, form: &Form, posted: &Posted, current: Option<&Value>) -> Result<Map<String, Value>, String> {
     let mut out = Map::new();
-    for f in &form.fields {
+    // What the system fills in itself is not a person's to type, whatever a form sent.
+    for f in form.fields.iter().filter(|f| !f.readonly) {
         let Some(raw) = posted.fields.get(&format!("v.{}", f.column)).and_then(|v| v.last()) else { continue };
         let new = from_input(f, raw)?;
+        if f.required && new.is_null() && !posted.files.iter().any(|(input, ..)| input.strip_prefix("upload.") == Some(f.column.as_str())) {
+            return Err(format!("“{}”要填。", f.label));
+        }
         match current {
             Some(row) if from_input(f, &to_input(f, &row[&f.column])).ok().as_ref() == Some(&new) => {}
             None if new.is_null() => {}
@@ -318,7 +331,7 @@ fn values_of(app: &Office, user: &AdminUser, form: &Form, posted: &Posted, curre
         }
     }
     for (input, file, bytes) in &posted.files {
-        let Some(f) = input.strip_prefix("upload.").and_then(|c| form.field(c)).filter(|f| matches!(f.kind.as_str(), "picture" | "file")) else { continue };
+        let Some(f) = input.strip_prefix("upload.").and_then(|c| form.field(c)).filter(|f| !f.readonly && matches!(f.kind.as_str(), "picture" | "file")) else { continue };
         if !user.actor().can(Scope::Write) {
             return Err(format!("“{}”没有权限上传：需要 write 权限。", user.email));
         }

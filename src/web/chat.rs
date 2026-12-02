@@ -116,7 +116,7 @@ fn cards_view(app: &Office, cards: &[crate::chat::Card]) -> Vec<Value> {
                 match card {
                     crate::chat::Card::Request { targets, .. } | crate::chat::Card::Published { targets, .. } => v["targets"] = json!(crate::changes::describe(&conn, targets)),
                     crate::chat::Card::Connect { app: kind, admin } => v["now"] = super::channels::card(app, *admin, kind),
-                    crate::chat::Card::System { .. } => {}
+                    crate::chat::Card::System { .. } | crate::chat::Card::People { .. } => {}
                 }
                 v
             })
@@ -515,6 +515,39 @@ pub async fn approve(app: Office, Extension(user): Extension<AdminUser>, Extensi
             }
             done(&addr, &headers)
         }
+        Err(e) => (StatusCode::CONFLICT, e).into_response(),
+    }
+}
+
+/// `POST /admin/chat/people/<card>/yes` or `/no`: the admin decides on something the assistant asked to do to one of
+/// a system's people (`chat::Card::People`). On yes the call the card holds is made now, by the tool layer, as
+/// this admin and with their rights, in the system the card names; the card and the assistant are told what came
+/// of it.
+pub async fn people(app: Office, Extension(user): Extension<AdminUser>, Extension(addr): Extension<Address>, axum::extract::Path((card, answer)): axum::extract::Path<(String, String)>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    if let Err(o) = content::checked(&user, req).await {
+        return o.into_response();
+    }
+    let yes = match answer.as_str() {
+        "yes" => true,
+        "no" => false,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let (a, actor, token) = (app.app.clone(), user.actor(), user.token_hash.clone());
+    let decided = tokio::task::spawn_blocking(move || {
+        chat::decide_people(&a, &token, &card, yes, |system, tool, mut args| {
+            // The call as the assistant wrote it, in the system the conversation was in then.
+            if let Some(o) = args.as_object_mut() {
+                o.remove("approval");
+                o.insert("system".into(), json!(system));
+            }
+            crate::tools::call(&a, &actor, tool, args)
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match decided {
+        Ok(()) => done(&addr, &headers),
         Err(e) => (StatusCode::CONFLICT, e).into_response(),
     }
 }

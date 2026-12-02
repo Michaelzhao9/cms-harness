@@ -638,7 +638,7 @@ async fn serve(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, P
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    if content_type == "application/pdf" {
+    if content_type == "application/pdf" || content_type == media::DOWNLOAD {
         h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
     }
     resp
@@ -675,7 +675,7 @@ async fn member_file(app: Shared, sys: std::sync::Arc<crate::System>, name: Stri
     // Who may open it is asked every time: nothing on the way may keep a copy for the next one asking.
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    if content_type == "application/pdf" {
+    if content_type == "application/pdf" || content_type == media::DOWNLOAD {
         h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
     }
     resp

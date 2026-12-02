@@ -124,6 +124,7 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<SetMemberTags>("set_member_tags", Scope::Write, "设一个会员带着哪些标签（立即生效）：一个系统只有一份人员名单时不用写 end，tags 是系统的标签（set_people 定的）里他该有的那几个；端各有人员的系统里 end 是端的名字，tags 是这个端的标签（set_end 的 tags 定的）。[] 是一个都不带；别的端的标签不动。标签存在会员的 tag 属性里，用顿号连着（销售、仓库），函数里是 req.member.tag。"),
             spec::<MoveMember>("move_member", Scope::Write, "把一个会员挪到另一个端（立即生效）：end 是要去的端，网站本身写 site。去一个用别的端账号的端，就是挪到那个端。他的编号、属性和名下的内容都跟着走；原来登录着的地方要重新登录。那个端里已经有同名账号时不挪。"),
             spec::<SetMemberStatus>("set_member_status", Scope::Write, "停用或恢复一个会员（立即生效）：停用后他不能登录，已登录的会话也会失效。"),
+            spec::<DeleteMember>("delete_member", Scope::Write, "删除一个会员账号（立即生效，不能撤回）：他再也登录不了，账号、登录状态都没了；他名下的记录留着（owner 还是他的编号，这个编号不会再给别人），他传的文件没有线上内容用到以后会被清掉。confirm 写这个账号的账号名（邮箱或登录名），和 id 对不上就不删。只是不想让他登录的话用 set_member_status 停用，那个能恢复。"),
             spec::<UploadMedia>("upload_media", Scope::Write, "上传图片或 PDF（base64，最大 5 MB）：返回 /uploads/ 路径，可填进 media 字段；图片还返回存下来的宽、高和字节数。照片不用先处理：存的时候会自动扶正、去掉拍摄地点等信息、把最长边缩到 2560 以内并压缩。"),
             spec::<NoArgs>("list_site_files", Scope::Read, "列出网站的源文件：状态、字节数和行数（有草稿时按草稿）。不含内容，读内容用 get_site_file。"),
             spec::<PathArgs>("get_site_file", Scope::Read, "按路径读一个网站文件：内容（有草稿时返回草稿）和状态。"),
@@ -132,10 +133,10 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<EditSiteFile>("edit_site_file", Scope::Structure, "改一个网站文件里的一处，不用把整个文件重写一遍（草稿，发布后上线）：find 是文件里现有的一段文字，要一字不差；replace 是换成什么。find 必须只对上一处，对上多处时多带一点前后的文字，或者传 all: true 全部替换。改完的文件和 write_site_file 一样检查语法。打包过的大脚本、只改一个地址或一个词的时候用它；check_end 的 near 就是可以拿来当 find 的原文。"),
             spec::<DeleteSiteFile>("delete_site_file", Scope::Structure, "删除一个网站文件：从没发布过的立刻消失，已上线的在发布删除后才消失。"),
             spec::<WrapProject>("wrap_project", Scope::Structure, "把一个现成的项目整个包进一个端（草稿，发布后上线）：zip 里可以是构建好的网站，也可以是整个项目文件夹。它会自己找出要对外提供的那一层（有 dist、build、out 就用它），每个文件原样放进来、一个字节都不改，拿出去时还是原来的样子：写在页面里的脚本留在页面里照常运行，页面不当模板读，从 / 开始的地址在端的网址下由服务器发出去时对上（端用自己的域名时什么都不动），脚本里调用它自己后端的地址（fetch(\"/api/…\") 这种）由系统的后端在同样的地址接住（_server/routes.json 加路由、_server/_fn/ 写函数；read_front_end 列出前端要的全部地址），自己管网址的项目由它的首页回答它里面的所有地址；没有页面用到的文件也放进来，列在 unreached 里；放不进来的文件（源码、服务器端代码、不认识的类型、太大的）不会让整个包失败，而是列在结果里。end 是端的名字（新的端要给 title；留空是网站本身，只有系统 site 有网站本身）。replace: true 时，这个端里新包没有的旧文件标记为待删除（_fn 下的函数保留）。结果里的 check 就是 check_end 的结果：ok 不是 true 就照 problems 一条条补，再用 check_end 查，直到通过。大包可以把 zip 原样 POST 到 /api/v1/ends/wrap?system=...&end=...&title=...&note=...（system 不写是 site）。"),
-            spec::<CheckEnd>("read_front_end", Scope::Read, "读一个端（end 留空：这个系统所有的端）草稿里的前端文件，列出它要向后端请求的每个地址：脚本里 fetch、axios、xhr、EventSource 请求的，表单提交到的；每个带上方法（写明的是 sure，猜的是 guess）、在哪些文件里、附近的代码（看它带什么、读回答里的哪些字段）。照着它在 _server/ 里搭后端，前端一个字都不改。什么都不写。"),
+            spec::<CheckEnd>("read_front_end", Scope::Read, "读一个端（end 留空：这个系统所有的端）草稿里的前端文件，列出它要向后端请求的每个地址：脚本里 fetch、axios、xhr、EventSource 请求的，表单提交到的；每个带上方法（写明的是 sure，猜的是 guess）、怎么请求的（by：fetch、client 是 axios 这类库、helper 是项目自己封装的函数、form、link、stream、socket）、在哪些文件里、附近的代码（看它带什么、读回答里的哪些字段）。joined 是 true 的地址前面还拼了别的（bases 里列出的前缀，比如 /api）：真正请求的是前缀加地址，只有一个前缀时写在 full 里。outside 是前端里写着的别的服务器：是它原来的后端的话，在 _server/server.json 的 hosts 里写上它，由本系统来回答。照着它在 _server/ 里搭后端，前端一个字都不改。它照着代码读，不运行：打包压缩过的、地址全是拼出来的，会有漏的。什么都不写。"),
             spec::<NoArgs>("check_system", Scope::Read, "检查这个系统在草稿里的后端（_server/），什么都不写：routes.json 里每个地址都有函数（stream 的地址除外）、每个地址都写进了 _server/interface.md、迁移按顺序在一个空数据库上做得成、_server/forms.json 里的表都有迁移建过。搭完或改完后端用它看一眼，problems 不是空的就先改好。"),
-            spec::<AppData>("app_data", Scope::Read, "系统自己的数据（app.db）：不带 sql 时，列出它有哪些表、每张表的列和行数、已经做过哪些迁移；带 sql 时，运行一条只读的查询（SELECT 或 WITH，最多 1000 行），params 按顺序填进 ? 。系统的后端写在站点文件 _server/ 下面：_server/routes.json 把前端要请求的地址对到函数（[{\"method\":\"GET\",\"path\":\"/api/products/:id\",\"fn\":\"product\"}]，函数是 _server/_fn/product.js，地址里 :id 这样的部分在 req.params 里）；_server/migrations/001-起名.sql 建表、改表（按文件名顺序，发布后第一次用到数据时生效）；函数里用 sql(\"SELECT …\", [参数])、sql.one(…)、sql.run(\"INSERT …\", […]) 读写这些表，只能碰本系统自己的数据。后台怎么显示这些表写在 _server/forms.json（用 write_site_file 写，发布后生效）：[{\"table\":\"products\",\"title\":\"产品\",\"title_column\":\"name\",\"order\":\"id desc\",\"fields\":[{\"column\":\"name\",\"label\":\"名称\",\"kind\":\"text\"}]}]，kind 是 text、long_text、number、money、date、datetime、yes_no、picture（上传后的地址）、file、choice（带 options）、link（带 to：同一个系统的另一张表，按它的 title_column 显示）；没写进去的列后台不显示，没写进去的表后台没有。改行用 app_rows。"),
-            spec::<crate::appforms::AppRows>("app_rows", Scope::Write, "改系统自己数据（app.db）里的行，和后台手动改走同一条路，立即生效：action 是 list（默认；search 在文字字段里找，filter 是 {列: 值}，order 是 \"列 desc\"，limit 最多 200、offset 翻页）、get、add（values 是 {列: 值}）、change（key 是那一行的主键，values 只写要改的列）、delete（key）、history（key：这一行被改过的记录，谁、什么时候、改前改后）、undo（change_id 是 history 里的 id：把那一行放回那次改动之前，之后又被改过的不撤）。每次改动都记进这一行的历史。改表结构写成迁移，不在这里。"),
+            spec::<AppData>("app_data", Scope::Read, "系统自己的数据（app.db）：不带 sql 时，列出它有哪些表、每张表的列和行数、已经做过哪些迁移；带 sql 时，运行一条只读的查询（SELECT 或 WITH，最多 1000 行），params 按顺序填进 ? 。系统的后端写在站点文件 _server/ 下面：_server/routes.json 把前端要请求的地址对到函数（[{\"method\":\"GET\",\"path\":\"/api/products/:id\",\"fn\":\"product\"}]，函数是 _server/_fn/product.js，地址里 :id 这样的部分在 req.params 里；一条路由还可以是 {\"path\":\"/api/live\",\"stream\":\"名字\"}（EventSource 的流）、{\"path\":\"/ws\",\"socket\":\"名字\",\"fn\":\"收到消息时运行的函数\"}（WebSocket），函数的路由可以带 \"time_ms\"（这条路由的函数最多跑多少毫秒，默认 500，最多 30000））；_server/migrations/001-起名.sql 建表、改表（按文件名顺序；发布的时候就做在线上的数据上，和这次发布一起成、一起不成：现有的数据接不住，整次发布都不上线，publish 的 migrations 里写着每个迁移对表做了什么；已经发布过的迁移不要再改，改了也不会重做，新的改动另写一个）；函数里用 sql(\"SELECT …\", [参数])、sql.one(…)、sql.run(\"INSERT …\", […]) 读写这些表，只能碰本系统自己的数据。后台怎么显示这些表写在 _server/forms.json（用 write_site_file 写，发布后生效）：[{\"table\":\"products\",\"title\":\"产品\",\"title_column\":\"name\",\"order\":\"id desc\",\"fields\":[{\"column\":\"name\",\"label\":\"名称\",\"kind\":\"text\"}]}]，kind 是 text、long_text、number、money、date、datetime、yes_no、picture（上传后的地址）、file、choice（带 options）、link（带 to：同一个系统的另一张表，按它的 title_column 显示）；字段还可以写 readonly: true（后台只显示、不让手改，给系统自己算出来的列）和 required: true（手动保存时必须填）；表还可以写 list：列表里显示哪几列、按什么顺序（[\"name\", \"price\", \"stock\"]，最多 8 列，不写由后台自己挑）。只认这些项，写了别的会被拒绝。没写进去的列后台不显示，没写进去的表后台没有。改行用 app_rows。"),
+            spec::<crate::appforms::AppRows>("app_rows", Scope::Write, "改系统自己数据（app.db）里的行，和后台手动改走同一条路，立即生效：action 是 list（默认；search 在文字字段里找，filter 是 {列: 值}，order 是 \"列 desc\"，limit 最多 200、offset 翻页）、get、add（values 是 {列: 值}）、change（key 是那一行的主键，values 只写要改的列）、delete（key）、history（key：这一行被改过的记录，谁、什么时候、改前改后）、undo（change_id 是 history 里的 id：把那一行放回那次改动之前，之后又被改过的不撤）。一次改很多行：change_many 按 filter、search 选出行（整张表写 all: true），values 给它们同样的值，compute 按每一行自己的列算（{\"price\": \"round(price * 0.9, 2)\"}，值是一个 SQL 表达式）；delete_many 把选中的行都删掉；一次最多 1000 行，要么都做成要么都不做，回答里的 history 是每一行的改动编号，undo 带 change_ids 一次撤回。每次改动都记进这一行的历史。改表结构写成迁移，不在这里。"),
             spec::<CheckEnd>("check_end", Scope::Read, "适配自检：把一个端（end 留空是网站本身，只有系统 site 有）在草稿里的每个页面、样式和脚本查一遍，说出它现在还不能照原样工作的每一处，每一处带着在哪个文件（file）、是什么（what）、怎么补（fix），脚本里的问题还带着那一处的原文（near）：没有首页、渲染报错、链接和文件指向不存在的地方、页面要调用却没有东西接的后端地址（要写成 _fn 下的函数）、要连别的服务器、脚本和样式来自还没允许的网站、写在页面里不会执行的脚本和事件、浏览器找不到的 import。ok 为 true 才算包好了；unsure 里是分不清的（可能是后端地址，也可能是应用自己的页面地址），不挡 ok，看 near 自己判断。包进来一个项目之后、改完一个端之后都用它。它不开浏览器，运行起来才出的错看不到。结果里的 assistant 说这个端给会员的 AI 助理准备得怎么样（functions 个函数里助理能用 usable 个、opted_out 个写了 export const assistant = false 不让它用；有没有 about；页面有没有接 /api/v1/assistant；faults 是读不了的声明）：它不算问题，不影响 ok。"),
             spec::<UploadSiteBundle>("upload_site_bundle", Scope::Structure, "一次上传一个网站文件的 zip（比如 Vite、Next 导出的静态网站，图片和字体一起）作为草稿：每个文件都按 write_site_file 的规则检查，解压后最大 50 MB。有一个文件不合格，整个包都不收，并列出所有问题。replace: true 时，线上有而包里没有的文件会同时标记为待删除；否则保持不变。只有一层顶层文件夹且里面有 index.html 时会去掉这层；目录和 macOS 元数据会跳过。大包也可以把 zip 原样 POST 到 /api/v1/site/bundle?system=...&note=...&replace=1。"),
         ];
@@ -278,7 +279,7 @@ pub(crate) fn call_on(app: &App, sys: &crate::System, conn: &Connection, actor: 
 }
 
 /// The tools that list and change a surface's own accounts.
-const PEOPLE: [&str; 7] = ["list_members", "create_member", "set_member_data", "set_member_password", "set_member_tags", "move_member", "set_member_status"];
+const PEOPLE: [&str; 8] = ["list_members", "create_member", "set_member_data", "set_member_password", "set_member_tags", "move_member", "set_member_status", "delete_member"];
 
 /// A surface's people are an admin's to look after, never an editor's: a signed-in account needs an admin's rights
 /// for the tools above. A key is not an account of the back office and keeps what its scopes give it.
@@ -557,6 +558,15 @@ fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, na
             let a: SetMemberStatus = parse(name, args)?;
             check_note(&a.note)?;
             crate::members::set_status(conn, a.id, &a.status)
+        }
+        "delete_member" => {
+            let a: DeleteMember = parse(name, args)?;
+            check_note(&a.note)?;
+            let who = crate::members::any_by_id(conn, a.id).ok_or_else(|| format!("没有编号为 {} 的用户。", a.id))?;
+            if who["email"].as_str().is_none_or(|account| !account.eq_ignore_ascii_case(a.confirm.trim())) {
+                return Err(format!("没有删：confirm 要写编号 {} 这个账号的账号名（用 list_members 看），写的是“{}”。", a.id, a.confirm.trim()));
+            }
+            crate::members::delete(conn, a.id)
         }
         "get_site_settings" => parse::<NoArgs>(name, args).and_then(|_| get_site_settings(conn)),
         "set_site_settings" => set_site_settings(conn, actor, parse(name, args)?),

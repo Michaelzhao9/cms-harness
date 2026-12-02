@@ -67,7 +67,11 @@ pub(super) fn publish(conn: &Connection, ledger: &Connection, actor: &Actor, a: 
     let note = check_note(&a.note)?;
     let targets = a.targets.map(|list| changes::expand(conn, actor, &list)?.iter().map(|t| Target::parse(t)).collect::<Result<Vec<_>, _>>()).transpose()?;
     let release = changes::publish(conn, ledger, actor, targets.as_deref(), note)?;
-    Ok(json!({ "release_id": release.id, "published": changes::describe(conn, &release.published), "skipped": release.skipped }))
+    let mut out = json!({ "release_id": release.id, "published": changes::describe(conn, &release.published), "skipped": release.skipped });
+    if !release.migrations.is_empty() {
+        out["migrations"] = json!(release.migrations);
+    }
+    Ok(out)
 }
 
 pub(super) fn list_versions(conn: &Connection, a: TargetArgs) -> Result<Value, String> {
@@ -91,7 +95,12 @@ pub(super) fn undo_release(conn: &Connection, actor: &Actor, a: UndoRelease) -> 
         check_structure_scope(actor, &Target::parse(t)?)?;
     }
     let (back, left) = changes::undo(conn, actor, a.release_id, note)?;
-    Ok(json!({ "put_back": changes::describe(conn, &back), "left": left, "publish_targets": changes::compact(conn, &back) }))
+    let mut out = json!({ "put_back": changes::describe(conn, &back), "left": left, "publish_targets": changes::compact(conn, &back) });
+    // Taking a release back takes its files back, never what its migrations did to the data.
+    if back.iter().any(|t| t.starts_with(&format!("file:{}", crate::appdata::MIGRATIONS))) {
+        out["tables"] = json!("这次发布做过的迁移不会倒回去：它建的表、加的列和里面的数据都留着，撤回换回的只是文件。要去掉它们，另写一个迁移。");
+    }
+    Ok(out)
 }
 
 pub(super) fn discard_draft(conn: &Connection, actor: &Actor, a: TargetArgs) -> Result<Value, String> {

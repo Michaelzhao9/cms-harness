@@ -431,6 +431,15 @@ impl Shield {
     /// any other, but nobody is shut out for it. `session`: the member's session token the request carries.
     #[allow(clippy::too_many_arguments)]
     pub fn check(&self, client: &str, session: Option<&str>, method: &str, target: &str, ua: &str, passed: Option<u32>, page_made: bool, now: Instant) -> Verdict {
+        self.check_routed(client, session, method, target, false, ua, passed, page_made, now)
+    }
+
+    /// `check`, told whether a route of a system's back end answers the address (`routed`): such a request is a
+    /// call to an API wherever the address lies (`/session/me`, `/graphql`, `/v2/orders`), not a page a visitor
+    /// opens. It is counted like any call; a program that is no browser may make it, and it is never sent a
+    /// challenge to solve, which only a browser showing a page could.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_routed(&self, client: &str, session: Option<&str>, method: &str, target: &str, routed: bool, ua: &str, passed: Option<u32>, page_made: bool, now: Instant) -> Verdict {
         let path = target.split('?').next().unwrap_or_default();
         let cross_site = page_made;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -451,7 +460,10 @@ impl Shield {
             }
             return Verdict::Blocked("trap");
         }
-        let kind = class(method, path);
+        let kind = match class(method, path) {
+            Class::Page | Class::Asset if routed => Class::Other,
+            kind => kind,
+        };
         if kind == Class::Free {
             return Verdict::Pass;
         }

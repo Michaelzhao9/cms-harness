@@ -676,6 +676,23 @@ pub fn move_to(conn: &Connection, id: i64, surface: &str) -> Result<Value, Strin
     any_by_id(conn, id).ok_or_else(|| format!("没有编号为 {id} 的用户。"))
 }
 
+/// Deletes an account for good: who it was can no longer sign in, and the account, its sessions and the devices
+/// it was known on are gone. What they made stays: the records they own keep their number as owner (no account is
+/// ever given it again), and the files they uploaded go when nothing live holds them, as any member's do
+/// (`media::sweep`). Who it was: its number, account and name.
+pub fn delete(conn: &Connection, id: i64) -> Result<Value, String> {
+    let who = any_by_id(conn, id).ok_or_else(|| format!("没有编号为 {id} 的用户。"))?;
+    // All of it or none: dropped before it is released, the savepoint undoes what was done.
+    let whole = conn.savepoint("hc_member_gone").map_err(db)?;
+    conn.execute("DELETE FROM member_sessions WHERE member_id = ?1", [id]).map_err(db)?;
+    auth::forget_devices(conn, &format!("member:{id}")).map_err(db)?;
+    // What the kernel once kept of a member's own chat app, where it is still there.
+    conn.execute("DELETE FROM member_connections WHERE member_id = ?1", [id]).map_err(db)?;
+    conn.execute("DELETE FROM members WHERE id = ?1", [id]).map_err(db)?;
+    whole.release().map_err(db)?;
+    Ok(json!({ "deleted": id, "email": who["email"], "name": who["name"] }))
+}
+
 pub fn set_status(conn: &Connection, id: i64, status: &str) -> Result<Value, String> {
     if status != "active" && status != "disabled" {
         return Err("status 只能是 active 或 disabled。".into());

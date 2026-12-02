@@ -8,6 +8,10 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 fn write(app: &cms_harness::Shared, path: &str, content: &str) {
+    // A back end's addresses are written with their description: no release adds one without it.
+    if path == "_server/routes.json" {
+        return write_routes(app, "site", content);
+    }
     ok(app, &builder(), "write_site_file", json!({ "path": path, "content": content, "note": "t" }));
 }
 

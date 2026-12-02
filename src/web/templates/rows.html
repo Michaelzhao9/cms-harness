@@ -68,10 +68,12 @@
 {% if form.key is not none %}<input type="hidden" name="seen" value="{{ form.seen }}">{% endif %}
 {% for f in form.fields -%}
 <div class="fd">
-{%- if f.kind == "yes_no" %}
+{%- if f.readonly %}
+<span class="lb">{{ f.label }}</span><p class="ro">{{ f.shown|t if f.shown else "—" }}</p>
+{%- elif f.kind == "yes_no" %}
 <label class="check"><input type="hidden" name="{{ f.name }}" value="0"><input type="checkbox" id="f-{{ f.column }}" name="{{ f.name }}" value="1"{% if f.checked %} checked{% endif %}>{{ f.label }}</label>
 {%- else %}
-<label class="lb" for="f-{{ f.column }}">{{ f.label }}</label>
+<label class="lb" for="f-{{ f.column }}">{{ f.label }}{% if f.required %}<span class="must" title="{{ '必填'|t }}"> *</span>{% endif %}</label>
 {%- if f.kind == "long_text" %}
 <textarea class="in" id="f-{{ f.column }}" name="{{ f.name }}" rows="5">
 {{ f.value }}</textarea>

@@ -213,6 +213,7 @@ fn an_editor_has_no_tool_for_a_surfaces_people() {
             ("set_member_tags", json!({ "id": id, "end": "teacher", "tags": [], "note": "改" })),
             ("move_member", json!({ "id": id, "end": "teacher", "note": "挪" })),
             ("set_member_status", json!({ "id": id, "status": "disabled", "note": "停" })),
+            ("delete_member", json!({ "id": id, "confirm": "pupil@test.com", "note": "删" })),
         ] {
             let e = call(&app, &who, tool, args).unwrap_err();
             assert!(e.contains("是编辑"), "{tool}: {e}");

@@ -35,7 +35,9 @@
 <span class="crumb"><span class="mk" aria-hidden="true"></span>{% for c in it.crumb %}<span>{{ c|t }}</span>{% endfor %}<span class="kind">{{ it.kind_label|t }}</span></span>
 {% for p in it.pairs %}<span class="pair"><span class="field">{{ p.field|t }}</span>{% if p.old %}<s>{{ p.old|t }}</s>{% endif %}<b>{{ p.new|t }}</b></span>
 {% endfor -%}
-{% if it.summary %}<span class="pair">{{ it.summary|t }}</span>{% endif %}
+{% if it.did %}{% for d in it.did %}<span class="pair">{{ d|t }}</span>
+{% endfor %}{% if it.loses %}<span class="loses">{{ "这一步会删掉数据。发布时先把现在的数据备份一份，放在数据文件夹的 backups 里。"|t }}</span>{% endif %}
+{%- elif it.summary %}<span class="pair">{{ it.summary|t }}</span>{% endif %}
 <span class="by">{{ it.actor|who|t }}{% if it.note %}{{ "："|t }}{{ it.note|t }}{% endif %}</span>
 {% if not it.can %}<span class="by">{{ "需要"|t }} {{ it.need|t }} {{ "权限才能发布这一项，请找管理员。"|t }}</span>{% endif %}
 {%- if it.can %}</label>{% else %}</div>{% endif %}

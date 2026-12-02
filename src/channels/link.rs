@@ -377,8 +377,10 @@ fn outcome(before: (usize, usize, usize), c: &chat::Conversation) -> Vec<Outgoin
     }
     for card in c.cards.iter().skip(cards) {
         match card {
-            Card::Request { id, targets, note, outside, others } => {
-                let why = if !outside.is_empty() {
+            Card::Request { id, targets, note, outside, others, lost } => {
+                let why = if !lost.is_empty() {
+                    format!("\n这次发布会删掉数据：{}。发布时会先把现在的数据备份一份。", lost.join("；"))
+                } else if !outside.is_empty() {
                     format!("\n这次对话读过外面来的内容（{}），所以这次发布请你点一下同意。", outside.join("、"))
                 } else if *others {
                     "\n里面有不是这次对话改的东西，所以请你点一下同意。".to_string()
@@ -395,8 +397,11 @@ fn outcome(before: (usize, usize, usize), c: &chat::Conversation) -> Vec<Outgoin
                 buttons: vec![("撤回这次发布".into(), format!("undo:{release}"))],
             }),
             Card::System { name, title } => out.push(Outgoing { text: format!("这次对话换到了系统「{title}」（{name}）：接下来说的都在它里面做。"), buttons: vec![] }),
+            // What the assistant asks to do to one of the system's people is never done from a chat app: said, and
+            // left to the back office.
+            Card::People { what, state, .. } if state == "pending" => out.push(Outgoing { text: format!("要动人员：{what}。这件事在聊天软件里做不了：请到后台的人员页自己做，或者在后台的对话框里再说一遍，在那里点同意。"), buttons: vec![] }),
             // A connect card is never made in a chat app's own conversation.
-            Card::Published { .. } | Card::Connect { .. } => {}
+            Card::Published { .. } | Card::Connect { .. } | Card::People { .. } => {}
         }
     }
     if out.is_empty() {

@@ -124,6 +124,9 @@ struct Strings<'a> {
     /// left out: they are not addresses. A template string gives its part before the first `${`.
     all: Vec<(usize, &'a str)>,
     imports: HashSet<usize>,
+    /// What follows the `${…}` a template string opens with (`` `${API}/notes/${id}` `` gives `/notes/`): (offset,
+    /// the text, the offset its template string starts at). It comes after something the code puts before it.
+    pieces: Vec<(usize, &'a str, usize)>,
 }
 
 /// Reads a script with the parser that checked it on the way in, so a quote inside a regular expression, a
@@ -135,6 +138,7 @@ fn literals<'a>(path: &str, js: &'a str) -> Strings<'a> {
     struct Seen {
         spans: Vec<(usize, usize)>,
         imports: HashSet<usize>,
+        pieces: Vec<(usize, usize, usize)>,
     }
     impl<'a> Visit<'a> for Seen {
         fn visit_string_literal(&mut self, it: &StringLiteral<'a>) {
@@ -144,6 +148,14 @@ fn literals<'a>(path: &str, js: &'a str) -> Strings<'a> {
             if let Some(first) = it.quasis.first() {
                 let from = it.span.start as usize + 1;
                 self.spans.push((from, from + first.value.raw.len()));
+            }
+            // What follows a template's opening `${…}`: the address put after a base. What follows later ones goes on
+            // an address already begun.
+            if let (Some(first), Some(q)) = (it.quasis.first(), it.quasis.get(1)) {
+                if first.value.raw.is_empty() {
+                    let from = q.span.start as usize;
+                    self.pieces.push((from, from + q.value.raw.len(), it.span.start as usize + 1));
+                }
             }
             walk::walk_template_literal(self, it);
         }
@@ -174,14 +186,16 @@ fn literals<'a>(path: &str, js: &'a str) -> Strings<'a> {
         seen.visit_program(&oxc::parser::Parser::new(&allocator, js, kind).parse().program);
     }
     seen.spans.sort_unstable();
+    let sound = |from: usize, to: usize| from <= to && to <= js.len() && to - from <= MAX_LITERAL && js.is_char_boundary(from) && js.is_char_boundary(to);
     let all = seen
         .spans
         .into_iter()
-        .filter(|(from, to)| from <= to && to - from <= MAX_LITERAL && js.is_char_boundary(*from) && js.is_char_boundary(*to))
+        .filter(|(from, to)| sound(*from, *to))
         .map(|(from, to)| (from, &js[from..to]))
         .filter(|(_, text)| !text.contains(['\\', '\n']))
         .collect();
-    Strings { all, imports: seen.imports }
+    let pieces = seen.pieces.into_iter().filter(|(from, to, _)| sound(*from, *to)).map(|(from, to, start)| (from, &js[from..to], start)).filter(|(_, text, _)| !text.contains(['\\', '\n'])).collect();
+    Strings { all, imports: seen.imports, pieces }
 }
 
 /// An address that is not a pattern of the app's own router (`/users/:id`, `/files/*`) and not prose.
@@ -214,6 +228,47 @@ pub(crate) fn rebase_script(path: &str, js: &str, base: &str, moves: &dyn Fn(&st
         copied = at;
     }
     out.push_str(&js[copied..]);
+    out
+}
+
+/// A script with the strings that begin with one of `hosts` cut down to what follows the host: `hosts` are other
+/// servers the front end was written for, which this system answers in their place (`appdata::hosts`), so
+/// `"https://api.example.com/v1/items"` goes out as `"/v1/items"` and the browser asks here. For the response only,
+/// never in what is stored: taken out, the front end names its own server again.
+// ponytail: a host handed to `new URL(path, host)` as its base is left empty, which `URL` refuses; put the
+// address the page was asked at there if front ends that build their addresses that way turn up.
+pub(crate) fn point_home(path: &str, js: &str, hosts: &[String]) -> String {
+    if !hosts.iter().any(|h| js.contains(h.as_str())) {
+        return js.to_string();
+    }
+    let mut out = String::with_capacity(js.len());
+    let mut copied = 0;
+    for (at, text) in literals(path, js).all {
+        let named = hosts.iter().find(|h| text.strip_prefix(h.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#'])));
+        if let Some(host) = named.filter(|_| at >= copied) {
+            out.push_str(&js[copied..at]);
+            copied = at + host.len();
+        }
+    }
+    out.push_str(&js[copied..]);
+    out
+}
+
+/// `point_home` for the scripts a page writes into itself.
+pub(crate) fn point_home_page(html: &str, hosts: &[String]) -> String {
+    if !hosts.iter().any(|h| html.contains(h.as_str())) {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut copied = 0;
+    for body in inline_scripts(html) {
+        // Where it lies in the page: `inline_scripts` hands out parts of `html` itself.
+        let at = body.as_ptr() as usize - html.as_ptr() as usize;
+        out.push_str(&html[copied..at]);
+        out.push_str(&point_home(INLINE, body, hosts));
+        copied = at + body.len();
+    }
+    out.push_str(&html[copied..]);
     out
 }
 
@@ -626,7 +681,7 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
                     }
                     let strings = literals(INLINE, js);
                     knows_base |= !end.is_empty() && strings.all.iter().any(|(_, text)| text.trim_end_matches('/') == format!("/{end}"));
-                    script(&mut p, path, js, &strings, &folder, &fn_hint, &answers, &mapped, &allowed, &all, &missing_fix);
+                    script(&mut p, path, js, &strings, &folder, &answers, &mapped, &allowed, &all, &missing_fix);
                 }
             }
             forms(&mut p, path, &html, &fn_hint, &answers, &|at: &str| {
@@ -643,7 +698,68 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
             }
             let strings = literals(path, &js);
             knows_base |= !end.is_empty() && strings.all.iter().any(|(_, text)| text.trim_end_matches('/') == format!("/{end}"));
-            script(&mut p, path, &js, &strings, &folder, &fn_hint, &answers, &mapped, &allowed, &all, &missing_fix);
+            script(&mut p, path, &js, &strings, &folder, &answers, &mapped, &allowed, &all, &missing_fix);
+        }
+    }
+    // What the files say of the back end, read as a whole (`front_end`): what is asked through a base or a helper
+    // of the project's own, what a link points at, a socket, another server. Each is answered, or said here.
+    let said = front_end(conn, end)?;
+    let bases: Vec<&str> = said.bases.iter().filter_map(|b| b["address"].as_str()).collect();
+    for a in said.asks.iter().filter(|a| a.by != "form") {
+        let file = a.files.first().map_or("", String::as_str);
+        let way = a.address.split('?').next().unwrap_or_default();
+        let way = if way.starts_with('/') { way.to_string() } else { format!("/{folder}{}", way.trim_start_matches("./")) };
+        // What it may mean: the address as written, and after each base when the code joins it to something
+        // (but not to another server, where it is asked as written).
+        let mut meant = vec![way.clone()];
+        if a.host.is_none() && (a.joined || a.by == "client" || a.by == "helper") {
+            meant.extend(bases.iter().filter(|b| !way.starts_with(**b)).map(|b| format!("{b}{way}")));
+        }
+        if a.by == "socket" {
+            if !meant.iter().any(|m| crate::appdata::find(&routes, "GET", m).is_some_and(|(r, _)| r.socket.is_some())) {
+                p.near("socket", file, &way, format!("页面要开一条 WebSocket 连到 {way}，这里没有东西接。"), format!("页面不改，在 _server/routes.json 加一条 socket 路由：{{\"path\":\"{way}\",\"socket\":\"名字\",\"fn\":\"收到消息时运行的函数\"}}。函数里 req.method 是 \"MESSAGE\"，req.body 是收到的内容，返回值发回给发的人；signal(\"名字\", 数据) 发给所有连着的人。"), Some(&a.near));
+            }
+            continue;
+        }
+        // A piece that ends in `/` has something after it when it is asked.
+        let answered = meant.iter().any(|m| {
+            let asked = if m.ends_with('/') { format!("{m}x") } else { m.clone() };
+            routed(&asked, &a.method) || answers(if m.len() > 1 { m.trim_end_matches('/') } else { m })
+        });
+        if answered {
+            // What looked like it might be a page of the app's own, read alone, is a call that is answered.
+            p.unsure.retain(|u| !(u["file"] == file && u["at"].as_str().is_some_and(|at| at == way.trim_end_matches('/') || at == way)));
+            continue;
+        }
+        let at = match (&a.full, meant.len()) {
+            (Some(full), _) => full.clone(),
+            (None, n) if n > 1 => meant[1].clone(),
+            _ => way.clone(),
+        };
+        let name = at.trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("api");
+        // What a client is handed bare may as well be a page of the app's own router (`router.get("/about")`):
+        // only an address under /api, or one the code joins to a base, is known to be a call.
+        let known = a.by != "client" || a.joined && (!bases.is_empty() || a.host.is_some()) || way.starts_with("/api/");
+        if known {
+            p.near("backend", file, at.trim_end_matches('/'), format!("页面要调用的后端地址没有东西接：{} {at}", a.method), format!("页面不改，在系统的后端接住它：_server/routes.json 加一条 {{\"method\":\"{}\",\"path\":\"{at}\",\"fn\":\"{name}\"}}（地址里变化的部分写成 :id），写 _server/_fn/{name}.js，回答的样子照 near 里前端读的字段，再写进 _server/interface.md。", a.method), Some(&a.near));
+        } else if p.seen.insert(("unsure".into(), file.into(), way.clone())) {
+            p.unsure.push(json!({ "file": file, "at": way, "near": a.near, "what": "分不清：可能是要调用的后端地址，也可能是应用自己的页面地址。是后端地址的话，像 backend 那样补。" }));
+        }
+    }
+    // Another server the front end was written for: the system answers in its place once it is told to
+    // (`appdata::hosts`); the page itself may only ask this environment.
+    let hosts = crate::appdata::hosts(conn, false);
+    for o in &said.outside {
+        let (origin, file) = (o["origin"].as_str().unwrap_or_default(), o["files"][0].as_str().unwrap_or_default());
+        if !hosts.iter().any(|h| h == origin) {
+            p.near(
+                "outside_call",
+                file,
+                origin,
+                format!("页面要连别的服务器 {origin}：这里的页面只能连本环境，这些请求会被浏览器拦下。"),
+                format!("页面不改。{origin} 是这个前端原来的后端的话，让本系统替它回答：在 _server/server.json 的 hosts 里写上它（{{\"hosts\": [\"{origin}\"]}}），脚本发出去时这个地址就对到本系统，再照 near 里它请求的地址加路由。它是真要连的外面的服务（地图、支付、统计）的话，现在连不了：告诉用户，由函数用 services.call 去连。"),
+                o["near"].as_str(),
+            );
         }
     }
     // On its own domain (surfaces on subdomains) it lives at the root it was built for.
@@ -803,7 +919,7 @@ fn sheet(p: &mut Problems, file: &str, css: &str, answers: &dyn Fn(&str) -> bool
 
 /// What a script asks for that nothing here gives it: files, modules, a back end, another server.
 #[allow(clippy::too_many_arguments)]
-fn script(p: &mut Problems, file: &str, js: &str, strings: &Strings, folder: &str, fn_hint: &str, answers: &dyn Fn(&str) -> bool, mapped: &dyn Fn(&str) -> bool, allowed: &[String], all: &HashSet<String>, missing_fix: &dyn Fn() -> String) {
+fn script(p: &mut Problems, file: &str, js: &str, strings: &Strings, folder: &str, answers: &dyn Fn(&str) -> bool, mapped: &dyn Fn(&str) -> bool, allowed: &[String], all: &HashSet<String>, missing_fix: &dyn Fn() -> String) {
     for (_, name) in strings.all.iter().copied().filter(|(at, _)| strings.imports.contains(at)) {
         if name.starts_with("./") || name.starts_with("../") {
             let path = name.split(['?', '#']).next().unwrap_or_default();
@@ -827,19 +943,13 @@ fn script(p: &mut Problems, file: &str, js: &str, strings: &Strings, folder: &st
         let before = js[..at - 1].trim_end();
         let asked = called(before);
         let near = around(js, at, text.len());
-        if let Some(origin) = outside(text).filter(|_| asked && !text.starts_with("//")) {
-            p.near(
-                "outside_call",
-                file,
-                &origin,
-                format!("页面要连别的服务器 {origin}：这里的页面只能连本环境。"),
-                format!("把那个服务器做的事搬进来：数据建成集合，逻辑写成 {fn_hint} 下的函数，再用 edit_site_file 把这处的地址换成函数的网址（find 用 near 里的原文）。搬不了的告诉用户。"),
-                Some(near),
-            );
+        // Another server: said once for the whole front end, below (`front_end`).
+        if outside(text).is_some_and(|_| asked && !text.starts_with("//")) {
             continue;
         }
         let path = text.split(['?', '#']).next().unwrap_or_default();
-        if !plain(path) {
+        // A base other addresses are put after is nothing asked by itself (`front_end` reads what is put after it).
+        if !plain(path) || before.ends_with("baseURL:") || before.ends_with("baseUrl:") {
             continue;
         }
         // Seen from the site's root, or (only for what is plainly a request) from the surface's own folder.
@@ -876,7 +986,7 @@ fn script(p: &mut Problems, file: &str, js: &str, strings: &Strings, folder: &st
 struct Asked {
     method: String,
     address: String,
-    /// How it asks: fetch, a client library, a form, a stream.
+    /// How it asks: fetch, a client library or a helper of its own, a form, a link, a stream, a socket.
     by: String,
     /// The files that ask it.
     files: Vec<String>,
@@ -884,12 +994,23 @@ struct Asked {
     near: String,
     /// Whether the method is written plainly (`sure`) or guessed (`guess`).
     method_is: &'static str,
+    /// The code puts something before this address (a base, a variable): what is asked for is the two together.
+    joined: bool,
+    /// The whole address, where the front end has one base to put before it (`bases`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    full: Option<String>,
+    /// The other server it is asked of, when the code joins it to that server's address (`outside`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
+    /// What the code joins it to, by name (`API_BASE`), when it says.
+    #[serde(skip)]
+    after: Option<String>,
 }
 
 /// The method a call names: from the call itself (`.post(`), or a `method:` written just after the address.
 fn method_of(before: &str, after: &str) -> (String, &'static str) {
     let b = before.trim_end();
-    for (m, w) in [("POST", ".post("), ("PUT", ".put("), ("PATCH", ".patch("), ("DELETE", ".delete("), ("GET", ".get("), ("HEAD", ".head(")] {
+    for (m, w) in [("POST", ".post("), ("PUT", ".put("), ("PATCH", ".patch("), ("DELETE", ".delete("), ("GET", ".get("), ("HEAD", ".head("), ("POST", "sendBeacon(")] {
         if b.ends_with(w) {
             return (m.into(), "sure");
         }
@@ -916,87 +1037,313 @@ fn method_of(before: &str, after: &str) -> (String, &'static str) {
     ("GET".into(), "guess")
 }
 
-/// What a script asks of a back end: (method, address, how, the code around it, whether the method is sure).
-fn asks_of(path: &str, text: &str) -> Vec<(String, String, &'static str, String, &'static str)> {
-    let mut out = vec![];
-    for (at, lit) in literals(path, text).all {
-        let address = lit.split('#').next().unwrap_or_default();
-        if address.is_empty() || at == 0 || already_here(address) || names_a_file(address.split('?').next().unwrap_or_default()) {
+/// The method a helper of the project's own is given right before the address: `request("PATCH", "/notes/" + id)`.
+fn method_before(before: &str) -> Option<&'static str> {
+    let b = before.trim_end().strip_suffix(',')?.trim_end();
+    let b = b.strip_suffix(['"', '\'', '`'])?;
+    ["DELETE", "PATCH", "POST", "PUT", "GET", "HEAD"].into_iter().find(|m| b.len() > m.len() && b.is_char_boundary(b.len() - m.len()) && b[b.len() - m.len()..].eq_ignore_ascii_case(m) && b[..b.len() - m.len()].ends_with(['"', '\'', '`']))
+}
+
+/// The method written beside an address that is one key of an object (`{ path: "/articles", method: "POST" }`, as
+/// generated clients write their calls): looked for a little before and after it.
+fn method_beside(before: &str, after: &str) -> Option<String> {
+    let tail = before.char_indices().rev().take(200).last().map_or(before, |(i, _)| &before[i..]);
+    let head: String = after.chars().take(240).collect();
+    [head.as_str(), tail].iter().find_map(|text| {
+        let lower = text.to_ascii_lowercase();
+        let rest: String = lower[lower.find("method")?..].chars().take(30).collect();
+        ["delete", "patch", "post", "put", "get"].iter().find(|m| rest.contains(*m)).map(|m| m.to_ascii_uppercase())
+    })
+}
+
+/// The name the code right before a string gives it: `const API_BASE =`, `apiHost:`.
+fn named(before: &str) -> Option<&str> {
+    let b = before.trim_end();
+    let b = b.strip_suffix('=').filter(|r| !r.ends_with(['=', '!', '<', '>'])).or_else(|| b.strip_suffix(':'))?.trim_end();
+    let from = b.char_indices().rev().take_while(|(_, c)| c.is_alphanumeric() || *c == '_' || *c == '$').last().map(|(i, _)| i)?;
+    Some(&b[from..])
+}
+
+/// Whether a name says its string is where a server is (`API_BASE`, `apiHost`, `backendUrl`).
+fn names_a_server(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["api", "base", "host", "server", "backend", "origin", "prefix"].iter().any(|w| n.contains(w))
+}
+
+/// Whether a name says its string is one address to ask (`loginUrl`, `uploadEndpoint`).
+fn names_an_address(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["url", "uri", "endpoint"].iter().any(|w| n.ends_with(w))
+}
+
+/// The code before what a string is added to, when a `+` joins them: `fetch(API + "/notes")` gives `fetch(`.
+fn before_joined(before: &str) -> Option<&str> {
+    let b = before.trim_end().strip_suffix('+')?.trim_end();
+    let cut = b.char_indices().rev().take_while(|(_, c)| c.is_alphanumeric() || "_$.".contains(*c)).last().map_or(b.len(), |(i, _)| i);
+    (cut < b.len()).then(|| &b[..cut])
+}
+
+/// Whether the code right before a string is still among the arguments of the last `call` before it
+/// (`"WebSocket("`): an address is often put together there from several pieces.
+fn inside(before: &str, call: &str) -> bool {
+    let from = before.char_indices().rev().take(300).last().map_or(0, |(i, _)| i);
+    let tail = &before[from..];
+    let Some(i) = tail.rfind(call) else { return false };
+    let mut depth = 1;
+    for c in tail[i + call.len()..].chars() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 1 => return false,
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// How the code before a string asks a server for it; `None` when it does not.
+fn asked_by(before: &str) -> Option<&'static str> {
+    let b = before.trim_end();
+    if b.ends_with("EventSource(") || inside(before, "EventSource(") {
+        Some("stream")
+    } else if b.ends_with("WebSocket(") || inside(before, "WebSocket(") {
+        Some("socket")
+    } else if b.ends_with("fetch(") {
+        Some("fetch")
+    } else if called(before) {
+        Some("client")
+    } else if method_before(before).is_some() {
+        Some("helper")
+    } else {
+        None
+    }
+}
+
+/// One call a script makes: its method, the address as written, how it is asked (`asked_by`), the code around it,
+/// whether the method is written plainly (`sure`) or guessed, whether the code puts something before the address,
+/// and the name of that something when the code names it.
+type Call = (String, String, &'static str, String, &'static str, bool, Option<String>);
+
+/// What one script says of the back end it was written for.
+#[derive(Default)]
+struct Reading {
+    asks: Vec<Call>,
+    /// Addresses it puts before others (`baseURL: "/api"`, `const API_BASE = "/api"`): each with the code around it
+    /// and the name it is kept under.
+    bases: Vec<(String, String, Option<String>)>,
+    /// Other servers it asks, or keeps the address of to ask: (origin, the code around it, the name it is kept under).
+    outside: Vec<(String, String, Option<String>)>,
+}
+
+/// The last part of a name the code reads something by: `API_BASE`, `this.baseURL` gives `baseURL`.
+fn last_name(expr: &str) -> Option<String> {
+    let name = expr.trim().trim_start_matches("${").trim_end_matches('}').trim().rsplit('.').next().unwrap_or_default();
+    (!name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')).then(|| name.to_string())
+}
+
+/// What a script asks of a back end. Read from its strings and the code right around each: what it fetches, what
+/// it hands a client library or a helper of its own, the addresses it puts together from a base and a piece, what
+/// it streams or opens a socket to, and the other servers it names.
+fn read_script(path: &str, text: &str) -> Reading {
+    let strings = literals(path, text);
+    let mut r = Reading::default();
+    // (where it starts, what it says, where the code before it ends, whether it follows a `${…}` of its template).
+    let mut seen: Vec<(usize, &str, usize, bool)> = strings.all.iter().filter(|(at, _)| !strings.imports.contains(at)).map(|(at, lit)| (*at, *lit, at.saturating_sub(1), false)).collect();
+    seen.extend(strings.pieces.iter().map(|(at, lit, start)| (*at, *lit, start.saturating_sub(1), true)));
+    seen.sort_unstable_by_key(|s| s.0);
+    for (at, lit, ctx, piece) in seen {
+        if at == 0 || !text.is_char_boundary(ctx) {
             continue;
         }
-        let local = address.starts_with('/') || address.starts_with("./") || address.starts_with("../");
-        let before = &text[..at - 1];
-        if !local || !(called(before) || strong_call(before, address)) {
+        let before = &text[..ctx];
+        let near = || around(text, at, lit.len()).to_string();
+        let name = if piece { None } else { named(before) };
+        if lit.starts_with("http://") || lit.starts_with("https://") {
+            // Another server: one it asks, or whose address it keeps under a name that says so.
+            let kept = name.is_some_and(|n| names_a_server(n) || names_an_address(n));
+            if let Some(origin) = outside(lit).filter(|_| asked_by(before).is_some() || before_joined(before).and_then(asked_by).is_some() || kept) {
+                r.outside.push((origin, near(), name.map(String::from)));
+            }
+            continue;
+        }
+        let address = lit.split('#').next().unwrap_or_default();
+        let way = address.split('?').next().unwrap_or_default();
+        let local = address.starts_with('/') || (!piece && (address.starts_with("./") || address.starts_with("../")));
+        if !local || way.len() < 2 || address.starts_with("//") || already_here(address) || names_a_file(way) {
             continue;
         }
         let b = before.trim_end();
-        let by = if b.ends_with("EventSource(") { "stream" } else if b.ends_with("WebSocket(") { "socket" } else if b.ends_with("fetch(") { "fetch" } else { "client" };
-        let (method, sure) = method_of(before, &text[at..]);
-        out.push((method, address.to_string(), by, around(text, at, address.len()).to_string(), sure));
+        let after = &text[(at + lit.len()).min(text.len())..];
+        // A base other addresses are put after, not something asked by itself.
+        let segments = way.trim_matches('/').split('/').count();
+        if b.ends_with("baseURL:") || b.ends_with("baseUrl:") || (name.is_some_and(names_a_server) && segments <= 2 && !address.contains('?') && plain(way)) {
+            r.bases.push((way.trim_end_matches('/').to_string(), near(), name.map(String::from)));
+            continue;
+        }
+        // Asked as it stands, or after something a `+` or a template puts before it.
+        let (by, joined, from) = match (asked_by(before), before_joined(before)) {
+            (Some(by), _) => (Some(by), piece, before),
+            (None, Some(earlier)) if !piece => (asked_by(earlier), true, earlier),
+            _ => (None, false, before),
+        };
+        // What it is joined to, by name: the `${…}` its template opens with, or what stands before the `+`.
+        let after_what = match (joined, piece) {
+            (true, true) => last_name(&text[ctx + 1..at]),
+            (true, false) => last_name(&before.trim_end().trim_end_matches('+')[from.len()..]),
+            _ => None,
+        };
+        if let Some(by) = by {
+            let (method, sure) = match (by, method_before(from)) {
+                ("stream" | "socket", _) => ("GET".to_string(), "sure"),
+                (_, Some(m)) => (m.to_string(), "sure"),
+                _ => method_of(from, after),
+            };
+            r.asks.push((method, address.to_string(), by, near(), sure, joined, after_what));
+        } else if !piece && [" path:", " endpoint:", " uri:", "{path:", ",path:", "{endpoint:", ",endpoint:"].iter().any(|k| b.ends_with(k)) {
+            // One key of an object that names its method beside it: a generated client's call.
+            if let Some(method) = method_beside(before, after) {
+                r.asks.push((method, address.to_string(), "client", near(), "sure", true, None));
+            }
+        } else if name.is_some_and(|n| names_an_address(n) || names_a_server(n)) && plain(way) {
+            r.asks.push(("GET".into(), address.to_string(), "client", near(), "guess", false, None));
+        }
     }
-    out
+    r
 }
 
-/// Everything the front end of a system (one 端, or every 端 when `end` is empty) asks of a back end, read from its
-/// drafted files: what its scripts fetch or post, what its forms send, what it streams. For the AI to grow the
-/// back end at exactly those addresses. Writes nothing.
-pub fn read_front_end(conn: &Connection, end: &str) -> Result<Value, String> {
-    use crate::site::Mode;
+/// Everything the front end of an 端 (or of every 端 when `end` is empty) says of the back end it was written for.
+struct FrontEnd {
+    asks: Vec<Asked>,
+    bases: Vec<Value>,
+    outside: Vec<Value>,
+}
+
+/// What a front end names besides its asks, each with the code around it, the files it is in and the names the code
+/// keeps it under: (what, near, files, names).
+type Named = Vec<(String, String, Vec<String>, Vec<String>)>;
+/// Takes one ask: (method, address, how, the file, the code around it, whether the method is sure, whether joined,
+/// what it is joined to).
+type Take<'a> = dyn FnMut(String, String, &str, &str, String, &'static str, bool, Option<String>) + 'a;
+
+fn front_end(conn: &Connection, end: &str) -> Result<FrontEnd, String> {
     let paths: Vec<String> = conn
         .prepare("SELECT path FROM site_files WHERE draft_deleted = 0 AND coalesce(draft, published) IS NOT NULL ORDER BY path")
         .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().collect()))
         .map_err(|e| format!("读取站点文件失败：{e}"))?;
     let folder = if end.is_empty() { String::new() } else { format!("{end}/") };
-    let mut found: Vec<Asked> = vec![];
-    let mut add = |method: String, address: String, by: &str, file: &str, near: String, method_is: &'static str| {
-        match found.iter_mut().find(|a| a.method == method && a.address == address) {
+    let all: HashSet<&str> = paths.iter().map(String::as_str).collect();
+    // A file of the project answers an address: as it is, or as the page it names, at the root or in the 端's folder.
+    let is_file = |address: &str| {
+        let rel = address.trim_start_matches('/');
+        candidates(rel).iter().any(|c| all.contains(c.as_str()) || all.contains(format!("{folder}{c}").as_str()))
+    };
+    let mut asks: Vec<Asked> = vec![];
+    let (mut bases, mut outside): (Named, Named) = (vec![], vec![]);
+    let mut add = |method: String, address: String, by: &str, file: &str, near: String, method_is: &'static str, joined: bool, after: Option<String>| {
+        match asks.iter_mut().find(|a| a.method == method && a.address == address) {
             Some(a) => {
                 if !a.files.iter().any(|f| f == file) {
                     a.files.push(file.to_string());
                 }
             }
-            None => found.push(Asked { method, address, by: by.to_string(), files: vec![file.to_string()], near, method_is }),
+            None => asks.push(Asked { method, address, by: by.to_string(), files: vec![file.to_string()], near, method_is, joined, full: None, host: None, after }),
+        }
+    };
+    let keep = |list: &mut Named, what: String, near: String, file: &str, name: Option<String>| {
+        let at = match list.iter().position(|x| x.0 == what) {
+            Some(at) => at,
+            None => {
+                list.push((what, near, vec![], vec![]));
+                list.len() - 1
+            }
+        };
+        if !list[at].2.iter().any(|f| f == file) {
+            list[at].2.push(file.to_string());
+        }
+        list[at].3.extend(name);
+    };
+    let mut script = |js_path: &str, text: &str, file: &str, add: &mut Take| {
+        let read = read_script(js_path, text);
+        for (method, address, by, near, sure, joined, after) in read.asks {
+            add(method, address, by, file, near, sure, joined, after);
+        }
+        for (base, near, name) in read.bases {
+            keep(&mut bases, base, near, file, name);
+        }
+        for (origin, near, name) in read.outside {
+            keep(&mut outside, origin, near, file, name);
         }
     };
     for path in paths.iter().filter(|p| p.starts_with(&folder) && !p.starts_with(crate::appdata::SERVER) && !crate::func::is_fn_path(p)) {
         let Some(text) = crate::site::file(conn, Mode::Preview, path)? else { continue };
         if is_script(path) {
-            for (method, address, by, near, sure) in asks_of(path, &text) {
-                add(method, address, by, path, near, sure);
-            }
+            script(path, &text, path, &mut add);
         } else if path.ends_with(".html") {
             // The scripts it writes into itself (a page wrapped as it came runs them).
             for js in inline_scripts(&text) {
-                for (method, address, by, near, sure) in asks_of(INLINE, js) {
-                    add(method, address, by, path, near, sure);
-                }
+                script(INLINE, js, path, &mut add);
             }
-            let lower = text.to_ascii_lowercase();
-            let mut from = 0;
-            while let Some(i) = lower[from..].find("<form") {
-                let start = from + i;
-                let end_tag = lower[start..].find('>').map_or(lower.len(), |j| start + j);
-                let tag = &text[start..end_tag];
-                let attr = |name: &str| {
-                    let l = tag.to_ascii_lowercase();
-                    l.find(&format!("{name}=")).map(|k| {
-                        let v = &tag[k + name.len() + 1..];
-                        let q = v.chars().next().unwrap_or(' ');
-                        if q == '"' || q == '\'' { v[1..].split(q).next().unwrap_or_default().to_string() } else { v.split([' ', '>']).next().unwrap_or_default().to_string() }
-                    })
-                };
-                let action = attr("action").unwrap_or_default();
-                let method = attr("method").unwrap_or_else(|| "GET".into()).to_ascii_uppercase();
-                // The fields it sends: the names of its inputs, up to the end of the form.
-                let close = lower[end_tag..].find("</form").map_or(lower.len(), |j| end_tag + j);
-                let near: String = text[start..close].chars().take(600).collect();
-                if action.starts_with('/') && !already_here(&action) {
-                    add(method, action, "form", path, near, "sure");
+            for tag in tags(&text) {
+                let a = attrs(&text, &tag);
+                let attr = |name: &str| a.iter().find(|x| x.name.eq_ignore_ascii_case(name)).map(|x| x.value.trim().to_string());
+                if tag.name == "form" {
+                    let action = attr("action").unwrap_or_default();
+                    let method = attr("method").unwrap_or_else(|| "GET".into()).to_ascii_uppercase();
+                    // The fields it sends: the names of its inputs, up to the end of the form.
+                    let lower = text.to_ascii_lowercase();
+                    let close = lower[tag.start.min(lower.len())..].find("</form").map_or(lower.len(), |j| tag.start + j);
+                    let near: String = text.get(tag.start..close).unwrap_or_default().chars().take(600).collect();
+                    if action.starts_with('/') && !action.starts_with("//") && !already_here(&action) {
+                        add(method, action, "form", path, near, "sure", false, None);
+                    }
+                    continue;
                 }
-                from = end_tag.max(start + 5);
+                // What a tag points at that is no file of the project and no page: a download or a picture the
+                // back end makes (`/api/export.csv`, `/files/report.pdf`).
+                let pointed = match tag.name.as_str() {
+                    "a" | "link" => attr("href"),
+                    "img" | "source" | "iframe" | "video" | "audio" | "embed" => attr("src"),
+                    _ => None,
+                };
+                let Some(address) = pointed.map(|p| p.split('#').next().unwrap_or_default().to_string()).filter(|p| p.starts_with('/') && !p.starts_with("//")) else { continue };
+                let way = address.split('?').next().unwrap_or_default();
+                let made = way.starts_with("/api/") || ["csv", "pdf", "zip", "json", "xml", "txt", "xlsx", "docx"].contains(&ext(way).to_ascii_lowercase().as_str());
+                if made && !already_here(&address) && !is_file(way) {
+                    let near: String = text.get(tag.start..).unwrap_or_default().chars().take(200).collect();
+                    add("GET".into(), address, "link", path, near, "sure", false, None);
+                }
             }
         }
     }
-    let n = found.len();
-    Ok(json!({ "asks": found, "count": n, "note": "这些是前端文件里写着要请求的地址。后端照着它们在 _server/routes.json 里接住，回答的样子看 near 里前端读了哪些字段。method_is 是 guess 的，打开文件确认一下。" }))
+    // What an address is joined to says what is asked: the base of that name and the address, or the address at
+    // the other server of that name. Where the code does not say and the front end has one base, that base.
+    for a in asks.iter_mut().filter(|a| a.joined || a.by == "client" || a.by == "helper") {
+        let kept_as = |list: &Named| a.after.as_ref().and_then(|n| list.iter().find(|x| x.3.contains(n))).map(|x| x.0.clone());
+        if let Some(origin) = kept_as(&outside) {
+            a.host = Some(origin);
+        } else if let Some(base) = kept_as(&bases).or_else(|| match bases.as_slice() {
+            [only] => Some(only.0.clone()),
+            _ => None,
+        }) {
+            if !a.address.starts_with(base.as_str()) {
+                a.full = Some(format!("{base}{}", a.address));
+            }
+        }
+    }
+    let listed = |list: Named, key: &str| list.into_iter().map(|(what, near, files, _)| json!({ key: what, "files": files, "near": near })).collect();
+    Ok(FrontEnd { asks, bases: listed(bases, "address"), outside: listed(outside, "origin") })
+}
+
+/// Everything the front end of a system (one 端, or every 端 when `end` is empty) asks of a back end, read from its
+/// drafted files: what its scripts fetch or post (straight, through a client, through a helper of their own),
+/// what its forms send and its links point at, what it streams and what it opens a socket to; the bases it puts
+/// before its addresses; the other servers it names. For the AI to grow the back end at exactly those addresses.
+/// Writes nothing.
+pub fn read_front_end(conn: &Connection, end: &str) -> Result<Value, String> {
+    let found = front_end(conn, end)?;
+    let n = found.asks.len();
+    Ok(json!({
+        "asks": found.asks, "count": n, "bases": found.bases, "outside": found.outside,
+        "note": "这些是前端文件里写着要请求的地址（host 不是空的那些，是向 outside 里那台服务器请求的：在 hosts 里写上它以后，照 address 加路由）。后端照着它们在 _server/routes.json 里接住，回答的样子看 near 里前端读了哪些字段。method_is 是 guess 的，打开文件确认一下。joined 是 true 的地址前面还拼了别的东西（多半是 bases 里的前缀）：真正请求的是 前缀 + 地址，只有一个前缀时写在 full 里。outside 是前端里写着的别的服务器：要让本系统来回答它，在 _server/server.json 的 hosts 里写上它（{\"hosts\": [\"https://api.example.com\"]}），前端文件不用改。by 是 socket 的要一条 socket 路由。这是照着代码读出来的，不是运行出来的：地址全是运行时拼的、打包压缩过的代码，会有漏的，拿不准就打开文件看。",
+    }))
 }

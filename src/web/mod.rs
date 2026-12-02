@@ -88,6 +88,7 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/chat/stop", post(chat::stop))
         .route("/admin/chat/approval/revoke", post(chat::revoke))
         .route("/admin/chat/undo/{release}", post(chat::undo))
+        .route("/admin/chat/people/{id}/{answer}", post(chat::people))
         .route("/admin/requests/{id}/approve", post(chat::approve))
         .route("/admin/requests/{id}/decline", post(chat::decline))
         .route("/admin/chat/events", get(chat::events))
@@ -282,10 +283,27 @@ async fn guard_in(app: Shared, mut req: Request, next: Next) -> Response {
     plain_in(lang, resp).await
 }
 
+/// Whether a route of some system's back end answers `method` on `path`, going by the routes each system last read
+/// (`System::routes_seen`): what the shield is told, so that an address a back end answers is a call and not a
+/// page wherever it lies. No query for a system nothing wrote to since; one that was written to is read again
+/// first, off this thread. Which system the request is for is not known yet, and need not be: a route of any of
+/// them makes the address a back end's.
+async fn routed(app: &Shared, method: &Method, path: &str) -> bool {
+    if crate::appdata::reserved(path) {
+        return false;
+    }
+    let systems = app.systems();
+    let stale: Vec<_> = systems.iter().filter(|s| s.routes_seen().1).cloned().collect();
+    if !stale.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || stale.iter().for_each(|s| drop(s.routes(&s.read())))).await;
+    }
+    systems.iter().any(|s| crate::appdata::find(&s.routes_seen().0, method.as_str(), path).is_some())
+}
+
 /// The shield, before anything else looks at the request: `None` lets it through, else the answer it gets and,
 /// when it is worth keeping in `shield_events`, the record: (client, kind, path, user agent).
 #[allow(clippy::type_complexity)]
-fn shielded(app: &Shared, req: &Request, client: &str) -> Option<(Response, Option<(String, &'static str, String, String)>)> {
+fn shielded(app: &Shared, req: &Request, client: &str, routed: bool) -> Option<(Response, Option<(String, &'static str, String, String)>)> {
     use crate::shield::{self, Verdict};
     let client = client.to_string();
     let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
@@ -298,9 +316,9 @@ fn shielded(app: &Shared, req: &Request, client: &str) -> Option<(Response, Opti
     let page_made = req.headers().get("sec-fetch-site").is_some_and(|v| v == "cross-site") || req.headers().get("sec-fetch-dest").is_some_and(|v| v != "document");
     let target = req.uri().path_and_query().map_or(path.as_str(), |t| t.as_str());
     let session = members::session_token(req.headers());
-    let verdict = app.shield.check(&client, session.as_deref(), req.method().as_str(), target, &ua, passed, page_made, now);
-    // A program calling the API or a function reads its refusal as JSON, a page's visitor as words.
-    let program = path == "/mcp" || path.starts_with("/api/") || crate::func::is_fn_path(path.trim_start_matches('/'));
+    let verdict = app.shield.check_routed(&client, session.as_deref(), req.method().as_str(), target, routed, &ua, passed, page_made, now);
+    // A program calling the API, a function or a system's route reads its refusal as JSON, a page's visitor as words.
+    let program = routed || path == "/mcp" || path.starts_with("/api/") || crate::func::is_fn_path(path.trim_start_matches('/'));
     let refuse = |status: StatusCode, said: &'static str| match program {
         true => crate::api::error_response(status, said.into()),
         false => (status, said).into_response(),
@@ -464,7 +482,7 @@ fn claimed(app: &Shared, req: &Request) -> impl std::future::Future<Output = Opt
             return None;
         }
         tokio::task::spawn_blocking(move || {
-            let routes = crate::appdata::routes(&sys.read(), true).ok().flatten()?;
+            let routes = sys.routes(&sys.read());
             crate::appdata::find(&routes, &method, &asked).map(|(r, p)| (crate::appdata::func_path(r), p))
         })
         .await
@@ -539,11 +557,13 @@ pub async fn security_headers(State(app): State<Shared>, mut req: Request, next:
     let a = app.clone();
     let path = req.uri().path().to_string();
     // The shield, before anything is read for the request: what it refuses costs no thread and no query, whatever
-    // host or path it names.
+    // host or path it names. (It is told whether a system's route answers the address, from what the systems hold
+    // in memory: `routed`.)
     let began = std::time::Instant::now();
     let peer = req.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0);
     let client = client_key(req.headers(), peer, trust_proxy());
-    if let Some((stopped, record)) = shielded(&app, &req, &client) {
+    let routed = routed(&app, req.method(), &path).await;
+    if let Some((stopped, record)) = shielded(&app, &req, &client, routed) {
         if let Some((client, kind, path, ua)) = record {
             noted(app.clone(), client, kind, path, ua).await;
         }

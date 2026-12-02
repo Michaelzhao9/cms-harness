@@ -178,3 +178,120 @@ async fn an_admin_of_another_system_finds_no_such_page() {
     assert_eq!(ok(&app, &lead, "app_rows", json!({ "table": "makers" }))["total"], 1);
     assert_eq!(get_with(&app, "/admin/d/makers", Some(&cookie)).await.0, StatusCode::OK);
 }
+
+// ---- many rows at once ----
+
+fn stocked(app: &cms_harness::Shared) {
+    back_end(app, "site");
+    for (name, kind, price, on_sale) in [("卡洪鼓", "鼓", 680.0, 1), ("军鼓", "鼓", 1200.0, 1), ("吊镲", "镲", 320.0, 0), ("踩镲", "镲", 450.0, 1)] {
+        ok(app, &builder(), "app_rows", json!({ "table": "products", "action": "add", "values": { "name": name, "kind": kind, "price": price, "on_sale": on_sale } }));
+    }
+}
+
+fn prices(app: &cms_harness::Shared) -> Vec<(String, f64)> {
+    let all = ok(app, &builder(), "app_rows", json!({ "table": "products", "order": "id asc", "limit": 200 }));
+    all["items"].as_array().unwrap().iter().map(|i| (i["row"]["name"].as_str().unwrap().to_string(), i["row"]["price"].as_f64().unwrap())).collect()
+}
+
+#[test]
+fn many_rows_are_changed_or_deleted_at_once_each_kept_and_taken_back() {
+    let app = app();
+    stocked(&app);
+    let b = builder();
+    let rows = |args: Value| ok(&app, &b, "app_rows", args);
+    // The same value for every row picked, and a column worked out from the row itself.
+    let done = rows(json!({ "table": "products", "action": "change_many", "filter": { "kind": "鼓" }, "values": { "on_sale": 0 }, "compute": { "price": "round(price * 0.9, 2)" } }));
+    assert_eq!((done["changed"].as_i64(), done["history"].as_array().map(Vec::len)), (Some(2), Some(2)), "{done}");
+    assert_eq!(prices(&app), [("卡洪鼓".into(), 612.0), ("军鼓".into(), 1080.0), ("吊镲".into(), 320.0), ("踩镲".into(), 450.0)]);
+    // Each row has it in its own history, as if changed by hand.
+    let history = rows(json!({ "table": "products", "action": "history", "key": 1 }));
+    assert_eq!((history[0]["before"]["price"].as_f64(), history[0]["after"]["price"].as_f64()), (Some(680.0), Some(612.0)), "{history}");
+    // Taken back together.
+    let back = rows(json!({ "table": "products", "action": "undo", "change_ids": done["history"] }));
+    assert_eq!((back["undone"].as_array().map(Vec::len), back["left"].as_array().map(Vec::len)), (Some(2), Some(0)), "{back}");
+    assert_eq!(prices(&app)[0].1, 680.0);
+    // A row the change leaves as it was gets no entry.
+    let same = rows(json!({ "table": "products", "action": "change_many", "filter": { "kind": "镲" }, "values": { "kind": "镲" } }));
+    assert_eq!((same["changed"].as_i64(), same["picked"].as_i64()), (Some(0), Some(2)), "{same}");
+
+    // Which rows must be said; the whole table only when asked for outright.
+    let e = err(&app, &b, "app_rows", json!({ "table": "products", "action": "delete_many" }));
+    assert!(e.contains("all: true") && prices(&app).len() == 4, "{e}");
+    // All of them or none: a value one row cannot take undoes the rows before it.
+    let e = err(&app, &b, "app_rows", json!({ "table": "products", "action": "change_many", "all": true, "compute": { "name": "CASE WHEN id < 3 THEN name || '!' ELSE NULL END" } }));
+    assert!(e.contains("没有改成"), "{e}");
+    assert_eq!(prices(&app)[0].0, "卡洪鼓", "the first rows were put back");
+    // An expression is one expression: nothing that ends it and starts a statement, no other column that is not there.
+    for bad in [json!({ "price": "0; DROP TABLE products" }), json!({ "price": "0 -- x" }), json!({ "nothing": "1" })] {
+        assert!(cms_harness::tools::call(&app, &b, "app_rows", json!({ "table": "products", "action": "change_many", "all": true, "compute": bad })).is_err());
+    }
+    assert_eq!(prices(&app).len(), 4);
+
+    // Deleted together, and brought back together.
+    let gone = rows(json!({ "table": "products", "action": "delete_many", "search": "镲" }));
+    assert_eq!(gone["deleted"].as_i64(), Some(2), "{gone}");
+    assert_eq!(prices(&app).len(), 2);
+    rows(json!({ "table": "products", "action": "undo", "change_ids": gone["history"] }));
+    assert_eq!(prices(&app).len(), 4);
+    // More than a thousand at once is done in parts, and said so.
+    {
+        let sys = app.site();
+        let conn = sys.conn();
+        let held = sys.app(&conn).unwrap();
+        held.as_ref().unwrap().execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1100) INSERT INTO products(name, kind) SELECT 'x' || i, '批量' FROM n;").unwrap();
+    }
+    let e = err(&app, &b, "app_rows", json!({ "table": "products", "action": "delete_many", "filter": { "kind": "批量" } }));
+    assert!(e.contains("1100") && e.contains("1000"), "{e}");
+}
+
+// ---- what a form may say ----
+
+#[tokio::test]
+async fn a_form_says_which_columns_the_list_shows_and_which_fields_are_read_only_or_required() {
+    let app = app();
+    stocked(&app);
+    let b = builder();
+    let forms = r#"[{"table": "products", "title": "产品", "title_column": "name", "list": ["price", "name", "secret"], "fields": [
+      {"column": "name", "label": "名称", "kind": "text", "required": true},
+      {"column": "price", "label": "价格", "kind": "money"},
+      {"column": "kind", "label": "种类", "kind": "choice", "options": ["鼓", "镲"]},
+      {"column": "secret", "label": "系统备注", "kind": "long_text", "readonly": true}
+    ]}]"#;
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/forms.json", "content": forms, "note": "t" }));
+    publish_all(&app);
+    ok(&app, &b, "app_rows", json!({ "table": "products", "action": "change", "key": 1, "values": { "secret": "由系统写的" } }));
+    let s = admin_session(&app, "builder").await;
+    // The list shows the columns the form names, in its order.
+    let (_, _, page) = get_with(&app, "/admin/d/products", Some(&s.0)).await;
+    let heads: Vec<usize> = ["价格", "名称", "系统备注"].iter().map(|h| page.find(&format!(">{h}<")).unwrap_or_else(|| panic!("{h} is no column: {page}"))).collect();
+    assert!(heads[0] < heads[1] && heads[1] < heads[2] && !page.contains(">种类</a>"), "in the order said, and nothing else");
+    // A read-only field is shown and cannot be typed into, whatever a form sends for it.
+    let (_, _, row) = get_with(&app, "/admin/d/products/1", Some(&s.0)).await;
+    assert!(row.contains("由系统写的") && !row.contains("name=\"v.secret\""), "shown, with no input");
+    let (status, _, body) = post_form(&app, "/admin/d/products/1", Some(&s), &[("seen", &seen(&row)), ("v.name", "卡洪鼓"), ("v.price", "700"), ("v.secret", "手改的")]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    let now = ok(&app, &b, "app_rows", json!({ "table": "products", "action": "get", "key": 1 }));
+    assert_eq!((now["price"].as_f64(), now["secret"].as_str()), (Some(700.0), Some("由系统写的")), "{now}");
+    // A required field left empty is said, and nothing is saved.
+    let (_, _, row) = get_with(&app, "/admin/d/products/1", Some(&s.0)).await;
+    let (status, _, body) = post_form(&app, "/admin/d/products/1", Some(&s), &[("seen", &seen(&row)), ("v.name", ""), ("v.price", "1")]).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.contains("要填"), "{status} {body}");
+    assert_eq!(price(&app, 1), json!(700.0));
+
+    // What the back office does not know is refused when written, never passed over in silence.
+    for (bad, said) in [
+        (r#"[{"table": "products", "filters": ["kind"], "fields": []}]"#, "filters"),
+        (r#"[{"table": "products", "fields": [{"column": "name", "hidden": true}]}]"#, "hidden"),
+        (r#"[{"table": "products", "list": ["nothing"], "fields": [{"column": "name"}]}]"#, "list"),
+        (r#"[{"table": "products", "fields": [{"column": "name", "readonly": "yes"}]}]"#, "readonly"),
+    ] {
+        let e = err(&app, &b, "write_site_file", json!({ "path": "_server/forms.json", "content": bad, "note": "t" }));
+        assert!(e.contains(said), "{bad}: {e}");
+    }
+    // A file that went live before its keys were checked goes on showing its tables: what it says beyond what the
+    // back office knows is passed over there, as it always was.
+    let old = r#"[{"table": "products", "title": "产品", "filters": ["kind"], "fields": [{"column": "name", "label": "名称", "kind": "text", "hidden": false}]}]"#;
+    app.conn().execute("UPDATE site_files SET published = ?1, draft = NULL WHERE path = '_server/forms.json'", [serde_json::to_string(old).unwrap()]).unwrap();
+    let (status, _, page) = get_with(&app, "/admin/d/products", Some(&s.0)).await;
+    assert!(status == StatusCode::OK && page.contains("名称"), "{status}");
+}

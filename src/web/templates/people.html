@@ -67,6 +67,16 @@
 </details>
 {%- endif %}
 <form method="post" action="{{ here|safe }}/{{ r.id }}/status"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="status" value="{{ 'active' if r.disabled else 'disabled' }}"><button type="submit" class="txt">{{ ("恢复"|t) if r.disabled else ("停用"|t) }}</button></form>
+<details class="menu" data-menu>
+<summary class="txt bad">{{ "删除"|t }}</summary>
+<div class="pop form-pop">
+<form class="fields" method="post" action="{{ here|safe }}/{{ r.id }}/delete">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<p class="hint">{{ "删除后这个账号再也登录不了，不能恢复；他名下的内容留着。只是暂时不让他登录的话，用停用。"|t }}</p>
+<div class="actions"><button type="submit" class="btn danger">{{ "确认删除"|t }}</button></div>
+</form>
+</div>
+</details>
 </span>
 </li>
 {% else -%}
