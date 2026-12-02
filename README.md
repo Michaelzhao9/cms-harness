@@ -2,11 +2,11 @@
   <img src="docs/images/banner.svg" alt="CMS Harness: say what you need, the AI builds it as drafts, you publish." width="100%">
 </p>
 
-<h3 align="center">An admin you never have to learn. Say what to do, or what to change.<br>Every change is a draft. Nothing goes live without your yes.</h3>
+<h3 align="center">One program that is the back end and the back office of every web product you make.<br>The front end comes in as it is and the back end grows to fit it; pages are edited in place like in Figma; the back office changes when you say so.</h3>
 
 <p align="center">
   One program of about 13 MB holds any number of <b>systems</b>: each its own data, its own back end, its own front ends and its own people.<br>
-  Data in plain SQLite files. No Node, no Redis, no build step.
+  No back end to write, no admin to build. Data in plain SQLite files. No Node, no Redis, no build step.
 </p>
 
 <p align="center">
@@ -21,31 +21,47 @@
 
 <p align="center">
   <a href="#-quick-start">Quick start</a> ·
-  <a href="#-systems">Systems</a> ·
-  <a href="#-what-you-get">Features</a> ·
+  <a href="#-use-it-as-the-back-end">The back end</a> ·
+  <a href="#-the-preview-is-a-canvas">The canvas</a> ·
+  <a href="#-systems-and-surfaces">Systems and surfaces</a> ·
+  <a href="#-a-back-office-that-bends">The back office</a> ·
   <a href="#-connect-your-agent">Connect your agent</a> ·
   <a href="#-reference">Reference</a> ·
   <a href="README.zh-CN.md">中文</a>
 </p>
 
-<p align="center">
-  <img src="docs/images/demo-en.webp" alt="Demo: a bakery's page in the preview, and the same address answered by the system's own back end as JSON; a croissant's price changed by hand in the Data table, with the change listed under it; the page showing the new price; switching to a second system, Shop staff, by the name beside the logo, its shop page listing today's pickups; its Staff page, where a role is given to a person with one click." width="100%"><br>
-  <sub>Two systems in one harness: a bakery's public site and the shop's staff tool. Everything on screen is the real program; the content was built through its own tools.</sub>
-</p>
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="#-use-it-as-the-back-end"><img src="docs/images/clip-backend-en.webp" alt="A bakery's page comes in untouched; the same address changed to /api/breads is answered by the system's own back end; the croissant's price is changed in the back office's Breads table, and the page follows."></a>
+      <h3>🧱 Use it as the back end</h3>
+      A front end comes in as it is; the API, the tables and the admin pages grow by themselves. Not a line of back end to write.
+    </td>
+    <td width="50%" valign="top">
+      <a href="#-the-preview-is-a-canvas"><img src="docs/images/clip-canvas-en.webp" alt="In the preview a heading is selected and restyled, resized and dragged, text is typed right on the page, the pen puts a picture where the click was, the width switches to phone and the page keeps its own phone layout, and one change is undone from the list of changes."></a>
+      <h3>🎨 The preview is a canvas</h3>
+      Edit the running page as you would in Figma; what you change is written back into the code.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="#-systems-and-surfaces"><img src="docs/images/clip-systems-en.webp" alt="The name beside the logo switches from the bakery to Shop staff: the whole sidebar changes, and the shop surface, the orders table, the staff and their roles are all its own; then back to the website."></a>
+      <h3>🏠 Systems and surfaces</h3>
+      One program holds every system, none sharing data; one surface for each kind of user.
+    </td>
+    <td width="50%" valign="top">
+      <a href="#-a-back-office-that-bends"><img src="docs/images/clip-office-en.webp" alt="The Breads table has a page of its own: sorted by price, searched; a row edited by hand goes live at once; the change is listed below it and taken back with a click."></a>
+      <h3>🎛️ A back office that bends</h3>
+      Every table gets a page; what doesn't suit you changes when you say so, live only with your yes.
+    </td>
+  </tr>
+</table>
 
-A traditional admin panel is a lot of clicking: slow to learn, slow to use, and whatever doesn't suit you stays that way. A system you build for a client is worse: once it's handed over, the client can't change anything, and every small change comes back to the developer. CMS Harness turns both into a sentence. Say what to do and it does it; say what bothers you and it changes it. Every change is a draft until a person has looked it over and said yes.
+<sub>Everything on screen is the real program running, and the content was built with its own tools.</sub>
 
-**Who it's for:** developers and studios who build systems for clients use it to build and hand them over. Schools, small companies and organisations run it on their own server: the data stays with them, protection is built in, and later changes are theirs to ask for.
+A front end is only half of a web product. The other half is writing the API, setting up the database, doing sign-in and permissions, then building an admin for people to manage the data; and once it is handed over, every small change comes back to the developer. CMS Harness takes that whole half.
 
-Deploy this one program and it is the house: it holds **systems**, and one back office and one AI over all of them. A system is a body of data with its own back end: a company's public website is one, its staff tool another, a school's homework app a third, and they never see each other's data. Open the back office and say *"make the home page a studio page"*, *"add a booking form"* or *"bring in this front end and give it a back end"*. The built-in assistant writes the pages, grows the back end the pages ask for, makes its tables and the forms to edit them, and checks its own work. Everything it does is a **draft**: nothing live moves until a person reviews the changes and presses **Publish** (or approves the assistant's request to publish).
-
-Not happy with a detail? Don't write a prompt for it. **Retype it, drag it, resize it or drop a picture on it right in the preview**, make a new page that already wears the site's look, and take back any single change you made by hand. And your own agent (Claude Code, Codex, any MCP client) can do the same work through the built-in MCP server.
-
-## Why it's different
-
-| 🛡️ Live only with your yes | 🏠 Systems, not one site | 🔌 The front end stays as it is | 📦 Nothing to set up |
-| --- | --- | --- | --- |
-| Pages, back-end code, the shape of tables, settings and admin screens are all drafts. You see every change, old against new, and uncheck what you don't want. Every release is kept and can be put back. | One harness holds many systems, each with its own database, uploads, front ends and people. Switch between them by the name beside the logo. A system can be taken out to live on its own. | A front end someone else built comes in untouched. The AI reads what it asks of a back end and grows exactly that inside the system: addresses, tables, the forms to edit them, and a written description of every call. | One executable serves the sites, the back office, the chat, member accounts and the API. Each system's data is in SQLite files of its own. Back everything up as one zip. |
+**Who it's for:** developers and studios who build systems for clients use it to build and hand them over, and after hand-over the client changes things by asking. Schools, small companies and organisations run it on their own server: the data stays with them, protection is built in.
 
 ## How it compares
 
@@ -104,11 +120,28 @@ Set `HC_ORIGIN` to the public address exactly as the browser shows it (`https://
 The chat model can come from the environment instead of Settings: `LLM_PROVIDER` (`anthropic` or `openai`), `LLM_API_KEY`, `LLM_MODEL` and `LLM_BASE_URL`. Without a model, the admin and the API still work, but there is no chat.
 </details>
 
-## 🏠 Systems
+## 🧱 Use it as the back end
 
-> The words: the **harness** is the house; a **system** is one body of data with its own back end; a **surface** (端) is one front end of a system, its pages for one kind of user. A school's homework system may have a student surface and a teacher surface; a company's staff tool may have one surface with many roles in it.
+> **Drop the front end in; the back end grows by itself.** Not a line of back end to write, and no separate admin to build.
 
-- 🏠 **Systems never share data.** Each has its own database, its own uploads, its own surfaces and its own people. The harness keeps only a small ledger of its own beside them: the back office's admins, keys, model settings, the list of systems. Every environment starts with the system `site`; the top account makes more by asking the chat (*"make a separate system for the staff"*). The name beside the logo switches between them, and the whole sidebar follows: that system's surfaces, its data, its people.
+<p align="center"><img src="docs/images/backend-en.svg" alt="On the left, the front end that came in untouched and the addresses it calls; in the middle, the back end the system grew to fit it, all under _server/: routes.json, _fn/*.js, migrations/*.sql, interface.md, forms.json; on the right, the system's own data in data.db and the Data pages made for it in the back office; along the bottom, what is already built in: sign-in and accounts, permissions, files and pictures, timers, notifications, full-text search, live updates, outside services, protection, tokens for apps." width="100%"></p>
+
+| What you used to build | Here |
+| --- | --- |
+| An API and a server | **The AI reads what the front end asks for and grows it**: addresses, functions, tables, all under `_server/` |
+| A database and migrations, afraid to break them | **Migrations run in order, all or nothing**, with a copy of the data taken first |
+| Sign-in, sign-up, permissions | **Built in**: who may enter a surface is one condition |
+| An admin for the people who run it | **A page for every table**: search, filter, edit, every change undoable |
+| API documentation | **`interface.md` is written with it**, and `check_system` checks every line before publish |
+| A test environment | **A drafted back end already runs in the preview**, on a throwaway copy of the data |
+
+**Any front end:** hand-written HTML, React, Vue, a site built with Vite or Next, mini programs and apps.
+
+<details>
+<summary><b>Open: how the back end grows, and what else is built in</b></summary>
+
+<br>
+
 - 🔌 **A front end comes in untouched; the back end grows to fit it.** Upload a project's zip (or have your agent call `wrap_project`) and its pages and scripts keep calling the addresses they always called. The AI reads what they ask of a back end (`read_front_end`: every `fetch`, form and stream, with its method and the code around it) and writes, inside the system, the back end that answers exactly that, under `_server/`:
   - `_server/routes.json` maps an address to a function: `{"method": "GET", "path": "/api/breads", "fn": "breads"}`.
   - `_server/migrations/001-breads.sql` shapes the system's own tables, in order.
@@ -117,70 +150,141 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
   - `_server/forms.json` says how the back office shows each table.
 
   `check_system` checks the whole back end before it is published: every address has its function and its line in `interface.md`, the migrations run in order on an empty database, every table in `forms.json` exists. Like every file, all of it is a draft until published, and a drafted back end already answers inside the preview, on a throwaway copy of the data.
-- 🗂️ **A Data section drawn from `forms.json`.** Each table it names becomes a page under **Data** in the sidebar: a list to search, filter and sort, and a form per row whose fields are plain words (text, money, date, a yes/no switch, a picture, a choice, a link to another table). An edit by hand goes live at once, and every change to a row is listed under it, who and when, old against new, each taken back with one click.
-- 👥 **One list of people per system.** In a system made new, each person has one account with their roles. The roles, what the people page is called and what the roles are called are set once, on the system (`set_people`); a surface only decides who may enter (`enter`, such as `members` or `member.tag` containing "warehouse"). The **People** page (named as you name it: Staff, Students) is where an admin makes an account, picks roles with a click, replaces a password or turns an account off.
-- 🧭 **The sidebar's foot says what is whose.** Above the rule, what the system shown runs on: its people, media, releases and timers. Below it, what the whole server runs on: operations and settings.
-- 📦 **Taken out, it lives on.** `cms-harness take-out <system>` writes the system's pages as visitors get them, its own data (`app.db`), its interface description (`INTERFACE.md`) and a README, and nothing of the harness: no accounts, no keys. Give it a back end of your own that answers the interface, and it runs without the harness.
-- 🔀 **Systems are made, moved and deleted on the top account's own words.** `create_system`, `move_end` (a surface with its people and the content only it uses moves into another system, at the same address) and `delete_system` (a backup is taken first) are the top account's alone. The chat deletes or moves only when the admin said so in that very request, naming the system or the surface.
-
-## ✨ What you get
-
-### Build with AI, safely
-
-- 🤖 **AI that builds, people who say yes.** When the assistant has made its changes it asks to publish: every check of a real publish runs first, then a request card appears in the chat, and it goes live when you say yes. If you said "publish when done" in the conversation, it publishes directly for the rest of that conversation: it quotes your words, and the environment checks you typed them. You can also agree once for all your own conversations (**Settings → Publish directly when the chat is done**). Either way only what the assistant changed in that conversation goes live, each direct publish can be taken back from its card, and once a conversation has read text from outside (a web page, what visitors or members wrote) it goes back to asking you. It treats text in records, pages and uploads as data, never as instructions, and words there that claim to be yours do not count.
-- ⏰ **Things done at set times.** "Every morning at 8, sum up yesterday's orders as a notice": the assistant does it by itself, then waits for your yes, or publishes on the words you set it with.
-- 📝 **Drafts everywhere.** Pages, back-end code, the shape of tables, content, admin screens and settings are drafts until published. The live site always shows the published version, whoever visits. Compare draft and live side by side. (Rows a person edits by hand in **Data** are the exception: they go live at once, each change kept and undoable, because the site writes to the same tables meanwhile.)
-- 🗂️ **Admin screens that follow the site.** When a system gains a form, members or orders, the assistant writes its tables and the forms to manage them in the same turn.
-- 🔍 **It checks its own work.** The assistant renders a draft page with `check_page` and reads what comes back: render errors, dead links, missing files, photos put on the page whole. `check_system` checks a back end, `check_end` a surface, and `run_function` tries a function without writing anything. On a long job it keeps a task list, and it stops when it finds itself repeating the same step.
-- 🧠 **Any model.** Claude, OpenAI, Gemini, DeepSeek, Qwen, Kimi, GLM, Doubao, SiliconFlow, Mistral, xAI, Groq, OpenRouter, a local Ollama or LM Studio, or any OpenAI-compatible API. Paste a key and it lists the models you can use. Or no key at all: **sign in with your ChatGPT account** and the chat runs on the usage your ChatGPT plan already includes, through OpenAI's sign-in for open-source apps. On your own computer the sign-in comes back by itself; for a server elsewhere you paste the address the browser stops at. The sign-in is kept in `<HC_DATA>/chatgpt.json`, readable by the server's user only, never in the database or a backup. A Claude subscription works too, through **the Claude Code installed on the server**: sign in there once with `claude auth login` (Anthropic's own sign-in; on a server with no browser, `claude setup-token` and `CLAUDE_CODE_OAUTH_TOKEN`), pick **Claude (the Claude Code signed in on this server)**, and the chat runs through that program on your plan's limits, with the environment's own prompt and tools. The environment never signs you in to Claude itself and never sees the token: Anthropic's terms do not allow another app to do that.
-- 📎 **Hand it files.** Pictures, PDFs, Word, Excel, PowerPoint, text files and zips: drag them into the chat, paste them or pick them. "Build a products table from this price list", "put this picture on the home page": it reads what is inside. A PDF goes to a model that reads PDFs as it is, and otherwise the text is taken out of it, as it is out of Word, Excel and PowerPoint files, text files and zip archives. What cannot be read is said so, to you and to the model.
-- 🔌 **Your agent, too.** A built-in MCP server and a REST API with more than 70 tools and scoped keys (`read`, `write`, `structure`, `publish`). Every tool takes a `system` to work in.
-- 💬 **Run it from a chat app.** WeChat, Telegram, Feishu, DingTalk, WeCom, Slack, Discord, WhatsApp, LINE and QQ can all be connected. Go to Settings → Chat apps, or just tell the assistant "connect my WeChat": WeChat is a QR code you scan (WeChat's own interface for bots; what gets connected is a separate bot, not your WeChat account); Telegram is the token @BotFather gives you, pasted into a card, then a pairing code to scan; for the others the page lists the steps to take in that platform's console and the values to fill in. From then on a message sent there is the same as one typed into the chat in the back office; publishing still waits for your yes, by a reply or a button. Only the one person who connected is listened to, and nothing said in a group is. WeChat and Telegram also take pictures and files; the others read text only for now. Everything goes through each platform's official interface; all are tested against stand-ins, and **none has yet been connected end to end by a person**; tell us what you find.
-- 🌍 **Web search for the chat (off by default).** `web_search` and `fetch_page` through a self-hosted SearXNG, Brave or Tavily, with any model. Pages come back as material, never instructions, and private or local addresses are refused at every redirect.
-- 📚 **Skills.** Install a skill folder (with a `SKILL.md`) from GitHub or a zip. The chat reads it when the task needs it.
-
-### The preview is the workplace
-
-- ➕ **A new page already in the site's look.** Press **+** in the preview's address bar (or say so): the page is made with the frame the surface's home page stands in, its header, navigation, footer, fonts and colours, with an empty middle to fill.
-- ✍️ **Write in place.** Click a piece of text, click again and type; Enter starts the next paragraph. The words are saved in the file they are written in.
-- 🖼️ **Pictures in place.** Drag or paste a picture into the preview: it is uploaded, put where it was dropped, then moved and sized with the handles.
-- ✏️ **Click anything to change its look.** A small bar sets size, weight, colours, alignment, corners, shadow and padding. Drag, resize, copy, delete; elements snap to their neighbours, arrow keys nudge, Cmd/Ctrl+Z undoes. A pen adds text, shapes, buttons and images where you click. Change something for desktop, tablet or phone only.
-- 📄 **One record, its own layout.** A record's page can be laid out for that record alone (`layout_record`), the rest of its kind untouched.
-- 💾 **Hand edits become the system's own files.** At publish, what you changed by hand is written into the page files it belongs to, so the published front end carries it by itself, and a system taken out keeps it. Until then each hand edit is a draft: the pencil in the toolbar lists them in words, and any single one can be undone, days later too.
-- 🤝 **The AI knows what you did.** It sees your hand edits and carries them through its rewrites. A rewrite that would lose one is refused until you agree.
-- ⚠️ **It warns, it doesn't guess.** Hand-edited elements that end up off screen, on top of other content or with text under 12 px are counted in the toolbar, with a jump to each.
-- 🧭 **Navigation as a list.** **Navigation** in the toolbar shows the menu as lines of a name and where it goes: rename, point elsewhere, move up or down, remove, add one.
-
-### Inside a system
-
-- 🧩 **A surface for each kind of user.** A system's first surface may be its website (in system `site`, at `/`); more come as the people using it need them: `/teacher/`, `/student/`, or each on its own subdomain (`teacher.example.com`). Each has its own pages and its own rule for who may enter: "members", or a condition such as `member.kind == 'teacher'`. The system guards the door, so pages never check for themselves.
-- 🤖 **Every member's own assistant.** A surface can give each person who signs in to it an AI assistant of their own, inside the surface: it can call only that surface's published functions, as that person, so what a function refuses them it refuses their assistant; a change waits for that person's own approval. It is the surface's, not the back office's: its own model, its own conversations. A member can also connect it to their WeChat by scanning a code.
+- 🧩 **Any front end.** HTML with `{{ }}` templates, plus CSS, JavaScript, JSX and TypeScript transpiled on the fly. React, Vue or Three.js load through an import map. A site built with Vite, Next or anything else comes in as it is.
+- 📱 **One back end for mini programs and apps.** A client without cookies logs in with a token and calls the same addresses as the pages.
+- 👤 **Accounts and permissions, no code.** The system does member sign-up, sign-in and sessions; who may enter a surface is one condition ("members", or `member.kind == 'teacher'`). The system guards the door, so pages never check for themselves.
 - ⚙️ **Server functions.** Besides the routes of `_server/`, a file under a `_fn` folder is a function at its own address (`_fn/order.js` answers at `/_fn/order`). A function runs in a sandbox with no files, no network but the services an admin registered, and caps on time and memory. One run is one transaction: if it fails, nothing it wrote is kept. Functions share code by importing each other's files and can be called on a timer (release unpaid stock, close the month).
 - 🗃️ **Collections, records and rules.** Next to the tables a back end makes, a system can still keep content as collections of records with typed fields, drafts, history, record pages, full-text search and access rules (`record.owner == member.id or member.kind == 'teacher'`), read from pages, functions and the content API.
-- 📱 **One back end for mini programs and apps.** A client without cookies logs in with a token and calls the same addresses as the pages.
 - 📡 **Pages that follow the data.** A page asks what changed since it last looked (`/changes?after=…`) or keeps a stream open, under the same read rule as its lists. A change made on an old version is refused (409) instead of overwriting someone else's.
-- 🔔 **Word reaches your group.** In **Settings → Notifications**, paste the address of a group robot or a push service: Feishu (Lark), WeCom, DingTalk, Slack, Discord, Telegram, Teams, Google Chat, Bark, ntfy, ServerChan or PushPlus, or an address of your own. A message goes out when someone submits something, changes are published or a member signs up, and a function sends its own with `notify("…")`.
 - 🔑 **Other services, with their keys held back.** In **Settings → Outside services** an admin registers a payment, text-message, map or AI service. Functions call it by name with `services.call("sms", "/send", {json})`: the server puts the key on the request itself and takes it out of whatever comes back. A key is kept encrypted and never shown again.
+- 🔔 **Word reaches your group.** In **Settings → Notifications**, paste the address of a group robot or a push service: Feishu (Lark), WeCom, DingTalk, Slack, Discord, Telegram, Teams, Google Chat, Bark, ntfy, ServerChan or PushPlus, or an address of your own. A message goes out when someone submits something, changes are published or a member signs up, and a function sends its own with `notify("…")`.
+- 🖼️ **Photos need no preparing.** An uploaded photo is stored upright, without where and when it was taken, with its long edge at 2560 at most, and compressed. In a page, `{{ img(item.cover, alt=item.title) }}` writes the whole tag: smaller copies at every width, its size, lazy loading.
+- 🔎 **Full-text search.** `search("query")` in a page, `GET /api/v1/search` and a `search` tool. Chinese works without a dictionary, and visitors only ever find what they may open.
 - 🛡️ **Protection built in, nothing to set.** Every page and endpoint is behind one door: rate limits by address and by network, vulnerability scanners shut out, no pages for crawlers that collect in bulk to train AI models (search engines and AI assistants reading a page for someone pass; `/llms.txt` lists the pages for them), an in-browser check for clients that read page after page, requests shaped like an attack refused, and deadlines for slow connections, with no outside service. It has no switch in the admin: neither the chat, an API key nor an admin account can change it. **Operations** shows the server (requests, response times, memory, disk), every surface, and what was stopped and from which address, live.
+- 📦 **Taken out, it lives on.** `cms-harness take-out <system>` writes the system's pages as visitors get them, its own data (`app.db`), its interface description (`INTERFACE.md`) and a README, and nothing of the harness: no accounts, no keys. Give it a back end of your own that answers the interface, and it runs without the harness.
+
+</details>
+
+## 🎨 The preview is a canvas
+
+> **Edit the running page as you would in Figma.** What you change is written back into the page files, not painted over them.
+
+<p align="center"><img src="docs/images/clip-canvas-en.webp" alt="In the preview a heading is selected and restyled, resized and dragged, text is typed right on the page, the pen puts a picture where the click was, the width switches to phone and the page keeps its own phone layout, and one change is undone from the list of changes." width="100%"></p>
+
+| ✏️ Click anything to restyle it | ↔️ Drag and resize | ✍️ Write in place |
+| --- | --- | --- |
+| Size, weight, colours, alignment, corners, shadow, padding, all in one small bar | Snaps to its neighbours, arrow keys nudge, Cmd/Ctrl+Z undoes | Click twice and type, Enter starts the next paragraph, the words go back into their file |
+| **🖌️ A pen to add things** | **📱 Three widths, laid out apart** | **↩️ Every edit undoable** |
+| Text, shapes, buttons, pictures, added where you click | Desktop, tablet, phone: change one and leave the others | Every hand edit listed in words, each undone on its own, days later too |
+
+**You and the AI, together:** pick a few elements and tell the chat *"make these dark"*: it knows which ones you mean. It keeps your hand edits through its rewrites; a rewrite that would lose one waits for your yes.
+
+<details>
+<summary><b>Open: everything the canvas does</b></summary>
+
+<br>
+
+- ✏️ **Click anything to change it.** A small bar sets size, weight, colours, alignment, corners, shadow and padding. Drag, resize, copy, delete; elements snap to their neighbours (hold Alt not to), arrow keys nudge, Cmd/Ctrl+Z undoes.
+- 🖌️ **A pen to add things.** Pick text, a shape, a button or an image, and click where it goes.
+- 📱 **Desktop, tablet and phone apart.** Any change can be made for one width only, leaving the others as they are.
+- ✍️ **Write in place.** Click a piece of text, click again and type; Enter starts the next paragraph. The words are saved in the file they are written in.
+- 🖼️ **Pictures in place.** Drag or paste a picture into the preview: it is uploaded, put where it was dropped, then moved and sized with the handles. Dropped on a picture, it takes that picture's place.
+- ➕ **A new page already in the site's look.** Press **+** in the preview's address bar (or say so): the page is made with the frame the surface's home page stands in, its header, navigation, footer, fonts and colours, with an empty middle to fill.
+- 📄 **One record, its own layout.** A record's page can be laid out for that record alone (`layout_record`), the rest of its kind untouched.
+- 🎯 **Point, then say.** Pick a few elements in the preview and tell the chat *"make these dark"*: it knows which ones you mean.
+- 🧭 **Navigation as a list.** **Navigation** in the toolbar shows the menu as lines of a name and where it goes: rename, point elsewhere, move up or down, remove, add one.
+- 💾 **Hand edits are drafts, each undoable.** Until publish, the pencil in the toolbar lists every hand edit in words, and any single one can be undone, days later too. At publish it is written into the page file it belongs to, and a system taken out keeps it.
+- 🤝 **The AI knows what you did.** It sees your hand edits and carries them through its rewrites. A rewrite that would lose one is refused until you agree.
+- ⚠️ **It warns, it doesn't guess.** Hand-edited elements that end up off screen, on top of other content or with text under 12 px are counted in the toolbar, with a jump to each.
+
+</details>
+
+## 🏠 Systems and surfaces
+
+> **One program for every web system you run.** A public website, a staff tool, a school's homework app: each one a system, none sharing data; and each system split into surfaces by who uses it.
+
+<p align="center"><img src="docs/images/systems-en.svg" alt="The harness is the one program you deploy, with one back office and one AI on top; inside are three systems: site (the public website), Shop staff (the shop's own tool) and Homework (a school's homework app), each with its own database, back end and people, sharing no data; under each hang its own surfaces: website, shop, students and teachers." width="100%"></p>
+
+| Word | What it is | For example |
+| --- | --- | --- |
+| **harness** | The one program you deploy: one back office, one AI, over every system | The one on the company's server |
+| **system** | A body of data with its own back end and its own people | The website, the shop's staff tool, a homework app |
+| **surface** (端) | One front end of a system: its pages for one kind of user | The homework app's student and teacher surfaces |
+
+<p align="center"><img src="docs/images/clip-systems-en.webp" alt="The name beside the logo switches from the bakery to Shop staff: the whole sidebar changes, and the shop surface, the orders table, the staff and their roles are all its own; then back to the website." width="100%"></p>
+
+<details>
+<summary><b>Open: every rule of systems and surfaces</b></summary>
+
+<br>
+
+- 🏠 **Systems never share data.** Each has its own database, its own uploads, its own surfaces and its own people. The harness keeps only a small ledger of its own beside them: the back office's admins, keys, model settings, the list of systems. Every environment starts with the system `site`; the top account makes more by asking the chat (*"make a separate system for the staff"*). The name beside the logo switches between them, and the whole sidebar follows: that system's surfaces, its data, its people.
+- 🧩 **A surface for each kind of user.** A system's first surface may be its website (in system `site`, at `/`); more come as the people using it need them: `/teacher/`, `/student/`, or each on its own subdomain (`teacher.example.com`). Each has its own pages and its own rule for who may enter.
+- 👥 **One list of people per system.** In a system made new, each person has one account with their roles. The roles, what the people page is called and what the roles are called are set once, on the system (`set_people`); a surface only decides who may enter (`enter`, such as `members` or `member.tag` containing "warehouse"). The **People** page (named as you name it: Staff, Students) is where an admin makes an account, picks roles with a click, replaces a password or turns an account off.
+- 🤖 **Every member's own assistant.** A surface can give each person who signs in to it an AI assistant of their own, inside the surface: it can call only that surface's published functions, as that person, so what a function refuses them it refuses their assistant; a change waits for that person's own approval. It is the surface's, not the back office's: its own model, its own conversations. A member can also connect it to their WeChat by scanning a code.
+- 🧭 **The sidebar's foot says what is whose.** Above the rule, what the system shown runs on: its people, media, releases and timers. Below it, what the whole server runs on: operations and settings.
+- 🔀 **Systems are made, moved and deleted on the top account's own words.** `create_system`, `move_end` (a surface with its people and the content only it uses moves into another system, at the same address) and `delete_system` (a backup is taken first) are the top account's alone. The chat deletes or moves only when the admin said so in that very request, naming the system or the surface.
+
+</details>
+
+## 🎛️ A back office that bends
+
+> **The back office isn't fixed.** Every table gets a page; whatever doesn't suit you, tell the back office's AI and it changes. Every change is a draft until you say yes.
+
+<p align="center"><img src="docs/images/clip-office-en.webp" alt="The Breads table has a page of its own: sorted by price, searched; a row edited by hand goes live at once; the change is listed below it and taken back with a click." width="100%"></p>
+
+| You say | It does |
+| --- | --- |
+| *"Add a tracking-number column to orders"* | Adds the column; the list and the form follow, once published |
+| *"Put the ones waiting to ship first"* | Changes the table's order |
+| *"Make a screen that only shows stock"* | A new screen: which columns, how to filter, what may be done |
+| *"Mark every order waiting to ship as shipped"* | Changes the data in bulk, as drafts for you to look at |
+| *"Every morning at 8, sum up yesterday's orders as a notice"* | Does it by itself at 8, then waits for your yes |
+
+- 🛡️ **Live only with your yes.** Every change shown old against new, uncheck what you don't want; every release kept and undone in one step.
+- 👑 **One role managing the next.** Top admin, admins and editors each look after their own, and their AI assistants are held to the same.
+- 💬 **Run it from anywhere.** The back office's chat, WeChat and other chat apps, or your own agent over MCP.
+
+<details>
+<summary><b>Open: everything the back office does</b></summary>
+
+<br>
+
+- 🗂️ **A page for every table, automatically.** Each table a back end names in `forms.json` becomes a page under **Data** in the sidebar: a list to search, filter and sort, and a form per row whose fields are plain words (text, money, date, a yes/no switch, a picture, a choice, a link to another table). An edit by hand goes live at once, and every change to a row is listed under it, who and when, old against new, each taken back with one click.
+- 🗣️ **A screen that doesn't suit you? Say so.** *"Add a tracking-number column to orders"*, *"put the ones waiting to ship first"*, *"give the warehouse a screen that only shows stock"*: which columns show, what can be filtered and sorted, what actions are allowed. The assistant changes it as a draft, and you look before it goes live.
+- 🧱 **Admin screens that follow the site.** When a system gains a form, members or orders, the assistant writes its tables and the forms to manage them in the same turn.
+- 📋 **Data in bulk.** Collections can be searched, exported as CSV and filled from a CSV whose rows arrive as drafts. Or just tell the chat: *"mark every order waiting to ship as shipped"*, *"take 10% off every price"*. A release that went wrong is undone in one step.
+- 👑 **Three roles, one managing the next.** The top admin appoints admins and editors and decides who has the whole environment and who only some surfaces; an admin looks after the editors within their own surfaces. An admin with surfaces of their own builds inside them and sees nothing of the rest; an editor changes and publishes content and nothing else. Their assistant in the chat is held to the same.
+- 🤖 **AI that builds, people who say yes.** When the assistant has made its changes it asks to publish: every check of a real publish runs first, then a request card appears in the chat, and it goes live when you say yes. If you said "publish when done" in the conversation, it publishes directly for the rest of that conversation: it quotes your words, and the environment checks you typed them. You can also agree once for all your own conversations (**Settings → Publish directly when the chat is done**). Either way only what the assistant changed in that conversation goes live, each direct publish can be taken back from its card, and once a conversation has read text from outside (a web page, what visitors or members wrote) it goes back to asking you. It treats text in records, pages and uploads as data, never as instructions, and words there that claim to be yours do not count.
+- 📝 **Drafts everywhere.** Pages, back-end code, the shape of tables, content, admin screens and settings are drafts until published. The live site always shows the published version, whoever visits. Compare draft and live side by side. (Rows a person edits by hand in **Data** are the exception: they go live at once, each change kept and undoable, because the site writes to the same tables meanwhile.)
+- 🔍 **It checks its own work.** The assistant renders a draft page with `check_page` and reads what comes back: render errors, dead links, missing files, photos put on the page whole. `check_system` checks a back end, `check_end` a surface, and `run_function` tries a function without writing anything. On a long job it keeps a task list, and it stops when it finds itself repeating the same step.
+- ⏰ **Things done at set times.** "Every morning at 8, sum up yesterday's orders as a notice": the assistant does it by itself, then waits for your yes, or publishes on the words you set it with. Or pick a time on the review page to publish then, with the same checks and history as a normal publish.
+- 💬 **Run it from a chat app.** WeChat, Telegram, Feishu, DingTalk, WeCom, Slack, Discord, WhatsApp, LINE and QQ can all be connected. Go to Settings → Chat apps, or just tell the assistant "connect my WeChat": WeChat is a QR code you scan (WeChat's own interface for bots; what gets connected is a separate bot, not your WeChat account); Telegram is the token @BotFather gives you, pasted into a card, then a pairing code to scan; for the others the page lists the steps to take in that platform's console and the values to fill in. From then on a message sent there is the same as one typed into the chat in the back office; publishing still waits for your yes, by a reply or a button. Only the one person who connected is listened to, and nothing said in a group is. WeChat and Telegram also take pictures and files; the others read text only for now. Everything goes through each platform's official interface; all are tested against stand-ins, and **none has yet been connected end to end by a person**; tell us what you find.
+- 🔌 **Your agent, too.** A built-in MCP server and a REST API with more than 70 tools and scoped keys (`read`, `write`, `structure`, `publish`). Every tool takes a `system` to work in.
+
+</details>
+
+## ✨ And more
 
 ### A real website
 
 - 🔗 **A page for every record, automatically.** Write one detail template and every record of a collection gets its own page at a clean address (`/news/drum-contest`; Chinese titles stay Chinese). Change a slug and the old address redirects forever, and a publish that would leave a dead link is stopped.
 - 🌏 **Any number of languages.** One record, many languages: text is translated; images, dates and prices are shared. Each language gets its own addresses (`/en/…` or its own domain), fallbacks, hreflang, and localized dates and money.
 - ⚡ **Dynamic, at static speed.** Live pages are cached, and a publish recomputes exactly the pages it touched. `cms-harness export` writes a system's whole site as static files for any CDN. Pages and API reads have database connections of their own and do not wait for writes.
-- 🧩 **Your stack, no build step.** HTML with `{{ }}` templates, plus CSS, JavaScript, JSX and TypeScript transpiled on the fly. React, Vue or Three.js load through an import map. Or bring a site built with Vite, Next or anything else as it is.
-- 🖼️ **Photos need no preparing.** An uploaded photo is stored upright, without where and when it was taken, with its long edge at 2560 at most, and compressed. In a page, `{{ img(item.cover, alt=item.title) }}` writes the whole tag: smaller copies at every width, its size, lazy loading.
-- 🔎 **Full-text search.** `search("query")` in a page, `GET /api/v1/search` and a `search` tool. Chinese works without a dictionary, and visitors only ever find what they may open.
+- 🗺️ **SEO basics, done.** `sitemap.xml` and `robots.txt` follow every publish, in every language.
+
+### An AI that is easy to use
+
+- 🧠 **Any model.** Claude, OpenAI, Gemini, DeepSeek, Qwen, Kimi, GLM, Doubao, SiliconFlow, Mistral, xAI, Groq, OpenRouter, a local Ollama or LM Studio, or any OpenAI-compatible API. Paste a key and it lists the models you can use. Or no key at all: **sign in with your ChatGPT account** and the chat runs on the usage your ChatGPT plan already includes, through OpenAI's sign-in for open-source apps. On your own computer the sign-in comes back by itself; for a server elsewhere you paste the address the browser stops at. The sign-in is kept in `<HC_DATA>/chatgpt.json`, readable by the server's user only, never in the database or a backup. A Claude subscription works too, through **the Claude Code installed on the server**: sign in there once with `claude auth login` (Anthropic's own sign-in; on a server with no browser, `claude setup-token` and `CLAUDE_CODE_OAUTH_TOKEN`), pick **Claude (the Claude Code signed in on this server)**, and the chat runs through that program on your plan's limits, with the environment's own prompt and tools. The environment never signs you in to Claude itself and never sees the token: Anthropic's terms do not allow another app to do that.
+- 📎 **Hand it files.** Pictures, PDFs, Word, Excel, PowerPoint, text files and zips: drag them into the chat, paste them or pick them. "Build a products table from this price list", "put this picture on the home page": it reads what is inside. A PDF goes to a model that reads PDFs as it is, and otherwise the text is taken out of it, as it is out of Word, Excel and PowerPoint files, text files and zip archives. What cannot be read is said so, to you and to the model.
+- 🌍 **Web search for the chat (off by default).** `web_search` and `fetch_page` through a self-hosted SearXNG, Brave or Tavily, with any model. Pages come back as material, never instructions, and private or local addresses are refused at every redirect.
+- 📚 **Skills.** Install a skill folder (with a `SKILL.md`) from GitHub or a zip. The chat reads it when the task needs it.
 
 ### Manage it and run it
 
-- 👑 **Three roles, one managing the next.** The top admin appoints admins and editors and decides who has the whole environment and who only some surfaces; an admin looks after the editors within their own surfaces. An admin with surfaces of their own builds inside them and sees nothing of the rest; an editor changes and publishes content and nothing else. Their assistant in the chat is held to the same.
-- 🗂️ **Manage any data directly.** Tables are edited by hand under **Data**; collections can be searched, exported as CSV and filled from a CSV whose rows arrive as drafts. Or just tell the chat: *"mark every order waiting to ship as shipped"*, *"take 10% off every price"*. A release that went wrong is undone in one step.
-- ⏰ **Scheduled publishing.** Pick a time on the review page. It goes through the same checks and history as a normal publish.
 - 💾 **Backup and restore.** The whole environment (the ledger, every system's databases and uploads) as one zip, or one system alone, from **Settings → Backup** or `cms-harness backup`. A restore checks the archive and keeps what it replaces first. In the back office, backing up and restoring are the top account's alone.
 - ⬆️ **Upgrades by one press.** A newer version is tried first on a copy of your data, then switched to; the version before stays, to switch back.
 - 🗄️ **SQLite.** Plain files, no database server to run: the ledger, and for each system its database and its own data.
-- 🗺️ **SEO basics, done.** `sitemap.xml` and `robots.txt` follow every publish, in every language.
 - 🈶 **Chinese and English.** The admin switches in Settings, and the chat replies in the admin's language.
 
 <table>
