@@ -187,7 +187,6 @@ pub fn router(app: Shared) -> Router {
         .route(crate::assistant::API, get(assistant::state))
         .route("/api/v1/assistant/say", post(assistant::say).layer(DefaultBodyLimit::max(crate::attach::BODY_LIMIT)))
         .route("/api/v1/assistant/events", get(assistant::events))
-        .route("/api/v1/assistant/weixin", get(assistant::weixin_state).post(assistant::weixin_start).delete(assistant::weixin_end))
         .route("/api/v1/assistant/{what}/{id}", post(assistant::decide))
         .route("/api/v1/assistant/{what}", post(assistant::act))
         .fallback(site::serve)

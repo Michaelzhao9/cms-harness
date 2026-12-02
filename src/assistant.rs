@@ -6,17 +6,17 @@
 //! person, it refuses their assistant. The gate: a read runs at once, as a trial that keeps nothing it writes
 //! (`calls::rehearse_as`); a change is never run by the model. The kernel tries it out the same way, parks it
 //! as the conversation's pending action,
-//! and only a request with that member's own session (`approve`), or a reply from their own paired WeChat
-//! account (`weixin`), runs it, once. Nothing the model writes is read as an approval, and nothing in a file is.
+//! and only a request with that member's own session (`approve`), or a function of the 端 acting for them
+//! (`relay`: the 端's own chat app, its own code), runs it, once. Nothing the model writes is read as an approval,
+//! and nothing in a file is.
 //!
 //! This is the back office's assistant's sibling, not its child (`chat`): the same model clients, the same reading
-//! of attached files, the same WeChat protocol, and no state or rights in common. Its settings are one row for
+//! of attached files, and no state or rights in common. Its settings are one row for
 //! each surface (the model's address, key and name); its conversations are its own, in memory.
 // ponytail: a restart forgets conversations and pending actions. Nothing half done is lost (a pending action has
 // done nothing yet); keep them in the database when that hurts.
 
 pub mod tools;
-pub mod weixin;
 
 use crate::chat::{Attached, Attachment};
 use crate::db::{self, Connection, OptionalExtension};
@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS surface_assistants(surface TEXT PRIMARY KEY, base_url TEXT NOT NULL, model TEXT NOT NULL,
   api_key_sealed TEXT, updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+-- Members' own WeChat as the kernel once kept it: nothing reads it now (a 端 keeps its own, `relay`).
 CREATE TABLE IF NOT EXISTS member_connections(id INTEGER PRIMARY KEY AUTOINCREMENT,
   member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE, surface TEXT NOT NULL,
   peer TEXT NOT NULL DEFAULT '', sealed TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'on', note TEXT NOT NULL DEFAULT '',
@@ -96,17 +97,6 @@ pub fn saved(conn: &Connection, surface: &str) -> Option<llm::Settings> {
     .optional()
     .ok()
     .flatten()
-}
-
-/// The 端 whose assistant a member's own chat app talks to. Their account names the 端 it was made for, the
-/// empty name in a system with one list of people (`ends::people`), while assistants are set per 端: a message from
-/// their WeChat comes through no page, so there it is for the 端 of the system that has an assistant (the first by
-/// name). Anywhere else, or when their own has one, their own.
-pub fn assistant_surface(conn: &Connection, surface: &str) -> String {
-    if !surface.is_empty() || on(conn, surface) || crate::ends::people(conn).is_none() {
-        return surface.to_string();
-    }
-    conn.query_row("SELECT surface FROM surface_assistants ORDER BY surface LIMIT 1", [], |r| r.get(0)).unwrap_or_else(|_| surface.to_string())
 }
 
 /// Whether the surface has an assistant: filled in means on.
@@ -247,8 +237,6 @@ pub struct Store {
     changed: tokio::sync::Notify,
     /// When each member's turns of the last hour began.
     turns: Mutex<HashMap<i64, VecDeque<Instant>>>,
-    /// The workers waiting for members' WeChat messages, by system and connection (`weixin`).
-    pub(crate) workers: Mutex<HashMap<(String, i64), tokio::task::AbortHandle>>,
     /// A model that answers for every surface in place of the one its settings name.
     stand_in: RwLock<Option<Arc<dyn Model>>>,
 }

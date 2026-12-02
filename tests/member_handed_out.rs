@@ -291,11 +291,10 @@ async fn guesses_at_a_plain_account_name_are_counted_like_any_login() {
     publish_all(&app);
     ok(&app, &editor(), "create_member", json!({"email": "laoli", "password": "abc123", "note": "x"}));
     // A name with no @ in it, and a name nobody has: neither is answered without being counted.
-    for _ in 0..3 {
+    for _ in 0..5 {
         assert_eq!(login(&app, "laoli", "abc124").await, StatusCode::UNAUTHORIZED);
-    }
-    for _ in 0..2 {
         assert_eq!(login(&app, "nobody-here", "abc123").await, StatusCode::UNAUTHORIZED);
     }
-    assert_eq!(login(&app, "laoli", "abc123").await, StatusCode::TOO_MANY_REQUESTS, "five wrong from one address: even the right password waits");
+    assert_eq!(login(&app, "laoli", "abc123").await, StatusCode::TOO_MANY_REQUESTS, "five wrong for the name from one address: even the right password waits");
+    assert_eq!(login(&app, "nobody-here", "abc123").await, StatusCode::TOO_MANY_REQUESTS, "a name nobody has is counted the same");
 }

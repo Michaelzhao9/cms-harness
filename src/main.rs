@@ -492,7 +492,6 @@ fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection,
         // Releases: the download sources are asked once a day which one is the newest.
         tokio::spawn(cms_harness::release::run(app.clone()));
         cms_harness::channels::link::start_all(&app);
-        cms_harness::assistant::weixin::start_all(&app);
         let tls = match cms_harness::tls::Settings::from_env() {
             Ok(t) => t,
             Err(e) => {

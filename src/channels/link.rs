@@ -30,14 +30,11 @@ const HINT_EVERY: Duration = Duration::from_secs(60 * 60);
 /// Messages already handled, by the service's id for them: WeChat sends some twice.
 const REMEMBERED: usize = 200;
 
-/// Whose a WeChat sign-in is, and the connection it ends in: an admin's, to the back office's assistant; or a
-/// member's, to their own surface's (`assistant::weixin`). The two are kept apart: different tables, different
-/// conversations, different rights.
+/// Whose a WeChat sign-in is, and the connection it ends in: an admin's, to the back office's assistant. (A
+/// member's own chat app is their 端's business, written in its own files: `relay`.)
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Owner {
     Admin(i64),
-    /// A member of system `.0`.
-    Member(String, i64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -576,9 +573,8 @@ pub(super) fn failed_call(app: &Shared, id: i64, kind: Kind, fault: &Fault) -> b
     }
 }
 
-/// What the WeChat worker asks of whoever its connection belongs to: an admin (`OfAdmin`), or a member of a
-/// surface (`assistant::weixin`). The worker speaks the protocol; this says what a message becomes and where the
-/// connection is kept.
+/// What the WeChat worker asks of whoever its connection belongs to (`OfAdmin`). The worker speaks the protocol;
+/// this says what a message becomes and where the connection is kept.
 pub(crate) trait Wire: Clone + Send + Sync + 'static {
     /// A turn a message started, still running.
     type Turn: Send + 'static;

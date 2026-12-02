@@ -1,7 +1,5 @@
 //! WeChat sign-ins under way: the QR code to scan, where the scan stands, and the connection kept at the end.
 //! One per admin of an environment (the newest replaces the last); the Settings page and the chat both show it.
-//! A member of a surface signs in the same way for their own assistant (`Owner::Member`): the surface's page
-//! shows it, and the connection kept at the end is that member's (`assistant::weixin`).
 
 use super::link::{self, Kind, Owner};
 use super::weixin;
@@ -53,10 +51,7 @@ fn set(p: &Mutex<Pending>, stage: &'static str, note: &str) {
 pub async fn begin(app: &Shared, admin: Owner) -> Result<(), String> {
     let login = weixin::Login::start().await?;
     let svg = super::qr_svg(&login.show)?;
-    let stamp = match &admin {
-        Owner::Admin(_) => stamp(&app.ledger().read(), &admin),
-        Owner::Member(sys, _) => stamp(&app.system(sys).ok_or("这个系统已经不在了。")?.read(), &admin),
-    };
+    let stamp = stamp(&app.ledger().read(), &admin);
     let p = Arc::new(Mutex::new(Pending { show: login.show.clone(), svg, stage: "wait", note: String::new(), pin: None, rev: 1, began: Instant::now() }));
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(who(app, &admin), p.clone());
     tokio::spawn(follow(app.clone(), admin, p, login, stamp));
@@ -67,12 +62,9 @@ pub async fn begin(app: &Shared, admin: Owner) -> Result<(), String> {
 /// is gone as well once they are turned off.
 pub(crate) fn stamp(conn: &crate::db::Connection, owner: &Owner) -> Option<String> {
     use crate::db::OptionalExtension;
-    // `conn` is the ledger for an admin, the member's system for a member.
-    let (sql, id) = match owner {
-        Owner::Admin(id) => ("SELECT password_hash FROM admins WHERE id = ?1", *id),
-        Owner::Member(_, id) => ("SELECT password_hash FROM members WHERE id = ?1 AND status = 'active'", *id),
-    };
-    conn.query_row(sql, [id], |r| r.get(0)).optional().ok().flatten()
+    // `conn` is the ledger.
+    let Owner::Admin(id) = owner;
+    conn.query_row("SELECT password_hash FROM admins WHERE id = ?1", [id], |r| r.get(0)).optional().ok().flatten()
 }
 
 /// The admin's sign-in as a page shows it: the drawn code, the stage and what went wrong.
@@ -149,27 +141,16 @@ async fn follow(app: Shared, admin: Owner, p: Arc<Mutex<Pending>>, mut login: we
                 let made = tokio::task::spawn_blocking(move || {
                     let changed = |conn: &crate::db::Connection| began_as.is_none() || stamp(conn, &owner) != began_as;
                     let refused = "这个账号的密码在扫码期间改过了，或者账号已经不在了，所以没有连接。请重新点一次「连接微信」。".to_string();
-                    // Checked and kept on the one writer: of the account's own database, the ledger's for an admin.
-                    match &owner {
-                        Owner::Admin(id) => {
-                            let ledger = a.ledger().conn();
-                            if changed(&ledger) { Err(refused) } else { link::create(&ledger, Kind::Weixin, *id, &peer, &secret) }
-                        }
-                        Owner::Member(sys, id) => {
-                            let Some(sys) = a.system(sys) else { return Err(refused) };
-                            let conn = sys.conn();
-                            if changed(&conn) { Err(refused) } else { crate::assistant::weixin::keep(&a, &sys.name, &conn, *id, &peer, secret) }
-                        }
-                    }
+                    // Checked and kept on the one writer: the ledger's.
+                    let Owner::Admin(id) = &owner;
+                    let ledger = a.ledger().conn();
+                    if changed(&ledger) { Err(refused) } else { link::create(&ledger, Kind::Weixin, *id, &peer, &secret) }
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
                 return match made {
                     Ok(id) => {
-                        match &admin {
-                            Owner::Admin(_) => link::start(&app, id),
-                            Owner::Member(sys, _) => crate::assistant::weixin::start(&app, sys, id),
-                        }
+                        link::start(&app, id);
                         set(&p, "done", "");
                     }
                     Err(e) => set(&p, "failed", &e),
