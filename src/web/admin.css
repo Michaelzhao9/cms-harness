@@ -1556,7 +1556,7 @@ html:not(.js) .js-only.copy { display: none; }
 .stage.insp-open .navigator { margin-right: 264px; }
 .stage.insp-open .cbar { max-width: calc(100% - 280px); }
 /* With the panel open, what the panel has is not said twice in the bar: it stays one line. */
-.stage.insp-open .cbar :is([data-c-align], .cb.size, .cb.size + .cb-sep) { display: none; }
+.stage.insp-open .cbar :is([data-c-align], .cb.size, .cb.size + .cb-sep, [data-c-toggle], [data-c-toggle] + .cb-sep) { display: none; }
 .ctx:focus { outline: 0; }
 body:has(.stage.insp-open) .pen { right: 288px; }
 body.chat-mini:has(.stage.insp-open) .pen { right: 356px; }
@@ -1736,3 +1736,13 @@ html:not(.js) .dropzone input[type=file] { margin-top: 8px; font-size: 13px; }
 @media (prefers-reduced-motion: reduce) { .grid figure:hover :is(img, .pdf), .upload.over .dropzone { transform: none; } }
 /* What a hand edit was is read whole: a long piece of the page's text goes on to the next line, never under the button beside it. */
 .hand-what { white-space: normal; }
+/* A phone or a tablet is shown as one: a screen with round corners standing on the desk, not a column of page. */
+.stage:not(.v-split):is(.w-tablet, .w-mobile) .frame { padding: 20px 16px; }
+.stage:not(.v-split).w-mobile .preview { border-radius: 30px; box-shadow: 0 0 0 1px rgba(0, 0, 0, .1), 0 0 0 7px #fff, 0 0 0 8px rgba(0, 0, 0, .09), 0 28px 60px -24px rgba(16, 16, 24, .4); }
+.stage:not(.v-split).w-tablet .preview { border-radius: 20px; box-shadow: 0 0 0 1px rgba(0, 0, 0, .1), 0 0 0 7px #fff, 0 0 0 8px rgba(0, 0, 0, .09), 0 28px 60px -24px rgba(16, 16, 24, .36); }
+@media (max-width: 760px) { .stage:not(.v-split):is(.w-tablet, .w-mobile) .frame { padding: 12px 10px; } }
+/* In English the names of what a slider sets are longer: they are given the room, and the sliders still line up. */
+:lang(en) .irange span { width: 5.6em; }
+.iseg button :is(i, u, s) { font-size: 13px; }
+.iseg button i { font-family: Georgia, serif; }
+.lib-grid:focus { outline: 0; }

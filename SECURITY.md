@@ -851,3 +851,24 @@ Drafts are rendered only under `/_hc/preview/<token>/…` on the admin's address
 - The workbench frames the preview in a sandbox without `allow-same-origin`. Every preview response also carries a
   `sandbox` CSP, so draft scripts run on an opaque origin and cannot reach the admin, even when the preview is opened in
   its own tab.
+
+## The preview's canvas (hand edits)
+
+What an admin changes by pointing at the page is sent by the admin page, never by the preview:
+- The preview frame only reports (which element was clicked, where a drag ended). It shares its page with the
+  site's own scripts and is trusted with nothing: each edit is a request from the admin page with its CSRF token,
+  from an account that may change pages, and the server checks all of it again. The element must exist in the
+  file's draft, and a tag name sent along must still be the one there.
+- A style is one of a fixed list of properties, each with a fixed range: lengths and angles within bounds, colours as
+  hex, a typeface from a short list of stacks, a shadow from four presets, a gradient made of two to four hex colours
+  and an angle (never a `url()`), a filter made of named functions with numbers in range. Nothing else reaches the
+  page's stylesheet, in the preview or once published.
+- What the pen adds is fixed markup, one piece per kind. The exception is the code tool: markup written by the
+  admin goes into the page's file as it was written. That is the writing of a site file, so it needs the same right
+  (an editor, who writes content only, is refused), it is kept as a draft, and it is checked with the page when the
+  page is published. It is never offered inside a record's rich text, which is cleaned as any rich text is.
+- A picture put on a page is one of this system's own stored uploads: one sent now (checked by its content and
+  stored as every upload is) or one already in the library, named by its address and looked up there. Cropping and
+  adjusting happen in the admin's browser; the result is sent as a new upload and checked like any other.
+- An image's description is plain text, escaped, with no template marks. An image or a link whose address comes
+  from data is not changed from the canvas.

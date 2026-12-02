@@ -1069,7 +1069,10 @@ pub fn embed(markup: &str) -> Result<String, String> {
     }
     let all = tags(markup);
     let whole = all.first().filter(|t| t.start == 0 && !UNMARKED.contains(&t.name.as_str())).and_then(|t| element_range(markup, t)).is_some_and(|(_, end)| end == markup.len());
-    Ok(if whole { markup.to_string() } else { format!("<div>{markup}</div>") })
+    // What was pasted is markup, not template code: a pair of characters that would open one of the template's
+    // marks (two braces in a script, say) is split, which changes nothing a browser reads.
+    let markup = inert(markup);
+    Ok(if whole { markup } else { format!("<div>{markup}</div>") })
 }
 
 /// The look an element starts with: properties and their values.
@@ -1124,6 +1127,17 @@ pub fn image_element(url: &str) -> Result<String, String> {
     Ok(format!("<img src=\"{}\" alt=\"\" style=\"width:240px;height:auto\">", upload_url(url)?))
 }
 
+/// Whether a template expression is one address written out, with or without filters (`{{ '/uploads/a.png'|thumb(640) }}`):
+/// the same picture wherever the template is drawn.
+fn written_address(value: &str) -> bool {
+    let Some(inner) = value.trim().strip_prefix("{{").and_then(|v| v.strip_suffix("}}")) else { return false };
+    let inner = inner.trim();
+    let Some(quote) = inner.chars().next().filter(|c| *c == '\'' || *c == '"') else { return false };
+    let Some(end) = inner[1..].find(quote) else { return false };
+    let rest = inner[end + 2..].trim();
+    !inner[1..=end].contains(['{', '}']) && (rest.is_empty() || rest.starts_with('|')) && !rest.contains(['{', '}'])
+}
+
 /// Points the `<img>` at position `n` to the uploaded file `url` (dropping its `srcset`, which would win).
 pub fn replace_image(src: &str, n: usize, url: &str) -> Result<String, String> {
     let url = upload_url(url)?;
@@ -1134,7 +1148,7 @@ pub fn replace_image(src: &str, n: usize, url: &str) -> Result<String, String> {
     }
     // One written in the file is one picture. One that comes from data is a different picture for every record:
     // it is changed where it is kept.
-    if attrs(src, tag).iter().any(|a| a.name == "src" && a.value.contains(['{', '}'])) {
+    if attrs(src, tag).iter().any(|a| a.name == "src" && a.value.contains(['{', '}']) && !written_address(&a.value)) {
         return Err("这张图片来自数据（每条内容各有一张），不能在画板上直接换：到那条内容里换它的图片，或者在对话里说。".into());
     }
     // The tag rewritten without its src and srcset attributes (each with the space before it).
@@ -1850,7 +1864,7 @@ mod tests {
         assert_eq!(n, 4);
         assert_eq!(tags(&out)[n - 1].name, "div");
         let (out, n) = add(src, 4, "text", false).unwrap();
-        assert!(out.ends_with("<p>乙</p><p style=\"margin:0\">双击改文字</p></body>"), "{out}");
+        assert!(out.ends_with("<p>乙</p><p style=\"margin:0;width:fit-content\">双击改文字</p></body>"), "{out}");
         assert_eq!(n, 5);
         assert!(add(src, 2, "script", false).is_err());
         // A page that only fills a layout's block: after the clicked element.
@@ -1905,9 +1919,14 @@ mod tests {
 
     #[test]
     fn images_are_uploads_only() {
-        let src = "<div><img class=\"a\" srcset='x 1x, y 2x' src=\"{{ item.cover }}\" alt=\"封面\"><p>x</p></div>";
+        let src = "<div><img class=\"a\" srcset='x 1x, y 2x' src=\"{{ '/uploads/old.png'|thumb(640) }}\" alt=\"封面\"><p>x</p></div>";
         let out = replace_image(src, 2, "/uploads/2026/a-b_c.webp").unwrap();
         assert_eq!(out, "<div><img src=\"/uploads/2026/a-b_c.webp\" class=\"a\" alt=\"封面\"><p>x</p></div>");
+        // Another system's uploads are under its name.
+        assert!(replace_image(src, 2, "/uploads/~shop/a.png").is_ok());
+        // A picture each record brings its own of is not made one picture for all of them.
+        let each = src.replace("{{ '/uploads/old.png'|thumb(640) }}", "{{ item.cover }}");
+        assert!(replace_image(&each, 2, "/uploads/a.png").is_err());
         assert!(replace_image(src, 3, "/uploads/a.png").is_err());
         assert!(replace_image(src, 2, "https://evil.example/a.png").is_err());
         assert!(replace_image(src, 2, "/uploads/a\" onerror=\"x").is_err());

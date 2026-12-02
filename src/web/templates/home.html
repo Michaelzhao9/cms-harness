@@ -211,6 +211,11 @@
 <label class="inum"><span>{{ "行高"|t }}</span><input type="number" min="0.5" max="4" step="0.05" data-i-num="line-height" data-unit="" data-ratio="fontSize"></label>
 <label class="inum"><span>{{ "字距"|t }}</span><input type="number" min="-0.2" max="1" step="0.01" data-i-num="letter-spacing" data-unit="em" data-ratio="fontSize"></label>
 </div>
+<div class="ir iseg" role="group" aria-label="{{ '斜体和下划线'|t }}">
+<button type="button" aria-label="{{ '斜体'|t }}" data-i-set="font-style" data-v="italic" data-off="normal"><i>I</i></button>
+<button type="button" aria-label="{{ '下划线'|t }}" data-i-set="text-decoration-line" data-v="underline" data-off="none"><u>U</u></button>
+<button type="button" aria-label="{{ '删除线'|t }}" data-i-set="text-decoration-line" data-v="line-through" data-off="none"><s>S</s></button>
+</div>
 <div class="ir iseg" role="group" aria-label="{{ '对齐方式'|t }}">
 <button type="button" aria-label="{{ '左对齐'|t }}" data-i-set="text-align" data-v="left">{{ i.icon("text-align-left", 15) }}</button>
 <button type="button" aria-label="{{ '居中'|t }}" data-i-set="text-align" data-v="center">{{ i.icon("text-align-center", 15) }}</button>
@@ -347,13 +352,13 @@
 </div>
 <dialog class="dlg lib" aria-labelledby="lib-title" data-lib>
 <header><h2 id="lib-title">{{ "素材库"|t }}</h2><label class="btn2 sm">{{ i.icon("upload-simple", 14) }}{{ "上传新的"|t }}<input type="file" accept="image/*" class="sr" data-lib-file></label><button type="button" class="ib xs" aria-label="{{ '关闭'|t }}" data-close>{{ i.icon("x", 13) }}</button></header>
-<div class="lib-grid" data-lib-grid></div>
+<div class="lib-grid" tabindex="-1" autofocus data-lib-grid></div>
 <p class="lib-empty" data-lib-empty hidden>{{ "素材库里还没有图片。上传一张，或者把图片直接拖到页面上。"|t }}</p>
 </dialog>
 <dialog class="dlg embed" aria-labelledby="embed-title" data-embed>
 <header><h2 id="embed-title">{{ "放一段代码"|t }}</h2><button type="button" class="ib xs" aria-label="{{ '关闭'|t }}" data-close>{{ i.icon("x", 13) }}</button></header>
 <p class="dlg-hint">{{ "视频、地图、表单这些网站给的嵌入代码，或者自己写的 HTML、SVG。它会原样放进页面，和页面一起发布时检查。"|t }}</p>
-<textarea class="in mono" rows="8" maxlength="20000" spellcheck="false" placeholder="&lt;iframe src=&quot;…&quot;&gt;&lt;/iframe&gt;" data-embed-text></textarea>
+<textarea class="in mono" rows="8" maxlength="20000" spellcheck="false" placeholder="&lt;iframe src=&quot;…&quot;&gt;&lt;/iframe&gt;" autofocus data-embed-text></textarea>
 <footer><button type="button" class="btn2" data-close>{{ "取消"|t }}</button><button type="button" class="btn" data-embed-ok>{{ "到页面上点一下放下"|t }}</button></footer>
 </dialog>
 <dialog class="dlg imged" aria-labelledby="imged-title" data-imged>
@@ -379,7 +384,7 @@
 <label class="irange"><span>{{ "对比"|t }}</span><input type="range" min="0.5" max="1.5" step="0.02" value="1" data-adjust="contrast"></label>
 <label class="irange"><span>{{ "饱和"|t }}</span><input type="range" min="0" max="2" step="0.02" value="1" data-adjust="saturate"></label>
 </div>
-<footer><span class="imged-size" data-imged-size></span><button type="button" class="btn2" data-imged-reset>{{ "还原"|t }}</button><button type="button" class="btn2" data-close>{{ "取消"|t }}</button><button type="button" class="btn" data-imged-ok>{{ "用这张"|t }}</button></footer>
+<footer><span class="imged-size" data-imged-size></span><button type="button" class="btn2" data-imged-reset>{{ "还原"|t }}</button><button type="button" class="btn2" data-close>{{ "取消"|t }}</button><button type="button" class="btn" autofocus data-imged-ok>{{ "用这张"|t }}</button></footer>
 </dialog>
 {%- endif %}
 {% if published %}<div class="pubbed" role="status" data-published>{{ i.icon("check", 14) }}{{ "已发布，线上已经是最新的"|t }}<a href="{{ links.live|safe }}">{{ "看线上"|t }}</a></div>{% endif %}

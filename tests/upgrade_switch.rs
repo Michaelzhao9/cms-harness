@@ -47,7 +47,9 @@ impl Site {
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(data.join("versions")).unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let client = reqwest::Client::builder().user_agent(AGENT).redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(30)).build().unwrap();
+        // No connection is kept for the next request: the program under test is stopped and started again, and a
+        // request sent down a connection the old process just closed fails without ever reaching the new one.
+        let client = reqwest::Client::builder().user_agent(AGENT).redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(30)).pool_max_idle_per_host(0).build().unwrap();
         Site { data, origin: format!("http://127.0.0.1:{port}"), port, env: env.to_vec(), client, session: Default::default(), key: Default::default() }
     }
 

@@ -2026,6 +2026,8 @@ function fillInsp() {
     'text-align': s.textAlign === 'start' ? 'left' : s.textAlign === 'end' ? 'right' : s.textAlign,
     'border-style': ['dashed', 'dotted'].includes(s.borderTopStyle) ? s.borderTopStyle : '',
     'box-shadow': shadow === 'none' ? 'none' : / 1px 3px/.test(shadow) ? '0 1px 3px rgba(16,16,24,.12)' : / 8px 24px/.test(shadow) ? '0 8px 24px -8px rgba(16,16,24,.25)' : / 24px 48px/.test(shadow) ? '0 24px 48px -16px rgba(16,16,24,.35)' : null,
+    'font-style': s.fontStyle,
+    'text-decoration-line': String(s.textDecorationLine || '').split(' ')[0],
     'object-fit': s.objectFit,
     'object-position': s.objectPosition,
     'aspect-ratio': /^auto/.test(s.aspectRatio || 'auto') ? '' : s.aspectRatio,
@@ -2130,7 +2132,9 @@ if (insp && cbar && frame) {
         if (v && (csel.style.objectFit || 'fill') === 'fill') edits.push({ tier: canvasTier(), prop: 'object-fit', value: 'cover' });
         return canvasStep(csel.src, edits);
       }
-      put(prop, b.getAttribute('aria-pressed') === 'true' && !['text-align', 'box-shadow', 'object-fit', 'border-style'].includes(prop) ? '' : v);
+      // Pressed again, a choice that can be taken back is: slant and underline go back to plain (`data-off`).
+      const on = b.getAttribute('aria-pressed') === 'true';
+      put(prop, on && b.dataset.off ? b.dataset.off : on && !['text-align', 'box-shadow', 'object-fit', 'border-style'].includes(prop) ? '' : v);
     });
   }
   const alt = $('[data-i-alt]', insp);
@@ -2215,7 +2219,14 @@ if (ctx && cbar) {
     }
   });
   document.addEventListener('pointerdown', (e) => { if (!ctx.hidden && !ctx.contains(e.target)) closeCtx(); });
-  window.addEventListener('blur', () => setTimeout(() => { if (document.activeElement === frame) closeCtx(); }, 0));
+  // A press on the page closes it too: the page says so (a right click there gives the page the keyboard, so
+  // where the keyboard is says nothing).
+  window.addEventListener('message', (e) => {
+    if (e.source === frame?.contentWindow && e.data?.type === 'hc:down') {
+      closeCtx();
+      for (const d of $$('details[data-menu][open]')) d.removeAttribute('open');
+    }
+  });
 }
 
 // ---------- sheets: the library of pictures, a piece of code, a picture being cropped ----------

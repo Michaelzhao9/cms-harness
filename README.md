@@ -176,9 +176,9 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
 
 | ✏️ Click anything to restyle it | ↔️ Drag and resize | ✍️ Write in place |
 | --- | --- | --- |
-| Size, weight, colours, alignment, corners, shadow, padding, all in one small bar | Snaps to its neighbours, arrow keys nudge, Cmd/Ctrl+Z undoes | Click twice and type, Enter starts the next paragraph, the words go back into their file |
+| A small bar for what is reached for most, a style panel for all of it: size, spacing, type, gradient, border, shadow, rotation | Snaps to its neighbours, arrow keys nudge, Cmd/Ctrl+Z undoes | Click twice and type, Enter starts the next paragraph, the words go back into their file |
 | **🖌️ A pen to add things** | **📱 Three widths, laid out apart** | **↩️ Every edit undoable** |
-| Text, shapes, buttons, pictures, added where you click | Desktop, tablet, phone: change one and leave the others | Every hand edit listed in words, each undone on its own, days later too |
+| Headings, shapes, cards, pictures, columns, a piece of code: click to place, or drag to size | Desktop, tablet, phone: change one and leave the others | Every hand edit listed in words, each undone on its own, days later too |
 
 **You and the AI, together:** pick a few elements and tell the chat *"make these dark"*: it knows which ones you mean. It keeps your hand edits through its rewrites; a rewrite that would lose one waits for your yes.
 
@@ -187,8 +187,10 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
 
 <br>
 
-- ✏️ **Click anything to change it.** A small bar sets size, weight, colours, alignment, corners, shadow and padding. Drag, resize, copy, delete; elements snap to their neighbours (hold Alt not to), arrow keys nudge, Cmd/Ctrl+Z undoes.
-- 🖌️ **A pen to add things.** Pick text, a shape, a button or an image, and click where it goes.
+- ✏️ **Click anything to change it.** The element under the pointer is outlined; a click selects it, and a small bar sets size, weight, colours, alignment and a few ready-made looks. Drag, resize, copy, delete; elements snap to their neighbours (hold Alt not to), arrow keys nudge, Cmd/Ctrl+Z undoes. A right click opens a menu of everything that can be done with it.
+- 🎛️ **A style panel for all of it.** The sliders button in the bar opens a panel beside the preview: position and size, rotation, opacity, the room in and around the element, typeface and weight, line height and letter spacing, background and gradient, the border's width, style and colour, corners, shadow, blur. Numbers are typed or stepped with the arrow keys. At its top is what the element is inside: one click selects the block around it.
+- 🖌️ **Add anything.** The plus at the bottom right opens what there is to add: a heading, a subheading, text, a quote, a list, a link; a rectangle, a circle, a triangle, a star, a line, a button, a card; a picture uploaded now or taken from the library; a piece of code (the embed code of a video or a map, or HTML and SVG of your own); and a section, two or three columns, a divider, space. Choose one and click the page to place it, or drag to draw it at the size you want; what belongs to the layout goes after the block you click, in the flow of the page.
+- ✂️ **Pictures are worked on where they stand.** Double-click a picture (or right-click it) to crop it: freely or to 1:1, 4:3, 16:9 and the like, turn it, flip it, adjust brightness, contrast and saturation. The result is stored as a new picture in its place; the original stays in the library. The panel also says how a picture fills its box, which part is kept, greyscale and blur, and what it says to someone who cannot see it.
 - 📱 **Desktop, tablet and phone apart.** Any change can be made for one width only, leaving the others as they are.
 - ✍️ **Write in place.** Click a piece of text, click again and type; Enter starts the next paragraph. The words are saved in the file they are written in.
 - 🖼️ **Pictures in place.** Drag or paste a picture into the preview: it is uploaded, put where it was dropped, then moved and sized with the handles. Dropped on a picture, it takes that picture's place.
@@ -414,14 +416,16 @@ A system's back end lives among its site files, under `_server/`, drafted, publi
 <details>
 <summary><b>Editing by hand</b></summary>
 
-In the draft preview, select an element with a click on something that does nothing, a long press or a right-click. The bar above it sets size, weight, slant, underline, colours, alignment, a style preset, corners, shadow and padding, for all widths or only the current one. It also duplicates, deletes, moves the element a layer up or down, and hides it at this width.
+In the draft preview, select an element with a click on something that does nothing, a long press or a right-click (which also opens a menu). The bar above it sets size, weight, slant, underline, colours, alignment and a style preset, for all widths or only the current one. It also selects the block around the element, duplicates it and deletes it. The sliders button opens the **style panel**, which has all of how it looks: position and size, rotation, opacity, padding and margins, gap, typeface, weight, size, line height, letter spacing, alignment, colour, background, gradient, border, corners, shadow, blur, clipping, and moving it a layer up or down, earlier or later, or hiding it at this width. Every value is one of a fixed range (the server checks each), and is written into the page's file at publish with the other hand edits.
+
+- **Selecting.** Shift+Enter selects the block around the element, Enter goes into a block (or starts typing in a text), Tab and Shift+Tab go to the element beside it. Cmd/Ctrl+C then Cmd/Ctrl+V makes a copy, Cmd/Ctrl+] and [ move it a layer up or down.
 
 - **Writing.** A second click on selected text starts typing where it stands; Enter in a paragraph begins the next one. The words are saved in the file they are written in (a record's field, when they come from a record).
 
 - **Move and resize.** Drag an element to move it and pull its handles to resize it. Both snap to nearby elements; hold Alt to turn snapping off. Arrow keys nudge by 1 px, Shift+arrow by 10 px. Cmd/Ctrl+Z and Shift+Cmd/Ctrl+Z undo and redo. Delete removes the element and Cmd/Ctrl+D duplicates it.
-- **Pictures.** Drag or paste a picture into the preview: it is uploaded to the system's uploads, placed where it was dropped, and moved and sized with the handles.
+- **Pictures.** Drag or paste a picture into the preview: it is uploaded to the system's uploads, placed where it was dropped, and moved and sized with the handles. A selected picture can be replaced (by an upload or from the library), opened with a double click to be cropped (crop, turn, flip, brightness, contrast, saturation; the result is stored as a new picture), and given a fit, proportions, a focus, a filter and a description in the panel. A picture that comes from data (each record has its own) is not replaced here: change it in its record.
 - **New pages.** The **+** in the preview's address bar asks for a title and an address and makes the page in the frame the surface's home page stands in (head, header, navigation, footer, scripts) with an empty middle; `new_page` does the same for the AI.
-- **The pen** (bottom right of the preview) adds text, a rectangle, a circle, a line, a button or an uploaded image where you next click. A selected image can be replaced.
+- **Adding** (the plus at the bottom right of the preview) opens what can be added: text of several kinds, shapes, a button, a card, a picture (uploaded or from the library), a piece of code, and layout (a section, two or three columns, a divider, space). Choose one, then click the page to place it or drag to size it; layout goes after the block you click, and a section goes between the page's own sections. Esc lets the tool go. A piece of code is written into the page's file as it is: only someone who may change pages can add one, and it is checked with the page at publish. On a record's own page what is added goes into that record's text, and only the kinds a text takes are offered.
 - **Shared elements.** An element in a template other pages use is marked *Shared · N pages*. Its edits can be limited to the current page.
 - **Widths.** Edits are saved for the width being looked at. The desktop preview is never narrower than 1024 px; a narrower pane shows it scaled down.
 - **With the AI.** `get_site_file` returns `hand_edits`, and file rewrites carry them along. A rewrite that would lose one is refused unless it passes `replace_hand_edits: true`.

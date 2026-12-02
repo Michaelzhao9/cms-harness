@@ -485,3 +485,31 @@ async fn a_record_with_no_page_of_its_own_is_written_on_the_systems_page() {
     let (_, _, form) = get_with(&app, &format!("/admin/r/{memo}"), Some(&s.0)).await;
     assert!(!form.contains("/admin?p=/_r/") && form.contains("<details class=\"rt-adv\" open>"), "{form}");
 }
+
+#[tokio::test]
+async fn a_records_text_takes_headings_a_quote_a_list_and_a_divider_and_refuses_what_a_text_cannot_hold() {
+    let app = app();
+    news_site(&app, false);
+    let s = admin_session(&app, "builder").await;
+    let (id, _) = written(&app, &s, "mine", "一").await;
+    let field = format!("{id}:body");
+    let body = |n: usize| format!("_hc/r/{id}/body.html#{n}");
+    // Each goes after what is there; a list brings its items, and what comes after it is counted from after them.
+    let mut at = 2;
+    for (kind, tags) in [("heading", 1), ("list", 4), ("quote", 1), ("divider", 1), ("subheading", 1), ("link", 2), ("spacer", 1)] {
+        let out = sent(&app, &s, "/admin/canvas/add", &[("src", "news/_item.html#5"), ("field", &field), ("kind", kind)]).await;
+        assert_eq!(out["src"], body(at), "{kind}");
+        at += tags;
+    }
+    assert_eq!(
+        data(&app, id)["body"],
+        "<p>一</p><h2>标题</h2><ul><li>第一项</li><li>第二项</li><li>第三项</li></ul><blockquote>一句值得引用的话。</blockquote><hr><h3>小标题</h3><p><a href=\"#\" rel=\"noopener noreferrer\">链接</a></p><div></div>"
+    );
+    // The space is as tall as it was made, in the record's own layout.
+    assert_eq!(stored(&app, id)["_page"]["els"][body(12)]["style"]["all"], json!({ "height": "48px" }));
+    // A card, columns, a piece of code: a page's, not a text's.
+    for kind in ["card", "columns2", "section", "triangle", "embed"] {
+        let (status, _, body) = post_form(&app, "/admin/canvas/add", Some(&s), &[("src", "news/_item.html#5"), ("field", &field), ("kind", kind), ("markup", "<b>x</b>")]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}: {body}");
+    }
+}

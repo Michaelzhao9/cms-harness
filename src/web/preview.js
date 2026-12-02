@@ -647,6 +647,8 @@
     return best;
   };
   document.addEventListener("pointerdown", (e) => {
+    // A press on the page: what the admin has open over it (a menu) closes, as it would for a press beside it.
+    if (e.button === 0) send({ type: "hc:down" });
     if (tool && e.button === 0 && !picking) {
       // With a tool, a press begins a box: let go at once and the element is added there at its own size,
       // drag and it is added at the size drawn.

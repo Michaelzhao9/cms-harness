@@ -177,6 +177,14 @@ async fn markup_is_put_in_as_written_one_element_or_many() {
     let (status, _, body) = post_form(&app, "/admin/canvas/add", Some(&s), &[("src", "index.html#6"), ("kind", "embed"), ("markup", many)]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(draft(&app).contains(&format!("<div>{many}</div></section>")), "{}", draft(&app));
+    // Braces in what was pasted are not template code: the page still draws, and a script reads the same.
+    let script = "<script>const a = {{b: 1}}; /* {% raw %} */</script>";
+    let (status, _, body) = post_form(&app, "/admin/canvas/add", Some(&s), &[("src", "index.html#6"), ("kind", "embed"), ("markup", script)]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(draft(&app).contains("<script>const a = { {b: 1}}; /* { % raw %} */</script>"), "{}", draft(&app));
+    let base = preview_base(&app, &s.0).await;
+    let (status, _, _) = get_with(&app, &format!("{base}/"), Some(&s.0)).await;
+    assert_eq!(status, StatusCode::OK);
     for markup in ["", "   ", &"x".repeat(cms_harness::canvas::MAX_EMBED + 1)] {
         let (status, _, _) = post_form(&app, "/admin/canvas/add", Some(&s), &[("src", "index.html#6"), ("kind", "embed"), ("markup", markup)]).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{}", markup.len());
