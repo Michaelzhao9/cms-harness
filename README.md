@@ -38,7 +38,7 @@
       A front end comes in as it is; the API, the tables and the admin pages grow by themselves. Not a line of back end to write.
     </td>
     <td width="50%" valign="top">
-      <a href="#-the-preview-is-a-canvas"><img src="docs/images/clip-canvas-en.webp" alt="In the preview a heading is selected and restyled, resized and dragged, text is typed right on the page, the pen adds a button where the click was and it is renamed, the width switches to phone, and one change is undone from the list of changes."></a>
+      <a href="#-the-preview-is-a-canvas"><img src="docs/images/clip-canvas-en.webp" alt="In the preview a heading is selected and restyled, resized and dragged, text is typed right on the page, the pen puts a picture where the click was, the width switches to phone and the page keeps its own phone layout, and one change is undone from the list of changes."></a>
       <h3>🎨 The preview is a canvas</h3>
       Edit the running page as you would in Figma; what you change is written back into the code.
     </td>
@@ -169,7 +169,7 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
 
 > **Edit the running page as you would in Figma.** What you change is written back into the page files, not painted over them.
 
-<p align="center"><img src="docs/images/clip-canvas-en.webp" alt="In the preview a heading is selected and restyled, resized and dragged, text is typed right on the page, the pen adds a button where the click was and it is renamed, the width switches to phone, and one change is undone from the list of changes." width="100%"></p>
+<p align="center"><img src="docs/images/clip-canvas-en.webp" alt="In the preview a heading is selected and restyled, resized and dragged, text is typed right on the page, the pen puts a picture where the click was, the width switches to phone and the page keeps its own phone layout, and one change is undone from the list of changes." width="100%"></p>
 
 | ✏️ Click anything to restyle it | ↔️ Drag and resize | ✍️ Write in place |
 | --- | --- | --- |
