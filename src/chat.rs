@@ -1000,7 +1000,9 @@ pub fn chat_tools(actor: &Actor) -> Vec<ToolDef> {
         .map(|s| {
             // A conversation is about the system it was started on: its tools are not told which.
             let mut schema = s.schema.clone();
-            if let Some(props) = schema["properties"].as_object_mut() {
+            // Looked up, not indexed: indexing would add `"properties": null` to a tool that takes nothing, which
+            // a strict model service (DeepSeek) refuses, and with it the whole turn.
+            if let Some(props) = schema.get_mut("properties").and_then(|p| p.as_object_mut()) {
                 props.remove("system");
                 // Deleting or converting a system takes the admin's own sentence (`told_to`).
                 if ON_WORDS.contains(&s.name) {

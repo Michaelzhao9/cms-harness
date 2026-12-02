@@ -70,6 +70,12 @@ fn every_tool_of_a_system_says_which_system_it_is_about() {
     // The admin's chat is about one system: its tools are not asked which.
     let chat = cms_harness::chat::chat_tools(&builder());
     assert!(chat.iter().all(|t| t.input_schema["properties"].get("system").is_none()));
+    // A tool that takes nothing says so as an object or not at all: a strict model service (DeepSeek) refuses a
+    // `"properties": null`, and with it every turn of the chat.
+    for t in &chat {
+        assert!(t.input_schema.get("properties").is_none_or(|p| p.is_object()), "{}: {}", t.name, t.input_schema);
+    }
+    assert!(chat.iter().any(|t| t.name == "list_systems"), "the tool that takes nothing is offered");
 }
 
 #[tokio::test]
