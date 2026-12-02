@@ -316,7 +316,9 @@ pub(crate) async fn heard(app: &Shared, sys: &str, id: i64, mut msg: Incoming) -
     .ok()
     .flatten();
     let Some(c) = found else { return said("这个连接的账号已经用不了了，所以这里什么也做不了。") };
-    let who = Who { key: c.conversation(&sys.name), sys, surface: c.surface.clone(), member: c.member_id, ip: String::new() };
+    // The 端 whose assistant this is: the account's own, or in a system with one list of people the 端 that has one.
+    let surface = { let (s, own) = (sys.clone(), c.surface.clone()); tokio::task::spawn_blocking(move || super::assistant_surface(&s.read(), &own)).await.unwrap_or_else(|_| c.surface.clone()) };
+    let who = Who { key: c.conversation(&sys.name), sys, surface, member: c.member_id, ip: String::new() };
     let text = msg.text.trim().to_string();
     match text.as_str() {
         "/new" | "新对话" | "重新开始" => {

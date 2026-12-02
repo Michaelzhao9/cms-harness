@@ -98,6 +98,17 @@ pub fn saved(conn: &Connection, surface: &str) -> Option<llm::Settings> {
     .flatten()
 }
 
+/// The 端 whose assistant a member's own chat app talks to. Their account names the 端 it was made for, the
+/// empty name in a system with one list of people (`ends::people`), while assistants are set per 端: a message from
+/// their WeChat comes through no page, so there it is for the 端 of the system that has an assistant (the first by
+/// name). Anywhere else, or when their own has one, their own.
+pub fn assistant_surface(conn: &Connection, surface: &str) -> String {
+    if !surface.is_empty() || on(conn, surface) || crate::ends::people(conn).is_none() {
+        return surface.to_string();
+    }
+    conn.query_row("SELECT surface FROM surface_assistants ORDER BY surface LIMIT 1", [], |r| r.get(0)).unwrap_or_else(|_| surface.to_string())
+}
+
 /// Whether the surface has an assistant: filled in means on.
 pub fn on(conn: &Connection, surface: &str) -> bool {
     conn.query_row("SELECT EXISTS(SELECT 1 FROM surface_assistants WHERE surface = ?1)", [surface], |r| r.get(0)).unwrap_or(false)

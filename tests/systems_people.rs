@@ -66,3 +66,27 @@ fn an_end_moved_into_a_system_of_its_own_brings_its_people_as_the_system_s_list(
     assert_eq!(ends[0]["tags"], json!(["销售", "仓库"]), "{ends}");
     assert!(err(&app, &b, "set_end", json!({ "system": "company", "name": "login", "tags": ["会计"], "note": "t" })).contains("set_people"));
 }
+
+/// A member's own WeChat comes in through no page: in a system with one list of people (members kept under the
+/// empty name) it talks to the assistant of the 端 that has one; the old `site` keeps each 端's own.
+#[test]
+fn a_members_wechat_finds_the_assistant_of_their_systems_end() {
+    let app = app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    let b = builder();
+    ok(&app, &b, "create_system", json!({ "name": "staff", "title": "员工管理", "note": "t" }));
+    ok(&app, &b, "set_member_login", json!({ "system": "staff", "enabled": true, "note": "t" }));
+    ok(&app, &b, "set_people", json!({ "system": "staff", "title": "员工", "tags": ["销售"], "tags_title": "岗位", "note": "t" }));
+    ok(&app, &b, "set_end", json!({ "system": "staff", "name": "login", "title": "公司管理", "enter": "members", "note": "t" }));
+    ok(&app, &b, "publish", json!({ "system": "staff", "note": "t" }));
+    let staff = app.system("staff").unwrap();
+    let conn = staff.conn();
+    assert_eq!(cms_harness::assistant::assistant_surface(&conn, ""), "", "no assistant yet: nothing to find");
+    cms_harness::assistant::save(&conn, "login", "http://127.0.0.1:9/v1", "m", Some("k")).unwrap();
+    assert_eq!(cms_harness::assistant::assistant_surface(&conn, ""), "login");
+    // The old site system: a member of the site stays the site's, whatever another 端 has.
+    let site = app.conn();
+    cms_harness::assistant::save(&site, "shop", "http://127.0.0.1:9/v1", "m", Some("k")).unwrap();
+    assert_eq!(cms_harness::assistant::assistant_surface(&site, ""), "");
+    assert_eq!(cms_harness::assistant::assistant_surface(&site, "shop"), "shop");
+}

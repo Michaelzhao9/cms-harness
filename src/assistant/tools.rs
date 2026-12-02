@@ -253,6 +253,9 @@ async fn describe(model: &dyn Model, source: &str) -> Result<Ways, String> {
     }
 }
 
+/// Held while descriptions are written (`offered`).
+static WRITING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn kept(conn: &Connection, key: &str) -> Option<Ways> {
     conn.query_row("SELECT read, change FROM assistant_notes WHERE key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten()
 }
@@ -278,6 +281,20 @@ pub async fn offered(app: &Arc<crate::System>, model: Arc<dyn Model>, surface: &
             Said::Own { .. } => None,
         })
         .collect();
+    // One writer of descriptions at a time: turns that start together after the files changed (several people at
+    // once) wait for the first and then find its descriptions kept, instead of each asking the model for them all.
+    let _writing = if wanted.is_empty() { None } else { Some(WRITING.lock().await) };
+    let wanted: Vec<(String, String)> = if wanted.is_empty() {
+        wanted
+    } else {
+        let (a, w) = (app.clone(), wanted);
+        tokio::task::spawn_blocking(move || {
+            let conn = a.read();
+            w.into_iter().filter(|(k, _)| kept(&conn, k).is_none()).collect()
+        })
+        .await
+        .unwrap_or_default()
+    };
     let written: Vec<(String, Result<Ways, String>)> = futures_util::stream::iter(wanted)
         .map(|(key, source)| {
             let model = model.clone();
