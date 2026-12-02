@@ -110,8 +110,14 @@ pub fn verify_password(hash: &str, password: &str) -> bool {
     done.is_ok() && Output::new(&out).is_ok_and(|o| o == expected)
 }
 
-/// Failed logins one client address may make in 15 minutes, whatever emails it tries: after that it is locked out.
+/// Failed logins for one account from one client address in `PAIR_MINUTES`: after that this account is locked
+/// for this address alone. A whole office shares one address, so one person getting their password wrong a few
+/// times must not keep everyone else out (it used to: five wrong passwords from anyone locked the address).
 pub const MAX_FAILURES: i64 = 5;
+const PAIR_MINUTES: i64 = 5;
+/// Failed logins one client address may make in 15 minutes over all accounts together: past this it is locked
+/// out whatever it tries (someone working through a list of accounts).
+pub const ADDRESS_FAILURES: i64 = 30;
 /// Failed logins for one email in 15 minutes, from all addresses together, before attempts on it are slowed. It
 /// is never locked: that would let anyone who knows an email keep its owner out.
 pub const EMAIL_CEILING: i64 = 50;
@@ -127,7 +133,7 @@ pub enum Turn {
     /// Counted as a failure up front (the two rows, removed again when the password matches); the caller holds
     /// it for `wait` before checking.
     Go { rows: [i64; 2], wait: std::time::Duration },
-    /// This address has failed too often.
+    /// This account from this address, or this address as a whole, has failed too often.
     Locked,
     /// Too many are already waiting to try this email.
     Busy,
@@ -148,25 +154,32 @@ const DECIDED_AFTER: &str = "-30 seconds";
 /// use up their own address's tries, not the account owner's: only many addresses together reach an email's
 /// ceiling, and then guessing is held to one try every two seconds while the owner's try waits in the same line.
 ///
+/// A wrong password is kept under `<address>|<email>`: five for one account from one address in five minutes lock
+/// that account for that address only; thirty from one address over every account in fifteen minutes lock the
+/// address. (Rows kept under the address alone, from before, count for the address.)
+///
 /// Each attempt is counted before its password is checked, so a burst of guesses sent at once is held to the same
-/// five. Only attempts decided wrong lock an address: while those, with the ones still being checked, would reach
-/// five, a new one is asked to come back in a moment (`Turn::Crowded`) rather than refused, so that many right
-/// passwords at once from one address (a family behind one router) all get in.
+/// limits. Only attempts decided wrong lock: while those, with the ones still being checked, would reach a limit,
+/// a new one is asked to come back in a moment (`Turn::Crowded`) rather than refused, so that many right passwords
+/// at once from one address (an office behind one router) all get in.
 pub fn attempt(conn: &Connection, table: &str, email_key: &str, client_key: &str) -> crate::db::Result<Turn> {
     let recent = format!("FROM {table} WHERE key = ?1 AND at > datetime('now', '-15 minutes')");
-    let deciding = format!("{DECIDING}{client_key}");
-    let (failed, checking): (i64, i64) = conn.query_row(
+    let pair = format!("{client_key}|{email_key}");
+    let deciding = format!("{DECIDING}{pair}");
+    // `of(x)`: this key, or a key that is x followed by `|` (the address's pairs).
+    let of = |p: &str| format!("(key = {p} OR substr(key, 1, length({p}) + 1) = {p} || '|')");
+    let (address, client_deciding) = (of("?1"), of("?2"));
+    let (addr_failed, addr_checking, pair_failed, pair_checking): (i64, i64, i64, i64) = conn.query_row(
         &format!(
-            "SELECT (SELECT count(*) {recent}) + (SELECT count(*) FROM {table} WHERE key = ?2 AND at <= datetime('now', '{DECIDED_AFTER}') AND at > datetime('now', '-15 minutes')), \
-                    (SELECT count(*) FROM {table} WHERE key = ?2 AND at > datetime('now', '{DECIDED_AFTER}'))"
+            "SELECT (SELECT count(*) FROM {table} WHERE {address} AND at > datetime('now', '-15 minutes'))                   + (SELECT count(*) FROM {table} WHERE {client_deciding} AND at <= datetime('now', '{DECIDED_AFTER}') AND at > datetime('now', '-15 minutes')),                     (SELECT count(*) FROM {table} WHERE {client_deciding} AND at > datetime('now', '{DECIDED_AFTER}')),                     (SELECT count(*) FROM {table} WHERE key = ?3 AND at > datetime('now', '-{PAIR_MINUTES} minutes'))                   + (SELECT count(*) FROM {table} WHERE key = ?4 AND at <= datetime('now', '{DECIDED_AFTER}') AND at > datetime('now', '-{PAIR_MINUTES} minutes')),                     (SELECT count(*) FROM {table} WHERE key = ?4 AND at > datetime('now', '{DECIDED_AFTER}'))"
         ),
-        params![client_key, deciding],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        params![client_key, format!("{DECIDING}{client_key}"), pair, deciding],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
-    if failed >= MAX_FAILURES {
+    if pair_failed >= MAX_FAILURES || addr_failed >= ADDRESS_FAILURES {
         return Ok(Turn::Locked);
     }
-    if failed + checking >= MAX_FAILURES {
+    if pair_failed + pair_checking >= MAX_FAILURES || addr_failed + addr_checking >= ADDRESS_FAILURES {
         return Ok(Turn::Crowded);
     }
     // The email's failures, and how far ahead of now the last turn given out for it is.

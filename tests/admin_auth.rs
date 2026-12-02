@@ -67,18 +67,21 @@ async fn wrong_password_and_unknown_email_look_the_same() {
 }
 
 #[tokio::test]
-async fn five_failures_lock_the_address_for_fifteen_minutes() {
+async fn five_failures_lock_that_account_at_that_address_for_five_minutes() {
     let app = app();
     auth::create_admin(&app.ledger().conn(), "a@test", "builder", Some("secret-pass")).unwrap();
+    auth::create_admin(&app.ledger().conn(), "b@test", "builder", Some("secret-pass")).unwrap();
     for _ in 0..5 {
         assert_eq!(login(&app, "a@test", "nope").await.0, StatusCode::UNAUTHORIZED);
     }
     let (status, h, body) = login(&app, "a@test", "secret-pass").await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert!(h.get(header::SET_COOKIE).is_none());
-    assert!(body.contains("15 分钟"), "{body}");
-    // Attempts older than 15 minutes no longer count.
-    app.ledger().conn().execute("UPDATE login_attempts SET at = datetime('now', '-16 minutes')", []).unwrap();
+    assert!(body.contains("5 分钟"), "{body}");
+    // Everyone else behind the same address (an office) still gets in.
+    assert_eq!(login(&app, "b@test", "secret-pass").await.0, StatusCode::SEE_OTHER);
+    // Attempts older than five minutes no longer count for the account.
+    app.ledger().conn().execute("UPDATE login_attempts SET at = datetime('now', '-6 minutes')", []).unwrap();
     assert_eq!(login(&app, "a@test", "secret-pass").await.0, StatusCode::SEE_OTHER);
 }
 
@@ -94,8 +97,13 @@ fn the_client_key_is_what_is_locked_and_success_takes_back_only_its_own_try() {
     let email_rows: i64 = conn.query_row("SELECT count(*) FROM login_attempts WHERE key = 'email:a@test'", [], |r| r.get(0)).unwrap();
     assert_eq!(email_rows, 4, "the wrong ones stay on the email's line; only the try that got in is taken back");
     session::login(&conn, "b@test", "nope", "1.2.3.4").unwrap_err();
-    // Five failures from one client lock every account for that client, not for others.
-    assert_eq!(session::login(&conn, "b@test", "secret-pass", "1.2.3.4").unwrap_err(), session::LOCKED);
+    // A wrong password for one account does not keep another account at the same address out.
+    session::login(&conn, "b@test", "secret-pass", "1.2.3.4").unwrap();
+    // Thirty failures from one address over many accounts lock the address for all of them, not for others.
+    for i in 0..30 {
+        session::login(&conn, &format!("x{i}@test"), "nope", "9.9.9.9").unwrap_err();
+    }
+    assert_eq!(session::login(&conn, "b@test", "secret-pass", "9.9.9.9").unwrap_err(), session::LOCKED);
     session::login(&conn, "b@test", "secret-pass", "5.6.7.8").unwrap();
     // Five failures for one email from five clients do not lock that email for a sixth: knowing an email is not
     // enough to keep its owner out.

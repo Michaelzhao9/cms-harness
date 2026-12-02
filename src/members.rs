@@ -17,7 +17,7 @@ pub const MIN_SET_PASSWORD: usize = 6;
 const MAX_SIGNUPS_PER_HOUR: i64 = 10;
 const MAX_SIGNUPS_ALL_PER_HOUR: i64 = 600;
 pub const BAD_LOGIN: &str = "邮箱或密码不正确。";
-pub const LOCKED: &str = "尝试次数太多，请 15 分钟后再试。";
+pub const LOCKED: &str = "这个账号密码错了好几次，请过 5 分钟再试。";
 /// Asked of something only a logged-in member may do, by a request that brings no live session.
 pub const NOT_LOGGED_IN: &str = "请先登录。";
 /// A password change whose old password was wrong.

@@ -14,7 +14,7 @@ pub const DEVICE_COOKIE: &str = "hc_device";
 const MAX_AGE: i64 = 30 * 24 * 3600;
 
 pub const BAD_LOGIN: &str = "邮箱或密码不正确，请检查后重试。";
-pub const LOCKED: &str = "登录失败次数过多，请等 15 分钟后再试。";
+pub const LOCKED: &str = "这个账号密码错了好几次，请过 5 分钟再试。";
 
 /// Compares in time that depends only on the lengths.
 fn constant_eq(a: &[u8], b: &[u8]) -> bool {

@@ -289,9 +289,10 @@ fn a_stranger_at_another_address_cannot_lock_an_administrator_out() {
         for _ in 0..5 {
             wrong_admin_password(&conn, "a@test", stranger).unwrap();
         }
-        // Guessing stays limited: that address has had its five tries, whatever email it turns to.
+        // Guessing stays limited: that address has had its five tries at this account (and thirty over all of them,
+        // `auth::ADDRESS_FAILURES`); another account is not locked by them, as an office shares one address.
         assert_eq!(wrong_admin_password(&conn, "a@test", stranger).unwrap_err(), session::LOCKED);
-        assert_eq!(wrong_admin_password(&conn, "other@test", stranger).unwrap_err(), session::LOCKED);
+        wrong_admin_password(&conn, "other@test", stranger).expect("another account at the same address is still asked");
     }
     session::login(&conn, "a@test", "secret-pass", "9.9.9.9").expect("the administrator, from their own address");
 }
