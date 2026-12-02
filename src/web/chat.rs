@@ -385,6 +385,9 @@ pub async fn home(app: Office, Extension(user): Extension<AdminUser>, Extension(
                 vec![]
             },
             "published": published,
+            // What the canvas offers for an element's type and fill.
+            "fonts": crate::canvas::FONTS.iter().zip(crate::canvas::FONT_NAMES).map(|(value, name)| json!({ "value": value, "name": name })).collect::<Vec<_>>(),
+            "gradients": crate::canvas::GRADIENTS,
             // Hand edits are to pages, which an admin with surfaces of their own does not change.
             "hand": if reach.is_some() { 0 } else { crate::hand::count(&app.sys.conn()).unwrap_or(0) },
             "chat_ctx": chat_ctx,

@@ -1,9 +1,9 @@
 {#- What was changed by hand on the drafts, newest first: a fragment the workbench puts into its panel. -#}
-{%- set kinds = {"style": "改了样式", "unstyle": "去掉了样式", "text": "改了文字", "link": "改了链接", "remove": "删除了元素", "duplicate": "复制了一份", "earlier": "往前移了一位", "later": "往后移了一位", "add": "添加了元素", "record": "改了内容", "image": "换了图片", "page": "新建了网页", "new": "新建了内容", "nav": "在导航里加了链接", "file": "改了源码", "chat": "助手改的"} %}
-{%- set props = {"color": "文字颜色", "background-color": "背景颜色", "border-color": "边框颜色", "font-size": "字号", "font-weight": "粗细", "font-style": "斜体", "text-decoration-line": "下划线", "text-align": "对齐", "line-height": "行高", "letter-spacing": "字距", "border-radius": "圆角", "border-width": "边框", "padding": "内边距", "opacity": "不透明度", "box-shadow": "阴影", "translate": "位置", "width": "宽", "height": "高", "z-index": "层级", "display": "隐藏"} %}
+{%- set kinds = {"style": "改了样式", "unstyle": "去掉了样式", "text": "改了文字", "link": "改了链接", "remove": "删除了元素", "duplicate": "复制了一份", "earlier": "往前移了一位", "later": "往后移了一位", "add": "添加了元素", "record": "改了内容", "image": "换了图片", "alt": "改了图片的说明", "page": "新建了网页", "new": "新建了内容", "nav": "在导航里加了链接", "file": "改了源码", "chat": "助手改的"} %}
+{%- set props = {"color": "文字颜色", "background-color": "背景颜色", "border-color": "边框颜色", "font-size": "字号", "font-weight": "粗细", "font-style": "斜体", "text-decoration-line": "下划线", "text-align": "对齐", "line-height": "行高", "letter-spacing": "字距", "border-radius": "圆角", "border-width": "边框", "padding": "内边距", "opacity": "不透明度", "box-shadow": "阴影", "translate": "位置", "width": "宽", "height": "高", "z-index": "层级", "display": "隐藏", "font-family": "字体", "border-style": "线型", "padding-block": "上下内边距", "padding-inline": "左右内边距", "margin-top": "上外边距", "margin-bottom": "下外边距", "gap": "间隔", "rotate": "旋转", "overflow": "裁掉超出的", "background-image": "渐变", "object-fit": "图片填充", "object-position": "图片焦点", "aspect-ratio": "比例", "filter": "滤镜"} %}
 {%- set els = {"h1": "标题", "h2": "标题", "h3": "标题", "h4": "标题", "h5": "标题", "h6": "标题", "p": "段落", "a": "链接", "button": "按钮", "img": "图片", "li": "列表项", "ul": "列表", "ol": "列表", "nav": "导航", "header": "页头", "footer": "页脚", "section": "区块", "div": "区块", "span": "文字", "label": "文字", "strong": "文字", "em": "文字", "b": "文字", "i": "文字", "small": "文字", "figure": "图片", "video": "视频", "table": "表格", "form": "表单", "input": "输入框", "textarea": "输入框"} %}
 {%- set tiers = {"desktop": "电脑", "tablet": "平板", "mobile": "手机"} %}
-{%- set added = {"text": "文字", "rect": "矩形", "circle": "圆形", "line": "线", "button": "按钮", "image": "图片"} %}
+{%- set added = {"text": "文字", "heading": "标题", "subheading": "小标题", "quote": "引用", "list": "列表", "link": "链接", "button": "按钮", "rect": "矩形", "circle": "圆形", "triangle": "三角", "star": "星形", "line": "线", "divider": "分隔线", "spacer": "留白", "section": "一节", "columns2": "两栏", "columns3": "三栏", "card": "卡片", "image": "图片", "embed": "代码"} %}
 {% if not entries -%}
 <p class="hand-none">{{ "还没有手动改过什么。在预览里点一个元素就能改：改完的每一处都会记在这里，可以单独撤销。"|t }}</p>
 {% else -%}
@@ -15,12 +15,14 @@
 <span class="hand-kind">{{ kinds[w.kind]|default("手动改动")|t }}{% if w.kind == "add" and w.added %} · {{ added[w.added]|default(w.added)|t }}{% endif %}</span>
 {% if w.el %}<span class="hand-el"><span class="hand-tag">{{ els[w.el.tag]|default("元素")|t }}</span>{% if w.el.text %} “{{ w.el.text }}”{% endif %}</span>{% endif %}
 {% if w.kind == "style" -%}
-{% for c in w.changes %}<span class="hand-diff">{{ props[c.prop]|default(c.prop)|t }}{% if c.tier != "all" %}（{{ tiers[c.tier]|default(c.tier)|t }}）{% endif %}：<s>{{ c.old if c.old is not none else ("原样"|t) }}</s> → <b>{{ c.new if c.new is not none else ("原样"|t) }}</b></span>
+{% for c in w.changes %}<span class="hand-diff">{{ props[c.prop]|default(c.prop)|t }}{% if c.tier != "all" %}（{{ tiers[c.tier]|default(c.tier)|t }}）{% endif %}：{% if c.prop in ["font-family", "background-image", "filter", "box-shadow"] %}<b>{{ ("改了" if c.new is not none else "原样")|t }}</b>{% else %}<s>{{ c.old if c.old is not none else ("原样"|t) }}</s> → <b>{{ c.new if c.new is not none else ("原样"|t) }}</b>{% endif %}</span>
 {% endfor -%}
 {% if w.page %}<span class="hand-note">{{ "只在这一页："|t }} {{ w.page }}</span>{% endif %}
 {% if w.rec %}<span class="hand-note">{{ "只在这一条内容的页面上"|t }}</span>{% endif %}
 {%- elif w.kind == "text" -%}
 <span class="hand-diff">→ <b>{{ w.new }}</b></span>
+{%- elif w.kind == "alt" -%}
+<span class="hand-diff"><s>{{ w.old or ("没有"|t) }}</s> → <b>{{ w.new or ("没有"|t) }}</b></span>
 {%- elif w.kind == "link" -%}
 <span class="hand-diff"><s>{{ w.old or ("没有"|t) }}</s> → <b>{{ w.new }}</b></span>
 {%- elif w.kind == "page" or w.kind == "nav" or w.kind == "new" -%}

@@ -98,6 +98,7 @@
 </div>
 {% if version == "draft" and chat.builder -%}
 <div class="cbar" role="toolbar" aria-label="{{ '元素样式'|t }}" data-cbar hidden>
+<button type="button" class="cb" aria-label="{{ '选上一层'|t }}" aria-keyshortcuts="Shift+Enter" data-c-up hidden>{{ i.icon("arrow-bend-left-up", 15) }}</button>
 <label class="cb size"><span class="sr">{{ "字号"|t }}</span><input type="number" min="6" max="400" step="1" data-c-size></label>
 <span class="cb-sep" aria-hidden="true"></span>
 <button type="button" class="cb" aria-label="{{ '粗体'|t }}" aria-pressed="false" data-c-toggle="font-weight" data-on="700" data-off="400"><b>B</b></button>
@@ -116,24 +117,11 @@
 <button type="button" role="menuitem" data-c-preset="light"><span class="sw light">Aa</span>{{ "浅色"|t }}</button>
 <button type="button" role="menuitem" data-c-preset="accent"><span class="sw accent">Aa</span>{{ "强调"|t }}</button>
 <button type="button" role="menuitem" data-c-preset="outline"><span class="sw outline">Aa</span>{{ "描边"|t }}</button>
+<button type="button" role="menuitem" data-c-preset="glass"><span class="sw glass">Aa</span>{{ "玻璃"|t }}</button>
+<button type="button" role="menuitem" data-c-preset="sunrise"><span class="sw sunrise">Aa</span>{{ "渐变"|t }}</button>
 </div>
 </details>
-<details class="cmenu" data-menu>
-<summary class="cb" aria-label="{{ '更多样式'|t }}">{{ i.icon("dots-three", 16) }}</summary>
-<div class="cpop grid" role="menu">
-<span class="cap">{{ "圆角"|t }}</span>
-<button type="button" role="menuitem" data-c-set="border-radius" data-v="0px">0</button><button type="button" role="menuitem" data-c-set="border-radius" data-v="8px">8</button><button type="button" role="menuitem" data-c-set="border-radius" data-v="16px">16</button><button type="button" role="menuitem" data-c-set="border-radius" data-v="999px">{{ "圆"|t }}</button>
-<span class="cap">{{ "阴影"|t }}</span>
-<button type="button" role="menuitem" data-c-set="box-shadow" data-v="none">{{ "无"|t }}</button><button type="button" role="menuitem" data-c-set="box-shadow" data-v="0 1px 3px rgba(16,16,24,.12)">{{ "轻"|t }}</button><button type="button" role="menuitem" data-c-set="box-shadow" data-v="0 8px 24px -8px rgba(16,16,24,.25)">{{ "中"|t }}</button><button type="button" role="menuitem" data-c-set="box-shadow" data-v="0 24px 48px -16px rgba(16,16,24,.35)">{{ "重"|t }}</button>
-<span class="cap">{{ "内边距"|t }}</span>
-<button type="button" role="menuitem" data-c-set="padding" data-v="0px">0</button><button type="button" role="menuitem" data-c-set="padding" data-v="8px">8</button><button type="button" role="menuitem" data-c-set="padding" data-v="16px">16</button><button type="button" role="menuitem" data-c-set="padding" data-v="32px">32</button>
-<span class="cap">{{ "层级"|t }}</span>
-<button type="button" role="menuitem" class="two" data-c-layer="1">{{ "上移一层"|t }}</button><button type="button" role="menuitem" class="two" data-c-layer="-1">{{ "下移一层"|t }}</button>
-<span class="cap">{{ "前后顺序"|t }}</span>
-<button type="button" role="menuitem" class="two" data-c-move="earlier">{{ "往前移"|t }}</button><button type="button" role="menuitem" class="two" data-c-move="later">{{ "往后移"|t }}</button>
-<button type="button" role="menuitem" class="all" data-c-hide>{{ "在这个宽度隐藏"|t }}</button>
-</div>
-</details>
+<button type="button" class="cb" aria-label="{{ '样式面板：尺寸、间距、边框、效果'|t }}" aria-pressed="false" aria-controls="insp" data-c-panel>{{ i.icon("sliders", 16) }}</button>
 <span class="cb-sep" aria-hidden="true"></span>
 <button type="button" class="cb wide shared" aria-pressed="false" data-c-scope hidden></button>
 <button type="button" class="cb wide" aria-pressed="false" data-c-tier data-tier="{{ width }}">{{ "所有宽度"|t }}</button>
@@ -147,27 +135,252 @@
 <button type="button" class="go" data-c-href-save>{{ "保存"|t }}</button>
 </div>
 </details>
-<button type="button" class="cb wide" data-c-image hidden>{{ "换图片"|t }}</button>
+<details class="cmenu" data-menu data-c-imagemenu hidden>
+<summary class="cb wide">{{ "图片"|t }}{{ i.icon("caret-down", 9) }}</summary>
+<div class="cpop" role="menu">
+<button type="button" role="menuitem" data-c-crop>{{ i.icon("crop", 15) }}{{ "裁剪和调整"|t }}</button>
+<button type="button" role="menuitem" data-c-image>{{ i.icon("upload-simple", 15) }}{{ "换图片"|t }}</button>
+<button type="button" role="menuitem" data-c-library>{{ i.icon("images", 15) }}{{ "从素材库选"|t }}</button>
+</div>
+</details>
 <input type="file" accept="image/*" class="sr" tabindex="-1" aria-hidden="true" data-c-file>
 <button type="button" class="cb" aria-label="{{ '问 AI'|t }}" data-c-ai>{{ i.icon("sparkle", 16) }}</button>
 <button type="button" class="cb" aria-label="{{ '复制一份'|t }}" aria-keyshortcuts="Meta+D" data-c-copy>{{ i.icon("copy", 15) }}</button>
 <button type="button" class="cb" aria-label="{{ '删除'|t }}" aria-keyshortcuts="Delete" data-c-remove>{{ i.icon("trash", 15) }}</button>
 </div>
+<div class="ctx" role="menu" tabindex="-1" aria-label="{{ '对这个元素'|t }}" data-ctxmenu hidden>
+<button type="button" role="menuitem" data-ctx-do="write">{{ i.icon("text-t", 15) }}{{ "改文字"|t }}<kbd>↵</kbd></button>
+<button type="button" role="menuitem" data-ctx-do="crop">{{ i.icon("crop", 15) }}{{ "裁剪和调整"|t }}<kbd>↵</kbd></button>
+<button type="button" role="menuitem" data-ctx-do="library">{{ i.icon("images", 15) }}{{ "从素材库换一张"|t }}</button>
+<button type="button" role="menuitem" data-ctx-do="ai">{{ i.icon("sparkle", 15) }}{{ "问 AI"|t }}</button>
+<span class="ctx-sep" role="separator"></span>
+<button type="button" role="menuitem" data-ctx-do="up">{{ i.icon("arrow-bend-left-up", 15) }}{{ "选上一层"|t }}<kbd>⇧↵</kbd></button>
+<button type="button" role="menuitem" data-ctx-do="duplicate">{{ i.icon("copy", 15) }}{{ "复制一份"|t }}<kbd>⌘D</kbd></button>
+<button type="button" role="menuitem" data-ctx-do="panel">{{ i.icon("sliders", 15) }}{{ "样式面板"|t }}</button>
+<span class="ctx-sep" role="separator"></span>
+<button type="button" role="menuitem" data-ctx-do="forward">{{ i.icon("stack", 15) }}{{ "上移一层"|t }}<kbd>⌘]</kbd></button>
+<button type="button" role="menuitem" data-ctx-do="backward">{{ i.icon("stack", 15) }}{{ "下移一层"|t }}<kbd>⌘[</kbd></button>
+<button type="button" role="menuitem" data-ctx-do="earlier">{{ i.icon("caret-left", 15) }}{{ "往前移"|t }}</button>
+<button type="button" role="menuitem" data-ctx-do="later">{{ i.icon("caret-right", 15) }}{{ "往后移"|t }}</button>
+<button type="button" role="menuitem" data-ctx-do="hide">{{ i.icon("eye-slash", 15) }}{{ "在这个宽度隐藏"|t }}</button>
+<span class="ctx-sep" role="separator"></span>
+<button type="button" role="menuitem" class="danger" data-ctx-do="remove">{{ i.icon("trash", 15) }}{{ "删除"|t }}<kbd>⌫</kbd></button>
+</div>
+<aside class="insp" id="insp" aria-label="{{ '样式面板'|t }}" data-insp hidden>
+<header class="insp-head">
+<div class="insp-name"><strong data-i-name></strong><span data-i-text></span></div>
+<button type="button" class="ib xs" aria-label="{{ '关闭样式面板'|t }}" data-i-close>{{ i.icon("x", 13) }}</button>
+</header>
+<nav class="insp-path" aria-label="{{ '它在哪一层里'|t }}" data-i-path hidden></nav>
+<div class="insp-body">
+<section class="ig">
+<h3>{{ "位置和大小"|t }}</h3>
+<div class="ir two">
+<label class="inum"><span>X</span><input type="number" step="1" data-i-pos="x"></label>
+<label class="inum"><span>Y</span><input type="number" step="1" data-i-pos="y"></label>
+<label class="inum"><span>{{ "宽"|t }}</span><input type="number" min="1" max="5000" step="1" data-i-num="width" data-unit="px" data-own></label>
+<label class="inum"><span>{{ "高"|t }}</span><input type="number" min="1" max="5000" step="1" data-i-num="height" data-unit="px" data-own></label>
+<label class="inum"><span>{{ "旋转"|t }}</span><input type="number" min="-360" max="360" step="1" data-i-num="rotate" data-unit="deg"><em>°</em></label>
+<label class="inum"><span>{{ "透明"|t }}</span><input type="number" min="0" max="100" step="5" data-i-pct="opacity"><em>%</em></label>
+</div>
+</section>
+<section class="ig">
+<h3>{{ "间距"|t }}</h3>
+<div class="ir two">
+<label class="inum"><span>{{ "内 ↕"|t }}</span><input type="number" min="0" max="400" step="1" data-i-num="padding-block" data-unit="px" data-from="paddingTop"></label>
+<label class="inum"><span>{{ "内 ↔"|t }}</span><input type="number" min="0" max="400" step="1" data-i-num="padding-inline" data-unit="px" data-from="paddingLeft"></label>
+<label class="inum"><span>{{ "外 ↑"|t }}</span><input type="number" min="-400" max="800" step="1" data-i-num="margin-top" data-unit="px"></label>
+<label class="inum"><span>{{ "外 ↓"|t }}</span><input type="number" min="-400" max="800" step="1" data-i-num="margin-bottom" data-unit="px"></label>
+<label class="inum" data-i-if="gap"><span>{{ "间隔"|t }}</span><input type="number" min="0" max="400" step="1" data-i-num="gap" data-unit="px" data-from="rowGap"></label>
+</div>
+</section>
+<section class="ig" data-i-if="text">
+<h3>{{ "文字"|t }}</h3>
+<div class="ir">
+<select class="isel" aria-label="{{ '字体'|t }}" data-i-font>
+<option value="">{{ "跟随页面"|t }}</option>
+{% for f in fonts %}<option value="{{ f.value }}">{{ f.name|t }}</option>
+{% endfor -%}
+</select>
+</div>
+<div class="ir two">
+<select class="isel" aria-label="{{ '字重'|t }}" data-i-select="font-weight">
+<option value="300">{{ "细"|t }}</option><option value="400">{{ "常规"|t }}</option><option value="500">{{ "中等"|t }}</option><option value="600">{{ "半粗"|t }}</option><option value="700">{{ "粗"|t }}</option><option value="900">{{ "特粗"|t }}</option>
+</select>
+<label class="inum"><span>{{ "字号"|t }}</span><input type="number" min="6" max="400" step="1" data-i-num="font-size" data-unit="px"></label>
+<label class="inum"><span>{{ "行高"|t }}</span><input type="number" min="0.5" max="4" step="0.05" data-i-num="line-height" data-unit="" data-ratio="fontSize"></label>
+<label class="inum"><span>{{ "字距"|t }}</span><input type="number" min="-0.2" max="1" step="0.01" data-i-num="letter-spacing" data-unit="em" data-ratio="fontSize"></label>
+</div>
+<div class="ir iseg" role="group" aria-label="{{ '对齐方式'|t }}">
+<button type="button" aria-label="{{ '左对齐'|t }}" data-i-set="text-align" data-v="left">{{ i.icon("text-align-left", 15) }}</button>
+<button type="button" aria-label="{{ '居中'|t }}" data-i-set="text-align" data-v="center">{{ i.icon("text-align-center", 15) }}</button>
+<button type="button" aria-label="{{ '右对齐'|t }}" data-i-set="text-align" data-v="right">{{ i.icon("text-align-right", 15) }}</button>
+<button type="button" aria-label="{{ '两端对齐'|t }}" data-i-set="text-align" data-v="justify">{{ i.icon("text-align-justify", 15) }}</button>
+</div>
+<div class="ir"><label class="icolor"><span>{{ "颜色"|t }}</span><input type="color" data-i-color="color"><output data-i-hex="color"></output></label></div>
+</section>
+<section class="ig">
+<h3>{{ "填充"|t }}</h3>
+<div class="ir"><label class="icolor"><span>{{ "底色"|t }}</span><input type="color" data-i-color="background-color"><output data-i-hex="background-color"></output></label>
+<button type="button" class="iclear" aria-label="{{ '去掉底色'|t }}" data-i-clear="background-color">{{ i.icon("x", 11) }}</button></div>
+<div class="ir grad">
+<label class="icolor"><span>{{ "渐变"|t }}</span><input type="color" aria-label="{{ '渐变的起始颜色'|t }}" data-i-grad="a"><input type="color" aria-label="{{ '渐变的结束颜色'|t }}" data-i-grad="b"></label>
+<label class="inum narrow"><input type="number" min="-360" max="360" step="15" aria-label="{{ '渐变的角度'|t }}" data-i-grad="angle"><em>°</em></label>
+<button type="button" class="iclear" aria-label="{{ '去掉渐变'|t }}" data-i-clear="background-image">{{ i.icon("x", 11) }}</button>
+</div>
+<div class="ir gsws" role="group" aria-label="{{ '现成的渐变'|t }}">
+{% for g in gradients %}<button type="button" class="gsw g{{ loop.index }}" aria-label="{{ '渐变'|t }} {{ loop.index }}" data-i-set="background-image" data-v="{{ g }}"></button>{% endfor %}
+</div>
+</section>
+<section class="ig">
+<h3>{{ "边框和圆角"|t }}</h3>
+<div class="ir two">
+<label class="inum"><span>{{ "圆角"|t }}</span><input type="number" min="0" max="999" step="1" data-i-num="border-radius" data-unit="px"></label>
+<label class="inum"><span>{{ "线宽"|t }}</span><input type="number" min="0" max="20" step="0.5" data-i-num="border-width" data-unit="px" data-from="borderTopWidth"></label>
+</div>
+<div class="ir"><label class="icolor"><span>{{ "线色"|t }}</span><input type="color" data-i-color="border-color" data-from="borderTopColor"><output data-i-hex="border-color"></output></label></div>
+<div class="ir iseg" role="group" aria-label="{{ '线型'|t }}">
+<button type="button" data-i-set="border-style" data-v="">{{ "实线"|t }}</button>
+<button type="button" data-i-set="border-style" data-v="dashed">{{ "虚线"|t }}</button>
+<button type="button" data-i-set="border-style" data-v="dotted">{{ "点线"|t }}</button>
+</div>
+</section>
+<section class="ig">
+<h3>{{ "效果"|t }}</h3>
+<div class="ir iseg" role="group" aria-label="{{ '阴影'|t }}">
+<button type="button" data-i-set="box-shadow" data-v="none">{{ "无"|t }}</button>
+<button type="button" data-i-set="box-shadow" data-v="0 1px 3px rgba(16,16,24,.12)">{{ "轻"|t }}</button>
+<button type="button" data-i-set="box-shadow" data-v="0 8px 24px -8px rgba(16,16,24,.25)">{{ "中"|t }}</button>
+<button type="button" data-i-set="box-shadow" data-v="0 24px 48px -16px rgba(16,16,24,.35)">{{ "重"|t }}</button>
+</div>
+<label class="irange"><span>{{ "模糊"|t }}</span><input type="range" min="0" max="20" step="1" value="0" data-i-filter="blur" data-unit="px" data-none="0"></label>
+<label class="icheck"><input type="checkbox" data-i-check="overflow" data-on="hidden">{{ "超出的部分裁掉"|t }}</label>
+</section>
+<section class="ig" data-i-if="img">
+<h3>{{ "图片"|t }}</h3>
+<div class="ir actions">
+<button type="button" class="btn2 sm" data-i-do="crop">{{ i.icon("crop", 14) }}{{ "裁剪和调整"|t }}</button>
+<button type="button" class="btn2 sm" data-i-do="library">{{ i.icon("images", 14) }}{{ "素材库"|t }}</button>
+</div>
+<div class="ir iseg" role="group" aria-label="{{ '怎么填满它的框'|t }}">
+<button type="button" data-i-set="object-fit" data-v="cover">{{ "铺满"|t }}</button>
+<button type="button" data-i-set="object-fit" data-v="contain">{{ "完整"|t }}</button>
+<button type="button" data-i-set="object-fit" data-v="fill">{{ "拉伸"|t }}</button>
+</div>
+<div class="ir iseg" role="group" aria-label="{{ '比例'|t }}">
+<button type="button" data-i-set="aspect-ratio" data-v="">{{ "原始"|t }}</button>
+<button type="button" data-i-set="aspect-ratio" data-v="1 / 1">1:1</button>
+<button type="button" data-i-set="aspect-ratio" data-v="4 / 3">4:3</button>
+<button type="button" data-i-set="aspect-ratio" data-v="16 / 9">16:9</button>
+<button type="button" data-i-set="aspect-ratio" data-v="3 / 4">3:4</button>
+</div>
+<div class="ir focal"><span>{{ "焦点"|t }}</span>
+<div class="fgrid" role="group" aria-label="{{ '裁掉的时候保留哪一块'|t }}">
+{% for y in [0, 50, 100] %}{% for x in [0, 50, 100] %}<button type="button" aria-label="{{ x }}% {{ y }}%" data-i-set="object-position" data-v="{{ x }}% {{ y }}%"></button>{% endfor %}{% endfor %}
+</div></div>
+<label class="irange"><span>{{ "亮度"|t }}</span><input type="range" min="0.4" max="1.6" step="0.05" value="1" data-i-filter="brightness" data-unit="" data-none="1"></label>
+<label class="irange"><span>{{ "对比"|t }}</span><input type="range" min="0.4" max="1.6" step="0.05" value="1" data-i-filter="contrast" data-unit="" data-none="1"></label>
+<label class="irange"><span>{{ "饱和"|t }}</span><input type="range" min="0" max="2" step="0.05" value="1" data-i-filter="saturate" data-unit="" data-none="1"></label>
+<label class="irange"><span>{{ "黑白"|t }}</span><input type="range" min="0" max="1" step="0.05" value="0" data-i-filter="grayscale" data-unit="" data-none="0"></label>
+<label class="ialt"><span>{{ "给看不见图的人的说明"|t }}</span><input class="in" type="text" maxlength="300" placeholder="{{ '这张图上是什么'|t }}" data-i-alt></label>
+</section>
+<section class="ig">
+<h3>{{ "排列"|t }}</h3>
+<div class="ir iseg">
+<button type="button" data-c-layer="1">{{ "上移一层"|t }}</button>
+<button type="button" data-c-layer="-1">{{ "下移一层"|t }}</button>
+</div>
+<div class="ir iseg">
+<button type="button" data-c-move="earlier">{{ "往前移"|t }}</button>
+<button type="button" data-c-move="later">{{ "往后移"|t }}</button>
+</div>
+<div class="ir iseg">
+<button type="button" data-c-hide>{{ i.icon("eye-slash", 14) }}{{ "在这个宽度隐藏"|t }}</button>
+</div>
+</section>
+</div>
+</aside>
 <div class="pen js-only" data-pen>
 <div class="pen-tools" role="toolbar" aria-label="{{ '添加'|t }}" data-pen-tools hidden>
-<button type="button" class="pt" aria-label="{{ '文字'|t }}" aria-pressed="false" data-tool="text">{{ i.icon("text-t", 17) }}</button>
-<button type="button" class="pt" aria-label="{{ '矩形'|t }}" aria-pressed="false" data-tool="rect">{{ i.icon("square", 18) }}</button>
-<button type="button" class="pt" aria-label="{{ '圆形'|t }}" aria-pressed="false" data-tool="circle">{{ i.icon("circle", 18) }}</button>
-<button type="button" class="pt" aria-label="{{ '线'|t }}" aria-pressed="false" data-tool="line">{{ i.icon("line-segment", 18) }}</button>
-<button type="button" class="pt" aria-label="{{ '按钮'|t }}" aria-pressed="false" data-tool="button">{{ i.icon("pill", 17) }}</button>
-<button type="button" class="pt" aria-label="{{ '图片'|t }}" aria-pressed="false" data-tool="image">{{ i.icon("images", 17) }}</button>
+<p class="pal-cap">{{ "文字"|t }}</p>
+<div class="pal-grid">
+<button type="button" class="pt" aria-pressed="false" data-tool="heading" data-text>{{ i.icon("text-h", 18) }}<span>{{ "标题"|t }}</span></button>
+<button type="button" class="pt" aria-pressed="false" data-tool="subheading" data-text>{{ i.icon("text-aa", 18) }}<span>{{ "小标题"|t }}</span></button>
+<button type="button" class="pt" aria-pressed="false" aria-keyshortcuts="T" data-tool="text" data-text>{{ i.icon("text-t", 18) }}<span>{{ "文字"|t }}</span></button>
+<button type="button" class="pt" aria-pressed="false" data-tool="quote" data-text>{{ i.icon("quotes", 18) }}<span>{{ "引用"|t }}</span></button>
+<button type="button" class="pt" aria-pressed="false" data-tool="list" data-text>{{ i.icon("list-bullets", 18) }}<span>{{ "列表"|t }}</span></button>
+<button type="button" class="pt" aria-pressed="false" data-tool="link" data-text>{{ i.icon("link-simple", 18) }}<span>{{ "链接"|t }}</span></button>
+</div>
+<p class="pal-cap">{{ "形状和组件"|t }}</p>
+<div class="pal-grid">
+<button type="button" class="pt" aria-pressed="false" aria-keyshortcuts="R" data-tool="rect" data-text>{{ i.icon("square", 18) }}<span>{{ "矩形"|t }}</span></button>
+<button type="button" class="pt" aria-pressed="false" aria-keyshortcuts="O" data-tool="circle" data-text>{{ i.icon("circle", 18) }}<span>{{ "圆形"|t }}</span></button>
+<button type="button" class="pt" aria-pressed="false" data-tool="triangle">{{ i.icon("triangle", 18) }}<span>{{ "三角"|t }}</span></button>
+<button type="button" class="pt" aria-pressed="false" data-tool="star">{{ i.icon("star", 18) }}<span>{{ "星形"|t }}</span></button>
+<button type="button" class="pt" aria-pressed="false" aria-keyshortcuts="L" data-tool="line" data-text>{{ i.icon("line-segment", 18) }}<span>{{ "线"|t }}</span></button>
+<button type="button" class="pt" aria-pressed="false" aria-keyshortcuts="B" data-tool="button" data-text>{{ i.icon("pill", 18) }}<span>{{ "按钮"|t }}</span></button>
+<button type="button" class="pt" aria-pressed="false" data-tool="card">{{ i.icon("cards", 18) }}<span>{{ "卡片"|t }}</span></button>
+</div>
+<p class="pal-cap">{{ "图片和代码"|t }}</p>
+<div class="pal-grid">
+<button type="button" class="pt" aria-pressed="false" aria-keyshortcuts="I" data-tool="image" data-text>{{ i.icon("upload-simple", 18) }}<span>{{ "传图片"|t }}</span></button>
+<button type="button" class="pt" aria-pressed="false" data-tool="library" data-text>{{ i.icon("images", 18) }}<span>{{ "素材库"|t }}</span></button>
+<button type="button" class="pt" aria-pressed="false" data-tool="embed">{{ i.icon("code", 18) }}<span>{{ "代码"|t }}</span></button>
+</div>
+<p class="pal-cap">{{ "版面"|t }}<em>{{ "加在点到的那一块后面"|t }}</em></p>
+<div class="pal-grid">
+<button type="button" class="pt" aria-pressed="false" data-tool="section" data-flow="page">{{ i.icon("rows", 18) }}<span>{{ "一节"|t }}</span></button>
+<button type="button" class="pt" aria-pressed="false" data-tool="columns2" data-flow="block">{{ i.icon("square-split-horizontal", 18) }}<span>{{ "两栏"|t }}</span></button>
+<button type="button" class="pt" aria-pressed="false" data-tool="columns3" data-flow="block">{{ i.icon("columns", 18) }}<span>{{ "三栏"|t }}</span></button>
+<button type="button" class="pt" aria-pressed="false" data-tool="divider" data-text data-flow="block">{{ i.icon("minus", 18) }}<span>{{ "分隔线"|t }}</span></button>
+<button type="button" class="pt" aria-pressed="false" data-tool="spacer" data-text data-flow="block">{{ i.icon("arrows-out-line-vertical", 18) }}<span>{{ "留白"|t }}</span></button>
+</div>
 <input type="file" accept="image/*" class="sr" tabindex="-1" aria-hidden="true" data-pen-file>
-<span class="pt-sep" aria-hidden="true"></span>
-<button type="button" class="pt" aria-label="{{ '撤销'|t }}" aria-keyshortcuts="Meta+Z" data-undo>{{ i.icon("undo", 18) }}</button>
-<button type="button" class="pt" aria-label="{{ '重做'|t }}" aria-keyshortcuts="Meta+Shift+Z" data-redo>{{ i.icon("redo", 18) }}</button>
+<div class="pal-foot">
+<span class="pal-hint" data-pen-hint>{{ "选一样，再到页面上点一下，或者拖出大小"|t }}</span>
+<button type="button" class="pt sq" aria-label="{{ '撤销'|t }}" aria-keyshortcuts="Meta+Z" data-undo>{{ i.icon("undo", 18) }}</button>
+<button type="button" class="pt sq" aria-label="{{ '重做'|t }}" aria-keyshortcuts="Meta+Shift+Z" data-redo>{{ i.icon("redo", 18) }}</button>
 </div>
-<button type="button" class="pen-btn" aria-label="{{ '画笔：添加文字、形状'|t }}" aria-expanded="false" data-pen-toggle>{{ i.icon("pencil-simple", 19) }}</button>
 </div>
+<span class="pen-note" role="status" data-pen-note hidden></span>
+<button type="button" class="pen-btn" aria-label="{{ '添加：文字、形状、图片、版面'|t }}" aria-expanded="false" data-pen-toggle>{{ i.icon("plus", 20) }}</button>
+</div>
+<dialog class="dlg lib" aria-labelledby="lib-title" data-lib>
+<header><h2 id="lib-title">{{ "素材库"|t }}</h2><label class="btn2 sm">{{ i.icon("upload-simple", 14) }}{{ "上传新的"|t }}<input type="file" accept="image/*" class="sr" data-lib-file></label><button type="button" class="ib xs" aria-label="{{ '关闭'|t }}" data-close>{{ i.icon("x", 13) }}</button></header>
+<div class="lib-grid" data-lib-grid></div>
+<p class="lib-empty" data-lib-empty hidden>{{ "素材库里还没有图片。上传一张，或者把图片直接拖到页面上。"|t }}</p>
+</dialog>
+<dialog class="dlg embed" aria-labelledby="embed-title" data-embed>
+<header><h2 id="embed-title">{{ "放一段代码"|t }}</h2><button type="button" class="ib xs" aria-label="{{ '关闭'|t }}" data-close>{{ i.icon("x", 13) }}</button></header>
+<p class="dlg-hint">{{ "视频、地图、表单这些网站给的嵌入代码，或者自己写的 HTML、SVG。它会原样放进页面，和页面一起发布时检查。"|t }}</p>
+<textarea class="in mono" rows="8" maxlength="20000" spellcheck="false" placeholder="&lt;iframe src=&quot;…&quot;&gt;&lt;/iframe&gt;" data-embed-text></textarea>
+<footer><button type="button" class="btn2" data-close>{{ "取消"|t }}</button><button type="button" class="btn" data-embed-ok>{{ "到页面上点一下放下"|t }}</button></footer>
+</dialog>
+<dialog class="dlg imged" aria-labelledby="imged-title" data-imged>
+<header><h2 id="imged-title">{{ "裁剪和调整"|t }}</h2><button type="button" class="ib xs" aria-label="{{ '关闭'|t }}" data-close>{{ i.icon("x", 13) }}</button></header>
+<div class="imged-stage" data-imged-stage><canvas data-imged-canvas></canvas><div class="crop" data-crop hidden>{% for d in ["nw", "n", "ne", "e", "se", "s", "sw", "w"] %}<i data-dir="{{ d }}"></i>{% endfor %}</div></div>
+<div class="imged-tools">
+<div class="iseg" role="group" aria-label="{{ '裁剪比例'|t }}">
+<button type="button" aria-pressed="true" data-ratio="">{{ "自由"|t }}</button>
+<button type="button" aria-pressed="false" data-ratio="orig">{{ "原比例"|t }}</button>
+<button type="button" aria-pressed="false" data-ratio="1">1:1</button>
+<button type="button" aria-pressed="false" data-ratio="1.3333">4:3</button>
+<button type="button" aria-pressed="false" data-ratio="1.7778">16:9</button>
+<button type="button" aria-pressed="false" data-ratio="0.75">3:4</button>
+<button type="button" aria-pressed="false" data-ratio="0.5625">9:16</button>
+</div>
+<div class="iseg icons" role="group" aria-label="{{ '旋转和翻转'|t }}">
+<button type="button" aria-label="{{ '向左转'|t }}" data-turn="-1">{{ i.icon("arrow-counter-clockwise", 16) }}</button>
+<button type="button" aria-label="{{ '向右转'|t }}" data-turn="1">{{ i.icon("arrow-clockwise", 16) }}</button>
+<button type="button" aria-label="{{ '左右翻转'|t }}" data-flip="h">{{ i.icon("flip-horizontal", 16) }}</button>
+<button type="button" aria-label="{{ '上下翻转'|t }}" data-flip="v">{{ i.icon("flip-vertical", 16) }}</button>
+</div>
+<label class="irange"><span>{{ "亮度"|t }}</span><input type="range" min="0.5" max="1.5" step="0.02" value="1" data-adjust="brightness"></label>
+<label class="irange"><span>{{ "对比"|t }}</span><input type="range" min="0.5" max="1.5" step="0.02" value="1" data-adjust="contrast"></label>
+<label class="irange"><span>{{ "饱和"|t }}</span><input type="range" min="0" max="2" step="0.02" value="1" data-adjust="saturate"></label>
+</div>
+<footer><span class="imged-size" data-imged-size></span><button type="button" class="btn2" data-imged-reset>{{ "还原"|t }}</button><button type="button" class="btn2" data-close>{{ "取消"|t }}</button><button type="button" class="btn" data-imged-ok>{{ "用这张"|t }}</button></footer>
+</dialog>
 {%- endif %}
 {% if published %}<div class="pubbed" role="status" data-published>{{ i.icon("check", 14) }}{{ "已发布，线上已经是最新的"|t }}<a href="{{ links.live|safe }}">{{ "看线上"|t }}</a></div>{% endif %}
 </div>

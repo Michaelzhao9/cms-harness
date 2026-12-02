@@ -8,12 +8,12 @@
 #hc-overlay > * { left: 0; top: 0; transition: none; animation: none; }
 #hc-overlay > [hidden] { display: none !important; }
 #hc-overlay :is(.hc-dot, .hc-pin) { z-index: 1; }
-#hc-overlay .hc-hover { z-index: 2; }
+#hc-overlay :is(.hc-hover, .hc-over) { z-index: 2; }
 #hc-overlay .hc-same { z-index: 3; }
 #hc-overlay .hc-sel { z-index: 4; }
 #hc-overlay .hc-handle { z-index: 5; }
 #hc-overlay .hc-size { z-index: 6; }
-#hc-overlay .hc-guide { z-index: 7; }
+#hc-overlay :is(.hc-guide, .hc-insert, .hc-draw) { z-index: 7; }
 #hc-overlay .hc-picked { z-index: 8; }
 #hc-overlay .hc-box { position: absolute; border-radius: 4px; box-shadow: 0 0 0 1px var(--mark); opacity: .35;
   transition: opacity .14s ease, box-shadow .14s ease; } /* .14s is the admin's --fast: its hover pace */
@@ -27,6 +27,14 @@
 #hc-overlay .hc-hover { position: absolute; border-radius: 3px; box-shadow: 0 0 0 1.5px #0a84ff; background: rgba(10, 132, 255, .06); }
 #hc-overlay .hc-picked { position: absolute; border-radius: 3px; box-shadow: 0 0 0 2px #0a84ff; background: rgba(10, 132, 255, .1); }
 html.hc-picking, html.hc-picking * { cursor: crosshair !important; }
+/* What a click would select: a thin line round the element under the pointer, as a drawing tool shows it. */
+#hc-overlay .hc-over { position: absolute; box-shadow: 0 0 0 1px rgba(10, 108, 255, .7); }
+/* A box being drawn with a tool, with its size beside it; and where a block added to the page's flow would go. */
+#hc-overlay .hc-draw { position: absolute; box-sizing: border-box; border: 1.5px solid #0a6cff; border-radius: 2px; background: rgba(10, 108, 255, .08); }
+#hc-overlay .hc-draw::after { content: attr(data-size); position: absolute; left: 50%; top: 100%; margin-top: 8px; translate: -50% 0; padding: 3px 7px;
+  border-radius: 5px; background: #0a6cff; color: #fff; white-space: nowrap;
+  font: 600 11px/1.2 -apple-system, BlinkMacSystemFont, sans-serif; font-variant-numeric: tabular-nums; }
+#hc-overlay .hc-insert { position: absolute; border-radius: 2px; background: #0a6cff; box-shadow: 0 0 0 3px rgba(10, 108, 255, .18); }
 /* The canvas: the selected element, its handles and size. Elements from the same template line (a loop) share a lighter box. */
 #hc-overlay .hc-sel { position: absolute; box-shadow: 0 0 0 1.5px #0a6cff; }
 #hc-overlay .hc-same { position: absolute; box-shadow: 0 0 0 1px rgba(10, 108, 255, .45); }

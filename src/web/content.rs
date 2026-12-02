@@ -867,7 +867,14 @@ fn finish_blocking(app: &Office, user: &AdminUser, id: i64, posted: Posted, dele
 fn media_page(app: &Office, user: &AdminUser, error: Option<String>) -> Result<Out, Out> {
     // As the address has it after `/uploads/`: another system's are under `~<name>/`.
     let under = app.sys.upload_url().trim_start_matches("/uploads/").to_string();
-    let files: Vec<Value> = media::list(&app.sys).into_iter().map(|(name, image)| json!({ "name": format!("{under}{name}"), "image": image })).collect();
+    let files: Vec<Value> = media::list(&app.sys)
+        .into_iter()
+        .map(|(name, image)| {
+            let size = media::info(&app.sys, &name);
+            let kind = name.rsplit('.').next().unwrap_or_default().to_ascii_uppercase();
+            json!({ "name": format!("{under}{name}"), "image": image, "width": size.map(|s| s.0), "height": size.map(|s| s.1), "kb": size.map(|s| s.2.div_ceil(1024)), "kind": kind })
+        })
+        .collect();
     let status = if error.is_some() { StatusCode::BAD_REQUEST } else { StatusCode::OK };
     Ok(Out::Page(status, "media.html", shell(app, user, "media", json!({ "files": files, "error": error, "max_mb": media::MAX_BYTES >> 20 }))))
 }

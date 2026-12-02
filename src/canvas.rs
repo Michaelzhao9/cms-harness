@@ -359,37 +359,156 @@ fn color(v: &str) -> Option<String> {
     ([3, 4, 6, 8].contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(v)
 }
 
+/// The type a hand edit may set: stacks of faces every device has, by what they look like.
+pub const FONTS: [&str; 5] = [
+    "system-ui,-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif",
+    "Georgia,'Songti SC','Noto Serif CJK SC','Times New Roman',serif",
+    "ui-rounded,'SF Pro Rounded','Hiragino Maru Gothic ProN','Yuanti SC',system-ui,sans-serif",
+    "'Kaiti SC',STKaiti,KaiTi,'Noto Serif CJK SC',serif",
+    "ui-monospace,'SF Mono',Menlo,Consolas,monospace",
+];
+
+/// What each of `FONTS` is called.
+pub const FONT_NAMES: [&str; 5] = ["黑体（无衬线）", "宋体（衬线）", "圆体", "楷体", "等宽"];
+
+/// Gradients offered ready-made: each is a `background-image` a hand edit may set.
+pub const GRADIENTS: [&str; 6] = [
+    "linear-gradient(135deg,#ff9a8b,#ff6a88)",
+    "linear-gradient(135deg,#f6d365,#fda085)",
+    "linear-gradient(135deg,#84fab0,#8fd3f4)",
+    "linear-gradient(135deg,#a18cd1,#fbc2eb)",
+    "linear-gradient(135deg,#4facfe,#00f2fe)",
+    "linear-gradient(160deg,#1d1d1f,#434347)",
+];
+
+/// What a `filter` may be made of, with the unit and the range of each.
+const FILTERS: [(&str, &str, f64, f64); 7] = [
+    ("brightness", "", 0.0, 3.0),
+    ("contrast", "", 0.0, 3.0),
+    ("saturate", "", 0.0, 3.0),
+    ("grayscale", "", 0.0, 1.0),
+    ("sepia", "", 0.0, 1.0),
+    ("hue-rotate", "deg", -360.0, 360.0),
+    ("blur", "px", 0.0, 40.0),
+];
+
+/// A `filter`: each of `FILTERS` once at most, in any order, written back in the order given.
+fn filter(v: &str) -> Option<String> {
+    if v == "none" {
+        return Some(v.into());
+    }
+    let mut out: Vec<String> = vec![];
+    let mut seen = vec![];
+    for part in v.split_whitespace() {
+        let (name, arg) = part.strip_suffix(')')?.split_once('(')?;
+        let (_, unit, lo, hi) = FILTERS.iter().find(|(n, ..)| *n == name)?;
+        if seen.contains(&name) {
+            return None;
+        }
+        seen.push(name);
+        out.push(format!("{name}({})", number_in(arg, unit, *lo, *hi)?));
+    }
+    (!out.is_empty()).then(|| out.join(" "))
+}
+
+/// A background picture made of colours alone: `none`, or a straight gradient through two to four of them.
+fn gradient(v: &str) -> Option<String> {
+    if v == "none" {
+        return Some(v.into());
+    }
+    let inside = v.strip_prefix("linear-gradient(")?.strip_suffix(')')?;
+    let mut parts = inside.split(',').map(str::trim);
+    let angle = number_in(parts.next()?, "deg", -360.0, 360.0)?;
+    let stops: Vec<String> = parts.map(color).collect::<Option<_>>()?;
+    (2..=4).contains(&stops.len()).then(|| format!("linear-gradient({angle},{})", stops.join(",")))
+}
+
+/// Two numbers with one unit each, as `translate` and `object-position` take them.
+fn pair(v: &str, unit: &str, lo: f64, hi: f64) -> Option<String> {
+    let (x, y) = v.split_once(' ')?;
+    Some(format!("{} {}", number_in(x, unit, lo, hi)?, number_in(y.trim(), unit, lo, hi)?))
+}
+
+/// A shape's proportions: `auto`, or width to height.
+fn ratio(v: &str) -> Option<String> {
+    if v == "auto" {
+        return Some(v.into());
+    }
+    let (w, h) = v.split_once('/')?;
+    let n = |t: &str| t.trim().parse::<f64>().ok().filter(|n| n.is_finite() && (0.01..=1000.0).contains(n)).map(|n| (n * 100.0).round() / 100.0);
+    Some(format!("{} / {}", n(w)?, n(h)?))
+}
+
 /// The CSS properties a hand edit may set.
 /// Position and size (`translate`, `width`, `height`), stacking (`z-index`) and hiding (`display: none`) are
 /// edits of one width tier in practice; the admin sends them for the tier being looked at.
-pub const PROPS: [&str; 20] = [
+pub const PROPS: [&str; 34] = [
     "color", "background-color", "border-color", "font-size", "font-weight", "font-style", "text-decoration-line", "text-align",
     "line-height", "letter-spacing", "border-radius", "border-width", "padding", "opacity", "box-shadow",
     "translate", "width", "height", "z-index", "display",
+    "font-family", "border-style", "padding-block", "padding-inline", "margin-top", "margin-bottom", "gap", "rotate", "overflow",
+    "background-image", "object-fit", "object-position", "aspect-ratio", "filter",
 ];
+
+/// What people call each of `PROPS`.
+const PROP_NAMES: [(&str, &str); 34] = [
+    ("color", "文字颜色"), ("background-color", "背景颜色"), ("border-color", "边框颜色"), ("font-size", "字号"), ("font-weight", "粗细"), ("font-style", "斜体"),
+    ("text-decoration-line", "下划线"), ("text-align", "对齐"), ("line-height", "行高"), ("letter-spacing", "字距"), ("border-radius", "圆角"), ("border-width", "边框"),
+    ("padding", "内边距"), ("opacity", "不透明度"), ("box-shadow", "阴影"), ("translate", "位置"), ("width", "宽"), ("height", "高"), ("z-index", "层级"), ("display", "隐藏"),
+    ("font-family", "字体"), ("border-style", "线型"), ("padding-block", "上下内边距"), ("padding-inline", "左右内边距"), ("margin-top", "上外边距"), ("margin-bottom", "下外边距"),
+    ("gap", "间隔"), ("rotate", "旋转"), ("overflow", "裁掉超出的"), ("background-image", "渐变"), ("object-fit", "图片填充"), ("object-position", "图片焦点"),
+    ("aspect-ratio", "比例"), ("filter", "滤镜"),
+];
+
+/// What people call a property a hand edit set: its name where it has one.
+pub fn prop_name(prop: &str) -> &str {
+    PROP_NAMES.iter().find(|(p, _)| *p == prop).map_or(prop, |(_, name)| name)
+}
+
+/// A value as people read it: a typeface by its name, not by the list of faces it stands for.
+pub fn value_name<'a>(prop: &str, value: &'a str) -> &'a str {
+    match prop {
+        "font-family" => FONTS.iter().position(|f| *f == value).map_or(value, |i| FONT_NAMES[i]),
+        _ => value,
+    }
+}
 
 /// Each value a hand edit sets, checked against what that property may hold. The page
 /// is a site visitor's too: nothing but these values reaches its stylesheet.
 pub fn check(prop: &str, value: &str) -> Result<String, String> {
     let v = value.trim();
+    let one_of = |list: &[&str]| list.contains(&v).then(|| v.to_string());
     let ok = match prop {
         "color" | "background-color" | "border-color" => color(v),
         "font-size" => number_in(v, "px", 6.0, 400.0),
         "font-weight" => v.parse::<u16>().ok().filter(|w| (100..=900).contains(w) && w % 100 == 0).map(|w| w.to_string()),
-        "font-style" => ["normal", "italic"].contains(&v).then(|| v.to_string()),
-        "text-decoration-line" => ["none", "underline", "line-through"].contains(&v).then(|| v.to_string()),
-        "text-align" => ["left", "center", "right", "justify"].contains(&v).then(|| v.to_string()),
+        "font-style" => one_of(&["normal", "italic"]),
+        "font-family" => one_of(&FONTS),
+        "text-decoration-line" => one_of(&["none", "underline", "line-through"]),
+        "text-align" => one_of(&["left", "center", "right", "justify"]),
         "line-height" => v.parse::<f64>().ok().filter(|n| (0.5..=4.0).contains(n)).map(|n| format!("{}", (n * 100.0).round() / 100.0)),
         "letter-spacing" => number_in(v, "em", -0.2, 1.0),
         "border-radius" => number_in(v, "px", 0.0, 999.0),
         "border-width" => number_in(v, "px", 0.0, 20.0),
-        "padding" => number_in(v, "px", 0.0, 400.0),
+        // A border is solid unless said otherwise (`rule`): solid is said by clearing this.
+        "border-style" => one_of(&["dashed", "dotted"]),
+        "padding" | "padding-block" | "padding-inline" | "gap" => number_in(v, "px", 0.0, 400.0),
+        "margin-top" | "margin-bottom" => number_in(v, "px", -400.0, 800.0),
         "opacity" => v.parse::<f64>().ok().filter(|n| (0.0..=1.0).contains(n)).map(|n| format!("{}", (n * 100.0).round() / 100.0)),
-        "box-shadow" => SHADOWS.contains(&v).then(|| v.to_string()),
-        "translate" => v.split_once(' ').and_then(|(x, y)| Some(format!("{} {}", number_in(x, "px", -5000.0, 5000.0)?, number_in(y.trim(), "px", -5000.0, 5000.0)?))),
-        "width" | "height" => number_in(v, "px", 1.0, 5000.0),
+        "box-shadow" => one_of(&SHADOWS),
+        "translate" => pair(v, "px", -5000.0, 5000.0),
+        "rotate" => number_in(v, "deg", -360.0, 360.0),
+        "width" => number_in(v, "px", 1.0, 5000.0),
+        // A height may be left to the content, or to the proportions the element is given (`aspect-ratio`).
+        "height" => if v == "auto" { Some(v.into()) } else { number_in(v, "px", 1.0, 5000.0) },
         "z-index" => v.parse::<i32>().ok().filter(|n| (-50..=50).contains(n)).map(|n| n.to_string()),
-        "display" => (v == "none").then(|| v.to_string()),
+        "display" => one_of(&["none"]),
+        "overflow" => one_of(&["hidden", "visible"]),
+        "background-image" => gradient(v),
+        "object-fit" => one_of(&["cover", "contain", "fill"]),
+        "object-position" => pair(v, "%", 0.0, 100.0),
+        "aspect-ratio" => ratio(v),
+        "filter" => filter(v),
         _ => return Err(format!("不能在画板上改“{prop}”。")),
     };
     ok.ok_or_else(|| format!("“{prop}”不能设成“{value}”。"))
@@ -508,7 +627,7 @@ fn rule(key: &str, props: &Map<String, Value>, scaled: bool) -> Option<String> {
         return None;
     }
     let mut extra = String::new();
-    if props.contains_key("border-width") {
+    if props.contains_key("border-width") && !props.contains_key("border-style") {
         extra.push_str(";border-style:solid !important");
     }
     if props.contains_key("width") || props.contains_key("height") {
@@ -867,18 +986,90 @@ pub fn shift(doc: &Value, path: &str, from: usize, by: isize) -> Value {
     doc
 }
 
+/// What the pen adds, by kind: plain markup with its own look, so it shows on any site, in Chinese and in
+/// English. Each is one element; a block (a section, columns, a card) holds a few of its own, each of which is
+/// selected and changed like any other once it is on the page.
+const NEW: [(&str, &str, &str); 18] = [
+    ("text", "<p style=\"margin:0;width:fit-content\">双击改文字</p>", "<p style=\"margin:0;width:fit-content\">Double-click to edit</p>"),
+    ("heading", "<h2 style=\"margin:0;width:fit-content;font-size:36px;line-height:1.2\">标题</h2>", "<h2 style=\"margin:0;width:fit-content;font-size:36px;line-height:1.2\">Heading</h2>"),
+    ("subheading", "<h3 style=\"margin:0;width:fit-content;font-size:22px;line-height:1.3\">小标题</h3>", "<h3 style=\"margin:0;width:fit-content;font-size:22px;line-height:1.3\">Subheading</h3>"),
+    (
+        "quote",
+        "<blockquote style=\"margin:0;width:fit-content;padding:4px 0 4px 16px;border-left:3px solid currentColor;font-size:18px\">一句值得引用的话。</blockquote>",
+        "<blockquote style=\"margin:0;width:fit-content;padding:4px 0 4px 16px;border-left:3px solid currentColor;font-size:18px\">A line worth quoting.</blockquote>",
+    ),
+    (
+        "list",
+        "<ul style=\"margin:0;width:fit-content;padding-left:1.3em\"><li>第一项</li><li>第二项</li><li>第三项</li></ul>",
+        "<ul style=\"margin:0;width:fit-content;padding-left:1.3em\"><li>First</li><li>Second</li><li>Third</li></ul>",
+    ),
+    ("link", "<a href=\"#\" style=\"color:inherit;text-decoration:underline\">链接</a>", "<a href=\"#\" style=\"color:inherit;text-decoration:underline\">Link</a>"),
+    (
+        "button",
+        "<a href=\"#\" style=\"display:inline-block;padding:12px 24px;border-radius:999px;background:#1d1d1f;color:#fff;text-decoration:none\">按钮</a>",
+        "<a href=\"#\" style=\"display:inline-block;padding:12px 24px;border-radius:999px;background:#1d1d1f;color:#fff;text-decoration:none\">Button</a>",
+    ),
+    ("rect", "<div style=\"width:160px;height:100px;border-radius:8px;background:#e5e5ea\"></div>", ""),
+    ("circle", "<div style=\"width:100px;height:100px;border-radius:50%;background:#e5e5ea\"></div>", ""),
+    ("triangle", "<div style=\"width:110px;height:100px;background:#e5e5ea;clip-path:polygon(50% 0,100% 100%,0 100%)\"></div>", ""),
+    (
+        "star",
+        "<div style=\"width:100px;height:100px;background:#f5b700;clip-path:polygon(50% 0,61% 35%,98% 35%,68% 57%,79% 91%,50% 70%,21% 91%,32% 57%,2% 35%,39% 35%)\"></div>",
+        "",
+    ),
+    ("line", "<hr style=\"width:200px;margin:0;border:0;border-top:2px solid #1d1d1f\">", ""),
+    ("divider", "<hr style=\"width:100%;margin:24px 0;border:0;border-top:1px solid #d2d2d7\">", ""),
+    ("spacer", "<div style=\"height:48px\" aria-hidden=\"true\"></div>", ""),
+    (
+        "section",
+        "<section style=\"padding:64px 24px\"><h2 style=\"margin:0 0 12px;font-size:32px;line-height:1.2\">新的一节</h2><p style=\"margin:0\">在这里写这一节的内容。</p></section>",
+        "<section style=\"padding:64px 24px\"><h2 style=\"margin:0 0 12px;font-size:32px;line-height:1.2\">A new section</h2><p style=\"margin:0\">Write this section here.</p></section>",
+    ),
+    (
+        "columns2",
+        "<div style=\"display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:24px\"><div><h3 style=\"margin:0 0 8px\">左栏</h3><p style=\"margin:0\">这一栏的内容。</p></div><div><h3 style=\"margin:0 0 8px\">右栏</h3><p style=\"margin:0\">这一栏的内容。</p></div></div>",
+        "<div style=\"display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:24px\"><div><h3 style=\"margin:0 0 8px\">Left</h3><p style=\"margin:0\">What this column says.</p></div><div><h3 style=\"margin:0 0 8px\">Right</h3><p style=\"margin:0\">What this column says.</p></div></div>",
+    ),
+    (
+        "columns3",
+        "<div style=\"display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:24px\"><div><h3 style=\"margin:0 0 8px\">第一栏</h3><p style=\"margin:0\">这一栏的内容。</p></div><div><h3 style=\"margin:0 0 8px\">第二栏</h3><p style=\"margin:0\">这一栏的内容。</p></div><div><h3 style=\"margin:0 0 8px\">第三栏</h3><p style=\"margin:0\">这一栏的内容。</p></div></div>",
+        "<div style=\"display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:24px\"><div><h3 style=\"margin:0 0 8px\">One</h3><p style=\"margin:0\">What this column says.</p></div><div><h3 style=\"margin:0 0 8px\">Two</h3><p style=\"margin:0\">What this column says.</p></div><div><h3 style=\"margin:0 0 8px\">Three</h3><p style=\"margin:0\">What this column says.</p></div></div>",
+    ),
+    (
+        "card",
+        "<div style=\"width:280px;padding:24px;border-radius:16px;background:#fff;color:#1d1d1f;box-shadow:0 8px 24px -8px rgba(16,16,24,.25)\"><h3 style=\"margin:0 0 8px\">卡片标题</h3><p style=\"margin:0;color:#6e6e73\">卡片里的说明文字。</p></div>",
+        "<div style=\"width:280px;padding:24px;border-radius:16px;background:#fff;color:#1d1d1f;box-shadow:0 8px 24px -8px rgba(16,16,24,.25)\"><h3 style=\"margin:0 0 8px\">Card title</h3><p style=\"margin:0;color:#6e6e73\">What the card says.</p></div>",
+    ),
+];
+
+/// The kinds the pen adds to a template.
+pub fn kinds() -> impl Iterator<Item = &'static str> {
+    NEW.iter().map(|(kind, ..)| *kind)
+}
+
 /// What the pen adds: one element each, plain markup with its own look, so it shows on any site.
 pub fn new_element(kind: &str, en: bool) -> Option<&'static str> {
-    Some(match kind {
-        "text" if en => "<p style=\"margin:0\">Double-click to edit</p>",
-        "button" if en => "<a href=\"#\" style=\"display:inline-block;padding:12px 24px;border-radius:999px;background:#1d1d1f;color:#fff;text-decoration:none\">Button</a>",
-        "text" =>"<p style=\"margin:0\">双击改文字</p>",
-        "rect" => "<div style=\"width:160px;height:100px;border-radius:8px;background:#e5e5ea\"></div>",
-        "circle" => "<div style=\"width:100px;height:100px;border-radius:50%;background:#e5e5ea\"></div>",
-        "line" => "<hr style=\"width:200px;margin:0;border:0;border-top:2px solid #1d1d1f\">",
-        "button" => "<a href=\"#\" style=\"display:inline-block;padding:12px 24px;border-radius:999px;background:#1d1d1f;color:#fff;text-decoration:none\">按钮</a>",
-        _ => return None,
-    })
+    let (_, zh, english) = NEW.iter().find(|(k, ..)| *k == kind)?;
+    Some(if en && !english.is_empty() { english } else { zh })
+}
+
+/// The most markup that is put into a page as it was written (`embed`).
+pub const MAX_EMBED: usize = 20_000;
+
+/// Markup someone wrote, or copied from where a video, a map or a form is offered, as the one element the pen
+/// adds: what is one element already goes in as it is, anything else inside a block of its own. It is the
+/// writing of a site file by someone who may write them, and is checked as a file is when it is published.
+pub fn embed(markup: &str) -> Result<String, String> {
+    let markup = markup.trim();
+    if markup.is_empty() {
+        return Err("还没有写要放进去的代码。".into());
+    }
+    if markup.len() > MAX_EMBED {
+        return Err(format!("这段代码太长了：最多 {MAX_EMBED} 个字节。更大的写成站点文件。"));
+    }
+    let all = tags(markup);
+    let whole = all.first().filter(|t| t.start == 0 && !UNMARKED.contains(&t.name.as_str())).and_then(|t| element_range(markup, t)).is_some_and(|(_, end)| end == markup.len());
+    Ok(if whole { markup.to_string() } else { format!("<div>{markup}</div>") })
 }
 
 /// The look an element starts with: properties and their values.
@@ -891,13 +1082,26 @@ pub fn new_body_element(kind: &str, en: bool) -> Option<(&'static str, Look)> {
     const ROUND: [(&str, &str); 4] = [("width", "100px"), ("height", "100px"), ("border-radius", "999px"), ("background-color", "#e5e5ea")];
     const LINE: [(&str, &str); 3] = [("width", "200px"), ("border-width", "1px"), ("border-color", "#1d1d1f")];
     const BUTTON: [(&str, &str); 5] = [("padding", "12px"), ("border-radius", "999px"), ("background-color", "#1d1d1f"), ("color", "#ffffff"), ("text-decoration-line", "none")];
+    const GAP: [(&str, &str); 1] = [("height", "48px")];
     Some(match kind {
         "text" if en => ("<p>Double-click to edit</p>", &[]),
+        "heading" if en => ("<h2>Heading</h2>", &[]),
+        "subheading" if en => ("<h3>Subheading</h3>", &[]),
+        "quote" if en => ("<blockquote>A line worth quoting.</blockquote>", &[]),
+        "list" if en => ("<ul><li>First</li><li>Second</li><li>Third</li></ul>", &[]),
+        "link" if en => ("<p><a href=\"#\">Link</a></p>", &[]),
         "button" if en => ("<a href=\"#\">Button</a>", &BUTTON),
         "text" => ("<p>双击改文字</p>", &[]),
+        "heading" => ("<h2>标题</h2>", &[]),
+        "subheading" => ("<h3>小标题</h3>", &[]),
+        "quote" => ("<blockquote>一句值得引用的话。</blockquote>", &[]),
+        "list" => ("<ul><li>第一项</li><li>第二项</li><li>第三项</li></ul>", &[]),
+        "link" => ("<p><a href=\"#\">链接</a></p>", &[]),
         "rect" => ("<div></div>", &BOX),
         "circle" => ("<div></div>", &ROUND),
         "line" => ("<hr>", &LINE),
+        "divider" => ("<hr>", &[]),
+        "spacer" => ("<div></div>", &GAP),
         "button" => ("<a href=\"#\">按钮</a>", &BUTTON),
         _ => return None,
     })
@@ -910,7 +1114,8 @@ pub fn body_image(url: &str) -> Result<(String, Look), String> {
 
 /// An uploaded file's address, the only image source the canvas writes into a template.
 fn upload_url(url: &str) -> Result<&str, String> {
-    let ok = url.starts_with("/uploads/") && !url.contains("..") && url.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b));
+    // Another system than the first keeps its uploads under `/uploads/~<name>/`.
+    let ok = url.starts_with("/uploads/") && !url.contains("..") && url.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-~".contains(&b));
     ok.then_some(url).ok_or_else(|| format!("“{url}”不是上传的文件。"))
 }
 
@@ -926,6 +1131,11 @@ pub fn replace_image(src: &str, n: usize, url: &str) -> Result<String, String> {
     let tag = all.get(n.wrapping_sub(1)).ok_or("这个元素已经不在文件里了：请刷新预览。")?;
     if tag.name != "img" {
         return Err("只有图片能换图片。".into());
+    }
+    // One written in the file is one picture. One that comes from data is a different picture for every record:
+    // it is changed where it is kept.
+    if attrs(src, tag).iter().any(|a| a.name == "src" && a.value.contains(['{', '}'])) {
+        return Err("这张图片来自数据（每条内容各有一张），不能在画板上直接换：到那条内容里换它的图片，或者在对话里说。".into());
     }
     // The tag rewritten without its src and srcset attributes (each with the space before it).
     let mut out = String::from(&src[..tag.name_end]);
@@ -968,6 +1178,59 @@ pub fn add_markup(src: &str, n: usize, markup: &str) -> Result<(String, usize), 
     };
     let new_n = all.iter().filter(|t| t.start < at).count() + 1;
     Ok((format!("{}{markup}{}", &src[..at], &src[at..]), new_n))
+}
+
+/// Adds `markup` (one element) right after the element at position `n`, as its next neighbour: what is added
+/// to the flow of a page (a section, a divider, columns) goes after the block that was pointed at. Returns the
+/// new source and the new element's position.
+pub fn add_after(src: &str, n: usize, markup: &str) -> Result<(String, usize), String> {
+    let all = tags(src);
+    let tag = all.get(n.wrapping_sub(1)).ok_or("这个元素已经不在文件里了：请刷新预览。")?;
+    let (_, at) = element_range(src, tag).ok_or("找不到这个元素的结尾：这里放不了新元素。")?;
+    let new_n = all.iter().filter(|t| t.start < at).count() + 1;
+    Ok((format!("{}{markup}{}", &src[..at], &src[at..]), new_n))
+}
+
+/// What an image says to someone who cannot see it, when it is written in the file (not taken from data).
+pub fn alt_of(src: &str, tag: &Tag) -> Option<String> {
+    (tag.name == "img").then(|| attrs(src, tag).into_iter().find(|a| a.name == "alt").map(|a| unescape_attr(&a.value)).unwrap_or_default()).filter(|v| !v.contains(['{', '}']))
+}
+
+/// Where the image at `tag` comes from, when that is an uploaded file written in the file.
+pub fn image_of(src: &str, tag: &Tag) -> Option<String> {
+    (tag.name == "img").then(|| attrs(src, tag).into_iter().find(|a| a.name == "src").map(|a| a.value)).flatten().filter(|v| upload_url(v.split('?').next().unwrap_or_default()).is_ok())
+}
+
+/// Sets what the `<img>` at position `n` says to someone who cannot see it. Returns the new source and what it
+/// said before.
+pub fn set_alt(src: &str, n: usize, alt: &str) -> Result<(String, String), String> {
+    let alt = alt.trim();
+    if alt.chars().count() > 300 || alt.chars().any(|c| c.is_control() || c == '{' || c == '}') {
+        return Err("图片的说明最多 300 个字，不能换行，也不能有花括号。".into());
+    }
+    let all = tags(src);
+    let tag = all.get(n.wrapping_sub(1)).ok_or("这个元素已经不在文件里了：请刷新预览。")?;
+    if tag.name != "img" {
+        return Err("只有图片有说明文字。".into());
+    }
+    let old = attrs(src, tag).into_iter().find(|a| a.name == "alt");
+    if old.as_ref().is_some_and(|a| a.value.contains(['{', '}'])) {
+        return Err("这张图片的说明来自数据或模板代码，不能在画板上直接改：请在对话里说。".into());
+    }
+    let mut out = format!("{} alt=\"{}\"", &src[..tag.name_end], attr(alt));
+    match &old {
+        Some(a) => {
+            out.push_str(&src[tag.name_end..a.range.0]);
+            out.push_str(&src[a.range.1..]);
+        }
+        None => out.push_str(&src[tag.name_end..]),
+    }
+    Ok((out, old.map(|a| unescape_attr(&a.value)).unwrap_or_default()))
+}
+
+/// An attribute's value as it was typed (`attr` turned back).
+fn unescape_attr(value: &str) -> String {
+    value.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
 // ---- pages ----
@@ -1255,7 +1518,7 @@ fn written_rule(id: &str, tier: &str, props: &Map<String, Value>) -> Option<Stri
     if decls.is_empty() {
         return None;
     }
-    if props.contains_key("border-width") {
+    if props.contains_key("border-width") && !props.contains_key("border-style") {
         decls.push("border-style:solid !important".into());
     }
     if props.contains_key("width") || props.contains_key("height") {

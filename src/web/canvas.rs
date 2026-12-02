@@ -678,7 +678,7 @@ fn add_to_body(app: &Office, conn: &Connection, user: &AdminUser, path: &str, so
     let src = format!("{path}#{n}");
     let entry = stage(app, conn, user, path, &new, &json!({ "kind": "add", "src": src, "added": added }))?;
     restyle(conn, user, path, |doc| {
-        let mut doc = canvas::shift(doc, path, n, 1);
+        let mut doc = canvas::shift(doc, path, n, canvas::tags(markup).len().max(1) as isize);
         if let Some(tag) = canvas::tags(&new).into_iter().nth(n - 1) {
             let fp = canvas::fingerprint(&new, &tag);
             for (prop, value) in look {
@@ -794,17 +794,64 @@ pub async fn link(app: Office, Extension(user): Extension<AdminUser>, Form(f): F
 }
 
 #[derive(Deserialize)]
+pub struct AltForm {
+    csrf: String,
+    src: String,
+    alt: String,
+}
+
+/// Says what an image shows, for someone who cannot see it.
+pub async fn alt(app: Office, Extension(user): Extension<AdminUser>, Form(f): Form<AltForm>) -> Response {
+    blocking(move || {
+        allowed(&user, &f.csrf)?;
+        let conn = app.sys.conn();
+        let (path, source, tag) = element(&conn, &f.src, "img")?;
+        let (new, old) = canvas::set_alt(&source, tag.n, &f.alt).map_err(bad)?;
+        let mut what = what("alt", &path, &source, &tag);
+        what["old"] = json!(old);
+        what["new"] = json!(f.alt.trim());
+        let entry = stage(&app, &conn, &user, &path, &new, &what)?;
+        done(&conn, json!({ "entry": entry }))
+    })
+    .await
+}
+
+/// The pictures in this system's library, newest first: what the canvas offers to put on a page.
+pub async fn library(app: Office) -> Response {
+    blocking(move || {
+        let base = app.sys.upload_url();
+        let files: Vec<Value> = crate::media::list(&app.sys)
+            .into_iter()
+            .filter(|(_, image)| *image)
+            .take(300)
+            .map(|(name, _)| {
+                let size = crate::media::info(&app.sys, &name);
+                json!({ "url": format!("{base}{name}"), "width": size.map(|s| s.0), "height": size.map(|s| s.1) })
+            })
+            .collect();
+        Ok(Out::Json(json!({ "files": files })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
 pub struct AddForm {
     csrf: String,
     /// The element clicked: the new one goes into it, or into the nearest block around it.
     #[serde(default)]
     src: String,
-    /// `text`, `rect`, `circle`, `line` or `button`.
+    /// One of `canvas::kinds`, or `embed` for `markup`.
     kind: String,
     /// On a record's own page, the rich text the page said is that record's (`data-hc-field`): what the pen
     /// adds there is the record's, not the template's.
     #[serde(default)]
     field: String,
+    /// `after`: right after the element at `src`, in the flow of the page, not inside it.
+    #[serde(default)]
+    place: String,
+    /// For `embed`: the markup to put in, as it was written.
+    #[serde(default)]
+    markup: String,
 }
 
 /// Adds an element with the pen. Returns its `src`, so the preview can put it where the click was.
@@ -813,14 +860,31 @@ pub async fn add(app: Office, Extension(user): Extension<AdminUser>, Form(f): Fo
         allowed(&user, &f.csrf)?;
         let en = crate::i18n::Lang::of_prefs(&user.prefs) == crate::i18n::Lang::En;
         let conn = app.sys.conn();
+        let embed = f.kind == "embed";
         if let Some((path, source, after)) = body_place(&conn, &f.src, &f.field)? {
-            let (markup, look) = canvas::new_body_element(&f.kind, en).ok_or_else(|| bad(format!("不能添加“{}”。", f.kind)))?;
+            if embed {
+                return Err(bad("正文里放不了代码：正文只有文字、图片和简单的形状。把它加在页面的模板里（不在这条内容自己的页面上加），或者在对话里说。"));
+            }
+            let (markup, look) = canvas::new_body_element(&f.kind, en).ok_or_else(|| bad(format!("正文里不能添加“{}”。", f.kind)))?;
             return add_to_body(&app, &conn, &user, &path, &source, after, markup, look, &f.kind);
         }
         let (path, source, tag) = element(&conn, &f.src, "")?;
-        let (new, n) = canvas::add(&source, tag.n, &f.kind, en).map_err(bad)?;
+        let written;
+        let markup = match embed {
+            true => {
+                written = canvas::embed(&f.markup).map_err(bad)?;
+                written.as_str()
+            }
+            false => canvas::new_element(&f.kind, en).ok_or_else(|| bad(format!("不能添加“{}”。", f.kind)))?,
+        };
+        let (new, n) = match f.place.as_str() {
+            "after" => canvas::add_after(&source, tag.n, markup),
+            _ => canvas::add_markup(&source, tag.n, markup),
+        }
+        .map_err(bad)?;
         let entry = stage(&app, &conn, &user, &path, &new, &json!({ "kind": "add", "src": format!("{path}#{n}"), "added": f.kind }))?;
-        shift_canvas(&conn, &user, &path, n, 1)?;
+        // A block brings elements of its own: every one of them moves those after it.
+        shift_canvas(&conn, &user, &path, n, canvas::tags(markup).len().max(1) as isize)?;
         done(&conn, json!({ "src": format!("{path}#{n}"), "entry": entry }))
     })
     .await
@@ -836,9 +900,12 @@ pub async fn image(app: Office, Extension(user): Extension<AdminUser>, req: axum
     blocking(move || {
         // `checked` has seen the CSRF token.
         may_edit(&user)?;
-        let Some((_, name, bytes)) = posted.files.iter().find(|(input, _, _)| input == "file") else {
+        // A picture sent now, or one that is in the library already (`url`).
+        let sent = posted.files.iter().find(|(input, _, _)| input == "file");
+        let chosen = posted.one("url").to_string();
+        if sent.is_none() && chosen.is_empty() {
             return Err(bad("没有收到图片：请先选一张。"));
-        };
+        }
         let src = posted.one("src").to_string();
         let replace = match posted.one("mode") {
             "replace" => true,
@@ -857,7 +924,15 @@ pub async fn image(app: Office, Extension(user): Extension<AdminUser>, req: axum
             }
         }
         // Uploads are checked by their content: images and PDFs. Only an image fits here.
-        let url = crate::media::store_upload(&app.sys, name, bytes).map_err(bad)?;
+        let url = match sent {
+            Some((_, name, bytes)) => crate::media::store_upload(&app.sys, name, bytes).map_err(bad)?,
+            // One of this system's own stored pictures, and nothing else.
+            None => {
+                let base = app.sys.upload_url();
+                let known = chosen.strip_prefix(base.as_str()).filter(|name| !name.contains('/') && crate::media::info(&app.sys, name).is_some());
+                known.map(|_| chosen.clone()).ok_or_else(|| bad("素材库里没有这张图片：请重新选一张。"))?
+            }
+        };
         if url.ends_with(".pdf") {
             return Err(bad("这里只能用图片，不能用 PDF。"));
         }
@@ -940,7 +1015,14 @@ pub async fn info(app: Office, axum::extract::Query(q): axum::extract::Query<Inf
                 }
             }
         }
-        Ok(Out::Json(json!({ "pages": pages, "tiers": tiers, "href": canvas::link_of(&source, &tag), "record": own.filter(|_| body.is_none()) })))
+        Ok(Out::Json(json!({
+            "pages": pages,
+            "tiers": tiers,
+            "href": canvas::link_of(&source, &tag),
+            "alt": canvas::alt_of(&source, &tag),
+            "image": canvas::image_of(&source, &tag),
+            "record": own.filter(|_| body.is_none()),
+        })))
     })
     .await
 }
@@ -1049,6 +1131,7 @@ fn said(lang: crate::i18n::Lang, e: &hand::Entry) -> String {
         "later" => "往后移了一位",
         "add" => "添加了元素",
         "image" => "换了图片",
+        "alt" => "改了图片的说明",
         "page" => "新建了网页",
         "new" => "新建了内容",
         "nav" => "在导航里加了链接",

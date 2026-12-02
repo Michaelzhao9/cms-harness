@@ -930,7 +930,7 @@ fn setting_pairs(key: &str, old: &Value, new: &Value) -> Vec<Value> {
         return vec![json!({ "field": "站点名称", "old": old.as_str(), "new": new.as_str().map(String::from).or_else(gone) })];
     }
     if key == crate::canvas::KEY {
-        // One row per changed property: element (its file and position), width, property.
+        // One row per changed property: element (its file and position), width, and what the property is called.
         let flat = |v: &Value| {
             let mut m = std::collections::BTreeMap::new();
             for (el, e) in v["els"].as_object().into_iter().flatten() {
@@ -949,10 +949,11 @@ fn setting_pairs(key: &str, old: &Value, new: &Value) -> Vec<Value> {
         let (o, n) = (flat(old), flat(new));
         let label = |(el, tier, p): &(String, String, String)| {
             let tier = match tier.as_str() { "desktop" => "电脑", "tablet" => "平板", "mobile" => "手机", _ => "所有宽度" };
-            format!("{el} · {tier} · {p}")
+            format!("{el} · {tier} · {}", crate::canvas::prop_name(p))
         };
-        let mut out: Vec<Value> = n.iter().filter(|(k, v)| o.get(*k) != Some(*v)).map(|(k, v)| json!({ "field": label(k), "old": o.get(k), "new": v })).collect();
-        out.extend(o.iter().filter(|(k, _)| !n.contains_key(*k)).map(|(k, v)| json!({ "field": label(k), "old": v, "new": gone() })));
+        let said = |k: &(String, String, String), v: &String| crate::canvas::value_name(&k.2, v).to_string();
+        let mut out: Vec<Value> = n.iter().filter(|(k, v)| o.get(*k) != Some(*v)).map(|(k, v)| json!({ "field": label(k), "old": o.get(k).map(|old| said(k, old)), "new": said(k, v) })).collect();
+        out.extend(o.iter().filter(|(k, _)| !n.contains_key(*k)).map(|(k, v)| json!({ "field": label(k), "old": said(k, v), "new": gone() })));
         return out;
     }
     if key == "script_origins" {

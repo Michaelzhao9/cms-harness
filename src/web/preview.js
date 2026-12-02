@@ -13,6 +13,9 @@
 //                   {type:"hc:navigated", path, canBack, canForward}
 //                   {type:"hc:select", src, tag, text, rect, style, menu, own} {type:"hc:rect", rect} {type:"hc:deselect"} {type:"hc:text", src, text, was, field, next}
 //                   {type:"hc:drop", file, src, tag, replace, field, x, y, sx, sy} (a picture dropped or pasted in)
+//                   {type:"hc:add", kind, src, place, x, y, w, h, sx, sy} (the pen: a click, or a box drawn to size)
+//                   {type:"hc:open", what:"image", src} (a picture was double-clicked)
+// admin -> preview: {type:"hc:tool", kind, flow} {type:"hc:choose", src} {type:"hc:place", src, x, y, w, h, sx, sy}
 // The canvas (selecting, editing text) only reports: the admin page checks and saves every edit.
 
 // In the sandbox (no allow-same-origin) reading localStorage, sessionStorage or document.cookie throws, and a page
@@ -216,6 +219,9 @@
   };
   const rings = new Map(); // a marked element -> its ring and its dot (two elements can carry one change number)
   const hoverBox = make("hc-hover");
+  const overBox = make("hc-over"); // what a click would select: the element under the pointer
+  const drawBox = make("hc-draw"); // the box being drawn with a tool
+  const insertLine = make("hc-insert"); // where a block added to the flow of the page would go
   const sames = []; // boxes for the other elements from the selected one's template line
   const selBox = make("hc-sel");
   const SPOTS = [[0, 0], [.5, 0], [1, 0], [0, .5], [1, .5], [0, 1], [.5, 1], [1, 1]];
@@ -235,12 +241,16 @@
     const on = sel && sel.isConnected ? sel : null;
     // A page that moves by itself (an animation, a ticker) brings us here every frame: with nothing to outline
     // and nothing outlined, that is all that happens.
-    if (!list.length && !drawn && !hov && !on && !guides.length && !picked.length) return;
+    const over = !picking && !tool && !drag && !editing && under && under.isConnected && under !== on ? under : null;
+    const into = tool && toolFlow && flowAt && flowAt.isConnected ? flowAt : null;
+    if (!list.length && !drawn && !hov && !on && !guides.length && !picked.length && !over && !into && !drawing) return;
 
     // Everything is measured first and written after: a write between two measurements makes the browser lay
     // the page out again for the second.
     const markRects = list.map(rectOf);
     const hovRect = hov && hov.getBoundingClientRect();
+    const overRect = over && over.getBoundingClientRect();
+    const intoRect = into && into.getBoundingClientRect();
     // While it is dragged, the selected element's template line is the list found when the drag began.
     const others = on ? (drag && drag.el === on ? drag.same : Array.from(sameAs(on))).filter((el) => el !== on) : [];
     const otherRects = others.map((el) => el.getBoundingClientRect());
@@ -272,6 +282,12 @@
 
     if (hov) put(hoverBox, hovRect.left, hovRect.top, hovRect.width, hovRect.height);
     else hoverBox.hidden = true;
+    if (over) put(overBox, overRect.left, overRect.top, overRect.width, overRect.height);
+    else overBox.hidden = true;
+    if (into) { put(insertLine, intoRect.left, intoRect.bottom + 2, intoRect.width, 4); put(overBox, intoRect.left, intoRect.top, intoRect.width, intoRect.height); }
+    else insertLine.hidden = true;
+    if (drawing && drawing.box) put(drawBox, drawing.box.x, drawing.box.y, drawing.box.w, drawing.box.h);
+    else drawBox.hidden = true;
 
     fit(sames, others.length, "hc-same");
     otherRects.forEach((r, i) => put(sames[i], r.left, r.top, r.width, r.height));
@@ -302,7 +318,7 @@
     fit(pickedBoxes, picked.length, "hc-picked");
     pickedRects.forEach((r, i) => put(pickedBoxes[i], r.left, r.top, r.width, r.height));
 
-    drawn = live.size > 0 || !!hov || !!on || guides.length > 0 || picked.length > 0;
+    drawn = live.size > 0 || !!hov || !!on || guides.length > 0 || picked.length > 0 || !!over || !!into || !!drawing;
     if (on) reportRect(b);
   };
   let queued = false;
@@ -359,6 +375,9 @@
   document.addEventListener("mouseover", (e) => {
     const target = e.target instanceof Element ? e.target : null;
     if (picking) { hovered = target; redraw(); return; }
+    const at = sourceOf(target);
+    if (tool && toolFlow) { const b = blockOf(at, toolFlow === "page"); if (b !== flowAt) { flowAt = b; redraw(); } }
+    if (at !== under) { under = at; redraw(); }
     const mark = target && target.closest("[data-hc-change]");
     const n = mark ? Number(mark.dataset.hcChange) : null;
     if (n !== pointed) { pointed = n; redraw(); }
@@ -373,6 +392,7 @@
     redraw();
     send({ type: "hc:picked", items: picked.map(itemOf) });
   }, true);
+  document.addEventListener("mouseleave", () => { if (under || flowAt) { under = null; flowAt = null; redraw(); } });
   document.addEventListener("submit", (e) => { if (picking) e.preventDefault(); }, true);
   document.addEventListener("keydown", (e) => { if (picking && e.key === "Escape") setPicking(false); }, true);
 
@@ -381,6 +401,9 @@
   // Anything longer, a right-click, or a click on something that does nothing selects instead.
   const HOLD = 200, MOVE = 4;
   let sel = null; // the selected element
+  let under = null; // the element under the pointer, which a click would select
+  let flowAt = null; // the block a tool that adds to the flow of the page would add after
+  let drawing = null; // a box being drawn with a tool: {x0, y0, box}
   let sharedSel = false; // it is in a template other pages use too (the admin says so)
   let editing = null; // the element whose text is being edited, and its text before
   let before = "";
@@ -396,7 +419,29 @@
     const svg = t.closest("svg");
     return (svg || t).closest("[data-hc-src]");
   };
-  const STYLE = ["color", "backgroundColor", "fontSize", "fontWeight", "fontStyle", "textDecorationLine", "textAlign", "lineHeight", "borderRadius", "boxShadow", "fontFamily"];
+  const STYLE = ["color", "backgroundColor", "fontSize", "fontWeight", "fontStyle", "textDecorationLine", "textAlign", "lineHeight", "borderRadius", "boxShadow", "fontFamily",
+    "letterSpacing", "opacity", "borderTopWidth", "borderTopColor", "borderTopStyle", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "marginTop", "marginBottom",
+    "rowGap", "rotate", "translate", "overflowX", "backgroundImage", "objectFit", "objectPosition", "aspectRatio", "filter", "zIndex", "display"];
+  // What people call an element, for the path from it up to the page: its tag, and a few of its words.
+  const nameOf = (el) => ({ src: el.dataset.hcSrc, tag: el.localName, text: el.children.length ? "" : (el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 24) });
+  // The elements around one, nearest first: each can be selected in its place (a block covered by what is in it).
+  const parentOf = (el) => { const p = el.parentElement && el.parentElement.closest("[data-hc-src]"); return p && p !== document.body ? p : null; };
+  const pathOf = (el) => { const out = []; for (let p = parentOf(el); p && out.length < 8; p = parentOf(p)) out.push(nameOf(p)); return out; };
+  const childOf = (el) => el.querySelector("[data-hc-src]");
+  // The block an element is part of, where the page's flow goes on after it: the one whose parent holds blocks.
+  const HOLDERS = new Set(["body", "main", "section", "article", "header", "footer", "aside", "div", "form"]);
+  // `page`: the outermost one, a part of the page itself (a new section goes between the page's sections, not into
+  // a card that was pointed at).
+  const blockOf = (el, page) => {
+    let at = null;
+    for (let e = el; e && e !== document.body; e = e.parentElement) {
+      if (!e.dataset || !e.dataset.hcSrc) continue;
+      if (page && e.localName === "main" && at) break;
+      at = e;
+      if (!page && e.parentElement && HOLDERS.has(e.parentElement.localName) && getComputedStyle(e).display !== "inline") break;
+    }
+    return at;
+  };
   const rectOfSel = () => {
     const b = sel.getBoundingClientRect();
     return { x: b.left, y: b.top, w: b.width, h: b.height };
@@ -408,17 +453,19 @@
     const key = [b.left, b.top, b.width, b.height].map(Math.round).join(",");
     if (key !== lastRect) { lastRect = key; send({ type: "hc:rect", rect: { x: b.left, y: b.top, w: b.width, h: b.height } }); }
   }
+  const styleOf = (el) => { const cs = getComputedStyle(el), style = {}; for (const k of STYLE) style[k] = cs[k]; return style; };
   function select(el, menu) {
+    if (!el || !el.dataset || !el.dataset.hcSrc) return;
     if (editing && editing !== el) finishEdit(true);
     if (sel !== el) sharedSel = false;
     sel = el;
     lastRect = "";
-    const cs = getComputedStyle(el);
-    const style = {};
-    for (const k of STYLE) style[k] = cs[k];
+    const style = styleOf(el);
     // On a record's own page (the server marks that record's texts there) an edit is of this one record first.
     const own = !!document.querySelector("[data-hc-own]");
-    send({ type: "hc:select", src: el.dataset.hcSrc, tag: el.localName, text: (el.innerText || "").trim().slice(0, 200), rect: rectOfSel(), style, menu: !!menu, own });
+    const img = el.localName === "img" ? { w: el.naturalWidth, h: el.naturalHeight, src: el.getAttribute("src") || "" } : null;
+    send({ type: "hc:select", src: el.dataset.hcSrc, tag: el.localName, text: (el.innerText || "").trim().slice(0, 200), rect: rectOfSel(), style, menu: menu || null, own,
+      path: pathOf(el), child: !!childOf(el), img, same: sameAs(el).length, view: { w: innerWidth, h: innerHeight } });
     redraw();
   }
   function deselect(tell) {
@@ -600,6 +647,13 @@
     return best;
   };
   document.addEventListener("pointerdown", (e) => {
+    if (tool && e.button === 0 && !picking) {
+      // With a tool, a press begins a box: let go at once and the element is added there at its own size,
+      // drag and it is added at the size drawn.
+      e.preventDefault();
+      drawing = { x0: e.clientX, y0: e.clientY, box: null };
+      return;
+    }
     if (picking || tool || e.button !== 0 || editing && editing.contains(e.target)) return;
     const handle = e.target instanceof Element && e.target.closest(".hc-handle");
     if (handle && sel) {
@@ -613,6 +667,21 @@
     press = { x: e.clientX, y: e.clientY, t: performance.now(), el: sourceOf(e.target), target: e.target };
   }, true);
   document.addEventListener("pointermove", (e) => {
+    if (drawing) {
+      e.preventDefault();
+      const far = Math.hypot(e.clientX - drawing.x0, e.clientY - drawing.y0) > MOVE;
+      // A block added to the flow takes its place and size from the page: it is not drawn.
+      if (!toolFlow && (far || drawing.box)) {
+        let w = Math.abs(e.clientX - drawing.x0), h = Math.abs(e.clientY - drawing.y0);
+        // Shift keeps it square.
+        if (e.shiftKey) w = h = Math.max(w, h);
+        drawing.box = { x: e.clientX < drawing.x0 ? drawing.x0 - w : drawing.x0, y: e.clientY < drawing.y0 ? drawing.y0 - h : drawing.y0, w, h };
+        const text = Math.round(w) + " × " + Math.round(h);
+        if (drawBox.dataset.size !== text) drawBox.dataset.size = text;
+        redraw();
+      }
+      return;
+    }
     if (press && !drag && press.el && Math.hypot(e.clientX - press.x, e.clientY - press.y) > MOVE) {
       const el = press.el;
       select(el);
@@ -626,7 +695,15 @@
     drag.at = { x: e.clientX, y: e.clientY, alt: e.altKey };
     redraw();
   }, true);
-  document.addEventListener("pointerup", () => {
+  document.addEventListener("pointerup", (e) => {
+    if (drawing) {
+      const d = drawing;
+      drawing = null;
+      swallowNext();
+      if (tool) addWith(tool, d.box ? d.box.x : e.clientX, d.box ? d.box.y : e.clientY, d.box && d.box.w >= 8 && d.box.h >= 8 ? d.box : null);
+      redraw();
+      return;
+    }
     const p = press;
     press = null;
     if (drag) {
@@ -655,6 +732,7 @@
     if (drag) restore(drag.same, drag.was);
     press = null;
     drag = null;
+    drawing = null;
     guides = [];
     document.documentElement.classList.remove("hc-dragging");
     redraw();
@@ -669,10 +747,28 @@
   // The pen: with a tool chosen (hc:tool), the next click says where to add. The admin adds it to the template
   // and reloads; then hc:place puts the new element exactly where the click was (in page coordinates).
   let tool = null;
-  const setTool = (kind) => {
+  // What the tool adds goes into the flow of the page, not where it is put: after the block pointed at ("block"),
+  // or after the part of the page that block is in ("page").
+  let toolFlow = "";
+  const setTool = (kind, flow) => {
     tool = kind || null;
+    toolFlow = tool && (flow === "page" || flow === "block") ? flow : "";
+    flowAt = null;
+    drawing = null;
     document.documentElement.classList.toggle("hc-tool", !!tool);
+    redraw();
   };
+  // Says where the tool's element goes: at a point of the view (and a size, when one was drawn), or after a block.
+  function addWith(kind, x, y, box) {
+    const at = elementAt(x, y);
+    // On a record's own page what is added is that record's: it goes into the record's rich text.
+    const own = document.querySelector('[data-hc-own="rich"]');
+    const field = own ? own.dataset.hcField : "";
+    const block = toolFlow && !field ? blockOf(at, toolFlow === "page") : null;
+    if (block) send({ type: "hc:add", kind, src: block.dataset.hcSrc, place: "after", field, sx: scrollX, sy: scrollY });
+    else if (at) send({ type: "hc:add", kind, src: at.dataset.hcSrc, field, x: toolFlow ? null : x + scrollX, y: y + scrollY, w: box ? Math.round(box.w) : null, h: box ? Math.round(box.h) : null, sx: scrollX, sy: scrollY });
+    setTool(null);
+  }
   // Pictures still loading move everything below them when they arrive: what is placed is measured once those in
   // view or above it have (a picture further down moves nothing above it), and three seconds at most.
   const settled = () => Promise.race([
@@ -682,7 +778,7 @@
     }))),
     new Promise((done) => setTimeout(done, 3000)),
   ]);
-  async function placeAt(src, x, y, sx, sy) {
+  async function placeAt(src, x, y, sx, sy, w, h) {
     const el = document.querySelector(`[data-hc-src="${CSS.escape(src)}"]`);
     // Without a point (a pasted picture) it stays where the page puts it.
     if (x == null) { if (el) { el.scrollIntoView({ block: "nearest" }); select(el); } return; }
@@ -696,6 +792,18 @@
     const r = el.getBoundingClientRect();
     const dx = Math.round(x - (r.left + scrollX)), dy = Math.round(y - (r.top + scrollY));
     setProp(el, "translate", `${dx}px ${dy}px`);
+    // Drawn to a size: it is that size from the start.
+    if (w && h) {
+      setProp(el, "box-sizing", "border-box");
+      setProp(el, "max-width", "none");
+      setProp(el, "width", w + "px");
+      // A text grows with what is written in it: only its width was drawn.
+      const tall = !/^(p|h[1-6]|blockquote|ul|ol|a|span)$/.test(el.localName);
+      if (tall) setProp(el, "height", h + "px");
+      select(el);
+      send({ type: "hc:resize", src, w, h: tall ? h : null, x: dx, y: dy, from: [0, 0] });
+      return;
+    }
     select(el);
     send({ type: "hc:move", src, x: dx, y: dy, from: [0, 0] });
   }
@@ -709,16 +817,8 @@
     return document.elementsFromPoint(x, y).map(sourceOf).find(Boolean) || near();
   }
   document.addEventListener("click", (e) => {
-    if (tool) {
-      e.preventDefault();
-      e.stopPropagation();
-      const at = elementAt(e.clientX, e.clientY);
-      // On a record's own page what is added is that record's: it goes into the record's rich text.
-      const own = document.querySelector('[data-hc-own="rich"]');
-      if (at) send({ type: "hc:add", kind: tool, src: at.dataset.hcSrc, field: own ? own.dataset.hcField : "", x: e.clientX + scrollX, y: e.clientY + scrollY, sx: scrollX, sy: scrollY });
-      setTool(null);
-      return;
-    }
+    // With a tool, the press that ended just now has said where (pointerup): its click does nothing.
+    if (tool) { e.preventDefault(); e.stopPropagation(); return; }
     if (picking) return;
     if (swallow) { swallow = false; e.preventDefault(); e.stopPropagation(); return; }
     if (editing && editing.contains(e.target)) return;
@@ -738,6 +838,8 @@
     if (!el || inControl(e.target)) return;
     e.preventDefault();
     if (sel !== el) select(el);
+    // A picture has nothing to write in: it opens to be cropped and adjusted.
+    if (el.localName === "img") return send({ type: "hc:open", what: "image", src: el.dataset.hcSrc });
     startEdit(el);
   }, true);
   document.addEventListener("contextmenu", (e) => {
@@ -745,9 +847,10 @@
     const el = sourceOf(e.target);
     if (!el) return;
     e.preventDefault();
-    select(el, true);
+    select(el, { x: e.clientX, y: e.clientY });
   }, true);
   document.addEventListener("keydown", (e) => {
+    if (tool && e.key === "Escape") { e.preventDefault(); drawing = null; send({ type: "hc:key", key: "escape" }); redraw(); return; }
     if (editing) {
       if (e.key === "Escape") { e.preventDefault(); finishEdit(false); }
       else if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); finishEdit(true, true); }
@@ -756,7 +859,19 @@
     if (picking || !sel || inControl(e.target)) return;
     const mod = e.metaKey || e.ctrlKey;
     if (e.key === "Escape") deselect(true);
+    // Shift+Enter goes out to what holds it; Enter goes into a block, or writes in a text.
+    else if (e.key === "Enter" && e.shiftKey) { e.preventDefault(); const up = parentOf(sel); if (up) select(up); }
+    else if (e.key === "Enter" && sel.localName === "img") { e.preventDefault(); send({ type: "hc:open", what: "image", src: sel.dataset.hcSrc }); }
+    else if (e.key === "Enter" && childOf(sel) && !Array.from(sel.childNodes).some((n) => n.nodeType === 3 && n.data.trim())) { e.preventDefault(); select(childOf(sel)); }
     else if (e.key === "Enter") { e.preventDefault(); startEdit(sel); }
+    else if (e.key === "Tab") {
+      // Tab goes on to the next element beside it, Shift+Tab back.
+      const around = sel.parentElement ? Array.from(sel.parentElement.children).filter((c) => c.dataset && c.dataset.hcSrc) : [];
+      const next = around[around.indexOf(sel) + (e.shiftKey ? -1 : 1)];
+      if (next) { e.preventDefault(); select(next); next.scrollIntoView({ block: "nearest" }); }
+    }
+    else if (mod && (e.key === "]" || e.key === "[")) { e.preventDefault(); send({ type: "hc:key", key: e.key === "]" ? "forward" : "backward" }); }
+    else if (mod && e.key.toLowerCase() === "c" && !String(getSelection()).trim()) send({ type: "hc:key", key: "copy" });
     else if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); send({ type: "hc:key", key: "delete" }); }
     else if (mod && e.key.toLowerCase() === "z") { e.preventDefault(); send({ type: "hc:key", key: e.shiftKey ? "redo" : "undo" }); }
     else if (mod && e.key.toLowerCase() === "d") { e.preventDefault(); send({ type: "hc:key", key: "duplicate" }); }
@@ -814,7 +929,8 @@
   document.addEventListener("paste", (e) => {
     if (editing || picking || inControl(e.target)) return;
     const file = imageIn(e.clipboardData && e.clipboardData.files);
-    if (!file) return;
+    // No picture: the element copied on this page a moment ago is pasted (the admin knows which).
+    if (!file) return send({ type: "hc:key", key: "paste" });
     e.preventDefault();
     const b = sel ? sel.getBoundingClientRect() : null;
     dropAt(file, b ? b.left + Math.min(b.width / 2, 20) : innerWidth / 2, b ? b.top + Math.min(b.height / 2, 20) : innerHeight / 2, false);
@@ -870,7 +986,17 @@
       redraw();
     } else if (m.type === "hc:deselect") deselect(false);
     else if (m.type === "hc:shared") { sharedSel = !!m.on; redraw(); }
-    else if (m.type === "hc:tool") setTool(typeof m.kind === "string" ? m.kind : null);
+    else if (m.type === "hc:tool") setTool(typeof m.kind === "string" ? m.kind : null, m.flow);
+    // The admin changed how the selected element looks: what it is now, for the panel that shows it.
+    else if (m.type === "hc:measure") { if (sel) send({ type: "hc:measured", src: sel.dataset.hcSrc, style: styleOf(sel), rect: rectOfSel() }); }
+    else if (m.type === "hc:choose" && typeof m.src === "string") {
+      const el = document.querySelector(`[data-hc-src="${CSS.escape(m.src)}"]`);
+      if (el) { el.scrollIntoView({ block: "nearest" }); select(el); }
+    }
+    else if (m.type === "hc:write" && typeof m.src === "string") {
+      const el = document.querySelector(`[data-hc-src="${CSS.escape(m.src)}"]`);
+      if (el) { select(el); startEdit(el); }
+    }
     else if (m.type === "hc:focus" && typeof m.src === "string") {
       const el = document.querySelector(`[data-hc-src="${CSS.escape(m.src)}"]`);
       if (el) {
@@ -885,7 +1011,7 @@
       const el = document.querySelector(`[data-hc-src="${CSS.escape(m.src)}"]`);
       if (el) { el.scrollIntoView({ block: "nearest" }); select(el); startEdit(el); }
     }
-    else if (m.type === "hc:place" && typeof m.src === "string") placeAt(m.src, m.x == null ? null : Number(m.x) || 0, Number(m.y) || 0, Number(m.sx) || 0, Number(m.sy) || 0);
+    else if (m.type === "hc:place" && typeof m.src === "string") placeAt(m.src, m.x == null ? null : Number(m.x) || 0, Number(m.y) || 0, Number(m.sx) || 0, Number(m.sy) || 0, Number(m.w) || 0, Number(m.h) || 0);
     else if (m.type === "hc:scroll-back") scrollBack();
     else if (m.type === "hc:mark-color" && typeof m.color === "string" && CSS.supports("color", m.color)) {
       document.documentElement.style.setProperty("--mark", m.color);
@@ -907,7 +1033,8 @@
     draw();
     const changes = Array.from(new Set(marks().map((el) => Number(el.dataset.hcChange)).concat(pageChanges))).sort((a, b) => a - b);
     if (!firstLoad) send(Object.assign({ type: "hc:navigated" }, where()));
-    send(Object.assign({ type: "hc:ready", changes }, where()));
+    // On a record's own page what the pen adds goes into that record's text, which holds less than a page does.
+    send(Object.assign({ type: "hc:ready", changes, rich: !!document.querySelector('[data-hc-own="rich"]') }, where()));
   };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
   else start();

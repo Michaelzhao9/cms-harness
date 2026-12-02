@@ -252,7 +252,7 @@ async fn the_previews_tools_reach_a_records_body_and_its_layout_is_its_own() {
     sent(&app, &s, "/admin/canvas/style", &[("src", &body(2)), ("tag", "div"), ("tier", "desktop"), ("prop", "width"), ("value", "320px")]).await;
     sent(&app, &s, "/admin/canvas/style", &[("src", &body(1)), ("tag", "p"), ("prop", "color"), ("value", "#ff0000")]).await;
     let (_, _, info) = get_with(&app, &format!("/admin/canvas/info?src={}&page=%2Fnews%2Fmine", body(2).replace('#', "%23")), Some(&s.0)).await;
-    assert_eq!(serde_json::from_str::<Value>(&info).unwrap(), json!({ "pages": 1, "tiers": ["desktop"], "href": null, "record": null }));
+    assert_eq!(serde_json::from_str::<Value>(&info).unwrap(), json!({ "pages": 1, "tiers": ["desktop"], "href": null, "alt": null, "image": null, "record": null }));
 
     // A copy looks like what it copies; what moves takes its look along; what goes takes it away.
     sent(&app, &s, "/admin/canvas/element", &[("src", &body(2)), ("tag", "div"), ("action", "duplicate")]).await;

@@ -58,6 +58,8 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/canvas/image", post(canvas::image).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
         .route("/admin/canvas/reset", post(canvas::reset))
         .route("/admin/canvas/link", post(canvas::link))
+        .route("/admin/canvas/alt", post(canvas::alt))
+        .route("/admin/canvas/library", get(canvas::library))
         .route("/admin/pages/new", post(canvas::new_page))
         .route("/admin/canvas/record", post(canvas::new_record))
         .route("/admin/timers", get(admin::timers))

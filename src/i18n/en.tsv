@@ -2051,3 +2051,130 @@ AI 助理	AI assistant
 按角色	By role
 按人	By person
 这个系统里没有这个角色。	There is no such role in this system.
+选上一层	Select what holds it
+玻璃	Glass
+渐变	Gradient
+样式面板：尺寸、间距、边框、效果	Style panel: size, spacing, border, effects
+裁剪和调整	Crop and adjust
+从素材库选	Choose from the library
+对这个元素	For this element
+改文字	Edit the text
+从素材库换一张	Replace from the library
+样式面板	Style panel
+关闭样式面板	Close the style panel
+它在哪一层里	What it is inside
+位置和大小	Position and size
+旋转	Rotate
+透明	Opacity
+间距	Spacing
+内 ↕	In ↕
+内 ↔	In ↔
+外 ↑	Out ↑
+外 ↓	Out ↓
+间隔	Gap
+字体	Typeface
+跟随页面	As the page
+字重	Weight
+细	Light
+常规	Regular
+中等	Medium
+半粗	Semibold
+粗	Bold
+特粗	Black
+左对齐	Align left
+居中	Centre
+右对齐	Align right
+两端对齐	Justify
+颜色	Colour
+填充	Fill
+底色	Background
+去掉底色	Remove the background
+渐变的起始颜色	Where the gradient starts
+渐变的结束颜色	Where the gradient ends
+渐变的角度	The gradient’s angle
+去掉渐变	Remove the gradient
+现成的渐变	Ready-made gradients
+边框和圆角	Border and corners
+线宽	Width
+线色	Line
+线型	Line style
+实线	Solid
+虚线	Dashed
+点线	Dotted
+效果	Effects
+模糊	Blur
+超出的部分裁掉	Clip what runs over
+怎么填满它的框	How it fills its box
+铺满	Cover
+完整	Whole
+拉伸	Stretch
+比例	Proportions
+原始	Own
+焦点	Focus
+裁掉的时候保留哪一块	Which part to keep when it is cut
+亮度	Brightness
+对比	Contrast
+饱和	Saturation
+黑白	Greyscale
+给看不见图的人的说明	For someone who cannot see it
+这张图上是什么	What this picture shows
+排列	Arrange
+小标题	Subheading
+引用	Quote
+形状和组件	Shapes and parts
+三角	Triangle
+星形	Star
+卡片	Card
+图片和代码	Pictures and code
+传图片	Upload
+版面	Layout
+加在点到的那一块后面	goes after the block you click
+一节	Section
+两栏	2 columns
+三栏	3 columns
+分隔线	Divider
+留白	Space
+选一样，再到页面上点一下，或者拖出大小	Choose one, then click the page or drag to size
+添加：文字、形状、图片、版面	Add: text, shapes, pictures, layout
+上传新的	Upload new
+素材库里还没有图片。上传一张，或者把图片直接拖到页面上。	The library has no pictures yet. Upload one, or drag a picture straight onto the page.
+放一段代码	Put in some code
+视频、地图、表单这些网站给的嵌入代码，或者自己写的 HTML、SVG。它会原样放进页面，和页面一起发布时检查。	The embed code a video, a map or a form gives you, or HTML and SVG of your own. It goes into the page as written, and is checked with the page when it is published.
+到页面上点一下放下	Click the page to place it
+裁剪比例	Crop proportions
+自由	Free
+原比例	Original
+旋转和翻转	Turn and flip
+向左转	Turn left
+向右转	Turn right
+左右翻转	Flip left to right
+上下翻转	Flip top to bottom
+还原	Reset
+用这张	Use this
+黑体（无衬线）	Sans serif
+宋体（衬线）	Serif
+圆体	Rounded
+楷体	Kai (brush)
+等宽	Monospace
+改了图片的说明	Described the image
+还没有写要放进去的代码。	There is no code to put in yet.
+这段代码太长了：最多 {} 个字节。更大的写成站点文件。	This code is too long: {} bytes at most. Write anything larger as a site file.
+找不到这个元素的结尾：这里放不了新元素。	The end of this element cannot be found: nothing can be added here.
+图片的说明最多 300 个字，不能换行，也不能有花括号。	An image’s description is 300 characters at most, on one line, with no curly brackets.
+只有图片有说明文字。	Only an image has a description.
+这张图片的说明来自数据或模板代码，不能在画板上直接改：请在对话里说。	This image’s description comes from data or template code, so the canvas cannot change it: ask in the chat.
+这张图片来自数据（每条内容各有一张），不能在画板上直接换：到那条内容里换它的图片，或者在对话里说。	This image comes from data (each record has its own), so the canvas cannot replace it: change it in that record, or ask in the chat.
+正文里放不了代码：正文只有文字、图片和简单的形状。把它加在页面的模板里（不在这条内容自己的页面上加），或者在对话里说。	Code cannot go into this text, which holds words, pictures and simple shapes only. Add it to the page’s template (not on this record’s own page), or ask in the chat.
+正文里不能添加“{}”。	“{}” cannot be added inside this text.
+素材库里没有这张图片：请重新选一张。	The library has no such picture: choose again.
+上下内边距	Padding, top and bottom
+左右内边距	Padding, sides
+上外边距	Margin above
+下外边距	Margin below
+裁掉超出的	Clip
+图片填充	Image fit
+图片焦点	Image focus
+滤镜	Filter
+改了	changed
+把文件拖到这里，或者点这里选	Drop files here, or click to choose
+可以一次选很多个	several at once is fine

@@ -510,17 +510,41 @@ function dragging(over) {
 
 const dragsFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files') && !e.target.closest?.('input[type=file]');
 
+// The library's own page takes files anywhere outside the chat: they are stored, not sent to the assistant.
+const library = $('[data-upload]');
+const intoLibrary = (e) => !!library && !chat?.contains(e.target);
+if (library) {
+  const input = $('input[type=file]', library);
+  input.addEventListener('change', () => { if (input.files.length) { library.classList.add('sending'); library.requestSubmit(); } });
+}
+
 document.addEventListener('dragover', (e) => {
-  if (!dragsFiles(e)) return;
+  if (!dragsFiles(e) && !(library && [...(e.dataTransfer?.types || [])].includes('Files'))) return;
   e.preventDefault();
+  if (intoLibrary(e)) {
+    e.dataTransfer.dropEffect = 'copy';
+    library.classList.add('over');
+    clearTimeout(library.hcOver);
+    library.hcOver = setTimeout(() => library.classList.remove('over'), 300);
+    return dragging(false);
+  }
   const over = !!chat?.contains(e.target);
   e.dataTransfer.dropEffect = over ? 'copy' : 'none';
   dragging(over);
 });
 
 document.addEventListener('drop', (e) => {
-  if (!dragsFiles(e)) return;
+  if (!dragsFiles(e) && !(library && [...(e.dataTransfer?.types || [])].includes('Files'))) return;
   e.preventDefault();
+  if (intoLibrary(e)) {
+    dragging(null);
+    library.classList.remove('over');
+    const input = $('input[type=file]', library);
+    if (!e.dataTransfer.files.length) return;
+    input.files = e.dataTransfer.files;
+    library.classList.add('sending');
+    return library.requestSubmit();
+  }
   const over = !!chat?.contains(e.target);
   dragging(null);
   if (!over) return;
@@ -1414,6 +1438,8 @@ async function canvasStep(src, edits) {
     undone.length = 0;
   }
   refreshUndo();
+  // What it looks like now, for the panel that shows it.
+  post({ type: 'hc:measure' });
 }
 
 async function canvasSet(prop, value) {
@@ -1431,6 +1457,7 @@ async function canvasUndo(redo) {
     toast(tr('没撤销成', 'Could not undo'), err.message, true);
   }
   refreshUndo();
+  post({ type: 'hc:measure' });
 }
 
 /** Uploads an image for the canvas: added at `src` (`mode` add) or put into the `<img>` at `src` (replace). */
@@ -1441,7 +1468,9 @@ async function canvasImage(src, mode, file, tag = '', field = '') {
   body.set('src', src);
   body.set('mode', mode);
   body.set('tag', tag);
-  body.set('file', file);
+  // A picture sent now, or one the library has already ({url}).
+  if (file instanceof Blob) body.set('file', file);
+  else body.set('url', file.url);
   return saved(await fetch('/admin/canvas/image', { method: 'POST', body, headers: { 'x-hc-fetch': '1' }, credentials: 'same-origin' }));
 }
 
@@ -1473,7 +1502,12 @@ const PRESETS = {
   light: { color: '#1d1d1f', 'background-color': '#f5f5f7', 'border-width': '', 'box-shadow': '' },
   accent: { color: '#1d1d1f', 'background-color': '#f5b700', 'border-width': '', 'box-shadow': '' },
   outline: { 'background-color': 'transparent', 'border-width': '1.5px', 'border-color': '#1d1d1f', 'box-shadow': '' },
+  glass: { color: '#1d1d1f', 'background-color': '#ffffffb3', 'border-width': '1px', 'border-color': '#ffffff', 'box-shadow': '0 8px 24px -8px rgba(16,16,24,.25)' },
+  sunrise: { color: '#ffffff', 'background-image': 'linear-gradient(135deg,#ff9a8b,#ff6a88)', 'border-width': '', 'box-shadow': '' },
 };
+// A plain look takes a gradient away too.
+PRESETS.plain['background-image'] = '';
+for (const k of ['dark', 'light', 'accent', 'outline', 'glass']) PRESETS[k]['background-image'] = 'none';
 const ALIGNS = ['left', 'center', 'right'];
 
 // The desktop preview is never narrower than a desktop (DESKTOP px, where the site's desktop edits apply): a
@@ -1573,13 +1607,18 @@ function placeBar() {
   const w = barSize?.w || 420;
   let top = fr.top - st.top + r.y - h - 14;
   if (top < 8) top = fr.top - st.top + r.y + r.h + 40;
-  const left = Math.max(8, Math.min(fr.left - st.left + r.x - 4, st.width - w - 8));
-  // Never under what floats over the preview at its foot (the chat at the bottom, the pen and its tools): above
-  // the highest of them the bar crosses.
-  for (const over of $$('.chat-floating .chat, [data-pen]')) {
+  // Beside the style panel, never under it.
+  const room = st.width - (insp && !insp.hidden ? insp.offsetWidth : 0);
+  let left = Math.max(8, Math.min(fr.left - st.left + r.x - 4, room - w - 8));
+  // Never under what floats over the preview at its foot (the chat at the bottom, the pen and what it offers): the
+  // bar moves aside when there is room beside it, and above it when there is not.
+  for (const over of $$('.chat-floating .chat, [data-pen-toggle], [data-pen-tools]:not([hidden])')) {
     const o = over.getBoundingClientRect();
     if (!o.width || o.left - st.left > left + w || o.right - st.left < left) continue;
-    if (top + h > o.top - st.top - 8) top = Math.max(8, Math.min(top, o.top - st.top - h - 8));
+    if (top + h <= o.top - st.top - 8 || top >= o.bottom - st.top + 8) continue;
+    const aside = o.left - st.left - w - 8;
+    if (aside >= 8 && over.matches('[data-pen-toggle], [data-pen-tools]')) left = aside;
+    else top = Math.max(8, Math.min(top, o.top - st.top - h - 8));
   }
   cbar.style.top = `${Math.round(top)}px`;
   cbar.style.left = `${Math.round(left)}px`;
@@ -1624,7 +1663,10 @@ function fillBar() {
   scope.title = own
     ? tr('这个元素来自这类内容共用的模板。现在改的只是这一条的页面；点一下改成每一条都改。', 'This element is in the template every record of this kind shares. Edits now change this one record’s page only; click to change every one.')
     : tr('这个元素在共用的模板里，改了会影响所有用它的页面。点一下改成只改这一页。', 'This element is in a shared template: edits change every page using it. Click to edit this page only.');
-  $('[data-c-image]', cbar).hidden = csel.tag !== 'img';
+  $('[data-c-imagemenu]', cbar).hidden = csel.tag !== 'img';
+  $('[data-c-up]', cbar).hidden = !csel.path.length;
+  $('[data-c-panel]', cbar).setAttribute('aria-pressed', String(inspOn));
+  fillInsp();
   // A link whose address is written in the page (not one that comes from data) can be pointed elsewhere.
   const linkMenu = $('[data-c-linkmenu]', cbar);
   linkMenu.hidden = typeof csel.href !== 'string';
@@ -1652,6 +1694,8 @@ async function canvasInfo() {
 function closeBar() {
   csel = null;
   if (cbar) cbar.hidden = true;
+  closeCtx();
+  fillInsp();
 }
 
 if (cbar && frame) {
@@ -1660,7 +1704,13 @@ if (cbar && frame) {
     const m = e.data;
     if (m.type === 'hc:select' && typeof m.src === 'string') {
       const same = csel?.src === m.src;
-      csel = { src: m.src, tag: String(m.tag || ''), text: String(m.text || ''), rect: m.rect || {}, style: m.style || {}, pages: same ? csel.pages : 1, tiers: same ? csel.tiers : [], own: !!m.own, record: same ? csel.record : null };
+      csel = {
+        src: m.src, tag: String(m.tag || ''), text: String(m.text || ''), rect: m.rect || {}, style: m.style || {}, pages: same ? csel.pages : 1, tiers: same ? csel.tiers : [], own: !!m.own, record: same ? csel.record : null,
+        // The elements it is in, nearest first; whether it holds others; a picture's own size and address.
+        path: Array.isArray(m.path) ? m.path.filter((p) => p && typeof p.src === 'string').slice(0, 8) : [], child: !!m.child,
+        img: m.img && typeof m.img === 'object' ? { w: Number(m.img.w) || 0, h: Number(m.img.h) || 0, src: String(m.img.src || '') } : null,
+        href: same ? csel.href : undefined, alt: same ? csel.alt : undefined, image: same ? csel.image : undefined,
+      };
       // A record's own page is that record's to lay out: an edit there is of this one record unless said otherwise.
       // Known as the element is selected, before the drag that may come with the same press is saved.
       if (!same) onlyThisPage = !!m.own;
@@ -1668,13 +1718,28 @@ if (cbar && frame) {
       cbar.hidden = false;
       placeBar();
       canvasInfo();
+      // A right click asks what can be done with it.
+      if (m.menu && typeof m.menu === 'object') openCtx(Number(m.menu.x) || 0, Number(m.menu.y) || 0);
+      else closeCtx();
+    } else if (m.type === 'hc:measured' && csel && m.src === csel.src) {
+      csel.style = m.style || csel.style;
+      if (m.rect) csel.rect = m.rect;
+      fillInsp();
+      placeBar();
+    } else if (m.type === 'hc:open' && m.what === 'image' && csel && m.src === csel.src) {
+      openImageEditor();
     } else if (m.type === 'hc:rect' && csel && m.rect) {
+      // The page scrolled or the element moved under an open menu: the menu is no longer beside it.
+      if (ctx && !ctx.hidden && (Math.abs(m.rect.x - csel.rect.x) > 1 || Math.abs(m.rect.y - csel.rect.y) > 1)) closeCtx();
       csel.rect = m.rect;
       placeBar();
     } else if (m.type === 'hc:deselect' || m.type === 'hc:navigated' || m.type === 'hc:ready') {
       closeBar();
       // A page (re)loaded: positions may have moved, so old undo steps could hit other elements.
       if (m.type === 'hc:ready') {
+        // What was copied is found by where it is in its file: only its own copy leaves that as it was.
+        copied = keepCopied;
+        keepCopied = null;
         handEdited = false;
         done.length = 0;
         undone.length = 0;
@@ -1693,6 +1758,19 @@ if (cbar && frame) {
       if (m.key === 'undo' || m.key === 'redo') canvasUndo(m.key === 'redo');
       else if (m.key === 'delete') canvasElement('remove');
       else if (m.key === 'duplicate') canvasElement('duplicate');
+      else if (m.key === 'forward' || m.key === 'backward') canvasLayer(m.key === 'forward' ? 1 : -1);
+      // Copied, it can be pasted until the page's elements move; pasted, a copy of it is made beside it.
+      else if (m.key === 'copy') copied = { src: csel.src, tag: csel.tag, at: pageAddress() };
+      else if (m.key === 'paste' && copied && copied.at === pageAddress()) {
+        const kept = copied;
+        canvasSave('/admin/canvas/element', { src: kept.src, tag: kept.tag, action: 'duplicate' })
+          .then(() => {
+            closeBar();
+            keepCopied = kept;
+            reloadFrames();
+          })
+          .catch((err) => toast(tr('没贴上', 'Not pasted'), err.message, true));
+      }
     }
   });
   window.addEventListener('resize', placeBarSoon);
@@ -1719,7 +1797,21 @@ if (cbar && frame) {
   for (const b of $$('[data-c-preset]', cbar)) {
     b.addEventListener('click', async () => {
       b.closest('details').removeAttribute('open');
-      for (const [prop, value] of Object.entries(PRESETS[b.dataset.cPreset])) await canvasSet(prop, value);
+      // One step: a look is taken back with one undo.
+      if (csel) await canvasStep(csel.src, Object.entries(PRESETS[b.dataset.cPreset]).map(([prop, value]) => ({ tier: canvasTier(), prop, value })));
+    });
+  }
+  $('[data-c-up]', cbar).addEventListener('click', () => { if (csel?.path.length) post({ type: 'hc:choose', src: csel.path[0].src }); });
+  $('[data-c-panel]', cbar).addEventListener('click', () => showInsp(!inspOn));
+  // A menu of the bar opens where there is room for it: upwards near the foot of the preview.
+  for (const d of $$('.cmenu', cbar)) {
+    d.addEventListener('toggle', () => {
+      const pop = $('.cpop', d);
+      pop.classList.remove('up', 'end');
+      if (!d.open) return;
+      const box = pop.getBoundingClientRect(), st = stage.getBoundingClientRect();
+      if (box.bottom > st.bottom - 8 && box.top - box.height - 44 > st.top) pop.classList.add('up');
+      if (box.right > st.right - 8) pop.classList.add('end');
     });
   }
   for (const b of $$('[data-c-set]', cbar)) {
@@ -1747,7 +1839,9 @@ if (cbar && frame) {
     }
   });
   const cfile = $('[data-c-file]', cbar);
-  $('[data-c-image]', cbar).addEventListener('click', () => cfile.click());
+  $('[data-c-image]', cbar).addEventListener('click', (e) => { e.currentTarget.closest('details').removeAttribute('open'); cfile.click(); });
+  $('[data-c-crop]', cbar).addEventListener('click', (e) => { e.currentTarget.closest('details').removeAttribute('open'); openImageEditor(); });
+  $('[data-c-library]', cbar).addEventListener('click', (e) => { e.currentTarget.closest('details').removeAttribute('open'); replaceFromLibrary(); });
   cfile.addEventListener('change', async () => {
     const file = cfile.files[0];
     cfile.value = '';
@@ -1778,36 +1872,12 @@ if (cbar && frame) {
       saveLink();
     }
   });
-  for (const b of $$('[data-c-move]', cbar)) {
-    b.addEventListener('click', () => {
-      b.closest('details').removeAttribute('open');
-      canvasElement(b.dataset.cMove);
-    });
-  }
+  for (const b of $$('[data-c-move]', stage)) b.addEventListener('click', () => canvasElement(b.dataset.cMove));
   $('[data-c-copy]', cbar).addEventListener('click', () => canvasElement('duplicate'));
   $('[data-c-remove]', cbar).addEventListener('click', () => canvasElement('remove'));
-  for (const b of $$('[data-c-layer]', cbar)) {
-    b.addEventListener('click', () => {
-      b.closest('details').removeAttribute('open');
-      if (!csel) return;
-      const z = Math.max(-50, Math.min(50, (parseInt(csel.style.zIndex, 10) || 0) + Number(b.dataset.cLayer)));
-      csel.style.zIndex = String(z);
-      canvasStep(csel.src, [{ tier: width(), prop: 'z-index', value: String(z) }]);
-    });
-  }
-  $('[data-c-hide]', cbar).addEventListener('click', (e) => {
-    e.currentTarget.closest('details').removeAttribute('open');
-    if (!csel) return;
-    canvasStep(csel.src, [{ tier: width(), prop: 'display', value: 'none' }]);
-    closeBar();
-  });
-  $('[data-c-ai]', cbar).addEventListener('click', () => {
-    if (!csel) return;
-    picked = [{ path: page.path || '/', selector: `[data-hc-src="${csel.src}"]`, text: csel.text, change: null }];
-    renderChips();
-    if (mode() === 'mini') setMode('floating', true);
-    else ask?.focus();
-  });
+  for (const b of $$('[data-c-layer]', stage)) b.addEventListener('click', () => canvasLayer(Number(b.dataset.cLayer)));
+  $('[data-c-hide]', stage).addEventListener('click', canvasHide);
+  $('[data-c-ai]', cbar).addEventListener('click', canvasAsk);
   document.addEventListener('keydown', (e) => {
     const typing = e.target.closest?.('input, textarea, [contenteditable]');
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && !typing && (done.length || undone.length)) {
@@ -1819,6 +1889,637 @@ if (cbar && frame) {
       closeBar();
     }
   });
+}
+
+// ---------- the style panel: all of how the selected element looks, beside the preview ----------
+// The bar over an element has what is reached for most; the panel has the rest, each as a number or a choice:
+// where it is and how large, the room in and around it, its type, fill, border and effects, and for a picture how
+// it fills its box. It shows what the preview measured (`csel.style`), and every change goes the way the bar's
+// do: shown at once, saved as a draft, taken back with undo.
+
+const insp = $('[data-insp]');
+let inspOn = false;
+try {
+  inspOn = sessionStorage.getItem('hc-insp') === '1';
+} catch {
+  // Not kept: it opens closed.
+}
+let copied = null; // the element copied with the keyboard: {src, tag, at}
+let keepCopied = null; // kept over the one reload its own paste causes
+
+const CAMEL = (prop) => prop.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+const num = (v) => {
+  const n = parseFloat(v);
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : null;
+};
+const TAG_NAMES = {
+  h1: ['大标题', 'Heading'], h2: ['标题', 'Heading'], h3: ['小标题', 'Subheading'], h4: ['小标题', 'Subheading'], p: ['文字', 'Text'], a: ['链接', 'Link'], img: ['图片', 'Picture'], button: ['按钮', 'Button'],
+  section: ['一节', 'Section'], header: ['页头', 'Header'], footer: ['页脚', 'Footer'], nav: ['导航', 'Navigation'], main: ['主体', 'Main'], article: ['文章', 'Article'], ul: ['列表', 'List'], ol: ['列表', 'List'],
+  li: ['列表项', 'List item'], blockquote: ['引用', 'Quote'], hr: ['线', 'Line'], div: ['区块', 'Block'], span: ['文字', 'Text'], form: ['表单', 'Form'], figure: ['图', 'Figure'], video: ['视频', 'Video'], svg: ['图形', 'Graphic'],
+};
+const tagName = (tag) => (TAG_NAMES[tag] ? tr(...TAG_NAMES[tag]) : tag);
+const FILTER_ORDER = ['brightness', 'contrast', 'saturate', 'grayscale', 'blur'];
+
+/** What a computed `filter` is made of: {brightness: 1.2, blur: 4, …}. */
+function filterParts(value) {
+  const out = {};
+  for (const m of String(value || '').matchAll(/([a-z-]+)\(([-\d.]+)[a-z%]*\)/g)) out[m[1]] = Number(m[2]);
+  return out;
+}
+
+/** The two ends and the angle of a computed gradient, or null when the background is not one. */
+function gradientParts(value) {
+  const m = /^linear-gradient\((.*)\)$/.exec(String(value || '').trim());
+  if (!m) return null;
+  const colors = m[1].match(/rgba?\([^)]*\)|#[0-9a-f]{3,8}/gi) || [];
+  if (colors.length < 2) return null;
+  const angle = /(-?[\d.]+)deg/.exec(m[1]);
+  return { a: hex(colors[0]), b: hex(colors[colors.length - 1]), angle: angle ? Number(angle[1]) : 180 };
+}
+
+const clear = (rgb) => /^rgba\(.*,\s*0\)$|^transparent$/.test(String(rgb).trim());
+
+/** Shows or hides the panel beside the preview, which gives it its room. */
+function showInsp(on) {
+  if (!insp) return;
+  inspOn = !!on;
+  try {
+    sessionStorage.setItem('hc-insp', inspOn ? '1' : '0');
+  } catch {
+    // Not kept.
+  }
+  animate(() => {
+    insp.hidden = !inspOn;
+    stage.classList.toggle('insp-open', inspOn);
+    cbar?.querySelector('[data-c-panel]')?.setAttribute('aria-pressed', String(inspOn));
+    fitFrames();
+    fillInsp();
+  }, 'vt-width');
+}
+
+/** Fills the panel from the selected element. A field being typed in is left as it is. */
+function fillInsp() {
+  if (!insp || insp.hidden) return;
+  insp.classList.toggle('none', !csel);
+  $('[data-i-name]', insp).textContent = csel ? tagName(csel.tag) : tr('样式', 'Style');
+  $('[data-i-text]', insp).textContent = csel ? csel.text.slice(0, 40) : tr('在页面上点一个元素，这里就是它的样子。', 'Click an element on the page to see how it looks here.');
+  const path = $('[data-i-path]', insp);
+  path.replaceChildren();
+  path.hidden = !csel?.path.length;
+  if (!csel) return;
+  // From the page inwards, to the element itself.
+  for (const p of [...csel.path].reverse()) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = tagName(p.tag);
+    b.addEventListener('click', () => post({ type: 'hc:choose', src: p.src }));
+    path.append(b);
+  }
+  const here = document.createElement('span');
+  here.textContent = tagName(csel.tag);
+  path.append(here);
+
+  const s = csel.style;
+  const busy = (el) => document.activeElement === el;
+  const size = num(s.fontSize) || 16;
+  // Type is set on what holds words, and on a block for all the words in it; a picture or a line has none.
+  const shows = { text: !/^(img|hr|video|audio|svg|iframe|canvas|input|select|textarea)$/.test(csel.tag), img: csel.tag === 'img', gap: /grid|flex/.test(s.display || '') };
+  for (const el of $$('[data-i-if]', insp)) el.hidden = !shows[el.dataset.iIf];
+
+  const [tx, ty] = String(s.translate || '').split(' ').map((v) => num(v) || 0);
+  for (const el of $$('[data-i-pos]', insp)) if (!busy(el)) el.value = el.dataset.iPos === 'x' ? tx || 0 : ty || 0;
+  for (const el of $$('[data-i-num]', insp)) {
+    if (busy(el)) continue;
+    const prop = el.dataset.iNum;
+    let v = prop === 'width' ? Math.round(csel.rect.w || 0) : prop === 'height' ? Math.round(csel.rect.h || 0) : num(s[el.dataset.from || CAMEL(prop)]);
+    // A line height and a letter spacing are told as so many times the size of the type.
+    if (el.dataset.ratio && v != null) v = Math.round((v / size) * 100) / 100;
+    el.value = v == null ? '' : v;
+    el.placeholder = v == null ? tr('自动', 'auto') : '';
+  }
+  for (const el of $$('[data-i-pct]', insp)) if (!busy(el)) el.value = Math.round((num(s[CAMEL(el.dataset.iPct)]) ?? 1) * 100);
+  const squash = (f) => String(f || '').replace(/["'\s]/g, '').toLowerCase();
+  const font = $('[data-i-font]', insp);
+  font.value = [...font.options].find((o) => o.value && squash(o.value) === squash(s.fontFamily))?.value || '';
+  for (const el of $$('[data-i-select]', insp)) {
+    const want = Number(s[CAMEL(el.dataset.iSelect)]) || 400;
+    el.value = [...el.options].map((o) => o.value).reduce((best, v) => (Math.abs(v - want) < Math.abs(best - want) ? v : best));
+  }
+  for (const el of $$('[data-i-color]', insp)) {
+    const v = s[el.dataset.from || CAMEL(el.dataset.iColor)];
+    if (!busy(el)) el.value = hex(v);
+    const out = $(`[data-i-hex="${el.dataset.iColor}"]`, insp);
+    if (out) out.textContent = clear(v) ? tr('无', 'none') : hex(v).toUpperCase();
+  }
+  const grad = gradientParts(s.backgroundImage);
+  for (const el of $$('[data-i-grad]', insp)) {
+    if (busy(el)) continue;
+    const k = el.dataset.iGrad;
+    el.value = grad ? grad[k] : k === 'angle' ? 135 : k === 'a' ? hex(s.backgroundColor) : '#ffffff';
+  }
+  insp.classList.toggle('has-grad', !!grad);
+  const filters = filterParts(s.filter);
+  for (const el of $$('[data-i-filter]', insp)) if (!busy(el)) el.value = filters[el.dataset.iFilter] ?? el.dataset.none;
+  for (const el of $$('[data-i-check]', insp)) el.checked = s[el.dataset.iCheck === 'overflow' ? 'overflowX' : CAMEL(el.dataset.iCheck)] === el.dataset.on;
+  const shadow = String(s.boxShadow || 'none');
+  const now = {
+    'text-align': s.textAlign === 'start' ? 'left' : s.textAlign === 'end' ? 'right' : s.textAlign,
+    'border-style': ['dashed', 'dotted'].includes(s.borderTopStyle) ? s.borderTopStyle : '',
+    'box-shadow': shadow === 'none' ? 'none' : / 1px 3px/.test(shadow) ? '0 1px 3px rgba(16,16,24,.12)' : / 8px 24px/.test(shadow) ? '0 8px 24px -8px rgba(16,16,24,.25)' : / 24px 48px/.test(shadow) ? '0 24px 48px -16px rgba(16,16,24,.35)' : null,
+    'object-fit': s.objectFit,
+    'object-position': s.objectPosition,
+    'aspect-ratio': /^auto/.test(s.aspectRatio || 'auto') ? '' : s.aspectRatio,
+    'background-image': grad ? `linear-gradient(${grad.angle}deg,${grad.a},${grad.b})` : null,
+  };
+  for (const b of $$('[data-i-set]', insp)) b.setAttribute('aria-pressed', String(now[b.dataset.iSet] === b.dataset.v));
+  const alt = $('[data-i-alt]', insp);
+  // What a picture taken from data says of itself is kept with the data.
+  alt.closest('label').hidden = typeof csel.alt !== 'string';
+  if (!busy(alt)) alt.value = csel.alt || '';
+}
+
+/** Moves the selected element one layer up or down, at the width being looked at. */
+function canvasLayer(by) {
+  if (!csel) return;
+  const z = Math.max(-50, Math.min(50, (parseInt(csel.style.zIndex, 10) || 0) + by));
+  csel.style.zIndex = String(z);
+  canvasStep(csel.src, [{ tier: width(), prop: 'z-index', value: String(z) }]);
+}
+
+function canvasHide() {
+  if (!csel) return;
+  canvasStep(csel.src, [{ tier: width(), prop: 'display', value: 'none' }]);
+  closeBar();
+}
+
+/** Hands the selected element to the chat: what is asked next is asked about it. */
+function canvasAsk() {
+  if (!csel) return;
+  picked = [{ path: page.path || '/', selector: `[data-hc-src="${csel.src}"]`, text: csel.text, change: null }];
+  renderChips();
+  if (mode() === 'mini') setMode('floating', true);
+  else ask?.focus();
+}
+
+if (insp && cbar && frame) {
+  if (inspOn) {
+    insp.hidden = false;
+    stage.classList.add('insp-open');
+    fitFrames();
+    fillInsp();
+  }
+  $('[data-i-close]', insp).addEventListener('click', () => showInsp(false));
+  // Where it is and how large it is are of the width being looked at; the rest is of every width unless the
+  // bar says this one only.
+  const OWN = new Set(['width', 'height', 'translate', 'aspect-ratio']);
+  const put = (prop, value) => {
+    if (!csel) return;
+    return canvasStep(csel.src, [{ tier: OWN.has(prop) ? width() : canvasTier(), prop, value }]);
+  };
+  for (const el of $$('[data-i-num]', insp)) {
+    el.addEventListener('change', () => {
+      const v = el.value.trim();
+      put(el.dataset.iNum, v === '' ? '' : `${Number(v)}${el.dataset.unit}`);
+    });
+  }
+  for (const el of $$('[data-i-pos]', insp)) {
+    el.addEventListener('change', () => {
+      const [x, y] = $$('[data-i-pos]', insp).map((i) => Math.round(Number(i.value) || 0));
+      put('translate', x || y ? `${x}px ${y}px` : '');
+    });
+  }
+  for (const el of $$('[data-i-pct]', insp)) {
+    el.addEventListener('change', () => {
+      const n = Math.max(0, Math.min(100, Number(el.value)));
+      put(el.dataset.iPct, n >= 100 ? '' : String(n / 100));
+    });
+  }
+  $('[data-i-font]', insp).addEventListener('change', (e) => put('font-family', e.target.value));
+  for (const el of $$('[data-i-select]', insp)) el.addEventListener('change', () => put(el.dataset.iSelect, el.value));
+  for (const el of $$('[data-i-color]', insp)) {
+    // Shown as the colour is dragged over, saved when it is chosen.
+    el.addEventListener('input', () => { if (csel) post({ type: 'hc:style', src: csel.src, prop: el.dataset.iColor, value: el.value }); });
+    el.addEventListener('change', () => put(el.dataset.iColor, el.value));
+  }
+  for (const b of $$('[data-i-clear]', insp)) b.addEventListener('click', () => put(b.dataset.iClear, b.dataset.iClear === 'background-color' ? 'transparent' : 'none'));
+  const gradient = () => {
+    const v = Object.fromEntries($$('[data-i-grad]', insp).map((i) => [i.dataset.iGrad, i.value]));
+    return `linear-gradient(${Math.max(-360, Math.min(360, Number(v.angle) || 0))}deg,${v.a},${v.b})`;
+  };
+  for (const el of $$('[data-i-grad]', insp)) {
+    el.addEventListener('input', () => { if (csel) post({ type: 'hc:style', src: csel.src, prop: 'background-image', value: gradient() }); });
+    el.addEventListener('change', () => put('background-image', gradient()));
+  }
+  const filter = () => {
+    const parts = Object.fromEntries($$('[data-i-filter]', insp).filter((i) => !i.closest('[hidden]')).map((i) => [i.dataset.iFilter, i]));
+    return FILTER_ORDER.filter((k) => parts[k] && parts[k].value !== parts[k].dataset.none).map((k) => `${k}(${Number(parts[k].value)}${parts[k].dataset.unit})`).join(' ');
+  };
+  for (const el of $$('[data-i-filter]', insp)) {
+    el.addEventListener('input', () => { if (csel) post({ type: 'hc:style', src: csel.src, prop: 'filter', value: filter() || 'none' }); });
+    el.addEventListener('change', () => put('filter', filter()));
+  }
+  for (const el of $$('[data-i-check]', insp)) el.addEventListener('change', () => put(el.dataset.iCheck, el.checked ? el.dataset.on : ''));
+  for (const b of $$('[data-i-set]', insp)) {
+    b.addEventListener('click', () => {
+      if (!csel) return;
+      const prop = b.dataset.iSet;
+      const v = b.dataset.v;
+      // A picture given proportions keeps them: its height follows its width, and it is cut to fit, not squeezed.
+      if (prop === 'aspect-ratio') {
+        const edits = [{ tier: width(), prop, value: v }, { tier: width(), prop: 'height', value: v ? 'auto' : '' }];
+        if (v && (csel.style.objectFit || 'fill') === 'fill') edits.push({ tier: canvasTier(), prop: 'object-fit', value: 'cover' });
+        return canvasStep(csel.src, edits);
+      }
+      put(prop, b.getAttribute('aria-pressed') === 'true' && !['text-align', 'box-shadow', 'object-fit', 'border-style'].includes(prop) ? '' : v);
+    });
+  }
+  const alt = $('[data-i-alt]', insp);
+  alt.addEventListener('change', async () => {
+    if (!csel || alt.value.trim() === (csel.alt || '')) return;
+    try {
+      await canvasSave('/admin/canvas/alt', { src: csel.src, alt: alt.value });
+      csel.alt = alt.value.trim();
+      // Positions in the file are as they were: nothing to load again.
+    } catch (err) {
+      toast(tr('说明没存上', 'Description not saved'), err.message, true);
+    }
+  });
+  for (const b of $$('[data-i-do]', insp)) b.addEventListener('click', () => (b.dataset.iDo === 'crop' ? openImageEditor() : replaceFromLibrary()));
+  // A number is stepped with the arrow keys as any is; held with Shift it goes by ten.
+  insp.addEventListener('keydown', (e) => {
+    const el = e.target;
+    if (!(el instanceof HTMLInputElement) || el.type !== 'number' || !e.shiftKey || !/^Arrow(Up|Down)$/.test(e.key)) return;
+    e.preventDefault();
+    const step = (Number(el.step) || 1) * 10;
+    el.value = String(Math.round(((Number(el.value) || 0) + (e.key === 'ArrowUp' ? step : -step)) * 100) / 100);
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+
+// ---------- the menu a right click opens over an element ----------
+
+const ctx = $('[data-ctxmenu]');
+
+function closeCtx() {
+  if (ctx) ctx.hidden = true;
+}
+
+/** Opens the menu at a point of the preview (`x`, `y` as the frame counts them). */
+function openCtx(x, y) {
+  if (!ctx || !csel || !frame) return;
+  const text = !csel.child && csel.tag !== 'img';
+  const shows = { write: text, crop: csel.tag === 'img', library: csel.tag === 'img', up: csel.path.length > 0, ai: !!ask };
+  for (const b of $$('[data-ctx-do]', ctx)) b.hidden = b.dataset.ctxDo in shows && !shows[b.dataset.ctxDo];
+  ctx.hidden = false;
+  const fr = frame.getBoundingClientRect(), st = stage.getBoundingClientRect();
+  const w = ctx.offsetWidth, h = ctx.offsetHeight;
+  const left = Math.max(8, Math.min(fr.left - st.left + x * frameScale, st.width - w - 8));
+  const top = Math.max(8, Math.min(fr.top - st.top + y * frameScale, st.height - h - 8));
+  ctx.style.left = `${Math.round(left)}px`;
+  ctx.style.top = `${Math.round(top)}px`;
+  // The keyboard is the menu's from here: the arrows go through it, Esc closes it.
+  ctx.focus({ preventScroll: true });
+}
+
+if (ctx && cbar) {
+  const DO = {
+    write: () => post({ type: 'hc:write', src: csel.src }),
+    crop: () => openImageEditor(),
+    library: () => replaceFromLibrary(),
+    ai: canvasAsk,
+    up: () => post({ type: 'hc:choose', src: csel.path[0].src }),
+    duplicate: () => canvasElement('duplicate'),
+    panel: () => showInsp(true),
+    forward: () => canvasLayer(1),
+    backward: () => canvasLayer(-1),
+    earlier: () => canvasElement('earlier'),
+    later: () => canvasElement('later'),
+    hide: canvasHide,
+    remove: () => canvasElement('remove'),
+  };
+  ctx.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-ctx-do]');
+    if (!b || !csel) return;
+    closeCtx();
+    DO[b.dataset.ctxDo]?.();
+  });
+  ctx.addEventListener('keydown', (e) => {
+    const items = $$('[data-ctx-do]:not([hidden])', ctx);
+    const i = items.indexOf(document.activeElement);
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
+    } else if (e.key === 'Escape') {
+      e.stopPropagation();
+      closeCtx();
+    }
+  });
+  document.addEventListener('pointerdown', (e) => { if (!ctx.hidden && !ctx.contains(e.target)) closeCtx(); });
+  window.addEventListener('blur', () => setTimeout(() => { if (document.activeElement === frame) closeCtx(); }, 0));
+}
+
+// ---------- sheets: the library of pictures, a piece of code, a picture being cropped ----------
+
+for (const d of $$('dialog.dlg')) {
+  d.addEventListener('click', (e) => {
+    // A press on the dimmed page around the sheet closes it, as its own close button does.
+    if (e.target === d || e.target.closest('[data-close]')) d.close();
+  });
+}
+
+/** Lets the person choose a picture of the library, or send a new one: `{url}`, a File, or null. */
+function openLibrary() {
+  const d = $('[data-lib]');
+  if (!d) return Promise.resolve(null);
+  const grid = $('[data-lib-grid]', d), empty = $('[data-lib-empty]', d), file = $('[data-lib-file]', d);
+  grid.replaceChildren();
+  empty.hidden = true;
+  d.showModal();
+  return new Promise((resolve) => {
+    let chosen = null;
+    const done = (v) => { chosen = v; d.close(); };
+    fetch('/admin/canvas/library', { credentials: 'same-origin' })
+      .then((res) => (res.ok ? res.json() : { files: [] }))
+      .then(({ files }) => {
+        empty.hidden = files.length > 0;
+        for (const f of files) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          const img = document.createElement('img');
+          img.loading = 'lazy';
+          img.alt = '';
+          img.src = `${f.url}?w=384`;
+          b.append(img);
+          if (f.width) {
+            const size = document.createElement('span');
+            size.textContent = `${f.width} × ${f.height}`;
+            b.append(size);
+          }
+          b.addEventListener('click', () => done({ url: f.url }));
+          grid.append(b);
+        }
+      })
+      .catch(() => { empty.hidden = false; });
+    file.onchange = () => {
+      const f = file.files[0] || null;
+      file.value = '';
+      if (f) done(f);
+    };
+    d.addEventListener('close', () => resolve(chosen), { once: true });
+  });
+}
+
+/** Puts a picture of the library in place of the selected one. */
+async function replaceFromLibrary() {
+  const sel = csel;
+  if (!sel) return;
+  const pic = await openLibrary();
+  if (!pic) return;
+  try {
+    await canvasImage(sel.src, 'replace', pic, sel.tag);
+    closeBar();
+    reloadFrames();
+  } catch (err) {
+    toast(tr('图片没换成', 'Image not replaced'), err.message, true);
+  }
+}
+
+// The picture being cropped: drawn upright as it was turned and flipped, with a box over it that says what is
+// kept. What is kept is drawn again at the picture's own size, with the adjustments, and sent as a new picture in
+// place of the old one: the old one stays in the library.
+const imged = $('[data-imged]');
+let editingImage = null; // {src, tag, img, turn, flipH, flipV, adjust, crop, ratio, scale}
+
+function openImageEditor() {
+  const sel = csel;
+  if (!imged || !sel || sel.tag !== 'img' || !sel.img?.src) return;
+  // The whole picture, not the size the page asked for.
+  let from = sel.img.src;
+  if (from.startsWith('/uploads/')) from = from.split('?')[0];
+  const img = new Image();
+  img.onload = () => {
+    editingImage = { src: sel.src, tag: sel.tag, png: /\.(png|webp|gif)(\?|$)/i.test(from), img, turn: 0, flipH: false, flipV: false, adjust: { brightness: 1, contrast: 1, saturate: 1 }, crop: null, ratio: '' };
+    for (const r of $$('[data-adjust]', imged)) r.value = '1';
+    for (const b of $$('[data-ratio]', imged)) b.setAttribute('aria-pressed', String(b.dataset.ratio === ''));
+    imged.showModal();
+    drawEditor(true);
+  };
+  img.onerror = () => toast(tr('这张图片打不开', 'This picture cannot be opened'), tr('它不在这个网站自己的文件里，裁不了：先把它存下来再传上来。', 'It is not one of this site’s own files, so it cannot be cropped here: save it and upload it first.'), true);
+  img.src = from;
+}
+
+/** The picture's size as it stands after being turned. */
+function editorSize(e = editingImage) {
+  const side = e.turn % 2 === 1;
+  return { w: side ? e.img.naturalHeight : e.img.naturalWidth, h: side ? e.img.naturalWidth : e.img.naturalHeight };
+}
+
+/** Draws the turned and flipped picture into a canvas `w` wide and `h` high (the whole of it). */
+function paintTurned(c, w, h, e = editingImage) {
+  const g = c.getContext('2d');
+  g.save();
+  g.translate(w / 2, h / 2);
+  g.rotate((e.turn * Math.PI) / 2);
+  g.scale(e.flipH ? -1 : 1, e.flipV ? -1 : 1);
+  const side = e.turn % 2 === 1;
+  const dw = side ? h : w, dh = side ? w : h;
+  g.drawImage(e.img, -dw / 2, -dh / 2, dw, dh);
+  g.restore();
+}
+
+function drawEditor(fresh) {
+  const e = editingImage;
+  if (!e) return;
+  const box = $('[data-imged-stage]', imged), c = $('[data-imged-canvas]', imged), crop = $('[data-crop]', imged);
+  const { w, h } = editorSize();
+  // As large as the sheet has room for, never larger than the picture.
+  const s = Math.min(1, (box.clientWidth - 32) / w, (box.clientHeight - 32) / h);
+  e.scale = s;
+  c.width = Math.max(1, Math.round(w * s));
+  c.height = Math.max(1, Math.round(h * s));
+  paintTurned(c, c.width, c.height);
+  c.style.filter = `brightness(${e.adjust.brightness}) contrast(${e.adjust.contrast}) saturate(${e.adjust.saturate})`;
+  if (fresh || !e.crop) e.crop = { x: 0, y: 0, w, h };
+  fitCrop();
+  crop.hidden = false;
+  placeCrop();
+}
+
+/** Keeps the crop inside the picture, and at the proportions chosen. */
+function fitCrop(anchor = 'c') {
+  const e = editingImage;
+  const { w, h } = editorSize();
+  const c = e.crop;
+  const r = e.ratio === 'orig' ? w / h : Number(e.ratio) || 0;
+  c.w = Math.max(16, Math.min(c.w, w));
+  c.h = Math.max(16, Math.min(c.h, h));
+  if (r) {
+    const cx = c.x + c.w / 2, cy = c.y + c.h / 2;
+    // The larger box of those proportions that fits in the one there is.
+    if (c.w / c.h > r) c.w = c.h * r;
+    else c.h = c.w / r;
+    if (anchor === 'c') { c.x = cx - c.w / 2; c.y = cy - c.h / 2; }
+  }
+  c.x = Math.max(0, Math.min(c.x, w - c.w));
+  c.y = Math.max(0, Math.min(c.y, h - c.h));
+}
+
+function placeCrop() {
+  const e = editingImage;
+  const c = $('[data-imged-canvas]', imged), crop = $('[data-crop]', imged);
+  const s = e.scale;
+  crop.style.left = `${c.offsetLeft + e.crop.x * s}px`;
+  crop.style.top = `${c.offsetTop + e.crop.y * s}px`;
+  crop.style.width = `${e.crop.w * s}px`;
+  crop.style.height = `${e.crop.h * s}px`;
+  $('[data-imged-size]', imged).textContent = `${Math.round(e.crop.w)} × ${Math.round(e.crop.h)}`;
+}
+
+if (imged) {
+  const crop = $('[data-crop]', imged);
+  let grip = null; // {dir, x, y, was}
+  crop.addEventListener('pointerdown', (ev) => {
+    if (!editingImage) return;
+    ev.preventDefault();
+    crop.setPointerCapture(ev.pointerId);
+    grip = { dir: ev.target.dataset?.dir || 'move', x: ev.clientX, y: ev.clientY, was: { ...editingImage.crop } };
+  });
+  crop.addEventListener('pointermove', (ev) => {
+    const e = editingImage;
+    if (!grip || !e) return;
+    const dx = (ev.clientX - grip.x) / e.scale, dy = (ev.clientY - grip.y) / e.scale;
+    const { w, h } = editorSize();
+    const was = grip.was, c = e.crop, d = grip.dir;
+    if (d === 'move') {
+      c.x = Math.max(0, Math.min(was.x + dx, w - c.w));
+      c.y = Math.max(0, Math.min(was.y + dy, h - c.h));
+    } else {
+      let l = was.x, t = was.y, r = was.x + was.w, b = was.y + was.h;
+      if (d.includes('w')) l = Math.max(0, Math.min(was.x + dx, r - 16));
+      if (d.includes('e')) r = Math.min(w, Math.max(was.x + was.w + dx, l + 16));
+      if (d.includes('n')) t = Math.max(0, Math.min(was.y + dy, b - 16));
+      if (d.includes('s')) b = Math.min(h, Math.max(was.y + was.h + dy, t + 16));
+      const ratio = e.ratio === 'orig' ? w / h : Number(e.ratio) || 0;
+      if (ratio) {
+        // The side that was pulled leads; the other follows, from the corner or the edge that stays.
+        let nw = r - l, nh = b - t;
+        if (d === 'n' || d === 's') nw = nh * ratio;
+        else nh = nw / ratio;
+        if (nw > w) { nw = w; nh = nw / ratio; }
+        if (nh > h) { nh = h; nw = nh * ratio; }
+        if (d.includes('w')) l = r - nw; else if (d === 'n' || d === 's') l = was.x + was.w / 2 - nw / 2;
+        if (d.includes('n')) t = b - nh; else if (d === 'e' || d === 'w') t = was.y + was.h / 2 - nh / 2;
+        l = Math.max(0, Math.min(l, w - nw));
+        t = Math.max(0, Math.min(t, h - nh));
+        r = l + nw;
+        b = t + nh;
+      }
+      Object.assign(c, { x: l, y: t, w: r - l, h: b - t });
+    }
+    placeCrop();
+  });
+  const drop = () => { grip = null; };
+  crop.addEventListener('pointerup', drop);
+  crop.addEventListener('pointercancel', drop);
+  for (const b of $$('[data-ratio]', imged)) {
+    b.addEventListener('click', () => {
+      if (!editingImage) return;
+      editingImage.ratio = b.dataset.ratio;
+      for (const o of $$('[data-ratio]', imged)) o.setAttribute('aria-pressed', String(o === b));
+      // From the whole picture: the largest box of those proportions.
+      const { w, h } = editorSize();
+      editingImage.crop = { x: 0, y: 0, w, h };
+      fitCrop();
+      placeCrop();
+    });
+  }
+  for (const b of $$('[data-turn]', imged)) {
+    b.addEventListener('click', () => {
+      if (!editingImage) return;
+      editingImage.turn = (editingImage.turn + Number(b.dataset.turn) + 4) % 4;
+      drawEditor(true);
+    });
+  }
+  for (const b of $$('[data-flip]', imged)) {
+    b.addEventListener('click', () => {
+      const e = editingImage;
+      if (!e) return;
+      // Turned on its side, left and right are the picture's own top and bottom.
+      const own = e.turn % 2 === 1 ? (b.dataset.flip === 'h' ? 'flipV' : 'flipH') : b.dataset.flip === 'h' ? 'flipH' : 'flipV';
+      e[own] = !e[own];
+      drawEditor(false);
+    });
+  }
+  for (const r of $$('[data-adjust]', imged)) {
+    r.addEventListener('input', () => {
+      if (!editingImage) return;
+      editingImage.adjust[r.dataset.adjust] = Number(r.value);
+      $('[data-imged-canvas]', imged).style.filter = Object.entries(editingImage.adjust).map(([k, v]) => `${k}(${v})`).join(' ');
+    });
+  }
+  $('[data-imged-reset]', imged).addEventListener('click', () => {
+    const e = editingImage;
+    if (!e) return;
+    Object.assign(e, { turn: 0, flipH: false, flipV: false, adjust: { brightness: 1, contrast: 1, saturate: 1 }, ratio: '' });
+    for (const r of $$('[data-adjust]', imged)) r.value = '1';
+    for (const b of $$('[data-ratio]', imged)) b.setAttribute('aria-pressed', String(b.dataset.ratio === ''));
+    drawEditor(true);
+  });
+  window.addEventListener('resize', () => { if (imged.open) drawEditor(false); });
+  imged.addEventListener('close', () => { editingImage = null; });
+  $('[data-imged-ok]', imged).addEventListener('click', async (ev) => {
+    const e = editingImage;
+    const ok = ev.currentTarget;
+    if (!e) return;
+    const { w, h } = editorSize();
+    const whole = document.createElement('canvas');
+    // Never larger than a stored picture may be: a larger one would be made smaller as it is stored anyway.
+    const k = Math.min(1, 2560 / Math.max(e.crop.w, e.crop.h));
+    whole.width = Math.max(1, Math.round(w * k));
+    whole.height = Math.max(1, Math.round(h * k));
+    paintTurned(whole, whole.width, whole.height, e);
+    const out = document.createElement('canvas');
+    out.width = Math.max(1, Math.round(e.crop.w * k));
+    out.height = Math.max(1, Math.round(e.crop.h * k));
+    const g = out.getContext('2d');
+    g.drawImage(whole, -Math.round(e.crop.x * k), -Math.round(e.crop.y * k));
+    try {
+      adjustPixels(g, out.width, out.height, e.adjust);
+    } catch {
+      return toast(tr('这张图片裁不了', 'This picture cannot be cropped'), tr('浏览器不让读它的内容（它在别的网站上）。', 'The browser will not let its content be read (it is on another site).'), true);
+    }
+    ok.disabled = true;
+    const type = e.png ? 'image/png' : 'image/jpeg';
+    const blob = await new Promise((done) => out.toBlob(done, type, 0.92));
+    ok.disabled = false;
+    if (!blob) return toast(tr('图片没存成', 'Picture not saved'), '', true);
+    try {
+      await canvasImage(e.src, 'replace', new File([blob], `edited.${e.png ? 'png' : 'jpg'}`, { type }), e.tag);
+      imged.close();
+      closeBar();
+      reloadFrames();
+    } catch (err) {
+      toast(tr('图片没换成', 'Image not replaced'), err.message, true);
+    }
+  });
+}
+
+/** Brightness, contrast and saturation, worked into the pixels themselves: the same picture in every browser. */
+function adjustPixels(g, w, h, { brightness, contrast, saturate }) {
+  if (brightness === 1 && contrast === 1 && saturate === 1) return;
+  const data = g.getImageData(0, 0, w, h);
+  const p = data.data;
+  for (let i = 0; i < p.length; i += 4) {
+    let r = p[i] * brightness, gr = p[i + 1] * brightness, b = p[i + 2] * brightness;
+    r = (r - 128) * contrast + 128;
+    gr = (gr - 128) * contrast + 128;
+    b = (b - 128) * contrast + 128;
+    const l = 0.2126 * r + 0.7152 * gr + 0.0722 * b;
+    p[i] = l + (r - l) * saturate;
+    p[i + 1] = l + (gr - l) * saturate;
+    p[i + 2] = l + (b - l) * saturate;
+  }
+  g.putImageData(data, 0, 0);
 }
 
 // ---------- hand edits: what was changed by hand, and taking any of it back ----------
@@ -2015,44 +2716,82 @@ if (warnBtn && frame) {
   });
 }
 
-// ---------- the pen: tools that add elements, and undo/redo ----------
+// ---------- the pen: what can be added to the page, and undo/redo ----------
+// The button opens what there is to add, by kind. One is chosen, the list folds away and the page is free: a
+// click puts the thing there at its own size, a drag draws it at the size wanted, and what belongs to the
+// page's flow (a section, columns, a divider) goes after the block pointed at. Esc lets the tool go.
 
 const pen = $('[data-pen]');
 let placing = null; // an element just added, to put where the click was once the preview reloads
-let penImage = null; // the image file chosen for the image tool, until the click that places it
+let armed = null; // the tool chosen: {tool, kind, flow, file, markup}
 
 if (pen && frame) {
   const tools = $('[data-pen-tools]', pen);
   const toggle = $('[data-pen-toggle]', pen);
-  const pick = (kind) => {
-    for (const b of $$('[data-tool]', pen)) b.setAttribute('aria-pressed', String(b.dataset.tool === kind));
-    post({ type: 'hc:tool', kind });
+  const hint = $('[data-pen-hint]', pen);
+  const note = $('[data-pen-note]', pen);
+  const idle = toggle.innerHTML;
+  const open = (on) => {
+    toggle.setAttribute('aria-expanded', String(on));
+    tools.hidden = !on;
+    stage.classList.toggle('pen-open', on);
+    refreshUndo();
+    placeBarSoon();
+  };
+  /** Takes up a tool (`null`: lets it go). `kind` is what the page is asked to add when it differs from the
+   * tool's own name: a picture of the library is added as any picture is. */
+  const arm = (tool, more = {}) => {
+    const b = tool ? $(`[data-tool="${tool}"]`, pen) : null;
+    armed = b ? { tool, kind: more.kind || tool, flow: b.dataset.flow || '', ...more } : null;
+    for (const o of $$('[data-tool]', pen)) o.setAttribute('aria-pressed', String(o === b));
+    post({ type: 'hc:tool', kind: armed?.kind || null, flow: armed?.flow || '' });
+    pen.classList.toggle('armed', !!armed);
+    // The button shows what is in hand; pressed again, it lets go.
+    toggle.innerHTML = b ? $('svg', b).outerHTML : idle;
+    toggle.setAttribute('aria-pressed', String(!!armed));
+    const text = armed?.flow
+      ? tr('点页面上的一块：加在它后面 · Esc 取消', 'Click a block of the page: it goes after it · Esc to cancel')
+      : armed
+        ? tr('点一下放下，或拖出大小 · Esc 取消', 'Click to place, or drag to size · Esc to cancel')
+        : tr('选一样，再到页面上点一下，或者拖出大小', 'Choose one, then click the page or drag to size');
+    hint.textContent = text;
+    note.textContent = armed ? text : '';
+    note.hidden = !armed;
+    if (armed) open(false);
   };
   refreshUndo = () => {
     $('[data-undo]', pen).disabled = !done.length;
     $('[data-redo]', pen).disabled = !undone.length;
   };
   toggle.addEventListener('click', () => {
-    const open = toggle.getAttribute('aria-expanded') !== 'true';
-    toggle.setAttribute('aria-expanded', String(open));
-    tools.hidden = !open;
-    stage.classList.toggle('pen-open', open);
-    if (!open) pick(null);
-    refreshUndo();
+    if (armed) return arm(null);
+    open(toggle.getAttribute('aria-expanded') !== 'true');
   });
   const penFile = $('[data-pen-file]', pen);
+  const embed = $('[data-embed]');
   for (const b of $$('[data-tool]', pen)) {
-    b.addEventListener('click', () => {
-      if (b.getAttribute('aria-pressed') === 'true') return pick(null);
-      // The image tool asks for the picture first; the click on the page then says where.
-      if (b.dataset.tool === 'image') return penFile.click();
-      pick(b.dataset.tool);
+    b.addEventListener('click', async () => {
+      const tool = b.dataset.tool;
+      // A picture is chosen first; the click on the page then says where.
+      if (tool === 'image') return penFile.click();
+      if (tool === 'library') {
+        const pic = await openLibrary();
+        return pic ? arm('library', { kind: 'image', file: pic }) : undefined;
+      }
+      if (tool === 'embed') return embed.showModal();
+      arm(tool);
     });
   }
   penFile.addEventListener('change', () => {
-    penImage = penFile.files[0] || null;
+    const file = penFile.files[0] || null;
     penFile.value = '';
-    if (penImage) pick('image');
+    if (file) arm('image', { file });
+  });
+  $('[data-embed-ok]', embed).addEventListener('click', () => {
+    const markup = $('[data-embed-text]', embed).value;
+    if (!markup.trim()) return $('[data-embed-text]', embed).focus();
+    embed.close();
+    arm('embed', { markup });
   });
   $('[data-undo]', pen).addEventListener('click', () => canvasUndo(false));
   $('[data-redo]', pen).addEventListener('click', () => canvasUndo(true));
@@ -2060,16 +2799,21 @@ if (pen && frame) {
     if (e.source !== frame.contentWindow || typeof e.data !== 'object' || !e.data) return;
     const m = e.data;
     // Only the tool chosen here adds anything: a page script cannot add elements on its own.
-    const chosen = $('[data-tool][aria-pressed="true"]', pen)?.dataset.tool;
-    if (m.type === 'hc:add' && typeof m.src === 'string' && chosen && m.kind === chosen) {
-      pick(null);
+    if (m.type === 'hc:add' && typeof m.src === 'string' && armed && m.kind === armed.kind) {
+      const tool = armed;
+      arm(null);
       // On a record's own page the preview names that record's rich text: what is added goes into it.
       const field = typeof m.field === 'string' ? m.field : '';
-      const adding = chosen === 'image' ? (penImage ? canvasImage(m.src, 'add', penImage, '', field) : Promise.reject(new Error(tr('先选一张图片。', 'Choose an image first.')))) : canvasSave('/admin/canvas/add', { src: m.src, kind: chosen, field });
-      penImage = null;
+      const after = m.place === 'after';
+      const adding =
+        tool.kind === 'image'
+          ? canvasImage(m.src, 'add', tool.file, '', field)
+          : canvasSave('/admin/canvas/add', { src: m.src, kind: tool.kind, field, place: after ? 'after' : '', markup: tool.markup || '' });
       adding
         .then((out) => {
-          placing = { src: out.src, x: m.x, y: m.y, sx: m.sx, sy: m.sy };
+          // What joined the page's flow stays where the page puts it; the rest goes where the click was.
+          const free = !after && m.x != null;
+          placing = { src: out.src, x: free ? m.x : null, y: m.y, sx: m.sx, sy: m.sy, w: free ? m.w : null, h: free ? m.h : null };
           reloadFrames();
         })
         .catch((err) => toast(tr('没加上', 'Not added'), err.message, true));
@@ -2088,10 +2832,31 @@ if (pen && frame) {
     } else if (m.type === 'hc:ready' && placing) {
       post(Object.assign({ type: 'hc:place' }, placing));
       placing = null;
+    } else if (m.type === 'hc:ready' && armed) {
+      // The page loaded again with a tool in hand: it is told once more.
+      post({ type: 'hc:tool', kind: armed.kind, flow: armed.flow });
+    } else if (m.type === 'hc:key' && m.key === 'escape' && armed) {
+      arm(null);
     }
+    // A record's own page: what is added there goes into the record's text, which takes words, pictures and
+    // simple shapes. What it cannot take is not offered there.
+    if (m.type === 'hc:ready') pen.classList.toggle('in-text', !!m.rich);
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && toggle.getAttribute('aria-expanded') === 'true') pick(null);
+    const typing = e.target.closest?.('input, textarea, select, [contenteditable]');
+    if (e.key === 'Escape' && armed) return arm(null);
+    if (e.key === 'Escape' && toggle.getAttribute('aria-expanded') === 'true' && !typing) return open(false);
+    // With the list open, a letter takes up the tool that carries it.
+    if (typing || e.metaKey || e.ctrlKey || e.altKey || toggle.getAttribute('aria-expanded') !== 'true') return;
+    const b = $(`[data-tool][aria-keyshortcuts="${e.key.toUpperCase()}"]`, pen);
+    if (b) {
+      e.preventDefault();
+      b.click();
+    }
+  });
+  // A press outside the list folds it away.
+  document.addEventListener('pointerdown', (e) => {
+    if (toggle.getAttribute('aria-expanded') === 'true' && !pen.contains(e.target) && !e.target.closest('dialog')) open(false);
   });
 }
 
