@@ -163,11 +163,12 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
         if method == "OPTIONS" {
             return (StatusCode::NO_CONTENT, [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"), (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, PUT, PATCH, DELETE"), (header::ACCESS_CONTROL_ALLOW_HEADERS, "content-type")]).into_response();
         }
-        // A page's own sign-in, in the preview: the admin is let in as a stand-in, whatever is typed.
+        // A page's own sign-in, in the preview: the admin is let in as whom they picked, whatever is typed.
+        let as_who = seen_as(&conn, session::preview_as(&a.ledger().read(), &token, &system));
         if let Some(which) = path.strip_prefix("/api/v1/members/") {
-            return preview_members(&conn, &token, which, &method);
+            return preview_members(&token, which, &method, as_who);
         }
-        let member = signed_in(&token).then(|| stand_in(&conn));
+        let member = (!SIGNED_OUT.lock().unwrap_or_else(|e| e.into_inner()).contains(&token)).then_some(as_who);
         // The address asked for, when another stands in for it.
         let mut asked = None;
         if let Some(reach) = actor.and_then(|actor| crate::reach::Reach::of(&conn, &actor)) {
@@ -192,7 +193,7 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
         // A function called from the preview frame, with any method: the draft script, as a trial that keeps
         // nothing, for the stand-in once they have signed in.
         if crate::func::is_fn_path(path.trim_start_matches('/')) {
-            let call = crate::func::Call { method: method.clone(), path: path.clone(), query: query.clone(), body: body.clone(), member, ..Default::default() };
+            let call = crate::func::Call { method: method.clone(), path: path.clone(), query: query.clone(), body: body.clone(), member: member.clone(), ..Default::default() };
             let mut resp = super::func::respond(&site, &conn, Mode::Preview, call);
             // The frame is sandboxed (an opaque origin): its fetch() is a cross-origin request.
             resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
@@ -202,7 +203,7 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
             return (StatusCode::METHOD_NOT_ALLOWED, "预览里只能打开页面。").into_response();
         }
         let base = format!("/_hc/preview/{token}");
-        let v = Visit { app: &a, sys: &site, conn: &conn, mode: Mode::Preview, base: &base, path: &path, query: &query, if_none_match: None, framers: "'self'".into(), member: None, lang, admin_url: "/admin".into(),
+        let v = Visit { app: &a, sys: &site, conn: &conn, mode: Mode::Preview, base: &base, path: &path, query: &query, if_none_match: None, framers: "'self'".into(), member, lang, admin_url: "/admin".into(),
             host: String::new(), accept_language: String::new(), site: Default::default() };
         let resp = v.respond();
         // The site's "not found" page may say which address was asked for (a multilingual site names it in each
@@ -232,18 +233,21 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
     .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("服务器内部错误：{e}")).into_response())
 }
 
-/// The preview tokens whose frame has signed in (`preview_members`). Nobody is really signed in: the token says
-/// only that the admin pressed the page's sign-in, and goes when the page is loaded again with a new token.
-// ponytail: in memory, so a restart signs every preview out; keep it with the token in the ledger if that matters.
-static SIGNED_IN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+/// The preview tokens whose frame has signed out (`preview_members`). The preview is signed in from the start, so
+/// the admin sees a page as its people do, not its sign-in; signing out on the page shows the sign-in until the
+/// page is loaded again with a new token.
+// ponytail: in memory, so a restart signs every preview back in; keep it with the token in the ledger if that matters.
+static SIGNED_OUT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
 
-fn signed_in(token: &str) -> bool {
-    SIGNED_IN.lock().unwrap_or_else(|e| e.into_inner()).contains(token)
+/// Who the preview is signed in as: the member the admin picked in the workbench (`session::preview_as`), else
+/// the stand-in.
+fn seen_as(conn: &crate::db::Connection, picked: Option<i64>) -> serde_json::Value {
+    picked.and_then(|id| crate::members::by_id(conn, id)).map_or_else(|| stand_in(conn), |m| crate::members::member_json(&m))
 }
 
-/// Who the preview is signed in as: a stand-in carrying every role an 端 of the system names (its people's tags),
-/// so every part of a page shows. Not an account: no id, nothing it writes is kept (`Mode::Preview`).
-fn stand_in(conn: &crate::db::Connection) -> serde_json::Value {
+/// A stand-in carrying every role an 端 of the system names (its people's tags), so every part of a page shows.
+/// Not an account: no id, nothing it writes is kept (`Mode::Preview`).
+pub(super) fn stand_in(conn: &crate::db::Connection) -> serde_json::Value {
     let mut tags: Vec<String> = vec![];
     for t in crate::ends::load(conn, true).into_iter().flat_map(|e| e.tags) {
         if !tags.contains(&t) {
@@ -253,21 +257,21 @@ fn stand_in(conn: &crate::db::Connection) -> serde_json::Value {
     serde_json::json!({ "id": 0, "email": "preview", "name": "预览", "end": "", "tag": tags.join("、") })
 }
 
-/// `/api/v1/members/…` asked from the preview frame: signing in (or up) always lets the admin in as the stand-in,
-/// signing out lets them go, and `me` says which. The rest of the members API is not in the preview.
-fn preview_members(conn: &crate::db::Connection, token: &str, which: &str, method: &str) -> Response {
+/// `/api/v1/members/…` asked from the preview frame: signing in (or up) always lets the admin in as whom they
+/// picked, signing out lets them go, and `me` says which. The rest of the members API is not in the preview.
+fn preview_members(token: &str, which: &str, method: &str, member: serde_json::Value) -> Response {
     let which = which.split(['?', '#']).next().unwrap_or_default();
-    let mut signed = SIGNED_IN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = SIGNED_OUT.lock().unwrap_or_else(|e| e.into_inner());
     let answer = match (method, which) {
         ("POST", "login" | "signup") => {
-            signed.insert(token.to_string());
-            serde_json::json!({ "ok": true, "member": stand_in(conn), "preview": true })
+            out.remove(token);
+            serde_json::json!({ "ok": true, "member": member, "preview": true })
         }
         ("POST", "logout") => {
-            signed.remove(token);
+            out.insert(token.to_string());
             serde_json::json!({ "ok": true })
         }
-        ("GET", "me") => serde_json::json!({ "ok": true, "member": signed.contains(token).then(|| stand_in(conn)) }),
+        ("GET", "me") => serde_json::json!({ "ok": true, "member": (!out.contains(token)).then_some(member) }),
         _ => {
             let body = serde_json::json!({ "ok": false, "error": "预览里只能登录和退出：别的账号操作请在线上的页面上试。" });
             return (StatusCode::NOT_FOUND, [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")], axum::Json(body)).into_response();

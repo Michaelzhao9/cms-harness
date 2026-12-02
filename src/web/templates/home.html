@@ -33,6 +33,18 @@
 {% endfor -%}
 </div>
 </details>
+{% if seen_as and version != "live" -%}
+<details class="menu" data-menu>
+<summary class="ib wide" aria-label="{{ '预览身份：'|t }}{{ seen_as.name or ('全部权限'|t) }}">{{ i.icon("users", 17) }}{{ i.icon("caret-down", 10) }}</summary>
+<form class="pop as" role="menu" method="post" action="/admin/prefs">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<p class="as-head">{{ "预览身份"|t }}</p>
+<button type="submit" role="menuitemradio" name="as" value="all" aria-checked="{{ 'false' if seen_as.name else 'true' }}">{{ "全部权限"|t }}</button>
+{% for m in seen_as.people %}<button type="submit" role="menuitemradio" name="as" value="{{ m.id }}" aria-checked="{{ 'true' if m.on else 'false' }}">{{ m.name }}{% if m.tags %}<span>{{ m.tags }}</span>{% endif %}</button>
+{% endfor -%}
+</form>
+</details>
+{% endif -%}
 <a class="ib sm" href="{{ (links.draft if version == 'split' else links.split)|safe }}" aria-label="{{ ('关闭并排对比' if version == 'split' else '草稿和线上并排对比')|t }}" aria-pressed="{{ 'true' if version == 'split' else 'false' }}">{{ i.icon("columns", 17) }}</a>
 {% if version == "draft" -%}
 <details class="menu hand js-only" data-menu data-hand>

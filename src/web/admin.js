@@ -170,13 +170,13 @@ function setMode(m, focus, still) {
 document.addEventListener('submit', async (e) => {
   const f = e.target;
   const to = f.elements?.nav?.value;
-  if (!shell || f.getAttribute('action') !== '/admin/prefs' || !['collapsed', 'open'].includes(to)) return;
+  if (!shell || new URL(f.action, location.href).pathname !== '/admin/prefs' || !['collapsed', 'open'].includes(to)) return;
   e.preventDefault();
   // One fold at a time: its motion cannot be turned around half-way, so a press while it is under way waits for
   // nothing and does nothing. The button stays pressed for as long (admin.css), which says why.
   if (shell.dataset.folding) return;
   shell.dataset.folding = to;
-  const forms = 'form[action="/admin/prefs"]:has(input[name="nav"])';
+  const forms = 'form[action^="/admin/prefs"]:has(input[name="nav"])';
   // A server that does not answer is not waited for: the form goes the old way.
   const patience = new AbortController();
   const late = setTimeout(() => patience.abort(), 4000);
@@ -620,13 +620,15 @@ chat?.addEventListener('click', askToNotify);
 // Forms inside the log (example prompts, ask_user options) and the chat's own small forms.
 document.addEventListener('submit', async (e) => {
   const f = e.target;
-  if (log?.contains(f) && f.action.endsWith('/admin/chat')) {
+  // By path: the listener above has added `?system=` to the action by now.
+  const at = new URL(f.action, location.href).pathname;
+  if (log?.contains(f) && at === '/admin/chat') {
     e.preventDefault();
     // The log as the event stream redraws it carries no token of its own: this page's goes with the form.
     const body = new FormData(f, e.submitter);
     body.set('csrf', csrf);
     sendMessage(body);
-  } else if ((log?.contains(f) || f.matches('[data-standing]')) && /\/admin\/(requests\/\d+\/(approve|decline)|chat\/approval\/revoke|chat\/undo\/\d+|settings\/channels\/(pin|dismiss|telegram|add))$/.test(f.action)) {
+  } else if ((log?.contains(f) || f.matches('[data-standing]')) && /\/admin\/(requests\/\d+\/(approve|decline)|chat\/approval\/revoke|chat\/undo\/\d+|settings\/channels\/(pin|dismiss|telegram|add))$/.test(at)) {
     // A request's yes or no, taking back a standing approval or a direct publish, a step of connecting a chat app:
     // the log is drawn again with the outcome.
     e.preventDefault();

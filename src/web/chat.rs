@@ -337,10 +337,30 @@ pub async fn home(app: Office, Extension(user): Extension<AdminUser>, Extension(
         // Drafts come from the admin's own preview entry; live is the live site itself (on its own origin in separate).
         let token = super::session::issue_preview(&app.ledger().conn(), &user.token_hash, &app.sys.name).map_err(content::internal)?;
         let preview_base = format!("/_hc/preview/{token}");
+        // Whom the draft preview is seen as: the stand-in with every role, or one of the system's people (of the
+        // admin's own surfaces). Offered only where there are roles or people.
+        let seen_as = {
+            let conn = app.sys.read();
+            let picked = super::session::preview_as(&app.ledger().read(), &token, &app.sys.name);
+            let people: Vec<serde_json::Value> = crate::members::list(&conn, Some("active"), None, 200, 0, None)
+                .map(|l| l["items"].as_array().cloned().unwrap_or_default())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| reach.as_ref().is_none_or(|r| r.end(m["end"].as_str().unwrap_or_default())))
+                .map(|m| {
+                    let name = m["name"].as_str().filter(|n| !n.is_empty()).or(m["email"].as_str()).unwrap_or_default().to_string();
+                    json!({ "id": m["id"], "name": name, "tags": crate::members::tags_of(&m["data"]).join("、"), "on": picked == m["id"].as_i64() })
+                })
+                .collect();
+            let tags = crate::ends::load(&conn, true).iter().any(|e| !e.tags.is_empty());
+            let on = people.iter().find(|m| m["on"] == true).map(|m| m["name"].clone());
+            (tags || !people.is_empty()).then(|| json!({ "people": people, "name": on }))
+        };
         // Only a checked origin goes into the page unescaped.
         let live_base = if addr.admin.is_some() { super::address::normalize(&app.origin).unwrap_or_default() } else { String::new() };
         let ctx = json!({
             "workbench": true,
+            "seen_as": seen_as,
             "no_end": no_end,
             "path": p,
             "home": p == "/",

@@ -342,6 +342,12 @@ html:not(.js) .chat-floating .chat.has-log .log { display: flex; max-height: 40v
 .menu .pop a:hover { background: var(--panel); }
 .menu .pop a:active { background: rgba(0, 0, 0, .08); }
 .menu .pop a[aria-checked='true'] { color: var(--ink); font-weight: 500; }
+.menu .pop.as { max-height: 60vh; overflow-y: auto; }
+.menu .pop.as .as-head { margin: 4px 10px 6px; font-size: 12px; color: var(--ink-3); }
+.menu .pop.as button { display: flex; align-items: center; gap: 10px; width: 100%; height: 30px; padding: 0 10px; border: 0; border-radius: 10px; background: none; font: inherit; font-size: 13px; color: var(--ink-2); text-align: left; cursor: pointer; }
+.menu .pop.as button span { margin-left: auto; font-size: 12px; color: var(--ink-3); }
+.menu .pop.as button:hover { background: var(--panel); }
+.menu .pop.as button[aria-checked='true'] { color: var(--ink); font-weight: 500; }
 .versions { display: flex; align-items: center; }
 .versions > a:not(.ib) { height: 32px; display: flex; align-items: center; padding: 0 7px; font-size: 13px; color: var(--muted); }
 .versions > a[aria-pressed='true']:not(.ib) { color: var(--ink); font-weight: 500; }

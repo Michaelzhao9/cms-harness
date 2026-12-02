@@ -1,12 +1,12 @@
-//! A page with its own sign-in, in the back office's preview: pressing its sign-in lets the admin in as a stand-in
-//! who has every role an 端 names, whatever is typed; its functions run as that stand-in, as trials that keep
-//! nothing; signing out lets go. Nothing of it is a real account.
+//! A page with its own sign-in, in the back office's preview: the admin is in from the start, as a stand-in who
+//! has every role an 端 names, or as one of the system's people they picked; its functions run as them, as
+//! trials that keep nothing; signing out shows the sign-in, and signing in (whatever is typed) lets them back.
 mod common;
 use common::*;
 use serde_json::json;
 
 #[tokio::test]
-async fn the_preview_signs_in_as_a_stand_in_with_every_role() {
+async fn the_preview_is_signed_in_as_a_stand_in_with_every_role() {
     let app = app();
     let b = builder();
     ok(&app, &b, "set_member_login", json!({ "enabled": true, "note": "n" }));
@@ -14,11 +14,14 @@ async fn the_preview_signs_in_as_a_stand_in_with_every_role() {
     ok(&app, &b, "create_collection", json!({ "name": "things", "title": "东西", "note": "n", "fields": [{ "name": "title", "title": "名字", "type": "text" }] }));
     ok(&app, &b, "write_site_file", json!({ "path": "shop/_fn/me.js", "content": "export default function (req) { return { member: req.member, method: req.method } }", "note": "n" }));
     ok(&app, &b, "write_site_file", json!({ "path": "shop/_fn/add.js", "content": "export default function (req) { return { id: db.create('things', { title: req.body.title }) } }", "note": "n" }));
-    let (cookie, _) = admin_session(&app, "builder").await;
+    let session = admin_session(&app, "builder").await;
+    let cookie = session.0.clone();
     let base = preview_base(&app, &cookie).await;
     let me = || async { serde_json::from_str::<serde_json::Value>(&get_with(&app, &format!("{base}/shop/_fn/me"), None).await.2).unwrap() };
 
-    assert_eq!(me().await["member"], json!(null), "not signed in yet");
+    assert_eq!(me().await["member"]["name"], "预览", "signed in from the start");
+    post_json(&app, &format!("{base}/api/v1/members/logout"), None, json!({})).await;
+    assert_eq!(me().await["member"], json!(null), "signed out on the page");
     assert_eq!(post_json(&app, &format!("{base}/api/v1/members/me"), None, json!({})).await.0, axum::http::StatusCode::NOT_FOUND, "me is read, not posted");
     // Signing in with nothing typed lets the admin in.
     let (status, signed) = post_json(&app, &format!("{base}/api/v1/members/login"), None, json!({ "email": "", "password": "" })).await;
@@ -37,6 +40,19 @@ async fn the_preview_signs_in_as_a_stand_in_with_every_role() {
     // Signing out lets go.
     post_json(&app, &format!("{base}/api/v1/members/logout"), None, json!({})).await;
     assert_eq!(me().await["member"], json!(null));
+    // One of the system's people, picked in the workbench: the next preview is them, with their roles only.
+    let id = ok(&app, &b, "create_member", json!({ "email": "lao", "password": "abc12345", "name": "老周", "end": "shop", "data": { "tag": "仓库" }, "note": "n" }))["id"].as_i64().unwrap();
+    let (_, _, page) = get_with(&app, "/admin", Some(&cookie)).await;
+    assert!(page.contains("name=\"as\" value=\"all\"") && page.contains(&format!("name=\"as\" value=\"{id}\"")), "the workbench offers them");
+    assert_eq!(post_form(&app, "/admin/prefs", Some(&session), &[("as", &id.to_string())]).await.0, axum::http::StatusCode::SEE_OTHER);
+    let base = preview_base(&app, &cookie).await;
+    let m: serde_json::Value = serde_json::from_str(&get_with(&app, &format!("{base}/shop/_fn/me"), None).await.2).unwrap();
+    assert_eq!((&m["member"]["name"], &m["member"]["tag"]), (&json!("老周"), &json!("仓库")), "{m}");
+    assert_eq!(post_form(&app, "/admin/prefs", Some(&session), &[("as", "99999")]).await.0, axum::http::StatusCode::BAD_REQUEST, "only a person there is");
+    assert_eq!(post_form(&app, "/admin/prefs", Some(&session), &[("as", "all")]).await.0, axum::http::StatusCode::SEE_OTHER);
+    let base = preview_base(&app, &cookie).await;
+    let m: serde_json::Value = serde_json::from_str(&get_with(&app, &format!("{base}/shop/_fn/me"), None).await.2).unwrap();
+    assert_eq!(m["member"]["name"], "预览", "back to every role");
     // A page in the frame asks before a JSON call (it is sandboxed): the preview says yes.
     let req = axum::http::Request::builder().method("OPTIONS").uri(format!("{base}/shop/_fn/add"));
     let (status, headers, _) = send(&app, req, None, axum::body::Body::empty()).await;

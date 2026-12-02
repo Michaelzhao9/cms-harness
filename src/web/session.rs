@@ -300,6 +300,20 @@ pub fn preview_lang(ledger: &Connection, token: &str) -> Option<crate::i18n::Lan
     prefs["lang"].as_str().and_then(crate::i18n::Lang::parse)
 }
 
+/// Whom the admin picked to see the preview of `system` as (their session's `as_<system>`): a member's id, or
+/// nothing for the stand-in that holds every role (`site::stand_in`).
+pub fn preview_as(ledger: &Connection, token: &str, system: &str) -> Option<i64> {
+    let prefs = ledger
+        .query_row(
+            "SELECT a.prefs, s.prefs FROM preview_tokens p JOIN admin_sessions s ON s.token_hash = p.session
+             JOIN admins a ON a.id = s.admin_id WHERE p.token_hash = ?1",
+            [sha256_hex(token)],
+            |r| Ok(merged_prefs(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?)),
+        )
+        .ok()?;
+    prefs[format!("as_{system}")].as_str()?.parse().ok()
+}
+
 /// The system whose pages a preview token shows.
 pub fn preview_system(ledger: &Connection, token: &str) -> String {
     ledger
