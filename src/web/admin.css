@@ -455,6 +455,13 @@ html:not(.js) .chat-floating .chat.has-log .log { display: flex; max-height: 40v
 
 .editor { flex: 1 1 320px; max-width: 400px; min-width: 0; display: flex; flex-direction: column; gap: 16px; padding: 20px 22px 22px;
   border-left: 1px solid var(--hair); }
+/* A row's change record: what happened, then who and when, then each field's old → new on a line of its own. */
+.editor ul.plain { list-style: none; margin: 0; padding: 0; }
+.editor ul.plain li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 9px 0; border-bottom: 1px solid var(--hair); font-size: 13px; }
+.editor ul.plain .ttl { font-weight: 500; color: var(--ink); }
+.editor ul.plain .sub { color: var(--muted); }
+.editor ul.plain .was { flex-basis: 100%; color: var(--ink-2); overflow-wrap: anywhere; }
+.editor ul.plain form { margin-left: auto; }
 .editor-head { display: flex; align-items: center; gap: 10px; }
 .editor-head h2 { flex-grow: 1; min-width: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
 .editor-head > span { flex-shrink: 0; font-size: 12px; white-space: nowrap; }

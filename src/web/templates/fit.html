@@ -39,7 +39,7 @@
 <ul class="went">
 <li><span class="grow"><span class="name">{{ "放进来的文件"|t }}</span>{% if report.root %}<span class="by">{{ "取自"|t }} <span class="mono">{{ report.root }}</span></span>{% endif %}</span><span class="kind">{{ report.files }} {{ "个"|t }}</span></li>
 {% if report.adapted.paths %}<li><span class="grow"><span class="name">{{ "改到这个端网址下的地址"|t }}</span></span><span class="kind">{{ report.adapted.paths }} {{ "处"|t }}</span></li>{% endif %}
-{% if report.adapted.calls %}<li><span class="grow"><span class="name">{{ "指到这个端的函数下的后端调用"|t }}</span></span><span class="kind">{{ report.adapted.calls }} {{ "处"|t }}</span></li>{% endif %}
+{% if report.adapted.calls %}<li><span class="grow"><span class="name">{{ "原样保留、由系统后端接住的调用"|t }}</span></span><span class="kind">{{ report.adapted.calls }} {{ "处"|t }}</span></li>{% endif %}
 {% if report.adapted.inline_scripts %}<li><span class="grow"><span class="name">{{ "从页面里移成文件的脚本"|t }}</span></span><span class="kind">{{ report.adapted.inline_scripts }} {{ "段"|t }}</span></li>{% endif %}
 {% if report.adapted.raw_pages %}<li><span class="grow"><span class="name">{{ "带别的框架花括号、按原样输出的页面"|t }}</span></span><span class="kind">{{ report.adapted.raw_pages }} {{ "个"|t }}</span></li>{% endif %}
 {% if report.adapted.fallback %}<li><span class="grow"><span class="name">{{ "它自己管网址：多放了一份首页来回答"|t }}</span></span><span class="kind mono">200.html</span></li>{% endif %}

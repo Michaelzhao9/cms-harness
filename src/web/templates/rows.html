@@ -112,7 +112,7 @@
 <h3>{{ "改动记录"|t }}</h3>
 <ul class="plain compact">
 {% for h in form.history -%}
-<li><span class="ttl">{{ h.text|t }}</span><span class="sub">{{ h.actor }} · {{ h.at }}</span>
+<li><span class="ttl">{{ h.text|t }}</span><span class="sub">{{ h.actor|who|t }} · {{ h.at }}</span>
 {%- for c in h.changes %}<span class="was">{{ c.label }}{{ "："|t }}<s>{{ c.old|t if c.old else ("未填"|t) }}</s> → <b>{{ c.new|t if c.new else ("未填"|t) }}</b></span>{% endfor %}
 {%- if h.can_undo %}<form method="post" action="{{ h.undo|safe }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="txt">{{ "撤销"|t }}</button></form>{% elif h.undone %}<span class="muted">{{ "已撤销"|t }}</span>{% endif %}</li>
 {% endfor -%}

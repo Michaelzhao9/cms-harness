@@ -1140,7 +1140,7 @@ _fn 文件夹留给这里的服务器端函数	the _fn folder is kept for server
 没放进来的是源码或服务器端的代码：这里运行的是浏览器里的页面和 _fn 下的函数。原来由服务器做的事，用函数和集合在这里重新搭。	What was left out is source or server code: what runs here is pages in the browser and the functions under _fn. What a server used to do is rebuilt here with functions and collections.
 这个端自己管网址：它里面找不到文件的地址都由它的 200.html 回答。	This surface routes itself: its 200.html answers every address in it that names no file.
 这是不开浏览器的检查：脚本运行起来才出的错、登录以后才看得到的内容、脚本里拼出来的地址，它看不到。	This check opens no browser: errors that only show when scripts run, content behind a login, and addresses a script puts together are beyond it.
-指到这个端的函数下的后端调用	Back-end calls pointed at this surface's functions
+原样保留、由系统后端接住的调用	Back-end calls kept as they are, for the system's back end to answer
 这个项目自己管网址，所以多放了一份首页（200.html）来回答它里面所有找不到文件的地址。	This project routes itself, so a copy of its home page (200.html) answers every address in it that names no file.
 它自己管网址，却不是为这个端的网址构建的	It routes itself, but was not built for this surface's address
 对话补不了这一条：把项目按这个端的网址重新构建，再包一次；或者把它包成网站本身。	The chat cannot mend this one: build the project for this surface's address and bring it in again, or bring it in as the site itself.
