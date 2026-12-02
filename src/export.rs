@@ -133,6 +133,15 @@ pub async fn export(app: &Shared, sys: &crate::System, dir: &Path) -> Result<Sum
             summary.files += 1;
         }
     }
+    // Files held back from visitors (no page reaches them; `site::held_back`) answer 404 through the router, but a
+    // take-out hands back every file that came in: these are copied from storage as they are.
+    let held = { crate::site::held_back_files(&sys.conn(), crate::site::Mode::Live)? };
+    for (path, bytes) in held {
+        for root in &roots {
+            write(&root.join(path.trim_start_matches('/')), &bytes)?;
+        }
+        summary.files += 1;
+    }
     // The site's own 404 page, for hosts that serve 404.html.
     if site {
         let (_, body) = get(app, "/__export_missing__").await?;

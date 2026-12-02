@@ -39,7 +39,24 @@ fn spec<T: JsonSchema>(name: &'static str, scope: Scope, description: &'static s
     let mut settings = schemars::generate::SchemaSettings::draft2020_12();
     settings.inline_subschemas = true;
     let schema = settings.into_generator().into_root_schema_for::<T>();
-    ToolSpec { name, scope, description, schema: serde_json::to_value(schema).expect("schema is valid JSON") }
+    let mut schema = serde_json::to_value(schema).expect("schema is valid JSON");
+    any_as_object(&mut schema);
+    ToolSpec { name, scope, description, schema }
+}
+
+/// A property that takes any value is `true` to schemars. MCP has every property's schema an object, and a strict
+/// client refuses the whole tool list over one `true`, so it is written `{}`, which means the same.
+fn any_as_object(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            if let Some(Value::Object(properties)) = map.get_mut("properties") {
+                properties.values_mut().filter(|p| **p == Value::Bool(true)).for_each(|p| *p = json!({}));
+            }
+            map.values_mut().for_each(any_as_object);
+        }
+        Value::Array(items) => items.iter_mut().for_each(any_as_object),
+        _ => {}
+    }
 }
 
 pub fn specs() -> &'static [ToolSpec] {

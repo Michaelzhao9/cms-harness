@@ -457,7 +457,7 @@ pub fn cookies_of(header: &str) -> serde_json::Map<String, Value> {
 
 /// The marker under which an answer that is more than JSON (`reply(…, { headers })`, bytes) reaches the web layer:
 /// `{ "__hc_http": { "headers": {…}, "body": … } }`. Checked by `http_reply` before the run is kept.
-pub const HTTP: &str = "__hc_http";
+pub static HTTP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!("__hc_http_{}", hex::encode(rand::random::<[u8; 16]>())));
 
 /// The headers `reply` may not set: how the answer is framed on the connection, which is the server's to say (a
 /// wrong one breaks the answer, or the next one on the same connection). Any other header is the back end's.
@@ -474,7 +474,7 @@ pub struct Http {
 /// how the answer is framed (`FRAMING`), a name or value no header can have, a cookie of the harness's own
 /// (`harness_cookie`: its sessions, devices, shield pass, language and picked system, which it trusts).
 pub fn http_reply(answer: &Value) -> Option<Result<Http, String>> {
-    let inner = answer.as_object().filter(|o| o.len() == 1)?.get(HTTP)?;
+    let inner = answer.as_object().filter(|o| o.len() == 1)?.get(HTTP.as_str())?;
     let read = || -> Result<Http, String> {
         let mut headers: Vec<(String, String)> = vec![];
         let given = match &inner["headers"] {
@@ -516,9 +516,9 @@ pub fn http_reply(answer: &Value) -> Option<Result<Http, String>> {
         }
         let typed = headers.iter().find(|(n, _)| n == "content-type").map(|(_, v)| v.to_ascii_lowercase());
         let body = match (&inner["body"], &typed) {
-            (Value::Object(o), _) if o.len() == 1 && o.contains_key("__bytes") => {
+            (Value::String(encoded), _) if inner["bin"] == true => {
                 use base64::Engine;
-                let b = base64::engine::general_purpose::STANDARD.decode(o["__bytes"].as_str().unwrap_or_default()).map_err(|e| format!("reply 的字节读不出来：{e}"))?;
+                let b = base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|e| format!("reply 的字节读不出来：{e}"))?;
                 if typed.is_none() {
                     headers.push(("content-type".into(), "application/octet-stream".into()));
                 }
@@ -734,11 +734,18 @@ globalThis.services = Object.freeze({
     }
     return out.join('');
   };
+  // What reply() made is known by identity, not by its shape: data a visitor sent and a function hands back as it
+  // is can never pass for a reply with headers of its own.
+  const made = new WeakSet();
   globalThis.reply = (status, body, options) => {
+    let bin = false;
     if (body instanceof ArrayBuffer) body = new Uint8Array(body);
-    if (ArrayBuffer.isView(body)) body = { __bytes: b64(new Uint8Array(body.buffer, body.byteOffset, body.byteLength)) };
-    return { __reply: true, status, body, headers: options?.headers ?? null };
+    if (ArrayBuffer.isView(body)) { body = b64(new Uint8Array(body.buffer, body.byteOffset, body.byteLength)); bin = true; }
+    const r = { status, body, headers: options?.headers ?? null, bin };
+    made.add(r);
+    return r;
   };
+  globalThis.__isReply = (r) => made.has(r);
 }
 globalThis.sql = Object.freeze(Object.assign((text, params) => __call('sql', [String(text), params ?? [], 'all']), {
   one: (text, params) => __call('sql', [String(text), params ?? [], 'one']),
@@ -766,7 +773,11 @@ globalThis.notify = (text) => __call('notify', [String(text)]);
   };
   globalThis.__run = async (handler, req) => {
     if (req && typeof req === 'object') req.bytes = () => unb64(__call('request_bytes', []));
-    return JSON.stringify((await handler(req)) ?? null);
+    const r = await handler(req);
+    // The run's answer, always in this envelope: a reply() as such, anything else as a plain value.
+    return JSON.stringify(r && typeof r === 'object' && __isReply(r)
+      ? { reply: { status: r.status, body: r.body ?? null, headers: r.headers, bin: r.bin } }
+      : { value: r ?? null });
   };
 }
 "#;
@@ -1475,16 +1486,17 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Err(e) => failed(format!("返回的内容读不出来（嵌套太深？最多 128 层）：{e}"), logs),
             Ok(v) => {
-                let (status, body) = match v.get("__reply").and_then(Value::as_bool) {
-                    Some(true) => {
-                        let status = v["status"].as_u64().filter(|s| (200..600).contains(s)).unwrap_or(200) as u16;
-                        let bytes = v["body"].as_object().is_some_and(|o| o.len() == 1 && o.contains_key("__bytes"));
-                        match v["headers"].is_null() && !bytes {
-                            true => (status, v["body"].clone()),
-                            false => (status, json!({ HTTP: { "headers": v["headers"], "body": v["body"] } })),
+                let (status, body) = match &v["reply"] {
+                    Value::Object(r) => {
+                        let status = r.get("status").and_then(Value::as_u64).filter(|s| (200..600).contains(s)).unwrap_or(200) as u16;
+                        let bin = r.get("bin") == Some(&Value::Bool(true));
+                        let (headers, body) = (r.get("headers").cloned().unwrap_or(Value::Null), r.get("body").cloned().unwrap_or(Value::Null));
+                        match headers.is_null() && !bin {
+                            true => (status, body),
+                            false => (status, Value::Object([(HTTP.clone(), json!({ "headers": headers, "body": body, "bin": bin }))].into_iter().collect())),
                         }
                     }
-                    _ => (200, v),
+                    _ => (200, v["value"].clone()),
                 };
                 // What it asks the answer to carry is checked now, while what the run wrote can still be undone.
                 match http_reply(&body) {
@@ -1574,7 +1586,8 @@ pub fn compute(script: &str, records: &[Value]) -> Result<Vec<Value>, String> {
             Err(RecvTimeoutError::Disconnected) => break Err("运行环境意外结束了。".to_string()),
         }
     }?;
-    match serde_json::from_str::<Value>(&text) {
+    // `__run` hands back its envelope: the results are its plain value.
+    match serde_json::from_str::<Value>(&text).map(|v| v["value"].clone()) {
         Ok(Value::Array(out)) if out.len() == records.len() => Ok(out),
         _ => Err("script 没有给每条记录一个结果。".into()),
     }
@@ -1646,7 +1659,8 @@ fn evaluate(name: &str, modules: Vec<(String, String)>, export: &str) -> Result<
             Err(RecvTimeoutError::Disconnected) => break Err("运行环境意外结束了。".to_string()),
         }
     }?;
-    serde_json::from_str(&text).map_err(|e| format!("声明读不出来：{e}"))
+    // `__run` hands back its envelope: the declaration is its plain value.
+    serde_json::from_str::<Value>(&text).map(|v| v["value"].clone()).map_err(|e| format!("声明读不出来：{e}"))
 }
 
 /// Writes a run down when there is something to see: it failed, or the script logged.

@@ -47,5 +47,9 @@ fn every_tool_has_an_object_schema() {
     for spec in cms_harness::tools::specs() {
         assert_eq!(spec.schema["type"], "object", "{}", spec.name);
         assert_eq!(spec.schema["additionalProperties"], false, "{}", spec.name);
+        // MCP has every property's schema an object; a strict client refuses the whole list over one `true`.
+        for (name, property) in spec.schema["properties"].as_object().into_iter().flatten() {
+            assert!(property.is_object(), "{}.{name} is {property}", spec.name);
+        }
     }
 }

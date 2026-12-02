@@ -28,7 +28,7 @@ async fn parked() -> (cms_harness::Shared, std::sync::Arc<Scripted>, i64, String
     let model = Scripted::new(vec![call("r", "read_books", json!({})), borrow("c", book)]);
     turn_on(&app, "shelf", model.clone());
     let state = says(&app, FROM, &reader, "帮我借一本三体").await;
-    let id = state["pending"]["id"].as_str().expect("a change waits").to_string();
+    let id = state["pending"]["id"].as_str().unwrap_or_else(|| panic!("a change waits: {state}")).to_string();
     (app, model, book, reader, id)
 }
 

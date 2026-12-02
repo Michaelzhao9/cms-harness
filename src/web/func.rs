@@ -202,20 +202,24 @@ async fn run(app: Shared, req: Request, route: Option<(String, serde_json::Map<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// An answer marked as `reply(…, { headers })` makes it (`func::HTTP` is made at start).
+    fn marked(v: Value) -> Value {
+        Value::Object([(func::HTTP.clone(), v)].into_iter().collect())
+    }
 
     #[tokio::test]
     async fn a_reply_sends_text_bytes_and_its_own_cookies_only() {
         let body = |r: Response| async move { axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap().to_vec() };
-        let text = response((201, json!({ func::HTTP: { "headers": { "Content-Type": "text/csv", "Set-Cookie": ["sid=1; Path=/", "b=2"] }, "body": "a,b\n1,2" } })));
+        let text = response((201, marked(json!({ "headers": { "Content-Type": "text/csv", "Set-Cookie": ["sid=1; Path=/", "b=2"] }, "body": "a,b\n1,2" }))));
         assert_eq!(text.status(), 201);
         assert_eq!(text.headers()[header::CONTENT_TYPE], "text/csv");
         assert_eq!(text.headers().get_all(header::SET_COOKIE).iter().count(), 2);
         assert_eq!(body(text).await, b"a,b\n1,2");
-        let bytes = response((200, json!({ func::HTTP: { "headers": null, "body": { "__bytes": "AAEC" } } })));
+        let bytes = response((200, Value::Object([(func::HTTP.clone(), json!({ "headers": null, "body": "AAEC", "bin": true }))].into_iter().collect())));
         assert_eq!(bytes.headers()[header::CONTENT_TYPE], "application/octet-stream");
         assert_eq!(body(bytes).await, [0, 1, 2]);
         // The harness's own cookies are never a function's to set, however the answer came to carry them.
-        let theirs = response((200, json!({ func::HTTP: { "headers": { "set-cookie": "hc_member=x" }, "body": 1 } })));
+        let theirs = response((200, marked(json!({ "headers": { "set-cookie": "hc_member=x" }, "body": 1 }))));
         assert_eq!(theirs.status(), 500);
         assert!(theirs.headers().get(header::SET_COOKIE).is_none());
         // A plain answer stays JSON.

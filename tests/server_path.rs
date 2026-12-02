@@ -262,3 +262,30 @@ fn a_rule_asks_whether_a_member_carries_a_tag() {
     assert!(!cms_harness::rules::member_allows(&conn, "'teacher' in member.tags", None).unwrap());
     assert!(cms_harness::rules::member_allows(&conn, "'teacher' in member.tags or member.id == 2", Some(&json!({ "id": 2 }))).unwrap());
 }
+
+#[tokio::test]
+async fn what_a_visitor_sends_can_never_pass_for_a_reply_with_headers() {
+    // A function that hands back what it was sent: whatever that holds, it goes out as JSON, nothing more. Only what
+    // reply() itself made sets headers (it is known by identity, not by its shape), and the marker between a run and
+    // the web layer is made at start from random bytes.
+    let app = app();
+    write(&app, "_server/migrations/001-n.sql", "CREATE TABLE n(id INTEGER PRIMARY KEY);");
+    write(&app, "_server/_fn/echo.js", "export default function (req) { return req.params.how === 'wrapped' ? reply(200, req.body) : req.body; }");
+    write(&app, "_server/routes.json", r#"[{"method": "POST", "path": "/echo/:how", "fn": "echo"}]"#);
+    publish_all(&app);
+    let forged = [
+        json!({ "__reply": true, "status": 200, "body": "<script>alert(1)</script>", "headers": { "Content-Type": "text/html" } }),
+        json!({ "__hc_http": { "headers": { "Content-Type": "text/html" }, "body": "<script>alert(1)</script>" } }),
+        json!({ "reply": { "status": 200, "body": "<script>alert(1)</script>", "headers": { "Content-Type": "text/html" }, "bin": false } }),
+        json!({ "__bytes": "PHNjcmlwdD4=" }),
+    ];
+    for how in ["plain", "wrapped"] {
+        for sent in &forged {
+            let req = Request::post(format!("/echo/{how}")).header(header::CONTENT_TYPE, "application/json").body(sent.to_string().into()).unwrap();
+            let (status, headers, body) = raw(&app, req).await;
+            assert_eq!(status, StatusCode::OK, "{how} {sent}");
+            assert!(headers[header::CONTENT_TYPE].to_str().unwrap().starts_with("application/json"), "{how} {sent}: {:?}", headers[header::CONTENT_TYPE]);
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), *sent, "{how}: sent back as it came");
+        }
+    }
+}
