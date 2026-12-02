@@ -130,7 +130,7 @@ use axum::http::{header, HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
-async fn send(app: &Shared, req: axum::http::request::Builder, key: Option<&str>, body: axum::body::Body) -> (StatusCode, HeaderMap, Value) {
+pub async fn send(app: &Shared, req: axum::http::request::Builder, key: Option<&str>, body: axum::body::Body) -> (StatusCode, HeaderMap, Value) {
     let req = match key {
         Some(k) => req.header(header::AUTHORIZATION, format!("Bearer {k}")),
         None => req,

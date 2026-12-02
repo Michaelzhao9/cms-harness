@@ -159,6 +159,15 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
         // Not there, as the site itself says of an address nothing answers at: what is not theirs is answered
         // the same way as what does not exist.
         let mut path = path;
+        // The frame is sandboxed (an opaque origin): a JSON call is asked about first (CORS), and answered yes.
+        if method == "OPTIONS" {
+            return (StatusCode::NO_CONTENT, [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"), (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, PUT, PATCH, DELETE"), (header::ACCESS_CONTROL_ALLOW_HEADERS, "content-type")]).into_response();
+        }
+        // A page's own sign-in, in the preview: the admin is let in as a stand-in, whatever is typed.
+        if let Some(which) = path.strip_prefix("/api/v1/members/") {
+            return preview_members(&conn, &token, which, &method);
+        }
+        let member = signed_in(&token).then(|| stand_in(&conn));
         // The address asked for, when another stands in for it.
         let mut asked = None;
         if let Some(reach) = actor.and_then(|actor| crate::reach::Reach::of(&conn, &actor)) {
@@ -175,21 +184,22 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
         // nothing.
         // It reads a throwaway copy of the system's own data with the drafted migrations applied (`appdata::draft`).
         if let Some((func, params)) = crate::appdata::routes(&conn, false).ok().flatten().and_then(|rs| crate::appdata::find(&rs, &method, &path).map(|(r, p)| (crate::appdata::func_path(r), p))) {
-            let call = crate::func::Call { method: method.clone(), path: func, query: query.clone(), params, body: body.clone(), ..Default::default() };
+            let call = crate::func::Call { method: method.clone(), path: func, query: query.clone(), params, body: body.clone(), member: member.clone(), ..Default::default() };
             let mut resp = super::func::respond(&site, &conn, Mode::Preview, call);
+            resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+            return resp;
+        }
+        // A function called from the preview frame, with any method: the draft script, as a trial that keeps
+        // nothing, for the stand-in once they have signed in.
+        if crate::func::is_fn_path(path.trim_start_matches('/')) {
+            let call = crate::func::Call { method: method.clone(), path: path.clone(), query: query.clone(), body: body.clone(), member, ..Default::default() };
+            let mut resp = super::func::respond(&site, &conn, Mode::Preview, call);
+            // The frame is sandboxed (an opaque origin): its fetch() is a cross-origin request.
             resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             return resp;
         }
         if method != "GET" && method != "HEAD" {
             return (StatusCode::METHOD_NOT_ALLOWED, "预览里只能打开页面。").into_response();
-        }
-        // A function called from the preview frame: the draft script, as a trial that keeps nothing.
-        if crate::func::is_fn_path(path.trim_start_matches('/')) {
-            let call = crate::func::Call { method: "GET".into(), path: path.clone(), query: query.clone(), ..Default::default() };
-            let mut resp = super::func::respond(&site, &conn, Mode::Preview, call);
-            // The frame is sandboxed (an opaque origin): its fetch() is a cross-origin request.
-            resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-            return resp;
         }
         let base = format!("/_hc/preview/{token}");
         let v = Visit { app: &a, sys: &site, conn: &conn, mode: Mode::Preview, base: &base, path: &path, query: &query, if_none_match: None, framers: "'self'".into(), member: None, lang, admin_url: "/admin".into(),
@@ -220,6 +230,50 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
     })
     .await
     .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("服务器内部错误：{e}")).into_response())
+}
+
+/// The preview tokens whose frame has signed in (`preview_members`). Nobody is really signed in: the token says
+/// only that the admin pressed the page's sign-in, and goes when the page is loaded again with a new token.
+// ponytail: in memory, so a restart signs every preview out; keep it with the token in the ledger if that matters.
+static SIGNED_IN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+fn signed_in(token: &str) -> bool {
+    SIGNED_IN.lock().unwrap_or_else(|e| e.into_inner()).contains(token)
+}
+
+/// Who the preview is signed in as: a stand-in carrying every role an 端 of the system names (its people's tags),
+/// so every part of a page shows. Not an account: no id, nothing it writes is kept (`Mode::Preview`).
+fn stand_in(conn: &crate::db::Connection) -> serde_json::Value {
+    let mut tags: Vec<String> = vec![];
+    for t in crate::ends::load(conn, true).into_iter().flat_map(|e| e.tags) {
+        if !tags.contains(&t) {
+            tags.push(t);
+        }
+    }
+    serde_json::json!({ "id": 0, "email": "preview", "name": "预览", "end": "", "tag": tags.join("、") })
+}
+
+/// `/api/v1/members/…` asked from the preview frame: signing in (or up) always lets the admin in as the stand-in,
+/// signing out lets them go, and `me` says which. The rest of the members API is not in the preview.
+fn preview_members(conn: &crate::db::Connection, token: &str, which: &str, method: &str) -> Response {
+    let which = which.split(['?', '#']).next().unwrap_or_default();
+    let mut signed = SIGNED_IN.lock().unwrap_or_else(|e| e.into_inner());
+    let answer = match (method, which) {
+        ("POST", "login" | "signup") => {
+            signed.insert(token.to_string());
+            serde_json::json!({ "ok": true, "member": stand_in(conn), "preview": true })
+        }
+        ("POST", "logout") => {
+            signed.remove(token);
+            serde_json::json!({ "ok": true })
+        }
+        ("GET", "me") => serde_json::json!({ "ok": true, "member": signed.contains(token).then(|| stand_in(conn)) }),
+        _ => {
+            let body = serde_json::json!({ "ok": false, "error": "预览里只能登录和退出：别的账号操作请在线上的页面上试。" });
+            return (StatusCode::NOT_FOUND, [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")], axum::Json(body)).into_response();
+        }
+    };
+    ([(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"), (header::CACHE_CONTROL, "no-store")], axum::Json(answer)).into_response()
 }
 
 /// An address nothing answers at, which stands in for one that is outside an admin's surfaces. A file's name:
