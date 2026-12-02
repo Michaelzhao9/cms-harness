@@ -370,6 +370,12 @@ async fn guarded(app: Shared, mut req: Request, next: Next, browser: crate::i18n
         }
     }
     if !(path == "/admin" || path.starts_with("/admin/")) {
+        // One of the harness's own public addresses (`/api/v1/…`, `/account/…`, `/uploads/…`), which a route of
+        // the system claims: the front end was written for that address, and the system answers it. The harness's
+        // own answer is at `/_hc/…` (`harness_alias`), which no route takes.
+        if let Some((func, params)) = claimed(&app, &req).await {
+            return (browser, func::routed(app, req, func, params).await);
+        }
         return (browser, next.run(req).await);
     }
     if path == "/admin/login" || path.starts_with("/admin/static/") {
@@ -425,6 +431,45 @@ async fn guarded(app: Shared, mut req: Request, next: Next, browser: crate::i18n
         }
         None if matches!(*req.method(), Method::GET | Method::HEAD) => (browser, Redirect::to("/admin/login").into_response()),
         None => (browser, (StatusCode::UNAUTHORIZED, "没有登录或登录已过期，请重新登录后再提交。").into_response()),
+    }
+}
+
+/// The harness's own public addresses as a route of the system may claim them, kept at `/_hc/…` besides: the
+/// address the request means there (`/_hc/api/v1/content/x` is `/api/v1/content/x`), when it is one of them.
+pub fn harness_alias(uri: &axum::http::Uri) -> Option<axum::http::Uri> {
+    let rest = uri.path().strip_prefix("/_hc")?;
+    let ours = rest == "/api/v1" || ["/api/v1/", "/account/", "/uploads/"].iter().any(|p| rest.starts_with(p));
+    let to = match uri.query() {
+        Some(q) => format!("{rest}?{q}"),
+        None => rest.to_string(),
+    };
+    ours.then(|| to.parse().ok()).flatten()
+}
+
+/// A request that came in at `/_hc/…` (`harness_alias`): the harness's own, whatever a route claims.
+#[derive(Clone, Copy)]
+struct Aliased;
+
+/// The route of the request's system that claims an address the harness answers too (one its router matched),
+/// with what its pattern took. Never one of the harness's own (`appdata::reserved`), nor an address asked at
+/// `/_hc/…`, nor where a ChatGPT sign-in of the admin's comes back.
+fn claimed(app: &Shared, req: &Request) -> impl std::future::Future<Output = Option<(String, serde_json::Map<String, serde_json::Value>)>> + Send + 'static {
+    let path = req.uri().path();
+    let skip = req.extensions().get::<axum::extract::MatchedPath>().is_none() || req.extensions().get::<Aliased>().is_some() || crate::appdata::reserved(path) || path == crate::chatgpt::CALLBACK;
+    // On an 端's own address the route is matched as its front end asked it, as `site::serve` does.
+    let asked = req.extensions().get::<address::Moved>().map_or_else(|| path.to_string(), |m| m.0.split(['?', '#']).next().unwrap_or("/").to_string());
+    let (sys, method) = (Sys::of(app, req.extensions()), req.method().as_str().to_string());
+    async move {
+        if skip {
+            return None;
+        }
+        tokio::task::spawn_blocking(move || {
+            let routes = crate::appdata::routes(&sys.read(), true).ok().flatten()?;
+            crate::appdata::find(&routes, &method, &asked).map(|(r, p)| (crate::appdata::func_path(r), p))
+        })
+        .await
+        .ok()
+        .flatten()
     }
 }
 
@@ -506,6 +551,11 @@ pub async fn security_headers(State(app): State<Shared>, mut req: Request, next:
         let bare = Address { admin: None, here: app.origin.clone(), shared: None };
         return headers(&app, &bare, &path, stopped);
     }
+    if let Some(to) = harness_alias(req.uri()) {
+        *req.uri_mut() = to;
+        req.extensions_mut().insert(Aliased);
+    }
+    let path = req.uri().path().to_string();
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string).or_else(|| req.uri().authority().map(|a| a.to_string())).unwrap_or_default();
     let (method, query) = (req.method().clone(), req.uri().query().map(str::to_string));
     let p = path.clone();
@@ -556,15 +606,22 @@ pub async fn security_headers(State(app): State<Shared>, mut req: Request, next:
 
 fn headers(app: &App, addr: &Address, path: &str, mut resp: Response) -> Response {
     let h = resp.headers_mut();
-    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("strict-origin-when-cross-origin"));
+    // Outside the back office these are defaults: a system's back end may answer with its own (`reply`).
+    let admin = path == "/admin" || path.starts_with("/admin/");
+    let put = |h: &mut HeaderMap, name: header::HeaderName, value: HeaderValue| {
+        if admin || !h.contains_key(&name) {
+            h.insert(name, value);
+        }
+    };
+    put(h, header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    put(h, header::REFERRER_POLICY, HeaderValue::from_static("strict-origin-when-cross-origin"));
     // In separate mode the admin frames the live site from its own origin: there the CSP's frame-ancestors decides
     // (it names the admin), and X-Frame-Options, which can only say "same origin", is left out.
     let csp_frames = h.get(header::CONTENT_SECURITY_POLICY).is_some_and(|v| v.to_str().unwrap_or_default().contains("frame-ancestors"));
     if addr.admin.is_none() || !csp_frames {
-        h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+        put(h, header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
     }
-    h.insert("permissions-policy", HeaderValue::from_static("camera=(), microphone=(), geolocation=()"));
+    put(h, header::HeaderName::from_static("permissions-policy"), HeaderValue::from_static("camera=(), microphone=(), geolocation=()"));
     if app.secure_cookies || addr.secure() {
         h.insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
     }

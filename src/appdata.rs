@@ -9,6 +9,10 @@
 //! - `_server/routes.json`: the addresses the front end calls, each to a function (`_server/_fn/<name>.js`, a server
 //!   function like any other). `[{ "method": "GET", "path": "/api/products/:id", "fn": "products" }]`: a segment
 //!   `:name` is a parameter (`req.params.name`), a last segment `*` takes the rest (`req.params["*"]`).
+//!   `{ "path": "/api/live", "stream": "orders" }` is a stream instead: server-sent events, one each time a run of
+//!   the system's functions sends `signal("orders", …)` and is kept.
+//!   A route may take any address but the harness's own (`reserved`): `/api/v1/…`, `/account/…` and `/uploads/…`
+//!   too, when the front end was written for those; the harness's own answer there stays at `/_hc/api/v1/…` etc.
 //! - `_server/migrations/<NNN>-<what>.sql`: the shape of `app.db`, in the order of their names. A migration is
 //!   applied once, when it is published, and remembered in `_hc_migrations` inside `app.db`.
 //!
@@ -271,8 +275,23 @@ pub fn read(conn: &Connection, text: &str, params: &Value) -> Result<Value, Stri
 pub struct Route {
     pub method: String,
     pub path: String,
-    /// The function it runs: `_server/_fn/<fn>`.
+    /// The function it runs: `_server/_fn/<fn>`. Empty for a stream.
     pub func: String,
+    /// The signal it streams (`signal(name)`), as server-sent events, in place of a function.
+    pub stream: Option<String>,
+}
+
+/// Where a stream route points in place of a function (`func_path`): no function is ever there.
+const STREAMS: &str = "/_server/_stream/";
+
+/// Whether `name` may name a signal: what a script passes to `signal(…)` and a route streams.
+pub fn signal_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+}
+
+/// The signal a route's address (`func_path`) streams, when it is a stream.
+pub fn stream_of(func_path: &str) -> Option<&str> {
+    func_path.strip_prefix(STREAMS)
 }
 
 /// Reads `routes.json` as written. An unreadable file is said so, never taken for no routes at all.
@@ -287,8 +306,17 @@ pub fn parse_routes(text: &str) -> Result<Vec<Route>, String> {
         let method = r["method"].as_str().unwrap_or("GET").trim().to_ascii_uppercase();
         let path = r["path"].as_str().unwrap_or_default().trim().to_string();
         let func = r["fn"].as_str().unwrap_or_default().trim().trim_end_matches(".js").to_string();
-        if !["GET", "POST", "PUT", "PATCH", "DELETE", "*"].contains(&method.as_str()) {
-            return Err(format!("{ROUTES} 第 {} 条：method 只能是 GET、POST、PUT、PATCH、DELETE 或 *。", i + 1));
+        let stream = r["stream"].as_str().map(|s| s.trim().to_string());
+        if let Some(name) = &stream {
+            if !func.is_empty() || method != "GET" {
+                return Err(format!("{ROUTES} 第 {} 条：stream 的路由只接 GET，也不写 fn：{{\"path\": \"/api/live\", \"stream\": \"名字\"}}。", i + 1));
+            }
+            if !signal_name(name) {
+                return Err(format!("{ROUTES} 第 {} 条：stream 的名字只用字母、数字和 - _ . :，最长 64 个字符。", i + 1));
+            }
+        }
+        if !["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "*"].contains(&method.as_str()) {
+            return Err(format!("{ROUTES} 第 {} 条：method 只能是 GET、POST、PUT、PATCH、DELETE、OPTIONS、HEAD 或 *。", i + 1));
         }
         if !path.starts_with('/') {
             return Err(format!("{ROUTES} 第 {} 条：path 要以 / 开头。", i + 1));
@@ -296,18 +324,20 @@ pub fn parse_routes(text: &str) -> Result<Vec<Route>, String> {
         if reserved(&path) {
             return Err(format!("{ROUTES} 第 {} 条：{path} 是 harness 自己的地址，不能拿来用。", i + 1));
         }
-        if func.is_empty() || func.contains("..") || func.starts_with('/') {
+        if stream.is_none() && (func.is_empty() || func.contains("..") || func.starts_with('/')) {
             return Err(format!("{ROUTES} 第 {} 条：fn 写函数的名字，就是 {SERVER}/{}/ 下面的文件名（不带 .js）。", i + 1, crate::func::DIR));
         }
-        out.push(Route { method, path, func });
+        out.push(Route { method, path, func, stream });
     }
     Ok(out)
 }
 
-/// The harness's own addresses: no system's route may take them.
+/// The harness's own addresses: no system's route may take them. Everything else may be a system's, the
+/// harness's public addresses (`/api/v1/…`, `/account/…`, `/uploads/…`) included: those stay the harness's where
+/// no route takes them, and are always at `/_hc/…` besides (`web::harness_alias`).
 pub fn reserved(path: &str) -> bool {
     let first = path.trim_start_matches('/').split('/').next().unwrap_or_default();
-    ["admin", "_hc", "mcp", "account", "uploads", SERVER].contains(&first) || path.starts_with("/api/v1/") || path == "/api/v1"
+    ["admin", "_hc", "mcp", SERVER].contains(&first)
 }
 
 /// The route that answers `method` on `path`, with the parameters its pattern took.
@@ -354,9 +384,22 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The function address a route runs.
+/// The system's own settings for its back end, beside its routes: `{ "max_body_mb": 50 }`.
+pub const SETTINGS: &str = "_server/server.json";
+
+/// The largest request body the system's functions take: `max_body_mb` in `SETTINGS` as published, within what the
+/// server allows (`func::MAX_SET_BODY`); `func::BODY` when it says nothing.
+pub fn max_body(conn: &Connection) -> usize {
+    let said = crate::site::file(conn, crate::site::Mode::Live, SETTINGS).ok().flatten().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    said.and_then(|v| v["max_body_mb"].as_f64()).filter(|mb| *mb > 0.0).map_or(crate::func::BODY, |mb| ((mb * 1048576.0) as usize).min(crate::func::MAX_SET_BODY))
+}
+
+/// The function address a route runs; for a stream, where its signal is (`stream_of`).
 pub fn func_path(route: &Route) -> String {
-    format!("/{SERVER}/{}/{}", crate::func::DIR, route.func)
+    match &route.stream {
+        Some(name) => format!("{STREAMS}{name}"),
+        None => format!("/{SERVER}/{}/{}", crate::func::DIR, route.func),
+    }
 }
 
 /// The routes of system `conn` as published (`live`) or as drafted. None when it has no routes file.
@@ -453,7 +496,7 @@ pub fn check(conn: &Connection) -> Result<Value, String> {
             }
         },
     };
-    for r in &routes {
+    for r in routes.iter().filter(|r| r.stream.is_none()) {
         if crate::func::file_of(conn, Mode::Preview, &func_path(r)).is_none() {
             problems.push(format!("{} {} 要运行的函数 {SERVER}/{}/{}.js 不存在。", r.method, r.path, crate::func::DIR, r.func));
         }
@@ -466,6 +509,11 @@ pub fn check(conn: &Connection) -> Result<Value, String> {
             if !described.contains(&r.path) {
                 problems.push(format!("接口说明 {INTERFACE} 里没有写 {} {}。", r.method, r.path));
             }
+        }
+    }
+    if let Some(text) = crate::site::file(conn, Mode::Preview, SETTINGS)? {
+        if !serde_json::from_str::<Value>(&text).is_ok_and(|v| v.is_object()) {
+            problems.push(format!("{SETTINGS} 读不懂：要是一个 JSON 对象，比如 {{\"max_body_mb\": 100}}。"));
         }
     }
     // The migrations, drafted, in order, on an empty database: what a new copy of the system would make.
@@ -526,9 +574,32 @@ mod tests {
         assert!(find(&r, "GET", "/api/orders").is_none());
         assert!(find(&r, "GET", "/api/products").is_none());
         assert!(parse_routes(r#"[{"path":"/admin/x","fn":"x"}]"#).is_err());
-        assert!(parse_routes(r#"[{"path":"/api/v1/content/x","fn":"x"}]"#).is_err());
+        assert!(parse_routes(r#"[{"path":"/_hc/api/v1/x","fn":"x"}]"#).is_err());
+        assert!(parse_routes(r#"[{"path":"/mcp","fn":"x"}]"#).is_err());
+        assert!(parse_routes(r#"[{"path":"/_server/x","fn":"x"}]"#).is_err());
+        // The harness's public addresses are a front end's to claim, when it was written for them.
+        let mine = parse_routes(r#"[{"method":"POST","path":"/api/v1/members/login","fn":"login"},{"path":"/account/:which","fn":"acc"},{"path":"/uploads/*","fn":"up"}]"#).unwrap();
+        assert_eq!(find(&mine, "POST", "/api/v1/members/login").unwrap().0.func, "login");
+        assert_eq!(find(&mine, "GET", "/account/me").unwrap().1["which"], "me");
+        assert_eq!(find(&mine, "GET", "/uploads/a.png").unwrap().0.func, "up");
+        // A pattern that takes everything still never takes the harness's own.
+        let all = parse_routes(r#"[{"method":"*","path":"/*","fn":"all"}]"#).unwrap();
+        assert!(find(&all, "GET", "/admin/x").is_none() && find(&all, "GET", "/_hc/ping").is_none() && find(&all, "POST", "/mcp").is_none());
+        assert!(find(&all, "GET", "/api/v1/content/x").is_some());
         assert!(parse_routes(r#"[{"path":"/x","fn":"../y"}]"#).is_err());
         assert!(parse_routes("not json").is_err());
+    }
+
+    #[test]
+    fn a_stream_route_names_a_signal_and_no_function() {
+        let r = parse_routes(r#"[{"path":"/api/live","stream":"orders"}]"#).unwrap();
+        let (hit, _) = find(&r, "GET", "/api/live").unwrap();
+        assert_eq!(stream_of(&func_path(hit)), Some("orders"));
+        assert!(find(&r, "POST", "/api/live").is_none());
+        assert!(parse_routes(r#"[{"method":"POST","path":"/x","stream":"a"}]"#).is_err());
+        assert!(parse_routes(r#"[{"path":"/x","stream":"a","fn":"b"}]"#).is_err());
+        assert!(parse_routes(r#"[{"path":"/x","stream":"a b"}]"#).is_err());
+        assert_eq!(stream_of("/_server/_fn/x"), None);
     }
 
     #[test]

@@ -34,6 +34,8 @@ tokio-rustls = { version = "0.26", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "fs", "io-util", "process"] }
 minijinja = { version = "2", features = ["fuel", "urlencode"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# A function's multipart uploads (`req.files`); axum's own reader is fixed to its body limits.
+multer = "3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 oxc = { version = "=0.160.0", default-features = false, features = ["semantic", "transformer", "codegen", "ast_visit"] }
 zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }

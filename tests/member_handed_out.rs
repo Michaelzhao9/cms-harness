@@ -65,7 +65,7 @@ async fn a_function_makes_an_account_and_its_owner_logs_in() {
     let app = app();
     staff_site(&app);
     let made = staff(&app, json!({"do": "create", "data": {"email": " Li@Staff.Example ", "password": "abc123", "name": "老李", "tag": "仓库"}})).await;
-    assert_eq!(made["member"], json!({"id": 1, "email": "li@staff.example", "name": "老李", "tag": "仓库", "end": ""}), "who they are and their attributes, never the password");
+    assert_eq!(made["member"], json!({"id": 1, "email": "li@staff.example", "name": "老李", "tag": "仓库", "end": "", "tags": ["仓库"]}), "who they are and their attributes, never the password");
     // Six characters will do for a password that is handed out; a visitor signing up still needs ten.
     assert_eq!(login(&app, "li@staff.example", "abc123").await, StatusCode::OK);
     assert_eq!(post(&app, "/api/v1/members/signup", json!({"email": "v@example.com", "password": "abc123"}), None).await.0, StatusCode::BAD_REQUEST);

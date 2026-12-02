@@ -267,7 +267,7 @@ fn data(app: &Office, desk: &Desk, id: i64, f: &Posted) -> Result<Value, String>
         let typed = crate::members::typed_attribute(&v, member.get(&k));
         patch.insert(k, typed);
     }
-    let had: Vec<String> = member.as_object().into_iter().flatten().map(|(k, _)| k.clone()).filter(|k| !["id", "email", "name", "status", "end", crate::members::TAGS].contains(&k.as_str())).collect();
+    let had: Vec<String> = member.as_object().into_iter().flatten().map(|(k, _)| k.clone()).filter(|k| !["id", "email", "name", "status", "end", "tags", crate::members::TAGS].contains(&k.as_str())).collect();
     for k in had {
         patch.entry(k).or_insert(Value::Null);
     }

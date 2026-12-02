@@ -5,11 +5,12 @@
 //!
 //! ```js
 //! import { price } from "./_lib.js";       // another file under a `_fn` folder, never anything else
-//! export default function (req) {          // req: method, path, query, body, member, headers, raw, ip, timer
+//! export default function (req) {          // req: method, path, query, body, member, headers, cookies, files, raw, ip, timer
 //!   const id = db.create("orders", { item: req.body.item, code: crypto.random(8) });
 //!   members.set(req.member.id, { buyer: true });   // an attribute rules, doors and pages read
 //!   members.create({ email, password, name });     // an account handed out (a staff screen); also setPassword, setStatus
-//!   return { id };                          // or reply(403, { error: "…" })
+//!   signal("orders", { id });              // to the system's streams (`appdata`), once the run is kept
+//!   return { id };                          // or reply(403, { error: "…" }), reply(200, text, { headers })
 //! }
 //! ```
 //!
@@ -57,9 +58,15 @@ const MAX_MANY: usize = 500;
 const MAX_NOTIFY: u32 = 5;
 /// How many requests one run may send to the services a builder registered (Outside services).
 const MAX_SERVICE_CALLS: u32 = 5;
-/// The request body a function takes, and the answer it may give.
+/// The body a member's assistant may send a function (`assistant`): what a model writes is small.
 pub const MAX_BODY: usize = 64 * 1024;
-const MAX_REPLY: usize = 1024 * 1024;
+/// The request body a function takes unless its system says otherwise (`appdata::max_body`), and the most a system
+/// may say. A body is held in memory while its run goes, so the ceiling is the server's, not the back end's.
+pub const BODY: usize = 20 * 1024 * 1024;
+pub const MAX_SET_BODY: usize = 512 * 1024 * 1024;
+/// The most of an uploaded file `files.text` reads as text.
+const MAX_FILE_TEXT: usize = 4 * 1024 * 1024;
+const MAX_REPLY: usize = 16 * 1024 * 1024;
 const MAX_LOG_LINES: usize = 50;
 /// Runs kept in the log.
 const LOG_ROWS: i64 = 500;
@@ -387,10 +394,17 @@ pub struct Call {
     pub body: Value,
     /// The logged-in member (`id`, `email`, `name`), if any.
     pub member: Option<Value>,
-    /// The request's headers by lower-cased name, without those `hidden_header` names.
+    /// The request's headers by lower-cased name, without those `hidden_header` hides.
     pub headers: serde_json::Map<String, Value>,
-    /// The body as text, exactly as it arrived: what another service signed.
+    /// The request's cookies by name, without the harness's own (`harness_cookie`): `req.cookies`.
+    pub cookies: serde_json::Map<String, Value>,
+    /// The files of a multipart request: `req.files`, read with `files.text` and kept with `files.save`.
+    pub files: Vec<Upload>,
+    /// The body as text, exactly as it arrived: what another service signed. Empty when it is not UTF-8 text, or
+    /// a form with files: `bytes` has it then.
     pub raw: String,
+    /// The body as it arrived, byte for byte: `req.bytes()`.
+    pub bytes: Arc<[u8]>,
     /// The visitor's address, as the shield reads it.
     pub ip: String,
     /// `{name, due}` when it is the environment calling, on a timer: there is no visitor and no request then.
@@ -406,10 +420,151 @@ pub struct Call {
     pub turn: Option<Value>,
 }
 
-/// Headers a script is not shown: what proves who is asking (a member's session, a key) and what a proxy in front
-/// added. A script that could read them could log them or hand them on.
-pub fn hidden_header(name: &str) -> bool {
-    matches!(name, "cookie" | "authorization" | "proxy-authorization" | "forwarded" | "x-real-ip") || name.starts_with("x-forwarded-")
+/// One file of a multipart request (`req.files`): the field it came in, the name and type the sender gave, and
+/// its bytes, held here: the script sees a handle (its place in `req.files`) and asks for them (`files.text`).
+#[derive(Clone, Debug)]
+pub struct Upload {
+    pub field: String,
+    pub name: String,
+    pub kind: String,
+    pub bytes: Arc<[u8]>,
+}
+
+/// Whether a header is hidden from a script: an `Authorization` that carries one of the harness's API keys. Every
+/// other header is the request's own and shown as sent; the `Cookie` header without the harness's own cookies
+/// (`cookie_header`).
+pub fn hidden_header(name: &str, value: &str) -> bool {
+    name == "authorization" && value.trim().split_once(' ').is_some_and(|(scheme, key)| scheme.eq_ignore_ascii_case("bearer") && key.trim().starts_with("hc_"))
+}
+
+/// A `Cookie` header as a script sees it: the harness's own cookies (`harness_cookie`) taken out, the rest as sent.
+pub fn cookie_header(header: &str) -> String {
+    header.split(';').map(str::trim).filter(|c| !c.is_empty() && !harness_cookie(c.split('=').next().unwrap_or_default())).collect::<Vec<_>>().join("; ")
+}
+
+/// Whether a cookie is the harness's own (its sessions, its shield, its language: `hc_…`, in any case and under the
+/// `__Host-` and `__Secure-` prefixes): never shown to a script, never set by one.
+pub fn harness_cookie(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    let bare = name.strip_prefix("__host-").or_else(|| name.strip_prefix("__secure-")).unwrap_or(&name);
+    bare.starts_with("hc_") || bare.starts_with("hc-")
+}
+
+/// A request's cookies as a script sees them: by name, the harness's own left out.
+pub fn cookies_of(header: &str) -> serde_json::Map<String, Value> {
+    header.split(';').filter_map(|c| c.split_once('=')).map(|(k, v)| (k.trim(), v.trim().trim_matches('"'))).filter(|(k, _)| !k.is_empty() && !harness_cookie(k)).map(|(k, v)| (k.to_string(), json!(v))).collect()
+}
+
+/// The marker under which an answer that is more than JSON (`reply(…, { headers })`, bytes) reaches the web layer:
+/// `{ "__hc_http": { "headers": {…}, "body": … } }`. Checked by `http_reply` before the run is kept.
+pub const HTTP: &str = "__hc_http";
+
+/// The headers `reply` may not set: how the answer is framed on the connection, which is the server's to say (a
+/// wrong one breaks the answer, or the next one on the same connection). Any other header is the back end's.
+const FRAMING: [&str; 8] = ["content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "te", "trailer", "proxy-connection"];
+
+/// An answer as the web layer sends it (`http_reply`): its headers and its bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Http {
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// What an answer marked `HTTP` sends; `None` for an answer that is JSON alone. What `reply` may not set is said:
+/// how the answer is framed (`FRAMING`), a name or value no header can have, a cookie of the harness's own
+/// (`harness_cookie`: its sessions, devices, shield pass, language and picked system, which it trusts).
+pub fn http_reply(answer: &Value) -> Option<Result<Http, String>> {
+    let inner = answer.as_object().filter(|o| o.len() == 1)?.get(HTTP)?;
+    let read = || -> Result<Http, String> {
+        let mut headers: Vec<(String, String)> = vec![];
+        let given = match &inner["headers"] {
+            Value::Null => serde_json::Map::new(),
+            Value::Object(o) => o.clone(),
+            _ => return Err("reply 的第三个参数是 { headers: { \"Content-Type\": \"text/plain\" } }。".into()),
+        };
+        for (name, value) in given {
+            let name = name.to_ascii_lowercase();
+            if FRAMING.contains(&name.as_str()) {
+                return Err(format!("reply 不能设 {name}：回答怎么在连接上分段是服务器的事。"));
+            }
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) {
+                return Err(format!("“{name}”不是一个能用的头名字。"));
+            }
+            let values: Vec<String> = match value {
+                Value::Array(a) if name == "set-cookie" => a.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect(),
+                Value::String(v) => vec![v],
+                other => vec![other.to_string()],
+            };
+            if name == "set-cookie" && values.is_empty() {
+                continue;
+            }
+            for v in values {
+                if v.chars().any(|c| (c.is_control() && c != '\t') || c == '\u{7f}') {
+                    return Err(format!("reply 的 {name} 里不能有换行或控制字符。"));
+                }
+                if name == "set-cookie" {
+                    let cookie = v.split(';').next().and_then(|c| c.split_once('=')).map(|(k, _)| k.trim()).unwrap_or_default();
+                    if cookie.is_empty() || !cookie.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) {
+                        return Err(format!("Set-Cookie 要写成 名字=值; 属性…，收到的是“{v}”。"));
+                    }
+                    if harness_cookie(cookie) {
+                        return Err(format!("不能设 {cookie} 这个 cookie：hc_ 开头的是 harness 自己的。给它起个自己的名字。"));
+                    }
+                }
+                headers.push((name.clone(), v));
+            }
+        }
+        let typed = headers.iter().find(|(n, _)| n == "content-type").map(|(_, v)| v.to_ascii_lowercase());
+        let body = match (&inner["body"], &typed) {
+            (Value::Object(o), _) if o.len() == 1 && o.contains_key("__bytes") => {
+                use base64::Engine;
+                let b = base64::engine::general_purpose::STANDARD.decode(o["__bytes"].as_str().unwrap_or_default()).map_err(|e| format!("reply 的字节读不出来：{e}"))?;
+                if typed.is_none() {
+                    headers.push(("content-type".into(), "application/octet-stream".into()));
+                }
+                b
+            }
+            // Text said to be other than JSON is sent as it is.
+            (Value::String(text), Some(t)) if !t.contains("json") => text.clone().into_bytes(),
+            (body, _) => {
+                if typed.is_none() {
+                    headers.push(("content-type".into(), "application/json; charset=utf-8".into()));
+                }
+                body.to_string().into_bytes()
+            }
+        };
+        Ok(Http { headers, body })
+    };
+    Some(read())
+}
+
+/// What a kept run signalled (`signal(name, data)`), by system, to the streams that listen (`appdata` stream routes).
+type Signals = std::collections::HashMap<std::path::PathBuf, tokio::sync::broadcast::Sender<(String, Value)>>;
+static SIGNALS: std::sync::LazyLock<std::sync::Mutex<Signals>> = std::sync::LazyLock::new(Default::default);
+
+/// Signals a run may send, and how large each may be.
+const MAX_SIGNALS: usize = 20;
+const MAX_SIGNAL_BYTES: usize = 16 * 1024;
+
+/// Listens to the signals of `sys`: every one a kept run sends from now on.
+pub fn listen(sys: &crate::System) -> tokio::sync::broadcast::Receiver<(String, Value)> {
+    let key = crate::appdata::path(&sys.home, &sys.name);
+    SIGNALS.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert_with(|| tokio::sync::broadcast::channel(256).0).subscribe()
+}
+
+/// Sends what a kept run signalled to whoever listens to `sys`.
+fn send_signals(sys: &crate::System, sent: Vec<(String, Value)>) {
+    let key = crate::appdata::path(&sys.home, &sys.name);
+    let mut all = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(to) = all.get(&key) {
+        if to.receiver_count() == 0 {
+            all.remove(&key);
+            return;
+        }
+        for s in sent {
+            let _ = to.send(s);
+        }
+    }
 }
 
 /// How one run ended.
@@ -498,7 +653,7 @@ impl Clock {
 }
 
 /// What a script asks that changes something: what a run on a reader may not do.
-const WRITES: [&str; 12] = ["create", "update", "delete", "set_member", "create_member", "set_member_password", "set_member_status", "notify", "wait_set", "wait_stop", "ask", "secret_set"];
+const WRITES: [&str; 14] = ["create", "update", "delete", "set_member", "create_member", "set_member_password", "set_member_status", "member_login", "member_logout", "notify", "wait_set", "wait_stop", "ask", "secret_set"];
 /// What `relay` answers: what a function keeps going between its runs.
 const RELAY: [&str; 7] = ["wait_set", "wait_stop", "wait_get", "ask", "secret_get", "secret_set", "member_stamp"];
 
@@ -529,6 +684,15 @@ globalThis.members = Object.freeze({
   setPassword: (id, password) => __call('set_member_password', [id, password]),
   setStatus: (id, status) => __call('set_member_status', [id, status]),
   stamp: (id) => __call('member_stamp', [id]),
+  login: (account, password) => __call('member_login', [account, password]),
+  logout: (token) => __call('member_logout', [token ?? null]),
+  session: (token) => __call('member_session', [token ?? null]),
+  list: (options) => __call('member_list', [options ?? {}]),
+});
+globalThis.signal = (name, data) => __call('signal', [String(name), data === undefined ? null : data]);
+globalThis.files = Object.freeze({
+  text: (file) => __call('file', ['text', file?.handle ?? file]),
+  save: (file) => __call('file', ['save', file?.handle ?? file]),
 });
 globalThis.waits = Object.freeze({
   set: (key, spec) => __call('wait_set', [key, spec]),
@@ -560,7 +724,22 @@ globalThis.services = Object.freeze({
   sign: (name, text, options) => __call('service_crypto', ['sign', name, text, options ?? {}]),
   verify: (name, text, signature, options) => __call('service_crypto', ['verify', name, text, signature, options ?? {}]),
 });
-globalThis.reply = (status, body) => ({ __reply: true, status, body });
+{
+  const abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const b64 = (u) => {
+    const out = [];
+    for (let i = 0; i < u.length; i += 3) {
+      const n = (u[i] << 16) | ((u[i + 1] ?? 0) << 8) | (u[i + 2] ?? 0);
+      out.push(abc[n >> 18 & 63] + abc[n >> 12 & 63] + (i + 1 < u.length ? abc[n >> 6 & 63] : '=') + (i + 2 < u.length ? abc[n & 63] : '='));
+    }
+    return out.join('');
+  };
+  globalThis.reply = (status, body, options) => {
+    if (body instanceof ArrayBuffer) body = new Uint8Array(body);
+    if (ArrayBuffer.isView(body)) body = { __bytes: b64(new Uint8Array(body.buffer, body.byteOffset, body.byteLength)) };
+    return { __reply: true, status, body, headers: options?.headers ?? null };
+  };
+}
 globalThis.sql = Object.freeze(Object.assign((text, params) => __call('sql', [String(text), params ?? [], 'all']), {
   one: (text, params) => __call('sql', [String(text), params ?? [], 'one']),
   run: (text, params) => __call('sql', [String(text), params ?? [], 'run']),
@@ -570,7 +749,26 @@ globalThis.notify = (text) => __call('notify', [String(text)]);
   const line = (...parts) => __log(parts.map(p => typeof p === 'string' ? p : JSON.stringify(p)).join(' '));
   globalThis.console = Object.freeze({ log: line, info: line, warn: line, error: line });
 }
-globalThis.__run = async (handler, req) => JSON.stringify((await handler(req)) ?? null);
+{
+  const abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const at = new Uint8Array(128);
+  for (let i = 0; i < 64; i++) at[abc.charCodeAt(i)] = i;
+  const unb64 = (s) => {
+    const n = s.length, pad = n && s[n - 1] === '=' ? (s[n - 2] === '=' ? 2 : 1) : 0;
+    const out = new Uint8Array(n / 4 * 3 - pad);
+    for (let i = 0, j = 0; i < n; i += 4) {
+      const v = (at[s.charCodeAt(i)] << 18) | (at[s.charCodeAt(i + 1)] << 12) | (at[s.charCodeAt(i + 2)] << 6) | at[s.charCodeAt(i + 3)];
+      if (j < out.length) out[j++] = v >> 16 & 255;
+      if (j < out.length) out[j++] = v >> 8 & 255;
+      if (j < out.length) out[j++] = v & 255;
+    }
+    return out;
+  };
+  globalThis.__run = async (handler, req) => {
+    if (req && typeof req === 'object') req.bytes = () => unb64(__call('request_bytes', []));
+    return JSON.stringify((await handler(req)) ?? null);
+  };
+}
 "#;
 
 /// Why a run that went past `TIME` failed.
@@ -601,12 +799,14 @@ fn explain(ctx: &Ctx<'_>, e: rquickjs::Error) -> String {
 }
 
 /// The script's thread: build the box, run the function, report.
-fn engine(name: String, source: String, modules: Vec<(String, String)>, req: String, clock: Clock, to_host: Sender<ToHost>, answers: Receiver<String>) {
+#[allow(clippy::too_many_arguments)]
+fn engine(name: String, source: String, modules: Vec<(String, String)>, req: String, clock: Clock, memory: usize, to_host: Sender<ToHost>, answers: Receiver<String>) {
     let run = || -> Result<String, String> {
         let rt = Runtime::new().map_err(|e| e.to_string())?;
-        rt.set_memory_limit(MEMORY);
+        rt.set_memory_limit(memory);
         rt.set_max_stack_size(STACK);
-        rt.set_interrupt_handler(Some(Box::new(move || clock.over())));
+        let ticking = clock.clone();
+        rt.set_interrupt_handler(Some(Box::new(move || ticking.over())));
         let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
         ctx.with(|ctx| {
             let (data, log) = (to_host.clone(), to_host.clone());
@@ -630,7 +830,11 @@ fn engine(name: String, source: String, modules: Vec<(String, String)>, req: Str
                     return Err(rquickjs::Exception::throw_type(&ctx, "函数文件要有默认导出：export default function (req) { … }"));
                 }
                 let start: Function = ctx.globals().get("__run")?;
-                let promise: Promise = start.call((handler, ctx.json_parse(req)?))?;
+                // Reading the request in is not the script running: a large body takes a while.
+                let reading = Instant::now();
+                let req = ctx.json_parse(req)?;
+                clock.wait(reading.elapsed());
+                let promise: Promise = start.call((handler, req))?;
                 promise.finish::<String>()
             };
             inner().map_err(|e| explain(&ctx, e))
@@ -703,6 +907,28 @@ fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry
     // Handing accounts out is a function's to do as well (a staff screen): making one, a new password for someone
     // who forgot theirs, turning one off and on again. Who may ask for that is the function's to decide.
     // The password of both comes hashed already (`hashed`), in the place the script put the password.
+    // Signing in and out, for a back end whose front end asks it to (`members.login`): the site's own login's
+    // limits, and the accounts the function's surface takes.
+    if op == "member_login" {
+        let text = |i: usize, what: &str| args[i].as_str().filter(|s| !s.is_empty()).ok_or_else(|| format!("members.login(账号, 密码)：{what}要是一段文字。"));
+        let (account, password) = (text(0, "账号")?, text(1, "密码")?);
+        let (token, m) = crate::members::login_for_function(conn, account, password, args[2].as_str().unwrap_or_default(), accounts)?;
+        return Ok(json!({ "token": token, "member": crate::members::member_json(&m) }));
+    }
+    if op == "member_logout" {
+        if let Some(token) = args[0].as_str() {
+            crate::members::logout(conn, token);
+        }
+        return Ok(Value::Null);
+    }
+    if op == "member_session" {
+        let found = args[0].as_str().and_then(|t| crate::members::from_token(conn, t)).and_then(|m| m.on(accounts));
+        return Ok(found.map_or(Value::Null, |m| crate::members::member_json(&m)));
+    }
+    if op == "member_list" {
+        let o = &args[0];
+        return crate::members::list_people(conn, accounts, o["tag"].as_str(), o["status"].as_str(), o["q"].as_str(), o["limit"].as_i64().unwrap_or(50), o["offset"].as_i64().unwrap_or(0));
+    }
     if op == "create_member" {
         let id = crate::members::create(conn, &args[0], args[1].as_str().unwrap_or_default(), accounts)?;
         return Ok(crate::members::by_id(conn, id).map_or(Value::Null, |m| crate::members::member_json(&m)));
@@ -947,7 +1173,11 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
         Err(e) => return failed(e, vec![]),
     };
     let query: serde_json::Map<String, Value> = call.query.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-    let req = json!({ "method": call.method, "path": call.path, "query": query, "body": call.body, "member": call.member, "headers": call.headers, "raw": call.raw, "ip": call.ip, "timer": call.timer, "assistant": call.assistant, "params": call.params, "wait": call.wait, "turn": call.turn }).to_string();
+    // Writing the request out for the script is not the script running either (`engine` reads it in likewise).
+    let writing = Instant::now();
+    let files: Vec<Value> = call.files.iter().enumerate().map(|(i, f)| json!({ "field": f.field, "name": f.name, "type": f.kind, "size": f.bytes.len(), "handle": i })).collect();
+    let req = json!({ "method": call.method, "path": call.path, "query": query, "body": call.body, "member": call.member, "headers": call.headers, "cookies": call.cookies, "files": files, "raw": call.raw, "ip": call.ip, "timer": call.timer, "assistant": call.assistant, "params": call.params, "wait": call.wait, "turn": call.turn }).to_string();
+    clock.wait(writing.elapsed());
     let owner = call.member.as_ref().and_then(|m| m["id"].as_i64());
     let actor = format!("fn:{}", name.rsplit_once('.').map_or(name, |(stem, _)| stem));
     // What an assistant's call writes says so in its history: whose assistant, and that they approved it.
@@ -965,18 +1195,23 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
     let (answer, answers) = channel();
     let script = name.to_string();
     let ticking = clock.clone();
-    let spawned = std::thread::Builder::new().name("hc-fn".into()).stack_size(4 * STACK).spawn(move || engine(script, source, modules, req, ticking, to_host, answers));
+    // Room for what the request brought, several times over (as text, parsed, as bytes), besides the run's own.
+    let memory = MEMORY + 6 * (call.bytes.len() + call.files.iter().map(|f| f.bytes.len()).sum::<usize>());
+    let spawned = std::thread::Builder::new().name("hc-fn".into()).stack_size(4 * STACK).spawn(move || engine(script, source, modules, req, ticking, memory, to_host, answers));
     // The writer a run on a reader moves to, and its part of the run there: declared first, dropped last.
     let writer: std::cell::OnceCell<Option<crate::Writer<'_>>> = std::cell::OnceCell::new();
     let mut moved: Option<crate::db::Savepoint<'_>> = None;
     // Where its keys open: the data folder's own key.
     let data_dir = sys.home.as_path();
     let (mut logs, mut calls, mut told, mut wrote, mut asked, mut again) = (vec![], 0, 0, false, 0, Again::No);
+    // What it signalled, sent once it is kept; and the wrong passwords its logins met, counted again if it is not.
+    let mut signals: Vec<(String, Value)> = vec![];
+    let mut refused_logins: Vec<(String, String)> = vec![];
     let result = match spawned {
         Err(e) => Err(format!("启动运行环境失败：{e}")),
         Ok(_) => loop {
             // The script's own clock stops it; this is for a thread that died or will not come back.
-            match from_script.recv_timeout(TIME + Duration::from_secs(2)) {
+            match from_script.recv_timeout(clock.deadline().saturating_duration_since(Instant::now()) + Duration::from_secs(2)) {
                 Ok(ToHost::Log(line)) => {
                     if logs.len() < MAX_LOG_LINES {
                         logs.push(line.chars().take(500).collect());
@@ -1054,6 +1289,43 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                             }
                             out
                         })
+                    } else if op == "signal" {
+                        let a: Value = serde_json::from_str(&args).unwrap_or_default();
+                        let name = a[0].as_str().unwrap_or_default().to_string();
+                        if !crate::appdata::signal_name(&name) {
+                            Err("signal 的名字只用字母、数字和 - _ . :，最长 64 个字符。".to_string())
+                        } else if signals.len() >= MAX_SIGNALS {
+                            Err(format!("一次运行最多发 {MAX_SIGNALS} 个 signal。"))
+                        } else if a[1].to_string().len() > MAX_SIGNAL_BYTES {
+                            Err(format!("signal 带的内容最多 {} KB：带上编号，让前端再来取。", MAX_SIGNAL_BYTES / 1024))
+                        } else {
+                            if trial && logs.len() < MAX_LOG_LINES {
+                                logs.push(format!("signal {name}（试运行，不会真的发）"));
+                            }
+                            signals.push((name, a[1].clone()));
+                            Ok(Value::Null)
+                        }
+                    } else if op == "request_bytes" {
+                        use base64::Engine;
+                        Ok(json!(base64::engine::general_purpose::STANDARD.encode(&call.bytes)))
+                    } else if op == "file" {
+                        let a: Value = serde_json::from_str(&args).unwrap_or_default();
+                        match a[1].as_u64().and_then(|i| call.files.get(i as usize)) {
+                            None => Err("files.text 和 files.save 要的是 req.files 里的一个文件。".to_string()),
+                            Some(f) if a[0] == "text" => match std::str::from_utf8(&f.bytes) {
+                                _ if f.bytes.len() > MAX_FILE_TEXT => Err(format!("files.text 最多读 {} MB。", MAX_FILE_TEXT >> 20)),
+                                Ok(text) => Ok(json!(text)),
+                                Err(_) => Err(format!("“{}”不是 UTF-8 文字。", f.name)),
+                            },
+                            // A trial keeps nothing, files included.
+                            Some(f) if trial => {
+                                if logs.len() < MAX_LOG_LINES {
+                                    logs.push(format!("files.save {}（试运行，没有真的存）", f.name));
+                                }
+                                Ok(json!({ "path": null }))
+                            }
+                            Some(f) => crate::media::store_upload(sys, &f.name, &f.bytes).map(|path| crate::media::stored(sys, path)),
+                        }
                     } else if op == "notify" {
                         // Written down inside the savepoint: a run that does not count tells nobody.
                         told += 1;
@@ -1131,6 +1403,8 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                             }
                             // A password a function sets is hashed here, before any SQL: Argon2 is slow on purpose,
                             // and that time is not the script running.
+                            // A login is counted against the visitor's address, as the site's own is.
+                            let a = if op == "member_login" { json!([a[0], a[1], call.ip]) } else { a };
                             let a = if matches!(op.as_str(), "create_member" | "set_member_password") {
                                 let waited = Instant::now();
                                 let a = hashed(&op, a)?;
@@ -1140,7 +1414,11 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                                 a
                             };
                             // The SQL it runs is on the run's clock too: a statement still going then is stopped.
-                            at.stop_at(Some(clock.deadline())).map_err(db)?;
+                            // Not a login's: checking a password is Argon2, slow on purpose, and that time is not the
+                            // script running (its few statements are small).
+                            let login = op == "member_login";
+                            at.stop_at(if login { None } else { Some(clock.deadline()) }).map_err(db)?;
+                            let began = Instant::now();
                             // On Postgres a statement that fails spoils everything up to the nearest savepoint.
                             let one = at.savepoint("hc_fn_call").map_err(db)?;
                             // The system's own back end answers no one 端: the accounts are those of whoever calls it.
@@ -1151,6 +1429,14 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                             };
                             let env = call.timer.is_some() || call.wait.is_some() || call.turn.is_some();
                             let out = data_call(at, sys, &op, &a, dry, &actor, owner, env, &accounts, &mark);
+                            if login {
+                                clock.wait(began.elapsed());
+                            }
+                            if let (true, Err(e)) = (login, &out) {
+                                if e == crate::members::BAD_LOGIN || e == crate::members::DISABLED {
+                                    refused_logins.push((a[0].as_str().unwrap_or_default().to_string(), accounts.clone()));
+                                }
+                            }
                             match one.release() {
                                 Ok(()) => out,
                                 Err(e) => out.and(Err(db(e))),
@@ -1190,10 +1476,21 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
             Err(e) => failed(format!("返回的内容读不出来（嵌套太深？最多 128 层）：{e}"), logs),
             Ok(v) => {
                 let (status, body) = match v.get("__reply").and_then(Value::as_bool) {
-                    Some(true) => (v["status"].as_u64().filter(|s| (200..600).contains(s)).unwrap_or(200) as u16, v["body"].clone()),
+                    Some(true) => {
+                        let status = v["status"].as_u64().filter(|s| (200..600).contains(s)).unwrap_or(200) as u16;
+                        let bytes = v["body"].as_object().is_some_and(|o| o.len() == 1 && o.contains_key("__bytes"));
+                        match v["headers"].is_null() && !bytes {
+                            true => (status, v["body"].clone()),
+                            false => (status, json!({ HTTP: { "headers": v["headers"], "body": v["body"] } })),
+                        }
+                    }
                     _ => (200, v),
                 };
-                Outcome { status, body, logs, ..Default::default() }
+                // What it asks the answer to carry is checked now, while what the run wrote can still be undone.
+                match http_reply(&body) {
+                    Some(Err(e)) => failed(e, logs),
+                    _ => Outcome { status, body, logs, ..Default::default() },
+                }
             }
         },
     };
@@ -1218,6 +1515,14 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
     if !keep {
         drop(moved.take());
         whole.rollback();
+        // A wrong password is counted whatever the run answered: undone with the rest, a function that answers a
+        // failed login with 401 would never lock anyone out.
+        if !trial {
+            let at: &Connection = writer.get().and_then(Option::as_deref).unwrap_or(conn);
+            for (account, accounts) in refused_logins {
+                let _ = crate::members::count_failed_login(at, &account, &call.ip, &accounts);
+            }
+        }
     } else {
         let done = match moved.take() {
             // The reader wrote nothing: ending its view is all there is to do there.
@@ -1227,8 +1532,10 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
             }
             None => whole.release(),
         };
-        if let Err(e) = done {
-            out = failed(db(e), std::mem::take(&mut out.logs));
+        match done {
+            Err(e) => out = failed(db(e), std::mem::take(&mut out.logs)),
+            Ok(()) if again == Again::No && !signals.is_empty() => send_signals(sys, signals),
+            Ok(()) => {}
         }
     }
     out.ms = started.elapsed().as_millis() as u64;
@@ -1251,7 +1558,7 @@ pub fn compute(script: &str, records: &[Value]) -> Result<Vec<Value>, String> {
     std::thread::Builder::new()
         .name("hc-compute".into())
         .stack_size(4 * STACK)
-        .spawn(move || engine("script.js".into(), source, vec![], req, clock, to_host, answers))
+        .spawn(move || engine("script.js".into(), source, vec![], req, clock, MEMORY, to_host, answers))
         .map_err(|e| format!("启动运行环境失败：{e}"))?;
     let slow = || format!("script 算完这些记录超过了 {} 秒：缩小范围分几次做，或者把它写得简单些。", COMPUTE_TIME.as_secs());
     let text = loop {
@@ -1324,7 +1631,7 @@ fn evaluate(name: &str, modules: Vec<(String, String)>, export: &str) -> Result<
     std::thread::Builder::new()
         .name("hc-declared".into())
         .stack_size(4 * STACK)
-        .spawn(move || engine(asker, source, modules, "null".into(), clock, to_host, answers))
+        .spawn(move || engine(asker, source, modules, "null".into(), clock, MEMORY, to_host, answers))
         .map_err(|e| format!("启动运行环境失败：{e}"))?;
     let text = loop {
         match from_script.recv_timeout(TIME + Duration::from_secs(2)) {
@@ -1385,8 +1692,11 @@ pub(crate) struct RunFunction {
     /// exist, what is stored about them is filled in under what you give. Give this or member_id, not both.
     pub(crate) member: Option<Value>,
     /// Request headers, as the function gets them in req.headers: {"x-signature": "sha256=…"}. Names are
-    /// lower-cased; cookie, authorization and forwarding headers are left out, as they are live.
+    /// lower-cased; the cookie header, the harness's API keys and forwarding headers are left out, as they are live.
     pub(crate) headers: Option<Value>,
+    /// The request's cookies, as the function gets them in req.cookies: {"sid": "…"}. The harness's own (hc_…)
+    /// are left out, as they are live.
+    pub(crate) cookies: Option<Value>,
     /// The request body as text, exactly as it would arrive (req.raw): for a function that checks a signature
     /// over it. Without `body`, req.body is this text read as JSON.
     pub(crate) raw: Option<String>,
@@ -1397,7 +1707,7 @@ pub(crate) struct RunFunction {
 
 /// `run_function`: a trial run of the draft at `path`. Nothing it writes is kept.
 pub(crate) fn trial(conn: &Connection, sys: &crate::System, a: RunFunction) -> Result<Value, String> {
-    let RunFunction { path, method, query, body, member_id, member: as_member, headers, raw, timer } = a;
+    let RunFunction { path, method, query, body, member_id, member: as_member, headers, cookies, raw, timer } = a;
     let (path, timer) = (path.as_str(), timer.unwrap_or(false));
     if !path.starts_with('/') {
         return Err("path 是函数的网址，以 / 开头：_fn/add.js 的网址是 /_fn/add。".into());
@@ -1419,7 +1729,7 @@ pub(crate) fn trial(conn: &Connection, sys: &crate::System, a: RunFunction) -> R
         if member_id.is_some() || as_member.is_some() {
             return Err("timer: true 是环境自己在调用，没有会员：不要再给 member 或 member_id。".into());
         }
-        let sent: Vec<&str> = [("method", method.is_some()), ("query", query.is_some()), ("body", body.is_some()), ("headers", headers.is_some()), ("raw", raw.is_some())].iter().filter(|(_, given)| *given).map(|(name, _)| *name).collect();
+        let sent: Vec<&str> = [("method", method.is_some()), ("query", query.is_some()), ("body", body.is_some()), ("headers", headers.is_some()), ("cookies", cookies.is_some()), ("raw", raw.is_some())].iter().filter(|(_, given)| *given).map(|(name, _)| *name).collect();
         if !sent.is_empty() {
             return Err(format!("timer: true 是环境自己在调用，没有请求，函数只会收到 req.timer：不要再给 {}。", sent.join("、")));
         }
@@ -1446,16 +1756,22 @@ pub(crate) fn trial(conn: &Connection, sys: &crate::System, a: RunFunction) -> R
     let query = query.as_ref().and_then(Value::as_object).map(|o| o.iter().map(|(k, v)| (k.clone(), text(v))).collect()).unwrap_or_default();
     let headers = match headers {
         None => Default::default(),
-        Some(Value::Object(o)) => o.iter().map(|(k, v)| (k.to_ascii_lowercase(), json!(text(v)))).filter(|(k, _)| !hidden_header(k)).collect(),
+        Some(Value::Object(o)) => o.iter().map(|(k, v)| (k.to_ascii_lowercase(), text(v))).filter(|(k, v)| !hidden_header(k, v)).map(|(k, v)| (k, json!(v))).collect(),
         Some(_) => return Err("headers 是一个对象，写上请求头，比如 {\"x-signature\": \"sha256=…\"}。".into()),
+    };
+    let cookies = match cookies {
+        None => Default::default(),
+        Some(Value::Object(o)) => o.iter().filter(|(k, _)| !harness_cookie(k)).map(|(k, v)| (k.clone(), json!(text(v)))).collect(),
+        Some(_) => return Err("cookies 是一个对象，比如 {\"sid\": \"…\"}。".into()),
     };
     // One of the two is enough: a body is sent as its JSON, and a raw text is read as JSON when it is JSON.
     let raw = raw.or_else(|| body.as_ref().filter(|b| !b.is_null()).map(Value::to_string)).unwrap_or_default();
-    if raw.len() > MAX_BODY {
-        return Err(format!("请求的内容太大：线上最多收 {} KB。", MAX_BODY / 1024));
+    if raw.len() > BODY {
+        return Err(format!("请求的内容太大：线上默认最多收 {} MB。", BODY >> 20));
     }
     let body = body.unwrap_or_else(|| if raw.is_empty() { Value::Null } else { serde_json::from_str(&raw).unwrap_or_else(|_| json!(raw)) });
-    let call = Call { method: method.as_deref().unwrap_or("GET").to_ascii_uppercase(), path: path.to_string(), query, body, member, headers, raw, ip: "127.0.0.1".into(), timer: None, assistant: false, params: Default::default(), wait: None, turn: None };
+    let bytes = raw.as_bytes().into();
+    let call = Call { method: method.as_deref().unwrap_or("GET").to_ascii_uppercase(), path: path.to_string(), query, body, member, headers, cookies, raw, bytes, ip: "127.0.0.1".into(), ..Default::default() };
     Ok(done(run(conn, sys, &name, &source, &call, true)))
 }
 

@@ -421,17 +421,17 @@ const MAX_STREAMS_EACH: usize = 64;
 static STREAMS_OF: std::sync::Mutex<std::collections::BTreeMap<String, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// How often a stream looks for changes, and how long one stays open before the browser is made to come again.
 const STREAM_POLL: std::time::Duration = std::time::Duration::from_secs(1);
-const STREAM_LIFE: std::time::Duration = std::time::Duration::from_secs(3600);
+pub(crate) const STREAM_LIFE: std::time::Duration = std::time::Duration::from_secs(3600);
 /// How long a stream that has used up its client's budget of records waits before it hands out more: the shield's
 /// minute.
 const STREAM_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// One of `STREAMS`, given back when the stream ends.
-struct Slot(String);
+/// One of `STREAMS`, given back when the stream ends. A system's stream routes take theirs here too (`web::func`).
+pub(crate) struct Slot(String);
 
 impl Slot {
     /// A slot for `client`, unless the server or the client has none left.
-    fn take(client: String) -> Option<Slot> {
+    pub(crate) fn take(client: String) -> Option<Slot> {
         use std::sync::atomic::Ordering;
         let mut each = STREAMS_OF.lock().unwrap_or_else(|e| e.into_inner());
         let mine = each.get(&client).copied().unwrap_or(0);

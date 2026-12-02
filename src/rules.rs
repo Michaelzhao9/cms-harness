@@ -14,7 +14,7 @@
 //!   collection (`it`) of which the condition holds. Who belongs to what is data, so this is how a rule asks it.
 //! - `record.article.dept`: along a relation field to the live record it points at (also `data.` and `it.`).
 //! - `now`, `today`: the time and the date (UTC) as a date field holds them, to compare with one.
-//! - `record.status in ['open', 'pending']`.
+//! - `record.status in ['open', 'pending']`; `'teacher' in member.tags`: one of the tags the member carries.
 //!
 //! A rule is compiled to one SQL expression and decided by the database, so the same text can later filter a
 //! list. Everything from outside (text in the rule, the member, the data) reaches SQL as a bound value. Unknown
@@ -28,7 +28,7 @@ use serde_json::Value;
 
 pub const MAX_LEN: usize = 500;
 
-const PATHS: &str = "record.字段、record.id、record.owner、data.字段、member、member.id、member.email、member.name、member.end、member.属性、now、today、exists(集合, 条件)";
+const PATHS: &str = "record.字段、record.id、record.owner、data.字段、member、member.id、member.email、member.name、member.end、member.属性、'标签' in member.tags、now、today、exists(集合, 条件)";
 /// How many times one rule may look elsewhere: each `exists` and each step along a relation is a query of its own.
 const MAX_REACH: usize = 4;
 /// Values an `in [...]` may list.
@@ -240,6 +240,14 @@ impl Compiler<'_> {
     fn compare(&mut self) -> Result<Expr, String> {
         let left = self.operand(None)?;
         if self.eat_word("in") {
+            // `'teacher' in member.tags`: one of the tags the member carries (`members::tags_of`).
+            if self.toks.get(self.at..self.at + 3) == Some(&[Tok::Word("member".into()), Tok::Sym("."), Tok::Word("tags".into())][..]) {
+                self.at += 3;
+                let tags = self.member.map(|m| m["tags"].as_array().cloned().unwrap_or_else(|| crate::members::tags_of(m).into_iter().map(Value::from).collect()));
+                let list = self.bind(tags.map_or(Sql::Null, |t| Sql::Text(Value::Array(t).to_string())));
+                let (left, _) = self.value(left);
+                return Ok(Expr::Truth(format!("EXISTS (SELECT 1 FROM json_each({list}) WHERE value = {left})")));
+            }
             if self.eat_sym(&["["]).is_none() {
                 return Err("in 后面要跟一个用 [ ] 括起来的列表，比如 record.status in ['open', 'pending']。".into());
             }
