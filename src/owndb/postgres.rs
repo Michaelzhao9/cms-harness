@@ -119,8 +119,11 @@ impl Postgres {
             Some(tls) => drop(cancel.cancel_query(tls)),
             None => drop(cancel.cancel_query(postgres::NoTls)),
         });
-        heard.recv_timeout(GRACE).map_err(|_| {
-            self.broken = true;
+        let answer = heard.recv_timeout(GRACE);
+        // A cancel that reaches the server after the statement ended stops whatever the connection runs next:
+        // it runs nothing more.
+        self.broken = true;
+        answer.map_err(|_| {
             Fail::run("这次运行的时间用完了，正在做的那条 sql 停不下来，连接放弃了；这次运行的改动全部撤回了。")
         })
     }

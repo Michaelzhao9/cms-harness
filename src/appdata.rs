@@ -186,7 +186,12 @@ pub fn draft(home: &Path, name: &str, conn: &Connection) -> Result<Draft, String
             let c = open_file(&made, name).map_err(|e| format!("草稿的数据准备不好：{e}"))?;
             (Box::new(crate::owndb::Sqlite::new(c)) as Box<dyn Driver>, Some(made))
         }
-        None => (connect(home, name)?, None),
+        None => {
+            let mut app = connect(home, name)?;
+            // Changes of a table wait for the live runs' locks on it: not for ever.
+            app.stop_at(Some(std::time::Instant::now() + std::time::Duration::from_secs(10)));
+            (app, None)
+        }
     };
     // A guard from here on: whatever fails below leaves no copy behind.
     let pending = pending(&mut *app, all, false, &mut vec![]);
@@ -206,6 +211,7 @@ pub fn draft(home: &Path, name: &str, conn: &Connection) -> Result<Draft, String
         app.migrate(text).map_err(|e| format!("草稿里的迁移 {name} 做不成：{}", e.said))?;
         app.run("INSERT INTO _hc_migrations(name, sha, applied_at) VALUES (?, ?, ?)", &[json!(name), json!(mark(text)), json!(now("%Y-%m-%d %H:%M:%S"))], Want::Run).map_err(|e| e.said)?;
     }
+    app.stop_at(None);
     Ok(guard)
 }
 

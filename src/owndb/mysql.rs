@@ -238,15 +238,10 @@ impl Driver for Mysql {
     }
 
     fn run(&mut self, text: &str, params: &[Value], want: Want) -> Result<(Value, bool), Fail> {
-        let word = first_word(text);
-        // These end the transaction (MySQL commits before and after a change of a table), or change the
-        // connection for the runs after this one.
-        let ends = ["create", "alter", "drop", "rename", "truncate", "grant", "revoke", "lock", "unlock", "start", "begin", "commit", "rollback", "savepoint", "release", "set", "use", "xa", "reset", "flush", "load", "install", "uninstall", "analyze", "optimize", "repair", "handler", "kill", "shutdown"];
-        if ends.contains(&word.as_str()) {
-            return Err(Fail::statement(format!(
-                "这里不能写 {}：在 MySQL 上它会结束这次运行的事务，或者改掉连接的设置；建表、改表写成迁移（_server/migrations/）。",
-                word.to_ascii_uppercase()
-            )));
+        // A script's statement is already one of the kinds that read or change rows (`appdata::allowed`); text in
+        // `/*! */` runs as sql on MySQL, so whatever it holds would pass that check unread.
+        if text.contains("/*!") {
+            return Err(Fail::statement("这里不能写 /*! … */：MySQL 会把里面的文字当成 sql 来运行。"));
         }
         let values: Vec<mysql::Value> = params.iter().map(param).collect();
         let most = crate::appdata::MAX_ROWS + 1;

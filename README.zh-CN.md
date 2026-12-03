@@ -406,17 +406,17 @@ cargo build --release
 
 - `sqlite:/路径/文件.db`：主人自己的一个 SQLite 文件（相对路径从数据目录算起）。
 - `postgres://用户:密码@主机:5432/库名`（或 `postgresql://`），`sslmode`（`require`、`verify-ca`、`verify-full`）和 `sslrootcert` 的意思和 libpq 一样。
-- `mysql://用户:密码@主机:3306/库名`：MySQL 5.7 或更新，InnoDB 表；要加密连接加 `?require_ssl=true`。
+- `mysql://用户:密码@主机:3306/库名`：MySQL 5.7 或更新，InnoDB 表。地址里写了证书设置就走加密连接：服务器用自己的 CA 就加 `?root_cert_path=/path/ca.pem`，证书是公共 CA 签的就加 `?danger_skip_domain_validation=false`（别的什么都不改）。
 
 harness 自己存的东西（账本、每个系统的 `data.db`）不管系统选了什么，都是 SQLite。别的数据库里 harness 只放一张自己的表 `_hc_migrations`，其余都是系统的。迁移和语句都用那种数据库自己的 SQL 写，不做翻译；三种数据库都用 `?` 做占位符（Postgres 也认 `$1`，这时 `?` 是它的 JSON 运算符）。和 `app.db` 不一样的地方：
 
 - **值。** 数字、文字、布尔值和 null 两个方向都原样走。小数（decimal）、日期时间、JSON 按数据库自己写成的文字返回。布尔值从 Postgres 回来是 `true`/`false`，从 SQLite 和 MySQL 回来是 `1`/`0`。这里读不了的类型（interval、字节）会报错，说出是哪一列，以及怎么转换才能读。
-- **同时运行。** 每次运行有自己的连接和事务。Postgres 上用 REPEATABLE READ，MySQL 上用 SERIALIZABLE：一次运行要覆盖别的运行在它开始以后改过的数据，就整个撤回、从头再跑一次，或者失败并说明原因；不会有改动丢失。Postgres 上一条语句出错就结束这次运行（出过错的事务 Postgres 不让再用）；SQLite 和 MySQL 上脚本可以接住错误继续。MySQL 上函数里不能建表、改表：MySQL 会在运行中途就提交。
+- **同时运行。** 每次运行有自己的连接和事务。Postgres 上用 REPEATABLE READ，MySQL 上用 SERIALIZABLE：一次运行要覆盖别的运行在它开始以后改过的数据，就整个撤回、从头再跑一次，或者失败并说明原因；不会有改动丢失。Postgres 上一条语句出错就结束这次运行（出过错的事务 Postgres 不让再用）；SQLite 和 MySQL 上脚本可以接住错误继续。MySQL 上函数里不能建表、改表：MySQL 会在运行中途就提交；也不能把 sql 写在 `/*! */` 里：MySQL 会运行它，harness 却看不到。
 - **提交顺序。** 先提交系统自己的数据库，再提交 harness 的。第二步失败（比如磁盘出错）时，这次运行算失败，日志里会说写进系统自己数据库的改动已经存下了。
 - **时间限制。** 到时间就停下正在做的语句，等别的运行的锁也一样：Postgres 取消它，MySQL 发 `KILL QUERY`。
-- **试运行。** SQLite 照旧用一份用完就扔的副本。Postgres 上试运行连同草稿里的迁移在线上数据库的一个事务里做，做完回滚。MySQL 改了表就撤不回来，所以草稿里还有没发布的迁移时不能试运行：先发布迁移。
+- **试运行。** SQLite 照旧用一份用完就扔的副本。Postgres 上试运行连同草稿里的迁移在线上数据库的一个事务里做，做完回滚；MySQL 也一样，只是不带迁移：MySQL 改了表就撤不回来，所以草稿里还有没发布的迁移时不能试运行（先发布迁移）。因为是在线上数据库上做，试运行和线上的运行一样要拿锁：草稿里的迁移要改一张正在用的表，就得等它们放开，最多等十秒。
 - **发布。** Postgres 上迁移在这次发布的事务里做，发布不成就一起撤回。MySQL 上在发布确定时一个一个做，中间一个失败，前面做过的留着，发布结果会说是哪些。
-- **备份。** 迁移改表之前，harness 会把 SQLite 文件另存一份。服务器上的数据库由它的主人自己备份：harness 不另存，`cms-harness backup` 也不包括它，每次改表的发布都会说明这一点。
+- **备份。** 迁移改表之前，harness 会把 SQLite 文件另存一份。服务器上的数据库由它的主人自己备份：harness 不另存，`cms-harness backup` 也不包括它，恢复备份时也不动它，每次改表的发布都会说明这一点。
 - **只在 SQLite 上有的。** 后台的表单（`forms.json`）、手动改行（`app_rows`）和 `take-out` 只能用在 SQLite 上；用在别的数据库上会直接说明。
 - **权限。** 脚本能碰到的就是那个数据库用户能碰到的。给系统一个只拥有它自己那个库的用户。
 

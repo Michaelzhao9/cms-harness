@@ -50,6 +50,20 @@ async fn runs_that_read_then_write_lose_no_update() {
         assert_eq!(status.as_u16(), 200, "{body}");
     }
     assert_eq!(rows(&app, "SELECT qty FROM stock")[0]["qty"], 64);
+    // Runs that were done again at the writer have not tied the function to it: with the writer held elsewhere it
+    // still answers at once.
+    let site = app.site();
+    let held = tokio::task::spawn_blocking(move || {
+        let w = site.conn();
+        std::thread::sleep(Duration::from_millis(1500));
+        drop(w);
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = Instant::now();
+    let (status, _, body) = get(&app, "/api/count?w=1", None).await;
+    assert_eq!(status.as_u16(), 200, "{body}");
+    assert!(started.elapsed() < Duration::from_millis(1000), "it did not wait for the writer: {:?}", started.elapsed());
+    held.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -131,7 +145,7 @@ async fn when_the_harness_s_commit_fails_after_the_own_database_s_what_was_kept_
 
 #[test]
 fn a_database_that_cannot_be_reached_is_said_without_its_address() {
-    for url in ["postgres://leaky-user:marker-secret@127.0.0.1:1/leaky-db", "postgres://leaky-user:marker-secret@127.0.0.1:1/leaky-db?sslmode=bogus&x=marker-secret"] {
+    for url in ["postgres://leaky-user:marker-secret@127.0.0.1:1/leaky-db", "postgres://leaky-user:marker-secret@127.0.0.1:1/leaky-db?sslmode=bogus&x=marker-secret", "mysql://leaky-user:marker-secret@127.0.0.1:1/leaky-db", "mysql://leaky-user:marker-secret@127.0.0.1:1/leaky-db?bogus=marker-secret"] {
         let said = cms_harness::owndb::connect(url, "site").err().expect("nothing listens there");
         assert!(said.contains("HC_SYSTEM_DB_SITE"), "{said}");
         for secret in ["marker-secret", "leaky-user", "leaky-db", "127.0.0.1"] {

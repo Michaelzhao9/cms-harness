@@ -222,6 +222,25 @@ async fn a_trial_with_drafted_migrations_keeps_nothing_or_says_why_it_cannot_run
 }
 
 #[tokio::test]
+async fn a_trial_writes_nothing_live() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let b = builder();
+        ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/trial.js", "content": "export default () => { sql.run(\"INSERT INTO notes(text) VALUES ('tried')\"); return sql('SELECT text FROM notes') }", "note": "t" }));
+        let tried = ok(&app, &b, "run_function", json!({ "path": "/_server/_fn/trial" }));
+        assert_eq!(tried["body"], json!([{ "text": "tried" }]), "{}: {tried}", kind.name);
+        assert_eq!(rows(&app, "SELECT count(*) AS n FROM notes")[0]["n"], 0, "{}", kind.name);
+        if kind.name == "MySQL" {
+            // Text MySQL runs from inside a comment is refused.
+            ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/sneak.js", "content": "export default () => sql('SELECT 1 /*!, 2 */ AS x')", "note": "t" }));
+            let tried = ok(&app, &b, "run_function", json!({ "path": "/_server/_fn/sneak" }));
+            assert!(tried.to_string().contains("/*!"), "{tried}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_migration_that_fails_at_publish_is_said_and_undone_where_the_database_can_undo_it() {
     for kind in kinds() {
         let _one = ONE.lock().await;

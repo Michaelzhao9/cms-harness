@@ -71,7 +71,7 @@ impl System {
     /// reached this way, and the caller is told so.
     pub fn app(&self, conn: &Connection) -> Result<std::sync::MutexGuard<'_, Option<Connection>>, String> {
         let Some(file) = crate::appdata::file(&self.home, &self.name) else {
-            return Err(crate::appdata::not_here(&self.name, "后台的表单（forms.json）和拿出去（take-out）只能用在 SQLite 的数据上"));
+            return Err(crate::appdata::not_here(&self.name, "后台的表单（forms.json）、手动改行（app_rows）和拿出去（take-out）只能用在 SQLite 的数据上"));
         };
         self.own_pool(conn)?;
         let mut held = self.app.lock().unwrap_or_else(|e| e.into_inner());

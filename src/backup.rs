@@ -480,7 +480,12 @@ fn put(conn: &mut Connection, from: &Path, saved: &Path, ledger: bool) -> Result
 fn put_app(home: &Path, name: &str, from: Option<&Path>) -> Result<(), String> {
     // Where the system's own data is now: a file the environment names, or nowhere here (a server's database is
     // left as it is).
-    let Some(at) = crate::appdata::file(home, name) else { return Ok(()) };
+    let Some(at) = crate::appdata::file(home, name) else {
+        if from.is_some() {
+            eprintln!("restore: system {name}'s own tables are in a database on a server, left as it is; the copy of them in the backup was not put in");
+        }
+        return Ok(());
+    };
     if at.exists() {
         let stamp = chrono_now().replace(':', "-");
         let mut aside = at.with_file_name(format!("app.db.before-restore-{stamp}"));
