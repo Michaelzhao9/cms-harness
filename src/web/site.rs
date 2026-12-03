@@ -214,12 +214,14 @@ async fn drafts(app: Shared, req: Request) -> Response {
             return preview_members(&token, which, &method, as_who, out_first);
         }
         let member = (!signed_out(&token, out_first)).then_some(as_who);
-        if let Some(resp) = preview_api(&conn, &path, &method, &query, member.as_ref()) {
+        // What an admin with surfaces of their own reaches: their surfaces' pages and the collections those show.
+        let reach = actor.as_ref().and_then(|actor| crate::reach::Reach::of(&conn, actor));
+        if let Some(resp) = preview_api(&conn, &path, &method, &query, member.as_ref(), reach.as_ref()) {
             return resp;
         }
         // The address asked for, when another stands in for it.
         let mut asked = None;
-        if let Some(reach) = actor.and_then(|actor| crate::reach::Reach::of(&conn, &actor)) {
+        if let Some(reach) = reach {
             let rel = reach.plain(&path);
             // A file of the site's own, at exactly this address: not a page, not a function.
             let asset = !rel.ends_with(".html") && !crate::func::is_fn_path(rel) && site::exists(&conn, Mode::Preview, rel);
@@ -362,10 +364,11 @@ const QUIET: &str = "\0quiet";
 /// The site's own API asked from the preview frame (`preview.js` sends it here): its content and its search as
 /// whom the preview is seen as may read them, the content of the drafts; and its assistant, which shows and does
 /// nothing (no model is asked from a preview). What a page writes this way is answered as done and is not kept.
-/// `None`: the address is none of these.
+/// An admin with surfaces of their own (`reach`) is answered of the collections their surfaces show; another is
+/// not there for them, as with pages. `None`: the address is none of these.
 // ponytail: a write here is not held against the collection's rules (a function's trial run is). Run it in a
 // transaction that is rolled back when a page's own handling of a refusal has to be tried in the preview.
-fn preview_api(conn: &crate::db::Connection, path: &str, method: &str, query: &[(String, String)], member: Option<&serde_json::Value>) -> Option<Response> {
+fn preview_api(conn: &crate::db::Connection, path: &str, method: &str, query: &[(String, String)], member: Option<&serde_json::Value>, reach: Option<&crate::reach::Reach>) -> Option<Response> {
     use serde_json::json;
     let viewer = crate::access::Viewer::of(member);
     let no = |status: StatusCode, why: &str| (status, json!({ "ok": false, "error": why }));
@@ -377,6 +380,9 @@ fn preview_api(conn: &crate::db::Connection, path: &str, method: &str, query: &[
             Err((status, why)) => no(status, &why),
         };
         match (method, second.map(|s| (s, s.parse::<i64>())), third) {
+            // The accounts are no collection of the content API (the drafts' definitions know one by that name),
+            // and a collection outside an admin's reach is answered as one there is none of.
+            _ if collection == crate::members::MEMBERS || reach.is_some_and(|r| !r.collection(collection)) => no(StatusCode::NOT_FOUND, &format!("集合“{collection}”不存在，请检查名字。")),
             ("GET", None, None) => read(None),
             // Nothing changes in a preview: none since, and where the page goes on from.
             ("GET", Some(("changes", _)), None) => (StatusCode::OK, json!({ "items": [], "removed": [], "cursor": crate::feed::cursor(conn).unwrap_or_default(), "more": false })),
@@ -389,7 +395,12 @@ fn preview_api(conn: &crate::db::Connection, path: &str, method: &str, query: &[
         let get = |k: &str| query.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         let limit = get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(20).clamp(1, 50);
         match crate::api::search_blocking(conn, get("q").unwrap_or_default(), get("collection"), viewer, limit) {
-            Ok(found) => (StatusCode::OK, found),
+            Ok(mut found) => {
+                if let (Some(reach), Some(items)) = (reach, found["items"].as_array_mut()) {
+                    items.retain(|hit| hit["collection"].as_str().is_some_and(|c| reach.collection(c)));
+                }
+                (StatusCode::OK, found)
+            }
             Err(e) => no(StatusCode::INTERNAL_SERVER_ERROR, &e),
         }
     } else if path == crate::assistant::API || path.starts_with("/api/v1/assistant/") {

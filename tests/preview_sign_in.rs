@@ -132,4 +132,22 @@ async fn the_sites_own_api_answers_inside_the_preview() {
     assert_eq!(get(&app, &format!("{base}/api/v1/content/notices"), None).await.0, axum::http::StatusCode::UNAUTHORIZED);
     // The keyed API is not a page's to ask: it is not in the preview.
     assert_ne!(get(&app, &format!("{base}/api/v1/tools"), None).await.0, axum::http::StatusCode::OK);
+    // The accounts are no collection of the content API, in the preview as live.
+    post_json(&app, &format!("{base}/api/v1/members/login"), None, json!({})).await;
+    assert_eq!(get(&app, &format!("{base}/api/v1/content/members"), None).await.0, axum::http::StatusCode::NOT_FOUND);
+
+    // An admin with surfaces of their own is answered of the collections their surfaces show, and of no other.
+    ok(&app, &b, "create_collection", json!({ "name": "ledgers", "title": "账", "read": "members", "note": "n", "fields": [{ "name": "title", "title": "标题", "type": "text" }] }));
+    ok(&app, &b, "create_record", json!({ "collection": "ledgers", "data": { "title": "别的端的账" }, "note": "n" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "shop/index.html", "content": "<ul>{% for n in collection(\"notices\") %}<li>{{ n.title }}</li>{% endfor %}</ul>", "note": "n" }));
+    assert_eq!(get(&app, &format!("{base}/api/v1/content/ledgers"), None).await.2["total"], 1, "the whole environment's admin reads it");
+    let theirs = admin_session(&app, "editor").await;
+    let id: i64 = app.ledger().conn().query_row("SELECT id FROM admins WHERE email = 'editor@test'", [], |r| r.get(0)).unwrap();
+    cms_harness::auth::set_ends(&app.ledger().conn(), id, Some(&["shop".to_string()])).unwrap();
+    let base = preview_base(&app, &theirs.0).await;
+    assert_eq!(get(&app, &format!("{base}/api/v1/content/notices"), None).await.2["total"], 1, "their surface shows it");
+    let (status, _, not_theirs) = get(&app, &format!("{base}/api/v1/content/ledgers"), None).await;
+    let (_, _, none) = get(&app, &format!("{base}/api/v1/content/nothing"), None).await;
+    assert_eq!((status, not_theirs["error"].as_str().map(|e| e.replace("ledgers", "nothing"))), (axum::http::StatusCode::NOT_FOUND, none["error"].as_str().map(String::from)), "answered as one there is none of");
+    assert_eq!(get(&app, &format!("{base}/api/v1/content/members"), None).await.0, axum::http::StatusCode::NOT_FOUND);
 }
