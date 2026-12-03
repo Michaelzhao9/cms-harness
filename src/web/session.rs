@@ -301,7 +301,8 @@ pub fn preview_lang(ledger: &Connection, token: &str) -> Option<crate::i18n::Lan
 }
 
 /// Whom the admin picked to see the preview of `system` as (their session's `as_<system>`): a member's id,
-/// `tag:<role>` for a stand-in with that one role, or nothing (or `all`) for the stand-in with every role.
+/// `tag:<role>` for a stand-in with that one role, `out` for nobody signed in, or nothing (or `all`) for the
+/// stand-in with every role.
 pub fn preview_as(ledger: &Connection, token: &str, system: &str) -> Option<String> {
     let prefs = ledger
         .query_row(

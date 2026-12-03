@@ -72,8 +72,10 @@
   }
 
   // An absolute site path, moved under the preview; server routes and other hosts stay.
-  // The page's own sign-in (/api/v1/members/…) goes to the preview too, which lets the admin in as a stand-in.
-  const SITE_PATH = /^\/(?![\/\\]|(?:admin|api\/v1(?!\/members\/)|uploads|_hc|mcp)(?:[\/?#]|$))/;
+  // The page's own sign-in (/api/v1/members/…) goes to the preview too, which lets the admin in as a stand-in; so
+  // does what a page asks the site's own API (its content, its search, its assistant), answered there as the
+  // site would answer whom the preview is seen as. The rest of the API takes a key, which no page holds.
+  const SITE_PATH = /^\/(?![\/\\]|(?:admin|api\/v1(?!\/(?:members|content|search|assistant)(?:[\/?#]|$))|uploads|_hc|mcp)(?:[\/?#]|$))/;
   // Once the frame's address is the live one, a request written relative to the page would leave the preview.
   const fromPage = (u) => {
     if (!LIVE || typeof u !== "string" || /^([a-z][a-z0-9+.-]*:|[\/#?])/i.test(u) || !u) return u;

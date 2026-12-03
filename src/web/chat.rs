@@ -357,7 +357,9 @@ pub async fn home(app: Office, Extension(user): Extension<AdminUser>, Extension(
                 .collect();
             let on = people.iter().find(|m| m["on"] == true).map(|m| m["name"].clone())
                 .or_else(|| roles.iter().find(|r| r["on"] == true).map(|r| r["tag"].clone()));
-            (!roles.is_empty() || !people.is_empty()).then(|| json!({ "people": people, "roles": roles, "name": on }))
+            // Signed out is offered wherever there is a sign-in to see, even before the system has people.
+            let out = picked.as_deref() == Some(super::site::OUT);
+            (!roles.is_empty() || !people.is_empty() || crate::members::login_enabled(&conn, true)).then(|| json!({ "people": people, "roles": roles, "name": on, "out": out }))
         };
         // Only a checked origin goes into the page unescaped.
         let live_base = if addr.admin.is_some() { super::address::normalize(&app.origin).unwrap_or_default() } else { String::new() };

@@ -491,7 +491,8 @@ pub struct PrefsForm {
     /// `cfg`: the fold is that surface's Configuration folder, not the surface.
     #[serde(default)]
     part: String,
-    /// Whom the preview of this system is seen as: `all` for the stand-in with every role, or a member's id.
+    /// Whom the preview of this system is seen as: `all` for the stand-in with every role, `tag:<role>` for one
+    /// role, a member's id, or `out` for nobody signed in (the sign-in itself).
     #[serde(default, rename = "as")]
     seen_as: String,
 }
@@ -519,7 +520,7 @@ pub async fn prefs(app: Office, Extension(user): Extension<AdminUser>, Extension
         ("collapsed" | "open", "", "") => ("nav".to_string(), f.nav),
         ("", c, "") if CHAT_MODES.contains(&c) => ("chat".to_string(), f.chat),
         ("", "", "open" | "closed") => (format!("{}_{}", if f.part == "cfg" { "cfg" } else { "end" }, f.end), f.fold),
-        ("", "", "") if f.seen_as == "all" || f.seen_as.starts_with("tag:") || f.seen_as.parse::<i64>().is_ok() => (format!("as_{}", app.sys.name), f.seen_as.clone()),
+        ("", "", "") if f.seen_as == "all" || f.seen_as == super::site::OUT || f.seen_as.starts_with("tag:") || f.seen_as.parse::<i64>().is_ok() => (format!("as_{}", app.sys.name), f.seen_as.clone()),
         _ => return (StatusCode::BAD_REQUEST, "导航只能收起（collapsed）或展开（open）；对话只能是 docked、floating 或 mini。").into_response(),
     };
     let a = app.clone();

@@ -207,11 +207,16 @@ async fn drafts(app: Shared, req: Request) -> Response {
             return (StatusCode::NO_CONTENT, [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"), (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, PUT, PATCH, DELETE"), (header::ACCESS_CONTROL_ALLOW_HEADERS, "content-type")]).into_response();
         }
         // A page's own sign-in, in the preview: the admin is let in as whom they picked, whatever is typed.
-        let as_who = seen_as(&conn, session::preview_as(&a.ledger().read(), &token, &system));
+        let pick = session::preview_as(&a.ledger().read(), &token, &system);
+        let out_first = pick.as_deref() == Some(OUT);
+        let as_who = seen_as(&conn, pick);
         if let Some(which) = path.strip_prefix("/api/v1/members/") {
-            return preview_members(&token, which, &method, as_who);
+            return preview_members(&token, which, &method, as_who, out_first);
         }
-        let member = (!SIGNED_OUT.lock().unwrap_or_else(|e| e.into_inner()).contains(&token)).then_some(as_who);
+        let member = (!signed_out(&token, out_first)).then_some(as_who);
+        if let Some(resp) = preview_api(&conn, &path, &method, &query, member.as_ref()) {
+            return resp;
+        }
         // The address asked for, when another stands in for it.
         let mut asked = None;
         if let Some(reach) = actor.and_then(|actor| crate::reach::Reach::of(&conn, &actor)) {
@@ -253,8 +258,7 @@ async fn drafts(app: Shared, req: Request) -> Response {
                 let fields = format!("/?{raw}").parse::<axum::http::Uri>().ok()
                     .and_then(|u| axum::extract::Query::<Vec<(String, String)>>::try_from_uri(&u).ok()).map(|q| q.0).unwrap_or_default();
                 let next = fields.iter().find(|(k, _)| k == "next").map(|(_, v)| crate::pages::safe_next(v)).filter(|n| !n.is_empty()).unwrap_or_else(|| "/".into());
-                let mut out = SIGNED_OUT.lock().unwrap_or_else(|e| e.into_inner());
-                if which == "logout" { out.insert(token.clone()); } else { out.remove(&token); }
+                SIGNED.lock().unwrap_or_else(|e| e.into_inner()).insert(token.clone(), which == "logout");
                 return Redirect::to(&format!("/_hc/preview/{token}{next}")).into_response();
             }
         }
@@ -311,21 +315,25 @@ async fn preview_open(app: &Shared, parts: &mut axum::http::request::Parts, toke
         let site = a.system(&system).filter(|s| crate::systems::may(&a, &actor, s))?;
         let (open, member) = {
             let conn = site.read();
-            // An admin with surfaces of their own opens what is at their surfaces' addresses, as with pages.
-            if crate::reach::Reach::of(&conn, &actor).is_some_and(|reach| !reach.address(&conn, &path)) {
-                return None;
-            }
-            let routes = crate::appdata::routes(&conn, false).ok().flatten()?;
-            let (route, params) = crate::appdata::find(&routes, "GET", &path)?;
-            let to = crate::appdata::func_path(route);
-            let open = match (crate::appdata::stream_of(&to), crate::appdata::socket_of(&to)) {
-                (Some(name), _) => Open::Stream(name.to_string()),
-                (None, Some((name, func))) => Open::Socket(name.to_string(), func, params),
-                (None, None) => return None,
+            let open = if quiet_stream(&path) {
+                Open::Stream(QUIET.to_string())
+            } else {
+                // An admin with surfaces of their own opens what is at their surfaces' addresses, as with pages.
+                if crate::reach::Reach::of(&conn, &actor).is_some_and(|reach| !reach.address(&conn, &path)) {
+                    return None;
+                }
+                let routes = crate::appdata::routes(&conn, false).ok().flatten()?;
+                let (route, params) = crate::appdata::find(&routes, "GET", &path)?;
+                let to = crate::appdata::func_path(route);
+                match (crate::appdata::stream_of(&to), crate::appdata::socket_of(&to)) {
+                    (Some(name), _) => Open::Stream(name.to_string()),
+                    (None, Some((name, func))) => Open::Socket(name.to_string(), func, params),
+                    (None, None) => return None,
+                }
             };
             // Whom the preview stands in as, unless its frame signed out.
-            let signed_out = SIGNED_OUT.lock().unwrap_or_else(|e| e.into_inner()).contains(&token);
-            let member = (!signed_out).then(|| seen_as(&conn, session::preview_as(&a.ledger().read(), &token, &system)));
+            let picked = session::preview_as(&a.ledger().read(), &token, &system);
+            let member = (!signed_out(&token, picked.as_deref() == Some(OUT))).then(|| seen_as(&conn, picked));
             (open, member)
         };
         Some((site, open, member))
@@ -341,14 +349,84 @@ async fn preview_open(app: &Shared, parts: &mut axum::http::request::Parts, toke
     })
 }
 
-/// The preview tokens whose frame has signed out (`preview_members`). The preview is signed in from the start, so
-/// the admin sees a page as its people do, not its sign-in; signing out on the page shows the sign-in until the
-/// page is loaded again with a new token.
-// ponytail: in memory, so a restart signs every preview back in; keep it with the token in the ledger if that matters.
-static SIGNED_OUT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+/// The streams of the site's own API a page opens from the frame: its content's changes and its assistant's
+/// events. In a preview they open and stay quiet (it keeps nothing, so nothing changes): the page's live updates
+/// wait, where they would fail and be tried again for as long as the page is open.
+fn quiet_stream(path: &str) -> bool {
+    path == "/api/v1/assistant/events" || path.strip_prefix("/api/v1/content/").is_some_and(|rest| rest.split_once('/').is_some_and(|(_, tail)| tail == "changes/stream"))
+}
+
+/// The name of the stream nothing signals: no route's stream has a name like it.
+const QUIET: &str = "\0quiet";
+
+/// The site's own API asked from the preview frame (`preview.js` sends it here): its content and its search as
+/// whom the preview is seen as may read them, the content of the drafts; and its assistant, which shows and does
+/// nothing (no model is asked from a preview). What a page writes this way is answered as done and is not kept.
+/// `None`: the address is none of these.
+// ponytail: a write here is not held against the collection's rules (a function's trial run is). Run it in a
+// transaction that is rolled back when a page's own handling of a refusal has to be tried in the preview.
+fn preview_api(conn: &crate::db::Connection, path: &str, method: &str, query: &[(String, String)], member: Option<&serde_json::Value>) -> Option<Response> {
+    use serde_json::json;
+    let viewer = crate::access::Viewer::of(member);
+    let no = |status: StatusCode, why: &str| (status, json!({ "ok": false, "error": why }));
+    let (status, answer) = if let Some(rest) = path.strip_prefix("/api/v1/content/") {
+        let mut at = rest.split('/');
+        let (collection, second, third) = (at.next().unwrap_or_default(), at.next(), at.next());
+        let read = |id| match crate::api::read_blocking(conn, collection, id, query, viewer, member, false).1 {
+            Ok(v) => (StatusCode::OK, v),
+            Err((status, why)) => no(status, &why),
+        };
+        match (method, second.map(|s| (s, s.parse::<i64>())), third) {
+            ("GET", None, None) => read(None),
+            // Nothing changes in a preview: none since, and where the page goes on from.
+            ("GET", Some(("changes", _)), None) => (StatusCode::OK, json!({ "items": [], "removed": [], "cursor": crate::feed::cursor(conn).unwrap_or_default(), "more": false })),
+            ("GET", Some((_, Ok(id))), None) => read(Some(id)),
+            ("POST", None, None) => (StatusCode::CREATED, json!({ "ok": true, "id": 0, "preview": true })),
+            ("PATCH" | "DELETE", Some((_, Ok(id))), None) => (StatusCode::OK, json!({ "ok": true, "id": id, "preview": true })),
+            _ => no(StatusCode::NOT_FOUND, "内容接口里没有这个地址。"),
+        }
+    } else if path == "/api/v1/search" {
+        let get = |k: &str| query.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        let limit = get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(20).clamp(1, 50);
+        match crate::api::search_blocking(conn, get("q").unwrap_or_default(), get("collection"), viewer, limit) {
+            Ok(found) => (StatusCode::OK, found),
+            Err(e) => no(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        }
+    } else if path == crate::assistant::API || path.starts_with("/api/v1/assistant/") {
+        // ponytail: shown wherever a surface of the system has an assistant. The frame's request does not say
+        // which page asked; have `preview.js` tell the page with the request if a system gives only some of its
+        // surfaces one and the bar on the others' previews misleads.
+        match (method, path == crate::assistant::API) {
+            _ if !crate::assistant::any_on(conn) => no(StatusCode::NOT_FOUND, "这里没有打开 AI 助理。"),
+            _ if member.is_none() => no(StatusCode::UNAUTHORIZED, crate::members::NOT_LOGGED_IN),
+            ("GET", true) => (StatusCode::OK, json!({ "on": true, "id": "preview", "busy": false, "messages": [], "steps": [], "streaming": null, "error": null, "pending": null, "preview": true })),
+            _ => no(StatusCode::BAD_REQUEST, "预览里不会真的去问 AI 助理：发布以后，在线上的页面里用。"),
+        }
+    } else {
+        return None;
+    };
+    Some((status, [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"), (header::CACHE_CONTROL, "no-store")], axum::Json(answer)).into_response())
+}
+
+/// What the frame of a preview token last did on its page: signed out (`true`) or in (`preview_members`, the
+/// site's own forms). A preview is signed in from the start, so the admin sees a page as its people do, not its
+/// sign-in; signing out on the page shows the sign-in until the page is loaded again with a new token. Picked
+/// [`OUT`] in the workbench, it is the other way round: signed out from the start, to see and change the sign-in
+/// itself, and signing in on the page (whatever is typed) lets the admin in.
+// ponytail: in memory, so a restart forgets what every frame did; keep it with the token in the ledger if that matters.
+static SIGNED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> = std::sync::LazyLock::new(Default::default);
+
+/// The pick that shows a preview as nobody signed in (`as_<system>`), beside `all`, `tag:<role>` and a member's id.
+pub(super) const OUT: &str = "out";
+
+/// Whether the frame of this preview is signed out: by what it last did on its page, else by the admin's pick.
+fn signed_out(token: &str, out_first: bool) -> bool {
+    SIGNED.lock().unwrap_or_else(|e| e.into_inner()).get(token).copied().unwrap_or(out_first)
+}
 
 /// Who the preview is signed in as, by the admin's pick in the workbench (`session::preview_as`): one of the
-/// system's people, a stand-in with one role only (to see what that role sees), else the stand-in with every role.
+/// system's people, a stand-in with one role only (to see what that role sees), else the stand-in with every role
+/// (who is also whom signing in on the page lets in, where the pick is [`OUT`]).
 fn seen_as(conn: &crate::db::Connection, picked: Option<String>) -> serde_json::Value {
     match picked.as_deref() {
         Some(p) if p.starts_with("tag:") => {
@@ -379,19 +457,19 @@ pub(super) fn roles(conn: &crate::db::Connection) -> Vec<String> {
 
 /// `/api/v1/members/…` asked from the preview frame: signing in (or up) always lets the admin in as whom they
 /// picked, signing out lets them go, and `me` says which. The rest of the members API is not in the preview.
-fn preview_members(token: &str, which: &str, method: &str, member: serde_json::Value) -> Response {
+fn preview_members(token: &str, which: &str, method: &str, member: serde_json::Value, out_first: bool) -> Response {
     let which = which.split(['?', '#']).next().unwrap_or_default();
-    let mut out = SIGNED_OUT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut signed = SIGNED.lock().unwrap_or_else(|e| e.into_inner());
     let answer = match (method, which) {
         ("POST", "login" | "signup") => {
-            out.remove(token);
+            signed.insert(token.to_string(), false);
             serde_json::json!({ "ok": true, "member": member, "preview": true })
         }
         ("POST", "logout") => {
-            out.insert(token.to_string());
+            signed.insert(token.to_string(), true);
             serde_json::json!({ "ok": true })
         }
-        ("GET", "me") => serde_json::json!({ "ok": true, "member": (!out.contains(token)).then_some(member) }),
+        ("GET", "me") => serde_json::json!({ "ok": true, "member": (!signed.get(token).copied().unwrap_or(out_first)).then_some(member) }),
         _ => {
             let body = serde_json::json!({ "ok": false, "error": "预览里只能登录和退出：别的账号操作请在线上的页面上试。" });
             return (StatusCode::NOT_FOUND, [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")], axum::Json(body)).into_response();

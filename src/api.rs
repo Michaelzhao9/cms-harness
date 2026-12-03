@@ -73,6 +73,34 @@ fn metered(app: &App, visitor: Option<&crate::web::Visitor>, keyed: bool, got: R
     Err((StatusCode::TOO_MANY_REQUESTS, format!("读取太多了：每分钟最多 {} 条，请过一会儿再试。", crate::shield::RECORDS_PER_MINUTE)))
 }
 
+/// What `viewer` finds of `q` among the published records they may read (`only`: in that one collection), each
+/// with where it lives.
+pub(crate) fn search_blocking(conn: &Connection, q: &str, only: Option<&str>, viewer: crate::access::Viewer, limit: usize) -> Result<Value, String> {
+    let hits = crate::search::search(conn, q, only, viewer, limit)?;
+    // The records behind the hits and where each lives, read a collection at a time, not a hit at a time.
+    let mut ids: std::collections::BTreeMap<&str, Vec<i64>> = Default::default();
+    for hit in &hits {
+        ids.entry(&hit.collection).or_default().push(hit.id);
+    }
+    let mut found = std::collections::HashMap::new();
+    for (collection, ids) in ids {
+        let Ok(def) = changes::live_def(conn, collection) else { continue };
+        // The search already left out what this viewer may not read.
+        let rows = crate::access::visible_rows(conn, &def, &crate::access::Scope::All, &ids, true)?;
+        let urls = crate::routes::urls_for_in(conn, crate::site::Mode::Live, &def, &rows.iter().map(|r| (r.id, &r.raw)).collect::<Vec<_>>(), None);
+        for (row, url) in rows.into_iter().zip(urls) {
+            let mut data = row.doc;
+            data["id"] = json!(row.id);
+            found.insert((collection, row.id), (url, data));
+        }
+    }
+    let items: Vec<Value> = hits
+        .iter()
+        .filter_map(|hit| found.remove(&(hit.collection.as_str(), hit.id)).map(|(url, data)| json!({ "collection": hit.collection, "id": hit.id, "url": url, "snippet": hit.snippet, "data": data })))
+        .collect();
+    Ok(json!({ "items": items }))
+}
+
 /// `GET /api/v1/search?q=…&collection=…&limit=…`: published records matching `q` that the caller may read (a key
 /// sees every live collection, a member what members may see, anyone else the public ones).
 async fn search(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, Query(p): Params, v: Option<Extension<crate::web::Visitor>>, h: HeaderMap) -> Response {
@@ -86,29 +114,7 @@ async fn search(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, 
     let done = tokio::task::spawn_blocking(move || {
         let conn = sys.read();
         let viewer = crate::access::viewer(&conn, keyed(&a, key.as_deref()), token.as_deref(), &at);
-        let hits = crate::search::search(&conn, &q, only.as_deref(), viewer, limit)?;
-        // The records behind the hits and where each lives, read a collection at a time, not a hit at a time.
-        let mut ids: std::collections::BTreeMap<&str, Vec<i64>> = Default::default();
-        for hit in &hits {
-            ids.entry(&hit.collection).or_default().push(hit.id);
-        }
-        let mut found = std::collections::HashMap::new();
-        for (collection, ids) in ids {
-            let Ok(def) = changes::live_def(&conn, collection) else { continue };
-            // The search already left out what this viewer may not read.
-            let rows = crate::access::visible_rows(&conn, &def, &crate::access::Scope::All, &ids, true)?;
-            let urls = crate::routes::urls_for_in(&conn, crate::site::Mode::Live, &def, &rows.iter().map(|r| (r.id, &r.raw)).collect::<Vec<_>>(), None);
-            for (row, url) in rows.into_iter().zip(urls) {
-                let mut data = row.doc;
-                data["id"] = json!(row.id);
-                found.insert((collection, row.id), (url, data));
-            }
-        }
-        let items: Vec<Value> = hits
-            .iter()
-            .filter_map(|hit| found.remove(&(hit.collection.as_str(), hit.id)).map(|(url, data)| json!({ "collection": hit.collection, "id": hit.id, "url": url, "snippet": hit.snippet, "data": data })))
-            .collect();
-        Ok::<_, String>((viewer, json!({ "items": items })))
+        Ok::<_, String>((viewer, search_blocking(&conn, &q, only.as_deref(), viewer, limit)?))
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
@@ -242,7 +248,7 @@ async fn read(app: Shared, sys: std::sync::Arc<crate::System>, collection: Strin
         // Who is asking (a key, a member's session) is looked up, never written down: a reader's work.
         let conn = sys.read();
         let viewer = crate::access::viewer(&conn, keyed(&a, key.as_deref()), token.as_deref(), &at);
-        let (public, got) = read_blocking(&conn, &collection, id, &params, viewer);
+        let (public, got) = read_blocking(&conn, &collection, id, &params, viewer, None, true);
         (public, got, viewer == crate::access::Viewer::Key)
     })
     .await;
@@ -260,10 +266,12 @@ async fn read(app: Shared, sys: std::sync::Arc<crate::System>, collection: Strin
     resp
 }
 
-/// A live collection and what `viewer` may read of it; why not, as the answer to give.
-fn readable(conn: &Connection, name: &str, viewer: crate::access::Viewer) -> Result<(crate::schema::CollectionDef, crate::access::Scope), Fail> {
-    let def = changes::live_def(conn, name).map_err(|e| (StatusCode::NOT_FOUND, e))?;
-    let scope = crate::access::read_scope(conn, &def, viewer, None).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+/// A live collection and what `viewer` may read of it; why not, as the answer to give. `member` is the viewer
+/// when the caller already has them (the preview's stand-in, who is no stored account); not `live`: the drafted
+/// collection, as an admin's preview reads it.
+fn readable(conn: &Connection, name: &str, viewer: crate::access::Viewer, member: Option<&Value>, live: bool) -> Result<(crate::schema::CollectionDef, crate::access::Scope), Fail> {
+    let def = if live { changes::live_def(conn, name) } else { changes::effective_def(conn, name) }.map_err(|e| (StatusCode::NOT_FOUND, e))?;
+    let scope = crate::access::read_scope(conn, &def, viewer, member).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let Some(scope) = scope else {
         // Someone who is logged in gains nothing by logging in again: they are told they may not.
         if matches!(viewer, crate::access::Viewer::Member(_)) {
@@ -278,9 +286,9 @@ fn readable(conn: &Connection, name: &str, viewer: crate::access::Viewer) -> Res
     Ok((def, scope))
 }
 
-/// (collection is public, result)
-fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(String, String)], viewer: crate::access::Viewer) -> (bool, Result<Value, Fail>) {
-    let (def, scope) = match readable(conn, name, viewer) {
+/// (collection is public, result). `member` and `live` as `readable` takes them: the preview reads the drafts.
+pub(crate) fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(String, String)], viewer: crate::access::Viewer, member: Option<&Value>, live: bool) -> (bool, Result<Value, Fail>) {
+    let (def, scope) = match readable(conn, name, viewer, member, live) {
         Ok(found) => found,
         Err(e) => return (false, Err(e)),
     };
@@ -302,10 +310,10 @@ fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(Stri
         // Taken before the list is read: a change made while it is read comes again in the changes after it.
         let cursor = crate::feed::cursor(conn).map_err(db)?;
         let (rows, total, more) = if uncounted {
-            let (rows, more) = query::page(conn, &def, &q, true).map_err(db)?;
+            let (rows, more) = query::page(conn, &def, &q, live).map_err(db)?;
             (rows, None, more)
         } else {
-            let (rows, total) = query::run(conn, &def, &q, true).map_err(db)?;
+            let (rows, total) = query::run(conn, &def, &q, live).map_err(db)?;
             let more = q.offset + (rows.len() as i64) < total;
             (rows, Some(total), more)
         };
@@ -360,7 +368,7 @@ async fn follow(app: Shared, sys: std::sync::Arc<crate::System>, c: String, p: V
 /// among the gone.
 fn feed_blocking(conn: &Connection, name: &str, params: &[(String, String)], viewer: crate::access::Viewer) -> (bool, Result<Value, Fail>) {
     use crate::feed;
-    let (def, scope) = match readable(conn, name, viewer) {
+    let (def, scope) = match readable(conn, name, viewer, None, true) {
         Ok(found) => found,
         Err(e) => return (false, Err(e)),
     };
@@ -659,7 +667,7 @@ async fn member_file(app: Shared, sys: std::sync::Arc<crate::System>, name: Stri
             crate::access::Viewer::Key => true,
             crate::access::Viewer::Member(id) if id == owner => true,
             _ if crate::web::session::from_cookie(&app.ledger().read(), &h).is_some() => true,
-            _ => holders(&conn, &name).into_iter().any(|(id, collection)| read_blocking(&conn, &collection, Some(id), &[], viewer).1.is_ok()),
+            _ => holders(&conn, &name).into_iter().any(|(id, collection)| read_blocking(&conn, &collection, Some(id), &[], viewer, None, true).1.is_ok()),
         };
         open.then_some((bytes, content_type))
     })

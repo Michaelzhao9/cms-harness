@@ -104,6 +104,11 @@ pub fn on(conn: &Connection, surface: &str) -> bool {
     conn.query_row("SELECT EXISTS(SELECT 1 FROM surface_assistants WHERE surface = ?1)", [surface], |r| r.get(0)).unwrap_or(false)
 }
 
+/// Whether any surface of the system has an assistant.
+pub fn any_on(conn: &Connection) -> bool {
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM surface_assistants)", [], |r| r.get(0)).unwrap_or(false)
+}
+
 /// The settings a form asks to save, checked as far as that needs no request: the address, the model's name, and
 /// the key (`None` or empty: the one already saved for this very address, when there is one).
 pub fn drafted(conn: &Connection, surface: &str, base_url: &str, model: &str, key: Option<&str>) -> Result<llm::Settings, String> {
