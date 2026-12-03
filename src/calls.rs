@@ -239,6 +239,10 @@ const BUSY: &str = "这个系统现在太忙，请稍后再试。";
 /// answered at once (`BUSY`), never queued: a system whose writer is held for long (its own code, slow on purpose
 /// or not) would otherwise take every thread with its waiting callers, and every other system's requests would
 /// wait behind them. A quarter: generous for one system, and three stuck at once still leave the others room.
+/// It counts runs in flight, not stuck ones: a healthy system's burst of more than this many at once is answered
+/// busy too, where it used to wait.
+// ponytail: tokio's default pool written in, and four systems stuck at once still take every thread; read the
+// pool's size from the runtime and take a share of what is free if systems get stuck together.
 const SHARE: usize = 512 / 4;
 
 /// One of the server's threads, held by one of a system's function runs (`SHARE`); given back when dropped.

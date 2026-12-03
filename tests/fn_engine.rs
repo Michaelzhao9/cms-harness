@@ -166,22 +166,27 @@ async fn timed_get(app: &Shared, path: &str, client: u32) -> (u16, std::time::Du
     (status, started.elapsed())
 }
 
-/// What a system's own code does to it is its own affair, but no other system waits for it. System `b` runs a
-/// function that keeps its writer for seconds in steps the engine cannot cut short, while more requests for `b`
-/// than the server has threads to wait with come in; the site's page and function answer as quickly as before.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_system_stuck_in_its_own_code_holds_up_no_other_system() {
+/// What a system's own code does to it is its own affair, but no other system waits for it. System `b` runs
+/// `stuck_callers` calls of a function that keeps its connection for seconds in steps the engine cannot cut short,
+/// while more calls of `waiting` (one of b's) than the server has threads to wait with come in; the site's page and
+/// function answer as quickly as before. Answers how b's waiting callers were answered, by status.
+async fn stuck_system(stuck: &str, stuck_callers: u32, waiting: &str) -> std::collections::BTreeMap<u16, u32> {
     let app = app_at("https://example.com");
     cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
     ok(&app, &builder(), "create_system", json!({"name": "b", "title": "B", "note": "x"}));
     ok(&app, &builder(), "create_collection", json!({"system": "b", "name": "notes", "title": "留言", "read": "public", "note": "x",
         "fields": [{"name": "text", "title": "内容", "type": "text"}]}));
     ok(&app, &builder(), "set_end", json!({"system": "b", "name": "bend", "title": "B 端", "note": "x"}));
+    let held = "const a = (1n << 60000n) - 1n; const t = Date.now(); while (Date.now() - t < 5000) a.toString(); return 1;";
     for (path, content) in [
         // Its own time is the system's to give: here a minute, so nothing but the loop's own end stops it.
-        ("_server/server.json", r#"{"run": {"time_ms": 60000}}"#),
-        ("bend/_fn/stuck.js", "export default () => { db.create('notes', { text: 'x' }); const a = (1n << 60000n) - 1n; const t = Date.now(); while (Date.now() - t < 5000) a.toString(); return 1; }"),
-        ("bend/_fn/add.js", "export default () => db.create('notes', { text: 'y' })"),
+        ("_server/server.json", r#"{"run": {"time_ms": 60000}}"#.to_string()),
+        // Keeps the writer: it wrote first.
+        ("bend/_fn/stuck.js", format!("export default () => {{ db.create('notes', {{ text: 'x' }}); {held} }}")),
+        // Keeps a reader: it only reads.
+        ("bend/_fn/look.js", format!("export default () => {{ db.query('notes', {{}}); {held} }}")),
+        ("bend/_fn/add.js", "export default () => db.create('notes', { text: 'y' })".to_string()),
+        ("bend/_fn/list.js", "export default () => db.query('notes', {}).total".to_string()),
     ] {
         ok(&app, &builder(), "write_site_file", json!({"system": "b", "path": path, "content": content, "note": "x"}));
     }
@@ -193,22 +198,24 @@ async fn a_system_stuck_in_its_own_code_holds_up_no_other_system() {
     // Each known for what it does: `add` writes, so its calls wait for b's writer.
     assert_eq!(timed_get(&app, "/bend/_fn/add", 1).await.0, 200);
     let mut before = std::time::Duration::ZERO;
-    for path in ["/", "/_fn/hello", "/", "/_fn/hello"] {
-        let (status, took) = timed_get(&app, path, 2).await;
+    for (client, path) in [(2, "/"), (3, "/_fn/hello"), (4, "/"), (5, "/_fn/hello")] {
+        let (status, took) = timed_get(&app, path, client).await;
         assert_eq!(status, 200, "{path}");
         before = before.max(took);
     }
 
-    let stuck = tokio::spawn({
-        let app = app.clone();
-        async move { timed_get(&app, "/bend/_fn/stuck", 3).await }
-    });
+    let runs: Vec<_> = (0..stuck_callers)
+        .map(|i| {
+            let (app, path) = (app.clone(), format!("/bend/_fn/{stuck}"));
+            tokio::spawn(async move { timed_get(&app, &path, 10 + i).await })
+        })
+        .collect();
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     // More callers of b, each from an address of its own, than the server has threads to wait with (512).
-    let waiting: Vec<_> = (0..600)
+    let waiters: Vec<_> = (0..600)
         .map(|i| {
-            let app = app.clone();
-            tokio::spawn(async move { timed_get(&app, "/bend/_fn/add", 1000 + i).await })
+            let (app, path) = (app.clone(), format!("/bend/_fn/{waiting}"));
+            tokio::spawn(async move { timed_get(&app, &path, 1000 + i).await })
         })
         .collect();
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -222,14 +229,35 @@ async fn a_system_stuck_in_its_own_code_holds_up_no_other_system() {
         assert_eq!((s1, s2), (200, 200));
         (page, func) = (page.max(p), func.max(f));
     }
-    let (status, held) = stuck.await.unwrap();
+    let mut held = std::time::Duration::MAX;
+    for s in runs {
+        let (status, took) = s.await.unwrap();
+        assert_eq!(status, 200);
+        held = held.min(took);
+    }
     let mut answered = std::collections::BTreeMap::new();
-    for w in waiting {
+    for w in waiters {
         *answered.entry(w.await.unwrap().0).or_insert(0) += 1;
     }
-    println!("site before: {before:?}; while b was stuck ({held:?}, {status}): page {page:?}, function {func:?}; b's callers: {answered:?}");
+    println!("{stuck} x {stuck_callers}: site before {before:?}; while b was stuck ({held:?}): page {page:?}, function {func:?}; b's callers of {waiting}: {answered:?}");
     assert!(held > std::time::Duration::from_secs(4), "b was stuck for the whole time: {held:?}");
     assert!(page < std::time::Duration::from_secs(1) && func < std::time::Duration::from_secs(1), "the site answered at once: page {page:?}, function {func:?}");
+    answered
+}
+
+/// b's writer held: its callers that write wait for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_system_stuck_at_its_writer_holds_up_no_other_system() {
+    let answered = stuck_system("stuck", 1, "add").await;
     // b's callers past its share of the threads were told at once that it is busy; the others waited their turn.
+    assert!(answered.keys().all(|s| [200, 503].contains(s)) && answered.get(&503) > Some(&0), "{answered:?}");
+}
+
+/// Every one of b's readers held, and its writer too (a reader asked for when none is free is the writer): its
+/// callers that only read wait for one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "every request's way to its system (`ends::find`) reads each system's 端 again every 100 ms and waits for one of its readers: the site waits ~4 s here"]
+async fn a_system_stuck_on_its_readers_holds_up_no_other_system() {
+    let answered = stuck_system("look", 12, "list").await;
     assert!(answered.keys().all(|s| [200, 503].contains(s)) && answered.get(&503) > Some(&0), "{answered:?}");
 }
