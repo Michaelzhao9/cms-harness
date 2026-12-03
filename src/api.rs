@@ -65,12 +65,23 @@ async fn list(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, Pa
 /// the shield's budget of records for the content API: `got` is refused (429) when it takes `visitor` (who has no key)
 /// past what one client may read a minute.
 fn metered(app: &App, visitor: Option<&crate::web::Visitor>, keyed: bool, got: Result<Value, Fail>) -> Result<Value, Fail> {
-    let (Ok(v), Some(visitor), false) = (&got, visitor, keyed) else { return got };
-    let n = v["items"].as_array().map_or(1, |a| a.len().max(1)) as u32;
-    if app.shield.spend(&visitor.0, n, std::time::Instant::now()) {
-        return got;
+    match &got {
+        Ok(v) if !keyed => spend(app, visitor, counted(v)).and(got),
+        _ => got,
     }
-    Err((StatusCode::TOO_MANY_REQUESTS, format!("读取太多了：每分钟最多 {} 条，请过一会儿再试。", crate::shield::RECORDS_PER_MINUTE)))
+}
+
+/// What an answer costs of the shield's budget: its records, at least one.
+fn counted(v: &Value) -> u32 {
+    v["items"].as_array().map_or(1, |a| a.len().max(1)) as u32
+}
+
+/// `n` records read by `visitor` (who has no key), or the 429 when that takes them past the budget.
+fn spend(app: &App, visitor: Option<&crate::web::Visitor>, n: u32) -> Result<(), Fail> {
+    match visitor.is_none_or(|v| app.shield.spend(&v.0, n, std::time::Instant::now())) {
+        true => Ok(()),
+        false => Err((StatusCode::TOO_MANY_REQUESTS, format!("读取太多了：每分钟最多 {} 条，请过一会儿再试。", crate::shield::RECORDS_PER_MINUTE))),
+    }
 }
 
 /// `GET /api/v1/search?q=…&collection=…&limit=…`: published records matching `q` that the caller may read (a key
@@ -237,27 +248,77 @@ async fn read(app: Shared, sys: std::sync::Arc<crate::System>, collection: Strin
     let key = bearer(h);
     let token = crate::web::members::session_token(h);
     let at = crate::web::members::sent_from(h);
+    // A visitor with neither a key nor a session sees what every other such visitor sees: the answer is kept like
+    // a page, until something it read is published again, and sent from memory to the next one.
+    let kept = (key.is_none() && token.is_none()).then(|| format!("api|{}", json!([collection, id, params])));
+    if let Some(hit) = kept.as_deref().and_then(|k| sys.cache.peek(k)) {
+        return from_cache(&app, hit, visitor.as_deref());
+    }
     let a = app.clone();
     let done = tokio::task::spawn_blocking(move || {
         // Who is asking (a key, a member's session) is looked up, never written down: a reader's work.
         let conn = sys.read();
+        // Kept after all, once the counters are read again: no answer to make (`Err` is that, not a failure).
+        if let Some(hit) = kept.as_deref().and_then(|k| sys.cache.get(&conn, k)) {
+            return Err(hit);
+        }
         let viewer = crate::access::viewer(&conn, keyed(&a, key.as_deref()), token.as_deref(), &at);
-        let (public, got) = read_blocking(&conn, &collection, id, &params, viewer);
-        (public, got, viewer == crate::access::Viewer::Key)
+        let (public, got, deps) = read_blocking(&conn, &collection, id, &params, viewer);
+        let kept = match (kept, &got) {
+            (Some(k), Ok(v)) if !deps.contains(crate::site::CLOCK) => Some(keep(&sys, &conn, k, deps, public, v)),
+            _ => None,
+        };
+        Ok((public, got, viewer == crate::access::Viewer::Key, kept))
     })
     .await;
-    let (public, result) = match done {
-        Ok((public, got, keyed)) => (public, metered(&app, visitor.as_deref(), keyed, got)),
-        Err(e) => (false, Err(db(e))),
+    let (public, result, kept) = match done {
+        Ok(Err(hit)) => return from_cache(&app, hit, visitor.as_deref()),
+        Ok(Ok((public, got, keyed, kept))) => (public, metered(&app, visitor.as_deref(), keyed, got), kept),
+        Err(e) => (false, Err(db(e)), None),
     };
-    let mut resp = match result {
-        Ok(v) => Json(v).into_response(),
-        Err((s, m)) => error_response(s, m),
+    let mut resp = match (result, kept) {
+        (Ok(_), Some((body, gz))) => {
+            let mut resp = ([(header::CONTENT_TYPE, "application/json")], body).into_response();
+            resp.headers_mut().insert("x-cms-cache", HeaderValue::from_static("miss"));
+            if let Some(gz) = gz {
+                resp.extensions_mut().insert(crate::pages::Gzipped(gz));
+            }
+            resp
+        }
+        (Ok(v), None) => Json(v).into_response(),
+        (Err((s, m)), _) => error_response(s, m),
     };
     if public {
         resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     }
     resp
+}
+
+/// How long a kept answer may be served even when nothing it read changed: its `cursor` stays far from the
+/// changes the feed has let go of (`feed::KEEP_DAYS`), past which asking for the changes after it fails.
+const KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Keeps a visitor's answer under `key` with what it read (`deps`), as `conn` saw it; gives back its bytes and
+/// their gzip copy, for the answer being sent.
+fn keep(sys: &crate::System, conn: &Connection, key: String, deps: std::collections::BTreeSet<String>, public: bool, v: &Value) -> (Bytes, Option<Bytes>) {
+    let body = serde_json::to_vec(v).unwrap_or_default();
+    let mut headers = vec![(header::CONTENT_TYPE.to_string(), "application/json".to_string())];
+    if public {
+        headers.push((header::ACCESS_CONTROL_ALLOW_ORIGIN.to_string(), "*".to_string()));
+    }
+    let mut entry = crate::cache::Entry::new(200, headers, body);
+    entry.items = counted(v);
+    entry.until = Some(std::time::Instant::now() + KEPT_FOR);
+    let bytes = entry.body.clone();
+    (bytes, sys.cache.keep(conn, key, deps, entry))
+}
+
+/// A kept answer, counted against the visitor's budget as the answer it was the first time.
+fn from_cache(app: &App, hit: std::sync::Arc<crate::cache::Entry>, visitor: Option<&crate::web::Visitor>) -> Response {
+    match spend(app, visitor, hit.items) {
+        Ok(()) => crate::pages::kept(hit, None),
+        Err((s, m)) => error_response(s, m),
+    }
 }
 
 /// A live collection and what `viewer` may read of it; why not, as the answer to give.
@@ -278,14 +339,16 @@ fn readable(conn: &Connection, name: &str, viewer: crate::access::Viewer) -> Res
     Ok((def, scope))
 }
 
-/// (collection is public, result)
-fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(String, String)], viewer: crate::access::Viewer) -> (bool, Result<Value, Fail>) {
+/// (collection is public, result, what it read: the collections, as the page cache names them)
+fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(String, String)], viewer: crate::access::Viewer) -> (bool, Result<Value, Fail>, std::collections::BTreeSet<String>) {
+    let mut deps = std::collections::BTreeSet::from([format!("c:{name}")]);
     let (def, scope) = match readable(conn, name, viewer) {
         Ok(found) => found,
-        Err(e) => return (false, Err(e)),
+        Err(e) => return (false, Err(e), deps),
     };
     let public = def.access.is_public();
-    let run = move || -> Result<Value, Fail> {
+    read_by(&mut deps, &scope);
+    let run = || -> Result<Value, Fail> {
         // `total=false`: the list is not counted. A collection's own field called total keeps the name when it could
         // hold "false" (text, a choice, true or false); one that cannot (a number, a date, a relation, a file) leaves
         // the parameter its meaning.
@@ -310,7 +373,7 @@ fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(Stri
             (rows, Some(total), more)
         };
         let mut items: Vec<Value> = rows.into_iter().map(query::Row::item).collect();
-        expand_items(conn, &def, &mut items, &expand, viewer).map_err(db)?;
+        expand_items(conn, &def, &mut items, &expand, viewer, &mut deps).map_err(db)?;
         let not_found = |m: String| (StatusCode::NOT_FOUND, m);
         if id.is_some() {
             items.pop().ok_or_else(|| not_found(format!("集合“{name}”里没有已发布的记录 {}。", id.unwrap_or_default())))
@@ -322,7 +385,18 @@ fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, params: &[(Stri
             Ok(json!({ "items": items, "more": more, "cursor": cursor }))
         }
     };
-    (public, run())
+    let got = run();
+    (public, got, deps)
+}
+
+/// What a rule reads besides its own collection (`site`'s `rule_deps`): the collections it names, and the time
+/// (`site::CLOCK`) when it asks it.
+fn read_by(deps: &mut std::collections::BTreeSet<String>, scope: &crate::access::Scope) {
+    let crate::access::Scope::Rule(rule) = scope else { return };
+    deps.extend(rule.reads.iter().map(|c| format!("c:{c}")));
+    if rule.by_clock {
+        deps.insert(crate::site::CLOCK.into());
+    }
 }
 
 /// `GET /api/v1/content/<collection>/changes?after=N`: what changed after `after` (the `cursor` of a list, or of
@@ -406,7 +480,7 @@ fn feed_blocking(conn: &Connection, name: &str, params: &[(String, String)], vie
                 None => removed.push(id),
             }
         }
-        expand_items(conn, &def, &mut items, &expand, viewer).map_err(db)?;
+        expand_items(conn, &def, &mut items, &expand, viewer, &mut Default::default()).map_err(db)?;
         Ok(json!({ "items": items, "removed": if tells { json!(removed) } else { Value::Null }, "cursor": cursor, "more": more }))
     };
     (public, run())
@@ -576,11 +650,13 @@ async fn stream(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, 
 /// Replaces relation values with the target's live record, one level deep: the ones the target collection lets
 /// this viewer read. The rest stay ids. Every item's targets are read together, a relation at a time: a list of a
 /// hundred records asks the database what one record would.
-fn expand_items(conn: &Connection, def: &crate::schema::CollectionDef, items: &mut [Value], expand: &[String], viewer: crate::access::Viewer) -> Result<(), String> {
+fn expand_items(conn: &Connection, def: &crate::schema::CollectionDef, items: &mut [Value], expand: &[String], viewer: crate::access::Viewer, deps: &mut std::collections::BTreeSet<String>) -> Result<(), String> {
     for name in expand {
         let Some(target) = def.field(name).and_then(|f| f.target.as_deref()) else { continue };
+        deps.insert(format!("c:{target}"));
         let Ok(tdef) = changes::live_def(conn, target) else { continue };
         let Some(scope) = crate::access::read_scope(conn, &tdef, viewer, None)? else { continue };
+        read_by(deps, &scope);
         let mut ids: Vec<i64> = items
             .iter()
             .flat_map(|item| match &item[name] {

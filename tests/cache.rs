@@ -190,3 +190,57 @@ async fn a_file_asked_with_any_query_is_kept_once_and_its_publish_is_seen_at_onc
     assert!(state == "miss" && page.contains("v=2"), "{state} {page}");
 }
 
+/// (status, x-cms-cache, body) of a content API read, as a visitor, a member (`cookie`) or a key.
+async fn api(app: &cms_harness::Shared, path: &str, cookie: Option<&str>, key: Option<&str>) -> (u16, String, serde_json::Value) {
+    let mut req = Request::get(path);
+    if let Some(c) = cookie {
+        req = req.header("cookie", c);
+    }
+    if let Some(k) = key {
+        req = req.header("authorization", format!("Bearer {k}"));
+    }
+    let resp = cms_harness::api::router(app.clone()).oneshot(req.body(axum::body::Body::empty()).unwrap()).await.unwrap();
+    let status = resp.status().as_u16();
+    let cache = resp.headers().get("x-cms-cache").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+    (status, cache, serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or_default())
+}
+
+/// What a visitor with neither a key nor a session reads from the content API is kept like a page: a publish of
+/// what it read is seen at once. A member or a key is never given it, and what they read is never kept for visitors.
+#[tokio::test]
+async fn the_content_api_keeps_a_visitors_answer_and_no_one_elses() {
+    let app = app();
+    ok(&app, &builder(), "set_member_login", json!({ "enabled": true, "note": "登录" }));
+    collection(&app, "news");
+    for (name, read) in [("club", "members"), ("vault", "private")] {
+        ok(&app, &builder(), "create_collection", json!({ "name": name, "title": name, "read": read, "note": "建", "fields": [{ "name": "title", "title": "标题", "type": "text" }] }));
+        record(&app, name, "inside");
+    }
+    record(&app, "news", "One");
+    publish_all(&app);
+    let (status, cache, list) = api(&app, "/api/v1/content/news", None, None).await;
+    assert_eq!((status, cache.as_str(), list["items"].as_array().unwrap().len()), (200, "miss", 1));
+    assert_eq!(api(&app, "/api/v1/content/news", None, None).await.1, "hit");
+    record(&app, "news", "Two");
+    publish_all(&app);
+    let (_, cache, list) = api(&app, "/api/v1/content/news", None, None).await;
+    assert_eq!((cache.as_str(), list["items"].as_array().unwrap().len()), ("miss", 2), "a publish is seen at once");
+    // A member's and a key's answers are neither kept nor taken from what was kept.
+    let signup = cms_harness::api::router(app.clone())
+        .oneshot(Request::post("/api/v1/members/signup").header("content-type", "application/json")
+            .body(axum::body::Body::from(json!({ "email": "a@example.com", "password": "long-enough-1" }).to_string())).unwrap())
+        .await
+        .unwrap();
+    let cookie = signup.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    let k = key(&app, &[]);
+    for _ in 0..2 {
+        assert_eq!(api(&app, "/api/v1/content/club", Some(&cookie), None).await.0, 200);
+        assert_eq!(api(&app, "/api/v1/content/club", Some(&cookie), None).await.1, "");
+        assert_eq!(api(&app, "/api/v1/content/vault", None, Some(&k)).await.0, 200);
+        assert_eq!(api(&app, "/api/v1/content/vault", None, Some(&k)).await.1, "");
+        assert_eq!(api(&app, "/api/v1/content/news", Some(&cookie), None).await.1, "");
+        assert_eq!(api(&app, "/api/v1/content/club", None, None).await.0, 401);
+        assert_eq!(api(&app, "/api/v1/content/vault", None, None).await.0, 401);
+    }
+}
+
