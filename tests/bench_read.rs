@@ -91,7 +91,7 @@ fn writer(app: &cms_harness::Shared, collection: &'static str, stop: Arc<AtomicB
 
 async fn reads(app: &cms_harness::Shared, tag: &str, etag: &str, record: &str) {
     let l = |s: &str| format!("{s}{tag}");
-    timed(app, &l("the floor: a handler that does nothing"), "/_hc/preview.css", &[], StatusCode::OK).await;
+    timed(app, &l("the floor: a handler that does nothing"), "/admin/static/logo.svg", &[], StatusCode::OK).await;
     timed(app, &l("a page of 2,100 elements, kept"), "/", &[], StatusCode::OK).await;
     timed(app, &l("the same page, a new query each"), "/?n={n}", &[], StatusCode::OK).await;
     timed(app, &l("a page that reads its query, rendered every time"), "/echo?n={n}", &[], StatusCode::OK).await;
