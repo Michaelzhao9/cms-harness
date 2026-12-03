@@ -1,8 +1,10 @@
 //! A system's own data: the tables its back end makes, kept apart from what the harness keeps for the system.
 //!
-//! Each system has a second database, `app.db` in its folder (`systems/<name>/app.db`): nothing of the harness is in
-//! it, only the tables its migrations make and the rows its back end writes. It is what leaves with a system taken
-//! out (with its front end and its interface description), and what a system's functions reach with `sql(…)`.
+//! Each system has a second database of its own: `app.db` in its folder (`systems/<name>/app.db`), or the one the
+//! server's environment names for it (`outside`: Postgres, MySQL, another SQLite file; `owndb`). Nothing of the
+//! harness is in it but the record of its migrations, only the tables its migrations make and the rows its back
+//! end writes. It is what leaves with a system taken out (with its front end and its interface description), and
+//! what a system's functions reach with `sql(…)`.
 //!
 //! The back end lives in the system's site files, under `_server/`, drafted, published and versioned like any other
 //! file:
@@ -13,17 +15,21 @@
 //!   the system's functions sends `signal("orders", …)` and is kept.
 //!   A route may take any address but the harness's own (`reserved`): `/api/v1/…`, `/account/…` and `/uploads/…`
 //!   too, when the front end was written for those; the harness's own answer there stays at `/_hc/api/v1/…` etc.
-//! - `_server/migrations/<NNN>-<what>.sql`: the shape of `app.db`, in the order of their names. A migration is
-//!   applied once, in the publish that puts it live (`stage`): on the data as it is, in a transaction kept only
-//!   with the release, so one the data cannot take stops the release and changes nothing. It is remembered in
-//!   `_hc_migrations` inside `app.db`, with a mark of its text: one changed after it was applied is not applied
-//!   again, and a publish says so.
+//! - `_server/migrations/<NNN>-<what>.sql`: the shape of the database, in the order of their names, each in that
+//!   database's own SQL (nothing is translated). A migration is applied once, in the publish that puts it live
+//!   (`stage`): on the data as it is, in a transaction kept only with the release, so one the data cannot take
+//!   stops the release and changes nothing (MySQL changes a table outside any transaction: there each is kept as
+//!   it is done). It is remembered in `_hc_migrations` inside the database, with a mark of its text: one changed
+//!   after it was applied is not applied again, and a publish says so.
 //!
 //! What it is not: a place for the harness's own data, or for another system's. A script reaches only its own
-//! system's `app.db`, and only through one statement at a time of the kinds `STATEMENTS` lists: no attaching
-//! another file, no changing the shape of a table (that is a migration's to do), no pragmas.
+//! system's database, and only through one statement at a time of the kinds `STATEMENTS` lists: no attaching
+//! another file, no changing the shape of a table (that is a migration's to do), no pragmas. On a database of
+//! another kind, what the harness's account there may reach is the owner's to set.
 
 use crate::db::{Connection, Value as Sql};
+pub use crate::owndb::Want;
+use crate::owndb::{Begin, Driver, Ends, Fail};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -37,31 +43,89 @@ pub const MIGRATIONS: &str = "_server/migrations/";
 const MAX_ROUTES: usize = 500;
 /// Most rows `sql(…)` hands back at once.
 pub const MAX_ROWS: usize = 1000;
-/// What a script may run on `app.db`: reading and changing rows.
+/// Most rows `sql.many(…)` takes in one call.
+pub const MAX_MANY: usize = 10_000;
+/// What a script may run on its database: reading and changing rows.
 const STATEMENTS: [&str; 6] = ["select", "with", "insert", "update", "delete", "replace"];
 
-/// Where system `name`'s own data is, in the environment whose data folder is `home`.
+/// Where system `name`'s `app.db` is, in the environment whose data folder is `home`: its own data unless the
+/// environment names another database for it (`outside`).
 pub fn path(home: &Path, name: &str) -> PathBuf {
     home.join("systems").join(name).join("app.db")
 }
 
+/// The server's environment variable that names system `name`'s own database: `HC_SYSTEM_DB_<NAME>`, the name in
+/// capitals with `_` for `-`.
+pub fn env_key(name: &str) -> String {
+    format!("HC_SYSTEM_DB_{}", name.to_ascii_uppercase().replace('-', "_"))
+}
+
+/// The address of the database the server's environment names for system `name`, when it names one: its owner's,
+/// in place of `app.db`. Never shown to a script, the assistant or a page: it holds a password.
+pub fn outside(name: &str) -> Option<String> {
+    std::env::var(env_key(name)).ok().map(|u| u.trim().to_string()).filter(|u| !u.is_empty())
+}
+
+/// The kind of system `name`'s own database, as a person reads it.
+pub fn kind(name: &str) -> &'static str {
+    match outside(name).as_deref().and_then(|u| u.split_once(':')).map(|(scheme, _)| scheme) {
+        None | Some("sqlite") => "SQLite",
+        Some("postgres" | "postgresql") => "Postgres",
+        Some("mysql") => "MySQL",
+        Some(_) => "?",
+    }
+}
+
+/// The SQLite file system `name`'s own data is in: `app.db`, or the file a `sqlite:` address names (relative to
+/// `home`). `None` for a database on a server.
+pub fn file(home: &Path, name: &str) -> Option<PathBuf> {
+    match outside(name) {
+        None => Some(path(home, name)),
+        Some(url) if url.starts_with("sqlite:") => Some(home.join(crate::owndb::sqlite_path(&url))),
+        Some(_) => None,
+    }
+}
+
+/// What the harness does not do for a system whose own data is the owner's (`outside`): `what`, said plainly.
+pub fn not_here(name: &str, what: &str) -> String {
+    format!("系统“{name}”自己的数据在服务器环境变量 {} 指定的 {} 数据库里，不归 harness 管：{what}。", env_key(name), kind(name))
+}
+
 /// Opens (making it when it is not there yet) system `name`'s `app.db`, with the table that remembers migrations.
 pub fn open(home: &Path, name: &str) -> Result<Connection, String> {
-    let file = path(home, name);
+    open_file(&path(home, name), name)
+}
+
+/// Opens (making it when it is not there yet) the SQLite file `file` of system `name`'s own data, with the table
+/// that remembers migrations, and keeps it to that file.
+pub fn open_file(file: &Path, name: &str) -> Result<Connection, String> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("建不了系统 {name} 的数据文件夹：{e}"))?;
     }
-    let conn = Connection::open(&file).map_err(|e| format!("打不开系统 {name} 自己的数据（app.db）：{e}"))?;
+    let conn = Connection::open(file).map_err(|e| format!("打不开系统 {name} 自己的数据（{}）：{e}", file.file_name().map(|f| f.to_string_lossy()).unwrap_or_default()))?;
     conn.use_wal();
-    record_table(&conn).map_err(|e| format!("系统 {name} 的数据没法准备好：{e}"))?;
+    // A savepoint's journal (`sql.many`, a trial) stays in memory, not in a temporary file a page at a time.
+    let _ = conn.execute_batch("PRAGMA temp_store = MEMORY");
+    sqlite_record_table(&conn).map_err(|e| format!("系统 {name} 的数据没法准备好：{e}"))?;
     // Whatever runs here (migrations, scripts) reaches this file and nothing else.
     conn.confine().map_err(|e| format!("系统 {name} 的数据没法准备好：{e}"))?;
     Ok(conn)
 }
 
+/// A connection to system `name`'s own database, whatever its kind, with the table that remembers migrations.
+pub fn connect(home: &Path, name: &str) -> Result<Box<dyn Driver>, String> {
+    let mut conn = match outside(name) {
+        None => Box::new(crate::owndb::Sqlite::new(open(home, name)?)) as Box<dyn Driver>,
+        Some(url) if url.starts_with("sqlite:") => Box::new(crate::owndb::Sqlite::new(open_file(&home.join(crate::owndb::sqlite_path(&url)), name)?)),
+        Some(url) => crate::owndb::connect(&url, name)?,
+    };
+    conn.record_table().map_err(|e| format!("系统 {name} 的数据没法准备好：{}", e.said))?;
+    Ok(conn)
+}
+
 /// The table that remembers which migrations a system's own data has had, each with a mark of its text (`mark`;
-/// none for one applied before marks were kept).
-fn record_table(conn: &Connection) -> Result<(), crate::db::Error> {
+/// none for one applied before marks were kept), in a SQLite file.
+pub(crate) fn sqlite_record_table(conn: &Connection) -> Result<(), crate::db::Error> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS _hc_migrations(name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')), sha TEXT);")?;
     if !conn.has_column("_hc_migrations", "sha")? {
         conn.execute_batch("ALTER TABLE _hc_migrations ADD COLUMN sha TEXT")?;
@@ -75,11 +139,18 @@ fn mark(text: &str) -> String {
     hex::encode(Sha256::digest(text.replace("\r\n", "\n").trim().as_bytes()))
 }
 
+/// Now, in UTC, as SQLite's `strftime` writes `format`.
+fn now(format: &str) -> String {
+    Connection::open_in_memory().and_then(|c| c.query_row("SELECT strftime(?1, 'now')", [format], |r| r.get(0))).unwrap_or_default()
+}
+
 /// A consistent copy of system `name`'s own data into `to` (a backup, a system taken out), made through a
 /// connection of the harness's own: the system's connection is confined to its file and may not write another.
-/// Nothing when the system has none yet.
+/// Nothing when the system has none yet. One on a server is not copied, and says so.
 pub fn copy(home: &Path, name: &str, to: &Path) -> Result<bool, String> {
-    let from = path(home, name);
+    let Some(from) = file(home, name) else {
+        return Err(not_here(name, "它不能复制成一个文件，这里没有带上它；要连数据一起搬走或者备份，用那个数据库自己的工具"));
+    };
     if !from.exists() {
         return Ok(false);
     }
@@ -98,58 +169,82 @@ pub fn without_record(file: &Path) -> Result<(), String> {
     c.execute_batch("DROP TABLE IF EXISTS _hc_migrations; VACUUM;").map_err(|e| format!("整理拿出去的数据失败：{e}"))
 }
 
-/// A throwaway copy of system `name`'s own data with the migrations still in the drafts applied: what a preview's
-/// trial run reads and writes, so a back end built in the drafts can be tried before its tables are published.
-/// The file goes when the returned guard is dropped.
-// ponytail: copied whole for each trial run that asks; keep one draft copy per system when its data grows large.
+/// System `name`'s own data as a preview's trial run reads and writes it: with the migrations still in the drafts
+/// applied, and nothing of it kept. On SQLite a throwaway copy of the file; on a server a transaction that applies
+/// them and is undone when the guard is dropped (Postgres changes a table inside a transaction). MySQL changes a
+/// table for good at once: a trial there runs on the tables as published, and is refused while a migration waits.
+// ponytail: the SQLite copy is made whole for each trial that asks; keep one draft copy per system when its data
+// grows large.
 pub fn draft(home: &Path, name: &str, conn: &Connection) -> Result<Draft, String> {
-    let dir = path(home, name).parent().map(Path::to_path_buf).unwrap_or_else(|| home.to_path_buf());
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let file = dir.join(format!("app.preview-{:016x}.db", rand::random::<u64>()));
-    copy(home, name, &file)?;
-    let c = Connection::open(&file).map_err(|e| format!("草稿的数据准备不好：{e}"))?;
-    let guard = Draft { conn: Some(c), file };
-    let c = guard.conn.as_ref().expect("just made");
-    record_table(c).map_err(|e| e.to_string())?;
-    c.confine().map_err(|e| e.to_string())?;
-    let pending = pending(c, migrations(conn, crate::site::Mode::Preview)?, false, &mut vec![])?;
+    let all = migrations(conn, crate::site::Mode::Preview)?;
+    let (mut app, made) = match file(home, name) {
+        Some(from) => {
+            let dir = from.parent().map(Path::to_path_buf).unwrap_or_else(|| home.to_path_buf());
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let made = dir.join(format!("app.preview-{:016x}.db", rand::random::<u64>()));
+            copy(home, name, &made)?;
+            let c = open_file(&made, name).map_err(|e| format!("草稿的数据准备不好：{e}"))?;
+            (Box::new(crate::owndb::Sqlite::new(c)) as Box<dyn Driver>, Some(made))
+        }
+        None => (connect(home, name)?, None),
+    };
+    // A guard from here on: whatever fails below leaves no copy behind.
+    let pending = pending(&mut *app, all, false, &mut vec![]);
+    let mut guard = Draft { conn: Some(app), file: made };
+    let pending = pending?;
+    let app = guard.conn();
+    if !pending.is_empty() && !app.transactional_ddl() {
+        let names: Vec<&str> = pending.iter().map(|(n, _)| n.as_str()).collect();
+        return Err(format!(
+            "草稿里还有没发布的迁移（{}）。这个系统的数据在 {} 里，那里建表、改表会立刻生效、撤不回来，所以试运行不能先做迁移再撤回：先发布迁移，再试运行。",
+            names.join("、"),
+            app.kind()
+        ));
+    }
+    app.begin(Begin::Write).map_err(|e| e.said)?;
     for (name, text) in &pending {
-        c.execute_batch(text).map_err(|e| format!("草稿里的迁移 {name} 做不成：{e}"))?;
-        c.execute("INSERT INTO _hc_migrations(name, sha) VALUES (?1, ?2)", [name.as_str(), mark(text).as_str()]).map_err(|e| e.to_string())?;
+        app.migrate(text).map_err(|e| format!("草稿里的迁移 {name} 做不成：{}", e.said))?;
+        app.run("INSERT INTO _hc_migrations(name, sha, applied_at) VALUES (?, ?, ?)", &[json!(name), json!(mark(text)), json!(now("%Y-%m-%d %H:%M:%S"))], Want::Run).map_err(|e| e.said)?;
     }
     Ok(guard)
 }
 
 /// The migrations in the drafts that the system's own data (`app`) has not had done on it yet, by name: what a
 /// publish will do, and what `draft` does on its copy.
-pub fn waiting(app: &Connection, conn: &Connection) -> Result<Vec<String>, String> {
+pub fn waiting(app: &mut dyn Driver, conn: &Connection) -> Result<Vec<String>, String> {
     Ok(pending(app, migrations(conn, crate::site::Mode::Preview)?, false, &mut vec![])?.into_iter().map(|(name, _)| name).collect())
 }
 
-/// A preview's copy of a system's own data (`draft`): removed when dropped.
+/// A preview's hold on a system's own data (`draft`): in a transaction that is never kept; a copy of the file,
+/// removed when dropped.
 pub struct Draft {
-    conn: Option<Connection>,
-    file: PathBuf,
+    conn: Option<Box<dyn Driver>>,
+    file: Option<PathBuf>,
 }
 
 impl Draft {
-    pub fn conn(&self) -> &Connection {
-        self.conn.as_ref().expect("held until dropped")
+    pub fn conn(&mut self) -> &mut dyn Driver {
+        &mut **self.conn.as_mut().expect("held until dropped")
     }
 }
 
 impl Drop for Draft {
     fn drop(&mut self) {
-        drop(self.conn.take());
-        for f in [self.file.clone(), self.file.with_extension("db-wal"), self.file.with_extension("db-shm")] {
+        if let Some(mut c) = self.conn.take() {
+            c.rollback();
+        }
+        for f in self.file.iter().flat_map(|f| [f.clone(), f.with_extension("db-wal"), f.with_extension("db-shm")]) {
             let _ = std::fs::remove_file(f);
         }
     }
 }
 
-/// Whether system `name`'s own data has tables of its own (beyond the migrations' record).
+/// Whether system `name`'s own data has tables of its own (beyond the migrations' record). One on a server is
+/// not looked at, and says so.
 pub fn has_tables(home: &Path, name: &str) -> Result<bool, String> {
-    let from = path(home, name);
+    let Some(from) = file(home, name) else {
+        return Err(not_here(name, "它不能跟着搬到别的系统"));
+    };
     if !from.exists() {
         return Ok(false);
     }
@@ -173,17 +268,6 @@ pub fn relocate(from: &Path, to: &Path) -> Result<(), String> {
     }
     let _ = std::fs::remove_file(side(from, "-shm"));
     Ok(())
-}
-
-/// How a script wants the answer of `sql(…)`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Want {
-    /// Every row, as objects by column name.
-    All,
-    /// The first row, or null.
-    One,
-    /// How many rows changed, and the last id made.
-    Run,
 }
 
 impl Want {
@@ -246,50 +330,78 @@ fn allowed(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs one statement a script sent: `params` fill its `?` in order.
-pub fn sql(conn: &Connection, text: &str, params: &Value, want: Want) -> Result<Value, String> {
-    allowed(text)?;
-    let values: Vec<Sql> = match params {
-        Value::Null => vec![],
-        Value::Array(a) => a.iter().map(param).collect::<Result<_, _>>()?,
-        _ => return Err("sql 的第二个参数要是一个列表：按顺序填进语句里的 ?。".into()),
-    };
-    let fail = |e: crate::db::Error| format!("sql 没有运行成功：{e}");
-    if want == Want::Run {
-        let changed = conn.execute(text, values).map_err(fail)?;
-        let last: i64 = conn.query_row("SELECT last_insert_rowid()", [], |r| r.get(0)).map_err(fail)?;
-        return Ok(json!({ "changes": changed, "last_id": last }));
+/// The values of a script's `sql(…)` for its `?`, in order.
+fn values(params: &Value) -> Result<&[Value], String> {
+    match params {
+        Value::Null => Ok(&[]),
+        Value::Array(a) => Ok(a),
+        _ => Err("sql 的第二个参数要是一个列表：按顺序填进语句里的 ?。".into()),
     }
-    let mut st = conn.prepare(text).map_err(fail)?;
-    let rows: Vec<Value> = st
-        .query_map(values, |r| {
-            let mut o = Map::new();
-            for (i, name) in r.names().iter().enumerate() {
-                o.insert(name.clone(), json_of(r.get_ref(i)?));
-            }
-            Ok(Value::Object(o))
-        })
-        .map_err(fail)?
-        .take(MAX_ROWS + 1)
-        .collect::<Result<_, _>>()
-        .map_err(fail)?;
-    if want == Want::One {
-        return Ok(rows.into_iter().next().unwrap_or(Value::Null));
-    }
-    if rows.len() > MAX_ROWS {
-        return Err(format!("sql 一次最多返回 {MAX_ROWS} 行：加上 LIMIT，分几次取。"));
-    }
-    Ok(Value::Array(rows))
 }
 
-/// One query that can only read: the database itself refuses any write while it runs (`query_only`), whatever the
-/// statement says (`WITH … DELETE` included).
-pub fn read(conn: &Connection, text: &str, params: &Value) -> Result<Value, String> {
-    conn.execute_batch("PRAGMA query_only = ON").map_err(|e| e.to_string())?;
-    let out = sql(conn, text, params, Want::All);
-    let reset = conn.execute_batch("PRAGMA query_only = OFF").map_err(|e| e.to_string());
-    let out = out.map_err(|e| if e.contains("readonly") || e.contains("read-only") || e.contains("query_only") { "这里只能查询，不能改数据。".to_string() } else { e })?;
-    reset.map(|()| out)
+/// Runs one statement a script sent: `params` fill its `?` in order. And whether it wrote.
+pub fn sql(app: &mut dyn Driver, text: &str, params: &Value, want: Want) -> Result<(Value, bool), Fail> {
+    allowed(text).map_err(Fail::statement)?;
+    let (rows, wrote) = app.run(text, values(params).map_err(Fail::statement)?, want)?;
+    let rows = match (want, rows) {
+        (Want::One, Value::Array(rows)) => rows.into_iter().next().unwrap_or(Value::Null),
+        (Want::All, Value::Array(rows)) if rows.len() > MAX_ROWS => return Err(Fail::statement(format!("sql 一次最多返回 {MAX_ROWS} 行：加上 LIMIT，分几次取。"))),
+        (_, v) => v,
+    };
+    Ok((rows, wrote))
+}
+
+/// `sql.many(text, rows)`: the one statement `text` run once for each list of values in `rows`, as one call, all
+/// or none: a row that fails undoes the rows before it. How many rows changed in all, and the id of the last row
+/// made.
+pub fn many(app: &mut dyn Driver, text: &str, rows: &Value) -> Result<(Value, bool), Fail> {
+    allowed(text).map_err(Fail::statement)?;
+    let rows: Vec<&[Value]> = match rows {
+        Value::Array(rows) if rows.len() > MAX_MANY => return Err(Fail::statement(format!("sql.many 一次最多 {MAX_MANY} 行：分几次写。"))),
+        Value::Array(rows) => rows.iter().enumerate().map(|(i, row)| values(row).map_err(|e| Fail::statement(format!("第 {} 行：{e}", i + 1)))).collect::<Result<_, _>>()?,
+        _ => return Err(Fail::statement("sql.many 的第二个参数要是一个列表，每一项是一行的值（也是一个列表）。")),
+    };
+    app.batch("SAVEPOINT hc_many")?;
+    let (mut changes, mut last, mut wrote) = (0, Value::Null, false);
+    for (i, row) in rows.into_iter().enumerate() {
+        match app.run(text, row, Want::Run) {
+            Ok((done, w)) => {
+                changes += done["changes"].as_i64().unwrap_or(0);
+                last = done["last_id"].clone();
+                wrote |= w;
+            }
+            Err(e) => {
+                if e.ends == Ends::Statement {
+                    let _ = app.batch("ROLLBACK TO SAVEPOINT hc_many").and_then(|()| app.batch("RELEASE SAVEPOINT hc_many"));
+                }
+                return Err(Fail { said: format!("第 {} 行：{}", i + 1, e.said), ..e });
+            }
+        }
+    }
+    app.batch("RELEASE SAVEPOINT hc_many")?;
+    Ok((json!({ "changes": changes, "last_id": last }), wrote))
+}
+
+/// One query that can only read: the database itself refuses any write while it runs, whatever the statement says
+/// (`WITH … DELETE` included). On a trial's copy, inside its transaction, whatever it wrote is undone at once.
+pub fn read(app: &mut dyn Driver, text: &str, params: &Value) -> Result<Value, String> {
+    let only = "这里只能查询，不能改数据。";
+    if app.in_transaction() {
+        app.batch("SAVEPOINT hc_read").map_err(|e| e.said)?;
+        let out = sql(app, text, params, Want::All);
+        let undone = app.batch("ROLLBACK TO SAVEPOINT hc_read").and_then(|()| app.batch("RELEASE SAVEPOINT hc_read"));
+        let (rows, wrote) = out.map_err(|e| e.said)?;
+        undone.map_err(|e| e.said)?;
+        return if wrote { Err(only.into()) } else { Ok(rows) };
+    }
+    app.begin(Begin::ReadOnly).map_err(|e| e.said)?;
+    let out = sql(app, text, params, Want::All);
+    app.rollback();
+    match out {
+        Ok((_, true)) => Err(only.into()),
+        Ok((rows, false)) => Ok(rows),
+        Err(e) => Err(e.said),
+    }
 }
 
 /// One address of a system's back end.
@@ -540,17 +652,16 @@ fn migrations(conn: &Connection, mode: crate::site::Mode) -> Result<Vec<(String,
 /// Of the migrations `all`, the ones `app` has not had, in order. One it has had whose text is no longer what was
 /// applied is named in `changed`: it is not applied again. With `mark_old`, one applied before marks were kept is
 /// given the mark of its text as it is now.
-fn pending(app: &Connection, all: Vec<(String, String)>, mark_old: bool, changed: &mut Vec<String>) -> Result<Vec<(String, String)>, String> {
-    let had: std::collections::HashMap<String, Option<String>> = app
-        .prepare("SELECT name, sha FROM _hc_migrations")
-        .and_then(|mut s| s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))).map(|rows| rows.flatten().collect()))
-        .map_err(|e| e.to_string())?;
+fn pending(app: &mut dyn Driver, all: Vec<(String, String)>, mark_old: bool, changed: &mut Vec<String>) -> Result<Vec<(String, String)>, String> {
+    let (rows, _) = app.run("SELECT name, sha FROM _hc_migrations", &[], Want::All).map_err(|e| e.said)?;
+    let had: std::collections::HashMap<String, Option<String>> =
+        rows.as_array().into_iter().flatten().filter_map(|r| Some((r["name"].as_str()?.to_string(), r["sha"].as_str().map(String::from)))).collect();
     let mut out = vec![];
     for (name, text) in all {
         match had.get(&name) {
             Some(Some(was)) if *was != mark(&text) => changed.push(name),
             Some(Some(_)) => {}
-            Some(None) if mark_old => drop(app.execute("UPDATE _hc_migrations SET sha = ?2 WHERE name = ?1 AND sha IS NULL", [name.as_str(), mark(&text).as_str()]).map_err(|e| e.to_string())?),
+            Some(None) if mark_old => drop(app.run("UPDATE _hc_migrations SET sha = ? WHERE name = ? AND sha IS NULL", &[json!(mark(&text)), json!(name)], Want::Run).map_err(|e| e.said)?),
             Some(None) => {}
             // The connection itself refuses another file or a pragma (`Connection::confine`); the migrations'
             // record is the harness's.
@@ -575,14 +686,19 @@ pub struct Change {
 /// A system's own tables as they are: each with its columns, in order, and how many rows it holds.
 // ponytail: counts every row of every table around each migration; ask only the tables a migration names if a
 // system's tables grow past what a count walks in a moment.
-fn shape(app: &Connection) -> Result<Vec<(String, Vec<String>, i64)>, String> {
+fn shape(app: &mut dyn Driver) -> Result<Vec<(String, Vec<String>, i64)>, String> {
     let mut out = vec![];
-    for t in app.tables().map_err(|e| e.to_string())?.into_iter().filter(|t| !t.starts_with("_hc_") && !t.starts_with("sqlite_")) {
-        let columns = app.columns(&t).map_err(|e| e.to_string())?;
-        let rows: i64 = app.query_row(&format!("SELECT count(*) FROM \"{}\"", t.replace('"', "\"\"")), [], |r| r.get(0)).unwrap_or(0);
+    for (t, columns) in app.tables().map_err(|e| e.said)? {
+        let rows = count(app, &t);
         out.push((t, columns, rows));
     }
     Ok(out)
+}
+
+/// How many rows table `t` holds; 0 when it cannot be counted.
+fn count(app: &mut dyn Driver, t: &str) -> i64 {
+    let q = format!("SELECT count(*) AS n FROM {}", app.quote(t));
+    app.run(&q, &[], Want::All).ok().and_then(|(rows, _)| rows[0]["n"].as_i64().or_else(|| rows[0]["n"].as_str()?.parse().ok())).unwrap_or(0)
 }
 
 /// Whether the migration `words` (its text in lowercase, cut at whatever cannot be in a name) renames `old` to
@@ -661,24 +777,18 @@ fn told(text: &str, before: &[(String, Vec<String>, i64)], after: &[(String, Vec
 
 /// Runs the migrations `pending` on `app`, in order, inside the transaction `app` has open, noting each in the
 /// record: what each did. One that fails stops the rest and is named (a sentence with no full stop: one of a
-/// publish's problems); the caller undoes the transaction. None of them can end it: the database refuses a
-/// `COMMIT` of theirs (`Connection::confine_inside_transaction`).
-fn apply(app: &Connection, pending: &[(String, String)]) -> Result<Vec<Change>, String> {
+/// publish's problems); the caller undoes the transaction. None of them can end it: SQLite refuses a `COMMIT` of
+/// theirs (`Connection::confine_inside_transaction`), the others are asked whether it is still open.
+fn apply(app: &mut dyn Driver, pending: &[(String, String)]) -> Result<Vec<Change>, String> {
     let mut out = vec![];
     let mut before = shape(app)?;
     for (name, text) in pending {
-        app.confine_inside_transaction().map_err(|e| e.to_string())?;
-        let ran = app.execute_batch(text);
-        app.confine().map_err(|e| e.to_string())?;
-        ran.map_err(|e| match e.to_string() {
-            e if e.contains("not authorized") => format!("迁移 {name} 做不成：里面有不许写的语句（连别的数据库、改设置，或者自己开始、结束事务，比如 COMMIT、ROLLBACK、BEGIN、SAVEPOINT）"),
-            e => format!("迁移 {name} 在现在的数据上做不成：{}", e.trim_end_matches('。')),
-        })?;
+        app.migrate(text).map_err(|e| format!("迁移 {name} 在现在的数据上做不成：{}", e.said.trim_end_matches('。')))?;
         // The database refused whatever would end it; if it ended all the same, what ran before is kept.
-        if !app.in_transaction() {
+        if app.transactional_ddl() && !app.in_transaction() {
             return Err(format!("迁移 {name} 自己结束了事务（迁移里不能写 COMMIT、ROLLBACK、BEGIN），数据可能只改了一半"));
         }
-        app.execute("INSERT INTO _hc_migrations(name, sha) VALUES (?1, ?2)", [name.as_str(), mark(text).as_str()]).map_err(|e| e.to_string())?;
+        app.run("INSERT INTO _hc_migrations(name, sha, applied_at) VALUES (?, ?, ?)", &[json!(name), json!(mark(text)), json!(now("%Y-%m-%d %H:%M:%S"))], Want::Run).map_err(|e| e.said)?;
         let after = shape(app)?;
         let (did, lost) = told(text, &before, &after);
         out.push(Change { name: name.clone(), did, lost });
@@ -687,56 +797,90 @@ fn apply(app: &Connection, pending: &[(String, String)]) -> Result<Vec<Change>, 
     Ok(out)
 }
 
-/// A copy of system `name`'s own data as it is (`app`: a connection to it), in the backups folder: taken before
-/// its tables change. Nothing when it holds no table yet.
-pub fn backup(home: &Path, name: &str, app: &Connection) -> Result<(), String> {
-    if !has_tables(home, name)? {
+/// A copy of system `name`'s own data as it is, in the backups folder: taken before its tables change. Nothing
+/// when it holds no table yet, and nothing for a database on a server: that one's backups are its owner's (the
+/// publish says so, `outside_note`).
+pub fn backup(home: &Path, name: &str) -> Result<(), String> {
+    if file(home, name).is_none() || !has_tables(home, name)? {
         return Ok(());
     }
-    let stamp: String = app.query_row("SELECT strftime('%Y%m%d-%H%M%S', 'now')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
     let dir = home.join("backups");
     std::fs::create_dir_all(&dir).map_err(|e| format!("建不了备份文件夹：{e}"))?;
-    let to = dir.join(format!("before-migration-{name}-app-{stamp}.db"));
+    let to = dir.join(format!("before-migration-{name}-app-{}.db", now("%Y%m%d-%H%M%S")));
     copy(home, name, &to).map(drop).map_err(|e| format!("改表之前没能备份系统 {name} 自己的数据，迁移没有做：{e}"))
+}
+
+/// What a builder is told with the migrations applied to a database on a server: the harness took no copy first.
+fn outside_note(app: &dyn Driver) -> String {
+    format!("这个系统的数据在 {} 数据库里，harness 在改表之前没有备份它（备份那个数据库是它的主人的事）", app.kind())
 }
 
 /// Applies, in order, the published migrations `app` has not had yet, all in one transaction: one that fails undoes
 /// them all and says which. `before` runs first, only when there is something to apply (the caller's backup). What
 /// was applied, by name. A publish does this itself (`stage`); this is for the data found behind its files: a
 /// backup put back, a version switched, a system from before migrations were applied at the publish.
-pub fn migrate(conn: &Connection, app: &Connection, before: impl FnOnce() -> Result<(), String>) -> Result<Vec<String>, String> {
+pub fn migrate(conn: &Connection, app: &mut dyn Driver, before: impl FnOnce() -> Result<(), String>) -> Result<Vec<String>, String> {
     let pending = pending(app, migrations(conn, crate::site::Mode::Live)?, true, &mut vec![])?;
     if pending.is_empty() {
         return Ok(vec![]);
     }
     before()?;
-    let tx = app.unchecked_transaction().map_err(|e| e.to_string())?;
-    let done = apply(app, &pending).map_err(|e| format!("{e}。这一批迁移全部撤回了。"))?;
-    tx.commit().map_err(|e| e.to_string())?;
+    app.begin(Begin::Write).map_err(|e| e.said)?;
+    let done = match apply(app, &pending) {
+        Ok(done) => done,
+        Err(e) if !app.transactional_ddl() => {
+            app.rollback();
+            return Err(format!("{e}。{} 改表撤不回来：这之前做成的迁移留着。", app.kind()));
+        }
+        Err(e) => {
+            app.rollback();
+            return Err(format!("{e}。这一批迁移全部撤回了。"));
+        }
+    };
+    app.commit().map_err(|e| e.said)?;
     Ok(done.into_iter().map(|c| c.name).collect())
 }
 
 /// The migrations a release puts live, applied to the system's own data in a transaction that is still open:
 /// `keep` keeps them, dropping this undoes them. What a publish holds while the rest of the release is decided.
+/// Where a table cannot be changed inside a transaction (MySQL) nothing is applied until `keep`.
 pub struct Staged {
-    app: Connection,
+    app: Box<dyn Driver>,
     /// Each migration applied here, and what it did.
     pub did: Vec<Change>,
+    /// The migrations `keep` applies, where none could be held open (MySQL).
+    later: Vec<(String, String)>,
 }
 
 impl Staged {
     /// Keeps what was applied: the tables are changed for good.
     pub fn keep(mut self) -> Result<Vec<Change>, String> {
-        self.app.execute_batch("COMMIT").map_err(|e| format!("系统自己的数据没能按迁移改好，什么都没有上线：{e}"))?;
+        if !self.later.is_empty() {
+            let later = std::mem::take(&mut self.later);
+            let mut did = vec![];
+            for one in later.chunks(1) {
+                match apply(&mut *self.app, one) {
+                    Ok(mut done) => did.append(&mut done),
+                    Err(e) => {
+                        let kept: Vec<&str> = did.iter().map(|c: &Change| c.name.as_str()).collect();
+                        let kept = if kept.is_empty() { "前面没有做成的".to_string() } else { format!("前面的 {} 已经做了，留着", kept.join("、")) };
+                        return Err(format!("系统自己的数据没能按迁移改好，什么都没有上线：{e}。{} 改表不能撤回，{kept}。", self.app.kind()));
+                    }
+                }
+            }
+            if let Some(first) = did.first_mut() {
+                first.did.insert(0, outside_note(&*self.app));
+            }
+            return Ok(did);
+        }
+        self.app.commit().map_err(|e| format!("系统自己的数据没能按迁移改好，什么都没有上线：{}", e.said))?;
         Ok(std::mem::take(&mut self.did))
     }
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if self.app.in_transaction() {
-            let _ = self.app.execute_batch("ROLLBACK");
-        }
+        self.app.rollback();
     }
 }
 
@@ -751,15 +895,16 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
     if all.is_empty() {
         return Ok(None);
     }
-    let app = if keep || path(home, name).exists() {
-        open(home, name)?
-    } else {
-        let c = Connection::open_in_memory().map_err(|e| e.to_string())?;
-        record_table(&c).and_then(|()| c.confine()).map_err(|e| e.to_string())?;
-        c
+    let mut app = match file(home, name) {
+        Some(f) if !keep && !f.exists() => {
+            let c = Connection::open_in_memory().map_err(|e| e.to_string())?;
+            sqlite_record_table(&c).and_then(|()| c.confine()).map_err(|e| e.to_string())?;
+            Box::new(crate::owndb::Sqlite::new(c)) as Box<dyn Driver>
+        }
+        _ => connect(home, name)?,
     };
     let mut changed = vec![];
-    let pending = match pending(&app, all, false, &mut changed) {
+    let pending = match pending(&mut *app, all, false, &mut changed) {
         Ok(p) => p,
         Err(e) => {
             problems.push(e);
@@ -774,10 +919,16 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
     if pending.is_empty() {
         return Ok(None);
     }
+    // MySQL changes a table outside any transaction: nothing can be tried and undone, so the release applies them
+    // when it is kept, and says what each did then.
+    if !app.transactional_ddl() {
+        let did = pending.iter().map(|(n, _)| Change { name: n.clone(), did: vec![format!("{} 改表不能先试再撤回：发布时才做，做之前看不出它会改掉什么", app.kind())], lost: vec![] }).collect();
+        return Ok(Some(Staged { app, did, later: pending }));
+    }
     // The write lock from the start: whoever else writes this data waits, or is waited for, here and not half-way.
-    app.execute_batch("BEGIN IMMEDIATE").map_err(|e| format!("系统 {name} 自己的数据正在被别的运行改着，这次没有发布：稍后再试。（{e}）"))?;
-    let mut staged = Staged { app, did: vec![] };
-    match apply(&staged.app, &pending) {
+    app.begin(Begin::Write).map_err(|e| format!("系统 {name} 自己的数据正在被别的运行改着，这次没有发布：稍后再试。（{}）", e.said))?;
+    let mut staged = Staged { app, did: vec![], later: vec![] };
+    match apply(&mut *staged.app, &pending) {
         Ok(did) => staged.did = did,
         Err(e) => {
             problems.push(e);
@@ -786,9 +937,14 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
     }
     // The data as it was is copied aside, now that the migrations are known to apply: what is copied is what is
     // kept so far, which the open transaction has not changed. A release stopped anyway changes no table, and
-    // gets no copy.
+    // gets no copy. A database on a server is not copied, and the builder is told.
     if keep && problems.is_empty() {
-        backup(home, name, &staged.app)?;
+        backup(home, name)?;
+    }
+    if file(home, name).is_none() {
+        if let Some(first) = staged.did.first_mut() {
+            first.did.insert(0, outside_note(&*staged.app));
+        }
     }
     Ok(Some(staged))
 }
@@ -836,7 +992,7 @@ pub fn check_live(conn: &Connection, before: Option<&str>, problems: &mut Vec<St
     }
 }
 
-/// The tables of `app` (its own, not the migrations' record) and their columns, for the AI and the back office.
+/// `describe_in` on a SQLite file's connection: the back office's, a system taken out.
 pub fn describe(app: &Connection) -> Result<Value, String> {
     let tables = app.tables().map_err(|e| e.to_string())?;
     let mut out = vec![];
@@ -852,6 +1008,19 @@ pub fn describe(app: &Connection) -> Result<Value, String> {
     Ok(json!({ "tables": out, "migrations": applied }))
 }
 
+/// The tables of `app` (its own, not the migrations' record) and their columns, and which kind of database it is
+/// (its migrations are written in its own SQL), for the AI and the back office.
+pub fn describe_in(app: &mut dyn Driver) -> Result<Value, String> {
+    let mut out = vec![];
+    for (t, columns) in app.tables().map_err(|e| e.said)? {
+        let rows = count(app, &t);
+        out.push(json!({ "table": t, "columns": columns, "rows": rows }));
+    }
+    let (applied, _) = app.run("SELECT name FROM _hc_migrations ORDER BY name", &[], Want::All).map_err(|e| e.said)?;
+    let applied: Vec<Value> = applied.as_array().into_iter().flatten().map(|r| r["name"].clone()).collect();
+    Ok(json!({ "database": app.kind(), "tables": out, "migrations": applied }))
+}
+
 /// The interface description: what the front end may call. Leaves with a system taken out.
 pub const INTERFACE: &str = "_server/interface.md";
 
@@ -861,10 +1030,11 @@ fn mentions(described: &str, path: &str) -> bool {
     described.match_indices(path).any(|(at, _)| !described[at + path.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || "/:_-.*".contains(c)))
 }
 
-/// The drafted back end of a system checked as a whole, writing nothing: each route reaches a function, each route
-/// is described in `interface.md`, the migrations apply in order to an empty database, and each table `forms.json`
-/// names is made by them. What is wrong, in plain sentences; empty when all is well.
-pub fn check(conn: &Connection) -> Result<Value, String> {
+/// The drafted back end of system `name` checked as a whole, writing nothing: each route reaches a function, each
+/// route is described in `interface.md`, the migrations apply in order to an empty database, and each table
+/// `forms.json` names is made by them. What is wrong, in plain sentences; empty when all is well. Migrations in
+/// the SQL of a database on a server are not tried here: the publish tries them on the database itself.
+pub fn check(conn: &Connection, name: &str) -> Result<Value, String> {
     use crate::site::Mode;
     let mut problems: Vec<String> = vec![];
     let routes = match crate::site::file(conn, Mode::Preview, ROUTES)? {
@@ -909,6 +1079,14 @@ pub fn check(conn: &Connection) -> Result<Value, String> {
             _ => problems.push(format!("{SETTINGS} 读不懂：要是一个 JSON 对象，比如 {{\"max_body_mb\": 100}}。")),
         }
     }
+    let database = kind(name);
+    if database != "SQLite" {
+        if crate::site::file(conn, Mode::Preview, FORMS)?.is_some() {
+            problems.push(format!("{FORMS}：后台的表单只能用在 SQLite 的数据上，这个系统的数据在 {database} 里，表单不会显示。"));
+        }
+        let note = format!("这个系统的数据在 {database} 里：迁移按 {database} 的写法写，这里没有试；发布时在那个数据库上做，做不成就不发布。");
+        return Ok(json!({ "ok": problems.is_empty(), "problems": problems, "routes": routes.len(), "database": database, "note": note }));
+    }
     // The migrations, drafted, in order, on an empty database: what a new copy of the system would make.
     let empty = Connection::open_in_memory().map_err(|e| e.to_string())?;
     empty.confine().map_err(|e| e.to_string())?;
@@ -934,6 +1112,151 @@ pub fn check(conn: &Connection) -> Result<Value, String> {
 
 /// How the back office shows the system's own tables.
 pub const FORMS: &str = "_server/forms.json";
+
+/// A run's hold on its system's own database (`sql(…)`): a connection of its own, taken at the run's first
+/// statement, in a transaction of its own until the run ends (`finish`). On a server database the runs of
+/// different people go on side by side, and the database's own locking decides between them.
+/// A trial (`dry`) works on the drafts' version of the data (`draft`) inside a savepoint, which a chain of trials
+/// keeps for the next run (`Draft`) and is undone with the rest.
+pub struct Own<'a> {
+    sys: &'a crate::System,
+    /// The function, as runs of it are told apart (`System::own_reads`).
+    func: &'a str,
+    dry: bool,
+    lent: Option<(std::sync::Arc<crate::owndb::Pool>, Box<dyn Driver>)>,
+    draft: Option<Draft>,
+    /// A trial has its savepoint.
+    began: bool,
+    wrote: bool,
+    /// Why what it wrote cannot be kept: the run ends as failed.
+    ended: Option<String>,
+    /// It read without the write lock and another run wrote before it came to write (`Ends::Stale`).
+    stale: bool,
+}
+
+impl<'a> Own<'a> {
+    /// `draft`: a chain of trials' copy, the one the run before this one wrote to.
+    pub fn new(sys: &'a crate::System, func: &'a str, dry: bool, draft: Option<Draft>) -> Own<'a> {
+        Own { sys, func, dry, lent: None, draft, began: false, wrote: false, ended: None, stale: false }
+    }
+
+    /// It wrote to its own database.
+    pub fn wrote(&self) -> bool {
+        self.wrote
+    }
+
+    /// It is to be run again from the start, with the write lock taken first: nothing it did can be kept.
+    pub fn stale(&self) -> bool {
+        self.stale
+    }
+
+    /// Why the run cannot keep what it wrote, when it cannot.
+    pub fn ended(&self) -> Option<&str> {
+        self.ended.as_deref()
+    }
+
+    /// The connection the run's statements go to, its transaction begun; `data`: the system's own database
+    /// (where the migrations are), as the run reads it.
+    fn conn(&mut self, data: &Connection, deadline: std::time::Instant) -> Result<&mut dyn Driver, Fail> {
+        if self.dry {
+            if self.draft.is_none() {
+                self.draft = Some(draft(&self.sys.home, &self.sys.name, data).map_err(Fail::run)?);
+            }
+            let app = self.draft.as_mut().expect("just made").conn();
+            if !self.began {
+                app.batch("SAVEPOINT hc_run").map_err(|e| Fail::run(e.said))?;
+                self.began = true;
+            }
+            return Ok(app);
+        }
+        if self.lent.is_none() {
+            let pool = self.sys.own_pool(data).map_err(Fail::run)?;
+            let mut app = pool.take().map_err(Fail::run)?;
+            // Waiting for the write lock is on the run's clock.
+            app.stop_at(Some(deadline));
+            let how = if self.sys.own_reads(self.func) { Begin::Read } else { Begin::Write };
+            if let Err(e) = app.begin(how) {
+                pool.give(app);
+                return Err(e);
+            }
+            self.lent = Some((pool, app));
+        }
+        Ok(&mut *self.lent.as_mut().expect("just taken").1)
+    }
+
+    /// One `sql(…)` of the script's: `args` as the script sent them (the statement, its values, what it wants back),
+    /// stopped at `deadline`.
+    pub fn sql(&mut self, data: &Connection, args: &str, deadline: std::time::Instant) -> Result<Value, String> {
+        if let Some(e) = &self.ended {
+            return Err(e.clone());
+        }
+        let a: Value = serde_json::from_str(args).map_err(|e| e.to_string())?;
+        let (text, want) = (a[0].as_str().unwrap_or_default(), a[2].as_str().unwrap_or("all"));
+        let (out, open) = match self.conn(data, deadline) {
+            Err(e) => (Err(e), true),
+            Ok(app) => {
+                app.stop_at(Some(deadline));
+                let out = if want == "many" { many(app, text, &a[1]) } else { sql(app, text, &a[1], Want::parse(want)) };
+                app.stop_at(None);
+                (out, app.in_transaction())
+            }
+        };
+        let out = match out {
+            Ok((v, wrote)) => {
+                self.wrote |= wrote;
+                Ok(v)
+            }
+            Err(Fail { said, ends: Ends::Statement }) => Err(said),
+            Err(Fail { said, ends }) => {
+                self.stale |= ends == Ends::Stale;
+                self.ended = Some(said.clone());
+                Err(said)
+            }
+        };
+        // The run's transaction is the run's: a statement that ended it (`INSERT OR ROLLBACK` on a conflict) ends
+        // the run, and nothing after it is written on its own.
+        if !open && self.ended.is_none() {
+            let ended = "这次运行的数据改动被一条语句整个撤回了（比如 OR ROLLBACK），这次运行不再写任何东西。".to_string();
+            self.ended = Some(ended.clone());
+            return Err(ended);
+        }
+        out
+    }
+
+    /// Ends the run's hold: what it wrote kept (`keep`, unless it cannot be: `ended`) or undone, the connection
+    /// given back. Whether something was kept; and a trial's version of the data, for the next run of a chain.
+    pub fn finish(mut self, keep: bool) -> (Result<bool, String>, Option<Draft>) {
+        let keep = keep && self.ended.is_none();
+        if let Some(mut d) = self.draft.take() {
+            let mut done = Ok(false);
+            if std::mem::take(&mut self.began) {
+                let app = d.conn();
+                let ended = if keep { app.batch("RELEASE SAVEPOINT hc_run") } else { app.batch("ROLLBACK TO SAVEPOINT hc_run").and_then(|()| app.batch("RELEASE SAVEPOINT hc_run")) };
+                done = ended.map(|()| false).map_err(|e| e.said);
+            }
+            return (done, Some(d));
+        }
+        let Some((pool, mut app)) = self.lent.take() else { return (Ok(false), None) };
+        // Committed whenever it is to be kept, wrote or not as far as is known here: on a server a statement may
+        // write where it seems only to read (a function called in a query).
+        let done = match keep {
+            true => app.commit().map(|()| self.wrote).map_err(|e| e.said),
+            false => Ok(false),
+        };
+        self.sys.own_learn(self.func, self.wrote || self.stale);
+        pool.give(app);
+        (done, None)
+    }
+}
+
+impl Drop for Own<'_> {
+    /// A hold not ended by `finish` keeps nothing, and gives its connection back.
+    fn drop(&mut self) {
+        if let Some((pool, app)) = self.lent.take() {
+            pool.give(app);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1016,24 +1339,62 @@ mod tests {
     #[test]
     fn sql_reads_and_writes_its_own_tables() {
         let dir = std::env::temp_dir().join(format!("hc-appdata-{}", std::process::id()));
-        let app = open(&dir, "s").unwrap();
-        app.execute_batch("CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT, price REAL)").unwrap();
-        let made = sql(&app, "INSERT INTO p(name, price) VALUES (?, ?)", &json!(["鼓", 12.5]), Want::Run).unwrap();
-        assert_eq!(made["changes"], 1);
-        let all = sql(&app, "SELECT * FROM p", &Value::Null, Want::All).unwrap();
-        assert_eq!(all[0]["name"], "鼓");
-        let one = sql(&app, "SELECT name FROM p WHERE id = ?", &json!([made["last_id"]]), Want::One).unwrap();
+        let raw = open(&dir, "s").unwrap();
+        raw.execute_batch("CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT, price REAL)").unwrap();
+        let mut app = crate::owndb::Sqlite::new(raw);
+        let app: &mut dyn Driver = &mut app;
+        let (made, wrote) = sql(app, "INSERT INTO p(name, price) VALUES (?, ?)", &json!(["鼓", 12.5]), Want::Run).unwrap();
+        assert_eq!((made["changes"].as_i64(), wrote), (Some(1), true));
+        let (all, wrote) = sql(app, "SELECT * FROM p", &Value::Null, Want::All).unwrap();
+        assert_eq!((all[0]["name"].as_str(), wrote), (Some("鼓"), false));
+        let one = sql(app, "SELECT name FROM p WHERE id = ?", &json!([made["last_id"]]), Want::One).unwrap().0;
         assert_eq!(one["name"], "鼓");
-        assert_eq!(sql(&app, "SELECT * FROM p WHERE id = 99", &Value::Null, Want::One).unwrap(), Value::Null);
+        assert_eq!(sql(app, "SELECT * FROM p WHERE id = 99", &Value::Null, Want::One).unwrap().0, Value::Null);
+        // Many rows in one call, the statement read once.
+        let (done, _) = many(app, "INSERT INTO p(name, price) VALUES (?, ?)", &json!([["a", 1], ["b", 2.5], ["c", null]])).unwrap();
+        assert_eq!(done["changes"], 3);
+        assert!(many(app, "INSERT INTO p(name) VALUES (?)", &json!([["ok"], "not a row"])).unwrap_err().said.starts_with("第 2 行"));
+        // All or none: a row the table refuses undoes the rows before it.
+        assert!(many(app, "INSERT INTO p(id, name) VALUES (?, ?)", &json!([[100, "x"], [1, "taken"]])).is_err());
+        assert_eq!(sql(app, "SELECT count(*) AS n FROM p WHERE id = 100", &Value::Null, Want::One).unwrap().0["n"], 0);
         // A read is a read, whatever the statement looks like.
-        assert!(read(&app, "WITH x AS (SELECT 1) DELETE FROM p", &Value::Null).is_err());
-        assert_eq!(read(&app, "SELECT count(*) AS n FROM p", &Value::Null).unwrap()[0]["n"], 1);
-        assert!(sql(&app, "INSERT INTO p(name) VALUES ('ok')", &Value::Null, Want::Run).is_ok(), "the connection writes again after a read");
+        assert!(read(app, "WITH x AS (SELECT 1) DELETE FROM p", &Value::Null).is_err());
+        assert_eq!(read(app, "SELECT count(*) AS n FROM p", &Value::Null).unwrap()[0]["n"], 4, "nothing of a refused sql.many is kept");
+        assert!(sql(app, "INSERT INTO p(name) VALUES ('ok')", &Value::Null, Want::Run).is_ok(), "the connection writes again after a read");
+        let _ = std::fs::remove_dir_all(&dir);
+        let raw = open(&dir, "s").unwrap();
         // Nothing reaches another file, whatever path the SQL takes: not even through a batch, as a migration runs.
         let other = dir.join("other.db");
-        assert!(app.execute_batch(&format!("ATTACH '{}' AS o", other.display())).is_err());
-        assert!(app.execute_batch("PRAGMA writable_schema = 1").is_err());
+        assert!(raw.execute_batch(&format!("ATTACH '{}' AS o", other.display())).is_err());
+        assert!(raw.execute_batch("PRAGMA writable_schema = 1").is_err());
         assert!(!other.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_run_that_read_without_the_lock_finds_out_when_it_comes_to_write_after_another() {
+        // SQLite refuses at once to let a transaction that read write after another wrote: the run must start over.
+        let dir = std::env::temp_dir().join(format!("hc-appdata-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let setup = open(&dir, "s").unwrap();
+        setup.execute_batch("CREATE TABLE c(n INTEGER); INSERT INTO c VALUES (0);").unwrap();
+        let (mut a, mut b) = (crate::owndb::Sqlite::new(open(&dir, "s").unwrap()), crate::owndb::Sqlite::new(open(&dir, "s").unwrap()));
+        a.stop_at(Some(std::time::Instant::now() + std::time::Duration::from_secs(2)));
+        a.begin(Begin::Read).unwrap();
+        assert_eq!(a.run("SELECT n FROM c", &[], Want::All).unwrap().0[0]["n"], 0);
+        b.begin(Begin::Write).unwrap();
+        b.run("UPDATE c SET n = n + 1", &[], Want::Run).unwrap();
+        b.commit().unwrap();
+        let started = std::time::Instant::now();
+        let e = a.run("UPDATE c SET n = 5", &[], Want::Run).unwrap_err();
+        assert_eq!(e.ends, Ends::Stale, "{e:?}");
+        assert!(started.elapsed() < std::time::Duration::from_millis(500), "refused without waiting");
+        a.rollback();
+        // Begun with the write lock, a run waits its turn instead, and never reads something old.
+        a.begin(Begin::Write).unwrap();
+        a.run("UPDATE c SET n = n + 1", &[], Want::Run).unwrap();
+        a.commit().unwrap();
+        assert_eq!(setup.query_row("SELECT n FROM c", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

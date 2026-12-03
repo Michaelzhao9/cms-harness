@@ -43,10 +43,15 @@ pub struct System {
     /// The site is in several languages, as the last page drawn found it: a kept page then depends on the
     /// languages a browser asks for (`pages::vary`).
     pub many_langs: AtomicBool,
-    /// Its own data (`appdata`): opened the first time something asks for it.
-    // ponytail: one connection behind a lock for the system's own data, reads included; give it readers like the
-    // system's database when its back end reads a lot at once.
+    /// Its own data (`appdata`) for the back office (its forms, a system taken out), when it is a SQLite file:
+    /// opened the first time something asks for it, one holder at a time.
     app: Mutex<Option<Connection>>,
+    /// Its own database for function runs (`appdata::Own`): connections, opened at the first run that asks, and the
+    /// count of writes (`cache::Cache::writes`) its migrations were last checked at.
+    own: Mutex<OwnState>,
+    /// The functions whose last run only read the system's own tables: on SQLite they begin without its one write
+    /// lock, side by side (`owndb::Begin::Read`). The rest take it first.
+    own_reads: Mutex<std::collections::HashSet<String>>,
     /// The routes of its back end as published (`appdata::routes`), as last read: what every request to the site
     /// asks (`routes`).
     live_routes: cache::Recent<Arc<Vec<crate::appdata::Route>>>,
@@ -60,45 +65,104 @@ pub struct System {
 }
 
 impl System {
-    /// Its own data (`appdata`), opened (and made) on first use, with every published migration it has not had yet
-    /// applied first (`conn`: this system's own database, where the migrations are files). Held for as long as the
-    /// guard lives: one at a time.
-    /// A publish applies the migrations it puts live itself, and is stopped by one that fails (`appdata::stage`);
-    /// what is found unapplied here came another way (a backup put back, a version switched), and one that fails
-    /// says so to whoever asked for the data, all of them undone.
+    /// Its own data (`appdata`) as a SQLite file, for the back office: opened (and made) on first use, with every
+    /// published migration it has not had yet applied first (`own_pool`; `conn`: this system's own database, where
+    /// the migrations are files). Held for as long as the guard lives: one at a time. A database on a server is not
+    /// reached this way, and the caller is told so.
     pub fn app(&self, conn: &Connection) -> Result<std::sync::MutexGuard<'_, Option<Connection>>, String> {
+        let Some(file) = crate::appdata::file(&self.home, &self.name) else {
+            return Err(crate::appdata::not_here(&self.name, "后台的表单（forms.json）和拿出去（take-out）只能用在 SQLite 的数据上"));
+        };
+        self.own_pool(conn)?;
         let mut held = self.app.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
-            *held = Some(crate::appdata::open(&self.home, &self.name)?);
-        }
-        if let Some(app) = held.as_ref() {
-            // Data it already holds is copied aside before its tables change.
-            crate::appdata::migrate(conn, app, || crate::appdata::backup(&self.home, &self.name, app))?;
+            *held = Some(crate::appdata::open_file(&file, &self.name)?);
         }
         Ok(held)
     }
 
-    /// Its own data's connection closed, and kept closed (nothing opens it again) until what this returns is
-    /// dropped: for whoever moves `app.db` from under it (a restore, a move). Taken after the system's writer, as
+    /// The connections to its own database that runs take (`appdata::Own`), opened on first use, with every
+    /// published migration it has not had yet applied first. They are checked again only once the system's
+    /// database has been written to since (a publish, a version switched) or the connections were closed (a
+    /// restore, a move).
+    /// A publish applies the migrations it puts live itself, and is stopped by one that fails (`appdata::stage`);
+    /// what is found unapplied here came another way (a backup put back, a version switched), and one that fails
+    /// says so to whoever asked for the data, all of them undone. Data it already holds is copied aside first.
+    pub fn own_pool(&self, conn: &Connection) -> Result<Arc<crate::owndb::Pool>, String> {
+        let mut own = self.own.lock().unwrap_or_else(|e| e.into_inner());
+        if own.closed {
+            return Err(format!("系统“{}”自己的数据正在被换下来（恢复备份、搬动），这次没有动它：稍后再试。", self.name));
+        }
+        let pool = match &own.pool {
+            Some(p) => p.clone(),
+            None => {
+                let (home, name) = (self.home.clone(), self.name.clone());
+                let p = Arc::new(crate::owndb::Pool::new(move || crate::appdata::connect(&home, &name)));
+                own.pool = Some(p.clone());
+                p
+            }
+        };
+        let writes = self.cache.writes();
+        if own.checked != Some(writes) {
+            let mut app = pool.take()?;
+            let done = crate::appdata::migrate(conn, &mut *app, || crate::appdata::backup(&self.home, &self.name));
+            pool.give(app);
+            done?;
+            own.checked = Some(writes);
+        }
+        Ok(pool)
+    }
+
+    /// Whether the last run of function `func` only read the system's own tables.
+    pub fn own_reads(&self, func: &str) -> bool {
+        self.own_reads.lock().unwrap_or_else(|e| e.into_inner()).contains(func)
+    }
+
+    /// What a run of function `func` did to the system's own tables: whether it wrote (or would have).
+    pub fn own_learn(&self, func: &str, wrote: bool) {
+        let mut reads = self.own_reads.lock().unwrap_or_else(|e| e.into_inner());
+        match wrote {
+            true => drop(reads.remove(func)),
+            // Function files are few; past this many something is off, and what was learnt is learnt again.
+            false if reads.len() >= 10_000 => reads.clear(),
+            false => drop(reads.insert(func.to_string())),
+        }
+    }
+
+    /// Its own data's connections closed, and kept closed (nothing opens them again) until what this returns is
+    /// dropped: for whoever moves `app.db` from under them (a restore, a move). Taken after the system's writer, as
     /// everywhere; one held by a run that waits for that writer is not waited for long: the caller is told to try
     /// again instead.
-    pub fn close_app(&self) -> Result<MutexGuard<'_, Option<Connection>>, String> {
+    pub fn close_app(&self) -> Result<Closed<'_>, String> {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        loop {
+        let busy = || format!("系统“{}”自己的数据（app.db）一直有运行在用，这次没有动它：稍后再试。", self.name);
+        let held = loop {
             match self.app.try_lock() {
                 Ok(mut held) => {
                     held.take();
-                    return Ok(held);
+                    break held;
                 }
                 Err(std::sync::TryLockError::Poisoned(e)) => {
                     let mut held = e.into_inner();
                     held.take();
-                    return Ok(held);
+                    break held;
                 }
                 Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(20)),
-                Err(std::sync::TryLockError::WouldBlock) => return Err(format!("系统“{}”自己的数据（app.db）一直有运行在用，这次没有动它：稍后再试。", self.name)),
+                Err(std::sync::TryLockError::WouldBlock) => return Err(busy()),
             }
+        };
+        // The runs' connections: none is lent from here on, and those lent are waited for.
+        let pool = {
+            let mut own = self.own.lock().unwrap_or_else(|e| e.into_inner());
+            own.closed = true;
+            own.checked = None;
+            own.pool.take()
+        };
+        let closed = Closed { _app: held, own: &self.own };
+        if pool.is_some_and(|p| !p.wait_idle(until)) {
+            return Err(busy());
         }
+        Ok(closed)
     }
 
     /// The system `name` over `conn`, with its files under `dir`, in the environment whose data folder is `home`.
@@ -124,6 +188,8 @@ impl System {
             service_waits: Default::default(),
             many_langs: Default::default(),
             app: Mutex::new(None),
+            own: Mutex::default(),
+            own_reads: Mutex::default(),
             live_routes: Default::default(),
             seen_routes: Mutex::new(None),
             asked: Mutex::default(),
@@ -232,6 +298,27 @@ impl System {
             }
             pool = self.readers.back.wait(pool).unwrap_or_else(|e| e.into_inner());
         }
+    }
+}
+
+/// What a system keeps of its own database's connections for runs (`System::own_pool`).
+#[derive(Default)]
+struct OwnState {
+    pool: Option<Arc<crate::owndb::Pool>>,
+    checked: Option<u64>,
+    /// Closed for whoever moves the data from under them (`System::close_app`).
+    closed: bool,
+}
+
+/// A system's own data closed while this is held (`System::close_app`).
+pub struct Closed<'a> {
+    _app: MutexGuard<'a, Option<Connection>>,
+    own: &'a Mutex<OwnState>,
+}
+
+impl Drop for Closed<'_> {
+    fn drop(&mut self) {
+        self.own.lock().unwrap_or_else(|e| e.into_inner()).closed = false;
     }
 }
 

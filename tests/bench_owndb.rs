@@ -3,8 +3,9 @@
 //!
 //!   cargo test --release --test bench_owndb -- --ignored --nocapture
 //!
-//! A system's own database is `app.db` unless `HC_BENCH_DB` names another (`postgres://…`, `mysql://…`): then the
-//! same routes run against that server, its tables made fresh by the migration.
+//! A system's own database is `app.db` unless `HC_SYSTEM_DB_SITE` names another (`postgres://…`, `mysql://…`): then
+//! the same routes run against that server, on tables the migration makes. Name an empty database: the tables
+//! must not be there yet.
 mod common;
 use axum::http::{header, Request, StatusCode};
 use common::*;
@@ -33,10 +34,20 @@ async fn timed(app: &cms_harness::Shared, label: &str, path: &str, n: usize) {
 }
 
 /// The migration that makes the tables: a hundred items to count, and the movements a count notes.
-const TABLES: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL, qty INTEGER NOT NULL);
+const SQLITE: &str = "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL, qty INTEGER NOT NULL);
 CREATE TABLE movements(id INTEGER PRIMARY KEY, item INTEGER NOT NULL, qty INTEGER NOT NULL, note TEXT);
 CREATE TABLE notes(id INTEGER PRIMARY KEY, text TEXT NOT NULL, n INTEGER);
 INSERT INTO items(name, qty) WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 100) SELECT 'item ' || i, 100 FROM c;";
+
+/// The same, in Postgres's and MySQL's words.
+const POSTGRES: &str = "CREATE TABLE items(id SERIAL PRIMARY KEY, name TEXT NOT NULL, qty INTEGER NOT NULL);
+CREATE TABLE movements(id SERIAL PRIMARY KEY, item INTEGER NOT NULL, qty INTEGER NOT NULL, note TEXT);
+CREATE TABLE notes(id SERIAL PRIMARY KEY, text TEXT NOT NULL, n INTEGER);
+INSERT INTO items(name, qty) SELECT 'item ' || i, 100 FROM generate_series(1, 100) i;";
+const MYSQL: &str = "CREATE TABLE items(id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(50) NOT NULL, qty INT NOT NULL);
+CREATE TABLE movements(id INT AUTO_INCREMENT PRIMARY KEY, item INT NOT NULL, qty INT NOT NULL, note TEXT);
+CREATE TABLE notes(id INT AUTO_INCREMENT PRIMARY KEY, text TEXT NOT NULL, n INT);
+INSERT INTO items(name, qty) SELECT concat('item ', a.i * 10 + b.i + 1), 100 FROM (SELECT 0 i UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) a, (SELECT 0 i UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) b ORDER BY a.i, b.i;";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "a measurement, run by hand in release mode"]
@@ -65,7 +76,12 @@ async fn how_fast_a_back_end_works_on_its_own_tables() {
     for (name, content) in fns {
         ok(&app, &who, "write_site_file", json!({ "path": format!("_server/_fn/{name}.js"), "content": content, "note": "bench" }));
     }
-    ok(&app, &who, "write_site_file", json!({ "path": "_server/migrations/001-bench.sql", "content": TABLES, "note": "bench" }));
+    let tables = match cms_harness::appdata::kind("site") {
+        "Postgres" => POSTGRES,
+        "MySQL" => MYSQL,
+        _ => SQLITE,
+    };
+    ok(&app, &who, "write_site_file", json!({ "path": "_server/migrations/001-bench.sql", "content": tables, "note": "bench" }));
     // 500 statements one by one are more data calls than a run makes unless its system says (`appdata::run_limits`).
     ok(&app, &who, "write_site_file", json!({ "path": "_server/server.json", "content": r#"{"run": {"calls": 100000, "time_ms": 30000}}"#, "note": "bench" }));
     let routes: Vec<_> = fns.iter().map(|(name, _)| json!({ "method": "GET", "path": format!("/api/{name}"), "fn": name })).collect();
@@ -85,6 +101,9 @@ async fn how_fast_a_back_end_works_on_its_own_tables() {
     }
     timed(&app, "own tables: 100 selects in one run", "/api/reads?n={n}", 640).await;
     timed(&app, "own tables: stock count of 60 lines", "/api/count?n={n}", 128).await;
+    // Every count ran on what the one before it kept: none of the 128 was lost.
+    let counted = ok(&app, &who, "app_data", json!({ "sql": "SELECT min(qty) AS low, max(qty) AS high FROM items WHERE id <= 60" }));
+    assert_eq!(counted, json!([{ "low": 228, "high": 228 }]), "no count is lost");
     timed(&app, "collections: one record", "/api/cone?n={n}", 640).await;
     timed(&app, "collections: 500 records at once", "/api/cmany?n={n}", 64).await;
     timed(&app, "collections: 100 records read one by one", "/api/creads?n={n}", 640).await;

@@ -375,6 +375,11 @@ impl Statement<'_> {
         self.inner.column_count()
     }
 
+    /// Whether it only reads: SQLite's own word, whatever the text looks like (`WITH … DELETE` writes).
+    pub fn readonly(&self) -> bool {
+        self.inner.readonly()
+    }
+
     pub fn execute<P: Params>(&mut self, params: P) -> Result<usize> {
         self.clock.begin()?;
         self.inner.execute(bind(params)).map_err(wrap)
@@ -508,6 +513,11 @@ impl Connection {
 
     pub fn open_in_memory() -> Result<Connection> {
         rusqlite::Connection::open_in_memory().map(Connection::new).map_err(wrap)
+    }
+
+    /// The `rowid` of the row this connection last inserted.
+    pub fn last_insert_rowid(&self) -> i64 {
+        self.inner.last_insert_rowid()
     }
 
     /// How many statements this connection has begun: what a page or a request costs.
