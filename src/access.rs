@@ -184,7 +184,7 @@ fn throttle(conn: &Connection, who: &Submitter) -> Result<(String, String), Stri
 }
 
 /// Rich text from the site is cleaned, and keeps no images.
-pub(crate) fn clean(def: &CollectionDef, mut doc: Value) -> Value {
+pub fn clean(def: &CollectionDef, mut doc: Value) -> Value {
     for f in def.fields.iter().filter(|f| f.kind == FieldType::Richtext) {
         if let Some(html) = doc.get(&f.name).and_then(Value::as_str) {
             let clean = ammonia::Builder::default().rm_tags(["img"]).clean(html).to_string();
@@ -222,7 +222,7 @@ pub(crate) fn history(conn: &Connection, def: &CollectionDef, actor: &str, id: i
 /// before it were already written (its unique values differ from theirs too): one statement for each unique field
 /// and each relation field, whatever the number of records. The first record refused, by its place in `docs`, and
 /// why; the error is a failure to look.
-pub(crate) fn check_new(conn: &Connection, def: &CollectionDef, docs: &[Value]) -> Result<Option<(usize, String)>, String> {
+pub fn check_new(conn: &Connection, def: &CollectionDef, docs: &[Value]) -> Result<Option<(usize, String)>, String> {
     let mut why: Vec<Option<String>> = vec![None; docs.len()];
     for f in def.fields.iter().filter(|f| f.unique) {
         let values: Vec<_> = docs.iter().map(|d| d.get(&f.name).and_then(crate::query::to_sql)).collect();
@@ -266,7 +266,7 @@ pub(crate) fn check_new(conn: &Connection, def: &CollectionDef, docs: &[Value]) 
 /// of `docs`.
 /// `submitted`: someone on the site added them (the admin's "N new" counts these), not the environment's own work.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn insert_live(conn: &Connection, def: &CollectionDef, docs: &[Value], owner: Option<i64>, submitted: bool, actor: &str, note: &str) -> Result<Vec<i64>, String> {
+pub fn insert_live(conn: &Connection, def: &CollectionDef, docs: &[Value], owner: Option<i64>, submitted: bool, actor: &str, note: &str) -> Result<Vec<i64>, String> {
     use crate::db::Value as Sql;
     if docs.is_empty() {
         return Ok(vec![]);
@@ -393,7 +393,7 @@ pub fn update(conn: &Connection, collection: &str, id: i64, data: &Value, who: &
 /// alone, so publishing it does not undo this; a field the draft itself changed keeps the admin's value: it is
 /// theirs to publish, and the review shows it against what is live now.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_live(
+pub fn write_live(
     conn: &Connection, def: &CollectionDef, id: i64, text: &str, draft: Option<&str>, sent: &Value, doc: &Value, expect: Option<i64>, actor: &str, note: &str,
 ) -> Result<(), Refused> {
     let invalid = |e: String| (Refusal::Invalid, e);
@@ -446,7 +446,7 @@ pub fn delete(conn: &Connection, collection: &str, id: i64, who: &Submitter) -> 
 /// something live links to it (either would be left pointing at nothing, and publishing checks both). What the
 /// admin had waiting for it goes too, so publishing does not bring it back; history keeps what it was, so the admin
 /// can.
-pub(crate) fn remove_live(conn: &Connection, def: &CollectionDef, id: i64, text: &str, actor: &str, note: &str) -> Result<(), Refused> {
+pub fn remove_live(conn: &Connection, def: &CollectionDef, id: i64, text: &str, actor: &str, note: &str) -> Result<(), Refused> {
     if pointed_at(conn, &def.name, id).map_err(broken)? {
         return Err((Refusal::Conflict, "还有别的内容用到这一条，不能删除。".into()));
     }
