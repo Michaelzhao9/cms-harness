@@ -57,9 +57,12 @@ fn create(conn: &cms_harness::db::Connection, sys: &cms_harness::System, def: &s
             })
             .collect();
         assert!(access::check_new(conn, def, &docs).unwrap().is_none());
-        let many = conn.savepoint("hc_fn_many").unwrap();
+        // A list gets a savepoint of its own; one record does not.
+        let many = (data.len() > 1).then(|| conn.savepoint("hc_fn_many").unwrap());
         let ids = access::insert_live(conn, def, &docs, None, true, "bench", "函数写入").unwrap();
-        many.release().unwrap();
+        if let Some(m) = many {
+            m.release().unwrap();
+        }
         ids
     })
 }
@@ -171,10 +174,27 @@ fn what_writing_records_costs() {
         let ids: Vec<i64> = sys.conn().prepare("SELECT id FROM records WHERE collection = ?1 AND published IS NOT NULL ORDER BY id DESC LIMIT 3000").unwrap().query_map([name], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         let sent = |i: usize| if name == "rich" { json!({ "body": format!("<p>changed {i}</p>") }) } else { json!({ "body": format!("changed {i}") }) };
         line(&format!("{name}: db.update of 200, one by one"), || runs(&app, 10, |c, r| for (k, id) in ids[r * 200..(r + 1) * 200].iter().enumerate() { update(c, &sys, &d, *id, &sent(k)) }), 200, Some(fupd));
-        line(&format!("{name}: db.delete of 200, one by one"), || runs(&app, 5, |c, r| for id in &ids[2000 + r * 200..2000 + (r + 1) * 200] { delete(c, &d, *id) }), 200, Some(fdel));
+        let total: i64 = sys.conn().query_row("SELECT count(*) FROM records", [], |r| r.get(0)).unwrap();
+        line(&format!("{name}: db.delete of 200, one by one (of {total})"), || runs(&app, 5, |c, r| for id in &ids[2000 + r * 200..2000 + (r + 1) * 200] { delete(c, &d, *id) }), 200, Some(fdel));
     }
+    // The second floor: the records table itself, its indexes but none of its triggers, by one kept statement a row.
+    let triggers: Vec<String> = sys.conn().prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'records'").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    for t in &triggers {
+        sys.conn().execute_batch(&format!("DROP TRIGGER {t}")).unwrap();
+    }
+    let text = doc("posts", 1, 0).to_string();
+    let bare = |c: &cms_harness::db::Connection, n: usize| {
+        let mut s = c.prepare("INSERT INTO records(published, slug, collection, submitted_at) VALUES (?1, 'b' || last_insert_rowid(), 'bare', datetime('now'))").unwrap();
+        for _ in 0..n {
+            s.execute([&text]).unwrap();
+        }
+    };
+    println!();
+    line("records table alone (no triggers), 1 a run", || runs(&app, 2000, |c, _| bare(c, 1)), 1, Some(f1));
+    line("records table alone (no triggers), 500 a run", || runs(&app, 10, |c, _| bare(c, 500)), 500, Some(f500));
+    line("records table alone (no triggers), 10,000 a run", || runs(&app, 2, |c, _| bare(c, 10_000)), 10_000, Some(f10k));
     let total: i64 = sys.conn().query_row("SELECT count(*) FROM records", [], |r| r.get(0)).unwrap();
-    println!("\n(records in the database at the end: {total})");
+    println!("\n(records in the database at the end: {total}; triggers on records dropped for the last lines: {})", triggers.join(", "));
 }
 
 /// One of the writes above over and over for `HC_PROFILE_SECS` seconds, for a profiler to watch:
