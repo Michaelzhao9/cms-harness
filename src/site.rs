@@ -963,11 +963,12 @@ impl Kept {
     }
 
     /// Forgets every template that is not, to the letter, what the site has now: asked of this render's own
-    /// connection, so of the very state the page is drawn from. What a publish changed is read and compiled
-    /// again; what it left alone is not. (A file read here that the page turns out not to use still counts among
-    /// what the page depends on: too much, never too little.)
-    fn refresh(&mut self) {
-        let same = |name: &str, source: &str| FALLBACKS.iter().any(|(n, _)| *n == name) || matches!(self.asker.ask(Ask::File(name.to_string())), Ok(Answer::File(Some(now))) if now == source);
+    /// connection, so of the very state the page is drawn from, before the render starts (on the connection's
+    /// own thread, not once a template through the render's channel). What a publish changed is read and
+    /// compiled again; what it left alone is not. (A file read here that the page turns out not to use still
+    /// counts among what the page depends on: too much, never too little.)
+    fn refresh(&mut self, server: &mut Server) {
+        let mut same = |name: &str, source: &str| FALLBACKS.iter().any(|(n, _)| *n == name) || matches!(server.answer(Ask::File(name.to_string())), Ok(Answer::File(Some(now))) if now == source);
         let stale: Vec<String> = self.env.templates().filter(|(name, t)| !same(name, t.source())).map(|(name, _)| name.to_string()).collect();
         for name in stale {
             self.env.remove_template(&name);
@@ -979,14 +980,13 @@ impl Kept {
 /// an environment kept from its last render when there is one (`Kept`), so its templates are compiled once for
 /// each version of them, not for each visitor. A preview builds its own every time: what it loads carries the
 /// marks of that one render.
-fn render_thread(to: mpsc::Sender<Line>, mode: Mode, page: &str, ctx: Value) -> Result<(String, bool), String> {
-    let mut kept = (mode == Mode::Live).then(|| Kept::take(page)).flatten().unwrap_or_else(|| {
+fn render_thread(to: mpsc::Sender<Line>, mode: Mode, page: &str, ctx: Value, kept: Option<Kept>) -> Result<(String, bool), String> {
+    let kept = kept.unwrap_or_else(|| {
         let (asker, last) = (Asker::default(), LastRead::default());
         Kept { env: environment(asker.clone(), last.clone(), mode), asker, last }
     });
     kept.asker.point(Some(to));
     *kept.last.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    kept.refresh();
     let html = draw(&kept, page, ctx);
     // The connection thread answers until nothing can ask it any more.
     kept.asker.point(None);
@@ -1210,11 +1210,15 @@ pub fn render(conn: &Connection, uploads: &std::path::Path, mode: Mode, page: &s
     let mut server = Server { conn, uploads, mode, page: page.to_string(), order: None, files_changed: vec![], asks: 0, viewer, member, deps: Default::default(),
         lang: serde_json::from_value(ctx["_site_lang"].clone()).ok(), canvas: None, canvas_live: None,
         own: ctx["route"]["id"].as_i64().map_or(Value::Null, |id| record_layout(conn, mode, id)) };
+    let kept = (mode == Mode::Live).then(|| Kept::take(page)).flatten().map(|mut kept| {
+        kept.refresh(&mut server);
+        kept
+    });
     let (tx, rx) = mpsc::channel::<Line>();
     // minijinja functions must be 'static, so they cannot borrow the connection: the render runs on a scoped
     // thread and asks this one, which answers until the render drops its end of the channel.
     let (html, read_query) = std::thread::scope(|s| {
-        let render = s.spawn(move || render_thread(tx, mode, page, ctx));
+        let render = s.spawn(move || render_thread(tx, mode, page, ctx, kept));
         for (ask, reply) in rx {
             let _ = reply.send(server.answer(ask));
         }
