@@ -353,6 +353,8 @@ async fn the_admin_preview_serves_drafts_with_module_scripts_and_absolute_assets
     let hash = base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(inner.as_bytes()));
     let policy = csp(&h);
     assert!(policy.starts_with("sandbox allow-scripts allow-forms allow-popups; default-src 'self';") && policy.contains(&format!("'sha256-{hash}'")), "{policy}");
+    // Safari matches nothing to 'self' for what a script in a sandboxed frame asks: the server is named besides.
+    assert!(policy.ends_with(&format!("; connect-src 'self' {0} ws{1}", app.origin, app.origin.strip_prefix("http").unwrap())), "{policy}");
     assert_eq!(h[header::CACHE_CONTROL], "no-store");
     // An opaque-origin frame loads module scripts, fetches and fonts in CORS mode.
     assert_eq!(h[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");

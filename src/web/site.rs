@@ -123,6 +123,27 @@ const SEEN: &str = "/_hc/asked";
 /// The page's absolute paths are rewritten to stay under this prefix, so its stylesheets, scripts, module imports,
 /// images and links load the drafts too.
 pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
+    let here = req.extensions().get::<Address>().map_or_else(|| app.origin.clone(), |a| a.here.clone());
+    reaches_itself(drafts(app, req).await, &here)
+}
+
+/// A page of the preview may ask its own server: the frame is sandboxed, so its origin is opaque, and Safari then
+/// matches no address to `'self'` for what a script asks (`fetch`, `XMLHttpRequest`, `EventSource`, a socket),
+/// while Chrome and Firefox go by the page's address. Every request of the page was refused there before it left
+/// the browser. The server the preview is on is therefore named in the policy as well, by its address.
+fn reaches_itself(mut resp: Response, here: &str) -> Response {
+    let policy = resp.headers().get(header::CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()).filter(|p| p.starts_with("sandbox ")).map(str::to_string);
+    if let Some(policy) = policy {
+        // A socket is at the same host under `ws`: `http` → `ws`, `https` → `wss`.
+        let named = format!("{policy}; connect-src 'self' {here} ws{}", here.strip_prefix("http").unwrap_or_default());
+        if let Ok(v) = axum::http::HeaderValue::from_str(&named) {
+            resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, v);
+        }
+    }
+    resp
+}
+
+async fn drafts(app: Shared, req: Request) -> Response {
     let rest = req.uri().path().strip_prefix("/_hc/preview/").unwrap_or_default().to_string();
     let Some((token, path)) = rest.split_once('/').map(|(t, p)| (t.to_string(), format!("/{p}"))) else {
         // Without the slash the frame's relative links would resolve one level up.
