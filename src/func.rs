@@ -1415,12 +1415,14 @@ pub fn load(conn: &Connection, mode: Mode, name: &str, source: &str) -> Result<A
     Ok(Arc::new(Loaded { name: name.to_string(), main, modules, time, calls }))
 }
 
-/// The live functions of one system as `live` last loaded them, by address; and the largest request body its
-/// functions take (`appdata::max_body`) as last read.
+/// The live functions of one system as `live` last loaded them, by address; the largest request body its
+/// functions take (`appdata::max_body`) as last read; and how many of its runs hold one of the server's threads now
+/// (`calls::run_live`).
 #[derive(Default)]
 pub struct Kept {
     found: std::sync::Mutex<std::collections::HashMap<(String, bool), Found>>,
     pub max_body: crate::cache::Recent<usize>,
+    pub running: AtomicUsize,
 }
 
 /// What an address was found to be: the counters it was read under (`epochs`, keys and their sum), and the

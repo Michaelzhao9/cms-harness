@@ -153,3 +153,83 @@ async fn a_script_at_the_bottom_of_its_stack_is_still_answered() {
     assert_eq!(run(&app, "/_fn/deep")["body"], want, "on the test's own thread");
     assert_eq!(get(&app, "/_fn/deep", None).await.2, want, "a request's");
 }
+
+/// One request of `app`, from `client` (an address of its own): its status and how long it took.
+async fn timed_get(app: &Shared, path: &str, client: u32) -> (u16, std::time::Duration) {
+    use tower::ServiceExt;
+    let peer = std::net::SocketAddr::from(([10, (client >> 16) as u8, (client >> 8) as u8, client as u8], 4000));
+    let req = axum::http::Request::get(path).header(axum::http::header::HOST, "example.com").extension(axum::extract::ConnectInfo(peer));
+    let started = std::time::Instant::now();
+    let resp = cms_harness::api::router(app.clone()).oneshot(req.body(axum::body::Body::empty()).unwrap()).await.unwrap();
+    let status = resp.status().as_u16();
+    let _ = axum::body::to_bytes(resp.into_body(), usize::MAX).await;
+    (status, started.elapsed())
+}
+
+/// What a system's own code does to it is its own affair, but no other system waits for it. System `b` runs a
+/// function that keeps its writer for seconds in steps the engine cannot cut short, while more requests for `b`
+/// than the server has threads to wait with come in; the site's page and function answer as quickly as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_system_stuck_in_its_own_code_holds_up_no_other_system() {
+    let app = app_at("https://example.com");
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "create_system", json!({"name": "b", "title": "B", "note": "x"}));
+    ok(&app, &builder(), "create_collection", json!({"system": "b", "name": "notes", "title": "留言", "read": "public", "note": "x",
+        "fields": [{"name": "text", "title": "内容", "type": "text"}]}));
+    ok(&app, &builder(), "set_end", json!({"system": "b", "name": "bend", "title": "B 端", "note": "x"}));
+    for (path, content) in [
+        // Its own time is the system's to give: here a minute, so nothing but the loop's own end stops it.
+        ("_server/server.json", r#"{"run": {"time_ms": 60000}}"#),
+        ("bend/_fn/stuck.js", "export default () => { db.create('notes', { text: 'x' }); const a = (1n << 60000n) - 1n; const t = Date.now(); while (Date.now() - t < 5000) a.toString(); return 1; }"),
+        ("bend/_fn/add.js", "export default () => db.create('notes', { text: 'y' })"),
+    ] {
+        ok(&app, &builder(), "write_site_file", json!({"system": "b", "path": path, "content": content, "note": "x"}));
+    }
+    ok(&app, &builder(), "write_site_file", json!({"path": "index.html", "content": "<h1>网站首页</h1>", "note": "x"}));
+    ok(&app, &builder(), "write_site_file", json!({"path": "_fn/hello.js", "content": "export default () => 'hi'", "note": "x"}));
+    for sys in ["site", "b"] {
+        ok(&app, &builder(), "publish", json!({"system": sys, "note": "发布"}));
+    }
+    // Each known for what it does: `add` writes, so its calls wait for b's writer.
+    assert_eq!(timed_get(&app, "/bend/_fn/add", 1).await.0, 200);
+    let mut before = std::time::Duration::ZERO;
+    for path in ["/", "/_fn/hello", "/", "/_fn/hello"] {
+        let (status, took) = timed_get(&app, path, 2).await;
+        assert_eq!(status, 200, "{path}");
+        before = before.max(took);
+    }
+
+    let stuck = tokio::spawn({
+        let app = app.clone();
+        async move { timed_get(&app, "/bend/_fn/stuck", 3).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // More callers of b, each from an address of its own, than the server has threads to wait with (512).
+    let waiting: Vec<_> = (0..600)
+        .map(|i| {
+            let app = app.clone();
+            tokio::spawn(async move { timed_get(&app, "/bend/_fn/add", 1000 + i).await })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // Each look from an address of its own, as the site's visitors come: one address asking this often is refused
+    // by the shield, which is not what this measures.
+    let (mut page, mut func, mut client, started) = (std::time::Duration::ZERO, std::time::Duration::ZERO, 100_000, std::time::Instant::now());
+    while started.elapsed() < std::time::Duration::from_secs(3) {
+        client += 2;
+        let (s1, p) = timed_get(&app, "/", client).await;
+        let (s2, f) = timed_get(&app, "/_fn/hello", client + 1).await;
+        assert_eq!((s1, s2), (200, 200));
+        (page, func) = (page.max(p), func.max(f));
+    }
+    let (status, held) = stuck.await.unwrap();
+    let mut answered = std::collections::BTreeMap::new();
+    for w in waiting {
+        *answered.entry(w.await.unwrap().0).or_insert(0) += 1;
+    }
+    println!("site before: {before:?}; while b was stuck ({held:?}, {status}): page {page:?}, function {func:?}; b's callers: {answered:?}");
+    assert!(held > std::time::Duration::from_secs(4), "b was stuck for the whole time: {held:?}");
+    assert!(page < std::time::Duration::from_secs(1) && func < std::time::Duration::from_secs(1), "the site answered at once: page {page:?}, function {func:?}");
+    // b's callers past its share of the threads were told at once that it is busy; the others waited their turn.
+    assert!(answered.keys().all(|s| [200, 503].contains(s)) && answered.get(&503) > Some(&0), "{answered:?}");
+}

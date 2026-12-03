@@ -159,8 +159,13 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
     // stopped there, having written nothing, and run again at the writer.
     let known = app.fn_writes.lock().unwrap_or_else(|e| e.into_inner()).contains(&call.path);
     if !known {
+        let Some(room) = Room::take(&app) else { return said(503, BUSY) };
         let (a, c, w) = (app.clone(), call.clone(), who.clone());
-        match tokio::task::spawn_blocking(move || on_reader(&a, &c, &w, false)).await {
+        let ran = move || {
+            let _room = room;
+            on_reader(&a, &c, &w, false)
+        };
+        match tokio::task::spawn_blocking(ran).await {
             Ok(Some(resp)) => return resp,
             Ok(None) => {}
             Err(e) => return failed(e),
@@ -169,8 +174,9 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
     // One run at the writer for each client address at a time: the others from that address wait here, holding
     // nothing, so one client cannot fill the line at the one writer and keep everyone else's writes waiting.
     let turn = Turn::take(&app, &call.ip).await;
+    let Some(room) = Room::take(&app) else { return said(503, BUSY) };
     tokio::task::spawn_blocking(move || {
-        let _turn = turn;
+        let (_turn, _room) = (turn, room);
         let ran = {
             let conn = app.conn();
             let to_run = who.ready(&conn, call.clone());
@@ -222,6 +228,33 @@ fn on_reader(app: &System, call: &Call, who: &Who, at_once: bool) -> Option<Said
             None
         }
         _ => Some(said(500, func::FAILED)),
+    }
+}
+
+/// What a call is answered when its system holds its share of the server's threads already (`Room`).
+const BUSY: &str = "这个系统现在太忙，请稍后再试。";
+
+/// The most of the server's threads for waiting (tokio's blocking pool: 512, as `main` makes the runtime) one
+/// system's function runs may hold at once, waiting for its connection or running. Past that its calls are
+/// answered at once (`BUSY`), never queued: a system whose writer is held for long (its own code, slow on purpose
+/// or not) would otherwise take every thread with its waiting callers, and every other system's requests would
+/// wait behind them. A quarter: generous for one system, and three stuck at once still leave the others room.
+const SHARE: usize = 512 / 4;
+
+/// One of the server's threads, held by one of a system's function runs (`SHARE`); given back when dropped.
+struct Room(Arc<System>);
+
+impl Room {
+    fn take(sys: &Arc<System>) -> Option<Room> {
+        let held = sys.fns.running.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let room = Room(sys.clone());
+        (held < SHARE).then_some(room)
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.0.fns.running.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
