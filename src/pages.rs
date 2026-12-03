@@ -149,6 +149,15 @@ pub(crate) fn kept_for(key: &str, bare: impl FnOnce() -> String, asked: bool, fi
     find(key).or_else(|| asked.then(|| find(&bare()).filter(|e| e.any_query)).flatten())
 }
 
+/// `login` or `signup` at the account pages' addresses: pages that read the query themselves, for whether they are
+/// there at all and where they lead after (`next`).
+fn account_address(rel: &str) -> Option<&str> {
+    match rel.trim_end_matches('/').split('/').collect::<Vec<_>>().as_slice() {
+        ["account", which @ ("login" | "signup")] => Some(which),
+        _ => None,
+    }
+}
+
 /// Which site files a path may name, in order.
 pub(crate) fn candidates(rel: &str) -> Vec<String> {
     let last = rel.rsplit('/').next().unwrap_or_default();
@@ -301,10 +310,10 @@ impl Visit<'_> {
             _ => {}
         }
         let parts: Vec<&str> = rel.trim_end_matches('/').split('/').collect();
-        if let ["account", which @ ("login" | "signup")] = parts.as_slice() {
+        if let Some(which) = account_address(rel) {
             let preview = self.mode == Mode::Preview;
             let signup = crate::ends::signup_at(self.conn, self.query.iter().find(|(k, _)| k == "next").map_or("", |(_, v)| v.as_str()), preview);
-            if !crate::members::login_enabled(self.conn, preview) || (*which == "signup" && !signup) {
+            if !crate::members::login_enabled(self.conn, preview) || (which == "signup" && !signup) {
                 return Ok(self.not_found());
             }
             let next = self.query.iter().find(|(k, _)| k == "next").map(|(_, v)| safe_next(v)).unwrap_or_default();
@@ -493,8 +502,6 @@ impl Visit<'_> {
     fn drawn(&self, template: &str, extra: Value, status: StatusCode, keep: bool) -> Response {
         let query: serde_json::Map<String, Value> = self.query.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
         let extra_id = extra["route"]["id"].as_i64();
-        // The account pages are given the query's `next`: what they show depends on the query, whatever their template reads.
-        let passes_query = extra.get("next").is_some();
         let mut ctx = json!({
             "site": { "name": self.app.name(self.conn, self.mode == Mode::Preview), "origin": self.app.origin },
             "request": { "path": self.path, "query": query },
@@ -620,8 +627,10 @@ impl Visit<'_> {
             inline.hashes.sort();
             inline.hashes.dedup();
         }
-        // A page that read no query (`site::QUERY`) is kept once, under its address without one, for every query.
-        let any_query = !passes_query && !rendered.deps.contains(site::QUERY);
+        // A page that read no query (`site::QUERY`) is kept once, under its address without one, for every query;
+        // not an account page, which reads it itself.
+        let rest = self.site.borrow().as_ref().map_or_else(|| self.path.trim_start_matches('/').to_string(), |s| s.rest.clone());
+        let any_query = account_address(&rest).is_none() && !rendered.deps.contains(site::QUERY);
         let cache = self.cache_key().filter(|_| keep && !rendered.deps.contains(site::CLOCK)).map(|k| (if any_query { self.bare_key() } else { k }, html.clone()));
         let resp = self.finish((status, Html(html)).into_response(), Some(&inline));
         let Some((key, body)) = cache else { return resp };
