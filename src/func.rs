@@ -31,7 +31,7 @@
 use crate::schema::{fill_defaults, normalize, project, CollectionDef};
 use crate::site::Mode;
 use crate::{access, changes, query};
-use rquickjs::{Context, Ctx, Function, Module, Promise, Runtime};
+use rquickjs::{Context, Ctx, Function, Module, Promise, Runtime, WriteOptions};
 use crate::db::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -163,14 +163,23 @@ fn imports_late(name: &str, js: &str) -> bool {
     seen.0
 }
 
-/// A function file made ready to run: the script as the engine takes it, and what it imports.
+/// A function file made ready to run: the script as the engine takes it, what it imports, and the engine's own
+/// compiled form of it (`declare`), made by the first run that loads it.
 #[derive(Clone)]
 struct Prepared {
     js: Arc<str>,
     imports: Arc<[String]>,
+    code: Arc<std::sync::OnceLock<Vec<u8>>>,
 }
 
-/// The most source kept made ready, all files together.
+impl Prepared {
+    /// A script that is not kept (`compute`, a declaration's asker): compiled each time it runs.
+    fn once(js: String) -> Prepared {
+        Prepared { js: js.into(), imports: Arc::default(), code: Arc::default() }
+    }
+}
+
+/// The most source kept made ready, all files together. What the engine compiles of it is about as large again.
 const MAX_PREPARED_BYTES: usize = 16 * 1024 * 1024;
 
 /// `ready` and `imports` of a function file, worked out once for each content it has had: a function called again
@@ -188,7 +197,7 @@ fn prepared(name: &str, source: &str) -> Result<Prepared, String> {
         return Ok(hit.clone());
     }
     let js = ready(name, source)?;
-    let made = Prepared { imports: imports(name, &js).into(), js: js.into() };
+    let made = Prepared { imports: imports(name, &js).into(), js: js.into(), code: Arc::default() };
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
     if kept.1 + made.js.len() > MAX_PREPARED_BYTES {
         *kept = Default::default();
@@ -230,7 +239,7 @@ struct Gather<'a> {
     mode: Mode,
     /// The function, then the chain of imports that led to the file being read.
     trail: Vec<String>,
-    out: Vec<(String, String)>,
+    out: Vec<(String, Prepared)>,
     bytes: usize,
     /// A file (its path and content) as it is about to be written: read in place of the stored one.
     new: Option<(&'a str, &'a str)>,
@@ -264,7 +273,7 @@ impl Gather<'_> {
             self.trail.push(to.clone());
             self.walk(&made.imports)?;
             self.trail.pop();
-            self.out.push((to, made.js.to_string()));
+            self.out.push((to, made));
         }
         Ok(())
     }
@@ -284,6 +293,11 @@ fn modules_with(conn: &Connection, mode: Mode, name: &str, js: &str, new: Option
 
 /// `modules_with` for a file whose imports (as written in it) are already known.
 fn gather(conn: &Connection, mode: Mode, name: &str, imports: &[String], new: Option<(&str, &str)>) -> Result<Vec<(String, String)>, String> {
+    Ok(gather_made(conn, mode, name, imports, new)?.into_iter().map(|(file, made)| (file, made.js.to_string())).collect())
+}
+
+/// `gather`, each file as it is made ready to run.
+fn gather_made(conn: &Connection, mode: Mode, name: &str, imports: &[String], new: Option<(&str, &str)>) -> Result<Vec<(String, Prepared)>, String> {
     let mut all = Gather { conn, mode, trail: vec![name.to_string()], out: vec![], bytes: 0, new };
     all.walk(imports)?;
     Ok(all.out)
@@ -850,9 +864,27 @@ fn explain(ctx: &Ctx<'_>, e: rquickjs::Error) -> String {
     }
 }
 
+/// `file` declared in `ctx` as a module: from what the engine made of it the first time (its bytecode), or from
+/// its script, keeping what is made for the next time. Loading the bytecode is the work of compiling it, done once.
+fn declare<'js>(ctx: &Ctx<'js>, file: &str, made: &Prepared) -> rquickjs::Result<Module<'js>> {
+    if let Some(code) = made.code.get() {
+        // SAFETY: the bytes are what `write` made of this very script in this very program, never anything that
+        // came from outside it.
+        return unsafe { Module::load(ctx.clone(), code) };
+    }
+    let module = Module::declare(ctx.clone(), file, &*made.js)?;
+    if let Ok(code) = module.write(WriteOptions::default()) {
+        let _ = made.code.set(code);
+    }
+    Ok(module)
+}
+
+/// `PRELUDE` as a module, compiled by the first run of the program and loaded by every one.
+static PRELUDE_MADE: std::sync::LazyLock<Prepared> = std::sync::LazyLock::new(|| Prepared::once(PRELUDE.into()));
+
 /// The script's thread: build the box, run the function, report.
 #[allow(clippy::too_many_arguments)]
-fn engine(name: String, source: String, modules: Vec<(String, String)>, req: String, clock: Clock, memory: usize, to_host: Sender<ToHost>, answers: Receiver<String>) {
+fn engine(name: String, main: Prepared, modules: Vec<(String, Prepared)>, req: String, clock: Clock, memory: usize, to_host: Sender<ToHost>, answers: Receiver<String>) {
     let run = || -> Result<String, String> {
         let rt = Runtime::new().map_err(|e| e.to_string())?;
         rt.set_memory_limit(memory);
@@ -869,13 +901,13 @@ fn engine(name: String, source: String, modules: Vec<(String, String)>, req: Str
                 })?;
                 ctx.globals().set("__host", host)?;
                 ctx.globals().set("__log", Function::new(ctx.clone(), move |line: String| drop(log.send(ToHost::Log(line))))?)?;
-                ctx.eval::<(), _>(PRELUDE)?;
+                declare(&ctx, "hc:prelude", &PRELUDE_MADE)?.eval()?.1.finish::<()>()?;
                 // What the function imports is handed over by name, each before its importers; the engine has no
                 // loader of its own, so a name not among these is found nowhere.
-                for (file, js) in modules {
-                    Module::declare(ctx.clone(), file, js)?;
+                for (file, made) in &modules {
+                    declare(&ctx, file, made)?;
                 }
-                let (module, loaded) = Module::declare(ctx.clone(), name, source)?.eval()?;
+                let (module, loaded) = declare(&ctx, &name, &main)?.eval()?;
                 loaded.finish::<rquickjs::Value>()?;
                 let handler: rquickjs::Value = module.get("default")?;
                 if !handler.is_function() {
@@ -1232,7 +1264,7 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
     };
     // A trial run imports the drafts, a live run what is published. Reading them is on the run's clock.
     let mode = if dry { Mode::Preview } else { Mode::Live };
-    let (source, modules) = match prepared(name, source).and_then(|made| gather(conn, mode, name, &made.imports, None).map(|all| (made.js.to_string(), all))) {
+    let (source, modules) = match prepared(name, source).and_then(|made| gather_made(conn, mode, name, &made.imports, None).map(|all| (made, all))) {
         Ok(both) => both,
         Err(e) => return failed(e, vec![]),
     };
@@ -1645,7 +1677,7 @@ pub fn compute(script: &str, records: &[Value]) -> Result<Vec<Value>, String> {
     std::thread::Builder::new()
         .name("hc-compute".into())
         .stack_size(4 * STACK)
-        .spawn(move || engine("script.js".into(), source, vec![], req, clock, MEMORY, to_host, answers))
+        .spawn(move || engine("script.js".into(), Prepared::once(source), vec![], req, clock, MEMORY, to_host, answers))
         .map_err(|e| format!("启动运行环境失败：{e}"))?;
     let slow = || format!("script 算完这些记录超过了 {} 秒：缩小范围分几次做，或者把它写得简单些。", COMPUTE_TIME.as_secs());
     let text = loop {
@@ -1671,9 +1703,14 @@ pub fn compute(script: &str, records: &[Value]) -> Result<Vec<Value>, String> {
 /// A function file as the engine takes it, with everything it imports, each file before whatever imports it and
 /// the file itself last: (file, script). What the file is, whole, as `mode` sees it.
 pub fn whole(conn: &Connection, mode: Mode, name: &str, source: &str) -> Result<Vec<(String, String)>, String> {
+    Ok(whole_made(conn, mode, name, source)?.into_iter().map(|(file, made)| (file, made.js.to_string())).collect())
+}
+
+/// `whole`, each file as it is made ready to run.
+fn whole_made(conn: &Connection, mode: Mode, name: &str, source: &str) -> Result<Vec<(String, Prepared)>, String> {
     let made = prepared(name, source)?;
-    let mut modules = gather(conn, mode, name, &made.imports, None)?;
-    modules.push((name.to_string(), made.js.to_string()));
+    let mut modules = gather_made(conn, mode, name, &made.imports, None)?;
+    modules.push((name.to_string(), made));
     Ok(modules)
 }
 
@@ -1683,7 +1720,7 @@ pub fn whole(conn: &Connection, mode: Mode, name: &str, source: &str) -> Result<
 /// call made while the file loads is refused.
 pub fn declared(conn: &Connection, mode: Mode, name: &str, source: &str, export: &str) -> Result<Value, String> {
     use sha2::{Digest, Sha256};
-    let modules = whole(conn, mode, name, source)?;
+    let modules = whole_made(conn, mode, name, source)?;
     // Worked out once for each content the file and what it imports have had: a surface's declarations are asked
     // for at every turn of every member's assistant, and they change only when something is published.
     // ponytail: emptied whole at `MAX_DECLARED`; an LRU if a site ever has more declarations than that.
@@ -1691,8 +1728,8 @@ pub fn declared(conn: &Connection, mode: Mode, name: &str, source: &str, export:
     type Kept = std::collections::HashMap<[u8; 32], Result<Value, String>>;
     static KEPT: std::sync::LazyLock<std::sync::Mutex<Kept>> = std::sync::LazyLock::new(Default::default);
     let mut hash = Sha256::new().chain_update(export).chain_update([0]);
-    for (file, js) in &modules {
-        hash = hash.chain_update(file).chain_update([0]).chain_update(js).chain_update([0]);
+    for (file, made) in &modules {
+        hash = hash.chain_update(file).chain_update([0]).chain_update(&*made.js).chain_update([0]);
     }
     let key: [u8; 32] = hash.finalize().into();
     if let Some(hit) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
@@ -1708,7 +1745,7 @@ pub fn declared(conn: &Connection, mode: Mode, name: &str, source: &str, export:
 }
 
 /// `declared`, once the file and what it imports are in hand (the file itself last among `modules`).
-fn evaluate(name: &str, modules: Vec<(String, String)>, export: &str) -> Result<Value, String> {
+fn evaluate(name: &str, modules: Vec<(String, Prepared)>, export: &str) -> Result<Value, String> {
     // A file of its own beside the function, so that `./` in it means the function's folder.
     let (dir, file) = name.rsplit_once('/').map_or(("", name), |(dir, file)| (dir, file));
     let asker = format!("{dir}{}__hc_declared.js", if dir.is_empty() { "" } else { "/" });
@@ -1719,7 +1756,7 @@ fn evaluate(name: &str, modules: Vec<(String, String)>, export: &str) -> Result<
     std::thread::Builder::new()
         .name("hc-declared".into())
         .stack_size(4 * STACK)
-        .spawn(move || engine(asker, source, modules, "null".into(), clock, MEMORY, to_host, answers))
+        .spawn(move || engine(asker, Prepared::once(source), modules, "null".into(), clock, MEMORY, to_host, answers))
         .map_err(|e| format!("启动运行环境失败：{e}"))?;
     let text = loop {
         match from_script.recv_timeout(TIME + Duration::from_secs(2)) {
