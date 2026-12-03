@@ -130,6 +130,19 @@ impl System {
         }
     }
 
+    /// `routes`, taking a reader only when they are read again: a request whose routes are fresh asks no
+    /// connection, and inside `cache::at_once` none is ever taken.
+    pub fn routes_now(&self) -> Arc<Vec<crate::appdata::Route>> {
+        match self.live_routes.fresh(self.cache.writes()) {
+            Some(routes) => routes,
+            // Thrown away by `at_once`, which runs it again where it may wait.
+            None if cache::would_wait() => Arc::default(),
+            // The reader is taken before their lock, as by every caller of `routes`: one that waited for a reader
+            // while holding it would wait for ever on requests that hold readers and wait for it.
+            None => self.routes(&self.read()),
+        }
+    }
+
     /// The routes of its back end as published, read again (on `conn`, one of its own connections) once what is
     /// held is no longer fresh. A routes file that cannot be read is no routes, as when it is served.
     pub fn routes(&self, conn: &Connection) -> Arc<Vec<crate::appdata::Route>> {
@@ -174,6 +187,7 @@ impl System {
 
     /// The writer, for whatever may write: one holder at a time, the others wait their turn.
     pub fn conn(&self) -> Writer<'_> {
+        cache::would_wait();
         Writer(self.conn.lock().unwrap_or_else(|e| e.into_inner()), &self.cache)
     }
 
@@ -185,6 +199,9 @@ impl System {
     // ponytail: a reader the database hung up on while it was idle fails the one request that finds out, and is
     // closed after it. Ask it something first if idle connections get cut where this runs.
     pub fn read(&self) -> Read<'_> {
+        // Inside `cache::at_once`, where nothing may wait: what is made with it is thrown away and made again
+        // where waiting is allowed.
+        cache::would_wait();
         if let Some(conn) = self.readers.take() {
             if conn.snapshot().is_ok() {
                 return Read(Held::Reader(&self.readers, Some(conn)));

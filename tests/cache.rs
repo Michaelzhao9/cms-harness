@@ -156,3 +156,37 @@ async fn a_query_spelled_to_look_like_another_is_not_kept_as_it() {
     assert_eq!(cache, "miss");
     assert!(page.contains("a=1;b=2"), "{page}");
 }
+
+/// A site file is the same whatever the query (`?v=…` a page adds to bust a browser's copy): it is kept once for
+/// all of them, and a publish of it is seen at once whatever the query. A page that reads its query is not shared.
+#[tokio::test]
+async fn a_file_asked_with_any_query_is_kept_once_and_its_publish_is_seen_at_once() {
+    use base64::Engine;
+    let app = app();
+    write(&app, "style.css", "body{color:red}");
+    write(&app, "page.html", "v={{ request.query.v }}");
+    // A picture: kept as it is, never gzipped.
+    let png: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+    write(&app, "hero.png", &base64::engine::general_purpose::STANDARD.encode(&png));
+    publish_all(&app);
+    assert_eq!(fetch(&app, "/style.css?v=1").await.0, "miss");
+    assert_eq!(fetch(&app, "/style.css?v=2").await.0, "hit");
+    assert_eq!(fetch(&app, "/style.css").await.0, "hit");
+    assert_eq!(fetch(&app, "/hero.png").await.0, "miss");
+    let resp = cms_harness::api::router(app.clone())
+        .oneshot(Request::get("/hero.png?v=9").header("accept-encoding", "gzip").body(axum::body::Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-cms-cache"], "hit");
+    assert!(resp.headers().get("content-encoding").is_none(), "a picture is sent as it is");
+    assert_eq!(resp.into_body().collect().await.unwrap().to_bytes(), png);
+    write(&app, "style.css", "body{color:blue}");
+    publish_all(&app);
+    let (state, css) = fetch(&app, "/style.css?v=3").await;
+    assert!(state == "miss" && css.contains("blue"), "{state} {css}");
+    assert!(fetch(&app, "/style.css?v=1").await.1.contains("blue"));
+    assert!(fetch(&app, "/page?v=1").await.1.contains("v=1"));
+    let (state, page) = fetch(&app, "/page?v=2").await;
+    assert!(state == "miss" && page.contains("v=2"), "{state} {page}");
+}
+

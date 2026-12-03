@@ -483,13 +483,17 @@ fn claimed(app: &Shared, req: &Request) -> impl std::future::Future<Output = Opt
         if skip {
             return None;
         }
-        tokio::task::spawn_blocking(move || {
-            let routes = sys.routes(&sys.read());
-            crate::appdata::find(&routes, &method, &asked).map(|(r, p)| (crate::appdata::func_path(r), p))
-        })
-        .await
-        .ok()
-        .flatten()
+        route_of(sys, method, asked).await
+    }
+}
+
+/// The function a route of `sys` names for `method` on `path`, with what the route's pattern took: from the routes
+/// held in memory while they are fresh, else read off the async threads.
+pub(crate) async fn route_of(sys: std::sync::Arc<crate::System>, method: String, path: String) -> Option<(String, serde_json::Map<String, serde_json::Value>)> {
+    let find = move || crate::appdata::find(&sys.routes_now(), &method, &path).map(|(r, p)| (crate::appdata::func_path(r), p));
+    match crate::cache::at_once(&find) {
+        Some(found) => found,
+        None => tokio::task::spawn_blocking(find).await.ok().flatten(),
     }
 }
 
@@ -585,13 +589,19 @@ pub async fn security_headers(State(app): State<Shared>, mut req: Request, next:
     // the door's word alone, so one a client sent is dropped here.
     members::at_surface(req.headers_mut(), None);
     let sent = members::sent_from(req.headers());
-    let (admin, on, plan, ours, language, sys) = tokio::task::spawn_blocking(move || {
+    // A request to the site's own host is decided here, from what is in memory, while that is fresh; anything else,
+    // and anything that would have to be read, off the async threads.
+    let own_host = host.is_empty() || address::host_key(&host) == address::host_key(&app.origin);
+    let door = move || {
         let plan = address::plan(&a, &host, &method, &p, query.as_deref());
         let sys = address::system_for(&a, &plan, &method, &p, query.as_deref(), &sent);
         (a.admin_address(), crate::ends::on_subdomains(&a), plan, crate::serve::ours(&a, &host), address::language_origin(&a, &host), sys)
-    })
-    .await
-    .unwrap_or_else(|_| (None, false, address::Plan::Stay, true, None, app.site()));
+    };
+    let decided = match own_host.then(|| crate::cache::at_once(&door)).flatten() {
+        Some(decided) => decided,
+        None => tokio::task::spawn_blocking(door).await.unwrap_or_else(|_| (None, false, address::Plan::Stay, true, None, app.site())),
+    };
+    let (admin, on, plan, ours, language, sys) = decided;
     req.extensions_mut().insert(Sys(sys));
     let bare = || Address { admin: None, here: app.origin.clone(), shared: None };
     // A name that is not this environment's was pointed here by someone else: nothing is answered under it.

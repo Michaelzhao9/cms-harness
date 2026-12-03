@@ -18,6 +18,7 @@
 
 use crate::db::{params_from_iter, Connection};
 use axum::body::Bytes;
+use axum::http::{header, HeaderName, HeaderValue};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,18 @@ use std::time::{Duration, Instant};
 
 /// Smaller answers are not worth gzipping: gzip's own header and the work take back most of what it saves.
 pub const GZIP_MIN: usize = 1024;
+
+/// Whether an answer of this `Content-Type` is text that gzip shrinks: pages, styles, scripts, JSON, XML, SVG.
+/// Event streams are not, whatever their length.
+pub fn compressible(kind: &str) -> bool {
+    let kind = kind.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    match kind.split_once('/') {
+        Some(("text", sub)) => sub != "event-stream",
+        Some(("application", sub)) => matches!(sub, "json" | "javascript" | "xml") || sub.ends_with("+json") || sub.ends_with("+xml"),
+        Some(("image", "svg+xml")) => true,
+        _ => false,
+    }
+}
 
 /// `bytes` gzipped.
 pub fn gzip(bytes: &[u8]) -> Bytes {
@@ -93,10 +106,47 @@ impl<T> Default for Recent<T> {
     }
 }
 
+thread_local! {
+    /// Inside `at_once`: whether what runs there has needed to wait yet.
+    static AT_ONCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f`, run on what is in memory alone: every `Recent` it asks answers from what it holds while that is fresh, and
+/// reads nothing. `None` when it would have had to read the database or wait for whoever is reading it (what it
+/// made then is thrown away): the caller runs it again where waiting is allowed. So the async threads answer the
+/// common request themselves and hand on only what needs the database.
+pub fn at_once<T>(f: impl FnOnce() -> T) -> Option<T> {
+    let outer = AT_ONCE.replace(Some(false));
+    let out = f();
+    let waited = AT_ONCE.replace(outer) == Some(true);
+    if waited && outer.is_some() {
+        AT_ONCE.set(Some(true));
+    }
+    (!waited).then_some(out)
+}
+
+/// Says, inside `at_once`, that what runs there needed to wait, and is to be run again elsewhere; whether it is
+/// inside.
+pub fn would_wait() -> bool {
+    let inside = AT_ONCE.get().is_some();
+    if inside {
+        AT_ONCE.set(Some(true));
+    }
+    inside
+}
+
 impl<T: Clone> Recent<T> {
     /// The value, and whether it was read just now. `read` is asked while the others wait, so requests at the same
-    /// moment share its one trip; when it fails (`None`) nothing is kept.
+    /// moment share its one trip; when it fails (`None`) nothing is kept. Inside `at_once` it is never asked:
+    /// the value is the one held while that is fresh, else nothing.
     pub fn get(&self, writes: u64, read: impl FnOnce() -> Option<T>) -> Option<(T, bool)> {
+        if AT_ONCE.get().is_some() {
+            let held = self.fresh(writes);
+            if held.is_none() {
+                would_wait();
+            }
+            return held.map(|v| (v, false));
+        }
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, seen, v)) = last.as_ref() {
             if *seen == writes && at.elapsed() < FRESH {
@@ -130,21 +180,33 @@ impl<T: Clone> Recent<T> {
 /// What every page depends on, besides what it read: the site's settings and its address rules.
 pub const ALWAYS: [&str; 2] = ["settings", "routes"];
 
-/// One cached response. The bodies are shared, not copied, by every hit.
-#[derive(Clone)]
+/// One cached response, shared by every hit: nothing of it is copied or parsed again to answer.
 pub struct Entry {
     deps: Vec<(String, i64)>,
     pub status: u16,
-    pub headers: Vec<(String, String)>,
+    pub headers: Vec<(HeaderName, HeaderValue)>,
     pub body: Bytes,
-    /// The body gzipped once, for the clients that take it; none for a body too small to be worth it.
+    /// The body gzipped once, for the clients that take it; none for a body too small to be worth it, or one
+    /// gzip does not shrink (a picture).
     pub gz: Option<Bytes>,
+    /// The same answer whatever query the address is asked with: a site file that is not a page.
+    pub any_query: bool,
+    /// Served until then and no longer, when it says.
+    pub until: Option<Instant>,
+    /// How many records it holds, for what the shield counts (`api`).
+    pub items: u32,
 }
 
 impl Entry {
+    /// An answer to keep (`Cache::keep`): its headers as they went out, the ones that cannot be headers left out.
+    pub fn new(status: u16, headers: Vec<(String, String)>, body: Vec<u8>) -> Entry {
+        let headers = headers.into_iter().filter_map(|(k, v)| Some((HeaderName::try_from(k).ok()?, HeaderValue::try_from(v).ok()?))).collect();
+        Entry { deps: vec![], status, headers, body: body.into(), gz: None, any_query: false, until: None, items: 0 }
+    }
+
     /// What it takes to keep it under `key`.
     fn size(&self, key: &str) -> usize {
-        let headers: usize = self.headers.iter().map(|(k, v)| k.len() + v.len()).sum();
+        let headers: usize = self.headers.iter().map(|(k, v)| k.as_str().len() + v.len()).sum();
         let deps: usize = self.deps.iter().map(|(k, _)| k.len() + 8).sum();
         // The key is held twice: in the map and in the order.
         2 * key.len() + self.body.len() + self.gz.as_ref().map_or(0, Bytes::len) + headers + deps
@@ -167,7 +229,7 @@ pub struct Cache {
 
 #[derive(Default)]
 struct Pages {
-    map: HashMap<String, Entry>,
+    map: HashMap<String, Arc<Entry>>,
     /// The keys of `map`, oldest first.
     order: VecDeque<String>,
     bytes: usize,
@@ -192,8 +254,8 @@ fn counters(conn: &Connection, keys: &[String]) -> HashMap<String, i64> {
 impl Cache {
     /// The cached response for `key`, when nothing it depends on has changed since: as far as this server knows,
     /// which is at most `FRESH` behind the database. `conn` is asked only when that is not fresh.
-    pub fn get(&self, conn: &Connection, key: &str) -> Option<Entry> {
-        let entry = self.pages.lock().unwrap_or_else(|e| e.into_inner()).map.get(key).cloned()?;
+    pub fn get(&self, conn: &Connection, key: &str) -> Option<Arc<Entry>> {
+        let entry = self.entry(key)?;
         let same = |now: &HashMap<String, i64>| entry.deps.iter().all(|(k, n)| now.get(k).copied().unwrap_or(0) == *n);
         let all = || conn.prepare("SELECT key, n FROM epochs").and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()).ok().map(Arc::new);
         let (known, just_read) = self.counters.get(self.writes(), all)?;
@@ -209,10 +271,16 @@ impl Cache {
     /// `get` without a connection: the cached response when what this server knows of the counters is still fresh
     /// and says nothing changed. `None` otherwise, and the caller takes a reader and asks `get`. So a page that is
     /// kept is answered without a database connection at all, on exactly the reading `get` would have trusted.
-    pub fn peek(&self, key: &str) -> Option<Entry> {
+    pub fn peek(&self, key: &str) -> Option<Arc<Entry>> {
         let known = self.counters.fresh(self.writes())?;
-        let entry = self.pages.lock().unwrap_or_else(|e| e.into_inner()).map.get(key).cloned()?;
+        let entry = self.entry(key)?;
         entry.deps.iter().all(|(k, n)| known.get(k).copied().unwrap_or(0) == *n).then_some(entry)
+    }
+
+    /// What is kept under `key`, while its time lasts.
+    fn entry(&self, key: &str) -> Option<Arc<Entry>> {
+        let entry = self.pages.lock().unwrap_or_else(|e| e.into_inner()).map.get(key).cloned()?;
+        entry.until.is_none_or(|until| Instant::now() < until).then_some(entry)
     }
 
     /// This server's writer is letting go: what it read of the counters may be out of date.
@@ -228,11 +296,17 @@ impl Cache {
     /// Keeps a response with the counters of what it read, as `conn` sees them: the connection it was rendered
     /// on, still in the view it was rendered in. Gives back the gzip copy it made, for the answer being sent.
     pub fn put(&self, conn: &Connection, key: String, deps: BTreeSet<String>, status: u16, headers: Vec<(String, String)>, body: Vec<u8>) -> Option<Bytes> {
+        self.keep(conn, key, deps, Entry::new(status, headers, body))
+    }
+
+    /// `put`, of an answer made with `Entry::new` and told more of how it may be served.
+    pub fn keep(&self, conn: &Connection, key: String, deps: BTreeSet<String>, mut entry: Entry) -> Option<Bytes> {
         let keys: Vec<String> = deps.into_iter().chain(ALWAYS.iter().map(|s| s.to_string())).collect::<BTreeSet<_>>().into_iter().collect();
         let now = counters(conn, &keys);
-        let deps = keys.into_iter().map(|k| { let n = now.get(&k).copied().unwrap_or(0); (k, n) }).collect();
-        let gz = (body.len() >= GZIP_MIN).then(|| gzip(&body));
-        let entry = Entry { deps, status, headers, body: body.into(), gz: gz.clone() };
+        entry.deps = keys.into_iter().map(|k| { let n = now.get(&k).copied().unwrap_or(0); (k, n) }).collect();
+        let text = entry.headers.iter().find(|(k, _)| *k == header::CONTENT_TYPE).is_none_or(|(_, v)| v.to_str().is_ok_and(compressible));
+        let gz = (entry.body.len() >= GZIP_MIN && text).then(|| gzip(&entry.body));
+        entry.gz = gz.clone();
         let size = entry.size(&key);
         let mut pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
         let pages = &mut *pages;
@@ -246,7 +320,7 @@ impl Cache {
         }
         pages.bytes += size;
         pages.order.push_back(key.clone());
-        pages.map.insert(key, entry);
+        pages.map.insert(key, Arc::new(entry));
         while pages.map.len() > LIMIT || pages.bytes > MAX_BYTES {
             let Some(oldest) = pages.order.pop_front() else { break };
             if let Some(gone) = pages.map.remove(&oldest) {

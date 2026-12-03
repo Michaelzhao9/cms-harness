@@ -123,23 +123,30 @@ pub(crate) fn wanted(accept_language: &str) -> String {
 /// A page from the cache, as it was sent the first time; or, to a browser that already has this very copy (a
 /// stylesheet, a script, an image; `theirs` is its `If-None-Match`), word that it has, under the headers the copy
 /// went out with.
-pub(crate) fn kept(hit: crate::cache::Entry, theirs: Option<&str>) -> Response {
-    let etag = hit.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("etag")).map(|(_, v)| v.as_str());
+pub(crate) fn kept(hit: std::sync::Arc<crate::cache::Entry>, theirs: Option<&str>) -> Response {
+    let etag = hit.headers.iter().find(|(k, _)| *k == header::ETAG).and_then(|(_, v)| v.to_str().ok());
     let has_it = etag.is_some() && theirs.map(|t| t.trim_start_matches("W/")) == etag;
     let mut resp = match has_it {
         true => StatusCode::NOT_MODIFIED.into_response(),
-        false => (StatusCode::from_u16(hit.status).unwrap_or(StatusCode::OK), hit.body).into_response(),
+        false => (StatusCode::from_u16(hit.status).unwrap_or(StatusCode::OK), hit.body.clone()).into_response(),
     };
-    for (k, v) in hit.headers.iter().filter(|(k, _)| !(has_it && k.eq_ignore_ascii_case("content-type"))) {
-        if let (Ok(k), Ok(v)) = (header::HeaderName::try_from(k.as_str()), HeaderValue::from_str(v)) {
-            resp.headers_mut().insert(k, v);
-        }
+    let h = resp.headers_mut();
+    h.reserve(hit.headers.len() + 1);
+    for (k, v) in hit.headers.iter().filter(|(k, _)| !(has_it && *k == header::CONTENT_TYPE)) {
+        h.insert(k.clone(), v.clone());
     }
-    resp.headers_mut().insert("x-cms-cache", HeaderValue::from_static("hit"));
-    if let Some(gz) = hit.gz.filter(|_| !has_it) {
+    h.insert("x-cms-cache", HeaderValue::from_static("hit"));
+    if let Some(gz) = hit.gz.clone().filter(|_| !has_it) {
         resp.extensions_mut().insert(Gzipped(gz));
     }
     resp
+}
+
+/// What is kept for a visitor's request (`find` asks the cache, `cache::Cache::peek` or `get`): what was kept for
+/// exactly this address, else, asked with a query, what was kept for the address without one that is the same
+/// whatever the query (`Entry::any_query`).
+pub(crate) fn kept_for(key: &str, bare: impl FnOnce() -> String, asked: bool, find: impl Fn(&str) -> Option<std::sync::Arc<crate::cache::Entry>>) -> Option<std::sync::Arc<crate::cache::Entry>> {
+    find(key).or_else(|| asked.then(|| find(&bare()).filter(|e| e.any_query)).flatten())
 }
 
 /// Which site files a path may name, in order.
@@ -160,7 +167,8 @@ impl Visit<'_> {
     pub(crate) fn respond(&self) -> Response {
         // A page kept for visitors is answered before anything else is read: what decided it the first time (the
         // site's languages, the surface doors, which file answers the address) is among what it depends on.
-        if let Some(hit) = self.cache_key().and_then(|k| self.sys.cache.get(self.conn, &k)) {
+        let found = self.cache_key().and_then(|k| kept_for(&k, || self.bare_key(), !self.query.is_empty(), |k| self.sys.cache.get(self.conn, k)));
+        if let Some(hit) = found {
             return kept(hit, self.if_none_match.as_deref());
         }
         let rel = self.path.strip_prefix('/').unwrap_or(self.path);
@@ -200,10 +208,19 @@ impl Visit<'_> {
         (self.mode == Mode::Live && self.member.is_none()).then(|| cache_key(self.lang, &self.host, self.path, self.query, &vary(self.sys, &self.framers, &self.accept_language)))
     }
 
-    /// Keeps an answer for the visitors after this one, under `key`, until something in `deps` is published again.
-    fn keep(&self, key: String, mut resp: Response, deps: std::collections::BTreeSet<String>, body: Vec<u8>) -> Response {
+    /// The key of this request's address without its query, which an answer the same whatever the query is kept
+    /// under (`kept_for`).
+    fn bare_key(&self) -> String {
+        cache_key(self.lang, &self.host, self.path, &[], &vary(self.sys, &self.framers, &self.accept_language))
+    }
+
+    /// Keeps an answer for the visitors after this one, under `key`, until something in `deps` is published again;
+    /// for every query the address is asked with when `any_query` says it is the same for all of them.
+    fn keep(&self, key: String, mut resp: Response, deps: std::collections::BTreeSet<String>, body: Vec<u8>, any_query: bool) -> Response {
         let headers = resp.headers().iter().filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string()))).collect();
-        if let Some(gz) = self.sys.cache.put(self.conn, key, deps, resp.status().as_u16(), headers, body) {
+        let mut entry = crate::cache::Entry::new(resp.status().as_u16(), headers, body);
+        entry.any_query = any_query;
+        if let Some(gz) = self.sys.cache.keep(self.conn, key, deps, entry) {
             resp.extensions_mut().insert(Gzipped(gz));
         }
         resp.headers_mut().insert("x-cms-cache", HeaderValue::from_static("miss"));
@@ -262,9 +279,9 @@ impl Visit<'_> {
             "sitemap.xml" => {
                 let xml = site::sitemap(self.conn, &self.app.origin)?;
                 let resp = self.finish(([(header::CONTENT_TYPE, "application/xml; charset=utf-8")], xml.clone()).into_response(), None);
-                // Kept like a page: until a page file or a record is published again.
+                // Kept like a page: until a page file or a record is published again. It reads no query.
                 return Ok(match self.cache_key() {
-                    Some(key) => self.keep(key, resp, site::sitemap_deps(self.conn)?, xml.into_bytes()),
+                    Some(_) => self.keep(self.bare_key(), resp, site::sitemap_deps(self.conn)?, xml.into_bytes(), true),
                     None => resp,
                 });
             }
@@ -274,7 +291,7 @@ impl Visit<'_> {
                 let mut deps = site::sitemap_deps(self.conn)?;
                 deps.insert("settings".into());
                 return Ok(match self.cache_key() {
-                    Some(key) => self.keep(key, resp, deps, text.into_bytes()),
+                    Some(_) => self.keep(self.bare_key(), resp, deps, text.into_bytes(), true),
                     None => resp,
                 });
             }
@@ -409,16 +426,18 @@ impl Visit<'_> {
             return Ok(self.finish((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response(), None));
         }
         // The site's own stylesheets, scripts and pictures are kept like its pages, until the file is published
-        // again: read from the database, decoded, transpiled and gzipped once, not for every visitor.
-        // A picture is not kept twice over (it gains nothing from gzip, which the cache makes of what it keeps).
-        let keep = self.cache_key().filter(|_| self.query.is_empty() && (!site::is_binary(name) || body.len() < crate::cache::GZIP_MIN || name.ends_with(".svg")));
-        let Some(key) = keep else {
+        // again: read from the database, decoded, transpiled and gzipped once (a picture not gzipped at all), not
+        // for every visitor. Under the address without its query, for every query: a file is the same whatever
+        // the query (`?v=` that a page adds to bust a browser's copy).
+        // ponytail: pictures share the pages' bytes (`cache::MAX_BYTES`, oldest out first); give files a budget of
+        // their own if a site's pictures push its pages out.
+        let Some(key) = self.cache_key().map(|_| self.bare_key()) else {
             return Ok(self.finish(([(header::CONTENT_TYPE, site::content_type(name)), (header::ETAG, etag.as_str())], body).into_response(), None));
         };
         let resp = self.finish(([(header::CONTENT_TYPE, site::content_type(name)), (header::ETAG, etag.as_str())], body.clone()).into_response(), None);
         let rel = self.path.strip_prefix('/').unwrap_or(self.path);
         let deps = candidates(rel).into_iter().chain([name.to_string(), crate::appdata::SETTINGS.to_string()]).map(|c| format!("f:{c}")).chain(asked).collect();
-        Ok(self.keep(key, resp, deps, body))
+        Ok(self.keep(key, resp, deps, body, true))
     }
 
     /// The language this request is in, on a multilingual site.
@@ -610,7 +629,7 @@ impl Visit<'_> {
         if status == StatusCode::NOT_FOUND {
             deps.insert("records".into());
         }
-        self.keep(key, resp, deps, body.into_bytes())
+        self.keep(key, resp, deps, body.into_bytes(), false)
     }
 
     /// A site file `account/login.html` (or signup) replaces the built-in page when there is one.
