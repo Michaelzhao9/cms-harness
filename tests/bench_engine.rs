@@ -65,6 +65,15 @@ async fn how_fast_the_engine_answers() {
     let hello = "export default function (req) { return { hello: req.query.n || 'world' } }";
     let lib: String = (0..300).map(|i| format!("export function tax{i}(amount: number, rate: number = {i}): number {{ return Math.round(amount * rate) / 100; }}\n")).collect();
     let price = "import { tax7, tax13 } from \"./_lib.ts\";\ninterface Line { amount: number }\nexport default function (req: { query: { n?: string } }) {\n  const line: Line = { amount: Number(req.query.n || 100) };\n  return { low: tax7(line.amount), high: tax13(line.amount) };\n}";
+    // What a back office does: one record written, many at once, many read one by one, and a stock count
+    // (each line read, changed, and its movement noted).
+    let one = "export default function (req) { return db.create('posts', { title: 'n ' + req.query.n, body: 'b' }).id }";
+    let many = "export default function (req) { const l = []; for (let i = 0; i < 500; i++) l.push({ title: 'm' + i, body: 'b' }); return db.create('posts', l).length }";
+    let reads = "export default function () { const l = db.query('posts', { limit: 100 }).items; let n = 0; for (const p of l) n += db.get('posts', p.id) ? 1 : 0; return n }";
+    let count = "export default function (req) { const l = db.query('posts', { limit: 60 }).items; for (const p of l) { const r = db.get('posts', p.id); db.update('posts', r.id, { body: 'c' + req.query.n }); db.create('posts', { title: 'move', body: 'of ' + r.id }); } return l.length }";
+    for (path, content) in [("_fn/one.js", one), ("_fn/many.js", many), ("_fn/reads.js", reads), ("_fn/count.js", count)] {
+        ok(&app, &who, "write_site_file", json!({ "path": path, "content": content, "note": "bench" }));
+    }
     for (path, content) in [("layout.html", layout.to_string()), ("index.html", page(2000)), ("style.css", css), ("app.js", js), ("_fn/hello.js", hello.to_string()), ("_fn/_lib.ts", lib), ("_fn/price.ts", price.to_string())] {
         ok(&app, &who, "write_site_file", json!({ "path": path, "content": content, "note": "bench" }));
     }
@@ -83,6 +92,10 @@ async fn how_fast_the_engine_answers() {
     timed(&app, "100 records from the content API", "/api/v1/content/posts?limit=100", &[], 1280, StatusCode::OK).await;
     timed(&app, "a function, plain script", "/_fn/hello?n={n}", &[], 1280, StatusCode::OK).await;
     timed(&app, "a function in TypeScript that imports a module", "/_fn/price?n={n}", &[], 1280, StatusCode::OK).await;
+    timed(&app, "a function that reads 100 records one by one", "/_fn/reads?n={n}", &[], 640, StatusCode::OK).await;
+    timed(&app, "a function that writes one record", "/_fn/one?n={n}", &[], 640, StatusCode::OK).await;
+    timed(&app, "a function that writes 500 records at once", "/_fn/many?n={n}", &[], 64, StatusCode::OK).await;
+    timed(&app, "a stock count of 60 lines (read, change, note)", "/_fn/count?n={n}", &[], 64, StatusCode::OK).await;
     timed(&app, "sitemap.xml", "/sitemap.xml", &[], 1280, StatusCode::OK).await;
     timed(&app, "a page that is not there, asked for again", "/nowhere", &[], 1280, StatusCode::NOT_FOUND).await;
     timed(&app, "a picture that is not there", "/missing-{n}.png", &[], 1280, StatusCode::NOT_FOUND).await;
