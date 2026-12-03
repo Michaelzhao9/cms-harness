@@ -185,9 +185,15 @@ fn throttle(conn: &Connection, who: &Submitter) -> Result<(String, String), Stri
 
 /// Rich text from the site is cleaned, and keeps no images.
 pub fn clean(def: &CollectionDef, mut doc: Value) -> Value {
+    // Made once: its lists of tags and attributes are a few dozen sets to build, for every record written.
+    static CLEANER: std::sync::LazyLock<ammonia::Builder> = std::sync::LazyLock::new(|| {
+        let mut b = ammonia::Builder::default();
+        b.rm_tags(["img"]);
+        b
+    });
     for f in def.fields.iter().filter(|f| f.kind == FieldType::Richtext) {
         if let Some(html) = doc.get(&f.name).and_then(Value::as_str) {
-            let clean = ammonia::Builder::default().rm_tags(["img"]).clean(html).to_string();
+            let clean = CLEANER.clean(html).to_string();
             doc[&f.name] = json!(clean);
         }
     }
