@@ -51,9 +51,7 @@ pub const TIME: Duration = Duration::from_millis(500);
 const MEMORY: usize = 32 * 1024 * 1024;
 const STACK: usize = 512 * 1024;
 /// Data calls one run may make.
-const MAX_CALLS: u32 = 200;
-/// Records one `db.create` may be given at once.
-const MAX_MANY: usize = 500;
+pub const MAX_CALLS: u32 = 200;
 /// How many messages one run may send to the builder's Notifications destinations.
 const MAX_NOTIFY: u32 = 5;
 /// How many requests one run may send to the services a builder registered (Outside services).
@@ -1082,9 +1080,6 @@ fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry
                 }
             };
             let many = args[1].as_array();
-            if let Some(many) = many.filter(|m| m.len() > MAX_MANY) {
-                return Err(format!("db.create 一次最多写 {MAX_MANY} 条，收到的是 {} 条：分几次调用。", many.len()));
-            }
             // A list is many records in one data call, all of them or none, each checked as if the ones before it
             // were written: the checks of them all first, then the writes together. The first refused is named.
             let list = many.map_or(std::slice::from_ref(&args[1]), Vec::as_slice);
@@ -1224,7 +1219,10 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
     // a run that has read and then wants to write while one is (`Connection::wait_for_writers`). The clock starts
     // after: waiting is not running.
     let whole = conn.savepoint("hc_fn");
-    let limit = call.time.unwrap_or(TIME);
+    // The system's own limits (`appdata::run_limits`); a route's time is that route's.
+    let (own_time, own_calls) = crate::appdata::run_limits(conn, !dry);
+    let limit = call.time.or(own_time).unwrap_or(TIME);
+    let most_calls = own_calls.unwrap_or(MAX_CALLS);
     let clock = Clock::new(limit);
     let started = clock.started;
     let failed = |error: String, logs: Vec<String>| Outcome { status: 500, logs, error: Some(error), ms: started.elapsed().as_millis() as u64, ..Default::default() };
@@ -1315,8 +1313,8 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                     let at: &Connection = writer.get().and_then(Option::as_deref).unwrap_or(conn);
                     // `crypto` reads and writes nothing, and a service's requests have a limit of their own.
                     calls += u32::from(op != "crypto" && op != "service");
-                    let out = if calls > MAX_CALLS {
-                        Err(format!("这次运行读写数据超过了 {MAX_CALLS} 次：把查询合并，或者分几次请求来做。"))
+                    let out = if calls > most_calls {
+                        Err(format!("这次运行读写数据超过了 {most_calls} 次：把查询合并，或者在 {} 的 run.calls 里把上限调大。", crate::appdata::SETTINGS))
                     } else if op == "sql" && dry {
                         // A preview's trial: a throwaway copy with the drafted migrations applied.
                         let opened = match app_draft.as_ref() {

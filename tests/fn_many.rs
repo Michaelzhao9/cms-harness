@@ -58,8 +58,9 @@ async fn one_data_call_writes_many_records_or_none_of_them() {
 
     // Unique among themselves too, as among what is already there.
     assert_eq!(post_fn(&app, "/_fn/twice", json!({})).await.0, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(post_fn(&app, "/_fn/huge", json!({})).await.0, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(live(&app), n + 1);
+    // How many at once is the system's own business: the environment sets no most.
+    assert_eq!(post_fn(&app, "/_fn/huge", json!({})).await.0, StatusCode::OK);
+    assert_eq!(live(&app), n + 1 + 501);
 }
 
 async fn signup(app: &Shared, email: &str) -> String {

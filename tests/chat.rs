@@ -414,7 +414,7 @@ async fn the_system_prompt_states_what_a_function_can_count_on() {
     chat::start(app.clone(), &u, "写个下单的函数".into(), vec![], None).unwrap();
     idle(&app, &u.token_hash).await;
     let system = m.seen.lock().unwrap()[0].2.clone();
-    for said in ["最多读写数据 200 次", "分成几次调用", "db.query 返回的是 {items, total, more}", "req.path 是整个网址", "没法在同一次运行里记下来"] {
+    for said in ["最多读写数据 200 次", "系统自己说了算", "db.query 返回的是 {items, total, more}", "req.path 是整个网址", "没法在同一次运行里记下来"] {
         assert!(system.contains(said), "the rules do not say: {said}");
     }
 }

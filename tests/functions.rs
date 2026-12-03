@@ -307,3 +307,24 @@ fn a_trial_run_filters_a_collection_whose_index_is_not_made_yet() {
     let r = ok(&app, &reader(), "run_function", json!({"path": "/_fn/find"}));
     assert_eq!((r["status"].as_i64(), r["error"].as_str(), r["body"]["total"].as_i64()), (Some(200), None, Some(1)), "{r}");
 }
+
+#[tokio::test]
+async fn how_long_and_how_much_one_run_may_do_is_the_systems_own_to_say() {
+    let app = app();
+    notes(&app);
+    file(&app, "_fn/count.js", "export default function () { for (let i = 0; i < 300; i++) db.create('notes', { text: '第' + i }); return 300; }");
+    publish_all(&app);
+    // Left unsaid it is the server's own: 200 data calls.
+    let (s, v) = get_fn(&app, "/_fn/count").await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+    assert!(live_notes(&app).is_empty(), "a run that is stopped leaves nothing");
+    file(&app, "_server/server.json", "{\"run\": {\"calls\": 0}}");
+    assert!(ok(&app, &builder(), "check_system", json!({})).to_string().contains("run.calls"), "a number that says nothing is named by the check");
+    // The system says more, and has it once that is published: no most of the environment's over it.
+    file(&app, "_server/server.json", "{\"run\": {\"calls\": 100000, \"time_ms\": 600000}}");
+    assert_eq!(get_fn(&app, "/_fn/count").await.0, StatusCode::INTERNAL_SERVER_ERROR, "a draft changes nothing live");
+    publish_all(&app);
+    let (s, v) = get_fn(&app, "/_fn/count").await;
+    assert_eq!((s, &v), (StatusCode::OK, &json!(300)));
+    assert_eq!(ok(&app, &reader(), "query_records", json!({"collection": "notes", "status": ["published"], "limit": 1}))["total"], json!(300));
+}

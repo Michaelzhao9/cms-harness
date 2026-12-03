@@ -456,6 +456,17 @@ pub fn max_body(conn: &Connection) -> usize {
     said.and_then(|v| v["max_body_mb"].as_f64()).filter(|mb| *mb > 0.0).map_or(crate::func::BODY, |mb| ((mb * 1048576.0) as usize).min(crate::func::MAX_SET_BODY))
 }
 
+/// How long one run of the system's functions may take and how many data calls it may make: `run` in `SETTINGS`
+/// (`{"run": {"time_ms": 60000, "calls": 100000}}`), as published or as drafted. The system's own to decide, with no
+/// most: a run holds only this system's writer, so a long one keeps no other system waiting. Either left out is
+/// the server's own (`func::TIME`, `func::MAX_CALLS`). A route's `time_ms` is still that route's.
+pub fn run_limits(conn: &Connection, live: bool) -> (Option<std::time::Duration>, Option<u32>) {
+    let mode = if live { crate::site::Mode::Live } else { crate::site::Mode::Preview };
+    let said = crate::site::file(conn, mode, SETTINGS).ok().flatten().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let n = |key: &str| said.as_ref().and_then(|v| v["run"][key].as_u64()).filter(|n| *n > 0);
+    (n("time_ms").map(std::time::Duration::from_millis), n("calls").map(|c| c.min(u32::MAX as u64) as u32))
+}
+
 /// A route's function address (`func_path`) as the function's own address, and how long the route lets it run.
 pub fn timed(func_path: &str) -> (&str, Option<std::time::Duration>) {
     match func_path.split_once('#') {
@@ -884,6 +895,11 @@ pub fn check(conn: &Connection) -> Result<Value, String> {
     if let Some(text) = crate::site::file(conn, Mode::Preview, SETTINGS)? {
         match serde_json::from_str::<Value>(&text) {
             Ok(v) if v.is_object() => {
+                for key in ["time_ms", "calls"] {
+                    if !v["run"][key].is_null() && v["run"][key].as_u64().is_none_or(|n| n == 0) {
+                        problems.push(format!("{SETTINGS} 的 run.{key} 要是一个大于 0 的整数（没有上限）；不写就用服务器默认的。"));
+                    }
+                }
                 for h in v["hosts"].as_array().into_iter().flatten() {
                     if !h.as_str().is_some_and(|h| host_origin(h.trim().trim_end_matches('/'))) {
                         problems.push(format!("{SETTINGS} 的 hosts 里的 {h} 不是一个服务器的地址：要形如 https://api.example.com，不带路径。"));
