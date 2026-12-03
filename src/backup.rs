@@ -58,6 +58,10 @@ pub fn write(ledger: Option<&Connection>, parts: &[Part], data_dir: &Path, out: 
             let tmp = data_dir.join(format!(".backup-{}.db", rand_suffix()));
             dbs.push((db_entry(p.name), tmp.clone()));
             save_db(p.conn, &tmp)?;
+            // A system's own database on a server is not a file to copy: its owner backs it up.
+            if crate::appdata::file(data_dir, p.name).is_none() {
+                continue;
+            }
             let app = data_dir.join(format!(".backup-{}.db", rand_suffix()));
             dbs.push((app_entry(p.name), app.clone()));
             if !crate::appdata::copy(data_dir, p.name, &app)? {
@@ -474,7 +478,9 @@ fn put(conn: &mut Connection, from: &Path, saved: &Path, ledger: bool) -> Result
 /// without one (an older one, or of a system that had none) leaves none there: the data and the back end restored
 /// are of one moment, and the published migrations make its tables again, empty, when it is next used.
 fn put_app(home: &Path, name: &str, from: Option<&Path>) -> Result<(), String> {
-    let at = crate::appdata::path(home, name);
+    // Where the system's own data is now: a file the environment names, or nowhere here (a server's database is
+    // left as it is).
+    let Some(at) = crate::appdata::file(home, name) else { return Ok(()) };
     if at.exists() {
         let stamp = chrono_now().replace(':', "-");
         let mut aside = at.with_file_name(format!("app.db.before-restore-{stamp}"));

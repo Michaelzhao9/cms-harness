@@ -8,7 +8,10 @@
 //! runs (`appdata::Own`): on a server database runs from different people go on side by side, and the database's
 //! own locking decides between them; on SQLite they read side by side and write one at a time.
 
+mod mysql;
+mod postgres;
 mod sqlite;
+mod tls;
 
 pub use sqlite::{path_of as sqlite_path, Sqlite};
 
@@ -172,6 +175,8 @@ impl Pool {
 pub fn connect(url: &str, name: &str) -> Result<Box<dyn Driver>, String> {
     match url.split_once(':').map_or("", |(scheme, _)| scheme) {
         "sqlite" => Sqlite::open_url(url, name).map(|d| Box::new(d) as Box<dyn Driver>),
+        "postgres" | "postgresql" => postgres::Postgres::open(url, name).map(|d| Box::new(d) as Box<dyn Driver>),
+        "mysql" => mysql::Mysql::open(url, name).map(|d| Box::new(d) as Box<dyn Driver>),
         other => Err(format!("系统“{name}”的数据库地址（服务器环境变量 {}）开头的“{other}:”不认识：可以是 sqlite:、postgres:// 或 mysql://。", crate::appdata::env_key(name))),
     }
 }
