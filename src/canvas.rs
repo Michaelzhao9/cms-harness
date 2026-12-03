@@ -212,8 +212,131 @@ fn attr(s: &str) -> String {
     s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;")
 }
 
-/// Splits `src` (`<path>#<n>`) into its parts.
+// ---- elements a page's own script draws ----
+//
+// What a page's script draws (an app mounted on `<div id="app">`) has no place in a template file. Such an element
+// is known by its nearest template element (its anchor, `<path>#<n>`, or the page's `<body>` when the script draws
+// straight into it) and a CSS selector from there made of what the page itself wrote: `<path>#<n> <sub>`. Its
+// edits are kept, follow their anchor and are written at publish like any other; their rules are the anchor's
+// with the selector after it. Nothing ties them to how the script is written, so any way of drawing a page works.
+
+/// The longest selector of a drawn element, and the most steps, classes and attributes it may have.
+const SUB_LEN: usize = 600;
+const SUB_STEPS: usize = 24;
+
+/// Splits an edit's key into its template element's key and, for an element the page's script draws inside it,
+/// the selector from there.
+pub fn split_key(key: &str) -> (&str, Option<&str>) {
+    match key.split_once(' ') {
+        Some((base, sub)) => (base, Some(sub)),
+        None => (key, None),
+    }
+}
+
+/// The key `key` has once its template element is at position `n` of `path`: a drawn element keeps its selector.
+fn rekey(key: &str, path: &str, n: usize) -> String {
+    match split_key(key).1 {
+        Some(sub) => format!("{path}#{n} {sub}"),
+        None => format!("{path}#{n}"),
+    }
+}
+
+/// Checks the selector of an element a page's script draws. It comes from the preview frame, which runs the
+/// site's own scripts, and ends up in the live site's stylesheet: only one spelling of a few kinds of token is
+/// taken, so nothing in it can end its rule, open another, or close the `<style>` it stands in. Steps are a tag,
+/// then an `#id`, `.class`es, `[data-*]`/`[aria-*]` attributes with a quoted value, and `:nth-of-type(n)`, joined
+/// by ` ` or ` > `; the first may follow `> ` (a child of the anchor).
+pub fn check_sub(sub: &str) -> Result<(), String> {
+    let bad = || format!("“{}”不是画板认得的元素写法：请刷新预览再选。", sub.chars().take(60).collect::<String>());
+    if sub.is_empty() || sub.len() > SUB_LEN {
+        return Err(bad());
+    }
+    let mut rest = sub.strip_prefix("> ").unwrap_or(sub);
+    for _ in 0..SUB_STEPS {
+        rest = step(rest).ok_or_else(bad)?;
+        if rest.is_empty() {
+            return Ok(());
+        }
+        rest = rest.strip_prefix(" > ").or_else(|| rest.strip_prefix(' ')).ok_or_else(bad)?;
+    }
+    Err(bad())
+}
+
+/// The tag of the element a selector names (its last step's).
+pub fn sub_tag(sub: &str) -> &str {
+    let last = sub.rsplit([' ', '>']).next().unwrap_or_default();
+    &last[..last.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).unwrap_or(last.len())]
+}
+
+/// Length of a CSS identifier written plainly (no escapes) at the start of `s`.
+fn ident(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+    let ok = match b.first()? {
+        b'-' => b.get(1).is_some_and(|c| start(*c) || *c == b'-'),
+        c => start(*c),
+    };
+    let len = s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).unwrap_or(s.len());
+    (ok && len <= 100).then_some(len)
+}
+
+/// One step of a selector at the start of `s`; what follows it.
+fn step(s: &str) -> Option<&str> {
+    let lower = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+    let tag = s.find(|c: char| !lower(c)).unwrap_or(s.len());
+    if tag == 0 || !s.as_bytes()[0].is_ascii_lowercase() {
+        return None;
+    }
+    let mut s = &s[tag..];
+    if let Some(r) = s.strip_prefix('#') {
+        s = &r[ident(r)?..];
+    }
+    for _ in 0..=8 {
+        let Some(r) = s.strip_prefix('.') else { break };
+        s = &r[ident(r)?..];
+    }
+    for _ in 0..=4 {
+        let Some(r) = s.strip_prefix('[') else { break };
+        let len = r.find(|c: char| !lower(c)).unwrap_or(r.len());
+        let name = &r[..len];
+        let known = name.strip_prefix("data-").is_some_and(|n| !n.is_empty()) || name.strip_prefix("aria-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_lowercase()));
+        if !known {
+            return None;
+        }
+        let r = &r[len..];
+        s = match r.strip_prefix("=\"") {
+            Some(v) => {
+                // Quoted, with `\"` and `\\` the only escapes; nothing that could end the string or the `<style>`.
+                let b = v.as_bytes();
+                let mut i = 0;
+                while *b.get(i)? != b'"' {
+                    i += if b[i] == b'\\' { matches!(b.get(i + 1)?, b'"' | b'\\').then_some(2)? } else { 1 };
+                }
+                let value = &v[..i];
+                if value.chars().count() > 80 || value.chars().any(|c| c.is_control() || "<>{}".contains(c)) {
+                    return None;
+                }
+                v[i + 1..].strip_prefix(']')?
+            }
+            None => r.strip_prefix(']')?,
+        };
+    }
+    if let Some(r) = s.strip_prefix(":nth-of-type(") {
+        let (digits, after) = r.split_once(')')?;
+        digits.parse::<u32>().ok().filter(|n| (1..=9999).contains(n) && n.to_string() == digits)?;
+        s = after;
+    }
+    // Whatever comes next is a combinator or the end.
+    (s.is_empty() || s.starts_with(' ')).then_some(s)
+}
+
+/// Splits `src` (`<path>#<n>`, or `<path>#<n> <sub>` for an element the page's script draws in it) into the template
+/// element's parts.
 pub fn parse_src(src: &str) -> Option<(&str, usize)> {
+    let (src, sub) = split_key(src);
+    if sub.is_some_and(|s| check_sub(s).is_err()) {
+        return None;
+    }
     let (path, digits) = src.rsplit_once('#')?;
     let n: usize = digits.parse().ok().filter(|n| *n > 0)?;
     // One spelling per element: no signs or leading zeros.
@@ -245,6 +368,10 @@ pub fn record_of(path: &str) -> Option<(i64, &str)> {
 
 /// A `src` that names an element of a record's rich text: (record, field, position).
 pub fn parse_record_src(src: &str) -> Option<(i64, &str, usize)> {
+    let (src, sub) = split_key(src);
+    if sub.is_some_and(|s| check_sub(s).is_err()) {
+        return None;
+    }
     let (path, digits) = src.rsplit_once('#')?;
     let n: usize = digits.parse().ok().filter(|n: &usize| *n > 0 && n.to_string() == digits)?;
     record_of(path).map(|(id, field)| (id, field, n))
@@ -253,9 +380,14 @@ pub fn parse_record_src(src: &str) -> Option<(i64, &str, usize)> {
 /// The key of an edit, whichever kind of source its element is in: (path, position).
 fn parse_key(key: &str) -> Option<(&str, usize)> {
     parse_src(key).or_else(|| {
-        let (path, _) = key.rsplit_once('#')?;
+        let (path, _) = split_key(key).0.rsplit_once('#')?;
         parse_record_src(key).map(|(_, _, n)| (path, n))
     })
+}
+
+/// The edits of the element at `base` (`<path>#<n>`) and of the elements its page's script draws inside it.
+fn group<'a>(doc: &'a Value, base: &'a str) -> impl Iterator<Item = (&'a String, &'a Value)> {
+    doc["els"].as_object().into_iter().flatten().filter(move |(k, _)| split_key(k).0 == base)
 }
 
 /// After the element at position `n` of `path`, with the `held` start tags it holds, was copied to position `to`
@@ -263,18 +395,19 @@ fn parse_key(key: &str) -> Option<(&str, usize)> {
 pub fn copy_edits(doc: &Value, path: &str, n: usize, to: usize, held: usize, src: &str) -> Value {
     let mut doc = doc.clone();
     let tags = tags(src);
-    for i in 0..held {
-        let Some(el) = doc["els"].get(format!("{path}#{}", n + i)).cloned() else { continue };
-        let Some(tag) = tags.get(to + i - 1) else { continue };
-        let mut el = el;
+    let Some(els) = doc["els"].as_object().cloned() else { return doc };
+    for (key, mut el) in els {
+        let Some(m) = parse_key(&key).filter(|(p, m)| *p == path && (n..n + held).contains(m)).map(|(_, m)| m) else { continue };
+        let Some(tag) = tags.get(to + m - n - 1) else { continue };
         el["fp"] = json!(fingerprint(src, tag));
-        doc["els"][format!("{path}#{}", to + i)] = el;
+        doc["els"][rekey(&key, path, to + m - n)] = el;
     }
     doc
 }
 
-/// Where each of `doc`'s edits for the file at `path` lands in `src` now: position → edit key. An edit whose
-/// element moved follows its fingerprint when exactly one element has it.
+/// Where each of `doc`'s edits for the file at `path` lands in `src` now: position → the key of the element there
+/// (`<path>#<n>`, also for the edits of what its page's script draws inside it). An edit whose element moved
+/// follows its fingerprint when exactly one element has it.
 pub fn resolve(doc: &Value, path: &str, src: &str, tags: &[Tag]) -> HashMap<usize, String> {
     let mut out = HashMap::new();
     let Some(els) = doc["els"].as_object() else { return out };
@@ -289,7 +422,7 @@ pub fn resolve(doc: &Value, path: &str, src: &str, tags: &[Tag]) -> HashMap<usiz
             (same.len() == 1).then(|| same[0])
         });
         if let Some(n) = at {
-            out.insert(n, key.clone());
+            out.insert(n, split_key(key).0.to_string());
         }
     }
     out
@@ -316,16 +449,20 @@ pub fn annotate(path: &str, src: &str, doc: &Value, preview: bool, mark: Option<
     let mut out = String::with_capacity(src.len() + tags.len() * 24);
     let mut from = 0;
     for t in &tags {
-        if UNMARKED.contains(&t.name.as_str()) || t.name.contains('{') {
+        // The body is not drawn, but a page's script may draw straight into it: it is the anchor of what is drawn
+        // there (`data-hc-body`).
+        let body = t.name == "body";
+        if (UNMARKED.contains(&t.name.as_str()) && !body) || t.name.contains('{') {
             continue;
         }
         let mut add = String::new();
         if preview {
-            add.push_str(&format!(" data-hc-src=\"{}#{}\"", attr(path), t.n));
+            add.push_str(&format!(" data-hc-{}=\"{}#{}\"", if body { "body" } else { "src" }, attr(path), t.n));
         }
-        if let Some(key) = edited.get(&t.n) {
-            add.push_str(&format!(" data-hc=\"{}\"", id(key)));
-            if let Some((n, _)) = mark.filter(|(_, live)| live["els"][key] != doc["els"][key]) {
+        if let Some(base) = edited.get(&t.n) {
+            add.push_str(&format!(" data-hc=\"{}\"", id(base)));
+            let changed = |live: &Value| group(doc, base).any(|(k, el)| live["els"][k] != *el) || group(live, base).any(|(k, _)| doc["els"].get(k).is_none());
+            if let Some((n, _)) = mark.filter(|(_, live)| changed(live)) {
                 add.push_str(&format!(" data-hc-change=\"{n}\""));
             }
         }
@@ -633,7 +770,14 @@ fn rule(key: &str, props: &Map<String, Value>, scaled: bool) -> Option<String> {
     if props.contains_key("width") || props.contains_key("height") {
         extra.push_str(";box-sizing:border-box !important;max-width:none !important");
     }
-    let sel = format!("[data-hc=\"{}\"]", id(key));
+    let sel = match split_key(key) {
+        (base, None) => format!("[data-hc=\"{}\"]", id(base)),
+        // What the page's script draws inside it; a selector that is not one the canvas makes is never written.
+        (base, Some(sub)) => format!("[data-hc=\"{}\"] {sub}", id(base)),
+    };
+    if split_key(key).1.is_some_and(|sub| check_sub(sub).is_err()) {
+        return None;
+    }
     let mut out = format!("{sel}{{{}{extra}}}", decls.join(";"));
     // A stacking order needs a position; at zero specificity, so a sticky or fixed one the page gives it wins.
     if props.contains_key("z-index") {
@@ -803,6 +947,244 @@ pub fn label(src: &str, tag: &Tag) -> Value {
     json!({ "tag": tag.name, "text": text })
 }
 
+// ---- text a page's script draws ----
+
+/// How a text is written in a file: as markup text, or inside a string of a script (by its quote: `'`, `"`, `` ` ``).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Spot {
+    Markup,
+    Quoted(u8),
+}
+
+/// The texts a file writes out, as byte ranges without the whitespace around them: in a page (`.html`) the text
+/// between its tags and the strings of its `<script>`s; in any other text file its strings. A string is cut where
+/// markup inside it (`"<td>已付</td>"`) or a template's `${…}` stands. Nothing here knows how a script draws: a text
+/// a page shows and its files write once, as text, is that text wherever the script puts it.
+pub fn texts(path: &str, src: &str) -> Vec<(usize, usize, Spot)> {
+    let mut out = vec![];
+    if !path.ends_with(".html") {
+        script_texts(src, 0, &mut out);
+        return out;
+    }
+    let b = src.as_bytes();
+    let (mut i, mut from) = (0, 0);
+    while i < b.len() {
+        let rest = &src[i..];
+        if let Some(len) = skip_block(rest) {
+            push_text(src, from, i, Spot::Markup, &mut out);
+            i += len;
+            from = i;
+        } else if b[i] == b'<' && b.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'/' || *c == b'!') {
+            push_text(src, from, i, Spot::Markup, &mut out);
+            let name = rest[1..1 + tag_name_len(rest)].to_ascii_lowercase();
+            i += tag_end(rest);
+            if RAW.contains(&name.as_str()) {
+                let len = raw_len(&src[i..], &name);
+                match name.as_str() {
+                    "script" => script_texts(&src[i..i + len], i, &mut out),
+                    "style" => {}
+                    _ => push_text(src, i, i + len, Spot::Markup, &mut out),
+                }
+                i += len;
+            }
+            from = i;
+        } else {
+            i += rest.chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    push_text(src, from, b.len(), Spot::Markup, &mut out);
+    out
+}
+
+/// `src[a..b]` without the whitespace around it, when anything is left.
+fn push_text(src: &str, a: usize, b: usize, spot: Spot, out: &mut Vec<(usize, usize, Spot)>) {
+    let s = &src[a..b];
+    let t = s.trim_start();
+    let a = a + s.len() - t.len();
+    let t = t.trim_end();
+    if !t.is_empty() {
+        out.push((a, a + t.len(), spot));
+    }
+}
+
+/// The text of a string (`js[a..b]`, quoted with `q`; `at` is where `js` stands in its file), cut at markup in it.
+fn push_quoted(js: &str, at: usize, a: usize, b: usize, q: u8, out: &mut Vec<(usize, usize, Spot)>) {
+    let mut here = vec![];
+    let (mut i, mut from) = (a, a);
+    while i < b {
+        let rest = &js[i..b];
+        if rest.starts_with('<') && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/') {
+            push_text(js, from, i, Spot::Quoted(q), &mut here);
+            i = rest.find('>').map_or(b, |g| i + g + 1);
+            from = i;
+        } else {
+            i += rest.chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    push_text(js, from, b, Spot::Quoted(q), &mut here);
+    out.extend(here.into_iter().map(|(x, y, spot)| (x + at, y + at, spot)));
+}
+
+/// The strings of a script (or of anything written like one: JSON, CSS), skipping its comments and regular
+/// expressions; `at` is where it stands in its file.
+fn script_texts(js: &str, at: usize, out: &mut Vec<(usize, usize, Spot)>) {
+    let b = js.as_bytes();
+    // `true`: in the text of a template literal; `false`: in code inside its `${ }`, with the braces opened there.
+    let mut stack: Vec<(bool, usize)> = vec![];
+    // The last thing of the code before a `/`: after a value it divides, else it begins a regular expression.
+    let mut prev = b'(';
+    let (mut i, mut chunk) = (0, 0);
+    while i < b.len() {
+        let c = b[i];
+        if let Some((true, _)) = stack.last() {
+            match c {
+                b'\\' => i += 2,
+                b'`' => {
+                    push_quoted(js, at, chunk, i, b'`', out);
+                    stack.pop();
+                    prev = b')';
+                    i += 1;
+                }
+                b'$' if b.get(i + 1) == Some(&b'{') => {
+                    push_quoted(js, at, chunk, i, b'`', out);
+                    stack.push((false, 0));
+                    prev = b'(';
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+        match c {
+            b'/' if b.get(i + 1) == Some(&b'/') => i = js[i..].find('\n').map_or(b.len(), |n| i + n),
+            b'/' if b.get(i + 1) == Some(&b'*') => i = js[i + 2..].find("*/").map_or(b.len(), |n| i + n + 4),
+            b'/' if b"(,=:[!&|?{};+-*%<>~^".contains(&prev) => {
+                i = regex_end(b, i);
+                prev = b')';
+            }
+            b'\'' | b'"' => {
+                let mut j = i + 1;
+                while j < b.len() && b[j] != c && b[j] != b'\n' {
+                    j += if b[j] == b'\\' { 2 } else { 1 };
+                }
+                let j = j.min(b.len());
+                push_quoted(js, at, i + 1, j, c, out);
+                i = j + 1;
+                prev = b')';
+            }
+            b'`' => {
+                stack.push((true, 0));
+                i += 1;
+                chunk = i;
+            }
+            b'{' | b'}' => {
+                match (c, stack.last_mut()) {
+                    (b'{', Some((false, d))) => *d += 1,
+                    (b'}', Some((false, 0))) => {
+                        stack.pop();
+                        chunk = i + 1;
+                    }
+                    (b'}', Some((false, d))) => *d -= 1,
+                    _ => {}
+                }
+                prev = c;
+                i += 1;
+            }
+            c if c.is_ascii_whitespace() => i += 1,
+            _ => {
+                prev = c;
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Where the regular expression whose `/` is at `i` ends; right after `i` when it is no regular expression after all.
+fn regex_end(b: &[u8], i: usize) -> usize {
+    let (mut j, mut class) = (i + 1, false);
+    while j < b.len() {
+        match b[j] {
+            b'\\' => j += 1,
+            b'[' => class = true,
+            b']' => class = false,
+            b'/' if !class => return j + 1,
+            b'\n' => return i + 1,
+            _ => {}
+        }
+        j += 1;
+    }
+    i + 1
+}
+
+/// Why a text a page shows is not changed where it is written.
+#[derive(Debug, PartialEq)]
+pub enum NotFound {
+    /// No file writes it as a text: it comes from data, or the script puts it together.
+    Nowhere,
+    /// Written as a text in this many places: which one is meant cannot be told, and one may be a value the
+    /// programs compare (a status).
+    Many(usize),
+    /// Written once, in a file of the server's (`_fn/`, `_server/`): a value its programs use, not a word on a page.
+    Server(String),
+}
+
+/// Text with every run of whitespace as one space and none at its ends, as a page shows it.
+fn squash(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Where the text `was` (as the page showed it) is written in `files` (path, source), when that is one place in a
+/// file the browser loads: (which file, the text's byte range, how it is written).
+pub fn find_text(files: &[(String, String)], was: &str) -> Result<(usize, usize, usize, Spot), NotFound> {
+    let want = squash(was);
+    if want.is_empty() {
+        return Err(NotFound::Nowhere);
+    }
+    let mut found = vec![];
+    for (i, (path, src)) in files.iter().enumerate() {
+        for (a, b, spot) in texts(path, src) {
+            let raw = &src[a..b];
+            let shown = if spot == Spot::Markup { html_text(raw) } else { raw.to_string() };
+            if squash(&shown) == want {
+                found.push((i, a, b, spot));
+            }
+        }
+    }
+    match found.as_slice() {
+        [] => Err(NotFound::Nowhere),
+        [(i, ..)] if files[*i].0.starts_with('_') => Err(NotFound::Server(files[*i].0.clone())),
+        [one] => Ok(*one),
+        many => Err(NotFound::Many(many.len())),
+    }
+}
+
+/// `src` with the text at `a..b` (written as `spot` says) replaced by `text`, written the way that place needs.
+pub fn put_text(src: &str, a: usize, b: usize, spot: Spot, text: &str) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("文字不能是空的：要它不出现，就在这个宽度隐藏它。".into());
+    }
+    if text.chars().count() > 500 {
+        return Err("文字太长了（最多 500 字）。".into());
+    }
+    if text.chars().any(char::is_control) {
+        return Err("这里只能写一行字。".into());
+    }
+    let written = match spot {
+        Spot::Markup => escape_text(text),
+        Spot::Quoted(q) => {
+            // The script may put the string into the page as markup: nothing in it may be read as markup.
+            if text.contains(['<', '>', '&']) {
+                return Err("写在脚本里的字不能有 < > & 这几个符号：请在对话里说。".into());
+            }
+            let q = q as char;
+            let out = text.replace('\\', "\\\\").replace(q, &format!("\\{q}"));
+            if q == '`' { out.replace("${", "\\${") } else { out }
+        }
+    };
+    Ok(format!("{}{written}{}", &src[..a], &src[b..]))
+}
+
 // ---- links ----
 
 /// An address a hand edit may point a link at: a page of this site, a place on the page, a web address, an
@@ -954,8 +1336,8 @@ pub fn trade(doc: &Value, path: &str, at: usize, a: usize, b: usize) -> Value {
     let mut out = Map::new();
     for (key, el) in els {
         let to = match parse_key(key).filter(|(p, _)| *p == path).map(|(_, n)| n) {
-            Some(n) if (at..at + a).contains(&n) => format!("{path}#{}", n + b),
-            Some(n) if (at + a..at + a + b).contains(&n) => format!("{path}#{}", n - a),
+            Some(n) if (at..at + a).contains(&n) => rekey(key, path, n + b),
+            Some(n) if (at + a..at + a + b).contains(&n) => rekey(key, path, n - a),
             _ => key.clone(),
         };
         out.insert(to, el.clone());
@@ -975,7 +1357,7 @@ pub fn shift(doc: &Value, path: &str, from: usize, by: isize) -> Value {
         match moved {
             Some(n) if by < 0 && n < from + by.unsigned_abs() => {}
             Some(n) => {
-                out.insert(format!("{path}#{}", (n as isize + by) as usize), el.clone());
+                out.insert(rekey(key, path, (n as isize + by) as usize), el.clone());
             }
             None => {
                 out.insert(key.clone(), el.clone());
@@ -1428,7 +1810,7 @@ pub fn remap(doc: &Value, path: &str, old: &str, new: &str) -> (Value, Vec<Strin
                 };
                 match found {
                     Some(m) => {
-                        out.insert(format!("{path}#{m}"), el.clone());
+                        out.insert(rekey(key, path, m), el.clone());
                     }
                     None => lost.push(key.clone()),
                 }
@@ -1449,7 +1831,14 @@ pub fn edits_of(doc: &Value, path: &str) -> Vec<Value> {
         .into_iter()
         .flatten()
         .filter(|(k, _)| parse_key(k).is_some_and(|(p, _)| p == path))
-        .map(|(k, el)| json!({ "element": k, "is": el["fp"], "style": el["style"] }))
+        .map(|(k, el)| {
+            let mut out = json!({ "element": k, "is": el["fp"], "style": el["style"] });
+            if let Some(sub) = split_key(k).1 {
+                // Not in the file: what the page's script draws inside that element, matched by this selector.
+                out["drawn_by_script"] = json!(sub);
+            }
+            out
+        })
         .collect()
 }
 
@@ -1522,12 +1911,13 @@ const EDITS_CLOSE: &str = "<!-- /hc:edits -->";
 /// The attribute an element written into carries; its rules name it by it.
 pub const STYLED: &str = "data-hc-style";
 
-/// What was written into a file: (page, "" for every page; element; width) → properties.
+/// What was written into a file: (page, "" for every page; element, as its id, with the selector of what its
+/// page's script draws inside it after a space; width) → properties.
 type Written = std::collections::BTreeMap<(String, String, String), Map<String, Value>>;
 
 /// One element's properties for one width, as the file keeps them. At no specificity (`:where`), so an edit made
 /// on the canvas since (`[data-hc]`) wins over it in the preview, and important, so it wins over the page's own.
-fn written_rule(id: &str, tier: &str, props: &Map<String, Value>) -> Option<String> {
+fn written_rule(el: &str, tier: &str, props: &Map<String, Value>) -> Option<String> {
     let mut decls: Vec<String> = props.iter().filter_map(|(p, v)| v.as_str().and_then(|v| check(p, v).ok()).map(|v| format!("{p}:{v} !important"))).collect();
     if decls.is_empty() {
         return None;
@@ -1542,7 +1932,10 @@ fn written_rule(id: &str, tier: &str, props: &Map<String, Value>) -> Option<Stri
     if props.contains_key("z-index") {
         decls.push("position:relative".into());
     }
-    let rule = format!(":where([{STYLED}=\"{id}\"]){{{}}}", decls.join(";"));
+    let rule = match split_key(el) {
+        (id, None) => format!(":where([{STYLED}=\"{id}\"]){{{}}}", decls.join(";")),
+        (id, Some(sub)) => format!(":where([{STYLED}=\"{id}\"] {sub}){{{}}}", decls.join(";")),
+    };
     let media = TIERS.iter().find(|(t, _)| *t == tier)?.1;
     Some(if media.is_empty() { rule } else { format!("@media {media}{{{rule}}}") })
 }
@@ -1556,7 +1949,14 @@ fn read_rule(line: &str) -> Option<(String, String, Map<String, Value>)> {
         }
         None => ("all", line),
     };
-    let (id, decls) = rule.strip_prefix(":where([data-hc-style=\"")?.split_once("\"]){")?;
+    // A selector holds no `{` (`check_sub`): the first `){` ends it.
+    let (sel, decls) = rule.strip_prefix(":where([data-hc-style=\"")?.split_once("){")?;
+    let (id, sub) = sel.split_once("\"]")?;
+    let el = match sub.strip_prefix(' ') {
+        Some(sub) if check_sub(sub).is_ok() => format!("{id} {sub}"),
+        None if sub.is_empty() => id.to_string(),
+        _ => return None,
+    };
     let mut props = Map::new();
     for decl in decls.strip_suffix('}')?.split(';') {
         let Some((p, v)) = decl.split_once(':') else { continue };
@@ -1564,7 +1964,7 @@ fn read_rule(line: &str) -> Option<(String, String, Map<String, Value>)> {
             props.insert(p.to_string(), json!(v));
         }
     }
-    Some((id.to_string(), tier.to_string(), props))
+    Some((el, tier.to_string(), props))
 }
 
 /// What was written into `src` at earlier publishes, and where it stands.
@@ -1604,12 +2004,23 @@ fn inert(text: &str) -> String {
 
 /// The markup of what is written into a file: nothing when nothing is.
 fn region(w: &Written) -> String {
-    let mut pages: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
-    for ((page, id, tier), props) in w {
-        if let Some(rule) = written_rule(id, tier, props) {
-            pages.entry(page.as_str()).or_default().push(rule);
+    let mut pages: std::collections::BTreeMap<&str, Vec<(u8, String)>> = Default::default();
+    for ((page, el, tier), props) in w {
+        if let Some(rule) = written_rule(el, tier, props) {
+            // Every rule here weighs nothing (`:where`): the later one wins. What is drawn inside an element comes
+            // after it, and one element alone (`:nth-of-type`) after every one of its kind.
+            let rank = match split_key(el).1 {
+                None => 0,
+                Some(sub) if !sub.contains(":nth-of-type(") => 1,
+                Some(_) => 2,
+            };
+            pages.entry(page.as_str()).or_default().push((rank, rule));
         }
     }
+    for rules in pages.values_mut() {
+        rules.sort_by_key(|(rank, _)| *rank);
+    }
+    let pages: std::collections::BTreeMap<&str, Vec<String>> = pages.into_iter().map(|(p, rules)| (p, rules.into_iter().map(|(_, r)| r).collect())).collect();
     if pages.is_empty() {
         return String::new();
     }
@@ -1700,12 +2111,19 @@ pub fn bake(doc: &Value, path: &str, src: &str) -> Option<String> {
                 fresh
             }
         };
-        let el = &doc["els"][&key];
-        let scopes = std::iter::once((String::new(), &el["style"])).chain(el["pages"].as_object().into_iter().flatten().map(|(p, s)| (page_key(p).to_string(), s)));
-        for (page, style) in scopes {
-            for (tier, props) in style.as_object().into_iter().flatten() {
-                if let Some(props) = props.as_object() {
-                    w.entry((page.clone(), id.clone(), tier.clone())).or_default().extend(props.clone());
+        // Its own edits and those of what its page's script draws inside it.
+        for (k, el) in group(doc, &key) {
+            let sel = match split_key(k).1 {
+                Some(sub) if check_sub(sub).is_ok() => format!("{id} {sub}"),
+                Some(_) => continue,
+                None => id.clone(),
+            };
+            let scopes = std::iter::once((String::new(), &el["style"])).chain(el["pages"].as_object().into_iter().flatten().map(|(p, s)| (page_key(p).to_string(), s)));
+            for (page, style) in scopes {
+                for (tier, props) in style.as_object().into_iter().flatten() {
+                    if let Some(props) = props.as_object() {
+                        w.entry((page.clone(), sel.clone(), tier.clone())).or_default().extend(props.clone());
+                    }
                 }
             }
         }
@@ -1717,11 +2135,20 @@ pub fn bake(doc: &Value, path: &str, src: &str) -> Option<String> {
     Some(put_written(&out, &w))
 }
 
-/// Takes `prop` for `tier` (on every page, or on `page` alone) out of what an earlier publish wrote into `src` for
-/// the element `tag`, so it looks as its page makes it again: the new source and the value it had. `None` when
-/// nothing of the kind is written there.
-pub fn unbake(src: &str, tag: &Tag, page: Option<&str>, tier: &str, prop: &str) -> Option<(String, String)> {
+/// How what was written into a file names the element `tag`, or (`sub`) what its page's script draws inside it.
+fn written_as(src: &str, tag: &Tag, sub: Option<&str>) -> Option<String> {
     let id = attrs(src, tag).into_iter().find(|a| a.name == STYLED)?.value;
+    Some(match sub {
+        Some(sub) => format!("{id} {sub}"),
+        None => id,
+    })
+}
+
+/// Takes `prop` for `tier` (on every page, or on `page` alone) out of what an earlier publish wrote into `src` for
+/// the element `tag` (or, `sub`, what its page's script draws inside it), so it looks as its page makes it again:
+/// the new source and the value it had. `None` when nothing of the kind is written there.
+pub fn unbake(src: &str, tag: &Tag, sub: Option<&str>, page: Option<&str>, tier: &str, prop: &str) -> Option<(String, String)> {
+    let id = written_as(src, tag, sub)?;
     let (mut w, _) = written(src);
     let k = (page.map_or(String::new(), |p| page_key(p).to_string()), id, tier.to_string());
     let props = w.get_mut(&k)?;
@@ -1732,10 +2159,10 @@ pub fn unbake(src: &str, tag: &Tag, page: Option<&str>, tier: &str, prop: &str) 
     Some((put_written(src, &w), was))
 }
 
-/// The widths (other than `all`) for which an earlier publish wrote looks into `src` for the element `tag`, on every
-/// page or on `page`.
-pub fn written_tiers(src: &str, tag: &Tag, page: &str) -> Vec<String> {
-    let Some(id) = attrs(src, tag).into_iter().find(|a| a.name == STYLED).map(|a| a.value) else { return vec![] };
+/// The widths (other than `all`) for which an earlier publish wrote looks into `src` for the element `tag` (or, `sub`,
+/// what its page's script draws inside it), on every page or on `page`.
+pub fn written_tiers(src: &str, tag: &Tag, sub: Option<&str>, page: &str) -> Vec<String> {
+    let Some(id) = written_as(src, tag, sub) else { return vec![] };
     let w = written(src).0;
     TIERS
         .iter()
@@ -1745,10 +2172,11 @@ pub fn written_tiers(src: &str, tag: &Tag, page: &str) -> Vec<String> {
         .collect()
 }
 
-/// Takes everything an earlier publish wrote into `src` for the element `tag` at width `tier` (on every page and on
-/// each one) out of it, as `reset_tier` does with the edits that wait. `None` when nothing is written there.
-pub fn unbake_tier(src: &str, tag: &Tag, tier: &str) -> Option<String> {
-    let id = attrs(src, tag).into_iter().find(|a| a.name == STYLED)?.value;
+/// Takes everything an earlier publish wrote into `src` for the element `tag` (or, `sub`, what its page's script
+/// draws inside it) at width `tier` (on every page and on each one) out of it, as `reset_tier` does with the edits
+/// that wait. `None` when nothing is written there.
+pub fn unbake_tier(src: &str, tag: &Tag, sub: Option<&str>, tier: &str) -> Option<String> {
+    let id = written_as(src, tag, sub)?;
     let mut w = written(src).0;
     let before = w.len();
     w.retain(|(_, i, t), _| !(*i == id && t == tier));
@@ -1802,7 +2230,7 @@ mod tests {
         let out = annotate("index.html", PAGE, &json!({}), true, None);
         assert!(out.contains("<h1 data-hc-src=\"index.html#6\" class=\"{{ c }}\">"));
         assert!(out.contains("<a data-hc-src=\"index.html#9\" href"));
-        assert!(!out.contains("<body data-hc"));
+        assert!(!out.contains("<body data-hc-src") && out.contains("<body data-hc-body=\"index.html#5\">"));
         assert_eq!(annotate("index.html", PAGE, &json!({}), false, None), PAGE);
 
         let doc = set_style(&json!({}), "index.html#6", &fingerprint(PAGE, &tags(PAGE)[5]), None, "all", "color", Some("#FFF")).unwrap();
@@ -2073,18 +2501,18 @@ mod written_tests {
         assert!(out.contains(&format!(":where([data-hc-style=\"{h1}\"]){{color:#00ff00 !important}}")) && !out.contains("#ff0000"), "{out}");
         assert_eq!(out.matches("data-hc-style=\"").count(), 2 + 3, "two elements, three rules");
         let tag = tags(&out)[n - 1].clone();
-        assert_eq!(written_tiers(&out, &tag, "/"), ["mobile"]);
+        assert_eq!(written_tiers(&out, &tag, None, "/"), ["mobile"]);
 
         // Taken out: one property, a whole width, the rest; with nothing left, nothing of it is in the file.
         // Each time on the element as the new source has it: what is written sits before it.
         let h1_of = |src: &str| tags(src).into_iter().find(|t| t.name == "h1").unwrap();
-        let (out, was) = unbake(&out, &tag, None, "all", "color").unwrap();
+        let (out, was) = unbake(&out, &tag, None, None, "all", "color").unwrap();
         assert_eq!(was, "#00ff00");
-        assert!(unbake(&out, &h1_of(&out), None, "all", "color").is_none());
-        let out = unbake_tier(&out, &h1_of(&out), "mobile").unwrap();
-        assert!(written_tiers(&out, &h1_of(&out), "/").is_empty() && out.contains("hc:edits"), "{out}");
+        assert!(unbake(&out, &h1_of(&out), None, None, "all", "color").is_none());
+        let out = unbake_tier(&out, &h1_of(&out), None, "mobile").unwrap();
+        assert!(written_tiers(&out, &h1_of(&out), None, "/").is_empty() && out.contains("hc:edits"), "{out}");
         let p_tag = tags(&out).into_iter().find(|t| t.name == "p").unwrap();
-        let (out, _) = unbake(&out, &p_tag, Some("/about"), "all", "z-index").unwrap();
+        let (out, _) = unbake(&out, &p_tag, None, Some("/about"), "all", "z-index").unwrap();
         assert!(!out.contains("hc:edits") && out.contains("</title></head>"), "{out}");
     }
 
@@ -2097,5 +2525,184 @@ mod written_tests {
         assert!(crate::site::check_file("a.html", &out).is_ok());
         assert_eq!(edited_files(&doc), ["a.html"]);
         assert!(without_file(&doc, "a.html")["els"].as_object().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod drawn_tests {
+    use super::*;
+
+    #[test]
+    fn a_drawn_element_is_named_by_one_spelling_of_a_few_tokens() {
+        for ok in [
+            "td",
+            "> div > span",
+            "aside.side > nav > a.nav-item",
+            "table.orders tr:nth-of-type(3) > td:nth-of-type(2)",
+            "button#save.btn.btn-primary",
+            "div[data-view=\"orders\"] > span[aria-label=\"关 \\\"闭\\\\\"]",
+            "x-card._a.-b",
+            "a[data-on]",
+        ] {
+            assert!(check_sub(ok).is_ok(), "{ok}");
+            assert!(parse_src(&format!("index.html#3 {ok}")) == Some(("index.html", 3)), "{ok}");
+        }
+        for bad in [
+            "",
+            " td",
+            "td ",
+            "td  span",
+            "td>span",
+            "td >span",
+            "> > td",
+            "TD",
+            "*",
+            "td,body",
+            "td{color:red}",
+            "td}body{display:none",
+            "td;color:red",
+            "td:hover",
+            "td::before",
+            "td:nth-of-type(0)",
+            "td:nth-of-type(01)",
+            "td:nth-of-type(2n)",
+            "td.2col",
+            "td.a\\:b",
+            "td#",
+            "td[onclick]",
+            "td[style=\"x\"]",
+            "td[data-x='a']",
+            "td[data-x=\"a\"b\"]",
+            "td[data-x=\"a\\b\"]",
+            "td[data-x=\"</style><script>\"]",
+            "td[data-x=\"{{ 7*7 }}\"]",
+            "td[data-x=\"a\nb\"]",
+            "td[data-x=\"a\"",
+            "td:nth-of-type(2)x",
+            "td\u{a0}span",
+        ] {
+            assert!(check_sub(bad).is_err(), "{bad:?}");
+            assert!(parse_src(&format!("index.html#3 {bad}")).is_none() || bad.is_empty(), "{bad:?}");
+        }
+        assert!(check_sub(&vec!["div"; SUB_STEPS + 1].join(" > ")).is_err());
+        assert!(check_sub(&vec!["div"; SUB_STEPS].join(" > ")).is_ok());
+        assert!(check_sub(&format!("div.{}", "a".repeat(SUB_LEN))).is_err());
+        assert_eq!(sub_tag("aside.side > nav > a.nav-item:nth-of-type(2)"), "a");
+        assert_eq!(sub_tag("td"), "td");
+    }
+
+    const APP: &str = "<!doctype html><html><head><title>t</title></head><body><header><h1>后台</h1></header><div id=\"app\"></div><script src=\"/app.js\"></script></body></html>";
+
+    #[test]
+    fn edits_of_drawn_elements_mark_their_anchor_and_reach_its_sheet() {
+        let fp = fingerprint(APP, &tags(APP)[6]);
+        assert!(fp.starts_with("div|id=app"), "{fp}");
+        let doc = set_style(&json!({}), "index.html#7 table.orders td", &fp, None, "all", "color", Some("#123456")).unwrap();
+        let doc = set_style(&doc, "index.html#7 table.orders tr:nth-of-type(2) > td:nth-of-type(1)", &fp, None, "mobile", "display", Some("none")).unwrap();
+        let id = id("index.html#7");
+        // Only drawn edits: the anchor carries the id, in the preview and live.
+        let live = annotate("index.html", APP, &doc, false, None);
+        assert!(live.contains(&format!("<div data-hc=\"{id}\" id=\"app\">")), "{live}");
+        let preview = annotate("index.html", APP, &doc, true, Some((4, &json!({}))));
+        assert!(preview.contains(&format!("<div data-hc-src=\"index.html#7\" data-hc=\"{id}\" data-hc-change=\"4\" id=\"app\">")), "{preview}");
+        assert!(preview.contains("<body data-hc-body=\"index.html#4\">"), "{preview}");
+        // Unchanged since the live one: not marked.
+        assert!(!annotate("index.html", APP, &doc, true, Some((4, &doc))).contains("data-hc-change"));
+        let sheet = css(&doc, "/").unwrap();
+        assert!(sheet.contains(&format!("[data-hc=\"{id}\"] table.orders td{{color:#123456 !important}}")), "{sheet}");
+        assert!(sheet.contains(&format!("@media (max-width: 599.98px){{[data-hc=\"{id}\"] table.orders tr:nth-of-type(2) > td:nth-of-type(1){{display:none !important}}}}")), "{sheet}");
+        // A key that was not made here never reaches a sheet.
+        let mut sly = doc.clone();
+        sly["els"]["index.html#7 td}body{display:none"] = json!({ "fp": fp, "style": { "all": { "color": "#000" } } });
+        assert!(!css(&sly, "/").unwrap().contains("body{"));
+        assert_eq!(edits_of(&doc, "index.html")[0]["drawn_by_script"], "table.orders td");
+        assert_eq!(edited_files(&doc), ["index.html"]);
+        assert!(without_file(&doc, "index.html")["els"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn edits_of_drawn_elements_follow_their_anchor() {
+        let fp = fingerprint(APP, &tags(APP)[6]);
+        let doc = set_style(&json!({}), "index.html#7 td", &fp, None, "all", "color", Some("#111")).unwrap();
+        let doc = set_style(&doc, "index.html#7", &fp, None, "all", "padding", Some("8px")).unwrap();
+        // Something went in above the anchor: its edits and its drawn ones move with it.
+        let moved = APP.replace("<header>", "<nav>x</nav><header>");
+        let (after, lost) = remap(&doc, "index.html", APP, &moved);
+        assert!(lost.is_empty());
+        assert!(after["els"].get("index.html#8 td").is_some() && after["els"].get("index.html#8").is_some(), "{after}");
+        assert_eq!(resolve(&after, "index.html", &moved, &tags(&moved)).get(&8).map(String::as_str), Some("index.html#8"));
+        let shifted = shift(&doc, "index.html", 5, 2);
+        assert!(shifted["els"].get("index.html#9 td").is_some(), "{shifted}");
+        let dropped = shift(&doc, "index.html", 7, -1);
+        assert!(dropped["els"].as_object().unwrap().is_empty(), "{dropped}");
+        let traded = trade(&doc, "index.html", 5, 2, 1);
+        assert!(traded["els"].get("index.html#5 td").is_some(), "{traded}");
+        let copied = copy_edits(&doc, "index.html", 7, 8, 1, &APP.replace("</div>", "</div><div id=\"app\"></div>"));
+        assert!(copied["els"].get("index.html#8 td").is_some(), "{copied}");
+        // The anchor is gone: so are they.
+        let (_, lost) = remap(&doc, "index.html", APP, &APP.replace("<div id=\"app\"></div>", ""));
+        assert_eq!(lost.len(), 2);
+    }
+
+    #[test]
+    fn drawn_edits_are_written_into_the_anchors_file_after_its_own() {
+        let fp = fingerprint(APP, &tags(APP)[6]);
+        let doc = set_style(&json!({}), "index.html#7 table.orders td:nth-of-type(2)", &fp, None, "all", "color", Some("#222222")).unwrap();
+        let doc = set_style(&doc, "index.html#7 table.orders td", &fp, None, "all", "color", Some("#111111")).unwrap();
+        let out = bake(&doc, "index.html", APP).unwrap();
+        let (id, body_id) = (id("index.html#7"), id("index.html#4"));
+        assert!(out.contains(&format!("<div data-hc-style=\"{id}\" id=\"app\">")), "{out}");
+        // Each weighs nothing (`:where`): one alone comes after every one of its kind.
+        let kind = out.find(&format!(":where([data-hc-style=\"{id}\"] table.orders td){{color:#111111 !important}}")).expect(&out);
+        let one = out.find(&format!(":where([data-hc-style=\"{id}\"] table.orders td:nth-of-type(2)){{color:#222222 !important}}")).expect(&out);
+        assert!(kind < one, "{out}");
+        assert!(crate::site::check_file("index.html", &out).is_ok());
+        // Read back as it was written, and taken out again.
+        let div = tags(&out).into_iter().find(|t| t.name == "div").unwrap();
+        let (out2, was) = unbake(&out, &div, Some("table.orders td"), None, "all", "color").unwrap();
+        assert_eq!(was, "#111111");
+        assert!(out2.contains("td:nth-of-type(2)){color:#222222") && !out2.contains("#111111"), "{out2}");
+        let div = tags(&out2).into_iter().find(|t| t.name == "div").unwrap();
+        assert!(written_tiers(&out2, &div, Some("table.orders td:nth-of-type(2)"), "/").is_empty());
+        // An app drawn straight into the body: the body is its anchor.
+        let body = fingerprint(APP, &tags(APP)[3]);
+        let doc = set_style(&json!({}), "index.html#4 > main.app", &body, None, "all", "gap", Some("12px")).unwrap();
+        let out = bake(&doc, "index.html", APP).unwrap();
+        assert!(out.contains(&format!("<body data-hc-style=\"{body_id}\">")) && out.contains("] > main.app){gap:12px"), "{out}");
+    }
+
+    #[test]
+    fn a_text_is_found_where_it_is_written_once() {
+        let files = vec![
+            ("index.html".to_string(), "<html><body><h1>后台</h1><div id=\"app\"></div><script>const t = '库存';</script></body></html>".to_string()),
+            ("app.js".to_string(), "// 订单 in a comment\nconst rows = `<tr><th>订单号</th><th>状态</th></tr>${list.map((r) => `<td>${r.no}</td>`).join('')}`;\nbtn.textContent = \"新建订单\";\nconst re = /'/; const s = 'it\\'s';\nif (r.status === '已付') {}\n".to_string()),
+            ("_fn/pay.js".to_string(), "export default () => ({ status: '已付', note: '退款' });".to_string()),
+            ("i18n.json".to_string(), "{\"save\": \"保存\", \"again\": \"状态\"}".to_string()),
+        ];
+        let at = |text: &str| find_text(&files, text);
+        let (i, a, b, spot) = at("订单号").unwrap();
+        assert_eq!((files[i].0.as_str(), &files[i].1[a..b], spot), ("app.js", "订单号", Spot::Quoted(b'`')));
+        let (i, a, b, spot) = at("新建订单").unwrap();
+        let new = put_text(&files[i].1, a, b, spot, "新建一张\"单\"").unwrap();
+        assert!(new.contains("btn.textContent = \"新建一张\\\"单\\\"\";"), "{new}");
+        assert!(put_text(&files[i].1, a, b, spot, "<b>x</b>").is_err());
+        assert!(put_text(&files[i].1, a, b, spot, "  ").is_err());
+        let (i, _, _, spot) = at("库存").unwrap();
+        assert_eq!((i, spot), (0, Spot::Quoted(b'\'')));
+        let (i, a2, b2, spot2) = at("后台").unwrap();
+        assert_eq!((i, spot2), (0, Spot::Markup));
+        assert_eq!(put_text(&files[0].1, a2, b2, spot2, "{{ x }} & 1").unwrap(), files[0].1.replace("后台", "&#123;&#123; x &#125;&#125; &amp; 1"));
+        // In a template literal, `${` stays text.
+        let (i, a, b, spot) = at("订单号").unwrap();
+        assert!(put_text(&files[i].1, a, b, spot, "单号 ${x}").unwrap().contains("<th>单号 \\${x}</th>"));
+        // A status value the server's program uses too, and one only the server writes.
+        assert_eq!(at("已付"), Err(NotFound::Many(2)));
+        assert_eq!(at("退款"), Err(NotFound::Server("_fn/pay.js".into())));
+        assert_eq!(at("状态"), Err(NotFound::Many(2)));
+        // In a comment, built by the script, or data: nowhere.
+        assert_eq!(at("订单 in a comment"), Err(NotFound::Nowhere));
+        assert_eq!(at("张三"), Err(NotFound::Nowhere));
+        assert_eq!(at("it's"), Err(NotFound::Nowhere));
+        assert!(at("保存").is_ok());
     }
 }
