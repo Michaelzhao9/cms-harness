@@ -76,3 +76,21 @@ fn a_record_something_live_needs_is_not_removed() {
     // A link to a longer number (`/_r/<id>0`) is not a link to this one.
     remove(t[2]).unwrap();
 }
+
+#[test]
+fn a_change_that_leaves_the_text_keeps_its_place_in_the_index() {
+    let app = app();
+    ok(&app, &builder(), "create_collection", json!({ "name": "cups", "title": "Cups", "read": "public", "note": "x", "fields": [
+        { "name": "title", "title": "Title", "type": "text" }, { "name": "stock", "title": "Stock", "type": "number" }
+    ] }));
+    let id = ok(&app, &builder(), "create_record", json!({ "collection": "cups", "note": "x", "data": { "title": "青釉茶壶", "stock": 3 } }))["id"].as_i64().unwrap();
+    publish_all(&app);
+    let found = |q: &str| cms_harness::search::search(&app.conn(), q, None, access::Viewer::Anon, 5).unwrap().into_iter().map(|h| h.id).collect::<Vec<_>>();
+    assert_eq!(found("茶壶"), vec![id]);
+    ok(&app, &builder(), "update_record", json!({ "id": id, "note": "x", "data": { "stock": 2 } }));
+    publish_all(&app);
+    assert_eq!(found("茶壶"), vec![id], "only a number changed");
+    ok(&app, &builder(), "update_record", json!({ "id": id, "note": "x", "data": { "title": "白瓷杯" } }));
+    publish_all(&app);
+    assert_eq!((found("茶壶"), found("白瓷")), (vec![], vec![id]));
+}
