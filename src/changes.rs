@@ -998,10 +998,13 @@ pub fn sync_all_indexes(conn: &Connection) -> Result<(), String> {
 type Stored = (String, Result<CollectionDef, String>);
 
 /// Every live collection's stored definition.
-fn stored_defs(conn: &Connection) -> Result<Vec<Stored>, String> {
+fn stored_defs(conn: &Connection, naming: Option<&str>) -> Result<Vec<Stored>, String> {
     let fail = |e: crate::db::Error| format!("读取线上的集合失败：{e}");
-    let mut stmt = conn.prepare("SELECT name, published FROM collections WHERE deleted = 0 AND published IS NOT NULL ORDER BY name").map_err(fail)?;
-    let rows: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
+    let mut stmt = conn
+        .prepare("SELECT name, published FROM collections WHERE deleted = 0 AND published IS NOT NULL AND (?1 IS NULL OR instr(published, ?1) > 0) ORDER BY name")
+        .map_err(fail)?;
+    let word = naming.map(|w| format!("\"{w}\""));
+    let rows: Vec<(String, String)> = stmt.query_map([word], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
     Ok(rows
         .into_iter()
         .map(|(name, json)| {
@@ -1015,12 +1018,18 @@ fn stored_defs(conn: &Connection) -> Result<Vec<Stored>, String> {
 /// read. One it cannot read (a later version stored it, and this program came back) is left out, not an error:
 /// whatever looks at every collection at once goes on with the rest, and `unread_defs` names what was left out.
 pub fn live_defs(conn: &Connection) -> Result<Vec<(String, CollectionDef)>, String> {
-    Ok(stored_defs(conn)?.into_iter().filter_map(|(name, def)| Some((name, def.ok()?))).collect())
+    Ok(stored_defs(conn, None)?.into_iter().filter_map(|(name, def)| Some((name, def.ok()?))).collect())
+}
+
+/// `live_defs` of the collections whose definition names `word` (in quotes) anywhere: whatever points at the
+/// collection `word` is among them, and the rest are not read.
+pub fn live_defs_naming(conn: &Connection, word: &str) -> Result<Vec<(String, CollectionDef)>, String> {
+    Ok(stored_defs(conn, Some(word))?.into_iter().filter_map(|(name, def)| Some((name, def.ok()?))).collect())
 }
 
 /// The live collections `live_defs` leaves out, each with the reason. Their rows are never rewritten.
 pub fn unread_defs(conn: &Connection) -> Result<Vec<(String, String)>, String> {
-    Ok(stored_defs(conn)?.into_iter().filter_map(|(name, def)| Some((name, def.err()?))).collect())
+    Ok(stored_defs(conn, None)?.into_iter().filter_map(|(name, def)| Some((name, def.err()?))).collect())
 }
 
 /// After a release, a live record may only point at live records, and a live collection only at live collections.
@@ -1891,14 +1900,16 @@ fn check_links(conn: &Connection, reach: Option<&crate::reach::Reach>, released:
         }
     }
     if !gone.is_empty() {
-        // Whatever stays live and holds a link at all is read once, however many records go.
-        // ponytail: that is every live record, one pass; keep a table of who links to whom if taking records
-        // off a very large site is ever slow.
+        // Whatever stays live and holds a link at all is read once, however many records go: along the indexes of
+        // what links (`routes::LINKING`).
+        // ponytail: every live copy that holds a link, one pass; keep a table of who links to whom if taking
+        // records off a site where most records link is ever slow.
+        let l = crate::routes::LINKING;
         let mut stmt = conn
-            .prepare(
-                "SELECT 'record:' || id, published FROM records WHERE published LIKE '%/\\_r/%' ESCAPE '\\' \
-                 UNION ALL SELECT 'file:' || path, published FROM site_files WHERE published LIKE '%/\\_r/%' ESCAPE '\\'",
-            )
+            .prepare(&format!(
+                "SELECT 'record:' || id, published FROM records WHERE {l} AND published LIKE '%/\\_r/%' ESCAPE '\\' \
+                 UNION ALL SELECT 'file:' || path, published FROM site_files WHERE {l} AND published LIKE '%/\\_r/%' ESCAPE '\\'",
+            ))
             .map_err(fail)?;
         let holders: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
         for (from, text) in holders {

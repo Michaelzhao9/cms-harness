@@ -487,28 +487,38 @@ pub fn remove_live(conn: &Connection, def: &CollectionDef, id: i64, text: &str, 
 }
 
 /// Whether a live site file or another live record links to record `id` (`/_r/<id>`).
-// ponytail: reads every live copy that holds such a link; keep a table of who links to whom if removals from a
-// very large site get slow.
+// ponytail: reads every live copy that links to some record (`routes::LINKING`), however few link to this one;
+// keep a table of who links to whom if a site where most records hold links ever removes them often.
 fn linked(conn: &Connection, id: i64) -> Result<bool, String> {
-    let sql = "SELECT published FROM records WHERE published LIKE ?1 ESCAPE '\\' AND id <> ?2 \
-               UNION ALL SELECT published FROM site_files WHERE published LIKE ?1 ESCAPE '\\'";
-    let mut stmt = conn.prepare(sql).map_err(db)?;
+    let l = crate::routes::LINKING;
+    let sql = format!(
+        "SELECT published FROM records WHERE {l} AND published LIKE ?1 ESCAPE '\\' AND id <> ?2 \
+         UNION ALL SELECT published FROM site_files WHERE {l} AND published LIKE ?1 ESCAPE '\\'"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(db)?;
     let texts: Vec<String> = stmt.query_map(params![format!("%/\\_r/{id}%"), id], |r| r.get(0)).map_err(db)?.collect::<Result<_, _>>().map_err(db)?;
     Ok(texts.iter().any(|t| changes::refs_in(t).contains(&id)))
 }
 
 /// Whether a live record of any collection has a relation to record `id` of `collection`. Publishing checks
 /// every live relation, so a removal that left one dangling would block all later publishes.
+// ponytail: a relation field with no index of its own, or of many values, is read record by record over the
+// collection that holds it; index the field if removals from large collections pointed at get slow.
 pub(crate) fn pointed_at(conn: &Connection, collection: &str, id: i64) -> Result<bool, String> {
-    for (name, def) in changes::live_defs(conn)? {
+    for (name, def) in changes::live_defs_naming(conn, collection)? {
         for f in def.fields.iter().filter(|f| f.kind == FieldType::Relation && f.target.as_deref() == Some(collection) && crate::schema::valid_name(&f.name)) {
-            // The field holds one id or a list of them.
-            let sql = format!(
-                "SELECT 1 FROM records, json_each(CASE json_type(published,'$.{0}') WHEN 'array' THEN json_extract(published,'$.{0}') \
-                 ELSE json_array(json_extract(published,'$.{0}')) END) AS v WHERE collection = ?1 AND published IS NOT NULL AND v.value = ?2 LIMIT 1",
-                f.name
-            );
-            if conn.query_row(&sql, params![name, id], |_| Ok(())).optional().map_err(db)?.is_some() {
+            // Names are plain (`changes::parse_def`), and written as they are so the field's own index answers.
+            let sql = if f.multiple {
+                format!(
+                    "SELECT 1 FROM records, json_each(CASE json_type(published,'$.{0}') WHEN 'array' THEN json_extract(published,'$.{0}') \
+                     ELSE json_array(json_extract(published,'$.{0}')) END) AS v WHERE collection = '{name}' AND published IS NOT NULL AND v.value = ?1 LIMIT 1",
+                    f.name
+                )
+            } else {
+                // One id: a live copy follows the live definition, so it holds a number here.
+                format!("SELECT 1 FROM records WHERE collection = '{name}' AND {} = ?1 AND published IS NOT NULL LIMIT 1", crate::query::indexed(&f.name))
+            };
+            if conn.query_row(&sql, [id], |_| Ok(())).optional().map_err(db)?.is_some() {
                 return Ok(true);
             }
         }

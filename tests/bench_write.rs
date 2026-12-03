@@ -215,7 +215,7 @@ fn one_write_over_and_over() {
     eprintln!("ready: {} records", ids.len());
     let start = Instant::now();
     let (mut done, mut k) = (0, 0);
-    while start.elapsed().as_secs() < secs {
+    while start.elapsed().as_secs() < secs && (what != "delete" || k + 20 <= ids.len()) {
         let w = sys.conn();
         let run = w.savepoint("hc_fn").unwrap();
         match what.as_str() {

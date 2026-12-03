@@ -14,12 +14,20 @@ use crate::db::{params, params_from_iter, Connection, OptionalExtension};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-/// The tables; the slug columns are added to `records` by `store::setup`.
+/// The tables; the slug columns are added to `records` by `store::setup`. The last two indexes hold only the live
+/// copies that link to a record (`LINKING`).
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS url_history(collection TEXT NOT NULL, slug TEXT NOT NULL, record_id INTEGER NOT NULL,
   PRIMARY KEY(collection, slug));
 CREATE INDEX IF NOT EXISTS records_slug ON records(collection, slug);
-CREATE INDEX IF NOT EXISTS records_draft_slug ON records(collection, draft_slug) WHERE draft_slug IS NOT NULL;";
+CREATE INDEX IF NOT EXISTS records_draft_slug ON records(collection, draft_slug) WHERE draft_slug IS NOT NULL;
+CREATE INDEX IF NOT EXISTS records_links ON records(id) WHERE instr(published, '/_r/') > 0;
+CREATE INDEX IF NOT EXISTS site_files_links ON site_files(path) WHERE instr(published, '/_r/') > 0;";
+
+/// What a query adds to be read along `records_links` or `site_files_links`, the live copies that link to a record
+/// at all (`/_r/<id>`): a removal asks only those, not every record and file there is. SQLite keeps the indexes
+/// itself, so they stay right whatever program writes.
+pub const LINKING: &str = "instr(published, '/_r/') > 0";
 
 /// Remembers the address a published record had when its slug changes. In SQLite's trigger syntax.
 pub const TRIGGERS: &str = "

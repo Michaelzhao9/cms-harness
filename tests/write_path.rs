@@ -33,3 +33,46 @@ fn more_records_at_once_than_a_result_has_columns() {
     again[2000]["code"] = json!("n3");
     assert_eq!(access::check_new(&conn, &def, &again).unwrap().map(|(i, _)| i), Some(2000));
 }
+
+#[test]
+fn a_removal_asks_only_what_links() {
+    let conn = store();
+    // Both tables are read along their indexes of what links, not row by row.
+    let plan: Vec<String> = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN SELECT published FROM records WHERE {0} AND published LIKE ?1 ESCAPE '\\' AND id <> ?2 UNION ALL SELECT published FROM site_files WHERE {0} AND published LIKE ?1 ESCAPE '\\'", cms_harness::routes::LINKING))
+        .unwrap()
+        .query_map(["%x%", "1"], |r| r.get(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(plan.iter().any(|p| p.contains("records_links")) && plan.iter().any(|p| p.contains("site_files_links")), "{plan:?}");
+}
+
+#[test]
+fn a_record_something_live_needs_is_not_removed() {
+    let app = app();
+    let text = |name: &str| json!({ "name": name, "title": name, "type": "text" });
+    ok(&app, &builder(), "create_collection", json!({ "name": "tags", "title": "Tags", "note": "x", "fields": [text("title")] }));
+    ok(&app, &builder(), "create_collection", json!({ "name": "posts", "title": "Posts", "note": "x", "fields": [
+        text("title"), { "name": "tags", "title": "Tags", "type": "relation", "target": "tags", "multiple": true }, { "name": "body", "title": "Body", "type": "richtext" }
+    ] }));
+    publish_all(&app);
+    let conn = app.conn();
+    let (tags, posts) = (changes::live_def(&conn, "tags").unwrap(), changes::live_def(&conn, "posts").unwrap());
+    let t = access::insert_live(&conn, &tags, &(0..5).map(|i| json!({ "title": format!("t{i}") })).collect::<Vec<_>>(), None, false, "test", "x").unwrap();
+    let body = format!("<p><a href=\"/_r/{}\">x</a> <a href=\"/_r/{}0\">y</a></p>", t[1], t[2]);
+    access::insert_live(&conn, &posts, &[json!({ "title": "p", "tags": [t[4], t[0]], "body": body })], None, false, "test", "x").unwrap();
+    drop(conn);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "about.html", "content": format!("<a href=\"/_r/{}\">z</a>", t[3]), "note": "x" }));
+    publish_all(&app);
+    let conn = app.conn();
+    let remove = |id: i64| {
+        let text: String = conn.query_row("SELECT published FROM records WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+        access::remove_live(&conn, &tags, id, &text, "test", "x").map_err(|(_, e)| e)
+    };
+    assert!(remove(t[0]).unwrap_err().contains("用到"), "in a relation of many values");
+    assert!(remove(t[1]).unwrap_err().contains("链接"), "linked from a record");
+    assert!(remove(t[3]).unwrap_err().contains("链接"), "linked from a site file");
+    // A link to a longer number (`/_r/<id>0`) is not a link to this one.
+    remove(t[2]).unwrap();
+}
