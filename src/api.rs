@@ -250,6 +250,8 @@ async fn read(app: Shared, sys: std::sync::Arc<crate::System>, collection: Strin
     let at = crate::web::members::sent_from(h);
     // A visitor with neither a key nor a session sees what every other such visitor sees: the answer is kept like
     // a page, until something it read is published again, and sent from memory to the next one.
+    // ponytail: kept among the pages (`cache::LIMIT`, `cache::MAX_BYTES`, oldest out first), and anyone can make
+    // new keys (`?offset=N`) as with a page's query; give the API a budget of its own if lists push pages out.
     let kept = (key.is_none() && token.is_none()).then(|| format!("api|{}", json!([collection, id, params])));
     if let Some(hit) = kept.as_deref().and_then(|k| sys.cache.peek(k)) {
         return from_cache(&app, hit, visitor.as_deref());

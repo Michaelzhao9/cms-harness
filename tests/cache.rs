@@ -301,3 +301,37 @@ async fn visitors_asking_at_once_each_get_their_own_answer() {
         }
     }
 }
+
+/// A visitor's kept API answer also depends on what it read beyond its own collection: an expanded relation's
+/// records, the collection a read rule looks into, and the collection's own access, which turned private refuses
+/// the visitor at once.
+#[tokio::test]
+async fn a_kept_api_answer_follows_its_relations_rules_and_access() {
+    let app = app();
+    collection(&app, "people");
+    let ada = record(&app, "people", "Ada");
+    ok(&app, &builder(), "create_collection", json!({ "name": "books", "title": "书", "read": "public", "note": "建",
+        "fields": [{ "name": "title", "title": "标题", "type": "text" }, { "name": "author", "title": "作者", "type": "relation", "target": "people" }] }));
+    ok(&app, &builder(), "create_record", json!({ "collection": "books", "note": "写", "data": { "title": "Notes", "author": ada } }));
+    collection(&app, "open");
+    ok(&app, &builder(), "create_collection", json!({ "name": "doors", "title": "门", "read": "exists(open, it.title == record.title)", "note": "建",
+        "fields": [{ "name": "title", "title": "标题", "type": "text" }] }));
+    record(&app, "doors", "front");
+    publish_all(&app);
+    let books = "/api/v1/content/books?expand=author";
+    assert_eq!(api(&app, books, None, None).await.2["items"][0]["author"]["title"], "Ada");
+    assert_eq!(api(&app, books, None, None).await.1, "hit");
+    ok(&app, &builder(), "update_record", json!({ "id": ada, "note": "改", "data": { "title": "Ada L." } }));
+    publish_all(&app);
+    let (_, cache, list) = api(&app, books, None, None).await;
+    assert_eq!((cache.as_str(), &list["items"][0]["author"]["title"]), ("miss", &json!("Ada L.")), "the expanded record as published");
+    let doors = "/api/v1/content/doors";
+    assert_eq!(api(&app, doors, None, None).await.2["items"].as_array().unwrap().len(), 0);
+    assert_eq!(api(&app, doors, None, None).await.1, "hit");
+    record(&app, "open", "front");
+    publish_all(&app);
+    assert_eq!(api(&app, doors, None, None).await.2["items"].as_array().unwrap().len(), 1, "what the rule looks into, as published");
+    ok(&app, &builder(), "update_collection", json!({ "name": "books", "read": "private", "note": "收起" }));
+    publish_all(&app);
+    assert_eq!(api(&app, books, None, None).await.0, 401, "a collection made private refuses visitors at once");
+}
