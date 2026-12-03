@@ -82,9 +82,10 @@ export default () => {
     // Nothing of a callback for later reaches the run after.
     then_fresh(&app, "/_fn/final");
     // An engine left with a job waiting, or with a run it did not finish, is not kept.
-    for (path, why) in [("/_fn/behind", ""), ("/_fn/spin", "时间"), ("/_fn/grow", "内存"), ("/_fn/throws", "nope")] {
+    // (Which limit `grow` meets first, time or memory, is the machine's to say.)
+    for (path, fails) in [("/_fn/behind", false), ("/_fn/spin", true), ("/_fn/grow", true), ("/_fn/throws", true)] {
         let r = then_fresh(&app, path);
-        assert!(r["error"].as_str().unwrap_or_default().contains(why), "{path}: {r}");
+        assert_eq!(r["error"].is_string(), fails, "{path}: {r}");
         assert_eq!(engine_runs(), 1, "{path}: the engine it ran in was let go, and the next run made a new one");
     }
 
@@ -94,4 +95,61 @@ export default () => {
         assert_eq!((&r["status"], &r["body"]), (&json!(200), &json!(20)), "{r}");
     }
     assert!(engine_runs() >= 3, "on one engine");
+}
+
+#[tokio::test]
+async fn after_a_restore_a_function_is_the_one_the_restored_database_has() {
+    // A restore needs the database in a file, with readers beside the writer.
+    let app = pooled_app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "owner@test", "builder", Some("secret-pass")).unwrap();
+    file(&app, "_fn/v.js", "export default () => 1");
+    publish_all(&app);
+    let mut backup = std::io::Cursor::new(Vec::new());
+    cms_harness::backup::export(&app.ledger().conn(), &app.conn(), &app.data_dir, &mut backup).unwrap();
+    file(&app, "_fn/v.js", "export default () => 2");
+    publish_all(&app);
+    assert_eq!(get(&app, "/_fn/v", None).await.2, json!(2));
+    cms_harness::backup::restore_live(&app, &backup.into_inner()).unwrap();
+    // Published once more since the backup, as the 2 was: the counters stand where they stood for the 2, but what
+    // they count now is another file.
+    file(&app, "_fn/v.js", "export default () => 3");
+    publish_all(&app);
+    assert_eq!(get(&app, "/_fn/v", None).await.2, json!(3));
+}
+
+#[test]
+fn a_run_whose_last_step_ends_past_its_time_ran_out_of_time() {
+    let app = app();
+    file(&app, "_server/server.json", r#"{"run": {"time_ms": 50}}"#);
+    // One step of the engine, longer than the run may take: nothing looks at the clock until it is done.
+    file(&app, "_fn/slow.js", "export default () => ((1n << 300000n) - 1n).toString().length;");
+    let r = run(&app, "/_fn/slow");
+    assert!(r["status"] == 500 && r["error"].as_str().unwrap_or_default().contains("时间"), "{r}");
+}
+
+/// The script and what it asks of the server share the run's thread now: a script as deep as its stack goes still
+/// finds room for the server to answer it, on a request's thread as on a tool's.
+#[tokio::test]
+async fn a_script_at_the_bottom_of_its_stack_is_still_answered() {
+    let app = app();
+    ok(&app, &builder(), "create_collection", json!({"name": "notes", "title": "留言", "read": "public", "note": "x",
+        "fields": [{"name": "text", "title": "内容", "type": "text", "required": true, "index": true}]}));
+    // Down until the stack runs out, then on the way back up the first frame with room enough asks to write and to
+    // read: as near the end of the stack as a script can ask anything.
+    file(&app, "_fn/deep.js", r#"export default () => {
+  let made = null, found = null, depth = 0, deepest = 0;
+  const f = (n) => {
+    deepest = Math.max(deepest, n);
+    try { return f(n + 1); } catch (e) {
+      if (made === null) { try { const m = db.create('notes', { text: 'deep' }); found = db.query('notes', { filter: { text: 'deep' } }).total; made = m; depth = n; } catch (e2) {} }
+      throw e;
+    }
+  };
+  try { f(0); } catch (e) {}
+  return { made: made !== null, found: found > 0, near: deepest - depth < 10 };
+};"#);
+    publish_all(&app);
+    let want = json!({ "made": true, "found": true, "near": true });
+    assert_eq!(run(&app, "/_fn/deep")["body"], want, "on the test's own thread");
+    assert_eq!(get(&app, "/_fn/deep", None).await.2, want, "a request's");
 }

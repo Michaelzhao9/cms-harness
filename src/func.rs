@@ -773,7 +773,7 @@ impl Engine {
             // Nothing of any run is in it: the language and the prelude, the same for every run.
             self.ready = Context::full(&self.rt).ok().filter(|ctx| ctx.with(|ctx| prelude(&ctx)).is_ok());
         }
-        if self.runs % 32 == 0 {
+        if self.runs.is_multiple_of(32) {
             self.held = self.rt.memory_usage().malloc_size.max(0) as usize;
         }
         self.ready.is_some() && self.held < KEPT_ENGINE
@@ -1131,7 +1131,8 @@ fn hashed(op: &str, args: Value) -> Result<Value, String> {
 #[allow(clippy::too_many_arguments)]
 /// `accounts`: whose accounts the function's surface takes (`ends::accounts_at`): the only ones it can make, read
 /// or change; any other is nobody to it. `mark`: what is added to the note of each write (an assistant's call).
-fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry: bool, actor: &str, owner: Option<i64>, timer: bool, accounts: &str, mark: &str) -> Result<Value, String> {
+/// `defs`: the definitions this run has read so far, by collection (nothing a run does changes one).
+fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry: bool, actor: &str, owner: Option<i64>, timer: bool, accounts: &str, mark: &str, defs: &mut std::collections::HashMap<String, CollectionDef>) -> Result<Value, String> {
     // Members are not a collection. Who a member is stays theirs; the attributes a builder gave them are what a
     // function may set, under the checks of the admin's `set_member_data`.
     // Handing accounts out is a function's to do as well (a staff screen): making one, a new password for someone
@@ -1189,12 +1190,15 @@ fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry
         return Ok(crate::members::by_id(conn, id).map_or(Value::Null, |m| crate::members::member_json(&m)));
     }
     let collection = args[0].as_str().ok_or("第一个参数是集合的名字。")?;
-    let def = def_of(conn, collection, dry)?;
+    let def: &CollectionDef = match defs.entry(collection.to_string()) {
+        std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+        std::collections::hash_map::Entry::Vacant(new) => new.insert(def_of(conn, collection, dry)?),
+    };
     match op {
         "query" => {
             let o = &args[1];
             let q = query::Query {
-                filters: o.get("filter").filter(|f| !f.is_null()).map(|f| query::parse_filter(&def, f)).transpose()?.unwrap_or_default(),
+                filters: o.get("filter").filter(|f| !f.is_null()).map(|f| query::parse_filter(def, f)).transpose()?.unwrap_or_default(),
                 status: vec![],
                 sort: o["sort"].as_str().map(|s| match s.strip_prefix('-') {
                     Some(f) => (f.to_string(), true),
@@ -1211,10 +1215,10 @@ fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry
             let item = query::Row::item;
             // `total: false`: no count, only whether more come after this page.
             if o["total"] == json!(false) {
-                let (rows, more) = query::page(conn, &def, &q, !dry)?;
+                let (rows, more) = query::page(conn, def, &q, !dry)?;
                 return Ok(json!({ "items": rows.into_iter().map(item).collect::<Vec<_>>(), "more": more }));
             }
-            let (rows, total) = query::run(conn, &def, &q, !dry)?;
+            let (rows, total) = query::run(conn, def, &q, !dry)?;
             let more = q.offset + (rows.len() as i64) < total;
             Ok(json!({ "items": rows.into_iter().map(item).collect::<Vec<_>>(), "total": total, "more": more }))
         }
@@ -1222,7 +1226,7 @@ fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry
             let o = &args[1];
             let names = |key: &str| o[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>();
             let q = query::Query {
-                filters: o.get("filter").filter(|f| !f.is_null()).map(|f| query::parse_filter(&def, f)).transpose()?.unwrap_or_default(),
+                filters: o.get("filter").filter(|f| !f.is_null()).map(|f| query::parse_filter(def, f)).transpose()?.unwrap_or_default(),
                 status: vec![],
                 sort: None,
                 limit: 1,
@@ -1235,11 +1239,11 @@ fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry
             };
             let size = |k: &str| o[k].as_u64().map(|n| n as usize);
             let t = query::Totals { group_by: o["group_by"].as_str().map(String::from), sum: names("sum"), avg: names("avg"), min: names("min"), max: names("max"), group_limit: size("group_limit"), group_offset: size("group_offset") };
-            query::totals(conn, &def, &q, !dry, &t)
+            query::totals(conn, def, &q, !dry, &t)
         }
-        "get" => Ok(match if dry { drafted(conn, &def, id_of(&args[1])?)? } else { stored(conn, &def, id_of(&args[1])?)? } {
+        "get" => Ok(match if dry { drafted(conn, def, id_of(&args[1])?)? } else { stored(conn, def, id_of(&args[1])?)? } {
             Some(live) => {
-                let mut item = project(&def, &serde_json::from_str(&live.text).unwrap_or(Value::Null));
+                let mut item = project(def, &serde_json::from_str(&live.text).unwrap_or(Value::Null));
                 item["id"] = args[1].clone();
                 item["_version"] = json!(live.version);
                 item["_updated_at"] = json!(query::iso(&live.updated_at));
@@ -1266,8 +1270,8 @@ fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry
             }
             let (mut docs, mut refused) = (Vec::with_capacity(list.len()), None);
             for data in list {
-                let doc = normalize(&def, &json!({}), data).and_then(|d| fill_defaults(&def, d)).map(|d| access::clean(&def, d));
-                match doc.and_then(|doc| crate::media::check_fields(sys, &def, data).map(|()| doc)) {
+                let doc = normalize(def, &json!({}), data).and_then(|d| fill_defaults(def, d)).map(|d| access::clean(def, d));
+                match doc.and_then(|doc| crate::media::check_fields(sys, def, data).map(|()| doc)) {
                     Ok(doc) => docs.push(doc),
                     Err(e) => {
                         refused = Some((docs.len(), e));
@@ -1275,32 +1279,32 @@ fn data_call(conn: &Connection, sys: &crate::System, op: &str, args: &Value, dry
                     }
                 }
             }
-            if let Some((i, e)) = access::check_new(conn, &def, &docs)?.or(refused) {
+            if let Some((i, e)) = access::check_new(conn, def, &docs)?.or(refused) {
                 return Err(if many.is_some() { format!("第 {} 条：{e}", i + 1) } else { e });
             }
             if many.is_none() {
-                return access::insert_live(conn, &def, &docs, owner, !timer, actor, &format!("函数写入{mark}")).map(|ids| json!(ids[0]));
+                return access::insert_live(conn, def, &docs, owner, !timer, actor, &format!("函数写入{mark}")).map(|ids| json!(ids[0]));
             }
             // The savepoint around a data call is kept whatever the call answers: a list's writes need one of their own.
             let all = conn.savepoint("hc_fn_many").map_err(db)?;
-            let ids = access::insert_live(conn, &def, &docs, owner, !timer, actor, &format!("函数写入{mark}"))?;
+            let ids = access::insert_live(conn, def, &docs, owner, !timer, actor, &format!("函数写入{mark}"))?;
             all.release().map_err(db)?;
             Ok(json!(ids))
         }
         "update" => {
             let id = id_of(&args[1])?;
-            let Live { text, draft, .. } = stored(conn, &def, id)?.ok_or_else(|| format!("集合“{collection}”里没有线上的记录 {id}。"))?;
+            let Live { text, draft, .. } = stored(conn, def, id)?.ok_or_else(|| format!("集合“{collection}”里没有线上的记录 {id}。"))?;
             let old: Value = serde_json::from_str(&text).map_err(|e| format!("记录 {id} 的内容已损坏：{e}"))?;
-            let doc = access::clean(&def, normalize(&def, &old, &args[2])?);
-            crate::media::check_fields(sys, &def, &args[2])?;
+            let doc = access::clean(def, normalize(def, &old, &args[2])?);
+            crate::media::check_fields(sys, def, &args[2])?;
             // `db.update(collection, id, data, { version })`: refused when the record moved on since that version.
-            access::write_live(conn, &def, id, &text, draft.as_deref(), &args[2], &doc, args[3]["version"].as_i64(), actor, &format!("函数修改{mark}")).map_err(|(_, e)| e)?;
+            access::write_live(conn, def, id, &text, draft.as_deref(), &args[2], &doc, args[3]["version"].as_i64(), actor, &format!("函数修改{mark}")).map_err(|(_, e)| e)?;
             Ok(json!(id))
         }
         "delete" => {
             let id = id_of(&args[1])?;
-            let Live { text, .. } = stored(conn, &def, id)?.ok_or_else(|| format!("集合“{collection}”里没有线上的记录 {id}。"))?;
-            access::remove_live(conn, &def, id, &text, actor, &format!("函数删除{mark}")).map_err(|(_, e)| e)?;
+            let Live { text, .. } = stored(conn, def, id)?.ok_or_else(|| format!("集合“{collection}”里没有线上的记录 {id}。"))?;
+            access::remove_live(conn, def, id, &text, actor, &format!("函数删除{mark}")).map_err(|(_, e)| e)?;
             Ok(json!(id))
         }
         other => Err(format!("没有叫 db.{other} 的操作。")),
@@ -1504,7 +1508,6 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
         Ok(s) => s,
         Err(e) => return failed(db(e), vec![]),
     };
-    let (source, modules) = (loaded.main.clone(), loaded.modules.clone());
     let query: serde_json::Map<String, Value> = call.query.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
     // Writing the request out for the script is not the script running either (`engine` reads it in likewise).
     let writing = Instant::now();
@@ -1533,6 +1536,8 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
     // Where its keys open: the data folder's own key.
     let data_dir = sys.home.as_path();
     let accounts_of: std::cell::OnceCell<String> = std::cell::OnceCell::new();
+    // The definitions it has read, as the connection it is on has them (`data_call`).
+    let mut defs = std::collections::HashMap::new();
     let (mut logs, mut calls, mut told, mut wrote, mut asked, mut again) = (vec![], 0, 0, false, 0, Again::No);
     // What it signalled, sent once it is kept; and the wrong passwords its logins met, counted again if it is not.
     let mut signals: Vec<Signal> = vec![];
@@ -1574,11 +1579,14 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                                 Ok(s) => moved = s,
                                 Err(e) => return halt(&mut stopped, &clock, db(e)),
                             }
+                            // The writer may have had a definition published since the reader's snapshot.
+                            defs.clear();
                         }
                         wrote = true;
                     }
                     // Where it reads and writes: the writer, once it has moved there.
                     let at: &Connection = writer.get().and_then(Option::as_deref).unwrap_or(conn);
+                    let inside = at.in_transaction();
                     // `crypto` reads and writes nothing, and a service's requests have a limit of their own.
                     calls += u32::from(op != "crypto" && op != "service");
                     let out = if calls > most_calls {
@@ -1759,8 +1767,6 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                             let login = op == "member_login";
                             at.stop_at(if login { None } else { Some(clock.deadline()) }).map_err(db)?;
                             let began = Instant::now();
-                            // On Postgres a statement that fails spoils everything up to the nearest savepoint.
-                            let one = at.savepoint("hc_fn_call").map_err(db)?;
                             // The system's own back end answers no one 端: the accounts are those of whoever calls it.
                             let path = call.path.trim_start_matches('/');
                             // Worked out once: nothing a run does changes where its accounts are.
@@ -1769,7 +1775,7 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                                 _ => crate::ends::accounts_at(at, path, dry),
                             });
                             let env = call.timer.is_some() || call.wait.is_some() || call.turn.is_some();
-                            let out = data_call(at, sys, &op, &a, dry, &actor, owner, env, accounts, &mark);
+                            let out = data_call(at, sys, &op, &a, dry, &actor, owner, env, accounts, &mark, &mut defs);
                             if login {
                                 clock.wait(began.elapsed());
                             }
@@ -1778,16 +1784,18 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                                     refused_logins.push((a[0].as_str().unwrap_or_default().to_string(), accounts.clone()));
                                 }
                             }
-                            match one.release() {
-                                Ok(()) => out,
-                                Err(e) => out.and(Err(db(e))),
-                            }
+                            out
                         })
                     };
                     // A call made past the limit, or stopped at it: the run is over, as when the script's own clock
                     // stops it. The script is not told, so it cannot carry on as if all were well.
                     if clock.over() {
                         return halt(&mut stopped, &clock, too_long());
+                    }
+                    // A statement that failed so badly that SQLite undid the whole transaction (a full disk) ends the
+                    // run: nothing after it would be part of the run.
+                    if inside && !at.in_transaction() {
+                        return halt(&mut stopped, &clock, format!("数据库出错，这次运行的改动都撤回了：{}", out.err().unwrap_or_default()));
                     }
                     let reply = match out {
                         Ok(v) => json!({ "ok": v }),
@@ -1797,11 +1805,14 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                 }
             }
         };
-        engine(name, &source, &modules, &req, &clock, memory, &mut host)
+        engine(name, &loaded.main, &loaded.modules, &req, &clock, memory, &mut host)
     };
-    // What the server ended the run for, whatever the script made of being cut off.
+    // What the server ended the run for, whatever the script made of being cut off. The engine looks at the clock
+    // between steps of the script, not inside one: a run whose last step (a huge BigInt written out) ended past the
+    // limit ran out of time all the same.
     let result = match stopped {
         Some(why) => Err(why),
+        None if clock.over() => Err(too_long()),
         None => result,
     };
     // What comes after (the commit, the log) is not on the clock.
