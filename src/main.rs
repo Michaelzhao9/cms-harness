@@ -300,6 +300,12 @@ fn main() -> ExitCode {
             match tokio::runtime::Runtime::new().map_err(|e| e.to_string()).and_then(|rt| rt.block_on(cms_harness::export::take_out(&app, &sys, &dir))) {
                 Ok(t) => {
                     println!("系统 {named} 已经拿出到 {}：{} 个页面，{} 个文件，{} 张自己的数据表，{} 个集合，{} 个人员账号；INTERFACE.md 列了 {} 个它自己的后端地址、{} 个要换掉的 harness 服务。", dir.display(), t.site.pages, t.site.files, t.tables, t.collections, t.people, t.calls, t.harness);
+                    if t.pending > 0 {
+                        println!("{} 个改动还没发布，没有拿出来：拿出来的是线上的样子。", t.pending);
+                    }
+                    if !t.site.skipped.is_empty() {
+                        println!("这些地址没有拿到页面或文件（括号里是状态码），README.md 里也写了：{}", t.site.skipped.join("、"));
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -322,6 +328,9 @@ fn main() -> ExitCode {
                     println!("已导出到 {}：{} 个页面，{} 个文件，{} 个上传文件。", dir.display(), s.pages, s.files, s.uploads);
                     if !s.need_server.is_empty() {
                         println!("这些页面有表单或登录，那部分还要靠服务器：{}", s.need_server.join("、"));
+                    }
+                    if !s.skipped.is_empty() {
+                        println!("这些地址没有拿到页面或文件，没有导出（括号里是状态码）：{}", s.skipped.join("、"));
                     }
                     ExitCode::SUCCESS
                 }

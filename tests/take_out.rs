@@ -105,6 +105,237 @@ async fn a_system_on_the_old_path_carries_its_collections_its_people_and_the_har
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn every_end_goes_out_whatever_its_door_and_the_interface_says_who_may_enter() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "set_member_login", json!({ "enabled": true, "note": "t" }));
+    ok(&app, &b, "set_end", json!({ "name": "office", "title": "办公室", "enter": "members", "note": "t" }));
+    ok(&app, &b, "set_end", json!({ "name": "boss", "title": "老板", "enter": "member.kind == 'boss'", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "content": "<h1>首页</h1>", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "office/index.html", "content": "<h1>办公室</h1><script src=\"/office/app.js\"></script>", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "office/app.js", "content": "fetch('/api/orders').then(r => r.json());", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "boss/index.html", "content": "<h1>老板</h1>", "note": "t" }));
+    publish_all(&app);
+    let dir = out("doors");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    assert!(read(&dir, "site/index.html").contains("首页"));
+    assert!(read(&dir, "site/office/index.html").contains("办公室"), "a members' end goes out whole");
+    assert!(read(&dir, "site/office/app.js").contains("/api/orders"));
+    assert!(read(&dir, "site/boss/index.html").contains("老板"), "so does one behind a rule");
+    let interface = read(&dir, "INTERFACE.md");
+    for said in ["`office`", "`members`", "`boss`", "`member.kind == 'boss'`", "/account/login"] {
+        assert!(interface.contains(said), "the doors are said: {said} in {interface}");
+    }
+    // The doors stay shut on the live site: nothing drawn for the take-out is kept for the visitors after it.
+    assert_eq!(get(&app, "/office/", None).await.0.as_u16(), 303);
+    assert_eq!(get(&app, "/office/app.js", None).await.0.as_u16(), 303);
+    assert_eq!(get(&app, "/boss/", None).await.0.as_u16(), 303);
+    // A static export is still the public site alone.
+    let public = out("doors-export");
+    cms_harness::export::export(&app, &app.site(), &public).await.unwrap();
+    assert!(public.join("index.html").exists() && !public.join("office/index.html").exists() && !public.join("office/app.js").exists());
+    for d in [dir, public] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[tokio::test]
+async fn members_uploads_go_out_beside_the_site_with_whose_they_are() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "set_member_login", json!({ "enabled": true, "note": "t" }));
+    ok(&app, &b, "create_collection", json!({ "name": "posts", "title": "帖子", "fields": [{ "name": "pic", "title": "图", "type": "media" }], "note": "t" }));
+    publish_all(&app);
+    let made = ok(&app, &b, "create_member", json!({ "email": "a@example.com", "password": "pass-123456", "name": "甲", "note": "t" }));
+    let sys = app.site();
+    let (mine, open) = (format!("{}.png", "ab".repeat(16)), format!("{}.png", "cd".repeat(16)));
+    std::fs::create_dir_all(sys.uploads().join("m")).unwrap();
+    std::fs::write(sys.uploads().join("m").join(&mine), b"member's png").unwrap();
+    std::fs::write(sys.uploads().join(&open), b"public png").unwrap();
+    sys.conn().execute_batch(&format!("INSERT INTO member_files(name, member_id, bytes) VALUES ('{mine}', {}, 12)", made["id"])).unwrap();
+    ok(&app, &b, "create_record", json!({ "collection": "posts", "data": { "pic": format!("/uploads/m/{mine}") }, "note": "t" }));
+    publish_all(&app);
+    let dir = out("member-files");
+    cms_harness::export::take_out(&app, &sys, &dir).await.unwrap();
+    assert_eq!(std::fs::read(dir.join("site/uploads").join(&open)).unwrap(), b"public png");
+    assert_eq!(std::fs::read(dir.join("data/member-files").join(&mine)).unwrap(), b"member's png", "a member's file goes with the records that name it");
+    assert!(!dir.join("site/uploads/m").exists(), "not where a static host would hand it to anyone");
+    let list: Value = serde_json::from_str(&read(&dir, "data/member-files.json")).unwrap();
+    let f = list["files"].as_array().unwrap().iter().find(|f| f["name"] == mine.as_str()).unwrap_or_else(|| panic!("{list}"));
+    assert_eq!((f["owner"].clone(), f["address"].as_str()), (made["id"].clone(), Some(format!("/uploads/m/{mine}").as_str())));
+    let interface = read(&dir, "INTERFACE.md");
+    assert!(interface.contains("/uploads/m/") && interface.contains("data/member-files"), "{interface}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn records_keep_whose_they_are_their_address_their_version_and_their_old_addresses() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "set_member_login", json!({ "enabled": true, "note": "t" }));
+    ok(&app, &b, "create_collection", json!({ "name": "orders", "title": "订单", "fields": [{ "name": "item", "title": "货", "type": "text" }], "note": "t" }));
+    publish_all(&app);
+    ok(&app, &b, "create_record", json!({ "collection": "orders", "data": { "item": "鼓" }, "note": "t" }));
+    publish_all(&app);
+    let made = ok(&app, &b, "create_member", json!({ "email": "a@example.com", "password": "pass-123456", "name": "甲", "note": "t" }));
+    let sys = app.site();
+    let (id, version): (i64, i64) = sys.conn().query_row("SELECT id, version FROM records WHERE collection = 'orders'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    sys.conn()
+        .execute_batch(&format!(
+            "UPDATE records SET owner = {}, slug = 'drum', submitted_at = '2026-01-02 03:04:05' WHERE id = {id};
+             INSERT INTO url_history(collection, slug, record_id) VALUES ('orders', 'old-drum', {id});",
+            made["id"]
+        ))
+        .unwrap();
+    let dir = out("records");
+    cms_harness::export::take_out(&app, &sys, &dir).await.unwrap();
+    let orders: Value = serde_json::from_str(&read(&dir, "data/collections/orders.json")).unwrap();
+    let r = &orders["records"][0];
+    assert_eq!(r["item"], "鼓");
+    assert_eq!(r["id"], id);
+    assert_eq!(r["_owner"], made["id"]);
+    assert_eq!(r["_slug"], "drum");
+    assert_eq!(r["_version"], version);
+    assert_eq!(r["_submitted_at"], "2026-01-02T03:04:05Z");
+    assert!(r["_updated_at"].is_string());
+    assert!(r["_old_slugs"].as_array().unwrap().contains(&json!("old-drum")), "{r}");
+    for key in ["id", "_owner", "_slug", "_version", "_submitted_at", "_updated_at", "_old_slugs", "_i18n"] {
+        assert!(orders["about"][key].is_string(), "the file says what {key} is: {orders}");
+    }
+    let people: Value = serde_json::from_str(&read(&dir, "data/people.json")).unwrap();
+    assert!(people["about"]["password_hash"].as_str().is_some_and(|s| s.contains("Argon2id")), "the file says its hash scheme: {people}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_interface_is_what_is_live_not_what_is_drafted() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "content": "<script src=\"/app.js\"></script>", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "app.js", "content": "fetch('/api/live-one').then(r => r.json());", "note": "t" }));
+    publish_all(&app);
+    ok(&app, &b, "write_site_file", json!({ "path": "app.js", "content": "fetch('/api/drafted-one').then(r => r.json());", "note": "t" }));
+    let dir = out("live-calls");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    let interface = read(&dir, "INTERFACE.md");
+    assert!(interface.contains("/api/live-one") && !interface.contains("/api/drafted-one"), "{interface}");
+    assert!(read(&dir, "site/app.js").contains("/api/live-one"));
+    assert!(read(&dir, "README.md").contains("1 个改动还没发布"), "what was left behind is said");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn taken_out_the_front_end_names_the_server_it_was_written_for() {
+    let app = app();
+    let b = builder();
+    let script = "const HOST = \"https://api.teamnotes.example\";\nexport const status = () => fetch(HOST + \"/v1/status\").then(r => r.json());\n";
+    let page = "<!doctype html><html><body><script>window.CONFIG = { api: \"https://api.teamnotes.example/v1\" };</script><script type=\"module\" src=\"/app.js\"></script></body></html>";
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "content": page, "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "app.js", "content": script, "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "config.json", "content": r#"{"apiUrl": "https://api.teamnotes.example"}"#, "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/server.json", "content": r#"{"hosts": ["https://api.teamnotes.example"]}"#, "note": "t" }));
+    publish_all(&app);
+    assert!(get_text(&app, "/app.js").await.contains("const HOST = \"\";"), "live, this system answers in that server's place");
+    let dir = out("hosts");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    assert_eq!(read(&dir, "site/app.js"), script, "taken out, it names its own server again");
+    assert!(read(&dir, "site/index.html").contains("api: \"https://api.teamnotes.example/v1\""));
+    assert_eq!(read(&dir, "site/config.json"), r#"{"apiUrl": "https://api.teamnotes.example"}"#);
+    let readme = read(&dir, "README.md");
+    assert!(readme.contains("https://api.teamnotes.example"), "{readme}");
+    assert!(get_text(&app, "/app.js").await.contains("const HOST = \"\";"), "and live it still answers in its place");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_shape_of_the_system_goes_out_readable_and_its_secrets_stay() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "set_member_login", json!({ "enabled": true, "note": "t" }));
+    ok(&app, &b, "set_end", json!({ "name": "office", "title": "办公室", "enter": "members", "note": "t" }));
+    ok(&app, &b, "create_collection", json!({ "name": "orders", "title": "订单", "fields": [{ "name": "item", "title": "货", "type": "text" }], "note": "t" }));
+    ok(&app, &b, "set_view", json!({ "name": "order_log", "title": "订单记录", "collection": "orders", "columns": ["item"], "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "office/index.html", "content": "<h1>办公室</h1>", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_fn/_jobs/tick.js", "content": "export default () => ({ ticked: 'tick-code' })", "note": "t" }));
+    ok(&app, &b, "set_timer", json!({ "name": "tick", "path": "/_fn/_jobs/tick", "every_minutes": 10, "note": "t" }));
+    let routes = r#"[{"method":"GET","path":"/api/products","fn":"products"}]"#;
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/routes.json", "content": routes, "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/interface.md", "content": "- GET /api/products：全部产品\n", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/products.js", "content": "export default () => ({ items: sql('SELECT * FROM products') })", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/001-p.sql", "content": "CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT);", "note": "t" }));
+    let forms = r#"[{"table": "products", "title": "产品", "fields": [{"column": "name", "label": "名称", "kind": "text"}]}]"#;
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/forms.json", "content": forms, "note": "t" }));
+    publish_all(&app);
+    let sys = app.site();
+    cms_harness::hooks::add(&sys.conn(), "https://hooks.example.com/x/HOOKPATH", "hook-signing-word", &["submit".to_string()]).unwrap();
+    let pay = cms_harness::services::Form { name: "pay".into(), base: "https://pay.example.com".into(), auth: "bearer".into(), secret: "sk-test-0123456789".into(), ..Default::default() };
+    cms_harness::services::save(&sys.conn(), &app.data_dir, &pay).unwrap();
+    sys.conn().execute_batch("INSERT INTO fn_secrets(name, sealed) VALUES ('token', 'SEALED-VALUE')").unwrap();
+
+    let dir = out("shape");
+    cms_harness::export::take_out(&app, &sys, &dir).await.unwrap();
+    let system: Value = serde_json::from_str(&read(&dir, "system.json")).unwrap();
+    let office = system["ends"].as_array().unwrap().iter().find(|e| e["name"] == "office").unwrap_or_else(|| panic!("{system}"));
+    assert_eq!(office["enter"], "members");
+    assert_eq!(system["member_login"], true);
+    assert_eq!(system["timers"][0]["name"], "tick");
+    assert_eq!(system["timers"][0]["path"], "/_fn/_jobs/tick");
+    assert_eq!((system["hooks"][0]["host"].as_str(), system["hooks"][0]["events"].clone()), (Some("hooks.example.com"), json!(["submit"])));
+    assert_eq!((system["services"][0]["name"].as_str(), system["services"][0]["base"].as_str()), (Some("pay"), Some("https://pay.example.com")));
+    assert_eq!(system["secrets"], json!(["token"]));
+    let views: Value = serde_json::from_str(&read(&dir, "data/views.json")).unwrap();
+    assert_eq!(views["order_log"]["collection"], "orders");
+    assert_eq!(read(&dir, "back-end/routes.json"), routes);
+    assert_eq!(read(&dir, "back-end/forms.json"), forms);
+    assert!(read(&dir, "back-end/migrations/001-p.sql").contains("CREATE TABLE products"));
+
+    let all = walk(&dir);
+    let text: String = all.iter().filter(|p| !p.ends_with(".db")).map(|p| std::fs::read_to_string(p).unwrap_or_default()).collect();
+    for kept in ["HOOKPATH", "hook-signing-word", "sk-test-0123456789", "SEALED-VALUE", "tick-code", "sql('SELECT"] {
+        assert!(!text.contains(kept), "{kept} stays behind");
+    }
+    assert!(all.iter().all(|p| !p.contains("_server") && !p.contains("_fn")), "{all:?}");
+    // Every file outside the front end is explained by the README, by its name.
+    let readme = read(&dir, "README.md");
+    for p in &all {
+        let rel = p.strip_prefix(&*dir.to_string_lossy()).unwrap().trim_start_matches('/');
+        let named = match rel.split('/').collect::<Vec<_>>().as_slice() {
+            ["site", ..] => "site/".to_string(),
+            ["data", "collections", ..] => "data/collections/".into(),
+            ["back-end", "migrations", ..] => "back-end/migrations/".into(),
+            _ => rel.to_string(),
+        };
+        assert!(readme.contains(&format!("`{named}`")), "README names {named}: {readme}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_take_out_that_fails_half_way_leaves_nothing_that_looks_done() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "content": "<h1>首页</h1>", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "keep.png", "content": "cG5n", "note": "t" }));
+    ok(&app, &b, "set_site_settings", json!({ "held_back": ["keep.png"], "note": "t" }));
+    publish_all(&app);
+    app.site().conn().execute_batch("UPDATE site_files SET published = '\"%%% not base64\"' WHERE path = 'keep.png'").unwrap();
+    let parent = out("half-way");
+    std::fs::create_dir_all(&parent).unwrap();
+    let dir = parent.join("taken");
+    assert!(cms_harness::export::take_out(&app, &app.site(), &dir).await.is_err());
+    assert!(walk(&parent).is_empty() && std::fs::read_dir(&parent).unwrap().next().is_none(), "nothing is left: {:?}", walk(&parent));
+    let _ = std::fs::remove_dir_all(parent);
+}
+
+fn out(what: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("hc-take-out-{what}-{:016x}", rand::random::<u64>()))
+}
+
+fn read(dir: &std::path::Path, rel: &str) -> String {
+    std::fs::read_to_string(dir.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+}
+
 fn rusqlite_count(path: &std::path::Path) -> i64 {
     let c = cms_harness::db::Connection::open(path).unwrap();
     c.query_row("SELECT count(*) FROM products", [], |r| r.get(0)).unwrap()
