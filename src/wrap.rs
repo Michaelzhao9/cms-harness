@@ -1170,6 +1170,10 @@ struct Reading {
     /// Addresses it puts before others (`baseURL: "/api"`, `const API_BASE = "/api"`): each with the code around it
     /// and the name it is kept under.
     bases: Vec<(String, String, Option<String>)>,
+    /// Addresses kept under a name that are not taken for a base by their look: too long (`const API =
+    /// "/app/api/v2"`, listed among `asks` as a guess), or the environment's own (`"/api/v1/assistant"`). Each is a
+    /// base after all where an address is joined to its name (`front_end`).
+    long: Vec<(String, String, String)>,
     /// Other servers it asks, or keeps the address of to ask: (origin, the code around it, the name it is kept under).
     outside: Vec<(String, String, Option<String>)>,
 }
@@ -1209,6 +1213,11 @@ fn read_script(path: &str, text: &str) -> Reading {
         let way = address.split('?').next().unwrap_or_default();
         let local = address.starts_with('/') || (!piece && (address.starts_with("./") || address.starts_with("../")));
         if !local || way.len() < 2 || address.starts_with("//") || already_here(address) || names_a_file(way) {
+            // The environment's own API kept under a name (`const API = "/api/v1/assistant"`): never asked of the
+            // system's back end, and what is joined to that name is asked under it.
+            if let Some(name) = name.filter(|_| local && already_here(address) && !address.contains('?') && plain(way)) {
+                r.long.push((way.trim_end_matches('/').to_string(), near(), name.to_string()));
+            }
             continue;
         }
         let b = before.trim_end();
@@ -1221,6 +1230,8 @@ fn read_script(path: &str, text: &str) -> Reading {
         }
         // Asked as it stands, or after something a `+` or a template puts before it.
         let (by, joined, from) = match (asked_by(before), before_joined(before)) {
+            // `new EventSource(API + "/events")`: still among the call's arguments, and joined to its first one.
+            (Some(by), Some(earlier)) if !piece && earlier.trim_end().ends_with('(') => (Some(by), true, earlier),
             (Some(by), _) => (Some(by), piece, before),
             (None, Some(earlier)) if !piece => (asked_by(earlier), true, earlier),
             _ => (None, false, before),
@@ -1245,6 +1256,9 @@ fn read_script(path: &str, text: &str) -> Reading {
             }
         } else if name.is_some_and(|n| names_an_address(n) || names_a_server(n)) && plain(way) {
             r.asks.push(("GET".into(), address.to_string(), "client", near(), "guess", false, None));
+            if names_a_server(name.unwrap_or_default()) && !address.contains('?') {
+                r.long.push((way.trim_end_matches('/').to_string(), near(), name.unwrap_or_default().to_string()));
+            }
         }
     }
     r
@@ -1416,8 +1430,10 @@ fn front_end(conn: &Connection, end: &str) -> Result<FrontEnd, String> {
         }
         list[at].3.extend(name);
     };
+    let mut long: Vec<(String, String, String, String)> = vec![];
     let mut script = |js_path: &str, text: &str, file: &str, add: &mut Take| {
         let read = read_script(js_path, text);
+        long.extend(read.long.into_iter().map(|(way, near, name)| (way, near, name, file.to_string())));
         for (method, address, by, near, sure, joined, after) in read.asks {
             add(method, address, by, file, near, sure, joined, after);
         }
@@ -1467,6 +1483,13 @@ fn front_end(conn: &Connection, end: &str) -> Result<FrontEnd, String> {
                     add("GET".into(), address, "link", path, near, "sure", false, None);
                 }
             }
+        }
+    }
+    // A long address kept under a name that addresses are joined to is their base, and not asked by itself.
+    for (way, near, name, file) in long {
+        if asks.iter().any(|a| a.joined && a.after.as_deref() == Some(name.as_str())) {
+            asks.retain(|a| !(a.method_is == "guess" && !a.joined && a.address.trim_end_matches('/') == way));
+            keep(&mut bases, way, near, &file, Some(name));
         }
     }
     // What an address is joined to says what is asked: the base of that name and the address, or the address at

@@ -149,6 +149,30 @@ fn the_self_check_does_not_pass_a_front_end_whose_socket_or_other_server_nothing
     assert_eq!(c["unsure"], json!([]), "what is answered through its base is not left in doubt: {c:#}");
 }
 
+#[test]
+fn a_long_address_other_addresses_are_joined_to_is_a_base() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "set_end", json!({ "name": "desk", "title": "工作台", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "desk/index.html", "content": "<!doctype html><html><body><script type=\"module\" src=\"/desk/assistant.js\"></script></body></html>", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "desk/assistant.js", "content": r#"
+const API = '/api/v1/assistant';
+const reportUrl = '/desk/reports/year/all';
+let ev;
+function listen() { ev = new EventSource(API + '/events'); }
+async function say(text) { return fetch(API + '/messages', { method: 'POST', body: JSON.stringify({ text }) }); }
+"#, "note": "t" }));
+    let said = ok(&app, &b, "read_front_end", json!({ "end": "desk" }));
+    assert_eq!(said["bases"].as_array().map(|b| b.iter().map(|b| b["address"].clone()).collect::<Vec<_>>()), Some(vec![json!("/api/v1/assistant")]), "{said:#}");
+    assert_eq!(find(&said, "GET", "/events").expect("the stream")["full"], "/api/v1/assistant/events", "{said:#}");
+    assert!(find(&said, "GET", "/api/v1/assistant").is_none(), "a base is not asked by itself: {said:#}");
+    // A long address nothing is joined to stays one address that is asked.
+    assert!(find(&said, "GET", "/desk/reports/year/all").is_some(), "{said:#}");
+    // The environment's own API answers what is asked under it.
+    let c = ok(&app, &b, "check_end", json!({ "end": "desk" }));
+    assert!(c["problems"].as_array().unwrap().iter().all(|p| p["kind"] != "backend" || p["at"] == "/desk/reports/year/all"), "{c:#}");
+}
+
 // ---- what a front end really asks, seen in the preview ----
 
 /// The preview's own address for the builder's session: `/_hc/preview/<token>`.
