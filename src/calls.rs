@@ -28,9 +28,9 @@ pub(crate) enum Ran {
 /// `asked`: the address the request came for, which `call.path` is not when the site's function answers on a
 /// surface's own address (`ready`). It is the address a function is remembered by when it writes (`App::fn_writes`),
 /// for that is all a request has to look it up by before it has a connection.
-/// The door every call to a function comes through, and the file that answers it; or the refusal. A surface only
-/// members may enter: its functions are behind the same door as its pages.
-fn admit(conn: &Connection, mode: Mode, call: &Call) -> Result<(String, String), Said> {
+/// The door every call to a function comes through, and the file that answers it, loaded; or the refusal. A
+/// surface only members may enter: its functions are behind the same door as its pages.
+fn admit(sys: &System, conn: &Connection, mode: Mode, call: &Call) -> Result<Result<Arc<func::Loaded>, String>, Said> {
     let rel = call.path.trim_start_matches('/');
     if mode == Mode::Live {
         match crate::ends::door(conn, &crate::ends::load(conn, false), rel, call.member.as_ref()) {
@@ -39,18 +39,19 @@ fn admit(conn: &Connection, mode: Mode, call: &Call) -> Result<(String, String),
             crate::ends::Door::Refused => return Err(said(403, "你的账号不能用这个功能。")),
         }
     }
-    func::file_of(conn, mode, &call.path).ok_or_else(|| said(404, "没有这个功能。"))
+    let found = match mode {
+        Mode::Live => func::live(conn, &sys.fns, &call.path, false),
+        Mode::Preview => func::file_of(conn, mode, &call.path).map(|(name, source)| func::load(conn, mode, &name, &source)),
+    };
+    found.ok_or_else(|| said(404, "没有这个功能。"))
 }
 
 pub(crate) fn respond_as(sys: &System, conn: &Connection, mode: Mode, call: Call, asked: &str, reading: Option<&func::OnReader<'_>>) -> Ran {
-    let (name, source) = match admit(conn, mode, &call) {
+    let found = match admit(sys, conn, mode, &call) {
         Ok(found) => found,
         Err(refused) => return Ran::Answered(refused, None),
     };
-    let out = match reading {
-        Some(on) => func::run_reading(conn, sys, &name, &source, &call, on),
-        None => func::run(conn, sys, &name, &source, &call, mode == Mode::Preview),
-    };
+    let out = func::run_found(conn, sys, found, &call, mode == Mode::Preview, reading);
     match out.again {
         Again::AtWriter => return Ran::Writes,
         Again::OnReader => return Ran::Fetches,
@@ -121,11 +122,11 @@ pub async fn rehearse_as(sys: Arc<System>, call: Call, member: i64) -> Said {
     tokio::task::spawn_blocking(move || {
         let conn = sys.conn();
         let call = Who::Member(member).ready(&conn, call);
-        let (name, source) = match admit(&conn, Mode::Live, &call) {
+        let found = match admit(&sys, &conn, Mode::Live, &call) {
             Ok(found) => found,
             Err(refused) => return refused,
         };
-        let out = func::rehearse(&conn, &sys, &name, &source, &call);
+        let out = func::rehearse(&conn, &sys, found, &call);
         match out.error {
             Some(_) => said(500, func::FAILED),
             None => (out.status, out.body),
@@ -175,6 +176,7 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
             let to_run = who.ready(&conn, call.clone());
             respond_as(&app, &conn, Mode::Live, to_run, &call.path, None)
         };
+        func::tidy();
         match ran {
             Ran::Answered(resp, _) => resp,
             // A run that calls a service (Outside services) stays on a reader while it waits, and moves to the
@@ -200,6 +202,7 @@ fn on_reader(app: &System, call: &Call, who: &Who, at_once: bool) -> Option<Said
         let on = app.on_reader(&upgrade, at_once);
         respond_as(app, &reader, Mode::Live, who.ready(&reader, call.clone()), &call.path, Some(&on))
     };
+    func::tidy();
     match ran {
         Ran::Answered(resp, logged) => {
             // The log is written at the writer, once the reader is given back.

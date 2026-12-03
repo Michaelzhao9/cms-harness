@@ -35,7 +35,6 @@ use rquickjs::{Context, Ctx, Function, Module, Promise, Runtime, WriteOptions};
 use crate::db::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -699,6 +698,11 @@ impl Clock {
     fn wait(&self, waited: Duration) {
         self.limit.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
     }
+
+    /// Its time is up now: the server ended the run (`halt`).
+    fn end(&self) {
+        self.limit.store(0, Ordering::Relaxed);
+    }
 }
 
 /// What a script asks that changes something: what a run on a reader may not do.
@@ -706,13 +710,142 @@ const WRITES: [&str; 15] = ["create", "update", "delete", "set_member", "create_
 /// What `relay` answers: what a function keeps going between its runs.
 const RELAY: [&str; 7] = ["wait_set", "wait_stop", "wait_get", "ask", "secret_get", "secret_set", "member_stamp"];
 
-/// What the script's thread sends to this one.
-enum ToHost {
+/// What a script asks of the server while it runs.
+enum Ask {
     /// A data call: its name and its arguments as JSON. Answered with `{"ok": …}` or `{"error": "…"}`.
     Data(String, String),
+    /// A line it logged; the answer is not read.
     Log(String),
-    /// The run is over: the answer as JSON, or what went wrong.
-    Done(Result<String, String>),
+}
+
+/// Who answers what a script asks (`engine`): the server's side of the run, on the run's own thread.
+type Host<'a> = dyn FnMut(Ask) -> String + 'a;
+
+/// What a script is told when it asks after its run has ended.
+const ENDED: &str = r#"{"error":"这次运行已经结束。"}"#;
+
+thread_local! {
+    /// The host of the run under way on this thread, while it runs (`Hosting`): what the script's `__host` and
+    /// `__log` ask.
+    static HOST: std::cell::Cell<Option<std::ptr::NonNull<Host<'static>>>> = const { std::cell::Cell::new(None) };
+    /// The engine this thread keeps between its runs (`engine`).
+    static ENGINE: std::cell::RefCell<Option<Engine>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What a thread keeps of the engine between runs: QuickJS's runtime, with a context made ready for the next run
+/// and the one the last run used, still to be let go of (`tidy`).
+// ponytail: one engine for each thread that has run a function, kept while the thread lives (the blocking pool lets
+// an idle thread go after ten seconds): a few hundred KB each. Cap them if a server keeps hundreds of threads.
+struct Engine {
+    rt: Runtime,
+    ready: Option<Context>,
+    spent: Option<Context>,
+    /// What it holds, with a ready context and no other, when last measured; and the runs since.
+    held: usize,
+    runs: u32,
+}
+
+/// The most a kept engine may hold between runs, a ready context and nothing else in it: one that holds more is
+/// let go, and a new one made.
+const KEPT_ENGINE: usize = 4 * 1024 * 1024;
+
+impl Engine {
+    fn new() -> Result<Engine, String> {
+        let rt = Runtime::new().map_err(|e| e.to_string())?;
+        rt.set_max_stack_size(STACK);
+        Ok(Engine { rt, ready: None, spent: None, held: 0, runs: 0 })
+    }
+
+    /// The last run's context let go of, and the next run's made ready. What it holds then is measured now and
+    /// again every so many runs (measuring walks all of it); `false` when that is more than it may keep, or no
+    /// context could be made.
+    fn tidy(&mut self) -> bool {
+        if self.spent.take().is_some() {
+            // A context's own objects point at each other: only a collection frees them. What is let go may have
+            // asked to be told (`FinalizationRegistry`): a job that would run in the next run, so the engine with
+            // it is let go too.
+            self.rt.run_gc();
+            if self.rt.is_job_pending() {
+                return false;
+            }
+        }
+        if self.ready.is_none() {
+            // Nothing of any run is in it: the language and the prelude, the same for every run.
+            self.ready = Context::full(&self.rt).ok().filter(|ctx| ctx.with(|ctx| prelude(&ctx)).is_ok());
+        }
+        if self.runs % 32 == 0 {
+            self.held = self.rt.memory_usage().malloc_size.max(0) as usize;
+        }
+        self.ready.is_some() && self.held < KEPT_ENGINE
+    }
+}
+
+/// What every run's context has before its script: `__host` and `__log`, which ask the run's host (`ask`), and the
+/// prelude on them.
+fn prelude(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    ctx.globals().set("__host", Function::new(ctx.clone(), |op: String, args: String| ask(Ask::Data(op, args)))?)?;
+    ctx.globals().set("__log", Function::new(ctx.clone(), |line: String| drop(ask(Ask::Log(line))))?)?;
+    declare(ctx, "hc:prelude", &PRELUDE_MADE)?.eval()?.1.finish::<()>()
+}
+
+/// How many runs the engine this thread keeps has had: 0 when it keeps none. What shows a test that one run's
+/// engine is the next one's.
+#[doc(hidden)]
+pub fn engine_runs() -> u32 {
+    ENGINE.with(|e| e.borrow().as_ref().map_or(0, |engine| engine.runs))
+}
+
+/// Lets go of what this thread's last run left in its engine and makes the next run's context ready: called once
+/// the thread holds no connection, so that making and clearing a run's box is no part of the time a reader or the
+/// writer is held. A run that finds it not done does it first.
+pub fn tidy() {
+    ENGINE.with(|e| {
+        let mut kept = e.borrow_mut();
+        if kept.as_mut().is_some_and(|engine| !engine.tidy()) {
+            *kept = None;
+        }
+    });
+}
+
+/// A run's host made the one this thread's script asks, for as long as this lives; the one before it (a run that
+/// started another on the same thread) is the host again afterwards.
+struct Hosting<'a> {
+    before: Option<std::ptr::NonNull<Host<'static>>>,
+    _host: std::marker::PhantomData<&'a mut Host<'a>>,
+}
+
+impl<'a> Hosting<'a> {
+    fn new(host: &'a mut Host<'_>) -> Hosting<'a> {
+        let at: std::ptr::NonNull<Host<'_>> = std::ptr::NonNull::from(host);
+        // SAFETY: only the lifetime is erased. The pointer is reachable through `HOST` only while this lives, which
+        // the borrow of `host` outlasts, and only on this thread; `drop` takes it out again.
+        let at = unsafe { std::mem::transmute::<std::ptr::NonNull<Host<'_>>, std::ptr::NonNull<Host<'static>>>(at) };
+        Hosting { before: HOST.with(|h| h.replace(Some(at))), _host: std::marker::PhantomData }
+    }
+}
+
+impl Drop for Hosting<'_> {
+    fn drop(&mut self) {
+        HOST.with(|h| h.set(self.before));
+    }
+}
+
+/// Asks this thread's run host. Taken out while it answers: an answer runs no script, and were one ever to, the
+/// script would find no host rather than a second way into this one.
+fn ask(what: Ask) -> String {
+    let Some(mut at) = HOST.with(|h| h.take()) else { return ENDED.into() };
+    // SAFETY: `Hosting` put it there from a live `&mut` on this very thread, and takes it out before that ends.
+    let said = unsafe { at.as_mut() }(what);
+    HOST.with(|h| h.set(Some(at)));
+    said
+}
+
+/// The server ends a run from its side (`why`): the script is cut off at its next step, and whatever it asks
+/// meanwhile is refused.
+fn halt(stopped: &mut Option<String>, clock: &Clock, why: String) -> String {
+    clock.end();
+    stopped.get_or_insert(why);
+    ENDED.into()
 }
 
 /// What a script sees besides the language itself.
@@ -882,32 +1015,39 @@ fn declare<'js>(ctx: &Ctx<'js>, file: &str, made: &Prepared) -> rquickjs::Result
 /// `PRELUDE` as a module, compiled by the first run of the program and loaded by every one.
 static PRELUDE_MADE: std::sync::LazyLock<Prepared> = std::sync::LazyLock::new(|| Prepared::once(PRELUDE.into()));
 
-/// The script's thread: build the box, run the function, report.
-#[allow(clippy::too_many_arguments)]
-fn engine(name: String, main: Prepared, modules: Vec<(String, Prepared)>, req: String, clock: Clock, memory: usize, to_host: Sender<ToHost>, answers: Receiver<String>) {
-    let run = || -> Result<String, String> {
-        let rt = Runtime::new().map_err(|e| e.to_string())?;
-        rt.set_memory_limit(memory);
-        rt.set_max_stack_size(STACK);
-        let ticking = clock.clone();
-        rt.set_interrupt_handler(Some(Box::new(move || ticking.over())));
-        let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
+/// Builds the box, runs the function in it on this thread and gives back its answer as JSON; `host` answers what
+/// the script asks meanwhile. The engine (QuickJS's runtime, with its limits) is this thread's own, kept from the
+/// run before (`Engine`); the box is a context of the run's own in it, with globals and modules of its own, never
+/// used again once the run ends. The engine is kept for the next run only when this one ended well and left
+/// nothing behind: no job still waiting (a promise it did not wait for would go on in the next run), and its
+/// memory back near where it began (`Engine::tidy`).
+fn engine(name: &str, main: &Prepared, modules: &[(String, Prepared)], req: &str, clock: &Clock, memory: usize, host: &mut Host<'_>) -> Result<String, String> {
+    let kept = ENGINE.with(|e| e.borrow_mut().take()).and_then(|mut kept| kept.tidy().then_some(kept));
+    let mut engine = match kept {
+        Some(kept) => kept,
+        None => {
+            let mut made = Engine::new()?;
+            made.tidy();
+            made
+        }
+    };
+    let ctx = engine.ready.take().ok_or("启动运行环境失败。")?;
+    engine.runs += 1;
+    let rt = &engine.rt;
+    // The run's room, over what the engine holds already.
+    rt.set_memory_limit(engine.held + memory);
+    let ticking = clock.clone();
+    rt.set_interrupt_handler(Some(Box::new(move || ticking.over())));
+    let hosting = Hosting::new(host);
+    let out = {
         ctx.with(|ctx| {
-            let (data, log) = (to_host.clone(), to_host.clone());
             let inner = || -> rquickjs::Result<String> {
-                let host = Function::new(ctx.clone(), move |op: String, args: String| -> String {
-                    let _ = data.send(ToHost::Data(op, args));
-                    answers.recv().unwrap_or_else(|_| json!({ "error": "这次运行已经结束。" }).to_string())
-                })?;
-                ctx.globals().set("__host", host)?;
-                ctx.globals().set("__log", Function::new(ctx.clone(), move |line: String| drop(log.send(ToHost::Log(line))))?)?;
-                declare(&ctx, "hc:prelude", &PRELUDE_MADE)?.eval()?.1.finish::<()>()?;
                 // What the function imports is handed over by name, each before its importers; the engine has no
                 // loader of its own, so a name not among these is found nowhere.
-                for (file, made) in &modules {
+                for (file, made) in modules {
                     declare(&ctx, file, made)?;
                 }
-                let (module, loaded) = declare(&ctx, &name, &main)?.eval()?;
+                let (module, loaded) = declare(&ctx, name, main)?.eval()?;
                 loaded.finish::<rquickjs::Value>()?;
                 let handler: rquickjs::Value = module.get("default")?;
                 if !handler.is_function() {
@@ -924,7 +1064,13 @@ fn engine(name: String, main: Prepared, modules: Vec<(String, Prepared)>, req: S
             inner().map_err(|e| explain(&ctx, e))
         })
     };
-    let _ = to_host.send(ToHost::Done(run()));
+    drop(hosting);
+    rt.set_interrupt_handler(None);
+    if out.is_ok() && !rt.is_job_pending() {
+        engine.spent = Some(ctx);
+        ENGINE.with(|e| *e.borrow_mut() = Some(engine));
+    }
+    out
 }
 
 /// The definition a function works against: what is live, or in a trial run what the drafts say.
@@ -1203,7 +1349,8 @@ fn crypto(args: &Value) -> Result<Value, String> {
 /// writer is not held while a service is waited for. A trial run (`dry`) sends nothing to a service and signs
 /// nothing for real: a draft reaches nothing outside before a person publishes it.
 pub fn run(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call, dry: bool) -> Outcome {
-    run_as(conn, sys, name, source, call, if dry { How::Draft } else { How::Live }, None, None)
+    let mode = if dry { Mode::Preview } else { Mode::Live };
+    run_as(conn, sys, load(conn, mode, name, source), call, if dry { How::Draft } else { How::Live }, None, None)
 }
 
 /// Several trial runs as one (`trial_requests`): what one writes the next one reads, in the environment's data
@@ -1218,8 +1365,8 @@ pub(crate) struct Chain {
 /// with everything it writes undone and nothing sent to an outside service (as in a trial run). What a member's
 /// assistant shows that member before they approve a change. Unlike a trial run (`run` with `dry`) it reads no
 /// draft: a member is never shown what is not published.
-pub fn rehearse(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call) -> Outcome {
-    run_as(conn, sys, name, source, call, How::Rehearse, None, None)
+pub fn rehearse(conn: &Connection, sys: &crate::System, found: Result<Arc<Loaded>, String>, call: &Call) -> Outcome {
+    run_as(conn, sys, found, call, How::Rehearse, None, None)
 }
 
 /// How a run goes about it.
@@ -1238,13 +1385,109 @@ enum How {
 /// called a service by then (it is not run again: the service would be asked twice), or `at_once`: then it moves
 /// to the writer, takes its turn there, and goes on, reading and writing there from then on.
 pub fn run_reading(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call, on: &OnReader<'_>) -> Outcome {
-    run_as(conn, sys, name, source, call, How::Live, Some(on), None)
+    run_as(conn, sys, load(conn, Mode::Live, name, source), call, How::Live, Some(on), None)
+}
+
+/// A run of a function already loaded (`live`, `load`): `run`, or with `reading`, `run_reading`.
+pub fn run_found(conn: &Connection, sys: &crate::System, found: Result<Arc<Loaded>, String>, call: &Call, dry: bool, reading: Option<&OnReader<'_>>) -> Outcome {
+    run_as(conn, sys, found, call, if dry { How::Draft } else { How::Live }, reading, None)
+}
+
+/// A function file as a run takes it: made ready with everything it imports (each before whatever imports it), and
+/// the limits its system sets (`appdata::run_limits`). Read as `mode` sees them.
+pub struct Loaded {
+    pub name: String,
+    main: Prepared,
+    modules: Vec<(String, Prepared)>,
+    time: Option<Duration>,
+    calls: Option<u32>,
+}
+
+/// The function file `name` (its content `source`) loaded as a run takes it.
+pub fn load(conn: &Connection, mode: Mode, name: &str, source: &str) -> Result<Arc<Loaded>, String> {
+    let (time, calls) = crate::appdata::run_limits(conn, mode == Mode::Live);
+    let main = prepared(name, source)?;
+    let modules = gather_made(conn, mode, name, &main.imports, None)?;
+    Ok(Arc::new(Loaded { name: name.to_string(), main, modules, time, calls }))
+}
+
+/// The live functions of one system as `live` last loaded them, by address; and the largest request body its
+/// functions take (`appdata::max_body`) as last read.
+#[derive(Default)]
+pub struct Kept {
+    found: std::sync::Mutex<std::collections::HashMap<(String, bool), Found>>,
+    pub max_body: crate::cache::Recent<usize>,
+}
+
+/// What an address was found to be: the counters it was read under (`epochs`, keys and their sum), and the
+/// function, if any, with what loading it said.
+struct Found {
+    keys: Vec<String>,
+    sum: i64,
+    loaded: Option<Result<Arc<Loaded>, String>>,
+}
+
+/// Addresses kept for one system: past this many, what was learnt is learnt again.
+const MAX_KEPT: usize = 10_000;
+
+impl Kept {
+    /// Forgets every function (after a restore swaps the database under it: its counters may count from anywhere).
+    pub fn clear(&self) {
+        self.found.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+/// The sum of the counters `keys` (`cache::TRIGGERS`): each moves on whenever the published state it counts changes,
+/// in the same transaction, and never back, so the sum moves when any of them does.
+fn counted(conn: &Connection, keys: &[String]) -> Result<i64, String> {
+    let marks = vec!["?"; keys.len()].join(",");
+    conn.query_row(&format!("SELECT total(n) FROM epochs WHERE key IN ({marks})"), crate::db::params_from_iter(keys), |r| r.get::<_, f64>(0))
+        .map(|n| n as i64)
+        .map_err(db)
+}
+
+/// The published function that answers `path` (`find`), loaded as a run takes it (`load`): `None` when none does.
+/// Kept for the system (`kept`) until something it was read from is published again: which file answers (any
+/// function file published or taken down moves `routes`), its content and what it imports (`f:` each), and the
+/// system's settings (`appdata::SETTINGS`). So a run that finds it kept asks the database one small question in
+/// place of reading every file again. Asked on the connection the run is on, in the view it reads in.
+pub fn live(conn: &Connection, kept: &Kept, path: &str, private: bool) -> Option<Result<Arc<Loaded>, String>> {
+    let at = (path.to_string(), private);
+    let held = kept.found.lock().unwrap_or_else(|e| e.into_inner()).get(&at).map(|f| (f.keys.clone(), f.sum, f.loaded.clone()));
+    if let Some((keys, sum, loaded)) = held {
+        if counted(conn, &keys).is_ok_and(|now| now == sum) {
+            return loaded;
+        }
+    }
+    // The counters and the files are read in one view, so what is kept is never newer than the counters it is kept
+    // under.
+    let view = if conn.in_transaction() { None } else { conn.savepoint("hc_fn_look").ok() };
+    let loaded = find(conn, Mode::Live, path, private).map(|(name, source)| load(conn, Mode::Live, &name, &source));
+    let mut keys = vec!["routes".to_string(), format!("f:{}", crate::appdata::SETTINGS)];
+    if let Some(Ok(l)) = &loaded {
+        keys.extend(std::iter::once(&l.name).chain(l.modules.iter().map(|(file, _)| file)).map(|file| format!("f:{file}")));
+    }
+    // What failed to load is not kept: the reason is read again each time, as it may lie in a draft being fixed.
+    if let (Some(Ok(_)) | None, Ok(sum)) = (&loaded, counted(conn, &keys)) {
+        let mut found = kept.found.lock().unwrap_or_else(|e| e.into_inner());
+        if found.len() >= MAX_KEPT {
+            found.clear();
+        }
+        found.insert(at, Found { keys, sum, loaded: loaded.clone() });
+    }
+    drop(view);
+    loaded
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call, how: How, reading: Option<&OnReader<'_>>, chain: Option<&Chain>) -> Outcome {
+fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, String>, call: &Call, how: How, reading: Option<&OnReader<'_>>, chain: Option<&Chain>) -> Outcome {
     // `dry`: the drafts are what it reads. `trial`: nothing it does counts.
     let (dry, trial) = (how == How::Draft, how != How::Live);
+    let loaded = match loaded {
+        Ok(l) => l,
+        Err(e) => return Outcome { status: 500, error: Some(e), ..Default::default() },
+    };
+    let name = loaded.name.as_str();
     // What the run writes is kept or undone as one; a write that fails undoes only itself, so the script can carry on.
     // With no transaction around it the run is one of its own, and on SQLite that takes the write lock before the
     // script starts, while waiting for another process that is writing is still possible: SQLite refuses at once
@@ -1252,9 +1495,8 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
     // after: waiting is not running.
     let whole = conn.savepoint("hc_fn");
     // The system's own limits (`appdata::run_limits`); a route's time is that route's.
-    let (own_time, own_calls) = crate::appdata::run_limits(conn, !dry);
-    let limit = call.time.or(own_time).unwrap_or(TIME);
-    let most_calls = own_calls.unwrap_or(MAX_CALLS);
+    let limit = call.time.or(loaded.time).unwrap_or(TIME);
+    let most_calls = loaded.calls.unwrap_or(MAX_CALLS);
     let clock = Clock::new(limit);
     let started = clock.started;
     let failed = |error: String, logs: Vec<String>| Outcome { status: 500, logs, error: Some(error), ms: started.elapsed().as_millis() as u64, ..Default::default() };
@@ -1262,12 +1504,7 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
         Ok(s) => s,
         Err(e) => return failed(db(e), vec![]),
     };
-    // A trial run imports the drafts, a live run what is published. Reading them is on the run's clock.
-    let mode = if dry { Mode::Preview } else { Mode::Live };
-    let (source, modules) = match prepared(name, source).and_then(|made| gather_made(conn, mode, name, &made.imports, None).map(|all| (made, all))) {
-        Ok(both) => both,
-        Err(e) => return failed(e, vec![]),
-    };
+    let (source, modules) = (loaded.main.clone(), loaded.modules.clone());
     let query: serde_json::Map<String, Value> = call.query.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
     // Writing the request out for the script is not the script running either (`engine` reads it in likewise).
     let writing = Instant::now();
@@ -1288,13 +1525,8 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
     // A preview's own copy of it, thrown away at the end of the run (`appdata::draft`).
     // In a chain of trials it is the chain's: the copy the run before this one wrote to.
     let mut app_draft: Option<crate::appdata::Draft> = chain.and_then(|c| c.app.borrow_mut().take());
-    let (to_host, from_script) = channel();
-    let (answer, answers) = channel();
-    let script = name.to_string();
-    let ticking = clock.clone();
     // Room for what the request brought, several times over (as text, parsed, as bytes), besides the run's own.
     let memory = MEMORY + 6 * (call.bytes.len() + call.files.iter().map(|f| f.bytes.len()).sum::<usize>());
-    let spawned = std::thread::Builder::new().name("hc-fn".into()).stack_size(4 * STACK).spawn(move || engine(script, source, modules, req, ticking, memory, to_host, answers));
     // The writer a run on a reader moves to, and its part of the run there: declared first, dropped last.
     let writer: std::cell::OnceCell<Option<crate::Writer<'_>>> = std::cell::OnceCell::new();
     let mut moved: Option<crate::db::Savepoint<'_>> = None;
@@ -1305,17 +1537,20 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
     // What it signalled, sent once it is kept; and the wrong passwords its logins met, counted again if it is not.
     let mut signals: Vec<Signal> = vec![];
     let mut refused_logins: Vec<(String, String)> = vec![];
-    let result = match spawned {
-        Err(e) => Err(format!("启动运行环境失败：{e}")),
-        Ok(_) => loop {
-            // The script's own clock stops it; this is for a thread that died or will not come back.
-            match from_script.recv_timeout(clock.deadline().saturating_duration_since(Instant::now()) + Duration::from_secs(2)) {
-                Ok(ToHost::Log(line)) => {
+    // Why the server ended the run itself (`halt`), when it did.
+    let mut stopped: Option<String> = None;
+    let result = {
+        let mut host = |ask: Ask| -> String {
+            match ask {
+                Ask::Log(line) => {
                     if logs.len() < MAX_LOG_LINES {
                         logs.push(line.chars().take(500).collect());
                     }
+                    String::new()
                 }
-                Ok(ToHost::Data(op, args)) => {
+                // A run the server has ended is told nothing more.
+                Ask::Data(..) if stopped.is_some() => ENDED.into(),
+                Ask::Data(op, args) => {
                     // The system's own data is taken after the writer, never before: a run on a reader that comes to
                     // `sql` moves to the writer first, as a write does, so two runs never wait on each other with one
                     // holding each. (A preview's trial uses a copy of its own and takes nothing.)
@@ -1324,7 +1559,7 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                             if asked == 0 && !on.at_once {
                                 wrote = true;
                                 again = Again::AtWriter;
-                                break Err("这次运行要写数据，换到写入的连接上重新运行。".to_string());
+                                return halt(&mut stopped, &clock, "这次运行要写数据，换到写入的连接上重新运行。".to_string());
                             }
                             // Waiting for its turn at the writer is not running, as before a run starts.
                             let waited = Instant::now();
@@ -1337,7 +1572,7 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                             clock.wait(waited.elapsed());
                             match taken {
                                 Ok(s) => moved = s,
-                                Err(e) => break Err(db(e)),
+                                Err(e) => return halt(&mut stopped, &clock, db(e)),
                             }
                         }
                         wrote = true;
@@ -1453,7 +1688,7 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                             Err("这次运行已经写过数据，写过以后不能再调外部服务：先调外部服务，再写数据。".to_string())
                         } else if reading.is_none() && !trial {
                             again = Again::OnReader;
-                            break Err("这次运行要调外部服务，换到只读的连接上重新运行。".to_string());
+                            return halt(&mut stopped, &clock, "这次运行要调外部服务，换到只读的连接上重新运行。".to_string());
                         } else if asked >= MAX_SERVICE_CALLS {
                             Err(format!("一次运行最多调 {MAX_SERVICE_CALLS} 次外部服务。"))
                         } else {
@@ -1552,21 +1787,22 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                     // A call made past the limit, or stopped at it: the run is over, as when the script's own clock
                     // stops it. The script is not told, so it cannot carry on as if all were well.
                     if clock.over() {
-                        break Err(too_long());
+                        return halt(&mut stopped, &clock, too_long());
                     }
                     let reply = match out {
                         Ok(v) => json!({ "ok": v }),
                         Err(e) => json!({ "error": e }),
                     };
-                    if answer.send(reply.to_string()).is_err() {
-                        break Err("运行环境意外结束了。".to_string());
-                    }
+                    reply.to_string()
                 }
-                Ok(ToHost::Done(r)) => break r,
-                Err(RecvTimeoutError::Timeout) => break Err(too_long()),
-                Err(RecvTimeoutError::Disconnected) => break Err("运行环境意外结束了。".to_string()),
             }
-        },
+        };
+        engine(name, &source, &modules, &req, &clock, memory, &mut host)
+    };
+    // What the server ended the run for, whatever the script made of being cut off.
+    let result = match stopped {
+        Some(why) => Err(why),
+        None => result,
     };
     // What comes after (the commit, the log) is not on the clock.
     let _ = conn.stop_at(None);
@@ -1671,28 +1907,13 @@ pub fn compute(script: &str, records: &[Value]) -> Result<Vec<Value>, String> {
         "const __f = (\n{script}\n);\nexport default function (records) {{\n  if (typeof __f !== 'function') throw new TypeError('script 要写成一个函数：r => ({{ 字段: 新值 }})');\n  return records.map(r => __f(r) ?? null);\n}}"
     );
     let clock = Clock::new(COMPUTE_TIME);
-    let (to_host, from_script) = channel();
-    let (answer, answers) = channel();
     let req = Value::Array(records.to_vec()).to_string();
-    std::thread::Builder::new()
-        .name("hc-compute".into())
-        .stack_size(4 * STACK)
-        .spawn(move || engine("script.js".into(), Prepared::once(source), vec![], req, clock, MEMORY, to_host, answers))
-        .map_err(|e| format!("启动运行环境失败：{e}"))?;
     let slow = || format!("script 算完这些记录超过了 {} 秒：缩小范围分几次做，或者把它写得简单些。", COMPUTE_TIME.as_secs());
-    let text = loop {
-        match from_script.recv_timeout(COMPUTE_TIME + Duration::from_secs(2)) {
-            Ok(ToHost::Log(_)) => {}
-            Ok(ToHost::Data(..)) => {
-                if answer.send(json!({ "error": "script 只能按记录本身算出新的值，不能读写数据、发通知或用 crypto。" }).to_string()).is_err() {
-                    break Err("运行环境意外结束了。".to_string());
-                }
-            }
-            Ok(ToHost::Done(r)) => break r.map_err(|e| if e == too_long() { slow() } else { format!("script 出错了：{e}") }),
-            Err(RecvTimeoutError::Timeout) => break Err(slow()),
-            Err(RecvTimeoutError::Disconnected) => break Err("运行环境意外结束了。".to_string()),
-        }
-    }?;
+    let mut refuse = |ask: Ask| match ask {
+        Ask::Data(..) => json!({ "error": "script 只能按记录本身算出新的值，不能读写数据、发通知或用 crypto。" }).to_string(),
+        Ask::Log(_) => String::new(),
+    };
+    let text = engine("script.js", &Prepared::once(source), &[], &req, &clock, MEMORY, &mut refuse).map_err(|e| if e == too_long() { slow() } else { format!("script 出错了：{e}") })?;
     // `__run` hands back its envelope: the results are its plain value.
     match serde_json::from_str::<Value>(&text).map(|v| v["value"].clone()) {
         Ok(Value::Array(out)) if out.len() == records.len() => Ok(out),
@@ -1751,26 +1972,11 @@ fn evaluate(name: &str, modules: Vec<(String, Prepared)>, export: &str) -> Resul
     let asker = format!("{dir}{}__hc_declared.js", if dir.is_empty() { "" } else { "/" });
     let source = format!("import * as m from \"./{file}\";\nexport default function () {{ return m[{}] ?? null; }}", json!(export));
     let clock = Clock::new(TIME);
-    let (to_host, from_script) = channel();
-    let (answer, answers) = channel();
-    std::thread::Builder::new()
-        .name("hc-declared".into())
-        .stack_size(4 * STACK)
-        .spawn(move || engine(asker, Prepared::once(source), modules, "null".into(), clock, MEMORY, to_host, answers))
-        .map_err(|e| format!("启动运行环境失败：{e}"))?;
-    let text = loop {
-        match from_script.recv_timeout(TIME + Duration::from_secs(2)) {
-            Ok(ToHost::Log(_)) => {}
-            Ok(ToHost::Data(..)) => {
-                if answer.send(json!({ "error": "读函数文件的声明时不能读写数据：把这些放进函数里面。" }).to_string()).is_err() {
-                    break Err("运行环境意外结束了。".to_string());
-                }
-            }
-            Ok(ToHost::Done(r)) => break r,
-            Err(RecvTimeoutError::Timeout) => break Err(too_long()),
-            Err(RecvTimeoutError::Disconnected) => break Err("运行环境意外结束了。".to_string()),
-        }
-    }?;
+    let mut refuse = |ask: Ask| match ask {
+        Ask::Data(..) => json!({ "error": "读函数文件的声明时不能读写数据：把这些放进函数里面。" }).to_string(),
+        Ask::Log(_) => String::new(),
+    };
+    let text = engine(&asker, &Prepared::once(source), &modules, "null", &clock, MEMORY, &mut refuse)?;
     // `__run` hands back its envelope: the declaration is its plain value.
     serde_json::from_str::<Value>(&text).map(|v| v["value"].clone()).map_err(|e| format!("声明读不出来：{e}"))
 }
@@ -1973,7 +2179,7 @@ fn tried(conn: &Connection, sys: &crate::System, a: RunFunction, chain: Option<&
         Ok(found) => found,
         Err(answer) => return Ok(answer),
     };
-    let run_it = |call: &Call| run_as(conn, sys, &found.name, &found.source, call, How::Draft, None, chain);
+    let run_it = |call: &Call| run_as(conn, sys, load(conn, Mode::Preview, &found.name, &found.source), call, How::Draft, None, chain);
     // As a timer calls it: the environment itself, with no visitor, no request and no door.
     if timer {
         if member_id.is_some() || as_member.is_some() {

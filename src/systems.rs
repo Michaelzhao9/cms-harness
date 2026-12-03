@@ -36,6 +36,8 @@ pub struct System {
     pub ends: cache::Recent<Vec<crate::ends::End>>,
     /// The functions (by address) whose last run wrote: they go straight to the writer. The rest start on a reader.
     pub fn_writes: Mutex<std::collections::HashSet<String>>,
+    /// Its live functions as last loaded, and the largest body they take (`func::live`).
+    pub fns: func::Kept,
     /// The client addresses with a function run at the writer, or waiting for their turn at one (`web::func`).
     pub fn_turns: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// How many function runs wait for an outside service now (`func::OnReader`).
@@ -120,6 +122,7 @@ impl System {
             feed_at: Default::default(),
             ends: Default::default(),
             fn_writes: Mutex::default(),
+            fns: Default::default(),
             fn_turns: Mutex::default(),
             service_waits: Default::default(),
             many_langs: Default::default(),

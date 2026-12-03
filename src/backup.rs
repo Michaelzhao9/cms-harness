@@ -516,6 +516,7 @@ fn settle(sys: Option<&crate::System>, conn: &Connection, data_dir: &Path, went_
     crate::services::bind_keys(conn, data_dir, Some(went_to))?;
     if let Some(sys) = sys {
         sys.cache.clear();
+        sys.fns.clear();
     }
     crate::changes::sync_all_indexes(conn)
 }
