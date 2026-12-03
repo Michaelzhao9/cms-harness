@@ -1268,6 +1268,7 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
     let mut moved: Option<crate::db::Savepoint<'_>> = None;
     // Where its keys open: the data folder's own key.
     let data_dir = sys.home.as_path();
+    let accounts_of: std::cell::OnceCell<String> = std::cell::OnceCell::new();
     let (mut logs, mut calls, mut told, mut wrote, mut asked, mut again) = (vec![], 0, 0, false, 0, Again::No);
     // What it signalled, sent once it is kept; and the wrong passwords its logins met, counted again if it is not.
     let mut signals: Vec<Signal> = vec![];
@@ -1495,12 +1496,13 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                             let one = at.savepoint("hc_fn_call").map_err(db)?;
                             // The system's own back end answers no one 端: the accounts are those of whoever calls it.
                             let path = call.path.trim_start_matches('/');
-                            let accounts = match call.member.as_ref().and_then(|m| m["end"].as_str()) {
+                            // Worked out once: nothing a run does changes where its accounts are.
+                            let accounts = accounts_of.get_or_init(|| match call.member.as_ref().and_then(|m| m["end"].as_str()) {
                                 Some(own) if path.starts_with(&format!("{}/", crate::appdata::SERVER)) => own.to_string(),
                                 _ => crate::ends::accounts_at(at, path, dry),
-                            };
+                            });
                             let env = call.timer.is_some() || call.wait.is_some() || call.turn.is_some();
-                            let out = data_call(at, sys, &op, &a, dry, &actor, owner, env, &accounts, &mark);
+                            let out = data_call(at, sys, &op, &a, dry, &actor, owner, env, accounts, &mark);
                             if login {
                                 clock.wait(began.elapsed());
                             }

@@ -359,7 +359,8 @@ impl Clock {
 
 /// A prepared statement, to run more than once or to read many rows from.
 pub struct Statement<'conn> {
-    inner: rusqlite::Statement<'conn>,
+    /// Kept by the connection when dropped: the same text asked again is not read again.
+    inner: rusqlite::CachedStatement<'conn>,
     /// The connection's: none of its runs begins after its deadline, and each run is counted.
     clock: &'conn Clock,
 }
@@ -444,6 +445,7 @@ impl Connection {
     }
 
     fn new(inner: rusqlite::Connection) -> Connection {
+        inner.set_prepared_statement_cache_capacity(256);
         Connection { inner, write_first: Cell::new(false), patience: Cell::new(std::time::Duration::from_secs(5)), reader: false, clock: Clock::default(), system: Default::default() }
     }
 
@@ -536,7 +538,7 @@ impl Connection {
     }
 
     pub fn prepare(&self, sql: &str) -> Result<Statement<'_>> {
-        let statement = self.inner.prepare(sql).map_err(wrap)?;
+        let statement = self.inner.prepare_cached(sql).map_err(wrap)?;
         // A reader does not run what would write, even to see it refused.
         if self.reader && !statement.readonly() {
             return Err(refused(sql, Error::Other("attempt to write a readonly database".into())));
