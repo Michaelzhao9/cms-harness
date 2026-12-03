@@ -154,7 +154,7 @@ pub fn submit(conn: &Connection, collection: &str, data: &Value, who: &Submitter
     }
     unique(conn, &def, None, &doc)?;
     check_live_relations(conn, &def, &doc)?;
-    conn.execute("INSERT INTO member_attempts(key) VALUES (?1)", [&key]).map_err(db)?;
+    conn.prepare("INSERT INTO member_attempts(key) VALUES (?1)").and_then(|mut s| s.execute([&key])).map_err(db)?;
     let tx = conn.unchecked_transaction().map_err(db)?;
     let id = insert_live(&tx, &def, std::slice::from_ref(&doc), owner, true, &actor, "访客提交")?[0];
     crate::hooks::fire(&tx, "submit", &crate::hooks::summary(&def, &doc), json!({ "collection": collection, "id": id, "record": doc }));
@@ -170,7 +170,7 @@ fn throttle(conn: &Connection, who: &Submitter) -> Result<(String, String), Stri
         // The client address is only a rate-limit key, deleted within the hour; history just says visitor.
         Submitter::Public(client) => (format!("submit:ip:{client}"), PUBLIC_PER_HOUR, PUBLIC_PER_HOUR, "访客".to_string()),
     };
-    conn.execute("DELETE FROM member_attempts WHERE at <= datetime('now', '-1 hour')", []).map_err(db)?;
+    conn.prepare("DELETE FROM member_attempts WHERE at <= datetime('now', '-1 hour')").and_then(|mut s| s.execute([])).map_err(db)?;
     let (minute, hour): (i64, i64) = conn
         .query_row("SELECT count(CASE WHEN at > datetime('now', '-1 minute') THEN 1 END), count(*) FROM member_attempts WHERE key = ?1", [&key], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(db)?;
@@ -409,7 +409,7 @@ pub fn update(conn: &Connection, collection: &str, id: i64, data: &Value, who: &
     }
     let tx = conn.unchecked_transaction().map_err(|e| broken(db(e)))?;
     write_live(&tx, &def, id, &text, draft.as_deref(), data, &doc, expect, &actor, "访客修改")?;
-    tx.execute("INSERT INTO member_attempts(key) VALUES (?1)", [&key]).map_err(|e| broken(db(e)))?;
+    tx.prepare("INSERT INTO member_attempts(key) VALUES (?1)").and_then(|mut s| s.execute([&key])).map_err(|e| broken(db(e)))?;
     tx.commit().map_err(|e| broken(db(e)))
 }
 
@@ -441,10 +441,8 @@ pub fn write_live(
     let now = doc.to_string();
     // On the version read, in the write itself: another writer or server may have written in between.
     let changed = conn
-        .execute(
-            "UPDATE records SET published = ?2, draft = coalesce(?3, draft), updated_at = datetime('now') WHERE id = ?1 AND published IS NOT NULL AND (?4 IS NULL OR version = ?4)",
-            params![id, now, pending, expect],
-        )
+        .prepare("UPDATE records SET published = ?2, draft = coalesce(?3, draft), updated_at = datetime('now') WHERE id = ?1 AND published IS NOT NULL AND (?4 IS NULL OR version = ?4)")
+        .and_then(|mut s| s.execute(params![id, now, pending, expect]))
         .map_err(|e| broken(db(e)))?;
     if changed == 0 {
         let version: i64 = conn.query_row("SELECT version FROM records WHERE id = ?1", [id], |r| r.get(0)).map_err(|e| broken(db(e)))?;
@@ -464,7 +462,7 @@ pub fn delete(conn: &Connection, collection: &str, id: i64, who: &Submitter) -> 
     let (def, text, _, _, _, key, actor) = permitted(conn, collection, id, who, "删除", |a| a.delete.as_deref(), None)?;
     let tx = conn.unchecked_transaction().map_err(|e| broken(db(e)))?;
     remove_live(&tx, &def, id, &text, &actor, "访客删除")?;
-    tx.execute("INSERT INTO member_attempts(key) VALUES (?1)", [&key]).map_err(|e| broken(db(e)))?;
+    tx.prepare("INSERT INTO member_attempts(key) VALUES (?1)").and_then(|mut s| s.execute([&key])).map_err(|e| broken(db(e)))?;
     tx.commit().map_err(|e| broken(db(e)))
 }
 
@@ -479,11 +477,11 @@ pub fn remove_live(conn: &Connection, def: &CollectionDef, id: i64, text: &str, 
     if linked(conn, id).map_err(broken)? {
         return Err((Refusal::Conflict, "网站上还有链接指向这一条，不能删除：先去掉那个链接。".into()));
     }
-    conn.execute(
+    conn.prepare(
         "UPDATE records SET published = NULL, draft = NULL, draft_actor = NULL, draft_note = NULL, draft_slug = NULL, draft_base = NULL, draft_owner = NULL, draft_deleted = 0, \
          updated_at = datetime('now') WHERE id = ?1",
-        [id],
     )
+    .and_then(|mut s| s.execute([id]))
     .map_err(|e| broken(db(e)))?;
     history(conn, def, actor, id, None, Some(text), note).map_err(broken)
 }

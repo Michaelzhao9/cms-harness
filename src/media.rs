@@ -351,9 +351,9 @@ pub fn member_files_in(text: &str) -> Vec<&str> {
 /// when it is not live any more). Whoever may read the record may open them.
 pub fn note_uses(conn: &crate::db::Connection, id: i64, doc: Option<&str>) -> Result<(), String> {
     let db = |e: crate::db::Error| format!("读取数据库失败：{e}");
-    conn.execute("DELETE FROM file_uses WHERE record = ?1", [id]).map_err(db)?;
+    conn.prepare("DELETE FROM file_uses WHERE record = ?1").and_then(|mut s| s.execute([id])).map_err(db)?;
     for name in doc.map(member_files_in).unwrap_or_default() {
-        conn.execute("INSERT INTO file_uses(name, record) VALUES (?1, ?2) ON CONFLICT DO NOTHING", crate::db::params![name, id]).map_err(db)?;
+        conn.prepare("INSERT INTO file_uses(name, record) VALUES (?1, ?2) ON CONFLICT DO NOTHING").and_then(|mut s| s.execute(crate::db::params![name, id])).map_err(db)?;
     }
     Ok(())
 }
