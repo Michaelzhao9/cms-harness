@@ -493,6 +493,8 @@ impl Visit<'_> {
     fn drawn(&self, template: &str, extra: Value, status: StatusCode, keep: bool) -> Response {
         let query: serde_json::Map<String, Value> = self.query.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
         let extra_id = extra["route"]["id"].as_i64();
+        // The account pages are given the query's `next`: what they show depends on the query, whatever their template reads.
+        let passes_query = extra.get("next").is_some();
         let mut ctx = json!({
             "site": { "name": self.app.name(self.conn, self.mode == Mode::Preview), "origin": self.app.origin },
             "request": { "path": self.path, "query": query },
@@ -618,7 +620,9 @@ impl Visit<'_> {
             inline.hashes.sort();
             inline.hashes.dedup();
         }
-        let cache = self.cache_key().filter(|_| keep && !rendered.deps.contains(site::CLOCK)).map(|k| (k, html.clone()));
+        // A page that read no query (`site::QUERY`) is kept once, under its address without one, for every query.
+        let any_query = !passes_query && !rendered.deps.contains(site::QUERY);
+        let cache = self.cache_key().filter(|_| keep && !rendered.deps.contains(site::CLOCK)).map(|k| (if any_query { self.bare_key() } else { k }, html.clone()));
         let resp = self.finish((status, Html(html)).into_response(), Some(&inline));
         let Some((key, body)) = cache else { return resp };
         // What decides this page: what it read, and every file that could have answered this address.
@@ -629,7 +633,7 @@ impl Visit<'_> {
         if status == StatusCode::NOT_FOUND {
             deps.insert("records".into());
         }
-        self.keep(key, resp, deps, body.into_bytes(), false)
+        self.keep(key, resp, deps, body.into_bytes(), any_query)
     }
 
     /// A site file `account/login.html` (or signup) replaces the built-in page when there is one.

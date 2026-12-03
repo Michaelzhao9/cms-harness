@@ -244,3 +244,33 @@ async fn the_content_api_keeps_a_visitors_answer_and_no_one_elses() {
     }
 }
 
+/// A page whose templates never read the query is the same whatever the query (a link's `?utm_source=…`): kept
+/// once for all of them. One that reads it, by name or by going through `request`, and an account page, which is
+/// given the query's `next`, are kept for their own query alone.
+#[tokio::test]
+async fn a_page_that_reads_no_query_is_kept_once_for_every_query() {
+    let app = app();
+    ok(&app, &builder(), "set_member_login", json!({ "enabled": true, "note": "登录" }));
+    write(&app, "layout.html", "<main>{% block main %}{% endblock %}</main>");
+    write(&app, "index.html", "{% extends 'layout.html' %}{% block main %}home{% endblock %}");
+    write(&app, "whole.html", "{{ request }}");
+    write(&app, "each.html", "{% for k, v in request|items %}{{ k }}={{ v }};{% endfor %}");
+    write(&app, "maybe.html", "{% if request.path == '/maybe' %}{{ request.query.a }}{% endif %}");
+    publish_all(&app);
+    assert_eq!(fetch(&app, "/?utm_source=one").await.0, "miss");
+    assert_eq!(fetch(&app, "/?utm_source=two").await.0, "hit");
+    assert_eq!(fetch(&app, "/").await.0, "hit");
+    for page in ["whole", "each", "maybe"] {
+        assert!(fetch(&app, &format!("/{page}?a=first")).await.1.contains("first"), "{page}");
+        let (state, html) = fetch(&app, &format!("/{page}?a=second")).await;
+        assert!(state == "miss" && html.contains("second") && !html.contains("first"), "{page}: {state} {html}");
+    }
+    assert!(fetch(&app, "/account/login?next=/first").await.1.contains("first"));
+    let (state, html) = fetch(&app, "/account/login?next=/second").await;
+    assert!(state == "miss" && html.contains("second") && !html.contains("first"), "{state}");
+    // A publish is seen at once whatever the query.
+    write(&app, "index.html", "{% extends 'layout.html' %}{% block main %}changed{% endblock %}");
+    publish_all(&app);
+    let (state, html) = fetch(&app, "/?utm_source=three").await;
+    assert!(state == "miss" && html.contains("changed"), "{state}");
+}

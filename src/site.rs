@@ -44,6 +44,9 @@ pub const AS_IS: &str = "as_is";
 pub const HELD_BACK: &str = "held_back";
 /// What a page depends on when a rule it read by asks the time: such a page is drawn every time.
 pub const CLOCK: &str = "clock";
+/// What a page depends on when its templates read the address's query (`request.query`): such a page is kept for
+/// that query alone. One that never reads it is the same whatever the query (a link's `?utm_source=…`).
+pub const QUERY: &str = "query";
 
 fn ext(path: &str) -> &str {
     path.rsplit_once('.').map_or("", |(_, e)| e)
@@ -825,6 +828,46 @@ impl Object for Record {
     }
 }
 
+/// `request` as templates see it: `path`, and `query`, whose reading is noted (`QUERY`). However it is reached (by
+/// name, by going through the object, by printing it), it is noted.
+struct Asked {
+    path: minijinja::Value,
+    query: minijinja::Value,
+    read: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Asked {
+    fn query(&self) -> minijinja::Value {
+        self.read.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.query.clone()
+    }
+}
+
+impl std::fmt::Debug for Asked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("request").field("path", &self.path).field("query", &self.query()).finish()
+    }
+}
+
+impl Object for Asked {
+    fn repr(self: &Arc<Self>) -> ObjectRepr {
+        ObjectRepr::Map
+    }
+
+    fn get_value(self: &Arc<Self>, key: &minijinja::Value) -> Option<minijinja::Value> {
+        match key.as_str()? {
+            "path" => Some(self.path.clone()),
+            "query" => Some(self.query()),
+            _ => None,
+        }
+    }
+
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        self.query();
+        Enumerator::Str(&["path", "query"])
+    }
+}
+
 fn to_template(rec: Rec, last: &LastRead, own: bool) -> minijinja::Value {
     let mut values = BTreeMap::new();
     let mut marks = BTreeMap::new();
@@ -936,7 +979,7 @@ impl Kept {
 /// an environment kept from its last render when there is one (`Kept`), so its templates are compiled once for
 /// each version of them, not for each visitor. A preview builds its own every time: what it loads carries the
 /// marks of that one render.
-fn render_thread(to: mpsc::Sender<Line>, mode: Mode, page: &str, ctx: Value) -> Result<String, String> {
+fn render_thread(to: mpsc::Sender<Line>, mode: Mode, page: &str, ctx: Value) -> Result<(String, bool), String> {
     let mut kept = (mode == Mode::Live).then(|| Kept::take(page)).flatten().unwrap_or_else(|| {
         let (asker, last) = (Asker::default(), LastRead::default());
         Kept { env: environment(asker.clone(), last.clone(), mode), asker, last }
@@ -1111,9 +1154,11 @@ fn environment(asker: Asker, last: LastRead, mode: Mode) -> Environment<'static>
     env
 }
 
-/// One page out of `kept`'s environment.
-fn draw(kept: &Kept, page: &str, ctx: Value) -> Result<String, String> {
-    let ctx_value = minijinja::Value::from_serialize(&ctx);
+/// One page out of `kept`'s environment, and whether it read the query (`QUERY`).
+fn draw(kept: &Kept, page: &str, ctx: Value) -> Result<(String, bool), String> {
+    let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let request = Asked { path: minijinja::Value::from_serialize(&ctx["request"]["path"]), query: minijinja::Value::from_serialize(&ctx["request"]["query"]), read: read.clone() };
+    let ctx_value = minijinja::context! { request => minijinja::Value::from_object(request), ..minijinja::Value::from_serialize(&ctx) };
     // A record's page: the record is `item`, read like `record()` reads it (so the preview marks its changes).
     let ctx_value = match (ctx["route"]["collection"].as_str(), ctx["route"]["id"].as_i64()) {
         (Some(c), Some(id)) => {
@@ -1126,7 +1171,8 @@ fn draw(kept: &Kept, page: &str, ctx: Value) -> Result<String, String> {
         }
         _ => ctx_value,
     };
-    kept.env.get_template(page).and_then(|t| t.render(ctx_value)).map_err(|e| template_error(&e))
+    let html = kept.env.get_template(page).and_then(|t| t.render(ctx_value)).map_err(|e| template_error(&e))?;
+    Ok((html, read.load(std::sync::atomic::Ordering::Relaxed)))
 }
 
 /// A record's own layout as `mode` sees it (`canvas::PAGE` in its document): how the elements of its body, and
@@ -1167,13 +1213,16 @@ pub fn render(conn: &Connection, uploads: &std::path::Path, mode: Mode, page: &s
     let (tx, rx) = mpsc::channel::<Line>();
     // minijinja functions must be 'static, so they cannot borrow the connection: the render runs on a scoped
     // thread and asks this one, which answers until the render drops its end of the channel.
-    let html = std::thread::scope(|s| {
+    let (html, read_query) = std::thread::scope(|s| {
         let render = s.spawn(move || render_thread(tx, mode, page, ctx));
         for (ask, reply) in rx {
             let _ = reply.send(server.answer(ask));
         }
         render.join().unwrap_or_else(|_| Err("渲染页面时出现内部错误。".into()))
     })?;
+    if read_query {
+        server.deps.insert(QUERY.into());
+    }
     if mode == Mode::Live {
         return Ok(Rendered { html, page_changes: vec![], deps: server.deps });
     }
