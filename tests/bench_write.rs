@@ -176,3 +176,57 @@ fn what_writing_records_costs() {
     let total: i64 = sys.conn().query_row("SELECT count(*) FROM records", [], |r| r.get(0)).unwrap();
     println!("\n(records in the database at the end: {total})");
 }
+
+/// One of the writes above over and over for `HC_PROFILE_SECS` seconds, for a profiler to watch:
+/// `HC_PROFILE=one|five|update|delete`, `HC_PROFILE_COLL=posts|lean|rich`.
+#[test]
+#[ignore = "for a profiler, run by hand in release mode"]
+fn one_write_over_and_over() {
+    let (Ok(what), Ok(name)) = (std::env::var("HC_PROFILE"), std::env::var("HC_PROFILE_COLL")) else { return };
+    let secs: u64 = std::env::var("HC_PROFILE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(6);
+    let app = pooled_app();
+    let who = builder();
+    let text = |name: &str| json!({ "name": name, "title": name, "type": "text" });
+    ok(&app, &who, "create_collection", json!({ "name": "posts", "title": "Posts", "public_read": true, "fields": [text("title"), text("body")], "note": "bench" }));
+    ok(&app, &who, "create_collection", json!({ "name": "lean", "title": "Lean", "history": false, "search": false, "fields": [text("title"), text("body")], "note": "bench" }));
+    ok(&app, &who, "create_collection", json!({ "name": "cats", "title": "Cats", "fields": [text("title")], "note": "bench" }));
+    ok(&app, &who, "create_collection", json!({ "name": "rich", "title": "Rich", "fields": [
+        text("title"), { "name": "code", "title": "code", "type": "text", "unique": true },
+        { "name": "cat", "title": "cat", "type": "relation", "target": "cats" }, { "name": "body", "title": "body", "type": "richtext" }
+    ], "note": "bench" }));
+    ok(&app, &who, "create_record", json!({ "collection": "cats", "data": { "title": "Cat" }, "note": "bench" }));
+    ok(&app, &who, "publish", json!({ "note": "bench" }));
+    let sys = app.site();
+    let cat: i64 = sys.conn().query_row("SELECT id FROM records WHERE collection = 'cats'", [], |r| r.get(0)).unwrap();
+    let d = changes::live_def(&sys.conn(), &name).unwrap();
+    let mut n = 0;
+    let mut next = |k: usize| -> Vec<Value> { (0..k).map(|_| { n += 1; doc(&name, n, cat) }).collect() };
+    // Enough records to change and remove.
+    let mut ids = vec![];
+    for _ in 0..40 {
+        runs(&app, 1, |c, _| ids.extend(create(c, &sys, &d, &next(500))));
+    }
+    if let Ok(p) = std::env::var("HC_PRAGMA") {
+        sys.conn().execute_batch(&p).unwrap();
+    }
+    for t in std::env::var("HC_DROP").unwrap_or_default().split(',').filter(|t| !t.is_empty()) {
+        sys.conn().execute_batch(&format!("DROP TRIGGER {t}")).unwrap();
+    }
+    eprintln!("ready: {} records", ids.len());
+    let start = Instant::now();
+    let (mut done, mut k) = (0, 0);
+    while start.elapsed().as_secs() < secs {
+        let w = sys.conn();
+        let run = w.savepoint("hc_fn").unwrap();
+        match what.as_str() {
+            "one" => drop(create(&w, &sys, &d, &next(1))),
+            "five" => drop(create(&w, &sys, &d, &next(500))),
+            "update" => (0..200).for_each(|i| update(&w, &sys, &d, ids[(k + i) % ids.len()], &json!({ "body": format!("<p>c {k} {i}</p>") }))),
+            _ => (0..20).for_each(|i| delete(&w, &d, ids[k + i])),
+        }
+        run.release().unwrap();
+        k += if what == "delete" { 20 } else { 200 };
+        done += 1;
+    }
+    eprintln!("{done} runs, {:.2} µs a row", start.elapsed().as_secs_f64() * 1e6 / (done * if what == "one" { 1 } else if what == "delete" { 20 } else { 200 }) as f64 * if what == "five" { 200.0 / 500.0 } else { 1.0 });
+}
