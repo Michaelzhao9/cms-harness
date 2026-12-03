@@ -171,12 +171,46 @@ async fn socket(app: Shared, req: Request, name: String, func: Option<String>, p
     let heard = func::listen(&sys);
     // Every message is a call like this one, with its own body.
     let call = func.map(|path| Call { method: "MESSAGE".into(), path, query, headers, cookies, ip, params, ..Default::default() });
-    upgrade.max_message_size(MAX_MESSAGE).max_frame_size(MAX_MESSAGE).on_upgrade(move |ws| carry(sys, ws, name, call, who, me, heard, slot))
+    upgrade.max_message_size(MAX_MESSAGE).max_frame_size(MAX_MESSAGE).on_upgrade(move |ws| carry(sys, ws, name, call, Some(who), me, heard, slot))
 }
 
-/// One open socket, until either side closes it or its hour is up (`socket`).
+/// A stream route opened from the frame of an admin's preview (`site::preview`): the events are what the trial
+/// runs asked from previews of this system signal (`func::listen_preview`), for the member the preview stands in
+/// as. No visitor's connection hears them, and none of a kept run's reach here.
+pub(super) fn preview_stream(sys: &crate::System, client: String, name: String, me: Option<i64>) -> Response {
+    let Some(slot) = crate::api::Slot::take(client) else {
+        return refuse(StatusCode::TOO_MANY_REQUESTS, "现在开着的实时连接太多了，过一会儿再连。");
+    };
+    let mut resp = events(func::listen_preview(sys), me, name, slot);
+    // The frame is sandboxed (an opaque origin): its EventSource is a cross-origin request.
+    resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    resp
+}
+
+/// A socket route opened from the frame of an admin's preview: each message runs the drafted function as a trial
+/// that keeps nothing, for the member the preview stands in as, and what trial runs signal is carried to it as to
+/// `preview_stream`. The preview's token, in the address, is what lets it in: a sandboxed frame names no origin.
+pub(super) async fn preview_socket(sys: std::sync::Arc<crate::System>, parts: &mut axum::http::request::Parts, client: String, name: String, func: Option<String>, params: serde_json::Map<String, Value>, member: Option<Value>) -> Response {
+    use axum::extract::ws::WebSocketUpgrade;
+    use axum::extract::FromRequestParts;
+    let (headers, cookies) = seen(&parts.headers);
+    let query = axum::extract::Query::<Vec<(String, String)>>::try_from_uri(&parts.uri).map(|q| q.0).unwrap_or_default();
+    let Ok(upgrade) = WebSocketUpgrade::from_request_parts(parts, &()).await else {
+        return refuse(StatusCode::UPGRADE_REQUIRED, "这个地址是一条 WebSocket：页面里用 new WebSocket(…) 连它。");
+    };
+    let Some(slot) = crate::api::Slot::take(client.clone()) else {
+        return refuse(StatusCode::TOO_MANY_REQUESTS, "现在开着的实时连接太多了，过一会儿再连。");
+    };
+    let me = member.as_ref().and_then(|m| m["id"].as_i64());
+    let heard = func::listen_preview(&sys);
+    let call = func.map(|path| Call { method: "MESSAGE".into(), path, query, headers, cookies, ip: client, params, member, frame: true, ..Default::default() });
+    upgrade.max_message_size(MAX_MESSAGE).max_frame_size(MAX_MESSAGE).on_upgrade(move |ws| carry(sys, ws, name, call, None, me, heard, slot))
+}
+
+/// One open socket, until either side closes it or its hour is up (`socket`). `who`: whose live call each message
+/// is; none for a socket of a preview's frame, whose messages are trials for whom `call` names (`preview_socket`).
 #[allow(clippy::too_many_arguments)]
-async fn carry(sys: std::sync::Arc<crate::System>, mut ws: axum::extract::ws::WebSocket, name: String, call: Option<Call>, who: Who, me: Option<i64>, mut heard: tokio::sync::broadcast::Receiver<func::Signal>, slot: crate::api::Slot) {
+async fn carry(sys: std::sync::Arc<crate::System>, mut ws: axum::extract::ws::WebSocket, name: String, call: Option<Call>, who: Option<Who>, me: Option<i64>, mut heard: tokio::sync::broadcast::Receiver<func::Signal>, slot: crate::api::Slot) {
     use axum::extract::ws::Message;
     use tokio::sync::broadcast::error::RecvError;
     let ends = tokio::time::Instant::now() + crate::api::STREAM_LIFE;
@@ -213,7 +247,10 @@ async fn carry(sys: std::sync::Arc<crate::System>, mut ws: axum::extract::ws::We
                 let Some(call) = &call else { continue };
                 let body = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| if text.is_empty() { Value::Null } else { json!(text) });
                 let call = Call { body, raw: text, bytes: bytes.into(), ..call.clone() };
-                let (_, said) = calls::run_live(sys.clone(), call, who.clone()).await;
+                let (_, said) = match &who {
+                    Some(who) => calls::run_live(sys.clone(), call, who.clone()).await,
+                    None => calls::run_frame(sys.clone(), call).await,
+                };
                 if let Some(message) = out(&said) {
                     if ws.send(message).await.is_err() {
                         break;
@@ -258,7 +295,6 @@ pub(crate) fn listener(sys: &crate::System, headers: &axum::http::HeaderMap, que
 /// JSON), named and numbered when the signal says so, and sent only to the members it is for when it names some.
 /// Open as long as a stream of the content API is, and counted with those.
 fn stream(app: &Shared, req: Request, name: String) -> Response {
-    use axum::response::sse::{Event, KeepAlive, Sse};
     let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
     let client = super::client_key(req.headers(), peer, super::trust_proxy());
     let Some(slot) = crate::api::Slot::take(client) else {
@@ -270,6 +306,13 @@ fn stream(app: &Shared, req: Request, name: String) -> Response {
     let heard = func::listen(&sys);
     // Whose connection it is, for what is signalled to some members only (`signal(…, { to })`).
     let me = listener(&sys, req.headers(), req.uri().query());
+    events(heard, me, name, slot)
+}
+
+/// The events of one open stream: each signal called `name` that `heard` brings and that is for `me` (or for
+/// everyone), until the stream's hour is up.
+fn events(heard: tokio::sync::broadcast::Receiver<func::Signal>, me: Option<i64>, name: String, slot: crate::api::Slot) -> Response {
+    use axum::response::sse::{Event, KeepAlive, Sse};
     let ends = tokio::time::Instant::now() + crate::api::STREAM_LIFE;
     let events = futures_util::stream::unfold((heard, slot), move |(mut heard, slot)| {
         let name = name.clone();

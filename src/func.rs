@@ -420,6 +420,10 @@ pub struct Call {
     pub wait: Option<Value>,
     /// How a member's assistant's turn ended, that a function asked for (`relay`): `req.turn`. The environment calling.
     pub turn: Option<Value>,
+    /// Asked from the frame of an admin's preview: a trial like any other, but what it signals is heard by the
+    /// streams and sockets open in a preview of the same system (`listen_preview`), so the front end's live
+    /// updates are seen to work before anything is published. Never read from a request: only the kernel sets it.
+    pub frame: bool,
 }
 
 /// One file of a multipart request (`req.files`): the field it came in, the name and type the sender gave, and
@@ -563,15 +567,31 @@ static SIGNALS: std::sync::LazyLock<std::sync::Mutex<Signals>> = std::sync::Lazy
 const MAX_SIGNALS: usize = 20;
 const MAX_SIGNAL_BYTES: usize = 16 * 1024;
 
+/// Where the signals of `sys` are sent and heard: those of kept runs, or (`preview`) those of the trial runs an
+/// admin's preview frame asks for, which are a place of their own that no visitor's connection listens at.
+fn signals_of(sys: &crate::System, preview: bool) -> std::path::PathBuf {
+    let live = crate::appdata::path(&sys.home, &sys.name);
+    if preview { live.join("preview") } else { live }
+}
+
 /// Listens to the signals of `sys`: every one a kept run sends from now on.
 pub fn listen(sys: &crate::System) -> tokio::sync::broadcast::Receiver<Signal> {
-    let key = crate::appdata::path(&sys.home, &sys.name);
+    listen_at(signals_of(sys, false))
+}
+
+/// Listens to what the trial runs of the previews of `sys` signal (`Call::frame`), from now on.
+pub fn listen_preview(sys: &crate::System) -> tokio::sync::broadcast::Receiver<Signal> {
+    listen_at(signals_of(sys, true))
+}
+
+fn listen_at(key: std::path::PathBuf) -> tokio::sync::broadcast::Receiver<Signal> {
     SIGNALS.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert_with(|| tokio::sync::broadcast::channel(256).0).subscribe()
 }
 
-/// Sends what a kept run signalled to whoever listens to `sys`.
-fn send_signals(sys: &crate::System, sent: Vec<Signal>) {
-    let key = crate::appdata::path(&sys.home, &sys.name);
+/// Sends what a kept run signalled to whoever listens to `sys`; or, of a trial run asked from a preview's frame
+/// (`preview`), to the previews of `sys`.
+fn send_signals(sys: &crate::System, sent: Vec<Signal>, preview: bool) {
+    let key = signals_of(sys, preview);
     let mut all = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(to) = all.get(&key) {
         if to.receiver_count() == 0 {
@@ -1156,7 +1176,15 @@ fn crypto(args: &Value) -> Result<Value, String> {
 /// writer is not held while a service is waited for. A trial run (`dry`) sends nothing to a service and signs
 /// nothing for real: a draft reaches nothing outside before a person publishes it.
 pub fn run(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call, dry: bool) -> Outcome {
-    run_as(conn, sys, name, source, call, if dry { How::Draft } else { How::Live }, None)
+    run_as(conn, sys, name, source, call, if dry { How::Draft } else { How::Live }, None, None)
+}
+
+/// Several trial runs as one (`trial_requests`): what one writes the next one reads, in the environment's data
+/// (the caller's savepoint, undone when it is done) and in the system's own (this copy of it, thrown away with
+/// the chain). Nothing of it is kept.
+#[derive(Default)]
+pub(crate) struct Chain {
+    app: std::cell::RefCell<Option<crate::appdata::Draft>>,
 }
 
 /// A live run that keeps nothing: the published function against the live data, as it would go at this moment,
@@ -1164,7 +1192,7 @@ pub fn run(conn: &Connection, sys: &crate::System, name: &str, source: &str, cal
 /// assistant shows that member before they approve a change. Unlike a trial run (`run` with `dry`) it reads no
 /// draft: a member is never shown what is not published.
 pub fn rehearse(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call) -> Outcome {
-    run_as(conn, sys, name, source, call, How::Rehearse, None)
+    run_as(conn, sys, name, source, call, How::Rehearse, None, None)
 }
 
 /// How a run goes about it.
@@ -1183,10 +1211,11 @@ enum How {
 /// called a service by then (it is not run again: the service would be asked twice), or `at_once`: then it moves
 /// to the writer, takes its turn there, and goes on, reading and writing there from then on.
 pub fn run_reading(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call, on: &OnReader<'_>) -> Outcome {
-    run_as(conn, sys, name, source, call, How::Live, Some(on))
+    run_as(conn, sys, name, source, call, How::Live, Some(on), None)
 }
 
-fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call, how: How, reading: Option<&OnReader<'_>>) -> Outcome {
+#[allow(clippy::too_many_arguments)]
+fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call, how: How, reading: Option<&OnReader<'_>>, chain: Option<&Chain>) -> Outcome {
     // `dry`: the drafts are what it reads. `trial`: nothing it does counts.
     let (dry, trial) = (how == How::Draft, how != How::Live);
     // What the run writes is kept or undone as one; a write that fails undoes only itself, so the script can carry on.
@@ -1227,7 +1256,8 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
     // there is kept or undone with the rest of it.
     let mut app_held: Option<std::sync::MutexGuard<'_, Option<Connection>>> = None;
     // A preview's own copy of it, thrown away at the end of the run (`appdata::draft`).
-    let mut app_draft: Option<crate::appdata::Draft> = None;
+    // In a chain of trials it is the chain's: the copy the run before this one wrote to.
+    let mut app_draft: Option<crate::appdata::Draft> = chain.and_then(|c| c.app.borrow_mut().take());
     let (to_host, from_script) = channel();
     let (answer, answers) = channel();
     let script = name.to_string();
@@ -1558,10 +1588,20 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
         }
     }
     drop(app_held);
-    drop(app_draft);
+    match chain {
+        Some(c) => *c.app.borrow_mut() = app_draft.take(),
+        None => drop(app_draft),
+    }
+    // In a chain a run that ended well leaves what it wrote for the next one: the chain's own savepoint undoes it.
+    let keep = keep || (chain.is_some() && out.error.is_none() && out.status < 400);
     if !keep {
         drop(moved.take());
         whole.rollback();
+        // Nothing of a trial is kept, and what it signalled goes to no visitor. Asked from a preview's frame, a run
+        // that ended well is heard in the previews: there the page's live updates are tried with the rest of it.
+        if trial && call.frame && chain.is_none() && again == Again::No && out.error.is_none() && out.status < 400 && !signals.is_empty() {
+            send_signals(sys, std::mem::take(&mut signals), true);
+        }
         // A wrong password is counted whatever the run answered: undone with the rest, a function that answers a
         // failed login with 401 would never lock anyone out.
         if !trial {
@@ -1581,7 +1621,7 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
         };
         match done {
             Err(e) => out = failed(db(e), std::mem::take(&mut out.logs)),
-            Ok(()) if again == Again::No && !signals.is_empty() => send_signals(sys, signals),
+            Ok(()) if again == Again::No && !signals.is_empty() && !trial => send_signals(sys, signals, false),
             Ok(()) => {}
         }
     }
@@ -1722,13 +1762,31 @@ pub fn log(conn: &Connection, path: Option<&str>, limit: i64) -> Result<Value, S
     Ok(Value::Array(rows.collect::<Result<_, _>>().map_err(db)?))
 }
 
-/// What a trial run is given (the `run_function` tool's arguments).
-#[derive(serde::Deserialize, schemars::JsonSchema)]
+/// A file sent with a trial request, as a form's file field would send it (`req.files`).
+#[derive(Clone, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TrialFile {
+    /// The form field it is sent in: "file".
+    pub(crate) field: String,
+    /// Its file name: "a.png".
+    pub(crate) name: String,
+    /// Its content type; worked out from the name when left out.
+    #[serde(rename = "type")]
+    pub(crate) kind: Option<String>,
+    /// Its content, as text.
+    pub(crate) text: Option<String>,
+    /// Its content in base64, for a file that is not text (a picture).
+    pub(crate) base64: Option<String>,
+}
+
+/// What a trial run is given (the `run_function` tool's arguments, and each of `try_requests`').
+#[derive(Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RunFunction {
-    /// The function's address: "/_fn/add" for the file _fn/add.js.
+    /// The address as a visitor asks for it: a route of _server/routes.json ("/api/notes/5", with "?a=1" if it
+    /// has a query), or a function's own address ("/_fn/add" for the file _fn/add.js).
     pub(crate) path: String,
-    /// GET (default), POST, …
+    /// GET (default), POST, …; MESSAGE for a message arriving on a socket route.
     pub(crate) method: Option<String>,
     /// The query string as an object: {"page": "2"}.
     pub(crate) query: Option<Value>,
@@ -1752,42 +1810,148 @@ pub(crate) struct RunFunction {
     /// true: run it the way a timer would call it (req.method "TIMER", req.timer {name, due}, no member, no
     /// request). The path may then be a file that has no address, like "/_fn/_jobs/sweep".
     pub(crate) timer: Option<bool>,
+    /// What a route's pattern would take from the address (req.params), when `path` is a function's own
+    /// address: {"id": "5"}. With a route's address they are read from the address itself.
+    pub(crate) params: Option<Value>,
+    /// Files sent with the request, as a form with file fields sends them (req.files): [{"field": "file",
+    /// "name": "a.txt", "text": "…"}], or "base64" for one that is not text. The other fields of the form go in `body`.
+    pub(crate) files: Option<Vec<TrialFile>>,
 }
 
-/// `run_function`: a trial run of the draft at `path`. Nothing it writes is kept.
-pub(crate) fn trial(conn: &Connection, sys: &crate::System, a: RunFunction) -> Result<Value, String> {
-    let RunFunction { path, method, query, body, member_id, member: as_member, headers, cookies, raw, timer } = a;
-    let (path, timer) = (path.as_str(), timer.unwrap_or(false));
-    if !path.starts_with('/') {
-        return Err("path 是函数的网址，以 / 开头：_fn/add.js 的网址是 /_fn/add。".into());
+/// `try_requests`' arguments.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TryRequests {
+    /// The requests, in order: each as `run_function` takes one.
+    pub(crate) requests: Vec<RunFunction>,
+}
+
+/// The most requests one `try_requests` runs.
+const MAX_CHAIN: usize = 12;
+
+/// What a trial request is run by: the function file and its source, what the route took from the address, how
+/// long the route lets it run, and the route as written when it came by one.
+struct Asked {
+    name: String,
+    source: String,
+    params: serde_json::Map<String, Value>,
+    time: Option<Duration>,
+    route: Option<String>,
+}
+
+/// Where a trial request goes, as it would live: a route of the drafted `_server/routes.json` first (by method
+/// and address; an address written with one of the system's `hosts` is that address here), else a function's own
+/// address. `Err` with the answer to give when nothing is run: no such address, or a route that is a stream or
+/// a socket and is not asked the way it runs.
+fn asked(conn: &Connection, method: &str, path: &str, timer: bool) -> Result<Asked, Value> {
+    let stop = |status: u16, why: String| json!({ "path": path, "status": status, "dry_run": true, "error": why });
+    let routes = crate::appdata::routes(conn, false).ok().flatten().unwrap_or_default();
+    if !timer {
+        // A socket's messages are tried with MESSAGE; any method finds the route to say so.
+        let found = crate::appdata::find(&routes, method, path).or_else(|| if method == "MESSAGE" { crate::appdata::find(&routes, "GET", path) } else { None });
+        if let Some((route, params)) = found {
+            let written = format!("{} {}", route.method, route.path);
+            if let Some(signal) = &route.stream {
+                return Err(json!({ "path": path, "route": written, "status": 200, "dry_run": true, "stream": signal,
+                    "note": format!("这是一个事件流：线上连着它的人会收到函数里 signal(\"{signal}\", …) 发的每一条。试运行不连它；要看它会发什么，试运行那个发信号的函数，记录（logs）里会写出每一条 signal。") }));
+            }
+            if route.socket.is_some() && method != "MESSAGE" {
+                let does = match route.func.is_empty() {
+                    true => "它没有函数：收到的消息不处理，只把 signal 发给连着的人。".to_string(),
+                    false => format!("用 method: \"MESSAGE\"、body 写一条消息来试它的函数（{}）收到这条消息时做什么。", route.func),
+                };
+                return Err(json!({ "path": path, "route": written, "status": 200, "dry_run": true, "socket": route.socket, "note": format!("这是一个 WebSocket：{does}") }));
+            }
+            let Some(func) = crate::appdata::function_of(route) else {
+                return Err(stop(404, format!("路由 {written} 没有写函数（fn）。")));
+            };
+            return match find(conn, Mode::Preview, &func, true) {
+                Some((name, source)) => Ok(Asked { name, source, params, time: route.time, route: Some(written) }),
+                None => Err(stop(404, format!("路由 {written} 指的函数 {} 还不在草稿里：用 write_site_file 写出 {}.js。", route.func, func.trim_start_matches('/')))),
+            };
+        }
     }
-    let Some((name, source)) = find(conn, Mode::Preview, path, timer) else {
-        let rel = path.trim_matches('/');
-        let last = rel.rsplit('/').next().unwrap_or_default();
-        let why = match find(conn, Mode::Preview, path, true) {
-            Some((file, _)) => format!("{file} 是模块（它的名字或所在的文件夹以 _ 开头），没有网址，访客调不到：别的函数可以 import 它，定时任务可以调用它（加 timer: true 来试）。"),
-            None if !is_fn_path(rel) || last == DIR => format!("{path} 不是函数的网址：函数是 _fn 文件夹下的文件，网址是文件的路径去掉扩展名（_fn/add.js 的网址是 /_fn/add）。"),
-            None if last.contains('.') => format!("网址的最后一段“{last}”里有点，会被当成文件名，这样的网址永远不是函数：函数的网址不带扩展名，函数文件的名字里除了扩展名也不要有点。"),
-            None => format!("草稿里没有接这个网址的函数：找过 {}（.mjs、.ts 也算），都不在草稿里。先用 write_site_file 写出其中一个。", stems(rel).map(|at| format!("{at}.js")).collect::<Vec<_>>().join("、")),
-        };
-        return Ok(json!({ "path": path, "status": 404, "dry_run": true, "error": why }));
+    if let Some((name, source)) = find(conn, Mode::Preview, path, timer) {
+        return Ok(Asked { name, source, params: Default::default(), time: None, route: None });
+    }
+    let rel = path.trim_matches('/');
+    let last = rel.rsplit('/').next().unwrap_or_default();
+    let why = match find(conn, Mode::Preview, path, true) {
+        Some((file, _)) => format!("{file} 是模块（它的名字或所在的文件夹以 _ 开头），没有网址，访客调不到：别的函数可以 import 它，定时任务可以调用它（加 timer: true 来试）。"),
+        // Not a function's own address: an address a route would answer, and none does.
+        None if !is_fn_path(rel) || last == DIR => {
+            let have: Vec<String> = routes.iter().take(40).map(|r| format!("{} {}", r.method, r.path)).collect();
+            match have.is_empty() {
+                true => format!("草稿里没有接 {method} {path} 的东西：_server/routes.json 还没有路由，这个地址也不是函数自己的网址（_fn/add.js 的网址是 /_fn/add）。先在 _server/routes.json 里写上这条路由和它的函数。"),
+                false => format!("草稿的 _server/routes.json 里没有接 {method} {path} 的路由。现有的路由：{}。方法和地址都要对上（:id 这样的一段对上任何一段）。", have.join("、")),
+            }
+        }
+        None if last.contains('.') => format!("网址的最后一段“{last}”里有点，会被当成文件名，这样的网址永远不是函数：函数的网址不带扩展名，函数文件的名字里除了扩展名也不要有点。"),
+        None => format!("草稿里没有接这个网址的函数：找过 {}（.mjs、.ts 也算），都不在草稿里。先用 write_site_file 写出其中一个。", stems(rel).map(|at| format!("{at}.js")).collect::<Vec<_>>().join("、")),
     };
-    let done = |out: Outcome| json!({ "path": path, "file": name, "status": out.status, "body": out.body, "logs": out.logs, "error": out.error, "ms": out.ms, "dry_run": true });
+    Err(stop(404, why))
+}
+
+/// A trial's answer as the tool shows it: what a visitor would get (status, the headers the function set, the
+/// body), then what the builder is told (logs, the error, how long it took).
+fn shown(path: &str, asked: &Asked, out: Outcome) -> Value {
+    // An answer with headers of its own, or bytes: shown as what it sends, not as how it is carried inside.
+    let inner = out.body.as_object().filter(|o| o.len() == 1).and_then(|o| o.get(HTTP.as_str())).cloned();
+    let mut answer = json!({ "path": path, "file": asked.name, "status": out.status, "body": out.body, "logs": out.logs, "error": out.error, "ms": out.ms, "dry_run": true });
+    if let Some(route) = &asked.route {
+        answer["route"] = json!(route);
+    }
+    if let Some(inner) = inner {
+        answer["headers"] = inner["headers"].clone();
+        answer["body"] = inner["body"].clone();
+        if inner["bin"] == true {
+            answer["note"] = json!("body 是字节（这里显示成 base64）。");
+        }
+    }
+    // Checking a password is slow on purpose and is not the function's own time, nor is waiting for a service.
+    if out.ms > asked.time.unwrap_or(TIME).as_millis() as u64 && out.error.is_none() {
+        answer["time_note"] = json!("ms 是整个过程的用时，其中核对密码（members.login 故意慢）和等外部服务的时间不算在函数的时限里：没有超时。");
+    }
+    answer
+}
+
+/// One trial request made ready and run: `chain` when it is one of several.
+fn tried(conn: &Connection, sys: &crate::System, a: RunFunction, chain: Option<&Chain>) -> Result<Value, String> {
+    let RunFunction { path, method, query, body, member_id, member: as_member, headers, cookies, raw, timer, params, files } = a;
+    let timer = timer.unwrap_or(false);
+    // An address written whole, with one of the servers the system answers for, is that address here.
+    let hosts = crate::appdata::hosts(conn, false);
+    let path = hosts.iter().find_map(|h| path.strip_prefix(h.as_str())).filter(|rest| rest.starts_with('/')).map(String::from).unwrap_or(path);
+    if !path.starts_with('/') {
+        return Err("path 是访客请求的地址，以 / 开头：路由的地址（/api/notes/5），或者函数自己的网址（_fn/add.js 是 /_fn/add）。".into());
+    }
+    // The query may come with the address, as a visitor writes it.
+    let (path, in_address) = match path.split_once('?') {
+        Some((before, q)) => (before.to_string(), pairs(q)),
+        None => (path, vec![]),
+    };
+    let path = path.as_str();
+    let method = method.as_deref().unwrap_or("GET").to_ascii_uppercase();
+    let found = match asked(conn, &method, path, timer) {
+        Ok(found) => found,
+        Err(answer) => return Ok(answer),
+    };
+    let run_it = |call: &Call| run_as(conn, sys, &found.name, &found.source, call, How::Draft, None, chain);
     // As a timer calls it: the environment itself, with no visitor, no request and no door.
     if timer {
         if member_id.is_some() || as_member.is_some() {
             return Err("timer: true 是环境自己在调用，没有会员：不要再给 member 或 member_id。".into());
         }
-        let sent: Vec<&str> = [("method", method.is_some()), ("query", query.is_some()), ("body", body.is_some()), ("headers", headers.is_some()), ("cookies", cookies.is_some()), ("raw", raw.is_some())].iter().filter(|(_, given)| *given).map(|(name, _)| *name).collect();
+        let sent: Vec<&str> = [("method", method != "GET"), ("query", query.is_some()), ("body", body.is_some()), ("headers", headers.is_some()), ("cookies", cookies.is_some()), ("raw", raw.is_some()), ("params", params.is_some()), ("files", files.is_some())].iter().filter(|(_, given)| *given).map(|(n, _)| *n).collect();
         if !sent.is_empty() {
             return Err(format!("timer: true 是环境自己在调用，没有请求，函数只会收到 req.timer：不要再给 {}。", sent.join("、")));
         }
         let call = Call { method: "TIMER".into(), path: path.to_string(), timer: Some(crate::timers::stamp(conn, "run_function", None)), ..Default::default() };
-        return Ok(done(run(conn, sys, &name, &source, &call, true)));
+        return Ok(shown(path, &found, run_it(&call)));
     }
     let member = match (member_id, as_member) {
         (Some(_), Some(_)) => return Err("member 和 member_id 只给一个：member_id 是已有的会员，member 是一个假想的会员。".into()),
-        (Some(id), None) => Some(crate::members::by_id(conn, id).map(|m| crate::members::member_json(&m)).ok_or_else(|| format!("没有编号为 {id} 的会员（或者已停用）：用 list_members 看有哪些；还没有会员时，用 member 给一个假想的会员，比如 {{\"kind\": \"teacher\"}}。"))?),
+        (Some(id), None) => Some(crate::members::by_id(conn, id).map(|m| crate::members::member_json(&m)).ok_or_else(|| format!("没有编号为 {id} 的会员（或者已停用）：用 list_members 看有哪些；还没有会员时改用 member 给一个假想的会员。"))?),
         (None, Some(m)) if m.is_object() => Some(crate::members::tried(conn, &m)),
         (None, Some(_)) => return Err("member 是一个对象，写上这个会员的属性，比如 {\"email\": \"t@example.com\", \"kind\": \"teacher\"}。".into()),
         (None, None) => None,
@@ -1799,10 +1963,11 @@ pub(crate) fn trial(conn: &Connection, sys: &crate::System, a: RunFunction) -> R
         crate::ends::Door::Refused => Some((403, "你的账号不能用这个功能。")),
     };
     if let Some((status, say)) = refused {
-        return Ok(json!({ "path": path, "file": name, "status": status, "body": { "error": say }, "logs": [], "error": null, "dry_run": true, "door": "这是端的门的回答，函数没有运行。" }));
+        return Ok(json!({ "path": path, "file": found.name, "status": status, "body": { "error": say }, "logs": [], "error": null, "dry_run": true, "door": "这是端的门的回答，函数没有运行。" }));
     }
     let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), String::from);
-    let query = query.as_ref().and_then(Value::as_object).map(|o| o.iter().map(|(k, v)| (k.clone(), text(v))).collect()).unwrap_or_default();
+    let mut query: Vec<(String, String)> = query.as_ref().and_then(Value::as_object).map(|o| o.iter().map(|(k, v)| (k.clone(), text(v))).collect()).unwrap_or_default();
+    query.extend(in_address.into_iter().filter(|(k, _)| !query.iter().any(|(have, _)| have == k)).collect::<Vec<_>>());
     let headers = match headers {
         None => Default::default(),
         Some(Value::Object(o)) => o.iter().map(|(k, v)| (k.to_ascii_lowercase(), text(v))).filter(|(k, v)| !hidden_header(k, v)).map(|(k, v)| (k, json!(v))).collect(),
@@ -1813,15 +1978,193 @@ pub(crate) fn trial(conn: &Connection, sys: &crate::System, a: RunFunction) -> R
         Some(Value::Object(o)) => o.iter().filter(|(k, _)| !harness_cookie(k)).map(|(k, v)| (k.clone(), json!(text(v)))).collect(),
         Some(_) => return Err("cookies 是一个对象，比如 {\"sid\": \"…\"}。".into()),
     };
+    // What the route took from the address; given by hand only where there is no route to take it.
+    let params = match (found.route.is_some(), params) {
+        (true, _) | (false, None) => found.params.clone(),
+        (false, Some(Value::Object(o))) => o.iter().map(|(k, v)| (k.clone(), json!(text(v)))).collect(),
+        (false, Some(_)) => return Err("params 是一个对象，比如 {\"id\": \"5\"}。".into()),
+    };
+    let mut uploads = vec![];
+    for f in files.unwrap_or_default() {
+        let bytes: Vec<u8> = match (&f.text, &f.base64) {
+            (Some(t), None) => t.as_bytes().to_vec(),
+            (None, Some(b)) => base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b.trim()).map_err(|_| format!("文件“{}”的 base64 读不出来。", f.name))?,
+            _ => return Err(format!("文件“{}”要给内容：text（文字）或 base64（别的文件），只给一个。", f.name)),
+        };
+        let kind = f.kind.clone().unwrap_or_else(|| crate::site::content_type(&f.name).to_string());
+        uploads.push(Upload { field: f.field, name: f.name, kind, bytes: bytes.into() });
+    }
     // One of the two is enough: a body is sent as its JSON, and a raw text is read as JSON when it is JSON.
     let raw = raw.or_else(|| body.as_ref().filter(|b| !b.is_null()).map(Value::to_string)).unwrap_or_default();
-    if raw.len() > BODY {
+    if raw.len() + uploads.iter().map(|u| u.bytes.len()).sum::<usize>() > BODY {
         return Err(format!("请求的内容太大：线上默认最多收 {} MB。", BODY >> 20));
     }
     let body = body.unwrap_or_else(|| if raw.is_empty() { Value::Null } else { serde_json::from_str(&raw).unwrap_or_else(|_| json!(raw)) });
+    // A form with files has no text of its own, as when live.
+    let raw = if uploads.is_empty() { raw } else { String::new() };
     let bytes = raw.as_bytes().into();
-    let call = Call { method: method.as_deref().unwrap_or("GET").to_ascii_uppercase(), path: path.to_string(), query, body, member, headers, cookies, raw, bytes, ip: "127.0.0.1".into(), ..Default::default() };
-    Ok(done(run(conn, sys, &name, &source, &call, true)))
+    let call = Call { time: found.time, method, path: path.to_string(), query, body, member, headers, cookies, raw, bytes, files: uploads, params, ip: "127.0.0.1".into(), ..Default::default() };
+    Ok(shown(path, &found, run_it(&call)))
+}
+
+/// `run_function`: a trial run of the draft at `path`. Nothing it writes is kept.
+pub(crate) fn trial(conn: &Connection, sys: &crate::System, a: RunFunction) -> Result<Value, String> {
+    tried(conn, sys, a, None)
+}
+
+/// `${2.body.note.id}` in a later request of a chain: the answer the n-th request got, by where in it.
+fn referred(text: &str, answers: &[Value]) -> Result<Value, String> {
+    let find = |inner: &str| -> Result<Value, String> {
+        let (n, at) = inner.split_once('.').unwrap_or((inner, ""));
+        let n: usize = n.trim().parse().map_err(|_| format!("${{{inner}}} 要以第几个请求开头，比如 ${{1.body.id}}。"))?;
+        let answer = answers.get(n.wrapping_sub(1)).ok_or_else(|| format!("${{{inner}}}：这时只跑过 {} 个请求，只能引用它前面的。", answers.len()))?;
+        let mut v = answer;
+        for part in at.split('.').filter(|p| !p.is_empty()) {
+            v = match v {
+                Value::Array(a) => part.parse::<usize>().ok().and_then(|i| a.get(i)),
+                // Headers are found whatever their case.
+                Value::Object(o) => o.get(part).or_else(|| o.iter().find(|(k, _)| k.eq_ignore_ascii_case(part)).map(|(_, v)| v)),
+                _ => None,
+            }
+            .ok_or_else(|| format!("${{{inner}}}：第 {n} 个请求的回答里没有“{part}”。它回答的是：{}", answer.to_string().chars().take(400).collect::<String>()))?;
+        }
+        Ok(v.clone())
+    };
+    // The whole of a text: the value itself, a number staying a number.
+    if let Some(inner) = text.strip_prefix("${").and_then(|t| t.strip_suffix('}')).filter(|i| !i.contains("${")) {
+        return find(inner);
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("${") {
+        let Some(end) = rest[at..].find('}') else { break };
+        out.push_str(&rest[..at]);
+        let v = find(&rest[at + 2..at + end])?;
+        out.push_str(&v.as_str().map_or_else(|| v.to_string(), String::from));
+        rest = &rest[at + end + 1..];
+    }
+    out.push_str(rest);
+    Ok(json!(out))
+}
+
+/// Every text of a request with what it refers to put in (`referred`).
+fn filled(v: &Value, answers: &[Value]) -> Result<Value, String> {
+    Ok(match v {
+        Value::String(t) if t.contains("${") => referred(t, answers)?,
+        Value::Array(a) => Value::Array(a.iter().map(|x| filled(x, answers)).collect::<Result<_, _>>()?),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| filled(x, answers).map(|x| (k.clone(), x))).collect::<Result<_, _>>()?),
+        other => other.clone(),
+    })
+}
+
+/// `try_requests`: several trial requests as one visit. What one writes the next one reads (a note made by the
+/// first can be read by the second, a login's token used by the third), the cookies an answer sets are sent with
+/// the requests after it, and a later request can use an earlier answer (`${1.body.user.token}`). Nothing of it
+/// is kept: the whole visit is undone at its end.
+pub(crate) fn trial_requests(conn: &Connection, sys: &crate::System, a: TryRequests) -> Result<Value, String> {
+    if a.requests.is_empty() || a.requests.len() > MAX_CHAIN {
+        return Err(format!("requests 里放 1 到 {MAX_CHAIN} 个请求。"));
+    }
+    let whole = conn.savepoint("hc_try").map_err(db)?;
+    let chain = Chain::default();
+    let mut answers: Vec<Value> = vec![];
+    let mut jar: serde_json::Map<String, Value> = Default::default();
+    let mut failed = None;
+    for (i, request) in a.requests.into_iter().enumerate() {
+        // What it refers to is put in, then it is read as any request is.
+        let ready = serde_json::to_value(RequestAsWritten::from(&request)).map_err(|e| e.to_string()).and_then(|v| filled(&v, &answers)).and_then(|v| serde_json::from_value::<RunFunction>(v).map_err(|e| format!("第 {} 个请求填好以后不成样子：{e}", i + 1)));
+        let mut request = match ready {
+            Ok(r) => r,
+            Err(e) => {
+                failed = Some(format!("第 {} 个请求：{e}", i + 1));
+                break;
+            }
+        };
+        // The cookies the answers so far have set go with it, under the ones it names itself.
+        let mut cookies = jar.clone();
+        if let Some(Value::Object(own)) = &request.cookies {
+            cookies.extend(own.clone());
+        }
+        if !cookies.is_empty() {
+            request.cookies = Some(Value::Object(cookies));
+        }
+        let answer = match tried(conn, sys, request, Some(&chain)) {
+            Ok(a) => a,
+            Err(e) => {
+                failed = Some(format!("第 {} 个请求：{e}", i + 1));
+                break;
+            }
+        };
+        // `Set-Cookie: sid=abc; Path=/`: kept for the next ones; one that is taken back is taken out.
+        let set = match &answer["headers"] {
+            Value::Object(h) => h.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).flat_map(|(_, v)| match v {
+                Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>(),
+                other => other.as_str().map(String::from).into_iter().collect(),
+            }).collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        for cookie in set {
+            let Some((name, value)) = cookie.split(';').next().and_then(|c| c.split_once('=')) else { continue };
+            let gone = cookie.to_ascii_lowercase().contains("max-age=0") || cookie.to_ascii_lowercase().contains("expires=thu, 01 jan 1970");
+            match gone || value.trim().is_empty() {
+                true => drop(jar.remove(name.trim())),
+                false => drop(jar.insert(name.trim().to_string(), json!(value.trim().trim_matches('"')))),
+            }
+        }
+        answers.push(answer);
+    }
+    drop(chain);
+    whole.rollback();
+    let mut out = json!({ "answers": answers, "dry_run": true, "note": "这些请求是连着试的：前一个写下的后一个读得到，最后全部不算数，线上什么都没变。" });
+    if let Some(e) = failed {
+        out["stopped"] = json!(e);
+    }
+    Ok(out)
+}
+
+/// A request as it was written, to be filled (`filled`) and read again: `RunFunction`, whose every field is what
+/// the caller sent.
+#[derive(serde::Serialize)]
+struct RequestAsWritten {
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    query: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    member_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    member: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    headers: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cookies: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timer: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<Value>,
+}
+
+impl From<&RunFunction> for RequestAsWritten {
+    fn from(r: &RunFunction) -> Self {
+        let files = r.files.as_ref().map(|fs| Value::Array(fs.iter().map(|f| json!({ "field": f.field, "name": f.name, "type": f.kind, "text": f.text, "base64": f.base64 })).collect()));
+        // What was not given is left out again, so that it reads back as it was.
+        let files = files.map(|mut v| {
+            for f in v.as_array_mut().into_iter().flatten() {
+                if let Some(o) = f.as_object_mut() {
+                    o.retain(|_, x| !x.is_null());
+                }
+            }
+            v
+        });
+        RequestAsWritten { path: r.path.clone(), method: r.method.clone(), query: r.query.clone(), body: r.body.clone(), member_id: r.member_id, member: r.member.clone(), headers: r.headers.clone(), cookies: r.cookies.clone(), raw: r.raw.clone(), timer: r.timer, params: r.params.clone(), files }
+    }
 }
 
 /// `a=1&b=%E5%B0%8F` as pairs of text.

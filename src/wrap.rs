@@ -737,13 +737,14 @@ pub fn check(app: &App, sys: &crate::System, conn: &Connection, end: &str) -> Re
             _ => way.clone(),
         };
         let name = at.trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("api");
-        // What a client is handed bare may as well be a page of the app's own router (`router.get("/about")`):
-        // only an address under /api, or one the code joins to a base, is known to be a call.
-        let known = a.by != "client" || a.joined && (!bases.is_empty() || a.host.is_some()) || way.starts_with("/api/");
-        if known {
+        // What may as well be a page of the app's own router (`Asked::maybe_page`) is not said to be missing.
+        if !a.maybe_page {
             p.near("backend", file, at.trim_end_matches('/'), format!("页面要调用的后端地址没有东西接：{} {at}", a.method), format!("页面不改，在系统的后端接住它：_server/routes.json 加一条 {{\"method\":\"{}\",\"path\":\"{at}\",\"fn\":\"{name}\"}}（地址里变化的部分写成 :id），写 _server/_fn/{name}.js，回答的样子照 near 里前端读的字段，再写进 _server/interface.md。", a.method), Some(&a.near));
-        } else if p.seen.insert(("unsure".into(), file.into(), way.clone())) {
-            p.unsure.push(json!({ "file": file, "at": way, "near": a.near, "what": "分不清：可能是要调用的后端地址，也可能是应用自己的页面地址。是后端地址的话，像 backend 那样补。" }));
+        } else {
+            // Said once: what the script alone was read to say of it gives way to this, which knows the bases.
+            p.seen.insert(("unsure".into(), file.into(), way.clone()));
+            p.unsure.retain(|u| !(u["file"] == file && u["at"] == way.as_str()));
+            p.unsure.push(json!({ "file": file, "at": way, "full": a.full.clone().unwrap_or_default(), "near": a.near, "what": "分不清：可能是要调用的后端地址，也可能是应用自己的页面地址（read_front_end 里 maybe_page 为 true 的就是这些）。看 near 里的代码：是后端地址的话，像 backend 那样补（有 full 时照 full 接）；是页面地址就不用管。" }));
         }
     }
     // Another server the front end was written for: the system answers in its place once it is told to
@@ -1038,6 +1039,11 @@ struct Asked {
     /// What the code joins it to, by name (`API_BASE`), when it says.
     #[serde(skip)]
     after: Option<String>,
+    /// It cannot be told from a page of the app's own router: a client is handed it bare (`router.get("/about")`
+    /// reads the same), it is not under /api and the code joins it to nothing. The fit check lists these as
+    /// `unsure`, not as addresses nothing answers; `full`, where there is one, is then a guess.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    maybe_page: bool,
 }
 
 /// The method a call names: from the call itself (`.post(`), or a `method:` written just after the address.
@@ -1394,7 +1400,7 @@ fn front_end(conn: &Connection, end: &str) -> Result<FrontEnd, String> {
                     a.files.push(file.to_string());
                 }
             }
-            None => asks.push(Asked { method, address, by: by.to_string(), files: vec![file.to_string()], near, method_is, joined, full: None, host: None, after }),
+            None => asks.push(Asked { method, address, by: by.to_string(), files: vec![file.to_string()], near, method_is, joined, full: None, host: None, after, maybe_page: false }),
         }
     };
     let keep = |list: &mut Named, what: String, near: String, file: &str, name: Option<String>| {
@@ -1478,6 +1484,14 @@ fn front_end(conn: &Connection, end: &str) -> Result<FrontEnd, String> {
             }
         }
     }
+    // What a client is handed bare may as well be a page of the app's own router: only an address under /api, or
+    // one the code joins to a base or to another server, is known to be a call. Said once, here, for the reader
+    // and the fit check alike.
+    for a in asks.iter_mut().filter(|a| a.by == "client") {
+        let way = a.address.split('?').next().unwrap_or_default();
+        let way = if way.starts_with('/') { way.to_string() } else { format!("/{folder}{}", way.trim_start_matches("./")) };
+        a.maybe_page = !(a.joined && (!bases.is_empty() || a.host.is_some()) || way.starts_with("/api/"));
+    }
     let listed = |list: Named, key: &str| list.into_iter().map(|(what, near, files, _)| json!({ key: what, "files": files, "near": near })).collect();
     Ok(FrontEnd { asks, bases: listed(bases, "address"), outside: listed(outside, "origin") })
 }
@@ -1497,6 +1511,6 @@ pub fn read_front_end(sys: &crate::System, conn: &Connection, end: &str) -> Resu
         .collect();
     Ok(json!({
         "asks": found.asks, "count": n, "bases": found.bases, "outside": found.outside, "seen": seen,
-        "note": "这些是前端文件里写着要请求的地址（host 不是空的那些，是向 outside 里那台服务器请求的：在 hosts 里写上它以后，照 address 加路由）。后端照着它们在 _server/routes.json 里接住，回答的样子看 near 里前端读了哪些字段。method_is 是 guess 的，打开文件确认一下。joined 是 true 的地址前面还拼了别的东西（多半是 bases 里的前缀）：真正请求的是 前缀 + 地址，只有一个前缀时写在 full 里。outside 是前端里写着的别的服务器：要让本系统来回答它，在 _server/server.json 的 hosts 里写上它（{\"hosts\": [\"https://api.example.com\"]}），前端文件不用改。by 是 socket 的要一条 socket 路由。asks 是照着代码读出来的，不是运行出来的：地址全是运行时拼的、打包压缩过的代码，会有漏的。seen 是有人在后台预览里把这个前端真的跑起来时，它实际发出的请求（address 里变化的部分写成 :id，example 是其中一次的原样，answered 是草稿现在接不接得住）：这才是准的。seen 是空的，说明还没有人在预览里打开过它：请管理员在预览里把每个页面点一遍、把能做的操作做一遍，再来读一次。",
+        "note": "这些是前端文件里写着要请求的地址（host 不是空的那些，是向 outside 里那台服务器请求的：在 hosts 里写上它以后，照 address 加路由）。后端照着它们在 _server/routes.json 里接住，回答的样子看 near 里前端读了哪些字段。method_is 是 guess 的，打开文件确认一下。joined 是 true 的地址前面还拼了别的东西（多半是 bases 里的前缀）：真正请求的是 前缀 + 地址，只有一个前缀时写在 full 里。joined 是 false 却有 full 的，是交给一个 client 或前端自己的 helper 的地址：它多半会被拼上那个前缀，full 是这样推出来的。maybe_page 是 true 的分不清是后端地址还是应用自己路由里的页面地址（check_end 把它们列在 unsure 里，不算缺）：看 near 里的代码定。outside 是前端里写着的别的服务器：要让本系统来回答它，在 _server/server.json 的 hosts 里写上它（{\"hosts\": [\"https://api.example.com\"]}），前端文件不用改。by 是 socket 的要一条 socket 路由。asks 是照着代码读出来的，不是运行出来的：地址全是运行时拼的、打包压缩过的代码，会有漏的。seen 是有人在后台预览里把这个前端真的跑起来时，它实际发出的请求（address 里变化的部分写成 :id，example 是其中一次的原样，answered 是草稿现在接不接得住）：这才是准的。seen 是空的，说明还没有人在预览里打开过它：请管理员在预览里把每个页面点一遍、把能做的操作做一遍，再来读一次。",
     }))
 }

@@ -496,6 +496,26 @@ fetch(\"/data/list.json\");\n";
     assert!(p["near"].as_str().unwrap().contains("fetch(\"/api/todos\").then"), "{p}");
     // What cannot be told apart from a page of the app is said, and does not stand in the way.
     assert!(check["unsure"].to_string().contains("/todos"), "{check}");
+    // The reader and the check say the same of it: in doubt in both, with the address it most likely means.
+    let read = ok(&app, &reader(), "read_front_end", json!({ "end": "shop" }));
+    let asked = |address: &str| read["asks"].as_array().unwrap().iter().find(|a| a["address"] == address).unwrap_or_else(|| panic!("{address}: {read:#}")).clone();
+    assert_eq!((&asked("/todos")["maybe_page"], &asked("/todos")["full"]), (&json!(true), &json!("/api/todos")), "{read:#}");
+    assert_eq!(asked("/about")["maybe_page"], true);
+    assert!(asked("/api/todos").get("maybe_page").is_none(), "a fetch under /api is a call: {read:#}");
+    let doubted = check["unsure"].as_array().unwrap().iter().find(|u| u["at"] == "/todos").unwrap_or_else(|| panic!("{check}"));
+    assert_eq!(doubted["full"], "/api/todos");
+    let in_doubt = |v: &Value, key: &str| { let mut l: Vec<String> = v.as_array().unwrap().iter().filter_map(|a| a[key].as_str().map(String::from)).collect(); l.sort(); l };
+    let maybe: Vec<Value> = read["asks"].as_array().unwrap().iter().filter(|a| a["maybe_page"] == true).cloned().collect();
+    assert_eq!(in_doubt(&json!(maybe), "address"), in_doubt(&check["unsure"], "at"), "what the reader doubts is what the check doubts");
+    // The page of a front end taken in as it came is not told how to be written; the settings say it is kept so,
+    // and tell a setting never set from one taken away.
+    let page = ok(&app, &reader(), "check_page", json!({ "path": "/shop/" }));
+    assert_eq!(page["warnings"], json!([]), "{page}");
+    assert!(page["as_is"].as_str().is_some_and(|s| s.contains("原样")), "{page}");
+    let settings = ok(&app, &reader(), "get_site_settings", json!({}));
+    assert!(settings["as_is"]["value"].get("shop").is_some(), "{settings}");
+    assert_eq!(settings["import_map"]["status"], "unset", "{settings}");
+    assert_ne!(settings["as_is"]["status"], "unset");
 
     // Routed in the back end, the calls are answered.
     ok(&app, &builder(), "write_site_file", json!({ "path": "_server/_fn/todos.js", "content": "export default function (req) { return { id: req.params.id ?? null } }", "note": "清单" }));

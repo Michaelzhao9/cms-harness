@@ -1052,7 +1052,17 @@ record:{} 还被 {} 链接着，删掉会留下死链：请先改掉那个链接
 导出 CSV	Export CSV
 要导入的 CSV 文件	CSV file to import
 导入为草稿	Import as drafts
-试运行函数 {}	Trying function {}
+试着请求 {}	Trying a request to {}
+连着试 {} 个请求	Trying {} requests in a row
+把 {} 原样包进网站	Taking {} into the site as it is
+把 {} 原样包进端 {}	Taking {} into surface {} as it is
+把 {} 里的文件放进网站	Putting the files of {} into the site
+读前端要请求的后端地址	Reading what the front end asks of a back end
+检查后端	Checking the back end
+查看系统自己的数据	Looking at the system's own data
+查看网站设置	Reading the site's settings
+查看页面文件	Listing site files
+申请新建账号 {}	Asking to create the account {}
 查看函数的运行记录	Reading the function log
 属性	Attributes
 你的账号不能进入这里。	Your account cannot enter here.

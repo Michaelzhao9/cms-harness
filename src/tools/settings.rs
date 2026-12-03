@@ -331,10 +331,14 @@ pub(super) struct SetSiteSettings {
 pub(super) fn get_site_settings(conn: &Connection) -> Result<Value, String> {
     let get = |k: &str| -> Result<Value, String> {
         let target = Target::Setting(k.into());
-        Ok(json!({ "value": changes::setting(conn, k, true), "status": changes::target_status(conn, &target)? }))
+        // One that was never set is not one that was taken away: the default holds.
+        let status = if changes::has_setting(conn, k)? { changes::target_status(conn, &target)? } else { "unset" };
+        Ok(json!({ "value": changes::setting(conn, k, true), "status": status }))
     };
     Ok(json!({ "name": get("site_name")?, "languages": get("languages")?, "strings": get("strings")?,
-        "import_map": get("import_map")?, "script_origins": get("script_origins")?, "held_back": get(crate::site::HELD_BACK)? }))
+        "import_map": get("import_map")?, "script_origins": get("script_origins")?, "held_back": get(crate::site::HELD_BACK)?,
+        "as_is": get(crate::site::AS_IS)?,
+        "note": "status 是 unset 的没有设过，用的是默认值（value 为 null 时就是默认）。as_is 是原样包进来的前端（wrap_project）：键是端的名字，空名字是网站本身；它们的页面照原样发出去，不当模板读。" }))
 }
 
 pub(super) fn set_site_settings(conn: &Connection, actor: &Actor, a: SetSiteSettings) -> Result<Value, String> {

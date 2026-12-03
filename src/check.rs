@@ -184,9 +184,16 @@ pub fn inspect(app: &App, sys: &crate::System, conn: &Connection, path: &str, st
     }
     // Script the page carries inside itself, and what it loads from sites not allowed, never runs on the live site.
     let will_not_work = crate::wrap::policy(conn, path, html, &crate::pages::script_origins(conn, true));
-    json!({
+    let mut out = json!({
         "path": path, "status": status, "ok": broken.is_empty() && missing.is_empty() && will_not_work.is_empty(),
         "title": title, "headings": headings, "broken_links": broken, "missing_files": missing, "will_not_work": will_not_work,
         "images_without_alt": images_without_alt, "warnings": warnings, "bytes": html.len(),
-    })
+    });
+    // A page of a front end taken in as it came is not this environment's to tidy: how it is written is said to
+    // be its own, so that nobody mends a file that was to stay byte for byte.
+    if crate::site::as_is(conn, crate::site::Mode::Preview, path.trim_start_matches('/')).is_some() {
+        out["warnings"] = json!([]);
+        out["as_is"] = json!("这一页属于原样包进来的前端（wrap_project）：它照原样发出去，页面里直接写的脚本照常执行。它怎么写（viewport、lang、h1、alt）是它自己的事，不要为这些去改它的文件；要管的只有 broken_links、missing_files 和 will_not_work。");
+    }
+    out
 }

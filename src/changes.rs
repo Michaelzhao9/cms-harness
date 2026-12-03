@@ -629,6 +629,11 @@ pub fn target_status(conn: &Connection, target: &Target) -> Result<&'static str,
     Ok(slot(conn, target)?.map_or("deleted", |s| status(s.published.is_some(), s.draft.is_some(), s.draft_deleted)))
 }
 
+/// Whether a setting of this name was ever written, as a draft or published.
+pub fn has_setting(conn: &Connection, key: &str) -> Result<bool, String> {
+    Ok(slot(conn, &Target::Setting(key.into()))?.is_some())
+}
+
 fn names(conn: &Connection, sql: &str) -> Result<Vec<String>, String> {
     let mut stmt = conn.prepare(sql).map_err(|e| format!("读取待发布清单失败：{e}"))?;
     let rows = stmt.query_map([], |r| r.get(0)).map_err(|e| format!("读取待发布清单失败：{e}"))?;

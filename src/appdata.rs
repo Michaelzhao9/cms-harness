@@ -120,6 +120,12 @@ pub fn draft(home: &Path, name: &str, conn: &Connection) -> Result<Draft, String
     Ok(guard)
 }
 
+/// The migrations in the drafts that the system's own data (`app`) has not had done on it yet, by name: what a
+/// publish will do, and what `draft` does on its copy.
+pub fn waiting(app: &Connection, conn: &Connection) -> Result<Vec<String>, String> {
+    Ok(pending(app, migrations(conn, crate::site::Mode::Preview)?, false, &mut vec![])?.into_iter().map(|(name, _)| name).collect())
+}
+
 /// A preview's copy of a system's own data (`draft`): removed when dropped.
 pub struct Draft {
     conn: Option<Connection>,

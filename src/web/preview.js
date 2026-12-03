@@ -115,18 +115,29 @@
   };
   const realOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function (method, url, ...rest) { tell("client", method, fromPage(url)); return realOpen.call(this, method, inPreview(url), ...rest); };
-  // A socket, a stream and a beacon are opened as the page asks; they are only told.
+  // A socket and a stream the page opens at the site go to the preview too, where the drafted routes answer:
+  // what the preview's own requests signal comes back on them, so live updates are tried with the rest. A page
+  // writes a socket's address whole (`ws://` + location.host + "/ws"): the site's own host is the site.
+  const liveInPreview = (v) => {
+    try {
+      const abs = new URL(String(v), location.href);
+      if (!BASE || abs.host !== location.host || !SITE_PATH.test(abs.pathname)) return v;
+      abs.pathname = BASE + abs.pathname;
+      return abs.href;
+    } catch (e) { return v; }
+  };
   for (const [name, by] of [["WebSocket", "socket"], ["EventSource", "stream"]]) {
     const Real = window[name];
     if (!Real) continue;
-    const Told = function (url, ...rest) { tell(by, "GET", url); return new Real(url, ...rest); };
+    const Told = function (url, ...rest) { tell(by, "GET", url); return new Real(liveInPreview(url), ...rest); };
     Told.prototype = Real.prototype;
     for (const k of ["CONNECTING", "OPEN", "CLOSING", "CLOSED"]) if (k in Real) Told[k] = Real[k];
     try { window[name] = Told; } catch (e) { /* left as it is */ }
   }
   if (navigator.sendBeacon) {
     const realBeacon = navigator.sendBeacon.bind(navigator);
-    try { navigator.sendBeacon = (url, data) => { tell("client", "POST", url); return realBeacon(url, data); }; } catch (e) { /* left as it is */ }
+    // A beacon to the site goes to the preview's site, as a fetch does: sent as written it would land on the admin's own address.
+    try { navigator.sendBeacon = (url, data) => { tell("client", "POST", fromPage(url)); return realBeacon(inPreview(typeof url === "string" ? url : String(url)), data); }; } catch (e) { /* left as it is */ }
   }
   document.addEventListener("submit", (e) => {
     const f = e.target;

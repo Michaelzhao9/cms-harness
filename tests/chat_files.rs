@@ -609,3 +609,89 @@ async fn the_log_shows_what_was_attached_and_serves_pictures_only_to_their_own_c
     let (status, said) = send_files(&app, &mine, "看", &eleven.iter().map(|(n, d)| (n.as_str(), *d)).collect::<Vec<_>>()).await;
     assert_eq!((status, said.as_str()), (StatusCode::BAD_REQUEST, "一条消息最多附 10 个文件，这次有 11 个：请分几次发。"));
 }
+
+// ---------- a zip, taken in whole ----------
+
+/// A model that makes the calls it was given, in order, then says it is done; it remembers the tools it was
+/// offered and what it was sent.
+struct Acting {
+    calls: Mutex<std::collections::VecDeque<(&'static str, Value)>>,
+    tools: Mutex<Vec<ToolDef>>,
+    seen: Mutex<Vec<Vec<Message>>>,
+}
+
+impl Model for Acting {
+    fn send<'a>(&'a self, _: &'a str, tools: &'a [ToolDef], messages: &'a [Message]) -> BoxFut<'a, Result<Reply, String>> {
+        Box::pin(async move {
+            *self.tools.lock().unwrap() = tools.to_vec();
+            self.seen.lock().unwrap().push(messages.to_vec());
+            Ok(match self.calls.lock().unwrap().pop_front() {
+                Some((name, input)) => Reply { content: vec![Block::ToolUse { id: format!("c{}", messages.len()), name: name.into(), input }], stop: Stop::ToolUse, usage: Usage::default() },
+                None => Reply { content: vec![Block::Text("好了".into())], stop: Stop::EndTurn, usage: Usage::default() },
+            })
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zip_attached_in_the_chat_is_taken_in_byte_for_byte_by_its_name() {
+    let app = app();
+    let page = "<!doctype html><html><head><title>T</title></head><body><h1>T</h1>\n<script>window.TN = { build: \"1\" };</script>\n<script src=\"/js/app.js\"></script></body></html>";
+    let picture = png();
+    let zip = zip_of(&[("index.html", page.as_bytes()), ("js/app.js", b"fetch('/api/notes')"), ("img/logo.png", &picture)]);
+    let m = Arc::new(Acting {
+        calls: Mutex::new(
+            [
+                // A name no attachment has is said, with the names there are; then the right one.
+                ("wrap_project", json!({ "attachment": "other.zip", "note": "包进来" })),
+                ("wrap_project", json!({ "attachment": "front.zip", "note": "包进来" })),
+            ]
+            .into(),
+        ),
+        tools: Mutex::default(),
+        seen: Mutex::default(),
+    });
+    app.set_model(m.clone());
+    let u = admin();
+    chat::start(app.clone(), &u, "把这个前端原样放到网站上".into(), vec![file("front.zip", zip)], None).unwrap();
+    let c = idle(&app, &u.token_hash).await;
+    assert_eq!(c.error, None);
+
+    // The model is offered the tool with the attachment's name in place of the zip's bytes, and is told so.
+    {
+        let tools = m.tools.lock().unwrap();
+        for name in ["wrap_project", "upload_site_bundle"] {
+            let t = tools.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("no {name} in the chat"));
+            assert!(t.input_schema["properties"].get("zip_base64").is_none() && t.input_schema["properties"].get("attachment").is_some(), "{}", t.input_schema);
+            let required: Vec<&str> = t.input_schema["required"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            assert!(required.contains(&"attachment") && !required.contains(&"zip_base64"), "{required:?}");
+        }
+        let seen = m.seen.lock().unwrap();
+        let told = seen[0][0].content.iter().filter_map(|b| if let Block::Text(t) = b { Some(t.as_str()) } else { None }).collect::<String>();
+        assert!(told.contains("wrap_project") && told.contains("attachment 写「front.zip」"), "{told}");
+        // What it never held is not in what it was sent.
+        assert!(!told.contains("UEsDB"), "the zip's bytes went to the model");
+        let answers: Vec<&str> = seen.last().unwrap().iter().flat_map(|m| &m.content).filter_map(|b| if let Block::ToolResult { content, .. } = b { Some(content.as_str()) } else { None }).collect();
+        assert!(answers[0].contains("没有叫“other.zip”的 zip 附件") && answers[0].contains("「front.zip」"), "{}", answers[0]);
+
+        // Every file is in as it was written: the page with its own script in it, and the picture.
+        let files = ok(&app, &builder(), "list_site_files", json!({}));
+        let paths: Vec<&str> = files.as_array().or(files["files"].as_array()).unwrap().iter().filter_map(|f| f["path"].as_str()).collect();
+        for path in ["index.html", "js/app.js", "img/logo.png"] {
+            assert!(paths.contains(&path), "{path} is not among {paths:?}");
+        }
+        assert_eq!(ok(&app, &builder(), "get_site_file", json!({ "path": "index.html" }))["content"], page);
+        assert_eq!(ok(&app, &builder(), "get_site_file", json!({ "path": "js/app.js" }))["content"], "fetch('/api/notes')");
+        // The model read some of it: what it does next is not published on an agreement made beforehand.
+        assert_eq!(c.outside, ["附件「front.zip」"]);
+    }
+
+    // A conversation with no zip in it says how to give it one.
+    chat::reset(&app, &u.token_hash);
+    m.calls.lock().unwrap().push_back(("wrap_project", json!({ "attachment": "front.zip", "note": "包进来" })));
+    chat::start(app.clone(), &u, "再包一次".into(), vec![], None).unwrap();
+    idle(&app, &u.token_hash).await;
+    let seen = m.seen.lock().unwrap();
+    let last: Vec<&str> = seen.last().unwrap().iter().flat_map(|m| &m.content).filter_map(|b| if let Block::ToolResult { content, .. } = b { Some(content.as_str()) } else { None }).collect();
+    assert!(last[0].contains("还没有 zip 附件"), "{}", last[0]);
+}

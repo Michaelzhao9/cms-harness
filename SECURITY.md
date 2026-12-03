@@ -610,7 +610,16 @@ A site file under `_fn/` is code the server runs. What keeps it in its box:
   500 ms bound how many there can be. `db.create` given a list writes up to 500 records in one data call, all of
   them or none.
 - **One run is one transaction.** An exception, a cut-off, or an answer of 400 and up rolls back everything the run
-  wrote. A trial run (`run_function`, or a page in the admin's preview) always rolls back.
+  wrote. A trial run (`run_function`, `try_requests`, or a page in the admin's preview) always rolls back:
+  the several requests of a `try_requests` share one throwaway copy of the system's data so that a later one
+  sees what an earlier one wrote, and the whole of it is undone when the last has answered. A trial sends no
+  signal to a visitor's stream or socket and keeps no file.
+- **Live updates in the preview stay in the preview.** A stream or a socket the page in the preview's frame opens
+  is answered under the preview's own address (`/_hc/preview/<token>/…`), by the drafted route: the token is what
+  lets it in (a sandboxed frame names no origin), for the admin it was made for and the system and surfaces they
+  reach. What it hears is what trial runs asked from a preview's frame signal, on a channel of its own: a kept
+  run's signals do not reach it, a trial's reach no visitor, and a trial the assistant or a key runs
+  (`run_function`, `try_requests`) reaches nobody. A message on such a socket is a trial run like any other.
 - **Its writes are ordinary writes.** Field checks, unique values, relations and cleaned rich text apply, and each
   write is in history under `fn:<file>`.
 - **Its source is never served**, on the live site or in the preview, and a static export leaves it out.
@@ -822,6 +831,12 @@ uploads and thumbnails asked for together wait in a line, and a thumbnail many a
 
 A project that already exists can be brought into a surface whole (`wrap_project`, or the upload on the
 Environment page; builders only). What that does and does not let in:
+
+- **In the chat the model names a zip, it never holds one.** A zip an admin attaches is kept by the conversation
+  (the newest four, 60 MB together, gone with the conversation); the model reads a listing of it and is given
+  `wrap_project` and `upload_site_bundle` with an `attachment` name in place of the bytes. The tool gets the file
+  the admin sent, so what comes in is what they attached, not what a model wrote from reading it. An attachment
+  is still text from outside: an admin's "publish when done" given beforehand becomes a request they press.
 
 - **Nothing of the project runs on the server.** Its files are stored as site files and served to browsers. Its
   own server code is left out and listed, and so is every script, data file and note no page reaches (a

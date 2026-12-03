@@ -402,11 +402,11 @@ cargo build --release
 - **`_server/interface.md`**：前端能请求什么，一个地址一个地址写清楚：方法、要带什么、回答什么、谁能用。系统被拿出去时它跟着走，别人照着它配后端，所以一次发布新加的地址必须写在里面，否则发布被拦下，并列出缺的是哪几个。
 - **`_server/forms.json`**：后台怎么显示每张表：`[{"table": "products", "title": "产品", "title_column": "name", "order": "id desc", "fields": [{"column": "name", "label": "名称", "kind": "text"}]}]`。字段的 kind 是 `text`、`long_text`、`number`、`money`、`date`、`datetime`、`yes_no`、`picture`、`file`、`choice`（带 `options`）或 `link`（带 `to`：同一个系统的另一张表）。字段还可以写 `"readonly": true`（后台只显示、不让手改，给系统自己算出来的列）和 `"required": true`（手动保存时必须填）；表可以写 `"list": ["name", "price"]`，定列表里显示哪几列、按什么顺序。只认这些项，写了别的会被拒绝，不会悄悄不生效。没写进去的列后台不显示，没写进去的表后台没有。
 
-**先试一试。** 草稿里的后端在预览里就能用：预览里的页面请求它的路由，是在一份用完就扔的数据副本上试运行，草稿碰不到线上数据。`run_function` 试一个函数；`app_data` 列出有哪些表、每张表的列和行数，还能跑一条只读的查询；`check_system` 在发布前把整个后端查一遍（每个路由都有函数、都写进了 `interface.md`，迁移能按顺序在空数据库上做成，`forms.json` 里的表都是迁移建的）。
+**先试一试。** 草稿里的后端在预览里就能用：预览里的页面请求它的路由，是在一份用完就扔的数据副本上试运行，草稿碰不到线上数据。页面开的实时连接（`new EventSource`、`new WebSocket`）在预览里连的也是草稿里的路由，收到的是预览里自己的请求 signal 出来的东西，所以不用发布就能看到实时更新；试运行发的东西，访客的连接一条也收不到。`run_function` 照访客那样请求一次：写路由的地址（`/api/notes/3`），带方法、内容、cookie、请求头、文件，以某个会员的身份；回来的是访客会拿到的状态码、响应头和内容。`try_requests` 把几步当成一趟连着试（注册、登录、带着登录去写、读回来、删掉）：后一步用 `${1.body.id}` 取前一步回答里的值，前一步设的 cookie 自动带到后面，试完全部撤掉。`app_data` 列出有哪些表、每张表的列和行数，还能跑一条只读的查询：看的是线上的数据，带 `drafted: true` 看的是一份用完就扔的副本、上面做了草稿里的迁移（草稿新建的表，发布前线上还没有）；`check_system` 在发布前把整个后端查一遍（每个路由都有函数、都写进了 `interface.md`，迁移能按顺序在空数据库上做成，`forms.json` 里的表都是迁移建的）。
 
 **改行。** `forms.json` 里的每张表，在「数据」下面有一页。手动改一行立刻生效；谁、什么时候、改前改后都记下来，在这一行的页面上点一下就能撤回（之后又改过的不动）。`app_rows` 给 AI 和 agent 做同样的事：列出、查看、新增、修改、删除、历史、撤回。一次改很多行用 `change_many`（`values` 给选中的行同样的值，`compute` 按每一行自己的列算：`{"price": "round(price * 0.9, 2)"}`）和 `delete_many`，按 `filter`、`search` 选行，一次最多 1000 行，要么都成要么都不做；每一行的改动照样留着，`undo` 带 `change_ids` 一次撤回。
 
-**把前端接进来。** `wrap_project` 把一个项目的 zip 放进一个端：它自己找出要对外提供的那一层（`dist`、`build`、`out`），把项目自己的文件里从 `/` 开始写的地址挪到这个端的网址下，把写在页面里的脚本移成文件；脚本请求后端的地址原样不动。然后 `read_front_end` 列出页面发出的每一个请求（`fetch`、`axios`、`XMLHttpRequest`、`EventSource`、表单），每个带上请求方式、在哪些文件里、附近的代码，AI 照着写出回答它们的路由。`check_end` 说出一个端还差什么才能照原样工作。
+**把前端接进来。** 在后台的对话里把 zip 附上、说一声就行：助手只说附件的名字，环境把那个 zip 本身交给 `wrap_project`，每个文件一字不差地进来（模型不会把文件重打一遍）。`wrap_project` 把一个项目的 zip 放进一个端：它自己找出要对外提供的那一层（`dist`、`build`、`out`），把项目自己的文件里从 `/` 开始写的地址挪到这个端的网址下，把写在页面里的脚本移成文件；脚本请求后端的地址原样不动。然后 `read_front_end` 列出页面发出的每一个请求（`fetch`、`axios`、`XMLHttpRequest`、`EventSource`、表单），每个带上请求方式、在哪些文件里、附近的代码，AI 照着写出回答它们的路由。`check_end` 说出一个端还差什么才能照原样工作。
 
 **跑起来再对一遍。** 读代码找地址总有读不到的：打包压缩过的、地址运行时才拼出来的。所以还有一层是真的看它跑：在后台预览里打开这个前端、点一遍、把能做的操作做一遍，页面实际发出的每个请求（`fetch`、`XMLHttpRequest`、`WebSocket`、`EventSource`、`sendBeacon`、表单，连同发往别的服务器的）都会记下来，同一个接口的多次调用合成一条（`/api/orders/:id`）。`read_front_end` 的 `seen` 列出它们和草稿现在接不接得住；`check_end` 把接不住的列进 `problems`，写着“预览里实际请求过”，有一个没接住就不算通过。没人在预览里打开过时（`seen` 是 0），`check_end` 会直说它的“通过”只是照代码读的。记录只在内存里，重启后重新点一遍；换了前端会自动清掉，也可以带 `forget_seen: true` 手动清。
 
@@ -466,7 +466,7 @@ export default function (req) {
 - 一次运行是一个事务：抛出异常、被中止，或者回答 400 及以上，它写的都不保留。
 - 限制：最多运行 500 毫秒（数据读写执行的 SQL 也算在内，开始前排队等写入、等外部服务回答不算）、32 MB 内存、200 次数据读写，请求内容最大 64 KB。没有文件和进程，网络只有 `services`，也没有 `setTimeout`。
 - 出错时访客只看到“这个功能出错了”，原因在 `function_log` 里。
-- `run_function` 试运行草稿里的函数，什么都不会真的写入；要验签名时带上 `headers` 和 `raw`，`timer: true` 让它像定时任务那样被调用。后台预览里页面调用函数（GET）也是试运行。
+- `run_function` 试运行草稿里的函数，什么都不会真的写入：写函数自己的地址，或者写通到它的路由的地址；要验签名时带上 `headers` 和 `raw`，上传带 `files`，socket 的消息写 `method: "MESSAGE"`，`timer: true` 让它像定时任务那样被调用。`try_requests` 一趟最多连着试 12 个，什么都不留。后台预览里页面调用函数（GET）也是试运行。
 - 导出成静态网站时，函数不会被导出，也不能工作。
 </details>
 
@@ -575,7 +575,8 @@ export default function (req) {
 | `list_views` / `set_view` `delete_view` | read / structure | 后台界面 |
 | `get_site_notes` / `set_site_notes` | read / structure | 给助手看的站点说明 |
 | `check_page` | read | 检查草稿里的一个页面：渲染报错、死链、缺的文件、该补的东西 |
-| `run_function` / `function_log` | read | 试运行草稿里的服务器端函数（不写入）；线上函数出错或写了日志的运行 |
+| `run_function` / `try_requests` / `function_log` | read | 照访客那样请求草稿里的后端一次，或者当成一趟连着请求几次（不写入）；线上函数出错或写了日志的运行 |
+| `get_guide` | read | 这里做事的规矩，给带着密钥来的 AI：后台自带的助手照的也是这一份 |
 | `list_services` | read | 管理员登记的外部服务：名字、地址、密钥怎么加、能不能签名和验签（不含密钥） |
 | `list_timers` / `set_timer` `delete_timer` | read / structure | 列出定时任务和上一次运行的情况；让环境每隔几分钟或每天定点调用一个函数、停掉它 |
 | `list_routines` / `set_routine` `delete_routine` | read / structure | 列出例行任务；让助手到点自己做一件事（只有管理员能设，以他的身份运行）、停掉它 |

@@ -128,6 +128,18 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
         // Without the slash the frame's relative links would resolve one level up.
         return if rest.is_empty() { gone() } else { Redirect::to(&format!("/_hc/preview/{rest}/")).into_response() };
     };
+    // A stream or a socket the page in the frame opens (`new EventSource`, `new WebSocket`), at a drafted route.
+    let live_wanted = req.method() == Method::GET
+        && (req.headers().contains_key(header::UPGRADE) || req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("text/event-stream")));
+    let req = if live_wanted {
+        let (mut parts, body) = req.into_parts();
+        if let Some(resp) = preview_open(&app, &mut parts, &token, &path).await {
+            return resp;
+        }
+        Request::from_parts(parts, body)
+    } else {
+        req
+    };
     let (_, query, _) = parts(&req);
     let lang = crate::i18n::for_visitor(req.headers(), req.uri().query());
     let picked = crate::i18n::from_query(req.uri().query());
@@ -196,18 +208,21 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
         // It reads a throwaway copy of the system's own data with the drafted migrations applied (`appdata::draft`).
         if let Some((func, params)) = crate::appdata::routes(&conn, false).ok().flatten().and_then(|rs| crate::appdata::find(&rs, &method, &path).map(|(r, p)| (crate::appdata::func_path(r), p))) {
             let (func, time) = crate::appdata::timed(&func);
-            let call = crate::func::Call { method: method.clone(), path: func.to_string(), query: query.clone(), params, body: body.clone(), member: member.clone(), time, ..Default::default() };
+            let call = crate::func::Call { method: method.clone(), path: func.to_string(), query: query.clone(), params, body: body.clone(), member: member.clone(), time, frame: true, ..Default::default() };
             let mut resp = super::func::respond(&site, &conn, Mode::Preview, call);
             resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+            // What the answer says in its headers (a count, where the new thing is) is the page's to read, as live.
+            resp.headers_mut().insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("*"));
             return resp;
         }
         // A function called from the preview frame, with any method: the draft script, as a trial that keeps
         // nothing, for the stand-in once they have signed in.
         if crate::func::is_fn_path(path.trim_start_matches('/')) {
-            let call = crate::func::Call { method: method.clone(), path: path.clone(), query: query.clone(), body: body.clone(), member: member.clone(), ..Default::default() };
+            let call = crate::func::Call { method: method.clone(), path: path.clone(), query: query.clone(), body: body.clone(), member: member.clone(), frame: true, ..Default::default() };
             let mut resp = super::func::respond(&site, &conn, Mode::Preview, call);
             // The frame is sandboxed (an opaque origin): its fetch() is a cross-origin request.
             resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+            resp.headers_mut().insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("*"));
             return resp;
         }
         // The site's own sign-in forms (`/account/login`, `/signup`, `/logout`), sent from the preview: nothing is
@@ -254,6 +269,55 @@ pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
     })
     .await
     .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("服务器内部错误：{e}")).into_response())
+}
+
+/// A stream or a socket route of the drafts, opened from the preview's frame: what the page's `EventSource` or
+/// `WebSocket` connects to there, so its live updates are tried with the rest of it. The events are those the
+/// preview's own trial runs signal (`func::listen_preview`); a message on the socket is a trial run. `None` when
+/// the token is no preview's, or the address is no such route: the request is then answered as any other.
+async fn preview_open(app: &Shared, parts: &mut axum::http::request::Parts, token: &str, path: &str) -> Option<Response> {
+    enum Open {
+        Stream(String),
+        Socket(String, Option<String>, serde_json::Map<String, serde_json::Value>),
+    }
+    let (a, token, path) = (app.clone(), token.to_string(), path.to_string());
+    let (site, open, member) = tokio::task::spawn_blocking(move || {
+        session::preview_live(&a.ledger().read(), &token)?;
+        let (actor, system) = {
+            let ledger = a.ledger().read();
+            (session::preview_actor(&ledger, &token)?, session::preview_system(&ledger, &token))
+        };
+        let site = a.system(&system).filter(|s| crate::systems::may(&a, &actor, s))?;
+        let (open, member) = {
+            let conn = site.read();
+            // An admin with surfaces of their own opens what is at their surfaces' addresses, as with pages.
+            if crate::reach::Reach::of(&conn, &actor).is_some_and(|reach| !reach.address(&conn, &path)) {
+                return None;
+            }
+            let routes = crate::appdata::routes(&conn, false).ok().flatten()?;
+            let (route, params) = crate::appdata::find(&routes, "GET", &path)?;
+            let to = crate::appdata::func_path(route);
+            let open = match (crate::appdata::stream_of(&to), crate::appdata::socket_of(&to)) {
+                (Some(name), _) => Open::Stream(name.to_string()),
+                (None, Some((name, func))) => Open::Socket(name.to_string(), func, params),
+                (None, None) => return None,
+            };
+            // Whom the preview stands in as, unless its frame signed out.
+            let signed_out = SIGNED_OUT.lock().unwrap_or_else(|e| e.into_inner()).contains(&token);
+            let member = (!signed_out).then(|| seen_as(&conn, session::preview_as(&a.ledger().read(), &token, &system)));
+            (open, member)
+        };
+        Some((site, open, member))
+    })
+    .await
+    .ok()
+    .flatten()?;
+    let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
+    let client = super::client_key(&parts.headers, peer, super::trust_proxy());
+    Some(match open {
+        Open::Stream(name) => super::func::preview_stream(&site, client, name, member.as_ref().and_then(|m| m["id"].as_i64())),
+        Open::Socket(name, func, params) => super::func::preview_socket(site, parts, client, name, func, params, member).await,
+    })
 }
 
 /// The preview tokens whose frame has signed out (`preview_members`). The preview is signed in from the start, so

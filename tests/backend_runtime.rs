@@ -302,3 +302,272 @@ export default function (req) {
     }
     assert!(closed, "forty messages in a moment end the connection");
 }
+
+/// A small back end as a front end would ask of it: sign in, notes by number, a file sent, a stream, a socket.
+fn notes_back_end(app: &cms_harness::Shared) {
+    ok(app, &builder(), "set_member_login", json!({ "enabled": true, "note": "t" }));
+    ok(app, &builder(), "create_member", json!({ "email": "ann@example.com", "password": "secret12", "name": "Ann", "note": "t" }));
+    write(app, "_server/migrations/001.sql", "CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL, author INTEGER);");
+    write(app, "_server/_fn/_who.js", r#"
+export function who(req) {
+  if (req.member) return req.member;
+  const t = /^Token (.+)$/.exec(req.headers.authorization || "");
+  return (t && members.session(t[1])) || (req.cookies.sid && members.session(req.cookies.sid)) || null;
+}
+"#);
+    write(app, "_server/_fn/login.js", r#"
+export default function (req) {
+  const { token, member } = members.login(req.body.email, req.body.password);
+  return reply(200, { user: { id: member.id, token } }, { headers: { "Set-Cookie": "sid=" + token + "; Path=/; HttpOnly" } });
+}
+"#);
+    write(app, "_server/_fn/create.js", r#"
+import { who } from "./_who.js";
+export default function (req) {
+  const me = who(req);
+  if (!me) return reply(401, { error: "sign in" });
+  const made = sql.run("INSERT INTO notes (title, author) VALUES (?, ?)", [req.body.title, me.id]);
+  signal("notes", { id: made.last_id }, { event: "note" });
+  return reply(201, { note: { id: made.last_id, title: req.body.title } }, { headers: { Location: "/api/notes/" + made.last_id } });
+}
+"#);
+    write(app, "_server/_fn/one.js", r#"
+import { who } from "./_who.js";
+export default function (req) {
+  const rows = sql("SELECT id, title, author FROM notes WHERE id = ?", [req.params.id]);
+  if (!rows.length) return reply(404, { error: "no note " + req.params.id });
+  if (req.method === "DELETE") {
+    const me = who(req);
+    if (!me || me.id !== rows[0].author) return reply(403, { error: "not yours" });
+    sql.run("DELETE FROM notes WHERE id = ?", [req.params.id]);
+    return reply(204, null);
+  }
+  return { note: rows[0], limit: req.query.limit || null };
+}
+"#);
+    write(app, "_server/_fn/upload.js", r#"export default (req) => ({ got: req.files.map((f) => [f.field, f.name, f.type, f.size, files.text(f)]), caption: req.body.caption });"#);
+    write(app, "_server/_fn/chat.js", r#"export default (req) => { signal("chat", { text: req.body.text }); return { echo: req.body.text }; }"#);
+    write(
+        app,
+        "_server/routes.json",
+        r#"[{"method": "POST", "path": "/api/login", "fn": "login"}, {"method": "POST", "path": "/api/notes", "fn": "create"},
+           {"method": "GET", "path": "/api/notes/:id", "fn": "one"}, {"method": "DELETE", "path": "/api/notes/:id", "fn": "one"},
+           {"method": "POST", "path": "/api/upload", "fn": "upload"}, {"path": "/api/events", "stream": "notes"}, {"path": "/ws", "socket": "chat", "fn": "chat"}]"#,
+    );
+}
+
+#[tokio::test]
+async fn a_route_is_tried_by_the_address_a_visitor_asks_with_what_it_takes_and_what_it_answers_shown_plainly() {
+    let app = app();
+    notes_back_end(&app);
+    let b = builder();
+    // By the route's address: the part of it the pattern takes is the function's parameter, the query comes with it.
+    let none = ok(&app, &b, "run_function", json!({ "path": "/api/notes/7?limit=3" }));
+    assert_eq!((none["status"].as_u64(), none["route"].as_str(), none["file"].as_str()), (Some(404), Some("GET /api/notes/:id"), Some("_server/_fn/one.js")), "{none}");
+    assert_eq!(none["body"], json!({ "error": "no note 7" }));
+    // An answer with headers of its own is shown as what it sends.
+    let made = ok(&app, &b, "run_function", json!({ "path": "/api/notes", "method": "POST", "member": { "id": 9 }, "body": { "title": "一" } }));
+    assert_eq!((made["status"].as_u64(), &made["headers"]["Location"], &made["body"]["note"]["title"]), (Some(201), &json!("/api/notes/1"), &json!("一")), "{made}");
+    assert!(!made.to_string().contains("__hc_http"), "{made}");
+    assert!(made["logs"].to_string().contains("signal"), "what it would have told the stream is in the log: {made}");
+    // A file sent with a form.
+    let sent = ok(&app, &b, "run_function", json!({ "path": "/api/upload", "method": "POST", "body": { "caption": "c" }, "files": [{ "field": "file", "name": "a.txt", "text": "你好" }] }));
+    assert_eq!(sent["body"], json!({ "got": [["file", "a.txt", "text/plain; charset=utf-8", 6, "你好"]], "caption": "c" }), "{sent}");
+    // The function's own address still works, with the parameter given by hand.
+    let direct = ok(&app, &b, "run_function", json!({ "path": "/_server/_fn/one", "params": { "id": "5" } }));
+    assert_eq!(direct["body"], json!({ "error": "no note 5" }), "{direct}");
+    // A stream and a socket say how they are tried; a socket's message runs its function.
+    let stream = ok(&app, &b, "run_function", json!({ "path": "/api/events" }));
+    assert!(stream["stream"] == "notes" && stream["note"].as_str().unwrap().contains("signal(\"notes\""), "{stream}");
+    let socket = ok(&app, &b, "run_function", json!({ "path": "/ws" }));
+    assert!(socket["note"].as_str().unwrap().contains("MESSAGE"), "{socket}");
+    let message = ok(&app, &b, "run_function", json!({ "path": "/ws", "method": "MESSAGE", "body": { "text": "hi" } }));
+    assert_eq!(message["body"], json!({ "echo": "hi" }), "{message}");
+    // An address nothing answers names the routes there are.
+    let lost = ok(&app, &b, "run_function", json!({ "path": "/api/nothing", "method": "POST" }));
+    let why = lost["error"].as_str().unwrap();
+    assert!(lost["status"] == 404 && why.contains("POST /api/nothing") && why.contains("GET /api/notes/:id"), "{lost}");
+    // Nothing of any of it was kept.
+    assert_eq!(ok(&app, &b, "app_data", json!({}))["tables"], json!([]), "a trial made the tables");
+}
+
+#[tokio::test]
+async fn several_requests_are_tried_as_one_visit_and_nothing_of_it_is_kept() {
+    let app = app();
+    notes_back_end(&app);
+    let b = builder();
+    let out = ok(
+        &app,
+        &b,
+        "try_requests",
+        json!({ "requests": [
+            { "path": "/api/login", "method": "POST", "body": { "email": "ann@example.com", "password": "secret12" } },
+            // The token of the first answer, in a header the back end reads itself.
+            { "path": "/api/notes", "method": "POST", "headers": { "authorization": "Token ${1.body.user.token}" }, "body": { "title": "连着试" } },
+            // The number the second one made, read back by the address the answer named, with the query in the address.
+            { "path": "${2.headers.location}?limit=${2.body.note.id}" },
+            // No header this time: the cookie the first answer set goes with it.
+            { "path": "/api/notes/${2.body.note.id}", "method": "DELETE" },
+            { "path": "/api/notes/${2.body.note.id}" },
+            // Someone else may not.
+            { "path": "/api/notes", "method": "POST", "member": { "id": 77 }, "body": { "title": "别人的" } },
+            { "path": "/api/notes/${6.body.note.id}", "method": "DELETE", "cookies": { "sid": "nobody" } }
+        ] }),
+    );
+    let a = out["answers"].as_array().unwrap();
+    let statuses: Vec<u64> = a.iter().map(|x| x["status"].as_u64().unwrap()).collect();
+    assert_eq!(statuses, [200, 201, 200, 204, 404, 201, 403], "{out}");
+    assert_eq!(a[2]["body"], json!({ "note": { "id": 1, "title": "连着试", "author": 1 }, "limit": "1" }), "{}", a[2]);
+    assert!(out.get("stopped").is_none(), "{out}");
+    // All of it undone: no table, no note, and the login it made is gone with it.
+    assert_eq!(ok(&app, &b, "app_data", json!({}))["tables"], json!([]));
+    let token = a[0]["body"]["user"]["token"].as_str().unwrap();
+    let again = ok(&app, &b, "run_function", json!({ "path": "/api/notes", "method": "POST", "headers": { "authorization": format!("Token {token}") }, "body": { "title": "x" } }));
+    assert_eq!(again["status"], 401, "a token from a trial was kept: {again}");
+    // Published, the same visit against what is live changes nothing live either.
+    publish_all(&app);
+    ok(&app, &b, "try_requests", json!({ "requests": [{ "path": "/api/notes", "method": "POST", "member": { "id": 1 }, "body": { "title": "不留" } }, { "path": "/api/notes/${1.body.note.id}" }] }));
+    let kept = ok(&app, &b, "app_data", json!({ "sql": "SELECT count(*) AS n FROM notes" }));
+    assert!(kept.to_string().replace(' ', "").contains("\"n\":0"), "{kept}");
+
+    // A reference that leads nowhere says what the answer it pointed into was; the visit stops there.
+    let lost = ok(&app, &b, "try_requests", json!({ "requests": [{ "path": "/api/notes/1" }, { "path": "/api/notes/${1.body.note.id}" }, { "path": "/api/notes/2" }] }));
+    assert_eq!(lost["answers"].as_array().unwrap().len(), 1, "{lost}");
+    let why = lost["stopped"].as_str().unwrap();
+    assert!(why.contains("第 2 个请求") && why.contains("第 1 个请求的回答里没有“note”") && why.contains("no note 1"), "{why}");
+    assert!(err(&app, &b, "try_requests", json!({ "requests": [] })).contains("1 到 12"));
+}
+
+#[tokio::test]
+async fn an_ai_that_comes_with_a_key_is_told_how_things_are_done_here() {
+    let app = app();
+    let guide = ok(&app, &reader(), "get_guide", json!({}))["guide"].as_str().unwrap().to_string();
+    // What the chat's own assistant is told about building a back end, a key's AI is told too.
+    for said in ["_server/routes.json", "wrap_project", "run_function", "try_requests", "interface.md", "members.login", "check_end"] {
+        assert!(guide.contains(said), "the guide says nothing of {said}");
+    }
+    // And nothing of what only a conversation in the back office has.
+    for chat_only in ["ask_user", "set_tasks", "connect_chat_app", "attachment 写", "卡片交给管理员"] {
+        assert!(!guide.contains(chat_only), "the guide speaks of {chat_only}");
+    }
+    // Every tool it names is one a key can call.
+    let k = key(&app, &[cms_harness::auth::Scope::Read, cms_harness::auth::Scope::Write, cms_harness::auth::Scope::Structure, cms_harness::auth::Scope::Publish]);
+    let listed = get(&app, "/api/v1/tools", Some(&k)).await.2;
+    let names: Vec<&str> = listed["tools"].as_array().or(listed.as_array()).expect("the tools are listed").iter().filter_map(|t| t["name"].as_str()).collect();
+    for tool in ["get_guide", "try_requests", "run_function", "wrap_project", "check_system", "check_end", "read_front_end", "app_data", "app_rows", "set_timer", "set_end", "change_records", "publish"] {
+        assert!((tool == "get_guide" || guide.contains(tool)) && names.contains(&tool), "{tool}: named in the guide {} and a tool {}", guide.contains(tool), names.contains(&tool));
+    }
+    // MCP says where to begin.
+    let (_, started) = post_json(&app, "/mcp", Some(&k), json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } })).await;
+    assert!(started["result"]["instructions"].as_str().is_some_and(|told| told.contains("get_guide")), "{started}");
+}
+
+#[tokio::test]
+async fn the_tables_a_drafted_migration_makes_are_looked_at_before_anything_is_published() {
+    let app = app();
+    notes_back_end(&app);
+    // The live data has not had the migration: said, with how to look past it.
+    let live = ok(&app, &reader(), "app_data", json!({}));
+    assert_eq!(live["tables"], json!([]), "{live}");
+    assert_eq!(live["waiting_migrations"], json!(["001.sql"]), "{live}");
+    assert!(live["looking_at"].as_str().unwrap().contains("drafted"), "{live}");
+    let e = err(&app, &reader(), "app_data", json!({ "sql": "SELECT count(*) AS n FROM notes" }));
+    assert!(e.contains("drafted: true") && e.contains("001.sql"), "{e}");
+    // As it will be once published: the table is there, and reading it writes nothing anywhere.
+    let drafted = ok(&app, &reader(), "app_data", json!({ "drafted": true }));
+    assert_eq!(drafted["tables"][0]["table"], "notes", "{drafted}");
+    assert_eq!(ok(&app, &reader(), "app_data", json!({ "sql": "SELECT count(*) AS n FROM notes", "drafted": true })), json!([{ "n": 0 }]));
+    assert_eq!(ok(&app, &reader(), "app_data", json!({}))["tables"], json!([]), "the live data is as it was");
+    // Once published there is nothing waiting, and nothing more to say.
+    publish_all(&app);
+    let after = ok(&app, &reader(), "app_data", json!({}));
+    assert_eq!(after["tables"][0]["table"], "notes");
+    assert!(after.get("waiting_migrations").is_none() && after.get("looking_at").is_none(), "{after}");
+}
+
+// ---- live updates in the admin's preview ----
+
+/// The preview's own address for the builder's session: `/_hc/preview/<token>`.
+async fn preview_of(app: &cms_harness::Shared) -> String {
+    let s = admin_session(app, "builder").await;
+    let (_, _, page) = get_with(app, "/admin", Some(&s.0)).await;
+    let at = page.find("/_hc/preview/").expect("the admin frames the preview");
+    page[at..at + "/_hc/preview/".len() + 32].to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn in_the_preview_a_drafted_stream_and_socket_carry_what_the_previews_own_requests_signal() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let app = app();
+    // Nothing of this back end is published: it is all drafts.
+    notes_back_end(&app);
+    let base = preview_of(&app).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(cms_harness::serve::serve(listener, cms_harness::api::router(app.clone()), None, std::future::pending()));
+
+    // The page's EventSource, as the preview's script sends it: under the preview, from a frame with no origin.
+    let stream = |at: String| {
+        let app = app.clone();
+        async move {
+            let req = Request::get(at).header(header::ACCEPT, "text/event-stream").header(header::ORIGIN, "null").body(axum::body::Body::empty()).unwrap();
+            cms_harness::api::router(app).oneshot(req).await.unwrap()
+        }
+    };
+    let opened = stream(format!("{base}/api/events")).await;
+    assert_eq!(opened.status(), StatusCode::OK);
+    assert_eq!(opened.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "*", "a sandboxed frame may read it");
+    assert!(opened.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap().starts_with("text/event-stream"));
+    let mut events = opened.into_body();
+    // And its WebSocket: no origin to name, the preview's token in the address lets it in.
+    let socket = |at: String, origin: Option<&'static str>| async move {
+        let mut req = at.into_client_request().unwrap();
+        if let Some(o) = origin {
+            req.headers_mut().insert(header::ORIGIN, o.parse().unwrap());
+        }
+        tokio_tungstenite::connect_async(req).await.map(|(ws, _)| ws).map_err(|e| e.to_string())
+    };
+    let mut ws = socket(format!("ws://127.0.0.1:{port}{base}/ws"), Some("null")).await.unwrap();
+    let mut other = socket(format!("ws://127.0.0.1:{port}{base}/ws"), Some("null")).await.unwrap();
+    // A visitor's connections, at the site's own addresses: the drafts are not there for them.
+    assert!(connect(port, None, None).await.is_err(), "the socket is not published");
+    assert_eq!(stream("/api/events".into()).await.status(), StatusCode::NOT_FOUND);
+
+    // The page makes a note in the preview (a trial: nothing is kept), and its stream hears of it.
+    let made = cms_harness::api::router(app.clone())
+        .oneshot(Request::post(format!("{base}/api/notes")).header(header::CONTENT_TYPE, "application/json").body(axum::body::Body::from(r#"{"title": "seen live"}"#)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(made.status(), StatusCode::CREATED);
+    assert_eq!(made.headers().get(header::ACCESS_CONTROL_EXPOSE_HEADERS).unwrap(), "*", "the page reads the answer's headers (Location) as it would live");
+    let event = tokio::time::timeout(std::time::Duration::from_secs(2), next_event(&mut events)).await.expect("the preview's stream hears the preview's trial").unwrap();
+    assert!(event.contains("event: note") && event.contains("\"id\""), "{event}");
+    assert_eq!(ok(&app, &reader(), "app_data", json!({}))["tables"], json!([]), "nothing was written for it");
+
+    // A message on the socket runs the drafted function: its answer to the sender, its signal to every preview socket.
+    say(&mut ws, r#"{"text": "hello"}"#).await;
+    let mut got = [heard(&mut ws).await, heard(&mut ws).await];
+    got.sort();
+    assert_eq!(got, [Some(r#"{"echo":"hello"}"#.to_string()), Some(r#"{"text":"hello"}"#.to_string())], "the answer and the signal");
+    assert_eq!(heard(&mut other).await, Some(r#"{"text":"hello"}"#.to_string()));
+
+    // What the assistant tries on its own (run_function) is no page's doing: the preview hears nothing of it.
+    ok(&app, &reader(), "run_function", json!({ "path": "/ws", "method": "MESSAGE", "body": { "text": "from a tool" } }));
+    assert_eq!(heard(&mut other).await, None);
+    // Without a preview's token there is no such address.
+    assert!(socket(format!("ws://127.0.0.1:{port}/_hc/preview/{}/ws", "0".repeat(32)), Some("null")).await.is_err());
+
+    // Published, the live site's own connections hear kept runs, and not the preview's trials.
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/interface.md", "content": "POST /api/login\nPOST /api/notes\nGET /api/notes/:id\nDELETE /api/notes/:id\nPOST /api/upload\n/api/events：笔记的事件\n/ws：聊天\n", "note": "t" }));
+    publish_all(&app);
+    let mut visitor = connect(port, None, None).await.unwrap();
+    say(&mut ws, r#"{"text": "in the preview"}"#).await;
+    assert_eq!(heard(&mut visitor).await, None, "a preview's trial reaches no visitor");
+    say(&mut visitor, r#"{"text": "for real"}"#).await;
+    let mut real = [heard(&mut visitor).await, heard(&mut visitor).await];
+    real.sort();
+    assert_eq!(real[1], Some(r#"{"text":"for real"}"#.to_string()));
+    while let Some(t) = heard(&mut other).await {
+        assert!(!t.contains("for real"), "a kept run's signal is not the preview's: {t}");
+    }
+}

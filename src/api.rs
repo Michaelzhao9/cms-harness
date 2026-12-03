@@ -879,7 +879,7 @@ async fn mcp(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Resp
                 "protocolVersion": version,
                 "capabilities": { "tools": {} },
                 "serverInfo": info,
-                "instructions": "这是一个内容后台的工具。所有修改先存为草稿，发布需要带 publish 权限的密钥。"
+                "instructions": "这是一个让 AI 搭系统、改系统的后台（网站、前端的后端、数据、会员）。所有修改先存为草稿，发布需要带 publish 权限的密钥。开始做事之前先调用 get_guide 读一遍这里的做事说明：怎么接进一个现成的前端、照着它长出后端、怎么试、怎么发布。"
             }))
         }
         "server/discover" => {

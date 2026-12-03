@@ -135,6 +135,21 @@ pub async fn rehearse_as(sys: Arc<System>, call: Call, member: i64) -> Said {
     .unwrap_or_else(|e| said(500, &format!("服务器内部错误：{e}")))
 }
 
+/// A call from the frame of an admin's preview that is no request of its own (a message on a socket opened
+/// there): the drafted function as a trial that keeps nothing, for whom the call already names.
+pub async fn run_frame(sys: Arc<System>, call: Call) -> Said {
+    tokio::task::spawn_blocking(move || {
+        let conn = sys.conn();
+        let asked = call.path.clone();
+        match respond_as(&sys, &conn, Mode::Preview, call, &asked, None) {
+            Ran::Answered(answer, _) => answer,
+            Ran::Writes | Ran::Fetches => said(500, func::FAILED),
+        }
+    })
+    .await
+    .unwrap_or_else(|e| said(500, &format!("服务器内部错误：{e}")))
+}
+
 /// A live call, run: on a reader when it only reads, at the writer when it writes.
 pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
     let failed = |e: tokio::task::JoinError| said(500, &format!("服务器内部错误：{e}"));
