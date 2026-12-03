@@ -274,3 +274,30 @@ async fn a_page_that_reads_no_query_is_kept_once_for_every_query() {
     let (state, html) = fetch(&app, "/?utm_source=three").await;
     assert!(state == "miss" && html.contains("changed"), "{state}");
 }
+
+/// Visitors who ask for one address at once wait for the one who draws it (`Cache::flight`): each still gets its
+/// own answer when the page reads the query, and the page as a publish left it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn visitors_asking_at_once_each_get_their_own_answer() {
+    let app = pooled_app();
+    // So many at once from one address would be asked to prove they are people.
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    write(&app, "index.html", "home v1");
+    write(&app, "each.html", "a={{ request.query.a }};");
+    publish_all(&app);
+    for version in ["v1", "v2"] {
+        if version == "v2" {
+            write(&app, "index.html", "home v2");
+            publish_all(&app);
+        }
+        let asks = (0..32).map(|i| {
+            let app = app.clone();
+            tokio::spawn(async move { (i, fetch(&app, &if i % 2 == 0 { format!("/each?a={i}") } else { "/".into() }).await.1) })
+        });
+        for done in futures_util::future::join_all(asks).await {
+            let (i, page) = done.unwrap();
+            let want = if i % 2 == 0 { format!("a={i};") } else { format!("home {version}") };
+            assert!(page.contains(&want), "{i}: {page}");
+        }
+    }
+}

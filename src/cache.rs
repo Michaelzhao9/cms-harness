@@ -225,6 +225,20 @@ pub struct Cache {
     counters: Recent<Arc<HashMap<String, i64>>>,
     /// How many times this server's writer has let go (`wrote`).
     writes: AtomicU64,
+    /// Addresses a visitor's page is being drawn for just now, each with who waits for it (`flight`).
+    flights: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+}
+
+/// The drawing of a page for visitors under way (`Cache::flight`): when it ends, whoever waits for it looks again.
+pub struct Flight<'a>(&'a Cache, String);
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        let waiting = self.0.flights.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+        if let Some(waiting) = waiting {
+            waiting.notify_waiters();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -333,6 +347,30 @@ impl Cache {
     /// The bytes held: every page's key, headers and body.
     pub fn bytes(&self) -> usize {
         self.pages.lock().unwrap_or_else(|e| e.into_inner()).bytes
+    }
+
+    /// One visitor draws a page nothing is kept for: the first to ask for `key` (an address without its query)
+    /// gets the `Flight` and draws it; whoever asks meanwhile waits here for that, without a thread or a
+    /// connection, and gets `None` once it is done, to look in the cache again. So a write to what a busy page
+    /// shows has it drawn once, not once for every visitor who comes before it is kept again.
+    pub async fn flight(&self, key: &str) -> Option<Flight<'_>> {
+        let waiting;
+        let done = {
+            let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+            match flights.get(key) {
+                Some(w) => waiting = w.clone(),
+                None => {
+                    flights.insert(key.to_string(), Arc::default());
+                    return Some(Flight(self, key.to_string()));
+                }
+            }
+            // Listening before the lock is let go: the end of the drawing cannot slip in between.
+            let mut done = Box::pin(waiting.notified());
+            done.as_mut().enable();
+            done
+        };
+        done.await;
+        None
     }
 
     /// Forgets everything (after a restore swaps the database under it).

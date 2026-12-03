@@ -77,12 +77,21 @@ async fn shown(app: Shared, req: Request) -> Response {
     // is looked up first, which takes a reader.)
     // The system the page is of, as the front door decided (`super::Sys`).
     let sys = super::Sys::of(&app, req.extensions());
-    let hit = member_token.is_none().then(|| {
+    let keys = member_token.is_none().then(|| {
         let vary = crate::pages::vary(&sys, &framers, &accept_language);
-        let bare = || cache_key(lang, &host, &path, &[], &vary);
-        kept_for(&cache_key(lang, &host, &path, &query, &vary), bare, !query.is_empty(), |k| sys.cache.peek(k))
+        (cache_key(lang, &host, &path, &query, &vary), cache_key(lang, &host, &path, &[], &vary))
     });
-    let hit = hit.flatten();
+    let look = || keys.as_ref().and_then(|(key, bare)| kept_for(key, || bare.clone(), !query.is_empty(), |k| sys.cache.peek(k)));
+    let mut hit = look();
+    // Not kept: drawn by this request, or, when another is drawing it just now, looked for again once that is done.
+    let held = sys.clone();
+    let mut drawing = None;
+    if let (None, Some((_, bare))) = (&hit, &keys) {
+        match held.cache.flight(bare).await {
+            Some(flight) => drawing = Some(flight),
+            None => hit = look(),
+        }
+    }
     let resp = match hit {
         Some(hit) => kept(hit, if_none_match.as_deref()),
         None => {
@@ -101,7 +110,9 @@ async fn shown(app: Shared, req: Request) -> Response {
                     host, accept_language, site: Default::default() };
                 v.respond()
             });
-            read.await.unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("服务器内部错误：{e}")).into_response())
+            let resp = read.await.unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("服务器内部错误：{e}")).into_response());
+            drop(drawing);
+            resp
         }
     };
     // The Chinese / EN switch: remember the pick for the next pages.
