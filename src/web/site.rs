@@ -86,8 +86,8 @@ async fn shown(app: Shared, req: Request) -> Response {
     // Not kept: drawn by this request, or, when another is drawing it just now, looked for again once that is done.
     let held = sys.clone();
     let mut drawing = None;
-    if let (None, Some((_, bare))) = (&hit, &keys) {
-        match held.cache.flight(bare).await {
+    if let (None, Some((key, _))) = (&hit, &keys) {
+        match held.cache.flight(key).await {
             Some(flight) => drawing = Some(flight),
             None => hit = look(),
         }

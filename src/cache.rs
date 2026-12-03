@@ -116,12 +116,21 @@ thread_local! {
 /// made then is thrown away): the caller runs it again where waiting is allowed. So the async threads answer the
 /// common request themselves and hand on only what needs the database.
 pub fn at_once<T>(f: impl FnOnce() -> T) -> Option<T> {
-    let outer = AT_ONCE.replace(Some(false));
-    let out = f();
-    let waited = AT_ONCE.replace(outer) == Some(true);
-    if waited && outer.is_some() {
-        AT_ONCE.set(Some(true));
+    /// Puts back the mode around this one, even when `f` panics (the thread goes on to other requests), and tells
+    /// the one around it that this one waited.
+    struct Outer(Option<bool>);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            let waited = AT_ONCE.replace(self.0) == Some(true);
+            if waited && self.0.is_some() {
+                AT_ONCE.set(Some(true));
+            }
+        }
     }
+    let outer = Outer(AT_ONCE.replace(Some(false)));
+    let out = f();
+    let waited = AT_ONCE.get() == Some(true);
+    drop(outer);
     (!waited).then_some(out)
 }
 
@@ -349,8 +358,7 @@ impl Cache {
         self.pages.lock().unwrap_or_else(|e| e.into_inner()).bytes
     }
 
-    /// One visitor draws a page nothing is kept for: the first to ask for `key` (an address without its query)
-    /// gets the `Flight` and draws it; whoever asks meanwhile waits here for that, without a thread or a
+    /// One visitor draws a page nothing is kept for: the first to ask for `key` gets the `Flight` and draws it; whoever asks meanwhile waits here for that, without a thread or a
     /// connection, and gets `None` once it is done, to look in the cache again. So a write to what a busy page
     /// shows has it drawn once, not once for every visitor who comes before it is kept again.
     pub async fn flight(&self, key: &str) -> Option<Flight<'_>> {
