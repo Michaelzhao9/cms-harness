@@ -211,14 +211,12 @@ pub fn follow_title(conn: &Connection, def: &CollectionDef, id: i64, was: &Value
     assign(conn, def, id, now).map(Some)
 }
 
-/// `assign` for new records written together (`ids`, with their `docs`), in a few statements however many they
-/// are. The first record of a base gets what `assign` would give it; the others of that base the free names after
-/// it, in order, which is what each would get were the ones before it written, while the names taken before are
-/// all in a row.
-pub fn assign_new(conn: &Connection, def: &CollectionDef, ids: &[i64], docs: &[Value]) -> Result<(), String> {
-    if let ([id], [doc]) = (ids, docs) {
-        return assign(conn, def, *id, doc).map(drop);
-    }
+/// The slugs `assign` would give records about to be written together (`ids`, the numbers they will have, with their
+/// `docs`), in a few statements however many they are, so each is written with its row and not by a second
+/// statement. The first record of a base gets what `assign` would give it; the others of that base the free names
+/// after it, in order, which is what each would get were the ones before it written, while the names taken before
+/// are all in a row.
+pub fn slugs_for_new(conn: &Connection, def: &CollectionDef, ids: &[i64], docs: &[Value]) -> Result<Vec<String>, String> {
     let bases: Vec<String> = ids.iter().zip(docs).map(|(id, doc)| base(def, *id, doc)).collect();
     let mut distinct: Vec<&str> = bases.iter().map(String::as_str).collect();
     distinct.sort_unstable();
@@ -244,16 +242,15 @@ pub fn assign_new(conn: &Connection, def: &CollectionDef, ids: &[i64], docs: &[V
             }
         }
     }
-    let (mut cases, mut values, mut used) = (String::new(), vec![], HashMap::<&str, usize>::new());
-    for (id, b) in ids.iter().zip(&bases) {
-        let i = used.entry(b).or_default();
-        cases.push_str(&format!(" WHEN ?{} THEN ?{}", values.len() + 1, values.len() + 2));
-        values.extend([crate::db::Value::Integer(*id), crate::db::Value::Text(names[b.as_str()].0[*i].clone())]);
-        *i += 1;
-    }
-    let list = (0..ids.len()).map(|i| format!("?{}", 2 * i + 1)).collect::<Vec<_>>().join(", ");
-    conn.execute(&format!("UPDATE records SET slug = CASE id{cases} END WHERE id IN ({list})"), values).map_err(|e| format!("保存网址名失败：{e}"))?;
-    Ok(())
+    let mut used = HashMap::<&str, usize>::new();
+    Ok(bases
+        .iter()
+        .map(|b| {
+            let i = used.entry(b).or_default();
+            *i += 1;
+            names[b.as_str()].0[*i - 1].clone()
+        })
+        .collect())
 }
 
 /// Changes a record's slug: at once while the record has never been live, else as a draft until it is published.

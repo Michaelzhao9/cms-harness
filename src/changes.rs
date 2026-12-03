@@ -414,21 +414,28 @@ pub fn held_live(conn: &Connection, def: &CollectionDef, f: &crate::schema::Fiel
             return Err(format!("{what}“{name}”不合法，无法检查唯一性。"));
         }
     }
-    let given: Vec<crate::db::Value> = values.iter().flatten().cloned().collect();
-    if given.is_empty() {
-        return Ok(vec![false; values.len()]);
-    }
     let on = crate::query::field("published", &f.name);
-    let mut k = 0;
-    let mut column = |v: &Option<_>| match v {
-        None => "0".to_string(),
-        Some(_) => {
-            k += 1;
-            format!("EXISTS(SELECT 1 FROM records WHERE collection = '{}' AND {on} = ?{k})", def.name)
+    let mut out = Vec::with_capacity(values.len());
+    // A result has at most 2,000 columns.
+    for values in values.chunks(1000) {
+        let given: Vec<crate::db::Value> = values.iter().flatten().cloned().collect();
+        if given.is_empty() {
+            out.extend(vec![false; values.len()]);
+            continue;
         }
-    };
-    let sql = format!("SELECT {}", values.iter().map(&mut column).collect::<Vec<_>>().join(", "));
-    conn.query_row(&sql, given, |r| (0..values.len()).map(|i| r.get(i)).collect()).map_err(|e| format!("检查字段“{}”是否唯一失败：{e}", f.name))
+        let mut k = 0;
+        let mut column = |v: &Option<_>| match v {
+            None => "0".to_string(),
+            Some(_) => {
+                k += 1;
+                format!("EXISTS(SELECT 1 FROM records WHERE collection = '{}' AND {on} = ?{k})", def.name)
+            }
+        };
+        let sql = format!("SELECT {}", values.iter().map(&mut column).collect::<Vec<_>>().join(", "));
+        let held: Vec<bool> = conn.query_row(&sql, given, |r| (0..values.len()).map(|i| r.get(i)).collect()).map_err(|e| format!("检查字段“{}”是否唯一失败：{e}", f.name))?;
+        out.extend(held);
+    }
+    Ok(out)
 }
 
 /// Rewrites a collection's record drafts from its draft definition back to its live one, so the draft

@@ -210,11 +210,9 @@ pub(crate) fn history(conn: &Connection, def: &CollectionDef, actor: &str, id: i
         return Ok(());
     }
     let release: i64 = conn.query_row("INSERT INTO releases(actor, note) VALUES (?1, ?2) RETURNING id", params![actor, note], |r| r.get(0)).map_err(db)?;
-    conn.execute(
-        "INSERT INTO versions(release_id, target, doc, prev, actor, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![release, format!("record:{id}"), doc, prev, actor, note],
-    )
-    .map_err(db)?;
+    conn.prepare("INSERT INTO versions(release_id, target, doc, prev, actor, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
+        .and_then(|mut s| s.execute(params![release, format!("record:{id}"), doc, prev, actor, note]))
+        .map_err(db)?;
     Ok(())
 }
 
@@ -261,9 +259,9 @@ pub fn check_new(conn: &Connection, def: &CollectionDef, docs: &[Value]) -> Resu
 }
 
 /// New live records of `def`, checked (`check_new`) and as they will be stored (`docs`), owned by `owner`, written
-/// together: a statement for the records, one or two for their slugs, one for the members' files they hold and,
-/// unless the collection keeps no history, two for a line of history each under `actor`. Their ids, in the order
-/// of `docs`.
+/// together: a few statements the connection keeps for the records, slugs and all, one for the members' files they
+/// hold and, unless the collection keeps no history, a few for a line of history each under `actor`. Their ids, in
+/// the order of `docs`.
 /// `submitted`: someone on the site added them (the admin's "N new" counts these), not the environment's own work.
 #[allow(clippy::too_many_arguments)]
 pub fn insert_live(conn: &Connection, def: &CollectionDef, docs: &[Value], owner: Option<i64>, submitted: bool, actor: &str, note: &str) -> Result<Vec<i64>, String> {
@@ -271,32 +269,60 @@ pub fn insert_live(conn: &Connection, def: &CollectionDef, docs: &[Value], owner
     if docs.is_empty() {
         return Ok(vec![]);
     }
+    // The numbers they and their history will get, known before they are written so that the slugs (which may be
+    // made from them) go in with the records and the history needs nothing handed back: the next ones each table
+    // gives, as nothing else writes in between (a write holds the database's one write lock).
+    let (first, release): (i64, i64) = conn
+        .query_row(
+            "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), 0), coalesce((SELECT max(id) FROM records), 0)) + 1, \
+             coalesce((SELECT max(id) FROM releases), 0) + 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(db)?;
+    let ids: Vec<i64> = (first..).take(docs.len()).collect();
+    let slugs = crate::routes::slugs_for_new(conn, def, &ids, docs)?;
     let texts: Vec<String> = docs.iter().map(Value::to_string).collect();
     let at = if submitted { "datetime('now')" } else { "NULL" };
-    let rows = (0..docs.len()).map(|i| format!("(?1, ?{}, ?2, {at})", i + 3)).collect::<Vec<_>>().join(", ");
-    let mut values = params![def.name, owner];
-    values.extend(texts.iter().cloned().map(Sql::Text));
-    let ids = returned(conn, &format!("INSERT INTO records(collection, published, owner, submitted_at) VALUES {rows} RETURNING id"), values)?;
-    crate::routes::assign_new(conn, def, &ids, docs)?;
+    let rows = ids.iter().zip(&texts).zip(slugs).flat_map(|((id, text), slug)| [Sql::Integer(*id), Sql::Text(text.clone()), Sql::Text(slug)]);
+    let head = "INSERT INTO records(id, published, slug, collection, owner, submitted_at)";
+    insert_rows(conn, head, &format!("(#, #, #, ?1, ?2, {at})"), params![def.name, owner], 3, rows.collect()).map_err(db)?;
     crate::media::note_new_uses(conn, &ids, &texts)?;
     if def.keeps_history() {
-        let releases = returned(conn, &format!("INSERT INTO releases(actor, note) VALUES {} RETURNING id", vec!["(?1, ?2)"; docs.len()].join(", ")), params![actor, note])?;
-        let rows = (0..docs.len()).map(|i| format!("(?{}, ?{}, ?{}, NULL, ?1, ?2)", 3 * i + 3, 3 * i + 4, 3 * i + 5)).collect::<Vec<_>>().join(", ");
-        let mut values = params![actor, note];
-        for ((release, id), text) in releases.iter().zip(&ids).zip(texts) {
-            values.extend([Sql::Integer(*release), Sql::Text(format!("record:{id}")), Sql::Text(text)]);
-        }
-        conn.execute(&format!("INSERT INTO versions(release_id, target, doc, prev, actor, note) VALUES {rows}"), values).map_err(db)?;
+        let releases: Vec<Sql> = (release..).take(docs.len()).map(Sql::Integer).collect();
+        insert_rows(conn, "INSERT INTO releases(id, actor, note)", "(#, ?1, ?2)", params![actor, note], 1, releases).map_err(db)?;
+        let versions = ids.iter().zip(texts).enumerate().flat_map(|(i, (id, text))| [Sql::Integer(release + i as i64), Sql::Text(format!("record:{id}")), Sql::Text(text)]);
+        insert_rows(conn, "INSERT INTO versions(release_id, target, doc, prev, actor, note)", "(#, #, #, NULL, ?1, ?2)", params![actor, note], 3, versions.collect()).map_err(db)?;
     }
     Ok(ids)
 }
 
-/// The ids an `INSERT … RETURNING id` of many rows gave, in the order of its rows: both engines number the rows in
-/// that order, and hand them back in an order of their own.
-fn returned(conn: &Connection, sql: &str, values: Vec<crate::db::Value>) -> Result<Vec<i64>, String> {
-    let mut ids: Vec<i64> = conn.prepare(sql).and_then(|mut s| s.query_map(values, |r| r.get(0))?.collect()).map_err(db)?;
-    ids.sort_unstable();
-    Ok(ids)
+/// `head VALUES row, row, …` for many rows, in a few statements the connection keeps: pieces of 256 rows, then
+/// 128, 64, … 1, so however many rows come there are few texts to read. In `row`, `?1`… are `shared`, and each `#`
+/// is the row's next one of `values`, `width` a row. One statement each, not one a row: a statement that changes
+/// the search index makes it write out what it holds first.
+fn insert_rows(conn: &Connection, head: &str, row: &str, shared: Vec<crate::db::Value>, width: usize, values: Vec<crate::db::Value>) -> crate::db::Result<()> {
+    let mut values = values.into_iter();
+    let mut left = values.len() / width;
+    while left > 0 {
+        let n = if left >= 256 { 256 } else { 1 << left.ilog2() };
+        let mut k = shared.len();
+        let mut one = || {
+            let mut out = String::new();
+            for (i, part) in row.split('#').enumerate() {
+                if i > 0 {
+                    k += 1;
+                    out.push_str(&format!("?{k}"));
+                }
+                out.push_str(part);
+            }
+            out
+        };
+        let sql = format!("{head} VALUES {}", (0..n).map(|_| one()).collect::<Vec<_>>().join(", "));
+        conn.prepare(&sql)?.execute(shared.iter().cloned().chain(values.by_ref().take(n * width)).collect::<Vec<_>>())?;
+        left -= n;
+    }
+    Ok(())
 }
 
 /// Why a change from the site was turned away.
