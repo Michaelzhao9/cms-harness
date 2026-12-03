@@ -37,8 +37,13 @@ fn runs(app: &cms_harness::Shared, times: usize, mut f: impl FnMut(&cms_harness:
     start.elapsed().as_secs_f64() * 1e6 / times as f64
 }
 
-/// One data call: inside a savepoint of its own, as the bridge makes one.
+/// One data call: inside a savepoint of its own, as the bridge at `fdaec04` makes one. With `HC_BENCH_CALLS=bare`,
+/// without one, as a bridge that keeps no savepoint per call would.
 fn call<T>(conn: &cms_harness::db::Connection, f: impl FnOnce() -> T) -> T {
+    static BARE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("HC_BENCH_CALLS").is_ok_and(|v| v == "bare"));
+    if *BARE {
+        return f();
+    }
     let one = conn.savepoint("hc_fn_call").unwrap();
     let out = f();
     one.release().unwrap();
