@@ -389,15 +389,39 @@ fn allowed(text: &str) -> Result<(), String> {
     if escaped_name(&lower) {
         return Err("sql 里的名字不能写成 U&\"…\"（Unicode 转义）：直接写表名和列名。".into());
     }
-    // A setting would stay on the connection for the runs after this one; sql given as text is not read here.
-    // ponytail: the functions found that do either; one an extension adds is the database user's rights to stop.
-    if lower.contains("set_config") {
-        return Err("sql 不能改连接的设置（set_config）：它会留给之后用这条连接的运行。".into());
+    match refused_call(&lower) {
+        Some("set_config") => Err("sql 不能改连接的设置（set_config）：它会留给之后用这条连接的运行。".into()),
+        Some(_) => Err("sql 不能把一段文字当成 sql 来运行（query_to_xml、ts_stat 这类）：直接写出要查的语句。".into()),
+        None => Ok(()),
     }
-    if ["_to_xml", "ts_stat"].iter().any(|w| lower.contains(w)) {
-        return Err("sql 不能把一段文字当成 sql 来运行（query_to_xml、ts_stat 这类）：直接写出要查的语句。".into());
+}
+
+/// The function `lower` calls that a script may not: `set_config` (the setting would stay on the connection for the
+/// runs after this one), or one that runs sql given as text (`query_to_xml` and its kin, `ts_stat`). A call is the
+/// name as a word of its own, whatever stands before it (a schema, a quote), then `(`, past quotes and spaces: the
+/// same letters inside another name (`asset_config`, `tickets_status`) are not one.
+// ponytail: the functions found that do either; one an extension adds is the database user's rights to stop.
+fn refused_call(lower: &str) -> Option<&str> {
+    let b = lower.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    let mut i = 0;
+    while i < b.len() {
+        if !word(b[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && word(b[i]) {
+            i += 1;
+        }
+        let name = &lower[start..i];
+        let next = b[i..].iter().find(|c| !(c.is_ascii_whitespace() || **c == b'"' || **c == b'`'));
+        let text = ["query", "table", "schema", "database", "cursor"].iter().any(|of| name.strip_prefix(of).is_some_and(|r| r.starts_with("_to_xml")));
+        if next == Some(&b'(') && (name == "set_config" || name == "ts_stat" || text) {
+            return Some(name);
+        }
     }
-    Ok(())
+    None
 }
 
 /// Postgres reads `U&"\005Fhc_commits"` as `_hc_commits`: a name in escapes would pass the look for `_hc_`.
@@ -1872,6 +1896,18 @@ mod tests {
         assert!(allowed("select set_config('search_path', 'x', false)").is_err());
         assert!(allowed("select query_to_xml('select 1', true, false, '')").is_err());
         assert!(allowed("select * from ts_stat('select 1')").is_err());
+        // F4: calls, not letters inside a name.
+        for named in ["select * from asset_config", "select * from tickets_status where id = 1", "select data_to_xml_done from t", "select reset_config(1)"] {
+            assert!(allowed(named).is_ok(), "{named}");
+        }
+        for call in [
+            "select pg_catalog.set_config ('a', 'b', false)",
+            "select \"set_config\"('a', 'b', false)",
+            "select table_to_xmlschema('t', true, false, '')",
+            "select * from pg_catalog.ts_stat ('select 1')",
+        ] {
+            assert!(allowed(call).is_err(), "{call}");
+        }
         assert!(allowed("select my_hc_count from t").is_ok());
         assert!(allowed(r#"SELECT * FROM U&"\005Fhc_commits""#).is_err());
         assert!(allowed(r#"delete from u&"\005fhc_history""#).is_err());

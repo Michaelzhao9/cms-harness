@@ -383,3 +383,18 @@ async fn a_look_out_of_time_does_not_give_up_on_the_runs_it_did_not_ask() {
         assert_eq!(state(&ids[3]), "kept", "{}", kind.name);
     }
 }
+
+/// F4 (after E16). The functions a script's sql may not call are refused as calls, not as letters inside a name: a
+/// table `asset_config` or `tickets_status`, a column `data_to_xml_done`, are read on every kind of database.
+#[test]
+fn names_that_hold_a_refused_function_s_letters_are_read() {
+    let _one = ONE.blocking_lock();
+    std::env::remove_var("HC_SYSTEM_DB_SITE");
+    let app = pooled_app();
+    let b = builder();
+    let tables = "CREATE TABLE asset_config(id INTEGER PRIMARY KEY, data_to_xml_done INTEGER); CREATE TABLE tickets_status(id INTEGER PRIMARY KEY)";
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/001-t.sql", "content": tables, "note": "t" }));
+    publish_all(&app);
+    let read = ok(&app, &b, "app_data", json!({ "sql": "SELECT a.data_to_xml_done FROM asset_config a JOIN tickets_status t ON t.id = a.id" }));
+    assert!(read.is_object() || read.is_array(), "{read}");
+}
