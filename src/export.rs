@@ -1061,7 +1061,7 @@ fn shape(conn: &crate::db::Connection, name: &str, title: Option<String>, ends: 
         }
     }
     // A routine names the admin it works for (`by`, an email): nothing of the back office's accounts goes out.
-    for r in out["routines"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+    for r in out.get_mut("routines").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
         r.remove("by");
     }
     let notes: Option<String> = conn.query_row("SELECT published FROM notes WHERE id = 1", [], |r| r.get(0)).ok().flatten();

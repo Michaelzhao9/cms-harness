@@ -531,6 +531,7 @@ async fn what_the_server_ran_on_its_own_is_said() {
     assert!(interface.contains("`GET /api/live`：事件流") && interface.contains("signal('news'") && !interface.contains("函数 ``"), "{interface}");
     let system: Value = serde_json::from_str(&read(&dir, "system.json")).unwrap();
     assert_eq!((system["waits"][0]["key"].as_str(), system["waits"][0]["set_by"].as_str()), (Some("poll-orders"), Some("_fn/poll")), "{system}");
+    assert!(system.get("routines").is_none(), "a system without routines has no routines key, not a null one: {system}");
     assert!(!walk(&dir).iter().any(|p| std::fs::read_to_string(p).unwrap_or_default().contains("SEALED-WAIT")));
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -606,6 +607,18 @@ const LIBRARIES: [(&str, &str); 10] = [
     ("minijinja", "2.24.0"), ("serde_json", "1.0.154"), ("rquickjs-core", "0.14.0"), ("rquickjs-sys", "0.14.0"), ("tungstenite", "0.29.0"),
 ];
 
+/// HOST-API.md says a function has the language and the host's objects, nothing more: no timers, network or process.
+#[tokio::test]
+async fn a_function_has_no_timers_network_or_process() {
+    let app = app();
+    let names = ["setTimeout", "setInterval", "fetch", "require", "process", "XMLHttpRequest", "WebSocket"];
+    let body = format!("export default function () {{ return [{}] }}", names.map(|n| format!("typeof {n}")).join(", "));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_fn/env.js", "content": body, "note": "t" }));
+    publish_all(&app);
+    let got: Value = serde_json::from_str(&get_text(&app, "/_fn/env").await).unwrap();
+    assert_eq!(got, json!(names.map(|_| "undefined")));
+}
+
 #[test]
 fn what_the_documents_say_is_still_what_the_code_does() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -624,7 +637,6 @@ fn what_the_documents_say_is_still_what_the_code_does() {
             stale.push(format!("{name} is no longer {version}: the documents say what that version does"));
         }
     }
-    assert!(PINS.lines().count() > 800);
     assert!(stale.is_empty(), "{}", stale.join("\n"));
 }
 

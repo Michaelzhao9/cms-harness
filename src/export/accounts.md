@@ -178,7 +178,7 @@ harness 没有自助的“忘记密码”，也没有发邮件重设的地址。
 - 不用 cookie 的客户端带 `Authorization: Bearer <令牌>`（以 `hc_` 开头的不算）。
 - 请求里有好几个 `hc_member` 时，用第一个。
 
-cookie 带 `HttpOnly`，系统自己的函数也看不到它（以 `hc_` 开头的 cookie 不给函数看），所以新后端可以给它换个名字；要保持不变的是前端请求的地址和回答。
+以 `hc_` 开头的 cookie 不给系统自己的函数看；cookie 带 `HttpOnly`，按 cookie 的标准（RFC 6265）页面的脚本也读不到它。所以新后端可以给它换个名字；要保持不变的是前端请求的地址和回答。
 
 ### 认得的浏览器（`hc_member_device`）
 
