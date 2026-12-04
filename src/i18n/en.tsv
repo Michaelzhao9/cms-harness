@@ -2231,6 +2231,7 @@ AI 助理	AI assistant
 这个元素在几个页面共用的模板里：脚本在每一页画的东西不一样，它的样子只能按这一页改。请刷新预览再改。	This element is in a template several pages share: its script draws something different on each page, so its looks change for this page only. Reload the preview and change it again.
 这一页是原样包进来的：它的样子只能整页一起改（发布时写进它自己的文件），不能只改某个网址。	This page came in as it was: its looks change for the whole page (written into its own file at publish), not for one address alone.
 还在认这 {} 个页面：认完会自己记下来。	Still recognizing these {} pages: what is found is kept by itself once done.
+看认到哪了	See how far it has got
 认网站的时候程序出了错（已经拦住了）：这次没认出来，网站的文件一个字节也没动。	Something went wrong while recognizing the site (it was caught): nothing was recognized this time, and not one byte of the site's files changed.
 这次认网站停下了：又包进来一次，或者认得太久。	Recognizing the site stopped this time: it was wrapped again, or it took too long.
 没能开始认网站：{}	Could not start recognizing the site: {}

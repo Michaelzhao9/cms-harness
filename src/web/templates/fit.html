@@ -56,10 +56,11 @@
 {% for n in report.notes %}<p class="by">{{ n|t }}</p>
 {% endfor -%}
 </section>
-{% set seen = report.recognized %}{% if seen and (seen.error or seen.finished is defined or seen.families or seen.pictures.files or seen.forms) -%}
+{%- endif %}
+{% if seen and (seen.error or seen.finished is defined or seen.families or seen.pictures.files or seen.forms) -%}
 <section aria-labelledby="fit-seen">
 <h2 id="fit-seen">{{ "认出来的"|t }}</h2>
-{% if seen.finished is defined and not seen.finished %}<p class="by">{{ ("还在认这 " ~ seen.pages ~ " 个页面：认完会自己记下来。")|t }}</p>{% elif seen.error %}<p class="by">{{ seen.error|t }}</p>{% else -%}
+{% if seen.finished is defined and not seen.finished %}<p class="by">{{ ("还在认这 " ~ seen.pages ~ " 个页面：认完会自己记下来。")|t }} <a href="/admin/env/fit?end={{ (end.name or '')|urlencode }}">{{ "看认到哪了"|t }}</a></p>{% elif seen.error %}<p class="by">{{ seen.error|t }}</p>{% else -%}
 {% set roles = {"title": "标题", "picture": "图片", "body": "正文", "link": "链接", "date": "时间", "text": "文字", "category": "分类"} -%}
 <ul class="went">
 {% for f in seen.families -%}
@@ -75,7 +76,6 @@
 {% if seen.lens %}<p class="by">{{ "认出来的规则记在"|t }} <span class="mono">{{ seen.lens }}</span></p>{% elif seen.not_kept %}<p class="by">{{ seen.not_kept|t }}</p>{% endif %}
 {%- endif %}
 </section>
-{%- endif %}
 {%- endif %}
 
 </div>

@@ -131,7 +131,7 @@ fn the_admin_shows_what_the_generated_export_needs_or_a_known_difference() {
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
 
     let app = app();
-    ok(&app, &builder(), "wrap_project", json!({ "end": "", "zip_base64": zip_of(&files_under(&out.join("site"))), "replace": false, "note": "把现成的网站包进来" }));
+    recognized(&app, "", ok(&app, &builder(), "wrap_project", json!({ "end": "", "zip_base64": zip_of(&files_under(&out.join("site"))), "replace": false, "note": "把现成的网站包进来" })));
     let conn = app.conn();
     let seen = recognize::read_all(&conn, "").unwrap();
     let files = site::files_dir(&app.data_dir, cms_harness::systems::SITE);

@@ -27,7 +27,7 @@ fn zip_of(entries: &[(String, Vec<u8>)]) -> String {
 
 fn wrap_as(app: &Shared, who: &Actor, end: &str, files: &[(String, String)]) -> Result<Value, String> {
     let entries: Vec<(String, Vec<u8>)> = files.iter().map(|(p, s)| (p.clone(), s.clone().into_bytes())).collect();
-    cms_harness::tools::call(app, who, "wrap_project", json!({ "end": end, "zip_base64": zip_of(&entries), "note": "把现成的网站包进来" }))
+    cms_harness::tools::call(app, who, "wrap_project", json!({ "end": end, "zip_base64": zip_of(&entries), "note": "把现成的网站包进来" })).map(|w| recognized(app, end, w))
 }
 
 /// `work` on a thread with the stack a tool call has (tokio's blocking threads: 2 MiB), given `limit` to end in.

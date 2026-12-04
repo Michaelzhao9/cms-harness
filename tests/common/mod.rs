@@ -278,3 +278,15 @@ pub fn assert_only_admin_js(page: &str) {
     }
 }
 pub mod assistant;
+
+/// A wrap's answer as it reads once recognizing what came in has ended. On a busy machine the wrap's wait runs out
+/// first (`recognized.finished: false`) and the work goes on behind it: then `recognized` is what that work ended
+/// with (`recognize::last_run`), as the wrap would have given it.
+pub fn recognized(app: &Shared, end: &str, mut wrapped: serde_json::Value) -> serde_json::Value {
+    if wrapped["recognized"]["finished"] == false {
+        let sys = app.site();
+        cms_harness::recognize::settled(&sys, end);
+        wrapped["recognized"] = cms_harness::recognize::last_run(&sys, end);
+    }
+    wrapped
+}

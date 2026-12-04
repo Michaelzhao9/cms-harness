@@ -30,7 +30,7 @@ fn wrap_into(app: &Shared, end: &str, files: &[(String, String)]) -> Value {
         ok(app, &builder(), "set_end", json!({ "name": end, "title": end, "note": "建" }));
     }
     let entries: Vec<(String, Vec<u8>)> = files.iter().map(|(p, s)| (p.clone(), if p.ends_with(".png") || p.ends_with(".jpg") { PNG.to_vec() } else { s.clone().into_bytes() })).collect();
-    ok(app, &builder(), "wrap_project", json!({ "end": end, "zip_base64": zip_of(&entries), "replace": false, "note": "包进来" }))
+    recognized(app, end, ok(app, &builder(), "wrap_project", json!({ "end": end, "zip_base64": zip_of(&entries), "replace": false, "note": "包进来" })))
 }
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n....";
@@ -290,7 +290,8 @@ fn a_persons_corrections_follow_their_list_or_are_shown_when_it_is_gone() {
 }
 
 /// Finding 10: a lens over a megabyte (here 60 page types of 3,000 elements each) is no error: the lists,
-/// pictures and forms come back, and the answer says why the lens was not kept.
+/// pictures and forms come back, and the answer says why the lens was not kept; so does `read_recognized` after
+/// it (`last_run`), whether or not the wrap waited for it.
 #[test]
 fn a_lens_over_a_megabyte_still_gives_the_pictures_and_forms() {
     let word = |mut k: usize| {
@@ -315,26 +316,14 @@ fn a_lens_over_a_megabyte_still_gives_the_pictures_and_forms() {
     let wrapped = wrap_into(&app, "", &files);
     let found = &wrapped["recognized"];
     assert!(found["error"].is_null(), "{found}");
-    // On a busy machine the wrap's wait runs out first and the work goes on behind it: then what it found is read
-    // once it has ended, and the lens, never kept, is not there.
-    if found["finished"] == false {
-        let seen = loop {
-            let seen = ok(&app, &reader(), "read_recognized", json!({ "end": "", "rows": 1 }));
-            if seen["recognizing"] != true {
-                break seen;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        };
-        assert!(seen["last_error"].is_null(), "{}", seen["last_error"]);
-        assert_eq!(seen["pictures"].as_array().map(Vec::len), Some(1), "{}", seen["pictures"]);
-        assert_eq!(seen["forms"][0]["to"], "/ask.php", "{}", seen["forms"]);
-        assert!(cms_harness::site::file(&app.conn(), cms_harness::site::Mode::Preview, LENS).unwrap().is_none(), "a lens over 1 MB is not kept");
-        return;
-    }
     assert!(found["not_kept"].as_str().is_some_and(|s| s.contains("1 MB") || s.contains("1MB")), "{found}");
     assert_eq!(found["pictures"]["files"], 1, "{found}");
     assert_eq!(found["forms"][0]["to"], "/ask.php", "{found}");
     assert!(found["families"].as_array().is_some_and(|f| f.len() >= 60), "{}", found["families"].as_array().map_or(0, Vec::len));
+    // Whoever did not wait for the wrap reads it afterwards: the lens is not drafted, and why.
+    let seen = ok(&app, &reader(), "read_recognized", json!({ "rows": 1 }));
+    assert_eq!((&seen["recognizing"], &seen["last_run"]["not_kept"]), (&Value::Null, &found["not_kept"]), "{}", seen["last_run"]);
+    assert!(cms_harness::site::file(&app.conn(), cms_harness::site::Mode::Preview, LENS).unwrap().is_none(), "a lens over 1 MB is not kept");
 }
 
 /// The choice rule: a field is a fixed choice only when the site shows its values as a closed set, each value with

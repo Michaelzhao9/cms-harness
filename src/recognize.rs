@@ -1857,16 +1857,16 @@ impl Run {
 /// A database (by its folder) and a surface of it.
 type Key = (std::path::PathBuf, String);
 
-/// The recognitions under way, and the last one of each surface that ended in an error.
+/// The recognitions under way, and how the last one of each surface that went on behind a wrap ended (`last_run`).
 static RUNS: std::sync::Mutex<Vec<(Key, std::sync::Arc<Run>)>> = std::sync::Mutex::new(Vec::new());
 static ENDED: std::sync::Condvar = std::sync::Condvar::new();
-static FAILED: std::sync::Mutex<Vec<(Key, String)>> = std::sync::Mutex::new(Vec::new());
+static LAST: std::sync::Mutex<Vec<(Key, Value)>> = std::sync::Mutex::new(Vec::new());
 
 fn runs() -> std::sync::MutexGuard<'static, Vec<(Key, std::sync::Arc<Run>)>> {
     RUNS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A new run of `key`: the one before it, if still going, is told to stop, and its error is forgotten.
+/// A new run of `key`: the one before it, if still going, is told to stop, and how it ended is forgotten.
 fn begin(key: &Key) -> std::sync::Arc<Run> {
     let run = std::sync::Arc::new(Run { pages: Default::default(), started: std::time::Instant::now(), stop: Default::default() });
     let mut all = runs();
@@ -1875,7 +1875,7 @@ fn begin(key: &Key) -> std::sync::Arc<Run> {
     }
     all.retain(|(k, _)| k != key);
     all.push((key.clone(), run.clone()));
-    FAILED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, _)| k != key);
+    LAST.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, _)| k != key);
     run
 }
 
@@ -1907,8 +1907,15 @@ pub fn settled(sys: &crate::System, end: &str) {
 pub fn state(sys: &crate::System, end: &str) -> (Value, Value) {
     let key: Key = (sys.dir.clone(), end.to_string());
     let going = runs().iter().find(|(k, _)| *k == key).map_or(Value::Null, |(_, r)| json!({ "pages": r.pages.load(std::sync::atomic::Ordering::SeqCst), "seconds": r.started.elapsed().as_secs() }));
-    let error = FAILED.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|(k, _)| *k == key).map_or(Value::Null, |(_, e)| json!(e));
-    (going, error)
+    (going, last_run(sys, end)["error"].clone())
+}
+
+/// How the last recognizing of surface `end` of `sys` that went on behind a wrap ended, whether or not the wrap
+/// waited for it: what it found, as a wrap gives it (`not_kept` saying why the lens was not drafted), or
+/// `{"error": …}`; `Value::Null` while none has ended since the last one began.
+pub fn last_run(sys: &crate::System, end: &str) -> Value {
+    let key: Key = (sys.dir.clone(), end.to_string());
+    LAST.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key).map_or(Value::Null, |(_, v)| v.clone())
 }
 
 thread_local! {
@@ -1931,13 +1938,16 @@ pub fn after_wrap(app: &crate::App, sys: &crate::System, conn: &Connection, acto
     let ending = Ending(key.clone(), task.clone());
     let spawned = std::thread::Builder::new().name("recognize".into()).spawn(move || {
         let ending = ending;
-        let out = behind(&shared, &ending.0, &ending.1, &who, &end, &note).unwrap_or_else(|e| {
-            if newest(&ending.0, &ending.1) {
+        let out = behind(&shared, &ending.0, &ending.1, &who, &end, &note).unwrap_or_else(|e| json!({ "error": e }));
+        // Kept before the run ends (`Ending`), so that whoever sees it is no longer under way finds how it ended.
+        if newest(&ending.0, &ending.1) {
+            if let Some(e) = out["error"].as_str() {
                 eprintln!("recognize {:?} {:?}: {e}", ending.0 .0, ending.0 .1);
-                FAILED.lock().unwrap_or_else(|e| e.into_inner()).push((ending.0.clone(), e.clone()));
             }
-            json!({ "error": e })
-        });
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            last.retain(|(k, _)| *k != ending.0);
+            last.push((ending.0.clone(), out.clone()));
+        }
         let _ = tx.send(out);
     });
     match spawned {
@@ -1951,8 +1961,9 @@ pub fn after_wrap(app: &crate::App, sys: &crate::System, conn: &Connection, acto
 
 /// What a wrap answers about recognizing what came in, once its call has let the system's writer go: what was
 /// recognized, waited for `BUDGET` at most. Later, it says it is not finished (`finished: false`), and the work goes
-/// on behind it to draft the lens itself; `read_recognized` says it is under way (`recognizing`), and any error it
-/// ends in (`last_error`). A server stopped meanwhile leaves the lens as it was: wrapping again recognizes again.
+/// on behind it to draft the lens itself; `read_recognized` says it is under way (`recognizing`), then how it ended
+/// (`last_run`: the lens drafted, or why not; `last_error`). A server stopped meanwhile leaves the lens as it was:
+/// wrapping again recognizes again.
 pub fn waited(out: &mut Result<Value, String>) {
     waited_within(out, BUDGET);
 }
@@ -2382,6 +2393,14 @@ pub fn read(sys: &crate::System, conn: &Connection, end: &str, rows: usize, offs
     let (going, error) = state(sys, end);
     out["recognizing"] = going;
     out["last_error"] = error;
+    // What the run behind a wrap said, but the lists it found: those are given above, as they are now.
+    out["last_run"] = match last_run(sys, end) {
+        Value::Object(mut o) => {
+            o.retain(|k, _| ["pages", "lens", "not_kept", "error"].contains(&k.as_str()));
+            Value::Object(o)
+        }
+        _ => Value::Null,
+    };
     fit(&mut out, ANSWER_BYTES);
     Ok(out)
 }

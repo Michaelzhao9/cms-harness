@@ -475,13 +475,18 @@ pub async fn wrap(app: Office, Extension(user): Extension<AdminUser>, req: Reque
 }
 
 /// The page that says how a surface fits: what a hand-over did (`report`, when it just happened) and what is still
-/// missing (`check`).
+/// missing (`check`). Without a hand-over it says what recognizing behind the last one is doing, or how it ended.
 fn fit_page(app: &Office, user: &AdminUser, end: &str, report: Value, check: Value) -> Out {
     let this = {
         let conn = app.sys.conn();
         ends_of(&app.sys, &conn, &app.name(&conn, true), &|n| crate::ends::url(app, n)).into_iter().find(|e| e["name"] == end).unwrap_or(Value::Null)
     };
-    let ctx = json!({ "end": this, "report": report, "check": check });
+    let seen = match (&report, crate::recognize::state(&app.sys, end).0) {
+        (Value::Null, Value::Null) => crate::recognize::last_run(&app.sys, end),
+        (Value::Null, going) => json!({ "finished": false, "pages": going["pages"] }),
+        _ => report["recognized"].clone(),
+    };
+    let ctx = json!({ "end": this, "report": report, "check": check, "seen": seen });
     Out::Page(StatusCode::OK, "fit.html", content::shell(app, user, &format!("a:{end}"), ctx))
 }
 

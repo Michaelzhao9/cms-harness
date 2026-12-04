@@ -22,7 +22,7 @@ fn zip_of(entries: &[(String, Vec<u8>)]) -> String {
 }
 
 fn wrap(app: &Shared, files: &[(String, Vec<u8>)], replace: bool) -> Value {
-    ok(app, &builder(), "wrap_project", json!({ "end": "", "zip_base64": zip_of(files), "replace": replace, "note": "把现成的网站包进来" }))
+    recognized(app, "", ok(app, &builder(), "wrap_project", json!({ "end": "", "zip_base64": zip_of(files), "replace": replace, "note": "把现成的网站包进来" })))
 }
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n....";
@@ -360,6 +360,17 @@ async fn post_multipart(app: &Shared, path: &str, cookie: &str, parts: &[(&str, 
     (status, String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned())
 }
 
+/// The fit page a wrap of the site answered; when the wrap waited less than the whole recognizing (a loaded
+/// machine), it says so and links to the fit page, which shows how it ended once it has.
+async fn finished_page(app: &Shared, cookie: &str, page: String) -> String {
+    if !page.contains("Still recognizing") {
+        return page;
+    }
+    assert!(page.contains("/admin/env/fit?end="), "{page}");
+    recognize::settled(&app.site(), "");
+    get_with(app, "/admin/env/fit?end=", Some(cookie)).await.2
+}
+
 #[tokio::test]
 async fn the_fit_page_shows_what_was_recognized_in_the_admins_language() {
     let app = app();
@@ -368,7 +379,7 @@ async fn the_fit_page_shows_what_was_recognized_in_the_admins_language() {
     let zip = base64::engine::general_purpose::STANDARD.decode(zip_of(&site())).unwrap();
     let (status, page) = post_multipart(&app, "/admin/env/wrap", &s.0, &[("csrf", None, s.1.as_bytes()), ("end", None, b""), ("file", Some("site.zip"), &zip)]).await;
     assert_eq!(status, axum::http::StatusCode::OK, "{page}");
-    let page = page.replace("&#x2f;", "/");
+    let page = finished_page(&app, &s.0, page).await.replace("&#x2f;", "/");
     for words in ["What was recognized", "Products", "12 pages", "Title · Image · Model · Finish · Weight · About it", "News", "Pages of their own", "21 image(s)", "POST /contact.php", "name · email · message", "_server/lens.json"] {
         assert!(page.contains(words), "{words}: {page}");
     }
@@ -380,6 +391,7 @@ async fn the_fit_page_shows_what_was_recognized_in_the_admins_language() {
     l["corrections"]["families"]["gone-1"] = json!({ "name": "Gone" });
     ok(&app, &builder(), "write_site_file", json!({ "path": LENS, "content": serde_json::to_string_pretty(&l).unwrap(), "note": "改名字" }));
     let (_, again) = post_multipart(&app, "/admin/env/wrap", &s.0, &[("csrf", None, s.1.as_bytes()), ("end", None, b""), ("file", Some("site.zip"), &zip)]).await;
+    let again = finished_page(&app, &s.0, again).await;
     assert!(again.contains("What was corrected before does not match what was recognized this time in 1 place(s)"), "{again}");
     assert_eq!(lens(&app)["corrections"]["families"]["gone-1"]["name"], "Gone");
 }
