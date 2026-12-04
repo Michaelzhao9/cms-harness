@@ -526,7 +526,7 @@ function prelude(host, bytes, clock, origin) {
     },
     // A function file made a script (`scriptOf`): run with the exports of what it imports, in the order it names
     // them, it gives its own.
-    evaluate(fn, given, names, url) {
+    evaluate(fn, given, names) {
       // Its own copies of the lists, and only their places: nothing of this process through `__hc`.
       const deps = [...given], specs = [...names];
       const at = (i) => {
@@ -539,10 +539,19 @@ function prelude(host, bytes, clock, origin) {
       };
       const done = (own, stars) => {
         const made = Object.defineProperties(Object.create(null), Object.getOwnPropertyDescriptors(own));
-        for (const i of stars) for (const k of Object.keys(at(i))) if (k !== 'default' && !(k in made)) Object.defineProperty(made, k, { enumerable: true, get: () => deps[i][k] });
+        // A name two `export *` give as different things is left out, as a module leaves it out.
+        const from = new Map();
+        for (const i of stars) {
+          for (const k of Object.keys(at(i))) {
+            if (k === 'default' || k in made) continue;
+            const j = from.get(k);
+            from.set(k, j === undefined ? i : j >= 0 && j !== i && deps[j][k] !== deps[i][k] ? -1 : j);
+          }
+        }
+        for (const [k, i] of from) if (i >= 0) Object.defineProperty(made, k, { enumerable: true, get: () => deps[i][k] });
         return Object.freeze(made);
       };
-      return fn(Object.freeze({ get, ns: at, meta: Object.freeze({ url }), done }));
+      return fn(Object.freeze({ get, ns: at, done }));
     },
     // The run: its request as text, its answer to `done` as text (a reply's binary body beside it), or why it failed.
     go(handler, text, done) {
@@ -1009,14 +1018,15 @@ async function serve() {
 
 // A function file as a script a context can run again and again (`vm.Script`, compiled once): its imports and
 // exports turned into calls on `__hc` (the prelude's `evaluate`), found by Node's own parser (acorn, reached with
-// `--expose-internals`). Kept by the file's text, so an edited file is made again.
+// `--expose-internals`). Kept by the file and its text, so an edited file is made again (and an error names its own
+// file, when two have one text).
 // ponytail: every text kept until 500 are, then all let go.
 const SCRIPTS = new Map();
 // The names a pattern binds (`a`, `{ a, b: [c] }`, `...d`).
 const names = (p) => (p.type === 'Identifier' ? [p.name] : p.type === 'ObjectPattern' ? p.properties.flatMap((q) => names(q.type === 'RestElement' ? q.argument : q.value))
   : p.type === 'ArrayPattern' ? p.elements.filter(Boolean).flatMap(names) : p.type === 'RestElement' ? names(p.argument) : p.type === 'AssignmentPattern' ? names(p.left) : []);
 function scriptOf(acorn, walk, file, text) {
-  const kept = SCRIPTS.get(text);
+  const kept = SCRIPTS.get(`${file}\0${text}`);
   if (kept) return kept;
   let ast;
   try {
@@ -1030,6 +1040,8 @@ function scriptOf(acorn, walk, file, text) {
   const get = (i, name) => `__hc.get(${i}, ${name})`;
   // A statement taken out, its lines kept: a line number in an error is the file's own.
   const blank = (n) => edits.push([n.start, n.end, text.slice(n.start, n.end).replace(/[^\n]/g, '')]);
+  // A `#!` line, which only the first line of a file may be: the wrapper comes before it.
+  if (text.startsWith('#!')) edits.push([0, text.search(/[\n\r\u2028\u2029]|$/), '']);
   for (const n of ast.body) {
     if (n.type === 'ImportDeclaration') {
       const i = dep(n.source);
@@ -1062,11 +1074,17 @@ function scriptOf(acorn, walk, file, text) {
         edits.push([n.start, d.start, '']);
       } else {
         own.push('get default() { return __hc_default; }');
-        edits.push([n.start, d.start, 'const __hc_default = ('], [d.end, d.end, ');']);
+        // As a property `default`, so that a function or class without a name of its own is named `default`. From
+        // the word `default` to the statement's end, so that brackets around it (`export default (x);`) stay whole.
+        const word = text.indexOf('default', n.start) + 'default'.length, end = text[n.end - 1] === ';' ? n.end - 1 : n.end;
+        edits.push([n.start, word, 'const __hc_default = ({ default: ('], [end, end, `) }).default${end === n.end ? ';' : ''}`]);
       }
     }
   }
-  if (text.includes('import.meta')) walk.simple(ast, { MetaProperty: (m) => m.meta.name === 'import' && edits.push([m.start, m.end, '__hc.meta']) });
+  if (text.includes('import.meta')) {
+    walk.simple(ast, { MetaProperty: (m) => m.meta.name === 'import' && edits.push([m.start, m.end, '__hc_meta']) });
+    top.push('const __hc_meta = Object.create(null);');
+  }
   // Refused as the harness refuses the file when it is written: an import while it runs never finds its file there.
   if (text.includes('import')) walk.simple(ast, { ImportExpression: () => { throw new SyntaxError(lateImport(file)); } });
   // An imported name follows the binding of the file it comes from, as a module's does: each reading of it, where
@@ -1091,7 +1109,7 @@ function scriptOf(acorn, walk, file, text) {
   const source = `(async function (__hc) {'use strict';${top.join('')}${body}\n;return __hc.done({ ${own.join(', ')} }, [${stars}]);\n})`;
   if (SCRIPTS.size >= 500) SCRIPTS.clear();
   const made = { specs, script: new vm.Script(source, { filename: file }) };
-  SCRIPTS.set(text, made);
+  SCRIPTS.set(`${file}\0${text}`, made);
   return made;
 }
 
@@ -1104,7 +1122,7 @@ function declares(walk, n) {
   const lexical = (list) => list.flatMap((s) => (s.type === 'VariableDeclaration' && s.kind !== 'var' ? declared(s) : (s.type === 'FunctionDeclaration' || s.type === 'ClassDeclaration') && s.id ? [s.id.name] : []));
   const vars = (body) => {
     const out = [];
-    walk.recursive(body, null, { Function() {}, VariableDeclaration(d, st, c) {
+    walk.recursive(body, null, { Function() {}, StaticBlock() {}, VariableDeclaration(d, st, c) {
       if (d.kind === 'var') out.push(...declared(d));
       for (const x of d.declarations) if (x.init) c(x.init, st, 'Expression');
     } });
@@ -1114,7 +1132,8 @@ function declares(walk, n) {
   const found = new Set(
     n.type === 'FunctionDeclaration' || n.type === 'FunctionExpression' || n.type === 'ArrowFunctionExpression'
       ? [...n.params.flatMap(names), ...(n.type === 'FunctionExpression' && n.id ? [n.id.name] : []), ...(n.type === 'ArrowFunctionExpression' ? [] : ['arguments']), ...vars(n.body)]
-      : n.type === 'BlockStatement' || n.type === 'StaticBlock' ? lexical(n.body)
+      : n.type === 'StaticBlock' ? [...lexical(n.body), ...n.body.flatMap(vars)]
+      : n.type === 'BlockStatement' ? lexical(n.body)
       : n.type === 'SwitchStatement' ? lexical(n.cases.flatMap((c) => c.consequent))
       : n.type === 'ForStatement' ? head(n.init)
       : n.type === 'ForInStatement' || n.type === 'ForOfStatement' ? head(n.left)
@@ -1127,16 +1146,20 @@ function declares(walk, n) {
 }
 
 // A file's text, as the engine takes it: TypeScript with its types taken out. Read again once the file changed (its
-// time or its size), else kept: a look at the file costs a tenth of reading it.
+// times or its size), else kept: a look at the file costs a tenth of reading it. Its change time too, which a tool
+// that sets every file's time to one value does not set.
 const SOURCES = new Map();
 function source(file) {
-  const { mtimeMs, size } = fs.statSync(file);
+  const { mtimeMs, ctimeMs, size } = fs.statSync(file);
   const kept = SOURCES.get(file);
-  if (kept?.mtimeMs === mtimeMs && kept.size === size) return kept.text;
+  if (kept?.mtimeMs === mtimeMs && kept.ctimeMs === ctimeMs && kept.size === size) return kept.text;
   const text = fs.readFileSync(file, 'utf8');
-  SOURCES.set(file, { mtimeMs, size, text: file.endsWith('.ts') ? stripTypeScriptTypes(text) : text });
+  SOURCES.set(file, { mtimeMs, ctimeMs, size, text: file.endsWith('.ts') ? typesOut(text) : text });
   return SOURCES.get(file).text;
 }
+// TypeScript's types taken out where they are, so that a line in an error is the file's own; what is more than types
+// (`constructor(public x: number)`) written out as JavaScript, its lines then moved.
+const typesOut = (text) => { try { return stripTypeScriptTypes(text); } catch { return stripTypeScriptTypes(text, { mode: 'transform' }); } };
 // What a run threw, or left failing, as words. Never handed to `console` as it is: `util.inspect` would call the
 // run's own functions on it (`Symbol.for('nodejs.util.inspect.custom')`) with objects of this process.
 const worded = (e) => { try { return String(e?.stack ?? e); } catch { return '（说不出来的错误）'; } };
@@ -1151,7 +1174,7 @@ async function load(run, file, made = new Map(), trail = []) {
     const { specs, script } = scriptOf(parser.acorn, parser.walk, file, source(file));
     const deps = [];
     for (const spec of specs) deps.push(await load(run, imported(file, spec), made, [...trail, file]));
-    made.set(file, await run.api.evaluate(script.runInContext(run.ctx), deps, specs, pathToFileURL(file).href));
+    made.set(file, await run.api.evaluate(script.runInContext(run.ctx), deps, specs));
   }
   return made.get(file);
 }

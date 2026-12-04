@@ -996,6 +996,22 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
         ("_fn/_live.js", "export let n = 0;\nexport const up = () => { n += 1; };\nexport class Thing { constructor(v) { this.v = v ?? 1; } }\nexport const lib = { Thing };\nexport const tag = (parts, ...values) => parts.join('|') + ':' + values.join(',');\nexport default n;"),
         ("_fn/shadow.js", "import { n, up, Thing, lib, tag } from './_live.js';\nfunction f() { var n = 3; return n; }\nconst g = function n() { return typeof n; };\nclass C { m() { return n; } static s = () => n; }\nconst h = ({ n = 4 } = {}) => n;\nlet caught;\ntry { throw 8; } catch (n) { caught = n; }\nlet looped;\nfor (const n of [9]) looped = n;\nconst label = () => { n: for (;;) { break n; } return n; };\nexport default () => {\n  up();\n  const made = [new Thing(3).v, new lib.Thing().v, new (Thing)(5).v, (new Thing).v, new lib['Thing'](6).v, new (lib.Thing)(7).v]\n  const called = [tag`a${n}b${2}`, lib?.Thing?.name, tag?.(['p', 'q'], 1), lib.none?.() ?? 'none']\n  const before = n\n  up()\n  let wrote;\n  try { n = 5; } catch (e) { wrote = e.constructor.name; }\n  return { made, called, before, f: f(), g: g(), m: new C().m(), s: C.s(), h: h(), caught, looped, label: label(), wrote, obj: { n }, tpl: `${n}` };\n};"),
         ("_fn/live.js", "import first, { n, up } from './_live.js';\nimport * as all from './_live.js';\nexport default () => {\n  up();\n  const own = ((n) => n)(5);\n  { const n = 7; if (n !== 7) throw new Error('n'); }\n  return { n, kind: typeof n, own, first, all: all.n, later: (() => { up(); return n; })() };\n};"),
+        // A file as a module may be written: a `#!` line, a `var` of a class's static block, two `export *` giving one
+        // name, `import.meta`, a default export without a name.
+        ("_fn/hashbang.js", "#!/usr/bin/env node\nexport default () => 'hb'"),
+        ("_fn/staticvar.js", "import { n } from './_live.js';\nclass S { static { var n = 'static-var'; S.v = n; } }\nexport default () => [S.v, n];"),
+        ("_fn/_a.js", "export const same = 1;\nexport const onlyA = 1;"),
+        ("_fn/_b.js", "export const same = 2;\nexport const onlyB = 2;"),
+        ("_fn/_ab.js", "export * from './_a.js';\nexport * from './_b.js';"),
+        ("_fn/stars.js", "import * as ab from './_ab.js';\nexport default () => Object.keys(ab).sort();"),
+        ("_fn/meta.js", "export default () => [typeof import.meta, import.meta.url ?? null]"),
+        ("_fn/_anon.js", "export default function () { return 1; }"),
+        ("_fn/_anonc.js", "export default class {}"),
+        ("_fn/paren.js", "const n = 2;\nexport default ((req) => n + 1)\n"),
+        ("_fn/anon.js", "import f from './_anon.js';\nimport C from './_anonc.js';\nexport default () => [f.name, C.name, f()];"),
+        // TypeScript: a type imported as a type, and a parameter property (more than types: written out).
+        ("_fn/_shape.ts", "export type Shape = { n: number };\nexport const real: number = 2;"),
+        ("_fn/typed.ts", "import type { Shape } from './_shape.ts';\nimport { real, type Shape as Same } from './_shape.ts';\nclass P { constructor(public x: number) {} }\nexport default (): number => { const s: Shape = { n: new P(3).x }; const t: Same = s; return t.n + real; };"),
         ("_fn/undef.js", "export default () => reply(200, 'x', { headers: { 'Content-Type': 'text/plain', 'X-A': undefined } })"),
         ("_fn/size.js", "export default (req) => [req.raw.length, req.body.length]"),
         ("_fn/raw.js", "export default (req) => ({ body: req.body, raw: req.raw, bytes: [...req.bytes()] })"),
@@ -1049,6 +1065,13 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
         ("GET", "/_fn/counter".into(), "", true),
         ("GET", "/_fn/live".into(), "", true),
         ("GET", "/_fn/shadow".into(), "", true),
+        ("GET", "/_fn/hashbang".into(), "", true),
+        ("GET", "/_fn/staticvar".into(), "", true),
+        ("GET", "/_fn/stars".into(), "", true),
+        ("GET", "/_fn/meta".into(), "", true),
+        ("GET", "/_fn/anon".into(), "", true),
+        ("GET", "/_fn/typed".into(), "", true),
+        ("GET", "/_fn/paren".into(), "", true),
         ("GET", "/_fn/undef".into(), "", true),
         // A function takes a body of up to 20 MB, and has room for it; any other address answers as it would without
         // one.
@@ -1092,6 +1115,8 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
     assert_eq!(serde_json::from_slice::<Value>(&at("/api/a").2).unwrap(), json!({ "two": 2 }));
     let shadow: Value = serde_json::from_slice(&at("/_fn/shadow").2).unwrap();
     assert_eq!((&shadow["made"], &shadow["called"]), (&json!([3, 1, 5, 1, 6, 7]), &json!(["a|b|:1,2", "Thing", "p|q:1", "none"])), "imported names after new, in a tagged template, before ?.: {shadow}");
+    let edges: Vec<Value> = ["/_fn/hashbang", "/_fn/staticvar", "/_fn/stars", "/_fn/meta", "/_fn/anon", "/_fn/typed", "/_fn/paren"].iter().map(|p| serde_json::from_slice(&at(p).2).unwrap_or(Value::Null)).collect();
+    assert_eq!(edges, [json!("hb"), json!(["static-var", 0]), json!(["onlyA", "onlyB"]), json!(["object", null]), json!(["default", "default", 1]), json!(5), json!(3)], "the harness's answers");
     assert_eq!(serde_json::from_slice::<Value>(&at("/office/_fn/b").2).unwrap(), json!({ "three": 3 }));
     assert_eq!(header(&at("/_fn/csv"), "content-disposition"), Some("attachment; filename=\"订单.csv\"".as_bytes()));
     assert_eq!(at("/_fn/bad").0, 500, "{}", said(&at("/_fn/bad")));
