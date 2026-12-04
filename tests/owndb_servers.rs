@@ -1,6 +1,7 @@
 //! A system's own database on a server, as its runs use it: each kind the environment names a test database for
-//! (`HC_TEST_PG_URL`, `HC_TEST_MYSQL_URL`; nothing is run without one). Every test empties that database first, so
-//! name one nobody else uses. The tests take turns: the system's address is the process's environment.
+//! (`HC_TEST_PG_URL`, `HC_TEST_MYSQL_URL`; nothing is run without one, and each test says past the capture whether
+//! it ran: "RAN with …: <test>" or "SKIPPED: <test>: …"). Every test empties that database first, so name one nobody
+//! else uses. The tests take turns: the system's address is the process's environment.
 mod common;
 use cms_harness::owndb::{self, Begin, Want};
 use common::*;
@@ -23,7 +24,28 @@ struct Kind {
     got: Value,
 }
 
+/// The kinds the environment names, said for the test that asks (`told`).
 fn kinds() -> Vec<Kind> {
+    told(servers())
+}
+
+/// Postgres alone, for a test of what only it does; said as `kinds` says.
+fn postgres() -> Option<Kind> {
+    told(servers().into_iter().filter(|k| k.name == "Postgres").collect()).pop()
+}
+
+/// `kinds`, said past the capture for the test running on this thread (the harness names it after the test), so
+/// that a run with no server named is not read as one that tested them.
+fn told(kinds: Vec<Kind>) -> Vec<Kind> {
+    let test = std::thread::current().name().unwrap_or("?").to_string();
+    match kinds.is_empty() {
+        true => tell(&format!("SKIPPED: {test}: no server database named for it (HC_TEST_PG_URL, HC_TEST_MYSQL_URL)")),
+        false => tell(&format!("RAN with {}: {test}", kinds.iter().map(|k| k.name).collect::<Vec<_>>().join(", "))),
+    }
+    kinds
+}
+
+fn servers() -> Vec<Kind> {
     let mut out = vec![];
     if let Ok(url) = std::env::var("HC_TEST_PG_URL") {
         out.push(Kind {
@@ -46,9 +68,6 @@ fn kinds() -> Vec<Kind> {
             put: json!([1, 9007199254740991i64, 1.5, "文字 'quoted'", true, "12.30", "2026-03-01", "2026-03-01 10:20:30.5", "{\"a\":1}", null]),
             got: json!({ "i": 1, "b": 9007199254740991i64, "f": 1.5, "t": "文字 'quoted'", "ok": 1, "d": "12.30", "day": "2026-03-01", "at": "2026-03-01 10:20:30.5", "j": "{\"a\": 1}", "n": null }),
         });
-    }
-    if out.is_empty() {
-        eprintln!("no server database named (HC_TEST_PG_URL, HC_TEST_MYSQL_URL): nothing run");
     }
     out
 }
@@ -262,8 +281,11 @@ async fn values_go_in_and_come_back_as_json() {
         assert_eq!(status.as_u16(), 500, "{}", kind.name);
         let log = ok(&app, &builder(), "function_log", json!({})).to_string();
         assert!(log.contains("span") && (log.contains("::text") || log.contains("CAST")), "{}: {log}", kind.name);
-        // Nothing of the address reaches what the builder reads.
-        assert!(!ok(&app, &builder(), "app_data", json!({})).to_string().contains("marker"), "{}", kind.name);
+        // Nothing of the address reaches what the builder reads: not its password, not where the server is.
+        let said = ok(&app, &builder(), "app_data", json!({})).to_string();
+        let (login, at) = kind.url.split_once("://").unwrap().1.rsplit_once('@').unwrap();
+        let (password, host) = (login.split_once(':').unwrap().1, at.split('/').next().unwrap());
+        assert!(!password.is_empty() && !said.contains(password) && !said.contains(host), "{}: {said}", kind.name);
     }
 }
 
@@ -406,7 +428,6 @@ async fn a_server_silent_at_a_trial_s_end_or_a_publish_s_commit_holds_neither_wi
         let app = on(&kind);
         let b = builder();
         ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/trial.js", "content": "export default () => { sql.run(\"INSERT INTO notes(text) VALUES ('tried')\"); return {} }", "note": "t" }));
-        ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/003-more.sql", "content": "CREATE TABLE more(x INTEGER);", "note": "t" }));
         let proxy = Proxy::before(&kind.url);
         std::env::set_var("HC_SYSTEM_DB_SITE", proxy.url(&kind.url));
         // Hang guards only: without the limits these wait for the connection to die, hours on.
@@ -418,7 +439,12 @@ async fn a_server_silent_at_a_trial_s_end_or_a_publish_s_commit_holds_neither_wi
         proxy.set(Cut::Hold(b"RELEASE SAVEPOINT"));
         let (a, bb) = (app.clone(), b.clone());
         let tried = within(Box::new(move || ok(&a, &bb, "run_function", json!({ "path": "/_server/_fn/trial" })).to_string()));
-        assert!(tried.contains("error") || tried.contains("500"), "{}: {tried}", kind.name);
+        // Held at its end until its limit (`SETTLE`, 5 s), then let go: a hold that no longer matched, or a trial
+        // refused before it ran, would answer at once.
+        let answer: Value = serde_json::from_str(&tried).unwrap();
+        assert!(answer["ms"].as_u64().is_some_and(|ms| ms >= 5000), "{}: {tried}", kind.name);
+        // Drafted only now: a trial on a server with a migration drafted is refused before it runs.
+        ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/003-more.sql", "content": "CREATE TABLE more(x INTEGER);", "note": "t" }));
         if kind.name == "Postgres" {
             let proxy = Proxy::before(&kind.url);
             std::env::set_var("HC_SYSTEM_DB_SITE", proxy.url(&kind.url));
@@ -483,7 +509,7 @@ async fn a_run_at_the_writer_that_finds_what_it_read_changed_runs_again() {
 
 #[tokio::test]
 async fn a_commit_the_database_does_not_answer_is_not_waited_for_without_end() {
-    for kind in kinds().into_iter().filter(|k| k.name == "Postgres") {
+    if let Some(kind) = postgres() {
         let _one = ONE.lock().await;
         let app = on(&kind);
         // A check the database makes as it commits, ten seconds long: as a commit waiting for a standby that is gone.
@@ -862,7 +888,7 @@ fn a_commit_after_a_failed_statement_keeps_nothing_and_says_so() {
 /// session's, which is left alone.
 #[test]
 fn asking_after_a_lost_commit_ends_only_the_session_that_holds_it() {
-    let Some(kind) = kinds().into_iter().find(|k| k.name == "Postgres") else { return };
+    let Some(kind) = postgres() else { return };
     let _one = ONE.blocking_lock();
     let mut held = owndb::connect(&kind.url, "site").unwrap();
     held.batch(kind.reset).unwrap();
@@ -894,6 +920,12 @@ fn asking_after_a_lost_commit_ends_only_the_session_that_holds_it() {
 fn the_oldest_postgres_taken_keeps_a_run_s_writes_and_an_older_one_is_refused() {
     // The oldest may be the one the other tests run on too.
     let _one = ONE.blocking_lock();
+    let named: Vec<&str> = ["HC_TEST_PG_OLDEST_URL", "HC_TEST_PG_TOO_OLD_URL"].into_iter().filter(|v| std::env::var(v).is_ok()).collect();
+    let test = "the_oldest_postgres_taken_keeps_a_run_s_writes_and_an_older_one_is_refused";
+    tell(&match named.is_empty() {
+        true => format!("SKIPPED: {test}: no database named for it (HC_TEST_PG_OLDEST_URL, HC_TEST_PG_TOO_OLD_URL)"),
+        false => format!("RAN with {}: {test}", named.join(", ")),
+    });
     if let Ok(url) = std::env::var("HC_TEST_PG_OLDEST_URL") {
         let mut db = owndb::connect(&url, "site").unwrap();
         db.batch("DROP SCHEMA public CASCADE; CREATE SCHEMA public; CREATE TABLE half(id INTEGER PRIMARY KEY)").unwrap();
