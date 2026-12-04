@@ -1870,8 +1870,9 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
         c.apart.set(c.apart.get() || own.tried_on_server());
     }
     // A run with the harness's data to keep as well says which it is in its own database's commit, and its half
-    // here says the commit's name: one without the other is found later (`appdata::settle`).
-    let both = (wrote && !trial).then(|| format!("{} {}", call.method, call.path));
+    // here says the commit's name: one without the other is found later (`appdata::settle`). Not on SQLite, which
+    // is not looked at: nothing would read or remove the row.
+    let both = (wrote && !trial && crate::appdata::kind(&sys.name) != "SQLite").then(|| format!("{} {}", call.method, call.path));
     let own_id = own.commit_id().to_string();
     let (ended, draft) = own.finish(if dry { chained } else { keep && again == Again::No }, both.as_deref());
     let own_kept = match ended {

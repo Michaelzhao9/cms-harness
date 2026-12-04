@@ -1637,8 +1637,11 @@ fn asked(pool: &crate::owndb::Pool, ticket: &str) -> Option<bool> {
 /// file: its commit gets an answer, and the window a stop of the harness between the two commits leaves on it is
 /// not looked for (the README says so).
 pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
-    if outside(&sys.name).is_none_or(|url| url.starts_with("sqlite:")) {
-        return Ok((0, false));
+    if kind(&sys.name) == "SQLite" {
+        // Rows a server of 0.6 in development noted for SQLite too, where nothing reads them: taken away, a hundred
+        // thousand at a look, the next a minute later while any are left.
+        let gone = sys.conn().execute("DELETE FROM own_commits WHERE rowid IN (SELECT rowid FROM own_commits LIMIT 100000)", []).map_err(|e| e.to_string())?;
+        return Ok((0, gone == 100_000));
     }
     let until = std::time::Instant::now() + crate::owndb::SETTLE;
     let mut app = connect_until(&sys.home, &sys.name, Some(until))?;

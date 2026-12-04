@@ -28,9 +28,9 @@ fn back_end_and(app: &cms_harness::Shared, more: &[(&str, &str)]) {
         ok(app, &b, "write_site_file", json!({ "path": format!("_server/_fn/{name}.js"), "content": content, "note": "t" }));
     }
     ok(app, &b, "create_collection", json!({ "name": "posts", "title": "Posts", "fields": [{ "name": "title", "title": "Title", "type": "text" }], "note": "t" }));
-    // `sell` and `fill` are given time to spare: a busy machine is not to stop them at the usual half second before
-    // they come to what their tests watch.
-    let time = |name: &str| if matches!(name, "sell" | "fill") { 5000 } else { 500 };
+    // `sell`, `fill` and `pair` are given time to spare: a busy machine is not to stop them at the usual half second
+    // before they come to what their tests watch.
+    let time = |name: &str| if matches!(name, "sell" | "fill" | "pair") { 5000 } else { 500 };
     let routes: Vec<Value> = fns.iter().map(|(name, _)| json!({ "method": "GET", "path": format!("/api/{name}"), "fn": name, "time_ms": time(name) })).collect();
     write_routes(app, "site", &serde_json::to_string(&routes).unwrap());
     publish_all(app);
@@ -454,6 +454,29 @@ async fn a_run_that_called_a_service_reads_with_the_write_lock_so_no_other_write
     let (status, _, body) = get(&app, "/api/sell?w=1", None).await;
     assert_eq!(status.as_u16(), 200, "{body}");
     assert_eq!(rows(&app, "SELECT qty FROM stock")[0]["qty"], 11, "neither write is lost");
+}
+
+/// On SQLite nothing asks after a commit later (`appdata::settle`): a run that writes the harness's data and its
+/// own leaves no row behind to say which, and the rows a server of 0.6 in development left are taken away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn runs_that_write_both_halves_on_sqlite_leave_no_row_of_their_commits() {
+    let app = pooled_app();
+    back_end_and(&app, &[("pair", "export default function (req) { sql.run('INSERT INTO notes(text) VALUES (?)', [req.query.t]); db.create('posts', { title: req.query.t }); return {} }")]);
+    // A thousand calls in a moment from one address, which the shield would slow.
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    for batch in 0..100 {
+        let urls: Vec<String> = (0..10).map(|i| format!("/api/pair?t=n{batch}-{i}")).collect();
+        for (status, _, body) in futures_util::future::join_all(urls.iter().map(|u| get(&app, u, None))).await {
+            assert_eq!(status.as_u16(), 200, "{body}");
+        }
+    }
+    assert_eq!(rows(&app, "SELECT count(*) AS n FROM notes")[0]["n"], 1000);
+    let site = app.site();
+    let count = || site.conn().query_row("SELECT count(*) FROM own_commits", [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count(), 0);
+    site.conn().execute_batch("INSERT INTO own_commits(id) VALUES ('a'), ('b'), ('c')").unwrap();
+    assert_eq!(cms_harness::appdata::settle(&site), Ok((0, false)));
+    assert_eq!(count(), 0);
 }
 
 /// A server that takes connections and never answers: each connection's thread is left waiting on it, and a run
