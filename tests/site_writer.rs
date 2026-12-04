@@ -1545,10 +1545,11 @@ fn the_program_takes_out_a_big_held_back_file_without_holding_it_in_memory() {
     // An export, which copies what visitors get a piece at a time too, has nothing of it.
     let exported = data.join("exported");
     let export = std::process::Command::new(program).arg("export").arg(&exported).env("HC_DATA", &data).output().unwrap();
-    let leaked: Vec<PathBuf> = walk(&exported).into_iter().filter(|p| p.ends_with("data.db")).collect();
+    let all = walk(&exported);
+    let leaked: Vec<PathBuf> = all.iter().filter(|p| p.ends_with("data.db")).cloned().collect();
     let _ = std::fs::remove_dir_all(&data);
     assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "{status}");
     assert!(copy.as_deref() == Some(dump.as_slice()) && !inside, "whole in held-back/, not in site/");
-    assert!(export.status.success() && leaked.is_empty(), "the export has none of it: {leaked:?} {}", String::from_utf8_lossy(&export.stderr));
+    assert!(export.status.success() && !all.is_empty() && leaked.is_empty(), "the export wrote the site and none of it: {leaked:?} {}", String::from_utf8_lossy(&export.stderr));
     assert!(peak < 80 << 20, "peak memory {} MB for a {} MB file", peak >> 20, dump.len() >> 20);
 }
