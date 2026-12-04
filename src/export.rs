@@ -177,9 +177,13 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
         }
         summary.files += 1;
     }
-    // Files held back from visitors (no page reaches them; `site::held_back`) answer 404 through the router, but a
-    // take-out hands back every file that came in: these are copied from storage as they are.
-    let held = { crate::site::held_back_files(&sys.conn(), crate::site::Mode::Live)? };
+    // Files held back from visitors (no page reaches them; `site::held_back`) answer 404 through the router, and a
+    // static export, meant for a public host, leaves them out. A take-out hands back every file that came in: these
+    // are copied from storage as they are.
+    let held = match src {
+        Source::Copy(_) => crate::site::held_back_files(&sys.conn(), crate::site::Mode::Live)?,
+        Source::Router => vec![],
+    };
     for (path, bytes) in held {
         for root in &roots {
             write(&root.join(path.trim_start_matches('/')), &bytes)?;
@@ -286,6 +290,12 @@ pub async fn take_out(app: &Shared, sys: &crate::System, dir: &Path) -> Result<T
     }
     let name = dir.file_name().ok_or_else(|| format!("{} 不是一个文件夹的名字。", dir.display()))?.to_string_lossy().into_owned();
     let part = dir.with_file_name(format!(".{name}-{:016x}.part", rand::random::<u64>()));
+    // Account names and password hashes go in it: the owner's alone, as every copy of a database the harness makes
+    // (`store::private_file`). What is made inside it is reached through it, and the rename keeps it.
+    let mut made = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
+    made.create(&part).map_err(|e| format!("建不了 {}：{e}", part.display()))?;
     let copy = app.data_dir.join(format!(".take-out-{:016x}.db", rand::random::<u64>()));
     let done = whole(app, sys, &part, &copy).await;
     crate::backup::remove_db(&copy);
@@ -315,13 +325,17 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     let data = dir.join("data");
     std::fs::create_dir_all(&data).map_err(|e| format!("建不了 {}：{e}", data.display()))?;
     let conn = sys.conn();
-    let tables = {
-        let held = sys.app(&conn)?;
-        let app_db = held.as_ref().ok_or("系统自己的数据现在开不了。")?;
-        crate::appdata::copy(&sys.home, &sys.name, &data.join("app.db"))?;
-        // The record of which migrations were applied is the harness's own bookkeeping: it stays behind.
-        crate::appdata::without_record(&data.join("app.db"))?;
-        crate::appdata::describe(app_db)?["tables"].as_array().map_or(0, Vec::len)
+    // Its own tables in a database on a server are not a file to copy: they stay there, and the README says where.
+    let tables = match crate::appdata::file(&sys.home, &sys.name) {
+        None => None,
+        Some(_) => {
+            let held = sys.app(&conn)?;
+            let app_db = held.as_ref().ok_or("系统自己的数据现在开不了。")?;
+            crate::appdata::copy(&sys.home, &sys.name, &data.join("app.db"))?;
+            // The record of which migrations were applied is the harness's own bookkeeping: it stays behind.
+            crate::appdata::without_record(&data.join("app.db"))?;
+            Some(crate::appdata::describe(app_db)?["tables"].as_array().map_or(0, Vec::len))
+        }
     };
     let defs = crate::changes::live_defs(&conn)?;
     for (name, def) in &defs {
@@ -397,7 +411,7 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     let n_people = people["people"].as_array().map_or(0, Vec::len);
     let said = Said { name: &sys.name, tables, collections: defs.len(), people: n_people, member_files: count, harness: harness.len(), own: own.len(), back_end: &back_end, hosts: &hosts, held_back: &held_back, pending, site: &site };
     write(&dir.join("README.md"), readme(&said).as_bytes())?;
-    Ok(TakenOut { tables, collections: defs.len(), people: n_people, calls: own.len() + unasked.len(), harness: harness.len(), pending, site })
+    Ok(TakenOut { tables: tables.unwrap_or(0), collections: defs.len(), people: n_people, calls: own.len() + unasked.len(), harness: harness.len(), pending, site })
 }
 
 /// Who may enter each 端, for `INTERFACE.md`: the harness kept the doors, and outside it the new back end must.
@@ -421,7 +435,8 @@ fn doors(ends: &[crate::ends::End]) -> String {
 /// What `README.md` says, besides what every take-out has.
 struct Said<'a> {
     name: &'a str,
-    tables: usize,
+    /// Tables in `data/app.db`; `None` when they are in a database on a server and stayed there.
+    tables: Option<usize>,
     collections: usize,
     people: usize,
     member_files: usize,
@@ -439,11 +454,19 @@ struct Said<'a> {
 
 /// `README.md`: every file the take-out wrote, and what stayed behind.
 fn readme(s: &Said) -> String {
-    let Said { name, tables, collections, people, member_files, harness, own, .. } = *s;
+    let Said { name, collections, people, member_files, harness, own, .. } = *s;
+    let tables = match s.tables {
+        Some(n) => format!("- `data/app.db`：这个系统自己的数据表（{n} 张），一个 SQLite 文件。\n"),
+        None => format!(
+            "- 这个系统自己的数据表不在这里：它们在服务器环境变量 `{}` 指定的 {} 数据库里，留在那个服务器上，没有拿出来。要连数据一起搬走，用那个数据库自己的工具。\n",
+            crate::appdata::env_key(name),
+            crate::appdata::kind(name)
+        ),
+    };
     let mut out = format!(
         "# {name}\n\n从 harness 里拿出来的系统，可以完全独立运行。拿出来的是它线上的样子。\n\n\
 - `site/`：前端，就是访客看到的样子（页面、文件、上传的图片）。每个端在 `site/<端>/` 里，只有会员能进的端也在：公开的部分放到任何能放网站的地方就能打开，不公开的端要放在能把门的服务器后面，见 `INTERFACE.md` 的“谁能进哪个端”。\n\
-- `data/app.db`：这个系统自己的数据表（{tables} 张），一个 SQLite 文件。\n\
+{tables}\
 - `data/collections/`：这个系统的集合（{collections} 个），每个一个 JSON 文件：`definition` 是字段的定义，`records` 是线上的每一条记录（`id` 是它原来的编号），`about` 说明记录里每个键的意思。\n\
 - `data/views.json`：后台的界面，按名字：每个界面看哪个集合（`collection`）、显示哪些列（`columns`）、能怎么筛选和排序（`filters`、`sort`）、能做哪些操作（`actions`）。\n\
 - `data/people.json`：这个系统的人员（{people} 个账号），说明见下面。\n\
@@ -454,7 +477,7 @@ fn readme(s: &Said) -> String {
     for f in s.back_end {
         let what = match f.as_str() {
             "routes.json" => "哪个地址、哪个方法交给哪个函数（`fn`）。",
-            "forms.json" => "后台怎么显示这个系统自己的数据表（`data/app.db`）：每张表的标题、每一列的名字和种类。",
+            "forms.json" => "后台怎么显示这个系统自己的数据表：每张表的标题、每一列的名字和种类。",
             "server.json" => "后端的设置：`hosts` 是前端写着的、原来由这个系统替它回答的服务器，`max_body_mb` 是请求最大多少，`run` 是函数一次能跑多久、能读写几次数据。",
             _ if f.starts_with("migrations/") => continue,
             _ => "这个系统放在后端文件夹里的文件，原样。",
@@ -462,7 +485,7 @@ fn readme(s: &Said) -> String {
         out += &format!("  - `back-end/{f}`：{what}\n");
     }
     if s.back_end.iter().any(|f| f.starts_with("migrations/")) {
-        out += "  - `back-end/migrations/`：建这个系统自己的数据表的 SQL（SQLite 的写法），按文件名的顺序执行：`data/app.db` 就是执行完的样子，换别的数据库重建表时照着它。\n";
+        out += &format!("  - `back-end/migrations/`：建这个系统自己的数据表的 SQL（{} 的写法），按文件名的顺序执行：数据表就是执行完的样子，换别的数据库重建表时照着它。\n", crate::appdata::kind(name));
     }
     out += &format!(
         "- `INTERFACE.md`：前端要向后端请求的地址，和谁能进哪个端。标着“harness 服务，需要替换”的 {harness} 个原来由 harness 回答，拿出去以后要你的后端接住；另外 {own} 个是这个系统自己的后端地址。\n\
@@ -695,7 +718,13 @@ fn people(conn: &crate::db::Connection) -> Result<Value, String> {
         .collect::<Result<_, _>>()
         .map_err(fail)?;
     let mut tags: Vec<String> = vec![];
-    let all = match crate::ends::people(conn) {
+    // A system with one list of people keeps its tags once, not as a draft (`ends::People`); never set there, they
+    // are what its live 端 carry, as they are for a system whose 端 each keep their own (`ends::load`).
+    let set: Option<crate::ends::People> = crate::ends::shared_people(conn)
+        .then(|| conn.query_row("SELECT value FROM site_settings WHERE key = 'people'", [], |r| r.get::<_, String>(0)).ok())
+        .flatten()
+        .and_then(|t| serde_json::from_str(&t).ok());
+    let all = match set {
         Some(p) => p.tags,
         None => crate::ends::load(conn, false).into_iter().flat_map(|e| e.tags).collect(),
     };

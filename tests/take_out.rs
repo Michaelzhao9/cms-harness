@@ -328,6 +328,102 @@ async fn a_take_out_that_fails_half_way_leaves_nothing_that_looks_done() {
     let _ = std::fs::remove_dir_all(parent);
 }
 
+#[tokio::test]
+async fn a_static_export_leaves_out_what_is_held_back_from_visitors_and_a_take_out_keeps_it() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "set_member_login", json!({ "enabled": true, "note": "t" }));
+    ok(&app, &b, "set_end", json!({ "name": "club", "title": "俱乐部", "enter": "members", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "content": "<h1>首页</h1>", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "config.json", "content": "{\"db_password\": \"x\"}", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "club/notes.json", "content": "{\"members_only\": 1}", "note": "t" }));
+    ok(&app, &b, "set_site_settings", json!({ "held_back": ["config.json", "club/notes.json"], "note": "t" }));
+    publish_all(&app);
+    assert_eq!(get(&app, "/config.json", None).await.0.as_u16(), 404);
+    let public = out("held-export");
+    cms_harness::export::export(&app, &app.site(), &public).await.unwrap();
+    assert!(public.join("index.html").exists());
+    assert!(!public.join("config.json").exists(), "what visitors never get is not put where they would: {:?}", walk(&public));
+    assert!(!public.join("club").exists(), "nor what is behind a door: {:?}", walk(&public));
+    let dir = out("held-take-out");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    assert_eq!(read(&dir, "site/config.json"), "{\"db_password\": \"x\"}", "a take-out hands back every file that came in");
+    assert_eq!(read(&dir, "site/club/notes.json"), "{\"members_only\": 1}");
+    for d in [public, dir] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[tokio::test]
+async fn a_system_whose_tables_are_on_a_server_goes_out_without_them_and_says_where_they_are() {
+    // Nothing listens there: the take-out must not need it.
+    std::env::set_var("HC_SYSTEM_DB_FARAWAY", "postgres://far-user:far-secret@127.0.0.1:1/far-db");
+    let app = app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    let b = builder();
+    let on = |mut a: Value| {
+        a["system"] = json!("faraway");
+        a["note"] = json!("t");
+        a
+    };
+    ok(&app, &b, "create_system", json!({ "name": "faraway", "title": "远处", "note": "t" }));
+    ok(&app, &b, "set_end", on(json!({ "name": "far", "title": "远处" })));
+    ok(&app, &b, "create_collection", on(json!({ "name": "notes", "title": "笔记", "fields": [{ "name": "text", "title": "内容", "type": "text" }] })));
+    ok(&app, &b, "write_site_file", on(json!({ "path": "far/index.html", "content": "<h1>远处</h1>" })));
+    ok(&app, &b, "publish", on(json!({})));
+    ok(&app, &b, "create_record", on(json!({ "collection": "notes", "data": { "text": "在这里" } })));
+    ok(&app, &b, "publish", on(json!({})));
+    let dir = out("far");
+    let t = cms_harness::export::take_out(&app, &app.system("faraway").unwrap(), &dir).await.unwrap();
+    assert_eq!((t.tables, t.collections), (0, 1));
+    assert!(!dir.join("data/app.db").exists());
+    assert!(read(&dir, "data/collections/notes.json").contains("在这里"), "the rest goes out all the same");
+    assert!(read(&dir, "site/far/index.html").contains("远处"));
+    let readme = read(&dir, "README.md");
+    assert!(readme.contains("HC_SYSTEM_DB_FARAWAY") && readme.contains("Postgres") && !readme.contains("`data/app.db`："), "it says where the tables are: {readme}");
+    let all: String = walk(&dir).iter().map(|p| std::fs::read_to_string(p).unwrap_or_default()).collect();
+    for secret in ["far-secret", "far-user", "far-db", "127.0.0.1:1"] {
+        assert!(!all.contains(secret), "the address holds a password: {secret}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_take_out_is_its_owner_s_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let app = app();
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<h1>首页</h1>", "note": "t" }));
+    publish_all(&app);
+    let dir = out("private");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "password hashes are in it: nobody else on the machine opens it ({mode:o})");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_tags_people_can_carry_are_the_live_ones() {
+    let app = app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    let b = builder();
+    let on = |mut a: Value| {
+        a["system"] = json!("crew");
+        a["note"] = json!("t");
+        a
+    };
+    ok(&app, &b, "create_system", json!({ "name": "crew", "title": "班组", "note": "t" }));
+    ok(&app, &b, "set_end", on(json!({ "name": "yard", "title": "场院" })));
+    ok(&app, &b, "publish", on(json!({})));
+    // One list of people never set on its own: its tags are what the 端 carry, live and drafted apart.
+    app.system("crew").unwrap().conn().execute_batch("DELETE FROM site_settings WHERE key = 'people'; UPDATE options SET published = json_set(published, '$[0].tags', json('[\"装卸\"]')), draft = json_set(published, '$[0].tags', json('[\"装卸\", \"还没发布\"]')) WHERE key = 'ends';").unwrap();
+    let dir = out("tags");
+    cms_harness::export::take_out(&app, &app.system("crew").unwrap(), &dir).await.unwrap();
+    let people: Value = serde_json::from_str(&read(&dir, "data/people.json")).unwrap();
+    assert_eq!(people["tags"], json!(["装卸"]), "{people}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn out(what: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("hc-take-out-{what}-{:016x}", rand::random::<u64>()))
 }
