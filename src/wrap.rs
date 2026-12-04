@@ -80,6 +80,8 @@ fn followed(path: &str, text: &str) -> HashSet<String> {
     let mut out: Vec<String> = vec![];
     match ext(path) {
         "html" | "svg" | "xml" => {
+            // Lowered once: a body is looked for from its tag on, not copied with the rest of the page at each tag.
+            let lower = text.to_ascii_lowercase();
             for tag in tags(text) {
                 for a in attrs(text, &tag) {
                     let value = crate::attach::unescape(&a.value).into_owned();
@@ -91,10 +93,7 @@ fn followed(path: &str, text: &str) -> HashSet<String> {
                         _ => {}
                     }
                 }
-                let body = |close: &str| {
-                    let rest = &text[tag.open_end..];
-                    &rest[..rest.to_ascii_lowercase().find(close).unwrap_or(rest.len())]
-                };
+                let body = |close: &str| &text[tag.open_end..lower[tag.open_end..].find(close).map_or(text.len(), |e| tag.open_end + e)];
                 match tag.name.as_str() {
                     "style" => out.extend(urls(body("</style"))),
                     "script" if runs(attrs(text, &tag).iter().find(|x| x.name == "type").map(|x| x.value.as_str())) => out.extend(strings(INLINE, body("</script"))),
@@ -127,7 +126,16 @@ fn urls(css: &str) -> Vec<String> {
     }
     plain.push_str(rest);
     let lower = plain.to_ascii_lowercase();
-    lower.match_indices("url(").filter_map(|(i, _)| plain[i + 4..].trim_start().trim_start_matches(['"', '\'']).split(|c: char| "\"')".contains(c) || c.is_whitespace()).next().map(String::from)).collect()
+    // One pass: the search goes on where a name ends, so no stretch is read twice (a `url(` inside a name names
+    // nothing, and a file it would have named stays held back).
+    let (mut out, mut from) = (vec![], 0);
+    while let Some(at) = lower[from..].find("url(") {
+        let tail = plain[from + at + 4..].trim_start().trim_start_matches(['"', '\'']);
+        let name = tail.split(|c: char| "\"')".contains(c) || c.is_whitespace()).next().unwrap_or("");
+        out.push(name.to_string());
+        from = plain.len() - tail.len() + name.len();
+    }
+    out
 }
 
 /// Every string of a script as it reads when run (`\/` is `/`), read by the parser that checked it on the way in.
@@ -1659,4 +1667,22 @@ pub fn read_front_end(sys: &crate::System, conn: &Connection, end: &str) -> Resu
         "asks": found.asks, "count": n, "bases": found.bases, "outside": found.outside, "seen": seen,
         "note": "这些是前端文件里写着要请求的地址（host 不是空的那些，是向 outside 里那台服务器请求的：在 hosts 里写上它以后，照 address 加路由）。后端照着它们在 _server/routes.json 里接住，回答的样子看 near 里前端读了哪些字段。method_is 是 guess 的，打开文件确认一下。joined 是 true 的地址前面还拼了别的东西（多半是 bases 里的前缀）：真正请求的是 前缀 + 地址，只有一个前缀时写在 full 里。joined 是 false 却有 full 的，是交给一个 client 或前端自己的 helper 的地址：它多半会被拼上那个前缀，full 是这样推出来的。maybe_page 是 true 的分不清是后端地址还是应用自己路由里的页面地址（check_end 把它们列在 unsure 里，不算缺）：看 near 里的代码定。outside 是前端里写着的别的服务器：要让本系统来回答它，在 _server/server.json 的 hosts 里写上它（{\"hosts\": [\"https://api.example.com\"]}），前端文件不用改。by 是 socket 的要一条 socket 路由。asks 是照着代码读出来的，不是运行出来的：地址全是运行时拼的、打包压缩过的代码，会有漏的。seen 是有人在后台预览里把这个前端真的跑起来时，它实际发出的请求（address 里变化的部分写成 :id，example 是其中一次的原样，answered 是草稿现在接不接得住）：这才是准的。seen 是空的，说明还没有人在预览里打开过它：请管理员在预览里把每个页面点一遍、把能做的操作做一遍，再来读一次。",
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A style of nothing but `url(` is read once: what it names is never longer than the style itself. The small
+    /// one first, so that a reading that goes back to the start fails before the big one asks for gigabytes.
+    #[test]
+    fn a_style_of_url_openers_is_read_once() {
+        for n in [1_000, 75_000] {
+            let css = "url(".repeat(n);
+            assert!(urls(&css).iter().map(String::len).sum::<usize>() <= css.len(), "{n} openers");
+            let page = format!("<style>{css}</style>");
+            assert!(followed("a.html", &page).iter().map(String::len).sum::<usize>() <= page.len(), "{n} openers in a page");
+        }
+        assert_eq!(urls("a { b: url( 'x.png' ) } /* url(y.png) */ c { d: URL(z.svg) } e { f: url(\"w x.png\") }"), ["x.png", "z.svg", "w"]);
+    }
 }
