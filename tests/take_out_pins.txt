@@ -835,6 +835,12 @@ src/schema.rs | pub const MAX_TEXT: usize = 100_000; | server.mjs MAX_TEXT
 src/schema.rs | pub const MAX_RICHTEXT: usize = 1_000_000; | server.mjs MAX_RICHTEXT
 src/schema.rs | pub(crate) const MAX_ITEMS: usize = 1000; | server.mjs MAX_ITEMS
 src/export/server.mjs | const MAX_TEXT = 100_000, MAX_RICHTEXT = 1_000_000, MAX_ITEMS = 1000; | server.mjs: the harness's limits on a value
+src/appdata.rs | pub const MAX_ROWS: usize = 1000; | server.mjs MAX_ROWS
+src/appdata.rs | pub const MAX_MANY: usize = 10_000; | server.mjs MAX_MANY
+src/export/server.mjs | const MAX_ROWS = 1000, MAX_MANY = 10_000; | server.mjs: the harness's limits on sql and sql.many
+src/appdata.rs | None if ended && !c.is_whitespace() => return Err("sql 一次只能有一条语句。".into()), | server.mjs: sql refuses a second statement as the harness does
+src/appdata.rs | _ => Err("sql 的第二个参数要是一个列表：按顺序填进语句里的 ?。".into()), | server.mjs: sql's values are a list, as in the harness
+src/owndb/sqlite.rs | Fail::statement(format!("sql 没有运行成功：{said}")) | server.mjs: a failing statement is worded as the harness words it
 src/shield.rs | let twice = percent_encoding::percent_decode_str(&once) | server.mjs: the address decoded twice, as the shield decodes it
 src/export/server.mjs | if (/\.\.[/\\]|\0/.test(loose(loose(req.url)))) { | server.mjs: refuses ../ like the shield, with its 403
 src/export/server.mjs | const MEMORY_MB = 32; | server.mjs: a worker's heap is the harness's 32 MB

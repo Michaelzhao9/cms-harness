@@ -2023,6 +2023,29 @@ const KIT: &[(&str, &str)] = &[
     ("_server/migrations/002-kit.sql", "CREATE TABLE kit_t(id INTEGER PRIMARY KEY, v TEXT);\nCREATE TABLE kit_u(id INTEGER PRIMARY KEY, v TEXT UNIQUE);"),
     ("_fn/kit_types.js", "export default () => {\n  sql.run('DELETE FROM kit_t');\n  for (const v of [5, -0, 2 ** 53, 2 ** 53 + 2, 1e21, 1e300, 0.5, NaN, Infinity, true]) sql.run('INSERT INTO kit_t(v) VALUES (?)', [v]);\n  return [sql('SELECT v, typeof(v) AS t FROM kit_t ORDER BY id'), sql.one(\"SELECT 'a' || ? AS c, json_object('n', ?) AS j, typeof(? + 0) AS p, ? / 2 AS h, typeof(?) AS big, typeof(?) AS low, typeof(?) AS top\", [5, 5, 7, 5, 2 ** 63, -(2 ** 63), 2 ** 63 - 1024])];\n};"),
     ("_fn/kit_rollback.js", "export default () => {\n  sql.run(\"INSERT OR IGNORE INTO kit_u(v) VALUES ('a')\");\n  const said = [];\n  try { sql.run(\"INSERT OR ROLLBACK INTO kit_u(v) VALUES ('a')\"); } catch { said.push('refused'); }\n  try { sql.run(\"INSERT INTO kit_u(v) VALUES ('after')\"); } catch { said.push('then refused'); }\n  return said;\n};"),
+    // What `sql` refuses and says, a BLOB, and an answer's keys in the order the harness writes them (compared as bytes).
+    ("_fn/kit_said.js", r#"export default () => {
+  const said = (f) => { try { f(); return 'ran'; } catch (e) { return e.message; } };
+  return {
+    z: [
+      said(() => sql('SELECT 1; SELECT 2')),
+      said(() => sql("SELECT ';' AS s;;")),
+      said(() => sql('PRAGMA user_version')),
+      said(() => sql('select * from _HC_migrations')),
+      said(() => sql('CREATE TABLE x(a)')),
+      said(() => sql('SELECT ?', 5)),
+      said(() => sql('SELECT * FROM nowhere')),
+      said(() => sql('WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 1001) SELECT n FROM c')),
+      said(() => sql.many('INSERT INTO kit_t(v) VALUES (?)', [[1], 2])),
+      said(() => sql.many('INSERT INTO kit_t(v) VALUES (?)', 3)),
+      said(() => sql.many('INSERT INTO nowhere(v) VALUES (?)', [[1]])),
+      said(() => sql.many('INSERT INTO nowhere(v) VALUES (?)', [])),
+    ],
+    blob: sql.one("SELECT x'0102' AS b, 1 AS a"),
+    nums: [1e21, 1e20, 2 ** 64, 2 ** 64 - 2048, 2 ** 63, -(2 ** 63), -(2 ** 63) - 2048, -(2 ** 64), 1e300, 0.1, -0, 2 ** 60, 1e-7, 5e-324, -1.5e-10, 123456.789],
+    'é': 2, B: 3, '😀': 4, 'ｱ': 5, a: { y: 1, x: [{ d: 1, c: 2 }] },
+  };
+};"#),
     ("_fn/kit_rows.js", "export default () => sql('SELECT v FROM kit_u ORDER BY id').map((r) => r.v)"),
     // What a run's context holds: the harness's globals, name for name, and the four of them JavaScript has not.
     ("_fn/kit_globals.js", "export default async () => {\n  const ticked = await new Promise((r) => queueMicrotask(() => r('micro')));\n  const failed = (f) => { try { f(); return false; } catch { return true; } };\n  return {\n    names: Object.getOwnPropertyNames(globalThis).sort(),\n    atomics: Object.getOwnPropertyNames(Atomics).sort(),\n    ticked,\n    performance: [Object.getOwnPropertyNames(performance).sort(), typeof performance.now(), typeof performance.timeOrigin],\n    b64: [atob('aGk='), atob('aGk'), atob(' aG k= '), btoa('hi'), btoa(1), atob(null).length, atob('AAEC/w==').split('').map((c) => c.charCodeAt(0))],\n    refused: [failed(() => atob('a b=')), failed(() => atob('*')), failed(() => btoa('中')), failed(() => atob()), failed(() => queueMicrotask(1))],\n    hidden: ['atob', 'btoa', 'performance', 'queueMicrotask'].map((k) => Object.getOwnPropertyDescriptor(globalThis, k).enumerable),\n  };\n};"),
@@ -2225,6 +2248,7 @@ async fn leaving_loses_nothing_on_the_sample_sites() {
             get("/_fn/kit_rollback".into()),
             get("/_fn/kit_rows".into()),
             get("/_fn/kit_globals".into()),
+            get("/_fn/kit_said".into()),
         ]);
         // The content API, for each list recognized and for the collection the kit made: after the functions, as
         // its writes go to the harness alone.
@@ -2268,6 +2292,10 @@ async fn leaving_loses_nothing_on_the_sample_sites() {
                 unsaid.extend(globals_differ(h, &n, &readme));
                 continue;
             }
+            if path == "/_fn/kit_said" && h.2 != n.2 {
+                unsaid.push(format!("GET /_fn/kit_said: {} / {}", String::from_utf8_lossy(&h.2), String::from_utf8_lossy(&n.2)));
+                continue;
+            }
             let Some(what) = differs(method, h, &n) else { continue };
             // What the take-out's README says is answered otherwise here, answered as it says: counted, not a
             // difference found.
@@ -2298,6 +2326,8 @@ async fn leaving_loses_nothing_on_the_sample_sites() {
         assert_eq!((&types[0][0], &types[1]["p"], &types[1]["big"]), (&json!({ "t": "text", "v": "5" }), &json!("integer"), &json!("real")), "{site}: a whole number is bound as an integer: {types}");
         let rolled: Vec<u16> = asks.iter().zip(&harness).filter(|(a, _)| a.1 == "/_fn/kit_rollback").map(|(_, h)| h.0).collect();
         assert_eq!((rolled, at("/_fn/kit_rows", "GET").2), (vec![500, 500], b"[]".to_vec()), "{site}: a statement that undid the run's writes ends it");
+        let refused = String::from_utf8_lossy(&at("/_fn/kit_said", "GET").2).into_owned();
+        assert!(refused.contains("一次只能有一条语句") && refused.contains("<2 字节>") && refused.contains("没有运行成功"), "{site}: {refused}");
         assert_eq!(harness.last().unwrap().0, 403, "{site}: out of the folder");
         let jots: Vec<(&str, u16)> = asks.iter().zip(&harness).filter(|(a, _)| a.1 == "/api/v1/content/jots").map(|(a, h)| (a.0, h.0)).collect();
         assert_eq!(jots, [("GET", 200), ("GET", 200), ("POST", 201), ("POST", 201), ("POST", 400)], "{site}: the content API read, took and refused");

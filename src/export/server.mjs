@@ -150,27 +150,45 @@ function param(v) {
   if (text === 'null') return null;
   return /^-?\d+$/.test(text) && BigInt(text) >= -(2n ** 63n) && BigInt(text) < 2n ** 63n ? BigInt(text) : v;
 }
-const params = (p) => (Array.isArray(p) ? p.map(param) : p && typeof p === 'object' ? Object.fromEntries(Object.entries(p).map(([k, v]) => [k, param(v)])) : []);
-const plain = (row) => (row ? Object.fromEntries(Object.entries(row).map(([k, v]) => [k, num(v)])) : row);
-
-// sql(text, params): the statement kinds a script may run, one statement at a time (HOST-API.md).
-function statement(text) {
-  const t = String(text).trim().replace(/;\s*$/, '');
-  const first = (t.match(/^[A-Za-z]+/) || [''])[0].toLowerCase();
-  if (!['select', 'with', 'insert', 'update', 'delete', 'replace'].includes(first)) throw new Error('sql 只能读和改数据（select、with、insert、update、delete、replace）。');
-  return prep(t);
+// The values for a statement's `?`, in order: a list, or nothing (`appdata::values`).
+function params(p) {
+  if (p === null || p === undefined) return [];
+  if (!Array.isArray(p)) throw new Error('sql 的第二个参数要是一个列表：按顺序填进语句里的 ?。');
+  return p.map(param);
 }
+// A row as the harness gives it: a BLOB as how long it is (`<2 字节>`).
+const plain = (row) => (row ? Object.fromEntries(Object.entries(row).map(([k, v]) => [k, ArrayBuffer.isView(v) ? `<${v.length} 字节>` : num(v)])) : row);
+
+// sql(text, params): the statement kinds a script may run, one statement at a time, refused and worded as the
+// harness refuses them (`appdata::allowed`).
+const STATEMENTS = ['select', 'with', 'insert', 'update', 'delete', 'replace'];
+function statement(text) {
+  const t = String(text).trim().replace(/;+$/, '').trim();
+  if (!STATEMENTS.includes(t.split(/[^A-Za-z]/)[0].toLowerCase())) throw new Error(`sql 只能读和改数据（${STATEMENTS.join('、')}）：建表、改表结构要写成迁移，放在 _server/migrations/ 下面，发布时生效。`);
+  // One statement: a `;` with something after it, outside quotes, is a second.
+  let quote = null, ended = false;
+  for (const c of t) {
+    if (quote) quote = c === quote ? null : quote;
+    else if (c === "'" || c === '"' || c === '`') quote = c;
+    else if (c === ';') ended = true;
+    else if (ended && /\S/u.test(c)) throw new Error('sql 一次只能有一条语句。');
+  }
+  const lower = t.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  if (['attach ', 'detach ', 'pragma ', 'load_extension'].some((w) => lower.includes(w)) || /(^|[^a-z0-9_])_hc_/.test(lower)) throw new Error('sql 不能连别的数据库、改设置，也不能碰 harness 自己的表（_hc_ 开头的：迁移记录 _hc_migrations、手动改动的记录 _hc_history）。');
+  if (lower.includes('u&"')) throw new Error('sql 里的名字不能写成 U&"…"（Unicode 转义）：直接写表名和列名。');
+  return t;
+}
+const MAX_ROWS = 1000, MAX_MANY = 10_000;
 function sqlCall(text, p, want) {
-  const st = statement(text);
-  const args = params(p ?? []);
+  const t = statement(text), args = params(p);
   const call = (method) => {
     try {
-      return Array.isArray(args) ? st[method](...args) : st[method](args);
+      return prep(t)[method](...args);
     } catch (e) {
       // A statement that ended the run's transaction (`INSERT OR ROLLBACK` on a conflict, a trigger's
       // `RAISE(ROLLBACK)`) ends the run, as in the harness: nothing after it is written on its own.
       if (current && !current.ended && gone()) throw new Error((current.ended = ROLLED_BACK));
-      throw e;
+      throw new Error(`sql 没有运行成功：${e.message}`);
     }
   };
   if (want === 'run') {
@@ -178,7 +196,9 @@ function sqlCall(text, p, want) {
     return { changes: Number(r.changes), last_id: Number(r.lastInsertRowid) };
   }
   if (want === 'one') return plain(call('get')) ?? null;
-  return call('all').map(plain);
+  const rows = call('all');
+  if (rows.length > MAX_ROWS) throw new Error(`sql 一次最多返回 ${MAX_ROWS} 行：加上 LIMIT，分几次取。`);
+  return rows.map(plain);
 }
 // Whether the run's transaction is gone, asked after a statement failed: `BEGIN` is refused inside a transaction;
 // outside one it opens one, let go at once.
@@ -192,17 +212,21 @@ const sql = Object.freeze(Object.assign((text, p) => sqlCall(text, p, 'all'), {
   one: (text, p) => sqlCall(text, p, 'one'),
   run: (text, p) => sqlCall(text, p, 'run'),
   many: (text, rows) => {
+    statement(text);
+    if (!Array.isArray(rows)) throw new Error('sql.many 的第二个参数要是一个列表，每一项是一行的值（也是一个列表）。');
+    if (rows.length > MAX_MANY) throw new Error(`sql.many 一次最多 ${MAX_MANY} 行：分几次写。`);
+    rows.forEach((row, i) => { try { params(row); } catch (e) { throw new Error(`第 ${i + 1} 行：${e.message}`); } });
     db.exec('SAVEPOINT many');
     let changes = 0, last = null;
-    try {
-      for (const row of rows ?? []) {
+    for (const [i, row] of rows.entries()) {
+      try {
         const r = sqlCall(text, row, 'run');
         changes += r.changes;
         last = r.last_id;
+      } catch (e) {
+        if (!current?.ended) db.exec('ROLLBACK TO many; RELEASE many');
+        throw new Error(`第 ${i + 1} 行：${e.message}`);
       }
-    } catch (e) {
-      if (!current?.ended) db.exec('ROLLBACK TO many; RELEASE many');
-      throw e;
     }
     db.exec('RELEASE many');
     return { changes, last_id: last };
@@ -623,7 +647,14 @@ function code(name) {
 // undone: a header the answer cannot carry fails the run.
 const FRAMING = ['content-length', 'transfer-encoding', 'connection', 'keep-alive', 'upgrade', 'te', 'trailer', 'proxy-connection'];
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const json = (v) => Buffer.from(JSON.stringify(v === undefined ? null : v) ?? 'null');
+// JSON as the harness writes it: an object's keys in the order of their UTF-8 bytes (`{"B":…,"a":…,"é":…}`), and a
+// whole number whose digits, as JavaScript writes them, are past 64 bits with its exponent (`1.8446744073709552e+19`;
+// `-(2 ** 63)` is written `-9223372036854776000`, past the least 64-bit integer).
+const bytewise = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+const ordered = (v) => (Array.isArray(v) ? `[${v.map(ordered).join(',')}]`
+  : v && typeof v === 'object' ? `{${Object.keys(v).sort(bytewise).map((k) => `${JSON.stringify(k)}:${ordered(v[k])}`).join(',')}}`
+  : Number.isInteger(v) && (v >= 2 ** 64 || v <= -(2 ** 63)) ? v.toExponential() : JSON.stringify(v));
+const json = (v) => Buffer.from(ordered(v === undefined ? null : v));
 // `out` is what the prelude's `go` sent: a plain value, or a reply with its binary body (`data`) beside it.
 function answerOf({ value, reply: out }, data) {
   if (!out) return { status: 200, headers: { 'content-type': JSON_TYPE }, bytes: json(value) };
@@ -639,7 +670,7 @@ function answerOf({ value, reply: out }, data) {
     const name = raw.toLowerCase();
     if (FRAMING.includes(name)) throw new Error(`reply 不能设 ${name}：回答怎么在连接上分段是服务器的事。`);
     if (!TOKEN.test(name)) throw new Error(`“${name}”不是一个能用的头名字。`);
-    const text = (v) => (typeof v === 'string' ? v : JSON.stringify(v));
+    const text = (v) => (typeof v === 'string' ? v : ordered(v));
     const values = name === 'set-cookie' && Array.isArray(value) ? value.map(text) : [text(value)];
     if (name === 'set-cookie' && !values.length) continue;
     for (const v of values) {
