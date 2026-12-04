@@ -35,6 +35,11 @@ const MAX_LITERAL: usize = 300;
 /// site (2,000 pages, 20 scripts) is far below it.
 const MAX_REACH_WORK: usize = 5_000_000;
 
+/// The longest address read for what it reaches, before its `?…` or `#…`: a stored path (`site::MAX_PATH`) with its
+/// escapes, a host and `..`s has room in it. A longer one reaches nothing: each is copied once for every folder it is
+/// read against, so the reading's cost (`MAX_REACH_WORK` counts addresses) stays bounded in bytes too.
+const MAX_ADDRESS: usize = 1024;
+
 /// The hosts this system answers on, as `host[:port]` (`ends::host_key`): the site's (`site`), where a
 /// surface's files are under its folder, and the surface's own (`end`), whose root is its folder. An absolute address
 /// to one of them is read as one from that root; to any other host it reaches nothing.
@@ -287,7 +292,7 @@ fn addresses(path: &str, text: &str, wanted: &HashSet<String>, end: &str, hosts:
     out.extend(said.into_iter().filter(|a| !key(a)));
     modules.retain(|a| !key(a));
     for list in [&mut out, &mut modules] {
-        list.retain(|a| wanted.contains(&last(a)));
+        list.retain(|a| a.split(['?', '#']).next().unwrap_or("").len() <= MAX_ADDRESS && wanted.contains(&last(a)));
         list.sort();
         list.dedup();
     }
@@ -2227,6 +2232,22 @@ mod tests {
             ("icon.p12", ""), ("backup.tar", ""), ("Logo.PNG", ""),
         ];
         assert_eq!(held(&files), ["Logo.PNG", "backup.tar", "click.key", "icon.p12", "id.pem", "server.key", "server.pem"]);
+    }
+
+    #[test]
+    fn an_address_longer_than_any_path_reaches_nothing_and_is_not_kept() {
+        // A string of megabytes whose last name is a file's, in a script that 2,000 pages in folders of their own reach.
+        let long = format!(r#"const a = "/{}/b.js";"#, "x".repeat(4 << 20));
+        let wanted = HashSet::from(["b.js".to_string()]);
+        assert!(addresses("app.js", &long, &wanted, "", &Hosts::default()).0.is_empty());
+        let mut files: Vec<(String, String)> = (0..2000).map(|n| (format!("p{n}/index.html"), r#"<script src="/app.js"></script>"#.to_string())).collect();
+        files.extend([("app.js".to_string(), long), ("b.js".to_string(), String::new())]);
+        let (out, cut) = reach(&files, "", &Hosts::default(), MAX_REACH_WORK);
+        assert_eq!((out, cut), (HashSet::from(["b.js".to_string()]), false));
+        // One as long as a path may be, escaped, still reaches.
+        let v = "v".repeat(site::MAX_PATH - 10);
+        let page = format!(r#"<script src="/{}/b.js"></script>"#, v.replace('v', "%76"));
+        assert_eq!(held(&[("index.html", &page), (&format!("{v}/b.js"), ""), ("b.js", "")]), ["b.js"]);
     }
 
     #[test]
