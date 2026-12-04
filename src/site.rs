@@ -488,6 +488,30 @@ pub fn robots(origin: &str) -> String {
     format!("User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\nDisallow: /_hc/\nDisallow: /account/\nDisallow: /mcp\n\nSitemap: {origin}/sitemap.xml\n")
 }
 
+/// A file of a front end that came in as it was is that only where the setting that says so (`setting:as_is`, and
+/// `setting:ends`, which names its 端) is: published without it, the live site would read the page as a template.
+/// Such a file, listed while only the draft of the setting marks it, goes live with that setting or not at all. The
+/// setting is not added here: it is the whole system's, and whoever lists it is checked for it as for any target.
+/// ponytail: asked by the `publish` tool (the admin's publish page goes through it); a publish that calls
+/// `changes::publish` with its own list (a schedule, an approved request, an undone release, a channel) does not ask
+/// it yet: the one place for all of them is `changes::run_publish`.
+pub fn as_is_along(conn: &Connection, list: &[crate::changes::Target]) -> Result<(), String> {
+    use crate::changes::Target;
+    let newly = |p: &str| as_is(conn, Mode::Preview, p).is_some() && as_is(conn, Mode::Live, p).is_none();
+    let Some(file) = list.iter().find(|t| matches!(t, Target::File(p) if newly(p))) else { return Ok(()) };
+    let missing: Vec<String> = [AS_IS, "ends"]
+        .into_iter()
+        .filter(|name| crate::changes::setting(conn, name, true) != crate::changes::setting(conn, name, false))
+        .map(|name| Target::Setting(name.to_string()))
+        .filter(|t| !list.contains(t))
+        .map(|t| t.to_string())
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!("“{file}”是原样导入的前端里的页面：要和 {} 一起发布，不然线上会把它当模板来读。请把它们也列进 targets。", missing.join("、")))
+}
+
 /// The 端 a wrapped front end lives in as it came (`AS_IS`), when `path` (no leading slash) is in one: its name
 /// (`""`: the site itself) and what was said of it. Its pages are sent as they are, never read as templates.
 pub fn as_is(conn: &Connection, mode: Mode, path: &str) -> Option<(String, Value)> {

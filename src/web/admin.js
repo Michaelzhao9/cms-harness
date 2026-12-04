@@ -1439,12 +1439,12 @@ let goOnTag = 'p';
 // That paragraph while it is being written in: begun empty by Enter. An edit the person ends sends its words (none
 // takes it out again); one that ends without the person (the page drew it away) sends nothing, the frame may not
 // ask for it, and the admin takes the paragraph out itself (`dropBegun`), which the server does only while it is
-// empty in its file.
+// empty in its file. It is said of the load that drew it (`drawn`, `page`): the frame may be on another page now.
 let begun = null;
 function dropBegun() {
-  const { src, tag } = begun;
+  const { src, tag, drawn, page } = begun;
   begun = null;
-  canvasSave('/admin/canvas/text', { src, tag, text: '', was: '', field: '', page: shown?.file || '' })
+  canvasSave('/admin/canvas/text', { src, tag, text: '', was: '', field: '', page, drawn })
     .then((out) => { if (out.reload) reloadFrames(); })
     .catch(() => {});
 }
@@ -1486,7 +1486,7 @@ if (frame) {
       queueMicrotask(() => canvasWhy(whyTaken(c), tr(`把“${c.was}”改成“${c.text}”`, `Change “${c.was}” to “${c.text}”`)));
     } else if (m.type === 'hc:ready' && goOn) {
       post({ type: 'hc:edit', src: goOn });
-      begun = { src: goOn, tag: goOnTag };
+      begun = { src: goOn, tag: goOnTag, drawn: shown?.drawn || '', page: shown?.file || '' };
       goOn = null;
     } else if (m.type === 'hc:text' && m.refused === 'pieces') {
       const was = String(m.was || '');
@@ -1505,7 +1505,8 @@ if (frame) {
       canvasSave('/admin/canvas/text', { src: m.src, tag, text: m.text, was: typeof m.was === 'string' ? m.was : '', pieces, field, next: m.next ? '1' : '', page: shown?.file || '' })
         .then((out) => {
           goOn = typeof out.edit === 'string' ? out.edit : null;
-          goOnTag = tag || 'p';
+          // As the server begins it: an item after an item, else a paragraph.
+          goOnTag = tag === 'li' ? 'li' : 'p';
           // A record that was never live took its address from the title just written: its page is there now.
           if (out.path) return navTo(out.path);
           // A text the page shows from a record was changed there: say where, as a draft.
@@ -1548,7 +1549,7 @@ function canvasTier() {
 const STAYS = /\/canvas\/(style|text|reset|link|alt)$/;
 async function canvasSave(url, fields, into = null) {
   // Said by the admin, never by the frame: which load of the page the edit comes from (`on_drawn`).
-  const res = await fetch(url, { method: 'POST', body: form({ ...fields, drawn: shown?.drawn || '' }), headers: { 'x-hc-fetch': '1' }, credentials: 'same-origin' });
+  const res = await fetch(url, { method: 'POST', body: form({ drawn: shown?.drawn || '', ...fields }), headers: { 'x-hc-fetch': '1' }, credentials: 'same-origin' });
   return saved(res, STAYS.test(url) ? fields.src : null, into);
 }
 
