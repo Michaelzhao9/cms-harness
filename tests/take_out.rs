@@ -388,6 +388,18 @@ async fn a_system_whose_tables_are_on_a_server_goes_out_without_them_and_says_wh
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[tokio::test]
+async fn a_take_out_makes_the_folders_it_goes_into() {
+    let app = app();
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<h1>首页</h1>", "note": "t" }));
+    publish_all(&app);
+    let parent = out("parents");
+    let dir = parent.join("2026").join("shop");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    assert!(read(&dir, "site/index.html").contains("首页"));
+    let _ = std::fs::remove_dir_all(parent);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_take_out_is_its_owner_s_alone() {

@@ -293,6 +293,9 @@ pub async fn take_out(app: &Shared, sys: &crate::System, dir: &Path) -> Result<T
     let part = dir.with_file_name(format!(".{name}-{:016x}.part", rand::random::<u64>()));
     // Account names and password hashes go in it: the owner's alone, as every copy of a database the harness makes
     // (`store::private_file`). What is made inside it is reached through it, and the rename keeps it.
+    if let Some(parent) = part.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("建不了 {}：{e}", parent.display()))?;
+    }
     let mut made = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
