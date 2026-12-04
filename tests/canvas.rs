@@ -713,8 +713,12 @@ async fn the_system_takes_edits_for_so_many_things_drawn() {
 fn the_preview_names_a_drawn_element_by_its_kind_and_by_its_place() {
     let src = include_str!("../src/web/preview.js");
     let (from, to) = (src.find("  const TAG = ").unwrap(), src.find("  const splitKey = ").unwrap());
+    // The lists it reads by index (`each`, `filter` and the others), taken where the script takes them.
+    let (tools, tools_end) = (src.find("  const apply = Reflect.apply").unwrap(), src.find("  const dataOf = ").unwrap());
     let script = format!(
         r#"
+const window = globalThis;
+{}
 const overlay = {{ contains: () => false }};
 {}
 // An element as the frame reads one: tag, id, classes, attributes, its parent and children, and the anchor around it.
@@ -739,6 +743,7 @@ const toast = E("div");
 E("body", {{ dataset: {{ hcBody: "index.html#4" }} }}, [E("div", {{ dataset: {{ hcSrc: "index.html#5" }} }}), toast]);
 JSON.stringify([subsOf(links[1]), subsOf(act), subsOf(login), subsOf(toast)])
 "#,
+        &src[tools..tools_end],
         &src[from..to]
     );
     let rt = rquickjs::Runtime::new().unwrap();
