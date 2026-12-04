@@ -199,12 +199,16 @@ try {
     await key('Escape');
     seen.menu_then = await until(state, (s) => s?.sel === 'section.row', 5000);
     seen.menu_after = await state();
-    // Escape during a drag: it is called off, the card is where it was and stays selected; the release does nothing.
+    await key('Escape');
+    seen.menu_third = await until(state, (s) => s?.sel === 'main', 5000);
+    // Escape during a drag: it is called off, the card is where it was and stays selected. The button is held on
+    // past the time a click's own swallowing lasts (400 ms) and let go outside the card: the release does nothing.
+    const held = async () => { await key('Escape'); await sleep(600); };
     await selectCard();
-    await drag('.k2', 0.04, 0.08, 40, 80, 0, async () => { seen.dragging = await state(); await key('Escape'); });
+    await drag('.k2', 0.04, 0.08, 40, 200, 0, async () => { seen.dragging = await state(); await held(); });
     seen.drag_off = await until(state, (s) => backAt(seen.start)(s) && s.sel === 'div.card.k2', 5000);
-    // The same during a resize from its corner.
-    await drag('#hc-overlay .hc-handle[data-dir="se"]', 0.5, 0.5, 60, 30, 0, async () => { seen.sizing = await state(); await key('Escape'); });
+    // The same during a resize from its corner, let go over the next card.
+    await drag('#hc-overlay .hc-handle[data-dir="se"]', 0.5, 0.5, 120, -40, 0, async () => { seen.sizing = await state(); await held(); });
     seen.size_off = await until(state, (s) => s?.ws[1] === seen.start.ws[1] && s.sel === 'div.card.k2', 5000);
     // While the heading is typed in: keys an input method takes (Enter, then Escape) leave the typing as it is; the
     // plain Escape ends it, the heading still selected.
@@ -301,6 +305,7 @@ try {
     seen.many = await until(state, (s) => s?.n === 3 && s.tops.every((t) => t > seen.start.tops[0] + 100), 10000);
     seen.many_note = await until(() => inPage(NOTE), (n) => NOT_COPIED.test(n), 5000);
     seen.many_line = await until(line, (l) => l?.ids === 3, 10000);
+    seen.many_note_after = await inPage(NOTE);
     await undo();
     seen.many_undone = await until(state, backAt(seen.start), 15000);
     // An arrow press and at once a width: the press is saved for the width it was made at.
@@ -322,6 +327,7 @@ try {
     seen.moved = await until(state, (s) => s?.tops.every((t) => t > seen.start.tops[0] + 100), 15000);
     seen.note = await until(() => inPage(NOTE), (n) => NOT_COPIED.test(n), 5000);
     seen.line = await until(line, (l) => l?.changes === 1, 10000);
+    seen.note_after = await inPage(NOTE);
     await undo();
     seen.end = await until(state, backAt(seen.start), 15000);
   } else if (what === 'drawn') {
@@ -331,6 +337,7 @@ try {
     seen.moved = await until(state, (s) => s?.drawn && s.drawn[1] > seen.start.drawn[1] + 100, 10000);
     seen.note = await until(() => inPage(NOTE), (n) => NOT_COPIED.test(n), 5000);
     seen.line = await until(line, (l) => l?.changes === 1, 10000);
+    seen.note_after = await inPage(NOTE);
     await undo();
     seen.undone = await until(state, (s) => s?.drawn && s.drawn[1] === seen.start.drawn[1], 15000);
     // Selected with a long press (the button keeps a quick one), Cmd+A selects no more: Escape then goes out to

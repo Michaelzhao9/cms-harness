@@ -1893,12 +1893,12 @@ fn own_looks(src: &str, from: usize, count: usize) -> String {
         out.replace_range(*a..*b, &format!(" {STYLED}=\"{new}\""));
     }
     let (mut w, _) = written(&out);
+    // Every copy of an id takes its rules: a file copied before may hold one id on several elements.
     let again: Vec<_> = w
         .iter()
-        .filter_map(|((page, el, tier), props)| {
+        .flat_map(|((page, el, tier), props)| {
             let (base, sub) = split_key(el);
-            let (.., new) = fresh.iter().find(|f| f.1 == base)?;
-            Some(((page.clone(), sub.map_or(new.clone(), |sub| format!("{new} {sub}")), tier.clone()), props.clone()))
+            fresh.iter().filter(move |f| f.1 == base).map(move |(.., new)| ((page.clone(), sub.map_or(new.clone(), |sub| format!("{new} {sub}")), tier.clone()), props.clone()))
         })
         .collect();
     if again.is_empty() {
@@ -3008,6 +3008,15 @@ mod tests {
         let w = written(&out).0;
         let translate = |el: &str| w[&(String::new(), el.to_string(), "all".to_string())]["translate"].clone();
         assert_eq!((translate(&div), translate(&div2)), (json!("40px 10px"), json!("0px 120px")));
+        // A file copied before ids were the copy's own has two elements with one id: copied together, each gets an
+        // id of its own and each the look.
+        let twice = published.replacen("<h3 data-hc-style", &format!("<h3 data-hc-style=\"{h3}\">甲</h3><h3 data-hc-style"), 1);
+        let n = tags(&twice).iter().position(|t| t.name == "div").unwrap() + 1;
+        let (copied, from, _) = restructure(&twice, n, true).unwrap();
+        let (a, b) = (mark(&copied, from + 1), mark(&copied, from + 2));
+        let w = written(&copied).0;
+        let at = |el: &str| w.get(&("/about".to_string(), el.to_string(), "all".to_string())).cloned();
+        assert!(a != b && a != h3 && b != h3 && at(&a).is_some() && at(&a) == at(&h3) && at(&b) == at(&h3), "{copied}");
         // A copy with nothing written for it is the bytes again.
         let (plain, ..) = restructure(src, 5, true).unwrap();
         assert!(plain.contains("<div class=\"k\"><h3>甲</h3></div><div class=\"k\"><h3>甲</h3></div>"), "{plain}");

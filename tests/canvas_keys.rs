@@ -132,8 +132,9 @@ async fn escape_goes_one_level_out_calls_off_a_drag_and_writes_nothing() {
     assert_eq!(seen["admin_out"]["sel"], "section.row", "{seen}");
     // A menu of the admin open: Escape closes it and nothing else; the next one goes one level out.
     assert_eq!(seen["menu_closed"], true, "{seen}");
-    assert_eq!((&seen["menu_then"]["sel"], &seen["menu_after"]["sel"]), (&json!("section.row"), &json!("section.row")), "{seen}");
-    // Escape during a drag and during a resize: each called off, the card where and as large as it was, selected.
+    assert_eq!((&seen["menu_then"]["sel"], &seen["menu_after"]["sel"], &seen["menu_third"]["sel"]), (&json!("section.row"), &json!("section.row"), &json!("main")), "{seen}");
+    // Escape during a drag and during a resize, the button held on and let go elsewhere: each called off, the card
+    // where and as large as it was, still selected.
     assert!(num(&seen["dragging"], "tops", 1) > num(&seen["start"], "tops", 1) + 40, "the drag moved it: {seen}");
     assert_eq!(seen["drag_off"]["sel"], "div.card.k2", "{seen}");
     cards_as_published(&seen, "drag_off");
@@ -232,6 +233,7 @@ async fn a_refused_copy_several_selected_and_a_nudge_before_a_width() {
     assert_eq!(seen["all"]["boxes"], 3, "{seen}");
     all_moved(&seen, "many");
     says_not_copied(&seen, "many_note");
+    says_not_copied(&seen, "many_note_after");
     assert_eq!(seen["many_line"]["ids"], 3, "{seen}");
     cards_as_published(&seen, "many_undone");
     // An arrow press and at once 2: the press is saved for the width it was made at, not the tablet's.
@@ -250,6 +252,7 @@ async fn a_card_of_a_list_let_go_with_alt_is_moved_not_copied() {
     let Some((seen, app)) = run("a_card_of_a_list_let_go_with_alt_is_moved_not_copied", "list", &page).await else { return };
     all_moved(&seen, "moved");
     says_not_copied(&seen, "note");
+    says_not_copied(&seen, "note_after");
     assert_eq!(seen["line"]["changes"], 1, "{seen}");
     cards_as_published(&seen, "end");
     untouched(&app, &seen, &page);
@@ -262,6 +265,7 @@ async fn what_the_page_script_draws_is_moved_alone_and_a_shadow_field_keeps_its_
     // Let go with Alt: the one button, moved; the bar says it was not copied; one undo puts it back.
     assert_eq!(seen["moved"]["buttons"], 1, "{seen}");
     says_not_copied(&seen, "note");
+    says_not_copied(&seen, "note_after");
     assert_eq!(seen["line"]["changes"], 1, "{seen}");
     assert_eq!(seen["undone"]["drawn"], seen["start"]["drawn"], "{seen}");
     // Selected, Cmd+A adds nothing to it; Escape goes out to what holds it.

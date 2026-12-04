@@ -667,6 +667,7 @@
   let nudgeSave = null;
   const flushNudge = () => { if (nudgeSave) nudgeSave(); };
   let swallow = false; // the click that ends a long press selects, it does not navigate
+  let calledOff = false; // a gesture Escape called off while the button was down: its release does nothing
   const INTERACTIVE = "a[href], area[href], button, input, select, textarea, label, summary, video, audio, [contenteditable], [onclick], [role=button]";
   // Controls the visitor works with: pressing, dragging or typing in them never edits the page.
   const CONTROLS = "input, textarea, select, option, video, audio, [contenteditable], [draggable=true]";
@@ -1329,6 +1330,7 @@
   };
   onPerson(document, "pointerdown", (e) => {
     if (!e.isTrusted) return;
+    calledOff = false;
     // A press on the page: what the admin has open over it (a menu) closes, as it would for a press beside it.
     if (e.button === 0) send({ type: "hc:down" });
     if (tool && e.button === 0 && !picking) {
@@ -1412,6 +1414,8 @@
   }, true);
   onPerson(document, "pointerup", (e) => {
     if (!e.isTrusted) return;
+    // However long after the Escape it comes, the click it ends selects nothing.
+    if (calledOff) { calledOff = false; swallowNext(); return; }
     const f = framing;
     framing = null;
     if (f && f.box) {
@@ -1648,7 +1652,7 @@
     // Safari sends the Enter that ends a composition just after it ends.
     if (e.isComposing || e.keyCode === 229 || (e.key === "Enter" && Date.now() - composedAt < 80)) return;
     // Escape with a drag or a resize under way calls it off, as the browser's pointercancel does.
-    if (e.key === "Escape" && drag) { e.preventDefault(); callOff(); swallowNext(); return; }
+    if (e.key === "Escape" && drag) { e.preventDefault(); callOff(); calledOff = true; return; }
     if (tool && e.key === "Escape") { e.preventDefault(); drawing = null; send({ type: "hc:key", key: "escape" }); redraw(); return; }
     if (editing) {
       if (e.key === "Escape") { e.preventDefault(); finishEdit(false); }
