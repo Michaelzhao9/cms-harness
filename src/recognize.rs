@@ -335,6 +335,18 @@ fn is_date(s: &str) -> bool {
     year && (2..=5).contains(&rest.len()) && rest.iter().all(|p| p.len() <= 2 && p.bytes().all(|c| c.is_ascii_digit()))
 }
 
+/// A date `is_date` accepts, written `YYYY-MM-DD`, with its time after a space when it has one (`HH:MM[:SS]`).
+fn iso_date(s: &str) -> Option<String> {
+    if !is_date(s) {
+        return None;
+    }
+    let parts: Vec<&str> = s.trim().split(['-', '/', '.', '年', '月', '日', ' ', ':']).filter(|p| !p.is_empty()).collect();
+    let two = |p: &str| format!("{p:0>2}");
+    let day = format!("{}-{}-{}", parts[0], two(parts[1]), two(parts[2]));
+    let time: Vec<String> = parts[3..].iter().map(|p| two(p)).collect();
+    Some(if time.is_empty() { day } else { format!("{day} {}", time.join(":")) })
+}
+
 fn is_number(s: &str) -> bool {
     let s = s.trim().trim_start_matches(['¥', '$', '￥', '€', '£']);
     !s.is_empty() && s.as_bytes()[0].is_ascii_digit() && s.bytes().all(|c| c.is_ascii_digit() || c == b',' || c == b'.') && s.matches('.').count() <= 1
@@ -1331,8 +1343,11 @@ fn shown(field: &Value, page: &str, found: &[(String, String, String, (usize, us
     match kind {
         "picture" | "link" => address(&one.2),
         "rich_text" => json!(one.2.trim()),
-        _ if field["after_colon"] == true => json!(after_colon(&decode(&one.2))),
-        _ => json!(decode(&one.2)),
+        _ => {
+            let text = decode(&one.2);
+            let text = if field["after_colon"] == true { after_colon(&text).to_string() } else { text };
+            json!(if kind == "date" { iso_date(&text).unwrap_or(text) } else { text })
+        }
     }
 }
 
@@ -1510,6 +1525,9 @@ mod tests {
 
     #[test]
     fn dates_numbers_and_addresses() {
+        assert_eq!(iso_date("2024年5月7日").as_deref(), Some("2024-05-07"));
+        assert_eq!(iso_date("2024/5/7 9:30").as_deref(), Some("2024-05-07 09:30"));
+        assert_eq!(iso_date("May 7"), None);
         assert!(is_date("2024-03-05") && is_date("2024年3月5日") && is_date("2024/03/05 10:20") && !is_date("2024") && !is_date("W-10"));
         assert!(is_number("1,200.50") && is_number("¥ 90".replace(' ', "").as_str()) && !is_number("W-10") && !is_number(""));
         assert_eq!(resolve("a/b.html", "../img/x.jpg?v=1").as_deref(), Some("img/x.jpg"));
