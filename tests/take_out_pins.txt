@@ -347,11 +347,11 @@ src/pages.rs | false => crate::wrap::point_home(name, &text, &hosts), | README h
 src/pages.rs | text.replace(&format!("\"{h}"), "\"") | README hosts: removed from JSON files
 src/pages.rs | base: format!("/{end}"), routes_itself: said["routes_itself"] == true | README/as_is: the harness moved an as-is front end's own addresses under /<端>/
 src/pages.rs | inject.push_str(&format!("<script type=\"importmap\">{map}</script>")); | system.json import_map: written into drawn pages
-src/export.rs | let stored = if take_out && rel != "robots.txt" { stored(&sys.conn(), rel)? } else { None }; | README/import_map: as-is files go out as stored, not drawn
+src/export.rs | let stored = if take_out && rel != "robots.txt" { stored(&sys.conn(), &sys.site_files(), rel)? } else { None }; | README/import_map: as-is files go out as stored, not drawn
 src/pages.rs | return Ok(self.page(&own, json!({}), StatusCode::OK)); | README/as_is: 200.html answers with status 200
 src/pages.rs | if !names_file { | README/as_is: the 200.html fallback is only for addresses whose last segment has no .
 src/export.rs | write(&root.join("404.html"), page.as_bytes())?; | README: 404.html exists only when written (system site)
-src/export.rs | false => stored(&sys.conn(), &format!("{surface}index.html"))?, | as_is about: a front end that routes itself without 200.html gets its home page as one
+src/export.rs | false => stored(&sys.conn(), &sys.site_files(), &format!("{surface}index.html"))?, | as_is about: a front end that routes itself without 200.html gets its home page as one
 src/schema.rs | (Relation, Some(t)) if valid_name(t) => {} | README/people id: no field type points at people (only _owner)
 src/members.rs | pub const MEMBERS: &str = "_members"; | README views: collection _members is the people
 src/appdata.rs | v["max_body_mb"].as_f64() | README server.json: max_body_mb in MB
