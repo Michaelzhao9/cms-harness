@@ -173,12 +173,7 @@ pub fn normalize(s: &str) -> Option<String> {
     ok.then_some(s)
 }
 
-/// The host of an origin or a Host header, lowercase, without a default port.
-pub(crate) fn host_key(s: &str) -> String {
-    let s = s.to_ascii_lowercase();
-    let host = s.split_once("://").map_or(s.as_str(), |(_, h)| h);
-    host.strip_suffix(":443").or_else(|| host.strip_suffix(":80")).unwrap_or(host).to_string()
-}
+pub(crate) use crate::ends::host_key;
 
 /// The origin of a language's own domain (the languages' `domain`), when `host` is one: a page there is posted
 /// from it, so it is the address a browser's write must come from. The site's own host is asked nothing.

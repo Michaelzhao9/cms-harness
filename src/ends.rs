@@ -205,6 +205,14 @@ pub fn save_subdomains(ledger: &Connection, on: bool) -> Result<(), String> {
     done.map(drop).map_err(|e| format!("保存网址设置失败：{e}"))
 }
 
+/// The host of an origin or a Host header, lowercase, without a default port. Here, not in the web layer: a wrap
+/// asks it too, to tell an address on this site's own host from one elsewhere.
+pub(crate) fn host_key(s: &str) -> String {
+    let s = s.to_ascii_lowercase();
+    let host = s.split_once("://").map_or(s.as_str(), |(_, h)| h);
+    host.strip_suffix(":443").or_else(|| host.strip_suffix(":80")).unwrap_or(host).to_string()
+}
+
 /// The origin of surface `name` on its own subdomain: `https://teacher.example.com` beside `https://example.com`.
 pub fn origin_of(app: &crate::App, name: &str) -> String {
     match app.origin.split_once("://") {

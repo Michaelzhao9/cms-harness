@@ -31,7 +31,7 @@ const MAX_LITERAL: usize = 300;
 /// site (2,000 pages, 20 scripts) is far below it.
 const MAX_REACH_WORK: usize = 5_000_000;
 
-/// The hosts this system answers on, as `host[:port]` (`web::address::host_key`): the site's (`site`), where a
+/// The hosts this system answers on, as `host[:port]` (`ends::host_key`): the site's (`site`), where a
 /// surface's files are under its folder, and the surface's own (`end`), whose root is its folder. An absolute address
 /// to one of them is read as one from that root; to any other host it reaches nothing.
 #[derive(Default)]
@@ -44,8 +44,8 @@ impl Hosts {
     /// The site's host from its address (`App::origin`) with its `www.` twin (sent on to it), and the surface `end`'s
     /// own subdomain (sent to its folder when surfaces are not on subdomains).
     pub fn of(app: &App, end: &str) -> Hosts {
-        let site = crate::web::address::host_key(&app.origin);
-        let end = if end.is_empty() { vec![] } else { vec![crate::web::address::host_key(&crate::ends::origin_of(app, end))] };
+        let site = crate::ends::host_key(&app.origin);
+        let end = if end.is_empty() { vec![] } else { vec![crate::ends::host_key(&crate::ends::origin_of(app, end))] };
         Hosts { site: vec![format!("www.{site}"), site], end }
     }
 }
@@ -142,7 +142,7 @@ fn resolve(base: &str, addr: &str, end: &str, hosts: &Hosts) -> Option<String> {
     let (addr, on_site) = match addr.strip_prefix("//").or(web) {
         Some(rest) => {
             let (host, path) = rest.find('/').map_or((rest, "/"), |i| (&rest[..i], &rest[i..]));
-            let host = crate::web::address::host_key(host);
+            let host = crate::ends::host_key(host);
             match (hosts.site.contains(&host), hosts.end.contains(&host)) {
                 (true, _) => (path, true),
                 (_, true) => (path, false),
