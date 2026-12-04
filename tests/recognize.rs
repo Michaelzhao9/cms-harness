@@ -1062,7 +1062,7 @@ async fn a_site_s_own_form_is_answered_and_what_it_sends_is_a_row_in_the_admin()
     assert!(form("GET /index.html")["stores_into"].is_null());
 
     // Drafted, nothing live: the back end that answers the form; its page as it came.
-    let pending: Vec<String> = ok(&app, &builder(), "list_pending", json!({})).as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
+    let pending: Vec<String> = ok(&app, &builder(), "list_pending", json!({}))["items"].as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
     for f in ["_server/routes.json", "_server/forms.json", "_server/_fn/inbox_send.js", "_server/migrations/001-inbox-senders.sql", "_server/migrations/002-inbox-send.sql"] {
         assert!(pending.contains(&format!("file:{f}")), "{f}: {pending:?}");
     }
