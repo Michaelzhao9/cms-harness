@@ -503,7 +503,7 @@ async fn twenty_members_in_one_office_call_their_functions_through_the_door() {
 #[test]
 fn an_address_a_route_answers_is_a_call_and_not_a_page() {
     let (s, t) = (Shield::default(), Instant::now());
-    let routed = |client: &str, ua: &str, at: Instant| s.check_routed(client, None, "GET", "/session/me", true, false, ua, None, false, at);
+    let routed = |client: &str, ua: &str, at: Instant| s.check_routed(client, None, "GET", "/session/me", true, false, false, ua, None, false, at);
     // A program may ask it, as it may ask anything under /api: an app, another server, a script.
     for ua in ["curl/8.4.0", "python-requests/2.32", "axios/1.7.2", "okhttp/4.12.0", "Go-http-client/2.0"] {
         assert!(matches!(get(&s, ua, "/session/me", ua, t), Verdict::Blocked(_)) || ua.starts_with("okhttp"), "{ua}: unrouted, the same address is a page");
@@ -609,4 +609,68 @@ async fn a_call_to_the_key_api_without_a_valid_key_counts_as_any_other_and_can_s
     assert_eq!(from(&app, peer, Request::get("/api/v1/tools"), None).await, StatusCode::FORBIDDEN, "the key API too, without a key");
     assert_eq!(from(&app, peer, Request::get("/api/v1/tools"), Some(&k)).await, StatusCode::OK, "a valid key still gets through");
     assert_eq!(from(&app, "203.0.113.9", Request::get("/"), None).await, StatusCode::OK, "nobody else is");
+}
+
+/// A POST from `client` to `path` on `host`, as a browser sends a form.
+async fn posted(app: &cms_harness::Shared, host: &str, path: &str, client: u8) -> (StatusCode, String) {
+    posted_from(app, host, path, client, &[]).await
+}
+
+/// `posted`, with `headers` besides.
+async fn posted_from(app: &cms_harness::Shared, host: &str, path: &str, client: u8, headers: &[(&str, &str)]) -> (StatusCode, String) {
+    let peer = std::net::SocketAddr::from(([198, 51, 100, client], 4000));
+    let mut req = Request::post(path).header(header::HOST, host).header(header::USER_AGENT, CHROME).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    let req = req.extension(axum::extract::ConnectInfo(peer)).body(axum::body::Body::from("name=a")).unwrap();
+    let resp = cms_harness::api::router(app.clone()).oneshot(req).await.unwrap();
+    let s = resp.status();
+    let b = http_body_util::BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+    (s, String::from_utf8_lossy(&b).into_owned())
+}
+
+/// A route lets an address that looks like a probe through only for its own system, on the hosts that system
+/// answers: system b's `POST /b.php` is b's on its 端's address and still a probe on the site's; the site's
+/// `POST /a.php` is the site's on its own address and still a probe on b's. A refused one shuts its sender out,
+/// as any probe does.
+#[tokio::test]
+async fn a_route_opens_a_probe_shaped_address_only_on_its_own_systems_hosts() {
+    let app = app_at("https://example.com");
+    let _ = app.env_end_subdomains.set(true);
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "create_system", serde_json::json!({ "name": "b", "title": "B", "note": "建" }));
+    ok(&app, &builder(), "set_end", serde_json::json!({ "system": "b", "name": "bend", "title": "B 端", "note": "建" }));
+    for (system, path) in [("site", "/a.php"), ("b", "/b.php")] {
+        let file = |name: &str, content: String| ok(&app, &builder(), "write_site_file", serde_json::json!({ "system": system, "path": name, "content": content, "note": "写" }));
+        file("_server/_fn/hello.js", format!("export default () => 'answered by {system}'"));
+        file("_server/routes.json", format!(r#"[{{"method": "POST", "path": "{path}", "fn": "hello"}}]"#));
+        file("_server/interface.md", format!("- POST {path}：回答 {system}\n"));
+        ok(&app, &builder(), "publish", serde_json::json!({ "system": system, "note": "发布" }));
+    }
+    let (s, body) = posted(&app, "example.com", "/a.php", 1).await;
+    assert!(s == StatusCode::OK && body.contains("answered by site"), "{s} {body}");
+    let (s, body) = posted(&app, "bend.example.com", "/b.php", 2).await;
+    assert!(s == StatusCode::OK && body.contains("answered by b"), "{s} {body}");
+
+    assert_eq!(posted(&app, "example.com", "/b.php", 3).await.0, StatusCode::FORBIDDEN, "b's route, the site's host");
+    assert_eq!(fetch_from(&app, "example.com", "/", 3).await, StatusCode::FORBIDDEN, "shut out");
+    assert_eq!(posted(&app, "bend.example.com", "/a.php", 4).await.0, StatusCode::FORBIDDEN, "the site's route, b's host");
+    assert_eq!(fetch_from(&app, "bend.example.com", "/", 4).await, StatusCode::FORBIDDEN, "shut out");
+    // On the site's own host a request is the surface's whose page it says it came from (`X-HC-End`, a Referer under
+    // its folder), as the front door hands it on: there b's route answers it, so it is b's own address.
+    for (n, from) in [(7, ("x-hc-end", "bend")), (8, ("referer", "https://example.com/bend/contact"))] {
+        let (s, body) = posted_from(&app, "example.com", "/b.php", n, &[from]).await;
+        assert!(s == StatusCode::OK && body.contains("answered by b"), "{from:?}: {s} {body}");
+    }
+    // An address neither names stays a probe on both.
+    assert_eq!(posted(&app, "example.com", "/c.php", 5).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(posted(&app, "bend.example.com", "/c.php", 6).await.0, StatusCode::FORBIDDEN);
+}
+
+/// A visitor's GET of `path` on `host` from `client`, by its status.
+async fn fetch_from(app: &cms_harness::Shared, host: &str, path: &str, client: u8) -> StatusCode {
+    let peer = std::net::SocketAddr::from(([198, 51, 100, client], 4000));
+    let req = Request::get(path).header(header::HOST, host).header(header::USER_AGENT, CHROME).extension(axum::extract::ConnectInfo(peer));
+    cms_harness::api::router(app.clone()).oneshot(req.body(axum::body::Body::empty()).unwrap()).await.unwrap().status()
 }

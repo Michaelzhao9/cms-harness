@@ -104,7 +104,12 @@ fn snapshot(seen: &Value, sha: impl Fn(&str) -> String) -> (Value, Vec<String>) 
             json!({ "sha256": sha(p["path"].as_str().unwrap()), "used_by": used_by })
         })
         .collect();
-    let forms: Vec<Value> = seen["forms"].as_array().unwrap().iter().map(|f| json!({ "action": f["action"], "fields": f["fields"].as_array().unwrap().iter().map(|x| &x["name"]).collect::<Vec<_>>() })).collect();
+    // A form recognizing gave a back end is kept in a table the admin lists: empty at hand-over.
+    for inbox in seen["inboxes"].as_array().unwrap() {
+        let out_fields: Vec<Value> = inbox["fields"].as_array().unwrap().iter().map(|f| json!({ "name": f["name"], "kind": f["kind"] })).collect();
+        out_lists.push(json!({ "name": inbox["name"], "fields": out_fields, "rows": [] }));
+    }
+    let forms: Vec<Value> = seen["forms"].as_array().unwrap().iter().map(|f| json!({ "action": f["action"], "fields": f["fields"].as_array().unwrap().iter().map(|x| &x["name"]).collect::<Vec<_>>(), "stores_into": f["stores_into"] })).collect();
     (json!({ "lists": out_lists, "pictures": out_pictures, "forms": forms }), odd)
 }
 

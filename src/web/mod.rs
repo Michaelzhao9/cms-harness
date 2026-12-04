@@ -324,23 +324,48 @@ async fn guard_in(app: Shared, mut req: Request, next: Next) -> Response {
 /// (`System::routes_seen`): what the shield is told, so that an address a back end answers is a call and not a
 /// page wherever it lies. No query for a system nothing wrote to since; one that was written to is read again
 /// first, off this thread, unless every reader of it is out (`System::routes_now`). Which system the request is for is not known yet, and need not be: a route of any of
-/// them makes the address a back end's.
-async fn routed(app: &Shared, method: &Method, path: &str) -> bool {
+/// them makes the address a back end's. Second: whether a route of some system names this very address (`names`),
+/// which only says whether to look further (`own`).
+async fn routed(app: &Shared, method: &Method, path: &str) -> (bool, bool) {
     if crate::appdata::reserved(path) {
-        return false;
+        return (false, false);
     }
     let systems = app.systems();
     let stale: Vec<_> = systems.iter().filter(|s| s.routes_seen().1).cloned().collect();
     if !stale.is_empty() {
         let _ = tokio::task::spawn_blocking(move || stale.iter().for_each(|s| drop(s.routes_now()))).await;
     }
-    systems.iter().any(|s| crate::appdata::find(&s.routes_seen().0, method.as_str(), path).is_some())
+    let routed = systems.iter().any(|s| crate::appdata::find(&s.routes_seen().0, method.as_str(), path).is_some());
+    let named = routed && systems.iter().any(|s| names(&s.routes_seen().0, method.as_str(), path));
+    (routed, named)
+}
+
+/// Whether one of `routes` names this very address for `method`: no `:name`, no `*`, the path as it is.
+fn names(routes: &[crate::appdata::Route], method: &str, path: &str) -> bool {
+    let pattern = |r: &crate::appdata::Route| r.path.split('/').any(|seg| seg == "*" || seg.starts_with(':'));
+    routes.iter().filter(|r| !pattern(r)).any(|r| crate::appdata::find(std::slice::from_ref(r), method, path).is_some())
+}
+
+/// Whether an address that looks like a probe (`/send.php`, a handed-over site's form) is the system's own
+/// (`Shield::check_routed`): only when the system this request is for, by its host and path as the front door
+/// decides (`address::plan`, `address::system_for`), names it (`names`), and that host answers it here. A route of
+/// one system does not open the address on another system's host, on the admin's, or on a host this server sends
+/// elsewhere. Asked only of a probe-shaped address some route names, off the async threads.
+async fn own(app: &Shared, method: &Method, path: &str, query: Option<&str>, host: &str, sent: String) -> bool {
+    let (a, method, path, query, host) = (app.clone(), method.clone(), path.to_string(), query.map(str::to_string), host.to_string());
+    let decide = move || {
+        let plan = address::plan(&a, &host, &method, &path, query.as_deref());
+        let answered = matches!(plan, address::Plan::Stay | address::Plan::End { .. }) && crate::serve::ours(&a, &host);
+        let on_admin = a.admin_address().is_some_and(|ad| address::host_key(&ad) == address::host_key(&host));
+        answered && !on_admin && names(&address::system_for(&a, &plan, &method, &path, query.as_deref(), &sent).routes_seen().0, method.as_str(), &path)
+    };
+    tokio::task::spawn_blocking(decide).await.unwrap_or(false)
 }
 
 /// The shield, before anything else looks at the request: `None` lets it through, else the answer it gets and,
 /// when it is worth keeping in `shield_events`, the record: (client, kind, path, user agent).
 #[allow(clippy::type_complexity)]
-fn shielded(app: &Shared, req: &Request, client: &str, routed: bool, unkeyed: bool) -> Option<(Response, Option<(String, &'static str, String, String)>)> {
+fn shielded(app: &Shared, req: &Request, client: &str, (routed, unkeyed, named): (bool, bool, bool)) -> Option<(Response, Option<(String, &'static str, String, String)>)> {
     use crate::shield::{self, Verdict};
     let client = client.to_string();
     let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
@@ -353,7 +378,7 @@ fn shielded(app: &Shared, req: &Request, client: &str, routed: bool, unkeyed: bo
     let page_made = req.headers().get("sec-fetch-site").is_some_and(|v| v == "cross-site") || req.headers().get("sec-fetch-dest").is_some_and(|v| v != "document");
     let target = req.uri().path_and_query().map_or(path.as_str(), |t| t.as_str());
     let session = members::session_token(req.headers());
-    let verdict = app.shield.check_routed(&client, session.as_deref(), req.method().as_str(), target, routed, unkeyed, &ua, passed, page_made, now);
+    let verdict = app.shield.check_routed(&client, session.as_deref(), req.method().as_str(), target, routed, unkeyed, named, &ua, passed, page_made, now);
     // A program calling the API, a function or a system's route reads its refusal as JSON, a page's visitor as words.
     let program = routed || path == "/mcp" || path.starts_with("/api/") || crate::func::is_fn_path(path.trim_start_matches('/'));
     let refuse = |status: StatusCode, said: &'static str| match program {
@@ -644,11 +669,16 @@ pub async fn security_headers(State(app): State<Shared>, mut req: Request, next:
     let began = std::time::Instant::now();
     let peer = req.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0);
     let client = client_key(req.headers(), peer, trust_proxy());
-    let routed = routed(&app, req.method(), &path).await;
+    // Which surface's own address this is, for the handlers that hold only the headers (`members::sent_from`):
+    // the door's word alone, so one a client sent is dropped here.
+    members::at_surface(req.headers_mut(), None);
+    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string).or_else(|| req.uri().authority().map(|a| a.to_string())).unwrap_or_default();
+    let (routed, named) = routed(&app, req.method(), &path).await;
+    let named = named && crate::shield::probing(&path) && own(&app, req.method(), &path, req.uri().query(), &host, members::sent_from(req.headers())).await;
     // A call to the key API is looked up first: one without a valid key is any other call to the shield.
     // ponytail: a valid key is looked up twice, here and by its handler; hand the actor on if that ever shows.
     let unkeyed = crate::shield::Shield::keyed(req.method().as_str(), &path) && crate::api::actor(&app, req.headers()).await.is_err();
-    if let Some((stopped, record)) = shielded(&app, &req, &client, routed, unkeyed) {
+    if let Some((stopped, record)) = shielded(&app, &req, &client, (routed, unkeyed, named)) {
         if let Some((client, kind, path, ua)) = record {
             noted(app.clone(), client, kind, path, ua).await;
         }
@@ -661,12 +691,8 @@ pub async fn security_headers(State(app): State<Shared>, mut req: Request, next:
         req.extensions_mut().insert(Aliased);
     }
     let path = req.uri().path().to_string();
-    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string).or_else(|| req.uri().authority().map(|a| a.to_string())).unwrap_or_default();
     let (method, query) = (req.method().clone(), req.uri().query().map(str::to_string));
     let p = path.clone();
-    // Which surface's own address this is, for the handlers that hold only the headers (`members::sent_from`):
-    // the door's word alone, so one a client sent is dropped here.
-    members::at_surface(req.headers_mut(), None);
     let sent = members::sent_from(req.headers());
     // A request to the site's own host is decided here, from what is in memory, while that is fresh; anything else,
     // and anything that would have to be read, off the async threads.

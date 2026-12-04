@@ -281,7 +281,7 @@ impl System {
     /// held is no longer fresh. A routes file that cannot be read is no routes, as when it is served.
     pub fn routes(&self, conn: &Read) -> Arc<Vec<crate::appdata::Route>> {
         let writes = conn.writes();
-        let read = || Some(Arc::new(crate::appdata::routes(conn, true).ok().flatten().unwrap_or_default()));
+        let read = || Some(Arc::new(crate::inbox::open(conn, crate::appdata::routes(conn, true).ok().flatten().unwrap_or_default())));
         match self.live_routes.get(writes, read) {
             Some((routes, true)) => {
                 *self.seen_routes.lock().unwrap_or_else(|e| e.into_inner()) = Some((writes, routes.clone()));

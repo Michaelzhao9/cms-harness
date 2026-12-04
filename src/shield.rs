@@ -166,7 +166,7 @@ const TOOLS: [&str; 16] = [
 ];
 /// Whether `path` is one only a vulnerability scanner asks this server for. Whole names between slashes, so a
 /// page of the site whose own name begins like one (`/posts/phpmyadmin-tips`) is still a page.
-fn probing(path: &str) -> bool {
+pub(crate) fn probing(path: &str) -> bool {
     const NAMES: [&str; 11] = ["wp-admin", "wp-content", "wp-includes", "phpmyadmin", "xmlrpc", ".git", ".gitignore", ".aws", ".ssh", ".ds_store", ".env"];
     let lower = path.to_ascii_lowercase();
     lower.ends_with(".php") || ["/cgi-bin/", "/actuator/", "/etc/passwd"].iter().any(|p| lower.contains(p)) || lower.split('/').any(|name| NAMES.contains(&name) || name.starts_with(".env."))
@@ -433,7 +433,7 @@ impl Shield {
     /// any other, but nobody is shut out for it. `session`: the member's session token the request carries.
     #[allow(clippy::too_many_arguments)]
     pub fn check(&self, client: &str, session: Option<&str>, method: &str, target: &str, ua: &str, passed: Option<u32>, page_made: bool, now: Instant) -> Verdict {
-        self.check_routed(client, session, method, target, false, false, ua, passed, page_made, now)
+        self.check_routed(client, session, method, target, false, false, false, ua, passed, page_made, now)
     }
 
     /// `check`, told whether a route of a system's back end answers the address (`routed`): such a request is a
@@ -442,8 +442,12 @@ impl Shield {
     /// challenge to solve, which only a browser showing a page could. `unkeyed`: a call to the key API (`keyed`)
     /// carries no valid key. It is counted like any other call, as a wrong key on the content API is: in the
     /// address's minute, shut out with it, and refused while it is out. A wrong key is no reason to keep a way open.
+    /// `own`: a route of the system this request is for, on a host that system answers, names this very address (no
+    /// pattern), so it is that system's own even where it looks like a probe (a handed-over site's form posting to
+    /// `/send.php`, `inbox`); an address only a pattern takes (`/api/*`), or one another system names, is not, and
+    /// stays one (`web::own`).
     #[allow(clippy::too_many_arguments)]
-    pub fn check_routed(&self, client: &str, session: Option<&str>, method: &str, target: &str, routed: bool, unkeyed: bool, ua: &str, passed: Option<u32>, page_made: bool, now: Instant) -> Verdict {
+    pub fn check_routed(&self, client: &str, session: Option<&str>, method: &str, target: &str, routed: bool, unkeyed: bool, own: bool, ua: &str, passed: Option<u32>, page_made: bool, now: Instant) -> Verdict {
         let path = target.split('?').next().unwrap_or_default();
         let cross_site = page_made;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -534,7 +538,7 @@ impl Shield {
         if !kept {
             c.out_until = None;
         }
-        let probe = !kept && probing(path);
+        let probe = !kept && !own && probing(path);
         // A request shaped like an attack is refused, and three of them shut the client out: one odd search does
         // not. The admin and the key API take any text (a page's source may hold all of these).
         // The same goes for the two attacks that travel in the browser's name instead (Log4Shell, Shellshock).

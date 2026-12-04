@@ -4,9 +4,6 @@
 # What removes it is a recognizer stage (come-recognize.md, "Stages"). The test fails
 # on a difference that is not here and on a line here that no longer happens: each change deletes its lines.
 
-stage 4 | form Inquiry: stores into nothing, want Inquiries
-stage 4 | list Inquiries: not in the admin
-
 stage 5 | list Products: not in the admin by any of its names; checked as list Teaware · Vases · Tableware · Tiles, which has all its fields
 
 stage 7 | list News: field 内容 has no en version
