@@ -2,7 +2,7 @@
 //! `tests/fixtures/existing/admin-check.mjs` reads, and checked against the site's `EXPECTED-ADMIN.json`.
 //!
 //! The site is the generated static export (`tests/fixtures/existing/export`, small preset), handed over with
-//! nothing said. The snapshot is `recognize::read` as it is: list and field names and kinds unchanged, every list
+//! nothing said. The snapshot is `recognize::read_all` as it is: list and field names and kinds unchanged, every list
 //! kept, a picture value turned into the sha256 of the stored bytes. The recognizer is built in stages, so the check
 //! still reports differences; the known ones are in `admin_snapshot_known.txt`, one a line with the stage that
 //! removes it. The test fails on a difference that is not in that file and on a line of it that no longer happens.
@@ -53,7 +53,7 @@ fn sha256(bytes: &[u8]) -> String {
     sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `seen` (what `recognize::read` gives) in the snapshot format at the top of admin-check.mjs, and what the format
+/// `seen` (what `recognize::read_all` gives) in the snapshot format at the top of admin-check.mjs, and what the format
 /// cannot say without changing a name (two lists or two fields with one name), as differences of its own. `sha`
 /// gives the sha256 of a stored site file.
 fn snapshot(seen: &Value, sha: impl Fn(&str) -> String) -> (Value, Vec<String>) {
@@ -133,7 +133,7 @@ fn the_admin_shows_what_the_generated_export_needs_or_a_known_difference() {
     let app = app();
     ok(&app, &builder(), "wrap_project", json!({ "end": "", "zip_base64": zip_of(&files_under(&out.join("site"))), "replace": false, "note": "把现成的网站包进来" }));
     let conn = app.conn();
-    let seen = recognize::read(&conn, "", 100_000).unwrap();
+    let seen = recognize::read_all(&conn, "").unwrap();
     let files = site::files_dir(&app.data_dir, cms_harness::systems::SITE);
     let (snap, odd) = snapshot(&seen, |path| sha256(&site::bytes(&conn, &files, Mode::Preview, path).unwrap().unwrap_or_else(|| panic!("{path}: not stored"))));
     let snap_file = out.join("snapshot.json");
