@@ -581,3 +581,44 @@ async fn a_page_of_fifty_of_a_million_rows_reads_no_whole_table() {
         eprintln!("{}: 50 rows of a million through the tool, best of 5: {best:?}; the page: {paged:?}", kind.name);
     }
 }
+
+/// Data pages are not done through ODBC yet: on a system whose own database is reached through `odbc:`, every read
+/// and write of them (the pages, `app_rows`) is refused in one sentence before anything is asked of that database,
+/// and nothing is saved. The kind is told from the address alone: nothing listens at it, no driver is needed.
+#[tokio::test]
+async fn a_system_reached_through_odbc_has_its_data_pages_refused_and_nothing_saved() {
+    let _one = ONE.lock().await;
+    let app = on(&kinds().remove(0));
+    let s = admin_session(&app, "builder").await;
+    rows(&app, json!({ "table": "products", "action": "change", "key": 1, "values": { "name": "改过" } }));
+    let id = rows(&app, json!({ "table": "products", "action": "history", "key": 1 }))[0]["id"].clone();
+    let before = rows(&app, json!({ "table": "products", "action": "list" }));
+    std::env::set_var("HC_SYSTEM_DB_SITE", "odbc:Driver={no-such-driver};Server=127.0.0.1;Port=1;Database=d;UID=u;PWD=p");
+    let plain = |said: &str| said.contains("数据页") && said.contains("odbc:") && said.contains("函数");
+    for args in [
+        json!({ "table": "products", "action": "list" }),
+        json!({ "table": "products", "action": "get", "key": 1 }),
+        json!({ "table": "products", "action": "add", "values": { "name": "新" } }),
+        json!({ "table": "products", "action": "change", "key": 1, "values": { "on_sale": true } }),
+        json!({ "table": "products", "action": "delete", "key": 1 }),
+        json!({ "table": "products", "action": "change_many", "all": true, "values": { "on_sale": true } }),
+        json!({ "table": "products", "action": "delete_many", "all": true }),
+        json!({ "table": "products", "action": "history", "key": 1 }),
+        json!({ "table": "products", "action": "undo", "change_id": id }),
+    ] {
+        let said = refused(&app, args.clone());
+        assert!(plain(&said), "{args}: {said}");
+    }
+    for path in ["/admin/d/products", "/admin/d/products/1"] {
+        let (_, _, page) = get_with(&app, path, Some(&s.0)).await;
+        assert!(plain(&page), "{path}: {page}");
+    }
+    let undo = format!("/admin/d/products/1/undo/{id}");
+    for path in ["/admin/d/products", "/admin/d/products/1", "/admin/d/products/1/delete", undo.as_str()] {
+        let (status, _, page) = post_form(&app, path, Some(&s), &[("v.name", "不该存下"), ("changed", r#"["v.name"]"#)]).await;
+        assert!(status.is_client_error() || status.is_server_error(), "{path}: {status}");
+        assert!(plain(&page), "{path}: {status} {page}");
+    }
+    std::env::remove_var("HC_SYSTEM_DB_SITE");
+    assert_eq!(rows(&app, json!({ "table": "products", "action": "list" })), before);
+}

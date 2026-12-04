@@ -16,7 +16,7 @@
 # Through ODBC (`odbc:` addresses), in a Rust container with the drivers, nothing installed on this machine:
 #
 #   ODBC=1          the same tests again through psqlODBC and MariaDB's driver, and tests/owndb_odbc.rs; not
-#                   appforms_kinds, as the back office's Data pages are not there through `odbc:` yet (README).
+#                   appforms_kinds, as the back office's Data pages are refused through `odbc:` (README).
 #   ORACLE=1        with ODBC=1, also Oracle Free 23 through Oracle's Instant Client (from Oracle's package
 #                   repository). Oracle's terms for both apply as Oracle publishes them.
 #   ACCEPT_EULA=Y   with ODBC=1, also SQL Server 2022 through FreeTDS. Microsoft's image runs only once its licence

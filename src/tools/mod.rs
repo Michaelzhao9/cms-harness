@@ -664,6 +664,10 @@ fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, na
             if !crate::systems::reaches(actor, sys) {
                 return Err(crate::reach::NOT_THEIRS.into());
             }
+            // Told from the address alone, before anything is asked of the database.
+            if crate::appdata::outside(&sys.name).is_some_and(|u| u.split_once(':').is_some_and(|(scheme, _)| scheme == "odbc")) {
+                return Err(crate::appforms::NOT_THROUGH_ODBC.into());
+            }
             // The system's own database, whatever its kind: a connection of its own, not waited for past half a
             // minute.
             let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
