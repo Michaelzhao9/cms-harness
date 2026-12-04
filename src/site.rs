@@ -636,11 +636,6 @@ pub fn holds_land(tx: &Connection, live_files: &[String], list_before: Option<Op
     let un = crate::changes::setting(tx, UN_HELD, false);
     let mut holds = holds(tx)?;
     let mut changed = false;
-    for p in live_files {
-        if let Some(h) = holds.get_mut(p).and_then(Value::as_object_mut) {
-            changed |= h.remove("waits").is_some();
-        }
-    }
     for p in before.iter().chain(&after) {
         let entered = after.contains(p) && !before.contains(p);
         let Some(h) = holds.get_mut(p).and_then(Value::as_object_mut) else {
@@ -658,6 +653,20 @@ pub fn holds_land(tx: &Connection, live_files: &[String], list_before: Option<Op
         if entered && un.get(p).is_some_and(|u| Some(u) == h.get("id")) {
             h.insert("id".into(), json!(h["id"].as_i64().unwrap_or(0) + 1));
             changed = true;
+        }
+    }
+    // A list drafted before holds were kept (a wrap from then, still unpublished) holds its files from their release on,
+    // as a wrap does now: a file it names gets a waiting hold no un-hold already names.
+    for p in paths(&crate::changes::setting(tx, HELD_BACK, true)) {
+        if !holds.contains_key(&p) {
+            let id = un.get(&p).and_then(Value::as_i64).unwrap_or(0) + 1;
+            holds.insert(p, json!({ "id": id, "waits": true }));
+            changed = true;
+        }
+    }
+    for p in live_files {
+        if let Some(h) = holds.get_mut(p).and_then(Value::as_object_mut) {
+            changed |= h.remove("waits").is_some();
         }
     }
     if changed {

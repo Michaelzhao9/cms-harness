@@ -301,3 +301,13 @@ async fn a_file_put_back_on_the_list_while_un_held_is_under_a_new_hold() {
     publish(&app, &FILES);
     assert_eq!(status(&app, "/config.json").await, 404, "the hold put back on the list is a new one");
 }
+
+#[tokio::test]
+async fn a_wrap_drafted_before_holds_were_kept_holds_its_files_back_when_they_are_published() {
+    let app = common::app();
+    wrap(&app, CONFIG);
+    // As a wrap left it before holds were kept: the list's draft names the files, and there is no hold.
+    app.site().conn().execute("DELETE FROM options WHERE key = 'holds'", []).unwrap();
+    publish(&app, &FILES);
+    assert_held(&app, "", "the drafted list names them").await;
+}
