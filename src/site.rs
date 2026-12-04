@@ -622,16 +622,21 @@ pub fn hold(conn: &Connection, paths: &[String]) -> Result<(), String> {
 }
 
 /// A list drafted before holds were kept (a wrap from then, still unpublished) holds its files as a wrap does now:
-/// each path it names with no hold gets a waiting hold no un-hold already names. Run at start, before anything can
-/// rewrite or drop that draft, and again at each release.
+/// each path it names with no hold gets a hold no un-hold already names, waiting unless the live list names the path
+/// (that live copy is held already). Run at start, before anything can rewrite or drop that draft, and again at each
+/// release.
 pub fn hold_drafted(conn: &Connection) -> Result<(), String> {
     let mut holds = holds(conn)?;
     let un = crate::changes::setting(conn, UN_HELD, false);
-    let list = crate::changes::setting(conn, HELD_BACK, true);
+    let (list, live) = (crate::changes::setting(conn, HELD_BACK, true), crate::changes::setting(conn, HELD_BACK, false));
     let mut changed = false;
     for p in list.as_array().into_iter().flatten().filter_map(Value::as_str) {
         if !holds.contains_key(p) {
-            holds.insert(p.into(), json!({ "id": un.get(p).and_then(Value::as_i64).unwrap_or(0) + 1, "waits": true }));
+            let mut hold = json!({ "id": un.get(p).and_then(Value::as_i64).unwrap_or(0) + 1 });
+            if !live.as_array().is_some_and(|l| l.iter().any(|x| x == p)) {
+                hold["waits"] = json!(true);
+            }
+            holds.insert(p.into(), hold);
             changed = true;
         }
     }

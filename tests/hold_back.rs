@@ -347,6 +347,32 @@ async fn a_wrap_drafted_before_holds_were_kept_is_not_opened_by_an_un_hold_on_an
     assert_eq!(status(&app, "/shop/config.json").await, 200, "the owner published it");
 }
 
+/// A wrap published whole before holds were kept (the list live, no hold), and a server then started on it.
+fn published_before_holds_then_started() -> (Shared, i64) {
+    let app = pooled_app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    wrap(&app, CONFIG);
+    let r = publish_all(&app)["release_id"].as_i64().unwrap();
+    as_before_holds_then_started(&app);
+    (app, r)
+}
+
+#[tokio::test]
+async fn a_list_published_before_holds_were_kept_and_then_taken_back_leaves_the_files_held_back() {
+    let (app, r) = published_before_holds_then_started();
+    undo(&app, r);
+    publish(&app, &["setting:held_back"]);
+    assert_held(&app, "", "with the list taken back after a start").await;
+}
+
+#[tokio::test]
+async fn a_list_published_before_holds_were_kept_and_then_emptied_leaves_the_files_held_back() {
+    let (app, _) = published_before_holds_then_started();
+    ok(&app, &builder(), "set_site_settings", json!({ "held_back": [], "note": "全放开" }));
+    publish(&app, &["setting:held_back"]);
+    assert_held(&app, "", "with the list emptied after a start and its un-holds still drafts").await;
+}
+
 #[tokio::test]
 async fn a_hold_moved_in_meets_no_un_hold_the_target_had_of_the_same_path() {
     let app = pooled_app();
