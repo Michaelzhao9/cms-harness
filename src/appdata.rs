@@ -1007,7 +1007,7 @@ impl Before {
         if !has_tables(home, name)? {
             return Ok(None);
         }
-        let failed = |e: rusqlite::Error| format!("改表之前没能备份系统 {name} 自己的数据，迁移没有做：{e}");
+        let failed = |e: rusqlite::Error| format!("改表之前没能备份系统 {name} 自己的数据，迁移没有做：{}", unopened(e, from));
         let read = rusqlite::Connection::open(from).map_err(failed)?;
         read.execute_batch("BEGIN").map_err(failed)?;
         read.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).map_err(failed)?;
