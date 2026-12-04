@@ -1378,7 +1378,8 @@ pub struct Rendered {
     pub page_changes: Vec<usize>,
     /// What the page read (see `cache`).
     pub deps: std::collections::BTreeSet<String>,
-    /// In a preview: the record fields it printed (`<record>:<field>`, as `data-hc-field` names them), each once.
+    /// In a preview: the record fields it printed (`<record>:<field>`, as `data-hc-field` names them), and the rich
+    /// texts whose elements it drew, each once.
     pub fields: Vec<String>,
 }
 
@@ -1599,6 +1600,12 @@ fn finish(html: &str) -> (String, Vec<usize>, Vec<String>) {
                     }
                 }
                 let tag = &rest[..end];
+                // An element of a record's rich text: the render printed that text, however the page printed it (a
+                // value read into a variable, printed after another one, is not marked as a field's).
+                let record = tag.split(" data-hc-src=\"").nth(1).and_then(|v| v.split('"').next()).and_then(crate::canvas::parse_record_src);
+                if let Some((id, field, _)) = record {
+                    fields.push(format!("{id}:{field}"));
+                }
                 out.push_str(&strip_markers(tag));
                 i += end;
                 let name: String = tag[1..].chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '/').collect::<String>().to_ascii_lowercase();

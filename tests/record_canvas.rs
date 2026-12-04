@@ -115,6 +115,68 @@ async fn the_canvas_writes_only_into_what_the_page_drawn_is_made_of() {
     assert_eq!(status, StatusCode::OK, "no page drawn, nothing to check against: {body}");
 }
 
+/// A record's rich text a load printed takes the edits made from that load, however the page printed it: as it is,
+/// or read into a variable and printed after another field. Another record's rich text, which the load did not
+/// print, does not.
+#[tokio::test]
+async fn a_record_s_rich_text_the_load_printed_takes_its_edits_however_the_page_printed_it() {
+    let app = app();
+    news_site(&app, false);
+    let s = admin_session(&app, "builder").await;
+    let (one, path) = written(&app, &s, "第一条", "第一段").await;
+    let (two, _) = written(&app, &s, "第二条", "第二段").await;
+    let base = preview_base(&app, &s.0).await;
+    let (a, ss) = (&app, &s);
+    let style = |id: i64, load: String| async move {
+        post_form(a, "/admin/canvas/style", Some(ss), &[("src", &format!("_hc/r/{id}/body.html#1")), ("tag", "p"), ("prop", "color"), ("value", "#123456"), ("drawn", &load)]).await
+    };
+    let item = drawn(&app, &s, &format!("{base}{path}")).await;
+    let (status, _, body) = style(one, item.clone()).await;
+    assert_eq!(status, StatusCode::OK, "printed as it is: {body}");
+    let (status, _, body) = style(two, item).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a record this load did not print: {body}");
+    // The body read first, printed after the title: the title's print is the one marked as a field's value.
+    let page = "{% set body = item.body %}<!doctype html><html><body><h1>{{ item.title }}</h1><article>{{ body }}</article></body></html>";
+    ok(&app, &builder(), "write_site_file", json!({ "path": "news/_item.html", "content": page, "note": "n" }));
+    let item = drawn(&app, &s, &format!("{base}{path}")).await;
+    let (status, _, body) = style(one, item).await;
+    assert_eq!(status, StatusCode::OK, "printed after another print: {body}");
+    assert!(stored(&app, one).to_string().contains("#123456"), "{}", stored(&app, one));
+}
+
+/// A text the page shows that its template does not write is looked for in the records by its value, and only
+/// among the fields the load it was typed on printed: one the page holds the same words as, but did not print,
+/// is not changed. From a session whose preview drew no page nothing narrows it.
+#[tokio::test]
+async fn a_text_found_in_a_record_by_its_value_is_one_the_load_printed() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "create_collection", json!({ "name": "areas", "title": "配送范围", "read": "public", "note": "n", "fields": [
+        { "name": "name", "title": "区域", "type": "text" }, { "name": "tip", "title": "提示", "type": "text" }] }));
+    let id = ok(&app, &editor(), "create_record", json!({ "collection": "areas", "note": "n", "data": { "name": "城南", "tip": "送货上门" } }))["id"].as_i64().unwrap();
+    // The page prints the name; the tip's words it writes itself, from pieces.
+    ok(&app, &b, "write_site_file", json!({ "path": "index.html", "note": "n",
+        "content": "<!doctype html><html><head><title>t</title></head><body>{% for a in collection('areas') %}<h2>{{ a.name }}</h2>{% endfor %}<h3>{{ '送货' ~ '上门' }}</h3></body></html>" }));
+    publish_all(&app);
+    let s = admin_session(&app, "editor").await;
+    let base = preview_base(&app, &s.0).await;
+    let load = drawn(&app, &s, &format!("{base}/")).await;
+    let (a, ss) = (&app, &s);
+    let typed = |src: &'static str, was: &'static str, text: &'static str, load: String| async move {
+        post_form(a, "/admin/canvas/text", Some(ss), &[("src", src), ("was", was), ("text", text), ("drawn", &load)]).await
+    };
+    let (status, _, body) = typed("index.html#6", "送货上门", "自提", load.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a field the load did not print: {body}");
+    assert_eq!(data(&app, id)["tip"], "送货上门");
+    let (status, _, body) = typed("index.html#5", "城南", "城南新区", load).await;
+    assert_eq!(status, StatusCode::OK, "a field the load printed: {body}");
+    assert_eq!(data(&app, id)["name"], "城南新区");
+    let fresh = admin_session(&app, "editor").await;
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&fresh), &[("src", "index.html#6"), ("was", "送货上门"), ("text", "自提")]).await;
+    assert_eq!(status, StatusCode::OK, "no page drawn, nothing to narrow by: {body}");
+    assert_eq!(data(&app, id)["tip"], "自提");
+}
+
 #[tokio::test]
 async fn a_record_made_from_the_preview_is_written_on_its_own_page() {
     let app = app();
