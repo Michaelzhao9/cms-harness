@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
+mod batch;
 mod moving;
+pub use batch::{End, Joined, BUDGET};
 pub use moving::move_end;
 
 /// One database as the server holds it, and the state that belongs to that database and to no other.
@@ -27,6 +29,8 @@ pub struct System {
     /// The one connection that writes: whatever may write takes its turn on it (`conn`).
     // ponytail: one writer behind a lock, so writes (function runs among them) queue, as SQLite has one writer.
     conn: Mutex<Connection>,
+    /// Function runs at the writer that share one commit (`join`).
+    batches: batch::Batches,
     /// Rendered live pages, kept until something they read is published again. Its count of writes is also what
     /// the server's short-lived readings of this database go by (`cache::Recent`).
     pub cache: cache::Cache,
@@ -36,6 +40,9 @@ pub struct System {
     pub ends: cache::Recent<Vec<crate::ends::End>>,
     /// The functions (by address) whose last run wrote: they go straight to the writer. The rest start on a reader.
     pub fn_writes: Mutex<std::collections::HashSet<String>>,
+    /// The functions (by address) whose last run at the writer was quick and did nothing a batch may not: they may
+    /// join a batch (`join`).
+    pub fn_quick: Mutex<std::collections::HashSet<String>>,
     /// Its live functions as last loaded, and the largest body they take (`func::live`).
     pub fns: func::Kept,
     /// The client addresses with a function run at the writer, or waiting for their turn at one (`web::func`).
@@ -196,10 +203,12 @@ impl System {
             home,
             readers: Readers { open: Mutex::new(conn.readers().map(Arc::new)), pool: Mutex::new(Pool { idle: vec![], made: 0, max }), back: Condvar::new() },
             conn: Mutex::new(conn),
+            batches: Default::default(),
             cache: cache::Cache::default(),
             feed_at: Default::default(),
             ends: Default::default(),
             fn_writes: Mutex::default(),
+            fn_quick: Mutex::default(),
             fns: Default::default(),
             fn_turns: Mutex::default(),
             service_waits: Default::default(),
@@ -318,7 +327,9 @@ impl System {
     /// The writer, for whatever may write: one holder at a time, the others wait their turn.
     pub fn conn(&self) -> Writer<'_> {
         cache::would_wait();
-        Writer(self.conn.lock().unwrap_or_else(|e| e.into_inner()), &self.cache)
+        let writer = Writer(self.conn.lock().unwrap_or_else(|e| e.into_inner()), &self.cache);
+        self.commit_open(&writer);
+        writer
     }
 
     /// The writer, waited for until `until` at most (none: as long as it takes).
@@ -327,12 +338,18 @@ impl System {
         let Some(until) = until else { return Some(self.conn()) };
         cache::would_wait();
         loop {
-            match self.conn.try_lock() {
-                Ok(held) => return Some(Writer(held, &self.cache)),
-                Err(std::sync::TryLockError::Poisoned(e)) => return Some(Writer(e.into_inner(), &self.cache)),
-                Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(2)),
+            let held = match self.conn.try_lock() {
+                Ok(held) => held,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                }
                 Err(std::sync::TryLockError::WouldBlock) => return None,
-            }
+            };
+            let writer = Writer(held, &self.cache);
+            self.commit_open(&writer);
+            return Some(writer);
         }
     }
 
@@ -371,7 +388,10 @@ impl System {
             Err(std::sync::TryLockError::WouldBlock) if wait => self.conn.lock().unwrap_or_else(|e| e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
-        Some(Read(Held::Writer(Writer(writer, &self.cache), std::cell::Cell::new(false)), writes))
+        let writer = Writer(writer, &self.cache);
+        // What a batch of runs has not committed is not read here.
+        self.commit_open(&writer);
+        Some(Read(Held::Writer(writer, std::cell::Cell::new(false)), writes))
     }
 
     /// A run on a reader, as this server runs it: how it gets the writer, and how many runs may wait for an outside
@@ -460,6 +480,10 @@ const LOG_LIMIT: u64 = 16 << 20;
 impl Drop for Writer<'_> {
     /// What the readers leave to the writer, done before it lets go.
     fn drop(&mut self) {
+        // A batch of runs left open for the next run (`Joined::finish`): whoever commits it does what follows.
+        if self.0.in_transaction() {
+            return;
+        }
         // SQLite: the log is kept from growing without end under readers that never all stop.
         self.0.trim_log(LOG_LIMIT);
         // What it wrote is committed: a cached page is not served on the page cache's old reading of the counters.

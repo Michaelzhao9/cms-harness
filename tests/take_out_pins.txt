@@ -799,7 +799,7 @@ src/appdata.rs | v["max_body_mb"].as_f64()).filter( | max_body_mb 单位 MB，�
 src/func.rs | return halt(&mut stopped, &clock, too_long()); | 数据调用做完时已过时限，运行结束，脚本拿不到结果
 src/func.rs | Err("这次运行已经写过数据，写过以后不能再调外部服务：先调外部服务，再写数据。".to_string()) | 写过以后 services.call 抛的错
 src/func.rs | None => Err(format!("外部服务这会儿太忙：同时在等回答的已经有 {} 个，请稍后再试。", on.most)), | 等外部服务的太多时抛 外部服务这会儿太忙：…
-src/calls.rs | let mut ran = at_writer(Call { rerun: true, ..call.clone() }); | 在写入的连接上第二次读旧了运行失败
+src/calls.rs | let (mut ran, mut end) = at_writer(Call { rerun: true, ..call.clone() }, false); | 在写入的连接上第二次读旧了运行失败
 src/func.rs | if own.stale() && asked == 0 && reading.map_or(call.rerun, | 调过 services.call 以后、环境自己调用的运行不重跑
 src/appdata.rs | { Begin::Write } else { Begin::Read }; | SQLite 上在写入的连接上先拿写锁
 src/owndb/sqlite.rs | if how == Begin::Write { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" } | 拿写锁是 BEGIN IMMEDIATE

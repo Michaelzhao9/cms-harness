@@ -5,6 +5,7 @@
 
 use crate::db::Connection;
 use crate::func::{self, Again, Call};
+use crate::systems::End;
 use crate::site::Mode;
 use crate::System;
 use std::sync::Arc;
@@ -23,6 +24,8 @@ pub(crate) enum Ran {
     Answered(Said, Option<Box<(Call, func::Outcome)>>),
     Writes,
     Fetches,
+    /// In a batch at the writer it was stopped and undone (`Again::Alone`): to run again alone.
+    Alone,
 }
 
 /// `asked`: the address the request came for, which `call.path` is not when the site's function answers on a
@@ -55,6 +58,7 @@ pub(crate) fn respond_as(sys: &System, conn: &Connection, mode: Mode, call: Call
     match out.again {
         Again::AtWriter => return Ran::Writes,
         Again::OnReader => return Ran::Fetches,
+        Again::Alone => return Ran::Alone,
         Again::No => {}
     }
     let resp = match (&out.error, mode) {
@@ -68,7 +72,9 @@ pub(crate) fn respond_as(sys: &System, conn: &Connection, mode: Mode, call: Call
             func::record(conn, &call, &out);
             let mut writes = sys.fn_writes.lock().unwrap_or_else(|e| e.into_inner());
             if out.wrote { writes.insert(asked.to_string()) } else { writes.remove(asked) };
-            Ran::Answered(resp, None)
+            drop(writes);
+            // What its caller needs once its batch has ended (`run_live`).
+            Ran::Answered(resp, Some(Box::new((call, out))))
         }
         // The log is written at the writer, once the reader is given back.
         (Mode::Live, true) => Ran::Answered(resp, Some(Box::new((call, out)))),
@@ -144,7 +150,7 @@ pub async fn run_frame(sys: Arc<System>, call: Call) -> Said {
         let asked = call.path.clone();
         match respond_as(&sys, &conn, Mode::Preview, call, &asked, None) {
             Ran::Answered(answer, _) => answer,
-            Ran::Writes | Ran::Fetches => said(500, func::FAILED),
+            Ran::Writes | Ran::Fetches | Ran::Alone => said(500, func::FAILED),
         }
     })
     .await
@@ -177,34 +183,102 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
     let Some(room) = Room::take(&app) else { return said(503, BUSY) };
     tokio::task::spawn_blocking(move || {
         let (_turn, _room) = (turn, room);
-        let at_writer = |call: Call| {
-            let ran = {
-                let conn = app.conn();
-                let to_run = who.ready(&conn, call.clone());
-                respond_as(&app, &conn, Mode::Live, to_run, &call.path, None)
+        // At the writer, in a batch with the runs that came while the writer was busy (`System::join`); `alone`:
+        // in a batch of its own, committed as soon as it ends. Its answer, and how its batch ended.
+        let at_writer = |call: Call, alone: bool| {
+            let may_join = !alone && app.fn_quick.lock().unwrap_or_else(|e| e.into_inner()).contains(&call.path);
+            let conn = app.join(may_join);
+            let held = std::time::Instant::now();
+            let to_run = who.ready(&conn, Call { batch: conn.batch(), ..call.clone() });
+            let ran = respond_as(&app, &conn, Mode::Live, to_run, &call.path, None);
+            // Quick, and nothing a batch may not do: its next runs may join one.
+            let quick = match &ran {
+                Ran::Answered(_, Some(run)) => Some(held.elapsed() < QUICK && !run.1.alone),
+                Ran::Alone => Some(false),
+                _ => None,
             };
+            if let Some(quick) = quick {
+                let mut quicks = app.fn_quick.lock().unwrap_or_else(|e| e.into_inner());
+                if quick { quicks.insert(call.path.clone()) } else { quicks.remove(&call.path) };
+            }
+            let kept_own = matches!(&ran, Ran::Answered(_, Some(run)) if run.1.kept_own);
+            let end = conn.finish(!alone && !kept_own);
             func::tidy();
-            ran
+            (ran, end)
         };
-        let mut ran = at_writer(Call { rerun: true, ..call.clone() });
+        let (mut ran, mut end) = at_writer(Call { rerun: true, ..call.clone() }, false);
         // What it read of its own database was changed by another run before it wrote: once more, from the start.
         if matches!(ran, Ran::Writes) {
-            ran = at_writer(call.clone());
+            (ran, end) = at_writer(call.clone(), false);
         }
-        match ran {
-            Ran::Answered(resp, _) => resp,
+        // Stopped in its batch, or its batch undone by a statement of a run after it: once more, alone, which its
+        // line in the function log says. Its second time is its last.
+        let second = match (&ran, &end) {
+            (Ran::Alone, _) => Some(func::CUT),
+            (Ran::Answered(..), End::Undone) => Some(UNDONE),
+            _ => None,
+        };
+        if let Some(why) = second {
+            (ran, end) = at_writer(Call { second: Some(why), ..call.clone() }, true);
+        }
+        match (ran, end) {
+            (Ran::Answered(resp, run), End::Kept) => {
+                if let Some(run) = run.filter(|r| !r.1.signals.is_empty()) {
+                    let (_, out) = *run;
+                    func::send_signals(&app, out.signals, false);
+                }
+                resp
+            }
+            // A refusal or a failure claims nothing was kept: it stands. Its line in the function log was written in
+            // its batch: when that was not kept, it is written again (one whose own statement undid its batch
+            // wrote it alone, after). What it counted of wrong passwords went with the batch.
+            (Ran::Answered(resp, run), end) if resp.0 >= 400 => {
+                if let (Some(run), End::Lost(_) | End::Undone) = (run, &end) {
+                    let (call, out) = *run;
+                    func::record(&app.conn(), &call, &out);
+                }
+                resp
+            }
+            // Its batch's commit failed, or its batch was undone (again, or by its own run's last writes): nothing of
+            // it is kept, and it is told so, here and in the function log.
+            // A run that kept something in its own database committed its batch itself, after that: what it kept
+            // there stays, and the log says so; the visitor is told it failed, as before batches.
+            (Ran::Answered(_, run), end) => {
+                let cause = match &end {
+                    End::Lost(e) => format!("（{e}）"),
+                    _ => String::new(),
+                };
+                let kept_own = run.as_ref().is_some_and(|r| r.1.kept_own);
+                if let Some(run) = run {
+                    let (call, out) = *run;
+                    let why = if kept_own { format!("{}{cause}", func::OWN_KEPT) } else { format!("{NOT_KEPT}{cause}") };
+                    let lost = func::Outcome { status: 500, error: Some(why), logs: out.logs, ms: out.ms, ..Default::default() };
+                    func::record(&app.conn(), &call, &lost);
+                }
+                said(500, if kept_own { func::FAILED } else { NOT_KEPT })
+            }
             // A run that calls a service (Outside services) stays on a reader while it waits, and moves to the
             // writer only when it starts to write: it is known to call a service first and write after.
-            Ran::Fetches => {
+            (Ran::Fetches, _) => {
                 let _ = app.fn_writes.lock().unwrap_or_else(|e| e.into_inner()).remove(&call.path);
                 on_reader(&app, &call, &who, true).unwrap_or_else(|| said(500, func::FAILED))
             }
-            Ran::Writes => said(500, func::FAILED),
+            (Ran::Writes | Ran::Alone, _) => said(500, func::FAILED),
         }
     })
     .await
     .unwrap_or_else(failed)
 }
+
+/// How long a function's run may hold the writer and still join a batch next time: a quick one's wait in a batch
+/// is short.
+const QUICK: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// What a run in a batch whose commit failed is told (the error itself goes to the function log).
+pub const NOT_KEPT: &str = "这次的改动没有存下：和它一起提交的一批没能写进数据库。请再试一次。";
+
+/// What a run whose batch a later run's statement undid says before it is run again alone.
+const UNDONE: &str = "这次运行所在的一批被后面一个运行出错的语句整个撤回了，单独重跑。";
 
 /// A live run on a reader, answered; `None` when it asked to write and is to run again at the writer (its address
 /// is then remembered as one that writes). With `at_once` it is not run again: it moves to the writer itself when

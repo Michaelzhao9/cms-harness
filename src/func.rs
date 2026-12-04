@@ -444,7 +444,32 @@ pub struct Call {
     /// (`appdata::Own::stale`) is stopped, to be run again from the start (`Again::AtWriter`): its caller does so,
     /// once (`calls::run_live`). Never read from a request.
     pub rerun: bool,
+    /// The batch of runs it is in at the writer, sharing one commit (`System::join`). Never read from a request.
+    pub batch: Option<Batch>,
+    /// Why this is a second run of the same request, said first in its log (`calls::run_live`).
+    pub second: Option<&'static str>,
 }
+
+/// A run's batch (`Call::batch`): when the batch began, and whether runs before this one are in it. Such a run is
+/// stopped, undone and run again alone (`Again::Alone`) when it is still going `systems::BUDGET` after the batch
+/// began, at its next data call or by the script's clock, and at a data call that may hold the writer for long
+/// or that keeps something outside the batch (`ALONE`). Its signals wait for the batch's commit (`Outcome::signals`).
+#[derive(Clone, Copy, Debug)]
+pub struct Batch {
+    pub began: Instant,
+    pub joined: bool,
+}
+
+/// What a run that joined a batch may not do there (`Batch`): its own database (what it keeps there is committed
+/// before the batch is, and could rest on what the batch then loses), a service (sent out before the commit), and
+/// a password's Argon2 (slow on purpose, the writer held all along).
+const ALONE: [&str; 5] = ["sql", "service", "member_login", "create_member", "set_member_password"];
+
+/// What the log says of a run whose own database kept what it wrote there when the harness's commit after it failed.
+pub(crate) const OWN_KEPT: &str = "这次运行写进系统自己数据库的改动已经存下了，没有撤回；其余的改动没有存下";
+
+/// What a run stopped in its batch (`Again::Alone`) says before it is run again alone.
+pub(crate) const CUT: &str = "这次运行和别的运行同在一批里一起提交，超过了一批能等的时间（或者要做一批里不能做的事），先撤回，再单独重跑。";
 
 /// One file of a multipart request (`req.files`): the field it came in, the name and type the sender gave, and
 /// its bytes, held here: the script sees a handle (its place in `req.files`) and asks for them (`files.text`).
@@ -610,7 +635,7 @@ fn listen_at(key: std::path::PathBuf) -> tokio::sync::broadcast::Receiver<Signal
 
 /// Sends what a kept run signalled to whoever listens to `sys`; or, of a trial run asked from a preview's frame
 /// (`preview`), to the previews of `sys`.
-fn send_signals(sys: &crate::System, sent: Vec<Signal>, preview: bool) {
+pub(crate) fn send_signals(sys: &crate::System, sent: Vec<Signal>, preview: bool) {
     let key = signals_of(sys, preview);
     let mut all = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(to) = all.get(&key) {
@@ -643,6 +668,12 @@ pub struct Outcome {
     pub unsure: Option<(String, Option<String>)>,
     /// Its line in the function log is written already, in the run's own commit (`record` writes no other).
     pub logged: bool,
+    /// What it kept in its own database is committed: its batch is committed at once, after it (`Joined::finish`).
+    pub kept_own: bool,
+    /// It did what a run in a batch may not (`ALONE`): it joins none until a run of it does not.
+    pub alone: bool,
+    /// What it signalled, in a batch: sent by the caller once the batch is committed (`send_signals`).
+    pub signals: Vec<Signal>,
 }
 
 impl Outcome {
@@ -662,6 +693,9 @@ pub enum Again {
     /// At the writer it asked to call a service before it wrote anything: run it again on a reader (`run_reading`
     /// with `at_once`), so that no one's writes wait while it waits for the service.
     OnReader,
+    /// In a batch it went past the batch's time or asked for what a batch may not do (`Batch`): undone, to be run
+    /// again alone.
+    Alone,
 }
 
 /// Where a run on a reader gets the writer when it goes on to write after calling a service: the writer, or
@@ -702,11 +736,18 @@ impl Drop for Waiting<'_> {
 struct Clock {
     started: Instant,
     limit: Arc<AtomicU64>,
+    /// When a run that joined a batch is to stop, to be run again alone (`Batch`): asked between the script's
+    /// steps and at its data calls, never of a statement (one stopped part-way would undo the whole batch).
+    cut: Option<Instant>,
 }
 
 impl Clock {
     fn new(limit: Duration) -> Clock {
-        Clock { started: Instant::now(), limit: Arc::new(AtomicU64::new(limit.as_millis() as u64)) }
+        Clock { started: Instant::now(), limit: Arc::new(AtomicU64::new(limit.as_millis() as u64)), cut: None }
+    }
+
+    fn cut(&self) -> bool {
+        self.cut.is_some_and(|at| Instant::now() > at)
     }
 
     fn deadline(&self) -> Instant {
@@ -1060,7 +1101,7 @@ fn engine(name: &str, main: &Prepared, modules: &[(String, Prepared)], req: &str
     // The run's room, over what the engine holds already.
     rt.set_memory_limit(engine.held + memory);
     let ticking = clock.clone();
-    rt.set_interrupt_handler(Some(Box::new(move || ticking.over())));
+    rt.set_interrupt_handler(Some(Box::new(move || ticking.over() || ticking.cut())));
     let hosting = Hosting::new(host);
     let out = {
         ctx.with(|ctx| {
@@ -1539,7 +1580,7 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
     // The system's own limits (`appdata::run_limits`); a route's time is that route's.
     let limit = call.time.or(loaded.time).unwrap_or(TIME);
     let most_calls = loaded.calls.unwrap_or(MAX_CALLS);
-    let clock = Clock::new(limit);
+    let clock = Clock { cut: call.batch.filter(|b| b.joined).map(|b| b.began + crate::systems::BUDGET), ..Clock::new(limit) };
     let started = clock.started;
     let failed = |error: String, logs: Vec<String>| Outcome { status: 500, logs, error: Some(error), ms: started.elapsed().as_millis() as u64, ..Default::default() };
     let whole = match whole {
@@ -1577,7 +1618,9 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
     let accounts_of: std::cell::OnceCell<String> = std::cell::OnceCell::new();
     // The definitions it has read, as the connection it is on has them (`data_call`).
     let mut defs = std::collections::HashMap::new();
-    let (mut logs, mut calls, mut told, mut wrote, mut asked, mut again) = (vec![], 0, 0, false, 0, Again::No);
+    let (mut logs, mut calls, mut told, mut wrote, mut asked, mut again) = (call.second.map(String::from).into_iter().collect::<Vec<_>>(), 0, 0, false, 0, Again::No);
+    // It did what a run in a batch may not (`ALONE`).
+    let mut alone = false;
     // What it signalled, sent once it is kept; and the wrong passwords its logins met, counted again if it is not.
     let mut signals: Vec<Signal> = vec![];
     let mut refused_logins: Vec<(String, String)> = vec![];
@@ -1594,7 +1637,14 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                 }
                 // A run the server has ended is told nothing more.
                 Ask::Data(..) if stopped.is_some() => ENDED.into(),
+                // In a batch past its time, or asking what a batch may not do: undone, run again alone.
+                Ask::Data(op, _) if clock.cut() || (clock.cut.is_some() && ALONE.contains(&op.as_str())) => {
+                    alone |= ALONE.contains(&op.as_str());
+                    again = Again::Alone;
+                    halt(&mut stopped, &clock, CUT.to_string())
+                }
                 Ask::Data(op, args) => {
+                    alone |= ALONE.contains(&op.as_str());
                     // The system's own database needs no turn at the writer: each run has a connection of its own
                     // there (`appdata::Own`). A run that holds a write there and then moves to the writer may meet a
                     // run at the writer that waits for that write: the one at the writer gives up when its time is up.
@@ -1837,6 +1887,11 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
     let result = match stopped {
         Some(why) => Err(why),
         None if clock.over() => Err(too_long()),
+        // Stopped by the script's clock in its batch (`Batch`).
+        None if clock.cut() && result.is_err() => {
+            again = Again::Alone;
+            Err(CUT.to_string())
+        }
         None => result,
     };
     // What comes after (the commit, the log) is not on the clock.
@@ -1874,7 +1929,7 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
             }
         },
     };
-    (out.wrote, out.again) = (wrote, again);
+    (out.wrote, out.again, out.alone) = (wrote, again, alone);
     // Kept only when the run ended well and is not a trial.
     let keep = !trial && out.error.is_none() && out.status < 400;
     // What it wrote to its own database cannot be kept (a conflict with another run, a statement that ended its
@@ -1976,12 +2031,16 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
             None => whole.release(),
         });
         match done {
-            Err(e) if own_kept => out = failed(format!("{}。这次运行写进系统自己数据库的改动已经存下了，没有撤回；其余的改动没有存下", db(e)), std::mem::take(&mut out.logs)),
+            Err(e) if own_kept => out = failed(format!("{}。{OWN_KEPT}", db(e)), std::mem::take(&mut out.logs)),
             Err(e) => out = failed(db(e), std::mem::take(&mut out.logs)),
             Ok(()) => {
-                out.logged = log_here;
+                (out.logged, out.kept_own) = (log_here, own_kept);
+                // In a batch they wait for its commit: its caller sends them then.
                 if again == Again::No && !signals.is_empty() && !trial {
-                    send_signals(sys, signals, false);
+                    match call.batch {
+                        Some(_) => out.signals = signals,
+                        None => send_signals(sys, signals, false),
+                    }
                 }
             }
         }

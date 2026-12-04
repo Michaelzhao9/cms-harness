@@ -91,7 +91,7 @@ pub fn respond(sys: &crate::System, conn: &Connection, mode: Mode, call: Call) -
     let asked = call.path.clone();
     match calls::respond_as(sys, conn, mode, call, &asked, None) {
         Ran::Answered(resp, _) => response(resp),
-        Ran::Writes | Ran::Fetches => refuse(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED),
+        Ran::Writes | Ran::Fetches | Ran::Alone => refuse(StatusCode::INTERNAL_SERVER_ERROR, func::FAILED),
     }
 }
 
