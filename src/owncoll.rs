@@ -6,7 +6,15 @@
 //!
 //! A record is what `export::records` gives: its fields under their names, `id`, and what it carries beside (`META`).
 //! A table has `id`, a column per field in the definition's order, then `META`: a field's name cannot start with `_`
-//! (`schema::valid_name`), so no field is ever one of them.
+//! (`schema::valid_name`), so no field is ever one of them. On MySQL a unique text field has one more column after
+//! them, which MySQL works out and nobody writes (`hashed`).
+//!
+//! What a unique field calls the same is the same on every kind (`tests/owncoll_servers.rs`). Two texts or dates are
+//! when their bytes are: no case or trailing space is ignored, and text of any length is compared whole; where a
+//! plain index cannot take it, through its MD5 on Postgres (10 has no other hash of its own) and its SHA-256 on
+//! MySQL (9 has no `MD5`), so two texts made on purpose to share an MD5 would be refused as the same on Postgres.
+//! Two numbers are when they are equal: 5 and 5.0 are. ponytail: past 2^53 a whole number is told apart on SQLite
+//! alone, as Postgres and MySQL hold a double; a type that holds every number exactly on all three would lift it.
 
 use crate::schema::{CollectionDef, FieldDef, FieldType};
 use serde_json::Value;
@@ -53,10 +61,13 @@ pub fn create(kind: Kind, def: &CollectionDef) -> Vec<String> {
     let cols: Vec<String> = std::iter::once(id.to_string())
         .chain(def.fields.iter().map(|f| format!("{} {}", q(&f.name), field_type(kind, f))))
         .chain(META.iter().map(|m| format!("{} {}", q(m), meta_type(kind, m))))
+        .chain(def.fields.iter().filter(|f| kind == Kind::Mysql && f.unique && long(f)).map(|f| {
+            // VIRTUAL: what MySQL 8 makes for an index on an expression itself; nothing in the row, and made later
+            // on a filled table it is added in place, writes going on, where a STORED one copies the table.
+            format!("{} CHAR(64) AS (SHA2({}, 256)) VIRTUAL", q(&hashed(&f.name)), q(&f.name))
+        }))
         .collect();
-    // Text compares byte for byte, as the harness compares it: MySQL's default ignores case.
-    let tail = if kind == Kind::Mysql { " DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" } else { "" };
-    let mut out = vec![format!("CREATE TABLE {}({}){tail}", q(&def.name), cols.join(", "))];
+    let mut out = vec![format!("CREATE TABLE {}({}){}", q(&def.name), cols.join(", "), charset(kind))];
     for f in def.fields.iter().filter(|f| f.unique || f.index) {
         out.push(index(kind, def, &[f.name.as_str()], f.unique));
     }
@@ -74,7 +85,25 @@ pub fn definitions_table(kind: Kind) -> String {
         // A collection's name has at most 40 characters (`schema::valid_name`).
         Kind::Mysql => ("VARCHAR(40)", "MEDIUMTEXT"),
     };
-    format!("CREATE TABLE _collections(name {name} PRIMARY KEY, definition {definition} NOT NULL)")
+    format!("CREATE TABLE _collections(name {name} PRIMARY KEY, definition {definition} NOT NULL){}", charset(kind))
+}
+
+/// After a table's columns: on MySQL, text in any language (a 5.7 server's own default is latin1), compared byte
+/// for byte as the harness compares it (MySQL's default ignores case).
+fn charset(kind: Kind) -> &'static str {
+    if kind == Kind::Mysql { " DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" } else { "" }
+}
+
+/// Text of any length (a text field holds up to `schema::MAX_TEXT` characters), where a plain index cannot take it:
+/// a Postgres btree entry holds about 2,700 bytes, a MySQL index holds a prefix of a text column.
+fn long(f: &FieldDef) -> bool {
+    matches!(f.kind, FieldType::Text | FieldType::Select)
+}
+
+/// On MySQL, the column of unique text field `field`'s SHA-256, which its unique index is on: an index on an
+/// expression itself needs 8.0.13, and one on a prefix would refuse two texts that differ only after it.
+fn hashed(field: &str) -> String {
+    format!("_sha256_{field}")
 }
 
 /// The row of `record`, in `columns` order. A field it lacks takes the field's default, as every read shows it
@@ -161,9 +190,7 @@ fn meta_type(kind: Kind, m: &str) -> &'static str {
 fn index(kind: Kind, def: &CollectionDef, names: &[&str], unique: bool) -> String {
     let name = kind.quote(&crate::query::index_name(&def.name, &names.join("+")));
     let table = kind.quote(&def.name);
-    // Text of any length (a text field holds up to `schema::MAX_TEXT` characters), where a plain index cannot take
-    // it: a Postgres btree entry holds about 2,700 bytes, a MySQL index holds a prefix of a text column.
-    let long = |n: &str| def.field(n).is_some_and(|f| matches!(f.kind, FieldType::Text | FieldType::Select));
+    let long = |n: &str| def.field(n).is_some_and(long);
     if let (Kind::Postgres, false, [n]) = (kind, unique, names) {
         if long(n) {
             // Found by `=` as written; no order, which a Postgres btree on text of any length cannot give either.
@@ -178,8 +205,7 @@ fn index(kind: Kind, def: &CollectionDef, names: &[&str], unique: bool) -> Strin
                 (Kind::Postgres, true, _) => format!("md5({col})"),
                 // 255 characters of utf8mb4 each, three to an index at most, stay inside InnoDB's 3,072 bytes.
                 (Kind::Mysql, true, false) => format!("{col}(255)"),
-                // ponytail: functional key parts need MySQL 8.0.13; older ones refuse the table's unique fields.
-                (Kind::Mysql, true, true) => format!("(MD5({col}))"),
+                (Kind::Mysql, true, true) => kind.quote(&hashed(n)),
                 _ => col,
             }
         })
@@ -283,8 +309,8 @@ mod tests {
         assert_eq!(
             create(Kind::Mysql, &def),
             [
-                "CREATE TABLE `drums`(id BIGINT PRIMARY KEY, `title` MEDIUMTEXT, `order` DOUBLE, `select` MEDIUMTEXT, `on` BOOLEAN, `tags` JSON, `body` MEDIUMTEXT, `maker` BIGINT, `since` VARCHAR(20), `_owner` BIGINT, `_slug` VARCHAR(255), `_version` BIGINT NOT NULL DEFAULT 0, `_submitted_at` VARCHAR(20), `_updated_at` VARCHAR(20), `_i18n` JSON, `_page` JSON) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
-                "CREATE UNIQUE INDEX `hc:drums:title` ON `drums`((MD5(`title`)))",
+                "CREATE TABLE `drums`(id BIGINT PRIMARY KEY, `title` MEDIUMTEXT, `order` DOUBLE, `select` MEDIUMTEXT, `on` BOOLEAN, `tags` JSON, `body` MEDIUMTEXT, `maker` BIGINT, `since` VARCHAR(20), `_owner` BIGINT, `_slug` VARCHAR(255), `_version` BIGINT NOT NULL DEFAULT 0, `_submitted_at` VARCHAR(20), `_updated_at` VARCHAR(20), `_i18n` JSON, `_page` JSON, `_sha256_title` CHAR(64) AS (SHA2(`title`, 256)) VIRTUAL) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
+                "CREATE UNIQUE INDEX `hc:drums:title` ON `drums`(`_sha256_title`)",
                 "CREATE INDEX `hc:drums:select` ON `drums`(`select`(255))",
                 "CREATE INDEX `hc:drums:select+since` ON `drums`(`select`(255), `since`)",
             ]
