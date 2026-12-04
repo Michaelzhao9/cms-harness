@@ -68,7 +68,8 @@ export default () => {
     file(&app, "_fn/grow.js", "export default () => { globalThis.leftover = []; for (;;) leftover.push('x'.repeat(1 << 20)); };");
     file(&app, "_fn/throws.js", "export default () => { globalThis.leftover = 1; throw new Error('nope'); };");
     // Most of what a run may hold, and let go of when it ends.
-    file(&app, "_fn/big.js", "export default () => { const a = []; for (let i = 0; i < 20; i++) a.push('x'.repeat(1 << 20) + i); return a.length; };");
+    // (Buffers, not strings: filling 20 MB of text a character at a time passed the time limit on a busy machine.)
+    file(&app, "_fn/big.js", "export default () => { const a = []; for (let i = 0; i < 20; i++) a.push(new Uint8Array(1 << 20).fill(i)); return a.length; };");
 
     // The first run makes the engine; every run after that ends well finds it again.
     assert_eq!(run(&app, "/_fn/look")["body"], fresh());
