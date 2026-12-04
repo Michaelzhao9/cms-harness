@@ -1,0 +1,25 @@
+# Old addresses that still get visits. Loaded by nginx with
+#   map $uri $new_uri { default ""; include /etc/nginx/kelpwick/redirects.map; }
+#   if ($new_uri) { return 301 $new_uri; }
+# Exact keys win; regular expressions (~ case-sensitive, ~* not) are tried in this order.
+
+# The handbook used to live on the club wiki (until 2021) ...
+/wiki/Main_Page                         /;
+/wiki/Rigging_Checklist                 /notes/rigging-checklist;
+/wiki/Tide_Tables                       /notes/tide-and-current-tables;
+/wiki/Galley                            /notes/galley-rota;
+/index.php                              /;
+/handbook.html                          /;
+
+# ... then on a blog (2021-2023), one post per note.
+"~^/blog/\d{4}/\d{2}/(?<slug>[a-z0-9-]+)/?$"   /notes/$slug;
+/blog/                                  /;
+/blog/feed/                             /feed.xml;
+/rss.xml                                /feed.xml;
+
+# Early static pages were /notes/<slug>.html, and some links carry a trailing slash.
+"~^/notes/(?<slug>[a-z0-9-]+)\.html$"   /notes/$slug;
+"~^/notes/(?<slug>[a-z0-9-]+)/$"        /notes/$slug;
+/notes                                  /;
+/notes/                                 /;
+/contact.html                           /about;

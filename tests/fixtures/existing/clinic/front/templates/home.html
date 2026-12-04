@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="hero">
+  <h1>Care for every stage of life</h1>
+  <p>Willowbank Family Clinic has looked after families in the Larchmere neighbourhood since 1998. Book, check and cancel your appointments online.</p>
+  {% if user.is_authenticated and not user.is_staff %}
+    <a class="button" href="{% url 'appointment-new' %}">Book an appointment</a>
+  {% elif not user.is_authenticated %}
+    <a class="button" href="{% url 'login' %}?next={% url 'appointment-new' %}">Log in to book</a>
+  {% endif %}
+</section>
+<section class="info">
+  <h2>Hours</h2>
+  <p>Monday to Friday, 9 a.m. to 8 p.m. Closed on weekends and statutory holidays.</p>
+  <h2>Services</h2>
+  <ul class="specialties">
+    {% for s in specialties %}
+    <li><a href="{% url 'doctor-list' %}?specialty={{ s.slug }}">{{ s.name }}</a> <small>{{ s.doctors }} doctor{{ s.doctors|pluralize }}</small></li>
+    {% endfor %}
+  </ul>
+</section>
+{% endblock %}

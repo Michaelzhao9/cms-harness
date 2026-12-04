@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Search — Kelpwick Notes</title>
+<link rel="stylesheet" href="/css/site.css">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="application/atom+xml" title="Kelpwick Notes" href="/feed.xml">
+<script src="/js/notes.js" defer></script>
+</head>
+<body data-page="search">
+<header class="site">
+  <div class="wrap">
+    <a class="brand" href="/"><img src="/favicon.svg" alt="" width="24" height="24"> Kelpwick Notes</a>
+    <nav>
+      <a href="/">Notes</a>
+      <a href="/search">Search</a>
+      <a href="/edit" id="nav-new">New note</a>
+      <a href="/about">About</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap">
+  <h1>Search the handbook</h1>
+  <form class="inline" action="/search" method="get" role="search">
+    <input type="search" id="q" name="q" placeholder="bilge pump, reefing, gate code…" autofocus>
+    <button type="submit">Search</button>
+  </form>
+  <p class="muted" id="result-count"></p>
+  <ul class="notes" id="results"></ul>
+</main>
+<footer class="site">
+  <div class="wrap">Kelpwick boatyard crew handbook &middot; <a href="/feed.xml">Atom feed</a> &middot; <a href="/about">About this handbook</a></div>
+</footer>
+</body>
+</html>

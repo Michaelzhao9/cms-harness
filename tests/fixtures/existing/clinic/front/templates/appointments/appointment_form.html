@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Book an appointment · Willowbank Family Clinic{% endblock %}
+{% block content %}
+<h1>Book an appointment</h1>
+{% if form.non_field_errors %}<ul class="errorlist nonfield">{% for e in form.non_field_errors %}<li>{{ e }}</li>{% endfor %}</ul>{% endif %}
+<form method="post" class="booking" novalidate>
+  {% csrf_token %}
+  <p>
+    <label for="id_doctor">Doctor:</label>
+    <select name="doctor" required id="id_doctor">
+      <option value="">---------</option>
+      {% for d in doctors %}<option value="{{ d.slug }}"{% if d.slug == form.doctor %} selected{% endif %}>{{ d.name }} ({{ d.specialty.name }})</option>{% endfor %}
+    </select>
+    {% if form.errors.doctor %}<ul class="errorlist">{% for e in form.errors.doctor %}<li>{{ e }}</li>{% endfor %}</ul>{% endif %}
+  </p>
+  <p>
+    <label for="id_date">Date:</label>
+    <input type="date" name="date" required id="id_date" value="{{ form.date }}">
+    <span class="hint" id="weekend-hint" hidden>The clinic is closed on weekends.</span>
+    {% if form.errors.date %}<ul class="errorlist">{% for e in form.errors.date %}<li>{{ e }}</li>{% endfor %}</ul>{% endif %}
+  </p>
+  <p>
+    <label for="id_time">Time:</label>
+    <select name="time" required id="id_time">
+      <option value="">---------</option>
+      {% for t in slots %}<option value="{{ t }}"{% if t == form.time %} selected{% endif %}>{{ t }}</option>{% endfor %}
+    </select>
+    <span class="hint">Eastern time</span>
+    {% if form.errors.time %}<ul class="errorlist">{% for e in form.errors.time %}<li>{{ e }}</li>{% endfor %}</ul>{% endif %}
+  </p>
+  <p>
+    <label for="id_reason">Reason for the visit:</label>
+    <textarea name="reason" cols="40" rows="4" maxlength="500" required id="id_reason">{{ form.reason }}</textarea>
+    {% if form.errors.reason %}<ul class="errorlist">{% for e in form.errors.reason %}<li>{{ e }}</li>{% endfor %}</ul>{% endif %}
+  </p>
+  <button type="submit" id="book-submit">Book</button>
+</form>
+{% endblock %}

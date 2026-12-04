@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}Appointments · Willowbank Family Clinic{% endblock %}
+{% block content %}
+{% if user.is_staff %}
+<h1>Appointments for {{ day|date:"l, F j, Y" }}</h1>
+<form method="get" class="filters">
+  <label for="id_date">Day</label> <input type="date" name="date" id="id_date" value="{{ day }}">
+  <label for="id_doctor">Doctor</label>
+  <select name="doctor" id="id_doctor">
+    <option value="">All doctors</option>
+    {% for d in doctors %}<option value="{{ d.slug }}"{% if d.slug == filter.doctor %} selected{% endif %}>{{ d.name }}</option>{% endfor %}
+  </select>
+  <button type="submit">Show</button>
+</form>
+<table class="appointments">
+  <thead><tr><th>Time</th><th>Patient</th><th>Phone</th><th>Doctor</th><th>Status</th><th></th></tr></thead>
+  <tbody>
+    {% for a in appointments %}
+    <tr id="appointment-{{ a.id }}">
+      <td>{{ a.starts_at|date:"P" }}</td>
+      <td><a href="{% url 'appointment-detail' a.id %}">{{ a.patient.name }}</a></td>
+      <td>{{ a.patient.phone }}</td>
+      <td>{{ a.doctor.name }}</td>
+      <td class="status">{{ a.status_display }}</td>
+      <td>{% if a.status == "booked" %}<button type="button" class="check-in" data-url="{% url 'appointment-checkin' a.id %}">Check in</button>{% endif %}</td>
+    </tr>
+    {% empty %}
+    <tr><td colspan="6" class="none">No appointments on this day.</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<h1>My appointments</h1>
+<p><a class="button" href="{% url 'appointment-new' %}" id="book">Book an appointment</a></p>
+<table class="appointments">
+  <thead><tr><th>Date</th><th>Time</th><th>Doctor</th><th>Status</th></tr></thead>
+  <tbody>
+    {% for a in appointments %}
+    <tr id="appointment-{{ a.id }}">
+      <td><a href="{% url 'appointment-detail' a.id %}">{{ a.starts_at|date:"D, N j, Y" }}</a></td>
+      <td>{{ a.starts_at|date:"P" }}</td>
+      <td>{{ a.doctor.name }}</td>
+      <td class="status">{{ a.status_display }}</td>
+    </tr>
+    {% empty %}
+    <tr><td colspan="4" class="none">You have no appointments yet.</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}

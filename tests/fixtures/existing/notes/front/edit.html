@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edit — Kelpwick Notes</title>
+<link rel="stylesheet" href="/css/site.css">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="application/atom+xml" title="Kelpwick Notes" href="/feed.xml">
+<script src="/js/notes.js" defer></script>
+</head>
+<body data-page="edit">
+<header class="site">
+  <div class="wrap">
+    <a class="brand" href="/"><img src="/favicon.svg" alt="" width="24" height="24"> Kelpwick Notes</a>
+    <nav>
+      <a href="/">Notes</a>
+      <a href="/search">Search</a>
+      <a href="/edit" id="nav-new">New note</a>
+      <a href="/about">About</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap">
+  <h1 id="edit-title">New note</h1>
+  <details class="key" id="key-box">
+    <summary id="key-summary">Your API key</summary>
+    <form class="stack" id="key-form">
+      <label for="api-key">Editing needs an API key from the harbour office. It is kept in this browser only.</label>
+      <input type="password" id="api-key" name="api_key" autocomplete="off" spellcheck="false">
+      <div class="actions">
+        <button type="submit">Use this key</button>
+        <button type="button" class="secondary" id="forget-key">Forget key</button>
+      </div>
+    </form>
+  </details>
+  <form class="stack" id="note-form">
+    <label for="title">Title</label>
+    <input type="text" id="title" name="title" required maxlength="200">
+    <div id="slug-row">
+      <label for="slug">Address: /notes/<em>slug</em> (letters, digits and dashes; leave empty to make one from the title)</label>
+      <input type="text" id="slug" name="slug" pattern="[a-z0-9]+(-[a-z0-9]+)*">
+    </div>
+    <label for="tags">Tags, separated by commas</label>
+    <input type="text" id="tags" name="tags">
+    <label for="body">Text (## heading, - list item, **bold**, `code`, [link](/notes/slug))</label>
+    <textarea id="body" name="body"></textarea>
+    <p class="status" id="form-status" role="status"></p>
+    <div class="actions">
+      <button type="submit" id="save">Save</button>
+      <a href="/" id="cancel">Cancel</a>
+      <button type="button" class="danger" id="delete" hidden>Delete note</button>
+    </div>
+  </form>
+</main>
+<footer class="site">
+  <div class="wrap">Kelpwick boatyard crew handbook &middot; <a href="/feed.xml">Atom feed</a> &middot; <a href="/about">About this handbook</a></div>
+</footer>
+</body>
+</html>

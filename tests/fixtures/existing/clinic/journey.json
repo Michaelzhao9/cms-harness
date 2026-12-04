@@ -1,0 +1,2808 @@
+{
+  "site": "clinic",
+  "original": {
+    "database": "{tmp}/clinic.sqlite3",
+    "env": {
+      "DJANGO_SECRET_KEY": "test-only-django-secret-7d9a1c4e2b8f",
+      "DATABASE_URL": "sqlite://{tmp}/clinic.sqlite3",
+      "ALLOWED_HOSTS": "localhost,127.0.0.1,.willowbank.test",
+      "SESSION_COOKIE_SECURE": "False"
+    },
+    "ready": "/doctors/"
+  },
+  "steps": [
+    {
+      "name": "home page, signed out",
+      "request": {
+        "method": "GET",
+        "path": "/",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "vary": "Cookie",
+          "cache-control": null,
+          "x-frame-options": "DENY",
+          "x-content-type-options": "nosniff",
+          "referrer-policy": "same-origin",
+          "cross-origin-opener-policy": "same-origin"
+        },
+        "html": [
+          "Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/accounts/login/]",
+          "Log in",
+          "Care for every stage of life",
+          "Willowbank Family Clinic has looked after families in the Larchmere neighbourhood since 1998. Book, check and cancel your appointments online.",
+          "[a href=/accounts/login/?next=/appointments/new/]",
+          "Log in to book",
+          "Hours",
+          "Monday to Friday, 9 a.m. to 8 p.m. Closed on weekends and statutory holidays.",
+          "Services",
+          "[a href=/doctors/?specialty=family-medicine]",
+          "Family medicine 3 doctors",
+          "[a href=/doctors/?specialty=mental-health]",
+          "Mental health 2 doctors",
+          "[a href=/doctors/?specialty=pediatrics]",
+          "Pediatrics 2 doctors",
+          "[a href=/doctors/?specialty=sports-medicine]",
+          "Sports medicine 1 doctor",
+          "[a href=/doctors/?specialty=womens-health]",
+          "Women's health 2 doctors",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "hashed stylesheet from the collectstatic manifest",
+      "request": {
+        "method": "GET",
+        "path": "/static/css/site.23582cfa348e.css",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/css; charset=\"utf-8\"",
+          "cache-control": "max-age=315360000, public, immutable"
+        },
+        "sha256": "589b94f0861a3f1b6c589946916f01891116772a850bfd2a29d2f853e0fab3ae"
+      }
+    },
+    {
+      "name": "hashed script",
+      "request": {
+        "method": "GET",
+        "path": "/static/js/clinic.c03c2168db70.js",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/javascript; charset=\"utf-8\"",
+          "cache-control": "max-age=315360000, public, immutable"
+        },
+        "sha256": "63384cb0d9d9c3a6de342ba6c0b6483c84b95200605b6949c341bbc2eda31919"
+      }
+    },
+    {
+      "name": "the unhashed copy is served too, with a short cache",
+      "request": {
+        "method": "GET",
+        "path": "/static/css/site.css",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/css; charset=\"utf-8\"",
+          "cache-control": "max-age=60, public"
+        },
+        "sha256": "589b94f0861a3f1b6c589946916f01891116772a850bfd2a29d2f853e0fab3ae"
+      }
+    },
+    {
+      "name": "a missing address without its trailing slash is redirected permanently",
+      "request": {
+        "method": "GET",
+        "path": "/doctors",
+        "headers": {}
+      },
+      "response": {
+        "status": 301,
+        "headers": {
+          "location": "/doctors/"
+        },
+        "empty": true
+      }
+    },
+    {
+      "name": "the redirect keeps the query string",
+      "request": {
+        "method": "GET",
+        "path": "/doctors?specialty=pediatrics",
+        "headers": {}
+      },
+      "response": {
+        "status": 301,
+        "headers": {
+          "location": "/doctors/?specialty=pediatrics"
+        },
+        "empty": true
+      }
+    },
+    {
+      "name": "all doctors",
+      "request": {
+        "method": "GET",
+        "path": "/doctors/",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "vary": "Cookie",
+          "cache-control": null
+        },
+        "html": [
+          "Our doctors · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/accounts/login/]",
+          "Log in",
+          "Our doctors",
+          "[form method=get]",
+          "Service",
+          "[select name=specialty]",
+          "[option value=]",
+          "All services",
+          "[option value=family-medicine]",
+          "Family medicine",
+          "[option value=mental-health]",
+          "Mental health",
+          "[option value=pediatrics]",
+          "Pediatrics",
+          "[option value=sports-medicine]",
+          "Sports medicine",
+          "[option value=womens-health]",
+          "Women's health",
+          "[input type=checkbox name=accepting value=1]",
+          "Accepting new patients",
+          "[button type=submit]",
+          "Filter",
+          "10 doctors",
+          "[a href=/doctors/saoirse-byrne/]",
+          "Dr. Saoirse Byrne",
+          "Mental health",
+          "Not accepting new patients",
+          "Speaks English, Irish",
+          "[a href=/doctors/mei-lin-chau/]",
+          "Dr. Mei-Lin Chau",
+          "Family medicine",
+          "Accepting new patients",
+          "Speaks English, Cantonese, Mandarin",
+          "[a href=/doctors/rafael-costa/]",
+          "Dr. Rafael Costa",
+          "Sports medicine",
+          "Accepting new patients",
+          "Speaks English, Portuguese",
+          "[a href=/doctors/omar-haddad/]",
+          "Dr. Omar Haddad",
+          "Pediatrics",
+          "Not accepting new patients",
+          "Speaks English, Arabic, French",
+          "[a href=/doctors/leilani-kahale/]",
+          "Dr. Leilani Kahale",
+          "Pediatrics",
+          "Accepting new patients",
+          "Speaks English",
+          "[a href=/doctors/grace-mbeki/]",
+          "Dr. Grace Mbeki",
+          "Women's health",
+          "Accepting new patients",
+          "Speaks English, isiXhosa",
+          "[a href=/doctors/daniel-okoye/]",
+          "Dr. Daniel Okoye",
+          "Mental health",
+          "Accepting new patients",
+          "Speaks English, Igbo",
+          "[a href=/doctors/ana-ruiz/]",
+          "Dr. Ana Ruiz",
+          "Family medicine",
+          "Accepting new patients",
+          "Speaks English, Spanish",
+          "[a href=/doctors/ingrid-solberg/]",
+          "Dr. Ingrid Solberg",
+          "Women's health",
+          "Not accepting new patients",
+          "Speaks English, Norwegian",
+          "[a href=/doctors/tomasz-wierzbicki/]",
+          "Dr. Tomasz Wierzbicki",
+          "Family medicine",
+          "Not accepting new patients",
+          "Speaks English, Polish",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "filter by service and accepting new patients (query string)",
+      "request": {
+        "method": "GET",
+        "path": "/doctors/?specialty=family-medicine&accepting=1",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8"
+        },
+        "html": [
+          "Our doctors · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/accounts/login/]",
+          "Log in",
+          "Our doctors",
+          "[form method=get]",
+          "Service",
+          "[select name=specialty]",
+          "[option value=]",
+          "All services",
+          "[option value=family-medicine selected]",
+          "Family medicine",
+          "[option value=mental-health]",
+          "Mental health",
+          "[option value=pediatrics]",
+          "Pediatrics",
+          "[option value=sports-medicine]",
+          "Sports medicine",
+          "[option value=womens-health]",
+          "Women's health",
+          "[input type=checkbox name=accepting value=1 checked]",
+          "Accepting new patients",
+          "[button type=submit]",
+          "Filter",
+          "2 doctors",
+          "[a href=/doctors/mei-lin-chau/]",
+          "Dr. Mei-Lin Chau",
+          "Family medicine",
+          "Accepting new patients",
+          "Speaks English, Cantonese, Mandarin",
+          "[a href=/doctors/ana-ruiz/]",
+          "Dr. Ana Ruiz",
+          "Family medicine",
+          "Accepting new patients",
+          "Speaks English, Spanish",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "a filter that matches nobody",
+      "request": {
+        "method": "GET",
+        "path": "/doctors/?specialty=womens-health&accepting=1",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8"
+        },
+        "html": [
+          "Our doctors · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/accounts/login/]",
+          "Log in",
+          "Our doctors",
+          "[form method=get]",
+          "Service",
+          "[select name=specialty]",
+          "[option value=]",
+          "All services",
+          "[option value=family-medicine]",
+          "Family medicine",
+          "[option value=mental-health]",
+          "Mental health",
+          "[option value=pediatrics]",
+          "Pediatrics",
+          "[option value=sports-medicine]",
+          "Sports medicine",
+          "[option value=womens-health selected]",
+          "Women's health",
+          "[input type=checkbox name=accepting value=1 checked]",
+          "Accepting new patients",
+          "[button type=submit]",
+          "Filter",
+          "1 doctor",
+          "[a href=/doctors/grace-mbeki/]",
+          "Dr. Grace Mbeki",
+          "Women's health",
+          "Accepting new patients",
+          "Speaks English, isiXhosa",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "doctor page by slug",
+      "request": {
+        "method": "GET",
+        "path": "/doctors/ana-ruiz/",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8"
+        },
+        "html": [
+          "Dr. Ana Ruiz · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/accounts/login/]",
+          "Log in",
+          "[a href=/doctors/]",
+          "Our doctors /",
+          "[a href=/doctors/?specialty=family-medicine]",
+          "Family medicine",
+          "Dr. Ana Ruiz",
+          "Family medicine",
+          "Accepting new patients",
+          "Dr. Ruiz has been a family physician at Willowbank since 2009.",
+          "She has a special interest in preventive care and chronic disease management.",
+          "Speaks English, Spanish",
+          "Sees patients Monday to Friday, 9 a.m. to 8 p.m.",
+          "[a href=/appointments/new/?doctor=ana-ruiz]",
+          "Book with Dr. Ana Ruiz",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "unknown doctor",
+      "request": {
+        "method": "GET",
+        "path": "/doctors/nobody-here/",
+        "headers": {}
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "text/html; charset=utf-8"
+        },
+        "html": [
+          "Page not found · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/accounts/login/]",
+          "Log in",
+          "Page not found",
+          "Sorry, there is nothing at /doctors/nobody-here/.",
+          "[a href=/]",
+          "Go to the home page",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "unknown page",
+      "request": {
+        "method": "GET",
+        "path": "/no-such-page/",
+        "headers": {}
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "text/html; charset=utf-8"
+        },
+        "html": [
+          "Page not found · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/accounts/login/]",
+          "Log in",
+          "Page not found",
+          "Sorry, there is nothing at /no-such-page/.",
+          "[a href=/]",
+          "Go to the home page",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "appointments need a signed-in user",
+      "request": {
+        "method": "GET",
+        "path": "/appointments/",
+        "headers": {}
+      },
+      "response": {
+        "status": 302,
+        "headers": {
+          "location": "/accounts/login/?next=/appointments/"
+        },
+        "empty": true
+      }
+    },
+    {
+      "name": "the login redirect carries the full path, query included",
+      "request": {
+        "method": "GET",
+        "path": "/appointments/new/?doctor=ana-ruiz",
+        "headers": {}
+      },
+      "response": {
+        "status": 302,
+        "headers": {
+          "location": "/accounts/login/?next=/appointments/new/%3Fdoctor%3Dana-ruiz"
+        },
+        "empty": true
+      }
+    },
+    {
+      "name": "login page sets the CSRF cookie and puts a masked token in the form",
+      "request": {
+        "method": "GET",
+        "path": "/accounts/login/?next=/appointments/",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ],
+          "vary": "Cookie",
+          "cache-control": "max-age=0, no-cache, no-store, must-revalidate, private",
+          "x-frame-options": "DENY",
+          "x-content-type-options": "nosniff",
+          "referrer-policy": "same-origin",
+          "cross-origin-opener-policy": "same-origin"
+        },
+        "html": [
+          "Log in · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/accounts/login/]",
+          "Log in",
+          "Log in",
+          "Please log in to see this page.",
+          "[form method=post action=/accounts/login/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "Username:",
+          "[input type=text name=username value=]",
+          "Password:",
+          "[input type=password name=password]",
+          "[input type=hidden name=next value=/appointments/]",
+          "[button type=submit]",
+          "Log in",
+          "Forgot your password, or no account yet? Call the front desk at 555-0142.",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "a form post without the CSRF cookie is refused",
+      "request": {
+        "method": "POST",
+        "path": "/accounts/login/",
+        "headers": {
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "csrfmiddlewaretoken=${form_token}&username=maya.chen&password=maya-willow-10&next=%2Fappointments%2F"
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "content-type": "text/html; charset=utf-8"
+        },
+        "html": [
+          "403 Forbidden",
+          "Forbidden (403)",
+          "CSRF verification failed. Request aborted.",
+          "This site needs a CSRF cookie when forms are submitted, to make sure the form really came from this site.",
+          "If your browser blocks cookies, please allow them for this site and try again.",
+          "More information is available with DEBUG=True."
+        ]
+      }
+    },
+    {
+      "name": "a form post without the token is refused",
+      "request": {
+        "method": "POST",
+        "path": "/accounts/login/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "username=maya.chen&password=maya-willow-10&next=%2Fappointments%2F"
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "content-type": "text/html; charset=utf-8"
+        },
+        "html": [
+          "403 Forbidden",
+          "Forbidden (403)",
+          "CSRF verification failed. Request aborted.",
+          "More information is available with DEBUG=True."
+        ]
+      }
+    },
+    {
+      "name": "a form post with a wrong token is refused",
+      "request": {
+        "method": "POST",
+        "path": "/accounts/login/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "csrfmiddlewaretoken=ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ&username=maya.chen&password=maya-willow-10"
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "content-type": "text/html; charset=utf-8"
+        },
+        "html": [
+          "403 Forbidden",
+          "Forbidden (403)",
+          "CSRF verification failed. Request aborted.",
+          "More information is available with DEBUG=True."
+        ]
+      }
+    },
+    {
+      "name": "a form post from another origin is refused",
+      "request": {
+        "method": "POST",
+        "path": "/accounts/login/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}",
+          "origin": "http://evil.example",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "csrfmiddlewaretoken=${form_token}&username=maya.chen&password=maya-willow-10"
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "content-type": "text/html; charset=utf-8"
+        },
+        "html": [
+          "403 Forbidden",
+          "Forbidden (403)",
+          "CSRF verification failed. Request aborted.",
+          "More information is available with DEBUG=True."
+        ]
+      }
+    },
+    {
+      "name": "wrong password: the form again, with an error",
+      "request": {
+        "method": "POST",
+        "path": "/accounts/login/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "csrfmiddlewaretoken=${form_token}&username=maya.chen&password=wrong-password&next=%2Fappointments%2F"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ],
+          "vary": "Cookie",
+          "cache-control": "max-age=0, no-cache, no-store, must-revalidate, private"
+        },
+        "html": [
+          "Log in · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/accounts/login/]",
+          "Log in",
+          "Log in",
+          "Please enter a correct username and password. Note that both fields may be case-sensitive.",
+          "Please log in to see this page.",
+          "[form method=post action=/accounts/login/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "Username:",
+          "[input type=text name=username value=maya.chen]",
+          "Password:",
+          "[input type=password name=password]",
+          "[input type=hidden name=next value=/appointments/]",
+          "[button type=submit]",
+          "Log in",
+          "Forgot your password, or no account yet? Call the front desk at 555-0142.",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "usernames are case-sensitive",
+      "request": {
+        "method": "POST",
+        "path": "/accounts/login/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "csrfmiddlewaretoken=${form_token}&username=Maya.Chen&password=maya-willow-10&next=%2Fappointments%2F"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Log in · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/accounts/login/]",
+          "Log in",
+          "Log in",
+          "Please enter a correct username and password. Note that both fields may be case-sensitive.",
+          "Please log in to see this page.",
+          "[form method=post action=/accounts/login/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "Username:",
+          "[input type=text name=username value=Maya.Chen]",
+          "Password:",
+          "[input type=password name=password]",
+          "[input type=hidden name=next value=/appointments/]",
+          "[button type=submit]",
+          "Log in",
+          "Forgot your password, or no account yet? Call the front desk at 555-0142.",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "an inactive account cannot sign in",
+      "request": {
+        "method": "POST",
+        "path": "/accounts/login/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "csrfmiddlewaretoken=${form_token}&username=old.patient&password=former-willow-00&next=%2Fappointments%2F"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Log in · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/accounts/login/]",
+          "Log in",
+          "Log in",
+          "Please enter a correct username and password. Note that both fields may be case-sensitive.",
+          "Please log in to see this page.",
+          "[form method=post action=/accounts/login/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "Username:",
+          "[input type=text name=username value=old.patient]",
+          "Password:",
+          "[input type=password name=password]",
+          "[input type=hidden name=next value=/appointments/]",
+          "[button type=submit]",
+          "Log in",
+          "Forgot your password, or no account yet? Call the front desk at 555-0142.",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "patient signs in (an old 260000-iteration hash, upgraded on the way): new session, rotated CSRF cookie",
+      "request": {
+        "method": "POST",
+        "path": "/accounts/login/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "csrfmiddlewaretoken=${form_token}&username=maya.chen&password=maya-willow-10&next=%2Fappointments%2F"
+      },
+      "response": {
+        "status": 302,
+        "headers": {
+          "location": "/appointments/",
+          "set-cookie": [
+            "wb_sessionid={{sid:[a-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; HttpOnly; Max-Age=1209600; Path=/; SameSite=Lax",
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ],
+          "vary": "Cookie",
+          "cache-control": null
+        },
+        "empty": true
+      }
+    },
+    {
+      "name": "my appointments, times in the clinic time zone",
+      "request": {
+        "method": "GET",
+        "path": "/appointments/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ],
+          "vary": "Cookie",
+          "cache-control": "max-age=0, no-cache, no-store, must-revalidate, private"
+        },
+        "html": [
+          "Appointments · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "My appointments Hello, Maya",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "My appointments",
+          "[a href=/appointments/new/]",
+          "Book an appointment",
+          "Date",
+          "Time",
+          "Doctor",
+          "Status",
+          "[a href=/appointments/119/]",
+          "Thu, Jan. 14, 2027",
+          "3 p.m.",
+          "Dr. Daniel Okoye",
+          "Booked",
+          "[a href=/appointments/82/]",
+          "Thu, Dec. 10, 2026",
+          "9 a.m.",
+          "Dr. Ana Ruiz",
+          "Booked",
+          "[a href=/appointments/31/]",
+          "Thu, Nov. 12, 2026",
+          "10 a.m.",
+          "Dr. Leilani Kahale",
+          "Completed",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "another patient's appointment does not exist for me",
+      "request": {
+        "method": "GET",
+        "path": "/appointments/61/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}"
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Page not found · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "My appointments Hello, Maya",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "Page not found",
+          "Sorry, there is nothing at /appointments/61/.",
+          "[a href=/]",
+          "Go to the home page",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "staff pages are forbidden to patients",
+      "request": {
+        "method": "GET",
+        "path": "/staff/patients/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}"
+        }
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Forbidden · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "My appointments Hello, Maya",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "Forbidden",
+          "You do not have permission to view this page.",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "patients cannot check anyone in (JSON answer)",
+      "request": {
+        "method": "POST",
+        "path": "/appointments/82/check-in/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}",
+          "x-csrftoken": "${csrf}",
+          "x-requested-with": "XMLHttpRequest"
+        }
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "detail": "You do not have permission to perform this action."
+        }
+      }
+    },
+    {
+      "name": "booking form with the doctor chosen from the query string",
+      "request": {
+        "method": "GET",
+        "path": "/appointments/new/?doctor=ana-ruiz",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Book an appointment · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "My appointments Hello, Maya",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "Book an appointment",
+          "[form method=post]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "Doctor:",
+          "[select name=doctor]",
+          "[option value=]",
+          "---------",
+          "[option value=saoirse-byrne]",
+          "Dr. Saoirse Byrne (Mental health)",
+          "[option value=mei-lin-chau]",
+          "Dr. Mei-Lin Chau (Family medicine)",
+          "[option value=rafael-costa]",
+          "Dr. Rafael Costa (Sports medicine)",
+          "[option value=omar-haddad]",
+          "Dr. Omar Haddad (Pediatrics)",
+          "[option value=leilani-kahale]",
+          "Dr. Leilani Kahale (Pediatrics)",
+          "[option value=grace-mbeki]",
+          "Dr. Grace Mbeki (Women's health)",
+          "[option value=daniel-okoye]",
+          "Dr. Daniel Okoye (Mental health)",
+          "[option value=ana-ruiz selected]",
+          "Dr. Ana Ruiz (Family medicine)",
+          "[option value=ingrid-solberg]",
+          "Dr. Ingrid Solberg (Women's health)",
+          "[option value=tomasz-wierzbicki]",
+          "Dr. Tomasz Wierzbicki (Family medicine)",
+          "Date:",
+          "[input type=date name=date value=]",
+          "The clinic is closed on weekends.",
+          "Time:",
+          "[select name=time]",
+          "[option value=]",
+          "---------",
+          "[option value=09:00]",
+          "09:00",
+          "[option value=09:30]",
+          "09:30",
+          "[option value=10:00]",
+          "10:00",
+          "[option value=10:30]",
+          "10:30",
+          "[option value=11:00]",
+          "11:00",
+          "[option value=11:30]",
+          "11:30",
+          "[option value=12:00]",
+          "12:00",
+          "[option value=12:30]",
+          "12:30",
+          "[option value=13:00]",
+          "13:00",
+          "[option value=13:30]",
+          "13:30",
+          "[option value=14:00]",
+          "14:00",
+          "[option value=14:30]",
+          "14:30",
+          "[option value=15:00]",
+          "15:00",
+          "[option value=15:30]",
+          "15:30",
+          "[option value=16:00]",
+          "16:00",
+          "[option value=16:30]",
+          "16:30",
+          "[option value=17:00]",
+          "17:00",
+          "[option value=17:30]",
+          "17:30",
+          "[option value=18:00]",
+          "18:00",
+          "[option value=18:30]",
+          "18:30",
+          "[option value=19:00]",
+          "19:00",
+          "[option value=19:30]",
+          "19:30 Eastern time",
+          "Reason for the visit:",
+          "[textarea name=reason]",
+          "[button type=submit]",
+          "Book",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "booking in the past without a reason",
+      "request": {
+        "method": "POST",
+        "path": "/appointments/new/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "csrfmiddlewaretoken=${form_token}&doctor=ana-ruiz&date=2020-01-06&time=09%3A30&reason="
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Book an appointment · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "My appointments Hello, Maya",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "Book an appointment",
+          "[form method=post]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "Doctor:",
+          "[select name=doctor]",
+          "[option value=]",
+          "---------",
+          "[option value=saoirse-byrne]",
+          "Dr. Saoirse Byrne (Mental health)",
+          "[option value=mei-lin-chau]",
+          "Dr. Mei-Lin Chau (Family medicine)",
+          "[option value=rafael-costa]",
+          "Dr. Rafael Costa (Sports medicine)",
+          "[option value=omar-haddad]",
+          "Dr. Omar Haddad (Pediatrics)",
+          "[option value=leilani-kahale]",
+          "Dr. Leilani Kahale (Pediatrics)",
+          "[option value=grace-mbeki]",
+          "Dr. Grace Mbeki (Women's health)",
+          "[option value=daniel-okoye]",
+          "Dr. Daniel Okoye (Mental health)",
+          "[option value=ana-ruiz selected]",
+          "Dr. Ana Ruiz (Family medicine)",
+          "[option value=ingrid-solberg]",
+          "Dr. Ingrid Solberg (Women's health)",
+          "[option value=tomasz-wierzbicki]",
+          "Dr. Tomasz Wierzbicki (Family medicine)",
+          "Date:",
+          "[input type=date name=date value=2020-01-06]",
+          "The clinic is closed on weekends.",
+          "Choose a time in the future.",
+          "Time:",
+          "[select name=time]",
+          "[option value=]",
+          "---------",
+          "[option value=09:00]",
+          "09:00",
+          "[option value=09:30 selected]",
+          "09:30",
+          "[option value=10:00]",
+          "10:00",
+          "[option value=10:30]",
+          "10:30",
+          "[option value=11:00]",
+          "11:00",
+          "[option value=11:30]",
+          "11:30",
+          "[option value=12:00]",
+          "12:00",
+          "[option value=12:30]",
+          "12:30",
+          "[option value=13:00]",
+          "13:00",
+          "[option value=13:30]",
+          "13:30",
+          "[option value=14:00]",
+          "14:00",
+          "[option value=14:30]",
+          "14:30",
+          "[option value=15:00]",
+          "15:00",
+          "[option value=15:30]",
+          "15:30",
+          "[option value=16:00]",
+          "16:00",
+          "[option value=16:30]",
+          "16:30",
+          "[option value=17:00]",
+          "17:00",
+          "[option value=17:30]",
+          "17:30",
+          "[option value=18:00]",
+          "18:00",
+          "[option value=18:30]",
+          "18:30",
+          "[option value=19:00]",
+          "19:00",
+          "[option value=19:30]",
+          "19:30 Eastern time",
+          "Reason for the visit:",
+          "[textarea name=reason]",
+          "This field is required.",
+          "[button type=submit]",
+          "Book",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "booking on a Saturday",
+      "request": {
+        "method": "POST",
+        "path": "/appointments/new/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "csrfmiddlewaretoken=${form_token}&doctor=ana-ruiz&date=2036-03-15&time=10%3A30&reason=Annual%20physical"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Book an appointment · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "My appointments Hello, Maya",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "Book an appointment",
+          "[form method=post]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "Doctor:",
+          "[select name=doctor]",
+          "[option value=]",
+          "---------",
+          "[option value=saoirse-byrne]",
+          "Dr. Saoirse Byrne (Mental health)",
+          "[option value=mei-lin-chau]",
+          "Dr. Mei-Lin Chau (Family medicine)",
+          "[option value=rafael-costa]",
+          "Dr. Rafael Costa (Sports medicine)",
+          "[option value=omar-haddad]",
+          "Dr. Omar Haddad (Pediatrics)",
+          "[option value=leilani-kahale]",
+          "Dr. Leilani Kahale (Pediatrics)",
+          "[option value=grace-mbeki]",
+          "Dr. Grace Mbeki (Women's health)",
+          "[option value=daniel-okoye]",
+          "Dr. Daniel Okoye (Mental health)",
+          "[option value=ana-ruiz selected]",
+          "Dr. Ana Ruiz (Family medicine)",
+          "[option value=ingrid-solberg]",
+          "Dr. Ingrid Solberg (Women's health)",
+          "[option value=tomasz-wierzbicki]",
+          "Dr. Tomasz Wierzbicki (Family medicine)",
+          "Date:",
+          "[input type=date name=date value=2036-03-15]",
+          "The clinic is closed on weekends.",
+          "The clinic is closed on weekends.",
+          "Time:",
+          "[select name=time]",
+          "[option value=]",
+          "---------",
+          "[option value=09:00]",
+          "09:00",
+          "[option value=09:30]",
+          "09:30",
+          "[option value=10:00]",
+          "10:00",
+          "[option value=10:30 selected]",
+          "10:30",
+          "[option value=11:00]",
+          "11:00",
+          "[option value=11:30]",
+          "11:30",
+          "[option value=12:00]",
+          "12:00",
+          "[option value=12:30]",
+          "12:30",
+          "[option value=13:00]",
+          "13:00",
+          "[option value=13:30]",
+          "13:30",
+          "[option value=14:00]",
+          "14:00",
+          "[option value=14:30]",
+          "14:30",
+          "[option value=15:00]",
+          "15:00",
+          "[option value=15:30]",
+          "15:30",
+          "[option value=16:00]",
+          "16:00",
+          "[option value=16:30]",
+          "16:30",
+          "[option value=17:00]",
+          "17:00",
+          "[option value=17:30]",
+          "17:30",
+          "[option value=18:00]",
+          "18:00",
+          "[option value=18:30]",
+          "18:30",
+          "[option value=19:00]",
+          "19:00",
+          "[option value=19:30]",
+          "19:30 Eastern time",
+          "Reason for the visit:",
+          "[textarea name=reason]",
+          "Annual physical",
+          "[button type=submit]",
+          "Book",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "booking a date that does not exist, at a time not offered, with no doctor",
+      "request": {
+        "method": "POST",
+        "path": "/appointments/new/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "csrfmiddlewaretoken=${form_token}&doctor=&date=2036-02-30&time=08%3A00&reason=Annual%20physical"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Book an appointment · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "My appointments Hello, Maya",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "Book an appointment",
+          "[form method=post]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "Doctor:",
+          "[select name=doctor]",
+          "[option value=]",
+          "---------",
+          "[option value=saoirse-byrne]",
+          "Dr. Saoirse Byrne (Mental health)",
+          "[option value=mei-lin-chau]",
+          "Dr. Mei-Lin Chau (Family medicine)",
+          "[option value=rafael-costa]",
+          "Dr. Rafael Costa (Sports medicine)",
+          "[option value=omar-haddad]",
+          "Dr. Omar Haddad (Pediatrics)",
+          "[option value=leilani-kahale]",
+          "Dr. Leilani Kahale (Pediatrics)",
+          "[option value=grace-mbeki]",
+          "Dr. Grace Mbeki (Women's health)",
+          "[option value=daniel-okoye]",
+          "Dr. Daniel Okoye (Mental health)",
+          "[option value=ana-ruiz]",
+          "Dr. Ana Ruiz (Family medicine)",
+          "[option value=ingrid-solberg]",
+          "Dr. Ingrid Solberg (Women's health)",
+          "[option value=tomasz-wierzbicki]",
+          "Dr. Tomasz Wierzbicki (Family medicine)",
+          "This field is required.",
+          "Date:",
+          "[input type=date name=date value=2036-02-30]",
+          "The clinic is closed on weekends.",
+          "Enter a valid date.",
+          "Time:",
+          "[select name=time]",
+          "[option value=]",
+          "---------",
+          "[option value=09:00]",
+          "09:00",
+          "[option value=09:30]",
+          "09:30",
+          "[option value=10:00]",
+          "10:00",
+          "[option value=10:30]",
+          "10:30",
+          "[option value=11:00]",
+          "11:00",
+          "[option value=11:30]",
+          "11:30",
+          "[option value=12:00]",
+          "12:00",
+          "[option value=12:30]",
+          "12:30",
+          "[option value=13:00]",
+          "13:00",
+          "[option value=13:30]",
+          "13:30",
+          "[option value=14:00]",
+          "14:00",
+          "[option value=14:30]",
+          "14:30",
+          "[option value=15:00]",
+          "15:00",
+          "[option value=15:30]",
+          "15:30",
+          "[option value=16:00]",
+          "16:00",
+          "[option value=16:30]",
+          "16:30",
+          "[option value=17:00]",
+          "17:00",
+          "[option value=17:30]",
+          "17:30",
+          "[option value=18:00]",
+          "18:00",
+          "[option value=18:30]",
+          "18:30",
+          "[option value=19:00]",
+          "19:00",
+          "[option value=19:30]",
+          "19:30 Eastern time",
+          "Select a valid choice. That choice is not one of the available choices.",
+          "Reason for the visit:",
+          "[textarea name=reason]",
+          "Annual physical",
+          "[button type=submit]",
+          "Book",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "book an appointment (local time 10:30, daylight time)",
+      "request": {
+        "method": "POST",
+        "path": "/appointments/new/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "csrfmiddlewaretoken=${form_token}&doctor=ana-ruiz&date=2036-03-12&time=10%3A30&reason=Annual%20physical%0AAlso%3A%20renew%20allergy%20prescription"
+      },
+      "response": {
+        "status": 302,
+        "headers": {
+          "location": "/appointments/{{appt:\\d+}}/",
+          "set-cookie": [
+            "wb_sessionid={{sid:[a-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; HttpOnly; Max-Age=1209600; Path=/; SameSite=Lax"
+          ],
+          "vary": "Cookie",
+          "cache-control": null
+        },
+        "empty": true
+      }
+    },
+    {
+      "name": "the new appointment shows the one-time message",
+      "request": {
+        "method": "GET",
+        "path": "/appointments/${appt}/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "wb_sessionid={{sid:[a-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; HttpOnly; Max-Age=1209600; Path=/; SameSite=Lax",
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ],
+          "vary": "Cookie",
+          "cache-control": "max-age=0, no-cache, no-store, must-revalidate, private"
+        },
+        "html": [
+          "Appointment · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "My appointments Hello, Maya",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "Your appointment is booked.",
+          "Appointment with Dr. Ana Ruiz",
+          "When",
+          "Wednesday, March 12, 2036 at 10:30 a.m.",
+          "Length",
+          "30 minutes",
+          "Reason",
+          "Annual physical",
+          "Also: renew allergy prescription",
+          "Status",
+          "Booked",
+          "[a href=/appointments/${appt}/cancel/]",
+          "Cancel this appointment",
+          "[a href=/appointments/]",
+          "Back to appointments",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "the message is gone on the next visit",
+      "request": {
+        "method": "GET",
+        "path": "/appointments/${appt}/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Appointment · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "My appointments Hello, Maya",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "Appointment with Dr. Ana Ruiz",
+          "When",
+          "Wednesday, March 12, 2036 at 10:30 a.m.",
+          "Length",
+          "30 minutes",
+          "Reason",
+          "Annual physical",
+          "Also: renew allergy prescription",
+          "Status",
+          "Booked",
+          "[a href=/appointments/${appt}/cancel/]",
+          "Cancel this appointment",
+          "[a href=/appointments/]",
+          "Back to appointments",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "the same slot cannot be booked twice",
+      "request": {
+        "method": "GET",
+        "path": "/appointments/new/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Book an appointment · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "My appointments Hello, Maya",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "Book an appointment",
+          "[form method=post]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "Doctor:",
+          "[select name=doctor]",
+          "[option value=]",
+          "---------",
+          "[option value=saoirse-byrne]",
+          "Dr. Saoirse Byrne (Mental health)",
+          "[option value=mei-lin-chau]",
+          "Dr. Mei-Lin Chau (Family medicine)",
+          "[option value=rafael-costa]",
+          "Dr. Rafael Costa (Sports medicine)",
+          "[option value=omar-haddad]",
+          "Dr. Omar Haddad (Pediatrics)",
+          "[option value=leilani-kahale]",
+          "Dr. Leilani Kahale (Pediatrics)",
+          "[option value=grace-mbeki]",
+          "Dr. Grace Mbeki (Women's health)",
+          "[option value=daniel-okoye]",
+          "Dr. Daniel Okoye (Mental health)",
+          "[option value=ana-ruiz]",
+          "Dr. Ana Ruiz (Family medicine)",
+          "[option value=ingrid-solberg]",
+          "Dr. Ingrid Solberg (Women's health)",
+          "[option value=tomasz-wierzbicki]",
+          "Dr. Tomasz Wierzbicki (Family medicine)",
+          "Date:",
+          "[input type=date name=date value=]",
+          "The clinic is closed on weekends.",
+          "Time:",
+          "[select name=time]",
+          "[option value=]",
+          "---------",
+          "[option value=09:00]",
+          "09:00",
+          "[option value=09:30]",
+          "09:30",
+          "[option value=10:00]",
+          "10:00",
+          "[option value=10:30]",
+          "10:30",
+          "[option value=11:00]",
+          "11:00",
+          "[option value=11:30]",
+          "11:30",
+          "[option value=12:00]",
+          "12:00",
+          "[option value=12:30]",
+          "12:30",
+          "[option value=13:00]",
+          "13:00",
+          "[option value=13:30]",
+          "13:30",
+          "[option value=14:00]",
+          "14:00",
+          "[option value=14:30]",
+          "14:30",
+          "[option value=15:00]",
+          "15:00",
+          "[option value=15:30]",
+          "15:30",
+          "[option value=16:00]",
+          "16:00",
+          "[option value=16:30]",
+          "16:30",
+          "[option value=17:00]",
+          "17:00",
+          "[option value=17:30]",
+          "17:30",
+          "[option value=18:00]",
+          "18:00",
+          "[option value=18:30]",
+          "18:30",
+          "[option value=19:00]",
+          "19:00",
+          "[option value=19:30]",
+          "19:30 Eastern time",
+          "Reason for the visit:",
+          "[textarea name=reason]",
+          "[button type=submit]",
+          "Book",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "the same slot cannot be booked twice (post)",
+      "request": {
+        "method": "POST",
+        "path": "/appointments/new/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "csrfmiddlewaretoken=${form_token}&doctor=ana-ruiz&date=2036-03-12&time=10%3A30&reason=Second%20try"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Book an appointment · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "My appointments Hello, Maya",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "Book an appointment",
+          "Dr. Ana Ruiz already has an appointment at that time. Please choose another time.",
+          "[form method=post]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "Doctor:",
+          "[select name=doctor]",
+          "[option value=]",
+          "---------",
+          "[option value=saoirse-byrne]",
+          "Dr. Saoirse Byrne (Mental health)",
+          "[option value=mei-lin-chau]",
+          "Dr. Mei-Lin Chau (Family medicine)",
+          "[option value=rafael-costa]",
+          "Dr. Rafael Costa (Sports medicine)",
+          "[option value=omar-haddad]",
+          "Dr. Omar Haddad (Pediatrics)",
+          "[option value=leilani-kahale]",
+          "Dr. Leilani Kahale (Pediatrics)",
+          "[option value=grace-mbeki]",
+          "Dr. Grace Mbeki (Women's health)",
+          "[option value=daniel-okoye]",
+          "Dr. Daniel Okoye (Mental health)",
+          "[option value=ana-ruiz selected]",
+          "Dr. Ana Ruiz (Family medicine)",
+          "[option value=ingrid-solberg]",
+          "Dr. Ingrid Solberg (Women's health)",
+          "[option value=tomasz-wierzbicki]",
+          "Dr. Tomasz Wierzbicki (Family medicine)",
+          "Date:",
+          "[input type=date name=date value=2036-03-12]",
+          "The clinic is closed on weekends.",
+          "Time:",
+          "[select name=time]",
+          "[option value=]",
+          "---------",
+          "[option value=09:00]",
+          "09:00",
+          "[option value=09:30]",
+          "09:30",
+          "[option value=10:00]",
+          "10:00",
+          "[option value=10:30 selected]",
+          "10:30",
+          "[option value=11:00]",
+          "11:00",
+          "[option value=11:30]",
+          "11:30",
+          "[option value=12:00]",
+          "12:00",
+          "[option value=12:30]",
+          "12:30",
+          "[option value=13:00]",
+          "13:00",
+          "[option value=13:30]",
+          "13:30",
+          "[option value=14:00]",
+          "14:00",
+          "[option value=14:30]",
+          "14:30",
+          "[option value=15:00]",
+          "15:00",
+          "[option value=15:30]",
+          "15:30",
+          "[option value=16:00]",
+          "16:00",
+          "[option value=16:30]",
+          "16:30",
+          "[option value=17:00]",
+          "17:00",
+          "[option value=17:30]",
+          "17:30",
+          "[option value=18:00]",
+          "18:00",
+          "[option value=18:30]",
+          "18:30",
+          "[option value=19:00]",
+          "19:00",
+          "[option value=19:30]",
+          "19:30 Eastern time",
+          "Reason for the visit:",
+          "[textarea name=reason]",
+          "Second try",
+          "[button type=submit]",
+          "Book",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "cancel: the confirmation page",
+      "request": {
+        "method": "GET",
+        "path": "/appointments/${appt}/cancel/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Cancel appointment · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "My appointments Hello, Maya",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "Cancel this appointment?",
+          "Dr. Ana Ruiz, Wednesday, March 12, 2036 at 10:30 a.m..",
+          "[form method=post]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Yes, cancel it",
+          "[a href=/appointments/${appt}/]",
+          "Keep it",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "cancel: confirm",
+      "request": {
+        "method": "POST",
+        "path": "/appointments/${appt}/cancel/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "csrfmiddlewaretoken=${form_token}"
+      },
+      "response": {
+        "status": 302,
+        "headers": {
+          "location": "/appointments/${appt}/",
+          "set-cookie": [
+            "wb_sessionid={{sid:[a-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; HttpOnly; Max-Age=1209600; Path=/; SameSite=Lax"
+          ]
+        },
+        "empty": true
+      }
+    },
+    {
+      "name": "cancelled",
+      "request": {
+        "method": "GET",
+        "path": "/appointments/${appt}/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "wb_sessionid={{sid:[a-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; HttpOnly; Max-Age=1209600; Path=/; SameSite=Lax",
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Appointment · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "My appointments Hello, Maya",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "Appointment cancelled.",
+          "Appointment with Dr. Ana Ruiz",
+          "When",
+          "Wednesday, March 12, 2036 at 10:30 a.m.",
+          "Length",
+          "30 minutes",
+          "Reason",
+          "Annual physical",
+          "Also: renew allergy prescription",
+          "Status",
+          "Cancelled",
+          "[a href=/appointments/]",
+          "Back to appointments",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "cancelling twice only warns",
+      "request": {
+        "method": "POST",
+        "path": "/appointments/${appt}/cancel/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "csrfmiddlewaretoken=${form_token}"
+      },
+      "response": {
+        "status": 302,
+        "headers": {
+          "location": "/appointments/${appt}/",
+          "set-cookie": [
+            "wb_sessionid={{sid:[a-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; HttpOnly; Max-Age=1209600; Path=/; SameSite=Lax"
+          ]
+        },
+        "empty": true
+      }
+    },
+    {
+      "name": "the warning",
+      "request": {
+        "method": "GET",
+        "path": "/appointments/${appt}/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "wb_sessionid={{sid:[a-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; HttpOnly; Max-Age=1209600; Path=/; SameSite=Lax",
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Appointment · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "My appointments Hello, Maya",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "This appointment is cancelled and cannot be cancelled.",
+          "Appointment with Dr. Ana Ruiz",
+          "When",
+          "Wednesday, March 12, 2036 at 10:30 a.m.",
+          "Length",
+          "30 minutes",
+          "Reason",
+          "Annual physical",
+          "Also: renew allergy prescription",
+          "Status",
+          "Cancelled",
+          "[a href=/appointments/]",
+          "Back to appointments",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "log out needs POST",
+      "request": {
+        "method": "GET",
+        "path": "/accounts/logout/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}"
+        }
+      },
+      "response": {
+        "status": 405,
+        "headers": {
+          "allow": "POST, OPTIONS"
+        },
+        "empty": true
+      }
+    },
+    {
+      "name": "log out",
+      "request": {
+        "method": "POST",
+        "path": "/accounts/logout/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "csrfmiddlewaretoken=${form_token}"
+      },
+      "response": {
+        "status": 302,
+        "headers": {
+          "location": "/",
+          "set-cookie": [
+            "wb_sessionid=\"\"; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=0; Path=/; SameSite=Lax"
+          ],
+          "vary": "Cookie",
+          "cache-control": null
+        },
+        "empty": true
+      }
+    },
+    {
+      "name": "the old session cookie no longer signs anyone in",
+      "request": {
+        "method": "GET",
+        "path": "/appointments/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}; wb_sessionid=${sid}"
+        }
+      },
+      "response": {
+        "status": 302,
+        "headers": {
+          "location": "/accounts/login/?next=/appointments/"
+        },
+        "empty": true
+      }
+    },
+    {
+      "name": "login page again",
+      "request": {
+        "method": "GET",
+        "path": "/accounts/login/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Log in · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/accounts/login/]",
+          "Log in",
+          "Log in",
+          "[form method=post action=/accounts/login/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "Username:",
+          "[input type=text name=username value=]",
+          "Password:",
+          "[input type=password name=password]",
+          "[input type=hidden name=next value=]",
+          "[button type=submit]",
+          "Log in",
+          "Forgot your password, or no account yet? Call the front desk at 555-0142.",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "the upgraded password hash still signs in",
+      "request": {
+        "method": "POST",
+        "path": "/accounts/login/",
+        "headers": {
+          "cookie": "csrftoken=${csrf}",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "csrfmiddlewaretoken=${form_token}&username=maya.chen&password=maya-willow-10&next="
+      },
+      "response": {
+        "status": 302,
+        "headers": {
+          "location": "/appointments/",
+          "set-cookie": [
+            "wb_sessionid={{sid:[a-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; HttpOnly; Max-Age=1209600; Path=/; SameSite=Lax",
+            "csrftoken={{csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ],
+          "vary": "Cookie",
+          "cache-control": null
+        },
+        "empty": true
+      }
+    },
+    {
+      "name": "front desk: login page",
+      "request": {
+        "method": "GET",
+        "path": "/accounts/login/",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{desk_csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Log in · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/accounts/login/]",
+          "Log in",
+          "Log in",
+          "[form method=post action=/accounts/login/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "Username:",
+          "[input type=text name=username value=]",
+          "Password:",
+          "[input type=password name=password]",
+          "[input type=hidden name=next value=]",
+          "[button type=submit]",
+          "Log in",
+          "Forgot your password, or no account yet? Call the front desk at 555-0142.",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "front desk signs in",
+      "request": {
+        "method": "POST",
+        "path": "/accounts/login/",
+        "headers": {
+          "cookie": "csrftoken=${desk_csrf}",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "csrfmiddlewaretoken=${form_token}&username=jkowalski&password=frontdesk-larch-7&next=%2Fappointments%2F%3Fdate%3D2026-12-10"
+      },
+      "response": {
+        "status": 302,
+        "headers": {
+          "location": "/appointments/?date=2026-12-10",
+          "set-cookie": [
+            "wb_sessionid={{desk_sid:[a-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; HttpOnly; Max-Age=1209600; Path=/; SameSite=Lax",
+            "csrftoken={{desk_csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ],
+          "vary": "Cookie",
+          "cache-control": null
+        },
+        "empty": true
+      }
+    },
+    {
+      "name": "a day's list in local time: the 7:30 p.m. visit is stored on the next UTC day",
+      "request": {
+        "method": "GET",
+        "path": "/appointments/?date=2026-12-10",
+        "headers": {
+          "cookie": "csrftoken=${desk_csrf}; wb_sessionid=${desk_sid}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{desk_csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ],
+          "vary": "Cookie",
+          "cache-control": "max-age=0, no-cache, no-store, must-revalidate, private"
+        },
+        "html": [
+          "Appointments · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "Appointments",
+          "[a href=/staff/patients/]",
+          "Patients Hello, Jules",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "Appointments for Thursday, December 10, 2026",
+          "[form method=get]",
+          "Day",
+          "[input type=date name=date value=2026-12-10]",
+          "Doctor",
+          "[select name=doctor]",
+          "[option value=]",
+          "All doctors",
+          "[option value=saoirse-byrne]",
+          "Dr. Saoirse Byrne",
+          "[option value=mei-lin-chau]",
+          "Dr. Mei-Lin Chau",
+          "[option value=rafael-costa]",
+          "Dr. Rafael Costa",
+          "[option value=omar-haddad]",
+          "Dr. Omar Haddad",
+          "[option value=leilani-kahale]",
+          "Dr. Leilani Kahale",
+          "[option value=grace-mbeki]",
+          "Dr. Grace Mbeki",
+          "[option value=daniel-okoye]",
+          "Dr. Daniel Okoye",
+          "[option value=ana-ruiz]",
+          "Dr. Ana Ruiz",
+          "[option value=ingrid-solberg]",
+          "Dr. Ingrid Solberg",
+          "[option value=tomasz-wierzbicki]",
+          "Dr. Tomasz Wierzbicki",
+          "[button type=submit]",
+          "Show",
+          "Time",
+          "Patient",
+          "Phone",
+          "Doctor",
+          "Status",
+          "9 a.m.",
+          "[a href=/appointments/82/]",
+          "Maya Chen",
+          "555-0110",
+          "Dr. Ana Ruiz",
+          "Booked",
+          "[button type=button]",
+          "Check in",
+          "11 a.m.",
+          "[a href=/appointments/58/]",
+          "Lucia Moreau",
+          "555-0112",
+          "Dr. Rafael Costa",
+          "Booked",
+          "[button type=button]",
+          "Check in",
+          "1:30 p.m.",
+          "[a href=/appointments/60/]",
+          "Noor Haddadi",
+          "555-0114",
+          "Dr. Ana Ruiz",
+          "Cancelled",
+          "2 p.m.",
+          "[a href=/appointments/78/]",
+          "Owen Fairweather",
+          "555-0111",
+          "Dr. Tomasz Wierzbicki",
+          "Booked",
+          "[button type=button]",
+          "Check in",
+          "2:30 p.m.",
+          "[a href=/appointments/81/]",
+          "Kenji Watanabe",
+          "555-0123",
+          "Dr. Rafael Costa",
+          "Booked",
+          "[button type=button]",
+          "Check in",
+          "7:30 p.m.",
+          "[a href=/appointments/61/]",
+          "Owen Fairweather",
+          "555-0111",
+          "Dr. Ana Ruiz",
+          "Booked",
+          "[button type=button]",
+          "Check in",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "one doctor that day",
+      "request": {
+        "method": "GET",
+        "path": "/appointments/?date=2026-12-10&doctor=ana-ruiz",
+        "headers": {
+          "cookie": "csrftoken=${desk_csrf}; wb_sessionid=${desk_sid}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{desk_csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Appointments · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "Appointments",
+          "[a href=/staff/patients/]",
+          "Patients Hello, Jules",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "Appointments for Thursday, December 10, 2026",
+          "[form method=get]",
+          "Day",
+          "[input type=date name=date value=2026-12-10]",
+          "Doctor",
+          "[select name=doctor]",
+          "[option value=]",
+          "All doctors",
+          "[option value=saoirse-byrne]",
+          "Dr. Saoirse Byrne",
+          "[option value=mei-lin-chau]",
+          "Dr. Mei-Lin Chau",
+          "[option value=rafael-costa]",
+          "Dr. Rafael Costa",
+          "[option value=omar-haddad]",
+          "Dr. Omar Haddad",
+          "[option value=leilani-kahale]",
+          "Dr. Leilani Kahale",
+          "[option value=grace-mbeki]",
+          "Dr. Grace Mbeki",
+          "[option value=daniel-okoye]",
+          "Dr. Daniel Okoye",
+          "[option value=ana-ruiz selected]",
+          "Dr. Ana Ruiz",
+          "[option value=ingrid-solberg]",
+          "Dr. Ingrid Solberg",
+          "[option value=tomasz-wierzbicki]",
+          "Dr. Tomasz Wierzbicki",
+          "[button type=submit]",
+          "Show",
+          "Time",
+          "Patient",
+          "Phone",
+          "Doctor",
+          "Status",
+          "9 a.m.",
+          "[a href=/appointments/82/]",
+          "Maya Chen",
+          "555-0110",
+          "Dr. Ana Ruiz",
+          "Booked",
+          "[button type=button]",
+          "Check in",
+          "1:30 p.m.",
+          "[a href=/appointments/60/]",
+          "Noor Haddadi",
+          "555-0114",
+          "Dr. Ana Ruiz",
+          "Cancelled",
+          "7:30 p.m.",
+          "[a href=/appointments/61/]",
+          "Owen Fairweather",
+          "555-0111",
+          "Dr. Ana Ruiz",
+          "Booked",
+          "[button type=button]",
+          "Check in",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "the next day does not show it",
+      "request": {
+        "method": "GET",
+        "path": "/appointments/?date=2026-12-11",
+        "headers": {
+          "cookie": "csrftoken=${desk_csrf}; wb_sessionid=${desk_sid}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{desk_csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Appointments · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "Appointments",
+          "[a href=/staff/patients/]",
+          "Patients Hello, Jules",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "Appointments for Friday, December 11, 2026",
+          "[form method=get]",
+          "Day",
+          "[input type=date name=date value=2026-12-11]",
+          "Doctor",
+          "[select name=doctor]",
+          "[option value=]",
+          "All doctors",
+          "[option value=saoirse-byrne]",
+          "Dr. Saoirse Byrne",
+          "[option value=mei-lin-chau]",
+          "Dr. Mei-Lin Chau",
+          "[option value=rafael-costa]",
+          "Dr. Rafael Costa",
+          "[option value=omar-haddad]",
+          "Dr. Omar Haddad",
+          "[option value=leilani-kahale]",
+          "Dr. Leilani Kahale",
+          "[option value=grace-mbeki]",
+          "Dr. Grace Mbeki",
+          "[option value=daniel-okoye]",
+          "Dr. Daniel Okoye",
+          "[option value=ana-ruiz]",
+          "Dr. Ana Ruiz",
+          "[option value=ingrid-solberg]",
+          "Dr. Ingrid Solberg",
+          "[option value=tomasz-wierzbicki]",
+          "Dr. Tomasz Wierzbicki",
+          "[button type=submit]",
+          "Show",
+          "Time",
+          "Patient",
+          "Phone",
+          "Doctor",
+          "Status",
+          "11:30 a.m.",
+          "[a href=/appointments/83/]",
+          "Noor Haddadi",
+          "555-0114",
+          "Dr. Tomasz Wierzbicki",
+          "Booked",
+          "[button type=button]",
+          "Check in",
+          "6 p.m.",
+          "[a href=/appointments/85/]",
+          "Tobias Brandvold",
+          "555-0117",
+          "Dr. Omar Haddad",
+          "Cancelled",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "patient search",
+      "request": {
+        "method": "GET",
+        "path": "/staff/patients/?q=chen",
+        "headers": {
+          "cookie": "csrftoken=${desk_csrf}; wb_sessionid=${desk_sid}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{desk_csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Patients · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "Appointments",
+          "[a href=/staff/patients/]",
+          "Patients Hello, Jules",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "Patients",
+          "[form method=get]",
+          "Name or email",
+          "[input type=search name=q value=chen]",
+          "[button type=submit]",
+          "Search",
+          "1 patient",
+          "Name",
+          "Born",
+          "Phone",
+          "Email",
+          "Appointments",
+          "Maya Chen",
+          "Sept. 12, 1992",
+          "555-0110",
+          "maya_chen@example.com",
+          "4",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "check in without the X-CSRFToken header is refused",
+      "request": {
+        "method": "POST",
+        "path": "/appointments/82/check-in/",
+        "headers": {
+          "cookie": "csrftoken=${desk_csrf}; wb_sessionid=${desk_sid}",
+          "x-requested-with": "XMLHttpRequest"
+        }
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "content-type": "text/html; charset=utf-8"
+        },
+        "html": [
+          "403 Forbidden",
+          "Forbidden (403)",
+          "CSRF verification failed. Request aborted.",
+          "More information is available with DEBUG=True."
+        ]
+      }
+    },
+    {
+      "name": "check in (token from the cookie, in the header, as clinic.js sends it)",
+      "request": {
+        "method": "POST",
+        "path": "/appointments/82/check-in/",
+        "headers": {
+          "cookie": "csrftoken=${desk_csrf}; wb_sessionid=${desk_sid}",
+          "x-csrftoken": "${desk_csrf}",
+          "x-requested-with": "XMLHttpRequest"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "id": 82,
+          "status": "arrived",
+          "status_display": "Arrived"
+        }
+      }
+    },
+    {
+      "name": "checking in twice",
+      "request": {
+        "method": "POST",
+        "path": "/appointments/82/check-in/",
+        "headers": {
+          "cookie": "csrftoken=${desk_csrf}; wb_sessionid=${desk_sid}",
+          "x-csrftoken": "${desk_csrf}",
+          "x-requested-with": "XMLHttpRequest"
+        }
+      },
+      "response": {
+        "status": 409,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "detail": "Only booked appointments can be checked in (this one is arrived)."
+        }
+      }
+    },
+    {
+      "name": "staff see any appointment, with the patient",
+      "request": {
+        "method": "GET",
+        "path": "/appointments/82/",
+        "headers": {
+          "cookie": "csrftoken=${desk_csrf}; wb_sessionid=${desk_sid}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{desk_csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Appointment · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "Appointments",
+          "[a href=/staff/patients/]",
+          "Patients Hello, Jules",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "Appointment with Dr. Ana Ruiz",
+          "When",
+          "Thursday, December 10, 2026 at 9 a.m.",
+          "Length",
+          "30 minutes",
+          "Patient",
+          "Maya Chen · 555-0110",
+          "Reason",
+          "Annual physical",
+          "Status",
+          "Arrived",
+          "[a href=/appointments/]",
+          "Back to appointments",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "staff cannot use the patient booking form",
+      "request": {
+        "method": "GET",
+        "path": "/appointments/new/",
+        "headers": {
+          "cookie": "csrftoken=${desk_csrf}; wb_sessionid=${desk_sid}"
+        }
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "set-cookie": [
+            "csrftoken={{desk_csrf:[A-Za-z0-9]{32}}}; expires={{:[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT}}; Max-Age=31449600; Path=/; SameSite=Lax"
+          ]
+        },
+        "html": [
+          "Forbidden · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/appointments/]",
+          "Appointments",
+          "[a href=/staff/patients/]",
+          "Patients Hello, Jules",
+          "[form method=post action=/accounts/logout/]",
+          "[input type=hidden name=csrfmiddlewaretoken value={{form_token:[A-Za-z0-9]{64}}}]",
+          "[button type=submit]",
+          "Log out",
+          "Forbidden",
+          "You do not have permission to view this page.",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    },
+    {
+      "name": "a missing static file",
+      "request": {
+        "method": "GET",
+        "path": "/static/css/missing.css",
+        "headers": {}
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "text/html; charset=utf-8"
+        },
+        "html": [
+          "Page not found · Willowbank Family Clinic",
+          "[link rel=stylesheet href=/static/css/site.23582cfa348e.css]",
+          "[link rel=icon href=/static/img/favicon.d8d46c649618.svg]",
+          "[a href=/]",
+          "[img src=/static/img/logo.d8d46c649618.svg alt=]",
+          "Willowbank Family Clinic",
+          "[a href=/doctors/]",
+          "Our doctors",
+          "[a href=/accounts/login/]",
+          "Log in",
+          "Page not found",
+          "Sorry, there is nothing at .",
+          "[a href=/]",
+          "Go to the home page",
+          "Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142",
+          "In an emergency, call 911 or go to the nearest emergency department.",
+          "[script src=/static/js/clinic.c03c2168db70.js]"
+        ]
+      }
+    }
+  ]
+}

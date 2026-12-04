@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Appointment · Willowbank Family Clinic{% endblock %}
+{% block content %}
+<h1>Appointment with {{ appointment.doctor.name }}</h1>
+<dl class="appointment">
+  <dt>When</dt><dd id="when">{{ appointment.starts_at|date:"l, F j, Y" }} at {{ appointment.starts_at|date:"P" }}</dd>
+  <dt>Length</dt><dd>{{ appointment.duration_minutes }} minutes</dd>
+  {% if user.is_staff %}<dt>Patient</dt><dd>{{ appointment.patient.name }} · {{ appointment.patient.phone }}</dd>{% endif %}
+  <dt>Reason</dt><dd>{{ appointment.reason|linebreaksbr }}</dd>
+  <dt>Status</dt><dd class="status">{{ appointment.status_display }}</dd>
+</dl>
+{% if appointment.status == "booked" %}<p><a class="button secondary" id="cancel" href="{% url 'appointment-cancel' appointment.id %}">Cancel this appointment</a></p>{% endif %}
+<p><a href="{% url 'appointment-list' %}">Back to appointments</a></p>
+{% endblock %}

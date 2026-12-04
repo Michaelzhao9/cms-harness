@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>About — Kelpwick Notes</title>
+<link rel="stylesheet" href="/css/site.css">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="application/atom+xml" title="Kelpwick Notes" href="/feed.xml">
+<script src="/js/notes.js" defer></script>
+</head>
+<body data-page="about">
+<header class="site">
+  <div class="wrap">
+    <a class="brand" href="/"><img src="/favicon.svg" alt="" width="24" height="24"> Kelpwick Notes</a>
+    <nav>
+      <a href="/">Notes</a>
+      <a href="/search">Search</a>
+      <a href="/edit" id="nav-new">New note</a>
+      <a href="/about">About</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap">
+  <h1>About this handbook</h1>
+  <p>Kelpwick Notes is the crew handbook of the Kelpwick boatyard: how we rig, launch, haul out, keep each other safe and keep the galley clean. Anyone on the crew can fix a note; every save keeps the version before it.</p>
+  <h2>Editing</h2>
+  <p>Ask the harbour office for an API key, open a note and choose <em>Edit this note</em>. If someone else saves the same note while you are editing, the handbook will not overwrite their work: it tells you, and keeps your text on the page so you can merge the two.</p>
+  <h2>Live pages</h2>
+  <p>Open pages update themselves when a note changes, so the copy on the clubhouse screen is never out of date.</p>
+  <h2>For other sites</h2>
+  <p>The club website shows the latest notes with a small script:</p>
+  <pre><code>&lt;div data-kelpwick-notes&gt;&lt;/div&gt;
+&lt;script src="https://notes.kelpwick.example/js/embed.js" async&gt;&lt;/script&gt;</code></pre>
+  <p>Notes are also in the <a href="/feed.xml">Atom feed</a> and the <a href="/sitemap.xml">sitemap</a>, both rebuilt every night.</p>
+</main>
+<footer class="site">
+  <div class="wrap">Kelpwick boatyard crew handbook &middot; <a href="/feed.xml">Atom feed</a> &middot; <a href="/about">About this handbook</a></div>
+</footer>
+</body>
+</html>

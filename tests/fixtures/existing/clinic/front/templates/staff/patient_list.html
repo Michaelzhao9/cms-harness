@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Patients · Willowbank Family Clinic{% endblock %}
+{% block content %}
+<h1>Patients</h1>
+<form method="get" class="filters">
+  <label for="id_q">Name or email</label> <input type="search" name="q" id="id_q" value="{{ q }}">
+  <button type="submit">Search</button>
+</form>
+<p class="count">{{ patients|length }} patient{{ patients|length|pluralize }}</p>
+<table class="patients">
+  <thead><tr><th>Name</th><th>Born</th><th>Phone</th><th>Email</th><th>Appointments</th></tr></thead>
+  <tbody>
+    {% for p in patients %}
+    <tr><td>{{ p.name }}</td><td>{{ p.date_of_birth|date:"N j, Y" }}</td><td>{{ p.phone }}</td><td>{{ p.email }}</td><td>{{ p.appointment_count }}</td></tr>
+    {% empty %}
+    <tr><td colspan="5" class="none">No patients match.</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Our doctors · Willowbank Family Clinic{% endblock %}
+{% block content %}
+<h1>Our doctors</h1>
+<form method="get" class="filters">
+  <label for="id_specialty">Service</label>
+  <select name="specialty" id="id_specialty">
+    <option value="">All services</option>
+    {% for s in specialties %}<option value="{{ s.slug }}"{% if s.slug == filter.specialty %} selected{% endif %}>{{ s.name }}</option>{% endfor %}
+  </select>
+  <label class="check"><input type="checkbox" name="accepting" value="1" id="id_accepting"{% if filter.accepting %} checked{% endif %}> Accepting new patients</label>
+  <button type="submit">Filter</button>
+</form>
+<p class="count">{{ doctors|length }} doctor{{ doctors|length|pluralize }}</p>
+<ul class="doctors">
+  {% for d in doctors %}
+  <li class="doctor">
+    <h2><a href="{% url 'doctor-detail' d.slug %}">{{ d.name }}</a></h2>
+    <p class="specialty">{{ d.specialty.name }}</p>
+    <p class="accepting">{% if d.accepting %}Accepting new patients{% else %}Not accepting new patients{% endif %}</p>
+    <p class="languages">Speaks {{ d.languages }}</p>
+  </li>
+  {% empty %}
+  <li class="none">No doctors match those filters.</li>
+  {% endfor %}
+</ul>
+{% endblock %}

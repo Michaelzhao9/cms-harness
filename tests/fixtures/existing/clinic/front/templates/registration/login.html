@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Log in · Willowbank Family Clinic{% endblock %}
+{% block content %}
+<h1>Log in</h1>
+{% if form.errors %}<ul class="errorlist nonfield">{% for e in form.errors %}<li>{{ e }}</li>{% endfor %}</ul>{% endif %}
+{% if next and not user.is_authenticated %}<p class="hint">Please log in to see this page.</p>{% endif %}
+<form method="post" action="{% url 'login' %}" class="login">
+  {% csrf_token %}
+  <p><label for="id_username">Username:</label> <input type="text" name="username" autofocus autocapitalize="none" autocomplete="username" maxlength="150" required id="id_username" value="{{ form.username }}"></p>
+  <p><label for="id_password">Password:</label> <input type="password" name="password" autocomplete="current-password" required id="id_password"></p>
+  <input type="hidden" name="next" value="{{ next }}">
+  <button type="submit" id="login-submit">Log in</button>
+</form>
+<p class="small">Forgot your password, or no account yet? Call the front desk at 555-0142.</p>
+{% endblock %}

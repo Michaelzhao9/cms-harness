@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Note — Kelpwick Notes</title>
+<link rel="stylesheet" href="/css/site.css">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="application/atom+xml" title="Kelpwick Notes" href="/feed.xml">
+<script src="/js/notes.js" defer></script>
+</head>
+<body data-page="note">
+<header class="site">
+  <div class="wrap">
+    <a class="brand" href="/"><img src="/favicon.svg" alt="" width="24" height="24"> Kelpwick Notes</a>
+    <nav>
+      <a href="/">Notes</a>
+      <a href="/search">Search</a>
+      <a href="/edit" id="nav-new">New note</a>
+      <a href="/about">About</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap">
+  <p class="banner" id="live-banner" hidden></p>
+  <article id="note">
+    <h1 id="note-title">Loading…</h1>
+    <p class="meta" id="note-meta"></p>
+    <p class="muted live-status" id="live-status"></p>
+    <ul class="tags" id="note-tags"></ul>
+    <div class="note-body" id="note-body"></div>
+  </article>
+  <div class="actions" id="note-actions" hidden>
+    <a class="button" id="edit-link" href="/edit">Edit this note</a>
+    <button type="button" class="secondary" id="show-history">History</button>
+  </div>
+  <ol class="history" id="history" reversed hidden></ol>
+</main>
+<footer class="site">
+  <div class="wrap">Kelpwick boatyard crew handbook &middot; <a href="/feed.xml">Atom feed</a> &middot; <a href="/about">About this handbook</a></div>
+</footer>
+</body>
+</html>

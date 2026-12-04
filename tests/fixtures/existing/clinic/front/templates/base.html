@@ -1,0 +1,35 @@
+{% load static %}<!DOCTYPE html>
+<html lang="en-ca">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Willowbank Family Clinic{% endblock %}</title>
+  <link rel="stylesheet" href="{% static 'css/site.css' %}">
+  <link rel="icon" href="{% static 'img/favicon.svg' %}">
+</head>
+<body>
+  <header class="site-header">
+    <a class="logo" href="{% url 'home' %}"><img src="{% static 'img/logo.svg' %}" alt="" width="32" height="32"> Willowbank Family Clinic</a>
+    <nav>
+      <a href="{% url 'doctor-list' %}">Our doctors</a>
+      {% if user.is_authenticated %}
+        <a href="{% url 'appointment-list' %}" id="nav-appointments">{% if user.is_staff %}Appointments{% else %}My appointments{% endif %}</a>
+        {% if user.is_staff %}<a href="{% url 'patient-list' %}" id="nav-patients">Patients</a>{% endif %}
+        <span class="who">Hello, {{ user.first_name }}</span>
+        <form method="post" action="{% url 'logout' %}" class="logout">{% csrf_token %}<button type="submit" id="logout">Log out</button></form>
+      {% else %}
+        <a href="{% url 'login' %}" id="nav-login">Log in</a>
+      {% endif %}
+    </nav>
+  </header>
+  <main>
+    {% for message in messages %}<p class="message {{ message.level }}" role="status">{{ message.text }}</p>{% endfor %}
+    {% block content %}{% endblock %}
+  </main>
+  <footer class="site-footer">
+    <p>Willowbank Family Clinic · 210 Larchmere Road · Front desk 555-0142</p>
+    <p>In an emergency, call 911 or go to the nearest emergency department.</p>
+  </footer>
+  <script src="{% static 'js/clinic.js' %}" defer></script>
+</body>
+</html>

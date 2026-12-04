@@ -1,0 +1,40 @@
+/* Willowbank Family Clinic — site styles */
+:root { --green: #2f6f5e; --green-dark: #22544a; --ink: #1f2a2e; --muted: #5b6b70; --line: #d9e2e0; --bg: #f6f8f7; --warn: #9b2c1f; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 16px/1.5 "Helvetica Neue", Arial, sans-serif; color: var(--ink); background: var(--bg); }
+a { color: var(--green); }
+.site-header { display: flex; align-items: center; justify-content: space-between; padding: 0.75rem 2rem; background: #fff; border-bottom: 3px solid var(--green); }
+.site-header .logo { display: flex; align-items: center; gap: 0.5rem; font-weight: bold; color: var(--ink); text-decoration: none; }
+.site-header nav { display: flex; align-items: center; gap: 1.25rem; }
+.site-header nav a { text-decoration: none; }
+.site-header .who { color: var(--muted); }
+.logout { display: inline; margin: 0; }
+.logout button { background: none; border: 0; color: var(--green); cursor: pointer; font: inherit; padding: 0; }
+main { max-width: 60rem; margin: 0 auto; padding: 2rem; min-height: 60vh; }
+.site-footer { text-align: center; color: var(--muted); font-size: 0.875rem; padding: 2rem; border-top: 1px solid var(--line); }
+.hero { background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 2rem; margin-bottom: 2rem; }
+.button, button[type=submit] { display: inline-block; background: var(--green); color: #fff; border: 0; border-radius: 4px; padding: 0.5rem 1rem; font: inherit; text-decoration: none; cursor: pointer; }
+.button:hover, button[type=submit]:hover { background: var(--green-dark); }
+.button.secondary { background: #fff; color: var(--green); border: 1px solid var(--green); }
+button.danger { background: var(--warn); }
+.filters { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; background: #fff; padding: 1rem; border: 1px solid var(--line); border-radius: 6px; }
+.filters .check { display: flex; align-items: center; gap: 0.35rem; }
+.count { color: var(--muted); }
+.doctors { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); gap: 1rem; }
+.doctor { background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 1rem; }
+.doctor h2 { font-size: 1.1rem; margin: 0 0 0.25rem; }
+.doctor p { margin: 0.2rem 0; }
+.specialty { font-weight: bold; color: var(--green-dark); }
+.accepting, .languages, .crumbs { color: var(--muted); }
+table { width: 100%; border-collapse: collapse; background: #fff; }
+th, td { text-align: left; padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--line); }
+td.none { color: var(--muted); font-style: italic; }
+.errorlist { color: var(--warn); padding-left: 1.2rem; margin: 0.25rem 0; }
+.message { padding: 0.75rem 1rem; border-left: 4px solid var(--green); background: #e7f2ef; }
+.message.warning, .message.error { border-color: var(--warn); background: #fbecea; }
+.booking label, .login label { display: block; font-weight: bold; }
+.booking select, .booking input, .booking textarea, .login input { font: inherit; padding: 0.4rem; border: 1px solid var(--line); border-radius: 4px; }
+.hint, .small { color: var(--muted); font-size: 0.875rem; }
+dl.appointment { display: grid; grid-template-columns: 8rem 1fr; gap: 0.5rem 1rem; background: #fff; padding: 1rem; border: 1px solid var(--line); }
+dl.appointment dd { margin: 0; }
+@media (max-width: 640px) { .site-header { flex-direction: column; gap: 0.5rem; } main { padding: 1rem; } }

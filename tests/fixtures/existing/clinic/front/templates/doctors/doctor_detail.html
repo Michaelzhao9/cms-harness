@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}{{ doctor.name }} · Willowbank Family Clinic{% endblock %}
+{% block content %}
+<p class="crumbs"><a href="{% url 'doctor-list' %}">Our doctors</a> / <a href="{% url 'doctor-list' %}?specialty={{ doctor.specialty.slug }}">{{ doctor.specialty.name }}</a></p>
+<h1>{{ doctor.name }}</h1>
+<p class="specialty">{{ doctor.specialty.name }}</p>
+<p class="accepting">{% if doctor.accepting %}Accepting new patients{% else %}Not accepting new patients{% endif %}</p>
+<div class="bio">{{ doctor.bio|linebreaksbr }}</div>
+<p class="languages">Speaks {{ doctor.languages }}</p>
+<p>Sees patients Monday to Friday, 9 a.m. to 8 p.m.</p>
+{% if not user.is_staff %}<p><a class="button" id="book" href="{% url 'appointment-new' %}?doctor={{ doctor.slug }}">Book with {{ doctor.name }}</a></p>{% endif %}
+{% endblock %}

@@ -1,0 +1,2637 @@
+{
+  "site": "notes",
+  "original": {
+    "database": "{tmp}/notes.db",
+    "env": {
+      "NOTES_DB": "{tmp}/notes.db",
+      "GENERATED_DIR": "{tmp}/public",
+      "SITE_URL": "https://notes.kelpwick.example",
+      "CORS_ORIGINS": "https://kelpwick.example,https://www.kelpwick.example",
+      "CRON_TOKEN": "test-only-cron-token-51e0b7a2c9d4"
+    },
+    "ready": "/api/tags"
+  },
+  "steps": [
+    {
+      "name": "home page (try_files finds /index.html)",
+      "request": {
+        "method": "GET",
+        "path": "/",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html"
+        },
+        "html": [
+          "Kelpwick Notes — the crew handbook",
+          "[link rel=stylesheet href=/css/site.css]",
+          "[link rel=icon href=/favicon.svg]",
+          "[link rel=alternate href=/feed.xml]",
+          "[script src=/js/notes.js]",
+          "[a href=/]",
+          "[img src=/favicon.svg alt=]",
+          "Kelpwick Notes",
+          "[a href=/]",
+          "Notes",
+          "[a href=/search]",
+          "Search",
+          "[a href=/edit]",
+          "New note",
+          "[a href=/about]",
+          "About",
+          "The crew handbook",
+          "Everything the crew and the yard team need to know, newest changes first.",
+          "Loading notes…",
+          "[button type=button]",
+          "Load more",
+          "This handbook needs JavaScript to list notes. The",
+          "[a href=/sitemap.xml]",
+          "sitemap lists every note.",
+          "Kelpwick boatyard crew handbook &middot;",
+          "[a href=/feed.xml]",
+          "Atom feed &middot;",
+          "[a href=/about]",
+          "About this handbook"
+        ]
+      }
+    },
+    {
+      "name": "stylesheet, cached for a week",
+      "request": {
+        "method": "GET",
+        "path": "/css/site.css",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/css",
+          "cache-control": "max-age=604800"
+        },
+        "sha256": "0a645f568ababe6b0a1c515a267026e0492cbfed2ca9ddbb228d4246660a7088"
+      }
+    },
+    {
+      "name": "the one script every page loads",
+      "request": {
+        "method": "GET",
+        "path": "/js/notes.js",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/javascript",
+          "cache-control": "max-age=604800"
+        },
+        "sha256": "d6c2876cee005cf44460caf99f97d347bb4c735f73f13366a127e7f7bb6e7f7a"
+      }
+    },
+    {
+      "name": "the widget other sites embed",
+      "request": {
+        "method": "GET",
+        "path": "/js/embed.js",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/javascript"
+        },
+        "sha256": "a91c240e9047e97dcbdf63246f5c63de4ffec8cafacad2dd406372cd589c29bb"
+      }
+    },
+    {
+      "name": "a note address is rewritten to note.html",
+      "request": {
+        "method": "GET",
+        "path": "/notes/rigging-checklist",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html"
+        },
+        "html": [
+          "Note — Kelpwick Notes",
+          "[link rel=stylesheet href=/css/site.css]",
+          "[link rel=icon href=/favicon.svg]",
+          "[link rel=alternate href=/feed.xml]",
+          "[script src=/js/notes.js]",
+          "[a href=/]",
+          "[img src=/favicon.svg alt=]",
+          "Kelpwick Notes",
+          "[a href=/]",
+          "Notes",
+          "[a href=/search]",
+          "Search",
+          "[a href=/edit]",
+          "New note",
+          "[a href=/about]",
+          "About",
+          "Loading…",
+          "[a href=/edit]",
+          "Edit this note",
+          "[button type=button]",
+          "History",
+          "Kelpwick boatyard crew handbook &middot;",
+          "[a href=/feed.xml]",
+          "Atom feed &middot;",
+          "[a href=/about]",
+          "About this handbook"
+        ]
+      }
+    },
+    {
+      "name": "clean address: /about serves about.html",
+      "request": {
+        "method": "GET",
+        "path": "/about",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html"
+        },
+        "html": [
+          "About — Kelpwick Notes",
+          "[link rel=stylesheet href=/css/site.css]",
+          "[link rel=icon href=/favicon.svg]",
+          "[link rel=alternate href=/feed.xml]",
+          "[script src=/js/notes.js]",
+          "[a href=/]",
+          "[img src=/favicon.svg alt=]",
+          "Kelpwick Notes",
+          "[a href=/]",
+          "Notes",
+          "[a href=/search]",
+          "Search",
+          "[a href=/edit]",
+          "New note",
+          "[a href=/about]",
+          "About",
+          "About this handbook",
+          "Kelpwick Notes is the crew handbook of the Kelpwick boatyard: how we rig, launch, haul out, keep each other safe and keep the galley clean. Anyone on the crew can fix a note; every save keeps the version before it.",
+          "Editing",
+          "Ask the harbour office for an API key, open a note and choose Edit this note. If someone else saves the same note while you are editing, the handbook will not overwrite their work: it tells you, and keeps your text on the page so you can merge the two.",
+          "Live pages",
+          "Open pages update themselves when a note changes, so the copy on the clubhouse screen is never out of date.",
+          "For other sites",
+          "The club website shows the latest notes with a small script:",
+          "<div data-kelpwick-notes></div> <script src=\"https://notes.kelpwick.example/js/embed.js\" async></script>",
+          "Notes are also in the",
+          "[a href=/feed.xml]",
+          "Atom feed and the",
+          "[a href=/sitemap.xml]",
+          "sitemap, both rebuilt every night.",
+          "Kelpwick boatyard crew handbook &middot;",
+          "[a href=/feed.xml]",
+          "Atom feed &middot;",
+          "[a href=/about]",
+          "About this handbook"
+        ]
+      }
+    },
+    {
+      "name": "the .html address works too",
+      "request": {
+        "method": "GET",
+        "path": "/search.html",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html"
+        },
+        "html": [
+          "Search — Kelpwick Notes",
+          "[link rel=stylesheet href=/css/site.css]",
+          "[link rel=icon href=/favicon.svg]",
+          "[link rel=alternate href=/feed.xml]",
+          "[script src=/js/notes.js]",
+          "[a href=/]",
+          "[img src=/favicon.svg alt=]",
+          "Kelpwick Notes",
+          "[a href=/]",
+          "Notes",
+          "[a href=/search]",
+          "Search",
+          "[a href=/edit]",
+          "New note",
+          "[a href=/about]",
+          "About",
+          "Search the handbook",
+          "[form method=get action=/search]",
+          "[input type=search name=q]",
+          "[button type=submit]",
+          "Search",
+          "Kelpwick boatyard crew handbook &middot;",
+          "[a href=/feed.xml]",
+          "Atom feed &middot;",
+          "[a href=/about]",
+          "About this handbook"
+        ]
+      }
+    },
+    {
+      "name": "robots.txt",
+      "request": {
+        "method": "GET",
+        "path": "/robots.txt",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/plain"
+        },
+        "text": "User-agent: *\nDisallow: /edit\nDisallow: /api/\nDisallow: /internal/\n\nSitemap: https://notes.kelpwick.example/sitemap.xml\n"
+      }
+    },
+    {
+      "name": "unknown page: the site's own 404 page with status 404",
+      "request": {
+        "method": "GET",
+        "path": "/no-such-page",
+        "headers": {}
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "text/html"
+        },
+        "html": [
+          "Page not found — Kelpwick Notes",
+          "[link rel=stylesheet href=/css/site.css]",
+          "[link rel=icon href=/favicon.svg]",
+          "[link rel=alternate href=/feed.xml]",
+          "[script src=/js/notes.js]",
+          "[a href=/]",
+          "[img src=/favicon.svg alt=]",
+          "Kelpwick Notes",
+          "[a href=/]",
+          "Notes",
+          "[a href=/search]",
+          "Search",
+          "[a href=/edit]",
+          "New note",
+          "[a href=/about]",
+          "About",
+          "Page not found",
+          "There is no page at this address. Notes moved here from the old wiki and blog; most old links are sent on automatically.",
+          "[form method=get action=/search]",
+          "[input type=search name=q]",
+          "[button type=submit]",
+          "Search",
+          "[a href=/]",
+          "Back to all notes",
+          "Kelpwick boatyard crew handbook &middot;",
+          "[a href=/feed.xml]",
+          "Atom feed &middot;",
+          "[a href=/about]",
+          "About this handbook"
+        ]
+      }
+    },
+    {
+      "name": "a note slug with characters the rewrite does not take is not found",
+      "request": {
+        "method": "GET",
+        "path": "/notes/Rigging_Checklist",
+        "headers": {}
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "text/html"
+        },
+        "html": [
+          "Page not found — Kelpwick Notes",
+          "[link rel=stylesheet href=/css/site.css]",
+          "[link rel=icon href=/favicon.svg]",
+          "[link rel=alternate href=/feed.xml]",
+          "[script src=/js/notes.js]",
+          "[a href=/]",
+          "[img src=/favicon.svg alt=]",
+          "Kelpwick Notes",
+          "[a href=/]",
+          "Notes",
+          "[a href=/search]",
+          "Search",
+          "[a href=/edit]",
+          "New note",
+          "[a href=/about]",
+          "About",
+          "Page not found",
+          "There is no page at this address. Notes moved here from the old wiki and blog; most old links are sent on automatically.",
+          "[form method=get action=/search]",
+          "[input type=search name=q]",
+          "[button type=submit]",
+          "Search",
+          "[a href=/]",
+          "Back to all notes",
+          "Kelpwick boatyard crew handbook &middot;",
+          "[a href=/feed.xml]",
+          "Atom feed &middot;",
+          "[a href=/about]",
+          "About this handbook"
+        ]
+      }
+    },
+    {
+      "name": "static pages take GET only",
+      "request": {
+        "method": "POST",
+        "path": "/about",
+        "headers": {
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "x=1"
+      },
+      "response": {
+        "status": 405,
+        "headers": {
+          "content-type": "text/html"
+        },
+        "html": [
+          "405 Not Allowed",
+          "405 Not Allowed",
+          "nginx"
+        ]
+      }
+    },
+    {
+      "name": "old wiki page",
+      "request": {
+        "method": "GET",
+        "path": "/wiki/Rigging_Checklist",
+        "headers": {}
+      },
+      "response": {
+        "status": 301,
+        "headers": {
+          "content-type": "text/html",
+          "location": "/notes/rigging-checklist"
+        },
+        "html": [
+          "301 Moved Permanently",
+          "301 Moved Permanently",
+          "nginx"
+        ]
+      }
+    },
+    {
+      "name": "old wiki front page",
+      "request": {
+        "method": "GET",
+        "path": "/wiki/Main_Page",
+        "headers": {}
+      },
+      "response": {
+        "status": 301,
+        "headers": {
+          "content-type": "text/html",
+          "location": "/"
+        },
+        "html": [
+          "301 Moved Permanently",
+          "301 Moved Permanently",
+          "nginx"
+        ]
+      }
+    },
+    {
+      "name": "old blog post (regular expression with a named capture)",
+      "request": {
+        "method": "GET",
+        "path": "/blog/2022/11/winter-haul-out/",
+        "headers": {}
+      },
+      "response": {
+        "status": 301,
+        "headers": {
+          "content-type": "text/html",
+          "location": "/notes/winter-haul-out"
+        },
+        "html": [
+          "301 Moved Permanently",
+          "301 Moved Permanently",
+          "nginx"
+        ]
+      }
+    },
+    {
+      "name": "old static note page",
+      "request": {
+        "method": "GET",
+        "path": "/notes/galley-rota.html",
+        "headers": {}
+      },
+      "response": {
+        "status": 301,
+        "headers": {
+          "content-type": "text/html",
+          "location": "/notes/galley-rota"
+        },
+        "html": [
+          "301 Moved Permanently",
+          "301 Moved Permanently",
+          "nginx"
+        ]
+      }
+    },
+    {
+      "name": "trailing slash on a note",
+      "request": {
+        "method": "GET",
+        "path": "/notes/galley-rota/",
+        "headers": {}
+      },
+      "response": {
+        "status": 301,
+        "headers": {
+          "content-type": "text/html",
+          "location": "/notes/galley-rota"
+        },
+        "html": [
+          "301 Moved Permanently",
+          "301 Moved Permanently",
+          "nginx"
+        ]
+      }
+    },
+    {
+      "name": "old feed address",
+      "request": {
+        "method": "GET",
+        "path": "/rss.xml",
+        "headers": {}
+      },
+      "response": {
+        "status": 301,
+        "headers": {
+          "content-type": "text/html",
+          "location": "/feed.xml"
+        },
+        "html": [
+          "301 Moved Permanently",
+          "301 Moved Permanently",
+          "nginx"
+        ]
+      }
+    },
+    {
+      "name": "an old address not in the table is simply not found",
+      "request": {
+        "method": "GET",
+        "path": "/wiki/Racing",
+        "headers": {}
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "text/html"
+        },
+        "html": [
+          "Page not found — Kelpwick Notes",
+          "[link rel=stylesheet href=/css/site.css]",
+          "[link rel=icon href=/favicon.svg]",
+          "[link rel=alternate href=/feed.xml]",
+          "[script src=/js/notes.js]",
+          "[a href=/]",
+          "[img src=/favicon.svg alt=]",
+          "Kelpwick Notes",
+          "[a href=/]",
+          "Notes",
+          "[a href=/search]",
+          "Search",
+          "[a href=/edit]",
+          "New note",
+          "[a href=/about]",
+          "About",
+          "Page not found",
+          "There is no page at this address. Notes moved here from the old wiki and blog; most old links are sent on automatically.",
+          "[form method=get action=/search]",
+          "[input type=search name=q]",
+          "[button type=submit]",
+          "Search",
+          "[a href=/]",
+          "Back to all notes",
+          "Kelpwick boatyard crew handbook &middot;",
+          "[a href=/feed.xml]",
+          "Atom feed &middot;",
+          "[a href=/about]",
+          "About this handbook"
+        ]
+      }
+    },
+    {
+      "name": "newest notes, first page, with a cursor",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "vary": "Origin"
+        },
+        "json": {
+          "notes": [
+            {
+              "slug": "lost-and-found",
+              "title": "Lost and found",
+              "tags": [
+                "admin"
+              ],
+              "rev": 2,
+              "updated_at": "2026-11-30T17:05:00Z",
+              "excerpt": "Found something? Put it in the lost and found box in the harbour office. The box is emptied on the first of each month; unclaimed clothes go…"
+            },
+            {
+              "slug": "tide-and-current-tables",
+              "title": "Tide and current tables",
+              "tags": [
+                "navigation",
+                "weather"
+              ],
+              "rev": 13,
+              "updated_at": "2026-11-29T06:30:00Z",
+              "excerpt": "The harbour office prints the month of tides on the first of the month and pins it by the chart table. The bar at the river mouth has 0.9 m…"
+            },
+            {
+              "slug": "crew-roster",
+              "title": "Crew roster and swaps",
+              "tags": [
+                "admin"
+              ],
+              "rev": 4,
+              "updated_at": "2026-11-27T12:40:00Z",
+              "excerpt": "The roster for each month is posted by the 25th of the month before. Swaps are fine; write both names on the roster and tell the skipper.…"
+            },
+            {
+              "slug": "new-crew-checklist",
+              "title": "New crew checklist",
+              "tags": [
+                "admin",
+                "training"
+              ],
+              "rev": 4,
+              "updated_at": "2026-11-25T09:30:00Z",
+              "excerpt": "In your first month: Get a gate code and a locker from the harbour office. Read the safety notes and sign the safety sheet. Sail with three…"
+            },
+            {
+              "slug": "galley-rota",
+              "title": "Galley rota",
+              "tags": [
+                "admin",
+                "galley"
+              ],
+              "rev": 2,
+              "updated_at": "2026-11-20T18:05:00Z",
+              "excerpt": "The clubhouse galley runs on a rota posted on the fridge. Monday and Thursday: racing crews cook. Saturday: the yard team. Sunday: whoever…"
+            },
+            {
+              "slug": "weather-go-no-go",
+              "title": "Weather: go or no-go",
+              "tags": [
+                "safety",
+                "weather"
+              ],
+              "rev": 4,
+              "updated_at": "2026-10-30T07:10:00Z",
+              "excerpt": "The skipper decides, but these are the yard limits for club boats: Mean wind over 20 knots or gusts over 28: no sailing. Visibility under 1…"
+            },
+            {
+              "slug": "storm-moorings",
+              "title": "Storm moorings",
+              "tags": [
+                "dock",
+                "weather"
+              ],
+              "rev": 3,
+              "updated_at": "2026-10-28T19:00:00Z",
+              "excerpt": "Gale forecast: double every line, add extra springs, take headsails and biminis off. Check the boat again at high water. The yard team walks…"
+            },
+            {
+              "slug": "winter-haul-out",
+              "title": "Winter haul-out",
+              "tags": [
+                "dock",
+                "maintenance"
+              ],
+              "rev": 5,
+              "updated_at": "2026-10-25T16:30:00Z",
+              "excerpt": "Haul-out weekend is the last weekend of October. Each boat: sails off and dry, battery out, water tanks drained, engine winterised. The…"
+            },
+            {
+              "slug": "rigging-checklist",
+              "title": "Rigging checklist before every sail",
+              "tags": [
+                "rigging",
+                "safety"
+              ],
+              "rev": 4,
+              "updated_at": "2026-10-18T14:22:00Z",
+              "excerpt": "Walk the boat bow to stern before casting off. Shrouds and stays: pins in, rings taped, no broken strands. Halyards free and not wrapped…"
+            },
+            {
+              "slug": "bilge-pump-service",
+              "title": "Bilge pump service",
+              "tags": [
+                "electrical",
+                "maintenance"
+              ],
+              "rev": 3,
+              "updated_at": "2026-09-14T13:10:00Z",
+              "excerpt": "Every boat has an electric bilge pump with a float switch and a manual pump by the helm. Once a month: lift the float switch by hand and…"
+            }
+          ],
+          "next": "{{cursor:[A-Za-z0-9_-]+}}"
+        }
+      }
+    },
+    {
+      "name": "next page from the cursor",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes?limit=5&after=${cursor}",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "notes": [
+            {
+              "slug": "fog-procedure",
+              "title": "Sailing in fog",
+              "tags": [
+                "navigation",
+                "safety",
+                "weather"
+              ],
+              "rev": 3,
+              "updated_at": "2026-09-02T07:30:00Z",
+              "excerpt": "If fog comes down while you are out: slow down, lifejackets on, radar reflector up. Sound one long blast every two minutes under engine, one…"
+            },
+            {
+              "slug": "battery-care",
+              "title": "Battery care",
+              "tags": [
+                "electrical",
+                "maintenance"
+              ],
+              "rev": 3,
+              "updated_at": "2026-08-30T15:15:00Z",
+              "excerpt": "House and engine batteries are separate; the selector stays on BOTH only to start the engine. Keep them above 12.2 V. Charge on shore power…"
+            },
+            {
+              "slug": "reefing-the-mainsail",
+              "title": "Reefing the mainsail",
+              "tags": [
+                "rigging"
+              ],
+              "rev": 3,
+              "updated_at": "2026-07-19T12:30:00Z",
+              "excerpt": "Reef early: if you are wondering whether to reef, reef. Head up, ease the main sheet and the vang, lower the halyard to the reef mark. Hook…"
+            },
+            {
+              "slug": "engine-overheating",
+              "title": "When the engine overheats",
+              "tags": [
+                "engine",
+                "safety"
+              ],
+              "rev": 3,
+              "updated_at": "2026-07-01T10:30:00Z",
+              "excerpt": "Alarm or no cooling water from the exhaust: throttle back and stop the engine as soon as it is safe. Sail if you can; anchor if you must.…"
+            },
+            {
+              "slug": "tool-shed",
+              "title": "The tool shed",
+              "tags": [
+                "maintenance"
+              ],
+              "rev": 3,
+              "updated_at": "2026-06-21T17:20:00Z",
+              "excerpt": "Tools are signed out in the book on the shed door and back the same day. Power tools only with the yard team present. Broken tool: tag it…"
+            }
+          ],
+          "next": "{{cursor2:[A-Za-z0-9_-]+}}"
+        }
+      }
+    },
+    {
+      "name": "notes with a tag",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes?tag=safety&limit=50",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "notes": [
+            {
+              "slug": "weather-go-no-go",
+              "title": "Weather: go or no-go",
+              "tags": [
+                "safety",
+                "weather"
+              ],
+              "rev": 4,
+              "updated_at": "2026-10-30T07:10:00Z",
+              "excerpt": "The skipper decides, but these are the yard limits for club boats: Mean wind over 20 knots or gusts over 28: no sailing. Visibility under 1…"
+            },
+            {
+              "slug": "rigging-checklist",
+              "title": "Rigging checklist before every sail",
+              "tags": [
+                "rigging",
+                "safety"
+              ],
+              "rev": 4,
+              "updated_at": "2026-10-18T14:22:00Z",
+              "excerpt": "Walk the boat bow to stern before casting off. Shrouds and stays: pins in, rings taped, no broken strands. Halyards free and not wrapped…"
+            },
+            {
+              "slug": "fog-procedure",
+              "title": "Sailing in fog",
+              "tags": [
+                "navigation",
+                "safety",
+                "weather"
+              ],
+              "rev": 3,
+              "updated_at": "2026-09-02T07:30:00Z",
+              "excerpt": "If fog comes down while you are out: slow down, lifejackets on, radar reflector up. Sound one long blast every two minutes under engine, one…"
+            },
+            {
+              "slug": "engine-overheating",
+              "title": "When the engine overheats",
+              "tags": [
+                "engine",
+                "safety"
+              ],
+              "rev": 3,
+              "updated_at": "2026-07-01T10:30:00Z",
+              "excerpt": "Alarm or no cooling water from the exhaust: throttle back and stop the engine as soon as it is safe. Sail if you can; anchor if you must.…"
+            },
+            {
+              "slug": "man-overboard-drill",
+              "title": "Man overboard drill",
+              "tags": [
+                "safety",
+                "training"
+              ],
+              "rev": 3,
+              "updated_at": "2026-06-03T19:45:00Z",
+              "excerpt": "Shout MAN OVERBOARD and point. Keep pointing until the person is back aboard. Throw the horseshoe buoy and danbuoy at once. Press MOB on the…"
+            },
+            {
+              "slug": "guest-sailors",
+              "title": "Taking guests out",
+              "tags": [
+                "admin",
+                "safety"
+              ],
+              "rev": 2,
+              "updated_at": "2026-05-28T09:20:00Z",
+              "excerpt": "Guests sign the guest book in the harbour office before they go aboard. Every guest wears a lifejacket on deck, whatever their experience.…"
+            },
+            {
+              "slug": "first-aid-kits",
+              "title": "First aid kits: where and what",
+              "tags": [
+                "safety"
+              ],
+              "rev": 3,
+              "updated_at": "2026-05-02T12:00:00Z",
+              "excerpt": "Each boat has a kit in the locker under the companionway steps. The big kit and the defibrillator are in the harbour office, next to the…"
+            },
+            {
+              "slug": "lifejacket-inspection",
+              "title": "Lifejacket inspection",
+              "tags": [
+                "maintenance",
+                "safety"
+              ],
+              "rev": 3,
+              "updated_at": "2026-04-05T16:00:00Z",
+              "excerpt": "Check your lifejacket before every sail: cylinder screwed in, green indicators showing, no damage to the bladder. Once a year the safety…"
+            },
+            {
+              "slug": "fuel-dock-rules",
+              "title": "Fuel dock rules",
+              "tags": [
+                "dock",
+                "engine",
+                "safety"
+              ],
+              "rev": 2,
+              "updated_at": "2026-03-08T10:00:00Z",
+              "excerpt": "Engines off and nobody smoking on the fuel dock. Close hatches before you fill; petrol vapour sinks into the bilge. Use the absorbent pads…"
+            },
+            {
+              "slug": "galley-gas",
+              "title": "Galley gas safety",
+              "tags": [
+                "galley",
+                "safety"
+              ],
+              "rev": 2,
+              "updated_at": "2026-02-02T10:10:00Z",
+              "excerpt": "The gas valve at the bottle is closed whenever the stove is not in use. Light the match first, then open the burner. Smell gas: turn off at…"
+            },
+            {
+              "slug": "night-sailing-lights",
+              "title": "Navigation lights at night",
+              "tags": [
+                "navigation",
+                "safety"
+              ],
+              "rev": 2,
+              "updated_at": "2025-10-01T08:00:00Z",
+              "excerpt": "Under sail: red and green sidelights and a white sternlight, or a tricolour at the masthead. Under engine: add the white steaming light. At…"
+            },
+            {
+              "slug": "vhf-radio-procedure",
+              "title": "VHF radio procedure",
+              "tags": [
+                "radio",
+                "safety"
+              ],
+              "rev": 2,
+              "updated_at": "2025-09-30T11:05:00Z",
+              "excerpt": "Every boat carries a working VHF on channel 16 while under way. The yard listens on channel 72; call Kelpwick Base for help with mooring.…"
+            },
+            {
+              "slug": "distress-flares",
+              "title": "Distress flares",
+              "tags": [
+                "safety"
+              ],
+              "rev": 2,
+              "updated_at": "2025-02-20T15:00:00Z",
+              "excerpt": "Flares are in the orange canister in the cockpit locker. Red handflares at night or close to rescuers, orange smoke by day. Hold them…"
+            }
+          ],
+          "next": null
+        }
+      }
+    },
+    {
+      "name": "limit out of range",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes?limit=500",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "invalid",
+          "message": "limit must be between 1 and 50"
+        }
+      }
+    },
+    {
+      "name": "a cursor this API never gave",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes?after=not-a-cursor",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "invalid",
+          "message": "after is not a cursor from this API"
+        }
+      }
+    },
+    {
+      "name": "one note, with a strong ETag",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes/rigging-checklist",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "etag": "{{rig1:\"[!#-~]+\"}}",
+          "cache-control": "no-cache"
+        },
+        "json": {
+          "slug": "rigging-checklist",
+          "title": "Rigging checklist before every sail",
+          "body": "Walk the boat bow to stern before casting off.\n- Shrouds and stays: pins in, rings taped, no broken strands.\n- Halyards free and not wrapped round the mast.\n- Sheets led correctly, stopper knots tied.\n- Furler turns freely; the furling line is not chafed.\n- Boom vang and topping lift attached.\nAnything doubtful: do not sail, write it on the defects board and tell the skipper.",
+          "tags": [
+            "rigging",
+            "safety"
+          ],
+          "author": "Signe Tallow",
+          "rev": 4,
+          "created_at": "2021-04-02T08:15:00Z",
+          "updated_at": "2026-10-18T14:22:00Z"
+        }
+      }
+    },
+    {
+      "name": "If-None-Match with that ETag: 304, no body",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes/rigging-checklist",
+        "headers": {
+          "accept": "application/json",
+          "if-none-match": "${rig1}"
+        }
+      },
+      "response": {
+        "status": 304,
+        "headers": {
+          "etag": "${rig1}",
+          "cache-control": "no-cache"
+        },
+        "empty": true
+      }
+    },
+    {
+      "name": "If-None-Match with a list that holds it: 304",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes/rigging-checklist",
+        "headers": {
+          "accept": "application/json",
+          "if-none-match": "\"0000000000000000\", ${rig1}"
+        }
+      },
+      "response": {
+        "status": 304,
+        "headers": {
+          "etag": "${rig1}"
+        },
+        "empty": true
+      }
+    },
+    {
+      "name": "If-None-Match with another ETag: the note",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes/rigging-checklist",
+        "headers": {
+          "accept": "application/json",
+          "if-none-match": "\"0000000000000000\""
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "etag": "${rig1}"
+        },
+        "json": {
+          "slug": "rigging-checklist",
+          "title": "Rigging checklist before every sail",
+          "body": "Walk the boat bow to stern before casting off.\n- Shrouds and stays: pins in, rings taped, no broken strands.\n- Halyards free and not wrapped round the mast.\n- Sheets led correctly, stopper knots tied.\n- Furler turns freely; the furling line is not chafed.\n- Boom vang and topping lift attached.\nAnything doubtful: do not sail, write it on the defects board and tell the skipper.",
+          "tags": [
+            "rigging",
+            "safety"
+          ],
+          "author": "Signe Tallow",
+          "rev": 4,
+          "created_at": "2021-04-02T08:15:00Z",
+          "updated_at": "2026-10-18T14:22:00Z"
+        }
+      }
+    },
+    {
+      "name": "unknown note",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes/no-such-note",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "not_found",
+          "message": "No note with slug \"no-such-note\""
+        }
+      }
+    },
+    {
+      "name": "a deleted note is gone (410), not unknown",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes/old-mooring-fees",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 410,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "gone",
+          "message": "The note \"old-mooring-fees\" was deleted"
+        }
+      }
+    },
+    {
+      "name": "revision history",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes/rigging-checklist/revisions",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "slug": "rigging-checklist",
+          "current": 4,
+          "revisions": [
+            {
+              "rev": 3,
+              "title": "Rigging checklist before every sail",
+              "author": "Tobiah Fenn",
+              "created_at": "2025-01-30T11:24:00Z"
+            },
+            {
+              "rev": 2,
+              "title": "Rigging checklist before every sail",
+              "author": "Tobiah Fenn",
+              "created_at": "2023-04-07T18:04:00Z"
+            },
+            {
+              "rev": 1,
+              "title": "Rigging checklist before every sail",
+              "author": "Signe Tallow",
+              "created_at": "2021-04-02T08:15:00Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "tags with note counts",
+      "request": {
+        "method": "GET",
+        "path": "/api/tags",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": [
+          {
+            "name": "admin",
+            "notes": 8
+          },
+          {
+            "name": "dock",
+            "notes": 9
+          },
+          {
+            "name": "electrical",
+            "notes": 4
+          },
+          {
+            "name": "engine",
+            "notes": 4
+          },
+          {
+            "name": "galley",
+            "notes": 2
+          },
+          {
+            "name": "maintenance",
+            "notes": 9
+          },
+          {
+            "name": "navigation",
+            "notes": 4
+          },
+          {
+            "name": "radio",
+            "notes": 1
+          },
+          {
+            "name": "rigging",
+            "notes": 5
+          },
+          {
+            "name": "safety",
+            "notes": 13
+          },
+          {
+            "name": "training",
+            "notes": 5
+          },
+          {
+            "name": "weather",
+            "notes": 4
+          }
+        ]
+      }
+    },
+    {
+      "name": "full-text search: every word must match, newest first, marked snippets",
+      "request": {
+        "method": "GET",
+        "path": "/api/search?q=bilge%20pump",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "query": "bilge pump",
+          "total": 3,
+          "results": [
+            {
+              "slug": "bilge-pump-service",
+              "title": "Bilge pump service",
+              "snippet": "Every boat has an electric <mark>bilge</mark> <mark>pump</mark> with a float switch and a manual <mark>pump</mark> by the helm. Once a month:…",
+              "updated_at": "2026-09-14T13:10:00Z"
+            },
+            {
+              "slug": "galley-gas",
+              "title": "Galley gas safety",
+              "snippet": "…turn off at the bottle, no switches, open hatches, <mark>pump</mark> the <mark>bilge</mark> by hand.",
+              "updated_at": "2026-02-02T10:10:00Z"
+            },
+            {
+              "slug": "waste-and-bilge-water",
+              "title": "Waste and bilge water",
+              "snippet": "Oily <mark>bilge</mark> water goes to the waste oil tank by the slipway, never over the side.…",
+              "updated_at": "2025-09-09T09:00:00Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "search stems words and takes the last one as a prefix",
+      "request": {
+        "method": "GET",
+        "path": "/api/search?q=moor",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "query": "moor",
+          "total": 3,
+          "results": [
+            {
+              "slug": "storm-moorings",
+              "title": "Storm moorings",
+              "snippet": "Gale forecast: double every line, add extra springs, take headsails and biminis off. Check the boat again at high water.",
+              "updated_at": "2026-10-28T19:00:00Z"
+            },
+            {
+              "slug": "mooring-lines-and-fenders",
+              "title": "Mooring lines and fenders",
+              "snippet": "Bow line, stern line and two springs on every berth. Fenders at the widest part of the hull, tied with a clove hitch and",
+              "updated_at": "2025-11-12T15:00:00Z"
+            },
+            {
+              "slug": "vhf-radio-procedure",
+              "title": "VHF radio procedure",
+              "snippet": "…listens on channel 72; call Kelpwick Base for help with <mark>moor</mark>ing. Distress MAYDAY three times, boat name three times, position,…",
+              "updated_at": "2025-09-30T11:05:00Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "search with no matches",
+      "request": {
+        "method": "GET",
+        "path": "/api/search?q=kraken",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "query": "kraken",
+          "total": 0,
+          "results": []
+        }
+      }
+    },
+    {
+      "name": "search without a query",
+      "request": {
+        "method": "GET",
+        "path": "/api/search?q=",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "invalid",
+          "message": "q is required"
+        }
+      }
+    },
+    {
+      "name": "preflight from the club website",
+      "request": {
+        "method": "OPTIONS",
+        "path": "/api/notes/rigging-checklist",
+        "headers": {
+          "origin": "https://kelpwick.example",
+          "access-control-request-method": "PUT",
+          "access-control-request-headers": "content-type,if-match,x-api-key"
+        }
+      },
+      "response": {
+        "status": 204,
+        "headers": {
+          "vary": "Origin",
+          "access-control-allow-origin": "https://kelpwick.example",
+          "access-control-expose-headers": "ETag, Location",
+          "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
+          "access-control-allow-headers": "Content-Type, X-Api-Key, If-Match, If-None-Match",
+          "access-control-max-age": "600"
+        },
+        "empty": true
+      }
+    },
+    {
+      "name": "preflight from an origin not on the list gets no CORS headers",
+      "request": {
+        "method": "OPTIONS",
+        "path": "/api/notes/rigging-checklist",
+        "headers": {
+          "origin": "https://elsewhere.example",
+          "access-control-request-method": "PUT"
+        }
+      },
+      "response": {
+        "status": 204,
+        "headers": {
+          "vary": "Origin",
+          "access-control-allow-origin": null,
+          "access-control-expose-headers": null,
+          "access-control-allow-methods": null,
+          "access-control-allow-headers": null,
+          "access-control-max-age": null
+        },
+        "empty": true
+      }
+    },
+    {
+      "name": "the club website widget reads the latest notes across origins",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes?limit=3",
+        "headers": {
+          "accept": "application/json",
+          "origin": "https://www.kelpwick.example"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "vary": "Origin",
+          "access-control-allow-origin": "https://www.kelpwick.example",
+          "access-control-expose-headers": "ETag, Location"
+        },
+        "json": {
+          "notes": [
+            {
+              "slug": "lost-and-found",
+              "title": "Lost and found",
+              "tags": [
+                "admin"
+              ],
+              "rev": 2,
+              "updated_at": "2026-11-30T17:05:00Z",
+              "excerpt": "Found something? Put it in the lost and found box in the harbour office. The box is emptied on the first of each month; unclaimed clothes go…"
+            },
+            {
+              "slug": "tide-and-current-tables",
+              "title": "Tide and current tables",
+              "tags": [
+                "navigation",
+                "weather"
+              ],
+              "rev": 13,
+              "updated_at": "2026-11-29T06:30:00Z",
+              "excerpt": "The harbour office prints the month of tides on the first of the month and pins it by the chart table. The bar at the river mouth has 0.9 m…"
+            },
+            {
+              "slug": "crew-roster",
+              "title": "Crew roster and swaps",
+              "tags": [
+                "admin"
+              ],
+              "rev": 4,
+              "updated_at": "2026-11-27T12:40:00Z",
+              "excerpt": "The roster for each month is posted by the 25th of the month before. Swaps are fine; write both names on the roster and tell the skipper.…"
+            }
+          ],
+          "next": "MjAyNi0xMS0yN1QxMjo0MDowMFp8MzI"
+        }
+      }
+    },
+    {
+      "name": "a read from another origin is answered without CORS headers",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes?limit=1",
+        "headers": {
+          "accept": "application/json",
+          "origin": "https://elsewhere.example"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "vary": "Origin",
+          "access-control-allow-origin": null,
+          "access-control-expose-headers": null
+        },
+        "json": {
+          "notes": [
+            {
+              "slug": "lost-and-found",
+              "title": "Lost and found",
+              "tags": [
+                "admin"
+              ],
+              "rev": 2,
+              "updated_at": "2026-11-30T17:05:00Z",
+              "excerpt": "Found something? Put it in the lost and found box in the harbour office. The box is emptied on the first of each month; unclaimed clothes go…"
+            }
+          ],
+          "next": "MjAyNi0xMS0zMFQxNzowNTowMFp8NDA"
+        }
+      }
+    },
+    {
+      "name": "a note page opens the event stream",
+      "stream": "open",
+      "as": "page",
+      "request": {
+        "method": "GET",
+        "path": "/api/events",
+        "headers": {
+          "accept": "text/event-stream"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache"
+        }
+      }
+    },
+    {
+      "name": "the club website opens it across origins",
+      "stream": "open",
+      "as": "club",
+      "request": {
+        "method": "GET",
+        "path": "/api/events",
+        "headers": {
+          "accept": "text/event-stream",
+          "origin": "https://kelpwick.example"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+          "vary": "Origin",
+          "access-control-allow-origin": "https://kelpwick.example",
+          "access-control-expose-headers": "ETag, Location"
+        }
+      }
+    },
+    {
+      "name": "save without an API key",
+      "request": {
+        "method": "PUT",
+        "path": "/api/notes/rigging-checklist",
+        "headers": {
+          "accept": "application/json",
+          "if-match": "${rig1}",
+          "content-type": "application/json"
+        },
+        "body": "{\"title\":\"Rigging checklist before every sail\",\"body\":\"Walk the boat bow to stern before casting off.\\n- Shrouds and stays: pins in, rings taped, no broken strands.\\n- Halyards free and not wrapped round the mast.\\n- Sheets led correctly, stopper knots tied.\\n- Furler turns freely; the furling line is not chafed.\\n- Boom vang and topping lift attached.\\n- Lazy jacks clear of the battens before hoisting.\\nAnything doubtful: do not sail, write it on the defects board and tell the skipper.\",\"tags\":[\"rigging\",\"safety\"]}"
+      },
+      "response": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "unauthorized",
+          "message": "Send an API key in the X-Api-Key header"
+        }
+      }
+    },
+    {
+      "name": "save with a read-only key",
+      "request": {
+        "method": "PUT",
+        "path": "/api/notes/rigging-checklist",
+        "headers": {
+          "accept": "application/json",
+          "x-api-key": "kwk_r_5c19e8f7a2d04b63b8e4f1d0",
+          "if-match": "${rig1}",
+          "content-type": "application/json"
+        },
+        "body": "{\"title\":\"Rigging checklist before every sail\",\"body\":\"Walk the boat bow to stern before casting off.\\n- Shrouds and stays: pins in, rings taped, no broken strands.\\n- Halyards free and not wrapped round the mast.\\n- Sheets led correctly, stopper knots tied.\\n- Furler turns freely; the furling line is not chafed.\\n- Boom vang and topping lift attached.\\n- Lazy jacks clear of the battens before hoisting.\\nAnything doubtful: do not sail, write it on the defects board and tell the skipper.\",\"tags\":[\"rigging\",\"safety\"]}"
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "forbidden",
+          "message": "This API key can only read"
+        }
+      }
+    },
+    {
+      "name": "save with a revoked key",
+      "request": {
+        "method": "PUT",
+        "path": "/api/notes/rigging-checklist",
+        "headers": {
+          "accept": "application/json",
+          "x-api-key": "kwk_w_0d4c7a9e3f1b4e58a2c6b913",
+          "if-match": "${rig1}",
+          "content-type": "application/json"
+        },
+        "body": "{\"title\":\"Rigging checklist before every sail\",\"body\":\"Walk the boat bow to stern before casting off.\\n- Shrouds and stays: pins in, rings taped, no broken strands.\\n- Halyards free and not wrapped round the mast.\\n- Sheets led correctly, stopper knots tied.\\n- Furler turns freely; the furling line is not chafed.\\n- Boom vang and topping lift attached.\\n- Lazy jacks clear of the battens before hoisting.\\nAnything doubtful: do not sail, write it on the defects board and tell the skipper.\",\"tags\":[\"rigging\",\"safety\"]}"
+      },
+      "response": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "unauthorized",
+          "message": "Unknown or revoked API key"
+        }
+      }
+    },
+    {
+      "name": "save without If-Match: 428",
+      "request": {
+        "method": "PUT",
+        "path": "/api/notes/rigging-checklist",
+        "headers": {
+          "accept": "application/json",
+          "x-api-key": "kwk_w_8f3a61c0d94e4b27a5c1e07b",
+          "content-type": "application/json"
+        },
+        "body": "{\"title\":\"Rigging checklist before every sail\",\"body\":\"Walk the boat bow to stern before casting off.\\n- Shrouds and stays: pins in, rings taped, no broken strands.\\n- Halyards free and not wrapped round the mast.\\n- Sheets led correctly, stopper knots tied.\\n- Furler turns freely; the furling line is not chafed.\\n- Boom vang and topping lift attached.\\n- Lazy jacks clear of the battens before hoisting.\\nAnything doubtful: do not sail, write it on the defects board and tell the skipper.\",\"tags\":[\"rigging\",\"safety\"]}"
+      },
+      "response": {
+        "status": 428,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "precondition_required",
+          "message": "Send If-Match with the ETag of the version you edited"
+        }
+      }
+    },
+    {
+      "name": "save against an ETag the note never had: 412 with the current ETag",
+      "request": {
+        "method": "PUT",
+        "path": "/api/notes/rigging-checklist",
+        "headers": {
+          "accept": "application/json",
+          "x-api-key": "kwk_w_8f3a61c0d94e4b27a5c1e07b",
+          "if-match": "\"0000000000000000\"",
+          "content-type": "application/json"
+        },
+        "body": "{\"title\":\"Rigging checklist before every sail\",\"body\":\"Walk the boat bow to stern before casting off.\\n- Shrouds and stays: pins in, rings taped, no broken strands.\\n- Halyards free and not wrapped round the mast.\\n- Sheets led correctly, stopper knots tied.\\n- Furler turns freely; the furling line is not chafed.\\n- Boom vang and topping lift attached.\\n- Lazy jacks clear of the battens before hoisting.\\nAnything doubtful: do not sail, write it on the defects board and tell the skipper.\",\"tags\":[\"rigging\",\"safety\"]}"
+      },
+      "response": {
+        "status": 412,
+        "headers": {
+          "content-type": "application/json",
+          "etag": "${rig1}"
+        },
+        "json": {
+          "error": "precondition_failed",
+          "message": "The note changed since you loaded it (it is now revision 4)"
+        }
+      }
+    },
+    {
+      "name": "save with the current ETag: new revision, new ETag",
+      "request": {
+        "method": "PUT",
+        "path": "/api/notes/rigging-checklist",
+        "headers": {
+          "accept": "application/json",
+          "x-api-key": "kwk_w_8f3a61c0d94e4b27a5c1e07b",
+          "if-match": "${rig1}",
+          "content-type": "application/json"
+        },
+        "body": "{\"title\":\"Rigging checklist before every sail\",\"body\":\"Walk the boat bow to stern before casting off.\\n- Shrouds and stays: pins in, rings taped, no broken strands.\\n- Halyards free and not wrapped round the mast.\\n- Sheets led correctly, stopper knots tied.\\n- Furler turns freely; the furling line is not chafed.\\n- Boom vang and topping lift attached.\\n- Lazy jacks clear of the battens before hoisting.\\nAnything doubtful: do not sail, write it on the defects board and tell the skipper.\",\"tags\":[\"rigging\",\"safety\"]}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "etag": "{{rig2:\"[!#-~]+\"}}"
+        },
+        "json": {
+          "slug": "rigging-checklist",
+          "title": "Rigging checklist before every sail",
+          "body": "Walk the boat bow to stern before casting off.\n- Shrouds and stays: pins in, rings taped, no broken strands.\n- Halyards free and not wrapped round the mast.\n- Sheets led correctly, stopper knots tied.\n- Furler turns freely; the furling line is not chafed.\n- Boom vang and topping lift attached.\n- Lazy jacks clear of the battens before hoisting.\nAnything doubtful: do not sail, write it on the defects board and tell the skipper.",
+          "tags": [
+            "rigging",
+            "safety"
+          ],
+          "author": "Petra Quayle",
+          "rev": 5,
+          "created_at": "2021-04-02T08:15:00Z",
+          "updated_at": "{{rig_at:\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ}}"
+        }
+      }
+    },
+    {
+      "name": "the note page hears about it",
+      "stream": "next",
+      "from": "page",
+      "event": {
+        "event": "note.updated",
+        "id": "{{ev1:\\d+}}",
+        "data": {
+          "slug": "rigging-checklist",
+          "title": "Rigging checklist before every sail",
+          "rev": 5,
+          "etag": "${rig2}",
+          "updated_at": {
+            "$eq": "rig_at"
+          }
+        }
+      }
+    },
+    {
+      "name": "so does the club website",
+      "stream": "next",
+      "from": "club",
+      "event": {
+        "event": "note.updated",
+        "id": {
+          "$eq": "ev1"
+        },
+        "data": {
+          "slug": "rigging-checklist",
+          "title": "Rigging checklist before every sail",
+          "rev": 5,
+          "etag": "${rig2}",
+          "updated_at": {
+            "$eq": "rig_at"
+          }
+        }
+      }
+    },
+    {
+      "name": "a second editor saves from the old copy: refused with 412 (no lost update)",
+      "request": {
+        "method": "PUT",
+        "path": "/api/notes/rigging-checklist",
+        "headers": {
+          "accept": "application/json",
+          "x-api-key": "kwk_w_2b7e90d4c1f84a6e9d3058aa",
+          "if-match": "${rig1}",
+          "content-type": "application/json"
+        },
+        "body": "{\"title\":\"Rigging checklist before every sail\",\"body\":\"Check the rig.\",\"tags\":[\"rigging\",\"safety\"]}"
+      },
+      "response": {
+        "status": 412,
+        "headers": {
+          "content-type": "application/json",
+          "etag": "${rig2}"
+        },
+        "json": {
+          "error": "precondition_failed",
+          "message": "The note changed since you loaded it (it is now revision 5)"
+        }
+      }
+    },
+    {
+      "name": "the old ETag no longer gets a 304",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes/rigging-checklist",
+        "headers": {
+          "accept": "application/json",
+          "if-none-match": "${rig1}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "etag": "${rig2}"
+        },
+        "json": {
+          "slug": "rigging-checklist",
+          "title": "Rigging checklist before every sail",
+          "body": "Walk the boat bow to stern before casting off.\n- Shrouds and stays: pins in, rings taped, no broken strands.\n- Halyards free and not wrapped round the mast.\n- Sheets led correctly, stopper knots tied.\n- Furler turns freely; the furling line is not chafed.\n- Boom vang and topping lift attached.\n- Lazy jacks clear of the battens before hoisting.\nAnything doubtful: do not sail, write it on the defects board and tell the skipper.",
+          "tags": [
+            "rigging",
+            "safety"
+          ],
+          "author": "Petra Quayle",
+          "rev": 5,
+          "created_at": "2021-04-02T08:15:00Z",
+          "updated_at": "${rig_at}"
+        }
+      }
+    },
+    {
+      "name": "the new ETag does",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes/rigging-checklist",
+        "headers": {
+          "accept": "application/json",
+          "if-none-match": "${rig2}"
+        }
+      },
+      "response": {
+        "status": 304,
+        "headers": {
+          "etag": "${rig2}"
+        },
+        "empty": true
+      }
+    },
+    {
+      "name": "history now holds the replaced revision",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes/rigging-checklist/revisions",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "slug": "rigging-checklist",
+          "current": 5,
+          "revisions": [
+            {
+              "rev": 4,
+              "title": "Rigging checklist before every sail",
+              "author": "Signe Tallow",
+              "created_at": "2026-10-18T14:22:00Z"
+            },
+            {
+              "rev": 3,
+              "title": "Rigging checklist before every sail",
+              "author": "Tobiah Fenn",
+              "created_at": "2025-01-30T11:24:00Z"
+            },
+            {
+              "rev": 2,
+              "title": "Rigging checklist before every sail",
+              "author": "Tobiah Fenn",
+              "created_at": "2023-04-07T18:04:00Z"
+            },
+            {
+              "rev": 1,
+              "title": "Rigging checklist before every sail",
+              "author": "Signe Tallow",
+              "created_at": "2021-04-02T08:15:00Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "create a note; the slug comes from the title, a new tag is added",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes",
+        "headers": {
+          "accept": "application/json",
+          "x-api-key": "kwk_w_2b7e90d4c1f84a6e9d3058aa",
+          "content-type": "application/json"
+        },
+        "body": "{\"title\":\"Pontoon C electrics\",\"body\":\"The pillars on pontoon C are off from December to March while the cables are replaced.\\nBoats on C charge their batteries on the charging bench instead.\",\"tags\":[\"electrical\",\"dock\",\"Winter\"]}"
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "content-type": "application/json",
+          "location": "/api/notes/pontoon-c-electrics",
+          "etag": "{{pc1:\"[!#-~]+\"}}"
+        },
+        "json": {
+          "slug": "pontoon-c-electrics",
+          "title": "Pontoon C electrics",
+          "body": "The pillars on pontoon C are off from December to March while the cables are replaced.\nBoats on C charge their batteries on the charging bench instead.",
+          "tags": [
+            "dock",
+            "electrical",
+            "winter"
+          ],
+          "author": "Arno Brightwater",
+          "rev": 1,
+          "created_at": "{{pc_at:\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ}}",
+          "updated_at": {
+            "$eq": "pc_at"
+          }
+        }
+      }
+    },
+    {
+      "name": "the note page hears of the new note",
+      "stream": "next",
+      "from": "page",
+      "event": {
+        "event": "note.created",
+        "id": "{{ev2:\\d+}}",
+        "data": {
+          "slug": "pontoon-c-electrics",
+          "title": "Pontoon C electrics",
+          "rev": 1,
+          "etag": "${pc1}",
+          "updated_at": {
+            "$eq": "pc_at"
+          }
+        }
+      }
+    },
+    {
+      "name": "the club website too",
+      "stream": "next",
+      "from": "club",
+      "event": {
+        "event": "note.created",
+        "id": {
+          "$eq": "ev2"
+        },
+        "data": {
+          "slug": "pontoon-c-electrics",
+          "title": "Pontoon C electrics",
+          "rev": 1,
+          "etag": "${pc1}",
+          "updated_at": {
+            "$eq": "pc_at"
+          }
+        }
+      }
+    },
+    {
+      "name": "the same slug again: 409",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes",
+        "headers": {
+          "accept": "application/json",
+          "x-api-key": "kwk_w_2b7e90d4c1f84a6e9d3058aa",
+          "content-type": "application/json"
+        },
+        "body": "{\"title\":\"Pontoon C electrics\",\"body\":\"The pillars on pontoon C are off from December to March while the cables are replaced.\\nBoats on C charge their batteries on the charging bench instead.\",\"tags\":[\"electrical\",\"dock\",\"Winter\"]}"
+      },
+      "response": {
+        "status": 409,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "conflict",
+          "message": "A note with slug \"pontoon-c-electrics\" already exists"
+        }
+      }
+    },
+    {
+      "name": "no title: 422",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes",
+        "headers": {
+          "accept": "application/json",
+          "x-api-key": "kwk_w_2b7e90d4c1f84a6e9d3058aa",
+          "content-type": "application/json"
+        },
+        "body": "{\"title\":\" \",\"body\":\"x\"}"
+      },
+      "response": {
+        "status": 422,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "invalid",
+          "message": "title is required"
+        }
+      }
+    },
+    {
+      "name": "a bad slug: 422",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes",
+        "headers": {
+          "accept": "application/json",
+          "x-api-key": "kwk_w_2b7e90d4c1f84a6e9d3058aa",
+          "content-type": "application/json"
+        },
+        "body": "{\"title\":\"Bad\",\"slug\":\"Bad Slug\",\"body\":\"x\"}"
+      },
+      "response": {
+        "status": 422,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "invalid",
+          "message": "slug may only hold a-z, 0-9 and single dashes"
+        }
+      }
+    },
+    {
+      "name": "not JSON: 415",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes",
+        "headers": {
+          "accept": "application/json",
+          "x-api-key": "kwk_w_2b7e90d4c1f84a6e9d3058aa",
+          "content-type": "text/plain"
+        },
+        "body": "hello"
+      },
+      "response": {
+        "status": 415,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "unsupported_media_type",
+          "message": "Send JSON with Content-Type: application/json"
+        }
+      }
+    },
+    {
+      "name": "broken JSON: 400",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes",
+        "headers": {
+          "accept": "application/json",
+          "x-api-key": "kwk_w_2b7e90d4c1f84a6e9d3058aa",
+          "content-type": "application/json"
+        },
+        "body": "{\"title\":"
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "invalid_json",
+          "message": "The body is not a JSON object"
+        }
+      }
+    },
+    {
+      "name": "a read-only key cannot create",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes",
+        "headers": {
+          "accept": "application/json",
+          "x-api-key": "kwk_r_5c19e8f7a2d04b63b8e4f1d0",
+          "content-type": "application/json"
+        },
+        "body": "{\"title\":\"Nope\",\"body\":\"x\"}"
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "forbidden",
+          "message": "This API key can only read"
+        }
+      }
+    },
+    {
+      "name": "the note page is closed",
+      "stream": "close",
+      "from": "page"
+    },
+    {
+      "name": "office loads the galley rota",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes/galley-rota",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "etag": "{{gal1:\"[!#-~]+\"}}"
+        },
+        "json": {
+          "slug": "galley-rota",
+          "title": "Galley rota",
+          "body": "The clubhouse galley runs on a rota posted on the fridge.\n- Monday and Thursday: racing crews cook.\n- Saturday: the yard team.\n- Sunday: whoever signs up first.\nClean as you go; the last person out empties the bins and turns off the urn.",
+          "tags": [
+            "admin",
+            "galley"
+          ],
+          "author": "Maren Oakes",
+          "rev": 2,
+          "created_at": "2021-09-01T10:00:00Z",
+          "updated_at": "2026-11-20T18:05:00Z"
+        }
+      }
+    },
+    {
+      "name": "office saves it",
+      "request": {
+        "method": "PUT",
+        "path": "/api/notes/galley-rota",
+        "headers": {
+          "accept": "application/json",
+          "x-api-key": "kwk_w_2b7e90d4c1f84a6e9d3058aa",
+          "if-match": "${gal1}",
+          "content-type": "application/json"
+        },
+        "body": "{\"title\":\"Galley rota\",\"body\":\"The clubhouse galley runs on a rota posted on the fridge.\\n- Monday and Thursday: racing crews cook.\\n- Saturday: the yard team.\\n- Sunday: closed in December.\\nClean as you go; the last person out empties the bins and turns off the urn.\"}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "etag": "{{gal2:\"[!#-~]+\"}}"
+        },
+        "json": {
+          "slug": "galley-rota",
+          "title": "Galley rota",
+          "body": "The clubhouse galley runs on a rota posted on the fridge.\n- Monday and Thursday: racing crews cook.\n- Saturday: the yard team.\n- Sunday: closed in December.\nClean as you go; the last person out empties the bins and turns off the urn.",
+          "tags": [
+            "admin",
+            "galley"
+          ],
+          "author": "Arno Brightwater",
+          "rev": 3,
+          "created_at": "2021-09-01T10:00:00Z",
+          "updated_at": "{{gal_at:\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ}}"
+        }
+      }
+    },
+    {
+      "name": "the club website hears it",
+      "stream": "next",
+      "from": "club",
+      "event": {
+        "event": "note.updated",
+        "id": "{{ev3:\\d+}}",
+        "data": {
+          "slug": "galley-rota",
+          "title": "Galley rota",
+          "rev": 3,
+          "etag": "${gal2}",
+          "updated_at": {
+            "$eq": "gal_at"
+          }
+        }
+      }
+    },
+    {
+      "name": "delete with a stale If-Match: 412",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/notes/pontoon-c-electrics",
+        "headers": {
+          "accept": "application/json",
+          "x-api-key": "kwk_w_2b7e90d4c1f84a6e9d3058aa",
+          "if-match": "\"0000000000000000\""
+        }
+      },
+      "response": {
+        "status": 412,
+        "headers": {
+          "content-type": "application/json",
+          "etag": "${pc1}"
+        },
+        "json": {
+          "error": "precondition_failed",
+          "message": "The note changed since you loaded it (it is now revision 1)"
+        }
+      }
+    },
+    {
+      "name": "delete the new note",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/notes/pontoon-c-electrics",
+        "headers": {
+          "accept": "application/json",
+          "x-api-key": "kwk_w_2b7e90d4c1f84a6e9d3058aa",
+          "if-match": "${pc1}"
+        }
+      },
+      "response": {
+        "status": 204,
+        "headers": {},
+        "empty": true
+      }
+    },
+    {
+      "name": "the club website hears it",
+      "stream": "next",
+      "from": "club",
+      "event": {
+        "event": "note.deleted",
+        "id": "{{ev4:\\d+}}",
+        "data": {
+          "slug": "pontoon-c-electrics"
+        }
+      }
+    },
+    {
+      "name": "club website closes",
+      "stream": "close",
+      "from": "club"
+    },
+    {
+      "name": "the note page reconnects with Last-Event-ID",
+      "stream": "open",
+      "as": "late",
+      "request": {
+        "method": "GET",
+        "path": "/api/events",
+        "headers": {
+          "accept": "text/event-stream",
+          "last-event-id": "${ev2}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/event-stream"
+        }
+      }
+    },
+    {
+      "name": "it gets the change it missed",
+      "stream": "next",
+      "from": "late",
+      "event": {
+        "event": "note.updated",
+        "id": {
+          "$eq": "ev3"
+        },
+        "data": {
+          "slug": "galley-rota",
+          "title": "Galley rota",
+          "rev": 3,
+          "etag": "${gal2}",
+          "updated_at": {
+            "$eq": "gal_at"
+          }
+        }
+      }
+    },
+    {
+      "name": "and the delete it missed",
+      "stream": "next",
+      "from": "late",
+      "event": {
+        "event": "note.deleted",
+        "id": {
+          "$eq": "ev4"
+        },
+        "data": {
+          "slug": "pontoon-c-electrics"
+        }
+      }
+    },
+    {
+      "name": "reconnected page closes",
+      "stream": "close",
+      "from": "late"
+    },
+    {
+      "name": "the deleted note is gone",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes/pontoon-c-electrics",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 410,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "gone",
+          "message": "The note \"pontoon-c-electrics\" was deleted"
+        }
+      }
+    },
+    {
+      "name": "search no longer finds it",
+      "request": {
+        "method": "GET",
+        "path": "/api/search?q=pontoon",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "query": "pontoon",
+          "total": 4,
+          "results": [
+            {
+              "slug": "storm-moorings",
+              "title": "Storm moorings",
+              "snippet": "…boat again at high water. The yard team walks the <mark>pontoon</mark>s every three hours during a gale and writes down what they fix.",
+              "updated_at": "2026-10-28T19:00:00Z"
+            },
+            {
+              "slug": "mooring-lines-and-fenders",
+              "title": "Mooring lines and fenders",
+              "snippet": "…toe rail. Leave a little slack for the tide; the <mark>pontoon</mark>s float, the piles do not.",
+              "updated_at": "2025-11-12T15:00:00Z"
+            },
+            {
+              "slug": "waste-and-bilge-water",
+              "title": "Waste and bilge water",
+              "snippet": "…blue ones. The pump-out station is on the end of <mark>pontoon</mark> B.",
+              "updated_at": "2025-09-09T09:00:00Z"
+            },
+            {
+              "slug": "shore-power",
+              "title": "Shore power hook-up",
+              "snippet": "Plug in at the boat first, then at the <mark>pontoon</mark> pillar. Unplug in the reverse order. Never run a lead through water…",
+              "updated_at": "2025-08-21T09:40:00Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the list shows the saved notes first",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes?limit=3",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "notes": [
+            {
+              "slug": "galley-rota",
+              "title": "Galley rota",
+              "tags": [
+                "admin",
+                "galley"
+              ],
+              "rev": 3,
+              "updated_at": "${gal_at}",
+              "excerpt": "The clubhouse galley runs on a rota posted on the fridge. Monday and Thursday: racing crews cook. Saturday: the yard team. Sunday: closed in…"
+            },
+            {
+              "slug": "rigging-checklist",
+              "title": "Rigging checklist before every sail",
+              "tags": [
+                "rigging",
+                "safety"
+              ],
+              "rev": 5,
+              "updated_at": "${rig_at}",
+              "excerpt": "Walk the boat bow to stern before casting off. Shrouds and stays: pins in, rings taped, no broken strands. Halyards free and not wrapped…"
+            },
+            {
+              "slug": "lost-and-found",
+              "title": "Lost and found",
+              "tags": [
+                "admin"
+              ],
+              "rev": 2,
+              "updated_at": "2026-11-30T17:05:00Z",
+              "excerpt": "Found something? Put it in the lost and found box in the harbour office. The box is emptied on the first of each month; unclaimed clothes go…"
+            }
+          ],
+          "next": "MjAyNi0xMS0zMFQxNzowNTowMFp8NDA"
+        }
+      }
+    },
+    {
+      "name": "no sitemap before the first nightly run",
+      "request": {
+        "method": "GET",
+        "path": "/sitemap.xml",
+        "headers": {}
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "text/html"
+        },
+        "html": [
+          "Page not found — Kelpwick Notes",
+          "[link rel=stylesheet href=/css/site.css]",
+          "[link rel=icon href=/favicon.svg]",
+          "[link rel=alternate href=/feed.xml]",
+          "[script src=/js/notes.js]",
+          "[a href=/]",
+          "[img src=/favicon.svg alt=]",
+          "Kelpwick Notes",
+          "[a href=/]",
+          "Notes",
+          "[a href=/search]",
+          "Search",
+          "[a href=/edit]",
+          "New note",
+          "[a href=/about]",
+          "About",
+          "Page not found",
+          "There is no page at this address. Notes moved here from the old wiki and blog; most old links are sent on automatically.",
+          "[form method=get action=/search]",
+          "[input type=search name=q]",
+          "[button type=submit]",
+          "Search",
+          "[a href=/]",
+          "Back to all notes",
+          "Kelpwick boatyard crew handbook &middot;",
+          "[a href=/feed.xml]",
+          "Atom feed &middot;",
+          "[a href=/about]",
+          "About this handbook"
+        ]
+      }
+    },
+    {
+      "name": "nightly job without the token",
+      "request": {
+        "method": "POST",
+        "path": "/internal/cron/nightly",
+        "headers": {}
+      },
+      "response": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "unauthorized",
+          "message": "Bad or missing cron token"
+        }
+      }
+    },
+    {
+      "name": "nightly job with a wrong token",
+      "request": {
+        "method": "POST",
+        "path": "/internal/cron/nightly",
+        "headers": {
+          "authorization": "Bearer nope"
+        }
+      },
+      "response": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "unauthorized",
+          "message": "Bad or missing cron token"
+        }
+      }
+    },
+    {
+      "name": "the scheduler only POSTs",
+      "request": {
+        "method": "GET",
+        "path": "/internal/cron/nightly",
+        "headers": {
+          "authorization": "Bearer test-only-cron-token-51e0b7a2c9d4"
+        }
+      },
+      "response": {
+        "status": 405,
+        "headers": {
+          "content-type": "application/json",
+          "allow": "POST"
+        },
+        "json": {
+          "error": "method_not_allowed",
+          "message": "GET is not allowed here"
+        }
+      }
+    },
+    {
+      "name": "nightly job: prunes revisions, purges old deletes, writes sitemap and feed",
+      "request": {
+        "method": "POST",
+        "path": "/internal/cron/nightly",
+        "headers": {
+          "authorization": "Bearer test-only-cron-token-51e0b7a2c9d4"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "ok": true,
+          "revisions_pruned": 2,
+          "notes_purged": 1,
+          "sitemap_urls": 42,
+          "feed_entries": 20,
+          "started_at": "{{:\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ}}",
+          "finished_at": "{{:\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ}}"
+        }
+      }
+    },
+    {
+      "name": "sitemap",
+      "request": {
+        "method": "GET",
+        "path": "/sitemap.xml",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/xml"
+        },
+        "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n  <url><loc>https://notes.kelpwick.example/</loc></url>\n  <url><loc>https://notes.kelpwick.example/about</loc></url>\n  <url><loc>https://notes.kelpwick.example/search</loc></url>\n  <url><loc>https://notes.kelpwick.example/notes/galley-rota</loc><lastmod>{{:\\d{4}-\\d\\d-\\d\\d}}</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/rigging-checklist</loc><lastmod>{{:\\d{4}-\\d\\d-\\d\\d}}</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/lost-and-found</loc><lastmod>2026-11-30</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/tide-and-current-tables</loc><lastmod>2026-11-29</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/crew-roster</loc><lastmod>2026-11-27</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/new-crew-checklist</loc><lastmod>2026-11-25</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/weather-go-no-go</loc><lastmod>2026-10-30</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/storm-moorings</loc><lastmod>2026-10-28</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/winter-haul-out</loc><lastmod>2026-10-25</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/bilge-pump-service</loc><lastmod>2026-09-14</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/fog-procedure</loc><lastmod>2026-09-02</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/battery-care</loc><lastmod>2026-08-30</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/reefing-the-mainsail</loc><lastmod>2026-07-19</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/engine-overheating</loc><lastmod>2026-07-01</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/tool-shed</loc><lastmod>2026-06-21</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/man-overboard-drill</loc><lastmod>2026-06-03</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/guest-sailors</loc><lastmod>2026-05-28</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/racing-nights</loc><lastmod>2026-05-07</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/first-aid-kits</loc><lastmod>2026-05-02</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/spring-launch</loc><lastmod>2026-04-11</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/lifejacket-inspection</loc><lastmod>2026-04-05</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/antifouling</loc><lastmod>2026-03-22</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/fuel-dock-rules</loc><lastmod>2026-03-08</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/yard-hours-and-access</loc><lastmod>2026-02-11</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/galley-gas</loc><lastmod>2026-02-02</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/impeller-change</loc><lastmod>2026-01-18</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/electronics-bench</loc><lastmod>2025-12-14</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/chart-room</loc><lastmod>2025-12-02</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/mooring-lines-and-fenders</loc><lastmod>2025-11-12</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/night-sailing-lights</loc><lastmod>2025-10-01</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/vhf-radio-procedure</loc><lastmod>2025-09-30</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/waste-and-bilge-water</loc><lastmod>2025-09-09</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/shore-power</loc><lastmod>2025-08-21</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/dinghy-park</loc><lastmod>2025-07-07</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/sail-locker</loc><lastmod>2025-06-14</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/outboard-start-up</loc><lastmod>2025-05-20</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/welcome-aboard</loc><lastmod>2025-04-02</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/knots-every-crew-member-knows</loc><lastmod>2025-03-03</lastmod></url>\n  <url><loc>https://notes.kelpwick.example/notes/distress-flares</loc><lastmod>2025-02-20</lastmod></url>\n</urlset>\n"
+      }
+    },
+    {
+      "name": "Atom feed",
+      "request": {
+        "method": "GET",
+        "path": "/feed.xml",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/xml"
+        },
+        "text": "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\">\n  <title>Kelpwick Notes</title>\n  <link href=\"https://notes.kelpwick.example/\"/>\n  <id>https://notes.kelpwick.example/</id>\n  <updated>${gal_at}</updated>\n  <entry>\n    <title>Galley rota</title>\n    <link href=\"https://notes.kelpwick.example/notes/galley-rota\"/>\n    <id>https://notes.kelpwick.example/notes/galley-rota</id>\n    <updated>${gal_at}</updated>\n    <author><name>Arno Brightwater</name></author>\n    <summary>The clubhouse galley runs on a rota posted on the fridge. Monday and Thursday: racing crews cook. Saturday: the yard team. Sunday: closed in…</summary>\n  </entry>\n  <entry>\n    <title>Rigging checklist before every sail</title>\n    <link href=\"https://notes.kelpwick.example/notes/rigging-checklist\"/>\n    <id>https://notes.kelpwick.example/notes/rigging-checklist</id>\n    <updated>${rig_at}</updated>\n    <author><name>Petra Quayle</name></author>\n    <summary>Walk the boat bow to stern before casting off. Shrouds and stays: pins in, rings taped, no broken strands. Halyards free and not wrapped…</summary>\n  </entry>\n  <entry>\n    <title>Lost and found</title>\n    <link href=\"https://notes.kelpwick.example/notes/lost-and-found\"/>\n    <id>https://notes.kelpwick.example/notes/lost-and-found</id>\n    <updated>2026-11-30T17:05:00Z</updated>\n    <author><name>Arno Brightwater</name></author>\n    <summary>Found something? Put it in the lost and found box in the harbour office. The box is emptied on the first of each month; unclaimed clothes go…</summary>\n  </entry>\n  <entry>\n    <title>Tide and current tables</title>\n    <link href=\"https://notes.kelpwick.example/notes/tide-and-current-tables\"/>\n    <id>https://notes.kelpwick.example/notes/tide-and-current-tables</id>\n    <updated>2026-11-29T06:30:00Z</updated>\n    <author><name>Arno Brightwater</name></author>\n    <summary>The harbour office prints the month of tides on the first of the month and pins it by the chart table. The bar at the river mouth has 0.9 m…</summary>\n  </entry>\n  <entry>\n    <title>Crew roster and swaps</title>\n    <link href=\"https://notes.kelpwick.example/notes/crew-roster\"/>\n    <id>https://notes.kelpwick.example/notes/crew-roster</id>\n    <updated>2026-11-27T12:40:00Z</updated>\n    <author><name>Arno Brightwater</name></author>\n    <summary>The roster for each month is posted by the 25th of the month before. Swaps are fine; write both names on the roster and tell the skipper.…</summary>\n  </entry>\n  <entry>\n    <title>New crew checklist</title>\n    <link href=\"https://notes.kelpwick.example/notes/new-crew-checklist\"/>\n    <id>https://notes.kelpwick.example/notes/new-crew-checklist</id>\n    <updated>2026-11-25T09:30:00Z</updated>\n    <author><name>Petra Quayle</name></author>\n    <summary>In your first month: Get a gate code and a locker from the harbour office. Read the safety notes and sign the safety sheet. Sail with three…</summary>\n  </entry>\n  <entry>\n    <title>Weather: go or no-go</title>\n    <link href=\"https://notes.kelpwick.example/notes/weather-go-no-go\"/>\n    <id>https://notes.kelpwick.example/notes/weather-go-no-go</id>\n    <updated>2026-10-30T07:10:00Z</updated>\n    <author><name>Signe Tallow</name></author>\n    <summary>The skipper decides, but these are the yard limits for club boats: Mean wind over 20 knots or gusts over 28: no sailing. Visibility under 1…</summary>\n  </entry>\n  <entry>\n    <title>Storm moorings</title>\n    <link href=\"https://notes.kelpwick.example/notes/storm-moorings\"/>\n    <id>https://notes.kelpwick.example/notes/storm-moorings</id>\n    <updated>2026-10-28T19:00:00Z</updated>\n    <author><name>Petra Quayle</name></author>\n    <summary>Gale forecast: double every line, add extra springs, take headsails and biminis off. Check the boat again at high water. The yard team walks…</summary>\n  </entry>\n  <entry>\n    <title>Winter haul-out</title>\n    <link href=\"https://notes.kelpwick.example/notes/winter-haul-out\"/>\n    <id>https://notes.kelpwick.example/notes/winter-haul-out</id>\n    <updated>2026-10-25T16:30:00Z</updated>\n    <author><name>Petra Quayle</name></author>\n    <summary>Haul-out weekend is the last weekend of October. Each boat: sails off and dry, battery out, water tanks drained, engine winterised. The…</summary>\n  </entry>\n  <entry>\n    <title>Bilge pump service</title>\n    <link href=\"https://notes.kelpwick.example/notes/bilge-pump-service\"/>\n    <id>https://notes.kelpwick.example/notes/bilge-pump-service</id>\n    <updated>2026-09-14T13:10:00Z</updated>\n    <author><name>Tobiah Fenn</name></author>\n    <summary>Every boat has an electric bilge pump with a float switch and a manual pump by the helm. Once a month: lift the float switch by hand and…</summary>\n  </entry>\n  <entry>\n    <title>Sailing in fog</title>\n    <link href=\"https://notes.kelpwick.example/notes/fog-procedure\"/>\n    <id>https://notes.kelpwick.example/notes/fog-procedure</id>\n    <updated>2026-09-02T07:30:00Z</updated>\n    <author><name>Signe Tallow</name></author>\n    <summary>If fog comes down while you are out: slow down, lifejackets on, radar reflector up. Sound one long blast every two minutes under engine, one…</summary>\n  </entry>\n  <entry>\n    <title>Battery care</title>\n    <link href=\"https://notes.kelpwick.example/notes/battery-care\"/>\n    <id>https://notes.kelpwick.example/notes/battery-care</id>\n    <updated>2026-08-30T15:15:00Z</updated>\n    <author><name>Tobiah Fenn</name></author>\n    <summary>House and engine batteries are separate; the selector stays on BOTH only to start the engine. Keep them above 12.2 V. Charge on shore power…</summary>\n  </entry>\n  <entry>\n    <title>Reefing the mainsail</title>\n    <link href=\"https://notes.kelpwick.example/notes/reefing-the-mainsail\"/>\n    <id>https://notes.kelpwick.example/notes/reefing-the-mainsail</id>\n    <updated>2026-07-19T12:30:00Z</updated>\n    <author><name>Signe Tallow</name></author>\n    <summary>Reef early: if you are wondering whether to reef, reef. Head up, ease the main sheet and the vang, lower the halyard to the reef mark. Hook…</summary>\n  </entry>\n  <entry>\n    <title>When the engine overheats</title>\n    <link href=\"https://notes.kelpwick.example/notes/engine-overheating\"/>\n    <id>https://notes.kelpwick.example/notes/engine-overheating</id>\n    <updated>2026-07-01T10:30:00Z</updated>\n    <author><name>Tobiah Fenn</name></author>\n    <summary>Alarm or no cooling water from the exhaust: throttle back and stop the engine as soon as it is safe. Sail if you can; anchor if you must.…</summary>\n  </entry>\n  <entry>\n    <title>The tool shed</title>\n    <link href=\"https://notes.kelpwick.example/notes/tool-shed\"/>\n    <id>https://notes.kelpwick.example/notes/tool-shed</id>\n    <updated>2026-06-21T17:20:00Z</updated>\n    <author><name>Petra Quayle</name></author>\n    <summary>Tools are signed out in the book on the shed door and back the same day. Power tools only with the yard team present. Broken tool: tag it…</summary>\n  </entry>\n  <entry>\n    <title>Man overboard drill</title>\n    <link href=\"https://notes.kelpwick.example/notes/man-overboard-drill\"/>\n    <id>https://notes.kelpwick.example/notes/man-overboard-drill</id>\n    <updated>2026-06-03T19:45:00Z</updated>\n    <author><name>Signe Tallow</name></author>\n    <summary>Shout MAN OVERBOARD and point. Keep pointing until the person is back aboard. Throw the horseshoe buoy and danbuoy at once. Press MOB on the…</summary>\n  </entry>\n  <entry>\n    <title>Taking guests out</title>\n    <link href=\"https://notes.kelpwick.example/notes/guest-sailors\"/>\n    <id>https://notes.kelpwick.example/notes/guest-sailors</id>\n    <updated>2026-05-28T09:20:00Z</updated>\n    <author><name>Arno Brightwater</name></author>\n    <summary>Guests sign the guest book in the harbour office before they go aboard. Every guest wears a lifejacket on deck, whatever their experience.…</summary>\n  </entry>\n  <entry>\n    <title>Thursday racing nights</title>\n    <link href=\"https://notes.kelpwick.example/notes/racing-nights\"/>\n    <id>https://notes.kelpwick.example/notes/racing-nights</id>\n    <updated>2026-05-07T20:30:00Z</updated>\n    <author><name>Arno Brightwater</name></author>\n    <summary>From May to September, first gun at 18:30. Course cards are in the clubhouse; the race officer picks one by 18:00. New crew are welcome;…</summary>\n  </entry>\n  <entry>\n    <title>First aid kits: where and what</title>\n    <link href=\"https://notes.kelpwick.example/notes/first-aid-kits\"/>\n    <id>https://notes.kelpwick.example/notes/first-aid-kits</id>\n    <updated>2026-05-02T12:00:00Z</updated>\n    <author><name>Signe Tallow</name></author>\n    <summary>Each boat has a kit in the locker under the companionway steps. The big kit and the defibrillator are in the harbour office, next to the…</summary>\n  </entry>\n  <entry>\n    <title>Spring launch day</title>\n    <link href=\"https://notes.kelpwick.example/notes/spring-launch\"/>\n    <id>https://notes.kelpwick.example/notes/spring-launch</id>\n    <updated>2026-04-11T17:00:00Z</updated>\n    <author><name>Petra Quayle</name></author>\n    <summary>Launch day is the second Saturday of April. Before the lift: antifouling done, anodes new, seacocks closed and greased. After the lift: open…</summary>\n  </entry>\n</feed>\n"
+      }
+    },
+    {
+      "name": "a note deleted 30+ days ago is purged for good",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes/old-mooring-fees",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "not_found",
+          "message": "No note with slug \"old-mooring-fees\""
+        }
+      }
+    },
+    {
+      "name": "only the newest 10 revisions are kept",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes/tide-and-current-tables/revisions",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "slug": "tide-and-current-tables",
+          "current": 13,
+          "revisions": [
+            {
+              "rev": 12,
+              "title": "Tide and current tables",
+              "author": "Tobiah Fenn",
+              "created_at": "2026-10-14T21:03:00Z"
+            },
+            {
+              "rev": 11,
+              "title": "Tide and current tables",
+              "author": "Signe Tallow",
+              "created_at": "2026-03-01T16:37:00Z"
+            },
+            {
+              "rev": 10,
+              "title": "Tide and current tables",
+              "author": "Arno Brightwater",
+              "created_at": "2025-10-13T11:16:00Z"
+            },
+            {
+              "rev": 9,
+              "title": "Tide and current tables",
+              "author": "Petra Quayle",
+              "created_at": "2025-05-04T11:45:00Z"
+            },
+            {
+              "rev": 8,
+              "title": "Tide and current tables",
+              "author": "Petra Quayle",
+              "created_at": "2024-10-09T03:35:00Z"
+            },
+            {
+              "rev": 7,
+              "title": "Tide and current tables",
+              "author": "Petra Quayle",
+              "created_at": "2024-04-09T23:48:00Z"
+            },
+            {
+              "rev": 6,
+              "title": "Tide and current tables",
+              "author": "Tobiah Fenn",
+              "created_at": "2023-08-27T03:37:00Z"
+            },
+            {
+              "rev": 5,
+              "title": "Tide and current tables",
+              "author": "Arno Brightwater",
+              "created_at": "2023-04-25T10:07:00Z"
+            },
+            {
+              "rev": 4,
+              "title": "Tide and current tables",
+              "author": "Arno Brightwater",
+              "created_at": "2023-01-07T14:07:00Z"
+            },
+            {
+              "rev": 3,
+              "title": "Tide and current tables",
+              "author": "Arno Brightwater",
+              "created_at": "2022-07-29T18:04:00Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "wrong method on an API address",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/search",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 405,
+        "headers": {
+          "content-type": "application/json",
+          "allow": "GET"
+        },
+        "json": {
+          "error": "method_not_allowed",
+          "message": "DELETE is not allowed here"
+        }
+      }
+    },
+    {
+      "name": "unknown API address",
+      "request": {
+        "method": "GET",
+        "path": "/api/nothing-here",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "error": "not_found",
+          "message": "No such API address"
+        }
+      }
+    }
+  ]
+}

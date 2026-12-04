@@ -1,0 +1,2177 @@
+{
+  "site": "shop",
+  "original": {
+    "database": "{tmp}/shop.db",
+    "copy": {
+      "db/uploads": "{tmp}/uploads"
+    },
+    "env": {
+      "NODE_ENV": "production",
+      "DATABASE_URL": "file:{tmp}/shop.db",
+      "JWT_SECRET": "test-only-jwt-secret-4f1c9e27b6d84a03",
+      "JWT_EXPIRES_IN": "7d",
+      "UPLOAD_DIR": "{tmp}/uploads"
+    },
+    "ready": "/api/health"
+  },
+  "steps": [
+    {
+      "name": "home page is the app shell",
+      "request": {
+        "method": "GET",
+        "path": "/",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=UTF-8",
+          "cache-control": "no-cache"
+        },
+        "sha256": "4b89ca384e2a9420f7be1f8cdbaea8c14c5353b32557461399f4872677da25cd"
+      }
+    },
+    {
+      "name": "hashed script is served unchanged and cached for a year",
+      "request": {
+        "method": "GET",
+        "path": "/assets/index-WiyOdMyx.js",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/javascript; charset=UTF-8",
+          "cache-control": "public, max-age=31536000, immutable"
+        },
+        "sha256": "5a2c8e74ccb1045699040bedb902ef07011505e6b990d6474378047e0b84a2aa"
+      }
+    },
+    {
+      "name": "hashed stylesheet",
+      "request": {
+        "method": "GET",
+        "path": "/assets/index-sBpUQNoZ.css",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/css; charset=UTF-8",
+          "cache-control": "public, max-age=31536000, immutable"
+        },
+        "sha256": "b01a5440da19efaf6636cbaaea00d761dabd6d51f01c512743b1e213bd19ad0a"
+      }
+    },
+    {
+      "name": "lazy account chunk",
+      "request": {
+        "method": "GET",
+        "path": "/assets/account-SbbNqHb7.js",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/javascript; charset=UTF-8",
+          "cache-control": "public, max-age=31536000, immutable"
+        },
+        "sha256": "49b6cda876fb136d2c7d875c603aa94916183ad7b8f21ebade1ea720899c2f17"
+      }
+    },
+    {
+      "name": "robots.txt",
+      "request": {
+        "method": "GET",
+        "path": "/robots.txt",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/plain; charset=UTF-8"
+        },
+        "text": "User-agent: *\nDisallow: /account\nDisallow: /checkout\nDisallow: /admin\n"
+      }
+    },
+    {
+      "name": "deep link to a product serves the app shell",
+      "request": {
+        "method": "GET",
+        "path": "/products/misty-ridge-sencha",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=UTF-8",
+          "cache-control": "no-cache"
+        },
+        "sha256": "4b89ca384e2a9420f7be1f8cdbaea8c14c5353b32557461399f4872677da25cd"
+      }
+    },
+    {
+      "name": "deep link to a nested account route serves the app shell",
+      "request": {
+        "method": "GET",
+        "path": "/account/orders/3?placed=1",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=UTF-8"
+        },
+        "sha256": "4b89ca384e2a9420f7be1f8cdbaea8c14c5353b32557461399f4872677da25cd"
+      }
+    },
+    {
+      "name": "unknown address also serves the app shell (the app shows its own not-found page)",
+      "request": {
+        "method": "GET",
+        "path": "/no/such/page",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=UTF-8"
+        },
+        "sha256": "4b89ca384e2a9420f7be1f8cdbaea8c14c5353b32557461399f4872677da25cd"
+      }
+    },
+    {
+      "name": "health check",
+      "request": {
+        "method": "GET",
+        "path": "/api/health",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "name": "categories with product counts",
+      "request": {
+        "method": "GET",
+        "path": "/api/categories",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": [
+          {
+            "id": 1,
+            "slug": "green-tea",
+            "name": "Green tea",
+            "product_count": 10
+          },
+          {
+            "id": 2,
+            "slug": "black-tea",
+            "name": "Black tea",
+            "product_count": 10
+          },
+          {
+            "id": 3,
+            "slug": "oolong",
+            "name": "Oolong",
+            "product_count": 9
+          },
+          {
+            "id": 4,
+            "slug": "herbal",
+            "name": "Herbal & rooibos",
+            "product_count": 10
+          },
+          {
+            "id": 5,
+            "slug": "teaware",
+            "name": "Teaware",
+            "product_count": 10
+          },
+          {
+            "id": 6,
+            "slug": "gift-sets",
+            "name": "Gift sets",
+            "product_count": 9
+          }
+        ]
+      }
+    },
+    {
+      "name": "first page of products, default size",
+      "request": {
+        "method": "GET",
+        "path": "/api/products",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "x-total-count": "58",
+          "link": "<${origin}/api/products?page=1&per_page=12>; rel=\"first\", <${origin}/api/products?page=2&per_page=12>; rel=\"next\", <${origin}/api/products?page=5&per_page=12>; rel=\"last\""
+        },
+        "json": [
+          {
+            "id": 60,
+            "slug": "tea-lover-gift-card-box",
+            "name": "Tea Lover Gift Card Box",
+            "category": {
+              "id": 6,
+              "slug": "gift-sets",
+              "name": "Gift sets"
+            },
+            "price_cents": 6095,
+            "currency": "CAD",
+            "stock": 52,
+            "image": "/uploads/2025/95d085ccc0737dd0.png",
+            "created_at": "2025-01-05T13:02:37.000Z"
+          },
+          {
+            "id": 59,
+            "slug": "cold-brew-bundle",
+            "name": "Cold Brew Bundle",
+            "category": {
+              "id": 6,
+              "slug": "gift-sets",
+              "name": "Gift sets"
+            },
+            "price_cents": 5395,
+            "currency": "CAD",
+            "stock": 17,
+            "image": "/uploads/2024/61d09792adc97803.png",
+            "created_at": "2024-12-28T10:48:22.000Z"
+          },
+          {
+            "id": 57,
+            "slug": "advent-calendar-of-teas",
+            "name": "Advent Calendar of Teas",
+            "category": {
+              "id": 6,
+              "slug": "gift-sets",
+              "name": "Gift sets"
+            },
+            "price_cents": 4495,
+            "currency": "CAD",
+            "stock": 14,
+            "image": "/uploads/2024/843806a0896cc97e.png",
+            "created_at": "2024-12-17T10:41:20.000Z"
+          },
+          {
+            "id": 56,
+            "slug": "gaiwan-oolong-pairing",
+            "name": "Gaiwan & Oolong Pairing",
+            "category": {
+              "id": 6,
+              "slug": "gift-sets",
+              "name": "Gift sets"
+            },
+            "price_cents": 4295,
+            "currency": "CAD",
+            "stock": 2,
+            "image": "/uploads/2024/ace62a3e9e9326ec.png",
+            "created_at": "2024-12-12T16:36:37.000Z"
+          },
+          {
+            "id": 55,
+            "slug": "matcha-starter-kit",
+            "name": "Matcha Starter Kit",
+            "category": {
+              "id": 6,
+              "slug": "gift-sets",
+              "name": "Gift sets"
+            },
+            "price_cents": 5795,
+            "currency": "CAD",
+            "stock": 30,
+            "image": "/uploads/2024/c4ce090499477387.png",
+            "created_at": "2024-12-03T17:50:51.000Z"
+          },
+          {
+            "id": 54,
+            "slug": "herbal-sleep-collection",
+            "name": "Herbal Sleep Collection",
+            "category": {
+              "id": 6,
+              "slug": "gift-sets",
+              "name": "Gift sets"
+            },
+            "price_cents": 5195,
+            "currency": "CAD",
+            "stock": 10,
+            "image": "/uploads/2024/43571fc4ae3c2744.png",
+            "created_at": "2024-11-27T18:28:12.000Z"
+          },
+          {
+            "id": 53,
+            "slug": "oolong-explorer-box",
+            "name": "Oolong Explorer Box",
+            "category": {
+              "id": 6,
+              "slug": "gift-sets",
+              "name": "Gift sets"
+            },
+            "price_cents": 4695,
+            "currency": "CAD",
+            "stock": 18,
+            "image": "/uploads/2024/21dfebac862e0843.png",
+            "created_at": "2024-11-23T12:43:42.000Z"
+          },
+          {
+            "id": 52,
+            "slug": "black-tea-classics-trio",
+            "name": "Black Tea Classics Trio",
+            "category": {
+              "id": 6,
+              "slug": "gift-sets",
+              "name": "Gift sets"
+            },
+            "price_cents": 4495,
+            "currency": "CAD",
+            "stock": 0,
+            "image": "/uploads/2024/09190aad26ac30cf.png",
+            "created_at": "2024-11-17T15:31:01.000Z"
+          },
+          {
+            "id": 51,
+            "slug": "green-tea-discovery-set",
+            "name": "Green Tea Discovery Set",
+            "category": {
+              "id": 6,
+              "slug": "gift-sets",
+              "name": "Gift sets"
+            },
+            "price_cents": 3495,
+            "currency": "CAD",
+            "stock": 33,
+            "image": "/uploads/2024/22f0c4bfde86b633.png",
+            "created_at": "2024-11-12T09:17:57.000Z"
+          },
+          {
+            "id": 50,
+            "slug": "yixing-clay-pot-150-ml",
+            "name": "Yixing Clay Pot 150 ml",
+            "category": {
+              "id": 5,
+              "slug": "teaware",
+              "name": "Teaware"
+            },
+            "price_cents": 4495,
+            "currency": "CAD",
+            "stock": 5,
+            "image": "/uploads/2024/6364546ec6178061.png",
+            "created_at": "2024-11-07T10:38:41.000Z"
+          },
+          {
+            "id": 49,
+            "slug": "cedar-tea-tray",
+            "name": "Cedar Tea Tray",
+            "category": {
+              "id": 5,
+              "slug": "teaware",
+              "name": "Teaware"
+            },
+            "price_cents": 8495,
+            "currency": "CAD",
+            "stock": 2,
+            "image": "/uploads/2024/5705f770acc15659.png",
+            "created_at": "2024-10-29T10:16:00.000Z"
+          },
+          {
+            "id": 48,
+            "slug": "tea-tin-100-g-matte-black",
+            "name": "Tea Tin 100 g Matte Black",
+            "category": {
+              "id": 5,
+              "slug": "teaware",
+              "name": "Teaware"
+            },
+            "price_cents": 4895,
+            "currency": "CAD",
+            "stock": 18,
+            "image": "/uploads/2024/2b82458a998cbd57.png",
+            "created_at": "2024-10-26T09:05:16.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "page 2 of 12 has first, prev, next and last links",
+      "request": {
+        "method": "GET",
+        "path": "/api/products?page=2&per_page=12",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "x-total-count": "58",
+          "link": "<${origin}/api/products?page=1&per_page=12>; rel=\"first\", <${origin}/api/products?page=1&per_page=12>; rel=\"prev\", <${origin}/api/products?page=3&per_page=12>; rel=\"next\", <${origin}/api/products?page=5&per_page=12>; rel=\"last\""
+        },
+        "json": [
+          {
+            "id": 47,
+            "slug": "stainless-infuser-basket",
+            "name": "Stainless Infuser Basket",
+            "category": {
+              "id": 5,
+              "slug": "teaware",
+              "name": "Teaware"
+            },
+            "price_cents": 8695,
+            "currency": "CAD",
+            "stock": 26,
+            "image": "/uploads/2024/25c5c6045090a63b.png",
+            "created_at": "2024-10-20T12:49:14.000Z"
+          },
+          {
+            "id": 46,
+            "slug": "double-walled-glass-cup",
+            "name": "Double-Walled Glass Cup",
+            "category": {
+              "id": 5,
+              "slug": "teaware",
+              "name": "Teaware"
+            },
+            "price_cents": 10695,
+            "currency": "CAD",
+            "stock": 12,
+            "image": "/uploads/2024/8d23051a0b52ee2e.png",
+            "created_at": "2024-10-12T18:03:25.000Z"
+          },
+          {
+            "id": 45,
+            "slug": "stoneware-mug-ash-glaze",
+            "name": "Stoneware Mug Ash Glaze",
+            "category": {
+              "id": 5,
+              "slug": "teaware",
+              "name": "Teaware"
+            },
+            "price_cents": 3195,
+            "currency": "CAD",
+            "stock": 42,
+            "image": "/uploads/2024/27ca551b46f03904.png",
+            "created_at": "2024-10-05T17:04:33.000Z"
+          },
+          {
+            "id": 44,
+            "slug": "bamboo-matcha-whisk",
+            "name": "Bamboo Matcha Whisk",
+            "category": {
+              "id": 5,
+              "slug": "teaware",
+              "name": "Teaware"
+            },
+            "price_cents": 2395,
+            "currency": "CAD",
+            "stock": 37,
+            "image": "/uploads/2024/ff6e89e222ad0544.png",
+            "created_at": "2024-09-28T17:52:46.000Z"
+          },
+          {
+            "id": 43,
+            "slug": "porcelain-gaiwan",
+            "name": "Porcelain Gaiwan",
+            "category": {
+              "id": 5,
+              "slug": "teaware",
+              "name": "Teaware"
+            },
+            "price_cents": 2095,
+            "currency": "CAD",
+            "stock": 7,
+            "image": "/uploads/2024/8678cccefa713cb5.png",
+            "created_at": "2024-09-22T15:33:39.000Z"
+          },
+          {
+            "id": 42,
+            "slug": "cast-iron-kettle-tetsubin",
+            "name": "Cast Iron Kettle Tetsubin",
+            "category": {
+              "id": 5,
+              "slug": "teaware",
+              "name": "Teaware"
+            },
+            "price_cents": 5195,
+            "currency": "CAD",
+            "stock": 2,
+            "image": "/uploads/2024/b416f9d829d1d66a.png",
+            "created_at": "2024-09-19T13:44:31.000Z"
+          },
+          {
+            "id": 41,
+            "slug": "glass-teapot-600-ml",
+            "name": "Glass Teapot 600 ml",
+            "category": {
+              "id": 5,
+              "slug": "teaware",
+              "name": "Teaware"
+            },
+            "price_cents": 4695,
+            "currency": "CAD",
+            "stock": 44,
+            "image": "/uploads/2024/63370f6e12f37fe6.png",
+            "created_at": "2024-09-12T11:18:06.000Z"
+          },
+          {
+            "id": 40,
+            "slug": "honeybush-sunset",
+            "name": "Honeybush Sunset",
+            "category": {
+              "id": 4,
+              "slug": "herbal",
+              "name": "Herbal & rooibos"
+            },
+            "price_cents": 1945,
+            "currency": "CAD",
+            "stock": 8,
+            "image": "/uploads/2024/87ea5a8c5377ef9a.png",
+            "created_at": "2024-09-08T17:29:20.000Z"
+          },
+          {
+            "id": 39,
+            "slug": "rosehip-apple",
+            "name": "Rosehip & Apple",
+            "category": {
+              "id": 4,
+              "slug": "herbal",
+              "name": "Herbal & rooibos"
+            },
+            "price_cents": 1595,
+            "currency": "CAD",
+            "stock": 0,
+            "image": "/uploads/2024/be4d10b87fc82be4.png",
+            "created_at": "2024-08-29T13:04:58.000Z"
+          },
+          {
+            "id": 38,
+            "slug": "lavender-evening",
+            "name": "Lavender Evening",
+            "category": {
+              "id": 4,
+              "slug": "herbal",
+              "name": "Herbal & rooibos"
+            },
+            "price_cents": 1595,
+            "currency": "CAD",
+            "stock": 48,
+            "image": "/uploads/2024/d58c09e465655318.png",
+            "created_at": "2024-08-26T13:56:50.000Z"
+          },
+          {
+            "id": 37,
+            "slug": "hibiscus-berry-cooler",
+            "name": "Hibiscus Berry Cooler",
+            "category": {
+              "id": 4,
+              "slug": "herbal",
+              "name": "Herbal & rooibos"
+            },
+            "price_cents": 2095,
+            "currency": "CAD",
+            "stock": 53,
+            "image": "/uploads/2024/a822a4200c2b2a99.png",
+            "created_at": "2024-08-19T15:26:32.000Z"
+          },
+          {
+            "id": 36,
+            "slug": "ginger-turmeric-glow",
+            "name": "Ginger Turmeric Glow",
+            "category": {
+              "id": 4,
+              "slug": "herbal",
+              "name": "Herbal & rooibos"
+            },
+            "price_cents": 2095,
+            "currency": "CAD",
+            "stock": 29,
+            "image": "/uploads/2024/eb95800cbe0a216d.png",
+            "created_at": "2024-08-15T17:06:25.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "filter by category, sorted by price high to low; Link keeps the filter",
+      "request": {
+        "method": "GET",
+        "path": "/api/products?category=oolong&sort=-price&per_page=4&page=2",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "x-total-count": "9",
+          "link": "<${origin}/api/products?category=oolong&sort=-price&per_page=4&page=1>; rel=\"first\", <${origin}/api/products?category=oolong&sort=-price&per_page=4&page=1>; rel=\"prev\", <${origin}/api/products?category=oolong&sort=-price&per_page=4&page=3>; rel=\"next\", <${origin}/api/products?category=oolong&sort=-price&per_page=4&page=3>; rel=\"last\""
+        },
+        "json": [
+          {
+            "id": 28,
+            "slug": "four-seasons-spring",
+            "name": "Four Seasons Spring",
+            "category": {
+              "id": 3,
+              "slug": "oolong",
+              "name": "Oolong"
+            },
+            "price_cents": 1595,
+            "currency": "CAD",
+            "stock": 2,
+            "image": "/uploads/2024/afab5d031388bf54.png",
+            "created_at": "2024-06-25T16:36:25.000Z"
+          },
+          {
+            "id": 22,
+            "slug": "milk-oolong-jinxuan",
+            "name": "Milk Oolong Jinxuan",
+            "category": {
+              "id": 3,
+              "slug": "oolong",
+              "name": "Oolong"
+            },
+            "price_cents": 1395,
+            "currency": "CAD",
+            "stock": 52,
+            "image": "/uploads/2024/5efab26d4414d111.png",
+            "created_at": "2024-05-20T11:29:13.000Z"
+          },
+          {
+            "id": 27,
+            "slug": "charcoal-baked-shui-xian",
+            "name": "Charcoal Baked Shui Xian",
+            "category": {
+              "id": 3,
+              "slug": "oolong",
+              "name": "Oolong"
+            },
+            "price_cents": 995,
+            "currency": "CAD",
+            "stock": 24,
+            "image": "/uploads/2024/0e5f72f1106497e0.png",
+            "created_at": "2024-06-22T13:43:28.000Z"
+          },
+          {
+            "id": 21,
+            "slug": "iron-goddess-tieguanyin",
+            "name": "Iron Goddess Tieguanyin",
+            "category": {
+              "id": 3,
+              "slug": "oolong",
+              "name": "Oolong"
+            },
+            "price_cents": 945,
+            "currency": "CAD",
+            "stock": 2,
+            "image": "/uploads/2024/6396672d27d0a923.png",
+            "created_at": "2024-05-14T15:21:48.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "search by text",
+      "request": {
+        "method": "GET",
+        "path": "/api/products?q=earl%20grey",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "x-total-count": "1",
+          "link": "<${origin}/api/products?q=earl+grey&page=1&per_page=12>; rel=\"first\", <${origin}/api/products?q=earl+grey&page=1&per_page=12>; rel=\"last\""
+        },
+        "json": [
+          {
+            "id": 15,
+            "slug": "bergamot-earl-grey",
+            "name": "Bergamot Earl Grey",
+            "category": {
+              "id": 2,
+              "slug": "black-tea",
+              "name": "Black tea"
+            },
+            "price_cents": 1395,
+            "currency": "CAD",
+            "stock": 48,
+            "image": "/uploads/2024/f31a59a2b00805ed.png",
+            "created_at": "2024-04-11T12:22:42.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "page past the end is an empty list, not an error",
+      "request": {
+        "method": "GET",
+        "path": "/api/products?page=99&per_page=12",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "x-total-count": "58",
+          "link": "<${origin}/api/products?page=1&per_page=12>; rel=\"first\", <${origin}/api/products?page=5&per_page=12>; rel=\"prev\", <${origin}/api/products?page=5&per_page=12>; rel=\"last\""
+        },
+        "json": []
+      }
+    },
+    {
+      "name": "page=0 is refused",
+      "request": {
+        "method": "GET",
+        "path": "/api/products?page=0",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "invalid_pagination",
+            "message": "page must be a positive integer and per_page between 1 and 48"
+          }
+        }
+      }
+    },
+    {
+      "name": "per_page above 48 is refused",
+      "request": {
+        "method": "GET",
+        "path": "/api/products?per_page=100",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "invalid_pagination",
+            "message": "page must be a positive integer and per_page between 1 and 48"
+          }
+        }
+      }
+    },
+    {
+      "name": "product detail by slug",
+      "request": {
+        "method": "GET",
+        "path": "/api/products/misty-ridge-sencha",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "id": 1,
+          "slug": "misty-ridge-sencha",
+          "name": "Misty Ridge Sencha",
+          "category": {
+            "id": 1,
+            "slug": "green-tea",
+            "name": "Green tea"
+          },
+          "price_cents": 1245,
+          "currency": "CAD",
+          "stock": 5,
+          "image": "/uploads/2024/c5704c6bf306f6b6.png",
+          "created_at": "2024-01-15T16:00:24.000Z",
+          "description": "Misty Ridge Sencha. Pan-fired leaves with a chestnut note. Packed in a resealable 50 g pouch.",
+          "images": [
+            {
+              "id": 1,
+              "url": "/uploads/2024/c5704c6bf306f6b6.png",
+              "alt": "Misty Ridge Sencha"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "an inactive product is not found",
+      "request": {
+        "method": "GET",
+        "path": "/api/products/osmanthus-oolong",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "not_found",
+            "message": "Product not found"
+          }
+        }
+      }
+    },
+    {
+      "name": "unknown product",
+      "request": {
+        "method": "GET",
+        "path": "/api/products/no-such-tea",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "not_found",
+            "message": "Product not found"
+          }
+        }
+      }
+    },
+    {
+      "name": "unknown API address is a JSON 404, not the app shell",
+      "request": {
+        "method": "GET",
+        "path": "/api/nothing-here",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "not_found",
+            "message": "Cannot GET /api/nothing-here"
+          }
+        }
+      }
+    },
+    {
+      "name": "an existing upload is served from /uploads/<year>/<name>",
+      "request": {
+        "method": "GET",
+        "path": "/uploads/2025/19cc64f8291a64e8.png",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "image/png",
+          "cache-control": "public, max-age=86400"
+        },
+        "sha256": "e356867ae955d479c1ea76afc1491e8be753cda305df4f006cf7458de0ed35dc"
+      }
+    },
+    {
+      "name": "a missing upload is 404",
+      "request": {
+        "method": "GET",
+        "path": "/uploads/2025/0000000000000000.png",
+        "headers": {}
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "text/plain; charset=utf-8"
+        },
+        "text": "Not Found"
+      }
+    },
+    {
+      "name": "wrong password",
+      "request": {
+        "method": "POST",
+        "path": "/api/auth/login",
+        "headers": {
+          "accept": "application/json",
+          "content-type": "application/json"
+        },
+        "body": "{\"email\":\"mira.okafor@example.com\",\"password\":\"not-my-password\"}"
+      },
+      "response": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "www-authenticate": null
+        },
+        "json": {
+          "error": {
+            "code": "invalid_credentials",
+            "message": "Email or password is incorrect"
+          }
+        }
+      }
+    },
+    {
+      "name": "missing password",
+      "request": {
+        "method": "POST",
+        "path": "/api/auth/login",
+        "headers": {
+          "accept": "application/json",
+          "content-type": "application/json"
+        },
+        "body": "{\"email\":\"mira.okafor@example.com\"}"
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "bad_request",
+            "message": "email and password are required"
+          }
+        }
+      }
+    },
+    {
+      "name": "body that is not JSON",
+      "request": {
+        "method": "POST",
+        "path": "/api/auth/login",
+        "headers": {
+          "accept": "application/json",
+          "content-type": "application/json"
+        },
+        "body": "{\"email\": \"mira.okafor@example.com\","
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "invalid_json",
+            "message": "{{:Request body is not valid JSON: .+}}"
+          }
+        }
+      }
+    },
+    {
+      "name": "a closed account cannot sign in",
+      "request": {
+        "method": "POST",
+        "path": "/api/auth/login",
+        "headers": {
+          "accept": "application/json",
+          "content-type": "application/json"
+        },
+        "body": "{\"email\":\"old.account@example.com\",\"password\":\"closed-account-1\"}"
+      },
+      "response": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "invalid_credentials",
+            "message": "Email or password is incorrect"
+          }
+        }
+      }
+    },
+    {
+      "name": "sign in (existing $2b$ hash); email is case-insensitive",
+      "request": {
+        "method": "POST",
+        "path": "/api/auth/login",
+        "headers": {
+          "accept": "application/json",
+          "content-type": "application/json"
+        },
+        "body": "{\"email\":\"Mira.Okafor@example.com\",\"password\":\"steep-and-sip-42\"}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "token": "{{mira_token:[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+}}",
+          "user": {
+            "id": 3,
+            "email": "mira.okafor@example.com",
+            "name": "Mira Okafor",
+            "role": "customer",
+            "created_at": "2024-09-03T17:22:41.000Z"
+          }
+        }
+      }
+    },
+    {
+      "name": "who am I, without a token",
+      "request": {
+        "method": "GET",
+        "path": "/api/me",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "www-authenticate": "Bearer error=\"invalid_request\""
+        },
+        "json": {
+          "error": {
+            "code": "unauthorized",
+            "message": "Authentication required"
+          }
+        }
+      }
+    },
+    {
+      "name": "who am I",
+      "request": {
+        "method": "GET",
+        "path": "/api/me",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer ${mira_token}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "id": 3,
+          "email": "mira.okafor@example.com",
+          "name": "Mira Okafor",
+          "role": "customer",
+          "created_at": "2024-09-03T17:22:41.000Z"
+        }
+      }
+    },
+    {
+      "name": "a token with a forged signature",
+      "request": {
+        "method": "GET",
+        "path": "/api/me",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIyIiwiZW1haWwiOiJpbmVzLnZhcmdhQHF1aWxsbW9vci50ZXN0Iiwicm9sZSI6ImFkbWluIiwiaWF0IjoxNzM1Njg5NjAwLCJleHAiOjIwNTEyMjI0MDB9.k0iPDQt7RsjXIhcG01B2dnsNQlc4VFcbu8eb_4SAAAA"
+        }
+      },
+      "response": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "www-authenticate": "Bearer error=\"invalid_token\""
+        },
+        "json": {
+          "error": {
+            "code": "invalid_token",
+            "message": "Invalid token signature"
+          }
+        }
+      }
+    },
+    {
+      "name": "an expired token",
+      "request": {
+        "method": "GET",
+        "path": "/api/me",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIzIiwiZW1haWwiOiJtaXJhLm9rYWZvckBleGFtcGxlLmNvbSIsInJvbGUiOiJjdXN0b21lciIsImlhdCI6MTczNTY4OTYwMCwiZXhwIjoxNzM2Mjk0NDAwfQ.06K6GyAQszLNCKSdJCcPw5RWO7nc94i2hyVec22C6rI"
+        }
+      },
+      "response": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "www-authenticate": "Bearer error=\"invalid_token\""
+        },
+        "json": {
+          "error": {
+            "code": "token_expired",
+            "message": "Token has expired"
+          }
+        }
+      }
+    },
+    {
+      "name": "a token issued before the move still works",
+      "request": {
+        "method": "GET",
+        "path": "/api/me",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIyIiwiZW1haWwiOiJpbmVzLnZhcmdhQHF1aWxsbW9vci50ZXN0Iiwicm9sZSI6ImFkbWluIiwiaWF0IjoxNzM1Njg5NjAwLCJleHAiOjIwNTEyMjI0MDB9.k0iPDQt7RsjXIhcG01B2dnsNQlc4VFcbu8eb_4S2W8I"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "id": 2,
+          "email": "ines.varga@quillmoor.test",
+          "name": "Ines Varga",
+          "role": "admin",
+          "created_at": "2024-06-12T08:30:00.000Z"
+        }
+      }
+    },
+    {
+      "name": "register with an email that exists",
+      "request": {
+        "method": "POST",
+        "path": "/api/auth/register",
+        "headers": {
+          "accept": "application/json",
+          "content-type": "application/json"
+        },
+        "body": "{\"email\":\"theo.lindqvist@example.com\",\"password\":\"whatever-long\",\"name\":\"Theo L\"}"
+      },
+      "response": {
+        "status": 409,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "email_taken",
+            "message": "An account with this email already exists"
+          }
+        }
+      }
+    },
+    {
+      "name": "register with a short password and no name",
+      "request": {
+        "method": "POST",
+        "path": "/api/auth/register",
+        "headers": {
+          "accept": "application/json",
+          "content-type": "application/json"
+        },
+        "body": "{\"email\":\"new.person@example.com\",\"password\":\"short\"}"
+      },
+      "response": {
+        "status": 422,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "validation_failed",
+            "message": "Some fields are not valid",
+            "details": [
+              {
+                "field": "password",
+                "message": "must be at least 8 characters"
+              },
+              {
+                "field": "name",
+                "message": "is required"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "register",
+      "request": {
+        "method": "POST",
+        "path": "/api/auth/register",
+        "headers": {
+          "accept": "application/json",
+          "content-type": "application/json"
+        },
+        "body": "{\"email\":\"New.Person@example.com\",\"password\":\"first-flush-2026\",\"name\":\"Nadia Person\"}"
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "token": "{{new_token:[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+}}",
+          "user": {
+            "id": {
+              "$capture": "new_user_id",
+              "type": "number"
+            },
+            "email": "new.person@example.com",
+            "name": "Nadia Person",
+            "role": "customer",
+            "created_at": "{{:\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z}}"
+          }
+        }
+      }
+    },
+    {
+      "name": "the new account signs in with its password",
+      "request": {
+        "method": "POST",
+        "path": "/api/auth/login",
+        "headers": {
+          "accept": "application/json",
+          "content-type": "application/json"
+        },
+        "body": "{\"email\":\"new.person@example.com\",\"password\":\"first-flush-2026\"}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "token": "{{:[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+}}",
+          "user": {
+            "id": {
+              "$eq": "new_user_id"
+            },
+            "email": "new.person@example.com",
+            "name": "Nadia Person",
+            "role": "customer",
+            "created_at": "{{:\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z}}"
+          }
+        }
+      }
+    },
+    {
+      "name": "the new account has no orders",
+      "request": {
+        "method": "GET",
+        "path": "/api/orders",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer ${new_token}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "x-total-count": "0",
+          "link": "<${origin}/api/orders?page=1&per_page=10>; rel=\"first\", <${origin}/api/orders?page=1&per_page=10>; rel=\"last\""
+        },
+        "json": []
+      }
+    },
+    {
+      "name": "my orders, 2 a page",
+      "request": {
+        "method": "GET",
+        "path": "/api/orders?per_page=2",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer ${mira_token}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "x-total-count": "4",
+          "link": "<${origin}/api/orders?per_page=2&page=1>; rel=\"first\", <${origin}/api/orders?per_page=2&page=2>; rel=\"next\", <${origin}/api/orders?per_page=2&page=2>; rel=\"last\""
+        },
+        "json": [
+          {
+            "id": 21,
+            "status": "shipped",
+            "items": [
+              {
+                "product_id": 35,
+                "slug": "peppermint-highland",
+                "name": "Peppermint Highland",
+                "quantity": 3,
+                "unit_price_cents": 2095
+              },
+              {
+                "product_id": 56,
+                "slug": "gaiwan-oolong-pairing",
+                "name": "Gaiwan & Oolong Pairing",
+                "quantity": 2,
+                "unit_price_cents": 4295
+              }
+            ],
+            "subtotal_cents": 14875,
+            "shipping_cents": 0,
+            "total_cents": 14875,
+            "currency": "CAD",
+            "shipping": {
+              "name": "Mira Okafor",
+              "line1": "153 Birch Road",
+              "city": "Riverbend",
+              "postal_code": "R2B 4K1",
+              "country": "CA"
+            },
+            "created_at": "2025-08-18T01:25:17.000Z"
+          },
+          {
+            "id": 3,
+            "status": "shipped",
+            "items": [
+              {
+                "product_id": 1,
+                "slug": "misty-ridge-sencha",
+                "name": "Misty Ridge Sencha",
+                "quantity": 1,
+                "unit_price_cents": 1245
+              }
+            ],
+            "subtotal_cents": 1245,
+            "shipping_cents": 800,
+            "total_cents": 2045,
+            "currency": "CAD",
+            "shipping": {
+              "name": "Mira Okafor",
+              "line1": "320 Orchard Avenue",
+              "city": "Riverbend",
+              "postal_code": "R2B 4K1",
+              "country": "CA"
+            },
+            "created_at": "2025-02-01T03:28:04.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "someone else's order is not found",
+      "request": {
+        "method": "GET",
+        "path": "/api/orders/4",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer ${mira_token}"
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "not_found",
+            "message": "Order not found"
+          }
+        }
+      }
+    },
+    {
+      "name": "order where the second line asks for more than is in stock",
+      "request": {
+        "method": "POST",
+        "path": "/api/orders",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer ${mira_token}",
+          "content-type": "application/json"
+        },
+        "body": "{\"items\":[{\"product_id\":2,\"quantity\":3},{\"product_id\":7,\"quantity\":5}],\"shipping\":{\"name\":\"Mira Okafor\",\"line1\":\"12 Birch Street\",\"city\":\"Riverbend\",\"postal_code\":\"R2B 4K1\",\"country\":\"CA\"}}"
+      },
+      "response": {
+        "status": 409,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "insufficient_stock",
+            "message": "Only 2 left of \"Ceremonial Matcha No. 3\""
+          }
+        }
+      }
+    },
+    {
+      "name": "the first line's stock did not change",
+      "request": {
+        "method": "GET",
+        "path": "/api/products/jade-cloud-dragonwell",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "id": 2,
+          "slug": "jade-cloud-dragonwell",
+          "name": "Jade Cloud Dragonwell",
+          "category": {
+            "id": 1,
+            "slug": "green-tea",
+            "name": "Green tea"
+          },
+          "price_cents": 1445,
+          "currency": "CAD",
+          "stock": 40,
+          "image": "/uploads/2024/99383f6a8c0d0741.png",
+          "created_at": "2024-01-23T15:57:35.000Z",
+          "description": "Jade Cloud Dragonwell. Pan-fired leaves with a chestnut note. Packed in a resealable 50 g pouch.",
+          "images": [
+            {
+              "id": 2,
+              "url": "/uploads/2024/99383f6a8c0d0741.png",
+              "alt": "Jade Cloud Dragonwell"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "order with a missing address and a country we do not ship to",
+      "request": {
+        "method": "POST",
+        "path": "/api/orders",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer ${mira_token}",
+          "content-type": "application/json"
+        },
+        "body": "{\"items\":[{\"product_id\":2,\"quantity\":1}],\"shipping\":{\"name\":\"Mira Okafor\",\"city\":\"Riverbend\",\"postal_code\":\"R2B 4K1\",\"country\":\"US\"}}"
+      },
+      "response": {
+        "status": 422,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "validation_failed",
+            "message": "Some fields are not valid",
+            "details": [
+              {
+                "field": "shipping.line1",
+                "message": "is required"
+              },
+              {
+                "field": "shipping.country",
+                "message": "we only ship within Canada (CA)"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "order without a token",
+      "request": {
+        "method": "POST",
+        "path": "/api/orders",
+        "headers": {
+          "accept": "application/json",
+          "content-type": "application/json"
+        },
+        "body": "{\"items\":[{\"product_id\":2,\"quantity\":1}]}"
+      },
+      "response": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "unauthorized",
+            "message": "Authentication required"
+          }
+        }
+      }
+    },
+    {
+      "name": "place an order",
+      "request": {
+        "method": "POST",
+        "path": "/api/orders",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer ${mira_token}",
+          "content-type": "application/json"
+        },
+        "body": "{\"items\":[{\"product_id\":2,\"quantity\":3},{\"product_id\":7,\"quantity\":2}],\"shipping\":{\"name\":\"Mira Okafor\",\"line1\":\"12 Birch Street\",\"city\":\"Riverbend\",\"postal_code\":\"r2b 4k1\",\"country\":\"CA\"}}"
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "location": "/api/orders/{{:\\d+}}"
+        },
+        "json": {
+          "id": {
+            "$capture": "order_id",
+            "type": "number"
+          },
+          "status": "placed",
+          "items": [
+            {
+              "product_id": 2,
+              "slug": "jade-cloud-dragonwell",
+              "name": "Jade Cloud Dragonwell",
+              "quantity": 3,
+              "unit_price_cents": 1445
+            },
+            {
+              "product_id": 7,
+              "slug": "ceremonial-matcha-no-3",
+              "name": "Ceremonial Matcha No. 3",
+              "quantity": 2,
+              "unit_price_cents": 945
+            }
+          ],
+          "subtotal_cents": 6225,
+          "shipping_cents": 800,
+          "total_cents": 7025,
+          "currency": "CAD",
+          "shipping": {
+            "name": "Mira Okafor",
+            "line1": "12 Birch Street",
+            "city": "Riverbend",
+            "postal_code": "R2B 4K1",
+            "country": "CA"
+          },
+          "created_at": "{{:\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z}}"
+        }
+      }
+    },
+    {
+      "name": "stock went down by what was ordered",
+      "request": {
+        "method": "GET",
+        "path": "/api/products/jade-cloud-dragonwell",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "id": 2,
+          "slug": "jade-cloud-dragonwell",
+          "name": "Jade Cloud Dragonwell",
+          "category": {
+            "id": 1,
+            "slug": "green-tea",
+            "name": "Green tea"
+          },
+          "price_cents": 1445,
+          "currency": "CAD",
+          "stock": 37,
+          "image": "/uploads/2024/99383f6a8c0d0741.png",
+          "created_at": "2024-01-23T15:57:35.000Z",
+          "description": "Jade Cloud Dragonwell. Pan-fired leaves with a chestnut note. Packed in a resealable 50 g pouch.",
+          "images": [
+            {
+              "id": 2,
+              "url": "/uploads/2024/99383f6a8c0d0741.png",
+              "alt": "Jade Cloud Dragonwell"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the last two are now sold out",
+      "request": {
+        "method": "GET",
+        "path": "/api/products/ceremonial-matcha-no-3",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "id": 7,
+          "slug": "ceremonial-matcha-no-3",
+          "name": "Ceremonial Matcha No. 3",
+          "category": {
+            "id": 1,
+            "slug": "green-tea",
+            "name": "Green tea"
+          },
+          "price_cents": 945,
+          "currency": "CAD",
+          "stock": 0,
+          "image": "/uploads/2024/7989e819b3f1551d.png",
+          "created_at": "2024-02-21T12:37:09.000Z",
+          "description": "Ceremonial Matcha No. 3. Shade-grown for a rich, savoury cup. Packed in a resealable 50 g pouch.",
+          "images": [
+            {
+              "id": 8,
+              "url": "/uploads/2024/7989e819b3f1551d.png",
+              "alt": "Ceremonial Matcha No. 3"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the new order, from its Location",
+      "request": {
+        "method": "GET",
+        "path": "/api/orders/${order_id}",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer ${mira_token}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "id": {
+            "$eq": "order_id"
+          },
+          "status": "placed",
+          "items": [
+            {
+              "product_id": 2,
+              "slug": "jade-cloud-dragonwell",
+              "name": "Jade Cloud Dragonwell",
+              "quantity": 3,
+              "unit_price_cents": 1445
+            },
+            {
+              "product_id": 7,
+              "slug": "ceremonial-matcha-no-3",
+              "name": "Ceremonial Matcha No. 3",
+              "quantity": 2,
+              "unit_price_cents": 945
+            }
+          ],
+          "subtotal_cents": 6225,
+          "shipping_cents": 800,
+          "total_cents": 7025,
+          "currency": "CAD",
+          "shipping": {
+            "name": "Mira Okafor",
+            "line1": "12 Birch Street",
+            "city": "Riverbend",
+            "postal_code": "R2B 4K1",
+            "country": "CA"
+          },
+          "created_at": "{{:\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z}}"
+        }
+      }
+    },
+    {
+      "name": "the new order is first in my list",
+      "request": {
+        "method": "GET",
+        "path": "/api/orders?per_page=2",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer ${mira_token}"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "x-total-count": "5",
+          "link": "<${origin}/api/orders?per_page=2&page=1>; rel=\"first\", <${origin}/api/orders?per_page=2&page=2>; rel=\"next\", <${origin}/api/orders?per_page=2&page=3>; rel=\"last\""
+        },
+        "json": [
+          {
+            "id": {
+              "$eq": "order_id"
+            },
+            "status": "placed",
+            "items": [
+              {
+                "product_id": 2,
+                "slug": "jade-cloud-dragonwell",
+                "name": "Jade Cloud Dragonwell",
+                "quantity": 3,
+                "unit_price_cents": 1445
+              },
+              {
+                "product_id": 7,
+                "slug": "ceremonial-matcha-no-3",
+                "name": "Ceremonial Matcha No. 3",
+                "quantity": 2,
+                "unit_price_cents": 945
+              }
+            ],
+            "subtotal_cents": 6225,
+            "shipping_cents": 800,
+            "total_cents": 7025,
+            "currency": "CAD",
+            "shipping": {
+              "name": "Mira Okafor",
+              "line1": "12 Birch Street",
+              "city": "Riverbend",
+              "postal_code": "R2B 4K1",
+              "country": "CA"
+            },
+            "created_at": "{{:\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z}}"
+          },
+          {
+            "id": 21,
+            "status": "shipped",
+            "items": [
+              {
+                "product_id": 35,
+                "slug": "peppermint-highland",
+                "name": "Peppermint Highland",
+                "quantity": 3,
+                "unit_price_cents": 2095
+              },
+              {
+                "product_id": 56,
+                "slug": "gaiwan-oolong-pairing",
+                "name": "Gaiwan & Oolong Pairing",
+                "quantity": 2,
+                "unit_price_cents": 4295
+              }
+            ],
+            "subtotal_cents": 14875,
+            "shipping_cents": 0,
+            "total_cents": 14875,
+            "currency": "CAD",
+            "shipping": {
+              "name": "Mira Okafor",
+              "line1": "153 Birch Road",
+              "city": "Riverbend",
+              "postal_code": "R2B 4K1",
+              "country": "CA"
+            },
+            "created_at": "2025-08-18T01:25:17.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a customer cannot add products",
+      "request": {
+        "method": "POST",
+        "path": "/api/products",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer ${mira_token}",
+          "content-type": "application/json"
+        },
+        "body": "{\"name\":\"Sneaky Tea\",\"category_id\":1,\"price_cents\":100}"
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "forbidden",
+            "message": "You do not have permission to do this"
+          }
+        }
+      }
+    },
+    {
+      "name": "staff sign in (old $2y$ hash from the PHP shop)",
+      "request": {
+        "method": "POST",
+        "path": "/api/auth/login",
+        "headers": {
+          "accept": "application/json",
+          "content-type": "application/json"
+        },
+        "body": "{\"email\":\"rowan.calder@quillmoor.test\",\"password\":\"kettle-on-at-dawn\"}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "token": "{{admin_token:[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+}}",
+          "user": {
+            "id": 1,
+            "email": "rowan.calder@quillmoor.test",
+            "name": "Rowan Calder",
+            "role": "admin",
+            "created_at": "2023-02-01T10:04:11.000Z"
+          }
+        }
+      }
+    },
+    {
+      "name": "a product whose slug exists",
+      "request": {
+        "method": "POST",
+        "path": "/api/products",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer ${admin_token}",
+          "content-type": "application/json"
+        },
+        "body": "{\"name\":\"Misty Ridge Sencha\",\"category_id\":1,\"price_cents\":1300,\"stock\":5}"
+      },
+      "response": {
+        "status": 409,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "slug_taken",
+            "message": "A product with slug \"misty-ridge-sencha\" already exists"
+          }
+        }
+      }
+    },
+    {
+      "name": "a product with a negative price and no such category",
+      "request": {
+        "method": "POST",
+        "path": "/api/products",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer ${admin_token}",
+          "content-type": "application/json"
+        },
+        "body": "{\"name\":\"Winter Spice\",\"category_id\":99,\"price_cents\":-5}"
+      },
+      "response": {
+        "status": 422,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "validation_failed",
+            "message": "Some fields are not valid",
+            "details": [
+              {
+                "field": "price_cents",
+                "message": "must be a positive whole number of cents"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "a product in a category that does not exist",
+      "request": {
+        "method": "POST",
+        "path": "/api/products",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer ${admin_token}",
+          "content-type": "application/json"
+        },
+        "body": "{\"name\":\"Winter Spice\",\"category_id\":99,\"price_cents\":1500}"
+      },
+      "response": {
+        "status": 422,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "validation_failed",
+            "message": "Some fields are not valid",
+            "details": [
+              {
+                "field": "category_id",
+                "message": "does not exist"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "add a product",
+      "request": {
+        "method": "POST",
+        "path": "/api/products",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer ${admin_token}",
+          "content-type": "application/json"
+        },
+        "body": "{\"name\":\"Winter Spice Rooibos\",\"category_id\":4,\"price_cents\":1550,\"stock\":30,\"description\":\"Rooibos with clove, orange peel and cinnamon.\"}"
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "location": "/api/products/winter-spice-rooibos"
+        },
+        "json": {
+          "id": {
+            "$capture": "product_id",
+            "type": "number"
+          },
+          "slug": "winter-spice-rooibos",
+          "name": "Winter Spice Rooibos",
+          "category": {
+            "id": 4,
+            "slug": "herbal",
+            "name": "Herbal & rooibos"
+          },
+          "price_cents": 1550,
+          "currency": "CAD",
+          "stock": 30,
+          "image": null,
+          "created_at": "{{:\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z}}",
+          "description": "Rooibos with clove, orange peel and cinnamon.",
+          "images": []
+        }
+      }
+    },
+    {
+      "name": "upload a photo of it (multipart)",
+      "request": {
+        "method": "POST",
+        "path": "/api/products/${product_id}/images",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer ${admin_token}",
+          "content-type": "multipart/form-data; boundary=----WebKitFormBoundaryq7Rk2mNcP0aXv3Lw"
+        },
+        "bodyBase64": "LS0tLS0tV2ViS2l0Rm9ybUJvdW5kYXJ5cTdSazJtTmNQMGFYdjNMdw0KQ29udGVudC1EaXNwb3NpdGlvbjogZm9ybS1kYXRhOyBuYW1lPSJhbHQiDQoNCkEgdGluIG9mIFdpbnRlciBTcGljZSBSb29pYm9zDQotLS0tLS1XZWJLaXRGb3JtQm91bmRhcnlxN1JrMm1OY1AwYVh2M0x3DQpDb250ZW50LURpc3Bvc2l0aW9uOiBmb3JtLWRhdGE7IG5hbWU9ImltYWdlIjsgZmlsZW5hbWU9IndpbnRlci1zcGljZS5wbmciDQpDb250ZW50LVR5cGU6IGltYWdlL3BuZw0KDQqJUE5HDQoaCgAAAA1JSERSAAAACAAAAAgIAgAAAEttKdwAAAAbSURBVHicY7i0peLegRZMkgGr6KUtFQyDUgcAqkWEAXZKvmcAAAAASUVORK5CYIINCi0tLS0tLVdlYktpdEZvcm1Cb3VuZGFyeXE3UmsybU5jUDBhWHYzTHctLQ0K"
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "id": {
+            "$type": "number"
+          },
+          "url": "{{upload_url:/uploads/\\d{4}/[0-9a-f]{16}\\.png}}",
+          "alt": "A tin of Winter Spice Rooibos",
+          "position": 1
+        }
+      }
+    },
+    {
+      "name": "a text file is not an image",
+      "request": {
+        "method": "POST",
+        "path": "/api/products/${product_id}/images",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer ${admin_token}",
+          "content-type": "multipart/form-data; boundary=----WebKitFormBoundaryq7Rk2mNcP0aXv3Lw"
+        },
+        "bodyBase64": "LS0tLS0tV2ViS2l0Rm9ybUJvdW5kYXJ5cTdSazJtTmNQMGFYdjNMdw0KQ29udGVudC1EaXNwb3NpdGlvbjogZm9ybS1kYXRhOyBuYW1lPSJpbWFnZSI7IGZpbGVuYW1lPSJub3Rlcy50eHQiDQpDb250ZW50LVR5cGU6IHRleHQvcGxhaW4NCg0Kbm90IGFuIGltYWdlDQotLS0tLS1XZWJLaXRGb3JtQm91bmRhcnlxN1JrMm1OY1AwYVh2M0x3LS0NCg=="
+      },
+      "response": {
+        "status": 422,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "invalid_file",
+            "message": "Only PNG, JPEG and WebP images are accepted"
+          }
+        }
+      }
+    },
+    {
+      "name": "a customer cannot upload",
+      "request": {
+        "method": "POST",
+        "path": "/api/products/${product_id}/images",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer ${mira_token}",
+          "content-type": "multipart/form-data; boundary=----WebKitFormBoundaryq7Rk2mNcP0aXv3Lw"
+        },
+        "bodyBase64": "LS0tLS0tV2ViS2l0Rm9ybUJvdW5kYXJ5cTdSazJtTmNQMGFYdjNMdw0KQ29udGVudC1EaXNwb3NpdGlvbjogZm9ybS1kYXRhOyBuYW1lPSJpbWFnZSI7IGZpbGVuYW1lPSJ4LnBuZyINCkNvbnRlbnQtVHlwZTogaW1hZ2UvcG5nDQoNColQTkcNChoKAAAADUlIRFIAAAAIAAAACAgCAAAAS20p3AAAABtJREFUeJxjuLSl4t6BFkySAavopS0VDINSBwCqRYQBdkq+ZwAAAABJRU5ErkJggg0KLS0tLS0tV2ViS2l0Rm9ybUJvdW5kYXJ5cTdSazJtTmNQMGFYdjNMdy0tDQo="
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "error": {
+            "code": "forbidden",
+            "message": "You do not have permission to do this"
+          }
+        }
+      }
+    },
+    {
+      "name": "the uploaded file is served back byte for byte",
+      "request": {
+        "method": "GET",
+        "path": "${upload_url}",
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "image/png",
+          "cache-control": "public, max-age=86400"
+        },
+        "sha256": "e356867ae955d479c1ea76afc1491e8be753cda305df4f006cf7458de0ed35dc"
+      }
+    },
+    {
+      "name": "the product now shows its photo",
+      "request": {
+        "method": "GET",
+        "path": "/api/products/winter-spice-rooibos",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "json": {
+          "id": {
+            "$eq": "product_id"
+          },
+          "slug": "winter-spice-rooibos",
+          "name": "Winter Spice Rooibos",
+          "category": {
+            "id": 4,
+            "slug": "herbal",
+            "name": "Herbal & rooibos"
+          },
+          "price_cents": 1550,
+          "currency": "CAD",
+          "stock": 30,
+          "image": "${upload_url}",
+          "created_at": "{{:\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z}}",
+          "description": "Rooibos with clove, orange peel and cinnamon.",
+          "images": [
+            {
+              "id": {
+                "$type": "number"
+              },
+              "url": "${upload_url}",
+              "alt": "A tin of Winter Spice Rooibos"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "newest first: the new product leads the list",
+      "request": {
+        "method": "GET",
+        "path": "/api/products?per_page=2",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8",
+          "x-total-count": "59",
+          "link": "<${origin}/api/products?per_page=2&page=1>; rel=\"first\", <${origin}/api/products?per_page=2&page=2>; rel=\"next\", <${origin}/api/products?per_page=2&page=30>; rel=\"last\""
+        },
+        "json": [
+          {
+            "id": {
+              "$eq": "product_id"
+            },
+            "slug": "winter-spice-rooibos",
+            "name": "Winter Spice Rooibos",
+            "category": {
+              "id": 4,
+              "slug": "herbal",
+              "name": "Herbal & rooibos"
+            },
+            "price_cents": 1550,
+            "currency": "CAD",
+            "stock": 30,
+            "image": "${upload_url}",
+            "created_at": "{{:\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z}}"
+          },
+          {
+            "id": 60,
+            "slug": "tea-lover-gift-card-box",
+            "name": "Tea Lover Gift Card Box",
+            "category": {
+              "id": 6,
+              "slug": "gift-sets",
+              "name": "Gift sets"
+            },
+            "price_cents": 6095,
+            "currency": "CAD",
+            "stock": 52,
+            "image": "/uploads/2025/95d085ccc0737dd0.png",
+            "created_at": "2025-01-05T13:02:37.000Z"
+          }
+        ]
+      }
+    }
+  ]
+}
