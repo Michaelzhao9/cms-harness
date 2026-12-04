@@ -196,7 +196,9 @@ fn parse(src: &str) -> Tree {
             let name_end = (i + 1..b.len()).find(|&k| b[k].is_ascii_whitespace() || b[k] == b'/' || b[k] == b'>').unwrap_or(b.len());
             let name = lower[i + 1..name_end].to_string();
             let end = tag_end(b, name_end);
-            let attrs = attrs_of(src, name_end, end.saturating_sub(1).max(name_end));
+            // A tag cut off by the end of the file has no `>` to leave out (and its last byte may be inside a character).
+            let to = if end > name_end && b[end - 1] == b'>' { end - 1 } else { end };
+            let attrs = attrs_of(src, name_end, to);
             while open.len() > 1 && closes(&name, &els[*open.last().unwrap_or(&0)].name) {
                 let e = open.pop().unwrap_or(0);
                 els[e].inner.1 = i;
@@ -1015,6 +1017,12 @@ mod tests {
         assert_eq!(at("/div[1]/#1").value, "b");
         assert_eq!(at("/img[1]@src").value, "x.png");
         assert!(ps.iter().all(|p| !p.path.contains("/g[")), "an svg's inside is not read");
+        // Cut off anywhere, a page is still read: a tag, a quote, a comment or a character left open.
+        let src = "<p class='a'>é<a title=\"中文\" href=x>ü</a><!-- ö --><script>let s = '<b>';</script><textarea>ß</textarea><br/><img alt=中>";
+        for at in (0..=src.len()).filter(|&at| src.is_char_boundary(at)) {
+            let t = parse(&src[..at]);
+            let _ = (places(&src[..at], &t), signature(&t));
+        }
     }
 
     #[test]

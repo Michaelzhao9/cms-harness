@@ -38,10 +38,15 @@ fn layout(title: &str, here: &str, body: &str) -> String {
 }
 
 fn item(i: usize) -> String {
+    item_with(i, "")
+}
+
+/// A product page, with `extra` written in after its heading.
+fn item_with(i: usize, extra: &str) -> String {
     let finish = ["Oak", "Maple", "Ash"][i % 3];
     let more = if i.is_multiple_of(2) { String::new() } else { format!("<p>More about it.</p><img src=\"img/d{i}.jpg\">") };
     let body = format!(
-        "<h1>Widget {i}</h1>\n<img class=\"cover\" src=\"img/w{i}.jpg\" alt=\"Widget {i}\">\n<table class=\"spec\"><tr><td>Model:</td><td>W-{i}0</td></tr><tr><td>Finish:</td><td>{finish}</td></tr><tr><td>Weight:</td><td>{}</td></tr></table>\n<p class=\"lead\">About it:</p>\n<div class=\"body\"><p>Widget {i} is made by hand.</p>{more}</div>",
+        "<h1>Widget {i}</h1>{extra}\n<img class=\"cover\" src=\"img/w{i}.jpg\" alt=\"Widget {i}\">\n<table class=\"spec\"><tr><td>Model:</td><td>W-{i}0</td></tr><tr><td>Finish:</td><td>{finish}</td></tr><tr><td>Weight:</td><td>{}</td></tr></table>\n<p class=\"lead\">About it:</p>\n<div class=\"body\"><p>Widget {i} is made by hand.</p>{more}</div>",
         100 + i
     );
     layout(&format!("Widget {i}"), "products.html", &body)
@@ -322,4 +327,51 @@ async fn the_fit_page_shows_what_was_recognized_in_the_admins_language() {
     }
     let left: Vec<&str> = page.split(['<', '>', '"']).filter(|piece| piece.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))).filter(|p| !p.contains("测试站") && !p.contains("语言") && *p != "中文").collect();
     assert_eq!(left, Vec::<&str>::new(), "the fit page still shows Chinese");
+}
+
+#[test]
+fn a_family_keeps_its_id_and_its_corrections_when_its_pages_change_a_little() {
+    let app = app();
+    wrap(&app, &site(), false);
+    correct(&app);
+    rerun(&app);
+    let before = lens(&app);
+    let id = family(&before, "Goods")["id"].clone();
+
+    // Every product page gains a box: the skeleton is not the one that was kept, but most of it.
+    let files: Vec<(String, Vec<u8>)> = site()
+        .into_iter()
+        .map(|(p, b)| match p.strip_prefix("item-").and_then(|n| n.strip_suffix(".html")).and_then(|n| n.parse().ok()) {
+            Some(i) => (p, item_with(i, "<aside class=\"stock\"><p>In stock</p></aside>").into_bytes()),
+            None => (p, b),
+        })
+        .collect();
+    let out = wrap(&app, &files, true);
+    let after = lens(&app);
+    let goods = family(&after, "Goods");
+    assert_eq!(goods["id"], id, "{out:#}");
+    assert_ne!(goods["signature"], family(&before, "Goods")["signature"], "the rule is recognized afresh");
+    assert_eq!(field(goods, "Code")["id"], field(family(&before, "Goods"), "Code")["id"]);
+    assert_eq!(after["corrections"], before["corrections"]);
+}
+
+#[test]
+fn a_lens_is_published_and_checked_like_any_back_end_file() {
+    let app = app();
+    let files = site();
+    wrap(&app, &files, false);
+    let check = ok(&app, &reader(), "check_end", json!({ "end": "" }));
+    assert!(!check.to_string().contains("lens"), "{check:#}");
+    publish_all(&app);
+    let status = |app: &Shared| {
+        let all = ok(app, &reader(), "list_site_files", json!({}));
+        all.as_array().unwrap().iter().find(|f| f["path"] == LENS).map(|f| f["status"].as_str().unwrap().to_string())
+    };
+    assert_eq!(status(&app).as_deref(), Some("published"));
+    let live = lens_text(&app);
+    rerun(&app);
+    assert_eq!(status(&app).as_deref(), Some("published"), "the same lens leaves nothing to publish");
+    let out = wrap(&app, &files, true);
+    assert_eq!(status(&app).as_deref(), Some("published"), "{out}");
+    assert_eq!(lens_text(&app), live);
 }

@@ -1146,6 +1146,7 @@ Webhook 地址要以 https:// 开头。	A webhook address starts with https://.
 没用到的	not in use
 送到别的网站	sent to another site
 认出来的规则记在	What was recognized is kept as rules in
+{} 读不出来（{}）：里面有人改过的内容，这次没有重写它。改好它的 JSON 再认一次。	{} cannot be read ({}): it holds what a person corrected, so it was not written over. Mend its JSON and recognize again.
 放进来的文件	Files brought in
 取自	from
 写在页面里的脚本：原样留在页面里照常运行	Scripts written into pages: left in them, and they run
