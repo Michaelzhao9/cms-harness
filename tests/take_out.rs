@@ -1952,7 +1952,7 @@ async fn leaving_loses_nothing_on_the_sample_sites() {
         }
         write_routes(&app, "", KIT_ROUTES);
         let fields = json!([{ "name": "title", "title": "标题", "type": "text", "required": true, "index": true }, { "name": "n", "title": "数", "type": "number", "index": true }]);
-        ok(&app, &b, "create_collection", json!({ "name": "jots", "title": "随记", "public_read": true, "fields": fields, "note": "t" }));
+        ok(&app, &b, "create_collection", json!({ "name": "jots", "title": "随记", "read": "public", "create": "public", "fields": fields, "note": "t" }));
         for (title, n) in [("一", 1), ("二", 2), ("零", 0)] {
             ok(&app, &b, "create_record", json!({ "collection": "jots", "data": { "title": title, "n": n }, "note": "t" }));
         }
@@ -2000,22 +2000,7 @@ async fn leaving_loses_nothing_on_the_sample_sites() {
             asks.push(get(missing.into()));
         }
 
-        // The content API, for each list recognized and for the collection the kit made.
         let seen = ok(&app, &reader(), "read_recognized", json!({ "rows": 1 }));
-        let mut lists: Vec<String> = seen["lists"].as_array().unwrap().iter().map(|l| l["id"].as_str().unwrap().to_string()).collect();
-        lists.push("jots".into());
-        let key = key(&app, &[cms_harness::auth::Scope::Read, cms_harness::auth::Scope::Write]);
-        let json_type = ("content-type", "application/json".to_string());
-        for list in &lists {
-            let at = format!("/api/v1/content/{}", url_of(list).trim_start_matches('/'));
-            asks.extend([get(at.clone()), get(format!("{at}/1")), get(format!("{at}?title=%E4%B8%80")), get(format!("{at}?sort=-n")), get(format!("{at}?limit=1&offset=1"))]);
-            asks.push(("GET", at.clone(), vec![("authorization", format!("Bearer {key}"))], vec![]));
-            asks.push(("POST", at.clone(), vec![json_type.clone()], r#"{"title":"新","n":4}"#.as_bytes().to_vec()));
-            asks.push(("POST", at.clone(), vec![json_type.clone(), ("authorization", format!("Bearer {key}"))], r#"{"title":"钥","n":5}"#.as_bytes().to_vec()));
-            asks.push(("POST", at.clone(), vec![json_type.clone()], br#"{"n":"x"}"#.to_vec()));
-        }
-        asks.push(get("/api/v1/search?q=%E4%B8%80".into()));
-
         // Each form the site has: filled in, left empty, and too large.
         let form_type = ("content-type", "application/x-www-form-urlencoded".to_string());
         for form in seen["forms"].as_array().unwrap() {
@@ -2064,6 +2049,23 @@ async fn leaving_loses_nothing_on_the_sample_sites() {
             ("POST", "/inquiry.php".into(), vec![form_type.clone()], b"name=kit".to_vec()),
             get("/_fn/kit_sql".into()),
         ]);
+        // The content API, for each list recognized and for the collection the kit made: after the functions, as
+        // its writes go to the harness alone.
+        let mut lists: Vec<String> = seen["lists"].as_array().unwrap().iter().map(|l| l["id"].as_str().unwrap().to_string()).collect();
+        lists.push("jots".into());
+        let key = key(&app, &[cms_harness::auth::Scope::Read, cms_harness::auth::Scope::Write]);
+        let json_type = ("content-type", "application/json".to_string());
+        for list in &lists {
+            let at = format!("/api/v1/content/{}", url_of(list).trim_start_matches('/'));
+            asks.extend([get(at.clone()), get(format!("{at}/1")), get(format!("{at}?title=%E4%B8%80")), get(format!("{at}?sort=-n")), get(format!("{at}?limit=1&offset=1"))]);
+            asks.push(("GET", at.clone(), vec![("authorization", format!("Bearer {key}"))], vec![]));
+            // A visitor's write (the content API takes no admin key: one sent changes nothing), and one that fails.
+            asks.push(("POST", at.clone(), vec![json_type.clone()], r#"{"title":"新","n":4}"#.as_bytes().to_vec()));
+            asks.push(("POST", at.clone(), vec![json_type.clone(), ("authorization", format!("Bearer {key}"))], r#"{"title":"钥","n":5}"#.as_bytes().to_vec()));
+            asks.push(("POST", at.clone(), vec![json_type.clone()], br#"{"n":"x"}"#.to_vec()));
+        }
+        asks.push(get("/api/v1/search?q=%E4%B8%80".into()));
+
         // Last, with the shield as it stands on every server, as it stops answering a client after a few of these:
         // out of the folder.
         let shielded = asks.len();
@@ -2079,32 +2081,28 @@ async fn leaving_loses_nothing_on_the_sample_sites() {
             let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
             harness.push(in_harness_with(&app, method, path, &headers, body).await);
         }
+        let readme = read(&dir, "README.md");
         let server = Standalone::start(&dir);
-        let mut different = vec![];
+        let (mut said, mut unsaid) = (0, vec![]);
         for ((method, path, headers, body), h) in asks.iter().zip(&harness) {
             let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
             let n = exchange_with(server.port, method, path, &headers, body);
-            if let Some(what) = differs(method, h, &n) {
-                different.push(format!("{method} {path}: {what}"));
+            let Some(what) = differs(method, h, &n) else { continue };
+            // What the take-out's README says is answered otherwise here, answered as it says: counted, not a
+            // difference found.
+            match SAID_DIFFERENT.iter().position(|(answers, _)| answers(method, path.split('?').next().unwrap_or_default(), h.0, n.0)) {
+                Some(i) => {
+                    assert!(readme.contains(SAID_DIFFERENT[i].1), "README.md does not say what {method} {path} differs by: {}", SAID_DIFFERENT[i].1);
+                    seen_said[i] = true;
+                    said += 1;
+                }
+                None => unsaid.push(format!("{method} {path}: {what}")),
             }
         }
         drop(server);
-        let readme = read(&dir, "README.md");
         let _ = std::fs::remove_dir_all(&dir);
-        // What the take-out's README says is answered otherwise here: counted, not a difference found.
-        let (said, unsaid): (Vec<String>, Vec<String>) = different.into_iter().partition(|d| {
-            let path = d.split(' ').nth(1).unwrap_or_default().trim_end_matches(':');
-            SAID_DIFFERENT.iter().enumerate().any(|(i, (covers, words))| {
-                let hit = covers(path);
-                if hit {
-                    assert!(readme.contains(words), "README.md does not say what {d} differs by: {words}");
-                    seen_said[i] = true;
-                }
-                hit
-            })
-        });
         tell(&match unsaid.is_empty() {
-            true => format!("SAME: {site}: {} requests ({} of them answered as README.md says the two differ)", asks.len(), said.len()),
+            true => format!("SAME: {site}: {} requests ({said} of them answered as README.md says the two differ)", asks.len()),
             false => format!("DIFFERENT: {site}: {}", unsaid[..unsaid.len().min(3)].join(" | ")),
         });
         found.extend(unsaid.into_iter().map(|d| format!("{site}: {d}")));
@@ -2116,6 +2114,8 @@ async fn leaving_loses_nothing_on_the_sample_sites() {
         assert_eq!(at("/inquiry.php", "POST").0, 303, "{site}");
         assert_eq!(serde_json::from_slice::<Value>(&at("/api/kit/a%2Fb", "GET").2).ok(), Some(json!({ "path": "/_server/_fn/kit_route", "what": "a/b" })), "{site}");
         assert_eq!(harness.last().unwrap().0, 403, "{site}: out of the folder");
+        let jots: Vec<(&str, u16)> = asks.iter().zip(&harness).filter(|(a, _)| a.1 == "/api/v1/content/jots").map(|(a, h)| (a.0, h.0)).collect();
+        assert_eq!(jots, [("GET", 200), ("GET", 200), ("POST", 201), ("POST", 201), ("POST", 400)], "{site}: the content API read, took and refused");
     }
     assert!(found.is_empty(), "{} answered differently:\n{}", found.len(), found.join("\n"));
     for ((_, words), seen) in SAID_DIFFERENT.iter().zip(seen_said) {
@@ -2123,14 +2123,15 @@ async fn leaving_loses_nothing_on_the_sample_sites() {
     }
 }
 
-/// What `standalone/server.mjs` answers otherwise than the harness on purpose: the requests each covers, by their
-/// address, and the words of the take-out's README that say so.
+/// What `standalone/server.mjs` answers otherwise than the harness on purpose: the requests each covers (method,
+/// address without its query, the harness's status, Node's), answered as the README says, and the README's words.
 #[allow(clippy::type_complexity)]
-const SAID_DIFFERENT: &[(fn(&str) -> bool, &str)] = &[
-    // The content API stayed with the harness (CONTENT-API.md says what to answer).
-    (|path| path.starts_with("/api/v1/"), "内容接口（`/api/v1/…`"),
+const SAID_DIFFERENT: &[(fn(&str, &str, u16, u16) -> bool, &str)] = &[
+    // The content API stayed with the harness (CONTENT-API.md says what to answer): here a page that is not there,
+    // a write 405.
+    (|method, path, _, node| path.starts_with("/api/v1/") && node == if method == "POST" { 405 } else { 404 }, "内容接口（`/api/v1/…`"),
     // A site without a 404.html of its own: the take-out's is the harness's not-found page.
-    (|path| ["/404.html", "/404"].contains(&path.split('?').next().unwrap_or_default()), "直接打开 `/404.html`"),
+    (|_, path, harness, node| ["/404.html", "/404"].contains(&path) && (harness, node) == (404, 200), "直接打开 `/404.html`"),
 ];
 
 /// `standalone/server.mjs` types a site file as the harness does (`site::content_type`): every extension the
