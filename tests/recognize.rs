@@ -507,16 +507,16 @@ fn sha256(bytes: &[u8]) -> String {
 /// (the lists of one language, their fields and rows, the pictures and where they are used, the forms).
 #[test]
 fn a_generated_static_export_is_recognized_as_its_expected_admin_says() {
-    let node = std::process::Command::new("node").arg("--version").output().ok().filter(|o| o.status.success());
-    let major: u32 = node.and_then(|o| String::from_utf8_lossy(&o.stdout).trim().trim_start_matches('v').split('.').next()?.parse().ok()).unwrap_or(0);
-    if major < 22 {
-        eprintln!("SKIPPED a_generated_static_export_is_recognized_as_its_expected_admin_says: no `node` 22 or later on this machine, so the export was not generated.");
-        return;
+    const TEST: &str = "a_generated_static_export_is_recognized_as_its_expected_admin_says";
+    let (version, numbers) = node();
+    if numbers.first().copied().unwrap_or(0) < 22 {
+        return tell(&format!("SKIPPED: {TEST}: no `node` 22 or later on this machine, so the export was not generated."));
     }
     let out = std::env::temp_dir().join(format!("hc-recognize-export-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
     let made = std::process::Command::new("node").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/existing/export/generate.mjs")).arg("--out").arg(&out).output().unwrap();
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    tell(&format!("RAN with node {version}: {TEST}"));
     let expected: Value = serde_json::from_slice(&std::fs::read(out.join("EXPECTED-ADMIN.json")).unwrap()).unwrap();
     let files = files_under(&out.join("site"));
     std::fs::remove_dir_all(&out).unwrap();

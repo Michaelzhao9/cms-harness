@@ -1,4 +1,19 @@
 #![allow(dead_code)]
+
+/// One line of whether a check that needs a program of this machine ran, for a gate to find: "RAN with … : <test>"
+/// or "SKIPPED: <test>: <why>". Written past the test harness's capture, so it shows in a run that passed too.
+pub fn tell(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// `node --version` on this machine ("v22.13.0") and its numbers, or nothing without one.
+pub fn node() -> (String, Vec<u32>) {
+    let out = std::process::Command::new("node").arg("--version").output().ok().filter(|o| o.status.success());
+    let version = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let numbers = version.trim_start_matches('v').split('.').filter_map(|n| n.parse().ok()).collect();
+    (version, numbers)
+}
 use cms_harness::{store, App, Shared};
 use rand::Rng;
 

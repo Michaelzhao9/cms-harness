@@ -739,14 +739,15 @@ impl Drop for Standalone {
     }
 }
 
-/// Whether `node` 22.13 or later is on this machine (`node:sqlite` without a flag); says so when not.
+/// Whether `node` 22.13 or later is on this machine (`node:sqlite` without a flag); says which, past the capture.
 fn has_node(test: &str) -> bool {
-    let node = std::process::Command::new("node").arg("--version").output().ok().filter(|o| o.status.success());
-    let version: Vec<u32> = node.map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_start_matches('v').split('.').filter_map(|n| n.parse().ok()).collect()).unwrap_or_default();
-    let here = version.len() >= 2 && (version[0], version[1]) >= (22, 13);
-    if !here {
-        eprintln!("SKIPPED {test}: no `node` 22.13 or later on this machine ({version:?}), so standalone/server.mjs was not tried.");
-    }
+    let (version, numbers) = node();
+    let here = numbers.len() >= 2 && (numbers[0], numbers[1]) >= (22, 13);
+    tell(&if here {
+        format!("RAN with node {version}: {test}")
+    } else {
+        format!("SKIPPED: {test}: no `node` 22.13 or later on this machine ({version:?}), so standalone/server.mjs was not tried.")
+    });
     here
 }
 
