@@ -428,11 +428,14 @@ impl Driver for Mysql {
         // A row in a transaction still open is not waited for: it is younger than a minute, or the next look
         // finds it.
         self.batch("SET SESSION innodb_lock_wait_timeout = 1")?;
+        // The row of a run without the harness's data is its ticket alone: kept an hour, as long as such a run is
+        // asked after (`appdata::settle`), so that a run written down late (its record waits for the system's
+        // writer) still finds it. Only the runs with the harness's data are looked at.
         // ponytail: a hundred thousand a look; a system that writes faster than that a minute leaves the rest to
         // the next look, a minute later.
         let mine = [crate::owndb::mine(harness)];
-        self.run("DELETE FROM _hc_commits WHERE run IS NULL AND at < CURRENT_TIMESTAMP - INTERVAL 1 MINUTE AND (id LIKE ? OR id NOT LIKE '%.%') LIMIT 100000", &mine, Want::Run)?;
-        let (rows, _) = self.run("SELECT id, run, CONCAT(DATE_FORMAT(CONVERT_TZ(at, @@session.time_zone, '+00:00'), '%Y-%m-%d %H:%i:%s'), ' UTC') AS at FROM _hc_commits WHERE at < CURRENT_TIMESTAMP - INTERVAL 1 MINUTE AND (id LIKE ? OR id NOT LIKE '%.%') ORDER BY at LIMIT 1000", &mine, Want::All)?;
+        self.run("DELETE FROM _hc_commits WHERE run IS NULL AND at < CURRENT_TIMESTAMP - INTERVAL 1 HOUR AND (id LIKE ? OR id NOT LIKE '%.%') LIMIT 100000", &mine, Want::Run)?;
+        let (rows, _) = self.run("SELECT id, run, CONCAT(DATE_FORMAT(CONVERT_TZ(at, @@session.time_zone, '+00:00'), '%Y-%m-%d %H:%i:%s'), ' UTC') AS at FROM _hc_commits WHERE run IS NOT NULL AND at < CURRENT_TIMESTAMP - INTERVAL 1 MINUTE AND (id LIKE ? OR id NOT LIKE '%.%') ORDER BY at LIMIT 1000", &mine, Want::All)?;
         Ok(rows.as_array().cloned().unwrap_or_default())
     }
 

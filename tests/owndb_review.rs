@@ -149,3 +149,91 @@ async fn migrations_found_undone_at_first_use_wait_for_a_held_table_a_minute_at_
         assert!(changed(&kind), "{}", kind.name);
     }
 }
+
+/// E6. MySQL: the row a lost commit is asked after by (a run without the harness's data has one there, and
+/// nothing else) stays while the run may still be asked after. A look that comes before the run is written down
+/// (its record waits for the system's writer, held by a publish) leaves it; written down then, the run is found
+/// kept, not said undone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_commit_s_row_outlives_a_look_that_comes_before_its_run_is_written_down() {
+    for kind in kinds().into_iter().filter(|k| k.name == "MySQL") {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let id = format!("{}.e6", app.harness_id);
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        // The run's commit was kept and its answer lost; two minutes on, its row to check is not written yet.
+        db.batch(&format!("INSERT INTO _hc_commits(id, run) VALUES ('{id}', NULL)")).unwrap();
+        db.batch("UPDATE _hc_commits SET at = at - INTERVAL 2 MINUTE").unwrap();
+        cms_harness::appdata::settle(&app.site()).unwrap();
+        // Written down now, and asked after by its ticket (the connection's number, then the row's id).
+        let site = app.site();
+        site.conn()
+            .execute("INSERT INTO runs_to_check(id, method, path, ticket, state) VALUES (?1, 'POST', '/api/e6', ?2, 'asking')", [&id, &format!("0:{id}")])
+            .unwrap();
+        cms_harness::appdata::settle(&site).unwrap();
+        let state: String = site.read().query_row("SELECT state FROM runs_to_check WHERE id = ?1", [&id], |r| r.get(0)).unwrap();
+        assert_eq!(state, "kept", "{}", kind.name);
+    }
+}
+
+/// E6. More runs waiting to be asked after than a look asks (a thousand): the rows of the ones not asked yet are
+/// not swept by that look, however old, and the next look finds them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_look_that_asks_a_thousand_leaves_the_rows_of_the_rest() {
+    for kind in kinds().into_iter().filter(|k| k.name == "MySQL") {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let me = app.harness_id.clone();
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        let ids: Vec<String> = (0..1001).map(|i| format!("{me}.k{i:04}")).collect();
+        let rows: Vec<String> = ids.iter().map(|id| format!("('{id}', NULL)")).collect();
+        db.batch(&format!("INSERT INTO _hc_commits(id, run) VALUES {}", rows.join(", "))).unwrap();
+        db.batch("UPDATE _hc_commits SET at = at - INTERVAL 2 HOUR").unwrap();
+        let site = app.site();
+        {
+            let conn = site.conn();
+            for (i, id) in ids.iter().enumerate() {
+                // The last asked last: it is written down last.
+                conn.execute(
+                    "INSERT INTO runs_to_check(id, at, method, path, ticket, state) VALUES (?1, datetime('now', ?2), 'POST', '/api/k', ?3, 'asking')",
+                    [id, &format!("-{} seconds", 2000 - i), &format!("0:{id}")],
+                )
+                .unwrap();
+            }
+        }
+        let looks = Instant::now();
+        while site.read().query_row("SELECT count(*) FROM runs_to_check WHERE state = 'asking'", [], |r| r.get::<_, i64>(0)).unwrap() > 0 {
+            assert!(looks.elapsed() < Duration::from_secs(120), "{}: still asking", kind.name);
+            cms_harness::appdata::settle(&site).unwrap();
+        }
+        let undone: i64 = site.read().query_row("SELECT count(*) FROM runs_to_check WHERE state <> 'kept'", [], |r| r.get(0)).unwrap();
+        assert_eq!(undone, 0, "{}: every run's row was there when it was asked after", kind.name);
+    }
+}
+
+/// E7. Postgres: a lost commit's ticket names the server's timeline, and is answered by transaction id on that
+/// timeline only. A standby made primary starts a new one, and may since have given the same id to another
+/// transaction: asked there, the run is not known (and after the hour said so), not taken as kept.
+#[test]
+fn a_ticket_is_answered_on_its_own_timeline_only() {
+    let Some(kind) = kinds().into_iter().find(|k| k.name == "Postgres") else { return };
+    let _one = ONE.blocking_lock();
+    let mut db = owndb::connect(&kind.url, "site").unwrap();
+    db.batch(kind.reset).unwrap();
+    db.batch("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
+    db.begin(Begin::Write).unwrap();
+    db.run("INSERT INTO t VALUES (1)", &[], Want::Run).unwrap();
+    let ticket = db.ticket("t1", None).unwrap();
+    db.commit().unwrap();
+    let (line, _) = db.run("SELECT substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8) AS line", &[], Want::One).unwrap();
+    let line = line[0]["line"].as_str().unwrap().to_string();
+    let parts: Vec<&str> = ticket.split(':').collect();
+    assert_eq!(parts.len(), 3, "the ticket names the timeline: {ticket}");
+    assert_eq!(parts[2], line, "{ticket}");
+    let mut asker = owndb::connect(&kind.url, "site").unwrap();
+    assert_eq!(asker.committed(&ticket), Some(true));
+    let other = format!("{}:{}:{:08X}", parts[0], parts[1], u32::from_str_radix(&line, 16).unwrap() + 1);
+    assert_eq!(asker.committed(&other), None, "asked on another timeline");
+    // A ticket from before tickets named their timeline is answered as it was.
+    assert_eq!(asker.committed(&format!("{}:{}", parts[0], parts[1])), Some(true));
+}

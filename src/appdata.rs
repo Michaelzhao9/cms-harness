@@ -1748,7 +1748,8 @@ pub fn settle(sys: &crate::System) -> Result<(usize, bool), String> {
         let mut st = conn.prepare("SELECT id, ticket, at < datetime('now', '-1 hour') FROM runs_to_check WHERE state = 'asking' ORDER BY at LIMIT 1000").map_err(fail)?;
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?
     };
-    let (mut found, mut waiting) = (0, false);
+    // A full thousand: more may wait unasked, whose rows the sweep below would take. Not swept by this look.
+    let (mut found, mut waiting) = (0, asking.len() == 1000);
     for (id, ticket, old) in asking {
         let state = match app.committed(&ticket) {
             Some(true) => "kept",

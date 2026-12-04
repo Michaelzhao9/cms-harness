@@ -42,6 +42,10 @@ pub struct Postgres {
     /// Why the open transaction cannot be kept: the server failed one of the driver's own questions in it, which
     /// ends it there. Its commit keeps nothing and says so (`commit`).
     dead: Option<String>,
+    /// The server's timeline as the connection was made (the first eight figures of its WAL file's name), put in
+    /// each ticket: a transaction's id is asked after on that timeline only (`committed`). `None` where the
+    /// server does not say (a standby, a service that keeps its WAL to itself): such tickets are asked by id alone.
+    line: Option<String>,
 }
 
 /// How long a cancelled statement is given to say so before its connection is given up.
@@ -99,7 +103,13 @@ impl Postgres {
                         _ => None,
                     })
                 });
-                let _ = said.send(version.map(|v| (pg.cancel_token(), v.unwrap_or_default())));
+                let line = pg.simple_query("SELECT substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8)").ok().and_then(|said| {
+                    said.into_iter().find_map(|m| match m {
+                        postgres::SimpleQueryMessage::Row(r) => r.get(0).map(String::from),
+                        _ => None,
+                    })
+                });
+                let _ = said.send(version.map(|v| (pg.cancel_token(), v.unwrap_or_default(), line)));
                 for job in inbox {
                     job(&mut pg);
                 }
@@ -107,9 +117,9 @@ impl Postgres {
             .map_err(|e| failed(&e.to_string()))?;
         // The driver's own limit is on reaching the server; one that takes the connection and says nothing is not
         // waited for either, and the thread left with it ends when the server or the network lets it.
-        let cancel = match heard.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok(Ok((_, (number, version)))) if number < 100_000 => return Err(failed(&format!("服务器是 Postgres {version}，harness 要 Postgres 10 或更新的版本"))),
-            Ok(Ok((cancel, _))) => cancel,
+        let (cancel, line) = match heard.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(Ok((_, (number, version), _))) if number < 100_000 => return Err(failed(&format!("服务器是 Postgres {version}，harness 要 Postgres 10 或更新的版本"))),
+            Ok(Ok((cancel, _, line))) => (cancel, line),
             Ok(Err(e)) => {
                 eprintln!("system {name}: connecting to its Postgres database: {e}{}", e.source().map(|s| format!(": {s}")).unwrap_or_default());
                 let why = tls::said(&e).unwrap_or_else(|| match e.code().map(|c| c.code()) {
@@ -124,7 +134,7 @@ impl Postgres {
             Err(mpsc::RecvTimeoutError::Timeout) => return Err(failed("服务器没有回应")),
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(failed("连接的线程意外结束了")),
         };
-        Ok(Postgres { jobs: Some(jobs), cancel, tls: tls_kept, name: name.to_string(), deadline: None, open: false, broken: false, named: None, dead: None })
+        Ok(Postgres { jobs: Some(jobs), cancel, tls: tls_kept, name: name.to_string(), deadline: None, open: false, broken: false, named: None, dead: None, line })
     }
 
     /// `f` on the connection's thread, waited for until the deadline; a statement still going then is cancelled.
@@ -168,7 +178,7 @@ impl Postgres {
         gone()
     }
 
-    /// The open transaction's id and the server process the connection is (`xid:pid`; `Some(None)`: it has no id
+    /// The open transaction's id and the server process the connection is, and its timeline where known (`xid:pid:line`; `Some(None)`: it has no id
     /// yet, having written nothing: Postgres gives one at its first write); `None` when the server did not say.
     /// One the server failed has ended the transaction there: it cannot be kept (`dead`).
     fn xid(&mut self) -> Option<Option<String>> {
@@ -177,9 +187,10 @@ impl Postgres {
             return Some(None);
         }
         let got = self.call(|pg| pg.simple_query("SELECT txid_current_if_assigned()::text || ':' || pg_backend_pid()"));
+        let line = self.line.as_ref().map(|l| format!(":{l}")).unwrap_or_default();
         match got {
             Ok(Ok(said)) => said.into_iter().find_map(|m| match m {
-                postgres::SimpleQueryMessage::Row(r) => Some(r.get(0).map(String::from)),
+                postgres::SimpleQueryMessage::Row(r) => Some(r.get(0).map(|t| format!("{t}{line}"))),
                 _ => None,
             }),
             Ok(Err(e)) => {
@@ -627,8 +638,13 @@ impl Driver for Postgres {
     }
 
     fn committed(&mut self, ticket: &str) -> Option<bool> {
-        let (id, pid) = ticket.split_once(':')?;
-        let (id, pid) = (id.to_string(), pid.parse::<i32>().ok()?);
+        let mut parts = ticket.splitn(3, ':');
+        let (id, pid, line) = (parts.next()?.to_string(), parts.next()?.parse::<i32>().ok()?, parts.next().map(String::from));
+        // A ticket's id is another transaction's on another timeline: a standby made primary gives out ids from
+        // where it had got to, and the run's may never have reached it. Not known there, and nobody's session ended.
+        if line.is_some() && line != self.line {
+            return None;
+        }
         let said = self.call(move |pg| {
             let said = pg.query_one("SELECT txid_status($1::text::bigint)", &[&id]).map(|r| r.get::<_, Option<String>>(0));
             // Not finished: the commit may not have reached the server, and the connection that sent it be open
