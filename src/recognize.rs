@@ -2838,7 +2838,7 @@ pub fn read(sys: &crate::System, conn: &Connection, end: &str, rows: usize, offs
     for p in out["pictures"].as_array_mut().into_iter().flatten() {
         let path = p["path"].as_str().unwrap_or_default().to_string();
         let (sha, size) = match crate::site::stored(conn, Mode::Preview, &path) {
-            Ok(Some(crate::site::Stored::Blob(b))) => (Some(b.blob), Some(b.size)),
+            Ok(Some(crate::site::Stored::Blob(b))) => (Some(b.blob.to_string()), Some(b.size)),
             Ok(Some(stored)) => match stored.bytes(&path, &sys.site_files()) {
                 Ok(bytes) => (Some(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes))), Some(bytes.len() as u64)),
                 Err(_) => (None, None),

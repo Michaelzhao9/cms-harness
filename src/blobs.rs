@@ -1,0 +1,469 @@
+//! A binary site file's bytes beside the database (`site::Stored::Blob`): written so that no row ever names bytes
+//! that are not on the disk, swept once nothing has named them for long, and the zips that come in in parts.
+
+use crate::db::Connection;
+use crate::site::{blob_path, Blob, BlobHash};
+use std::collections::{BTreeSet, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+
+/// The first release that reads a site file stored by reference. Once an environment can no longer go back below
+/// it (its upgrade floor, `upgrade::State`), a binary's bytes are written beside the database.
+pub const FIRST_READER: &str = "0.6.2";
+/// The environment setting that has them written there all the same: `HC_SITE_FILES=disk`.
+pub const SETTING: &str = "HC_SITE_FILES";
+
+/// Whether this environment (`home`, its data folder) writes a binary site file's bytes to `site-files`. Otherwise
+/// a binary is base64 in its row, which every release reads, and today's byte limits hold (`closed`).
+pub fn on_disk(home: &Path) -> bool {
+    std::env::var(SETTING).is_ok_and(|v| v.trim() == "disk")
+        || crate::upgrade::State::load(home).ok().flatten().and_then(|s| s.floor).is_some_and(|f| !crate::upgrade::older(&f, FIRST_READER))
+}
+
+/// Why more than today's limits cannot come in while binaries go into rows (`on_disk` false): `what` says how
+/// much there is.
+pub fn closed(what: &str) -> String {
+    format!(
+        "{what}，文件还存在数据库里，一次最多 50 MB、一个文件最多 5 MB。请运维设置 `{SETTING}=disk`（确认不再退回 {FIRST_READER} 之前的版本以后）；用应用内升级的服务器，确认新版以后会自动打开。"
+    )
+}
+
+/// The line the upload box shows: where a binary's bytes go.
+pub fn kept_line(home: &Path) -> &'static str {
+    if on_disk(home) { "文件存放：磁盘" } else { "文件存放：数据库（一次最多 50 MB）" }
+}
+
+/// Inside a `site-files` folder, what is not yet or no longer a blob (`<hh>/<hash>`): bytes on their way in, and
+/// a blob taken aside by a sweep.
+const TMP: &str = ".tmp";
+/// Zips coming in in parts.
+const PARTS: &str = ".parts";
+/// When the tick last swept the folder.
+const SWEPT: &str = ".swept";
+
+fn failed(p: &Path, e: std::io::Error) -> String {
+    format!("写入“{}”失败：{e}", p.display())
+}
+
+/// Bytes on their way into a `site-files` folder: written to a file of their own there while their hash is taken,
+/// then put under it (`finish`). Dropped before that, they leave nothing.
+pub struct Writer {
+    files: PathBuf,
+    tmp: Option<PathBuf>,
+    file: std::io::BufWriter<std::fs::File>,
+    sha: sha2::Sha256,
+    size: u64,
+}
+
+impl Writer {
+    pub fn new(files: &Path) -> Result<Writer, String> {
+        let dir = files.join(TMP);
+        crate::store::private_dir(&dir).map_err(|e| failed(&dir, e))?;
+        let tmp = dir.join(format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>()));
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| failed(&tmp, e))?;
+        Ok(Writer { files: files.to_path_buf(), tmp: Some(tmp), file: std::io::BufWriter::with_capacity(256 << 10, file), sha: Default::default(), size: 0 })
+    }
+
+    /// How many bytes were written.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Puts the bytes under their hash, as a new file over any copy already there: its time is now, so no sweep
+    /// (another process's either) takes it before the row that names it is written. Not yet flushed to the disk:
+    /// `sync` does that, before any row names it.
+    pub fn finish(self) -> Result<Blob, String> {
+        self.put(None)
+    }
+
+    /// `finish`, when the bytes must be `expected`; when they are not, nothing is put.
+    pub fn finish_checked(self, expected: &BlobHash) -> Result<Blob, String> {
+        self.put(Some(expected))
+    }
+
+    fn put(mut self, expected: Option<&BlobHash>) -> Result<Blob, String> {
+        use sha2::Digest;
+        let tmp = self.tmp.clone().unwrap_or_default();
+        self.file.flush().map_err(|e| failed(&tmp, e))?;
+        let hash = BlobHash::parse(&hex::encode(std::mem::take(&mut self.sha).finalize())).ok_or("SHA-256 算错了")?;
+        if expected.is_some_and(|e| *e != hash) {
+            return Err(format!("内容和它的名字对不上：应是 {}，算出来是 {hash}。", expected.map(BlobHash::as_str).unwrap_or_default()));
+        }
+        let to = blob_path(&self.files, &hash);
+        if let Some(dir) = to.parent() {
+            crate::store::private_dir(dir).map_err(|e| failed(dir, e))?;
+        }
+        std::fs::rename(&tmp, &to).map_err(|e| failed(&to, e))?;
+        self.tmp = None;
+        Ok(Blob { blob: hash, size: self.size })
+    }
+}
+
+impl Write for Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        let n = self.file.write(buf)?;
+        self.sha.update(&buf[..n]);
+        self.size += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if let Some(tmp) = self.tmp.take() {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+}
+
+/// Flushes the blobs named to the disk, with the folders that hold their names: called before a row that names
+/// them commits, so after a power cut no row names bytes that are not there. Called once for many: a disk syncs
+/// what it has already written fast, one at a time it does not.
+pub fn sync(files: &Path, blobs: &[&BlobHash]) -> Result<(), String> {
+    let synced = |p: &Path| std::fs::File::open(p).and_then(|f| f.sync_all()).map_err(|e| format!("把“{}”写到磁盘上失败：{e}", p.display()));
+    let mut dirs: BTreeSet<PathBuf> = files.parent().into_iter().map(Path::to_path_buf).chain([files.to_path_buf()]).collect();
+    for h in blobs {
+        let p = blob_path(files, h);
+        synced(&p)?;
+        dirs.extend(p.parent().map(Path::to_path_buf));
+    }
+    dirs.iter().try_for_each(|d| synced(d))
+}
+
+/// Bytes put and flushed at once: a file written by itself.
+pub fn put(files: &Path, bytes: &[u8]) -> Result<Blob, String> {
+    let mut w = Writer::new(files)?;
+    w.write_all(bytes).map_err(|e| failed(files, e))?;
+    let blob = w.finish()?;
+    sync(files, &[&blob.blob])?;
+    Ok(blob)
+}
+
+/// Bytes a row of another folder names, put here too: linked where both are on one disk, else copied, and then
+/// put as a new name with the time now, as `Writer::finish` does.
+pub fn adopt(from: &Path, files: &Path, hash: &BlobHash) -> Result<(), String> {
+    let src = blob_path(from, hash);
+    let dir = files.join(TMP);
+    crate::store::private_dir(&dir).map_err(|e| failed(&dir, e))?;
+    let tmp = dir.join(format!("{:016x}", rand::random::<u64>()));
+    let made = std::fs::hard_link(&src, &tmp).or_else(|_| std::fs::copy(&src, &tmp).map(drop)).and_then(|_| {
+        // A link shares the time of the file it links: made new, here and there alike.
+        std::fs::File::options().append(true).open(&tmp)?.set_modified(SystemTime::now())
+    });
+    let to = blob_path(files, hash);
+    let put = made.map_err(|e| failed(&tmp, e)).and_then(|_| {
+        to.parent().map_or(Ok(()), |d| crate::store::private_dir(d).map_err(|e| failed(d, e)))?;
+        std::fs::rename(&tmp, &to).map_err(|e| failed(&to, e))
+    });
+    if put.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    put
+}
+
+/// How many bytes may still be written where `dir` is, leaving max(2 GiB, 5%) of its disk free.
+pub fn room(dir: &Path) -> Result<u64, String> {
+    // The folder may not be there yet: the disk it will be on.
+    let at = dir.ancestors().find(|a| a.exists()).unwrap_or(dir);
+    let (free, total) = disk(at).map_err(|e| format!("看不了“{}”所在磁盘的空间：{e}", at.display()))?;
+    Ok(free.saturating_sub((2u64 << 30).max(total / 20)))
+}
+
+#[cfg(unix)]
+fn disk(at: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(at.as_os_str().as_bytes())?;
+    // SAFETY: `c` is a NUL-terminated path and `s` a struct the call fills in.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Ok((s.f_bavail as u64 * s.f_frsize as u64, s.f_blocks as u64 * s.f_frsize as u64))
+}
+
+#[cfg(not(unix))]
+fn disk(_: &Path) -> std::io::Result<(u64, u64)> {
+    Ok((u64::MAX, u64::MAX))
+}
+
+/// A blob no row names is removed once it is older than this: a database copy kept from before (a nightly backup,
+/// the copy an upgrade keeps to switch back to) still finds its bytes.
+pub const GRACE: Duration = Duration::from_secs(30 * 24 * 3600);
+/// Bytes on their way in, and a zip coming in in parts, untouched this long are left over from something that
+/// stopped.
+const STALE: Duration = Duration::from_secs(24 * 3600);
+/// How often the tick sweeps a folder.
+const EVERY: Duration = Duration::from_secs(3600);
+
+fn modified(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// The tick's sweep of system `sys`'s `site-files` (`sweep_now`), at most once an hour.
+pub fn sweep(sys: &crate::System) -> Result<usize, String> {
+    let files = sys.site_files();
+    let recent = modified(&files.join(SWEPT)).and_then(|t| t.elapsed().ok()).is_some_and(|age| age < EVERY);
+    if !files.is_dir() || recent {
+        return Ok(0);
+    }
+    std::fs::write(files.join(SWEPT), b"").map_err(|e| failed(&files, e))?;
+    sweep_now(&sys.read(), &files, GRACE)
+}
+
+/// Removes from `files` (a system's `site-files`) each blob that no row of `conn`, that system's database, names
+/// and whose file is older than `grace`, and what was left over on its way in. Answers how many blobs went.
+///
+/// What names a blob: a file's `published` and `draft`, and every version's `doc` and `prev`. No other system's
+/// rows: no two systems share a folder (`site::files_dir`); a blob moved to another system is a name of that
+/// system's own, which this one never removes. A command beside the server (a restore) puts each blob it is about
+/// to name as a new file with the time now (`Writer::finish`, `adopt`), so a blob older than `grace` is never one
+/// a row is about to name: an old one the restore names is written again first, and the sweep looks at the time of
+/// what it takes once more after taking it aside.
+pub fn sweep_now(conn: &Connection, files: &Path, grace: Duration) -> Result<usize, String> {
+    let older = |p: &Path, limit: Duration| modified(p).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > limit);
+    let entries = |dir: &Path| -> Vec<(String, PathBuf)> {
+        std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| e.ok()).filter_map(|e| Some((e.file_name().into_string().ok()?, e.path()))).collect()
+    };
+    for (name, p) in entries(&files.join(TMP)) {
+        // A sweep that stopped between taking a blob aside and putting it back: put back.
+        if let Some(hash) = name.strip_prefix("swept-").and_then(|r| BlobHash::parse(r.split('-').next().unwrap_or_default())) {
+            if !blob_path(files, &hash).exists() && !older(&p, grace) {
+                let _ = std::fs::rename(&p, blob_path(files, &hash));
+                continue;
+            }
+        }
+        if older(&p, STALE) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    let parts = files.join(PARTS);
+    for (name, p) in entries(&parts) {
+        // An upload is alive while its bytes keep coming: both its files go by the time of its `.part`.
+        let id = name.split('.').next().unwrap_or_default();
+        let bytes = parts.join(format!("{id}.part"));
+        if older(if bytes.exists() { &bytes } else { &p }, STALE) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    let named = named(conn)?;
+    let mut gone = 0;
+    for (folder, dir) in entries(files) {
+        if folder.len() != 2 || !dir.is_dir() {
+            continue;
+        }
+        for (name, p) in entries(&dir) {
+            let Some(hash) = BlobHash::parse(&name).filter(|h| h.as_str().starts_with(&folder)) else { continue };
+            if named.contains(&hash) || !older(&p, grace) {
+                continue;
+            }
+            // Taken aside, then its time read again there: a writer that put a new copy in its place before it was
+            // taken (another process, a restore) made it new, and it goes back.
+            let aside = files.join(TMP).join(format!("swept-{hash}-{:016x}", rand::random::<u64>()));
+            if crate::store::private_dir(&files.join(TMP)).and_then(|_| std::fs::rename(&p, &aside)).is_err() {
+                continue;
+            }
+            if older(&aside, grace) {
+                let _ = std::fs::remove_file(&aside);
+                gone += 1;
+            } else {
+                let _ = std::fs::rename(&aside, &p);
+            }
+        }
+    }
+    Ok(gone)
+}
+
+/// Every blob a row of `conn` names: a file's live copy and draft, each version's copy and the one before it.
+fn named(conn: &Connection) -> Result<HashSet<BlobHash>, String> {
+    // A reference is short; a binary's base64 is long and is not read (`octet_length` reads no text).
+    const SQL: &str = "SELECT published FROM site_files WHERE octet_length(published) < 512 AND published LIKE '{%'
+        UNION ALL SELECT draft FROM site_files WHERE octet_length(draft) < 512 AND draft LIKE '{%'
+        UNION ALL SELECT doc FROM versions WHERE target LIKE 'file:%' AND octet_length(doc) < 512 AND doc LIKE '{%'
+        UNION ALL SELECT prev FROM versions WHERE target LIKE 'file:%' AND octet_length(prev) < 512 AND prev LIKE '{%'";
+    let fail = |e: crate::db::Error| format!("读取站点文件的引用失败：{e}");
+    let mut stmt = conn.prepare(SQL).map_err(fail)?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(fail)?;
+    let mut out = HashSet::new();
+    for json in rows {
+        if let Ok(b) = serde_json::from_str::<Blob>(&json.map_err(fail)?) {
+            out.insert(b.blob);
+        }
+    }
+    Ok(out)
+}
+
+/// The largest zip sent in one request: what the proxy in front lets through (the servers' nginx is set to
+/// `client_max_body_size 64m`; its own default is 1 MB).
+pub const MAX_ONE_REQUEST: usize = 64 << 20;
+/// One piece of a zip coming in in parts: the page sends them in this size.
+pub const PART: u64 = 16 << 20;
+/// The most one piece may be.
+pub const MAX_PART: u64 = 32 << 20;
+
+/// A zip coming in in parts: what its first call said (`<id>.json` beside its bytes, `<id>.part`).
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Upload {
+    pub size: u64,
+    pub name: String,
+    pub actor: String,
+}
+
+/// An upload's id is 32 lowercase hex characters, the only name a path is made of here.
+fn id_ok(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn part_files(files: &Path, id: &str) -> Result<(PathBuf, PathBuf), String> {
+    if !id_ok(id) {
+        return Err("没有这个上传。".into());
+    }
+    let dir = files.join(PARTS);
+    Ok((dir.join(format!("{id}.json")), dir.join(format!("{id}.part"))))
+}
+
+/// Starts a zip coming in in parts for `actor` into system `sys`: `size` bytes, named `name`. Refused before a byte
+/// is sent when the disk has no room for it, or when binaries go into rows and it is over today's 50 MB.
+pub fn start(sys: &crate::System, actor: &str, size: u64, name: &str) -> Result<String, String> {
+    if size == 0 {
+        return Err("压缩包是空的。".into());
+    }
+    let mb = |n: u64| n.div_ceil(1 << 20);
+    if size > crate::site::MAX_BUNDLE_BYTES as u64 && !on_disk(&sys.home) {
+        return Err(closed(&format!("这个压缩包有 {} MB", mb(size))));
+    }
+    let files = sys.site_files();
+    let room = room(&files)?;
+    if size > room {
+        return Err(format!("磁盘空间不够：这个压缩包有 {} MB，磁盘上还能放 {} MB（要留出 2 GB 或 5%）。", mb(size), mb(room)));
+    }
+    let id = format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>());
+    let (meta, bytes) = part_files(&files, &id)?;
+    crate::store::private_dir(&files.join(PARTS)).map_err(|e| failed(&files, e))?;
+    let up = Upload { size, name: name.chars().take(200).collect(), actor: actor.to_string() };
+    std::fs::write(&meta, serde_json::to_vec(&up).unwrap_or_default()).map_err(|e| failed(&meta, e))?;
+    crate::store::private_file(&bytes).map_err(|e| failed(&bytes, e))?;
+    Ok(id)
+}
+
+/// What upload `id` of system `sys` said it would be, and how many bytes of it are here; only for the one who
+/// started it.
+pub fn status(sys: &crate::System, actor: &str, id: &str) -> Result<(Upload, u64, PathBuf), String> {
+    let (meta, bytes) = part_files(&sys.site_files(), id)?;
+    let up: Upload = std::fs::read(&meta).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or("没有这个上传：可能放了一天没传完，已经清掉了。")?;
+    if up.actor != actor {
+        return Err("没有这个上传。".into());
+    }
+    let len = std::fs::metadata(&bytes).map(|m| m.len()).map_err(|_| "没有这个上传。")?;
+    Ok((up, len, bytes))
+}
+
+/// The uploads a piece is being written to just now: a second piece for one of them waits for none, it is refused.
+static APPENDING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Held while a piece of an upload is written (`appending`).
+pub struct Appending(String);
+
+impl Drop for Appending {
+    fn drop(&mut self) {
+        APPENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+/// Upload `id` held for one piece, or `None` while another piece of it is being written.
+pub fn appending(id: &str) -> Option<Appending> {
+    APPENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string()).then(|| Appending(id.to_string()))
+}
+
+/// What became of a piece of an upload (`append`).
+pub enum Appended {
+    /// Added: the length now.
+    Done(u64),
+    /// Not where the bytes end (a piece sent again, or two at once): nothing added; the length now.
+    Elsewhere(u64),
+    Refused(String),
+}
+
+/// One piece of upload `id` of system `sys`, sent by `actor`, continuing at byte `at`: its bytes added to the
+/// upload's as they arrive, never past the size it said. A piece cut off on the way leaves what arrived of it;
+/// the page asks for the length and goes on from there.
+pub async fn append(sys: std::sync::Arc<crate::System>, actor: String, id: String, at: u64, body: axum::body::Body) -> Appended {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let (up, _, bytes) = match status(&sys, &actor, &id) {
+        Ok(s) => s,
+        Err(e) => return Appended::Refused(e),
+    };
+    let len = || std::fs::metadata(&bytes).map(|m| m.len()).unwrap_or(0);
+    let Some(_held) = appending(&id) else { return Appended::Elsewhere(len()) };
+    let mut now = len();
+    if at != now {
+        return Appended::Elsewhere(now);
+    }
+    let mut out = match tokio::fs::OpenOptions::new().append(true).open(&bytes).await {
+        Ok(f) => f,
+        Err(e) => return Appended::Refused(failed(&bytes, e)),
+    };
+    let mut chunks = body.into_data_stream();
+    while let Some(chunk) = chunks.next().await {
+        let Ok(chunk) = chunk else { break };
+        let n = chunk.len() as u64;
+        if now + n > up.size || now + n - at > MAX_PART {
+            let _ = out.flush().await;
+            return Appended::Refused(format!("这一段太长：压缩包说它有 {} 字节，一段最多 {} MB。", up.size, MAX_PART >> 20));
+        }
+        if let Err(e) = out.write_all(&chunk).await {
+            return Appended::Refused(failed(&bytes, e));
+        }
+        now += n;
+    }
+    match out.flush().await {
+        Ok(()) => Appended::Done(now),
+        Err(e) => Appended::Refused(failed(&bytes, e)),
+    }
+}
+
+/// The bytes of a finished upload, to be read (`wrap::take`); refused while some are still to come.
+pub fn finished(sys: &crate::System, actor: &str, id: &str) -> Result<PathBuf, String> {
+    let (up, len, bytes) = status(sys, actor, id)?;
+    match len == up.size {
+        true => Ok(bytes),
+        false => Err(format!("这个压缩包还没传完：{len} / {} 字节。", up.size)),
+    }
+}
+
+/// An upload done with: its files go.
+pub fn forget(sys: &crate::System, id: &str) {
+    if let Ok((meta, bytes)) = part_files(&sys.site_files(), id) {
+        let _ = std::fs::remove_file(meta);
+        let _ = std::fs::remove_file(bytes);
+    }
+}
+
+/// The systems a large zip is being taken into just now (by their folder): one at a time each.
+static TAKING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Held while a zip is taken into a system (`taking`).
+pub struct Taking(String);
+
+impl Drop for Taking {
+    fn drop(&mut self) {
+        TAKING.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+/// System `sys` held for taking a zip in, or refused while another is being taken into it.
+pub fn taking(sys: &crate::System) -> Result<Taking, String> {
+    let at = sys.dir.to_string_lossy().into_owned();
+    match TAKING.lock().unwrap_or_else(|e| e.into_inner()).insert(at.clone()) {
+        true => Ok(Taking(at)),
+        false => Err("这个系统正在包进另一个项目：等它好了再来。".into()),
+    }
+}

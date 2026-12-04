@@ -543,3 +543,17 @@ async fn a_route_outside_api_answers_a_program_as_soon_as_it_is_published() {
     publish_all(&app);
     assert_eq!(fetch(&app, "/session/me", "curl/8.4.0").await.0, StatusCode::FORBIDDEN);
 }
+
+#[test]
+fn a_zip_sent_in_parts_through_the_key_api_is_not_taken_for_a_flood() {
+    let (s, now) = (Shield::default(), Instant::now());
+    let id = "0123456789abcdef0123456789abcdef";
+    // A big zip on a fast line: hundreds of 16 MiB parts in a minute, then the wrap.
+    for at in 0..600u64 {
+        let v = s.check("203.0.113.9", None, "PUT", &format!("/api/v1/uploads/{id}?at={}", at << 24), "", None, false, now);
+        assert_eq!(v, Verdict::Pass, "part {at}");
+    }
+    assert_eq!(s.check("203.0.113.9", None, "POST", "/api/v1/ends/wrap?upload=x", "", None, false, now), Verdict::Pass);
+    // The site's pages are still open to the one who sent them.
+    assert_eq!(get(&s, "203.0.113.9", "/", CHROME, now), Verdict::Pass);
+}

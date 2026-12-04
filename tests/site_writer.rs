@@ -1,0 +1,544 @@
+//! Site files written by reference (`blobs`): where the environment may no longer go back below the first release
+//! that reads them, a binary's bytes go to the system's `site-files` before any row names them; a zip comes in in
+//! parts and is read from the disk; a zip that is not to be trusted is refused before anything is written; the
+//! sweep takes only what nothing names and nobody has touched for long; and a file is sent in parts.
+mod common;
+use axum::http::{header, HeaderMap, Request, StatusCode};
+use base64::Engine;
+use cms_harness::db::params;
+use cms_harness::site::BlobHash;
+use cms_harness::Shared;
+use common::*;
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+use tower::ServiceExt;
+
+const DAY: Duration = Duration::from_secs(24 * 3600);
+
+/// An environment that writes binaries beside the database: its floor at the first release that reads them.
+fn open_app() -> Shared {
+    let app = pooled_app();
+    cms_harness::upgrade::raise_floor(&app.site().home, cms_harness::blobs::FIRST_READER).unwrap();
+    app
+}
+
+fn zip_with(entries: &[(&str, &[u8])], method: zip::CompressionMethod) -> Vec<u8> {
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default().compression_method(method);
+    for (name, data) in entries {
+        w.start_file(*name, opts).unwrap();
+        w.write_all(data).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    zip_with(entries, zip::CompressionMethod::Deflated)
+}
+
+fn wrap_args(zip: &[u8]) -> Value {
+    json!({ "end": "", "zip_base64": base64::engine::general_purpose::STANDARD.encode(zip), "note": "包进来" })
+}
+
+fn picture(n: usize, seed: u8) -> Vec<u8> {
+    (0..n).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed).wrapping_add((i >> 8) as u8)).collect()
+}
+
+/// What a row holds for a site file: (`published`, `draft`).
+fn row(app: &Shared, path: &str) -> Option<(Option<String>, Option<String>)> {
+    app.site().conn().query_row("SELECT published, draft FROM site_files WHERE path = ?1", [path], |r| Ok((r.get(0)?, r.get(1)?))).ok()
+}
+
+fn rows(app: &Shared) -> i64 {
+    app.site().conn().query_row("SELECT count(*) FROM site_files", [], |r| r.get(0)).unwrap()
+}
+
+/// Every blob under a `site-files` folder (its `<hh>/<hash>` files), and whatever else is in its `.tmp`.
+fn blobs_in(files: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let list = |d: PathBuf| std::fs::read_dir(d).into_iter().flatten().filter_map(|e| e.ok()).map(|e| e.path()).collect::<Vec<_>>();
+    let blobs = list(files.to_path_buf()).into_iter().filter(|p| p.file_name().is_some_and(|n| n.len() == 2)).flat_map(list).collect();
+    (blobs, list(files.join(".tmp")))
+}
+
+fn aged(p: &Path, by: Duration) {
+    std::fs::File::options().append(true).open(p).unwrap().set_modified(SystemTime::now() - by).unwrap();
+}
+
+fn reference(json: &str) -> cms_harness::site::Blob {
+    serde_json::from_str(json).unwrap()
+}
+
+#[test]
+fn binaries_go_beside_the_database_once_no_release_before_the_reader_can_run() {
+    let png = picture(300_000, 1);
+    let zip = zip_of(&[("index.html", b"<h1>hi</h1><img src=\"/a.png\">"), ("a.png", &png), ("docs/Guide.PDF", b"%PDF-1.4 x")]);
+
+    // No floor and no setting: as every release before it writes, base64 in the row, and today's kinds of file.
+    let closed = pooled_app();
+    assert_eq!(cms_harness::blobs::kept_line(&closed.site().home), "文件存放：数据库（一次最多 50 MB）");
+    let out = ok(&closed, &builder(), "wrap_project", wrap_args(&zip));
+    let (_, draft) = row(&closed, "a.png").unwrap();
+    assert!(draft.unwrap().starts_with('"'), "base64 in the row");
+    assert!(row(&closed, "docs/Guide.PDF").is_none(), "{out}");
+    assert!(!closed.site().site_files().exists());
+
+    let app = open_app();
+    assert_eq!(cms_harness::blobs::kept_line(&app.site().home), "文件存放：磁盘");
+    ok(&app, &builder(), "wrap_project", wrap_args(&zip));
+    let sys = app.site();
+    let b = reference(&row(&app, "a.png").unwrap().1.unwrap());
+    assert_eq!((b.blob.clone(), b.size), (BlobHash::of(&png), png.len() as u64));
+    assert_eq!(std::fs::read(cms_harness::site::blob_path(&sys.site_files(), &b.blob)).unwrap(), png);
+    // Any kind of file comes in, as its bytes.
+    let pdf = reference(&row(&app, "docs/Guide.PDF").unwrap().1.unwrap());
+    assert_eq!(std::fs::read(cms_harness::site::blob_path(&sys.site_files(), &pdf.blob)).unwrap(), b"%PDF-1.4 x");
+    assert_eq!(cms_harness::site::bytes(&sys.conn(), &sys.site_files(), cms_harness::site::Mode::Preview, "a.png").unwrap().unwrap(), png);
+    // A single write of a binary goes the same way.
+    ok(&app, &builder(), "write_site_file", json!({ "path": "b.png", "content": base64::engine::general_purpose::STANDARD.encode(picture(500, 2)), "note": "x" }));
+    assert!(row(&app, "b.png").unwrap().1.unwrap().starts_with("{\"blob\""));
+    // Published: the live copy and its version name the same bytes, which are not copied.
+    publish_all(&app);
+    let (live, _) = row(&app, "a.png").unwrap();
+    assert_eq!(reference(&live.unwrap()).blob, b.blob);
+    let (blobs, tmp) = blobs_in(&sys.site_files());
+    assert_eq!((blobs.len(), tmp.len()), (3, 0), "{blobs:?} {tmp:?}");
+}
+
+#[test]
+fn a_commit_that_fails_after_the_bytes_are_written_leaves_them_named_by_nothing() {
+    let app = open_app();
+    let sys = app.site();
+    // The last file's row is refused, so the wrap's one transaction is undone after every blob was written.
+    sys.conn().execute_batch("CREATE TRIGGER boom BEFORE INSERT ON site_files WHEN NEW.path = 'z.txt' BEGIN SELECT RAISE(ABORT, 'boom'); END;").unwrap();
+    let (a, b) = (picture(20_000, 3), picture(30_000, 4));
+    let e = err(&app, &builder(), "wrap_project", wrap_args(&zip_of(&[("index.html", b"<h1>x</h1>"), ("a.png", &a), ("b.jpg", &b), ("z.txt", b"last")])));
+    assert!(e.contains("boom"), "{e}");
+    assert_eq!(rows(&app), 0, "no row names anything");
+    let (blobs, tmp) = blobs_in(&sys.site_files());
+    assert_eq!((blobs.len(), tmp.len()), (2, 0), "the bytes are whole, named by nothing");
+    for p in &blobs {
+        let bytes = std::fs::read(p).unwrap();
+        assert!(bytes == a || bytes == b);
+    }
+    // Within the grace a sweep leaves them; after it they go.
+    let sweep = || cms_harness::blobs::sweep_now(&sys.read(), &sys.site_files(), cms_harness::blobs::GRACE).unwrap();
+    assert_eq!(sweep(), 0);
+    blobs.iter().for_each(|p| aged(p, 31 * DAY));
+    assert_eq!(sweep(), 2);
+    assert!(blobs.iter().all(|p| !p.exists()));
+}
+
+#[test]
+fn bytes_that_cannot_be_written_leave_no_row() {
+    let app = open_app();
+    let sys = app.site();
+    // Where the folder should be, a file: nothing can be written under it.
+    std::fs::write(sys.site_files(), b"in the way").unwrap();
+    let e = err(&app, &builder(), "wrap_project", wrap_args(&zip_of(&[("index.html", b"<h1>x</h1>"), ("a.png", &picture(5000, 5))])));
+    assert!(e.contains("写入"), "{e}");
+    let e = err(&app, &builder(), "write_site_file", json!({ "path": "b.png", "content": base64::engine::general_purpose::STANDARD.encode(picture(500, 6)), "note": "x" }));
+    assert!(e.contains("写入"), "{e}");
+    assert_eq!(rows(&app), 0);
+}
+
+#[test]
+fn every_blob_a_row_names_after_a_wrap_is_there_whole() {
+    let app = open_app();
+    let sys = app.site();
+    let mut entries: Vec<(String, Vec<u8>)> = (0..3000).map(|i| (format!("p/{i}.html"), format!("<h1>{i}</h1>").into_bytes())).collect();
+    entries.extend((0..200).map(|i| (format!("img/{i}.webp"), picture(2000 + i, i as u8))));
+    entries.push(("index.html".into(), b"<h1>home</h1>".to_vec()));
+    // One file of 60 MB.
+    let big: Vec<u8> = (0..60u32 << 20).map(|i| (i % 251) as u8).collect();
+    entries.push(("video/intro.mp4".into(), big.clone()));
+    let borrowed: Vec<(&str, &[u8])> = entries.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
+    let zip = zip_of(&borrowed);
+    let path = std::env::temp_dir().join(format!("hc-writer-{}.zip", rand::random::<u64>()));
+    std::fs::write(&path, &zip).unwrap();
+    let wrapped = cms_harness::wrap::take("", std::io::BufReader::new(std::fs::File::open(&path).unwrap()), Some(&sys.site_files())).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(wrapped.files.len(), 3202);
+    let names: Vec<_> = wrapped.files.iter().filter_map(|(p, s)| match s {
+        cms_harness::site::Stored::Blob(b) => Some((p.clone(), b.clone())),
+        cms_harness::site::Stored::Text(_) => None,
+    }).collect();
+    assert_eq!(names.len(), 201);
+    for (p, b) in &names {
+        let bytes = std::fs::read(cms_harness::site::blob_path(&sys.site_files(), &b.blob)).unwrap();
+        assert_eq!((bytes.len() as u64, BlobHash::of(&bytes)), (b.size, b.blob.clone()), "{p}");
+    }
+    let video = names.iter().find(|(p, _)| p == "video/intro.mp4").unwrap();
+    assert_eq!(video.1.blob, BlobHash::of(&big));
+    // Its 60 MB are not left in the temporary folder.
+    let _ = std::fs::remove_dir_all(&app.data_dir);
+}
+
+#[test]
+fn a_hash_is_only_made_through_its_check() {
+    for bad in ["../../../../etc/passwd", "AB", &"A".repeat(64), &"a".repeat(63), &format!("{}/", "a".repeat(63)), ""] {
+        assert!(BlobHash::parse(bad).is_none(), "{bad}");
+        let row = json!({ "blob": bad, "size": 1 }).to_string();
+        assert!(cms_harness::site::Stored::parse("x.png", &row).is_err(), "{bad}");
+        assert!(serde_json::from_str::<cms_harness::site::Blob>(&row).is_err(), "{bad}");
+    }
+    let good = BlobHash::of(b"x");
+    assert_eq!(BlobHash::parse(good.as_str()), Some(good.clone()));
+    let at = cms_harness::site::blob_path(Path::new("/f"), &good);
+    assert_eq!(at, Path::new("/f").join(&good.as_str()[..2]).join(good.as_str()));
+}
+
+/// The offsets of every central directory header in a zip.
+fn central(zip: &[u8]) -> Vec<usize> {
+    (0..zip.len() - 4).filter(|&i| zip[i..].starts_with(b"PK\x01\x02")).collect()
+}
+
+/// A zip whose central directory says each entry named in `sizes` holds that many bytes.
+fn declaring(mut zip: Vec<u8>, size: impl Fn(&str) -> Option<u32>) -> Vec<u8> {
+    for at in central(&zip) {
+        let len = u16::from_le_bytes([zip[at + 28], zip[at + 29]]) as usize;
+        let name = String::from_utf8(zip[at + 46..at + 46 + len].to_vec()).unwrap();
+        if let Some(n) = size(&name) {
+            zip[at + 24..at + 28].copy_from_slice(&n.to_le_bytes());
+        }
+    }
+    zip
+}
+
+/// Refused whole, and nothing of it in the folder or the database.
+fn refused(app: &Shared, zip: &[u8], says: &str) {
+    let e = err(app, &builder(), "wrap_project", wrap_args(zip));
+    assert!(e.contains(says), "{says}: {e}");
+    assert_eq!(rows(app), 0, "{e}");
+    let (blobs, tmp) = blobs_in(&app.site().site_files());
+    assert!(blobs.is_empty() && tmp.is_empty(), "{e}: {blobs:?} {tmp:?}");
+}
+
+#[test]
+fn a_zip_that_is_not_to_be_trusted_is_refused_before_anything_is_written() {
+    let app = open_app();
+    let png = picture(4000, 7);
+    let page: &[u8] = b"<h1>x</h1>";
+    // A text file read whole, over what may be: as its central directory says.
+    refused(&app, &declaring(zip_of(&[("index.html", page), ("a.png", &png), ("big.js", b"var a")]), |n| (n == "big.js").then_some(65 << 20)), "big.js");
+    // More than the disk has room for.
+    let many: Vec<(String, Vec<u8>)> = (0..1000).map(|i| (format!("{i}.png"), picture(10, i as u8))).collect();
+    let mut all: Vec<(&str, &[u8])> = many.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
+    all.push(("index.html", page));
+    refused(&app, &declaring(zip_of(&all), |n| n.ends_with(".png").then_some(0xFFFF_0000)), "磁盘上还能放");
+    // A name that climbs out, from the start or after a folder: written over one of as many letters.
+    for name in ["../abcde.png", "/etc/abc.png", "a/../../b.pn"] {
+        let mut zip = zip_of(&[("index.html", page), ("a.png", &png), ("zz/zz/zz.png", b"x")]);
+        for at in (0..zip.len() - 12).filter(|&i| zip[i..].starts_with(b"zz/zz/zz.png")).collect::<Vec<_>>() {
+            zip[at..at + 12].copy_from_slice(name.as_bytes());
+        }
+        refused(&app, &zip, "外面");
+    }
+    // A link.
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    w.start_file("index.html", opts).unwrap();
+    w.write_all(page).unwrap();
+    w.start_file("a.png", opts).unwrap();
+    w.write_all(&png).unwrap();
+    w.add_symlink("img/logo.png", "/etc/passwd", opts).unwrap();
+    refused(&app, &w.finish().unwrap().into_inner(), "链接");
+    // One name twice, as written and as Windows separates folders.
+    let mut twice = zip_of(&[("index.html", page), ("a.png", &png), ("b.png", &png)]);
+    for at in (0..twice.len() - 5).filter(|&i| twice[i..].starts_with(b"b.png")).collect::<Vec<_>>() {
+        twice[at] = b'a';
+    }
+    refused(&app, &twice, "两");
+    refused(&app, &zip_of(&[("index.html", page), ("img/a.png", &png), ("img\\a.png", &png)]), "两次");
+    // More entries than a zip may have, from its end record alone.
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for i in 0..=cms_harness::site::MAX_ENTRIES {
+        w.start_file(format!("{i}"), stored).unwrap();
+    }
+    refused(&app, &w.finish().unwrap().into_inner(), "200001");
+    // Still nothing is in.
+    assert!(!app.site().site_files().join(".parts").exists());
+}
+
+#[test]
+fn a_file_longer_or_shorter_than_its_zip_says_refuses_the_zip() {
+    let app = open_app();
+    let png = picture(10_000, 8);
+    for method in [zip::CompressionMethod::Deflated, zip::CompressionMethod::Stored] {
+        for (says, what) in [(5_000u32, "shorter"), (20_000, "longer")] {
+            for name in ["a.png", "app.js"] {
+                let zip = declaring(zip_with(&[("index.html", b"<h1>x</h1>"), (name, &png)], method), |n| (n == name).then_some(says));
+                let e = err(&app, &builder(), "wrap_project", wrap_args(&zip));
+                assert!(e.contains(name) && e.contains("没有放进来"), "{what} {name} {method:?}: {e}");
+                assert_eq!(rows(&app), 0);
+                assert!(blobs_in(&app.site().site_files()).1.is_empty(), "nothing half written is left");
+            }
+        }
+    }
+}
+
+#[test]
+fn where_binaries_go_into_rows_todays_limits_hold_and_say_how_to_lift_them() {
+    let app = pooled_app();
+    let big = picture(6 << 20, 9);
+    let e = err(&app, &builder(), "wrap_project", wrap_args(&zip_of(&[("index.html", b"<h1>x</h1>"), ("a.png", &big)])));
+    assert!(e.contains("HC_SITE_FILES=disk") && e.contains("a.png"), "{e}");
+    assert_eq!(rows(&app), 0);
+    let e = cms_harness::blobs::start(&app.site(), "builder", 60 << 20, "site.zip").err().unwrap();
+    assert!(e.contains("HC_SITE_FILES=disk") && e.contains("60 MB"), "{e}");
+    assert!(cms_harness::blobs::start(&app.site(), "builder", 40 << 20, "site.zip").is_ok());
+    // Where they go beside the database, the size alone is no reason.
+    assert!(cms_harness::blobs::start(&open_app().site(), "builder", 60 << 20, "site.zip").is_ok());
+}
+
+/// A blob of `sys` of `bytes`, its file `old` days old.
+fn blob(files: &Path, bytes: &[u8], old: u64) -> (BlobHash, PathBuf) {
+    let b = cms_harness::blobs::put(files, bytes).unwrap();
+    let at = cms_harness::site::blob_path(files, &b.blob);
+    aged(&at, Duration::from_secs(old * 24 * 3600));
+    (b.blob, at)
+}
+
+fn named(b: &BlobHash, n: usize) -> String {
+    json!({ "blob": b, "size": n }).to_string()
+}
+
+#[test]
+fn the_sweep_takes_only_what_no_row_names_and_nobody_touched_for_a_month() {
+    let app = open_app();
+    let sys = app.site();
+    let files = sys.site_files();
+    let conn = sys.conn();
+    let (live, a) = blob(&files, b"live", 90);
+    let (draft, b) = blob(&files, b"draft", 90);
+    let (doc, c) = blob(&files, b"doc", 90);
+    let (prev, d) = blob(&files, b"prev", 90);
+    let (_, unnamed) = blob(&files, b"unnamed", 31);
+    // Written by a wrap or a restore under way, which no row names yet.
+    let (_, new) = blob(&files, b"on its way", 0);
+    let (_, young) = blob(&files, b"named by nothing for a week", 7);
+    conn.execute("INSERT INTO site_files(path, published, draft) VALUES ('a.png', ?1, ?2)", params![named(&live, 4), named(&draft, 5)]).unwrap();
+    conn.execute("INSERT INTO releases(actor, note) VALUES ('t', 't')", []).unwrap();
+    // A version of a file that is gone: only its copies name the bytes.
+    conn.execute("INSERT INTO versions(release_id, target, doc, prev, actor, note) VALUES (1, 'file:old.png', ?1, ?2, 't', 't')", params![named(&doc, 3), named(&prev, 4)]).unwrap();
+    // A record's version is no file's: a reference in it names nothing.
+    conn.execute("INSERT INTO versions(release_id, target, doc, actor, note) VALUES (1, 'record:1', ?1, 't', 't')", params![named(&BlobHash::of(b"unnamed"), 7)]).unwrap();
+    // Left over: half-written bytes and an upload untouched for a day; an upload still coming.
+    std::fs::write(files.join(".tmp/leftover"), b"x").unwrap();
+    aged(&files.join(".tmp/leftover"), 2 * DAY);
+    let gone = cms_harness::blobs::start(&sys, "builder", 10, "a.zip").unwrap();
+    let alive = cms_harness::blobs::start(&sys, "builder", 10, "b.zip").unwrap();
+    for f in [format!("{gone}.part"), format!("{gone}.json")] {
+        aged(&files.join(".parts").join(f), 2 * DAY);
+    }
+    aged(&files.join(".parts").join(format!("{alive}.json")), 2 * DAY);
+
+    assert_eq!(cms_harness::blobs::sweep_now(&sys.read(), &files, cms_harness::blobs::GRACE).unwrap(), 1);
+    assert!([&a, &b, &c, &d, &new, &young].iter().all(|p| p.exists()));
+    assert!(!unnamed.exists());
+    assert!(!files.join(".tmp/leftover").exists());
+    assert!(cms_harness::blobs::status(&sys, "builder", &gone).is_err());
+    assert!(cms_harness::blobs::status(&sys, "builder", &alive).is_ok(), "alive while its bytes keep coming");
+
+    // The tick's sweep looks at most once an hour.
+    conn.execute("DELETE FROM site_files", []).unwrap();
+    assert_eq!(cms_harness::blobs::sweep(&sys).unwrap(), 2, "the tick's first look: what only the file's row named");
+    assert!(!a.exists() && !b.exists() && c.exists() && d.exists());
+    let (_, later) = blob(&files, b"later", 40);
+    assert_eq!(cms_harness::blobs::sweep(&sys).unwrap(), 0, "not again within the hour");
+    assert!(later.exists());
+}
+
+#[test]
+fn a_blob_older_than_the_grace_that_a_restore_names_is_written_again_first() {
+    let app = open_app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    let png = picture(4000, 11);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "a.png", "content": base64::engine::general_purpose::STANDARD.encode(&png), "note": "x" }));
+    publish_all(&app);
+    let sys = app.site();
+    let mut out = std::io::Cursor::new(Vec::new());
+    cms_harness::backup::export(&app.ledger().conn(), &sys.conn(), &app.data_dir, &mut out).unwrap();
+
+    // Another environment has the same bytes from long ago, named by nothing there: its sweep would take them.
+    let there = std::env::temp_dir().join(format!("hc-writer-restore-{}", rand::random::<u64>()));
+    let files = cms_harness::site::files_dir(&there, "site");
+    let (hash, at) = blob(&files, &png, 40);
+    let before = std::fs::metadata(&at).unwrap().modified().unwrap();
+    cms_harness::backup::unpack(&out.into_inner(), &there, None).unwrap();
+    // The restore put them as a new file before its rows could name them.
+    let after = std::fs::metadata(&at).unwrap().modified().unwrap();
+    assert!(after > before && after.elapsed().unwrap() < DAY, "{before:?} {after:?}");
+    assert_eq!(cms_harness::blobs::sweep_now(&common::store(), &files, cms_harness::blobs::GRACE).unwrap(), 0);
+    assert_eq!(std::fs::read(&at).unwrap(), png);
+
+    // A sweep that stopped after taking a blob aside, which was new after all: it goes back.
+    let aside = files.join(".tmp").join(format!("swept-{hash}-0000000000000001"));
+    std::fs::rename(&at, &aside).unwrap();
+    assert_eq!(cms_harness::blobs::sweep_now(&common::store(), &files, cms_harness::blobs::GRACE).unwrap(), 0);
+    assert!(at.exists() && !aside.exists());
+    let _ = std::fs::remove_dir_all(&there);
+}
+
+#[test]
+fn one_systems_sweep_leaves_another_systems_bytes_alone() {
+    let app = open_app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "create_system", json!({ "name": "staff", "title": "员工", "note": "x" }));
+    let (site, staff) = (app.site(), app.system("staff").unwrap());
+    assert_ne!(site.site_files(), staff.site_files(), "no two systems share a folder");
+    let bytes = picture(3000, 12);
+    let (hash, here) = blob(&site.site_files(), &bytes, 40);
+    cms_harness::blobs::adopt(&site.site_files(), &staff.site_files(), &hash).unwrap();
+    let there = cms_harness::site::blob_path(&staff.site_files(), &hash);
+    // Moved: new to the system it went to, which names it.
+    assert!(std::fs::metadata(&there).unwrap().modified().unwrap().elapsed().unwrap() < DAY);
+    staff.conn().execute("INSERT INTO site_files(path, published) VALUES ('a.png', ?1)", [named(&hash, bytes.len())]).unwrap();
+    aged(&there, 40 * DAY);
+    assert_eq!(cms_harness::blobs::sweep_now(&site.read(), &site.site_files(), cms_harness::blobs::GRACE).unwrap(), 1);
+    assert!(!here.exists());
+    assert_eq!(cms_harness::blobs::sweep_now(&staff.read(), &staff.site_files(), cms_harness::blobs::GRACE).unwrap(), 0);
+    assert_eq!(std::fs::read(&there).unwrap(), bytes);
+}
+
+async fn call(app: &Shared, req: axum::http::request::Builder, body: Vec<u8>) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let resp = cms_harness::api::router(app.clone()).oneshot(req.body(axum::body::Body::from(body)).unwrap()).await.unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    (status, headers, resp.into_body().collect().await.unwrap().to_bytes().to_vec())
+}
+
+fn said(body: &[u8]) -> Value {
+    serde_json::from_slice(body).unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn a_zip_comes_in_in_parts_and_goes_on_where_its_bytes_end() {
+    let app = open_app();
+    let k = key(&app, &[cms_harness::auth::Scope::Write, cms_harness::auth::Scope::Structure]);
+    let auth = format!("Bearer {k}");
+    let png = picture(50_000, 13);
+    let zip = zip_of(&[("index.html", b"<h1>parts</h1><img src=\"/a.png\">"), ("a.png", &png)]);
+    let (s, _, b) = call(&app, Request::post("/api/v1/uploads").header(header::AUTHORIZATION, &auth), json!({ "size": zip.len(), "name": "site.zip" }).to_string().into_bytes()).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let id = said(&b)["id"].as_str().unwrap().to_string();
+    let half = zip.len() / 2;
+    let put = |at: usize, part: &[u8]| call(&app, Request::put(format!("/api/v1/uploads/{id}?at={at}")).header(header::AUTHORIZATION, &auth), part.to_vec());
+    let (s, _, b) = put(0, &zip[..half]).await;
+    assert_eq!((s, said(&b)["length"].as_u64()), (StatusCode::OK, Some(half as u64)));
+    // The same part again (its answer was lost): nothing added; where to go on from.
+    let (s, _, b) = put(0, &zip[..half]).await;
+    assert_eq!((s, said(&b)["length"].as_u64()), (StatusCode::CONFLICT, Some(half as u64)));
+    // Not all there yet: nothing to wrap.
+    let wrap = format!("/api/v1/ends/wrap?upload={id}&note=x");
+    let (s, _, b) = call(&app, Request::post(&wrap).header(header::AUTHORIZATION, &auth), vec![]).await;
+    assert!(s == StatusCode::BAD_REQUEST && String::from_utf8_lossy(&b).contains("还没传完"), "{}", String::from_utf8_lossy(&b));
+    // After a reload: how far, then the rest; past the size is refused.
+    let (s, _, b) = call(&app, Request::get(format!("/api/v1/uploads/{id}")).header(header::AUTHORIZATION, &auth), vec![]).await;
+    assert_eq!((s, said(&b)["length"].as_u64(), said(&b)["size"].as_u64()), (StatusCode::OK, Some(half as u64), Some(zip.len() as u64)));
+    let mut more = zip[half..].to_vec();
+    more.push(0);
+    assert_eq!(put(half, &more).await.0, StatusCode::BAD_REQUEST);
+    let (_, _, b) = call(&app, Request::get(format!("/api/v1/uploads/{id}")).header(header::AUTHORIZATION, &auth), vec![]).await;
+    let at = said(&b)["length"].as_u64().unwrap() as usize;
+    let (s, _, b) = put(at, &zip[at..]).await;
+    assert_eq!((s, said(&b)["length"].as_u64()), (StatusCode::OK, Some(zip.len() as u64)));
+    // Someone else's upload is nobody's to them, and an id is never a path.
+    let other = format!("Bearer {}", cms_harness::auth::create_key(&app.ledger().conn(), "other", &[cms_harness::auth::Scope::Structure]).unwrap());
+    assert_eq!(call(&app, Request::get(format!("/api/v1/uploads/{id}")).header(header::AUTHORIZATION, &other), vec![]).await.0, StatusCode::NOT_FOUND);
+    // A climbing id reaches the upload's own check (the key API takes any text) and is not there.
+    assert_eq!(call(&app, Request::get("/api/v1/uploads/..%2f..%2fdata.db").header(header::AUTHORIZATION, &auth), vec![]).await.0, StatusCode::NOT_FOUND);
+    let reader = format!("Bearer {}", cms_harness::auth::create_key(&app.ledger().conn(), "writer", &[cms_harness::auth::Scope::Write]).unwrap());
+    assert_eq!(call(&app, Request::post("/api/v1/uploads").header(header::AUTHORIZATION, &reader), b"{\"size\":1}".to_vec()).await.0, StatusCode::FORBIDDEN);
+
+    let (s, _, b) = call(&app, Request::post(&wrap).header(header::AUTHORIZATION, &auth), vec![]).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert!(row(&app, "a.png").unwrap().1.unwrap().starts_with("{\"blob\""));
+    // Wrapped: the upload is gone.
+    assert_eq!(call(&app, Request::get(format!("/api/v1/uploads/{id}")).header(header::AUTHORIZATION, &auth), vec![]).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_admin_page_sends_a_zip_in_parts_and_wraps_it() {
+    let app = open_app();
+    let (cookie, csrf) = admin_session(&app, "builder").await;
+    let (_, _, page) = get_with(&app, "/admin/new/end", Some(&cookie)).await;
+    assert!(page.contains("data-parts") && page.contains("文件存放：磁盘"), "{page}");
+    let zip = zip_of(&[("index.html", b"<h1>admin</h1>"), ("a.png", &picture(9000, 14))]);
+    let (s, _, b) = post_form(&app, "/admin/env/uploads", Some(&(cookie.clone(), csrf.clone())), &[("size", &zip.len().to_string()), ("name", "a.zip")]).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let id = serde_json::from_str::<Value>(&b).unwrap()["id"].as_str().unwrap().to_string();
+    let put = |token: &str| Request::put(format!("/admin/env/uploads/{id}?at=0")).header(header::COOKIE, &cookie).header("x-csrf-token", token);
+    assert_eq!(call(&app, put("wrong"), zip.clone()).await.0, StatusCode::FORBIDDEN);
+    let (s, _, b) = call(&app, put(&csrf), zip.clone()).await;
+    assert_eq!((s, said(&b)["length"].as_u64()), (StatusCode::OK, Some(zip.len() as u64)));
+    let (s, _, b) = call(&app, Request::get(format!("/admin/env/uploads/{id}")).header(header::COOKIE, &cookie), vec![]).await;
+    assert_eq!((s, said(&b)["length"].as_u64()), (StatusCode::OK, Some(zip.len() as u64)));
+    let (s, _, b) = post_form(&app, "/admin/env/wrap", Some(&(cookie.clone(), csrf.clone())), &[("end", ""), ("upload", &id)]).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(row(&app, "index.html").is_some() && row(&app, "a.png").unwrap().1.unwrap().starts_with("{\"blob\""));
+}
+
+async fn ranged(app: &Shared, path: &str, method: &str, range: Option<&str>, if_range: Option<&str>) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let mut req = Request::builder().method(method).uri(path);
+    if let Some(r) = range {
+        req = req.header(header::RANGE, r);
+    }
+    if let Some(r) = if_range {
+        req = req.header(header::IF_RANGE, r);
+    }
+    call(app, req, vec![]).await
+}
+
+#[tokio::test]
+async fn a_file_beside_the_database_is_sent_in_parts_as_asked() {
+    let app = open_app();
+    let video = picture(1000, 15);
+    ok(&app, &builder(), "wrap_project", wrap_args(&zip_of(&[("index.html", b"<video src=\"/v.mp4\"></video>"), ("v.mp4", &video)])));
+    publish_all(&app);
+    let (s, h, b) = ranged(&app, "/v.mp4", "GET", None, None).await;
+    assert_eq!((s, b.as_slice(), h[header::ACCEPT_RANGES].to_str().unwrap(), h[header::CONTENT_LENGTH].to_str().unwrap()), (StatusCode::OK, video.as_slice(), "bytes", "1000"));
+    let etag = h[header::ETAG].to_str().unwrap().to_string();
+    // What a browser's video asks first, and a seek.
+    for (asked, first, last) in [("bytes=0-1", 0, 1), ("bytes=990-", 990, 999), ("bytes=-5", 995, 999), ("bytes=100-5000", 100, 999)] {
+        let (s, h, b) = ranged(&app, "/v.mp4", "GET", Some(asked), None).await;
+        assert_eq!(s, StatusCode::PARTIAL_CONTENT, "{asked}");
+        assert_eq!(h[header::CONTENT_RANGE], format!("bytes {first}-{last}/1000").as_str(), "{asked}");
+        assert_eq!((b.as_slice(), h[header::CONTENT_LENGTH].to_str().unwrap()), (&video[first..=last], (last - first + 1).to_string().as_str()), "{asked}");
+    }
+    let (s, h, b) = ranged(&app, "/v.mp4", "GET", Some("bytes=1000-"), None).await;
+    assert_eq!((s, h[header::CONTENT_RANGE].to_str().unwrap(), b.len()), (StatusCode::RANGE_NOT_SATISFIABLE, "bytes */1000", 0));
+    // Several ranges, or a range of another version: the whole file.
+    assert_eq!(ranged(&app, "/v.mp4", "GET", Some("bytes=0-1,5-6"), None).await.2, video);
+    assert_eq!(ranged(&app, "/v.mp4", "GET", Some("bytes=0-1"), Some("\"0000000000000000\"")).await.0, StatusCode::OK);
+    assert_eq!(ranged(&app, "/v.mp4", "GET", Some("bytes=0-1"), Some(&etag)).await.0, StatusCode::PARTIAL_CONTENT);
+    // Only its headers.
+    let (s, h, b) = ranged(&app, "/v.mp4", "HEAD", None, None).await;
+    assert_eq!((s, h[header::CONTENT_LENGTH].to_str().unwrap(), b.len()), (StatusCode::OK, "1000", 0));
+    let (s, h, b) = ranged(&app, "/v.mp4", "HEAD", Some("bytes=0-9"), None).await;
+    assert_eq!((s, h[header::CONTENT_LENGTH].to_str().unwrap(), b.len()), (StatusCode::PARTIAL_CONTENT, "10", 0));
+    // The validator still answers 304 without a byte read; and in the preview the same parts.
+    let (s, _, _) = call(&app, Request::get("/v.mp4").header(header::IF_NONE_MATCH, &etag), vec![]).await;
+    assert_eq!(s, StatusCode::NOT_MODIFIED);
+    let (cookie, _) = admin_session(&app, "builder").await;
+    let base = preview_base(&app, &cookie).await;
+    let (s, h, b) = ranged(&app, &format!("{base}/v.mp4"), "GET", Some("bytes=0-1"), None).await;
+    assert_eq!((s, h[header::CONTENT_RANGE].to_str().unwrap(), b.as_slice()), (StatusCode::PARTIAL_CONTENT, "bytes 0-1/1000", &video[..2]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_beside_the_database_bigger_than_a_page_is_exported_whole() {
+    let app = open_app();
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<video src=\"/film.mp4\"></video>", "note": "x" }));
+    // Over the 64 MB a page or a file built in memory may be.
+    let film = picture(65 << 20, 7);
+    cms_harness::changes::stage_file(&app.site().conn(), &builder(), "film.mp4", cms_harness::site::Put::Bytes(&film), "x").unwrap();
+    publish_all(&app);
+    let dir = std::env::temp_dir().join(format!("hc-export-big-{:016x}", rand::random::<u64>()));
+    cms_harness::export::export(&app, &app.site(), &dir).await.unwrap();
+    assert!(std::fs::read(dir.join("film.mp4")).unwrap() == film, "the exported film is the stored one");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&app.data_dir);
+}

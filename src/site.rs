@@ -527,12 +527,54 @@ pub enum Stored {
     Blob(Blob),
 }
 
-/// A reference to a site file's bytes: their SHA-256 (64 lowercase hex characters) and their length.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+/// A reference to a site file's bytes: their SHA-256 and their length.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Blob {
-    pub blob: String,
+    pub blob: BlobHash,
     pub size: u64,
+}
+
+/// A SHA-256 as a reference names it: 64 lowercase hex characters. One is made only through this check (`parse`,
+/// `of`, or read from a row), so the name `blob_path` builds from it never leaves the folder.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize, serde::Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct BlobHash(String);
+
+impl BlobHash {
+    pub fn parse(s: &str) -> Option<BlobHash> {
+        let hex = s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        hex.then(|| BlobHash(s.to_string()))
+    }
+
+    /// The SHA-256 of `bytes`.
+    pub fn of(bytes: &[u8]) -> BlobHash {
+        use sha2::Digest;
+        BlobHash(hex::encode(sha2::Sha256::digest(bytes)))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for BlobHash {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        BlobHash::parse(&s).ok_or_else(|| format!("“{s}”不是一个 SHA-256"))
+    }
+}
+
+impl From<BlobHash> for String {
+    fn from(h: BlobHash) -> String {
+        h.0
+    }
+}
+
+impl std::fmt::Display for BlobHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 impl Stored {
@@ -543,9 +585,9 @@ impl Stored {
             return serde_json::from_str(json).map(Stored::Text).map_err(|e| corrupt(e.to_string()));
         }
         let b: Blob = serde_json::from_str(json).map_err(|e| corrupt(e.to_string()))?;
-        match is_hash(&b.blob) && is_binary(path) {
+        match is_binary(path) {
             true => Ok(Stored::Blob(b)),
-            false => Err(corrupt("引用的不是一个二进制文件的 SHA-256".into())),
+            false => Err(corrupt("只有二进制文件按引用存".into())),
         }
     }
 
@@ -574,14 +616,39 @@ impl Stored {
     }
 }
 
-/// 64 lowercase hex characters: a SHA-256 as a reference names it.
-pub(crate) fn is_hash(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+/// What a site file is staged with (`changes::stage_file`): text, or a binary's base64, as a row holds it; a
+/// binary's bytes; or bytes already put beside the database (`blobs::Writer`).
+#[derive(Clone, Copy)]
+pub enum Put<'a> {
+    Text(&'a str),
+    Bytes(&'a [u8]),
+    Blob(&'a Blob),
+}
+
+impl<'a> From<&'a str> for Put<'a> {
+    fn from(t: &'a str) -> Self {
+        Put::Text(t)
+    }
+}
+
+impl<'a> From<&'a String> for Put<'a> {
+    fn from(t: &'a String) -> Self {
+        Put::Text(t)
+    }
+}
+
+impl<'a> From<&'a Stored> for Put<'a> {
+    fn from(s: &'a Stored) -> Self {
+        match s {
+            Stored::Text(t) => Put::Text(t),
+            Stored::Blob(b) => Put::Blob(b),
+        }
+    }
 }
 
 /// Where the bytes named `hash` are kept in a system's `site-files` folder: `<first two characters>/<hash>`.
-pub fn blob_path(files: &std::path::Path, hash: &str) -> std::path::PathBuf {
-    files.join(&hash[..2]).join(hash)
+pub fn blob_path(files: &std::path::Path, hash: &BlobHash) -> std::path::PathBuf {
+    files.join(&hash.0[..2]).join(&hash.0)
 }
 
 /// The `site-files` folder of system `name` in the environment whose data folder is `home`: the site's in `home`,
@@ -603,8 +670,7 @@ pub fn same_content(path: &str, a: &str, b: &str) -> bool {
     match (Stored::parse(path, a), Stored::parse(path, b)) {
         (Ok(Stored::Blob(x)), Ok(Stored::Blob(y))) => x.blob == y.blob,
         (Ok(Stored::Blob(r)), Ok(Stored::Text(t))) | (Ok(Stored::Text(t)), Ok(Stored::Blob(r))) => {
-            use sha2::Digest;
-            decode_binary(&t).is_some_and(|bytes| bytes.len() as u64 == r.size && hex::encode(sha2::Sha256::digest(&bytes)) == r.blob)
+            decode_binary(&t).is_some_and(|bytes| bytes.len() as u64 == r.size && BlobHash::of(&bytes) == r.blob)
         }
         _ => false,
     }

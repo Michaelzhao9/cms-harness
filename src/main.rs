@@ -482,6 +482,10 @@ fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection,
                         if let Err(e) = cms_harness::media::sweep(&sys) {
                             eprintln!("系统“{}”清理会员文件出错：{e}", sys.name);
                         }
+                        // Site files' bytes no row has named for a month, and uploads left unfinished for a day.
+                        if let Err(e) = cms_harness::blobs::sweep(&sys) {
+                            eprintln!("系统“{}”清理站点文件出错：{e}", sys.name);
+                        }
                         // Changes older than a week are forgotten.
                         if let Err(e) = cms_harness::feed::prune(&sys.conn()) {
                             eprintln!("系统“{}”清理变化记录出错：{e}", sys.name);

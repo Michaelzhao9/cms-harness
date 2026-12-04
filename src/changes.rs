@@ -1751,9 +1751,9 @@ pub fn to_current(conn: &Connection, collection: &str, doc: &Value) -> Result<Va
 /// Puts `content` into the draft of a site file, already checked. Content equal to the live copy drops any draft
 /// or pending deletion instead, so nothing waits to be published. Returns false when nothing changed. Equal is the
 /// same bytes: a binary's base64 is equal to a reference to them (`site::same_content`).
-pub fn stage_file(conn: &Connection, actor: &Actor, path: &str, content: &str, note: &str) -> Result<bool, String> {
+pub fn stage_file<'a>(conn: &Connection, actor: &Actor, path: &str, content: impl Into<crate::site::Put<'a>>, note: &str) -> Result<bool, String> {
     let target = Target::File(path.to_string());
-    let doc = Value::String(content.to_string());
+    let doc = file_doc(conn, path, content.into())?;
     let json = doc.to_string();
     let s = slot(conn, &target)?;
     let (published, draft, deleting) = s.map_or((None, None, false), |s| (s.published, s.draft, s.draft_deleted));
@@ -1778,7 +1778,34 @@ pub fn stage_bytes(conn: &Connection, actor: &Actor, path: &str, bytes: &[u8], n
     use base64::Engine;
     let content = base64::engine::general_purpose::STANDARD.encode(bytes);
     crate::site::check_file(path, &content)?;
-    stage_file(conn, actor, path, &content, note)
+    stage_file(conn, actor, path, crate::site::Put::Bytes(bytes), note)
+}
+
+/// A site file's content as its row holds it. A binary's bytes go beside the database (`blobs::put`), flushed to
+/// the disk before the row that names them is written, where this environment writes them there
+/// (`blobs::on_disk`); else into the row as base64, as every release reads it. Text, and bytes put already, as they
+/// are.
+fn file_doc(conn: &Connection, path: &str, put: crate::site::Put) -> Result<Value, String> {
+    use crate::site::Put;
+    use base64::Engine;
+    let b64 = &base64::engine::general_purpose::STANDARD;
+    let place = conn.system().map(|(home, name)| (crate::blobs::on_disk(&home), crate::site::files_dir(&home, &name)));
+    let disk = place.as_ref().filter(|(on, _)| *on).map(|(_, files)| files);
+    let reference = |b: &crate::site::Blob| serde_json::to_value(b).map_err(|e| e.to_string());
+    let bytes: Vec<u8> = match put {
+        Put::Text(t) if !crate::site::is_binary(path) => return Ok(Value::String(t.to_string())),
+        Put::Text(t) if disk.is_none() => return Ok(Value::String(t.to_string())),
+        Put::Text(t) => crate::site::decode_binary(t).ok_or_else(|| format!("站点文件“{path}”不是有效的 base64。"))?,
+        Put::Bytes(b) if disk.is_none() => return Ok(Value::String(b64.encode(b))),
+        Put::Bytes(b) => b.to_vec(),
+        Put::Blob(b) if disk.is_some() => return reference(b),
+        // Put while this environment wrote bytes beside the database, staged once it no longer does: into the row.
+        Put::Blob(b) => {
+            let files = place.map(|(_, f)| f).ok_or_else(|| format!("站点文件“{path}”的内容不在这个系统里。"))?;
+            return Ok(Value::String(b64.encode(crate::site::Stored::Blob(b.clone()).bytes(path, &files)?)));
+        }
+    };
+    reference(&crate::blobs::put(disk.expect("on disk"), &bytes)?)
 }
 
 pub fn setting_title(key: &str) -> &'static str {

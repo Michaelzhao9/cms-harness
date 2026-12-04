@@ -48,7 +48,9 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/env", get(admin::env))
         .route("/admin/env/fit", get(admin::fit))
         .route("/admin/env/routine/{id}", get(admin::routine_run))
-        .route("/admin/env/wrap", post(admin::wrap).layer(DefaultBodyLimit::max(crate::site::MAX_BUNDLE_BYTES + (1 << 20))))
+        .route("/admin/env/wrap", post(admin::wrap).layer(DefaultBodyLimit::max(crate::blobs::MAX_ONE_REQUEST + (1 << 20))))
+        .route("/admin/env/uploads", post(admin::upload_start))
+        .route("/admin/env/uploads/{id}", get(admin::upload_length).put(admin::upload_part))
         .route("/_hc/shield.js", get(shield::script))
         .route("/admin/prefs", post(admin::prefs))
         .route("/admin/canvas/style", post(canvas::style))
@@ -592,6 +594,9 @@ fn scoped_page(sys: &crate::System, user: &session::AdminUser, method: &Method, 
         ["new", "content"] | ["env", "fit"] | ["tools"] => get,
         // What these change is checked where it is changed, by the tool each of them calls (`tools::scoped`).
         ["env", "end" | "wrap" | "collection"] | ["tools", _] => !get,
+        // A project's zip coming in in parts, before it is wrapped (`env/wrap`): only bytes, theirs alone.
+        ["env", "uploads"] => !get,
+        ["env", "uploads", _] => true,
         // The pages cut themselves down to their surfaces (`ops::may`, `admin::timers`).
         ["timers"] | ["ops"] | ["ops", "data"] | ["env", "routine", _] => get,
         // The editors within their reach (`settings::manages`).

@@ -20,7 +20,7 @@ fn b64(bytes: &[u8]) -> String {
 /// `bytes` put into `sys`'s `site-files` as that release puts them; their reference.
 fn kept(sys: &cms_harness::System, bytes: &[u8]) -> String {
     let hash = hex::encode(Sha256::digest(bytes));
-    let at = cms_harness::site::blob_path(&sys.site_files(), &hash);
+    let at = cms_harness::site::blob_path(&sys.site_files(), &cms_harness::site::BlobHash::parse(&hash).unwrap());
     std::fs::create_dir_all(at.parent().unwrap()).unwrap();
     std::fs::write(&at, bytes).unwrap();
     json!({ "blob": hash, "size": bytes.len() }).to_string()
@@ -92,7 +92,7 @@ async fn a_file_stored_by_reference_is_served_listed_and_read() {
     // Bytes that went missing are an error, not an empty file.
     let gone = kept(&sys, &picture(100, 16));
     live(&sys, "img/gone.png", &gone);
-    std::fs::remove_file(cms_harness::site::blob_path(&sys.site_files(), serde_json::from_str::<Value>(&gone).unwrap()["blob"].as_str().unwrap())).unwrap();
+    std::fs::remove_file(cms_harness::site::blob_path(&sys.site_files(), &cms_harness::site::BlobHash::parse(serde_json::from_str::<Value>(&gone).unwrap()["blob"].as_str().unwrap()).unwrap())).unwrap();
     assert_eq!(fetch(&app, "/img/gone.png", None).await.0, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
@@ -227,7 +227,7 @@ fn a_backup_carries_the_bytes_and_a_restore_checks_them() {
     let _ = std::fs::remove_dir_all(&elsewhere);
     std::fs::create_dir_all(&elsewhere).unwrap();
     cms_harness::backup::unpack(&archive, &elsewhere, None).unwrap();
-    let at = cms_harness::site::blob_path(&cms_harness::site::files_dir(&elsewhere, "site"), &hash);
+    let at = cms_harness::site::blob_path(&cms_harness::site::files_dir(&elsewhere, "site"), &cms_harness::site::BlobHash::parse(&hash).unwrap());
     assert_eq!(std::fs::read(&at).unwrap(), png);
 
     // Bytes that are not what their name says are refused, and not put where a file would read them.
@@ -237,7 +237,7 @@ fn a_backup_carries_the_bytes_and_a_restore_checks_them() {
     let bad: Vec<(String, Vec<u8>)> = all.into_iter().map(|(n, d)| if n == name { (n, b"not these".to_vec()) } else { (n, d) }).collect();
     let e = cms_harness::backup::unpack(&zip_of(&bad), &other, None).err().unwrap();
     assert!(e.contains("对不上"), "{e}");
-    assert!(!cms_harness::site::blob_path(&cms_harness::site::files_dir(&other, "site"), &hash).exists());
+    assert!(!cms_harness::site::blob_path(&cms_harness::site::files_dir(&other, "site"), &cms_harness::site::BlobHash::parse(&hash).unwrap()).exists());
     // A name that is not a hash is nothing of ours.
     let mut odd = bad;
     odd.push(("site-files/ab/not-a-hash".into(), b"x".to_vec()));
@@ -258,7 +258,7 @@ async fn a_moved_end_takes_the_bytes_of_its_files_along() {
     live(&sys, "b/logo.png", &kept(&sys, &png));
     ok(&app, &builder(), "move_end", json!({ "name": "b", "to": "staff", "new_title": "员工", "confirm": "b", "note": "拆出去" }));
     let staff = app.system("staff").unwrap();
-    assert!(cms_harness::site::blob_path(&staff.site_files(), &hex::encode(Sha256::digest(&png))).is_file());
+    assert!(cms_harness::site::blob_path(&staff.site_files(), &cms_harness::site::BlobHash::of(&png)).is_file());
     let (status, _, body) = fetch(&app, "/b/logo.png", None).await;
     assert_eq!((status, body), (StatusCode::OK, png));
 }

@@ -381,7 +381,7 @@ fn class(method: &str, path: &str) -> Class {
         Class::Free
     } else if under("/admin") || under("/_hc") || under("/uploads") {
         Class::Own
-    } else if under("/api/v1/tools") || under("/api/v1/site") || under("/api/v1/media") || path == "/mcp" {
+    } else if under("/api/v1/tools") || under("/api/v1/site") || under("/api/v1/media") || under("/api/v1/uploads") || under("/api/v1/ends") || path == "/mcp" {
         Class::Keyed
     } else if under("/api") || path.split('/').any(|seg| seg == crate::func::DIR) {
         Class::Other

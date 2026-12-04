@@ -32,7 +32,11 @@ pub fn draft_as(app: &App, sys: &crate::System, conn: &Connection, path: &str, q
         admin_url: "/admin".into(), host: String::new(), accept_language: String::new(), site: Default::default() };
     let resp = v.respond();
     let status = resp.status().as_u16();
-    // Every site response is built in memory, so its body is ready at once.
+    // A file beside the database is read from there; every other site response is built in memory, so its body is
+    // ready at once.
+    if let Some(bytes) = read_on_disk(&resp) {
+        return (status, bytes.unwrap_or_default());
+    }
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX).now_or_never().and_then(Result::ok).map(|b| b.to_vec()).unwrap_or_default();
     (status, body)
 }
@@ -413,14 +417,24 @@ impl Visit<'_> {
         let content = match content {
             site::Stored::Text(text) => text,
             // Its name is its hash, so its validator is known before a byte of it is read: the same one its base64
-            // in a row would have.
+            // in a row would have. Read from the disk as it is sent, and never kept with the pages: a site's
+            // pictures and videos push none of its pages out, and a part asked for (`sent`) reads only that part.
             site::Stored::Blob(b) => {
-                let etag = format!("\"{}\"", &b.blob[..16]);
+                let etag = format!("\"{}\"", &b.blob.as_str()[..16]);
                 if unchanged(&etag) {
                     return Ok(not_modified(etag));
                 }
-                let body = site::Stored::Blob(b).bytes(name, &self.sys.site_files())?;
-                return Ok(self.send_file(name, body, etag, Default::default()));
+                let at = site::blob_path(&self.sys.site_files(), &b.blob);
+                let unread = |e: String| format!("站点文件“{name}”的内容读不出来（{}/{}）：{e}", site::FILES_DIR, b.blob);
+                let file = std::fs::File::open(&at).map_err(|e| unread(e.to_string()))?;
+                let len = file.metadata().map_err(|e| unread(e.to_string()))?.len();
+                if len != b.size {
+                    return Err(unread(format!("应有 {} 字节，只有 {len} 字节", b.size)));
+                }
+                let headers = [(header::CONTENT_TYPE, site::content_type(name).to_string()), (header::ETAG, etag), (header::ACCEPT_RANGES, "bytes".into()), (header::CONTENT_LENGTH, len.to_string())];
+                let mut resp = self.finish((headers, streamed(file, 0, len)).into_response(), None);
+                resp.extensions_mut().insert(OnDisk(at, len));
+                return Ok(resp);
             }
         };
         if name.ends_with(".html") {
@@ -1071,4 +1085,101 @@ impl Under<'_> {
 pub fn safe_next(next: &str) -> String {
     let n = next.trim();
     if n.starts_with('/') && !n.starts_with("//") && !n.contains('\\') && !n.chars().any(char::is_control) { n.to_string() } else { String::new() }
+}
+
+/// A site file sent from the disk (`Visit::file`): where it is and how long. `sent` answers a part of it from there.
+#[derive(Clone)]
+pub struct OnDisk(std::path::PathBuf, u64);
+
+/// The whole of a response that is a file beside the database, read from there whatever its size; `None` for any
+/// other response.
+// ponytail: the file is read into memory whole; copy it to where it goes if exporting files of gigabytes matters.
+pub fn read_on_disk(resp: &Response) -> Option<std::io::Result<Vec<u8>>> {
+    resp.extensions().get::<OnDisk>().map(|OnDisk(at, _)| std::fs::read(at))
+}
+
+/// `len` bytes of `file` from `from` on, read as they are sent, a quarter of a megabyte at a time.
+fn streamed(mut file: std::fs::File, from: u64, len: u64) -> axum::body::Body {
+    use std::io::Seek;
+    use tokio::io::AsyncReadExt;
+    // The file becomes a tokio one at the first read, so a body made outside a runtime (`draft_as`) is still fine.
+    enum At {
+        Start(std::io::Result<std::fs::File>),
+        Reading(tokio::io::Take<tokio::fs::File>, u64),
+    }
+    let first = file.seek(std::io::SeekFrom::Start(from)).map(|_| file);
+    let chunks = futures_util::stream::unfold(Some(At::Start(first)), move |state| async move {
+        let (mut f, left) = match state? {
+            At::Start(Ok(f)) => (tokio::fs::File::from_std(f).take(len), len),
+            At::Start(Err(e)) => return Some((Err(e), None)),
+            At::Reading(f, left) => (f, left),
+        };
+        if left == 0 {
+            return None;
+        }
+        let mut buf = vec![0; left.min(256 << 10) as usize];
+        match f.read(&mut buf).await {
+            Ok(0) => Some((Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)), None)),
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok(axum::body::Bytes::from(buf)), Some(At::Reading(f, left - n as u64))))
+            }
+            Err(e) => Some((Err(e), None)),
+        }
+    });
+    axum::body::Body::from_stream(chunks)
+}
+
+/// The one range of bytes `headers` ask for of a file of `len` bytes whose validator is `etag`: `Some(Ok((first,
+/// last)))`; `Some(Err(()))` when it starts past the end (416); `None` for the whole file: no `Range`, several
+/// ranges, a form not read here, or an `If-Range` of another version.
+fn range(headers: &axum::http::HeaderMap, etag: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
+    let spec = headers.get(header::RANGE)?.to_str().ok()?.trim().strip_prefix("bytes=")?;
+    if headers.get(header::IF_RANGE).is_some_and(|v| v.to_str().ok().map(|v| v.trim().trim_start_matches("W/")) != Some(etag)) || spec.contains(',') {
+        return None;
+    }
+    let (first, last) = spec.split_once('-')?;
+    let (first, last) = (first.trim(), last.trim());
+    if first.is_empty() {
+        // The last n bytes.
+        let n: u64 = last.parse().ok()?;
+        return Some(if n == 0 || len == 0 { Err(()) } else { Ok((len.saturating_sub(n), len - 1)) });
+    }
+    let first: u64 = first.parse().ok()?;
+    let last: u64 = if last.is_empty() { u64::MAX } else { last.parse().ok()? };
+    if last < first {
+        return None;
+    }
+    Some(if first >= len { Err(()) } else { Ok((first, last.min(len - 1))) })
+}
+
+/// A site file sent from the disk (`OnDisk`) as the request asks for it: a part of it (206, or 416 for a part that
+/// is not there), only its headers for `HEAD`. Any other answer goes as it is.
+pub fn sent(resp: Response, method: &axum::http::Method, headers: &axum::http::HeaderMap) -> Response {
+    let Some(OnDisk(at, len)) = resp.extensions().get::<OnDisk>().cloned().filter(|_| resp.status() == StatusCode::OK) else { return resp };
+    let etag = resp.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+    let head = method == axum::http::Method::HEAD;
+    let (mut parts, body) = resp.into_parts();
+    let (first, last) = match range(headers, &etag, len) {
+        None => return Response::from_parts(parts, if head { axum::body::Body::empty() } else { body }),
+        Some(Err(())) => {
+            parts.status = StatusCode::RANGE_NOT_SATISFIABLE;
+            parts.headers.insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes */{len}")).expect("ascii"));
+            parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+            return Response::from_parts(parts, axum::body::Body::empty());
+        }
+        Some(Ok(r)) => r,
+    };
+    let n = last - first + 1;
+    let body = match head {
+        true => axum::body::Body::empty(),
+        false => match std::fs::File::open(&at) {
+            Ok(f) => streamed(f, first, n),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("读不出来：{e}")).into_response(),
+        },
+    };
+    parts.status = StatusCode::PARTIAL_CONTENT;
+    parts.headers.insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes {first}-{last}/{len}")).expect("ascii"));
+    parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(n));
+    Response::from_parts(parts, body)
 }

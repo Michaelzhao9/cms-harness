@@ -3336,3 +3336,77 @@ localTimes(document);
   const row = location.hash.length > 1 && document.getElementById(location.hash.slice(1));
   if (row && row.tagName === 'DETAILS') row.open = true;
 }
+
+// ---------- a project's zip in parts ----------
+// The zip goes to the server in pieces (`/admin/env/uploads`, 16 MB each), each one sent again when it fails, so
+// a large one passes a proxy's limit on one request and a dropped connection costs one piece. After a reload the
+// same file goes on from where the server's bytes end (its upload is kept under its name, size and date). Then
+// the form is sent as it always was, naming the upload in place of the file. Without this script the form sends
+// the file itself, up to 64 MB.
+{
+  const up = $('form[data-parts]');
+  const input = up && $('input[type=file]', up);
+  const said = up && $('[data-parts-progress]', up);
+  const mb = (n) => (n / 1048576).toFixed(0);
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const json = async (r) => { try { return await r.json(); } catch (e) { return {}; } };
+  const failed = (j, r) => new Error(j.error || tr(`出错了（${r.status}）`, `Something went wrong (${r.status})`));
+  const send = async (file) => {
+    const key = `hc-upload:${SYSTEM}:${file.name}:${file.size}:${file.lastModified}`;
+    let id = localStorage.getItem(key);
+    let at = 0;
+    let part = 16 << 20;
+    if (id) {
+      const r = await fetch(withSystem(`/admin/env/uploads/${id}`), { credentials: 'same-origin' }).catch(() => null);
+      if (r && r.ok) at = (await json(r)).length || 0;
+      else id = null;
+    }
+    if (!id) {
+      const r = await fetch('/admin/env/uploads', { method: 'POST', body: form({ size: file.size, name: file.name }), credentials: 'same-origin' });
+      const j = await json(r);
+      if (!r.ok) throw failed(j, r);
+      ({ id, part } = j);
+      localStorage.setItem(key, id);
+    }
+    for (let tries = 0; at < file.size;) {
+      said.textContent = tr(`正在上传：${mb(at)} / ${mb(file.size)} MB`, `Uploading: ${mb(at)} of ${mb(file.size)} MB`);
+      const r = await fetch(`/admin/env/uploads/${id}?at=${at}`, { method: 'PUT', body: file.slice(at, at + part), headers: { 'x-csrf-token': csrf }, credentials: 'same-origin' }).catch(() => null);
+      if (r && (r.ok || r.status === 409)) {
+        at = (await json(r)).length ?? at;
+        tries = 0;
+        continue;
+      }
+      if (r && r.status < 500) throw failed(await json(r), r);
+      // The connection, or the server for a moment: again in a while, from wherever its bytes end by then.
+      if (++tries > 8) throw new Error(tr('连不上服务器，上传停在这里了：再点一次接着传。', 'The server cannot be reached; the upload stopped here. Press again to go on.'));
+      said.textContent = tr(`连接断了，${2 ** tries} 秒后接着传……`, `Connection lost; going on in ${2 ** tries} s…`);
+      await wait(1000 * 2 ** tries);
+      const again = await fetch(withSystem(`/admin/env/uploads/${id}`), { credentials: 'same-origin' }).catch(() => null);
+      if (again && again.ok) at = (await json(again)).length ?? at;
+    }
+    return id;
+  };
+  if (up && input) {
+    up.addEventListener('submit', async (e) => {
+      const file = input.files && input.files[0];
+      if (up.dataset.sent || !file) return;
+      e.preventDefault();
+      const button = $('button[type=submit]', up);
+      button.disabled = true;
+      said.hidden = false;
+      try {
+        const id = await send(file);
+        said.textContent = tr('传完了，正在包进来……', 'Uploaded; bringing it in…');
+        const named = Object.assign(document.createElement('input'), { type: 'hidden', name: 'upload', value: id });
+        up.append(named);
+        // The file is on the server: the form goes without it.
+        input.disabled = true;
+        up.dataset.sent = '1';
+        up.requestSubmit();
+      } catch (err) {
+        said.textContent = err.message;
+        button.disabled = false;
+      }
+    });
+  }
+}

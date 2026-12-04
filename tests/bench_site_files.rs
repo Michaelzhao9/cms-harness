@@ -172,7 +172,7 @@ async fn what_serving_a_stored_file_costs() {
     let sys = app.site();
     for (path, bytes) in [("c.jpg", &small), ("d.jpg", &large)] {
         let hash = hex::encode(sha2::Sha256::digest(bytes));
-        let at = cms_harness::site::blob_path(&sys.site_files(), &hash);
+        let at = cms_harness::site::blob_path(&sys.site_files(), &cms_harness::site::BlobHash::parse(&hash).unwrap());
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
         std::fs::write(&at, bytes).unwrap();
         let reference = json!({ "blob": hash, "size": bytes.len() }).to_string();

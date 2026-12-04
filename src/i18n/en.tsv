@@ -1131,7 +1131,8 @@ Webhook 地址要以 https:// 开头。	A webhook address starts with https://.
 上传 zip	Upload a zip
 已经有一个做好的网站或网页应用？把它的文件夹压成 zip 交过来。构建结果原样放进一个端，一个字节都不改，放不进来的会列出来。进来以后都是草稿。	Already have a website or web app? Zip its folder and hand it over. The built output goes into a surface exactly as it is, not a byte changed, and whatever cannot come in is listed. Everything arrives as a draft.
 项目的 zip	The project's zip
-最大 50 MB	up to 50 MB
+文件存放：磁盘	Files kept: on disk
+文件存放：数据库（一次最多 50 MB）	Files kept: in the database (up to 50 MB at a time)
 放进哪个端	Which surface it goes into
 留空是网站本身	empty: the site itself
 这个端叫什么	What the surface is called

@@ -41,6 +41,7 @@ pub mod relay;
 pub mod release;
 pub mod access;
 pub mod backup;
+pub mod blobs;
 pub mod cache;
 pub mod convert;
 pub mod ends;

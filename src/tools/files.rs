@@ -215,7 +215,12 @@ pub(super) struct WrapProject {
     pub(super) end: String,
     /// The surface's title for people, needed when the surface is new.
     pub(super) title: Option<String>,
+    /// The zip, in base64; or, for a large one, `upload` instead.
+    #[serde(default)]
     pub(super) zip_base64: String,
+    /// The id of a zip sent in parts to /api/v1/uploads (all its bytes there).
+    #[serde(default)]
+    pub(super) upload: String,
     pub(super) note: String,
     /// Also delete this surface's files that the project no longer has (functions under _fn are kept).
     #[serde(default)]
@@ -331,7 +336,7 @@ pub(super) fn write_site_file(conn: &Connection, actor: &Actor, a: WriteSiteFile
 /// Stages a checked file as a draft, hand edits from the canvas following their elements into it.
 pub(super) fn store_site_file(conn: &Connection, actor: &Actor, path: &str, content: String, note: &str, replace_hand_edits: bool) -> Result<(), String> {
     let files = [(path.to_string(), content)];
-    let canvas = follow_hand_edits(conn, &files, replace_hand_edits)?;
+    let canvas = follow_hand_edits(conn, files.iter().map(|(p, c)| (p.as_str(), c.as_str())), replace_hand_edits)?;
     changes::stage_file(conn, actor, path, &files[0].1, note)?;
     if let Some(doc) = canvas {
         changes::save_draft(conn, actor, &Target::Setting(crate::canvas::KEY.into()), &doc, note)?;
@@ -368,11 +373,11 @@ pub(super) fn edit_site_file(conn: &Connection, actor: &Actor, a: EditSiteFile) 
 
 /// Hand edits from the canvas follow their elements into new file contents; the AI may not drop them without
 /// the user's say (`replace`). Returns the canvas document to save when it changed.
-pub(super) fn follow_hand_edits(conn: &Connection, files: &[(String, String)], replace: bool) -> Result<Option<Value>, String> {
+pub(super) fn follow_hand_edits<'a>(conn: &Connection, files: impl IntoIterator<Item = (&'a str, &'a str)>, replace: bool) -> Result<Option<Value>, String> {
     let canvas = changes::setting(conn, crate::canvas::KEY, true);
     let mut doc = canvas.clone();
     let mut lost = vec![];
-    for (path, content) in files.iter().filter(|(p, _)| p.ends_with(".html")) {
+    for (path, content) in files.into_iter().filter(|(p, _)| p.ends_with(".html")) {
         let old = crate::site::file(conn, crate::site::Mode::Preview, path)?.unwrap_or_default();
         let (moved, gone) = crate::canvas::remap(&doc, path, &old, content);
         doc = moved;
@@ -391,18 +396,21 @@ pub(super) fn follow_hand_edits(conn: &Connection, files: &[(String, String)], r
 /// The files a wrap would change (`files`, as it brings them) or delete (`gone`) whose present content was last
 /// written on the canvas (`canvas::BY_HAND`: by hand, taken back or done again, a page made there, or its looks
 /// written in at publish): the draft's note, else the note of the copy that went live last.
-fn made_by_hand(conn: &Connection, files: &[(String, String)], gone: &[String]) -> Result<Vec<String>, String> {
+fn made_by_hand(conn: &Connection, files: &[(String, crate::site::Stored)], gone: &[String]) -> Result<Vec<String>, String> {
     let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
     let mut out = vec![];
-    let brought = files.iter().map(|(p, c)| (p.as_str(), Some(c.as_str())));
+    // Each as its row would hold it: a text, a binary's base64, or a reference.
+    let brought = files.iter().map(|(p, c)| (p.as_str(), Some(match c {
+        crate::site::Stored::Text(t) => json!(t).to_string(),
+        crate::site::Stored::Blob(b) => json!(b).to_string(),
+    })));
     for (path, new) in brought.chain(gone.iter().map(|p| (p.as_str(), None))) {
         let row: Option<(Option<String>, bool, Option<String>)> = conn
             .query_row("SELECT coalesce(draft, published), draft IS NOT NULL OR draft_deleted = 1, draft_note FROM site_files WHERE path = ?1 AND draft_deleted = 0", [path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()
             .map_err(fail)?;
         let Some((now, drafted, draft_note)) = row else { continue };
-        let now: Option<String> = now.and_then(|j| serde_json::from_str(&j).ok());
-        if new.is_some() && now.as_deref() == new {
+        if new.as_deref().zip(now.as_deref()).is_some_and(|(new, now)| crate::site::same_content(path, now, new)) {
             continue;
         }
         let last = match drafted {
@@ -438,7 +446,7 @@ pub(super) fn upload_site_bundle(sys: &crate::System, conn: &Connection, actor: 
     }
     let paths: Vec<String> = files.iter().map(|(p, _)| p.clone()).collect();
     crate::ends::check_inside(&sys.name, conn, &paths)?;
-    let canvas = follow_hand_edits(conn, &files, a.replace_hand_edits)?;
+    let canvas = follow_hand_edits(conn, files.iter().map(|(p, c)| (p.as_str(), c.as_str())), a.replace_hand_edits)?;
     let fail = |e: crate::db::Error| format!("写入站点文件失败：{e}");
     let tx = conn.unchecked_transaction().map_err(fail)?;
     let mut deleted = 0;
@@ -467,9 +475,9 @@ pub(super) fn upload_site_bundle(sys: &crate::System, conn: &Connection, actor: 
 pub(super) fn zip_bytes(zip_base64: &str) -> Result<Vec<u8>, String> {
     use base64::Engine;
     let data: String = zip_base64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    // The archive itself can be no bigger than what it may unpack to.
-    if data.len() > crate::site::MAX_BUNDLE_BYTES / 3 * 4 + 8 {
-        return Err("压缩包太大：最多 50 MB。".into());
+    // Sent in one request: what a proxy in front lets through (nginx's 64 MB). A larger one comes in parts.
+    if data.len() > crate::blobs::MAX_ONE_REQUEST / 3 * 4 + 8 {
+        return Err(format!("压缩包太大：一次请求最多 {} MB，更大的分段传（/api/v1/uploads）。", crate::blobs::MAX_ONE_REQUEST >> 20));
     }
     base64::engine::general_purpose::STANDARD.decode(&data).map_err(|e| format!("zip_base64 不是有效的 base64：{e}。"))
 }
@@ -480,12 +488,29 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
     if !end.is_empty() {
         crate::ends::taken_elsewhere(app, &sys.name, end)?;
     }
-    let wrapped = crate::wrap::prepare(end, &zip_bytes(&a.zip_base64)?)?;
+    // One zip at a time into a system: two large ones would each have the disk's room to themselves.
+    let _one = crate::blobs::taking(sys)?;
+    // Binaries go beside the database as they are read, where this environment writes them there.
+    let files = crate::blobs::on_disk(&sys.home).then(|| sys.site_files());
+    let upload = a.upload.trim();
+    let wrapped = match (a.zip_base64.is_empty(), upload.is_empty()) {
+        (false, true) => crate::wrap::take(end, std::io::Cursor::new(zip_bytes(&a.zip_base64)?), files.as_deref())?,
+        (true, false) => {
+            let at = crate::blobs::finished(sys, &actor.name, upload)?;
+            let zip = std::fs::File::open(&at).map_err(|e| format!("读不了传上来的压缩包：{e}"))?;
+            crate::wrap::take(end, std::io::BufReader::new(zip), files.as_deref())?
+        }
+        _ => return Err("给 zip_base64（zip 的 base64），或者 upload（分段传完的压缩包的 id），只给一个。".into()),
+    };
     if wrapped.files.is_empty() {
         return Err(format!("这个项目里没有一个文件能放进来：{}", wrapped.report["skipped"]));
     }
     let paths: Vec<String> = wrapped.files.iter().map(|(p, _)| p.clone()).collect();
-    let canvas = follow_hand_edits(conn, &wrapped.files, a.replace_hand_edits)?;
+    let texts = wrapped.files.iter().filter_map(|(p, c)| match c {
+        crate::site::Stored::Text(t) => Some((p.as_str(), t.as_str())),
+        crate::site::Stored::Blob(_) => None,
+    });
+    let canvas = follow_hand_edits(conn, texts, a.replace_hand_edits)?;
     let fail = |e: crate::db::Error| format!("写入站点文件失败：{e}");
     let ends = crate::ends::load(conn, true);
     // What this surface holds that the project no longer has; what was written here to serve it (functions) stays.
@@ -524,6 +549,9 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
         changes::save_draft(&tx, actor, &Target::Setting(crate::canvas::KEY.into()), &doc, note)?;
     }
     tx.commit().map_err(fail)?;
+    if !upload.is_empty() {
+        crate::blobs::forget(sys, upload);
+    }
     // Another front end is in now: what the one before it was seen to ask in the preview no longer counts.
     if written > 0 || deleted > 0 {
         crate::wrap::forget_seen(sys);

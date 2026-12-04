@@ -501,7 +501,7 @@ fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan) -> 
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
     })?;
     // The bytes the files that go are stored by (`site::Stored::Blob`), in any of their versions too.
-    let mut blobs: BTreeSet<String> = BTreeSet::new();
+    let mut blobs: BTreeSet<crate::site::BlobHash> = BTreeSet::new();
     let mut vargs = vec![];
     let versions = rows(s, &format!("SELECT substr(target, 6), doc, prev FROM versions WHERE target IN (SELECT 'file:' || path FROM site_files WHERE {})", in_folders(&plan.folders, &mut vargs)), vargs, |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
@@ -545,20 +545,29 @@ fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan) -> 
         }
         made.push(dst);
     }
-    // Linked where the two folders are on one disk, copied where not: the bytes never change under their name.
-    for hash in blobs {
-        let (src, dst) = (crate::site::blob_path(&from.site_files(), &hash), crate::site::blob_path(&target.site_files(), &hash));
-        if !src.is_file() || dst.exists() {
+    // Linked where the two folders are on one disk, copied where not: the bytes never change under their name. Put
+    // as a new name even where the target has them already, so its sweep leaves them until its rows name them
+    // (`blobs::adopt`), and on the disk before those rows are written.
+    let mut adopted = vec![];
+    for hash in &blobs {
+        let dst = crate::site::blob_path(&target.site_files(), hash);
+        if !crate::site::blob_path(&from.site_files(), hash).is_file() {
             continue;
         }
-        let copied = dst.parent().map_or(Ok(()), crate::store::private_dir).and_then(|_| std::fs::hard_link(&src, &dst).or_else(|_| std::fs::copy(&src, &dst).map(drop)));
-        if let Err(e) = copied {
+        let new = !dst.exists();
+        if let Err(e) = crate::blobs::adopt(&from.site_files(), &target.site_files(), hash) {
             for f in &made {
                 let _ = std::fs::remove_file(f);
             }
             return Err(format!("复制站点文件的内容 {hash} 失败：{e}"));
         }
-        made.push(dst);
+        adopted.push(hash);
+        if new {
+            made.push(dst);
+        }
+    }
+    if !adopted.is_empty() {
+        crate::blobs::sync(&target.site_files(), &adopted)?;
     }
     Ok(made)
 }

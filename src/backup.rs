@@ -239,9 +239,9 @@ fn write_zip(dbs: &[(String, PathBuf)], format: u32, uploads: &[(String, PathBuf
 
 /// `<first two characters>/<sha256>`: where `site::blob_path` keeps bytes. The hash of a file is checked when it
 /// is restored.
-fn blob_name_ok(name: &str) -> Option<&str> {
+fn blob_name_ok(name: &str) -> Option<crate::site::BlobHash> {
     let (folder, hash) = name.split_once('/')?;
-    (crate::site::is_hash(hash) && hash.starts_with(folder) && folder.len() == 2).then_some(hash)
+    crate::site::BlobHash::parse(hash).filter(|_| hash.starts_with(folder) && folder.len() == 2)
 }
 
 /// Names the media store gives files: hex, a dot, a short extension. Anything else is not ours.
@@ -303,7 +303,7 @@ enum Entry {
     /// An upload: of which system, its name under that system's uploads.
     Upload(String, String),
     /// The bytes of a site file stored by reference: of which system, their SHA-256.
-    Blob(String, String),
+    Blob(String, crate::site::BlobHash),
 }
 
 /// What an entry of an archive is; `None`: nothing of ours.
@@ -323,7 +323,7 @@ fn entry(name: &str) -> Option<Entry> {
     let files = |rest: &str| rest.strip_prefix(crate::site::FILES_DIR)?.strip_prefix('/').map(String::from);
     let blob = |sys: &str, at: String| match at.is_empty() || (at.len() == 3 && at.ends_with('/')) {
         true => Some(Entry::Other),
-        false => blob_name_ok(&at).map(|hash| Entry::Blob(sys.into(), hash.into())),
+        false => blob_name_ok(&at).map(|hash| Entry::Blob(sys.into(), hash)),
     };
     if let Some(at) = files(name) {
         return blob(SITE, at);
@@ -361,7 +361,7 @@ pub fn unpack(bytes: &[u8], data_dir: &Path, only: Option<&str>) -> Result<Unpac
     // (entry, of which system: `None` the ledger)
     let mut dbs: Vec<(String, Option<String>)> = vec![];
     let mut upload_names: Vec<(String, String, String)> = vec![];
-    let mut blobs: Vec<(String, String, String)> = vec![];
+    let mut blobs: Vec<(String, String, crate::site::BlobHash)> = vec![];
     let mut apps: Vec<String> = vec![];
     for i in 0..zip.len() {
         let f = zip.by_index_raw(i).map_err(|e| bad(&e))?;
@@ -487,25 +487,25 @@ pub fn unpack(bytes: &[u8], data_dir: &Path, only: Option<&str>) -> Result<Unpac
             write(&mut zip, entry, &to)?;
         }
     }
-    // Named by their hash, so one that is there already is these bytes. Each is checked against its name before it
-    // is put where a site file reads it.
+    // Each is checked against its name before it is put where a site file reads it, and put as a new file even
+    // where the same bytes are there already: a running server's sweep then leaves it until the restored rows name
+    // it (`blobs::sweep_now`). All of them are on the disk before the restored databases take their place.
+    let mut put: std::collections::BTreeMap<PathBuf, Vec<&crate::site::BlobHash>> = Default::default();
     for (entry, sys, hash) in blobs.iter().filter(|(_, sys, _)| unpacked.systems.iter().any(|(s, _, _)| s == sys)) {
-        let to = crate::site::blob_path(&crate::site::files_dir(data_dir, sys), hash);
-        if to.exists() {
-            continue;
-        }
-        let part = to.with_extension(format!("restore-{}", rand_suffix()));
-        let put = to.parent().map_or(Ok(()), |d| crate::store::private_dir(d).map_err(|e| format!("创建 {} 失败：{e}", d.display()))).and_then(|_| write(&mut zip, entry, &part)).and_then(|_| {
-            use sha2::Digest;
-            let mut sha = sha2::Sha256::new();
-            std::fs::File::open(&part).and_then(|mut f| std::io::copy(&mut f, &mut sha)).map_err(|e| bad(&e))?;
-            match hex::encode(sha.finalize()) == *hash {
-                true => std::fs::rename(&part, &to).map_err(|e| format!("写入“{}”失败：{e}", to.display())),
-                false => Err(format!("备份里的“{entry}”和它的名字对不上：备份已损坏，没有恢复。")),
-            }
+        let files = crate::site::files_dir(data_dir, sys);
+        let written = crate::blobs::Writer::new(&files).and_then(|mut w| {
+            let mut f = zip.by_name(entry).map_err(|e| bad(&e))?;
+            std::io::copy(&mut (&mut f).take(MAX_UNPACKED), &mut w).map_err(|e| bad(&e))?;
+            w.finish_checked(hash).map_err(|_| format!("备份里的“{entry}”和它的名字对不上：备份已损坏，没有恢复。"))
         });
-        if let Err(e) = put {
-            let _ = std::fs::remove_file(&part);
+        if let Err(e) = written {
+            unpacked.remove();
+            return Err(e);
+        }
+        put.entry(files).or_default().push(hash);
+    }
+    for (files, hashes) in &put {
+        if let Err(e) = crate::blobs::sync(files, hashes) {
             unpacked.remove();
             return Err(e);
         }

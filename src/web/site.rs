@@ -115,7 +115,7 @@ async fn shown(app: Shared, req: Request) -> Response {
             });
             let resp = read.await.unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("服务器内部错误：{e}")).into_response());
             drop(drawing);
-            resp
+            crate::pages::sent(resp, req.method(), req.headers())
         }
     };
     // The Chinese / EN switch: remember the pick for the next pages.
@@ -213,6 +213,7 @@ async fn drafts(app: Shared, req: Request) -> Response {
     let picked = crate::i18n::from_query(req.uri().query());
     // A drafted route may be called with any method (a trial: nothing it writes is kept); the rest is read only.
     let method = req.method().as_str().to_string();
+    let (verb, headers) = (req.method().clone(), req.headers().clone());
     let (body, raw): (serde_json::Value, String) = if method == "GET" || method == "HEAD" {
         (serde_json::Value::Null, String::new())
     } else {
@@ -348,6 +349,7 @@ async fn drafts(app: Shared, req: Request) -> Response {
         }
     })
     .await
+    .map(|resp| crate::pages::sent(resp, &verb, &headers))
     .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("服务器内部错误：{e}")).into_response())
 }
 
