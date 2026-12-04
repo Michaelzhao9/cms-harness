@@ -7,8 +7,9 @@
 #   scripts/server-tests.sh                 # all of them
 #   scripts/server-tests.sh some_test_name  # what `cargo test` takes after the tests' names
 #
-# The last line is always `SERVER TESTS: ran N, failed M`. It exits 0 only when every test ran and passed: a
-# container that did not start, a test that failed or a test program that did not build or ended early is not 0.
+# The last line is always `SERVER TESTS: ran N, failed M`, a stopped run's too. It exits 0 only when every test ran
+# and passed: a container that did not start, a test that failed, a test program that did not build or ended early,
+# no test at all (a name that matches none) or a stop is not 0.
 #
 # Ports, when the default ones are taken: HC_TEST_PG_PORT, HC_TEST_MYSQL_PORT, HC_TEST_PG10_PORT, HC_TEST_PG96_PORT.
 set -u
@@ -23,8 +24,14 @@ out=$(mktemp)
 # reaches it fails.
 within() { perl -e 'alarm shift; exec @ARGV' "$@"; }
 gone() { within 60 docker rm -f "$pg" "$my" "$pg10" "$pg96" >/dev/null 2>&1 || true; rm -f "$out" "$out.status"; }
+# What the test programs have said so far: `test result: ok. 6 passed; 1 failed; …`, one line for each that ran to
+# its end.
+counted() {
+	ran=$(awk '/^test result:/ { n += $4 + $6 } END { print n + 0 }' "$out")
+	failed=$(awk '/^test result:/ { n += $6 } END { print n + 0 }' "$out")
+}
 trap gone EXIT
-trap 'exit 130' INT TERM
+trap 'counted; echo "stopped" >&2; echo "SERVER TESTS: ran $ran, failed $failed"; exit 130' INT TERM
 within 60 docker rm -f "$pg" "$my" "$pg10" "$pg96" >/dev/null 2>&1
 
 # Nothing was run: said, and not 0.
@@ -70,10 +77,9 @@ export HC_TEST_PG_TOO_OLD_URL="postgres://postgres:$pw@127.0.0.1:$pg96_port/hc_t
 	cargo test --no-fail-fast --test owndb_servers --test appforms_kinds --test owncoll_servers --test owndb_review -- "$@" 2>&1
 	echo $? >"$out.status"
 } | tee "$out"
-# `test result: ok. 6 passed; 1 failed; …`, one line for each test program that ran to its end.
-ran=$(awk '/^test result:/ { n += $4 + $6 } END { print n + 0 }' "$out")
-failed=$(awk '/^test result:/ { n += $6 } END { print n + 0 }' "$out")
 status=$(cat "$out.status")
+counted
 [ "$status" = 0 ] || [ "$failed" != 0 ] || echo "cargo test ended with $status: a test program did not build or ended early" >&2
+[ "$ran" != 0 ] || echo "no test ran: nothing matches the name given" >&2
 echo "SERVER TESTS: ran $ran, failed $failed"
-[ "$status" = 0 ] && [ "$failed" = 0 ]
+[ "$status" = 0 ] && [ "$failed" = 0 ] && [ "$ran" != 0 ]
