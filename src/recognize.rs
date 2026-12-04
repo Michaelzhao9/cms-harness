@@ -1814,16 +1814,13 @@ fn found(end: &str, pages: &[&str], at: &At, texts: &Texts, mut facts: Vec<Facts
     // A page a person put into a family, or into none (`""`), is put there. One put into a family that is not there
     // any more stays where it is found, and the correction is shown (`orphans`).
     let of_id: HashMap<&str, usize> = ids.iter().enumerate().map(|(k, id)| (id.as_str(), k)).collect();
-    let moved: Vec<(usize, Option<usize>)> = corrections["pages"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(p, to)| {
-            let page = at.get(p)?;
-            match to.as_str()? {
-                "" => Some((page, None)),
-                id => of_id.get(id).map(|k| (page, Some(*k))),
-            }
+    let moves = Moves::of(&corrections);
+    let moved: Vec<(usize, Option<usize>)> = pages
+        .iter()
+        .enumerate()
+        .filter_map(|(page, p)| match moves.to(p)? {
+            "" => Some((page, None)),
+            id => of_id.get(id).map(|k| (page, Some(*k))),
         })
         .collect();
     if !moved.is_empty() {
@@ -2080,7 +2077,68 @@ fn found(end: &str, pages: &[&str], at: &At, texts: &Texts, mut facts: Vec<Facts
 }
 
 /// What the lens says of itself, for a person who opens it.
-const ABOUT: &str = "认网站认出来的：每组页面（family）是一条规则，signature 是这组页面在框架之外共同骨架的样子（框架见 frames），fields 里每个字段的 places 是它在页面里的位置（元素一层层的路径，不是文件里的字节位置；[*] 是一组重复的东西，比如一组图片），values 是这个字段见到的几个值。sample_pages 是这组的几个页面，下次认的时候这组照着它们留住自己的 id。frames 是每种语言的页面共有的框架（页头、页脚、导航）。listing_of 写着的组是列出另一组的列表页，不是写出来的内容。members 写着的组是导航直接连到的单独页面（关于我们、联系我们这类），这些页面就在这一组。字段的 label 是页面上写在它前面、给它起名的字（after_colon 的字段是值开头冒号前的字），改了名字也不变；写回前先看它还在不在。字段的 title_suffix 是网站名（大多数页面标题结尾共有的那几个字），显示标题时去掉；改了标题写回页面时，结尾要接回它。langs_cut 写着的端语言太多，只分开了先见到的几种，其余语言的页面当作没写语言。corrections 是人改过的：families 里按组的 id 改名字（name）、隐藏（hidden）、说它是不是列表页（listing_of：另一组的 id，或者 false）、新建一组（made：true，再在 pages 里把页面放进这个 id），fields 里按字段 id 改名字、类型（kind）、隐藏；pages 里把某个页面放进某一组（写组的 id）或不放进任何一组（写空字符串）。重新认网站时只重算上面这些规则，corrections 原样留着；对不上现在认出来的组和字段的，照样留着，read_recognized 的 orphaned 列出它们。";
+const ABOUT: &str = "认网站认出来的：每组页面（family）是一条规则，signature 是这组页面在框架之外共同骨架的样子（框架见 frames），fields 里每个字段的 places 是它在页面里的位置（元素一层层的路径，不是文件里的字节位置；[*] 是一组重复的东西，比如一组图片），values 是这个字段见到的几个值。sample_pages 是这组的几个页面，下次认的时候这组照着它们留住自己的 id。frames 是每种语言的页面共有的框架（页头、页脚、导航）。listing_of 写着的组是列出另一组的列表页，不是写出来的内容。members 写着的组是导航直接连到的单独页面（关于我们、联系我们这类），这些页面就在这一组。字段的 label 是页面上写在它前面、给它起名的字（after_colon 的字段是值开头冒号前的字），改了名字也不变；写回前先看它还在不在。字段的 title_suffix 是网站名（大多数页面标题结尾共有的那几个字），显示标题时去掉；改了标题写回页面时，结尾要接回它。langs_cut 写着的端语言太多，只分开了先见到的几种，其余语言的页面当作没写语言。corrections 是人改过的：families 里按组的 id 改名字（name）、隐藏（hidden）、说它是不是列表页（listing_of：另一组的 id，或者 false）、新建一组（made：true，再在 pages 里把页面放进这个 id），fields 里按字段 id 改名字、类型（kind）、隐藏；pages 里把某个页面放进某一组（写组的 id）或不放进任何一组（写空字符串）；键也可以是一个文件夹（以 / 结尾：里面所有页面）或一个地址样式（* 是除了 / 以外的任意几个字，比如 show-*.html），一行管任意多个页面，页面自己那一行先算，其次是最长的那一行，文件夹和样式只用前 200 行。重新认网站时只重算上面这些规则，corrections 原样留着；对不上现在认出来的组和字段的，照样留着，read_recognized 的 orphaned 列出它们。";
+
+/// Most folder and pattern lines of `corrections.pages` used: each is tried on every page.
+const MAX_MOVES: usize = 200;
+
+/// Where a person put pages (`corrections.pages`): by a page's own address, by a folder (`news/`: every page under
+/// it), or by an address pattern (`show-*.html`: `*` is any characters but `/`), each to a family's id or to none
+/// (`""`). A page's own line wins, then the longest folder or pattern that takes it. One line moves any number of
+/// pages, past the 25,000 or so lines of their own one lens can hold.
+struct Moves<'a> {
+    pages: Option<&'a serde_json::Map<String, Value>>,
+    rules: Vec<(&'a str, &'a str)>,
+}
+
+impl<'a> Moves<'a> {
+    fn of(corrections: &'a Value) -> Moves<'a> {
+        let pages = corrections["pages"].as_object();
+        let mut rules: Vec<(&str, &str)> =
+            pages.into_iter().flatten().filter(|(k, _)| k.ends_with('/') || k.contains('*')).filter_map(|(k, to)| Some((k.as_str(), to.as_str()?))).take(MAX_MOVES).collect();
+        rules.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+        Moves { pages, rules }
+    }
+
+    /// Where page `page` was put: a family's id, `""` for none.
+    fn to(&self, page: &str) -> Option<&'a str> {
+        if let Some(to) = self.pages.and_then(|m| m.get(page)).and_then(Value::as_str) {
+            return Some(to);
+        }
+        self.rules.iter().find(|(rule, _)| takes(rule, page)).map(|(_, to)| *to)
+    }
+}
+
+/// Whether folder or pattern `rule` takes page `page`: a folder (`a/*/`) every page under it, a pattern
+/// (`a/show-*.html`) the pages it spells; a `*` never takes a `/`.
+fn takes(rule: &str, page: &str) -> bool {
+    let folder = rule.ends_with('/');
+    let parts: Vec<&str> = rule.trim_end_matches('/').split('/').collect();
+    let names: Vec<&str> = page.split('/').collect();
+    (if folder { names.len() > parts.len() } else { names.len() == parts.len() }) && parts.iter().zip(&names).all(|(p, n)| spells(p.as_bytes(), n.as_bytes()))
+}
+
+/// Whether `p`, where `*` is any run of characters, spells `t`.
+fn spells(p: &[u8], t: &[u8]) -> bool {
+    let (mut i, mut j, mut star, mut from) = (0, 0, None, 0);
+    while j < t.len() {
+        if i < p.len() && p[i] == b'*' {
+            star = Some(i);
+            from = j;
+            i += 1;
+        } else if i < p.len() && p[i] == t[j] {
+            i += 1;
+            j += 1;
+        } else if let Some(s) = star {
+            i = s + 1;
+            from += 1;
+            j = from;
+        } else {
+            return false;
+        }
+    }
+    p[i..].iter().all(|&c| c == b'*')
+}
 
 /// What a person corrected that no longer meets what was recognized: a family that is not there, a field its
 /// family does not have, a page put into a family that is not there, a list page said to list one that is not
@@ -2726,6 +2784,8 @@ struct Lookup<'a> {
     cut: Option<HashSet<&'a str>>,
     /// The pages a family names as its own (`members`: the pages of their own the navigation links to).
     members: HashMap<&'a str, &'a Value>,
+    /// Where a person put pages.
+    moves: Moves<'a>,
 }
 
 impl<'a> Lookup<'a> {
@@ -2743,14 +2803,14 @@ impl<'a> Lookup<'a> {
         let frames = lens["frames"].as_array().into_iter().flatten().filter(|f| f["end"] == end).filter_map(|f| Some((f["lang"].as_str()?, unhex(&f["signature"])))).collect();
         let members = families.iter().flat_map(|f| f["members"].as_array().into_iter().flatten().filter_map(move |p| Some((p.as_str()?, *f)))).collect();
         let cut = lens["langs_cut"].as_array().is_some_and(|c| c.iter().any(|e| e == end)).then(|| families.iter().map(|f| f["lang"].as_str().unwrap_or_default()).collect());
-        Lookup { lens, families, sigs, rare, index, frames, cut, members }
+        Lookup { lens, families, sigs, rare, index, frames, cut, members, moves: Moves::of(&lens["corrections"]) }
     }
 
     /// The family page `path` (its skeleton `sig`, its language `lang`) is in: where a person put it (`""` for none)
     /// when that family is there; else the family that names it (`members`); else the family of its language that
     /// shares the most of its own parts (its skeleton less its frame), at least `SAME`. A page put into a family that is not there any more is never left out of every family.
     fn family(&self, path: &str, sig: &[u64], lang: &str) -> Option<&'a Value> {
-        match self.lens["corrections"]["pages"][path].as_str() {
+        match self.moves.to(path) {
             Some("") => return None,
             Some(to) => {
                 if let Some(f) = self.lens["families"].as_array().into_iter().flatten().find(|f| f["id"] == to) {

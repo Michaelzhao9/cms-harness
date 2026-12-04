@@ -290,3 +290,28 @@ fn read_recognized_refuses_a_surface_that_is_not_there() {
     let e = err(&app, &reader(), "read_recognized", json!({ "end": "nope" }));
     assert!(e.contains("nope"), "{e}");
 }
+
+/// Past the 25,000 or so pages a lens can move one line each: a folder of 26,000 pages is taken out of its family
+/// by one line, and the lens stays small. How long it took is printed.
+#[test]
+fn twenty_six_thousand_pages_are_moved_by_one_line() {
+    within("26,000 pages moved by one line", || {
+        let app = app();
+        let n = 26_000;
+        let mut files: Vec<(String, String)> = (0..n).map(|i| (format!("old/note-{i}.html"), page(&format!("Note {i}"), &format!("<h1>Note {i}</h1><p class=\"date\">2020-01-{:02}</p>", 1 + i % 28)))).collect();
+        files.push(("index.html".into(), page("Home", "<p>Hello.</p>")));
+        let wrapped = wrap_as(&app, &builder(), "", &files).expect("the wrap goes in");
+        let held = |found: &Value| found["families"].as_array().unwrap().iter().map(|f| f["pages"].as_u64().unwrap()).max().unwrap_or(0);
+        assert_eq!(held(&wrapped["recognized"]), n as u64, "one family of them all: {}", wrapped["recognized"]);
+        let lens = |app: &Shared| cms_harness::site::file(&app.conn(), cms_harness::site::Mode::Preview, cms_harness::recognize::LENS).unwrap().unwrap();
+        let mut l: Value = serde_json::from_str(&lens(&app)).unwrap();
+        l["corrections"]["pages"] = json!({ "old/": "" });
+        ok(&app, &builder(), "write_site_file", json!({ "path": cms_harness::recognize::LENS, "content": serde_json::to_string_pretty(&l).unwrap(), "note": "挪页面" }));
+        let found = cms_harness::recognize::run(&app.site(), &app.conn(), &builder(), "", "再认一次").unwrap();
+        assert_eq!(held(&found), 0, "none of them is in a family now: {found}");
+        assert!(found["not_kept"].is_null() && found["lens"].is_string(), "the lens is drafted: {found}");
+        let after = lens(&app);
+        println!("lens after: {} bytes", after.len());
+        assert!(after.len() < 64 << 10, "one line, however many pages: {} bytes", after.len());
+    });
+}

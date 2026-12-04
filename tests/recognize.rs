@@ -1012,3 +1012,38 @@ async fn a_recognized_page_is_edited_in_a_form_and_written_back_exactly() {
         assert_eq!(left, Vec::<&str>::new(), "{at} still shows Chinese");
     }
 }
+
+/// A person moves pages by a folder or an address pattern in one line of the lens, as many as it takes: a page's
+/// own line wins, then the longest folder or pattern; a `*` never takes a `/`.
+#[test]
+fn pages_are_moved_by_a_folder_or_a_pattern_in_one_line() {
+    let app = app();
+    let mut files = site();
+    // Three notes in a folder of their own, shaped as the others.
+    for i in 1..=3 {
+        let body = format!("<h1>Old note {i}</h1><p class=\"date\">2020-0{i}-1{i}</p><div class=\"text\"><p>Long ago, number {i}.</p></div>");
+        files.push((format!("old/note-{i}.html"), layout(&format!("Old note {i}"), "news.html", &body).into_bytes()));
+    }
+    wrap(&app, &files, false);
+    let l = lens(&app);
+    let products = family(&l, "Products")["id"].as_str().unwrap().to_string();
+    let news = family(&l, "News")["id"].as_str().unwrap().to_string();
+    let members = |l: &Value, id: &str, path: &str| {
+        let html = cms_harness::site::file(&app.conn(), cms_harness::site::Mode::Preview, path).unwrap().unwrap();
+        recognize::family_of(l, "", path, &html).is_some_and(|f| f["id"] == id)
+    };
+    assert!(members(&l, &news, "old/note-2.html"), "a note wherever it is");
+
+    let mut l = lens(&app);
+    l["corrections"]["pages"] = json!({ "item-1*.html": "", "item-10.html": products, "old/": "", "o*/note-3.html": news, "*note-2.html": news });
+    ok(&app, &builder(), "write_site_file", json!({ "path": LENS, "content": serde_json::to_string_pretty(&l).unwrap(), "note": "挪页面" }));
+    let found = rerun(&app);
+    let l = lens(&app);
+    let pages = |name: &str| found["families"].as_array().unwrap().iter().find(|f| f["name"] == name).map(|f| f["pages"].clone());
+    // item-1, -11 and -12 are out, item-10's own line keeps it in; the old notes' folder is out but for note-3,
+    // which a longer line takes; `*note-2.html` takes no page in a folder.
+    assert_eq!(pages("Products"), Some(json!(9)), "{found:#}");
+    assert!(!members(&l, &products, "item-11.html") && members(&l, &products, "item-10.html") && members(&l, &products, "item-2.html"));
+    assert!(!members(&l, &news, "old/note-1.html") && !members(&l, &news, "old/note-2.html") && members(&l, &news, "old/note-3.html"));
+    assert_eq!(pages("News"), Some(json!(7)), "{found:#}");
+}
