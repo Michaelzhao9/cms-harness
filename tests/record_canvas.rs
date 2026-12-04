@@ -329,6 +329,50 @@ async fn an_editor_writes_paragraph_after_paragraph_and_styles_stay_a_builders()
     assert_eq!(stored(&app, id).get("_page"), None);
 }
 
+/// What the admin sends to take out the paragraph Enter began, once the person left it without a word: the
+/// paragraph's place as that load had it, and the step of the line that began it (`dropBegun`).
+async fn drop_begun(app: &cms_harness::Shared, s: &(String, String), src: &str, entry: &str) -> (StatusCode, String) {
+    let (status, _, body) = post_form(app, "/admin/canvas/text", Some(s), &[("src", src), ("tag", "p"), ("text", ""), ("was", ""), ("begun", entry)]).await;
+    (status, body)
+}
+
+/// The paragraph Enter began goes when the admin takes it out only while it is still the one begun: nothing changed
+/// in the text since the step that began it. Once it went another way (deleted, or the Enter taken back), what sits
+/// at its place now stays, a paragraph that holds only a picture too.
+#[tokio::test]
+async fn the_paragraph_enter_began_is_taken_out_only_while_it_is_still_the_one_begun() {
+    let app = app();
+    news_site(&app, false);
+    let s = admin_session(&app, "builder").await;
+    let (id, _) = made(&app, &s).await;
+    let pic = "<p>一</p><p><img src=\"/uploads/a.png\" alt=\"图\"></p>";
+    ok(&app, &editor(), "update_record", json!({ "id": id, "data": { "body": pic }, "note": "n" }));
+    assert_eq!(data(&app, id)["body"], pic);
+    let body = |n: usize| format!("_hc/r/{id}/body.html#{n}");
+    let enter = || async { sent(&app, &s, "/admin/canvas/text", &[("src", &body(1)), ("tag", "p"), ("text", "一"), ("next", "1")]).await };
+    let out = enter().await;
+    assert_eq!(out["edit"].as_str(), Some(body(2).as_str()), "{out}");
+    // Deleted with the bar: the picture's paragraph is at its place now.
+    sent(&app, &s, "/admin/canvas/element", &[("src", &body(2)), ("tag", "p"), ("action", "remove")]).await;
+    assert_eq!(data(&app, id)["body"], pic);
+    let (status, said) = drop_begun(&app, &s, &body(2), &out["entry"].to_string()).await;
+    assert_eq!((status, data(&app, id)["body"].as_str()), (StatusCode::CONFLICT, Some(pic)), "after a delete: {said}");
+    // The Enter taken back.
+    let out = enter().await;
+    let (status, _, said) = post_form(&app, &format!("/admin/hand/{}/undo", out["entry"]), Some(&s), &[]).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert_eq!(data(&app, id)["body"], pic);
+    let (status, said) = drop_begun(&app, &s, &body(2), &out["entry"].to_string()).await;
+    assert_eq!((status, data(&app, id)["body"].as_str()), (StatusCode::CONFLICT, Some(pic)), "after the Enter was taken back: {said}");
+    // Without the step, nothing says it is the one begun.
+    let out = enter().await;
+    let (status, said) = drop_begun(&app, &s, &body(2), "").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    // Still the one begun: it goes.
+    let (status, said) = drop_begun(&app, &s, &body(2), &out["entry"].to_string()).await;
+    assert_eq!((status, data(&app, id)["body"].as_str()), (StatusCode::OK, Some(pic)), "{said}");
+}
+
 /// A multipart POST with the admin session: fields, then one image file `file`.
 async fn post_image(app: &cms_harness::Shared, s: &(String, String), fields: &[(&str, &str)]) -> Value {
     let mut png = std::io::Cursor::new(Vec::new());

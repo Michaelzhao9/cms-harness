@@ -318,7 +318,8 @@ async fn words_written_on_the_page_land_in_the_file_they_are_in() {
     // The paragraph is the page's. Ended with Enter, the next paragraph begins after it, to go on writing in.
     let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#1"), ("text", "欢迎光临"), ("next", "1")]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["edit"], "index.html#2", "{body}");
+    let enter: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(enter["edit"], "index.html#2", "{body}");
     assert!(draft(&app, "index.html").contains("<p>欢迎光临</p><p></p>"));
     // Nothing said of a paragraph that has words (a page's script emptied it on screen; the admin taking back one it
     // began, at an address the page has moved): refused, the file as it was.
@@ -326,8 +327,9 @@ async fn words_written_on_the_page_land_in_the_file_they_are_in() {
     let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#1"), ("text", ""), ("was", "")]).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(draft(&app, "index.html"), before);
-    // Left with nothing in it, that paragraph goes again.
-    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#2"), ("text", ""), ("was", "")]).await;
+    // Left with nothing in it, that paragraph goes again: taken out by the admin, named with the step that began it
+    // (nothing changed in the file since).
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#2"), ("tag", "p"), ("text", ""), ("was", ""), ("begun", &enter["entry"].to_string())]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(draft(&app, "index.html").contains("<p>欢迎光临</p>{% endblock %}"), "{}", draft(&app, "index.html"));
     // Drafts until published.

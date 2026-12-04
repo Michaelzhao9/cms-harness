@@ -1443,15 +1443,18 @@ let lastSel = null; // the one selected before: a gesture made on it may still b
 let typedIn = null; // the element selected last: {src, tag}
 let goOn = null; // the paragraph to go on writing in once the preview has loaded again
 let goOnTag = 'p';
+let goOnEntry = null; // the step of the line that began it
 // That paragraph while it is being written in: begun empty by Enter. An edit the person ends sends its words (none
 // takes it out again); one that ends without the person (the page drew it away) sends nothing, the frame may not
 // ask for it, and the admin takes the paragraph out itself (`dropBegun`), which the server does only while it is
-// empty in its file. It is said of the load that drew it (`drawn`, `page`): the frame may be on another page now.
+// empty in its file. It is said of the load that drew it (`drawn`, `page`): the frame may be on another page now. Its
+// place is named with the step that began it (`entry`): the server takes it out only while nothing changed there since,
+// so another element that came to that place (it was deleted, the Enter taken back) is never taken for it.
 let begun = null;
 function dropBegun() {
-  const { src, tag, drawn, page } = begun;
+  const { src, tag, drawn, page, entry } = begun;
   begun = null;
-  canvasSave('/admin/canvas/text', { src, tag, text: '', was: '', field: '', page, drawn })
+  canvasSave('/admin/canvas/text', { src, tag, text: '', was: '', field: '', page, drawn, begun: String(entry ?? '') })
     .then((out) => { if (out.reload) reloadFrames(); })
     .catch(() => {});
 }
@@ -1493,7 +1496,7 @@ if (frame) {
       queueMicrotask(() => canvasWhy(whyTaken(c), tr(`把“${c.was}”改成“${c.text}”`, `Change “${c.was}” to “${c.text}”`)));
     } else if (m.type === 'hc:ready' && goOn) {
       post({ type: 'hc:edit', src: goOn });
-      begun = { src: goOn, tag: goOnTag, drawn: shown?.drawn || '', page: shown?.file || '' };
+      begun = { src: goOn, tag: goOnTag, entry: goOnEntry, drawn: shown?.drawn || '', page: shown?.file || '' };
       goOn = null;
     } else if (m.type === 'hc:text' && m.refused === 'pieces') {
       const was = String(m.was || '');
@@ -1512,6 +1515,7 @@ if (frame) {
       canvasSave('/admin/canvas/text', { src: m.src, tag, text: m.text, was: typeof m.was === 'string' ? m.was : '', pieces, field, next: m.next ? '1' : '', page: shown?.file || '' })
         .then((out) => {
           goOn = typeof out.edit === 'string' ? out.edit : null;
+          goOnEntry = goOn ? out.entry : null;
           // As the server begins it: an item after an item, else a paragraph.
           goOnTag = tag === 'li' ? 'li' : 'p';
           // A record that was never live took its address from the title just written: its page is there now.

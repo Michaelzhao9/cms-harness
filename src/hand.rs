@@ -219,6 +219,14 @@ pub fn newest(conn: &Connection) -> Result<HashMap<String, i64>, String> {
     Ok(out)
 }
 
+/// Whether entry `id` stands and `target` is as it left it: nothing changed it since.
+pub fn left_as_is(conn: &Connection, id: i64, target: &Target) -> Result<bool, String> {
+    let Some(e) = get(conn, id)? else { return Ok(false) };
+    let target = target.to_string();
+    let Some(s) = e.states.iter().find(|s| s.target == target) else { return Ok(false) };
+    Ok(e.standing() && s.after == print_now(conn, &target)?)
+}
+
 pub fn get(conn: &Connection, id: i64) -> Result<Option<Entry>, String> {
     conn.query_row(&format!("SELECT {COLUMNS} FROM hand_edits WHERE id = ?1"), [id], read).optional().map_err(db)
 }

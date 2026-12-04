@@ -96,6 +96,10 @@ pub struct TextForm {
     /// The template of the page the preview shows, as the preview's own script read it before the page's scripts ran.
     #[serde(default)]
     page: String,
+    /// Sent by the admin when it takes out the paragraph Enter began, which the person left without a word
+    /// (`dropBegun`): the step of the line that began it, as the answer to that Enter said (`entry`).
+    #[serde(default)]
+    begun: Option<String>,
 }
 
 /// An edit whose element no longer shows what the person saw when they began typing in it: a conflict (409), told
@@ -578,6 +582,19 @@ pub async fn text(app: Office, Extension(user): Extension<AdminUser>, Form(f): F
         on_drawn(&user, &f.drawn, &f.src, &[])?;
         let conn = app.sys.conn();
         let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
+        // The paragraph Enter began, named by its place as the load that drew it had it: still that paragraph only
+        // while nothing changed where it is since the step that began it. Deleted, taken back, or the text written
+        // since, its place may hold another element now, which stays.
+        if let Some(entry) = &f.begun {
+            let target = match canvas::record_of(&path) {
+                Some((id, _)) => Target::Record(id),
+                None => Target::File(path.clone()),
+            };
+            let still = entry.parse().is_ok_and(|id| hand::left_as_is(&conn, id, &target).unwrap_or(false));
+            if !still || !f.text.trim().is_empty() {
+                return Err(Out::Fail(StatusCode::CONFLICT, NOT_SEEN.into()));
+            }
+        }
         // The words go only into an element that shows now what the person saw when they began: a page's script
         // may have marked another element as the one being typed in.
         let seen = f.was.as_deref().is_none_or(|was| canvas::shows_in(&source, &tag, was));
