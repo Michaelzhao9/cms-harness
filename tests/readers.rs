@@ -379,8 +379,8 @@ async fn a_system_with_every_reader_out_holds_up_no_other_systems_requests() {
     };
     let max = taken.recv().unwrap();
     assert!(max > 0 && b.readers() == (max, 0, max), "every one of b's readers is out: {:?}", b.readers());
-    // What the door read of b is no longer fresh.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // b is written to meanwhile: what the server read of it (its 端, its routes) is out of date.
+    drop(b.conn());
 
     let (mut slowest, mut client, started) = (Duration::ZERO, 100, std::time::Instant::now());
     while started.elapsed() < Duration::from_secs(2) {

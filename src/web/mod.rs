@@ -288,7 +288,7 @@ async fn guard_in(app: Shared, mut req: Request, next: Next) -> Response {
 /// Whether a route of some system's back end answers `method` on `path`, going by the routes each system last read
 /// (`System::routes_seen`): what the shield is told, so that an address a back end answers is a call and not a
 /// page wherever it lies. No query for a system nothing wrote to since; one that was written to is read again
-/// first, off this thread. Which system the request is for is not known yet, and need not be: a route of any of
+/// first, off this thread, unless every reader of it is out (`System::routes_now`). Which system the request is for is not known yet, and need not be: a route of any of
 /// them makes the address a back end's.
 async fn routed(app: &Shared, method: &Method, path: &str) -> bool {
     if crate::appdata::reserved(path) {
@@ -297,7 +297,7 @@ async fn routed(app: &Shared, method: &Method, path: &str) -> bool {
     let systems = app.systems();
     let stale: Vec<_> = systems.iter().filter(|s| s.routes_seen().1).cloned().collect();
     if !stale.is_empty() {
-        let _ = tokio::task::spawn_blocking(move || stale.iter().for_each(|s| drop(s.routes(&s.read())))).await;
+        let _ = tokio::task::spawn_blocking(move || stale.iter().for_each(|s| drop(s.routes_now()))).await;
     }
     systems.iter().any(|s| crate::appdata::find(&s.routes_seen().0, method.as_str(), path).is_some())
 }
@@ -595,9 +595,12 @@ pub async fn security_headers(State(app): State<Shared>, mut req: Request, next:
     let door = move || {
         let plan = address::plan(&a, &host, &method, &p, query.as_deref());
         let sys = address::system_for(&a, &plan, &method, &p, query.as_deref(), &sent);
-        // Asked only of a request that stays: one on an 端's own host (another system's, maybe) reads the site nothing.
-        let language = matches!(plan, address::Plan::Stay).then(|| address::language_origin(&a, &host)).flatten();
-        (a.admin_address(), crate::ends::on_subdomains(&a), plan, crate::serve::ours(&a, &host), language, sys)
+        let admin = a.admin_address();
+        // Asked only of a request that stays, and not on the admin's host: one on an 端's own host (another system's,
+        // maybe) or the admin's reads the site nothing.
+        let elsewhere = !matches!(plan, address::Plan::Stay) || admin.as_deref().is_some_and(|ad| address::host_key(ad) == address::host_key(&host));
+        let language = (!elsewhere).then(|| address::language_origin(&a, &host)).flatten();
+        (admin, crate::ends::on_subdomains(&a), plan, crate::serve::ours(&a, &host), language, sys)
     };
     let decided = match own_host.then(|| crate::cache::at_once(&door)).flatten() {
         Some(decided) => decided,
