@@ -143,6 +143,17 @@ enum Cut {
 struct Proxy {
     port: u16,
     cut: std::sync::Arc<std::sync::Mutex<Cut>>,
+    /// The server's end of each connection made through it, closed when it goes: a connection held open would
+    /// keep its transaction, and the locks a later test's reset waits for, until the server gave up on it.
+    ends: std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        for end in self.ends.lock().unwrap().drain(..) {
+            let _ = end.shutdown(std::net::Shutdown::Both);
+        }
+    }
 }
 
 impl Proxy {
@@ -153,9 +164,12 @@ impl Proxy {
         let port = listener.local_addr().unwrap().port();
         let cut = std::sync::Arc::new(std::sync::Mutex::new(Cut::Nothing));
         let given = cut.clone();
+        let ends = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let made = ends.clone();
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
                 let Ok(server) = std::net::TcpStream::connect(&target) else { continue };
+                made.lock().unwrap().push(server.try_clone().unwrap());
                 for (mut from, mut to, answers) in [(client.try_clone().unwrap(), server.try_clone().unwrap(), false), (server, client, true)] {
                     let cut = given.clone();
                     std::thread::spawn(move || {
@@ -207,7 +221,7 @@ impl Proxy {
                 }
             }
         });
-        Proxy { port, cut }
+        Proxy { port, cut, ends }
     }
 
     /// `url` through the proxy.
@@ -710,19 +724,37 @@ fn a_commit_after_a_failed_statement_keeps_nothing_and_says_so() {
         let mut db = owndb::connect(&kind.url, "site").unwrap();
         db.batch(kind.reset).unwrap();
         db.batch("CREATE TABLE half(id INTEGER PRIMARY KEY)").unwrap();
-        db.begin(Begin::Write).unwrap();
-        db.run("INSERT INTO half VALUES (1)", &[], Want::Run).unwrap();
-        match kind.name {
-            // Postgres ends a transaction's use at its first failed statement, and answers its COMMIT with ROLLBACK.
-            "Postgres" => assert!(db.run("SELECT no_such_column FROM half", &[], Want::All).is_err()),
+        // Each is caught by one guard alone.
+        let ways: &[&str] = match kind.name {
+            // A failed statement: Postgres answers the COMMIT after it with ROLLBACK, which the driver does not
+            // show. Caught by the statement sent with the COMMIT.
+            // A failed question about the transaction, the failure then taken back to a savepoint: the server
+            // would commit what came before it, but the run could not be asked whether it wrote. Caught by `dead`.
+            "Postgres" => &["failed", "unasked"],
             // MySQL ends one itself (a deadlock), and then keeps nothing of it: the driver was not told.
-            _ => db.batch("ROLLBACK").unwrap(),
+            _ => &["ended"],
+        };
+        for way in ways {
+            db.begin(Begin::Write).unwrap();
+            db.run("INSERT INTO half VALUES (1)", &[], Want::Run).unwrap();
+            match *way {
+                "failed" => assert!(db.run("SELECT no_such_column FROM half", &[], Want::All).is_err()),
+                "unasked" => {
+                    db.batch("SAVEPOINT before").unwrap();
+                    assert!(db.run("SELECT no_such_column FROM half", &[], Want::All).is_err());
+                    assert_eq!(db.written(), None);
+                    db.batch("ROLLBACK TO SAVEPOINT before").unwrap();
+                }
+                _ => {
+                    db.batch("ROLLBACK").unwrap();
+                    assert!(db.written() != Some(true), "{}", kind.name);
+                }
+            }
+            assert!(db.commit().is_err(), "{} {way}: a commit that kept nothing is not said to have kept it", kind.name);
+            assert!(!db.in_transaction(), "{} {way}", kind.name);
+            let (n, _) = db.run("SELECT count(*) AS n FROM half", &[], Want::One).unwrap();
+            assert_eq!(n[0]["n"], 0, "{} {way}", kind.name);
         }
-        assert!(db.written() != Some(true) || kind.name == "Postgres", "{}", kind.name);
-        assert!(db.commit().is_err(), "{}: a commit that kept nothing is not said to have kept it", kind.name);
-        assert!(!db.in_transaction(), "{}", kind.name);
-        let (n, _) = db.run("SELECT count(*) AS n FROM half", &[], Want::One).unwrap();
-        assert_eq!(n[0]["n"], 0, "{}", kind.name);
         // The connection is fit for the next transaction.
         db.begin(Begin::Write).unwrap();
         db.run("INSERT INTO half VALUES (2)", &[], Want::Run).unwrap();
