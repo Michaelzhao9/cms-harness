@@ -41,6 +41,7 @@ const USAGE: &str = "用法：
   cms-harness restore <文件.zip> [系统]                用备份替换整个环境；写了系统就只恢复它（先停掉正在运行的服务）
   cms-harness export <目录> [系统]                     把一个系统（不写是 site）的线上网站导出成静态文件（HC_ORIGIN 设成它要放的网址）
   cms-harness take-out <系统> [目录]                   把一个系统整个拿出去，独立运行：前端、数据、人员、接口说明，不带 harness 的任何东西
+  cms-harness move-content <系统> [--back]             把一个系统的线上内容搬进它自己的数据库（只做 SQLite），--back 搬回 harness
   cms-harness version                                  打印在这里运行的版本";
 
 fn env(name: &str, default: &str) -> String {
@@ -58,7 +59,7 @@ fn main() -> ExitCode {
     // Check the command before anything is created on disk.
     let known = match args.first().map(String::as_str) {
         None => true,
-        Some("admin" | "key" | "admin-origin" | "restore" | "export" | "take-out" | "rehearse") => args.len() >= 2,
+        Some("admin" | "key" | "admin-origin" | "restore" | "export" | "take-out" | "rehearse" | "move-content") => args.len() >= 2,
         Some("backup" | "version") => true,
         Some(_) => false,
     };
@@ -315,6 +316,28 @@ fn main() -> ExitCode {
                     if !t.site.skipped.is_empty() {
                         println!("这些地址没有拿到页面或文件（括号里是状态码），README.md 里也写了：{}", t.site.skipped.join("、"));
                     }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("move-content") => {
+            let app = harness(ledger, conn, data, &port);
+            let Some(sys) = app.system(&args[1]) else {
+                eprintln!("没有叫“{}”的系统。", args[1]);
+                return ExitCode::FAILURE;
+            };
+            let moved = match args.get(2).map(String::as_str) {
+                Some("--back") => cms_harness::owncoll::moved::move_out(&sys),
+                None => cms_harness::owncoll::moved::move_in(&sys),
+                Some(other) => Err(format!("不认识 {other}：搬回用 --back。")),
+            };
+            match moved {
+                Ok(said) => {
+                    println!("{said}");
                     ExitCode::SUCCESS
                 }
                 Err(e) => {

@@ -1,5 +1,5 @@
 //! A collection as a plain table of a database: its columns, the SQL that makes it on each kind, and a record to and
-//! from a row. Nothing here opens a database.
+//! from a row. Nothing here opens a database; `moved` is what keeps a system's content in tables of its own database.
 //!
 //! One mapping: a take-out's `data/collections.db` is it on SQLite (`export::collections_db`), and a system whose
 //! content lives in its own database keeps its collections in the same tables, on whichever kind that is.
@@ -15,6 +15,8 @@
 //! MySQL (9 has no `MD5`), so two texts made on purpose to share an MD5 would be refused as the same on Postgres.
 //! Two numbers are when they are equal: 5 and 5.0 are. ponytail: past 2^53 a whole number is told apart on SQLite
 //! alone, as Postgres and MySQL hold a double; a type that holds every number exactly on all three would lift it.
+
+pub mod moved;
 
 use crate::schema::{CollectionDef, FieldDef, FieldType};
 use serde_json::Value;
