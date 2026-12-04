@@ -2126,11 +2126,41 @@ const CONTAINERS: [&str; 13] = ["body", "main", "section", "article", "header", 
 /// Adds a `kind` element as the last child of the element at position `n` (or of its nearest container that
 /// is), with English placeholder text when `en`. Returns the new source and the new element's position.
 pub fn add(src: &str, n: usize, kind: &str, en: bool) -> Result<(String, usize), String> {
-    add_markup(src, n, new_element(kind, en).ok_or_else(|| format!("不能添加“{kind}”。"))?)
+    add_markup(src, n, new_element(kind, en).ok_or_else(|| format!("不能添加“{kind}”。"))?).map(|(new, n, _)| (new, n))
 }
 
-/// Adds `markup` (one element) where `add` would.
-pub fn add_markup(src: &str, n: usize, markup: &str) -> Result<(String, usize), String> {
+/// Where a place `at` in a template is shown once: itself, or, inside a `{% for %}` (the template draws what is
+/// there once for each item), right after the `{% endfor %}` of the outermost loop around it. Some when it moved.
+/// A loop that never closes is left as it is (the template does not compile).
+pub fn out_of_loops(src: &str, at: usize) -> Option<usize> {
+    let mut ahead = Ahead::default();
+    let mut open = vec![];
+    let mut i = 0;
+    while let Some(o) = src.get(i..).and_then(|s| s.find('{')).map(|o| i + o) {
+        let Some(len) = skip_block(src, o, src.len(), &mut ahead) else {
+            i = o + 1;
+            continue;
+        };
+        let word = src[o..o + len].strip_prefix("{%").map(|s| s.trim_start_matches('-').trim_start()).map(|s| s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or_default());
+        match word {
+            Some("for") => open.push(o),
+            Some("endfor") => {
+                if let Some(start) = open.pop() {
+                    if open.is_empty() && start < at && at <= o {
+                        return Some(o + len);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i = o + len;
+    }
+    None
+}
+
+/// Adds `markup` (one element) where `add` would, out of any loop around that place (`out_of_loops`): one thing
+/// placed is one thing shown. Returns the new source, the new element's position and whether it left a loop.
+pub fn add_markup(src: &str, n: usize, markup: &str) -> Result<(String, usize, bool), String> {
     let all = tags(src);
     let tag = all.get(n.wrapping_sub(1)).ok_or("这个元素已经不在文件里了：请刷新预览。")?;
     // The clicked element if it can hold children, else the innermost container around it in this file; with
@@ -2147,19 +2177,26 @@ pub fn add_markup(src: &str, n: usize, markup: &str) -> Result<(String, usize), 
         }
         None => element_range(src, tag).ok_or("这里放不了新元素：请点在一个区块里面。")?.1,
     };
+    Ok(put_at(src, &all, at, markup))
+}
+
+/// `markup` put in at `at`, or after the loops around it: the new source, the new element's position, and whether
+/// it left a loop.
+fn put_at(src: &str, all: &[Tag], at: usize, markup: &str) -> (String, usize, bool) {
+    let moved = out_of_loops(src, at);
+    let at = moved.unwrap_or(at);
     let new_n = all.iter().filter(|t| t.start < at).count() + 1;
-    Ok((format!("{}{markup}{}", &src[..at], &src[at..]), new_n))
+    (format!("{}{markup}{}", &src[..at], &src[at..]), new_n, moved.is_some())
 }
 
 /// Adds `markup` (one element) right after the element at position `n`, as its next neighbour: what is added
-/// to the flow of a page (a section, a divider, columns) goes after the block that was pointed at. Returns the
-/// new source and the new element's position.
-pub fn add_after(src: &str, n: usize, markup: &str) -> Result<(String, usize), String> {
+/// to the flow of a page (a section, a divider, columns) goes after the block that was pointed at, and after the
+/// loops around it. Returns what `add_markup` does.
+pub fn add_after(src: &str, n: usize, markup: &str) -> Result<(String, usize, bool), String> {
     let all = tags(src);
     let tag = all.get(n.wrapping_sub(1)).ok_or("这个元素已经不在文件里了：请刷新预览。")?;
     let (_, at) = element_range(src, tag).ok_or("找不到这个元素的结尾：这里放不了新元素。")?;
-    let new_n = all.iter().filter(|t| t.start < at).count() + 1;
-    Ok((format!("{}{markup}{}", &src[..at], &src[at..]), new_n))
+    Ok(put_at(src, &all, at, markup))
 }
 
 /// What an image says to someone who cannot see it, when it is written in the file (not taken from data).
@@ -2976,9 +3013,34 @@ mod tests {
         assert!(replace_image(src, 2, "https://evil.example/a.png").is_err());
         assert!(replace_image(src, 2, "/uploads/a\" onerror=\"x").is_err());
         assert!(image_element("/uploads/../a.png").is_err());
-        let (added, n) = add_markup(src, 1, &image_element("/uploads/a.png").unwrap()).unwrap();
+        let (added, n, _) = add_markup(src, 1, &image_element("/uploads/a.png").unwrap()).unwrap();
         assert!(added.ends_with("<p>x</p><img src=\"/uploads/a.png\" alt=\"\" style=\"width:240px;height:auto\"></div>"));
         assert_eq!(n, 4);
+    }
+
+    #[test]
+    fn what_the_pen_places_in_a_loop_is_placed_once_after_it() {
+        let src = "<section><h2>People</h2>{% for p in people %}<div class=\"card\"><h3>{{ p.name }}</h3>{% for t in p.tags %}<i>{{ t }}</i>{% endfor %}</div>{% else %}<p>none</p>{% endfor %}<p>end</p></section>";
+        let after_loop = src.find("{% endfor %}<p>end").unwrap() + "{% endfor %}".len();
+        // Into the card (in the loop), into the inner loop, after the h3, in the else: after the outer loop, once.
+        for n in [3, 4, 5] {
+            let (new, at, moved) = add_markup(src, n, "<hr>").unwrap();
+            assert!(moved, "{n}");
+            assert_eq!(&new[after_loop..after_loop + 4], "<hr>", "{n}: {new}");
+            assert_eq!(tags(&new)[at - 1].name, "hr");
+        }
+        let (new, _, moved) = add_after(src, 4, "<hr>").unwrap();
+        assert!(moved && new[after_loop..].starts_with("<hr><p>end"), "{new}");
+        // Outside any loop, a place is kept.
+        let (new, _, moved) = add_markup(src, 2, "<hr>").unwrap();
+        assert!(!moved && new.contains("<p>end</p><hr></section>"), "{new}");
+        assert_eq!(out_of_loops(src, src.find("<h2>").unwrap()), None);
+        // A loop in a raw block or a note is no loop; one written with whitespace control is.
+        let quoted = "{% raw %}{% for x in y %}{% endraw %}<div><p>a</p></div>{# {% for %} #}";
+        assert!(!add_markup(quoted, 1, "<hr>").unwrap().2);
+        let trimmed = "{%- for x in y -%}<div><p>a</p></div>{%- endfor -%}<p>b</p>";
+        let (new, _, moved) = add_markup(trimmed, 2, "<hr>").unwrap();
+        assert!(moved && new.ends_with("{%- endfor -%}<hr><p>b</p>"), "{new}");
     }
 
     #[test]

@@ -558,3 +558,47 @@ async fn words_typed_go_only_where_what_the_person_saw_is_shown() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(page_now(&app).contains("<h1>Typed</h1><p>Open daily</p>"), "{}", page_now(&app));
 }
+
+#[tokio::test]
+async fn what_the_pen_places_in_a_list_shows_once_after_it_or_in_the_items_own_text() {
+    let app = app();
+    news_site(&app, false);
+    // A list of the news: each item a card with its title and its body. html 1, body 2, h1 3, section 4, card 5,
+    // h2 6, the body's div 7, p 8.
+    let list = "<!doctype html><html><body><h1>News</h1><section>{% for n in collection('news') %}<div class=\"card\"><h2>{{ n.title }}</h2><div class=\"text\">{{ n.body }}</div></div>{% endfor %}<p>end</p></section></body></html>";
+    ok(&app, &builder(), "write_site_file", json!({ "path": "list.html", "content": list, "note": "n" }));
+    let s = admin_session(&app, "builder").await;
+    let (a, _) = written(&app, &s, "甲", "第一段").await;
+    let (b, _) = written(&app, &s, "乙", "第二段").await;
+    let draft = |app: &cms_harness::Shared| ok(app, &reader(), "get_site_file", json!({ "path": "list.html" }))["content"].as_str().unwrap().to_string();
+
+    // Into a card, nothing of a record near: after the list, once, and the answer says so.
+    let out = sent(&app, &s, "/admin/canvas/add", &[("src", "list.html#5"), ("kind", "heading")]).await;
+    assert_eq!(out["landed"], "list", "{out}");
+    let now = draft(&app);
+    assert!(now.contains("{% endfor %}<h2 style") && now.matches("<h2").count() == 2, "{now}");
+    assert_eq!(out["src"], "list.html#8", "the new element's place, after the cards");
+    // Shown once on the page, with two records in the list.
+    let base = preview_base(&app, &s.0).await;
+    let (_, _, page) = get_with(&app, &format!("{base}/list"), Some(&s.0)).await;
+    assert_eq!(page.matches("class=\"card\"").count(), 2, "{page}");
+    assert_eq!(page.matches(">标题</h2>").count(), 1, "{page}");
+    // Near a record's title (plain text): the template, after the list, as above.
+    let out = sent(&app, &s, "/admin/canvas/add", &[("src", "list.html#6"), ("kind", "divider"), ("near", &format!("{a}:title"))]).await;
+    assert_eq!(out["landed"], "list", "{out}");
+    // Near a record's body (rich text): that record's own, and no one else's.
+    let before = draft(&app);
+    let was_a = stored(&app, a);
+    let out = sent(&app, &s, "/admin/canvas/add", &[("src", "list.html#7"), ("kind", "text"), ("near", &format!("{b}:body"))]).await;
+    assert_eq!(out["landed"], "record", "{out}");
+    assert_eq!(draft(&app), before, "the template is as it was");
+    assert!(data(&app, b)["body"].as_str().unwrap().contains("<p>第二段</p><p>"), "{}", data(&app, b));
+    // Only that record changed: the other one is as it was, its draft and its layout.
+    assert_eq!(stored(&app, a), was_a);
+    let (_, _, page) = get_with(&app, &format!("{base}/list"), Some(&s.0)).await;
+    assert_eq!(page.matches("第二段</p><p ").count(), 1, "{page}");
+    assert_eq!(page.matches("第一段</p></div>").count(), 1, "the other record's text ends where it ended: {page}");
+    // Outside the loop, a place is kept and nothing is said.
+    let out = sent(&app, &s, "/admin/canvas/add", &[("src", "list.html#3"), ("kind", "text")]).await;
+    assert_eq!(out["landed"], "", "{out}");
+}

@@ -890,17 +890,19 @@ fn typed_field(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out>
 
 /// Where the pen adds on a record's own page: into that record's rich text, right after the block that holds the
 /// element clicked when that is in it (`src`), else at its end (`field`, the rich text the page said is its own).
-/// None when neither names one: the pen then adds to the page's template, as on any page.
-fn body_place(conn: &Connection, src: &str, field: &str) -> Result<Option<(String, String, Option<usize>)>, Out> {
+/// On a page of many records, the same for the rich text of the record the element clicked shows (`near`).
+/// None when none names one: the pen then adds to the page's template, as on any page.
+fn body_place(conn: &Connection, src: &str, field: &str, near: &str) -> Result<Option<(String, String, Option<usize>)>, Out> {
     if canvas::parse_record_src(src).is_some() {
         let (path, source, tag) = element(conn, src, "")?;
         return Ok(Some((path, source, Some(tag.n))));
     }
-    if field.is_empty() {
-        return Ok(None);
+    let rich = |(rec, field): (Written, FieldDef)| (field.kind == FieldType::Richtext).then(|| (canvas::record_path(rec.id, &field.name), rec.doc[field.name.as_str()].as_str().unwrap_or_default().to_string(), None));
+    if !field.is_empty() {
+        return Ok(rich(field_of(conn, field)?));
     }
-    let (rec, field) = field_of(conn, field)?;
-    Ok((field.kind == FieldType::Richtext).then(|| (canvas::record_path(rec.id, &field.name), rec.doc[field.name.as_str()].as_str().unwrap_or_default().to_string(), None)))
+    // A field the clicked element shows that cannot take it (not rich text, another language's): the template.
+    Ok(field_of(conn, near).ok().and_then(rich))
 }
 
 /// Adds `markup` (one element) to a record's rich text, where `body_place` said, with the look it starts with in
@@ -937,7 +939,7 @@ fn add_to_body(app: &Office, conn: &Connection, user: &AdminUser, path: &str, so
         }
         doc
     })?;
-    done(conn, json!({ "src": src, "entry": entry }))
+    done(conn, json!({ "src": src, "entry": entry, "landed": "record" }))
 }
 
 #[derive(Deserialize)]
@@ -1096,6 +1098,10 @@ pub struct AddForm {
     /// adds there is the record's, not the template's.
     #[serde(default)]
     field: String,
+    /// On a page of many records: the field of one record that the element clicked shows (`data-hc-field`). A rich
+    /// text there takes what the pen adds as that record's own; anything else is passed over.
+    #[serde(default)]
+    near: String,
     /// `after`: right after the element at `src`, in the flow of the page, not inside it.
     #[serde(default)]
     place: String,
@@ -1111,7 +1117,7 @@ pub async fn add(app: Office, Extension(user): Extension<AdminUser>, Form(f): Fo
         let en = crate::i18n::Lang::of_prefs(&user.prefs) == crate::i18n::Lang::En;
         let conn = app.sys.conn();
         let embed = f.kind == "embed";
-        if let Some((path, source, after)) = body_place(&conn, &f.src, &f.field)? {
+        if let Some((path, source, after)) = body_place(&conn, &f.src, &f.field, &f.near)? {
             if embed {
                 return Err(bad("正文里放不了代码：正文只有文字、图片和简单的形状。把它加在页面的模板里（不在这条内容自己的页面上加），或者在对话里说。"));
             }
@@ -1127,7 +1133,7 @@ pub async fn add(app: Office, Extension(user): Extension<AdminUser>, Form(f): Fo
             }
             false => canvas::new_element(&f.kind, en).ok_or_else(|| bad(format!("不能添加“{}”。", f.kind)))?,
         };
-        let (new, n) = match f.place.as_str() {
+        let (new, n, left) = match f.place.as_str() {
             "after" => canvas::add_after(&source, tag.n, markup),
             _ => canvas::add_markup(&source, tag.n, markup),
         }
@@ -1135,7 +1141,7 @@ pub async fn add(app: Office, Extension(user): Extension<AdminUser>, Form(f): Fo
         let entry = stage(&app, &conn, &user, &path, &new, &json!({ "kind": "add", "src": format!("{path}#{n}"), "added": f.kind }))?;
         // A block brings elements of its own: every one of them moves those after it.
         shift_canvas(&conn, &user, &path, n, canvas::tags(markup).len().max(1) as isize)?;
-        done(&conn, json!({ "src": format!("{path}#{n}"), "entry": entry }))
+        done(&conn, json!({ "src": format!("{path}#{n}"), "entry": entry, "landed": if left { "list" } else { "" } }))
     })
     .await
 }
@@ -1166,7 +1172,7 @@ pub async fn image(app: Office, Extension(user): Extension<AdminUser>, req: axum
         // Nothing is stored for an element that is not there, or that is not an image to replace.
         {
             let conn = app.sys.conn();
-            if replace || body_place(&conn, &src, &field)?.is_none() {
+            if replace || body_place(&conn, &src, &field, posted.one("near"))?.is_none() {
                 let (_, _, tag) = element(&conn, &src, posted.one("tag"))?;
                 if replace && tag.name != "img" {
                     return Err(bad("只有图片能换图片。"));
@@ -1189,14 +1195,14 @@ pub async fn image(app: Office, Extension(user): Extension<AdminUser>, req: axum
         // Read and write the template under one lock, so nothing written meanwhile is lost.
         let conn = app.sys.conn();
         if !replace {
-            if let Some((path, source, after)) = body_place(&conn, &src, &field)? {
+            if let Some((path, source, after)) = body_place(&conn, &src, &field, posted.one("near"))? {
                 let (markup, look) = canvas::body_image(&url).map_err(bad)?;
                 return add_to_body(&app, &conn, &user, &path, &source, after, &markup, look, "image");
             }
         }
         let (path, source, tag) = element(&conn, &src, posted.one("tag"))?;
-        let (new, n) = if replace {
-            (canvas::replace_image(&source, tag.n, &url).map_err(bad)?, tag.n)
+        let (new, n, left) = if replace {
+            (canvas::replace_image(&source, tag.n, &url).map_err(bad)?, tag.n, false)
         } else {
             canvas::add_markup(&source, tag.n, &canvas::image_element(&url).map_err(bad)?).map_err(bad)?
         };
@@ -1209,7 +1215,7 @@ pub async fn image(app: Office, Extension(user): Extension<AdminUser>, req: axum
         if !replace {
             shift_canvas(&conn, &user, &path, n, 1)?;
         }
-        done(&conn, json!({ "src": format!("{path}#{n}"), "entry": entry }))
+        done(&conn, json!({ "src": format!("{path}#{n}"), "entry": entry, "landed": if left { "list" } else { "" } }))
     })
     .await
 }

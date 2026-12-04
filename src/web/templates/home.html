@@ -100,6 +100,7 @@
 </div>
 {% if version == "draft" and chat.builder -%}
 <div class="cbar" role="toolbar" aria-label="{{ '元素样式'|t }}" data-cbar hidden>
+<span class="cb-note" role="status" data-c-note hidden></span>
 <button type="button" class="cb" aria-label="{{ '选上一层'|t }}" aria-keyshortcuts="Shift+Enter" data-c-up hidden>{{ i.icon("arrow-bend-left-up", 15) }}</button>
 <label class="cb size"><span class="sr">{{ "字号"|t }}</span><input type="number" min="6" max="400" step="1" data-c-size></label>
 <span class="cb-sep" aria-hidden="true"></span>

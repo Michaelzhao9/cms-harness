@@ -17,7 +17,8 @@
 //                   {type:"hc:navigated", path, canBack, canForward}
 //                   {type:"hc:select", src, tag, text, rect, style, menu, own} {type:"hc:rect", rect} {type:"hc:deselect"} {type:"hc:text", src, text, was, field, next, page, el}
 //                   {type:"hc:drop", file, src, tag, replace, field, x, y, sx, sy} (a picture dropped or pasted in)
-//                   {type:"hc:add", kind, src, place, x, y, w, h, sx, sy} (the pen: a click, or a box drawn to size)
+//                   {type:"hc:add", kind, src, place, near, x, y, w, h, sx, sy} (the pen: a click, or a box drawn to size;
+//                   `near`: the field of one record the element clicked shows)
 //                   {type:"hc:open", what:"image", src} (a picture was double-clicked)
 // admin -> preview: {type:"hc:tool", kind, flow} {type:"hc:choose", src} {type:"hc:place", src, x, y, w, h, sx, sy}
 //                   {type:"hc:scope", one} (a drawn element: every one of its kind, or this one alone)
@@ -1243,17 +1244,24 @@
     document.documentElement.classList.toggle("hc-tool", !!tool);
     redraw();
   };
+  // On a page of many records: the field of one record that the element at a point shows, if any. Its rich text
+  // takes what is added there as that record's own (the server decides; anything else is passed over).
+  const nearField = (at) => {
+    const f = at && at.closest("[data-hc-field]");
+    return f ? f.dataset.hcField || "" : "";
+  };
   // Says where the tool's element goes: at a point of the view (and a size, when one was drawn), or after a block.
   function addWith(kind, x, y, box) {
     const at = elementAt(x, y);
     // On a record's own page what is added is that record's: it goes into the record's rich text.
     const own = document.querySelector('[data-hc-own="rich"]');
     const field = own ? own.dataset.hcField : "";
+    const near = own ? "" : nearField(at);
     const block = toolFlow && !field ? blockOf(at, toolFlow === "page") : null;
-    if (block) send({ type: "hc:add", kind, src: block.dataset.hcSrc, place: "after", field, sx: scrollX, sy: scrollY });
+    if (block) send({ type: "hc:add", kind, src: block.dataset.hcSrc, place: "after", field, near, sx: scrollX, sy: scrollY });
     // What the page's script draws, it draws again without what was added into it.
     else if (drawnAt(x, y)) send({ type: "hc:add", refused: "drawn" });
-    else if (at) send({ type: "hc:add", kind, src: at.dataset.hcSrc, field, x: toolFlow ? null : x + scrollX, y: y + scrollY, w: box ? Math.round(box.w) : null, h: box ? Math.round(box.h) : null, sx: scrollX, sy: scrollY });
+    else if (at) send({ type: "hc:add", kind, src: at.dataset.hcSrc, field, near, x: toolFlow ? null : x + scrollX, y: y + scrollY, w: box ? Math.round(box.w) : null, h: box ? Math.round(box.h) : null, sx: scrollX, sy: scrollY });
     setTool(null);
   }
   // Pictures still loading move everything below them when they arrive: what is placed is measured once those in
@@ -1431,7 +1439,7 @@
     if (!at) return;
     const own = document.querySelector('[data-hc-own="rich"]');
     const replace = at.localName === "img";
-    send({ type: "hc:drop", file, src: at.dataset.hcSrc, tag: at.localName, replace, field: own ? own.dataset.hcField : "", x: point ? x + scrollX : null, y: point ? y + scrollY : null, sx: scrollX, sy: scrollY });
+    send({ type: "hc:drop", file, src: at.dataset.hcSrc, tag: at.localName, replace, field: own ? own.dataset.hcField : "", near: own || replace ? "" : nearField(at), x: point ? x + scrollX : null, y: point ? y + scrollY : null, sx: scrollX, sy: scrollY });
   }
   onPerson(document, "dragover", (e) => {
     if (!e.isTrusted || !hasFiles(e)) return;

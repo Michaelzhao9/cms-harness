@@ -1569,10 +1569,11 @@ async function canvasSet(prop, value) {
 }
 
 /** Uploads an image for the canvas: added at `src` (`mode` add) or put into the `<img>` at `src` (replace). */
-async function canvasImage(src, mode, file, tag = '', field = '') {
+async function canvasImage(src, mode, file, tag = '', field = '', near = '') {
   const body = new FormData();
   body.set('csrf', csrf);
   body.set('field', field);
+  body.set('near', near);
   body.set('src', src);
   body.set('mode', mode);
   body.set('tag', tag);
@@ -1836,6 +1837,19 @@ function closeBar() {
   fillInsp();
 }
 
+// Where the pen's element went when that is not the place clicked: after a list (in it, the template would show it
+// once for each item), or into the text of the item clicked. The bar says so when the element is selected.
+let landed = null;
+function noteLanded(out, own) {
+  const why =
+    out.landed === 'list'
+      ? tr('放在了列表下方，只出现一次：放进列表里面的话，每一项都会多出一个。', 'Placed below the list, once: inside the list, every item would get one.')
+      : out.landed === 'record' && !own
+        ? tr('加进了这一项自己的内容：只有这一项有，别的不变。', 'Added to this item’s own text: only this item has it, the others stay as they are.')
+        : '';
+  landed = why ? { src: out.src, why } : null;
+}
+
 // The keyboard goes where the person works: once something is selected, and after a press on a button of the bar
 // or the panel, its keys are the canvas's (a field keeps them; a button reached with the keyboard keeps its place).
 function toCanvas() {
@@ -1853,6 +1867,16 @@ if (cbar && frame) {
   onFrame((m) => {
     if (m.type === 'hc:select' && typeof m.src === 'string') {
       toCanvas();
+      // Said once, for the element the pen just placed elsewhere than clicked.
+      const note = $('[data-c-note]', cbar);
+      if (note) {
+        const why = landed?.src === m.src ? landed.why : '';
+        const at = why.search(/[：:]/);
+        note.textContent = at > 0 ? why.slice(0, at) : why;
+        note.title = why;
+        note.hidden = !why;
+      }
+      landed = null;
       const same = csel?.src === m.src;
       // The same drawn element, only meant as its kind now or alone: what was chosen for it stays.
       const rescoped = !!csel?.drawn?.el && csel.drawn.el === String(m.drawn?.el || '');
@@ -3044,17 +3068,21 @@ if (pen && frame) {
     } else if (m.type === 'hc:add' && typeof m.src === 'string' && armed && m.kind === armed.kind) {
       const tool = armed;
       arm(null);
-      // On a record's own page the preview names that record's rich text: what is added goes into it.
+      // On a record's own page the preview names that record's rich text: what is added goes into it. On a page of
+      // many, the field of the record clicked (`near`): its rich text takes it, else the page's template does.
       const field = typeof m.field === 'string' ? m.field : '';
+      const near = typeof m.near === 'string' ? m.near.slice(0, 200) : '';
       const after = m.place === 'after';
       const adding =
         tool.kind === 'image'
-          ? canvasImage(m.src, 'add', tool.file, '', field)
-          : canvasSave('/admin/canvas/add', { src: m.src, kind: tool.kind, field, place: after ? 'after' : '', markup: tool.markup || '' });
+          ? canvasImage(m.src, 'add', tool.file, '', field, near)
+          : canvasSave('/admin/canvas/add', { src: m.src, kind: tool.kind, field, near, place: after ? 'after' : '', markup: tool.markup || '' });
       adding
         .then((out) => {
-          // What joined the page's flow stays where the page puts it; the rest goes where the click was.
-          const free = !after && m.x != null;
+          noteLanded(out, field);
+          // What joined the page's flow stays where the page puts it; the rest goes where the click was, except what
+          // was put after a list: it stays where it shows, once.
+          const free = !after && m.x != null && out.landed !== 'list';
           placing = { src: out.src, x: free ? m.x : null, y: m.y, sx: m.sx, sy: m.sy, w: free ? m.w : null, h: free ? m.h : null };
           reloadFrames();
         })
@@ -3063,9 +3091,11 @@ if (pen && frame) {
       // A picture dragged or pasted into the page: uploaded, then put where it landed (or in place of the
       // picture it was dropped on), selected for its handles.
       const field = typeof m.field === 'string' ? m.field : '';
-      canvasImage(m.src, m.replace ? 'replace' : 'add', m.file, typeof m.tag === 'string' ? m.tag : '', m.replace ? '' : field)
+      const near = typeof m.near === 'string' && !m.replace ? m.near.slice(0, 200) : '';
+      canvasImage(m.src, m.replace ? 'replace' : 'add', m.file, typeof m.tag === 'string' ? m.tag : '', m.replace ? '' : field, near)
         .then((out) => {
-          placing = { src: out.src, x: m.replace ? null : m.x ?? null, y: m.y ?? null, sx: m.sx, sy: m.sy };
+          noteLanded(out, field);
+          placing = { src: out.src, x: m.replace || out.landed === 'list' ? null : m.x ?? null, y: m.y ?? null, sx: m.sx, sy: m.sy };
           reloadFrames();
         })
         .catch((err) => toast(tr('图片没放上', 'Picture not placed'), err.message, true));

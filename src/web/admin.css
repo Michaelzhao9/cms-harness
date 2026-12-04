@@ -832,6 +832,9 @@ body.signin { background: #efeff1; }
 .cb:hover { background: rgba(0, 0, 0, .055); color: var(--ink); }
 .cb[aria-pressed="true"] { background: rgba(0, 0, 0, .085); color: var(--ink); }
 .cb.wide { padding: 0 7px; }
+/* Where the pen's element landed, when not where it was clicked. */
+.cb-note { flex: none; align-self: center; padding: 0 8px; color: #6a4be0; font-size: 12px; white-space: nowrap; }
+.cb-note[hidden] { display: none; }
 .cb b, .cb i, .cb u { font-size: 13px; }
 .cb i { font-family: Georgia, serif; }
 .cb input[type=color] { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
