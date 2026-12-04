@@ -296,12 +296,14 @@ fn counters(conn: &Connection, keys: &[String]) -> HashMap<String, i64> {
 
 impl Cache {
     /// The cached response for `key`, when nothing it depends on has changed since: as far as this server knows,
-    /// which is at most `FRESH` behind the database. `conn` is asked only when that is not fresh.
-    pub fn get(&self, conn: &Connection, key: &str) -> Option<Arc<Entry>> {
+    /// which is at most `FRESH` behind the database. `conn` is asked only when that is not fresh. `writes` is
+    /// `writes()` as it was when the view `conn` reads in began (`systems::Read::writes`): the counters read there
+    /// are no newer than that, whatever this server wrote while the request was reading something else.
+    pub fn get(&self, conn: &Connection, writes: u64, key: &str) -> Option<Arc<Entry>> {
         let entry = self.entry(key)?;
         let same = |now: &HashMap<String, i64>| entry.deps.iter().all(|(k, n)| now.get(k).copied().unwrap_or(0) == *n);
         let all = || conn.prepare("SELECT key, n FROM epochs").and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()).ok().map(Arc::new);
-        let (known, just_read) = self.counters.get(self.writes(), all)?;
+        let (known, just_read) = self.counters.get(writes, all)?;
         if same(&known) {
             return Some(entry);
         }

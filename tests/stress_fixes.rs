@@ -384,12 +384,12 @@ fn the_page_cache_is_capped_in_bytes_and_lets_the_oldest_go() {
         assert!(cache.bytes() <= MAX_BYTES, "{} bytes held after {i} pages", cache.bytes());
     }
     assert!(cache.bytes() > MAX_BYTES / 2, "it still holds what fits: {}", cache.bytes());
-    assert!(cache.get(&conn, "zh||host|/big?n=0").is_none(), "the oldest went");
-    assert!(cache.get(&conn, &format!("zh||host|/big?n={}", copies - 1)).is_some(), "the newest stayed");
+    assert!(cache.get(&conn, cache.writes(), "zh||host|/big?n=0").is_none(), "the oldest went");
+    assert!(cache.get(&conn, cache.writes(), &format!("zh||host|/big?n={}", copies - 1)).is_some(), "the newest stayed");
     // A page that would take too large a share is not kept at all, and pushes nothing out.
     let before = cache.bytes();
     put("zh||host|/huge".into(), MAX_ENTRY + 1);
-    assert!(cache.get(&conn, "zh||host|/huge").is_none());
+    assert!(cache.get(&conn, cache.writes(), "zh||host|/huge").is_none());
     assert_eq!(cache.bytes(), before);
     // A page rendered again takes the place of its old copy: counted once.
     put("zh||host|/again".into(), 1000);

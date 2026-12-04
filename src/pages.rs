@@ -28,7 +28,7 @@ pub fn draft(app: &App, sys: &crate::System, conn: &Connection, path: &str) -> (
 /// signed up.
 pub fn draft_as(app: &App, sys: &crate::System, conn: &Connection, path: &str, query: &[(String, String)], member: Option<Value>) -> (u16, Vec<u8>) {
     use futures_util::FutureExt;
-    let v = Visit { app, sys, conn, mode: Mode::Preview, base: "", path, query, if_none_match: None, framers: "'self'".into(), member, lang: crate::i18n::Lang::Zh,
+    let v = Visit { app, sys, conn, writes: sys.cache.writes(), mode: Mode::Preview, base: "", path, query, if_none_match: None, framers: "'self'".into(), member, lang: crate::i18n::Lang::Zh,
         admin_url: "/admin".into(), host: String::new(), accept_language: String::new(), site: Default::default() };
     let resp = v.respond();
     let status = resp.status().as_u16();
@@ -54,6 +54,8 @@ pub(crate) struct Visit<'a> {
     /// The system the page is of: its page cache, its uploads.
     pub(crate) sys: &'a crate::System,
     pub(crate) conn: &'a Connection,
+    /// The count of the server's writes as `conn`'s view began (`Read::writes`): what a kept page is checked by.
+    pub(crate) writes: u64,
     pub(crate) mode: Mode,
     /// The preview's prefix (`/_hc/preview/<token>`); empty on the live site.
     pub(crate) base: &'a str,
@@ -86,7 +88,7 @@ pub(crate) struct SiteNow {
 /// The built-in sign-up or login page after a form post (`which` is "login" or "signup"), with an error.
 pub fn account_page(app: &App, sys: &crate::System, conn: &Connection, which: &str, form: Value, status: StatusCode, lang: crate::i18n::Lang) -> Response {
     let path = format!("/account/{which}");
-    let v = Visit { app, sys, conn, mode: Mode::Live, base: "", path: &path, query: &[], if_none_match: None, framers: "'self'".into(), member: None, lang, admin_url: "/admin".into(),
+    let v = Visit { app, sys, conn, writes: sys.cache.writes(), mode: Mode::Live, base: "", path: &path, query: &[], if_none_match: None, framers: "'self'".into(), member: None, lang, admin_url: "/admin".into(),
         host: String::new(), accept_language: String::new(), site: Default::default() };
     let mut extra = json!({ "mode": which, "next": "", "email": "", "name": "", "error": null, "signup": crate::ends::signup_at(conn, form["next"].as_str().unwrap_or_default(), false) });
     if let (Some(e), Value::Object(f)) = (extra.as_object_mut(), form) {
@@ -176,7 +178,7 @@ impl Visit<'_> {
     pub(crate) fn respond(&self) -> Response {
         // A page kept for visitors is answered before anything else is read: what decided it the first time (the
         // site's languages, the surface doors, which file answers the address) is among what it depends on.
-        let found = self.cache_key().and_then(|k| kept_for(&k, || self.bare_key(), !self.query.is_empty(), |k| self.sys.cache.get(self.conn, k)));
+        let found = self.cache_key().and_then(|k| kept_for(&k, || self.bare_key(), !self.query.is_empty(), |k| self.sys.cache.get(self.conn, self.writes, k)));
         if let Some(hit) = found {
             return kept(hit, self.if_none_match.as_deref());
         }

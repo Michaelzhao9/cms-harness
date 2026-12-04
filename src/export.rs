@@ -78,9 +78,10 @@ impl Source<'_> {
         let Source::Copy(sys) = self else { return get_on(app, path, host).await };
         // On a reader, as the live site draws a page.
         let conn = sys.read();
+        conn.one_view();
         // Asked for as the router asks the site, the address as a browser sends it.
         let path = crate::routes::encode(path);
-        let v = crate::pages::Visit { app, sys, conn: &conn, mode: crate::site::Mode::Live, base: "", path: &path, query: &[], if_none_match: None,
+        let v = crate::pages::Visit { app, sys, conn: &conn, writes: conn.writes(), mode: crate::site::Mode::Live, base: "", path: &path, query: &[], if_none_match: None,
             framers: "'self'".into(), member: None, lang: crate::i18n::Lang::Zh, admin_url: "/admin".into(), host: host.unwrap_or_default().to_string(),
             accept_language: String::new(), site: Default::default() };
         let resp = v.respond();

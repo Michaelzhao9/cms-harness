@@ -266,8 +266,9 @@ async fn read(app: Shared, sys: std::sync::Arc<crate::System>, collection: Strin
     let done = tokio::task::spawn_blocking(move || {
         // Who is asking (a key, a member's session) is looked up, never written down: a reader's work.
         let conn = sys.read();
+        conn.one_view();
         // Kept after all, once the counters are read again: no answer to make (`Err` is that, not a failure).
-        if let Some(hit) = kept.as_deref().and_then(|k| sys.cache.get(&conn, k)) {
+        if let Some(hit) = kept.as_deref().and_then(|k| sys.cache.get(&conn, conn.writes(), k)) {
             return Err(hit);
         }
         let viewer = crate::access::viewer(&conn, keyed(&a, key.as_deref()), token.as_deref(), &at);

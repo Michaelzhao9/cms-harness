@@ -222,8 +222,8 @@ impl System {
 
     /// The routes of its back end as published, read again (on `conn`, one of its own connections) once what is
     /// held is no longer fresh. A routes file that cannot be read is no routes, as when it is served.
-    pub fn routes(&self, conn: &Connection) -> Arc<Vec<crate::appdata::Route>> {
-        let writes = self.cache.writes();
+    pub fn routes(&self, conn: &Read) -> Arc<Vec<crate::appdata::Route>> {
+        let writes = conn.writes();
         let read = || Some(Arc::new(crate::appdata::routes(conn, true).ok().flatten().unwrap_or_default()));
         match self.live_routes.get(writes, read) {
             Some((routes, true)) => {
@@ -304,9 +304,11 @@ impl System {
         // Inside `cache::at_once`, where nothing may wait: what is made with it is thrown away and made again
         // where waiting is allowed.
         cache::would_wait();
+        // Before the view begins: whatever this server writes later is not in what it reads.
+        let writes = self.cache.writes();
         if let Some(conn) = self.readers.take(wait)? {
             if conn.snapshot().is_ok() {
-                return Some(Read(Held::Reader(&self.readers, Some(conn))));
+                return Some(Read(Held::Reader(&self.readers, Some(conn)), writes));
             }
             self.readers.give(conn, false);
         }
@@ -316,7 +318,7 @@ impl System {
             Err(std::sync::TryLockError::WouldBlock) if wait => self.conn.lock().unwrap_or_else(|e| e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
-        Some(Read(Held::Writer(Writer(writer, &self.cache))))
+        Some(Read(Held::Writer(Writer(writer, &self.cache), std::cell::Cell::new(false)), writes))
     }
 
     /// A run on a reader, as this server runs it: how it gets the writer, and how many runs may wait for an outside
@@ -487,13 +489,33 @@ impl Readers {
     }
 }
 
-/// A connection held for one request that only reads (`System::read`).
-pub struct Read<'a>(Held<'a>);
+/// A connection held for one request that only reads (`System::read`), and the count of this server's writes
+/// (`cache::Cache::writes`) as its view began.
+pub struct Read<'a>(Held<'a>, u64);
 
 impl Read<'_> {
     /// It is the writer itself (there are no readers): taking the writer again would wait for ever.
     pub fn is_writer(&self) -> bool {
-        matches!(self.0, Held::Writer(_))
+        matches!(self.0, Held::Writer(..))
+    }
+
+    /// One view of the database from here until it is dropped, as a reader always has: for a request that only
+    /// reads and keeps what it made (a page, a content answer), which on the writer (no readers) would otherwise
+    /// read across another server's commit and be kept with counters newer than what it shows. Not for what may
+    /// write through it: a run takes its own transaction there, and a write in a view begun earlier fails when
+    /// another server has committed since.
+    pub fn one_view(&self) {
+        if let Held::Writer(conn, viewed) = &self.0 {
+            if !viewed.get() && !conn.in_transaction() && conn.snapshot().is_ok() {
+                viewed.set(true);
+            }
+        }
+    }
+
+    /// The count of this server's writes as its view began: what is read through it is kept under (`cache::Recent`),
+    /// so a write committed after it is read again for.
+    pub fn writes(&self) -> u64 {
+        self.1
     }
 }
 
@@ -502,8 +524,11 @@ impl Read<'_> {
 enum Held<'a> {
     /// One of the readers, until it is given back.
     Reader(&'a Readers, Option<Connection>),
-    Writer(Writer<'a>),
+    /// The writer, and whether a view on it is this one's to end (`one_view`).
+    Writer(Writer<'a>, std::cell::Cell<bool>),
 }
+
+
 
 impl std::ops::Deref for Read<'_> {
     type Target = Connection;
@@ -511,18 +536,26 @@ impl std::ops::Deref for Read<'_> {
     fn deref(&self) -> &Connection {
         match &self.0 {
             Held::Reader(_, conn) => conn.as_ref().expect("held until dropped"),
-            Held::Writer(conn) => conn,
+            Held::Writer(conn, _) => conn,
         }
     }
 }
 
 impl Drop for Read<'_> {
     fn drop(&mut self) {
-        if let Held::Reader(readers, conn) = &mut self.0 {
-            if let Some(conn) = conn.take() {
-                // Its view ends here: the next request it serves sees what is committed by then.
-                let sound = conn.end_snapshot().is_ok();
-                readers.give(conn, sound);
+        match &mut self.0 {
+            Held::Reader(readers, conn) => {
+                if let Some(conn) = conn.take() {
+                    // Its view ends here: the next request it serves sees what is committed by then.
+                    let sound = conn.end_snapshot().is_ok();
+                    readers.give(conn, sound);
+                }
+            }
+            // What it read in, ended (`one_view`): nothing was written in it.
+            Held::Writer(conn, viewed) => {
+                if viewed.get() {
+                    let _ = conn.end_snapshot();
+                }
             }
         }
     }

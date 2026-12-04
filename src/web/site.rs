@@ -100,13 +100,14 @@ async fn shown(app: Shared, req: Request) -> Response {
                 // A live page only reads: what it renders is kept in memory (`cache`), and nothing is written down
                 // about the visit. So it is answered on a reader, whatever the writer is busy with.
                 let conn = sys.read();
+                conn.one_view();
                 // The member cookie only personalises the live site when member login is live.
                 let member = member_token
                     .filter(|_| crate::members::login_enabled(&conn, false))
                     // An account of another surface is a visitor on this page.
                     .and_then(|t| crate::members::at(&conn, &t, &path))
                     .map(|m| crate::members::member_json(&m));
-                let v = Visit { app: &a, sys: &sys, conn: &conn, mode: Mode::Live, base: "", path: &path, query: &query, if_none_match, framers, member, lang, admin_url,
+                let v = Visit { app: &a, sys: &sys, conn: &conn, writes: conn.writes(), mode: Mode::Live, base: "", path: &path, query: &query, if_none_match, framers, member, lang, admin_url,
                     host, accept_language, site: Default::default() };
                 v.respond()
             });
@@ -276,7 +277,7 @@ async fn drafts(app: Shared, req: Request) -> Response {
             return (StatusCode::METHOD_NOT_ALLOWED, "预览里只能打开页面。").into_response();
         }
         let base = format!("/_hc/preview/{token}");
-        let v = Visit { app: &a, sys: &site, conn: &conn, mode: Mode::Preview, base: &base, path: &path, query: &query, if_none_match: None, framers: "'self'".into(), member, lang, admin_url: "/admin".into(),
+        let v = Visit { app: &a, sys: &site, conn: &conn, writes: site.cache.writes(), mode: Mode::Preview, base: &base, path: &path, query: &query, if_none_match: None, framers: "'self'".into(), member, lang, admin_url: "/admin".into(),
             host: String::new(), accept_language: String::new(), site: Default::default() };
         let resp = v.respond();
         // The site's "not found" page may say which address was asked for (a multilingual site names it in each

@@ -117,14 +117,15 @@ fn a_hit_asks_the_database_nothing_while_the_counters_it_knows_are_fresh() {
         .map(|_| {
             let reader = app.read();
             let before = reader.statements();
-            assert!(app.cache.get(&reader, "page").is_some());
+            assert!(app.cache.get(&reader, reader.writes(), "page").is_some());
             reader.statements() - before
         })
         .sum();
     // One reading of the counters, two should the bound pass in between.
     assert!(asked <= 2, "ten hits asked {asked} statements");
     app.conn().execute("INSERT INTO epochs VALUES ('c:news', 1) ON CONFLICT (key) DO UPDATE SET n = epochs.n + 1", []).unwrap();
-    assert!(app.cache.get(&app.read(), "page").is_none(), "a page outdated here is served after the write");
+    let reader = app.read();
+    assert!(app.cache.get(&reader, reader.writes(), "page").is_none(), "a page outdated here is served after the write");
 }
 
 /// Another server on the same database: what it publishes outdates the pages this one keeps within `cache::FRESH`,

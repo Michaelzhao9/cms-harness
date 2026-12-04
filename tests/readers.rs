@@ -213,6 +213,11 @@ async fn a_page_rendered_before_a_publish_is_not_served_after_it() {
     let deps = || std::collections::BTreeSet::from(["c:news".to_string()]);
     // A slow render begins: its reader sees the site as it is now.
     let live = |conn: &Connection| conn.query_row("SELECT count(*) FROM records WHERE published IS NOT NULL", [], |r| r.get::<_, i64>(0)).unwrap();
+    // What is kept under "slow", checked as a request checks it: on a reader of its own.
+    let slow = || {
+        let reader = app.read();
+        app.cache.get(&reader, reader.writes(), "slow")
+    };
     let reader = app.read();
     assert_eq!(live(&reader), 1);
     // A publish commits while it is still at work.
@@ -221,15 +226,15 @@ async fn a_page_rendered_before_a_publish_is_not_served_after_it() {
     // The render finishes and keeps its page: made from what it saw, and kept with the counters it saw.
     app.cache.put(&reader, "slow".into(), deps(), 200, vec![], b"First news".to_vec());
     drop(reader);
-    assert!(app.cache.get(&app.read(), "slow").is_none(), "a page from before the publish is served after it");
+    assert!(slow().is_none(), "a page from before the publish is served after it");
     // A page kept after the publish is served, until the next one.
     let reader = app.read();
     app.cache.put(&reader, "slow".into(), deps(), 200, vec![], b"First news, Second news".to_vec());
     drop(reader);
-    assert!(app.cache.get(&app.read(), "slow").is_some());
+    assert!(slow().is_some());
     let (s, _) = post_json(&app, "/api/v1/content/news", None, json!({ "title": "Third news" })).await;
     assert_eq!(s, StatusCode::CREATED);
-    assert!(app.cache.get(&app.read(), "slow").is_none());
+    assert!(slow().is_none());
     // A render from before a publish that finishes after a newer page was kept: its own page takes that one's
     // place, and is not served either.
     let reader = app.read();
@@ -241,7 +246,7 @@ async fn a_page_rendered_before_a_publish_is_not_served_after_it() {
     drop(newer);
     app.cache.put(&reader, "slow".into(), deps(), 200, vec![], b"three".to_vec());
     drop(reader);
-    assert!(app.cache.get(&app.read(), "slow").is_none());
+    assert!(slow().is_none());
     // The page itself, through all of it.
     let (_, cache, page) = fetch(&app, "/").await;
     assert!(cache == "miss" && page.contains("Fourth news"), "{cache} {page}");
@@ -332,6 +337,40 @@ async fn without_readers_a_read_uses_the_writer() {
     }
 }
 
+/// A request whose view began before a publish and that asks the cache only after it (it looked up a member's
+/// cookie first): the counters it reads there are as old as its view, and the next request does not go by them.
+#[test]
+fn counters_read_in_a_view_from_before_a_publish_are_not_what_the_next_request_goes_by() {
+    let app = site();
+    let deps = || std::collections::BTreeSet::from(["c:news".to_string()]);
+    app.cache.put(&app.read(), "page".into(), deps(), 200, vec![], b"First news".to_vec());
+    let early = app.read();
+    settings(&early);
+    ok(&app, &builder(), "create_record", json!({ "collection": "news", "note": "写", "data": { "title": "Second news" } }));
+    publish_all(&app);
+    assert!(app.cache.get(&early, early.writes(), "page").is_some(), "in its own view the page is current");
+    drop(early);
+    assert!(app.cache.peek("page").is_none(), "the next request does not take it for current");
+}
+
+/// Without readers a read is the writer's: one that only reads and keeps what it made (a page, a content answer)
+/// takes one view all the same, so another server's commit made while it draws is not in what it reads.
+#[test]
+fn without_readers_a_read_that_keeps_what_it_made_has_one_view() {
+    let app = pooled_app();
+    app.set_readers(0);
+    let other = another_server(&app).unwrap();
+    let n = |c: &Connection| c.query_row("SELECT count(*) FROM epochs", [], |r| r.get::<_, i64>(0)).unwrap();
+    let read = app.read();
+    assert!(read.is_writer());
+    read.one_view();
+    let before = n(&read);
+    other.execute("INSERT INTO epochs VALUES ('elsewhere', 1)", []).unwrap();
+    assert_eq!(n(&read), before, "one view for the whole request");
+    drop(read);
+    assert_eq!(n(&app.read()), before + 1, "the next one sees what was committed");
+}
+
 // ---- where a request goes is decided without waiting for any system's readers ----
 
 /// One GET from `client`, an address of its own (one address asking this often is refused by the shield), sent
@@ -402,3 +441,4 @@ async fn a_system_with_every_reader_out_holds_up_no_other_systems_requests() {
     holder.join().unwrap();
     assert_eq!(found.as_deref(), Some("b"));
 }
+
