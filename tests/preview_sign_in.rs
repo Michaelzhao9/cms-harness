@@ -113,6 +113,14 @@ async fn the_sites_own_api_answers_inside_the_preview() {
     let id = list["items"][0]["id"].as_i64().unwrap();
     assert_eq!(get(&app, &format!("{base}/api/v1/content/notices/{id}"), None).await.2["title"], "还没发布的通知");
     assert_eq!(get(&app, &format!("{base}/api/v1/content/notices/x"), None).await.0, axum::http::StatusCode::NOT_FOUND);
+    // A related record is read as the list is: drafted, by the stand-in (whom a rule that asks who reads lets in).
+    ok(&app, &b, "create_collection", json!({ "name": "teams", "title": "组", "read": "member.tag == '销售'", "note": "n", "fields": [{ "name": "title", "title": "名字", "type": "text" }] }));
+    let team = ok(&app, &b, "create_record", json!({ "collection": "teams", "data": { "title": "销售组" }, "note": "n" }))["id"].clone();
+    ok(&app, &b, "create_collection", json!({ "name": "duties", "title": "值班", "read": "members", "note": "n",
+        "fields": [{ "name": "title", "title": "标题", "type": "text" }, { "name": "team", "title": "组", "type": "relation", "target": "teams" }] }));
+    ok(&app, &b, "create_record", json!({ "collection": "duties", "data": { "title": "周一", "team": team }, "note": "n" }));
+    let duties = get(&app, &format!("{base}/api/v1/content/duties?expand=team"), None).await.2;
+    assert_eq!(duties["items"][0]["team"]["title"], "销售组", "{duties}");
     // Nothing changes in a preview, and what a page writes is answered and not kept.
     let (status, _, changes) = get(&app, &format!("{base}/api/v1/content/notices/changes?after=0"), None).await;
     assert_eq!((status, &changes["items"], &changes["more"]), (axum::http::StatusCode::OK, &json!([]), &json!(false)), "{changes}");

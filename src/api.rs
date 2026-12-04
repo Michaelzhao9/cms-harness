@@ -395,7 +395,7 @@ pub(crate) fn read_blocking(conn: &Connection, name: &str, id: Option<i64>, para
             (rows, Some(total), more)
         };
         let mut items: Vec<Value> = rows.into_iter().map(query::Row::item).collect();
-        expand_items(conn, &def, &mut items, &expand, viewer, &mut deps).map_err(db)?;
+        expand_items(conn, &def, &mut items, &expand, viewer, member, live, &mut deps).map_err(db)?;
         let not_found = |m: String| (StatusCode::NOT_FOUND, m);
         if id.is_some() {
             items.pop().ok_or_else(|| not_found(format!("集合“{name}”里没有已发布的记录 {}。", id.unwrap_or_default())))
@@ -502,7 +502,7 @@ fn feed_blocking(conn: &Connection, name: &str, params: &[(String, String)], vie
                 None => removed.push(id),
             }
         }
-        expand_items(conn, &def, &mut items, &expand, viewer, &mut Default::default()).map_err(db)?;
+        expand_items(conn, &def, &mut items, &expand, viewer, None, true, &mut Default::default()).map_err(db)?;
         Ok(json!({ "items": items, "removed": if tells { json!(removed) } else { Value::Null }, "cursor": cursor, "more": more }))
     };
     (public, run())
@@ -672,12 +672,14 @@ async fn stream(State(app): State<Shared>, Extension(Sys(sys)): Extension<Sys>, 
 /// Replaces relation values with the target's live record, one level deep: the ones the target collection lets
 /// this viewer read. The rest stay ids. Every item's targets are read together, a relation at a time: a list of a
 /// hundred records asks the database what one record would.
-fn expand_items(conn: &Connection, def: &crate::schema::CollectionDef, items: &mut [Value], expand: &[String], viewer: crate::access::Viewer, deps: &mut std::collections::BTreeSet<String>) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn expand_items(conn: &Connection, def: &crate::schema::CollectionDef, items: &mut [Value], expand: &[String], viewer: crate::access::Viewer, member: Option<&Value>, live: bool, deps: &mut std::collections::BTreeSet<String>) -> Result<(), String> {
     for name in expand {
         let Some(target) = def.field(name).and_then(|f| f.target.as_deref()) else { continue };
         deps.insert(format!("c:{target}"));
-        let Ok(tdef) = changes::live_def(conn, target) else { continue };
-        let Some(scope) = crate::access::read_scope(conn, &tdef, viewer, None)? else { continue };
+        // Read as the list itself was: by the same viewer, in the preview the drafts.
+        let Ok(tdef) = (if live { changes::live_def(conn, target) } else { changes::effective_def(conn, target) }) else { continue };
+        let Some(scope) = crate::access::read_scope(conn, &tdef, viewer, member)? else { continue };
         read_by(deps, &scope);
         let mut ids: Vec<i64> = items
             .iter()
@@ -688,7 +690,7 @@ fn expand_items(conn: &Connection, def: &crate::schema::CollectionDef, items: &m
             .collect();
         ids.sort_unstable();
         ids.dedup();
-        let found: std::collections::HashMap<i64, Value> = crate::access::visible_rows(conn, &tdef, &scope, &ids, true)?
+        let found: std::collections::HashMap<i64, Value> = crate::access::visible_rows(conn, &tdef, &scope, &ids, live)?
             .into_iter()
             .map(|r| {
                 let mut out = r.doc;
