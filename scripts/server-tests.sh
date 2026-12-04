@@ -19,25 +19,29 @@ pg_port=${HC_TEST_PG_PORT:-55432} my_port=${HC_TEST_MYSQL_PORT:-53306}
 pg10_port=${HC_TEST_PG10_PORT:-55410} pg96_port=${HC_TEST_PG96_PORT:-55496}
 out=$(mktemp)
 
-gone() { docker rm -f "$pg" "$my" "$pg10" "$pg96" >/dev/null 2>&1 || true; rm -f "$out" "$out.status"; }
+# A Docker that cannot start containers leaves its commands waiting without end: each gets a limit, and one that
+# reaches it fails.
+within() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+gone() { within 60 docker rm -f "$pg" "$my" "$pg10" "$pg96" >/dev/null 2>&1 || true; rm -f "$out" "$out.status"; }
 trap gone EXIT
 trap 'exit 130' INT TERM
-docker rm -f "$pg" "$my" "$pg10" "$pg96" >/dev/null 2>&1
+within 60 docker rm -f "$pg" "$my" "$pg10" "$pg96" >/dev/null 2>&1
 
 # Nothing was run: said, and not 0.
 unstarted() {
 	echo "$1 did not start:" >&2
-	docker logs --tail 20 "$1" >&2 2>&1
+	within 10 docker logs --tail 20 "$1" >&2 2>&1
 	echo "SERVER TESTS: ran 0, failed 0"
 	exit 1
 }
 
-postgres() { docker run -d --rm --name "$1" -e POSTGRES_PASSWORD=$pw -e POSTGRES_DB=hc_test -p "127.0.0.1:$2:5432" "$3" >/dev/null || unstarted "$1"; }
+# A first run pulls the image: minutes.
+postgres() { within 900 docker run -d --rm --name "$1" -e POSTGRES_PASSWORD=$pw -e POSTGRES_DB=hc_test -p "127.0.0.1:$2:5432" "$3" >/dev/null || unstarted "$1"; }
 postgres "$pg" "$pg_port" postgres:18
 postgres "$pg10" "$pg10_port" postgres:10-alpine
 postgres "$pg96" "$pg96_port" postgres:9.6-alpine
 # MySQL 5.7 has no image for ARM: on an ARM Mac it runs emulated, and takes a minute or so to start.
-docker run -d --rm --name "$my" --platform linux/amd64 -e MYSQL_ROOT_PASSWORD=$pw -e MYSQL_DATABASE=hc_test -p "127.0.0.1:$my_port:3306" mysql:5.7 >/dev/null || unstarted "$my"
+within 900 docker run -d --rm --name "$my" --platform linux/amd64 -e MYSQL_ROOT_PASSWORD=$pw -e MYSQL_DATABASE=hc_test -p "127.0.0.1:$my_port:3306" mysql:5.7 >/dev/null || unstarted "$my"
 
 # Each image first starts a server of its own to set the database up, reachable only inside: ready is when the
 # real one answers over TCP.
@@ -45,7 +49,7 @@ ready() {
 	name=$1
 	shift
 	i=0
-	until docker exec "$name" "$@" >/dev/null 2>&1; do
+	until within 10 docker exec "$name" "$@" >/dev/null 2>&1; do
 		i=$((i + 1))
 		[ $i -lt 300 ] || unstarted "$name"
 		sleep 1
