@@ -1160,12 +1160,13 @@ fn bytes_written_from_the_pictures_screen_go_where_the_environment_keeps_bytes()
 #[tokio::test]
 async fn a_file_no_browser_asks_for_is_held_back_whatever_its_kind_or_case() {
     let app = open_app();
-    let page = b"<h1>Hi</h1><img src=\"/logo.png\"><script src=\"/app.js\"></script><a href=\"/docs/manual.docx\">manual</a><img src=\"/Photo.PNG\">";
-    let secrets: [(&str, &[u8]); 10] = [
+    let page = b"<h1>Hi</h1><img src=\"/logo.png\"><script src=\"/app.js\"></script><a href=\"/docs/manual.docx\">manual</a><img src=\"/Photo.PNG\"><form action=\"/contact.aspx\" method=\"post\"><button>Send</button></form>";
+    let secrets: [(&str, &[u8]); 12] = [
         ("config.yml", b"password: x"), ("settings.py", b"SECRET = 1"), ("data.sqlite", b"SQLite format 3\0"), ("server.key", b"-----BEGIN"),
         ("cert.pem", b"-----BEGIN"), ("users.csv", b"a@b.c"), ("site.bak", b"old"), ("Config.JSON", b"{\"k\":1}"), ("SERVER.JS", b"require('x')"), ("Logo2.PNG", &[1, 2, 3]),
+        ("contact.aspx", b"<% SmtpClient(pw) %>"), ("send.py", b"PASSWORD = 'x'"),
     ];
-    let mut files: Vec<(&str, &[u8])> = vec![("index.html", page), ("app.js", b"console.log(1)"), ("logo.png", &[9, 9, 9]), ("docs/manual.docx", b"PK docx"), ("Photo.PNG", &[7, 7])];
+    let mut files: Vec<(&str, &[u8])> = vec![("index.html", page), ("app.js", b"$.post('/send.py', {})"), ("logo.png", &[9, 9, 9]), ("docs/manual.docx", b"PK docx"), ("Photo.PNG", &[7, 7])];
     files.extend(secrets);
     let out = ok(&app, &builder(), "wrap_project", wrap_args(&zip_of(&files)));
     publish_all(&app);
@@ -1181,6 +1182,10 @@ async fn a_file_no_browser_asks_for_is_held_back_whatever_its_kind_or_case() {
         assert!(row(&app, path).is_some(), "{path} is kept, for a take-out");
     }
     assert!(out["unreached"].as_array().unwrap().iter().all(|u| u["public"] == false && u["why"].is_string()), "{held}");
+    let listed: std::collections::BTreeSet<&str> = out["unreached"].as_array().unwrap().iter().map(|u| u["path"].as_str().unwrap()).collect();
+    assert_eq!(listed, secrets.iter().map(|(p, _)| *p).collect(), "nothing else is held back");
+    let why = |p: &str| out["unreached"].as_array().unwrap().iter().find(|u| u["path"] == p).map(|u| u["why"].as_str().unwrap().to_string()).unwrap();
+    assert!(why("contact.aspx").contains("服务器端的代码") && why("server.key").contains("密钥") && !why("data.sqlite").contains("密钥"), "{held}");
 }
 
 /// A held-back file is reached only by its whole name: not by the end of a longer one (`record.metadata.db`,

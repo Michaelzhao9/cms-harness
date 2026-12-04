@@ -105,17 +105,27 @@ fn needs_a_page(path: &str) -> bool {
 /// A private key's kinds: no address opens one (`never_reached`).
 const KEYS: [&str; 7] = ["key", "pem", "p12", "pfx", "jks", "keystore", "ppk"];
 
-/// What no address opens, however a page names it (the tag reader can take a page's text for an attribute): a
-/// project's own settings and a private key. Held back always: only an un-hold a person publishes opens one, and
-/// one with a page's kind is no page that reaches another file.
+/// The kinds of code a server runs. On the host a project came from, asking for one ran it; here it would be sent as
+/// it is, with whatever password it holds. So no address opens one (`never_reached`): a handed-over project's server
+/// code is kept and never sent.
+const SERVER_CODE: [&str; 47] = [
+    "php", "php3", "php4", "php5", "php7", "php8", "phps", "pht", "phtml", "phar", "inc", "asp", "aspx", "ashx", "asmx", "asax", "ascx", "cshtml",
+    "vbhtml", "cs", "vb", "jsp", "jspx", "jspf", "java", "cgi", "fcgi", "pl", "pm", "py", "wsgi", "rb", "erb", "rhtml", "sh", "bash", "zsh", "ps1",
+    "bat", "cmd", "cfm", "cfml", "cfc", "go", "rs", "lua", "kt",
+];
+
+/// What no address opens, however a page names it (the tag reader can take a page's text for an attribute, and a
+/// form posts to a server's code): a project's own settings, a private key, a server's code. Held back always: only
+/// an un-hold a person publishes opens one, and one with a page's kind is no page that reaches another file.
 fn never_reached(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    PROJECT_FILES.contains(&name) || KEYS.contains(&ext(name).to_ascii_lowercase().as_str())
+    let kind = ext(name).to_ascii_lowercase();
+    PROJECT_FILES.contains(&name) || KEYS.contains(&kind.as_str()) || SERVER_CODE.contains(&kind.as_str())
 }
 
 /// The files that need a page (`needs_a_page`: scripts, data, notes, and the kinds closed mode does not take) that no
 /// page reaches: whose path no page, style or picture names where a browser follows an address (`addresses`), nor a
-/// file one of those reaches; never a key nor a project's settings (`never_reached`). A project's server code
+/// file one of those reaches; never a key, a server's code nor a project's settings (`never_reached`). A project's server code
 /// beside its pages (server.js, api/contact.js) is such a file, and so is its package.json. An address reaches only
 /// the file a browser would ask for (`resolve`), whole: `index.js` on a page at the root is the root's `index.js`,
 /// never `functions/index.js`, and `my-config.json` is not `config.json`. Only said: they go in like every other file.
@@ -909,7 +919,7 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
         .iter()
         .map(|p| {
             let why = if never_reached(p) {
-                "密钥和项目自己的设置不对外，页面提到它也一样"
+                "密钥、服务器端的代码和项目自己的设置不对外，页面提到它也一样"
             } else if is_script(p) || matches!(ext(p), "json" | "md") {
                 "没有页面用到它"
             } else {
@@ -928,7 +938,7 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
         notes.push("没放进来的是源码或服务器端的代码：这里运行的是浏览器里的页面和 _fn 下的函数。原来由服务器做的事，用函数和集合在这里重新搭。".into());
     }
     if !unused.is_empty() {
-        notes.push("unreached 里列的文件也原样存进来了，拿出去时会带上，但访客打不开：没有页面用到的脚本、数据和说明文件（比如 server.js、config.json、package.json），和浏览器一般不会来要、也没有页面提到的文件（比如 .sqlite、.yml、.zip、.py），它们常有密码、密钥；密钥（比如 .key、.pem）页面提到了也不对外。哪个其实是页面要用的（脚本里拼出来的文件名这里看不出），确认里面没有不该公开的东西以后，用 set_site_settings 把它从 held_back 里去掉。".into());
+        notes.push("unreached 里列的文件也原样存进来了，拿出去时会带上，但访客打不开：没有页面用到的脚本、数据和说明文件（比如 server.js、config.json、package.json），和浏览器一般不会来要、也没有页面提到的文件（比如 .sqlite、.yml、.zip），它们常有密码、密钥；密钥（比如 .key、.pem）和服务器端的代码（比如 .php、.py）页面提到了也不对外。哪个其实是页面要用的（脚本里拼出来的文件名这里看不出），确认里面没有不该公开的东西以后，用 set_site_settings 把它从 held_back 里去掉。".into());
     }
     if cut {
         notes.push("这个项目的页面和脚本互相用到的太多，找它们用到哪些文件时读到上限就停了：还没读到的文件也算没有页面用到（列在 unreached 里），访客打不开。哪个其实是页面要用的，确认以后用 set_site_settings 把它从 held_back 里去掉。".into());
@@ -2246,6 +2256,18 @@ mod tests {
         ];
         let all = ["Logo.PNG", "SERVER.KEY", "backup.tar", "bg.key", "c.PEM", "cert.pem", "click.key", "icon.p12", "id.pem", "s.pem", "server.key", "server.pem", "st.key"];
         assert_eq!(held(&files), all);
+    }
+
+    /// A server's code is held back however a page names it: a form posts to it, a link, a picture or a script asks
+    /// for it.
+    #[test]
+    fn no_address_opens_a_server_s_code() {
+        let files = [
+            ("index.html", r#"<form action="contact.php" method="post"><input name="email"><button formaction="/cgi-bin/form.cgi">Send</button></form><a href="about.PHP">about</a><img src="captcha.php"><script src="app.js"></script>"#),
+            ("app.js", r#"$.post("send.php", data); fetch("/api/run.py");"#),
+            ("contact.php", ""), ("about.PHP", ""), ("captcha.php", ""), ("send.php", ""), ("api/run.py", ""), ("cgi-bin/form.cgi", ""), ("page.aspx", ""),
+        ];
+        assert_eq!(held(&files), ["about.PHP", "api/run.py", "captcha.php", "cgi-bin/form.cgi", "contact.php", "page.aspx", "send.php"]);
     }
 
     /// Text the tag reader takes for an attribute, where a browser reads text or a comment, opens no key.
