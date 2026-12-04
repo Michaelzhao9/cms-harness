@@ -498,15 +498,18 @@ fn fit_page(app: &Office, user: &AdminUser, end: &str, report: Value, check: Val
             _ => report["recognized"].clone(),
         }
     };
-    // A form whose table's function is published already keeps what is sent: said so, with the way to its rows.
-    // Which table each form has is read from the lens as it is now (a run recorded before may not say).
+    // A form whose address is answered now keeps what is sent: said so, with the way to its rows. Answered is what
+    // a visitor gets: a published route at its address runs its table's function (`inbox::open`, a page of the
+    // published site still has the form). Which table each form has is read from the lens as it is now (a run
+    // recorded before may not say).
     if let Some(forms) = seen.get_mut("forms") {
         let conn = app.sys.read();
         let lens = crate::site::file(&conn, crate::site::Mode::Preview, crate::recognize::LENS).ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+        let routes = app.sys.routes(&conn);
         crate::inbox::told(forms, &lens);
         for f in forms.as_array_mut().into_iter().flatten() {
-            if let Some(t) = f["table"].as_str().map(str::to_string) {
-                f["live"] = json!(crate::site::exists(&conn, crate::site::Mode::Live, &format!("_server/_fn/{t}.js")));
+            if let (Some(t), Some(to)) = (f["table"].as_str().map(str::to_string), f["to"].as_str().map(str::to_string)) {
+                f["live"] = json!(crate::appdata::find(&routes, "POST", &to).is_some_and(|(r, _)| r.func == t));
             }
         }
     }

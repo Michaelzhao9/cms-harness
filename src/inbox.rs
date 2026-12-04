@@ -203,7 +203,7 @@ pub fn plan(conn: &Connection, system: &str, end: &str, forms: &Value, lens: &Va
         fields.extend(columns.iter().map(|c| json!({ "column": c.1, "label": c.2, "kind": c.3 })));
         let list: Vec<&str> = ["sent_at"].into_iter().chain(columns.iter().take(4).map(|c| c.1.as_str())).collect();
         shown.push(json!({ "table": table, "title": name, "order": "id desc", "list": list, "fields": fields }));
-        out.entries.push(json!({ "form": action, "table": table, "name": name, "fields": fields }));
+        out.entries.push(json!({ "form": action, "table": table, "name": name, "fields": fields, "pages": f["on"] }));
     }
     if !out.entries.is_empty() {
         let pretty = |v: Vec<Value>| serde_json::to_string_pretty(&v).map(|t| t + "\n").map_err(|e| e.to_string());
@@ -270,6 +270,44 @@ export default function (req) {
   return reply(303, "", { headers: { Location: back + (back.includes("?") ? "&" : "?") + "sent=1" } });
 }
 "##;
+
+/// Each form of the lens given a back end (`KEY`) with the pages of the site it is on now (`pages`), as recognizing
+/// found `forms` (each with the pages it is on, `on`): none, when no page has it any more.
+pub fn found_on(lens: &mut Value, forms: &Value) {
+    for h in lens[KEY].as_array_mut().into_iter().flatten() {
+        let on = forms.as_array().into_iter().flatten().find(|f| f["action"] == h["form"]).map_or(json!([]), |f| f["on"].clone());
+        h["pages"] = on;
+    }
+}
+
+/// The published `routes` less those of a form no published page sends any more: a form's address is answered only
+/// while a page of the published site still has that form (`pages`, kept by recognizing in the lens as published),
+/// so taking the page away, taking the form off it, or wrapping the site again without it closes the address with
+/// that release. A route a person wrote (another function, or another address) is left as it is. Read only when
+/// the routes are read again (`System::routes`), and only when a route runs a function of a form's.
+pub fn open(conn: &Connection, mut routes: Vec<crate::appdata::Route>) -> Vec<crate::appdata::Route> {
+    if !routes.iter().any(|r| r.func.starts_with("inbox_")) {
+        return routes;
+    }
+    let lens: Value = crate::site::file(conn, Mode::Live, crate::recognize::LENS).ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    routes.retain(|r| match lens[KEY].as_array().into_iter().flatten().find(|h| h["table"] == r.func.as_str() && h["form"] == format!("{} {}", r.method, r.path)) {
+        None => true,
+        Some(h) => h["pages"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|page| sends(conn, page, &r.path)),
+    });
+    routes
+}
+
+/// Whether published page `page` has a form that POSTs to `to` (an action of nothing is the page itself).
+fn sends(conn: &Connection, page: &str, to: &str) -> bool {
+    let Ok(Some(html)) = crate::site::file(conn, Mode::Live, page) else { return false };
+    crate::canvas::tags(&html).iter().filter(|t| t.name == "form").any(|t| {
+        let attrs = crate::canvas::attrs(&html, t);
+        let attr = |name: &str| attrs.iter().find(|a| a.name == name).map(|a| a.value.trim().to_string());
+        let action = attr("action").unwrap_or_default();
+        let target = if action.is_empty() { Some(page.to_string()) } else { crate::recognize::site_path("", page, &action) };
+        attr("method").is_some_and(|m| m.eq_ignore_ascii_case("post")) && target.is_some_and(|p| format!("/{p}") == to)
+    })
+}
 
 /// The name of the table each of `forms` (as recognizing gives them) is kept in, as `stores_into`, and the table
 /// (`table`, also its function's name), from the lens.

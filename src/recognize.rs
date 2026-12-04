@@ -2229,6 +2229,17 @@ fn css_pictures(named: &mut Named, files: &Files, path: &str, text: &str) {
     urls(text).iter().for_each(|u| name_picture(named, files, path, None, u));
 }
 
+/// The pages a form is on, as recognizing finds them (`Forms`): read where a form is given a back end (`keep`,
+/// `inbox`) and taken out of what is told (`unpaged`), which names a form once however many pages have it.
+const ON: &str = "on";
+
+/// `forms` without the pages each is on (`ON`).
+fn unpaged(forms: &mut Value) {
+    for f in forms.as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+        f.remove(ON);
+    }
+}
+
 /// The forms of a surface's pages, once for each target and method: every field any of them sends, in the order
 /// first written.
 #[derive(Default)]
@@ -2283,6 +2294,9 @@ impl Forms {
                 Some((k, names)) => {
                     let f = &mut self.list[*k];
                     f["pages"] = json!(f["pages"].as_u64().unwrap_or(0) + 1);
+                    if let Some(on) = f[ON].as_array_mut() {
+                        on.push(json!(path));
+                    }
                     if let Some(list) = f["fields"].as_array_mut() {
                         list.extend(fields.into_iter().filter(|x| names.insert(x["name"].as_str().unwrap_or_default().to_string())));
                     }
@@ -2290,7 +2304,7 @@ impl Forms {
                 None => {
                     let names = fields.iter().filter_map(|x| x["name"].as_str()).map(String::from).collect();
                     self.at.insert((target.clone(), method.clone()), (self.list.len(), names));
-                    let mut form = json!({ "action": format!("{method} {target}"), "to": target, "method": method, "fields": fields, "pages": 1, "elsewhere": to.is_none() });
+                    let mut form = json!({ "action": format!("{method} {target}"), "to": target, "method": method, "fields": fields, "pages": 1, "elsewhere": to.is_none(), ON: [path] });
                     // Named by the heading written last before it, on the first page it is on.
                     if let Some(h) = (1..i).rev().find(|&k| matches!(t.els[k].name.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6")) {
                         let name: String = decode(&text_of(src, t, h)).trim().chars().take(TITLE_CHARS).collect();
@@ -2377,6 +2391,12 @@ fn keep(sys: &crate::System, conn: &Connection, actor: &Actor, end: &str, new: &
         all.extend(plan.entries.iter().cloned());
         new[crate::inbox::KEY] = json!(all);
     }
+    // Where each form given a back end is now: what keeps its address answered (`inbox::open`). Only the site's own
+    // pages send them.
+    if end.is_empty() && actor.ends.is_none() {
+        crate::inbox::found_on(&mut new, &summary["forms"]);
+    }
+    unpaged(&mut summary["forms"]);
     let told = |summary: &mut Value, lens: &Value| crate::inbox::told(&mut summary["forms"], lens);
     if !had && !new["families"].as_array().is_some_and(|f| !f.is_empty()) && plan.entries.is_empty() {
         return Ok(());
@@ -2836,7 +2856,9 @@ fn see(input: &Input, texts: &Texts) -> Result<Seen, String> {
         css_pictures(&mut named, &files, path, text);
     }
     let pictures = named.into_iter().zip(used_by).map(|((path, (pages, stylesheets)), used_by)| Picture { used_by, path, pages, stylesheets }).collect();
-    Ok(Seen { lens: lens.clone(), pages: input.pages.clone(), lists, listings, other_pages: others, pictures, forms: forms.json(), orphaned: orphans(lens) })
+    let mut forms = forms.json();
+    unpaged(&mut forms);
+    Ok(Seen { lens: lens.clone(), pages: input.pages.clone(), lists, listings, other_pages: others, pictures, forms, orphaned: orphans(lens) })
 }
 
 /// Which family of a surface a page is in, by the lens: the one rule every reading of the lens goes by.

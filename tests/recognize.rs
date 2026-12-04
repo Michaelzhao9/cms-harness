@@ -1259,3 +1259,44 @@ async fn a_list_of_rows_shows_a_short_cut_of_each_value_once() {
     let row = get_with(&app, "/admin/d/inbox_send/1", Some(&s.0)).await.2;
     assert!(row.contains(&value) && row.len() < 300 * 1024, "the whole value on its own page: {} bytes", row.len());
 }
+
+/// A form's address is answered only while a page of the published site still has that form: taking the page
+/// away, taking the form off it, or wrapping the site again without it closes the address with that release, the
+/// address is a probe again, and the fit page no longer says what is sent is kept. The form back, it is open again.
+#[tokio::test]
+async fn a_form_s_address_closes_when_no_published_page_has_the_form() {
+    let app = app();
+    let files = contact_site(&app, "");
+    let s = admin_session(&app, "builder").await;
+    let ip = |n: u8| [203, 0, 113, n];
+    let kept_said = "提交的内容存进「Contact」</a>";
+    assert_eq!(sent(&app, ip(1), "zh-CN", "name=a").await.0, axum::http::StatusCode::SEE_OTHER);
+    assert!(get_with(&app, "/admin/env/fit?end=", Some(&s.0)).await.2.contains(kept_said));
+
+    // The page taken away and published.
+    ok(&app, &builder(), "delete_site_file", json!({ "path": "contact.html", "note": "删" }));
+    publish_all(&app);
+    assert_eq!(sent(&app, ip(2), "zh-CN", "name=b").await.0, axum::http::StatusCode::FORBIDDEN, "no page sends it");
+    assert!(!get_with(&app, "/admin/env/fit?end=", Some(&s.0)).await.2.contains(kept_said));
+
+    // Wrapped again with it: open again.
+    wrap(&app, &files, true);
+    publish_all(&app);
+    assert_eq!(sent(&app, ip(3), "zh-CN", "name=c").await.0, axum::http::StatusCode::SEE_OTHER, "the page is back");
+
+    // The form taken off its page.
+    let bare = "<!DOCTYPE html><html><head><title>T</title></head><body><h2>Contact</h2><p>Write to us.</p></body></html>";
+    ok(&app, &builder(), "write_site_file", json!({ "path": "contact.html", "content": bare, "note": "去掉表单" }));
+    publish_all(&app);
+    assert_eq!(sent(&app, ip(4), "zh-CN", "name=d").await.0, axum::http::StatusCode::FORBIDDEN, "the page no longer has the form");
+
+    // Wrapped again, replacing the project, without the page.
+    wrap(&app, &files, true);
+    publish_all(&app);
+    assert_eq!(sent(&app, ip(5), "zh-CN", "name=e").await.0, axum::http::StatusCode::SEE_OTHER);
+    wrap(&app, &files[..1], true);
+    publish_all(&app);
+    assert_eq!(sent(&app, ip(6), "zh-CN", "name=f").await.0, axum::http::StatusCode::FORBIDDEN, "wrapped again without it");
+    assert!(!get_with(&app, "/admin/env/fit?end=", Some(&s.0)).await.2.contains(kept_said));
+    assert_eq!(kept(&app), 3);
+}

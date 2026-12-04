@@ -562,7 +562,7 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     let back_end = back_end(&conn, &sys.site_files(), &dir.join("back-end"))?;
 
     let names: Vec<String> = defs.iter().map(|(n, _)| n.clone()).collect();
-    let routes = crate::appdata::routes(&conn, true)?.unwrap_or_default();
+    let routes = crate::inbox::open(&conn, crate::appdata::routes(&conn, true)?.unwrap_or_default());
     let written = crate::site::file(&conn, crate::site::Mode::Live, crate::appdata::INTERFACE)?.unwrap_or_default();
     let wrapped: Vec<String> = crate::changes::setting(&conn, crate::site::AS_IS, false).as_object().into_iter().flat_map(|o| o.keys()).filter(|k| !k.is_empty()).cloned().collect();
     drop(conn);
