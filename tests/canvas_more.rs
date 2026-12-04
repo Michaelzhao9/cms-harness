@@ -103,7 +103,7 @@ async fn all_of_how_an_element_looks_can_be_set_and_goes_live() {
         assert!(live.contains(&format!("{prop}:{kept} !important")), "{prop}:{kept} is not in {live}");
     }
     let file = draft(&app);
-    assert_eq!(cms_harness::canvas::bake(&json!({}), "index.html", &file), None);
+    assert_eq!(cms_harness::canvas::bake(&json!({}), "index.html", &file, true), None);
     // An edit made after that is written over what the file has, and the rest stays. (What was written into the
     // file is an element of it: the heading is one further on.)
     post_form(&app, "/admin/canvas/style", Some(&s), &[("src", "index.html#8"), ("prop", "rotate"), ("value", "3deg")]).await;

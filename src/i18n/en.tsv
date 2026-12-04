@@ -2229,3 +2229,4 @@ AI 助理	AI assistant
 手动调整已经有 {} 处了，不能再加：请先发布或清掉一些。	There are already {} hand edits: no more can be added. Publish or clear some first.
 手动调整写下来已经太大了，不能再加：请先发布或清掉一些。	The hand edits have grown too large: no more can be added. Publish or clear some first.
 这个元素在几个页面共用的模板里：脚本在每一页画的东西不一样，它的样子只能按这一页改。请刷新预览再改。	This element is in a template several pages share: its script draws something different on each page, so its looks change for this page only. Reload the preview and change it again.
+这一页是原样包进来的：它的样子只能整页一起改（发布时写进它自己的文件），不能只改某个网址。	This page came in as it was: its looks change for the whole page (written into its own file at publish), not for one address alone.

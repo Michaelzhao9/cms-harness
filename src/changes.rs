@@ -1168,7 +1168,9 @@ fn bake_canvas(tx: &Connection, actor: &Actor, chosen: &mut Vec<Target>) -> Resu
         rest = crate::canvas::without_file(&rest, &path);
         // A file that is gone, or going: its edits go with it.
         let Some(src) = crate::site::file(tx, crate::site::Mode::Preview, &path)? else { continue };
-        let Some(new) = crate::canvas::bake(&doc, &path, &src).filter(|new| *new != src) else { continue };
+        // A page of a front end wrapped as it came is no template: it takes no edit for one page alone.
+        let template = crate::site::as_is(tx, crate::site::Mode::Preview, &path).is_none();
+        let Some(new) = crate::canvas::bake(&doc, &path, &src, template).filter(|new| *new != src) else { continue };
         if !chosen.contains(&target) {
             if target_status(tx, &target)? != "published" {
                 return Err(format!("手动调整要写进 {path}，可它自己还有没发布的改动：请把 file:{path} 和 setting:canvas 一起发布。"));

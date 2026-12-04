@@ -1420,6 +1420,8 @@ if (frame) {
           // A text the page shows from a record was changed there: say where, as a draft.
           if (out.record) toast(tr('改好了', 'Changed'), tr(`改在了「${out.record.collection}」的「${out.record.field}」里，是草稿。`, `Changed in ${out.record.collection}, ${out.record.field}: a draft.`), false, false, { href: `/admin/r/${out.record.id}`, label: tr('打开这条', 'Open it') });
           if (m.src.includes(' ') && typeof m.el === 'string' && m.el && out.entry) checking = { el: m.el, was: String(m.was || '').trim(), text: m.text.trim(), entry: out.entry, page: shown?.path };
+          // Words written in a file other pages use too changed on each of them.
+          if (out.pages > 1) toast(tr('改好了', 'Changed'), tr(`这段字写在 ${out.file} 里，${out.pages} 个页面都用它：它们一起改了。`, `These words are written in ${out.file}, which ${out.pages} pages use: they all changed.`));
           // New line breaks move the positions after them: the preview has to catch up.
           if (out.reload) reloadFrames();
         })

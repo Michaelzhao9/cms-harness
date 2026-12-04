@@ -182,6 +182,22 @@ pub fn check_file_within(path: &str, content: &str, max_text: usize) -> Result<(
     }
 }
 
+/// `check_file` for a file written by hand (the canvas): one of a front end wrapped as it came (`as_is`) is checked as
+/// the wrap checked it, its pages never as templates (they are its own) and its built files as big as the wrap took.
+pub fn check_written(conn: &Connection, path: &str, content: &str) -> Result<(), String> {
+    if as_is(conn, Mode::Preview, path).is_none() {
+        return check_file(path, content);
+    }
+    if !path.ends_with(".html") {
+        return check_file_within(path, content, MAX_BINARY_BYTES);
+    }
+    check_path(path)?;
+    match content.len() > MAX_BINARY_BYTES {
+        true => Err(format!("站点文件“{path}”太大：每个文件最多 {} MB（{MAX_BINARY_BYTES} 字节），现在有 {} 字节。", MAX_BINARY_BYTES >> 20, content.len())),
+        false => Ok(()),
+    }
+}
+
 /// `check_path`, and an extension a file may be written with: one of `EXTENSIONS` or `BINARY_EXTENSIONS`.
 pub fn check_extension(path: &str) -> Result<(), String> {
     check_path(path)?;
@@ -1345,10 +1361,24 @@ pub struct Rendered {
 /// `search(q, collection?, limit?)` (published records this visitor may read, each with `_collection` and `_snippet`). Lookups run on
 /// `conn`, the caller's connection, so a render inside the publish transaction sees what is about to go live.
 pub fn render(conn: &Connection, uploads: &std::path::Path, mode: Mode, page: &str, ctx: Value) -> Result<Rendered, String> {
-    // A page of a front end wrapped as it came is its own, not a template of this server's.
+    // A page of a front end wrapped as it came is its own, not a template of this server's: never evaluated, its
+    // `{{ … }}` is text. Marked for the canvas like a template in the preview; live, only an element with edits that
+    // are live and not yet written into it carries its id (`canvas::annotate` reads nothing else of it).
     if !page.starts_with("_hc/") && as_is(conn, mode, page).is_some() {
-        let html = file(conn, mode, page)?.ok_or_else(|| format!("没有页面“{page}”。"))?;
-        return Ok(Rendered { html, page_changes: vec![], deps: [format!("f:{page}")].into() });
+        let src = file(conn, mode, page)?.ok_or_else(|| format!("没有页面“{page}”。"))?;
+        let preview = mode == Mode::Preview;
+        let doc = crate::changes::setting(conn, crate::canvas::KEY, preview);
+        let (mark, page_changes) = match preview {
+            true => {
+                let order = crate::changes::pending_order(conn)?;
+                let at = |t: &str| order.iter().position(|o| o == t).map(|i| i + 1);
+                let canvas = format!("setting:{}", crate::canvas::KEY);
+                (at(&canvas).map(|n| (n, crate::changes::setting(conn, crate::canvas::KEY, false))), at(&format!("file:{page}")).into_iter().collect())
+            }
+            false => (None, vec![]),
+        };
+        let html = crate::canvas::annotate(page, &src, &doc, preview, mark.as_ref().map(|(n, live)| (*n, live)));
+        return Ok(Rendered { html, page_changes, deps: [format!("f:{page}")].into() });
     }
     let member = Some(ctx["member"].clone()).filter(Value::is_object);
     let viewer = crate::access::Viewer::of(member.as_ref());

@@ -238,6 +238,12 @@ impl Sheet {
     }
 }
 
+/// The 端's folder (`""`: the site itself) of the front end wrapped as it came that the file at `path` is in, when it
+/// is in one (`site::as_is`): its pages are its own, never templates, and its `{{` is text.
+fn wrapped(conn: &Connection, path: &str) -> Option<String> {
+    site::as_is(conn, Mode::Preview, path).map(|(end, _)| end)
+}
+
 /// The record whose own page is at the address `page` in the preview, when it is one.
 fn record_at(conn: &Connection, page: &str) -> Option<i64> {
     let path = page.split(['?', '#']).next().unwrap_or_default();
@@ -254,7 +260,7 @@ fn save_page(conn: &Connection, user: &AdminUser, id: i64, page: &Value) -> Resu
 /// a page's file, or a record's rich text. Returns the entry, which the page puts on its line of operations.
 fn stage(app: &Office, conn: &Connection, user: &AdminUser, path: &str, new: &str, what: &Value) -> Result<Option<i64>, Out> {
     let Some((id, field)) = canvas::record_of(path) else {
-        site::check_file(path, new).map_err(bad)?;
+        site::check_written(conn, path, new).map_err(bad)?;
         let before = hand::before(conn, &[Target::File(path.to_string())]).map_err(internal)?;
         changes::stage_file(conn, &user.actor(), path, new, NOTE).map_err(internal)?;
         return hand::record(conn, &user.actor(), before, what).map_err(internal);
@@ -470,10 +476,17 @@ pub async fn style(app: Office, Extension(user): Extension<AdminUser>, Form(f): 
         let at = Sheet::of(&conn, &path, page);
         // In a record's own layout an edit is of that record's page already.
         let page = page.filter(|_| at == Sheet::Site);
+        let value = Some(f.value.as_str()).filter(|v| !v.trim().is_empty());
+        // A page wrapped as it came is its own file, with no template to draw a look on one address alone: its looks
+        // are written into it at publish, for wherever it is shown.
+        if let (Some(_), Some(_), Sheet::Site) = (page, value, at) {
+            if wrapped(&conn, &path).is_some() {
+                return Err(bad("这一页是原样包进来的：它的样子只能整页一起改（发布时写进它自己的文件），不能只改某个网址。"));
+            }
+        }
         let old = at.doc(&conn);
         // What it was, so the admin can undo this edit.
         let was = canvas::current(&old, &k, page, &f.tier, &f.prop);
-        let value = Some(f.value.as_str()).filter(|v| !v.trim().is_empty());
         // Cleared with nothing waiting for it: what a publish wrote into the file for it comes out of the file.
         if let (None, None, Sheet::Site) = (value, &was, at) {
             if let Some((new, was)) = canvas::unbake(&source, &tag, sub.as_deref(), page, &f.tier, &f.prop) {
@@ -534,9 +547,12 @@ pub async fn text(app: Office, Extension(user): Extension<AdminUser>, Form(f): F
         let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
         // Writing a record's text is an editor's work; changing a page is a builder's.
         let body = canvas::record_of(&path).is_some();
+        // In a template `{`, `}` and `%` may be its code; in a record's rich text or a page wrapped as it came they are
+        // characters like any other.
+        let template = !body && wrapped(&conn, &path).is_none();
         // A paragraph of a record's rich text left with nothing in it goes; so does one of a page, when what was in
         // it was written there as plain words.
-        let paragraph = ["p", "li"].contains(&tag.name.as_str()) && canvas::set_text(&source, tag.n, "").is_ok();
+        let paragraph = ["p", "li"].contains(&tag.name.as_str()) && canvas::set_text_of(&source, tag.n, "", template).is_ok();
         if f.text.trim().is_empty() && (body || (paragraph && f.pieces.is_empty())) {
             if !body {
                 may_edit(&user)?;
@@ -548,8 +564,8 @@ pub async fn text(app: Office, Extension(user): Extension<AdminUser>, Form(f): F
         }
         let written = match serde_json::from_str::<Vec<String>>(&f.pieces) {
             // Words between tags: the tags stay, so nothing moves.
-            Ok(pieces) => canvas::set_pieces_of(&source, tag.n, &pieces, !body).map(|new| (new, tag.n, 0)),
-            Err(_) => canvas::set_text_of(&source, tag.n, &f.text, !body),
+            Ok(pieces) => canvas::set_pieces_of(&source, tag.n, &pieces, template).map(|new| (new, tag.n, 0)),
+            Err(_) => canvas::set_text_of(&source, tag.n, &f.text, template),
         };
         // A text the page shows from data: changed where it is kept, the record, as a draft.
         let (mut new, from, by) = match written {
@@ -678,12 +694,18 @@ fn drawn_text(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> 
     // Only the files the page shown is made of and runs, from its own template (`page`, as the server told the admin
     // when the page loaded): a page template that loads the anchor's, else the anchor's own template.
     let all = draft_texts(&conn)?;
-    // A file any template pulls in is template text, wherever this page loads it from.
-    let templates = canvas::templated(&all);
-    let shown = (canvas::page_template(&f.page) && all.iter().any(|(p, _)| *p == f.page)).then(|| canvas::page_files(all.clone(), &f.page));
+    // A file any template pulls in is template text, wherever this page loads it from. A page wrapped as it came is
+    // none.
+    let mut templates = canvas::templated(&all);
+    templates.retain(|p| wrapped(&conn, p).is_none());
+    let files_of = |page: &str, all: Vec<(String, String)>| {
+        let folder = wrapped(&conn, page).unwrap_or_default();
+        canvas::page_files(all, page, &folder)
+    };
+    let shown = (canvas::page_template(&f.page) && all.iter().any(|(p, _)| *p == f.page)).then(|| files_of(&f.page, all.clone()));
     let files = match shown {
         Some(files) if files.iter().any(|(p, _)| *p == path) => files,
-        _ => canvas::page_files(all, &path),
+        _ => files_of(&path, all.clone()),
     };
     // Words found once as words a page shows are changed; the preview looks at the page again after, and an edit
     // that changed some other thing than these words (a value the script compares, data) is taken back there.
@@ -704,8 +726,18 @@ fn drawn_text(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> 
     if file.ends_with(".html") {
         follow_canvas(&conn, user, file, old, &new)?;
     }
+    // Words in a file several pages use change on each of them: the admin says how many.
+    let pages = match file.ends_with(".html") {
+        true => canvas::pages_using(&all, file),
+        false => {
+            let wrapped = changes::setting(&conn, site::AS_IS, true);
+            let ends = crate::ends::load(&conn, true);
+            let folder_of = |p: &str| crate::ends::of(&ends, p).map(|e| e.name.clone()).filter(|end| wrapped.get(end).is_some()).unwrap_or_default();
+            canvas::pages_loading(&all, file, &folder_of)
+        }
+    };
     // The script that draws it runs again with its new words.
-    done(&conn, json!({ "reload": true, "entry": entry, "file": file }))
+    done(&conn, json!({ "reload": true, "entry": entry, "file": file, "pages": pages }))
 }
 
 /// Every text file of the system as its drafts have it: (path, source).

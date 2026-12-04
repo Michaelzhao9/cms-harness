@@ -77,13 +77,17 @@ pub fn tags(src: &str) -> Vec<Tag> {
 }
 
 /// Length of a template block (`{{ }}`, `{% %}`, `{# #}`, a whole `{% raw %}…{% endraw %}`) or an HTML comment
-/// at the start of `s`.
+/// at the start of `s`. A comment that never ends runs to the end, as a browser reads it; a template block that
+/// never closes is no block (no template has one; a page wrapped as it came may write `{{` as text).
 fn skip_block(s: &str) -> Option<usize> {
     if s.starts_with("{%") && s[2..].trim_start_matches('-').trim_start().starts_with("raw") {
-        return Some(s.find("endraw").and_then(|e| s[e..].find("%}").map(|c| e + c + 2)).unwrap_or(s.len()));
+        return s.find("endraw").and_then(|e| s[e..].find("%}").map(|c| e + c + 2));
     }
     let close = [("{{", "}}"), ("{%", "%}"), ("{#", "#}"), ("<!--", "-->")].into_iter().find(|(o, _)| s.starts_with(o))?.1;
-    Some(s[2..].find(close).map_or(s.len(), |e| e + 2 + close.len()))
+    match s[2..].find(close) {
+        Some(e) => Some(e + 2 + close.len()),
+        None => (close == "-->").then_some(s.len()),
+    }
 }
 
 /// Length of the tag name after `<`: up to whitespace, `/` or `>`. A name built by the template (`<h{{ n }}>`)
@@ -1313,34 +1317,86 @@ fn unescape_js(raw: &str) -> String {
 /// The files the page drawn from the template at `path` is made of and runs, among `files` (path, source): that
 /// template, the templates it pulls in (`extends`, `include`, `import`), the scripts any of them loads (`<script
 /// src>`, a `modulepreload` link, also where the template writes the address), and the modules those import, also
-/// when they are loaded as needed (`import("./Orders.js")`, a build's chunks), each in turn.
-pub fn page_files(files: Vec<(String, String)>, path: &str) -> Vec<(String, String)> {
+/// when they are loaded as needed (`import("./Orders.js")`, a build's chunks), each in turn. `folder`: the 端's
+/// folder of a front end wrapped as it came (`site::as_is`) that the page is in, else empty. Such a front end names
+/// its own files from the root it was built for (`/app.js`), which is that folder wherever it is served
+/// (`pages::Under`).
+pub fn page_files(files: Vec<(String, String)>, path: &str, folder: &str) -> Vec<(String, String)> {
     let by: HashMap<&str, &str> = files.iter().map(|(p, s)| (p.as_str(), s.as_str())).collect();
-    // `r` as written in the file at `from`: from the site's root (`/x`, or a template's name), or from where that file is.
-    let resolve = |from: &str, r: &str, near: bool| -> Option<String> {
-        if r.contains("://") || r.starts_with("//") || r.contains(['{', ':']) {
-            return None;
+    let from = base_of(&by, path, folder);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut todo = vec![path.to_string()];
+    while let Some(f) = todo.pop() {
+        let Some(src) = by.get(f.as_str()) else { continue };
+        if !seen.insert(f.clone()) {
+            continue;
         }
-        let r = r.split(['?', '#']).next().unwrap_or_default();
-        let joined = match r.strip_prefix('/') {
-            Some(root) => root.to_string(),
-            None if near || r.starts_with("./") || r.starts_with("../") => format!("{}{r}", from.rfind('/').map_or("", |s| &from[..=s])),
-            None => r.to_string(),
+        let here = from.clone().unwrap_or_else(|| Some(f.clone()));
+        todo.extend(loads(&by, &f, src, here.as_deref(), folder));
+    }
+    files.into_iter().filter(|(p, _)| seen.contains(p)).collect()
+}
+
+/// How many pages (as `pages_using` counts them) load the file at `file` as `page_files` follows it: a script or
+/// a module several pages run, where words changed change on each of them. `folder_of` gives the folder (`page_files`)
+/// of the front end a file is in. Each file is read once.
+pub fn pages_loading(files: &[(String, String)], file: &str, folder_of: &dyn Fn(&str) -> String) -> usize {
+    let by: HashMap<&str, &str> = files.iter().map(|(p, s)| (p.as_str(), s.as_str())).collect();
+    let mut back: HashMap<String, Vec<&str>> = HashMap::new();
+    for (f, src) in files {
+        let folder = folder_of(f);
+        let here = match f.ends_with(".html") {
+            true => base_of(&by, f, &folder).unwrap_or_else(|| Some(f.clone())),
+            false => None,
         };
-        let mut parts: Vec<&str> = vec![];
-        for part in joined.split('/') {
-            match part {
-                "" | "." => {}
-                ".." => {
-                    parts.pop();
-                }
-                p => parts.push(p),
-            }
+        for to in loads(&by, f, src, here.as_deref(), &folder) {
+            back.entry(to).or_default().push(f);
         }
-        Some(parts.join("/"))
+    }
+    let used: std::collections::HashSet<String> = files.iter().filter(|(p, _)| p.ends_with(".html")).flat_map(|(_, s)| crate::site::referenced(s)).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut todo = vec![file];
+    while let Some(f) = todo.pop() {
+        if seen.insert(f) {
+            todo.extend(back.get(f).into_iter().flatten().copied());
+        }
+    }
+    seen.iter().filter(|p| p.ends_with(".html") && (!used.contains(**p) || p.ends_with("_item.html"))).count()
+}
+
+/// `r` as written in the file at `from`: from the site's root (`/x`, or a template's name), or from where that file
+/// is (`near`, or `./`, `../`). In a front end in `folder` (`page_files`), an address from the root is its own file
+/// there, when it has one.
+fn address(by: &HashMap<&str, &str>, folder: &str, from: &str, r: &str, near: bool) -> Option<String> {
+    if r.contains("://") || r.starts_with("//") || r.contains(['{', ':']) {
+        return None;
+    }
+    let r = r.split(['?', '#']).next().unwrap_or_default();
+    let (joined, rooted) = match r.strip_prefix('/') {
+        Some(root) => (root.to_string(), true),
+        None if near || r.starts_with("./") || r.starts_with("../") => (format!("{}{r}", from.rfind('/').map_or("", |s| &from[..=s])), false),
+        None => (r.to_string(), false),
     };
-    // `<base href>` in any template of the page (a layout's head) moves where the page's relative addresses go:
-    // elsewhere on the site (`Some`), or off it (`None`).
+    let mut parts: Vec<&str> = vec![];
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    let at = parts.join("/");
+    Some(match format!("{folder}/{at}") {
+        own if rooted && !folder.is_empty() && by.contains_key(own.as_str()) => own,
+        _ => at,
+    })
+}
+
+/// Where the page at `path` sends its relative addresses, when a `<base href>` in any template of it (a layout's
+/// head) moves them: elsewhere on the site (`Some(Some)`), or off it (`Some(None)`).
+fn base_of(by: &HashMap<&str, &str>, path: &str, folder: &str) -> Option<Option<String>> {
     let mut base: Option<Option<String>> = None;
     let mut todo = vec![path.to_string()];
     let mut seen = std::collections::BTreeSet::new();
@@ -1353,38 +1409,32 @@ pub fn page_files(files: Vec<(String, String)>, path: &str) -> Vec<(String, Stri
                 None => Some(format!("{}{b}", path.rfind('/').map_or("", |s| &path[..=s]))),
             });
         }
-        todo.extend(crate::site::referenced(src).iter().filter_map(|r| resolve(&f, r, false)));
+        todo.extend(crate::site::referenced(src).iter().filter_map(|r| address(by, folder, &f, r, false)));
     }
-    let mut seen = std::collections::BTreeSet::new();
-    let mut todo = vec![path.to_string()];
-    while let Some(f) = todo.pop() {
-        let Some(src) = by.get(f.as_str()) else { continue };
-        if !seen.insert(f.clone()) {
-            continue;
-        }
-        todo.extend(crate::site::referenced(src).iter().filter_map(|r| resolve(&f, r, false)));
-        todo.extend(dynamic_imports(src).iter().filter_map(|(r, near)| resolve(&f, r, *near)));
-        if !f.ends_with(".html") {
-            continue;
-        }
-        let from = match &base {
-            Some(from) => from.clone(),
-            None => Some(f.clone()),
+    base
+}
+
+/// What the file `f` (its source `src`) pulls in and loads, as `page_files` follows it. A page's `<script src>` and
+/// preloads that are not from the root go from `from` (`None`: off the site).
+fn loads(by: &HashMap<&str, &str>, f: &str, src: &str, from: Option<&str>, folder: &str) -> Vec<String> {
+    let mut out: Vec<String> = crate::site::referenced(src).iter().filter_map(|r| address(by, folder, f, r, false)).collect();
+    out.extend(dynamic_imports(src).iter().filter_map(|(r, near)| address(by, folder, f, r, *near)));
+    if !f.ends_with(".html") {
+        return out;
+    }
+    for t in tags(src) {
+        let all = attrs(src, &t);
+        let wanted = match t.name.as_str() {
+            "script" => "src",
+            "link" if all.iter().any(|a| a.name == "rel" && a.value.split_whitespace().any(|v| v.eq_ignore_ascii_case("modulepreload") || v.eq_ignore_ascii_case("preload"))) => "href",
+            _ => continue,
         };
-        for t in tags(src) {
-            let all = attrs(src, &t);
-            let wanted = match t.name.as_str() {
-                "script" => "src",
-                "link" if all.iter().any(|a| a.name == "rel" && a.value.split_whitespace().any(|v| v.eq_ignore_ascii_case("modulepreload") || v.eq_ignore_ascii_case("preload"))) => "href",
-                _ => continue,
-            };
-            for a in all.iter().filter(|a| a.name == wanted) {
-                let near = |r: &String| if r.starts_with('/') { resolve(&f, r, true) } else { from.as_deref().and_then(|from| resolve(from, r, true)) };
-                todo.extend(written_in(&a.value).iter().filter_map(near));
-            }
+        for a in all.iter().filter(|a| a.name == wanted) {
+            let near = |r: &String| if r.starts_with('/') { address(by, folder, f, r, true) } else { from.and_then(|from| address(by, folder, from, r, true)) };
+            out.extend(written_in(&a.value).iter().filter_map(near));
         }
     }
-    files.into_iter().filter(|(p, _)| seen.contains(p)).collect()
+    out
 }
 
 /// The files a script loads as it needs them, the address written out: `import("…")` (also after a comment),
@@ -2343,8 +2393,9 @@ fn inert(text: &str) -> String {
     out
 }
 
-/// The markup of what is written into a file: nothing when nothing is.
-fn region(w: &Written) -> String {
+/// The markup of what is written into a file: nothing when nothing is. Edits for one page alone are drawn by the
+/// template (`template`); a file that is no template (a page wrapped as it came) is one page, and takes none.
+fn region(w: &Written, template: bool) -> String {
     let mut pages: std::collections::BTreeMap<&str, Vec<(u8, String)>> = Default::default();
     for ((page, el, tier), props) in w {
         if let Some(rule) = written_rule(el, tier, props) {
@@ -2370,7 +2421,7 @@ fn region(w: &Written) -> String {
         // What is written here becomes part of a template: a page's address is only ever plain path characters, and
         // nothing in the styles can open or close the template's own marks. An address that is anything else is
         // not written at all (its edits stay a draft overlay).
-        if !page.is_empty() && !plain_page(page) {
+        if !page.is_empty() && (!template || !plain_page(page)) {
             continue;
         }
         let named = if page.is_empty() { String::new() } else { format!("=\"{}\"", attr(page)) };
@@ -2411,9 +2462,9 @@ fn edits_at(src: &str) -> usize {
     }
 }
 
-/// `src` with what is written into it replaced by `w`.
-fn put_written(src: &str, w: &Written) -> String {
-    let new = region(w);
+/// `src` with what is written into it replaced by `w` (`template`: see `region`).
+fn put_written(src: &str, w: &Written, template: bool) -> String {
+    let new = region(w, template);
     match written(src).1 {
         Some((a, b)) => format!("{}{new}{}", &src[..a], &src[b..]),
         None if new.is_empty() => src.to_string(),
@@ -2426,8 +2477,9 @@ fn put_written(src: &str, w: &Written) -> String {
 
 /// The hand edits of the file at `path` (in `doc`), written into its source `src`, so that the page carries them by
 /// itself: each element edited carries `data-hc-style`, and its styles become rules of the file's own, over what
-/// earlier publishes wrote there. `None` when none of them is on an element of the file any more.
-pub fn bake(doc: &Value, path: &str, src: &str) -> Option<String> {
+/// earlier publishes wrote there. `None` when none of them is on an element of the file any more. `template`: the file
+/// is a template, which can draw an edit for one page alone (`region`).
+pub fn bake(doc: &Value, path: &str, src: &str, template: bool) -> Option<String> {
     let all = tags(src);
     let mut edited: Vec<(usize, String)> = resolve(doc, path, src, &all).into_iter().collect();
     if edited.is_empty() {
@@ -2473,7 +2525,7 @@ pub fn bake(doc: &Value, path: &str, src: &str) -> Option<String> {
     for (at, id) in marks.into_iter().rev() {
         out.insert_str(at, &format!(" {STYLED}=\"{id}\""));
     }
-    Some(put_written(&out, &w))
+    Some(put_written(&out, &w, template))
 }
 
 /// How what was written into a file names the element `tag`, or (`sub`) what its page's script draws inside it.
@@ -2497,7 +2549,7 @@ pub fn unbake(src: &str, tag: &Tag, sub: Option<&str>, page: Option<&str>, tier:
     if props.is_empty() {
         w.remove(&k);
     }
-    Some((put_written(src, &w), was))
+    Some((put_written(src, &w, true), was))
 }
 
 /// The widths (other than `all`) for which an earlier publish wrote looks into `src` for the element `tag` (or, `sub`,
@@ -2521,7 +2573,7 @@ pub fn unbake_tier(src: &str, tag: &Tag, sub: Option<&str>, tier: &str) -> Optio
     let mut w = written(src).0;
     let before = w.len();
     w.retain(|(_, i, t), _| !(*i == id && t == tier));
-    (w.len() < before).then(|| put_written(src, &w))
+    (w.len() < before).then(|| put_written(src, &w, true))
 }
 
 /// The files the hand edits in `doc` are on, each once.
@@ -2823,7 +2875,7 @@ mod written_tests {
         let doc = set_style(&json!({}), "a.html#5", &fp(src, 5), None, "all", "color", Some("#ff0000")).unwrap();
         let doc = set_style(&doc, "a.html#5", &fp(src, 5), None, "mobile", "font-size", Some("20px")).unwrap();
         let doc = set_style(&doc, "a.html#6", &fp(src, 6), Some("/about/"), "all", "z-index", Some("2")).unwrap();
-        let out = bake(&doc, "a.html", src).unwrap();
+        let out = bake(&doc, "a.html", src, true).unwrap();
         let (h1, p) = (id("a.html#5"), id("a.html#6"));
         assert!(out.contains(&format!("<h1 data-hc-style=\"{h1}\" class=\"a\">甲</h1><p data-hc-style=\"{p}\">乙</p>")), "{out}");
         let sheet = format!(
@@ -2838,13 +2890,17 @@ mod written_tests {
         ));
         assert!(legacy != out && written(&legacy).0 == written(&out).0);
         assert!(crate::site::check_file("a.html", &out).is_ok());
+        // A file that is no template (a page wrapped as it came) is its one page: no template code goes in, so an
+        // edit for one address alone is not written.
+        let plain = bake(&doc, "a.html", src, false).unwrap();
+        assert!(plain.contains(&format!("[data-hc-style=\"{h1}\"]{{color:#ff0000 !important}}")) && !plain.contains("{%") && !plain.contains("z-index"), "{plain}");
         // An edit is not on any element of the file: nothing to write.
-        assert!(bake(&doc, "b.html", src).is_none());
+        assert!(bake(&doc, "b.html", src, true).is_none());
 
         // Edited again after that publish: the same element, the same rules, the newer value.
         let n = tags(&out).iter().position(|t| t.name == "h1").unwrap() + 1;
         let again = set_style(&json!({}), &format!("a.html#{n}"), &fp(&out, n), None, "all", "color", Some("#00ff00")).unwrap();
-        let out = bake(&again, "a.html", &out).unwrap();
+        let out = bake(&again, "a.html", &out, true).unwrap();
         assert!(out.contains(&format!("[data-hc-style=\"{h1}\"]{{color:#00ff00 !important}}")) && !out.contains("#ff0000"), "{out}");
         assert_eq!(out.matches("data-hc-style=\"").count(), 2 + 4, "two elements, three rules, one with the position its stacking needs");
         let tag = tags(&out)[n - 1].clone();
@@ -2867,7 +2923,7 @@ mod written_tests {
     fn a_template_that_extends_takes_them_in_its_content_block() {
         let src = "{% extends 'l.html' %}{% block title %}T{% endblock %}{% block main %}<p>甲</p>{% endblock %}";
         let doc = set_style(&json!({}), "a.html#1", &fingerprint(src, &tags(src)[0]), None, "all", "color", Some("#111")).unwrap();
-        let out = bake(&doc, "a.html", src).unwrap();
+        let out = bake(&doc, "a.html", src, true).unwrap();
         assert!(out.contains("{% block title %}T{% endblock %}{% block main %}<!-- hc:edits --><style data-hc-edits>"), "{out}");
         assert!(crate::site::check_file("a.html", &out).is_ok());
         assert_eq!(edited_files(&doc), ["a.html"]);
@@ -3001,7 +3057,7 @@ mod drawn_tests {
         let fp = fingerprint(APP, &tags(APP)[6]);
         let doc = set_style(&json!({}), "index.html#7 table.orders td:nth-of-type(2)", &fp, None, "all", "color", Some("#222222")).unwrap();
         let doc = set_style(&doc, "index.html#7 table.orders td", &fp, None, "all", "color", Some("#111111")).unwrap();
-        let out = bake(&doc, "index.html", APP).unwrap();
+        let out = bake(&doc, "index.html", APP, true).unwrap();
         let (id, body_id) = (id("index.html#7"), id("index.html#4"));
         assert!(out.contains(&format!("<div data-hc-style=\"{id}\" id=\"app\">")), "{out}");
         // One alone comes after every one of its kind.
@@ -3019,7 +3075,7 @@ mod drawn_tests {
         // An app drawn straight into the body: the body is its anchor.
         let body = fingerprint(APP, &tags(APP)[3]);
         let doc = set_style(&json!({}), "index.html#4 > main.app", &body, None, "all", "gap", Some("12px")).unwrap();
-        let out = bake(&doc, "index.html", APP).unwrap();
+        let out = bake(&doc, "index.html", APP, true).unwrap();
         assert!(out.contains(&format!("<body data-hc-style=\"{body_id}\">")) && out.contains("] > main.app{gap:12px"), "{out}");
     }
 
@@ -3039,7 +3095,7 @@ mod drawn_tests {
             file("other.js", ""),
             file("_fn/a.js", ""),
         ];
-        let got: Vec<String> = page_files(files, "blog/page.html").into_iter().map(|(p, _)| p).collect();
+        let got: Vec<String> = page_files(files, "blog/page.html", "").into_iter().map(|(p, _)| p).collect();
         assert_eq!(got, ["blog/page.html", "layout.html", "blog/app.js", "js/lib/words.js", "js/base.js", "js/theme.js", "blog/Orders.js", "assets/chunk-a1.js"]);
     }
 
@@ -3141,7 +3197,7 @@ const i = list.lastIndexOf("末项");
             ("index.html".to_string(), "<html><body>{% include \"icon.svg\" %}</body></html>".to_string()),
             ("icon.svg".to_string(), "<svg aria-label=\"购物车\" fill=\"none\"><text>已付</text></svg>".to_string()),
         ];
-        let pf = page_files(files, "index.html");
+        let pf = page_files(files, "index.html", "");
         assert_eq!(find_text(&pf, "购物车"), Err(NotFound::Nowhere));
         assert_eq!(find_text(&pf, "none"), Err(NotFound::Nowhere));
         let (i, a, b, spot) = find_text(&pf, "已付").unwrap();
@@ -3159,7 +3215,7 @@ const i = list.lastIndexOf("末项");
             file("assets/app.js", "new Worker('/w.js'); new SharedWorker(\"./shared.js\"); import(/* webpackChunkName: \"c\" */ './commented.js'); import(\n  // lazily\n  './lined.js'); const u = new URL('./url.js', import.meta.url); const p = './var.js'; import(p); new URLSearchParams('./no.js'); reimport('./no.js');"),
             file("w.js", ""), file("assets/shared.js", ""), file("assets/commented.js", ""), file("assets/lined.js", ""), file("assets/url.js", ""), file("assets/var.js", ""), file("assets/no.js", ""), file("shared.js", ""),
         ];
-        let mut got: Vec<String> = page_files(files, "index.html").into_iter().map(|(p, _)| p).collect();
+        let mut got: Vec<String> = page_files(files, "index.html", "").into_iter().map(|(p, _)| p).collect();
         got.sort();
         assert_eq!(got, ["assets/app.js", "assets/commented.js", "assets/lined.js", "assets/shared.js", "assets/url.js", "index.html", "w.js"]);
         // `<base href>` in the layout moves the page's relative addresses; one off the site takes them off it.
@@ -3168,7 +3224,7 @@ const i = list.lastIndexOf("末项");
             file("index.html", "{% extends \"layout.html\" %}{% block head %}<script src=\"assets/app.js\"></script>{% endblock %}"),
             file("assets/app.js", ""), file("static/assets/app.js", ""),
         ];
-        let names = |base: &str| page_files(files(base), "index.html").into_iter().map(|(p, _)| p).filter(|p| p.ends_with(".js")).collect::<Vec<_>>();
+        let names = |base: &str| page_files(files(base), "index.html", "").into_iter().map(|(p, _)| p).filter(|p| p.ends_with(".js")).collect::<Vec<_>>();
         assert_eq!(names(""), ["assets/app.js"]);
         assert_eq!(names("<base href=\"/static/\">"), ["static/assets/app.js"]);
         assert!(names("<base href=\"https://cdn.test/\">").is_empty());
