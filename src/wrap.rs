@@ -98,12 +98,17 @@ const PROJECT_FILES: [&str; 4] = ["package.json", "package-lock.json", "tsconfig
 /// by its name as written, so `Logo.PNG` too), which a browser asks for only when a page names it: a project's keys,
 /// databases, archives, backups. Decided by the name, before the file is known as text or bytes.
 fn needs_a_page(path: &str) -> bool {
-    let e = ext(path);
-    is_script(path) || matches!(e, "json" | "md") || !(site::EXTENSIONS.contains(&e) || site::BINARY_EXTENSIONS.contains(&e))
+    is_script(path) || matches!(ext(path), "json" | "md") || !plain_kind(path) || never_reached(path)
 }
 
-/// A private key's kinds: no address opens one (`never_reached`).
-const KEYS: [&str; 7] = ["key", "pem", "p12", "pfx", "jks", "keystore", "ppk"];
+/// A kind closed mode takes, by the name as written: a page, a script, a style, data, text, a picture, a font, a video.
+fn plain_kind(path: &str) -> bool {
+    let e = ext(path);
+    site::EXTENSIONS.contains(&e) || site::BINARY_EXTENSIONS.contains(&e)
+}
+
+/// A private key's kinds, and a store of keys or passwords: no address opens one (`never_reached`).
+const KEYS: [&str; 15] = ["key", "pem", "p12", "pfx", "p8", "pk8", "der", "jks", "keystore", "ppk", "jwk", "asc", "gpg", "kdbx", "ovpn"];
 
 /// The kinds of code a server runs. On the host a project came from, asking for one ran it; here it would be sent as
 /// it is, with whatever password it holds. So no address opens one (`never_reached`): a handed-over project's server
@@ -116,11 +121,18 @@ const SERVER_CODE: [&str; 47] = [
 
 /// What no address opens, however a page names it (the tag reader can take a page's text for an attribute, and a
 /// form posts to a server's code): a project's own settings, a private key, a server's code. Held back always: only
-/// an un-hold a person publishes opens one, and one with a page's kind is no page that reaches another file.
+/// an un-hold a person publishes opens one, and one with a page's kind is no page that reaches another file. A key is
+/// known by any extension of its name (`server.key.bak`, `id.pem.txt`); a server's code too where its last is no kind
+/// a site serves (`wp-config.php.bak`), so a mirrored page (`about.php.html`) or a locale's script
+/// (`datepicker.pl.min.js`) is what its last extension says.
 fn never_reached(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    let kind = ext(name).to_ascii_lowercase();
-    PROJECT_FILES.contains(&name) || KEYS.contains(&kind.as_str()) || SERVER_CODE.contains(&kind.as_str())
+    PROJECT_FILES.contains(&name) || of_kind(name, &KEYS) || (!plain_kind(name) && of_kind(name, &SERVER_CODE))
+}
+
+/// Whether any extension of the file name `name`, in lower case, is one of `kinds`.
+fn of_kind(name: &str, kinds: &[&str]) -> bool {
+    name.split('.').skip(1).any(|e| kinds.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 /// The files that need a page (`needs_a_page`: scripts, data, notes, and the kinds closed mode does not take) that no
@@ -2268,6 +2280,22 @@ mod tests {
             ("contact.php", ""), ("about.PHP", ""), ("captcha.php", ""), ("send.php", ""), ("api/run.py", ""), ("cgi-bin/form.cgi", ""), ("page.aspx", ""),
         ];
         assert_eq!(held(&files), ["about.PHP", "api/run.py", "captcha.php", "cgi-bin/form.cgi", "contact.php", "page.aspx", "send.php"]);
+    }
+
+    /// A key or a server's code is known by any of its extensions: a copy kept aside, a key saved as text, a store of
+    /// keys or passwords; one with a page's kind reaches nothing. A server's code whose last extension is a kind a
+    /// site serves is that kind: a mirrored page, a locale's script.
+    #[test]
+    fn a_key_or_a_server_s_code_is_known_by_any_of_its_extensions() {
+        let files = [
+            ("index.html", r#"<script src="app.js"></script><script src="datepicker.pl.min.js"></script><a href="AuthKey_1A2B.p8">x</a><a href="about.php.html">about</a><a href="wp-config.php.bak">old</a>"#),
+            ("app.js", r#"fetch("/server.key.bak"); fetch("/backup.kdbx"); fetch("/signing.jwk");"#),
+            ("about.php.html", r#"<img src="/through.db">"#), ("through.db", ""), ("datepicker.pl.min.js", ""), ("notes.txt", "x"),
+            ("id.pem.txt", "-----BEGIN"), ("server.key.bak", ""), ("AuthKey_1A2B.p8", ""), ("backup.kdbx", ""), ("signing.jwk", ""), ("wp-config.php.bak", ""),
+            ("id.key.svg", r#"<svg><image href="/under.db"/></svg>"#), ("under.db", ""),
+        ];
+        let all = ["AuthKey_1A2B.p8", "backup.kdbx", "id.key.svg", "id.pem.txt", "server.key.bak", "signing.jwk", "under.db", "wp-config.php.bak"];
+        assert_eq!(held(&files), all);
     }
 
     /// Text the tag reader takes for an attribute, where a browser reads text or a comment, opens no key.
