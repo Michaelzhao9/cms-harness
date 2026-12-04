@@ -824,3 +824,6 @@ src/shield.rs | Some(format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2])) | 1.3 IPv
 src/shield.rs | n.records <= RECORDS_PER_MINUTE.saturating_mul(NETWORK) | 1.3 网段的读取额度
 src/api.rs | WHERE u.name = ?1 AND r.published IS NOT NULL ORDER BY r.id LIMIT 20 | 会员的文件只看编号最小的 20 条线上记录
 src/export.rs | mode: crate::site::Mode::Live, base: "", path: &path, query: &[], if_none_match: None, | 11.2 导出的 site/ 按线上的样子画（Live，不带会员）
+src/shield.rs | "../", "..\\", "\0", "<script", "union select", | README: the harness's shield refuses an address with `..`
+src/shield.rs | pub const AI_CRAWLERS: [&str; 13] = [ | README: the shield gives no pages to crawlers taking them in bulk
+src/export/server.mjs | && !p.toLowerCase().startsWith(UPLOADED); | README: uploads reach visitors only as the harness sent them

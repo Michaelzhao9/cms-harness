@@ -32,7 +32,8 @@
 // - `signal` is dropped (there are no event streams or sockets here: their routes answer 501), `notify` is logged.
 // - `files.*`, `waits.*`, `ai.*`, `secrets.*`, `services.*`, `qr.svg`: the services and secrets stayed with the
 //   harness (`system.json` names them).
-// - Timers and routines do not run. Data-call limits are not enforced.
+// - Timers and routines do not run. Data-call limits are not enforced. The harness's shield (limits per client, refusing
+//   requests shaped like an attack, crawlers taking pages in bulk) stayed with the harness.
 // - `db.*`: filters `eq ne gt gte lt lte in null contains`, `sort`, `limit`, `offset`, `total`; no `search`, no
 //   `aggregate`, no access rules (`RULES.md`), no slugs for new records, no uniqueness or relation checks,
 //   a filter or sort on a field without an index is not refused (`CONTENT-API.md` says what the harness checked). An integer past 2^53 comes as the nearest number, as in the
@@ -437,9 +438,12 @@ function serveFile(res, file, status = 200) {
   res.end(fs.readFileSync(file));
 }
 // `site/` (or a wrapped 端's folder, at the root of its own port) as a plain static host serves it.
+// The uploads are answered by `upload` alone: reached any other way (`%2F`, other case on a disk that ignores it,
+// `..`), they are not files of the site.
+const UPLOADED = path.join(SITE, 'uploads').toLowerCase() + path.sep;
 function staticFile(res, address, end) {
   const root = path.join(SITE, end);
-  const inside = (p) => p.startsWith(root + path.sep) || p === root;
+  const inside = (p) => (p.startsWith(root + path.sep) || p === root) && !p.toLowerCase().startsWith(UPLOADED);
   const rel = decode(address).replace(/^\/+/, '');
   const tries = rel === '' || rel.endsWith('/') ? [rel + 'index.html'] : [rel, rel + '.html', rel + '/index.html'];
   for (const t of tries) {

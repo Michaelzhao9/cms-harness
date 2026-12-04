@@ -408,8 +408,7 @@ pub async fn take_out(app: &Shared, sys: &crate::System, dir: &Path) -> Result<T
     }
     let name = dir.file_name().ok_or_else(|| format!("{} 不是一个文件夹的名字。", dir.display()))?.to_string_lossy().into_owned();
     let part = dir.with_file_name(format!(".{name}-{:016x}.part", rand::random::<u64>()));
-    let copy = app.data_dir.join(format!(".take-out-{:016x}.db", rand::random::<u64>()));
-    let _running = Running::new(&part, &copy, &name, &app.data_dir);
+    sweep(part.parent().unwrap_or(Path::new(".")), &name, &app.data_dir);
     // Account names and password hashes go in it: the owner's alone, as every copy of a database the harness makes
     // (`store::private_file`). What is made inside it is reached through it, and the rename keeps it.
     if let Some(parent) = part.parent() {
@@ -419,6 +418,7 @@ pub async fn take_out(app: &Shared, sys: &crate::System, dir: &Path) -> Result<T
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
     made.create(&part).map_err(|e| format!("建不了 {}：{e}", part.display()))?;
+    let copy = app.data_dir.join(format!(".take-out-{:016x}.db", rand::random::<u64>()));
     let done = whole(app, sys, &part, &copy).await;
     crate::backup::remove_db(&copy);
     let done = done.and_then(|t| {
@@ -434,39 +434,29 @@ pub async fn take_out(app: &Shared, sys: &crate::System, dir: &Path) -> Result<T
     done
 }
 
-/// What the take-outs running in this process write: the folder beside the one each goes into and its copy of the
-/// database. Anything else by those names was left by one stopped half-way (Ctrl-C, a kill, a panic).
-static RUNNING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+/// What a take-out stopped half-way (Ctrl-C, a kill, a panic) left: its folder beside the one it was going into
+/// (`.<name>-<16 hex>.part`) and its copy of the system's database (`.take-out-<16 hex>.db`), by those exact names,
+/// once nothing has touched them for `STALE`. One still running, in this process or in another on the same data
+/// folder (`cms-harness take-out` beside the server), is younger than that.
+// ponytail: a take-out running longer than STALE would be swept from under itself; none comes near a day.
+const STALE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
-struct Running([PathBuf; 2]);
-
-impl Running {
-    /// Its own two paths kept, and what another stopped take-out left beside them swept, under one lock: one that
-    /// is starting cannot be swept.
-    fn new(part: &Path, copy: &Path, name: &str, data: &Path) -> Running {
-        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-        running.extend([part.to_path_buf(), copy.to_path_buf()]);
-        // ponytail: only this process's take-outs are known; two harnesses on one data folder would sweep each
-        // other's, which they never share.
-        let ours = |file: &str, head: &str, tail: &str| file.strip_prefix(head).and_then(|r| r.strip_suffix(tail)).is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
-        let head = format!(".{name}-");
-        for e in std::fs::read_dir(part.parent().unwrap_or(Path::new("."))).into_iter().flatten().flatten() {
-            if ours(&e.file_name().to_string_lossy(), &head, ".part") && !running.contains(&e.path()) {
-                let _ = std::fs::remove_dir_all(e.path());
-            }
+fn sweep(parent: &Path, name: &str, data: &Path) {
+    let ours = |e: &std::fs::DirEntry, head: &str, tail: &str| {
+        let file = e.file_name().to_string_lossy().into_owned();
+        let named = file.strip_prefix(head).and_then(|r| r.strip_suffix(tail)).is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        named && e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > STALE))
+    };
+    let head = format!(".{name}-");
+    for e in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        if ours(&e, &head, ".part") {
+            let _ = std::fs::remove_dir_all(e.path());
         }
-        for e in std::fs::read_dir(data).into_iter().flatten().flatten() {
-            if ours(&e.file_name().to_string_lossy(), ".take-out-", ".db") && !running.contains(&e.path()) {
-                crate::backup::remove_db(&e.path());
-            }
-        }
-        Running([part.to_path_buf(), copy.to_path_buf()])
     }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| !self.0.contains(p));
+    for e in std::fs::read_dir(data).into_iter().flatten().flatten() {
+        if ours(&e, ".take-out-", ".db") {
+            crate::backup::remove_db(&e.path());
+        }
     }
 }
 
@@ -814,7 +804,7 @@ fn readme(s: &Said) -> String {
         let inline: Vec<&str> = UPLOADS.iter().filter(|(_, kind)| *kind != crate::media::DOWNLOAD && *kind != "application/pdf").map(|(ext, _)| *ext).collect();
         let types: Vec<String> = UPLOADS.iter().filter(|(_, kind)| *kind != crate::media::DOWNLOAD).map(|(ext, kind)| format!("{kind} {ext};")).collect();
         out += &format!(
-            "上传的文件（`site{url}`）原来由 harness 这样发：图片、声音和视频照它们的类型；PDF 和别的文件（SVG、HTML、文字等等）只当下载发（`Content-Disposition: attachment`，PDF 以外的类型都是 `application/octet-stream`）；每个都带 `X-Content-Type-Options: nosniff`。所以访客传上来的文件不会被当成这个网站的页面打开、跑里面的脚本。放到别的服务器上要照样发（`standalone/server.mjs` 就是这样做的），nginx 这样写：\n\n```nginx\nlocation {url} {{\n    types {{ {} }}\n    default_type application/octet-stream;\n    add_header X-Content-Type-Options nosniff;\n    add_header Content-Disposition attachment;\n    location ~* \\.({})$ {{ add_header X-Content-Type-Options nosniff; }}\n}}\n```\n\n",
+            "上传的文件（`site{url}`）原来由 harness 这样发：图片、声音和视频照它们的类型；PDF 和别的文件（SVG、文字、表格、压缩包等等）只当下载发（`Content-Disposition: attachment`，PDF 以外的类型都是 `application/octet-stream`）；每个都带 `X-Content-Type-Options: nosniff`。所以访客传上来的文件不会被当成这个网站的页面打开、跑里面的脚本。放到别的服务器上要照样发（`standalone/server.mjs` 就是这样做的），nginx 这样写：\n\n```nginx\nlocation {url} {{\n    types {{ {} }}\n    default_type application/octet-stream;\n    add_header X-Content-Type-Options nosniff;\n    add_header Content-Disposition attachment;\n    location ~* \\.({})$ {{ add_header X-Content-Type-Options nosniff; }}\n}}\n```\n\n",
             types.join(" "),
             inline.join("|"),
             url = s.site_upload_url()
@@ -855,7 +845,8 @@ fn readme(s: &Said) -> String {
 - 登录会话、登录失败的记录、函数和定时任务的运行记录、还没发出去的 Webhook 消息：harness 运行时的记录。\n\
 - 缩小过的图片：harness 按 `?w=` 现做现存的，原图都在。\n\
 - 去掉的字段原来的值：从集合里去掉一个字段时，记录里它的值没有删，还在 harness 存的记录和版本历史里；拿出来的记录只有定义里现在有的字段。\n\
-- 后台账号，harness 的 AI 助手的设置和技能。\n",
+- 后台账号，harness 的 AI 助手的设置和技能。\n\
+- harness 的防护：每个访客每分钟能问几次、拦下扫描和像攻击的请求（比如地址里带 `..` 的）、不给批量抓页面的爬虫页面，这些都是 harness 在请求到达网站之前做的，拿出去以后没有了。要的话，在前面放一个会做这些的服务器。\n",
         s.pending
     );
     if !s.site.skipped.is_empty() {

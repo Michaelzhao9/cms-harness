@@ -975,6 +975,10 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
         ("POST", "/_fn/make".into(), r#"{"c":"shop","data":{"name":"二"}}"#, true),
         ("POST", "/api/pay".into(), "{}", true),
         ("GET", svg.clone(), "", true),
+        // The same file reached another way never comes as a page of the site.
+        ("GET", svg.replacen("/uploads/", "/uploads%2F", 1), "", false),
+        ("GET", svg.replacen("/uploads/", "/UPLOADS/", 1), "", false),
+        ("GET", svg.replacen("/uploads/", "/x/..%2Fuploads/", 1), "", false),
         ("GET", "/_fn/all".into(), "", true),
     ];
     let mut harness = vec![];
@@ -1000,6 +1004,12 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
     for ((method, path, body, whole), h) in asks.iter().zip(&harness) {
         let n = exchange_raw(server.port, method, path, body.as_bytes());
         let both = format!("{method} {path}\n  harness: {}\n  node:    {}", said(h), said(&n));
+        assert!(!header(&n, "content-type").is_some_and(|t| t.starts_with(b"image/svg")), "{both}");
+        // The harness's shield refuses an address with `..` before anything looks at it (403); the shield stayed
+        // behind, and the README says so.
+        if path.contains("..") {
+            continue;
+        }
         assert_eq!(n.0, h.0, "{both}");
         if !whole {
             continue;
@@ -1026,6 +1036,7 @@ async fn a_front_end_wrapped_into_an_end_loads_from_the_take_out_at_the_root_of_
     let script: &[u8] = b"document.title = 'shop';";
     ok(&app, &builder(), "wrap_project", json!({ "end": "shop", "title": "店", "zip_base64": zip_of(&[("index.html", page), ("assets/app.js", script)]), "note": "t" }));
     ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<a href=\"/shop/\">店</a>", "note": "t" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "shop/_fn/hi.js", "content": "export default () => ({ end: 'shop' })", "note": "t" }));
     publish_all(&app);
     let dir = out("wrapped-end");
     cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
@@ -1039,6 +1050,7 @@ async fn a_front_end_wrapped_into_an_end_loads_from_the_take_out_at_the_root_of_
     assert!(s == 200 && text.contains("src=\"/assets/app.js\""), "{s} {text}");
     let (s, js) = exchange(shop, "GET", "/assets/app.js", "");
     assert_eq!((s, js.as_bytes()), (200, script));
+    assert_eq!(exchange(shop, "GET", "/_fn/hi", ""), (200, "{\"end\":\"shop\"}".into()), "on its own address, `/_fn/<name>` is its own function");
     let moved = exchange_raw(server.port, "GET", "/shop/assets/app.js", b"");
     assert_eq!((moved.0, header(&moved, "location")), (302, Some(format!("http://localhost:{shop}/assets/app.js").as_bytes())), "on the site's own address, it says where it is");
     drop(server);
@@ -1186,13 +1198,25 @@ async fn what_a_stopped_take_out_left_is_swept_by_the_next() {
     let left = dir.with_file_name(format!(".{name}-0123456789abcdef.part"));
     let other = dir.with_file_name(format!(".{name}-notours.part"));
     let copy = app.data_dir.join(".take-out-0123456789abcdef.db");
+    // Another take-out's, still going (from the command line, beside the server): touched a moment ago.
+    let running = dir.with_file_name(format!(".{name}-fedcba9876543210.part"));
+    let running_copy = app.data_dir.join(".take-out-fedcba9876543210.db");
     std::fs::create_dir_all(left.join("site")).unwrap();
     std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir_all(&running).unwrap();
     std::fs::write(&copy, "a whole copy of the database").unwrap();
+    std::fs::write(&running_copy, "another take-out's copy").unwrap();
+    let two_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 3600);
+    for stale in [&left, &other, &copy] {
+        std::fs::File::open(stale).unwrap().set_modified(two_days_ago).unwrap();
+    }
     cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
     assert!(!left.exists() && !copy.exists(), "swept, by their exact names");
     assert!(other.exists(), "what is not named so stays");
+    assert!(running.exists() && running_copy.exists(), "what another take-out is still writing stays");
     let _ = std::fs::remove_dir_all(other);
+    let _ = std::fs::remove_dir_all(running);
+    let _ = std::fs::remove_file(running_copy);
     let _ = std::fs::remove_dir_all(dir);
 }
 
