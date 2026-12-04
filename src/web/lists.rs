@@ -25,6 +25,19 @@ const ITEM: &str = "/admin/lists/item";
 /// The note a draft written from a form is saved with.
 const NOTE: &str = "在「网页内容」里改了";
 
+/// Rich text `html` of page `page` with each picture it shows at the address the drafts are shown by
+/// (`/_hc/preview/<token>/`): its frame is a page of its own, where an address of the site leads nowhere.
+fn pictures_shown(end: &str, page: &str, token: &str, html: &str) -> String {
+    let mut out = html.to_string();
+    for tag in crate::canvas::tags(html).iter().rev().filter(|t| t.name == "img") {
+        let src = crate::canvas::attrs(html, tag).into_iter().find(|a| a.name == "src");
+        if let Some((a, p)) = src.and_then(|a| crate::recognize::site_path(end, page, &a.value).map(|p| (a, p))) {
+            out.replace_range(a.range.0..a.range.1, &format!(" src=\"/_hc/preview/{token}/{}\"", crate::canvas::attr(&p)));
+        }
+    }
+    out
+}
+
 /// The form of page `page` of surface `end`.
 fn item_href(end: &str, page: &str) -> String {
     format!("{ITEM}{}", query_string(&[("end", end), ("page", page)]))
@@ -168,7 +181,8 @@ fn form(app: &Office, user: &AdminUser, params: &Params) -> Result<Out, Out> {
                 .collect(),
             _ => vec![],
         };
-        json!({ "id": e.field["id"], "name": name, "kind": kind, "value": e.value, "lost": e.lost, "copies": copies, "more": e.copies.len(), "pictures": pictures, "values": e.field["values"] })
+        let value = if kind == "rich_text" { pictures_shown(&end, &page, &token, &e.value) } else { e.value.clone() };
+        json!({ "id": e.field["id"], "name": name, "kind": kind, "value": value, "lost": e.lost, "copies": copies, "more": e.copies.len(), "pictures": pictures, "values": e.field["values"] })
     };
     let sections: Vec<Value> = groups.iter().map(|(heading, fields)| json!({ "heading": heading, "fields": fields.iter().map(field).collect::<Vec<_>>() })).collect();
     let back = match &family {

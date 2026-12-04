@@ -611,6 +611,8 @@ figcaption code { padding: 0; background: none; font-size: 11px; color: var(--mu
 .fit .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .fit .name.mono { font-weight: 500; }
 .fit .by.hint { color: var(--ink-2); }
+/* What was recognized that has a screen of its own (its pictures, a form's rows) is read as a link. */
+.fit .went a { color: inherit; text-decoration: underline; text-decoration-color: var(--ink-3); text-underline-offset: 3px; }
 .fit section + section { margin-top: 10px; }
 .release { display: flex; flex-direction: column; gap: 6px; padding-top: 18px; }
 .release h2 { font-size: 15px; font-weight: 600; }
@@ -1770,8 +1772,8 @@ html:not(.js) .dropzone input[type=file] { margin-top: 8px; font-size: 13px; }
 .grid figcaption.by { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .swap { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .swap select { min-width: 0; flex: 1 1 100%; }
-.swap label.btn2 { position: relative; overflow: hidden; cursor: pointer; }
-.js .swap input[type=file] { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.swap label.btn2, .thumbs label.btn2 { position: relative; overflow: hidden; cursor: pointer; }
+.js :is(.swap, .thumbs) input[type=file] { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
 @media (prefers-reduced-motion: reduce) { .grid figure:hover :is(img, .pdf), .upload.over .dropzone { transform: none; } }
 /* What a hand edit was is read whole: a long piece of the page's text goes on to the next line, never under the button beside it. */
 .hand-what { white-space: normal; }

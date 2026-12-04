@@ -927,6 +927,9 @@ async fn a_recognized_page_is_edited_in_a_form_and_written_back_exactly() {
     for words in ["Widget 3", "Model", "W-30", "Finish", "/_hc/preview/", "换一张", &format!("name=\"v:{title}\""), "也会改"] {
         assert!(form.contains(words), "{words}: {form}");
     }
+    // The body's own picture shows in its frame, a page of its own where the site's addresses lead nowhere.
+    let shown = form.split("src=\"/_hc/preview/").any(|s| s.split('"').next().is_some_and(|a| a.ends_with("/img/d3.jpg")));
+    assert!(shown && !form.contains("src=\"img/d3.jpg\""), "{form}");
 
     // Saved: the title where the page shows it (its heading, its window's title before the site's name, its
     // picture's words) and the model in its cell; not the body, which says the name in a sentence of its own.
