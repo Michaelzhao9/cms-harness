@@ -558,11 +558,18 @@ fn a_function_s_statement_neither_commits_nor_holds_a_second() {
             format!("SELECT 1 AS a{dual} /* ; */; ROLLBACK"),
             format!("SELECT 1 AS a{dual}; SELECT 1 / 0 AS b{dual}"),
             format!("SELECT 1 AS a{dual}; DELETE FROM one"),
+            // Postgres's own words for a commit and a rollback, behind what a reader of strings may take for one.
+            format!("SELECT 1 AS a{dual}; END"),
+            format!("SELECT 1 AS a{dual} -- it's\n; END"),
+            format!("SELECT 1 AS a{dual} /* ' */; ABORT"),
         ];
         for text in &tries {
+            // A connection of its own: one that ran a second statement is not used again.
+            let mut db = connect(&kind.url);
             db.begin(Begin::Write).unwrap();
             db.run("INSERT INTO one(id) VALUES (1)", &[], Want::Run).unwrap();
             let got = db.run(text, &[], Want::All);
+            println!("{}: `{text}`: {:?}", kind.name, got.as_ref().map(|_| ()).map_err(|e| &e.said));
             assert!(got.is_err(), "{}: `{text}` ran", kind.name);
             db.rollback();
             let mut other = connect(&kind.url);
@@ -769,7 +776,11 @@ fn a_password_is_never_said() {
     for kind in kinds() {
         let value = |key: &str| kind.url.split(';').find_map(|p| p.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case(key)).map(|(_, v)| v.to_string()));
         let pwd = value("PWD").expect("PWD in the address");
-        // A wrong password, a driver that is not there: no part of the address is in what is said (the server,
+        // The driver manager quotes the driver it did not find: here the password is in its name.
+        let nowhere = format!("odbc:Driver=/nowhere/{pwd}.so;PWD={pwd}");
+        let said = owndb::connect(&nowhere, "site").err().expect("refused");
+        assert!(!said.contains(&pwd) && said.contains("找不到"), "{}: {said}", kind.name);
+        // A wrong password: no part of the address is in what is said (the server,
         // the user and the password go to the log, the password taken out).
         let wrong = kind.url.replace(&format!("={pwd}"), "=wrong-marker-9d1e");
         let said = owndb::connect(&wrong, "site").err().expect("refused");
@@ -779,9 +790,6 @@ fn a_password_is_never_said() {
         for part in [host.as_str(), &value("UID").expect("UID in the address")] {
             assert!(!said.contains(part), "{}: {part} in {said}", kind.name);
         }
-        let nowhere = format!("odbc:Driver={{No Such Driver}};PWD={pwd}");
-        let said = owndb::connect(&nowhere, "site").err().expect("refused");
-        assert!(!said.contains(&pwd) && said.contains("找不到"), "{}: {said}", kind.name);
         // Statements whose failure echoes it: taken out of what the server said.
         let mut db = connect(&kind.url);
         let failed = db.run(&format!("SELEC '{pwd}'"), &[], Want::All).unwrap_err();
