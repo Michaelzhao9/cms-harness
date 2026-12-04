@@ -442,3 +442,26 @@ async fn a_migration_that_fails_part_way_on_mysql_is_said_maybe_part_done() {
         assert!(refused.contains("002-c.sql") && refused.contains("可能只做了一部分") && refused.contains("先看一下"), "{}: {refused}", kind.name);
     }
 }
+
+/// F2, at first use. Migrations found undone when a system is first used (a backup put back) are kept on MySQL as
+/// they are made, as at a publish, and said so: one done before another fails stays done and recorded, not undone
+/// with a transaction around them all (nor the one said "done and recorded" when the count after it runs out).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migrations_found_undone_at_first_use_on_mysql_are_kept_as_made() {
+    for kind in kinds().into_iter().filter(|k| k.name == "MySQL") {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        ok(&app, &builder(), "write_site_file", json!({ "path": "_server/migrations/002-a.sql", "content": "INSERT INTO t VALUES (7)", "note": "a" }));
+        ok(&app, &builder(), "write_site_file", json!({ "path": "_server/migrations/003-b.sql", "content": "INSERT INTO t VALUES (8)", "note": "b" }));
+        publish_all(&app);
+        // The data as it was before 002, as a backup put back would leave it; and a row that 003 cannot add again.
+        let mut db = owndb::connect(&kind.url, "site").unwrap();
+        db.batch("DELETE FROM t WHERE id = 7; DELETE FROM _hc_migrations WHERE name IN ('002-a.sql', '003-b.sql')").unwrap();
+        // What a system's first use does (`Systems::own_pool`).
+        let said = cms_harness::appdata::migrate(&app.site().conn(), &mut *owndb::connect(&kind.url, "site").unwrap(), || Ok(())).unwrap_err();
+        let (recorded, _) = db.run("SELECT name FROM _hc_migrations WHERE name = '002-a.sql'", &[], Want::All).unwrap();
+        let (made, _) = db.run("SELECT id FROM t WHERE id = 7", &[], Want::All).unwrap();
+        assert!(said.contains("003-b.sql") && said.contains("这之前做成的迁移留着"), "{}: {said}", kind.name);
+        assert_eq!((recorded.as_array().map(Vec::len), made.as_array().map(Vec::len)), (Some(1), Some(1)), "{}: 002 kept, as said: {said}", kind.name);
+    }
+}

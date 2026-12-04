@@ -1132,7 +1132,11 @@ pub fn migrate(conn: &Connection, app: &mut dyn Driver, before: impl FnOnce() ->
     let kind = app.kind();
     let until = (kind != "SQLite").then(|| std::time::Instant::now() + MIGRATING);
     app.stop_at(until);
-    app.begin(Begin::Write).map_err(|e| e.said)?;
+    // Where a change of a table is kept as it is made (MySQL), so is each migration and its record, as at a publish
+    // (`Staged::keep`): a transaction around them would undo only the ones that change no table.
+    if app.transactional_ddl() {
+        app.begin(Begin::Write).map_err(|e| e.said)?;
+    }
     let done = match apply(app, &pending, until) {
         Ok(done) => done,
         Err(e) if !app.transactional_ddl() => {
