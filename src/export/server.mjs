@@ -61,7 +61,9 @@
 //   text: one with markup (`<`, `>`, `&`, a carriage return, a no-break space, a U+FEFF first) fails the run, as
 //   there is nothing here to clean it with as the harness does. A filter or sort on a field without an index is not
 //   refused (`CONTENT-API.md` says what the harness checked). An integer past 2^53 comes as the nearest number, as
-//   in the harness.
+//   in the harness. A number given to `sql` or `db.*` is bound as the harness binds it (`param`): a whole number
+//   within 64 bits as an integer (past 2^53 it already is the nearest number, bound as that integer), any other as a
+//   real.
 // - Not as the harness: a multipart body is not taken apart (`req.files` is always empty, `req.body` is its text);
 //   `req.ip` is the address that connected (a proxy's, behind one); a cookie's value keeps its quotes; a site with
 //   no `404.html` of its own has the harness's not-found page as one, which its own address (`/404.html`, `/404`)
@@ -129,12 +131,17 @@ const now = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
 let current = null;
 const ENDED = '这次运行已经结束了：它后来做的事都不算。';
 
-// A value as SQLite takes it: true and false as 1 and 0, a list or an object as its JSON.
+// A value as SQLite takes it: true and false as 1 and 0, a list or an object as its JSON. A number as the harness
+// binds it, which reads it from its JSON (`appdata::param`): written as a whole number that fits in 64 bits, an
+// integer (`5`, `-0` as 0, `2 ** 53`); else a real (`0.5`, `1e21`, `2 ** 63`); not finite, null.
 function param(v) {
   if (v === undefined || v === null) return null;
-  if (typeof v === 'boolean') return v ? 1 : 0;
+  if (typeof v === 'boolean') return v ? 1n : 0n;
   if (typeof v === 'object') return JSON.stringify(v);
-  return v;
+  if (typeof v !== 'number') return v;
+  const text = JSON.stringify(v);
+  if (text === 'null') return null;
+  return /^-?\d+$/.test(text) && BigInt(text) >= -(2n ** 63n) && BigInt(text) < 2n ** 63n ? BigInt(text) : v;
 }
 const params = (p) => (Array.isArray(p) ? p.map(param) : p && typeof p === 'object' ? Object.fromEntries(Object.entries(p).map(([k, v]) => [k, param(v)])) : []);
 const plain = (row) => (row ? Object.fromEntries(Object.entries(row).map(([k, v]) => [k, num(v)])) : row);

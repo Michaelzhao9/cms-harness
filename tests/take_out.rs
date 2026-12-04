@@ -1855,6 +1855,9 @@ const KIT: &[(&str, &str)] = &[
     ("_fn/kit_reply.js", "export default (req) => req.query.go\n  ? reply(303, null, { headers: { Location: '/?from=kit' } })\n  : reply(201, { made: true }, { headers: { 'Cache-Control': 'max-age=60', 'Set-Cookie': 'kit=1; Path=/; HttpOnly; SameSite=Lax', 'X-Kit': 'yes' } });"),
     ("_fn/kit_throw.js", "export default () => {\n  sql.run(\"INSERT INTO kit_log(what, n) VALUES ('thrown', 0)\");\n  db.create('jots', { title: 'thrown', n: 9 });\n  throw new Error('坏了');\n};"),
     ("_fn/_jobs/kit_tick.js", "export default (req) => { sql.run('INSERT INTO kit_log(what, n) VALUES (?, ?)', ['tick: ' + req.method, 1]); return 'ticked'; };"),
+    // Numbers bound into SQL as the harness binds them.
+    ("_server/migrations/002-kit.sql", "CREATE TABLE kit_t(id INTEGER PRIMARY KEY, v TEXT);"),
+    ("_fn/kit_types.js", "export default () => {\n  sql.run('DELETE FROM kit_t');\n  for (const v of [5, -0, 2 ** 53, 2 ** 53 + 2, 1e21, 1e300, 0.5, NaN, Infinity, true]) sql.run('INSERT INTO kit_t(v) VALUES (?)', [v]);\n  return [sql('SELECT v, typeof(v) AS t FROM kit_t ORDER BY id'), sql.one(\"SELECT 'a' || ? AS c, json_object('n', ?) AS j, typeof(? + 0) AS p, ? / 2 AS h, typeof(?) AS big, typeof(?) AS low, typeof(?) AS top\", [5, 5, 7, 5, 2 ** 63, -(2 ** 63), 2 ** 63 - 1024])];\n};"),
     ("_server/_fn/kit_route.js", "export default (req) => ({ what: req.params.what, path: req.path })"),
     ("_server/_fn/inquiry.js", "export default (req) => {\n  const b = req.body ?? {};\n  const missing = ['name', 'email', 'message'].filter((k) => !String(b[k] ?? '').trim());\n  if (missing.length) return reply(400, { error: '请填好：' + missing.join('、') });\n  sql.run('INSERT INTO kit_log(what, n) VALUES (?, ?)', ['inquiry: ' + b.name, String(b.message).length]);\n  return reply(303, null, { headers: { Location: '/contact.html?sent=1' } });\n};"),
 ];
@@ -2048,6 +2051,7 @@ async fn leaving_loses_nothing_on_the_sample_sites() {
             ("POST", "/inquiry.php".into(), vec![form_type.clone()], b"name=kit&email=kit%40example.com&message=hello".to_vec()),
             ("POST", "/inquiry.php".into(), vec![form_type.clone()], b"name=kit".to_vec()),
             get("/_fn/kit_sql".into()),
+            get("/_fn/kit_types".into()),
         ]);
         // The content API, for each list recognized and for the collection the kit made: after the functions, as
         // its writes go to the harness alone.
@@ -2113,6 +2117,8 @@ async fn leaving_loses_nothing_on_the_sample_sites() {
         assert_eq!(at("/_fn/kit_throw", "GET").0, 500, "{site}");
         assert_eq!(at("/inquiry.php", "POST").0, 303, "{site}");
         assert_eq!(serde_json::from_slice::<Value>(&at("/api/kit/a%2Fb", "GET").2).ok(), Some(json!({ "path": "/_server/_fn/kit_route", "what": "a/b" })), "{site}");
+        let types: Value = serde_json::from_slice(&at("/_fn/kit_types", "GET").2).unwrap();
+        assert_eq!((&types[0][0], &types[1]["p"], &types[1]["big"]), (&json!({ "t": "text", "v": "5" }), &json!("integer"), &json!("real")), "{site}: a whole number is bound as an integer: {types}");
         assert_eq!(harness.last().unwrap().0, 403, "{site}: out of the folder");
         let jots: Vec<(&str, u16)> = asks.iter().zip(&harness).filter(|(a, _)| a.1 == "/api/v1/content/jots").map(|(a, h)| (a.0, h.0)).collect();
         assert_eq!(jots, [("GET", 200), ("GET", 200), ("POST", 201), ("POST", 201), ("POST", 400)], "{site}: the content API read, took and refused");
