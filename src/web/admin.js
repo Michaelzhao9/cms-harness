@@ -1675,13 +1675,17 @@ function fillBar() {
   $('[data-c-imagemenu]', cbar).hidden = csel.tag !== 'img' || !!drawn;
   for (const b of $$('[data-c-copy], [data-c-remove]', cbar)) b.hidden = !!drawn;
   const kind = $('[data-c-kind]', cbar);
-  kind.hidden = !drawn || (drawn.kinds < 2 && !drawn.one);
+  // Every one of its kind, here and in the app's other views, or this one alone: the page shows how many it has
+  // drawn here only, so one of a kind here is still a kind.
+  kind.hidden = !drawn;
   if (drawn) {
-    kind.textContent = drawn.one ? tr('只改这一个', 'This one only') : tr(`同类 · ${drawn.kinds} 个`, `All like it · ${drawn.kinds}`);
+    kind.textContent = drawn.one ? tr('只改这一个', 'This one only') : drawn.kinds > 1 ? tr(`同类 · ${drawn.kinds} 个`, `All like it · ${drawn.kinds}`) : tr('同类', 'All like it');
     kind.setAttribute('aria-pressed', String(drawn.one));
     kind.title = drawn.one
       ? tr('现在只改这一个（按它在页面里的位置找）。点一下改成同类的都改。', 'Edits now change this one only (found by where it sits). Click to change every one like it.')
-      : tr(`页面的脚本画了 ${drawn.kinds} 个这样的元素，改了会一起变。点一下改成只改这一个。`, `The page’s script draws ${drawn.kinds} elements like this one: edits change them all. Click to change this one only.`);
+      : drawn.kinds > 1
+        ? tr(`页面的脚本画了 ${drawn.kinds} 个这样的元素，改了会一起变，别的视图里同类的也会变。点一下改成只改这一个。`, `The page’s script draws ${drawn.kinds} elements like this one: edits change them all, in its other views too. Click to change this one only.`)
+        : tr('这里只有这一个，但别的视图里同类的也会一起变。点一下改成只改这一个。', 'Only this one shows here, but every one like it in the app’s other views changes too. Click to change this one only.');
   }
   $('[data-c-up]', cbar).hidden = !csel.path.length;
   $('[data-c-panel]', cbar).setAttribute('aria-pressed', String(inspOn));

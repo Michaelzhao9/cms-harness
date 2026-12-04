@@ -468,18 +468,22 @@
   const STATED = /^data-(?:hc|(?:state|status|active|selected|open|opened|closed|current|checked|expanded|collapsed|visible|hidden|disabled|loading|focused|pressed|index|count|page)$)/;
   const attrsOf = (e) => Array.from(e.attributes).filter((a) => (a.name === "aria-label" || (/^data-[a-z][a-z0-9-]*$/.test(a.name) && !STATED.test(a.name))) && NAME.test(a.value) && !/\d/.test(a.value) && !/^(?:true|false)$/.test(a.value) && !STATE.test(a.value))
     .slice(0, 2).map((a) => `[${a.name}="${a.value}"]`);
-  const nthOf = (e) => {
+  // Its place among its siblings of its tag; `always`, even when it is the only one.
+  const nthOf = (e, always) => {
     let n = 0, at = 0;
     for (const c of e.parentElement.children) {
       if (c.localName !== e.localName) continue;
       n++;
       if (c === e) at = n;
     }
-    return n > 1 ? `:nth-of-type(${at})` : "";
+    return n > 1 || always ? `:nth-of-type(${at})` : "";
   };
   // Its kind: its tag, classes and naming attributes; without those, the steps up to the nearest element around it
-  // with a name (an id, classes, attributes), or up to its anchor. This one alone: the same steps with their places among their siblings, and
-  // more of them until they name it alone. Null when it cannot be written so: a selection then takes its anchor.
+  // with a name (an id, classes, attributes), or up to its anchor. A step with classes or an id takes no attributes:
+  // a script may write them for some of its views only (data-for=""), and the kind would hold in those alone. This
+  // one alone: every step up to its anchor with its place among its siblings, its own always. Unique on this view is
+  // not enough: the app's other views may draw more of its kind elsewhere. Null when it cannot be written so: a
+  // selection then takes its anchor.
   function subsOf(el) {
     const a = anchorOf(el);
     if (!a) return null;
@@ -489,17 +493,15 @@
       chain.push(e);
     }
     const top = chain.length - 1;
-    const write = (n, one) => (n === top ? "> " : "") + chain.slice(0, n + 1).reverse()
-      .map((e) => e.localName + ((one || e !== el) && idOf(e) ? "#" + idOf(e) : "") + classesOf(e).map((c) => "." + c).join("") + attrsOf(e).join("") + (one ? nthOf(e) : ""))
-      .join(" > ");
+    const step = (e, one) => {
+      const name = ((one || e !== el) && idOf(e) ? "#" + idOf(e) : "") + classesOf(e).map((c) => "." + c).join("");
+      return e.localName + (name || attrsOf(e).join("")) + (one ? nthOf(e, e === el) : "");
+    };
+    const write = (n, one) => (n === top ? "> " : "") + chain.slice(0, n + 1).reverse().map((e) => step(e, one)).join(" > ");
     let k = chain.findIndex((e) => classesOf(e).length || attrsOf(e).length || (e !== el && idOf(e)));
     if (k < 0) k = top;
     const kind = write(k, false);
-    let one = write(top, true);
-    for (let n = k; n < top; n++) {
-      const s = write(n, true);
-      if (a.querySelectorAll(":scope " + s).length === 1) { one = s; break; }
-    }
+    const one = write(top, true);
     return kind.length <= 600 && one.length <= 600 ? { base: a.dataset.hcSrc || a.dataset.hcBody, kind, one } : null;
   }
   const splitKey = (key) => { const at = key.indexOf(" "); return at < 0 ? [key, ""] : [key.slice(0, at), key.slice(at + 1)]; };
@@ -876,9 +878,13 @@
       drag = { kind: "size", el: sel, key: selKey, same, was: begin(selKey, same), dir: handle.dataset.dir, x0: e.clientX, y0: e.clientY, t0: getT(sel), w0: b.width, h0: b.height };
       return;
     }
-    if (inControl(e.target)) return;
+    // A form field takes a quick press for typing; held, it is selected like any element. Dragged, it selects text.
+    // (A select's own menu takes the press as it begins, so a select is selected with a right click; showPicker()
+    // in its place is refused in this frame, which is another origin.)
+    const field = e.target instanceof Element && !!e.target.closest("input, textarea");
+    if (inControl(e.target) && !field) return;
     const el = pickOf(e.target);
-    press = { x: e.clientX, y: e.clientY, t: performance.now(), el, key: el ? keyOf(el) : "", target: e.target };
+    press = { x: e.clientX, y: e.clientY, t: performance.now(), el, key: el ? keyOf(el) : "", target: e.target, field };
   }, true);
   document.addEventListener("pointermove", (e) => {
     if (drawing) {
@@ -896,6 +902,7 @@
       }
       return;
     }
+    if (press && press.field && Math.hypot(e.clientX - press.x, e.clientY - press.y) > MOVE) press = null;
     if (press && !drag && press.el && Math.hypot(e.clientX - press.x, e.clientY - press.y) > MOVE) {
       select(pressed(press));
       // What was selected: a drawn element that cannot be named gives way to its anchor.

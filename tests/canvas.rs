@@ -462,3 +462,69 @@ async fn what_a_script_draws_is_styled_by_its_template_element_and_a_selector() 
     let live = get_text(&app, "/").await;
     assert!(!live.contains("#0000ff") && !live.contains("#ff0000") && live.contains("li.row:nth-of-type(2)){color:#00ff00"), "{live}");
 }
+
+/// The frame's own naming of what a script draws (preview.js, run as it is in QuickJS over a few stand-in elements):
+/// a kind is not narrowed by attributes a script writes for some views only, and this one alone is bound to its place
+/// even where the page shows one of its kind.
+#[test]
+fn the_preview_names_a_drawn_element_by_its_kind_and_by_its_place() {
+    let src = include_str!("../src/web/preview.js");
+    let (from, to) = (src.find("  const TAG = ").unwrap(), src.find("  const splitKey = ").unwrap());
+    let script = format!(
+        r#"
+const overlay = {{ contains: () => false }};
+{}
+// An element as the frame reads one: tag, id, classes, attributes, its parent and children, and the anchor around it.
+function E(tag, opts, kids) {{
+  opts = opts || {{}}; kids = kids || [];
+  const attrs = Object.entries(opts.attrs || {{}}).map(([name, value]) => ({{ name, value }}));
+  const e = {{ localName: tag, id: opts.id || "", classList: opts.cls || [], attributes: attrs, dataset: opts.dataset || {{}}, children: kids, parentElement: null }};
+  kids.forEach((k) => (k.parentElement = e));
+  e.closest = () => {{ for (let x = e; x; x = x.parentElement) if (x.dataset.hcSrc || x.dataset.hcBody) return x; return null; }};
+  return e;
+}}
+const links = [E("a"), E("a"), E("a")];
+const nav = E("nav", {{ cls: ["nav"], attrs: {{ "data-for": "wh" }} }}, links);
+const act = E("button", {{ attrs: {{ "data-act": "as", "data-v": "sales", "data-state": "closed", "aria-current": "page" }} }});
+const login = E("button", {{ cls: ["btn", "dark"], attrs: {{ "data-act": "go" }} }});
+const form = E("form", {{ cls: ["login"] }}, [E("input"), login]);
+E("div", {{ id: "app", dataset: {{ hcSrc: "index.html#7" }} }}, [nav, act, form]);
+JSON.stringify([subsOf(links[1]), subsOf(act), subsOf(login)])
+"#,
+        &src[from..to]
+    );
+    let rt = rquickjs::Runtime::new().unwrap();
+    let ctx = rquickjs::Context::full(&rt).unwrap();
+    let out: String = ctx.with(|ctx| ctx.eval(script)).unwrap();
+    let out: Value = serde_json::from_str(&out).unwrap();
+    // The nav's own data-for="" in some views: its links are "nav.nav > a" in every one.
+    assert_eq!(out[0], json!({ "base": "index.html#7", "kind": "> nav.nav > a", "one": "> nav.nav > a:nth-of-type(2)" }), "{out}");
+    // No class, no id: its attributes name it, those that say a state left out.
+    assert_eq!(out[1]["kind"], "> button[data-act=\"as\"][data-v=\"sales\"]", "{out}");
+    // Alone among its kind here, it can still be meant alone: bound to its place, all the way to its anchor.
+    assert_eq!((&out[2]["kind"], &out[2]["one"]), (&json!("button.btn.dark"), &json!("> form.login > button.btn.dark:nth-of-type(1)")), "{out}");
+    for sub in [&out[0]["kind"], &out[0]["one"], &out[1]["kind"], &out[2]["kind"], &out[2]["one"]] {
+        let sub = sub.as_str().unwrap();
+        assert_eq!(cms_harness::canvas::check_sub(sub), Ok(()), "{sub}");
+    }
+}
+
+/// One drawn element alone on its view is still one of a kind the app's other views may show more of: changed alone,
+/// its own rule is kept by its place and goes live after its kind's.
+#[tokio::test]
+async fn a_drawn_element_alone_on_its_view_can_be_changed_alone() {
+    let app = app();
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": APP_PAGE, "note": "面板" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "app.js", "content": APP_JS, "note": "面板" }));
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    for (src, value) in [("index.html#7 > button.add", "#ff0000"), ("index.html#7 > button.add:nth-of-type(1)", "#0000ff")] {
+        let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", src), ("tag", "button"), ("prop", "color"), ("value", value)]).await;
+        assert_eq!(status, StatusCode::OK, "{src}: {body}");
+    }
+    publish_all(&app);
+    let (live, id) = (get_text(&app, "/").await, cms_harness::canvas::id("index.html#7"));
+    let kind = live.find(&format!(":where([data-hc-style=\"{id}\"] > button.add){{color:#ff0000 !important}}")).expect(&live);
+    let alone = live.find(&format!(":where([data-hc-style=\"{id}\"] > button.add:nth-of-type(1)){{color:#0000ff !important}}")).expect(&live);
+    assert!(kind < alone, "{live}");
+}
