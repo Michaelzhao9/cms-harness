@@ -1,0 +1,182 @@
+//! A system's own database, whatever kind it is: what `sql(…)` reaches, what its migrations shape (`appdata`).
+//!
+//! `app.db` (SQLite, in the system's folder) unless the server's environment names another for the system
+//! (`appdata::outside`): a URL whose scheme picks the kind. Each kind is one module with a `Driver`, and one line in
+//! `open`; nothing else knows which kind a system has, beyond what a person is told (`Driver::kind`).
+//!
+//! A run takes one connection of its own from the system's `Pool`, in a transaction of its own, for as long as it
+//! runs (`appdata::Own`): on a server database runs from different people go on side by side, and the database's
+//! own locking decides between them; on SQLite they read side by side and write one at a time.
+
+mod mysql;
+mod postgres;
+mod sqlite;
+mod tls;
+
+pub use sqlite::{path_of as sqlite_path, Sqlite};
+
+use serde_json::Value;
+use std::sync::{Condvar, Mutex};
+use std::time::Instant;
+
+/// How a run's transaction begins.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Begin {
+    /// It may only read at first: SQLite takes its one write lock at the first write, if it comes.
+    Read,
+    /// It is expected to write: SQLite takes the write lock now, so the run never finds what it read changed
+    /// under it when it comes to write.
+    Write,
+    /// The database refuses every write in it.
+    ReadOnly,
+}
+
+/// What a statement's failure means for the run it is part of.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ends {
+    /// Only the statement: the run may carry on.
+    Statement,
+    /// The run's changes cannot be kept (a conflict with another run, or the transaction can no longer be used):
+    /// everything the run wrote is undone and it ends as failed.
+    Run,
+    /// SQLite: the run read, and another run wrote before it came to write. Nothing is lost by running it again
+    /// from the start with the write lock taken first.
+    Stale,
+}
+
+/// A failure, as the script and the builder are told it, and what it means for the run.
+#[derive(Debug)]
+pub struct Fail {
+    pub said: String,
+    pub ends: Ends,
+}
+
+impl Fail {
+    pub fn statement(said: impl Into<String>) -> Fail {
+        Fail { said: said.into(), ends: Ends::Statement }
+    }
+
+    pub fn run(said: impl Into<String>) -> Fail {
+        Fail { said: said.into(), ends: Ends::Run }
+    }
+}
+
+/// How `sql(…)` wants the answer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Want {
+    /// Every row, as objects by column name.
+    All,
+    /// The first row, or null.
+    One,
+    /// How many rows changed, and the id of the row made last.
+    Run,
+}
+
+/// What the harness asks of a system's own database. Values cross as JSON: integers, floats, text, booleans and
+/// null each way; whatever else a column holds (a decimal, a time, JSON) comes back as its text.
+pub trait Driver: Send {
+    /// The kind, as a person reads it: `SQLite`, `Postgres`, `MySQL`.
+    fn kind(&self) -> &'static str;
+    fn begin(&mut self, how: Begin) -> Result<(), Fail>;
+    fn commit(&mut self) -> Result<(), Fail>;
+    /// Ends the transaction, if one is open, keeping nothing of it.
+    fn rollback(&mut self);
+    fn in_transaction(&mut self) -> bool;
+    /// One statement, `params` in place of its `?` in order: rows (`All`, `One`) or what it changed (`Run`); and
+    /// whether it wrote.
+    fn run(&mut self, text: &str, params: &[Value], want: Want) -> Result<(Value, bool), Fail>;
+    /// Several statements without parameters: a migration, or the harness's own bookkeeping.
+    fn batch(&mut self, text: &str) -> Result<(), Fail>;
+    /// A migration's text, inside the transaction that is open: nothing in it may end that transaction. Where
+    /// the kind cannot change a table inside a transaction (`transactional_ddl`), each statement is kept as it ends.
+    fn migrate(&mut self, text: &str) -> Result<(), Fail>;
+    /// Statements still running at `deadline` are stopped, and fail; `None` stops none.
+    fn stop_at(&mut self, deadline: Option<Instant>);
+    /// Its tables, each with its columns in order: the system's own, not the harness's record of migrations.
+    fn tables(&mut self) -> Result<Vec<(String, Vec<String>)>, Fail>;
+    /// `name` as an identifier in this kind's SQL.
+    fn quote(&self, name: &str) -> String;
+    /// Makes, when it is not there, the one table of the harness's in the database: which migrations it has had.
+    fn record_table(&mut self) -> Result<(), Fail>;
+    /// Whether a change of a table is undone with the transaction it was made in.
+    fn transactional_ddl(&self) -> bool {
+        true
+    }
+}
+
+/// Connections to one system's own database, each lent to one run at a time.
+pub struct Pool {
+    open: Box<dyn Fn() -> Result<Box<dyn Driver>, String> + Send + Sync>,
+    /// Each with when it came back.
+    idle: Mutex<Vec<(Instant, Box<dyn Driver>)>>,
+    /// How many are lent out now; told when one comes back.
+    out: Mutex<usize>,
+    back: Condvar,
+}
+
+/// The most connections kept idle for the next runs.
+const IDLE: usize = 16;
+
+/// How long a connection is kept idle: past it a server, or what stands between, may have closed it unasked.
+const IDLE_FOR: std::time::Duration = std::time::Duration::from_secs(240);
+
+impl Pool {
+    pub fn new(open: impl Fn() -> Result<Box<dyn Driver>, String> + Send + Sync + 'static) -> Pool {
+        Pool { open: Box::new(open), idle: Mutex::default(), out: Mutex::new(0), back: Condvar::new() }
+    }
+
+    /// A connection for one run: an idle one, or a new one.
+    // ponytail: no most at once; a system's runs are as many as its readers and its writer, so its connections
+    // are too. Cap them here if runs come from elsewhere in numbers.
+    pub fn take(&self) -> Result<Box<dyn Driver>, String> {
+        let idle = {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            idle.retain(|(since, _)| since.elapsed() < IDLE_FOR);
+            idle.pop()
+        };
+        let conn = match idle {
+            Some((_, c)) => c,
+            None => (self.open)()?,
+        };
+        *self.out.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Ok(conn)
+    }
+
+    /// A connection comes back. One left in a transaction is ended first; one that cannot be is closed.
+    pub fn give(&self, mut conn: Box<dyn Driver>) {
+        conn.stop_at(None);
+        conn.rollback();
+        if !conn.in_transaction() {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.len() < IDLE {
+                idle.push((Instant::now(), conn));
+            }
+        }
+        *self.out.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.back.notify_all();
+    }
+
+    /// Waits until none is lent out, or `until`. Whether none is.
+    pub fn wait_idle(&self, until: Instant) -> bool {
+        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        while *out > 0 {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            out = self.back.wait_timeout(out, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        true
+    }
+}
+
+/// The database `url` names, connected: the kind is its scheme. `name`: the system, for what a person is told.
+/// A failure says which system and which kind, never the address: it holds a password.
+pub fn connect(url: &str, name: &str) -> Result<Box<dyn Driver>, String> {
+    match url.split_once(':').map_or("", |(scheme, _)| scheme) {
+        "sqlite" => Sqlite::open_url(url, name).map(|d| Box::new(d) as Box<dyn Driver>),
+        "postgres" | "postgresql" => postgres::Postgres::open(url, name).map(|d| Box::new(d) as Box<dyn Driver>),
+        "mysql" => mysql::Mysql::open(url, name).map(|d| Box::new(d) as Box<dyn Driver>),
+        other => Err(format!("系统“{name}”的数据库地址（服务器环境变量 {}）开头的“{other}:”不认识：可以是 sqlite:、postgres:// 或 mysql://。", crate::appdata::env_key(name))),
+    }
+}

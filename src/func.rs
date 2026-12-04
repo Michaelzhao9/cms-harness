@@ -786,6 +786,7 @@ globalThis.services = Object.freeze({
 globalThis.sql = Object.freeze(Object.assign((text, params) => __call('sql', [String(text), params ?? [], 'all']), {
   one: (text, params) => __call('sql', [String(text), params ?? [], 'one']),
   run: (text, params) => __call('sql', [String(text), params ?? [], 'run']),
+  many: (text, rows) => __call('sql', [String(text), rows ?? [], 'many']),
 }));
 globalThis.notify = (text) => __call('notify', [String(text)]);
 {
@@ -1250,12 +1251,10 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
         _ => String::new(),
     };
 
-    // The system's own data (`appdata`), taken at the run's first `sql` and held to its end: what the run writes
-    // there is kept or undone with the rest of it.
-    let mut app_held: Option<std::sync::MutexGuard<'_, Option<Connection>>> = None;
-    // A preview's own copy of it, thrown away at the end of the run (`appdata::draft`).
-    // In a chain of trials it is the chain's: the copy the run before this one wrote to.
-    let mut app_draft: Option<crate::appdata::Draft> = chain.and_then(|c| c.app.borrow_mut().take());
+    // The system's own database (`appdata::Own`): a connection of the run's own, taken at its first `sql` and held
+    // to its end, what the run writes there kept or undone with the rest of it. A preview's trial uses the drafts'
+    // version of it (`appdata::draft`); in a chain of trials, the one the run before this one wrote to.
+    let mut own = crate::appdata::Own::new(sys, name, dry, chain.and_then(|c| c.app.borrow_mut().take()));
     let (to_host, from_script) = channel();
     let (answer, answers) = channel();
     let script = name.to_string();
@@ -1284,10 +1283,10 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                     }
                 }
                 Ok(ToHost::Data(op, args)) => {
-                    // The system's own data is taken after the writer, never before: a run on a reader that comes to
-                    // `sql` moves to the writer first, as a write does, so two runs never wait on each other with one
-                    // holding each. (A preview's trial uses a copy of its own and takes nothing.)
-                    if WRITES.contains(&op.as_str()) || (op == "sql" && !dry) {
+                    // The system's own database needs no turn at the writer: each run has a connection of its own
+                    // there (`appdata::Own`). A run that holds a write there and then moves to the writer may meet a
+                    // run at the writer that waits for that write: the one at the writer gives up when its time is up.
+                    if WRITES.contains(&op.as_str()) {
                         if let (Some(on), None) = (reading, writer.get()) {
                             if asked == 0 && !on.at_once {
                                 wrote = true;
@@ -1316,45 +1315,16 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                     calls += u32::from(op != "crypto" && op != "service");
                     let out = if calls > most_calls {
                         Err(format!("这次运行读写数据超过了 {most_calls} 次：把查询合并，或者在 {} 的 run.calls 里把上限调大。", crate::appdata::SETTINGS))
-                    } else if op == "sql" && dry {
-                        // A preview's trial: a throwaway copy with the drafted migrations applied.
-                        let opened = match app_draft.as_ref() {
-                            Some(_) => Ok(()),
-                            None => crate::appdata::draft(&sys.home, &sys.name, writer.get().and_then(Option::as_deref).unwrap_or(conn)).map(|d| app_draft = Some(d)),
-                        };
-                        opened.and_then(|()| {
-                            let app = app_draft.as_ref().map(crate::appdata::Draft::conn).ok_or("草稿的数据准备不好。")?;
-                            let a: Value = serde_json::from_str(&args).map_err(|e| e.to_string())?;
-                            crate::appdata::sql(app, a[0].as_str().unwrap_or_default(), &a[1], crate::appdata::Want::parse(a[2].as_str().unwrap_or("all")))
-                        })
                     } else if op == "sql" {
-                        let opened = match app_held.as_ref() {
-                            Some(_) => Ok(()),
-                            None => sys.app(writer.get().and_then(Option::as_deref).unwrap_or(conn)).and_then(|g| {
-                                g.as_ref().map_or(Ok(()), |c| c.execute_batch("BEGIN IMMEDIATE").map_err(|e| format!("系统自己的数据现在开不了：{e}")))?;
-                                app_held = Some(g);
-                                Ok(())
-                            }),
-                        };
-                        opened.and_then(|()| {
-                            let app = app_held.as_ref().and_then(|g| g.as_ref()).ok_or("系统自己的数据现在开不了。")?;
-                            let a: Value = serde_json::from_str(&args).map_err(|e| e.to_string())?;
-                            app.stop_at(Some(clock.deadline())).map_err(db)?;
-                            let want = crate::appdata::Want::parse(a[2].as_str().unwrap_or("all"));
-                            // The run's transaction is the run's: a statement that ended it (`INSERT OR ROLLBACK`
-                            // on a conflict) ends the run, and nothing after it is written on its own.
-                            let ended = "这次运行的数据改动被一条语句整个撤回了（比如 OR ROLLBACK），这次运行不再写任何东西。";
-                            if !app.in_transaction() {
-                                let _ = app.stop_at(None);
-                                return Err(ended.into());
-                            }
-                            let out = crate::appdata::sql(app, a[0].as_str().unwrap_or_default(), &a[1], want);
-                            let _ = app.stop_at(None);
-                            if !app.in_transaction() {
-                                return Err(ended.into());
-                            }
-                            out
-                        })
+                        let out = own.sql(at, &args, clock.deadline());
+                        // It read its own tables without their write lock, and another run wrote them before it came
+                        // to write: run again from the start, the lock taken first, where nothing was sent outside.
+                        if own.stale() && asked == 0 && reading.is_some_and(|on| !on.at_once) {
+                            wrote = true;
+                            again = Again::AtWriter;
+                            break Err("这次运行读过的数据被别的运行改了，换到写入的连接上重新运行。".to_string());
+                        }
+                        out
                     } else if op == "signal" {
                         let a: Value = serde_json::from_str(&args).unwrap_or_default();
                         let name = a[0].as_str().unwrap_or_default().to_string();
@@ -1417,7 +1387,7 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
                             Ok(Value::Null)
                         }
                     } else if op == "service" {
-                        if wrote {
+                        if wrote || own.wrote() {
                             Err("这次运行已经写过数据，写过以后不能再调外部服务：先调外部服务，再写数据。".to_string())
                         } else if reading.is_none() && !trial {
                             again = Again::OnReader;
@@ -1574,23 +1544,31 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
     (out.wrote, out.again) = (wrote, again);
     // Kept only when the run ended well and is not a trial.
     let keep = !trial && out.error.is_none() && out.status < 400;
-    // The system's own data first: when it cannot be kept, neither is the rest.
-    // ponytail: two files, no two-phase commit: if the rest then fails to keep, the run is reported failed while
-    // what it wrote to the system's own data stays. Rare (the rest is a savepoint release); a journal if it bites.
-    if let Some(app) = app_held.as_ref().and_then(|g| g.as_ref()) {
-        let ended = app.execute_batch(if keep && again == Again::No { "COMMIT" } else { "ROLLBACK" });
-        if let (true, Err(e)) = (keep, ended) {
+    // What it wrote to its own database cannot be kept (a conflict with another run, a statement that ended its
+    // transaction): neither can the rest.
+    if let (Some(e), Again::No) = (own.ended(), again) {
+        out = failed(e.to_string(), std::mem::take(&mut out.logs));
+    }
+    let keep = keep && out.error.is_none();
+    // The system's own database first, the harness's after: the first is the one that can refuse (a server gone, a
+    // constraint checked at the end), and then nothing of the run is kept. The harness's commit that follows is a
+    // savepoint's release on a file of its own, and fails only when that file does: then the run is said to have
+    // failed, and what it wrote to its own database is kept, and said to be (a test shows it).
+    let chained = chain.is_some() && out.error.is_none() && out.status < 400;
+    let (ended, draft) = own.finish(if dry { chained } else { keep && again == Again::No });
+    let own_kept = match ended {
+        Ok(kept) => kept,
+        Err(e) if keep => {
             whole.rollback();
             drop(moved.take());
-            out = failed(format!("系统自己的数据没有存下来：{e}"), std::mem::take(&mut out.logs));
+            out = failed(format!("系统自己的数据没有存下来，这次运行的改动全部撤回了：{e}"), std::mem::take(&mut out.logs));
             out.ms = started.elapsed().as_millis() as u64;
             return out;
         }
-    }
-    drop(app_held);
-    match chain {
-        Some(c) => *c.app.borrow_mut() = app_draft.take(),
-        None => drop(app_draft),
+        Err(_) => false,
+    };
+    if let Some(c) = chain {
+        *c.app.borrow_mut() = draft;
     }
     // In a chain a run that ended well leaves what it wrote for the next one: the chain's own savepoint undoes it.
     let keep = keep || (chain.is_some() && out.error.is_none() && out.status < 400);
@@ -1620,6 +1598,7 @@ fn run_as(conn: &Connection, sys: &crate::System, name: &str, source: &str, call
             None => whole.release(),
         };
         match done {
+            Err(e) if own_kept => out = failed(format!("{}。这次运行写进系统自己数据库的改动已经存下了，没有撤回；其余的改动没有存下", db(e)), std::mem::take(&mut out.logs)),
             Err(e) => out = failed(db(e), std::mem::take(&mut out.logs)),
             Ok(()) if again == Again::No && !signals.is_empty() && !trial => send_signals(sys, signals, false),
             Ok(()) => {}

@@ -33,8 +33,8 @@ fn names(app: &Shared, name: &str) -> Vec<String> {
     let sys = app.system(name).unwrap();
     let conn = sys.conn();
     let held = sys.app(&conn).unwrap();
-    let rows = cms_harness::appdata::sql(held.as_ref().unwrap(), "SELECT name FROM p ORDER BY id", &serde_json::Value::Null, cms_harness::appdata::Want::All);
-    rows.map(|r| r.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect()).unwrap_or_default()
+    let rows = held.as_ref().unwrap().prepare("SELECT name FROM p ORDER BY id").and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0)).map(|r| r.flatten().collect()));
+    rows.unwrap_or_default()
 }
 
 /// The files set aside beside system `name`'s own data.

@@ -11,6 +11,7 @@ argon2 = "0.5"
 # `ws`: a system's socket routes (`web::socket`).
 axum = { version = "0.8", features = ["multipart", "ws"] }
 base64 = "0.22"
+bytes = "1"
 encoding_rs = "0.8"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 hex = "0.4"
@@ -22,6 +23,11 @@ hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1"] }
 instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 percent-encoding = "2"
+# A system's own database on a Postgres server (`owndb::postgres`), over TLS checked against Mozilla's roots.
+postgres = "0.19"
+# ... and on a MySQL server (`owndb::mysql`): rustls on ring, as everything else here; its compression is flate2's,
+# whose zlib-rs backend (below) is the one built.
+mysql = { version = "28", default-features = false, features = ["minimal-rust", "rustls-tls-ring", "buffer-pool"] }
 rand = "0.8"
 rquickjs = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -42,6 +48,7 @@ oxc = { version = "=0.160.0", default-features = false, features = ["semantic", 
 zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 tower = { version = "0.5", features = ["util"] }
+webpki-roots = "1"
 
 [dev-dependencies]
 # A browser's side of a socket route, for the tests.

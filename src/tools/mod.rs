@@ -608,29 +608,37 @@ fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, na
             }
             crate::wrap::read_front_end(sys, conn, a.end.trim())
         }
-        "check_system" => parse::<NoArgs>(name, args).and_then(|_| crate::appdata::check(conn)),
+        "check_system" => parse::<NoArgs>(name, args).and_then(|_| crate::appdata::check(conn, &sys.name)),
         "app_data" => {
             let a: AppData = parse(name, args)?;
-            let held = sys.app(conn)?;
-            let live = held.as_ref().ok_or("系统自己的数据现在开不了。")?;
-            // As it will be once the drafted migrations are done: a copy that goes when this call ends.
-            let copy = if a.drafted == Some(true) { Some(crate::appdata::draft(&sys.home, &sys.name, conn)?) } else { None };
-            let app = copy.as_ref().map_or(live, |c| c.conn());
-            // What is looked at, said: migrations wait for a publish, and the live data has not had them.
-            let waiting = crate::appdata::waiting(live, conn).unwrap_or_default();
-            let mut out = match a.sql {
-                None => crate::appdata::describe(app),
-                // The database refuses every write while it runs: a read-scope tool reads, whatever the text says.
-                Some(text) => crate::appdata::read(app, &text, &a.params.unwrap_or(Value::Null)).map_err(|e| match e.contains("no such") && copy.is_none() && !waiting.is_empty() {
-                    true => format!("{e}。这里看的是线上的数据，草稿里还有迁移没发布（{}）：它们建的表和列，带 drafted: true 才看得到。", waiting.join("、")),
-                    false => format!("app_data 只能查询：{e} 改数据写在函数里，改表结构写成迁移。"),
-                }),
-            }?;
-            if let (Some(o), false) = (out.as_object_mut(), waiting.is_empty()) {
-                o.insert("waiting_migrations".into(), json!(waiting));
-                o.insert("looking_at".into(), json!(if copy.is_some() { "草稿：线上数据的一份临时副本，上面做了还没发布的迁移（waiting_migrations）。试跑（run_function、try_requests）用的也是这样一份，试跑写的东西不留。" } else { "线上的数据：草稿里还有迁移没发布（waiting_migrations），它们建的表、加的列这里还没有。要看做上以后的样子，带 drafted: true。" }));
-            }
-            Ok(out)
+            let pool = sys.own_pool(conn)?;
+            let mut live = pool.take()?;
+            let looked = (|| {
+                // As it will be once the drafted migrations are done: a copy that goes when this call ends.
+                let mut copy = if a.drafted == Some(true) { Some(crate::appdata::draft(&sys.home, &sys.name, conn)?) } else { None };
+                // What is looked at, said: migrations wait for a publish, and the live data has not had them.
+                let waiting = crate::appdata::waiting(&mut *live, conn).unwrap_or_default();
+                let drafted = copy.is_some();
+                let app = match copy.as_mut() {
+                    Some(c) => c.conn(),
+                    None => &mut *live,
+                };
+                let mut out = match a.sql {
+                    None => crate::appdata::describe_in(app),
+                    // The database refuses every write while it runs: a read-scope tool reads, whatever the text says.
+                    Some(text) => crate::appdata::read(app, &text, &a.params.unwrap_or(Value::Null)).map_err(|e| match e.contains("no such") && !drafted && !waiting.is_empty() {
+                        true => format!("{e}。这里看的是线上的数据，草稿里还有迁移没发布（{}）：它们建的表和列，带 drafted: true 才看得到。", waiting.join("、")),
+                        false => format!("app_data 只能查询：{e} 改数据写在函数里，改表结构写成迁移。"),
+                    }),
+                }?;
+                if let (Some(o), false) = (out.as_object_mut(), waiting.is_empty()) {
+                    o.insert("waiting_migrations".into(), json!(waiting));
+                    o.insert("looking_at".into(), json!(if drafted { "草稿：线上数据的一份临时副本，上面做了还没发布的迁移（waiting_migrations）。试跑（run_function、try_requests）用的也是这样一份，试跑写的东西不留。" } else { "线上的数据：草稿里还有迁移没发布（waiting_migrations），它们建的表、加的列这里还没有。要看做上以后的样子，带 drafted: true。" }));
+                }
+                Ok(out)
+            })();
+            pool.give(live);
+            looked
         }
         "app_rows" => {
             let a: crate::appforms::AppRows = parse(name, args)?;
