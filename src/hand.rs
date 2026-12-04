@@ -314,14 +314,48 @@ pub fn count(conn: &Connection) -> Result<usize, String> {
             remove(conn, e.id)?;
         }
     }
+    // Taken back one after another, they are done again the other way round: one is kept while the drafts are what it
+    // found, or what doing again those taken back after it makes them. Any other cannot be done again.
     let groups: std::collections::BTreeSet<i64> = undone.iter().filter_map(|e| e.what[UNDONE].as_i64()).collect();
-    for g in groups {
-        let mut members: Vec<&Entry> = undone.iter().filter(|e| e.what[UNDONE].as_i64() == Some(g)).collect();
-        members.reverse();
-        if !redoable(conn, &members)? {
-            for e in members {
-                remove(conn, e.id)?;
+    let mut waiting: Vec<(Vec<&Entry>, Vec<Redo>)> = groups
+        .into_iter()
+        .map(|g| {
+            let mut members: Vec<&Entry> = undone.iter().filter(|e| e.what[UNDONE].as_i64() == Some(g)).collect();
+            members.reverse();
+            let states = redo_states(&members);
+            (members, states)
+        })
+        .collect();
+    let mut then: HashMap<String, String> = HashMap::new();
+    loop {
+        let mut found_one = false;
+        let mut i = 0;
+        while i < waiting.len() {
+            let mut fits = true;
+            for (target, found, _, _) in &waiting[i].1 {
+                let now = match then.get(target) {
+                    Some(p) => p.clone(),
+                    None => print_now(conn, target)?,
+                };
+                fits &= now == *found;
             }
+            if fits {
+                for (target, _, draft, deleting) in &waiting[i].1 {
+                    then.insert(target.clone(), print(draft.as_deref(), *deleting));
+                }
+                waiting.swap_remove(i);
+                found_one = true;
+            } else {
+                i += 1;
+            }
+        }
+        if !found_one {
+            break;
+        }
+    }
+    for (members, _) in waiting {
+        for e in members {
+            remove(conn, e.id)?;
         }
     }
     Ok(left)
@@ -338,10 +372,13 @@ fn went_live(conn: &Connection, e: &Entry) -> Result<bool, String> {
     Ok(false)
 }
 
+/// A draft as entries taken back together found it and as they left it: (target, print found, draft left, deleting).
+type Redo = (String, String, Option<String>, bool);
+
 /// For entries taken back together (oldest first), each draft as the oldest of them found it (what the undo put
 /// back) and as the newest of them left it (what doing them again puts there).
-fn redo_states(members: &[&Entry]) -> Vec<(String, String, Option<String>, bool)> {
-    let mut out: Vec<(String, String, Option<String>, bool)> = vec![];
+fn redo_states(members: &[&Entry]) -> Vec<Redo> {
+    let mut out: Vec<Redo> = vec![];
     for e in members {
         for s in &e.states {
             let (draft, deleting) = s.left.clone().unwrap_or((None, false));
@@ -352,16 +389,6 @@ fn redo_states(members: &[&Entry]) -> Vec<(String, String, Option<String>, bool)
         }
     }
     out
-}
-
-/// Whether entries taken back together can be done again: each of their drafts is still what the undo left.
-fn redoable(conn: &Connection, members: &[&Entry]) -> Result<bool, String> {
-    for (target, found, _, _) in redo_states(members) {
-        if print_now(conn, &target)? != found {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 /// The entries taken back together with entry `id`, oldest first.
@@ -599,5 +626,28 @@ mod tests {
         assert!(redo(&conn, &actor, second, "redo").is_err());
         count(&conn).unwrap();
         assert!(get(&conn, second).unwrap().is_none());
+    }
+
+    #[test]
+    fn taken_back_one_by_one_they_are_done_again_one_by_one_the_other_way_round() {
+        let (conn, actor) = setup();
+        let ids: Vec<i64> = ["<p>one</p>", "<p>two</p>", "<p>three</p>"].iter().map(|c| write(&conn, &actor, "a.html", c, "text").unwrap()).collect();
+        for id in ids.iter().rev() {
+            undo(&conn, &actor, *id, "undo").unwrap();
+            count(&conn).unwrap();
+        }
+        assert_eq!(draft(&conn, "a.html"), None);
+        // Each waits to be done again while the ones taken back after it may be done first.
+        for (i, id) in ids.iter().enumerate() {
+            count(&conn).unwrap();
+            redo(&conn, &actor, *id, "redo").unwrap();
+            assert_eq!(draft(&conn, "a.html").as_deref(), Some(["<p>one</p>", "<p>two</p>", "<p>three</p>"][i]));
+        }
+        // Taken back again, then something else is written there: none of them can be done again.
+        undo(&conn, &actor, ids[2], "undo").unwrap();
+        undo(&conn, &actor, ids[1], "undo").unwrap();
+        changes::stage_file(&conn, &actor, "a.html", "<p>other</p>", "chat").unwrap();
+        count(&conn).unwrap();
+        assert!(get(&conn, ids[1]).unwrap().is_none() && get(&conn, ids[2]).unwrap().is_none());
     }
 }
