@@ -49,6 +49,9 @@ pub struct StyleForm {
     /// The tag name the admin saw there (checked when given).
     #[serde(default)]
     tag: String,
+    /// The words of an element the page's script draws, to say which it was in the list of hand edits.
+    #[serde(default)]
+    text: String,
 }
 
 fn all() -> String {
@@ -88,6 +91,10 @@ fn bad(msg: impl Into<String>) -> Out {
 /// `expect` is the tag name the admin saw (empty: not checked): when the source changed meanwhile and another
 /// element now sits there, nothing is edited.
 fn element(conn: &Connection, src: &str, expect: &str) -> Result<(String, String, canvas::Tag), Out> {
+    // Only its look can change: the rest of it is the script's.
+    if canvas::split_key(src).1.is_some() {
+        return Err(bad(DRAWN));
+    }
     let (path, n, source, gone) = match canvas::parse_record_src(src) {
         Some((id, field, n)) => {
             let gone = "这个元素已经不在这条内容里了：请刷新预览。";
@@ -110,9 +117,37 @@ fn element(conn: &Connection, src: &str, expect: &str) -> Result<(String, String
     Ok((path, source, tag))
 }
 
+/// What can be done to an element a page's script draws, besides its look and its words.
+const DRAWN: &str = "这个元素是页面的脚本画出来的：在画板上只能改它的样子（也可以在某个宽度隐藏它）和写死在网页文件里的字；删掉、复制、挪位置、加东西进去，请在对话里说。";
+
+/// An element of a template, or one the page's script draws inside it (`<path>#<n> <sub>`): the template element's
+/// draft source and tag as `element` gives them, and the selector of the drawn one. `expect` is the drawn element's
+/// tag there.
+fn anchor(conn: &Connection, src: &str, expect: &str) -> Result<(String, String, canvas::Tag, Option<String>), Out> {
+    let (base, sub) = canvas::split_key(src);
+    let Some(sub) = sub else {
+        let (path, source, tag) = element(conn, src, expect)?;
+        return Ok((path, source, tag, None));
+    };
+    canvas::check_sub(sub).map_err(bad)?;
+    if !expect.is_empty() && !expect.eq_ignore_ascii_case(canvas::sub_tag(sub)) {
+        return Err(bad("这个元素已经变了：请刷新预览再选。"));
+    }
+    let (path, source, tag) = element(conn, base, "")?;
+    Ok((path, source, tag, Some(sub.to_string())))
+}
+
 /// The one spelling of an element's key.
 fn key(path: &str, tag: &canvas::Tag) -> String {
     format!("{path}#{}", tag.n)
+}
+
+/// The key of an element, or of one its page's script draws inside it (`sub`).
+fn key_of(path: &str, tag: &canvas::Tag, sub: Option<&str>) -> String {
+    match sub {
+        Some(sub) => format!("{path}#{} {sub}", tag.n),
+        None => key(path, tag),
+    }
 }
 
 fn canvas_target() -> Target {
@@ -389,9 +424,14 @@ pub async fn style(app: Office, Extension(user): Extension<AdminUser>, Form(f): 
     blocking(move || {
         allowed(&user, &f.csrf)?;
         let conn = app.sys.conn();
-        let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
-        let k = key(&path, &tag);
+        let (path, source, tag, sub) = anchor(&conn, &f.src, &f.tag)?;
+        let k = key_of(&path, &tag, sub.as_deref());
         let fp = canvas::fingerprint(&source, &tag);
+        // A drawn element is called by what the page showed of it; its template element is what the edit follows.
+        let label = match &sub {
+            Some(_) => json!({ "tag": f.tag.to_ascii_lowercase(), "text": f.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(32).collect::<String>() }),
+            None => canvas::label(&source, &tag),
+        };
         let page = Some(f.page.as_str()).filter(|p| !p.is_empty());
         let at = Sheet::of(&conn, &path, page);
         // In a record's own layout an edit is of that record's page already.
@@ -402,13 +442,16 @@ pub async fn style(app: Office, Extension(user): Extension<AdminUser>, Form(f): 
         let value = Some(f.value.as_str()).filter(|v| !v.trim().is_empty());
         // Cleared with nothing waiting for it: what a publish wrote into the file for it comes out of the file.
         if let (None, None, Sheet::Site) = (value, &was, at) {
-            if let Some((new, was)) = canvas::unbake(&source, &tag, page, &f.tier, &f.prop) {
-                let entry = stage(&app, &conn, &user, &path, &new, &what("unstyle", &path, &source, &tag))?;
+            if let Some((new, was)) = canvas::unbake(&source, &tag, sub.as_deref(), page, &f.tier, &f.prop) {
+                let mut what = what("unstyle", &path, &source, &tag);
+                what["src"] = json!(k);
+                what["el"] = label;
+                let entry = stage(&app, &conn, &user, &path, &new, &what)?;
                 return done(&conn, json!({ "old": was, "entry": entry, "reload": true }));
             }
         }
         let doc = canvas::set_style(&old, &k, &fp, page, &f.tier, &f.prop, value).map_err(bad)?;
-        let entry = put_styles(&conn, &user, at, &old, &doc, &k, &canvas::label(&source, &tag), &fp)?;
+        let entry = put_styles(&conn, &user, at, &old, &doc, &k, &label, &fp)?;
         done(&conn, json!({ "old": was, "entry": entry }))
     })
     .await
@@ -423,6 +466,9 @@ pub async fn text(app: Office, Extension(user): Extension<AdminUser>, Form(f): F
         // A text the preview traced to its record: written there, whatever the page around it is.
         if !f.field.is_empty() {
             return typed_field(&app, &user, &f);
+        }
+        if canvas::split_key(&f.src).1.is_some() {
+            return drawn_text(&app, &user, &f);
         }
         let conn = app.sys.conn();
         let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
@@ -550,6 +596,55 @@ fn from_record(app: &Office, user: &AdminUser, was: &str, text: &str) -> Result<
     let what = json!({ "kind": "record", "label": format!("{collection} · {title}"), "new": text.chars().take(200).collect::<String>() });
     let entry = hand::record(&conn, &user.actor(), before, &what)?;
     done(&conn, json!({ "reload": true, "entry": entry, "record": { "id": id, "collection": collection, "field": title } })).map_err(|_| "".to_string())
+}
+
+/// A text typed into an element the page's script draws: changed where the system's files write it, when that is
+/// one place (`canvas::find_text`), as a hand edit of that file. Otherwise refused with the reason: a text that
+/// comes from data is not a design edit, and one written in several places (or used by the server's programs)
+/// could be the wrong one, or a value the programs compare.
+fn drawn_text(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> {
+    allowed(user, &f.csrf)?;
+    if !f.pieces.is_empty() {
+        return Err(bad("这段字分成了几段：里面夹着别的元素，是脚本拼出来的。请在对话里说要怎么改。"));
+    }
+    let conn = app.sys.conn();
+    let (path, _, tag, sub) = anchor(&conn, &f.src, &f.tag)?;
+    let was = f.was.split_whitespace().collect::<Vec<_>>().join(" ");
+    if was == f.text.split_whitespace().collect::<Vec<_>>().join(" ") {
+        return done(&conn, json!({}));
+    }
+    let files = draft_texts(&conn)?;
+    let (i, a, b, spot) = canvas::find_text(&files, &was).map_err(|why| {
+        bad(match why {
+            canvas::NotFound::Nowhere if in_records(&conn, &was) => "这段字来自数据：内容里有它，它不是网页的设计。请到那条内容里改，或者在对话里说。".to_string(),
+            canvas::NotFound::Nowhere => "网页文件里没有这段字：它来自数据，或是脚本拼出来的。请在对话里说要怎么改。".to_string(),
+            canvas::NotFound::Many(n) => format!("这段字在文件里有 {n} 处：也许还是程序要比对的值，不知道该改哪一处。请在对话里说。"),
+            canvas::NotFound::Server(file) => format!("这段字是程序用的值：它写在服务器的程序里（{file}），不是网页上的字。请在对话里说。"),
+        })
+    })?;
+    let (file, old) = &files[i];
+    let new = canvas::put_text(old, a, b, spot, &f.text).map_err(bad)?;
+    let what = json!({ "kind": "text", "src": key_of(&path, &tag, sub.as_deref()), "el": { "tag": f.tag.to_ascii_lowercase(), "text": was.chars().take(32).collect::<String>() }, "new": f.text.trim().chars().take(200).collect::<String>() });
+    let entry = stage(app, &conn, user, file, &new, &what)?;
+    // A page's own template keeps the hand edits of its elements.
+    if file.ends_with(".html") {
+        follow_canvas(&conn, user, file, old, &new)?;
+    }
+    // The script that draws it runs again with its new words.
+    done(&conn, json!({ "reload": true, "entry": entry, "file": file }))
+}
+
+/// Every text file of the system as its drafts have it: (path, source).
+fn draft_texts(conn: &Connection) -> Result<Vec<(String, String)>, Out> {
+    let mut stmt = conn.prepare("SELECT path, coalesce(draft, published) FROM site_files WHERE draft_deleted = 0").map_err(|e| internal(e.to_string()))?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))).map_err(|e| internal(e.to_string()))?;
+    Ok(rows.filter_map(|r| r.ok()).filter(|(p, _)| !site::is_binary(p)).map(|(p, j)| (p, j.and_then(|j| serde_json::from_str::<String>(&j).ok()).unwrap_or_default())).collect())
+}
+
+/// Whether a record (live or drafted) holds `text`.
+fn in_records(conn: &Connection, text: &str) -> bool {
+    let like = format!("%{}%", text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    conn.query_row("SELECT 1 FROM records WHERE coalesce(draft, published) LIKE ?1 ESCAPE '\\' LIMIT 1", [&like], |_| Ok(())).is_ok()
 }
 
 /// Words as HTML writes them.
@@ -978,8 +1073,8 @@ pub struct InfoQuery {
 pub async fn info(app: Office, axum::extract::Query(q): axum::extract::Query<InfoQuery>) -> Response {
     blocking(move || {
         let conn = app.sys.conn();
-        let (path, source, tag) = element(&conn, &q.src, "")?;
-        let k = key(&path, &tag);
+        let (path, source, tag, sub) = anchor(&conn, &q.src, "")?;
+        let k = key_of(&path, &tag, sub.as_deref());
         let body = canvas::record_of(&path).map(|(id, _)| id);
         let own = record_at(&conn, &q.page);
         let pages = match body {
@@ -1003,7 +1098,7 @@ pub async fn info(app: Office, axum::extract::Query(q): axum::extract::Query<Inf
             None => canvas::tiers_of(&changes::setting(&conn, canvas::KEY, true), &k, &q.page),
         };
         // And those a publish wrote into its file.
-        for tier in canvas::written_tiers(&source, &tag, &q.page) {
+        for tier in canvas::written_tiers(&source, &tag, sub.as_deref(), &q.page) {
             if !tiers.contains(&tier) {
                 tiers.push(tier);
             }
@@ -1015,12 +1110,14 @@ pub async fn info(app: Office, axum::extract::Query(q): axum::extract::Query<Inf
                 }
             }
         }
+        // A link, a picture and what it says are the template element's: a drawn one's are the script's.
+        let own_tag = sub.is_none().then_some(&tag);
         Ok(Out::Json(json!({
             "pages": pages,
             "tiers": tiers,
-            "href": canvas::link_of(&source, &tag),
-            "alt": canvas::alt_of(&source, &tag),
-            "image": canvas::image_of(&source, &tag),
+            "href": own_tag.and_then(|t| canvas::link_of(&source, t)),
+            "alt": own_tag.and_then(|t| canvas::alt_of(&source, t)),
+            "image": own_tag.and_then(|t| canvas::image_of(&source, t)),
             "record": own.filter(|_| body.is_none()),
         })))
     })
@@ -1045,8 +1142,8 @@ pub async fn reset(app: Office, Extension(user): Extension<AdminUser>, Form(f): 
             return Err(bad("只能恢复平板（tablet）或手机（mobile）宽度。"));
         }
         let conn = app.sys.conn();
-        let (path, source, tag) = element(&conn, &f.src, "")?;
-        let k = key(&path, &tag);
+        let (path, source, tag, sub) = anchor(&conn, &f.src, "")?;
+        let k = key_of(&path, &tag, sub.as_deref());
         let (label, fp) = (canvas::label(&source, &tag), canvas::fingerprint(&source, &tag));
         // Where the element has edits: the site's (for a template's element), and the record's whose page this is.
         let mut sheets = vec![Sheet::of(&conn, &path, None)];
@@ -1063,7 +1160,7 @@ pub async fn reset(app: Office, Extension(user): Extension<AdminUser>, Form(f): 
             }
         }
         // What a publish wrote into the file for that width comes out of it too.
-        let written = canvas::record_of(&path).is_none().then(|| canvas::unbake_tier(&source, &tag, &f.tier)).flatten();
+        let written = canvas::record_of(&path).is_none().then(|| canvas::unbake_tier(&source, &tag, sub.as_deref(), &f.tier)).flatten();
         if let Some(new) = &written {
             entry = stage(&app, &conn, &user, &path, new, &what("unstyle", &path, &source, &tag))?.or(entry);
         }
@@ -1091,7 +1188,8 @@ pub async fn hand_list(app: Office, Extension(user): Extension<AdminUser>) -> Re
 /// Where the element of a style entry is in its file now: where the entry found it when it still is that
 /// element, else the one element like it.
 fn find_again(source: &str, what: &Value) -> Option<canvas::Tag> {
-    let (_, n) = canvas::parse_src(what["src"].as_str()?)?;
+    let src = what["src"].as_str()?;
+    let (_, n) = canvas::parse_src(src)?;
     let tags = canvas::tags(source);
     let fp = what["fp"].as_str().unwrap_or_default();
     let like = |t: &&canvas::Tag| canvas::fingerprint(source, t) == fp;
@@ -1102,8 +1200,9 @@ fn find_again(source: &str, what: &Value) -> Option<canvas::Tag> {
     let same: Vec<&canvas::Tag> = tags.iter().filter(like).collect();
     match same.as_slice() {
         [one] => Some((*one).clone()),
-        // Its text was changed since: the same kind of element at the same place is still it.
-        _ => there.filter(|t| what["el"]["tag"] == t.name.as_str()).cloned(),
+        // Its text was changed since: the same kind of element at the same place is still it. (An entry of a drawn
+        // element names that element, not its template one.)
+        _ => there.filter(|t| canvas::split_key(src).1.is_none() && what["el"]["tag"] == t.name.as_str()).cloned(),
     }
 }
 
@@ -1197,7 +1296,8 @@ fn take_back(app: &Office, user: &AdminUser, id: i64, f: &TakeBackForm, redo: bo
         let path = entry.what["src"].as_str().and_then(canvas::parse_src).map(|(p, _)| p.to_string()).ok_or_else(lost)?;
         let source = site::file(&conn, Mode::Preview, &path).map_err(internal)?.ok_or_else(lost)?;
         let tag = find_again(&source, &entry.what).ok_or_else(lost)?;
-        let (k, fp) = (key(&path, &tag), canvas::fingerprint(&source, &tag));
+        let sub = entry.what["src"].as_str().and_then(|src| canvas::split_key(src).1);
+        let (k, fp) = (key_of(&path, &tag, sub), canvas::fingerprint(&source, &tag));
         let mut doc = changes::setting(&conn, canvas::KEY, true);
         let page = entry.what["page"].as_str();
         let steps: Vec<&Value> = entry.what["changes"].as_array().into_iter().flatten().collect();

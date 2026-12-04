@@ -1,6 +1,9 @@
 /* cms-harness preview: change markers drawn over the page. Loaded only by preview pages. */
 :root { --mark: #f5b700; }
 #hc-overlay { position: fixed; inset: 0; pointer-events: none; z-index: 2147483647; }
+/* Lifted into the top layer as a popover (preview.js, `lift`): none of a popover's own look. */
+#hc-overlay[popover] { width: auto; height: auto; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; overflow: visible; background: none; color: inherit; }
+#hc-overlay::backdrop { pointer-events: none; background: none; }
 /* The boxes are made once and moved by transform from the overlay's corner (preview.js, `put`). A site's own
    `* { transition: … }` must not make them trail behind what they outline. They are drawn in this order
    whatever order they were made in: rings, their dots, the hover box, the template's other boxes, the
