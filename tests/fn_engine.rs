@@ -256,7 +256,6 @@ async fn a_system_stuck_at_its_writer_holds_up_no_other_system() {
 /// Every one of b's readers held, and its writer too (a reader asked for when none is free is the writer): its
 /// callers that only read wait for one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "every request's way to its system (`ends::find`) reads each system's 端 again every 100 ms and waits for one of its readers: the site waits ~4 s here"]
 async fn a_system_stuck_on_its_readers_holds_up_no_other_system() {
     let answered = stuck_system("look", 12, "list").await;
     assert!(answered.keys().all(|s| [200, 503].contains(s)) && answered.get(&503) > Some(&0), "{answered:?}");

@@ -351,7 +351,7 @@ async fn run(app: Shared, req: Request, route: Option<(String, serde_json::Map<S
         Some(limit) => limit,
         None => {
             let s = sys.clone();
-            let read = move || s.fns.max_body.get(s.cache.writes(), || Some(crate::appdata::max_body(&s.read()))).map_or(func::BODY, |(limit, _)| limit);
+            let read = move || s.fns.max_body.last_or(s.cache.writes(), || s.read_now().map(|c| crate::appdata::max_body(&c))).unwrap_or(func::BODY);
             tokio::task::spawn_blocking(read).await.unwrap_or(func::BODY)
         }
     };
