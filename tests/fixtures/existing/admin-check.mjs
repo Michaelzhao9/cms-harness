@@ -7,7 +7,9 @@
 //
 // EXPECTED-ADMIN.json is written from the site's point of view: what someone running the site must find in
 // its admin once the site is handed over. The snapshot is what the admin shows, written out by whoever reads
-// the admin (a test, through the admin's own API or pages). Snapshot format:
+// the admin (a test, through the admin's own API or pages). Take it right after the hand-over, on the site's
+// data as handed over (db/ freshly loaded, or a freshly generated export), before check.mjs or browser.mjs
+// adds orders, appointments, inquiries or edits. Snapshot format:
 //
 //   { "lists": [ { "name": "Products",
 //                  "fields": [ { "name": "Title", "kind": "text", "languages": ["zh", "en"] }, ... ],

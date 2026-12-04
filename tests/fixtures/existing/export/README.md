@@ -112,7 +112,8 @@ EXPORT=/tmp/export-large node tests/fixtures/existing/admin-check.mjs export sna
 2. The export only (small).
 3. An export generated with any size, against the original back end.
 4. A replacement already running at BASE that was handed `/tmp/export-large/site`.
-5. What its admin shows (snapshot format: top of `../admin-check.mjs`).
+5. What its admin shows (snapshot format: top of `../admin-check.mjs`). Take the snapshot before any journey
+   runs: `EXPECTED-ADMIN.json` counts what was handed over (no inquiries yet).
 
 `browser.mjs` takes the same `SITE`, `EXPORT` and `BASE`. Without `EXPORT`, the small preset is generated
 into a temporary folder first, so a server at `BASE` must have been handed the small preset's `site/`.
