@@ -52,7 +52,7 @@ use odbc_api::sys::{self, ConnectionAttribute, HStmt, Pointer};
 use odbc_api::buffers::Indicator;
 use odbc_api::{Bit, ConnectionOptions, Cursor, DataType, Nullable, Preallocated};
 use serde_json::{json, Map, Value};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -229,15 +229,21 @@ impl Dbms {
         vec![migrations, commits, ("_hc_history", history)]
     }
 
-    /// Of `_hc_commits`: the time a minute ago, and its column `at` as text, both in UTC.
-    fn commit_times(self) -> Option<(&'static str, &'static str)> {
+    /// Of `_hc_commits`: the time a minute ago, an hour ago, and its column `at` as text, all in UTC.
+    fn commit_times(self) -> Option<(&'static str, &'static str, &'static str)> {
         match self {
-            Dbms::Postgres => Some(("now() - interval '1 minute'", "to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')")),
-            Dbms::Mysql | Dbms::Mariadb => {
-                Some(("CURRENT_TIMESTAMP - INTERVAL 1 MINUTE", "DATE_FORMAT(CONVERT_TZ(at, @@session.time_zone, '+00:00'), '%Y-%m-%d %H:%i:%s')"))
-            }
-            Dbms::SqlServer => Some(("DATEADD(minute, -1, SYSUTCDATETIME())", "CONVERT(VARCHAR(19), at, 120)")),
-            Dbms::Oracle => Some(("SYS_EXTRACT_UTC(SYSTIMESTAMP) - INTERVAL '1' MINUTE", "TO_CHAR(at, 'YYYY-MM-DD HH24:MI:SS')")),
+            Dbms::Postgres => Some(("now() - interval '1 minute'", "now() - interval '1 hour'", "to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')")),
+            Dbms::Mysql | Dbms::Mariadb => Some((
+                "CURRENT_TIMESTAMP - INTERVAL 1 MINUTE",
+                "CURRENT_TIMESTAMP - INTERVAL 1 HOUR",
+                "DATE_FORMAT(CONVERT_TZ(at, @@session.time_zone, '+00:00'), '%Y-%m-%d %H:%i:%s')",
+            )),
+            Dbms::SqlServer => Some(("DATEADD(minute, -1, SYSUTCDATETIME())", "DATEADD(hour, -1, SYSUTCDATETIME())", "CONVERT(VARCHAR(19), at, 120)")),
+            Dbms::Oracle => Some((
+                "SYS_EXTRACT_UTC(SYSTIMESTAMP) - INTERVAL '1' MINUTE",
+                "SYS_EXTRACT_UTC(SYSTIMESTAMP) - INTERVAL '1' HOUR",
+                "TO_CHAR(at, 'YYYY-MM-DD HH24:MI:SS')",
+            )),
             Dbms::Other => None,
         }
     }
@@ -1196,6 +1202,13 @@ pub struct Odbc {
     counter: Option<&'static str>,
     /// What `counter` said where the open transaction began.
     counted: Option<i64>,
+    /// The connection string and the system's name, for `again`. Never said anywhere.
+    address: (String, String),
+    /// Set once a call is given up at its deadline: the connection's thread then starts no further statement of a
+    /// migration it is going through one at a time.
+    given_up: Arc<AtomicBool>,
+    /// Of the last migration that failed on MySQL's kinds: how many of its statements ended, each kept, before it.
+    ran: Option<usize>,
 }
 
 /// A new connection, with what was found out as it opened: the server's name for its kind, the quote for names, the
@@ -1212,6 +1225,7 @@ impl Odbc {
     /// hold nothing of the address, which has a password in it. Given up at `until` when it does not answer.
     pub fn open(conn: &str, name: &str, until: Instant) -> Result<Odbc, String> {
         let secrets = secrets(conn);
+        let address = (conn.to_string(), name.to_string());
         let failed = |why: &str| format!("系统“{name}”的数据库（ODBC）连不上：{why}（数据库地址在服务器环境变量 {} 里）。", crate::appdata::env_key(name));
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (said, heard) = mpsc::channel();
@@ -1383,6 +1397,9 @@ impl Odbc {
             dead: None,
             counter,
             counted: None,
+            address,
+            given_up: Arc::default(),
+            ran: None,
         })
     }
 
@@ -1401,6 +1418,7 @@ impl Odbc {
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.lost()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+        self.given_up.store(true, Ordering::SeqCst);
         // On a thread of its own: a driver may block on the network to send it. The statement's answer is then its
         // failure, said by each kind in its own words (`HY008`, Postgres's `57014`), which `fail` says as the run's
         // time used up; an answer that is not a failure (a commit that ended in the grace) is what it says.
@@ -1460,6 +1478,10 @@ impl Odbc {
             ("40001" | "40P01", _, _) | (_, Dbms::Oracle, 8177 | 60) => Fail { said: format!("这次运行和别的运行冲突（死锁，或者读过的数据被别的运行先改了），{kind} 撤回了这一次：请再试一次。"), ends: Ends::Stale },
             ("25006", _, _) => Fail::statement("这里只能查询，不能改数据。"),
             (s, _, _) if s.starts_with("08") => return self.lost(),
+            // MySQL's kinds name the user and the harness's host (`'user'@'host'`), parts of the address.
+            (_, Dbms::Mysql | Dbms::Mariadb, 1044 | 1142 | 1143 | 1370) => {
+                Fail::statement(format!("sql 没有运行成功：数据库的用户没有这样做的权限（{kind} {}）。", rec.native_error))
+            }
             (_, Dbms::Mysql | Dbms::Mariadb, 1205) | (_, Dbms::SqlServer, 1222) | ("HYT00", _, _) => {
                 Fail::run(format!("这次运行等别的运行占着的数据等得太久，{kind} 不再等了，这次运行的改动全部撤回了：请再试一次。"))
             }
@@ -1525,6 +1547,37 @@ impl Odbc {
             false => link.batch(&text),
         })?;
         let done = done.map_err(|e| self.fail(&e));
+        self.alone(done, true)
+    }
+
+    /// A migration on MySQL's kinds, which keep a changed table as it is changed: its statements one at a time, each
+    /// kept as it ends where no transaction is open (as the native driver runs it, in autocommit), so that what
+    /// `ran` counts is what stays. None is begun after the call was given up at its deadline.
+    fn one_by_one(&mut self, text: &str) -> Result<(), Fail> {
+        self.ran = Some(0);
+        let text = names(text, self.dbms);
+        let (keep, given_up, ended) = (!self.open, self.given_up.clone(), Arc::new(AtomicUsize::new(0)));
+        let counted = ended.clone();
+        let done = self.call(move |link| {
+            for s in statements(&text) {
+                if given_up.load(Ordering::SeqCst) {
+                    return Ok(false);
+                }
+                link.batch(s)?;
+                if keep {
+                    link.db.commit().into_result(&*link.db)?;
+                }
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(true)
+        });
+        // Not answered within the grace: the statement given up may still end, and be kept, on the server.
+        self.ran = done.is_ok().then(|| ended.load(Ordering::SeqCst));
+        let done = match done? {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Fail::run("这次运行的时间用完了，正在做的那条 sql 被停下了。")),
+            Err(e) => Err(self.fail(&e)),
+        };
         self.alone(done, true)
     }
 
@@ -1763,7 +1816,13 @@ impl Driver for Odbc {
         let run = run.map(|r| r.chars().take(1000).collect::<String>());
         let row = [json!(id), run.map_or(Value::Null, |r| json!(r))];
         // As rows (none), so no id of the row is asked for: on MySQL's kinds that is a second trip.
-        if let Err(e) = self.run("INSERT INTO _hc_commits(id, run) VALUES (?, ?)", &row, Want::All) {
+        // On Postgres stamped as it is written, as natively: `now()` is when the transaction began, and a long one's
+        // row would look a minute old to a look while its commit is still to come.
+        let insert = match self.dbms {
+            Dbms::Postgres => "INSERT INTO _hc_commits(id, run, at) VALUES (?, ?, clock_timestamp())",
+            _ => "INSERT INTO _hc_commits(id, run) VALUES (?, ?)",
+        };
+        if let Err(e) = self.run(insert, &row, Want::All) {
             self.dead = Some(format!("提交之前要写的那一行没有写成（{}）", e.said));
             return None;
         }
@@ -1799,19 +1858,22 @@ impl Driver for Odbc {
     }
 
     fn unsettled(&mut self, harness: &str) -> Result<Vec<Value>, Fail> {
-        let Some((old, at)) = self.dbms.commit_times() else { return Ok(vec![]) };
+        let Some((old, older, at)) = self.dbms.commit_times() else { return Ok(vec![]) };
         // This environment's, and those from before environments had names (another's are its own to look at).
         let (mine, of) = ([super::mine(harness)], "(id LIKE ? OR id NOT LIKE '%.%')");
-        // ponytail: every row of a run without the harness's data at once; a system that writes faster than a
-        // statement can remove them a minute leaves them for the next look.
-        self.run(&format!("DELETE FROM _hc_commits WHERE run IS NULL AND at < {old} AND {of}"), &mine, Want::Run)?;
+        // The row of a run without the harness's data is its ticket alone: kept an hour, as long as such a run is
+        // asked after (`appdata::settle`), so that a run written down late (its record waits for the system's
+        // writer) still finds it, as natively. Only the runs with the harness's data are looked at.
+        // ponytail: every such row at once; a system that writes faster than a statement can remove them an hour
+        // leaves them for the next look.
+        self.run(&format!("DELETE FROM _hc_commits WHERE run IS NULL AND at < {older} AND {of}"), &mine, Want::Run)?;
         let (q, r, a) = (self.quote("id"), self.quote("run"), self.quote("at"));
         let (top, limit) = match self.dbms {
             Dbms::SqlServer => ("TOP 1000 ", ""),
             Dbms::Oracle => ("", " FETCH FIRST 1000 ROWS ONLY"),
             _ => ("", " LIMIT 1000"),
         };
-        let text = format!("SELECT {top}id AS {q}, run AS {r}, {at} AS {a} FROM _hc_commits WHERE at < {old} AND {of} ORDER BY at{limit}");
+        let text = format!("SELECT {top}id AS {q}, run AS {r}, {at} AS {a} FROM _hc_commits WHERE run IS NOT NULL AND at < {old} AND {of} ORDER BY at{limit}");
         let (rows, _) = self.run(&text, &mine, Want::All)?;
         Ok(rows
             .as_array()
@@ -1840,6 +1902,8 @@ impl Driver for Odbc {
 
     fn migrate(&mut self, text: &str) -> Result<(), Fail> {
         self.maybe = true;
+        // Refused before it is sent: none of it was done.
+        self.ran = Some(0);
         if self.dbms == Dbms::Postgres {
             if let Some(word) = super::postgres::refused(text) {
                 return Err(super::postgres::refusal(&word));
@@ -1849,7 +1913,11 @@ impl Driver for Odbc {
         if ["begin", "start", "commit", "rollback", "end", "use", "set", "save"].contains(&word.as_str()) {
             return Err(Fail::statement(format!("迁移不能自己开始、结束事务或者改连接的设置（{}）", word.to_ascii_uppercase())));
         }
-        self.simple(text).map_err(|e| Fail { said: e.said.trim_end_matches("。在 Postgres 上一条 sql 出错，这次运行的改动就全部撤回。").to_string(), ..e })
+        if !matches!(self.dbms, Dbms::Mysql | Dbms::Mariadb) {
+            self.ran = None;
+            return self.simple(text).map_err(|e| Fail { said: e.said.trim_end_matches("。在 Postgres 上一条 sql 出错，这次运行的改动就全部撤回。").to_string(), ..e });
+        }
+        self.one_by_one(text)
     }
 
     fn stop_at(&mut self, deadline: Option<Instant>) {
@@ -1948,6 +2016,16 @@ impl Driver for Odbc {
     /// Postgres and the servers made from it, and SQL Server: CockroachDB and YugabyteDB keep a changed table.
     fn transactional_ddl(&self) -> bool {
         matches!(self.kind, "SQL Server" | "Postgres" | "openGauss" | "GaussDB" | "KingbaseES")
+    }
+
+    /// Counted on MySQL's kinds only (`one_by_one`). Elsewhere a migration is one text the driver runs as it
+    /// will: on a kind that keeps a changed table and is not one of those (Oracle, CockroachDB), not known.
+    fn ran(&self) -> Option<usize> {
+        self.ran
+    }
+
+    fn again(&self) -> Result<Box<dyn Driver>, String> {
+        Odbc::open(&self.address.0, &self.address.1, Instant::now() + super::CONNECTING).map(|d| Box::new(d) as Box<dyn Driver>)
     }
 }
 

@@ -405,26 +405,28 @@ fn a_commit_is_said_kept_when_it_was_and_unknown_when_it_got_no_answer() {
         db.rollback();
         assert_eq!(connect(&kind.url).committed(&ticket), Some(false), "{}", kind.name);
         // The rows of commits a minute old are asked for in the shape `appdata::settle` reads: this environment's
-        // (`aaaaaaaa`), and those from before environments had names. Another's are left for it, however old, and
-        // only this one's rows without the harness's data are taken away.
-        let aged = match kind.name {
-            "SQL Server" => "DATEADD(minute, -2, SYSUTCDATETIME())",
-            "Oracle" => "SYS_EXTRACT_UTC(SYSTIMESTAMP) - INTERVAL '2' MINUTE",
-            "Postgres" => "now() - interval '2 minutes'",
-            _ => "CURRENT_TIMESTAMP - INTERVAL 2 MINUTE",
+        // (`aaaaaaaa`), and those from before environments had names. Another's are left for it, however old. A row
+        // without the harness's data is a ticket alone: not listed, kept an hour (a run written down late asks by
+        // it), and then only this one's are taken away.
+        let aged = |minutes: u32| match kind.name {
+            "SQL Server" => format!("DATEADD(minute, -{minutes}, SYSUTCDATETIME())"),
+            "Oracle" => format!("SYS_EXTRACT_UTC(SYSTIMESTAMP) - INTERVAL '{minutes}' MINUTE"),
+            "Postgres" => format!("now() - interval '{minutes} minutes'"),
+            _ => format!("CURRENT_TIMESTAMP - INTERVAL {minutes} MINUTE"),
         };
-        let ids = ["aaaaaaaa.", "aaaaaaaa.n", "bbbbbbbb.", "bbbbbbbb.n"].map(|e| format!("{e}{mark}"));
+        let ids = ["aaaaaaaa.", "aaaaaaaa.n", "bbbbbbbb.", "bbbbbbbb.n", "aaaaaaaa.h", "bbbbbbbb.h"].map(|e| format!("{e}{mark}"));
         let mut db = connect(&kind.url);
-        for (id, run) in ids.iter().zip(["'GET /ours'", "NULL", "'GET /theirs'", "NULL"]) {
-            db.batch(&format!("INSERT INTO _hc_commits(id, run, at) VALUES ('{id}', {run}, {aged})")).unwrap_or_else(|e| panic!("{}: {}", kind.name, e.said));
+        for (id, (run, minutes)) in ids.iter().zip([("'GET /ours'", 2), ("NULL", 2), ("'GET /theirs'", 2), ("NULL", 2), ("NULL", 120), ("NULL", 120)]) {
+            db.batch(&format!("INSERT INTO _hc_commits(id, run, at) VALUES ('{id}', {run}, {})", aged(minutes))).unwrap_or_else(|e| panic!("{}: {}", kind.name, e.said));
         }
         let old = connect(&kind.url).unsettled("aaaaaaaa").unwrap_or_else(|e| panic!("{}: {}", kind.name, e.said));
         assert!(old.iter().all(|r| r["id"].is_string() && r["at"].as_str().is_some_and(|a| a.ends_with(" UTC"))), "{}: {old:?}", kind.name);
         let listed: Vec<&str> = old.iter().filter_map(|r| r["id"].as_str()).collect();
-        assert!(listed.contains(&ids[0].as_str()) && listed.iter().all(|id| !id.starts_with("bbbbbbbb.")), "{}: {listed:?}", kind.name);
+        let mine = |id: &str| listed.contains(&id);
+        assert!(mine(&ids[0]) && !mine(&ids[1]) && !mine(&ids[4]) && listed.iter().all(|id| !id.starts_with("bbbbbbbb.")), "{}: {listed:?}", kind.name);
         let left = rows(&mut db, &format!("SELECT id FROM _hc_commits WHERE id LIKE '%.%{mark}' ORDER BY id"));
         let left: Vec<&str> = left.as_array().unwrap().iter().filter_map(|r| r["id"].as_str()).collect();
-        assert_eq!(left, [&ids[0], &ids[2], &ids[3]], "{}", kind.name);
+        assert_eq!(left, [&ids[0], &ids[1], &ids[2], &ids[5], &ids[3]], "{}", kind.name);
         db.batch(&format!("DELETE FROM _hc_commits WHERE id LIKE '%.%{mark}'")).unwrap();
     }
 }

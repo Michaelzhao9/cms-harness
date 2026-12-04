@@ -216,7 +216,9 @@ async fn a_look_that_asks_a_thousand_leaves_the_rows_of_the_rest() {
 /// transaction: asked there, the run is not known (and after the hour said so), not taken as kept.
 #[test]
 fn a_ticket_is_answered_on_its_own_timeline_only() {
-    let Some(kind) = kinds().into_iter().find(|k| k.name == "Postgres") else { return };
+    // Through ODBC a ticket names a row of its own in `_hc_commits`, written with the run, not a transaction's id: a
+    // standby made primary that never got the commit has no such row, and gives no other run the same one.
+    let Some(kind) = kinds().into_iter().find(|k| k.name == "Postgres" && !k.url.starts_with("odbc:")) else { return };
     let _one = ONE.blocking_lock();
     let mut db = owndb::connect(&kind.url, "site").unwrap();
     db.batch(kind.reset).unwrap();
@@ -312,8 +314,9 @@ fn a_refusal_for_want_of_rights_names_no_user() {
     root.batch("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
     root.batch("DROP USER IF EXISTS 'hczzuser'@'%'").unwrap();
     root.batch("CREATE USER 'hczzuser'@'%' IDENTIFIED BY 'hc-test-only'").unwrap();
-    root.batch("GRANT SELECT ON hc_test.t TO 'hczzuser'@'%'").unwrap();
-    let url = kind.url.replacen("root:", "hczzuser:", 1);
+    // On the database the address names (through ODBC too: `UID=root`).
+    root.batch("GRANT SELECT ON t TO 'hczzuser'@'%'").unwrap();
+    let url = kind.url.replacen("root:", "hczzuser:", 1).replacen("UID=root;", "UID=hczzuser;", 1);
     let said = match owndb::connect(&url, "site") {
         Err(e) => e,
         Ok(mut limited) => limited.run("INSERT INTO t VALUES (1)", &[], Want::Run).err().map(|e| e.said).unwrap_or_default(),
@@ -410,8 +413,10 @@ async fn a_migration_done_and_recorded_is_said_done_when_its_count_runs_out_of_t
         ok(&app, &builder(), "write_site_file", json!({ "path": "_server/migrations/002-c.sql", "content": "CREATE TABLE c(id INTEGER); DO SLEEP(5)", "note": "c" }));
         let a = app.clone();
         let publish = tokio::task::spawn_blocking(move || err(&a, &builder(), "publish", json!({ "note": "c" })));
-        // The other session holds `c` once it is there: the count after the migration waits for it.
+        // The other session holds `c` once it is there: the count after the migration waits for it. Without a time
+        // limit of its own (through ODBC the one it was opened with holds until another is set).
         let mut holder = owndb::connect(&kind.url, "site").unwrap();
+        holder.stop_at(None);
         let looking = Instant::now();
         while holder.run("SELECT 1 AS one FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'c'", &[], Want::All).unwrap().0.as_array().is_none_or(|r| r.is_empty()) {
             assert!(looking.elapsed() < Duration::from_secs(60), "{}: c never made", kind.name);
