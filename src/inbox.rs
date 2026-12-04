@@ -28,6 +28,9 @@ use std::collections::HashSet;
 pub const KEY: &str = "inboxes";
 /// Most fields of one form kept.
 const MAX_FIELDS: usize = 50;
+/// Most pages of one form the lens records (`pages`): one on more (a form in the layout of every page) is marked
+/// `more`, and kept answered until recognizing finds it on none.
+const MAX_PAGES: usize = 20;
 /// The columns every table has besides the form's own.
 const SENT: &str = "提交时间";
 const PAGE: &str = "页面";
@@ -205,7 +208,9 @@ pub fn plan(conn: &Connection, system: &str, end: &str, forms: &Value, lens: &Va
         fields.extend(columns.iter().map(|c| json!({ "column": c.1, "label": c.2, "kind": c.3 })));
         let list: Vec<&str> = ["sent_at"].into_iter().chain(columns.iter().take(4).map(|c| c.1.as_str())).collect();
         shown.push(json!({ "table": table, "title": name, "order": "id desc", "list": list, "fields": fields }));
-        out.entries.push(json!({ "form": action, "table": table, "name": name, "fields": fields, "pages": f["on"] }));
+        let mut entry = json!({ "form": action, "table": table, "name": name, "fields": fields });
+        paged(&mut entry, &f["on"]);
+        out.entries.push(entry);
     }
     if !out.entries.is_empty() {
         let pretty = |v: Vec<Value>| serde_json::to_string_pretty(&v).map(|t| t + "\n").map_err(|e| e.to_string());
@@ -262,7 +267,9 @@ export default function (req) {
   FIELDS.forEach(([name], i) => {
     if (values[i] !== null) kept[name] = values[i];
   });
-  if (bytes(JSON.stringify(kept)) > MAX_BYTES) return refused(req, 400, "long");
+  // A character is at least a byte: past the size in characters, it is past it in bytes, and not counted.
+  const text = JSON.stringify(kept);
+  if (text.length > MAX_BYTES || bytes(text) > MAX_BYTES) return refused(req, 400, "long");
   sql.run("DELETE FROM {SENDERS} WHERE at <= datetime('now', '-1 hour')");
   if (sql.one("SELECT count(*) AS n FROM {SENDERS} WHERE sent_by = ?", [req.ip]).n >= PER_HOUR) return refused(req, 429, "often");
   let back = String(req.headers.referer || "").replace(/^[a-z][a-z0-9+.-]*:\/\/[^\/]*/i, "").split("#")[0];
@@ -278,7 +285,17 @@ export default function (req) {
 pub fn found_on(lens: &mut Value, forms: &Value) {
     for h in lens[KEY].as_array_mut().into_iter().flatten() {
         let on = forms.as_array().into_iter().flatten().find(|f| f["action"] == h["form"]).map_or(json!([]), |f| f["on"].clone());
-        h["pages"] = on;
+        paged(h, &on);
+    }
+}
+
+/// Entry `h` of the lens given the pages its form is on (`on`): at most `MAX_PAGES`, and `more` when there are more.
+fn paged(h: &mut Value, on: &Value) {
+    let on = on.as_array().cloned().unwrap_or_default();
+    h["pages"] = json!(on.iter().take(MAX_PAGES).collect::<Vec<_>>());
+    match on.len() > MAX_PAGES {
+        true => h["more"] = json!(true),
+        false => drop(h.as_object_mut().and_then(|o| o.remove("more"))),
     }
 }
 
@@ -294,13 +311,18 @@ pub fn open(conn: &Connection, mut routes: Vec<crate::appdata::Route>) -> Vec<cr
     let lens: Value = crate::site::file(conn, Mode::Live, crate::recognize::LENS).ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
     routes.retain(|r| match lens[KEY].as_array().into_iter().flatten().find(|h| h["table"] == r.func.as_str() && h["form"] == format!("{} {}", r.method, r.path)) {
         None => true,
-        Some(h) => h["pages"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|page| sends(conn, page, &r.path)),
+        // ponytail: a form on more pages than are recorded stays answered until recognizing finds it on none.
+        Some(h) => h["more"] == true || h["pages"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|page| sends(conn, page, &r.path)),
     });
     routes
 }
 
-/// Whether published page `page` has a form that POSTs to `to` (an action of nothing is the page itself).
+/// Whether published page `page`, served to visitors (not held back), has a form that POSTs to `to` (an action of
+/// nothing is the page itself), read as recognizing reads an address (`recognize::site_path`).
 fn sends(conn: &Connection, page: &str, to: &str) -> bool {
+    if crate::site::held_back(conn, Mode::Live, page) {
+        return false;
+    }
     let Ok(Some(html)) = crate::site::file(conn, Mode::Live, page) else { return false };
     crate::canvas::tags(&html).iter().filter(|t| t.name == "form").any(|t| {
         let attrs = crate::canvas::attrs(&html, t);

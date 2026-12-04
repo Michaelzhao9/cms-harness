@@ -1219,6 +1219,8 @@ async fn a_site_s_form_takes_what_a_visitor_s_own_submission_takes() {
     assert!(s == axum::http::StatusCode::BAD_REQUEST && page.contains("提交的内容太长了。"), "{s} {page}");
     let (s, page) = sent(&app, ip(1), "en-US,en", &format!("name=a&message={}", "字".repeat(22 * 1024))).await;
     assert!(s == axum::http::StatusCode::BAD_REQUEST && page.contains("The submission is too long."), "counted in bytes: {s} {page}");
+    let (s, page) = sent(&app, ip(1), "zh-CN", &format!("name={}", "x".repeat(5 << 20))).await;
+    assert!(s == axum::http::StatusCode::BAD_REQUEST && page.contains("提交的内容太长了。"), "5 MiB, refused in its time: {s} {}", &page[..page.len().min(300)]);
     // Nothing a visitor fills in: a hidden field's value is not something sent.
     for empty in ["", "name=&message=", "lang=zh&name=+++&message=%0A"] {
         let (s, page) = sent(&app, ip(2), "zh-CN", empty).await;
@@ -1322,4 +1324,31 @@ fn a_back_end_that_cannot_be_drafted_is_said_on_its_form() {
         assert!(f["stores_into"].is_null() && f["not_stored"].is_null(), "{f:#}");
     }
     assert!(!ok(&app, &builder(), "list_pending", json!({})).to_string().contains("inbox_"), "nothing of a back end drafted");
+}
+
+/// A form is read where the door is kept open as recognizing reads it, however its address is written on the
+/// page; one in the layout of many pages is recorded on a few of them, marked so, and kept open.
+#[tokio::test]
+async fn a_form_written_any_way_keeps_its_address_open() {
+    let page = |body: &str| format!("<!DOCTYPE html><html><head><title>T</title></head><body>{body}</body></html>");
+    for (at, form) in [
+        ("contact.html", "<FORM METHOD=POST ACTION=send.php><INPUT NAME=name></FORM>"),
+        ("contact.html", "<form method=\"post\" action=\"/send.php\"><input name=\"name\"></form>"),
+        ("contact.html", "<form method=\"post\" action=\"./send.php\"><input name=\"name\"></form>"),
+        ("contact.html", "<form method=\"post\" action=\"send.php?x=1#top\"><input name=\"name\"></form>"),
+        ("sub/contact.html", "<form method=\"post\" action=\"../send.php\"><input name=\"name\"></form>"),
+    ] {
+        let app = app();
+        wrap(&app, &[("index.html".to_string(), page("<p>Home</p>").into_bytes()), (at.to_string(), page(form).into_bytes())], false);
+        publish_all(&app);
+        assert_eq!(sent(&app, [203, 0, 113, 1], "zh-CN", "name=a").await.0, axum::http::StatusCode::SEE_OTHER, "{at}: {form}");
+    }
+    let app = app();
+    let files: Vec<(String, Vec<u8>)> = (0..30).map(|i| (format!("p{i}.html"), page(&format!("<h1>Page {i}</h1><form method=\"post\" action=\"/send.php\"><input name=\"name\"></form>")).into_bytes())).collect();
+    wrap(&app, &files, false);
+    publish_all(&app);
+    let l = lens(&app);
+    let h = &l["inboxes"][0];
+    assert_eq!((h["pages"].as_array().map(Vec::len), &h["more"]), (Some(20), &json!(true)), "{h:#}");
+    assert_eq!(sent(&app, [203, 0, 113, 2], "zh-CN", "name=a").await.0, axum::http::StatusCode::SEE_OTHER);
 }
