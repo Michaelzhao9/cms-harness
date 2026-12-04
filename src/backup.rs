@@ -543,6 +543,22 @@ pub fn unpack(bytes: &[u8], data_dir: &Path, only: Option<&str>) -> Result<Unpac
         }
         Ok(())
     })();
+    // Rows that name bytes beside the database, restored where binaries go into rows: no release before the first
+    // that reads them may run here from now on (`blobs::FIRST_READER`), made so before any database is put in.
+    let checked = checked.and_then(|()| {
+        if crate::blobs::on_disk(data_dir) {
+            return Ok(());
+        }
+        for (sys, _, db) in &unpacked.systems {
+            let conn = Connection::open(db).map_err(|e| format!("备份里的数据库打不开：{e}"))?;
+            if !crate::blobs::namers(&conn)?.is_empty() {
+                crate::upgrade::raise_floor(data_dir, crate::blobs::FIRST_READER)?;
+                eprintln!("restore: system {sys}'s files are kept beside its database; this environment can no longer go back below {}", crate::blobs::FIRST_READER);
+                break;
+            }
+        }
+        Ok(())
+    });
     if let Err(e) = checked {
         unpacked.remove();
         return Err(e);

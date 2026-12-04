@@ -2288,3 +2288,4 @@ AI 助理	AI assistant
 顶边对齐	Tops
 上下居中	Centred up and down
 底边对齐	Bottoms
+备份里的文件存在磁盘上时（图片、视频等不在数据库里），恢复以后这台服务器不能再退回 0.6.2 之前的版本。	When the backup keeps its files on the disk (pictures and videos not in the database), this server cannot go back to a release before 0.6.2 once it is restored.

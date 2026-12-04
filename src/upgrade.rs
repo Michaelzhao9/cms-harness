@@ -377,14 +377,19 @@ pub fn at_start(data: &Path, serving: bool) -> Result<bool, String> {
 }
 
 /// Nothing older than `version` may run on this data folder again: what it holds was changed in a way older
-/// versions cannot read (`store::convert_old`). The floor only rises; a folder with no state yet starts one with
-/// `version` as the current one, as `switch` does.
+/// versions cannot read (`store::convert_old`, a restore of files kept beside the database). The floor only rises;
+/// a folder with no state yet starts one with the version running now as the current one, as `switch` does.
 pub fn raise_floor(data: &Path, version: &str) -> Result<(), String> {
+    raise(data, version, &me())
+}
+
+/// `raise_floor`, where a folder with no state yet starts one with `current` as the current version.
+fn raise(data: &Path, version: &str, current: &str) -> Result<(), String> {
     let had = State::load(data)?;
     let mut state = had.clone().unwrap_or_default();
     if state.current.is_empty() {
-        state.current = version.to_string();
-        state.confirmed.push(version.to_string());
+        state.current = current.to_string();
+        state.confirmed.push(current.to_string());
     }
     if !below(version, &state.floor) {
         state.floor = Some(version.to_string());
@@ -401,7 +406,7 @@ pub fn raise_floor(data: &Path, version: &str) -> Result<(), String> {
 pub fn made(data: &Path, version: &str) -> Result<(), String> {
     match State::load(data)? {
         Some(_) => Ok(()),
-        None => raise_floor(data, version),
+        None => raise(data, version, version),
     }
 }
 

@@ -915,3 +915,34 @@ async fn a_file_no_browser_asks_for_is_held_back_whatever_its_kind_or_case() {
     }
     assert!(out["unreached"].as_array().unwrap().iter().all(|u| u["public"] == false && u["why"].is_string()), "{held}");
 }
+
+/// An archive whose rows name bytes beside the database, restored where binaries go into rows: the floor rises to
+/// the first release that reads them before any database is put in, so no older release can meet those rows. One
+/// whose rows name none leaves the floor as it is.
+#[test]
+fn a_restore_of_files_kept_beside_the_database_keeps_releases_that_cannot_read_them_out() {
+    let archive = |app: &Shared, png: Option<&[u8]>| {
+        cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+        ok(app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<h1>x</h1>", "note": "x" }));
+        if let Some(png) = png {
+            ok(app, &builder(), "write_site_file", json!({ "path": "a.png", "content": base64::engine::general_purpose::STANDARD.encode(png), "note": "x" }));
+        }
+        publish_all(app);
+        let mut out = std::io::Cursor::new(Vec::new());
+        cms_harness::backup::export(&app.ledger().conn(), &app.site().conn(), &app.data_dir, &mut out).unwrap();
+        out.into_inner()
+    };
+    let png = picture(4000, 61);
+    let from_open = archive(&open_app(), Some(&png));
+    let closed = pooled_app();
+    assert!(!cms_harness::blobs::on_disk(&closed.data_dir));
+    cms_harness::backup::restore_live(&closed, &from_open).unwrap();
+    assert!(cms_harness::blobs::on_disk(&closed.data_dir), "the floor rose");
+    let sys = closed.site();
+    assert_eq!(cms_harness::site::bytes(&sys.conn(), &sys.site_files(), cms_harness::site::Mode::Live, "a.png").unwrap().unwrap(), png);
+
+    let from_closed = archive(&pooled_app(), None);
+    let other = pooled_app();
+    cms_harness::backup::restore_live(&other, &from_closed).unwrap();
+    assert!(!cms_harness::blobs::on_disk(&other.data_dir), "nothing to read by reference: the floor stays");
+}
