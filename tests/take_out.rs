@@ -1860,6 +1860,8 @@ const KIT: &[(&str, &str)] = &[
     ("_fn/kit_types.js", "export default () => {\n  sql.run('DELETE FROM kit_t');\n  for (const v of [5, -0, 2 ** 53, 2 ** 53 + 2, 1e21, 1e300, 0.5, NaN, Infinity, true]) sql.run('INSERT INTO kit_t(v) VALUES (?)', [v]);\n  return [sql('SELECT v, typeof(v) AS t FROM kit_t ORDER BY id'), sql.one(\"SELECT 'a' || ? AS c, json_object('n', ?) AS j, typeof(? + 0) AS p, ? / 2 AS h, typeof(?) AS big, typeof(?) AS low, typeof(?) AS top\", [5, 5, 7, 5, 2 ** 63, -(2 ** 63), 2 ** 63 - 1024])];\n};"),
     ("_fn/kit_rollback.js", "export default () => {\n  sql.run(\"INSERT OR IGNORE INTO kit_u(v) VALUES ('a')\");\n  const said = [];\n  try { sql.run(\"INSERT OR ROLLBACK INTO kit_u(v) VALUES ('a')\"); } catch { said.push('refused'); }\n  try { sql.run(\"INSERT INTO kit_u(v) VALUES ('after')\"); } catch { said.push('then refused'); }\n  return said;\n};"),
     ("_fn/kit_rows.js", "export default () => sql('SELECT v FROM kit_u ORDER BY id').map((r) => r.v)"),
+    // What a run's context holds: the harness's globals, name for name, and the four of them JavaScript has not.
+    ("_fn/kit_globals.js", "export default async () => {\n  const ticked = await new Promise((r) => queueMicrotask(() => r('micro')));\n  const failed = (f) => { try { f(); return false; } catch { return true; } };\n  return {\n    names: Object.getOwnPropertyNames(globalThis).sort(),\n    atomics: Object.getOwnPropertyNames(Atomics).sort(),\n    ticked,\n    performance: [Object.getOwnPropertyNames(performance).sort(), typeof performance.now(), typeof performance.timeOrigin],\n    b64: [atob('aGk='), atob('aGk'), atob(' aG k= '), btoa('hi'), btoa(1), atob(null).length, atob('AAEC/w==').split('').map((c) => c.charCodeAt(0))],\n    refused: [failed(() => atob('a b=')), failed(() => atob('*')), failed(() => btoa('中')), failed(() => atob()), failed(() => queueMicrotask(1))],\n    hidden: ['atob', 'btoa', 'performance', 'queueMicrotask'].map((k) => Object.getOwnPropertyDescriptor(globalThis, k).enumerable),\n  };\n};"),
     ("_server/_fn/kit_route.js", "export default (req) => ({ what: req.params.what, path: req.path })"),
     ("_server/_fn/inquiry.js", "export default (req) => {\n  const b = req.body ?? {};\n  const missing = ['name', 'email', 'message'].filter((k) => !String(b[k] ?? '').trim());\n  if (missing.length) return reply(400, { error: '请填好：' + missing.join('、') });\n  sql.run('INSERT INTO kit_log(what, n) VALUES (?, ?)', ['inquiry: ' + b.name, String(b.message).length]);\n  return reply(303, null, { headers: { Location: '/contact.html?sent=1' } });\n};"),
 ];
@@ -2058,6 +2060,7 @@ async fn leaving_loses_nothing_on_the_sample_sites() {
             get("/_fn/kit_rollback".into()),
             get("/_fn/kit_rollback".into()),
             get("/_fn/kit_rows".into()),
+            get("/_fn/kit_globals".into()),
         ]);
         // The content API, for each list recognized and for the collection the kit made: after the functions, as
         // its writes go to the harness alone.
@@ -2097,6 +2100,10 @@ async fn leaving_loses_nothing_on_the_sample_sites() {
         for ((method, path, headers, body), h) in asks.iter().zip(&harness) {
             let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
             let n = exchange_with(server.port, method, path, &headers, body);
+            if path == "/_fn/kit_globals" {
+                unsaid.extend(globals_differ(h, &n, &readme));
+                continue;
+            }
             let Some(what) = differs(method, h, &n) else { continue };
             // What the take-out's README says is answered otherwise here, answered as it says: counted, not a
             // difference found.
@@ -2135,6 +2142,35 @@ async fn leaving_loses_nothing_on_the_sample_sites() {
     for ((_, words), seen) in SAID_DIFFERENT.iter().zip(seen_said) {
         assert!(seen, "no request answered differently as README.md says it is, any more: take out of the test and the README \"{words}\"");
     }
+}
+
+/// The globals of a run in the harness and in the Node back end (`/_fn/kit_globals`), name for name: only those the
+/// README names may differ. The harness's own: its engine's `InternalError` and the `__` names it runs a function
+/// with; newer JavaScript an older Node has not; Node's two timers.
+const HARNESS_ONLY: &[&str] = &["InternalError", "__call", "__host", "__isReply", "__log", "__run", "Atomics.pause", "AsyncDisposableStack", "DisposableStack", "Float16Array", "SuppressedError"];
+const NODE_ONLY: &[&str] = &["setTimeout", "clearTimeout"];
+fn globals_differ(h: &Answer, n: &Answer, readme: &str) -> Vec<String> {
+    let listed = |a: &Answer| serde_json::from_slice::<Value>(&a.2).ok().filter(|v| v["names"].is_array() && v["atomics"].is_array());
+    let (Some(mut h), Some(mut n)) = (listed(h), listed(n)) else {
+        return vec![format!("GET /_fn/kit_globals: {} {} / {} {}", h.0, String::from_utf8_lossy(&h.2), n.0, String::from_utf8_lossy(&n.2))];
+    };
+    let names = |v: &mut Value| -> Vec<String> {
+        let mut all: Vec<String> = v["names"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+        all.extend(v["atomics"].as_array().unwrap().iter().map(|x| format!("Atomics.{}", x.as_str().unwrap())));
+        v.as_object_mut().unwrap().retain(|k, _| k != "names" && k != "atomics");
+        all
+    };
+    let (hn, nn) = (names(&mut h), names(&mut n));
+    let mut out: Vec<String> = hn.iter().filter(|x| !nn.contains(x) && !HARNESS_ONLY.contains(&x.as_str())).map(|x| format!("GET /_fn/kit_globals: only the harness has {x}")).collect();
+    out.extend(nn.iter().filter(|x| !hn.contains(x) && !NODE_ONLY.contains(&x.as_str())).map(|x| format!("GET /_fn/kit_globals: only Node has {x}")));
+    for x in HARNESS_ONLY.iter().chain(NODE_ONLY) {
+        let said = if x.starts_with("__") { "`__`".to_string() } else { format!("`{x}`") };
+        assert!(readme.contains(&said), "README.md does not say that {x} differs: {said}");
+    }
+    if h != n {
+        out.push(format!("GET /_fn/kit_globals: {h} / {n}"));
+    }
+    out
 }
 
 /// What `standalone/server.mjs` answers otherwise than the harness on purpose: the requests each covers (method,

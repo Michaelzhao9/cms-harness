@@ -21,7 +21,7 @@
 //   gives an answer that cannot be sent (checked as the harness checks it), or runs past its time. Runs go one at a
 //   time, in the order they came, to a process of their own (4 more are kept ready). Each has a context of its own
 //   there (`vm`), as in the harness: its own globals and built-ins, its own copy of the function file and of what it
-//   imports, and only JavaScript's own globals and the host API, not Node's.
+//   imports, and the harness's globals, name for name (`prelude`; README.md names the few that differ), not Node's.
 //
 // Its guards, at the top of the file: what `back-end/_server/server.json` says, else the harness's own defaults.
 // - `TIME_MS` (a route's `time_ms` for its function): a run still going then is undone and answered 500. One that
@@ -388,8 +388,18 @@ const dbApi = Object.freeze({
 // run's context, so it refers to nothing of this file: `host` answers its calls with text and `bytes` gives the
 // request's bytes, the only ways out. Nothing of this process (an object, an error, a function) reaches a run's
 // script, or a run could leave something on it for the next run, as the harness never lets one.
-function prelude(host, bytes) {
+function prelude(host, bytes, clock, origin) {
   'use strict';
+  // A run's globals are the harness's, name for name (a test holds the two lists together): what Node's context has
+  // beside them is taken away (`Intl`, `WebAssembly`, and `Atomics.waitAsync`, by which a promise of one run could
+  // settle in the next run's time), and the harness's that JavaScript has not are made below.
+  const HARNESS = new Set(('AggregateError Array ArrayBuffer AsyncDisposableStack Atomics BigInt BigInt64Array BigUint64Array Boolean DataView Date DisposableStack Error '
+    + 'EvalError FinalizationRegistry Float16Array Float32Array Float64Array Function Infinity Int16Array Int32Array Int8Array InternalError Iterator JSON Map Math NaN Number '
+    + 'Object Promise Proxy RangeError ReferenceError Reflect RegExp Set SharedArrayBuffer String SuppressedError Symbol SyntaxError TypeError URIError Uint16Array '
+    + 'Uint32Array Uint8Array Uint8ClampedArray WeakMap WeakRef WeakSet console decodeURI decodeURIComponent encodeURI encodeURIComponent escape eval globalThis isFinite '
+    + 'isNaN parseFloat parseInt undefined unescape').split(' '));
+  for (const name of Object.getOwnPropertyNames(globalThis)) if (!HARNESS.has(name)) delete globalThis[name];
+  delete Atomics.waitAsync;
   const call = (op, ...args) => {
     const r = JSON.parse(host(op, JSON.stringify(args)));
     if ('error' in r) throw new Error(r.error);
@@ -436,6 +446,41 @@ function prelude(host, bytes) {
     setTimeout: (fn, ms, ...args) => { const id = call('timer', Number(ms) || 0); timers.set(id, () => fn(...args)); return id; },
     clearTimeout: (id) => { timers.delete(id); },
   });
+  // The harness's four that JavaScript has not, as it has them (only `performance` enumerable).
+  const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const notBase64 = () => new Error('atob 收到的不是 base64，btoa 只收每个字符都在 U+00FF 以内的文字。');
+  const four = {
+    btoa: (s) => {
+      s = String(s);
+      let out = '';
+      for (let i = 0; i < s.length; i += 3) {
+        const a = s.charCodeAt(i), b = s.charCodeAt(i + 1), c = s.charCodeAt(i + 2);
+        if (a > 255 || b > 255 || c > 255) throw notBase64();
+        const n = (a << 16) | ((b || 0) << 8) | (c || 0);
+        out += B64[n >> 18] + B64[(n >> 12) & 63] + (i + 1 < s.length ? B64[(n >> 6) & 63] : '=') + (i + 2 < s.length ? B64[n & 63] : '=');
+      }
+      return out;
+    },
+    // As the web's (forgiving-base64): spaces dropped, the `=` at the end optional.
+    atob: (s) => {
+      s = String(s).replace(/[\t\n\f\r ]/g, '');
+      if (s.length % 4 === 0) s = s.replace(/={1,2}$/, '');
+      if (s.length % 4 === 1 || /[^A-Za-z0-9+/]/.test(s)) throw notBase64();
+      let out = '', n = 0, bits = 0;
+      for (const ch of s) {
+        n = (n << 6) | B64.indexOf(ch);
+        bits += 6;
+        if (bits >= 8) out += String.fromCharCode((n >> (bits -= 8)) & 255);
+      }
+      return out;
+    },
+    queueMicrotask: (fn) => {
+      if (typeof fn !== 'function') throw new TypeError('not a function');
+      Promise.resolve().then(() => fn());
+    },
+    performance: { now: () => clock(), timeOrigin: origin },
+  };
+  for (const [name, value] of Object.entries(four)) Object.defineProperty(globalThis, name, { value, writable: true, configurable: true, enumerable: name === 'performance' });
   return {
     fire(id) {
       const f = timers.get(id);
@@ -795,7 +840,7 @@ async function serve() {
   // The next run's context, made while nothing runs.
   const fresh = () => {
     const run = { timers: new Set(), timed: 0, bytes: null, ctx: vm.createContext(vm.constants.DONT_CONTEXTIFY) };
-    run.api = PRELUDE.runInContext(run.ctx)(hostFor(run), () => run.bytes);
+    run.api = PRELUDE.runInContext(run.ctx)(hostFor(run), () => run.bytes, () => performance.now(), performance.timeOrigin);
     return run;
   };
   let next = fresh(), busy = false;
