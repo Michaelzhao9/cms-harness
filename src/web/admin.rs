@@ -830,7 +830,7 @@ fn publish_page(app: &Office, user: &AdminUser, checked: Option<&[String]>, note
             "did": migration.map(|c| &c.did), "loses": migration.is_some_and(|c| !c.lost.is_empty()),
             "crumb": crumb, "pairs": pairs, "summary": summary, "actor": p["actor"], "note": p["note"], "can": can,
             "checked": can && checked.as_ref().is_none_or(|c| c.contains(name)), "need": missing_scopes(&actor, &target),
-            "entry": entry, "href": super::chat::place(&target), "picture": picture, "discard": discard,
+            "entry": entry, "href": super::chat::place(&target), "picture": picture, "discard": discard, "held_back": p["held_back"] == true,
         }));
         if can {
             publishable.push(target);

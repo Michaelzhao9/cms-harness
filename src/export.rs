@@ -566,9 +566,14 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     // Files no page reaches, which the site never handed to anyone (they often hold a password): beside `site/`,
     // never in it, so putting `site/` on a host cannot publish them.
     // Bound first: the writer the list was read with must be let go before the loop asks for it again.
-    let held_files = crate::site::held_back_files(&live.conn(), &live.site_files(), crate::site::Mode::Live)?;
-    for (path, bytes) in held_files {
-        write(&under(&dir.join("held-back"), &path)?, &bytes)?;
+    let held_files = crate::site::held_back_files(&live.conn(), crate::site::Mode::Live)?;
+    for (path, stored) in held_files {
+        // One kept beside the database is copied a piece at a time, as `site/` is (`put`), never read whole.
+        let got = match stored {
+            crate::site::Stored::Blob(b) => Got::File(crate::site::blob_path(&live.site_files(), &b.blob), b.size),
+            text => Got::Bytes(text.bytes(&path, &live.site_files())?),
+        };
+        put(&under(&dir.join("held-back"), &path)?, &got)?;
         // Nothing of it goes into a document either: what reads the front end below reads the copy without it.
         live.conn().execute("DELETE FROM site_files WHERE path = ?1", [&path]).map_err(|e| format!("准备数据库的副本失败：{e}"))?;
     }

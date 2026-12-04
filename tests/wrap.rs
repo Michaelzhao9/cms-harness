@@ -224,7 +224,11 @@ async fn files_no_page_reaches_are_kept_but_held_back_until_made_public() {
     publish_all(&app);
 
     // A take-out hands them back all the same.
-    let kept = cms_harness::site::held_back_files(&app.site().conn(), &app.site().site_files(), cms_harness::site::Mode::Live).unwrap();
+    let kept: Vec<(String, Vec<u8>)> = cms_harness::site::held_back_files(&app.site().conn(), cms_harness::site::Mode::Live)
+        .unwrap()
+        .into_iter()
+        .map(|(p, s)| (p.clone(), s.bytes(&p, &app.site().site_files()).unwrap()))
+        .collect();
     assert!(kept.iter().any(|(p, b)| p == "studio/config.json" && b.as_slice() == b"{\"db_password\": \"x\"}"), "{kept:?}");
     assert!(!kept.iter().any(|(p, _)| p == "studio/app.js"));
     let dir = common::scratch::root().join(format!("hc-wrap-held-{}", std::process::id()));

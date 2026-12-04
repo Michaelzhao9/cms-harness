@@ -586,14 +586,15 @@ pub fn held_back(conn: &Connection, mode: Mode, path: &str) -> bool {
     held_list(conn, mode).is_none_or(|l| l.contains(path))
 }
 
-/// The files held back from visitors (`held_list`) as `mode` sees them, each with its bytes (`bytes`): for a
-/// take-out, which hands back every file that came in, these too. `files` is the system's `site-files` folder.
-pub fn held_back_files(conn: &Connection, files: &std::path::Path, mode: Mode) -> Result<Vec<(String, Vec<u8>)>, String> {
+/// The files held back from visitors (`held_list`) as `mode` sees them, each as it is stored (`stored`), its bytes
+/// not read: for a take-out, which hands back every file that came in, these too, and copies one kept beside the
+/// database a piece at a time.
+pub fn held_back_files(conn: &Connection, mode: Mode) -> Result<Vec<(String, Stored)>, String> {
     let list = held_list(conn, mode).ok_or("读不出哪些站点文件不给访客（held_back）：没有拿出去。")?;
     let mut out = vec![];
     for path in list {
-        let Some(bytes) = bytes(conn, files, mode, &path)? else { continue };
-        out.push((path, bytes));
+        let Some(stored) = stored(conn, mode, &path)? else { continue };
+        out.push((path, stored));
     }
     Ok(out)
 }

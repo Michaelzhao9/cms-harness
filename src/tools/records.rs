@@ -605,9 +605,20 @@ pub(super) fn pending_view(conn: &Connection, actor: &Actor, page: Page) -> Resu
     lines.extend(batches.into_iter().map(Err));
     let total = lines.len();
     let mut out: Vec<Value> = vec![];
+    // A site file held back from visitors, as it will be once the drafts are published (`site::held_list`), says so.
+    let held = crate::site::held_list(conn, crate::site::Mode::Preview);
     for line in lines.drain(page.range(total)) {
         match line {
-            Ok(t) => out.extend(changes::pending_one(conn, t)?.map(|p| json!(p))),
+            Ok(t) => {
+                let file = if let Target::File(p) = &t { Some(held.as_ref().is_none_or(|h| h.contains(p))) } else { None };
+                out.extend(changes::pending_one(conn, t)?.map(|p| {
+                    let mut p = json!(p);
+                    if let Some(held_back) = file {
+                        p["held_back"] = json!(held_back);
+                    }
+                    p
+                }))
+            }
             Err(c) => {
                 let records = &counts[&c];
                 let mut b = json!({ "target": format!("records:{c}"), "kind": "records", "title": format!("集合“{c}”的 {} 条记录", records.len()), "count": records.len(), "created": 0, "changed": 0, "deleted": 0, "fields": [], "note": "" });

@@ -1514,3 +1514,41 @@ async fn a_held_back_binary_beside_the_database_is_sent_by_no_door_until_its_un_
     assert_eq!((code, part.as_slice()), (StatusCode::PARTIAL_CONTENT, &db[..10]));
     assert_eq!(get_with(&app, &format!("{base}/data.db"), Some(&s.0)).await.0, StatusCode::OK, "and the preview sends it");
 }
+
+/// A take-out copies a held-back file kept beside the database to `held-back/` as it copies the rest, a piece at a
+/// time: the program's peak memory, read from the process itself when it ends (not timed), stays far below the
+/// file's size; the copy is whole, and nothing of it is in `site/`, nor in what the program exports.
+#[test]
+fn the_program_takes_out_a_big_held_back_file_without_holding_it_in_memory() {
+    let data = std::env::temp_dir().join(format!("hc-take-out-held-{:016x}", rand::random::<u64>()));
+    let program = env!("CARGO_BIN_EXE_cms-harness");
+    let made = std::process::Command::new(program).args(["admin", "a@localhost"]).env("HC_DATA", &data).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let mut dump = vec![7u8; 128 << 20];
+    dump[..8].copy_from_slice(&rand::random::<u64>().to_le_bytes());
+    let hash = BlobHash::of(&dump);
+    let at = cms_harness::site::blob_path(&cms_harness::site::files_dir(&data, "site"), &hash);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::fs::write(&at, &dump).unwrap();
+    let db = cms_harness::db::Connection::open(data.join("systems/site/data.db")).unwrap();
+    db.execute("INSERT INTO site_files(path, published) VALUES ('data.db', ?1)", [json!({ "blob": hash, "size": dump.len() }).to_string()]).unwrap();
+    db.execute("INSERT OR REPLACE INTO options(key, published) VALUES (?1, ?2)", [cms_harness::site::HOLDS, &json!({ "data.db": { "id": 1 } }).to_string()]).unwrap();
+    drop(db);
+    let out = data.join("out");
+    #[allow(clippy::zombie_processes)] // reaped by `wait4` below, which gives its figures
+    let child = std::process::Command::new(program).args(["take-out", "site"]).arg(&out).env("HC_DATA", &data).stdout(std::process::Stdio::null()).spawn().unwrap();
+    let (mut status, mut usage) = (0, unsafe { std::mem::zeroed::<libc::rusage>() });
+    assert_eq!(unsafe { libc::wait4(child.id() as i32, &mut status, 0, &mut usage) }, child.id() as i32);
+    let peak = if cfg!(target_os = "macos") { usage.ru_maxrss as u64 } else { usage.ru_maxrss as u64 * 1024 };
+    println!("take-out of a {} MB held-back file: peak memory {} MB", dump.len() >> 20, peak >> 20);
+    let (copy, inside) = (std::fs::read(out.join("held-back/data.db")).ok(), out.join("site/data.db").exists());
+    // An export, which copies what visitors get a piece at a time too, has nothing of it.
+    let exported = data.join("exported");
+    let export = std::process::Command::new(program).arg("export").arg(&exported).env("HC_DATA", &data).output().unwrap();
+    let leaked: Vec<PathBuf> = walk(&exported).into_iter().filter(|p| p.ends_with("data.db")).collect();
+    let _ = std::fs::remove_dir_all(&data);
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "{status}");
+    assert!(copy.as_deref() == Some(dump.as_slice()) && !inside, "whole in held-back/, not in site/");
+    assert!(export.status.success() && leaked.is_empty(), "the export has none of it: {leaked:?} {}", String::from_utf8_lossy(&export.stderr));
+    assert!(peak < 80 << 20, "peak memory {} MB for a {} MB file", peak >> 20, dump.len() >> 20);
+}

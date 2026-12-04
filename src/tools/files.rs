@@ -297,14 +297,17 @@ pub(super) fn list_site_files(conn: &Connection, actor: &Actor, page: Page) -> R
     }
     let total = paths.len();
     let mut out = vec![];
+    // Which are held back from visitors, as they will be once the drafts are published (`site::held_list`).
+    let held = crate::site::held_list(conn, crate::site::Mode::Preview);
     // Only the files of the page are read.
     for path in paths.drain(page.range(total)) {
         let Some((status, content)) = site_file(conn, &path)? else { continue };
+        let held_back = held.as_ref().is_none_or(|h| h.contains(&path));
         match content {
             crate::site::Stored::Text(text) if !crate::site::is_binary(&path) => {
-                out.push(json!({ "path": path, "status": status, "bytes": text.len(), "lines": text.lines().count() }))
+                out.push(json!({ "path": path, "status": status, "bytes": text.len(), "lines": text.lines().count(), "held_back": held_back }))
             }
-            stored => out.push(json!({ "path": path, "status": status, "bytes": stored.size(&path), "binary": true })),
+            stored => out.push(json!({ "path": path, "status": status, "bytes": stored.size(&path), "binary": true, "held_back": held_back })),
         }
     }
     Ok(page.answer(out, total))

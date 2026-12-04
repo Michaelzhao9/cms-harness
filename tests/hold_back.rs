@@ -475,3 +475,30 @@ async fn x4_an_un_hold_one_person_drafts_is_not_published_by_another_who_cannot_
     publish_all(&app);
     assert_eq!(status(&app, "/shop/config.json").await, 200, "the owner published it");
 }
+
+/// What lists the site's files and the changes that wait says which files are held back, as `site::held_list` has
+/// them: `list_site_files`, `list_pending` and the review page.
+#[tokio::test]
+async fn the_listings_say_which_files_are_held_back() {
+    let app = common::app();
+    wrap(&app, CONFIG);
+    let held = |items: &Value, key: &str, name: &str| items["items"].as_array().unwrap().iter().find(|i| i[key] == name).map(|i| i["held_back"] == true);
+    let files = ok(&app, &builder(), "list_site_files", json!({}));
+    let pending = ok(&app, &builder(), "list_pending", json!({}));
+    for f in HELD {
+        assert_eq!(held(&files, "path", f), Some(true), "{f} in list_site_files: {files}");
+        assert_eq!(held(&pending, "target", &format!("file:{f}")), Some(true), "{f} in list_pending: {pending}");
+    }
+    assert_eq!(held(&files, "path", "index.html"), Some(false), "{files}");
+    assert_eq!(held(&pending, "target", "file:index.html"), Some(false), "{pending}");
+    let s = admin_session(&app, "builder").await;
+    let (_, _, page) = get_with(&app, "/admin/publish", Some(&s.0)).await;
+    let said = page.matches("发布以后访客也打不开").count();
+    assert_eq!(said, HELD.len(), "the review says it of the three files and of nothing else: {page}");
+    // Once an un-hold of one is published, it is no longer said of it.
+    ok(&app, &builder(), "set_site_settings", json!({ "held_back": ["notes.md", "tool.js"], "note": "页面要用" }));
+    publish_all(&app);
+    let files = ok(&app, &builder(), "list_site_files", json!({}));
+    assert_eq!(held(&files, "path", "config.json"), Some(false), "{files}");
+    assert_eq!(held(&files, "path", "notes.md"), Some(true), "{files}");
+}
