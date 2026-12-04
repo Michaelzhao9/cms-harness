@@ -688,6 +688,15 @@ async fn in_harness(app: &cms_harness::Shared, method: &str, path: &str, body: &
     (status, headers, resp.into_body().collect().await.unwrap().to_bytes().to_vec())
 }
 
+/// This machine's address on its network, when it has one: where a server listening on every interface answers too.
+fn outward_ip() -> Option<std::net::IpAddr> {
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    // Nothing is sent: a UDP socket only picks the way out.
+    probe.connect("192.0.2.1:9").ok()?;
+    let ip = probe.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
 /// `standalone/server.mjs` started on free ports of the take-out at `dir`, killed when dropped: the site's port, and
 /// each wrapped 端's own.
 struct Standalone {
@@ -921,9 +930,10 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
     ok(&app, &b, "create_collection", json!({ "name": "shop", "title": "店", "single": true, "public_read": true, "fields": [{ "name": "name", "title": "名字", "type": "text" }], "note": "t" }));
     let files = [
         ("index.html", "<h1>店</h1>"),
-        ("_server/routes.json", r#"[{"method":"POST","path":"/api/pay","fn":"pay"},{"method":"GET","path":"/api/a","fn":"a"}]"#),
+        ("_server/routes.json", r#"[{"method":"POST","path":"/api/pay","fn":"pay"},{"method":"GET","path":"/api/a","fn":"a"},{"method":"GET","path":"/api/echo/:id","fn":"echo"}]"#),
+        ("_server/_fn/echo.js", "export default (req) => ({ id: req.params.id })"),
         ("_server/_fn/pay.js", "export default () => { db.create('orders', { item: 'pay' }); return { paid: true }; }"),
-        ("_server/interface.md", "- POST /api/pay：付款\n- GET /api/a：二\n"),
+        ("_server/interface.md", "- POST /api/pay：付款\n- GET /api/a：二\n- GET /api/echo/:id：回声\n"),
         ("_server/_fn/_shared.js", "export const three = () => 3;"),
         ("_fn/_lib.js", "export const two = () => 2;"),
         ("_server/_fn/a.js", "import { two } from '../../_fn/_lib.js';\nexport default () => ({ two: two() });"),
@@ -960,9 +970,16 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
         ("GET", "/_fn/_lib".into(), "", false),
         ("GET", "/_server/_fn/pay".into(), "", false),
         ("GET", "/_server/routes.json".into(), "", false),
+        // Encoded slashes and another case of `_server`: never a way round the rules above, on any disk.
+        ("GET", "/%2F_server/_fn/pay".into(), "", false),
+        ("GET", "/_fn/%2F_jobs%2Ftick".into(), "", false),
+        ("GET", "/_SERVER/_fn/pay".into(), "", false),
+        ("POST", "/_SERVER/_fn/pay".into(), "{}", false),
         ("GET", "/a%zz".into(), "", false),
         ("GET", "/_fn/str%zz".into(), "", false),
         ("GET", "/api/a".into(), "", true),
+        // A route takes its parts as data, decoded, a slash in them included.
+        ("GET", "/api/echo/a%2Fb".into(), "", true),
         ("GET", "/office/_fn/b".into(), "", true),
         ("GET", "/_fn/str".into(), "", true),
         ("GET", "/_fn/hello".into(), "", true),
@@ -988,7 +1005,7 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
     let said = |a: &Answer| format!("{} {:?} {}", a.0, a.1.iter().map(|(k, v)| format!("{k}: {}", String::from_utf8_lossy(v))).collect::<Vec<_>>(), String::from_utf8_lossy(&a.2));
     let at = |path: &str| harness[asks.iter().position(|a| a.1 == path).unwrap()].clone();
     // What the harness did, so the comparison is of these scenarios.
-    for refused in ["/_fn/pay", "/_fn/_jobs/tick", "/_fn/_lib", "/_server/_fn/pay"] {
+    for refused in ["/_fn/pay", "/_fn/_jobs/tick", "/_fn/_lib", "/_server/_fn/pay", "/%2F_server/_fn/pay", "/_fn/%2F_jobs%2Ftick", "/_SERVER/_fn/pay"] {
         assert_eq!(at(refused).0, 404, "{refused}: {}", said(&at(refused)));
     }
     assert_eq!(serde_json::from_slice::<Value>(&at("/api/a").2).unwrap(), json!({ "two": 2 }));
@@ -1000,6 +1017,13 @@ async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_t
     let names: Vec<&str> = items.as_array().unwrap().iter().filter_map(|i| i[1].as_str()).collect();
     assert_eq!(names, ["大", "空", "csv", "y", "pay"], "nothing refused ran, what failed was undone: {items}");
 
+    // What a disk that ignores case does with `/UPLOADS/`, made so on one that keeps it.
+    let upper = dir.join("site/UPLOADS");
+    if !upper.exists() {
+        std::fs::create_dir_all(&upper).unwrap();
+        let name = svg.rsplit('/').next().unwrap();
+        std::fs::copy(dir.join("site/uploads").join(name), upper.join(name)).unwrap();
+    }
     let server = Standalone::start(&dir);
     for ((method, path, body, whole), h) in asks.iter().zip(&harness) {
         let n = exchange_raw(server.port, method, path, body.as_bytes());
@@ -1037,6 +1061,7 @@ async fn a_front_end_wrapped_into_an_end_loads_from_the_take_out_at_the_root_of_
     ok(&app, &builder(), "wrap_project", json!({ "end": "shop", "title": "店", "zip_base64": zip_of(&[("index.html", page), ("assets/app.js", script)]), "note": "t" }));
     ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<a href=\"/shop/\">店</a>", "note": "t" }));
     ok(&app, &builder(), "write_site_file", json!({ "path": "shop/_fn/hi.js", "content": "export default () => ({ end: 'shop' })", "note": "t" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "office/_fn/b.js", "content": "export default () => ({ end: 'office' })", "note": "t" }));
     // What its script asks the back end for, and a picture a visitor sent: the harness left both at the root.
     for (path, content) in [
         ("_server/routes.json", r#"[{"method":"GET","path":"/api/stock","fn":"stock"}]"#),
@@ -1063,6 +1088,7 @@ async fn a_front_end_wrapped_into_an_end_loads_from_the_take_out_at_the_root_of_
     assert_eq!((s, js.as_bytes()), (200, script));
     assert_eq!(exchange(shop, "GET", "/_fn/hi", ""), (200, "{\"end\":\"shop\"}".into()), "on its own address, `/_fn/<name>` is its own function");
     assert_eq!(exchange(shop, "GET", "/api/stock", ""), (200, "{\"stock\":3}".into()), "and the routes answer as its script writes them");
+    assert_eq!(exchange(shop, "GET", "/%2F..%2Foffice/_fn/b", "").0, 404, "another 端's function is not reached from here");
     let picture = exchange_raw(shop, "GET", &svg, b"");
     assert_eq!((picture.0, header(&picture, "content-disposition")), (200, Some(&b"attachment"[..])), "and the uploads, as the harness sent them");
     let moved = exchange_raw(server.port, "GET", "/shop/assets/app.js", b"");
@@ -1081,9 +1107,13 @@ async fn one_request_cannot_stop_the_standalone_back_end() {
     ok(&app, &b, "create_collection", json!({ "name": "orders", "title": "订单", "public_read": true, "fields": [{ "name": "item", "title": "货", "type": "text" }], "note": "t" }));
     let files = [
         ("index.html", "<h1>店</h1>"),
-        ("_server/server.json", r#"{"max_body_mb": 1, "run": {"time_ms": 800}}"#),
+        ("_server/server.json", r#"{"max_body_mb": 1, "run": {"time_ms": 1500}}"#),
+        ("_server/routes.json", r#"[{"method":"GET","path":"/api/quick","fn":"quick","time_ms":300}]"#),
+        ("_server/interface.md", "- GET /api/quick：快的\n"),
+        ("_server/_fn/quick.js", "export default async () => { db.create('orders', { item: 'quick' }); await new Promise((r) => setTimeout(r, 900)); return 'quick'; }"),
+        ("_fn/slow.js", "export default async () => { await new Promise((r) => setTimeout(r, 900)); db.create('orders', { item: 'slow' }); return 'slow'; }"),
         ("_fn/hang.js", "export default () => { db.create('orders', { item: 'hang' }); return new Promise(() => {}); }"),
-        ("_fn/late.js", "export default async () => { await new Promise((r) => setTimeout(r, 1500)); db.create('orders', { item: 'late' }); return 'late'; }"),
+        ("_fn/late.js", "export default async () => { await new Promise((r) => setTimeout(r, 2500)); db.create('orders', { item: 'late' }); return 'late'; }"),
         ("_fn/loose.js", "export default () => { Promise.reject(new Error('没人等')); return 'ok'; }"),
         ("_fn/count.js", "export default () => db.query('orders', { limit: 100 }).items.map((o) => o.item)"),
     ];
@@ -1094,6 +1124,12 @@ async fn one_request_cannot_stop_the_standalone_back_end() {
     let dir = out("guards");
     cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
     let server = Standalone::start(&dir);
+    if let Some(ip) = outward_ip() {
+        assert!(std::net::TcpStream::connect_timeout(&(ip, server.port).into(), std::time::Duration::from_secs(1)).is_err(), "it answers this machine alone, not {ip}");
+    }
+    // Past the harness's 500 ms, within what server.json gives; past what the route gives.
+    assert_eq!(exchange(server.port, "GET", "/_fn/slow", ""), (200, "\"slow\"".to_string()), "a run has the time server.json gives it");
+    assert_eq!(exchange(server.port, "GET", "/api/quick", "").0, 500, "and a route's own time_ms is its limit");
     let started = std::time::Instant::now();
     assert_eq!(exchange(server.port, "GET", "/_fn/hang", "").0, 500, "a run that never ends is stopped at its time limit");
     assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
@@ -1102,7 +1138,7 @@ async fn one_request_cannot_stop_the_standalone_back_end() {
     assert_eq!(exchange(server.port, "GET", "/_fn/loose", ""), (200, "\"ok\"".to_string()), "a rejection nobody awaits does not end the process");
     std::thread::sleep(std::time::Duration::from_millis(2000));
     let (s, items) = exchange(server.port, "GET", "/_fn/count", "");
-    assert_eq!((s, serde_json::from_str::<Value>(&items).unwrap()), (200, json!([])), "what a stopped run wrote, before or after, is not kept");
+    assert_eq!((s, serde_json::from_str::<Value>(&items).unwrap()), (200, json!(["slow"])), "what a stopped run wrote, before or after, is not kept");
     assert_eq!(exchange_raw(server.port, "POST", "/nothing-here", &vec![b'x'; 2 << 20]).0, 413, "a body over the limit is refused before routing");
     assert_eq!(exchange(server.port, "GET", "/", "").0, 200, "still up");
     drop(server);
@@ -1127,6 +1163,11 @@ async fn nothing_of_a_held_back_file_is_printed_into_the_documents() {
     }
     for p in ["held-back", "held-back/shop/server.js"] {
         assert_eq!(std::fs::metadata(dir.join(p)).unwrap().permissions().mode() & 0o077, 0, "{p} is the owner's alone");
+    }
+    if has_node("nothing_of_a_held_back_file_is_printed_into_the_documents") {
+        let server = Standalone::start(&dir);
+        assert_eq!(exchange(server.port, "GET", "/_fn/..%2F..%2Fheld-back%2Fshop%2Fserver/x", "").0, 404, "nor run by the back end");
+        drop(server);
     }
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1254,4 +1295,76 @@ fn uploads_go_out_typed_as_the_harness_sends_them() {
     let mut ours: Vec<(String, String)> = cms_harness::export::UPLOADS.iter().map(|(e, k)| (e.to_string(), k.to_string())).collect();
     ours.sort();
     assert_eq!(ours, said);
+}
+
+/// Uploads go out once, under `site/uploads/`: a language on a domain of its own does not get a copy a host would
+/// serve as pages, and the README gives that domain's server the same lines as the site's.
+#[tokio::test]
+async fn uploads_stay_where_the_harness_sends_them_for_a_language_on_its_own_domain() {
+    let app = app();
+    ok(&app, &builder(), "set_site_settings", json!({ "note": "t", "languages": { "list": [{ "code": "zh", "name": "中文" }, { "code": "ja", "name": "日本語", "domain": "example.jp" }] } }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<h1>店</h1>", "note": "t" }));
+    publish_all(&app);
+    let svg = cms_harness::media::store_file(&app.site(), "a.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>").unwrap();
+    let dir = out("domain-uploads");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    assert!(dir.join("site/example.jp/index.html").is_file(), "the language is a site of its own");
+    assert!(dir.join("site").join(svg.trim_start_matches('/')).is_file());
+    assert!(!dir.join("site/example.jp").join(svg.trim_start_matches('/')).exists(), "no second copy under the domain");
+    let readme = read(&dir, "README.md");
+    assert!(readme.contains("`site/example.jp/`") && readme.contains("也要加上这一段"), "{readme}");
+    if has_node("uploads_stay_where_the_harness_sends_them_for_a_language_on_its_own_domain") {
+        let server = Standalone::start(&dir);
+        let there = exchange_raw(server.port, "GET", &format!("/example.jp{svg}"), b"");
+        assert!(!header(&there, "content-type").is_some_and(|t| t.starts_with(b"image/svg")), "{:?}", there.1);
+        let here = exchange_raw(server.port, "GET", &svg, b"");
+        assert_eq!((here.0, header(&here, "content-disposition")), (200, Some(&b"attachment"[..])));
+        drop(server);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A page that came in as it was and was then changed by hand in the preview goes out with what the edits made of
+/// it: its style sheet and marks, and the picture put in its place.
+#[tokio::test]
+async fn a_page_that_came_in_as_it_was_goes_out_with_its_hand_edits_and_their_picture() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let app = app();
+    let page = "<!doctype html><html><head><title>Old shop</title></head><body><h1>Hello</h1><img src=\"pic.png\" alt=\"old\"></body></html>";
+    let png = {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(4, 3).write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    };
+    ok(&app, &builder(), "wrap_project", json!({ "end": "", "zip_base64": zip_of(&[("index.html", page.as_bytes()), ("pic.png", png.as_slice())]), "note": "t" }));
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    // html head title body h1 img
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", "index.html#5"), ("tag", "h1"), ("prop", "color"), ("value", "#123456")]).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    // A new picture in place of the old one, as the canvas's picture button sends it.
+    let b = "XBOUNDARYX";
+    let mut form = vec![];
+    for (name, value) in [("src", "index.html#6"), ("mode", "replace"), ("csrf", s.1.as_str())] {
+        form.extend(format!("--{b}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
+    }
+    form.extend(format!("--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
+    form.extend(&png);
+    form.extend(format!("\r\n--{b}--\r\n").as_bytes());
+    let req = axum::http::Request::post("/admin/canvas/image").header("content-type", format!("multipart/form-data; boundary={b}")).header("cookie", s.0.as_str());
+    let resp = cms_harness::api::router(app.clone()).oneshot(req.body(axum::body::Body::from(form)).unwrap()).await.unwrap();
+    let status = resp.status();
+    let said = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    assert_eq!(status, axum::http::StatusCode::OK, "{said}");
+    publish_all(&app);
+    let live = get_text(&app, "/").await;
+    assert!(live.contains("data-hc-style=") && live.contains("color:#123456") && live.contains("/uploads/"), "{live}");
+    let dir = out("hand-edited");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    let out_page = read(&dir, "site/index.html");
+    assert!(out_page.contains("<h1 data-hc-style=\"") && out_page.contains("color:#123456"), "the edits' sheet and marks go out: {out_page}");
+    let picture = out_page.split("src=\"/uploads/").nth(1).and_then(|r| r.split('"').next()).unwrap_or_else(|| panic!("{out_page}"));
+    assert!(dir.join("site/uploads").join(picture).is_file(), "and the picture it names: {picture}");
+    let _ = std::fs::remove_dir_all(dir);
 }

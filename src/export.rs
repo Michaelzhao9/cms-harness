@@ -21,6 +21,8 @@ pub struct Summary {
     /// Addresses that were to be written and did not answer with a page or a file, each with what they answered:
     /// not written, and said.
     pub skipped: Vec<String>,
+    /// Languages on a domain of their own, each a site of its own under `<dir>/<domain>/`.
+    pub domains: Vec<String>,
 }
 
 /// Where a page's file goes: `/` and `/dir/` as `index.html`, `/about` as `about.html` (static hosts serve both
@@ -179,7 +181,7 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
     // `<name>.js`; what names them is pointed there, so the site loads on a host that knows nothing of TypeScript.
     let transpiled: Vec<&String> = if take_out { files.iter().filter(|p| is_transpiled(p)).collect() } else { vec![] };
     let names: Vec<String> = transpiled.iter().filter_map(|p| p.rsplit('/').next().map(String::from)).collect();
-    let mut summary = Summary { pages: 0, files: 0, uploads: 0, need_server: vec![], skipped: vec![] };
+    let mut summary = Summary { pages: 0, files: 0, uploads: 0, need_server: vec![], skipped: vec![], domains: domains.clone() };
     for (path, host, to) in &pages {
         let (status, body) = src.get(app, path, host.as_deref()).await?;
         if status != StatusCode::OK {
@@ -275,10 +277,13 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
     // At the address its pages and its records name them by (`System::upload_url`): on any host they are found where
     // they were. Members' own (`m/`) are theirs, not the site's.
     let under = sys.upload_url().trim_start_matches('/').to_string();
+    // A take-out puts them there once: a plain host would serve a copy under a language's domain as whatever its
+    // name says (a visitor's SVG as a page), and its README gives that domain's server the site's lines instead.
+    let upload_roots = if take_out { &roots[..1] } else { &roots[..] };
     if let Ok(entries) = std::fs::read_dir(sys.uploads()) {
         for e in entries.flatten() {
             if e.path().is_file() {
-                for root in &roots {
+                for root in upload_roots {
                     std::fs::create_dir_all(root.join(&under)).map_err(|err| format!("复制上传文件失败：{err}"))?;
                     std::fs::copy(e.path(), root.join(&under).join(e.file_name())).map_err(|err| format!("复制上传文件失败：{err}"))?;
                 }
@@ -762,6 +767,7 @@ fn readme(s: &Said) -> String {
         let what = match f.as_str() {
             "_server/routes.json" => "哪个地址、哪个方法交给哪个函数（`fn`，在 `back-end/_server/_fn/` 里），哪些是事件流（`stream`）和 WebSocket（`socket`）。",
             "_server/forms.json" => "后台怎么显示这个系统自己的数据表：每张表的标题、每一列的名字和种类。",
+            crate::recognize::LENS => "harness 在这个网站里认出来的东西（哪些页面是一类、它们的字段、图片和表单）。harness 以外没有程序读它；留着它，以后搬回 harness 时还找得到。",
             "_server/server.json" => "后端的设置：`hosts` 是前端写着的、原来由这个系统替它回答的服务器，`max_body_mb` 是函数收的请求最大多少 MB，`run` 是函数一次能跑多久（`time_ms`）、能做几次数据调用（`calls`）。",
             _ if f.starts_with("_server/migrations/") || crate::func::is_fn_path(f) => continue,
             _ => "这个系统放在后端文件夹里的文件，原样。",
@@ -779,7 +785,7 @@ fn readme(s: &Said) -> String {
         "- `HOST-API.md`：函数的运行环境：每个函数能用的对象和调用、一次运行就是一个事务、各种上限，换一个程序跑这些函数要照着做到的。\n\
 - `TEMPLATES.md`、`RULES.md`、`CONTENT-API.md`：页面的写法，规则的写法，集合的接口。\n\
 - `INTERFACE.md`：前端要向后端请求的地址，谁能进哪个端，会员怎么登录，Webhook 发什么。标着“harness 服务，需要替换”的 {harness} 个原来由 harness 回答，拿出去以后要你的后端接住；另外 {own} 个是这个系统自己的后端地址。\n\
-- `standalone/server.mjs`：一个参考的后端，只要 Node 22.13 或更新，不用装任何包：`node standalone/server.mjs`，然后打开 http://localhost:8080 。它放出 `site/`，在 `back-end/_server/routes.json` 的地址和函数自己的地址（`/_fn/<名字>`、`/<端>/_fn/<名字>`）上，用 `HOST-API.md` 的环境跑 `back-end/` 里的函数，数据用 `data/app.db` 和 `data/collections.db`；原样包进来、放在端里的前端各在自己的端口上。它只听这台机器（127.0.0.1），每个端的门都开着，没有人登录：要让别人连上，先在前面放一个把门的服务器，再设环境变量 `HOST`。一次运行最多跑多久、请求体最大多少，照 `back-end/_server/server.json`，没写的用 harness 的默认，写在文件的开头。它和 harness 不一样的地方：multipart 的请求体不拆开（`req.files` 总是空的，`req.body` 是原文）；`req.ip` 是连上来的地址（经过代理时是代理的）；cookie 的值有引号就带着引号；`sql(…)` 里分号后面的第二条语句不执行，也不报错；别的也写在文件的开头。\n\
+- `standalone/server.mjs`：一个参考的后端，只要 Node 22.13 或更新，不用装任何包：`node standalone/server.mjs`，然后打开 http://localhost:8080 。它放出 `site/`，在 `back-end/_server/routes.json` 的地址和函数自己的地址（`/_fn/<名字>`、`/<端>/_fn/<名字>`）上，用 `HOST-API.md` 的环境跑 `back-end/` 里的函数，数据用 `data/app.db` 和 `data/collections.db`；原样包进来、放在端里的前端各在自己的端口上。它只听这台机器（127.0.0.1），每个端的门都开着，没有人登录：要让别人连上，先在前面放一个把门的服务器，再设环境变量 `HOST`。一次运行最多跑多久、请求体最大多少，照 `back-end/_server/server.json`，没写的用 harness 的默认，写在文件的开头。时间到了，它只停得下正在等着的运行（等一个 Promise）：一直在算、从不停下来等的代码（比如停不下来的循环、很慢的正则表达式）停不下来，整个服务器跟着卡住，只能重启；一次运行用多少内存它也不管（harness 给一次运行 32 MB）。harness 会把这样的运行停下。它和 harness 不一样的地方：`db.create`、`db.update` 不检查写进去的值（类型、选项、关联、图片的路径），也不清理富文本：函数写进去什么就存什么，富文本里的 `<script>`、`onerror=` 原样留下，页面把它当 HTML 显示时，它会在这个网站上运行；multipart 的请求体不拆开（`req.files` 总是空的，`req.body` 是原文）；`req.ip` 是连上来的地址（经过代理时是代理的）；cookie 的值有引号就带着引号；`sql(…)` 里分号后面的第二条语句不执行，也不报错；别的也写在文件的开头。\n\
 - `README.md`：这个文件。\n\n\
 ## 人员\n\n`data/people.json` 里 `tags` 是这个系统可以给人的标签（角色），`people` 是每个账号，`about` 逐项说明：\n\n\
 - `id`：原来的编号，记录的 `_owner` 和 `data/member-files.json` 的 `owner` 存的就是它。\n\
@@ -812,8 +818,13 @@ fn readme(s: &Said) -> String {
         )
     });
     if let Some(block) = &uploads {
+        let domains: Vec<String> = s.site.domains.iter().map(|d| format!("`site/{d}/`")).collect();
+        let domains = match domains.is_empty() {
+            true => String::new(),
+            false => format!("有自己域名的语言（{}）放在它们自己的地址上，那里的服务器也要加上这一段：上传的文件只放在 `site{}` 一处，域名的文件夹里没有。\n\n", domains.join("、"), s.site_upload_url()),
+        };
         out += &format!(
-            "上传的文件（`site{url}`）原来由 harness 这样发：图片、声音和视频照它们的类型；PDF 和别的文件（SVG、文字、表格、压缩包等等）只当下载发（`Content-Disposition: attachment`，PDF 以外的类型都是 `application/octet-stream`）；每个都带 `X-Content-Type-Options: nosniff`。所以访客传上来的文件不会被当成这个网站的页面打开、跑里面的脚本。放到别的服务器上要照样发（`standalone/server.mjs` 就是这样做的），nginx 这样写：\n\n```nginx\n{block}```\n\n",
+            "上传的文件（`site{url}`）原来由 harness 这样发：图片、声音和视频照它们的类型；PDF 和别的文件（SVG、文字、表格、压缩包等等）只当下载发（`Content-Disposition: attachment`，PDF 以外的类型都是 `application/octet-stream`）；每个都带 `X-Content-Type-Options: nosniff`。所以访客传上来的文件不会被当成这个网站的页面打开、跑里面的脚本。放到别的服务器上要照样发（`standalone/server.mjs` 就是这样做的），nginx 这样写：\n\n```nginx\n{block}```\n\n{domains}",
             url = s.site_upload_url()
         );
     }

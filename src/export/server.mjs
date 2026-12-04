@@ -21,7 +21,9 @@
 //
 // Its guards, at the top of the file: what `back-end/_server/server.json` says, else the harness's own defaults.
 // - `TIME_MS` (a route's `time_ms` for its function): a run still going then is undone and answered 500, and what
-//   it does after is refused. A run that loops without ever waiting cannot be stopped: it holds the one thread.
+//   it does after is refused. A run that loops without ever waiting cannot be stopped: it holds the one thread, and
+//   every request after it waits until the server is restarted. A run's memory is not limited (the harness gives
+//   one 32 MB).
 // - `MAX_BODY`: a larger request body is answered 413, before anything else is looked at.
 // - A failure nobody waits for (a rejected promise no one awaits) is logged; it does not end the server.
 //
@@ -35,9 +37,11 @@
 // - Timers and routines do not run. Data-call limits are not enforced. The harness's shield (limits per client, refusing
 //   requests shaped like an attack, crawlers taking pages in bulk) stayed with the harness.
 // - `db.*`: filters `eq ne gt gte lt lte in null contains`, `sort`, `limit`, `offset`, `total`; no `search`, no
-//   `aggregate`, no access rules (`RULES.md`), no slugs for new records, no uniqueness or relation checks,
-//   a filter or sort on a field without an index is not refused (`CONTENT-API.md` says what the harness checked). An integer past 2^53 comes as the nearest number, as in the
-//   harness.
+//   `aggregate`, no access rules (`RULES.md`), no slugs for new records, no check of the values written (type,
+//   options, relations, picture paths) and no cleaning of rich text: what a function writes is kept as sent, a
+//   `<script>` in rich text included. No uniqueness checks, and a filter or sort on a field without an index is not
+//   refused (`CONTENT-API.md` says what the harness checked). An integer past 2^53 comes as the nearest number, as
+//   in the harness.
 // - Not as the harness: a multipart body is not taken apart (`req.files` is always empty, `req.body` is its text);
 //   `req.ip` is the address that connected (a proxy's, behind one); a cookie's value keeps its quotes; `sql(…)` runs
 //   the first statement of its text and ignores what follows a `;`; a function's script also sees Node's globals.
@@ -334,7 +338,7 @@ function route(method, address) {
 const EXTS = ['.js', '.mjs', '.ts'];
 function fnFile(segs) {
   const at = segs.indexOf('_fn');
-  if (at < 0 || segs[0] === '_server' || segs.at(-1).includes('.') || segs.at(-1) === '_fn') return null;
+  if (at < 0 || segs[0].toLowerCase() === '_server' || segs.at(-1).includes('.') || segs.at(-1) === '_fn') return null;
   for (let end = segs.length, tries = 0; end > at + 1 && tries < 8; end--, tries++) {
     const stem = segs.slice(0, end);
     if (stem.slice(at + 1).some((s) => s.startsWith('_') && s !== '_fn')) continue;
@@ -492,6 +496,13 @@ const handler = (end) => (req, res) => {
 async function answer(req, res, bytes, end) {
   const url = new URL(req.url, 'http://localhost');
   const segs = url.pathname.split('/').filter(Boolean);
+  // A route takes the parts of its address as data, decoded, as the harness does (`/api/x/a%2Fb` gives `a/b`).
+  const routed = route(req.method, url.pathname);
+  // Elsewhere each part is what the files and the function lookup see. One that does not decode, holds a slash, a
+  // backslash or a NUL, or is `.` or `..`, would step out of their rules: refused (the harness refuses a `%` in a
+  // file's name, so none of these reached anything there).
+  const parts = segs.map((s) => { try { return decodeURIComponent(s); } catch { return null; } });
+  if (!routed && parts.some((d) => d === null || /[/\\\0]/.test(d) || d === '.' || d === '..')) return send(res, 404, '没有这个页面。');
   const reading = req.method === 'GET' || req.method === 'HEAD';
   if (!end && reading && WRAPPED.includes(segs[0]) && segs[1] !== '_fn') {
     const host = String(req.headers.host || 'localhost').replace(/:\d+$/, '');
@@ -500,10 +511,10 @@ async function answer(req, res, bytes, end) {
   }
   if (reading && url.pathname.startsWith(UPLOAD_URL)) return upload(res, url.pathname.slice(UPLOAD_URL.length));
   // The back end's folder is reached through its routes only.
-  if (segs[0] === '_server') return send(res, 404, '没有这个页面。');
-  const own = end ? [end, ...segs] : segs;
-  const file = fnFile(own.map(decode));
-  const found = route(req.method, url.pathname) ?? (file ? { file, params: {} } : null);
+  if (parts[0]?.toLowerCase() === '_server') return send(res, 404, '没有这个页面。');
+  const own = end ? [end, ...parts] : parts;
+  const file = routed ? null : fnFile(own);
+  const found = routed ?? (file ? { file, params: {} } : null);
   if (!found) {
     if (own.includes('_fn')) return send(res, 404, { error: '没有这个功能。' });
     if (reading) return staticFile(res, url.pathname, end);
@@ -523,7 +534,7 @@ async function answer(req, res, bytes, end) {
   const cookies = Object.fromEntries(String(req.headers.cookie || '').split(';').map((c) => c.trim().split('=')).filter(([n]) => n).map(([n, ...v]) => [n, v.join('=')]));
   const run = {
     // Called through a route, `req.path` is the function's own address, as the harness gave it (HOST-API.md).
-    method: req.method, path: found.route ? `/_server/_fn/${bare(found.route.fn)}` : `/${own.join('/')}`, query: Object.fromEntries(url.searchParams), body, member: null, headers, cookies, files: [], raw: text,
+    method: req.method, path: found.route ? `/_server/_fn/${bare(found.route.fn)}` : `/${(end ? [end, ...segs] : segs).join('/')}`, query: Object.fromEntries(url.searchParams), body, member: null, headers, cookies, files: [], raw: text,
     ip: req.socket.remoteAddress, timer: false, assistant: false, params: found.params, wait: null, turn: null, bytes: () => new Uint8Array(bytes),
   };
   let out;

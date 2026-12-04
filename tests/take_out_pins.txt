@@ -302,7 +302,7 @@ src/export/server.mjs | : 500; | server.mjs: TIME_MS defaults to the harness's 5
 src/export/server.mjs | Math.min(Number(SETTINGS.max_body_mb), 512) : 20) | server.mjs: MAX_BODY defaults to the harness's 20 MB, at most 512
 src/export/server.mjs | return staticFile(res, url.pathname, end); | README: server.mjs ignores the query (`?w=` gives the original)
 src/export/server.mjs | [rel, rel + '.html', rel + '/index.html'] | README: /<地址> is <地址>.html, /<地址>/ is <地址>/index.html, as server.mjs does
-src/export/server.mjs | const file = fnFile(own.map(decode)); | README: server.mjs also runs /_fn/<名字> and /<端>/_fn/<名字>
+src/export/server.mjs | const file = routed ? null : fnFile(own); | README: server.mjs also runs /_fn/<名字> and /<端>/_fn/<名字>
 src/pages.rs | return Ok(self.finish((StatusCode::SEE_OTHER, [(header::LOCATION, format!("/account/login?next={next}"))]).into_response(), None)); | INTERFACE doors: pages and files answer 303 to /account/login?next=<address>
 src/pages.rs | return Ok(self.finish((StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response(), None)); | INTERFACE doors: a member the condition refuses gets 403
 src/calls.rs | crate::ends::Door::Login => return Err(said(401, "请先登录。")), | INTERFACE doors: functions behind a closed 端 answer 401 when not logged in
@@ -828,3 +828,7 @@ src/export.rs | mode: crate::site::Mode::Live, base: "", path: &path, query: &[]
 src/shield.rs | "../", "..\\", "\0", "<script", "union select", | README: the harness's shield refuses an address with `..`
 src/shield.rs | pub const AI_CRAWLERS: [&str; 13] = [ | README: the shield gives no pages to crawlers taking them in bulk
 src/export/server.mjs | && !p.toLowerCase().startsWith(UPLOADED); | README: uploads reach visitors only as the harness sent them
+src/func.rs | pub(crate) const MEMORY: usize = 32 * 1024 * 1024; | README/server.mjs: the harness gives a run 32 MB
+src/func.rs | .map(|d| access::clean(def, d)); | README/server.mjs: the harness cleans rich text a function writes; Node does not
+src/func.rs | crate::media::check_fields(sys, def, data) | README/server.mjs: the harness checks picture paths a function writes; Node does not
+src/export/server.mjs | if (!routed && parts.some((d) => d === null || /[/\\\0]/.test(d) || d === '.' || d === '..')) return send(res, 404, '没有这个页面。'); | server.mjs: outside a route, an address part with a slash, backslash, NUL, . or .. is refused
