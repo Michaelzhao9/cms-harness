@@ -25,6 +25,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PLATFORMS = ["linux-x86_64", "linux-arm64", "macos-arm64"]
+# The program has unixODBC compiled in (LGPL): its notice and licence go with every copy of it. The program reads
+# only the three names it knows.
+NOTICES = ["LICENSE", "THIRD-PARTY-NOTICES.md", "licenses/LGPL-2.1.txt"]
 VERSION = re.compile(r"\d+\.\d+\.\d+")
 
 
@@ -136,9 +139,11 @@ def build(tag, date, out, programs, key_in):
             z.writestr(program, Path(programs[platform]).read_bytes())
             z.write(notes_file, "latest.json")
             z.write(signature_file, "latest.json.sig")
+            for notice in NOTICES:
+                z.write(ROOT / notice, notice)
         # Read the package back the way the program will: three names, and the program is the one the notes describe.
         with zipfile.ZipFile(package) as z:
-            if sorted(z.namelist()) != ["cms-harness", "latest.json", "latest.json.sig"]:
+            if sorted(z.namelist()) != sorted(["cms-harness", "latest.json", "latest.json.sig"] + NOTICES):
                 stop(f"{package.name} holds {z.namelist()}")
             program = z.read("cms-harness")
             if hashlib.sha256(program).hexdigest() != files[platform]["sha256"] or len(program) != files[platform]["size"]:

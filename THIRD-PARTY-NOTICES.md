@@ -16,9 +16,12 @@ its text and the way to its source to go with the binary.
 - **Its source:** the copy that is compiled is the one in the Rust crate `unix-odbc` 0.1.4
   (<https://crates.io/crates/unix-odbc>), which `odbc-api` builds with its `vendored-unix-odbc` feature (see
   `Cargo.toml`). The crate takes it from <https://www.unixodbc.org/unixODBC-2.3.14.tar.gz> (its
-  `vendor-unix-odbc-source.sh`), with a `config.h` and a `build.rs` of its own to compile it.
+  `vendor-unix-odbc-source.sh`), with a `config.h` and a `build.rs` of its own to compile it. That crate goes with
+  the binary as `licenses/unix-odbc-0.1.4.crate` (a gzipped tar) in each release's archive and in the Docker
+  image (`/usr/share/doc/cms-harness/licenses`); an upgrade package's copy of the program has the one in the
+  archive of the same release and platform.
 - **Changing it:** the LGPL lets you replace unixODBC in the program with a version you changed. The complete source
-  of CMS Harness is in this repository, so you can: put your changed copy of the `unix-odbc` crate in a folder, add
+  of CMS Harness is at <https://github.com/Michaelzhao9/cms-harness>, so you can: put your changed copy of the `unix-odbc` crate in a folder, add
   `[patch.crates-io] unix-odbc = { path = "<that folder>" }` to `Cargo.toml`, and build with
   `cargo build --release`. To use the unixODBC installed on your own system instead, remove the
   `vendored-unix-odbc` feature from the `odbc-api` line in `Cargo.toml`: the binary then loads `libodbc` from the

@@ -8,8 +8,10 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 
-mkdir scripts src
+mkdir scripts src licenses
 cp "$here/upgrade-package.py" scripts/
+cp "$here/../LICENSE" "$here/../THIRD-PARTY-NOTICES.md" .
+cp "$here/../licenses/LGPL-2.1.txt" licenses/
 printf '[package]\nname = "cms-harness"\nversion = "9.8.7"\n' > Cargo.toml
 notes() { printf '{ "version": "9.8.7", "security": true, "back_to": "%s", "notes": { "zh": "测试用的一句话", "en": "A line for the test" }%s }\n' "$1" "${2:-}" > release.json; }
 notes 9.0.0
@@ -62,7 +64,7 @@ if verify public.pem changed.json; then echo "FAIL: changed notes still verify";
   '["9.8.7","2026-12-20",true,"9.0.0","测试用的一句话","A line for the test",["linux-arm64","linux-x86_64","macos-arm64"]]' ]
 for p in linux-x86_64 linux-arm64 macos-arm64; do
   zip=dist/cms-harness-v9.8.7-$p.upgrade.zip
-  [ "$(unzip -Z1 "$zip" | sort | tr '\n' ' ')" = "cms-harness latest.json latest.json.sig " ]
+  [ "$(unzip -Z1 "$zip" | LC_ALL=C sort | tr '\n' ' ')" = "LICENSE THIRD-PARTY-NOTICES.md cms-harness latest.json latest.json.sig licenses/LGPL-2.1.txt " ]
   mkdir "out-$p" && unzip -q "$zip" -d "out-$p"
   cmp "out-$p/cms-harness" "$p.bin"
   [ -x "out-$p/cms-harness" ]
