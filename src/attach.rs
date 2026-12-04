@@ -323,7 +323,7 @@ fn attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// XML text with its entities read (`&amp;`, `&#20013;`, `&#x4e2d;`).
-fn unescape(s: &str) -> Cow<'_, str> {
+pub(crate) fn unescape(s: &str) -> Cow<'_, str> {
     if !s.contains('&') {
         return Cow::Borrowed(s);
     }

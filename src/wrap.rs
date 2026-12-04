@@ -44,21 +44,21 @@ fn ext(path: &str) -> &str {
 /// A project's own settings: never for browsers, wherever they lie, and never what makes another file reached.
 const PROJECT_FILES: [&str; 4] = ["package.json", "package-lock.json", "tsconfig.json", "jsconfig.json"];
 
-/// The scripts, data and notes (`.js`, `.json`, `.md`, …) no page seems to reach: named by no page, style or
-/// picture, nor by a file one of those reaches. A project's server code beside its pages (server.js,
-/// api/contact.js) is such a file, and so is its package.json. A name counts wherever it is written in the text.
-/// Only said: they go in like every other file.
-// ponytail: a file a script names only in pieces (`./pages/${name}.js`) is listed too; read the pieces if projects
-// that load their own files that way turn up.
+/// The scripts, data and notes (`.js`, `.json`, `.md`, …) no page reaches: whose name no page, style or picture
+/// writes where a browser follows an address (`followed`), nor a file one of those reaches. A project's server code
+/// beside its pages (server.js, api/contact.js) is such a file, and so is its package.json. A name counts whole, as
+/// the last part of an address: `my-config.json` is not `config.json`. Only said: they go in like every other file.
+// ponytail: a file a script names only in pieces (`./pages/${name}.js`), or one only an import map's key or a
+// `.md` page links to, is listed too; read those if projects that load their own files that way turn up.
 fn unreached(texts: &[(String, String)]) -> HashSet<String> {
     let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
     let mut left: Vec<usize> = (0..texts.len()).filter(|&i| is_script(&texts[i].0) || matches!(ext(&texts[i].0), "json" | "md")).collect();
     let mut reached: Vec<usize> = (0..texts.len()).filter(|&i| matches!(ext(&texts[i].0), "html" | "css" | "svg" | "xml" | "webmanifest")).collect();
     while let Some(i) = reached.pop() {
-        let text = &texts[i].1;
+        let names = followed(&texts[i].0, &texts[i].1);
         left.retain(|&j| {
-            let path = &texts[j].0;
-            let found = !PROJECT_FILES.contains(&base(path).as_str()) && text.contains(&base(path));
+            let name = base(&texts[j].0);
+            let found = !PROJECT_FILES.contains(&name.as_str()) && names.contains(&name);
             if found {
                 reached.push(j);
             }
@@ -66,6 +66,110 @@ fn unreached(texts: &[(String, String)]) -> HashSet<String> {
         });
     }
     left.into_iter().map(|i| texts[i].0.clone()).collect()
+}
+
+/// The attributes whose value is an address a browser follows.
+const FOLLOWED: [&str; 8] = ["src", "href", "srcset", "data", "action", "poster", "formaction", "xlink:href"];
+
+/// The names (each the last part of an address, as the browser reads it: escapes undone, without `?…` or `#…`) of
+/// what the file `path` that is reached makes a browser ask for: in a page or picture, the address attributes
+/// (`FOLLOWED`), each `url(…)` of its styles and every string of its scripts; in a style, its `url(…)`s; in a script,
+/// its strings; in data or a manifest, its strings. Never an attribute of words (`alt`, `title`, `content`), a
+/// text, nor a comment.
+fn followed(path: &str, text: &str) -> HashSet<String> {
+    let mut out: Vec<String> = vec![];
+    match ext(path) {
+        "html" | "svg" | "xml" => {
+            for tag in tags(text) {
+                for a in attrs(text, &tag) {
+                    let value = crate::attach::unescape(&a.value).into_owned();
+                    match a.name.as_str() {
+                        "srcset" => out.extend(value.split(',').filter_map(|c| c.split_whitespace().next()).map(String::from)),
+                        "style" => out.extend(urls(&value)),
+                        n if FOLLOWED.contains(&n) => out.push(value),
+                        n if handler(n) => out.extend(strings(INLINE, &value)),
+                        _ => {}
+                    }
+                }
+                let body = |close: &str| {
+                    let rest = &text[tag.open_end..];
+                    &rest[..rest.to_ascii_lowercase().find(close).unwrap_or(rest.len())]
+                };
+                match tag.name.as_str() {
+                    "style" => out.extend(urls(body("</style"))),
+                    "script" if runs(attrs(text, &tag).iter().find(|x| x.name == "type").map(|x| x.value.as_str())) => out.extend(strings(INLINE, body("</script"))),
+                    "script" => out.extend(json_strings(body("</script"))),
+                    _ => {}
+                }
+            }
+        }
+        "css" => out.extend(urls(text)),
+        "json" | "webmanifest" => out.extend(json_strings(text)),
+        _ if is_script(path) => out.extend(strings(path, text)),
+        _ => {}
+    }
+    out.iter()
+        .filter_map(|a| {
+            let a = a.split(['?', '#']).next()?;
+            let a = percent_encoding::percent_decode_str(a).decode_utf8_lossy();
+            a.rsplit('/').next().filter(|n| !n.is_empty()).map(String::from)
+        })
+        .collect()
+}
+
+/// What each `url(…)` of a style names, its comments left out.
+fn urls(css: &str) -> Vec<String> {
+    let mut plain = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(at) = rest.find("/*") {
+        plain.push_str(&rest[..at]);
+        rest = rest[at + 2..].find("*/").map_or("", |end| &rest[at + 2 + end + 2..]);
+    }
+    plain.push_str(rest);
+    let lower = plain.to_ascii_lowercase();
+    lower.match_indices("url(").filter_map(|(i, _)| plain[i + 4..].trim_start().trim_start_matches(['"', '\'']).split(|c: char| "\"')".contains(c) || c.is_whitespace()).next().map(String::from)).collect()
+}
+
+/// Every string of a script as it reads when run (`\/` is `/`), read by the parser that checked it on the way in.
+fn strings(path: &str, js: &str) -> Vec<String> {
+    use oxc::ast::ast::{StringLiteral, TemplateLiteral};
+    use oxc::ast_visit::{walk, Visit};
+    struct Seen(Vec<String>);
+    impl<'a> Visit<'a> for Seen {
+        fn visit_string_literal(&mut self, it: &StringLiteral<'a>) {
+            self.0.extend(it.value.as_str().map(String::from));
+        }
+        fn visit_template_literal(&mut self, it: &TemplateLiteral<'a>) {
+            self.0.extend(it.quasis.iter().filter_map(|q| q.value.cooked.and_then(|c| c.as_str()).map(String::from)));
+            walk::walk_template_literal(self, it);
+        }
+    }
+    let mut seen = Seen(vec![]);
+    if let Some(kind) = site::source_type(path) {
+        let allocator = oxc::allocator::Allocator::default();
+        seen.visit_program(&oxc::parser::Parser::new(&allocator, js, kind).parse().program);
+    }
+    seen.0
+}
+
+/// Every string of a JSON text (an import map, a manifest, data a script reads), keys and values.
+fn json_strings(text: &str) -> Vec<String> {
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => out.push(s.clone()),
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            Value::Object(o) => o.iter().for_each(|(k, x)| {
+                out.push(k.clone());
+                walk(x, out);
+            }),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        walk(&v, &mut out);
+    }
+    out
 }
 
 /// Not worth a line in a report: dependencies, version control, dot files (which may hold secrets).

@@ -240,3 +240,36 @@ async fn an_un_hold_published_in_two_releases_opens_the_file_and_a_later_hold_cl
     publish(&app, &u["publish_targets"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect::<Vec<_>>());
     assert_eq!(status(&app, "/config.json").await, 404, "the earlier un-hold opens nothing of the new hold");
 }
+
+#[test]
+fn only_an_address_a_browser_follows_reaches_a_file() {
+    let app = common::app();
+    let page: &[u8] = br#"<!-- <script src="old.js"></script> -->
+<img src="p.png" alt="config.json"><p title="notes.md" aria-label="label.json">see tool.js and data.json</p>
+<input placeholder="hint.json"><meta name="description" content="meta.json">
+<style>/* .x { background: url(commented.json) } */ .y { background: url("bg.json") }</style>
+<div style="background: url('inline.json')"></div>
+<a href="docs&#47;guide.md">guide</a><form action="send.js"></form>
+<img srcset="small.json 1x, large.json 2x"><button onclick="fetch('clicked.json')">go</button>
+<script>fetch("\/esc.json"); fetch("assets%2Fpct.json"); fetch("my-config.json"); const s = "see prose.json";</script>
+<script type="importmap">{"imports": {"app": "./mapped.js"}}</script>
+<script src="app.js"></script>"#;
+    let names = [
+        "old.js", "config.json", "notes.md", "label.json", "tool.js", "data.json", "hint.json", "meta.json", "commented.json", "bg.json",
+        "inline.json", "docs/guide.md", "send.js", "small.json", "large.json", "clicked.json", "esc.json", "assets/pct.json", "prose.json",
+        "mapped.js", "app.js", "lib.js", "note.json",
+    ];
+    let mut entries: Vec<(&str, &[u8])> = names.iter().map(|n| (*n, b"1".as_slice())).collect();
+    entries.retain(|(n, _)| *n != "app.js");
+    entries.push(("index.html", page));
+    entries.push(("app.js", b"import './lib.js'; // fetch('note.json')"));
+    let out = wrap_as(&app, &builder(), "", &entries);
+    let unreached: Vec<&str> = out["unreached"].as_array().unwrap().iter().map(|u| u["path"].as_str().unwrap()).collect();
+    let words = ["old.js", "config.json", "notes.md", "label.json", "tool.js", "data.json", "hint.json", "meta.json", "commented.json", "prose.json", "note.json"];
+    for n in words {
+        assert!(unreached.contains(&n), "{n} is named only in words or a comment: held back ({unreached:?})");
+    }
+    for n in names.iter().filter(|n| !words.contains(n)) {
+        assert!(!unreached.contains(n), "{n} is an address a browser follows ({unreached:?})");
+    }
+}
