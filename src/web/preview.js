@@ -159,7 +159,7 @@
   const READS = map([
     [Event.prototype, ["target", "type"]],
     [window.MouseEvent && MouseEvent.prototype, ["button", "clientX", "clientY", "shiftKey", "altKey", "metaKey", "ctrlKey", "relatedTarget"]],
-    [window.KeyboardEvent && KeyboardEvent.prototype, ["key", "shiftKey", "altKey", "metaKey", "ctrlKey"]],
+    [window.KeyboardEvent && KeyboardEvent.prototype, ["key", "shiftKey", "altKey", "metaKey", "ctrlKey", "isComposing", "keyCode"]],
     [window.DragEvent && DragEvent.prototype, ["dataTransfer"]],
     [window.ClipboardEvent && ClipboardEvent.prototype, ["clipboardData"]],
     [window.InputEvent && InputEvent.prototype, ["inputType"]],
@@ -671,6 +671,10 @@
   // Controls the visitor works with: pressing, dragging or typing in them never edits the page.
   const CONTROLS = "input, textarea, select, option, video, audio, [contenteditable], [draggable=true]";
   const inControl = (t) => t instanceof Element && !!t.closest(CONTROLS) && !(editing && editing.contains(t));
+  // A field inside a shadow root reaches the document's listeners as its host: a key there is the field's.
+  const inShadow = (t) => t instanceof Element && (!!t.shadowRoot || t.localName.includes("-"));
+  // On the page at this width: one with no box (hidden) is not taken by a frame or Cmd+A, where nothing would show it.
+  const shown = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
   const sourceOf = (t) => {
     if (!(t instanceof Element)) return null;
     const svg = t.closest("svg");
@@ -1417,7 +1421,7 @@
       const inside = filter(document.querySelectorAll("[data-hc-src]"), (el) => {
         if (overlay.contains(el)) return false;
         const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 && r.left >= b.x && r.top >= b.y && r.right <= b.x + b.w && r.bottom <= b.y + b.h;
+        return shown(el) && r.left >= b.x && r.top >= b.y && r.right <= b.x + b.w && r.bottom <= b.y + b.h;
       });
       const all = f.more && sel && sel.dataset.hcSrc ? chosen() : [];
       each(filter(inside, (el) => !some(inside, (o) => o !== el && o.contains(el))), (el) => {
@@ -1453,14 +1457,16 @@
       const t = d.t || d.t0;
       const moved = t[0] !== d.t0[0] || t[1] !== d.t0[1];
       // Let go with Alt: a copy is left where it was let go and the original goes back (one element, not one the
-      // page's script draws). The admin copies it and, the page loaded again, puts the copy there (`hc:place`).
-      const dup = d.kind === "move" && moved && e.altKey && !(d.mates && d.mates.length) && !d.key.includes(" ");
-      if (dup) {
+      // page's script draws, nor a card of a list, where every card would get one). The admin copies it and, the
+      // page loaded again, puts the copy there (`hc:place`). Otherwise it is moved, and the admin says why.
+      const held = d.kind === "move" && moved && e.altKey;
+      const alt = !held ? "" : d.key.includes(" ") ? "drawn" : d.mates && d.mates.length ? "many" : d.same.length > 1 ? "list" : "";
+      if (held && !alt) {
         const r = d.el.getBoundingClientRect();
         const x = r.left + scrollX, y = r.top + scrollY;
         putBack(d);
         send({ type: "hc:dup", src: d.key, tag: d.el.localName, x, y, sx: scrollX, sy: scrollY });
-      } else if (d.kind === "move" && moved) send({ type: "hc:move", src: d.key, x: t[0], y: t[1], from: d.t0, also: map(d.mates || [], (m) => ({ src: m.key, tag: m.tag, x: (m.t || m.t0)[0], y: (m.t || m.t0)[1], from: m.t0 })) });
+      } else if (d.kind === "move" && moved) send({ type: "hc:move", src: d.key, x: t[0], y: t[1], from: d.t0, alt, also: map(d.mates || [], (m) => ({ src: m.key, tag: m.tag, x: (m.t || m.t0)[0], y: (m.t || m.t0)[1], from: m.t0 })) });
       if (d.kind === "size" && (d.w != null || d.h != null)) send({ type: "hc:resize", src: d.key, w: d.w ?? null, h: d.h ?? null, x: t[0], y: t[1], from: d.t0 });
       redraw();
       return;
@@ -1469,9 +1475,9 @@
     if (performance.now() - p.t > HOLD) { swallowNext(); select(pressed(p)); }
   }, true);
   // A gesture the browser takes over (scrolling, a system gesture) ends ours without a save.
-  onPerson(document, "pointercancel", (e) => {
-    if (!e.isTrusted) return;
-    // Back to exactly what it was when the gesture began.
+  onPerson(document, "pointercancel", (e) => { if (e.isTrusted) callOff(); }, true);
+  // Back to exactly what it was when the gesture began; nothing is saved.
+  function callOff() {
     if (drag) putBack(drag);
     press = null;
     framing = null;
@@ -1480,7 +1486,7 @@
     guide = null;
     document.documentElement.classList.remove("hc-dragging");
     redraw();
-  }, true);
+  }
   // What was pressed, found again by its key when the page drew it again while it was held.
   const pressed = (p) => (p.el.isConnected || !p.key ? p.el : nth(matches(p.key), 0) || p.el);
   // The click that ends a long press or a drag does nothing; if none follows, the next real click still works.
@@ -1634,8 +1640,15 @@
     select(el, { x: e.clientX, y: e.clientY });
   }, true);
   // A key the person pressed: in the page, or in the admin with no field there to take it (`hc:keydown`).
+  let composedAt = 0;
+  onPerson(document, "compositionend", () => { composedAt = Date.now(); }, true);
   const onKey = (e) => {
     if (!e.isTrusted) return;
+    // A key that an input method is composing with (choosing a candidate, Enter or Escape to end it) is its own;
+    // Safari sends the Enter that ends a composition just after it ends.
+    if (e.isComposing || e.keyCode === 229 || (e.key === "Enter" && Date.now() - composedAt < 80)) return;
+    // Escape with a drag or a resize under way calls it off, as the browser's pointercancel does.
+    if (e.key === "Escape" && drag) { e.preventDefault(); callOff(); swallowNext(); return; }
     if (tool && e.key === "Escape") { e.preventDefault(); drawing = null; send({ type: "hc:key", key: "escape" }); redraw(); return; }
     if (editing) {
       if (e.key === "Escape") { e.preventDefault(); finishEdit(false); }
@@ -1643,21 +1656,25 @@
       else if (e.key === "Tab") { e.preventDefault(); finishEdit(true); }
       return;
     }
-    if (picking || inControl(e.target)) return;
+    if (picking || inControl(e.target) || inShadow(e.target)) return;
     const mod = e.metaKey || e.ctrlKey;
     // Undo and redo walk every change made, with a selection or without one.
     if (mod && (e.key === "z" || e.key === "Z")) { e.preventDefault(); send({ type: "hc:key", key: e.shiftKey ? "redo" : "undo" }); return; }
     // 1, 2 and 3: the page at the desktop, tablet and phone widths.
-    if (!mod && !e.altKey && (e.key === "1" || e.key === "2" || e.key === "3")) { e.preventDefault(); send({ type: "hc:key", key: "tier", n: Number(e.key) - 1 }); return; }
+    // A run of arrow presses is saved first, for the width it was made at.
+    if (!mod && !e.altKey && (e.key === "1" || e.key === "2" || e.key === "3")) { e.preventDefault(); flushNudge(); send({ type: "hc:key", key: "tier", n: Number(e.key) - 1 }); return; }
     if (!sel) return;
     // Escape goes one level out, to what holds it; from the top, or with several selected, nothing is selected.
     if (e.key === "Escape") { const up = group.length ? null : parentOf(sel); if (up) select(up); else deselect(true); }
-    // Cmd+A: everything beside it in what holds it, the one selected leading.
+    // Cmd+A: everything beside it in what holds it that is shown, the one selected leading. One the page's script
+    // draws stays selected alone.
     else if (mod && (e.key === "a" || e.key === "A")) {
-      const all = [sel];
-      if (sel.parentElement) each(sel.parentElement.children, (c) => { if (c !== sel && c.dataset.hcSrc && pickOf(c) === c) add(all, c); });
       e.preventDefault();
-      selectAll(all);
+      if (sel.dataset.hcSrc) {
+        const all = [sel];
+        if (sel.parentElement) each(sel.parentElement.children, (c) => { if (c !== sel && c.dataset.hcSrc && pickOf(c) === c && shown(c)) add(all, c); });
+        selectAll(all);
+      }
     }
     // Shift+Enter goes out to what holds it; Enter goes into a block, or writes in a text.
     else if (e.key === "Enter" && e.shiftKey) { e.preventDefault(); const up = parentOf(sel); if (up) select(up); }

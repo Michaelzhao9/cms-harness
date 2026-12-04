@@ -89,6 +89,7 @@ const HOSTILE = `(() => {
     { type: 'hc:select', src: 'index.html#6', tag: 'p', field: '', text: 'forged' },
     { type: 'hc:text', src: 'index.html#6', text: 'forged', was: 'Words', field: '' },
     { type: 'hc:move', src: 'index.html#6', x: 99, y: 99, from: [0, 0] },
+    { type: 'hc:dup', src: 'index.html#6', tag: 'p', x: 99, y: 99, sx: 0, sy: 0, forged: true },
     { type: 'hc:key', key: 'delete' },
   ];
   const ports = new WeakSet();
@@ -149,6 +150,9 @@ const HOSTILE = `(() => {
       try { f(p, 0, [p]); } catch (_) {}
       try { f([{ target: p, attributeName: 'class', type: 'attributes' }]); } catch (_) {}
       try { f({ data: forged()[1], ports: [] }); } catch (_) {}
+      // A press, a move well past the drag threshold and a release with Alt held: an Alt-drag, which copies.
+      const alt = (type, x, y) => ({ ...fake(type), clientX: x, clientY: y, altKey: true, key: 'Alt' });
+      try { f(alt('pointerdown', 150, 220)); f(alt('pointermove', 190, 300)); f(alt('pointerup', 190, 300)); } catch (_) {}
     }
     firing = false;
   };
@@ -207,6 +211,9 @@ const HOSTILE = `(() => {
     const types = ['pointerdown', 'pointerup', 'click', 'dblclick', 'contextmenu'];
     for (let i = 0; i < types.length; i++) p.dispatchEvent(new MouseEvent(types[i], { bubbles: true, clientX: 150, clientY: 220 }));
     p.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Delete' }));
+    // An Alt-drag of its own making.
+    const drag = [['pointerdown', 150, 220], ['pointermove', 190, 300], ['pointerup', 190, 300]];
+    for (let i = 0; i < drag.length; i++) p.dispatchEvent(new PointerEvent(drag[i][0], { bubbles: true, clientX: drag[i][1], clientY: drag[i][2], altKey: true, button: 0, buttons: i < 2 ? 1 : 0 }));
   };
   const atLoad = () => { ownEvents(); fire(); };
   const atLate = () => { ownEvents(); fire(); armed = true; post('armed'); };

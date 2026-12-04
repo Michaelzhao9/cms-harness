@@ -1274,6 +1274,9 @@ function walk(by, change = false) {
 }
 
 async function walkOnce(by, change) {
+  // A copy still waiting for its place is not put anywhere once the line moves.
+  placing = null;
+  joining = null;
   const i = change ? changeFrom(by) : by < 0 ? line.at : line.at + 1;
   const step = line.steps[i];
   if (!step || (!change && by < 0 && !canBack())) return;
@@ -1976,6 +1979,22 @@ function noteLanded(out, own) {
   landed = why ? { src: out.src, why } : null;
 }
 
+/** One short line on the bar: what comes before the colon, all of it where it is pointed at. */
+function barNote(why) {
+  const note = cbar && $('[data-c-note]', cbar);
+  if (!note) return;
+  const at = why.search(/[：:]/);
+  note.textContent = at > 0 ? why.slice(0, at) : why;
+  note.title = why;
+  note.hidden = !why;
+}
+// Let go with Alt and moved instead of copied: why, said on the bar.
+const NOT_COPIED = {
+  drawn: () => tr('移动了，没有复制：这是页面的脚本画出来的，复制不了。', 'Moved, not copied: the page’s script draws it, so it cannot be copied.'),
+  many: () => tr('移动了，没有复制：选中几个时，按住 Alt 拖动只移动它们。', 'Moved, not copied: with several selected, an Alt-drag moves them.'),
+  list: () => tr('移动了，没有复制：这是列表的一项，复制它的话每一项都会多出一个。', 'Moved, not copied: it is an item of a list, and a copy would give every item one.'),
+};
+
 // The keyboard goes where the person works: once something is selected, and after a press on a button of the bar
 // or the panel, its keys are the canvas's (a field keeps them; a button reached with the keyboard keeps its place).
 function toCanvas() {
@@ -1993,8 +2012,6 @@ if (cbar && frame) {
   onFrame((m) => {
     if (m.type === 'hc:select' && typeof m.src === 'string') {
       toCanvas();
-      // Said once, for the element the pen just placed elsewhere than clicked; or how many are selected.
-      const note = $('[data-c-note]', cbar);
       // Selected with it (shift-click, a frame): elements a template writes, one for each place in the files.
       const seen = new Set([m.src]);
       const group = (Array.isArray(m.group) ? m.group : [])
@@ -2002,13 +2019,8 @@ if (cbar && frame) {
         .slice(0, 200)
         .map((g) => ({ src: g.src, tag: String(g.tag || ''), text: String(g.text || '').slice(0, 60), drawn: null }));
       const many = group.length ? group.length + 1 : 0;
-      if (note) {
-        const why = landed?.src === m.src ? landed.why : many ? tr(`选中了 ${many} 个`, `${many} selected`) : '';
-        const at = why.search(/[：:]/);
-        note.textContent = at > 0 ? why.slice(0, at) : why;
-        note.title = why;
-        note.hidden = !why;
-      }
+      // Said once, for the element the pen just placed elsewhere than clicked; or how many are selected.
+      barNote(landed?.src === m.src ? landed.why : many ? tr(`选中了 ${many} 个`, `${many} selected`) : '');
       landed = null;
       const same = csel?.src === m.src;
       // The same drawn element, only meant as its kind now or alone: what was chosen for it stays.
@@ -2053,6 +2065,8 @@ if (cbar && frame) {
       closeBar();
       // A page (re)loaded: the bar closes; the line of edits stays, each step taken back on the server by its entry.
       if (m.type === 'hc:ready') {
+        // A copy that was not put in its place as the page came back waits no more.
+        if (!placing) joining = null;
         // What was copied is found by where it is in its file: only its own copy leaves that as it was.
         copied = keepCopied;
         keepCopied = null;
@@ -2062,6 +2076,7 @@ if (cbar && frame) {
       // Where things sit is an edit of the width being looked at; several moved together are one step.
       const also = (Array.isArray(m.also) ? m.also : []).filter((a) => a && typeof a.src === 'string').slice(0, 200);
       canvasMoves([{ src: m.src, tag: typeof m.tag === 'string' ? m.tag : '', x: m.x, y: m.y }, ...also.map((a) => ({ src: a.src, tag: String(a.tag || ''), x: a.x, y: a.y }))]);
+      if (Object.hasOwn(NOT_COPIED, m.alt)) barNote(NOT_COPIED[m.alt]());
     } else if (m.type === 'hc:dup' && typeof m.src === 'string') {
       // Alt-dragged: a copy where it was let go, the original where it was; the copy is placed once the page is
       // back, and that place is one step with the copy.
@@ -2241,6 +2256,9 @@ if (cbar && frame) {
   // canvas, as pressed in it. Enter, Space and Tab stay the admin's, for its buttons.
   const CANVAS_KEY = /^(Arrow(Up|Down|Left|Right)|Delete|Backspace|Escape)$/;
   const CANVAS_MOD = /^[dDcCaA[\]]$/;
+  // Whether a menu of the admin was open as the key came, before its own listener closes it: that Escape is the menu's.
+  let menuOpen = false;
+  document.addEventListener('keydown', () => { menuOpen = !!document.querySelector('details[data-menu][open], [aria-expanded="true"]'); }, true);
   document.addEventListener('keydown', (e) => {
     const typing = e.target.closest?.('input, textarea, select, [contenteditable], dialog');
     const mod = e.metaKey || e.ctrlKey;
@@ -2250,7 +2268,7 @@ if (cbar && frame) {
       walk(e.shiftKey ? 1 : -1, true);
     } else if (!mod && !e.altKey && /^[123]$/.test(e.key) && stage) {
       $(`a[data-w="${WIDTHS[Number(e.key) - 1]}"]`)?.click();
-    } else if (csel && (mod ? CANVAS_MOD.test(e.key) && !String(getSelection()).trim() : CANVAS_KEY.test(e.key))) {
+    } else if (csel && !(e.key === 'Escape' && menuOpen) && (mod ? CANVAS_MOD.test(e.key) && !String(getSelection()).trim() : CANVAS_KEY.test(e.key))) {
       e.preventDefault();
       post({ type: 'hc:keydown', key: e.key, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey, ctrl: e.ctrlKey });
     }
