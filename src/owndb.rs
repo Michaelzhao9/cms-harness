@@ -114,6 +114,39 @@ pub enum Want {
     Run,
 }
 
+/// A column of one table, as the back office reads and writes it (`Driver::columns`, `appforms`).
+#[derive(Clone, Debug)]
+pub struct Column {
+    pub name: String,
+    /// The database's own name of its type, in lowercase: `integer`, `character varying(80)`, `tinyint(1)`.
+    pub kind: String,
+    /// Its place in the table's primary key, from 1; 0 when it is not in it.
+    pub key: usize,
+    /// Worked out by the database itself: never written.
+    pub generated: bool,
+    /// Bytes: shown as how many there are, never written by hand.
+    pub binary: bool,
+    /// What reads it as a value `run` hands back: the column itself, its text, or for bytes how many there are.
+    pub read: String,
+    /// It as text, to search in.
+    pub text: String,
+}
+
+/// What the back office writes differently on each kind (`appforms`).
+pub struct Dialect {
+    /// Finds text in text whatever the case of its letters: `LIKE`, `ILIKE`.
+    pub like: &'static str,
+    /// `INSERT … RETURNING` is understood.
+    pub returning: bool,
+    /// After `INSERT INTO t`: a row with every column at its default.
+    pub defaults: &'static str,
+    /// What names a row of a table without a primary key, where anything does (SQLite's `rowid`).
+    pub row_id: Option<&'static str>,
+    /// Before `VALUES`, for a row put back with the number the database would otherwise make itself (Postgres's
+    /// identity columns).
+    pub overriding: &'static str,
+}
+
 /// What the harness asks of a system's own database. Values cross as JSON: integers, floats, text, booleans and
 /// null each way; whatever else a column holds (a decimal, a time, JSON) comes back as its text.
 pub trait Driver: Send {
@@ -159,7 +192,11 @@ pub trait Driver: Send {
     fn tables(&mut self) -> Result<Vec<(String, Vec<String>)>, Fail>;
     /// `name` as an identifier in this kind's SQL.
     fn quote(&self, name: &str) -> String;
-    /// Makes, when it is not there, the one table of the harness's in the database: which migrations it has had.
+    /// The columns of table `table`, in order; none when there is no such table.
+    fn columns(&mut self, table: &str) -> Result<Vec<Column>, Fail>;
+    fn dialect(&self) -> Dialect;
+    /// Makes, when they are not there, the harness's tables in the database: which migrations it has had, and the
+    /// changes made to its rows by hand (`_hc_history`, `appforms`).
     fn record_table(&mut self) -> Result<(), Fail>;
     /// Whether a change of a table is undone with the transaction it was made in.
     fn transactional_ddl(&self) -> bool {

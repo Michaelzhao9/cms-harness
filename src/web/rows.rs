@@ -56,7 +56,8 @@ fn to_input(f: &Field, v: &Value) -> String {
         (_, Value::Null) => String::new(),
         ("yes_no", v) => if v.as_f64().is_some_and(|n| n != 0.0) || v == "1" || v == true { "1" } else { "0" }.into(),
         ("money", Value::Number(n)) => format!("{:.2}", n.as_f64().unwrap_or_default()),
-        ("datetime", Value::String(s)) => s.replacen(' ', "T", 1),
+        // A time with a zone is shown in UTC (`+00`), and typed in it (`appforms`).
+        ("datetime", Value::String(s)) => s.replacen(' ', "T", 1).trim_end_matches("+00").to_string(),
         (_, Value::String(s)) => s.clone(),
         (_, other) => other.to_string(),
     }
@@ -86,6 +87,7 @@ fn show(f: &Field, v: &Value, links: &HashMap<String, String>) -> String {
         (_, Value::Null) => String::new(),
         ("yes_no", _) => if to_input(f, v) == "1" { "是" } else { "否" }.into(),
         ("money", Value::Number(n)) => format!("{:.2}", n.as_f64().unwrap_or_default()),
+        ("binary", v) => format!("{} 字节", key_text(v)),
         ("link", v) => links.get(&key_text(v)).cloned().unwrap_or_else(|| key_text(v)),
         ("long_text", Value::String(s)) if s.chars().count() > 80 => format!("{}…", s.chars().take(80).collect::<String>()),
         (_, v) => key_text(v),
@@ -120,8 +122,21 @@ fn links_of(app: &Office, user: &AdminUser, form: &Form) -> Links {
     out
 }
 
+/// The form as its table is (`app_rows`' `columns`): a column of bytes shows how many there are, and neither it nor
+/// one the database works out itself is changed by hand, whatever the form says.
+fn fit(form: &mut Form, listed: &Value) {
+    for c in listed["columns"].as_array().into_iter().flatten() {
+        if let Some(f) = form.fields.iter_mut().find(|f| c["name"] == f.column.as_str()) {
+            if c["kind"] == "binary" {
+                f.kind = "binary".into();
+            }
+            f.readonly |= c["locked"] == true;
+        }
+    }
+}
+
 /// The list of a table, and the form shown beside it.
-fn list_ctx(app: &Office, user: &AdminUser, form: &Form, params: &Params, current: Option<&str>) -> Result<(Value, Links), Out> {
+fn list_ctx(app: &Office, user: &AdminUser, form: &mut Form, params: &Params, current: Option<&str>) -> Result<(Value, Links), Out> {
     let base = format!("/admin/d/{}", form.table);
     let page = param(params, "page").parse::<i64>().unwrap_or(1).max(1);
     let q = param(params, "q").trim().to_string();
@@ -149,11 +164,15 @@ fn list_ctx(app: &Office, user: &AdminUser, form: &Form, params: &Params, curren
     if let Some(o) = &order {
         args["order"] = json!(o);
     }
-    let (items, total, list_error) = match rows(app, user, args) {
-        Ok(r) => (r["items"].as_array().cloned().unwrap_or_default(), r["total"].as_i64().unwrap_or(0), None),
+    let (items, total, more, keyed, list_error) = match rows(app, user, args) {
+        Ok(r) => {
+            fit(form, &r);
+            (r["items"].as_array().cloned().unwrap_or_default(), r["total"].as_i64().unwrap_or(0), r["more"] == true, !r["key"].is_null(), None)
+        }
         Err(e) if e == crate::reach::NOT_THEIRS => return Err(missing()),
-        Err(e) => (vec![], 0, Some(e)),
+        Err(e) => (vec![], 0, false, false, Some(e)),
     };
+    let form: &Form = form;
     let links = links_of(app, user, form);
     let named: HashMap<String, HashMap<String, String>> = links.iter().map(|(c, l)| (c.clone(), l.iter().cloned().collect())).collect();
     let none = HashMap::new();
@@ -188,10 +207,12 @@ fn list_ctx(app: &Office, user: &AdminUser, form: &Form, params: &Params, curren
         .map(|i| {
             let key = key_text(&i["key"]);
             let cells: Vec<Value> = shown.iter().map(|f| json!({ "text": show(f, &i["row"][&f.column], named.get(&f.column).unwrap_or(&none)), "thumb": thumb(f, &i["row"][&f.column]) })).collect();
-            json!({ "key": key, "href": format!("{base}/{}", enc(&key)), "cells": cells, "current": current == Some(key.as_str()) })
+            // A row nothing names (a table without a primary key) has no page of its own.
+            json!({ "key": key, "href": keyed.then(|| format!("{base}/{}", enc(&key))), "cells": cells, "current": current == Some(key.as_str()) })
         })
         .collect();
-    let pages = ((total + PER_PAGE - 1) / PER_PAGE).max(1);
+    // Past what is counted (`appforms::COUNTED`) the pages go on while they are full.
+    let pages = ((total + PER_PAGE - 1) / PER_PAGE).max(1).max(if more && items.len() as i64 == PER_PAGE { page + 1 } else { 0 });
     let sorted: Vec<(&str, &str)> = if order.is_some() { vec![("sort", sort.as_str()), ("dir", if desc { "desc" } else { "asc" })] } else { vec![] };
     let at = |n: i64| {
         let n = n.to_string();
@@ -206,10 +227,10 @@ fn list_ctx(app: &Office, user: &AdminUser, form: &Form, params: &Params, curren
         _ => None,
     };
     let ctx = json!({
-        "heading": form.title, "summary": format!("{total} 条"), "table": form.table, "base": base, "q": q,
+        "heading": form.title, "summary": if more { format!("超过 {total} 条") } else { format!("{total} 条") }, "table": form.table, "base": base, "q": q,
         "searched": !q.is_empty() || !filters.iter().all(|f| f["value"] == ""), "filters": filters, "sort": order.as_ref().map(|_| &sort), "dir": if desc { "desc" } else { "asc" },
         "columns": columns, "rows": list, "pager": pager, "list_error": list_error, "deleted": deleted,
-        "can_change": user.actor().can(Scope::Write), "error": said_error(user, params),
+        "can_change": keyed && user.actor().can(Scope::Write), "error": said_error(user, params),
     });
     Ok((ctx, links))
 }
@@ -280,8 +301,8 @@ fn history_of(form: &Form, entries: &Value, base: &str, links: &Links, may: bool
 
 /// The list, with the form of row `key` (or a new row's) beside it.
 fn page(app: &Office, user: &AdminUser, table: &str, params: &Params, key: Option<&str>, typed: Option<Typed>) -> Result<Out, Out> {
-    let form = form_of(app, table)?;
-    let (mut ctx, links) = list_ctx(app, user, &form, params, key)?;
+    let mut form = form_of(app, table)?;
+    let (mut ctx, links) = list_ctx(app, user, &mut form, params, key)?;
     let base = format!("/admin/d/{}", form.table);
     let may = ctx["can_change"] == true;
     let status = typed.as_ref().map_or(StatusCode::OK, |t| t.status);

@@ -32,10 +32,10 @@
 {% for r in rows -%}
 <tr class="row{% if r.current %} on{% endif %}">
 {%- for c in r.cells %}<td{% if loop.first %} class="lead"{% endif %}{% if c.text %} title="{{ c.text }}"{% endif %}>
-{%- if loop.first %}<a href="{{ r.href|safe }}">{% endif %}
+{%- if loop.first and r.href %}<a href="{{ r.href|safe }}">{% endif %}
 {%- if c.thumb %}<img class="thumb sm" src="{{ c.thumb }}?w=384" alt="">{% endif %}
 {%- if c.text %}{{ c.text|t }}{% elif loop.first %}#{{ r.key }}{% else %}<span class="muted">{{ "未填"|t }}</span>{% endif %}
-{%- if loop.first %}</a>{% endif %}</td>{% endfor %}
+{%- if loop.first and r.href %}</a>{% endif %}</td>{% endfor %}
 </tr>
 {% else -%}
 <tr><td class="empty" colspan="{{ columns|length or 1 }}">{{ ("没有找到符合条件的内容。"|t) if searched else ("这里还没有内容。"|t) }}</td></tr>

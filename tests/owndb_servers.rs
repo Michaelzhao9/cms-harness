@@ -43,7 +43,7 @@ fn kinds() -> Vec<Kind> {
         out.push(Kind {
             name: "MySQL",
             url,
-            reset: "DROP TABLE IF EXISTS stock, notes, kinds, odd, half, drafted, _hc_migrations, _hc_commits",
+            reset: "DROP TABLE IF EXISTS stock, notes, kinds, odd, half, drafted, _hc_migrations, _hc_history, _hc_commits",
             tables: "CREATE TABLE stock(id INT PRIMARY KEY, qty INT NOT NULL); INSERT INTO stock VALUES (1, 0); CREATE TABLE notes(id INT AUTO_INCREMENT PRIMARY KEY, text VARCHAR(100) NOT NULL UNIQUE) DEFAULT CHARSET=utf8mb4;",
             sleep: "SELECT SLEEP(0.3) AS done",
             types: "CREATE TABLE kinds(i INT, b BIGINT, f DOUBLE, t VARCHAR(50), ok BOOLEAN, d DECIMAL(10,2), day DATE, at DATETIME(1), j JSON, n VARCHAR(5)) DEFAULT CHARSET=utf8mb4; CREATE TABLE odd(span POINT); INSERT INTO odd VALUES (POINT(1, 2));",

@@ -726,6 +726,43 @@ impl Driver for Postgres {
         format!("\"{}\"", name.replace('"', "\"\""))
     }
 
+    fn columns(&mut self, table: &str) -> Result<Vec<super::Column>, Fail> {
+        let (rows, _) = self.run(
+            "SELECT a.attname AS name, format_type(a.atttypid, a.atttypmod) AS kind, coalesce((SELECT k.n FROM unnest(i.indkey) WITH ORDINALITY AS k(att, n) WHERE k.att = a.attnum), 0) AS key,
+                    coalesce(to_jsonb(a) ->> 'attgenerated', '') <> '' AS generated
+               FROM pg_attribute a LEFT JOIN pg_index i ON i.indrelid = a.attrelid AND i.indisprimary
+              WHERE a.attrelid = to_regclass(quote_ident(?)) AND a.attnum > 0 AND NOT a.attisdropped
+              ORDER BY a.attnum",
+            &[json!(table)],
+            Want::All,
+        )?;
+        Ok(rows
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| {
+                let (name, kind) = (r["name"].as_str().unwrap_or_default().to_string(), r["kind"].as_str().unwrap_or_default().to_lowercase());
+                let q = self.quote(&name);
+                let binary = kind == "bytea";
+                // What `cell` reads as it is; the rest as Postgres writes it.
+                let read_as_is = ["boolean", "smallint", "integer", "bigint", "real", "double precision", "numeric", "text", "character", "json", "date", "timestamp", "uuid"].iter().any(|t| kind.starts_with(t)) && !kind.ends_with("[]");
+                super::Column {
+                    key: r["key"].as_u64().unwrap_or(0) as usize,
+                    generated: r["generated"] == true,
+                    binary,
+                    read: if binary { format!("octet_length({q})") } else if read_as_is { q.clone() } else { format!("CAST({q} AS TEXT)") },
+                    text: format!("CAST({q} AS TEXT)"),
+                    name,
+                    kind,
+                }
+            })
+            .collect())
+    }
+
+    fn dialect(&self) -> super::Dialect {
+        super::Dialect { like: "ILIKE", returning: true, defaults: "DEFAULT VALUES", row_id: None, overriding: " OVERRIDING SYSTEM VALUE" }
+    }
+
     fn record_table(&mut self) -> Result<(), Fail> {
         self.simple("CREATE TABLE IF NOT EXISTS _hc_migrations(name TEXT PRIMARY KEY, applied_at TEXT NOT NULL, sha TEXT)")?;
         // A row for each commit of a run that had the harness's data to keep too (`ticket`, `appdata::settle`).
@@ -735,6 +772,18 @@ impl Driver for Postgres {
                IF to_regclass('_hc_commits') IS NULL THEN
                  CREATE TABLE _hc_commits(id TEXT PRIMARY KEY, run TEXT, at TIMESTAMPTZ NOT NULL DEFAULT now());
                  CREATE INDEX _hc_commits_at ON _hc_commits(at);
+               END IF;
+             EXCEPTION WHEN duplicate_table OR unique_violation THEN NULL;
+             END $$",
+        )?;
+        // The changes made to its rows by hand (`appforms`), made the same way.
+        self.simple(
+            "DO $$ BEGIN
+               IF to_regclass('_hc_history') IS NULL THEN
+                 CREATE TABLE _hc_history(id BIGSERIAL PRIMARY KEY, at TEXT NOT NULL, actor TEXT NOT NULL, app_table TEXT NOT NULL, row_key TEXT NOT NULL,
+                   old_row TEXT, new_row TEXT, undoes BIGINT);
+                 CREATE INDEX _hc_history_row ON _hc_history(app_table, row_key, id);
+                 CREATE INDEX _hc_history_undoes ON _hc_history(undoes);
                END IF;
              EXCEPTION WHEN duplicate_table OR unique_violation THEN NULL;
              END $$",

@@ -299,15 +299,25 @@ fn data_nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &
     if forms.is_empty() {
         return vec![];
     }
-    let Ok(held) = sys.app(conn) else { return vec![] };
-    let Some(app) = held.as_ref() else { return vec![] };
-    forms
+    // Counted on the system's own database, whatever its kind: a server that does not answer holds up no page
+    // for long, and its tables are listed without their counts.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut app = sys.own_pool(conn, until).and_then(|pool| Ok((pool.take(Some(until))?, pool))).ok();
+    let out = forms
         .iter()
-        .filter_map(|f| {
-            let count: i64 = app.query_row(&format!("SELECT count(*) FROM \"{}\"", f.table), [], |r| r.get(0)).ok()?;
-            Some(json!({ "title": f.title, "href": format!("/admin/d/{}", f.table), "count": count, "here": current == format!("d:{}", f.table) }))
+        .map(|f| {
+            let count = app.as_mut().and_then(|(a, _)| {
+                a.stop_at(Some(until));
+                crate::appforms::count(&mut **a, &f.table).ok()
+            });
+            let count = count.map(|(n, more)| if more { json!(format!("{n}+")) } else { json!(n) });
+            json!({ "title": f.title, "href": format!("/admin/d/{}", f.table), "count": count, "here": current == format!("d:{}", f.table) })
         })
-        .collect()
+        .collect();
+    if let Some((a, pool)) = app {
+        pool.give(a);
+    }
+    out
 }
 
 /// Every surface as the admin shows it: `ends::list` plus where it opens in the workbench.

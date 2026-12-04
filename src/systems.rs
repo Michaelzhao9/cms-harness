@@ -45,7 +45,7 @@ pub struct System {
     /// The site is in several languages, as the last page drawn found it: a kept page then depends on the
     /// languages a browser asks for (`pages::vary`).
     pub many_langs: AtomicBool,
-    /// Its own data (`appdata`) for the back office (its forms, a system taken out), when it is a SQLite file:
+    /// Its own data (`appdata`) for a system taken out, when it is a SQLite file:
     /// opened the first time something asks for it, one holder at a time.
     app: Mutex<Option<Connection>>,
     /// Its own database for function runs (`appdata::Own`): connections, opened at the first run that asks, and the
@@ -70,13 +70,13 @@ pub struct System {
 }
 
 impl System {
-    /// Its own data (`appdata`) as a SQLite file, for the back office: opened (and made) on first use, with every
+    /// Its own data (`appdata`) as a SQLite file, for a system taken out: opened (and made) on first use, with every
     /// published migration it has not had yet applied first (`own_pool`; `conn`: this system's own database, where
     /// the migrations are files). Held for as long as the guard lives: one at a time. A database on a server is not
     /// reached this way, and the caller is told so.
     pub fn app(&self, conn: &Connection) -> Result<std::sync::MutexGuard<'_, Option<Connection>>, String> {
         let Some(file) = crate::appdata::file(&self.home, &self.name) else {
-            return Err(crate::appdata::not_here(&self.name, "后台的表单（forms.json）、手动改行（app_rows）和拿出去（take-out）只能用在 SQLite 的数据上"));
+            return Err(crate::appdata::not_here(&self.name, "拿出去（take-out）只能用在 SQLite 的数据上"));
         };
         self.own_pool(conn, std::time::Instant::now() + std::time::Duration::from_secs(30))?;
         let mut held = self.app.lock().unwrap_or_else(|e| e.into_inner());

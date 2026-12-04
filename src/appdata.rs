@@ -29,7 +29,7 @@
 
 use crate::db::{Connection, Value as Sql};
 pub use crate::owndb::Want;
-use crate::owndb::{Begin, Driver, Ends, Fail};
+use crate::owndb::{Begin, Column, Driver, Ends, Fail};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -137,13 +137,19 @@ pub fn connect_until(home: &Path, name: &str, until: Option<std::time::Instant>)
 }
 
 /// The table that remembers which migrations a system's own data has had, each with a mark of its text (`mark`;
-/// none for one applied before marks were kept), in a SQLite file.
+/// none for one applied before marks were kept), and the one that keeps changes made by hand (`appforms`), in a
+/// SQLite file.
 pub(crate) fn sqlite_record_table(conn: &Connection) -> Result<(), crate::db::Error> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS _hc_migrations(name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')), sha TEXT);")?;
     if !conn.has_column("_hc_migrations", "sha")? {
         conn.execute_batch("ALTER TABLE _hc_migrations ADD COLUMN sha TEXT")?;
     }
-    Ok(())
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _hc_history(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, actor TEXT NOT NULL, app_table TEXT NOT NULL,
+           row_key TEXT NOT NULL, old_row TEXT, new_row TEXT, undoes INTEGER);
+         CREATE INDEX IF NOT EXISTS _hc_history_row ON _hc_history(app_table, row_key, id);
+         CREATE INDEX IF NOT EXISTS _hc_history_undoes ON _hc_history(undoes);",
+    )
 }
 
 /// What a migration's text is remembered by: the same for the same statements, however the file ends its lines.
@@ -153,7 +159,7 @@ fn mark(text: &str) -> String {
 }
 
 /// Now, in UTC, as SQLite's `strftime` writes `format`.
-fn now(format: &str) -> String {
+pub(crate) fn now(format: &str) -> String {
     Connection::open_in_memory().and_then(|c| c.query_row("SELECT strftime(?1, 'now')", [format], |r| r.get(0))).unwrap_or_default()
 }
 
@@ -192,7 +198,8 @@ pub fn copy(home: &Path, name: &str, to: &Path) -> Result<bool, String> {
 /// rows and nothing else, as it leaves when the system is taken out.
 pub fn without_record(file: &Path) -> Result<(), String> {
     let c = Connection::open(file).map_err(|e| format!("打不开拿出去的数据：{e}"))?;
-    c.execute_batch("DROP TABLE IF EXISTS _hc_migrations; VACUUM;").map_err(|e| format!("整理拿出去的数据失败：{e}"))
+    // Who changed which row by hand, and when, is the harness's: it does not leave with the system.
+    c.execute_batch("DROP TABLE IF EXISTS _hc_migrations; DROP TABLE IF EXISTS _hc_history; VACUUM;").map_err(|e| format!("整理拿出去的数据失败：{e}"))
 }
 
 /// System `name`'s own data as a preview's trial run reads and writes it: with the migrations still in the drafts
@@ -359,10 +366,15 @@ fn allowed(text: &str) -> Result<(), String> {
         }
     }
     let lower = t.to_ascii_lowercase();
-    if ["attach ", "detach ", "pragma ", "_hc_migrations", "load_extension"].iter().any(|w| lower.contains(w)) {
-        return Err("sql 不能连别的数据库、改设置，也不能碰迁移记录。".into());
+    if ["attach ", "detach ", "pragma ", "load_extension"].iter().any(|w| lower.contains(w)) || names_harness_table(&lower) {
+        return Err("sql 不能连别的数据库、改设置，也不能碰 harness 自己的表（_hc_ 开头的：迁移记录 _hc_migrations、手动改动的记录 _hc_history）。".into());
     }
     Ok(())
+}
+
+/// Whether `lower` (sql in lowercase) names one of the harness's own tables: a name that begins `_hc_`.
+fn names_harness_table(lower: &str) -> bool {
+    lower.match_indices("_hc_").any(|(at, _)| lower[..at].chars().next_back().is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_')))
 }
 
 /// The values of a script's `sql(…)` for its `?`, in order.
@@ -700,7 +712,7 @@ fn pending(app: &mut dyn Driver, all: Vec<(String, String)>, mark_old: bool, cha
             Some(None) => {}
             // The connection itself refuses another file or a pragma (`Connection::confine`); the migrations'
             // record is the harness's.
-            None if text.to_ascii_lowercase().contains("_hc_migrations") => return Err(format!("迁移 {name} 不能碰迁移记录（_hc_migrations），没有做。")),
+            None if names_harness_table(&text.to_ascii_lowercase()) => return Err(format!("迁移 {name} 不能碰 harness 自己的表（_hc_ 开头的：迁移记录 _hc_migrations、手动改动的记录 _hc_history），没有做。")),
             None => out.push((name, text)),
         }
     }
@@ -1227,7 +1239,16 @@ pub fn describe_in(app: &mut dyn Driver) -> Result<Value, String> {
     let mut out = vec![];
     for (t, columns) in app.tables().map_err(|e| e.said)? {
         let rows = count(app, &t);
-        out.push(json!({ "table": t, "columns": columns, "rows": rows }));
+        // Each column's type as the database names it, and the kind of field it reads as in `forms.json`
+        // (`appforms::kind_of`; `binary`: shown as its size, never changed by hand).
+        let typed = app.columns(&t).map_err(|e| e.said)?;
+        let types: Map<String, Value> = typed.iter().map(|c| (c.name.clone(), json!(c.kind))).collect();
+        let kinds: Map<String, Value> = typed.iter().map(|c| (c.name.clone(), json!(crate::appforms::kind_of(c)))).collect();
+        let mut key: Vec<&Column> = typed.iter().filter(|c| c.key > 0).collect();
+        key.sort_by_key(|c| c.key);
+        let key: Vec<&str> = key.iter().map(|c| c.name.as_str()).collect();
+        let generated: Vec<&str> = typed.iter().filter(|c| c.generated).map(|c| c.name.as_str()).collect();
+        out.push(json!({ "table": t, "columns": columns, "rows": rows, "types": types, "kinds": kinds, "key": key, "generated": generated }));
     }
     let (applied, _) = app.run("SELECT name FROM _hc_migrations ORDER BY name", &[], Want::All).map_err(|e| e.said)?;
     let applied: Vec<Value> = applied.as_array().into_iter().flatten().map(|r| r["name"].clone()).collect();
@@ -1247,8 +1268,9 @@ fn mentions(described: &str, path: &str) -> bool {
 /// route is described in `interface.md`, the migrations apply in order to an empty database, and each table
 /// `forms.json` names is made by them. What is wrong, in plain sentences; empty when all is well. Migrations in
 /// the SQL of a database on a server are not tried here: the publish tries them on the database itself.
-pub fn check(conn: &Connection, name: &str) -> Result<Value, String> {
+pub fn check(conn: &Connection, sys: &crate::System) -> Result<Value, String> {
     use crate::site::Mode;
+    let name = sys.name.as_str();
     let mut problems: Vec<String> = vec![];
     let routes = match crate::site::file(conn, Mode::Preview, ROUTES)? {
         None => vec![],
@@ -1294,10 +1316,26 @@ pub fn check(conn: &Connection, name: &str) -> Result<Value, String> {
     }
     let database = kind(name);
     if database != "SQLite" {
+        let mut note = format!("这个系统的数据在 {database} 里：迁移按 {database} 的写法写，这里没有试；发布时在那个数据库上做，做不成就不发布。");
         if crate::site::file(conn, Mode::Preview, FORMS)?.is_some() {
-            problems.push(format!("{FORMS}：后台的表单只能用在 SQLite 的数据上，这个系统的数据在 {database} 里，表单不会显示。"));
+            // The tables there now, and those the migrations make: what the forms may show once published.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let live = (|| -> Result<Vec<String>, String> {
+                let pool = sys.own_pool(conn, until)?;
+                let mut app = pool.take(Some(until))?;
+                app.stop_at(Some(until));
+                let tables = app.tables().map(|t| t.into_iter().map(|(t, _)| t).collect()).map_err(|e| e.said);
+                pool.give(app);
+                tables
+            })();
+            match live {
+                Ok(mut tables) => {
+                    tables.extend(migrations(conn, Mode::Preview)?.iter().flat_map(|(_, text)| created(text)));
+                    forms_made(conn, &tables, &mut problems)?;
+                }
+                Err(e) => note.push_str(&format!("{FORMS} 里的表没有核对：{e}")),
+            }
         }
-        let note = format!("这个系统的数据在 {database} 里：迁移按 {database} 的写法写，这里没有试；发布时在那个数据库上做，做不成就不发布。");
         return Ok(json!({ "ok": problems.is_empty(), "problems": problems, "routes": routes.len(), "database": database, "note": note }));
     }
     // The migrations, drafted, in order, on an empty database: what a new copy of the system would make.
@@ -1310,7 +1348,13 @@ pub fn check(conn: &Connection, name: &str) -> Result<Value, String> {
         }
     }
     let tables = empty.tables().map_err(|e| e.to_string())?;
-    if let Some(text) = crate::site::file(conn, Mode::Preview, FORMS)? {
+    forms_made(conn, &tables, &mut problems)?;
+    Ok(json!({ "ok": problems.is_empty(), "problems": problems, "routes": routes.len(), "tables": tables }))
+}
+
+/// Each table the drafted `forms.json` names is one of `tables`, else it is said in `problems`.
+fn forms_made(conn: &Connection, tables: &[String], problems: &mut Vec<String>) -> Result<(), String> {
+    if let Some(text) = crate::site::file(conn, crate::site::Mode::Preview, FORMS)? {
         if let Ok(Value::Array(forms)) = serde_json::from_str::<Value>(&text) {
             for f in forms {
                 let t = f["table"].as_str().unwrap_or_default();
@@ -1320,7 +1364,23 @@ pub fn check(conn: &Connection, name: &str) -> Result<Value, String> {
             }
         }
     }
-    Ok(json!({ "ok": problems.is_empty(), "problems": problems, "routes": routes.len(), "tables": tables }))
+    Ok(())
+}
+
+/// The tables a migration makes (`CREATE TABLE [IF NOT EXISTS] name`), by name as written, without quotes.
+fn created(text: &str) -> Vec<String> {
+    let words: Vec<&str> = text.split(|c: char| c.is_whitespace() || c == '(').filter(|w| !w.is_empty()).collect();
+    let lower: Vec<String> = words.iter().map(|w| w.to_ascii_lowercase()).collect();
+    let mut out = vec![];
+    for i in 0..lower.len().saturating_sub(2) {
+        if lower[i] == "create" && lower[i + 1] == "table" {
+            let at = if lower.get(i + 2).map(String::as_str) == Some("if") { i + 5 } else { i + 2 };
+            if let Some(name) = words.get(at) {
+                out.push(name.trim_matches(|c| c == '"' || c == '`').to_string());
+            }
+        }
+    }
+    out
 }
 
 /// How the back office shows the system's own tables.
@@ -1635,6 +1695,8 @@ mod tests {
         assert!(allowed("SELECT 1; DELETE FROM t").is_err());
         assert!(allowed("ATTACH 'x.db' AS x").is_err());
         assert!(allowed("select * from _hc_migrations").is_err());
+        assert!(allowed("DELETE FROM \"_hc_history\"").is_err());
+        assert!(allowed("select my_hc_count from t").is_ok());
     }
 
     #[test]

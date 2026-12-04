@@ -691,7 +691,7 @@ zip_base64 不是有效的 base64：{}。	zip_base64 is not valid base64: {}.
 迁移 {} 在现在的数据上做不成：{}	Migration {} cannot be applied to the data as it is now: {}
 迁移 {} 做不成：里面有不许写的语句（连别的数据库、改设置，或者自己开始、结束事务，比如 COMMIT、ROLLBACK、BEGIN、SAVEPOINT）	Migration {} cannot be applied: it holds a statement that is not allowed (attaching another database, changing a setting, or beginning or ending a transaction itself, such as COMMIT, ROLLBACK, BEGIN, SAVEPOINT)
 迁移 {} 已经在这个系统的数据上做过了，现在的内容和当时不一样，再发布也不会重做一遍：把它改回原样（file:{} 用 discard_draft 放弃改动），新的改动写成下一个迁移，用一个新的文件名	Migration {} was already applied to this system's data and its text is no longer what was applied; publishing will not apply it again: put it back as it was (discard_draft on file:{}) and write the new change as the next migration, under a new file name
-迁移 {} 不能碰迁移记录（_hc_migrations），没有做。	Migration {} may not touch the record of migrations (_hc_migrations); it was not applied.
+迁移 {} 不能碰 harness 自己的表（_hc_ 开头的：迁移记录 _hc_migrations、手动改动的记录 _hc_history），没有做。	Migration {} may not touch the harness's own tables (those whose names begin _hc_: the record of migrations _hc_migrations, the record of changes by hand _hc_history); it was not applied.
 {} {} 要运行的函数 file:{} 不在线上，也不在这次发布里：把它一起发布，或者从 {} 里去掉这个地址	{} {} runs the function file:{}, which is neither live nor part of this release: publish it too, or take the address out of {}
 站点文件	Site file
  和 	 and 
@@ -722,6 +722,8 @@ zip_base64 不是有效的 base64：{}。	zip_base64 is not valid base64: {}.
 {} 条有改动	{} changed
 {} 条草稿	{} drafts
 {} 条	{} items
+超过 {} 条	More than {} items
+{} 字节	{} bytes
 {} 条，其中 {}	{} items, {}
 未分组	Ungrouped
 界面“{}”不存在或已删除。	Screen “{}” does not exist or was deleted.

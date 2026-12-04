@@ -1,0 +1,345 @@
+//! The back office's forms over a system's own tables, the same on every kind of database: SQLite always, and each
+//! server the environment names a test database for (`HC_TEST_PG_URL`, `HC_TEST_MYSQL_URL`), emptied first. The
+//! tests take turns: the system's address is the process's environment.
+//!
+//! `HC_TEST_MILLION=1` also runs the list of a table of a million rows on each.
+mod common;
+use cms_harness::owndb;
+use common::*;
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+
+static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct Kind {
+    name: &'static str,
+    /// None: the system's own `app.db`.
+    url: Option<String>,
+    reset: &'static str,
+    /// `products` (a key the database numbers, a column of bytes, one it works out), `pairs` (a key of two
+    /// columns), `loose` (no key); one row with bytes in `products`, two in `loose`.
+    tables: &'static str,
+    /// `big`: a million rows, an index on `n`.
+    big: &'static str,
+}
+
+const DIGITS: &str = "CREATE TABLE digits(i INTEGER); INSERT INTO digits VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);";
+
+fn kinds() -> Vec<Kind> {
+    let mut out = vec![Kind {
+        name: "SQLite",
+        url: None,
+        reset: "",
+        tables: r"CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT, price NUMERIC, on_sale BOOLEAN NOT NULL DEFAULT 0, at TIMESTAMP, info JSON, pic BLOB,
+                    doubled NUMERIC GENERATED ALWAYS AS (price * 2) VIRTUAL);
+                  CREATE INDEX products_price ON products(price);
+                  CREATE TABLE pairs(a INTEGER NOT NULL, b TEXT NOT NULL, note TEXT, PRIMARY KEY(a, b));
+                  CREATE TABLE loose(name TEXT, n INTEGER);
+                  INSERT INTO products(name, pic) VALUES ('带图的', X'010203');
+                  INSERT INTO loose VALUES ('甲', 1), ('乙', 2);",
+        big: "CREATE TABLE big(id INTEGER PRIMARY KEY, n INTEGER NOT NULL, label TEXT);",
+    }];
+    if let Ok(url) = std::env::var("HC_TEST_PG_URL") {
+        out.push(Kind {
+            name: "Postgres",
+            url: Some(url),
+            reset: "DROP SCHEMA public CASCADE; CREATE SCHEMA public;",
+            tables: r"CREATE TABLE products(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name TEXT NOT NULL, kind TEXT, price NUMERIC(10,2), on_sale BOOLEAN NOT NULL DEFAULT false,
+                        at TIMESTAMPTZ, info JSONB, pic BYTEA, doubled NUMERIC GENERATED ALWAYS AS (price * 2) STORED);
+                      CREATE INDEX products_price ON products(price);
+                      CREATE TABLE pairs(a INTEGER NOT NULL, b TEXT NOT NULL, note TEXT, PRIMARY KEY(a, b));
+                      CREATE TABLE loose(name TEXT, n INTEGER);
+                      INSERT INTO products(name, pic) VALUES ('带图的', '\x010203');
+                      INSERT INTO loose VALUES ('甲', 1), ('乙', 2);",
+            big: "CREATE TABLE big(id BIGINT PRIMARY KEY, n INTEGER NOT NULL, label TEXT);",
+        });
+    }
+    if let Ok(url) = std::env::var("HC_TEST_MYSQL_URL") {
+        out.push(Kind {
+            name: "MySQL",
+            url: Some(url),
+            reset: "DROP TABLE IF EXISTS products, pairs, loose, ghost, big, digits, _hc_migrations, _hc_history, _hc_commits",
+            tables: r"CREATE TABLE products(id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100) NOT NULL, kind VARCHAR(20), price DECIMAL(10,2), on_sale BOOLEAN NOT NULL DEFAULT 0,
+                        at DATETIME, info JSON, pic BLOB, doubled DECIMAL(12,2) AS (price * 2) STORED, KEY products_price(price)) DEFAULT CHARSET=utf8mb4;
+                      CREATE TABLE pairs(a INT NOT NULL, b VARCHAR(20) NOT NULL, note TEXT, PRIMARY KEY(a, b)) DEFAULT CHARSET=utf8mb4;
+                      CREATE TABLE loose(name VARCHAR(20), n INT) DEFAULT CHARSET=utf8mb4;
+                      INSERT INTO products(name, pic) VALUES ('带图的', X'010203');
+                      INSERT INTO loose VALUES ('甲', 1), ('乙', 2);",
+            big: "CREATE TABLE big(id INT PRIMARY KEY, n INT NOT NULL, label VARCHAR(20)) DEFAULT CHARSET=utf8mb4;",
+        });
+    }
+    out
+}
+
+const FORMS: &str = r#"[
+  {"table": "products", "title": "产品", "title_column": "name", "order": "id desc", "fields": [
+    {"column": "name", "label": "名称", "kind": "text"},
+    {"column": "kind", "label": "种类", "kind": "choice", "options": ["鼓", "镲"]},
+    {"column": "price", "label": "价格", "kind": "money"},
+    {"column": "on_sale", "label": "在售", "kind": "yes_no"},
+    {"column": "at", "label": "上架", "kind": "datetime"},
+    {"column": "pic", "label": "图", "kind": "text"},
+    {"column": "doubled", "label": "两倍", "kind": "number"}
+  ]},
+  {"table": "pairs", "title": "成对", "fields": [{"column": "a", "kind": "number"}, {"column": "b", "kind": "text"}, {"column": "note", "kind": "text"}]},
+  {"table": "loose", "title": "没有主键", "fields": [{"column": "name", "kind": "text"}, {"column": "n", "kind": "number"}]}
+]"#;
+
+/// Points the system's own database at `kind`'s, emptied.
+fn point(kind: &Kind) {
+    match &kind.url {
+        Some(url) => {
+            std::env::set_var("HC_SYSTEM_DB_SITE", url);
+            owndb::connect(url, "site").unwrap().batch(kind.reset).unwrap();
+        }
+        None => std::env::remove_var("HC_SYSTEM_DB_SITE"),
+    }
+}
+
+/// A fresh app on `kind`, with its tables and the forms over them published.
+fn on(kind: &Kind) -> cms_harness::Shared {
+    point(kind);
+    let app = pooled_app();
+    let b = builder();
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/001-shop.sql", "content": kind.tables, "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/forms.json", "content": FORMS, "note": "t" }));
+    publish_all(&app);
+    app
+}
+
+fn rows(app: &cms_harness::Shared, args: Value) -> Value {
+    ok(app, &builder(), "app_rows", args)
+}
+
+fn refused(app: &cms_harness::Shared, args: Value) -> String {
+    err(app, &builder(), "app_rows", args)
+}
+
+/// A number as any kind hands it back: JSON, or the text of a `NUMERIC`/`DECIMAL`.
+fn num(v: &Value) -> f64 {
+    v.as_f64().or_else(|| v.as_str()?.parse().ok()).unwrap_or(f64::NAN)
+}
+
+fn names(list: &Value) -> Vec<&str> {
+    list["items"].as_array().unwrap().iter().map(|i| i["row"]["name"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn rows_are_found_ordered_paged_changed_and_taken_back_alike_on_every_kind() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let k = kind.name;
+        let cajon = rows(&app, json!({ "table": "products", "action": "add", "values": { "name": "Cajon 鼓", "kind": "鼓", "price": 680, "on_sale": 1 } }))["key"].clone();
+        rows(&app, json!({ "table": "products", "action": "add", "values": { "name": "snare 军鼓", "kind": "鼓", "price": 300, "on_sale": 0 } }));
+        rows(&app, json!({ "table": "products", "action": "add", "values": { "name": "50% 吊镲", "kind": "镲", "price": 120.5, "info": "{\"a\": 1}" } }));
+        assert_eq!(cajon, json!(2), "{k}");
+
+        // What each column is: bytes and what the database works out are not changed by hand.
+        let all = rows(&app, json!({ "table": "products" }));
+        assert_eq!((all["total"].as_i64(), all["more"].as_bool(), all["key"].as_str()), (Some(4), Some(false), Some("id")), "{k}: {all}");
+        let kinds: Vec<(String, String, bool)> = all["columns"].as_array().unwrap().iter().map(|c| (c["name"].as_str().unwrap().into(), c["kind"].as_str().unwrap().into(), c["locked"] == true)).collect();
+        let want = [("id", "number", false), ("name", "text", false), ("kind", "text", false), ("price", "number", false), ("on_sale", "yes_no", false), ("at", "datetime", false), ("info", "long_text", false), ("pic", "binary", true), ("doubled", "number", true)];
+        assert_eq!(kinds, want.map(|(a, b, c)| (a.to_string(), b.to_string(), c)), "{k}");
+        // Newest first, as the form orders it; bytes as how many there are.
+        assert_eq!(names(&all), ["50% 吊镲", "snare 军鼓", "Cajon 鼓", "带图的"], "{k}");
+        assert_eq!(all["items"][3]["row"]["pic"], 3, "{k}");
+
+        // Found the same way: letters of either case, and `%` or `_` as themselves.
+        assert_eq!(names(&rows(&app, json!({ "table": "products", "search": "cajon" }))), ["Cajon 鼓"], "{k}");
+        assert_eq!(names(&rows(&app, json!({ "table": "products", "search": "%" }))), ["50% 吊镲"], "{k}");
+        assert_eq!(rows(&app, json!({ "table": "products", "search": "_" }))["total"], 0, "{k}");
+        let drums = rows(&app, json!({ "table": "products", "filter": { "kind": "鼓" }, "order": "price desc" }));
+        assert_eq!(names(&drums), ["Cajon 鼓", "snare 军鼓"], "{k}");
+        assert_eq!(names(&rows(&app, json!({ "table": "products", "filter": { "price": null } }))), ["带图的"], "{k}");
+        let second = rows(&app, json!({ "table": "products", "filter": { "kind": "鼓" }, "order": "price asc", "limit": 1, "offset": 1 }));
+        assert_eq!((names(&second), second["total"].as_i64()), (vec!["Cajon 鼓"], Some(2)), "{k}");
+        assert!(refused(&app, json!({ "table": "products", "order": "nope desc" })).contains("排序"), "{k}");
+
+        // Changed: a time without a zone is taken as UTC; what the database works out follows.
+        let changed = rows(&app, json!({ "table": "products", "action": "change", "key": "2", "values": { "price": 700, "at": "2026-03-01 10:20" } }));
+        assert_eq!(num(&changed["row"]["doubled"]), 1400.0, "{k}: {changed}");
+        assert!(changed["row"]["at"].as_str().unwrap().starts_with("2026-03-01 10:20"), "{k}: {changed}");
+        let got = rows(&app, json!({ "table": "products", "action": "get", "key": 2 }));
+        assert!(got["on_sale"] == true || got["on_sale"] == 1, "{k}: {got}");
+        assert!(refused(&app, json!({ "table": "products", "action": "change", "key": 2, "values": { "doubled": 1 } })).contains("数据库自己算出来的"), "{k}");
+        assert!(refused(&app, json!({ "table": "products", "action": "change", "key": 2, "values": { "pic": "x" } })).contains("二进制"), "{k}");
+        // A row with bytes is not deleted by hand: taken back, they could not be put back.
+        assert!(refused(&app, json!({ "table": "products", "action": "delete", "key": 1 })).contains("二进制"), "{k}");
+
+        // Deleted, then taken back whole with its own number (one the database numbers itself included), then
+        // the change before it taken back.
+        rows(&app, json!({ "table": "products", "action": "delete", "key": 2 }));
+        let history = rows(&app, json!({ "table": "products", "action": "history", "key": 2 }));
+        let whats: Vec<&str> = history.as_array().unwrap().iter().map(|h| h["what"].as_str().unwrap()).collect();
+        assert_eq!(whats, ["delete", "change", "add"], "{k}");
+        rows(&app, json!({ "table": "products", "action": "undo", "change_id": history[0]["id"] }));
+        let back = rows(&app, json!({ "table": "products", "action": "get", "key": 2 }));
+        assert_eq!((back["name"].as_str(), num(&back["price"]), num(&back["doubled"])), (Some("Cajon 鼓"), 700.0, 1400.0), "{k}: {back}");
+        rows(&app, json!({ "table": "products", "action": "undo", "change_id": history[1]["id"] }));
+        assert_eq!(num(&rows(&app, json!({ "table": "products", "action": "get", "key": 2 }))["price"]), 680.0, "{k}");
+
+        // Many at once, each kept, taken back together.
+        let many = rows(&app, json!({ "table": "products", "action": "change_many", "filter": { "kind": "鼓" }, "compute": { "price": "price + 1" } }));
+        assert_eq!(many["changed"], 2, "{k}: {many}");
+        rows(&app, json!({ "table": "products", "action": "undo", "change_ids": many["history"] }));
+        assert_eq!(num(&rows(&app, json!({ "table": "products", "action": "get", "key": 3 }))["price"]), 300.0, "{k}");
+        assert_eq!(rows(&app, json!({ "table": "products", "action": "delete_many", "filter": { "kind": "镲" } }))["deleted"], 1, "{k}");
+        assert_eq!(rows(&app, json!({ "table": "products" }))["total"], 3, "{k}");
+    }
+}
+
+#[tokio::test]
+async fn a_key_of_several_columns_names_a_row_and_a_table_without_one_is_listed() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let k = kind.name;
+        let made = rows(&app, json!({ "table": "pairs", "action": "add", "values": { "a": 1, "b": "x", "note": "一" } }));
+        assert_eq!(made["key"], json!({ "a": 1, "b": "x" }), "{k}: {made}");
+        rows(&app, json!({ "table": "pairs", "action": "add", "values": { "a": 1, "b": "y" } }));
+        let list = rows(&app, json!({ "table": "pairs", "order": "b asc" }));
+        assert_eq!((list["key"].clone(), list["items"][1]["key"].clone()), (json!(["a", "b"]), json!({ "a": 1, "b": "y" })), "{k}: {list}");
+        // As an address carries it, or as the tool writes it.
+        assert_eq!(rows(&app, json!({ "table": "pairs", "action": "get", "key": "{\"a\": \"1\", \"b\": \"x\"}" }))["note"], "一", "{k}");
+        rows(&app, json!({ "table": "pairs", "action": "change", "key": { "a": 1, "b": "x" }, "values": { "note": "二" } }));
+        let history = rows(&app, json!({ "table": "pairs", "action": "history", "key": { "a": 1, "b": "x" } }));
+        assert_eq!(history.as_array().unwrap().len(), 2, "{k}: {history}");
+        rows(&app, json!({ "table": "pairs", "action": "undo", "change_id": history[0]["id"] }));
+        assert_eq!(rows(&app, json!({ "table": "pairs", "action": "get", "key": { "a": 1, "b": "x" } }))["note"], "一", "{k}");
+        assert!(refused(&app, json!({ "table": "pairs", "action": "get", "key": 1 })).contains("\"a\""), "{k}");
+        rows(&app, json!({ "table": "pairs", "action": "delete", "key": { "a": 1, "b": "y" } }));
+        assert_eq!(rows(&app, json!({ "table": "pairs" }))["total"], 1, "{k}");
+
+        // A table without a key: listed everywhere; changed by SQLite's row number, on a server not at all.
+        let loose = rows(&app, json!({ "table": "loose", "order": "n asc" }));
+        assert_eq!((loose["total"].as_i64(), names(&loose)), (Some(2), vec!["甲", "乙"]), "{k}: {loose}");
+        let s = admin_session(&app, "builder").await;
+        let (_, _, page) = get_with(&app, "/admin/d/loose", Some(&s.0)).await;
+        assert!(page.contains("甲"), "{k}: {page}");
+        if kind.url.is_none() {
+            assert_eq!(loose["key"], "rowid", "{k}");
+            rows(&app, json!({ "table": "loose", "action": "change", "key": loose["items"][0]["key"], "values": { "n": 5 } }));
+            assert!(page.contains("href=\"/admin/d/loose/1\""), "{k}: {page}");
+        } else {
+            assert_eq!((loose["key"].clone(), loose["items"][0]["key"].clone()), (Value::Null, Value::Null), "{k}");
+            assert!(refused(&app, json!({ "table": "loose", "action": "add", "values": { "n": 5 } })).contains("没有主键"), "{k}");
+            assert!(!page.contains("href=\"/admin/d/loose/"), "{k}: no row has a page of its own: {page}");
+        }
+
+        // The pages: a row of two columns at its own address; bytes by their size.
+        let (_, _, page) = get_with(&app, "/admin/d/pairs", Some(&s.0)).await;
+        let at = page.find("href=\"/admin/d/pairs/").unwrap_or_else(|| panic!("{k}: {page}")) + "href=\"".len();
+        let href = &page[at..at + page[at..].find('"').unwrap()];
+        let (status, _, row) = get_with(&app, href, Some(&s.0)).await;
+        assert!(status.is_success() && row.contains("value=\"一\""), "{k}: {href} {status} {row}");
+        let (_, _, row) = get_with(&app, "/admin/d/products/1", Some(&s.0)).await;
+        assert!(row.contains("3 字节") && !row.contains("name=\"v.pic\"") && !row.contains("name=\"v.doubled\""), "{k}: {row}");
+        // Saved from the page as from the tool: a yes or no in whatever the database keeps it as.
+        let (status, _, body) = post_form(&app, "/admin/d/products", Some(&s), &[("v.name", "踩镲"), ("v.on_sale", "1"), ("v.price", "9.9")]).await;
+        assert_eq!(status.as_u16(), 303, "{k}: {body}");
+        let found = rows(&app, json!({ "table": "products", "search": "踩镲" }));
+        assert!(found["items"][0]["row"]["on_sale"] == true || found["items"][0]["row"]["on_sale"] == 1, "{k}: {found}");
+    }
+}
+
+#[tokio::test]
+async fn the_checks_and_the_listing_see_the_tables_of_every_kind() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let k = kind.name;
+        let b = builder();
+        let listed = ok(&app, &b, "app_data", json!({}));
+        let products = listed["tables"].as_array().unwrap().iter().find(|t| t["table"] == "products").unwrap_or_else(|| panic!("{k}: {listed}"));
+        assert_eq!((products["kinds"]["pic"].as_str(), products["kinds"]["on_sale"].as_str(), products["key"].clone(), products["generated"].clone()), (Some("binary"), Some("yes_no"), json!(["id"]), json!(["doubled"])), "{k}: {products}");
+        assert!(!listed.to_string().contains("_hc_"), "{k}: the harness's own tables are not listed: {listed}");
+        assert_eq!(ok(&app, &b, "app_data", json!({ "drafted": true }))["tables"].as_array().map(Vec::len), listed["tables"].as_array().map(Vec::len), "{k}");
+
+        // A form over a table nothing makes is said; one a drafted migration makes is not.
+        let forms = FORMS.replacen('[', r#"[{"table": "ghost", "fields": [{"column": "x", "kind": "text"}]},"#, 1);
+        ok(&app, &b, "write_site_file", json!({ "path": "_server/forms.json", "content": forms, "note": "t" }));
+        let checked = ok(&app, &b, "check_system", json!({}));
+        assert!(checked["problems"].to_string().contains("ghost"), "{k}: {checked}");
+        ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/002-ghost.sql", "content": "CREATE TABLE ghost(id INTEGER PRIMARY KEY, x TEXT);", "note": "t" }));
+        let checked = ok(&app, &b, "check_system", json!({}));
+        assert!(!checked["problems"].to_string().contains("ghost"), "{k}: {checked}");
+        // Scripts and migrations leave the harness's own tables alone.
+        assert!(err(&app, &b, "app_data", json!({ "sql": "SELECT * FROM _hc_history" })).contains("_hc_"), "{k}");
+    }
+}
+
+#[tokio::test]
+async fn changes_kept_by_an_older_version_are_brought_over_once() {
+    let _one = ONE.lock().await;
+    let kind = kinds().remove(0);
+    let app = on(&kind);
+    rows(&app, json!({ "table": "loose", "action": "list" }));
+    // As an older version kept them: in the system's database.
+    app.conn().execute_batch(cms_harness::appforms::SCHEMA).unwrap();
+    app.conn()
+        .execute("INSERT INTO app_history(id, actor, app_table, row_key, old_row, new_row) VALUES (7, 'old@test', 'pairs', '{\"a\":1,\"b\":\"x\"}', NULL, '{\"a\":1,\"b\":\"x\",\"note\":\"旧\"}')", [])
+        .unwrap();
+    rows(&app, json!({ "table": "pairs", "action": "add", "values": { "a": 1, "b": "x", "note": "旧" } }));
+    let history = rows(&app, json!({ "table": "pairs", "action": "history", "key": { "a": 1, "b": "x" } }));
+    let ids: Vec<i64> = history.as_array().unwrap().iter().map(|h| h["id"].as_i64().unwrap()).collect();
+    assert_eq!(ids, [8, 7], "{history}");
+    assert_eq!(history[1]["actor"], "old@test");
+}
+
+/// A page of 50 rows of a million, ordered by an indexed column: read through the tool and the page, and the
+/// database's plan for the same statement read no whole table.
+#[tokio::test]
+async fn a_page_of_fifty_of_a_million_rows_reads_no_whole_table() {
+    if std::env::var("HC_TEST_MILLION").is_err() {
+        eprintln!("HC_TEST_MILLION not set: not run");
+        return;
+    }
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        point(&kind);
+        let app = pooled_app();
+        let b = builder();
+        let d = "(a.i + 10 * b.i + 100 * c.i + 1000 * e.i + 10000 * f.i + 100000 * g.i + 1)";
+        let fill = format!("{}\n{DIGITS}\nINSERT INTO big(id, n) SELECT {d}, ({d} * 997) % 1000003 FROM digits a, digits b, digits c, digits e, digits f, digits g;\nCREATE INDEX big_n ON big(n);\nDROP TABLE digits;", kind.big);
+        ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/001-big.sql", "content": fill, "note": "t" }));
+        ok(&app, &b, "write_site_file", json!({ "path": "_server/forms.json", "content": r#"[{"table": "big", "order": "n desc", "fields": [{"column": "n", "kind": "number"}]}]"#, "note": "t" }));
+        let started = Instant::now();
+        publish_all(&app);
+        eprintln!("{}: a million rows made in {:?}", kind.name, started.elapsed());
+        // The statement `appforms::list` makes for that page, as each database plans it: no reading of the whole
+        // table, no sorting of it. (Its count reads at most 10001 entries, whatever the plan says.)
+        let (explain, sql) = match kind.name {
+            "SQLite" => ("EXPLAIN QUERY PLAN ", r#"SELECT "id", "n", "label" FROM "big" ORDER BY "n" DESC, "id" DESC LIMIT 50 OFFSET 0"#),
+            "Postgres" => ("EXPLAIN ", r#"SELECT "id", "n", "label" FROM "big" ORDER BY "n" DESC, "id" DESC LIMIT 50 OFFSET 0"#),
+            _ => ("EXPLAIN ", "SELECT `id`, `n`, `label` FROM `big` ORDER BY `n` DESC, `id` DESC LIMIT 50 OFFSET 0"),
+        };
+        let mut c = cms_harness::appdata::connect(&app.data_dir, "site").unwrap();
+        // MySQL plans by statistics it brings up to date in the background, seconds after a load: until then it
+        // takes the table for the one page it had when made, and sorts all of it (measured: 158 ms a page here).
+        if kind.name == "MySQL" {
+            c.batch("ANALYZE TABLE big").unwrap();
+        }
+        let plan = c.run(&format!("{explain}{sql}"), &[], owndb::Want::All).unwrap().0;
+        let text: String = plan.as_array().unwrap().iter().map(|r| format!("{r}\n")).collect();
+        eprintln!("{}: {text}", kind.name);
+        let whole = ["SCAN big\"", "TEMP B-TREE", "Seq Scan", "\"ALL\"", "filesort"].iter().any(|w| text.contains(w)) || text.replace("Incremental Sort", "").contains("Sort  (");
+        assert!(!whole, "{}: {text}", kind.name);
+        rows(&app, json!({ "table": "big", "limit": 1 }));
+        let mut best = Duration::MAX;
+        for _ in 0..5 {
+            let started = Instant::now();
+            let list = rows(&app, json!({ "table": "big", "limit": 50 }));
+            best = best.min(started.elapsed());
+            eprintln!("{}: {:?}", kind.name, started.elapsed());
+            assert_eq!((list["items"].as_array().unwrap().len(), list["total"].as_i64(), list["more"].as_bool()), (50, Some(10_000), Some(true)), "{}", kind.name);
+            assert!(list["items"][0]["row"]["n"].as_i64() >= list["items"][1]["row"]["n"].as_i64(), "{}", kind.name);
+        }
+        let s = admin_session(&app, "builder").await;
+        let started = Instant::now();
+        let (status, _, page) = get_with(&app, "/admin/d/big", Some(&s.0)).await;
+        let paged = started.elapsed();
+        assert!(status.is_success() && page.contains("超过 10000 条"), "{}: {page}", kind.name);
+        eprintln!("{}: 50 rows of a million through the tool, best of 5: {best:?}; the page: {paged:?}", kind.name);
+    }
+}

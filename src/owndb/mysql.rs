@@ -521,8 +521,49 @@ impl Driver for Mysql {
         format!("`{}`", name.replace('`', "``"))
     }
 
+    fn columns(&mut self, table: &str) -> Result<Vec<super::Column>, Fail> {
+        let (rows, _) = self.run(
+            "SELECT c.column_name AS name, lower(c.column_type) AS kind, coalesce(k.ordinal_position, 0) AS `key`, c.generation_expression <> '' AS `generated`
+               FROM information_schema.columns c LEFT JOIN information_schema.key_column_usage k
+                 ON k.table_schema = c.table_schema AND k.table_name = c.table_name AND k.column_name = c.column_name AND k.constraint_name = 'PRIMARY'
+              WHERE c.table_schema = DATABASE() AND c.table_name = ?
+              ORDER BY c.ordinal_position",
+            &[json!(table)],
+            Want::All,
+        )?;
+        Ok(rows
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| {
+                let (name, kind) = (r["name"].as_str().unwrap_or_default().to_string(), r["kind"].as_str().unwrap_or_default().to_string());
+                let q = self.quote(&name);
+                // Bytes, and shapes kept as bytes.
+                let binary = ["blob", "binary", "geometry", "point", "linestring", "polygon"].iter().any(|t| kind.contains(t));
+                super::Column {
+                    key: r["key"].as_u64().unwrap_or(0) as usize,
+                    generated: r["generated"].as_i64() == Some(1),
+                    binary,
+                    read: if binary { format!("OCTET_LENGTH({q})") } else { q.clone() },
+                    text: format!("CAST({q} AS CHAR)"),
+                    name,
+                    kind,
+                }
+            })
+            .collect())
+    }
+
+    fn dialect(&self) -> super::Dialect {
+        super::Dialect { like: "LIKE", returning: false, defaults: "() VALUES ()", row_id: None, overriding: "" }
+    }
+
     fn record_table(&mut self) -> Result<(), Fail> {
         self.batch("CREATE TABLE IF NOT EXISTS _hc_migrations(name VARCHAR(255) PRIMARY KEY, applied_at VARCHAR(32) NOT NULL, sha VARCHAR(64))")?;
+        self.batch(
+            "CREATE TABLE IF NOT EXISTS _hc_history(id BIGINT AUTO_INCREMENT PRIMARY KEY, at VARCHAR(32) NOT NULL, actor VARCHAR(255) NOT NULL,
+               app_table VARCHAR(64) NOT NULL, row_key TEXT NOT NULL, old_row LONGTEXT, new_row LONGTEXT, undoes BIGINT,
+               KEY _hc_history_row(app_table, row_key(191), id), KEY _hc_history_undoes(undoes)) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4",
+        )?;
         // A row for each commit that wrote, to ask after it by (`ticket`); `run` says which run, when it had the
         // harness's data to keep too (`appdata::settle`).
         self.batch("CREATE TABLE IF NOT EXISTS _hc_commits(id VARCHAR(32) PRIMARY KEY, run TEXT, at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY _hc_commits_at(at)) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4")

@@ -269,6 +269,34 @@ impl Driver for Sqlite {
         format!("\"{}\"", name.replace('"', "\"\""))
     }
 
+    fn columns(&mut self, table: &str) -> Result<Vec<super::Column>, Fail> {
+        let (rows, _) = self.run("SELECT name, lower(type) AS kind, pk, hidden FROM pragma_table_xinfo(?)", &[json!(table)], Want::All)?;
+        Ok(rows
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| {
+                let (name, kind) = (r["name"].as_str().unwrap_or_default().to_string(), r["kind"].as_str().unwrap_or_default().to_string());
+                let q = self.quote(&name);
+                let binary = kind.contains("blob");
+                super::Column {
+                    key: r["pk"].as_u64().unwrap_or(0) as usize,
+                    // 2 and 3: worked out from the other columns, kept or not.
+                    generated: matches!(r["hidden"].as_i64(), Some(2 | 3)),
+                    binary,
+                    read: if binary { format!("length(CAST({q} AS BLOB))") } else { q.clone() },
+                    text: format!("CAST({q} AS TEXT)"),
+                    name,
+                    kind,
+                }
+            })
+            .collect())
+    }
+
+    fn dialect(&self) -> super::Dialect {
+        super::Dialect { like: "LIKE", returning: true, defaults: "DEFAULT VALUES", row_id: Some("rowid"), overriding: "" }
+    }
+
     fn record_table(&mut self) -> Result<(), Fail> {
         crate::appdata::sqlite_record_table(&self.conn).map_err(|e| self.fail(e, false))
     }

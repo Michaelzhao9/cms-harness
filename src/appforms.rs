@@ -2,23 +2,31 @@
 //! rows by hand, kept so that it can be taken back.
 //!
 //! `_server/forms.json`, among the system's site files (drafted and published like the rest), says which tables of
-//! `app.db` the back office shows and how: for each, its plain name, the column a row is called by, the order of the
+//! the system's own database the back office shows and how: for each, its plain name, the column a row is called by, the order of the
 //! list, and the fields, each a column with a plain label and a kind. A column no field names is not shown; a table
 //! no form names is not in the back office; no file, nothing. The AI writes the file with the file tools.
 //!
-//! A change by hand goes live at once (decision 5 of phase 2): the row is written in `app.db`, and what it was before
-//! and after, who and when, is kept in the system's own database (`app_history`), from where the row's page takes it
-//! back with one click. The pages and the `app_rows` tool are one path: the tool.
+//! A change by hand goes live at once (decision 5 of phase 2): the row is written in the system's own database,
+//! whatever its kind, and what it was before and after, who and when, is kept beside it (`_hc_history`), in the same
+//! transaction, from where the row's page takes it back with one click. The pages and the `app_rows` tool are one
+//! path: the tool.
+//!
+//! Each column reads as a kind of field (`kind_of`). Bytes are shown as how many there are, and a column the
+//! database works out itself is shown as it is: neither is changed by hand. A table without a primary key on a server
+//! is listed, never changed (nothing names one of its rows); a key of several columns is written `{"a": 1, "b": 2}`.
 
-use crate::appdata::{json_of, param};
+use crate::appdata::json_of;
 use crate::auth::Actor;
-use crate::db::{Connection, OptionalExtension, Value as Sql};
+use crate::db::Connection;
+use crate::owndb::{Begin, Column, Driver, Fail, Want};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 /// The forms file.
 pub const FORMS: &str = "_server/forms.json";
 
+/// Where changes by hand were kept before they moved into the system's own database (`_hc_history`), in the
+/// system's database: kept for an older version, and brought over once (`adopt`).
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS app_history(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL DEFAULT (datetime('now')),
   actor TEXT NOT NULL, app_table TEXT NOT NULL, row_key TEXT NOT NULL, old_row TEXT, new_row TEXT, undoes INTEGER);
@@ -76,10 +84,6 @@ impl Form {
 /// A name of a table or a column as forms may say it: letters, digits and `_`, never the harness's own.
 fn ident(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && !s.starts_with(|c: char| c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !s.starts_with("_hc_") && !s.starts_with("sqlite_")
-}
-
-fn quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
 }
 
 /// `column` or `column asc|desc`: (column, descending).
@@ -192,68 +196,221 @@ pub fn form(conn: &Connection, table: &str) -> Result<Option<Form>, String> {
     Ok(forms(conn)?.into_iter().find(|f| f.table == table))
 }
 
-/// A table of `app.db`, with its columns (name, declared type) and the column a row is known by: its primary key,
-/// else `rowid`.
+/// The kind of field a column reads as in `forms.json`, by the database's own type: what the back office takes for
+/// a table no form shows, and what `app_data` suggests to whoever writes one. `binary` for bytes, which are shown as
+/// how many there are and never changed by hand.
+pub fn kind_of(c: &Column) -> &'static str {
+    let t = c.kind.as_str();
+    let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
+    if c.binary {
+        "binary"
+    } else if t.ends_with("[]") {
+        "text"
+    } else if has(&["bool"]) || t == "tinyint(1)" {
+        "yes_no"
+    } else if has(&["timestamp", "datetime"]) {
+        "datetime"
+    } else if t.starts_with("date") {
+        "date"
+    } else if has(&["json", "clob", "mediumtext", "longtext"]) {
+        "long_text"
+    } else if has(&["int", "serial", "numeric", "decimal", "real", "double", "float"]) && !has(&["interval", "point"]) {
+        "number"
+    } else {
+        "text"
+    }
+}
+
+/// A whole number, as a key read from an address is taken.
+fn whole(c: &Column) -> bool {
+    (c.kind.contains("int") || c.kind.contains("serial")) && !c.kind.contains("interval") && !c.kind.contains("point") && !c.kind.ends_with("[]")
+}
+
+/// Most rows a list counts: past it, it says there are more.
+pub const COUNTED: i64 = 10_000;
+
+/// A table of the system's own database, with its columns and the columns a row is known by.
 pub struct Table {
     pub name: String,
-    pub columns: Vec<(String, String)>,
-    pub key: String,
+    pub columns: Vec<Column>,
+    /// Its primary key, in order; SQLite's `rowid` when it has none; empty when nothing names one of its rows (a
+    /// table on a server without a primary key): listed, never changed by hand.
+    pub key: Vec<String>,
 }
 
 impl Table {
-    pub fn of(app: &Connection, name: &str) -> Result<Table, String> {
+    pub fn of(app: &mut dyn Driver, name: &str) -> Result<Table, String> {
         let missing = || format!("系统自己的数据里没有叫“{name}”的表：app_data 列出它有哪些表。");
-        if !ident(name) || !app.tables().map_err(|e| e.to_string())?.iter().any(|t| t == name) {
+        if !ident(name) {
             return Err(missing());
         }
-        let info: Vec<(String, String, i64)> = app
-            .prepare("SELECT name, type, pk FROM pragma_table_info(?1)")
-            .and_then(|mut s| s.query_map([name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).and_then(|rows| rows.collect()))
-            .map_err(|e| e.to_string())?;
-        let keys: Vec<&String> = info.iter().filter(|c| c.2 > 0).map(|c| &c.0).collect();
-        let key = match keys.as_slice() {
-            [one] => (*one).clone(),
-            _ => "rowid".to_string(),
+        let columns = app.columns(name).map_err(|e| e.said)?;
+        if columns.is_empty() {
+            return Err(missing());
+        }
+        let mut keyed: Vec<&Column> = columns.iter().filter(|c| c.key > 0).collect();
+        keyed.sort_by_key(|c| c.key);
+        let key = match (keyed.as_slice(), app.dialect().row_id) {
+            ([], Some(id)) => vec![id.to_string()],
+            // A key of bytes reads as how many there are: nothing names a row by it.
+            (k, _) if k.iter().any(|c| c.binary) => vec![],
+            (k, _) => k.iter().map(|c| c.name.clone()).collect(),
         };
-        Ok(Table { name: name.to_string(), columns: info.into_iter().map(|(n, t, _)| (n, t)).collect(), key })
+        Ok(Table { name: name.to_string(), columns, key })
+    }
+
+    fn column(&self, name: &str) -> Option<&Column> {
+        self.columns.iter().find(|c| c.name == name)
     }
 
     fn has(&self, column: &str) -> bool {
-        self.columns.iter().any(|(c, _)| c == column)
+        self.column(column).is_some()
     }
 
-    /// The key as the table holds it: a number for a whole-number key, whatever text an address carried.
+    /// The columns no one changes by hand: bytes, and what the database works out itself.
+    fn locked(&self) -> Vec<&str> {
+        self.columns.iter().filter(|c| c.binary || c.generated).map(|c| c.name.as_str()).collect()
+    }
+
+    /// Its columns as `app_rows` describes them: the database's type, the kind of field, and whether a person may
+    /// change it.
+    fn described(&self) -> Value {
+        self.columns.iter().map(|c| json!({ "name": c.name, "type": c.kind, "kind": kind_of(c), "locked": c.binary || c.generated })).collect()
+    }
+
+    /// `values` as they are written: each a column of the table a person may change, a time without a zone in a
+    /// column with zones taken as UTC (as the back office shows it).
+    fn written(&self, values: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+        if self.key.is_empty() {
+            return Err(format!("表“{}”没有主键：后台认不出它的哪一行是哪一行，只能看，不能改。要改它，给它加一个主键（写一个迁移）。", self.name));
+        }
+        let mut out = Map::new();
+        for (c, v) in values {
+            let Some(col) = self.column(c) else { return Err(format!("表“{}”没有“{c}”这一列。", self.name)) };
+            if col.binary || col.generated {
+                return Err(format!("表“{}”的“{c}”列{}，后台不改它。", self.name, if col.binary { "存的是二进制的内容（后台只显示它有多大）" } else { "是数据库自己算出来的" }));
+            }
+            let v = match v.as_str() {
+                Some(s) if col.kind.contains("with time zone") && zoneless(s) => json!(format!("{s}+00")),
+                _ => v.clone(),
+            };
+            out.insert(c.clone(), v);
+        }
+        Ok(out)
+    }
+
+    /// A column, or the row id, as its name is written in sql.
+    fn q(&self, app: &dyn Driver, c: &str) -> String {
+        if app.dialect().row_id == Some(c) { c.to_string() } else { app.quote(c) }
+    }
+
+    /// What a `SELECT` reads of a row: every column as `Column::read` reads it, and the row id when that is the key.
+    fn reads(&self, app: &dyn Driver) -> String {
+        let mut out: Vec<String> = self.columns.iter().map(|c| if c.read == app.quote(&c.name) { c.read.clone() } else { format!("{} AS {}", c.read, app.quote(&c.name)) }).collect();
+        if let [id] = self.key.as_slice() {
+            if !self.has(id) {
+                out.push(format!("{id} AS _hc_key"));
+            }
+        }
+        out.join(", ")
+    }
+
+    /// What `RETURNING` names to give back a row's key.
+    fn key_reads(&self, app: &dyn Driver) -> String {
+        self.key.iter().map(|k| if self.has(k) { app.quote(k) } else { format!("{k} AS _hc_key") }).collect::<Vec<_>>().join(", ")
+    }
+
+    /// `WHERE` for one row by its key, its marks filled by `key_values`.
+    fn by_key(&self, app: &dyn Driver) -> String {
+        self.key.iter().map(|k| format!("{} = ?", self.q(app, k))).collect::<Vec<_>>().join(" AND ")
+    }
+
+    /// The key as the table holds it: a number for a whole-number column, whatever text an address carried; for a
+    /// key of several columns, each by name (an address carries it as JSON).
     pub fn key_of(&self, key: &Value) -> Value {
-        let numeric = self.key == "rowid" || self.columns.iter().any(|(c, t)| *c == self.key && t.to_ascii_uppercase().contains("INT"));
-        match key {
-            Value::String(s) if numeric => s.trim().parse::<i64>().map_or_else(|_| key.clone(), Value::from),
-            other => other.clone(),
+        let part = |column: &str, v: &Value| {
+            let number = self.column(column).is_none_or(whole);
+            match v {
+                Value::String(s) if number => s.trim().parse::<i64>().map_or_else(|_| v.clone(), Value::from),
+                other => other.clone(),
+            }
+        };
+        match self.key.as_slice() {
+            [one] => part(one, key),
+            [] => key.clone(),
+            many => {
+                let given = match key {
+                    Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+                    other => other.clone(),
+                };
+                Value::Object(many.iter().map(|k| (k.clone(), part(k, &given[k]))).collect())
+            }
         }
     }
 
-    fn check(&self, values: &Map<String, Value>) -> Result<(), String> {
-        match values.keys().find(|c| !self.has(c)) {
-            Some(c) => Err(format!("表“{}”没有“{c}”这一列。", self.name)),
-            None => Ok(()),
+    /// The values that fill `by_key`'s marks.
+    fn key_values(&self, key: &Value) -> Result<Vec<Value>, String> {
+        match self.key.as_slice() {
+            [] => Err(format!("表“{}”没有主键：后台认不出它的哪一行是哪一行，只能看，不能改。", self.name)),
+            [_] => Ok(vec![key.clone()]),
+            many => many.iter().map(|k| key.get(k).filter(|v| !v.is_null()).cloned().ok_or_else(|| format!("表“{}”的主键有几列：key 写成 {{{}}}。", self.name, many.iter().map(|k| format!("\"{k}\": …")).collect::<Vec<_>>().join(", ")))).collect(),
         }
     }
+
+    /// A row's key, from what was read of it.
+    fn key_from(&self, row: &Map<String, Value>) -> Value {
+        match self.key.as_slice() {
+            [] => Value::Null,
+            [one] => row.get(one).or(row.get("_hc_key")).cloned().unwrap_or(Value::Null),
+            many => Value::Object(many.iter().map(|k| (k.clone(), row.get(k).cloned().unwrap_or(Value::Null))).collect()),
+        }
+    }
+
+    /// Row `key`'s key once `values` are written to it: the key itself may be what changed.
+    fn moved(&self, key: &Value, values: &Map<String, Value>) -> Value {
+        match self.key.as_slice() {
+            [one] => values.get(one).map_or_else(|| key.clone(), |k| self.key_of(k)),
+            _ => {
+                let mut k = key.clone();
+                for c in &self.key {
+                    if let (Some(v), Some(o)) = (values.get(c), k.as_object_mut()) {
+                        o.insert(c.clone(), v.clone());
+                    }
+                }
+                self.key_of(&k)
+            }
+        }
+    }
+}
+
+/// A time written as `YYYY-MM-DD HH:MM[:SS[.fff]]`, with no zone after it.
+fn zoneless(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 16 && b[4] == b'-' && b[7] == b'-' && (b[10] == b' ' || b[10] == b'T') && b[13] == b':' && b[11..].iter().all(|c| c.is_ascii_digit() || *c == b':' || *c == b'.')
+}
+
+fn said(e: Fail) -> String {
+    e.said
+}
+
+/// The first row `sql` reads, by column.
+fn first(app: &mut dyn Driver, sql: &str, params: &[Value]) -> Result<Option<Map<String, Value>>, String> {
+    let (rows, _) = app.run(sql, params, Want::One).map_err(said)?;
+    Ok(rows.as_array().and_then(|r| r.first()).and_then(|r| r.as_object().cloned()))
+}
+
+/// A number a database handed back, as JSON or as its text.
+fn number(v: &Value) -> i64 {
+    v.as_i64().or_else(|| v.as_str()?.parse().ok()).unwrap_or(0)
 }
 
 /// One row read by its key: every column, by name.
-fn row(app: &Connection, t: &Table, key: &Value) -> Result<Option<Map<String, Value>>, String> {
-    let sql = format!("SELECT * FROM {} WHERE {} = ?1", quote(&t.name), quote(&t.key));
-    let found = app.query_row(&sql, vec![param(key)?], |r| Ok(read_row(r))).optional().map_err(|e| e.to_string())?;
-    Ok(found)
-}
-
-fn read_row(r: &crate::db::Row) -> Map<String, Value> {
-    r.names().iter().enumerate().map(|(i, n)| (n.clone(), r.get_ref(i).map(json_of).unwrap_or(Value::Null))).collect()
-}
-
-/// A row's key as it reads.
-fn key_in(app: &Connection, t: &Table, rowid: i64) -> Result<Value, String> {
-    let sql = format!("SELECT {} FROM {} WHERE rowid = ?1", quote(&t.key), quote(&t.name));
-    app.query_row(&sql, [rowid], |r| Ok(r.get_ref(0).map(json_of).unwrap_or(Value::Null))).map_err(|e| e.to_string())
+fn row(app: &mut dyn Driver, t: &Table, key: &Value) -> Result<Option<Map<String, Value>>, String> {
+    let sql = format!("SELECT {} FROM {} WHERE {}", t.reads(app), app.quote(&t.name), t.by_key(app));
+    Ok(first(app, &sql, &t.key_values(key)?)?.map(|mut r| {
+        r.remove("_hc_key");
+        r
+    }))
 }
 
 /// What a list asks for.
@@ -268,124 +425,183 @@ pub struct Ask {
 }
 
 /// The rows `ask` picks, as a `WHERE` (empty for every row) and what fills its marks: its filter, and its search
-/// in the text fields a form shows (every column when the table has no form).
-fn chosen(form: Option<&Form>, t: &Table, ask: &Ask) -> Result<(String, Vec<Sql>), String> {
+/// in the text fields a form shows (every column but bytes when the table has no form).
+fn chosen(app: &dyn Driver, form: Option<&Form>, t: &Table, ask: &Ask) -> Result<(String, Vec<Value>), String> {
     let mut wheres = vec![];
-    let mut values: Vec<Sql> = vec![];
-    t.check(&ask.filter)?;
+    let mut values: Vec<Value> = vec![];
+    if let Some(c) = ask.filter.keys().find(|c| !t.has(c)) {
+        return Err(format!("表“{}”没有“{c}”这一列。", t.name));
+    }
     for (c, v) in &ask.filter {
         if v.is_null() {
-            wheres.push(format!("{} IS NULL", quote(c)));
+            wheres.push(format!("{} IS NULL", app.quote(c)));
         } else {
-            values.push(param(v)?);
-            wheres.push(format!("{} = ?{}", quote(c), values.len()));
+            values.push(v.clone());
+            wheres.push(format!("{} = ?", app.quote(c)));
         }
     }
     let search = ask.search.trim();
     if !search.is_empty() {
-        // Its text fields when a form shows the table; else every column.
-        let shown: Vec<&str> = match form {
-            Some(f) => f.fields.iter().filter(|x| matches!(x.kind.as_str(), "text" | "long_text" | "choice") && t.has(&x.column)).map(|x| x.column.as_str()).collect(),
-            None => t.columns.iter().map(|(c, _)| c.as_str()).collect(),
+        let shown: Vec<&Column> = match form {
+            Some(f) => f.fields.iter().filter(|x| matches!(x.kind.as_str(), "text" | "long_text" | "choice")).filter_map(|x| t.column(&x.column)).filter(|c| !c.binary).collect(),
+            None => t.columns.iter().filter(|c| !c.binary).collect(),
         };
         if !shown.is_empty() {
-            let like = format!("%{}%", search.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-            values.push(Sql::Text(like));
-            let n = values.len();
-            wheres.push(format!("({})", shown.iter().map(|c| format!("{} LIKE ?{n} ESCAPE '\\'", quote(c))).collect::<Vec<_>>().join(" OR ")));
+            let like = format!("%{}%", search.replace('!', "!!").replace('%', "!%").replace('_', "!_"));
+            let like_op = app.dialect().like;
+            wheres.push(format!("({})", shown.iter().map(|c| format!("{} {like_op} ? ESCAPE '!'", c.text)).collect::<Vec<_>>().join(" OR ")));
+            values.extend(shown.iter().map(|_| json!(like)));
         }
     }
     Ok((if wheres.is_empty() { String::new() } else { format!(" WHERE {}", wheres.join(" AND ")) }, values))
 }
 
-/// A page of rows: each its key and its columns, and how many there are in all.
-pub fn list(app: &Connection, form: Option<&Form>, t: &Table, ask: &Ask) -> Result<Value, String> {
-    let (wheres, values) = chosen(form, t, ask)?;
+/// How many rows `wheres` picks, counted to `most` at most: past it, (`most`, true). A count that stops there reads
+/// at most that many entries of an index, however long the table.
+fn counted(app: &mut dyn Driver, t: &Table, wheres: &str, values: &[Value], most: i64) -> Result<(i64, bool), String> {
+    let sql = format!("SELECT count(*) AS n FROM (SELECT 1 AS x FROM {}{wheres} LIMIT {}) AS c", app.quote(&t.name), most + 1);
+    let n = first(app, &sql, values)?.map_or(0, |r| number(&r["n"]));
+    Ok((n.min(most), n > most))
+}
+
+/// How many rows table `table` has, to `COUNTED` at most: past it, (`COUNTED`, true).
+pub fn count(app: &mut dyn Driver, table: &str) -> Result<(i64, bool), String> {
+    let t = Table { name: table.to_string(), columns: vec![], key: vec![] };
+    counted(app, &t, "", &[], COUNTED)
+}
+
+/// A page of rows: each its key and its columns, and how many there are in all (to `COUNTED`; `more` past it).
+pub fn list(app: &mut dyn Driver, form: Option<&Form>, t: &Table, ask: &Ask) -> Result<Value, String> {
+    let (wheres, values) = chosen(app, form, t, ask)?;
     let (by, desc) = match ask.order.as_deref().or(form.and_then(|f| f.order.as_deref())) {
-        Some(o) => order_of(o).filter(|(c, _)| t.has(c) || *c == t.key).ok_or_else(|| format!("排序要写表“{}”的一列，可以跟 asc 或 desc。", t.name))?,
-        None => (t.key.clone(), true),
+        Some(o) => order_of(o).filter(|(c, _)| t.has(c) || t.key.contains(c)).ok_or_else(|| format!("排序要写表“{}”的一列，可以跟 asc 或 desc。", t.name))?,
+        None => (t.key.first().cloned().unwrap_or_default(), true),
     };
     let dir = if desc { "DESC" } else { "ASC" };
-    let total: i64 = app.query_row(&format!("SELECT count(*) FROM {}{wheres}", quote(&t.name)), values.clone(), |r| r.get(0)).map_err(|e| e.to_string())?;
+    // The order asked for, then the key: a page holds the same rows each time it is read.
+    let mut order: Vec<String> = vec![];
+    for c in std::iter::once(&by).chain(&t.key).filter(|c| !c.is_empty()) {
+        let c = format!("{} {dir}", t.q(app, c));
+        if !order.contains(&c) {
+            order.push(c);
+        }
+    }
+    let (total, more) = counted(app, t, &wheres, &values, COUNTED)?;
     let limit = if ask.limit <= 0 { 20 } else { ask.limit.min(MAX_LIMIT) };
     let sql = format!(
-        "SELECT {key} AS _hc_key, * FROM {table}{wheres} ORDER BY {by} {dir}, {key} {dir} LIMIT {limit} OFFSET {offset}",
-        key = quote(&t.key),
-        table = quote(&t.name),
-        by = quote(&by),
-        offset = ask.offset.max(0),
+        "SELECT {} FROM {}{wheres}{} LIMIT {limit} OFFSET {}",
+        t.reads(app),
+        app.quote(&t.name),
+        if order.is_empty() { String::new() } else { format!(" ORDER BY {}", order.join(", ")) },
+        ask.offset.max(0),
     );
-    let items: Vec<Value> = app
-        .prepare(&sql)
-        .and_then(|mut s| {
-            s.query_map(values, |r| {
-                let mut row = read_row(r);
-                let key = row.remove("_hc_key").unwrap_or(Value::Null);
-                Ok(json!({ "key": key, "row": row }))
-            })
-            .and_then(|rows| rows.collect())
+    let (rows, _) = app.run(&sql, &values, Want::All).map_err(|e| format!("读不出表“{}”：{}", t.name, e.said))?;
+    let items: Vec<Value> = rows
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .map(|r| {
+            let key = t.key_from(r);
+            let mut row = r.clone();
+            row.remove("_hc_key");
+            json!({ "key": key, "row": row })
         })
-        .map_err(|e| format!("读不出表“{}”：{e}", t.name))?;
-    Ok(json!({ "table": t.name, "key": t.key, "items": items, "total": total }))
+        .collect();
+    let key = match t.key.as_slice() {
+        [] => Value::Null,
+        [one] => json!(one),
+        many => json!(many),
+    };
+    Ok(json!({ "table": t.name, "key": key, "items": items, "total": total, "more": more, "columns": t.described(), "locked": t.locked() }))
 }
 
-/// Writes one change: `change` on `app` in a transaction, kept only when its history is kept too. The history
-/// entry's number.
-// ponytail: two databases, no transaction across them: the row is kept once its history is; a crash between the
-// history's write and the row's commit leaves a history entry for a change that is not there (undo then refuses).
-fn written(conn: &Connection, app: &Connection, actor: &Actor, t: &Table, undoes: Option<i64>, change: impl FnOnce() -> Result<(Value, Option<Map<String, Value>>, Option<Map<String, Value>>), String>) -> Result<(i64, Value), String> {
-    let db = |e: crate::db::Error| e.to_string();
-    let tx = app.unchecked_transaction().map_err(db)?;
-    let (key, before, after) = change()?;
-    let text = |m: &Option<Map<String, Value>>| m.as_ref().map(|m| Value::Object(m.clone()).to_string());
-    let id: i64 = conn
-        .query_row(
-            "INSERT INTO app_history(actor, app_table, row_key, old_row, new_row, undoes) VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
-            crate::db::params![actor.name, t.name, key.to_string(), text(&before), text(&after), undoes],
-            |r| r.get(0),
-        )
-        .map_err(db)?;
-    tx.commit().map_err(db)?;
-    Ok((id, key))
+/// Writes one change: `change` in a transaction of the system's own database, with the entry that keeps it in the
+/// same transaction, kept together or not at all. The entry's number, and the row's key.
+fn written(app: &mut dyn Driver, actor: &Actor, t: &Table, undoes: Option<i64>, change: impl FnOnce(&mut dyn Driver) -> Result<(Value, Option<Map<String, Value>>, Option<Map<String, Value>>), String>) -> Result<(i64, Value), String> {
+    app.begin(Begin::Write).map_err(said)?;
+    let done = change(app).and_then(|(key, before, after)| Ok((note(app, actor, t, &key, before.as_ref(), after.as_ref(), undoes)?, key)));
+    match done {
+        Ok(done) => {
+            app.commit().map_err(|e| format!("表“{}”没有改成：{}", t.name, e.said))?;
+            Ok(done)
+        }
+        Err(e) => {
+            app.rollback();
+            Err(e)
+        }
+    }
 }
 
-fn fail(t: &Table) -> impl Fn(crate::db::Error) -> String + '_ {
-    move |e| format!("表“{}”没有改成：{e}", t.name)
+/// Keeps one change of row `key` in `_hc_history`: who, when, the row before and after. Its number.
+fn note(app: &mut dyn Driver, actor: &Actor, t: &Table, key: &Value, before: Option<&Map<String, Value>>, after: Option<&Map<String, Value>>, undoes: Option<i64>) -> Result<i64, String> {
+    let text = |m: Option<&Map<String, Value>>| m.map_or(Value::Null, |m| json!(Value::Object(m.clone()).to_string()));
+    let params = [json!(crate::appdata::now("%Y-%m-%d %H:%M:%S")), json!(actor.name), json!(t.name), json!(key.to_string()), text(before), text(after), json!(undoes)];
+    let sql = "INSERT INTO _hc_history(at, actor, app_table, row_key, old_row, new_row, undoes) VALUES (?, ?, ?, ?, ?, ?, ?)";
+    match app.dialect().returning {
+        true => Ok(first(app, &format!("{sql} RETURNING id"), &params)?.map_or(0, |r| number(&r["id"]))),
+        false => Ok(number(&app.run(sql, &params, Want::Run).map_err(said)?.0["last_id"])),
+    }
+}
+
+fn fail(t: &Table) -> impl Fn(Fail) -> String + '_ {
+    move |e| format!("表“{}”没有改成：{}", t.name, e.said)
 }
 
 /// Adds a row with `values`; what it reads like once added.
-pub fn add(conn: &Connection, app: &Connection, actor: &Actor, t: &Table, values: &Map<String, Value>) -> Result<Value, String> {
-    t.check(values)?;
-    let (id, key) = written(conn, app, actor, t, None, || {
-        insert(app, t, values)?;
-        let rowid: i64 = app.query_row("SELECT last_insert_rowid()", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-        let key = key_in(app, t, rowid)?;
-        Ok((key.clone(), None, row(app, t, &key)?))
+pub fn add(app: &mut dyn Driver, actor: &Actor, t: &Table, values: &Map<String, Value>) -> Result<Value, String> {
+    let values = t.written(values)?;
+    let (id, key) = written(app, actor, t, None, |app| {
+        let key = insert(app, t, &values, false)?;
+        let after = row(app, t, &key)?;
+        Ok((key, None, after))
     })?;
     Ok(json!({ "key": key, "row": row(app, t, &key)?, "history": id }))
 }
 
-fn insert(app: &Connection, t: &Table, values: &Map<String, Value>) -> Result<(), String> {
+/// Adds a row, `back`: one put back as it was, its key included. Its key.
+fn insert(app: &mut dyn Driver, t: &Table, values: &Map<String, Value>, back: bool) -> Result<Value, String> {
+    let d = app.dialect();
     let sql = if values.is_empty() {
-        format!("INSERT INTO {} DEFAULT VALUES", quote(&t.name))
+        format!("INSERT INTO {} {}", app.quote(&t.name), d.defaults)
     } else {
-        let cols: Vec<String> = values.keys().map(|c| quote(c)).collect();
-        let marks: Vec<String> = (1..=values.len()).map(|i| format!("?{i}")).collect();
-        format!("INSERT INTO {}({}) VALUES ({})", quote(&t.name), cols.join(", "), marks.join(", "))
+        let cols: Vec<String> = values.keys().map(|c| app.quote(c)).collect();
+        let marks = vec!["?"; values.len()].join(", ");
+        format!("INSERT INTO {}({}){} VALUES ({marks})", app.quote(&t.name), cols.join(", "), if back { d.overriding } else { "" })
     };
-    let params: Vec<Sql> = values.values().map(param).collect::<Result<_, _>>()?;
-    app.execute(&sql, params).map(drop).map_err(fail(t))
+    let params: Vec<Value> = values.values().cloned().collect();
+    if d.returning {
+        let sql = format!("{sql} RETURNING {}", t.key_reads(app));
+        let made = first(app, &sql, &params).map_err(|e| format!("表“{}”没有改成：{e}", t.name))?;
+        return Ok(made.map_or(Value::Null, |r| t.key_from(&r)));
+    }
+    let (done, _) = app.run(&sql, &params, Want::Run).map_err(fail(t))?;
+    // No `RETURNING`: the key as it was given, or the number the database made for it.
+    match t.key.as_slice() {
+        k if k.iter().all(|c| values.contains_key(c)) => Ok(t.key_of(&t.key_from(values))),
+        [_] => Ok(done["last_id"].clone()),
+        _ => Err(format!("表“{}”加上了一行，但读不出它的主键：主键的每一列都写上值。", t.name)),
+    }
 }
 
-fn update(app: &Connection, t: &Table, key: &Value, values: &Map<String, Value>) -> Result<(), String> {
+fn update(app: &mut dyn Driver, t: &Table, key: &Value, values: &Map<String, Value>) -> Result<(), String> {
     if values.is_empty() {
         return Ok(());
     }
-    let sets: Vec<String> = values.keys().enumerate().map(|(i, c)| format!("{} = ?{}", quote(c), i + 1)).collect();
-    let sql = format!("UPDATE {} SET {} WHERE {} = ?{}", quote(&t.name), sets.join(", "), quote(&t.key), values.len() + 1);
-    let mut params: Vec<Sql> = values.values().map(param).collect::<Result<_, _>>()?;
-    params.push(param(key)?);
-    app.execute(&sql, params).map(drop).map_err(fail(t))
+    let sets: Vec<String> = values.keys().map(|c| format!("{} = ?", app.quote(c))).collect();
+    let sql = format!("UPDATE {} SET {} WHERE {}", app.quote(&t.name), sets.join(", "), t.by_key(app));
+    let mut params: Vec<Value> = values.values().cloned().collect();
+    params.extend(t.key_values(key)?);
+    app.run(&sql, &params, Want::Run).map(drop).map_err(fail(t))
+}
+
+/// Deletes row `key`, `before` it as read: refused when it holds bytes, which a deletion taken back could not put back.
+fn remove(app: &mut dyn Driver, t: &Table, key: &Value, before: &Map<String, Value>) -> Result<(), String> {
+    if let Some(c) = t.columns.iter().find(|c| c.binary && !before.get(&c.name).unwrap_or(&Value::Null).is_null()) {
+        return Err(format!("表“{}”的这一行在“{}”列里存着二进制的内容：后台删了它就放不回来，所以不删。要删写在函数或迁移里。", t.name, c.name));
+    }
+    let sql = format!("DELETE FROM {} WHERE {}", app.quote(&t.name), t.by_key(app));
+    app.run(&sql, &t.key_values(key)?, Want::Run).map(drop).map_err(fail(t))
 }
 
 fn gone(t: &Table, key: &Value) -> String {
@@ -393,25 +609,25 @@ fn gone(t: &Table, key: &Value) -> String {
 }
 
 /// Changes the columns `values` names of the row `key`; the row as it reads afterwards.
-pub fn change(conn: &Connection, app: &Connection, actor: &Actor, t: &Table, key: &Value, values: &Map<String, Value>) -> Result<Value, String> {
-    t.check(values)?;
+pub fn change(app: &mut dyn Driver, actor: &Actor, t: &Table, key: &Value, values: &Map<String, Value>) -> Result<Value, String> {
+    let values = t.written(values)?;
     let key = t.key_of(key);
-    let (id, key) = written(conn, app, actor, t, None, || {
+    let (id, key) = written(app, actor, t, None, |app| {
         let before = row(app, t, &key)?.ok_or_else(|| gone(t, &key))?;
-        update(app, t, &key, values)?;
-        // The key itself may be what changed.
-        let now = values.get(&t.key).map_or_else(|| key.clone(), |k| t.key_of(k));
+        update(app, t, &key, &values)?;
+        let now = t.moved(&key, &values);
         Ok((now.clone(), Some(before), row(app, t, &now)?))
     })?;
     Ok(json!({ "key": key, "row": row(app, t, &key)?, "history": id }))
 }
 
 /// Deletes the row `key`.
-pub fn delete(conn: &Connection, app: &Connection, actor: &Actor, t: &Table, key: &Value) -> Result<Value, String> {
+pub fn delete(app: &mut dyn Driver, actor: &Actor, t: &Table, key: &Value) -> Result<Value, String> {
+    t.written(&Map::new())?;
     let key = t.key_of(key);
-    let (id, _) = written(conn, app, actor, t, None, || {
+    let (id, _) = written(app, actor, t, None, |app| {
         let before = row(app, t, &key)?.ok_or_else(|| gone(t, &key))?;
-        app.execute(&format!("DELETE FROM {} WHERE {} = ?1", quote(&t.name), quote(&t.key)), vec![param(&key)?]).map_err(fail(t))?;
+        remove(app, t, &key, &before)?;
         Ok((key.clone(), Some(before), None))
     })?;
     Ok(json!({ "deleted": key, "history": id }))
@@ -431,65 +647,74 @@ pub enum Many<'a> {
 /// Changes or deletes every row `ask` picks, each kept in its history like a change made one row at a time, so
 /// each can be taken back: all of them, or none when one cannot be done. More than `MAX_MANY` at once is refused
 /// with their number, to be done in parts. What was done: how many rows, and the numbers of their history entries.
-pub fn many(conn: &Connection, app: &Connection, actor: &Actor, form: Option<&Form>, t: &Table, ask: &Ask, what: Many) -> Result<Value, String> {
-    let db = |e: crate::db::Error| e.to_string();
-    if let Many::Change { values, compute } = &what {
-        t.check(values)?;
-        if let Some(c) = compute.keys().find(|c| !t.has(c)) {
-            return Err(format!("表“{}”没有“{c}”这一列。", t.name));
+pub fn many(app: &mut dyn Driver, actor: &Actor, form: Option<&Form>, t: &Table, ask: &Ask, what: Many) -> Result<Value, String> {
+    let values = match &what {
+        Many::Change { values, compute } => {
+            let values = t.written(values)?;
+            if let Some(c) = compute.keys().find(|c| !t.has(c)) {
+                return Err(format!("表“{}”没有“{c}”这一列。", t.name));
+            }
+            t.written(&compute.keys().map(|c| (c.clone(), Value::Null)).collect())?;
+            if values.is_empty() && compute.is_empty() {
+                return Err("要写 values（每一行都改成同样的值）或 compute（每一行按自己的列算：{\"price\": \"round(price * 0.9, 2)\"}）。".into());
+            }
+            // One expression each: nothing that ends it and begins something else.
+            if let Some((c, e)) = compute.iter().find(|(_, e)| e.trim().is_empty() || e.len() > 500 || e.contains(';') || e.contains("--") || e.contains("/*")) {
+                return Err(format!("compute 里“{c}”的写法“{e}”不行：写一个 SQL 表达式（比如 round(price * 0.9, 2)），不带分号和注释，最长 500 个字符。"));
+            }
+            values
         }
-        if values.is_empty() && compute.is_empty() {
-            return Err("要写 values（每一行都改成同样的值）或 compute（每一行按自己的列算：{\"price\": \"round(price * 0.9, 2)\"}）。".into());
-        }
-        // One expression each: nothing that ends it and begins something else.
-        if let Some((c, e)) = compute.iter().find(|(_, e)| e.trim().is_empty() || e.len() > 500 || e.contains(';') || e.contains("--") || e.contains("/*")) {
-            return Err(format!("compute 里“{c}”的写法“{e}”不行：写一个 SQL 表达式（比如 round(price * 0.9, 2)），不带分号和注释，最长 500 个字符。"));
-        }
-    }
-    let (wheres, picked) = chosen(form, t, ask)?;
-    let total: i64 = app.query_row(&format!("SELECT count(*) FROM {}{wheres}", quote(&t.name)), picked.clone(), |r| r.get(0)).map_err(db)?;
-    if total as usize > MAX_MANY {
+        Many::Delete => t.written(&Map::new())?,
+    };
+    let (wheres, picked) = chosen(app, form, t, ask)?;
+    let (total, more) = counted(app, t, &wheres, &picked, COUNTED)?;
+    if more || total as usize > MAX_MANY {
+        let total = if more { format!("超过 {total}") } else { total.to_string() };
         return Err(format!("选中了 {total} 行，一次最多 {MAX_MANY} 行：把 filter 收窄一些，分几次做。"));
     }
-    let keys: Vec<Value> = app
-        .prepare(&format!("SELECT {} FROM {}{wheres} ORDER BY 1", quote(&t.key), quote(&t.name)))
-        .and_then(|mut s| s.query_map(picked, |r| Ok(r.get_ref(0).map(json_of).unwrap_or(Value::Null))).and_then(|rows| rows.collect()))
-        .map_err(db)?;
-    // The rows in the system's own data and their history in its database: each kept only when the other is.
-    let tx = app.unchecked_transaction().map_err(db)?;
-    let kept = conn.savepoint("hc_many").map_err(db)?;
-    let text = |m: &Option<Map<String, Value>>| m.as_ref().map(|m| Value::Object(m.clone()).to_string());
-    let mut history = vec![];
-    for key in &keys {
-        let before = row(app, t, key)?.ok_or_else(|| gone(t, key))?;
-        let now = match &what {
-            Many::Delete => {
-                app.execute(&format!("DELETE FROM {} WHERE {} = ?1", quote(&t.name), quote(&t.key)), vec![param(key)?]).map_err(fail(t))?;
-                None
-            }
-            Many::Change { values, compute } => {
-                let mut sets: Vec<String> = values.keys().enumerate().map(|(i, c)| format!("{} = ?{}", quote(c), i + 1)).collect();
-                sets.extend(compute.iter().map(|(c, e)| format!("{} = ({e})", quote(c))));
-                let mut params: Vec<Sql> = values.values().map(param).collect::<Result<_, _>>()?;
-                params.push(param(key)?);
-                app.execute(&format!("UPDATE {} SET {} WHERE {} = ?{}", quote(&t.name), sets.join(", "), quote(&t.key), params.len()), params).map_err(fail(t))?;
-                // The key itself may be what changed.
-                let at = values.get(&t.key).map_or_else(|| key.clone(), |k| t.key_of(k));
-                let after = row(app, t, &at).ok().flatten().or(row(app, t, key)?);
-                if after.as_ref() == Some(&before) {
-                    continue;
+    let order: Vec<String> = t.key.iter().map(|k| t.q(app, k)).collect();
+    let sql = format!("SELECT {} FROM {}{wheres} ORDER BY {}", t.key_reads(app), app.quote(&t.name), order.join(", "));
+    let (rows, _) = app.run(&sql, &picked, Want::All).map_err(said)?;
+    let keys: Vec<Value> = rows.as_array().into_iter().flatten().filter_map(Value::as_object).map(|r| t.key_from(r)).collect();
+    // The rows and their history in the system's own database, in one transaction: each kept only when the other is.
+    app.begin(Begin::Write).map_err(said)?;
+    let done = (|| -> Result<Vec<i64>, String> {
+        let mut history = vec![];
+        for key in &keys {
+            let before = row(app, t, key)?.ok_or_else(|| gone(t, key))?;
+            let now = match &what {
+                Many::Delete => {
+                    remove(app, t, key, &before)?;
+                    None
                 }
-                after
-            }
-        };
-        let at = now.as_ref().and_then(|r| r.get(&t.key)).cloned().unwrap_or_else(|| key.clone());
-        let id: i64 = conn
-            .query_row("INSERT INTO app_history(actor, app_table, row_key, old_row, new_row) VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id", crate::db::params![actor.name, t.name, at.to_string(), text(&Some(before)), text(&now)], |r| r.get(0))
-            .map_err(db)?;
-        history.push(id);
-    }
-    kept.release().map_err(db)?;
-    tx.commit().map_err(db)?;
+                Many::Change { compute, .. } => {
+                    let mut sets: Vec<String> = values.keys().map(|c| format!("{} = ?", app.quote(c))).collect();
+                    sets.extend(compute.iter().map(|(c, e)| format!("{} = ({e})", app.quote(c))));
+                    let mut params: Vec<Value> = values.values().cloned().collect();
+                    params.extend(t.key_values(key)?);
+                    let sql = format!("UPDATE {} SET {} WHERE {}", app.quote(&t.name), sets.join(", "), t.by_key(app));
+                    app.run(&sql, &params, Want::Run).map_err(fail(t))?;
+                    let at = t.moved(key, &values);
+                    let after = row(app, t, &at)?;
+                    if after.as_ref() == Some(&before) {
+                        continue;
+                    }
+                    after
+                }
+            };
+            let at = now.as_ref().map_or_else(|| key.clone(), |r| t.key_from(r));
+            history.push(note(app, actor, t, &at, Some(&before), now.as_ref(), None)?);
+        }
+        Ok(history)
+    })();
+    let history = match done {
+        Ok(h) => h,
+        Err(e) => {
+            app.rollback();
+            return Err(e);
+        }
+    };
+    app.commit().map_err(|e| format!("表“{}”没有改成：{}", t.name, e.said))?;
     let done = match what {
         Many::Delete => "deleted",
         Many::Change { .. } => "changed",
@@ -498,66 +723,101 @@ pub fn many(conn: &Connection, app: &Connection, actor: &Actor, form: Option<&Fo
 }
 
 /// One kept change, as the row's page lists it.
-fn entry(r: &crate::db::Row) -> crate::db::Result<Value> {
-    let parse = |s: Option<String>| s.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
-    let (old, new): (Value, Value) = (parse(r.get(5)?), parse(r.get(6)?));
+fn entry(r: &Map<String, Value>) -> Value {
+    let parse = |v: &Value| v.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or(Value::Null);
+    let (old, new) = (parse(&r["old_row"]), parse(&r["new_row"]));
     let what = match (old.is_null(), new.is_null()) {
         (true, _) => "add",
         (_, true) => "delete",
         _ => "change",
     };
-    Ok(json!({ "id": r.get::<_, i64>(0)?, "at": r.get::<_, String>(1)?, "actor": r.get::<_, String>(2)?, "table": r.get::<_, String>(3)?,
-        "key": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(Value::Null), "what": what, "before": old, "after": new,
-        "undoes": r.get::<_, Option<i64>>(7)?, "undone": r.get::<_, bool>(8)? }))
+    let undoes = r.get("undoes").filter(|v| !v.is_null()).map(number);
+    json!({ "id": number(&r["id"]), "at": r["at"], "actor": r["actor"], "table": r["app_table"], "key": parse(&r["row_key"]), "what": what,
+        "before": old, "after": new, "undoes": undoes, "undone": number(&r["undone"]) > 0 })
 }
 
-const ENTRY: &str = "SELECT id, at, actor, app_table, row_key, old_row, new_row, undoes, EXISTS(SELECT 1 FROM app_history u WHERE u.undoes = h.id) FROM app_history h";
+const ENTRY: &str = "SELECT id, at, actor, app_table, row_key, old_row, new_row, undoes, (SELECT count(*) FROM _hc_history u WHERE u.undoes = h.id) AS undone FROM _hc_history h";
 
 /// The changes kept of the row `key`, newest first.
-pub fn history(conn: &Connection, t: &Table, key: &Value) -> Result<Value, String> {
+pub fn history(app: &mut dyn Driver, t: &Table, key: &Value) -> Result<Value, String> {
     let key = t.key_of(key);
     // ponytail: the 50 newest of one row, and every entry kept for good; trim old ones when a busy table's history
     // grows large.
-    let sql = format!("{ENTRY} WHERE app_table = ?1 AND row_key = ?2 ORDER BY id DESC LIMIT 50");
-    conn.prepare(&sql)
-        .and_then(|mut s| s.query_map(crate::db::params![t.name, key.to_string()], entry).and_then(|rows| rows.collect::<crate::db::Result<Vec<Value>>>()))
-        .map(Value::from)
-        .map_err(|e| e.to_string())
+    let sql = format!("{ENTRY} WHERE app_table = ? AND row_key = ? ORDER BY id DESC LIMIT 50");
+    let (rows, _) = app.run(&sql, &[json!(t.name), json!(key.to_string())], Want::All).map_err(said)?;
+    Ok(rows.as_array().into_iter().flatten().filter_map(Value::as_object).map(entry).collect())
 }
 
 /// Takes back change `id` of table `t`: the row is put back as it was before it, when nothing has changed it since.
 /// Taking back is itself a change, kept like any other.
-pub fn undo(conn: &Connection, app: &Connection, actor: &Actor, t: &Table, id: i64) -> Result<Value, String> {
-    let e = conn.query_row(&format!("{ENTRY} WHERE id = ?1 AND app_table = ?2"), crate::db::params![id, t.name], entry).optional().map_err(|e| e.to_string())?;
-    let e = e.ok_or_else(|| format!("表“{}”没有第 {id} 条改动记录。", t.name))?;
+pub fn undo(app: &mut dyn Driver, actor: &Actor, t: &Table, id: i64) -> Result<Value, String> {
+    t.written(&Map::new())?;
+    let e = first(app, &format!("{ENTRY} WHERE id = ? AND app_table = ?"), &[json!(id), json!(t.name)])?;
+    let e = entry(&e.ok_or_else(|| format!("表“{}”没有第 {id} 条改动记录。", t.name))?);
     if e["undone"] == true {
         return Err("这次改动已经撤销过了。".into());
     }
     let key = t.key_of(&e["key"]);
     let (before, after) = (e["before"].as_object().cloned(), e["after"].as_object().cloned());
-    let (hid, key) = written(conn, app, actor, t, Some(id), || {
+    let (hid, key) = written(app, actor, t, Some(id), |app| {
         let now = row(app, t, &key)?;
         if now != after {
             return Err("这一行在那次改动之后又被改过：不能直接撤销，先看看它现在的样子。".into());
         }
         match &before {
             // It was added: it goes.
-            None => {
-                app.execute(&format!("DELETE FROM {} WHERE {} = ?1", quote(&t.name), quote(&t.key)), vec![param(&key)?]).map_err(fail(t))?;
-            }
+            None => remove(app, t, &key, now.as_ref().unwrap_or(&Map::new()))?,
             Some(b) => {
-                let b: Map<String, Value> = b.iter().filter(|(c, _)| t.has(c)).map(|(c, v)| (c.clone(), v.clone())).collect();
-                match &after {
-                    // It was deleted: it comes back whole.
-                    None => insert(app, t, &b)?,
-                    Some(_) => update(app, t, &key, &b)?,
+                // What a person may write; bytes and what the database works out stay as they are.
+                let locked = t.locked();
+                let b: Map<String, Value> = b.iter().filter(|(c, _)| t.has(c) && !locked.contains(&c.as_str())).map(|(c, v)| (c.clone(), v.clone())).collect();
+                match &now {
+                    // It was deleted: it comes back whole, with its own key.
+                    None => drop(insert(app, t, &b, true)?),
+                    // Only what the change changed: a key the database numbers itself (`GENERATED ALWAYS`) is
+                    // never written, not even with its own value.
+                    Some(now) => update(app, t, &key, &b.into_iter().filter(|(c, v)| now.get(c) != Some(v)).collect())?,
                 }
             }
         }
-        let back = before.as_ref().and_then(|b| b.get(&t.key)).map_or_else(|| key.clone(), |k| t.key_of(k));
+        let back = before.as_ref().map_or_else(|| key.clone(), |b| t.key_of(&t.key_from(b)));
         Ok((back.clone(), now, row(app, t, &back)?))
     })?;
     Ok(json!({ "undone": id, "key": key, "row": row(app, t, &key)?, "history": hid }))
+}
+
+/// Changes kept by an older version, in the system's database (`app_history`), brought over once into its own
+/// database, where they are kept now: on SQLite, the only kind forms were used on then. What was there stays, for
+/// an older version to go on reading.
+fn adopt(conn: &Connection, app: &mut dyn Driver) -> Result<(), String> {
+    if app.kind() != "SQLite" || !conn.query_row("SELECT EXISTS(SELECT 1 FROM app_history)", [], |r| r.get::<_, bool>(0)).unwrap_or(false) {
+        return Ok(());
+    }
+    // Brought over already: looked at without taking the write lock, which every later call would wait for.
+    if first(app, "SELECT 1 AS had FROM _hc_history LIMIT 1", &[])?.is_some() {
+        return Ok(());
+    }
+    app.begin(Begin::Write).map_err(said)?;
+    let brought = (|| -> Result<(), String> {
+        if first(app, "SELECT 1 AS had FROM _hc_history LIMIT 1", &[])?.is_some() {
+            return Ok(());
+        }
+        let old: Vec<Vec<Value>> = conn
+            .prepare("SELECT id, at, actor, app_table, row_key, old_row, new_row, undoes FROM app_history ORDER BY id")
+            .and_then(|mut s| s.query_map([], |r| (0..8).map(|i| r.get_ref(i).map(json_of)).collect()).and_then(|rows| rows.collect()))
+            .map_err(|e| e.to_string())?;
+        for r in old {
+            app.run("INSERT INTO _hc_history(id, at, actor, app_table, row_key, old_row, new_row, undoes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", &r, Want::Run).map_err(said)?;
+        }
+        Ok(())
+    })();
+    match brought {
+        Ok(()) => app.commit().map_err(said),
+        Err(e) => {
+            app.rollback();
+            Err(e)
+        }
+    }
 }
 
 /// `app_rows`: rows of one table of the system's own data, listed, read, added, changed, deleted and taken back,
@@ -604,8 +864,10 @@ pub struct AppRows {
     pub all: Option<bool>,
 }
 
-/// Runs `app_rows` on `app` (the system's own data), keeping history in `conn` (the system's database).
-pub fn run(conn: &Connection, app: &Connection, actor: &Actor, a: AppRows) -> Result<Value, String> {
+/// Runs `app_rows` on `app` (the system's own database, whatever its kind, where its history is kept too); `conn`
+/// is the system's database, where its forms are.
+pub fn run(conn: &Connection, app: &mut dyn Driver, actor: &Actor, a: AppRows) -> Result<Value, String> {
+    adopt(conn, app)?;
     let t = Table::of(app, a.table.trim())?;
     let key = || a.key.clone().filter(|k| !k.is_null()).ok_or_else(|| "要写 key：那一行的编号（主键）。".to_string());
     let values = || a.values.clone().unwrap_or_default();
@@ -619,10 +881,10 @@ pub fn run(conn: &Connection, app: &Connection, actor: &Actor, a: AppRows) -> Re
             let k = t.key_of(&key()?);
             row(app, &t, &k)?.map(Value::Object).ok_or_else(|| gone(&t, &k))
         }
-        "add" => add(conn, app, actor, &t, &values()),
-        "change" => change(conn, app, actor, &t, &key()?, &values()),
-        "delete" => delete(conn, app, actor, &t, &key()?),
-        "history" => history(conn, &t, &key()?),
+        "add" => add(app, actor, &t, &values()),
+        "change" => change(app, actor, &t, &key()?, &values()),
+        "delete" => delete(app, actor, &t, &key()?),
+        "history" => history(app, &t, &key()?),
         "undo" => match &a.change_ids {
             // The newest first, as they would be taken back by hand; what cannot be taken back is said, the rest is.
             Some(ids) => {
@@ -630,14 +892,14 @@ pub fn run(conn: &Connection, app: &Connection, actor: &Actor, a: AppRows) -> Re
                 let mut ids = ids.clone();
                 ids.sort_unstable_by(|a, b| b.cmp(a));
                 for id in ids.into_iter().take(MAX_MANY) {
-                    match undo(conn, app, actor, &t, id) {
+                    match undo(app, actor, &t, id) {
                         Ok(_) => undone.push(id),
                         Err(why) => left.push(json!({ "change_id": id, "why": why })),
                     }
                 }
                 Ok(json!({ "undone": undone, "left": left }))
             }
-            None => undo(conn, app, actor, &t, a.change_id.ok_or("要写 change_id：要撤销的那次改动的编号（history 里的 id）；一次撤好几个写 change_ids。")?),
+            None => undo(app, actor, &t, a.change_id.ok_or("要写 change_id：要撤销的那次改动的编号（history 里的 id）；一次撤好几个写 change_ids。")?),
         },
         many @ ("change_many" | "delete_many") => {
             let ask = Ask { search: a.search.clone().unwrap_or_default(), filter: a.filter.clone().unwrap_or_default(), ..Default::default() };
@@ -647,7 +909,7 @@ pub fn run(conn: &Connection, app: &Connection, actor: &Actor, a: AppRows) -> Re
             let form = form(conn, &t.name)?;
             let (values, compute) = (values(), a.compute.clone().unwrap_or_default());
             let what = if many == "delete_many" { Many::Delete } else { Many::Change { values: &values, compute: &compute } };
-            self::many(conn, app, actor, form.as_ref(), &t, &ask, what)
+            self::many(app, actor, form.as_ref(), &t, &ask, what)
         }
         other => Err(format!("action 只能是 list、get、add、change、delete、history、undo、change_many 或 delete_many，没有“{other}”。")),
     }
