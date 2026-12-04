@@ -1323,7 +1323,8 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// A binary a wrap held back, kept beside the database, is sent by no door, live or in the preview: not whole, not
-/// in parts, not on the pictures screen nor in the canvas's library. A take-out hands it back whole in `held-back/`.
+/// in parts, not in the review's picture of a change (a held picture), not on the pictures screen nor in the canvas's
+/// library (which show pictures through the preview, and list uploads). A take-out hands it back whole in `held-back/`.
 /// The list published without it opens nothing; the un-hold published opens it, whole and in parts, and only then.
 /// (The preview shows the drafts: once the un-hold is drafted, it shows the file as it will be.)
 #[tokio::test]
@@ -1331,7 +1332,9 @@ async fn a_held_back_binary_beside_the_database_is_sent_by_no_door_until_its_un_
     use cms_harness::site::{Mode, Stored};
     let app = open_app();
     let (db, logo) = (picture(3000, 7), picture(100, 1));
-    let out = ok(&app, &builder(), "wrap_project", wrap_args(&zip_of(&[("index.html", b"<h1>Hi</h1><img src=\"/logo.png\">"), ("logo.png", &logo), ("data.db", &db)])));
+    // `scan.PNG`: a picture by its bytes and to the review, but of a kind no site serves as written, so held back.
+    let files: [(&str, &[u8]); 4] = [("index.html", b"<h1>Hi</h1><img src=\"/logo.png\">"), ("logo.png", &logo), ("data.db", &db), ("scan.PNG", &logo)];
+    let out = ok(&app, &builder(), "wrap_project", wrap_args(&zip_of(&files)));
     assert!(matches!(cms_harness::site::stored(&app.site().conn(), Mode::Preview, "data.db").unwrap(), Some(Stored::Blob(_))), "kept beside the database: {out}");
     publish_all(&app);
     let s = admin_session(&app, "builder").await;
@@ -1343,9 +1346,15 @@ async fn a_held_back_binary_beside_the_database_is_sent_by_no_door_until_its_un_
             assert_eq!(ranged(&app, "/data.db", "GET", Some("bytes=0-9"), None).await.0, StatusCode::NOT_FOUND, "live in parts, {when}");
             assert_eq!(ranged(&app, "/data.db", "HEAD", None, None).await.0, StatusCode::NOT_FOUND, "live HEAD, {when}");
             if preview {
-                assert_eq!(get_with(&app, &format!("{base}/data.db"), Some(&s.0)).await.0, StatusCode::NOT_FOUND, "preview, {when}");
+                for f in ["data.db", "scan.PNG"] {
+                    assert_eq!(get_with(&app, &format!("{base}/{f}"), Some(&s.0)).await.0, StatusCode::NOT_FOUND, "{f} in the preview, {when}");
+                }
             }
-            assert_eq!(get_with(&app, "/admin/publish/picture?path=data.db&live=1", Some(&s.0)).await.0, StatusCode::NOT_FOUND, "review picture, {when}");
+            assert_eq!(ranged(&app, "/scan.PNG", "GET", None, None).await.0, StatusCode::NOT_FOUND, "a held picture live, {when}");
+            for live in ["1", ""] {
+                let (code, _, _) = get_with(&app, &format!("/admin/publish/picture?path=scan.PNG&live={live}"), Some(&s.0)).await;
+                assert_eq!(code, StatusCode::NOT_FOUND, "the review's picture of a held picture (live={live}), {when}");
+            }
             for screen in ["/admin/pictures", "/admin/canvas/library"] {
                 let (code, _, page) = get_with(&app, screen, Some(&s.0)).await;
                 assert!(code == StatusCode::OK && !page.contains("data.db"), "{screen} {when}: {code} {page}");
@@ -1362,7 +1371,7 @@ async fn a_held_back_binary_beside_the_database_is_sent_by_no_door_until_its_un_
     let _ = std::fs::remove_dir_all(&dir);
     assert!(beside.as_deref() == Some(db.as_slice()) && !inside, "whole in held-back/, not in site/");
 
-    ok(&app, &builder(), "set_site_settings", json!({ "held_back": [], "note": "页面要用" }));
+    ok(&app, &builder(), "set_site_settings", json!({ "held_back": ["scan.PNG"], "note": "页面要用" }));
     shut(&app, &s, &base, false, "while the un-hold is a draft").await;
     ok(&app, &builder(), "publish", json!({ "targets": ["setting:held_back"], "note": "名单" }));
     shut(&app, &s, &base, false, "with the list alone published").await;

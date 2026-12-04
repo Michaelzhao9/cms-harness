@@ -927,7 +927,8 @@ pub async fn publish_picture(app: Office, Extension(user): Extension<AdminUser>,
         let path = content::param(&q, "path").to_string();
         let mode = if content::param(&q, "live") == "1" { crate::site::Mode::Live } else { crate::site::Mode::Preview };
         let conn = app.sys.read();
-        if !picture_file(&path) || crate::reach::Reach::of(&conn, &user.actor()).is_some_and(|r| !r.file(&path)) {
+        // A file held back from visitors (`site::held_list`) is not shown here either, live or as it will be.
+        if !picture_file(&path) || crate::reach::Reach::of(&conn, &user.actor()).is_some_and(|r| !r.file(&path)) || crate::site::held_back(&conn, mode, &path) {
             return Ok(None);
         }
         crate::site::bytes(&conn, &app.sys.site_files(), mode, &path).map(|b| b.map(|b| (crate::site::content_type(&path), b)))
