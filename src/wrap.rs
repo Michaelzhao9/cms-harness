@@ -88,8 +88,22 @@ fn ext(path: &str) -> &str {
 /// A project's own settings: never for browsers, wherever they lie, and never what makes another file reached.
 const PROJECT_FILES: [&str; 4] = ["package.json", "package-lock.json", "tsconfig.json", "jsconfig.json"];
 
-/// The scripts, data and notes (`.js`, `.json`, `.md`, …) no page reaches: whose path no page, style or picture
-/// names where a browser follows an address (`addresses`), nor a file one of those reaches. A project's server code
+/// A file of a project that is public only when a page reaches it: a script, data or notes (which may be server
+/// code or its settings), or a kind of file closed mode does not take (`site::EXTENSIONS`, `site::BINARY_EXTENSIONS`,
+/// by its name as written, so `Logo.PNG` too), which a browser asks for only when a page names it: a project's keys,
+/// databases, archives, backups. Decided by the name, before the file is known as text or bytes.
+fn needs_a_page(path: &str) -> bool {
+    let e = ext(path);
+    is_script(path) || matches!(e, "json" | "md") || !(site::EXTENSIONS.contains(&e) || site::BINARY_EXTENSIONS.contains(&e))
+}
+
+/// A private key's kinds: no page loads one, so only an address a browser follows reaches it (an attribute of a
+/// page, a picture or an XML file, or a `url(…)`), never a string of a script or of data.
+const KEYS: [&str; 7] = ["key", "pem", "p12", "pfx", "jks", "keystore", "ppk"];
+
+/// The files that need a page (`needs_a_page`: scripts, data, notes, and the kinds closed mode does not take) that no
+/// page reaches: whose path no page, style or picture names where a browser follows an address (`addresses`), nor a
+/// file one of those reaches; a key's kind only where a browser follows it (`KEYS`). A project's server code
 /// beside its pages (server.js, api/contact.js) is such a file, and so is its package.json. An address reaches only
 /// the file a browser would ask for (`resolve`), whole: `index.js` on a page at the root is the root's `index.js`,
 /// never `functions/index.js`, and `my-config.json` is not `config.json`. Only said: they go in like every other file.
@@ -101,7 +115,7 @@ const PROJECT_FILES: [&str; 4] = ["package.json", "package-lock.json", "tsconfig
 /// by index, and whether the ceiling `budget` cut the reading short.
 fn unreached(paths: &[&str], text: &mut dyn FnMut(usize) -> Option<String>, end: &str, hosts: &Hosts, budget: usize) -> (Vec<usize>, bool) {
     let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
-    let left = |p: &str| is_script(p) || matches!(ext(p), "json" | "md");
+    let left = needs_a_page;
     let at: HashMap<&str, usize> = paths.iter().enumerate().map(|(i, p)| (*p, i)).collect();
     // An address can only reach a file of its own last name: the rest are not kept, nor resolved.
     let wanted: HashSet<String> = paths.iter().filter(|p| left(p)).map(|p| base(p)).collect();
@@ -218,7 +232,8 @@ const FOLLOWED: [&str; 8] = ["src", "href", "srcset", "data", "action", "poster"
 /// (`alt`, `title`, `content`), a text, nor a comment. And the folder it reads them against itself: a page's own or
 /// its `<base>` (none for one on another host or longer than a path, so it reaches nothing), any other file's own.
 fn addresses(path: &str, text: &str, wanted: &HashSet<String>, end: &str, hosts: &Hosts) -> Written {
-    let mut out: Vec<String> = vec![];
+    // What a browser follows (`out`), and the strings of scripts and data (`said`), which never reach a key.
+    let (mut out, mut said): (Vec<String>, Vec<String>) = (vec![], vec![]);
     let mut modules: Vec<String> = vec![];
     // In a page, what an import takes is read against the page like the rest.
     let both = |(m, rest): (Vec<String>, Vec<String>)| m.into_iter().chain(rest);
@@ -240,25 +255,25 @@ fn addresses(path: &str, text: &str, wanted: &HashSet<String>, end: &str, hosts:
                         "srcset" => out.extend(value.split(',').filter_map(|c| c.split_whitespace().next()).map(String::from)),
                         "style" => out.extend(urls(&value)),
                         n if FOLLOWED.contains(&n) => out.push(value),
-                        n if handler(n) => out.extend(both(strings(INLINE, &value))),
+                        n if handler(n) => said.extend(both(strings(INLINE, &value))),
                         _ => {}
                     }
                 }
                 let body = |close: &str| &text[tag.open_end..lower[tag.open_end..].find(close).map_or(text.len(), |e| tag.open_end + e)];
                 match tag.name.as_str() {
                     "style" => out.extend(urls(body("</style"))),
-                    "script" if runs(attrs(text, tag).iter().find(|x| x.name == "type").map(|x| x.value.as_str())) => out.extend(both(strings(INLINE, body("</script")))),
-                    "script" => out.extend(json_strings(body("</script"))),
+                    "script" if runs(attrs(text, tag).iter().find(|x| x.name == "type").map(|x| x.value.as_str())) => said.extend(both(strings(INLINE, body("</script")))),
+                    "script" => said.extend(json_strings(body("</script"))),
                     _ => {}
                 }
             }
         }
         "css" => out.extend(urls(text)),
-        "json" | "webmanifest" => out.extend(json_strings(text)),
+        "json" | "webmanifest" => said.extend(json_strings(text)),
         _ if is_script(path) => {
             let (m, rest) = strings(path, text);
             modules = m;
-            out.extend(rest);
+            said.extend(rest);
         }
         _ => {}
     }
@@ -268,6 +283,9 @@ fn addresses(path: &str, text: &str, wanted: &HashSet<String>, end: &str, hosts:
         let a = percent_encoding::percent_decode_str(a.rsplit(['/', '\\']).next().unwrap_or("")).decode_utf8_lossy().into_owned();
         a.rsplit('/').next().unwrap_or("").trim().to_string()
     };
+    let key = |a: &str| KEYS.contains(&ext(&last(a)).to_ascii_lowercase().as_str());
+    out.extend(said.into_iter().filter(|a| !key(a)));
+    modules.retain(|a| !key(a));
     for list in [&mut out, &mut modules] {
         list.retain(|a| wanted.contains(&last(a)));
         list.sort();
@@ -2197,6 +2215,18 @@ mod tests {
     fn a_page_under_a_base_reaches_from_that_base() {
         assert_eq!(held(&[("index.html", r#"<base href="/v2/"><script src="main.js"></script>"#), ("v2/main.js", ""), ("main.js", "")]), ["main.js"]);
         assert_eq!(held(&[("index.html", r#"<base href="https://cdn.example.com/"><script src="main.js"></script>"#), ("main.js", "")]), ["main.js"]);
+    }
+
+    #[test]
+    fn a_kind_closed_mode_refuses_needs_a_page_and_a_key_is_reached_only_where_a_browser_follows_it() {
+        let files = [
+            ("index.html", r#"<a href="cert.pem">ours</a><script src="app.js"></script><style>.x { background: url(/bg.key) }</style><p>server.pem</p><img onclick="fetch('/click.key')">"#),
+            ("app.js", r#"fetch("/data.db"); fetch("/server.key"); import("./model.onnx"); const k = require("./id.pem");"#),
+            ("site.webmanifest", r#"{"icons": [{"src": "/icon.p12"}]}"#),
+            ("cert.pem", ""), ("bg.key", ""), ("server.pem", ""), ("click.key", ""), ("data.db", ""), ("server.key", ""), ("model.onnx", ""), ("id.pem", ""),
+            ("icon.p12", ""), ("backup.tar", ""), ("Logo.PNG", ""),
+        ];
+        assert_eq!(held(&files), ["Logo.PNG", "backup.tar", "click.key", "icon.p12", "id.pem", "server.key", "server.pem"]);
     }
 
     #[test]

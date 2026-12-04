@@ -1391,3 +1391,54 @@ fn a_restore_is_bounded_by_the_disks_room_and_by_nothing_else() {
 fn walk(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir).into_iter().flatten().flatten().flat_map(|e| if e.path().is_dir() { walk(&e.path()) } else { vec![e.path()] }).collect()
 }
+
+/// A binary a wrap held back, kept beside the database, is sent by no door, live or in the preview: not whole, not
+/// in parts, not on the pictures screen nor in the canvas's library. A take-out hands it back whole in `held-back/`.
+/// The list published without it opens nothing; the un-hold published opens it, whole and in parts, and only then.
+/// (The preview shows the drafts: once the un-hold is drafted, it shows the file as it will be.)
+#[tokio::test]
+async fn a_held_back_binary_beside_the_database_is_sent_by_no_door_until_its_un_hold_is_published() {
+    use cms_harness::site::{Mode, Stored};
+    let app = open_app();
+    let (db, logo) = (picture(3000, 7), picture(100, 1));
+    let out = ok(&app, &builder(), "wrap_project", wrap_args(&zip_of(&[("index.html", b"<h1>Hi</h1><img src=\"/logo.png\">"), ("logo.png", &logo), ("data.db", &db)])));
+    assert!(matches!(cms_harness::site::stored(&app.site().conn(), Mode::Preview, "data.db").unwrap(), Some(Stored::Blob(_))), "kept beside the database: {out}");
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    let base = preview_base(&app, &s.0).await;
+    let shut = |app: &Shared, s: &(String, String), base: &str, preview: bool, when: &'static str| {
+        let (app, s, base) = (app.clone(), s.clone(), base.to_string());
+        async move {
+            assert_eq!(ranged(&app, "/data.db", "GET", None, None).await.0, StatusCode::NOT_FOUND, "live, {when}");
+            assert_eq!(ranged(&app, "/data.db", "GET", Some("bytes=0-9"), None).await.0, StatusCode::NOT_FOUND, "live in parts, {when}");
+            assert_eq!(ranged(&app, "/data.db", "HEAD", None, None).await.0, StatusCode::NOT_FOUND, "live HEAD, {when}");
+            if preview {
+                assert_eq!(get_with(&app, &format!("{base}/data.db"), Some(&s.0)).await.0, StatusCode::NOT_FOUND, "preview, {when}");
+            }
+            assert_eq!(get_with(&app, "/admin/publish/picture?path=data.db&live=1", Some(&s.0)).await.0, StatusCode::NOT_FOUND, "review picture, {when}");
+            for screen in ["/admin/pictures", "/admin/canvas/library"] {
+                let (code, _, page) = get_with(&app, screen, Some(&s.0)).await;
+                assert!(code == StatusCode::OK && !page.contains("data.db"), "{screen} {when}: {code} {page}");
+            }
+        }
+    };
+    assert_eq!(get_with(&app, &format!("{base}/logo.png"), Some(&s.0)).await.0, StatusCode::OK, "the preview sends what a page uses");
+    assert_eq!(ranged(&app, "/logo.png", "GET", None, None).await.2, logo);
+    shut(&app, &s, &base, true, "once the wrap is live").await;
+
+    let dir = temp_dir().join("taken-out");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    let (beside, inside) = (std::fs::read(dir.join("held-back").join("data.db")).ok(), dir.join("site").join("data.db").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(beside.as_deref() == Some(db.as_slice()) && !inside, "whole in held-back/, not in site/");
+
+    ok(&app, &builder(), "set_site_settings", json!({ "held_back": [], "note": "页面要用" }));
+    shut(&app, &s, &base, false, "while the un-hold is a draft").await;
+    ok(&app, &builder(), "publish", json!({ "targets": ["setting:held_back"], "note": "名单" }));
+    shut(&app, &s, &base, false, "with the list alone published").await;
+    ok(&app, &builder(), "publish", json!({ "targets": ["setting:un_held"], "note": "放开" }));
+    assert_eq!(ranged(&app, "/data.db", "GET", None, None).await.2, db, "the un-hold is live");
+    let (code, _, part) = ranged(&app, "/data.db", "GET", Some("bytes=0-9"), None).await;
+    assert_eq!((code, part.as_slice()), (StatusCode::PARTIAL_CONTENT, &db[..10]));
+    assert_eq!(get_with(&app, &format!("{base}/data.db"), Some(&s.0)).await.0, StatusCode::OK, "and the preview sends it");
+}
