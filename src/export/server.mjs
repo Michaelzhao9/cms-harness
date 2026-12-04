@@ -69,7 +69,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { fork } from 'node:child_process';
+import { fork, spawnSync } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
 import vm from 'node:vm';
 import v8 from 'node:v8';
@@ -597,17 +597,42 @@ const spares = [];
 // a time, without waiting for this process between them.
 let writer = null;
 const fill = () => { while (spares.length < SPARES) spares.push(runner(SPARE_MB + KEEP_MB)); };
-// A process for runs. It says 'ready' once it can take them, 'start' as it begins each run and the run's answer in
-// the order they were sent, and 'bye' before it ends itself having started nothing more.
+// The options of Node's a run process is started with, those this Node takes. A later Node refuses one it no longer
+// knows ("bad option"), and no run process would start: the set is tried once at start, in a process that ends at
+// once, and when it is refused each is tried alone and the refused ones left out. Without `--expose-internals`
+// function files are loaded the slower way (`loadModules`).
+// ponytail: `RUN_OPTIONS` (space-separated) takes the place of the set, for the tests that try a Node without one.
+const WANTED = process.env.RUN_OPTIONS?.split(' ').filter(Boolean) ?? ['--experimental-vm-modules', '--expose-internals', '--disable-warning=ExperimentalWarning'];
+let options = [];
+const takes = (some) => spawnSync(process.execPath, [...some, '-e', '0'], { stdio: 'ignore' }).status === 0;
+// How function files are loaded, said once, by the first run process ready: "it got slower after I updated Node"
+// has its answer in the log.
+let told = false;
+function tell(loader) {
+  if (told) return;
+  told = true;
+  const refused = WANTED.filter((o) => !options.includes(o));
+  const why = refused.length ? `不接受 ${refused.join('、')}` : '没有自带的解析器（internal/deps/acorn）';
+  console.error(loader === 'parser'
+    ? `函数文件用 Node 自带的解析器载入（Node ${process.version}）。`
+    : loader === 'modules'
+      ? `这个 Node（${process.version}）${why}，函数文件改用 vm 的模块载入：慢一些，每跑大约 70 次换一个进程。`
+      : `这个 Node（${process.version}）${why}，也没有 vm 的模块：函数都跑不了，请用 Node 22 到 26。`);
+}
+// A process for runs. It says it is ready once it can take runs (and how it loads function files), 'start' as it
+// begins each run and the run's answer in the order they were sent, and 'bye' before it ends itself having started
+// nothing more.
 function runner(memory) {
   const c = fork(fileURLToPath(import.meta.url), ['--run'], {
-    execArgv: [...process.execArgv, `--max-old-space-size=${memory}`, '--experimental-vm-modules', '--expose-internals', '--disable-warning=ExperimentalWarning'],
+    execArgv: [...process.execArgv, `--max-old-space-size=${memory}`, ...options],
     serialization: 'advanced',
   });
   const me = { c, sent: [], ready: false, last: null };
   c.on('message', (m) => {
-    if (m === 'ready') me.ready = true;
-    else if (m === 'start') {
+    if (m.ready) {
+      me.ready = true;
+      tell(m.ready);
+    } else if (m === 'start') {
       const job = me.sent[0];
       job.started = true;
       clearTimeout(job.timer);
@@ -799,7 +824,7 @@ async function serve() {
     const job = queue.shift();
     process.send('start', () => runOne(job));
   };
-  process.send('ready');
+  process.send({ ready: parser ? 'parser' : vm.SourceTextModule ? 'modules' : 'none' });
   take();
 }
 
@@ -1055,6 +1080,7 @@ if (process.argv[2] !== '--run') {
     process.exit(1);
   }
   ends.forEach((end, i) => PORTS.set(end, servers[i].address().port));
+  options = takes(WANTED) ? WANTED : WANTED.filter((o) => takes([o]));
   fill();
   for (const end of WRAPPED) console.log(`${end}: http://localhost:${PORTS.get(end)}`);
   console.log(`http://localhost:${PORTS.get('')}`);

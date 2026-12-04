@@ -711,10 +711,21 @@ struct Standalone {
 }
 
 impl Standalone {
+    /// Started as a person starts it; `RUN_OPTIONS` passes through, to run every test with a Node's option refused.
     fn start(dir: &std::path::Path) -> Standalone {
+        Standalone::start_with(dir, std::env::var("RUN_OPTIONS").ok().as_deref())
+    }
+
+    /// Started with these options for its run processes in place of its own (`RUN_OPTIONS`), or its own.
+    fn start_with(dir: &std::path::Path, run_options: Option<&str>) -> Standalone {
         use std::io::BufRead;
         let err = dir.with_extension("err");
-        let mut child = std::process::Command::new("node")
+        let mut command = std::process::Command::new("node");
+        match run_options {
+            Some(options) => command.env("RUN_OPTIONS", options),
+            None => command.env_remove("RUN_OPTIONS"),
+        };
+        let mut child = command
             .arg(dir.join("standalone/server.mjs"))
             .arg("0")
             .current_dir(std::env::temp_dir())
@@ -1160,15 +1171,16 @@ async fn one_request_cannot_stop_the_standalone_back_end() {
     let files = [
         ("index.html", "<h1>店</h1>"),
         ("_server/server.json", r#"{"max_body_mb": 1, "run": {"time_ms": 1500}}"#),
-        ("_server/routes.json", r#"[{"method":"GET","path":"/api/quick","fn":"quick","time_ms":300},{"method":"GET","path":"/api/spin","fn":"spin","time_ms":300},{"method":"GET","path":"/api/count-up","fn":"count_up","time_ms":300}]"#),
-        ("_server/interface.md", "- GET /api/quick：快的\n- GET /api/spin：转圈\n- GET /api/count-up：数数\n"),
+        ("_server/routes.json", r#"[{"method":"GET","path":"/api/quick","fn":"quick","time_ms":300},{"method":"GET","path":"/api/spin","fn":"spin","time_ms":300},{"method":"GET","path":"/api/count-up","fn":"count_up","time_ms":300},{"method":"GET","path":"/api/hog","fn":"hog","time_ms":30000},{"method":"GET","path":"/api/long","fn":"long","time_ms":30000},{"method":"GET","path":"/api/huge","fn":"huge","time_ms":30000}]"#),
+        ("_server/interface.md", "- GET /api/quick：快的\n- GET /api/spin：转圈\n- GET /api/count-up：数数\n- GET /api/hog：占内存\n- GET /api/long：占内存\n- GET /api/huge：占内存\n"),
         // One SQL statement that never ends: no script runs while it does.
         ("_server/_fn/count_up.js", "export default () => { db.create('orders', { item: 'count' }); return sql('WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) AS n FROM c'); }"),
         // A loop that never waits, as a visitor's input can make one: `?n=1` never reaches 0.
         ("_server/_fn/spin.js", "export default (req) => { db.create('orders', { item: 'spin' }); let n = Number(req.query.n); while (n !== 0) n -= 2; return 'spun'; }"),
-        ("_fn/hog.js", "export default () => { db.create('orders', { item: 'hog' }); const a = []; while (true) a.push({ n: a.length, s: 'x'.repeat(64) + a.length }); }"),
-        ("_fn/long.js", "export default () => { db.create('orders', { item: 'long' }); const a = []; while (true) a.push(new Array(1 << 20).fill('x').join('')); }"),
-        ("_fn/huge.js", "export default () => { db.create('orders', { item: 'huge' }); return new Array(1e8).fill(0).length; }"),
+        // Past their memory long before their time (the most a route may have, 30 s), however busy the machine is.
+        ("_server/_fn/hog.js", "export default () => { db.create('orders', { item: 'hog' }); const a = []; while (true) a.push({ n: a.length, s: 'x'.repeat(64) + a.length }); }"),
+        ("_server/_fn/long.js", "export default () => { db.create('orders', { item: 'long' }); const a = []; while (true) a.push(new Array(1 << 20).fill('x').join('')); }"),
+        ("_server/_fn/huge.js", "export default () => { db.create('orders', { item: 'huge' }); return new Array(1e8).fill(0).length; }"),
         ("_server/_fn/quick.js", "export default async () => { db.create('orders', { item: 'quick' }); await new Promise((r) => setTimeout(r, 900)); return 'quick'; }"),
         ("_fn/slow.js", "export default async () => { await new Promise((r) => setTimeout(r, 900)); db.create('orders', { item: 'slow' }); return 'slow'; }"),
         ("_fn/hang.js", "export default () => { db.create('orders', { item: 'hang' }); return new Promise(() => {}); }"),
@@ -1201,7 +1213,7 @@ async fn one_request_cannot_stop_the_standalone_back_end() {
     assert_eq!(exchange(server.port, "GET", "/api/spin?n=4", ""), (200, "\"spun\"".to_string()), "and the next run has the database");
     assert_eq!(exchange(server.port, "GET", "/api/count-up", "").0, 500, "a run inside one SQL statement that never ends is stopped too");
     // The memory limit stopped them, not the time limit: the server says which.
-    for f in ["/_fn/hog", "/_fn/long", "/_fn/huge"] {
+    for f in ["/api/hog", "/api/long", "/api/huge"] {
         let before = server.said().len();
         assert_eq!(exchange(server.port, "GET", f, "").0, 500, "{f}: a run that fills its memory, or asks for it all at once, is stopped");
         let said = server.said()[before..].to_string();
@@ -1214,6 +1226,32 @@ async fn one_request_cannot_stop_the_standalone_back_end() {
     assert_eq!(exchange_raw(server.port, "POST", "/_fn/count", &vec![b'x'; 2 << 20]).0, 413, "a body over the limit is refused before it runs");
     assert_eq!(exchange(server.port, "GET", "/", "").0, 200, "still up");
     drop(server);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A later Node may refuse an option a run process is started with ("bad option"). The server tries them at start:
+/// a refused one is left out, functions are loaded the slower way without `--expose-internals`, and it says once
+/// which way, and why.
+#[tokio::test]
+async fn a_node_that_refuses_an_option_still_runs_the_standalone_back_end() {
+    if !has_node("a_node_that_refuses_an_option_still_runs_the_standalone_back_end") {
+        return;
+    }
+    let app = app();
+    let b = builder();
+    for (path, content) in [("index.html", "<h1>店</h1>"), ("_fn/_two.js", "export const two = 2;"), ("_fn/three.js", "import { two } from './_two.js';\nexport default () => two + 1;")] {
+        ok(&app, &b, "write_site_file", json!({ "path": path, "content": content, "note": "t" }));
+    }
+    publish_all(&app);
+    let dir = out("refused");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    // Its own options; then as a Node without `--expose-internals` and with one it does not know.
+    let tries = [(None, "函数文件用 Node 自带的解析器载入"), (Some("--experimental-vm-modules --no-such-option --disable-warning=ExperimentalWarning"), "不接受 --no-such-option，函数文件改用 vm 的模块载入")];
+    for (options, said) in tries {
+        let server = Standalone::start_with(&dir, options);
+        assert_eq!(exchange(server.port, "GET", "/_fn/three", ""), (200, "3".to_string()), "{options:?}");
+        assert!(server.said().contains(said), "{options:?}: {}", server.said());
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
