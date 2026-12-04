@@ -838,8 +838,16 @@ fn publish_page(app: &Office, user: &AdminUser, checked: Option<&[String]>, note
     }
     // Past what is listed, the rest goes live with what is ticked (`posted_targets`), and is checked with it.
     let rest = pending["total"].as_u64().unwrap_or(0).saturating_sub(pending["items"].as_array().map_or(0, Vec::len) as u64);
+    // What is not listed is bound to what this page counted: the form sends its fingerprint back (`posted_targets`).
+    let (mut rest_print, mut rest_kinds) = (String::new(), String::new());
     if rest > 0 {
         publishable = may_publish_all(app, &actor).map_err(content::internal)?;
+        let listed: std::collections::HashSet<&str> = pending["items"].as_array().into_iter().flatten().filter_map(|p| p["target"].as_str()).collect();
+        let unlisted: Vec<Target> = publishable.iter().filter(|t| !listed.contains(t.to_string().as_str())).cloned().collect();
+        rest_print = changes::fingerprint(&app.sys.conn(), &unlisted).map_err(content::internal)?;
+        let count = |kind: fn(&Target) -> bool| unlisted.iter().filter(|t| kind(t)).count();
+        let (files, settings, records) = (count(|t| matches!(t, Target::File(_))), count(|t| matches!(t, Target::Setting(_))), count(|t| matches!(t, Target::Record(_))));
+        rest_kinds = format!("它们在这里看不了；你能发布、会一起上线的有：文件 {files} 处，设置 {settings} 处，记录 {records} 处，其他 {} 处。", unlisted.len() - files - settings - records);
     }
     let check = if items.is_empty() {
         Value::Null
@@ -874,7 +882,7 @@ fn publish_page(app: &Office, user: &AdminUser, checked: Option<&[String]>, note
         .collect();
     drop(conn);
     let ctx = json!({ "items": items, "check": check, "publishable": publishable.len(), "note": note, "error": error,
-        "schedules": schedules, "can_publish": can_publish, "requests": requests, "rest": rest });
+        "schedules": schedules, "can_publish": can_publish, "requests": requests, "rest": rest, "rest_print": rest_print, "rest_kinds": rest_kinds });
     Ok(Out::Page(status, "publish.html", content::shell(app, user, "publish", ctx)))
 }
 
@@ -897,8 +905,15 @@ fn posted_targets(app: &Office, user: &AdminUser, posted: &content::Posted) -> R
     let mut targets = posted.fields.get("target").cloned().unwrap_or_default();
     if posted.one("rest") == "1" {
         let shown: std::collections::HashSet<&String> = posted.fields.get("shown").into_iter().flatten().collect();
-        let rest = may_publish_all(app, &user.actor()).map_err(content::internal)?;
-        targets.extend(rest.iter().map(Target::to_string).filter(|t| !shown.contains(t)));
+        let mut rest = may_publish_all(app, &user.actor()).map_err(content::internal)?;
+        rest.retain(|t| !shown.contains(&t.to_string()));
+        // The page counted and checked what it did not list; anything drafted, drafted again or discarded since
+        // was not, so nothing goes live.
+        if changes::fingerprint(&app.sys.conn(), &rest).map_err(content::internal)? != posted.one("rest_print") {
+            let changed = "没有列在这里的改动在这一页打开以后变了：什么都没有发布，请再看一遍。";
+            return Err(publish_page(app, user, Some(&targets), &posted.note(PUBLISH_NOTE), Some(changed.into())).unwrap_or_else(|o| o));
+        }
+        targets.extend(rest.iter().map(Target::to_string));
     }
     Ok(targets)
 }
