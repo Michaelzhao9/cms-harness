@@ -188,7 +188,7 @@ pub fn on_subdomains(app: &crate::App) -> bool {
     match app.env_end_subdomains.get() {
         Some(on) => *on,
         // As this server last read it, never before the ledger's own last write (as `App::admin_address`).
-        None => app.end_subdomains.last_or(ledger.cache.writes(), || ledger.read_now().and_then(|c| saved_subdomains(&c))).unwrap_or(false),
+        None => app.end_subdomains.last_or(ledger.cache.writes(), || ledger.read_now().and_then(|ledger| saved_subdomains(&ledger))).unwrap_or(false),
     }
 }
 
