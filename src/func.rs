@@ -34,7 +34,7 @@ use crate::{access, changes, query};
 use rquickjs::{Context, Ctx, Function, Module, Promise, Runtime, WriteOptions};
 use crate::db::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -672,7 +672,8 @@ pub struct Outcome {
     pub kept_own: bool,
     /// It did what a run in a batch may not (`ALONE`): it joins none until a run of it does not.
     pub alone: bool,
-    /// What it signalled, in a batch: sent by the caller once the batch is committed (`send_signals`).
+    /// What it signalled, in a batch: handed to the batch as the run ends (`Joined::finish`), and sent when it is
+    /// committed, after what the runs that ended before it there signalled.
     pub signals: Vec<Signal>,
 }
 
@@ -739,15 +740,31 @@ struct Clock {
     /// When a run that joined a batch is to stop, to be run again alone (`Batch`): asked between the script's
     /// steps and at its data calls, never of a statement (one stopped part-way would undo the whole batch).
     cut: Option<Instant>,
+    /// The engine stopped the script between two steps for `cut` (`stops`). The script may have taken that stop as
+    /// a value (`new Promise`, `Promise.try` and a thenable's `then` turn it into a rejection, which `.catch` can
+    /// answer): the run is undone and run again alone whatever it answered.
+    stopped_at_cut: Arc<AtomicBool>,
 }
 
 impl Clock {
     fn new(limit: Duration) -> Clock {
-        Clock { started: Instant::now(), limit: Arc::new(AtomicU64::new(limit.as_millis() as u64)), cut: None }
+        Clock { started: Instant::now(), limit: Arc::new(AtomicU64::new(limit.as_millis() as u64)), cut: None, stopped_at_cut: Arc::default() }
     }
 
     fn cut(&self) -> bool {
         self.cut.is_some_and(|at| Instant::now() > at)
+    }
+
+    /// For the engine, between two steps of the script: is it to stop now?
+    fn stops(&self) -> bool {
+        if self.over() {
+            return true;
+        }
+        let cut = self.cut();
+        if cut {
+            self.stopped_at_cut.store(true, Ordering::Relaxed);
+        }
+        cut
     }
 
     fn deadline(&self) -> Instant {
@@ -1101,7 +1118,7 @@ fn engine(name: &str, main: &Prepared, modules: &[(String, Prepared)], req: &str
     // The run's room, over what the engine holds already.
     rt.set_memory_limit(engine.held + memory);
     let ticking = clock.clone();
-    rt.set_interrupt_handler(Some(Box::new(move || ticking.over() || ticking.cut())));
+    rt.set_interrupt_handler(Some(Box::new(move || ticking.stops())));
     let hosting = Hosting::new(host);
     let out = {
         ctx.with(|ctx| {
@@ -1886,12 +1903,13 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
     // limit ran out of time all the same.
     let result = match stopped {
         Some(why) => Err(why),
-        None if clock.over() => Err(too_long()),
-        // Stopped by the script's clock in its batch (`Batch`).
-        None if clock.cut() && result.is_err() => {
+        // Stopped by the script's clock in its batch (`Batch`), whatever the script made of it. A run that ended
+        // past the batch's time without being stopped ran whole, and stands.
+        None if clock.stopped_at_cut.load(Ordering::Relaxed) => {
             again = Again::Alone;
             Err(CUT.to_string())
         }
+        None if clock.over() => Err(too_long()),
         None => result,
     };
     // What comes after (the commit, the log) is not on the clock.
@@ -2035,7 +2053,7 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
             Err(e) => out = failed(db(e), std::mem::take(&mut out.logs)),
             Ok(()) => {
                 (out.logged, out.kept_own) = (log_here, own_kept);
-                // In a batch they wait for its commit: its caller sends them then.
+                // In a batch they wait for its commit (`Joined::finish`).
                 if again == Again::No && !signals.is_empty() && !trial {
                     match call.batch {
                         Some(_) => out.signals = signals,

@@ -4,7 +4,8 @@
 //! batch commits for all of them: one flush. With no run waiting, a run commits as soon as it ends, as it always
 //! did: nothing waits to gather a batch.
 //!
-//! Every run's answer waits for its batch's commit. A run that fails undoes only itself (its savepoint). A commit
+//! Every run's answer waits for its batch's commit, and so does what it signalled: sent at the commit, in the order
+//! the runs ended. A run that fails undoes only itself (its savepoint). A commit
 //! that fails fails every run in the batch. A statement that ends the whole transaction (SQLite does this for a
 //! write stopped part-way, or a full disk) undoes the runs before it in the batch: those are run again, alone.
 //! A batch takes runs for `BUDGET` from its beginning; a run that joined it and is still going past then is
@@ -54,6 +55,8 @@ struct State {
     last: u64,
     /// The batches with runs waiting for their end: how many wait, and how it ended once it has.
     waits: HashMap<u64, (usize, Option<End>)>,
+    /// What the open batch's runs signalled, in the order they ended: sent once it is committed.
+    signals: Vec<crate::func::Signal>,
 }
 
 impl Batches {
@@ -85,9 +88,10 @@ impl Joined<'_> {
         self.batch.map(|(_, began, joined)| crate::func::Batch { began, joined })
     }
 
-    /// The run has ended: its batch is committed, or with `may_wait` and another run waiting to join, left open for
-    /// that one while this waits for the commit. How the batch ended.
-    pub fn finish(mut self, may_wait: bool) -> End {
+    /// The run has ended, with what it signalled (`func::Outcome::signals`): its batch is committed, or with
+    /// `may_wait` and another run waiting to join, left open for that one while this waits for the commit. How the
+    /// batch ended.
+    pub fn finish(mut self, may_wait: bool, signals: Vec<crate::func::Signal>) -> End {
         let writer = self.writer.take().expect("finished once");
         let Some((number, began, _)) = self.batch else { return End::Kept };
         let batches = &self.sys.batches;
@@ -96,6 +100,8 @@ impl Joined<'_> {
             self.sys.settle(&writer, &mut state);
             return End::Undid;
         }
+        // Still holding the writer: after what the runs before it signalled, before what the ones after it will.
+        state.signals.extend(signals);
         if !(may_wait && batches.waiting.load(Ordering::SeqCst) > 0 && began.elapsed() < BUDGET) {
             return self.sys.settle(&writer, &mut state);
         }
@@ -118,7 +124,12 @@ impl Joined<'_> {
             if state.waits.get(&number).is_some_and(|w| w.1.is_none()) && began.elapsed() >= BUDGET {
                 // Never waiting for the writer while holding the batches: whoever holds it may be about to end it.
                 drop(state);
-                if let Ok(held) = self.sys.conn.try_lock() {
+                let held = match self.sys.conn.try_lock() {
+                    Ok(held) => Some(held),
+                    Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => None,
+                };
+                if let Some(held) = held {
                     let writer = Writer(held, &self.sys.cache);
                     let mut state = batches.state();
                     if state.open.is_some_and(|(n, _)| n == number) {
@@ -160,11 +171,21 @@ impl System {
             }
             self.settle(&writer, &mut state);
         }
+        // The runs of the batch just committed read how it ended while this one begins: another process holding the
+        // file's write lock keeps this run waiting, not them.
+        drop(state);
+        // With no batch open none is in a transaction: one left open would make the run's savepoint an inner one,
+        // whose release keeps nothing, answered as kept. No path is known to leave one; should one, it is undone.
+        if writer.in_transaction() {
+            eprintln!("{} system {}: the writer was in a transaction with no batch open: undone", crate::appdata::utc_now(), self.name);
+            let _ = writer.execute_batch("ROLLBACK");
+        }
         // Could it not begin (another process holds the file's write lock past the wait), the run begins its own
         // transaction and fails there as it did before batches.
         if writer.execute_batch("BEGIN IMMEDIATE").is_err() {
             return Joined { writer: Some(writer), sys: self, batch: None };
         }
+        let mut state = self.batches.state();
         state.last += 1;
         let (number, began) = (state.last, Instant::now());
         state.open = Some((number, began));
@@ -181,9 +202,10 @@ impl System {
     }
 
     /// Ends the open batch, tells its runs how, and returns it. After a commit the cache is told (what the batch's
-    /// runs read, other connections now see).
+    /// runs read, other connections now see), and what its runs signalled is sent, before any of them is answered.
     fn settle(&self, writer: &crate::db::Connection, state: &mut State) -> End {
         let Some((number, _)) = state.open.take() else { return End::Kept };
+        let signals = std::mem::take(&mut state.signals);
         // A run's deadline is not the commit's.
         let _ = writer.stop_at(None);
         let end = match writer.in_transaction() {
@@ -203,6 +225,9 @@ impl System {
             waiting.1 = Some(end.clone());
         }
         self.cache.wrote();
+        if end == End::Kept {
+            crate::func::send_signals(self, signals, false);
+        }
         self.batches.ended.notify_all();
         end
     }

@@ -70,9 +70,7 @@ pub(crate) fn respond_as(sys: &System, conn: &Connection, mode: Mode, call: Call
     match (mode, reading.is_some()) {
         (Mode::Live, false) => {
             func::record(conn, &call, &out);
-            let mut writes = sys.fn_writes.lock().unwrap_or_else(|e| e.into_inner());
-            if out.wrote { writes.insert(asked.to_string()) } else { writes.remove(asked) };
-            drop(writes);
+            learn(&sys.fn_writes, asked, out.wrote);
             // What its caller needs once its batch has ended (`run_live`).
             Ran::Answered(resp, Some(Box::new((call, out))))
         }
@@ -190,19 +188,20 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
             let conn = app.join(may_join);
             let held = std::time::Instant::now();
             let to_run = who.ready(&conn, Call { batch: conn.batch(), ..call.clone() });
-            let ran = respond_as(&app, &conn, Mode::Live, to_run, &call.path, None);
-            // Quick, and nothing a batch may not do: its next runs may join one.
-            let quick = match &ran {
-                Ran::Answered(_, Some(run)) => Some(held.elapsed() < QUICK && !run.1.alone),
-                Ran::Alone => Some(false),
-                _ => None,
-            };
-            if let Some(quick) = quick {
-                let mut quicks = app.fn_quick.lock().unwrap_or_else(|e| e.into_inner());
-                if quick { quicks.insert(call.path.clone()) } else { quicks.remove(&call.path) };
+            let mut ran = respond_as(&app, &conn, Mode::Live, to_run, &call.path, None);
+            // Quick, and nothing a batch may not do: its next runs may join one. One stopped in its batch is run
+            // again alone, and that run says which it is: stopped because its batch was old, it may be quick.
+            if let Ran::Answered(_, Some(run)) = &ran {
+                learn(&app.fn_quick, &call.path, held.elapsed() < QUICK && !run.1.alone);
             }
-            let kept_own = matches!(&ran, Ran::Answered(_, Some(run)) if run.1.kept_own);
-            let end = conn.finish(!alone && !kept_own);
+            // Only a run that may have written to the batch waits for it: one thrown away, on its way elsewhere,
+            // refused at the door, or that did what a batch may not (its own database, a service, a password),
+            // commits it at once.
+            let (may_wait, signals) = match &mut ran {
+                Ran::Answered(_, Some(run)) => (!alone && !run.1.kept_own && !run.1.alone, std::mem::take(&mut run.1.signals)),
+                _ => (false, vec![]),
+            };
+            let end = conn.finish(may_wait, signals);
             func::tidy();
             (ran, end)
         };
@@ -222,13 +221,8 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
             (ran, end) = at_writer(Call { second: Some(why), ..call.clone() }, true);
         }
         match (ran, end) {
-            (Ran::Answered(resp, run), End::Kept) => {
-                if let Some(run) = run.filter(|r| !r.1.signals.is_empty()) {
-                    let (_, out) = *run;
-                    func::send_signals(&app, out.signals, false);
-                }
-                resp
-            }
+            // What it signalled went out at the commit (`Joined::finish`).
+            (Ran::Answered(resp, _), End::Kept) => resp,
             // A refusal or a failure claims nothing was kept: it stands. Its line in the function log was written in
             // its batch: when that was not kept, it is written again (one whose own statement undid its batch
             // wrote it alone, after). What it counted of wrong passwords went with the batch.
@@ -270,6 +264,24 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
     .unwrap_or_else(failed)
 }
 
+/// What is learnt of the functions, by the address each was called at (`App::fn_writes`, `App::fn_quick`), for that
+/// is all a request has before it has a connection. A function file answers every address under it, so the
+/// addresses are the caller's to make up: past `LEARNT` of them, what was learnt is learnt again rather than kept
+/// without end. Learning again costs a run on a reader first, or a commit of its own: never a wrong answer.
+fn learn(what: &std::sync::Mutex<std::collections::HashSet<String>>, at: &str, yes: bool) {
+    let mut set = what.lock().unwrap_or_else(|e| e.into_inner());
+    if !yes {
+        set.remove(at);
+        return;
+    }
+    if set.len() >= LEARNT && !set.contains(at) {
+        set.clear();
+    }
+    set.insert(at.to_string());
+}
+
+const LEARNT: usize = 10_000;
+
 /// How long a function's run may hold the writer and still join a batch next time: a quick one's wait in a batch
 /// is short.
 const QUICK: std::time::Duration = std::time::Duration::from_millis(5);
@@ -300,13 +312,7 @@ fn on_reader(app: &System, call: &Call, who: &Who, at_once: bool) -> Option<Said
             Some(resp)
         }
         Ran::Writes if !at_once => {
-            let mut writes = app.fn_writes.lock().unwrap_or_else(|e| e.into_inner());
-            // A function file answers every address under it, so the addresses are the caller's to make
-            // up: past this many, what was learnt is learnt again rather than kept without end.
-            if writes.len() >= 10_000 {
-                writes.clear();
-            }
-            writes.insert(call.path.clone());
+            learn(&app.fn_writes, &call.path, true);
             None
         }
         _ => Some(said(500, func::FAILED)),

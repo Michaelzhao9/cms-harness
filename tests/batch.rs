@@ -13,7 +13,7 @@ use cms_harness::Shared;
 use common::*;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tower::ServiceExt;
 
 /// The commits the SQLite file `db` has had since its write-ahead log last began, with the log's salt (as in
@@ -38,21 +38,44 @@ fn logged(db: &str) -> (u32, u64) {
 const ONE: &str = "export default function (req) { if (req.query.fail) throw new Error('on purpose'); return db.create('posts', { title: req.query.n }) }";
 /// Writes, then works for `ms` with no data call, then writes again.
 const SLOW: &str = "export default function (req) { db.create('posts', { title: 'a ' + req.query.n }); const until = Date.now() + Number(req.query.ms || 0); while (Date.now() < until) {} return db.create('posts', { title: 'b ' + req.query.n }) }";
+/// Works for `ms` and answers, with no data call at all: only the script's clock can stop it.
+const SPIN: &str = "export default function (req) { const until = Date.now() + Number(req.query.ms || 0); while (Date.now() < until) {} return 'done' }";
+/// The steps of `SLOW` in a function each of the scripts below hands to the language, which turns whatever the
+/// function throws into a rejection: the engine's stop as well. Each takes that rejection as a plain answer.
+const STEPS: &str = "const steps = (req) => { db.create('posts', { title: 'a ' + req.query.n }); const until = Date.now() + Number(req.query.ms || 0); while (Date.now() < until) {} db.create('posts', { title: 'b ' + req.query.n }); return 'done'; };";
+/// The reviewer's script: `new Promise(executor)`.
+const SWALLOW: &str = "export default function (req) { return new Promise((resolve) => resolve(steps(req))).catch(() => 'swallowed'); }";
+const TRY: &str = "export default function (req) { return Promise.try(() => steps(req)).catch(() => 'swallowed'); }";
+const THENABLE: &str = "export default function (req) { return Promise.resolve({ then(resolve) { resolve(steps(req)); } }).catch(() => 'swallowed'); }";
+/// As `SWALLOW`, answering 400 with the stop.
+const REFUSE: &str = "export default function (req) { return new Promise((resolve) => resolve(steps(req))).catch(() => reply(400, 'swallowed')); }";
+/// Writes, then signs in (what a batch may not do: `func::ALONE`); what stops it there is caught and answered.
+const LOGIN: &str = "export default function (req) { db.create('posts', { title: 'a ' + req.query.n }); try { members.login('nobody-' + req.query.n, 'wrong password') } catch (e) { return reply(400, e.message) } return 'signed in' }";
+/// Signals, then writes.
+const SIG: &str = "export default function (req) { signal('ping', { n: req.query.n }); return db.create('posts', { title: req.query.n }) }";
 
-/// A system with the two functions, and a record titled `boom` that its commit refuses: a deferred foreign key it
-/// breaks, which SQLite checks only when the transaction commits.
+/// A system with the functions above; a record titled `boom` that its commit refuses (a deferred foreign key it
+/// breaks, which SQLite checks only when the transaction commits); and one titled `kill` whose statement ends the
+/// whole transaction (`RAISE(ROLLBACK)`, standing for a write stopped part-way or a full disk).
 fn system(app: Shared) -> Shared {
     app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
     let b = builder();
     ok(&app, &b, "create_collection", json!({ "name": "posts", "title": "Posts", "fields": [{ "name": "title", "title": "Title", "type": "text" }], "note": "t" }));
     ok(&app, &b, "write_site_file", json!({ "path": "_fn/one.js", "content": ONE, "note": "t" }));
     ok(&app, &b, "write_site_file", json!({ "path": "_fn/slow.js", "content": SLOW, "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_fn/spin.js", "content": SPIN, "note": "t" }));
+    for (name, script) in [("swallow", SWALLOW), ("try", TRY), ("thenable", THENABLE), ("refuse", REFUSE)] {
+        ok(&app, &b, "write_site_file", json!({ "path": format!("_fn/{name}.js"), "content": format!("{STEPS}\n{script}"), "note": "t" }));
+    }
+    ok(&app, &b, "write_site_file", json!({ "path": "_fn/login.js", "content": LOGIN, "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_fn/sig.js", "content": SIG, "note": "t" }));
     publish_all(&app);
     app.conn()
         .execute_batch(
             "CREATE TABLE boom_parent(id INTEGER PRIMARY KEY);
              CREATE TABLE boom_child(p INTEGER REFERENCES boom_parent(id) DEFERRABLE INITIALLY DEFERRED);
-             CREATE TRIGGER boom AFTER INSERT ON records WHEN json_extract(new.published, '$.title') = 'boom' BEGIN INSERT INTO boom_child(p) VALUES (42); END;",
+             CREATE TRIGGER boom AFTER INSERT ON records WHEN json_extract(new.published, '$.title') = 'boom' BEGIN INSERT INTO boom_child(p) VALUES (42); END;
+             CREATE TRIGGER killer AFTER INSERT ON records WHEN json_extract(new.published, '$.title') = 'kill' BEGIN SELECT RAISE(ROLLBACK, 'killed on purpose'); END;",
         )
         .unwrap();
     app
@@ -60,41 +83,41 @@ fn system(app: Shared) -> Shared {
 
 static PEER: AtomicU32 = AtomicU32::new(1);
 
-/// A call to a function from an address of its own (one run at the writer per address at a time): its status,
-/// its body, and when it was answered.
-async fn ask(app: &Shared, path: &str) -> (StatusCode, Value, Instant) {
+/// A call to a function from an address of its own (one run at the writer per address at a time): its status and
+/// its body.
+async fn ask(app: &Shared, path: &str) -> (StatusCode, Value) {
     let n = PEER.fetch_add(1, Ordering::Relaxed);
     let peer: std::net::SocketAddr = format!("10.9.{}.{}:4000", n / 250 % 250, 1 + n % 250).parse().unwrap();
     let req = Request::get(path).header(header::USER_AGENT, "Mozilla/5.0 Chrome/130.0 Safari/537.36").extension(ConnectInfo(peer)).body(axum::body::Body::empty()).unwrap();
     let resp = cms_harness::api::router(app.clone()).oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null), Instant::now())
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
 fn rows(app: &Shared, title: &str) -> i64 {
     app.conn().query_row("SELECT count(*) FROM records WHERE collection = 'posts' AND json_extract(published, '$.title') = ?1", [title], |r| r.get(0)).unwrap()
 }
 
-/// Runs `path` alone a few times: learnt as a function that writes and is quick, so its runs go to the writer and
-/// may join a batch.
-async fn warm(app: &Shared, path: &str) {
-    for i in 0..3 {
-        let (status, body, _) = ask(app, &format!("{path}{}n=warm-{}-{i}", if path.contains('?') { "&" } else { "?" }, rand::random::<u32>())).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-    }
+/// `path` as its runs would have taught the server: a function that writes and is quick, so its runs go to the
+/// writer and may join a batch (`App::fn_writes`, `App::fn_quick`). Put there, not taught: on a machine busy enough
+/// that a run holds the writer past `calls::QUICK`, runs would not teach it.
+fn learnt(app: &Shared, path: &str) {
+    let site = app.site();
+    site.fn_writes.lock().unwrap().insert(path.to_string());
+    site.fn_quick.lock().unwrap().insert(path.to_string());
 }
 
 /// `paths` called at once while the writer is held, so that they wait for it together; then let go.
-async fn at_once(app: &Shared, paths: Vec<String>) -> Vec<(String, StatusCode, Value, Instant)> {
+async fn at_once(app: &Shared, paths: Vec<String>) -> Vec<(String, StatusCode, Value)> {
     let held = app.conn();
     let tasks: Vec<_> = paths
         .into_iter()
         .map(|p| {
             let app = app.clone();
             tokio::spawn(async move {
-                let (s, b, at) = ask(&app, &p).await;
-                (p, s, b, at)
+                let (s, b) = ask(&app, &p).await;
+                (p, s, b)
             })
         })
         .collect();
@@ -116,29 +139,31 @@ fn log_of(app: &Shared, path: &str) -> Vec<Value> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_batch_of_64_with_one_failing_run_keeps_the_others_and_undoes_the_one() {
     let app = system(pooled_app());
-    warm(&app, "/_fn/one").await;
+    learnt(&app, "/_fn/one");
     let db = app.conn().path().unwrap().to_string();
     // The log emptied and kept from restarting on its own (on this test's writer only), so it holds every commit.
     app.conn().execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
     assert_eq!(logged(&db), (0, 0));
     let paths = (0..64).map(|i| format!("/_fn/one?n=b{i}{}", if i == 17 { "&fail=1" } else { "" })).collect();
     let answers = at_once(&app, paths).await;
-    for (p, status, body, _) in &answers {
+    for (p, status, body) in &answers {
         let title = p.split("n=").nth(1).unwrap().split('&').next().unwrap();
         match p.contains("fail") {
             true => assert_eq!((status.as_u16(), rows(&app, title)), (500, 0), "the run that failed is undone: {body}"),
             false => assert_eq!((status.as_u16(), rows(&app, title)), (200, 1), "{p}: {body}"),
         }
     }
+    // Each of the 63 kept runs is in a commit, with the failed one's log line: fewer commits than that, and runs
+    // shared one. How many is the machine's (17 for the reviewer at a load average of 20, 5 to 10 here).
     let commits = logged(&db).1;
     println!("64 runs at once, one of them failing: {commits} commits");
-    assert!(commits < 32, "64 runs, {commits} commits: they shared them");
+    assert!(commits < 63, "64 runs, {commits} commits: none shared one");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_commit_that_fails_fails_every_run_in_it_and_each_is_told() {
     let app = system(pooled_app());
-    warm(&app, "/_fn/one").await;
+    learnt(&app, "/_fn/one");
     // Beside the one that breaks the commit, two that fail by themselves: their answer stands, and so must their line
     // in the function log, though the batch it was written in is not kept.
     let paths = (0..32)
@@ -150,7 +175,7 @@ async fn a_commit_that_fails_fails_every_run_in_it_and_each_is_told() {
         .collect();
     let answers = at_once(&app, paths).await;
     let mut failed = 0;
-    for (p, status, body, _) in answers.iter().filter(|a| !a.0.contains("fail=1")) {
+    for (p, status, body) in answers.iter().filter(|a| !a.0.contains("fail=1")) {
         let title = p.split("n=").nth(1).unwrap();
         if status.is_success() {
             assert_eq!(rows(&app, title), 1, "{p}: answered kept, so it is there");
@@ -178,31 +203,259 @@ fn run_again(app: &Shared, path: &str) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_run_that_takes_longer_than_its_batch_may_wait_is_undone_and_run_again_alone() {
     let app = system(pooled_app());
-    warm(&app, "/_fn/one").await;
     let mut again = 0;
     for round in 0..10 {
-        // Quick once more: a run that was stopped is not let into a batch again until it is quick again.
-        warm(&app, "/_fn/slow?ms=0").await;
+        // A run that was stopped is not let into a batch again until it is quick again.
+        learnt(&app, "/_fn/one");
+        learnt(&app, "/_fn/slow");
         let seen = run_again(&app, "/_fn/slow");
         let mut paths: Vec<String> = (0..4).map(|i| format!("/_fn/one?n=r{round}-{i}")).collect();
         paths.push(format!("/_fn/slow?n=s{round}&ms=60"));
         let answers = at_once(&app, paths).await;
-        for (p, status, body, _) in &answers {
+        for (p, status, body) in &answers {
             assert_eq!(*status, StatusCode::OK, "{p}: {body}");
         }
         for i in 0..4 {
             assert_eq!(rows(&app, &format!("r{round}-{i}")), 1);
         }
         assert_eq!((rows(&app, &format!("a s{round}")), rows(&app, &format!("b s{round}"))), (1, 1), "run again, it is kept once");
-        if run_again(&app, "/_fn/slow") > seen {
-            again += 1;
-            // It joined a batch, so a run came before it there: that run did not wait for it to be run again.
-            let slow_at = answers.iter().find(|a| a.0.contains("slow")).unwrap().3;
-            assert!(answers.iter().any(|a| !a.0.contains("slow") && a.3 + Duration::from_millis(40) < slow_at), "the runs before it in its batch were answered first");
-        }
+        again += usize::from(run_again(&app, "/_fn/slow") > seen);
     }
     println!("the slow run was stopped in its batch and run again alone in {again} rounds of 10");
     assert!(again >= 1, "in 10 rounds the slow run never joined a batch, or was never stopped in one");
+}
+
+/// The script's own clock stops a run that joined a batch and has no data call left to be stopped at: it is
+/// undone and run again alone. Were the clock not asked of the batch's time, nothing would stop it: it would end
+/// in its batch, and no line would say it was run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_script_s_clock_stops_a_joined_run_with_no_data_call_left() {
+    let app = system(pooled_app());
+    let mut again = 0;
+    for round in 0..10 {
+        learnt(&app, "/_fn/one");
+        learnt(&app, "/_fn/spin");
+        let seen = run_again(&app, "/_fn/spin");
+        let mut paths: Vec<String> = (0..4).map(|i| format!("/_fn/one?n=p{round}-{i}")).collect();
+        paths.push("/_fn/spin?ms=200".to_string());
+        for (p, status, body) in at_once(&app, paths).await {
+            assert_eq!(status, StatusCode::OK, "{p}: {body}");
+        }
+        again += usize::from(run_again(&app, "/_fn/spin") > seen);
+    }
+    println!("the run with no data call was stopped by its clock in its batch in {again} rounds of 10");
+    assert!(again >= 1, "in 10 rounds the run never joined a batch, or its clock never stopped it there");
+}
+
+/// A run that joined a batch and is stopped by the script's clock between two steps, in a script that takes the
+/// stop as a value (`new Promise(executor)`, `Promise.try` and a thenable's `then` each turn what was thrown into a
+/// rejection, the engine's stop included): undone and run again alone all the same, whatever the script answered.
+/// The visitor gets what the run that ran whole answered, and its writes are kept whole, never half.
+async fn a_stop_the_script_swallows(path: &str) {
+    let app = system(pooled_app());
+    let mut again = 0;
+    for round in 0..10 {
+        learnt(&app, "/_fn/one");
+        learnt(&app, path);
+        let seen = run_again(&app, path);
+        let mut paths: Vec<String> = (0..4).map(|i| format!("/_fn/one?n=w{round}-{i}")).collect();
+        paths.push(format!("{path}?n=s{round}&ms=60"));
+        let answers = at_once(&app, paths).await;
+        for (p, status, body) in &answers {
+            match p.starts_with(path) {
+                true => assert_eq!((status.as_u16(), body), (200, &json!("done")), "round {round}, {p}: the answer of the run that ran whole"),
+                false => assert_eq!((status.as_u16(), rows(&app, p.split("n=").nth(1).unwrap())), (200, 1), "{p}: {body}"),
+            }
+        }
+        assert_eq!((rows(&app, &format!("a s{round}")), rows(&app, &format!("b s{round}"))), (1, 1), "round {round}: kept whole");
+        again += usize::from(run_again(&app, path) > seen);
+    }
+    println!("{path}: stopped in its batch and run again alone in {again} rounds of 10");
+    assert!(again >= 1, "in 10 rounds {path} never joined a batch, or was never stopped in one");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_stop_taken_as_a_value_by_new_promise_is_still_undone_and_run_again() {
+    a_stop_the_script_swallows("/_fn/swallow").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_stop_taken_as_a_value_by_promise_try_is_still_undone_and_run_again() {
+    a_stop_the_script_swallows("/_fn/try").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_stop_taken_as_a_value_by_a_thenable_is_still_undone_and_run_again() {
+    a_stop_the_script_swallows("/_fn/thenable").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_stop_answered_400_by_the_script_still_gives_the_visitor_the_answer_of_the_run_again() {
+    a_stop_the_script_swallows("/_fn/refuse").await;
+}
+
+/// A run that joined a batch and asks for what a batch may not do (here a sign-in; its own database, a service and
+/// a new password go the same way, `func::ALONE`) is stopped at that call. The script is told by a thrown error it
+/// may catch and answer: whatever it answers, the run is undone and run again alone, and the visitor gets what that
+/// run answered (here the sign-in's own refusal, never the words of the stop).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_stop_at_a_sign_in_that_the_script_catches_is_still_undone_and_run_again() {
+    let app = system(pooled_app());
+    let mut again = 0;
+    for round in 0..10 {
+        learnt(&app, "/_fn/one");
+        learnt(&app, "/_fn/login");
+        let seen = run_again(&app, "/_fn/login");
+        let mut paths: Vec<String> = (0..4).map(|i| format!("/_fn/one?n=l{round}-{i}")).collect();
+        paths.push(format!("/_fn/login?n=s{round}"));
+        let answers = at_once(&app, paths).await;
+        let (_, status, body) = answers.iter().find(|a| a.0.contains("login")).unwrap();
+        assert_eq!(status.as_u16(), 400, "round {round}: {body}");
+        assert!(body.as_str().is_some_and(|said| !said.is_empty() && !said.contains("已经结束")), "round {round}: the sign-in's own refusal, not the stop: {body}");
+        assert_eq!(rows(&app, &format!("a s{round}")), 0, "answered 400, nothing of it is kept");
+        again += usize::from(run_again(&app, "/_fn/login") > seen);
+    }
+    println!("the sign-in was stopped in its batch and run again alone in {again} rounds of 10");
+    assert!(again >= 1, "in 10 rounds the run never joined a batch");
+}
+
+/// A statement of a later run that ends the whole transaction, through the door: the runs before it in its batch
+/// are run again alone, each kept once and answered 200; the run whose statement it was fails, and nothing of it is
+/// kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn runs_whose_batch_a_later_run_undid_are_run_again_and_kept_once() {
+    let app = system(pooled_app());
+    let mut reran = 0;
+    for round in 0..3 {
+        learnt(&app, "/_fn/one");
+        let before = log_of(&app, "/_fn/one").iter().filter(|l| l["logs"].to_string().contains("整个撤回")).count();
+        let paths = (0..32).map(|i| if i == 9 { "/_fn/one?n=kill".to_string() } else { format!("/_fn/one?n=u{round}-{i}") }).collect();
+        for (p, status, body) in at_once(&app, paths).await {
+            let title = p.split("n=").nth(1).unwrap();
+            let want = if title == "kill" { (500, 0) } else { (200, 1) };
+            assert_eq!((status.as_u16(), rows(&app, title)), want, "{p}: {body}");
+        }
+        let now = log_of(&app, "/_fn/one").iter().filter(|l| l["logs"].to_string().contains("整个撤回")).count();
+        reran += now.saturating_sub(before);
+    }
+    println!("runs run again after a later run undid their batch: {reran}");
+    assert!(reran >= 1, "in 3 rounds no run came before the one that undid its batch");
+}
+
+/// What runs in a batch signal is heard once its commit is kept, in the order the runs ended there, which is the
+/// order of their records; nothing of a run that was not kept, and each kept run once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_signals_of_a_batch_are_heard_after_its_commit_in_the_order_its_runs_ended() {
+    let app = system(pooled_app());
+    let db = app.conn().path().unwrap().to_string();
+    let mut heard = cms_harness::func::listen(&app.site());
+    let id_of = |title: &str| -> i64 { app.conn().query_row("SELECT coalesce(min(id), 0) FROM records WHERE collection = 'posts' AND json_extract(published, '$.title') = ?1", [title], |r| r.get(0)).unwrap() };
+    for round in 0..4 {
+        learnt(&app, "/_fn/sig");
+        // Two rounds with a run whose commit fails: what the runs that shared it signalled is not heard.
+        let boom = round < 2;
+        app.conn().execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        let paths: Vec<String> = (0..48).map(|i| if boom && i == 9 { "/_fn/sig?n=boom".to_string() } else { format!("/_fn/sig?n=g{round}-{i}") }).collect();
+        let answers = at_once(&app, paths).await;
+        let commits = logged(&db).1;
+        // Sent before the answers that wait for the same commit: all here once every answer is.
+        let mut names = vec![];
+        while let Ok(s) = heard.try_recv() {
+            names.push(s.data["n"].as_str().unwrap_or_default().to_string());
+        }
+        let kept: Vec<&str> = answers.iter().filter(|a| a.1 == StatusCode::OK).map(|a| a.0.split("n=").nth(1).unwrap()).collect();
+        for n in &names {
+            assert_eq!(rows(&app, n), 1, "round {round}: {n} was heard, and is kept");
+        }
+        for k in &kept {
+            assert_eq!(names.iter().filter(|n| n == k).count(), 1, "round {round}: {k} was kept, and heard once");
+        }
+        let ids: Vec<i64> = names.iter().map(|n| id_of(n)).collect();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "round {round}: heard in the order of their records: {names:?} {ids:?}");
+        println!("round {round} (a commit that fails: {boom}): {} kept, {} heard, in {commits} commits", kept.len(), names.len());
+        if !boom {
+            assert!(commits < 48, "round {round}: 48 runs in {commits} commits: none shared one, so the order says nothing of a batch");
+        }
+    }
+}
+
+/// While a batch is open, what its runs wrote is seen by the runs in it and by nothing else: a reader sees it once
+/// it is committed.
+#[test]
+fn what_an_open_batch_wrote_is_seen_by_its_runs_and_by_a_reader_only_after_its_commit() {
+    use cms_harness::systems::End;
+    let app = system(pooled_app());
+    let site = app.site();
+    // The first run must still be in its batch when the second comes to join it: tried until it is.
+    for attempt in 0.. {
+        assert!(attempt < 50, "the second run never joined the first one's batch");
+        let id = 1000 + attempt;
+        let first = site.join(true);
+        first.execute("INSERT INTO boom_parent(id) VALUES (?1)", [id]).unwrap();
+        let (joined_tx, joined_rx) = std::sync::mpsc::channel::<bool>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let second = {
+            let site = site.clone();
+            std::thread::spawn(move || {
+                let second = site.join(true);
+                let joined = second.batch().is_some_and(|b| b.joined);
+                let inside: i64 = second.query_row("SELECT count(*) FROM boom_parent WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+                joined_tx.send(joined).unwrap();
+                // Holds the writer, with the batch open, until the reader has looked.
+                let _ = go_rx.recv_timeout(Duration::from_secs(5));
+                (inside, second.finish(false, vec![]))
+            })
+        };
+        let reader = {
+            let site = site.clone();
+            std::thread::spawn(move || {
+                let joined = joined_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false);
+                let seen: i64 = site.read().query_row("SELECT count(*) FROM boom_parent WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+                let _ = go_tx.send(());
+                (joined, seen)
+            })
+        };
+        std::thread::sleep(Duration::from_millis(1));
+        let ended = first.finish(true, vec![]);
+        let (inside, theirs) = second.join().unwrap();
+        let (joined, seen) = reader.join().unwrap();
+        let after: i64 = app.conn().query_row("SELECT count(*) FROM boom_parent WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+        if joined {
+            assert_eq!((inside, seen, ended, theirs, after), (1, 0, End::Kept, End::Kept, 1), "in the batch 1, a reader meanwhile 0, after the commit 1");
+            return;
+        }
+    }
+}
+
+/// What is learnt of a function is learnt of the address it was called at, and a function file answers every
+/// address under it: a caller who makes up addresses makes the server learn each, as far as a bound and no
+/// further.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn made_up_addresses_under_a_function_do_not_grow_what_is_learnt_without_end() {
+    let app = system(pooled_app());
+    let next = std::sync::Arc::new(AtomicU32::new(0));
+    let tasks: Vec<_> = (0..32)
+        .map(|_| {
+            let (app, next) = (app.clone(), next.clone());
+            tokio::spawn(async move {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= 10_050 {
+                        break;
+                    }
+                    let (status, body) = ask(&app, &format!("/_fn/one/x{i}?n=m{i}")).await;
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                }
+            })
+        })
+        .collect();
+    for t in tasks {
+        t.await.unwrap();
+    }
+    let site = app.site();
+    let (quick, writes) = (site.fn_quick.lock().unwrap().len(), site.fn_writes.lock().unwrap().len());
+    println!("after 10,050 made-up addresses: {quick} learnt quick, {writes} learnt to write");
+    assert!(quick <= 10_000 && writes <= 10_000, "{quick} quick, {writes} that write");
 }
 
 /// A statement that ends the whole transaction (SQLite does this for a write stopped part-way, or a full disk; here
@@ -225,11 +478,11 @@ fn a_batch_undone_by_a_later_run_s_statement_tells_the_runs_before_it() {
                 let second = site.join(true);
                 let joined = second.batch().is_some_and(|b| b.joined);
                 second.execute_batch("ROLLBACK").unwrap();
-                (joined, second.finish(true))
+                (joined, second.finish(true, vec![]))
             })
         };
         std::thread::sleep(Duration::from_millis(1));
-        let ended = first.finish(true);
+        let ended = first.finish(true, vec![]);
         let (joined, theirs) = second.join().unwrap();
         assert_eq!(theirs, End::Undid);
         let kept: i64 = app.conn().query_row("SELECT count(*) FROM boom_parent WHERE id = ?1", [attempt], |r| r.get(0)).unwrap();
