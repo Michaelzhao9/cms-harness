@@ -2321,3 +2321,9 @@ AI 助理	AI assistant
 读不出现在哪些文件不对外：没有改。	Could not read which files are held back now: nothing was changed.
 读不出哪些文件不对外。	Could not read which files are held back.
 held_back 里的文件上线了，或者从不对外的列表里拿掉了，但访客还是打不开：包进来时它们被留着不对外，只有放开它们的改动发布了才对外。要放开，确认里面没有密码、密钥以后，用 set_site_settings 把它们从 held_back 里去掉，再发布 setting:held_back 和 setting:un_held（要能改网站设置的人来发布）。	The files under held_back went live, or came off the list of files held back, but visitors still cannot open them: they were held back when they came in, and only a published un-hold opens one. To open one, make sure nothing in it must stay private, take it off held_back with set_site_settings, then publish setting:held_back and setting:un_held (someone who can change the site's settings publishes them).
+提交的内容存进「{}」：发布以后开始收	What is sent with it is kept in “{}”, once published
+提交的内容存进「{}」	What is sent with it is kept in “{}”
+这个表单有密码框：不替它存，免得密码存在后台人人看得见的地方。要接住它，请让 AI 写它的后端。	This form has a password box: it is not kept, so that no password lies where everyone in the admin sees it. To answer it, ask the AI to write its back end.
+这个端的表单没有自动接上：只有网站本身的表单会自动接上。要接住它，请让 AI 写它的后端。	This surface's form is not answered by itself: only the site's own forms are. To answer it, ask the AI to write its back end.
+这个系统的数据在 {} 上：表单没有自动接上。要接住它，请让 AI 写它的后端。	This system's data is on {}: the form is not answered by itself. To answer it, ask the AI to write its back end.
+_server/routes.json 或 _server/forms.json 不是一个 JSON 列表：表单没有自动接上。改好它们再认一次。	_server/routes.json or _server/forms.json is not a JSON list: the form is not answered by itself. Fix them and recognize again.

@@ -136,7 +136,8 @@ fn what_came_in_is_recognized_by_itself() {
     assert_eq!(found["pictures"], json!({ "files": 21, "used": 20, "unused": 1 }), "pages, the stylesheet and lists name all but one: {found:#}");
     assert_eq!(
         found["forms"],
-        json!([{ "action": "POST /contact.php", "to": "/contact.php", "method": "POST", "pages": 1, "elsewhere": false, "fields": [{ "name": "name", "type": "text" }, { "name": "email", "type": "email" }, { "name": "message", "type": "textarea" }] }])
+        json!([{ "action": "POST /contact.php", "to": "/contact.php", "method": "POST", "pages": 1, "elsewhere": false, "name": "Contact", "stores_into": "Contact", "table": "inbox_contact",
+            "fields": [{ "name": "name", "type": "text", "label": "Name" }, { "name": "email", "type": "email", "label": "Email" }, { "name": "message", "type": "textarea" }] }])
     );
     assert_eq!(found["lens"], LENS);
     let l = lens(&app);
@@ -305,11 +306,12 @@ fn recognizing_changes_no_byte_of_the_site() {
     }
     drop(conn);
     let before = rows(&app);
-    assert_eq!(before.len(), files.len());
+    let more: Vec<&str> = before.iter().map(|r| r.0.as_str()).filter(|p| !files.iter().any(|f| f.0 == *p)).collect();
+    assert_eq!(more, ["_server/_fn/inbox_contact.js", "_server/forms.json", "_server/interface.md", "_server/migrations/001-inbox-contact.sql", "_server/routes.json"], "the contact form's back end, drafted");
     rerun(&app);
     correct(&app);
     rerun(&app);
-    assert_eq!(rows(&app), before, "recognizing again, corrected, wrote nothing but the lens");
+    assert_eq!(rows(&app), before, "recognizing again, corrected, wrote nothing but the lens, and drafted no back end twice");
 }
 
 #[test]
@@ -994,7 +996,7 @@ async fn a_recognized_page_is_edited_in_a_form_and_written_back_exactly() {
     // A page in no list: its own texts, pictures and links, under its headings; not the menu or the foot.
     let home = screen("/admin/lists/item?page=index.html".into()).await;
     assert!(home.contains("Welcome to the works.") && home.contains("img/hero.jpg"), "{home}");
-    assert!(!home.contains("1 Sample Road") && !home.contains(">Contact<"), "{home}");
+    assert!(!home.contains("1 Sample Road") && !home.contains("value=\"Contact\""), "{home}");
     let text = home.split("name=\"v:").map(|x| x.split('"').next().unwrap()).find(|id| home.contains(&format!("name=\"was:{id}\" value=\"Welcome to the works.\""))).unwrap_or_else(|| panic!("{home}")).to_string();
     let before = draft_of(&app, "index.html");
     let (v, was) = (format!("v:{text}"), format!("was:{text}"));
@@ -1014,6 +1016,106 @@ async fn a_recognized_page_is_edited_in_a_form_and_written_back_exactly() {
         let left: Vec<&str> = page.split(['<', '>', '"']).filter(|piece| piece.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))).filter(|p| !p.contains("测试站") && !p.contains("语言") && *p != "中文").collect();
         assert_eq!(left, Vec::<&str>::new(), "{at} still shows Chinese");
     }
+}
+
+const CHROME: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
+
+/// A visitor's browser at address `ip` asks `method` `path`, sending `form` (urlencoded) from the contact page.
+async fn visit(app: &Shared, ip: [u8; 4], method: &str, path: &str, form: &str) -> (axum::http::StatusCode, axum::http::HeaderMap) {
+    use axum::http::header;
+    use tower::ServiceExt;
+    let mut req = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::USER_AGENT, CHROME)
+        .header(header::REFERER, "https://shop.example/contact.html?from=menu#top")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(axum::body::Body::from(form.to_string()))
+        .unwrap();
+    req.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((ip, 4000))));
+    let resp = cms_harness::api::router(app.clone()).oneshot(req).await.unwrap();
+    (resp.status(), resp.headers().clone())
+}
+
+/// The owner's measure: a site's files handed over, its own form shows in the admin by itself and, once published,
+/// what a visitor sends with it is a row there, with no change to its page. The address it posts to is answered by
+/// a back end recognizing drafts (a route, a function, a table and its form in the admin), so the shield lets that
+/// one address through; an address nothing answers is refused, and its sender shut out, as before.
+#[tokio::test]
+async fn a_site_s_own_form_is_answered_and_what_it_sends_is_a_row_in_the_admin() {
+    const ODD: &str = "x\"); sql.run(\"DROP TABLE inbox_send\"); (\"";
+    let app = app();
+    let page = |body: &str| format!("<!DOCTYPE html><html><head><title>T</title></head><body>{body}</body></html>");
+    let contact = page(&format!(
+        "<h2>留言</h2><form action=\"send.php\" method=\"post\"><input type=\"hidden\" name=\"lang\" value=\"zh\"><p><label>姓名 *</label><input name=\"name\"></p><p><label>附件</label><input type=\"file\" name=\"doc\"></p><p><label>留言内容：</label><textarea name=\"message\"></textarea></p><input type=\"hidden\" name='{ODD}'><button>提交</button></form>"
+    ));
+    let login = page("<form action=\"/login.php\" method=\"post\"><input name=\"user\"><input type=\"password\" name=\"pass\"><button>登录</button></form>");
+    let index = page("<form action=\"/index.html\"><input name=\"q\"></form><a href=\"contact.html\">留言</a> <a href=\"login.html\">登录</a>");
+    let files: Vec<(String, Vec<u8>)> = [("index.html", index), ("contact.html", contact.clone()), ("login.html", login)].into_iter().map(|(p, s)| (p.to_string(), s.into_bytes())).collect();
+    let out = wrap(&app, &files, false);
+    let forms = out["recognized"]["forms"].as_array().unwrap_or_else(|| panic!("{out:#}")).clone();
+    let form = |action: &str| forms.iter().find(|f| f["action"] == action).unwrap_or_else(|| panic!("no {action}: {forms:#?}")).clone();
+    let send = form("POST /send.php");
+    assert_eq!((send["name"].as_str(), send["stores_into"].as_str()), (Some("留言"), Some("留言")), "named by the heading before it: {send:#}");
+    let login = form("POST /login.php");
+    assert!(login["stores_into"].is_null() && login["not_stored"].as_str().is_some_and(|w| w.contains("密码")), "a form with a password is not kept in a table: {login:#}");
+    assert!(form("GET /index.html")["stores_into"].is_null());
+
+    // Drafted, nothing live: the back end that answers the form; its page as it came.
+    let pending: Vec<String> = ok(&app, &builder(), "list_pending", json!({})).as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
+    for f in ["_server/routes.json", "_server/forms.json", "_server/_fn/inbox_send.js", "_server/migrations/001-inbox-send.sql"] {
+        assert!(pending.contains(&format!("file:{f}")), "{f}: {pending:?}");
+    }
+    assert_eq!(draft_of(&app, "contact.html"), contact);
+    let routes: Value = serde_json::from_str(&draft_of(&app, "_server/routes.json")).unwrap();
+    assert_eq!(routes, json!([{ "method": "POST", "path": "/send.php", "fn": "inbox_send" }]));
+    let js = draft_of(&app, "_server/_fn/inbox_send.js");
+    assert!(js.contains(&serde_json::to_string(ODD).unwrap()) && !js.contains("sql.run(\"DROP"), "a field's name is data in the function, never code: {js}");
+    let problems = ok(&app, &builder(), "check_end", json!({ "end": "" }))["problems"].clone();
+    let at: Vec<&str> = problems.as_array().unwrap().iter().filter(|p| p["kind"] == "form").filter_map(|p| p["at"].as_str()).collect();
+    assert_eq!(at, ["/login.php"], "the form recognizing answers is no problem any more: {problems:#}");
+
+    // The admin shows it before anything is published: its fields under the names the page writes.
+    let seen = ok(&app, &builder(), "read_recognized", json!({ "end": "" }));
+    let inbox = &seen["inboxes"][0];
+    assert_eq!(inbox["name"], "留言", "{seen:#}");
+    let names: Vec<&str> = inbox["fields"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
+    assert_eq!(names, ["提交时间", "页面", "lang", "姓名", "留言内容", ODD], "no file is kept: {inbox:#}");
+    assert_eq!(seen["forms"].as_array().unwrap().iter().find(|f| f["action"] == "POST /send.php").unwrap()["stores_into"], "留言");
+    let s = admin_session(&app, "builder").await;
+    let fit = get_with(&app, "/admin/env/fit?end=", Some(&s.0)).await.2;
+    assert!(fit.contains("提交的内容存进「留言」：发布以后开始收"), "{fit}");
+
+    // Nothing answers visitors until published: the address is refused, and its sender shut out.
+    assert_eq!(visit(&app, [203, 0, 113, 1], "POST", "/send.php", "name=a").await.0, axum::http::StatusCode::FORBIDDEN);
+    assert_eq!(visit(&app, [203, 0, 113, 1], "GET", "/contact.html", "").await.0, axum::http::StatusCode::FORBIDDEN);
+
+    publish_all(&app);
+    let sent = format!("lang=zh&name=%E6%9E%97%E6%99%93&message=hello+there&doc=a.txt&{}=v", ODD.replace(' ', "+").replace('"', "%22").replace('(', "%28").replace(')', "%29").replace(';', "%3B"));
+    let (status, headers) = visit(&app, [203, 0, 113, 2], "POST", "/send.php", &sent).await;
+    assert_eq!(status, axum::http::StatusCode::SEE_OTHER, "{headers:?}");
+    assert_eq!(headers["location"], "/contact.html?from=menu&sent=1", "back to the page it was sent from");
+    let rows = get_with(&app, "/admin/d/inbox_send", Some(&s.0)).await.2;
+    assert!(rows.contains("林晓") && rows.contains("hello there"), "{rows}");
+    let fit = get_with(&app, "/admin/env/fit?end=", Some(&s.0)).await.2;
+    assert!(fit.contains("href=\"/admin/d/inbox_send\""), "the admin's data lists it");
+    assert!(fit.contains("提交的内容存进「留言」</a>") && !fit.contains("发布以后开始收"), "published, it is said to keep what is sent: {fit}");
+    let en = |zh: &str| cms_harness::i18n::tr(cms_harness::i18n::Lang::En, zh).into_owned();
+    assert_eq!(en("提交的内容存进「Contact」"), "What is sent with it is kept in “Contact”");
+    assert_eq!(en("提交的内容存进「Contact」：发布以后开始收"), "What is sent with it is kept in “Contact”, once published");
+
+    // An address the system does not itself name is still a probe: one no route answers, and one only a pattern does.
+    assert_eq!(visit(&app, [203, 0, 113, 3], "POST", "/login.php", "user=a&pass=b").await.0, axum::http::StatusCode::FORBIDDEN);
+    assert_eq!(visit(&app, [203, 0, 113, 3], "GET", "/index.html", "").await.0, axum::http::StatusCode::FORBIDDEN, "shut out");
+    let mut routes: Value = serde_json::from_str(&draft_of(&app, "_server/routes.json")).unwrap();
+    routes.as_array_mut().unwrap().push(json!({ "method": "POST", "path": "/api/*", "fn": "inbox_send" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/routes.json", "content": routes.to_string(), "note": "加一条" }));
+    let described = draft_of(&app, "_server/interface.md") + "\n## POST /api/*\n\n留言的另一个地址。\n";
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_server/interface.md", "content": described, "note": "加一条" }));
+    publish_all(&app);
+    assert_eq!(visit(&app, [203, 0, 113, 4], "POST", "/api/x.php", "name=b").await.0, axum::http::StatusCode::FORBIDDEN);
+    assert_eq!(visit(&app, [203, 0, 113, 4], "GET", "/index.html", "").await.0, axum::http::StatusCode::FORBIDDEN, "shut out");
+    assert_eq!(visit(&app, [203, 0, 113, 5], "POST", "/send.php", "name=c").await.0, axum::http::StatusCode::SEE_OTHER);
 }
 
 /// A person moves pages by a folder or an address pattern in one line of the lens, as many as it takes: a page's

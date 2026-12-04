@@ -431,15 +431,17 @@ impl Shield {
     /// any other, but nobody is shut out for it. `session`: the member's session token the request carries.
     #[allow(clippy::too_many_arguments)]
     pub fn check(&self, client: &str, session: Option<&str>, method: &str, target: &str, ua: &str, passed: Option<u32>, page_made: bool, now: Instant) -> Verdict {
-        self.check_routed(client, session, method, target, false, ua, passed, page_made, now)
+        self.check_routed(client, session, method, target, false, false, ua, passed, page_made, now)
     }
 
     /// `check`, told whether a route of a system's back end answers the address (`routed`): such a request is a
     /// call to an API wherever the address lies (`/session/me`, `/graphql`, `/v2/orders`), not a page a visitor
     /// opens. It is counted like any call; a program that is no browser may make it, and it is never sent a
-    /// challenge to solve, which only a browser showing a page could.
+    /// challenge to solve, which only a browser showing a page could. `own`: a route names this very address (no
+    /// pattern), so it is the system's own even where it looks like a probe (a handed-over site's form posting to
+    /// `/send.php`, `inbox`); an address only a pattern takes (`/api/*`) is not, and stays one.
     #[allow(clippy::too_many_arguments)]
-    pub fn check_routed(&self, client: &str, session: Option<&str>, method: &str, target: &str, routed: bool, ua: &str, passed: Option<u32>, page_made: bool, now: Instant) -> Verdict {
+    pub fn check_routed(&self, client: &str, session: Option<&str>, method: &str, target: &str, routed: bool, own: bool, ua: &str, passed: Option<u32>, page_made: bool, now: Instant) -> Verdict {
         let path = target.split('?').next().unwrap_or_default();
         let cross_site = page_made;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -529,7 +531,7 @@ impl Shield {
         if !kept {
             c.out_until = None;
         }
-        let probe = !kept && probing(path);
+        let probe = !kept && !own && probing(path);
         // A request shaped like an attack is refused, and three of them shut the client out: one odd search does
         // not. The admin and the key API take any text (a page's source may hold all of these).
         // The same goes for the two attacks that travel in the browser's name instead (Log4Shell, Shellshock).

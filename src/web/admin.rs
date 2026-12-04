@@ -490,7 +490,7 @@ fn fit_page(app: &Office, user: &AdminUser, end: &str, report: Value, check: Val
         let conn = app.sys.conn();
         ends_of(&app.sys, &conn, &app.name(&conn, true), &|n| crate::ends::url(app, n)).into_iter().find(|e| e["name"] == end).unwrap_or(Value::Null)
     };
-    let seen = {
+    let mut seen = {
         let conn = app.sys.read();
         match (&report, crate::recognize::state(&app.sys, &conn, end).0) {
             (Value::Null, Value::Null) => crate::recognize::last_run(&app.sys, &conn, end),
@@ -498,6 +498,18 @@ fn fit_page(app: &Office, user: &AdminUser, end: &str, report: Value, check: Val
             _ => report["recognized"].clone(),
         }
     };
+    // A form whose table's function is published already keeps what is sent: said so, with the way to its rows.
+    // Which table each form has is read from the lens as it is now (a run recorded before may not say).
+    if let Some(forms) = seen.get_mut("forms") {
+        let conn = app.sys.read();
+        let lens = crate::site::file(&conn, crate::site::Mode::Preview, crate::recognize::LENS).ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+        crate::inbox::told(forms, &lens);
+        for f in forms.as_array_mut().into_iter().flatten() {
+            if let Some(t) = f["table"].as_str().map(str::to_string) {
+                f["live"] = json!(crate::site::exists(&conn, crate::site::Mode::Live, &format!("_server/_fn/{t}.js")));
+            }
+        }
+    }
     let ctx = json!({ "end": this, "report": report, "check": check, "seen": seen });
     Out::Page(StatusCode::OK, "fit.html", content::shell(app, user, &format!("a:{end}"), ctx))
 }

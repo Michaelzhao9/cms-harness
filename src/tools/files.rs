@@ -493,7 +493,8 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
     let canvas = follow_hand_edits(conn, &wrapped.files, a.replace_hand_edits)?;
     let fail = |e: crate::db::Error| format!("写入站点文件失败：{e}");
     let ends = crate::ends::load(conn, true);
-    // What this surface holds that the project no longer has; what was written here to serve it (functions) stays.
+    // What this surface holds that the project no longer has; what was written here to serve it (functions, the
+    // back end under `_server/`, the lens among it) stays.
     let mut gone: Vec<String> = vec![];
     if a.replace {
         let now: Vec<String> = conn
@@ -501,7 +502,7 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
             .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
             .map_err(fail)?;
         let mine = |p: &str| if end.is_empty() { crate::ends::of(&ends, p).is_none() } else { p.strip_prefix(end).is_some_and(|rest| rest.starts_with('/')) };
-        gone = now.into_iter().filter(|p| mine(p) && !paths.contains(p) && !crate::func::is_fn_path(p) && p != crate::recognize::LENS).collect();
+        gone = now.into_iter().filter(|p| mine(p) && !paths.contains(p) && !crate::func::is_fn_path(p) && !crate::site::is_server_path(p)).collect();
     }
     // What a person made on the canvas, published or not, is in the files themselves: the project's copy has none of it.
     let lost = made_by_hand(conn, &wrapped.files, &gone)?;

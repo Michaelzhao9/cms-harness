@@ -300,23 +300,27 @@ async fn guard_in(app: Shared, mut req: Request, next: Next) -> Response {
 /// (`System::routes_seen`): what the shield is told, so that an address a back end answers is a call and not a
 /// page wherever it lies. No query for a system nothing wrote to since; one that was written to is read again
 /// first, off this thread, unless every reader of it is out (`System::routes_now`). Which system the request is for is not known yet, and need not be: a route of any of
-/// them makes the address a back end's.
-async fn routed(app: &Shared, method: &Method, path: &str) -> bool {
+/// them makes the address a back end's. Second: whether a route names this very address (no `:name`, no `*`), the
+/// only way an address that looks like a probe (`/send.php`) is the system's own (`Shield::check_routed`).
+async fn routed(app: &Shared, method: &Method, path: &str) -> (bool, bool) {
     if crate::appdata::reserved(path) {
-        return false;
+        return (false, false);
     }
     let systems = app.systems();
     let stale: Vec<_> = systems.iter().filter(|s| s.routes_seen().1).cloned().collect();
     if !stale.is_empty() {
         let _ = tokio::task::spawn_blocking(move || stale.iter().for_each(|s| drop(s.routes_now()))).await;
     }
-    systems.iter().any(|s| crate::appdata::find(&s.routes_seen().0, method.as_str(), path).is_some())
+    let routed = systems.iter().any(|s| crate::appdata::find(&s.routes_seen().0, method.as_str(), path).is_some());
+    let pattern = |r: &crate::appdata::Route| r.path.split('/').any(|seg| seg == "*" || seg.starts_with(':'));
+    let named = routed && systems.iter().any(|s| s.routes_seen().0.iter().filter(|r| !pattern(r)).any(|r| crate::appdata::find(std::slice::from_ref(r), method.as_str(), path).is_some()));
+    (routed, named)
 }
 
 /// The shield, before anything else looks at the request: `None` lets it through, else the answer it gets and,
 /// when it is worth keeping in `shield_events`, the record: (client, kind, path, user agent).
 #[allow(clippy::type_complexity)]
-fn shielded(app: &Shared, req: &Request, client: &str, routed: bool) -> Option<(Response, Option<(String, &'static str, String, String)>)> {
+fn shielded(app: &Shared, req: &Request, client: &str, (routed, named): (bool, bool)) -> Option<(Response, Option<(String, &'static str, String, String)>)> {
     use crate::shield::{self, Verdict};
     let client = client.to_string();
     let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
@@ -329,7 +333,7 @@ fn shielded(app: &Shared, req: &Request, client: &str, routed: bool) -> Option<(
     let page_made = req.headers().get("sec-fetch-site").is_some_and(|v| v == "cross-site") || req.headers().get("sec-fetch-dest").is_some_and(|v| v != "document");
     let target = req.uri().path_and_query().map_or(path.as_str(), |t| t.as_str());
     let session = members::session_token(req.headers());
-    let verdict = app.shield.check_routed(&client, session.as_deref(), req.method().as_str(), target, routed, &ua, passed, page_made, now);
+    let verdict = app.shield.check_routed(&client, session.as_deref(), req.method().as_str(), target, routed, named, &ua, passed, page_made, now);
     // A program calling the API, a function or a system's route reads its refusal as JSON, a page's visitor as words.
     let program = routed || path == "/mcp" || path.starts_with("/api/") || crate::func::is_fn_path(path.trim_start_matches('/'));
     let refuse = |status: StatusCode, said: &'static str| match program {

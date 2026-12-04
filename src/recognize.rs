@@ -2066,6 +2066,10 @@ fn found(end: &str, pages: &[&str], at: &At, texts: &Texts, mut facts: Vec<Facts
     if !langs_cut.is_empty() {
         lens["langs_cut"] = json!(langs_cut);
     }
+    // The forms given a back end before (`inbox`): drafted once, whatever became of it.
+    if old[crate::inbox::KEY].as_array().is_some_and(|a| !a.is_empty()) {
+        lens[crate::inbox::KEY] = old[crate::inbox::KEY].clone();
+    }
     let in_families: usize = fams.iter().zip(&kept).filter(|(_, k)| **k).map(|(f, _)| f.members.len()).sum();
     let orphaned = orphans(&lens);
     let mut summary = json!({ "families": found, "listing_pages": listings, "single_pages": pages.len().saturating_sub(in_families), "pages": pages.len() });
@@ -2077,7 +2081,7 @@ fn found(end: &str, pages: &[&str], at: &At, texts: &Texts, mut facts: Vec<Facts
 }
 
 /// What the lens says of itself, for a person who opens it.
-const ABOUT: &str = "认网站认出来的：每组页面（family）是一条规则，signature 是这组页面在框架之外共同骨架的样子（框架见 frames），fields 里每个字段的 places 是它在页面里的位置（元素一层层的路径，不是文件里的字节位置；[*] 是一组重复的东西，比如一组图片），values 是这个字段见到的几个值。sample_pages 是这组的几个页面，下次认的时候这组照着它们留住自己的 id。frames 是每种语言的页面共有的框架（页头、页脚、导航）。listing_of 写着的组是列出另一组的列表页，不是写出来的内容。members 写着的组是导航直接连到的单独页面（关于我们、联系我们这类），这些页面就在这一组。字段的 label 是页面上写在它前面、给它起名的字（after_colon 的字段是值开头冒号前的字），改了名字也不变；写回前先看它还在不在。字段的 title_suffix 是网站名（大多数页面标题结尾共有的那几个字），显示标题时去掉；改了标题写回页面时，结尾要接回它。langs_cut 写着的端语言太多，只分开了先见到的几种，其余语言的页面当作没写语言。corrections 是人改过的：families 里按组的 id 改名字（name）、隐藏（hidden）、说它是不是列表页（listing_of：另一组的 id，或者 false）、新建一组（made：true，再在 pages 里把页面放进这个 id），fields 里按字段 id 改名字、类型（kind）、隐藏；pages 里把某个页面放进某一组（写组的 id）或不放进任何一组（写空字符串）；键也可以是一个文件夹（以 / 结尾：里面所有页面）或一个地址样式（* 是除了 / 以外的任意几个字，比如 show-*.html），一行管任意多个页面，页面自己那一行先算，其次是最长的那一行，文件夹和样式只用前 200 行。重新认网站时只重算上面这些规则，corrections 原样留着；对不上现在认出来的组和字段的，照样留着，read_recognized 的 orphaned 列出它们。";
+const ABOUT: &str = "认网站认出来的：每组页面（family）是一条规则，signature 是这组页面在框架之外共同骨架的样子（框架见 frames），fields 里每个字段的 places 是它在页面里的位置（元素一层层的路径，不是文件里的字节位置；[*] 是一组重复的东西，比如一组图片），values 是这个字段见到的几个值。sample_pages 是这组的几个页面，下次认的时候这组照着它们留住自己的 id。frames 是每种语言的页面共有的框架（页头、页脚、导航）。listing_of 写着的组是列出另一组的列表页，不是写出来的内容。members 写着的组是导航直接连到的单独页面（关于我们、联系我们这类），这些页面就在这一组。字段的 label 是页面上写在它前面、给它起名的字（after_colon 的字段是值开头冒号前的字），改了名字也不变；写回前先看它还在不在。字段的 title_suffix 是网站名（大多数页面标题结尾共有的那几个字），显示标题时去掉；改了标题写回页面时，结尾要接回它。langs_cut 写着的端语言太多，只分开了先见到的几种，其余语言的页面当作没写语言。corrections 是人改过的：families 里按组的 id 改名字（name）、隐藏（hidden）、说它是不是列表页（listing_of：另一组的 id，或者 false）、新建一组（made：true，再在 pages 里把页面放进这个 id），fields 里按字段 id 改名字、类型（kind）、隐藏；pages 里把某个页面放进某一组（写组的 id）或不放进任何一组（写空字符串）；键也可以是一个文件夹（以 / 结尾：里面所有页面）或一个地址样式（* 是除了 / 以外的任意几个字，比如 show-*.html），一行管任意多个页面，页面自己那一行先算，其次是最长的那一行，文件夹和样式只用前 200 行。inboxes 是认网站时替网站自己的表单写好的后端（哪个表单存进哪张表），写过一次就不再写。重新认网站时只重算上面这些规则，corrections 原样留着；对不上现在认出来的组和字段的，照样留着，read_recognized 的 orphaned 列出它们。";
 
 /// Most folder and pattern lines of `corrections.pages` used: each is tried on every page.
 const MAX_MOVES: usize = 200;
@@ -2241,17 +2245,38 @@ impl Forms {
             let method = attr(src, e, "method").unwrap_or("get").trim().to_ascii_uppercase();
             let to = if action.is_empty() { Some(path.to_string()) } else { reach(files, path, &action) };
             let mut fields: Vec<Value> = vec![];
-            // In the order they are written: the stack holds what is still to be read, the next one on top.
-            let mut stack: Vec<usize> = t.els[i].kids.iter().rev().filter_map(|k| if let Kid::El(c) = k { Some(*c) } else { None }).collect();
-            while let Some(x) = stack.pop() {
+            // In the order they are written: the stack holds what is still to be read, the next one on top. A
+            // field's label is the words written last before it (`<label>Name *</label><input>`), once.
+            let mut stack: Vec<&Kid> = t.els[i].kids.iter().rev().collect();
+            let mut before = String::new();
+            while let Some(k) = stack.pop() {
+                let x = match k {
+                    Kid::Text(a, b) => {
+                        let words = decode(&src[*a..*b]);
+                        let words = words.trim().trim_end_matches(['*', ':', '：', ' ']).trim();
+                        if !words.is_empty() {
+                            before = words.chars().take(TITLE_CHARS).collect();
+                        }
+                        continue;
+                    }
+                    Kid::El(x) => *x,
+                };
                 let el = &t.els[x];
                 if matches!(el.name.as_str(), "input" | "select" | "textarea") {
                     let kind = if el.name == "input" { attr(src, el, "type").unwrap_or("text").to_ascii_lowercase() } else { el.name.clone() };
                     if let Some(name) = attr(src, el, "name").filter(|_| !matches!(kind.as_str(), "submit" | "button" | "reset" | "image")) {
-                        fields.push(json!({ "name": name, "type": kind }));
+                        let mut field = json!({ "name": name, "type": kind });
+                        if kind != "hidden" && !before.is_empty() {
+                            field["label"] = json!(std::mem::take(&mut before));
+                        }
+                        fields.push(field);
+                    }
+                    // What a list or a box holds is no label.
+                    if el.name != "input" {
+                        continue;
                     }
                 }
-                stack.extend(el.kids.iter().rev().filter_map(|k| if let Kid::El(c) = k { Some(*c) } else { None }));
+                stack.extend(el.kids.iter().rev());
             }
             let target = to.clone().map_or(action.clone(), |t| format!("/{t}"));
             match self.at.get_mut(&(target.clone(), method.clone())) {
@@ -2265,7 +2290,15 @@ impl Forms {
                 None => {
                     let names = fields.iter().filter_map(|x| x["name"].as_str()).map(String::from).collect();
                     self.at.insert((target.clone(), method.clone()), (self.list.len(), names));
-                    self.list.push(json!({ "action": format!("{method} {target}"), "to": target, "method": method, "fields": fields, "pages": 1, "elsewhere": to.is_none() }));
+                    let mut form = json!({ "action": format!("{method} {target}"), "to": target, "method": method, "fields": fields, "pages": 1, "elsewhere": to.is_none() });
+                    // Named by the heading written last before it, on the first page it is on.
+                    if let Some(h) = (1..i).rev().find(|&k| matches!(t.els[k].name.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6")) {
+                        let name: String = decode(&text_of(src, t, h)).trim().chars().take(TITLE_CHARS).collect();
+                        if !name.is_empty() {
+                            form["name"] = json!(name);
+                        }
+                    }
+                    self.list.push(form);
                 }
             }
         }
@@ -2327,25 +2360,48 @@ fn contained<T>(f: impl FnOnce() -> T) -> Result<T, String> {
 
 const BROKE: &str = "认网站的时候程序出了错（已经拦住了）：这次没认出来，网站的文件一个字节也没动。";
 
-/// Drafts `new` as the lens when there is something to keep (a family, or a lens already: `had`), and says so in
+/// Drafts `new` as the lens when there is something to keep (a family, a lens already, a form given a back end), and says so in
 /// `summary` (`lens`). The lens holds the rules of every surface: an admin of some surfaces only does not draft
 /// it, and `summary` says so (`not_kept`).
-fn keep(conn: &Connection, actor: &Actor, new: &Value, had: bool, note: &str, summary: &mut Value) -> Result<(), String> {
-    if !had && !new["families"].as_array().is_some_and(|f| !f.is_empty()) {
+/// The site's own forms are given their back end here too (`inbox`), drafted with the lens in one go: the lens
+/// keeps which were, so neither is drafted without the other.
+fn keep(sys: &crate::System, conn: &Connection, actor: &Actor, end: &str, new: &Value, note: &str, summary: &mut Value) -> Result<(), String> {
+    let had = crate::site::exists(conn, Mode::Preview, LENS);
+    let mut new = new.clone();
+    let plan = if actor.ends.is_none() { crate::inbox::plan(conn, &sys.name, end, &summary["forms"], &new)? } else { Default::default() };
+    for (i, why) in &plan.why {
+        summary["forms"][*i]["not_stored"] = json!(why);
+    }
+    if !plan.entries.is_empty() {
+        let mut all = new[crate::inbox::KEY].as_array().cloned().unwrap_or_default();
+        all.extend(plan.entries.iter().cloned());
+        new[crate::inbox::KEY] = json!(all);
+    }
+    let told = |summary: &mut Value, lens: &Value| crate::inbox::told(&mut summary["forms"], lens);
+    if !had && !new["families"].as_array().is_some_and(|f| !f.is_empty()) && plan.entries.is_empty() {
         return Ok(());
     }
     if actor.ends.is_some() {
         summary["not_kept"] = json!("认出来的没有记下来：_server/lens.json 记着每个端认出来的规则，只有管理整个环境的管理员能改它。请这样的管理员再包进来一次。");
         return Ok(());
     }
-    let text = serde_json::to_string_pretty(new).map_err(|e| e.to_string())? + "\n";
+    let text = serde_json::to_string_pretty(&new).map_err(|e| e.to_string())? + "\n";
     // Over what one file may hold, what was found is still given; only the lens stays as it was.
     if text.len() > crate::site::MAX_FILE_BYTES {
         summary["not_kept"] = json!(format!("认出来的规则有 {:.1} MB，一个文件最多 1 MB：这次没有记下来，_server/lens.json 还是原来的样子；认出来的列表、图片和表单照样列在这里。", text.len() as f64 / 1048576.0));
         return Ok(());
     }
     crate::site::check_file(LENS, &text)?;
-    crate::changes::stage_file(conn, actor, LENS, &text, note)?;
+    for (path, content) in &plan.files {
+        crate::site::check_file(path, content)?;
+    }
+    let tx = conn.unchecked_transaction().map_err(|e| format!("写入失败：{e}"))?;
+    for (path, content) in &plan.files {
+        crate::changes::stage_file(&tx, actor, path, content, note)?;
+    }
+    crate::changes::stage_file(&tx, actor, LENS, &text, note)?;
+    tx.commit().map_err(|e| format!("写入失败：{e}"))?;
+    told(summary, &new);
     summary["lens"] = json!(LENS);
     Ok(())
 }
@@ -2357,7 +2413,7 @@ pub fn run(sys: &crate::System, conn: &Connection, actor: &Actor, end: &str, not
     let input = gather(conn, end)?;
     let texts = Texts::Rows(&|f| f(conn));
     let (new, mut summary) = contained(|| work(&input, &texts, &|| false))??.unwrap_or_default();
-    keep(conn, actor, &new, input.lens_text.is_some(), note, &mut summary)?;
+    keep(sys, conn, actor, end, &new, note, &mut summary)?;
     // A read works it out again if this did not.
     let _ = work_out(sys, &|f| f(conn), end, None);
     Ok(summary)
@@ -2532,7 +2588,17 @@ pub fn waited_within(out: &mut Result<Value, String>, budget: std::time::Duratio
     let Some((rx, run)) = BEGUN.with(|b| b.borrow_mut().take()) else { return };
     let Ok(out) = out else { return };
     out["recognized"] = match rx.recv_timeout(budget) {
-        Ok(found) => found,
+        Ok(found) => {
+            // A form given a back end now is no problem of the wrap's any more: its address is answered, once
+            // published (`check` reads the drafted routes).
+            let answered: Vec<&str> = found["forms"].as_array().into_iter().flatten().filter(|f| !f["stores_into"].is_null()).filter_map(|f| f["to"].as_str()).collect();
+            if let Some(problems) = out["check"]["problems"].as_array_mut().filter(|_| !answered.is_empty()) {
+                problems.retain(|p| p["kind"] != "form" || !p["at"].as_str().is_some_and(|at| answered.contains(&at)));
+                let ok = problems.is_empty() && out["check"]["more"].is_null();
+                out["check"]["ok"] = json!(ok);
+            }
+            found
+        }
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => json!({ "finished": false, "pages": run.pages.load(std::sync::atomic::Ordering::SeqCst), "seconds": budget.as_secs() }),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => json!({ "error": BROKE }),
     };
@@ -2555,7 +2621,7 @@ fn behind(sys: &crate::System, key: &Key, run: &std::sync::Arc<Run>, actor: &Act
         if crate::site::file(&conn, Mode::Preview, LENS)? != input.lens_text {
             continue;
         }
-        keep(&conn, actor, &lens, input.lens_text.is_some(), note, &mut summary)?;
+        keep(sys, &conn, actor, end, &lens, note, &mut summary)?;
         return Ok(summary);
     }
     Err("认网站的时候 _server/lens.json 一直在被改：这次认出来的没有记下来，免得盖掉改过的内容。再包进来一次就会重新认。".into())
@@ -2935,7 +3001,8 @@ fn answer(kept: &Kept, end: &str, texts: &Texts, rows: usize, offset: usize, lis
         })
         .collect();
     let forms = seen.forms.as_array().map(Vec::as_slice).unwrap_or_default();
-    let forms = &forms[part(offset, rows, "forms".into(), forms.len(), &mut truncated)];
+    let mut forms = json!(&forms[part(offset, rows, "forms".into(), forms.len(), &mut truncated)]);
+    crate::inbox::told(&mut forms, &seen.lens);
     let other_pages: Vec<&str> = seen.other_pages[part(offset, rows, "other_pages".into(), seen.other_pages.len(), &mut truncated)].iter().map(path).collect();
     let listings = &seen.listings[part(offset, rows, "listings".into(), seen.listings.len(), &mut truncated)];
     let orphaned = &seen.orphaned[part(offset, rows, "orphaned".into(), seen.orphaned.len(), &mut truncated)];
@@ -2951,6 +3018,7 @@ fn answer(kept: &Kept, end: &str, texts: &Texts, rows: usize, offset: usize, lis
         "pictures": pictures,
         "picture_count": seen.pictures.len(),
         "forms": forms,
+        "inboxes": crate::inbox::shown(&seen.lens),
         "orphaned": orphaned,
         "truncated": truncated,
     }))

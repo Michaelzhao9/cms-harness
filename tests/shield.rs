@@ -498,7 +498,7 @@ async fn twenty_members_in_one_office_call_their_functions_through_the_door() {
 #[test]
 fn an_address_a_route_answers_is_a_call_and_not_a_page() {
     let (s, t) = (Shield::default(), Instant::now());
-    let routed = |client: &str, ua: &str, at: Instant| s.check_routed(client, None, "GET", "/session/me", true, ua, None, false, at);
+    let routed = |client: &str, ua: &str, at: Instant| s.check_routed(client, None, "GET", "/session/me", true, false, ua, None, false, at);
     // A program may ask it, as it may ask anything under /api: an app, another server, a script.
     for ua in ["curl/8.4.0", "python-requests/2.32", "axios/1.7.2", "okhttp/4.12.0", "Go-http-client/2.0"] {
         assert!(matches!(get(&s, ua, "/session/me", ua, t), Verdict::Blocked(_)) || ua.starts_with("okhttp"), "{ua}: unrouted, the same address is a page");
