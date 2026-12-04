@@ -51,7 +51,7 @@ const PROJECT_FILES: [&str; 4] = ["package.json", "package-lock.json", "tsconfig
 /// never `functions/index.js`, and `my-config.json` is not `config.json`. Only said: they go in like every other file.
 // ponytail: a file a script names only in pieces (`./pages/${name}.js`), or one only an import map's key or a
 // `.md` page links to, is listed too; read those if projects that load their own files that way turn up.
-fn unreached(texts: &[(String, String)]) -> HashSet<String> {
+fn unreached(texts: &[(String, String)], end: &str) -> HashSet<String> {
     let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
     let left = |p: &str| is_script(p) || matches!(ext(p), "json" | "md");
     let at: HashMap<&str, usize> = texts.iter().enumerate().map(|(i, (p, _))| (p.as_str(), i)).collect();
@@ -65,7 +65,7 @@ fn unreached(texts: &[(String, String)]) -> HashSet<String> {
         (0..texts.len()).filter(|&i| matches!(ext(&texts[i].0), "html" | "css" | "svg" | "xml" | "webmanifest")).map(|i| (i, vec![])).collect();
     while let Some((i, from)) = todo.pop() {
         let path = texts[i].0.as_str();
-        let (addrs, own) = written[i].get_or_insert_with(|| addresses(path, &texts[i].1, &wanted)).clone();
+        let (addrs, own) = written[i].get_or_insert_with(|| addresses(path, &texts[i].1, &wanted, end)).clone();
         // A page reads against its base and hands it on; a style, against its own folder; a script or data, against
         // its own folder and the pages' that reached it, which it hands on.
         let (bases, passed) = match ext(path) {
@@ -73,7 +73,7 @@ fn unreached(texts: &[(String, String)]) -> HashSet<String> {
             "css" => (own, vec![]),
             _ => (own.into_iter().chain(from.iter().cloned()).collect(), from),
         };
-        for n in addrs.iter().flat_map(|a| bases.iter().filter_map(move |b| resolve(b, a))) {
+        for n in addrs.iter().flat_map(|a| bases.iter().filter_map(move |b| resolve(b, a, end))) {
             let Some(&j) = at.get(n.as_str()) else { continue };
             if !left(&texts[j].0) || PROJECT_FILES.contains(&base(&texts[j].0).as_str()) {
                 continue;
@@ -94,26 +94,39 @@ fn folder(path: &str) -> &str {
     path.rfind('/').map_or("", |i| &path[..=i])
 }
 
-/// The served path a browser asks for when a document whose base is the folder `base` names `addr`: `/x` from the
-/// root, the rest from `base`, `.` and `..` (escaped or not) undone, `?…` and `#…` left off, escapes undone; `None`
-/// for another host (`//host/x`) or anything with a scheme (`https:`, `data:`), which reach no file here.
-fn resolve(base: &str, addr: &str) -> Option<String> {
+/// The project's path a browser asks for when a document whose base is the folder `base` names `addr`: `/x` from the
+/// project's root (written with the surface `end` in front or not, as a build made for that address writes it), the
+/// rest from `base`, `.` and `..` (escaped or not) undone, `?…` and `#…` left off, escapes undone; `None` for another
+/// host (`//host/x`), anything with a scheme (`https:`, `data:`), or a `..` above the project's root, which reach no
+/// file of it.
+fn resolve(base: &str, addr: &str, end: &str) -> Option<String> {
     let addr: String = addr.trim().chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).map(|c| if c == '\\' { '/' } else { c }).collect();
     let addr = addr.split(['?', '#']).next().unwrap_or("");
     let scheme = addr.split_once(':').is_some_and(|(s, _)| s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)));
     if addr.starts_with("//") || scheme {
         return None;
     }
-    let full = addr.strip_prefix('/').map_or_else(|| format!("{base}{addr}"), String::from);
+    let full = match addr.strip_prefix('/') {
+        Some(rest) if !end.is_empty() => rest.strip_prefix(end).and_then(|r| r.strip_prefix('/')).unwrap_or(rest).to_string(),
+        Some(rest) => rest.to_string(),
+        None => format!("{base}{addr}"),
+    };
     let mut out: Vec<String> = vec![];
+    let mut dots = false;
     for part in full.split('/') {
-        match percent_encoding::percent_decode_str(part).decode_utf8_lossy().as_ref() {
+        let part = percent_encoding::percent_decode_str(part).decode_utf8_lossy();
+        dots = matches!(part.as_ref(), "." | "..");
+        match part.as_ref() {
             "." => {}
             ".." => {
-                out.pop();
+                out.pop()?;
             }
             p => out.push(p.to_string()),
         }
+    }
+    // A last `.` or `..` names a folder: it keeps its `/`.
+    if dots {
+        out.push(String::new());
     }
     Some(out.join("/"))
 }
@@ -126,7 +139,7 @@ const FOLLOWED: [&str; 8] = ["src", "href", "srcset", "data", "action", "poster"
 /// scripts; in a style, its `url(…)`s; in a script, data or a manifest, its strings. Never an attribute of words
 /// (`alt`, `title`, `content`), a text, nor a comment. And the folder it reads them against itself: a page's own or
 /// its `<base>` (none for one on another host, so it reaches nothing), any other file's own.
-fn addresses(path: &str, text: &str, wanted: &HashSet<String>) -> (Vec<String>, Vec<String>) {
+fn addresses(path: &str, text: &str, wanted: &HashSet<String>, end: &str) -> (Vec<String>, Vec<String>) {
     let mut out: Vec<String> = vec![];
     let own = folder(path).to_string();
     let mut base = Some(own);
@@ -136,7 +149,7 @@ fn addresses(path: &str, text: &str, wanted: &HashSet<String>) -> (Vec<String>, 
             let lower = text.to_ascii_lowercase();
             let tags = tags(text);
             if let Some(a) = tags.iter().filter(|t| t.name == "base").find_map(|t| attrs(text, t).into_iter().find(|a| a.name == "href")) {
-                base = base.and_then(|own| resolve(&own, &crate::attach::unescape(&a.value))).map(|b| folder(&b).to_string());
+                base = base.and_then(|own| resolve(&own, &crate::attach::unescape(&a.value), end)).map(|b| folder(&b).to_string());
             }
             for tag in &tags {
                 for a in attrs(text, tag) {
@@ -170,6 +183,8 @@ fn addresses(path: &str, text: &str, wanted: &HashSet<String>) -> (Vec<String>, 
         a.rsplit('/').next().unwrap_or("").trim().to_string()
     };
     out.retain(|a| wanted.contains(&last(a)));
+    out.sort();
+    out.dedup();
     (out, base.into_iter().collect())
 }
 
@@ -587,7 +602,7 @@ pub fn prepare(end: &str, bytes: &[u8]) -> Result<Wrapped, String> {
 
     let base = if end.is_empty() { String::new() } else { format!("/{end}") };
     // Nothing is changed: what the files ask of a back end, and whether the project routes itself, is only read.
-    let mut unused: Vec<String> = unreached(&texts).into_iter().collect();
+    let mut unused: Vec<String> = unreached(&texts, end).into_iter().collect();
     unused.sort();
     let (mut calls, mut inline, mut routes) = (0usize, 0usize, false);
     for (path, text) in &texts {
@@ -1739,7 +1754,7 @@ mod tests {
             assert!(urls(&css).iter().map(String::len).sum::<usize>() <= css.len(), "{n} openers");
             let page = format!("<style>{css}</style>");
             let wanted = HashSet::from([css[4..].to_string()]);
-            assert!(addresses("a.html", &page, &wanted).0.iter().map(String::len).sum::<usize>() <= page.len(), "{n} openers in a page");
+            assert!(addresses("a.html", &page, &wanted, "").0.iter().map(String::len).sum::<usize>() <= page.len(), "{n} openers in a page");
         }
         assert_eq!(urls("a { b: url( 'x.png' ) } /* url(y.png) */ c { d: URL(z.svg) } e { f: url(\"w x.png\") }"), ["x.png", "z.svg", "w"]);
     }
@@ -1747,7 +1762,7 @@ mod tests {
     /// The files of `files` (path, text) no page reaches, sorted.
     fn held(files: &[(&str, &str)]) -> Vec<String> {
         let texts: Vec<(String, String)> = files.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect();
-        let mut out: Vec<String> = unreached(&texts).into_iter().collect();
+        let mut out: Vec<String> = unreached(&texts, "").into_iter().collect();
         out.sort();
         out
     }
@@ -1788,6 +1803,35 @@ mod tests {
             ("data.json", "{}"),
         ];
         assert_eq!(held(&files), ["data.json"]);
+    }
+
+    #[test]
+    fn the_review_s_firebase_project_holds_the_functions_code_and_its_key() {
+        let files = [
+            ("index.html", r#"<script src="index.js"></script><a href="https://github.com/me/proj/blob/main/README.md">code</a>"#),
+            ("index.js", r#"console.log("hi")"#),
+            ("functions/index.js", r#"const admin = require("firebase-admin"); admin.initializeApp({ credential: admin.credential.cert(require("./serviceAccountKey.json")) });"#),
+            ("functions/serviceAccountKey.json", r#"{"type": "service_account", "private_key": "x"}"#),
+            ("README.md", "# proj"),
+        ];
+        assert_eq!(held(&files), ["README.md", "functions/index.js", "functions/serviceAccountKey.json"]);
+    }
+
+    #[test]
+    fn dots_above_the_project_s_root_reach_nothing_and_a_last_dot_is_a_folder() {
+        assert_eq!(held(&[("index.html", r#"<a href="../x.json">x</a>"#), ("x.json", "{}")]), ["x.json"]);
+        assert_eq!(held(&[("docs/a.html", r#"<base href="."><script src="app.js"></script>"#), ("docs/app.js", ""), ("app.js", "")]), ["app.js"]);
+    }
+
+    #[test]
+    fn an_address_from_the_root_may_carry_the_surface_s_name() {
+        let texts: Vec<(String, String)> = [("index.html", r#"<script src="/shop/app.js"></script><script src="/lib.js"></script>"#), ("app.js", ""), ("lib.js", ""), ("shop/app.js", "")]
+            .iter()
+            .map(|(p, t)| (p.to_string(), t.to_string()))
+            .collect();
+        let mut out: Vec<String> = unreached(&texts, "shop").into_iter().collect();
+        out.sort();
+        assert_eq!(out, ["shop/app.js"]);
     }
 
     #[test]
