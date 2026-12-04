@@ -1058,6 +1058,7 @@ record:{} 还被 {} 链接着，删掉会留下死链：请先改掉那个链接
 把 {} 原样包进端 {}	Taking {} into surface {} as it is
 把 {} 里的文件放进网站	Putting the files of {} into the site
 读前端要请求的后端地址	Reading what the front end asks of a back end
+读认出来的内容	Reading what was recognized
 检查后端	Checking the back end
 查看系统自己的数据	Looking at the system's own data
 查看网站设置	Reading the site's settings
@@ -1139,6 +1140,7 @@ Webhook 地址要以 https:// 开头。	A webhook address starts with https://.
 它还有地方要补，补完才能照原样工作。	Some things are still missing before it works as it did.
 这次包进来的	What just came in
 认出来的	What was recognized
+分类	Category
 个页面	pages
 单独的页面	Pages of their own
 正文	Body

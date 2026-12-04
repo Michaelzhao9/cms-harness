@@ -1418,6 +1418,7 @@ fn step_label(name: &str, input: &Value) -> String {
         "wrap_project" => format!("把 {} 原样包进端 {}", s(ATTACHMENT), s("end")),
         "upload_site_bundle" => format!("把 {} 里的文件放进网站", s(ATTACHMENT)),
         "read_front_end" => "读前端要请求的后端地址".into(),
+        "read_recognized" => "读认出来的内容".into(),
         "check_system" => "检查后端".into(),
         "app_data" => "查看系统自己的数据".into(),
         "get_site_settings" => "查看网站设置".into(),

@@ -226,6 +226,17 @@ pub(super) struct WrapProject {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct ReadRecognized {
+    /// The surface's name; empty for the site itself.
+    #[serde(default)]
+    pub(super) end: String,
+    /// How many rows of each list, and how many pictures, to give; 5 when not given. Each count is given whatever this is.
+    #[serde(default)]
+    pub(super) rows: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct CheckEnd {
     /// The surface's name; empty for the site itself.
     #[serde(default)]

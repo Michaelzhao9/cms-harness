@@ -127,15 +127,15 @@ fn what_came_in_is_recognized_by_itself() {
     assert_eq!(by("News")["pages"], 6, "{found:#}");
     assert_eq!(fams.len(), 2, "{found:#}");
     assert_eq!(found["single_pages"], 5, "home, both lists, about, contact: {found:#}");
-    let names: Vec<&str> = by("Products")["fields"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
+    let names: Vec<&str> = by("Products")["fields"].as_array().unwrap().iter().filter(|f| f["named"] == true).filter_map(|f| f["name"].as_str()).collect();
     assert_eq!(names, ["Model", "Finish", "Weight", "About it"], "{found:#}");
     let kinds: Vec<&str> = by("Products")["fields"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["text", "picture", "text", "choice", "number", "rich"], "the name (title, heading, picture's words) is one field: {found:#}");
+    assert_eq!(kinds, ["text", "picture", "text", "choice", "number", "rich_text"], "the name (title, heading, picture's words) is one field: {found:#}");
     assert!(by("News")["fields"].as_array().unwrap().iter().any(|f| f["kind"] == "date"), "{found:#}");
     assert_eq!(found["pictures"], json!({ "files": 21, "used": 20, "unused": 1 }), "pages, the stylesheet and lists name all but one: {found:#}");
     assert_eq!(
         found["forms"],
-        json!([{ "to": "/contact.php", "method": "POST", "pages": 1, "elsewhere": false, "fields": [{ "name": "name", "type": "text" }, { "name": "email", "type": "email" }, { "name": "message", "type": "textarea" }] }])
+        json!([{ "action": "POST /contact.php", "to": "/contact.php", "method": "POST", "pages": 1, "elsewhere": false, "fields": [{ "name": "name", "type": "text" }, { "name": "email", "type": "email" }, { "name": "message", "type": "textarea" }] }])
     );
     assert_eq!(found["lens"], LENS);
     let l = lens(&app);
@@ -283,7 +283,8 @@ fn two_thousand_pages_are_recognized_in_seconds() {
     let took = started.elapsed();
     eprintln!("2,000 pages, {} MB: {took:?}", bytes / 1_000_000);
     let sizes: Vec<u64> = summary["families"].as_array().unwrap().iter().map(|f| f["pages"].as_u64().unwrap()).collect();
-    assert_eq!(&sizes[..3], [1200, 500, 200], "{summary:#}");
+    assert_eq!(&sizes[..2], [1200, 200], "{summary:#}");
+    assert_eq!(summary["listing_pages"], 500, "the section pages list products: {summary:#}");
     assert!(summary["single_pages"].as_u64().unwrap() >= 90, "{summary:#}");
     let products = &lens["families"].as_array().unwrap().iter().find(|f| f["address"] == "product-#.html").unwrap()["fields"];
     let names: Vec<&str> = products.as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
@@ -374,4 +375,137 @@ fn a_lens_is_published_and_checked_like_any_back_end_file() {
     let out = wrap(&app, &files, true);
     assert_eq!(status(&app).as_deref(), Some("published"), "{out}");
     assert_eq!(lens_text(&app), live);
+}
+
+/// Every file under `dir`, by its path from there.
+fn files_under(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut out = vec![];
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                todo.push(p);
+            } else {
+                out.push((p.strip_prefix(dir).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The generated static export of `tests/fixtures/existing/export` (its small preset): handed over with nothing
+/// said, what is recognized is checked against what its `EXPECTED-ADMIN.json` asks wherever stage 1 answers it
+/// (the lists of one language, their fields and rows, the pictures and where they are used, the forms).
+#[test]
+fn a_generated_static_export_is_recognized_as_its_expected_admin_says() {
+    let node = std::process::Command::new("node").arg("--version").output().ok().filter(|o| o.status.success());
+    let major: u32 = node.and_then(|o| String::from_utf8_lossy(&o.stdout).trim().trim_start_matches('v').split('.').next()?.parse().ok()).unwrap_or(0);
+    if major < 22 {
+        eprintln!("SKIPPED a_generated_static_export_is_recognized_as_its_expected_admin_says: no `node` 22 or later on this machine, so the export was not generated.");
+        return;
+    }
+    let out = std::env::temp_dir().join(format!("hc-recognize-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    let made = std::process::Command::new("node").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/existing/export/generate.mjs")).arg("--out").arg(&out).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let expected: Value = serde_json::from_slice(&std::fs::read(out.join("EXPECTED-ADMIN.json")).unwrap()).unwrap();
+    let files = files_under(&out.join("site"));
+    std::fs::remove_dir_all(&out).unwrap();
+    let sha_of: std::collections::HashMap<&str, String> = files.iter().map(|(p, b)| (p.as_str(), sha256(b))).collect();
+
+    let app = app();
+    wrap(&app, &files, false);
+    let all_rows = |app: &Shared| -> Vec<(String, Option<String>, Option<String>, bool)> {
+        let conn = app.conn();
+        let mut s = conn.prepare("SELECT path, published, draft, draft_deleted FROM site_files ORDER BY path").unwrap();
+        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect()
+    };
+    let before = all_rows(&app);
+    let seen = ok(&app, &reader(), "read_recognized", json!({ "end": "", "rows": 1000 }));
+    assert_eq!(all_rows(&app), before, "reading what was recognized writes nothing, the lens included");
+    assert_eq!(seen["lens"], LENS);
+
+    let list_with = |field: &str| -> &Value {
+        seen["lists"].as_array().unwrap().iter().find(|l| l["fields"].as_array().unwrap().iter().any(|f| f["name"] == field)).unwrap_or_else(|| panic!("no list with {field}: {seen:#}"))
+    };
+    let field_id = |list: &Value, name: &str| -> String { list["fields"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("no {name}: {list:#}"))["id"].as_str().unwrap().to_string() };
+    let row_where = |list: &Value, field: &str, value: &str| -> Value {
+        let id = field_id(list, field);
+        list["rows"].as_array().unwrap().iter().find(|r| r["values"][&id] == value).cloned().unwrap_or_else(|| panic!("no row where {field} is {value}: {list:#}"))
+    };
+    let shas = |v: &Value| -> Vec<String> { v.as_array().unwrap().iter().map(|p| sha_of[p.as_str().unwrap()].clone()).collect() };
+    let want = |list: usize| &expected["lists"][list];
+
+    // Products, in Chinese: one row a page, each field named by the words before it on the page.
+    let products = list_with("型号");
+    assert_eq!(products["pages"], want(0)["rows"], "{products:#}");
+    let kind = |list: &Value, name: &str| list["fields"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap()["kind"].clone();
+    assert_eq!(kind(products, "型号"), "text");
+    assert_eq!(kind(products, "尺寸"), "text");
+    assert_eq!(kind(products, "分类"), "choice");
+    assert_eq!(kind(products, "图片"), "pictures");
+    assert_eq!(kind(products, "内容"), "rich_text");
+    for sample in want(0)["samples"].as_array().unwrap() {
+        let model = sample["where"]["Model"].as_str().unwrap();
+        let row = row_where(products, "型号", model);
+        let value = |name: &str| row["values"][&field_id(products, name)].clone();
+        let v = &sample["values"];
+        assert_eq!(value("标题"), v["Title"]["zh"], "{model}");
+        assert_eq!(value("分类"), v["Category"]["zh"], "{model}");
+        assert_eq!(value("材质"), v["Clay"]["zh"], "{model}");
+        assert_eq!(value("釉色"), v["Glaze"]["zh"], "{model}");
+        assert_eq!(json!(shas(&value("图片"))), v["Pictures"], "{model}: the pictures in page order");
+        assert!(value("内容").as_str().unwrap().starts_with("<p>"), "{model}");
+    }
+    // The same in English, its own list until the two languages are paired.
+    let english = list_with("Model");
+    assert_eq!(english["pages"], want(0)["rows"]);
+    let row = row_where(english, "Model", want(0)["samples"][0]["where"]["Model"].as_str().unwrap());
+    assert_eq!(row["values"][&field_id(english, "标题")], want(0)["samples"][0]["values"]["Title"]["en"]);
+
+    // News: a date written after its label, one picture.
+    let news = list_with("发布日期");
+    assert_eq!(news["pages"], want(1)["rows"]);
+    assert_eq!(news["name"], "新闻动态", "named by the navigation link whose section holds it");
+    assert_eq!(kind(news, "发布日期"), "date");
+    for sample in want(1)["samples"].as_array().unwrap() {
+        let row = row_where(news, "发布日期", sample["values"]["Date"].as_str().unwrap());
+        assert_eq!(row["values"][&field_id(news, "标题")], sample["values"]["Title"]["zh"]);
+        assert_eq!(json!([sha_of[row["values"][&field_id(news, "图片")].as_str().unwrap()]]), sample["values"]["Pictures"]);
+    }
+    // The category pages list the products: they are no list of their own.
+    assert!(seen["listings"].as_array().unwrap().iter().any(|l| l["lists"] == products["id"]), "{:#}", seen["listings"]);
+
+    // Every picture file once, each item picture used by the row of the page that shows it.
+    let pictures = seen["pictures"].as_array().unwrap();
+    assert_eq!(json!(pictures.len()), seen["picture_count"], "rows 1000 gives every picture");
+    let also: Vec<&str> = expected["pictures"]["may_also_show"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let distinct: std::collections::HashSet<&String> = pictures.iter().map(|p| &sha_of[p["path"].as_str().unwrap()]).filter(|s| !also.contains(&s.as_str())).collect();
+    assert_eq!(json!(distinct.len()), expected["pictures"]["count"]);
+    for sample in expected["pictures"]["samples"].as_array().unwrap() {
+        let pic = pictures.iter().find(|p| sha_of[p["path"].as_str().unwrap()] == sample["sha256"].as_str().unwrap()).unwrap_or_else(|| panic!("{sample}"));
+        if let Some(model) = sample["used_by"]["where"]["Model"].as_str() {
+            let page = row_where(products, "型号", model)["page"].clone();
+            assert!(pic["used_by"].as_array().unwrap().iter().any(|u| u["list"] == products["id"] && u["page"] == page), "{pic:#}");
+        }
+    }
+
+    // The forms, each with every field any page's copy sends.
+    for form in expected["forms"].as_array().unwrap() {
+        let got = seen["forms"].as_array().unwrap().iter().find(|f| f["action"] == form["action"]).unwrap_or_else(|| panic!("{form}: {:#}", seen["forms"]));
+        let names: Vec<&Value> = got["fields"].as_array().unwrap().iter().map(|f| &f["name"]).collect();
+        for want in form["fields"].as_array().unwrap() {
+            assert!(names.contains(&want), "{}: {want} in {names:?}", form["action"]);
+        }
+    }
+    for pattern in expected["must_not_show"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        assert!(!seen.to_string().contains(pattern), "{pattern}");
+    }
 }

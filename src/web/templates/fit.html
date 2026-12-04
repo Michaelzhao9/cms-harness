@@ -60,10 +60,10 @@
 <section aria-labelledby="fit-seen">
 <h2 id="fit-seen">{{ "认出来的"|t }}</h2>
 {% if seen.error %}<p class="by">{{ seen.error|t }}</p>{% else -%}
-{% set roles = {"title": "标题", "picture": "图片", "body": "正文", "link": "链接", "date": "时间", "text": "文字"} -%}
+{% set roles = {"title": "标题", "picture": "图片", "body": "正文", "link": "链接", "date": "时间", "text": "文字", "category": "分类"} -%}
 <ul class="went">
 {% for f in seen.families -%}
-<li><span class="grow"><span class="name">{{ f.name }}</span><span class="by">{% for x in f.fields %}{{ x.name if x.name else roles[x.role]|t }}{% if not loop.last %} · {% endif %}{% endfor %}</span></span><span class="kind">{{ f.pages }} {{ "个页面"|t }}</span></li>
+<li><span class="grow"><span class="name">{{ f.name }}</span><span class="by">{% for x in f.fields %}{{ x.name if x.named else roles[x.role]|t }}{% if not loop.last %} · {% endif %}{% endfor %}</span></span><span class="kind">{{ f.pages }} {{ "个页面"|t }}</span></li>
 {% endfor -%}
 {% if seen.single_pages %}<li><span class="grow"><span class="name">{{ "单独的页面"|t }}</span></span><span class="kind">{{ seen.single_pages }} {{ "个页面"|t }}</span></li>{% endif %}
 {% if seen.pictures.files %}<li><span class="grow"><span class="name">{{ "图片"|t }}</span><span class="by">{{ "用到的"|t }} {{ seen.pictures.used }} · {{ "没用到的"|t }} {{ seen.pictures.unused }}</span></span><span class="kind">{{ seen.pictures.files }} {{ "张图"|t }}</span></li>{% endif %}
