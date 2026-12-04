@@ -162,37 +162,48 @@ async fn a_batch_of_64_with_one_failing_run_keeps_the_others_and_undoes_the_one(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_commit_that_fails_fails_every_run_in_it_and_each_is_told() {
-    let app = system(pooled_app());
-    learnt(&app, "/_fn/one");
-    // Beside the one that breaks the commit, two that fail by themselves: their answer stands, and so must their line
-    // in the function log, though the batch it was written in is not kept.
-    let paths = (0..32)
-        .map(|i| match i {
-            9 => "/_fn/one?n=boom".to_string(),
-            8 | 10 => format!("/_fn/one?n=c{i}&fail=1"),
-            _ => format!("/_fn/one?n=c{i}"),
-        })
-        .collect();
-    let answers = at_once(&app, paths).await;
-    let mut failed = 0;
-    for (p, status, body) in answers.iter().filter(|a| !a.0.contains("fail=1")) {
-        let title = p.split("n=").nth(1).unwrap();
-        if status.is_success() {
-            assert_eq!(rows(&app, title), 1, "{p}: answered kept, so it is there");
-        } else {
-            failed += 1;
-            assert_eq!((status.as_u16(), rows(&app, title)), (500, 0), "{p}: {body}");
-            let said = body["error"].as_str().unwrap_or_default();
-            assert!(said.contains("没有存下"), "{p} ({status}) is told plainly that nothing of it was kept: {said}");
+    // Whether the run that breaks its commit shares it is the machine's: a run that holds the writer past
+    // `calls::QUICK` (a debug build, beside the other tests) makes the next one commit alone, and that one may be
+    // it. So a round in which it was alone is made again, on a system of its own; every round is checked.
+    let mut alone = 0;
+    for _ in 0..5 {
+        let app = system(pooled_app());
+        learnt(&app, "/_fn/one");
+        // Beside the one that breaks the commit, two that fail by themselves: their answer stands, and so must their
+        // line in the function log, though the batch it was written in is not kept.
+        let paths = (0..32)
+            .map(|i| match i {
+                9 => "/_fn/one?n=boom".to_string(),
+                8 | 10 => format!("/_fn/one?n=c{i}&fail=1"),
+                _ => format!("/_fn/one?n=c{i}"),
+            })
+            .collect();
+        let answers = at_once(&app, paths).await;
+        let mut failed = 0;
+        for (p, status, body) in answers.iter().filter(|a| !a.0.contains("fail=1")) {
+            let title = p.split("n=").nth(1).unwrap();
+            if status.is_success() {
+                assert_eq!(rows(&app, title), 1, "{p}: answered kept, so it is there");
+            } else {
+                failed += 1;
+                assert_eq!((status.as_u16(), rows(&app, title)), (500, 0), "{p}: {body}");
+                let said = body["error"].as_str().unwrap_or_default();
+                assert!(said.contains("没有存下"), "{p} ({status}) is told plainly that nothing of it was kept: {said}");
+            }
         }
+        assert!(failed >= 1, "the run that breaks its commit failed");
+        // Each one that failed has its line in the function log.
+        let log = log_of(&app, "/_fn/one");
+        let lines = log.iter().filter(|l| l["error"].as_str().is_some_and(|e| e.contains("没有存下"))).count();
+        assert_eq!(lines, failed, "a line for each run the failed commit took with it");
+        let own = log.iter().filter(|l| l["error"].as_str().is_some_and(|e| e.contains("on purpose"))).count();
+        assert_eq!(own, 2, "the runs that failed by themselves keep their lines");
+        if failed >= 2 {
+            return;
+        }
+        alone += 1;
     }
-    assert!(failed >= 2, "the runs that shared the failed commit failed with it, not only the one that broke it: {failed}");
-    // Each one that failed has its line in the function log.
-    let log = log_of(&app, "/_fn/one");
-    let lines = log.iter().filter(|l| l["error"].as_str().is_some_and(|e| e.contains("没有存下"))).count();
-    assert_eq!(lines, failed, "a line for each run the failed commit took with it");
-    let own = log.iter().filter(|l| l["error"].as_str().is_some_and(|e| e.contains("on purpose"))).count();
-    assert_eq!(own, 2, "the runs that failed by themselves keep their lines");
+    panic!("the run that breaks its commit shared it with no other in {alone} rounds: the runs that share a failed commit fail with it");
 }
 
 /// Lines of the function log for `path` that say a run was run again alone.
