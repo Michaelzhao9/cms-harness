@@ -35,9 +35,10 @@ const MAX_LITERAL: usize = 300;
 /// site (2,000 pages, 20 scripts) is far below it.
 const MAX_REACH_WORK: usize = 5_000_000;
 
-/// The longest address read for what it reaches, before its `?…` or `#…`: a stored path (`site::MAX_PATH`) with its
-/// escapes, a host and `..`s has room in it. A longer one reaches nothing: each is copied once for every folder it is
-/// read against, so the reading's cost (`MAX_REACH_WORK` counts addresses) stays bounded in bytes too.
+/// The longest address read for what it reaches, up to its first `?` or `#` (what follows is cut first: nothing reads
+/// it): a stored path (`site::MAX_PATH`) with its escapes, a host and `..`s has room in it. A longer one reaches
+/// nothing: each is copied once for every folder it is read against, so the reading's cost (`MAX_REACH_WORK` counts
+/// addresses) stays bounded in bytes too.
 const MAX_ADDRESS: usize = 1024;
 
 /// The hosts this system answers on, as `host[:port]` (`ends::host_key`): the site's (`site`), where a
@@ -317,7 +318,14 @@ fn addresses(path: &str, text: &str, wanted: &HashSet<String>, end: &str, hosts:
         a.rsplit('/').next().unwrap_or("").trim().to_string()
     };
     for list in [&mut out, &mut modules] {
-        list.retain(|a| a.split(['?', '#']).next().unwrap_or("").len() <= MAX_ADDRESS && wanted.contains(&last(a)));
+        // Neither `resolve` nor `last` reads past the first `?` or `#`: kept with that mark, which keeps their reading.
+        for a in list.iter_mut() {
+            if let Some(at) = a.find(['?', '#']) {
+                a.truncate(at + 1);
+                a.shrink_to_fit();
+            }
+        }
+        list.retain(|a| a.len() <= MAX_ADDRESS && wanted.contains(&last(a)));
         list.sort();
         list.dedup();
     }
@@ -2320,6 +2328,21 @@ mod tests {
         let v = "v".repeat(site::MAX_PATH - 10);
         let page = format!(r#"<script src="/{}/b.js"></script>"#, v.replace('v', "%76"));
         assert_eq!(held(&[("index.html", &page), (&format!("{v}/b.js"), ""), ("b.js", "")]), ["b.js"]);
+    }
+
+    #[test]
+    fn an_address_is_kept_up_to_its_first_query_or_fragment_mark() {
+        let wanted = HashSet::from(["b.js".to_string()]);
+        for mark in ['?', '#'] {
+            let long = format!(r#"const a = "/b.js{mark}{}";"#, "x".repeat(4 << 20));
+            assert_eq!(addresses("app.js", &long, &wanted, "", &Hosts::default()).0, [format!("/b.js{mark}")], "a tail of 4 MB after {mark}");
+        }
+        // The review's shape: 2,000 pages in folders of their own reach a script naming `b.js` with that tail.
+        let mut files: Vec<(String, String)> = (0..2000).map(|n| (format!("p{n}/index.html"), r#"<script src="/app.js"></script>"#.to_string())).collect();
+        files.extend([("app.js".to_string(), format!(r#"const a = "/b.js?{}";"#, "x".repeat(4 << 20))), ("b.js".to_string(), String::new())]);
+        assert_eq!(reach(&files, "", &Hosts::default(), MAX_REACH_WORK), (HashSet::new(), false));
+        // A long query still reaches its file, as it did.
+        assert_eq!(held(&[("index.html", &format!(r#"<script src="/b.js?{}"></script>"#, "q".repeat(4000))), ("b.js", "")]), Vec::<String>::new());
     }
 
     #[test]
