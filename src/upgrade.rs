@@ -31,9 +31,18 @@ pub fn key() -> Option<Vec<u8>> {
     hex::decode(PUBLIC_KEY).ok().filter(|k| k.len() == 32)
 }
 
+thread_local! {
+    /// What `me` says on this thread while a test runs code as another release (`as_version`).
+    static SAYS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 /// The version this program is. A test build runs one build as several versions: with `HC_TEST_UPGRADE_KEY`
-/// set, a copy kept in a version's folder is the version the notes beside it name.
+/// set, a copy kept in a version's folder is the version the notes beside it name; on a thread inside
+/// `as_version`, the version given there.
 pub fn me() -> String {
+    if let Some(v) = SAYS.with(|s| s.borrow().clone()).filter(|_| cfg!(debug_assertions)) {
+        return v;
+    }
     if cfg!(debug_assertions) && std::env::var_os("HC_TEST_UPGRADE_KEY").is_some() {
         let beside = std::env::current_exe().ok().and_then(|p| std::fs::read(p.with_file_name(NOTES)).ok());
         if let Some(notes) = beside.and_then(|b| serde_json::from_slice::<Notes>(&b).ok()) {
@@ -41,6 +50,19 @@ pub fn me() -> String {
         }
     }
     env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// Runs `f` with `me` saying `version` on this thread, so a test tries what a release that is not this build does.
+/// A release build ignores it.
+pub fn as_version<T>(version: &str, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<String>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            SAYS.with(|s| *s.borrow_mut() = self.0.take());
+        }
+    }
+    let _back = Back(SAYS.with(|s| s.borrow_mut().replace(version.to_string())));
+    f()
 }
 
 /// What release notes call this machine, when releases are built for it.
@@ -379,8 +401,13 @@ pub fn at_start(data: &Path, serving: bool) -> Result<bool, String> {
 /// Nothing older than `version` may run on this data folder again: what it holds was changed in a way older
 /// versions cannot read (`store::convert_old`, a restore of files kept beside the database). The floor only rises;
 /// a folder with no state yet starts one with the version running now as the current one, as `switch` does.
+/// Never above the version running now: that would keep this program out of the folder too.
 pub fn raise_floor(data: &Path, version: &str) -> Result<(), String> {
-    raise(data, version, &me())
+    let me = me();
+    if older(&me, version) {
+        return Err(format!("这个程序是 {me}，不能让这个数据目录从此只给 {version} 或更新的版本用：那样它自己也启动不了。"));
+    }
+    raise(data, version, &me)
 }
 
 /// `raise_floor`, where a folder with no state yet starts one with `current` as the current version.

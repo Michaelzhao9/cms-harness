@@ -14,22 +14,37 @@ use std::time::{Duration, SystemTime};
 /// This holds only while every release numbered 0.6.2 or higher is cut from a tree that has the reader, so no
 /// hotfix at or above 0.6.2 may be cut from the old `main` without it.
 pub const FIRST_READER: &str = "0.6.2";
-/// The environment setting that has them written there all the same: `HC_SITE_FILES=disk`.
+/// The environment setting that has them written there before an upgrade confirms it: `HC_SITE_FILES=disk`, the
+/// operator's word that no release below `FIRST_READER` runs on the data folder again.
 pub const SETTING: &str = "HC_SITE_FILES";
 
 /// Whether this environment (`home`, its data folder) writes a binary site file's bytes to `site-files`. Otherwise
 /// a binary is base64 in its row, which every release reads, and today's byte limits hold (`closed`).
 pub fn on_disk(home: &Path) -> bool {
-    std::env::var(SETTING).is_ok_and(|v| v.trim() == "disk")
-        || crate::upgrade::State::load(home).ok().flatten().and_then(|s| s.floor).is_some_and(|f| !crate::upgrade::older(&f, FIRST_READER))
+    floor_reads(home) || by_setting(home, std::env::var(SETTING).is_ok_and(|v| v.trim() == "disk"))
+}
+
+/// Whether the folder's floor keeps out every release that cannot read a file stored by reference.
+fn floor_reads(home: &Path) -> bool {
+    crate::upgrade::State::load(home).ok().flatten().and_then(|s| s.floor).is_some_and(|f| !crate::upgrade::older(&f, FIRST_READER))
+}
+
+/// The setting (`set`), taken at its word: the floor rises to `FIRST_READER` before a byte goes beside the database,
+/// so no release that would answer an error for such a file ever runs here. A program below `FIRST_READER` cannot
+/// raise it that far (it would keep itself out too), so there the setting does nothing.
+fn by_setting(home: &Path, set: bool) -> bool {
+    set && crate::upgrade::raise_floor(home, FIRST_READER).is_ok()
 }
 
 /// Why more than today's limits cannot come in while binaries go into rows (`on_disk` false): `what` says how
 /// much there is.
 pub fn closed(what: &str) -> String {
-    format!(
-        "{what}，文件还存在数据库里，一次最多 50 MB、一个文件最多 5 MB。请运维设置 `{SETTING}=disk`（确认不再退回 {FIRST_READER} 之前的版本以后）；用应用内升级的服务器，确认新版以后会自动打开。"
-    )
+    let me = crate::upgrade::me();
+    let how = match crate::upgrade::older(&me, FIRST_READER) {
+        true => format!("这个程序是 {me}：先升级到 {FIRST_READER} 或更新的版本，再请运维设置 `{SETTING}=disk`（确认不再退回 {FIRST_READER} 之前的版本以后）"),
+        false => format!("请运维设置 `{SETTING}=disk`（确认不再退回 {FIRST_READER} 之前的版本以后）"),
+    };
+    format!("{what}，文件还存在数据库里，一次最多 50 MB、一个文件最多 5 MB。{how}；用应用内升级的服务器，确认新版以后会自动打开。")
 }
 
 /// The line the upload box shows: where a binary's bytes go.
@@ -581,5 +596,31 @@ pub fn taking(sys: &crate::System) -> Result<Taking, String> {
     match TAKING.lock().unwrap_or_else(|e| e.into_inner()).insert(at.clone()) {
         true => Ok(Taking(at)),
         false => Err("这个系统正在包进另一个项目：等它好了再来。".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_setting_raises_the_floor_where_it_can_and_does_nothing_where_it_cannot() {
+        let home = std::env::temp_dir().join(format!("hc-setting-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&home).unwrap();
+        let floor = || crate::upgrade::State::load(&home).unwrap().and_then(|s| s.floor);
+        // A program below the first reader: no floor it may write keeps out a release that cannot read the files.
+        crate::upgrade::as_version("0.6.1", || {
+            assert!(!by_setting(&home, true));
+            assert!(crate::upgrade::raise_floor(&home, FIRST_READER).is_err());
+        });
+        assert_eq!(floor(), None);
+        crate::upgrade::as_version(FIRST_READER, || {
+            assert!(!by_setting(&home, false));
+            assert_eq!(floor(), None);
+            assert!(by_setting(&home, true));
+        });
+        assert_eq!(floor().as_deref(), Some(FIRST_READER));
+        assert!(floor_reads(&home));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

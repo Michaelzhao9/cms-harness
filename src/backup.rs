@@ -374,11 +374,23 @@ pub struct Unpacked {
     systems: Vec<(String, String, PathBuf)>,
     /// The own data (`appdata`) of those systems of it that have some, by name.
     apps: Vec<(String, PathBuf)>,
+    /// A system of it whose rows name bytes beside the database, where binaries go into rows now.
+    needs_reader: Option<String>,
 }
 
 impl Unpacked {
     fn remove(&self) {
         self.ledger.iter().chain(self.systems.iter().map(|(_, _, f)| f)).chain(self.apps.iter().map(|(_, f)| f)).for_each(|f| remove_db(f));
+    }
+
+    /// Called just before the first database of it is put in, once nothing else can refuse the restore: when its
+    /// rows name bytes beside the database (`needs_reader`), no release before the first that reads them
+    /// (`blobs::FIRST_READER`) may run here from now on. A restore that is refused leaves the floor as it was.
+    fn keep_out_older(&self, data_dir: &Path) -> Result<(), String> {
+        let Some(sys) = &self.needs_reader else { return Ok(()) };
+        crate::upgrade::raise_floor(data_dir, crate::blobs::FIRST_READER).map_err(|e| format!("{e}没有恢复。"))?;
+        eprintln!("restore: system {sys}'s files are kept beside its database; this environment can no longer go back below {}", crate::blobs::FIRST_READER);
+        Ok(())
     }
 
     /// The archive's own data of system `name`, if it has some.
@@ -514,7 +526,7 @@ pub fn unpack<R: Read + Seek>(archive: R, data_dir: &Path, only: Option<&str>) -
         (Some(sys), Some(of)) => sys == of,
         (Some(_), None) => false,
     };
-    let mut unpacked = Unpacked { ledger: None, systems: vec![], apps: vec![] };
+    let mut unpacked = Unpacked { ledger: None, systems: vec![], apps: vec![], needs_reader: None };
     for (_, of) in dbs.iter().filter(|(_, of)| wanted(of)) {
         match of {
             None => unpacked.ledger = Some(crate::store::ledger_file(data_dir).with_extension(&suffix)),
@@ -573,7 +585,8 @@ pub fn unpack<R: Read + Seek>(archive: R, data_dir: &Path, only: Option<&str>) -
         Ok(())
     })();
     // Rows that name bytes beside the database, restored where binaries go into rows: no release before the first
-    // that reads them may run here from now on (`blobs::FIRST_READER`), made so before any database is put in.
+    // that reads them may run here from now on (`keep_out_older`, once nothing else can refuse). A program older
+    // than that cannot keep them out (a floor above itself would keep it out too), so it restores none of it.
     let checked = checked.and_then(|()| {
         if crate::blobs::on_disk(data_dir) {
             return Ok(());
@@ -581,12 +594,15 @@ pub fn unpack<R: Read + Seek>(archive: R, data_dir: &Path, only: Option<&str>) -
         for (sys, _, db) in &unpacked.systems {
             let conn = Connection::open(db).map_err(|e| format!("备份里的数据库打不开：{e}"))?;
             if !crate::blobs::namers(&conn)?.is_empty() {
-                crate::upgrade::raise_floor(data_dir, crate::blobs::FIRST_READER)?;
-                eprintln!("restore: system {sys}'s files are kept beside its database; this environment can no longer go back below {}", crate::blobs::FIRST_READER);
+                unpacked.needs_reader = Some(sys.clone());
                 break;
             }
         }
-        Ok(())
+        let (me, first) = (crate::upgrade::me(), crate::blobs::FIRST_READER);
+        match unpacked.needs_reader.is_some() && crate::upgrade::older(&me, first) {
+            true => Err(format!("这个备份里有存在数据库旁边的文件，要 {first} 或更新的版本才能恢复；这个程序是 {me}：没有恢复，数据和之前一样。")),
+            false => Ok(()),
+        }
     });
     if let Err(e) = checked {
         unpacked.remove();
@@ -845,6 +861,10 @@ pub fn restore_live<R: Read + Seek>(app: &crate::App, archive: R) -> Result<Path
             return Err(e);
         }
     };
+    if let Err(e) = unpacked.keep_out_older(&app.data_dir) {
+        unpacked.remove();
+        return Err(e);
+    }
     // Each of the archive's systems, then the ledger.
     let mut made: Vec<(String, String, Connection)> = vec![];
     let mut done = Ok(());
@@ -930,7 +950,9 @@ pub fn restore_system_live<R: Read + Seek>(app: &crate::App, name: &str, archive
         }
         let unpacked = unpack(archive, &app.data_dir, Some(name))?;
         let (_, title, file) = &unpacked.systems[0];
-        let opened = swap_file(file, &at)
+        let opened = unpacked
+            .keep_out_older(&app.data_dir)
+            .and_then(|()| swap_file(file, &at))
             .and_then(|()| put_app(&app.data_dir, name, unpacked.app(name)))
             .and_then(|()| crate::store::open(&at.to_string_lossy()).map_err(|e| format!("打开恢复后的数据库失败：{e}")));
         unpacked.remove();
@@ -972,7 +994,10 @@ pub fn restore_system_live<R: Read + Seek>(app: &crate::App, name: &str, archive
             return Err(e);
         }
     };
-    let put_in = put(&mut conn, &unpacked.systems[0].2, &saved, false).and_then(|()| put_app(&app.data_dir, name, unpacked.app(name)));
+    let put_in = unpacked
+        .keep_out_older(&app.data_dir)
+        .and_then(|()| put(&mut conn, &unpacked.systems[0].2, &saved, false))
+        .and_then(|()| put_app(&app.data_dir, name, unpacked.app(name)));
     unpacked.remove();
     put_in?;
     settle(Some(&sys), &conn, &app.data_dir, &went_to)?;

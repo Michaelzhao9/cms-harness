@@ -21,7 +21,7 @@ const DAY: Duration = Duration::from_secs(24 * 3600);
 /// An environment that writes binaries beside the database: its floor at the first release that reads them.
 fn open_app() -> Shared {
     let app = pooled_app();
-    cms_harness::upgrade::raise_floor(&app.site().home, cms_harness::blobs::FIRST_READER).unwrap();
+    open_floor(&app);
     app
 }
 
@@ -449,7 +449,7 @@ fn a_blob_older_than_the_grace_that_a_restore_names_is_written_again_first() {
     let files = cms_harness::site::files_dir(&there, "site");
     let (hash, at) = blob(&files, &png, 40);
     let before = std::fs::metadata(&at).unwrap().modified().unwrap();
-    cms_harness::backup::unpack(std::io::Cursor::new(&out.into_inner()), &there, None).unwrap();
+    as_reader(|| cms_harness::backup::unpack(std::io::Cursor::new(&out.into_inner()), &there, None)).unwrap();
     // The restore put them as a new file before its rows could name them.
     let after = std::fs::metadata(&at).unwrap().modified().unwrap();
     assert!(after > before && after.elapsed().unwrap() < DAY, "{before:?} {after:?}");
@@ -894,7 +894,7 @@ fn a_backup_holds_the_bytes_its_rows_name_checked_and_names_the_file_whose_bytes
     let short = cms_harness::site::blob_path(&cms_harness::site::files_dir(&there, "site"), &BlobHash::of(&png));
     std::fs::create_dir_all(short.parent().unwrap()).unwrap();
     std::fs::write(&short, &png[..10]).unwrap();
-    cms_harness::backup::unpack(std::io::Cursor::new(&archive), &there, None).unwrap();
+    as_reader(|| cms_harness::backup::unpack(std::io::Cursor::new(&archive), &there, None)).unwrap();
     assert_eq!(std::fs::read(&short).unwrap(), png);
     let _ = std::fs::remove_dir_all(&there);
 
@@ -930,7 +930,7 @@ fn another_systems_bytes_go_into_its_backup_and_come_back_where_its_rows_look() 
     assert!(entries(&archive).iter().any(|(n, b)| *n == at && *b == png), "{at}");
     // That system alone, into another data folder: its bytes are in its own folder there.
     let there = std::env::temp_dir().join(format!("hc-writer-shop-{}", rand::random::<u64>()));
-    cms_harness::backup::unpack(std::io::Cursor::new(&archive), &there, Some("shop")).unwrap();
+    as_reader(|| cms_harness::backup::unpack(std::io::Cursor::new(&archive), &there, Some("shop"))).unwrap();
     assert_eq!(std::fs::read(cms_harness::site::blob_path(&cms_harness::site::files_dir(&there, "shop"), &h)).unwrap(), png);
     let _ = std::fs::remove_dir_all(&there);
     let _ = std::fs::remove_dir_all(&app.data_dir);
@@ -1174,11 +1174,18 @@ async fn a_file_no_browser_asks_for_is_held_back_whatever_its_kind_or_case() {
     assert!(out["unreached"].as_array().unwrap().iter().all(|u| u["public"] == false && u["why"].is_string()), "{held}");
 }
 
-/// An archive whose rows name bytes beside the database, restored where binaries go into rows: the floor rises to
-/// the first release that reads them before any database is put in, so no older release can meet those rows. One
-/// whose rows name none leaves the floor as it is.
+/// An archive whose rows name bytes beside the database, restored where binaries go into rows. A program that reads
+/// them raises the floor to the first release that does, just before a database is put in, so no older release
+/// meets those rows; a restore it refuses (bytes that do not match their names) leaves the floor, the mode and the
+/// rows as they were, and a release below it still starts. A program below the first reader restores none of it,
+/// says why, and still starts. No program raises a floor above itself. One whose rows name none leaves the floor
+/// as it is. A start is `upgrade::decide`, what the program asks before it serves.
 #[test]
 fn a_restore_of_files_kept_beside_the_database_keeps_releases_that_cannot_read_them_out() {
+    use cms_harness::upgrade::{as_version, decide, installed, Start};
+    use std::io::Read as _;
+    let (first, below) = (cms_harness::blobs::FIRST_READER, "0.6.1");
+    assert!(cms_harness::upgrade::older(below, first));
     let archive = |app: &Shared, png: Option<&[u8]>| {
         cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
         ok(app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<h1>x</h1>", "note": "x" }));
@@ -1192,15 +1199,60 @@ fn a_restore_of_files_kept_beside_the_database_keeps_releases_that_cannot_read_t
     };
     let png = picture(4000, 61);
     let from_open = archive(&open_app(), Some(&png));
+    // The same archive with the picture's bytes changed, so they no longer match their name.
+    let mut changed = 0;
+    let tampered = {
+        let mut from = zip::ZipArchive::new(std::io::Cursor::new(&from_open)).unwrap();
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for i in 0..from.len() {
+            let mut f = from.by_index(i).unwrap();
+            let name = f.name().unwrap().to_string();
+            if name.starts_with("site-files/") && f.size() > 0 {
+                let mut bytes = vec![];
+                f.read_to_end(&mut bytes).unwrap();
+                bytes[0] ^= 1;
+                w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                w.write_all(&bytes).unwrap();
+                changed += 1;
+            } else {
+                drop(f);
+                w.raw_copy_file(from.by_index_raw(i).unwrap()).unwrap();
+            }
+        }
+        w.finish().unwrap().into_inner()
+    };
+    assert_eq!(changed, 1);
+    let state = |app: &Shared| {
+        let rows: String = app.site().read().query_row("SELECT coalesce(group_concat(path || '=' || coalesce(published, ''), '|'), '') FROM site_files", [], |r| r.get(0)).unwrap();
+        (cms_harness::upgrade::State::load(&app.data_dir).unwrap().and_then(|s| s.floor), cms_harness::blobs::on_disk(&app.data_dir), rows)
+    };
+    let starts = |app: &Shared, version: &str| matches!(decide(&app.data_dir, version, &installed(), None, true), Ok(Start::Go));
+
     let closed = pooled_app();
-    assert!(!cms_harness::blobs::on_disk(&closed.data_dir));
-    cms_harness::backup::restore_live(&closed, std::io::Cursor::new(&from_open)).unwrap();
-    assert!(cms_harness::blobs::on_disk(&closed.data_dir), "the floor rose");
+    let was = state(&closed);
+    assert!(!was.1, "binaries go into rows here");
+    // Below the first reader: nothing restored, nothing changed, and it starts.
+    let e = as_version(below, || cms_harness::backup::restore_live(&closed, std::io::Cursor::new(&from_open))).unwrap_err();
+    assert!(e.contains(&format!("要 {first} 或更新的版本")) && e.contains(below) && e.contains("没有恢复"), "{e}");
+    assert_eq!(state(&closed), was);
+    assert!(starts(&closed, below));
+    // The first reader, bytes that do not match their names: refused, the folder as it was.
+    let e = as_version(first, || cms_harness::backup::restore_live(&closed, std::io::Cursor::new(&tampered))).unwrap_err();
+    assert!(e.contains("对不上"), "{e}");
+    assert_eq!(state(&closed), was);
+    assert!(starts(&closed, below));
+    // The first reader, whole bytes: restored, and no release below it from now on.
+    as_version(first, || cms_harness::backup::restore_live(&closed, std::io::Cursor::new(&from_open))).unwrap();
+    let now = state(&closed);
+    assert_eq!((now.0.as_deref(), now.1), (Some(first), true), "the floor rose");
     let sys = closed.site();
     assert_eq!(cms_harness::site::bytes(&sys.conn(), &sys.site_files(), cms_harness::site::Mode::Live, "a.png").unwrap().unwrap(), png);
+    assert!(starts(&closed, first) && !starts(&closed, below));
 
-    let from_closed = archive(&pooled_app(), None);
     let other = pooled_app();
+    assert!(as_version(below, || cms_harness::upgrade::raise_floor(&other.data_dir, first)).is_err(), "no floor above the program");
+    assert_eq!(state(&other).0, None);
+    let from_closed = archive(&pooled_app(), None);
     cms_harness::backup::restore_live(&other, std::io::Cursor::new(&from_closed)).unwrap();
     assert!(!cms_harness::blobs::on_disk(&other.data_dir), "nothing to read by reference: the floor stays");
 }

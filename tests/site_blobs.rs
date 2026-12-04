@@ -243,7 +243,7 @@ fn a_backup_carries_the_bytes_and_a_restore_checks_them() {
     let elsewhere = std::env::temp_dir().join(format!("hc-blobs-restore-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&elsewhere);
     std::fs::create_dir_all(&elsewhere).unwrap();
-    cms_harness::backup::unpack(std::io::Cursor::new(&archive), &elsewhere, None).unwrap();
+    as_reader(|| cms_harness::backup::unpack(std::io::Cursor::new(&archive), &elsewhere, None)).unwrap();
     let at = cms_harness::site::blob_path(&cms_harness::site::files_dir(&elsewhere, "site"), &cms_harness::site::BlobHash::parse(&hash).unwrap());
     assert_eq!(std::fs::read(&at).unwrap(), png);
 
@@ -252,7 +252,7 @@ fn a_backup_carries_the_bytes_and_a_restore_checks_them() {
     let _ = std::fs::remove_dir_all(&other);
     std::fs::create_dir_all(&other).unwrap();
     let bad: Vec<(String, Vec<u8>)> = all.into_iter().map(|(n, d)| if n == name { (n, b"not these".to_vec()) } else { (n, d) }).collect();
-    let e = cms_harness::backup::unpack(std::io::Cursor::new(&zip_of(&bad)), &other, None).err().unwrap();
+    let e = as_reader(|| cms_harness::backup::unpack(std::io::Cursor::new(&zip_of(&bad)), &other, None)).err().unwrap();
     assert!(e.contains("对不上"), "{e}");
     assert!(!cms_harness::site::blob_path(&cms_harness::site::files_dir(&other, "site"), &cms_harness::site::BlobHash::parse(&hash).unwrap()).exists());
     // A name that is not a hash is nothing of ours.
@@ -361,7 +361,7 @@ async fn a_move_takes_bytes_only_a_version_names_and_a_failed_one_leaves_nothing
 #[tokio::test]
 async fn a_move_keeps_the_whole_copy_the_target_has_over_one_as_long_from_here() {
     let app = pooled_app();
-    cms_harness::upgrade::raise_floor(&app.site().home, cms_harness::blobs::FIRST_READER).unwrap();
+    open_floor(&app);
     cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
     ok(&app, &builder(), "set_end", json!({ "name": "b", "title": "乙", "note": "x" }));
     ok(&app, &builder(), "write_site_file", json!({ "path": "b/index.html", "content": "<h1>乙</h1>", "note": "x" }));

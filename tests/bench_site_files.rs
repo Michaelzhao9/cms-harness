@@ -389,7 +389,7 @@ fn changes_publish(app: &cms_harness::Shared, who: &cms_harness::auth::Actor) {
 #[ignore = "a measurement, run by hand in release mode"]
 async fn how_long_a_write_waits_behind_a_wrap() {
     let app = pooled_app();
-    cms_harness::upgrade::raise_floor(&app.site().home, cms_harness::blobs::FIRST_READER).unwrap();
+    open_floor(&app);
     let (what, zip) = match std::env::var("BIG_ZIP") {
         Ok(p) => (p.clone(), std::fs::read(p).unwrap()),
         Err(_) => {

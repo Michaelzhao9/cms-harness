@@ -85,6 +85,19 @@ pub fn pooled_app() -> Shared {
     App::new(file_ledger(&dir), store::setup(file_db()).unwrap(), dir, "http://127.0.0.1:4200".into(), "测试站".into())
 }
 
+/// Has `app`'s data folder write binaries beside the database: its floor raised to the first release that reads
+/// them, as that release (this build may be numbered below it, and never raises a floor above itself).
+pub fn open_floor(app: &Shared) {
+    let first = cms_harness::blobs::FIRST_READER;
+    cms_harness::upgrade::as_version(first, || cms_harness::upgrade::raise_floor(&app.site().home, first)).unwrap();
+}
+
+/// `f` run as the first release that reads bytes kept beside the database: what restores an archive of them into a
+/// data folder where binaries go into rows (this build may be numbered below it, and then refuses).
+pub fn as_reader<T>(f: impl FnOnce() -> T) -> T {
+    cms_harness::upgrade::as_version(cms_harness::blobs::FIRST_READER, f)
+}
+
 /// A writer of its own on the database `app` is on, as another server on it has one: `None` for a database in
 /// memory, which nothing else can open.
 pub fn another_server(app: &Shared) -> Option<cms_harness::db::Connection> {
