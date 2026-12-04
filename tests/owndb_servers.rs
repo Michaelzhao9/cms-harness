@@ -72,6 +72,12 @@ fn servers() -> Vec<Kind> {
     out
 }
 
+/// Whether `kind` is a MariaDB, which the tests' MySQL address may name: it keeps a JSON value as it was written, and
+/// through ODBC the harness names it as itself.
+fn mariadb(kind: &Kind) -> bool {
+    kind.name == "MySQL" && owndb::connect(&kind.url, "site").unwrap().run("SELECT VERSION() AS v", &[], Want::One).unwrap().0[0]["v"].as_str().is_some_and(|v| v.contains("MariaDB"))
+}
+
 /// A fresh app whose system's own database is `kind`'s, emptied, with a back end over it published.
 fn on(kind: &Kind) -> cms_harness::Shared {
     std::env::set_var("HC_SYSTEM_DB_SITE", &kind.url);
@@ -299,7 +305,12 @@ async fn values_go_in_and_come_back_as_json() {
         let app = on(&kind);
         let (status, _, body) = get(&app, &format!("/api/kinds?v={}", query(&kind.put)), None).await;
         assert_eq!(status.as_u16(), 200, "{}: {body} {}", kind.name, ok(&app, &builder(), "function_log", json!({})));
-        assert_eq!(body, kind.got, "{}", kind.name);
+        // MariaDB keeps the JSON as it was written; MySQL writes it again its own way.
+        let mut got = kind.got.clone();
+        if mariadb(&kind) {
+            got["j"] = json!("{\"a\":1}");
+        }
+        assert_eq!(body, got, "{}", kind.name);
         // A type read nowhere here is said, with the way round it.
         let (status, _, _) = get(&app, "/api/span", None).await;
         assert_eq!(status.as_u16(), 500, "{}", kind.name);
@@ -757,6 +768,13 @@ async fn a_back_office_change_whose_commit_gets_no_answer_is_asked_after() {
         let _one = ONE.lock().await;
         let app = on(&kind);
         let (k, b) = (kind.name, builder());
+        // Through ODBC the Data pages and `app_rows` are refused, before anything is asked of the database.
+        if kind.url.starts_with("odbc:") {
+            let e = err(&app, &b, "app_rows", json!({ "table": "stock", "action": "change", "key": 1, "values": { "qty": 5 } }));
+            assert!(e.contains("odbc:"), "{k}: {e}");
+            tell(&format!("SKIPPED: a_back_office_change_whose_commit_gets_no_answer_is_asked_after: {k} through ODBC, where the Data pages are refused"));
+            continue;
+        }
         let proxy = Proxy::before(&kind.url);
         std::env::set_var("HC_SYSTEM_DB_SITE", proxy.url(&kind.url));
         let direct = |sql: &str| owndb::connect(&kind.url, "site").unwrap().run(sql, &[], Want::One).unwrap().0[0].clone();
@@ -833,7 +851,9 @@ async fn a_chain_of_trials_on_a_server_says_its_steps_do_not_see_each_other_s_ow
         let out = ok(&app, &builder(), "try_requests", json!({ "requests": [{ "path": "/api/add?t=one" }, { "path": "/api/add?t=two" }] }));
         assert_eq!(out["answers"][1]["body"], json!([{ "text": "two" }]), "{}: {out}", kind.name);
         let note = out["note"].as_str().unwrap();
-        assert!(note.contains(kind.name) && note.contains("读不到") && !note.contains("前一个写下的后一个读得到"), "{}: {note}", kind.name);
+        // Through ODBC a MariaDB is named as itself; natively the harness knows it as MySQL.
+        let named = if kind.url.starts_with("odbc:") && mariadb(&kind) { "MariaDB" } else { kind.name };
+        assert!(note.contains(named) && note.contains("读不到") && !note.contains("前一个写下的后一个读得到"), "{}: {note}", kind.name);
     }
 }
 
