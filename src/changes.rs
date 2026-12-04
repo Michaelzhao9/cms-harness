@@ -74,9 +74,11 @@ fn missing(target: &Target) -> String {
     format!("“{target}”不存在，请检查名字或编号。")
 }
 
-/// Records carry `updated_at`; every write to one refreshes it.
+/// Records carry `updated_at`, which a write refreshes. A draft, written or dropped, moves it only on a record
+/// with no live copy: on a live one it is the live copy's time, what a visitor's answer says (`_updated_at`), and
+/// a kept answer is made again only when the live copy changes (`cache::TRIGGERS`).
 fn touch(target: &Target) -> &'static str {
-    if matches!(target, Target::Record(_)) { ", updated_at = datetime('now')" } else { "" }
+    if matches!(target, Target::Record(_)) { ", updated_at = CASE WHEN published IS NULL THEN datetime('now') ELSE updated_at END" } else { "" }
 }
 
 pub fn save_draft(conn: &Connection, actor: &Actor, target: &Target, doc: &Value, note: &str) -> Result<(), String> {
@@ -479,7 +481,7 @@ fn rewrite_drafts(conn: &Connection, name: &str, from: &CollectionDef, to: &Coll
         let doc: Value = serde_json::from_str(&json).map_err(|e| format!("记录 {id} 的内容已损坏：{e}"))?;
         match crate::schema::migrate(from, to, &doc) {
             Ok(next) if next != doc => {
-                conn.execute("UPDATE records SET draft = ?1, updated_at = datetime('now') WHERE id = ?2", params![next.to_string(), id]).map_err(fail)?;
+                conn.execute(&format!("UPDATE records SET draft = ?1{} WHERE id = ?2", touch(&Target::Record(id))), params![next.to_string(), id]).map_err(fail)?;
             }
             Ok(_) => {}
             Err(_) if deleting => {}

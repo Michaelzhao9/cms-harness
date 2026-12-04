@@ -258,6 +258,13 @@ async fn edit_errors_keep_the_values_typed() {
     assert!(why.contains(&format!("record:{other}")) && why.contains("必填的"), "{why}");
     ok(&app, &editor(), "discard_draft", json!({ "target": format!("record:{other}"), "note": "不改了" }));
 
+    // Someone else saved a draft of it after this form was opened: the live record's time stays, the form is stale.
+    ok(&app, &editor(), "update_record", json!({ "id": other, "data": { "title": "别人的草稿" }, "note": "改" }));
+    let (status, _, _) = post_form(&app, &format!("/admin/r/{other}"), Some(&s), &[("seen", &seen), ("title", "晚了一步")]).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a draft saved meanwhile");
+    assert_eq!(record(&app, other)["data"]["title"], "别人的草稿");
+    ok(&app, &editor(), "discard_draft", json!({ "target": format!("record:{other}"), "note": "不改了" }));
+
     // Someone else saved after this form was opened.
     app.conn().execute("UPDATE records SET updated_at = '2000-01-01 00:00:00' WHERE id = ?1", [other]).unwrap();
     let (status, _, body) = post_form(&app, &format!("/admin/r/{other}"), Some(&s), &[("seen", &seen), ("title", "晚了一步")]).await;

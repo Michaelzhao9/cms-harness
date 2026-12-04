@@ -540,7 +540,8 @@ fn view_page(app: &Office, user: &AdminUser, name: &str, params: &Params) -> Res
     Ok(Out::Page(StatusCode::OK, "collection.html", shell(app, user, &format!("v:{name}"), ctx)))
 }
 
-/// A record's row as stored. `seen` is `updated_at`, which every write refreshes.
+/// A record's row as stored. `seen` is what a save checks nobody saved since: `updated_at`, and the draft itself,
+/// whose saving leaves a live record's time as it is (`changes::touch`).
 pub(super) struct Row {
     pub(super) collection: String,
     pub(super) published: Option<Value>,
@@ -560,7 +561,13 @@ pub(super) fn load(app: &Office, id: i64) -> Result<Row, Out> {
         .optional();
     let parse = |s: Option<String>| s.and_then(|s| serde_json::from_str(&s).ok());
     match found {
-        Ok(Some((collection, published, draft, deleting, seen))) => Ok(Row { collection, published: parse(published), draft: parse(draft), deleting, seen }),
+        Ok(Some((collection, published, draft, deleting, at))) => {
+            use std::hash::{Hash, Hasher};
+            let mut drafted = std::collections::hash_map::DefaultHasher::new();
+            (&draft, deleting).hash(&mut drafted);
+            let seen = format!("{at}|{:x}", drafted.finish());
+            Ok(Row { collection, published: parse(published), draft: parse(draft), deleting, seen })
+        }
         Ok(None) => Err(Out::Fail(StatusCode::NOT_FOUND, format!("记录 {id} 不存在或已被删除。"))),
         Err(e) => Err(internal(format!("读取记录 {id} 失败：{e}"))),
     }

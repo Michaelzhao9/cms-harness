@@ -362,3 +362,19 @@ async fn a_visitor_past_the_records_budget_is_refused_readably_and_keeps_nothing
     }
     assert_eq!(app.cache.bytes(), held, "what a refused visitor asked for is not kept");
 }
+
+/// A draft of a live record leaves the time a visitor's answer gives (`_updated_at`): a reader with a key, who is
+/// answered fresh, and a visitor, whose answer is kept until the live copy changes, are told the same.
+#[tokio::test]
+async fn a_draft_of_a_live_record_leaves_the_time_visitors_are_told() {
+    let app = app();
+    collection(&app, "news");
+    let id = record(&app, "news", "First");
+    publish_all(&app);
+    app.conn().execute("UPDATE records SET updated_at = '2000-01-01 00:00:00' WHERE id = ?1", [id]).unwrap();
+    let path = format!("/api/v1/content/news/{id}");
+    let kept = get(&app, &path, None).await.2["_updated_at"].clone();
+    ok(&app, &editor(), "update_record", json!({ "id": id, "data": { "title": "Draft" }, "note": "改" }));
+    let k = key(&app, &[]);
+    assert_eq!((get(&app, &path, Some(&k)).await.2["_updated_at"].clone(), get(&app, &path, None).await.2["_updated_at"].clone()), (kept.clone(), kept));
+}
