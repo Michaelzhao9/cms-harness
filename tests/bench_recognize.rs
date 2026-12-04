@@ -12,15 +12,73 @@
 //! results with another's. With END=<name>, the site goes into a surface of that name; with ROOT=1, every address a
 //! page names is written from the root (`/assets/…`), as build tools write them; with MOVE=<from>=<to>, a folder
 //! is renamed in every path and every text (`MOVE=assets/=_astro/`); with GROW=1, every page then gets 30 more
-//! elements in its frame and is recognized again, to count the lists that keep their id.
+//! elements in its frame and is recognized again, to count the lists that keep their id. With ALL=1 (or GOLDEN or
+//! GROW), everything recognized is read once more, unbounded, and its lists printed: that costs more memory than
+//! recognizing, so the most memory the process held (`/usr/bin/time -l`) is the figure of a run without it. Each
+//! recognizing and reading is printed with the most heap it held above what was held before it.
 mod common;
 use cms_harness::db::params;
 use cms_harness::recognize;
 use common::*;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use sha2::Digest;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
+
+/// The test's heap, counted: the bytes it holds now, and the most it held since `PEAK` was last set back.
+struct Counting;
+static NOW: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn more(n: usize) {
+    let now = NOW.fetch_add(n, Relaxed) + n;
+    PEAK.fetch_max(now, Relaxed);
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc(l) };
+        if !p.is_null() {
+            more(l.size());
+        }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc_zeroed(l) };
+        if !p.is_null() {
+            more(l.size());
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) };
+        NOW.fetch_sub(l.size(), Relaxed);
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+        let q = unsafe { System.realloc(p, l, new) };
+        if !q.is_null() {
+            if new >= l.size() {
+                more(new - l.size());
+            } else {
+                NOW.fetch_sub(l.size() - new, Relaxed);
+            }
+        }
+        q
+    }
+}
+
+#[global_allocator]
+static HEAP: Counting = Counting;
+
+/// `f`'s result, and the most heap it held above what was held before it (in MB).
+fn peak<T>(f: impl FnOnce() -> T) -> (T, f64) {
+    let base = NOW.load(Relaxed);
+    PEAK.store(base, Relaxed);
+    let out = f();
+    (out, PEAK.load(Relaxed).saturating_sub(base) as f64 / 1048576.0)
+}
 
 /// `address` on the page at `from` as a path from the site's root, `None` when it leaves the site.
 fn rooted(from: &str, address: &str) -> Option<String> {
@@ -54,6 +112,13 @@ fn from_root(from: &str, html: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The memory the process holds now, as the system counts it (its resident set, read with `ps`), in MB: the
+/// database's own caches included, which the heap counts leave out.
+fn resident() -> f64 {
+    let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output();
+    out.ok().and_then(|o| String::from_utf8(o.stdout).ok()?.trim().parse::<f64>().ok()).map_or(0.0, |kb| kb / 1024.0)
 }
 
 fn ms(t: Instant) -> f64 {
@@ -158,24 +223,31 @@ fn what_recognizing_a_big_export_costs() {
         }
         conn.execute_batch("COMMIT").unwrap();
     }
-    println!("site: {} files, {} pages, {:.0} MB; put in rows in {:.0} ms", files.len(), pages, bytes as f64 / 1048576.0, ms(t));
+    let count = files.len();
+    // The list of what was put in is the bench's, not recognizing's: what the process holds from here is the server's.
+    drop(files);
+    println!("site: {} files, {} pages, {:.0} MB; put in rows in {:.0} ms; process holds {:.0} MB", count, pages, bytes as f64 / 1048576.0, ms(t), resident());
 
     for round in ["first", "again"] {
         let t = Instant::now();
-        let found = recognize::run(&sys.conn(), &builder(), &end, "bench").unwrap();
-        println!("{:<44} {:>9.0} ms  ({} lists, {} single pages)", format!("recognize ({round})"), ms(t), found["families"].as_array().map_or(0, Vec::len), found["single_pages"]);
+        let (found, mb) = peak(|| recognize::run(&sys.conn(), &builder(), &end, "bench").unwrap());
+        println!("{:<44} {:>9.0} ms  {:>6.0} MB at most  ({} lists, {} single pages; process holds {:.0} MB)", format!("recognize ({round})"), ms(t), mb, found["families"].as_array().map_or(0, Vec::len), found["single_pages"], resident());
         if round == "first" {
             println!("  found: pictures {}, error {}", found["pictures"], found["error"]);
         }
     }
     for round in ["first", "again"] {
         let t = Instant::now();
-        let seen = ok(&app, &reader(), "read_recognized", json!({ "rows": 5, "end": end }));
-        println!("{:<44} {:>9.0} ms  ({} bytes)", format!("read_recognized rows 5 ({round})"), ms(t), seen.to_string().len());
+        let (seen, mb) = peak(|| ok(&app, &reader(), "read_recognized", json!({ "rows": 5, "end": end })));
+        println!("{:<44} {:>9.0} ms  {:>6.0} MB at most  ({} bytes; process holds {:.0} MB)", format!("read_recognized rows 5 ({round})"), ms(t), mb, seen.to_string().len(), resident());
     }
     let lens_text = cms_harness::site::file(&sys.conn(), cms_harness::site::Mode::Preview, recognize::LENS).unwrap().unwrap_or_default();
     let lens: Value = serde_json::from_str(&lens_text).unwrap_or_default();
     println!("lens: {} bytes, {} families", lens_text.len(), lens["families"].as_array().map_or(0, Vec::len));
+    // Everything, unbounded, as no tool gives it: only when asked, as it costs more than recognizing (`ALL=1`).
+    if !std::env::var("ALL").is_ok_and(|a| a == "1") && std::env::var_os("GOLDEN").is_none() && !std::env::var("GROW").is_ok_and(|g| g == "1") {
+        return;
+    }
     let all = recognize::read_all(&sys.conn(), &end).unwrap();
     for l in all["lists"].as_array().into_iter().flatten() {
         let fields: Vec<String> = l["fields"].as_array().into_iter().flatten().map(|f| format!("{}:{}", f["name"].as_str().unwrap_or("-"), f["kind"].as_str().unwrap_or("-"))).collect();

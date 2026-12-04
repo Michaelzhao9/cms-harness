@@ -47,7 +47,7 @@ function pattern(index, w, h, hue) {
   const bw = w / 8, bh = h / 8, px = [];
   const hsl = (H, S, L) => { const k = (n) => (n + H / 30) % 12, a = S * Math.min(L, 1 - L); return [0, 8, 4].map((n) => Math.round(255 * (L - a * Math.max(-1, Math.min(k(n) - 3, 9 - k(n), 1))))); };
   for (let by = 0; by < bh; by++) for (let bx = 0; bx < bw; bx++) {
-    const k = (bh - 1 - by) * 8 + bx, bit = bx < 8 && k < 16 ? (index >> k) & 1 : -1;   // 16 bits in the bottom two rows
+    const k = (bh - 1 - by) * 8 + bx, bit = bx < 8 && k < (index < 65536 ? 16 : 24) ? (index >> k) & 1 : -1;   // 16 bits in the bottom two rows (past 65,535, 24 in three)
     px.push(bit === 1 ? [250, 248, 240] : bit === 0 ? [40, 36, 30] : hsl((hue + bx * 4 + by * 6) % 360, 0.45, 0.35 + 0.4 * (bx + by) / (bw + bh)));
   }
   return { bw, bh, px };
@@ -110,17 +110,17 @@ const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 
 
 function makeItems(nItems, nPictures, r) {
   const nNews = nItems < 2 ? 0 : Math.max(1, Math.round(nItems / 10)), nProducts = nItems - nNews;
-  if (nPictures > 60000) throw new Error('at most 60,000 pictures');
   if (nPictures < nItems || nPictures > nProducts * 5 + nNews) throw new Error(`--pictures must be between ${nItems} and ${nProducts * 5 + nNews} for ${nItems} items`);
   const pick = (xs) => xs[Math.floor(r() * xs.length)];
-  const items = []; let id = 100, t = Date.UTC(2019, 2, 1);
+  const items = []; let id = 100, t = Date.UTC(2019, 2, 1), newsSoFar = 0;
   const span = (Date.UTC(2026, 9, 31) - t) / nItems;
   const seq = {};
   for (let i = 0; i < nItems; i++) {
     id += 1 + Math.floor(r() * 3); t += Math.floor(span * (0.5 + r()));
     const date = new Date(t).toISOString().slice(0, 10);
-    const isNews = nNews && (i % 10 === 9 || nProducts - items.filter((x) => !x.news).length <= 0) && items.filter((x) => x.news).length < nNews;
+    const isNews = nNews && (i % 10 === 9 || nProducts - (items.length - newsSoFar) <= 0) && newsSoFar < nNews;
     if (isNews) {
+      newsSoFar++;
       const [y, m] = [Number(date.slice(0, 4)), Number(date.slice(5, 7))], s = pick(SERIES);
       const titles = [[`${m}月窑火开放日`, `Open kiln day in ${MONTHS[m - 1]}`], [`新系列「${s[0]}」上架`, `New series: ${s[1]}`], [`${y}年${m}月烧制记录`, `Firing notes, ${MONTHS[m - 1]} ${y}`], ['工坊夏季休息通知', 'The workshop closes for two summer weeks'], ['手作市集摊位预告', 'Find us at the riverside craft market']];
       const [zh, en] = pick(titles);
@@ -145,7 +145,7 @@ function makeItems(nItems, nPictures, r) {
   let p = 0;
   for (const it of items) {
     const month = it.date.slice(0, 7).replace('-', '');
-    it.pictures = Array.from({ length: it.pictureCount }, (_, k) => ({ index: p++, ext: (it.id + k) % 8 === 0 ? 'png' : 'jpg', dir: month }));
+    it.pictures = Array.from({ length: it.pictureCount }, (_, k) => ({ index: p < 60000 ? p++ : 6 + p++, ext: (it.id + k) % 8 === 0 ? 'png' : 'jpg', dir: month }));
     it.pictures.forEach((pic, k) => { pic.name = `${it.id.toString(36)}${k}${crypto.createHash('md5').update(`${it.id}/${k}`).digest('hex').slice(0, 10)}`; pic.path = `assets/uploads/${pic.dir}/${pic.name}.${pic.ext}`; });
   }
   return items;
