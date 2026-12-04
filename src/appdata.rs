@@ -415,9 +415,12 @@ fn refused_call(lower: &str) -> Option<&str> {
             i += 1;
         }
         let name = &lower[start..i];
-        let next = b[i..].iter().find(|c| !(c.is_ascii_whitespace() || **c == b'"' || **c == b'`'));
+        // What follows the name, past quotes and spaces. A comment may stand between a name and its bracket
+        // (`set_config/**/(`), so a name with one after it is taken as a call too.
+        let rest = lower[i..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '"' || c == '`');
+        let called = rest.starts_with('(') || rest.starts_with("/*") || rest.starts_with("--");
         let text = ["query", "table", "schema", "database", "cursor"].iter().any(|of| name.strip_prefix(of).is_some_and(|r| r.starts_with("_to_xml")));
-        if next == Some(&b'(') && (name == "set_config" || name == "ts_stat" || text) {
+        if called && (name == "set_config" || name == "ts_stat" || text) {
             return Some(name);
         }
     }
@@ -1922,6 +1925,9 @@ mod tests {
             "select \"set_config\"('a', 'b', false)",
             "select table_to_xmlschema('t', true, false, '')",
             "select * from pg_catalog.ts_stat ('select 1')",
+            "select set_config/**/('a', 'b', false)",
+            "select set_config -- x\n('a', 'b', false)",
+            "select query_to_xml /* x */ ('select 1', true, false, '')",
         ] {
             assert!(allowed(call).is_err(), "{call}");
         }
