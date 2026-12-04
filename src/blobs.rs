@@ -257,15 +257,50 @@ fn modified(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-/// The tick's sweep of system `sys`'s `site-files` (`sweep_now`), at most once an hour.
+fn older(p: &Path, limit: Duration) -> bool {
+    modified(p).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > limit)
+}
+
+/// The entries of folder `dir`: (name, path).
+fn entries(dir: &Path) -> Vec<(String, PathBuf)> {
+    std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| e.ok()).filter_map(|e| Some((e.file_name().into_string().ok()?, e.path()))).collect()
+}
+
+/// The tick's sweep of system `sys`'s `site-files` (`sweep_now`), at most once an hour. Bytes a sweep that stopped
+/// had taken aside are put back on every tick, the first as the server starts (`put_back`).
 pub fn sweep(sys: &crate::System) -> Result<usize, String> {
     let files = sys.site_files();
+    put_back(&files, GRACE);
     let recent = modified(&files.join(SWEPT)).and_then(|t| t.elapsed().ok()).is_some_and(|age| age < EVERY);
     if !files.is_dir() || recent {
         return Ok(0);
     }
     std::fs::write(files.join(SWEPT), b"").map_err(|e| failed(&files, e))?;
+    leftovers(&sys.home);
     sweep_with(sys, GRACE, &mut |_| {})
+}
+
+/// A sweep that stopped between taking a blob aside and putting it back: the blob, new since (a row may name it),
+/// back in its place.
+fn put_back(files: &Path, grace: Duration) {
+    for (name, p) in entries(&files.join(TMP)) {
+        if let Some(hash) = name.strip_prefix("swept-").and_then(|r| BlobHash::parse(r.split('-').next().unwrap_or_default())) {
+            let to = blob_path(files, &hash);
+            if !to.exists() && !older(&p, grace) {
+                let _ = to.parent().map_or(Ok(()), crate::store::private_dir).and_then(|_| std::fs::rename(&p, &to));
+            }
+        }
+    }
+}
+
+/// What a restore left in the data folder `home` when it stopped: the archive the settings page was taking in
+/// (`.restore-<hex>.zip`), and an upload on its way out of one (`.restore-<hex>.part`), untouched for a day.
+fn leftovers(home: &Path) {
+    for (name, p) in entries(home) {
+        if name.starts_with(".restore-") && older(&p, STALE) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
 }
 
 /// `sweep_now` of system `sys`, its reader held only while what names a blob is read; `between` is called with each
@@ -288,18 +323,8 @@ pub fn sweep_now(conn: &Connection, files: &Path, grace: Duration) -> Result<usi
 }
 
 fn sweep_named(named: &HashSet<BlobHash>, files: &Path, grace: Duration, between: &mut dyn FnMut(&Path)) -> Result<usize, String> {
-    let older = |p: &Path, limit: Duration| modified(p).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > limit);
-    let entries = |dir: &Path| -> Vec<(String, PathBuf)> {
-        std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| e.ok()).filter_map(|e| Some((e.file_name().into_string().ok()?, e.path()))).collect()
-    };
-    for (name, p) in entries(&files.join(TMP)) {
-        // A sweep that stopped between taking a blob aside and putting it back: put back.
-        if let Some(hash) = name.strip_prefix("swept-").and_then(|r| BlobHash::parse(r.split('-').next().unwrap_or_default())) {
-            if !blob_path(files, &hash).exists() && !older(&p, grace) {
-                let _ = std::fs::rename(&p, blob_path(files, &hash));
-                continue;
-            }
-        }
+    put_back(files, grace);
+    for (_, p) in entries(&files.join(TMP)) {
         if older(&p, STALE) {
             let _ = std::fs::remove_file(&p);
         }

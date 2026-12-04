@@ -383,3 +383,31 @@ async fn a_move_keeps_the_whole_copy_the_target_has_over_one_as_long_from_here()
     let (status, _, body) = fetch(&app, "/b/logo.png", None).await;
     assert_eq!((status, body == new), (StatusCode::OK, true));
 }
+
+/// What a stop left, put right by the tick: bytes a sweep had taken aside and not yet put back go back on the next
+/// tick, however recent the last sweep was (the first tick is as the server starts); an archive the settings page
+/// was taking in, untouched for a day, goes with the next sweep, and one still coming stays.
+#[test]
+fn what_a_stopped_sweep_or_restore_left_is_put_right_by_the_tick() {
+    let app = pooled_app();
+    open_floor(&app);
+    let sys = app.site();
+    let files = sys.site_files();
+    let bytes = b"bytes a row names".to_vec();
+    let hash = cms_harness::site::BlobHash::of(&bytes);
+    std::fs::create_dir_all(files.join(".tmp")).unwrap();
+    let aside = files.join(".tmp").join(format!("swept-{hash}-0123456789abcdef"));
+    std::fs::write(&aside, &bytes).unwrap();
+    // A sweep just ran: the next whole one is an hour off.
+    std::fs::write(files.join(".swept"), b"").unwrap();
+    let (old, new) = (app.data_dir.join(".restore-00ff.zip"), app.data_dir.join(".restore-11ee.zip"));
+    std::fs::write(&old, b"PK").unwrap();
+    std::fs::File::options().append(true).open(&old).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 3600)).unwrap();
+    std::fs::write(&new, b"PK").unwrap();
+    cms_harness::blobs::sweep(&sys).unwrap();
+    assert_eq!(std::fs::read(cms_harness::site::blob_path(&files, &hash)).unwrap(), bytes, "put back");
+    assert!(!aside.exists());
+    std::fs::remove_file(files.join(".swept")).unwrap();
+    cms_harness::blobs::sweep(&sys).unwrap();
+    assert!(!old.exists() && new.exists(), "a day untouched goes, one still coming stays");
+}

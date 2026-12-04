@@ -82,8 +82,7 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, back_up_targ
     // The bytes its files are stored by go into the target before either writer is taken: linking or copying and
     // flushing them holds no write of either system. What is named after this goes under the writers (`copy_uploads`).
     let early = blobs_of(&from.read(), &early)?;
-    let mut put = Made(vec![]);
-    put_blobs(from, target, &early, &mut put.0).map_err(|e| format!("没有挪：{e}。两个系统都和之前一样。"))?;
+    put_blobs(from, target, &early).map_err(|e| format!("没有挪：{e}。两个系统都和之前一样。"))?;
     // Both writers, always in the order everything takes them (`App::systems`: `site` first, then by name): two
     // moves the other way round, or a move and a whole restore, never wait for each other.
     let order = |s: &crate::System| (s.name != crate::systems::SITE, s.name.clone());
@@ -118,8 +117,7 @@ fn carry_over(app: &App, from: &System, target: &System, end: &str, back_up_targ
         }
         return Err(format!("没有挪：{}。两个系统都和之前一样。", done.err().unwrap_or_default()));
     };
-    let mut copied = copied.unwrap_or_default();
-    copied.append(&mut put.0);
+    let copied = copied.unwrap_or_default();
     drop(closed);
     drop((s, t));
     // A member's file is the member's: it went with them. (An upload of the back office may be shown elsewhere
@@ -493,20 +491,6 @@ fn rebase(text: &str, old: &str, new: &str) -> String {
     out
 }
 
-/// The uploads the moved records and pages show, the moved accounts' own files, and the bytes moved site files are
-/// stored by (`site-files`), copied into the new system's folder. Returns the files made (removed again if the move
-/// fails).
-/// Files made in a system a move goes to, removed again if it does not go.
-struct Made(Vec<PathBuf>);
-
-impl Drop for Made {
-    fn drop(&mut self) {
-        for f in &self.0 {
-            let _ = std::fs::remove_file(f);
-        }
-    }
-}
-
 /// The bytes the site files that go are stored by, in any of their versions too: what names them (`blobs::namers`).
 fn blobs_of(s: &Connection, plan: &Plan) -> Result<BTreeMap<crate::site::BlobHash, u64>, String> {
     let mut fargs = vec![];
@@ -514,17 +498,17 @@ fn blobs_of(s: &Connection, plan: &Plan) -> Result<BTreeMap<crate::site::BlobHas
     Ok(crate::blobs::namers(s)?.into_iter().filter(|n| moved.contains(&n.path)).map(|n| (n.blob.blob, n.blob.size)).collect())
 }
 
-/// Puts `blobs` of system `from` into `target`, each a new name there (`blobs::adopt`), and says in `made` which
-/// were not there before.
+/// Puts `blobs` of system `from` into `target`, each a new name there (`blobs::adopt`). A move that then fails
+/// leaves them to the target's sweep, which takes them a month on if no row names them: removed at once by name,
+/// one a wrap in the target stored meanwhile would go from under the rows that name it.
 ///
 /// Linked where the two folders are on one disk, copied where not: the bytes never change under their name. Put
 /// as a new name even where the target has them already, so its sweep leaves them until its rows name them, and
 /// flushed to the disk before they get their name and before those rows are written. Bytes that are not there
 /// whole (missing, or not the length their row says) are not taken as theirs: the file is as broken there as it
 /// was here.
-fn put_blobs(from: &System, target: &System, blobs: &BTreeMap<crate::site::BlobHash, u64>, made: &mut Vec<PathBuf>) -> Result<(), String> {
+fn put_blobs(from: &System, target: &System, blobs: &BTreeMap<crate::site::BlobHash, u64>) -> Result<(), String> {
     let mut adopted = vec![];
-    let mut new = vec![];
     for (hash, size) in blobs {
         if std::fs::metadata(crate::site::blob_path(&from.site_files(), hash)).map(|m| m.len()).ok() != Some(*size) {
             continue;
@@ -537,15 +521,16 @@ fn put_blobs(from: &System, target: &System, blobs: &BTreeMap<crate::site::BlobH
                 std::fs::File::options().append(true).open(&there).and_then(|f| f.set_modified(std::time::SystemTime::now())).map_err(|e| format!("站点文件的内容 {hash} 没能留下：{e}"))?;
                 continue;
             }
-            Some(_) => {}
-            None => new.push(there),
+            _ => {}
         }
         adopted.push(crate::blobs::adopt(&from.site_files(), &target.site_files(), hash).map_err(|e| format!("复制站点文件的内容 {hash} 失败：{e}"))?);
     }
-    made.extend(new);
     crate::blobs::place(&target.site_files(), adopted).map(drop)
 }
 
+/// The uploads the moved records and pages show and the moved accounts' own files, copied into the new system's
+/// folder, and the bytes moved site files are stored by (`site-files`, `put_blobs`) that were not put in before.
+/// Returns the uploads made (removed again if the move fails).
 fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan, put: &BTreeMap<crate::site::BlobHash, u64>) -> Result<Vec<PathBuf>, String> {
     let mut args = vec![];
     let coll = within(&plan.collections, &mut args);
@@ -596,7 +581,7 @@ fn copy_uploads(from: &System, target: &System, s: &Connection, plan: &Plan, put
         }
         made.push(dst);
     }
-    if let Err(e) = put_blobs(from, target, &blobs, &mut made) {
+    if let Err(e) = put_blobs(from, target, &blobs) {
         for f in &made {
             let _ = std::fs::remove_file(f);
         }
