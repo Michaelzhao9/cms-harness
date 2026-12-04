@@ -2,14 +2,14 @@
 
 这个系统的后端是一些 JavaScript 函数文件。在 harness 里，它们跑在内嵌的 QuickJS 引擎上，harness 给它们提供一组全局对象（`db`、`sql`、`members`、`signal`、`reply`……）和一套规矩（一次运行一个事务、时限、各种上限）。要在别的运行环境里跑这些文件（Node、Deno、你自己写的服务），那个环境就要照本文提供**同样的名字、参数、返回值、出错方式和规矩**，函数文件才能不改一行地跑起来。
 
-本文用文件原来在站点里的路径称呼它们：`_server/_fn/…` 是系统后端的函数（由路由调用），`<端>/_fn/…`、`_fn/…` 是端和网站自己的函数。拿出来以后它们在 `back-end/` 里：`_server/_fn/a.js` 和网站自己的 `_fn/a.js` 都是 `back-end/_fn/a.js`，`<端>/_fn/a.js` 是 `back-end/<端>/_fn/a.js`。后端文件夹 `_server/` 里的说明文件也在 `back-end/` 里：`_server/routes.json` 是 `back-end/routes.json`，`_server/server.json` 是 `back-end/server.json`，`_server/migrations/` 是 `back-end/migrations/`。文中的数字都是 harness 拿出来时的设定。
+本文用文件原来在站点里的路径称呼它们：`_server/_fn/…` 是系统后端的函数（由路由调用），`<端>/_fn/…`、`_fn/…` 是端和网站自己的函数。拿出来以后它们在 `back-end/` 里，路径不变：`_server/_fn/a.js` 是 `back-end/_server/_fn/a.js`，`_fn/a.js` 是 `back-end/_fn/a.js`，`<端>/_fn/a.js` 是 `back-end/<端>/_fn/a.js`；后端文件夹里的说明文件也一样（`back-end/_server/routes.json`、`back-end/_server/server.json`、`back-end/_server/migrations/`）。所以函数之间的 `import` 照原来的相对路径就能找到。文中的数字都是 harness 拿出来时的设定。
 
 几个词：
 
 - **系统**：拿出来的整个东西。
 - **端**：系统里的一个前端，站点里的一个顶层文件夹，有自己的门（谁能进）和自己用的账号。见 `INTERFACE.md`。
 - **集合**：harness 管的内容数据，在 `data/collections/`。函数用 `db.*` 读写。
-- **系统自己的数据表**：系统自己的数据库（`data/app.db`，或原来服务器环境变量指定的数据库），表的结构在 `back-end/migrations/`。函数用 `sql(…)` 读写。
+- **系统自己的数据表**：系统自己的数据库（`data/app.db`，或原来服务器环境变量指定的数据库），表的结构在 `back-end/_server/migrations/`。函数用 `sql(…)` 读写。
 - **会员**：系统的账号，在 `data/people.json`。函数用 `members.*` 管。
 - **一次运行**：为一个请求（或一次定时任务、一条 WebSocket 消息……）把一个函数从头跑一遍。
 
@@ -288,7 +288,7 @@
   - 其他情况：发 `body` 的 JSON，没设 `Content-Type` 时补上 `application/json; charset=utf-8`。
   - 值不是字符串的，用它的 JSON 文字。`Set-Cookie` 可以是字符串数组，一项一个 cookie。
   - 函数设的头盖过默认的（包括 `Cache-Control`）。
-  - **不能设**：`content-length`、`transfer-encoding`、`connection`、`keep-alive`、`upgrade`、`te`、`trailer`、`proxy-connection`。头的名字只能用 HTTP token 字符；值里不能有控制字符（制表符可以）。`Set-Cookie` 要写成 `名字=值; 属性…`，名字不能是 harness 自己的（`hc_`、`hc-` 开头，带 `__Host-`、`__Secure-` 前缀的也算）。犯了任何一条：这次运行失败（500），写下的都撤回。
+  - **不能设**：`content-length`、`transfer-encoding`、`connection`、`keep-alive`、`upgrade`、`te`、`trailer`、`proxy-connection`。头的名字只能用 HTTP token 字符；值里不能有控制字符（制表符可以）。值里不是 ASCII 的字（比如 `Content-Disposition: attachment; filename="订单.csv"`）照它的 UTF-8 字节原样发出去。`Set-Cookie` 要写成 `名字=值; 属性…`，名字不能是 harness 自己的（`hc_`、`hc-` 开头，带 `__Host-`、`__Secure-` 前缀的也算）。犯了任何一条：这次运行失败（500），写下的都撤回。
 
 ```js
 return reply(302, null, { headers: { Location: "/thanks" } });

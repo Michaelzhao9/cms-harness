@@ -26,7 +26,7 @@ async fn a_system_on_the_new_path_carries_its_front_end_its_data_and_its_interfa
     let index = std::fs::read_to_string(dir.join("site/index.html")).unwrap();
     assert!(index.contains("店") && !index.contains("/_hc/"), "the page as served, without the shield's trap link: {index}");
     assert!(interface.contains("### `GET /api/products`") && interface.contains("交给函数 `products`"), "what the page calls, with what answered it: {interface}");
-    assert!(interface.contains("`GET /api/stats`：交给函数 `stats`（代码在 `back-end/_fn/stats.js`）"), "a route no page calls is listed too: {interface}");
+    assert!(interface.contains("`GET /api/stats`：交给函数 `stats`（代码在 `back-end/_server/_fn/stats.js`）"), "a route no page calls is listed too: {interface}");
     assert!(interface.contains("全部产品"), "what was written about the interface goes along");
     let data = rusqlite_count(&dir.join("data/app.db"));
     assert_eq!(data, 1, "the rows its back end wrote go with it");
@@ -34,10 +34,10 @@ async fn a_system_on_the_new_path_carries_its_front_end_its_data_and_its_interfa
     assert_eq!(tables, ["products"], "its own tables and nothing of the harness's bookkeeping");
     // Its functions' code goes with it, as it is (the owner, 2026-12-03: "带走没问题"); nothing of the harness: no
     // ledger, no keys.
-    assert!(read(&dir, "back-end/_fn/products.js").contains("sql.run(\"INSERT INTO products(name) VALUES ('鼓')\")"));
-    assert!(read(&dir, "back-end/_fn/stats.js").contains("n: 1"));
+    assert!(read(&dir, "back-end/_server/_fn/products.js").contains("sql.run(\"INSERT INTO products(name) VALUES ('鼓')\")"));
+    assert!(read(&dir, "back-end/_server/_fn/stats.js").contains("n: 1"));
     let all: Vec<String> = walk(&dir);
-    assert!(all.iter().all(|p| !p.contains("_server") && !p.contains("ledger") && !p.contains("secret") && !p.ends_with("harness.db")), "{all:?}");
+    assert!(all.iter().all(|p| (!p.contains("_server") || p.contains("/back-end/_server/")) && !p.contains("ledger") && !p.contains("secret") && !p.ends_with("harness.db")), "{all:?}");
     // A folder that is not empty is refused.
     assert!(cms_harness::export::take_out(&app, &app.site(), &dir).await.is_err());
     let _ = std::fs::remove_dir_all(&dir);
@@ -294,9 +294,9 @@ async fn the_shape_of_the_system_goes_out_readable_and_its_secrets_stay() {
     assert_eq!(system["secrets"], json!(["token"]));
     let views: Value = serde_json::from_str(&read(&dir, "data/views.json")).unwrap();
     assert_eq!(views["order_log"]["collection"], "orders");
-    assert_eq!(read(&dir, "back-end/routes.json"), routes);
-    assert_eq!(read(&dir, "back-end/forms.json"), forms);
-    assert!(read(&dir, "back-end/migrations/001-p.sql").contains("CREATE TABLE products"));
+    assert_eq!(read(&dir, "back-end/_server/routes.json"), routes);
+    assert_eq!(read(&dir, "back-end/_server/forms.json"), forms);
+    assert!(read(&dir, "back-end/_server/migrations/001-p.sql").contains("CREATE TABLE products"));
 
     let all = walk(&dir);
     let text: String = all.iter().filter(|p| !p.ends_with(".db")).map(|p| std::fs::read_to_string(p).unwrap_or_default()).collect();
@@ -304,9 +304,8 @@ async fn the_shape_of_the_system_goes_out_readable_and_its_secrets_stay() {
         assert!(!text.contains(kept), "{kept} stays behind");
     }
     // The functions go, as they are: what a timer and a route name is there.
-    assert!(read(&dir, "back-end/_fn/products.js").contains("sql('SELECT"));
+    assert!(read(&dir, "back-end/_server/_fn/products.js").contains("sql('SELECT"));
     assert!(read(&dir, "back-end/_fn/_jobs/tick.js").contains("tick-code"));
-    assert!(all.iter().all(|p| !p.contains("_server")), "{all:?}");
     // Every file outside the front end is explained by the README, by its name.
     let readme = read(&dir, "README.md");
     for p in &all {
@@ -314,7 +313,7 @@ async fn the_shape_of_the_system_goes_out_readable_and_its_secrets_stay() {
         let named = match rel.split('/').collect::<Vec<_>>().as_slice() {
             ["site", ..] => "site/".to_string(),
             ["data", "collections", ..] => "data/collections/".into(),
-            ["back-end", "migrations", ..] => "back-end/migrations/".into(),
+            ["back-end", "_server", "migrations", ..] => "back-end/_server/migrations/".into(),
             ["templates", ..] => "templates/".into(),
             _ => rel.to_string(),
         };
@@ -425,6 +424,10 @@ async fn a_take_out_is_its_owner_s_alone() {
     cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
     let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
     assert_eq!(mode & 0o077, 0, "password hashes are in it: nobody else on the machine opens it ({mode:o})");
+    for p in walk(&dir.join("data")).iter().chain(&[dir.join("data").to_string_lossy().into_owned()]) {
+        let mode = std::fs::metadata(p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{p} ({mode:o}): moved out of the folder, it is still the owner's alone");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -524,7 +527,7 @@ async fn what_the_server_ran_on_its_own_is_said() {
     ok(&app, &b, "write_site_file", json!({ "path": "_server/routes.json", "content": r#"[{"path":"/api/live","stream":"news"}]"#, "note": "t" }));
     ok(&app, &b, "write_site_file", json!({ "path": "_server/interface.md", "content": "- GET /api/live：新闻\n", "note": "t" }));
     publish_all(&app);
-    app.site().conn().execute_batch("INSERT INTO fn_waits(key, sealed, set_by) VALUES ('poll-orders', 'SEALED-WAIT', '_fn/poll')").unwrap();
+    app.site().conn().execute_batch("INSERT INTO fn_waits(key, sealed, set_by, last_at, last_error) VALUES ('poll-orders', 'SEALED-WAIT', '_fn/poll', '2026-12-01 08:00:00', 'password authentication failed for user shop')").unwrap();
     let dir = out("server-ran");
     cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
     let interface = read(&dir, "INTERFACE.md");
@@ -533,6 +536,7 @@ async fn what_the_server_ran_on_its_own_is_said() {
     assert_eq!((system["waits"][0]["key"].as_str(), system["waits"][0]["set_by"].as_str()), (Some("poll-orders"), Some("_fn/poll")), "{system}");
     assert!(system.get("routines").is_none(), "a system without routines has no routines key, not a null one: {system}");
     assert!(!walk(&dir).iter().any(|p| std::fs::read_to_string(p).unwrap_or_default().contains("SEALED-WAIT")));
+    assert!(!read(&dir, "system.json").contains("password authentication failed"), "a wait's error is the function's own text, never shown to visitors");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -640,20 +644,57 @@ fn what_the_documents_say_is_still_what_the_code_does() {
     assert!(stale.is_empty(), "{}", stale.join("\n"));
 }
 
-/// One exchange with a server on this machine: its status and its body. HTTP/1.0, so the answer ends with the
-/// connection and comes in one piece.
-fn exchange(port: u16, method: &str, path: &str, body: &str) -> (u16, String) {
-    use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    write!(s, "{method} {path} HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-    let mut out = String::new();
-    s.read_to_string(&mut out).unwrap();
-    let (head, rest) = out.split_once("\r\n\r\n").unwrap();
-    (head.split(' ').nth(1).unwrap().parse().unwrap(), rest.to_string())
+/// An answer: its status, its headers (names in lower case, values as the bytes sent) and its body.
+type Answer = (u16, Vec<(String, Vec<u8>)>, Vec<u8>);
+
+fn header<'a>(a: &'a Answer, name: &str) -> Option<&'a [u8]> {
+    a.1.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_slice())
 }
 
-/// `standalone/server.mjs` started on a free port of the take-out at `dir`, killed when dropped.
-struct Standalone(std::process::Child, u16);
+/// One exchange with a server on this machine. HTTP/1.0, so the answer ends with the connection and comes in one piece.
+fn exchange_raw(port: u16, method: &str, path: &str, body: &[u8]) -> Answer {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(s, "{method} {path} HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+    s.write_all(body).unwrap();
+    let mut out = vec![];
+    s.read_to_end(&mut out).unwrap();
+    let at = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or_else(|| panic!("{method} {path}: {}", String::from_utf8_lossy(&out)));
+    let mut lines = out[..at].split(|b| *b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+    let status = String::from_utf8_lossy(lines.next().unwrap()).split(' ').nth(1).unwrap().parse().unwrap();
+    let headers = lines
+        .filter_map(|l| {
+            let colon = l.iter().position(|b| *b == b':')?;
+            Some((String::from_utf8_lossy(&l[..colon]).to_ascii_lowercase(), l[colon + 1..].trim_ascii().to_vec()))
+        })
+        .collect();
+    (status, headers, out[at + 4..].to_vec())
+}
+
+/// `exchange_raw` with its body as text.
+fn exchange(port: u16, method: &str, path: &str, body: &str) -> (u16, String) {
+    let (status, _, body) = exchange_raw(port, method, path, body.as_bytes());
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// The same asked of the harness.
+async fn in_harness(app: &cms_harness::Shared, method: &str, path: &str, body: &str) -> Answer {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let req = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
+    let resp = cms_harness::api::router(app.clone()).oneshot(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let headers = resp.headers().iter().map(|(n, v)| (n.as_str().to_string(), v.as_bytes().to_vec())).collect();
+    (status, headers, resp.into_body().collect().await.unwrap().to_bytes().to_vec())
+}
+
+/// `standalone/server.mjs` started on free ports of the take-out at `dir`, killed when dropped: the site's port, and
+/// each wrapped 端's own.
+struct Standalone {
+    child: std::process::Child,
+    port: u16,
+    ends: Vec<(String, u16)>,
+}
 
 impl Standalone {
     fn start(dir: &std::path::Path) -> Standalone {
@@ -665,27 +706,52 @@ impl Standalone {
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let mut line = String::new();
-        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-        let port = line.trim().rsplit(':').next().unwrap().parse().unwrap_or_else(|_| panic!("server.mjs did not start: {line:?}"));
-        Standalone(child, port)
+        let mut said = std::io::BufReader::new(child.stdout.take().unwrap());
+        let port_of = |line: &str| line.trim().rsplit(':').next().unwrap().parse::<u16>().unwrap_or_else(|_| panic!("server.mjs did not start: {line:?}"));
+        let mut ends = vec![];
+        loop {
+            let mut line = String::new();
+            said.read_line(&mut line).unwrap();
+            match line.split_once(": http://") {
+                Some((end, _)) => ends.push((end.to_string(), port_of(&line))),
+                None => return Standalone { child, port: port_of(&line), ends },
+            }
+        }
     }
 }
 
 impl Drop for Standalone {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
+}
+
+/// Whether `node` 22.13 or later is on this machine (`node:sqlite` without a flag); says so when not.
+fn has_node(test: &str) -> bool {
+    let node = std::process::Command::new("node").arg("--version").output().ok().filter(|o| o.status.success());
+    let version: Vec<u32> = node.map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_start_matches('v').split('.').filter_map(|n| n.parse().ok()).collect()).unwrap_or_default();
+    let here = version.len() >= 2 && (version[0], version[1]) >= (22, 13);
+    if !here {
+        eprintln!("SKIPPED {test}: no `node` 22.13 or later on this machine ({version:?}), so standalone/server.mjs was not tried.");
+    }
+    here
+}
+
+fn zip_of(entries: &[(&str, &[u8])]) -> String {
+    use base64::Engine;
+    use std::io::Write;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, data) in entries {
+        w.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(data).unwrap();
+    }
+    base64::engine::general_purpose::STANDARD.encode(w.finish().unwrap().into_inner())
 }
 
 #[tokio::test]
 async fn the_standalone_back_end_answers_what_the_harness_answered() {
-    // `node:sqlite` without a flag: Node 22.13 or later.
-    let node = std::process::Command::new("node").arg("--version").output().ok().filter(|o| o.status.success());
-    let version: Vec<u32> = node.map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_start_matches('v').split('.').filter_map(|n| n.parse().ok()).collect()).unwrap_or_default();
-    if version.len() < 2 || (version[0], version[1]) < (22, 13) {
-        eprintln!("SKIPPED the_standalone_back_end_answers_what_the_harness_answered: no `node` 22.13 or later on this machine ({version:?}), so standalone/server.mjs was not tried.");
+    if !has_node("the_standalone_back_end_answers_what_the_harness_answered") {
         return;
     }
     let app = app();
@@ -730,14 +796,14 @@ async fn the_standalone_back_end_answers_what_the_harness_answered() {
     }
     let server = Standalone::start(&dir);
     for ((method, path, body), (status, answer)) in asks.iter().zip(&harness) {
-        let (s, text) = exchange(server.1, method, path, body);
+        let (s, text) = exchange(server.port, method, path, body);
         let got: Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("{method} {path}: {s} {text}"));
         assert_eq!((s, &got), (*status, answer), "{method} {path}");
     }
     assert_eq!(harness[0].1["orders"], json!([["鼓", 2, 0], ["鼓", 3, 0]]), "{:?}", harness[0]);
     assert_eq!(harness[3].1["stock"].as_array().unwrap().len(), 2, "what failed was undone in both: {:?}", harness[3]);
     assert_eq!(harness[3].1["path"], "/_server/_fn/stock", "called through a route, req.path is the function's address");
-    let (s, page) = exchange(server.1, "GET", "/", "");
+    let (s, page) = exchange(server.port, "GET", "/", "");
     assert!(s == 200 && page.contains("店") && page.contains("/api/order"), "the page that calls it is served: {s} {page}");
     drop(server);
     let _ = std::fs::remove_dir_all(dir);
@@ -839,4 +905,315 @@ fn walk(dir: &std::path::Path) -> Vec<String> {
         if p.is_dir() { out.extend(walk(&p)); } else { out.push(p.to_string_lossy().into_owned()); }
     }
     out
+}
+
+/// The review's scenarios, asked of the harness and then of `standalone/server.mjs` on the same take-out: an address
+/// the harness refuses is refused by Node, and what both answer has the same status, type and body.
+#[tokio::test]
+async fn the_standalone_back_end_answers_only_what_the_harness_answered_and_in_the_same_shape() {
+    if !has_node("the_standalone_back_end_answers_only_what_the_harness_answered_and_in_the_same_shape") {
+        return;
+    }
+    let app = app();
+    let b = builder();
+    let fields = json!([{ "name": "item", "title": "货", "type": "text", "required": true, "index": true }, { "name": "note", "title": "备注", "type": "text" }, { "name": "qty", "title": "数量", "type": "number" }]);
+    ok(&app, &b, "create_collection", json!({ "name": "orders", "title": "订单", "public_read": true, "fields": fields, "note": "t" }));
+    ok(&app, &b, "create_collection", json!({ "name": "shop", "title": "店", "single": true, "public_read": true, "fields": [{ "name": "name", "title": "名字", "type": "text" }], "note": "t" }));
+    let files = [
+        ("index.html", "<h1>店</h1>"),
+        ("_server/routes.json", r#"[{"method":"POST","path":"/api/pay","fn":"pay"},{"method":"GET","path":"/api/a","fn":"a"}]"#),
+        ("_server/_fn/pay.js", "export default () => { db.create('orders', { item: 'pay' }); return { paid: true }; }"),
+        ("_server/interface.md", "- POST /api/pay：付款\n- GET /api/a：二\n"),
+        ("_server/_fn/_shared.js", "export const three = () => 3;"),
+        ("_fn/_lib.js", "export const two = () => 2;"),
+        ("_server/_fn/a.js", "import { two } from '../../_fn/_lib.js';\nexport default () => ({ two: two() });"),
+        ("office/_fn/b.js", "import { three } from '../../_server/_fn/_shared.js';\nexport default () => ({ three: three() });"),
+        ("_fn/_jobs/tick.js", "export default () => { db.create('orders', { item: 'tick' }); return 'ticked'; }"),
+        ("_fn/str.js", "export default () => 'pong'"),
+        ("_fn/hello.js", "export default () => reply(200, 'hello')"),
+        ("_fn/gone.js", "export default () => reply(404)"),
+        ("_fn/odd.js", "export default () => reply(99, { a: 1 })"),
+        ("_fn/csv.js", "export default () => { db.create('orders', { item: 'csv' }); return reply(200, 'a,b\\n', { headers: { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename=\"订单.csv\"' } }); }"),
+        ("_fn/bad.js", "export default () => { db.create('orders', { item: 'bad' }); return reply(200, 'x', { headers: { 'X-Note': 'a\\nb' } }); }"),
+        ("_fn/one.js", "export default () => db.get('orders', db.query('orders', { filter: { item: '空' } }).items[0].id)"),
+        ("_fn/all.js", "export default () => db.query('orders', { sort: 'id', limit: 100 }).items.map((o) => [o.id, o.item, o.note, o.qty])"),
+        ("_fn/cycle.js", "export default () => { const a = db.create('orders', { item: 'x' }); db.delete('orders', a); return [a, db.create('orders', { item: 'y' })]; }"),
+        ("_fn/make.js", "export default (req) => db.create(req.body.c, req.body.data)"),
+    ];
+    for (path, content) in files {
+        ok(&app, &b, "write_site_file", json!({ "path": path, "content": content, "note": "t" }));
+    }
+    ok(&app, &b, "create_record", json!({ "collection": "orders", "data": { "item": "大", "qty": 9007199254740993u64 }, "note": "t" }));
+    ok(&app, &b, "create_record", json!({ "collection": "orders", "data": { "item": "空" }, "note": "t" }));
+    ok(&app, &b, "create_record", json!({ "collection": "shop", "data": { "name": "店" }, "note": "t" }));
+    publish_all(&app);
+    // A visitor's SVG, kept by a function: the harness only ever sends it as a download.
+    let svg = cms_harness::media::store_file(&app.site(), "a.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>").unwrap();
+    let dir = out("same-shape");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+
+    // (method, address, body, whether the whole answer is compared: else only its status, as for a refusal)
+    let asks: Vec<(&str, String, &str, bool)> = vec![
+        ("GET", "/_fn/pay".into(), "", false),
+        ("POST", "/_fn/pay".into(), "{}", false),
+        ("GET", "/_fn/_jobs/tick".into(), "", false),
+        ("GET", "/_fn/_lib".into(), "", false),
+        ("GET", "/_server/_fn/pay".into(), "", false),
+        ("GET", "/_server/routes.json".into(), "", false),
+        ("GET", "/a%zz".into(), "", false),
+        ("GET", "/_fn/str%zz".into(), "", false),
+        ("GET", "/api/a".into(), "", true),
+        ("GET", "/office/_fn/b".into(), "", true),
+        ("GET", "/_fn/str".into(), "", true),
+        ("GET", "/_fn/hello".into(), "", true),
+        ("GET", "/_fn/gone".into(), "", true),
+        ("GET", "/_fn/odd".into(), "", true),
+        ("GET", "/_fn/csv".into(), "", true),
+        ("GET", "/_fn/bad".into(), "", true),
+        ("GET", "/_fn/one".into(), "", true),
+        ("GET", "/_fn/cycle".into(), "", true),
+        ("POST", "/_fn/make".into(), r#"{"c":"shop","data":{"name":"二"}}"#, true),
+        ("POST", "/api/pay".into(), "{}", true),
+        ("GET", svg.clone(), "", true),
+        ("GET", "/_fn/all".into(), "", true),
+    ];
+    let mut harness = vec![];
+    for (method, path, body, _) in &asks {
+        harness.push(in_harness(&app, method, path, body).await);
+    }
+    let said = |a: &Answer| format!("{} {:?} {}", a.0, a.1.iter().map(|(k, v)| format!("{k}: {}", String::from_utf8_lossy(v))).collect::<Vec<_>>(), String::from_utf8_lossy(&a.2));
+    let at = |path: &str| harness[asks.iter().position(|a| a.1 == path).unwrap()].clone();
+    // What the harness did, so the comparison is of these scenarios.
+    for refused in ["/_fn/pay", "/_fn/_jobs/tick", "/_fn/_lib", "/_server/_fn/pay"] {
+        assert_eq!(at(refused).0, 404, "{refused}: {}", said(&at(refused)));
+    }
+    assert_eq!(serde_json::from_slice::<Value>(&at("/api/a").2).unwrap(), json!({ "two": 2 }));
+    assert_eq!(serde_json::from_slice::<Value>(&at("/office/_fn/b").2).unwrap(), json!({ "three": 3 }));
+    assert_eq!(header(&at("/_fn/csv"), "content-disposition"), Some("attachment; filename=\"订单.csv\"".as_bytes()));
+    assert_eq!(at("/_fn/bad").0, 500, "{}", said(&at("/_fn/bad")));
+    assert_eq!(header(&at(&svg), "content-disposition"), Some(&b"attachment"[..]), "{}", said(&at(&svg)));
+    let items: Value = serde_json::from_slice(&at("/_fn/all").2).unwrap();
+    let names: Vec<&str> = items.as_array().unwrap().iter().filter_map(|i| i[1].as_str()).collect();
+    assert_eq!(names, ["大", "空", "csv", "y", "pay"], "nothing refused ran, what failed was undone: {items}");
+
+    let server = Standalone::start(&dir);
+    for ((method, path, body, whole), h) in asks.iter().zip(&harness) {
+        let n = exchange_raw(server.port, method, path, body.as_bytes());
+        let both = format!("{method} {path}\n  harness: {}\n  node:    {}", said(h), said(&n));
+        assert_eq!(n.0, h.0, "{both}");
+        if !whole {
+            continue;
+        }
+        for name in ["content-type", "content-disposition", "x-content-type-options"] {
+            assert_eq!(header(&n, name), header(h, name), "{name} of {both}");
+        }
+        match header(h, "content-type").is_some_and(|t| t.windows(4).any(|w| w == b"json")) {
+            true => assert_eq!(serde_json::from_slice::<Value>(&n.2).ok(), serde_json::from_slice::<Value>(&h.2).ok(), "{both}"),
+            false => assert_eq!(n.2, h.2, "{both}"),
+        }
+    }
+    drop(server);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_front_end_wrapped_into_an_end_loads_from_the_take_out_at_the_root_of_its_own_address() {
+    if !has_node("a_front_end_wrapped_into_an_end_loads_from_the_take_out_at_the_root_of_its_own_address") {
+        return;
+    }
+    let app = app();
+    let page: &[u8] = b"<!doctype html><script type=\"module\" src=\"/assets/app.js\"></script><h1>shop</h1>";
+    let script: &[u8] = b"document.title = 'shop';";
+    ok(&app, &builder(), "wrap_project", json!({ "end": "shop", "title": "店", "zip_base64": zip_of(&[("index.html", page), ("assets/app.js", script)]), "note": "t" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<a href=\"/shop/\">店</a>", "note": "t" }));
+    publish_all(&app);
+    let dir = out("wrapped-end");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    assert_eq!(std::fs::read(dir.join("site/shop/index.html")).unwrap(), page, "its files go out byte for byte");
+    let readme = read(&dir, "README.md");
+    assert!(readme.contains("root /") && readme.contains("site/shop;"), "the README's lines for a static host put it at the root of its own address: {readme}");
+
+    let server = Standalone::start(&dir);
+    let shop = server.ends.iter().find(|(n, _)| n == "shop").unwrap_or_else(|| panic!("{:?}", server.ends)).1;
+    let (s, text) = exchange(shop, "GET", "/", "");
+    assert!(s == 200 && text.contains("src=\"/assets/app.js\""), "{s} {text}");
+    let (s, js) = exchange(shop, "GET", "/assets/app.js", "");
+    assert_eq!((s, js.as_bytes()), (200, script));
+    let moved = exchange_raw(server.port, "GET", "/shop/assets/app.js", b"");
+    assert_eq!((moved.0, header(&moved, "location")), (302, Some(format!("http://localhost:{shop}/assets/app.js").as_bytes())), "on the site's own address, it says where it is");
+    drop(server);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn one_request_cannot_stop_the_standalone_back_end() {
+    if !has_node("one_request_cannot_stop_the_standalone_back_end") {
+        return;
+    }
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "create_collection", json!({ "name": "orders", "title": "订单", "public_read": true, "fields": [{ "name": "item", "title": "货", "type": "text" }], "note": "t" }));
+    let files = [
+        ("index.html", "<h1>店</h1>"),
+        ("_server/server.json", r#"{"max_body_mb": 1, "run": {"time_ms": 800}}"#),
+        ("_fn/hang.js", "export default () => { db.create('orders', { item: 'hang' }); return new Promise(() => {}); }"),
+        ("_fn/late.js", "export default async () => { await new Promise((r) => setTimeout(r, 1500)); db.create('orders', { item: 'late' }); return 'late'; }"),
+        ("_fn/loose.js", "export default () => { Promise.reject(new Error('没人等')); return 'ok'; }"),
+        ("_fn/count.js", "export default () => db.query('orders', { limit: 100 }).items.map((o) => o.item)"),
+    ];
+    for (path, content) in files {
+        ok(&app, &b, "write_site_file", json!({ "path": path, "content": content, "note": "t" }));
+    }
+    publish_all(&app);
+    let dir = out("guards");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    let server = Standalone::start(&dir);
+    let started = std::time::Instant::now();
+    assert_eq!(exchange(server.port, "GET", "/_fn/hang", "").0, 500, "a run that never ends is stopped at its time limit");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    assert_eq!(exchange(server.port, "GET", "/", "").0, 200, "and what comes after it is answered");
+    assert_eq!(exchange(server.port, "GET", "/_fn/late", "").0, 500);
+    assert_eq!(exchange(server.port, "GET", "/_fn/loose", ""), (200, "\"ok\"".to_string()), "a rejection nobody awaits does not end the process");
+    std::thread::sleep(std::time::Duration::from_millis(2000));
+    let (s, items) = exchange(server.port, "GET", "/_fn/count", "");
+    assert_eq!((s, serde_json::from_str::<Value>(&items).unwrap()), (200, json!([])), "what a stopped run wrote, before or after, is not kept");
+    assert_eq!(exchange_raw(server.port, "POST", "/nothing-here", &vec![b'x'; 2 << 20]).0, 413, "a body over the limit is refused before routing");
+    assert_eq!(exchange(server.port, "GET", "/", "").0, 200, "still up");
+    drop(server);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn nothing_of_a_held_back_file_is_printed_into_the_documents() {
+    use std::os::unix::fs::PermissionsExt;
+    let app = app();
+    let page: &[u8] = b"<h1>shop</h1><script>fetch('/api/orders').then((r) => r.json());</script>";
+    let server: &[u8] = b"const DB = 'postgres://shop:hunter2@db.internal/shop';\nfetch('/api/orders/sync', { method: 'POST', headers: { 'X-Key': 'sk_live_SECRETKEY' } });\n";
+    ok(&app, &builder(), "wrap_project", json!({ "end": "shop", "title": "店", "zip_base64": zip_of(&[("index.html", page), ("server.js", server)]), "note": "t" }));
+    publish_all(&app);
+    let dir = out("held-back-docs");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    assert_eq!(std::fs::read(dir.join("held-back/shop/server.js")).unwrap(), server, "it goes out, held back");
+    assert!(read(&dir, "INTERFACE.md").contains("/api/orders"), "what the page calls is still listed");
+    for p in walk(&dir).iter().filter(|p| !p.contains("/held-back/")) {
+        let text = String::from_utf8_lossy(&std::fs::read(p).unwrap()).into_owned();
+        assert!(!text.contains("hunter2") && !text.contains("SECRETKEY") && !text.contains("/api/orders/sync"), "{p}");
+    }
+    for p in ["held-back", "held-back/shop/server.js"] {
+        assert_eq!(std::fs::metadata(dir.join(p)).unwrap().permissions().mode() & 0o077, 0, "{p} is the owner's alone");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_removed_field_s_old_values_stay_behind() {
+    let app = app();
+    let b = builder();
+    let fields = json!([{ "name": "name", "title": "名字", "type": "text" }, { "name": "id_card", "title": "身份证", "type": "text" }]);
+    ok(&app, &b, "create_collection", json!({ "name": "cards", "title": "卡", "public_read": true, "fields": fields, "note": "t" }));
+    ok(&app, &b, "create_record", json!({ "collection": "cards", "data": { "name": "甲", "id_card": "110101199001011234" }, "note": "t" }));
+    publish_all(&app);
+    ok(&app, &b, "update_collection", json!({ "name": "cards", "note": "n", "remove_fields": ["id_card"], "confirm": 1 }));
+    publish_all(&app);
+    let dir = out("removed-field");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    let cards = read(&dir, "data/collections/cards.json");
+    assert!(cards.contains("甲") && !cards.contains("110101199001011234") && !cards.contains("id_card"), "{cards}");
+    assert!(read(&dir, "README.md").contains("去掉的字段"), "the README says where those values are");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_collection_whose_definition_cannot_be_read_stops_the_take_out_with_its_name() {
+    let app = app();
+    ok(&app, &builder(), "create_collection", json!({ "name": "notes", "title": "笔记", "public_read": true, "fields": [{ "name": "text", "title": "内容", "type": "text" }], "note": "t" }));
+    publish_all(&app);
+    app.site().conn().execute_batch("UPDATE collections SET published = '{\"fields\": 5}' WHERE name = 'notes'").unwrap();
+    let dir = out("unread-def");
+    let e = cms_harness::export::take_out(&app, &app.site(), &dir).await.err().expect("refused");
+    assert!(e.contains("notes"), "{e}");
+    assert!(!dir.exists());
+}
+
+#[tokio::test]
+async fn a_collection_named_sqlite_goes_out_beside_the_database_and_is_said() {
+    let app = app();
+    ok(&app, &builder(), "create_collection", json!({ "name": "sqlite_log", "title": "日志", "public_read": true, "fields": [{ "name": "msg", "title": "内容", "type": "text" }], "note": "t" }));
+    ok(&app, &builder(), "create_record", json!({ "collection": "sqlite_log", "data": { "msg": "开了" }, "note": "t" }));
+    publish_all(&app);
+    let dir = out("sqlite-name");
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    assert!(read(&dir, "data/collections/sqlite_log.json").contains("开了"));
+    assert!(read(&dir, "README.md").contains("`sqlite_log`"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_stored_path_never_writes_outside_the_take_out() {
+    let app = app();
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<h1>首页</h1>", "note": "t" }));
+    publish_all(&app);
+    let outside = out("outside-target");
+    for (i, path) in [format!("{}/_fn/x.js", outside.display()), format!("{}/page.html", outside.display())].iter().enumerate() {
+        app.site().conn().execute_batch(&format!("INSERT INTO site_files(path, published) VALUES ('{path}', '\"export default () => 1\"')")).unwrap();
+        let dir = out(&format!("absolute-{i}"));
+        let e = cms_harness::export::take_out(&app, &app.site(), &dir).await.err().unwrap_or_else(|| panic!("{path} was taken out"));
+        assert!(e.contains(path.as_str()), "{e}");
+        assert!(!outside.exists() && !dir.exists());
+        app.site().conn().execute_batch(&format!("DELETE FROM site_files WHERE path = '{path}'")).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn two_files_whose_names_differ_only_in_case_stop_the_take_out_and_are_named() {
+    let app = app();
+    for path in ["notes/Plan.txt", "notes/plan.txt"] {
+        ok(&app, &builder(), "write_site_file", json!({ "path": path, "content": path, "note": "t" }));
+    }
+    publish_all(&app);
+    let dir = out("case");
+    let e = cms_harness::export::take_out(&app, &app.site(), &dir).await.err().expect("refused: on a disk that ignores case one would overwrite the other");
+    assert!(e.contains("notes/Plan.txt") && e.contains("notes/plan.txt"), "{e}");
+}
+
+#[tokio::test]
+async fn what_a_stopped_take_out_left_is_swept_by_the_next() {
+    let app = app();
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": "<h1>首页</h1>", "note": "t" }));
+    publish_all(&app);
+    let dir = out("sweep");
+    let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+    let left = dir.with_file_name(format!(".{name}-0123456789abcdef.part"));
+    let other = dir.with_file_name(format!(".{name}-notours.part"));
+    let copy = app.data_dir.join(".take-out-0123456789abcdef.db");
+    std::fs::create_dir_all(left.join("site")).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(&copy, "a whole copy of the database").unwrap();
+    cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+    assert!(!left.exists() && !copy.exists(), "swept, by their exact names");
+    assert!(other.exists(), "what is not named so stays");
+    let _ = std::fs::remove_dir_all(other);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Uploads go out typed as `media.rs` sends them: every extension it gives an address to, and only those.
+#[test]
+fn uploads_go_out_typed_as_the_harness_sends_them() {
+    let media = source("media.rs");
+    let arms = &media[media.find("fn content_type").unwrap()..];
+    let arms = &arms[..arms.find("\n}\n").unwrap()];
+    let mut said: Vec<(String, String)> = arms
+        .lines()
+        .filter_map(|l| {
+            let (ext, kind) = l.trim().split_once(" => ")?;
+            Some((ext.strip_prefix('"')?.strip_suffix('"')?.to_string(), kind.trim_end_matches(',').trim_matches('"').to_string()))
+        })
+        .collect();
+    let downloads = &media[media.find("const DOWNLOADS").unwrap()..];
+    let downloads = &downloads[downloads.find("= [").unwrap() + 3..downloads.find("];").unwrap()];
+    said.extend(downloads.split(',').map(|e| (e.trim().trim_matches('"').to_string(), "application/octet-stream".to_string())));
+    said.sort();
+    let mut ours: Vec<(String, String)> = cms_harness::export::UPLOADS.iter().map(|(e, k)| (e.to_string(), k.to_string())).collect();
+    ours.sort();
+    assert_eq!(ours, said);
 }

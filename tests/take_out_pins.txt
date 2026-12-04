@@ -292,10 +292,17 @@ src/hooks.rs | _ => conn.execute("DELETE FROM hook_outbox WHERE id = ?1", [d.id]
 src/hooks.rs | let mut tick = tokio::time::interval(ROUND); | queue looked at every ROUND
 src/export/server.mjs | // A reference back end for a system taken out of CMS Harness. Needs Node 22.13 or later and nothing else (no npm): | README: standalone/server.mjs needs Node 22.13 or later
 src/export/server.mjs | import { DatabaseSync } from 'node:sqlite'; | README: no npm packages, Node 22.13+ (node:sqlite)
-src/export/server.mjs | (port: 8080, or $PORT) | README: open http://localhost:8080
-src/export/server.mjs | return staticFile(res, url.pathname); | README: server.mjs ignores the query (`?w=` gives the original)
+src/export/server.mjs | const PORT = Number(process.argv[2] ?? (process.env.PORT || 8080)); | README: open http://localhost:8080
+src/export/server.mjs | const HOST = process.env.HOST || '127.0.0.1'; | README: it listens on this machine alone (127.0.0.1) unless HOST says otherwise
+src/func.rs | pub const TIME: Duration = Duration::from_millis(500); | server.mjs: the harness's default time per run is 500 ms
+src/func.rs | pub const BODY: usize = 20 * 1024 * 1024; | server.mjs: the harness's default body limit is 20 MB
+src/func.rs | pub const MAX_SET_BODY: usize = 512 * 1024 * 1024; | server.mjs: max_body_mb goes up to 512
+src/web/mod.rs | put(h, header::HeaderName::from_static("permissions-policy"), HeaderValue::from_static("camera=(), microphone=(), geolocation=()")); | server.mjs DEFAULTS: the headers the harness puts on every answer
+src/export/server.mjs | : 500; | server.mjs: TIME_MS defaults to the harness's 500 ms
+src/export/server.mjs | Math.min(Number(SETTINGS.max_body_mb), 512) : 20) | server.mjs: MAX_BODY defaults to the harness's 20 MB, at most 512
+src/export/server.mjs | return staticFile(res, url.pathname, end); | README: server.mjs ignores the query (`?w=` gives the original)
 src/export/server.mjs | [rel, rel + '.html', rel + '/index.html'] | README: /<地址> is <地址>.html, /<地址>/ is <地址>/index.html, as server.mjs does
-src/export/server.mjs | const fn = asked.indexOf('_fn'); | README: server.mjs also runs /_fn/<名字> and /<端>/_fn/<名字>
+src/export/server.mjs | const file = fnFile(own.map(decode)); | README: server.mjs also runs /_fn/<名字> and /<端>/_fn/<名字>
 src/pages.rs | return Ok(self.finish((StatusCode::SEE_OTHER, [(header::LOCATION, format!("/account/login?next={next}"))]).into_response(), None)); | INTERFACE doors: pages and files answer 303 to /account/login?next=<address>
 src/pages.rs | return Ok(self.finish((StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response(), None)); | INTERFACE doors: a member the condition refuses gets 403
 src/calls.rs | crate::ends::Door::Login => return Err(said(401, "请先登录。")), | INTERFACE doors: functions behind a closed 端 answer 401 when not logged in
@@ -331,8 +338,8 @@ src/timers.rs | const DAY: i64 = 24 * 60; | system.json timers: 1440 minutes a d
 src/func.rs | rel.split('/').skip_while( | README: a module is a name, or a folder under _fn, starting with _
 src/timers.rs | let found = func::find(&conn, Mode::Live, &call.path, true); | README: timers (and waits/ai then via run_env) may call modules
 src/relay.rs | crate::timers::run_env(&s, &call, | README: waits' then runs like a timer, so it may be a module
-src/export.rs | if out.contains(&rel) { | README: back-end/_fn/ holds both route functions and the site's own _fn
-src/export.rs | write(&root.join(format!("{path}.js")), body.as_bytes())?; | README: the built script is beside its source as <name>.js
+src/export.rs | write(&under(to, &path)?, &bytes)?; | README: back-end/ keeps each function at its path in the site, so imports resolve
+src/export.rs | write(&under(root, &format!("{path}.js"))?, body.as_bytes())?; | README: the built script is beside its source as <name>.js
 src/export.rs | next.push_str(".js"); | README: only quoted addresses ending in the file name are pointed at the built script
 src/export.rs | html.insert_str(crate::canvas::sheet_at(&html), &format!("<style data-hc-canvas>{css}</style>")); | README: as-is pages carry a <style data-hc-canvas> for hand edits
 src/pages.rs | html = crate::wrap::point_home_page(&html, &hosts); | README hosts: removed from scripts written in pages

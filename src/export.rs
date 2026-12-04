@@ -92,6 +92,21 @@ impl Source<'_> {
     }
 }
 
+/// `rel`, a path as the site stores it, inside `dir`: never above it, never at a path of its own (`/etc/…`).
+fn under(dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    match Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        true => Ok(dir.join(rel)),
+        false => Err(format!("不写到输出文件夹外面：站点文件“{rel}”的路径不在网站里。")),
+    }
+}
+
+/// The paths of the live site files, in order.
+fn published(conn: &crate::db::Connection) -> Result<Vec<String>, String> {
+    conn.prepare("SELECT path FROM site_files WHERE published IS NOT NULL ORDER BY path")
+        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect::<crate::db::Result<Vec<String>>>())
+        .map_err(|e| format!("读取站点文件失败：{e}"))
+}
+
 fn write(to: &Path, bytes: &[u8]) -> Result<(), String> {
     // Every file goes inside the folder asked for: an address with a `..` in it never climbs out.
     if to.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
@@ -150,10 +165,7 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
         // Not a file of the site: the back end's folder, a function's source, a file held back (a take-out puts
         // those in a folder of their own), or one only members may open. A page's source is drawn, not served.
         let held = crate::changes::setting(&conn, crate::site::HELD_BACK, false);
-        let files: Vec<String> = conn
-            .prepare("SELECT path FROM site_files WHERE published IS NOT NULL ORDER BY path")
-            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect::<crate::db::Result<Vec<String>>>())
-            .map_err(|e| format!("读取站点文件失败：{e}"))?
+        let files: Vec<String> = published(&conn)?
             .into_iter()
             .filter(|p| !p.ends_with(".html") || wrapped(p))
             .filter(|p| answered(p) && !crate::site::is_server_path(p) && !crate::func::is_fn_path(p) && !crate::ends::closed(&ends, p))
@@ -183,7 +195,8 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
     }
     // A language on its own domain is a site of its own (`<dir>/<domain>/`): it gets the shared files too.
     let roots: Vec<PathBuf> = std::iter::once(dir.to_path_buf()).chain(domains.iter().map(|d| dir.join(d))).collect();
-    for path in files.iter().map(|p| format!("/{p}")).chain(site.then(|| "/robots.txt".to_string())) {
+    let robots = site && !files.iter().any(|p| p == "robots.txt");
+    for path in files.iter().map(|p| format!("/{p}")).chain(robots.then(|| "/robots.txt".to_string())) {
         let rel = path.trim_start_matches('/');
         let stored = if take_out && rel != "robots.txt" { stored(&sys.conn(), &sys.site_files(), rel)? } else { None };
         let body = match stored {
@@ -208,7 +221,7 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
             false => body,
         };
         for root in &roots {
-            write(&root.join(rel), &body)?;
+            write(&under(root, rel)?, &body)?;
         }
         summary.files += 1;
     }
@@ -217,7 +230,7 @@ async fn site(app: &Shared, src: &Source<'_>, sys: &crate::System, dir: &Path) -
         let body = crate::pages::transpiled(path, &String::from_utf8_lossy(&source))?;
         let body = built(&body, &names).into_owned();
         for root in &roots {
-            write(&root.join(format!("{path}.js")), body.as_bytes())?;
+            write(&under(root, &format!("{path}.js"))?, body.as_bytes())?;
         }
         summary.files += 1;
     }
@@ -395,6 +408,8 @@ pub async fn take_out(app: &Shared, sys: &crate::System, dir: &Path) -> Result<T
     }
     let name = dir.file_name().ok_or_else(|| format!("{} 不是一个文件夹的名字。", dir.display()))?.to_string_lossy().into_owned();
     let part = dir.with_file_name(format!(".{name}-{:016x}.part", rand::random::<u64>()));
+    let copy = app.data_dir.join(format!(".take-out-{:016x}.db", rand::random::<u64>()));
+    let _running = Running::new(&part, &copy, &name, &app.data_dir);
     // Account names and password hashes go in it: the owner's alone, as every copy of a database the harness makes
     // (`store::private_file`). What is made inside it is reached through it, and the rename keeps it.
     if let Some(parent) = part.parent() {
@@ -404,7 +419,6 @@ pub async fn take_out(app: &Shared, sys: &crate::System, dir: &Path) -> Result<T
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
     made.create(&part).map_err(|e| format!("建不了 {}：{e}", part.display()))?;
-    let copy = app.data_dir.join(format!(".take-out-{:016x}.db", rand::random::<u64>()));
     let done = whole(app, sys, &part, &copy).await;
     crate::backup::remove_db(&copy);
     let done = done.and_then(|t| {
@@ -420,20 +434,90 @@ pub async fn take_out(app: &Shared, sys: &crate::System, dir: &Path) -> Result<T
     done
 }
 
+/// What the take-outs running in this process write: the folder beside the one each goes into and its copy of the
+/// database. Anything else by those names was left by one stopped half-way (Ctrl-C, a kill, a panic).
+static RUNNING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+struct Running([PathBuf; 2]);
+
+impl Running {
+    /// Its own two paths kept, and what another stopped take-out left beside them swept, under one lock: one that
+    /// is starting cannot be swept.
+    fn new(part: &Path, copy: &Path, name: &str, data: &Path) -> Running {
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        running.extend([part.to_path_buf(), copy.to_path_buf()]);
+        // ponytail: only this process's take-outs are known; two harnesses on one data folder would sweep each
+        // other's, which they never share.
+        let ours = |file: &str, head: &str, tail: &str| file.strip_prefix(head).and_then(|r| r.strip_suffix(tail)).is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        let head = format!(".{name}-");
+        for e in std::fs::read_dir(part.parent().unwrap_or(Path::new("."))).into_iter().flatten().flatten() {
+            if ours(&e.file_name().to_string_lossy(), &head, ".part") && !running.contains(&e.path()) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+        for e in std::fs::read_dir(data).into_iter().flatten().flatten() {
+            if ours(&e.file_name().to_string_lossy(), ".take-out-", ".db") && !running.contains(&e.path()) {
+                crate::backup::remove_db(&e.path());
+            }
+        }
+        Running([part.to_path_buf(), copy.to_path_buf()])
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| !self.0.contains(p));
+    }
+}
+
+/// What holds accounts, records, code and the files no visitor was given stays the owner's alone, even moved out of
+/// the take-out's folder: each file 0600, each folder 0700.
+fn private(at: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = std::fs::symlink_metadata(at) else { return Ok(()) };
+        let mode = if meta.is_dir() { 0o700 } else { 0o600 };
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode)).map_err(|e| format!("改不了 {} 的权限：{e}", at.display()))?;
+        if meta.is_dir() {
+            for e in std::fs::read_dir(at).map_err(|e| format!("读不了 {}：{e}", at.display()))?.flatten() {
+                private(&e.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `take_out`, into `dir`, reading the pages off a copy of the system kept at `copy` (`live_copy`).
 async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Result<TakenOut, String> {
     // Read off the system itself, as it is: the copy has its doors open and its drafts dropped.
     let (ends, hosts, held_back, pending) = {
         let conn = sys.conn();
         let held: Vec<String> = crate::changes::setting(&conn, crate::site::HELD_BACK, false).as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect();
+        // A collection whose definition cannot be read cannot go out as its definition says: said, not dropped.
+        if let Some((name, why)) = crate::changes::unread_defs(&conn)?.into_iter().next() {
+            return Err(format!("集合“{name}”的定义读不出来（{why}），它的记录没法照定义拿出去：先在后台把它修好再拿。"));
+        }
+        // Two names that differ only in case are one file on a disk that ignores case (a Mac's, a Windows PC's):
+        // wherever the take-out is unpacked, one would overwrite the other.
+        let mut seen = std::collections::HashMap::new();
+        for p in published(&conn)? {
+            if let Some(first) = seen.insert(p.to_lowercase(), p.clone()) {
+                return Err(format!("站点文件“{first}”和“{p}”的名字只差大小写：在不分大小写的磁盘上它们是同一个文件，拿出去会互相覆盖。先把其中一个改个名字。"));
+            }
+        }
         (crate::ends::load(&conn, false), crate::appdata::hosts(&conn, true), held, crate::changes::pending(&conn)?.len())
     };
     let live = live_copy(sys, copy)?;
     let site = site(app, &Source::Copy(&live), &live, &dir.join("site")).await?;
     // Files no page reaches, which the site never handed to anyone (they often hold a password): beside `site/`,
     // never in it, so putting `site/` on a host cannot publish them.
-    for (path, bytes) in crate::site::held_back_files(&live.conn(), &live.site_files(), crate::site::Mode::Live)? {
-        write(&dir.join("held-back").join(&path), &bytes)?;
+    // Bound first: the writer the list was read with must be let go before the loop asks for it again.
+    let held_files = crate::site::held_back_files(&live.conn(), &live.site_files(), crate::site::Mode::Live)?;
+    for (path, bytes) in held_files {
+        write(&under(&dir.join("held-back"), &path)?, &bytes)?;
+        // Nothing of it goes into a document either: what reads the front end below reads the copy without it.
+        live.conn().execute("DELETE FROM site_files WHERE path = ?1", [&path]).map_err(|e| format!("准备数据库的副本失败：{e}"))?;
     }
     let templates = templates(&live.conn(), &live.site_files(), &dir.join("templates"))?;
     let data = dir.join("data");
@@ -454,11 +538,21 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     let defs = crate::changes::live_defs(&conn)?;
     let mut all = vec![];
     for (name, def) in &defs {
-        let records = records(&conn, name)?;
+        let records = records(&conn, name, def)?;
         write(&data.join("collections").join(format!("{name}.json")), &pretty(&json!({ "about": record_keys(), "definition": def, "records": records })))?;
         all.push((name.as_str(), def, records));
     }
+    // SQLite keeps every name that begins with `sqlite_` for itself: such a collection has no table there.
+    let (apart, all): (Vec<_>, Vec<_>) = all.into_iter().partition(|(name, _, _)| name.starts_with("sqlite_"));
+    let apart: Vec<String> = apart.into_iter().map(|(name, _, _)| name.to_string()).collect();
     let repeats = collections_db(&data.join("collections.db"), &all)?;
+    // The harness numbers the records of every collection as one, never giving a number twice (`records`).
+    let next: i64 = conn
+        .query_row("SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), (SELECT max(id) FROM records), 0) + 1", [], |r| r.get(0))
+        .map_err(|e| format!("读取记录的编号失败：{e}"))?;
+    crate::db::Connection::open(data.join("collections.db"))
+        .and_then(|db| db.execute_batch(&format!("CREATE TABLE _ids(next INTEGER NOT NULL); INSERT INTO _ids(next) VALUES ({next});")))
+        .map_err(|e| format!("写 data/collections.db 失败：{e}"))?;
     write(&data.join("schema.json"), &pretty(&definitions_schema()))?;
     write(&data.join("views.json"), &pretty(&views(&conn)?))?;
     let people = people(&conn)?;
@@ -472,6 +566,7 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     let names: Vec<String> = defs.iter().map(|(n, _)| n.clone()).collect();
     let routes = crate::appdata::routes(&conn, true)?.unwrap_or_default();
     let written = crate::site::file(&conn, crate::site::Mode::Live, crate::appdata::INTERFACE)?.unwrap_or_default();
+    let wrapped: Vec<String> = crate::changes::setting(&conn, crate::site::AS_IS, false).as_object().into_iter().flat_map(|o| o.keys()).filter(|k| !k.is_empty()).cloned().collect();
     drop(conn);
     let mut harness = harness_calls(&dir.join("site"), &names);
     let mut own: Vec<Call> = vec![];
@@ -502,7 +597,7 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     let (fns, harness): (Vec<Call>, Vec<Call>) = harness.into_iter().partition(|c| crate::func::is_fn_path(c.address.trim_matches('/')));
     for mut c in fns {
         let rel = c.address.trim_matches('/');
-        let code = back_end.iter().filter(|f| f.rsplit_once('.').is_some_and(|(stem, _)| rel == stem || rel.starts_with(&format!("{stem}/")))).max_by_key(|f| f.len());
+        let code = back_end.iter().filter(|f| !crate::func::is_module(f) && f.rsplit_once('.').is_some_and(|(stem, _)| rel == stem || rel.starts_with(&format!("{stem}/")))).max_by_key(|f| f.len());
         c.answer = match code {
             Some(f) => format!("这个端的函数回答它，代码在 `back-end/{f}`：原来在 harness 里跑，你的后端要在这个地址上照 `HOST-API.md` 跑它。"),
             None => "原来就没有函数接它：`back-end/` 里没有这个地址的函数。".into(),
@@ -546,7 +641,8 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
     for (file, text) in DOCS {
         write(&dir.join(file), fill(text).as_bytes())?;
     }
-    write(&dir.join("standalone").join("server.mjs"), SERVER.as_bytes())?;
+    let uploads: serde_json::Map<String, Value> = UPLOADS.iter().map(|(ext, kind)| (ext.to_string(), json!(kind))).collect();
+    write(&dir.join("standalone").join("server.mjs"), SERVER.replace("const UPLOADS = {};", &format!("const UPLOADS = {};", Value::Object(uploads))).as_bytes())?;
     let n_people = people["people"].as_array().map_or(0, Vec::len);
     let fallbacks: Vec<String> = files_in(&dir.join("site"))
         .iter()
@@ -555,18 +651,21 @@ async fn whole(app: &Shared, sys: &crate::System, dir: &Path, copy: &Path) -> Re
         .collect();
     let said = Said {
         name: &sys.name, tables, collections: defs.len(), people: n_people, member_files: count, harness: harness.len(), own: own.len(), templates, back_end: &back_end,
-        hosts: &hosts, held_back: &held_back, fallbacks: &fallbacks, repeats: &repeats, pending, site: &site,
+        hosts: &hosts, held_back: &held_back, fallbacks: &fallbacks, repeats: &repeats, apart: &apart, wrapped: &wrapped, pending, site: &site,
     };
     write(&dir.join("README.md"), readme(&said).as_bytes())?;
+    for part in ["data", "held-back", "back-end"] {
+        private(&dir.join(part))?;
+    }
     Ok(TakenOut { tables: tables.unwrap_or(0), collections: defs.len(), people: n_people, calls: own.len() + unasked.len(), harness: harness.len(), pending, site })
 }
 
 /// What route `r` of `back-end/routes.json` does, for `INTERFACE.md`: the function it runs and where that function's
 /// code is (`back`: the files under `back-end/`), or the signal it streams.
 fn route_does(r: &crate::appdata::Route, back: &[String]) -> String {
-    let code = |f: &str| match back.iter().find(|p| p.strip_prefix("_fn/").and_then(|p| p.rsplit_once('.')).is_some_and(|(stem, _)| stem == f)) {
+    let code = |f: &str| match back.iter().find(|p| p.strip_prefix("_server/_fn/").and_then(|p| p.rsplit_once('.')).is_some_and(|(stem, _)| stem == f)) {
         Some(p) => format!("函数 `{f}`（代码在 `back-end/{p}`）"),
-        None => format!("函数 `{f}`（`back-end/_fn/` 里没有它）"),
+        None => format!("函数 `{f}`（`back-end/_server/_fn/` 里没有它）"),
     };
     match (&r.stream, &r.socket) {
         (Some(s), _) => format!("事件流（SSE），推送函数里 `signal('{s}', …)` 发出的每条消息，格式见 `HOST-API.md`。"),
@@ -616,6 +715,10 @@ struct Said<'a> {
     fallbacks: &'a [String],
     /// The unique fields whose live values repeat, which `data/collections.db` indexes without `UNIQUE`.
     repeats: &'a [String],
+    /// Collections whose name SQLite keeps for itself (`sqlite_…`): in `data/collections/` alone.
+    apart: &'a [String],
+    /// The 端 that hold a front end wrapped as it came, each answered at the root of an address of its own.
+    wrapped: &'a [String],
     pending: usize,
     site: &'a Summary,
 }
@@ -635,6 +738,10 @@ fn readme(s: &Said) -> String {
         true => String::new(),
         false => format!("  - 这些字段设了 unique，线上却有重复的值，所以 `data/collections.db` 里给它们建的是普通索引，不是 UNIQUE：{}。把重复的值改掉以后，可以自己建 UNIQUE 索引。\n", s.repeats.join("、")),
     };
+    let apart = match s.apart.is_empty() {
+        true => String::new(),
+        false => format!("  - {} 的名字以 `sqlite_` 开头，SQLite 不让用这样的表名：它们只在 `data/collections/` 里，`data/collections.db` 里没有它们的表。\n", s.apart.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join("、")),
+    };
     let held = match s.held_back.is_empty() {
         true => String::new(),
         false => "- `held-back/`：放在网站里、但 harness 不给访客的文件，见下面的“没有对外提供过的文件”。\n".into(),
@@ -645,14 +752,14 @@ fn readme(s: &Said) -> String {
   - 页面是拿出来的那一刻画好的样子，按一个没有登录的访客、不带查询参数画的：之后新加的记录没有页面，列表停在那一刻；靠查询参数的（翻页、搜索结果）只有不带参数的那一页；会员看到的样子没有画。要让它们跟着数据变，用 `templates/` 里的源文件重新画（`TEMPLATES.md`）。\n\
   - 其他文件（脚本、样式、图片）和放进来时一样。网站原来要先转译再发出去的脚本（`.ts`、`.tsx`、`.jsx`）原样在那里，转译好的放在旁边，名字后面加 `.js`（`app.tsx` 旁边是 `app.tsx.js`）；页面和脚本里用引号写着、以这个文件名结尾的地址（`\"./app.tsx\"`、`'/app.tsx?v=2'`）已经改成指向转译好的，拼出来的地址没有改。\n\
   - 每个端在 `site/<端>/` 里，只有会员能进的端也在：它们是按门开着的样子拿出来的，要放在能把门的服务器后面，见 `INTERFACE.md` 的“谁能进哪个端”。\n\
-  - 原样包进来的前端（`system.json` 的 `as_is`）的文件就是放进来时的样子，在预览里手动调过样式的页面多一个 `<style data-hc-canvas>`。它里面以 `/` 开头、指向它自己文件的地址没有改：放在 `/<端>/` 下面时，原来是 harness 发它的时候替它把这些地址改到 `/<端>/` 下面；拿出来的要放在一个域名的根上，或者自己改这些地址。\n\
+  - 原样包进来的前端（`system.json` 的 `as_is`）的文件就是放进来时的样子，在预览里手动调过样式的页面多一个 `<style data-hc-canvas>`。它里面以 `/` 开头、指向它自己文件的地址没有改：放在端里的，原来是 harness 发它的时候替它把这些地址改到 `/<端>/` 下面；拿出来的要放在它自己的地址的根上，见下面的“原样包进来的端”。\n\
   - 上传的图片和文件在记录和页面里写着的地址上（`{}`）。页面里带 `?w=` 的图片地址原来由 harness 给一份不超过那个宽度的小图（`TEMPLATES.md`）；拿出来的只有原图，只看文件的服务器（`standalone/server.mjs` 也是）不管问号后面，给的是原图。\n\
 - `templates/`：页面的源文件（{templates} 个），和放进来时一样：页面、记录页（`_item.html`）、`200.html`、页面引进来的部分。写法和每个函数见 `TEMPLATES.md`。\n\
 {held}\
 {tables}\
 - `data/collections/`：这个系统的集合（{collections} 个），每个一个 JSON 文件：`definition` 是集合的定义（字段、谁能看谁能改、记录页的地址），`records` 是线上的每一条记录（`id` 是它原来的编号），`about` 说明记录里每个键的意思。\n\
-- `data/collections.db`：同样这些集合，一个普通的 SQLite 文件，`sqlite3` 和任何驱动都能读写：每个集合一张表，每个字段一列（多选的字段是 JSON 数组；设了 unique 的字段有 UNIQUE 索引，重复的值写不进去），`id` 和以 `_` 开头的列是记录本身的信息（同上面的 `about`）；`_collections` 表是每个集合的定义，`_old_slugs` 表是记录以前用过的 `_slug`。\n\
-{repeats}\
+- `data/collections.db`：同样这些集合，一个普通的 SQLite 文件，`sqlite3` 和任何驱动都能读写：每个集合一张表，每个字段一列（多选的字段是 JSON 数组；设了 unique 的字段有 UNIQUE 索引，重复的值写不进去），`id` 和以 `_` 开头的列是记录本身的信息（同上面的 `about`）；`_collections` 表是每个集合的定义，`_old_slugs` 表是记录以前用过的 `_slug`，`_ids` 表的 `next` 是下一条新记录的编号（harness 给所有集合的记录一起编号，一个编号只用一次：新加一条记录用它，再把它加一）。\n\
+{repeats}{apart}\
 - `data/schema.json`：集合定义的 JSON Schema。谁能看、谁能加、谁能改的规则的写法见 `RULES.md`；集合原来怎么查、怎么校验、怎么生成地址，见 `CONTENT-API.md`。\n\
 - `data/views.json`：后台的界面，按名字：每个界面看哪个集合（`collection`，`_members` 是人员）、显示哪些列（`columns`）、能怎么筛选和排序（`filters`、`sort`）、能做哪些操作（`actions`）。\n\
 - `data/people.json`：这个系统的人员（{people} 个账号），说明见下面。\n\
@@ -663,26 +770,26 @@ fn readme(s: &Said) -> String {
     );
     for f in s.back_end {
         let what = match f.as_str() {
-            "routes.json" => "哪个地址、哪个方法交给哪个函数（`fn`），哪些是事件流（`stream`）和 WebSocket（`socket`）。",
-            "forms.json" => "后台怎么显示这个系统自己的数据表：每张表的标题、每一列的名字和种类。",
-            "server.json" => "后端的设置：`hosts` 是前端写着的、原来由这个系统替它回答的服务器，`max_body_mb` 是函数收的请求最大多少 MB，`run` 是函数一次能跑多久（`time_ms`）、能做几次数据调用（`calls`）。",
-            _ if f.starts_with("migrations/") || crate::func::is_fn_path(f) => continue,
+            "_server/routes.json" => "哪个地址、哪个方法交给哪个函数（`fn`，在 `back-end/_server/_fn/` 里），哪些是事件流（`stream`）和 WebSocket（`socket`）。",
+            "_server/forms.json" => "后台怎么显示这个系统自己的数据表：每张表的标题、每一列的名字和种类。",
+            "_server/server.json" => "后端的设置：`hosts` 是前端写着的、原来由这个系统替它回答的服务器，`max_body_mb` 是函数收的请求最大多少 MB，`run` 是函数一次能跑多久（`time_ms`）、能做几次数据调用（`calls`）。",
+            _ if f.starts_with("_server/migrations/") || crate::func::is_fn_path(f) => continue,
             _ => "这个系统放在后端文件夹里的文件，原样。",
         };
         out += &format!("  - `back-end/{f}`：{what}\n");
     }
-    if s.back_end.iter().any(|f| f.starts_with("migrations/")) {
-        out += &format!("  - `back-end/migrations/`：建这个系统自己的数据表的 SQL（{} 的写法），按文件名的顺序执行：数据表就是执行完的样子，换别的数据库重建表时照着它。\n", crate::appdata::kind(name));
+    if s.back_end.iter().any(|f| f.starts_with("_server/migrations/")) {
+        out += &format!("  - `back-end/_server/migrations/`：建这个系统自己的数据表的 SQL（{} 的写法），按文件名的顺序执行：数据表就是执行完的样子，换别的数据库重建表时照着它。\n", crate::appdata::kind(name));
     }
     let fns: Vec<String> = s.back_end.iter().filter(|f| crate::func::is_fn_path(f)).map(|f| format!("`back-end/{f}`")).collect();
     if !fns.is_empty() {
-        out += &format!("  - 函数的代码（{} 个文件）：{}。`back-end/_fn/` 里的有两种：`routes.json` 里的地址调用的（原来在后端文件夹的 `_fn/` 里），和网站自己在 `/_fn/<名字>` 上回答的；别的 `back-end/<文件夹>/_fn/<名字>` 在 `/<文件夹>/_fn/<名字>` 上回答。名字（或者 `_fn` 下面的文件夹名）以 `_` 开头的是模块，没有地址：别的函数引进来用，定时任务、`waits` 和 `ai` 的 `then` 也可以调用它。它们用的 `db`、`sql`、`reply` 等等由运行它们的程序提供，见 `HOST-API.md`。\n", fns.len(), fns.join("、"));
+        out += &format!("  - 函数的代码（{} 个文件）：{}。路径和原来在网站里的一样，函数之间的 `import` 照原来的相对路径就能找到。`back-end/_server/_fn/` 里的只由 `routes.json` 里的地址调用，自己没有地址；`back-end/_fn/<名字>` 在 `/_fn/<名字>` 上回答，`back-end/<文件夹>/_fn/<名字>` 在 `/<文件夹>/_fn/<名字>` 上回答。名字（或者 `_fn` 下面的文件夹名）以 `_` 开头的是模块，没有地址：别的函数引进来用，定时任务、`waits` 和 `ai` 的 `then` 也可以调用它。它们用的 `db`、`sql`、`reply` 等等由运行它们的程序提供，见 `HOST-API.md`。\n", fns.len(), fns.join("、"));
     }
     out += &format!(
         "- `HOST-API.md`：函数的运行环境：每个函数能用的对象和调用、一次运行就是一个事务、各种上限，换一个程序跑这些函数要照着做到的。\n\
 - `TEMPLATES.md`、`RULES.md`、`CONTENT-API.md`：页面的写法，规则的写法，集合的接口。\n\
 - `INTERFACE.md`：前端要向后端请求的地址，谁能进哪个端，会员怎么登录，Webhook 发什么。标着“harness 服务，需要替换”的 {harness} 个原来由 harness 回答，拿出去以后要你的后端接住；另外 {own} 个是这个系统自己的后端地址。\n\
-- `standalone/server.mjs`：一个参考的后端，只要 Node 22.13 或更新，不用装任何包：`node standalone/server.mjs`，然后打开 http://localhost:8080 。它放出 `site/`，在 `back-end/routes.json` 的地址和函数自己的地址（`/_fn/<名字>`、`/<端>/_fn/<名字>`）上，用 `HOST-API.md` 的环境跑 `back-end/` 里的函数，数据用 `data/app.db` 和 `data/collections.db`。它做不到的，写在文件的开头。\n\
+- `standalone/server.mjs`：一个参考的后端，只要 Node 22.13 或更新，不用装任何包：`node standalone/server.mjs`，然后打开 http://localhost:8080 。它放出 `site/`，在 `back-end/_server/routes.json` 的地址和函数自己的地址（`/_fn/<名字>`、`/<端>/_fn/<名字>`）上，用 `HOST-API.md` 的环境跑 `back-end/` 里的函数，数据用 `data/app.db` 和 `data/collections.db`；原样包进来、放在端里的前端各在自己的端口上。它只听这台机器（127.0.0.1），每个端的门都开着，没有人登录：要让别人连上，先在前面放一个把门的服务器，再设环境变量 `HOST`。一次运行最多跑多久、请求体最大多少，照 `back-end/_server/server.json`，没写的用 harness 的默认，写在文件的开头。它和 harness 不一样的地方：multipart 的请求体不拆开（`req.files` 总是空的，`req.body` 是原文）；`req.ip` 是连上来的地址（经过代理时是代理的）；cookie 的值有引号就带着引号；`sql(…)` 里分号后面的第二条语句不执行，也不报错；别的也写在文件的开头。\n\
 - `README.md`：这个文件。\n\n\
 ## 人员\n\n`data/people.json` 里 `tags` 是这个系统可以给人的标签（角色），`people` 是每个账号，`about` 逐项说明：\n\n\
 - `id`：原来的编号，记录的 `_owner` 和 `data/member-files.json` 的 `owner` 存的就是它。\n\
@@ -698,8 +805,30 @@ fn readme(s: &Said) -> String {
         out += "找不到的地址回答 `404.html`（有这个文件的话），状态码 404。\n\n";
     } else {
         out += "有 `200.html` 的地方（单页应用，或者网站自己设了），那里面找不到文件、最后一段不带 `.` 的地址都要回答它的 `200.html`，状态码 200。nginx 这样写（找不到的文件也会拿到它）：\n\n```nginx\n";
-        for f in s.fallbacks.iter().rev() {
+        for f in s.fallbacks.iter().rev().filter(|f| !s.wrapped.iter().any(|w| f.trim_end_matches('/') == w)) {
             out += &format!("location /{f} {{ try_files $uri $uri.html $uri/index.html /{f}200.html; }}\n");
+        }
+        out += "```\n\n";
+    }
+    if s.site.uploads > 0 {
+        let inline: Vec<&str> = UPLOADS.iter().filter(|(_, kind)| *kind != crate::media::DOWNLOAD && *kind != "application/pdf").map(|(ext, _)| *ext).collect();
+        let types: Vec<String> = UPLOADS.iter().filter(|(_, kind)| *kind != crate::media::DOWNLOAD).map(|(ext, kind)| format!("{kind} {ext};")).collect();
+        out += &format!(
+            "上传的文件（`site{url}`）原来由 harness 这样发：图片、声音和视频照它们的类型；PDF 和别的文件（SVG、HTML、文字等等）只当下载发（`Content-Disposition: attachment`，PDF 以外的类型都是 `application/octet-stream`）；每个都带 `X-Content-Type-Options: nosniff`。所以访客传上来的文件不会被当成这个网站的页面打开、跑里面的脚本。放到别的服务器上要照样发（`standalone/server.mjs` 就是这样做的），nginx 这样写：\n\n```nginx\nlocation {url} {{\n    types {{ {} }}\n    default_type application/octet-stream;\n    add_header X-Content-Type-Options nosniff;\n    add_header Content-Disposition attachment;\n    location ~* \\.({})$ {{ add_header X-Content-Type-Options nosniff; }}\n}}\n```\n\n",
+            types.join(" "),
+            inline.join("|"),
+            url = s.site_upload_url()
+        );
+    }
+    if !s.wrapped.is_empty() {
+        out += &format!(
+            "## 原样包进来的端\n\n{} 里的前端是照放在一个域名的根上做的，它里面以 `/` 开头的地址指向它自己的文件。harness 把它放在 `/<端>/` 下面，是每次发它的时候替它改了这些地址；拿出来的文件一个字都没改。给每个这样的端一个自己的地址（一个域名，或者一个端口），把 `site/<端>/` 当作那里的根。`standalone/server.mjs` 就是这样做的：每个这样的端在它自己的端口上（启动时打出来），在网站的地址上打开 `/<端>/…` 会被带到那里；在它自己的地址上，`back-end/_server/routes.json` 的地址照它的前端写的样子回答，`/_fn/<名字>` 是这个端自己的函数（`back-end/<端>/_fn/<名字>`），上传的文件和网站的一样在 `{}` 下面。nginx 这样写：\n\n```nginx\n",
+            s.wrapped.iter().map(|w| format!("`site/{w}/`")).collect::<Vec<_>>().join("、"),
+            s.site_upload_url()
+        );
+        for (i, w) in s.wrapped.iter().enumerate() {
+            let fallback = if s.fallbacks.iter().any(|f| f.trim_end_matches('/') == w) { "/200.html" } else { "=404" };
+            out += &format!("server {{ listen {}; root /<拿出来的文件夹>/site/{w}; location / {{ try_files $uri $uri.html $uri/index.html {fallback}; }} }}\n", 8081 + i);
         }
         out += "```\n\n";
     }
@@ -725,6 +854,7 @@ fn readme(s: &Said) -> String {
 - 版本历史（每次发布前后的样子）和后台改数据表的记录：这是 harness 自己的账。\n\
 - 登录会话、登录失败的记录、函数和定时任务的运行记录、还没发出去的 Webhook 消息：harness 运行时的记录。\n\
 - 缩小过的图片：harness 按 `?w=` 现做现存的，原图都在。\n\
+- 去掉的字段原来的值：从集合里去掉一个字段时，记录里它的值没有删，还在 harness 存的记录和版本历史里；拿出来的记录只有定义里现在有的字段。\n\
 - 后台账号，harness 的 AI 助手的设置和技能。\n",
         s.pending
     );
@@ -743,6 +873,18 @@ impl Said<'_> {
         }
     }
 }
+
+/// What the harness sends an upload as, by its extension (`media::content_type`): an upload's name is
+/// `<32 hex>.<extension>`, and one whose extension is not here has no address. A PDF and a download
+/// (`media::DOWNLOAD`) go with `Content-Disposition: attachment`, every one with `X-Content-Type-Options: nosniff`.
+/// `standalone/server.mjs` gets it as its `UPLOADS`; a test holds it to `media.rs`.
+pub const UPLOADS: [(&str, &str); 34] = [
+    ("jpg", "image/jpeg"), ("png", "image/png"), ("gif", "image/gif"), ("webp", "image/webp"), ("pdf", "application/pdf"),
+    ("mp3", "audio/mpeg"), ("wav", "audio/wav"), ("ogg", "audio/ogg"), ("m4a", "audio/mp4"), ("mp4", "video/mp4"), ("webm", "video/webm"), ("mov", "video/quicktime"),
+    ("txt", D), ("csv", D), ("json", D), ("xml", D), ("md", D), ("zip", D), ("gz", D), ("tar", D), ("7z", D), ("rar", D), ("doc", D),
+    ("docx", D), ("xls", D), ("xlsx", D), ("ppt", D), ("pptx", D), ("odt", D), ("ods", D), ("odp", D), ("rtf", D), ("svg", D), ("bin", D),
+];
+const D: &str = crate::media::DOWNLOAD;
 
 /// The documents every take-out carries, as `(file, text)`: how its functions run, how its pages are drawn, its
 /// rules, its collections' interface. Each names this program's limits by their constants (`limits`).
@@ -858,8 +1000,9 @@ fn record_keys() -> Value {
     })
 }
 
-/// The live records of collection `name`, with what the record itself carries (`record_keys`).
-fn records(conn: &crate::db::Connection, name: &str) -> Result<Vec<Value>, String> {
+/// The live records of collection `name`, with what the record itself carries (`record_keys`). Only the fields `def`
+/// declares: a field taken out of the definition keeps its values in the stored records, and they stay behind.
+fn records(conn: &crate::db::Connection, name: &str, def: &crate::schema::CollectionDef) -> Result<Vec<Value>, String> {
     let fail = |e: crate::db::Error| format!("读取集合 {name} 失败：{e}");
     let mut old: std::collections::HashMap<i64, Vec<String>> = Default::default();
     let mut st = conn.prepare("SELECT record_id, slug FROM url_history WHERE collection = ?1 ORDER BY slug").map_err(fail)?;
@@ -873,6 +1016,14 @@ fn records(conn: &crate::db::Connection, name: &str) -> Result<Vec<Value>, Strin
     let rows = st
         .query_map([name], |r| {
             let mut doc: Value = serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_else(|_| json!({}));
+            // A field's name never begins with `_`: what does is the record's own (`_i18n`, `_page`).
+            let declared = |k: &String| k.starts_with('_') || def.field(k).is_some();
+            if let Some(o) = doc.as_object_mut() {
+                o.retain(|k, _| declared(k));
+                for t in o.get_mut("_i18n").and_then(Value::as_object_mut).into_iter().flat_map(|l| l.values_mut()).filter_map(Value::as_object_mut) {
+                    t.retain(|k, _| declared(k));
+                }
+            }
             let id: i64 = r.get(0)?;
             doc["id"] = json!(id);
             doc["_owner"] = json!(r.get::<_, Option<i64>>(2)?);
@@ -903,15 +1054,11 @@ fn linked(conn: &crate::db::Connection, v: &mut Value) {
 /// in), written under `to` as they are. A front end wrapped as it came is not drawn: its pages are in `site/` as
 /// they came. Returns how many.
 fn templates(conn: &crate::db::Connection, files: &Path, to: &Path) -> Result<usize, String> {
-    let paths: Vec<String> = conn
-        .prepare("SELECT path FROM site_files WHERE published IS NOT NULL AND path LIKE '%.html' ORDER BY path")
-        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect::<crate::db::Result<Vec<String>>>())
-        .map_err(|e| format!("读取站点文件失败：{e}"))?;
     let mut n = 0;
-    for path in paths {
+    for path in published(conn)?.into_iter().filter(|p| p.ends_with(".html")) {
         let skip = crate::site::is_server_path(&path) || crate::site::held_back(conn, crate::site::Mode::Live, &path) || crate::site::as_is(conn, crate::site::Mode::Live, &path).is_some();
         if let (false, Some(bytes)) = (skip, stored(conn, files, &path)?) {
-            write(&to.join(&path), &bytes)?;
+            write(&under(to, &path)?, &bytes)?;
             n += 1;
         }
     }
@@ -1049,7 +1196,7 @@ fn shape(conn: &crate::db::Connection, name: &str, title: Option<String>, ends: 
             "services": "函数调用的外部服务：name 是函数里用的名字，base 是它的地址，auth 是怎么带密钥（param 是带密钥的参数或头的名字），note 是备注，has_key 是原来有没有密钥。密钥没有拿出来：用你自己的。",
             "secrets": "函数用 secrets.set 存的机密的名字。值没有拿出来：用你自己的。",
             "as_is": "原样包进来的前端，按端（空的名字是网站本身）：site/ 里它的文件就是放进来时的样子，里面以 / 开头、指向它自己文件的地址没有改。routes_itself 是 true 的，自己管网址（单页应用）：它里面找不到文件、最后一段不带 . 的地址都要回答它的 200.html（它自己没有 200.html 的，拿出来时用它的首页做了一个）。两件事都见 README.md。",
-            "waits": "函数用 waits.set 交给服务器、一遍遍去问外部服务的事（HOST-API.md）：key 是名字，set_by 是哪个函数设的，last_at、last_error 是最近一次问的时间和错误。要问什么（spec）是加密存的，没有拿出来：拿出去以后没有人去问了，要你的后端照样做。",
+            "waits": "函数用 waits.set 交给服务器、一遍遍去问外部服务的事（HOST-API.md）：key 是名字，set_by 是哪个函数设的，last_at 是最近一次问的时间（问出的错是函数和外部服务自己的话，没有拿出来）。要问什么（spec）是加密存的，没有拿出来：拿出去以后没有人去问了，要你的后端照样做。",
         },
         "name": name, "title": title, "ends": ends,
         "member_login": crate::members::login_enabled(conn, false), "member_signup": crate::members::signup_enabled(conn, false),
@@ -1081,30 +1228,21 @@ fn shape(conn: &crate::db::Connection, name: &str, title: Option<String>, ends: 
     out["services"] = json!(services);
     let mut st = conn.prepare("SELECT name FROM fn_secrets ORDER BY name").map_err(fail)?;
     out["secrets"] = json!(st.query_map([], |r| r.get::<_, String>(0)).map_err(fail)?.collect::<Result<Vec<_>, _>>().map_err(fail)?);
-    let mut st = conn.prepare("SELECT key, set_by, last_at, last_error FROM fn_waits ORDER BY key").map_err(fail)?;
-    let waits = st.query_map([], |r| Ok(json!({ "key": r.get::<_, String>(0)?, "set_by": r.get::<_, String>(1)?, "last_at": r.get::<_, Option<String>>(2)?, "last_error": r.get::<_, Option<String>>(3)? })));
+    let mut st = conn.prepare("SELECT key, set_by, last_at FROM fn_waits ORDER BY key").map_err(fail)?;
+    let waits = st.query_map([], |r| Ok(json!({ "key": r.get::<_, String>(0)?, "set_by": r.get::<_, String>(1)?, "last_at": r.get::<_, Option<String>>(2)? })));
     out["waits"] = json!(waits.map_err(fail)?.collect::<Result<Vec<_>, _>>().map_err(fail)?);
     Ok(out)
 }
 
 /// The live files of the back end's folder (`site::SERVER_DIR`) and every function's code (`func::DIR`, in the back
-/// end's folder or a 端's) written under `to` as they are: the back end's own without its folder's name, a 端's at
-/// its path (`office/_fn/…`). Not `INTERFACE.md`, which holds what was written there. Returns their paths under `to`.
+/// end's folder, the site's or a 端's) written under `to` at the paths they had in the site, so every `import` between
+/// them finds what it found there. Not `INTERFACE.md`, which holds what was written there. Returns their paths.
 fn back_end(conn: &crate::db::Connection, files: &Path, to: &Path) -> Result<Vec<String>, String> {
-    let paths: Vec<String> = conn
-        .prepare("SELECT path FROM site_files WHERE published IS NOT NULL ORDER BY path")
-        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect::<crate::db::Result<Vec<String>>>())
-        .map_err(|e| format!("读取站点文件失败：{e}"))?;
     let mut out = vec![];
-    for path in paths.iter().filter(|p| (crate::site::is_server_path(p) || crate::func::is_fn_path(p)) && *p != crate::appdata::INTERFACE) {
-        let Some(bytes) = stored(conn, files, path)? else { continue };
-        let rel = path.strip_prefix(crate::site::SERVER_DIR).map_or(path.as_str(), |p| p.trim_start_matches('/')).to_string();
-        // `_server/_fn/a.js` (a route's) and `_fn/a.js` (the site's own address `/_fn/a`) would be one file here.
-        if out.contains(&rel) {
-            return Err(format!("`_server/{rel}` 和 `{rel}` 拿出去都会是 `back-end/{rel}`：先把其中一个改个名字。"));
-        }
-        write(&to.join(&rel), &bytes)?;
-        out.push(rel);
+    for path in published(conn)?.into_iter().filter(|p| (crate::site::is_server_path(p) || crate::func::is_fn_path(p)) && p != crate::appdata::INTERFACE) {
+        let Some(bytes) = stored(conn, files, &path)? else { continue };
+        write(&under(to, &path)?, &bytes)?;
+        out.push(path);
     }
     Ok(out)
 }

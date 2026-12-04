@@ -1,56 +1,108 @@
 // A reference back end for a system taken out of CMS Harness. Needs Node 22.13 or later and nothing else (no npm):
 //
-//     node standalone/server.mjs [port]          (port: 8080, or $PORT)
+//     node standalone/server.mjs [port]          (port: 8080, or $PORT; it listens on 127.0.0.1, or on $HOST)
 //
 // What it does:
 // - Serves `site/` as a plain static host would: `/a` is `a.html`, `/a/` is `a/index.html`; an address with no file
 //   is answered by the `200.html` of its 端 (or of the site) when there is one, else by `404.html` with 404.
-// - Answers the addresses of `back-end/routes.json`, and `/_fn/<name>` and `/<端>/_fn/<name>`, by running the
+// - Serves the uploads as the harness sent them (`UPLOADS`): a picture, a sound or a video as what it is; a PDF and
+//   any other file only as a download, so a visitor's file never acts as a page of the site.
+// - A front end wrapped into a 端 as it came (`system.json`'s `as_is`) was built for the root of an address: each is
+//   answered at the root of a port of its own, the ones after the site's, printed at start. On the site's port,
+//   `/<端>/…` is sent there.
+// - Answers the addresses of `back-end/_server/routes.json`, and `/_fn/<name>` and `/<端>/_fn/<name>`, by running the
 //   function files under `back-end/` with the host API of `HOST-API.md`: `sql`, `sql.one`, `sql.run`, `sql.many` on
 //   `data/app.db`; `db.query`, `db.get`, `db.create`, `db.update`, `db.delete` on `data/collections.db`; `reply`;
-//   `crypto.*`; `console.*`. One run is one transaction over both files, undone when the run throws or replies with
-//   a status of 400 or more. Runs go one at a time.
+//   `crypto.*`; `console.*`. Only the addresses the harness answered: a route's function (`back-end/_server/_fn/`)
+//   and a module (a name, or a folder below `_fn`, beginning with `_`) have none of their own.
+// - One run is one transaction over both files, undone when the run throws, replies with a status of 400 or more,
+//   gives an answer that cannot be sent (checked as the harness checks it), or runs past its time. Runs go one at a
+//   time.
+//
+// Its guards, at the top of the file: what `back-end/_server/server.json` says, else the harness's own defaults.
+// - `TIME_MS` (a route's `time_ms` for its function): a run still going then is undone and answered 500, and what
+//   it does after is refused. A run that loops without ever waiting cannot be stopped: it holds the one thread.
+// - `MAX_BODY`: a larger request body is answered 413, before anything else is looked at.
+// - A failure nobody waits for (a rejected promise no one awaits) is logged; it does not end the server.
 //
 // What it does not do (each throws, or is said below):
-// - Members: no sign-in, no `members.*`, every 端 open to anyone (`INTERFACE.md` says who the harness let in).
-//   The passwords in `data/people.json` are Argon2id hashes, which Node 22 cannot check without a package.
+// - Members: no sign-in, no `members.*`, every 端 open to anyone (`INTERFACE.md` says who the harness let in): it
+//   listens on this machine alone unless `$HOST` says otherwise. The passwords in `data/people.json` are Argon2id
+//   hashes, which Node 22 cannot check without a package. Members' own files (`data/member-files/`) are not served.
 // - `signal` is dropped (there are no event streams or sockets here: their routes answer 501), `notify` is logged.
 // - `files.*`, `waits.*`, `ai.*`, `secrets.*`, `services.*`, `qr.svg`: the services and secrets stayed with the
 //   harness (`system.json` names them).
-// - Timers and routines do not run. Time limits, data-call limits and body limits are not enforced.
+// - Timers and routines do not run. Data-call limits are not enforced.
 // - `db.*`: filters `eq ne gt gte lt lte in null contains`, `sort`, `limit`, `offset`, `total`; no `search`, no
-//   `aggregate`, no access rules (`RULES.md`), no slugs for new records, no uniqueness or relation checks
-//   (`CONTENT-API.md` says what the harness checked).
+//   `aggregate`, no access rules (`RULES.md`), no slugs for new records, no uniqueness or relation checks,
+//   a filter or sort on a field without an index is not refused (`CONTENT-API.md` says what the harness checked). An integer past 2^53 comes as the nearest number, as in the
+//   harness.
+// - Not as the harness: a multipart body is not taken apart (`req.files` is always empty, `req.body` is its text);
+//   `req.ip` is the address that connected (a proxy's, behind one); a cookie's value keeps its quotes; `sql(…)` runs
+//   the first statement of its text and ignores what follows a `;`; a function's script also sees Node's globals.
 // - TypeScript functions need Node 22.18 or later (it strips the types).
 
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SITE = path.join(ROOT, 'site');
 const BACK = path.join(ROOT, 'back-end');
-const PORT = Number(process.argv[2] || process.env.PORT || 8080);
+const PORT = Number(process.argv[2] ?? (process.env.PORT || 8080));
+const HOST = process.env.HOST || '127.0.0.1';
+const readJson = (file, none) => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : none);
+const SETTINGS = readJson(path.join(BACK, '_server', 'server.json'), {});
+const SYSTEM = readJson(path.join(ROOT, 'system.json'), {});
+
+// The guards: how long one run may take (the harness's default is 500 ms), and the largest request body (20 MB;
+// `max_body_mb` may raise it to 512).
+const TIME_MS = Number(SETTINGS.run?.time_ms) > 0 ? Number(SETTINGS.run.time_ms) : 500;
+const MAX_BODY = Math.round((Number(SETTINGS.max_body_mb) > 0 ? Math.min(Number(SETTINGS.max_body_mb), 512) : 20) * 1048576);
+// What the harness sends an upload as, by its extension (filled in by the take-out).
+const UPLOADS = {};
+const UPLOAD_URL = SYSTEM.name && SYSTEM.name !== 'site' ? `/uploads/~${SYSTEM.name}/` : '/uploads/';
+// The 端 holding a front end wrapped as it came, each at the root of a port of its own.
+const WRAPPED = Object.keys(SYSTEM.as_is ?? {}).filter((end) => end && fs.existsSync(path.join(SITE, end)));
 // What the harness answers for a run that failed, so a page shows the same thing.
 const FAILED = '这个功能出错了，请稍后再试。';
+const JSON_TYPE = 'application/json; charset=utf-8';
+// What the harness puts on every answer a function's reply did not set itself (`src/web/mod.rs`, `headers`).
+const DEFAULTS = { 'x-content-type-options': 'nosniff', 'referrer-policy': 'strict-origin-when-cross-origin', 'x-frame-options': 'SAMEORIGIN', 'permissions-policy': 'camera=(), microphone=(), geolocation=()' };
+
+const isFile = (f) => { try { return fs.statSync(f).isFile(); } catch { return false; } };
+const isDir = (f) => { try { return fs.statSync(f).isDirectory(); } catch { return false; } };
 
 // One connection: the system's own tables in `main`, the collections attached as `content`.
 const appDb = path.join(ROOT, 'data', 'app.db');
 const db = new DatabaseSync(fs.existsSync(appDb) ? appDb : ':memory:');
 const contentDb = path.join(ROOT, 'data', 'collections.db');
 if (fs.existsSync(contentDb)) db.exec(`ATTACH DATABASE '${contentDb.replaceAll("'", "''")}' AS content`);
+// Every integer read exactly, then given as a number: one past 2^53 as the nearest, as the harness's engine gives it.
+const prep = (text) => { const st = db.prepare(text); st.setReadBigInts(true); return st; };
+const num = (v) => (typeof v === 'bigint' ? Number(v) : v);
 const defs = new Map();
 try {
-  for (const r of db.prepare('SELECT name, definition FROM content._collections').all()) defs.set(r.name, JSON.parse(r.definition));
+  for (const r of prep('SELECT name, definition FROM content._collections').all()) defs.set(r.name, JSON.parse(r.definition));
 } catch {}
-const routes = fs.existsSync(path.join(BACK, 'routes.json')) ? JSON.parse(fs.readFileSync(path.join(BACK, 'routes.json'), 'utf8')) : [];
+const routes = readJson(path.join(BACK, '_server', 'routes.json'), []);
 
 const q = (name) => `"${String(name).replaceAll('"', '""')}"`;
 const now = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
 const unsupported = (what) => () => { throw new Error(`standalone/server.mjs 不提供 ${what}：见这个文件的开头。`); };
+
+// The run making a call. One that is over (stopped at its time, or a promise of it waking later) is refused: what it
+// does then would land in another run's transaction.
+const runs = new AsyncLocalStorage();
+function live() {
+  const run = runs.getStore();
+  if (!run || run.over) throw new Error('这次运行已经结束了：它后来做的事都不算。');
+  return run;
+}
 
 // A value as SQLite takes it: true and false as 1 and 0, a list or an object as its JSON.
 function param(v) {
@@ -60,16 +112,17 @@ function param(v) {
   return v;
 }
 const params = (p) => (Array.isArray(p) ? p.map(param) : p && typeof p === 'object' ? Object.fromEntries(Object.entries(p).map(([k, v]) => [k, param(v)])) : []);
-const plain = (row) => (row ? { ...row } : row);
+const plain = (row) => (row ? Object.fromEntries(Object.entries(row).map(([k, v]) => [k, num(v)])) : row);
 
 // sql(text, params): the statement kinds a script may run, one statement at a time (HOST-API.md).
 function statement(text) {
   const t = String(text).trim().replace(/;\s*$/, '');
   const first = (t.match(/^[A-Za-z]+/) || [''])[0].toLowerCase();
   if (!['select', 'with', 'insert', 'update', 'delete', 'replace'].includes(first)) throw new Error('sql 只能读和改数据（select、with、insert、update、delete、replace）。');
-  return db.prepare(t);
+  return prep(t);
 }
 function sqlCall(text, p, want) {
+  live();
   const st = statement(text);
   const args = params(p ?? []);
   const call = (method) => (Array.isArray(args) ? st[method](...args) : st[method](args));
@@ -84,6 +137,7 @@ const sql = Object.freeze(Object.assign((text, p) => sqlCall(text, p, 'all'), {
   one: (text, p) => sqlCall(text, p, 'one'),
   run: (text, p) => sqlCall(text, p, 'run'),
   many: (text, rows) => {
+    live();
     db.exec('SAVEPOINT many');
     let changes = 0, last = null;
     try {
@@ -103,23 +157,26 @@ const sql = Object.freeze(Object.assign((text, p) => sqlCall(text, p, 'all'), {
 
 // db.*: the collections, one table each in `content` (README.md says how a record is kept there).
 function def(collection) {
+  live();
   const d = defs.get(collection);
   if (!d) throw new Error(`没有集合“${collection}”。`);
   return d;
 }
+// A record as the harness gives it: every declared field, `null` when it has no value.
 function record(d, row) {
   if (!row) return null;
   const out = {};
   for (const f of d.fields) {
-    let v = row[f.name];
-    if (v === null || v === undefined) continue;
-    if (f.multiple) v = JSON.parse(v);
-    else if (f.type === 'boolean') v = v === 1;
-    else if (f.type === 'number' || f.type === 'relation') v = Number(v);
+    let v = num(row[f.name]) ?? null;
+    if (v !== null) {
+      if (f.multiple) v = JSON.parse(v);
+      else if (f.type === 'boolean') v = v === 1;
+      else if (f.type === 'number' || f.type === 'relation') v = Number(v);
+    }
     out[f.name] = v;
   }
-  out.id = Number(row.id);
-  out._version = Number(row._version);
+  out.id = num(row.id);
+  out._version = num(row._version);
   out._updated_at = row._updated_at;
   return out;
 }
@@ -161,6 +218,7 @@ function columns(d, data, old) {
   }
   return out;
 }
+const count = (collection, filter = '', args = []) => num(prep(`SELECT count(*) AS n FROM content.${q(collection)} ${filter}`).get(...args).n);
 const dbApi = Object.freeze({
   query(collection, o = {}) {
     const d = def(collection), args = [];
@@ -174,51 +232,53 @@ const dbApi = Object.freeze({
     const limit = o.limit ?? 20, offset = o.offset ?? 0;
     if (o.owner !== undefined && o.owner !== null) { args.push(o.owner); }
     const owner = o.owner !== undefined && o.owner !== null ? `${w ? `${w} AND` : 'WHERE'} _owner = ?` : w;
-    const rows = db.prepare(`SELECT * FROM content.${q(collection)} ${owner} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...args, limit + 1, offset);
+    const rows = prep(`SELECT * FROM content.${q(collection)} ${owner} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...args, limit + 1, offset);
     const items = rows.slice(0, limit).map((r) => record(d, r));
     if (o.total === false) return { items, more: rows.length > limit };
-    const total = Number(db.prepare(`SELECT count(*) AS n FROM content.${q(collection)} ${owner}`).get(...args).n);
+    const total = count(collection, owner, args);
     return { items, total, more: offset + items.length < total };
   },
   aggregate: unsupported('db.aggregate'),
   get(collection, id) {
     const d = def(collection);
-    return record(d, db.prepare(`SELECT * FROM content.${q(collection)} WHERE id = ?`).get(Number(id)));
+    return record(d, prep(`SELECT * FROM content.${q(collection)} WHERE id = ?`).get(Number(id)));
   },
   create(collection, data, opts) {
     const d = def(collection);
+    const list = Array.isArray(data) ? data : [data];
+    if (d.single && (list.length > 1 || count(collection) > 0)) throw new Error(`集合“${collection}”是单例集合，只能有一条记录：已经有了就用 db.update 改它。`);
     const one = (item) => {
       const cols = columns(d, item);
       for (const f of d.fields) if (!(f.name in cols) && f.default !== undefined && f.default !== null) cols[f.name] = param(f.default);
-      const max = Number(db.prepare(`SELECT coalesce(max(id), 0) AS n FROM content.${q(collection)}`).get().n);
+      // The harness numbers every collection's records as one, never giving a number twice (`_ids`).
+      const id = num(prep('UPDATE content._ids SET next = next + 1 RETURNING next - 1 AS id').get().id);
       const names = ['id', ...Object.keys(cols), '_owner', '_version', '_submitted_at', '_updated_at'];
-      const values = [max + 1, ...Object.values(cols), opts?.owner ?? current?.member?.id ?? null, 0, now(), now()];
-      db.prepare(`INSERT INTO content.${q(collection)}(${names.map(q).join(', ')}) VALUES (${names.map(() => '?').join(', ')})`).run(...values);
-      return max + 1;
+      const values = [id, ...Object.values(cols), opts?.owner ?? null, 0, now(), now()];
+      prep(`INSERT INTO content.${q(collection)}(${names.map(q).join(', ')}) VALUES (${names.map(() => '?').join(', ')})`).run(...values);
+      return id;
     };
     return Array.isArray(data) ? data.map(one) : one(data);
   },
   update(collection, id, data, opts) {
     const d = def(collection);
-    const old = db.prepare(`SELECT * FROM content.${q(collection)} WHERE id = ?`).get(Number(id));
+    const old = prep(`SELECT * FROM content.${q(collection)} WHERE id = ?`).get(Number(id));
     if (!old) throw new Error(`集合“${collection}”里没有线上的记录 ${id}。`);
     if (opts?.version !== undefined && opts?.version !== null && Number(opts.version) !== Number(old._version)) throw new Error(`记录 ${id} 已经被别人改过了（现在是第 ${old._version} 版）：重新读一次再改。`);
     const cols = columns(d, data, old);
     const sets = [...Object.keys(cols).map((c) => `${q(c)} = ?`), '_version = _version + 1', '_updated_at = ?'];
-    db.prepare(`UPDATE content.${q(collection)} SET ${sets.join(', ')} WHERE id = ?`).run(...Object.values(cols), now(), Number(id));
+    prep(`UPDATE content.${q(collection)} SET ${sets.join(', ')} WHERE id = ?`).run(...Object.values(cols), now(), Number(id));
     return Number(id);
   },
   delete(collection, id) {
     def(collection);
-    const done = db.prepare(`DELETE FROM content.${q(collection)} WHERE id = ?`).run(Number(id));
-    if (!done.changes) throw new Error(`集合“${collection}”里没有线上的记录 ${id}。`);
+    const done = prep(`DELETE FROM content.${q(collection)} WHERE id = ?`).run(Number(id));
+    if (!Number(done.changes)) throw new Error(`集合“${collection}”里没有线上的记录 ${id}。`);
     return Number(id);
   },
 });
 
 // The host API, as globals, before any function file is loaded (HOST-API.md).
 const replies = new WeakSet();
-let current = null;
 Object.assign(globalThis, {
   db: dbApi,
   sql,
@@ -246,9 +306,12 @@ Object.defineProperty(globalThis, 'crypto', {
     },
   }),
 });
+process.on('unhandledRejection', (e) => console.error('一个没有人等的 Promise 失败了：', e));
+process.on('uncaughtException', (e) => console.error('出错了：', e));
 
-// Which function answers `method` at `address`: a route of routes.json, or a function's own address.
-function find(method, address) {
+const decode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
+// A route of routes.json that answers `method` at `address`, as the front end asked it.
+function route(method, address) {
   const asked = address.split('/').filter(Boolean);
   for (const r of routes) {
     const m = (r.method || 'GET').toUpperCase();
@@ -258,52 +321,112 @@ function find(method, address) {
     for (let i = 0; i < pattern.length && ok; i++) {
       if (pattern[i] === '*' && i + 1 === pattern.length) { found['*'] = asked.slice(i).join('/'); return { route: r, params: found }; }
       if (i >= asked.length) ok = false;
-      else if (pattern[i].startsWith(':')) found[pattern[i].slice(1)] = decodeURIComponent(asked[i]);
+      else if (pattern[i].startsWith(':')) found[pattern[i].slice(1)] = decode(asked[i]);
       else if (pattern[i] !== asked[i]) ok = false;
     }
     if (ok && pattern.length === asked.length) return { route: r, params: found };
   }
-  const fn = asked.indexOf('_fn');
-  if (fn >= 0) {
-    for (let end = asked.length; end > fn + 1; end--) {
-      const rel = asked.slice(0, end).join('/');
-      for (const ext of ['.js', '.mjs', '.ts']) if (fs.existsSync(path.join(BACK, rel + ext))) return { file: path.join(BACK, rel + ext), params: {} };
-    }
+  return null;
+}
+// The function file at an address, as the harness found it (`func::find`): the file at the address, else the
+// nearest above it (eight at most), never above `_fn`, never a module; never in the back end's folder.
+const EXTS = ['.js', '.mjs', '.ts'];
+function fnFile(segs) {
+  const at = segs.indexOf('_fn');
+  if (at < 0 || segs[0] === '_server' || segs.at(-1).includes('.') || segs.at(-1) === '_fn') return null;
+  for (let end = segs.length, tries = 0; end > at + 1 && tries < 8; end--, tries++) {
+    const stem = segs.slice(0, end);
+    if (stem.slice(at + 1).some((s) => s.startsWith('_') && s !== '_fn')) continue;
+    for (const ext of EXTS) if (isFile(path.join(BACK, ...stem) + ext)) return path.join(BACK, ...stem) + ext;
   }
   return null;
 }
-// A route's function as the harness reads it: `"fn": "a.js"` is `a`.
+// A route's function as the harness reads it: `"fn": "a.js"` is `a`, in the back end's folder.
 const bare = (name) => String(name).trim().replace(/\.js$/, '');
 function code(name) {
-  for (const ext of ['.js', '.mjs', '.ts']) {
-    const file = path.join(BACK, '_fn', bare(name) + ext);
-    if (fs.existsSync(file)) return file;
+  for (const ext of EXTS) {
+    const file = path.join(BACK, '_server', '_fn', bare(name) + ext);
+    if (isFile(file)) return file;
   }
-  throw new Error(`back-end/_fn/ 里没有函数 ${name}。`);
+  throw new Error(`back-end/_server/_fn/ 里没有函数 ${name}。`);
 }
 
-async function call(file, req) {
-  const handler = (await import(pathToFileURL(file).href)).default;
-  if (typeof handler !== 'function') throw new Error(`${path.relative(ROOT, file)} 没有 export default 一个函数。`);
+// What a run's result is sent as, checked as the harness checks it (`func::http_reply`), while the run can still be
+// undone: a header the answer cannot carry fails the run.
+const FRAMING = ['content-length', 'transfer-encoding', 'connection', 'keep-alive', 'upgrade', 'te', 'trailer', 'proxy-connection'];
+const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const json = (v) => Buffer.from(JSON.stringify(v === undefined ? null : v) ?? 'null');
+function answerOf(out) {
+  if (!(out && typeof out === 'object' && replies.has(out))) return { status: 200, headers: { 'content-type': JSON_TYPE }, bytes: json(out) };
+  const status = Number.isInteger(out.status) && out.status >= 200 && out.status < 600 ? out.status : 200;
+  const bin = out.body instanceof ArrayBuffer || ArrayBuffer.isView(out.body);
+  const given = out.headers;
+  if ((given === null || given === undefined) && !bin) return { status, headers: { 'content-type': JSON_TYPE }, bytes: json(out.body) };
+  if (given !== null && given !== undefined && (typeof given !== 'object' || Array.isArray(given))) throw new Error('reply 的第三个参数是 { headers: { "Content-Type": "text/plain" } }。');
+  const headers = {};
+  for (const [raw, value] of Object.entries(given ?? {})) {
+    const name = raw.toLowerCase();
+    if (FRAMING.includes(name)) throw new Error(`reply 不能设 ${name}：回答怎么在连接上分段是服务器的事。`);
+    if (!TOKEN.test(name)) throw new Error(`“${name}”不是一个能用的头名字。`);
+    const text = (v) => (typeof v === 'string' ? v : JSON.stringify(v));
+    const values = name === 'set-cookie' && Array.isArray(value) ? value.map(text) : [text(value)];
+    if (name === 'set-cookie' && !values.length) continue;
+    for (const v of values) {
+      if (/[\u0000-\u0008\u000a-\u001f\u007f-\u009f]/.test(v)) throw new Error(`reply 的 ${name} 里不能有换行或控制字符。`);
+      if (name === 'set-cookie') {
+        const first = v.split(';')[0], eq = first.indexOf('=');
+        const cookie = eq < 0 ? '' : first.slice(0, eq).trim();
+        if (!TOKEN.test(cookie)) throw new Error(`Set-Cookie 要写成 名字=值; 属性…，收到的是“${v}”。`);
+        const own = cookie.toLowerCase().replace(/^__(host|secure)-/, '');
+        if (own.startsWith('hc_') || own.startsWith('hc-')) throw new Error(`不能设 ${cookie} 这个 cookie：hc_ 开头的是 harness 自己的。给它起个自己的名字。`);
+      }
+    }
+    // Node sends a header's text as Latin-1, a byte a character: given the bytes of its UTF-8, it sends what the
+    // harness sends (`filename="订单.csv"` as its UTF-8 bytes).
+    const wire = values.map((v) => Buffer.from(v, 'utf8').toString('latin1'));
+    headers[name] = name === 'set-cookie' ? wire : wire[0];
+  }
+  const typed = typeof headers['content-type'] === 'string' ? headers['content-type'].toLowerCase() : null;
+  let bytes;
+  if (bin) {
+    bytes = Buffer.from(out.body instanceof ArrayBuffer ? new Uint8Array(out.body) : new Uint8Array(out.body.buffer, out.body.byteOffset, out.body.byteLength));
+    if (!typed) headers['content-type'] = 'application/octet-stream';
+  } else if (typeof out.body === 'string' && typed && !typed.includes('json')) {
+    bytes = Buffer.from(out.body, 'utf8');
+  } else {
+    if (!typed) headers['content-type'] = JSON_TYPE;
+    bytes = json(out.body);
+  }
+  return { status, headers, bytes };
+}
+
+async function call(file, req, timeMs) {
+  const run = { over: false };
+  let timer;
   db.exec('BEGIN IMMEDIATE');
-  current = req;
   try {
-    const out = await handler(req);
-    const answer = out && typeof out === 'object' && replies.has(out) ? out : { status: 200, body: out ?? null, json: true };
+    const out = await runs.run(run, async () => {
+      const handler = (await import(pathToFileURL(file).href)).default;
+      if (typeof handler !== 'function') throw new Error(`${path.relative(ROOT, file)} 没有 export default 一个函数。`);
+      const late = new Promise((_, no) => { timer = setTimeout(() => no(new Error(`运行超过了 ${timeMs} 毫秒。`)), timeMs); });
+      return Promise.race([handler(req), late]);
+    });
+    const answer = answerOf(out);
     db.exec(answer.status >= 400 ? 'ROLLBACK' : 'COMMIT');
     return answer;
   } catch (e) {
     db.exec('ROLLBACK');
     throw e;
   } finally {
-    current = null;
+    run.over = true;
+    clearTimeout(timer);
   }
 }
 
 function send(res, status, body, headers = {}) {
-  const json = !(typeof body === 'string' || body instanceof Uint8Array);
-  res.writeHead(status, { 'content-type': json ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8', 'cache-control': 'no-store', ...headers });
-  res.end(json ? JSON.stringify(body) : body);
+  const text = typeof body === 'string' || body instanceof Uint8Array;
+  res.writeHead(status, { 'content-type': text ? 'text/plain; charset=utf-8' : JSON_TYPE, 'cache-control': 'no-store', ...headers });
+  res.end(text ? body : JSON.stringify(body));
 }
 
 const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', mjs: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8',
@@ -313,38 +436,73 @@ function serveFile(res, file, status = 200) {
   res.writeHead(status, { 'content-type': TYPES[path.extname(file).slice(1).toLowerCase()] || 'application/octet-stream' });
   res.end(fs.readFileSync(file));
 }
-function staticFile(res, address) {
-  const rel = decodeURIComponent(address).replace(/^\/+/, '');
-  const inside = (p) => p.startsWith(SITE + path.sep) || p === SITE;
+// `site/` (or a wrapped 端's folder, at the root of its own port) as a plain static host serves it.
+function staticFile(res, address, end) {
+  const root = path.join(SITE, end);
+  const inside = (p) => p.startsWith(root + path.sep) || p === root;
+  const rel = decode(address).replace(/^\/+/, '');
   const tries = rel === '' || rel.endsWith('/') ? [rel + 'index.html'] : [rel, rel + '.html', rel + '/index.html'];
   for (const t of tries) {
-    const p = path.join(SITE, t);
-    if (inside(p) && fs.existsSync(p) && fs.statSync(p).isFile()) return serveFile(res, p);
+    const p = path.join(root, t);
+    if (inside(p) && isFile(p)) return serveFile(res, p);
   }
   // The 200.html of the folder of a 端 the address is in, or else the site's.
   const first = rel.split('/')[0];
-  const dir = rel.includes('/') && fs.existsSync(path.join(SITE, first)) && fs.statSync(path.join(SITE, first)).isDirectory() ? first : '';
-  const fallback = path.join(SITE, dir, '200.html');
-  if (inside(fallback) && fs.existsSync(fallback)) return serveFile(res, fallback);
-  const missing = path.join(SITE, '404.html');
-  if (fs.existsSync(missing)) return serveFile(res, missing, 404);
+  const fallback = path.join(root, !end && rel.includes('/') && isDir(path.join(root, first)) ? first : '', '200.html');
+  if (inside(fallback) && isFile(fallback)) return serveFile(res, fallback);
+  const missing = [path.join(root, '404.html'), path.join(SITE, '404.html')].find(isFile);
+  if (missing) return serveFile(res, missing, 404);
   send(res, 404, 'Not found');
+}
+// An upload as the harness sent it: only a name it gave (`<32 hex>.<extension>`), and never as a page.
+function upload(res, name) {
+  const m = /^[0-9a-f]{32}\.([a-z0-9]+)$/.exec(name);
+  const kind = m && UPLOADS[m[1]];
+  const file = path.join(SITE, ...UPLOAD_URL.split('/').filter(Boolean), name);
+  if (!kind || !isFile(file)) return send(res, 404, { error: '文件不存在：请检查 /uploads/ 后面的文件名。' });
+  const headers = { 'content-type': kind, 'cache-control': 'public, max-age=31536000, immutable', 'x-content-type-options': 'nosniff' };
+  if (kind === 'application/pdf' || kind === 'application/octet-stream') headers['content-disposition'] = 'attachment';
+  res.writeHead(200, headers);
+  res.end(fs.readFileSync(file));
 }
 
 let line = Promise.resolve();
-const server = http.createServer((req, res) => {
+const PORTS = new Map();
+// The site (`end` ''), or a wrapped 端 at the root of its own port. A body over `MAX_BODY` is refused before anything
+// else, and never kept whole.
+const handler = (end) => (req, res) => {
+  for (const [name, value] of Object.entries(DEFAULTS)) res.setHeader(name, value);
   const chunks = [];
-  req.on('data', (c) => chunks.push(c));
-  req.on('end', () => {
-    line = line.then(() => answer(req, res, Buffer.concat(chunks))).catch((e) => { console.error(e); if (!res.headersSent) send(res, 500, { error: FAILED }); });
+  let size = 0, over = Number(req.headers['content-length']) > MAX_BODY;
+  req.on('data', (c) => {
+    size += c.length;
+    over ||= size > MAX_BODY;
+    if (!over) chunks.push(c);
   });
-});
+  req.on('end', () => {
+    if (over) return send(res, 413, { error: `请求体太大：最多 ${MAX_BODY / 1048576} MB。` });
+    line = line.then(() => answer(req, res, Buffer.concat(chunks), end)).catch((e) => { console.error(e); if (!res.headersSent) send(res, 500, { error: FAILED }); });
+  });
+};
 
-async function answer(req, res, bytes) {
+async function answer(req, res, bytes, end) {
   const url = new URL(req.url, 'http://localhost');
-  const found = find(req.method, url.pathname);
+  const segs = url.pathname.split('/').filter(Boolean);
+  const reading = req.method === 'GET' || req.method === 'HEAD';
+  if (!end && reading && WRAPPED.includes(segs[0]) && segs[1] !== '_fn') {
+    const host = String(req.headers.host || 'localhost').replace(/:\d+$/, '');
+    res.writeHead(302, { location: `http://${host}:${PORTS.get(segs[0])}/${segs.slice(1).join('/')}${url.search}` });
+    return res.end();
+  }
+  if (reading && url.pathname.startsWith(UPLOAD_URL)) return upload(res, url.pathname.slice(UPLOAD_URL.length));
+  // The back end's folder is reached through its routes only.
+  if (segs[0] === '_server') return send(res, 404, '没有这个页面。');
+  const own = end ? [end, ...segs] : segs;
+  const file = fnFile(own.map(decode));
+  const found = route(req.method, url.pathname) ?? (file ? { file, params: {} } : null);
   if (!found) {
-    if (req.method === 'GET' || req.method === 'HEAD') return staticFile(res, url.pathname);
+    if (own.includes('_fn')) return send(res, 404, { error: '没有这个功能。' });
+    if (reading) return staticFile(res, url.pathname, end);
     return send(res, 405, { error: 'Method not allowed' });
   }
   if (found.route?.stream || found.route?.socket) return send(res, 501, { error: 'standalone/server.mjs 不提供事件流和 WebSocket：见这个文件的开头。' });
@@ -361,18 +519,23 @@ async function answer(req, res, bytes) {
   const cookies = Object.fromEntries(String(req.headers.cookie || '').split(';').map((c) => c.trim().split('=')).filter(([n]) => n).map(([n, ...v]) => [n, v.join('=')]));
   const run = {
     // Called through a route, `req.path` is the function's own address, as the harness gave it (HOST-API.md).
-    method: req.method, path: found.route ? `/_server/_fn/${bare(found.route.fn)}` : url.pathname, query: Object.fromEntries(url.searchParams), body, member: null, headers, cookies, files: [], raw: text,
+    method: req.method, path: found.route ? `/_server/_fn/${bare(found.route.fn)}` : `/${own.join('/')}`, query: Object.fromEntries(url.searchParams), body, member: null, headers, cookies, files: [], raw: text,
     ip: req.socket.remoteAddress, timer: false, assistant: false, params: found.params, wait: null, turn: null, bytes: () => new Uint8Array(bytes),
   };
   let out;
   try {
-    out = await call(found.file ?? code(found.route.fn), run);
+    out = await call(found.file ?? code(found.route.fn), run, Number(found.route?.time_ms) > 0 ? Number(found.route.time_ms) : TIME_MS);
   } catch (e) {
     console.error(e);
     return send(res, 500, { error: FAILED });
   }
-  if (out.json) return send(res, 200, out.body);
-  send(res, out.status, out.body ?? '', out.headers ?? {});
+  res.writeHead(out.status, { 'cache-control': 'no-store', ...out.headers });
+  res.end(req.method === 'HEAD' ? undefined : out.bytes);
 }
 
-server.listen(PORT, () => console.log(`http://localhost:${server.address().port}`));
+const ends = ['', ...WRAPPED];
+const servers = ends.map((end) => http.createServer(handler(end)));
+await Promise.all(servers.map((s, i) => new Promise((done) => s.listen(PORT === 0 ? 0 : PORT + i, HOST, done))));
+ends.forEach((end, i) => PORTS.set(end, servers[i].address().port));
+for (const end of WRAPPED) console.log(`${end}: http://localhost:${PORTS.get(end)}`);
+console.log(`http://localhost:${PORTS.get('')}`);

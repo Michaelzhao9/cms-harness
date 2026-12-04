@@ -364,7 +364,8 @@ async fn a_wrapped_end_goes_out_as_it_came_and_its_deep_links_still_answer() {
     let system: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("system.json")).unwrap()).unwrap();
     assert_eq!(system["as_is"]["shop"]["routes_itself"], true, "{system}");
     let readme = std::fs::read_to_string(dir.join("README.md")).unwrap();
-    assert!(readme.contains("location /shop/ { try_files $uri $uri.html $uri/index.html /shop/200.html; }"), "{readme}");
+    // At the root of an address of its own, which is what it was built for: its files' `/assets/…` reach them.
+    assert!(readme.contains("root /<拿出来的文件夹>/site/shop; location / { try_files $uri $uri.html $uri/index.html /200.html; }"), "{readme}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
