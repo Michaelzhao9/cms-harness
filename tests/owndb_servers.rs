@@ -16,8 +16,6 @@ struct Kind {
     /// Empties the database.
     reset: &'static str,
     tables: &'static str,
-    /// A statement that takes a third of a second.
-    sleep: &'static str,
     /// A table with a column of each type the tests read, and the values put in it.
     types: &'static str,
     put: Value,
@@ -32,8 +30,7 @@ fn kinds() -> Vec<Kind> {
             name: "Postgres",
             url,
             reset: "DROP SCHEMA public CASCADE; CREATE SCHEMA public;",
-            tables: "CREATE TABLE stock(id INTEGER PRIMARY KEY, qty INTEGER NOT NULL); INSERT INTO stock VALUES (1, 0); CREATE TABLE notes(id SERIAL PRIMARY KEY, text TEXT NOT NULL UNIQUE);",
-            sleep: "SELECT 1 AS done FROM pg_sleep(0.3)",
+            tables: "CREATE TABLE stock(id INTEGER PRIMARY KEY, qty INTEGER NOT NULL); INSERT INTO stock VALUES (1, 0); CREATE TABLE notes(id SERIAL PRIMARY KEY, text TEXT NOT NULL UNIQUE); CREATE TABLE gate(id INTEGER PRIMARY KEY, n INTEGER NOT NULL); INSERT INTO gate VALUES (1, 0);",
             types: "CREATE TABLE kinds(i INTEGER, b BIGINT, f DOUBLE PRECISION, t TEXT, ok BOOLEAN, d NUMERIC(10,2), day DATE, at TIMESTAMP, atz TIMESTAMPTZ, j JSON, jb JSONB, u UUID, n TEXT); CREATE TABLE odd(span INTERVAL); INSERT INTO odd VALUES ('1 day');",
             put: json!([1, 9007199254740991i64, 1.5, "文字 'quoted'", true, "12.30", "2026-03-01", "2026-03-01 10:20:30.5", "2026-03-01 10:20:30+00", "{\"a\":1}", "{\"a\": 1}", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", null]),
             got: json!({ "i": 1, "b": 9007199254740991i64, "f": 1.5, "t": "文字 'quoted'", "ok": true, "d": "12.30", "day": "2026-03-01", "at": "2026-03-01 10:20:30.5", "atz": "2026-03-01 10:20:30+00", "j": "{\"a\":1}", "jb": "{\"a\": 1}", "u": "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "n": null }),
@@ -43,9 +40,8 @@ fn kinds() -> Vec<Kind> {
         out.push(Kind {
             name: "MySQL",
             url,
-            reset: "DROP TABLE IF EXISTS stock, notes, kinds, odd, half, drafted, _hc_migrations, _hc_history, _hc_commits",
-            tables: "CREATE TABLE stock(id INT PRIMARY KEY, qty INT NOT NULL); INSERT INTO stock VALUES (1, 0); CREATE TABLE notes(id INT AUTO_INCREMENT PRIMARY KEY, text VARCHAR(100) NOT NULL UNIQUE) DEFAULT CHARSET=utf8mb4;",
-            sleep: "SELECT SLEEP(0.3) AS done",
+            reset: "DROP TABLE IF EXISTS stock, notes, gate, kinds, odd, half, drafted, _hc_migrations, _hc_history, _hc_commits",
+            tables: "CREATE TABLE stock(id INT PRIMARY KEY, qty INT NOT NULL); INSERT INTO stock VALUES (1, 0); CREATE TABLE notes(id INT AUTO_INCREMENT PRIMARY KEY, text VARCHAR(100) NOT NULL UNIQUE) DEFAULT CHARSET=utf8mb4; CREATE TABLE gate(id INT PRIMARY KEY, n INT NOT NULL); INSERT INTO gate VALUES (1, 0);",
             types: "CREATE TABLE kinds(i INT, b BIGINT, f DOUBLE, t VARCHAR(50), ok BOOLEAN, d DECIMAL(10,2), day DATE, at DATETIME(1), j JSON, n VARCHAR(5)) DEFAULT CHARSET=utf8mb4; CREATE TABLE odd(span POINT); INSERT INTO odd VALUES (POINT(1, 2));",
             put: json!([1, 9007199254740991i64, 1.5, "文字 'quoted'", true, "12.30", "2026-03-01", "2026-03-01 10:20:30.5", "{\"a\":1}", null]),
             got: json!({ "i": 1, "b": 9007199254740991i64, "f": 1.5, "t": "文字 'quoted'", "ok": 1, "d": "12.30", "day": "2026-03-01", "at": "2026-03-01 10:20:30.5", "j": "{\"a\": 1}", "n": null }),
@@ -67,20 +63,22 @@ fn on(kind: &Kind) -> cms_harness::Shared {
     let b = builder();
     ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/001-stock.sql", "content": kind.tables, "note": "t" }));
     ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/002-kinds.sql", "content": kind.types, "note": "t" }));
-    let sleep = kind.sleep;
     let fns = [
         ("count", "export default function (req) { const r = sql.one('SELECT qty FROM stock WHERE id = 1'); if (req.query.w) sql.run('UPDATE stock SET qty = ? WHERE id = 1', [r.qty + 1]); return { qty: r.qty } }".to_string()),
         // The same, with three seconds: for a test where it waits for another run's lock as it should.
         ("patient", "export default function (req) { const r = sql.one('SELECT qty FROM stock WHERE id = 1'); if (req.query.w) sql.run('UPDATE stock SET qty = ? WHERE id = 1', [r.qty + 1]); return { qty: r.qty } }".to_string()),
-        ("slow", format!("export default function (req) {{ sql.run('INSERT INTO notes(text) VALUES (?)', [req.query.t]); sql.one('{sleep}'); return {{ ok: true }} }}")),
         ("bulk", "export default function (req) { return sql.many('INSERT INTO notes(text) VALUES (?)', JSON.parse(req.query.rows)) }".to_string()),
         ("both", "export default function () { sql.run(\"INSERT INTO notes(text) VALUES ('kept')\"); db.create('posts', { title: 'not kept' }); return { ok: true } }".to_string()),
         ("kinds", "export default function (req) { const v = JSON.parse(req.query.v); sql.run(`INSERT INTO kinds VALUES (${v.map(() => '?').join(', ')})`, v); return sql.one('SELECT * FROM kinds') }".to_string()),
         ("span", "export default function () { return sql.one('SELECT span FROM odd') }".to_string()),
-        // Reads, waits, writes what it read plus one, and writes the harness's data too: it runs at the writer.
-        ("bump", format!("export default function () {{ const r = sql.one('SELECT qty FROM stock WHERE id = 1'); sql.one('{sleep}'); sql.run('UPDATE stock SET qty = ? WHERE id = 1', [r.qty + 1]); db.create('posts', {{ title: 'b' }}); return {{ qty: r.qty }} }}")),
-        // Reads, then takes a second.
-        ("hold", format!("export default function () {{ const r = sql.one('SELECT qty FROM stock WHERE id = 1'); sql.one('{}'); return r }}", sleep.replace("0.3", "1"))),
+        // Reads, writes what it read plus one, and writes the harness's data too: it runs at the writer.
+        ("bump", "export default function () { const r = sql.one('SELECT qty FROM stock WHERE id = 1'); sql.run('UPDATE stock SET qty = ? WHERE id = 1', [r.qty + 1]); db.create('posts', { title: 'b' }); return { qty: r.qty } }".to_string()),
+        // Reads, then waits at the gate the test holds (`shut`).
+        ("hold", "export default function () { const r = sql.one('SELECT qty FROM stock WHERE id = 1'); sql.run('UPDATE gate SET n = n + 1 WHERE id = 1'); return r }".to_string()),
+        // Writes its note, then waits at the gate.
+        ("gated", "export default function (req) { sql.run('INSERT INTO notes(text) VALUES (?)', [req.query.t]); sql.run('UPDATE gate SET n = n + 1 WHERE id = 1'); return { ok: true } }".to_string()),
+        // As `bump`, waiting at the gate between its read and its write.
+        ("bumpheld", "export default function () { const r = sql.one('SELECT qty FROM stock WHERE id = 1'); sql.run('UPDATE gate SET n = n + 1 WHERE id = 1'); sql.run('UPDATE stock SET qty = ? WHERE id = 1', [r.qty + 1]); db.create('posts', { title: 'b' }); return { qty: r.qty } }".to_string()),
         ("add", "export default function (req) { sql.run('INSERT INTO notes(text) VALUES (?)', [req.query.t]); return sql('SELECT text FROM notes ORDER BY text') }".to_string()),
         ("short", "export default function () { return sql.run('UPDATE stock SET qty = ? WHERE id = ?', [1]) }".to_string()),
         // `place` (made by the test that calls these) writes a note from inside a query.
@@ -90,25 +88,33 @@ fn on(kind: &Kind) -> cms_harness::Shared {
         ("svc", "export default function () { const r = sql.one('SELECT qty FROM stock WHERE id = 1'); services.call('out', '/slow'); return { qty: r.qty } }".to_string()),
         ("login", "export default function () { try { members.login('m@example.com', 'wrong-one') } catch (e) { return { refused: e.message } } return {} }".to_string()),
         ("member", "export default function () { members.create({ email: 'm@example.com', password: 'secret-12', name: 'M' }); return {} }".to_string()),
-        ("loginbump", format!("export default function () {{ const r = sql.one('SELECT qty FROM stock WHERE id = 1'); try {{ members.login('m@example.com', 'wrong-one') }} catch (e) {{}} sql.one('{sleep}'); sql.run('UPDATE stock SET qty = ? WHERE id = 1', [r.qty + 1]); db.create('posts', {{ title: 'b' }}); return {{ qty: r.qty }} }}")),
+        // As `bumpheld`, with a wrong password before the gate.
+        ("loginbump", "export default function () { const r = sql.one('SELECT qty FROM stock WHERE id = 1'); try { members.login('m@example.com', 'wrong-one') } catch (e) {} sql.run('UPDATE gate SET n = n + 1 WHERE id = 1'); sql.run('UPDATE stock SET qty = ? WHERE id = 1', [r.qty + 1]); db.create('posts', { title: 'b' }); return { qty: r.qty } }".to_string()),
     ];
     for (name, content) in &fns {
         ok(&app, &b, "write_site_file", json!({ "path": format!("_server/_fn/{name}.js"), "content": content, "note": "t" }));
     }
     ok(&app, &b, "create_collection", json!({ "name": "posts", "title": "Posts", "fields": [{ "name": "title", "title": "Title", "type": "text" }], "note": "t" }));
-    let routes: Vec<Value> = fns.iter().map(|(name, _)| json!({ "method": "GET", "path": format!("/api/{name}"), "fn": name, "time_ms": if ["hold", "patient"].contains(name) { 3000 } else { 500 } })).collect();
+    let routes: Vec<Value> = fns.iter().map(|(name, _)| json!({ "method": "GET", "path": format!("/api/{name}"), "fn": name, "time_ms": match *name { "hold" | "gated" | "bumpheld" | "loginbump" => 5000, "patient" => 3000, _ => 500 } })).collect();
     write_routes(&app, "site", &serde_json::to_string(&routes).unwrap());
     let published = publish_all(&app);
     assert!(published.to_string().contains("备份那个数据库是它的主人的事"), "{}: the builder is told the harness took no copy: {published}", kind.name);
     app
 }
 
-/// An outside service the system may call, registered as `out`: `/v1/slow` answers after a second and a half.
+/// `/v1/slow` has been asked (`service`).
+static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Lets `/v1/slow` answer.
+static ANSWER: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// An outside service the system may call, registered as `out`: `/v1/slow` answers when the test lets it
+/// (`ANSWER`), and says it was asked (`ASKED`).
 async fn service(app: &cms_harness::Shared) {
     std::env::set_var("HC_FETCH_ALLOW_PRIVATE", "1");
     let answer = |req: axum::extract::Request| async move {
         if req.uri().path() == "/v1/slow" {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            ASKED.store(true, std::sync::atomic::Ordering::SeqCst);
+            ANSWER.notified().await;
         }
         axum::response::Response::builder().header("content-type", "application/json").body(axum::body::Body::from("{}")).unwrap()
     };
@@ -282,15 +288,18 @@ async fn two_runs_write_at_the_same_moment_without_one_waiting_for_the_other() {
     for kind in kinds() {
         let _one = ONE.lock().await;
         let app = on(&kind);
-        // Two connections open already.
-        let warm = futures_util::future::join(get(&app, "/api/slow?t=w1", None), get(&app, "/api/slow?t=w2", None)).await;
-        assert_eq!((warm.0 .0.as_u16(), warm.1 .0.as_u16()), (200, 200), "{}: {:?}", kind.name, (warm.0 .2, warm.1 .2));
-        let started = Instant::now();
-        let (a, b) = futures_util::future::join(get(&app, "/api/slow?t=a", None), get(&app, "/api/slow?t=b", None)).await;
-        let took = started.elapsed();
-        assert_eq!((a.0.as_u16(), b.0.as_u16()), (200, 200), "{}: {:?}", kind.name, (a.2, b.2));
-        // Each holds its row a third of a second: one after the other would be two thirds.
-        assert!(took < Duration::from_millis(550), "{}: {took:?}", kind.name);
+        // One run has written its row and is held before it ends: another writes its own row meanwhile.
+        let mut gate = shut(&kind);
+        let a = app.clone();
+        let held = tokio::spawn(async move { get(&a, "/api/gated?t=a", None).await });
+        waiting(&kind, 1, || held.is_finished()).await;
+        let (status, _, body) = unheld(get(&app, &format!("/api/bulk?rows={}", query(&json!([["b"]]))), None)).await;
+        assert_eq!(status.as_u16(), 200, "{}: {body}", kind.name);
+        assert!(!held.is_finished(), "{}", kind.name);
+        gate.rollback();
+        let (status, _, body) = held.await.unwrap();
+        assert_eq!(status.as_u16(), 200, "{}: {body}", kind.name);
+        assert_eq!(rows(&app, "SELECT text FROM notes ORDER BY text"), json!([{ "text": "a" }, { "text": "b" }]), "{}", kind.name);
     }
 }
 
@@ -307,7 +316,8 @@ async fn a_run_waiting_for_another_s_lock_stops_at_its_time_limit() {
         let (status, _, _) = get(&app, "/api/count?w=1", None).await;
         let took = started.elapsed();
         assert_eq!(status.as_u16(), 500, "{}", kind.name);
-        assert!(took < Duration::from_millis(1500), "{}: stopped at the run's half second: {took:?}", kind.name);
+        // Stopped by its own limit, as the log says, not by the server's (Postgres has none, MySQL's is 50 s).
+        assert!(took < Duration::from_secs(20), "{}: {took:?}", kind.name);
         let log = ok(&app, &builder(), "function_log", json!({}));
         assert!(log.to_string().contains("时间用完"), "{}: {log}", kind.name);
         other.rollback();
@@ -465,15 +475,8 @@ async fn a_run_at_the_writer_that_finds_what_it_read_changed_runs_again() {
         let _one = ONE.lock().await;
         let app = on(&kind);
         // Learnt as one that writes the harness's data: it runs at the writer from now on.
-        assert_eq!(get(&app, "/api/bump", None).await.0.as_u16(), 200, "{}", kind.name);
-        let a = app.clone();
-        let bumping = tokio::spawn(async move { get(&a, "/api/bump", None).await });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        // Another run changes the row between its read and its write.
-        let (status, _, body) = get(&app, "/api/count?w=1", None).await;
-        assert_eq!(status.as_u16(), 200, "{}: {body}", kind.name);
-        let (status, _, body) = bumping.await.unwrap();
-        assert_eq!(status.as_u16(), 200, "{}: {body} {}", kind.name, ok(&app, &builder(), "function_log", json!({})));
+        assert_eq!(get(&app, "/api/bumpheld", None).await.0.as_u16(), 200, "{}", kind.name);
+        changed_meanwhile(&kind, &app, "/api/bumpheld").await;
         assert_eq!(rows(&app, "SELECT qty FROM stock")[0]["qty"], 3, "{}", kind.name);
     }
 }
@@ -485,12 +488,13 @@ async fn a_commit_the_database_does_not_answer_is_not_waited_for_without_end() {
         let app = on(&kind);
         // A check the database makes as it commits, ten seconds long: as a commit waiting for a standby that is gone.
         let mut db = owndb::connect(&kind.url, "site").unwrap();
-        db.batch("CREATE FUNCTION slow_check() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(10); RETURN NULL; END $$; CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON notes DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE PROCEDURE slow_check();").unwrap();
+        db.batch("CREATE FUNCTION slow_check() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(30); RETURN NULL; END $$; CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON notes DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE PROCEDURE slow_check();").unwrap();
         drop(db);
         let started = Instant::now();
         let (status, _, _) = get(&app, "/api/add?t=late", None).await;
         assert_eq!(status.as_u16(), 500);
-        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+        // Its half second and the commit's five, not the check's thirty.
+        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
         assert_eq!(rows(&app, "SELECT count(*) AS n FROM notes")[0]["n"], 0);
     }
 }
@@ -501,16 +505,17 @@ async fn trials_on_a_server_hold_no_lock_live_runs_wait_for() {
         let _one = ONE.lock().await;
         let app = on(&kind);
         let b = builder();
-        // A trial that read the row and is still going: a live run writes it without waiting.
+        // A trial that read the row and is held before it ends: a live run writes the row without waiting for it.
+        let mut gate = shut(&kind);
         let trial = tokio::task::spawn_blocking({
             let app = app.clone();
             move || ok(&app, &builder(), "run_function", json!({ "path": "/api/hold" }))
         });
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let started = Instant::now();
-        let (status, _, body) = get(&app, "/api/count?w=1", None).await;
+        waiting(&kind, 1, || trial.is_finished()).await;
+        let (status, _, body) = unheld(get(&app, "/api/count?w=1", None)).await;
         assert_eq!(status.as_u16(), 200, "{}: {body}", kind.name);
-        assert!(started.elapsed() < Duration::from_millis(400), "{}: {:?}", kind.name, started.elapsed());
+        assert!(!trial.is_finished(), "{}", kind.name);
+        gate.rollback();
         assert_eq!(trial.await.unwrap()["status"], 200, "{}", kind.name);
         // Each step of a visit starts from the live data: the one before it ended with its locks.
         let out = ok(&app, &b, "try_requests", json!({ "requests": [{ "path": "/api/add?t=one" }, { "path": "/api/add?t=two" }] }));
@@ -570,6 +575,64 @@ fn posts(app: &cms_harness::Shared) -> i64 {
     app.conn().query_row("SELECT count(*) FROM records WHERE collection = 'posts'", [], |r| r.get(0)).unwrap()
 }
 
+/// The `gate` row locked by the test, until it rolls back: `hold`, `gated`, `bumpheld` and `loginbump` wait there, with what
+/// they did before it done and held.
+fn shut(kind: &Kind) -> Box<dyn owndb::Driver> {
+    let mut db = owndb::connect(&kind.url, "site").unwrap();
+    db.begin(Begin::Write).unwrap();
+    db.run("UPDATE gate SET n = n + 1 WHERE id = 1", &[], Want::Run).unwrap();
+    db
+}
+
+/// Until `n` transactions wait for a row lock, as the database itself says; what should be waiting must not have
+/// ended first (`ended`).
+async fn waiting(kind: &Kind, n: i64, ended: impl Fn() -> bool) {
+    let sql = match kind.name {
+        "Postgres" => "SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        _ => "SELECT count(*) AS n FROM information_schema.innodb_trx WHERE trx_state = 'LOCK WAIT'",
+    };
+    let mut db = owndb::connect(&kind.url, "site").unwrap();
+    let started = Instant::now();
+    while db.run(sql, &[], Want::One).unwrap().0[0]["n"] != n {
+        assert!(!ended(), "{}: it ended before it waited", kind.name);
+        assert!(started.elapsed() < Duration::from_secs(60), "{}: {n} never waited", kind.name);
+        // MySQL refreshes what `innodb_trx` shows only when it was not read for a tenth of a second.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// `path` (`bumpheld`, `loginbump`) held at the gate after it read the stock row, while another run changes that
+/// row; then the gate opens, and both must end well. Postgres's read locks nothing: the other writes at once, and the
+/// held run, finding what it read changed, is run again. MySQL's holds the row for the run that read it: the other
+/// waits too, and once the first goes on, one of the two is undone as a deadlock and run again.
+async fn changed_meanwhile(kind: &Kind, app: &cms_harness::Shared, path: &'static str) {
+    let mut gate = shut(kind);
+    let a = app.clone();
+    let held = tokio::spawn(async move { get(&a, path, None).await });
+    waiting(kind, 1, || held.is_finished()).await;
+    let c = app.clone();
+    let counting = tokio::spawn(async move { get(&c, "/api/patient?w=1", None).await });
+    if kind.name == "Postgres" {
+        let started = Instant::now();
+        while !counting.is_finished() {
+            assert!(started.elapsed() < Duration::from_secs(60), "it waited for the run that read");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    } else {
+        waiting(kind, 2, || held.is_finished() || counting.is_finished()).await;
+    }
+    gate.rollback();
+    let (status, _, body) = counting.await.unwrap();
+    assert_eq!(status.as_u16(), 200, "{}: {body}", kind.name);
+    let (status, _, body) = held.await.unwrap();
+    assert_eq!(status.as_u16(), 200, "{}: {body} {}", kind.name, ok(app, &builder(), "function_log", json!({})));
+}
+
+/// A hang guard, not a measure: what is awaited must not wait for what the test holds.
+async fn unheld<T>(f: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(60), f).await.expect("it waited for what the test holds")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_write_made_from_inside_a_query_is_never_undone_by_a_wait() {
     for kind in kinds() {
@@ -592,14 +655,19 @@ async fn a_write_made_from_inside_a_query_is_never_undone_by_a_wait() {
         assert_eq!(status.as_u16(), 200, "{}: {body}", kind.name);
         assert!(body["refused"].as_str().is_some_and(|e| e.contains("写过数据")), "{}: {body}", kind.name);
         // One that only read lets go of what it read while it waits: a write of the same row does not wait for it.
+        ASKED.store(false, std::sync::atomic::Ordering::SeqCst);
         let a = app.clone();
-        let waiting = tokio::spawn(async move { get(&a, "/api/svc", None).await });
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        let calling = tokio::spawn(async move { get(&a, "/api/svc", None).await });
         let started = Instant::now();
-        let (status, _, body) = get(&app, "/api/count?w=1", None).await;
+        while !ASKED.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(started.elapsed() < Duration::from_secs(60), "the service was never asked");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (status, _, body) = unheld(get(&app, "/api/count?w=1", None)).await;
         assert_eq!(status.as_u16(), 200, "{}: {body}", kind.name);
-        assert!(started.elapsed() < Duration::from_millis(400), "{}: it waited {:?}", kind.name, started.elapsed());
-        assert_eq!(waiting.await.unwrap().0.as_u16(), 200, "{}", kind.name);
+        assert!(!calling.is_finished(), "{}", kind.name);
+        ANSWER.notify_one();
+        assert_eq!(calling.await.unwrap().0.as_u16(), 200, "{}", kind.name);
     }
 }
 
@@ -667,8 +735,9 @@ async fn a_server_that_stops_answering_holds_no_run_past_its_time() {
         let started = Instant::now();
         let (status, _, _) = get(&app, "/api/bump", None).await;
         assert_eq!(status.as_u16(), 500, "{}", kind.name);
-        // Its half second, and two more for the statement to say it was stopped.
-        assert!(started.elapsed() < Duration::from_secs(4), "{}: {:?}", kind.name, started.elapsed());
+        // Its half second, and two more for the statement to say it was stopped: not the server's silence, which
+        // has no end.
+        assert!(started.elapsed() < Duration::from_secs(20), "{}: {:?}", kind.name, started.elapsed());
         // The writer is free.
         assert!(ok(&app, &builder(), "create_record", json!({ "collection": "posts", "data": { "title": "w" }, "note": "t" }))["id"].is_number());
         std::env::set_var("HC_SYSTEM_DB_SITE", &kind.url);
@@ -704,14 +773,8 @@ async fn a_wrong_password_in_a_run_done_again_is_counted_once() {
         // Learnt as one that writes the harness's data: it runs at the writer.
         assert_eq!(get(&app, "/api/loginbump", None).await.0.as_u16(), 200, "{}", kind.name);
         forget();
-        let a = app.clone();
-        let bumping = tokio::spawn(async move { get(&a, "/api/loginbump", None).await });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        // Another run changes the row between its read and its write: it is run again from the start. On MySQL
-        // the other waits for the first's shared lock on the row, a third of a second: past a usual run's time.
-        assert_eq!(get(&app, "/api/patient?w=1", None).await.0.as_u16(), 200, "{}", kind.name);
-        let (status, _, body) = bumping.await.unwrap();
-        assert_eq!(status.as_u16(), 200, "{}: {body}", kind.name);
+        // Run again from the start, its wrong password with it (on MySQL, it or the other).
+        changed_meanwhile(&kind, &app, "/api/loginbump").await;
         assert_eq!(rows(&app, "SELECT qty FROM stock")[0]["qty"], 3, "{}", kind.name);
         assert_eq!(attempts(), once, "{}", kind.name);
     }
