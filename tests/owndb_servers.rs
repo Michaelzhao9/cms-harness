@@ -1055,3 +1055,49 @@ async fn the_rows_of_commits_are_taken_away_as_fast_as_they_come() {
         assert_eq!(here, 0, "{}", kind.name);
     }
 }
+
+/// A run that used its own database and then failed at its commit there is still known for what it did: it writes,
+/// and it did what a run in a batch may not. So it never waits in a batch (`calls::run_live` asks
+/// `Outcome::may_wait`, as it asks whether it may join one next time): no later run's statement can undo the batch
+/// and run it again, its writes there made twice. Each way its commit can fail: its answer lost and not found out
+/// in time (not known whether it was kept: it leaves its row to check), never sent (refused), and kept there with
+/// the harness's half then refused. What the server learnt of it is read here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_whose_own_commit_failed_is_still_one_that_used_its_own_database() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let site = app.site();
+        let path = "/_server/_fn/both";
+        let learnt = || (site.fn_writes.lock().unwrap().contains(path), site.fn_quick.lock().unwrap().contains(path));
+        let to_check = || site.read().query_row("SELECT count(*) FROM runs_to_check", [], |r| r.get::<_, i64>(0)).unwrap();
+        // Learnt as one that writes.
+        assert_eq!(get(&app, "/api/both", None).await.0.as_u16(), 200, "{}", kind.name);
+        for (cut, said) in [(Cut::Gone(b"COMMIT"), "不知道"), (Cut::Ask(b"COMMIT"), "没有确认提交")] {
+            owndb::connect(&kind.url, "site").unwrap().batch("DELETE FROM notes").unwrap();
+            let proxy = Proxy::before(&kind.url);
+            std::env::set_var("HC_SYSTEM_DB_SITE", proxy.url(&kind.url));
+            assert_eq!(get(&app, "/api/count", None).await.0.as_u16(), 200, "{}", kind.name);
+            // As if its earlier runs had been quick and harmless.
+            site.fn_quick.lock().unwrap().insert(path.to_string());
+            let checked = to_check();
+            proxy.set(cut);
+            let (status, _, body) = get(&app, "/api/both", None).await;
+            let log = ok(&app, &builder(), "function_log", json!({})).to_string();
+            assert_eq!(status.as_u16(), 500, "{}: {body}", kind.name);
+            assert!(log.contains(said), "{}: {log}", kind.name);
+            assert_eq!(learnt(), (true, false), "{} ({said}): learnt as one that writes, and that may not join or wait in a batch", kind.name);
+            assert_eq!(to_check() - checked, i64::from(said == "不知道"), "{} ({said}): a run whose commit is not known leaves its row to check", kind.name);
+            std::env::set_var("HC_SYSTEM_DB_SITE", &kind.url);
+        }
+        // Kept there; the harness's half, the row that names that commit with it, refused.
+        site.conn().execute_batch("CREATE TRIGGER no_note BEFORE INSERT ON own_commits BEGIN SELECT RAISE(ABORT, 'refused on purpose'); END;").unwrap();
+        site.fn_quick.lock().unwrap().insert(path.to_string());
+        let (status, _, body) = get(&app, "/api/both", None).await;
+        let log = ok(&app, &builder(), "function_log", json!({})).to_string();
+        assert_eq!(status.as_u16(), 500, "{}: {body}", kind.name);
+        assert!(log.contains("refused on purpose") && log.contains("已经存下了"), "{}: {log}", kind.name);
+        assert_eq!(learnt(), (true, false), "{} (kept there, refused here): learnt as one that writes, and that may not join or wait in a batch", kind.name);
+        site.conn().execute_batch("DROP TRIGGER no_note").unwrap();
+    }
+}

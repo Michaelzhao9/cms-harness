@@ -494,6 +494,21 @@ fn a_batch_undone_by_a_later_run_s_statement_tells_the_runs_before_it() {
     }
 }
 
+/// With no batch open, a transaction left open on the writer is nobody's (no path is known to leave one): the run
+/// that begins the next batch undoes it first, so that what that run writes is committed, and seen by a reader.
+#[test]
+fn a_transaction_nobody_owns_is_undone_before_a_batch_begins() {
+    use cms_harness::systems::End;
+    let app = system(pooled_app());
+    let site = app.site();
+    site.conn().execute_batch("BEGIN; INSERT INTO boom_parent(id) VALUES (1)").unwrap();
+    let run = site.join(false);
+    run.execute("INSERT INTO boom_parent(id) VALUES (2)", []).unwrap();
+    assert_eq!(run.finish(false, vec![]), End::Kept);
+    let seen: Vec<i64> = site.read().prepare("SELECT id FROM boom_parent ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(seen, [2], "the stray transaction undone, the run's write committed");
+}
+
 /// The server's binary on `dir`, once it says it has started; with its port.
 fn serve(dir: &std::path::Path) -> (std::process::Child, u16) {
     use std::io::BufRead;

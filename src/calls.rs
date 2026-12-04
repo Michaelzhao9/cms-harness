@@ -198,7 +198,7 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
             // refused at the door, or that did what a batch may not (its own database, a service, a password),
             // commits it at once.
             let (may_wait, signals) = match &mut ran {
-                Ran::Answered(_, Some(run)) => (!alone && !run.1.kept_own && !run.1.alone, std::mem::take(&mut run.1.signals)),
+                Ran::Answered(_, Some(run)) => (!alone && run.1.may_wait(), std::mem::take(&mut run.1.signals)),
                 _ => (false, vec![]),
             };
             let end = conn.finish(may_wait, signals);
@@ -254,7 +254,8 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
             // A run that calls a service (Outside services) stays on a reader while it waits, and moves to the
             // writer only when it starts to write: it is known to call a service first and write after.
             (Ran::Fetches, _) => {
-                let _ = app.fn_writes.lock().unwrap_or_else(|e| e.into_inner()).remove(&call.path);
+                learn(&app.fn_writes, &call.path, false);
+                learn(&app.fn_quick, &call.path, false);
                 on_reader(&app, &call, &who, true).unwrap_or_else(|| said(500, func::FAILED))
             }
             (Ran::Writes | Ran::Alone, _) => said(500, func::FAILED),
@@ -270,7 +271,9 @@ pub async fn run_live(app: Arc<System>, call: Call, who: Who) -> Said {
 /// without end. Learning again costs a run on a reader first, or a commit of its own: never a wrong answer.
 fn learn(what: &std::sync::Mutex<std::collections::HashSet<String>>, at: &str, yes: bool) {
     let mut set = what.lock().unwrap_or_else(|e| e.into_inner());
-    if !yes {
+    // An address over 1 KB, which no real one is, is not learnt (its runs start on a reader, and commit alone): the
+    // sets stay small however long the made-up ones are.
+    if !yes || at.len() > 1024 {
         set.remove(at);
         return;
     }

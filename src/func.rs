@@ -682,6 +682,20 @@ impl Outcome {
     pub fn unrecorded(&self) -> bool {
         !self.logged && (self.error.is_some() || !self.logs.is_empty())
     }
+
+    /// It may leave its batch open for another run and wait for the commit (`Joined::finish`): it kept nothing in
+    /// its own database and did nothing a batch may not, so a run again after a later run undid the batch does
+    /// nothing twice.
+    pub fn may_wait(&self) -> bool {
+        !self.kept_own && !self.alone
+    }
+
+    /// It failed after all, once what the script answered was read: its answer goes. What it did stays (`wrote`,
+    /// `again`, `alone`): a run that used its own database and then failed at its commit there still may not wait
+    /// in a batch, and is still learnt as one that writes.
+    fn fail(&mut self, error: String) {
+        (self.status, self.body, self.error) = (500, Value::Null, Some(error));
+    }
 }
 
 /// Why a run stopped at once, to be run again elsewhere.
@@ -1953,7 +1967,7 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
     // What it wrote to its own database cannot be kept (a conflict with another run, a statement that ended its
     // transaction): neither can the rest.
     if let (Some(e), Again::No) = (own.ended(), again) {
-        out = failed(e.to_string(), std::mem::take(&mut out.logs));
+        out.fail(e.to_string());
     }
     let keep = keep && out.error.is_none();
     // The system's own database first, the harness's after: the first is the one that can refuse (a server gone, a
@@ -1986,7 +2000,7 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
                     format!("提交时和系统自己的数据库断了线，它有没有存下这次运行写进去的改动，现在不知道；其余的改动都撤回了。harness 连得上它以后会查清楚，结果记在函数日志和后台的运维页上。再做一次之前先看一下系统自己的数据，免得同一件事做两次：{e}")
                 }
             };
-            out = failed(said, std::mem::take(&mut out.logs));
+            out.fail(said);
             out.unsure = unsure;
             out.ms = started.elapsed().as_millis() as u64;
             return out;
@@ -2049,8 +2063,8 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
             None => whole.release(),
         });
         match done {
-            Err(e) if own_kept => out = failed(format!("{}。{OWN_KEPT}", db(e)), std::mem::take(&mut out.logs)),
-            Err(e) => out = failed(db(e), std::mem::take(&mut out.logs)),
+            Err(e) if own_kept => out.fail(format!("{}。{OWN_KEPT}", db(e))),
+            Err(e) => out.fail(db(e)),
             Ok(()) => {
                 (out.logged, out.kept_own) = (log_here, own_kept);
                 // In a batch they wait for its commit (`Joined::finish`).
@@ -2609,4 +2623,22 @@ impl From<&RunFunction> for RequestAsWritten {
 pub(crate) fn pairs(text: &str) -> Vec<(String, String)> {
     let decode = |s: &str| percent_encoding::percent_decode_str(&s.replace('+', " ")).decode_utf8_lossy().into_owned();
     text.split('&').filter(|p| !p.is_empty()).map(|p| p.split_once('=').unwrap_or((p, ""))).map(|(k, v)| (decode(k), decode(v))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A run that wrote and used its own database (`alone`), failed once its answer was read, at each place that does
+    /// so (its own transaction ended; its own database refused the commit, or did not say whether it kept it; kept
+    /// there and the harness's half refused): it still says what it did, so it never waits in a batch.
+    #[test]
+    fn a_run_that_failed_after_its_answer_still_says_what_it_did() {
+        for why in ["its own transaction ended", "refused", "not known whether kept", OWN_KEPT] {
+            let mut out = Outcome { status: 200, body: json!({ "ok": true }), wrote: true, alone: true, ..Default::default() };
+            out.fail(why.to_string());
+            assert_eq!((out.status, &out.body, out.error.as_deref()), (500, &Value::Null, Some(why)));
+            assert_eq!((out.wrote, out.alone, out.may_wait()), (true, true, false), "{why}");
+        }
+    }
 }

@@ -567,3 +567,25 @@ async fn a_run_to_check_stays_on_the_operations_page_until_a_person_has_seen_it(
     let (_, _, page) = get_with(&app, "/admin/ops", Some(&builder.0)).await;
     assert!(!page.contains("api&#x2f;order") && !page.contains("要核对的运行"), "{page}");
 }
+
+/// A run that used its own database and then cannot keep what it wrote there (here a statement of its own ended its
+/// transaction there, `INSERT OR ROLLBACK`, and the script went on and answered well) fails, and is still known for
+/// what it did: it writes, and it did what a run in a batch may not. So it never waits in a batch (`calls::run_live`
+/// asks `Outcome::may_wait`, as it asks whether it may join one next time): no later run's statement can undo the
+/// batch and run it again, its writes there made twice. What the server learnt of it is read here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_run_whose_own_transaction_ended_is_still_one_that_used_its_own_database() {
+    let app = pooled_app();
+    back_end_and(&app, &[("ended", "export default function (req) { db.create('posts', { title: req.query.t }); sql.run('INSERT INTO notes(text) VALUES (?)', [req.query.t]); try { sql.run('INSERT OR ROLLBACK INTO notes(text) VALUES (?)', [req.query.t]) } catch (e) {} return { ok: true } }")]);
+    let site = app.site();
+    let path = "/_server/_fn/ended";
+    for t in ["first", "second"] {
+        // As if its earlier runs had been quick and harmless.
+        site.fn_quick.lock().unwrap().insert(path.to_string());
+        let (status, _, body) = get(&app, &format!("/api/ended?t={t}"), None).await;
+        assert_eq!(status.as_u16(), 500, "{body}");
+        assert_eq!(rows(&app, "SELECT count(*) AS n FROM notes"), json!([{ "n": 0 }]));
+        let (writes, quick) = (site.fn_writes.lock().unwrap().contains(path), site.fn_quick.lock().unwrap().contains(path));
+        assert_eq!((writes, quick), (true, false), "{t}: learnt as one that writes, and that may not join or wait in a batch");
+    }
+}
