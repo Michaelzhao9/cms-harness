@@ -439,6 +439,8 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
         match (site::is_binary(path), files.is_some()) {
             (false, true) if *size > MAX_TEXT_ON_DISK => return Err(refused(format!("“{path}”是文本文件，有 {} MB；文本文件一个最多 {} MB。", size >> 20, MAX_TEXT_ON_DISK >> 20))),
             (false, false) if *size > MAX_TEXT as u64 => skip(path, "太大：一个文件最多 5 MB".into()),
+            // Into a row, as every release before it: left out and said, as before, with how to lift the limit.
+            (true, false) if *size > site::MAX_BINARY_BYTES as u64 => skip(path, crate::blobs::closed("太大")),
             _ => wanted.push((*i, path.to_string(), *size)),
         }
     }
@@ -453,10 +455,6 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
         }
         None => {
             let total: u64 = wanted.iter().map(|(_, _, n)| n).sum();
-            let one = wanted.iter().filter(|(_, p, n)| site::is_binary(p) && *n > site::MAX_BINARY_BYTES as u64).map(|(_, p, n)| (p, n)).next();
-            if let Some((p, n)) = one {
-                return Err(refused(crate::blobs::closed(&format!("“{p}”有 {} MB", mb(*n)))));
-            }
             if total > site::MAX_BUNDLE_BYTES as u64 {
                 return Err(refused(crate::blobs::closed(&format!("这个项目解压后有 {} MB（图片等文件 {} MB）", mb(total), mb(binaries)))));
             }

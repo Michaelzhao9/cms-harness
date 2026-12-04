@@ -283,10 +283,19 @@ fn a_file_longer_or_shorter_than_its_zip_says_refuses_the_zip() {
 #[test]
 fn where_binaries_go_into_rows_todays_limits_hold_and_say_how_to_lift_them() {
     let app = pooled_app();
+    // A binary over 5 MB is left out, as before, and the rest comes in; the reason says how to lift the limit.
     let big = picture(6 << 20, 9);
-    let e = err(&app, &builder(), "wrap_project", wrap_args(&zip_of(&[("index.html", b"<h1>x</h1>"), ("a.png", &big)])));
-    assert!(e.contains("HC_SITE_FILES=disk") && e.contains("a.png"), "{e}");
-    assert_eq!(rows(&app), 0);
+    let out = ok(&app, &builder(), "wrap_project", wrap_args(&zip_of(&[("index.html", b"<h1>x</h1>"), ("a.png", &big)])));
+    let skipped = out["skipped"].to_string();
+    assert!(skipped.contains("a.png") && skipped.contains("5 MB") && skipped.contains("HC_SITE_FILES=disk"), "{out}");
+    assert!(row(&app, "index.html").is_some() && row(&app, "a.png").is_none(), "{out}");
+    // More than 50 MB in all is still refused whole.
+    let many: Vec<(String, Vec<u8>)> = (0..14).map(|i| (format!("p{i}.png"), picture(4 << 20, i as u8))).collect();
+    let mut files: Vec<(&str, &[u8])> = many.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    files.push(("index.html", b"<h1>y</h1>"));
+    let e = err(&app, &builder(), "wrap_project", wrap_args(&zip_of(&files)));
+    assert!(e.contains("HC_SITE_FILES=disk") && e.contains("MB"), "{e}");
+    assert!(row(&app, "p0.png").is_none());
     let e = cms_harness::blobs::start(&app.site(), "builder", 60 << 20, "site.zip").err().unwrap();
     assert!(e.contains("HC_SITE_FILES=disk") && e.contains("60 MB"), "{e}");
     assert!(cms_harness::blobs::start(&app.site(), "builder", 40 << 20, "site.zip").is_ok());
