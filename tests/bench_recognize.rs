@@ -9,14 +9,52 @@
 //!   OWN=50000 /usr/bin/time -l cargo test --release --test bench_recognize -- --ignored --nocapture
 //!
 //! With GOLDEN, the lens and everything `read_recognized` gives are written there, to compare one build's
-//! results with another's.
+//! results with another's. With END=<name>, the site goes into a surface of that name; with ROOT=1, every address a
+//! page names is written from the root (`/assets/…`), as build tools write them; with MOVE=<from>=<to>, a folder
+//! is renamed in every path and every text (`MOVE=assets/=_astro/`); with GROW=1, every page then gets 30 more
+//! elements in its frame and is recognized again, to count the lists that keep their id.
 mod common;
 use cms_harness::db::params;
 use cms_harness::recognize;
 use common::*;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use sha2::Digest;
 use std::time::Instant;
+
+/// `address` on the page at `from` as a path from the site's root, `None` when it leaves the site.
+fn rooted(from: &str, address: &str) -> Option<String> {
+    if address.is_empty() || address.starts_with(['/', '#', '?']) || address.contains(':') {
+        return None;
+    }
+    let mut parts: Vec<&str> = from.split('/').collect();
+    parts.pop();
+    for seg in address.split('/') {
+        match seg {
+            "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+/// `html` (the page at `from`) with each `href="…"` and `src="…"` that stays in the site written from the root.
+fn from_root(from: &str, html: &str) -> String {
+    let mut out = String::with_capacity(html.len() + html.len() / 10);
+    let mut rest = html;
+    while let Some(at) = ["href=\"", "src=\""].iter().filter_map(|k| rest.find(k).map(|i| i + k.len())).min() {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let end = rest.find('"').unwrap_or(rest.len());
+        out.push_str(&rooted(from, &rest[..end]).unwrap_or_else(|| rest[..end].to_string()));
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
@@ -34,8 +72,8 @@ fn files_under(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(Str
 }
 
 /// Everything recognized on the site, unbounded, as the first `read_recognized` wrote it: what it gives part of.
-fn read_all(app: &cms_harness::Shared) -> Value {
-    let mut all = recognize::read_all(&app.site().read(), "").unwrap();
+fn read_all(app: &cms_harness::Shared, end: &str) -> Value {
+    let mut all = recognize::read_all(&app.site().read(), end).unwrap();
     all.as_object_mut().unwrap().remove("truncated");
     for p in all["pictures"].as_array_mut().unwrap() {
         p.as_object_mut().unwrap().remove("uses");
@@ -76,18 +114,41 @@ fn what_recognizing_a_big_export_costs() {
     }
     let app = pooled_app();
     let sys = app.site();
+    let end = std::env::var("END").unwrap_or_default();
+    if !end.is_empty() {
+        ok(&app, &builder(), "set_end", json!({ "name": end, "title": end, "note": "bench" }));
+    }
+    let moved = std::env::var("MOVE").ok().and_then(|m| m.split_once('=').map(|(a, b)| (a.to_string(), b.to_string())));
+    let root = std::env::var("ROOT").is_ok_and(|r| r == "1");
     let t = Instant::now();
     let (mut pages, mut bytes) = (0, 0u64);
     {
         let conn = sys.conn();
         conn.execute_batch("BEGIN").unwrap();
         for (i, (path, at)) in files.iter().enumerate() {
-            let data = match at {
+            let mut data = match at {
                 Some(at) => std::fs::read(at).unwrap(),
                 None => own_shape(i).into_bytes(),
             };
+            let mut path = path.clone();
+            if !cms_harness::site::is_binary(&path) {
+                let mut text = String::from_utf8(data).unwrap();
+                if root && path.ends_with(".html") {
+                    text = from_root(&path, &text);
+                }
+                if let Some((a, b)) = &moved {
+                    text = text.replace(a.as_str(), b);
+                }
+                data = text.into_bytes();
+            }
+            if let Some((a, b)) = &moved {
+                path = path.replace(a.as_str(), b);
+            }
+            if !end.is_empty() {
+                path = format!("{end}/{path}");
+            }
             bytes += data.len() as u64;
-            let stored = if cms_harness::site::is_binary(path) {
+            let stored = if cms_harness::site::is_binary(&path) {
                 json!({ "blob": hex::encode(sha2::Sha256::digest(&data)), "size": data.len() }).to_string()
             } else {
                 pages += usize::from(path.ends_with(".html"));
@@ -101,20 +162,88 @@ fn what_recognizing_a_big_export_costs() {
 
     for round in ["first", "again"] {
         let t = Instant::now();
-        let found = recognize::run(&sys.conn(), &builder(), "", "bench").unwrap();
+        let found = recognize::run(&sys.conn(), &builder(), &end, "bench").unwrap();
         println!("{:<44} {:>9.0} ms  ({} lists, {} single pages)", format!("recognize ({round})"), ms(t), found["families"].as_array().map_or(0, Vec::len), found["single_pages"]);
+        if round == "first" {
+            println!("  found: pictures {}, error {}", found["pictures"], found["error"]);
+        }
     }
     for round in ["first", "again"] {
         let t = Instant::now();
-        let seen = ok(&app, &reader(), "read_recognized", json!({ "rows": 5 }));
+        let seen = ok(&app, &reader(), "read_recognized", json!({ "rows": 5, "end": end }));
         println!("{:<44} {:>9.0} ms  ({} bytes)", format!("read_recognized rows 5 ({round})"), ms(t), seen.to_string().len());
+    }
+    let lens_text = cms_harness::site::file(&sys.conn(), cms_harness::site::Mode::Preview, recognize::LENS).unwrap().unwrap_or_default();
+    let lens: Value = serde_json::from_str(&lens_text).unwrap_or_default();
+    println!("lens: {} bytes, {} families", lens_text.len(), lens["families"].as_array().map_or(0, Vec::len));
+    let all = recognize::read_all(&sys.conn(), &end).unwrap();
+    for l in all["lists"].as_array().into_iter().flatten() {
+        let fields: Vec<String> = l["fields"].as_array().into_iter().flatten().map(|f| format!("{}:{}", f["name"].as_str().unwrap_or("-"), f["kind"].as_str().unwrap_or("-"))).collect();
+        println!("  list {} ({} pages): {}", l["name"].as_str().unwrap_or("-"), l["pages"], fields.join(", "));
+    }
+    let pictures = all["pictures"].as_array().cloned().unwrap_or_default();
+    let used = pictures.iter().filter(|p| p["on_pages"].as_u64().unwrap_or(0) > 0 || p["stylesheets"].as_array().is_some_and(|s| !s.is_empty())).count();
+    let used_by: usize = pictures.iter().map(|p| p["used_by"].as_array().map_or(0, Vec::len)).sum();
+    let listing_pages: u64 = all["listings"].as_array().into_iter().flatten().filter_map(|l| l["pages"].as_u64()).sum();
+    let elsewhere = all["forms"].as_array().into_iter().flatten().filter(|f| f["elsewhere"] == true).count();
+    println!(
+        "  pictures {} (used {}, shown by rows {}), listing pages {}, other pages {}, forms {} ({} elsewhere)",
+        pictures.len(),
+        used,
+        used_by,
+        listing_pages,
+        all["other_pages"].as_array().map_or(0, Vec::len),
+        all["forms"].as_array().map_or(0, Vec::len),
+        elsewhere
+    );
+    if std::env::var("GROW").is_ok_and(|g| g == "1") {
+        let family_of = |all: &Value| -> HashMap<String, String> {
+            let mut of: HashMap<String, String> = all["other_pages"].as_array().into_iter().flatten().filter_map(|p| Some((p.as_str()?.to_string(), String::new()))).collect();
+            for l in all["lists"].as_array().into_iter().flatten() {
+                for r in l["rows"].as_array().into_iter().flatten() {
+                    of.insert(r["page"].as_str().unwrap_or_default().to_string(), l["id"].as_str().unwrap_or_default().to_string());
+                }
+            }
+            of
+        };
+        let was = family_of(&all);
+        let ids: Vec<String> = lens["families"].as_array().into_iter().flatten().filter(|f| f["listing_of"].is_null()).filter_map(|f| f["id"].as_str().map(String::from)).collect();
+        let frame: String = (0..30).map(|k| format!("<span class=\"grown-{}{}\"></span>", (b'a' + (k / 26) as u8) as char, (b'a' + (k % 26) as u8) as char)).collect();
+        let conn = sys.conn();
+        conn.execute_batch("BEGIN").unwrap();
+        let paths: Vec<String> = conn.prepare("SELECT path FROM site_files WHERE path LIKE '%.html'").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        for p in paths {
+            let text = cms_harness::site::file(&conn, cms_harness::site::Mode::Preview, &p).unwrap().unwrap_or_default();
+            let Some(at) = text.find("<body").and_then(|i| text[i..].find('>').map(|j| i + j + 1)) else { continue };
+            let grown = format!("{}<div class=\"grown\">{frame}</div>{}", &text[..at], &text[at..]);
+            conn.execute("UPDATE site_files SET draft = ?2 WHERE path = ?1", params![p, json!(grown).to_string()]).unwrap();
+        }
+        conn.execute_batch("COMMIT").unwrap();
+        drop(conn);
+        recognize::run(&sys.conn(), &builder(), &end, "bench").unwrap();
+        let after: Value = serde_json::from_str(&cms_harness::site::file(&sys.conn(), cms_harness::site::Mode::Preview, recognize::LENS).unwrap().unwrap_or_default()).unwrap_or_default();
+        let kept = after["families"].as_array().into_iter().flatten().filter(|f| f["id"].as_str().is_some_and(|id| ids.iter().any(|x| x == id))).count();
+        println!("after the frame grew by 30 elements: {kept} of {} lists kept their id", ids.len());
+        // A page is in the same family when its family before and after are each other's main match.
+        let now_all = recognize::read_all(&sys.conn(), &end).unwrap();
+        let now = family_of(&now_all);
+        let mut pairs: HashMap<(&str, &str), usize> = HashMap::new();
+        for (p, b) in &was {
+            *pairs.entry((b.as_str(), now.get(p).map_or("?", String::as_str))).or_default() += 1;
+        }
+        let best = |of_b: bool, key: &str| pairs.iter().filter(|((b, a), _)| if of_b { *b == key } else { *a == key }).max_by_key(|(k, n)| (**n, std::cmp::Reverse(**k))).map(|(k, _)| *k);
+        let same: usize = pairs.iter().filter(|((b, a), _)| best(true, b) == Some((b, a)) && best(false, a) == Some((b, a))).map(|(_, n)| n).sum();
+        println!("  pages whose family changed: {} of {}", was.len() - same, was.len());
+        for l in now_all["lists"].as_array().into_iter().flatten() {
+            println!("  list {} {} ({} pages)", l["id"].as_str().unwrap_or_default(), l["name"].as_str().unwrap_or_default(), l["pages"]);
+        }
     }
     if let Some(golden) = std::env::var_os("GOLDEN") {
         let golden = std::path::Path::new(&golden);
         std::fs::create_dir_all(golden).unwrap();
         let lens = cms_harness::site::file(&sys.conn(), cms_harness::site::Mode::Preview, recognize::LENS).unwrap().unwrap_or_default();
         std::fs::write(golden.join("lens.json"), lens).unwrap();
-        std::fs::write(golden.join("read.json"), serde_json::to_string_pretty(&read_all(&app)).unwrap()).unwrap();
+        std::fs::write(golden.join("read.json"), serde_json::to_string_pretty(&read_all(&app, &end)).unwrap()).unwrap();
         println!("golden written to {}", golden.display());
     }
 }

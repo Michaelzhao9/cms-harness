@@ -17,8 +17,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Where the lens is kept: among the system's own back-end files, drafted like them.
 pub const LENS: &str = "_server/lens.json";
-/// Pages that share this much of their skeleton (Jaccard over element paths) are one family.
-const SAME: f64 = 0.8;
+/// Pages whose own parts (their skeleton less their language's frame, `frame_of`) share this much (Jaccard over
+/// element paths) are one family: so how large a frame two page types share decides nothing. On the generated
+/// exports (small, large, huge) every page stays in its family from 0.4 to 0.8, and their news pages, whose own
+/// parts are nine tenths of a product page's, are told from the products below 0.36.
+const SAME: f64 = 0.5;
 /// A family has at least this many pages: fewer is a page of its own.
 const MIN_PAGES: usize = 3;
 /// A place in this share of a family's pages is part of its skeleton.
@@ -47,6 +50,12 @@ const SAMPLE_BYTES: usize = 64 << 20;
 const MAX_FIELDS: usize = 1000;
 /// The top navigation is its first this many links.
 const MAX_NAV: usize = 200;
+/// The words of at most this many links and filter entries are kept, each this long at most: what tells a value
+/// that has a page of its own (`kind_of`).
+const MAX_WORDS: usize = 100_000;
+const WORD_CHARS: usize = 80;
+/// A family keeps this many of its pages in the lens, which its id follows from one recognizing to the next.
+const SAMPLE_PAGES: usize = 5;
 
 const VOID: [&str; 15] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr", "keygen"];
 /// Raw text up to the closing tag: never markup.
@@ -86,9 +95,11 @@ struct Tree {
     els: Vec<El>,
 }
 
+/// What an element is, for its family and its places: its tag and its classes but those that say a state, hold a
+/// number (`post-12`, `col-6`) or sit on `<html>` and `<body>`, where a page names itself (`p-teapot`).
 fn class_key(name: &str, class: &str) -> String {
-    let numbered = |c: &str| c.as_bytes().windows(3).any(|w| w.iter().all(u8::is_ascii_digit));
-    let mut classes: Vec<&str> = class.split_whitespace().filter(|c| !STATE.contains(&c.to_ascii_lowercase().as_str()) && !numbered(c)).collect();
+    let own = matches!(name, "html" | "body");
+    let mut classes: Vec<&str> = class.split_whitespace().filter(|c| !own && !STATE.contains(&c.to_ascii_lowercase().as_str()) && !c.bytes().any(|b| b.is_ascii_digit())).collect();
     classes.sort_unstable();
     classes.dedup();
     if classes.is_empty() {
@@ -277,14 +288,15 @@ struct Place {
     range: (usize, usize),
 }
 
-/// What a family is told by: the element paths of a page, positions left out, hashed and sorted.
+/// What a family is told by: the element paths of a page, positions left out, hashed (32 bits of each are enough
+/// to tell a site's paths apart, and keep the lens small) and sorted.
 fn signature(t: &Tree) -> Vec<u64> {
     let mut hashes = vec![FNV; t.els.len()];
     let mut out = Vec::with_capacity(t.els.len());
     for (i, e) in t.els.iter().enumerate().skip(1) {
         let h = fnv(fnv(hashes[e.parent], b"/"), e.key.as_bytes());
         hashes[i] = h;
-        out.push(h);
+        out.push(h >> 32);
     }
     out.sort_unstable();
     out.dedup();
@@ -340,7 +352,8 @@ fn places(src: &str, t: &Tree) -> Vec<Place> {
     out
 }
 
-fn jaccard(a: &[u64], b: &[u64]) -> f64 {
+/// How many parts two sorted skeletons share.
+fn both(a: &[u64], b: &[u64]) -> usize {
     let (mut i, mut j, mut both) = (0, 0, 0usize);
     while i < a.len() && j < b.len() {
         match a[i].cmp(&b[j]) {
@@ -353,8 +366,32 @@ fn jaccard(a: &[u64], b: &[u64]) -> f64 {
             }
         }
     }
+    both
+}
+
+fn jaccard(a: &[u64], b: &[u64]) -> f64 {
+    let both = both(a, b);
     let all = (a.len() + b.len()).saturating_sub(both);
     if all == 0 { 1.0 } else { both as f64 / all as f64 }
+}
+
+/// The parts of sorted `a` not in sorted `b`.
+fn minus(a: &[u64], b: &[u64]) -> Vec<u64> {
+    a.iter().filter(|h| b.binary_search(h).is_err()).copied().collect()
+}
+
+/// The frame of a language's pages (`idx`): the parts of its home page's skeleton (`home`) that at least half of them
+/// have. A home page that is not one is no frame at all.
+fn frame_of(sigs: &[&[u64]], idx: &[usize], home: &[u64]) -> Vec<u64> {
+    let mut count = vec![0usize; home.len()];
+    for &i in idx {
+        for h in sigs[i] {
+            if let Ok(k) = home.binary_search(h) {
+                count[k] += 1;
+            }
+        }
+    }
+    home.iter().zip(&count).filter(|(_, c)| **c * 2 >= idx.len()).map(|(h, _)| *h).collect()
 }
 
 // ---- fields ----
@@ -514,6 +551,8 @@ struct Field {
     places: Vec<String>,
     /// Each value begins with the field's own label, up to a colon.
     after_colon: bool,
+    /// The values seen, when they are a few that repeat (`few_values`): a choice's, or a text's to suggest.
+    values: Vec<String>,
 }
 
 /// Whether `path` is inside one item of the repeat whose path up to the item is `pre` (`…/ul[1]/li`).
@@ -537,7 +576,7 @@ fn items_of<'a>(pattern: &str, places: impl Iterator<Item = (&'a String, &'a Str
 /// The fields of one family (`all`, all in one language): the places of its skeleton whose values differ between
 /// its pages, worked out from `SAMPLE` of them at most. `lang_of` tells each page's language, so a link to this page
 /// in another language is not a field. `None` when `stop` said to stop first.
-fn fields(all: &[&Page], lang_of: &HashMap<&str, &str>, stop: &dyn Fn() -> bool) -> Option<Vec<Field>> {
+fn fields(all: &[&Page], lang_of: &HashMap<&str, &str>, files: &Files, words: &HashSet<String>, stop: &dyn Fn() -> bool) -> Option<Vec<Field>> {
     let members: HashSet<&str> = all.iter().map(|(p, _)| p.as_str()).collect();
     // Spread over the whole family; every page of a smaller one.
     let take = all.len().min(SAMPLE);
@@ -700,7 +739,7 @@ fn fields(all: &[&Page], lang_of: &HashMap<&str, &str>, stop: &dyn Fn() -> bool)
     let kinds: Vec<&'static str> = found
         .iter()
         .zip(&table)
-        .map(|(c, vals)| if c.repeat { "pictures" } else { kind_of(&c.path, what[&c.path], vals, n) })
+        .map(|(c, vals)| if c.repeat { "pictures" } else { kind_of(&c.path, what[&c.path], vals, n, words) })
         .collect();
     // Links to this page in another language, or to the pages before and after it, are the site's way about, not
     // something written on the page.
@@ -711,7 +750,7 @@ fn fields(all: &[&Page], lang_of: &HashMap<&str, &str>, stop: &dyn Fn() -> bool)
             if *kind != "link" {
                 return false;
             }
-            let targets: Vec<(usize, String)> = vals.iter().enumerate().filter_map(|(m, v)| Some((m, resolve(path_of(m), v.as_ref()?)?))).collect();
+            let targets: Vec<(usize, String)> = vals.iter().enumerate().filter_map(|(m, v)| Some((m, resolve(files, path_of(m), v.as_ref()?)?))).collect();
             let share = |f: &dyn Fn(usize, &str) -> bool| !targets.is_empty() && targets.iter().filter(|(m, t)| f(*m, t)).count() as f64 >= SAME_VALUE * targets.len() as f64;
             share(&|m, t| lang_of.get(t).is_some_and(|l| Some(l) != lang_of.get(path_of(m)))) || share(&|m, t| t != path_of(m) && members.contains(t))
         })
@@ -740,7 +779,7 @@ fn fields(all: &[&Page], lang_of: &HashMap<&str, &str>, stop: &dyn Fn() -> bool)
             if kinds[j] != "picture" || taken[j] {
                 continue;
             }
-            let both: Vec<bool> = (0..n).filter_map(|m| Some(resolve(path_of(m), table[i][m].as_ref()?)? == resolve(path_of(m), table[j][m].as_ref()?)?)).collect();
+            let both: Vec<bool> = (0..n).filter_map(|m| Some(reach(files, path_of(m), table[i][m].as_ref()?)? == reach(files, path_of(m), table[j][m].as_ref()?)?)).collect();
             if !both.is_empty() && both.iter().filter(|s| **s).count() as f64 >= SAME_VALUE * both.len() as f64 {
                 copies.entry(i).or_default().push(j);
                 taken[j] = true;
@@ -805,6 +844,7 @@ fn fields(all: &[&Page], lang_of: &HashMap<&str, &str>, stop: &dyn Fn() -> bool)
             kind,
             places: group.iter().map(|&g| found[g].path.clone()).collect(),
             after_colon: colon[first],
+            values: if matches!(kind, "text" | "choice") { few_values(&table[i], n).unwrap_or_default() } else { vec![] },
         });
     }
     Some(out)
@@ -819,7 +859,28 @@ fn named(label: &Option<(String, String)>, path: &str) -> Option<String> {
     (near.contains(&element_of(at)) || near.contains(&parent_of(element_of(at)))).then(|| words.clone())
 }
 
-fn kind_of(path: &str, what: What, vals: &[Option<String>], n: usize) -> &'static str {
+/// A link's or a value's words as compared: written out, spaces made one, lower case.
+fn word(s: &str) -> String {
+    decode(s).split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// The values a place holds on a family's pages (`vals`, of `n` pages) when they are a few that repeat: each one
+/// once, in the order a person counts.
+fn few_values(vals: &[Option<String>], n: usize) -> Option<Vec<String>> {
+    let filled: BTreeSet<String> = vals.iter().flatten().map(|v| decode(v).trim().to_string()).filter(|v| !v.is_empty()).collect();
+    if n < 8 || filled.len() < 2 || filled.len() > 12 || filled.len() * 4 > n || filled.iter().all(|v| is_number(v) || is_date(v)) {
+        return None;
+    }
+    let mut out: Vec<String> = filled.into_iter().collect();
+    out.sort_by(|a, b| natural(a, b));
+    Some(out)
+}
+
+/// A place's kind, from its values (`vals`, on `n` pages). A few values that repeat are a fixed choice only when
+/// the site shows them as a closed set: each is the words of a link to a page of the site or of a filter entry
+/// (`words`). Pages show which values there are, never that others are not allowed; so a few values without pages
+/// of their own are text, their values kept to suggest.
+fn kind_of(path: &str, what: What, vals: &[Option<String>], n: usize, words: &HashSet<String>) -> &'static str {
     let filled: Vec<String> = vals.iter().flatten().map(|v| decode(v)).filter(|v| !v.is_empty()).collect();
     if what == What::El {
         return "rich_text";
@@ -836,8 +897,7 @@ fn kind_of(path: &str, what: What, vals: &[Option<String>], n: usize) -> &'stati
     if !filled.is_empty() && filled.iter().all(|v| is_number(v)) {
         return "number";
     }
-    let distinct: HashSet<&str> = filled.iter().map(String::as_str).collect();
-    if n >= 8 && distinct.len() <= 12 && distinct.len() * 4 <= n && distinct.len() >= 2 {
+    if few_values(vals, n).is_some_and(|v| v.iter().all(|v| words.contains(&word(v)))) {
         return "choice";
     }
     if filled.iter().any(|v| v.chars().count() > LONG) { "long_text" } else { "text" }
@@ -845,16 +905,35 @@ fn kind_of(path: &str, what: What, vals: &[Option<String>], n: usize) -> &'stati
 
 // ---- links, names, pictures, forms ----
 
-/// An address a page names, as a path of the site (no leading slash), seen from the page at `from`; `None` when it
-/// is elsewhere or climbs out of the site.
-fn resolve(from: &str, address: &str) -> Option<String> {
+/// The files of a surface, for what an address names: the surface (`""` for the site itself) and its paths.
+struct Files<'a> {
+    end: &'a str,
+    paths: HashSet<&'a str>,
+}
+
+impl<'a> Files<'a> {
+    fn of(end: &'a str, paths: impl Iterator<Item = &'a str>) -> Files<'a> {
+        Files { end, paths: paths.collect() }
+    }
+
+    fn has(&self, path: &str) -> bool {
+        self.paths.contains(path)
+    }
+}
+
+/// Where an address a page names leads, as a path from the site's root (no leading slash), seen from the page at
+/// `from`; `None` when it is elsewhere or climbs out of the site. In a surface, an address from the root leads into
+/// the surface's folder when the surface has what it names, as serving moves it there (`pages::Under`); else it is
+/// the site's (a back end's address, say).
+fn reach(files: &Files, from: &str, address: &str) -> Option<String> {
     let a = address.trim();
     let a = a.split(['#', '?']).next().unwrap_or_default();
     if a.is_empty() || a.starts_with("//") || a.contains(':') {
         return None;
     }
-    let mut parts: Vec<&str> = if a.starts_with('/') { vec![] } else { from.split('/').collect() };
-    if !a.starts_with('/') {
+    let rooted = a.starts_with('/');
+    let mut parts: Vec<&str> = if rooted { vec![] } else { from.split('/').collect() };
+    if !rooted {
         parts.pop();
     }
     for seg in a.split('/') {
@@ -866,13 +945,28 @@ fn resolve(from: &str, address: &str) -> Option<String> {
             s => parts.push(s),
         }
     }
-    let path = parts.join("/");
-    Some(if a.ends_with('/') || path.is_empty() { format!("{path}{}index.html", if path.is_empty() { "" } else { "/" }) } else { path })
+    let mut path = parts.join("/");
+    if a.ends_with('/') && !path.is_empty() {
+        path.push('/');
+    }
+    if rooted && !files.end.is_empty() {
+        let inside = format!("{}/{path}", files.end);
+        if crate::pages::candidates(&inside).iter().any(|c| files.has(c)) {
+            return Some(inside);
+        }
+    }
+    Some(path)
+}
+
+/// The file of the surface an address names (`reach`): itself, or for a page's address without an extension its
+/// `.html` or its folder's `index.html`, as serving looks (`pages::candidates`). `None` when no file answers it.
+fn resolve(files: &Files, from: &str, address: &str) -> Option<String> {
+    crate::pages::candidates(&reach(files, from, address)?).into_iter().find(|c| files.has(c))
 }
 
 /// The links of the top navigation (`MAX_NAV` of them at most): inside `<nav>`, or a box whose class or id says it
 /// is a nav or a menu.
-fn nav_links(src: &str, t: &Tree, from: &str) -> Vec<(String, String)> {
+fn nav_links(src: &str, t: &Tree, from: &str, files: &Files) -> Vec<(String, String)> {
     let navish = |e: &El| e.name == "nav" || ["class", "id"].iter().any(|a| attr(src, e, a).is_some_and(|v| { let v = v.to_ascii_lowercase(); v.contains("nav") || v.contains("menu") }));
     let (mut out, mut seen) = (vec![], HashSet::new());
     for (i, e) in t.els.iter().enumerate().skip(1).filter(|(_, e)| e.name == "a") {
@@ -892,7 +986,7 @@ fn nav_links(src: &str, t: &Tree, from: &str) -> Vec<(String, String)> {
             continue;
         }
         let words = text_of(src, t, i);
-        if let (false, Some(to)) = (words.is_empty(), attr(src, e, "href").and_then(|h| resolve(from, h))) {
+        if let (false, Some(to)) = (words.is_empty(), attr(src, e, "href").and_then(|h| resolve(files, from, h))) {
             if seen.insert(to.clone()) {
                 out.push((to, words));
             }
@@ -1095,7 +1189,7 @@ fn group(sigs: &[&[u64]], idx: &[usize], lang: &str, rare: &Rare, stop: &dyn Fn(
 
 /// A signature as the lens keeps it: one line of hex hashes, so a person reading the file scrolls past it at once.
 fn hex(sig: &[u64]) -> Value {
-    json!(sig.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(" "))
+    json!(sig.iter().map(|h| format!("{h:08x}")).collect::<Vec<_>>().join(" "))
 }
 
 fn unhex(v: &Value) -> Vec<u64> {
@@ -1135,19 +1229,49 @@ type Home = (usize, usize, Vec<(String, String)>);
 /// Pages in different languages (`<html lang>`) are never one family: what stays the same in one language (the
 /// words that name a field) differs in the other.
 pub fn recognize(end: &str, pages: &[(String, String)], old: &Value) -> (Value, Value) {
-    let input = Input { end: end.to_string(), files: vec![], pages: pages.to_vec(), css: vec![], lens_text: None, lens: old.clone() };
+    let files = pages.iter().map(|(p, _)| p.clone()).collect();
+    let input = Input { end: end.to_string(), files, pages: pages.to_vec(), css: vec![], lens_text: None, lens: old.clone() };
     work(&input, &|| false).unwrap_or_default()
+}
+
+/// The words of the links to the site's own files on a page, and of the entries of its filters (a form that asks
+/// with GET): each a value that has a page of its own (`kind_of`). `MAX_WORDS` of them at most.
+fn link_words(words: &mut HashSet<String>, files: &Files, path: &str, src: &str, t: &Tree) {
+    for (i, e) in t.els.iter().enumerate().skip(1) {
+        if words.len() >= MAX_WORDS {
+            return;
+        }
+        let ours = match e.name.as_str() {
+            "a" => attr(src, e, "href").is_some_and(|h| resolve(files, path, h).is_some()),
+            "option" => {
+                let mut up = e.parent;
+                while up != 0 && t.els[up].name != "form" {
+                    up = t.els[up].parent;
+                }
+                up != 0 && attr(src, &t.els[up], "method").is_none_or(|m| m.trim().eq_ignore_ascii_case("get"))
+            }
+            _ => false,
+        };
+        if ours {
+            let w = word(&text_of(src, t, i));
+            if !w.is_empty() && w.chars().count() <= WORD_CHARS {
+                words.insert(w);
+            }
+        }
+    }
 }
 
 /// All that recognizing works out of `input`, each page parsed once and its tree dropped at once: the lens as it
 /// now is, and what was found, for the person. `None` when `stop` said to stop first.
 fn work(input: &Input, stop: &dyn Fn() -> bool) -> Option<(Value, Value)> {
     let started = std::time::Instant::now();
+    let files = Files::of(&input.end, input.files.iter().map(String::as_str));
     let mut pages: Vec<&Page> = input.pages.iter().collect();
     pages.sort_by(|a, b| a.0.cmp(&b.0));
     let at: HashMap<&str, usize> = pages.iter().enumerate().map(|(i, (p, _))| (p.as_str(), i)).collect();
     let mut named = pictures_of(&input.files);
     let mut forms = Forms::default();
+    let mut words: HashSet<String> = HashSet::new();
     let mut homes: HashMap<String, Home> = HashMap::new();
     let mut facts: Vec<Facts> = Vec::with_capacity(pages.len());
     for (i, (path, src)) in pages.iter().enumerate() {
@@ -1158,19 +1282,20 @@ fn work(input: &Input, stop: &dyn Fn() -> bool) -> Option<(Value, Value)> {
         let lang = lang_of_page(src, &t);
         let depth = if path.rsplit('/').next() == Some("index.html") { path.matches('/').count() } else { usize::MAX };
         if homes.get(&lang).is_none_or(|h| depth < h.0) {
-            homes.insert(lang.clone(), (depth, i, nav_links(src, &t, path)));
+            homes.insert(lang.clone(), (depth, i, nav_links(src, &t, path, &files)));
         }
-        let mut links: Vec<usize> = t.els.iter().filter(|e| e.name == "a").filter_map(|e| at.get(resolve(path, attr(src, e, "href")?)?.as_str()).copied()).filter(|q| *q != i).collect();
+        let mut links: Vec<usize> = t.els.iter().filter(|e| e.name == "a").filter_map(|e| at.get(resolve(&files, path, attr(src, e, "href")?)?.as_str()).copied()).filter(|q| *q != i).collect();
         links.sort_unstable();
         links.dedup();
-        pictures_on(&mut named, path, src, &t);
-        forms.add(path, src, &t);
+        pictures_on(&mut named, &files, path, src, &t);
+        forms.add(&files, path, src, &t);
+        link_words(&mut words, &files, path, src, &t);
         facts.push(Facts { sig: signature(&t), lang, links });
     }
     for (path, text) in &input.css {
-        css_pictures(&mut named, path, text);
+        css_pictures(&mut named, &files, path, text);
     }
-    let (lens, mut summary) = found(&input.end, &pages, facts, homes, &input.lens, stop)?;
+    let (lens, mut summary) = found(&input.end, &pages, facts, homes, &input.lens, &files, &words, stop)?;
     let used = named.values().filter(|(p, c)| !p.is_empty() || !c.is_empty()).count();
     summary["pictures"] = json!({ "files": named.len(), "used": used, "unused": named.len().saturating_sub(used) });
     summary["forms"] = forms.json();
@@ -1178,9 +1303,18 @@ fn work(input: &Input, stop: &dyn Fn() -> bool) -> Option<(Value, Value)> {
     Some((lens, summary))
 }
 
+/// Up to `SAMPLE_PAGES` of a family's pages, spread over them in the order a person counts: what its id follows.
+fn sample_pages(members: &[&str]) -> Vec<String> {
+    let mut sorted = members.to_vec();
+    sorted.sort_by(|a, b| natural(a, b));
+    let take = sorted.len().min(SAMPLE_PAGES);
+    (0..take).map(|k| sorted[k * sorted.len() / take].to_string()).collect()
+}
+
 /// `recognize`, from what one reading of each page gave (`facts`, in the order of `pages`) and the home page of
-/// each language (`homes`).
-fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<String, Home>, old: &Value, stop: &dyn Fn() -> bool) -> Option<(Value, Value)> {
+/// each language (`homes`); `words` are those of the links and filter entries (`link_words`).
+#[allow(clippy::too_many_arguments)]
+fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<String, Home>, old: &Value, files: &Files, words: &HashSet<String>, stop: &dyn Fn() -> bool) -> Option<(Value, Value)> {
     let corrections = if old["corrections"].is_object() { old["corrections"].clone() } else { json!({ "families": {}, "pages": {} }) };
     let langs: Vec<String> = facts.iter().map(|f| f.lang.clone()).collect();
     for (i, f) in facts.iter_mut().enumerate() {
@@ -1191,63 +1325,106 @@ fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<Strin
     for (i, l) in langs.iter().enumerate() {
         by_lang.entry(l).or_default().push(i);
     }
-    let sigs: Vec<&[u64]> = facts.iter().map(|f| f.sig.as_slice()).collect();
+    // Pages are grouped by their own parts: their skeleton less their language's frame.
+    let whole: Vec<&[u64]> = facts.iter().map(|f| f.sig.as_slice()).collect();
+    let frames: BTreeMap<&str, Vec<u64>> = by_lang.iter().map(|(l, idx)| (*l, homes.get(*l).map_or_else(Vec::new, |h| frame_of(&whole, idx, whole[h.1])))).collect();
+    let own: Vec<Vec<u64>> = facts.iter().zip(&langs).map(|(f, l)| minus(&f.sig, frames.get(l.as_str()).map(Vec::as_slice).unwrap_or_default())).collect();
+    let sigs: Vec<&[u64]> = own.iter().map(Vec::as_slice).collect();
     let rare = Rare::of(sigs.iter().copied());
     let mut fams: Vec<Family> = vec![];
     for (l, idx) in &by_lang {
         fams.extend(group(&sigs, idx, l, &rare, stop)?);
     }
     fams.sort_by(|a, b| b.members.len().cmp(&a.members.len()).then(a.members[0].cmp(&b.members[0])));
+    let at: HashMap<&str, usize> = pages.iter().enumerate().map(|(i, (p, _))| (p.as_str(), i)).collect();
 
-    // Each family keeps the id it had: the family of the lens before, in its language, that shares most of its
-    // skeleton with it.
-    let before: Vec<(&str, &str, Vec<u64>)> = old["families"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|f| f["end"] == end)
-        .filter_map(|o| Some((o["id"].as_str()?, o["lang"].as_str().unwrap_or_default(), unhex(&o["signature"]))))
-        .collect();
-    let before_ids: HashSet<&str> = old["families"].as_array().into_iter().flatten().filter(|f| f["end"] == end).filter_map(|o| o["id"].as_str()).collect();
-    let mut index = Index::default();
-    for (k, (_, _, sig)) in before.iter().enumerate() {
-        index.put(&rare, sig, k);
+    // Each family keeps the id it had: that of the family before whose pages kept in the lens (`sample_pages`) are
+    // mostly in it now, else that of the family before, in its language, that shares the most of its own parts. The
+    // most pages and the closest first, each old id given once.
+    let before: Vec<&Value> = old["families"].as_array().into_iter().flatten().filter(|f| f["end"] == end && f["id"].is_string()).collect();
+    let before_ids: HashSet<&str> = before.iter().filter_map(|o| o["id"].as_str()).collect();
+    let fam_of: HashMap<usize, usize> = fams.iter().enumerate().flat_map(|(k, f)| f.members.iter().map(move |m| (*m, k))).collect();
+    let mut by_pages: Vec<(usize, usize, usize)> = vec![];
+    for (o, was) in before.iter().enumerate() {
+        let (mut votes, mut there): (BTreeMap<usize, usize>, usize) = (BTreeMap::new(), 0);
+        for p in was["sample_pages"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if let Some(m) = at.get(p) {
+                there += 1;
+                if let Some(k) = fam_of.get(m) {
+                    *votes.entry(*k).or_default() += 1;
+                }
+            }
+        }
+        if let Some((k, v)) = votes.into_iter().max_by_key(|(k, v)| (*v, std::cmp::Reverse(*k))).filter(|(_, v)| v * 2 > there) {
+            by_pages.push((v, k, o));
+        }
     }
-    let mut taken: HashSet<String> = HashSet::new();
-    let mut ids: Vec<String> = vec![];
-    for f in &fams {
+    by_pages.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let old_sigs: Vec<Vec<u64>> = before.iter().map(|o| unhex(&o["signature"])).collect();
+    let mut index = Index::default();
+    for (o, sig) in old_sigs.iter().enumerate() {
+        index.put(&rare, sig, o);
+    }
+    let mut by_likeness: Vec<(f64, usize, usize)> = vec![];
+    for (k, f) in fams.iter().enumerate() {
         if stop() {
             return None;
         }
-        let near = index.near(&rare, &f.core).into_iter().map(|k| &before[k]).filter(|(id, lang, _)| *lang == f.lang && !taken.contains(*id));
-        let id = match best(near.map(|(id, _, sig)| (jaccard(&f.core, sig), *id))) {
-            Some(id) => id.to_string(),
-            None => {
-                let hash = fnv(FNV, f.core.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<u8>>().as_slice()) as u32;
-                let base = [end, &f.lang].iter().filter(|s| !s.is_empty()).map(|s| format!("{s}-")).collect::<String>() + &format!("{hash:08x}");
-                let mut id = base.clone();
-                let mut k = 2;
-                while taken.contains(&id) || before_ids.contains(id.as_str()) {
-                    id = format!("{base}-{k}");
-                    k += 1;
-                }
-                id
+        for o in index.near(&rare, &f.core) {
+            let s = jaccard(&f.core, &old_sigs[o]);
+            if s >= SAME && before[o]["lang"].as_str().unwrap_or_default() == f.lang {
+                by_likeness.push((s, k, o));
             }
-        };
+        }
+    }
+    by_likeness.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let (mut given, mut from, mut used): (Vec<Option<String>>, Vec<Option<usize>>, Vec<bool>) = (vec![None; fams.len()], vec![None; fams.len()], vec![false; before.len()]);
+    for (k, o) in by_pages.iter().map(|p| (p.1, p.2)).chain(by_likeness.iter().map(|p| (p.1, p.2))) {
+        if given[k].is_none() && !used[o] {
+            given[k] = before[o]["id"].as_str().map(String::from);
+            from[k] = Some(o);
+            used[o] = true;
+        }
+    }
+    let mut taken: HashSet<String> = given.iter().flatten().cloned().collect();
+    let mut ids: Vec<String> = Vec::with_capacity(fams.len());
+    for (f, id) in fams.iter().zip(given) {
+        let id = id.unwrap_or_else(|| {
+            let hash = fnv(FNV, f.core.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<u8>>().as_slice()) as u32;
+            let base = [end, &f.lang].iter().filter(|s| !s.is_empty()).map(|s| format!("{s}-")).collect::<String>() + &format!("{hash:08x}");
+            let mut id = base.clone();
+            let mut k = 2;
+            while taken.contains(&id) || before_ids.contains(id.as_str()) {
+                id = format!("{base}-{k}");
+                k += 1;
+            }
+            id
+        });
         taken.insert(id.clone());
         ids.push(id);
     }
-    // A page a person said belongs to a family (or to none) is put there.
-    let at: HashMap<&str, usize> = pages.iter().enumerate().map(|(i, (p, _))| (p.as_str(), i)).collect();
-    let moved = corrections["pages"].as_object().cloned().unwrap_or_default();
-    let moving: HashSet<usize> = moved.keys().filter_map(|p| at.get(p.as_str()).copied()).collect();
-    if !moving.is_empty() {
-        let of_id: HashMap<&str, usize> = ids.iter().enumerate().map(|(k, id)| (id.as_str(), k)).collect();
+    // A page a person put into a family, or into none (`""`), is put there. One put into a family that is not there
+    // any more stays where it is found, and the correction is shown (`orphans`).
+    let of_id: HashMap<&str, usize> = ids.iter().enumerate().map(|(k, id)| (id.as_str(), k)).collect();
+    let moved: Vec<(usize, Option<usize>)> = corrections["pages"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(p, to)| {
+            let page = *at.get(p.as_str())?;
+            match to.as_str()? {
+                "" => Some((page, None)),
+                id => of_id.get(id).map(|k| (page, Some(*k))),
+            }
+        })
+        .collect();
+    if !moved.is_empty() {
+        let moving: HashSet<usize> = moved.iter().map(|(p, _)| *p).collect();
         for f in &mut fams {
             f.members.retain(|m| !moving.contains(m));
         }
-        for (path, to) in &moved {
-            if let (Some(page), Some(k)) = (at.get(path.as_str()), to.as_str().and_then(|to| of_id.get(to))) {
+        for (page, to) in &moved {
+            if let Some(k) = to {
                 fams[*k].members.push(*page);
             }
         }
@@ -1255,6 +1432,7 @@ fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<Strin
             f.members.sort_unstable();
         }
     }
+    let put: HashSet<usize> = moved.iter().map(|(p, _)| *p).collect();
     let fam_corrections = corrections["families"].as_object().cloned().unwrap_or_default();
     let fixed_of = |id: &str| fam_corrections.get(id).cloned().unwrap_or(Value::Null);
     let kept: Vec<bool> = fams.iter().zip(&ids).map(|(f, id)| !f.members.is_empty() && (f.members.len() >= MIN_PAGES || fixed_of(id).is_object())).collect();
@@ -1285,18 +1463,34 @@ fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<Strin
         navs.insert(l, reach);
     }
     // A family whose pages each link to several pages of another family lists that one: its pages are made from
-    // the other's, not written. Links every page has (the navigation's) say nothing of what a page lists.
+    // the other's, not written. Links every page has (the navigation's), and the same few links on most of its
+    // pages (a box of "hot products"), say nothing of what a page lists. A person's word (`listing_of`: a family's
+    // id, or `false`) is taken as said.
     let fam_of_page: HashMap<usize, usize> = fams.iter().enumerate().filter(|(k, _)| kept[*k]).flat_map(|(k, f)| f.members.iter().map(move |m| (*m, k))).collect();
     let listing_of: Vec<Option<usize>> = fams
         .iter()
         .enumerate()
         .map(|(k, f)| {
-            let mut to: BTreeMap<usize, usize> = BTreeMap::new();
+            let said = &fixed_of(&ids[k])["listing_of"];
+            if *said == false || *said == "" {
+                return None;
+            }
+            if let Some(g) = said.as_str().and_then(|to| of_id.get(to)).copied().filter(|g| *g != k && kept[*g]) {
+                return kept[k].then_some(g);
+            }
+            let mut linked: HashMap<usize, usize> = HashMap::new();
             for m in &f.members {
                 for q in facts[*m].links.iter().filter(|q| !way_about.contains(q)) {
-                    if let Some(&g) = fam_of_page.get(q).filter(|g| **g != k) {
-                        *to.entry(g).or_default() += 1;
-                    }
+                    *linked.entry(*q).or_default() += 1;
+                }
+            }
+            let mut to: BTreeMap<usize, usize> = BTreeMap::new();
+            for (q, c) in &linked {
+                if f.members.len() >= 2 && c * 2 > f.members.len() {
+                    continue;
+                }
+                if let Some(&g) = fam_of_page.get(q).filter(|g| **g != k) {
+                    *to.entry(g).or_default() += c;
                 }
             }
             to.into_iter().filter(|(_, c)| *c >= 3 * f.members.len()).max_by_key(|(g, c)| (*c, std::cmp::Reverse(*g))).map(|(g, _)| g).filter(|_| kept[k])
@@ -1313,7 +1507,18 @@ fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<Strin
         let fixed = fixed_of(id);
         let members: Vec<&(String, String)> = f.members.iter().map(|m| pages[*m]).collect();
         let listing = listing_of[k].map(|g| ids[g].clone());
-        let mut list = if members.len() >= 2 && listing.is_none() { fields(&members, &lang_of, stop)? } else { vec![] };
+        let mut list = if members.len() >= 2 && listing.is_none() { fields(&members, &lang_of, files, words, stop)? } else { vec![] };
+        // A field keeps the id it had in the family before when they share a place: a correction of it follows it.
+        if let Some(o) = from[k] {
+            let now: HashSet<String> = list.iter().map(|x| x.id.clone()).collect();
+            let mut gone: Vec<&Value> = before[o]["fields"].as_array().into_iter().flatten().filter(|y| y["id"].as_str().is_some_and(|i| !now.contains(i))).collect();
+            let had: HashSet<&str> = before[o]["fields"].as_array().into_iter().flatten().filter_map(|y| y["id"].as_str()).collect();
+            for x in list.iter_mut().filter(|x| !had.contains(x.id.as_str())) {
+                if let Some(at) = gone.iter().position(|y| y["places"].as_array().is_some_and(|ps| ps.iter().any(|p| p.as_str().is_some_and(|p| x.places.iter().any(|q| q == p))))) {
+                    x.id = gone.remove(at)["id"].as_str().unwrap_or_default().to_string();
+                }
+            }
+        }
         // Named by the navigation link whose section reaches most of the family, by far; else by the links whose
         // sections share it; else by a label that says "X name"; else by its address.
         let nav = navs.get(f.lang.as_str()).map(Vec::as_slice).unwrap_or_default();
@@ -1361,13 +1566,17 @@ fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<Strin
                 if x.after_colon {
                     v["after_colon"] = json!(true);
                 }
+                if !x.values.is_empty() {
+                    v["values"] = json!(x.values);
+                }
                 if fixed["fields"][&x.id]["hidden"] == true {
                     v["hidden"] = json!(true);
                 }
                 v
             })
             .collect();
-        let mut family = json!({ "id": id, "end": end, "lang": f.lang, "name": name, "named_by": named_by, "address": address, "signature": hex(&f.core), "fields": fields_json });
+        let own: Vec<&str> = f.members.iter().filter(|m| !put.contains(m)).map(|m| pages[*m].0.as_str()).collect();
+        let mut family = json!({ "id": id, "end": end, "lang": f.lang, "name": name, "named_by": named_by, "address": address, "signature": hex(&f.core), "sample_pages": sample_pages(&own), "fields": fields_json });
         if let Some(of) = &listing {
             family["listing_of"] = json!(of);
             listings += members.len();
@@ -1380,16 +1589,55 @@ fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<Strin
         families.push(family);
     }
     families.sort_by(|a, b| (a["end"].as_str(), a["id"].as_str()).cmp(&(b["end"].as_str(), b["id"].as_str())));
+    let mut frames_json: Vec<Value> = old["frames"].as_array().into_iter().flatten().filter(|f| f["end"] != end).cloned().collect();
+    frames_json.extend(frames.iter().filter(|(_, f)| !f.is_empty()).map(|(l, f)| json!({ "end": end, "lang": l, "signature": hex(f) })));
     let lens = json!({
-        "about": "认网站认出来的：每组页面（family）是一条规则，signature 是这组页面共同骨架的样子，fields 里每个字段的 places 是它在页面里的位置（元素一层层的路径，不是文件里的字节位置；[*] 是一组重复的东西，比如一组图片）。listing_of 写着的组是列出另一组的列表页，不是写出来的内容。corrections 是人改过的：families 里按组的 id 改名字（name）、隐藏（hidden），fields 里按字段 id 改名字、类型（kind）、隐藏；pages 里把某个页面放进某一组（写组的 id）或不放进任何一组（写空字符串）。重新认网站时只重算上面这些规则，corrections 原样留着。",
+        "about": ABOUT,
+        "frames": frames_json,
         "families": families,
         "corrections": corrections,
     });
     let in_families: usize = fams.iter().zip(&kept).filter(|(_, k)| **k).map(|(f, _)| f.members.len()).sum();
-    let summary = json!({ "families": found, "listing_pages": listings, "single_pages": pages.len().saturating_sub(in_families), "pages": pages.len() });
+    let orphaned = orphans(&lens);
+    let mut summary = json!({ "families": found, "listing_pages": listings, "single_pages": pages.len().saturating_sub(in_families), "pages": pages.len() });
+    if !orphaned.is_empty() {
+        summary["orphaned_count"] = json!(orphaned.len());
+        summary["orphaned"] = json!(orphaned.into_iter().take(20).collect::<Vec<_>>());
+    }
     Some((lens, summary))
 }
 
+/// What the lens says of itself, for a person who opens it.
+const ABOUT: &str = "认网站认出来的：每组页面（family）是一条规则，signature 是这组页面在框架之外共同骨架的样子（框架见 frames），fields 里每个字段的 places 是它在页面里的位置（元素一层层的路径，不是文件里的字节位置；[*] 是一组重复的东西，比如一组图片），values 是这个字段见到的几个值。sample_pages 是这组的几个页面，下次认的时候这组照着它们留住自己的 id。frames 是每种语言的页面共有的框架（页头、页脚、导航）。listing_of 写着的组是列出另一组的列表页，不是写出来的内容。corrections 是人改过的：families 里按组的 id 改名字（name）、隐藏（hidden）、说它是不是列表页（listing_of：另一组的 id，或者 false），fields 里按字段 id 改名字、类型（kind）、隐藏；pages 里把某个页面放进某一组（写组的 id）或不放进任何一组（写空字符串）。重新认网站时只重算上面这些规则，corrections 原样留着；对不上现在认出来的组和字段的，照样留着，read_recognized 的 orphaned 列出它们。";
+
+/// What a person corrected that no longer meets what was recognized: a family that is not there, a field its
+/// family does not have, a page put into a family that is not there, a list page said to list one that is not
+/// there. Each stays in the lens as written; this is what shows it.
+fn orphans(lens: &Value) -> Vec<Value> {
+    let by_id: HashMap<&str, &Value> = lens["families"].as_array().into_iter().flatten().filter_map(|f| Some((f["id"].as_str()?, f))).collect();
+    let mut out = vec![];
+    for (id, said) in lens["corrections"]["families"].as_object().into_iter().flatten() {
+        match by_id.get(id.as_str()) {
+            None => out.push(json!({ "family": id, "name": said["name"] })),
+            Some(f) => {
+                for (field, x) in said["fields"].as_object().into_iter().flatten() {
+                    if !f["fields"].as_array().into_iter().flatten().any(|y| y["id"] == field.as_str()) {
+                        out.push(json!({ "family": id, "field": field, "name": x["name"] }));
+                    }
+                }
+            }
+        }
+        if let Some(to) = said["listing_of"].as_str().filter(|to| !to.is_empty() && !by_id.contains_key(to)) {
+            out.push(json!({ "family": id, "listing_of": to }));
+        }
+    }
+    for (page, to) in lens["corrections"]["pages"].as_object().into_iter().flatten() {
+        if let Some(to) = to.as_str().filter(|to| !to.is_empty() && !by_id.contains_key(to)) {
+            out.push(json!({ "page": page, "family": to }));
+        }
+    }
+    out
+}
 
 /// Every picture file of a surface, by path: the pages and the stylesheets that name it.
 type Named = BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>;
@@ -1404,32 +1652,32 @@ fn urls(css: &str) -> Vec<String> {
     lower.match_indices("url(").map(|(i, _)| css[i + 4..].trim_start().trim_start_matches(['"', '\'']).split(['"', '\'', ')']).next().unwrap_or_default().trim().to_string()).collect()
 }
 
-fn name_picture(named: &mut Named, from: &str, address: &str, css: bool) {
-    if let Some(entry) = resolve(from, address).and_then(|p| named.get_mut(&p)) {
+fn name_picture(named: &mut Named, files: &Files, from: &str, address: &str, css: bool) {
+    if let Some(entry) = resolve(files, from, address).and_then(|p| named.get_mut(&p)) {
         if css { &mut entry.1 } else { &mut entry.0 }.insert(from.to_string());
     }
 }
 
 /// The picture files page `path` names: in an attribute, a `srcset`, a style.
-fn pictures_on(named: &mut Named, path: &str, src: &str, t: &Tree) {
+fn pictures_on(named: &mut Named, files: &Files, path: &str, src: &str, t: &Tree) {
     for e in t.els.iter().skip(1) {
         for (name, a, b) in &e.attrs {
             let v = &src[*a..*b];
             match name.as_str() {
-                "src" | "poster" | "href" | "content" | "data-src" => name_picture(named, path, v, false),
-                "srcset" => v.split(',').filter_map(|part| part.split_whitespace().next()).for_each(|u| name_picture(named, path, u, false)),
-                "style" => urls(v).iter().for_each(|u| name_picture(named, path, u, false)),
+                "src" | "poster" | "href" | "content" | "data-src" => name_picture(named, files, path, v, false),
+                "srcset" => v.split(',').filter_map(|part| part.split_whitespace().next()).for_each(|u| name_picture(named, files, path, u, false)),
+                "style" => urls(v).iter().for_each(|u| name_picture(named, files, path, u, false)),
                 _ => {}
             }
         }
         if e.name == "style" {
-            urls(&src[e.inner.0..e.inner.1]).iter().for_each(|u| name_picture(named, path, u, false));
+            urls(&src[e.inner.0..e.inner.1]).iter().for_each(|u| name_picture(named, files, path, u, false));
         }
     }
 }
 
-fn css_pictures(named: &mut Named, path: &str, text: &str) {
-    urls(text).iter().for_each(|u| name_picture(named, path, u, true));
+fn css_pictures(named: &mut Named, files: &Files, path: &str, text: &str) {
+    urls(text).iter().for_each(|u| name_picture(named, files, path, u, true));
 }
 
 /// The forms of a surface's pages, once for each target and method: every field any of them sends, in the order
@@ -1442,11 +1690,11 @@ struct Forms {
 }
 
 impl Forms {
-    fn add(&mut self, path: &str, src: &str, t: &Tree) {
+    fn add(&mut self, files: &Files, path: &str, src: &str, t: &Tree) {
         for (i, e) in t.els.iter().enumerate().skip(1).filter(|(_, e)| e.name == "form") {
             let action = attr(src, e, "action").unwrap_or_default().trim().to_string();
             let method = attr(src, e, "method").unwrap_or("get").trim().to_ascii_uppercase();
-            let to = if action.is_empty() { Some(path.to_string()) } else { resolve(path, &action) };
+            let to = if action.is_empty() { Some(path.to_string()) } else { reach(files, path, &action) };
             let mut fields: Vec<Value> = vec![];
             // In the order they are written: the stack holds what is still to be read, the next one on top.
             let mut stack: Vec<usize> = t.els[i].kids.iter().rev().filter_map(|k| if let Kid::El(c) = k { Some(*c) } else { None }).collect();
@@ -1490,10 +1738,13 @@ fn surface(conn: &Connection, end: &str) -> Result<(Vec<String>, Vec<Page>), Str
         .prepare("SELECT path FROM site_files WHERE draft_deleted = 0 AND coalesce(draft, published) IS NOT NULL ORDER BY path")
         .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().collect()))
         .map_err(|e| format!("读取站点文件失败：{e}"))?;
+    // What serving never answers (the back end's files, functions, files held back) is none of the site's.
+    let held = crate::changes::setting(conn, crate::site::HELD_BACK, true);
+    let held: HashSet<&str> = held.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let mine: Vec<String> = all
         .into_iter()
         .filter(|p| if end.is_empty() { crate::ends::of(&ends, p).is_none() } else { p.strip_prefix(end).is_some_and(|r| r.starts_with('/')) })
-        .filter(|p| !p.split('/').any(|seg| seg.starts_with('_')))
+        .filter(|p| !crate::pages::never_served(p, &|n| held.contains(n)))
         .collect();
     let mut pages = vec![];
     for p in mine.iter().filter(|p| p.ends_with(".html")) {
@@ -1562,6 +1813,11 @@ fn keep(conn: &Connection, actor: &Actor, new: &Value, had: bool, note: &str, su
         return Ok(());
     }
     let text = serde_json::to_string_pretty(new).map_err(|e| e.to_string())? + "\n";
+    // Over what one file may hold, what was found is still given; only the lens stays as it was.
+    if text.len() > crate::site::MAX_FILE_BYTES {
+        summary["not_kept"] = json!(format!("认出来的规则有 {:.1} MB，一个文件最多 1 MB：这次没有记下来，_server/lens.json 还是原来的样子；认出来的列表、图片和表单照样列在这里。", text.len() as f64 / 1048576.0));
+        return Ok(());
+    }
     crate::site::check_file(LENS, &text)?;
     crate::changes::stage_file(conn, actor, LENS, &text, note)?;
     summary["lens"] = json!(LENS);
@@ -1735,11 +1991,11 @@ fn behind(sys: &crate::System, key: &Key, run: &std::sync::Arc<Run>, actor: &Act
 
 /// A field's value on a page as a person reads it, from the values of its places there (`found`, in the field's
 /// order): words as written out, a picture or a link as the site path it names, rich text as its markup.
-fn shown(field: &Value, page: &str, found: &[(String, String, String, (usize, usize))]) -> Value {
+fn shown(field: &Value, files: &Files, page: &str, found: &[(String, String, String, (usize, usize))]) -> Value {
     let kind = field["kind"].as_str().unwrap_or_default();
     let id = field["id"].as_str().unwrap_or_default();
     let mine: Vec<&(String, String, String, (usize, usize))> = found.iter().filter(|f| f.0 == id).collect();
-    let address = |v: &str| resolve(page, v).map_or_else(|| json!(v), |p| json!(p));
+    let address = |v: &str| resolve(files, page, v).or_else(|| reach(files, page, v)).map_or_else(|| json!(v), |p| json!(p));
     if kind == "pictures" {
         // The gallery's items; a page with one picture shows it alone, in the place that copies the first.
         let literal = |p: &str| field["places"].as_array().is_some_and(|ps| ps.iter().any(|x| x == p));
@@ -1783,6 +2039,8 @@ pub struct Seen {
     pub other_pages: Vec<String>,
     pub pictures: Vec<Picture>,
     pub forms: Value,
+    /// What a person corrected that no longer meets what was recognized (`orphans`).
+    pub orphaned: Vec<Value>,
 }
 
 /// The last few surfaces worked out, each by the print of what it was worked out of (`Input::print`).
@@ -1817,34 +2075,23 @@ enum Of {
 /// Each page parsed once: the family it is in by the lens, the picture files and forms it has.
 fn see(input: &Input) -> Seen {
     let (lens, end) = (&input.lens, input.end.as_str());
+    let files = Files::of(end, input.files.iter().map(String::as_str));
     let mut named = pictures_of(&input.files);
     let mut forms = Forms::default();
-    let families: Vec<&Value> = lens["families"].as_array().into_iter().flatten().filter(|f| f["end"] == end).collect();
-    let sigs: Vec<Vec<u64>> = families.iter().map(|f| unhex(&f["signature"])).collect();
-    let rare = Rare::of(sigs.iter().map(Vec::as_slice));
-    let mut index = Index::default();
-    for (k, sig) in sigs.iter().enumerate() {
-        index.put(&rare, sig, k);
-    }
+    let lookup = Lookup::of(lens, end);
+    let families = &lookup.families;
     // In path order, as the forms are told in the order first written.
     let mut of: Vec<(&str, Of)> = Vec::with_capacity(input.pages.len());
     for (path, html) in &input.pages {
         let tree = parse(html);
-        pictures_on(&mut named, path, html, &tree);
-        forms.add(path, html, &tree);
-        // Where a person put it, else the family of its language whose skeleton it shares most of.
-        let family = match lens["corrections"]["pages"][path].as_str() {
-            Some(to) => lens["families"].as_array().into_iter().flatten().find(|f| f["id"] == to),
-            None => {
-                let (sig, lang) = (signature(&tree), lang_of_page(html, &tree));
-                best(index.near(&rare, &sig).into_iter().filter(|k| families[*k]["lang"].as_str().unwrap_or_default() == lang).map(|k| (jaccard(&sig, &sigs[k]), families[k])))
-            }
-        };
+        pictures_on(&mut named, &files, path, html, &tree);
+        forms.add(&files, path, html, &tree);
+        let family = lookup.family(path, &signature(&tree), &lang_of_page(html, &tree));
         let place = match family.filter(|f| f["hidden"] != true) {
             None => Of::Other,
             Some(f) if f["listing_of"].is_string() => Of::Listing(f["id"].as_str().unwrap_or_default().to_string()),
             Some(f) => {
-                let values = row(f, path, html, &places(html, &tree));
+                let values = row(f, &files, path, html, &places(html, &tree));
                 let shows = f["fields"]
                     .as_array()
                     .into_iter()
@@ -1875,27 +2122,75 @@ fn see(input: &Input) -> Seen {
             }
         }
     }
-    let lists = families.iter().filter_map(|f| {
-        let pages = members.remove(f["id"].as_str()?)?;
-        Some((summary_of(f, pages.len()), (*f).clone(), pages))
-    });
+    // The lists with the most pages first, as a person looks for them.
+    let mut lists: Vec<(Value, Value, Vec<String>)> = families
+        .iter()
+        .filter_map(|f| {
+            let pages = members.remove(f["id"].as_str()?)?;
+            Some((summary_of(f, pages.len()), (*f).clone(), pages))
+        })
+        .collect();
+    lists.sort_by_key(|l| std::cmp::Reverse(l.2.len()));
     let listings = families
         .iter()
         .filter_map(|f| Some(json!({ "id": f["id"], "name": f["name"], "lang": f["lang"], "lists": f["listing_of"], "pages": listing.get(f["id"].as_str()?)? })))
         .collect();
     for (path, text) in &input.css {
-        css_pictures(&mut named, path, text);
+        css_pictures(&mut named, &files, path, text);
     }
     let pictures = named.into_iter().map(|(path, (pages, stylesheets))| Picture { used_by: used_by.remove(&path).unwrap_or_default(), path, pages, stylesheets }).collect();
-    Seen { lens: lens.clone(), lists: lists.collect(), listings, other_pages: others, pictures, forms: forms.json() }
+    Seen { lens: lens.clone(), lists, listings, other_pages: others, pictures, forms: forms.json(), orphaned: orphans(lens) }
+}
+
+/// Which family of a surface a page is in, by the lens: the one rule every reading of the lens goes by.
+struct Lookup<'a> {
+    lens: &'a Value,
+    /// The surface's families, and their skeletons looked up by their rarest parts.
+    families: Vec<&'a Value>,
+    sigs: Vec<Vec<u64>>,
+    rare: Rare,
+    index: Index,
+    /// Each language's frame.
+    frames: HashMap<&'a str, Vec<u64>>,
+}
+
+impl<'a> Lookup<'a> {
+    fn of(lens: &'a Value, end: &str) -> Lookup<'a> {
+        let families: Vec<&Value> = lens["families"].as_array().into_iter().flatten().filter(|f| f["end"] == end).collect();
+        let sigs: Vec<Vec<u64>> = families.iter().map(|f| unhex(&f["signature"])).collect();
+        let rare = Rare::of(sigs.iter().map(Vec::as_slice));
+        let mut index = Index::default();
+        for (k, sig) in sigs.iter().enumerate() {
+            index.put(&rare, sig, k);
+        }
+        let frames = lens["frames"].as_array().into_iter().flatten().filter(|f| f["end"] == end).filter_map(|f| Some((f["lang"].as_str()?, unhex(&f["signature"])))).collect();
+        Lookup { lens, families, sigs, rare, index, frames }
+    }
+
+    /// The family page `path` (its skeleton `sig`, its language `lang`) is in: where a person put it (`""` for none)
+    /// when that family is there; else the family of its language that shares the most of its own parts (its skeleton less
+    /// its frame), at least `SAME`. A page put into a family that is not there any more is never left out of every family.
+    fn family(&self, path: &str, sig: &[u64], lang: &str) -> Option<&'a Value> {
+        match self.lens["corrections"]["pages"][path].as_str() {
+            Some("") => return None,
+            Some(to) => {
+                if let Some(f) = self.lens["families"].as_array().into_iter().flatten().find(|f| f["id"] == to) {
+                    return Some(f);
+                }
+            }
+            None => {}
+        }
+        let own = minus(sig, self.frames.get(lang).map(Vec::as_slice).unwrap_or_default());
+        best(self.index.near(&self.rare, &own).into_iter().filter(|k| self.families[*k]["lang"].as_str().unwrap_or_default() == lang).map(|k| (jaccard(&own, &self.sigs[k]), self.families[k])))
+    }
 }
 
 /// The values page `path` has as a row of its list (`family`), by field id, from its places (`all`).
-fn row(family: &Value, path: &str, html: &str, all: &[Place]) -> serde_json::Map<String, Value> {
+fn row(family: &Value, files: &Files, path: &str, html: &str, all: &[Place]) -> serde_json::Map<String, Value> {
     let found = fields_at(family, html, all);
     let mut values = serde_json::Map::new();
     for f in family["fields"].as_array().into_iter().flatten().filter(|f| f["hidden"] != true) {
-        values.insert(f["id"].as_str().unwrap_or_default().to_string(), shown(f, path, &found));
+        values.insert(f["id"].as_str().unwrap_or_default().to_string(), shown(f, files, path, &found));
     }
     values
 }
@@ -1939,6 +2234,7 @@ fn cut(v: Value, chars: usize, items: usize, cuts: &mut usize) -> Value {
 /// `offset`, words cut at `chars`.
 fn answer(seen: &Seen, input: &Input, rows: usize, offset: usize, list: Option<&str>, chars: usize) -> Result<Value, String> {
     let texts: HashMap<&str, &str> = input.pages.iter().map(|(p, s)| (p.as_str(), s.as_str())).collect();
+    let files = Files::of(&input.end, input.files.iter().map(String::as_str));
     let mut truncated = serde_json::Map::new();
     let mut cuts = 0usize;
     let mut rows_of = |family: &Value, pages: &[String], r: std::ops::Range<usize>| -> Vec<Value> {
@@ -1946,7 +2242,7 @@ fn answer(seen: &Seen, input: &Input, rows: usize, offset: usize, list: Option<&
             .iter()
             .map(|page| {
                 let html = texts.get(page.as_str()).copied().unwrap_or_default();
-                let values = row(family, page, html, &places(html, &parse(html)));
+                let values = row(family, &files, page, html, &places(html, &parse(html)));
                 json!({ "page": page, "values": cut(Value::Object(values), chars, rows, &mut cuts) })
             })
             .collect()
@@ -1981,6 +2277,7 @@ fn answer(seen: &Seen, input: &Input, rows: usize, offset: usize, list: Option<&
     let forms = &forms[part(offset, rows, "forms".into(), forms.len(), &mut truncated)];
     let other_pages = &seen.other_pages[part(offset, rows, "other_pages".into(), seen.other_pages.len(), &mut truncated)];
     let listings = &seen.listings[part(offset, rows, "listings".into(), seen.listings.len(), &mut truncated)];
+    let orphaned = &seen.orphaned[part(offset, rows, "orphaned".into(), seen.orphaned.len(), &mut truncated)];
     if cuts > 0 {
         truncated.insert("values".into(), json!(cuts));
     }
@@ -1993,6 +2290,7 @@ fn answer(seen: &Seen, input: &Input, rows: usize, offset: usize, list: Option<&
         "pictures": pictures,
         "picture_count": seen.pictures.len(),
         "forms": forms,
+        "orphaned": orphaned,
         "truncated": truncated,
     }))
 }
@@ -2014,7 +2312,7 @@ fn fit(out: &mut Value, limit: usize) {
         return;
     }
     let sizes = |v: &Value| v.as_array().into_iter().flatten().map(|x| x.to_string().len() + 1).collect::<Vec<usize>>();
-    let mut cuts: Vec<Cut> = ["lists", "listings", "other_pages", "pictures", "forms"]
+    let mut cuts: Vec<Cut> = ["lists", "listings", "other_pages", "pictures", "forms", "orphaned"]
         .iter()
         .map(|name| {
             // A list is counted without its rows, which are cut on their own.
@@ -2066,6 +2364,21 @@ pub fn read(sys: &crate::System, conn: &Connection, end: &str, rows: usize, offs
     let input = gather(conn, end)?;
     let seen = seen(&input)?;
     let mut out = contained(|| answer(&seen, &input, rows.min(MAX_ROWS), offset, list, VALUE_CHARS))??;
+    // The bytes of each picture given, as stored: a reference says them, a row's are read. Never kept with what was
+    // seen, which a picture's new bytes do not change.
+    for p in out["pictures"].as_array_mut().into_iter().flatten() {
+        let path = p["path"].as_str().unwrap_or_default().to_string();
+        let (sha, size) = match crate::site::stored(conn, Mode::Preview, &path) {
+            Ok(Some(crate::site::Stored::Blob(b))) => (Some(b.blob), Some(b.size)),
+            Ok(Some(stored)) => match stored.bytes(&path, &sys.site_files()) {
+                Ok(bytes) => (Some(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes))), Some(bytes.len() as u64)),
+                Err(_) => (None, None),
+            },
+            _ => (None, None),
+        };
+        p["sha256"] = json!(sha);
+        p["size"] = json!(size);
+    }
     let (going, error) = state(sys, end);
     out["recognizing"] = going;
     out["last_error"] = error;
@@ -2082,15 +2395,10 @@ pub fn read_all(conn: &Connection, end: &str) -> Result<Value, String> {
 }
 
 /// The family a page belongs to, by the lens: where a person put it, else the family of its surface and language
-/// whose skeleton it shares most of (at least `SAME`).
+/// whose own parts it shares most of (at least `SAME`).
 pub fn family_of<'a>(lens: &'a Value, end: &str, path: &str, html: &str) -> Option<&'a Value> {
-    let families = lens["families"].as_array()?;
-    if let Some(to) = lens["corrections"]["pages"][path].as_str() {
-        return families.iter().find(|f| f["id"] == to);
-    }
     let tree = parse(html);
-    let (sig, lang) = (signature(&tree), lang_of_page(html, &tree));
-    best(families.iter().filter(|f| f["end"] == end && f["lang"].as_str().unwrap_or_default() == lang).map(|f| (jaccard(&sig, &unhex(&f["signature"])), f)))
+    Lookup::of(lens, end).family(path, &signature(&tree), &lang_of_page(html, &tree))
 }
 
 /// Where each field of `family` lies in a page now, worked out from the page: (field id, place, value as written,
@@ -2153,7 +2461,8 @@ mod tests {
         assert_eq!(fam["address"], "item-#.html");
         let by = |name: &str| fam["fields"].as_array().unwrap().iter().find(|f| f["name"] == name).cloned().unwrap_or_else(|| panic!("{name}: {fam:#}"));
         assert_eq!(by("Model")["kind"], "text");
-        assert_eq!(by("Finish")["kind"], "choice");
+        assert_eq!(by("Finish")["kind"], "text", "no page of its own for any of its values");
+        assert_eq!(by("Finish")["values"], json!(["Ash", "Maple", "Oak"]));
         assert_eq!(by("Weight")["kind"], "number");
         assert_eq!(by("About it")["kind"], "rich_text");
         // The name is in four places: the title, the heading, the picture's words and nowhere else as a label.
@@ -2194,7 +2503,7 @@ mod tests {
             for cut in (0..=html.len()).filter(|i| html.is_char_boundary(*i)) {
                 let piece = &html[..cut];
                 let t = parse(piece);
-                let _ = (signature(&t), places(piece, &t), nav_links(piece, &t, "a/b.html"), lang_of_page(piece, &t));
+                let _ = (signature(&t), places(piece, &t), nav_links(piece, &t, "a/b.html", &Files::of("", std::iter::empty())), lang_of_page(piece, &t));
                 if cut % 7 == 0 {
                     pages.push((format!("cut-{n}-{cut}.html"), piece.to_string()));
                 }
@@ -2214,7 +2523,7 @@ mod tests {
             for (_, html) in &pages {
                 let found = fields_in(f, html);
                 for field in f["fields"].as_array().unwrap() {
-                    let _ = shown(field, "a.html", &found);
+                    let _ = shown(field, &Files::of("", std::iter::empty()), "a.html", &found);
                 }
             }
         }
@@ -2272,9 +2581,18 @@ mod tests {
         assert_eq!(iso_date("May 7"), None);
         assert!(is_date("2024-03-05") && is_date("2024年3月5日") && is_date("2024/03/05 10:20") && !is_date("2024") && !is_date("W-10"));
         assert!(is_number("1,200.50") && is_number("¥ 90".replace(' ', "").as_str()) && !is_number("W-10") && !is_number(""));
-        assert_eq!(resolve("a/b.html", "../img/x.jpg?v=1").as_deref(), Some("img/x.jpg"));
-        assert_eq!(resolve("a/b.html", "/c/").as_deref(), Some("c/index.html"));
-        assert_eq!(resolve("a/b.html", "https://x.example/y.jpg"), None);
+        let site = Files::of("", ["img/x.jpg", "c/index.html", "about.html"].into_iter());
+        assert_eq!(resolve(&site, "a/b.html", "../img/x.jpg?v=1").as_deref(), Some("img/x.jpg"));
+        assert_eq!(resolve(&site, "a/b.html", "/c/").as_deref(), Some("c/index.html"));
+        assert_eq!(resolve(&site, "a/b.html", "/about").as_deref(), Some("about.html"));
+        assert_eq!(resolve(&site, "a/b.html", "https://x.example/y.jpg"), None);
+        // In a surface, an address from the root is the surface's when it has the file, else the site's.
+        let shop = Files::of("shop", ["shop/img/x.png", "shop/about.html", "shop/index.html"].into_iter());
+        assert_eq!(resolve(&shop, "shop/a/b.html", "/img/x.png").as_deref(), Some("shop/img/x.png"));
+        assert_eq!(resolve(&shop, "shop/a/b.html", "/about").as_deref(), Some("shop/about.html"));
+        assert_eq!(resolve(&shop, "shop/a/b.html", "/").as_deref(), Some("shop/index.html"));
+        assert_eq!(resolve(&shop, "shop/a/b.html", "/shop/img/x.png").as_deref(), Some("shop/img/x.png"));
+        assert_eq!(reach(&shop, "shop/a/b.html", "/contact.php").as_deref(), Some("contact.php"));
         assert_eq!(address_of(&["item-1-12-1.html", "item-2-3-1.html"]), "item-#-#-#.html");
     }
 }

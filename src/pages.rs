@@ -48,6 +48,13 @@ fn reserved(rel: &str) -> bool {
     rel == "mcp" || ["admin", "api", "uploads", "_hc"].iter().any(|p| rel == *p || rel.starts_with(&format!("{p}/")))
 }
 
+/// Whether serving never answers site file `name` itself, however it is asked for: one under a server route, a
+/// record's detail template, a function's source, the back end's files, a file held back from visitors (`held`).
+/// What recognizing a site reads as the site's files goes by this too.
+pub(crate) fn never_served(name: &str, held: &dyn Fn(&str) -> bool) -> bool {
+    reserved(name) || site::check_path(name).is_err() || name == "_item.html" || name.ends_with("/_item.html") || crate::func::is_fn_path(name) || site::is_server_path(name) || held(name)
+}
+
 /// One request: which mode, which file or built-in template.
 pub(crate) struct Visit<'a> {
     pub(crate) app: &'a App,
@@ -258,7 +265,7 @@ impl Visit<'_> {
         for name in candidates(rel) {
             // Detail templates are pages for records, not pages of their own; a function's source is never sent.
             // Nor a file kept but held back from visitors (`site::HELD_BACK`).
-            if site::check_path(&name).is_err() || name == "_item.html" || name.ends_with("/_item.html") || crate::func::is_fn_path(&name) || site::is_server_path(&name) || site::held_back(self.conn, self.mode, &name) {
+            if never_served(&name, &|n| site::held_back(self.conn, self.mode, n)) {
                 continue;
             }
             if let Some(content) = site::stored(self.conn, self.mode, &name)? {

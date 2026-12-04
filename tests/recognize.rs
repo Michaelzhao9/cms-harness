@@ -130,7 +130,7 @@ fn what_came_in_is_recognized_by_itself() {
     let names: Vec<&str> = by("Products")["fields"].as_array().unwrap().iter().filter(|f| f["named"] == true).filter_map(|f| f["name"].as_str()).collect();
     assert_eq!(names, ["Model", "Finish", "Weight", "About it"], "{found:#}");
     let kinds: Vec<&str> = by("Products")["fields"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["text", "picture", "text", "choice", "number", "rich_text"], "the name (title, heading, picture's words) is one field: {found:#}");
+    assert_eq!(kinds, ["text", "picture", "text", "text", "number", "rich_text"], "the name (title, heading, picture's words) is one field; a finish has no page of its own, so it is no choice: {found:#}");
     assert!(by("News")["fields"].as_array().unwrap().iter().any(|f| f["kind"] == "date"), "{found:#}");
     assert_eq!(found["pictures"], json!({ "files": 21, "used": 20, "unused": 1 }), "pages, the stylesheet and lists name all but one: {found:#}");
     assert_eq!(
@@ -374,6 +374,14 @@ async fn the_fit_page_shows_what_was_recognized_in_the_admins_language() {
     }
     let left: Vec<&str> = page.split(['<', '>', '"']).filter(|piece| piece.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))).filter(|p| !p.contains("测试站") && !p.contains("语言") && *p != "中文").collect();
     assert_eq!(left, Vec::<&str>::new(), "the fit page still shows Chinese");
+
+    // A correction of a list that is not there any more is kept, and the page says so.
+    let mut l = lens(&app);
+    l["corrections"]["families"]["gone-1"] = json!({ "name": "Gone" });
+    ok(&app, &builder(), "write_site_file", json!({ "path": LENS, "content": serde_json::to_string_pretty(&l).unwrap(), "note": "改名字" }));
+    let (_, again) = post_multipart(&app, "/admin/env/wrap", &s.0, &[("csrf", None, s.1.as_bytes()), ("end", None, b""), ("file", Some("site.zip"), &zip)]).await;
+    assert!(again.contains("What was corrected before does not match what was recognized this time in 1 place(s)"), "{again}");
+    assert_eq!(lens(&app)["corrections"]["families"]["gone-1"]["name"], "Gone");
 }
 
 #[test]

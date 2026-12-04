@@ -71,6 +71,7 @@
 <li><span class="grow"><span class="name"><span class="mono">{{ f.method }} {{ f.to }}</span>{% if f.elsewhere %} · {{ "送到别的网站"|t }}{% endif %}</span><span class="by mono">{% for x in f.fields %}{{ x.name }}{% if not loop.last %} · {% endif %}{% endfor %}</span></span><span class="kind">{{ "表单"|t }}</span></li>
 {% endfor -%}
 </ul>
+{% if seen.orphaned_count %}<p class="by">{{ ("之前改过的 " ~ seen.orphaned_count ~ " 处对不上这次认出来的：那一组页面或那一项已经不在了。改过的没有丢，还记在 _server/lens.json 里。")|t }}</p>{% endif %}
 {% if seen.lens %}<p class="by">{{ "认出来的规则记在"|t }} <span class="mono">{{ seen.lens }}</span></p>{% elif seen.not_kept %}<p class="by">{{ seen.not_kept|t }}</p>{% endif %}
 {%- endif %}
 </section>
