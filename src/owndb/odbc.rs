@@ -538,6 +538,13 @@ fn names(text: &str, dbms: Dbms) -> String {
 
 /// The kind as a person reads it (`Driver::kind`, `appdata::kind`), from what the driver says the server is and
 /// its version text, which tells a server that speaks another's protocol.
+/// The version number in Postgres's `version()` text (`PostgreSQL 9.6.24 on …`), when older than 10: the oldest
+/// the harness takes, as natively (`txid_current_if_assigned`, `txid_status`).
+fn too_old(version: &str) -> Option<&str> {
+    let number = version.strip_prefix("PostgreSQL ")?.split_whitespace().next()?;
+    (number.split('.').next()?.parse::<u32>().ok()? < 10).then_some(number)
+}
+
 fn named(dbms: Dbms, dbms_name: &str, version: &str) -> &'static str {
     const MARKS: [(&str, &str); 13] = [
         ("-YB-", "YugabyteDB"),
@@ -922,8 +929,9 @@ pub struct Odbc {
 }
 
 /// A new connection, with what was found out as it opened: the server's name for its kind, the quote for names, the
-/// catalog and schema, the kind as a person reads it, and the connection's number on the server.
-type Opened = (Link, String, char, String, String, &'static str, Option<i64>);
+/// catalog and schema, the kind as a person reads it, the connection's number on the server, and the version of a
+/// Postgres older than the harness takes.
+type Opened = (Link, String, char, String, String, &'static str, Option<i64>, Option<String>);
 
 fn gone(kind: &str) -> Fail {
     Fail::run(format!("和 {kind} 服务器的连接断了，这次运行的改动全部撤回了：请再试一次。"))
@@ -991,18 +999,20 @@ impl Odbc {
                     };
                     let session = match link.dbms.session_query() {
                         Some(ask) => {
-                            let got = link.run(ask, &[], 1, false)?.ok().and_then(|(_, rows, _, _)| rows.into_iter().next()?.into_iter().next());
+                            // Not had (a server of the kind that does not keep it): its connections are not ended.
+                            let got = link.run(ask, &[], 1, false).ok().and_then(Result::ok).and_then(|(_, rows, _, _)| rows.into_iter().next()?.into_iter().next());
                             let _ = link.db.rollback();
                             got.and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
                         }
                         None => None,
                     };
+                    let old = if kind == "Postgres" { too_old(&version).map(String::from) } else { None };
                     link.set = None;
-                    Ok((link, dbms_name, quote, catalog, schema, kind, session))
+                    Ok((link, dbms_name, quote, catalog, schema, kind, session, old))
                 })();
                 let mut link = match opened {
-                    Ok((link, dbms_name, quote, catalog, schema, kind, session)) => {
-                        let _ = said.send(Ok((dbms_name, quote, catalog, schema, kind, session)));
+                    Ok((link, dbms_name, quote, catalog, schema, kind, session, old)) => {
+                        let _ = said.send(Ok((dbms_name, quote, catalog, schema, kind, session, old)));
                         link
                     }
                     Err(e) => return drop(said.send(Err(e))),
@@ -1012,7 +1022,7 @@ impl Odbc {
                 }
             })
             .map_err(|e| failed(&e.to_string()))?;
-        let (dbms_name, quote, catalog, schema, kind, session) = match heard.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        let (dbms_name, quote, catalog, schema, kind, session, old) = match heard.recv_timeout(until.saturating_duration_since(Instant::now())) {
             Ok(Ok(got)) => got,
             Ok(Err(e)) => {
                 let said = record(&e).map(message).unwrap_or_else(|| e.to_string());
@@ -1042,6 +1052,9 @@ impl Odbc {
         // `VARCHAR2` would read as `????` (and be written back so). Its own setting, read when the driver loads.
         if Dbms::of(&dbms_name) == Dbms::Oracle && !utf8_client(std::env::var("NLS_LANG").ok().as_deref()) {
             return Err(failed("Oracle 的驱动按服务器环境变量 NLS_LANG 里的字符集读文字，不是 UTF-8 时中文会读成问号：服务器的环境里要加上 NLS_LANG=.AL32UTF8"));
+        }
+        if let Some(version) = old {
+            return Err(failed(&format!("服务器是 Postgres {version}，harness 要 Postgres 10 或更新的版本")));
         }
         SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), kind);
         // The limit it was opened with holds for the first statements too, until the caller sets its own.
@@ -1353,8 +1366,10 @@ impl Driver for Odbc {
         if !self.open {
             return Some(false);
         }
+        // Postgres itself only (10 and later): a server made from it may not have the function, and a question that
+        // fails ends a transaction there.
         let ask = match self.dbms {
-            Dbms::Postgres => "SELECT txid_current_if_assigned() IS NOT NULL AS w",
+            Dbms::Postgres if self.kind == "Postgres" => "SELECT txid_current_if_assigned() IS NOT NULL AS w",
             Dbms::Oracle => "SELECT CASE WHEN DBMS_TRANSACTION.LOCAL_TRANSACTION_ID IS NULL THEN 0 ELSE 1 END AS w FROM DUAL",
             _ => return Some(self.maybe),
         };
@@ -1537,6 +1552,14 @@ impl Driver for Odbc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_postgres_older_than_10_is_told_by_its_version_text() {
+        assert_eq!(too_old("PostgreSQL 9.6.24 on x86_64-pc-linux-musl, compiled by gcc"), Some("9.6.24"));
+        assert_eq!(too_old("PostgreSQL 10.23 on aarch64-unknown-linux-musl"), None);
+        assert_eq!(too_old("PostgreSQL 18.1 (Debian 18.1-1.pgdg13+2) on aarch64-unknown-linux-gnu"), None);
+        assert_eq!(too_old("CockroachDB CCL v24.1.0"), None);
+    }
 
     #[test]
     fn passwords_are_found_however_the_string_writes_them() {
