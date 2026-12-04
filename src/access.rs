@@ -154,7 +154,7 @@ pub fn submit(conn: &Connection, collection: &str, data: &Value, who: &Submitter
     }
     unique(conn, &def, None, &doc)?;
     check_live_relations(conn, &def, &doc)?;
-    conn.execute("INSERT INTO member_attempts(key) VALUES (?1)", [&key]).map_err(db)?;
+    conn.prepare("INSERT INTO member_attempts(key) VALUES (?1)").and_then(|mut s| s.execute([&key])).map_err(db)?;
     let tx = conn.unchecked_transaction().map_err(db)?;
     let id = insert_live(&tx, &def, std::slice::from_ref(&doc), owner, true, &actor, "访客提交")?[0];
     crate::hooks::fire(&tx, "submit", &crate::hooks::summary(&def, &doc), json!({ "collection": collection, "id": id, "record": doc }));
@@ -170,7 +170,7 @@ fn throttle(conn: &Connection, who: &Submitter) -> Result<(String, String), Stri
         // The client address is only a rate-limit key, deleted within the hour; history just says visitor.
         Submitter::Public(client) => (format!("submit:ip:{client}"), PUBLIC_PER_HOUR, PUBLIC_PER_HOUR, "访客".to_string()),
     };
-    conn.execute("DELETE FROM member_attempts WHERE at <= datetime('now', '-1 hour')", []).map_err(db)?;
+    conn.prepare("DELETE FROM member_attempts WHERE at <= datetime('now', '-1 hour')").and_then(|mut s| s.execute([])).map_err(db)?;
     let (minute, hour): (i64, i64) = conn
         .query_row("SELECT count(CASE WHEN at > datetime('now', '-1 minute') THEN 1 END), count(*) FROM member_attempts WHERE key = ?1", [&key], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(db)?;
@@ -184,10 +184,16 @@ fn throttle(conn: &Connection, who: &Submitter) -> Result<(String, String), Stri
 }
 
 /// Rich text from the site is cleaned, and keeps no images.
-pub(crate) fn clean(def: &CollectionDef, mut doc: Value) -> Value {
+pub fn clean(def: &CollectionDef, mut doc: Value) -> Value {
+    // Made once: its lists of tags and attributes are a few dozen sets to build, for every record written.
+    static CLEANER: std::sync::LazyLock<ammonia::Builder> = std::sync::LazyLock::new(|| {
+        let mut b = ammonia::Builder::default();
+        b.rm_tags(["img"]);
+        b
+    });
     for f in def.fields.iter().filter(|f| f.kind == FieldType::Richtext) {
         if let Some(html) = doc.get(&f.name).and_then(Value::as_str) {
-            let clean = ammonia::Builder::default().rm_tags(["img"]).clean(html).to_string();
+            let clean = CLEANER.clean(html).to_string();
             doc[&f.name] = json!(clean);
         }
     }
@@ -210,11 +216,9 @@ pub(crate) fn history(conn: &Connection, def: &CollectionDef, actor: &str, id: i
         return Ok(());
     }
     let release: i64 = conn.query_row("INSERT INTO releases(actor, note) VALUES (?1, ?2) RETURNING id", params![actor, note], |r| r.get(0)).map_err(db)?;
-    conn.execute(
-        "INSERT INTO versions(release_id, target, doc, prev, actor, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![release, format!("record:{id}"), doc, prev, actor, note],
-    )
-    .map_err(db)?;
+    conn.prepare("INSERT INTO versions(release_id, target, doc, prev, actor, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
+        .and_then(|mut s| s.execute(params![release, format!("record:{id}"), doc, prev, actor, note]))
+        .map_err(db)?;
     Ok(())
 }
 
@@ -222,7 +226,7 @@ pub(crate) fn history(conn: &Connection, def: &CollectionDef, actor: &str, id: i
 /// before it were already written (its unique values differ from theirs too): one statement for each unique field
 /// and each relation field, whatever the number of records. The first record refused, by its place in `docs`, and
 /// why; the error is a failure to look.
-pub(crate) fn check_new(conn: &Connection, def: &CollectionDef, docs: &[Value]) -> Result<Option<(usize, String)>, String> {
+pub fn check_new(conn: &Connection, def: &CollectionDef, docs: &[Value]) -> Result<Option<(usize, String)>, String> {
     let mut why: Vec<Option<String>> = vec![None; docs.len()];
     for f in def.fields.iter().filter(|f| f.unique) {
         let values: Vec<_> = docs.iter().map(|d| d.get(&f.name).and_then(crate::query::to_sql)).collect();
@@ -261,42 +265,70 @@ pub(crate) fn check_new(conn: &Connection, def: &CollectionDef, docs: &[Value]) 
 }
 
 /// New live records of `def`, checked (`check_new`) and as they will be stored (`docs`), owned by `owner`, written
-/// together: a statement for the records, one or two for their slugs, one for the members' files they hold and,
-/// unless the collection keeps no history, two for a line of history each under `actor`. Their ids, in the order
-/// of `docs`.
+/// together: a few statements the connection keeps for the records, slugs and all, one for the members' files they
+/// hold and, unless the collection keeps no history, a few for a line of history each under `actor`. Their ids, in
+/// the order of `docs`.
 /// `submitted`: someone on the site added them (the admin's "N new" counts these), not the environment's own work.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn insert_live(conn: &Connection, def: &CollectionDef, docs: &[Value], owner: Option<i64>, submitted: bool, actor: &str, note: &str) -> Result<Vec<i64>, String> {
+pub fn insert_live(conn: &Connection, def: &CollectionDef, docs: &[Value], owner: Option<i64>, submitted: bool, actor: &str, note: &str) -> Result<Vec<i64>, String> {
     use crate::db::Value as Sql;
     if docs.is_empty() {
         return Ok(vec![]);
     }
+    // The numbers they and their history will get, known before they are written so that the slugs (which may be
+    // made from them) go in with the records and the history needs nothing handed back: the next ones each table
+    // gives, as nothing else writes in between (a write holds the database's one write lock).
+    let (first, release): (i64, i64) = conn
+        .query_row(
+            "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'records'), 0), coalesce((SELECT max(id) FROM records), 0)) + 1, \
+             coalesce((SELECT max(id) FROM releases), 0) + 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(db)?;
+    let ids: Vec<i64> = (first..).take(docs.len()).collect();
+    let slugs = crate::routes::slugs_for_new(conn, def, &ids, docs)?;
     let texts: Vec<String> = docs.iter().map(Value::to_string).collect();
     let at = if submitted { "datetime('now')" } else { "NULL" };
-    let rows = (0..docs.len()).map(|i| format!("(?1, ?{}, ?2, {at})", i + 3)).collect::<Vec<_>>().join(", ");
-    let mut values = params![def.name, owner];
-    values.extend(texts.iter().cloned().map(Sql::Text));
-    let ids = returned(conn, &format!("INSERT INTO records(collection, published, owner, submitted_at) VALUES {rows} RETURNING id"), values)?;
-    crate::routes::assign_new(conn, def, &ids, docs)?;
+    let rows = ids.iter().zip(&texts).zip(slugs).flat_map(|((id, text), slug)| [Sql::Integer(*id), Sql::Text(text.clone()), Sql::Text(slug)]);
+    let head = "INSERT INTO records(id, published, slug, collection, owner, submitted_at)";
+    insert_rows(conn, head, &format!("(#, #, #, ?1, ?2, {at})"), params![def.name, owner], 3, rows.collect()).map_err(db)?;
     crate::media::note_new_uses(conn, &ids, &texts)?;
     if def.keeps_history() {
-        let releases = returned(conn, &format!("INSERT INTO releases(actor, note) VALUES {} RETURNING id", vec!["(?1, ?2)"; docs.len()].join(", ")), params![actor, note])?;
-        let rows = (0..docs.len()).map(|i| format!("(?{}, ?{}, ?{}, NULL, ?1, ?2)", 3 * i + 3, 3 * i + 4, 3 * i + 5)).collect::<Vec<_>>().join(", ");
-        let mut values = params![actor, note];
-        for ((release, id), text) in releases.iter().zip(&ids).zip(texts) {
-            values.extend([Sql::Integer(*release), Sql::Text(format!("record:{id}")), Sql::Text(text)]);
-        }
-        conn.execute(&format!("INSERT INTO versions(release_id, target, doc, prev, actor, note) VALUES {rows}"), values).map_err(db)?;
+        let releases: Vec<Sql> = (release..).take(docs.len()).map(Sql::Integer).collect();
+        insert_rows(conn, "INSERT INTO releases(id, actor, note)", "(#, ?1, ?2)", params![actor, note], 1, releases).map_err(db)?;
+        let versions = ids.iter().zip(texts).enumerate().flat_map(|(i, (id, text))| [Sql::Integer(release + i as i64), Sql::Text(format!("record:{id}")), Sql::Text(text)]);
+        insert_rows(conn, "INSERT INTO versions(release_id, target, doc, prev, actor, note)", "(#, #, #, NULL, ?1, ?2)", params![actor, note], 3, versions.collect()).map_err(db)?;
     }
     Ok(ids)
 }
 
-/// The ids an `INSERT … RETURNING id` of many rows gave, in the order of its rows: both engines number the rows in
-/// that order, and hand them back in an order of their own.
-fn returned(conn: &Connection, sql: &str, values: Vec<crate::db::Value>) -> Result<Vec<i64>, String> {
-    let mut ids: Vec<i64> = conn.prepare(sql).and_then(|mut s| s.query_map(values, |r| r.get(0))?.collect()).map_err(db)?;
-    ids.sort_unstable();
-    Ok(ids)
+/// `head VALUES row, row, …` for many rows, in a few statements the connection keeps: pieces of 256 rows, then
+/// 128, 64, … 1, so however many rows come there are few texts to read. In `row`, `?1`… are `shared`, and each `#`
+/// is the row's next one of `values`, `width` a row. One statement each, not one a row: a statement that changes
+/// the search index makes it write out what it holds first.
+fn insert_rows(conn: &Connection, head: &str, row: &str, shared: Vec<crate::db::Value>, width: usize, values: Vec<crate::db::Value>) -> crate::db::Result<()> {
+    let mut values = values.into_iter();
+    let mut left = values.len() / width;
+    while left > 0 {
+        let n = if left >= 256 { 256 } else { 1 << left.ilog2() };
+        let mut k = shared.len();
+        let mut one = || {
+            let mut out = String::new();
+            for (i, part) in row.split('#').enumerate() {
+                if i > 0 {
+                    k += 1;
+                    out.push_str(&format!("?{k}"));
+                }
+                out.push_str(part);
+            }
+            out
+        };
+        let sql = format!("{head} VALUES {}", (0..n).map(|_| one()).collect::<Vec<_>>().join(", "));
+        conn.prepare(&sql)?.execute(shared.iter().cloned().chain(values.by_ref().take(n * width)).collect::<Vec<_>>())?;
+        left -= n;
+    }
+    Ok(())
 }
 
 /// Why a change from the site was turned away.
@@ -383,7 +415,7 @@ pub fn update(conn: &Connection, collection: &str, id: i64, data: &Value, who: &
     }
     let tx = conn.unchecked_transaction().map_err(|e| broken(db(e)))?;
     write_live(&tx, &def, id, &text, draft.as_deref(), data, &doc, expect, &actor, "访客修改")?;
-    tx.execute("INSERT INTO member_attempts(key) VALUES (?1)", [&key]).map_err(|e| broken(db(e)))?;
+    tx.prepare("INSERT INTO member_attempts(key) VALUES (?1)").and_then(|mut s| s.execute([&key])).map_err(|e| broken(db(e)))?;
     tx.commit().map_err(|e| broken(db(e)))
 }
 
@@ -393,7 +425,7 @@ pub fn update(conn: &Connection, collection: &str, id: i64, data: &Value, who: &
 /// alone, so publishing it does not undo this; a field the draft itself changed keeps the admin's value: it is
 /// theirs to publish, and the review shows it against what is live now.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_live(
+pub fn write_live(
     conn: &Connection, def: &CollectionDef, id: i64, text: &str, draft: Option<&str>, sent: &Value, doc: &Value, expect: Option<i64>, actor: &str, note: &str,
 ) -> Result<(), Refused> {
     let invalid = |e: String| (Refusal::Invalid, e);
@@ -415,10 +447,8 @@ pub(crate) fn write_live(
     let now = doc.to_string();
     // On the version read, in the write itself: another writer or server may have written in between.
     let changed = conn
-        .execute(
-            "UPDATE records SET published = ?2, draft = coalesce(?3, draft), updated_at = datetime('now') WHERE id = ?1 AND published IS NOT NULL AND (?4 IS NULL OR version = ?4)",
-            params![id, now, pending, expect],
-        )
+        .prepare("UPDATE records SET published = ?2, draft = coalesce(?3, draft), updated_at = datetime('now') WHERE id = ?1 AND published IS NOT NULL AND (?4 IS NULL OR version = ?4)")
+        .and_then(|mut s| s.execute(params![id, now, pending, expect]))
         .map_err(|e| broken(db(e)))?;
     if changed == 0 {
         let version: i64 = conn.query_row("SELECT version FROM records WHERE id = ?1", [id], |r| r.get(0)).map_err(|e| broken(db(e)))?;
@@ -438,7 +468,7 @@ pub fn delete(conn: &Connection, collection: &str, id: i64, who: &Submitter) -> 
     let (def, text, _, _, _, key, actor) = permitted(conn, collection, id, who, "删除", |a| a.delete.as_deref(), None)?;
     let tx = conn.unchecked_transaction().map_err(|e| broken(db(e)))?;
     remove_live(&tx, &def, id, &text, &actor, "访客删除")?;
-    tx.execute("INSERT INTO member_attempts(key) VALUES (?1)", [&key]).map_err(|e| broken(db(e)))?;
+    tx.prepare("INSERT INTO member_attempts(key) VALUES (?1)").and_then(|mut s| s.execute([&key])).map_err(|e| broken(db(e)))?;
     tx.commit().map_err(|e| broken(db(e)))
 }
 
@@ -446,45 +476,55 @@ pub fn delete(conn: &Connection, collection: &str, id: i64, who: &Submitter) -> 
 /// something live links to it (either would be left pointing at nothing, and publishing checks both). What the
 /// admin had waiting for it goes too, so publishing does not bring it back; history keeps what it was, so the admin
 /// can.
-pub(crate) fn remove_live(conn: &Connection, def: &CollectionDef, id: i64, text: &str, actor: &str, note: &str) -> Result<(), Refused> {
+pub fn remove_live(conn: &Connection, def: &CollectionDef, id: i64, text: &str, actor: &str, note: &str) -> Result<(), Refused> {
     if pointed_at(conn, &def.name, id).map_err(broken)? {
         return Err((Refusal::Conflict, "还有别的内容用到这一条，不能删除。".into()));
     }
     if linked(conn, id).map_err(broken)? {
         return Err((Refusal::Conflict, "网站上还有链接指向这一条，不能删除：先去掉那个链接。".into()));
     }
-    conn.execute(
+    conn.prepare(
         "UPDATE records SET published = NULL, draft = NULL, draft_actor = NULL, draft_note = NULL, draft_slug = NULL, draft_base = NULL, draft_owner = NULL, draft_deleted = 0, \
          updated_at = datetime('now') WHERE id = ?1",
-        [id],
     )
+    .and_then(|mut s| s.execute([id]))
     .map_err(|e| broken(db(e)))?;
     history(conn, def, actor, id, None, Some(text), note).map_err(broken)
 }
 
 /// Whether a live site file or another live record links to record `id` (`/_r/<id>`).
-// ponytail: reads every live copy that holds such a link; keep a table of who links to whom if removals from a
-// very large site get slow.
+// ponytail: reads every live copy that links to some record (`routes::LINKING`), however few link to this one;
+// keep a table of who links to whom if a site where most records hold links ever removes them often.
 fn linked(conn: &Connection, id: i64) -> Result<bool, String> {
-    let sql = "SELECT published FROM records WHERE published LIKE ?1 ESCAPE '\\' AND id <> ?2 \
-               UNION ALL SELECT published FROM site_files WHERE published LIKE ?1 ESCAPE '\\'";
-    let mut stmt = conn.prepare(sql).map_err(db)?;
+    let l = crate::routes::LINKING;
+    let sql = format!(
+        "SELECT published FROM records WHERE {l} AND published LIKE ?1 ESCAPE '\\' AND id <> ?2 \
+         UNION ALL SELECT published FROM site_files WHERE {l} AND published LIKE ?1 ESCAPE '\\'"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(db)?;
     let texts: Vec<String> = stmt.query_map(params![format!("%/\\_r/{id}%"), id], |r| r.get(0)).map_err(db)?.collect::<Result<_, _>>().map_err(db)?;
     Ok(texts.iter().any(|t| changes::refs_in(t).contains(&id)))
 }
 
 /// Whether a live record of any collection has a relation to record `id` of `collection`. Publishing checks
 /// every live relation, so a removal that left one dangling would block all later publishes.
+// ponytail: a relation field with no index of its own, or of many values, is read record by record over the
+// collection that holds it; index the field if removals from large collections pointed at get slow.
 pub(crate) fn pointed_at(conn: &Connection, collection: &str, id: i64) -> Result<bool, String> {
-    for (name, def) in changes::live_defs(conn)? {
+    for (name, def) in changes::live_defs_naming(conn, collection)? {
         for f in def.fields.iter().filter(|f| f.kind == FieldType::Relation && f.target.as_deref() == Some(collection) && crate::schema::valid_name(&f.name)) {
-            // The field holds one id or a list of them.
-            let sql = format!(
-                "SELECT 1 FROM records, json_each(CASE json_type(published,'$.{0}') WHEN 'array' THEN json_extract(published,'$.{0}') \
-                 ELSE json_array(json_extract(published,'$.{0}')) END) AS v WHERE collection = ?1 AND published IS NOT NULL AND v.value = ?2 LIMIT 1",
-                f.name
-            );
-            if conn.query_row(&sql, params![name, id], |_| Ok(())).optional().map_err(db)?.is_some() {
+            // Names are plain (`changes::parse_def`), and written as they are so the field's own index answers.
+            let sql = if f.multiple {
+                format!(
+                    "SELECT 1 FROM records, json_each(CASE json_type(published,'$.{0}') WHEN 'array' THEN json_extract(published,'$.{0}') \
+                     ELSE json_array(json_extract(published,'$.{0}')) END) AS v WHERE collection = '{name}' AND published IS NOT NULL AND v.value = ?1 LIMIT 1",
+                    f.name
+                )
+            } else {
+                // One id: a live copy follows the live definition, so it holds a number here.
+                format!("SELECT 1 FROM records WHERE collection = '{name}' AND {} = ?1 AND published IS NOT NULL LIMIT 1", crate::query::indexed(&f.name))
+            };
+            if conn.query_row(&sql, [id], |_| Ok(())).optional().map_err(db)?.is_some() {
                 return Ok(true);
             }
         }

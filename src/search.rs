@@ -12,7 +12,9 @@ use std::collections::HashMap;
 const SKIP: &str = "CREATE TABLE IF NOT EXISTS search_skip(collection TEXT PRIMARY KEY);";
 
 /// The triggers, after `register` has added the functions they call and the `search` table. Made anew each time
-/// the database is opened, so one written by an older version gets these.
+/// the database is opened, so one written by an older version gets these. A change that leaves the readable text as
+/// it was (a number, a relation, a file) leaves the index alone: taking a row out of FTS5 and putting it back costs
+/// far more than reading the text twice.
 pub const SCHEMA: &str = "
 DROP TRIGGER IF EXISTS records_search_insert;
 CREATE TRIGGER records_search_insert AFTER INSERT ON records
@@ -20,7 +22,8 @@ CREATE TRIGGER records_search_insert AFTER INSERT ON records
   INSERT INTO search(rowid, terms) VALUES (new.id, hc_terms(hc_text(new.published)));
 END;
 DROP TRIGGER IF EXISTS records_search_update;
-CREATE TRIGGER records_search_update AFTER UPDATE OF published ON records BEGIN
+CREATE TRIGGER records_search_update AFTER UPDATE OF published ON records
+  WHEN old.published IS NOT new.published AND (old.published IS NULL OR new.published IS NULL OR hc_text(old.published) IS NOT hc_text(new.published)) BEGIN
   DELETE FROM search WHERE rowid = old.id;
   INSERT INTO search(rowid, terms) SELECT new.id, hc_terms(hc_text(new.published))
     WHERE new.published IS NOT NULL AND new.collection NOT IN (SELECT collection FROM search_skip);
@@ -74,29 +77,40 @@ pub fn follow(conn: &Connection, def: &crate::schema::CollectionDef) -> crate::d
     Ok(())
 }
 
-/// The readable text of a record: its string values, rich text without tags.
+/// The readable text of a record: its string values, rich text without tags. Written into one string as it goes:
+/// it runs for every record written.
 pub fn text_of(json: &str) -> String {
-    fn walk(v: &Value, out: &mut Vec<String>) {
+    fn walk(v: &Value, out: &mut String) {
         match v {
-            Value::String(s) if !s.starts_with("/uploads/") => out.push(strip_tags(s)),
+            Value::String(s) if !s.starts_with("/uploads/") => {
+                let at = out.len();
+                if at > 0 {
+                    out.push_str(" \n ");
+                }
+                let start = out.len();
+                strip_tags(s, out);
+                if out[start..].trim().is_empty() {
+                    out.truncate(at);
+                }
+            }
             Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
             Value::Object(o) => o.values().for_each(|x| walk(x, out)),
             _ => {}
         }
     }
-    let mut out = vec![];
+    let mut out = String::new();
     if let Ok(v) = serde_json::from_str::<Value>(json) {
         walk(&v, &mut out);
     }
-    out.retain(|s| !s.trim().is_empty());
-    out.join(" \n ")
+    out
 }
 
-fn strip_tags(s: &str) -> String {
+/// `s` without its tags (each one a space), and the few entities rich text holds decoded, onto `out`.
+fn strip_tags(s: &str, out: &mut String) {
     if !s.contains('<') {
-        return s.to_string();
+        return out.push_str(s);
     }
-    let mut out = String::with_capacity(s.len());
+    let start = out.len();
     let mut in_tag = false;
     for c in s.chars() {
         match c {
@@ -109,7 +123,27 @@ fn strip_tags(s: &str) -> String {
             _ => {}
         }
     }
-    out.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+    if !out[start..].contains('&') {
+        return;
+    }
+    let text = out.split_off(start);
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let entity = [("&nbsp;", ' '), ("&lt;", '<'), ("&gt;", '>'), ("&quot;", '"'), ("&#39;", '\''), ("&amp;", '&')].into_iter().find(|(e, _)| rest.starts_with(e));
+        match entity {
+            Some((e, c)) => {
+                out.push(c);
+                rest = &rest[e.len()..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
 }
 
 fn is_cjk(c: char) -> bool {
@@ -119,37 +153,43 @@ fn is_cjk(c: char) -> bool {
 /// Space-separated terms. For the index (`query = false`) a Chinese run gives every character and every pair; for a
 /// query, a run of two or more characters gives only its pairs, so a word of three characters must match its first two and its last two together.
 pub fn terms(text: &str, query: bool) -> String {
-    let mut out: Vec<String> = vec![];
+    let mut out = String::with_capacity(text.len() * 2);
     let mut word = String::new();
     let mut run: Vec<char> = vec![];
-    let flush_run = |run: &mut Vec<char>, out: &mut Vec<String>| {
-        if run.len() == 1 || !query {
-            out.extend(run.iter().map(|c| c.to_string()));
+    fn push(out: &mut String, term: impl FnOnce(&mut String)) {
+        if !out.is_empty() {
+            out.push(' ');
         }
-        out.extend(run.windows(2).map(|w| w.iter().collect::<String>()));
+        term(out);
+    }
+    let flush_run = |run: &mut Vec<char>, out: &mut String| {
+        if run.len() == 1 || !query {
+            run.iter().for_each(|c| push(out, |o| o.push(*c)));
+        }
+        run.windows(2).for_each(|w| push(out, |o| o.extend(w)));
         run.clear();
+    };
+    let flush_word = |word: &mut String, out: &mut String| {
+        if !word.is_empty() {
+            push(out, |o| o.push_str(word));
+            word.clear();
+        }
     };
     for c in text.chars().flat_map(char::to_lowercase) {
         if is_cjk(c) {
-            if !word.is_empty() {
-                out.push(std::mem::take(&mut word));
-            }
+            flush_word(&mut word, &mut out);
             run.push(c);
         } else if c.is_alphanumeric() {
             flush_run(&mut run, &mut out);
             word.push(c);
         } else {
             flush_run(&mut run, &mut out);
-            if !word.is_empty() {
-                out.push(std::mem::take(&mut word));
-            }
+            flush_word(&mut word, &mut out);
         }
     }
     flush_run(&mut run, &mut out);
-    if !word.is_empty() {
-        out.push(word);
-    }
-    out.join(" ")
+    flush_word(&mut word, &mut out);
+    out
 }
 
 /// The query for what a visitor typed, in FTS5's words: every term must appear; the last word also matches as a
@@ -285,6 +325,92 @@ pub fn snippet(body: &str, q: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `text_of` and `terms` gave before they wrote into one string: they must still give exactly that, or
+    /// the index would hold other terms for the same text than an older program put there.
+    fn text_of_before(json: &str) -> String {
+        fn strip(s: &str) -> String {
+            if !s.contains('<') {
+                return s.to_string();
+            }
+            let (mut out, mut in_tag) = (String::new(), false);
+            for c in s.chars() {
+                match c {
+                    '<' => in_tag = true,
+                    '>' if in_tag => {
+                        in_tag = false;
+                        out.push(' ');
+                    }
+                    _ if !in_tag => out.push(c),
+                    _ => {}
+                }
+            }
+            out.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+        }
+        fn walk(v: &Value, out: &mut Vec<String>) {
+            match v {
+                Value::String(s) if !s.starts_with("/uploads/") => out.push(strip(s)),
+                Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+                Value::Object(o) => o.values().for_each(|x| walk(x, out)),
+                _ => {}
+            }
+        }
+        let mut out = vec![];
+        if let Ok(v) = serde_json::from_str::<Value>(json) {
+            walk(&v, &mut out);
+        }
+        out.retain(|s| !s.trim().is_empty());
+        out.join(" \n ")
+    }
+
+    fn terms_before(text: &str, query: bool) -> String {
+        let (mut out, mut word, mut run): (Vec<String>, String, Vec<char>) = (vec![], String::new(), vec![]);
+        let flush_run = |run: &mut Vec<char>, out: &mut Vec<String>| {
+            if run.len() == 1 || !query {
+                out.extend(run.iter().map(|c| c.to_string()));
+            }
+            out.extend(run.windows(2).map(|w| w.iter().collect::<String>()));
+            run.clear();
+        };
+        for c in text.chars().flat_map(char::to_lowercase) {
+            if is_cjk(c) {
+                if !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+                run.push(c);
+            } else if c.is_alphanumeric() {
+                flush_run(&mut run, &mut out);
+                word.push(c);
+            } else {
+                flush_run(&mut run, &mut out);
+                if !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+            }
+        }
+        flush_run(&mut run, &mut out);
+        if !word.is_empty() {
+            out.push(word);
+        }
+        out.join(" ")
+    }
+
+    #[test]
+    fn the_index_holds_the_terms_it_always_did() {
+        let docs = [
+            r#"{"t":"<p>你好&amp;<b>世界</b></p>","img":"/uploads/a.png","n":3}"#,
+            r#"{"a":"  ","b":"<br>","c":["x &amp;lt; y","<i>&nbsp;</i>","Big-Cup 陶瓷杯 2026！"],"d":{"e":"&#39;q&quot; &gt; &am &","f":"no tags &amp; kept"}}"#,
+            r#"{"t":"<a href="/_r/3">一</a>二 三四 Ünïcödé ǅ İ","x":"<unclosed & more","y":"a>b<c"}"#,
+            "not json",
+            r#"["", "x", "", "y"]"#,
+        ];
+        for d in docs {
+            assert_eq!(text_of(d), text_of_before(d), "{d}");
+            for q in [false, true] {
+                assert_eq!(terms(&text_of(d), q), terms_before(&text_of(d), q), "{d}");
+            }
+        }
+    }
 
     #[test]
     fn chinese_and_words() {

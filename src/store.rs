@@ -114,6 +114,14 @@ fn prepared(conn: Connection, structure: fn(&Connection) -> anyhow::Result<()>, 
     // Neither of these can be asked for inside a transaction.
     conn.enforce_foreign_keys()?;
     conn.use_wal();
+    // What a savepoint must be able to undo is kept in memory, not in a temp file: past 64 KB SQLite writes it out
+    // a page at a time, and a function's run is a savepoint with one more around each data call, so every page a
+    // write touched was written twice. Only `ROLLBACK TO` reads it; the log is what survives a crash. First, before
+    // anything temporary exists.
+    // ponytail: a savepoint around a rewrite of a whole large collection holds its pages in memory until it ends, and
+    // so do a large sort or a temporary index on this connection (readers and plain `VACUUM` connections are not set
+    // up here). Set it only around a function's run if a system ever outgrows the memory it runs in.
+    conn.execute_batch("PRAGMA temp_store = MEMORY")?;
     guarded(&conn, structure)?;
     // After the rest, not in it: SQLite changes a table's own rule only by making the table again with foreign
     // keys off, and that cannot be asked for inside a transaction. It guards its own change.
