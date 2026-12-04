@@ -3,7 +3,7 @@
 
 use super::address::Address;
 use super::session;
-use crate::pages::{cache_key, kept, Visit};
+use crate::pages::{cache_key, kept, kept_for, Visit};
 use crate::site::{self, Mode};
 use crate::Shared;
 use axum::extract::{Request, State};
@@ -36,15 +36,7 @@ pub async fn serve(State(app): State<Shared>, req: Request) -> Response {
     // under (`/bend/orders`).
     let asked = req.extensions().get::<super::address::Moved>().map_or_else(|| path.clone(), |m| m.0.split(['?', '#']).next().unwrap_or("/").to_string());
     let sys = super::Sys::of(&app, req.extensions());
-    let method = req.method().as_str().to_string();
-    let found = tokio::task::spawn_blocking(move || {
-        let routes = sys.routes(&sys.read());
-        crate::appdata::find(&routes, &method, &asked).map(|(r, p)| (crate::appdata::func_path(r), p))
-    })
-    .await
-    .ok()
-    .flatten();
-    if let Some((func, params)) = found {
+    if let Some((func, params)) = super::route_of(sys, req.method().as_str().to_string(), asked).await {
         return super::func::routed(app, req, func, params).await;
     }
     // A server function's address: the script is run, never sent.
@@ -85,7 +77,21 @@ async fn shown(app: Shared, req: Request) -> Response {
     // is looked up first, which takes a reader.)
     // The system the page is of, as the front door decided (`super::Sys`).
     let sys = super::Sys::of(&app, req.extensions());
-    let hit = member_token.is_none().then(|| sys.cache.peek(&cache_key(lang, &host, &path, &query, &crate::pages::vary(&sys, &framers, &accept_language)))).flatten();
+    let keys = member_token.is_none().then(|| {
+        let vary = crate::pages::vary(&sys, &framers, &accept_language);
+        (cache_key(lang, &host, &path, &query, &vary), cache_key(lang, &host, &path, &[], &vary))
+    });
+    let look = || keys.as_ref().and_then(|(key, bare)| kept_for(key, || bare.clone(), !query.is_empty(), |k| sys.cache.peek(k)));
+    let mut hit = look();
+    // Not kept: drawn by this request, or, when another is drawing it just now, looked for again once that is done.
+    let held = sys.clone();
+    let mut drawing = None;
+    if let (None, Some((key, _))) = (&hit, &keys) {
+        match held.cache.flight(key).await {
+            Some(flight) => drawing = Some(flight),
+            None => hit = look(),
+        }
+    }
     let resp = match hit {
         Some(hit) => kept(hit, if_none_match.as_deref()),
         None => {
@@ -104,7 +110,9 @@ async fn shown(app: Shared, req: Request) -> Response {
                     host, accept_language, site: Default::default() };
                 v.respond()
             });
-            read.await.unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("服务器内部错误：{e}")).into_response())
+            let resp = read.await.unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("服务器内部错误：{e}")).into_response());
+            drop(drawing);
+            resp
         }
     };
     // The Chinese / EN switch: remember the pick for the next pages.

@@ -141,11 +141,12 @@ impl App {
         match self.env_admin_origin.get() {
             Some(env) => env.clone(),
             // Asked on every request: as this server last read it, at most `cache::FRESH` ago and never before its
-            // own last write, so a request does not wait on the database for it. Not kept when it could not be read.
+            // own last write, so a request does not wait on the database for it; as last read when it cannot be
+            // read now (every reader of the ledger out, or an error).
             None => self
                 .admin_origin
-                .get(ledger.cache.writes(), || ledger.read().query_row("SELECT value FROM site_settings WHERE key = 'admin_origin'", [], |r| r.get::<_, String>(0)).optional().ok())
-                .and_then(|(origin, _)| origin),
+                .last_or(ledger.cache.writes(), || ledger.read_now().and_then(|c| c.query_row("SELECT value FROM site_settings WHERE key = 'admin_origin'", [], |r| r.get::<_, String>(0)).optional().ok()))
+                .flatten(),
         }
     }
 

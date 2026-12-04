@@ -153,10 +153,7 @@ pub fn system_for(app: &App, plan: &Plan, method: &Method, path: &str, query: Op
     }
     // An address no 端 names, asked by a page of another system's 端 (`fetch('/orders')` from `/bend/`): that system's,
     // when one of its routes answers it; else the site's (a link to the site's `/about`).
-    let theirs = of_end(&first_of(sent)).filter(|s| s.name != crate::systems::SITE).filter(|s| {
-        let conn = s.read();
-        crate::appdata::routes(&conn, true).ok().flatten().is_some_and(|routes| crate::appdata::find(&routes, method.as_str(), path).is_some())
-    });
+    let theirs = of_end(&first_of(sent)).filter(|s| s.name != crate::systems::SITE).filter(|s| crate::appdata::find(&s.routes_now(), method.as_str(), path).is_some());
     theirs.unwrap_or_else(|| app.site())
 }
 
@@ -177,7 +174,7 @@ pub fn normalize(s: &str) -> Option<String> {
 }
 
 /// The host of an origin or a Host header, lowercase, without a default port.
-fn host_key(s: &str) -> String {
+pub(crate) fn host_key(s: &str) -> String {
     let s = s.to_ascii_lowercase();
     let host = s.split_once("://").map_or(s.as_str(), |(_, h)| h);
     host.strip_suffix(":443").or_else(|| host.strip_suffix(":80")).unwrap_or(host).to_string()

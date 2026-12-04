@@ -156,3 +156,182 @@ async fn a_query_spelled_to_look_like_another_is_not_kept_as_it() {
     assert_eq!(cache, "miss");
     assert!(page.contains("a=1;b=2"), "{page}");
 }
+
+/// A site file is the same whatever the query (`?v=…` a page adds to bust a browser's copy): it is kept once for
+/// all of them, and a publish of it is seen at once whatever the query. A page that reads its query is not shared.
+#[tokio::test]
+async fn a_file_asked_with_any_query_is_kept_once_and_its_publish_is_seen_at_once() {
+    use base64::Engine;
+    let app = app();
+    write(&app, "style.css", "body{color:red}");
+    write(&app, "page.html", "v={{ request.query.v }}");
+    // A picture: kept as it is, never gzipped.
+    let png: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+    write(&app, "hero.png", &base64::engine::general_purpose::STANDARD.encode(&png));
+    publish_all(&app);
+    assert_eq!(fetch(&app, "/style.css?v=1").await.0, "miss");
+    assert_eq!(fetch(&app, "/style.css?v=2").await.0, "hit");
+    assert_eq!(fetch(&app, "/style.css").await.0, "hit");
+    assert_eq!(fetch(&app, "/hero.png").await.0, "miss");
+    let resp = cms_harness::api::router(app.clone())
+        .oneshot(Request::get("/hero.png?v=9").header("accept-encoding", "gzip").body(axum::body::Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-cms-cache"], "hit");
+    assert!(resp.headers().get("content-encoding").is_none(), "a picture is sent as it is");
+    assert_eq!(resp.into_body().collect().await.unwrap().to_bytes(), png);
+    write(&app, "style.css", "body{color:blue}");
+    publish_all(&app);
+    let (state, css) = fetch(&app, "/style.css?v=3").await;
+    assert!(state == "miss" && css.contains("blue"), "{state} {css}");
+    assert!(fetch(&app, "/style.css?v=1").await.1.contains("blue"));
+    assert!(fetch(&app, "/page?v=1").await.1.contains("v=1"));
+    let (state, page) = fetch(&app, "/page?v=2").await;
+    assert!(state == "miss" && page.contains("v=2"), "{state} {page}");
+}
+
+/// (status, x-cms-cache, body) of a content API read, as a visitor, a member (`cookie`) or a key.
+async fn api(app: &cms_harness::Shared, path: &str, cookie: Option<&str>, key: Option<&str>) -> (u16, String, serde_json::Value) {
+    let mut req = Request::get(path);
+    if let Some(c) = cookie {
+        req = req.header("cookie", c);
+    }
+    if let Some(k) = key {
+        req = req.header("authorization", format!("Bearer {k}"));
+    }
+    let resp = cms_harness::api::router(app.clone()).oneshot(req.body(axum::body::Body::empty()).unwrap()).await.unwrap();
+    let status = resp.status().as_u16();
+    let cache = resp.headers().get("x-cms-cache").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+    (status, cache, serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or_default())
+}
+
+/// What a visitor with neither a key nor a session reads from the content API is kept like a page: a publish of
+/// what it read is seen at once. A member or a key is never given it, and what they read is never kept for visitors.
+#[tokio::test]
+async fn the_content_api_keeps_a_visitors_answer_and_no_one_elses() {
+    let app = app();
+    ok(&app, &builder(), "set_member_login", json!({ "enabled": true, "note": "登录" }));
+    collection(&app, "news");
+    for (name, read) in [("club", "members"), ("vault", "private")] {
+        ok(&app, &builder(), "create_collection", json!({ "name": name, "title": name, "read": read, "note": "建", "fields": [{ "name": "title", "title": "标题", "type": "text" }] }));
+        record(&app, name, "inside");
+    }
+    record(&app, "news", "One");
+    publish_all(&app);
+    let (status, cache, list) = api(&app, "/api/v1/content/news", None, None).await;
+    assert_eq!((status, cache.as_str(), list["items"].as_array().unwrap().len()), (200, "miss", 1));
+    assert_eq!(api(&app, "/api/v1/content/news", None, None).await.1, "hit");
+    record(&app, "news", "Two");
+    publish_all(&app);
+    let (_, cache, list) = api(&app, "/api/v1/content/news", None, None).await;
+    assert_eq!((cache.as_str(), list["items"].as_array().unwrap().len()), ("miss", 2), "a publish is seen at once");
+    // A member's and a key's answers are neither kept nor taken from what was kept.
+    let signup = cms_harness::api::router(app.clone())
+        .oneshot(Request::post("/api/v1/members/signup").header("content-type", "application/json")
+            .body(axum::body::Body::from(json!({ "email": "a@example.com", "password": "long-enough-1" }).to_string())).unwrap())
+        .await
+        .unwrap();
+    let cookie = signup.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    let k = key(&app, &[]);
+    for _ in 0..2 {
+        assert_eq!(api(&app, "/api/v1/content/club", Some(&cookie), None).await.0, 200);
+        assert_eq!(api(&app, "/api/v1/content/club", Some(&cookie), None).await.1, "");
+        assert_eq!(api(&app, "/api/v1/content/vault", None, Some(&k)).await.0, 200);
+        assert_eq!(api(&app, "/api/v1/content/vault", None, Some(&k)).await.1, "");
+        assert_eq!(api(&app, "/api/v1/content/news", Some(&cookie), None).await.1, "");
+        assert_eq!(api(&app, "/api/v1/content/club", None, None).await.0, 401);
+        assert_eq!(api(&app, "/api/v1/content/vault", None, None).await.0, 401);
+    }
+}
+
+/// A page whose templates never read the query is the same whatever the query (a link's `?utm_source=…`): kept
+/// once for all of them. One that reads it, by name or by going through `request`, and an account page, which is
+/// given the query's `next`, are kept for their own query alone.
+#[tokio::test]
+async fn a_page_that_reads_no_query_is_kept_once_for_every_query() {
+    let app = app();
+    ok(&app, &builder(), "set_member_login", json!({ "enabled": true, "note": "登录" }));
+    write(&app, "layout.html", "<main>{% block main %}{% endblock %}</main>");
+    write(&app, "index.html", "{% extends 'layout.html' %}{% block main %}home{% endblock %}");
+    write(&app, "whole.html", "{{ request }}");
+    write(&app, "each.html", "{% for k, v in request|items %}{{ k }}={{ v }};{% endfor %}");
+    write(&app, "maybe.html", "{% if request.path == '/maybe' %}{{ request.query.a }}{% endif %}");
+    publish_all(&app);
+    assert_eq!(fetch(&app, "/?utm_source=one").await.0, "miss");
+    assert_eq!(fetch(&app, "/?utm_source=two").await.0, "hit");
+    assert_eq!(fetch(&app, "/").await.0, "hit");
+    for page in ["whole", "each", "maybe"] {
+        assert!(fetch(&app, &format!("/{page}?a=first")).await.1.contains("first"), "{page}");
+        let (state, html) = fetch(&app, &format!("/{page}?a=second")).await;
+        assert!(state == "miss" && html.contains("second") && !html.contains("first"), "{page}: {state} {html}");
+    }
+    assert!(fetch(&app, "/account/login?next=/first").await.1.contains("first"));
+    let (state, html) = fetch(&app, "/account/login?next=/second").await;
+    assert!(state == "miss" && html.contains("second") && !html.contains("first"), "{state}");
+    // A publish is seen at once whatever the query.
+    write(&app, "index.html", "{% extends 'layout.html' %}{% block main %}changed{% endblock %}");
+    publish_all(&app);
+    let (state, html) = fetch(&app, "/?utm_source=three").await;
+    assert!(state == "miss" && html.contains("changed"), "{state}");
+}
+
+/// Visitors who ask for one address at once wait for the one who draws it (`Cache::flight`): each still gets its
+/// own answer when the page reads the query, and the page as a publish left it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn visitors_asking_at_once_each_get_their_own_answer() {
+    let app = pooled_app();
+    // So many at once from one address would be asked to prove they are people.
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    write(&app, "index.html", "home v1");
+    write(&app, "each.html", "a={{ request.query.a }};");
+    publish_all(&app);
+    for version in ["v1", "v2"] {
+        if version == "v2" {
+            write(&app, "index.html", "home v2");
+            publish_all(&app);
+        }
+        let asks = (0..32).map(|i| {
+            let app = app.clone();
+            tokio::spawn(async move { (i, fetch(&app, &if i % 2 == 0 { format!("/each?a={i}") } else { "/".into() }).await.1) })
+        });
+        for done in futures_util::future::join_all(asks).await {
+            let (i, page) = done.unwrap();
+            let want = if i % 2 == 0 { format!("a={i};") } else { format!("home {version}") };
+            assert!(page.contains(&want), "{i}: {page}");
+        }
+    }
+}
+
+/// A visitor's kept API answer also depends on what it read beyond its own collection: an expanded relation's
+/// records, the collection a read rule looks into, and the collection's own access, which turned private refuses
+/// the visitor at once.
+#[tokio::test]
+async fn a_kept_api_answer_follows_its_relations_rules_and_access() {
+    let app = app();
+    collection(&app, "people");
+    let ada = record(&app, "people", "Ada");
+    ok(&app, &builder(), "create_collection", json!({ "name": "books", "title": "书", "read": "public", "note": "建",
+        "fields": [{ "name": "title", "title": "标题", "type": "text" }, { "name": "author", "title": "作者", "type": "relation", "target": "people" }] }));
+    ok(&app, &builder(), "create_record", json!({ "collection": "books", "note": "写", "data": { "title": "Notes", "author": ada } }));
+    collection(&app, "open");
+    ok(&app, &builder(), "create_collection", json!({ "name": "doors", "title": "门", "read": "exists(open, it.title == record.title)", "note": "建",
+        "fields": [{ "name": "title", "title": "标题", "type": "text" }] }));
+    record(&app, "doors", "front");
+    publish_all(&app);
+    let books = "/api/v1/content/books?expand=author";
+    assert_eq!(api(&app, books, None, None).await.2["items"][0]["author"]["title"], "Ada");
+    assert_eq!(api(&app, books, None, None).await.1, "hit");
+    ok(&app, &builder(), "update_record", json!({ "id": ada, "note": "改", "data": { "title": "Ada L." } }));
+    publish_all(&app);
+    let (_, cache, list) = api(&app, books, None, None).await;
+    assert_eq!((cache.as_str(), &list["items"][0]["author"]["title"]), ("miss", &json!("Ada L.")), "the expanded record as published");
+    let doors = "/api/v1/content/doors";
+    assert_eq!(api(&app, doors, None, None).await.2["items"].as_array().unwrap().len(), 0);
+    assert_eq!(api(&app, doors, None, None).await.1, "hit");
+    record(&app, "open", "front");
+    publish_all(&app);
+    assert_eq!(api(&app, doors, None, None).await.2["items"].as_array().unwrap().len(), 1, "what the rule looks into, as published");
+    ok(&app, &builder(), "update_collection", json!({ "name": "books", "read": "private", "note": "收起" }));
+    publish_all(&app);
+    assert_eq!(api(&app, books, None, None).await.0, 401, "a collection made private refuses visitors at once");
+}

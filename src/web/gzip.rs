@@ -60,14 +60,7 @@ fn takes_gzip(h: &HeaderMap) -> bool {
     })
 }
 
-/// Text by its `Content-Type`; event streams are not, whatever their length.
+/// Text by its `Content-Type` (`cache::compressible`).
 fn compressible(h: &HeaderMap) -> bool {
-    let kind = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default();
-    let kind = kind.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-    match kind.split_once('/') {
-        Some(("text", sub)) => sub != "event-stream",
-        Some(("application", sub)) => matches!(sub, "json" | "javascript" | "xml") || sub.ends_with("+json") || sub.ends_with("+xml"),
-        Some(("image", "svg+xml")) => true,
-        _ => false,
-    }
+    crate::cache::compressible(h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default())
 }
