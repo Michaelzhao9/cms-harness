@@ -3445,9 +3445,9 @@ const i = list.lastIndexOf("末项");
     }
 
     /// Openers that never close, or close once at the very end, and raw elements again and again: every reader of a
-    /// file reads each byte a bounded number of times. Each reader takes under a second on 2 MB of each, as under an
-    /// eighth of one on 256 KB (the debug build the suites use): one that went back to the end for each opener would
-    /// take hours.
+    /// file reads each byte a bounded number of times. Each reader is timed against itself, on 256 KB and on eight
+    /// times that: reading each byte a bounded number of times takes about eight times as long, going back to the
+    /// end for each opener sixty-four times. A slow or busy machine moves both figures, so the bound holds there too.
     #[test]
     fn hostile_shapes_are_read_in_time_that_grows_with_their_length() {
         type Make = fn(usize) -> String;
@@ -3466,7 +3466,8 @@ const i = list.lastIndexOf("末项");
             ("<!-- again", |n| "<!--".repeat(n)),
         ];
         for (what, make) in shapes {
-            for (bytes, most) in [(256 << 10, 125), (2 << 20, 1000)] {
+            let mut short: Vec<std::time::Duration> = vec![];
+            for bytes in [256 << 10, 2 << 20] {
                 let src = make(bytes / make(1).len());
                 let first = tags(&src).into_iter().next();
                 let readers: [(&str, &dyn Fn()); 6] = [
@@ -3477,10 +3478,16 @@ const i = list.lastIndexOf("末项");
                     ("attrs", &|| { std::hint::black_box(first.as_ref().map(|t| attrs(&src, t))); }),
                     ("element_range", &|| { std::hint::black_box(first.as_ref().map(|t| element_range(&src, t))); }),
                 ];
-                for (reader, read) in readers {
+                for (i, (reader, read)) in readers.into_iter().enumerate() {
                     // The best of three: a machine busy with other builds slows one run, not what the reader does.
                     let took = (0..3).map(|_| { let t = std::time::Instant::now(); read(); t.elapsed() }).min().unwrap_or_default();
-                    assert!(took.as_millis() < most, "{reader} on {what}: {} KB in {took:?}", bytes >> 10);
+                    // Whatever the machine, the old readers took minutes on the first of these.
+                    assert!(took.as_secs() < 30, "{reader} on {what}: {} KB in {took:?}", bytes >> 10);
+                    match short.get(i) {
+                        None => short.push(took),
+                        // Four times what eight times the bytes should take; a first run too short to compare counts as 25 ms.
+                        Some(first) => assert!(took < (*first).max(std::time::Duration::from_millis(25)) * 32, "{reader} on {what}: 256 KB in {first:?}, {} KB in {took:?}", bytes >> 10),
+                    }
                 }
             }
         }
