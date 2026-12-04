@@ -63,7 +63,8 @@
 //   refused (`CONTENT-API.md` says what the harness checked). An integer past 2^53 comes as the nearest number, as
 //   in the harness. A number given to `sql` or `db.*` is bound as the harness binds it (`param`): a whole number
 //   within 64 bits as an integer (past 2^53 it already is the nearest number, bound as that integer), any other as a
-//   real.
+//   real. A statement that undoes the run's transaction (`INSERT OR ROLLBACK`) ends the run there, as in the harness:
+//   nothing after it is written, and it is answered 500.
 // - Not as the harness: a multipart body is not taken apart (`req.files` is always empty, `req.body` is its text);
 //   `req.ip` is the address that connected (a proxy's, behind one); a cookie's value keeps its quotes; a site with
 //   no `404.html` of its own has the harness's not-found page as one, which its own address (`/404.html`, `/404`)
@@ -156,7 +157,16 @@ function statement(text) {
 function sqlCall(text, p, want) {
   const st = statement(text);
   const args = params(p ?? []);
-  const call = (method) => (Array.isArray(args) ? st[method](...args) : st[method](args));
+  const call = (method) => {
+    try {
+      return Array.isArray(args) ? st[method](...args) : st[method](args);
+    } catch (e) {
+      // A statement that ended the run's transaction (`INSERT OR ROLLBACK` on a conflict, a trigger's
+      // `RAISE(ROLLBACK)`) ends the run, as in the harness: nothing after it is written on its own.
+      if (current && !current.ended && gone()) throw new Error((current.ended = ROLLED_BACK));
+      throw e;
+    }
+  };
   if (want === 'run') {
     const r = call('run');
     return { changes: Number(r.changes), last_id: Number(r.lastInsertRowid) };
@@ -164,6 +174,14 @@ function sqlCall(text, p, want) {
   if (want === 'one') return plain(call('get')) ?? null;
   return call('all').map(plain);
 }
+// Whether the run's transaction is gone, asked after a statement failed: `BEGIN` is refused inside a transaction;
+// outside one it opens one, let go at once.
+function gone() {
+  try { db.exec('BEGIN'); } catch { return false; }
+  db.exec('ROLLBACK');
+  return true;
+}
+const ROLLED_BACK = '这次运行的数据改动被一条语句整个撤回了（比如 OR ROLLBACK），这次运行不再写任何东西。';
 const sql = Object.freeze(Object.assign((text, p) => sqlCall(text, p, 'all'), {
   one: (text, p) => sqlCall(text, p, 'one'),
   run: (text, p) => sqlCall(text, p, 'run'),
@@ -177,7 +195,7 @@ const sql = Object.freeze(Object.assign((text, p) => sqlCall(text, p, 'all'), {
         last = r.last_id;
       }
     } catch (e) {
-      db.exec('ROLLBACK TO many; RELEASE many');
+      if (!current?.ended) db.exec('ROLLBACK TO many; RELEASE many');
       throw e;
     }
     db.exec('RELEASE many');
@@ -475,6 +493,8 @@ const OPS = {
 function hostFor(run) {
   return (op, args) => {
     if (current !== run) return JSON.stringify({ error: ENDED });
+    // Its transaction ended by a statement: nothing more is written (in the harness, its own database's).
+    if (run.ended && ['sql', 'create', 'update', 'delete'].includes(op)) return JSON.stringify({ error: run.ended });
     try {
       const a = JSON.parse(args);
       return JSON.stringify({ ok: (op === 'timer' ? later(run, a[0]) : OPS[op](...a)) ?? null });
@@ -793,15 +813,24 @@ async function serve() {
     const end = performance.now() + timeMs;
     run.bytes = bytes;
     current = run;
-    db.exec('BEGIN IMMEDIATE');
+    let began = false;
+    // The run's answer, whatever the database says at its end: a commit or a rollback that fails is a run that
+    // failed, never a process left without an answer to give.
     const finish = (answer) => {
       if (current !== run) return;
       current = null;
       clearTimeout(stop);
       for (const t of run.timers) clearTimeout(t);
       const late = performance.now() > end;
-      const sent = late ? null : answer;
-      db.exec(sent && sent.status < 400 ? 'COMMIT' : 'ROLLBACK');
+      let sent = late || run.ended ? null : answer;
+      if (run.ended && !late) console.error(`${path.relative(ROOT, file)}：${run.ended}`);
+      try {
+        if (began && !run.ended) db.exec(sent && sent.status < 400 ? 'COMMIT' : 'ROLLBACK');
+      } catch (e) {
+        console.error(`${path.relative(ROOT, file)}：${e.message}`);
+        sent = null;
+        try { db.exec('ROLLBACK'); } catch {}
+      }
       process.send({ out: sent });
       setImmediate(() => after(late));
     };
@@ -810,6 +839,8 @@ async function serve() {
       finish(null);
     }, timeMs);
     try {
+      db.exec('BEGIN IMMEDIATE');
+      began = true;
       const handler = (await load(run, file)).default;
       if (typeof handler !== 'function') throw new Error(`${path.relative(ROOT, file)} 没有 export default 一个函数。`);
       run.api.go(handler, req, (text, data, why) => {
