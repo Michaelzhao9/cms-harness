@@ -1241,6 +1241,7 @@ async fn nothing_one_run_leaves_is_there_in_the_next_in_the_standalone_back_end(
             "export default () => {\n  const late = () => db.create('orders', { item: 'late' });\n  if (typeof setTimeout === 'function') setTimeout(late, 20);\n  if (typeof Atomics === 'object' && typeof Atomics.waitAsync === 'function') Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20).value.then(late);\n  return 'left';\n}",
             "export default async () => {\n  if (typeof setTimeout === 'function') await new Promise((r) => setTimeout(r, 200));\n  return db.query('orders', { filter: { item: 'late' } }).total;\n}",
         ),
+        ("a promise chain that never ends", "export default () => { (async () => { for (;;) await null; })(); return 'left'; }", "export default () => 'looked'"),
     ];
     ok(&app, &b, "write_site_file", json!({ "path": "index.html", "content": "<h1>店</h1>", "note": "t" }));
     ok(&app, &b, "write_site_file", json!({ "path": "_fn/_state.js", "content": "let n = 0;\nexport const up = () => ++n;", "note": "t" }));
@@ -1254,7 +1255,9 @@ async fn nothing_one_run_leaves_is_there_in_the_next_in_the_standalone_back_end(
     let server = Standalone::start(&dir);
     let mut differ = vec![];
     for (i, (what, _, _)) in items.iter().enumerate() {
-        let (leave, look) = (format!("/_fn/leave{i}"), format!("/_fn/look{i}"));
+        // A file left and looked at by the same code is one file, run twice.
+        let leave = format!("/_fn/leave{i}");
+        let look = if items[i].1 == items[i].2 { leave.clone() } else { format!("/_fn/look{i}") };
         let harness = [in_harness(&app, "GET", &leave, b"").await, in_harness(&app, "GET", &look, b"").await].map(|a| (a.0, String::from_utf8_lossy(&a.2).into_owned()));
         let node = [exchange(server.port, "GET", &leave, ""), exchange(server.port, "GET", &look, "")];
         assert_eq!(harness[0].0, 200, "{what}: {harness:?}");

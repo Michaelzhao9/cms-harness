@@ -591,22 +591,23 @@ const spares = [];
 // a time, without waiting for this process between them.
 let writer = null;
 const fill = () => { while (spares.length < SPARES) spares.push(runner(SPARE_MB + KEEP_MB)); };
-// A process for runs. It says 'ready' once it can take them, each run's answer in the order they were sent, and
-// 'bye' before it ends itself having started nothing more.
+// A process for runs. It says 'ready' once it can take them, 'start' as it begins each run and the run's answer in
+// the order they were sent, and 'bye' before it ends itself having started nothing more.
 function runner(memory) {
   const c = fork(fileURLToPath(import.meta.url), ['--run'], {
     execArgv: [...process.execArgv, `--max-old-space-size=${memory}`, '--experimental-vm-modules', '--expose-internals', '--disable-warning=ExperimentalWarning'],
     serialization: 'advanced',
   });
-  const me = { c, sent: [], ready: false, bye: false };
+  const me = { c, sent: [], ready: false, last: null };
   c.on('message', (m) => {
     if (m === 'ready') me.ready = true;
+    else if (m === 'start') me.sent[0].started = true;
     else if (m === 'bye') {
-      me.bye = true;
       if (writer === me) writer = null;
     } else {
       const job = me.sent.shift();
       clearTimeout(job.timer);
+      me.last = job.file;
       job.done(m.out);
       arm(me);
     }
@@ -615,27 +616,32 @@ function runner(memory) {
   // Why a process ended in the middle of a run: V8 aborts it when the run's script is past its memory.
   c.once('exit', (code, signal) => {
     const job = me.sent[0];
-    if (job && me.ready && !me.bye && signal !== 'SIGKILL') console.error(`${path.relative(ROOT, job.file)}：${signal === 'SIGABRT' ? `用掉的内存超过了上限（${memory - KEEP_MB} MB），停下了。` : `运行它的进程意外结束了（${signal ?? code}）。`}`);
+    if (job?.started && signal !== 'SIGKILL') console.error(`${path.relative(ROOT, job.file)}：${signal === 'SIGABRT' ? `用掉的内存超过了上限（${memory - KEEP_MB} MB），停下了。` : `运行它的进程意外结束了（${signal ?? code}）。`}`);
   });
   // `close` comes after the last of what it said was read. The run it was on failed, and its transaction went with
-  // it; the runs after it never started, and go to the next process.
+  // it; the runs it never started go to the next process.
   c.once('close', () => {
     if (writer === me) writer = null;
     if (spares.includes(me)) spares.splice(spares.indexOf(me), 1);
     const left = me.sent.splice(0);
-    left.forEach((job) => clearTimeout(job.timer));
-    if (left.length && me.ready && !me.bye) left.shift().done(null);
+    for (const job of left) {
+      clearTimeout(job.timer);
+      job.timer = null;
+    }
+    if (left[0]?.started) left.shift().done(null);
     fill();
     for (const job of left) (job.tries++ < SPARES ? dispatch(job) : job.done(null));
   });
   return me;
 }
-// The time limit of the run a process is on now: past it and its grace, the process is ended.
+// The time limit of the run a process is on now, counted from the answer before it: past it and its grace, the
+// process is ended. One that never began it is still busy with what the run before left going (a promise chain that
+// never ends), and the run goes to the next process.
 function arm(me) {
   const job = me.sent[0];
   if (!job || job.timer) return;
   job.timer = setTimeout(() => {
-    console.error(`${path.relative(ROOT, job.file)}：运行超过了 ${job.timeMs} 毫秒，停下了。`);
+    console.error(job.started ? `${path.relative(ROOT, job.file)}：运行超过了 ${job.timeMs} 毫秒，停下了。` : `${path.relative(ROOT, me.last ?? job.file)}：答完以后还在运行，停下了。`);
     me.c.kill('SIGKILL');
   }, job.timeMs + GRACE_MS);
 }
@@ -774,10 +780,12 @@ async function serve() {
       finish(null);
     }
   };
+  // 'start' is on its way to the server before the run begins: a run it never heard begin was never begun.
   take = () => {
     if (busy || !queue.length) return;
     busy = true;
-    runOne(queue.shift());
+    const job = queue.shift();
+    process.send('start', () => runOne(job));
   };
   process.send('ready');
   take();
