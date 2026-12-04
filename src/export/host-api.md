@@ -239,7 +239,7 @@
 规矩：
 
 - `text` 是**一条**语句，第一个词是 `select`、`with`、`insert`、`update`、`delete`、`replace` 之一（不分大小写）。分号后面（引号外）还有东西，就算两条，抛错。建表、改表结构是迁移的事，不在函数里做。
-- 语句里任何地方出现 `attach `、`detach `、`pragma `、`_hc_migrations`、`load_extension`（不分大小写），都拒绝。`_hc_migrations` 是 harness 记录哪些迁移跑过的表。
+- 语句里任何地方出现 `attach `、`detach `、`pragma `、`load_extension`（不分大小写），都拒绝。名字以 `_hc_` 开头的表也拒绝：那是 harness 自己记账用的表（比如 `_hc_migrations` 记录哪些迁移跑过）。
 - `params` 是一个数组，按顺序填进语句里的 `?`。值：`null`；`true`／`false`（SQLite、MySQL 上变成 1／0）；整数；小数；文字；数组和对象存成它们的 JSON 文字。
 - 结果里的值：整数、小数、文字、`null`；Postgres 的布尔列是 `true`／`false`。SQLite 上二进制的列给成文字 `"<N 字节>"`；Postgres、MySQL 上读不了的类型（比如二进制）抛错。数据库的其他类型（定点小数、时间、JSON……）给成它的文字。
 - 语句是数据库自己的 SQL（SQLite；或者原来环境变量指定的 Postgres、MySQL），不翻译，只有 Postgres 上的 `?` 换成 `$1`、`$2`……。Postgres 上 `last_id` 是语句返回的第一行的第一列（要写 `RETURNING id`）。

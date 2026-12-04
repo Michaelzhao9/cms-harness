@@ -719,7 +719,8 @@ src/query.rs | GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT {limit} OFFSET {offset} | 组
 src/query.rs | t.group_offset.unwrap_or(0)); | group_offset 默认 0
 src/func.rs | return Err(if many.is_some() { format!("第 {} 条：{e}", i + 1) } else { e }); | db.create 数组出错信息以 第 N 条： 开头
 src/appdata.rs | const STATEMENTS: [&str; 6] = ["select", "with", "insert", "update", "delete", "replace"]; | sql 的第一个词是 select、with、insert、update、delete、replace 之一
-src/appdata.rs | if ["attach ", "detach ", "pragma ", "_hc_migrations", "load_extension"].iter().any( | sql 里出现 attach 、detach 、pragma 、_hc_migrations、load_extension 都拒绝
+src/appdata.rs | if ["attach ", "detach ", "pragma ", "load_extension"].iter().any(|w| lower.contains(w)) || names_harness_table(&lower) { | sql 里出现 attach 、detach 、pragma 、load_extension 都拒绝，名字以 _hc_ 开头的表也拒绝
+src/appdata.rs | lower.match_indices("_hc_").any(|(at, _)| lower[..at].chars().next_back().is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))) | _hc_ 开头才算：前面不是字母、数字或下划线
 src/appdata.rs | return Err(Fail { said: format!("第 {} 行：{}", i + 1, e.said), ..e }); | sql.many 出错信息以 第 N 行： 开头
 src/appdata.rs | Value::Bool(b) => Sql::Integer(i64::from(*b)), | SQLite 上 true／false 变成 1／0
 src/owndb/mysql.rs | Value::Bool(b) => mysql::Value::Int(i64::from(*b)), | MySQL 上 true／false 变成 1／0
