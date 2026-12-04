@@ -122,29 +122,36 @@ fn png() -> Vec<u8> {
     out.into_inner()
 }
 
-/// One request of each kind, `n` its number among those of its kind: name, then what it is.
-const KINDS: [&str; 21] = [
-    "function run, no log line",
-    "function run, a log line",
-    "function run, own data too",
-    "content API create",
-    "content API update",
-    "content API delete",
-    "form post",
-    "member sign-up",
-    "member sign-in",
-    "member sign-in, known browser",
-    "member sign-in, wrong password",
-    "member sign-out",
-    "member password change",
-    "member upload",
-    "media upload (API key)",
-    "admin sign-in",
-    "admin save (update_record)",
-    "admin save (create_record)",
-    "admin save (web form)",
-    "publish",
-    "timer run",
+/// Each kind of request (made by `request`), and the commits one makes now to data.db, ledger.db and app.db: one
+/// to each file it writes. Four take two, on purpose:
+/// - a sign-in, a sign-up and a password change count the attempt before the password is hashed, and the hashing is
+///   done outside the lock, so the attempts made meanwhile see it; the rest is one commit after.
+/// - a timer's run writes its claim before it runs, so that no time is run twice whatever becomes of the run; the
+///   run, its log line and what it came to are one commit after.
+///
+/// A wrong password also writes a line in the ledger (once a minute for an address: `shield::log`).
+const KINDS: [(&str, [u64; 3]); 21] = [
+    ("function run, no log line", [1, 0, 0]),
+    ("function run, a log line", [1, 0, 0]),
+    ("function run, own data too", [1, 0, 1]),
+    ("content API create", [1, 0, 0]),
+    ("content API update", [1, 0, 0]),
+    ("content API delete", [1, 0, 0]),
+    ("form post", [1, 0, 0]),
+    ("member sign-up", [2, 0, 0]),
+    ("member sign-in", [2, 0, 0]),
+    ("member sign-in, known browser", [2, 0, 0]),
+    ("member sign-in, wrong password", [2, 1, 0]),
+    ("member sign-out", [1, 0, 0]),
+    ("member password change", [2, 0, 0]),
+    ("member upload", [1, 0, 0]),
+    ("media upload (API key)", [0, 0, 0]),
+    ("admin sign-in", [0, 2, 0]),
+    ("admin save (update_record)", [1, 0, 0]),
+    ("admin save (create_record)", [1, 0, 0]),
+    ("admin save (web form)", [1, 0, 0]),
+    ("publish", [1, 0, 0]),
+    ("timer run", [2, 0, 0]),
 ];
 
 /// What one kind needs made before it, outside what is counted: a member's session, a record to change.
@@ -347,13 +354,6 @@ async fn measure(app: &Shared, files: &Files, kind: &str, times: u32) -> Cost {
     Cost { commits, median_ms: took[took.len() / 2] }
 }
 
-/// The commits to each file one request of `kind` makes, on a system made for it.
-async fn commits_of(kind: &str) -> [u64; 3] {
-    let app = system();
-    let files = Files::of(&app);
-    measure(&app, &files, kind, 1).await.commits.map(|c| c.expect("the log began again in between"))
-}
-
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a table, run by hand"]
 async fn what_each_kind_of_request_commits() {
@@ -363,7 +363,7 @@ async fn what_each_kind_of_request_commits() {
     println!();
     println!("{} {}; {} request(s) of each kind, timed; commits are the first one's", std::env::consts::OS, std::env::consts::ARCH, times);
     println!("{:<30} {:>8} {:>10} {:>7} {:>10}", "kind", NAMES[0], NAMES[1], NAMES[2], "median ms");
-    for kind in KINDS {
+    for (kind, _) in KINDS {
         let cost = measure(&app, &files, kind, times).await;
         let c = cost.commits.map(|c| c.map_or("?".to_string(), |c| c.to_string()));
         println!("{kind:<30} {:>8} {:>10} {:>7} {:>10.2}", c[0], c[1], c[2], cost.median_ms);
@@ -372,7 +372,53 @@ async fn what_each_kind_of_request_commits() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_commits_are_counted_where_they_are_written() {
-    // A function that creates a record writes `data.db` once, and nothing else: the count is right.
-    assert_eq!(commits_of("function run, no log line").await, [1, 0, 0]);
+async fn each_kind_of_request_commits_once_to_each_file_it_writes() {
+    let app = system();
+    let files = Files::of(&app);
+    for (kind, want) in KINDS {
+        assert_eq!(measure(&app, &files, kind, 1).await.commits, want.map(Some), "{kind}");
+    }
+}
+
+/// How many rows of the members' attempts have keys like `pattern`.
+fn attempts(app: &Shared, pattern: &str) -> i64 {
+    app.conn().query_row("SELECT count(*) FROM member_attempts WHERE key LIKE ?1", [pattern], |r| r.get(0)).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_refusal_must_keep_is_kept_and_nothing_else() {
+    let app = system();
+    let files = Files::of(&app);
+    let sign_up = |email: &'static str| ask_json(&app, Method::POST, "/api/v1/members/signup", json!({ "email": email, "password": "long-enough-1" }), None);
+    expect("sign-up", &sign_up("a@example.com").await, StatusCode::OK);
+
+    // An email that is taken still counts against the address: asking costs a try, or anyone could find out
+    // which emails have accounts as fast as they liked. One commit.
+    let (tries, before) = (attempts(&app, "signup:%"), files.now());
+    expect("taken", &sign_up("a@example.com").await, StatusCode::CONFLICT);
+    assert_eq!((attempts(&app, "signup:%"), files.since(&before)), (tries + 1, [Some(1), Some(0), Some(0)]));
+
+    // A wrong password counts against the address, decided wrong: the try's row is the address's now.
+    let wrong = || ask_json(&app, Method::POST, "/api/v1/members/login", json!({ "email": "a@example.com", "password": "wrong-password-1" }), None);
+    let decided = attempts(&app, "login:ip:%");
+    expect("wrong password", &wrong().await, StatusCode::UNAUTHORIZED);
+    assert_eq!((attempts(&app, "login:ip:%"), attempts(&app, "try:%")), (decided + 1, 0));
+
+    // So does a wrong old password asked for a new one.
+    let got = ask_json(&app, Method::POST, "/api/v1/members/login", json!({ "email": "a@example.com", "password": "long-enough-1", "session": "token" }), None).await;
+    let token = got.2["token"].as_str().unwrap().to_string();
+    let decided = attempts(&app, "login:ip:%");
+    let got = ask_json(&app, Method::POST, "/api/v1/members/password", json!({ "password": "wrong-password-1", "new_password": "long-enough-2" }), Some(&token)).await;
+    expect("wrong old password", &got, StatusCode::UNAUTHORIZED);
+    assert_eq!((attempts(&app, "login:ip:%"), attempts(&app, "try:%")), (decided + 1, 0));
+
+    // A change refused keeps nothing, not even the clearing of attempts an hour old it began with.
+    let got = ask_json(&app, Method::POST, "/api/v1/content/notes", json!({ "text": "mine" }), Some(&token)).await;
+    expect("a note", &got, StatusCode::CREATED);
+    let note = got.2["id"].as_i64().unwrap();
+    aged(&app);
+    let before = files.now();
+    expect("a visitor's change", &ask_json(&app, Method::PATCH, &format!("/api/v1/content/notes/{note}"), json!({ "text": "theirs" }), None).await, StatusCode::UNAUTHORIZED);
+    expect("a stranger's sign-up", &ask_json(&app, Method::POST, "/api/v1/members/signup", json!({ "email": "not an email", "password": "long-enough-1" }), None).await, StatusCode::BAD_REQUEST);
+    assert_eq!(files.since(&before), [Some(0), Some(0), Some(0)]);
 }

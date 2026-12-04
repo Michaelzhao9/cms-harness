@@ -126,13 +126,7 @@ async fn entered(app: &Arc<System>, which: &str, f: &AccountForm, who: String, d
         let _permit = permit;
         if let Some(attempt) = begun {
             let ok = crate::auth::verify_password(attempt.found.as_ref().map_or(members::dummy_hash(), |f| f.1.as_str()), &password);
-            let member = attempt.who();
-            // Two statements: the connection is held to the end of the one that takes it.
-            let done = members::login_finish(&a.conn(), &email, attempt, ok);
-            return Some(done.map(|token| {
-                let left = member.and_then(|member| crate::auth::remember_device(&a.conn(), &member, device.as_deref()).ok().flatten());
-                (token, left)
-            }));
+            return Some(members::signed_in(&a.conn(), &email, attempt, ok, device.as_deref()));
         }
         if !crate::ends::signup_open(&a.conn(), &owner) {
             return None;

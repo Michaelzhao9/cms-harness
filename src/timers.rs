@@ -211,11 +211,16 @@ pub fn stamp(conn: &Connection, name: &str, due: Option<i64>) -> Value {
 /// no door in the way, at the writer, or on a reader while it waits for a service; written in the function log.
 /// `missing` is what the log says when no function is published at `call.path`.
 pub fn run_env(site: &crate::System, call: &Call, missing: &str) -> Outcome {
+    run_env_then(site, call, missing, None)
+}
+
+/// `run_env`, with `then` written in the run's own commit when it ends well at the writer (`func::Then`).
+fn run_env_then(site: &crate::System, call: &Call, missing: &str, then: func::Then) -> Outcome {
     let (found, mut out) = {
         let conn = site.conn();
         let found = func::find(&conn, Mode::Live, &call.path, true);
         let out = match &found {
-            Some((name, source)) => func::run(&conn, site, name, source, call, false),
+            Some((name, source)) => func::run_then(&conn, site, name, source, call, None, then),
             None => Outcome { status: 404, error: Some(missing.to_string()), ..Default::default() },
         };
         (found, out)
@@ -224,24 +229,43 @@ pub fn run_env(site: &crate::System, call: &Call, missing: &str) -> Outcome {
     if let (func::Again::OnReader, Some((name, source))) = (out.again, &found) {
         let reader = site.read();
         let upgrade = |until| if reader.is_writer() { Some(None) } else { site.conn_until(until).map(Some) };
-        out = func::run_reading(&reader, site, name, source, call, &site.on_reader(&upgrade, true));
+        out = func::run_then(&reader, site, name, source, call, Some(&site.on_reader(&upgrade, true)), then);
     }
     func::record(&site.conn(), call, &out);
     out
 }
 
-fn run_one(site: &crate::System, t: &Timer, due: i64) -> (Option<String>, bool, i64) {
+/// `now`: the time it is run for, as written down in `ran_at`. Whether what the round came to is written already:
+/// a slice that ends well writes it in its own commit, as if it were the last (the next one writes over it).
+fn run_one(site: &crate::System, t: &Timer, due: i64, now: i64) -> (Option<String>, bool, i64, bool) {
+    let (started, written) = (std::time::Instant::now(), std::cell::Cell::new(false));
     for slice in 1..=MAX_AGAIN {
         let call = Call { method: "TIMER".into(), path: t.path.clone(), timer: Some(stamp(&site.read(), &t.name, Some(due))), ..Default::default() };
-        let out = run_env(site, &call, &format!("定时任务“{}”要调用的函数 {} 没有发布。", t.name, t.path));
+        let came_to = |conn: &crate::db::Connection, out: &Outcome| {
+            let more = out.body["again"] == json!(true) && slice == MAX_AGAIN;
+            ran(conn, &t.name, now, None, more, started.elapsed().as_millis() as i64, slice as i64)?;
+            written.set(true);
+            Ok(())
+        };
+        written.set(false);
+        let out = run_env_then(site, &call, &format!("定时任务“{}”要调用的函数 {} 没有发布。", t.name, t.path), Some(&came_to));
         if out.error.is_some() || out.status >= 400 {
-            return (Some(out.error.unwrap_or_else(|| format!("函数回答了 {}：{}", out.status, out.body))), false, slice as i64);
+            return (Some(out.error.unwrap_or_else(|| format!("函数回答了 {}：{}", out.status, out.body))), false, slice as i64, false);
         }
         if out.body["again"] != json!(true) {
-            return (None, false, slice as i64);
+            return (None, false, slice as i64, written.get());
         }
     }
-    (None, true, MAX_AGAIN as i64)
+    (None, true, MAX_AGAIN as i64, written.get())
+}
+
+/// What a timer's round came to: when it ran (`now`), whether it failed, whether it asked to go on, how long it took
+/// and in how many slices.
+fn ran(conn: &crate::db::Connection, name: &str, now: i64, failed: Option<&str>, more: bool, ms: i64, slices: i64) -> crate::db::Result<usize> {
+    conn.execute(
+        "UPDATE timer_runs SET ran_at = datetime(?2, 'unixepoch'), failed = ?3, more = ?4, ms = ?5, slices = ?6 WHERE name = ?1",
+        params![name, now, failed.is_some(), more, ms, slices],
+    )
 }
 
 /// Runs every live timer of every system that is due at `now` (Unix seconds), one after another, and returns how
@@ -259,7 +283,7 @@ fn run_due_in(sys: &crate::System, now: i64) -> usize {
     // an empty one.)
     let names = format!("{}''", "?, ".repeat(timers.len()));
     let _ = sys.conn().execute(&format!("DELETE FROM timer_runs WHERE name NOT IN ({names})"), params_from_iter(timers.iter().map(|t| t.name.as_str())));
-    let mut ran = 0;
+    let mut done = 0;
     for t in &timers {
         let (slot, plan) = (t.slot(now), t.plan());
         let (due, failed_before) = {
@@ -286,21 +310,25 @@ fn run_due_in(sys: &crate::System, now: i64) -> usize {
             }
         };
         let started = std::time::Instant::now();
-        let (failed, more, slices) = run_one(sys, t, due);
+        let (failed, more, slices, written) = run_one(sys, t, due, now);
+        done += 1;
+        if written {
+            continue;
+        }
         let ms = started.elapsed().as_millis() as i64;
         let conn = sys.conn();
+        // One commit: what it came to, and a failure told.
+        let Ok(whole) = conn.savepoint("hc_timer_ran") else { continue };
         // Said once, when it starts to fail, and not again every time it is due. Here and not in the run: what a
         // run that failed wrote is undone, its own `notify()` included.
         if let Some(why) = failed.as_ref().filter(|_| !failed_before) {
             crate::hooks::fire(&conn, "timer", &format!("定时任务“{}”出错了：{why}", t.name), json!({ "timer": t.name, "path": t.path, "error": why }));
         }
-        let _ = conn.execute(
-            "UPDATE timer_runs SET ran_at = datetime(?2, 'unixepoch'), failed = ?3, more = ?4, ms = ?5, slices = ?6 WHERE name = ?1",
-            params![t.name, now, failed.is_some(), more, ms, slices],
-        );
-        ran += 1;
+        if ran(&conn, &t.name, now, failed.as_deref(), more, ms, slices).is_ok() {
+            let _ = whole.release();
+        }
     }
-    ran
+    done
 }
 
 /// The loop behind the timers.

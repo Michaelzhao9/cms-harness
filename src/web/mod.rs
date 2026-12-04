@@ -797,11 +797,8 @@ async fn login(State(app): State<Shared>, Extension(addr): Extension<Address>, p
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let ok = crate::auth::verify_password(attempt.found.as_ref().map_or(session::dummy_hash(), |x| x.1.as_str()), &f.password);
-                let who = attempt.who();
-                let token = session::login_finish(&a.ledger().conn(), &f.email, attempt, ok, lang.code())?;
-                // Logged in: the browser is left a token to be known by. Not having one costs it nothing today.
-                let left = who.and_then(|who| crate::auth::remember_device(&a.ledger().conn(), &who, device.as_deref()).ok().flatten());
-                Ok((token, left))
+                // Logged in: the browser is left a token to be known by, in the same commit.
+                session::signed_in(&a.ledger().conn(), &f.email, attempt, ok, lang.code(), device.as_deref())
             })
             .await
             .unwrap_or_else(|e| Err(format!("服务器内部错误：{e}")))

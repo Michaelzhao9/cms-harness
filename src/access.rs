@@ -136,6 +136,9 @@ pub fn submit(conn: &Connection, collection: &str, data: &Value, who: &Submitter
     if data.to_string().len() > MAX_SUBMIT_BYTES {
         return Err("提交的内容太长了。".into());
     }
+    // One commit from the first write on: the old attempts cleared, this one counted, the record and what is told
+    // about it. Refused or failed, it keeps nothing.
+    let whole = conn.savepoint("hc_submit").map_err(db)?;
     let (key, actor) = throttle(conn, who)?;
     let owner = match who {
         Submitter::Member(id) => Some(*id),
@@ -155,10 +158,9 @@ pub fn submit(conn: &Connection, collection: &str, data: &Value, who: &Submitter
     unique(conn, &def, None, &doc)?;
     check_live_relations(conn, &def, &doc)?;
     conn.prepare("INSERT INTO member_attempts(key) VALUES (?1)").and_then(|mut s| s.execute([&key])).map_err(db)?;
-    let tx = conn.unchecked_transaction().map_err(db)?;
-    let id = insert_live(&tx, &def, std::slice::from_ref(&doc), owner, true, &actor, "访客提交")?[0];
-    crate::hooks::fire(&tx, "submit", &crate::hooks::summary(&def, &doc), json!({ "collection": collection, "id": id, "record": doc }));
-    tx.commit().map_err(db)?;
+    let id = insert_live(conn, &def, std::slice::from_ref(&doc), owner, true, &actor, "访客提交")?[0];
+    crate::hooks::fire(conn, "submit", &crate::hooks::summary(&def, &doc), json!({ "collection": collection, "id": id, "record": doc }));
+    whole.release().map_err(db)?;
     Ok(id)
 }
 
@@ -401,6 +403,8 @@ pub fn update(conn: &Connection, collection: &str, id: i64, data: &Value, who: &
     if data.to_string().len() > MAX_SUBMIT_BYTES {
         return Err((Refusal::Invalid, "提交的内容太长了。".into()));
     }
+    // One commit from the first write on (the old attempts cleared): refused or failed, it keeps nothing.
+    let whole = conn.savepoint("hc_change").map_err(|e| broken(db(e)))?;
     let (def, text, old, draft, member, key, actor) = permitted(conn, collection, id, who, "修改", |a| a.update.as_deref(), Some(data))?;
     let doc = clean(&def, normalize(&def, &old, data).map_err(|e| (Refusal::Invalid, e))?);
     let by = match who {
@@ -413,10 +417,9 @@ pub fn update(conn: &Connection, collection: &str, id: i64, data: &Value, who: &
     if !crate::rules::allows(conn, &def, rule, member.as_ref(), id, Some(&doc)).map_err(broken)? {
         return Err((Refusal::Forbidden, "没有权限修改这条内容，或者它不存在。".into()));
     }
-    let tx = conn.unchecked_transaction().map_err(|e| broken(db(e)))?;
-    write_live(&tx, &def, id, &text, draft.as_deref(), data, &doc, expect, &actor, "访客修改")?;
-    tx.prepare("INSERT INTO member_attempts(key) VALUES (?1)").and_then(|mut s| s.execute([&key])).map_err(|e| broken(db(e)))?;
-    tx.commit().map_err(|e| broken(db(e)))
+    write_live(conn, &def, id, &text, draft.as_deref(), data, &doc, expect, &actor, "访客修改")?;
+    conn.prepare("INSERT INTO member_attempts(key) VALUES (?1)").and_then(|mut s| s.execute([&key])).map_err(|e| broken(db(e)))?;
+    whole.release().map_err(|e| broken(db(e)))
 }
 
 /// What every change of a live record does, whoever makes it (a visitor or member through `update`, a function):
@@ -465,11 +468,12 @@ pub(crate) fn stale(id: i64, now: i64) -> String {
 
 /// Removes a live record, when the collection's `delete` rule lets `who` (see `remove_live`).
 pub fn delete(conn: &Connection, collection: &str, id: i64, who: &Submitter) -> Result<(), Refused> {
+    // One commit from the first write on (the old attempts cleared): refused or failed, it keeps nothing.
+    let whole = conn.savepoint("hc_remove").map_err(|e| broken(db(e)))?;
     let (def, text, _, _, _, key, actor) = permitted(conn, collection, id, who, "删除", |a| a.delete.as_deref(), None)?;
-    let tx = conn.unchecked_transaction().map_err(|e| broken(db(e)))?;
-    remove_live(&tx, &def, id, &text, &actor, "访客删除")?;
-    tx.prepare("INSERT INTO member_attempts(key) VALUES (?1)").and_then(|mut s| s.execute([&key])).map_err(|e| broken(db(e)))?;
-    tx.commit().map_err(|e| broken(db(e)))
+    remove_live(conn, &def, id, &text, &actor, "访客删除")?;
+    conn.prepare("INSERT INTO member_attempts(key) VALUES (?1)").and_then(|mut s| s.execute([&key])).map_err(|e| broken(db(e)))?;
+    whole.release().map_err(|e| broken(db(e)))
 }
 
 /// What every removal of a live record does, whoever makes it: refused while another live record points at it or

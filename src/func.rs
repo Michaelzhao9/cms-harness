@@ -638,6 +638,8 @@ pub struct Outcome {
     pub again: Again,
     /// Its own database got the commit and did not say whether it kept it: the visitor is told so (`UNSURE`).
     pub unsure: bool,
+    /// Its line in the function log is written already, in the run's own commit (`record` writes no other).
+    pub logged: bool,
 }
 
 /// Why a run stopped at once, to be run again elsewhere.
@@ -1365,8 +1367,18 @@ fn crypto(args: &Value) -> Result<Value, String> {
 /// nothing for real: a draft reaches nothing outside before a person publishes it.
 pub fn run(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call, dry: bool) -> Outcome {
     let mode = if dry { Mode::Preview } else { Mode::Live };
-    run_as(conn, sys, load(conn, mode, name, source), call, if dry { How::Draft } else { How::Live }, None, None)
+    run_as(conn, sys, load(conn, mode, name, source), call, if dry { How::Draft } else { How::Live }, None, None, None)
 }
+
+/// A live `run`, or with `on` a `run_reading`, that writes `then` in the run's own commit when it ends well at the
+/// writer (what a timer's run comes to).
+pub(crate) fn run_then(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call, on: Option<&OnReader<'_>>, then: Then) -> Outcome {
+    run_as(conn, sys, load(conn, Mode::Live, name, source), call, How::Live, on, None, then)
+}
+
+/// What the caller of a run writes in the run's own commit when it ends well at the writer, given how it ended:
+/// one flush for the two. Not asked of a run that only read on a reader, nor of one that failed.
+pub type Then<'a> = Option<&'a dyn Fn(&Connection, &Outcome) -> crate::db::Result<()>>;
 
 /// Several trial runs as one (`trial_requests`): what one writes the next one reads, in the environment's data
 /// (the caller's savepoint, undone when it is done) and in the system's own when that is a SQLite file (this copy
@@ -1384,7 +1396,7 @@ pub(crate) struct Chain {
 /// assistant shows that member before they approve a change. Unlike a trial run (`run` with `dry`) it reads no
 /// draft: a member is never shown what is not published.
 pub fn rehearse(conn: &Connection, sys: &crate::System, found: Result<Arc<Loaded>, String>, call: &Call) -> Outcome {
-    run_as(conn, sys, found, call, How::Rehearse, None, None)
+    run_as(conn, sys, found, call, How::Rehearse, None, None, None)
 }
 
 /// How a run goes about it.
@@ -1403,12 +1415,12 @@ enum How {
 /// called a service by then (it is not run again: the service would be asked twice), or `at_once`: then it moves
 /// to the writer, takes its turn there, and goes on, reading and writing there from then on.
 pub fn run_reading(conn: &Connection, sys: &crate::System, name: &str, source: &str, call: &Call, on: &OnReader<'_>) -> Outcome {
-    run_as(conn, sys, load(conn, Mode::Live, name, source), call, How::Live, Some(on), None)
+    run_as(conn, sys, load(conn, Mode::Live, name, source), call, How::Live, Some(on), None, None)
 }
 
 /// A run of a function already loaded (`live`, `load`): `run`, or with `reading`, `run_reading`.
 pub fn run_found(conn: &Connection, sys: &crate::System, found: Result<Arc<Loaded>, String>, call: &Call, dry: bool, reading: Option<&OnReader<'_>>) -> Outcome {
-    run_as(conn, sys, found, call, if dry { How::Draft } else { How::Live }, reading, None)
+    run_as(conn, sys, found, call, if dry { How::Draft } else { How::Live }, reading, None, None)
 }
 
 /// A function file as a run takes it: made ready with everything it imports (each before whatever imports it), and
@@ -1500,7 +1512,7 @@ pub fn live(conn: &Connection, kept: &Kept, path: &str, private: bool) -> Option
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, String>, call: &Call, how: How, reading: Option<&OnReader<'_>>, chain: Option<&Chain>) -> Outcome {
+fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, String>, call: &Call, how: How, reading: Option<&OnReader<'_>>, chain: Option<&Chain>, then: Then) -> Outcome {
     // `dry`: the drafts are what it reads. `trial`: nothing it does counts.
     let (dry, trial) = (how == How::Draft, how != How::Live);
     let loaded = match loaded {
@@ -1927,6 +1939,17 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
             (Some(_), true) => at.execute("INSERT INTO own_commits(id) VALUES (?1)", [&own_id]).map(drop),
             _ => Ok(()),
         };
+        // Its line in the function log, when it wrote one, in the same commit: one flush, not three. A run that
+        // stayed on a reader has nothing to write it in: it is written after, at the writer (`record`).
+        let log_here = !trial && again == Again::No && !out.logs.is_empty() && !at.read_only();
+        if log_here {
+            out.ms = started.elapsed().as_millis() as u64;
+        }
+        let noted = noted.and_then(|()| if log_here { log_line(at, call, &out) } else { Ok(()) });
+        let noted = noted.and_then(|()| match then {
+            Some(then) if !trial && again == Again::No && !at.read_only() => then(at, &out),
+            _ => Ok(()),
+        });
         let done = noted.and_then(|()| match moved.take() {
             // The reader wrote nothing: ending its view is all there is to do there.
             Some(there) => {
@@ -1938,8 +1961,12 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
         match done {
             Err(e) if own_kept => out = failed(format!("{}。这次运行写进系统自己数据库的改动已经存下了，没有撤回；其余的改动没有存下", db(e)), std::mem::take(&mut out.logs)),
             Err(e) => out = failed(db(e), std::mem::take(&mut out.logs)),
-            Ok(()) if again == Again::No && !signals.is_empty() && !trial => send_signals(sys, signals, false),
-            Ok(()) => {}
+            Ok(()) => {
+                out.logged = log_here;
+                if again == Again::No && !signals.is_empty() && !trial {
+                    send_signals(sys, signals, false);
+                }
+            }
         }
     }
     out.ms = started.elapsed().as_millis() as u64;
@@ -2032,14 +2059,23 @@ fn evaluate(name: &str, modules: Vec<(String, Prepared)>, export: &str) -> Resul
 
 /// Writes a run down when there is something to see: it failed, or the script logged.
 pub fn record(conn: &Connection, call: &Call, out: &Outcome) {
-    if out.error.is_none() && out.logs.is_empty() {
+    if out.logged || (out.error.is_none() && out.logs.is_empty()) {
         return;
     }
-    let _ = conn.execute(
+    // One commit: the line, and the oldest taken away past `LOG_ROWS`.
+    let Ok(whole) = conn.savepoint("hc_fn_log") else { return };
+    if log_line(conn, call, out).is_ok() {
+        let _ = whole.release();
+    }
+}
+
+/// Writes the run's line in the function log, the oldest taken away past `LOG_ROWS`.
+fn log_line(conn: &Connection, call: &Call, out: &Outcome) -> crate::db::Result<()> {
+    conn.execute(
         "INSERT INTO fn_log(path, method, status, ms, error, logs) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![call.path, call.method, out.status, out.ms as i64, out.error, json!(out.logs).to_string()],
-    );
-    let _ = conn.execute("DELETE FROM fn_log WHERE id <= (SELECT max(id) FROM fn_log) - ?1", [LOG_ROWS]);
+    )?;
+    conn.execute("DELETE FROM fn_log WHERE id <= (SELECT max(id) FROM fn_log) - ?1", [LOG_ROWS]).map(drop)
 }
 
 /// `function_log`: the newest runs that failed or logged, of one function or of all.
@@ -2228,7 +2264,7 @@ fn tried(conn: &Connection, sys: &crate::System, a: RunFunction, chain: Option<&
         Ok(found) => found,
         Err(answer) => return Ok(answer),
     };
-    let run_it = |call: &Call| run_as(conn, sys, load(conn, Mode::Preview, &found.name, &found.source), call, How::Draft, None, chain);
+    let run_it = |call: &Call| run_as(conn, sys, load(conn, Mode::Preview, &found.name, &found.source), call, How::Draft, None, chain, None);
     // As a timer calls it: the environment itself, with no visitor, no request and no door.
     if timer {
         if member_id.is_some() || as_member.is_some() {

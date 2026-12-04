@@ -24,6 +24,8 @@ pub const DISABLED: &str = "这个账号已被停用。";
 pub const NOT_LOGGED_IN: &str = "请先登录。";
 /// A password change whose old password was wrong.
 pub const WRONG_PASSWORD: &str = "原密码不正确。";
+/// A sign-up for an email that has an account on the surface already.
+pub const TAKEN: &str = "这个邮箱已经注册过了，请直接登录。";
 /// The name the built-in pseudo-collection of members goes by in `set_view`. It starts with `_`, which no real
 /// collection name may, so it never collides with a collection called `members`.
 pub const MEMBERS: &str = "_members";
@@ -199,7 +201,18 @@ pub fn signup(conn: &Connection, email: &str, password: &str, name: &str, client
 
 /// Everything a sign-up checks before the slow hashing: the rate limit (the attempt is counted now), the email's
 /// shape, the password's length and that the email is free on `surface`. Returns the normalised email.
+/// One commit: the old attempts cleared and this one counted. A sign-up refused before it is counted keeps nothing;
+/// one for an email that is taken keeps its count, or asking would tell anyone which emails have accounts.
 pub fn signup_begin(conn: &Connection, email: &str, password: &str, client: &str, surface: &str) -> Result<String, String> {
+    let whole = conn.savepoint("hc_signup_begin").map_err(db)?;
+    let begun = signup_counted(conn, email, password, client, surface);
+    if begun.is_ok() || begun.as_ref().is_err_and(|e| e == TAKEN) {
+        whole.release().map_err(db)?;
+    }
+    begun
+}
+
+fn signup_counted(conn: &Connection, email: &str, password: &str, client: &str, surface: &str) -> Result<String, String> {
     conn.execute("DELETE FROM member_attempts WHERE at <= datetime('now', '-1 hour')", []).map_err(db)?;
     let client_key = format!("signup:{client}");
     if attempts(conn, &client_key, "-1 hour")? >= MAX_SIGNUPS_PER_HOUR {
@@ -218,7 +231,7 @@ pub fn signup_begin(conn: &Connection, email: &str, password: &str, client: &str
     // ponytail: says the email is taken; a CMS sign-up form usually does, at the cost of revealing who registered.
     let taken: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM members WHERE email = ?1 AND surface = ?2)", params![&email, surface], |r| r.get(0)).map_err(db)?;
     if taken {
-        return Err("这个邮箱已经注册过了，请直接登录。".into());
+        return Err(TAKEN.into());
     }
     Ok(email)
 }
@@ -246,18 +259,22 @@ pub fn one_name_per_surface(conn: &Connection) -> anyhow::Result<()> {
     Ok(conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS members_account ON members(surface, email);")?)
 }
 
-/// Stores the member, an account of `surface`, with its hash (made outside the database lock) and opens a session.
+/// Stores the member, an account of `surface`, with its hash (made outside the database lock) and opens a session:
+/// one commit, all of it or nothing.
 pub fn signup_finish(conn: &Connection, email: &str, password_hash: &str, name: &str, surface: &str) -> Result<String, String> {
     let name: String = name.trim().chars().take(80).collect();
-    match conn.query_row("INSERT INTO members(email, password_hash, name, surface) VALUES (?1, ?2, ?3, ?4) RETURNING id", params![email, password_hash, name, surface], |r| r.get::<_, i64>(0)) {
+    let whole = conn.savepoint("hc_signup").map_err(db)?;
+    let token = match conn.query_row("INSERT INTO members(email, password_hash, name, surface) VALUES (?1, ?2, ?3, ?4) RETURNING id", params![email, password_hash, name, surface], |r| r.get::<_, i64>(0)) {
         Ok(id) => {
             crate::hooks::fire(conn, "member", &format!("新会员注册：{email}"), json!({ "id": id, "email": email, "name": name, "end": surface }));
-            open_session(conn, id)
+            open_session(conn, id)?
         }
         // Two sign-ups for one email raced past `signup_begin`.
-        Err(e) if e.is_constraint() => Err("这个邮箱已经注册过了，请直接登录。".into()),
-        Err(e) => Err(db(e)),
-    }
+        Err(e) if e.is_constraint() => return Err(TAKEN.into()),
+        Err(e) => return Err(db(e)),
+    };
+    whole.release().map_err(db)?;
+    Ok(token)
 }
 
 /// A member login in progress: the member to check against (id, hash, status) when the email is known, and the
@@ -290,7 +307,15 @@ pub fn login_begin(conn: &Connection, email: &str, client: &str) -> Result<Attem
 /// `login_begin`, from a browser that presents the token it was left the last time it logged in (`device`): when
 /// the token is this member's, the limits on strangers are not in its way (`auth::device_turn`). Only an account
 /// of `surface` is found: another surface's reads as an email nobody has.
+/// One commit: the old attempts cleared and this one counted. A refusal keeps nothing.
 pub fn login_begin_known(conn: &Connection, email: &str, client: &str, device: Option<&str>, surface: &str) -> Result<Attempt, String> {
+    let whole = conn.savepoint("hc_login_begin").map_err(db)?;
+    let begun = login_counted(conn, email, client, device, surface)?;
+    whole.release().map_err(db)?;
+    Ok(begun)
+}
+
+fn login_counted(conn: &Connection, email: &str, client: &str, device: Option<&str>, surface: &str) -> Result<Attempt, String> {
     conn.execute("DELETE FROM member_attempts WHERE at <= datetime('now', '-1 hour')", []).map_err(db)?;
     let email = auth::normalize_email(email);
     let (email_key, client_key) = (format!("login:email:{email}"), format!("login:ip:{client}"));
@@ -321,7 +346,7 @@ pub fn dummy_hash() -> &'static str {
 }
 
 /// Opens the session when the password matched. Unknown email and wrong password get the same message; the
-/// failure was already counted by `login_begin`.
+/// failure was already counted by `login_begin`. `signed_in` does this and leaves the browser a token, as one commit.
 pub fn login_finish(conn: &Connection, _email: &str, attempt: Attempt, ok: bool) -> Result<String, String> {
     match attempt.found {
         Some((id, _, status)) if ok && status == "active" => {
@@ -341,6 +366,24 @@ pub fn login_finish(conn: &Connection, _email: &str, attempt: Attempt, ok: bool)
             Err(BAD_LOGIN.into())
         }
     }
+}
+
+/// `login_finish` for a request, with what a browser is left to be known by next time (`auth::remember_device`,
+/// presented: what it was left before): the session's token and that token (None when the one it has is still
+/// good). One commit: the session, the token and the attempt's rows taken away; or the failure counted (a wrong
+/// password, an account turned off). Nothing is kept when the database fails.
+pub fn signed_in(conn: &Connection, email: &str, attempt: Attempt, ok: bool, presented: Option<&str>) -> Result<(String, Option<String>), String> {
+    let whole = conn.savepoint("hc_login").map_err(db)?;
+    let member = attempt.who();
+    let done = login_finish(conn, email, attempt, ok).map(|token| {
+        // Not having one costs the browser nothing today: a failure here does not fail the login.
+        let left = member.and_then(|member| auth::remember_device(conn, &member, presented).ok().flatten());
+        (token, left)
+    });
+    if done.is_ok() || done.as_ref().is_err_and(|e| e == BAD_LOGIN || e == DISABLED) {
+        whole.release().map_err(db)?;
+    }
+    done
 }
 
 /// `login_begin`, verify, `login_finish` in one go, without the wait, for callers that are not on a request path.
@@ -370,11 +413,14 @@ pub fn login_for_function(conn: &Connection, account: &str, password: &str, clie
 /// run was then undone (an answer of 400 and up undoes everything a run wrote), so that a refusal never undoes the
 /// count that leads to a lockout.
 pub fn count_failed_login(conn: &Connection, account: &str, client: &str, surface: &str) -> Result<(), String> {
+    // One commit: counted and decided wrong at once.
+    let whole = conn.savepoint("hc_login_failed").map_err(db)?;
     match login_begin_known(conn, account, client, None, surface) {
-        Ok(attempt) => auth::failed(conn, "member_attempts", attempt.rows).map_err(db),
+        Ok(attempt) => auth::failed(conn, "member_attempts", attempt.rows).map_err(db)?,
         // Locked already, or too many at once: nothing more to count.
-        Err(_) => Ok(()),
+        Err(_) => return Ok(()),
     }
+    whole.release().map_err(db)
 }
 
 /// Ends every session of the member whose session `token` is, and forgets the browsers they are known by: a lost
@@ -399,7 +445,15 @@ pub struct PasswordChange {
 /// A member changes their password from one of their sessions (`token`). The old password is asked under a
 /// login's limits and on the same counts, counted up front as a failure: a session in the wrong hands is no way
 /// to guess the password. Check the old password outside the database lock, then `password_finish`.
+/// One commit: the old attempts cleared and this one counted. A refusal keeps nothing.
 pub fn password_begin(conn: &Connection, token: &str, client: &str) -> Result<PasswordChange, String> {
+    let whole = conn.savepoint("hc_password_begin").map_err(db)?;
+    let begun = password_counted(conn, token, client)?;
+    whole.release().map_err(db)?;
+    Ok(begun)
+}
+
+fn password_counted(conn: &Connection, token: &str, client: &str) -> Result<PasswordChange, String> {
     let Some(m) = from_token(conn, token) else { return Err(NOT_LOGGED_IN.into()) };
     conn.execute("DELETE FROM member_attempts WHERE at <= datetime('now', '-1 hour')", []).map_err(db)?;
     let (rows, wait) = match auth::attempt(conn, "member_attempts", &format!("login:email:{}", m.email), &format!("login:ip:{client}")).map_err(db)? {
@@ -414,7 +468,17 @@ pub fn password_begin(conn: &Connection, token: &str, client: &str) -> Result<Pa
 
 /// Finishes a password change: `ok` says whether the old password was right, `new_hash` is the new one's. The
 /// session it was changed from goes on; every other one ends, and no browser is known for the member any more.
+/// One commit: all of that, or the wrong old password counted. Nothing is kept when the database fails.
 pub fn password_finish(conn: &Connection, token: &str, change: PasswordChange, ok: bool, new_hash: &str) -> Result<(), String> {
+    let whole = conn.savepoint("hc_password").map_err(db)?;
+    let done = password_decided(conn, token, change, ok, new_hash);
+    if done.is_ok() || done.as_ref().is_err_and(|e| e == WRONG_PASSWORD) {
+        whole.release().map_err(db)?;
+    }
+    done
+}
+
+fn password_decided(conn: &Connection, token: &str, change: PasswordChange, ok: bool, new_hash: &str) -> Result<(), String> {
     if !ok {
         auth::failed(conn, "member_attempts", change.rows).map_err(db)?;
         return Err(WRONG_PASSWORD.into());

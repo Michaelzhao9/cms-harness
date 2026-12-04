@@ -83,7 +83,15 @@ pub fn login_begin(ledger: &Connection, email: &str, client_key: &str) -> Result
 
 /// `login_begin`, from a browser that presents the token it was left the last time it logged in (`device`): when
 /// the token is this account's, the limits on strangers are not in its way (`auth::device_turn`).
+/// One commit: the old attempts cleared and this one counted. A refusal keeps nothing.
 pub fn login_begin_known(ledger: &Connection, email: &str, client_key: &str, device: Option<&str>) -> Result<Attempt, String> {
+    let whole = ledger.savepoint("hc_login_begin").map_err(|e| format!("读取数据库失败：{e}"))?;
+    let begun = login_counted(ledger, email, client_key, device)?;
+    whole.release().map_err(|e| format!("读取数据库失败：{e}"))?;
+    Ok(begun)
+}
+
+fn login_counted(ledger: &Connection, email: &str, client_key: &str, device: Option<&str>) -> Result<Attempt, String> {
     let db = |e: crate::db::Error| format!("读取数据库失败：{e}");
     let email = auth::normalize_email(email);
     let (email_key, client_key) = (format!("email:{email}"), format!("ip:{client_key}"));
@@ -142,6 +150,24 @@ pub fn login_finish(ledger: &Connection, _email: &str, attempt: Attempt, ok: boo
     )
     .map_err(db)?;
     Ok(token)
+}
+
+/// `login_finish` for a request, with what the browser is left to be known by next time (`auth::remember_device`;
+/// `presented`: what it was left before): the session's token and that token (None when the one it has is still
+/// good). One commit: the session, the token and the attempt's rows taken away; or the wrong password counted.
+/// Nothing is kept when the database fails.
+pub fn signed_in(ledger: &Connection, email: &str, attempt: Attempt, ok: bool, lang: &str, presented: Option<&str>) -> Result<(String, Option<String>), String> {
+    let whole = ledger.savepoint("hc_login").map_err(|e| format!("读取数据库失败：{e}"))?;
+    let who = attempt.who();
+    let done = login_finish(ledger, email, attempt, ok, lang).map(|token| {
+        // Not having one costs the browser nothing today: a failure here does not fail the login.
+        let left = who.and_then(|who| auth::remember_device(ledger, &who, presented).ok().flatten());
+        (token, left)
+    });
+    if done.is_ok() || done.as_ref().is_err_and(|e| e == BAD_LOGIN) {
+        whole.release().map_err(|e| format!("读取数据库失败：{e}"))?;
+    }
+    done
 }
 
 /// `login_begin`, verify, `login_finish` in one go, without the wait (tests and the CLI; request handlers split it).
