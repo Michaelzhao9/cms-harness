@@ -420,23 +420,8 @@ fn serve(ledger: cms_harness::db::Connection, conn: cms_harness::db::Connection,
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
-    // Where a binary's bytes go (`blobs::on_disk`) and why: below the first reader, the same everywhere
-    // (`blobs::rows_only`), so once; else once for each data folder.
-    if cms_harness::blobs::rows_only() {
-        eprintln!("站点文件：{}。", cms_harness::blobs::kept_why(&app.data_dir).1);
-    } else {
-        let mut homes: Vec<(PathBuf, usize)> = vec![];
-        for s in app.systems() {
-            match homes.iter_mut().find(|(home, _)| *home == s.home) {
-                Some((_, n)) => *n += 1,
-                None => homes.push((s.home.clone(), 1)),
-            }
-        }
-        for (home, n) in homes {
-            let (on, why) = cms_harness::blobs::kept_why(&home);
-            let at = if on { "磁盘上" } else { "数据库里（一次最多 50 MB）" };
-            eprintln!("站点文件（{}）：{n} 个系统存在{at}：{why}。", home.display());
-        }
+    for line in cms_harness::blobs::start_lines(&app) {
+        eprintln!("{line}");
     }
     if alone {
         cms_harness::systems::starting(&app);

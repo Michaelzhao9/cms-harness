@@ -1100,6 +1100,20 @@ async fn a_front_end_that_came_in_as_it_was_is_served_byte_for_byte_with_its_pic
     }
 }
 
+/// From the first reader on, the start line is said for each data folder: how many systems it holds, where their
+/// bytes go and why. Run here as that release (this build is numbered below it), on a folder whose floor is not
+/// raised, then on one whose is.
+#[test]
+fn from_the_first_reader_the_start_line_is_said_for_each_data_folder() {
+    let app = pooled_app();
+    let home = app.site().home.display().to_string();
+    let closed = as_reader(|| cms_harness::blobs::start_lines(&app));
+    assert!(closed.len() == 1 && closed[0].contains(&format!("（{home}）：1 个系统存在数据库里")) && closed[0].contains("HC_SITE_FILES=disk"), "{closed:?}");
+    open_floor(&app);
+    let open = as_reader(|| cms_harness::blobs::start_lines(&app));
+    assert!(open.len() == 1 && open[0].contains(&format!("（{home}）：1 个系统存在磁盘上")) && open[0].contains(&format!("最多退回到 {}", cms_harness::blobs::FIRST_READER)), "{open:?}");
+}
+
 /// The server says at start, for each data folder, where a binary's bytes go and why: the setting, or how far back
 /// the folder may still go.
 #[test]

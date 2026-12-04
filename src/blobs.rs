@@ -42,6 +42,29 @@ pub fn kept_why(home: &Path) -> (bool, String) {
     }
 }
 
+/// What the server says at start of where a binary's bytes go (`on_disk`) and why: below the first reader, the same
+/// everywhere (`rows_only`), so once; else once for each data folder, with how many systems it holds.
+pub fn start_lines(app: &crate::App) -> Vec<String> {
+    if rows_only() {
+        return vec![format!("站点文件：{}。", kept_why(&app.data_dir).1)];
+    }
+    let mut homes: Vec<(PathBuf, usize)> = vec![];
+    for s in app.systems() {
+        match homes.iter_mut().find(|(home, _)| *home == s.home) {
+            Some((_, n)) => *n += 1,
+            None => homes.push((s.home.clone(), 1)),
+        }
+    }
+    homes
+        .into_iter()
+        .map(|(home, n)| {
+            let (on, why) = kept_why(&home);
+            let at = if on { "磁盘上" } else { "数据库里（一次最多 50 MB）" };
+            format!("站点文件（{}）：{n} 个系统存在{at}：{why}。", home.display())
+        })
+        .collect()
+}
+
 /// The setting (`set`), taken at its word: the floor rises to `FIRST_READER` before a byte goes beside the database,
 /// so no release that would answer an error for such a file ever runs here. A program below `FIRST_READER` cannot
 /// raise it that far (it would keep itself out too), so there the setting does nothing.
