@@ -878,7 +878,10 @@ async fn a_page_loaded_into_the_admin_s_frame_is_told_a_value_good_once() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     let (status, _, body) = post_form(&app, "/admin/canvas/hello", Some(&s), &[("once", &once)]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({ "path": "/?a=1", "file": "index.html" }));
+    // And which load this is: the admin names it with each edit from the page (`on_drawn`).
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    assert!(answer["drawn"].as_str().is_some_and(|d| d.parse::<u64>().is_ok()), "{answer}");
+    assert_eq!(json!({ "path": answer["path"], "file": answer["file"] }), json!({ "path": "/?a=1", "file": "index.html" }));
     let (status, _, _) = post_form(&app, "/admin/canvas/hello", Some(&s), &[("once", &once)]).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _, _) = post_form(&app, "/admin/canvas/hello", Some(&s), &[("once", "0123456789abcdef0123456789abcdef")]).await;

@@ -983,7 +983,7 @@ const liveBase = stage?.dataset.live || '';
 // frame's window. A later load's port takes over.
 const fromFrame = []; // what takes the page's messages
 let framePort = null;
-let shown = null; // the page the frame's port is of, as the server said: {path, file}
+let shown = null; // the page the frame's port is of, as the server said: {path, file, drawn} (drawn: which load)
 let hellos = 0; // ports offered so far, in the order the pages loaded
 let portAt = 0; // the one taken
 // A page offers its hello again until it is answered (this script may start after the frame's page): a value is
@@ -1006,7 +1006,7 @@ window.addEventListener('message', (e) => {
       framePort = p;
       portAt = n;
       p.postMessage({ type: 'hc:welcome' });
-      shown = { path: String(page.path || '/'), file: String(page.file || '') };
+      shown = { path: String(page.path || '/'), file: String(page.file || ''), drawn: String(page.drawn || '') };
       const open = $('[data-open]');
       if (open) open.href = previewBase + shown.path;
       p.onmessage = (ev) => {
@@ -1514,7 +1514,8 @@ function canvasTier() {
 // The edits after which the element is where it was: undone or done again, it is selected to show what it was.
 const STAYS = /\/canvas\/(style|text|reset|link|alt)$/;
 async function canvasSave(url, fields, into = null) {
-  const res = await fetch(url, { method: 'POST', body: form(fields), headers: { 'x-hc-fetch': '1' }, credentials: 'same-origin' });
+  // Said by the admin, never by the frame: which load of the page the edit comes from (`on_drawn`).
+  const res = await fetch(url, { method: 'POST', body: form({ ...fields, drawn: shown?.drawn || '' }), headers: { 'x-hc-fetch': '1' }, credentials: 'same-origin' });
   return saved(res, STAYS.test(url) ? fields.src : null, into);
 }
 
@@ -1618,6 +1619,7 @@ async function canvasImage(src, mode, file, tag = '', field = '', near = '') {
   body.set('src', src);
   body.set('mode', mode);
   body.set('tag', tag);
+  body.set('drawn', shown?.drawn || '');
   // A picture sent now, or one the library has already ({url}).
   if (file instanceof Blob) body.set('file', file);
   else body.set('url', file.url);

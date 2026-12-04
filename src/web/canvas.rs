@@ -18,6 +18,7 @@ use axum::response::Response;
 use axum::{Extension, Form};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 const NOTE: &str = canvas::HAND_NOTE;
 const UNDO_NOTE: &str = canvas::UNDO_NOTE;
@@ -36,6 +37,9 @@ const ONE_ACTION: u32 = 10;
 #[derive(Deserialize)]
 pub struct StyleForm {
     csrf: String,
+    /// The load of the page in the preview this comes from, as `hello` answered (`on_drawn`).
+    #[serde(default)]
+    drawn: String,
     src: String,
     #[serde(default = "all")]
     tier: String,
@@ -66,6 +70,9 @@ fn all() -> String {
 #[derive(Deserialize)]
 pub struct TextForm {
     csrf: String,
+    /// The load of the page in the preview this comes from, as `hello` answered (`on_drawn`).
+    #[serde(default)]
+    drawn: String,
     src: String,
     text: String,
     #[serde(default)]
@@ -487,6 +494,7 @@ fn may_edit(user: &AdminUser) -> Result<(), Out> {
 pub async fn style(app: Office, Extension(user): Extension<AdminUser>, Form(f): Form<StyleForm>) -> Response {
     blocking(move || {
         allowed(&user, &f.csrf)?;
+        on_drawn(&user, &f.drawn, &f.src, &[])?;
         let conn = app.sys.conn();
         let (path, source, tag, sub) = anchor(&conn, &f.src, &f.tag)?;
         let k = key_of(&path, &tag, sub.as_deref());
@@ -567,6 +575,7 @@ pub async fn text(app: Office, Extension(user): Extension<AdminUser>, Form(f): F
         if canvas::split_key(&f.src).1.is_some() {
             return drawn_text(&app, &user, &f);
         }
+        on_drawn(&user, &f.drawn, &f.src, &[])?;
         let conn = app.sys.conn();
         let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
         // The words go only into an element that shows now what the person saw when they began: a page's script
@@ -601,7 +610,7 @@ pub async fn text(app: Office, Extension(user): Extension<AdminUser>, Form(f): F
         let (mut new, from, by) = match written {
             Err(why) if !body && f.was.as_deref().is_some_and(|was| !was.trim().is_empty()) => {
                 drop(conn);
-                return from_record(&app, &user, f.was.as_deref().unwrap_or_default(), &f.text).map_err(|_| bad(why));
+                return from_record(&app, &user, &f.drawn, f.was.as_deref().unwrap_or_default(), &f.text).map_err(|_| bad(why));
             }
             other => {
                 if !body {
@@ -652,7 +661,7 @@ pub async fn text(app: Office, Extension(user): Extension<AdminUser>, Form(f): F
 /// (`text` then says the page cannot be changed there). Answers as `text` does, with what was changed.
 // ponytail: found by its value, not traced through the template; a text that two records share is left to the
 // chat or the record's own page. Trace outputs in the preview's render if that turns out common.
-fn from_record(app: &Office, user: &AdminUser, was: &str, text: &str) -> Result<Out, String> {
+fn from_record(app: &Office, user: &AdminUser, drawn: &str, was: &str, text: &str) -> Result<Out, String> {
     // The preview sends a text as its element held it: the template's own line wrap and indentation around
     // `{{ … }}` are not part of what the record holds.
     let (was, text) = (was.trim(), text.trim());
@@ -690,6 +699,12 @@ fn from_record(app: &Office, user: &AdminUser, was: &str, text: &str) -> Result<
             }
         }
     }
+    // Only a field the page it was typed on printed.
+    if let Some(printed) = printed(user, drawn) {
+        let on = |(id, name, _, _): &(i64, String, String, String)| printed.contains(&format!("{id}:{name}"));
+        whole.retain(|(found, _)| on(found));
+        part.retain(|(found, _)| on(found));
+    }
     let one = match (whole.len(), part.len()) {
         (1, _) => whole.pop(),
         (0, 1) => part.pop(),
@@ -719,6 +734,7 @@ fn drawn_text(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> 
     if !f.pieces.is_empty() {
         return Err(bad("这段字分成了几段：里面夹着别的元素，是脚本拼出来的。请在对话里说要怎么改。"));
     }
+    on_drawn(user, &f.drawn, &f.src, &[])?;
     let conn = app.sys.conn();
     let (path, _, tag, sub) = anchor(&conn, &f.src, &f.tag)?;
     let was = f.was.as_deref().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
@@ -855,6 +871,7 @@ fn field_of(conn: &Connection, of: &str) -> Result<(Written, FieldDef), Out> {
 /// A text typed into an element that shows one field of one record and nothing else: the field's new value.
 /// Typed where a rich text goes, each line is a paragraph; ended with Enter, the next paragraph begins after them.
 fn typed_field(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> {
+    on_drawn(user, &f.drawn, "", &[&f.field])?;
     let (rec, field) = field_of(&app.sys.conn(), &f.field)?;
     // Only into a field that holds what the element showed when the person began: a page's script may have named
     // another record's field, and a value shown cut short or changed would lose what was not shown.
@@ -979,6 +996,9 @@ pub async fn new_record(app: Office, Extension(user): Extension<AdminUser>, Form
 #[derive(Deserialize)]
 pub struct ElementForm {
     csrf: String,
+    /// The load of the page in the preview this comes from, as `hello` answered (`on_drawn`).
+    #[serde(default)]
+    drawn: String,
     src: String,
     /// `remove`, `duplicate`, `earlier` or `later`.
     action: String,
@@ -994,6 +1014,7 @@ pub async fn element_action(app: Office, Extension(user): Extension<AdminUser>, 
         if !["duplicate", "remove", "earlier", "later"].contains(&f.action.as_str()) {
             return Err(bad("只能复制（duplicate）、删除（remove）、往前移（earlier）或往后移（later）。"));
         }
+        on_drawn(&user, &f.drawn, &f.src, &[])?;
         let conn = app.sys.conn();
         let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
         let mut what = what(&f.action, &path, &source, &tag);
@@ -1023,6 +1044,9 @@ pub async fn element_action(app: Office, Extension(user): Extension<AdminUser>, 
 #[derive(Deserialize)]
 pub struct LinkForm {
     csrf: String,
+    /// The load of the page in the preview this comes from, as `hello` answered (`on_drawn`).
+    #[serde(default)]
+    drawn: String,
     src: String,
     href: String,
     #[serde(default)]
@@ -1033,6 +1057,7 @@ pub struct LinkForm {
 pub async fn link(app: Office, Extension(user): Extension<AdminUser>, Form(f): Form<LinkForm>) -> Response {
     blocking(move || {
         allowed(&user, &f.csrf)?;
+        on_drawn(&user, &f.drawn, &f.src, &[])?;
         let conn = app.sys.conn();
         let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
         let (new, old) = canvas::set_link(&source, tag.n, &f.href).map_err(bad)?;
@@ -1048,6 +1073,9 @@ pub async fn link(app: Office, Extension(user): Extension<AdminUser>, Form(f): F
 #[derive(Deserialize)]
 pub struct AltForm {
     csrf: String,
+    /// The load of the page in the preview this comes from, as `hello` answered (`on_drawn`).
+    #[serde(default)]
+    drawn: String,
     src: String,
     alt: String,
 }
@@ -1056,6 +1084,7 @@ pub struct AltForm {
 pub async fn alt(app: Office, Extension(user): Extension<AdminUser>, Form(f): Form<AltForm>) -> Response {
     blocking(move || {
         allowed(&user, &f.csrf)?;
+        on_drawn(&user, &f.drawn, &f.src, &[])?;
         let conn = app.sys.conn();
         let (path, source, tag) = element(&conn, &f.src, "img")?;
         let (new, old) = canvas::set_alt(&source, tag.n, &f.alt).map_err(bad)?;
@@ -1089,6 +1118,9 @@ pub async fn library(app: Office) -> Response {
 #[derive(Deserialize)]
 pub struct AddForm {
     csrf: String,
+    /// The load of the page in the preview this comes from, as `hello` answered (`on_drawn`).
+    #[serde(default)]
+    drawn: String,
     /// The element clicked: the new one goes into it, or into the nearest block around it.
     #[serde(default)]
     src: String,
@@ -1115,6 +1147,7 @@ pub async fn add(app: Office, Extension(user): Extension<AdminUser>, Form(f): Fo
     blocking(move || {
         allowed(&user, &f.csrf)?;
         let en = crate::i18n::Lang::of_prefs(&user.prefs) == crate::i18n::Lang::En;
+        on_drawn(&user, &f.drawn, &f.src, &[&f.field, &f.near])?;
         let conn = app.sys.conn();
         let embed = f.kind == "embed";
         if let Some((path, source, after)) = body_place(&conn, &f.src, &f.field, &f.near)? {
@@ -1169,6 +1202,7 @@ pub async fn image(app: Office, Extension(user): Extension<AdminUser>, req: axum
             _ => return Err(bad("只能添加（add）或替换（replace）图片。")),
         };
         let field = posted.one("field").to_string();
+        on_drawn(&user, posted.one("drawn"), &src, &[&field, posted.one("near")])?;
         // Nothing is stored for an element that is not there, or that is not an image to replace.
         {
             let conn = app.sys.conn();
@@ -1239,6 +1273,73 @@ pub struct HelloForm {
     once: String,
 }
 
+/// A load of a page in an admin's preview, as its `hello` said (`web::site::Once`): what its render put out.
+struct Drawn {
+    id: u64,
+    shown: site::PreviewScript,
+    at: std::time::Instant,
+}
+
+/// The loads each admin session's preview made lately, newest last: so many for a session (its tabs, and the edits
+/// still on their way from a load before), for so many sessions.
+// ponytail: in memory, so a restart forgets them, and a page open before it is not checked until it loads again
+// (`on_drawn`); keep them in the ledger if that gap matters.
+static SHOWN: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::collections::VecDeque<Drawn>>>> = std::sync::LazyLock::new(Default::default);
+static SHOWN_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+const SHOWN_EACH: usize = 16;
+const SHOWN_SESSIONS: usize = 1000;
+
+/// Keeps that the preview of `user`'s session drew a page, whose render put out `shown`; the load's id.
+fn drew(user: &AdminUser, shown: site::PreviewScript) -> u64 {
+    let id = SHOWN_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut all = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if all.len() >= SHOWN_SESSIONS && !all.contains_key(&user.token_hash) {
+        let oldest = all.iter().min_by_key(|(_, d)| d.back().map(|d| d.at)).map(|(k, _)| k.clone());
+        all.remove(&oldest.unwrap_or_default());
+    }
+    let mine = all.entry(user.token_hash.clone()).or_default();
+    mine.push_back(Drawn { id, shown, at: std::time::Instant::now() });
+    while mine.len() > SHOWN_EACH {
+        mine.pop_front();
+    }
+    id
+}
+
+/// The record fields the load `drawn` of `user`'s preview printed; none when it is not one of the session's.
+fn printed(user: &AdminUser, drawn: &str) -> Option<Vec<String>> {
+    let id = drawn.parse::<u64>().ok()?;
+    let all = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    all.get(&user.token_hash)?.iter().find(|d| d.id == id).map(|d| d.shown.fields.clone())
+}
+
+/// Refuses an edit aimed at what the page it comes from does not hold. The admin sends which load of its preview
+/// that is (`drawn`, what `hello` answered); the element (`src`) must be in a file that load's render read, or in a
+/// record's rich text it printed, and each record field named (`fields`, empty ones aside) one it printed. A page's
+/// script says which element and field: the server checks them against what it drew itself. A session whose preview
+/// drew no page (no canvas open, a client of its own) is not checked here; one that did must name one of its loads.
+fn on_drawn(user: &AdminUser, drawn: &str, src: &str, fields: &[&str]) -> Result<(), Out> {
+    let all = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mine) = all.get(&user.token_hash) else { return Ok(()) };
+    let refused = || Out::Fail(StatusCode::CONFLICT, "预览里画出的这一页上没有这个元素或这段内容：请刷新预览再选。".into());
+    let Some(load) = drawn.parse::<u64>().ok().and_then(|id| mine.iter().find(|d| d.id == id)) else { return Err(refused()) };
+    let printed = |f: &str| load.shown.fields.iter().any(|p| p == f);
+    if fields.iter().any(|f| !f.is_empty() && !printed(f)) {
+        return Err(refused());
+    }
+    let base = canvas::split_key(src).0;
+    if let Some((id, field, _)) = canvas::parse_record_src(base) {
+        return match printed(&format!("{id}:{field}")) {
+            true => Ok(()),
+            false => Err(refused()),
+        };
+    }
+    // Nothing named, or what no template holds: the edit itself says what is wrong with it.
+    match canvas::parse_src(base) {
+        Some((path, _)) if canvas::page_template(path) && !path.starts_with("_hc/") && !load.shown.files.iter().any(|f| f == path) => Err(refused()),
+        _ => Ok(()),
+    }
+}
+
 /// The first word of a page in the admin's preview frame: the value its preview script was told
 /// (`web::site::Once`), good once, for a preview of this admin's session. The admin takes the frame's channel only
 /// when this answers, and learns which page it is from here (as it was asked, and its template), not from the frame.
@@ -1250,7 +1351,9 @@ pub async fn hello(app: Office, Extension(user): Extension<AdminUser>, Form(f): 
         if !session::preview_of(&app.ledger().read(), &once.token, &user.token_hash) {
             return Err(refused());
         }
-        Ok(Out::Json(json!({ "path": once.path, "file": once.file })))
+        // Which load this is: the admin names it with each edit from it (`on_drawn`).
+        let drawn = drew(&user, once.drawn);
+        Ok(Out::Json(json!({ "path": once.path, "file": once.file, "drawn": drawn.to_string() })))
     })
     .await
 }
@@ -1314,6 +1417,9 @@ pub async fn info(app: Office, axum::extract::Query(q): axum::extract::Query<Inf
 #[derive(Deserialize)]
 pub struct ResetForm {
     csrf: String,
+    /// The load of the page in the preview this comes from, as `hello` answered (`on_drawn`).
+    #[serde(default)]
+    drawn: String,
     src: String,
     tier: String,
     /// The address of the page being looked at: on a record's own page, that record's edits for the width go too.
@@ -1328,6 +1434,7 @@ pub async fn reset(app: Office, Extension(user): Extension<AdminUser>, Form(f): 
         if !["tablet", "mobile"].contains(&f.tier.as_str()) {
             return Err(bad("只能恢复平板（tablet）或手机（mobile）宽度。"));
         }
+        on_drawn(&user, &f.drawn, &f.src, &[])?;
         let conn = app.sys.conn();
         let (path, source, tag, sub) = anchor(&conn, &f.src, "")?;
         let k = key_of(&path, &tag, sub.as_deref());

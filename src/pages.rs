@@ -671,7 +671,8 @@ impl Visit<'_> {
         let mut resp = self.finish((status, Html(html)).into_response(), Some(&inline));
         // Said beside the page, where nothing of the site can say it: the preview's script went in first.
         if self.mode == Mode::Preview {
-            resp.extensions_mut().insert(site::PreviewScript);
+            let files = rendered.deps.iter().filter_map(|d| d.strip_prefix("f:")).map(str::to_string).collect();
+            resp.extensions_mut().insert(site::PreviewScript { files, fields: rendered.fields });
         }
         let Some((key, body)) = cache else { return resp };
         // What decides this page: what it read, and every file that could have answered this address.

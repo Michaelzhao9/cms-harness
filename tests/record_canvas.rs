@@ -53,6 +53,68 @@ async fn written(app: &cms_harness::Shared, s: &(String, String), title: &str, l
     (id, out["path"].as_str().unwrap().to_string())
 }
 
+/// Loads `url` into the admin's frame and trades the value the page was told (`hello`): the preview has drawn it.
+/// The load's id, which the admin sends with each edit from it.
+async fn drawn(app: &cms_harness::Shared, s: &(String, String), url: &str) -> String {
+    let req = Request::get(url).header("sec-fetch-dest", "iframe").body(axum::body::Body::empty()).unwrap();
+    let resp = cms_harness::api::router(app.clone()).oneshot(req).await.unwrap();
+    let html = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    let once = html.split("data-hc-once=\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or_default().to_string();
+    let (status, _, body) = post_form(app, "/admin/canvas/hello", Some(s), &[("once", &once)]).await;
+    assert_eq!(status, StatusCode::OK, "{url}: {body}");
+    serde_json::from_str::<Value>(&body).unwrap()["drawn"].as_str().unwrap().to_string()
+}
+
+/// What the canvas writes from a page goes only where that page is. The preview told the server which page it drew
+/// (`hello`), and the admin names that load with each edit: an element of a file its render did not read, or a field
+/// of a record it did not print, is refused, whatever the page's script names, and so is an edit from no load of the
+/// session. Another page drawn since does not widen it. A session whose preview drew no page is not checked here (no
+/// canvas is open).
+#[tokio::test]
+async fn the_canvas_writes_only_into_what_the_page_drawn_is_made_of() {
+    let app = app();
+    news_site(&app, false);
+    ok(&app, &builder(), "write_site_file", json!({ "path": "other.html", "content": "<!doctype html><html><body><h2>别的页</h2></body></html>", "note": "n" }));
+    // A part the page pulls in by a name it works out: only the render knows it is there.
+    ok(&app, &builder(), "write_site_file", json!({ "path": "pulled.html", "content": "{% set part = 'part' ~ '.html' %}<!doctype html><html><body>{% include part %}</body></html>", "note": "n" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "part.html", "content": "<p>拉进来的</p>", "note": "n" }));
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    let (one, path) = written(&app, &s, "第一条", "第一段").await;
+    let (two, _) = written(&app, &s, "第二条", "第二段").await;
+    let base = preview_base(&app, &s.0).await;
+    let item = drawn(&app, &s, &format!("{base}{path}")).await;
+    let (a, ss) = (&app, &s);
+    let style = |src: &'static str, load: String| async move { post_form(a, "/admin/canvas/style", Some(ss), &[("src", src), ("prop", "color"), ("value", "#123456"), ("drawn", &load)]).await };
+    let (status, _, body) = style("news/_item.html#5", item.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = style("other.html#3", item.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "another page's file: {body}");
+    let (status, _, body) = style("news/_item.html#5", String::new()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "from no load: {body}");
+    let typed = |field: String, load: String| async move { post_form(a, "/admin/canvas/text", Some(ss), &[("src", "news/_item.html#5"), ("field", &field), ("text", "改过"), ("drawn", &load)]).await };
+    let (status, _, body) = typed(format!("{two}:title"), item.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a record the page did not print: {body}");
+    assert_eq!(data(&app, two)["title"], "第二条");
+    // The other page drawn after: each load answers for itself.
+    let other = drawn(&app, &s, &format!("{base}/other")).await;
+    let (status, _, body) = style("other.html#3", other.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = style("other.html#3", item.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "still not the item's page: {body}");
+    let (status, _, body) = typed(format!("{one}:title"), other).await;
+    assert_eq!(status, StatusCode::CONFLICT, "the other page printed no record: {body}");
+    let (status, _, body) = typed(format!("{one}:title"), item).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(data(&app, one)["title"], "改过");
+    let pulled = drawn(&app, &s, &format!("{base}/pulled")).await;
+    let (status, _, body) = style("part.html#1", pulled).await;
+    assert_eq!(status, StatusCode::OK, "a part pulled in by a worked-out name: {body}");
+    let fresh = admin_session(&app, "builder").await;
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&fresh), &[("src", "other.html#3"), ("prop", "color"), ("value", "#123456")]).await;
+    assert_eq!(status, StatusCode::OK, "no page drawn, nothing to check against: {body}");
+}
+
 #[tokio::test]
 async fn a_record_made_from_the_preview_is_written_on_its_own_page() {
     let app = app();

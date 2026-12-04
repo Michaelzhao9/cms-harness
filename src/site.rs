@@ -1354,6 +1354,8 @@ pub struct Rendered {
     pub page_changes: Vec<usize>,
     /// What the page read (see `cache`).
     pub deps: std::collections::BTreeSet<String>,
+    /// In a preview: the record fields it printed (`<record>:<field>`, as `data-hc-field` names them), each once.
+    pub fields: Vec<String>,
 }
 
 /// Renders the template at `page` (a site file, or a built-in `_hc/` template) with `ctx` plus the site
@@ -1380,7 +1382,7 @@ pub fn render(conn: &Connection, uploads: &std::path::Path, mode: Mode, page: &s
         let html = crate::canvas::annotate(page, &src, &doc, preview, mark.as_ref().map(|(n, live)| (*n, live)));
         // What the tag reader cannot see into is marked for the preview to say so (no template is ever this page).
         let html = if preview { crate::canvas::mark_hidden(&html) } else { html };
-        return Ok(Rendered { html, page_changes, deps: [format!("f:{page}")].into() });
+        return Ok(Rendered { html, page_changes, deps: [format!("f:{page}")].into(), fields: vec![] });
     }
     let member = Some(ctx["member"].clone()).filter(Value::is_object);
     let viewer = crate::access::Viewer::of(member.as_ref());
@@ -1405,13 +1407,13 @@ pub fn render(conn: &Connection, uploads: &std::path::Path, mode: Mode, page: &s
         server.deps.insert(QUERY.into());
     }
     if mode == Mode::Live {
-        return Ok(Rendered { html, page_changes: vec![], deps: server.deps });
+        return Ok(Rendered { html, page_changes: vec![], deps: server.deps, fields: vec![] });
     }
-    let (html, regions) = finish(&html);
+    let (html, regions, fields) = finish(&html);
     let mut page_changes: Vec<usize> = server.files_changed.into_iter().filter(|n| !regions.contains(n)).collect();
     page_changes.sort();
     page_changes.dedup();
-    Ok(Rendered { html, page_changes, deps: server.deps })
+    Ok(Rendered { html, page_changes, deps: server.deps, fields })
 }
 
 /// Removes every marker from text where no element may go.
@@ -1443,10 +1445,11 @@ fn find_ci(s: &str, needle: &str) -> Option<usize> {
 /// Turns a preview render's markers into elements where they may stand: in body text, a changed value becomes
 /// `<span data-hc-change="N">` and a changed fragment `<hc-region …>`. Inside a tag, a comment, a raw-text
 /// element (`script`, `style`, `title`, `textarea`) or `<head>`, and around whole documents, the markers are
-/// dropped. Returns the page and the marks shown as regions.
-fn finish(html: &str) -> (String, Vec<usize>) {
+/// dropped. Returns the page, the marks shown as regions, and the record fields whose values it printed, each once.
+fn finish(html: &str) -> (String, Vec<usize>, Vec<String>) {
     let mut out = String::with_capacity(html.len() + 256);
     let mut regions = vec![];
+    let mut fields: Vec<String> = vec![];
     let (mut values, mut fences): (Vec<bool>, Vec<bool>) = (vec![], vec![]);
     let mut in_head = false;
     // Where the start tag written last ends, while nothing but blank space came after it: a value printed there
@@ -1461,6 +1464,10 @@ fn finish(html: &str) -> (String, Vec<usize>) {
                 let Some(mid) = rest.find(VAL_MID) else { i += c.len_utf8(); continue };
                 let head = &rest[c.len_utf8()..mid];
                 let (n, field) = head.split_once(';').unwrap_or((head, ""));
+                let of = field.split(';').next().unwrap_or_default();
+                if !of.is_empty() {
+                    fields.push(of.to_string());
+                }
                 let show = !in_head && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
                 // A record's text that is all its element holds (the element closes right after it): the element
                 // itself says which record and field it shows, so a person can type there, and carries the change
@@ -1596,13 +1603,21 @@ fn finish(html: &str) -> (String, Vec<usize>) {
             }
         }
     }
-    (out, regions)
+    fields.sort();
+    fields.dedup();
+    (out, regions, fields)
 }
 
 /// On a preview's answer that `pages` put the preview's script into (`preview_at`): only there is the script told a
-/// value good once (`web::site::with_once`), never because of what a body says.
-#[derive(Clone, Copy)]
-pub struct PreviewScript;
+/// value good once (`web::site::with_once`), never because of what a body says. It carries what that render put out,
+/// the only places the canvas may write from that page (`web::canvas::on_drawn`).
+#[derive(Clone)]
+pub struct PreviewScript {
+    /// The site files it read (`Rendered::deps`): every file whose elements it marked.
+    pub files: Vec<String>,
+    /// The record fields it printed (`Rendered::fields`).
+    pub fields: Vec<String>,
+}
 
 /// Where the preview's own tags go into a page: right after its doctype, else at its very start (after a byte-order
 /// mark and spaces). Before anything else of the page, so no script of the page runs before them and no comment or

@@ -488,6 +488,8 @@ pub struct Once {
     pub token: String,
     pub path: String,
     pub file: String,
+    /// What that page's render put out (`site::PreviewScript`).
+    pub drawn: site::PreviewScript,
     at: std::time::Instant,
 }
 
@@ -504,9 +506,7 @@ const ONCE_EACH: usize = 20;
 fn with_once(resp: Response, token: &str, shown: &str) -> Response {
     use futures_util::FutureExt;
     const OPEN: &str = "<script src=\"/_hc/preview.js\" data-hc-once=\"";
-    if resp.extensions().get::<site::PreviewScript>().is_none() {
-        return resp;
-    }
+    let Some(drawn) = resp.extensions().get::<site::PreviewScript>().cloned() else { return resp };
     let (mut parts, body) = resp.into_parts();
     let bytes = axum::body::to_bytes(body, usize::MAX).now_or_never().and_then(Result::ok).unwrap_or_default();
     let Ok(mut html) = String::from_utf8(bytes.to_vec()) else { return Response::from_parts(parts, axum::body::Body::from(bytes)) };
@@ -516,13 +516,13 @@ fn with_once(resp: Response, token: &str, shown: &str) -> Response {
     };
     let file = tag.split_once(" data-hc-file=\"").and_then(|(_, v)| v.split_once('"')).map_or("", |(v, _)| v);
     let file = file.replace("&quot;", "\"").replace("&lt;", "<").replace("&amp;", "&");
-    let once = issue_once(token, shown, &file);
+    let once = issue_once(token, shown, &file, drawn);
     html.insert_str(at + OPEN.len(), &once);
     parts.headers.remove(header::CONTENT_LENGTH);
     Response::from_parts(parts, axum::body::Body::from(html))
 }
 
-fn issue_once(token: &str, path: &str, file: &str) -> String {
+fn issue_once(token: &str, path: &str, file: &str, drawn: site::PreviewScript) -> String {
     use rand::{rngs::OsRng, RngCore};
     let mut bytes = [0u8; 16];
     OsRng.fill_bytes(&mut bytes);
@@ -534,7 +534,7 @@ fn issue_once(token: &str, path: &str, file: &str) -> String {
     for (_, k) in mine.iter().take((mine.len() + 1).saturating_sub(ONCE_EACH)) {
         all.remove(k);
     }
-    all.insert(once.clone(), Once { token: token.to_string(), path: path.to_string(), file: file.to_string(), at: std::time::Instant::now() });
+    all.insert(once.clone(), Once { token: token.to_string(), path: path.to_string(), file: file.to_string(), drawn, at: std::time::Instant::now() });
     once
 }
 
