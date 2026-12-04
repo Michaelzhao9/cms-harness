@@ -1,8 +1,9 @@
 // The preview script against a page script that changes the built-ins it shares with it, in a real browser.
 // Node 22, no packages; Chrome or Chromium (CHROME=/path/to/chrome if it is not in the usual place).
 //
-//   node tests/fixtures/preview/hostile.mjs            runs the check in headless Chrome; exit 0 passed, 1 failed,
-//                                                      2 no Chrome on this machine
+//   node tests/fixtures/preview/hostile.mjs            runs the check in headless Chrome; exit 0 passed (its last
+//                                                      line: "RAN in Chrome <version>"), 1 failed, 2 no Chrome
+//                                                      on this machine
 //   SERVE=1 node tests/fixtures/preview/hostile.mjs    only serves the pages and prints the address (for another engine:
 //                                                      open it, press the words "Words", then the right arrow, and read
 //                                                      window.report() of the outer page; window.faults() names what failed)
@@ -270,7 +271,10 @@ const outer = async (expression) => JSON.parse((await cdp('Runtime.evaluate', { 
 const mouse = (type, x, y) => cdp('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
 
 let faults = [];
+let version = '';
 try {
+  step = 'asking Chrome its version';
+  version = (await cdp('Browser.getVersion')).product.split('/').pop();
   step = 'loading the page';
   await cdp('Page.enable');
   await cdp('Page.navigate', { url: `${base}/` });
@@ -303,4 +307,4 @@ try {
   cleanup();
 }
 if (faults.length) { console.log('FAILED\n' + faults.map((f) => '- ' + f).join('\n')); process.exit(1); }
-console.log('passed');
+console.log(`RAN in Chrome ${version}`);

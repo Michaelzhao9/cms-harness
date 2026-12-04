@@ -109,21 +109,28 @@ fn preview_js_hands_a_page_script_nothing_of_its_own() {
     assert!(broken.is_empty(), "{} lines of {path} break its rules:\n{}", broken.len(), broken.join("\n"));
 }
 
+/// One line of how the browser check went, for a gate to find: "RAN in Chrome <version>: <test>" or
+/// "SKIPPED: <test>: <why>". Written past the test harness's capture, so it shows in a run that passed too.
+fn tell(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 /// The same script against a page script that replaces what it can, in headless Chrome: see the fixture's head.
 #[test]
 fn a_hostile_page_script_gets_nothing_and_forges_nothing_in_a_browser() {
+    const TEST: &str = "a_hostile_page_script_gets_nothing_and_forges_nothing_in_a_browser";
     let node = std::process::Command::new("node").arg("--version").output().ok().filter(|o| o.status.success());
     let major: u32 = node.and_then(|o| String::from_utf8_lossy(&o.stdout).trim().trim_start_matches('v').split('.').next()?.parse().ok()).unwrap_or(0);
     if major < 22 {
-        eprintln!("SKIPPED a_hostile_page_script_gets_nothing_and_forges_nothing_in_a_browser: no `node` 22 or later on this machine.");
-        return;
+        return tell(&format!("SKIPPED: {TEST}: no `node` 22 or later on this machine."));
     }
     let run = std::process::Command::new("node").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/preview/hostile.mjs")).output().unwrap();
     let said = format!("{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
     if run.status.code() == Some(2) {
-        eprintln!("SKIPPED a_hostile_page_script_gets_nothing_and_forges_nothing_in_a_browser: no Chrome on this machine ({}).", said.trim());
-        return;
+        return tell(&format!("SKIPPED: {TEST}: no Chrome on this machine ({}).", said.trim()));
     }
     assert!(run.status.success(), "{said}");
-    eprintln!("{said}");
+    let ran = said.lines().find(|l| l.starts_with("RAN in Chrome ")).unwrap_or_else(|| panic!("the run said no version:\n{said}"));
+    tell(&format!("{ran}: {TEST}"));
 }

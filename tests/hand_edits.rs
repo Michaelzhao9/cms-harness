@@ -79,6 +79,39 @@ async fn setting_a_value_back_takes_the_entry_away_again() {
 }
 
 #[tokio::test]
+async fn each_gesture_is_a_change_of_its_own_and_taking_one_back_says_what_it_was() {
+    let (app, s, base) = setup().await;
+    let style = |prop: &'static str, value: &'static str, action: &'static str| {
+        [("src", "index.html#1"), ("tag", "h1"), ("prop", prop), ("value", value), ("action", action)]
+    };
+    // A drag: its width and place are one gesture, one change.
+    let out = post(&app, &s, "/admin/canvas/style", &style("width", "200px", "g1")).await;
+    assert_eq!(out["hand"], 1);
+    let out = post(&app, &s, "/admin/canvas/style", &style("translate", "10px 0px", "g1")).await;
+    assert_eq!(out["hand"], 1);
+    // The next gesture on the same element, a second later, is a change of its own.
+    let out = post(&app, &s, "/admin/canvas/style", &style("color", "#ff0000", "g2")).await;
+    assert_eq!(out["hand"], 2);
+    // Set back by a gesture of its own, the colour is a third change, not the second one gone.
+    let out = post(&app, &s, "/admin/canvas/style", &style("color", "", "g3")).await;
+    assert_eq!(out["hand"], 3);
+
+    let ids = undo_ids(&list(&app, &s).await);
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    // Taken back newest first, each says what it was; the gesture before is still there.
+    for id in &ids[..2] {
+        let out = post(&app, &s, &format!("/admin/hand/{id}/undo"), &[]).await;
+        assert!(out["said"].as_str().is_some_and(|t| t.contains("改了样式") && t.contains("春季新品")), "{out}");
+    }
+    let (_, _, preview) = get_with(&app, &format!("{base}/"), Some(&s.0)).await;
+    assert!(preview.contains("200px") && !preview.contains("#ff0000"), "{preview}");
+    let out = post(&app, &s, &format!("/admin/hand/{}/redo", ids[1]), &[]).await;
+    assert!(out["said"].as_str().is_some_and(|t| t.contains("改了样式")), "{out}");
+    let (_, _, preview) = get_with(&app, &format!("{base}/"), Some(&s.0)).await;
+    assert!(preview.contains("#ff0000"), "{preview}");
+}
+
+#[tokio::test]
 async fn text_removal_and_order_are_taken_back_one_by_one_or_together() {
     let (app, s, _) = setup().await;
     post(&app, &s, "/admin/canvas/text", &[("src", "index.html#1"), ("tag", "h1"), ("text", "夏季新品")]).await;

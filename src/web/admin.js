@@ -947,6 +947,7 @@ function toast(title, text, failed, withChanges, link = null) {
   t.append(top, p, acts);
   box.append(t);
   setTimeout(() => dismiss(t), 12000);
+  return t;
 }
 
 if (running) listen();
@@ -1104,8 +1105,9 @@ function updateNavigator() {
 /** A change shown from its card or from the line: {id, state: 'undo' | 'redo' | 'published'}. */
 let focused = null;
 
-/** Takes a change back (`redo`: does it again). Resolves to false when the admin says no to what goes with it;
- * throws with the server's words when it cannot be done. */
+/** Takes a change back (`redo`: does it again). Resolves to what the server said (`said`: the change, in the
+ * admin's words), or to false when the admin says no to what goes with it; throws with the server's words when it
+ * cannot be done. */
 async function takeBack(id, redo) {
   const url = `/admin/hand/${id}/${redo ? 'redo' : 'undo'}`;
   let out = await canvasSave(url, { along: 0 });
@@ -1118,10 +1120,7 @@ async function takeBack(id, redo) {
     out = await canvasSave(url, { along: out.ask });
     if (out.ask) return false;
   }
-  // The pen's own undo steps were about the drafts as they were.
-  done.length = 0;
-  undone.length = 0;
-  return true;
+  return out;
 }
 
 function cannotTakeBack(err, redo) {
@@ -1180,6 +1179,9 @@ try {
 } catch (_) {}
 let walking = false; // the preview is going where the line took it: no new step
 let walkingTo = null; // the element of the change walked over, to select once its page is there
+let arrived = null; // ends the wait for the page the line went to
+/** Shows whether there is a change to undo or redo (set by the pen, which owns the buttons). */
+let refreshUndo = () => {};
 if (frame) setHistory(canBack(), line.at < line.steps.length - 1);
 
 /** Whether back goes anywhere: over a change (it is taken back), or to the page before. A change can be the
@@ -1193,6 +1195,14 @@ function keepLine() {
     sessionStorage.setItem(LINE, JSON.stringify(line));
   } catch (_) {}
   setHistory(canBack(), line.at < line.steps.length - 1);
+  refreshUndo();
+}
+
+/** The change Cmd+Z (`by` -1) or Cmd+Shift+Z (1) walks over: the nearest one behind the line's place or ahead of
+ * it, the pages between passed over; -1 when there is none. */
+function changeFrom(by) {
+  for (let i = by < 0 ? line.at : line.at + 1; i >= 0 && i < line.steps.length; i += by) if (line.steps[i]?.id) return i;
+  return -1;
 }
 
 /** A new step. What was ahead (steps walked back over) is let go, as in a browser's history. */
@@ -1217,31 +1227,48 @@ function pageAt(i) {
   return null;
 }
 
-let walkBusy = false;
-async function walk(by) {
-  const step = line.steps[by < 0 ? line.at : line.at + 1];
-  if (walkBusy || !step || (by < 0 && !canBack())) return;
-  walkBusy = true;
-  try {
-    if (step.id) {
-      try {
-        if (!(await takeBack(step.id, by > 0))) return;
-      } catch (err) {
-        cannotTakeBack(err, by > 0);
-      }
+// Presses wait their turn, none is dropped: each walks on once the one before has shown its page.
+let walks = Promise.resolve();
+let walkToast = null;
+/** Back (`by` -1) or forward (1) one step of the line; `change`: to the nearest change, the pages between passed
+ * over (Cmd+Z, Cmd+Shift+Z and the pen's buttons). */
+function walk(by, change = false) {
+  walks = walks.then(() => walkOnce(by, change)).catch(() => {});
+  return walks;
+}
+
+async function walkOnce(by, change) {
+  const i = change ? changeFrom(by) : by < 0 ? line.at : line.at + 1;
+  const step = line.steps[i];
+  if (!step || (!change && by < 0 && !canBack())) return;
+  let out = null;
+  if (step.id) {
+    try {
+      out = await takeBack(step.id, by > 0);
+      if (!out) return;
+    } catch (err) {
+      cannotTakeBack(err, by > 0);
     }
-    line.at += by;
-    keepLine();
-    focused = step.id ? { id: step.id, state: by < 0 ? 'redo' : 'undo' } : null;
-    updateNavigator();
-    const to = step.id || by > 0 ? step.page : pageAt(line.at);
-    if (to && frame) {
-      walking = true;
-      walkingTo = step.src || null;
-      navTo(to);
-    }
-  } finally {
-    walkBusy = false;
+  }
+  line.at = by < 0 ? i - 1 : i;
+  keepLine();
+  focused = step.id ? { id: step.id, state: by < 0 ? 'redo' : 'undo' } : null;
+  updateNavigator();
+  // What it was, said (one at a time: the newest stands for a run of presses); the element it was on is selected
+  // too, where it is still there to be.
+  if (walkToast) dismiss(walkToast);
+  if (out?.said) walkToast = toast(by < 0 ? tr('撤销了', 'Undone') : tr('重做了', 'Redone'), out.said);
+  const to = step.id || by > 0 ? step.page : pageAt(line.at);
+  if (to && frame) {
+    walking = true;
+    walkingTo = step.src || null;
+    const there = new Promise((r) => {
+      arrived = r;
+      setTimeout(r, 5000);
+    });
+    // A change is shown on its page loaded again: at the same address with a `#…`, a browser would only scroll.
+    navTo(step.id ? to.split('#')[0] : to);
+    await there;
   }
 }
 
@@ -1281,9 +1308,13 @@ function setPage(path) {
 onFrame((m) => {
   if (m.type === 'hc:navigated') {
     setPage(m.path);
+    arrived?.();
+    arrived = null;
   } else if (m.type === 'hc:ready') {
     setPage(m.path);
     lit();
+    arrived?.();
+    arrived = null;
     // Loaded again by this page, the same page goes back where it was scrolled to; any other starts at its top.
     if (keepAt != null && String(m.path).split('#')[0] === keepAt) post({ type: 'hc:scroll-back' });
     keepAt = null;
@@ -1360,6 +1391,7 @@ if (pickBtn) {
 
 const cbar = $('[data-cbar]');
 let csel = null; // {src, tag, text, rect, style}
+let lastSel = null; // the one selected before: a gesture made on it may still be on its way
 
 // Typing into a text of the page is everyone's who may write content; the bar below, with styles and layout, is
 // a builder's. So what was typed is saved here, whether or not there is a bar.
@@ -1457,12 +1489,14 @@ function canvasTier() {
 }
 
 /** Posts an edit; the server's words when it is refused (with the `status`). A change it made goes on the line. */
+// The edits after which the element is where it was: undone or done again, it is selected to show what it was.
+const STAYS = /\/canvas\/(style|text|reset|link|alt)$/;
 async function canvasSave(url, fields) {
   const res = await fetch(url, { method: 'POST', body: form(fields), headers: { 'x-hc-fetch': '1' }, credentials: 'same-origin' });
-  return saved(res);
+  return saved(res, STAYS.test(url) ? fields.src : null);
 }
 
-async function saved(res) {
+async function saved(res, at = null) {
   if (!res.ok) {
     const err = new Error((await res.text()) || tr(`出错了（${res.status}）`, `Something went wrong (${res.status})`));
     err.status = res.status;
@@ -1471,7 +1505,7 @@ async function saved(res) {
   const out = await res.json();
   setPending(out.pending);
   setHand(out.hand);
-  if (out.entry) noteChange(out.entry, { src: csel?.src });
+  if (out.entry) noteChange(out.entry, { src: at });
   return out;
 }
 
@@ -1490,65 +1524,42 @@ let onlyThisPage = false;
 const sharedDrawn = () => !!csel?.drawn && csel.pages > 1;
 const pageAddress = () => (page.path || '/').split(/[?#]/)[0];
 
-/** Shows one property in the preview at once and saves it as a draft; returns what it was (for undo). */
-async function canvasPut(src, tag, tier, prop, value, scope) {
+/** Shows one property in the preview at once and saves it as a draft, as a step of `action` (one gesture's
+ * properties are one change on the line, undone together). */
+async function canvasPut(src, tag, tier, prop, value, scope, text = '', action = '') {
   post({ type: 'hc:style', src, prop, value });
   // The stylesheet gives a border width its solid style; the preview needs it too until it reloads.
   if (prop === 'border-width') post({ type: 'hc:style', src, prop: 'border-style', value: value ? 'solid' : '' });
   // The tag name lets the server refuse when another element now sits at this position.
   // A drawn element is called by its words on the list of hand edits.
-  const out = await canvasSave('/admin/canvas/style', { src, tag, tier, prop, value, page: scope || '', text: csel?.src === src ? csel.text.slice(0, 60) : '' });
+  const out = await canvasSave('/admin/canvas/style', { src, tag, tier, prop, value, page: scope || '', text: text.slice(0, 60), action });
   // A look a publish wrote into the page's file was taken out of the file: the preview shows the file again.
   if (out.reload) reloadFrames();
-  return out.old ?? '';
 }
 
-// Undo and redo: each step is a list of {src, tag, tier, prop, old, value, scope}. Positions are only good
-// until the page's files change, so both lists are cleared whenever the preview loads again.
-const undone = [];
-const done = [];
-/** Shows whether there is anything to undo or redo (set by the pen, which owns the buttons). */
-let refreshUndo = () => {};
-
-/** Applies a step's edits to the selected element, saving each; on success it can be undone. */
+let actions = 0;
+/** Applies one gesture's edits to the element `src`, saving each as one change. The element is taken as it was
+ * when the gesture was made: a selection that moved on meanwhile (a nudge saved as another element is clicked) loses
+ * nothing. */
 async function canvasStep(src, edits) {
+  const sel = csel?.src === src ? csel : lastSel?.src === src ? lastSel : null;
+  if (!sel) return;
+  const action = `${Date.now().toString(36)}.${++actions}`;
   // Whether a drawn element is in a template other pages share is known once the server has said so.
-  if (csel?.drawn && csel.src === src) await csel.info;
-  if (!csel || csel.src !== src) return;
+  if (sel.drawn) await sel.info;
   handEdited = true;
-  const step = [];
-  const scope = onlyThisPage || sharedDrawn() ? pageAddress() : '';
-  const tag = csel.tag;
+  const scope = onlyThisPage || (sel.drawn && sel.pages > 1) ? pageAddress() : '';
   try {
-    for (const { tier, prop, value } of edits) step.push({ src, tag, tier, prop, value, scope, old: await canvasPut(src, tag, tier, prop, value, scope) });
+    for (const { tier, prop, value } of edits) await canvasPut(src, sel.tag, tier, prop, value, scope, sel.text || '', action);
   } catch (err) {
     toast(tr('没存上', 'Not saved'), err.message, true);
   }
-  if (step.length) {
-    done.push(step);
-    undone.length = 0;
-  }
-  refreshUndo();
   // What it looks like now, for the panel that shows it.
-  post({ type: 'hc:measure' });
+  if (csel?.src === src) post({ type: 'hc:measure' });
 }
 
 async function canvasSet(prop, value) {
   if (csel) await canvasStep(csel.src, [{ tier: canvasTier(), prop, value }]);
-}
-
-async function canvasUndo(redo) {
-  const step = (redo ? undone : done).pop();
-  if (!step) return;
-  handEdited = true;
-  try {
-    for (const e of redo ? step : [...step].reverse()) await canvasPut(e.src, e.tag, e.tier, e.prop, redo ? e.value : e.old, e.scope);
-    (redo ? done : undone).push(step);
-  } catch (err) {
-    toast(tr('没撤销成', 'Could not undo'), err.message, true);
-  }
-  refreshUndo();
-  post({ type: 'hc:measure' });
 }
 
 /** Uploads an image for the canvas: added at `src` (`mode` add) or put into the `<img>` at `src` (replace). */
@@ -1562,7 +1573,7 @@ async function canvasImage(src, mode, file, tag = '', field = '') {
   // A picture sent now, or one the library has already ({url}).
   if (file instanceof Blob) body.set('file', file);
   else body.set('url', file.url);
-  return saved(await fetch('/admin/canvas/image', { method: 'POST', body, headers: { 'x-hc-fetch': '1' }, credentials: 'same-origin' }));
+  return saved(await fetch('/admin/canvas/image', { method: 'POST', body, headers: { 'x-hc-fetch': '1' }, credentials: 'same-origin' }), mode === 'replace' ? src : null);
 }
 
 const ELEMENT_FAILED = {
@@ -1812,15 +1823,30 @@ async function canvasInfo() {
 
 function closeBar() {
   canvasAsking(false);
+  if (csel) lastSel = csel;
   csel = null;
   if (cbar) cbar.hidden = true;
   closeCtx();
   fillInsp();
 }
 
+// The keyboard goes where the person works: once something is selected, and after a press on a button of the bar
+// or the panel, its keys are the canvas's (a field keeps them; a button reached with the keyboard keeps its place).
+function toCanvas() {
+  if (!document.activeElement?.closest?.('input, textarea, select, [contenteditable], dialog')) frame?.focus();
+}
+/** A press with the pointer on a button of `box` gives the keyboard back to the canvas. */
+function keysBack(box) {
+  box.addEventListener('click', (e) => {
+    if (e.detail > 0 && e.target.closest?.('button')) setTimeout(toCanvas);
+  });
+}
+
 if (cbar && frame) {
+  keysBack(cbar);
   onFrame((m) => {
     if (m.type === 'hc:select' && typeof m.src === 'string') {
+      toCanvas();
       const same = csel?.src === m.src;
       // The same drawn element, only meant as its kind now or alone: what was chosen for it stays.
       const rescoped = !!csel?.drawn?.el && csel.drawn.el === String(m.drawn?.el || '');
@@ -1867,9 +1893,6 @@ if (cbar && frame) {
         copied = keepCopied;
         keepCopied = null;
         handEdited = false;
-        done.length = 0;
-        undone.length = 0;
-        refreshUndo();
       }
     } else if (m.type === 'hc:move' && typeof m.src === 'string') {
       // Where things sit is an edit of the width being looked at.
@@ -1880,9 +1903,10 @@ if (cbar && frame) {
       if (m.h != null) edits.push({ tier: width(), prop: 'height', value: `${Number(m.h)}px` });
       edits.push({ tier: width(), prop: 'translate', value: `${Number(m.x) || 0}px ${Number(m.y) || 0}px` });
       canvasStep(m.src, edits);
+    } else if (m.type === 'hc:key' && (m.key === 'undo' || m.key === 'redo')) {
+      walk(m.key === 'redo' ? 1 : -1, true);
     } else if (m.type === 'hc:key' && csel) {
-      if (m.key === 'undo' || m.key === 'redo') canvasUndo(m.key === 'redo');
-      else if (m.key === 'delete') canvasElement('remove');
+      if (m.key === 'delete') canvasElement('remove');
       else if (m.key === 'duplicate') canvasElement('duplicate');
       else if (m.key === 'forward' || m.key === 'backward') canvasLayer(m.key === 'forward' ? 1 : -1);
       // Copied, it can be pasted until the page's elements move; pasted, a copy of it is made beside it.
@@ -2022,15 +2046,23 @@ if (cbar && frame) {
     e.stopPropagation();
     canvasAsking(false);
   });
+  // The canvas's keys, pressed with the keyboard in the admin (a press on the bar leaves it there): they act on the
+  // canvas, as pressed in it. Enter, Space and Tab stay the admin's, for its buttons.
+  const CANVAS_KEY = /^(Arrow(Up|Down|Left|Right)|Delete|Backspace)$/;
+  const CANVAS_MOD = /^[dDcC[\]]$/;
   document.addEventListener('keydown', (e) => {
-    const typing = e.target.closest?.('input, textarea, [contenteditable]');
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && !typing && (done.length || undone.length)) {
+    const typing = e.target.closest?.('input, textarea, select, [contenteditable], dialog');
+    const mod = e.metaKey || e.ctrlKey;
+    if (typing || e.defaultPrevented) return;
+    if (mod && e.key.toLowerCase() === 'z') {
       e.preventDefault();
-      canvasUndo(e.shiftKey);
-    }
-    if (e.key === 'Escape' && csel && !typing) {
+      walk(e.shiftKey ? 1 : -1, true);
+    } else if (e.key === 'Escape' && csel) {
       post({ type: 'hc:deselect' });
       closeBar();
+    } else if (csel && (mod ? CANVAS_MOD.test(e.key) && !String(getSelection()).trim() : CANVAS_KEY.test(e.key))) {
+      e.preventDefault();
+      post({ type: 'hc:keydown', key: e.key, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey, ctrl: e.ctrlKey });
     }
   });
 }
@@ -2252,6 +2284,7 @@ function canvasAsk() {
 }
 
 if (insp && cbar && frame) {
+  keysBack(insp);
   if (inspOn) {
     insp.hidden = false;
     stage.classList.add('insp-open');
@@ -2962,8 +2995,8 @@ if (pen && frame) {
     if (armed) open(false);
   };
   refreshUndo = () => {
-    $('[data-undo]', pen).disabled = !done.length;
-    $('[data-redo]', pen).disabled = !undone.length;
+    $('[data-undo]', pen).disabled = changeFrom(-1) < 0;
+    $('[data-redo]', pen).disabled = changeFrom(1) < 0;
   };
   toggle.addEventListener('click', () => {
     if (armed) return arm(null);
@@ -2995,8 +3028,8 @@ if (pen && frame) {
     embed.close();
     arm('embed', { markup });
   });
-  $('[data-undo]', pen).addEventListener('click', () => canvasUndo(false));
-  $('[data-redo]', pen).addEventListener('click', () => canvasUndo(true));
+  $('[data-undo]', pen).addEventListener('click', () => walk(-1, true));
+  $('[data-redo]', pen).addEventListener('click', () => walk(1, true));
   onFrame((m) => {
     // Only the tool chosen here adds anything: a page script cannot add elements on its own.
     if (m.type === 'hc:add' && m.refused === 'drawn' && armed) {

@@ -52,6 +52,11 @@ pub struct StyleForm {
     /// The words of an element the page's script draws, to say which it was in the list of hand edits.
     #[serde(default)]
     text: String,
+    /// What the person did that this is a step of (a drag's width, height and place; a preset's five properties):
+    /// the steps of one action are one entry, taken back together, and the next action is an entry of its own.
+    /// Empty: a step joins the entry of the same element written in the last `ONE_ACTION` seconds.
+    #[serde(default)]
+    action: String,
 }
 
 fn all() -> String {
@@ -328,10 +333,10 @@ fn trade_canvas(conn: &Connection, user: &AdminUser, path: &str, [at, a, b]: [us
 // ponytail: an undo from the keyboard that comes later than `ONE_ACTION` after the edit is written down as a
 // change of its own, not taken out of the entry it undoes. Match it to that entry if people trip over it.
 #[allow(clippy::too_many_arguments)]
-fn put_styles(conn: &Connection, user: &AdminUser, at: Sheet, old: &Value, new: &Value, key: &str, label: &Value, fp: &str) -> Result<Option<i64>, Out> {
+fn put_styles(conn: &Connection, user: &AdminUser, at: Sheet, old: &Value, new: &Value, key: &str, label: &Value, fp: &str, action: &str) -> Result<Option<i64>, Out> {
     let Sheet::Record(id) = at else {
         save_canvas(conn, user, new)?;
-        return note_styles(conn, user, old, new, key, label, fp);
+        return note_styles(conn, user, old, new, key, label, fp, action);
     };
     let (was, now) = (styles_of(old, key), styles_of(new, key));
     let steps: Vec<Value> = was
@@ -346,11 +351,14 @@ fn put_styles(conn: &Connection, user: &AdminUser, at: Sheet, old: &Value, new: 
         return Ok(None);
     }
     let actor = user.actor();
-    let fresh = hand::latest(conn, &actor, ONE_ACTION).map_err(internal)?.filter(|e| e.what["kind"] == "style" && e.what["src"] == key && e.what["rec"] == id);
+    let fresh = hand::latest(conn, &actor, ONE_ACTION).map_err(internal)?.filter(|e| e.what["kind"] == "style" && e.what["src"] == key && e.what["rec"] == id && same_action(e, action));
     let before = hand::before(conn, &[Target::Record(id)]).map_err(internal)?;
     save_page(conn, user, id, new)?;
     let Some(mut entry) = fresh else {
-        let what = json!({ "kind": "style", "src": key, "el": label, "fp": fp, "rec": id, "changes": steps });
+        let mut what = json!({ "kind": "style", "src": key, "el": label, "fp": fp, "rec": id, "changes": steps });
+        if !action.is_empty() {
+            what["action"] = json!(action);
+        }
         return hand::record(conn, &actor, before, &what).map_err(internal);
     };
     if let Some(list) = entry.what["changes"].as_array_mut() {
@@ -385,10 +393,18 @@ fn styles_of(doc: &Value, key: &str) -> std::collections::BTreeMap<(Option<Strin
     out
 }
 
-/// Writes down how one element's styles changed between two canvas documents. A step that follows another on the
-/// same element within `ONE_ACTION` joins its entry; a step that sets a value back to what the entry found (an
-/// undo from the keyboard) takes that change out of the entry again. Returns the entry the last step is in.
-fn note_styles(conn: &Connection, user: &AdminUser, old: &Value, new: &Value, key: &str, label: &Value, fp: &str) -> Result<Option<i64>, Out> {
+/// Whether an entry is of the action a step names: any, when the step names none.
+fn same_action(e: &hand::Entry, action: &str) -> bool {
+    action.is_empty() || e.what["action"] == action
+}
+
+/// Writes down how one element's styles changed between two canvas documents. A step of the same action as the
+/// entry of the same element just written joins it (with no action named: one within `ONE_ACTION`), and a step
+/// that sets a value back to what that entry found takes that change out of it again. A step with no action named
+/// also takes back, from the newest entry of the element, a change it sets back. The next action is an entry of its
+/// own, so it is taken back on its own. Returns the entry the last step is in.
+#[allow(clippy::too_many_arguments)]
+fn note_styles(conn: &Connection, user: &AdminUser, old: &Value, new: &Value, key: &str, label: &Value, fp: &str, action: &str) -> Result<Option<i64>, Out> {
     let mut last = None;
     let (was, now) = (styles_of(old, key), styles_of(new, key));
     let mut by_page: std::collections::BTreeMap<Option<String>, Vec<Value>> = Default::default();
@@ -400,11 +416,11 @@ fn note_styles(conn: &Connection, user: &AdminUser, old: &Value, new: &Value, ke
     let actor = user.actor();
     for (page, steps) in by_page {
         let same = |e: &hand::Entry| e.what["kind"] == "style" && e.what["src"] == key && e.what["page"] == json!(page);
-        let fresh = hand::latest(conn, &actor, ONE_ACTION).map_err(internal)?.filter(same);
-        // Whenever it was written, the newest entry is the one an undo from the keyboard takes back.
+        let fresh = hand::latest(conn, &actor, ONE_ACTION).map_err(internal)?.filter(|e| same(e) && same_action(e, action));
         let newest = match &fresh {
             Some(e) => Some(e.clone()),
-            None => hand::latest(conn, &actor, u32::MAX / 2).map_err(internal)?.filter(same),
+            None if action.is_empty() => hand::latest(conn, &actor, u32::MAX / 2).map_err(internal)?.filter(same),
+            None => None,
         };
         let mut left = vec![];
         let mut entry = newest.clone();
@@ -436,7 +452,10 @@ fn note_styles(conn: &Connection, user: &AdminUser, old: &Value, new: &Value, ke
             }
         }
         if !left.is_empty() {
-            let what = json!({ "kind": "style", "src": key, "el": label, "fp": fp, "page": page, "changes": left });
+            let mut what = json!({ "kind": "style", "src": key, "el": label, "fp": fp, "page": page, "changes": left });
+            if !action.is_empty() {
+                what["action"] = json!(action);
+            }
             last = Some(hand::note(conn, &actor, &what, &[canvas_target()]).map_err(internal)?);
         }
     }
@@ -529,7 +548,7 @@ pub async fn style(app: Office, Extension(user): Extension<AdminUser>, Form(f): 
         if let Some(why) = too_much(&old, &doc, &k) {
             return Err(bad(why));
         }
-        let entry = put_styles(&conn, &user, at, &old, &doc, &k, &label, &fp)?;
+        let entry = put_styles(&conn, &user, at, &old, &doc, &k, &label, &fp, &f.action)?;
         done(&conn, json!({ "old": was, "entry": entry }))
     })
     .await
@@ -1318,7 +1337,7 @@ pub async fn reset(app: Office, Extension(user): Extension<AdminUser>, Form(f): 
             let old = at.doc(&conn);
             let doc = canvas::reset_tier(&old, &k, &f.tier);
             if styles_of(&doc, &k) != styles_of(&old, &k) {
-                entry = put_styles(&conn, &user, at, &old, &doc, &k, &label, &fp)?.or(entry);
+                entry = put_styles(&conn, &user, at, &old, &doc, &k, &label, &fp, "")?.or(entry);
             }
         }
         // What a publish wrote into the file for that width comes out of it too.
@@ -1446,11 +1465,13 @@ fn take_back(app: &Office, user: &AdminUser, id: i64, f: &TakeBackForm, redo: bo
         return Err(Out::Fail(StatusCode::FORBIDDEN, "你的角色不能改这处改动的内容，所以不能撤销或重做它。".into()));
     }
     let others: Vec<&hand::Entry> = involved.iter().filter(|e| e.id != id).collect();
+    let lang = crate::i18n::Lang::of_prefs(&user.prefs);
     if f.along.is_some_and(|agreed| others.len() > agreed) {
-        let lang = crate::i18n::Lang::of_prefs(&user.prefs);
         return done(&conn, json!({ "ask": others.len(), "which": others.iter().map(|e| said(lang, e)).collect::<Vec<_>>() }));
     }
     let said_done = if redo { "redone" } else { "undone" };
+    // What it was, in the admin's words: the admin says so when it is taken back or done again from the keyboard.
+    let what_it_was = said(lang, &entry);
     // A style edit of the site's hand edits is taken back property by property; one in a record's own layout
     // (`rec`) is an edit of the record's draft, put back like any other.
     if entry.what["kind"] == "style" && entry.what["rec"].is_null() {
@@ -1470,7 +1491,7 @@ fn take_back(app: &Office, user: &AdminUser, id: i64, f: &TakeBackForm, redo: bo
         }
         save_canvas(&conn, user, &doc)?;
         hand::set_undone(&conn, id, !redo).map_err(internal)?;
-        return done(&conn, json!({ said_done: 1 }));
+        return done(&conn, json!({ said_done: 1, "said": what_it_was }));
     }
     // The files it rewrites, as they are now: the style edits of their elements follow them.
     let mut files: Vec<String> = involved.iter().flat_map(|e| &e.about).filter_map(|t| t.strip_prefix("file:").map(String::from)).collect();
@@ -1495,7 +1516,7 @@ fn take_back(app: &Office, user: &AdminUser, id: i64, f: &TakeBackForm, redo: bo
             None => follow_canvas(&conn, user, p, old, &now)?,
         }
     }
-    done(&conn, json!({ said_done: moved.len() }))
+    done(&conn, json!({ said_done: moved.len(), "said": what_it_was }))
 }
 
 // ---- a new page ----

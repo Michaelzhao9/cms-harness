@@ -21,6 +21,7 @@
 //                   {type:"hc:open", what:"image", src} (a picture was double-clicked)
 // admin -> preview: {type:"hc:tool", kind, flow} {type:"hc:choose", src} {type:"hc:place", src, x, y, w, h, sx, sy}
 //                   {type:"hc:scope", one} (a drawn element: every one of its kind, or this one alone)
+//                   {type:"hc:keydown", key, shift, alt, meta, ctrl} (a key pressed in the admin that no field there took)
 //                   {type:"hc:check", el, was, text} -> {type:"hc:checked", el, shows} (does a drawn element show its new words?)
 //                   {type:"hc:end"} (the person pressed in the admin: an edit in progress ends)
 // preview -> admin: {type:"hc:bye"} (the page is left)
@@ -246,7 +247,7 @@
   };
   if (up && ONCE) offer();
   // Leaving the page: the admin lets go of this port.
-  on(window, "pagehide", (e) => { if (trusted(e)) send({ type: "hc:bye" }); });
+  on(window, "pagehide", (e) => { if (trusted(e)) { flushNudge(); send({ type: "hc:bye" }); } });
 
   // A project that routes itself reads its own address: it must see the one it will have when live, not the
   // preview's. The server made the page's relative addresses absolute, and requests are kept in the preview below.
@@ -630,6 +631,10 @@
   let press = null;
   let pressHidden = false; // the last press was on an element the server could not read (inHidden): the admin says why
   let nudged = 0, nudgeFrom = null;
+  // A run of arrow presses not saved yet (`nudgeSave`): it goes out at once, for the element it was pressed for,
+  // when the selection changes or the page is left, so no press is lost.
+  let nudgeSave = null;
+  const flushNudge = () => { if (nudgeSave) nudgeSave(); };
   let swallow = false; // the click that ends a long press selects, it does not navigate
   const INTERACTIVE = "a[href], area[href], button, input, select, textarea, label, summary, video, audio, [contenteditable], [onclick], [role=button]";
   // Controls the visitor works with: pressing, dragging or typing in them never edits the page.
@@ -817,6 +822,7 @@
   // for a drawn element that cannot be named, nothing when that anchor is the body.
   function select(el, menu, one) {
     if (!el || !el.dataset) return;
+    flushNudge();
     const subs = el.dataset.hcSrc ? null : subsOf(el);
     if (!el.dataset.hcSrc && !subs) { const a = anchorOf(el); return a && a.dataset.hcSrc ? select(a, menu) : undefined; }
     if (editing && editing !== el) finishEdit(true);
@@ -846,6 +852,7 @@
   }
   // `drop`: the selection went because the page took its element away, not by the person: an edit in it is dropped.
   function deselect(tell, drop) {
+    flushNudge();
     if (editing) finishEdit(!drop);
     clearTimeout(lost);
     lost = 0;
@@ -1356,7 +1363,8 @@
     e.preventDefault();
     select(el, { x: e.clientX, y: e.clientY });
   }, true);
-  onPerson(document, "keydown", (e) => {
+  // A key the person pressed: in the page, or in the admin with no field there to take it (`hc:keydown`).
+  const onKey = (e) => {
     if (!e.isTrusted) return;
     if (tool && e.key === "Escape") { e.preventDefault(); drawing = null; send({ type: "hc:key", key: "escape" }); redraw(); return; }
     if (editing) {
@@ -1365,8 +1373,11 @@
       else if (e.key === "Tab") { e.preventDefault(); finishEdit(true); }
       return;
     }
-    if (picking || !sel || inControl(e.target)) return;
+    if (picking || inControl(e.target)) return;
     const mod = e.metaKey || e.ctrlKey;
+    // Undo and redo walk every change made, with a selection or without one.
+    if (mod && (e.key === "z" || e.key === "Z")) { e.preventDefault(); send({ type: "hc:key", key: e.shiftKey ? "redo" : "undo" }); return; }
+    if (!sel) return;
     if (e.key === "Escape") deselect(true);
     // Shift+Enter goes out to what holds it; Enter goes into a block, or writes in a text.
     else if (e.key === "Enter" && e.shiftKey) { e.preventDefault(); const up = parentOf(sel); if (up) select(up); }
@@ -1382,7 +1393,6 @@
     else if (mod && (e.key === "]" || e.key === "[")) { e.preventDefault(); send({ type: "hc:key", key: e.key === "]" ? "forward" : "backward" }); }
     else if (mod && (e.key === "c" || e.key === "C") && !String(getSelection()).trim()) send({ type: "hc:key", key: "copy" });
     else if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); send({ type: "hc:key", key: "delete" }); }
-    else if (mod && (e.key === "z" || e.key === "Z")) { e.preventDefault(); send({ type: "hc:key", key: e.shiftKey ? "redo" : "undo" }); }
     else if (mod && (e.key === "d" || e.key === "D")) { e.preventDefault(); send({ type: "hc:key", key: "duplicate" }); }
     else if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown") {
       e.preventDefault();
@@ -1395,10 +1405,19 @@
       redraw();
       clearTimeout(nudged);
       nudgeFrom = from;
-      // One save for a run of key presses.
-      nudged = later(() => { nudgeFrom = null; send({ type: "hc:move", src: key, x: nx, y: ny, from }); }, 400);
+      // One save for a run of key presses, sent as the person's own when it goes out early too.
+      const mine = inside > 0;
+      nudgeSave = () => {
+        clearTimeout(nudged);
+        nudgeSave = null;
+        nudgeFrom = null;
+        if (mine) inside++;
+        try { send({ type: "hc:move", src: key, x: nx, y: ny, from }); } finally { if (mine) inside--; }
+      };
+      nudged = setTimeout(flushNudge, 400);
     }
-  }, true);
+  };
+  onPerson(document, "keydown", onKey, true);
   // An edit ends with the person's own key or pointer: Enter, Escape or Tab, a press elsewhere in the page, or one in
   // the admin (`hc:end`). Never by focus leaving it, which a page's script can make happen (`blur()`) as well.
 
@@ -1489,9 +1508,23 @@
     else if (m.type === "hc:back" && hist.i > 0) history.back();
     else if (m.type === "hc:forward" && hist.i < hist.stack.length - 1) history.forward();
     else if (m.type === "hc:style" && typeof m.src === "string" && typeof m.prop === "string") {
-      setProp(m.src, m.prop, m.value ? String(m.value) : "");
+      const v = m.value ? String(m.value) : "";
+      setProp(m.src, m.prop, v);
+      // As the saved rule has it: a width or a height sizes the border box, and no max-width holds it back. The
+      // number typed is the size drawn.
+      if (m.prop === "width" || m.prop === "height") {
+        const el = elOf(m.src);
+        const sized = v !== "" || !!(el && el.style.getPropertyValue(m.prop === "width" ? "height" : "width"));
+        setProp(m.src, "box-sizing", sized ? "border-box" : "");
+        setProp(m.src, "max-width", sized ? "none" : "");
+      }
       redraw();
     } else if (m.type === "hc:deselect") deselect(false);
+    // A key pressed in the admin, where nothing took it (a press on the bar left the keyboard there): it acts here.
+    else if (m.type === "hc:keydown" && typeof m.key === "string") {
+      onKey(assign(create(null), { key: m.key, shiftKey: m.shift === true, altKey: m.alt === true, metaKey: m.meta === true, ctrlKey: m.ctrl === true,
+        target: document.body, isTrusted: true, preventDefault: () => {}, stopPropagation: () => {} }));
+    }
     // The person pressed somewhere in the admin: an edit in progress ends as a press elsewhere ends it.
     else if (m.type === "hc:end") { if (editing) finishEdit(true); }
     // Every drawn element of the selected one's kind, or that one alone: it is selected again under the other key.
