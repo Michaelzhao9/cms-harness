@@ -23,6 +23,9 @@
 // admin -> preview: {type:"hc:tool", kind, flow} {type:"hc:choose", src} {type:"hc:place", src, x, y, w, h, sx, sy}
 //                   {type:"hc:scope", one} (a drawn element: every one of its kind, or this one alone)
 //                   {type:"hc:keydown", key, shift, alt, meta, ctrl} (a key pressed in the admin that no field there took)
+//                   {type:"hc:align", how} (several selected: lined up by their left, center, right, top, middle or bottom)
+// Several selected: hc:select names the others (`group`: {src, tag, text}), and a move of them all is one hc:move
+// with the others' places in `also` ({src, tag, x, y, from}).
 //                   {type:"hc:check", el, was, text} -> {type:"hc:checked", el, shows} (does a drawn element show its new words?)
 //                   {type:"hc:end"} (the person pressed in the admin: an edit in progress ends)
 // preview -> admin: {type:"hc:bye"} (the page is left)
@@ -437,6 +440,8 @@
   const drawBox = make("hc-draw"); // the box being drawn with a tool
   const insertLine = make("hc-insert"); // where a block added to the flow of the page would go
   const sames = []; // boxes for the other elements from the selected one's template line
+  const groupBoxes = []; // boxes for the others selected with it
+  const frameBox = make("hc-draw"); // the frame dragged out to select what is inside it
   const selBox = make("hc-sel");
   const SPOTS = [[0, 0], [.5, 0], [1, 0], [0, .5], [1, .5], [0, 1], [.5, 1], [1, 1]];
   const handles = map(SPOTS, (spot) => {
@@ -459,7 +464,7 @@
     // and nothing outlined, that is all that happens.
     const over = !picking && !tool && !drag && !editing && under && under.isConnected && under !== on ? under : null;
     const into = tool && toolFlow && flowAt && flowAt.isConnected ? flowAt : null;
-    if (!list.length && !drawn && !hov && !on && !guide && !picked.length && !over && !into && !drawing) return;
+    if (!list.length && !drawn && !hov && !on && !guide && !picked.length && !over && !into && !drawing && !framing) return;
 
     // Everything is measured first and written after: a write between two measurements makes the browser lay
     // the page out again for the second.
@@ -472,6 +477,8 @@
     const otherRects = map(others, (el) => el.getBoundingClientRect());
     const b = on && on.getBoundingClientRect();
     const pickedRects = map(picked, (el) => el.getBoundingClientRect());
+    const mates = on ? filter(group, (g) => g.isConnected) : [];
+    const mateRects = map(mates, (el) => el.getBoundingClientRect());
 
     const now = ++frame;
     let live = 0;
@@ -506,6 +513,10 @@
     else insertLine.hidden = true;
     if (drawing && drawing.box) put(drawBox, drawing.box.x, drawing.box.y, drawing.box.w, drawing.box.h);
     else drawBox.hidden = true;
+    if (framing && framing.box) put(frameBox, framing.box.x, framing.box.y, framing.box.w, framing.box.h);
+    else frameBox.hidden = true;
+    fit(groupBoxes, mates.length, "hc-sel");
+    each(mateRects, (r, i) => put(groupBoxes[i], r.left - 3, r.top - 3, r.width + 6, r.height + 6));
 
     fit(sames, others.length, "hc-same");
     each(otherRects, (r, i) => put(sames[i], r.left, r.top, r.width, r.height));
@@ -535,7 +546,7 @@
     fit(pickedBoxes, picked.length, "hc-picked");
     each(pickedRects, (r, i) => put(pickedBoxes[i], r.left, r.top, r.width, r.height));
 
-    drawn = live > 0 || !!hov || !!on || !!guide || picked.length > 0 || !!over || !!into || !!drawing;
+    drawn = live > 0 || !!hov || !!on || !!guide || picked.length > 0 || !!over || !!into || !!drawing || !!framing;
     if (on) reportRect(b);
   };
   let queued = false;
@@ -631,7 +642,14 @@
   let before = "";
   let press = null;
   let pressHidden = false; // the last press was on an element the server could not read (inHidden): the admin says why
-  let nudged = 0, nudgeFrom = null;
+  // Several selected (shift-click, or a frame dragged around them): the others beside `sel`. Only elements a template
+  // writes join, none inside another of them; one the page's script draws is selected alone.
+  let group = [];
+  let grouping = false; // select() is called for the group: it keeps it
+  let framing = null; // a frame dragged out over the page, selecting what is inside it: {x0, y0, box, more}
+  // Each element's key, and the elements `sel` and the group's.
+  const chosen = () => { const all = [sel]; each(group, (g) => add(all, g)); return all; };
+  let nudged = 0, nudgeFrom = null; // the run of arrow presses: where each element was when it began, by key
   // A run of arrow presses not saved yet (`nudgeSave`): it goes out at once, for the element it was pressed for,
   // when the selection changes or the page is left, so no press is lost.
   let nudgeSave = null;
@@ -824,6 +842,7 @@
   function select(el, menu, one) {
     if (!el || !el.dataset) return;
     flushNudge();
+    if (!grouping) group = [];
     const subs = el.dataset.hcSrc ? null : subsOf(el);
     if (!el.dataset.hcSrc && !subs) { const a = anchorOf(el); return a && a.dataset.hcSrc ? select(a, menu) : undefined; }
     if (editing && editing !== el) finishEdit(true);
@@ -846,7 +865,8 @@
     // `el` is which one it is, whichever of the two is meant.
     const drawn = subs ? { kinds: matches(subs.base + " " + subs.kind).length, one: selOne, write: textOnly(el), el: subs.base + " " + subs.one, bare: subs.bare } : null;
     send({ type: "hc:select", src: selKey, tag: el.localName, field: fieldOf(el), text: (el.innerText || "").trim().slice(0, 200), rect: rectOfSel(), style, menu: menu || null, own,
-      path: pathOf(el), child: !!childOf(el), img, same: same.length, view: { w: innerWidth, h: innerHeight }, drawn, hidden: pressHidden });
+      path: pathOf(el), child: !!childOf(el), img, same: same.length, view: { w: innerWidth, h: innerHeight }, drawn, hidden: pressHidden,
+      group: map(group, (g) => ({ src: g.dataset.hcSrc, tag: g.localName, text: (g.innerText || "").trim().slice(0, 60) })) });
     pressHidden = false;
     redraw();
     return el;
@@ -857,12 +877,65 @@
     if (editing) finishEdit(!drop);
     clearTimeout(lost);
     lost = 0;
+    group = [];
     if (!sel) return;
     sel = null;
     selSubs = null;
     selKey = "";
     redraw();
     if (tell) send({ type: "hc:deselect" });
+  }
+  // Lines up all that is selected: by the leftmost left edge, the middle of them all, the rightmost right edge, and so
+  // on down. One hc:move for them all.
+  function alignAll(how) {
+    flushNudge();
+    const els = chosen(), rects = map(els, (el) => el.getBoundingClientRect());
+    let lo = Infinity, hi = -Infinity;
+    const across = how === "left" || how === "center" || how === "right";
+    each(rects, (r) => { lo = Math.min(lo, across ? r.left : r.top); hi = Math.max(hi, across ? r.right : r.bottom); });
+    const moves = map(els, (el, i) => {
+      const r = rects[i], key = i ? el.dataset.hcSrc : selKey, t = getT(el);
+      const size = across ? r.width : r.height, at = across ? r.left : r.top;
+      const want = how === "left" || how === "top" ? lo : how === "right" || how === "bottom" ? hi - size : (lo + hi) / 2 - size / 2;
+      const d = Math.round(want - at);
+      const n = across ? [t[0] + d, t[1]] : [t[0], t[1] + d];
+      setProp(key, "translate", `${n[0]}px ${n[1]}px`);
+      return { src: key, tag: el.localName, x: n[0], y: n[1], from: t };
+    });
+    redraw();
+    // Only what moved is saved: one already in line is no change.
+    const moved = filter(moves, (m) => m.x !== m.from[0] || m.y !== m.from[1]);
+    if (!moved.length) return;
+    const m0 = moved[0];
+    send({ type: "hc:move", src: m0.src, tag: m0.tag, x: m0.x, y: m0.y, from: m0.from, also: filter(moved, (m, i) => i > 0) });
+  }
+  // Several selected at once: `els` in that order, the first the one the bar and the handles are for.
+  // One element for each place in the files: the cards of a list are one place, and an edit of one is of them all.
+  function selectAll(els) {
+    // Words being written end first: keys then go to what is selected, not into the words.
+    if (editing) finishEdit(true);
+    const seen = create(null), one = [];
+    each(els, (e) => {
+      const key = e === sel ? selKey : e.dataset.hcSrc;
+      if (key in seen) return;
+      seen[key] = true;
+      add(one, e);
+    });
+    if (!one.length) return deselect(true);
+    group = filter(one, (e, i) => i > 0);
+    grouping = true;
+    try { select(one[0]); } finally { grouping = false; }
+  }
+  // Shift and a click: the element joins what is selected, or leaves it. Only an element a template writes, and not
+  // one inside another that is selected or around it.
+  function toggle(el) {
+    if (!sel || !el.dataset.hcSrc || !sel.dataset.hcSrc) return select(el);
+    const all = chosen(), key = el.dataset.hcSrc;
+    // Clicked again (or another card of the same list): it leaves.
+    if (some(all, (e) => (e === sel ? selKey : e.dataset.hcSrc) === key)) return selectAll(filter(all, (e) => (e === sel ? selKey : e.dataset.hcSrc) !== key));
+    if (some(all, (e) => e.contains(el) || el.contains(e))) return;
+    add(all, el);
+    selectAll(all);
   }
   // The page drew the selected element again, or took it away: the selection follows it by its key, and lets go
   // only when, a moment later, nothing on the page answers to that key any more.
@@ -1048,7 +1121,12 @@
     if (prop === "translate") d.t = pair(v);
     return d.key.includes(" ") ? paint(d.key, prop, v) : setAll(d.same, prop, v);
   };
-  const putBack = (d) => { if (d.key.includes(" ")) { looks[d.key] = d.was; render(); } else restore(d.same, d.was); };
+  const putBack = (d) => {
+    if (d.key.includes(" ")) { looks[d.key] = d.was; render(); } else restore(d.same, d.was);
+    each(d.mates || [], (m) => restore(m.same, m.was));
+  };
+  // The others selected, as a drag of them all begins: each moves by what the one pressed moves.
+  const matesOf = () => map(group, (g) => { const key = g.dataset.hcSrc, same = matches(key); return rec({ key, tag: g.localName, same, was: inlineOf(same), t0: getT(g), t: null }); });
   // The pointer may report several times between two frames: only where it is when the frame is drawn is
   // written, once, to the elements found when the drag began (redraw runs this before it draws).
   function applyDrag() {
@@ -1066,6 +1144,10 @@
       if (sy) dy += sy.d;
       guide = sx || sy ? { x: sx ? sx.at : null, y: sy ? sy.at : null } : null;
       dragSet(d, "translate", `${Math.round(d.t0[0] + dx)}px ${Math.round(d.t0[1] + dy)}px`);
+      each(d.mates || [], (m) => {
+        m.t = [Math.round(m.t0[0] + dx), Math.round(m.t0[1] + dy)];
+        setAll(m.same, "translate", `${m.t[0]}px ${m.t[1]}px`);
+      });
     } else {
       const dir = d.dir;
       const w = dir.includes("e") ? d.w0 + dx : dir.includes("w") ? d.w0 - dx : null;
@@ -1141,6 +1223,8 @@
     if (inControl(e.target) && !field) return;
     const el = pickOf(e.target);
     press = rec({ x: e.clientX, y: e.clientY, t: performance.now(), el, key: el ? keyOf(el) : "", target: e.target, field });
+    // Pressed on the page around its elements, or with Shift: dragged, a frame selects what is inside it.
+    framing = (!el || e.shiftKey) && !field ? rec({ x0: e.clientX, y0: e.clientY, box: null, more: e.shiftKey }) : null;
   }, true);
   onPerson(document, "pointermove", (e) => {
     if (!e.isTrusted) return;
@@ -1159,14 +1243,26 @@
       }
       return;
     }
+    if (framing && (framing.box || Math.hypot(e.clientX - framing.x0, e.clientY - framing.y0) > MOVE)) {
+      e.preventDefault();
+      press = null;
+      framing.box = { x: Math.min(framing.x0, e.clientX), y: Math.min(framing.y0, e.clientY), w: Math.abs(e.clientX - framing.x0), h: Math.abs(e.clientY - framing.y0) };
+      redraw();
+      return;
+    }
     if (press && press.field && Math.hypot(e.clientX - press.x, e.clientY - press.y) > MOVE) press = null;
     if (press && !drag && press.el && Math.hypot(e.clientX - press.x, e.clientY - press.y) > MOVE) {
       // What the press selects is what moves: a drawn element that cannot be named gives way to its anchor; under
       // the body, nothing does.
-      const el = select(pressed(press));
+      // Pressed on one of several selected, or on something inside one: they all move, the bar's own leading.
+      const together = group.length > 0 && some(chosen(), (c) => c === press.el || c.contains(press.el));
+      const el = together ? sel : select(pressed(press));
       if (el) {
         const same = matches(selKey);
-        drag = rec({ kind: "move", el, key: selKey, same, was: begin(selKey, same), x0: press.x, y0: press.y, t0: getT(el), rect0: el.getBoundingClientRect(), lines: snapLines(el, same) });
+        const mates = together ? matesOf() : [];
+        const still = map(same, (x) => x);
+        each(group, (g) => add(still, g));
+        drag = rec({ kind: "move", el, key: selKey, same, was: begin(selKey, same), x0: press.x, y0: press.y, t0: getT(el), rect0: el.getBoundingClientRect(), lines: snapLines(el, still), mates });
         document.documentElement.classList.toggle("hc-dragging", true);
       } else press = null;
     }
@@ -1178,6 +1274,27 @@
   }, true);
   onPerson(document, "pointerup", (e) => {
     if (!e.isTrusted) return;
+    const f = framing;
+    framing = null;
+    if (f && f.box) {
+      // What lies wholly inside the frame, the outermost of it, in the order of the page; with Shift, added to what
+      // was selected.
+      const b = f.box;
+      const inside = filter(document.querySelectorAll("[data-hc-src]"), (el) => {
+        if (overlay.contains(el)) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && r.left >= b.x && r.top >= b.y && r.right <= b.x + b.w && r.bottom <= b.y + b.h;
+      });
+      const all = f.more && sel && sel.dataset.hcSrc ? chosen() : [];
+      each(filter(inside, (el) => !some(inside, (o) => o !== el && o.contains(el))), (el) => {
+        if (!some(all, (o) => o === el || o.contains(el) || el.contains(o))) add(all, el);
+      });
+      swallowNext();
+      press = null;
+      selectAll(all);
+      redraw();
+      return;
+    }
     if (drawing) {
       const d = drawing;
       drawing = null;
@@ -1201,7 +1318,7 @@
       // Where it was put, as written: the page may have drawn it again meanwhile.
       const t = d.t || d.t0;
       const moved = t[0] !== d.t0[0] || t[1] !== d.t0[1];
-      if (d.kind === "move" && moved) send({ type: "hc:move", src: d.key, x: t[0], y: t[1], from: d.t0 });
+      if (d.kind === "move" && moved) send({ type: "hc:move", src: d.key, x: t[0], y: t[1], from: d.t0, also: map(d.mates || [], (m) => ({ src: m.key, tag: m.tag, x: (m.t || m.t0)[0], y: (m.t || m.t0)[1], from: m.t0 })) });
       if (d.kind === "size" && (d.w != null || d.h != null)) send({ type: "hc:resize", src: d.key, w: d.w ?? null, h: d.h ?? null, x: t[0], y: t[1], from: d.t0 });
       redraw();
       return;
@@ -1215,6 +1332,7 @@
     // Back to exactly what it was when the gesture began.
     if (drag) putBack(drag);
     press = null;
+    framing = null;
     drag = null;
     drawing = null;
     guide = null;
@@ -1349,6 +1467,7 @@
     // there never reaches the canvas.
     if (e.target.closest(INTERACTIVE)) return deselect(true);
     e.preventDefault();
+    if (e.shiftKey && sel) return toggle(el);
     // A second click on a selected text writes in it, as a double click does.
     if (sel === el && !editing && (el.dataset.hcSrc || textOnly(el)) && !el.querySelector("img, svg, video, iframe, canvas") && ((el.textContent || "").trim() || PARAGRAPHS[el.localName] === true)) return startEdit(el);
     select(el);
@@ -1405,14 +1524,18 @@
     else if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown") {
       e.preventDefault();
       const step = e.shiftKey ? 10 : 1;
-      const t = getT(sel), x = t[0], y = t[1];
-      const nx = x + (e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0);
-      const ny = y + (e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0);
-      const key = selKey, from = nudgeFrom || [x, y];
-      setProp(key, "translate", `${nx}px ${ny}px`);
+      const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+      const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+      if (!nudgeFrom) nudgeFrom = create(null);
+      const from = nudgeFrom;
+      const moves = map(chosen(), (el, i) => {
+        const key = i ? el.dataset.hcSrc : selKey, t = getT(el);
+        if (!(key in from)) from[key] = t;
+        setProp(key, "translate", `${t[0] + dx}px ${t[1] + dy}px`);
+        return { src: key, tag: el.localName, x: t[0] + dx, y: t[1] + dy, from: from[key] };
+      });
       redraw();
       clearTimeout(nudged);
-      nudgeFrom = from;
       // One save for a run of key presses, sent as the person's own when it goes out early too.
       const mine = inside > 0;
       nudgeSave = () => {
@@ -1420,7 +1543,8 @@
         nudgeSave = null;
         nudgeFrom = null;
         if (mine) inside++;
-        try { send({ type: "hc:move", src: key, x: nx, y: ny, from }); } finally { if (mine) inside--; }
+        const m0 = moves[0];
+        try { send({ type: "hc:move", src: m0.src, x: m0.x, y: m0.y, from: m0.from, also: filter(moves, (m, i) => i > 0) }); } finally { if (mine) inside--; }
       };
       nudged = setTimeout(flushNudge, 400);
     }
@@ -1528,6 +1652,7 @@
       }
       redraw();
     } else if (m.type === "hc:deselect") deselect(false);
+    else if (m.type === "hc:align" && sel && group.length && typeof m.how === "string") alignAll(m.how);
     // A key pressed in the admin, where nothing took it (a press on the bar left the keyboard there): it acts here.
     else if (m.type === "hc:keydown" && typeof m.key === "string") {
       onKey(assign(create(null), { key: m.key, shiftKey: m.shift === true, altKey: m.alt === true, metaKey: m.meta === true, ctrlKey: m.ctrl === true,

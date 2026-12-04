@@ -215,3 +215,25 @@ async fn an_editor_reads_the_list_but_changes_nothing() {
     let (status, _, _) = post_form(&app, &format!("/admin/hand/{id}/undo"), Some(&forged), &[]).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+/// Several elements deleted at once (the canvas's group): the last in the file goes first, so each place named is
+/// still the element meant; taken back newest first, the file is as it was, byte for byte, and done again in order.
+#[tokio::test]
+async fn several_deleted_at_once_last_in_the_file_first_come_back_newest_first() {
+    let (app, s, _) = setup().await;
+    for (src, tag) in [("index.html#4", "a"), ("index.html#3", "p"), ("index.html#2", "p")] {
+        post(&app, &s, "/admin/canvas/element", &[("src", src), ("tag", tag), ("action", "remove")]).await;
+    }
+    let gone = draft(&app, "index.html");
+    assert!(!gone.contains("第一段") && !gone.contains("第二段") && !gone.contains("了解更多") && gone.contains("春季新品"), "{gone}");
+    let ids = undo_ids(&list(&app, &s).await);
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    for id in &ids {
+        post(&app, &s, &format!("/admin/hand/{id}/undo"), &[]).await;
+    }
+    assert_eq!(draft(&app, "index.html"), HOME);
+    for id in ids.iter().rev() {
+        post(&app, &s, &format!("/admin/hand/{id}/redo"), &[]).await;
+    }
+    assert_eq!(draft(&app, "index.html"), gone);
+}

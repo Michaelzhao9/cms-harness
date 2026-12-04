@@ -2276,3 +2276,10 @@ AI 助理	AI assistant
 “{}”不能写进图片的地址。	“{}” cannot be written as a picture's address.
 写入失败：{}	Could not write: {}
 这种图片现在不能在这里换。	This kind of picture cannot be replaced here yet.
+排齐	Line up
+左边对齐	Left edges
+左右居中	Centred across
+右边对齐	Right edges
+顶边对齐	Tops
+上下居中	Centred up and down
+底边对齐	Bottoms

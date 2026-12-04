@@ -1193,8 +1193,11 @@ if (frame) setHistory(canBack(), line.at < line.steps.length - 1);
 /** Whether back goes anywhere: over a change (it is taken back), or to the page before. A change can be the
  * first step of all (the tab opened with no page reported yet): back still takes it back. */
 function canBack() {
-  return line.at > 0 || (line.at === 0 && !!line.steps[0]?.id);
+  return line.at > 0 || (line.at === 0 && isChange(line.steps[0]));
 }
+
+/** Whether a step of the line is a change (one, `id`, or several made by one gesture, `ids`), not a page. */
+const isChange = (s) => !!(s?.id || s?.ids?.length);
 
 function keepLine() {
   try {
@@ -1207,7 +1210,7 @@ function keepLine() {
 /** The change Cmd+Z (`by` -1) or Cmd+Shift+Z (1) walks over: the nearest one behind the line's place or ahead of
  * it, the pages between passed over; -1 when there is none. */
 function changeFrom(by) {
-  for (let i = by < 0 ? line.at : line.at + 1; i >= 0 && i < line.steps.length; i += by) if (line.steps[i]?.id) return i;
+  for (let i = by < 0 ? line.at : line.at + 1; i >= 0 && i < line.steps.length; i += by) if (isChange(line.steps[i])) return i;
   return -1;
 }
 
@@ -1223,8 +1226,15 @@ function addStep(step) {
 
 /** A change was made from this tab: once on the line, with the page it was made on. */
 function noteChange(id, where = {}) {
-  if (!id || line.steps.some((s) => s.id === id)) return;
+  if (!id || line.steps.some((s) => s.id === id || s.ids?.includes(id))) return;
   addStep({ id, page: where.page || page.path || '/', src: where.src || null });
+}
+
+/** The changes one gesture made on several elements: one step of the line, taken back and done again together. */
+function noteChanges(ids, src) {
+  const all = [...new Set(ids.filter(Boolean))];
+  if (all.length < 2) return noteChange(all[0], { src });
+  addStep({ ids: all, page: page.path || '/', src: src || null });
 }
 
 /** The page the line is on at step `i`. */
@@ -1248,14 +1258,19 @@ async function walkOnce(by, change) {
   const step = line.steps[i];
   if (!step || (!change && by < 0 && !canBack())) return;
   let out = null;
-  if (step.id) {
+  // Several changes of one gesture: back newest first, again in the order they were made.
+  const ids = step.ids ? (by < 0 ? [...step.ids].reverse() : step.ids) : step.id ? [step.id] : [];
+  for (const id of ids) {
     try {
-      out = await takeBack(step.id, by > 0);
-      if (!out) return;
+      const got = await takeBack(id, by > 0);
+      if (!got) return;
+      out = out || got;
     } catch (err) {
       cannotTakeBack(err, by > 0);
+      break;
     }
   }
+  if (out && ids.length > 1) out = { said: tr(`一起改的 ${ids.length} 处：${out.said || ''} 等`, `${ids.length} changes made together: ${out.said || ''} and the others`) };
   line.at = by < 0 ? i - 1 : i;
   keepLine();
   focused = step.id ? { id: step.id, state: by < 0 ? 'redo' : 'undo' } : null;
@@ -1264,7 +1279,7 @@ async function walkOnce(by, change) {
   // too, where it is still there to be.
   if (walkToast) dismiss(walkToast);
   if (out?.said) walkToast = toast(by < 0 ? tr('撤销了', 'Undone') : tr('重做了', 'Redone'), out.said);
-  const to = step.id || by > 0 ? step.page : pageAt(line.at);
+  const to = isChange(step) || by > 0 ? step.page : pageAt(line.at);
   if (to && frame) {
     walking = true;
     walkingTo = step.src || null;
@@ -1273,7 +1288,7 @@ async function walkOnce(by, change) {
       setTimeout(r, 5000);
     });
     // A change is shown on its page loaded again: at the same address with a `#…`, a browser would only scroll.
-    navTo(step.id ? to.split('#')[0] : to);
+    navTo(isChange(step) ? to.split('#')[0] : to);
     await there;
   }
 }
@@ -1497,12 +1512,13 @@ function canvasTier() {
 /** Posts an edit; the server's words when it is refused (with the `status`). A change it made goes on the line. */
 // The edits after which the element is where it was: undone or done again, it is selected to show what it was.
 const STAYS = /\/canvas\/(style|text|reset|link|alt)$/;
-async function canvasSave(url, fields) {
+async function canvasSave(url, fields, into = null) {
   const res = await fetch(url, { method: 'POST', body: form(fields), headers: { 'x-hc-fetch': '1' }, credentials: 'same-origin' });
-  return saved(res, STAYS.test(url) ? fields.src : null);
+  return saved(res, STAYS.test(url) ? fields.src : null, into);
 }
 
-async function saved(res, at = null) {
+/** `into`: the changes of a gesture on several elements, gathered for one step of the line. */
+async function saved(res, at = null, into = null) {
   if (!res.ok) {
     const err = new Error((await res.text()) || tr(`出错了（${res.status}）`, `Something went wrong (${res.status})`));
     err.status = res.status;
@@ -1511,7 +1527,8 @@ async function saved(res, at = null) {
   const out = await res.json();
   setPending(out.pending);
   setHand(out.hand);
-  if (out.entry) noteChange(out.entry, { src: at });
+  if (out.entry && into) into.push(out.entry);
+  else if (out.entry) noteChange(out.entry, { src: at });
   return out;
 }
 
@@ -1532,13 +1549,13 @@ const pageAddress = () => (page.path || '/').split(/[?#]/)[0];
 
 /** Shows one property in the preview at once and saves it as a draft, as a step of `action` (one gesture's
  * properties are one change on the line, undone together). */
-async function canvasPut(src, tag, tier, prop, value, scope, text = '', action = '') {
+async function canvasPut(src, tag, tier, prop, value, scope, text = '', action = '', into = null) {
   post({ type: 'hc:style', src, prop, value });
   // The stylesheet gives a border width its solid style; the preview needs it too until it reloads.
   if (prop === 'border-width') post({ type: 'hc:style', src, prop: 'border-style', value: value ? 'solid' : '' });
   // The tag name lets the server refuse when another element now sits at this position.
   // A drawn element is called by its words on the list of hand edits.
-  const out = await canvasSave('/admin/canvas/style', { src, tag, tier, prop, value, page: scope || '', text: text.slice(0, 60), action });
+  const out = await canvasSave('/admin/canvas/style', { src, tag, tier, prop, value, page: scope || '', text: text.slice(0, 60), action }, into);
   // A look a publish wrote into the page's file was taken out of the file: the preview shows the file again.
   if (out.reload) reloadFrames();
 }
@@ -1546,22 +1563,45 @@ async function canvasPut(src, tag, tier, prop, value, scope, text = '', action =
 let actions = 0;
 /** Applies one gesture's edits to the element `src`, saving each as one change. The element is taken as it was
  * when the gesture was made: a selection that moved on meanwhile (a nudge saved as another element is clicked) loses
- * nothing. */
-async function canvasStep(src, edits) {
-  const sel = csel?.src === src ? csel : lastSel?.src === src ? lastSel : null;
+ * nothing. `opts`: `who`, the element as it was selected (one of several); `into`, the changes of a gesture on
+ * several, gathered; `alone`, for the selected one only, though others are selected with it. */
+async function canvasStep(src, edits, opts = {}) {
+  const sel = opts.who || (csel?.src === src ? csel : lastSel?.src === src ? lastSel : null);
   if (!sel) return;
+  // Several selected: the same edits on each of them, one step of the line.
+  if (!opts.who && !opts.into && !opts.alone && sel.group?.length) {
+    const into = [];
+    await canvasStep(src, edits, { who: sel, into });
+    for (const g of sel.group) await canvasStep(g.src, edits, { who: g, into });
+    noteChanges(into, src);
+    return;
+  }
   const action = `${Date.now().toString(36)}.${++actions}`;
   // Whether a drawn element is in a template other pages share is known once the server has said so.
   if (sel.drawn) await sel.info;
   handEdited = true;
   const scope = onlyThisPage || (sel.drawn && sel.pages > 1) ? pageAddress() : '';
   try {
-    for (const { tier, prop, value } of edits) await canvasPut(src, sel.tag, tier, prop, value, scope, sel.text || '', action);
+    for (const { tier, prop, value } of edits) await canvasPut(src, sel.tag, tier, prop, value, scope, sel.text || '', action, opts.into);
   } catch (err) {
     toast(tr('没存上', 'Not saved'), err.message, true);
   }
   // What it looks like now, for the panel that shows it.
   if (csel?.src === src) post({ type: 'hc:measure' });
+}
+
+/** A move of several elements (a drag of them all, arrows, an alignment): each to its own place, one step of the
+ * line. `moves`: [{src, tag, x, y}], the selected one among them when it moved. */
+async function canvasMoves(moves) {
+  const sel = [csel, lastSel].find((s) => s && moves.some((m) => m.src === s.src || s.group?.some((g) => g.src === m.src))) || null;
+  const into = moves.length > 1 ? [] : null;
+  for (const m of moves) {
+    // One the admin did not see selected (the group changed meanwhile) is still saved: its tag goes with it.
+    const seen = m.src === sel?.src ? sel : sel?.group?.find((g) => g.src === m.src);
+    const who = seen || (m.tag ? { src: m.src, tag: m.tag, text: '', drawn: null } : null);
+    if (who) await canvasStep(m.src, [{ tier: width(), prop: 'translate', value: `${Number(m.x) || 0}px ${Number(m.y) || 0}px` }], { who, into });
+  }
+  if (into) noteChanges(into, moves[0].src);
 }
 
 async function canvasSet(prop, value) {
@@ -1594,6 +1634,7 @@ const ELEMENT_FAILED = {
  * page again. Each is on the list of hand edits, where it can be taken back. */
 async function canvasElement(action) {
   if (!csel) return;
+  if (csel.group?.length && (action === 'remove' || action === 'duplicate')) return canvasElements(action);
   try {
     await canvasSave('/admin/canvas/element', { src: csel.src, tag: csel.tag, action });
     closeBar();
@@ -1601,6 +1642,25 @@ async function canvasElement(action) {
   } catch (err) {
     toast(ELEMENT_FAILED[action](), err.message, true);
   }
+}
+
+/** Deletes or copies every element selected. Each is named by its place in its file: the last in a file goes first,
+ * so the places of those before it are still right. One step of the line. */
+async function canvasElements(action) {
+  const pos = (src) => { const at = src.lastIndexOf('#'); return [src.slice(0, at), Number(src.slice(at + 1))]; };
+  const all = [csel, ...csel.group].sort((a, b) => {
+    const [fa, na] = pos(a.src), [fb, nb] = pos(b.src);
+    return fa === fb ? nb - na : fa < fb ? -1 : 1;
+  });
+  const into = [];
+  try {
+    for (const el of all) await canvasSave('/admin/canvas/element', { src: el.src, tag: el.tag, action }, into);
+  } catch (err) {
+    toast(ELEMENT_FAILED[action](), err.message, true);
+  }
+  noteChanges(into, null);
+  closeBar();
+  reloadFrames();
 }
 
 const width = () => cbar.querySelector('[data-c-tier]').dataset.tier;
@@ -1804,6 +1864,8 @@ function fillBar() {
   $('[data-c-up]', cbar).hidden = !csel.path.length;
   $('[data-c-panel]', cbar).setAttribute('aria-pressed', String(inspOn));
   fillInsp();
+  // Several selected: they can be lined up.
+  $('[data-c-arrangemenu]', cbar).hidden = !csel.group?.length;
   // A link whose address is written in the page (not one that comes from data) can be pointed elsewhere.
   const linkMenu = $('[data-c-linkmenu]', cbar);
   linkMenu.hidden = typeof csel.href !== 'string';
@@ -1867,10 +1929,17 @@ if (cbar && frame) {
   onFrame((m) => {
     if (m.type === 'hc:select' && typeof m.src === 'string') {
       toCanvas();
-      // Said once, for the element the pen just placed elsewhere than clicked.
+      // Said once, for the element the pen just placed elsewhere than clicked; or how many are selected.
       const note = $('[data-c-note]', cbar);
+      // Selected with it (shift-click, a frame): elements a template writes, one for each place in the files.
+      const seen = new Set([m.src]);
+      const group = (Array.isArray(m.group) ? m.group : [])
+        .filter((g) => g && typeof g.src === 'string' && /^[^#\s]+#\d+$/.test(g.src) && !seen.has(g.src) && seen.add(g.src))
+        .slice(0, 200)
+        .map((g) => ({ src: g.src, tag: String(g.tag || ''), text: String(g.text || '').slice(0, 60), drawn: null }));
+      const many = group.length ? group.length + 1 : 0;
       if (note) {
-        const why = landed?.src === m.src ? landed.why : '';
+        const why = landed?.src === m.src ? landed.why : many ? tr(`选中了 ${many} 个`, `${many} selected`) : '';
         const at = why.search(/[：:]/);
         note.textContent = at > 0 ? why.slice(0, at) : why;
         note.title = why;
@@ -1888,6 +1957,7 @@ if (cbar && frame) {
         href: same ? csel.href : undefined, alt: same ? csel.alt : undefined, image: same ? csel.image : undefined,
         // Drawn by the page's script: how many of its kind it shows, this one alone or all of them, one piece of words.
         drawn: m.drawn && typeof m.drawn === 'object' ? { kinds: Number(m.drawn.kinds) || 0, one: !!m.drawn.one, write: !!m.drawn.write, el: String(m.drawn.el || ''), bare: !!m.drawn.bare } : null,
+        group,
       };
       // A record's own page is that record's to lay out: an edit there is of this one record unless said otherwise.
       // Known as the element is selected, before the drag that may come with the same press is saved.
@@ -1925,14 +1995,16 @@ if (cbar && frame) {
         handEdited = false;
       }
     } else if (m.type === 'hc:move' && typeof m.src === 'string') {
-      // Where things sit is an edit of the width being looked at.
-      canvasStep(m.src, [{ tier: width(), prop: 'translate', value: `${Number(m.x) || 0}px ${Number(m.y) || 0}px` }]);
+      // Where things sit is an edit of the width being looked at; several moved together are one step.
+      const also = (Array.isArray(m.also) ? m.also : []).filter((a) => a && typeof a.src === 'string').slice(0, 200);
+      canvasMoves([{ src: m.src, tag: typeof m.tag === 'string' ? m.tag : '', x: m.x, y: m.y }, ...also.map((a) => ({ src: a.src, tag: String(a.tag || ''), x: a.x, y: a.y }))]);
     } else if (m.type === 'hc:resize' && typeof m.src === 'string') {
       const edits = [];
       if (m.w != null) edits.push({ tier: width(), prop: 'width', value: `${Number(m.w)}px` });
       if (m.h != null) edits.push({ tier: width(), prop: 'height', value: `${Number(m.h)}px` });
       edits.push({ tier: width(), prop: 'translate', value: `${Number(m.x) || 0}px ${Number(m.y) || 0}px` });
-      canvasStep(m.src, edits);
+      // A size is the one resized: the others selected with it keep theirs.
+      canvasStep(m.src, edits, { alone: true });
     } else if (m.type === 'hc:key' && (m.key === 'undo' || m.key === 'redo')) {
       walk(m.key === 'redo' ? 1 : -1, true);
     } else if (m.type === 'hc:key' && csel) {
@@ -1983,6 +2055,13 @@ if (cbar && frame) {
   }
   $('[data-c-up]', cbar).addEventListener('click', () => { if (csel?.path.length) post({ type: 'hc:choose', src: csel.path[0].src }); });
   $('[data-c-panel]', cbar).addEventListener('click', () => showInsp(!inspOn));
+  // Several selected: lined up by their edges or middles, measured in the preview.
+  for (const b of $$('[data-c-arrange]', cbar)) {
+    b.addEventListener('click', () => {
+      b.closest('details')?.removeAttribute('open');
+      post({ type: 'hc:align', how: b.dataset.cArrange });
+    });
+  }
   // A menu of the bar opens where there is room for it: upwards near the foot of the preview.
   for (const d of $$('.cmenu', cbar)) {
     d.addEventListener('toggle', () => {
