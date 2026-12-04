@@ -654,11 +654,17 @@ fn header<'a>(a: &'a Answer, name: &str) -> Option<&'a [u8]> {
 
 /// One exchange with a server on this machine. HTTP/1.0, so the answer ends with the connection and comes in one piece.
 fn exchange_raw(port: u16, method: &str, path: &str, body: &[u8]) -> Answer {
+    exchange_with(port, method, path, &[("Content-Type", "application/json")], body)
+}
+
+/// `exchange_raw` with these request headers, after `Host: localhost`.
+fn exchange_with(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Answer {
     use std::io::{Read, Write};
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     // A server that stopped answering fails the test here instead of holding it for good.
     s.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap();
-    write!(s, "{method} {path} HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+    let lines: String = headers.iter().map(|(n, v)| format!("{n}: {v}\r\n")).collect();
+    write!(s, "{method} {path} HTTP/1.0\r\nHost: localhost\r\n{lines}Content-Length: {}\r\n\r\n", body.len()).unwrap();
     s.write_all(body).unwrap();
     let mut out = vec![];
     s.read_to_end(&mut out).unwrap();
@@ -682,9 +688,14 @@ fn exchange(port: u16, method: &str, path: &str, body: &str) -> (u16, String) {
 
 /// The same asked of the harness.
 async fn in_harness(app: &cms_harness::Shared, method: &str, path: &str, body: &[u8]) -> Answer {
+    in_harness_with(app, method, path, &[("content-type", "application/json")], body).await
+}
+
+/// `in_harness` with these request headers.
+async fn in_harness_with(app: &cms_harness::Shared, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Answer {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
-    let req = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").body(axum::body::Body::from(body.to_vec())).unwrap();
+    let req = headers.iter().fold(axum::http::Request::builder().method(method).uri(path), |r, (n, v)| r.header(*n, *v)).body(axum::body::Body::from(body.to_vec())).unwrap();
     let resp = cms_harness::api::router(app.clone()).oneshot(req).await.unwrap();
     let status = resp.status().as_u16();
     let headers = resp.headers().iter().map(|(n, v)| (n.as_str().to_string(), v.as_bytes().to_vec())).collect();
@@ -1810,6 +1821,317 @@ async fn what_a_stopped_take_out_left_beside_a_relative_target_is_swept() {
     assert!(swept, "swept beside a relative target");
 }
 
+/// A sample site of `tests/fixtures/existing` as a person hands it over: a stored one as its folder holds it, less
+/// what describes the fixture; the export as `generate.mjs` writes its `site/` (small preset).
+fn sample_site(name: &str) -> Vec<(String, Vec<u8>)> {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/existing");
+    let made = out("sample-export");
+    let root = if name == "export" {
+        let ran = std::process::Command::new("node").arg(fixtures.join("export/generate.mjs")).arg("--out").arg(&made).output().unwrap();
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        made.join("site")
+    } else {
+        fixtures.join(name)
+    };
+    let about = ["README.md", "record.mjs", "journey.json", "browser.json", "EXPECTED-ADMIN.json", "front.sha256"];
+    let mut files: Vec<(String, Vec<u8>)> = walk(&root)
+        .into_iter()
+        .map(|p| (std::path::Path::new(&p).strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read(&p).unwrap()))
+        .filter(|(rel, _)| !about.contains(&rel.as_str()))
+        .collect();
+    files.sort();
+    let _ = std::fs::remove_dir_all(made);
+    files
+}
+
+/// What a function can do, put into each sample site as its builder would: the site's own SQLite table (`sql`), a
+/// collection (`db.*`), `reply` with a status, headers, a cookie and a redirect, a thrown error, a job a timer runs,
+/// a route with a part of its address as data, and the export's inquiry form answered at the address it posts to.
+const KIT: &[(&str, &str)] = &[
+    ("_server/server.json", r#"{"max_body_mb": 1, "run": {"time_ms": 30000}}"#),
+    ("_server/migrations/001-kit.sql", "CREATE TABLE kit_log(id INTEGER PRIMARY KEY, what TEXT NOT NULL, n INTEGER NOT NULL);"),
+    ("_fn/kit_sql.js", "export default (req) => {\n  if (req.method === 'POST') sql.run('INSERT INTO kit_log(what, n) VALUES (?, ?)', [String(req.body?.what ?? ''), Number(req.body?.n ?? 0)]);\n  return { rows: sql('SELECT what, n FROM kit_log ORDER BY id'), count: sql.one('SELECT count(*) AS n FROM kit_log').n };\n};"),
+    ("_fn/kit_db.js", "export default (req) => {\n  if (req.method === 'POST') db.create('jots', req.body);\n  const list = db.query('jots', { filter: { n: { gte: 1 } }, sort: '-n', limit: 2, offset: Number(req.query.offset ?? 0) });\n  return { total: list.total, more: list.more, items: list.items.map((r) => [r.id, r.title, r.n, r._version]), first: list.items[0] ? db.get('jots', list.items[0].id).title : null };\n};"),
+    ("_fn/kit_reply.js", "export default (req) => req.query.go\n  ? reply(303, null, { headers: { Location: '/?from=kit' } })\n  : reply(201, { made: true }, { headers: { 'Cache-Control': 'max-age=60', 'Set-Cookie': 'kit=1; Path=/; HttpOnly; SameSite=Lax', 'X-Kit': 'yes' } });"),
+    ("_fn/kit_throw.js", "export default () => {\n  sql.run(\"INSERT INTO kit_log(what, n) VALUES ('thrown', 0)\");\n  db.create('jots', { title: 'thrown', n: 9 });\n  throw new Error('坏了');\n};"),
+    ("_fn/_jobs/kit_tick.js", "export default (req) => { sql.run('INSERT INTO kit_log(what, n) VALUES (?, ?)', ['tick: ' + req.method, 1]); return 'ticked'; };"),
+    ("_server/_fn/kit_route.js", "export default (req) => ({ what: req.params.what, path: req.path })"),
+    ("_server/_fn/inquiry.js", "export default (req) => {\n  const b = req.body ?? {};\n  const missing = ['name', 'email', 'message'].filter((k) => !String(b[k] ?? '').trim());\n  if (missing.length) return reply(400, { error: '请填好：' + missing.join('、') });\n  sql.run('INSERT INTO kit_log(what, n) VALUES (?, ?)', ['inquiry: ' + b.name, String(b.message).length]);\n  return reply(303, null, { headers: { Location: '/contact.html?sent=1' } });\n};"),
+];
+const KIT_ROUTES: &str = r#"[{"method":"POST","path":"/inquiry.php","fn":"inquiry"},{"method":"GET","path":"/api/kit/:what","fn":"kit_route"}]"#;
+
+/// An address as a client sends it: a site file's path with what is not plain in a URL escaped.
+fn url_of(path: &str) -> String {
+    let mut out = String::from("/");
+    for b in path.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// What of two answers to one request differs, in the parts a client acts on: the status, the type, how it may be
+/// kept, where it sends the client, the cookies it sets (names and flags) and the body. Nothing when they agree.
+fn differs(method: &str, h: &Answer, n: &Answer) -> Option<String> {
+    let text = |v: Option<&[u8]>| v.map(|v| String::from_utf8_lossy(v).into_owned());
+    let cookies = |a: &Answer| -> Vec<String> {
+        let mut all: Vec<String> = a
+            .1
+            .iter()
+            .filter(|(k, _)| k == "set-cookie")
+            .map(|(_, v)| {
+                let v = String::from_utf8_lossy(v);
+                let mut parts = v.split(';').map(str::trim);
+                let name = parts.next().unwrap_or("").split('=').next().unwrap_or("").to_string();
+                let mut flags: Vec<String> = parts.map(|f| f.to_ascii_lowercase()).map(|f| if f.starts_with("expires=") || f.starts_with("max-age=") { f.split('=').next().unwrap().to_string() } else { f }).collect();
+                flags.sort();
+                format!("{name}; {}", flags.join("; "))
+            })
+            .collect();
+        all.sort();
+        all
+    };
+    if h.0 != n.0 {
+        return Some(format!("status {} / {}", h.0, n.0));
+    }
+    for name in ["content-type", "cache-control", "location"] {
+        if text(header(h, name)) != text(header(n, name)) {
+            return Some(format!("{name} {:?} / {:?}", text(header(h, name)), text(header(n, name))));
+        }
+    }
+    if cookies(h) != cookies(n) {
+        return Some(format!("cookies {:?} / {:?}", cookies(h), cookies(n)));
+    }
+    // A HEAD's answer has no body on the wire: the harness asked in its own process may still hold one.
+    if method == "HEAD" {
+        return None;
+    }
+    let json = |a: &Answer| header(a, "content-type").is_some_and(|t| t.windows(4).any(|w| w == b"json")).then(|| serde_json::from_slice::<Value>(&a.2).ok()).flatten();
+    // The one part of a page left out on purpose: the link only the harness's shield answers, which stayed with it
+    // (the take-out takes it out of the pages it draws).
+    let untrapped = |b: &[u8]| -> Vec<u8> {
+        let page = String::from_utf8_lossy(b);
+        match page.find("<a href=\"/_hc/t/").and_then(|i| page[i..].find("</a>").map(|j| (i, i + j + 4))) {
+            Some((from, to)) => format!("{}{}", &page[..from], &page[to..]).into_bytes(),
+            None => b.to_vec(),
+        }
+    };
+    let same = match (json(h), json(n)) {
+        (Some(a), Some(b)) => a == b,
+        _ if header(h, "content-type").is_some_and(|t| t.starts_with(b"text/html")) => untrapped(&h.2) == n.2,
+        _ => h.2 == n.2,
+    };
+    let cut = |b: &[u8]| String::from_utf8_lossy(&b[..b.len().min(160)]).into_owned();
+    (!same).then(|| format!("body {:?} / {:?}", cut(&h.2), cut(&n.2)))
+}
+
+/// Leaving loses nothing: each sample site of `tests/fixtures/existing` wrapped into a harness as it came, given what
+/// a function can do, published and taken out; then the same requests, in the same order, to the harness and to
+/// `standalone/server.mjs` on the take-out: every page and file the site has (published or held back), with and
+/// without a trailing slash, with a query, as a HEAD, a range of its largest file, addresses that are not there or
+/// that step round the rules; the content API for each list recognized; each form (a good post, a bad one, a too
+/// large one); the functions. Each answer is compared in what a client acts on (`differs`).
+#[tokio::test]
+async fn leaving_loses_nothing_on_the_sample_sites() {
+    const TEST: &str = "leaving_loses_nothing_on_the_sample_sites";
+    if !has_node(TEST) {
+        return;
+    }
+    let (mut found, mut seen_said) = (vec![], vec![false; SAID_DIFFERENT.len()]);
+    for site in ["shop", "clinic", "notes", "export"] {
+        let app = app();
+        // One client asking for every file of a site is a crawler to the shield, which stayed with the harness.
+        app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+        let b = builder();
+        let wrapped = recognized(&app, "", ok(&app, &b, "wrap_project", json!({ "end": "", "zip_base64": zip_of(&sample_site(site).iter().map(|(p, d)| (p.as_str(), d.as_slice())).collect::<Vec<_>>()), "note": "原样包进来" })));
+        assert!(wrapped["written"].as_u64().unwrap() > 0, "{site}: {wrapped}");
+        for (path, content) in KIT {
+            ok(&app, &b, "write_site_file", json!({ "path": path, "content": content, "note": "t" }));
+        }
+        write_routes(&app, "", KIT_ROUTES);
+        let fields = json!([{ "name": "title", "title": "标题", "type": "text", "required": true, "index": true }, { "name": "n", "title": "数", "type": "number", "index": true }]);
+        ok(&app, &b, "create_collection", json!({ "name": "jots", "title": "随记", "public_read": true, "fields": fields, "note": "t" }));
+        for (title, n) in [("一", 1), ("二", 2), ("零", 0)] {
+            ok(&app, &b, "create_record", json!({ "collection": "jots", "data": { "title": title, "n": n }, "note": "t" }));
+        }
+        ok(&app, &b, "set_timer", json!({ "name": "kit", "path": "/_fn/_jobs/kit_tick", "every_minutes": 1, "note": "t" }));
+        publish_all(&app);
+        // The timer's job, run once by the harness before the site leaves: its first look marks when it is due.
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let a = app.clone();
+        let ran = tokio::task::spawn_blocking(move || [cms_harness::timers::run_due(&a, now), cms_harness::timers::run_due(&a, now + 600)]).await.unwrap();
+        assert_eq!(ran, [0, 1], "{site}: the job ran once");
+        let dir = out(&format!("sample-{site}"));
+        cms_harness::export::take_out(&app, &app.site(), &dir).await.unwrap();
+
+        // Every file the harness holds for the site, and every file the take-out serves.
+        let mut paths: Vec<String> = {
+            let conn = app.conn();
+            let mut s = conn.prepare("SELECT path FROM site_files WHERE published IS NOT NULL ORDER BY path").unwrap();
+            s.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        let served = dir.join("site");
+        paths.extend(walk(&served).into_iter().map(|p| std::path::Path::new(&p).strip_prefix(&served).unwrap().to_string_lossy().replace('\\', "/")));
+        paths.sort();
+        paths.dedup();
+        type Ask = (&'static str, String, Vec<(&'static str, String)>, Vec<u8>);
+        let get = |path: String| -> Ask { ("GET", path, vec![], vec![]) };
+        let mut asks: Vec<Ask> = vec![];
+        for p in &paths {
+            let url = url_of(p);
+            asks.extend([get(url.clone()), ("HEAD", url.clone(), vec![], vec![]), get(format!("{url}?kit=1")), get(format!("{url}/"))]);
+            if let Some(dir) = url.strip_suffix("index.html") {
+                asks.push(get(dir.to_string()));
+                if dir.len() > 1 {
+                    asks.push(get(dir.trim_end_matches('/').to_string()));
+                }
+            } else if let Some(bare) = url.strip_suffix(".html") {
+                asks.push(get(bare.to_string()));
+            }
+        }
+        let largest = walk(&served).into_iter().max_by_key(|p| std::fs::metadata(p).unwrap().len()).unwrap();
+        let largest = url_of(&std::path::Path::new(&largest).strip_prefix(&served).unwrap().to_string_lossy());
+        for range in ["bytes=0-99", "bytes=-10"] {
+            asks.push(("GET", largest.clone(), vec![("range", range.into())], vec![]));
+        }
+        for missing in ["/kit-no-such-page", "/kit-no-such-page.html", "/kit/no/such/", "/kit-none.png", "/assets/kit-none.js", "/_server/lens.json", "/_server/", "/%2F_server/lens.json", "/_server%2Flens.json", "/_SERVER/lens.json", "/a%zz", "/index%2Ehtml", "/held-back/", "/back-end/_server/routes.json", "/data/app.db", "/standalone/server.mjs"] {
+            asks.push(get(missing.into()));
+        }
+
+        // The content API, for each list recognized and for the collection the kit made.
+        let seen = ok(&app, &reader(), "read_recognized", json!({ "rows": 1 }));
+        let mut lists: Vec<String> = seen["lists"].as_array().unwrap().iter().map(|l| l["id"].as_str().unwrap().to_string()).collect();
+        lists.push("jots".into());
+        let key = key(&app, &[cms_harness::auth::Scope::Read, cms_harness::auth::Scope::Write]);
+        let json_type = ("content-type", "application/json".to_string());
+        for list in &lists {
+            let at = format!("/api/v1/content/{}", url_of(list).trim_start_matches('/'));
+            asks.extend([get(at.clone()), get(format!("{at}/1")), get(format!("{at}?title=%E4%B8%80")), get(format!("{at}?sort=-n")), get(format!("{at}?limit=1&offset=1"))]);
+            asks.push(("GET", at.clone(), vec![("authorization", format!("Bearer {key}"))], vec![]));
+            asks.push(("POST", at.clone(), vec![json_type.clone()], r#"{"title":"新","n":4}"#.as_bytes().to_vec()));
+            asks.push(("POST", at.clone(), vec![json_type.clone(), ("authorization", format!("Bearer {key}"))], r#"{"title":"钥","n":5}"#.as_bytes().to_vec()));
+            asks.push(("POST", at.clone(), vec![json_type.clone()], br#"{"n":"x"}"#.to_vec()));
+        }
+        asks.push(get("/api/v1/search?q=%E4%B8%80".into()));
+
+        // Each form the site has: filled in, left empty, and too large.
+        let form_type = ("content-type", "application/x-www-form-urlencoded".to_string());
+        for form in seen["forms"].as_array().unwrap() {
+            let to = form["to"].as_str().unwrap().to_string();
+            let filled: Vec<String> = form["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| {
+                    let value = match f["type"].as_str().unwrap_or("") {
+                        "email" => "kit%40example.com",
+                        "date" => "2026-12-07",
+                        "number" => "3",
+                        _ => "kit",
+                    };
+                    format!("{}={value}", f["name"].as_str().unwrap())
+                })
+                .collect();
+            let filled = filled.join("&");
+            if form["method"] == "GET" {
+                asks.extend([get(format!("{to}?{filled}")), get(to.clone())]);
+            } else {
+                asks.push(("POST", to.clone(), vec![form_type.clone()], filled.into_bytes()));
+                asks.push(("POST", to.clone(), vec![form_type.clone()], vec![]));
+            }
+            asks.push(("POST", to, vec![form_type.clone()], vec![b'x'; (1 << 20) + 1]));
+        }
+
+        // The functions, in an order that reads back what each wrote or undid.
+        let post = |path: &str, body: &str| -> Ask { ("POST", path.into(), vec![("content-type", "application/json".into())], body.as_bytes().to_vec()) };
+        asks.extend([
+            get("/_fn/kit_sql".into()),
+            post("/_fn/kit_sql", r#"{"what":"a","n":2}"#),
+            get("/_fn/kit_db".into()),
+            post("/_fn/kit_db", r#"{"title":"三","n":3}"#),
+            get("/_fn/kit_db?offset=1".into()),
+            post("/_fn/kit_db", r#"{"n":"x"}"#),
+            get("/_fn/kit_reply".into()),
+            get("/_fn/kit_reply?go=1".into()),
+            get("/_fn/kit_throw".into()),
+            get("/_fn/kit_sql".into()),
+            get("/_fn/kit_db".into()),
+            get("/_fn/_jobs/kit_tick".into()),
+            get("/api/kit/a%2Fb".into()),
+            ("POST", "/inquiry.php".into(), vec![form_type.clone()], b"name=kit&email=kit%40example.com&message=hello".to_vec()),
+            ("POST", "/inquiry.php".into(), vec![form_type.clone()], b"name=kit".to_vec()),
+            get("/_fn/kit_sql".into()),
+        ]);
+        // Last, with the shield as it stands on every server, as it stops answering a client after a few of these:
+        // out of the folder.
+        let shielded = asks.len();
+        for out in ["/css/..%2Findex.html", "/_fn/..%2F_server/x", "/%2e%2e/index.html", "/x/../index.html"] {
+            asks.push(get(out.into()));
+        }
+
+        let mut harness = vec![];
+        for (i, (method, path, headers, body)) in asks.iter().enumerate() {
+            if i == shielded {
+                app.shield.set_config(cms_harness::shield::Config::default());
+            }
+            let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+            harness.push(in_harness_with(&app, method, path, &headers, body).await);
+        }
+        let server = Standalone::start(&dir);
+        let mut different = vec![];
+        for ((method, path, headers, body), h) in asks.iter().zip(&harness) {
+            let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+            let n = exchange_with(server.port, method, path, &headers, body);
+            if let Some(what) = differs(method, h, &n) {
+                different.push(format!("{method} {path}: {what}"));
+            }
+        }
+        drop(server);
+        let readme = read(&dir, "README.md");
+        let _ = std::fs::remove_dir_all(&dir);
+        // What the take-out's README says is answered otherwise here: counted, not a difference found.
+        let (said, unsaid): (Vec<String>, Vec<String>) = different.into_iter().partition(|d| {
+            let path = d.split(' ').nth(1).unwrap_or_default().trim_end_matches(':');
+            SAID_DIFFERENT.iter().enumerate().any(|(i, (covers, words))| {
+                let hit = covers(path);
+                if hit {
+                    assert!(readme.contains(words), "README.md does not say what {d} differs by: {words}");
+                    seen_said[i] = true;
+                }
+                hit
+            })
+        });
+        tell(&match unsaid.is_empty() {
+            true => format!("SAME: {site}: {} requests ({} of them answered as README.md says the two differ)", asks.len(), said.len()),
+            false => format!("DIFFERENT: {site}: {}", unsaid[..unsaid.len().min(3)].join(" | ")),
+        });
+        found.extend(unsaid.into_iter().map(|d| format!("{site}: {d}")));
+        // What the harness answered, so that the comparison is of these scenarios.
+        let at = |path: &str, method: &str| harness[asks.iter().position(|a| a.1 == path && a.0 == method).unwrap()].clone();
+        let ticked = String::from_utf8_lossy(&at("/_fn/kit_sql", "GET").2).into_owned();
+        assert!(ticked.contains("tick: TIMER"), "{site}: the job's run went out with the data: {ticked}");
+        assert_eq!(at("/_fn/kit_throw", "GET").0, 500, "{site}");
+        assert_eq!(at("/inquiry.php", "POST").0, 303, "{site}");
+        assert_eq!(serde_json::from_slice::<Value>(&at("/api/kit/a%2Fb", "GET").2).ok(), Some(json!({ "path": "/_server/_fn/kit_route", "what": "a/b" })), "{site}");
+        assert_eq!(harness.last().unwrap().0, 403, "{site}: out of the folder");
+    }
+    assert!(found.is_empty(), "{} answered differently:\n{}", found.len(), found.join("\n"));
+    for ((_, words), seen) in SAID_DIFFERENT.iter().zip(seen_said) {
+        assert!(seen, "no request answered differently as README.md says it is, any more: take out of the test and the README \"{words}\"");
+    }
+}
+
+/// What `standalone/server.mjs` answers otherwise than the harness on purpose: the requests each covers, by their
+/// address, and the words of the take-out's README that say so.
+#[allow(clippy::type_complexity)]
+const SAID_DIFFERENT: &[(fn(&str) -> bool, &str)] = &[
+    // The content API stayed with the harness (CONTENT-API.md says what to answer).
+    (|path| path.starts_with("/api/v1/"), "内容接口（`/api/v1/…`"),
+    // A site without a 404.html of its own: the take-out's is the harness's not-found page.
+    (|path| ["/404.html", "/404"].contains(&path.split('?').next().unwrap_or_default()), "直接打开 `/404.html`"),
+];
 
 /// `standalone/server.mjs` types a site file as the harness does (`site::content_type`): every extension the
 /// harness names, as it names it, and no other.
