@@ -48,8 +48,17 @@ fn on_app(app: &Shared, sql: &str) {
     held.as_ref().unwrap().execute_batch(sql).unwrap();
 }
 
+/// Copies made before migrations, once those being written (just after a publish goes live) are done.
 fn copies(app: &Shared) -> usize {
-    std::fs::read_dir(app.data_dir.join("backups")).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("before-migration-site-app-")).count()).unwrap_or(0)
+    let names = || -> Vec<String> {
+        let all: Vec<String> = std::fs::read_dir(app.data_dir.join("backups")).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        all.into_iter().filter(|n| n.starts_with("before-migration-site-app-")).collect()
+    };
+    let started = std::time::Instant::now();
+    while names().iter().any(|n| !n.ends_with(".db")) && started.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    names().len()
 }
 
 /// What a publish of everything waiting would do, with nothing kept.

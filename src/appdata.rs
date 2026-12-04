@@ -868,7 +868,7 @@ fn sweep_copies(home: &Path, name: &str, start: bool) {
         let file = f.file_name().to_string_lossy().into_owned();
         if let Some(at) = copy_made_at(&file, name) {
             made.push((at.to_string(), f.path()));
-        } else if start && file.strip_suffix(".part").is_some_and(|whole| copy_made_at(whole, name).is_some()) {
+        } else if start && [".part", ".part-journal"].iter().find_map(|end| file.strip_suffix(end)).is_some_and(|whole| copy_made_at(whole, name).is_some()) {
             eprintln!("system {name}: the copy of its own data made before a migration was cut off by a stop, and is removed: {file}");
             let _ = std::fs::remove_file(f.path());
         }
@@ -941,6 +941,7 @@ impl Before {
             Err(e) => {
                 eprintln!("system {}: the copy of its own data from before the migrations just published was not made: {e}", self.name);
                 let _ = std::fs::remove_file(&part);
+                let _ = std::fs::remove_file(format!("{}-journal", part.display()));
             }
         }
     }

@@ -173,6 +173,15 @@ fn migrations_are_applied_all_or_none_after_the_data_is_copied_aside() {
         let all = std::fs::read_dir(dir.join("backups")).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default();
         all.into_iter().filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("before-migration-shop-app-")).collect()
     };
+    // The copy is written just after the release goes live.
+    let made = || {
+        let started = std::time::Instant::now();
+        while saved().iter().any(|p| !p.to_string_lossy().ends_with(".db")) || saved().is_empty() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "no copy: {:?}", saved());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        saved()
+    };
     migration("001-p.sql", "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT);");
     ok(&app, &b, "publish", json!({ "system": "shop", "note": "x" }));
     on_app(&app, "shop", "INSERT INTO p(name) VALUES ('鼓');");
@@ -188,7 +197,7 @@ fn migrations_are_applied_all_or_none_after_the_data_is_copied_aside() {
     let done = ok(&app, &b, "publish", json!({ "system": "shop", "note": "x" }));
     assert_eq!(done["migrations"][0]["lost"], json!(["表 p 少了 1 行"]), "{done}");
     assert_eq!(kept(), Vec::<String>::new());
-    let copies = saved();
+    let copies = made();
     assert_eq!(copies.len(), 1, "copied aside before its tables changed: {copies:?}");
     let before: String = cms_harness::db::Connection::open(&copies[0]).unwrap().query_row("SELECT name FROM p", [], |r| r.get(0)).unwrap();
     assert_eq!(before, "鼓", "the copy is of the data before the migration");

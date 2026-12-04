@@ -320,6 +320,7 @@ async fn what_a_stop_left_of_a_system_s_copies_is_removed_as_it_opens_again() {
     let backups = home.join("backups");
     std::fs::create_dir_all(&backups).unwrap();
     std::fs::write(backups.join("before-migration-site-app-20200101-000001.db.part"), b"x").unwrap();
+    std::fs::write(backups.join("before-migration-site-app-20200101-000001.db.part-journal"), b"x").unwrap();
     std::fs::write(backups.join("notes.part"), b"x").unwrap();
     // The server starts again on the same folder.
     let again = cms_harness::App::new(another_ledger(&app).unwrap(), cms_harness::store::setup(another_server(&app).unwrap()).unwrap(), home.clone(), "http://127.0.0.1:4200".into(), "测试站".into());
