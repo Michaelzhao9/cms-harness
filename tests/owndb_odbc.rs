@@ -205,6 +205,24 @@ fn a_transaction_is_all_or_none_and_a_table_made_in_it_goes_where_the_kind_undoe
     }
 }
 
+/// A column the server works out is said so, from the kind's own catalog: ODBC's does not say.
+#[test]
+fn a_column_the_server_works_out_is_said_so() {
+    for kind in kinds() {
+        let worked = match kind.name {
+            "SQL Server" => "g AS (i * 2)",
+            "Postgres" => "g INT GENERATED ALWAYS AS (i * 2) STORED",
+            _ => "g INT GENERATED ALWAYS AS (i * 2) VIRTUAL",
+        };
+        let mut db = connect(&kind.url);
+        fresh(&mut db, "worked", &format!("CREATE TABLE worked(id INT PRIMARY KEY, i INT, {worked})"));
+        // As the catalog names it (Oracle's in capitals), as the forms are given it.
+        let table = db.tables().unwrap().into_iter().map(|(t, _)| t).find(|t| t.eq_ignore_ascii_case("worked")).unwrap();
+        let said: Vec<_> = db.columns(&table).unwrap().into_iter().map(|c| (c.name.to_lowercase(), c.key, c.generated)).collect();
+        assert_eq!(said, [("id".to_string(), 1, false), ("i".to_string(), 0, false), ("g".to_string(), 0, true)], "{}", kind.name);
+    }
+}
+
 /// `url` through a TCP proxy that passes everything until the flag it gives is set, then nothing either way, and
 /// closes nothing: a server that stopped answering.
 fn quiet_proxy(url: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicBool>) {
@@ -237,6 +255,67 @@ fn quiet_proxy(url: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicBo
         }
     });
     (moved, quiet)
+}
+
+/// Postgres's `url` through a TCP proxy that passes everything but a cancel (a connection of its own that opens with
+/// Postgres's `CancelRequest`), which it takes and drops: a driver whose cancel does nothing, as Oracle's.
+fn cancel_dropping_proxy(url: &str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let ((host, at), moved) = server(url, port);
+    let target = format!("{host}:{at}");
+    std::thread::spawn(move || {
+        for mut client in listener.incoming().flatten() {
+            let mut first = [0u8; 8];
+            if client.read_exact(&mut first).is_err() || first == [0, 0, 0, 16, 4, 210, 22, 46] {
+                continue;
+            }
+            let mut server = std::net::TcpStream::connect(&target).unwrap();
+            let _ = (client.set_nodelay(true), server.set_nodelay(true), server.write_all(&first));
+            for (mut from, mut to) in [(client.try_clone().unwrap(), server.try_clone().unwrap()), (server, client)] {
+                std::thread::spawn(move || std::io::copy(&mut from, &mut to));
+            }
+        }
+    });
+    moved
+}
+
+/// Where the cancel does nothing (here Postgres's, dropped on its way, as Oracle's driver does with its own), the
+/// run is still said ended two seconds past its time, its connection given up with the statement still running on
+/// the server, and the process exits all the same: the thread in the driver is never waited for.
+#[test]
+fn a_cancel_that_does_nothing_holds_a_run_two_seconds_past_its_time_and_not_the_process() {
+    let Some(kind) = kinds().into_iter().find(|k| k.name == "Postgres") else { return };
+    if std::env::var_os("HC_TEST_ONLY_CANCEL_DROPPED").is_some() {
+        let mut db = connect(&cancel_dropping_proxy(&kind.url));
+        db.begin(Begin::Write).unwrap();
+        db.stop_at(Some(Instant::now() + Duration::from_millis(500)));
+        let started = Instant::now();
+        let stopped = db.run("SELECT pg_sleep(30)", &[], Want::All).unwrap_err();
+        println!("given up after {:?}: {}", started.elapsed(), stopped.said);
+        assert!(started.elapsed() < Duration::from_millis(500) + Duration::from_millis(2600), "{:?}", started.elapsed());
+        assert!(stopped.said.contains("停不下来") && stopped.ends == Ends::Run, "{}", stopped.said);
+        return;
+    }
+    let me = "a_cancel_that_does_nothing_holds_a_run_two_seconds_past_its_time_and_not_the_process";
+    let started = Instant::now();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([me, "--exact", "--nocapture"])
+        .env("HC_TEST_ONLY_CANCEL_DROPPED", "1")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    while child.try_wait().unwrap().is_none() && started.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let exited = child.try_wait().unwrap();
+    let _ = child.kill();
+    let out = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    println!("{said}");
+    assert!(exited.is_some_and(|e| e.success()), "the process did not exit, or failed, with its statement still in the driver: {said}");
+    assert!(said.contains("given up after"), "{said}");
 }
 
 #[test]
@@ -364,8 +443,14 @@ fn a_statement_is_never_waited_for_past_its_limit_from_the_first_on_a_new_connec
         let stopped = db.run("UPDATE lk SET qty = qty + 1 WHERE id = 1", &[], Want::Run).unwrap_err();
         let took = started.elapsed();
         println!("{} at the run's limit: {took:?} {}", kind.name, stopped.said);
-        assert!(took < Duration::from_millis(1500), "{}: the cancel did not stop it: {took:?} {}", kind.name, stopped.said);
-        assert!(stopped.said.contains("被停下了"), "{}: {}", kind.name, stopped.said);
+        if kind.name == "Oracle" {
+            // Its driver answers the cancel and does nothing: the statement is given up two seconds past its time.
+            assert!(took < Duration::from_millis(500 + 2600), "{}: {took:?}", kind.name);
+            assert!(stopped.said.contains("停不下来"), "{}: {}", kind.name, stopped.said);
+        } else {
+            assert!(took < Duration::from_millis(1500), "{}: the cancel did not stop it: {took:?} {}", kind.name, stopped.said);
+            assert!(stopped.said.contains("被停下了"), "{}: {}", kind.name, stopped.said);
+        }
         // Its connection is not lent again.
         assert!(db.in_transaction(), "{}", kind.name);
         other.rollback();

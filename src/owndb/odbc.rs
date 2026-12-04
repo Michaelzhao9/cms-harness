@@ -47,10 +47,12 @@
 
 use super::{Begin, Driver, Ends, Fail, Want};
 use odbc_api::handles::{AsStatementRef, Record, SqlResult, SqlText, Statement, StatementImpl};
-use odbc_api::parameter::{InputParameter, VarWCharBox};
+use odbc_api::parameter::{InputParameter, VarCell, VarCharBox, VarWCharBox, WideText};
 use odbc_api::sys::{self, ConnectionAttribute, HStmt, Pointer};
+use odbc_api::buffers::Indicator;
 use odbc_api::{Bit, ConnectionOptions, Cursor, DataType, Nullable, Preallocated};
 use serde_json::{json, Map, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -108,6 +110,31 @@ impl Dbms {
     }
 
     /// This connection's number on the server, for another to end it by (`end`).
+    /// The names of the columns the server works out in table `?` of schema `?` (no schema: the current one).
+    fn generated(self) -> Option<&'static str> {
+        Some(match self {
+            // `attgenerated` is Postgres 12's: read so that an older server, or one made from it, has none.
+            Dbms::Postgres => {
+                "SELECT a.attname FROM pg_attribute a WHERE a.attrelid = to_regclass(format('%I.%I', coalesce(nullif(CAST(? AS TEXT), ''), current_schema()), CAST(? AS TEXT)))
+                    AND a.attnum > 0 AND NOT a.attisdropped AND coalesce(to_jsonb(a) ->> 'attgenerated', '') <> ''"
+            }
+            // Not `EXTRA`: MySQL says `DEFAULT_GENERATED` there of a column with a default that is an expression.
+            Dbms::Mysql | Dbms::Mariadb => {
+                "SELECT column_name FROM information_schema.columns
+                  WHERE table_schema = coalesce(nullif(?, ''), DATABASE()) AND table_name = ? AND coalesce(generation_expression, '') <> ''"
+            }
+            Dbms::SqlServer => {
+                "SELECT c.name FROM sys.columns c JOIN sys.tables t ON t.object_id = c.object_id
+                  WHERE SCHEMA_NAME(t.schema_id) = coalesce(nullif(?, ''), SCHEMA_NAME()) AND t.name = ? AND c.is_computed = 1"
+            }
+            Dbms::Oracle => {
+                "SELECT column_name FROM all_tab_cols
+                  WHERE owner = coalesce(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')) AND table_name = ? AND virtual_column = 'YES'"
+            }
+            Dbms::Other => return None,
+        })
+    }
+
     fn session_query(self) -> Option<&'static str> {
         match self {
             Dbms::Postgres => Some("SELECT pg_backend_pid()"),
@@ -446,9 +473,9 @@ impl Link {
 
 impl Link {
     /// The columns of table `table` as the catalog says (`SQLColumns`, `SQLPrimaryKeys`), in order: each with the
-    /// ODBC type, the server's name of its type and its place in the primary key (0: not in it). None when there
-    /// is no such table.
-    fn columns(&self, catalog: &str, schema: &str, table: &str) -> Result<Vec<(String, i64, String, usize)>, odbc_api::Error> {
+    /// ODBC type, the server's name of its type, its place in the primary key (0: not in it) and whether the server
+    /// works it out (asked of the kind's own catalog: ODBC's does not say). None when there is no such table.
+    fn columns(&self, catalog: &str, schema: &str, table: &str, generated: Option<&str>) -> Result<Vec<Listed>, odbc_api::Error> {
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
         let mut stmt = self.statement()?;
         let watched = self.watch(&mut stmt);
@@ -466,16 +493,30 @@ impl Link {
         let given = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
         let (catalog, schema) = (given(catalog), given(&schema));
         let (_, keys) = read(stmt.primary_keys_cursor(catalog.as_deref(), schema.as_deref(), table)?, usize::MAX, self.dbms)?.unwrap_or_default();
+        drop(_watched);
+        // A kind that cannot say has none: the server refuses a write to one all the same.
+        let generated = match generated {
+            Some(sql) => {
+                let params = [param(&json!(schema.unwrap_or_default()), self.dbms), param(&json!(table), self.dbms)];
+                self.run(sql, &params, usize::MAX, false).ok().and_then(Result::ok).map(|(_, rows, ..)| rows).unwrap_or_default()
+            }
+            None => vec![],
+        };
         Ok(columns
             .iter()
             .map(|c| {
                 let name = text(&c[3]);
                 let key = keys.iter().find(|k| text(&k[3]) == name).and_then(|k| k[4].as_i64()).unwrap_or(0);
-                (name, c[4].as_i64().unwrap_or(0), text(&c[5]).to_lowercase(), usize::try_from(key).unwrap_or(0))
+                let worked_out = generated.iter().any(|g| g.first().is_some_and(|g| text(g) == name));
+                (name, c[4].as_i64().unwrap_or(0), text(&c[5]).to_lowercase(), usize::try_from(key).unwrap_or(0), worked_out)
             })
             .collect())
     }
 }
+
+/// A column as `Link::columns` lists it: its name, ODBC type, the server's name of its type, place in the key, and
+/// whether the server works it out.
+type Listed = (String, i64, String, usize, bool);
 
 /// Schemas of the servers' own tables: never a system's.
 const SYSTEM_SCHEMAS: [&str; 6] = ["sys", "INFORMATION_SCHEMA", "information_schema", "pg_catalog", "guest", "SYS"];
@@ -641,6 +682,8 @@ fn rows_of(cursor: &mut impl Cursor, most: usize, dbms: Dbms) -> Result<Result<R
             return Ok(Err(format!("第 {i} 列“{name}”是二进制数据，这里读不出来：在 sql 里把它写成 {}，或者转成十六进制", dbms.as_text(&name))));
         }
         let how = match ty {
+            // Oracle's driver reads a small integer of its catalog's (`KEY_SEQ`) as 0 into a 64-bit one: its digits.
+            DataType::TinyInt | DataType::SmallInt | DataType::Integer | DataType::BigInt if dbms == Dbms::Oracle => How::Whole,
             DataType::TinyInt | DataType::SmallInt | DataType::Integer | DataType::BigInt => {
                 if cursor.column_is_unsigned(i)? { How::Unsigned } else { How::Signed }
             }
@@ -666,13 +709,25 @@ fn rows_of(cursor: &mut impl Cursor, most: usize, dbms: Dbms) -> Result<Result<R
         columns.push((name, how));
     }
     let mut rows = vec![];
-    let mut text = vec![];
+    let (mut text, mut part) = (vec![], vec![0u16; 32 * 1024]);
     while rows.len() < most {
         let Some(mut row) = cursor.next_row()? else { break };
         let mut values = Vec::with_capacity(columns.len());
         for (i, (_, how)) in (1..).zip(&columns) {
+            // In parts, each as long as the driver says is left, until it says the part fits. Not by the length it
+            // says first, as `get_wide_text` does: MariaDB's says a long text's short, and `get_wide_text` panics.
             let mut text_of = |row: &mut odbc_api::CursorRow| -> Result<Option<String>, odbc_api::Error> {
-                Ok(row.get_wide_text(i, &mut text)?.then(|| String::from_utf16_lossy(&text)))
+                text.clear();
+                loop {
+                    let mut cell = VarCell::<&mut [u16], WideText>::from_buffer(&mut part, Indicator::NoTotal);
+                    row.get_data(i, &mut cell)?;
+                    let Some(bytes) = cell.len_in_bytes() else { return Ok(None) };
+                    let done = cell.is_complete();
+                    text.extend_from_slice(&part[..bytes / 2]);
+                    if done {
+                        return Ok(Some(String::from_utf16_lossy(&text)));
+                    }
+                }
             };
             let v = match how {
                 How::Unsigned => {
@@ -766,7 +821,12 @@ fn stamp(t: &sys::Timestamp) -> String {
 /// boolean as 1 or 0 (as `true`/`false` text on Postgres, which takes no number for a boolean), a list or an object
 /// as its JSON text, null as a null of text, which every type takes.
 fn param(v: &Value, dbms: Dbms) -> Box<dyn InputParameter> {
-    let wide = |s: &str| Box::new(VarWCharBox::from_vec(s.encode_utf16().collect())) as Box<dyn InputParameter>;
+    // MariaDB's driver, turning UTF-16 into the UTF-8 it sends, reads on past the end of a long text of Chinese
+    // (valgrind: by 90 KB past one of 2 MB), which crashed the process: text goes to it as UTF-8 already.
+    let wide = |s: &str| match dbms {
+        Dbms::Mysql | Dbms::Mariadb => Box::new(VarCharBox::from_string(s.to_string())) as Box<dyn InputParameter>,
+        _ => Box::new(VarWCharBox::from_vec(s.encode_utf16().collect())) as Box<dyn InputParameter>,
+    };
     match v {
         Value::Null => Box::new(VarWCharBox::null()),
         Value::Bool(b) if dbms == Dbms::Postgres => wide(if *b { "true" } else { "false" }),
@@ -828,6 +888,49 @@ fn savepoint(text: &str, dbms: Dbms) -> Option<String> {
         _ => None,
     }
 }
+
+/// The connections' threads alive in this process, each counted while it lives.
+static ALIVE: AtomicUsize = AtomicUsize::new(0);
+
+struct Alive;
+
+impl Alive {
+    fn new() -> Alive {
+        ALIVE.fetch_add(1, Ordering::SeqCst);
+        Alive
+    }
+}
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        ALIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A process that exits while a connection's thread lives ends there, with the status it exits with, before the
+/// drivers' own ending runs: Oracle's frees every connection as the process ends (`finiSqora`), one a thread given up
+/// on is still in included, and the process crashed or hung there. Linux's C library only (`on_exit`).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn end_without_drivers() {
+    extern "C" {
+        fn on_exit(ending: extern "C" fn(i32, *mut std::ffi::c_void), arg: *mut std::ffi::c_void) -> i32;
+        fn _exit(status: i32) -> !;
+    }
+    extern "C" fn ending(status: i32, _: *mut std::ffi::c_void) {
+        if ALIVE.load(Ordering::SeqCst) > 0 {
+            // SAFETY: ends the process at once, as it was ending; Rust's own output is written out before `exit`.
+            unsafe { _exit(status) }
+        }
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: `ending` only reads a counter, and may end the process.
+    ONCE.call_once(|| unsafe {
+        on_exit(ending, std::ptr::null_mut());
+    });
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn end_without_drivers() {}
 
 /// The passwords in an ODBC connection string (`PWD=…`, `Password=…`, a value in braces as written), to take out
 /// of anything a driver says before it is logged or shown.
@@ -951,10 +1054,12 @@ impl Odbc {
         let conn = conn.to_string();
         let seconds = until.saturating_duration_since(Instant::now()).as_secs().max(1);
         let live = super::Live::new(name).map_err(|e| failed(&e))?;
+        end_without_drivers();
         std::thread::Builder::new()
             .name("odbc".into())
             .spawn(move || {
                 // Dropped after the link, once its connection has ended.
+                let _alive = Alive::new();
                 let _live = live;
                 let _ending = ending;
                 let opened = (|| -> Result<Opened, odbc_api::Error> {
@@ -1481,11 +1586,13 @@ impl Driver for Odbc {
 
     fn columns(&mut self, table: &str) -> Result<Vec<super::Column>, Fail> {
         let (catalog, schema, table) = (self.catalog.clone(), self.schema.clone(), table.to_string());
-        let got = self.call(move |link| link.columns(&catalog, &schema, &table))?.map_err(|e| self.fail(&e));
+        // Not asked of a server made from Postgres: a question that fails there ends the transaction it is in.
+        let generated = self.dbms.generated().filter(|_| self.dbms != Dbms::Postgres || self.kind == "Postgres");
+        let got = self.call(move |link| link.columns(&catalog, &schema, &table, generated))?.map_err(|e| self.fail(&e));
         let listed = self.alone(got, false)?;
         Ok(listed
             .into_iter()
-            .map(|(name, ty, type_name, key)| {
+            .map(|(name, ty, type_name, key, generated)| {
                 let q = self.quote(&name);
                 // `SQL_BINARY`, `SQL_VARBINARY`, `SQL_LONGVARBINARY`, and types a driver says are another of its own.
                 let binary = matches!(ty, -4..=-2) || ["bytea", "blob", "raw", "image"].iter().any(|t| type_name.contains(t));
@@ -1493,9 +1600,7 @@ impl Driver for Odbc {
                 let kind = if ty == -7 || type_name == "bool" { "boolean".to_string() } else { type_name.clone() };
                 super::Column {
                     key,
-                    // ponytail: ODBC's catalog does not say a column is worked out by the server; one written is
-                    // refused by the server itself.
-                    generated: false,
+                    generated,
                     binary,
                     read: if binary { self.dbms.length(&q, &type_name) } else { q.clone() },
                     text: self.dbms.as_text(&q),
