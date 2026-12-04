@@ -434,6 +434,10 @@ fn carry(s: &Connection, t: &Connection, from: &System, target: &System, plan: &
         crate::canvas::record_of(path).map_or_else(|| path.strip_prefix(end_name.as_str()).is_some_and(|r| r.starts_with('/')), |(id, _)| records.contains(&id))
     };
     move_option(&ss, &ts, crate::canvas::KEY, &|doc| part_els(doc, &edited), put_els)?;
+    // What a wrap said of the 端's files goes with them: which it holds back from visitors, and that its pages are
+    // sent as they came. Left behind, the other system would serve the one and draw the other as templates.
+    move_option(&ss, &ts, crate::site::HELD_BACK, &|doc| part_list(doc, &|p| p.as_str().is_some_and(|p| goes(&end_name, plan.app, p))), put_list)?;
+    move_option(&ss, &ts, crate::site::AS_IS, &|doc| part_keys(doc, &|k| k == end_name), put_keys)?;
     for key in ["member_login", "import_map", "script_origins"] {
         let row: Option<(Option<String>, Option<String>)> = ss.query_row("SELECT published, draft FROM options WHERE key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(db)?;
         if let Some((p, d)) = row {
@@ -578,6 +582,22 @@ fn put_list(doc: Value, more: &Value) -> Value {
     json!(list)
 }
 
+/// An object's entries whose key `goes`, apart.
+fn part_keys(doc: &Value, goes: &dyn Fn(&str) -> bool) -> (Value, Value) {
+    let (out, kept): (serde_json::Map<String, Value>, serde_json::Map<String, Value>) = doc.as_object().cloned().unwrap_or_default().into_iter().partition(|(k, _)| goes(k));
+    (Value::Object(kept), if out.is_empty() { json!([]) } else { Value::Object(out) })
+}
+
+fn put_keys(mut doc: Value, more: &Value) -> Value {
+    if !doc.is_object() {
+        doc = json!({});
+    }
+    for (k, v) in more.as_object().into_iter().flatten() {
+        doc[k] = v.clone();
+    }
+    doc
+}
+
 /// The hand edits (`els`) whose key `goes`, apart.
 fn part_els(doc: &Value, goes: &dyn Fn(&str) -> bool) -> (Value, Value) {
     let mut kept = doc.clone();
@@ -658,5 +678,8 @@ mod tests {
         assert_eq!((kept, put_list(json!([{"name": "c"}]), &out)), (json!([{"name": "a"}]), json!([{"name": "c"}, {"name": "b"}])));
         let (kept, out) = part_els(&json!({"els": {"b/x.html#1": 1, "y.html#2": 2}}), &|k| k.starts_with("b/"));
         assert_eq!((kept, put_els(Value::Null, &out)), (json!({"els": {"y.html#2": 2}}), json!({"els": {"b/x.html#1": 1}})));
+        let (kept, out) = part_keys(&json!({"": {"a": 1}, "shop": {"b": 2}}), &|k| k == "shop");
+        assert_eq!((kept, put_keys(json!({"c": 3}), &out)), (json!({"": {"a": 1}}), json!({"c": 3, "shop": {"b": 2}})));
+        assert_eq!(part_keys(&json!({"": 1}), &|k| k == "shop").1, json!([]), "nothing to move reads as nothing");
     }
 }

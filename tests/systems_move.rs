@@ -180,3 +180,62 @@ async fn a_move_that_fails_half_way_leaves_both_as_they_were() {
     let (s, body) = page(&app, "/b/").await;
     assert!(s == StatusCode::OK && body.contains("乙的任务"), "{body}");
 }
+
+/// A front end wrapped as it came keeps its two marks through a move: the files its wrap held back stay held back,
+/// its pages are still sent as written and not drawn as templates, live and drafted alike; the system it left keeps
+/// no entry for files it no longer has.
+#[tokio::test]
+async fn a_moved_end_keeps_what_its_wrap_held_back_and_sends_its_pages_as_they_came() {
+    use std::io::Write;
+    let zip = |files: &[(&str, &[u8])]| {
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, bytes) in files {
+            w.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            w.write_all(bytes).unwrap();
+        }
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, w.finish().unwrap().into_inner())
+    };
+    let app = pooled_app();
+    // The first admin made: the one who may move an 端 between systems.
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "set_end", json!({ "name": "shop", "title": "商店", "note": "建" }));
+    publish_all(&app);
+    let index: &[u8] = b"<h1>Shop {{ 1 + 1 }}</h1>";
+    ok(&app, &builder(), "wrap_project", json!({ "end": "shop", "zip_base64": zip(&[("index.html", index), ("config.json", b"{\"password\":1}")]), "note": "包进来" }));
+    publish_all(&app);
+    // A second wrap, not published: one more file held back, in the draft only.
+    ok(&app, &builder(), "wrap_project", json!({ "end": "shop", "zip_base64": zip(&[("index.html", index), ("config.json", b"{\"password\":1}"), ("notes.md", b"# private")]), "note": "再包" }));
+    let shop = |app: &Shared| {
+        let app = app.clone();
+        async move {
+            let held = [page_status(&app, "/shop/config.json").await, page_status(&app, "/shop/notes.md").await];
+            let (s, body) = page(&app, "/shop/").await;
+            (held, s, body)
+        }
+    };
+    let (held, s, body) = shop(&app).await;
+    assert_eq!(held, [StatusCode::NOT_FOUND; 2]);
+    assert!(s == StatusCode::OK && body.contains("{{ 1 + 1 }}"), "{s} {body}");
+
+    ok(&app, &builder(), "move_end", json!({ "name": "shop", "to": "store", "new_title": "商店系统", "confirm": "shop", "note": "拆出去" }));
+    let (held, s, body) = shop(&app).await;
+    assert_eq!(held, [StatusCode::NOT_FOUND; 2], "held back after the move");
+    assert!(s == StatusCode::OK && body.contains("{{ 1 + 1 }}"), "sent as it came, not drawn: {s} {body}");
+    // The draft came too: published there, the second wrap's file stays held back.
+    ok(&app, &builder(), "publish", json!({ "system": "store", "note": "发布" }));
+    let (held, s, body) = shop(&app).await;
+    assert_eq!(held, [StatusCode::NOT_FOUND; 2], "held back once the moved draft is published");
+    assert!(s == StatusCode::OK && body.contains("{{ 1 + 1 }}"), "{s} {body}");
+    // What stays behind names none of the files that left.
+    let site = app.site();
+    for preview in [false, true] {
+        let site = site.conn();
+        let held = cms_harness::changes::setting(&site, cms_harness::site::HELD_BACK, preview);
+        assert!(!held.to_string().contains("shop/"), "{held}");
+        assert!(cms_harness::changes::setting(&site, cms_harness::site::AS_IS, preview).get("shop").is_none());
+    }
+}
+
+async fn page_status(app: &Shared, path: &str) -> StatusCode {
+    page(app, path).await.0
+}
