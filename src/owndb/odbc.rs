@@ -1026,10 +1026,11 @@ impl Odbc {
             Ok(Ok(got)) => got,
             Ok(Err(e)) => {
                 let said = record(&e).map(message).unwrap_or_else(|| e.to_string());
-                let said = clean(&said, &secrets);
-                eprintln!("system {name}: connecting to its database through ODBC: {said}");
-                // In words of its own, as the other kinds: what the driver said names the server, the user and the
-                // driver's file, parts of the address, and goes to the log only.
+                // Not even the log has the driver's words, only their code: a password with a `;` in it outside
+                // braces is read as more than one attribute, and a driver may quote the rest as a name it does not
+                // take. What is told is in words of its own, as the other kinds'.
+                let code = record(&e).map_or_else(|| "none".to_string(), |r| format!("{} {}", r.state.as_str(), r.native_error));
+                eprintln!("system {name}: connecting to its database through ODBC failed, the driver's code {code}");
                 let why = match record(&e).map(|r| r.state.as_str().to_string()).as_deref() {
                     // unixODBC takes a name it has no entry for as a file name, so a missing driver says "Can't open lib".
                     Some("IM002") => "地址里的驱动或数据源名在这台服务器上找不到（ODBC 驱动要装在服务器上）".to_string(),
@@ -1040,6 +1041,7 @@ impl Odbc {
                     Some("28000") => "服务器不认这个用户名或密码".to_string(),
                     Some("08001") if said.contains("password authentication failed") => "服务器不认这个用户名或密码".to_string(),
                     Some("HYT00") => format!("等了 {seconds} 秒服务器也没有回应"),
+                    _ if said.contains("certificate") => "数据库服务器的 TLS 证书没有通过这台服务器的验证".to_string(),
                     Some(s) if s.starts_with("08") => "到不了服务器（地址或端口不对，或者服务器没开）".to_string(),
                     _ => "服务器拒绝了连接".to_string(),
                 };

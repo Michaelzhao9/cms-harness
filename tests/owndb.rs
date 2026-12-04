@@ -170,6 +170,10 @@ fn leaky_addresses() -> Vec<String> {
         urls.extend(['@', '/', '?', '#'].map(|c| format!("{kind}://leaky-user:marker{c}secret@127.0.0.1:1/leaky-db")));
     }
     urls.extend(["leaky-user:marker-secret@127.0.0.1:1/leaky-db".into(), "postgress://leaky-user:marker-secret@127.0.0.1:1/leaky-db".into()]);
+    // ODBC, with a `;` in the password outside braces: the driver reads `secret=…` as an attribute of its own.
+    for driver in ["PostgreSQL Unicode", "no-such-driver"] {
+        urls.push(format!("odbc:Driver={{{driver}}};Server=127.0.0.1;Port=1;Database=leaky-db;UID=leaky-user;PWD=marker;secret=marker"));
+    }
     urls
 }
 
@@ -194,7 +198,7 @@ fn a_database_that_cannot_be_reached_is_said_without_its_address_and_the_log_hol
     let me = "a_database_that_cannot_be_reached_is_said_without_its_address_and_the_log_holds_no_part_of_its_password";
     let out = std::process::Command::new(std::env::current_exe().unwrap()).args([me, "--exact", "--nocapture"]).env("HC_TEST_ONLY_CONNECT", "1").output().unwrap();
     let log = String::from_utf8_lossy(&out.stderr);
-    assert!(log.contains("connecting to its Postgres database") && log.contains("connecting to its MySQL database"), "{log}");
+    assert!(log.contains("connecting to its Postgres database") && log.contains("connecting to its MySQL database") && log.contains("through ODBC"), "{log}");
     assert!(!log.contains("marker") && !log.contains("secret"), "{log}");
 }
 
