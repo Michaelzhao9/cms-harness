@@ -572,6 +572,28 @@ async fn the_rules_written_at_publish_weigh_and_stand_as_the_preview_s() {
     assert!(preview.find("<style data-hc-canvas>").unwrap() > preview.find("<!-- /hc:edits -->").unwrap(), "{preview}");
 }
 
+/// A page's script can ask for edits under ever new names: an element takes them for so many things drawn in it.
+#[tokio::test]
+async fn an_element_takes_edits_for_so_many_things_drawn_in_it() {
+    let (app, s) = app_page("", APP_PAGE).await;
+    let style = |n: usize, value: &'static str| (format!("index.html#7 > ul.list > li.row:nth-of-type({n})"), value);
+    for n in 1..=100 {
+        let (src, value) = style(n, "1px 2px");
+        let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", &src), ("tag", "li"), ("prop", "translate"), ("value", value)]).await;
+        assert_eq!(status, StatusCode::OK, "{n}: {body}");
+    }
+    let (src, value) = style(101, "1px 2px");
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", &src), ("tag", "li"), ("prop", "translate"), ("value", value)]).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.contains("已经有 100 处手动调整"), "{body}");
+    assert_eq!(cms_harness::changes::setting(&app.conn(), "canvas", true)["els"].as_object().unwrap().len(), 100);
+    // One that has edits still takes more, and the element itself does.
+    let (src, value) = style(7, "#ff0000");
+    for (src, tag) in [(src.as_str(), "li"), ("index.html#7", "div")] {
+        let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", src), ("tag", tag), ("prop", "color"), ("value", value)]).await;
+        assert_eq!(status, StatusCode::OK, "{src}: {body}");
+    }
+}
+
 /// The frame's own naming of what a script draws (preview.js, run as it is in QuickJS over a few stand-in elements):
 /// a kind is not narrowed by attributes a script writes for some views only, and this one alone is bound to its place
 /// even where the page shows one of its kind.

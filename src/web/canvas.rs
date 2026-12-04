@@ -117,6 +117,9 @@ fn element(conn: &Connection, src: &str, expect: &str) -> Result<(String, String
     Ok((path, source, tag))
 }
 
+/// How many of the things a page's script draws inside one element may have hand edits of their own.
+const DRAWN_KEYS: usize = 100;
+
 /// What can be done to an element a page's script draws, besides its look and its words.
 const DRAWN: &str = "这个元素是页面的脚本画出来的：在画板上只能改它的样子（也可以在某个宽度隐藏它）和写死在网页文件里的字；删掉、复制、挪位置、加东西进去，请在对话里说。";
 
@@ -449,6 +452,12 @@ pub async fn style(app: Office, Extension(user): Extension<AdminUser>, Form(f): 
                 let entry = stage(&app, &conn, &user, &path, &new, &what)?;
                 return done(&conn, json!({ "old": was, "entry": entry, "reload": true }));
             }
+        }
+        // What a script draws can be named in endless ways: an element takes edits for so many of them, no more.
+        let base = key(&path, &tag);
+        let drawn = old["els"].as_object().into_iter().flatten().filter(|(key, _)| key.strip_prefix(base.as_str()).is_some_and(|r| r.starts_with(' '))).count();
+        if sub.is_some() && value.is_some() && old["els"].get(&k).is_none() && drawn >= DRAWN_KEYS {
+            return Err(bad(format!("这个元素里脚本画的东西已经有 {DRAWN_KEYS} 处手动调整了，不能再加：请先清掉一些，或者在对话里说。")));
         }
         let doc = canvas::set_style(&old, &k, &fp, page, &f.tier, &f.prop, value).map_err(bad)?;
         let entry = put_styles(&conn, &user, at, &old, &doc, &k, &label, &fp)?;
