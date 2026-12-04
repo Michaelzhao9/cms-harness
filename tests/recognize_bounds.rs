@@ -186,14 +186,14 @@ fn writes_do_not_wait_for_recognizing() {
         (out, t.elapsed())
     });
     let seen = Instant::now();
-    while cms_harness::recognize::state(&sys, "").0.is_null() {
+    while cms_harness::recognize::state(&sys, &sys.read(), "").0.is_null() {
         assert!(seen.elapsed() < Duration::from_secs(120), "recognizing never began");
         std::thread::sleep(Duration::from_millis(1));
     }
     let t = Instant::now();
     drop(sys.conn());
     let waited = t.elapsed();
-    let during = !cms_harness::recognize::state(&sys, "").0.is_null();
+    let during = !cms_harness::recognize::state(&sys, &sys.read(), "").0.is_null();
     let (out, took) = wrapping.unwrap().join().unwrap();
     println!("a write waited {waited:?} while recognizing ({during}); the wrap's call took {took:?}; recognizing took {} ms", out["recognized"]["ms"]);
     assert!(during, "the write was made while recognizing: {}", out["recognized"]);

@@ -103,7 +103,7 @@ fn field<'a>(family: &'a Value, name: &str) -> &'a Value {
 }
 
 fn rerun(app: &Shared) -> Value {
-    recognize::run(&app.conn(), &builder(), "", "再认一次").unwrap()
+    recognize::run(&app.site(), &app.conn(), &builder(), "", "再认一次").unwrap()
 }
 
 /// A person renames the products and their model field, and says the contact page is a page of its own.
@@ -195,6 +195,100 @@ fn what_was_recognized_reads_back_through_the_tool() {
     let goods = after["lists"].as_array().unwrap().iter().find(|l| l["id"] == id.as_str()).unwrap_or_else(|| panic!("{after:#}"));
     assert_eq!(goods["name"], "Goods");
     assert!(goods["fields"].as_array().unwrap().iter().any(|f| f["id"] == model.as_str() && f["name"] == "Code"), "{goods:#}");
+}
+
+/// What was recognized is not worked out again to be read: a read after recognizing reads the pages for the print
+/// and those of the rows it gives, and no other; a picture given new bytes or a publish leaves nothing to work out
+/// again; and every way the drafts change what was seen is seen at the next read: a page written, deleted, its
+/// deletion discarded, a version restored, a release undone, a new surface. (The print reads every page until the
+/// counter of what the drafts change is in; then a read reads the pages of its rows alone.)
+#[test]
+fn what_was_recognized_is_read_without_reading_the_site_again_until_it_changes() {
+    let app = app();
+    wrap(&app, &site(), false);
+    // What a read gives, and how many pages it read for it.
+    let read = |args: Value| {
+        let before = recognize::pages_read();
+        let out = ok(&app, &reader(), "read_recognized", args);
+        let pages = recognize::pages_read() - before;
+        (out, pages)
+    };
+    let print = site().iter().filter(|(p, _)| p.ends_with(".html")).count() as u64;
+    let given = |out: &Value| print + out["lists"].as_array().unwrap().iter().map(|l| l["rows"].as_array().map_or(0, Vec::len) as u64).sum::<u64>();
+    let (first, pages) = read(json!({ "rows": 2 }));
+    assert_eq!(pages, given(&first), "the first read after recognizing reads the pages of the print and its rows, no more");
+    let (again, pages) = read(json!({ "rows": 2 }));
+    assert_eq!((pages, &again), (given(&again), &first));
+
+    // New bytes for a picture, at its path: nothing seen changes.
+    cms_harness::changes::stage_bytes(&app.conn(), &builder(), "img/w1.jpg", b"\x89PNG\r\n\x1a\nnew", "换图").unwrap();
+    let (after, pages) = read(json!({ "rows": 2 }));
+    assert_eq!((pages, &after["lists"]), (given(&after), &first["lists"]), "a picture's bytes are not what was seen");
+
+    // A publish leaves the drafts as they were: nothing seen changes.
+    ok(&app, &builder(), "publish", json!({ "note": "发" }));
+    let (after, pages) = read(json!({ "rows": 2 }));
+    assert_eq!((pages, &after["lists"]), (given(&after), &first["lists"]), "published as it was");
+
+    // Each change is seen at the next read: the products' count, and what the first product is called.
+    let products = first["lists"].as_array().unwrap().iter().find(|l| l["name"] == "Products").unwrap()["id"].as_str().unwrap().to_string();
+    let title_field = first["lists"].as_array().unwrap().iter().find(|l| l["id"] == products.as_str()).unwrap()["fields"].as_array().unwrap().iter().find(|f| f["role"] == "title").unwrap_or_else(|| panic!("{first:#}"))["id"].as_str().unwrap().to_string();
+    let seen = |what: &str| {
+        let out = ok(&app, &reader(), "read_recognized", json!({ "list": products, "rows": 50 }));
+        let list = &out["lists"][0];
+        let one = list["rows"].as_array().unwrap().iter().find(|r| r["page"] == "item-1.html").map(|r| r["values"][&title_field].clone());
+        (list["pages"].as_u64().unwrap(), one.unwrap_or(Value::Null), what.to_string())
+    };
+    let title = |t: &str| item(1).replace("Widget 1", t);
+    assert_eq!(seen("as wrapped"), (12, json!("Widget 1"), "as wrapped".into()));
+    ok(&app, &builder(), "delete_site_file", json!({ "path": "item-1.html", "note": "删" }));
+    assert_eq!(seen("deleted").0, 11);
+    ok(&app, &builder(), "discard_draft", json!({ "target": "file:item-1.html" }));
+    assert_eq!(seen("deletion discarded"), (12, json!("Widget 1"), "deletion discarded".into()));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "item-1.html", "content": title("Gadget One"), "note": "改" }));
+    assert_eq!(seen("written"), (12, json!("Gadget One"), "written".into()));
+    let one = ok(&app, &builder(), "publish", json!({ "note": "再发" }))["release_id"].as_i64().unwrap();
+    assert_eq!(seen("published"), (12, json!("Gadget One"), "published".into()));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "item-1.html", "content": title("Gadget Two"), "note": "再改" }));
+    let two = ok(&app, &builder(), "publish", json!({ "note": "又发" }))["release_id"].as_i64().unwrap();
+    assert_eq!(seen("published again"), (12, json!("Gadget Two"), "published again".into()));
+    let versions = ok(&app, &reader(), "list_versions", json!({ "target": "file:item-1.html" }));
+    let first_version = versions.as_array().unwrap().iter().find(|v| v["release_id"] == one).unwrap_or_else(|| panic!("{versions:#}"))["id"].clone();
+    ok(&app, &builder(), "restore_version", json!({ "target": "file:item-1.html", "version_id": first_version, "note": "恢复" }));
+    assert_eq!(seen("version restored"), (12, json!("Gadget One"), "version restored".into()));
+    ok(&app, &builder(), "discard_draft", json!({ "target": "file:item-1.html" }));
+    assert_eq!(seen("restore discarded"), (12, json!("Gadget Two"), "restore discarded".into()));
+    ok(&app, &builder(), "undo_release", json!({ "release_id": two, "note": "撤" }));
+    assert_eq!(seen("release undone"), (12, json!("Gadget One"), "release undone".into()));
+    // Pages in a folder a new surface takes are its, no longer the site's.
+    let pictures = |out: &Value| out["picture_count"].as_u64().unwrap();
+    let before = pictures(&read(json!({ "rows": 0 })).0);
+    ok(&app, &builder(), "set_end", json!({ "name": "img", "title": "图", "note": "新端" }));
+    assert!(pictures(&read(json!({ "rows": 0 })).0) < before, "the pictures in img/ are the new surface's");
+}
+
+/// What the last recognizing found is kept in the database: a server started again on it (here: another data
+/// folder on the same database, as after a restore) shows it on the fit page and in `read_recognized`.
+#[tokio::test]
+async fn what_the_last_recognizing_found_is_there_after_a_restart() {
+    let db = temp_dir().join("harness.db");
+    let open = |dir: &std::path::Path| cms_harness::App::new(ledger_in(dir), cms_harness::store::setup(cms_harness::db::Connection::open(&db).unwrap()).unwrap(), dir.to_path_buf(), "http://127.0.0.1:4200".into(), "测试站".into());
+    let first = open(&temp_dir());
+    let wrapped = wrap(&first, &site(), false);
+    assert_eq!(wrapped["recognized"]["lens"], LENS, "{}", wrapped["recognized"]);
+    let again = open(&temp_dir());
+    let seen = ok(&again, &reader(), "read_recognized", json!({ "rows": 0 }));
+    assert_eq!((&seen["recognizing"], &seen["last_run"]["lens"], &seen["last_run"]["pages"]), (&Value::Null, &json!(LENS), &wrapped["recognized"]["pages"]), "{}", seen["last_run"]);
+    let s = admin_session(&again, "builder").await;
+    let (_, _, page) = get_with(&again, "/admin/env/fit?end=", Some(&s.0)).await;
+    assert!(page.contains("认出来的规则记在") && page.contains("Products"), "{page}");
+
+    // A server that stopped while recognizing: begun and never ended, said as such.
+    again.conn().execute("UPDATE recognize_runs SET outcome = '{\"begun\":true}'", []).unwrap();
+    let seen = ok(&again, &reader(), "read_recognized", json!({ "rows": 0 }));
+    assert!(seen["last_error"].as_str().is_some_and(|e| e.contains("服务器中途停了")), "{seen:#}");
+    let (_, _, page) = get_with(&again, "/admin/env/fit?end=", Some(&s.0)).await;
+    assert!(page.contains("服务器中途停了"), "{page}");
 }
 
 #[test]

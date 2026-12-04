@@ -93,7 +93,7 @@ fn show(app: &Office, user: &AdminUser, params: &Params) -> Result<Out, Out> {
     if crate::reach::Reach::of(&conn, &user.actor()).is_some_and(|r| !r.end(&end)) {
         return Err(Out::Fail(StatusCode::FORBIDDEN, "这个端不在你管的范围里。".into()));
     }
-    let seen = crate::recognize::seen_on(&conn, &end).map_err(internal)?;
+    let seen = crate::recognize::seen_on(&app.sys, &conn, &end).map_err(internal)?;
     let grouped: Vec<(String, Value)> = seen.pictures.iter().map(|p| group_of(p, &seen)).collect();
     // The groups in the order a person looks for them: on every page, then each field, then the rest.
     let rank = |k: &str| match k {

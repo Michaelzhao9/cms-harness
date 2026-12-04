@@ -133,7 +133,7 @@ fn the_admin_shows_what_the_generated_export_needs_or_a_known_difference() {
     let app = app();
     recognized(&app, "", ok(&app, &builder(), "wrap_project", json!({ "end": "", "zip_base64": zip_of(&files_under(&out.join("site"))), "replace": false, "note": "把现成的网站包进来" })));
     let conn = app.conn();
-    let seen = recognize::read_all(&conn, "").unwrap();
+    let seen = recognize::read_all(&app.site(), &conn, "").unwrap();
     let files = site::files_dir(&app.data_dir, cms_harness::systems::SITE);
     let (snap, odd) = snapshot(&seen, |path| sha256(&site::bytes(&conn, &files, Mode::Preview, path).unwrap().unwrap_or_else(|| panic!("{path}: not stored"))));
     let snap_file = out.join("snapshot.json");

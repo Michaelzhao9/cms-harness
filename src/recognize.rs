@@ -18,6 +18,33 @@ use std::rc::Rc;
 
 /// Where the lens is kept: among the system's own back-end files, drafted like them.
 pub const LENS: &str = "_server/lens.json";
+
+/// How the last recognizing of each surface behind a wrap ended (`last_run`), kept over a restart.
+pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS recognize_runs(surface TEXT PRIMARY KEY, outcome TEXT NOT NULL);";
+
+/// The print of what recognizing reads on surface `end` (read with `with`, a connection at a time): the same
+/// while nothing it reads changes, whatever writes it. For now the files themselves, hashed: their paths, and the
+/// texts of the pages, the stylesheets and the lens, so every page is read; the counter of what the drafts change
+/// takes its place once it is in, and reading what was recognized then reads no page but those of its rows. A
+/// picture's bytes are not in it: nothing recognized reads them.
+fn print_of(with: &dyn Fn(&mut Reading), end: &str) -> Result<u64, String> {
+    let mut input = Err(String::new());
+    with(&mut |c| input = gather(c, end));
+    let input = input?;
+    let mut h = fnv(FNV, end.as_bytes());
+    for f in &input.files {
+        h = fnv(fnv(h, b"\0"), f.as_bytes());
+    }
+    let pages: Vec<&str> = input.pages.iter().map(String::as_str).collect();
+    Texts::Rows(with).each(&pages, &mut |k, s| {
+        h = fnv(fnv(fnv(h, b"\0"), pages[k].as_bytes()), s.as_bytes());
+        true
+    })?;
+    for (p, s) in &input.css {
+        h = fnv(fnv(fnv(h, b"\0"), p.as_bytes()), s.as_bytes());
+    }
+    Ok(fnv(fnv(h, b"\0"), input.lens_text.as_deref().unwrap_or_default().as_bytes()))
+}
 /// Pages whose own parts (their skeleton less their language's frame, `frame_of`) share this much (Jaccard over
 /// element paths) are one family: so how large a frame two page types share decides nothing. Swept on the generated
 /// exports (small, large, huge) with the same rule written apart: from 0.4 to 0.8 the families are those the whole
@@ -1341,6 +1368,7 @@ impl Texts<'_> {
                 for (c, few) in paths.chunks(AT_ONCE).enumerate() {
                     with(&mut |conn| {
                         for (k, p) in few.iter().enumerate() {
+                            READ.with(|n| n.set(n.get() + 1));
                             match crate::site::file(conn, Mode::Preview, p) {
                                 Ok(text) => go = f(c * AT_ONCE + k, text.as_deref().unwrap_or_default()),
                                 Err(e) => (out, go) = (Err(e), false),
@@ -1358,6 +1386,16 @@ impl Texts<'_> {
             }
         }
     }
+}
+
+thread_local! {
+    static READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many pages recognizing and reading what was recognized have read on this thread so far: for measuring what
+/// a read costs.
+pub fn pages_read() -> u64 {
+    READ.with(std::cell::Cell::get)
 }
 
 /// A set of page numbers, a bit each.
@@ -2179,26 +2217,6 @@ struct Input {
     lens: Value,
 }
 
-impl Input {
-    /// One number for all of it, its pages' texts (read from `texts`) included: what is worked out of it holds while
-    /// this stays the same.
-    fn print(&self, texts: &Texts) -> Result<u64, String> {
-        let mut h = fnv(FNV, self.end.as_bytes());
-        for f in &self.files {
-            h = fnv(fnv(h, b"\0"), f.as_bytes());
-        }
-        let pages: Vec<&str> = self.pages.iter().map(String::as_str).collect();
-        texts.each(&pages, &mut |k, s| {
-            h = fnv(fnv(fnv(h, b"\0"), pages[k].as_bytes()), s.as_bytes());
-            true
-        })?;
-        for (p, s) in &self.css {
-            h = fnv(fnv(fnv(h, b"\0"), p.as_bytes()), s.as_bytes());
-        }
-        Ok(fnv(fnv(h, b"\0"), self.lens_text.as_deref().unwrap_or_default().as_bytes()))
-    }
-}
-
 fn gather(conn: &Connection, end: &str) -> Result<Input, String> {
     let (files, pages) = surface(conn, end)?;
     let css = files.iter().filter(|f| f.ends_with(".css")).filter_map(|f| Some((f.clone(), crate::site::file(conn, Mode::Preview, f).ok()??))).collect();
@@ -2242,14 +2260,16 @@ fn keep(conn: &Connection, actor: &Actor, new: &Value, had: bool, note: &str, su
     Ok(())
 }
 
-/// Recognizes surface `end` of a wrapped site and drafts the lens (only when there is something to keep: a family,
-/// or a lens already), here and now on `conn`, however long it takes. What was found, for the person; the site's
-/// own files are only read.
-pub fn run(conn: &Connection, actor: &Actor, end: &str, note: &str) -> Result<Value, String> {
+/// Recognizes surface `end` of a wrapped site (`sys`) and drafts the lens (only when there is something to keep: a
+/// family, or a lens already), here and now on `conn`, however long it takes; what is recognized is then worked out
+/// and kept, so that reading it reads no page. What was found, for the person; the site's own files are only read.
+pub fn run(sys: &crate::System, conn: &Connection, actor: &Actor, end: &str, note: &str) -> Result<Value, String> {
     let input = gather(conn, end)?;
     let texts = Texts::Rows(&|f| f(conn));
     let (new, mut summary) = contained(|| work(&input, &texts, &|| false))??.unwrap_or_default();
     keep(conn, actor, &new, input.lens_text.is_some(), note, &mut summary)?;
+    // A read works it out again if this did not.
+    let _ = work_out(sys, &|f| f(conn), end, None);
     Ok(summary)
 }
 
@@ -2265,6 +2285,8 @@ struct Run {
     pages: std::sync::atomic::AtomicUsize,
     started: std::time::Instant,
     stop: std::sync::atomic::AtomicBool,
+    /// How it ended is written (`recognize_runs`): what is left is working out what reading it needs.
+    told: std::sync::atomic::AtomicBool,
 }
 
 impl Run {
@@ -2276,25 +2298,23 @@ impl Run {
 /// A database (by its folder) and a surface of it.
 type Key = (std::path::PathBuf, String);
 
-/// The recognitions under way, and how the last one of each surface that went on behind a wrap ended (`last_run`).
+/// The recognitions under way.
 static RUNS: std::sync::Mutex<Vec<(Key, std::sync::Arc<Run>)>> = std::sync::Mutex::new(Vec::new());
 static ENDED: std::sync::Condvar = std::sync::Condvar::new();
-static LAST: std::sync::Mutex<Vec<(Key, Value)>> = std::sync::Mutex::new(Vec::new());
 
 fn runs() -> std::sync::MutexGuard<'static, Vec<(Key, std::sync::Arc<Run>)>> {
     RUNS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A new run of `key`: the one before it, if still going, is told to stop, and how it ended is forgotten.
+/// A new run of `key`: the one before it, if still going, is told to stop.
 fn begin(key: &Key) -> std::sync::Arc<Run> {
-    let run = std::sync::Arc::new(Run { pages: Default::default(), started: std::time::Instant::now(), stop: Default::default() });
+    let run = std::sync::Arc::new(Run { pages: Default::default(), started: std::time::Instant::now(), stop: Default::default(), told: Default::default() });
     let mut all = runs();
     for (_, r) in all.iter().filter(|(k, _)| k == key) {
         r.stop.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     all.retain(|(k, _)| k != key);
     all.push((key.clone(), run.clone()));
-    LAST.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, _)| k != key);
     run
 }
 
@@ -2312,7 +2332,8 @@ impl Drop for Ending {
     }
 }
 
-/// Waits until no recognition of surface `end` of `sys` is under way.
+/// Waits until no recognition of surface `end` of `sys` is under way, the work after it that makes reading it read
+/// no page included.
 pub fn settled(sys: &crate::System, end: &str) {
     let key: Key = (sys.dir.clone(), end.to_string());
     let mut all = runs();
@@ -2322,19 +2343,38 @@ pub fn settled(sys: &crate::System, end: &str) {
 }
 
 /// The recognition of surface `end` of `sys` under way (`{pages, seconds}`, else null), and the error the last one
-/// ended in (else null).
-pub fn state(sys: &crate::System, end: &str) -> (Value, Value) {
+/// ended in (else null); `conn` is `sys`'s.
+pub fn state(sys: &crate::System, conn: &Connection, end: &str) -> (Value, Value) {
     let key: Key = (sys.dir.clone(), end.to_string());
-    let going = runs().iter().find(|(k, _)| *k == key).map_or(Value::Null, |(_, r)| json!({ "pages": r.pages.load(std::sync::atomic::Ordering::SeqCst), "seconds": r.started.elapsed().as_secs() }));
-    (going, last_run(sys, end)["error"].clone())
+    let going = runs().iter().find(|(k, r)| *k == key && !r.told.load(std::sync::atomic::Ordering::SeqCst)).map_or(Value::Null, |(_, r)| json!({ "pages": r.pages.load(std::sync::atomic::Ordering::SeqCst), "seconds": r.started.elapsed().as_secs() }));
+    (going, last_run(sys, conn, end)["error"].clone())
 }
 
+const CUT_SHORT: &str = "上次认网站没有认完：服务器中途停了。再包进来一次就会重新认。";
+
 /// How the last recognizing of surface `end` of `sys` that went on behind a wrap ended, whether or not the wrap
-/// waited for it: what it found, as a wrap gives it (`not_kept` saying why the lens was not drafted), or
-/// `{"error": …}`; `Value::Null` while none has ended since the last one began.
-pub fn last_run(sys: &crate::System, end: &str) -> Value {
+/// waited for it, and over a restart of the server: what it found, as a wrap gives it (`not_kept` saying why the
+/// lens was not drafted), or `{"error": …}`; `Value::Null` while one is under way, and before any. `conn` is `sys`'s.
+pub fn last_run(sys: &crate::System, conn: &Connection, end: &str) -> Value {
+    let outcome: Option<String> = conn.query_row("SELECT outcome FROM recognize_runs WHERE surface = ?1", [end], |r| r.get(0)).ok();
+    let outcome = outcome.and_then(|o| serde_json::from_str::<Value>(&o).ok()).unwrap_or(Value::Null);
+    if outcome["begun"] != true {
+        return outcome;
+    }
+    // Begun and not ended: under way here, or cut short by the server stopping.
     let key: Key = (sys.dir.clone(), end.to_string());
-    LAST.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key).map_or(Value::Null, |(_, v)| v.clone())
+    match runs().iter().any(|(k, _)| *k == key) {
+        true => Value::Null,
+        false => json!({ "error": CUT_SHORT }),
+    }
+}
+
+/// Writes how the recognizing of surface `end` ended (or that it began, `{"begun": true}`), for `last_run`. What
+/// cannot be written is said on stderr: the work itself is done.
+fn tell(conn: &Connection, end: &str, outcome: &Value) {
+    if let Err(e) = conn.execute("INSERT OR REPLACE INTO recognize_runs(surface, outcome) VALUES (?1, ?2)", crate::db::params![end, outcome.to_string()]) {
+        eprintln!("recognize {end:?}: how it went could not be written: {e}");
+    }
 }
 
 thread_local! {
@@ -2347,10 +2387,14 @@ thread_local! {
 /// let the system's writer go. Recognizing never makes a wrap fail: its files are in by then.
 pub fn after_wrap(app: &crate::App, sys: &crate::System, conn: &Connection, actor: &Actor, end: &str, note: &str) -> Value {
     let Some(shared) = app.system(&sys.name) else {
-        return run(conn, actor, end, note).unwrap_or_else(|e| json!({ "error": e }));
+        let out = run(sys, conn, actor, end, note).unwrap_or_else(|e| json!({ "error": e }));
+        tell(conn, end, &out);
+        return out;
     };
     let key: Key = (sys.dir.clone(), end.to_string());
     let task = begin(&key);
+    // What the run before it found is no longer what is there.
+    tell(conn, end, &json!({ "begun": true }));
     let (tx, rx) = std::sync::mpsc::sync_channel::<Value>(1);
     let (who, end, note) = (actor.clone(), end.to_string(), note.to_string());
     // Made here, so that a thread that never starts ends its run too.
@@ -2358,14 +2402,20 @@ pub fn after_wrap(app: &crate::App, sys: &crate::System, conn: &Connection, acto
     let spawned = std::thread::Builder::new().name("recognize".into()).spawn(move || {
         let ending = ending;
         let out = behind(&shared, &ending.0, &ending.1, &who, &end, &note).unwrap_or_else(|e| json!({ "error": e }));
-        // Kept before the run ends (`Ending`), so that whoever sees it is no longer under way finds how it ended.
-        if newest(&ending.0, &ending.1) {
+        // Written before the run ends (`Ending`), so that whoever sees it is no longer under way finds how it ended.
+        let newest = newest(&ending.0, &ending.1);
+        if newest {
             if let Some(e) = out["error"].as_str() {
                 eprintln!("recognize {:?} {:?}: {e}", ending.0 .0, ending.0 .1);
             }
-            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-            last.retain(|(k, _)| *k != ending.0);
-            last.push((ending.0.clone(), out.clone()));
+            tell(&shared.conn(), &end, &out);
+            ending.1.told.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        // What reading it needs, worked out before the wrap's answer and while the run still counts as under way
+        // (`settled` waits for it), a reader taken for a few pages at a time; a read works it out again if this did
+        // not.
+        if out["error"].is_null() && newest {
+            let _ = work_out(&shared, &|f| f(&shared.read()), &end, None);
         }
         let _ = tx.send(out);
     });
@@ -2483,25 +2533,67 @@ pub struct Seen {
     pub orphaned: Vec<Value>,
 }
 
-/// The last few surfaces worked out, each by the print of what it was worked out of (`Input::print`).
-static SEEN: std::sync::Mutex<Vec<(u64, std::sync::Arc<Seen>)>> = std::sync::Mutex::new(Vec::new());
-const SEEN_KEPT: usize = 2;
+/// What is recognized on a surface, with the surface's files, which reading it needs besides.
+struct Kept {
+    files: Vec<String>,
+    seen: std::sync::Arc<Seen>,
+}
 
-/// What is recognized on the surface `input` is of, its pages read from `texts`. Worked out once for the same files:
-/// a later call that finds them as they were gives what was worked out then.
-fn seen(input: &Input, texts: &Texts) -> Result<std::sync::Arc<Seen>, String> {
-    let print = input.print(texts)?;
-    if let Some((_, s)) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(p, _)| *p == print) {
-        return Ok(s.clone());
+/// The surfaces worked out, each with the print it was worked out at (`print_of`), the last used last.
+static SEEN: std::sync::Mutex<Vec<(Key, u64, std::sync::Arc<Kept>)>> = std::sync::Mutex::new(Vec::new());
+/// The pages of the surfaces kept, at most, but the one used last: what a server holds for them is bounded.
+const SEEN_PAGES: usize = 1_000_000;
+/// Held by a read that works a surface out: another read waits for it, then finds it kept rather than working it
+/// out again beside it. Not by a recognizing, which reads on connections of its own while a read holds one.
+// ponytail: one lock for every database; one a database if reads of different systems wait on each other.
+static WORKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// What was kept of surface `end` of `sys` when its database's print was `print`, made the last used.
+fn kept_at(sys: &crate::System, end: &str, print: u64) -> Option<std::sync::Arc<Kept>> {
+    let mut all = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let at = all.iter().position(|(k, p, _)| k.0 == sys.dir && k.1 == end && *p == print)?;
+    let one = all.remove(at);
+    let kept = one.2.clone();
+    all.push(one);
+    Some(kept)
+}
+
+/// What is recognized on surface `end` of `sys`, read on `conn`: worked out once while nothing it is worked out of
+/// changes; a read after that reads no page for it.
+fn kept_on(sys: &crate::System, conn: &Connection, end: &str) -> Result<std::sync::Arc<Kept>, String> {
+    let with = |f: &mut Reading| f(conn);
+    let now = print_of(&with, end)?;
+    if let Some(kept) = kept_at(sys, end, now) {
+        return Ok(kept);
     }
-    let made = std::sync::Arc::new(contained(|| see(input, texts))??);
-    let mut kept = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    kept.retain(|(p, _)| *p != print);
-    kept.push((print, made.clone()));
-    if kept.len() > SEEN_KEPT {
-        kept.remove(0);
+    let _one = WORKING.lock().unwrap_or_else(|e| e.into_inner());
+    work_out(sys, &with, end, Some(now))
+}
+
+/// Surface `end` of `sys` worked out, read with `with` (a connection a few pages at a time), and kept when its
+/// print (`print`, if just read) was the same before and after: nothing it read changed meanwhile.
+fn work_out(sys: &crate::System, with: &dyn Fn(&mut Reading), end: &str, print: Option<u64>) -> Result<std::sync::Arc<Kept>, String> {
+    let before = match print {
+        Some(p) => p,
+        None => print_of(with, end)?,
+    };
+    if let Some(kept) = kept_at(sys, end, before) {
+        return Ok(kept);
     }
-    Ok(made)
+    let mut input = Err(String::new());
+    with(&mut |c| input = gather(c, end));
+    let input = input?;
+    let seen = contained(|| see(&input, &Texts::Rows(with)))??;
+    let kept = std::sync::Arc::new(Kept { files: input.files, seen: std::sync::Arc::new(seen) });
+    if print_of(with, end)? == before {
+        let mut all = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|(k, _, _)| !(k.0 == sys.dir && k.1 == end));
+        all.push(((sys.dir.clone(), end.to_string()), before, kept.clone()));
+        while all.len() > 1 && all.iter().map(|(_, _, k)| k.seen.pages.len()).sum::<usize>() > SEEN_PAGES {
+            all.remove(0);
+        }
+    }
+    Ok(kept)
 }
 
 /// Each page read and parsed once: the family it is in by the lens, the picture files and forms it has.
@@ -2690,8 +2782,9 @@ fn cut(v: Value, chars: usize, items: usize, cuts: &mut usize) -> Value {
 
 /// What `read` gives, from `seen` and the surface it was worked out of (`input`, its pages read from `texts`): `rows`
 /// items of each list from `offset`, words cut at `chars`. Only the pages of the rows given are read.
-fn answer(seen: &Seen, input: &Input, texts: &Texts, rows: usize, offset: usize, list: Option<&str>, chars: usize) -> Result<Value, String> {
-    let files = Files::of(&input.end, input.files.iter().map(String::as_str));
+fn answer(kept: &Kept, end: &str, texts: &Texts, rows: usize, offset: usize, list: Option<&str>, chars: usize) -> Result<Value, String> {
+    let seen = &kept.seen;
+    let files = Files::of(end, kept.files.iter().map(String::as_str));
     let path = |n: &u32| seen.pages[*n as usize].as_str();
     let mut truncated = serde_json::Map::new();
     let mut cuts = 0usize;
@@ -2750,7 +2843,7 @@ fn answer(seen: &Seen, input: &Input, texts: &Texts, rows: usize, offset: usize,
         truncated.insert("values".into(), json!(cuts));
     }
     Ok(json!({
-        "end": input.end,
+        "end": end,
         "lens": if seen.lens.is_null() { Value::Null } else { json!(LENS) },
         "lists": lists,
         "listings": listings,
@@ -2829,10 +2922,9 @@ pub fn read(sys: &crate::System, conn: &Connection, end: &str, rows: usize, offs
         let known: Vec<&str> = ends.iter().map(|e| e.name.as_str()).collect();
         return Err(format!("没有叫“{end}”的端。现有的端：{}；网站本身用空的名字。", if known.is_empty() { "只有网站本身".to_string() } else { known.join("、") }));
     }
-    let input = gather(conn, end)?;
+    let kept = kept_on(sys, conn, end)?;
     let texts = Texts::Rows(&|f| f(conn));
-    let seen = seen(&input, &texts)?;
-    let mut out = contained(|| answer(&seen, &input, &texts, rows.min(MAX_ROWS), offset, list, VALUE_CHARS))??;
+    let mut out = contained(|| answer(&kept, end, &texts, rows.min(MAX_ROWS), offset, list, VALUE_CHARS))??;
     // The bytes of each picture given, as stored: a reference says them, a row's are read. Never kept with what was
     // seen, which a picture's new bytes do not change.
     for p in out["pictures"].as_array_mut().into_iter().flatten() {
@@ -2848,11 +2940,11 @@ pub fn read(sys: &crate::System, conn: &Connection, end: &str, rows: usize, offs
         p["sha256"] = json!(sha);
         p["size"] = json!(size);
     }
-    let (going, error) = state(sys, end);
+    let (going, error) = state(sys, conn, end);
     out["recognizing"] = going;
     out["last_error"] = error;
     // What the run behind a wrap said, but the lists it found: those are given above, as they are now.
-    out["last_run"] = match last_run(sys, end) {
+    out["last_run"] = match last_run(sys, conn, end) {
         Value::Object(mut o) => {
             o.retain(|k, _| ["pages", "lens", "not_kept", "error"].contains(&k.as_str()));
             Value::Object(o)
@@ -2865,19 +2957,15 @@ pub fn read(sys: &crate::System, conn: &Connection, end: &str, rows: usize, offs
 
 /// Everything recognized on surface `end`, nothing cut: what `read` gives part of. For measuring, and comparing
 /// what one build recognizes with another's; never a tool's answer.
-pub fn read_all(conn: &Connection, end: &str) -> Result<Value, String> {
-    let input = gather(conn, end)?;
-    let texts = Texts::Rows(&|f| f(conn));
-    let seen = seen(&input, &texts)?;
-    answer(&seen, &input, &texts, usize::MAX, 0, None, usize::MAX)
+pub fn read_all(sys: &crate::System, conn: &Connection, end: &str) -> Result<Value, String> {
+    let kept = kept_on(sys, conn, end)?;
+    answer(&kept, end, &Texts::Rows(&|f| f(conn)), usize::MAX, 0, None, usize::MAX)
 }
 
-/// What is recognized on surface `end` (`Seen`), for a screen that shows it: worked out as `read` works it out,
-/// and kept with what `read` keeps.
-pub fn seen_on(conn: &Connection, end: &str) -> Result<std::sync::Arc<Seen>, String> {
-    let input = gather(conn, end)?;
-    let texts = Texts::Rows(&|f| f(conn));
-    seen(&input, &texts)
+/// What is recognized on surface `end` of `sys` (`Seen`), for a screen that shows it: worked out as `read` works it
+/// out, and kept with what `read` keeps.
+pub fn seen_on(sys: &crate::System, conn: &Connection, end: &str) -> Result<std::sync::Arc<Seen>, String> {
+    Ok(kept_on(sys, conn, end)?.seen.clone())
 }
 
 /// Where page `page` of surface `end` shows the picture file `picture` in an `<img>`: the element's number as the
@@ -3023,7 +3111,7 @@ mod tests {
         let input = Input { end: String::new(), files, pages: pages.iter().map(|(p, _)| p.clone()).collect(), css: vec![("a.css".into(), "url(".into())], lens_text: None, lens: lens.clone() };
         let texts = Texts::Held(pages.iter().map(|(p, h)| (p.as_str(), h.as_str())).collect());
         let seen = see(&input, &texts).unwrap();
-        let _ = answer(&seen, &input, &texts, 3, 1, None, 10).unwrap();
+        let _ = answer(&Kept { files: input.files.clone(), seen: std::sync::Arc::new(seen) }, "", &texts, 3, 1, None, 10).unwrap();
         for f in lens["families"].as_array().unwrap() {
             for (_, html) in &pages {
                 let found = fields_in(f, html);

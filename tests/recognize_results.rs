@@ -176,7 +176,7 @@ fn the_same_links_on_every_page_make_no_list_page_and_a_person_can_undo_one() {
     let called = l["families"].as_array().unwrap().iter().find(|f| f["listing_of"].is_string() && f["address"] == "news-#.html").cloned().unwrap_or_else(|| panic!("taken for list pages: {l:#}"));
     l["corrections"]["families"][called["id"].as_str().unwrap()] = json!({ "listing_of": false });
     put_lens(&other, &l);
-    recognize::run(&other.conn(), &builder(), "", "不是列表页").unwrap();
+    recognize::run(&other.site(), &other.conn(), &builder(), "", "不是列表页").unwrap();
     let news = list(&read(&other, ""), "News").clone();
     assert_eq!(news["pages"], 6);
     assert!(news["fields"].as_array().unwrap().iter().any(|f| f["kind"] == "date"), "{news:#}");
@@ -503,7 +503,7 @@ fn a_person_can_move_pages_out_into_a_list_of_their_own() {
     }
     put_lens(&app, &l);
     for _ in 0..2 {
-        recognize::run(&app.conn(), &builder(), "", "再认一次").unwrap();
+        recognize::run(&app.site(), &app.conn(), &builder(), "", "再认一次").unwrap();
         let seen = read(&app, "");
         let gifts = list(&seen, "Gifts");
         assert_eq!(gifts["id"], "0gifts", "{gifts:#}");

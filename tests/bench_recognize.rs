@@ -125,6 +125,12 @@ fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
+/// The machine's load averages over 1, 5 and 15 minutes, as printed beside each figure.
+fn load() -> String {
+    let out = std::fs::read_to_string("/proc/loadavg").ok().or_else(|| std::process::Command::new("sysctl").args(["-n", "vm.loadavg"]).output().ok().and_then(|o| String::from_utf8(o.stdout).ok()));
+    out.map(|l| l.trim().trim_matches(['{', '}']).split_whitespace().take(3).collect::<Vec<_>>().join(" ")).unwrap_or_default()
+}
+
 fn files_under(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, std::path::PathBuf)>) {
     for e in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
         let p = e.path();
@@ -138,7 +144,7 @@ fn files_under(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(Str
 
 /// Everything recognized on the site, unbounded, as the first `read_recognized` wrote it: what it gives part of.
 fn read_all(app: &cms_harness::Shared, end: &str) -> Value {
-    let mut all = recognize::read_all(&app.site().read(), end).unwrap();
+    let mut all = recognize::read_all(&app.site(), &app.site().read(), end).unwrap();
     all.as_object_mut().unwrap().remove("truncated");
     for p in all["pictures"].as_array_mut().unwrap() {
         p.as_object_mut().unwrap().remove("uses");
@@ -230,17 +236,29 @@ fn what_recognizing_a_big_export_costs() {
 
     for round in ["first", "again"] {
         let t = Instant::now();
-        let (found, mb) = peak(|| recognize::run(&sys.conn(), &builder(), &end, "bench").unwrap());
+        let (found, mb) = peak(|| recognize::run(&sys, &sys.conn(), &builder(), &end, "bench").unwrap());
         println!("{:<44} {:>9.0} ms  {:>6.0} MB at most  ({} lists, {} single pages; process holds {:.0} MB)", format!("recognize ({round})"), ms(t), mb, found["families"].as_array().map_or(0, Vec::len), found["single_pages"], resident());
         if round == "first" {
             println!("  found: pictures {}, error {}", found["pictures"], found["error"]);
         }
     }
-    for round in ["first", "again"] {
+    let read = |what: &str| {
         let t = Instant::now();
         let (seen, mb) = peak(|| ok(&app, &reader(), "read_recognized", json!({ "rows": 5, "end": end })));
-        println!("{:<44} {:>9.0} ms  {:>6.0} MB at most  ({} bytes; process holds {:.0} MB)", format!("read_recognized rows 5 ({round})"), ms(t), mb, seen.to_string().len(), resident());
-    }
+        println!("{:<44} {:>9.0} ms  {:>6.0} MB at most  ({} bytes; process holds {:.0} MB; load {})", format!("read_recognized rows 5 ({what})"), ms(t), mb, seen.to_string().len(), resident(), load());
+    };
+    read("first");
+    read("again");
+    // What each read costs after a picture is given new bytes, and after one page is written.
+    let first_of = |like: &str| -> String { sys.conn().query_row("SELECT path FROM site_files WHERE path LIKE ?1 AND path NOT LIKE '\\_%' ESCAPE '\\' ORDER BY path LIMIT 1", [like], |r| r.get(0)).unwrap() };
+    let picture = first_of("%.jpg");
+    cms_harness::changes::stage_bytes(&sys.conn(), &builder(), &picture, b"\xff\xd8\xff\xe0 new bytes", "bench").unwrap();
+    read("after a picture's new bytes");
+    let page = first_of("%.html");
+    let text = cms_harness::site::file(&sys.conn(), cms_harness::site::Mode::Preview, &page).unwrap().unwrap_or_default();
+    cms_harness::changes::stage_file(&sys.conn(), &builder(), &page, &text.replacen("</body>", "<!-- edited --></body>", 1), "bench").unwrap();
+    read("after one page written");
+    read("again after it");
     let lens_text = cms_harness::site::file(&sys.conn(), cms_harness::site::Mode::Preview, recognize::LENS).unwrap().unwrap_or_default();
     let lens: Value = serde_json::from_str(&lens_text).unwrap_or_default();
     println!("lens: {} bytes, {} families", lens_text.len(), lens["families"].as_array().map_or(0, Vec::len));
@@ -248,7 +266,7 @@ fn what_recognizing_a_big_export_costs() {
     if !std::env::var("ALL").is_ok_and(|a| a == "1") && std::env::var_os("GOLDEN").is_none() && !std::env::var("GROW").is_ok_and(|g| g == "1") {
         return;
     }
-    let all = recognize::read_all(&sys.conn(), &end).unwrap();
+    let all = recognize::read_all(&sys, &sys.conn(), &end).unwrap();
     for l in all["lists"].as_array().into_iter().flatten() {
         let fields: Vec<String> = l["fields"].as_array().into_iter().flatten().map(|f| format!("{}:{}", f["name"].as_str().unwrap_or("-"), f["kind"].as_str().unwrap_or("-"))).collect();
         println!("  list {} ({} pages): {}", l["name"].as_str().unwrap_or("-"), l["pages"], fields.join(", "));
@@ -292,12 +310,12 @@ fn what_recognizing_a_big_export_costs() {
         }
         conn.execute_batch("COMMIT").unwrap();
         drop(conn);
-        recognize::run(&sys.conn(), &builder(), &end, "bench").unwrap();
+        recognize::run(&sys, &sys.conn(), &builder(), &end, "bench").unwrap();
         let after: Value = serde_json::from_str(&cms_harness::site::file(&sys.conn(), cms_harness::site::Mode::Preview, recognize::LENS).unwrap().unwrap_or_default()).unwrap_or_default();
         let kept = after["families"].as_array().into_iter().flatten().filter(|f| f["id"].as_str().is_some_and(|id| ids.iter().any(|x| x == id))).count();
         println!("after the frame grew by 30 elements: {kept} of {} lists kept their id", ids.len());
         // A page is in the same family when its family before and after are each other's main match.
-        let now_all = recognize::read_all(&sys.conn(), &end).unwrap();
+        let now_all = recognize::read_all(&sys, &sys.conn(), &end).unwrap();
         let now = family_of(&now_all);
         let mut pairs: HashMap<(&str, &str), usize> = HashMap::new();
         for (p, b) in &was {

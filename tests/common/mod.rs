@@ -54,7 +54,7 @@ pub fn ledger() -> cms_harness::db::Connection {
     ledger_in(&temp_dir())
 }
 
-fn temp_dir() -> std::path::PathBuf {
+pub fn temp_dir() -> std::path::PathBuf {
     scratch::dir()
 }
 
@@ -299,7 +299,7 @@ pub fn recognized(app: &Shared, end: &str, mut wrapped: serde_json::Value) -> se
     if wrapped["recognized"]["finished"] == false {
         let sys = app.site();
         cms_harness::recognize::settled(&sys, end);
-        wrapped["recognized"] = cms_harness::recognize::last_run(&sys, end);
+        wrapped["recognized"] = cms_harness::recognize::last_run(&sys, &sys.read(), end);
     }
     wrapped
 }

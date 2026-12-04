@@ -249,6 +249,8 @@ fn system_structure(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch(crate::feed::TRIGGERS)?;
     conn.execute_batch(crate::routes::SCHEMA)?;
     conn.execute_batch(crate::routes::TRIGGERS)?;
+    // How recognizing the site last ended.
+    conn.execute_batch(crate::recognize::SCHEMA)?;
     // Full-text search: the index, what keeps it up to date, and the records published before it.
     crate::search::setup(conn)?;
     conn.execute_batch(crate::schedule::SCHEMA)?;

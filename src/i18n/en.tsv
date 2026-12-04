@@ -2232,6 +2232,7 @@ AI 助理	AI assistant
 这一页是原样包进来的：它的样子只能整页一起改（发布时写进它自己的文件），不能只改某个网址。	This page came in as it was: its looks change for the whole page (written into its own file at publish), not for one address alone.
 还在认这 {} 个页面：认完会自己记下来。	Still recognizing these {} pages: what is found is kept by itself once done.
 看认到哪了	See how far it has got
+上次认网站没有认完：服务器中途停了。再包进来一次就会重新认。	The last recognizing of the site did not finish: the server stopped meanwhile. Wrapping it again recognizes it again.
 认网站的时候程序出了错（已经拦住了）：这次没认出来，网站的文件一个字节也没动。	Something went wrong while recognizing the site (it was caught): nothing was recognized this time, and not one byte of the site's files changed.
 这次认网站停下了：又包进来一次，或者认得太久。	Recognizing the site stopped this time: it was wrapped again, or it took too long.
 没能开始认网站：{}	Could not start recognizing the site: {}

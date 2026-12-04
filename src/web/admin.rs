@@ -483,10 +483,13 @@ fn fit_page(app: &Office, user: &AdminUser, end: &str, report: Value, check: Val
         let conn = app.sys.conn();
         ends_of(&app.sys, &conn, &app.name(&conn, true), &|n| crate::ends::url(app, n)).into_iter().find(|e| e["name"] == end).unwrap_or(Value::Null)
     };
-    let seen = match (&report, crate::recognize::state(&app.sys, end).0) {
-        (Value::Null, Value::Null) => crate::recognize::last_run(&app.sys, end),
-        (Value::Null, going) => json!({ "finished": false, "pages": going["pages"] }),
-        _ => report["recognized"].clone(),
+    let seen = {
+        let conn = app.sys.read();
+        match (&report, crate::recognize::state(&app.sys, &conn, end).0) {
+            (Value::Null, Value::Null) => crate::recognize::last_run(&app.sys, &conn, end),
+            (Value::Null, going) => json!({ "finished": false, "pages": going["pages"] }),
+            _ => report["recognized"].clone(),
+        }
     };
     let ctx = json!({ "end": this, "report": report, "check": check, "seen": seen });
     Out::Page(StatusCode::OK, "fit.html", content::shell(app, user, &format!("a:{end}"), ctx))
