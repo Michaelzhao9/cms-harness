@@ -1567,20 +1567,27 @@ impl Odbc {
                 if given_up.load(Ordering::SeqCst) {
                     return Ok(false);
                 }
-                link.batch(s)?;
+                link.batch(s).map_err(|e| (e, false))?;
                 if keep {
-                    link.db.commit().into_result(&*link.db)?;
+                    link.db.commit().into_result(&*link.db).map_err(|e| (e, true))?;
                 }
                 counted.fetch_add(1, Ordering::SeqCst);
             }
             Ok(true)
         });
-        // Not answered within the grace: the statement given up may still end, and be kept, on the server.
-        self.ran = done.is_ok().then(|| ended.load(Ordering::SeqCst));
+        // Not known whether the statement it stopped at was kept: the call not answered within the grace (it may
+        // still end on the server), the commit after it failed (a table change is kept as it ends), or the link
+        // lost (no record, an `08` state: it may have ended and its answer been lost).
+        let unknown = match &done {
+            Err(_) => true,
+            Ok(Err((e, committing))) => *committing || record(e).is_none_or(|r| r.state.as_str().starts_with("08")),
+            Ok(Ok(_)) => false,
+        };
+        self.ran = (!unknown).then(|| ended.load(Ordering::SeqCst));
         let done = match done? {
             Ok(true) => Ok(()),
             Ok(false) => Err(Fail::run("这次运行的时间用完了，正在做的那条 sql 被停下了。")),
-            Err(e) => Err(self.fail(&e)),
+            Err((e, _)) => Err(self.fail(&e)),
         };
         self.alone(done, true)
     }
