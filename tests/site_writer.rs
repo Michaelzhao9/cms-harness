@@ -449,7 +449,7 @@ fn a_blob_older_than_the_grace_that_a_restore_names_is_written_again_first() {
     let files = cms_harness::site::files_dir(&there, "site");
     let (hash, at) = blob(&files, &png, 40);
     let before = std::fs::metadata(&at).unwrap().modified().unwrap();
-    cms_harness::backup::unpack(&out.into_inner(), &there, None).unwrap();
+    cms_harness::backup::unpack(std::io::Cursor::new(&out.into_inner()), &there, None).unwrap();
     // The restore put them as a new file before its rows could name them.
     let after = std::fs::metadata(&at).unwrap().modified().unwrap();
     assert!(after > before && after.elapsed().unwrap() < DAY, "{before:?} {after:?}");
@@ -670,7 +670,7 @@ fn a_restore_packs_the_bytes_it_replaces_before_it_takes_the_writers() {
     let held = site.conn();
     let call = {
         let (app, bytes) = (app.clone(), bytes.into_inner());
-        std::thread::spawn(move || cms_harness::backup::restore_live(&app, &bytes))
+        std::thread::spawn(move || cms_harness::backup::restore_live(&app, std::io::Cursor::new(&bytes)))
     };
     let backups = app.data_dir.join("backups");
     let packed = || std::fs::read_dir(&backups).into_iter().flatten().filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().starts_with("before-restore") && e.metadata().is_ok_and(|m| m.len() >= png.len() as u64));
@@ -884,7 +884,7 @@ fn a_backup_holds_the_bytes_its_rows_name_checked_and_names_the_file_whose_bytes
     let short = cms_harness::site::blob_path(&cms_harness::site::files_dir(&there, "site"), &BlobHash::of(&png));
     std::fs::create_dir_all(short.parent().unwrap()).unwrap();
     std::fs::write(&short, &png[..10]).unwrap();
-    cms_harness::backup::unpack(&archive, &there, None).unwrap();
+    cms_harness::backup::unpack(std::io::Cursor::new(&archive), &there, None).unwrap();
     assert_eq!(std::fs::read(&short).unwrap(), png);
     let _ = std::fs::remove_dir_all(&there);
 
@@ -899,7 +899,7 @@ fn a_backup_holds_the_bytes_its_rows_name_checked_and_names_the_file_whose_bytes
     // out), and the restore brings them back.
     std::fs::write(&at, b"broken").unwrap();
     assert!(backup().is_err());
-    cms_harness::backup::restore_live(&app, &archive).unwrap();
+    cms_harness::backup::restore_live(&app, std::io::Cursor::new(&archive)).unwrap();
     assert_eq!(std::fs::read(&at).unwrap(), png);
     let _ = std::fs::remove_dir_all(&app.data_dir);
 }
@@ -920,7 +920,7 @@ fn another_systems_bytes_go_into_its_backup_and_come_back_where_its_rows_look() 
     assert!(entries(&archive).iter().any(|(n, b)| *n == at && *b == png), "{at}");
     // That system alone, into another data folder: its bytes are in its own folder there.
     let there = std::env::temp_dir().join(format!("hc-writer-shop-{}", rand::random::<u64>()));
-    cms_harness::backup::unpack(&archive, &there, Some("shop")).unwrap();
+    cms_harness::backup::unpack(std::io::Cursor::new(&archive), &there, Some("shop")).unwrap();
     assert_eq!(std::fs::read(cms_harness::site::blob_path(&cms_harness::site::files_dir(&there, "shop"), &h)).unwrap(), png);
     let _ = std::fs::remove_dir_all(&there);
     let _ = std::fs::remove_dir_all(&app.data_dir);
@@ -1147,13 +1147,46 @@ fn a_restore_of_files_kept_beside_the_database_keeps_releases_that_cannot_read_t
     let from_open = archive(&open_app(), Some(&png));
     let closed = pooled_app();
     assert!(!cms_harness::blobs::on_disk(&closed.data_dir));
-    cms_harness::backup::restore_live(&closed, &from_open).unwrap();
+    cms_harness::backup::restore_live(&closed, std::io::Cursor::new(&from_open)).unwrap();
     assert!(cms_harness::blobs::on_disk(&closed.data_dir), "the floor rose");
     let sys = closed.site();
     assert_eq!(cms_harness::site::bytes(&sys.conn(), &sys.site_files(), cms_harness::site::Mode::Live, "a.png").unwrap().unwrap(), png);
 
     let from_closed = archive(&pooled_app(), None);
     let other = pooled_app();
-    cms_harness::backup::restore_live(&other, &from_closed).unwrap();
+    cms_harness::backup::restore_live(&other, std::io::Cursor::new(&from_closed)).unwrap();
     assert!(!cms_harness::blobs::on_disk(&other.data_dir), "nothing to read by reference: the floor stays");
+}
+
+#[test]
+fn a_restore_is_bounded_by_the_disks_room_and_by_nothing_else() {
+    let app = open_app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    let mut out = std::io::Cursor::new(Vec::new());
+    cms_harness::backup::export(&app.ledger().conn(), &app.site().conn(), &app.data_dir, &mut out).unwrap();
+    // The same backup with more uploads than the disk has room for, as their sizes say: refused before a byte is
+    // written, in words that say why, whatever disk this runs on.
+    let there = std::env::temp_dir().join(format!("hc-writer-room-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&there).unwrap();
+    let room = cms_harness::blobs::room(&there).unwrap();
+    let mut from = zip::ZipArchive::new(std::io::Cursor::new(out.into_inner())).unwrap();
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..from.len() {
+        w.raw_copy_file(from.by_index_raw(i).unwrap()).unwrap();
+    }
+    let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for i in 0..room / 0xFFFF_0000 + 2 {
+        w.start_file(format!("uploads/{i:04x}.png"), stored).unwrap();
+        w.write_all(&picture(10, i as u8)).unwrap();
+    }
+    let big = declaring(w.finish().unwrap().into_inner(), |n| n.starts_with("uploads/").then_some(0xFFFF_0000));
+    let e = cms_harness::backup::unpack(std::io::Cursor::new(&big), &there, None).err().unwrap();
+    assert!(e.contains("磁盘上还能放"), "{e}");
+    let left: Vec<_> = walk(&there);
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// Every file under `dir`.
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().flat_map(|e| if e.path().is_dir() { walk(&e.path()) } else { vec![e.path()] }).collect()
 }

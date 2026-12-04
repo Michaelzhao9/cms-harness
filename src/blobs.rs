@@ -198,16 +198,19 @@ pub fn adopt(from: &Path, files: &Path, hash: &BlobHash) -> Result<Written, Stri
     Ok(w)
 }
 
-/// How many bytes may still be written where `dir` is, leaving max(2 GiB, 5%) of its disk free.
+/// How many bytes may still be written where `dir` is, leaving 2 GiB of its disk free for the databases to go on
+/// writing. A share of the disk instead would keep tens of gigabytes back on a large one, and refuse a small restore
+/// on a disk with plenty free.
 pub fn room(dir: &Path) -> Result<u64, String> {
     // The folder may not be there yet: the disk it will be on.
     let at = dir.ancestors().find(|a| a.exists()).unwrap_or(dir);
-    let (free, total) = disk(at).map_err(|e| format!("看不了“{}”所在磁盘的空间：{e}", at.display()))?;
-    Ok(free.saturating_sub((2u64 << 30).max(total / 20)))
+    let free = disk(at).map_err(|e| format!("看不了“{}”所在磁盘的空间：{e}", at.display()))?;
+    Ok(free.saturating_sub(2u64 << 30))
 }
 
+/// The bytes free on the disk `at` is on, to whoever is not its administrator.
 #[cfg(unix)]
-fn disk(at: &Path) -> std::io::Result<(u64, u64)> {
+fn disk(at: &Path) -> std::io::Result<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(at.as_os_str().as_bytes())?;
     // SAFETY: `c` is a NUL-terminated path and `s` a struct the call fills in.
@@ -216,12 +219,12 @@ fn disk(at: &Path) -> std::io::Result<(u64, u64)> {
         return Err(std::io::Error::last_os_error());
     }
     #[allow(clippy::unnecessary_cast)]
-    Ok((s.f_bavail as u64 * s.f_frsize as u64, s.f_blocks as u64 * s.f_frsize as u64))
+    Ok(s.f_bavail as u64 * s.f_frsize as u64)
 }
 
 #[cfg(not(unix))]
-fn disk(_: &Path) -> std::io::Result<(u64, u64)> {
-    Ok((u64::MAX, u64::MAX))
+fn disk(_: &Path) -> std::io::Result<u64> {
+    Ok(u64::MAX)
 }
 
 /// A blob no row names is removed once it is older than this: a database copy kept from before (a nightly backup,
@@ -449,7 +452,7 @@ pub fn start(sys: &crate::System, actor: &str, size: u64, name: &str) -> Result<
     let held = open.iter().map(|(_, up, len, _)| up.size.saturating_sub(*len)).fold(0u64, u64::saturating_add);
     let room = room(&files)?;
     if size.saturating_add(held) > room {
-        return Err(format!("磁盘空间不够：这个压缩包有 {} MB，还在传的压缩包还要占 {} MB，磁盘上还能放 {} MB（要留出 2 GB 或 5%）。", mb(size), mb(held), mb(room)));
+        return Err(format!("磁盘空间不够：这个压缩包有 {} MB，还在传的压缩包还要占 {} MB，磁盘上还能放 {} MB（要留出 2 GB）。", mb(size), mb(held), mb(room)));
     }
     for m in dropped {
         let _ = std::fs::remove_file(m.with_extension("part"));

@@ -480,7 +480,7 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
             // A text takes the disk twice: kept aside until it is staged, then in its row.
             let room = crate::blobs::room(dir)?;
             if binaries + 2 * texts > room {
-                return Err(refused(format!("里面的图片等文件共 {} MB、文本文件共 {} MB（要占两份），磁盘上还能放 {} MB（要留出 2 GB 或 5%）。", mb(binaries), mb(texts), mb(room))));
+                return Err(refused(format!("里面的图片等文件共 {} MB、文本文件共 {} MB（要占两份），磁盘上还能放 {} MB（要留出 2 GB）。", mb(binaries), mb(texts), mb(room))));
             }
         }
         None => {

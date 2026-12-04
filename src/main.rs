@@ -341,8 +341,9 @@ fn main() -> ExitCode {
             }
         }
         Some("restore") => {
-            let bytes = match std::fs::read(&args[1]) {
-                Ok(b) => b,
+            // Read from the file as it is unpacked, never whole.
+            let archive = match std::fs::File::open(&args[1]) {
+                Ok(f) => std::io::BufReader::new(f),
                 Err(e) => {
                     eprintln!("无法读取 {}：{e}", args[1]);
                     return ExitCode::FAILURE;
@@ -350,8 +351,8 @@ fn main() -> ExitCode {
             };
             let app = harness(ledger, conn, data, &port);
             let restored = match args.get(2) {
-                Some(name) => backup::restore_system_live(&app, name, &bytes),
-                None => backup::restore_live(&app, &bytes),
+                Some(name) => backup::restore_system_live(&app, name, archive),
+                None => backup::restore_live(&app, archive),
             };
             match restored {
                 Ok(saved) => {

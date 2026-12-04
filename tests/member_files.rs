@@ -165,7 +165,7 @@ async fn a_backup_carries_members_files_and_an_export_leaves_them_out() {
     // Lost from the disk, a restore brings it back.
     std::fs::remove_file(dir.join(&path[1..])).unwrap();
     assert_eq!(open(&app, &path, Some(&a), None).await.0, StatusCode::NOT_FOUND);
-    cms_harness::backup::restore_live(&app, &bytes).unwrap();
+    cms_harness::backup::restore_live(&app, std::io::Cursor::new(&bytes)).unwrap();
     // A restore brings back no login (tests/backup.rs): the member logs in again.
     assert_eq!(open(&app, &path, Some(&a), None).await.0, StatusCode::NOT_FOUND);
     let r = Request::post("/api/v1/members/login").header(header::CONTENT_TYPE, "application/json")

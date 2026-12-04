@@ -74,14 +74,14 @@ fn a_whole_backup_holds_every_system_and_restores_them_all() {
     write(&app, "site", "site 后来的");
     write(&app, "b", "b 后来的");
     std::fs::remove_file(dir.join("systems/b/uploads/bb22.png")).unwrap();
-    let saved = backup::restore_live(&app, &bytes).unwrap();
+    let saved = backup::restore_live(&app, std::io::Cursor::new(&bytes)).unwrap();
     assert_eq!(notes(&app, "site"), ["site 原来的"]);
     assert_eq!(notes(&app, "b"), ["b 原来的"]);
     assert!(dir.join("systems/b/uploads/bb22.png").exists(), "B's uploads come back to B");
     // Both go on working, and the copy kept before is itself a whole backup.
     write(&app, "b", "b 恢复以后");
     assert_eq!(notes(&app, "b").len(), 2);
-    backup::restore_live(&app, &std::fs::read(saved).unwrap()).unwrap();
+    backup::restore_live(&app, std::io::Cursor::new(&std::fs::read(saved).unwrap())).unwrap();
     assert_eq!((notes(&app, "site").len(), notes(&app, "b").len()), (2, 2));
 }
 
@@ -97,19 +97,19 @@ fn one_system_restored_alone_leaves_the_other_as_it_was() {
     write(&app, "site", "site 后来的");
     write(&app, "b", "b 后来的");
     // A backup of one system is not the whole environment.
-    assert!(backup::restore_live(&app, &alone).unwrap_err().contains("一个系统"));
-    let saved = backup::restore_system_live(&app, "b", &alone).unwrap();
+    assert!(backup::restore_live(&app, std::io::Cursor::new(&alone)).unwrap_err().contains("一个系统"));
+    let saved = backup::restore_system_live(&app, "b", std::io::Cursor::new(&alone)).unwrap();
     assert_eq!(notes(&app, "b"), ["b 原来的"]);
     assert_eq!(notes(&app, "site"), ["site 原来的", "site 后来的"], "the other system is as it was");
     assert!(saved.starts_with(dir.join("backups")));
     // B out of a whole backup, alone too; and a system deleted comes back from the backup taken before.
     let all = whole(&app);
     write(&app, "b", "b 又写的");
-    backup::restore_system_live(&app, "b", &all).unwrap();
+    backup::restore_system_live(&app, "b", std::io::Cursor::new(&all)).unwrap();
     assert_eq!(notes(&app, "b"), ["b 原来的"]);
     let gone = ok(&app, &builder(), "delete_system", json!({"name": "b", "confirm": "b", "note": "x"}));
     let kept = std::fs::read(dir.join("backups").join(gone["backup"].as_str().unwrap())).unwrap();
-    backup::restore_system_live(&app, "b", &kept).unwrap();
+    backup::restore_system_live(&app, "b", std::io::Cursor::new(&kept)).unwrap();
     assert_eq!(notes(&app, "b"), ["b 原来的"]);
     assert!(ok(&app, &builder(), "list_systems", json!({})).as_array().unwrap().iter().any(|s| s["name"] == "b"));
 }

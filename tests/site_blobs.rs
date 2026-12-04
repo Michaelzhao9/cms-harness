@@ -239,7 +239,7 @@ fn a_backup_carries_the_bytes_and_a_restore_checks_them() {
     let elsewhere = std::env::temp_dir().join(format!("hc-blobs-restore-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&elsewhere);
     std::fs::create_dir_all(&elsewhere).unwrap();
-    cms_harness::backup::unpack(&archive, &elsewhere, None).unwrap();
+    cms_harness::backup::unpack(std::io::Cursor::new(&archive), &elsewhere, None).unwrap();
     let at = cms_harness::site::blob_path(&cms_harness::site::files_dir(&elsewhere, "site"), &cms_harness::site::BlobHash::parse(&hash).unwrap());
     assert_eq!(std::fs::read(&at).unwrap(), png);
 
@@ -248,13 +248,13 @@ fn a_backup_carries_the_bytes_and_a_restore_checks_them() {
     let _ = std::fs::remove_dir_all(&other);
     std::fs::create_dir_all(&other).unwrap();
     let bad: Vec<(String, Vec<u8>)> = all.into_iter().map(|(n, d)| if n == name { (n, b"not these".to_vec()) } else { (n, d) }).collect();
-    let e = cms_harness::backup::unpack(&zip_of(&bad), &other, None).err().unwrap();
+    let e = cms_harness::backup::unpack(std::io::Cursor::new(&zip_of(&bad)), &other, None).err().unwrap();
     assert!(e.contains("对不上"), "{e}");
     assert!(!cms_harness::site::blob_path(&cms_harness::site::files_dir(&other, "site"), &cms_harness::site::BlobHash::parse(&hash).unwrap()).exists());
     // A name that is not a hash is nothing of ours.
     let mut odd = bad;
     odd.push(("site-files/ab/not-a-hash".into(), b"x".to_vec()));
-    assert!(cms_harness::backup::unpack(&zip_of(&odd), &other, None).err().unwrap().contains("不认识"));
+    assert!(cms_harness::backup::unpack(std::io::Cursor::new(&zip_of(&odd)), &other, None).err().unwrap().contains("不认识"));
     let _ = std::fs::remove_dir_all(&elsewhere);
     let _ = std::fs::remove_dir_all(&other);
 }

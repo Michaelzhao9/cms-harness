@@ -1041,7 +1041,7 @@ pub async fn download_backup(app: Office, Extension(user): Extension<AdminUser>,
         .into_response()
 }
 
-/// A backup being sent: its file goes when this does.
+/// A backup's file beside the data, being sent or come in to be restored: it goes when this does.
 struct Sending(std::path::PathBuf);
 
 impl Drop for Sending {
@@ -1050,29 +1050,95 @@ impl Drop for Sending {
     }
 }
 
-/// `POST /admin/settings/restore`: replaces the whole site with an uploaded backup (builders only, confirmed).
+/// `POST /admin/settings/restore`: replaces the whole site with an uploaded backup (the top account only,
+/// confirmed).
 pub async fn restore_backup(app: Office, Extension(user): Extension<AdminUser>, req: Request) -> Response {
     // Before the body is read: see `download_backup`.
     if !user.top {
         return (StatusCode::FORBIDDEN, BACKUP_TOP_ONLY).into_response();
     }
-    handle(app, user, req, false, |app, user, posted| {
-        let Some((_, _, bytes)) = posted.files.iter().find(|(input, _, _)| input == "file") else {
-            return refused(app, user, "请先选择一个备份文件（.zip）。".into());
-        };
-        if posted.one("confirm") != "yes" {
-            return refused(app, user, "恢复会替换现在的全部内容：请先勾选确认。".into());
-        }
-        let restored = match posted.one("only") == "1" {
-            true => crate::backup::restore_system_live(app, &app.sys.name, bytes),
-            false => crate::backup::restore_live(app, bytes),
-        };
-        match restored {
-            Ok(_) => Ok(Out::Go("/admin/settings?saved=restored#s-backup".into())),
-            Err(e) => refused(app, user, e),
-        }
+    let row = row_of(req.uri().path());
+    let (posted, file) = match came_in(&app, &user, req).await {
+        Ok(p) => p,
+        Err(o) => return o.into_response(),
+    };
+    let mut resp = content::blocking(move || {
+        let restored = (|| {
+            let Some(file) = &file else {
+                return refused(&app, &user, "请先选择一个备份文件（.zip）。".into());
+            };
+            if posted.one("confirm") != "yes" {
+                return refused(&app, &user, "恢复会替换现在的全部内容：请先勾选确认。".into());
+            }
+            let archive = match std::fs::File::open(&file.0) {
+                Ok(f) => std::io::BufReader::new(f),
+                Err(e) => return refused(&app, &user, format!("传上来的备份读不回来：{e}")),
+            };
+            let restored = match posted.one("only") == "1" {
+                true => crate::backup::restore_system_live(&app, &app.sys.name, archive),
+                false => crate::backup::restore_live(&app, archive),
+            };
+            match restored {
+                Ok(_) => Ok(Out::Go("/admin/settings?saved=restored#s-backup".into())),
+                Err(e) => refused(&app, &user, e),
+            }
+        })();
+        at_row(restored, row)
     })
-    .await
+    .await;
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// The restore form, its archive written to a file beside the data as it comes, never held in memory, and only as far
+/// as the disk has room for. The form's token comes before the file, as the page sends it: no byte is kept before the
+/// token is checked.
+async fn came_in(app: &Office, user: &AdminUser, req: Request) -> Result<(Posted, Option<Sending>), Out> {
+    use axum::extract::FromRequest;
+    use tokio::io::AsyncWriteExt;
+    let csrf = |posted: &Posted| session::check_csrf(user, posted.one("csrf")).map_err(|s| Out::Fail(s, content::CSRF_FAIL.into()));
+    let multipart = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("multipart/form-data"));
+    if !multipart {
+        let posted = content::read_posted(req).await?;
+        csrf(&posted)?;
+        return Ok((posted, None));
+    }
+    let mut form = axum::extract::Multipart::from_request(req, &()).await.map_err(|e| Out::Fail(e.status(), e.body_text()))?;
+    let bad = |e: axum::extract::multipart::MultipartError| Out::Fail(e.status(), format!("读取表单失败：{}。", e.body_text()));
+    let failed = |e: std::io::Error| Out::Fail(StatusCode::INTERNAL_SERVER_ERROR, format!("存下传上来的备份失败：{e}"));
+    let mut posted = Posted::default();
+    let mut file = None;
+    while let Some(mut field) = form.next_field().await.map_err(bad)? {
+        let name = field.name().unwrap_or_default().to_string();
+        if field.file_name().is_none() {
+            posted.fields.entry(name).or_default().push(field.text().await.map_err(bad)?);
+            continue;
+        }
+        if name != "file" || file.is_some() {
+            continue;
+        }
+        csrf(&posted)?;
+        let room = crate::blobs::room(&app.data_dir).map_err(|e| Out::Fail(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let mut bytes = [0u8; 8];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+        let at = Sending(app.data_dir.join(format!(".restore-{}.zip", hex::encode(bytes))));
+        let mut out = tokio::fs::File::from_std(crate::store::private_file(&at.0).map_err(failed)?);
+        let mut written = 0u64;
+        while let Some(chunk) = field.chunk().await.map_err(bad)? {
+            written += chunk.len() as u64;
+            if written > room {
+                let mb = |n: u64| n.div_ceil(1 << 20);
+                return Err(Out::Fail(StatusCode::PAYLOAD_TOO_LARGE, format!("传上来的备份超过了这台服务器的磁盘上还能放的 {} MB（要留出 2 GB）：没有恢复。", mb(room))));
+            }
+            out.write_all(&chunk).await.map_err(failed)?;
+        }
+        out.flush().await.map_err(failed)?;
+        if written > 0 {
+            file = Some(at);
+        }
+    }
+    csrf(&posted)?;
+    Ok((posted, file))
 }
 
 fn langs_section(app: &Office) -> Value {

@@ -74,9 +74,10 @@ pub fn move_end(app: &App, end: &str, to: &str, new_title: Option<&str>) -> Resu
 fn carry_over(app: &App, from: &System, target: &System, end: &str, back_up_target: bool) -> Result<Value, String> {
     // Refused on what is there now, before a backup is taken for nothing.
     let early = plan(from, target, &from.read(), &target.read(), end)?;
-    let mut backups = vec![crate::backup::save_system(app, from)?];
+    let backed_up = |s: &System| crate::backup::save_system(app, s).map_err(|e| format!("没有挪：挪之前要先备份系统“{}”，这份备份没有写成（{e}）。两个系统都和之前一样。", s.name));
+    let mut backups = vec![backed_up(from)?];
     if back_up_target {
-        backups.push(crate::backup::save_system(app, target)?);
+        backups.push(backed_up(target)?);
     }
     // The bytes its files are stored by go into the target before either writer is taken: linking or copying and
     // flushing them holds no write of either system. What is named after this goes under the writers (`copy_uploads`).

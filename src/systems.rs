@@ -813,7 +813,7 @@ pub fn delete(app: &App, name: &str) -> Result<Value, String> {
         let known: Vec<String> = app.systems().iter().map(|s| s.name.clone()).collect();
         return Err(format!("没有叫“{name}”的系统。现有的系统：{}。", known.join("、")));
     };
-    let saved = crate::backup::save_system(app, &system)?;
+    let saved = crate::backup::save_system(app, &system).map_err(|e| format!("没有删“{name}”：删之前要先备份它，这份备份没有写成（{e}）。"))?;
     take_out(app, name, system)?;
     Ok(json!({ "name": name, "deleted": true, "backup": saved.file_name().map(|f| f.to_string_lossy().into_owned()) }))
 }

@@ -54,7 +54,7 @@ fn a_restore_brings_back_the_site_and_keeps_what_it_replaced() {
     std::fs::remove_file(dir.join("uploads").join("ab12cd.png")).unwrap();
     assert_eq!(titles(&app).len(), 2);
 
-    let saved = backup::restore_live(&app, &bytes).unwrap();
+    let saved = backup::restore_live(&app, std::io::Cursor::new(&bytes)).unwrap();
     assert_eq!(titles(&app), ["备份之前的笔记"]);
     assert!(dir.join("uploads").join("ab12cd.png").exists(), "uploads come back");
     assert!(saved.starts_with(dir.join("backups")) && saved.exists());
@@ -63,7 +63,7 @@ fn a_restore_brings_back_the_site_and_keeps_what_it_replaced() {
     publish_all(&app);
     assert_eq!(cms_harness::search::search(&app.conn(), "恢复之后", None, cms_harness::access::Viewer::Anon, 5).unwrap().len(), 1);
     // The safety copy is itself a backup that restores.
-    backup::restore_live(&app, &std::fs::read(&saved).unwrap()).unwrap();
+    backup::restore_live(&app, std::io::Cursor::new(&std::fs::read(&saved).unwrap())).unwrap();
     assert_eq!(titles(&app).len(), 2);
 }
 
@@ -86,14 +86,14 @@ fn bad_archives_change_nothing() {
         (zip_of(&[("harness.db", &good_db), ("uploads/../x.png", b"x")]), "不认识的文件"),
         (zip_of(&[("harness.db", b"garbage, not sqlite")]), "打不开"),
     ] {
-        let e = backup::restore_live(&app, &bytes).unwrap_err();
+        let e = backup::restore_live(&app, std::io::Cursor::new(&bytes)).unwrap_err();
         assert!(e.contains(needle), "{needle}: {e}");
     }
     // A backup without a builder would lock everyone out.
     let empty = std::env::temp_dir().join(format!("hc-nobody-{:016x}", rand::random::<u64>()));
     std::fs::create_dir_all(&empty).unwrap();
     let nobody = App::new(common::file_ledger(&empty), store::open(empty.join("harness.db").to_str().unwrap()).unwrap(), empty, "http://127.0.0.1:4200".into(), "x".into());
-    let e = backup::restore_live(&app, &archive(&nobody)).unwrap_err();
+    let e = backup::restore_live(&app, std::io::Cursor::new(&archive(&nobody))).unwrap_err();
     assert!(e.contains("没有管理员"), "{e}");
     assert_eq!(titles(&app), ["备份之前的笔记"], "the site is untouched");
     assert!(!dir.join("backups").exists(), "no safety copy for a refused restore");
@@ -141,9 +141,59 @@ async fn a_restore_brings_back_no_login() {
     // The backup is taken while they are logged in; they log out; the backup comes back.
     let bytes = archive(&app);
     app.ledger().conn().execute("DELETE FROM admin_sessions", []).unwrap();
-    backup::restore_live(&app, &bytes).unwrap();
+    backup::restore_live(&app, std::io::Cursor::new(&bytes)).unwrap();
     assert_ne!(get_with(&app, "/admin", Some(&cookie)).await.0, axum::http::StatusCode::OK, "a session that was ended stays ended");
     let ledger: i64 = app.ledger().conn().query_row("SELECT (SELECT count(*) FROM admin_sessions) + (SELECT count(*) FROM known_devices) + (SELECT count(*) FROM preview_tokens)", [], |r| r.get(0)).unwrap();
     let site: i64 = app.conn().query_row("SELECT (SELECT count(*) FROM member_sessions) + (SELECT count(*) FROM known_devices)", [], |r| r.get(0)).unwrap();
     assert_eq!((ledger, site), (0, 0));
+}
+
+/// The top account signed in: its cookie and the settings page's CSRF token.
+async fn top(app: &Shared) -> (String, String) {
+    let (_, headers, _) = post_form(app, "/admin/login", None, &[("email", "owner@test"), ("password", "secret-pass")]).await;
+    let cookie = headers["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    let page = get_with(app, "/admin/settings", Some(&cookie)).await.2;
+    let csrf = page.split("name=\"csrf\" value=\"").nth(1).and_then(|r| r.split('"').next()).unwrap().to_string();
+    (cookie, csrf)
+}
+
+/// A form sent as `multipart/form-data`, its parts in the order given: (name, file name, bytes).
+async fn multipart(app: &Shared, path: &str, cookie: &str, parts: &[(&str, Option<&str>, &[u8])]) -> StatusCode {
+    use tower::ServiceExt;
+    let b = "hc-boundary-7MA4YWxkTrZu0gW";
+    let mut body = vec![];
+    for (name, file, data) in parts {
+        body.extend(format!("--{b}\r\nContent-Disposition: form-data; name=\"{name}\"").as_bytes());
+        if let Some(f) = file {
+            body.extend(format!("; filename=\"{f}\"\r\nContent-Type: application/zip").as_bytes());
+        }
+        body.extend(b"\r\n\r\n");
+        body.extend(*data);
+        body.extend(b"\r\n");
+    }
+    body.extend(format!("--{b}--\r\n").as_bytes());
+    let req = axum::http::Request::post(path)
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={b}"))
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    cms_harness::api::router(app.clone()).oneshot(req).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn a_restore_from_the_settings_page_goes_to_the_disk_as_it_comes_and_leaves_nothing_there() {
+    let (app, dir) = file_app();
+    let bytes = archive(&app);
+    ok(&app, &builder(), "create_record", json!({ "collection": "notes", "note": "写", "data": { "title": "备份之后的笔记" } }));
+    publish_all(&app);
+    let (cookie, csrf) = top(&app).await;
+    let spooled = || std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".restore")).count();
+    // The file before the form's token: refused, nothing of it kept.
+    let s = multipart(&app, "/admin/settings/restore", &cookie, &[("file", Some("b.zip"), &bytes), ("csrf", None, csrf.as_bytes()), ("confirm", None, b"yes")]).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!((titles(&app).len(), spooled()), (2, 0));
+    let s = multipart(&app, "/admin/settings/restore", &cookie, &[("csrf", None, csrf.as_bytes()), ("file", Some("b.zip"), &bytes), ("confirm", None, b"yes")]).await;
+    assert!(s.is_redirection(), "{s}");
+    assert_eq!(titles(&app), ["备份之前的笔记"]);
+    assert_eq!(spooled(), 0, "what came in is gone once it is restored");
 }
