@@ -606,7 +606,9 @@ pub fn hold(conn: &Connection, paths: &[String]) -> Result<(), String> {
     let mut changed = false;
     for p in paths {
         let (id, un_id) = (holds.get(p).and_then(|h| h["id"].as_i64()), un.get(p).and_then(Value::as_i64));
-        let on = holds.get(p).is_some_and(|h| h["waits"] == true || un_id != id);
+        // On unless a live un-hold names it, waiting or not: an un-hold published before the file's first release
+        // opens nothing of what a later wrap holds back.
+        let on = holds.contains_key(p) && un_id != id;
         if !on {
             // Numbered past any un-hold already live, which then opens nothing of it.
             holds.insert(p.clone(), json!({ "id": id.max(un_id).unwrap_or(0) + 1, "waits": true }));
@@ -649,13 +651,14 @@ pub fn holds_land(tx: &Connection, live_files: &[String], list_before: Option<Op
             changed = true;
             continue;
         };
-        if !entered {
-            continue;
+        // On the list, a hold is on; coming onto it while un-held, it is a new one, waiting or not.
+        if after.contains(p) {
+            changed |= h.remove("waits").is_some();
         }
-        if h.remove("waits").is_none() && un.get(p).is_some_and(|u| Some(u) == h.get("id")) {
+        if entered && un.get(p).is_some_and(|u| Some(u) == h.get("id")) {
             h.insert("id".into(), json!(h["id"].as_i64().unwrap_or(0) + 1));
+            changed = true;
         }
-        changed = true;
     }
     if changed {
         put_holds(tx, holds)?;

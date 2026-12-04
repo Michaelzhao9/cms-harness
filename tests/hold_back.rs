@@ -273,3 +273,31 @@ fn only_an_address_a_browser_follows_reaches_a_file() {
         assert!(!unreached.contains(n), "{n} is an address a browser follows ({unreached:?})");
     }
 }
+
+#[tokio::test]
+async fn an_un_hold_published_before_the_files_opens_no_later_hold_back_of_them() {
+    // The un-hold goes live while the file's hold still waits for its first release.
+    let app = common::app();
+    wrap(&app, CONFIG);
+    ok(&app, &builder(), "set_site_settings", json!({ "held_back": ["notes.md", "tool.js"], "note": "页面要用" }));
+    publish(&app, &["setting:held_back", "setting:un_held"]);
+    // A later wrap holds it back again: its files alone, published, keep it so.
+    wrap(&app, b"{\"db_password\": \"secret\"}");
+    publish(&app, &FILES);
+    assert_eq!(status(&app, "/config.json").await, 404, "the earlier un-hold opens nothing of the later hold");
+}
+
+#[tokio::test]
+async fn a_file_put_back_on_the_list_while_un_held_is_under_a_new_hold() {
+    // Put back on the list by hand while un-held, and that release taken back.
+    let app = common::app();
+    wrap(&app, CONFIG);
+    ok(&app, &builder(), "set_site_settings", json!({ "held_back": ["notes.md", "tool.js"], "note": "页面要用" }));
+    publish(&app, &["setting:held_back", "setting:un_held"]);
+    ok(&app, &builder(), "set_site_settings", json!({ "held_back": ["config.json", "notes.md", "tool.js"], "note": "还是别放开" }));
+    let r = publish(&app, &["setting:held_back"])["release_id"].as_i64().unwrap();
+    let u = undo(&app, r);
+    publish(&app, &u["publish_targets"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect::<Vec<_>>());
+    publish(&app, &FILES);
+    assert_eq!(status(&app, "/config.json").await, 404, "the hold put back on the list is a new one");
+}
