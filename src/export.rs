@@ -646,7 +646,7 @@ fn readme(s: &Said) -> String {
 {held}\
 {tables}\
 - `data/collections/`：这个系统的集合（{collections} 个），每个一个 JSON 文件：`definition` 是字段的定义，`records` 是线上的每一条记录（`id` 是它原来的编号），`about` 说明记录里每个键的意思。\n\
-- `data/collections.db`：同样这些集合，一个普通的 SQLite 文件，`sqlite3` 和任何驱动都能读写：每个集合一张表，每个字段一列（多选的字段是 JSON 数组），`id` 和以 `_` 开头的列是记录本身的信息（同上面的 `about`）；`_collections` 表是每个集合的定义，`_old_slugs` 表是记录以前用过的地址。\n\
+- `data/collections.db`：同样这些集合，一个普通的 SQLite 文件，`sqlite3` 和任何驱动都能读写：每个集合一张表，每个字段一列（多选的字段是 JSON 数组；设了 unique 的字段有 UNIQUE 索引，重复的值写不进去），`id` 和以 `_` 开头的列是记录本身的信息（同上面的 `about`）；`_collections` 表是每个集合的定义，`_old_slugs` 表是记录以前用过的地址。\n\
 - `data/schema.json`：集合定义的 JSON Schema。谁能看、谁能加、谁能改的规则的写法见 `RULES.md`；集合原来怎么查、怎么校验、怎么生成地址，见 `CONTENT-API.md`。\n\
 - `data/views.json`：后台的界面，按名字：每个界面看哪个集合（`collection`）、显示哪些列（`columns`）、能怎么筛选和排序（`filters`、`sort`）、能做哪些操作（`actions`）。\n\
 - `data/people.json`：这个系统的人员（{people} 个账号），说明见下面。\n\
@@ -912,60 +912,29 @@ fn templates(conn: &crate::db::Connection, to: &Path) -> Result<usize, String> {
     Ok(n)
 }
 
-/// The SQL type of field `f`'s column in `data/collections.db`.
-fn column_type(f: &crate::schema::FieldDef) -> &'static str {
-    use crate::schema::FieldType;
-    match (f.multiple, f.kind) {
-        // A list: the JSON array, as text.
-        (true, _) => "TEXT",
-        (false, FieldType::Number) => "REAL",
-        (false, FieldType::Boolean | FieldType::Relation) => "INTEGER",
-        (false, _) => "TEXT",
-    }
-}
-
-/// A record's value as a column of `data/collections.db` holds it: a boolean as 1 or 0, a list or an object as its
-/// JSON text.
-fn cell(v: &Value) -> crate::db::Value {
-    use crate::db::Value as V;
-    match v {
-        Value::Null => V::Null,
-        Value::Bool(b) => V::Integer(*b as i64),
-        Value::Number(n) => n.as_i64().map_or_else(|| V::Real(n.as_f64().unwrap_or_default()), V::Integer),
-        Value::String(s) => V::Text(s.clone()),
-        other => V::Text(other.to_string()),
-    }
-}
-
-/// What a record carries beside its fields, as columns of `data/collections.db` (`record_keys`).
-const META: [&str; 7] = ["_owner", "_slug", "_version", "_submitted_at", "_updated_at", "_i18n", "_page"];
-
-/// Every collection in one plain SQLite file at `at`, for `sqlite3` and any driver: a table per collection, `id`
-/// and a column per field, what the record carries beside in `_` columns (`META`); the definitions in
-/// `_collections`, the addresses records had before in `_old_slugs`. No trigger, and nothing that needs this
-/// program to read or write it.
+/// Every collection in one plain SQLite file at `at`, for `sqlite3` and any driver: each collection's table as a
+/// system keeps it in its own database (`owncoll`), the definitions in `_collections`; and, for this file alone,
+/// the addresses records had before in `_old_slugs`. No trigger, and nothing that needs this program to read or
+/// write it.
 fn collections_db(at: &Path, all: &[(&str, &crate::schema::CollectionDef, Vec<Value>)]) -> Result<(), String> {
+    use crate::owncoll::{self, Kind};
     let fail = |e: crate::db::Error| format!("写 data/collections.db 失败：{e}");
-    let q = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
+    let q = |n: &str| Kind::Sqlite.quote(n);
     let db = crate::db::Connection::open(at).map_err(fail)?;
-    let mut ddl = String::from("BEGIN;\nCREATE TABLE _collections(name TEXT PRIMARY KEY, definition TEXT NOT NULL);\nCREATE TABLE _old_slugs(collection TEXT NOT NULL, id INTEGER NOT NULL, slug TEXT NOT NULL);\n");
-    for (name, def, _) in all {
-        let cols: Vec<String> = def.fields.iter().map(|f| format!("{} {}, ", q(&f.name), column_type(f))).collect();
-        ddl += &format!(
-            "CREATE TABLE {}(id INTEGER PRIMARY KEY, {}_owner INTEGER, _slug TEXT, _version INTEGER NOT NULL DEFAULT 0, _submitted_at TEXT, _updated_at TEXT, _i18n TEXT, _page TEXT);\n",
-            q(name),
-            cols.concat()
-        );
+    let mut ddl = format!("BEGIN;\n{};\nCREATE TABLE _old_slugs(collection TEXT NOT NULL, id INTEGER NOT NULL, slug TEXT NOT NULL);\n", owncoll::definitions_table(Kind::Sqlite));
+    for (_, def, _) in all {
+        ddl += &owncoll::create(Kind::Sqlite, def).join(";\n");
+        ddl += ";\n";
     }
     db.execute_batch(&ddl).map_err(fail)?;
     for (name, def, records) in all {
         db.execute("INSERT INTO _collections(name, definition) VALUES (?1, ?2)", crate::db::params![name.to_string(), json!(def).to_string()]).map_err(fail)?;
-        let cols: Vec<&str> = std::iter::once("id").chain(def.fields.iter().map(|f| f.name.as_str())).chain(META).collect();
+        let cols = owncoll::columns(def);
         let marks: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
         let sql = format!("INSERT INTO {}({}) VALUES ({})", q(name), cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", "), marks.join(", "));
         let mut st = db.prepare(&sql).map_err(fail)?;
         for r in records {
-            st.execute(cols.iter().map(|c| cell(&r[*c])).collect::<Vec<_>>()).map_err(fail)?;
+            st.execute(owncoll::cells(def, r).iter().map(crate::appdata::param).collect::<Result<Vec<_>, _>>()?).map_err(fail)?;
             for slug in r["_old_slugs"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                 db.execute("INSERT INTO _old_slugs(collection, id, slug) VALUES (?1, ?2, ?3)", crate::db::params![name.to_string(), r["id"].as_i64().unwrap_or_default(), slug.to_string()]).map_err(fail)?;
             }

@@ -9,6 +9,7 @@ pub mod api;
 pub mod appdata;
 pub mod appforms;
 pub mod owndb;
+pub mod owncoll;
 pub mod media;
 pub mod attach;
 pub mod tools;
