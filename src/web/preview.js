@@ -528,7 +528,8 @@
       const [base, sub] = splitKey(k), q = CSS.escape(base);
       return `[data-hc-src="${q}"] ${sub}, [data-hc-body="${q}"] ${sub} { ${[...m].map(([p, v]) => `${p}: ${v} !important`).join("; ")} }`;
     }).join("\n");
-    if (!sheet.isConnected) (document.head || document.documentElement).appendChild(sheet);
+    // Last of the page, after the server's sheet (which may stand in the body): it shows what is being changed now.
+    if (!sheet.isConnected) document.documentElement.appendChild(sheet);
   };
   const paint = (key, prop, v) => {
     let m = looks.get(key);

@@ -81,7 +81,7 @@ async fn a_style_edit_is_a_draft_until_published() {
     let live = get_text(&app, "/").await;
     // Written into the page's own file: the live page carries it by itself, and nothing of it is kept apart.
     assert!(live.contains(&format!("<h1 data-hc-style=\"{id}\">")), "{live}");
-    assert!(live.contains(&format!(":where([data-hc-style=\"{id}\"]){{color:#ff0000 !important}}")), "{live}");
+    assert!(live.contains(&format!("[data-hc-style=\"{id}\"]{{color:#ff0000 !important}}")), "{live}");
     assert!(!live.contains("data-hc-src") && !live.contains("data-hc-canvas") && !live.contains("data-hc=\""), "{live}");
     let file = ok(&app, &reader(), "get_site_file", json!({ "path": "index.html" }));
     assert!(file["status"] == "published" && file["content"].as_str().unwrap().contains("color:#ff0000"), "{file}");
@@ -135,7 +135,7 @@ async fn text_written_in_the_template_can_be_edited_and_keeps_its_style() {
     publish_all(&app);
     let live = get_text(&app, "/").await;
     assert!(live.contains(&format!("<h1 data-hc-style=\"{id}\">夏季&lt;新品&gt;</h1>")), "{live}");
-    assert!(live.contains(&format!("@media (max-width: 599.98px){{:where([data-hc-style=\"{id}\"]){{font-size:40px !important}}}}")), "{live}");
+    assert!(live.contains(&format!("@media (max-width: 599.98px){{[data-hc-style=\"{id}\"]{{font-size:40px !important}}}}")), "{live}");
 }
 
 #[tokio::test]
@@ -348,7 +348,7 @@ async fn a_picture_dropped_in_is_placed_and_goes_live_where_it_was_put() {
     let live = get_text(&app, "/").await;
     let id = cms_harness::canvas::id("index.html#7");
     assert!(live.contains(&format!("<img data-hc-style=\"{id}\" src=\"/uploads/")), "{live}");
-    assert!(live.contains(&format!("@media (min-width: 1024px){{:where([data-hc-style=\"{id}\"]){{translate:30px 40px !important;width:120px !important;box-sizing:border-box !important;max-width:none !important}}}}")), "{live}");
+    assert!(live.contains(&format!("@media (min-width: 1024px){{[data-hc-style=\"{id}\"]{{translate:30px 40px !important;width:120px !important;box-sizing:border-box !important;max-width:none !important}}}}")), "{live}");
     assert!(cms_harness::changes::setting(&app.conn(), "canvas", false)["els"].as_object().is_none_or(|m| m.is_empty()));
 }
 
@@ -446,10 +446,10 @@ async fn what_a_script_draws_is_styled_by_its_template_element_and_a_selector() 
     publish_all(&app);
     let live = get_text(&app, "/").await;
     assert!(live.contains(&format!("<div data-hc-style=\"{id}\" id=\"app\">")), "{live}");
-    let kind = live.find(&format!(":where([data-hc-style=\"{id}\"] li.row){{color:#ff0000 !important}}")).expect(&live);
-    let alone = live.find(&format!(":where([data-hc-style=\"{id}\"] > ul.list > li.row:nth-of-type(2)){{color:#00ff00 !important}}")).expect(&live);
+    let kind = live.find(&format!("[data-hc-style=\"{id}\"] li.row{{color:#ff0000 !important}}")).expect(&live);
+    let alone = live.find(&format!("[data-hc-style=\"{id}\"] > ul.list > li.row:nth-of-type(2){{color:#00ff00 !important}}")).expect(&live);
     assert!(kind < alone, "{live}");
-    assert!(live.contains(&format!(":where([data-hc-style=\"{id}\"] > button.add[data-action=\"add\"]){{color:#0000ff !important}}")), "{live}");
+    assert!(live.contains(&format!("[data-hc-style=\"{id}\"] > button.add[data-action=\"add\"]{{color:#0000ff !important}}")), "{live}");
     assert!(get_text(&app, "/app.js").await.contains(">添加一项</button>"));
     // Clearing one takes it out of the file again. The file holds its edits' stylesheet now: the app's element is the 8th.
     let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", "index.html#8 li.row"), ("tag", "li"), ("prop", "color"), ("value", "")]).await;
@@ -460,7 +460,7 @@ async fn what_a_script_draws_is_styled_by_its_template_element_and_a_selector() 
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["old"], "#0000ff");
     publish_all(&app);
     let live = get_text(&app, "/").await;
-    assert!(!live.contains("#0000ff") && !live.contains("#ff0000") && live.contains("li.row:nth-of-type(2)){color:#00ff00"), "{live}");
+    assert!(!live.contains("#0000ff") && !live.contains("#ff0000") && live.contains("li.row:nth-of-type(2){color:#00ff00"), "{live}");
 }
 
 /// A page `index.html` with the app above, its script also `extra` and another page with a script of its own; and a
@@ -529,6 +529,49 @@ async fn drawn_words_in_a_template_s_script_cannot_open_its_marks() {
     assert!(draft(&app, "index.html").contains("title = '说明'"));
 }
 
+/// What the preview shows is what goes live: the rules a publish writes into the page are the preview's, of the same
+/// weight and in the same order (every page's, then the page's own; an element, then what is drawn in it by kind, then
+/// one alone), after the page's own styles. Over a library's `.text-white{color:#fff!important}` the edit wins in
+/// both, by weight (drawn) or by coming later (the template's element); and an edit made after a publish still comes
+/// after what that publish wrote.
+#[tokio::test]
+async fn the_rules_written_at_publish_weigh_and_stand_as_the_preview_s() {
+    // html head title style body header h1 div: the heading is the 7th element, the app's the 8th.
+    let page = APP_PAGE.replace("</title>", "</title><style>.text-white{color:#fff!important}</style>").replace("<h1>", "<h1 class=\"text-white\">");
+    let (app, s) = app_page("", &page).await;
+    for (src, tag, prop, value, tier, at) in [
+        ("index.html#7", "h1", "color", "#ff0000", "all", ""),
+        ("index.html#8 > ul.list > li.row:nth-of-type(2)", "li", "color", "#0000ff", "all", ""),
+        ("index.html#8 li.row", "li", "color", "#00ff00", "all", ""),
+        ("index.html#8 li.row", "li", "font-size", "20px", "all", "/"),
+        ("index.html#8 li.row", "li", "font-size", "18px", "mobile", ""),
+        ("index.html#8 li.row", "li", "z-index", "2", "all", ""),
+    ] {
+        let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", src), ("tag", tag), ("prop", prop), ("value", value), ("tier", tier), ("page", at)]).await;
+        assert_eq!(status, StatusCode::OK, "{src} {prop}: {body}");
+    }
+    let base = preview_base(&app, &s.0).await;
+    let between = |html: &str, open: &str| -> String {
+        html.match_indices(open).map(|(at, _)| { let rest = &html[at..]; let from = rest.find('>').unwrap() + 1; rest[from..rest.find("</style>").unwrap()].to_string() }).collect()
+    };
+    let (_, _, preview) = get_with(&app, &format!("{base}/"), Some(&s.0)).await;
+    let library = preview.find(".text-white{").unwrap();
+    assert!(preview.find("<style data-hc-canvas>").unwrap() > library, "{preview}");
+    let shown = between(&preview, "<style data-hc-canvas").replace("[data-hc=\"", "[E=\"");
+    publish_all(&app);
+    let live = get_text(&app, "/").await;
+    assert!(live.find("<style data-hc-edits").unwrap() > live.find(".text-white{").unwrap(), "{live}");
+    let written = between(&live, "<style data-hc-edits").replace('\n', "").replace("[data-hc-style=\"", "[E=\"");
+    assert_eq!(written, shown);
+    assert!(shown.matches(":where(").count() == 1 && shown.contains("{position:relative}"), "{shown}");
+
+    // Edited again: the preview's rule comes after what the publish wrote for it.
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", "index.html#9"), ("tag", "h1"), ("prop", "color"), ("value", "#123456")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, preview) = get_with(&app, &format!("{base}/"), Some(&s.0)).await;
+    assert!(preview.find("<style data-hc-canvas>").unwrap() > preview.find("<!-- /hc:edits -->").unwrap(), "{preview}");
+}
+
 /// The frame's own naming of what a script draws (preview.js, run as it is in QuickJS over a few stand-in elements):
 /// a kind is not narrowed by attributes a script writes for some views only, and this one alone is bound to its place
 /// even where the page shows one of its kind.
@@ -590,7 +633,7 @@ async fn a_drawn_element_alone_on_its_view_can_be_changed_alone() {
     }
     publish_all(&app);
     let (live, id) = (get_text(&app, "/").await, cms_harness::canvas::id("index.html#7"));
-    let kind = live.find(&format!(":where([data-hc-style=\"{id}\"] > button.add){{color:#ff0000 !important}}")).expect(&live);
-    let alone = live.find(&format!(":where([data-hc-style=\"{id}\"] > button.add:nth-of-type(1)){{color:#0000ff !important}}")).expect(&live);
+    let kind = live.find(&format!("[data-hc-style=\"{id}\"] > button.add{{color:#ff0000 !important}}")).expect(&live);
+    let alone = live.find(&format!("[data-hc-style=\"{id}\"] > button.add:nth-of-type(1){{color:#0000ff !important}}")).expect(&live);
     assert!(kind < alone, "{live}");
 }

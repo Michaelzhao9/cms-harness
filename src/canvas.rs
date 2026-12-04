@@ -801,34 +801,43 @@ pub fn page_css(doc: &Value) -> Option<String> {
     sheet(doc, "", true)
 }
 
+/// In the order a publish writes them into the page (`region`): every page's edits, then this page's own; in each,
+/// a template's elements, then what is drawn inside them by kind, then one drawn element alone.
 fn sheet(doc: &Value, page: &str, own: bool) -> Option<String> {
     let els: &Map<String, Value> = doc["els"].as_object()?;
     let mut out = String::new();
-    for (tier, media) in TIERS {
-        let mut rules = String::new();
-        for scope in [None, Some(page)] {
-            for (key, el) in els {
+    for scope in [None, Some(page)] {
+        let mut rules = vec![];
+        for (key, el) in els {
+            let rank = match split_key(key).1 {
+                None => 0,
+                Some(sub) if !sub.contains(":nth-of-type(") => 1,
+                Some(_) => 2,
+            };
+            for (tier, media) in TIERS {
                 if let Some(r) = styles(el, scope)[tier].as_object().and_then(|props| rule(key, props, own && tier == "all")) {
-                    rules.push_str(&r);
+                    rules.push((rank, if media.is_empty() { r } else { format!("@media {media}{{{r}}}") }));
                 }
             }
         }
-        if rules.is_empty() {
-            continue;
-        }
-        if media.is_empty() {
-            out.push_str(&rules);
-        } else {
-            out.push_str(&format!("@media {media}{{{rules}}}"));
-        }
+        rules.sort_by_key(|(rank, _)| *rank);
+        out.extend(rules.into_iter().map(|(_, r)| r));
     }
     (!out.is_empty()).then_some(out)
 }
 
 /// Where the canvas stylesheet goes: right before `</head>`, after the page's own styles; else where injected
 /// tags go.
-pub fn head_end(html: &str) -> usize {
+fn head_end(html: &str) -> usize {
     html.to_ascii_lowercase().find("</head>").unwrap_or_else(|| crate::site::head_insert_at(html))
+}
+
+/// Where the preview's sheet of hand edits goes in a finished page: after the head's own styles (`head_end`), and
+/// after what earlier publishes wrote into its files, which may stand in its body: its rules weigh what those weigh,
+/// so an edit made since wins over what was written for the same element.
+pub fn sheet_at(html: &str) -> usize {
+    let head = head_end(html);
+    html.rfind(EDITS_CLOSE).map(|at| at + EDITS_CLOSE.len()).filter(|at| *at > head).unwrap_or(head)
 }
 
 // ---- text ----
@@ -2004,8 +2013,9 @@ pub const STYLED: &str = "data-hc-style";
 /// page's script draws inside it after a space; width) → properties.
 type Written = std::collections::BTreeMap<(String, String, String), Map<String, Value>>;
 
-/// One element's properties for one width, as the file keeps them. At no specificity (`:where`), so an edit made
-/// on the canvas since (`[data-hc]`) wins over it in the preview, and important, so it wins over the page's own.
+/// One element's properties for one width, as the file keeps them: the preview's rule (`rule`) under the attribute
+/// the file keeps, so it weighs what the preview showed against the page's own styles, and important, so it wins
+/// over those of the same weight or less (a library's `.text-white{color:#fff!important}`).
 fn written_rule(el: &str, tier: &str, props: &Map<String, Value>) -> Option<String> {
     let mut decls: Vec<String> = props.iter().filter_map(|(p, v)| v.as_str().and_then(|v| check(p, v).ok()).map(|v| format!("{p}:{v} !important"))).collect();
     if decls.is_empty() {
@@ -2017,14 +2027,15 @@ fn written_rule(el: &str, tier: &str, props: &Map<String, Value>) -> Option<Stri
     if props.contains_key("width") || props.contains_key("height") {
         decls.push("box-sizing:border-box !important;max-width:none !important".into());
     }
-    // A stacking order needs a position: not an important one, so a sticky or fixed one the page gives it wins.
-    if props.contains_key("z-index") {
-        decls.push("position:relative".into());
-    }
-    let rule = match split_key(el) {
-        (id, None) => format!(":where([{STYLED}=\"{id}\"]){{{}}}", decls.join(";")),
-        (id, Some(sub)) => format!(":where([{STYLED}=\"{id}\"] {sub}){{{}}}", decls.join(";")),
+    let sel = match split_key(el) {
+        (id, None) => format!("[{STYLED}=\"{id}\"]"),
+        (id, Some(sub)) => format!("[{STYLED}=\"{id}\"] {sub}"),
     };
+    let mut rule = format!("{sel}{{{}}}", decls.join(";"));
+    // A stacking order needs a position: at no weight, so a sticky or fixed one the page gives it wins.
+    if props.contains_key("z-index") {
+        rule = format!(":where({sel}){{position:relative}}{rule}");
+    }
     let media = TIERS.iter().find(|(t, _)| *t == tier)?.1;
     Some(if media.is_empty() { rule } else { format!("@media {media}{{{rule}}}") })
 }
@@ -2038,9 +2049,16 @@ fn read_rule(line: &str) -> Option<(String, String, Map<String, Value>)> {
         }
         None => ("all", line),
     };
-    // A selector holds no `{` (`check_sub`): the first `){` ends it.
-    let (sel, decls) = rule.strip_prefix(":where([data-hc-style=\"")?.split_once("){")?;
-    let (id, sub) = sel.split_once("\"]")?;
+    // A selector holds no `{` (`check_sub`): the first `{` ends it. Earlier versions wrote it inside `:where(…)`.
+    let rule = match rule.split_once("{position:relative}") {
+        Some((_, rest)) if rule.starts_with(":where(") => rest,
+        _ => rule,
+    };
+    let (sel, decls) = match rule.strip_prefix(":where(") {
+        Some(old) => old.split_once("){")?,
+        None => rule.split_once('{')?,
+    };
+    let (id, sub) = sel.strip_prefix("[data-hc-style=\"")?.split_once("\"]")?;
     let el = match sub.strip_prefix(' ') {
         Some(sub) if check_sub(sub).is_ok() => format!("{id} {sub}"),
         None if sub.is_empty() => id.to_string(),
@@ -2096,8 +2114,8 @@ fn region(w: &Written) -> String {
     let mut pages: std::collections::BTreeMap<&str, Vec<(u8, String)>> = Default::default();
     for ((page, el, tier), props) in w {
         if let Some(rule) = written_rule(el, tier, props) {
-            // Every rule here weighs nothing (`:where`): the later one wins. What is drawn inside an element comes
-            // after it, and one element alone (`:nth-of-type`) after every one of its kind.
+            // As the preview orders them (`sheet`): what is drawn inside an element comes after it, and one element
+            // alone (`:nth-of-type`) after every one of its kind.
             let rank = match split_key(el).1 {
                 None => 0,
                 Some(sub) if !sub.contains(":nth-of-type(") => 1,
@@ -2575,10 +2593,16 @@ mod written_tests {
         let (h1, p) = (id("a.html#5"), id("a.html#6"));
         assert!(out.contains(&format!("<h1 data-hc-style=\"{h1}\" class=\"a\">甲</h1><p data-hc-style=\"{p}\">乙</p>")), "{out}");
         let sheet = format!(
-            "<!-- hc:edits --><style data-hc-edits>\n:where([data-hc-style=\"{h1}\"]){{color:#ff0000 !important}}\n@media (max-width: 599.98px){{:where([data-hc-style=\"{h1}\"]){{font-size:20px !important}}}}\n</style>\
-             {{% if request.path == \"/about\" or request.path == \"/about/\" %}}<style data-hc-edits=\"/about\">\n:where([data-hc-style=\"{p}\"]){{z-index:2 !important;position:relative}}\n</style>{{% endif %}}<!-- /hc:edits --></head>"
+            "<!-- hc:edits --><style data-hc-edits>\n[data-hc-style=\"{h1}\"]{{color:#ff0000 !important}}\n@media (max-width: 599.98px){{[data-hc-style=\"{h1}\"]{{font-size:20px !important}}}}\n</style>\
+             {{% if request.path == \"/about\" or request.path == \"/about/\" %}}<style data-hc-edits=\"/about\">\n:where([data-hc-style=\"{p}\"]){{position:relative}}[data-hc-style=\"{p}\"]{{z-index:2 !important}}\n</style>{{% endif %}}<!-- /hc:edits --></head>"
         );
         assert!(out.contains(&sheet), "{out}");
+        // What earlier versions wrote (at no weight, `:where`) is read as the same edits.
+        let legacy = out.replace(&sheet, &format!(
+            "<!-- hc:edits --><style data-hc-edits>\n:where([data-hc-style=\"{h1}\"]){{color:#ff0000 !important}}\n@media (max-width: 599.98px){{:where([data-hc-style=\"{h1}\"]){{font-size:20px !important}}}}\n</style>\
+             {{% if request.path == \"/about\" or request.path == \"/about/\" %}}<style data-hc-edits=\"/about\">\n:where([data-hc-style=\"{p}\"]){{z-index:2 !important;position:relative}}\n</style>{{% endif %}}<!-- /hc:edits --></head>"
+        ));
+        assert!(legacy != out && written(&legacy).0 == written(&out).0);
         assert!(crate::site::check_file("a.html", &out).is_ok());
         // An edit is not on any element of the file: nothing to write.
         assert!(bake(&doc, "b.html", src).is_none());
@@ -2587,8 +2611,8 @@ mod written_tests {
         let n = tags(&out).iter().position(|t| t.name == "h1").unwrap() + 1;
         let again = set_style(&json!({}), &format!("a.html#{n}"), &fp(&out, n), None, "all", "color", Some("#00ff00")).unwrap();
         let out = bake(&again, "a.html", &out).unwrap();
-        assert!(out.contains(&format!(":where([data-hc-style=\"{h1}\"]){{color:#00ff00 !important}}")) && !out.contains("#ff0000"), "{out}");
-        assert_eq!(out.matches("data-hc-style=\"").count(), 2 + 3, "two elements, three rules");
+        assert!(out.contains(&format!("[data-hc-style=\"{h1}\"]{{color:#00ff00 !important}}")) && !out.contains("#ff0000"), "{out}");
+        assert_eq!(out.matches("data-hc-style=\"").count(), 2 + 4, "two elements, three rules, one with the position its stacking needs");
         let tag = tags(&out)[n - 1].clone();
         assert_eq!(written_tiers(&out, &tag, None, "/"), ["mobile"]);
 
@@ -2614,6 +2638,11 @@ mod written_tests {
         assert!(crate::site::check_file("a.html", &out).is_ok());
         assert_eq!(edited_files(&doc), ["a.html"]);
         assert!(without_file(&doc, "a.html")["els"].as_object().unwrap().is_empty());
+        // In the finished page they stand in the body: the preview's sheet of edits made since goes after them.
+        let page = "<html><head><title>T</title></head><body><!-- hc:edits --><style data-hc-edits></style><!-- /hc:edits --><p>甲</p></body></html>";
+        assert_eq!(&page[sheet_at(page)..], "<p>甲</p></body></html>");
+        let plain = "<html><head></head><body></body></html>";
+        assert_eq!(&plain[sheet_at(plain)..], "</head><body></body></html>");
     }
 }
 
@@ -2741,23 +2770,23 @@ mod drawn_tests {
         let out = bake(&doc, "index.html", APP).unwrap();
         let (id, body_id) = (id("index.html#7"), id("index.html#4"));
         assert!(out.contains(&format!("<div data-hc-style=\"{id}\" id=\"app\">")), "{out}");
-        // Each weighs nothing (`:where`): one alone comes after every one of its kind.
-        let kind = out.find(&format!(":where([data-hc-style=\"{id}\"] table.orders td){{color:#111111 !important}}")).expect(&out);
-        let one = out.find(&format!(":where([data-hc-style=\"{id}\"] table.orders td:nth-of-type(2)){{color:#222222 !important}}")).expect(&out);
+        // One alone comes after every one of its kind.
+        let kind = out.find(&format!("[data-hc-style=\"{id}\"] table.orders td{{color:#111111 !important}}")).expect(&out);
+        let one = out.find(&format!("[data-hc-style=\"{id}\"] table.orders td:nth-of-type(2){{color:#222222 !important}}")).expect(&out);
         assert!(kind < one, "{out}");
         assert!(crate::site::check_file("index.html", &out).is_ok());
         // Read back as it was written, and taken out again.
         let div = tags(&out).into_iter().find(|t| t.name == "div").unwrap();
         let (out2, was) = unbake(&out, &div, Some("table.orders td"), None, "all", "color").unwrap();
         assert_eq!(was, "#111111");
-        assert!(out2.contains("td:nth-of-type(2)){color:#222222") && !out2.contains("#111111"), "{out2}");
+        assert!(out2.contains("td:nth-of-type(2){color:#222222") && !out2.contains("#111111"), "{out2}");
         let div = tags(&out2).into_iter().find(|t| t.name == "div").unwrap();
         assert!(written_tiers(&out2, &div, Some("table.orders td:nth-of-type(2)"), "/").is_empty());
         // An app drawn straight into the body: the body is its anchor.
         let body = fingerprint(APP, &tags(APP)[3]);
         let doc = set_style(&json!({}), "index.html#4 > main.app", &body, None, "all", "gap", Some("12px")).unwrap();
         let out = bake(&doc, "index.html", APP).unwrap();
-        assert!(out.contains(&format!("<body data-hc-style=\"{body_id}\">")) && out.contains("] > main.app){gap:12px"), "{out}");
+        assert!(out.contains(&format!("<body data-hc-style=\"{body_id}\">")) && out.contains("] > main.app{gap:12px"), "{out}");
     }
 
     #[test]

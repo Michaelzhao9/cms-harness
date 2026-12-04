@@ -591,13 +591,14 @@ impl Visit<'_> {
             inject.push_str(&format!("<script type=\"importmap\">{map}</script>"));
         }
         // Hand edits from the preview's canvas: one stylesheet, after the page's own head so it wins.
+        let mut at = crate::canvas::sheet_at(&html);
         if let Some(css) = crate::canvas::css(&crate::changes::setting(self.conn, crate::canvas::KEY, self.mode == Mode::Preview), self.path) {
-            let at = crate::canvas::head_end(&html);
-            html.insert_str(at, &format!("<style data-hc-canvas>{css}</style>"));
+            let sheet = format!("<style data-hc-canvas>{css}</style>");
+            html.insert_str(at, &sheet);
+            at += sheet.len();
         }
         // A record's own page: the record's own layout, after the site's so it wins.
         if let Some(css) = extra_id.and_then(|id| crate::canvas::page_css(&site::record_layout(self.conn, self.mode, id))) {
-            let at = crate::canvas::head_end(&html);
             html.insert_str(at, &format!("<style data-hc-canvas>{css}</style>"));
         }
         // Search engines learn which pages are the same in other languages.
