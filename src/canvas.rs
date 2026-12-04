@@ -56,14 +56,15 @@ pub fn tags(src: &str) -> Vec<Tag> {
     let b = src.as_bytes();
     let mut out = vec![];
     let mut i = 0;
+    let ahead = &mut Ahead::default();
     while i < b.len() {
         let rest = &src[i..];
-        if let Some(len) = skip_block(rest) {
+        if let Some(len) = skip_block(src, i, src.len(), ahead) {
             i += len;
         } else if b[i] == b'<' && b.get(i + 1).is_some_and(u8::is_ascii_alphabetic) {
             let name_len = tag_name_len(rest);
             let name = rest[1..1 + name_len].to_ascii_lowercase();
-            let open_end = i + tag_end(rest);
+            let open_end = i + tag_end(src, i, ahead);
             out.push(Tag { n: out.len() + 1, name: name.clone(), start: i, name_end: i + 1 + name_len, open_end });
             i = open_end;
             if RAW.contains(&name.as_str()) {
@@ -81,15 +82,57 @@ pub fn tags(src: &str) -> Vec<Tag> {
 /// never closes is no block (no template has one; a page wrapped as it came may write `{{` as text), nor is one with
 /// another `{{` or `{%` in it (no template that compiles has one; such a page may write `{{` and, further on, a
 /// block of its own).
-fn skip_block(s: &str) -> Option<usize> {
-    if s.starts_with("{%") && s[2..].trim_start_matches('-').trim_start().starts_with("raw") {
-        return s.find("endraw").and_then(|e| s[e..].find("%}").map(|c| e + c + 2));
+///
+/// The block begins at `at` in `src` and ends by `end`; `ahead` is the scan's own, so each close and opener it looks
+/// for is found once however many blocks look for it.
+fn skip_block(src: &str, at: usize, end: usize, ahead: &mut Ahead) -> Option<usize> {
+    // Every block begins with `{` or `<`: any other byte, the readers ask here at each one, is answered at once.
+    if !matches!(src.as_bytes().get(at), Some(b'{' | b'<')) {
+        return None;
     }
-    let close = [("{{", "}}"), ("{%", "%}"), ("{#", "#}"), ("<!--", "-->")].into_iter().find(|(o, _)| s.starts_with(o))?.1;
-    match s[2..].find(close) {
-        Some(e) if matches!(close, "}}" | "%}") && (s[2..2 + e].contains("{{") || s[2..2 + e].contains("{%")) => None,
-        Some(e) => Some(e + 2 + close.len()),
-        None => (close == "-->").then_some(s.len()),
+    let s = &src[at..end];
+    if s.starts_with("{%") && s[2..].trim_start_matches('-').trim_start().starts_with("raw") {
+        let e = ahead.next(src, ENDRAW, at, end)?;
+        return ahead.next(src, CLOSE_TAG, e, end).map(|c| c + 2 - at);
+    }
+    let (k, _) = [(CLOSE_VALUE, "{{"), (CLOSE_TAG, "{%"), (CLOSE_NOTE, "{#"), (CLOSE_COMMENT, "<!--")].into_iter().find(|(_, o)| s.starts_with(o))?;
+    let between = |ahead: &mut Ahead, c: usize| [OPEN_VALUE, OPEN_TAG].into_iter().any(|o| ahead.next(src, o, at + 2, end).is_some_and(|q| q + 2 <= c));
+    match ahead.next(src, k, at + 2, end) {
+        Some(c) if (k == CLOSE_VALUE || k == CLOSE_TAG) && between(ahead, c) => None,
+        Some(c) => Some(c - at + AHEAD[k].len()),
+        None => (k == CLOSE_COMMENT).then_some(s.len()),
+    }
+}
+
+/// What `skip_block` looks for, by number.
+const AHEAD: [&str; 7] = ["}}", "%}", "#}", "-->", "endraw", "{{", "{%"];
+const CLOSE_VALUE: usize = 0;
+const CLOSE_TAG: usize = 1;
+const CLOSE_NOTE: usize = 2;
+const CLOSE_COMMENT: usize = 3;
+const ENDRAW: usize = 4;
+const OPEN_VALUE: usize = 5;
+const OPEN_TAG: usize = 6;
+
+/// Where the next of each thing `skip_block` looks for is, as one scan of a source goes forward: for each, the
+/// first one found after where it was last looked for, or none up to the end looked to. A file of openers that never
+/// close (`{#` again and again, `{{` again and again before one `}}`) is then read once, not once for each opener.
+#[derive(Default)]
+struct Ahead {
+    /// (looked from, looked to, found at)
+    found: [(usize, usize, Option<usize>); 7],
+}
+
+impl Ahead {
+    /// The first `AHEAD[k]` in `src[from..end]`, as an offset in `src`.
+    fn next(&mut self, src: &str, k: usize, from: usize, end: usize) -> Option<usize> {
+        let (f, e, at) = self.found[k];
+        if e == end && f <= from && at.is_none_or(|a| from <= a) {
+            return at;
+        }
+        let at = src.get(from..end).and_then(|s| s.find(AHEAD[k])).map(|i| from + i);
+        self.found[k] = (from, end, at);
+        at
     }
 }
 
@@ -102,9 +145,10 @@ pub fn mark_hidden(src: &str) -> String {
     let starts_tag = |s: &str, at: usize| s.as_bytes()[at] == b'<' && s.as_bytes().get(at + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'/');
     let mut out = String::new();
     let (mut from, mut i) = (0, 0);
+    let ahead = &mut Ahead::default();
     while i < src.len() {
         let rest = &src[i..];
-        if let Some(len) = skip_block(rest) {
+        if let Some(len) = skip_block(src, i, src.len(), ahead) {
             let block = &rest[..len];
             let lts: Vec<usize> = (0..len).filter(|&k| starts_tag(block, k)).collect();
             if block.starts_with('{') && !lts.is_empty() {
@@ -112,7 +156,7 @@ pub fn mark_hidden(src: &str) -> String {
                 let last = *lts.last().unwrap_or(&0);
                 let end = match block[last..].contains('>') {
                     true => i + len,
-                    false => (i + last + tag_end(&src[i + last..])).max(i + len),
+                    false => (i + last + tag_end(src, i + last, ahead)).max(i + len),
                 };
                 out.push_str(&src[from..i]);
                 out.push_str("<!--hc:hides-->");
@@ -124,7 +168,7 @@ pub fn mark_hidden(src: &str) -> String {
             i += len;
         } else if b[i] == b'<' && b.get(i + 1).is_some_and(u8::is_ascii_alphabetic) {
             let name = rest[1..1 + tag_name_len(rest)].to_ascii_lowercase();
-            i += tag_end(rest);
+            i += tag_end(src, i, ahead);
             if RAW.contains(&name.as_str()) {
                 i += raw_len(&src[i..], &name);
             }
@@ -144,19 +188,26 @@ fn tag_name_len(s: &str) -> usize {
 
 /// Length of raw text (inside `name`) up to its closing tag.
 fn raw_len(s: &str, name: &str) -> usize {
-    let lower = s.to_ascii_lowercase();
-    lower.find(&format!("</{name}")).unwrap_or(lower.len())
+    let mut from = 0;
+    while let Some(k) = s[from..].find("</").map(|k| from + k) {
+        if s.as_bytes()[k + 2..].get(..name.len()).is_some_and(|n| n.eq_ignore_ascii_case(name.as_bytes())) {
+            return k;
+        }
+        from = k + 2;
+    }
+    s.len()
 }
 
-/// Length of the start tag at the beginning of `s`, up to and including `>`. Template blocks are skipped whole,
-/// inside quotes too (a `{{ "a > b" }}` in an attribute), then quotes are respected.
-fn tag_end(s: &str) -> usize {
+/// Length of the start tag at `at` in `src`, up to and including `>`. Template blocks are skipped whole, inside
+/// quotes too (a `{{ "a > b" }}` in an attribute), then quotes are respected.
+fn tag_end(src: &str, at: usize, ahead: &mut Ahead) -> usize {
+    let s = &src[at..];
     let mut quote: Option<char> = None;
     let mut j = 1;
     while j < s.len() {
         let rest = &s[j..];
         if rest.starts_with("{{") || rest.starts_with("{%") || rest.starts_with("{#") {
-            j += skip_block(rest).unwrap_or(1);
+            j += skip_block(src, at + j, src.len(), ahead).unwrap_or(1);
             continue;
         }
         let c = rest.chars().next().unwrap_or(' ');
@@ -190,6 +241,7 @@ pub fn attrs(src: &str, tag: &Tag) -> Vec<Attr> {
     let wide = |at: usize| src[at..].chars().next().map_or(1, char::len_utf8);
     let mut out = vec![];
     let mut i = tag.name_end;
+    let ahead = &mut Ahead::default();
     while i < end {
         let from = i;
         while i < end && src[i..].starts_with(|c: char| c.is_whitespace() || c == '/') {
@@ -198,7 +250,7 @@ pub fn attrs(src: &str, tag: &Tag) -> Vec<Attr> {
         if i >= end {
             break;
         }
-        if let Some(len) = skip_block(&src[i..end]) {
+        if let Some(len) = skip_block(src, i, end, ahead) {
             i += len;
             continue;
         }
@@ -221,7 +273,7 @@ pub fn attrs(src: &str, tag: &Tag) -> Vec<Attr> {
                     // Up to the closing quote, template blocks skipped.
                     let mut k = 1;
                     while k < v.len() && !v[k..].starts_with(q) {
-                        k += skip_block(&v[k..]).unwrap_or_else(|| v[k..].chars().next().map_or(1, char::len_utf8));
+                        k += skip_block(src, j + k, end, ahead).unwrap_or_else(|| v[k..].chars().next().map_or(1, char::len_utf8));
                     }
                     value = v[1..k.min(v.len())].to_string();
                     (k + 1).min(v.len())
@@ -1006,6 +1058,7 @@ pub fn shows_in(src: &str, tag: &Tag, shown: &str) -> bool {
 pub fn shows(html: &str, shown: &str) -> bool {
     let mut words: Vec<Option<char>> = vec![];
     let mut i = 0;
+    let ahead = &mut Ahead::default();
     while i < html.len() {
         let rest = &html[i..];
         if rest.starts_with("<!--") {
@@ -1016,7 +1069,7 @@ pub fn shows(html: &str, shown: &str) -> bool {
             if rest[1..1 + tag_name_len(rest)].eq_ignore_ascii_case("br") {
                 words.push(Some('\n'));
             }
-            i += tag_end(rest);
+            i += tag_end(html, i, ahead);
             continue;
         }
         let entity = rest.strip_prefix('&').and_then(|t| t.bytes().take(12).position(|b| b == b';').map(|e| &t[..e]));
@@ -1110,16 +1163,17 @@ pub fn texts(path: &str, src: &str) -> Vec<(usize, usize, Spot)> {
     }
     let b = src.as_bytes();
     let (mut i, mut from) = (0, 0);
+    let ahead = &mut Ahead::default();
     while i < b.len() {
         let rest = &src[i..];
-        if let Some(len) = skip_block(rest) {
+        if let Some(len) = skip_block(src, i, src.len(), ahead) {
             push_text(src, from, i, Spot::Markup, &mut out);
             i += len;
             from = i;
         } else if b[i] == b'<' && b.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'/' || *c == b'!') {
             push_text(src, from, i, Spot::Markup, &mut out);
             let name = rest[1..1 + tag_name_len(rest)].to_ascii_lowercase();
-            i += tag_end(rest);
+            i += tag_end(src, i, ahead);
             if RAW.contains(&name.as_str()) {
                 let len = raw_len(&src[i..], &name);
                 match name.as_str() {
@@ -1756,9 +1810,10 @@ pub fn element_range(src: &str, tag: &Tag) -> Option<(usize, usize)> {
     if RAW.contains(&tag.name.as_str()) {
         i += raw_len(&src[i..], &tag.name);
     }
+    let ahead = &mut Ahead::default();
     while i < b.len() {
         let rest = &src[i..];
-        if let Some(len) = skip_block(rest) {
+        if let Some(len) = skip_block(src, i, src.len(), ahead) {
             i += len;
         } else if rest.starts_with("</") {
             let len = rest.find('>')? + 1;
@@ -1772,7 +1827,7 @@ pub fn element_range(src: &str, tag: &Tag) -> Option<(usize, usize)> {
             i += len;
         } else if b[i] == b'<' && b.get(i + 1).is_some_and(u8::is_ascii_alphabetic) {
             let name = rest[1..1 + tag_name_len(rest)].to_ascii_lowercase();
-            let len = tag_end(rest);
+            let len = tag_end(src, i, ahead);
             if name == tag.name && !rest[..len].ends_with("/>") {
                 depth += 1;
             }
@@ -3387,5 +3442,47 @@ const i = list.lastIndexOf("末项");
         assert_eq!(names(""), ["assets/app.js"]);
         assert_eq!(names("<base href=\"/static/\">"), ["static/assets/app.js"]);
         assert!(names("<base href=\"https://cdn.test/\">").is_empty());
+    }
+
+    /// Openers that never close, or close once at the very end, and raw elements again and again: every reader of a
+    /// file reads each byte a bounded number of times. Each reader takes under a second on 2 MB of each, as under an
+    /// eighth of one on 256 KB (the debug build the suites use): one that went back to the end for each opener would
+    /// take hours.
+    #[test]
+    fn hostile_shapes_are_read_in_time_that_grows_with_their_length() {
+        type Make = fn(usize) -> String;
+        let shapes: [(&str, Make); 12] = [
+            ("{# again", |n| "{# ".repeat(n)),
+            ("{{ again, one }} at the end", |n| "{{ ".repeat(n) + "}}"),
+            ("{% again, one %} at the end", |n| "{% ".repeat(n) + "%}"),
+            ("{%raw again", |n| "{%raw ".repeat(n)),
+            ("{% raw %} again, one endraw", |n| "{% raw %}".repeat(n) + "endraw"),
+            ("a tag of {{", |n| "<a ".to_string() + &"{{ ".repeat(n)),
+            ("a tag of {{, one }}", |n| "<a ".to_string() + &"{{ ".repeat(n) + "}}>"),
+            ("a quoted value of {{", |n| "<a title=\"".to_string() + &"{{ ".repeat(n) + "\">"),
+            ("<title></title> again", |n| "<title></TITLE>".repeat(n)),
+            ("<title> with </ again", |n| "<title>".to_string() + &"</a ".repeat(n)),
+            ("tags of {{ again", |n| "<a {{>".repeat(n)),
+            ("<!-- again", |n| "<!--".repeat(n)),
+        ];
+        for (what, make) in shapes {
+            for (bytes, most) in [(256 << 10, 125), (2 << 20, 1000)] {
+                let src = make(bytes / make(1).len());
+                let first = tags(&src).into_iter().next();
+                let readers: [(&str, &dyn Fn()); 6] = [
+                    ("tags", &|| { std::hint::black_box(tags(&src)); }),
+                    ("mark_hidden", &|| { std::hint::black_box(mark_hidden(&src)); }),
+                    ("texts", &|| { std::hint::black_box(texts("index.html", &src)); }),
+                    ("shows", &|| { std::hint::black_box(shows(&src, "x")); }),
+                    ("attrs", &|| { std::hint::black_box(first.as_ref().map(|t| attrs(&src, t))); }),
+                    ("element_range", &|| { std::hint::black_box(first.as_ref().map(|t| element_range(&src, t))); }),
+                ];
+                for (reader, read) in readers {
+                    // The best of three: a machine busy with other builds slows one run, not what the reader does.
+                    let took = (0..3).map(|_| { let t = std::time::Instant::now(); read(); t.elapsed() }).min().unwrap_or_default();
+                    assert!(took.as_millis() < most, "{reader} on {what}: {} KB in {took:?}", bytes >> 10);
+                }
+            }
+        }
     }
 }

@@ -241,8 +241,10 @@ async fn drafts(app: Shared, req: Request) -> Response {
             crate::wrap::saw(&site, &body);
             return (StatusCode::NO_CONTENT, [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")]).into_response();
         }
-        // On the writer from here: a function called from the frame runs on it.
-        let conn = site.conn();
+        // A page, a file, the site's own API and what decides which: they only read, on a reader as the live site
+        // reads, so a page slow to draw holds up no write. A function called from the frame runs on the writer
+        // (below), taken once the reader is let go.
+        let conn = site.read();
         // The preview of an admin with surfaces of their own shows those surfaces' drafts: a page or a function of
         // another surface is not there for them. What pages load from the site's own folders (a stylesheet, a
         // script, a picture) is let through, since their pages may use it; another surface's files are not.
@@ -281,10 +283,12 @@ async fn drafts(app: Shared, req: Request) -> Response {
         // One of the system's drafted routes, called from the preview frame: its function as a trial that keeps
         // nothing.
         // It reads a throwaway copy of the system's own data with the drafted migrations applied (`appdata::draft`).
-        if let Some((func, params)) = crate::appdata::routes(&conn, false).ok().flatten().and_then(|rs| crate::appdata::find(&rs, &method, &path).map(|(r, p)| (crate::appdata::func_path(r), p))) {
+        let route = crate::appdata::routes(&conn, false).ok().flatten().and_then(|rs| crate::appdata::find(&rs, &method, &path).map(|(r, p)| (crate::appdata::func_path(r), p)));
+        if let Some((func, params)) = route {
             let (func, time) = crate::appdata::timed(&func);
             let call = crate::func::Call { method: method.clone(), path: func.to_string(), query: query.clone(), params, body: body.clone(), member: member.clone(), time, frame: true, ..Default::default() };
-            let mut resp = super::func::respond(&site, &conn, Mode::Preview, call);
+            drop(conn);
+            let mut resp = super::func::respond(&site, &site.conn(), Mode::Preview, call);
             resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             // What the answer says in its headers (a count, where the new thing is) is the page's to read, as live.
             resp.headers_mut().insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("*"));
@@ -294,7 +298,8 @@ async fn drafts(app: Shared, req: Request) -> Response {
         // nothing, for the stand-in once they have signed in.
         if crate::func::is_fn_path(path.trim_start_matches('/')) {
             let call = crate::func::Call { method: method.clone(), path: path.clone(), query: query.clone(), body: body.clone(), member: member.clone(), frame: true, ..Default::default() };
-            let mut resp = super::func::respond(&site, &conn, Mode::Preview, call);
+            drop(conn);
+            let mut resp = super::func::respond(&site, &site.conn(), Mode::Preview, call);
             // The frame is sandboxed (an opaque origin): its fetch() is a cross-origin request.
             resp.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             resp.headers_mut().insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("*"));
@@ -315,7 +320,7 @@ async fn drafts(app: Shared, req: Request) -> Response {
             return (StatusCode::METHOD_NOT_ALLOWED, "预览里只能打开页面。").into_response();
         }
         let base = format!("/_hc/preview/{token}");
-        let v = Visit { app: &a, sys: &site, conn: &conn, writes: site.cache.writes(), mode: Mode::Preview, base: &base, path: &path, query: &query, if_none_match: None, framers: "'self'".into(), member, lang, admin_url: "/admin".into(),
+        let v = Visit { app: &a, sys: &site, conn: &conn, writes: conn.writes(), mode: Mode::Preview, base: &base, path: &path, query: &query, if_none_match: None, framers: "'self'".into(), member, lang, admin_url: "/admin".into(),
             host: String::new(), accept_language: String::new(), site: Default::default() };
         let resp = v.respond();
         let resp = if framed { with_once(resp, &token, &shown) } else { resp };

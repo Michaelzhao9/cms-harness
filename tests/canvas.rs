@@ -799,6 +799,24 @@ async fn framed(app: &cms_harness::Shared, path: &str) -> (StatusCode, axum::htt
     (status, headers, String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned())
 }
 
+/// A page in the preview only reads: it is drawn while something else holds the system's writer (a long write, a
+/// publish), as a page of the live site is.
+#[tokio::test]
+async fn a_preview_page_is_drawn_while_the_writer_is_held() {
+    let app = pooled_app();
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": PAGE, "note": "n" }));
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    let base = preview_base(&app, &s.0).await;
+    let site = app.site();
+    let held = site.conn();
+    let drawn = tokio::time::timeout(std::time::Duration::from_secs(10), framed(&app, &format!("{base}/"))).await;
+    drop(held);
+    let (status, _, body) = drawn.expect("the preview waited for the writer");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("/_hc/preview.js"), "{body}");
+}
+
 /// Whatever answers under the preview's address (a page, a function's page, one that has a policy of its own, what is
 /// not there, a drafted route of the back end) is in the preview's sandbox, opened in the admin's frame or in a tab of its own: none shares the admin's
 /// origin. A page's policy still lets its scripts reach the server by its address (Safari matches nothing to `'self'`
