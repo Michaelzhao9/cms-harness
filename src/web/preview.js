@@ -452,6 +452,7 @@
   });
   const sizeTag = make("hc-size");
   const guideX = make("hc-guide v"), guideY = make("hc-guide h");
+  const gapMarks = []; // the gaps of even spacing, each with its width
   const pickedBoxes = [];
   let drawn = false; // something is outlined now
 
@@ -538,10 +539,20 @@
       put(sizeTag, b.left + b.width / 2, b.bottom + 12);
     } else sizeTag.hidden = true;
 
-    if (guide && guide.x != null) put(guideX, guide.x, 0);
+    // A guide runs from the element to what it lines up with; even spacing marks each gap that matches.
+    const gx = guide && guide.x, gy = guide && guide.y, gaps = guide ? guide.gaps : [];
+    if (gx) put(guideX, gx.at, gx.from, 1, gx.to - gx.from);
     else guideX.hidden = true;
-    if (guide && guide.y != null) put(guideY, 0, guide.y);
+    if (gy) put(guideY, gy.from, gy.at, gy.to - gy.from, 1);
     else guideY.hidden = true;
+    fit(gapMarks, gaps.length, "hc-gap");
+    each(gaps, (g, i) => {
+      const node = gapMarks[i], cls = g.across ? "hc-gap v" : "hc-gap h", text = String(Math.round(g.hi - g.lo));
+      if (node.className !== cls) node.className = cls;
+      if (g.across) put(node, g.at, g.lo, 1, g.hi - g.lo);
+      else put(node, g.lo, g.at, g.hi - g.lo, 1);
+      if (node.dataset.gap !== text) node.dataset.gap = text;
+    });
 
     fit(pickedBoxes, picked.length, "hc-picked");
     each(pickedRects, (r, i) => put(pickedBoxes[i], r.left, r.top, r.width, r.height));
@@ -1108,7 +1119,7 @@
   // Dragging moves an element (translate), a handle resizes it (width/height). Both apply at once to every
   // element from the same template line; the admin saves them for the width being looked at.
   let drag = null; // {kind: "move"|"size", el, key, same, was, at, x0, y0, t0, t, w0, h0, dir, rect0, lines}
-  let guide = null; // the lines a move snaps to now: {x, y}, either null
+  let guide = null; // what a gesture snaps to now: {x, y, gaps}; a line is {at, from, to}, either null
   // Two numbers: "10px 4px", or "none".
   const pair = (text) => { const t = text.split(" "); return [parseFloat(t[0]) || 0, t.length > 1 ? parseFloat(t[1]) || 0 : 0]; };
   const getT = (el) => pair(el.style.translate || getComputedStyle(el).translate || "none");
@@ -1138,24 +1149,39 @@
   function applyDrag() {
     const d = drag;
     if (!d || !d.at) return;
-    const { x, y, alt } = d.at;
+    const { x, y, free } = d.at;
     d.at = null;
     let dx = x - d.x0, dy = y - d.y0;
+    const r = d.rect0, L = d.lines;
     if (d.kind === "move") {
-      const r = d.rect0;
-      // Alt turns snapping off.
-      const sx = alt ? null : nearest([r.left + dx, r.left + r.width / 2 + dx, r.right + dx], d.lines.xs);
-      const sy = alt ? null : nearest([r.top + dy, r.top + r.height / 2 + dy, r.bottom + dy], d.lines.ys);
+      // Cmd (Ctrl off a Mac) turns snapping off.
+      let sx = null, sy = null;
+      if (!free) {
+        sx = snapTo([r.left + dx, r.left + r.width / 2 + dx, r.right + dx], L, "xs");
+        sy = snapTo([r.top + dy, r.top + r.height / 2 + dy, r.bottom + dy], L, "ys");
+        // Spaced evenly among its siblings: before anything farther off, and before a sibling's edge that is not
+        // nearer.
+        const m = shifted(r, dx, dy);
+        const ex = evenGap(m, L.sibs, false), ey = evenGap(m, L.sibs, true);
+        if (ex && (!sx || sx.far || Math.abs(ex.d) < Math.abs(sx.d))) sx = ex;
+        if (ey && (!sy || sy.far || Math.abs(ey.d) < Math.abs(sy.d))) sy = ey;
+      }
       if (sx) dx += sx.d;
       if (sy) dy += sy.d;
-      guide = sx || sy ? { x: sx ? sx.at : null, y: sy ? sy.at : null } : null;
-      dragSet(d, "translate", `${Math.round(d.t0[0] + dx)}px ${Math.round(d.t0[1] + dy)}px`);
+      guide = guideOf(shifted(r, dx, dy), sx, sy);
+      dragSet(d, "translate", `${fix(d.t0[0] + dx, sx)}px ${fix(d.t0[1] + dy, sy)}px`);
       each(d.mates || [], (m) => {
-        m.t = [Math.round(m.t0[0] + dx), Math.round(m.t0[1] + dy)];
+        m.t = [fix(m.t0[0] + dx, sx), fix(m.t0[1] + dy, sy)];
         setAll(m.same, "translate", `${m.t[0]}px ${m.t[1]}px`);
       });
     } else {
       const dir = d.dir;
+      // The edge pulled snaps as a moved one does.
+      const sx = free ? null : dir.includes("e") ? snapTo([r.right + dx], L, "xs") : dir.includes("w") ? snapTo([r.left + dx], L, "xs") : null;
+      const sy = free ? null : dir.includes("s") ? snapTo([r.bottom + dy], L, "ys") : dir.includes("n") ? snapTo([r.top + dy], L, "ys") : null;
+      if (sx) dx += sx.d;
+      if (sy) dy += sy.d;
+      guide = guideOf(rec({ left: r.left + (dir.includes("w") ? dx : 0), right: r.right + (dir.includes("e") ? dx : 0), top: r.top + (dir.includes("n") ? dy : 0), bottom: r.bottom + (dir.includes("s") ? dy : 0) }), sx, sy);
       const w = dir.includes("e") ? d.w0 + dx : dir.includes("w") ? d.w0 - dx : null;
       const h = dir.includes("s") ? d.h0 + dy : dir.includes("n") ? d.h0 - dy : null;
       // Said once for the whole drag: these two do not change from frame to frame.
@@ -1164,37 +1190,128 @@
         dragSet(d, "box-sizing", "border-box");
         if (w != null) dragSet(d, "max-width", "none");
       }
-      if (w != null) { d.w = Math.max(8, Math.round(w)); dragSet(d, "width", d.w + "px"); }
-      if (h != null) { d.h = Math.max(8, Math.round(h)); dragSet(d, "height", d.h + "px"); }
+      if (w != null) { d.w = Math.max(8, fix(w, sx)); dragSet(d, "width", d.w + "px"); }
+      if (h != null) { d.h = Math.max(8, fix(h, sy)); dragSet(d, "height", d.h + "px"); }
       // Pulling a left or top handle keeps the opposite edge where it was.
       const tx = d.t0[0] + (dir.includes("w") && d.w ? d.w0 - d.w : 0);
       const ty = d.t0[1] + (dir.includes("n") && d.h ? d.h0 - d.h : 0);
-      if (tx !== d.t0[0] || ty !== d.t0[1]) dragSet(d, "translate", `${Math.round(tx)}px ${Math.round(ty)}px`);
+      if (tx !== d.t0[0] || ty !== d.t0[1]) dragSet(d, "translate", `${fix(tx, sx)}px ${fix(ty, sy)}px`);
     }
   }
+  // A place snapped to a line is kept to the hundredth, as the server keeps it: it lands on the line, not a part of a
+  // pixel beside it. Free, it is kept to the pixel.
+  const fix = (v, exact) => (exact ? Math.round(v * 100) / 100 : Math.round(v));
+  const shifted = (r, dx, dy) => rec({ left: r.left + dx, right: r.right + dx, top: r.top + dy, bottom: r.bottom + dy });
   const SNAP = 6;
+  // What a gesture snaps to, each line with the box it comes from: near, the element's siblings, the nearest first
+  // (of two lines as near, the guide goes to the nearer sibling), then what holds them (its edges, its centre, the
+  // inside of its padding); far, anything else marked in view. `sibs`: the siblings' boxes, for even spacing.
   function snapLines(el, same) {
-    const xs = [], ys = [];
+    const near = rec({ xs: [], ys: [] }), far = rec({ xs: [], ys: [] }), sibs = [];
+    const seen = (b) => b.width > 0 && b.height > 0 && b.bottom >= 0 && b.top <= innerHeight;
+    const lines = (to, b) => {
+      add(to.xs, rec({ at: b.left, b })); add(to.xs, rec({ at: b.left + b.width / 2, b })); add(to.xs, rec({ at: b.right, b }));
+      add(to.ys, rec({ at: b.top, b })); add(to.ys, rec({ at: b.top + b.height / 2, b })); add(to.ys, rec({ at: b.bottom, b }));
+    };
+    const up = el.parentElement;
+    if (up && up !== document.documentElement) {
+      const e = el.getBoundingClientRect();
+      const apart = (s) => Math.max(0, s.left - e.right, e.left - s.right) + Math.max(0, s.top - e.bottom, e.top - s.bottom);
+      each(up.children, (o) => {
+        if (o === el || o === overlay || includes(same, o)) return;
+        const s = o.getBoundingClientRect();
+        if (seen(s)) add(sibs, s);
+      });
+      // ponytail: picked nearest first one at a time, for the few siblings an element has.
+      const left = copy(sibs);
+      while (left.length) {
+        let k = 0;
+        each(left, (s, i) => { if (apart(s) < apart(left[k])) k = i; });
+        lines(near, left[k]);
+        left[k] = left[left.length - 1];
+        left.length -= 1;
+      }
+      const b = up.getBoundingClientRect();
+      if (seen(b)) {
+        lines(near, b);
+        const cs = getComputedStyle(up), px = (v) => parseFloat(v) || 0;
+        const l = b.left + px(cs.borderLeftWidth) + px(cs.paddingLeft), rt = b.right - px(cs.borderRightWidth) - px(cs.paddingRight);
+        const t = b.top + px(cs.borderTopWidth) + px(cs.paddingTop), bt = b.bottom - px(cs.borderBottomWidth) - px(cs.paddingBottom);
+        if (l > b.left) add(near.xs, rec({ at: l, b }));
+        if (rt < b.right) add(near.xs, rec({ at: rt, b }));
+        if (t > b.top) add(near.ys, rec({ at: t, b }));
+        if (bt < b.bottom) add(near.ys, rec({ at: bt, b }));
+      }
+    }
     let n = 0;
     const all = document.querySelectorAll("[data-hc-src]");
     for (let i = 0; i < all.length && n <= 400; i++) {
       const o = all[i];
-      if (includes(same, o) || el.contains(o)) continue;
+      if (includes(same, o) || el.contains(o) || o === up || o.parentElement === up) continue;
       const b = o.getBoundingClientRect();
-      if (!b.width || !b.height || b.bottom < 0 || b.top > innerHeight) continue;
+      if (!seen(b)) continue;
       n++;
-      add(xs, b.left); add(xs, b.left + b.width / 2); add(xs, b.right);
-      add(ys, b.top); add(ys, b.top + b.height / 2); add(ys, b.bottom);
+      lines(far, b);
     }
-    return { xs, ys };
+    return rec({ near, far, sibs });
   }
   const nearest = (edges, lines) => {
     let best = null;
     each(edges, (e) => each(lines, (l) => {
-      const d = l - e;
-      if (Math.abs(d) <= SNAP && (!best || Math.abs(d) < Math.abs(best.d))) best = { d, at: l };
+      const d = l.at - e;
+      if (Math.abs(d) <= SNAP && (!best || Math.abs(d) < Math.abs(best.d))) best = rec({ d, at: l.at, b: l.b, far: false });
     }));
     return best;
+  };
+  // The element's own neighbourhood first: anything else only where nothing of it is in reach.
+  const snapTo = (edges, L, axis) => {
+    const best = nearest(edges, L.near[axis]);
+    if (best) return best;
+    const far = nearest(edges, L.far[axis]);
+    if (far) far.far = true;
+    return far;
+  };
+  // Even spacing in a row of the element's siblings (`col`: a column): the gap before it as wide as the gap after it,
+  // or as one between two others side by side. The nearest in reach, with the gaps to mark.
+  function evenGap(m, sibs, col) {
+    const lo = col ? "top" : "left", hi = col ? "bottom" : "right", c0 = col ? "left" : "top", c1 = col ? "right" : "bottom";
+    const row = filter(sibs, (s) => s[c0] < m[c1] && s[c1] > m[c0], 50);
+    let before = null, after = null;
+    each(row, (s) => {
+      if (s[hi] <= m[lo] + SNAP && (!before || s[hi] > before[hi])) before = s;
+      if (s[lo] >= m[hi] - SNAP && (!after || s[lo] < after[lo])) after = s;
+    });
+    if (!before && !after) return null;
+    const size = m[hi] - m[lo];
+    const mid = (a, b) => (Math.max(a[c0], b[c0]) + Math.min(a[c1], b[c1])) / 2;
+    const gap = (a, b, at) => rec({ lo: a, hi: b, at, across: col });
+    let best = null;
+    const tryAt = (to, gaps) => {
+      const d = to - m[lo];
+      if (Math.abs(d) <= SNAP && (!best || Math.abs(d) < Math.abs(best.d))) best = rec({ d, gaps, far: false });
+    };
+    if (before && after) {
+      const g = (after[lo] - before[hi] - size) / 2;
+      if (g > 0) tryAt(before[hi] + g, [gap(before[hi], before[hi] + g, mid(before, m)), gap(after[lo] - g, after[lo], mid(after, m))]);
+    }
+    each(row, (s) => each(row, (o) => {
+      const g = o[lo] - s[hi];
+      if (o === s || g <= 0 || (s === before && o === after) || some(row, (x) => x !== s && x !== o && x[lo] >= s[hi] && x[hi] <= o[lo])) return;
+      const pair = gap(s[hi], o[lo], mid(s, o));
+      if (before) tryAt(before[hi] + g, [pair, gap(before[hi], before[hi] + g, mid(before, m))]);
+      if (after) tryAt(after[lo] - g - size, [pair, gap(after[lo] - g, after[lo], mid(after, m))]);
+    }));
+    return best;
+  }
+  // A guide runs between the element and what it lines up with, not across the page.
+  const guideOf = (m, sx, sy) => {
+    if (!sx && !sy) return null;
+    const g = rec({ x: null, y: null, gaps: [] });
+    if (sx && sx.gaps) each(sx.gaps, (v) => add(g.gaps, v));
+    else if (sx) g.x = rec({ at: sx.at, from: Math.min(m.top, sx.b.top), to: Math.max(m.bottom, sx.b.bottom) });
+    if (sy && sy.gaps) each(sy.gaps, (v) => add(g.gaps, v));
+    else if (sy) g.y = rec({ at: sy.at, from: Math.min(m.left, sy.b.left), to: Math.max(m.right, sy.b.right) });
+    return g;
   };
   onPerson(document, "pointerdown", (e) => {
     if (!e.isTrusted) return;
@@ -1217,7 +1334,7 @@
       e.preventDefault();
       const b = sel.getBoundingClientRect();
       const same = matches(selKey);
-      drag = rec({ kind: "size", el: sel, key: selKey, same, was: begin(selKey, same), dir: handle.dataset.dir, x0: e.clientX, y0: e.clientY, t0: getT(sel), w0: b.width, h0: b.height });
+      drag = rec({ kind: "size", el: sel, key: selKey, same, was: begin(selKey, same), dir: handle.dataset.dir, x0: e.clientX, y0: e.clientY, t0: getT(sel), w0: b.width, h0: b.height, rect0: b, lines: snapLines(sel, same) });
       return;
     }
     // A form field takes a quick press for typing; held, it is selected like any element. Dragged, it selects text.
@@ -1275,7 +1392,7 @@
     if (!drag) return;
     e.preventDefault();
     // Where the pointer is now; the next frame moves the element there (applyDrag).
-    drag.at = { x: e.clientX, y: e.clientY, alt: e.altKey };
+    drag.at = { x: e.clientX, y: e.clientY, free: e.metaKey || e.ctrlKey };
     redraw();
   }, true);
   onPerson(document, "pointerup", (e) => {
