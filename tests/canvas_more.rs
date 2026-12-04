@@ -254,9 +254,9 @@ async fn an_image_says_what_it_shows_and_one_from_data_is_left_to_its_record() {
     let (status, body) = post_picture(&app, &s, &[("src", "index.html#5"), ("mode", "replace"), ("url", &url)]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(draft(&app).contains(&format!("<img src=\"{url}\" alt=")), "{}", draft(&app));
-    // A paragraph is no image.
+    // A paragraph is no image (the preview asked for one: the page changed under it).
     let (status, _, _) = post_form(&app, "/admin/canvas/alt", Some(&s), &[("src", "index.html#4"), ("alt", "x")]).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::CONFLICT);
 }
 
 #[tokio::test]

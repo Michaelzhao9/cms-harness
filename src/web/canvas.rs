@@ -86,7 +86,8 @@ pub struct TextForm {
     page: String,
 }
 
-/// An edit whose element no longer shows what the person saw when they began typing in it.
+/// An edit whose element no longer shows what the person saw when they began typing in it: a conflict (409), told
+/// as it is, never turned into a question for the chat as a refusal (400) of words the canvas cannot place is.
 const NOT_SEEN: &str = "这里显示的字和文件里现在的不一样（页面的脚本动过它，或刚有别的修改）：没有写进去。请刷新预览再试。";
 
 fn bad(msg: impl Into<String>) -> Out {
@@ -124,7 +125,7 @@ fn element(conn: &Connection, src: &str, expect: &str) -> Result<(String, String
     };
     let tag = canvas::tags(&source).into_iter().nth(n - 1).ok_or_else(|| bad(gone))?;
     if !expect.is_empty() && !expect.eq_ignore_ascii_case(&tag.name) {
-        return Err(bad("这个元素已经变了（文件刚被改过）：请刷新预览再选。"));
+        return Err(Out::Fail(StatusCode::CONFLICT, "这个元素已经变了（文件刚被改过）：请刷新预览再选。".into()));
     }
     Ok((path, source, tag))
 }
@@ -169,7 +170,7 @@ fn anchor(conn: &Connection, src: &str, expect: &str) -> Result<(String, String,
     };
     canvas::check_sub(sub).map_err(bad)?;
     if !expect.is_empty() && !expect.eq_ignore_ascii_case(canvas::sub_tag(sub)) {
-        return Err(bad("这个元素已经变了：请刷新预览再选。"));
+        return Err(Out::Fail(StatusCode::CONFLICT, "这个元素已经变了：请刷新预览再选。".into()));
     }
     let (path, source, tag) = element(conn, base, "")?;
     Ok((path, source, tag, Some(sub.to_string())))
@@ -565,7 +566,7 @@ pub async fn text(app: Office, Extension(user): Extension<AdminUser>, Form(f): F
                 may_edit(&user)?;
             }
             if !seen {
-                return Err(bad(NOT_SEEN));
+                return Err(Out::Fail(StatusCode::CONFLICT, NOT_SEEN.into()));
             }
             let (new, from, by) = canvas::restructure(&source, tag.n, false).map_err(bad)?;
             let entry = stage(&app, &conn, &user, &path, &new, &what("remove", &path, &source, &tag))?;
@@ -589,7 +590,7 @@ pub async fn text(app: Office, Extension(user): Extension<AdminUser>, Form(f): F
                 }
                 let written = other.map_err(bad)?;
                 if !seen {
-                    return Err(bad(NOT_SEEN));
+                    return Err(Out::Fail(StatusCode::CONFLICT, NOT_SEEN.into()));
                 }
                 written
             }
@@ -845,7 +846,7 @@ fn typed_field(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out>
             _ => canvas::same_words(now, was),
         };
         if !same {
-            return Err(bad("这里显示的字和这条内容里现在存的不一样（也许显示时截短或改了写法，或页面的脚本动过它）：没有写进去。请刷新预览，或到这条内容里改。"));
+            return Err(Out::Fail(StatusCode::CONFLICT, "这里显示的字和这条内容里现在存的不一样（也许显示时截短或改了写法，或页面的脚本动过它）：没有写进去。请刷新预览，或到这条内容里改。".into()));
         }
     }
     match field.kind {

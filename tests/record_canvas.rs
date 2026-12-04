@@ -100,7 +100,7 @@ async fn a_record_made_from_the_preview_is_written_on_its_own_page() {
     assert_eq!(data(&app, id)["body"], "<p>第一段</p><p>改过的第二段，打 {8} 折</p>");
     // The element must still be what the person saw.
     let (status, _, _) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", &second), ("tag", "h2"), ("text", "x")]).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::CONFLICT);
 
     // Nothing of this touched the two records with the same title, or the template.
     for other in others {
@@ -529,7 +529,7 @@ async fn words_typed_go_only_where_what_the_person_saw_is_shown() {
     let (a, _) = written(&app, &s, "Spring sale", "Big & small").await;
     let (b, _) = written(&app, &s, "Old news", "Other words").await;
     let page_now = |app: &cms_harness::Shared| ok(app, &reader(), "get_site_file", json!({ "path": "index.html" }))["content"].as_str().unwrap().to_string();
-    let refused = |status: StatusCode, body: &str| assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let refused = |status: StatusCode, body: &str| assert_eq!(status, StatusCode::CONFLICT, "{body}");
 
     // The title of one record shown, the element marked as another record's title or body.
     let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "news/_item.html#5"), ("tag", "h1"), ("field", &format!("{b}:title")), ("was", "Spring sale"), ("text", "Typed")]).await;

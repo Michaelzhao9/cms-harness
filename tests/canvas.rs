@@ -428,9 +428,10 @@ async fn what_a_script_draws_is_styled_by_its_template_element_and_a_selector() 
     assert!(file["hand_edits"].as_array().unwrap().iter().any(|e| e["element"] == "index.html#7 li.row" && e["drawn_by_script"] == "li.row"), "{file}");
 
     // Refused: a selector the canvas does not write, a tag that is not there, anything but its look.
+    // A tag that is not there means the page changed under the preview: a conflict, told as it is.
     for (src, tag) in [("index.html#7 li{}", "li"), ("index.html#7 li.row,body", "li"), ("index.html#7 li.row", "span"), ("index.html#7  li", "li")] {
         let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", src), ("tag", tag), ("prop", "color"), ("value", "#fff")]).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{src}: {body}");
+        assert_eq!(status, if tag == "span" { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST }, "{src}: {body}");
     }
     for action in ["remove", "duplicate", "earlier"] {
         let (status, _, body) = post_form(&app, "/admin/canvas/element", Some(&s), &[("src", "index.html#7 li.row"), ("tag", "li"), ("action", action)]).await;
