@@ -616,7 +616,7 @@ Only fields declared with `index` or `unique` can filter and sort. A collection 
 | `get_record` `query_records` `aggregate_records` `search` | read | read records, totals (group, sum, average, min, max), full-text search |
 | `create_record` `update_record` `delete_record` | write | write records (and their `slug`) |
 | `change_records` | write | change many records at once, chosen by any field: the same values, values a script works out per record, or deletion; one batch of drafts, all or none |
-| `list_pending` `list_versions` `list_releases` | read | pending changes, an object's history, the latest releases |
+| `list_pending` `list_versions` `list_releases` | read | pending changes (a page at a time: `items`, `total`, `more`), an object's history, the latest releases |
 | `publish` | publish | publish |
 | `schedule_publish` `cancel_schedule` / `list_schedules` | publish / read | publish at a set time |
 | `restore_version` `discard_draft` `undo_release` | write | put a version back as a draft, drop a draft (or a whole batch, `records:<collection>`), undo a whole release |
@@ -628,7 +628,7 @@ Only fields declared with `index` or `unique` can filter and sort. A collection 
 | `list_services` | read | the outside services an admin registered: name, address, how the key goes on, whether it can sign and verify (never a key) |
 | `list_timers` / `set_timer` `delete_timer` | read / structure | list timers with their last run; have the environment call a function every so many minutes or daily at a time, stop it |
 | `list_routines` / `set_routine` `delete_routine` | read / structure | list routines; have the assistant do something by itself at set times (only an admin sets one, and it runs as them), stop it |
-| `list_site_files` `get_site_file` | read | read site files (with their hand edits) |
+| `list_site_files` `get_site_file` | read | read site files (with their hand edits); the list a page at a time: `items`, `total`, `more` |
 | `write_site_file` `edit_site_file` `delete_site_file` `upload_site_bundle` | structure | write site files (the back end under `_server/` too), change one place in a file, upload a built site |
 | `new_page` / `layout_record` | structure | a new page in the surface's own look; one record's page laid out for that record alone |
 | `wrap_project` / `check_end` | structure / read | bring a project you already have into a surface, its calls to a back end left as they are; check what a surface still lacks to work as it did |

@@ -613,7 +613,7 @@ export default function (req) {
 | `get_record` `query_records` `aggregate_records` `search` | read | 读记录、汇总（分组、求和、平均、最大最小）、全文搜索 |
 | `create_record` `update_record` `delete_record` | write | 写记录（含网址名 `slug`） |
 | `change_records` | write | 一次改很多条记录，按任何字段选：给同样的值、用脚本按每条算出新值，或者删除；一批草稿，要么全改要么不改 |
-| `list_pending` `list_versions` `list_releases` | read | 待发布的改动、一样东西的历史、最近的发布 |
+| `list_pending` `list_versions` `list_releases` | read | 待发布的改动（一次一页：`items`、`total`、`more`）、一样东西的历史、最近的发布 |
 | `publish` | publish | 发布 |
 | `schedule_publish` `cancel_schedule` / `list_schedules` | publish / read | 定时发布 |
 | `restore_version` `discard_draft` `undo_release` | write | 把历史版本放回草稿、丢弃草稿（`records:<集合>` 是丢掉一整批）、撤回一整次发布 |
@@ -625,7 +625,7 @@ export default function (req) {
 | `list_services` | read | 管理员登记的外部服务：名字、地址、密钥怎么加、能不能签名和验签（不含密钥） |
 | `list_timers` / `set_timer` `delete_timer` | read / structure | 列出定时任务和上一次运行的情况；让环境每隔几分钟或每天定点调用一个函数、停掉它 |
 | `list_routines` / `set_routine` `delete_routine` | read / structure | 列出例行任务；让助手到点自己做一件事（只有管理员能设，以他的身份运行）、停掉它 |
-| `list_site_files` `get_site_file` | read | 读网站文件（连同上面的手动调整） |
+| `list_site_files` `get_site_file` | read | 读网站文件（连同上面的手动调整）；文件列表一次一页：`items`、`total`、`more` |
 | `write_site_file` `edit_site_file` `delete_site_file` `upload_site_bundle` | structure | 写网站文件（`_server/` 下的后端也是）、只改文件里的一处、上传打包好的网站 |
 | `new_page` / `layout_record` | structure | 建一个和这个端一个样子的新网页；给一条记录的页面单独排版 |
 | `wrap_project` / `check_end` | structure / read | 把现成的项目整个包进一个端，它请求后端的地址原样不动；检查一个端还差什么才能照原样工作 |

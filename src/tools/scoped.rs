@@ -115,7 +115,7 @@ fn within(conn: &Connection, reach: &Reach, name: &str, args: &Value) -> Checked
     };
     let refuse_unless = |theirs: bool| if theirs { Ok(vec![]) } else { Err(()) };
     let found: Result<Vec<Outside>, ()> = match name {
-        // What they list is cut down afterwards (`trimmed`).
+        // What they list is cut down afterwards (`trimmed`); `list_site_files` and `list_pending` do it themselves.
         "list_collections" | "list_views" | "list_ends" | "list_site_files" | "list_pending" | "list_releases" | "list_schedules" | "upload_media" => Ok(vec![]),
         "get_collection" => Ok(collection("name")),
         "create_record" | "query_records" | "change_records" | "aggregate_records" => Ok(collection("collection")),
