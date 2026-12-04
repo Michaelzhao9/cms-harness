@@ -696,8 +696,7 @@ fn drawn_text(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> 
     let all = draft_texts(&conn)?;
     // A file any template pulls in is template text, wherever this page loads it from. A page wrapped as it came is
     // none.
-    let mut templates = canvas::templated(&all);
-    templates.retain(|p| wrapped(&conn, p).is_none());
+    let templates = canvas::templated(&all);
     let files_of = |page: &str, all: Vec<(String, String)>| {
         let folder = wrapped(&conn, page).unwrap_or_default();
         canvas::page_files(all, page, &folder)
@@ -719,7 +718,7 @@ fn drawn_text(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> 
         })
     })?;
     let (file, old) = &files[i];
-    let new = canvas::put_text(old, a, b, spot, &f.text, templates.contains(file)).map_err(bad)?;
+    let new = canvas::put_text(old, a, b, spot, &f.text, templates.contains(file) && wrapped(&conn, file).is_none()).map_err(bad)?;
     let what = json!({ "kind": "text", "src": key_of(&path, &tag, sub.as_deref()), "el": { "tag": f.tag.to_ascii_lowercase(), "text": was.chars().take(32).collect::<String>() }, "new": f.text.trim().chars().take(200).collect::<String>() });
     let entry = stage(app, &conn, user, file, &new, &what)?;
     // A page's own template keeps the hand edits of its elements.

@@ -78,13 +78,16 @@ pub fn tags(src: &str) -> Vec<Tag> {
 
 /// Length of a template block (`{{ }}`, `{% %}`, `{# #}`, a whole `{% raw %}…{% endraw %}`) or an HTML comment
 /// at the start of `s`. A comment that never ends runs to the end, as a browser reads it; a template block that
-/// never closes is no block (no template has one; a page wrapped as it came may write `{{` as text).
+/// never closes is no block (no template has one; a page wrapped as it came may write `{{` as text), nor is one with
+/// another `{{` or `{%` in it (no template that compiles has one; such a page may write `{{` and, further on, a
+/// block of its own).
 fn skip_block(s: &str) -> Option<usize> {
     if s.starts_with("{%") && s[2..].trim_start_matches('-').trim_start().starts_with("raw") {
         return s.find("endraw").and_then(|e| s[e..].find("%}").map(|c| e + c + 2));
     }
     let close = [("{{", "}}"), ("{%", "%}"), ("{#", "#}"), ("<!--", "-->")].into_iter().find(|(o, _)| s.starts_with(o))?.1;
     match s[2..].find(close) {
+        Some(e) if matches!(close, "}}" | "%}") && (s[2..2 + e].contains("{{") || s[2..2 + e].contains("{%")) => None,
         Some(e) => Some(e + 2 + close.len()),
         None => (close == "-->").then_some(s.len()),
     }

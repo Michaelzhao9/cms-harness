@@ -75,8 +75,8 @@ const OLD: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Old
 <h1 title=\"{{ x }}\">Hello {{ 7*7 }}</h1>\
 <p>50% off {% if sale %}</p>\
 <p>Write {{ to open one</p>\
-<a href=\"/about.html\">About</a>\
-<img src=\"pic.png\" alt=\"old\">\
+<a href=\"/about.html\" title=\"{{ a }}\">About</a>\
+<img src=\"pic.png\" title=\"{{ i }}\" alt=\"old\">\
 <p>{#3 and the rest</p>\
 </body></html>";
 // html head meta title body h1 p p a img p
@@ -138,10 +138,12 @@ async fn a_page_that_came_in_as_it_was_is_marked_and_changed_by_hand_and_never_r
     assert_eq!(edited.matches("{#3 and the rest").count(), 1, "{edited}");
     assert!(!edited.contains("<h2"), "{edited}");
     assert!(edited.contains("<p>60&#37; off &#123;&#37; if sale &#37;&#125;</p>") && edited.contains("href=\"/contact.html\"") && edited.contains("alt=\"A new pot\""), "{edited}");
+    // An attribute written on a tag that has a template-like value of its own leaves that value as it was.
+    assert!(edited.contains("title=\"{{ a }}\">About</a>") && edited.contains("title=\"{{ i }}\""), "{edited}");
 
     publish_all(&app);
     let live = get_text(&app, "/").await;
-    assert!(live.contains("Hello {{ 7*7 }}") && live.contains("title=\"{{ x }}\"") && live.contains("Write {{ to open one"), "never evaluated: {live}");
+    assert!(live.contains("Hello {{ 7*7 }}") && live.contains("title=\"{{ x }}\"") && live.contains("title=\"{{ a }}\"") && live.contains("title=\"{{ i }}\"") && live.contains("Write {{ to open one"), "never evaluated: {live}");
     assert!(live.contains("<h1 data-hc-style=\"") && live.contains("<style data-hc-edits>") && live.contains("color:#123456"), "{live}");
     assert!(!live.contains("request.path") && !live.contains("data-hc-src") && !live.contains("font-size:20px"), "{live}");
     assert_eq!(get_text(&app, "/about.html").await, ABOUT, "a page nobody changed is as it came");
@@ -181,6 +183,22 @@ async fn drawn_words_in_a_page_that_came_in_as_it_was_are_no_template_code() {
     let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#5 b.w"), ("tag", "b"), ("was", "Old words"), ("text", "50% {more} words"), ("page", "index.html")]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(draft(&app, "index.html").contains("'50% {more} words'"), "{}", draft(&app, "index.html"));
+}
+
+/// A built script is often past the 1 MB a written file may have: one that came in with its front end is changed
+/// by hand up to the 5 MB the wrap let it in with.
+#[tokio::test]
+async fn drawn_words_in_a_big_built_script_that_came_in_are_changed() {
+    let app = app();
+    let page = "<!doctype html><html><head><title>Big</title></head><body><div id=\"box\"></div><script src=\"/big.js\"></script></body></html>";
+    let js = format!("/* {} */\ndocument.getElementById('box').innerHTML = '<b class=\"w\">' + 'Old words' + '</b>';\n", "x".repeat(1_200_000));
+    wrap(&app, "", &[("index.html", page.as_bytes()), ("big.js", js.as_bytes())]);
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#5 b.w"), ("tag", "b"), ("was", "Old words"), ("text", "New words"), ("page", "index.html")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let now = draft(&app, "big.js");
+    assert_eq!(now, js.replace("'Old words'", "'New words'"));
 }
 
 /// Every file under `dir`, by its path from there.
