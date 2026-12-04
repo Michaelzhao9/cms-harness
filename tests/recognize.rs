@@ -1,0 +1,325 @@
+//! Recognizing a site that came in as it was: its families of pages and their fields, its pictures and its forms,
+//! found by plain code right after the wrap and kept as rules in the drafted `_server/lens.json`. Every site here
+//! is made up by the test.
+
+mod common;
+
+use base64::Engine;
+use cms_harness::recognize::{self, LENS};
+use cms_harness::Shared;
+use common::*;
+use serde_json::{json, Value};
+use std::io::Write;
+
+fn zip_of(entries: &[(String, Vec<u8>)]) -> String {
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, data) in entries {
+        w.start_file(name.as_str(), opts).unwrap();
+        w.write_all(data).unwrap();
+    }
+    base64::engine::general_purpose::STANDARD.encode(w.finish().unwrap().into_inner())
+}
+
+fn wrap(app: &Shared, files: &[(String, Vec<u8>)], replace: bool) -> Value {
+    ok(app, &builder(), "wrap_project", json!({ "end": "", "zip_base64": zip_of(files), "replace": replace, "note": "把现成的网站包进来" }))
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n....";
+
+fn layout(title: &str, here: &str, body: &str) -> String {
+    let nav: String = [("index.html", "Home"), ("products.html", "Products"), ("news.html", "News"), ("about.html", "About"), ("contact.html", "Contact")]
+        .iter()
+        .map(|(href, words)| format!("<a{} href=\"{href}\">{words}</a>", if *href == here { " class=\"on\"" } else { "" }))
+        .collect();
+    format!(
+        "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>{title} - Example Works</title>\n<link rel=\"stylesheet\" href=\"css/site.css\">\n</head>\n<body>\n<header><nav class=\"top\">{nav}</nav></header>\n<main>\n{body}\n</main>\n<footer><p>Example Works, 1 Sample Road</p></footer>\n</body>\n</html>\n"
+    )
+}
+
+fn item(i: usize) -> String {
+    let finish = ["Oak", "Maple", "Ash"][i % 3];
+    let more = if i.is_multiple_of(2) { String::new() } else { format!("<p>More about it.</p><img src=\"img/d{i}.jpg\">") };
+    let body = format!(
+        "<h1>Widget {i}</h1>\n<img class=\"cover\" src=\"img/w{i}.jpg\" alt=\"Widget {i}\">\n<table class=\"spec\"><tr><td>Model:</td><td>W-{i}0</td></tr><tr><td>Finish:</td><td>{finish}</td></tr><tr><td>Weight:</td><td>{}</td></tr></table>\n<p class=\"lead\">About it:</p>\n<div class=\"body\"><p>Widget {i} is made by hand.</p>{more}</div>",
+        100 + i
+    );
+    layout(&format!("Widget {i}"), "products.html", &body)
+}
+
+/// A small made-up site: a home page, a list of 12 products and their pages, a list of 6 news pages and those, an
+/// about page and a contact page with a form, a stylesheet and the pictures they name (and one nothing names).
+fn site() -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<(String, String)> = vec![];
+    out.push(("index.html".into(), layout("Home", "index.html", "<img class=\"hero\" src=\"img/hero.jpg\"><p>Welcome to the works.</p>")));
+    let cards: String = (1..=12).map(|i| format!("<li class=\"card\"><a href=\"item-{i}.html\"><img src=\"img/w{i}.jpg\"><h3>Widget {i}</h3></a></li>")).collect();
+    out.push(("products.html".into(), layout("Products", "products.html", &format!("<h1>Products</h1><ul class=\"cards\">{cards}</ul>"))));
+    for i in 1..=12 {
+        out.push((format!("item-{i}.html"), item(i)));
+    }
+    let list: String = (1..=6).map(|i| format!("<li><a href=\"news-{i}.html\">Note {i}</a></li>")).collect();
+    out.push(("news.html".into(), layout("News", "news.html", &format!("<h1>News</h1><ul class=\"notes\">{list}</ul>"))));
+    for i in 1..=6 {
+        let body = format!("<h1>Note {i}</h1><p class=\"date\">2025-0{i}-1{i}</p><div class=\"text\"><p>Something happened, number {i}.</p></div>");
+        out.push((format!("news-{i}.html"), layout(&format!("Note {i}"), "news.html", &body)));
+    }
+    out.push(("about.html".into(), layout("About", "about.html", "<h1>About</h1><section class=\"story\"><h2>Story</h2><p>We make things.</p></section>")));
+    let form = "<h1>Contact</h1><form action=\"/contact.php\" method=\"post\"><label>Name <input name=\"name\"></label><label>Email <input type=\"email\" name=\"email\"></label><textarea name=\"message\"></textarea><button type=\"submit\">Send</button></form>";
+    out.push(("contact.html".into(), layout("Contact", "contact.html", form)));
+    out.push(("css/site.css".into(), "body { background: url(\"../img/bg.png\") repeat; }\n".into()));
+    let mut files: Vec<(String, Vec<u8>)> = out.into_iter().map(|(p, s)| (p, s.into_bytes())).collect();
+    let pictures = ["hero.jpg", "bg.png", "unused.png"].map(String::from).into_iter().chain((1..=12).map(|i| format!("w{i}.jpg"))).chain((1..=12).step_by(2).map(|i| format!("d{i}.jpg")));
+    files.extend(pictures.map(|p| (format!("img/{p}"), PNG.to_vec())));
+    files
+}
+
+/// Every site file as stored, but the lens: path, live copy, draft, pending deletion.
+fn rows(app: &Shared) -> Vec<(String, Option<String>, Option<String>, bool)> {
+    let conn = app.conn();
+    let mut s = conn.prepare("SELECT path, published, draft, draft_deleted FROM site_files WHERE path <> ?1 ORDER BY path").unwrap();
+    s.query_map([LENS], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect()
+}
+
+/// The lens as the drafts have it, as written.
+fn lens_text(app: &Shared) -> String {
+    cms_harness::site::file(&app.conn(), cms_harness::site::Mode::Preview, LENS).unwrap().expect("a lens")
+}
+
+fn lens(app: &Shared) -> Value {
+    serde_json::from_str(&lens_text(app)).unwrap()
+}
+
+fn family<'a>(lens: &'a Value, name: &str) -> &'a Value {
+    lens["families"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("no {name}: {lens:#}"))
+}
+
+fn field<'a>(family: &'a Value, name: &str) -> &'a Value {
+    family["fields"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("no {name}: {family:#}"))
+}
+
+fn rerun(app: &Shared) -> Value {
+    recognize::run(&app.conn(), &builder(), "", "再认一次").unwrap()
+}
+
+/// A person renames the products and their model field, and says the contact page is a page of its own.
+fn correct(app: &Shared) {
+    let mut l = lens(app);
+    let products = family(&l, "Products");
+    let (id, model) = (products["id"].as_str().unwrap().to_string(), field(products, "Model")["id"].as_str().unwrap().to_string());
+    l["corrections"]["families"][&id] = json!({ "name": "Goods", "fields": { model: { "name": "Code" } } });
+    l["corrections"]["pages"]["contact.html"] = json!("");
+    ok(app, &builder(), "write_site_file", json!({ "path": LENS, "content": serde_json::to_string_pretty(&l).unwrap(), "note": "改名字" }));
+}
+
+#[test]
+fn what_came_in_is_recognized_by_itself() {
+    let app = app();
+    let out = wrap(&app, &site(), false);
+    let found = &out["recognized"];
+    let fams = found["families"].as_array().unwrap_or_else(|| panic!("{out:#}"));
+    let by = |name: &str| fams.iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("no {name}: {found:#}"));
+    assert_eq!(by("Products")["pages"], 12, "named by the navigation link whose section holds them: {found:#}");
+    assert_eq!(by("News")["pages"], 6, "{found:#}");
+    assert_eq!(fams.len(), 2, "{found:#}");
+    assert_eq!(found["single_pages"], 5, "home, both lists, about, contact: {found:#}");
+    let names: Vec<&str> = by("Products")["fields"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
+    assert_eq!(names, ["Model", "Finish", "Weight", "About it"], "{found:#}");
+    let kinds: Vec<&str> = by("Products")["fields"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["text", "picture", "text", "choice", "number", "rich"], "the name (title, heading, picture's words) is one field: {found:#}");
+    assert!(by("News")["fields"].as_array().unwrap().iter().any(|f| f["kind"] == "date"), "{found:#}");
+    assert_eq!(found["pictures"], json!({ "files": 21, "used": 20, "unused": 1 }), "pages, the stylesheet and lists name all but one: {found:#}");
+    assert_eq!(
+        found["forms"],
+        json!([{ "to": "/contact.php", "method": "POST", "pages": 1, "elsewhere": false, "fields": [{ "name": "name", "type": "text" }, { "name": "email", "type": "email" }, { "name": "message", "type": "textarea" }] }])
+    );
+    assert_eq!(found["lens"], LENS);
+    let l = lens(&app);
+    assert_eq!(l["corrections"], json!({ "families": {}, "pages": {} }));
+    assert!(family(&l, "Products")["fields"].as_array().unwrap().iter().all(|f| f["places"].as_array().unwrap().iter().all(|p| p.as_str().unwrap().starts_with("/html[1]/"))), "places are paths, not offsets");
+
+    // A site of pages with nothing in common drafts no lens.
+    let other = common::app();
+    let out = wrap(&other, &[("index.html".into(), b"<h1>hi</h1>".to_vec()), ("a.html".into(), b"<p>a</p>".to_vec())], false);
+    assert_eq!(out["recognized"]["families"], json!([]), "{out}");
+    assert!(out["recognized"]["lens"].is_null(), "{out}");
+    assert!(cms_harness::site::file(&other.conn(), cms_harness::site::Mode::Preview, LENS).unwrap().is_none());
+}
+
+#[test]
+fn recognizing_changes_no_byte_of_the_site() {
+    let app = app();
+    let files = site();
+    wrap(&app, &files, false);
+    // Every file is stored as it came, the lens beside them.
+    let conn = app.conn();
+    for (path, bytes) in &files {
+        let stored = cms_harness::site::file(&conn, cms_harness::site::Mode::Preview, path).unwrap().unwrap();
+        let stored = if cms_harness::site::is_binary(path) { cms_harness::site::decode_binary(&stored).unwrap() } else { stored.into_bytes() };
+        assert_eq!(&stored, bytes, "{path}");
+    }
+    drop(conn);
+    let before = rows(&app);
+    assert_eq!(before.len(), files.len());
+    rerun(&app);
+    correct(&app);
+    rerun(&app);
+    assert_eq!(rows(&app), before, "recognizing again, corrected, wrote nothing but the lens");
+}
+
+#[test]
+fn the_lens_keeps_rules_so_an_edited_page_still_resolves_and_a_correction_still_applies() {
+    let app = app();
+    wrap(&app, &site(), false);
+    correct(&app);
+    rerun(&app);
+    let l = lens(&app);
+    let goods = family(&l, "Goods");
+    assert_eq!(goods["named_by"], "person");
+    let code = field(goods, "Code")["id"].as_str().unwrap().to_string();
+
+    // Tags are added above the heading and above the table: no place moves.
+    for (find, replace) in [("<h1>Widget 3</h1>", "<div class=\"badge\"><span>New</span></div><p>Just in.</p><h1>Widget 3</h1>"), ("<table class=\"spec\">", "<ul class=\"tags\"><li>new</li><li>oak</li></ul><table class=\"spec\">")] {
+        ok(&app, &builder(), "edit_site_file", json!({ "path": "item-3.html", "find": find, "replace": replace, "note": "加标签" }));
+    }
+    let html = cms_harness::site::file(&app.conn(), cms_harness::site::Mode::Preview, "item-3.html").unwrap().unwrap();
+    let fam = recognize::family_of(&l, "", "item-3.html", &html).expect("still one of its family");
+    assert_eq!(fam["id"], goods["id"]);
+    let found = recognize::fields_in(fam, &html);
+    for f in fam["fields"].as_array().unwrap() {
+        assert!(found.iter().any(|(id, ..)| f["id"] == id.as_str()), "{} resolves: {found:?}", f["id"]);
+    }
+    let value = |place: &str| found.iter().find(|(_, p, ..)| p == place).map(|(_, _, v, r)| (v.clone(), html[r.0..r.1].to_string())).unwrap();
+    assert_eq!(value(&code), ("W-30".to_string(), "W-30".to_string()), "worked out from the page as it is now");
+    assert_eq!(value("/html[1]/body[1]/main[1]/h1[1]/#1").1, "Widget 3");
+    assert_eq!(value("/html[1]/body[1]/main[1]/img.cover[1]@src").1, "img/w3.jpg");
+    assert!(value("/html[1]/body[1]/main[1]/div.body[1]").1.starts_with("<p>Widget 3 is made by hand.</p>"));
+
+    // Recognized again after the edit: the same family, the same fields, the correction where it was.
+    rerun(&app);
+    let after = lens(&app);
+    let goods = family(&after, "Goods");
+    assert_eq!(goods["id"], family(&l, "Goods")["id"]);
+    assert_eq!(field(goods, "Code")["id"], code);
+    assert_eq!(after["corrections"], l["corrections"]);
+    assert!(!after.to_string().contains("badge") && !after.to_string().contains("tags"), "what one page added is not a field");
+}
+
+#[test]
+fn recognizing_twice_or_wrapping_again_gives_the_same_lens_and_keeps_every_correction() {
+    let app = app();
+    let files = site();
+    wrap(&app, &files, false);
+    let first = lens_text(&app);
+    rerun(&app);
+    assert_eq!(lens_text(&app), first);
+
+    correct(&app);
+    rerun(&app);
+    let corrected = lens_text(&app);
+    assert!(corrected.contains("\"Goods\"") && corrected.contains("\"Code\""));
+    assert!(!family(&lens(&app), "Goods")["fields"].to_string().contains("contact"));
+    rerun(&app);
+    assert_eq!(lens_text(&app), corrected);
+
+    let out = wrap(&app, &files, true);
+    assert_eq!(out["deleted"], 0, "the lens is not part of what came in: {out}");
+    assert_eq!(lens_text(&app), corrected, "{out}");
+    assert_eq!(out["recognized"]["single_pages"], 5);
+
+    // A lens a person broke is never written over.
+    cms_harness::changes::stage_file(&app.conn(), &builder(), LENS, "{ not json", "坏了").unwrap();
+    let out = wrap(&app, &files, true);
+    assert!(out["recognized"]["error"].as_str().unwrap().contains(LENS), "{out}");
+    assert_eq!(lens_text(&app), "{ not json");
+}
+
+/// A made-up site of 2,000 pages about the size of a real one (6 KB a page): 1,200 products in three shapes,
+/// 500 category lists, 200 news pages, 100 pages of their own.
+fn big_site() -> Vec<(String, String)> {
+    let menu: String = (0..30).map(|i| format!("<li><a href=\"section-{i}.html\">Section {i}</a></li>")).collect();
+    let foot: String = (0..20).map(|i| format!("<a href=\"page-{i}.html\">Link {i}</a> ")).collect();
+    let page = |title: &str, body: &str| {
+        format!("<!DOCTYPE html><html><head><title>{title} - Example</title><meta name=\"description\" content=\"{title}\"></head><body><div class=\"head\"><ul class=\"menu\">{menu}</ul></div><div class=\"main\">{body}</div><div class=\"foot\"><p>{foot}</p><p>Example address line</p></div></body></html>")
+    };
+    let words = "Plain words that say what this thing is and why someone would want it. ".repeat(48);
+    let mut out = vec![];
+    for i in 0..1200 {
+        let extra = match i % 3 {
+            0 => String::new(),
+            1 => format!("<img src=\"img/x{i}.jpg\">"),
+            _ => "<p>And more.</p><ul><li>one</li><li>two</li></ul>".into(),
+        };
+        let body = format!("<h1>Product {i}</h1><img class=\"photo\" src=\"img/p{i}.jpg\"><dl class=\"spec\"><dt>Size:</dt><dd>{}</dd><dt>Colour:</dt><dd>{}</dd></dl><div class=\"text\"><p>{words}</p>{extra}</div>", i % 40, ["red", "blue", "green", "black"][i % 4]);
+        out.push((format!("product-{i}.html"), page(&format!("Product {i}"), &body)));
+    }
+    for i in 0..500 {
+        let cards: String = (0..12).map(|k| format!("<div class=\"card\"><a href=\"product-{}.html\"><img src=\"img/p{}.jpg\"><span>Product {}</span></a></div>", (i * 12 + k) % 1200, (i * 12 + k) % 1200, (i * 12 + k) % 1200)).collect();
+        out.push((format!("section-{i}.html"), page(&format!("Section {i}"), &format!("<h2>Section {i}</h2><div class=\"cards\">{cards}</div><div class=\"pager\"><a href=\"section-{}.html\">Next</a></div>", (i + 1) % 500))));
+    }
+    for i in 0..200 {
+        out.push((format!("news-{i}.html"), page(&format!("Story {i}"), &format!("<h1>Story {i}</h1><span class=\"date\">2024-{:02}-{:02}</span><article><p>{words}</p></article>", i % 12 + 1, i % 28 + 1))));
+    }
+    for i in 0..100 {
+        // Each one its own shape: sections no other page has.
+        let own: String = (0..8).map(|k| format!("<section class=\"own-{}{}\"><h3>Part {k}</h3><p>{}</p></section>", (b'a' + (i % 26) as u8) as char, (b'a' + (i / 26 * 8 + k) as u8 % 26) as char, &words[..400])).collect();
+        out.push((format!("page-{i}.html"), page(&format!("Page {i}"), &own)));
+    }
+    out
+}
+
+#[test]
+fn two_thousand_pages_are_recognized_in_seconds() {
+    let pages = big_site();
+    assert_eq!(pages.len(), 2000);
+    let bytes: usize = pages.iter().map(|(_, s)| s.len()).sum();
+    assert!(bytes > 10_000_000, "{bytes}");
+    let started = std::time::Instant::now();
+    let (lens, summary) = recognize::recognize("", &pages, &Value::Null);
+    let took = started.elapsed();
+    eprintln!("2,000 pages, {} MB: {took:?}", bytes / 1_000_000);
+    let sizes: Vec<u64> = summary["families"].as_array().unwrap().iter().map(|f| f["pages"].as_u64().unwrap()).collect();
+    assert_eq!(&sizes[..3], [1200, 500, 200], "{summary:#}");
+    assert!(summary["single_pages"].as_u64().unwrap() >= 90, "{summary:#}");
+    let products = &lens["families"].as_array().unwrap().iter().find(|f| f["address"] == "product-#.html").unwrap()["fields"];
+    let names: Vec<&str> = products.as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
+    assert!(names.contains(&"Size") && names.contains(&"Colour"), "{products:#}");
+    // A debug build; a release build is several times faster.
+    assert!(took < std::time::Duration::from_secs(30), "{took:?}");
+}
+
+/// A multipart POST with the session cookie: `(name, Some(filename), bytes)` for a file, `(name, None, text)` else.
+async fn post_multipart(app: &Shared, path: &str, cookie: &str, parts: &[(&str, Option<&str>, &[u8])]) -> (axum::http::StatusCode, String) {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let mut body = vec![];
+    for (name, file, bytes) in parts {
+        let disposition = match file {
+            Some(f) => format!("form-data; name=\"{name}\"; filename=\"{f}\"\r\nContent-Type: application/octet-stream"),
+            None => format!("form-data; name=\"{name}\""),
+        };
+        body.extend(format!("--XB\r\nContent-Disposition: {disposition}\r\n\r\n").as_bytes());
+        body.extend(*bytes);
+        body.extend(b"\r\n");
+    }
+    body.extend(b"--XB--\r\n");
+    let req = axum::http::Request::post(path).header("content-type", "multipart/form-data; boundary=XB").header("cookie", cookie);
+    let resp = cms_harness::api::router(app.clone()).oneshot(req.body(axum::body::Body::from(body)).unwrap()).await.unwrap();
+    let status = resp.status();
+    (status, String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned())
+}
+
+#[tokio::test]
+async fn the_fit_page_shows_what_was_recognized_in_the_admins_language() {
+    let app = app();
+    let s = admin_session(&app, "builder").await;
+    post_form(&app, "/admin/settings/appearance", Some(&s), &[("lang", "en")]).await;
+    let zip = base64::engine::general_purpose::STANDARD.decode(zip_of(&site())).unwrap();
+    let (status, page) = post_multipart(&app, "/admin/env/wrap", &s.0, &[("csrf", None, s.1.as_bytes()), ("end", None, b""), ("file", Some("site.zip"), &zip)]).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{page}");
+    let page = page.replace("&#x2f;", "/");
+    for words in ["What was recognized", "Products", "12 pages", "Title · Image · Model · Finish · Weight · About it", "News", "Pages of their own", "21 image(s)", "POST /contact.php", "name · email · message", "_server/lens.json"] {
+        assert!(page.contains(words), "{words}: {page}");
+    }
+    let left: Vec<&str> = page.split(['<', '>', '"']).filter(|piece| piece.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))).filter(|p| !p.contains("测试站") && !p.contains("语言") && *p != "中文").collect();
+    assert_eq!(left, Vec::<&str>::new(), "the fit page still shows Chinese");
+}

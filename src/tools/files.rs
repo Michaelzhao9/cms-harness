@@ -449,7 +449,7 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
             .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
             .map_err(fail)?;
         let mine = |p: &str| if end.is_empty() { crate::ends::of(&ends, p).is_none() } else { p.strip_prefix(end).is_some_and(|rest| rest.starts_with('/')) };
-        for path in now.into_iter().filter(|p| mine(p) && !paths.contains(p) && !crate::func::is_fn_path(p)) {
+        for path in now.into_iter().filter(|p| mine(p) && !paths.contains(p) && !crate::func::is_fn_path(p) && p != crate::recognize::LENS) {
             changes::mark_deleted_in(&tx, actor, &Target::File(path), note)?;
             deleted += 1;
         }
@@ -472,5 +472,6 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
     out["unchanged"] = json!(paths.len() - written);
     out["deleted"] = json!(deleted);
     out["check"] = crate::wrap::check(app, sys, conn, end)?;
+    out["recognized"] = crate::recognize::after_wrap(conn, actor, end, note);
     Ok(out)
 }

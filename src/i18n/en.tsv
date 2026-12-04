@@ -1138,6 +1138,14 @@ Webhook 地址要以 https:// 开头。	A webhook address starts with https://.
 它在草稿里已经能照原样工作。	It already works as it is in the drafts.
 它还有地方要补，补完才能照原样工作。	Some things are still missing before it works as it did.
 这次包进来的	What just came in
+认出来的	What was recognized
+个页面	pages
+单独的页面	Pages of their own
+正文	Body
+用到的	in use
+没用到的	not in use
+送到别的网站	sent to another site
+认出来的规则记在	What was recognized is kept as rules in
 放进来的文件	Files brought in
 取自	from
 写在页面里的脚本：原样留在页面里照常运行	Scripts written into pages: left in them, and they run
