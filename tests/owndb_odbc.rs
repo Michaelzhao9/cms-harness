@@ -316,6 +316,8 @@ fn a_cancel_that_does_nothing_holds_a_run_two_seconds_past_its_time_and_not_the_
     println!("{said}");
     assert!(exited.is_some_and(|e| e.success()), "the process did not exit, or failed, with its statement still in the driver: {said}");
     assert!(said.contains("given up after"), "{said}");
+    // Ended after all it wrote was out: the summary, the last thing its harness writes before `main` returns.
+    assert!(said.contains("test result: ok"), "{said}");
 }
 
 #[test]
@@ -408,23 +410,258 @@ fn a_commit_is_said_kept_when_it_was_and_unknown_when_it_got_no_answer() {
     }
 }
 
-/// Holds row 1 of `lk` locked on a connection of its own, as another run would.
-fn locked(kind: &Kind) -> Box<dyn Driver> {
-    let mut db = connect(&kind.url);
-    fresh(&mut db, "lk", "CREATE TABLE lk(id INT PRIMARY KEY, qty INT)");
+/// What `word_proxy` does, once, to the next message from the driver that holds its word.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Then {
+    Pass,
+    /// Its last letter changed: the server reads another word, and refuses it.
+    Garble,
+    /// Passed on; the server's answer held this many milliseconds, then both ends closed: a connection lost after
+    /// the server did what it was asked.
+    CutAfter(u64),
+}
+
+/// `url` through a TCP proxy that does what it is set to (`Then`) to the next message holding `word` (as a word, in
+/// any case), then passes everything again.
+fn word_proxy(url: &str, word: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<Then>>) {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let ((host, at), moved) = server(url, port);
+    let target = format!("{host}:{at}");
+    let then = Arc::new(Mutex::new(Then::Pass));
+    let set = then.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let server = std::net::TcpStream::connect(&target).unwrap();
+            let _ = (client.set_nodelay(true), server.set_nodelay(true));
+            let cut: Arc<Mutex<Option<Instant>>> = Arc::default();
+            let ends = [client.try_clone().unwrap(), server.try_clone().unwrap()];
+            // From the driver.
+            let (mut from, mut to, then, cut_at) = (client.try_clone().unwrap(), server.try_clone().unwrap(), set.clone(), cut.clone());
+            std::thread::spawn(move || {
+                let mut buf = [0; 65536];
+                while let Ok(n @ 1..) = from.read(&mut buf) {
+                    let chunk = &mut buf[..n];
+                    let lower = chunk.to_ascii_lowercase();
+                    let w = word.as_bytes();
+                    let found = lower.windows(w.len()).enumerate().find(|(i, x)| {
+                        *x == w && !(*i > 0 && lower[i - 1].is_ascii_alphabetic()) && !lower.get(i + w.len()).is_some_and(u8::is_ascii_alphabetic)
+                    });
+                    if let Some((i, _)) = found {
+                        let mut now = then.lock().unwrap();
+                        match *now {
+                            Then::Pass => {}
+                            Then::Garble => chunk[i + w.len() - 1] = if chunk[i + w.len() - 1].is_ascii_uppercase() { b'X' } else { b'x' },
+                            Then::CutAfter(ms) => *cut_at.lock().unwrap() = Some(Instant::now() + Duration::from_millis(ms)),
+                        }
+                        *now = Then::Pass;
+                    }
+                    if to.write_all(chunk).is_err() {
+                        break;
+                    }
+                }
+            });
+            // To the driver: held, then cut, once a cut is set.
+            let (mut from, mut to) = (server, client);
+            std::thread::spawn(move || {
+                let mut buf = [0; 65536];
+                while let Ok(n @ 1..) = from.read(&mut buf) {
+                    if let Some(at) = *cut.lock().unwrap() {
+                        std::thread::sleep(at.saturating_duration_since(Instant::now()));
+                        for end in &ends {
+                            let _ = end.shutdown(std::net::Shutdown::Both);
+                        }
+                        break;
+                    }
+                    if to.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (moved, then)
+}
+
+/// A commit sent, kept by the server, whose answer is lost with the connection after the run's time (in the grace),
+/// is not said undone: it is not known, and asked after. Postgres and MySQL (Oracle's commit is no text to find).
+#[test]
+fn a_commit_kept_whose_answer_is_lost_late_is_said_unknown_not_undone() {
+    for kind in kinds().into_iter().filter(|k| k.name != "Oracle") {
+        let mut db = connect(&kind.url);
+        fresh(&mut db, "lost", "CREATE TABLE lost(id INT PRIMARY KEY)");
+        let (url, then) = word_proxy(&kind.url, "commit");
+        let mut db = connect(&url);
+        db.begin(Begin::Write).unwrap();
+        db.run("INSERT INTO lost(id) VALUES (1)", &[], Want::Run).unwrap();
+        *then.lock().unwrap() = Then::CutAfter(1500);
+        db.stop_at(Some(Instant::now() + Duration::from_millis(500)));
+        let failed = db.commit().unwrap_err();
+        println!("{}: {} {:?}", kind.name, failed.said, failed.ends);
+        assert_eq!(failed.ends, Ends::Unknown, "{}: {}", kind.name, failed.said);
+        assert_eq!(rows(&mut connect(&kind.url), "SELECT count(*) AS n FROM lost")[0]["n"], 1, "{}: the server kept it", kind.name);
+    }
+}
+
+/// A commit the server refused leaves nothing open on the connection: the next run on it keeps only its own rows.
+/// (MySQL keeps the transaction open after a refused `COMMIT`; Postgres keeps it open and failed.)
+#[test]
+fn a_commit_the_server_refused_leaves_nothing_on_its_connection() {
+    for kind in kinds().into_iter().filter(|k| k.name != "Oracle") {
+        let mut db = connect(&kind.url);
+        fresh(&mut db, "refused", "CREATE TABLE refused(id INT PRIMARY KEY)");
+        let (url, then) = word_proxy(&kind.url, "commit");
+        let mut db = connect(&url);
+        db.begin(Begin::Write).unwrap();
+        db.run("INSERT INTO refused(id) VALUES (1)", &[], Want::Run).unwrap();
+        *then.lock().unwrap() = Then::Garble;
+        let failed = db.commit().unwrap_err();
+        assert_ne!(failed.ends, Ends::Unknown, "{}: {}", kind.name, failed.said);
+        // The connection goes on to the next run, as the pool gives it.
+        db.begin(Begin::Write).unwrap_or_else(|e| panic!("{}: {}", kind.name, e.said));
+        db.run("INSERT INTO refused(id) VALUES (2)", &[], Want::Run).unwrap();
+        db.commit().unwrap();
+        let got = rows(&mut connect(&kind.url), "SELECT id FROM refused ORDER BY id");
+        assert_eq!(got, json!([{ "id": 2 }]), "{}: the refused run's row was kept by the next", kind.name);
+    }
+}
+
+/// Dropping a connection (the pool does, under its lock) waits for nothing, even where the server stopped answering.
+#[test]
+fn dropping_a_connection_waits_for_nothing() {
+    for kind in kinds() {
+        let (url, quiet) = quiet_proxy(&kind.url);
+        let mut db = connect(&url);
+        db.begin(Begin::Write).unwrap();
+        db.run("SELECT 1 AS one FROM (SELECT 1 AS x) t", &[], Want::All).ok();
+        quiet.store(true, std::sync::atomic::Ordering::Relaxed);
+        let started = Instant::now();
+        drop(db);
+        assert!(started.elapsed() < Duration::from_millis(300), "{}: {:?}", kind.name, started.elapsed());
+    }
+}
+
+/// A function's statement is one statement, and holds nothing that ends the run's transaction: refused before it
+/// runs where a word says it, and where a second statement is only found as it runs, the run ends with it. Either
+/// way what the run wrote before is not kept by it.
+#[test]
+fn a_function_s_statement_neither_commits_nor_holds_a_second() {
+    for kind in kinds() {
+        let mut db = connect(&kind.url);
+        fresh(&mut db, "one", "CREATE TABLE one(id INT PRIMARY KEY)");
+        let dual = if kind.name == "Oracle" { " FROM DUAL" } else { "" };
+        let tries = [
+            format!("SELECT 1 AS a{dual} COMMIT"),
+            format!("SELECT 1 AS a{dual}; COMMIT"),
+            format!("SELECT 1 AS a{dual} /* ; */; ROLLBACK"),
+            format!("SELECT 1 AS a{dual}; SELECT 1 / 0 AS b{dual}"),
+            format!("SELECT 1 AS a{dual}; DELETE FROM one"),
+        ];
+        for text in &tries {
+            db.begin(Begin::Write).unwrap();
+            db.run("INSERT INTO one(id) VALUES (1)", &[], Want::Run).unwrap();
+            let got = db.run(text, &[], Want::All);
+            assert!(got.is_err(), "{}: `{text}` ran", kind.name);
+            db.rollback();
+            let mut other = connect(&kind.url);
+            assert_eq!(rows(&mut other, "SELECT count(*) AS n FROM one")[0]["n"], 0, "{}: `{text}` kept the run's row", kind.name);
+        }
+        if kind.name == "SQL Server" {
+            // A value that does not convert undoes the whole transaction there: the run ends, and keeps nothing.
+            db.begin(Begin::Write).unwrap();
+            db.run("INSERT INTO one(id) VALUES (1)", &[], Want::Run).unwrap();
+            let failed = db.run("SELECT id FROM one WHERE id = ?", &[json!("abc")], Want::All).unwrap_err();
+            assert_eq!(failed.ends, Ends::Run, "{}", failed.said);
+            assert!(db.commit().is_err());
+        }
+    }
+}
+
+/// Whether a run wrote is told from what the server says where it can: a read is not a write.
+#[test]
+fn a_read_is_not_counted_as_a_write_where_the_server_can_tell() {
+    for kind in kinds() {
+        let mut db = connect(&kind.url);
+        fresh(&mut db, "w", "CREATE TABLE w(id INT PRIMARY KEY)");
+        db.begin(Begin::Write).unwrap();
+        assert_eq!(db.written(), Some(false), "{}: nothing run", kind.name);
+        rows(&mut db, "SELECT count(*) AS n FROM w");
+        // SQL Server and Oracle cannot say: any statement counts.
+        let read = matches!(kind.name, "SQL Server" | "Oracle");
+        assert_eq!(db.written(), Some(read), "{}: after a read", kind.name);
+        db.run("UPDATE w SET id = 2 WHERE id = 1", &[], Want::Run).unwrap();
+        assert_eq!(db.written(), Some(read), "{}: after a write of no row", kind.name);
+        db.run("INSERT INTO w(id) VALUES (1)", &[], Want::Run).unwrap();
+        assert_eq!(db.written(), Some(true), "{}: after a write", kind.name);
+        db.rollback();
+        if kind.name == "SQL Server" {
+            db.begin(Begin::Write).unwrap();
+            db.run("SELECT id INTO #copy FROM w", &[], Want::Run).unwrap();
+            assert_eq!(db.written(), Some(true), "a query that makes a table");
+            db.rollback();
+        }
+    }
+}
+
+/// A trial (and a run's `sql.many`) begins with a savepoint, which finds the transaction open on every kind.
+#[test]
+fn a_savepoint_first_finds_the_transaction_open() {
+    for kind in kinds() {
+        let mut db = connect(&kind.url);
+        fresh(&mut db, "sp", "CREATE TABLE sp(id INT PRIMARY KEY)");
+        db.begin(Begin::Trial).unwrap();
+        db.batch("SAVEPOINT hc_run").unwrap_or_else(|e| panic!("{}: {}", kind.name, e.said));
+        db.run("INSERT INTO sp(id) VALUES (1)", &[], Want::Run).unwrap();
+        db.batch("ROLLBACK TO SAVEPOINT hc_run").unwrap_or_else(|e| panic!("{}: {}", kind.name, e.said));
+        assert_eq!(rows(&mut db, "SELECT count(*) AS n FROM sp")[0]["n"], 0, "{}", kind.name);
+        assert!(db.commit().is_ok(), "{}: a savepoint undone ends nothing", kind.name);
+    }
+}
+
+/// Oracle's driver does not stop a statement (its cancel does nothing, and so does a query timeout): one given up
+/// at the run's time keeps its thread (counted against the system's 256) until the driver lets go. The address's
+/// `recv_timeout` bounds that, as the README says.
+#[test]
+fn oracle_a_statement_given_up_keeps_its_thread_only_until_the_address_s_recv_timeout() {
+    let Some(kind) = kinds().into_iter().find(|k| k.name == "Oracle") else { return };
+    let bounded = kind.url.split(';').map(|p| if p.to_ascii_lowercase().starts_with("dbq=") { format!("{p}?recv_timeout=3") } else { p.to_string() }).collect::<Vec<_>>().join(";");
+    let mut other = locked(&kind, "rt");
+    let mut db = owndb::connect(&bounded, "stuck-oracle").unwrap();
     db.begin(Begin::Write).unwrap();
-    db.run("INSERT INTO lk(id, qty) VALUES (1, 0)", &[], Want::Run).unwrap();
+    db.stop_at(Some(Instant::now() + Duration::from_millis(500)));
+    let stopped = db.run("UPDATE rt SET qty = qty + 1 WHERE id = 1", &[], Want::Run).unwrap_err();
+    assert!(stopped.said.contains("停不下来"), "{}", stopped.said);
+    drop(db);
+    assert_eq!(owndb::threads("stuck-oracle"), 1, "the thread is in the driver still");
+    let started = Instant::now();
+    while owndb::threads("stuck-oracle") > 0 && started.elapsed() < Duration::from_secs(15) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    println!("Oracle: the thread let go {:?} after the run gave it up", started.elapsed());
+    assert_eq!(owndb::threads("stuck-oracle"), 0, "the thread is still in the driver");
+    other.rollback();
+}
+
+/// Holds row 1 of table `name` locked on a connection of its own, as another run would (the tests run at once: a
+/// table each).
+fn locked(kind: &Kind, name: &str) -> Box<dyn Driver> {
+    let mut db = connect(&kind.url);
+    fresh(&mut db, name, &format!("CREATE TABLE {name}(id INT PRIMARY KEY, qty INT)"));
+    db.begin(Begin::Write).unwrap();
+    db.run(&format!("INSERT INTO {name}(id, qty) VALUES (1, 0)"), &[], Want::Run).unwrap();
     db.commit().unwrap();
     let mut other = connect(&kind.url);
     other.begin(Begin::Write).unwrap();
-    other.run("UPDATE lk SET qty = 7 WHERE id = 1", &[], Want::Run).unwrap();
+    other.run(&format!("UPDATE {name} SET qty = 7 WHERE id = 1"), &[], Want::Run).unwrap();
     other
 }
 
 #[test]
 fn a_statement_is_never_waited_for_past_its_limit_from_the_first_on_a_new_connection() {
     for kind in kinds() {
-        let mut other = locked(&kind);
+        let mut other = locked(&kind, "lk");
         // A new connection: its first statements are held to the limit it was opened with, before any is set.
         let started = Instant::now();
         let mut db = owndb::connect_until(&kind.url, "site", Some(Instant::now() + Duration::from_millis(1500))).unwrap();
@@ -460,16 +697,16 @@ fn a_statement_is_never_waited_for_past_its_limit_from_the_first_on_a_new_connec
 #[test]
 fn two_runs_that_read_then_write_the_same_row_lose_no_update() {
     for kind in kinds() {
-        drop(locked(&kind));
+        drop(locked(&kind, "lw"));
         let run = |url: String| {
             std::thread::spawn(move || -> Result<(), Ends> {
                 let mut db = connect(&url);
                 db.stop_at(Some(Instant::now() + Duration::from_secs(10)));
                 for _ in 0..2 {
                     db.begin(Begin::Write).map_err(|e| e.ends)?;
-                    let qty = db.run("SELECT qty FROM lk WHERE id = 1", &[], Want::One).map_err(|e| e.ends)?.0[0].as_object().unwrap().values().next().unwrap().as_i64().unwrap();
+                    let qty = db.run("SELECT qty FROM lw WHERE id = 1", &[], Want::One).map_err(|e| e.ends)?.0[0].as_object().unwrap().values().next().unwrap().as_i64().unwrap();
                     std::thread::sleep(Duration::from_millis(200));
-                    let done = db.run("UPDATE lk SET qty = ? WHERE id = 1", &[json!(qty + 1)], Want::Run).and_then(|_| db.commit());
+                    let done = db.run("UPDATE lw SET qty = ? WHERE id = 1", &[json!(qty + 1)], Want::Run).and_then(|_| db.commit());
                     match done {
                         Ok(()) => return Ok(()),
                         // Run again from the start once, as the harness does.
@@ -483,9 +720,47 @@ fn two_runs_that_read_then_write_the_same_row_lose_no_update() {
         let (a, b) = (run(kind.url.clone()), run(kind.url.clone()));
         let kept = [a.join().unwrap(), b.join().unwrap()];
         let mut db = connect(&kind.url);
-        let qty = rows(&mut db, "SELECT qty FROM lk WHERE id = 1")[0]["qty"].as_i64().unwrap();
+        let qty = rows(&mut db, "SELECT qty FROM lw WHERE id = 1")[0]["qty"].as_i64().unwrap();
         println!("{}: {kept:?}, qty {qty}", kind.name);
         assert_eq!(qty, kept.iter().filter(|k| k.is_ok()).count() as i64, "{}: an update was lost: {kept:?}", kind.name);
+    }
+}
+
+/// The run a deadlock chose to undo is said so at its commit too, should its function carry on: on MySQL's kinds,
+/// SQL Server and Postgres the server has undone all of it (Oracle undoes the statement).
+#[test]
+fn the_run_a_deadlock_undid_is_not_said_kept() {
+    for kind in kinds().into_iter().filter(|k| k.name != "Oracle") {
+        let mut db = connect(&kind.url);
+        fresh(&mut db, "dl", "CREATE TABLE dl(id INT PRIMARY KEY, qty INT)");
+        db.begin(Begin::Write).unwrap();
+        db.run("INSERT INTO dl(id, qty) VALUES (1, 0), (2, 0)", &[], Want::Run).unwrap();
+        db.commit().unwrap();
+        let (mut a, mut b) = (connect(&kind.url), connect(&kind.url));
+        for (db, id) in [(&mut a, 1), (&mut b, 2)] {
+            db.stop_at(Some(Instant::now() + Duration::from_secs(20)));
+            db.begin(Begin::Write).unwrap();
+            db.run("UPDATE dl SET qty = 1 WHERE id = ?", &[json!(id)], Want::Run).unwrap();
+        }
+        // Each crosses into the other's row. The one the server undoes has its function catch that and go on to its
+        // commit (Postgres holds the undone run's locks until then); the other commits once it has the row.
+        let cross = |mut db: Box<dyn Driver>, id: i64| {
+            std::thread::spawn(move || {
+                let got = db.run("UPDATE dl SET qty = 2 WHERE id = ?", &[json!(id)], Want::Run).map(|_| ());
+                let kept = db.commit();
+                (got, kept)
+            })
+        };
+        let a = cross(a, 2);
+        std::thread::sleep(Duration::from_millis(500));
+        let b = cross(b, 1);
+        let (lost, kept, won) = match (a.join().unwrap(), b.join().unwrap()) {
+            ((Err(lost), kept), (Ok(()), won)) | ((Ok(()), won), (Err(lost), kept)) => (lost, kept, won),
+            other => panic!("{}: not one deadlock: {other:?}", kind.name),
+        };
+        assert_eq!(lost.ends, Ends::Stale, "{}: {}", kind.name, lost.said);
+        assert!(kept.is_err(), "{}: the commit of a run the server undid said kept", kind.name);
+        won.unwrap();
     }
 }
 
@@ -507,10 +782,12 @@ fn a_password_is_never_said() {
         let nowhere = format!("odbc:Driver={{No Such Driver}};PWD={pwd}");
         let said = owndb::connect(&nowhere, "site").err().expect("refused");
         assert!(!said.contains(&pwd) && said.contains("找不到"), "{}: {said}", kind.name);
-        // A statement whose failure would echo it.
+        // Statements whose failure echoes it: taken out of what the server said.
         let mut db = connect(&kind.url);
         let failed = db.run(&format!("SELEC '{pwd}'"), &[], Want::All).unwrap_err();
         assert!(!failed.said.contains(&pwd), "{}: {}", kind.name, failed.said);
+        let failed = db.run(&format!("SELECT 1 FROM {}", db.quote(&pwd)), &[], Want::All).unwrap_err();
+        assert!(!failed.said.contains(&pwd) && failed.said.contains("***"), "{}: {}", kind.name, failed.said);
     }
 }
 
@@ -563,3 +840,4 @@ fn speed_against_the_native_driver() {
         }
     }
 }
+

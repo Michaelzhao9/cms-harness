@@ -8,9 +8,9 @@
 //!   install. On Windows the system's own `odbc32.dll` is the manager. The built-in manager looks for a driver
 //!   registered by file name alone in `/usr/lib` and `/usr/local/lib` only: Debian's packages register theirs so
 //!   (`psqlodbcw.so`), and the address then names the file's whole path (`Driver=/usr/lib/…/odbc/psqlodbcw.so`).
-//! - What an address may need to add, by driver: MariaDB's and MySQL's take one statement per call unless it says
-//!   `OPTION=67108864` (MariaDB's) or `MULTI_STATEMENTS=1` (MySQL's), and a migration is several. Oracle's client
-//!   needs `NLS_LANG=.AL32UTF8` in the server's environment (a connection is refused without it: it would read
+//! - One statement a call: an address that turns several on (`MULTI_STATEMENTS=1`, MariaDB's `OPTION` bit 67108864)
+//!   is refused at connect, and a migration's statements go one at a time (`statements`). A function's statement
+//!   holds no word that opens or ends a transaction (`controls`), on every kind. Oracle's client needs `NLS_LANG=.AL32UTF8` in the server's environment (a connection is refused without it: it would read
 //!   Chinese as `????`).
 //! - Set here, by kind, when a connection opens: Postgres and Oracle sessions are in UTC (their drivers read a time
 //!   with its zone into a stamp in the session's zone and leave the zone out), Oracle's dates and numbers are written
@@ -35,8 +35,8 @@
 //!   from the start once, instead of overwriting the other's change.
 //! - What the driver manager or a driver says goes to the log and to the builder only after every password of the
 //!   address is taken out of it; the address itself is never written anywhere.
-//! - Whether a transaction has written is asked of Postgres and Oracle; elsewhere a statement that may have written
-//!   counts as one that did (`written`). A transaction about to be committed writes a row of its own in
+//! - Whether a transaction has written is asked of Postgres, and read from the session's counts of rows written on
+//!   MySQL and MariaDB; elsewhere any statement counts as one that wrote (`written`). A transaction about to be committed writes a row of its own in
 //!   `_hc_commits`, as on MySQL (`ticket`): after a commit that got no answer, a new connection writes the row again
 //!   and is refused if it was kept (`committed`). One still held open on the server (the commit never reached it)
 //!   is ended there first, as the native drivers do, except on Oracle (that takes `ALTER SYSTEM`): there it is
@@ -247,6 +247,8 @@ impl Dbms {
     fn ping(self) -> Option<&'static str> {
         match self {
             Dbms::Oracle => Some("SELECT 1 FROM DUAL"),
+            // A query of no table opens no transaction there, and the run's first savepoint needs one.
+            Dbms::SqlServer => Some("SELECT TOP 0 1 FROM sys.objects"),
             Dbms::Other => None,
             _ => Some("SELECT 1"),
         }
@@ -349,8 +351,25 @@ impl Drop for Watched<'_> {
 }
 
 /// What a statement gave: its rows (the names of its columns, then the values), how many rows it changed when the
-/// driver says, and the id of the row it made.
-type Ran = (Vec<String>, Vec<Vec<Value>>, Option<usize>, Value);
+/// driver says, the id of the row it made, and whether the server sent more than one result.
+type Ran = (Vec<String>, Vec<Vec<Value>>, Option<usize>, Value, bool);
+
+/// The results after the first, gone through: a failure in any of them is the statement's (SQL Server sends a
+/// trigger's count first, a failure after it), and the last count is the statement's. Whether there was another.
+fn rest(st: &mut impl Statement, mut changed: Option<usize>) -> Result<(Option<usize>, bool), odbc_api::Error> {
+    let mut more = false;
+    loop {
+        // SAFETY: no buffers are bound to the statement; its results are only stepped over.
+        match unsafe { st.more_results() } {
+            SqlResult::NoData => return Ok((changed, more)),
+            done => done.into_result(st)?,
+        }
+        more = true;
+        if st.num_result_cols().into_result(st)? == 0 {
+            changed = usize::try_from(st.row_count().into_result(st)?).ok().or(changed);
+        }
+    }
+}
 
 impl Link {
     fn statement(&self) -> Result<Stmt<'_>, odbc_api::Error> {
@@ -387,14 +406,32 @@ impl Link {
     fn run(&self, text: &str, params: &[Box<dyn InputParameter>], most: usize, last_id: bool) -> Result<Result<Ran, String>, odbc_api::Error> {
         let mut stmt = self.statement()?;
         let watched = self.watch(&mut stmt);
-        let (names, rows) = match stmt.execute(text, params)? {
-            Some(cursor) => match read(cursor, most, self.dbms)? {
-                Ok(got) => got,
-                Err(said) => return Ok(Err(said)),
-            },
-            None => (vec![], vec![]),
+        let first = match stmt.execute(text, params)? {
+            Some(mut cursor) => {
+                let got = rows_of(&mut cursor, most, self.dbms);
+                // Not closed (that would drop the results after it): the rows not read go with the next result.
+                let mut st = cursor.into_stmt();
+                match got {
+                    Ok(Ok((names, rows))) => {
+                        let (changed, more) = rest(&mut st, Some(rows.len()))?;
+                        Some((names, rows, changed, more))
+                    }
+                    other => {
+                        let _ = st.close_cursor();
+                        return other.map(|r| r.map(|_| unreachable!("the rows were read")));
+                    }
+                }
+            }
+            None => None,
         };
-        let changed = if names.is_empty() { stmt.row_count()? } else { Some(rows.len()) };
+        let (names, rows, changed, more) = match first {
+            Some(first) => first,
+            None => {
+                let changed = stmt.row_count()?;
+                let (changed, more) = rest(&mut stmt.as_stmt_ref(), changed)?;
+                (vec![], vec![], changed, more)
+            }
+        };
         drop(watched);
         drop(stmt);
         // The id of the row made: what the statement gave back (`RETURNING`, `OUTPUT`), or what the server keeps.
@@ -405,7 +442,7 @@ impl Link {
                     Dbms::Mysql | Dbms::Mariadb => "SELECT LAST_INSERT_ID()",
                     // `SCOPE_IDENTITY()` is the statement's batch's: this is another.
                     Dbms::SqlServer => "SELECT CAST(@@IDENTITY AS BIGINT)",
-                    _ => return Ok(Ok((names, rows, changed, Value::Null))),
+                    _ => return Ok(Ok((names, rows, changed, Value::Null, more))),
                 };
                 let mut stmt = self.statement()?;
                 let _watched = self.watch(&mut stmt);
@@ -417,7 +454,7 @@ impl Link {
             }
             None => Value::Null,
         };
-        Ok(Ok((names, rows, changed, id)))
+        Ok(Ok((names, rows, changed, id, more)))
     }
 
     /// Statements without values, every result gone through so that a failure of any of them is said.
@@ -536,6 +573,9 @@ enum How {
     Unsigned,
     Signed,
     Float,
+    /// Oracle's numbers it calls floats (`count(*)`, `1`, a plain `NUMBER`): read as their digits, so that a whole one
+    /// is an integer and none past 15 digits changes on the way.
+    Number,
     Bit,
     Date,
     Stamp,
@@ -687,6 +727,7 @@ fn rows_of(cursor: &mut impl Cursor, most: usize, dbms: Dbms) -> Result<Result<R
             DataType::TinyInt | DataType::SmallInt | DataType::Integer | DataType::BigInt => {
                 if cursor.column_is_unsigned(i)? { How::Unsigned } else { How::Signed }
             }
+            DataType::Real | DataType::Float { .. } | DataType::Double if dbms == Dbms::Oracle => How::Number,
             DataType::Real | DataType::Float { .. } | DataType::Double => How::Float,
             DataType::Bit => How::Bit,
             DataType::Date => How::Date,
@@ -743,11 +784,7 @@ fn rows_of(cursor: &mut impl Cursor, most: usize, dbms: Dbms) -> Result<Result<R
                 How::Float => {
                     let mut x = Nullable::<f64>::null();
                     row.get_data(i, &mut x)?;
-                    // Oracle says a number of no declared kind (`count(*)`, `1`) is a float: a whole one is an integer.
-                    x.into_opt().map(|f| match f {
-                        f if dbms == Dbms::Oracle && f.fract() == 0.0 && f.abs() < 9e15 => json!(f as i64),
-                        f => float(f),
-                    })
+                    x.into_opt().map(float)
                 }
                 How::Bit => {
                     let mut x = Nullable::<Bit>::null();
@@ -773,6 +810,11 @@ fn rows_of(cursor: &mut impl Cursor, most: usize, dbms: Dbms) -> Result<Result<R
                     x.into_opt().map(|t| json!(format!("{}+00", stamp(&t))))
                 }
                 How::Whole => text_of(&mut row)?.map(|t| t.parse::<i64>().map_or_else(|_| json!(t), |n| json!(n))),
+                How::Number => text_of(&mut row)?.map(|t| match (t.parse::<i64>(), t.parse::<f64>()) {
+                    (Ok(n), _) => json!(n),
+                    (_, Ok(f)) => float(f),
+                    _ => json!(t),
+                }),
                 How::Scaled(scale) => text_of(&mut row)?.map(|t| json!(scaled(&t, *scale))),
                 How::Flag => text_of(&mut row)?.map(|t| json!(matches!(t.as_str(), "1" | "t" | "true"))),
                 // In small letters, as Postgres and the uuid standard write it; drivers hand it over in capitals.
@@ -847,6 +889,113 @@ fn param(v: &Value, dbms: Dbms) -> Box<dyn InputParameter> {
     }
 }
 
+/// The words and marks of `text` in lower case, each with where it starts, outside its strings, quoted names and
+/// comments: `'…'` (a `\` escaping on MySQL's kinds), `"…"`, `` `…` ``, `[…]`, Postgres's `$tag$…$tag$`, `--` and
+/// (MySQL's) `#` to the line's end, `/* … */`.
+fn tokens(text: &str, dbms: Dbms) -> Vec<(usize, String)> {
+    let b = text.as_bytes();
+    let mysql = matches!(dbms, Dbms::Mysql | Dbms::Mariadb);
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'@' || c == b'$' || c >= 0x80 || (c == b'#' && !mysql);
+    let (mut out, mut i) = (vec![], 0);
+    let after = |from: usize, close: &[u8]| b[from..].windows(close.len()).position(|w| w == close).map_or(b.len(), |n| from + n + close.len());
+    while i < b.len() {
+        let c = b[i];
+        i = match c {
+            b'\'' | b'"' | b'`' => {
+                let mut j = i + 1;
+                while j < b.len() {
+                    if mysql && b[j] == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if b[j] == c {
+                        // A quote written twice is one inside.
+                        if b.get(j + 1) == Some(&c) {
+                            j += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+                j + 1
+            }
+            b'[' if dbms == Dbms::SqlServer => after(i + 1, b"]"),
+            b'-' if b.get(i + 1) == Some(&b'-') => after(i, b"\n"),
+            b'#' if mysql => after(i, b"\n"),
+            b'/' if b.get(i + 1) == Some(&b'*') => after(i + 2, b"*/"),
+            b'$' if dbms == Dbms::Postgres && b[i + 1..].iter().position(|&x| x == b'$').is_some_and(|n| b[i + 1..i + 1 + n].iter().all(|&x| x.is_ascii_alphanumeric() || x == b'_')) => {
+                let n = b[i + 1..].iter().position(|&x| x == b'$').unwrap_or(0);
+                let tag = &b[i..i + n + 2];
+                after(i + tag.len(), tag)
+            }
+            _ if word(c) => {
+                let end = b[i..].iter().position(|&x| !word(x)).map_or(b.len(), |n| i + n);
+                out.push((i, text[i..end].to_lowercase()));
+                end
+            }
+            _ if c.is_ascii_whitespace() => i + 1,
+            _ => {
+                out.push((i, (c as char).to_string()));
+                i + 1
+            }
+        };
+    }
+    out
+}
+
+/// The first word in `text` that would end the run's transaction, open one of its own, or change the connection for
+/// the runs after it, wherever it stands: SQL Server needs no `;` before a second statement (`SELECT 1 COMMIT` is two),
+/// and a function's statement may hold none. A name that is one of these words is written quoted.
+fn controls(text: &str, dbms: Dbms) -> Option<String> {
+    let words = tokens(text, dbms);
+    let at = |i: usize| words.get(i).map_or("", |(_, w)| w.as_str());
+    (0..words.len()).find_map(|i| {
+        let w = at(i).trim_start_matches('@');
+        let hit = match w {
+            "begin" | "commit" | "rollback" | "savepoint" | "autocommit" | "implicit_transactions" | "xact_abort" => true,
+            "start" => at(i + 1) == "transaction",
+            "release" => at(i + 1) == "savepoint",
+            "save" => matches!(at(i + 1), "tran" | "transaction"),
+            // T-SQL: a session's setting (`SET NOCOUNT ON`), not a value (`SET a = 1`, `SET t.a = 1`, `SET @v = 1`).
+            "set" if dbms == Dbms::SqlServer => {
+                let mut j = i + 1;
+                while at(j + 1) == "." {
+                    j += 2;
+                }
+                at(i + 1) != "=" && at(j + 1) != "="
+            }
+            "exec" | "execute" | "sp_executesql" => dbms == Dbms::SqlServer,
+            _ => false,
+        };
+        hit.then(|| w.to_string())
+    })
+}
+
+/// A script's statements, one by one, for MySQL's kinds, whose drivers take one at a time: split at each `;` outside
+/// strings, comments and the body of a routine or a trigger (`BEGIN … END`, `CASE … END`).
+fn statements(text: &str) -> Vec<&str> {
+    let words = tokens(text, Dbms::Mysql);
+    let at = |i: usize| words.get(i).map_or("", |(_, w)| w.as_str());
+    let (mut out, mut from, mut depth) = (vec![], 0, 0usize);
+    for (i, (pos, w)) in words.iter().enumerate() {
+        match w.as_str() {
+            // `BEGIN;` and `BEGIN WORK` begin a transaction, not a body.
+            "begin" if !matches!(at(i + 1), ";" | "work" | "") => depth += 1,
+            "case" => depth += 1,
+            "end" if !matches!(at(i + 1), "if" | "loop" | "while" | "repeat") => depth = depth.saturating_sub(1),
+            ";" if depth == 0 => {
+                out.push(text[from..*pos].trim());
+                from = pos + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(text[from..].trim());
+    out.retain(|s| !s.is_empty());
+    out
+}
+
 /// The first word of `text`, in lower case, after any comments.
 fn first_word(text: &str) -> String {
     let mut rest = text.trim_start();
@@ -865,10 +1014,11 @@ fn first_word(text: &str) -> String {
 /// Whether a statement may change data: anything but a query.
 fn writes(text: &str) -> bool {
     match first_word(text).as_str() {
-        "select" | "values" | "show" | "explain" => false,
-        "with" => {
+        "values" | "show" | "explain" => false,
+        // `SELECT … INTO` makes a table; T-SQL needs no `;` before a second statement.
+        "select" | "with" => {
             let lower = text.to_ascii_lowercase();
-            ["insert", "update", "delete", "merge"].iter().any(|w| lower.contains(w))
+            ["insert", "update", "delete", "merge", "into"].iter().any(|w| lower.contains(w))
         }
         _ => true,
     }
@@ -934,13 +1084,16 @@ fn end_without_drivers() {}
 
 /// The passwords in an ODBC connection string (`PWD=…`, `Password=…`, a value in braces as written), to take out
 /// of anything a driver says before it is logged or shown.
+/// The attributes of a connection string whose values are no secret: what a driver says may show them.
+const SHOWN: [&str; 15] = ["driver", "dsn", "filedsn", "server", "servername", "host", "hostname", "port", "database", "db", "dbq", "uid", "user", "username", "charset"];
+
 fn secrets(conn: &str) -> Vec<String> {
     let mut out = vec![];
     let mut rest = conn;
     while !rest.is_empty() {
         let Some((key, after)) = rest.split_once('=') else { break };
         // `{…}` holds `;` as it is and `}}` for a `}`.
-        let (value, next) = if let Some(braced) = after.strip_prefix('{') {
+        let (value, next) = if let Some(braced) = after.trim_start().strip_prefix('{') {
             let mut end = 0;
             let b = braced.as_bytes();
             while end < b.len() {
@@ -960,8 +1113,19 @@ fn secrets(conn: &str) -> Vec<String> {
             let (v, r) = after.split_once(';').unwrap_or((after, ""));
             (v.to_string(), r)
         };
-        let key = key.trim().to_ascii_lowercase();
-        if (key == "pwd" || key == "password") && !value.is_empty() {
+        // After `;;` or an attribute with no value (`Encrypt;PWD=…`), the key is what follows the last `;`.
+        let key = key.rsplit(';').next().unwrap_or(key).trim().to_ascii_lowercase();
+        let password = key == "pwd" || key == "password";
+        // Every other attribute's value too (tokens, keys, secrets, a driver's options that hold a password), but
+        // those of a short list that hold none, and a switch's or a number's (`Encrypt=yes`, `Port=5432`).
+        let shown = SHOWN.contains(&key.as_str());
+        let value_is = value.trim().to_ascii_lowercase();
+        let switch = matches!(value_is.as_str(), "" | "yes" | "no" | "true" | "false" | "on" | "off") || value_is.bytes().all(|c| c.is_ascii_digit());
+        if (password && !value.is_empty()) || (!shown && !switch) {
+            // A driver may say it as written in the string too, a `}` doubled.
+            if value.contains('}') {
+                out.push(value.replace('}', "}}"));
+            }
             out.push(value);
         }
         rest = next;
@@ -1002,8 +1166,6 @@ type Job = Box<dyn FnOnce(&mut Link) + Send>;
 pub struct Odbc {
     /// The connection's thread takes these in order; `None` once it is closed.
     jobs: Option<mpsc::Sender<Job>>,
-    /// Closed when the thread has ended its connection.
-    ended: mpsc::Receiver<()>,
     running: Slot,
     deadline: Option<Instant>,
     dbms: Dbms,
@@ -1029,12 +1191,17 @@ pub struct Odbc {
     dead: Option<String>,
     /// Its number on the server (`Dbms::session_query`), in its tickets.
     session: Option<i64>,
+    /// On MySQL and MariaDB themselves: the question that counts the rows this connection has written (its
+    /// `Handler_*` counters), asked where a run begins and in `written`.
+    counter: Option<&'static str>,
+    /// What `counter` said where the open transaction began.
+    counted: Option<i64>,
 }
 
 /// A new connection, with what was found out as it opened: the server's name for its kind, the quote for names, the
 /// catalog and schema, the kind as a person reads it, the connection's number on the server, and the version of a
 /// Postgres older than the harness takes.
-type Opened = (Link, String, char, String, String, &'static str, Option<i64>, Option<String>);
+type Opened = (Link, String, char, String, String, &'static str, Option<i64>, Option<String>, Option<&'static str>);
 
 fn gone(kind: &str) -> Fail {
     Fail::run(format!("和 {kind} 服务器的连接断了，这次运行的改动全部撤回了：请再试一次。"))
@@ -1048,7 +1215,6 @@ impl Odbc {
         let failed = |why: &str| format!("系统“{name}”的数据库（ODBC）连不上：{why}（数据库地址在服务器环境变量 {} 里）。", crate::appdata::env_key(name));
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (said, heard) = mpsc::channel();
-        let (ending, ended) = mpsc::channel::<()>();
         let running: Slot = Arc::default();
         let slot = running.clone();
         let conn = conn.to_string();
@@ -1061,33 +1227,41 @@ impl Odbc {
                 // Dropped after the link, once its connection has ended.
                 let _alive = Alive::new();
                 let _live = live;
-                let _ending = ending;
                 let opened = (|| -> Result<Opened, odbc_api::Error> {
                     let env = odbc_api::environment()?;
                     let options = ConnectionOptions { login_timeout_sec: Some(u32::try_from(seconds).unwrap_or(u32::MAX)), ..ConnectionOptions::default() };
                     let db = env.connect_with_connection_string(&conn, options)?.into_handle();
                     drop(conn);
+                    // A link at once: a failure from here on ends the connection as the link goes (a connected
+                    // handle dropped as it is makes `odbc-api` panic, and leaves the server's session open).
+                    let mut link = Link { db: std::mem::ManuallyDrop::new(db), running: slot, dbms: Dbms::Other, set: None };
+                    let db = &*link.db;
                     let mut buf = Vec::with_capacity(128);
-                    db.fetch_database_management_system_name(&mut buf).into_result(&db)?;
+                    db.fetch_database_management_system_name(&mut buf).into_result(db)?;
                     #[allow(clippy::unnecessary_cast)]
                     let dbms_name = String::from_utf16_lossy(&buf.iter().map(|c| *c as u16).collect::<Vec<_>>());
-                    let quote = db.identifier_quote_char().into_result(&db)?.filter(|c| *c != ' ').unwrap_or('"');
+                    let quote = db.identifier_quote_char().into_result(db)?.filter(|c| *c != ' ').unwrap_or('"');
                     let mut buf = Vec::with_capacity(256);
-                    let catalog = match db.fetch_current_catalog(&mut buf).into_result(&db) {
+                    let catalog = match db.fetch_current_catalog(&mut buf).into_result(db) {
                         #[allow(clippy::unnecessary_cast)]
                         Ok(()) => String::from_utf16_lossy(&buf.iter().map(|c| *c as u16).collect::<Vec<_>>()),
                         Err(_) => String::new(),
                     };
-                    let mut link = Link { db: std::mem::ManuallyDrop::new(db), running: slot, dbms: Dbms::of(&dbms_name), set: None };
+                    // A driver for a store that keeps no transactions takes autocommit off and keeps each statement.
+                    let none = db.transaction_capable().into_result(db).is_ok_and(|t| t == sys::TransactionCapable::NONE);
+                    link.dbms = Dbms::of(&dbms_name);
                     // Kept as it runs, with no transaction around it: Postgres undoes a setting with the transaction
                     // it was set in, and a `COMMIT` here would be one no run sent.
                     if let Some(setup) = link.dbms.setup() {
                         link.batch(setup)?;
                     }
+                    // One statement a call: a function's text cannot hold a second (a `COMMIT`). The harness sends a
+                    // migration's statements one at a time (`statements`).
+                    let several = matches!(link.dbms, Dbms::Mysql | Dbms::Mariadb) && link.batch("SELECT 1; SELECT 1").is_ok();
                     link.db.set_autocommit(false).into_result(&*link.db)?;
                     let version = match link.dbms.version_query() {
                         Some(ask) => {
-                            let got = link.run(ask, &[], 1, false)?.ok().and_then(|(_, rows, _, _)| rows.into_iter().next()?.into_iter().next());
+                            let got = link.run(ask, &[], 1, false)?.ok().and_then(|(_, rows, ..)| rows.into_iter().next()?.into_iter().next());
                             let _ = link.db.rollback();
                             got.and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
                         }
@@ -1096,7 +1270,7 @@ impl Odbc {
                     let kind = named(link.dbms, &dbms_name, &version);
                     let schema = match link.dbms.schema_query() {
                         Some(ask) => {
-                            let got = link.run(ask, &[], 1, false)?.ok().and_then(|(_, rows, _, _)| rows.into_iter().next()?.into_iter().next());
+                            let got = link.run(ask, &[], 1, false)?.ok().and_then(|(_, rows, ..)| rows.into_iter().next()?.into_iter().next());
                             let _ = link.db.rollback();
                             got.and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
                         }
@@ -1105,19 +1279,44 @@ impl Odbc {
                     let session = match link.dbms.session_query() {
                         Some(ask) => {
                             // Not had (a server of the kind that does not keep it): its connections are not ended.
-                            let got = link.run(ask, &[], 1, false).ok().and_then(Result::ok).and_then(|(_, rows, _, _)| rows.into_iter().next()?.into_iter().next());
+                            let got = link.run(ask, &[], 1, false).ok().and_then(Result::ok).and_then(|(_, rows, ..)| rows.into_iter().next()?.into_iter().next());
                             let _ = link.db.rollback();
                             got.and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
                         }
                         None => None,
                     };
-                    let old = if kind == "Postgres" { too_old(&version).map(String::from) } else { None };
+                    let counter = match kind {
+                        "MySQL" => Some(
+                            "SELECT CAST(SUM(VARIABLE_VALUE) AS SIGNED) AS n FROM performance_schema.session_status \
+                             WHERE VARIABLE_NAME IN ('Handler_write', 'Handler_update', 'Handler_delete')",
+                        ),
+                        "MariaDB" => Some(
+                            "SELECT CAST(SUM(VARIABLE_VALUE) AS SIGNED) AS n FROM information_schema.SESSION_STATUS \
+                             WHERE VARIABLE_NAME IN ('HANDLER_WRITE', 'HANDLER_UPDATE', 'HANDLER_DELETE')",
+                        ),
+                        _ => None,
+                    };
+                    // Only where it answers with a number (not every server keeps these).
+                    let counter = counter.filter(|ask| {
+                        let got = link.run(ask, &[], 1, false).ok().and_then(Result::ok).and_then(|(_, rows, ..)| rows.into_iter().next()?.into_iter().next());
+                        let _ = link.db.rollback();
+                        got.is_some_and(|v| v.as_i64().is_some())
+                    });
+                    let old = if several {
+                        Some("地址开了一次送几条 sql（MULTI_STATEMENTS=1，或者 OPTION 里的 67108864）：请去掉，harness 自己一条一条地送迁移里的语句".to_string())
+                    } else if none {
+                        Some("ODBC 驱动说这个数据库不支持事务：一次运行的改动没法全部存下或全部撤回".to_string())
+                    } else if kind == "Postgres" {
+                        too_old(&version).map(|v| format!("服务器是 Postgres {v}，harness 要 Postgres 10 或更新的版本"))
+                    } else {
+                        None
+                    };
                     link.set = None;
-                    Ok((link, dbms_name, quote, catalog, schema, kind, session, old))
+                    Ok((link, dbms_name, quote, catalog, schema, kind, session, old, counter))
                 })();
                 let mut link = match opened {
-                    Ok((link, dbms_name, quote, catalog, schema, kind, session, old)) => {
-                        let _ = said.send(Ok((dbms_name, quote, catalog, schema, kind, session, old)));
+                    Ok((link, dbms_name, quote, catalog, schema, kind, session, old, counter)) => {
+                        let _ = said.send(Ok((dbms_name, quote, catalog, schema, kind, session, old, counter)));
                         link
                     }
                     Err(e) => return drop(said.send(Err(e))),
@@ -1127,7 +1326,7 @@ impl Odbc {
                 }
             })
             .map_err(|e| failed(&e.to_string()))?;
-        let (dbms_name, quote, catalog, schema, kind, session, old) = match heard.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        let (dbms_name, quote, catalog, schema, kind, session, old, counter) = match heard.recv_timeout(until.saturating_duration_since(Instant::now())) {
             Ok(Ok(got)) => got,
             Ok(Err(e)) => {
                 let said = record(&e).map(message).unwrap_or_else(|| e.to_string());
@@ -1160,14 +1359,13 @@ impl Odbc {
         if Dbms::of(&dbms_name) == Dbms::Oracle && !utf8_client(std::env::var("NLS_LANG").ok().as_deref()) {
             return Err(failed("Oracle 的驱动按服务器环境变量 NLS_LANG 里的字符集读文字，不是 UTF-8 时中文会读成问号：服务器的环境里要加上 NLS_LANG=.AL32UTF8"));
         }
-        if let Some(version) = old {
-            return Err(failed(&format!("服务器是 Postgres {version}，harness 要 Postgres 10 或更新的版本")));
+        if let Some(why) = old {
+            return Err(failed(&why));
         }
         SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), kind);
         // The limit it was opened with holds for the first statements too, until the caller sets its own.
         Ok(Odbc {
             jobs: Some(jobs),
-            ended,
             running,
             deadline: Some(until),
             dbms: Dbms::of(&dbms_name),
@@ -1183,6 +1381,8 @@ impl Odbc {
             late: false,
             maybe: false,
             dead: None,
+            counter,
+            counted: None,
         })
     }
 
@@ -1228,6 +1428,13 @@ impl Odbc {
         self.call(|link| link.db.is_dead().into_result(&*link.db).unwrap_or(false)).unwrap_or(true)
     }
 
+    /// SQL Server, after a failure in the open transaction: whether it is gone or can no longer be kept
+    /// (`XACT_STATE()` 0 or -1), or not known.
+    fn undone(&mut self) -> bool {
+        let got = self.call(|link| link.run("SELECT XACT_STATE() AS s", &[], 1, false)).ok().and_then(Result::ok).and_then(Result::ok);
+        got.and_then(|(_, rows, ..)| rows.into_iter().next()?.into_iter().next()?.as_i64()) != Some(1)
+    }
+
     fn lost(&mut self) -> Fail {
         self.broken = true;
         gone(self.dbms.name())
@@ -1257,15 +1464,18 @@ impl Odbc {
                 Fail::run(format!("这次运行等别的运行占着的数据等得太久，{kind} 不再等了，这次运行的改动全部撤回了：请再试一次。"))
             }
             (_, Dbms::Postgres, _) => Fail::run(format!("sql 没有运行成功：{said}。在 Postgres 上一条 sql 出错，这次运行的改动就全部撤回。")),
-            // Their ODBC drivers take one statement at a time unless the address says otherwise.
-            (_, Dbms::Mysql | Dbms::Mariadb, 1064) => {
-                Fail::statement(format!("sql 没有运行成功：{said}。一次给几条 sql（比如一个迁移文件）的，数据库地址里要加上 MULTI_STATEMENTS=1"))
+            // Some failures undo the whole transaction there (a value that does not convert, a trigger's ROLLBACK), and
+            // the driver opens a new one at the next statement without a word: the server is asked.
+            (_, Dbms::SqlServer, _) if self.open && self.undone() => {
+                Fail::run(format!("sql 没有运行成功：{said}。SQL Server 因为这个错撤回了这次运行的全部改动。"))
             }
+            // The lock table full: the whole transaction is undone.
+            (_, Dbms::Mysql | Dbms::Mariadb, 1206) => Fail::run(format!("sql 没有运行成功：{said}。{kind} 已经把这次运行的改动全部撤回了。")),
             _ => Fail::statement(format!("sql 没有运行成功：{said}")),
         };
         // A deadlock undoes the whole transaction on MySQL's kinds and SQL Server too (Oracle's, the statement).
         let whole = fail.ends == Ends::Stale && matches!(self.dbms, Dbms::Mysql | Dbms::Mariadb | Dbms::SqlServer);
-        if self.open && (self.dbms == Dbms::Postgres || whole) {
+        if self.open && (self.dbms == Dbms::Postgres || whole || (self.dbms == Dbms::SqlServer && fail.ends == Ends::Run)) {
             self.aborted = true;
         }
         fail
@@ -1309,7 +1519,11 @@ impl Odbc {
         if text.is_empty() {
             return Ok(());
         }
-        let done = self.call(move |link| link.batch(&text))?;
+        let one_by_one = matches!(self.dbms, Dbms::Mysql | Dbms::Mariadb);
+        let done = self.call(move |link| match one_by_one {
+            true => statements(&text).into_iter().try_for_each(|s| link.batch(s)),
+            false => link.batch(&text),
+        })?;
         let done = done.map_err(|e| self.fail(&e));
         self.alone(done, true)
     }
@@ -1332,21 +1546,20 @@ impl Odbc {
         }
     }
 
+    /// Outside a run the catalog is read, and the harness's tables made, at READ COMMITTED: Oracle reads its
+    /// catalog with statements of its own, which a SERIALIZABLE transaction may refuse (ORA-08177) while another
+    /// connection makes a table.
+    fn plain(&mut self) -> Result<(), Fail> {
+        if self.open {
+            return Ok(());
+        }
+        let done = self.call(|link| link.prepare(READ_COMMITTED, READ_WRITE))?;
+        done.map_err(|e| self.fail(&e))
+    }
+
     fn end(&mut self, commit: bool) -> Result<(), Fail> {
         let done = self.call(move |link| if commit { link.db.commit().into_result(&*link.db) } else { link.db.rollback().into_result(&*link.db) })?;
         done.map_err(|e| self.fail(&e))
-    }
-}
-
-impl Drop for Odbc {
-    /// The thread ends with the channel, after whatever it is doing; what was left open is undone as it ends. A
-    /// connection still of use is waited for that long, as it is quick: a driver whose process ends while it is still
-    /// closing a connection may crash (Oracle's does).
-    fn drop(&mut self) {
-        self.jobs = None;
-        if !self.broken {
-            let _ = self.ended.recv_timeout(GRACE);
-        }
     }
 }
 
@@ -1368,12 +1581,24 @@ impl Driver for Odbc {
             Begin::Trial => (READ_COMMITTED, READ_WRITE),
             Begin::ReadOnly => (READ_COMMITTED, READ_ONLY),
         };
-        let ping = self.dbms.ping();
+        let (ping, counter) = (self.dbms.ping(), self.counter);
         let done = self.call(move |link| {
             link.prepare(isolation, mode)?;
-            ping.map_or(Ok(()), |p| link.batch(p))
+            match counter {
+                // The ping, and the rows written so far.
+                Some(ask) => Ok(link.run(ask, &[], 1, false)?.ok().and_then(|(_, rows, ..)| rows.into_iter().next()?.into_iter().next()?.as_i64())),
+                None => ping.map_or(Ok(None), |p| link.batch(p).map(|()| None)),
+            }
         })?;
-        done.map_err(|e| self.fail(&e))?;
+        // What the ping began is ended, or the connection is not used again.
+        let done = done.map(|counted| self.counted = counted);
+        if let Err(e) = done {
+            let fail = self.fail(&e);
+            if !self.broken && self.end(false).is_err() {
+                self.broken = true;
+            }
+            return Err(fail);
+        }
         // ODBC begins the transaction itself at the first statement after a commit or a rollback (the ping).
         self.open = true;
         self.aborted = false;
@@ -1406,10 +1631,18 @@ impl Driver for Odbc {
             Ok(Ok(())) => Ok(()),
             // Answered no (stopped at the run's time, among others): nothing was kept. Unless the answer was that
             // the connection went.
+            // Late, only the cancel's answer or a rollback's says nothing was kept (on most kinds no cancel is sent: a
+            // late failure may be a connection lost after the server kept it). A refusal leaves the transaction open on
+            // some servers: it is ended here, or the connection is not used again.
             Ok(Err(e)) => {
+                let stopped = record(&e).is_some_and(|r| matches!(r.state.as_str(), "HY008" | "57014") || r.state.as_str().starts_with("40"));
                 let late = self.late;
                 let said = self.fail(&e);
-                Err(if !late && self.broken { unknown() } else { said })
+                let unsure = if late { !stopped } else { self.broken };
+                if !self.broken && self.end(false).is_err() {
+                    self.broken = true;
+                }
+                Err(if unsure { unknown() } else { said })
             }
             // Sent and not answered: kept or not, it is not known, and `appdata` asks after it (`committed`).
             Err(_) if sent => Err(unknown()),
@@ -1434,9 +1667,22 @@ impl Driver for Odbc {
         if matches!(self.dbms, Dbms::Mysql | Dbms::Mariadb) && text.contains("/*!") {
             return Err(Fail::statement("这里不能写 /*! … */：MySQL 会把里面的文字当成 sql 来运行。"));
         }
+        // As Postgres's own driver: what would end the run's transaction or change the connection is the harness's.
+        if self.dbms == Dbms::Postgres {
+            if let Some(word) = super::postgres::refused(text) {
+                return Err(super::postgres::refusal(&word));
+            }
+        }
+        if let Some(word) = controls(text, self.dbms) {
+            return Err(Fail::statement(format!(
+                "sql 里不能有 {}：事务由 harness 开始和结束，连接还要给别的运行用（表名、列名叫这个词的，加上引号）。",
+                word.to_ascii_uppercase()
+            )));
+        }
         let wrote = writes(text);
-        // On SQL Server a query does not write (its functions cannot); elsewhere one may (a function it calls).
-        self.maybe |= wrote || self.dbms != Dbms::SqlServer;
+        // Any statement may write: a query through a function it calls, or on SQL Server as `SELECT … INTO`, or by a
+        // second statement it holds (T-SQL needs no `;` between them).
+        self.maybe = true;
         let first = first_word(text);
         let dbms = self.dbms;
         let values: Vec<Value> = params.to_vec();
@@ -1448,13 +1694,19 @@ impl Driver for Odbc {
             link.run(&text, &params, most, last_id)
         })?;
         let got = match got {
+            // A second statement ran, past the check for one (a `;` in a comment): what it did to the transaction
+            // and the connection is not known. SQL Server's own: a trigger's count comes as a result of its own.
+            Ok(Ok(got)) if got.4 && dbms != Dbms::SqlServer => {
+                self.broken = true;
+                Err(Fail::run("sql 一次只能有一条语句：这一条里还有一条，也运行了（它可能已经提交了这次运行前面的改动），这次运行到这里结束。"))
+            }
             Ok(Ok(got)) => Ok(got),
             Ok(Err(said)) => Err(Fail::statement(said)),
             Err(e) => Err(self.fail(&e)),
         };
         // Outside a transaction a statement is the harness's own (a run's are inside one): one that reads has
         // nothing to keep.
-        let (names, rows, changed, id) = self.alone(got, wrote)?;
+        let (names, rows, changed, id, _) = self.alone(got, wrote)?;
         let out = match want {
             Want::Run => json!({ "changes": changed.unwrap_or(0), "last_id": id }),
             Want::All | Want::One => Value::Array(
@@ -1475,13 +1727,23 @@ impl Driver for Odbc {
         }
         // Postgres itself only (10 and later): a server made from it may not have the function, and a question that
         // fails ends a transaction there.
+        // A transaction the server undid has nothing left to keep.
+        if self.aborted && self.dbms != Dbms::Postgres {
+            return Some(false);
+        }
+        if let (Some(ask), Some(before)) = (self.counter, self.counted) {
+            let now = self.call(move |link| link.run(ask, &[], 1, false)).ok().and_then(Result::ok).and_then(Result::ok);
+            let now = now.and_then(|(_, rows, ..)| rows.into_iter().next()?.into_iter().next()?.as_i64());
+            return Some(now.is_none_or(|n| n > before));
+        }
+        // Oracle gives a SERIALIZABLE transaction its id as it begins, written or not, and its counts of what a
+        // session changed are for administrators: every statement counts there.
         let ask = match self.dbms {
             Dbms::Postgres if self.kind == "Postgres" => "SELECT txid_current_if_assigned() IS NOT NULL AS w",
-            Dbms::Oracle => "SELECT CASE WHEN DBMS_TRANSACTION.LOCAL_TRANSACTION_ID IS NULL THEN 0 ELSE 1 END AS w FROM DUAL",
             _ => return Some(self.maybe),
         };
         let said = match self.call(move |link| link.run(ask, &[], 1, false)) {
-            Ok(Ok(Ok((_, rows, _, _)))) => rows.first().and_then(|r| r.first()).map(|v| v.as_bool().unwrap_or(v.as_i64() != Some(0))),
+            Ok(Ok(Ok((_, rows, ..)))) => rows.first().and_then(|r| r.first()).map(|v| v.as_bool().unwrap_or(v.as_i64() != Some(0))),
             _ => None,
         };
         // A question that failed ends a Postgres transaction: its commit keeps nothing.
@@ -1496,16 +1758,25 @@ impl Driver for Odbc {
         if !self.open || self.dbms == Dbms::Other {
             return None;
         }
+        // Cut to the column (a thousand characters on SQL Server and Oracle).
+        let run = run.map(|r| r.chars().take(1000).collect::<String>());
         let row = [json!(id), run.map_or(Value::Null, |r| json!(r))];
         // As rows (none), so no id of the row is asked for: on MySQL's kinds that is a second trip.
-        match self.run("INSERT INTO _hc_commits(id, run) VALUES (?, ?)", &row, Want::All) {
-            // With it, this connection's number on the server: the one to end should its commit get no answer.
-            Ok(_) => Some(format!("{}:{id}", self.session.map(|n| n.to_string()).unwrap_or_default())),
-            Err(e) => {
-                self.dead = Some(format!("提交之前要写的那一行没有写成（{}）", e.said));
-                None
-            }
+        if let Err(e) = self.run("INSERT INTO _hc_commits(id, run) VALUES (?, ?)", &row, Want::All) {
+            self.dead = Some(format!("提交之前要写的那一行没有写成（{}）", e.said));
+            return None;
         }
+        // With it, this connection's number on the server, asked in the transaction (behind a pool of connections,
+        // PgBouncer's, the one at connect may be another's): the one to end should its commit get no answer. Only
+        // where the kind answered at connect: a question that fails ends a Postgres transaction.
+        let session = match self.dbms.session_query().filter(|_| self.session.is_some()) {
+            Some(ask) => self.run(ask, &[], Want::One).ok().and_then(|(rows, _)| {
+                let v = rows.get(0)?.as_object()?.values().next()?.clone();
+                v.as_i64().or_else(|| v.as_str()?.trim().parse().ok())
+            }),
+            None => None,
+        };
+        Some(format!("{}:{id}", session.map(|n| n.to_string()).unwrap_or_default()))
     }
 
     /// Writes the ticket's row again, in a transaction of its own that is undone: refused as there already, it was
@@ -1553,11 +1824,24 @@ impl Driver for Odbc {
 
     fn batch(&mut self, text: &str) -> Result<(), Fail> {
         self.maybe = true;
-        self.simple(text)
+        // Text that ends the open transaction (not `ROLLBACK TO` a savepoint): what it held is kept or gone by then,
+        // and a commit after it would be another's.
+        let words = tokens(text, self.dbms);
+        let ends = words.iter().enumerate().any(|(i, (_, w))| w == "commit" || (w == "rollback" && words.get(i + 1).is_none_or(|(_, n)| n != "to")));
+        let done = self.simple(text);
+        if self.open && ends {
+            self.aborted = true;
+        }
+        done
     }
 
     fn migrate(&mut self, text: &str) -> Result<(), Fail> {
         self.maybe = true;
+        if self.dbms == Dbms::Postgres {
+            if let Some(word) = super::postgres::refused(text) {
+                return Err(super::postgres::refusal(&word));
+            }
+        }
         let word = first_word(text);
         if ["begin", "start", "commit", "rollback", "end", "use", "set", "save"].contains(&word.as_str()) {
             return Err(Fail::statement(format!("迁移不能自己开始、结束事务或者改连接的设置（{}）", word.to_ascii_uppercase())));
@@ -1570,11 +1854,13 @@ impl Driver for Odbc {
     }
 
     fn tables(&mut self) -> Result<Vec<(String, Vec<String>)>, Fail> {
+        self.plain()?;
         let (catalog, schema) = (self.catalog.clone(), self.schema.clone());
         let got = self.call(move |link| link.tables(&catalog, &schema))?;
         let got = got.map_err(|e| self.fail(&e));
         let mut tables = self.alone(got, false)?;
-        tables.retain(|(t, _)| !t.starts_with("_hc_"));
+        // A kind may keep the names it was not given quoted in capitals (`_HC_MIGRATIONS`).
+        tables.retain(|(t, _)| !t.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("_hc_")));
         Ok(tables)
     }
 
@@ -1585,6 +1871,7 @@ impl Driver for Odbc {
     }
 
     fn columns(&mut self, table: &str) -> Result<Vec<super::Column>, Fail> {
+        self.plain()?;
         let (catalog, schema, table) = (self.catalog.clone(), self.schema.clone(), table.to_string());
         // Not asked of a server made from Postgres: a question that fails there ends the transaction it is in.
         let generated = self.dbms.generated().filter(|_| self.dbms != Dbms::Postgres || self.kind == "Postgres");
@@ -1622,11 +1909,12 @@ impl Driver for Odbc {
     }
 
     fn record_table(&mut self) -> Result<(), Fail> {
+        self.plain()?;
         let (catalog, schema) = (self.catalog.clone(), self.schema.clone());
         let listed = self.call(move |link| link.names(&catalog, &schema))?.map_err(|e| self.fail(&e));
         let listed = self.alone(listed, false)?;
         for (table, statements) in self.dbms.harness_tables() {
-            if listed.iter().any(|(_, t)| t == table) {
+            if listed.iter().any(|(_, t)| t.eq_ignore_ascii_case(table)) {
                 continue;
             }
             let mut made = Ok(());
@@ -1641,7 +1929,7 @@ impl Driver for Odbc {
                 let (catalog, schema) = (self.catalog.clone(), self.schema.clone());
                 let again = self.call(move |link| link.names(&catalog, &schema)).ok().and_then(Result::ok);
                 let _ = self.alone(Ok(()), false);
-                if again.is_some_and(|l| l.iter().any(|(_, t)| t == table)) {
+                if again.is_some_and(|l| l.iter().any(|(_, t)| t.eq_ignore_ascii_case(table))) {
                     continue;
                 }
                 return made;
@@ -1671,11 +1959,17 @@ mod tests {
     #[test]
     fn passwords_are_found_however_the_string_writes_them() {
         assert_eq!(secrets("Driver={X};Server=db;UID=u;PWD=marker-1;Database=d"), ["marker-1"]);
-        assert_eq!(secrets("DSN=shop;password={a;b}}c};Encrypt=yes"), ["a;b}c"]);
+        assert_eq!(secrets("DSN=shop;password={a;b}}c};Encrypt=yes"), ["a;b}}c", "a;b}c"]);
         assert_eq!(secrets("DSN=shop; Pwd = s3 "), [" s3 "]);
         assert!(secrets("DSN=shop;UID=u").is_empty());
-        let said = clean("[unixODBC][Driver][SQL Server]Login failed: a;b}c and marker-1", &["a;b}c".into(), "marker-1".into()]);
-        assert_eq!(said, "Login failed: *** and ***");
+        assert_eq!(secrets("DSN=shop;;PWD=p1"), ["p1"]);
+        assert_eq!(secrets("DSN=shop;Encrypt;PWD=p2"), ["p2"]);
+        assert_eq!(secrets("DSN=shop;PWD= {p;3}"), ["p;3"]);
+        assert_eq!(secrets("DSN=shop;Auth_AccessToken=tk-4;UseKeyring=yes;Port=5432;SSLMode=verify-full"), ["tk-4", "verify-full"]);
+        assert!(secrets("Driver={X};Server=db;Database=d;UID=u;Encrypt=yes").is_empty());
+        let found = secrets("DSN=shop;password={a;b}}c};Encrypt=yes");
+        let said = clean("[unixODBC][Driver][SQL Server]Login failed: a;b}c and marker-1, as written a;b}}c", &[found, vec!["marker-1".into()]].concat());
+        assert_eq!(said, "Login failed: *** and ***, as written ***");
     }
 
     #[test]
@@ -1710,6 +2004,32 @@ mod tests {
         assert!(!writes("WITH a AS (SELECT 1) SELECT * FROM a"));
         assert!(writes("WITH a AS (SELECT 1) DELETE FROM t"));
         assert!(writes("EXEC place 1"));
+        assert!(writes("SELECT * INTO copy FROM t"));
+        assert!(writes("SELECT 1 UPDATE t SET a = 1"));
+        // Words that end a transaction or change the connection, wherever they stand, outside strings and comments.
+        for (text, dbms, word) in [
+            ("SELECT 1 COMMIT", Dbms::SqlServer, Some("commit")),
+            ("SELECT 1 /* a */ SET IMPLICIT_TRANSACTIONS OFF", Dbms::SqlServer, Some("set")),
+            ("SELECT 1; SET @@implicit_transactions = 0", Dbms::Mysql, Some("implicit_transactions")),
+            ("SELECT 1 SET NOCOUNT ON", Dbms::SqlServer, Some("set")),
+            ("SELECT 1 EXEC('x')", Dbms::SqlServer, Some("exec")),
+            ("UPDATE t SET a = 1, b.c = 2 WHERE d = 'commit'", Dbms::SqlServer, None),
+            ("UPDATE t SET [commit] = 1 -- rollback", Dbms::SqlServer, None),
+            ("SELECT 'it\\'s; commit' FROM t", Dbms::Mysql, None),
+            ("SELECT 1; SET autocommit = 1", Dbms::Mysql, Some("autocommit")),
+            ("SELECT \"commit\", $$ rollback $$ FROM t", Dbms::Postgres, None),
+            ("SELECT 1; START TRANSACTION", Dbms::Postgres, Some("start")),
+            ("SELECT start, release FROM t", Dbms::Oracle, None),
+        ] {
+            assert_eq!(controls(text, dbms).as_deref(), word, "{text}");
+        }
+        // A script's statements for MySQL's kinds, a routine's body whole.
+        let script = "CREATE TABLE a(x INT); -- one; two\nCREATE TRIGGER t BEFORE INSERT ON a FOR EACH ROW BEGIN IF NEW.x < 0 THEN SET NEW.x = 0; END IF; \
+                      SET NEW.x = CASE WHEN NEW.x > 9 THEN 9 ELSE NEW.x END; END;\nINSERT INTO a VALUES (';')";
+        let got = statements(script);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(got[1].starts_with("-- one; two\nCREATE TRIGGER") && got[1].ends_with("END"), "{got:?}");
+        assert_eq!(got[2], "INSERT INTO a VALUES (';')");
         let t = |fraction| sys::Timestamp { year: 2026, month: 3, day: 1, hour: 10, minute: 20, second: 30, fraction };
         assert_eq!(stamp(&t(0)), "2026-03-01 10:20:30");
         assert_eq!(stamp(&t(500_000_000)), "2026-03-01 10:20:30.5");

@@ -68,6 +68,11 @@ impl Drop for Live {
     }
 }
 
+/// How many threads system `name` keeps toward its server now, those given up on included (`THREADS`).
+pub fn threads(name: &str) -> usize {
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).get(name).copied().unwrap_or(0)
+}
+
 /// How long ending a run's transaction may take on a server (a commit, a rollback): the run's own time is over by
 /// then, and the writer of the harness's database may be held meanwhile.
 pub const SETTLE: Duration = Duration::from_secs(5);

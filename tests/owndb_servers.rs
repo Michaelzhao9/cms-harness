@@ -53,7 +53,7 @@ fn servers() -> Vec<Kind> {
             url,
             reset: "DROP SCHEMA public CASCADE; CREATE SCHEMA public;",
             tables: "CREATE TABLE stock(id INTEGER PRIMARY KEY, qty INTEGER NOT NULL); INSERT INTO stock VALUES (1, 0); CREATE TABLE notes(id SERIAL PRIMARY KEY, text TEXT NOT NULL UNIQUE); CREATE TABLE gate(id INTEGER PRIMARY KEY, n INTEGER NOT NULL); INSERT INTO gate VALUES (1, 0);",
-            types: "CREATE TABLE kinds(i INTEGER, b BIGINT, f DOUBLE PRECISION, t TEXT, ok BOOLEAN, d NUMERIC(10,2), day DATE, at TIMESTAMP, atz TIMESTAMPTZ, j JSON, jb JSONB, u UUID, n TEXT); CREATE TABLE odd(span INTERVAL); INSERT INTO odd VALUES ('1 day');",
+            types: "CREATE TABLE kinds(i INTEGER, b BIGINT, f DOUBLE PRECISION, t TEXT, ok BOOLEAN, d NUMERIC(10,2), day DATE, at TIMESTAMP, atz TIMESTAMPTZ, j JSON, jb JSONB, u UUID, n TEXT); CREATE TABLE odd(span BYTEA); INSERT INTO odd VALUES ('\\x01');",
             put: json!([1, 9007199254740991i64, 1.5, "文字 'quoted'", true, "12.30", "2026-03-01", "2026-03-01 10:20:30.5", "2026-03-01 10:20:30+00", "{\"a\":1}", "{\"a\": 1}", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", null]),
             got: json!({ "i": 1, "b": 9007199254740991i64, "f": 1.5, "t": "文字 'quoted'", "ok": true, "d": "12.30", "day": "2026-03-01", "at": "2026-03-01 10:20:30.5", "atz": "2026-03-01 10:20:30+00", "j": "{\"a\":1}", "jb": "{\"a\": 1}", "u": "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "n": null }),
         });
@@ -300,16 +300,11 @@ async fn values_go_in_and_come_back_as_json() {
         let (status, _, body) = get(&app, &format!("/api/kinds?v={}", query(&kind.put)), None).await;
         assert_eq!(status.as_u16(), 200, "{}: {body} {}", kind.name, ok(&app, &builder(), "function_log", json!({})));
         assert_eq!(body, kind.got, "{}", kind.name);
-        // A type read nowhere here is said, with the way round it. Through ODBC every type that is not bytes reads,
-        // as the driver's text (Postgres's interval; MySQL's point is bytes).
+        // A type read nowhere here is said, with the way round it.
         let (status, _, _) = get(&app, "/api/span", None).await;
-        if kind.url.starts_with("odbc:") && kind.name == "Postgres" {
-            assert_eq!(status.as_u16(), 200, "{}", kind.name);
-        } else {
-            assert_eq!(status.as_u16(), 500, "{}", kind.name);
-            let log = ok(&app, &builder(), "function_log", json!({})).to_string();
-            assert!(log.contains("span") && (log.contains("::text") || log.contains("CAST")), "{}: {log}", kind.name);
-        }
+        assert_eq!(status.as_u16(), 500, "{}", kind.name);
+        let log = ok(&app, &builder(), "function_log", json!({})).to_string();
+        assert!(log.contains("span") && (log.contains("::text") || log.contains("CAST")), "{}: {log}", kind.name);
         // Nothing of the address reaches what the builder reads: not its password, not where the server is.
         let said = ok(&app, &builder(), "app_data", json!({})).to_string();
         let (password, host) = password_and_host(&kind.url);
@@ -709,12 +704,6 @@ async fn a_write_made_from_inside_a_query_is_never_undone_by_a_wait() {
         assert_eq!(status.as_u16(), 200, "{}: {body}", kind.name);
         assert!(body["refused"].as_str().is_some_and(|e| e.contains("写过数据")), "{}: {body}", kind.name);
         // One that only read lets go of what it read while it waits: a write of the same row does not wait for it.
-        // Through ODBC, MySQL's kinds cannot say whether a run wrote: any sql counts, and the service is refused.
-        if kind.url.starts_with("odbc:") && kind.name != "Postgres" {
-            let (status, _, body) = get(&app, "/api/svc", None).await;
-            assert_eq!(status.as_u16(), 500, "{}: {body}", kind.name);
-            continue;
-        }
         ASKED.store(false, std::sync::atomic::Ordering::SeqCst);
         let a = app.clone();
         let calling = tokio::spawn(async move { get(&a, "/api/svc", None).await });

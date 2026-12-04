@@ -521,7 +521,7 @@ fn openings(text: &str) -> Vec<String> {
 
 /// The first statement in `text` that would end the run's transaction or change its connection for the runs
 /// after it: those are the harness's to say, and the connection goes on to other runs.
-fn refused(text: &str) -> Option<String> {
+pub(super) fn refused(text: &str) -> Option<String> {
     let words = openings(text);
     let lower = text.to_ascii_lowercase();
     words.into_iter().find(|w| {
@@ -531,7 +531,7 @@ fn refused(text: &str) -> Option<String> {
     })
 }
 
-fn refusal(word: &str) -> Fail {
+pub(super) fn refusal(word: &str) -> Fail {
     Fail::statement(format!(
         "这里不能写 {}：事务由 harness 开始和结束，连接还要给别的运行用（要改设置就写 SET LOCAL，只在这次运行里有效）。",
         word.to_ascii_uppercase()
