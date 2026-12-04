@@ -102,13 +102,20 @@ fn needs_a_page(path: &str) -> bool {
     is_script(path) || matches!(e, "json" | "md") || !(site::EXTENSIONS.contains(&e) || site::BINARY_EXTENSIONS.contains(&e))
 }
 
-/// A private key's kinds: no page loads one, so only an address a browser follows reaches it (an attribute of a
-/// page, a picture or an XML file, or a `url(…)`), never a string of a script or of data.
+/// A private key's kinds: no address opens one (`never_reached`).
 const KEYS: [&str; 7] = ["key", "pem", "p12", "pfx", "jks", "keystore", "ppk"];
+
+/// What no address opens, however a page names it (the tag reader can take a page's text for an attribute): a
+/// project's own settings and a private key. Held back always: only an un-hold a person publishes opens one, and
+/// one with a page's kind is no page that reaches another file.
+fn never_reached(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    PROJECT_FILES.contains(&name) || KEYS.contains(&ext(name).to_ascii_lowercase().as_str())
+}
 
 /// The files that need a page (`needs_a_page`: scripts, data, notes, and the kinds closed mode does not take) that no
 /// page reaches: whose path no page, style or picture names where a browser follows an address (`addresses`), nor a
-/// file one of those reaches; a key's kind only where a browser follows it (`KEYS`). A project's server code
+/// file one of those reaches; never a key nor a project's settings (`never_reached`). A project's server code
 /// beside its pages (server.js, api/contact.js) is such a file, and so is its package.json. An address reaches only
 /// the file a browser would ask for (`resolve`), whole: `index.js` on a page at the root is the root's `index.js`,
 /// never `functions/index.js`, and `my-config.json` is not `config.json`. Only said: they go in like every other file.
@@ -129,7 +136,7 @@ fn unreached(paths: &[&str], text: &mut dyn FnMut(usize) -> Option<String>, end:
     // The folders of the pages that reached each file: a string in a script is read against them as well as its own.
     let mut pages: Vec<BTreeSet<String>> = vec![BTreeSet::new(); paths.len()];
     let mut todo: Vec<(usize, Vec<String>)> =
-        (0..paths.len()).filter(|&i| matches!(ext(paths[i]), "html" | "css" | "svg" | "xml" | "webmanifest")).map(|i| (i, vec![])).collect();
+        (0..paths.len()).filter(|&i| matches!(ext(paths[i]), "html" | "css" | "svg" | "xml" | "webmanifest") && !never_reached(paths[i])).map(|i| (i, vec![])).collect();
     let mut work = 0usize;
     'reach: while let Some((i, from)) = todo.pop() {
         let path = paths[i];
@@ -152,7 +159,7 @@ fn unreached(paths: &[&str], text: &mut dyn FnMut(usize) -> Option<String>, end:
         let read = addrs.iter().flat_map(|a| bases.iter().filter_map(move |b| resolve(b, a, end, hosts)));
         for n in read.chain(modules.iter().flat_map(|a| mine.iter().filter_map(move |b| resolve(b, a, end, hosts)))) {
             let Some(&j) = at.get(n.as_str()) else { continue };
-            if !left(paths[j]) || PROJECT_FILES.contains(&base(paths[j]).as_str()) {
+            if !left(paths[j]) || never_reached(paths[j]) {
                 continue;
             }
             work += passed.len();
@@ -237,8 +244,7 @@ const FOLLOWED: [&str; 8] = ["src", "href", "srcset", "data", "action", "poster"
 /// (`alt`, `title`, `content`), a text, nor a comment. And the folder it reads them against itself: a page's own or
 /// its `<base>` (none for one on another host or longer than a path, so it reaches nothing), any other file's own.
 fn addresses(path: &str, text: &str, wanted: &HashSet<String>, end: &str, hosts: &Hosts) -> Written {
-    // What a browser follows (`out`), and the strings of scripts and data (`said`), which never reach a key.
-    let (mut out, mut said): (Vec<String>, Vec<String>) = (vec![], vec![]);
+    let mut out: Vec<String> = vec![];
     let mut modules: Vec<String> = vec![];
     // In a page, what an import takes is read against the page like the rest.
     let both = |(m, rest): (Vec<String>, Vec<String>)| m.into_iter().chain(rest);
@@ -260,25 +266,25 @@ fn addresses(path: &str, text: &str, wanted: &HashSet<String>, end: &str, hosts:
                         "srcset" => out.extend(value.split(',').filter_map(|c| c.split_whitespace().next()).map(String::from)),
                         "style" => out.extend(urls(&value)),
                         n if FOLLOWED.contains(&n) => out.push(value),
-                        n if handler(n) => said.extend(both(strings(INLINE, &value))),
+                        n if handler(n) => out.extend(both(strings(INLINE, &value))),
                         _ => {}
                     }
                 }
                 let body = |close: &str| &text[tag.open_end..lower[tag.open_end..].find(close).map_or(text.len(), |e| tag.open_end + e)];
                 match tag.name.as_str() {
                     "style" => out.extend(urls(body("</style"))),
-                    "script" if runs(attrs(text, tag).iter().find(|x| x.name == "type").map(|x| x.value.as_str())) => said.extend(both(strings(INLINE, body("</script")))),
-                    "script" => said.extend(json_strings(body("</script"))),
+                    "script" if runs(attrs(text, tag).iter().find(|x| x.name == "type").map(|x| x.value.as_str())) => out.extend(both(strings(INLINE, body("</script")))),
+                    "script" => out.extend(json_strings(body("</script"))),
                     _ => {}
                 }
             }
         }
         "css" => out.extend(urls(text)),
-        "json" | "webmanifest" => said.extend(json_strings(text)),
+        "json" | "webmanifest" => out.extend(json_strings(text)),
         _ if is_script(path) => {
             let (m, rest) = strings(path, text);
             modules = m;
-            said.extend(rest);
+            out.extend(rest);
         }
         _ => {}
     }
@@ -288,9 +294,6 @@ fn addresses(path: &str, text: &str, wanted: &HashSet<String>, end: &str, hosts:
         let a = percent_encoding::percent_decode_str(a.rsplit(['/', '\\']).next().unwrap_or("")).decode_utf8_lossy().into_owned();
         a.rsplit('/').next().unwrap_or("").trim().to_string()
     };
-    let key = |a: &str| KEYS.contains(&ext(&last(a)).to_ascii_lowercase().as_str());
-    out.extend(said.into_iter().filter(|a| !key(a)));
-    modules.retain(|a| !key(a));
     for list in [&mut out, &mut modules] {
         list.retain(|a| a.split(['?', '#']).next().unwrap_or("").len() <= MAX_ADDRESS && wanted.contains(&last(a)));
         list.sort();
@@ -904,7 +907,16 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
     held_back.sort();
     let unused: Vec<(String, &str)> = held_back
         .iter()
-        .map(|p| (inside(p), if is_script(p) || matches!(ext(p), "json" | "md") { "没有页面用到它" } else { "浏览器一般不会来要这种文件，也没有页面提到它" }))
+        .map(|p| {
+            let why = if never_reached(p) {
+                "密钥和项目自己的设置不对外，页面提到它也一样"
+            } else if is_script(p) || matches!(ext(p), "json" | "md") {
+                "没有页面用到它"
+            } else {
+                "浏览器一般不会来要这种文件，也没有页面提到它"
+            };
+            (inside(p), why)
+        })
         .collect();
 
     let mut notes: Vec<String> = vec![];
@@ -916,7 +928,7 @@ pub fn take<R: Read + std::io::Seek>(end: &str, mut zip: R, files: Option<&std::
         notes.push("没放进来的是源码或服务器端的代码：这里运行的是浏览器里的页面和 _fn 下的函数。原来由服务器做的事，用函数和集合在这里重新搭。".into());
     }
     if !unused.is_empty() {
-        notes.push("unreached 里列的文件也原样存进来了，拿出去时会带上，但访客打不开：没有页面用到的脚本、数据和说明文件（比如 server.js、config.json、package.json），和浏览器一般不会来要、也没有页面提到的文件（比如 .key、.sqlite、.yml、.zip、.py），它们常有密码、密钥。哪个其实是页面要用的（脚本里拼出来的文件名这里看不出），确认里面没有不该公开的东西以后，用 set_site_settings 把它从 held_back 里去掉。".into());
+        notes.push("unreached 里列的文件也原样存进来了，拿出去时会带上，但访客打不开：没有页面用到的脚本、数据和说明文件（比如 server.js、config.json、package.json），和浏览器一般不会来要、也没有页面提到的文件（比如 .sqlite、.yml、.zip、.py），它们常有密码、密钥；密钥（比如 .key、.pem）页面提到了也不对外。哪个其实是页面要用的（脚本里拼出来的文件名这里看不出），确认里面没有不该公开的东西以后，用 set_site_settings 把它从 held_back 里去掉。".into());
     }
     if cut {
         notes.push("这个项目的页面和脚本互相用到的太多，找它们用到哪些文件时读到上限就停了：还没读到的文件也算没有页面用到（列在 unreached 里），访客打不开。哪个其实是页面要用的，确认以后用 set_site_settings 把它从 held_back 里去掉。".into());
@@ -2223,15 +2235,25 @@ mod tests {
     }
 
     #[test]
-    fn a_kind_closed_mode_refuses_needs_a_page_and_a_key_is_reached_only_where_a_browser_follows_it() {
+    fn a_kind_closed_mode_refuses_needs_a_page_and_no_address_opens_a_key() {
         let files = [
-            ("index.html", r#"<a href="cert.pem">ours</a><script src="app.js"></script><style>.x { background: url(/bg.key) }</style><p>server.pem</p><img onclick="fetch('/click.key')">"#),
-            ("app.js", r#"fetch("/data.db"); fetch("/server.key"); import("./model.onnx"); const k = require("./id.pem");"#),
+            ("index.html", r#"<a href="cert.pem">ours</a><script src="app.js"></script><style>.x { background: url(/bg.key) }</style><p>server.pem</p><img onclick="fetch('/click.key')"><img srcset="/s.pem 2x"><div style="background: url('st.key?v=1')"></div><link rel="stylesheet" href="a.css">"#),
+            ("a.css", ".y { background: url(c.PEM) }"),
+            ("app.js", r#"fetch("/data.db"); fetch("/server.key"); fetch("/SERVER.KEY"); fetch("/server%2Ekey"); import("./model.onnx"); const k = require("./id.pem");"#),
             ("site.webmanifest", r#"{"icons": [{"src": "/icon.p12"}]}"#),
-            ("cert.pem", ""), ("bg.key", ""), ("server.pem", ""), ("click.key", ""), ("data.db", ""), ("server.key", ""), ("model.onnx", ""), ("id.pem", ""),
-            ("icon.p12", ""), ("backup.tar", ""), ("Logo.PNG", ""),
+            ("cert.pem", ""), ("bg.key", ""), ("server.pem", ""), ("click.key", ""), ("data.db", ""), ("server.key", ""), ("SERVER.KEY", ""), ("model.onnx", ""), ("id.pem", ""),
+            ("icon.p12", ""), ("backup.tar", ""), ("Logo.PNG", ""), ("s.pem", ""), ("st.key", ""), ("c.PEM", ""),
         ];
-        assert_eq!(held(&files), ["Logo.PNG", "backup.tar", "click.key", "icon.p12", "id.pem", "server.key", "server.pem"]);
+        let all = ["Logo.PNG", "SERVER.KEY", "backup.tar", "bg.key", "c.PEM", "cert.pem", "click.key", "icon.p12", "id.pem", "s.pem", "server.key", "server.pem", "st.key"];
+        assert_eq!(held(&files), all);
+    }
+
+    /// Text the tag reader takes for an attribute, where a browser reads text or a comment, opens no key.
+    #[test]
+    fn a_key_named_where_the_tag_reader_misreads_a_page_stays_held_back() {
+        for page in ["<p title=it's>see href=server.key isn't</p>", r#"<p>{{ a</p><!-- }} old: <a href="server.key">x</a> -->"#] {
+            assert_eq!(held(&[("index.html", page), ("server.key", "")]), ["server.key"], "{page}");
+        }
     }
 
     #[test]

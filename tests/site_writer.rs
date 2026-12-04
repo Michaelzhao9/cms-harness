@@ -1184,24 +1184,25 @@ async fn a_file_no_browser_asks_for_is_held_back_whatever_its_kind_or_case() {
 }
 
 /// A held-back file is reached only by its whole name: not by the end of a longer one (`record.metadata.db`,
-/// `tsconfig.json`, `public-key.pem`), nor by its start (`data.db.bak`). A script that names a database whole
-/// reaches it (a page loads one that way); a private key is reached only by an address a browser follows, never by
-/// prose or a script that writes its name.
+/// `tsconfig.json`), nor by its start (`data.db.bak`). A script that names a database whole reaches it (a page loads
+/// one that way). No address opens a key, a link to it included: only an un-hold a person publishes does.
 #[tokio::test]
-async fn a_held_back_file_is_reached_by_its_whole_name_and_a_key_only_by_an_address() {
+async fn a_held_back_file_is_reached_by_its_whole_name_and_a_key_by_no_address() {
     let app = open_app();
     let page = b"<h1>Hi</h1><script src=\"/app.js\"></script><p>Copy server.key next to the app, and keep data.db.bak.</p><a href=\"/public-key.pem?v=1\">our public key</a>";
-    let script = b"const name = 'record.metadata.db'; // the privatekey.pem stays home; see tsconfig.json and app.config.json\nfetch('/sample.db');\nconst note = 'id.pem is ours';";
+    let script = b"const name = 'record.metadata.db'; // the privatekey.pem stays home; see tsconfig.json and app.config.json\nfetch('/sample.db');\nfetch('/id.pem');";
     let files: [(&str, &[u8]); 10] = [
-        ("index.html", page), ("app.js", script), ("sample.db", b"SQLite format 3\0"), ("public-key.pem", b"-----BEGIN PUBLIC"),
-        ("data.db", b"SQLite format 3\0"), ("key.pem", b"-----BEGIN PRIVATE"), ("server.key", b"-----BEGIN PRIVATE"), ("config.json", b"{\"password\":\"x\"}"), ("id.pem", b"-----BEGIN PRIVATE"), ("tsconfig.json", b"{}"),
+        ("index.html", page), ("app.js", script), ("sample.db", b"SQLite format 3\0"), ("data.db", b"SQLite format 3\0"), ("public-key.pem", b"-----BEGIN PUBLIC"),
+        ("key.pem", b"-----BEGIN PRIVATE"), ("server.key", b"-----BEGIN PRIVATE"), ("config.json", b"{\"password\":\"x\"}"), ("id.pem", b"-----BEGIN PRIVATE"), ("tsconfig.json", b"{}"),
     ];
     let out = ok(&app, &builder(), "wrap_project", wrap_args(&zip_of(&files)));
     publish_all(&app);
-    for (path, _) in &files[..4] {
+    let why = |p: &str| out["unreached"].as_array().unwrap().iter().find(|u| u["path"] == p).map(|u| u["why"].as_str().unwrap().to_string());
+    assert!(why("public-key.pem").is_some_and(|w| w.contains("密钥")), "a key a page links is held back, and the report says why: {out}");
+    for (path, _) in &files[..3] {
         assert_eq!(get_with(&app, &format!("/{path}"), None).await.0, StatusCode::OK, "{path} is what a page asks for: {out}");
     }
-    for (path, _) in &files[4..] {
+    for (path, _) in &files[3..] {
         assert_eq!(get_with(&app, &format!("/{path}"), None).await.0, StatusCode::NOT_FOUND, "{path} is held back: {out}");
     }
 }
