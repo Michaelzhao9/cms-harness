@@ -434,7 +434,7 @@ pub fn resolve(doc: &Value, path: &str, src: &str, tags: &[Tag]) -> HashMap<usiz
 /// change that the hand edits are, and the edits that are live), an element whose edits wait to be published is
 /// marked as that change (`data-hc-change`), like any other change the preview shows.
 pub fn annotate(path: &str, src: &str, doc: &Value, preview: bool, mark: Option<(usize, &Value)>) -> String {
-    if !markup(path) {
+    if !path.ends_with(".html") {
         return src.to_string();
     }
     // A live render of a file nobody edited by hand (nearly every one): nothing to mark, so nothing to scan.
@@ -972,7 +972,7 @@ pub enum Spot {
 /// a page shows and its files write once, as text, is that text wherever the script puts it.
 pub fn texts(path: &str, src: &str) -> Vec<(usize, usize, Spot)> {
     let mut out = vec![];
-    if !path.ends_with(".html") {
+    if !markup(path) {
         script_texts(src, 0, &mut out);
         return out;
     }
