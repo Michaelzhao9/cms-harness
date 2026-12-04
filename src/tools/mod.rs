@@ -631,6 +631,9 @@ fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, na
             let looked = (|| {
                 // As it will be once the drafted migrations are done: a copy that goes when this call ends.
                 let mut copy = if a.drafted == Some(true) { Some(crate::appdata::draft(&sys.home, &sys.name, conn)?) } else { None };
+                if let Some(c) = copy.as_mut() {
+                    c.conn().stop_at(Some(until));
+                }
                 // What is looked at, said: migrations wait for a publish, and the live data has not had them.
                 let waiting = crate::appdata::waiting(&mut *live, conn).unwrap_or_default();
                 let drafted = copy.is_some();

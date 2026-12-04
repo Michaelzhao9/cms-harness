@@ -372,6 +372,41 @@ async fn a_trial_writes_nothing_live() {
     }
 }
 
+/// A server gone silent at the end of a trial, or at the commit of a publish's migrations, holds neither (nor the
+/// system's writer) until its connection dies: the trial ends at its five seconds, and the publish at its ten, the
+/// builder told its outcome is not known. MySQL changes tables outside a transaction: it has no such commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_silent_at_a_trial_s_end_or_a_publish_s_commit_holds_neither_without_end() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let b = builder();
+        ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/trial.js", "content": "export default () => { sql.run(\"INSERT INTO notes(text) VALUES ('tried')\"); return {} }", "note": "t" }));
+        ok(&app, &b, "write_site_file", json!({ "path": "_server/migrations/003-more.sql", "content": "CREATE TABLE more(x INTEGER);", "note": "t" }));
+        let proxy = Proxy::before(&kind.url);
+        std::env::set_var("HC_SYSTEM_DB_SITE", proxy.url(&kind.url));
+        // Hang guards only: without the limits these wait for the connection to die, hours on.
+        let within = |f: Box<dyn FnOnce() -> String + Send>| {
+            let (said, heard) = std::sync::mpsc::channel();
+            std::thread::spawn(move || drop(said.send(f())));
+            heard.recv_timeout(Duration::from_secs(60)).expect("not waited for without end")
+        };
+        proxy.set(Cut::Hold(b"RELEASE SAVEPOINT"));
+        let (a, bb) = (app.clone(), b.clone());
+        let tried = within(Box::new(move || ok(&a, &bb, "run_function", json!({ "path": "/_server/_fn/trial" })).to_string()));
+        assert!(tried.contains("error") || tried.contains("500"), "{}: {tried}", kind.name);
+        if kind.name == "Postgres" {
+            let proxy = Proxy::before(&kind.url);
+            std::env::set_var("HC_SYSTEM_DB_SITE", proxy.url(&kind.url));
+            proxy.set(Cut::Hold(b"COMMIT"));
+            let (a, bb) = (app.clone(), b.clone());
+            let said = within(Box::new(move || err(&a, &bb, "publish", json!({ "note": "t" }))));
+            assert!(said.contains("不知道"), "{said}");
+        }
+        std::env::set_var("HC_SYSTEM_DB_SITE", &kind.url);
+    }
+}
+
 #[tokio::test]
 async fn a_migration_that_fails_at_publish_is_said_and_undone_where_the_database_can_undo_it() {
     for kind in kinds() {

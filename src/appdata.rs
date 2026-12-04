@@ -223,7 +223,7 @@ pub fn draft(home: &Path, name: &str, conn: &Connection) -> Result<Draft, String
         None => {
             let mut app = connect(home, name)?;
             // Changes of a table wait for the live runs' locks on it: not for ever.
-            app.stop_at(Some(std::time::Instant::now() + std::time::Duration::from_secs(10)));
+            app.stop_at(Some(std::time::Instant::now() + AROUND));
             (app, None)
         }
     };
@@ -249,6 +249,11 @@ pub fn draft(home: &Path, name: &str, conn: &Connection) -> Result<Draft, String
     app.stop_at(None);
     Ok(guard)
 }
+
+/// How long the statements around migrations may wait on a database on a server (the look at what is pending, the
+/// wait for the write lock, the commit of a publish), and migrations only tried (`foresee`): a server gone silent
+/// then would hold the publish, and the system's writer with it, until its connection died.
+const AROUND: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The migrations in the drafts that the system's own data (`app`) has not had done on it yet, by name: what a
 /// publish will do, and what `draft` does on its copy.
@@ -1084,7 +1089,14 @@ impl Staged {
             }
             return Ok(did);
         }
-        self.app.commit().map_err(|e| format!("系统自己的数据没能按迁移改好，什么都没有上线：{}", e.said))?;
+        // A server's answer, not waited for without end; a SQLite file's commit is its own disk's to finish.
+        if self.app.kind() != "SQLite" {
+            self.app.stop_at(Some(std::time::Instant::now() + AROUND));
+        }
+        self.app.commit().map_err(|e| match e.ends {
+            Ends::Unknown => format!("提交迁移时没有等到系统自己的数据库回答，表有没有改好现在不知道，这次发布的其余部分都没有上线：先看一下那个数据库里的表，再发布一次（已经做成的迁移不会重做）。{}", e.said),
+            _ => format!("系统自己的数据没能按迁移改好，什么都没有上线：{}", e.said),
+        })?;
         if let Some(before) = self.before.take() {
             std::thread::spawn(move || before.save());
         }
@@ -1094,6 +1106,7 @@ impl Staged {
 
 impl Drop for Staged {
     fn drop(&mut self) {
+        self.app.stop_at(Some(std::time::Instant::now() + crate::owndb::SETTLE));
         self.app.rollback();
     }
 }
@@ -1117,6 +1130,7 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
         }
         _ => connect(home, name)?,
     };
+    app.stop_at(Some(std::time::Instant::now() + AROUND));
     let mut changed = vec![];
     let pending = match pending(&mut *app, all, false, &mut changed) {
         Ok(p) => p,
@@ -1137,6 +1151,8 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
     // when it is kept, and says what each did then.
     if !app.transactional_ddl() {
         let did = pending.iter().map(|(n, _)| Change { name: n.clone(), did: vec![format!("{} 改表不能先试再撤回：发布时才做，做之前看不出它会改掉什么", app.kind())], lost: vec![] }).collect();
+        // Applied at `keep`, however long they take.
+        app.stop_at(None);
         return Ok(Some(Staged { app, did, later: pending, before: None }));
     }
     // A release to be kept copies the data as it was aside: one with no room for the copy is stopped first.
@@ -1157,6 +1173,9 @@ pub fn stage(conn: &Connection, home: &Path, name: &str, mode: crate::site::Mode
         None => None,
     };
     let mut staged = Staged { app, did: vec![], later: vec![], before };
+    // At a publish the migrations take what they take; only tried (`foresee`), they hold the live tables no longer
+    // than the wait around them.
+    staged.app.stop_at((mode == crate::site::Mode::Preview).then(|| std::time::Instant::now() + AROUND));
     match apply(&mut *staged.app, &pending) {
         Ok(did) => staged.did = did,
         Err(e) => {
@@ -1582,7 +1601,10 @@ impl<'a> Own<'a> {
             let mut done = Ok(false);
             if std::mem::take(&mut self.began) {
                 let app = d.conn();
+                // On a server the live database: not waited for without end.
+                app.stop_at(Some(std::time::Instant::now() + crate::owndb::SETTLE));
                 let ended = if keep { app.batch("RELEASE SAVEPOINT hc_run") } else { app.batch("ROLLBACK TO SAVEPOINT hc_run").and_then(|()| app.batch("RELEASE SAVEPOINT hc_run")) };
+                app.stop_at(None);
                 done = ended.map(|()| false).map_err(|e| NotKept::Refused(e.said));
             }
             // A server's draft is the live database: its locks are not held on into the next run of a chain.
