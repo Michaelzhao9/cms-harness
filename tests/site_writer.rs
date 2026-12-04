@@ -726,6 +726,9 @@ async fn a_bundle_comes_in_in_parts_as_a_wrap_does() {
     let id = said(&b)["id"].as_str().unwrap().to_string();
     let (s, _, _) = call(&app, Request::put(format!("/api/v1/uploads/{id}?at=0")).header(header::AUTHORIZATION, &auth), zip.clone()).await;
     assert_eq!(s, StatusCode::OK);
+    // A body besides the id is refused, as the tool refuses both; the upload waits for the call that names it alone.
+    let (s, _, b) = call(&app, Request::post(format!("/api/v1/site/bundle?upload={id}&note=x")).header(header::AUTHORIZATION, &auth), zip.clone()).await;
+    assert!(s == StatusCode::BAD_REQUEST && String::from_utf8_lossy(&b).contains("只给一个"), "{s} {}", String::from_utf8_lossy(&b));
     let (s, _, b) = call(&app, Request::post(format!("/api/v1/site/bundle?upload={id}&note=x")).header(header::AUTHORIZATION, &auth), vec![]).await;
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
     assert_eq!(said(&b)["result"]["files"], 2);

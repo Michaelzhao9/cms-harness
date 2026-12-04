@@ -917,11 +917,14 @@ async fn site_bundle(State(app): State<Shared>, Query(p): Params, headers: Heade
         Ok(a) => a,
         Err(r) => return *r,
     };
-    let body = match read_body(body, crate::site::MAX_BUNDLE_BYTES).await {
+    let param = |k: &str| p.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
+    // A zip sent in parts is named by its id alone: a body besides it is refused unread, as the tool refuses both.
+    let limit = if param("upload").is_empty() { crate::site::MAX_BUNDLE_BYTES } else { 0 };
+    let body = match read_body(body, limit).await {
         Ok(b) => b,
+        Err(_) if limit == 0 => return error_response(StatusCode::BAD_REQUEST, "给 zip_base64（zip 的 base64），或者 upload（分段传完的压缩包的 id），只给一个。".into()),
         Err(r) => return *r,
     };
-    let param = |k: &str| p.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
     let replace = matches!(param("replace").as_str(), "1" | "true");
     let hand = matches!(param("replace_hand_edits").as_str(), "1" | "true");
     let system = Some(param("system")).filter(|s| !s.is_empty());
