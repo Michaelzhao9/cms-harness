@@ -143,7 +143,7 @@ impl System {
             // waits for a system that is busy when it is not the one it is for.
             None => match self.read_now() {
                 Some(conn) => self.routes(&conn),
-                None => self.routes_seen().0,
+                None => self.live_routes.last_or(self.cache.writes(), || None).unwrap_or_default(),
             },
         }
     }

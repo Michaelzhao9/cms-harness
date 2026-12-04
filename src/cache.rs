@@ -155,7 +155,7 @@ impl<T: Clone> Recent<T> {
     /// The value as `get` has it, for whoever must go on rather than wait for a database that is busy (where a
     /// request goes is decided from every system's, not only the one it is for). `read` starts only a read that need
     /// not wait (`System::read_now`); when it cannot (`None`) the value is the last one read, however old, and it is
-    /// read again next time. Nothing before the first read.
+    /// read again once that is no longer fresh. Nothing before the first read.
     pub fn last_or(&self, writes: u64, read: impl FnOnce() -> Option<T>) -> Option<T> {
         self.read_or(writes, read, true).map(|(v, _)| v)
     }
@@ -176,7 +176,13 @@ impl<T: Clone> Recent<T> {
         }
         let at = Instant::now();
         let Some(v) = read() else {
-            return last.as_ref().filter(|_| last_if_not).map(|(_, _, v)| (v.clone(), false));
+            if !last_if_not {
+                return None;
+            }
+            // Fresh again for as long as a read is: tried once more after that, not on every request meanwhile.
+            let (stamp, seen, v) = last.as_mut()?;
+            (*stamp, *seen) = (at, writes);
+            return Some((v.clone(), false));
         };
         *last = Some((at, writes, v.clone()));
         Some((v, true))
