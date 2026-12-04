@@ -116,6 +116,15 @@ fn values_that_share_megabytes_of_their_start_are_compared_in_time() {
     assert!(wrapped["recognized"]["error"].is_null(), "{}", wrapped["recognized"]);
 }
 
+/// Three pages whose titles are two megabytes of nothing but marks between words (`- - - …`): the site's name in
+/// them is looked for in the last words of each.
+#[test]
+fn titles_of_megabytes_are_read_in_time() {
+    let files = (1..=3).map(|i| (format!("marks-{i}.html"), page(&format!("{i}{}", "- ".repeat(1_000_000)), &format!("<h1>Marks {i}</h1>")))).collect();
+    let (wrapped, _) = wrap_and_read("titles of megabytes", Duration::from_secs(300), Duration::from_secs(10), files);
+    assert!(wrapped["recognized"]["error"].is_null(), "{}", wrapped["recognized"]);
+}
+
 /// Three pages with three thousand texts each that differ from page to page: three thousand candidate fields.
 #[test]
 fn thousands_of_varying_texts_on_a_page_are_compared_in_time() {

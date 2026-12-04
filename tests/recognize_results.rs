@@ -380,3 +380,139 @@ fn each_listed_picture_says_the_hash_and_size_of_its_bytes() {
     let w2 = picture(&seen, "img/w2.jpg");
     assert_eq!((w2["sha256"].as_str(), w2["size"].as_u64()), (Some(hash.as_str()), Some(3000)), "{w2}");
 }
+
+/// A page of a made-up site in two languages, Chinese at the root and English under `en/`: its navigation and
+/// footer in `lang`, `title` as written.
+fn two_page(lang: &str, title: &str, body: &str) -> String {
+    let (home, things, about, contact, site) = if lang == "en" { ("Home", "Things", "About us", "Contact", "Fieldstone Pottery") } else { ("首页", "器物", "关于我们", "联系我们", "田石陶坊") };
+    format!(
+        "<!DOCTYPE html><html lang=\"{lang}\"><head><title>{title}</title></head><body><header><ul class=\"nav\"><li><a href=\"index.html\">{home}</a></li><li><a href=\"things.html\">{things}</a></li><li><a href=\"about.html\">{about}</a></li><li><a href=\"contact.html\">{contact}</a></li></ul></header><main>{body}</main><footer><p>{site}</p></footer></body></html>"
+    )
+}
+
+/// The two-language site: a home page, 8 things and their list (in the navigation), 12 posts at addresses of no
+/// common word and the 3 pages that list them (not in the navigation, each headed "Journal"), an about page and a
+/// contact page with a form; every title but the home page's ends with the site's name.
+fn two_languages() -> Vec<(String, String)> {
+    let mut out = vec![];
+    for lang in ["zh", "en"] {
+        let en = lang == "en";
+        let (dir, up, site) = if en { ("en/", "../", "Fieldstone Pottery") } else { ("", "", "田石陶坊") };
+        let t = |s: &str| format!("{s} - {site}");
+        let (thing, things, journal, about, contact) = if en { ("Thing", "Things", "Journal", "About us", "Contact") } else { ("器物", "器物", "手记", "关于我们", "联系我们") };
+        out.push((format!("{dir}index.html"), two_page(lang, site, "<section class=\"hello\"><p>Welcome</p></section>")));
+        let cards: String = (1..=8).map(|i| format!("<li><a href=\"thing-{i}.html\">{thing} {i}</a></li>")).collect();
+        out.push((format!("{dir}things.html"), two_page(lang, &t(things), &format!("<h1 class=\"title\">{things}</h1><ul class=\"cards\">{cards}</ul>"))));
+        for i in 1..=8 {
+            let body = format!("<div class=\"thing\"><img class=\"cover\" src=\"{up}img/t{i}.png\"><p class=\"price\">{}</p><div class=\"about\"><p>{thing} {i} is thrown by hand.</p></div></div>", 40 + i);
+            out.push((format!("{dir}thing-{i}.html"), two_page(lang, &t(&format!("{thing} {i}")), &body)));
+        }
+        let slugs = ["spring-firing", "glaze-notes", "wood-ash", "new-kiln", "clay-trip", "open-day", "summer-sale", "slip-work", "tea-bowls", "kiln-repair", "first-snow", "year-end"];
+        for (k, slug) in slugs.iter().enumerate() {
+            let body = format!("<article class=\"post\"><h2 class=\"ph\">Post {k}</h2><p class=\"when\">2024-0{}-1{}</p><div class=\"words\"><p>Post {k} tells of {slug}.</p></div></article>", k % 9 + 1, k % 9);
+            out.push((format!("{dir}{slug}.html"), two_page(lang, &t(&format!("Post {k}")), &body)));
+        }
+        for n in 0..3 {
+            let items: String = slugs[n * 4..n * 4 + 4].iter().map(|s| format!("<li><a href=\"{s}.html\">{s}</a></li>")).collect();
+            out.push((format!("{dir}journal-{}.html", n + 1), two_page(lang, &t(journal), &format!("<h1 class=\"title\">{journal}</h1><ul class=\"posts\">{items}</ul>"))));
+        }
+        out.push((format!("{dir}about.html"), two_page(lang, &t(about), &format!("<h1 class=\"title\">{about}</h1><div class=\"content\"><p>We make pots.</p><p>Since 1990.</p></div>"))));
+        let form = "<form class=\"ask\" action=\"/ask.php\" method=\"post\"><p><label>Name</label><input name=\"n\"></p><textarea name=\"m\"></textarea><button>Send</button></form>";
+        out.push((format!("{dir}contact.html"), two_page(lang, &t(contact), &format!("<h1 class=\"title\">{contact}</h1><div class=\"content\"><p>Write to us.</p></div>{form}"))));
+    }
+    out.extend((1..=8).map(|i| (format!("img/t{i}.png"), String::new())));
+    out
+}
+
+/// A list is named in its pages' own language, by the site's words: its navigation link, else the heading of the
+/// pages that list it; the pages of their own the navigation links to (about, contact) are one list, named for
+/// what they are; and a title is shown without the site's name that most titles end with.
+#[test]
+fn lists_are_named_in_the_sites_language_and_titles_lose_the_sites_name() {
+    let app = app();
+    wrap_into(&app, "", &two_languages());
+    let seen = read(&app, "");
+    let names = |lang: &str| -> Vec<String> {
+        let mut n: Vec<String> = seen["lists"].as_array().unwrap().iter().filter(|l| l["lang"] == lang).map(|l| l["name"].as_str().unwrap().to_string()).collect();
+        n.sort();
+        n
+    };
+    assert_eq!(names("en"), ["Journal", "Pages", "Things"], "{seen:#}");
+    assert_eq!(names("zh"), ["器物", "手记", "页面"], "{seen:#}");
+    let of = |lang: &str, name: &str| seen["lists"].as_array().unwrap().iter().find(|l| l["lang"] == lang && l["name"] == name).unwrap_or_else(|| panic!("no {lang} {name}: {seen:#}")).clone();
+    let pages = of("en", "Pages");
+    let rows: Vec<&str> = pages["rows"].as_array().unwrap().iter().map(|r| r["page"].as_str().unwrap()).collect();
+    assert_eq!(rows, ["en/about.html", "en/contact.html"], "{pages:#}");
+    let title_of = |list: &Value, page: &str| -> Value {
+        let id = list["fields"].as_array().unwrap().iter().find(|f| f["role"] == "title").unwrap_or_else(|| panic!("no title: {list:#}"))["id"].as_str().unwrap().to_string();
+        list["rows"].as_array().unwrap().iter().find(|r| r["page"] == page).unwrap_or_else(|| panic!("no {page}: {list:#}"))["values"][&id].clone()
+    };
+    assert_eq!(title_of(&pages, "en/about.html"), "About us");
+    assert_eq!(title_of(&of("en", "Things"), "en/thing-3.html"), "Thing 3", "the site's name is taken off");
+    assert_eq!(title_of(&of("zh", "器物"), "thing-3.html"), "器物 3");
+    assert_eq!(of("zh", "页面")["pages"], 2);
+}
+
+/// An English shop of teapots, about and contact pages, every title ending with `end`; each teapot's title also
+/// says its section (` - Teapots`).
+fn teapots(end: &str) -> Vec<(String, String)> {
+    let page = |title: &str, body: &str| format!("<!DOCTYPE html><html lang=\"en\"><head><title>{title}</title></head><body><nav><a href=\"index.html\">Home</a><a href=\"teapots.html\">Teapots</a><a href=\"about.html\">About</a><a href=\"contact.html\">Contact</a></nav><main>{body}</main></body></html>");
+    let mut out = vec![("index.html".to_string(), page(&format!("Home{end}"), "<h2>Welcome</h2>"))];
+    let list: String = (1..=9).map(|i| format!("<a href=\"teapot-{i}.html\">Teapot {i}</a>")).collect();
+    out.push(("teapots.html".into(), page(&format!("Teapots{end}"), &list)));
+    for i in 1..=9 {
+        out.push((format!("teapot-{i}.html"), page(&format!("Kyusu {i} - Teapots{end}"), &format!("<div class=\"spec\"><p class=\"price\">{}</p><p class=\"about\">Thrown on the wheel, number {i}.</p></div>", 20 + i))));
+    }
+    out.push(("about.html".into(), page(&format!("About us{end}"), "<h1 class=\"title\">About us</h1><div class=\"content\"><p>We make teapots.</p></div>")));
+    out.push(("contact.html".into(), page(&format!("Contact{end}"), "<h1 class=\"title\">Contact</h1><div class=\"content\"><p>Write to us.</p></div>")));
+    out
+}
+
+/// The site's name is the end the titles of every kind of page share: the words of a section that most titles end
+/// with stay, and so do the words one list's titles end with on a site that names itself nowhere.
+#[test]
+fn the_sites_name_is_the_end_every_kind_of_page_shares() {
+    for (end, kyusu) in [(" - Clay Hall", "Kyusu 3 - Teapots"), ("", "Kyusu 3 - Teapots")] {
+        let app = app();
+        wrap_into(&app, "", &teapots(end));
+        let seen = read(&app, "");
+        let title_of = |name: &str, page: &str| -> Value {
+            let list = list(&seen, name);
+            let id = list["fields"].as_array().unwrap().iter().find(|f| f["role"] == "title").unwrap_or_else(|| panic!("no title: {list:#}"))["id"].as_str().unwrap().to_string();
+            list["rows"].as_array().unwrap().iter().find(|r| r["page"] == page).unwrap_or_else(|| panic!("no {page}: {list:#}"))["values"][&id].clone()
+        };
+        assert_eq!(title_of("Teapots", "teapot-3.html"), kyusu, "ending {end:?}");
+        assert_eq!(title_of("Pages", "about.html"), "About us", "ending {end:?}");
+    }
+}
+
+/// A person moves pages a list holds wrongly into a list of their own (`made`): it is there under the id they gave,
+/// with the pages they put in it and its fields, and stays when the site is recognized again. A list they made
+/// whose pages are all gone is kept and shown.
+#[test]
+fn a_person_can_move_pages_out_into_a_list_of_their_own() {
+    let app = app();
+    wrap_into(&app, "", &shop(&|p: &str| p.to_string(), "img"));
+    let products_id = list(&read(&app, ""), "Products")["id"].as_str().unwrap().to_string();
+    let mut l = lens(&app);
+    // An id that comes before every id the recognizer gives: a list a person made never takes a page by likeness.
+    l["corrections"]["families"]["0gifts"] = json!({ "name": "Gifts", "made": true });
+    l["corrections"]["families"]["nothing"] = json!({ "name": "Nothing", "made": true });
+    for p in ["item-1.html", "item-2.html", "item-3.html"] {
+        l["corrections"]["pages"][p] = json!("0gifts");
+    }
+    put_lens(&app, &l);
+    for _ in 0..2 {
+        recognize::run(&app.conn(), &builder(), "", "再认一次").unwrap();
+        let seen = read(&app, "");
+        let gifts = list(&seen, "Gifts");
+        assert_eq!(gifts["id"], "0gifts", "{gifts:#}");
+        let rows: Vec<&str> = gifts["rows"].as_array().unwrap().iter().map(|r| r["page"].as_str().unwrap()).collect();
+        assert_eq!(rows, ["item-1.html", "item-2.html", "item-3.html"]);
+        assert!(gifts["fields"].as_array().unwrap().iter().any(|f| f["kind"] == "number"), "its fields are found: {gifts:#}");
+        let products = list(&seen, "Products");
+        assert_eq!((products["id"].as_str().unwrap(), products["pages"].as_u64().unwrap()), (products_id.as_str(), 9));
+        assert!(seen["orphaned"].as_array().unwrap().iter().any(|o| o["family"] == "nothing" && o["name"] == "Nothing"), "{}", seen["orphaned"]);
+        assert!(!seen["orphaned"].as_array().unwrap().iter().any(|o| o["family"] == "0gifts"), "{}", seen["orphaned"]);
+    }
+}

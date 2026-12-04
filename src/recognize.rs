@@ -18,9 +18,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// Where the lens is kept: among the system's own back-end files, drafted like them.
 pub const LENS: &str = "_server/lens.json";
 /// Pages whose own parts (their skeleton less their language's frame, `frame_of`) share this much (Jaccard over
-/// element paths) are one family: so how large a frame two page types share decides nothing. On the generated
-/// exports (small, large, huge) every page stays in its family from 0.4 to 0.8, and their news pages, whose own
-/// parts are nine tenths of a product page's, are told from the products below 0.36.
+/// element paths) are one family: so how large a frame two page types share decides nothing. Swept on the generated
+/// exports (small, large, huge) with the same rule written apart: from 0.4 to 0.8 the families are those the whole
+/// skeleton gave, but for the about, thanks and 404 pages, which part; at 0.36 and below the news pages join the
+/// products (9 of a news page's 10 own parts are a product page's, 25 in all).
 const SAME: f64 = 0.5;
 /// A family has at least this many pages: fewer is a page of its own.
 const MIN_PAGES: usize = 3;
@@ -56,6 +57,11 @@ const MAX_WORDS: usize = 100_000;
 const WORD_CHARS: usize = 80;
 /// A family keeps this many of its pages in the lens, which its id follows from one recognizing to the next.
 const SAMPLE_PAGES: usize = 5;
+/// The titles of a language's pages read for the site's name they end with (`title_suffix`): about this many, spread
+/// over its pages (`Titles`)…
+const TITLES: usize = 1000;
+/// …each by its last this many characters, where a site's name is.
+const TITLE_CHARS: usize = 100;
 
 const VOID: [&str; 15] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr", "keygen"];
 /// Raw text up to the closing tag: never markup.
@@ -1063,7 +1069,17 @@ fn address_of(members: &[&str]) -> String {
     for s in &shapes {
         *counts.entry(s).or_default() += 1;
     }
-    counts.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0))).map(|(s, _)| s.to_string()).unwrap_or_default()
+    let most = counts.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)));
+    match most {
+        // One page's address does not stand for many pages that share no address: their pattern, else their folder.
+        Some((s, n)) if n * 2 >= shapes.len() => s.to_string(),
+        _ if alike && !split.is_empty() => (0..split[0].len()).map(|i| if split.iter().all(|t| t[i] == split[0][i]) { split[0][i].as_str() } else { "*" }).collect(),
+        _ => {
+            let dir = members.iter().map(|m| parent_of(m)).reduce(|a, b| if a == b { a } else { "" }).unwrap_or_default();
+            let ext = members.iter().map(|m| m.rsplit_once('.').map_or("", |(_, e)| e)).reduce(|a, b| if a == b { a } else { "" }).unwrap_or_default();
+            format!("{}*{}", if dir.is_empty() { String::new() } else { format!("{dir}/") }, if ext.is_empty() { String::new() } else { format!(".{ext}") })
+        }
+    }
 }
 
 /// Paths in the order a person counts: `item-2` before `item-10`.
@@ -1103,6 +1119,9 @@ struct Family {
     core: Vec<u64>,
     members: Vec<usize>,
     lang: String,
+    /// The pages of their own a language's navigation links to (`nav_pages`), named by their pages, not their
+    /// skeleton.
+    nav: bool,
 }
 
 /// Which parts of a skeleton to look its family up by. Two skeletons that share `SAME` of all their parts share
@@ -1177,7 +1196,7 @@ fn group(sigs: &[&[u64]], idx: &[usize], lang: &str, rare: &Rare, stop: &dyn Fn(
             Some(k) => fams[k].members.extend(members),
             None => {
                 index.put(rare, sig, fams.len());
-                fams.push(Family { core: sig.to_vec(), members, lang: lang.to_string() });
+                fams.push(Family { core: sig.to_vec(), members, lang: lang.to_string(), nav: false });
             }
         }
     }
@@ -1273,6 +1292,7 @@ fn work(input: &Input, stop: &dyn Fn() -> bool) -> Option<(Value, Value)> {
     let mut forms = Forms::default();
     let mut words: HashSet<String> = HashSet::new();
     let mut homes: HashMap<String, Home> = HashMap::new();
+    let mut titles: HashMap<String, Titles> = HashMap::new();
     let mut facts: Vec<Facts> = Vec::with_capacity(pages.len());
     for (i, (path, src)) in pages.iter().enumerate() {
         if stop() {
@@ -1290,12 +1310,15 @@ fn work(input: &Input, stop: &dyn Fn() -> bool) -> Option<(Value, Value)> {
         pictures_on(&mut named, &files, path, src, &t);
         forms.add(&files, path, src, &t);
         link_words(&mut words, &files, path, src, &t);
+        if let Some(k) = t.els.iter().position(|e| e.name == "title") {
+            titles.entry(lang.clone()).or_default().add(i, || decode(&text_of(src, &t, k)));
+        }
         facts.push(Facts { sig: signature(&t), lang, links });
     }
     for (path, text) in &input.css {
         css_pictures(&mut named, &files, path, text);
     }
-    let (lens, mut summary) = found(&input.end, &pages, facts, homes, &input.lens, &files, &words, stop)?;
+    let (lens, mut summary) = found(&input.end, &pages, facts, homes, titles, &input.lens, &files, &words, stop)?;
     let used = named.values().filter(|(p, c)| !p.is_empty() || !c.is_empty()).count();
     summary["pictures"] = json!({ "files": named.len(), "used": used, "unused": named.len().saturating_sub(used) });
     summary["forms"] = forms.json();
@@ -1311,10 +1334,144 @@ fn sample_pages(members: &[&str]) -> Vec<String> {
     (0..take).map(|k| sorted[k * sorted.len() / take].to_string()).collect()
 }
 
+/// A language's page titles, `TITLES` to twice as many, spread over its pages in path order: every page's, then
+/// every other one's once there are twice as many, and so on. Each by its last `TITLE_CHARS` characters, with the
+/// number of its page.
+#[derive(Default)]
+struct Titles {
+    every: usize,
+    pages: usize,
+    kept: Vec<(usize, String)>,
+}
+
+impl Titles {
+    fn add(&mut self, page: usize, title: impl FnOnce() -> String) {
+        self.every = self.every.max(1);
+        if self.pages.is_multiple_of(self.every) {
+            let t = title();
+            let from = t.char_indices().rev().nth(TITLE_CHARS - 1).map_or(0, |(i, _)| i);
+            self.kept.push((page, t[from..].to_string()));
+            if self.kept.len() >= 2 * TITLES {
+                let mut k = 0;
+                self.kept.retain(|_| {
+                    k += 1;
+                    k % 2 == 1
+                });
+                self.every *= 2;
+            }
+        }
+        self.pages += 1;
+    }
+}
+
+/// The words most of a language's page titles end with (` - Weiting Kiln`). Of the ends that start at a character
+/// that is not a letter or a digit, hold a word, end more than half of `titles` and end titles of pages of two kinds
+/// at least (`kind`: a family, or a page of its own): one set off by a mark (its first character but spaces is not a
+/// letter or a digit) before one that is not, then the one most titles end with, then the longest. So the words one
+/// kind of page ends its titles with (` Teapot`, ` - Teapots - Clay Hall`) are never taken for the site's name, nor
+/// is the last word of a name the home page's title lacks (` Kiln`). `None` when fewer than `MIN_PAGES` titles, or
+/// no end is shared so.
+fn title_suffix(titles: &[(usize, String)], kind: &dyn Fn(usize) -> usize) -> Option<String> {
+    if titles.len() < MIN_PAGES {
+        return None;
+    }
+    // Each end: how many titles end with it, and the kind of page they are of (`usize::MAX` for two kinds or more).
+    let mut count: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (page, t) in titles {
+        let k = kind(*page);
+        for (i, _) in t.char_indices().skip(1).filter(|(_, c)| !c.is_alphanumeric()) {
+            let c = count.entry(&t[i..]).or_insert((0, k));
+            c.0 += 1;
+            if c.1 != k {
+                c.1 = usize::MAX;
+            }
+        }
+    }
+    count
+        .into_iter()
+        .filter(|(e, (n, k))| n * 2 > titles.len() && *k == usize::MAX && e.chars().any(char::is_alphanumeric))
+        .max_by_key(|(e, (n, _))| (e.trim_start().starts_with(|c: char| !c.is_alphanumeric()), *n, e.len(), std::cmp::Reverse(*e)))
+        .map(|(e, _)| e.to_string())
+}
+
+/// `title` without the site's name it ends with (`title_suffix`); as it is when that would leave nothing.
+fn without_suffix<'a>(title: &'a str, suffix: &str) -> &'a str {
+    title.strip_suffix(suffix).map(str::trim_end).filter(|t| !t.is_empty()).unwrap_or(title)
+}
+
+/// Where a page's `<title>` is, as a place.
+const HEAD_TITLE: &str = "/html[1]/head[1]/title[";
+
+/// What a list of pages is called in language `lang` when nothing on the site names it; a page that says no
+/// language is Chinese when most of its language's titles (`titles`) are.
+fn pages_word(lang: &str, titles: &[(usize, String)]) -> &'static str {
+    let han = |t: &str| t.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+    if lang == "zh" || (lang.is_empty() && titles.iter().filter(|(_, t)| han(t)).count() * 2 > titles.len()) { "页面" } else { "Pages" }
+}
+
+/// A language's pages of their own (in no family of `MIN_PAGES`) that its top navigation links to, made one family
+/// (`nav`) when there are two or more: About, Contact, the pages whose words the owner writes. Not its home page,
+/// nor a page that links to several pages of families by links that are not on most of its language's pages, as
+/// the navigation is (a list page).
+fn nav_pages(fams: &mut Vec<Family>, facts: &[Facts], langs: &[String], homes: &HashMap<String, Home>, at: &HashMap<&str, usize>, sigs: &[&[u64]]) {
+    let fam_of: HashMap<usize, usize> = fams.iter().enumerate().flat_map(|(k, f)| f.members.iter().map(move |m| (*m, k))).collect();
+    let mut made = vec![];
+    let mut into = vec![0usize; facts.len()];
+    for q in facts.iter().flat_map(|f| &f.links) {
+        into[*q] += 1;
+    }
+    let mut of_lang: HashMap<&str, usize> = HashMap::new();
+    for l in langs {
+        *of_lang.entry(l).or_default() += 1;
+    }
+    {
+        let big = |p: &usize| fam_of.get(p).is_some_and(|k| fams[*k].members.len() >= MIN_PAGES);
+        let mut by_lang: Vec<(&String, &Home)> = homes.iter().collect();
+        by_lang.sort_by(|a, b| a.0.cmp(b.0));
+        for (lang, (_, home, nav)) in by_lang {
+            let lists = |p: &usize| facts[*p].links.iter().filter(|q| big(q) && into[**q] * 2 < of_lang[lang.as_str()]).count() >= 3;
+            let mut own: Vec<usize> = nav.iter().filter_map(|(h, _)| at.get(h.as_str()).copied()).filter(|p| p != home && &langs[*p] == lang && !big(p) && !lists(p)).collect();
+            own.sort_unstable();
+            own.dedup();
+            if own.len() >= 2 {
+                let mut core = sigs[own[0]].to_vec();
+                for p in &own[1..] {
+                    core.retain(|h| sigs[*p].binary_search(h).is_ok());
+                }
+                made.push(Family { core, members: own, lang: lang.clone(), nav: true });
+            }
+        }
+    }
+    for p in made.iter().flat_map(|f| &f.members) {
+        if let Some(k) = fam_of.get(p) {
+            fams[*k].members.retain(|m| m != p);
+        }
+    }
+    fams.retain(|f| !f.members.is_empty());
+    fams.extend(made);
+}
+
+/// What the pages of family `f`, a family that lists another, are headed by when the first of them all say the
+/// same: their first `<h1>`, else their title without the site's name (`suffix`).
+fn heading_of(f: &Family, pages: &[&Page], suffix: Option<&str>) -> Option<String> {
+    let mut said: Option<String> = None;
+    for m in f.members.iter().take(SAMPLE_PAGES) {
+        let src = &pages[*m].1;
+        let t = parse(src);
+        let h = t.els.iter().position(|e| e.name == "h1").or_else(|| t.els.iter().position(|e| e.name == "title")).map(|k| decode(&text_of(src, &t, k)))?;
+        let h = suffix.map_or(h.as_str(), |s| without_suffix(&h, s)).trim().to_string();
+        if h.is_empty() || said.as_ref().is_some_and(|x| *x != h) {
+            return None;
+        }
+        said = Some(h);
+    }
+    said
+}
+
 /// `recognize`, from what one reading of each page gave (`facts`, in the order of `pages`) and the home page of
 /// each language (`homes`); `words` are those of the links and filter entries (`link_words`).
 #[allow(clippy::too_many_arguments)]
-fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<String, Home>, old: &Value, files: &Files, words: &HashSet<String>, stop: &dyn Fn() -> bool) -> Option<(Value, Value)> {
+fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<String, Home>, titles: HashMap<String, Titles>, old: &Value, files: &Files, words: &HashSet<String>, stop: &dyn Fn() -> bool) -> Option<(Value, Value)> {
     let corrections = if old["corrections"].is_object() { old["corrections"].clone() } else { json!({ "families": {}, "pages": {} }) };
     let langs: Vec<String> = facts.iter().map(|f| f.lang.clone()).collect();
     for (i, f) in facts.iter_mut().enumerate() {
@@ -1335,13 +1492,29 @@ fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<Strin
     for (l, idx) in &by_lang {
         fams.extend(group(&sigs, idx, l, &rare, stop)?);
     }
-    fams.sort_by(|a, b| b.members.len().cmp(&a.members.len()).then(a.members[0].cmp(&b.members[0])));
     let at: HashMap<&str, usize> = pages.iter().enumerate().map(|(i, (p, _))| (p.as_str(), i)).collect();
+    nav_pages(&mut fams, &facts, &langs, &homes, &at, &sigs);
+    fams.sort_by(|a, b| b.members.len().cmp(&a.members.len()).then(a.members[0].cmp(&b.members[0])));
+    // The site's name in each language's titles: a family is a kind of page, and so is each page of its own.
+    let kind_of: HashMap<usize, usize> = fams.iter().enumerate().filter(|(_, f)| f.members.len() >= 2).flat_map(|(k, f)| f.members.iter().map(move |m| (*m, k))).collect();
+    let kind = |p: usize| kind_of.get(&p).copied().unwrap_or(fams.len() + p);
+    let mut suffixes: HashMap<&str, String> = HashMap::new();
+    for (l, ts) in &titles {
+        if stop() {
+            return None;
+        }
+        if let Some(s) = title_suffix(&ts.kept, &kind) {
+            suffixes.insert(l.as_str(), s);
+        }
+    }
 
     // Each family keeps the id it had: that of the family before whose pages kept in the lens (`sample_pages`) are
     // mostly in it now, else that of the family before, in its language, that shares the most of its own parts. The
     // most pages and the closest first, each old id given once.
-    let before: Vec<&Value> = old["families"].as_array().into_iter().flatten().filter(|f| f["end"] == end && f["id"].is_string()).collect();
+    let fam_corrections = corrections["families"].as_object().cloned().unwrap_or_default();
+    // The lists a person made (`made`): each holds the pages they put into it, under the id they gave it.
+    let made: Vec<String> = fam_corrections.iter().filter(|(_, c)| c["made"] == true).map(|(id, _)| id.clone()).collect();
+    let before: Vec<&Value> = old["families"].as_array().into_iter().flatten().filter(|f| f["end"] == end && f["id"].as_str().is_some_and(|id| !made.iter().any(|m| m == id))).collect();
     let before_ids: HashSet<&str> = before.iter().filter_map(|o| o["id"].as_str()).collect();
     let fam_of: HashMap<usize, usize> = fams.iter().enumerate().flat_map(|(k, f)| f.members.iter().map(move |m| (*m, k))).collect();
     let mut by_pages: Vec<(usize, usize, usize)> = vec![];
@@ -1362,11 +1535,12 @@ fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<Strin
     by_pages.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     let old_sigs: Vec<Vec<u64>> = before.iter().map(|o| unhex(&o["signature"])).collect();
     let mut index = Index::default();
-    for (o, sig) in old_sigs.iter().enumerate() {
+    // A family that names its pages (`members`) keeps its id by them alone: its core says little of it.
+    for (o, sig) in old_sigs.iter().enumerate().filter(|(o, _)| before[*o]["members"].is_null()) {
         index.put(&rare, sig, o);
     }
     let mut by_likeness: Vec<(f64, usize, usize)> = vec![];
-    for (k, f) in fams.iter().enumerate() {
+    for (k, f) in fams.iter().enumerate().filter(|(_, f)| !f.nav) {
         if stop() {
             return None;
         }
@@ -1386,7 +1560,7 @@ fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<Strin
             used[o] = true;
         }
     }
-    let mut taken: HashSet<String> = given.iter().flatten().cloned().collect();
+    let mut taken: HashSet<String> = given.iter().flatten().cloned().chain(made.iter().cloned()).collect();
     let mut ids: Vec<String> = Vec::with_capacity(fams.len());
     for (f, id) in fams.iter().zip(given) {
         let id = id.unwrap_or_else(|| {
@@ -1402,6 +1576,13 @@ fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<Strin
         });
         taken.insert(id.clone());
         ids.push(id);
+    }
+    for id in &made {
+        if !ids.contains(id) {
+            fams.push(Family { core: vec![], members: vec![], lang: String::new(), nav: false });
+            ids.push(id.clone());
+            from.push(None);
+        }
     }
     // A page a person put into a family, or into none (`""`), is put there. One put into a family that is not there
     // any more stays where it is found, and the correction is shown (`orphans`).
@@ -1430,12 +1611,16 @@ fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<Strin
         }
         for f in &mut fams {
             f.members.sort_unstable();
+            // A list a person made is in the language of its first page, and looks like it.
+            if f.lang.is_empty() && !f.members.is_empty() {
+                f.lang = langs[f.members[0]].clone();
+                f.core = sigs[f.members[0]].to_vec();
+            }
         }
     }
     let put: HashSet<usize> = moved.iter().map(|(p, _)| *p).collect();
-    let fam_corrections = corrections["families"].as_object().cloned().unwrap_or_default();
     let fixed_of = |id: &str| fam_corrections.get(id).cloned().unwrap_or(Value::Null);
-    let kept: Vec<bool> = fams.iter().zip(&ids).map(|(f, id)| !f.members.is_empty() && (f.members.len() >= MIN_PAGES || fixed_of(id).is_object())).collect();
+    let kept: Vec<bool> = fams.iter().zip(&ids).map(|(f, id)| !f.members.is_empty() && (f.members.len() >= MIN_PAGES || (f.nav && f.members.len() >= 2) || fixed_of(id).is_object())).collect();
 
     // In each language: the top navigation, read from its home page, and what each of its links reaches without
     // going through another of them.
@@ -1472,7 +1657,7 @@ fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<Strin
         .enumerate()
         .map(|(k, f)| {
             let said = &fixed_of(&ids[k])["listing_of"];
-            if *said == false || *said == "" {
+            if *said == false || *said == "" || f.nav {
                 return None;
             }
             if let Some(g) = said.as_str().and_then(|to| of_id.get(to)).copied().filter(|g| *g != k && kept[*g]) {
@@ -1497,6 +1682,12 @@ fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<Strin
         })
         .collect();
     drop(facts);
+    let mut listed_by: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (k, g) in listing_of.iter().enumerate() {
+        if let Some(g) = g {
+            listed_by.entry(*g).or_default().push(k);
+        }
+    }
     let mut families: Vec<Value> = old["families"].as_array().into_iter().flatten().filter(|f| f["end"] != end).cloned().collect();
     let mut found: Vec<Value> = vec![];
     let mut listings = 0;
@@ -1519,8 +1710,10 @@ fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<Strin
                 }
             }
         }
-        // Named by the navigation link whose section reaches most of the family, by far; else by the links whose
-        // sections share it; else by a label that says "X name"; else by its address.
+        // Named in its pages' language, by the site's words: the navigation link whose section reaches most of the
+        // family, by far; else the links whose sections share it; else a label that says "X name"; else the heading
+        // of the pages that list it; else its address. The pages of their own the navigation links to are named for
+        // what they are.
         let nav = navs.get(f.lang.as_str()).map(Vec::as_slice).unwrap_or_default();
         let reached: Vec<usize> = nav.iter().map(|(_, r)| f.members.iter().filter(|m| r.contains(m)).count()).collect();
         let mut order: Vec<usize> = (0..nav.len()).collect();
@@ -1538,12 +1731,17 @@ fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<Strin
         });
         let names: Vec<&str> = members.iter().map(|(p, _)| p.strip_prefix(&format!("{end}/")).unwrap_or(p)).collect();
         let address = address_of(&names);
-        let (mut name, mut named_by) = match (by_nav.or(by_sections), by_label) {
-            (Some(n), _) => (n, "nav"),
-            (None, Some(n)) => (n, "label"),
+        let suffix = suffixes.get(f.lang.as_str()).map(String::as_str);
+        let by_heading = listed_by.get(&k).and_then(|ks| ks.iter().find_map(|g| heading_of(&fams[*g], pages, suffix)));
+        let word = || pages_word(&f.lang, titles.get(&f.lang).map(|t| t.kept.as_slice()).unwrap_or_default()).to_string();
+        let (mut name, mut named_by) = match (by_nav.or(by_sections), by_label, by_heading) {
+            _ if f.nav => (word(), "nav"),
+            (Some(n), _, _) => (n, "nav"),
+            (None, Some(n), _) => (n, "label"),
+            (None, None, Some(n)) => (n, "heading"),
             // An address with no word of its own (`*.html`) says nothing a person would call it by.
-            (None, None) if address.split(['-', '_', '/', '.', '*', '#']).all(|w| w.is_empty() || w == "html" || w == f.lang) => ("页面".to_string(), "address"),
-            (None, None) => (address.clone(), "address"),
+            (None, None, None) if address.split(['-', '_', '/', '.', '*', '#']).all(|w| w.is_empty() || w == "html" || w == f.lang) => (word(), "address"),
+            (None, None, None) => (address.clone(), "address"),
         };
         if let Some(n) = fixed["name"].as_str().filter(|n| !n.trim().is_empty()) {
             name = n.trim().to_string();
@@ -1566,6 +1764,10 @@ fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<Strin
                 if x.after_colon {
                     v["after_colon"] = json!(true);
                 }
+                // A title read from the page's `<title>` is shown without the site's name it ends with.
+                if let Some(s) = suffix.filter(|_| x.places.iter().any(|p| p.starts_with(HEAD_TITLE))) {
+                    v["title_suffix"] = json!(s);
+                }
                 if !x.values.is_empty() {
                     v["values"] = json!(x.values);
                 }
@@ -1577,6 +1779,9 @@ fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<Strin
             .collect();
         let own: Vec<&str> = f.members.iter().filter(|m| !put.contains(m)).map(|m| pages[*m].0.as_str()).collect();
         let mut family = json!({ "id": id, "end": end, "lang": f.lang, "name": name, "named_by": named_by, "address": address, "signature": hex(&f.core), "sample_pages": sample_pages(&own), "fields": fields_json });
+        if f.nav {
+            family["members"] = json!(members.iter().map(|(p, _)| p).collect::<Vec<_>>());
+        }
         if let Some(of) = &listing {
             family["listing_of"] = json!(of);
             listings += members.len();
@@ -1590,7 +1795,13 @@ fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<Strin
     }
     families.sort_by(|a, b| (a["end"].as_str(), a["id"].as_str()).cmp(&(b["end"].as_str(), b["id"].as_str())));
     let mut frames_json: Vec<Value> = old["frames"].as_array().into_iter().flatten().filter(|f| f["end"] != end).cloned().collect();
-    frames_json.extend(frames.iter().filter(|(_, f)| !f.is_empty()).map(|(l, f)| json!({ "end": end, "lang": l, "signature": hex(f) })));
+    frames_json.extend(frames.iter().filter(|(l, f)| !f.is_empty() || suffixes.contains_key(*l)).map(|(l, f)| {
+        let mut v = json!({ "end": end, "lang": l, "signature": hex(f) });
+        if let Some(s) = suffixes.get(l) {
+            v["title_suffix"] = json!(s);
+        }
+        v
+    }));
     let lens = json!({
         "about": ABOUT,
         "frames": frames_json,
@@ -1608,7 +1819,7 @@ fn found(end: &str, pages: &[&Page], mut facts: Vec<Facts>, homes: HashMap<Strin
 }
 
 /// What the lens says of itself, for a person who opens it.
-const ABOUT: &str = "认网站认出来的：每组页面（family）是一条规则，signature 是这组页面在框架之外共同骨架的样子（框架见 frames），fields 里每个字段的 places 是它在页面里的位置（元素一层层的路径，不是文件里的字节位置；[*] 是一组重复的东西，比如一组图片），values 是这个字段见到的几个值。sample_pages 是这组的几个页面，下次认的时候这组照着它们留住自己的 id。frames 是每种语言的页面共有的框架（页头、页脚、导航）。listing_of 写着的组是列出另一组的列表页，不是写出来的内容。corrections 是人改过的：families 里按组的 id 改名字（name）、隐藏（hidden）、说它是不是列表页（listing_of：另一组的 id，或者 false），fields 里按字段 id 改名字、类型（kind）、隐藏；pages 里把某个页面放进某一组（写组的 id）或不放进任何一组（写空字符串）。重新认网站时只重算上面这些规则，corrections 原样留着；对不上现在认出来的组和字段的，照样留着，read_recognized 的 orphaned 列出它们。";
+const ABOUT: &str = "认网站认出来的：每组页面（family）是一条规则，signature 是这组页面在框架之外共同骨架的样子（框架见 frames），fields 里每个字段的 places 是它在页面里的位置（元素一层层的路径，不是文件里的字节位置；[*] 是一组重复的东西，比如一组图片），values 是这个字段见到的几个值。sample_pages 是这组的几个页面，下次认的时候这组照着它们留住自己的 id。frames 是每种语言的页面共有的框架（页头、页脚、导航）。listing_of 写着的组是列出另一组的列表页，不是写出来的内容。members 写着的组是导航直接连到的单独页面（关于我们、联系我们这类），这些页面就在这一组。字段的 title_suffix 是网站名（大多数页面标题结尾共有的那几个字），显示标题时去掉；改了标题写回页面时，结尾要接回它。corrections 是人改过的：families 里按组的 id 改名字（name）、隐藏（hidden）、说它是不是列表页（listing_of：另一组的 id，或者 false）、新建一组（made：true，再在 pages 里把页面放进这个 id），fields 里按字段 id 改名字、类型（kind）、隐藏；pages 里把某个页面放进某一组（写组的 id）或不放进任何一组（写空字符串）。重新认网站时只重算上面这些规则，corrections 原样留着；对不上现在认出来的组和字段的，照样留着，read_recognized 的 orphaned 列出它们。";
 
 /// What a person corrected that no longer meets what was recognized: a family that is not there, a field its
 /// family does not have, a page put into a family that is not there, a list page said to list one that is not
@@ -2023,6 +2234,10 @@ fn shown(field: &Value, files: &Files, page: &str, found: &[(String, String, Str
         _ => {
             let text = decode(&one.2);
             let text = if field["after_colon"] == true { after_colon(&text).to_string() } else { text };
+            let text = match field["title_suffix"].as_str() {
+                Some(s) if one.1.starts_with(HEAD_TITLE) => without_suffix(&text, s).to_string(),
+                _ => text,
+            };
             json!(if kind == "date" { iso_date(&text).unwrap_or(text) } else { text })
         }
     }
@@ -2163,24 +2378,30 @@ struct Lookup<'a> {
     index: Index,
     /// Each language's frame.
     frames: HashMap<&'a str, Vec<u64>>,
+    /// The pages a family names as its own (`members`: the pages of their own the navigation links to).
+    members: HashMap<&'a str, &'a Value>,
 }
 
 impl<'a> Lookup<'a> {
     fn of(lens: &'a Value, end: &str) -> Lookup<'a> {
         let families: Vec<&Value> = lens["families"].as_array().into_iter().flatten().filter(|f| f["end"] == end).collect();
         let sigs: Vec<Vec<u64>> = families.iter().map(|f| unhex(&f["signature"])).collect();
-        let rare = Rare::of(sigs.iter().map(Vec::as_slice));
+        // A family that names its pages (`members`) or that a person made holds those and the pages put into it,
+        // never a page by likeness.
+        let likened: Vec<bool> = families.iter().map(|f| f["members"].is_null() && f["id"].as_str().is_none_or(|id| lens["corrections"]["families"][id]["made"] != true)).collect();
+        let rare = Rare::of(sigs.iter().zip(&likened).filter(|(_, l)| **l).map(|(s, _)| s.as_slice()));
         let mut index = Index::default();
-        for (k, sig) in sigs.iter().enumerate() {
+        for (k, sig) in sigs.iter().enumerate().filter(|(k, _)| likened[*k]) {
             index.put(&rare, sig, k);
         }
         let frames = lens["frames"].as_array().into_iter().flatten().filter(|f| f["end"] == end).filter_map(|f| Some((f["lang"].as_str()?, unhex(&f["signature"])))).collect();
-        Lookup { lens, families, sigs, rare, index, frames }
+        let members = families.iter().flat_map(|f| f["members"].as_array().into_iter().flatten().filter_map(move |p| Some((p.as_str()?, *f)))).collect();
+        Lookup { lens, families, sigs, rare, index, frames, members }
     }
 
     /// The family page `path` (its skeleton `sig`, its language `lang`) is in: where a person put it (`""` for none)
-    /// when that family is there; else the family of its language that shares the most of its own parts (its skeleton less
-    /// its frame), at least `SAME`. A page put into a family that is not there any more is never left out of every family.
+    /// when that family is there; else the family that names it (`members`); else the family of its language that
+    /// shares the most of its own parts (its skeleton less its frame), at least `SAME`. A page put into a family that is not there any more is never left out of every family.
     fn family(&self, path: &str, sig: &[u64], lang: &str) -> Option<&'a Value> {
         match self.lens["corrections"]["pages"][path].as_str() {
             Some("") => return None,
@@ -2190,6 +2411,9 @@ impl<'a> Lookup<'a> {
                 }
             }
             None => {}
+        }
+        if let Some(f) = self.members.get(path) {
+            return Some(f);
         }
         let own = minus(sig, self.frames.get(lang).map(Vec::as_slice).unwrap_or_default());
         best(self.index.near(&self.rare, &own).into_iter().filter(|k| self.families[*k]["lang"].as_str().unwrap_or_default() == lang).map(|k| (jaccard(&own, &self.sigs[k]), self.families[k])))

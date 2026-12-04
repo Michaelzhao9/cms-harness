@@ -125,8 +125,9 @@ fn what_came_in_is_recognized_by_itself() {
     let by = |name: &str| fams.iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("no {name}: {found:#}"));
     assert_eq!(by("Products")["pages"], 12, "named by the navigation link whose section holds them: {found:#}");
     assert_eq!(by("News")["pages"], 6, "{found:#}");
-    assert_eq!(fams.len(), 2, "{found:#}");
-    assert_eq!(found["single_pages"], 5, "home, both lists, about, contact: {found:#}");
+    assert_eq!(by("Pages")["pages"], 2, "about and contact, the pages of their own the navigation links to: {found:#}");
+    assert_eq!(fams.len(), 3, "{found:#}");
+    assert_eq!(found["single_pages"], 3, "home and both list pages: {found:#}");
     let names: Vec<&str> = by("Products")["fields"].as_array().unwrap().iter().filter(|f| f["named"] == true).filter_map(|f| f["name"].as_str()).collect();
     assert_eq!(names, ["Model", "Finish", "Weight", "About it"], "{found:#}");
     let kinds: Vec<&str> = by("Products")["fields"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap()).collect();
@@ -168,7 +169,7 @@ fn what_was_recognized_reads_back_through_the_tool() {
     assert_eq!(rows.iter().map(|r| r["page"].as_str().unwrap()).collect::<Vec<_>>(), ["item-1.html", "item-2.html"], "in the order a person counts");
     assert_eq!((&rows[0]["values"][&model], &rows[0]["values"][&cover]), (&json!("W-10"), &json!("img/w1.jpg")), "{products:#}");
     assert_eq!(first["truncated"][format!("{id}.rows")], 12, "{}", first["truncated"]);
-    assert_eq!((first["other_pages"].as_array().unwrap().len(), &first["truncated"]["other_pages"]), (2, &json!(5)), "{first:#}");
+    assert_eq!((first["other_pages"].as_array().unwrap().len(), &first["truncated"]["other_pages"]), (2, &json!(3)), "{first:#}");
     assert_eq!(first["forms"][0]["action"], "POST /contact.php");
     assert_eq!(first["picture_count"], 21);
 

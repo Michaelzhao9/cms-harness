@@ -4,11 +4,6 @@
 # What removes it is a recognizer stage (come-recognize.md, "Stages"). The test fails
 # on a difference that is not here and on a line here that no longer happens: each change deletes its lines.
 
-stage 3 | list Pages: 54 rows, want 2
-stage 3 | list Pages: no row where {"Title":{"en":"About us"}}
-stage 3 | list Pages: no row where {"Title":{"en":"Contact"}}
-stage 3 | list Pages: not in the admin by any of its names; checked as list Teaware · Vases · Tableware · Tiles, which has all its fields
-
 stage 4 | form Inquiry: stores into nothing, want Inquiries
 stage 4 | list Inquiries: not in the admin
 
