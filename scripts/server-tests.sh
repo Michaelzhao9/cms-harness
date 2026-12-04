@@ -65,7 +65,9 @@ export HC_TEST_MYSQL_URL="mysql://root:$pw@127.0.0.1:$my_port/hc_test"
 export HC_TEST_PG_OLDEST_URL="postgres://postgres:$pw@127.0.0.1:$pg10_port/hc_test"
 export HC_TEST_PG_TOO_OLD_URL="postgres://postgres:$pw@127.0.0.1:$pg96_port/hc_test"
 {
-	cargo test --no-fail-fast --test owndb_servers --test appforms_kinds --test owncoll_servers -- "$@" 2>&1
+	# owndb_review: all but five of its tests need these servers (the five read no server: E10, E17's address, E17's
+	# SQLite file, E20, F4's names).
+	cargo test --no-fail-fast --test owndb_servers --test appforms_kinds --test owncoll_servers --test owndb_review -- "$@" 2>&1
 	echo $? >"$out.status"
 } | tee "$out"
 # `test result: ok. 6 passed; 1 failed; …`, one line for each test program that ran to its end.

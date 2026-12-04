@@ -429,3 +429,16 @@ async fn a_migration_done_and_recorded_is_said_done_when_its_count_runs_out_of_t
         publish_all(&app);
     }
 }
+
+/// F1, said. MySQL runs a migration's statements one by one and keeps each: one that fails part way (a statement
+/// refused, or the minute out) may leave the file part done, and the publish says so, and to look before again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_that_fails_part_way_on_mysql_is_said_maybe_part_done() {
+    for kind in kinds().into_iter().filter(|k| k.name == "MySQL") {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        ok(&app, &builder(), "write_site_file", json!({ "path": "_server/migrations/002-c.sql", "content": "CREATE TABLE c(id INTEGER); CREATE TABLE c(id INTEGER)", "note": "c" }));
+        let refused = err(&app, &builder(), "publish", json!({ "note": "c" }));
+        assert!(refused.contains("002-c.sql") && refused.contains("可能只做了一部分") && refused.contains("先看一下"), "{}: {refused}", kind.name);
+    }
+}

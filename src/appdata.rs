@@ -899,8 +899,17 @@ fn apply(app: &mut dyn Driver, pending: &[(String, String)], until: Option<std::
     if let Some(first) = pending.first().and_then(|(name, _)| late(name)) {
         return Err(first);
     }
+    // ponytail: said, not known: MySQL keeps each statement of a file as it runs, and which ones ran is not counted.
+    let part = |name: &str, kind: &str| format!("；{kind} 一句一句地改表，{name} 可能只做了一部分：再发布之前先看一下那个数据库里的表");
+    let kept_as_made = (!app.transactional_ddl()).then(|| app.kind());
     for (name, text) in pending {
-        app.migrate(text).map_err(|e| late(name).unwrap_or_else(|| format!("迁移 {name} 在现在的数据上做不成：{}", e.said.trim_end_matches('。'))))?;
+        app.migrate(text).map_err(|e| {
+            let said = late(name).unwrap_or_else(|| format!("迁移 {name} 在现在的数据上做不成：{}", e.said.trim_end_matches('。')));
+            match kept_as_made {
+                Some(kind) => said + &part(name, kind),
+                None => said,
+            }
+        })?;
         // The database refused whatever would end it; if it ended all the same, what ran before is kept.
         if app.transactional_ddl() && !app.in_transaction() {
             return Err(format!("迁移 {name} 自己结束了事务（迁移里不能写 COMMIT、ROLLBACK、BEGIN），数据可能只改了一半"));
