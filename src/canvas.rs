@@ -1126,6 +1126,42 @@ pub enum NotFound {
     Many(usize),
     /// Written once, in a file of the server's (`_fn/`, `_server/`): a value its programs use, not a word on a page.
     Server(String),
+    /// A value the code uses, not words a page shows: an address, a path or file name, a selector, a type of
+    /// content, or a string the script compares (`=== "已付"`, `case "已付":`) or names a key with.
+    Code,
+}
+
+/// Whether `text` is plainly something code uses rather than words shown to people: an address, a path, a file
+/// name, a selector, a type of content, a name with `_`. Words without spaces (Chinese, a single word) are words.
+fn plainly_code(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("://") || ["mailto:", "tel:", "data:", "javascript:", "blob:"].iter().any(|s| lower.starts_with(s)) {
+        return true;
+    }
+    if !text.is_ascii() || text.contains(char::is_whitespace) {
+        return false;
+    }
+    let letter_at = |i: usize| text[i..].starts_with(|c: char| c.is_ascii_alphabetic());
+    let file = text.rsplit_once('.').is_some_and(|(name, ext)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "_-./".contains(c)) && (2..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_lowercase())
+    });
+    text.starts_with(['/', '[']) || text.starts_with("./") || text.starts_with("../") || (text.starts_with(['#', '.']) && text.len() > 1 && letter_at(1))
+        || (text.contains('[') && text.contains(']'))
+        || text.contains('_')
+        || ["application/", "text/", "image/", "audio/", "video/", "font/", "multipart/"].iter().any(|m| lower.starts_with(m))
+        || file
+}
+
+/// Whether the string around `js[a..b]` (quoted with `q`, all of it) is one the script compares with (`==`, `!=`,
+/// `case`) or names a key of an object with: a value of its code, whatever a page shows.
+fn compared(js: &str, a: usize, b: usize, q: u8) -> bool {
+    let before = js[..a].trim_end();
+    let after = js[b..].trim_start();
+    let (Some(before), Some(after)) = (before.strip_suffix(q as char), after.strip_prefix(q as char)) else { return false };
+    let (before, after) = (before.trim_end(), after.trim_start());
+    let word_case = before.strip_suffix("case").is_some_and(|r| !r.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$'));
+    before.ends_with("==") || before.ends_with("!=") || word_case || after.starts_with("==") || after.starts_with("!=")
+        || (after.starts_with(':') && !after.starts_with("::") && before.ends_with(['{', ',']))
 }
 
 /// Text with every run of whitespace as one space and none at its ends, as a page shows it.
@@ -1140,6 +1176,9 @@ pub fn find_text(files: &[(String, String)], was: &str) -> Result<(usize, usize,
     if want.is_empty() {
         return Err(NotFound::Nowhere);
     }
+    if plainly_code(&want) {
+        return Err(NotFound::Code);
+    }
     let mut found = vec![];
     for (i, (path, src)) in files.iter().enumerate() {
         for (a, b, spot) in texts(path, src) {
@@ -1153,13 +1192,59 @@ pub fn find_text(files: &[(String, String)], was: &str) -> Result<(usize, usize,
     match found.as_slice() {
         [] => Err(NotFound::Nowhere),
         [(i, ..)] if files[*i].0.starts_with('_') => Err(NotFound::Server(files[*i].0.clone())),
+        [(i, a, b, Spot::Quoted(q))] if compared(&files[*i].1, *a, *b, *q) => Err(NotFound::Code),
         [one] => Ok(*one),
         many => Err(NotFound::Many(many.len())),
     }
 }
 
+/// The files a page whose element is in the template at `path` is made of and runs, among `files` (path, source):
+/// that template, the templates it pulls in (`extends`, `include`, `import`), the scripts any of them loads
+/// (`<script src>`), and the modules those import, each in turn.
+pub fn page_files(files: Vec<(String, String)>, path: &str) -> Vec<(String, String)> {
+    let by: HashMap<&str, &str> = files.iter().map(|(p, s)| (p.as_str(), s.as_str())).collect();
+    // `r` as written in the file at `from`: from the site's root (`/x`, or a template's name), or from where that file is.
+    let resolve = |from: &str, r: &str, near: bool| -> Option<String> {
+        if r.contains("://") || r.starts_with("//") || r.contains(['{', ':']) {
+            return None;
+        }
+        let r = r.split(['?', '#']).next().unwrap_or_default();
+        let joined = match r.strip_prefix('/') {
+            Some(root) => root.to_string(),
+            None if near || r.starts_with("./") || r.starts_with("../") => format!("{}{r}", from.rfind('/').map_or("", |s| &from[..=s])),
+            None => r.to_string(),
+        };
+        let mut parts: Vec<&str> = vec![];
+        for part in joined.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                p => parts.push(p),
+            }
+        }
+        Some(parts.join("/"))
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut todo = vec![path.to_string()];
+    while let Some(f) = todo.pop() {
+        let Some(src) = by.get(f.as_str()) else { continue };
+        if !seen.insert(f.clone()) {
+            continue;
+        }
+        todo.extend(crate::site::referenced(src).iter().filter_map(|r| resolve(&f, r, false)));
+        if f.ends_with(".html") {
+            let scripts = tags(src).into_iter().filter(|t| t.name == "script").flat_map(|t| attrs(src, &t)).filter(|a| a.name == "src");
+            todo.extend(scripts.filter_map(|a| resolve(&f, &a.value, true)));
+        }
+    }
+    files.into_iter().filter(|(p, _)| seen.contains(p)).collect()
+}
+
 /// `src` with the text at `a..b` (written as `spot` says) replaced by `text`, written the way that place needs.
-pub fn put_text(src: &str, a: usize, b: usize, spot: Spot, text: &str) -> Result<String, String> {
+/// `template`: `src` is a template, where a script's strings are read for its marks too.
+pub fn put_text(src: &str, a: usize, b: usize, spot: Spot, text: &str, template: bool) -> Result<String, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("文字不能是空的：要它不出现，就在这个宽度隐藏它。".into());
@@ -1176,6 +1261,10 @@ pub fn put_text(src: &str, a: usize, b: usize, spot: Spot, text: &str) -> Result
             // The script may put the string into the page as markup: nothing in it may be read as markup.
             if text.contains(['<', '>', '&']) {
                 return Err("写在脚本里的字不能有 < > & 这几个符号：请在对话里说。".into());
+            }
+            // A script in a template is the template's text: `{{`, `{%` or `{#` there would be read as its code.
+            if template && text.contains(['{', '}', '%']) {
+                return Err("这段文字来自数据或模板代码，不能在画板上直接改：请在对话里说，或去内容里改。".into());
             }
             let q = q as char;
             let out = text.replace('\\', "\\\\").replace(q, &format!("\\{q}"));
@@ -2672,10 +2761,27 @@ mod drawn_tests {
     }
 
     #[test]
+    fn a_page_is_made_of_its_templates_and_the_scripts_they_load() {
+        let file = |p: &str, s: &str| (p.to_string(), s.to_string());
+        let files = vec![
+            file("blog/page.html", "{% extends \"layout.html\" %}{% block main %}<div id=\"app\"></div><script type=\"module\" src=\"app.js?v=2\"></script>{% endblock %}"),
+            file("layout.html", "<html><body>{% block main %}{% endblock %}<script src=\"/js/base.js\"></script><script src=\"https://cdn.test/x.js\"></script></body></html>"),
+            file("blog/app.js", "import { t } from '../js/lib/words.js';\nfetch('/api/x');"),
+            file("js/lib/words.js", "export const t = '词';"),
+            file("js/base.js", ""),
+            file("other.html", "<script src=\"/other.js\"></script>"),
+            file("other.js", ""),
+            file("_fn/a.js", ""),
+        ];
+        let got: Vec<String> = page_files(files, "blog/page.html").into_iter().map(|(p, _)| p).collect();
+        assert_eq!(got, ["blog/page.html", "layout.html", "blog/app.js", "js/lib/words.js", "js/base.js"]);
+    }
+
+    #[test]
     fn a_text_is_found_where_it_is_written_once() {
         let files = vec![
             ("index.html".to_string(), "<html><body><h1>后台</h1><div id=\"app\"></div><script>const t = '库存';</script></body></html>".to_string()),
-            ("app.js".to_string(), "// 订单 in a comment\nconst rows = `<tr><th>订单号</th><th>状态</th></tr>${list.map((r) => `<td>${r.no}</td>`).join('')}`;\nbtn.textContent = \"新建订单\";\nconst re = /'/; const s = 'it\\'s';\nif (r.status === '已付') {}\n".to_string()),
+            ("app.js".to_string(), "// 订单 in a comment\nconst rows = `<tr><th>订单号</th><th>状态</th></tr>${list.map((r) => `<td>${r.no}</td>`).join('')}`;\nbtn.textContent = \"新建订单\";\nconst re = /'/; const s = 'it\\'s';\nif (r.status === '已付') {}\nif ('已归档' == r.status) {}\nconst labels = { '待办': '完成' };\n".to_string()),
             ("_fn/pay.js".to_string(), "export default () => ({ status: '已付', note: '退款' });".to_string()),
             ("i18n.json".to_string(), "{\"save\": \"保存\", \"again\": \"状态\"}".to_string()),
         ];
@@ -2683,18 +2789,21 @@ mod drawn_tests {
         let (i, a, b, spot) = at("订单号").unwrap();
         assert_eq!((files[i].0.as_str(), &files[i].1[a..b], spot), ("app.js", "订单号", Spot::Quoted(b'`')));
         let (i, a, b, spot) = at("新建订单").unwrap();
-        let new = put_text(&files[i].1, a, b, spot, "新建一张\"单\"").unwrap();
+        let new = put_text(&files[i].1, a, b, spot, "新建一张\"单\"", false).unwrap();
         assert!(new.contains("btn.textContent = \"新建一张\\\"单\\\"\";"), "{new}");
-        assert!(put_text(&files[i].1, a, b, spot, "<b>x</b>").is_err());
-        assert!(put_text(&files[i].1, a, b, spot, "  ").is_err());
-        let (i, _, _, spot) = at("库存").unwrap();
+        assert!(put_text(&files[i].1, a, b, spot, "<b>x</b>", false).is_err());
+        assert!(put_text(&files[i].1, a, b, spot, "  ", false).is_err());
+        let (i, a, b, spot) = at("库存").unwrap();
         assert_eq!((i, spot), (0, Spot::Quoted(b'\'')));
+        // A script of a template: its strings are the template's text too.
+        assert!(put_text(&files[0].1, a, b, spot, "{{ 7*7 }}", true).is_err() && put_text(&files[0].1, a, b, spot, "{%", true).is_err());
+        assert!(put_text(&files[0].1, a, b, spot, "存货", true).is_ok());
         let (i, a2, b2, spot2) = at("后台").unwrap();
         assert_eq!((i, spot2), (0, Spot::Markup));
-        assert_eq!(put_text(&files[0].1, a2, b2, spot2, "{{ x }} & 1").unwrap(), files[0].1.replace("后台", "&#123;&#123; x &#125;&#125; &amp; 1"));
+        assert_eq!(put_text(&files[0].1, a2, b2, spot2, "{{ x }} & 1", true).unwrap(), files[0].1.replace("后台", "&#123;&#123; x &#125;&#125; &amp; 1"));
         // In a template literal, `${` stays text.
         let (i, a, b, spot) = at("订单号").unwrap();
-        assert!(put_text(&files[i].1, a, b, spot, "单号 ${x}").unwrap().contains("<th>单号 \\${x}</th>"));
+        assert!(put_text(&files[i].1, a, b, spot, "单号 ${x}", false).unwrap().contains("<th>单号 \\${x}</th>"));
         // A status value the server's program uses too, and one only the server writes.
         assert_eq!(at("已付"), Err(NotFound::Many(2)));
         assert_eq!(at("退款"), Err(NotFound::Server("_fn/pay.js".into())));
@@ -2704,5 +2813,15 @@ mod drawn_tests {
         assert_eq!(at("张三"), Err(NotFound::Nowhere));
         assert_eq!(at("it's"), Err(NotFound::Nowhere));
         assert!(at("保存").is_ok());
+        // Values of the code: compared, a key, an address, a file, a selector, a type. Words without spaces are words.
+        assert_eq!(at("已归档"), Err(NotFound::Code));
+        assert_eq!(at("待办"), Err(NotFound::Code));
+        assert!(at("完成").is_ok());
+        for code in ["/api/orders", "https://x.test", "./a.js", "logo.png", "#app", ".row", "li[data-x]", "application/json", "user_name", "mailto:a@b.test"] {
+            assert_eq!(at(code), Err(NotFound::Code), "{code}");
+        }
+        for words in ["已付款", "Wi-Fi", "24/7", "Save", "iPhone"] {
+            assert!(!plainly_code(words), "{words}");
+        }
     }
 }

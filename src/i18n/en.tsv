@@ -2202,6 +2202,7 @@ AI 助理	AI assistant
 网页文件里没有这段字：它来自数据，或是脚本拼出来的。请在对话里说要怎么改。	Not in the site’s files: these words come from data, or the script puts them together. Say in the chat what to change.
 这段字在文件里有 {} 处：也许还是程序要比对的值，不知道该改哪一处。请在对话里说。	Written in {} places: maybe also a value the code compares against, so which one to change is unclear. Say it in the chat.
 这段字是程序用的值：它写在服务器的程序里（{}），不是网页上的字。请在对话里说。	A value the server uses: it is written in the server’s code ({}), not words of the page. Say it in the chat.
+这段字是程序用的值（地址、文件名、选择器，或拿来比对的值），不是网页上给人看的字。请在对话里说。	A value the code uses (an address, a file name, a selector, or a value it compares against), not words people read on the page. Say it in the chat.
 文字不能是空的：要它不出现，就在这个宽度隐藏它。	The words cannot be empty: to make it disappear, hide it at this width.
 文字太长了（最多 500 字）。	The words are too long (500 characters at most).
 这里只能写一行字。	Only one line of words goes here.

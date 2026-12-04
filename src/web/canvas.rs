@@ -613,17 +613,23 @@ fn drawn_text(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> 
     if was == f.text.split_whitespace().collect::<Vec<_>>().join(" ") {
         return done(&conn, json!({}));
     }
-    let files = draft_texts(&conn)?;
-    let (i, a, b, spot) = canvas::find_text(&files, &was).map_err(|why| {
+    // Only the files this page is made of and runs: a message from the page can name no other file's words.
+    let files = canvas::page_files(draft_texts(&conn)?, &path);
+    let found = canvas::find_text(&files, &was);
+    // A text a record holds is shown from data, even where a file happens to write the same words.
+    if matches!(found, Ok(_) | Err(canvas::NotFound::Nowhere)) && in_records(&conn, &was) {
+        return Err(bad("这段字来自数据：内容里有它，它不是网页的设计。请到那条内容里改，或者在对话里说。"));
+    }
+    let (i, a, b, spot) = found.map_err(|why| {
         bad(match why {
-            canvas::NotFound::Nowhere if in_records(&conn, &was) => "这段字来自数据：内容里有它，它不是网页的设计。请到那条内容里改，或者在对话里说。".to_string(),
             canvas::NotFound::Nowhere => "网页文件里没有这段字：它来自数据，或是脚本拼出来的。请在对话里说要怎么改。".to_string(),
             canvas::NotFound::Many(n) => format!("这段字在文件里有 {n} 处：也许还是程序要比对的值，不知道该改哪一处。请在对话里说。"),
             canvas::NotFound::Server(file) => format!("这段字是程序用的值：它写在服务器的程序里（{file}），不是网页上的字。请在对话里说。"),
+            canvas::NotFound::Code => "这段字是程序用的值（地址、文件名、选择器，或拿来比对的值），不是网页上给人看的字。请在对话里说。".to_string(),
         })
     })?;
     let (file, old) = &files[i];
-    let new = canvas::put_text(old, a, b, spot, &f.text).map_err(bad)?;
+    let new = canvas::put_text(old, a, b, spot, &f.text, file.ends_with(".html")).map_err(bad)?;
     let what = json!({ "kind": "text", "src": key_of(&path, &tag, sub.as_deref()), "el": { "tag": f.tag.to_ascii_lowercase(), "text": was.chars().take(32).collect::<String>() }, "new": f.text.trim().chars().take(200).collect::<String>() });
     let entry = stage(app, &conn, user, file, &new, &what)?;
     // A page's own template keeps the hand edits of its elements.
@@ -641,10 +647,14 @@ fn draft_texts(conn: &Connection) -> Result<Vec<(String, String)>, Out> {
     Ok(rows.filter_map(|r| r.ok()).filter(|(p, _)| !site::is_binary(p)).map(|(p, j)| (p, j.and_then(|j| serde_json::from_str::<String>(&j).ok()).unwrap_or_default())).collect())
 }
 
-/// Whether a record (live or drafted) holds `text`.
+/// Whether a record (live or drafted) holds `text` as one of its values.
 fn in_records(conn: &Connection, text: &str) -> bool {
-    let like = format!("%{}%", text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-    conn.query_row("SELECT 1 FROM records WHERE coalesce(draft, published) LIKE ?1 ESCAPE '\\' LIMIT 1", [&like], |_| Ok(())).is_ok()
+    conn.query_row(
+        "SELECT 1 FROM records, json_tree(coalesce(records.draft, records.published)) AS t WHERE t.type = 'text' AND trim(t.atom) = ?1 LIMIT 1",
+        [text],
+        |_| Ok(()),
+    )
+    .is_ok()
 }
 
 /// Words as HTML writes them.

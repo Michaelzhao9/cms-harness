@@ -463,6 +463,72 @@ async fn what_a_script_draws_is_styled_by_its_template_element_and_a_selector() 
     assert!(!live.contains("#0000ff") && !live.contains("#ff0000") && live.contains("li.row:nth-of-type(2)){color:#00ff00"), "{live}");
 }
 
+/// A page `index.html` with the app above, its script also `extra` and another page with a script of its own; and a
+/// builder's session.
+async fn app_page(extra: &str, page: &str) -> (cms_harness::Shared, (String, String)) {
+    let app = app();
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": page, "note": "面板" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "app.js", "content": format!("{APP_JS}{extra}"), "note": "面板" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "other.html", "content": "<!doctype html><html><head><title>别处</title></head><body><p id=\"x\"></p><script src=\"/other.js\"></script></body></html>", "note": "别处" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "other.js", "content": "document.getElementById('x').textContent = '别处的字';\n", "note": "别处" }));
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    (app, s)
+}
+
+/// Words typed into what a script draws, as the preview sends them: the page's own script can send these too.
+fn drawn_words<'a>(was: &'a str, text: &'a str) -> [(&'static str, &'a str); 4] {
+    [("src", "index.html#7 button.add"), ("tag", "button"), ("was", was), ("text", text)]
+}
+
+/// Words are looked for only in the files the page is made of and runs, and never where they are a value of its code:
+/// a message from the page's own script could otherwise rewrite another page's words, or an address.
+#[tokio::test]
+async fn drawn_words_are_changed_in_the_page_s_own_files_and_never_in_its_code() {
+    let (app, s) = app_page("fetch('/api/orders');\n", APP_PAGE).await;
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &drawn_words("别处的字", "改掉了")).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.starts_with("网页文件里没有这段字"), "{body}");
+    assert!(draft(&app, "other.js").contains("'别处的字'"));
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &drawn_words("/api/orders", "https://elsewhere.test/")).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.starts_with("这段字是程序用的值（"), "{body}");
+    assert!(draft(&app, "app.js").contains("fetch('/api/orders')"));
+    // The page's own words, written without spaces: changed.
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &drawn_words("新建一项", "添加一项")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Words a record holds come from data even where a file writes them once; a string the script compares with, or
+/// names a key with, is never the one changed.
+#[tokio::test]
+async fn drawn_words_a_record_holds_or_the_script_compares_are_not_changed_in_a_file() {
+    let (app, s) = app_page("if (rows[0].state === '已归档') draw();\nconst names = { '待办': 'todo' };\n", APP_PAGE).await;
+    ok(&app, &builder(), "create_collection", json!({ "name": "tasks", "title": "事项", "read": "public", "note": "n", "fields": [{ "name": "name", "title": "名字", "type": "text" }] }));
+    ok(&app, &editor(), "create_record", json!({ "collection": "tasks", "note": "n", "data": { "name": "新建一项" } }));
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &drawn_words("新建一项", "添加一项")).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.starts_with("这段字来自数据"), "{body}");
+    for was in ["已归档", "待办"] {
+        let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &drawn_words(was, "别的")).await;
+        assert!(status == StatusCode::BAD_REQUEST && body.starts_with("这段字是程序用的值（"), "{was}: {body}");
+    }
+    assert_eq!(draft(&app, "app.js"), format!("{APP_JS}if (rows[0].state === '已归档') draw();\nconst names = {{ '待办': 'todo' }};\n"));
+}
+
+/// A script inside a page's template is the template's text: words put into one of its strings cannot open the
+/// template's marks.
+#[tokio::test]
+async fn drawn_words_in_a_template_s_script_cannot_open_its_marks() {
+    let page = APP_PAGE.replace("</body>", "<script>document.querySelector('.add').title = '提示';</script></body>");
+    let (app, s) = app_page("", &page).await;
+    for text in ["{{ 7 * 7 }}", "{% if 1 %}", "{# x #}"] {
+        let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &drawn_words("提示", text)).await;
+        assert!(status == StatusCode::BAD_REQUEST && body.starts_with("这段文字来自数据或模板代码"), "{text}: {body}");
+    }
+    assert_eq!(draft(&app, "index.html"), page);
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &drawn_words("提示", "说明")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(draft(&app, "index.html").contains("title = '说明'"));
+}
+
 /// The frame's own naming of what a script draws (preview.js, run as it is in QuickJS over a few stand-in elements):
 /// a kind is not narrowed by attributes a script writes for some views only, and this one alone is bound to its place
 /// even where the page shows one of its kind.
