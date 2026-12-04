@@ -533,7 +533,7 @@ async fn a_direct_publish_is_shown_and_taken_back_from_its_card() {
     let (status, _, body) = post_form(&app, &format!("/admin/chat/undo/{release}"), Some(&session), &[]).await;
     assert_eq!(status, axum::http::StatusCode::SEE_OTHER, "{body}");
     assert_eq!(live_titles(&app), ["原来的标题"], "the live site is as it was before that publish");
-    assert!(ok(&app, &builder(), "list_pending", json!({})).as_array().unwrap().is_empty(), "and nothing is left waiting");
+    assert!(ok(&app, &builder(), "list_pending", json!({}))["items"].as_array().unwrap().is_empty(), "and nothing is left waiting");
     let c = app.chat.get(&u.token_hash);
     assert!(matches!(last_card(&c), Card::Published { undone: Some(left), .. } if left.is_empty()), "{:?}", c.cards);
     assert!(c.notices.iter().any(|n| n.contains("撤回")), "the assistant is told");

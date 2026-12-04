@@ -47,14 +47,14 @@ async fn chat_turn(app: &Shared, session: &(String, String), text: &str) {
 }
 
 async fn publish_everything(app: &Shared, session: &(String, String)) {
-    let pending = ok(app, &builder(), "list_pending", json!({}));
+    let pending = ok(app, &builder(), "list_pending", json!({}))["items"].clone();
     let targets: Vec<String> = pending.as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
     let mut fields: Vec<(&str, &str)> = targets.iter().map(|t| ("target", t.as_str())).collect();
     fields.push(("note", "上线"));
     let (s, h, body) = post_form(app, "/admin/publish", Some(session), &fields).await;
     assert_eq!(s, StatusCode::SEE_OTHER, "{body}");
     assert!(h[header::LOCATION].to_str().unwrap().starts_with("/admin/publish?done="));
-    assert!(ok(app, &builder(), "list_pending", json!({})).as_array().unwrap().is_empty());
+    assert!(ok(app, &builder(), "list_pending", json!({}))["items"].as_array().unwrap().is_empty());
 }
 
 const BOOK_PAGE: &str = r#"{% extends "_hc/layout.html" %}{% block main %}

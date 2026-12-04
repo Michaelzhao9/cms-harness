@@ -436,7 +436,7 @@ fn a_lens_is_published_and_checked_like_any_back_end_file() {
     assert!(!check.to_string().contains("lens"), "{check:#}");
     publish_all(&app);
     let status = |app: &Shared| {
-        let all = ok(app, &reader(), "list_site_files", json!({}));
+        let all = ok(app, &reader(), "list_site_files", json!({}))["items"].clone();
         all.as_array().unwrap().iter().find(|f| f["path"] == LENS).map(|f| f["status"].as_str().unwrap().to_string())
     };
     assert_eq!(status(&app).as_deref(), Some("published"));

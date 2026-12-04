@@ -384,6 +384,9 @@ async fn listing_a_system_of_many_files() {
     let t = Instant::now();
     let size = ok(&app, &who, "list_pending", json!({})).to_string().len();
     say("list_pending", t, size);
+    let t = Instant::now();
+    cms_harness::changes::dry_run_publish(&sys.conn(), &app.ledger().conn(), &who, None).unwrap();
+    say("  dry run of everything waiting", t, 0);
     let (cookie, _) = admin_session(&app, "builder").await;
     for page in ["/admin/publish", "/admin"] {
         let t = Instant::now();

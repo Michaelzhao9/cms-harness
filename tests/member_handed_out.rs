@@ -146,7 +146,7 @@ async fn sign_up_by_visitors_can_be_closed_while_login_stays() {
 
     // A draft like any setting: nothing changes for visitors until it is published.
     assert_eq!(ok(&app, &builder(), "set_member_signup", json!({"enabled": false, "note": "账号都由后台发"}))["signup"], false);
-    assert!(ok(&app, &reader(), "list_pending", json!({})).to_string().contains("member_signup"));
+    assert!(ok(&app, &reader(), "list_pending", json!({}))["items"].to_string().contains("member_signup"));
     assert_eq!(page(&app, "/account/signup", None).await.0, StatusCode::OK);
     publish_all(&app);
 

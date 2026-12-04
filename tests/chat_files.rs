@@ -675,7 +675,7 @@ async fn a_zip_attached_in_the_chat_is_taken_in_byte_for_byte_by_its_name() {
         assert!(answers[0].contains("没有叫“other.zip”的 zip 附件") && answers[0].contains("「front.zip」"), "{}", answers[0]);
 
         // Every file is in as it was written: the page with its own script in it, and the picture.
-        let files = ok(&app, &builder(), "list_site_files", json!({}));
+        let files = ok(&app, &builder(), "list_site_files", json!({}))["items"].clone();
         let paths: Vec<&str> = files.as_array().or(files["files"].as_array()).unwrap().iter().filter_map(|f| f["path"].as_str()).collect();
         for path in ["index.html", "js/app.js", "img/logo.png"] {
             assert!(paths.contains(&path), "{path} is not among {paths:?}");

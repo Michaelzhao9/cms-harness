@@ -764,7 +764,8 @@ fn missing_scopes(actor: &crate::auth::Actor, target: &Target) -> String {
 /// release (everything they may publish). `checked` is what a refused form had ticked; `None` ticks all.
 fn publish_page(app: &Office, user: &AdminUser, checked: Option<&[String]>, note: &str, error: Option<String>) -> Result<Out, Out> {
     let actor = user.actor();
-    let pending = content::tool(app, user, "list_pending", json!({})).map_err(content::internal)?;
+    let pending = content::tool(app, user, "list_pending", json!({ "limit": PENDING_SHOWN })).map_err(content::internal)?;
+    let checked: Option<std::collections::HashSet<&str>> = checked.map(|c| c.iter().map(String::as_str).collect());
     // The newest change to each draft, which its row offers to take back (the server checks it when asked).
     let newest = {
         let conn = app.sys.conn();
@@ -776,7 +777,7 @@ fn publish_page(app: &Office, user: &AdminUser, checked: Option<&[String]>, note
     let foreseen = crate::appdata::foresee(&app.sys.conn(), &app.sys.home, &app.sys.name);
     let mut items = vec![];
     let mut publishable = vec![];
-    for p in pending.as_array().into_iter().flatten() {
+    for p in pending["items"].as_array().into_iter().flatten() {
         let name = p["target"].as_str().unwrap_or_default();
         let Ok(target) = Target::parse(name) else { continue };
         let can = changes::may_publish(&actor, &target);
@@ -790,12 +791,17 @@ fn publish_page(app: &Office, user: &AdminUser, checked: Option<&[String]>, note
             "target": name, "kind": p["kind"], "kind_label": kind_label(p["kind"].as_str().unwrap_or_default()),
             "did": migration.map(|c| &c.did), "loses": migration.is_some_and(|c| !c.lost.is_empty()),
             "crumb": crumb, "pairs": pairs, "summary": summary, "actor": p["actor"], "note": p["note"], "can": can,
-            "checked": can && checked.is_none_or(|c| c.iter().any(|t| t == name)), "need": missing_scopes(&actor, &target),
+            "checked": can && checked.as_ref().is_none_or(|c| c.contains(name)), "need": missing_scopes(&actor, &target),
             "entry": entry, "href": super::chat::place(&target),
         }));
         if can {
             publishable.push(target);
         }
+    }
+    // Past what is listed, the rest goes live with what is ticked (`posted_targets`), and is checked with it.
+    let rest = pending["total"].as_u64().unwrap_or(0).saturating_sub(pending["items"].as_array().map_or(0, Vec::len) as u64);
+    if rest > 0 {
+        publishable = may_publish_all(app, &actor).map_err(content::internal)?;
     }
     let check = if items.is_empty() {
         Value::Null
@@ -830,8 +836,33 @@ fn publish_page(app: &Office, user: &AdminUser, checked: Option<&[String]>, note
         .collect();
     drop(conn);
     let ctx = json!({ "items": items, "check": check, "publishable": publishable.len(), "note": note, "error": error,
-        "schedules": schedules, "can_publish": can_publish, "requests": requests });
+        "schedules": schedules, "can_publish": can_publish, "requests": requests, "rest": rest });
     Ok(Out::Page(status, "publish.html", content::shell(app, user, "publish", ctx)))
+}
+
+/// Changes listed on the review at once; the rest are counted, and go live with what is ticked.
+const PENDING_SHOWN: usize = 500;
+
+/// Every change waiting that `actor` may publish, within their reach.
+fn may_publish_all(app: &Office, actor: &crate::auth::Actor) -> Result<Vec<Target>, String> {
+    let conn = app.sys.conn();
+    let mut all = changes::pending_targets(&conn)?;
+    if let Some(reach) = crate::reach::Reach::of(&conn, actor) {
+        all.retain(|t| reach.target(&conn, t));
+    }
+    Ok(all.into_iter().filter(|t| changes::may_publish(actor, t)).collect())
+}
+
+/// What a review form asks to publish: the ticked changes, and, when it listed only some (`rest`), every change
+/// the admin may publish that it did not list (`shown`).
+fn posted_targets(app: &Office, user: &AdminUser, posted: &content::Posted) -> Result<Vec<String>, Out> {
+    let mut targets = posted.fields.get("target").cloned().unwrap_or_default();
+    if posted.one("rest") == "1" {
+        let shown: std::collections::HashSet<&String> = posted.fields.get("shown").into_iter().flatten().collect();
+        let rest = may_publish_all(app, &user.actor()).map_err(content::internal)?;
+        targets.extend(rest.iter().map(Target::to_string).filter(|t| !shown.contains(t)));
+    }
+    Ok(targets)
 }
 
 /// A human name for a version: its document's title, else what it is.
@@ -917,7 +948,7 @@ pub async fn publish(app: Office, Extension(user): Extension<AdminUser>, req: Re
         if !posted.one("at").trim().is_empty() {
             return schedule_blocking(&app, &user, &posted);
         }
-        let targets = posted.fields.get("target").cloned().unwrap_or_default();
+        let targets = posted_targets(&app, &user, &posted)?;
         let note = posted.note(PUBLISH_NOTE);
         // Always a list: an absent `targets` would mean "everything".
         match content::tool(&app, &user, "publish", json!({ "targets": targets, "note": note })) {
@@ -939,7 +970,7 @@ pub async fn schedule(app: Office, Extension(user): Extension<AdminUser>, req: R
 }
 
 fn schedule_blocking(app: &Office, user: &AdminUser, posted: &content::Posted) -> Result<Out, Out> {
-    let targets = posted.fields.get("target").cloned().unwrap_or_default();
+    let targets = posted_targets(app, user, posted)?;
     let note = posted.note(PUBLISH_NOTE);
     let tz = posted.one("tz").trim().parse::<i64>().unwrap_or(0).clamp(-14 * 60, 14 * 60);
     let made = {

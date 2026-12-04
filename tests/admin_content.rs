@@ -137,7 +137,7 @@ async fn a_record_can_be_edited_by_hand_and_lands_as_a_draft() {
     assert_eq!(location(&headers), format!("/admin/r/{id}?saved=1"));
     let r = record(&app, id);
     assert_eq!((r["status"].as_str(), r["data"]["date"].as_str(), r["data"]["title"].as_str()), (Some("changed"), Some("2026-12-06"), Some("春季新品发布会")));
-    let pending = ok(&app, &builder(), "list_pending", json!({}));
+    let pending = ok(&app, &builder(), "list_pending", json!({}))["items"].clone();
     let item = pending.as_array().unwrap().iter().find(|p| p["target"] == format!("record:{id}")).unwrap_or_else(|| panic!("{pending}"));
     assert_eq!(item["actor"], "editor@test", "{item}");
     assert_eq!(item["note"], "后台手动修改", "{item}");

@@ -82,7 +82,7 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<IdArgs>("cancel_schedule", Scope::Publish, "取消一个还没执行的定时发布。"),
             spec::<SetTranslation>("set_translation", Scope::Write, "写一条记录在某种语言里的翻译（草稿，发布后生效）：只传要翻译的文字字段；也可以给这种语言单独的网址名 slug，或用 hide 让它在这种语言里不出现。翻译会记下照着哪个版本的原文译的，原文以后改了，这段翻译就会标成过期。"),
             spec::<TranslationStatus>("translation_status", Scope::Read, "每种语言的翻译情况：哪些记录缺翻译、哪些因为原文改过而过期。翻译前先看这个。"),
-            spec::<NoArgs>("list_pending", Scope::Read, "列出所有待发布的改动：改了什么、谁改的、波及多少记录。一个集合里待发布的记录超过 20 条时合成一行（target 是 records:集合名，带新建、修改、删除各几条和改了哪些字段），发布时就用这个 target。"),
+            spec::<Page>("list_pending", Scope::Read, "列出待发布的改动：改了什么、谁改的、波及多少记录。一个集合里待发布的记录超过 20 条时合成一行（target 是 records:集合名，带新建、修改、删除各几条和改了哪些字段），发布时就用这个 target。一次列一页（items），total 是一共几行，more 为 true 时用 offset 看下一页。"),
             spec::<Publish>("publish", Scope::Publish, "把待发布的改动发布上线：全部，或只发 targets 里列出的几项。发布前整体检查，不通过就什么都不上线。"),
             spec::<TargetArgs>("list_versions", Scope::Read, "列出一个对象的发布历史（最近 30 个版本）。target 形如 record:12、collection:news。"),
             spec::<RestoreVersion>("restore_version", Scope::Write, "把一个历史版本放回草稿，不会直接上线；发布后才生效。已删除的对象也能这样找回。"),
@@ -128,7 +128,7 @@ pub fn specs() -> &'static [ToolSpec] {
             spec::<SetMemberStatus>("set_member_status", Scope::Write, "停用或恢复一个会员（立即生效）：停用后他不能登录，已登录的会话也会失效。"),
             spec::<DeleteMember>("delete_member", Scope::Write, "删除一个会员账号（立即生效，不能撤回）：他再也登录不了，账号、登录状态都没了；他名下的记录留着（owner 还是他的编号，这个编号不会再给别人），他传的文件没有线上内容用到以后会被清掉。confirm 写这个账号的账号名（邮箱或登录名），和 id 对不上就不删。只是不想让他登录的话用 set_member_status 停用，那个能恢复。"),
             spec::<UploadMedia>("upload_media", Scope::Write, "上传图片或 PDF（base64，最大 5 MB）：返回 /uploads/ 路径，可填进 media 字段；图片还返回存下来的宽、高和字节数。照片不用先处理：存的时候会自动扶正、去掉拍摄地点等信息、把最长边缩到 2560 以内并压缩。"),
-            spec::<NoArgs>("list_site_files", Scope::Read, "列出网站的源文件：状态、字节数和行数（有草稿时按草稿）。不含内容，读内容用 get_site_file。"),
+            spec::<Page>("list_site_files", Scope::Read, "列出网站的源文件，按路径排：状态、字节数和行数（有草稿时按草稿）。不含内容，读内容用 get_site_file。一次列一页（items），total 是一共几个文件，more 为 true 时用 offset 看下一页。"),
             spec::<PathArgs>("get_site_file", Scope::Read, "按路径读一个网站文件：内容（有草稿时返回草稿）和状态。"),
             spec::<WriteSiteFile>("write_site_file", Scope::Structure, "新建或替换一个网站文件的草稿，发布后上线。路径：相对路径，字母（区分大小写）、数字和 . _ / -，不能有 ..，最长 200 个字符，不能在 admin/ api/ uploads/ _hc/ 下，也不能叫 mcp。文本文件（html css js mjs jsx ts tsx json svg txt md xml webmanifest map）：content 是文字，最大 1 MB。二进制文件（png jpg jpeg gif webp avif ico woff woff2 ttf otf mp4 webm）：content 是标准 base64，解码后最大 5 MB。`.html` 是 minijinja 模板，按路径访问（/about 对应 about.html 或 about/index.html），可以 extends 或 include 其他文件，用 collection(名字, filter?, sort?, limit?, offset?) 和 record(集合, 编号) 读线上内容，还有 site、request、member。`.jsx/.ts/.tsx` 会转换后提供（去掉 TypeScript，JSX 走 react/jsx-runtime）。写入时检查语法。用户在画板上手动调整过的元素（get_site_file 返回的 hand_edits）要保留：改写会让它们对不上时，工具不写入，先问用户。"),
             spec::<NewPage>("new_page", Scope::Structure, "新建一个网页（草稿，发布后上线），一开始就是这个端自己的样子：和它旁边的页面用同一个版式（extends 同一个 layout），或者照它首页的样子，头部、导航、页脚、字体颜色都一样，中间是空的，只有标题。title 是标题，address 是网址（/pricing、/teacher/help；系统 site 以外的系统要写在端的文件夹里）。返回文件路径（path）、网址（address）和写好的内容。要在中间放什么，再用 edit_site_file 改。"),
@@ -435,7 +435,7 @@ fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, na
         }
         "set_translation" => set_translation(conn, actor, &app.origin, parse(name, args)?),
         "translation_status" => translation_status(conn, parse(name, args)?),
-        "list_pending" => parse::<NoArgs>(name, args).and_then(|_| pending_view(conn)),
+        "list_pending" => parse::<Page>(name, args).and_then(|a| pending_view(conn, actor, a)),
         "publish" => publish(conn, &app.ledger().read(), actor, parse(name, args)?),
         "list_versions" => list_versions(conn, parse(name, args)?),
         "restore_version" => restore_version(conn, actor, parse(name, args)?),
@@ -602,7 +602,7 @@ fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, na
         "get_site_settings" => parse::<NoArgs>(name, args).and_then(|_| get_site_settings(conn)),
         "set_site_settings" => set_site_settings(conn, actor, parse(name, args)?),
         "upload_media" => upload_media(sys, parse(name, args)?),
-        "list_site_files" => parse::<NoArgs>(name, args).and_then(|_| list_site_files(conn)),
+        "list_site_files" => parse::<Page>(name, args).and_then(|a| list_site_files(conn, actor, a)),
         "get_site_file" => get_site_file(sys, conn, parse(name, args)?),
         "write_site_file" => {
             let a: WriteSiteFile = parse(name, args)?;

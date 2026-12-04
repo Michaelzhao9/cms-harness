@@ -125,7 +125,7 @@ async fn deleting_an_end_takes_its_files_with_it_once_published() {
     let done = ok(&app, &builder(), "delete_end", json!({"name": "teacher", "note": "不要老师端了"}));
     assert_eq!(done["files"], 2, "{done}");
     assert_eq!(get_with(&app, "/teacher/", Some(&m)).await.0, StatusCode::OK, "still there until published");
-    let pending = ok(&app, &reader(), "list_pending", json!({})).to_string();
+    let pending = ok(&app, &reader(), "list_pending", json!({}))["items"].to_string();
     assert!(pending.contains("teacher/index.html") && pending.contains("teacher/app.css"), "{pending}");
 
     publish_all(&app);

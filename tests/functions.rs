@@ -260,7 +260,7 @@ async fn a_function_does_not_take_away_what_the_admin_has_waiting_in_a_draft() {
     assert_eq!((draft(b)["name"].as_str(), draft(b)["stock"].as_i64()), (Some("紫砂茶壶"), Some(25)), "a draft that left the stock alone follows the live stock");
 
     // The order changed the very field the restock changes: publishing does not put 100 over it unseen.
-    let pending = ok(&app, &reader(), "list_pending", json!({})).to_string();
+    let pending = ok(&app, &reader(), "list_pending", json!({}))["items"].to_string();
     assert!(pending.contains("stock") || pending.contains("库存"), "the pending change names the field: {pending}");
     let e = err(&app, &builder(), "publish", json!({"note": "上架"}));
     assert!(e.contains(&format!("record:{a}")) && e.contains("库存") && e.contains("25"), "{e}");

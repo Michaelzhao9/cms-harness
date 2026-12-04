@@ -138,7 +138,7 @@ fn the_only_end_of_a_system_takes_its_own_data_and_back_end_along() {
     assert_eq!(out["app_data"], true, "{out}");
     assert!(!dir.join("systems/shop/app.db").exists());
     assert_eq!(names(&app, "staff"), ["鼓"]);
-    let files = ok(&app, &reader(), "list_site_files", json!({ "system": "staff" })).to_string();
+    let files = ok(&app, &reader(), "list_site_files", json!({ "system": "staff" }))["items"].to_string();
     assert!(files.contains("_server/migrations/001-p.sql") && files.contains("b/index.html"), "{files}");
 }
 

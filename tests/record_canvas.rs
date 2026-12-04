@@ -299,7 +299,7 @@ async fn the_previews_tools_reach_a_records_body_and_its_layout_is_its_own() {
     assert!(!theirs.contains("data-hc-canvas") && !theirs.contains("data-hc=\""), "{theirs}");
     assert_eq!(stored(&app, other).get("_page"), None);
     // Nothing of it is a hand edit of the site: the records alone wait to be published.
-    let pending: Vec<String> = ok(&app, &reader(), "list_pending", json!({})).as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
+    let pending: Vec<String> = ok(&app, &reader(), "list_pending", json!({}))["items"].as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
     assert!(!pending.iter().any(|t| t.starts_with("setting:") || t.starts_with("file:")), "{pending:?}");
 
     // Published: a visitor gets the layout with the record, and nothing of the preview.
@@ -344,7 +344,7 @@ async fn an_element_of_the_template_is_styled_for_one_record_alone() {
     }
     assert_eq!(stored(&app, a)["_page"]["els"]["news/_item.html#5"]["style"], json!({ "all": { "color": "#0044cc", "font-size": "72px", "letter-spacing": "0.02em" }, "mobile": { "font-size": "28px" } }));
     assert_eq!(stored(&app, b).get("_page"), None);
-    assert!(!ok(&app, &reader(), "list_pending", json!({})).to_string().contains("setting:canvas"));
+    assert!(!ok(&app, &reader(), "list_pending", json!({}))["items"].to_string().contains("setting:canvas"));
     let (_, _, info) = get_with(&app, "/admin/canvas/info?src=news%2F_item.html%235&page=%2Fnews%2Fa", Some(&s.0)).await;
     assert_eq!(serde_json::from_str::<Value>(&info).unwrap()["tiers"], json!(["mobile"]));
     let (_, _, mine) = get_with(&app, &format!("{base}/news/a"), Some(&s.0)).await;
@@ -358,7 +358,7 @@ async fn an_element_of_the_template_is_styled_for_one_record_alone() {
     assert_eq!(stored(&app, a)["_page"]["els"]["news/_item.html#5"]["style"], json!({ "all": { "color": "#0044cc", "font-size": "72px", "letter-spacing": "0.02em" } }));
     // Said otherwise (no page), the edit is the template's, for every record: a hand edit of the site.
     sent(&app, &s, "/admin/canvas/style", &[("src", "news/_item.html#5"), ("tag", "h1"), ("prop", "font-weight"), ("value", "900")]).await;
-    assert!(ok(&app, &reader(), "list_pending", json!({})).to_string().contains("setting:canvas"));
+    assert!(ok(&app, &reader(), "list_pending", json!({}))["items"].to_string().contains("setting:canvas"));
     publish_all(&app);
     let (live_a, live_b) = (get_text(&app, "/news/a").await, get_text(&app, "/news/b").await);
     assert!(live_a.contains("color:#0044cc") && live_a.contains("font-weight:900"), "{live_a}");
@@ -415,7 +415,7 @@ async fn the_assistants_tool_lays_out_one_record_and_nothing_else() {
     // Nothing else changed: not the other record, not the template, not the site's own hand edits, not its fields.
     assert_eq!(stored(&app, b).get("_page"), None);
     assert_eq!(ok(&app, &reader(), "get_site_file", json!({ "path": "news/_item.html" }))["content"], ITEM);
-    let pending: Vec<String> = ok(&app, &reader(), "list_pending", json!({})).as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
+    let pending: Vec<String> = ok(&app, &reader(), "list_pending", json!({}))["items"].as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
     assert_eq!(pending, [format!("record:{a}")]);
     assert_eq!(data(&app, a)["body"], "<p>甲</p><p>乙</p>");
     // The preview shows it on this record's page, and a person goes on from there with the canvas.

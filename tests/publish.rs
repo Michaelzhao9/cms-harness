@@ -10,7 +10,7 @@ fn one(app: &cms_harness::Shared, title: &str, slug: &str) -> i64 {
 fn nothing_pending_is_a_clear_message() {
     let app = app();
     assert!(err(&app, &builder(), "publish", json!({ "note": "n" })).contains("没有待发布"));
-    assert_eq!(ok(&app, &reader(), "list_pending", json!({})), json!([]));
+    assert_eq!(ok(&app, &reader(), "list_pending", json!({}))["items"], json!([]));
 }
 
 #[test]
@@ -18,14 +18,14 @@ fn structure_then_content_in_one_release() {
     let app = app();
     news(&app);
     let id = one(&app, "开业", "open");
-    let pending = ok(&app, &reader(), "list_pending", json!({}));
+    let pending = ok(&app, &reader(), "list_pending", json!({}))["items"].clone();
     assert_eq!(pending.as_array().unwrap().len(), 2);
     assert_eq!(pending[0]["target"], "collection:news");
     let rel = ok(&app, &builder(), "publish", json!({ "note": "首发" }));
     assert_eq!(rel["published"].as_array().unwrap().len(), 2);
     assert_eq!(ok(&app, &reader(), "get_record", json!({ "id": id }))["status"], "published");
     assert_eq!(ok(&app, &reader(), "get_collection", json!({ "name": "news" }))["status"], "published");
-    assert_eq!(ok(&app, &reader(), "list_pending", json!({})), json!([]));
+    assert_eq!(ok(&app, &reader(), "list_pending", json!({}))["items"], json!([]));
 }
 
 #[test]

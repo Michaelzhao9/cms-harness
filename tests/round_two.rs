@@ -53,7 +53,7 @@ async fn a_module_does_not_change_under_a_function_that_imports_it() {
     // Nor may a function ask a module for what it does not export.
     let e = refused(&app, "_fn/price.js", PRICE_VAT);
     assert!(e.contains("_fn/price.js") && e.contains("vat") && e.contains("_fn/_lib/tax.js"), "{e}");
-    assert_eq!(ok(&app, &reader(), "list_pending", json!({})), json!([]), "none of it was stored");
+    assert_eq!(ok(&app, &reader(), "list_pending", json!({}))["items"], json!([]), "none of it was stored");
 
     // The drafts move over in steps that each fit together; the live function still imports the old name.
     file(&app, "_fn/_lib/tax.js", &format!("{VAT}\nexport const tax = vat;"));

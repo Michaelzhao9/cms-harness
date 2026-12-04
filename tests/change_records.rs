@@ -42,7 +42,7 @@ fn live(app: &Shared, field: &str) -> Vec<Value> {
 }
 
 fn pending(app: &Shared) -> usize {
-    ok(app, &reader(), "list_pending", json!({})).as_array().map_or(0, Vec::len)
+    ok(app, &reader(), "list_pending", json!({}))["items"].as_array().map_or(0, Vec::len)
 }
 
 #[test]

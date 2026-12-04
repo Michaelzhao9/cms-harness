@@ -106,7 +106,7 @@ async fn a_migration_the_data_cannot_take_stops_the_release_and_changes_nothing(
     assert_eq!(copies(&app), 0, "a release that is stopped copies nothing aside");
     let (status, _, body) = get(&app, "/api/products", None).await;
     assert_eq!((status.as_u16(), &body["items"][0]["name"]), (200, &json!("鼓")), "the live site still runs the code it had: {body}");
-    let waiting = ok(&app, &builder(), "list_pending", json!({})).to_string();
+    let waiting = ok(&app, &builder(), "list_pending", json!({}))["items"].to_string();
     assert!(waiting.contains("002-sku.sql") && waiting.contains("products.js"), "the drafts wait as they were: {waiting}");
 
     // Mended, the same release goes live whole: the data copied aside first, the tables changed, the new code live.

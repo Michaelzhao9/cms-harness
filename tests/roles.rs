@@ -73,12 +73,12 @@ fn a_limited_admin_changes_templates_functions_and_structure_in_their_surfaces()
     ok(&app, &who, "set_end", json!({ "name": "teacher", "title": "教师端", "note": "改名" }));
     assert!(ok(&app, &who, "check_end", json!({ "end": "teacher" }))["ok"].is_boolean());
     // What waits is theirs to publish, the surface's new name among it.
-    let pending: Vec<String> = ok(&app, &who, "list_pending", json!({})).as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
+    let pending: Vec<String> = ok(&app, &who, "list_pending", json!({}))["items"].as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
     for t in ["file:teacher/index.html", "file:teacher/_fn/grade.js", "collection:grades", "view:grades_board", "setting:ends"] {
         assert!(pending.iter().any(|p| p == t), "{t} is not among {pending:?}");
     }
     ok(&app, &who, "publish", json!({ "note": "老师端的改动" }));
-    assert!(ok(&app, &who, "list_pending", json!({})).as_array().unwrap().is_empty());
+    assert!(ok(&app, &who, "list_pending", json!({}))["items"].as_array().unwrap().is_empty());
     let ends = ok(&app, &builder(), "list_ends", json!({}));
     assert!(ends.as_array().unwrap().iter().any(|e| e["name"] == "teacher" && e["title"] == "教师端" && e["status"] == "published"), "{ends}");
 }
@@ -137,11 +137,11 @@ fn a_limited_admin_changes_nothing_outside_their_surfaces() {
         assert_eq!(call(&app, &who, tool, args.clone()).unwrap_err(), NOT_THEIRS, "{tool} {args}");
     }
     // Nothing was drafted by any of it.
-    assert!(ok(&app, &builder(), "list_pending", json!({})).as_array().unwrap().is_empty());
+    assert!(ok(&app, &builder(), "list_pending", json!({}))["items"].as_array().unwrap().is_empty());
     // The list of surfaces is not theirs to publish while another surface's change waits in it.
     ok(&app, &builder(), "set_end", json!({ "name": "student", "title": "学员端", "note": "改名" }));
     ok(&app, &who, "set_end", json!({ "name": "teacher", "title": "教师端", "note": "改名" }));
-    assert!(!ok(&app, &who, "list_pending", json!({})).as_array().unwrap().iter().any(|p| p["target"] == "setting:ends"));
+    assert!(!ok(&app, &who, "list_pending", json!({}))["items"].as_array().unwrap().iter().any(|p| p["target"] == "setting:ends"));
     assert!(call(&app, &who, "publish", json!({ "targets": ["setting:ends"], "note": "发" })).is_err());
     assert_eq!(call(&app, &who, "discard_draft", json!({ "target": "setting:ends" })).unwrap_err(), NOT_THEIRS);
 }
@@ -319,7 +319,7 @@ async fn an_editor_is_refused_by_address_what_is_an_admins() {
         }
     }
     // Nothing came of any of it.
-    assert!(ok(&app, &builder(), "list_pending", json!({})).as_array().unwrap().is_empty());
+    assert!(ok(&app, &builder(), "list_pending", json!({}))["items"].as_array().unwrap().is_empty());
     assert_eq!(ok(&app, &builder(), "list_members", json!({}))["total"], 0);
     assert_eq!(app.ledger().conn().query_row("SELECT count(*) FROM admins", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
 }

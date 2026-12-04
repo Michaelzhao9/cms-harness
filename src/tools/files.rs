@@ -277,12 +277,18 @@ pub(super) fn no_file(path: &str) -> String {
     format!("站点文件“{path}”不存在或已删除，请先用 list_site_files 查看现有文件。")
 }
 
-pub(super) fn list_site_files(conn: &Connection) -> Result<Value, String> {
+pub(super) fn list_site_files(conn: &Connection, actor: &Actor, page: Page) -> Result<Value, String> {
     let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
     let mut stmt = conn.prepare("SELECT path FROM site_files WHERE published IS NOT NULL OR draft IS NOT NULL ORDER BY path").map_err(fail)?;
-    let paths: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
+    let mut paths: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(fail)?.collect::<Result<_, _>>().map_err(fail)?;
+    // An actor with surfaces of their own is told of the files within them, and counted so.
+    if let Some(reach) = crate::reach::Reach::of(conn, actor) {
+        paths.retain(|p| reach.file(p));
+    }
+    let total = paths.len();
     let mut out = vec![];
-    for path in paths {
+    // Only the files of the page are read.
+    for path in paths.drain(page.range(total)) {
         let Some((status, content)) = site_file(conn, &path)? else { continue };
         match content {
             crate::site::Stored::Text(text) if !crate::site::is_binary(&path) => {
@@ -291,7 +297,7 @@ pub(super) fn list_site_files(conn: &Connection) -> Result<Value, String> {
             stored => out.push(json!({ "path": path, "status": status, "bytes": stored.size(&path), "binary": true })),
         }
     }
-    Ok(Value::Array(out))
+    Ok(page.answer(out, total))
 }
 
 pub(super) fn get_site_file(sys: &crate::System, conn: &Connection, a: PathArgs) -> Result<Value, String> {
