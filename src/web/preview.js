@@ -799,7 +799,13 @@
     render();
   };
   // A look for every element a key names: written into a template element's own style, a drawn one's into the sheet.
-  const setProp = (key, prop, v) => (key.includes(" ") ? paint(key, prop, v) : setAll(matches(key), prop, v));
+  // The key is kept as one the canvas changed in this load: the checks measure it at once, as they do the elements
+  // the server marks as edited (`data-hc`), which it does only when the page loads again.
+  const touched = create(null);
+  const setProp = (key, prop, v) => {
+    touched[key] = true;
+    return key.includes(" ") ? paint(key, prop, v) : setAll(matches(key), prop, v);
+  };
   // The element a message from the admin names: the selected one when it is that key's.
   const elOf = (key) => (sel && sel.isConnected && selKey === key ? sel : nth(matches(key), 0));
   const STYLE = ["color", "backgroundColor", "fontSize", "fontWeight", "fontStyle", "textDecorationLine", "textAlign", "lineHeight", "borderRadius", "boxShadow", "fontFamily",
@@ -1604,7 +1610,9 @@
   let lastWarn = "";
   function check() {
     const all = document.querySelectorAll("[data-hc-src]");
-    const edited = filter(all, (el) => el.dataset.hc || /translate|width|height/.test(el.getAttribute("style") || ""));
+    const edited = filter(all, (el) => el.dataset.hc || touched[el.dataset.hcSrc] === true || /translate|width|height/.test(el.getAttribute("style") || ""));
+    // A drawn element's look is kept in the sheet under its key: those the canvas changed in this load are checked too.
+    for (const key in touched) if (key.includes(" ")) each(matches(key), (el) => { if (!includes(edited, el)) add(edited, el); });
     const width = document.documentElement.clientWidth;
     const content = filter(all, (el) => {
       const b = el.getBoundingClientRect();
@@ -1614,7 +1622,8 @@
     each(edited, (el) => {
       const b = el.getBoundingClientRect();
       if (!b.width || !b.height) return;
-      const src = el.dataset.hcSrc;
+      const src = keyOf(el);
+      if (!src) return;
       if (b.right > width + 1 || b.left < -1) add(items, { src, kind: "overflow" });
       const text = (el.innerText || "").trim();
       if (text && parseFloat(getComputedStyle(el).fontSize) < MIN_TEXT) add(items, { src, kind: "small" });

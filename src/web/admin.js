@@ -62,6 +62,9 @@ function form(fields) {
 const log = $('[data-log]');
 const composer = $('[data-composer]');
 const ask = $('[data-ask]');
+// Whether a chat model is set up (the page says so, then every view of the chat): what asks the assistant shows only
+// then.
+let hasModel = !!ask && !ask.hasAttribute('data-no-model');
 const ctxInput = $('[data-ctx]');
 const chipsBox = $('[data-chips]');
 const errorBox = $('[data-chat-error]');
@@ -798,7 +801,8 @@ function apply(view) {
   }
   if (!view.running) shut.clear();
   setRunning(view.running);
-  if (!view.model && ask) ask.disabled = true;
+  hasModel = !!view.model && !!ask;
+  if (!hasModel && ask) ask.disabled = true;
   for (const el of $$('[data-status-label]')) el.textContent = view.status.label;
   setPhase(view.running ? view.status.phase : '', view.status.word);
   const step = $('[data-status-step]');
@@ -1838,6 +1842,7 @@ function placeBarSoon() {
 
 function fillBar() {
   barSize = null;
+  $('[data-c-ai]', cbar).hidden = !hasModel;
   const s = csel.style;
   $('[data-c-size]', cbar).value = parseInt(s.fontSize, 10) || '';
   for (const b of $$('[data-c-toggle]', cbar)) {
@@ -2534,7 +2539,7 @@ function closeCtx() {
 function openCtx(x, y) {
   if (!ctx || !csel || !frame) return;
   const text = !csel.child && csel.tag !== 'img';
-  const shows = { write: text, crop: csel.tag === 'img', library: csel.tag === 'img', up: csel.path.length > 0, ai: !!ask };
+  const shows = { write: text, crop: csel.tag === 'img', library: csel.tag === 'img', up: csel.path.length > 0, ai: hasModel };
   // Drawn by the page's script: its words when they are one piece, its look; nothing that rewrites where it is.
   if (csel.drawn) Object.assign(shows, { write: csel.drawn.write, crop: false, library: false, duplicate: false, earlier: false, later: false, remove: false });
   for (const b of $$('[data-ctx-do]', ctx)) b.hidden = b.dataset.ctxDo in shows && !shows[b.dataset.ctxDo];

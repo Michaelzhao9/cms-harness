@@ -40,7 +40,7 @@
 <ul class="files" aria-label="{{ '要发送的文件'|t }}" data-file-list hidden></ul>
 <div class="chips" data-chips hidden></div>
 <label class="sr" for="ask">{{ "要改什么"|t }}</label>
-<textarea id="ask" name="text" rows="2" placeholder="{{ ('正在处理…'|t) if chat.running else ('想改什么，直接说。文件和图片可以拖进来。'|t) }}"{% if chat.running or not chat.model %} disabled{% endif %} data-ask></textarea>
+<textarea id="ask" name="text" rows="2" placeholder="{{ ('正在处理…'|t) if chat.running else ('想改什么，直接说。文件和图片可以拖进来。'|t) }}"{% if chat.running or not chat.model %} disabled{% endif %}{% if not chat.model %} data-no-model{% endif %} data-ask></textarea>
 <div class="tools">
 <label class="ib attach" aria-label="{{ '添加文件'|t }}"><input type="file" name="files" multiple class="sr" data-files>{{ i.icon("paperclip", 18) }}</label>
 <button type="button" class="ib js-only" aria-label="{{ '在预览里点选元素'|t }}" aria-pressed="false" data-pick>{{ i.icon("cursor", 18) }}</button>

@@ -178,6 +178,21 @@ async fn without_a_model_the_page_says_how_to_configure_one_and_the_rest_works()
     assert!(body.contains("还没有配置对话用的模型"), "{body}");
 }
 
+/// What asks the assistant about an element of the preview ("Ask AI" on the canvas's bar and in its menu) shows only
+/// where a model is set up: the page says which on the chat's box (`data-no-model`), and the admin's script follows
+/// that and then each view of the chat.
+#[tokio::test]
+async fn the_page_says_whether_a_model_is_set_up_for_what_asks_the_assistant() {
+    let app = app();
+    seed(&app);
+    let s = admin_session(&app, "builder").await;
+    let (_, _, page) = get_with(&app, "/admin", Some(&s.0)).await;
+    assert!(page.contains(" data-no-model data-ask>"), "{page}");
+    with_model(&app, vec![], None);
+    let (_, _, page) = get_with(&app, "/admin", Some(&s.0)).await;
+    assert!(page.contains(" data-ask>") && !page.contains("data-no-model"), "{page}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_posted_message_runs_a_turn_and_the_event_stream_sends_steps_and_changes() {
     let app = app();
