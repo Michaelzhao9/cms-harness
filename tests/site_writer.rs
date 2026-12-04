@@ -1329,8 +1329,9 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// A binary a wrap held back, kept beside the database, is sent by no door, live or in the preview: not whole, not
-/// in parts, not in the review's picture of a change (a held picture), not on the pictures screen nor in the canvas's
-/// library (which show pictures through the preview, and list uploads). A take-out hands it back whole in `held-back/`.
+/// in parts, not in the review's picture of a change (a held picture, which the review does not ask for), not on the
+/// pictures screen nor in the canvas's library (which show pictures through the preview, and list uploads). A
+/// take-out hands it back whole in `held-back/`.
 /// The list published without it opens nothing; the un-hold published opens it, whole and in parts, and only then.
 /// (The preview shows the drafts: once the un-hold is drafted, it shows the file as it will be.)
 #[tokio::test]
@@ -1339,11 +1340,15 @@ async fn a_held_back_binary_beside_the_database_is_sent_by_no_door_until_its_un_
     let app = open_app();
     let (db, logo) = (picture(3000, 7), picture(100, 1));
     // `scan.PNG`: a picture by its bytes and to the review, but of a kind no site serves as written, so held back.
-    let files: [(&str, &[u8]); 4] = [("index.html", b"<h1>Hi</h1><img src=\"/logo.png\">"), ("logo.png", &logo), ("data.db", &db), ("scan.PNG", &logo)];
+    // `spare.png`: a picture no page uses, which the pictures screen lists as unused.
+    let files: [(&str, &[u8]); 5] = [("index.html", b"<h1>Hi</h1><img src=\"/logo.png\">"), ("logo.png", &logo), ("data.db", &db), ("scan.PNG", &logo), ("spare.png", &logo)];
     let out = ok(&app, &builder(), "wrap_project", wrap_args(&zip_of(&files)));
     assert!(matches!(cms_harness::site::stored(&app.site().conn(), Mode::Preview, "data.db").unwrap(), Some(Stored::Blob(_))), "kept beside the database: {out}");
-    publish_all(&app);
     let s = admin_session(&app, "builder").await;
+    // The review shows the picture of a change a page uses, and asks for none of a held one, which would not load.
+    let review = get_with(&app, "/admin/publish", Some(&s.0)).await.2;
+    assert!(review.contains("picture?path=logo.png") && !review.contains("picture?path=scan.PNG"), "{review}");
+    publish_all(&app);
     let base = preview_base(&app, &s.0).await;
     let shut = |app: &Shared, s: &(String, String), base: &str, preview: bool, when: &'static str| {
         let (app, s, base) = (app.clone(), s.clone(), base.to_string());
@@ -1365,6 +1370,8 @@ async fn a_held_back_binary_beside_the_database_is_sent_by_no_door_until_its_un_
                 let (code, _, page) = get_with(&app, screen, Some(&s.0)).await;
                 assert!(code == StatusCode::OK && !page.contains("data.db"), "{screen} {when}: {code} {page}");
             }
+            let (code, _, unused) = get_with(&app, "/admin/pictures?group=unused", Some(&s.0)).await;
+            assert!(code == StatusCode::OK && unused.contains("spare.png") && !unused.contains("scan.PNG"), "the unused pictures, {when}: {code} {unused}");
         }
     };
     assert_eq!(get_with(&app, &format!("{base}/logo.png"), Some(&s.0)).await.0, StatusCode::OK, "the preview sends what a page uses");

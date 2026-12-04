@@ -800,7 +800,10 @@ fn publish_page(app: &Office, user: &AdminUser, checked: Option<&[String]>, note
         let picture = match &target {
             Target::File(path) if picture_file(path) => {
                 let at = |live: &str| format!("/admin/publish/picture{}", content::query_string(&[("path", path), ("live", live)]));
-                json!({ "old": (p["kind"] != "created").then(|| at("1")), "new": (p["kind"] != "deleted").then(|| at("")) })
+                // A held-back picture is not sent (`publish_picture`), so not asked for: as it is live, or as it will be.
+                let shown = |mode| !crate::site::held_back(&app.sys.read(), mode, path);
+                let (old, new) = (p["kind"] != "created" && shown(crate::site::Mode::Live), p["kind"] != "deleted" && shown(crate::site::Mode::Preview));
+                json!({ "old": old.then(|| at("1")), "new": new.then(|| at("")) })
             }
             _ => Value::Null,
         };
