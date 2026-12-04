@@ -151,3 +151,30 @@ async fn the_sites_own_api_answers_inside_the_preview() {
     assert_eq!((status, not_theirs["error"].as_str().map(|e| e.replace("ledgers", "nothing"))), (axum::http::StatusCode::NOT_FOUND, none["error"].as_str().map(String::from)), "answered as one there is none of");
     assert_eq!(get(&app, &format!("{base}/api/v1/content/members"), None).await.0, axum::http::StatusCode::NOT_FOUND);
 }
+
+/// A visitor's kept answer of the content API and the preview's reading of the drafts stay apart: the preview is
+/// given no kept answer, and what it reads is kept for no visitor.
+#[tokio::test]
+async fn the_preview_neither_takes_nor_leaves_a_visitors_kept_answer() {
+    let app = app();
+    let b = builder();
+    ok(&app, &b, "create_collection", json!({ "name": "posts", "title": "文章", "read": "public", "note": "n", "fields": [{ "name": "title", "title": "标题", "type": "text" }] }));
+    ok(&app, &b, "create_record", json!({ "collection": "posts", "data": { "title": "已发布" }, "note": "n" }));
+    publish_all(&app);
+    let read = |path: String| {
+        let app = app.clone();
+        async move {
+            let (status, headers, list) = get(&app, &path, None).await;
+            (status.as_u16(), headers.get("x-cms-cache").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default(), list["total"].as_i64())
+        }
+    };
+    assert_eq!(read("/api/v1/content/posts".into()).await, (200, "miss".into(), Some(1)));
+    assert_eq!(read("/api/v1/content/posts".into()).await, (200, "hit".into(), Some(1)));
+    // A draft no visitor sees yet.
+    ok(&app, &b, "create_record", json!({ "collection": "posts", "data": { "title": "草稿" }, "note": "n" }));
+    let base = preview_base(&app, &admin_session(&app, "builder").await.0).await;
+    assert_eq!(read(format!("{base}/api/v1/content/posts")).await, (200, String::new(), Some(2)), "the drafts, not the visitor's kept answer");
+    assert_eq!(read(format!("{base}/api/v1/content/posts?limit=5")).await, (200, String::new(), Some(2)));
+    assert_eq!(read("/api/v1/content/posts?limit=5".into()).await, (200, "miss".into(), Some(1)), "the preview left no answer behind");
+    assert_eq!(read("/api/v1/content/posts".into()).await.2, Some(1));
+}
