@@ -79,6 +79,8 @@ const SAMPLE_BYTES: usize = 64 << 20;
 const MAX_FIELDS: usize = 1000;
 /// The top navigation is its first this many links.
 const MAX_NAV: usize = 200;
+/// The languages recognizing keeps apart, each with its home page: the first met.
+pub const MAX_LANGS: usize = 64;
 /// The words of at most this many links and filter entries are kept, each this long at most: what tells a value
 /// that has a page of its own (`kind_of`).
 const MAX_WORDS: usize = 100_000;
@@ -1023,7 +1025,7 @@ fn nav_links(src: &str, t: &Tree, from: &str, files: &Files) -> Vec<(String, Str
         if !inside {
             continue;
         }
-        let words = text_of(src, t, i);
+        let words: String = text_of(src, t, i).chars().take(TITLE_CHARS).collect();
         if let (false, Some(to)) = (words.is_empty(), attr(src, e, "href").and_then(|h| resolve(files, from, h))) {
             if seen.insert(to.clone()) {
                 out.push((to, words));
@@ -1140,9 +1142,11 @@ fn natural(a: &str, b: &str) -> std::cmp::Ordering {
     x.len().cmp(&y.len()).then_with(|| a.cmp(b))
 }
 
-/// A page's language, from `<html lang>`: its first part, lower case (`zh-CN` is `zh`); "" when it says none.
+/// A page's language, from `<html lang>`: its first part, lower case (`zh-CN` is `zh`); "" when it says none or
+/// what it says is no language tag (one to eight letters).
 fn lang_of_page(src: &str, t: &Tree) -> String {
-    t.els.iter().find(|e| e.name == "html").and_then(|e| attr(src, e, "lang")).map(|l| l.trim().split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase()).unwrap_or_default()
+    let l = t.els.iter().find(|e| e.name == "html").and_then(|e| attr(src, e, "lang")).and_then(|l| l.trim().split(['-', '_']).next()).unwrap_or_default();
+    if (1..=8).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_alphabetic()) { l.to_ascii_lowercase() } else { String::new() }
 }
 
 // ---- the whole surface ----
@@ -1476,6 +1480,8 @@ fn work(input: &Input, texts: &Texts, stop: &dyn Fn() -> bool) -> Result<Option<
     let mut forms = Forms::default();
     let mut words: HashSet<String> = HashSet::new();
     let mut homes: HashMap<String, Home> = HashMap::new();
+    // The languages kept apart: the first `MAX_LANGS` met (besides none); a page in another is in none.
+    let (mut known, mut cut): (HashSet<String>, bool) = (HashSet::from([String::new()]), false);
     let mut titles: HashMap<String, Titles> = HashMap::new();
     let mut facts: Vec<Facts> = Vec::with_capacity(pages.len());
     let (mut shapes, mut stopped) = (Shapes::default(), false);
@@ -1486,7 +1492,15 @@ fn work(input: &Input, texts: &Texts, stop: &dyn Fn() -> bool) -> Result<Option<
         }
         let path = pages[i];
         let t = parse(src);
-        let lang = lang_of_page(src, &t);
+        let mut lang = lang_of_page(src, &t);
+        if !known.contains(&lang) {
+            if known.len() <= MAX_LANGS {
+                known.insert(lang.clone());
+            } else {
+                lang.clear();
+                cut = true;
+            }
+        }
         let depth = if path.rsplit('/').next() == Some("index.html") { path.matches('/').count() } else { usize::MAX };
         if homes.get(&lang).is_none_or(|h| depth < h.0) {
             homes.insert(lang.clone(), (depth, i, nav_links(src, &t, path, &files)));
@@ -1510,7 +1524,7 @@ fn work(input: &Input, texts: &Texts, stop: &dyn Fn() -> bool) -> Result<Option<
     for (path, text) in &input.css {
         css_pictures(&mut named, &files, path, text);
     }
-    let Some((lens, mut summary)) = found(&input.end, &pages, &at, texts, facts, homes, titles, &input.lens, &files, &words, stop)? else { return Ok(None) };
+    let Some((lens, mut summary)) = found(&input.end, &pages, &at, texts, facts, homes, titles, &input.lens, &files, &words, cut, stop)? else { return Ok(None) };
     let used = named.values().filter(|(p, c)| !p.is_empty() || !c.is_empty()).count();
     summary["pictures"] = json!({ "files": named.len(), "used": used, "unused": named.len().saturating_sub(used) });
     summary["forms"] = forms.json();
@@ -1667,7 +1681,7 @@ fn heading_of(f: &Family, pages: &[&str], texts: &Texts, suffix: Option<&str>) -
 /// `recognize`, from what one reading of each page gave (`facts`, in the order of `pages`) and the home page of
 /// each language (`homes`); `words` are those of the links and filter entries (`link_words`).
 #[allow(clippy::too_many_arguments)]
-fn found(end: &str, pages: &[&str], at: &At, texts: &Texts, mut facts: Vec<Facts>, homes: HashMap<String, Home>, titles: HashMap<String, Titles>, old: &Value, files: &Files, words: &HashSet<String>, stop: &dyn Fn() -> bool) -> Result<Option<(Value, Value)>, String> {
+fn found(end: &str, pages: &[&str], at: &At, texts: &Texts, mut facts: Vec<Facts>, homes: HashMap<String, Home>, titles: HashMap<String, Titles>, old: &Value, files: &Files, words: &HashSet<String>, cut: bool, stop: &dyn Fn() -> bool) -> Result<Option<(Value, Value)>, String> {
     let corrections = if old["corrections"].is_object() { old["corrections"].clone() } else { json!({ "families": {}, "pages": {} }) };
     let langs: Vec<String> = facts.iter_mut().map(|f| std::mem::take(&mut f.lang)).collect();
     for (i, f) in facts.iter_mut().enumerate() {
@@ -2035,12 +2049,19 @@ fn found(end: &str, pages: &[&str], at: &At, texts: &Texts, mut facts: Vec<Facts
         }
         v
     }));
-    let lens = json!({
+    let mut lens = json!({
         "about": ABOUT,
         "frames": frames_json,
         "families": families,
         "corrections": corrections,
     });
+    let mut langs_cut: Vec<Value> = old["langs_cut"].as_array().into_iter().flatten().filter(|e| *e != end).cloned().collect();
+    if cut {
+        langs_cut.push(json!(end));
+    }
+    if !langs_cut.is_empty() {
+        lens["langs_cut"] = json!(langs_cut);
+    }
     let in_families: usize = fams.iter().zip(&kept).filter(|(_, k)| **k).map(|(f, _)| f.members.len()).sum();
     let orphaned = orphans(&lens);
     let mut summary = json!({ "families": found, "listing_pages": listings, "single_pages": pages.len().saturating_sub(in_families), "pages": pages.len() });
@@ -2052,7 +2073,7 @@ fn found(end: &str, pages: &[&str], at: &At, texts: &Texts, mut facts: Vec<Facts
 }
 
 /// What the lens says of itself, for a person who opens it.
-const ABOUT: &str = "认网站认出来的：每组页面（family）是一条规则，signature 是这组页面在框架之外共同骨架的样子（框架见 frames），fields 里每个字段的 places 是它在页面里的位置（元素一层层的路径，不是文件里的字节位置；[*] 是一组重复的东西，比如一组图片），values 是这个字段见到的几个值。sample_pages 是这组的几个页面，下次认的时候这组照着它们留住自己的 id。frames 是每种语言的页面共有的框架（页头、页脚、导航）。listing_of 写着的组是列出另一组的列表页，不是写出来的内容。members 写着的组是导航直接连到的单独页面（关于我们、联系我们这类），这些页面就在这一组。字段的 title_suffix 是网站名（大多数页面标题结尾共有的那几个字），显示标题时去掉；改了标题写回页面时，结尾要接回它。corrections 是人改过的：families 里按组的 id 改名字（name）、隐藏（hidden）、说它是不是列表页（listing_of：另一组的 id，或者 false）、新建一组（made：true，再在 pages 里把页面放进这个 id），fields 里按字段 id 改名字、类型（kind）、隐藏；pages 里把某个页面放进某一组（写组的 id）或不放进任何一组（写空字符串）。重新认网站时只重算上面这些规则，corrections 原样留着；对不上现在认出来的组和字段的，照样留着，read_recognized 的 orphaned 列出它们。";
+const ABOUT: &str = "认网站认出来的：每组页面（family）是一条规则，signature 是这组页面在框架之外共同骨架的样子（框架见 frames），fields 里每个字段的 places 是它在页面里的位置（元素一层层的路径，不是文件里的字节位置；[*] 是一组重复的东西，比如一组图片），values 是这个字段见到的几个值。sample_pages 是这组的几个页面，下次认的时候这组照着它们留住自己的 id。frames 是每种语言的页面共有的框架（页头、页脚、导航）。listing_of 写着的组是列出另一组的列表页，不是写出来的内容。members 写着的组是导航直接连到的单独页面（关于我们、联系我们这类），这些页面就在这一组。字段的 title_suffix 是网站名（大多数页面标题结尾共有的那几个字），显示标题时去掉；改了标题写回页面时，结尾要接回它。langs_cut 写着的端语言太多，只分开了先见到的几种，其余语言的页面当作没写语言。corrections 是人改过的：families 里按组的 id 改名字（name）、隐藏（hidden）、说它是不是列表页（listing_of：另一组的 id，或者 false）、新建一组（made：true，再在 pages 里把页面放进这个 id），fields 里按字段 id 改名字、类型（kind）、隐藏；pages 里把某个页面放进某一组（写组的 id）或不放进任何一组（写空字符串）。重新认网站时只重算上面这些规则，corrections 原样留着；对不上现在认出来的组和字段的，照样留着，read_recognized 的 orphaned 列出它们。";
 
 /// What a person corrected that no longer meets what was recognized: a family that is not there, a field its
 /// family does not have, a page put into a family that is not there, a list page said to list one that is not
@@ -2693,6 +2714,9 @@ struct Lookup<'a> {
     index: Index,
     /// Each language's frame.
     frames: HashMap<&'a str, Vec<u64>>,
+    /// The languages the families are in, when recognizing met more than `MAX_LANGS` (`langs_cut`): a page in
+    /// another was counted as in none.
+    cut: Option<HashSet<&'a str>>,
     /// The pages a family names as its own (`members`: the pages of their own the navigation links to).
     members: HashMap<&'a str, &'a Value>,
 }
@@ -2711,7 +2735,8 @@ impl<'a> Lookup<'a> {
         }
         let frames = lens["frames"].as_array().into_iter().flatten().filter(|f| f["end"] == end).filter_map(|f| Some((f["lang"].as_str()?, unhex(&f["signature"])))).collect();
         let members = families.iter().flat_map(|f| f["members"].as_array().into_iter().flatten().filter_map(move |p| Some((p.as_str()?, *f)))).collect();
-        Lookup { lens, families, sigs, rare, index, frames, members }
+        let cut = lens["langs_cut"].as_array().is_some_and(|c| c.iter().any(|e| e == end)).then(|| families.iter().map(|f| f["lang"].as_str().unwrap_or_default()).collect());
+        Lookup { lens, families, sigs, rare, index, frames, cut, members }
     }
 
     /// The family page `path` (its skeleton `sig`, its language `lang`) is in: where a person put it (`""` for none)
@@ -2730,6 +2755,10 @@ impl<'a> Lookup<'a> {
         if let Some(f) = self.members.get(path) {
             return Some(f);
         }
+        let lang = match &self.cut {
+            Some(kept) if !kept.contains(lang) => "",
+            _ => lang,
+        };
         let own = minus(sig, self.frames.get(lang).map(Vec::as_slice).unwrap_or_default());
         best(self.index.near(&self.rare, &own).into_iter().filter(|k| self.families[*k]["lang"].as_str().unwrap_or_default() == lang).map(|k| (jaccard(&own, &self.sigs[k]), self.families[k])))
     }

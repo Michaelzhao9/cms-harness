@@ -136,6 +136,53 @@ fn an_attribute_written_twice_is_read_as_a_browser_reads_it() {
     assert_eq!(read["lists"][0]["rows"][0]["values"].as_object().map(|v| v.values().any(|x| x == "img/a1.jpg")), Some(true), "{read:#}");
 }
 
+/// Pages in 200 languages, three a language, the first of them a home page of its own with a menu, and three in a
+/// language written a megabyte long: recognizing keeps the languages it meets first, `MAX_LANGS` of them (so as
+/// many home pages, one a language), and counts a page in any other, or in a language that is no language tag, as
+/// written in none.
+#[test]
+fn a_site_in_hundreds_of_languages_keeps_no_more_than_its_bound() {
+    let word = |mut k: usize| {
+        let mut w = String::new();
+        loop {
+            w.push((b'a' + (k % 26) as u8) as char);
+            k /= 26;
+            if k == 0 {
+                return w;
+            }
+        }
+    };
+    let mut files = vec![];
+    for k in 0..200 {
+        let lang = format!("q{}", word(k));
+        for (n, name) in ["index", "one", "two"].iter().enumerate() {
+            let menu = "<nav class=\"menu\"><a href=\"index.html\">Home</a><a href=\"one.html\">One</a><a href=\"two.html\">Two</a></nav>";
+            files.push((format!("{lang}/{name}.html"), format!("<!DOCTYPE html><html lang=\"{lang}\"><head><title>{name} {k}</title></head><body>{menu}<main><h1>{name} {k}</h1><p class=\"text\">Text {k} {n}.</p></main></body></html>")));
+        }
+    }
+    let long = "x".repeat(1 << 20);
+    for n in 0..3 {
+        files.push((format!("long-{n}.html"), format!("<!DOCTYPE html><html lang=\"{long}\"><head><title>Long {n}</title></head><body><main><h1>Long {n}</h1><p class=\"text\">Text {n}.</p></main></body></html>")));
+    }
+    let wrapped = wrap_as(&app(), &builder(), "", &files).unwrap();
+    let families = wrapped["recognized"]["families"].as_array().unwrap_or_else(|| panic!("{}", wrapped["recognized"]));
+    let langs: std::collections::BTreeSet<&str> = families.iter().map(|f| f["lang"].as_str().unwrap_or_default()).collect();
+    assert!(langs.len() <= cms_harness::recognize::MAX_LANGS + 1, "{} languages, the first {:?}", langs.len(), langs.iter().take(5).collect::<Vec<_>>());
+    assert!(langs.iter().all(|l| l.len() <= 8), "a language tag is a few letters; the longest kept: {:?}", langs.iter().map(|l| l.len()).max());
+}
+
+/// Twelve pages that say no language and one of their shape that says English: the English page is no row of the
+/// list of pages in no language, since the languages were not over their bound and English was kept apart.
+#[test]
+fn a_page_in_a_language_kept_apart_is_no_row_of_a_list_in_another() {
+    let item = |i: usize| page(&format!("Item {i}"), &format!("<h1>Item {i}</h1><p class=\"price\">{}</p><p class=\"text\">Text {i}.</p>", 100 + i));
+    let mut files: Vec<(String, String)> = (1..=12).map(|i| (format!("item-{i}.html"), item(i))).collect();
+    files.push(("en-item.html".to_string(), item(13).replace("<html>", "<html lang=\"en\">")));
+    let (wrapped, read) = wrap_and_read("one page in English", files);
+    assert_eq!(read["lists"][0]["pages"], 12, "{:#}", wrapped["recognized"]);
+    assert!(read["other_pages"].as_array().is_some_and(|o| o.iter().any(|p| p == "en-item.html")), "{read:#}");
+}
+
 /// Pages that each have a shape of their own: their classes are words, so no two pages share a skeleton.
 fn own_shapes(n: usize) -> Vec<(String, String)> {
     let word = |mut i: usize| {
