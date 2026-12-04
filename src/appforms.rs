@@ -18,7 +18,7 @@
 use crate::appdata::json_of;
 use crate::auth::Actor;
 use crate::db::Connection;
-use crate::owndb::{Begin, Column, Driver, Fail, Want};
+use crate::owndb::{Begin, Column, Driver, Ends, Fail, Want};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
@@ -521,14 +521,54 @@ pub fn list(app: &mut dyn Driver, form: Option<&Form>, t: &Table, ask: &Ask) -> 
     Ok(json!({ "table": t.name, "key": key, "items": items, "total": total, "more": more, "columns": t.described(), "locked": t.locked() }))
 }
 
+/// Where a change asks after its commit, should the commit get no answer (`Driver::committed`): a new connection to
+/// the same database, and the environment's name, which begins each commit's own (`appdata::Own::new`).
+pub struct After<'a> {
+    pub pool: &'a crate::owndb::Pool,
+    pub harness: &'a str,
+}
+
+impl After<'_> {
+    /// Commits the open transaction, which wrote a change and its history entries `noted`. A commit that got no
+    /// answer is asked after by its ticket on a new connection, for `SETTLE` at most; one still not known then is
+    /// said not known, never not made: the entries were written with the change, kept with it or not at all, and
+    /// tell later which it was.
+    fn commit(&self, app: &mut dyn Driver, t: &Table, noted: &[i64]) -> Result<(), String> {
+        // Thirty-two characters, as `appdata::Own::new` names a run's commit.
+        let id = match self.harness {
+            "" => format!("{:032x}", rand::random::<u128>()),
+            named => format!("{named}.{:023x}", rand::random::<u128>() >> 36),
+        };
+        let ticket = app.ticket(&id, None);
+        let e = match app.commit() {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        if e.ends == Ends::Unknown {
+            match ticket.as_deref().and_then(|k| crate::appdata::asked(self.pool, k)) {
+                Some(true) => return Ok(()),
+                Some(false) => {}
+                // Nothing written: nothing lost either way.
+                None if noted.is_empty() => return Ok(()),
+                None => {
+                    let (first, n) = (noted[0], noted.len());
+                    let which = if n == 1 { format!("这次改动在改动记录里是第 {first} 条") } else { format!("这次 {n} 行的改动，第一条改动记录是第 {first} 条") };
+                    return Err(format!("表“{}”可能改成了，也可能没有：{}，现在问不到。{which}：改动记录里有它，就是改成了；没有，就是没改成。查到以前不要再做一次。", t.name, e.said));
+                }
+            }
+        }
+        Err(format!("表“{}”没有改成：{}", t.name, e.said))
+    }
+}
+
 /// Writes one change: `change` in a transaction of the system's own database, with the entry that keeps it in the
 /// same transaction, kept together or not at all. The entry's number, and the row's key.
-fn written(app: &mut dyn Driver, actor: &Actor, t: &Table, undoes: Option<i64>, change: impl FnOnce(&mut dyn Driver) -> Result<(Value, Option<Map<String, Value>>, Option<Map<String, Value>>), String>) -> Result<(i64, Value), String> {
+fn written(app: &mut dyn Driver, unanswered: &After, actor: &Actor, t: &Table, undoes: Option<i64>, change: impl FnOnce(&mut dyn Driver) -> Result<(Value, Option<Map<String, Value>>, Option<Map<String, Value>>), String>) -> Result<(i64, Value), String> {
     app.begin(Begin::Write).map_err(said)?;
     let done = change(app).and_then(|(key, before, after)| Ok((note(app, actor, t, &key, before.as_ref(), after.as_ref(), undoes)?, key)));
     match done {
         Ok(done) => {
-            app.commit().map_err(|e| format!("表“{}”没有改成：{}", t.name, e.said))?;
+            unanswered.commit(app, t, &[done.0])?;
             Ok(done)
         }
         Err(e) => {
@@ -554,14 +594,15 @@ fn fail(t: &Table) -> impl Fn(Fail) -> String + '_ {
 }
 
 /// Adds a row with `values`; what it reads like once added.
-pub fn add(app: &mut dyn Driver, actor: &Actor, t: &Table, values: &Map<String, Value>) -> Result<Value, String> {
+pub fn add(app: &mut dyn Driver, unanswered: &After, actor: &Actor, t: &Table, values: &Map<String, Value>) -> Result<Value, String> {
     let values = t.written(values)?;
-    let (id, key) = written(app, actor, t, None, |app| {
+    let (id, key) = written(app, unanswered, actor, t, None, |app| {
         let key = insert(app, t, &values, false)?;
         let after = row(app, t, &key)?;
         Ok((key, None, after))
     })?;
-    Ok(json!({ "key": key, "row": row(app, t, &key)?, "history": id }))
+    // Kept: a read after it that fails (on the connection a commit's lost answer went with) does not unsay it.
+    Ok(json!({ "key": key, "row": row(app, t, &key).ok().flatten(), "history": id }))
 }
 
 /// Adds a row, `back`: one put back as it was, its key included. Its key.
@@ -614,23 +655,24 @@ fn gone(t: &Table, key: &Value) -> String {
 }
 
 /// Changes the columns `values` names of the row `key`; the row as it reads afterwards.
-pub fn change(app: &mut dyn Driver, actor: &Actor, t: &Table, key: &Value, values: &Map<String, Value>) -> Result<Value, String> {
+pub fn change(app: &mut dyn Driver, unanswered: &After, actor: &Actor, t: &Table, key: &Value, values: &Map<String, Value>) -> Result<Value, String> {
     let values = t.written(values)?;
     let key = t.key_of(key);
-    let (id, key) = written(app, actor, t, None, |app| {
+    let (id, key) = written(app, unanswered, actor, t, None, |app| {
         let before = row(app, t, &key)?.ok_or_else(|| gone(t, &key))?;
         update(app, t, &key, &values)?;
         let now = t.moved(&key, &values);
         Ok((now.clone(), Some(before), row(app, t, &now)?))
     })?;
-    Ok(json!({ "key": key, "row": row(app, t, &key)?, "history": id }))
+    // Kept: a read after it that fails (on the connection a commit's lost answer went with) does not unsay it.
+    Ok(json!({ "key": key, "row": row(app, t, &key).ok().flatten(), "history": id }))
 }
 
 /// Deletes the row `key`.
-pub fn delete(app: &mut dyn Driver, actor: &Actor, t: &Table, key: &Value) -> Result<Value, String> {
+pub fn delete(app: &mut dyn Driver, unanswered: &After, actor: &Actor, t: &Table, key: &Value) -> Result<Value, String> {
     t.written(&Map::new())?;
     let key = t.key_of(key);
-    let (id, _) = written(app, actor, t, None, |app| {
+    let (id, _) = written(app, unanswered, actor, t, None, |app| {
         let before = row(app, t, &key)?.ok_or_else(|| gone(t, &key))?;
         remove(app, t, &key, &before)?;
         Ok((key.clone(), Some(before), None))
@@ -652,7 +694,7 @@ pub enum Many<'a> {
 /// Changes or deletes every row `ask` picks, each kept in its history like a change made one row at a time, so
 /// each can be taken back: all of them, or none when one cannot be done. More than `MAX_MANY` at once is refused
 /// with their number, to be done in parts. What was done: how many rows, and the numbers of their history entries.
-pub fn many(app: &mut dyn Driver, actor: &Actor, form: Option<&Form>, t: &Table, ask: &Ask, what: Many) -> Result<Value, String> {
+pub fn many(app: &mut dyn Driver, unanswered: &After, actor: &Actor, form: Option<&Form>, t: &Table, ask: &Ask, what: Many) -> Result<Value, String> {
     let values = match &what {
         Many::Change { values, compute } => {
             let values = t.written(values)?;
@@ -722,7 +764,7 @@ pub fn many(app: &mut dyn Driver, actor: &Actor, form: Option<&Form>, t: &Table,
             return Err(e);
         }
     };
-    app.commit().map_err(|e| format!("表“{}”没有改成：{}", t.name, e.said))?;
+    unanswered.commit(app, t, &history)?;
     let done = match what {
         Many::Delete => "deleted",
         Many::Change { .. } => "changed",
@@ -758,7 +800,7 @@ pub fn history(app: &mut dyn Driver, t: &Table, key: &Value) -> Result<Value, St
 
 /// Takes back change `id` of table `t`: the row is put back as it was before it, when nothing has changed it since.
 /// Taking back is itself a change, kept like any other.
-pub fn undo(app: &mut dyn Driver, actor: &Actor, t: &Table, id: i64) -> Result<Value, String> {
+pub fn undo(app: &mut dyn Driver, unanswered: &After, actor: &Actor, t: &Table, id: i64) -> Result<Value, String> {
     t.written(&Map::new())?;
     let e = first(app, &format!("{ENTRY} WHERE id = ? AND app_table = ?"), &[json!(id), json!(t.name)])?;
     let e = entry(&e.ok_or_else(|| format!("表“{}”没有第 {id} 条改动记录。", t.name))?);
@@ -767,7 +809,7 @@ pub fn undo(app: &mut dyn Driver, actor: &Actor, t: &Table, id: i64) -> Result<V
     }
     let key = t.key_of(&e["key"]);
     let (before, after) = (e["before"].as_object().cloned(), e["after"].as_object().cloned());
-    let (hid, key) = written(app, actor, t, Some(id), |app| {
+    let (hid, key) = written(app, unanswered, actor, t, Some(id), |app| {
         let now = row(app, t, &key)?;
         if now != after {
             return Err("这一行在那次改动之后又被改过：不能直接撤销，先看看它现在的样子。".into());
@@ -802,7 +844,7 @@ pub fn undo(app: &mut dyn Driver, actor: &Actor, t: &Table, id: i64) -> Result<V
         };
         Ok((back.clone(), now, row(app, t, &back)?))
     })?;
-    Ok(json!({ "undone": id, "key": key, "row": row(app, t, &key)?, "history": hid }))
+    Ok(json!({ "undone": id, "key": key, "row": row(app, t, &key).ok().flatten(), "history": hid }))
 }
 
 /// Changes kept by an older version, in the system's database (`app_history`), brought over once into its own
@@ -885,7 +927,7 @@ pub struct AppRows {
 
 /// Runs `app_rows` on `app` (the system's own database, whatever its kind, where its history is kept too); `conn`
 /// is the system's database, where its forms are.
-pub fn run(conn: &Connection, app: &mut dyn Driver, actor: &Actor, a: AppRows) -> Result<Value, String> {
+pub fn run(conn: &Connection, app: &mut dyn Driver, unanswered: &After, actor: &Actor, a: AppRows) -> Result<Value, String> {
     adopt(conn, app)?;
     let t = Table::of(app, a.table.trim())?;
     let key = || a.key.clone().filter(|k| !k.is_null()).ok_or_else(|| "要写 key：那一行的编号（主键）。".to_string());
@@ -900,9 +942,9 @@ pub fn run(conn: &Connection, app: &mut dyn Driver, actor: &Actor, a: AppRows) -
             let k = t.key_of(&key()?);
             row(app, &t, &k)?.map(Value::Object).ok_or_else(|| gone(&t, &k))
         }
-        "add" => add(app, actor, &t, &values()),
-        "change" => change(app, actor, &t, &key()?, &values()),
-        "delete" => delete(app, actor, &t, &key()?),
+        "add" => add(app, unanswered, actor, &t, &values()),
+        "change" => change(app, unanswered, actor, &t, &key()?, &values()),
+        "delete" => delete(app, unanswered, actor, &t, &key()?),
         "history" => history(app, &t, &key()?),
         "undo" => match &a.change_ids {
             // The newest first, as they would be taken back by hand; what cannot be taken back is said, the rest is.
@@ -911,14 +953,14 @@ pub fn run(conn: &Connection, app: &mut dyn Driver, actor: &Actor, a: AppRows) -
                 let mut ids = ids.clone();
                 ids.sort_unstable_by(|a, b| b.cmp(a));
                 for id in ids.into_iter().take(MAX_MANY) {
-                    match undo(app, actor, &t, id) {
+                    match undo(app, unanswered, actor, &t, id) {
                         Ok(_) => undone.push(id),
                         Err(why) => left.push(json!({ "change_id": id, "why": why })),
                     }
                 }
                 Ok(json!({ "undone": undone, "left": left }))
             }
-            None => undo(app, actor, &t, a.change_id.ok_or("要写 change_id：要撤销的那次改动的编号（history 里的 id）；一次撤好几个写 change_ids。")?),
+            None => undo(app, unanswered, actor, &t, a.change_id.ok_or("要写 change_id：要撤销的那次改动的编号（history 里的 id）；一次撤好几个写 change_ids。")?),
         },
         many @ ("change_many" | "delete_many") => {
             let ask = Ask { search: a.search.clone().unwrap_or_default(), filter: a.filter.clone().unwrap_or_default(), ..Default::default() };
@@ -928,7 +970,7 @@ pub fn run(conn: &Connection, app: &mut dyn Driver, actor: &Actor, a: AppRows) -
             let form = form(conn, &t.name)?;
             let (values, compute) = (values(), a.compute.clone().unwrap_or_default());
             let what = if many == "delete_many" { Many::Delete } else { Many::Change { values: &values, compute: &compute } };
-            self::many(app, actor, form.as_ref(), &t, &ask, what)
+            self::many(app, unanswered, actor, form.as_ref(), &t, &ask, what)
         }
         other => Err(format!("action 只能是 list、get、add、change、delete、history、undo、change_many 或 delete_many，没有“{other}”。")),
     }

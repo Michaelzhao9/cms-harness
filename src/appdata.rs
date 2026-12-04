@@ -1761,7 +1761,7 @@ impl<'a> Own<'a> {
 
 /// Whether the transaction `ticket` names was kept, asked on a new connection (`Driver::committed`) until the
 /// database can say, for `SETTLE` at most: after a commit that got no answer.
-fn asked(pool: &crate::owndb::Pool, ticket: &str) -> Option<bool> {
+pub(crate) fn asked(pool: &crate::owndb::Pool, ticket: &str) -> Option<bool> {
     let until = std::time::Instant::now() + crate::owndb::SETTLE;
     // The connection that went likely went with the others idle beside it (a restart): a new one.
     let mut c = pool.renew(Some(until)).ok()?;

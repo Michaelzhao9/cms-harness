@@ -670,7 +670,8 @@ fn dispatch(app: &App, sys: &crate::System, conn: &Connection, actor: &Actor, na
             let pool = sys.own_pool(conn, until)?;
             let mut app = pool.take(Some(until))?;
             app.stop_at(Some(until));
-            let out = crate::appforms::run(conn, &mut *app, actor, a);
+            let after = crate::appforms::After { pool: &pool, harness: sys.harness.get().map_or("", String::as_str) };
+            let out = crate::appforms::run(conn, &mut *app, &after, actor, a);
             pool.give(app);
             out
         }

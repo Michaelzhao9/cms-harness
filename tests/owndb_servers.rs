@@ -699,6 +699,38 @@ async fn a_commit_whose_answer_is_lost_is_kept_or_undone_as_the_database_says() 
     }
 }
 
+/// A back-office change (`app_rows`, as the row pages make) whose commit gets no answer is asked after on a new
+/// connection: kept, it is said done; never sent, not made; and one that cannot be asked after in time is said not
+/// known, never not made, with the history entry that tells later which it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_back_office_change_whose_commit_gets_no_answer_is_asked_after() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let (k, b) = (kind.name, builder());
+        let proxy = Proxy::before(&kind.url);
+        std::env::set_var("HC_SYSTEM_DB_SITE", proxy.url(&kind.url));
+        let direct = |sql: &str| owndb::connect(&kind.url, "site").unwrap().run(sql, &[], Want::One).unwrap().0[0].clone();
+        let change = |qty: i64| json!({ "table": "stock", "action": "change", "key": 1, "values": { "qty": qty } });
+        proxy.set(Cut::Through(b"COMMIT"));
+        let done = ok(&app, &b, "app_rows", change(5));
+        assert_eq!((direct("SELECT qty FROM stock WHERE id = 1")["qty"].clone(), done["key"].clone()), (json!(5), json!(1)), "{k}: {done}");
+        proxy.set(Cut::Ask(b"COMMIT"));
+        let e = err(&app, &b, "app_rows", change(6));
+        assert!(e.contains("没有改成"), "{k}: {e}");
+        assert_eq!(direct("SELECT qty FROM stock WHERE id = 1")["qty"], 5, "{k}");
+        // Many rows at once, computed from each: done twice, it would double twice.
+        proxy.set(Cut::Gone(b"COMMIT"));
+        let e = err(&app, &b, "app_rows", json!({ "table": "stock", "action": "change_many", "all": true, "compute": { "qty": "qty * 2" } }));
+        proxy.set(Cut::Nothing);
+        std::env::set_var("HC_SYSTEM_DB_SITE", &kind.url);
+        assert!(e.contains("可能改成了") && !e.contains("没有改成"), "{k}: {e}");
+        let entry = direct("SELECT max(id) AS id FROM _hc_history")["id"].clone();
+        assert!(e.contains(&format!("第 {entry} 条")), "{k}: the entry it names is the one kept: {e}");
+        assert_eq!(direct("SELECT qty FROM stock WHERE id = 1")["qty"], 10, "{k}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_commit_lost_on_a_connection_the_server_keeps_open_is_ended_there_and_undone() {
     for kind in kinds() {
