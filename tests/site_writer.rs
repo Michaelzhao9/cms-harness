@@ -1108,6 +1108,43 @@ fn a_hand_edit_whose_earlier_bytes_are_gone_is_not_taken_back_and_stops_no_backu
     let _ = std::fs::remove_dir_all(&app.data_dir);
 }
 
+/// An entry taken back whose bytes went since is not done again: refused in words, the draft as the undo left it.
+#[test]
+fn a_hand_edit_taken_back_is_not_done_again_once_its_bytes_are_gone() {
+    let app = open_app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    let sys = app.site();
+    let (first, second) = (picture(3000, 55), picture(3100, 56));
+    let id = replaced_by_hand(&app, "a.png", &first, &second);
+    cms_harness::hand::undo(&sys.conn(), &builder(), id, "撤销").unwrap();
+    std::fs::remove_file(cms_harness::site::blob_path(&sys.site_files(), &BlobHash::of(&second))).unwrap();
+    let e = cms_harness::hand::redo(&sys.conn(), &builder(), id, "重做").unwrap_err();
+    assert!(e.contains("a.png") && e.contains("不在了"), "{e}");
+    assert_eq!(cms_harness::site::bytes(&sys.conn(), &sys.site_files(), cms_harness::site::Mode::Preview, "a.png").unwrap().unwrap(), first);
+    let _ = std::fs::remove_dir_all(&app.data_dir);
+}
+
+/// What writes a binary from its bytes (`changes::stage_bytes`: the pictures screen's 换一张 and 只换这一处) keeps
+/// them where the environment keeps bytes: beside the database where it writes them there, the row naming them;
+/// in the row as base64 where it does not. Over 5 MB is refused in both.
+#[test]
+fn bytes_written_from_the_pictures_screen_go_where_the_environment_keeps_bytes() {
+    let bytes = picture(3000, 4);
+    let open = open_app();
+    assert!(cms_harness::changes::stage_bytes(&open.site().conn(), &builder(), "img/a.png", &bytes, "x").unwrap());
+    let draft: Value = serde_json::from_str(&row(&open, "img/a.png").unwrap().1.unwrap()).unwrap();
+    let hash = BlobHash::of(&bytes);
+    assert_eq!((draft["blob"].as_str(), draft["size"].as_u64()), (Some(hash.to_string().as_str()), Some(3000)), "{draft}");
+    assert_eq!(std::fs::read(cms_harness::site::blob_path(&open.site().site_files(), &hash)).unwrap(), bytes);
+    let closed = app();
+    assert!(cms_harness::changes::stage_bytes(&closed.site().conn(), &builder(), "img/a.png", &bytes, "x").unwrap());
+    assert_eq!(row(&closed, "img/a.png").unwrap().1.unwrap(), json!(base64::engine::general_purpose::STANDARD.encode(&bytes)).to_string());
+    for app in [&open, &closed] {
+        let e = cms_harness::changes::stage_bytes(&app.site().conn(), &builder(), "img/b.png", &picture(6 << 20, 1), "x").unwrap_err();
+        assert!(e.contains("5 MB"), "{e}");
+    }
+}
+
 /// Where any kind of file comes in, what is public is what closed mode would take, plus what a page of the project
 /// names; the rest is kept and held back (a project's keys, databases, server code), whatever the case of its name,
 /// and the report says each and why.
