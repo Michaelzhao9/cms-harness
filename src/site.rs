@@ -621,6 +621,26 @@ pub fn hold(conn: &Connection, paths: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// A list drafted before holds were kept (a wrap from then, still unpublished) holds its files as a wrap does now:
+/// each path it names with no hold gets a waiting hold no un-hold already names. Run at start, before anything can
+/// rewrite or drop that draft, and again at each release.
+pub fn hold_drafted(conn: &Connection) -> Result<(), String> {
+    let mut holds = holds(conn)?;
+    let un = crate::changes::setting(conn, UN_HELD, false);
+    let list = crate::changes::setting(conn, HELD_BACK, true);
+    let mut changed = false;
+    for p in list.as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if !holds.contains_key(p) {
+            holds.insert(p.into(), json!({ "id": un.get(p).and_then(Value::as_i64).unwrap_or(0) + 1, "waits": true }));
+            changed = true;
+        }
+    }
+    if changed {
+        put_holds(conn, holds)?;
+    }
+    Ok(())
+}
+
 /// What a release does to the holds, in its transaction (`tx`) once it has written what it puts live: a hold that
 /// waits is on once its file goes live (`live_files`); a path the list names gets a hold, and a new one when it comes
 /// onto the list while un-held, so that taking the list back later leaves it held. `list_before` is the list's live
@@ -633,6 +653,7 @@ pub fn holds_land(tx: &Connection, live_files: &[String], list_before: Option<Op
         Some(doc) => paths(&doc.and_then(|d| serde_json::from_str(d).ok()).unwrap_or(Value::Null)),
         None => after.clone(),
     };
+    hold_drafted(tx)?;
     let un = crate::changes::setting(tx, UN_HELD, false);
     let mut holds = holds(tx)?;
     let mut changed = false;
@@ -652,15 +673,6 @@ pub fn holds_land(tx: &Connection, live_files: &[String], list_before: Option<Op
         }
         if entered && un.get(p).is_some_and(|u| Some(u) == h.get("id")) {
             h.insert("id".into(), json!(h["id"].as_i64().unwrap_or(0) + 1));
-            changed = true;
-        }
-    }
-    // A list drafted before holds were kept (a wrap from then, still unpublished) holds its files from their release on,
-    // as a wrap does now: a file it names gets a waiting hold no un-hold already names.
-    for p in paths(&crate::changes::setting(tx, HELD_BACK, true)) {
-        if !holds.contains_key(&p) {
-            let id = un.get(&p).and_then(Value::as_i64).unwrap_or(0) + 1;
-            holds.insert(p, json!({ "id": id, "waits": true }));
             changed = true;
         }
     }

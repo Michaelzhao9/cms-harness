@@ -312,6 +312,41 @@ async fn a_wrap_drafted_before_holds_were_kept_holds_its_files_back_when_they_ar
     assert_held(&app, "", "the drafted list names them").await;
 }
 
+/// The site's database as a wrap left it before holds were kept (the list's draft names the files, no hold), and a
+/// server then started on it.
+fn as_before_holds_then_started(app: &Shared) {
+    app.site().conn().execute("DELETE FROM options WHERE key = 'holds'", []).unwrap();
+    common::another_server(app).expect("a database in a file");
+}
+
+#[tokio::test]
+async fn a_wrap_drafted_before_holds_were_kept_holds_its_files_back_after_its_lists_draft_is_discarded() {
+    let app = pooled_app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    wrap(&app, CONFIG);
+    as_before_holds_then_started(&app);
+    ok(&app, &builder(), "discard_draft", json!({ "target": "setting:held_back" }));
+    publish_all(&app);
+    assert_held(&app, "", "after the list's draft was discarded").await;
+}
+
+#[tokio::test]
+async fn a_wrap_drafted_before_holds_were_kept_is_not_opened_by_an_un_hold_on_another_persons_release() {
+    let app = pooled_app();
+    cms_harness::auth::create_admin(&app.ledger().conn(), "builder@test", "builder", Some("secret-pass")).unwrap();
+    ok(&app, &builder(), "set_end", json!({ "name": "shop", "title": "商店", "note": "建" }));
+    publish_all(&app);
+    let who = cms_harness::auth::admin_actor("shop@test", "builder", Some(vec!["shop".into()]));
+    wrap_as(&app, &who, "shop", &project(CONFIG));
+    as_before_holds_then_started(&app);
+    ok(&app, &builder(), "set_site_settings", json!({ "held_back": ["shop/notes.md", "shop/tool.js"], "note": "页面要用" }));
+    let p = ok(&app, &who, "publish", json!({ "note": "我的" }));
+    assert_eq!(status(&app, "/shop/").await, 200, "their page went live: {p}");
+    assert_held(&app, "/shop", "while the owner's un-hold waits for someone who can publish it").await;
+    publish_all(&app);
+    assert_eq!(status(&app, "/shop/config.json").await, 200, "the owner published it");
+}
+
 #[tokio::test]
 async fn a_hold_moved_in_meets_no_un_hold_the_target_had_of_the_same_path() {
     let app = pooled_app();

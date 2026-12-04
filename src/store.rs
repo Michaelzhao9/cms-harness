@@ -273,6 +273,9 @@ fn system_structure(conn: &Connection) -> anyhow::Result<()> {
         }
     }
     crate::routes::backfill(conn).map_err(|e| anyhow::anyhow!(e))?;
+    // A wrap's drafted list from before holds were kept gets its holds now. If that fails the start goes on: marks
+    // that cannot be read hold every site file anyway, and each release makes these holds again or fails saying why.
+    let _ = crate::site::hold_drafted(conn);
     Ok(())
 }
 
