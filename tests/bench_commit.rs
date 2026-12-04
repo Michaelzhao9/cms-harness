@@ -1,0 +1,204 @@
+//! What one commit to disk costs a system's writer, and what sharing it would buy: for 1, 4, 16, 64 and 256 writers
+//! at once, each running a function that creates one record (the real path: router, door, writer, run, commit),
+//! the runs a second and how long a run takes; beside it, the floors a plain SQLite table sets with one row per
+//! commit and with k rows per commit. The floors show what a perfect group commit could reach. Not run with the
+//! other tests:
+//!
+//!   HC_BENCH_DIR=/a/folder/on/the/disk cargo test --release --test bench_commit -- --ignored --nocapture
+//!
+//! The databases are made in a new folder inside `HC_BENCH_DIR` (the system's temp folder when unset) and removed
+//! after. `HC_BENCH_SECS`: how long each line runs (3 by default). `HC_BENCH_FULLFSYNC=1`: on macOS, every commit
+//! is flushed to the medium (F_FULLFSYNC), which a plain fsync there is not; elsewhere it changes nothing.
+//! Nothing here connects anywhere: the requests go through the router in this process.
+mod common;
+use axum::http::{header, Request, StatusCode};
+use cms_harness::db::Connection;
+use common::*;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tower::ServiceExt;
+
+const WRITERS: [usize; 5] = [1, 4, 16, 64, 256];
+
+fn secs() -> Duration {
+    Duration::from_secs_f64(std::env::var("HC_BENCH_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(3.0))
+}
+
+fn full_fsync() -> bool {
+    std::env::var("HC_BENCH_FULLFSYNC").is_ok_and(|v| v == "1")
+}
+
+/// A plain table on a file of its own in `dir`, as the systems' writer opens its file (WAL, `synchronous` left as
+/// SQLite has it): rows written `k` to a commit for `secs`. Commits a second and microseconds a commit.
+fn floor(dir: &Path, k: usize) -> (f64, f64) {
+    let conn = Connection::open(dir.join(format!("floor-{k}.db"))).unwrap();
+    conn.use_wal();
+    if full_fsync() {
+        conn.execute_batch("PRAGMA fullfsync = ON").unwrap();
+    }
+    conn.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL); CREATE INDEX t_title ON t(title);").unwrap();
+    let insert = |n: u64| conn.prepare("INSERT INTO t(title, body) VALUES (?1, 'b')").unwrap().execute([format!("n {n}")]).unwrap();
+    let (start, mut commits, mut n) = (Instant::now(), 0u64, 0u64);
+    while start.elapsed() < secs() {
+        if k == 1 {
+            insert(n);
+            n += 1;
+        } else {
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            for _ in 0..k {
+                insert(n);
+                n += 1;
+            }
+            conn.execute_batch("COMMIT").unwrap();
+        }
+        commits += 1;
+    }
+    let per_sec = commits as f64 / start.elapsed().as_secs_f64();
+    (per_sec, 1e6 / per_sec)
+}
+
+/// What `writers` saw: runs answered, in how many seconds, the median and 99th percentile time of a run in
+/// microseconds, and how many were answered busy (503: more runs in flight than one system may hold, `calls::SHARE`).
+struct Line {
+    runs: u64,
+    secs: f64,
+    median: u64,
+    p99: u64,
+    busy: u64,
+}
+
+/// `w` writers at once, each from an address of its own (one run at the writer per address at a time), each asking
+/// for a run as soon as its last one is answered, for `secs`.
+async fn writers(app: &cms_harness::Shared, w: usize) -> Line {
+    let router = cms_harness::api::router(app.clone());
+    let end = Instant::now() + secs();
+    let start = Instant::now();
+    let tasks: Vec<_> = (0..w)
+        .map(|i| {
+            let router = router.clone();
+            tokio::spawn(async move {
+                let peer: std::net::SocketAddr = format!("10.{}.{}.{}:4000", 1 + i / 62500, (i / 250) % 250, 1 + i % 250).parse().unwrap();
+                let (mut took, mut busy, mut n) = (vec![], 0u64, 0u64);
+                while Instant::now() < end {
+                    let req = Request::get(format!("/_fn/one?n={i}-{n}"))
+                        .header(header::USER_AGENT, "Mozilla/5.0 Chrome/130.0 Safari/537.36")
+                        .extension(axum::extract::ConnectInfo(peer))
+                        .body(axum::body::Body::empty())
+                        .unwrap();
+                    n += 1;
+                    let asked = Instant::now();
+                    let resp = router.clone().oneshot(req).await.unwrap();
+                    let status = resp.status();
+                    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                    match status {
+                        StatusCode::OK => took.push(asked.elapsed().as_micros() as u64),
+                        // A client told busy waits a little before it asks again, as a browser would: one that
+                        // asked again at once would only burn the time the runs need.
+                        StatusCode::SERVICE_UNAVAILABLE => {
+                            busy += 1;
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        s => panic!("{s}: {}", String::from_utf8_lossy(&body)),
+                    }
+                }
+                (took, busy)
+            })
+        })
+        .collect();
+    let (mut took, mut busy) = (vec![], 0);
+    for t in tasks {
+        let (mine, b) = t.await.unwrap();
+        took.extend(mine);
+        busy += b;
+    }
+    let secs = start.elapsed().as_secs_f64();
+    took.sort_unstable();
+    let at = |q: f64| took.get(((took.len() as f64 * q) as usize).min(took.len().saturating_sub(1))).copied().unwrap_or(0);
+    Line { runs: took.len() as u64, secs, median: at(0.5), p99: at(0.99), busy }
+}
+
+fn records(app: &cms_harness::Shared) -> i64 {
+    app.conn().query_row("SELECT count(*) FROM records WHERE collection = 'posts'", [], |r| r.get(0)).unwrap()
+}
+
+/// A new folder for this run's databases, inside `HC_BENCH_DIR` (or the temp folder); removed when dropped.
+struct Folder(PathBuf);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement, run by hand in release mode"]
+async fn what_a_commit_costs_and_what_sharing_it_would_buy() {
+    let base = std::env::var("HC_BENCH_DIR").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let folder = Folder(base.join(format!("hc-bench-commit-{}-{nanos}", std::process::id())));
+    let dir = &folder.0;
+    std::fs::create_dir_all(dir.join("systems/site")).unwrap();
+
+    let ledger = cms_harness::store::open_ledger(&cms_harness::store::ledger_file(dir).to_string_lossy()).unwrap();
+    let site = cms_harness::store::open(&dir.join("systems/site/data.db").to_string_lossy()).unwrap();
+    let app = cms_harness::App::new(ledger, site, dir.clone(), "http://127.0.0.1:4200".into(), "bench".into());
+    app.shield.set_config(cms_harness::shield::Config { mode: cms_harness::shield::Mode::Off, ..Default::default() });
+    if full_fsync() {
+        app.conn().execute_batch("PRAGMA fullfsync = ON").unwrap();
+    }
+    let pragma = |name: &str| app.conn().query_row(&format!("PRAGMA {name}"), [], |r| r.get_ref(0).map(|v| format!("{v:?}"))).unwrap();
+    println!();
+    println!("{} {}, folder {}", std::env::consts::OS, std::env::consts::ARCH, dir.display());
+    println!("writer: journal_mode {}, synchronous {}, fullfsync {}; {:.1} s a line", pragma("journal_mode"), pragma("synchronous"), pragma("fullfsync"), secs().as_secs_f64());
+
+    println!();
+    println!("floor: a plain table, k rows a commit      commits/s    rows/s   µs a commit   µs a row");
+    let mut floors = vec![];
+    for k in WRITERS {
+        let (per_sec, us) = floor(dir, k);
+        println!("  k = {k:<4} {:>39.0} {:>9.0} {:>13.1} {:>10.2}", per_sec, per_sec * k as f64, us, us / k as f64);
+        floors.push(us);
+    }
+
+    let who = builder();
+    ok(&app, &who, "create_collection", json!({ "name": "posts", "title": "Posts", "public_read": true, "fields": [{ "name": "title", "title": "Title", "type": "text" }, { "name": "body", "title": "Body", "type": "text" }], "note": "bench" }));
+    ok(&app, &who, "write_site_file", json!({ "path": "_fn/one.js", "content": "export default function (req) { return db.create('posts', { title: 'n ' + req.query.n, body: 'b' }) }", "note": "bench" }));
+    ok(&app, &who, "publish", json!({ "note": "bench" }));
+    // Learnt as a function that writes, so every run after goes straight to the writer; and the engines warm.
+    let before = records(&app);
+    let warm = writers(&app, 4).await;
+    assert_eq!((warm.busy, records(&app) - before), (0, warm.runs as i64));
+
+    let mut lines = vec![];
+    for w in WRITERS {
+        let before = records(&app);
+        let line = writers(&app, w).await;
+        // Every run answered kept its record, and none more: what the line counted is what was written.
+        assert_eq!(records(&app) - before, line.runs as i64, "{w} writers");
+        lines.push(line);
+    }
+    // The work a shared commit cannot take away: the same runs with no flush at all (here only, on this bench's
+    // own file, never what the server runs), sixteen at once, where the one writer is what limits. A perfect group
+    // commit then gives w runs that work each and one commit of w rows (the k = w floor). A run writes more pages
+    // than a floor's row, so its commits cost more: the estimate is on the high side.
+    let synchronous = pragma("synchronous");
+    app.conn().execute_batch("PRAGMA synchronous = OFF").unwrap();
+    let before = records(&app);
+    let calibration = writers(&app, 16).await;
+    assert_eq!(records(&app) - before, calibration.runs as i64);
+    app.conn().execute_batch("PRAGMA synchronous = FULL").unwrap();
+    assert_eq!(pragma("synchronous"), synchronous);
+    let work = calibration.secs * 1e6 / calibration.runs as f64;
+    println!();
+    println!("function runs that create one record      runs/s   median µs   p99 µs   busy/s   perfect group commit runs/s");
+    for ((w, l), floor) in WRITERS.into_iter().zip(&lines).zip(&floors) {
+        let perfect = w as f64 * 1e6 / (w as f64 * work + floor);
+        println!("  {w:>3} writers at once {:>25.0} {:>11} {:>8} {:>8.0} {:>27.0}", l.runs as f64 / l.secs, l.median, l.p99, l.busy as f64 / l.secs, perfect);
+    }
+    println!("  calibration, 16 at once with no flush    {:>8.0} {:>11} {:>8}   (bench only: synchronous = OFF)", 1e6 / work, calibration.median, calibration.p99);
+    println!("  (a run's work at the writer besides its commit: {work:.0} µs; a 1-row commit alone: {:.0} µs)", floors[0]);
+    // What a count of the flushes (`strace -f -e trace=fdatasync,fsync`) is to be held against.
+    println!("  (runs answered: {} warming up, {} in the lines, {} in the calibration)", warm.runs, lines.iter().map(|l| l.runs).sum::<u64>(), calibration.runs);
+    drop(app);
+}
