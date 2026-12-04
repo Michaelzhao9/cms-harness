@@ -202,6 +202,7 @@ The chat model can come from the environment instead of Settings: `LLM_PROVIDER`
 - ✨ **Ask right at the element.** Select something and press the sparkle in its bar (or right-click → Ask AI): the bar becomes one line to write on. Type *"make it dark, a little larger"*, press Enter, and the AI changes that element.
 - 🤝 **The AI knows what you did.** It sees your hand edits and carries them through its rewrites. A rewrite that would lose one is refused until you agree.
 - ⚠️ **It warns, it doesn't guess.** Hand-edited elements that end up off screen, on top of other content or with text under 12 px are counted in the toolbar, with a jump to each.
+- 🔒 **A page's own scripts don't edit through the canvas.** Everything under the preview's address, a function's answer too, runs in a sandbox apart from the back office. The canvas talks to a page only over a channel the preview's own script opens before any script of the page runs, with a value the server gives that one load and that is good once. Only what the person selected and typed is saved: an edit naming another element, or one that ended without the person's key or click (the page took the focus or the element away), is dropped. What remains: on the element the person really opened, the page's script can still change the typed words before they are saved, and which element or record field the words go to (by marks it wrote on the element beforehand). Such an edit is a hand edit like any other, listed and undoable.
 
 </details>
 

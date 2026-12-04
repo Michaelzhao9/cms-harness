@@ -109,6 +109,11 @@ fn element(conn: &Connection, src: &str, expect: &str) -> Result<(String, String
         None if src.starts_with("_hc/record.html#") => return Err(bad("这是系统自带的页面，它本身的样子改不了：上面的字可以点两下改，正文里面的东西都能改。")),
         None => {
             let (path, n) = canvas::parse_src(src).ok_or_else(|| bad("不认识这个元素：请刷新预览再选。"))?;
+            // Only a page template's markup: a script, a function or the server's files are program code, where
+            // words written as markup would be code.
+            if !canvas::page_template(path) {
+                return Err(bad("画板只能改网页模板（.html）里的元素：这个文件是脚本或服务器的，请在对话里说。"));
+            }
             let source = site::file(conn, Mode::Preview, path).map_err(internal)?.ok_or_else(|| bad("这个元素所在的文件已经不在了：请刷新预览。"))?;
             (path.to_string(), n, source, "这个元素已经不在文件里了：请刷新预览。")
         }
@@ -124,6 +129,27 @@ fn element(conn: &Connection, src: &str, expect: &str) -> Result<(String, String
 /// of them.
 const DRAWN_KEYS: usize = 100;
 const DRAWN_ALL: usize = 1000;
+
+/// How many pages one element may have looks of its own on; how many elements and pages the hand edits may name in
+/// all; how big they may be written out.
+const PAGES_EACH: usize = 100;
+const NAMED_ALL: usize = 3000;
+const EDITS_BYTES: usize = 512 * 1024;
+
+/// Why `new` (the hand edits after one more, of the element `k`) holds more than they may, when it grew past a limit.
+/// Fewer or smaller is always taken, so an edit can still be cleared.
+fn too_much(old: &Value, new: &Value, k: &str) -> Option<String> {
+    let pages = |doc: &Value, k: &str| doc["els"][k]["pages"].as_object().map_or(0, |m| m.len());
+    let named = |doc: &Value| doc["els"].as_object().map_or(0, |m| m.len() + m.values().map(|el| el["pages"].as_object().map_or(0, |p| p.len())).sum::<usize>());
+    let size = |doc: &Value| doc.to_string().len();
+    if pages(new, k) > pages(old, k) && pages(new, k) > PAGES_EACH {
+        return Some(format!("这个元素已经在 {PAGES_EACH} 个页面上各有自己的样子了，不能再加：请先清掉一些，或者改成所有页面都一样。"));
+    }
+    if named(new) > named(old) && named(new) > NAMED_ALL {
+        return Some(format!("手动调整已经有 {NAMED_ALL} 处了，不能再加：请先发布或清掉一些。"));
+    }
+    (size(new) > size(old) && size(new) > EDITS_BYTES).then(|| "手动调整写下来已经太大了，不能再加：请先发布或清掉一些。".to_string())
+}
 
 /// What can be done to an element a page's script draws, besides its look and its words.
 const DRAWN: &str = "这个元素是页面的脚本画出来的：在画板上只能改它的样子（也可以在某个宽度隐藏它）和写死在网页文件里的字；删掉、复制、挪位置、加东西进去，请在对话里说。";
@@ -460,7 +486,7 @@ pub async fn style(app: Office, Extension(user): Extension<AdminUser>, Form(f): 
         }
         // What a script draws can be named in endless ways: an element takes edits for so many of them, and the site
         // for so many in all, no more.
-        if let (Some(sub), Some(_), None) = (&sub, value, old["els"].get(&k)) {
+        if let (Some(_), Some(_), None) = (&sub, value, old["els"].get(&k)) {
             let base = key(&path, &tag);
             let drawn: Vec<&String> = old["els"].as_object().into_iter().flat_map(|m| m.keys()).filter(|key| key.contains(' ')).collect();
             if drawn.iter().filter(|key| key.strip_prefix(base.as_str()).is_some_and(|r| r.starts_with(' '))).count() >= DRAWN_KEYS {
@@ -469,13 +495,22 @@ pub async fn style(app: Office, Extension(user): Extension<AdminUser>, Form(f): 
             if drawn.len() >= DRAWN_ALL {
                 return Err(bad(format!("脚本画的东西已经有 {DRAWN_ALL} 处手动调整了，不能再加：请先清掉一些，或者在对话里说。")));
             }
-            // A kind named by its tags alone, under an element of a template other pages use too (the body in a layout):
-            // it would land on what those pages' templates write there.
-            if canvas::bare_kind(sub) && canvas::pages_using(&draft_texts(&conn)?, &path) > 1 {
-                return Err(bad("这个元素在几个页面共用的模板里：只按标签认出的“同类”会落到别的页面上。请改成只改这一个。"));
+        }
+        // Under an element of a template other pages use too (the body in a layout), what a page's script draws
+        // differs from page to page, kinds and places alike: its looks are this page's alone, never every page's.
+        if let (Some(sub), Some(_), None, Sheet::Site) = (&sub, value, page, at) {
+            if canvas::pages_using(&draft_texts(&conn)?, &path) > 1 {
+                return Err(bad(if canvas::bare_kind(sub) {
+                    "这个元素在几个页面共用的模板里：只按标签认出的“同类”会落到别的页面上。请改成只改这一个。"
+                } else {
+                    "这个元素在几个页面共用的模板里：脚本在每一页画的东西不一样，它的样子只能按这一页改。请刷新预览再改。"
+                }));
             }
         }
         let doc = canvas::set_style(&old, &k, &fp, page, &f.tier, &f.prop, value).map_err(bad)?;
+        if let Some(why) = too_much(&old, &doc, &k) {
+            return Err(bad(why));
+        }
         let entry = put_styles(&conn, &user, at, &old, &doc, &k, &label, &fp)?;
         done(&conn, json!({ "old": was, "entry": entry }))
     })
@@ -640,14 +675,16 @@ fn drawn_text(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> 
     if was == f.text.split_whitespace().collect::<Vec<_>>().join(" ") {
         return done(&conn, json!({}));
     }
-    // Only the files the page shown is made of and runs, from its own template: an element (and the anchor it names)
-    // can be written into the page by its script, the template the server drew it from cannot. Without it, the
-    // anchor's.
+    // Only the files the page shown is made of and runs, from its own template (`page`, as the server told the admin
+    // when the page loaded): a page template that loads the anchor's, else the anchor's own template.
     let all = draft_texts(&conn)?;
     // A file any template pulls in is template text, wherever this page loads it from.
     let templates = canvas::templated(&all);
-    let start = if all.iter().any(|(p, _)| *p == f.page) { f.page.clone() } else { path.clone() };
-    let files = canvas::page_files(all, &start);
+    let shown = (canvas::page_template(&f.page) && all.iter().any(|(p, _)| *p == f.page)).then(|| canvas::page_files(all.clone(), &f.page));
+    let files = match shown {
+        Some(files) if files.iter().any(|(p, _)| *p == path) => files,
+        _ => canvas::page_files(all, &path),
+    };
     // Words found once as words a page shows are changed; the preview looks at the page again after, and an edit
     // that changed some other thing than these words (a value the script compares, data) is taken back there.
     let (i, a, b, spot) = canvas::find_text(&files, &was).map_err(|why| {
@@ -1111,6 +1148,30 @@ pub struct InfoQuery {
 /// What the bar shows about the selected element: how many pages share it (its file is a layout or a
 /// fragment), the widths at which it has edits of its own, where it points when it is a link, and, for an
 /// element of a template on a record's own page, that record (`record`): it can be styled for this record alone.
+#[derive(Deserialize)]
+pub struct HelloForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    once: String,
+}
+
+/// The first word of a page in the admin's preview frame: the value its preview script was told
+/// (`web::site::Once`), good once, for a preview of this admin's session. The admin takes the frame's channel only
+/// when this answers, and learns which page it is from here (as it was asked, and its template), not from the frame.
+pub async fn hello(app: Office, Extension(user): Extension<AdminUser>, Form(f): Form<HelloForm>) -> Response {
+    blocking(move || {
+        session::check_csrf(&user, &f.csrf).map_err(|s| Out::Fail(s, "表单已失效，请刷新页面后再试。".into()))?;
+        let refused = || Out::Fail(StatusCode::FORBIDDEN, "这不是后台预览里刚打开的页面。".into());
+        let once = super::site::take_once(&f.once).ok_or_else(refused)?;
+        if !session::preview_of(&app.ledger().read(), &once.token, &user.token_hash) {
+            return Err(refused());
+        }
+        Ok(Out::Json(json!({ "path": once.path, "file": once.file })))
+    })
+    .await
+}
+
 pub async fn info(app: Office, axum::extract::Query(q): axum::extract::Query<InfoQuery>) -> Response {
     blocking(move || {
         let conn = app.sys.conn();

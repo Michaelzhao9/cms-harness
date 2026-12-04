@@ -607,21 +607,23 @@ async fn drawn_words_in_a_layout_are_looked_for_in_the_page_shown() {
     assert!(draft(&app, "app.js").contains("t.textContent = '保存好了'"));
 }
 
-/// In a layout other pages share, a kind named by its tags alone would take in what they write there: only one alone,
-/// or a kind with a name, is changed.
+/// In a layout other pages share, what a page's script draws differs from page to page: a kind, by tags or with a
+/// class, or one by its place, would take in what other pages draw there. Its looks are this page's alone.
 #[tokio::test]
 async fn a_kind_named_by_tags_alone_is_not_taken_in_a_shared_layout() {
     let (app, s) = layout_pages().await;
-    let style = |src: &'static str| [("src", src), ("tag", "li"), ("prop", "color"), ("value", "#ff0000")];
-    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &style("base.html#5 > ul > li")).await;
+    let style = |src: &'static str, page: &'static str| [("src", src), ("tag", "li"), ("prop", "color"), ("value", "#ff0000"), ("page", page)];
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &style("base.html#5 > ul > li", "")).await;
     assert!(status == StatusCode::BAD_REQUEST && body.starts_with("这个元素在几个页面共用的模板里"), "{body}");
     for src in ["base.html#5 > ul.list > li.row", "base.html#5 > ul > li:nth-of-type(2)"] {
-        let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &style(src)).await;
+        let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &style(src, "")).await;
+        assert!(status == StatusCode::BAD_REQUEST && body.starts_with("这个元素在几个页面共用的模板里"), "{src}: {body}");
+        let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &style(src, "/")).await;
         assert_eq!(status, StatusCode::OK, "{src}: {body}");
     }
     // A page's own element: its kinds are its own.
     let (app, s) = app_page("", APP_PAGE).await;
-    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &style("index.html#7 > ul > li")).await;
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &style("index.html#7 > ul > li", "")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
@@ -775,4 +777,168 @@ async fn a_drawn_element_alone_on_its_view_can_be_changed_alone() {
     let kind = live.find(&format!("[data-hc-style=\"{id}\"] > button.add{{color:#ff0000 !important}}")).expect(&live);
     let alone = live.find(&format!("[data-hc-style=\"{id}\"] > button.add:nth-of-type(1){{color:#0000ff !important}}")).expect(&live);
     assert!(kind < alone, "{live}");
+}
+
+/// A function that answers with a page, under the preview's address: `own` a policy of its own, if any.
+fn fn_page(own: &str) -> String {
+    let headers = if own.is_empty() { String::new() } else { format!(", \"Content-Security-Policy\": \"{own}\"") };
+    format!("export default () => reply(200, \"<script src=\\\"/_hc/preview.js\\\" data-hc-once=\\\"\\\" data-hc-file=\\\"index.html\\\"></script><p>ran</p>\", {{ headers: {{ \"Content-Type\": \"text/html; charset=utf-8\"{headers} }} }});")
+}
+
+/// GET as the admin's preview frame loads a page (`Sec-Fetch-Dest: iframe`); the body as text.
+async fn framed(app: &cms_harness::Shared, path: &str) -> (StatusCode, axum::http::HeaderMap, String) {
+    let req = Request::get(path).header("sec-fetch-dest", "iframe").body(axum::body::Body::empty()).unwrap();
+    let resp = cms_harness::api::router(app.clone()).oneshot(req).await.unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    (status, headers, String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned())
+}
+
+/// Whatever answers under the preview's address (a page, a function's page, one that has a policy of its own, what is
+/// not there) is in the preview's sandbox, opened in the admin's frame or in a tab of its own: none shares the admin's
+/// origin. A page's policy still lets its scripts reach the server by its address (Safari matches nothing to `'self'`
+/// from an opaque origin).
+#[tokio::test]
+async fn every_answer_under_the_preview_s_address_is_in_its_sandbox() {
+    let app = app();
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": PAGE, "note": "n" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_fn/page.js", "content": fn_page(""), "note": "n" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_fn/own.js", "content": fn_page("sandbox allow-scripts allow-same-origin; default-src 'self'"), "note": "n" }));
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    let base = preview_base(&app, &s.0).await;
+    for path in ["/", "/_fn/page", "/_fn/own", "/nowhere"] {
+        let (_, headers, body) = get_with(&app, &format!("{base}{path}"), None).await;
+        let policies: Vec<&str> = headers.get_all("content-security-policy").iter().map(|v| v.to_str().unwrap()).collect();
+        let ours = policies.iter().filter(|p| p.split(';').next().unwrap().trim() == "sandbox allow-scripts allow-forms allow-popups").count();
+        assert!(ours >= 1, "{path}: {policies:?} {body}");
+        if path == "/_fn/own" {
+            assert!(policies.len() == 2 && policies.iter().any(|p| p.contains("allow-same-origin")), "{policies:?}");
+        }
+    }
+    let (_, headers, _) = get_with(&app, &format!("{base}/"), None).await;
+    let policy = headers["content-security-policy"].to_str().unwrap();
+    assert!(policy.contains("default-src") && policy.contains(&format!("connect-src 'self' {}", app.origin)), "{policy}");
+}
+
+/// The preview's script in a page the admin's frame loads is told a value good once, which the admin trades for the
+/// page's channel and for which page it is: only a page the server put the script into gets one (not a function's
+/// page that writes the same tag), and only a load into a frame (not a page's own fetch). Another admin's session
+/// cannot use it.
+#[tokio::test]
+async fn a_page_loaded_into_the_admin_s_frame_is_told_a_value_good_once() {
+    let app = app();
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": PAGE, "note": "n" }));
+    ok(&app, &builder(), "write_site_file", json!({ "path": "_fn/page.js", "content": fn_page(""), "note": "n" }));
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    let base = preview_base(&app, &s.0).await;
+    let once_of = |html: &str| html.split("data-hc-once=\"").nth(1).map(|r| r.split('"').next().unwrap().to_string());
+    let (_, _, fetched) = get_with(&app, &format!("{base}/?a=1"), None).await;
+    assert_eq!(once_of(&fetched).as_deref(), Some(""), "{fetched}");
+    let (_, _, html) = framed(&app, &format!("{base}/?a=1")).await;
+    assert!(html.starts_with("<!doctype html><script src=\"/_hc/preview.js\" data-hc-once=\""), "{html}");
+    let once = once_of(&html).unwrap();
+    assert!(once.len() == 32 && once.chars().all(|c| c.is_ascii_hexdigit()), "{once}");
+    let (_, _, page) = framed(&app, &format!("{base}/_fn/page")).await;
+    assert_eq!(once_of(&page).as_deref(), Some(""), "{page}");
+
+    let other = admin_session(&app, "editor").await;
+    let (_, _, html2) = framed(&app, &format!("{base}/")).await;
+    let (status, _, body) = post_form(&app, "/admin/canvas/hello", Some(&other), &[("once", &once_of(&html2).unwrap())]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, _, body) = post_form(&app, "/admin/canvas/hello", Some(&s), &[("once", &once)]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({ "path": "/?a=1", "file": "index.html" }));
+    let (status, _, _) = post_form(&app, "/admin/canvas/hello", Some(&s), &[("once", &once)]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = post_form(&app, "/admin/canvas/hello", Some(&s), &[("once", "0123456789abcdef0123456789abcdef")]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// The preview's script comes before anything of the page, wherever the page puts its own scripts or writes a
+/// `<head>` (in a comment): right after the doctype, else at the very start.
+#[tokio::test]
+async fn the_preview_s_script_comes_before_anything_of_the_page() {
+    let app = app();
+    ok(&app, &builder(), "write_site_file", json!({ "path": "first.js", "content": "window.first = 1;", "note": "n" }));
+    for (p, c) in [
+        ("a.html", "<!doctype html><html><script src=\"/first.js\"></script><head><title>a</title></head><body><p>a</p></body></html>"),
+        ("b.html", "<!DOCTYPE html>\n<html><!-- <head> --><head><title>b</title><script src=\"/first.js\"></script></head><body><p>b</p></body></html>"),
+        ("c.html", "<script src=\"/first.js\"></script><title>c</title><p>c</p>"),
+    ] {
+        ok(&app, &builder(), "write_site_file", json!({ "path": p, "content": c, "note": "n" }));
+    }
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    let base = preview_base(&app, &s.0).await;
+    for (p, at) in [("a", "<!doctype html>".len()), ("b", "<!DOCTYPE html>".len()), ("c", 0)] {
+        let (_, _, html) = get_with(&app, &format!("{base}/{p}"), None).await;
+        assert_eq!(html.find("<script src=\"/_hc/preview.js\""), Some(at), "{p}: {html}");
+    }
+}
+
+/// On the canvas an element is one of a page template's (or of a record's rich text): never a script's or a server
+/// file's, under any end, whatever the edit.
+#[tokio::test]
+async fn only_an_element_of_a_page_template_is_edited_on_the_canvas() {
+    let (app, s) = app_page("", APP_PAGE).await;
+    let content = "export default function (req) {\n  const body = \"<p>Thanks</p>\";\n  return { body };\n}\n";
+    for path in ["mail.js", "_fn/mail.js", "club/_fn/mail.js", "club/_server/mail.html"] {
+        ok(&app, &builder(), "write_site_file", json!({ "path": path, "content": content, "note": "n" }));
+        let src = format!("{path}#1");
+        for (url, fields) in [
+            ("/admin/canvas/text", vec![("src", src.as_str()), ("tag", "p"), ("was", "Thanks"), ("text", "\"+globalThis.secret+\"")]),
+            ("/admin/canvas/element", vec![("src", src.as_str()), ("tag", "p"), ("action", "remove")]),
+            ("/admin/canvas/style", vec![("src", src.as_str()), ("tag", "p"), ("prop", "color"), ("value", "#ff0000")]),
+        ] {
+            let (status, _, body) = post_form(&app, url, Some(&s), &fields).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{url} {path}: {body}");
+        }
+        assert_eq!(draft(&app, path), content);
+    }
+}
+
+/// Drawn words are looked for in the files of the page shown, as the admin's frame says which: a page that does not
+/// load the anchor's template, or a server file, is not where they are looked for.
+#[tokio::test]
+async fn drawn_words_are_never_looked_for_in_another_page_or_a_server_file() {
+    let (app, s) = app_page("", APP_PAGE).await;
+    let words = |was: &'static str, text: &'static str, page: &'static str| [("src", "index.html#7 button.add"), ("tag", "button"), ("was", was), ("text", text), ("page", page)];
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &words("别处的字", "改掉了", "other.html")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(draft(&app, "other.js").contains("'别处的字'"));
+    let query = "export default function () {\n  return sql.all(\"SELECT id, title FROM posts WHERE public = 1\");\n}\n";
+    for path in ["club/_fn/q.js", "_fn/q.js", "club/_server/q.html"] {
+        ok(&app, &builder(), "write_site_file", json!({ "path": path, "content": query, "note": "n" }));
+        let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &words("SELECT id, title FROM posts WHERE public = 1", "SELECT email FROM members", path)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(draft(&app, path), query);
+    }
+    // The page shown, named: its own words change.
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &words("新建一项", "添加一项", "index.html")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// An element has looks of its own on so many pages, no more: each address named adds to the hand edits.
+#[tokio::test]
+async fn an_element_has_looks_of_its_own_on_so_many_pages() {
+    let (app, s) = app_page("", APP_PAGE).await;
+    let style = |page: &str| vec![("src", "index.html#7 > ul.list > li.row".to_string()), ("tag", "li".into()), ("prop", "color".into()), ("value", "#ff0000".into()), ("page", page.to_string())];
+    for n in 0..100 {
+        let fields = style(&format!("/p{n}-{}", "x".repeat(400)));
+        let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &fields).await;
+        assert_eq!(status, StatusCode::OK, "{n}: {body}");
+    }
+    let fields = style("/one-more");
+    let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &fields).await;
+    assert!(status == StatusCode::BAD_REQUEST && body.contains("100 个页面"), "{body}");
+    // A page it has looks on already takes more.
+    let fields = style(&format!("/p7-{}", "x".repeat(400)));
+    let mut fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    fields[2].1 = "font-size";
+    fields[3].1 = "20px";
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &fields).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

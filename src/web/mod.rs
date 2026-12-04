@@ -55,6 +55,7 @@ pub fn router(app: Shared) -> Router {
         .route("/admin/canvas/element", post(canvas::element_action))
         .route("/admin/canvas/add", post(canvas::add))
         .route("/admin/canvas/info", get(canvas::info))
+        .route("/admin/canvas/hello", post(canvas::hello))
         .route("/admin/canvas/image", post(canvas::image).layer(DefaultBodyLimit::max(crate::media::UPLOAD_BODY_LIMIT)))
         .route("/admin/canvas/reset", post(canvas::reset))
         .route("/admin/canvas/link", post(canvas::link))

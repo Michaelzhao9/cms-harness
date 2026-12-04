@@ -135,21 +135,54 @@ const SEEN: &str = "/_hc/asked";
 /// images and links load the drafts too.
 pub async fn preview(State(app): State<Shared>, req: Request) -> Response {
     let here = req.extensions().get::<Address>().map_or_else(|| app.origin.clone(), |a| a.here.clone());
-    reaches_itself(drafts(app, req).await, &here)
+    sandboxed(drafts(app, req).await, &here)
 }
 
+/// The preview's sandbox (as the admin's frame has it): no answer under the preview's address shares the admin's
+/// origin, also when it is opened in a tab of its own.
+pub const SANDBOX: &str = "sandbox allow-scripts allow-forms allow-popups";
+
+/// Every answer under the preview's address, whatever made it (a page, a site file, a function's or a drafted
+/// route's answer, a redirect, an error), in the preview's sandbox: a policy of its own without one starts with it;
+/// one that has a sandbox of its own keeps it, and the preview's comes as a policy besides (each applies).
 /// A page of the preview may ask its own server: the frame is sandboxed, so its origin is opaque, and Safari then
 /// matches no address to `'self'` for what a script asks (`fetch`, `XMLHttpRequest`, `EventSource`, a socket),
 /// while Chrome and Firefox go by the page's address. Every request of the page was refused there before it left
-/// the browser. The server the preview is on is therefore named in the policy as well, by its address.
-fn reaches_itself(mut resp: Response, here: &str) -> Response {
-    let policy = resp.headers().get(header::CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()).filter(|p| p.starts_with("sandbox ")).map(str::to_string);
-    if let Some(policy) = policy {
-        // A socket is at the same host under `ws`: `http` → `ws`, `https` → `wss`.
-        let named = format!("{policy}; connect-src 'self' {here} ws{}", here.strip_prefix("http").unwrap_or_default());
-        if let Ok(v) = axum::http::HeaderValue::from_str(&named) {
-            resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, v);
+/// the browser. A policy that limits what scripts ask (by `default-src`) therefore names the server the preview is
+/// on as well, by its address.
+fn sandboxed(mut resp: Response, here: &str) -> Response {
+    // A socket is at the same host under `ws`: `http` → `ws`, `https` → `wss`.
+    let reach = format!("connect-src 'self' {here} ws{}", here.strip_prefix("http").unwrap_or_default());
+    let named = |policy: &str, name: &str| policy.split(';').any(|d| d.split_whitespace().next().is_some_and(|n| n.eq_ignore_ascii_case(name)));
+    let own: Vec<HeaderValue> = resp.headers().get_all(header::CONTENT_SECURITY_POLICY).iter().cloned().collect();
+    let h = resp.headers_mut();
+    h.remove(header::CONTENT_SECURITY_POLICY);
+    let mut besides = own.is_empty();
+    for value in own {
+        let Ok(policy) = value.to_str() else {
+            besides = true;
+            h.append(header::CONTENT_SECURITY_POLICY, value);
+            continue;
+        };
+        let mut policy = policy.trim().trim_end_matches(';').to_string();
+        if named(&policy, "sandbox") {
+            besides = true;
+        } else {
+            policy = format!("{SANDBOX}; {policy}");
         }
+        if named(&policy, "default-src") && !named(&policy, "connect-src") {
+            policy = format!("{policy}; {reach}");
+        }
+        match HeaderValue::from_str(&policy) {
+            Ok(v) => h.append(header::CONTENT_SECURITY_POLICY, v),
+            Err(_) => {
+                besides = true;
+                h.append(header::CONTENT_SECURITY_POLICY, value)
+            }
+        };
+    }
+    if besides {
+        h.append(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(SANDBOX));
     }
     resp
 }
@@ -173,6 +206,9 @@ async fn drafts(app: Shared, req: Request) -> Response {
         req
     };
     let (_, query, _) = parts(&req);
+    // Loaded into a frame (the admin's): the page's preview script is told a value good once (`with_once`).
+    let framed = req.method() == Method::GET && req.headers().get("sec-fetch-dest").is_some_and(|d| d == "iframe");
+    let shown = req.uri().query().map_or_else(|| path.clone(), |q| format!("{path}?{q}"));
     let lang = crate::i18n::for_visitor(req.headers(), req.uri().query());
     let picked = crate::i18n::from_query(req.uri().query());
     // A drafted route may be called with any method (a trial: nothing it writes is kept); the rest is read only.
@@ -282,6 +318,7 @@ async fn drafts(app: Shared, req: Request) -> Response {
         let v = Visit { app: &a, sys: &site, conn: &conn, writes: site.cache.writes(), mode: Mode::Preview, base: &base, path: &path, query: &query, if_none_match: None, framers: "'self'".into(), member, lang, admin_url: "/admin".into(),
             host: String::new(), accept_language: String::new(), site: Default::default() };
         let resp = v.respond();
+        let resp = if framed { with_once(resp, &token, &shown) } else { resp };
         // The site's "not found" page may say which address was asked for (a multilingual site names it in each
         // language): it says the one that was asked, as it would of any address where nothing is.
         match asked {
@@ -437,6 +474,70 @@ fn preview_api(conn: &crate::db::Connection, path: &str, method: &str, query: &[
 /// itself, and signing in on the page (whatever is typed) lets the admin in.
 // ponytail: in memory, so a restart forgets what every frame did; keep it with the token in the ledger if that matters.
 static SIGNED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> = std::sync::LazyLock::new(Default::default);
+
+/// What a page loaded into a frame is told, for the admin to ask the server about (`take_once`): a value good once,
+/// written into the preview script's tag of that one render, which the script takes out of it before any script of
+/// the page runs. The admin takes the frame's channel only with one, so only the preview's script speaks for a page;
+/// the answer says which page it is (as asked, and the template it was drawn from).
+pub struct Once {
+    pub token: String,
+    pub path: String,
+    pub file: String,
+    at: std::time::Instant,
+}
+
+// ponytail: in memory, so a restart forgets the values waiting (their frames load again with new ones).
+static ONCE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Once>>> = std::sync::LazyLock::new(Default::default);
+
+/// How long a value waits to be asked about; how many wait for one preview at most (the newest are kept).
+const ONCE_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+const ONCE_EACH: usize = 20;
+
+/// The preview's script in a page loaded into a frame (`Sec-Fetch-Dest: iframe`, which a page's own `fetch` never
+/// sends) is told a value good once (`Once`), at the place the server put the script (`site::preview_at`). Asked in
+/// any other way, the page carries none: no script can read one out of a page it asks for.
+fn with_once(resp: Response, token: &str, shown: &str) -> Response {
+    use futures_util::FutureExt;
+    const OPEN: &str = "<script src=\"/_hc/preview.js\" data-hc-once=\"";
+    if resp.extensions().get::<site::PreviewScript>().is_none() {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).now_or_never().and_then(Result::ok).unwrap_or_default();
+    let Ok(mut html) = String::from_utf8(bytes.to_vec()) else { return Response::from_parts(parts, axum::body::Body::from(bytes)) };
+    let at = site::preview_at(&html);
+    let Some(tag) = html[at..].starts_with(OPEN).then(|| html[at..].find('>').map(|e| &html[at..at + e])).flatten() else {
+        return Response::from_parts(parts, axum::body::Body::from(html));
+    };
+    let file = tag.split_once(" data-hc-file=\"").and_then(|(_, v)| v.split_once('"')).map_or("", |(v, _)| v);
+    let file = file.replace("&quot;", "\"").replace("&lt;", "<").replace("&amp;", "&");
+    let once = issue_once(token, shown, &file);
+    html.insert_str(at + OPEN.len(), &once);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, axum::body::Body::from(html))
+}
+
+fn issue_once(token: &str, path: &str, file: &str) -> String {
+    use rand::{rngs::OsRng, RngCore};
+    let mut bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    let once = hex::encode(bytes);
+    let mut all = ONCE.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|_, o| o.at.elapsed() < ONCE_FOR);
+    let mut mine: Vec<(std::time::Instant, String)> = all.iter().filter(|(_, o)| o.token == token).map(|(k, o)| (o.at, k.clone())).collect();
+    mine.sort();
+    for (_, k) in mine.iter().take((mine.len() + 1).saturating_sub(ONCE_EACH)) {
+        all.remove(k);
+    }
+    all.insert(once.clone(), Once { token: token.to_string(), path: path.to_string(), file: file.to_string(), at: std::time::Instant::now() });
+    once
+}
+
+/// The page a value was told to (`Once`), when it is good: once, and soon after.
+pub fn take_once(once: &str) -> Option<Once> {
+    let o = ONCE.lock().unwrap_or_else(|e| e.into_inner()).remove(once)?;
+    (o.at.elapsed() < ONCE_FOR).then_some(o)
+}
 
 /// The pick that shows a preview as nobody signed in (`as_<system>`), beside `all`, `tag:<role>` and a member's id.
 pub(super) const OUT: &str = "out";

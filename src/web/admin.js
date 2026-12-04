@@ -967,44 +967,54 @@ let marksOn = !stage?.classList.contains('nomarks');
 const previewBase = stage?.dataset.preview || '';
 const liveBase = stage?.dataset.live || '';
 
-// The draft page speaks only through a MessageChannel made here, never through this window: its own scripts share
-// its window and could post anything here. A port is handed to it as a page loads, and once now, in case the first
-// load came before this script; its preview script takes the first that reaches it before any of the page's scripts
-// can, so every port is the preview script's own. The one that speaks is the page's. A new port only once the page
-// that has one has left (its preview script says so, or this page loads another): a page that writes itself anew
-// (document.open()) loads again in the same frame without its preview script listening.
+// The draft page speaks only through a channel its preview script makes, the first script of the page: it sends one
+// port up here with the value the server wrote into its tag for that one load. The page's own scripts share its
+// window and could post anything here, but cannot read that value (taken out of the tag before they run, and given
+// only to a load into this frame). So a port is taken only once the server says its value is good, once, for this
+// admin's preview: that answer also says which page it is (`shown`), never the frame. Nothing is posted to the
+// frame's window. A later load's port takes over.
 const fromFrame = []; // what takes the page's messages
 let framePort = null;
-let handed = [];
-let left = true; // the page that has the port has left
+let shown = null; // the page the frame's port is of, as the server said: {path, file}
+let hellos = 0; // ports offered so far, in the order the pages loaded
+let portAt = 0; // the one taken
+// A page offers its hello again until it is answered (this script may start after the frame's page): a value is
+// asked about once.
+const helloed = new Set();
 function onFrame(fn) { fromFrame.push(fn); }
-function handPort() {
-  const ch = new MessageChannel();
-  const mine = ch.port1;
-  handed.push(mine);
-  mine.onmessage = (e) => {
-    if (e.data?.type === 'hc:bye') {
-      if (mine === framePort) left = true;
-      return;
-    }
-    if (framePort !== mine) {
-      for (const p of handed) if (p !== mine) p.close();
-      handed = [mine];
-      framePort = mine;
-      left = false;
-    }
-    if (e.data && typeof e.data === 'object') for (const fn of fromFrame) fn(e.data);
-  };
-  frame.contentWindow?.postMessage({ type: 'hc:port' }, '*', [ch.port2]);
-}
-if (frame) {
-  frame.addEventListener('load', () => { if (left) handPort(); });
-  handPort();
-}
+window.addEventListener('message', (e) => {
+  const m = e.data;
+  if (!frame || e.source !== frame.contentWindow || !m || m.type !== 'hc:hello' || e.ports.length !== 1) return;
+  const p = e.ports[0];
+  const n = ++hellos;
+  if (typeof m.once !== 'string' || !/^[0-9a-f]{32}$/.test(m.once) || helloed.has(m.once)) return p.close();
+  helloed.add(m.once);
+  fetch('/admin/canvas/hello', { method: 'POST', body: form({ once: m.once }), headers: { 'x-hc-fetch': '1' }, credentials: 'same-origin' })
+    .then((r) => (r.ok ? r.json() : null))
+    .catch(() => null)
+    .then((page) => {
+      if (!page || n < portAt) return p.close();
+      framePort?.close();
+      framePort = p;
+      portAt = n;
+      p.postMessage({ type: 'hc:welcome' });
+      shown = { path: String(page.path || '/'), file: String(page.file || '') };
+      const open = $('[data-open]');
+      if (open) open.href = previewBase + shown.path;
+      p.onmessage = (ev) => {
+        if (p !== framePort || !ev.data || typeof ev.data !== 'object') return;
+        if (ev.data.type === 'hc:bye') return;
+        for (const fn of fromFrame) fn(ev.data);
+      };
+    });
+});
 
 function post(msg) {
   framePort?.postMessage(msg);
 }
+// A press anywhere here ends what is being written in the frame, as a press elsewhere in the page would: the frame
+// does not end an edit when focus leaves it, which the page's script can make happen.
+if (frame) document.addEventListener('pointerdown', (e) => { if (e.isTrusted) post({ type: 'hc:end' }); }, true);
 
 function markColor() {
   return marksOn ? getComputedStyle(document.body).getPropertyValue('--mark').trim() || '#f5b700' : 'transparent';
@@ -1012,7 +1022,6 @@ function markColor() {
 
 function navTo(path) {
   if (!frame) return;
-  left = true;
   frame.src = previewBase + path;
 }
 
@@ -1026,7 +1035,6 @@ function reloadFrames() {
   const path = (page.path || stage?.dataset.path || '/').split('#')[0];
   keepAt = path;
   stage?.classList.add('reloading');
-  left = true;
   for (const f of $$('[data-frame]')) {
     // Whatever comes back, even a page that cannot answer, ends the dimming.
     f.addEventListener('load', lit, { once: true });
@@ -1263,8 +1271,8 @@ function setPage(path) {
   if (ctxInput) ctxInput.value = currentCtx;
   const strong = $('[data-address] strong');
   if (strong) strong.hidden = path !== '/';
-  const open = $('[data-open]');
-  if (open) open.href = previewBase + path;
+  // The address the frame reports is shown, but "open in a new tab" goes only where the server said this frame's
+  // page is (`shown`).
   const url = new URL(location.href);
   url.searchParams.set('p', path);
   history.replaceState(null, '', url);
@@ -1357,26 +1365,36 @@ let csel = null; // {src, tag, text, rect, style}
 // a builder's. So what was typed is saved here, whether or not there is a bar.
 let typedIn = null; // the element selected last: {src, tag}
 let goOn = null; // the paragraph to go on writing in once the preview has loaded again
-// Words of a drawn element changed in a file: once the page has loaded again it must show them there. Still the old
-// ones, and the words in the file were something else (a value the code looks for, data): the edit is taken back
-// (`checking`), and the element selected again to say why (`taken`).
+// Words of a drawn element changed in a file: once the same page has loaded again it must show them there. Still the
+// old ones (the words in the file were something else: a value the code looks for, data), or the element gone (the
+// edit broke what draws it): the edit is taken back (`checking`), and the element selected again to say why
+// (`taken`). The page answers from its own DOM; a literal both shown and looked for by the code passes.
 let checking = null;
 let taken = null;
+const whyTaken = (c) => (c.gone
+  ? tr('改完以后页面上这里的东西不见了：这段字也是程序用的值，改了它，画这里的程序就不对了，已经撤回了。请在对话里说要怎么改。', 'After the edit this part of the page was gone: the words are also a value the code uses, and changing them broke what draws it, so the edit was taken back. Say in the chat what to change.')
+  : tr('改完以后页面上这里还是原来的字：这段字也是程序用的值或者数据，改到的是别的东西，已经撤回了。请在对话里说要怎么改。', 'The page still shows the old words here: they are also a value the code uses, or data, so the edit changed something else and was taken back. Say in the chat what to change.'));
 if (frame) {
   onFrame((m) => {
-    if (m.type === 'hc:select' && typeof m.src === 'string') typedIn = { src: m.src, tag: String(m.tag || '') };
+    if (m.type === 'hc:select' && typeof m.src === 'string') typedIn = { src: m.src, tag: String(m.tag || ''), el: String(m.drawn?.el || ''), field: typeof m.field === 'string' ? m.field : '' };
+    if (m.type === 'hc:deselect') typedIn = null;
+    // Another page loaded first: nothing to look at for this edit, which stays as any edit does.
+    if (m.type === 'hc:ready' && checking && checking.page !== shown?.path) checking = null;
     if (m.type === 'hc:ready' && checking) post({ type: 'hc:check', el: checking.el, was: checking.was, text: checking.text });
     else if (m.type === 'hc:checked' && checking && m.el === checking.el) {
       const c = checking;
       checking = null;
-      if (m.shows === 'old') takeBack(c.entry).then((ok) => { if (ok) { taken = c; reloadFrames(); } }).catch((err) => toast(tr('没能撤回', 'Not taken back'), err.message, true));
-    } else if (m.type === 'hc:ready' && taken) post({ type: 'hc:choose', src: taken.el });
-    else if (m.type === 'hc:select' && taken && m.drawn?.el === taken.el) {
+      if (m.shows !== 'new') takeBack(c.entry).then((ok) => { if (ok) { taken = { ...c, gone: m.shows !== 'old' }; reloadFrames(); } }).catch((err) => toast(tr('没能撤回', 'Not taken back'), err.message, true));
+    } else if (m.type === 'hc:ready' && taken) {
+      // Selected again to say why; once only: not found on the page, the reason goes out as a toast.
+      const c = taken;
+      post({ type: 'hc:choose', src: c.el });
+      setTimeout(() => { if (taken === c) { taken = null; toast(tr('已撤回', 'Taken back'), whyTaken(c), true); } }, 2000);
+    } else if (m.type === 'hc:select' && taken && m.drawn?.el === taken.el) {
       const c = taken;
       taken = null;
       // After the bar has taken this selection in.
-      queueMicrotask(() => canvasWhy(tr('改完以后页面上这里还是原来的字：这段字也是程序用的值或者数据，改到的是别的东西，已经撤回了。请在对话里说要怎么改。', 'The page still shows the old words here: they are also a value the code uses, or data, so the edit changed something else and was taken back. Say in the chat what to change.'),
-        tr(`把“${c.was}”改成“${c.text}”`, `Change “${c.was}” to “${c.text}”`)));
+      queueMicrotask(() => canvasWhy(whyTaken(c), tr(`把“${c.was}”改成“${c.text}”`, `Change “${c.was}” to “${c.text}”`)));
     } else if (m.type === 'hc:ready' && goOn) {
       post({ type: 'hc:edit', src: goOn });
       goOn = null;
@@ -1386,19 +1404,22 @@ if (frame) {
     } else if (m.type === 'hc:text' && m.refused) {
       toast(tr('只能改文字', 'Only the words change'), tr('这段文字里夹着加粗、链接之类的格式：可以改里面的字，格式要在对话里说。', 'This text has bold, links or the like inside: its words change here, its formatting in the chat.'), true);
     } else if (m.type === 'hc:text' && typeof m.src === 'string' && typeof m.text === 'string') {
+      // Only the element selected here is written to, as it was selected (its key; a drawn one's own key too), and
+      // only into what it showed then (a record's field): an edit naming another is the page's own doing, not saved.
+      const mine = typedIn && m.src === typedIn.src && (!m.src.includes(' ') || m.el === typedIn.el);
+      if (!mine) return;
       const pieces = Array.isArray(m.pieces) ? JSON.stringify(m.pieces) : '';
-      // The element said it shows one field of one record: the text is written there.
-      const field = typeof m.field === 'string' ? m.field : '';
-      const tag = typedIn?.src === m.src ? typedIn.tag : '';
-      // A drawn element's words are looked for in the files of the page it is on (`page`, its template).
-      canvasSave('/admin/canvas/text', { src: m.src, tag, text: m.text, was: typeof m.was === 'string' ? m.was : '', pieces, field, next: m.next ? '1' : '', page: typeof m.page === 'string' ? m.page : '' })
+      // The element showed one field of one record when it was selected: the text is written there.
+      const { field, tag } = typedIn;
+      // A drawn element's words are looked for in the files of the page it is on: its template, as the server said.
+      canvasSave('/admin/canvas/text', { src: m.src, tag, text: m.text, was: typeof m.was === 'string' ? m.was : '', pieces, field, next: m.next ? '1' : '', page: shown?.file || '' })
         .then((out) => {
           goOn = typeof out.edit === 'string' ? out.edit : null;
           // A record that was never live took its address from the title just written: its page is there now.
           if (out.path) return navTo(out.path);
           // A text the page shows from a record was changed there: say where, as a draft.
           if (out.record) toast(tr('改好了', 'Changed'), tr(`改在了「${out.record.collection}」的「${out.record.field}」里，是草稿。`, `Changed in ${out.record.collection}, ${out.record.field}: a draft.`), false, false, { href: `/admin/r/${out.record.id}`, label: tr('打开这条', 'Open it') });
-          if (m.src.includes(' ') && typeof m.el === 'string' && m.el && out.entry) checking = { el: m.el, was: String(m.was || '').trim(), text: m.text.trim(), entry: out.entry };
+          if (m.src.includes(' ') && typeof m.el === 'string' && m.el && out.entry) checking = { el: m.el, was: String(m.was || '').trim(), text: m.text.trim(), entry: out.entry, page: shown?.path };
           // New line breaks move the positions after them: the preview has to catch up.
           if (out.reload) reloadFrames();
         })
@@ -1458,6 +1479,9 @@ function hex(rgb) {
 // An element of a shared template (a layout, an include) changes on every page using it, unless "only this
 // page" is on: then edits carry the page's address.
 let onlyThisPage = false;
+// What a page's script draws inside an element of a template several pages share differs from page to page: its looks
+// are always this page's own, whatever is drawn on the others.
+const sharedDrawn = () => !!csel?.drawn && csel.pages > 1;
 const pageAddress = () => (page.path || '/').split(/[?#]/)[0];
 
 /** Shows one property in the preview at once and saves it as a draft; returns what it was (for undo). */
@@ -1482,10 +1506,12 @@ let refreshUndo = () => {};
 
 /** Applies a step's edits to the selected element, saving each; on success it can be undone. */
 async function canvasStep(src, edits) {
+  // Whether a drawn element is in a template other pages share is known once the server has said so.
+  if (csel?.drawn && csel.src === src) await csel.info;
   if (!csel || csel.src !== src) return;
   handEdited = true;
   const step = [];
-  const scope = onlyThisPage ? pageAddress() : '';
+  const scope = onlyThisPage || sharedDrawn() ? pageAddress() : '';
   const tag = csel.tag;
   try {
     for (const { tier, prop, value } of edits) step.push({ src, tag, tier, prop, value, scope, old: await canvasPut(src, tag, tier, prop, value, scope) });
@@ -1715,7 +1741,7 @@ function fillBar() {
   const pages = csel.pages || 1;
   // On a record's own page an element of the template can be styled for this record alone, or for all of them.
   const own = csel.own || csel.record != null;
-  scope.hidden = (pages < 2 && !own) || csel.src.startsWith('_hc/r/');
+  scope.hidden = (pages < 2 && !own) || csel.src.startsWith('_hc/r/') || sharedDrawn();
   if (own) scope.textContent = onlyThisPage ? tr('只改这一条', 'This one only') : tr('每一条都改', 'Every one');
   else scope.textContent = onlyThisPage ? tr('只改这一页', 'This page only') : tr(`共用 · ${pages} 页`, `Shared · ${pages} pages`);
   scope.setAttribute('aria-pressed', String(onlyThisPage));
@@ -1799,7 +1825,8 @@ if (cbar && frame) {
       fillBar();
       cbar.hidden = false;
       placeBar();
-      canvasInfo();
+      // A drag that comes with the same press waits for this when it is of a drawn element (`canvasStep`).
+      csel.info = canvasInfo();
       // A right click asks what can be done with it.
       if (m.menu && typeof m.menu === 'object') openCtx(Number(m.menu.x) || 0, Number(m.menu.y) || 0);
       else closeCtx();

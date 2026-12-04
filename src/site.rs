@@ -1567,6 +1567,23 @@ fn finish(html: &str) -> (String, Vec<usize>) {
     (out, regions)
 }
 
+/// On a preview's answer that `pages` put the preview's script into (`preview_at`): only there is the script told a
+/// value good once (`web::site::with_once`), never because of what a body says.
+#[derive(Clone, Copy)]
+pub struct PreviewScript;
+
+/// Where the preview's own tags go into a page: right after its doctype, else at its very start (after a byte-order
+/// mark and spaces). Before anything else of the page, so no script of the page runs before them and no comment or
+/// text of the page holds them; the browser puts them in the head.
+pub fn preview_at(html: &str) -> usize {
+    let start = html.len() - html.trim_start_matches(['\u{feff}', ' ', '\t', '\n', '\r', '\x0c']).len();
+    let rest = &html[start..];
+    match rest.find('>') {
+        Some(end) if rest.get(..9).is_some_and(|d| d.eq_ignore_ascii_case("<!doctype")) => start + end + 1,
+        _ => start,
+    }
+}
+
 /// Where tags injected into a page go: right after `<head>`, else after `<html>`, else after the doctype,
 /// else at the start.
 pub fn head_insert_at(html: &str) -> usize {

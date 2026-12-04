@@ -434,7 +434,7 @@ pub fn resolve(doc: &Value, path: &str, src: &str, tags: &[Tag]) -> HashMap<usiz
 /// change that the hand edits are, and the edits that are live), an element whose edits wait to be published is
 /// marked as that change (`data-hc-change`), like any other change the preview shows.
 pub fn annotate(path: &str, src: &str, doc: &Value, preview: bool, mark: Option<(usize, &Value)>) -> String {
-    if !path.ends_with(".html") {
+    if !markup(path) {
         return src.to_string();
     }
     // A live render of a file nobody edited by hand (nearly every one): nothing to mark, so nothing to scan.
@@ -966,7 +966,7 @@ pub enum Spot {
     Quoted(u8),
 }
 
-/// The texts a file writes out, as byte ranges without the whitespace around them: in a page (`.html`) the text
+/// The texts a file writes out, as byte ranges without the whitespace around them: in markup (`markup`) the text
 /// between its tags and the strings of its `<script>`s; in any other text file its strings. A string is cut where
 /// markup inside it (`"<td>已付</td>"`) or a template's `${…}` stands. Nothing here knows how a script draws: a text
 /// a page shows and its files write once, as text, is that text wherever the script puts it.
@@ -1004,6 +1004,12 @@ pub fn texts(path: &str, src: &str) -> Vec<(usize, usize, Spot)> {
     }
     push_text(src, from, b.len(), Spot::Markup, &mut out);
     out
+}
+
+/// Whether the file at `path` is markup, read as a page is (its texts between tags, not its attributes): a page, or
+/// a picture or document of tags a template includes (`{% include "icon.svg" %}`).
+fn markup(path: &str) -> bool {
+    [".html", ".htm", ".svg", ".xml"].iter().any(|e| path.ends_with(e))
 }
 
 /// `src[a..b]` without the whitespace around it, when anything is left.
@@ -1141,6 +1147,17 @@ pub enum NotFound {
     Code,
 }
 
+/// Whether the file at `path` is part of the site's server, in any end's folder: a function (`func::is_fn_path`),
+/// or the server's settings, routes and migrations (`_server/`). Its words are values its programs use.
+pub fn server_file(path: &str) -> bool {
+    crate::func::is_fn_path(path) || path.split('/').any(|seg| seg == "_server")
+}
+
+/// Whether the file at `path` is a page template the canvas changes: an `.html` file that is not the server's.
+pub fn page_template(path: &str) -> bool {
+    path.ends_with(".html") && !server_file(path)
+}
+
 /// Whether a drawn element's selector names its kind by tags alone (`> div`, `ul > li`): nothing that the page's
 /// script wrote for it.
 pub fn bare_kind(sub: &str) -> bool {
@@ -1148,44 +1165,72 @@ pub fn bare_kind(sub: &str) -> bool {
 }
 
 /// Whether `text` is plainly something code uses rather than words shown to people: an address (also a host with a
-/// path, `api.shop.com/v1`), a path, a file name, a selector, a type of content, a name with `_`. Words without
-/// spaces (Chinese, a single word) are words.
+/// path or a port, `localhost`, an IP address, a lower-case domain), a path, a file name, a CSS class or an attribute
+/// selector, a type of content, a language tag (`zh-CN`), a request method, a query (`SELECT …`), `use strict`.
+/// Words with spaces in them (`Tel: 010-1234`, `See https://x.com for more`), Chinese, a capitalised name
+/// (`Node.js`, `.NET`) are words. A guard against mistakes, not a boundary: the preview looks at the page again after
+/// an edit, and every publish renders every page, for what this lets through.
 fn plainly_code(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
+    let query = ["select ", "insert into ", "update ", "delete from ", "with "].iter().any(|k| lower.starts_with(k)) && [" from ", " set ", " values", " where ", " as ("].iter().any(|k| lower.contains(k));
+    if text == "use strict" || query {
+        return true;
+    }
+    if text.contains(char::is_whitespace) {
+        return false;
+    }
     if lower.contains("://") || ["mailto:", "tel:", "data:", "javascript:", "blob:"].iter().any(|s| lower.starts_with(s)) {
         return true;
     }
-    if !text.is_ascii() || text.contains(char::is_whitespace) {
+    if !text.is_ascii() {
         return false;
     }
-    let letter_at = |i: usize| text[i..].starts_with(|c: char| c.is_ascii_alphabetic());
-    let host = text.split_once('/').is_some_and(|(host, _)| {
-        let parts: Vec<&str> = host.split('.').collect();
-        parts.len() > 1 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) && parts[parts.len() - 1].chars().all(|c| c.is_ascii_alphabetic())
-    });
+    let alnum = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    // A host, without the path or the port after it.
+    let host = text.split(['/', ':']).next().unwrap_or_default();
+    let labels: Vec<&str> = host.split('.').collect();
+    let domain = labels.len() > 1 && labels.iter().all(|l| alnum(l)) && labels[labels.len() - 1].chars().all(|c| c.is_ascii_alphabetic());
+    let ip = labels.len() == 4 && labels.iter().all(|l| !l.is_empty() && l.len() <= 3 && l.chars().all(|c| c.is_ascii_digit()));
+    let after_host = &text[host.len()..];
+    let port = after_host.strip_prefix(':').is_some_and(|r| r.split('/').next().is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())));
+    let addressed = (domain || ip || host == "localhost") && (port || after_host.starts_with('/'));
+    let plain_domain = domain && text == lower;
     let file = text.rsplit_once('.').is_some_and(|(name, ext)| {
-        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "_-./".contains(c)) && (2..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_lowercase())
+        !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_uppercase()) && name.chars().all(|c| c.is_ascii_alphanumeric() || "_-./".contains(c)) && (2..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_lowercase())
     });
-    text.starts_with(['/', '[']) || text.starts_with("./") || text.starts_with("../") || (text.starts_with(['#', '.']) && text.len() > 1 && letter_at(1))
-        || (text.contains('[') && text.contains(']'))
-        || text.contains('_')
-        || ["application/", "text/", "image/", "audio/", "video/", "font/", "multipart/"].iter().any(|m| lower.starts_with(m))
-        || file
-        || host
+    let class = text.strip_prefix('.').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_lowercase()));
+    let attribute = text.ends_with(']') && text.find('[').is_some_and(|i| text[i..].contains('=') || ["[data-", "[aria-"].iter().any(|p| text[i..].starts_with(p)));
+    // A unit after a slash (`/mo`, `/yr`) is words.
+    let unit = text.strip_prefix('/').is_some_and(|r| (1..=3).contains(&r.len()) && r.chars().all(|c| c.is_ascii_lowercase()));
+    let path = (text.starts_with('/') && !unit) || text.starts_with("./") || text.starts_with("../");
+    let tag = text.split_once('-').is_some_and(|(lang, rest)| (2..=3).contains(&lang.len()) && lang.chars().all(|c| c.is_ascii_lowercase()) && rest.len() == 2 && rest.chars().all(|c| c.is_ascii_uppercase()));
+    let method = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].contains(&text);
+    path || class || attribute || ["application/", "text/", "image/", "audio/", "video/", "font/", "multipart/"].iter().any(|m| lower.starts_with(m)) || file || addressed || ip || plain_domain || tag || method
 }
 
-/// Whether the string around `js[a..b]` (quoted with `q`, all of it) is one the script compares with (`==`, `!=`,
-/// `case`, `.includes(…)`, `.indexOf(…)`, `.has(…)`) or names a key of an object with: a value of its code, whatever
-/// a page shows. Not every such value is seen here (one in a list the script looks in); the preview looks at the page
-/// again after an edit for those.
+/// Whether the string around `js[a..b]` (quoted with `q`, all of it) is a value of the script's code, whatever a page
+/// shows: one it compares with (`==`, `!=`, `case`), looks for or up (`.includes(…)`, `.has(…)`, `.get(…)`,
+/// `.startsWith(…)`, `x["…"]`, `"…" in x`, the first of `.replace(…)`), names a key of an object with, or hands to
+/// the page as a name (an event, a tag, a class, a stored item, an attribute, a selector, a style's value). Not every
+/// such value is seen here (one in a list the script looks in); the preview looks at the page again after an edit.
 fn compared(js: &str, a: usize, b: usize, q: u8) -> bool {
+    const NAMES: [&str; 31] = [
+        "includes(", "indexOf(", "lastIndexOf(", "has(", "get(", "startsWith(", "endsWith(", "replace(", "replaceAll(", "split(", "search(", "match(", "getItem(",
+        "setItem(", "removeItem(", "getAttribute(", "setAttribute(", "hasAttribute(", "removeAttribute(", "querySelector(", "querySelectorAll(", "getElementById(",
+        "closest(", "matches(", "addEventListener(", "removeEventListener(", "createElement(", "classList.add(", "classList.remove(", "classList.toggle(",
+        "classList.contains(",
+    ];
     let before = js[..a].trim_end();
     let after = js[b..].trim_start();
     let (Some(before), Some(after)) = (before.strip_suffix(q as char), after.strip_prefix(q as char)) else { return false };
     let (before, after) = (before.trim_end(), after.trim_start());
-    let word_case = before.strip_suffix("case").is_some_and(|r| !r.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$'));
-    let looked_for = ["includes(", "indexOf(", "IndexOf(", "has("].iter().any(|f| before.ends_with(&format!(".{f}")));
-    before.ends_with("==") || before.ends_with("!=") || word_case || looked_for || after.starts_with("==") || after.starts_with("!=")
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let word_case = before.strip_suffix("case").is_some_and(|r| !r.ends_with(ident));
+    let looked_for = NAMES.iter().any(|f| before.ends_with(&format!(".{f}")));
+    let member = before.strip_suffix('[').is_some_and(|r| r.trim_end().ends_with(|c: char| ident(c) || c == ')' || c == ']')) && after.starts_with(']');
+    let keyword_in = after.strip_prefix("in").is_some_and(|r| r.starts_with(char::is_whitespace));
+    let style = before.strip_suffix('=').is_some_and(|r| !r.ends_with(['=', '!', '<', '>']) && r.trim_end().rsplit_once(".style.").is_some_and(|(_, p)| !p.is_empty() && p.chars().all(ident)));
+    before.ends_with("==") || before.ends_with("!=") || word_case || looked_for || member || keyword_in || style || after.starts_with("==") || after.starts_with("!=")
         || (after.starts_with(':') && !after.starts_with("::") && before.ends_with(['{', ',']))
 }
 
@@ -1208,7 +1253,7 @@ pub fn find_text(files: &[(String, String)], was: &str) -> Result<(usize, usize,
     for (i, (path, src)) in files.iter().enumerate() {
         for (a, b, spot) in texts(path, src) {
             let raw = &src[a..b];
-            let shown = if spot == Spot::Markup { html_text(raw) } else { raw.to_string() };
+            let shown = if spot == Spot::Markup { html_text(raw) } else { unescape_js(raw) };
             if squash(&shown) == want {
                 found.push((i, a, b, spot));
             }
@@ -1216,11 +1261,53 @@ pub fn find_text(files: &[(String, String)], was: &str) -> Result<(usize, usize,
     }
     match found.as_slice() {
         [] => Err(NotFound::Nowhere),
-        [(i, ..)] if files[*i].0.starts_with('_') => Err(NotFound::Server(files[*i].0.clone())),
+        [(i, ..)] if server_file(&files[*i].0) => Err(NotFound::Server(files[*i].0.clone())),
         [(i, a, b, Spot::Quoted(q))] if compared(&files[*i].1, *a, *b, *q) => Err(NotFound::Code),
         [one] => Ok(*one),
         many => Err(NotFound::Many(many.len())),
     }
+}
+
+/// A script string's text as the page gets it: `\'`, `\"`, `\n`, `\u4e2d`, `\u{1F600}`, `\xA0` and the like read.
+fn unescape_js(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let hex = |chars: &mut std::iter::Peekable<std::str::Chars>, n: usize| -> Option<u32> {
+        let s: String = (0..n).map_while(|_| chars.next_if(char::is_ascii_hexdigit)).collect();
+        (s.len() == n).then(|| u32::from_str_radix(&s, 16).ok()).flatten()
+    };
+    let mut high = None;
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let code = match chars.next() {
+            Some('n') => Some('\n' as u32),
+            Some('t') => Some('\t' as u32),
+            Some('r') => Some('\r' as u32),
+            Some('0') => Some(0),
+            Some('x') => hex(&mut chars, 2),
+            Some('u') if chars.next_if_eq(&'{').is_some() => {
+                let s: String = std::iter::from_fn(|| chars.next_if(char::is_ascii_hexdigit)).collect();
+                chars.next_if_eq(&'}').and_then(|_| u32::from_str_radix(&s, 16).ok())
+            }
+            Some('u') => hex(&mut chars, 4),
+            Some('\n') => continue,
+            Some(other) => Some(other as u32),
+            None => None,
+        };
+        match code {
+            Some(lo @ 0xDC00..=0xDFFF) if high.is_some() => {
+                let hi: u32 = high.take().unwrap_or_default();
+                out.extend(char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)));
+            }
+            Some(hi @ 0xD800..=0xDBFF) => high = Some(hi),
+            Some(c) => out.extend(char::from_u32(c)),
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// The files the page drawn from the template at `path` is made of and runs, among `files` (path, source): that
@@ -1252,6 +1339,22 @@ pub fn page_files(files: Vec<(String, String)>, path: &str) -> Vec<(String, Stri
         }
         Some(parts.join("/"))
     };
+    // `<base href>` in any template of the page (a layout's head) moves where the page's relative addresses go:
+    // elsewhere on the site (`Some`), or off it (`None`).
+    let mut base: Option<Option<String>> = None;
+    let mut todo = vec![path.to_string()];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(f) = todo.pop() {
+        let Some(src) = by.get(f.as_str()).filter(|_| f.ends_with(".html") && seen.insert(f.clone())) else { continue };
+        if let Some(b) = tags(src).into_iter().find(|t| t.name == "base").and_then(|t| attrs(src, &t).into_iter().find(|a| a.name == "href")).map(|a| a.value) {
+            base.get_or_insert(match b.strip_prefix('/') {
+                _ if b.contains("://") || b.starts_with("//") => None,
+                Some(root) => Some(root.to_string()),
+                None => Some(format!("{}{b}", path.rfind('/').map_or("", |s| &path[..=s]))),
+            });
+        }
+        todo.extend(crate::site::referenced(src).iter().filter_map(|r| resolve(&f, r, false)));
+    }
     let mut seen = std::collections::BTreeSet::new();
     let mut todo = vec![path.to_string()];
     while let Some(f) = todo.pop() {
@@ -1259,10 +1362,15 @@ pub fn page_files(files: Vec<(String, String)>, path: &str) -> Vec<(String, Stri
         if !seen.insert(f.clone()) {
             continue;
         }
-        todo.extend(crate::site::referenced(src).iter().chain(&dynamic_imports(src)).filter_map(|r| resolve(&f, r, false)));
+        todo.extend(crate::site::referenced(src).iter().filter_map(|r| resolve(&f, r, false)));
+        todo.extend(dynamic_imports(src).iter().filter_map(|(r, near)| resolve(&f, r, *near)));
         if !f.ends_with(".html") {
             continue;
         }
+        let from = match &base {
+            Some(from) => from.clone(),
+            None => Some(f.clone()),
+        };
         for t in tags(src) {
             let all = attrs(src, &t);
             let wanted = match t.name.as_str() {
@@ -1271,22 +1379,50 @@ pub fn page_files(files: Vec<(String, String)>, path: &str) -> Vec<(String, Stri
                 _ => continue,
             };
             for a in all.iter().filter(|a| a.name == wanted) {
-                todo.extend(written_in(&a.value).iter().filter_map(|r| resolve(&f, r, true)));
+                let near = |r: &String| if r.starts_with('/') { resolve(&f, r, true) } else { from.as_deref().and_then(|from| resolve(from, r, true)) };
+                todo.extend(written_in(&a.value).iter().filter_map(near));
             }
         }
     }
     files.into_iter().filter(|(p, _)| seen.contains(p)).collect()
 }
 
-/// The modules a script loads as it needs them: `import("…")` with the address written out.
-fn dynamic_imports(src: &str) -> Vec<String> {
-    src.match_indices("import")
-        .filter_map(|(at, w)| {
-            let rest = src[at + w.len()..].trim_start().strip_prefix('(')?.trim_start();
-            let q = rest.chars().next().filter(|c| "\"'`".contains(*c))?;
-            rest[1..].find(q).map(|end| rest[1..1 + end].to_string())
-        })
-        .collect()
+/// The files a script loads as it needs them, the address written out: `import("…")` (also after a comment),
+/// `new Worker("…")`, `new SharedWorker("…")`, and `new URL("…", import.meta.url)`, which is beside the script
+/// (`true`). Not followed: a bare name the page's import map turns into an address, an address in a variable or put
+/// together (`import(`./${name}.js`)`).
+fn dynamic_imports(src: &str) -> Vec<(String, bool)> {
+    fn skip(mut s: &str) -> &str {
+        loop {
+            s = s.trim_start();
+            if let Some(r) = s.strip_prefix("/*") {
+                s = r.find("*/").map_or("", |e| &r[e + 2..]);
+            } else if let Some(r) = s.strip_prefix("//") {
+                s = r.find('\n').map_or("", |e| &r[e..]);
+            } else {
+                return s;
+            }
+        }
+    }
+    let mut out = vec![];
+    for word in ["import", "new Worker", "new SharedWorker", "new URL"] {
+        for (at, w) in src.match_indices(word) {
+            if src[..at].ends_with(|c: char| c.is_alphanumeric() || "_$.".contains(c)) {
+                continue;
+            }
+            let Some(rest) = skip(&src[at + w.len()..]).strip_prefix('(') else { continue };
+            let rest = skip(rest);
+            let Some(q) = rest.chars().next().filter(|c| "\"'`".contains(*c)) else { continue };
+            let Some(end) = rest[1..].find(q) else { continue };
+            let address = rest[1..1 + end].to_string();
+            if word != "new URL" {
+                out.push((address, false));
+            } else if skip(&rest[end + 2..]).strip_prefix(',').map(skip).is_some_and(|r| r.starts_with("import.meta.url")) {
+                out.push((address, true));
+            }
+        }
+    }
+    out
 }
 
 /// The addresses an attribute names: itself, or where the template writes it (`{{ asset('app.js') }}`,
@@ -2941,17 +3077,100 @@ mod drawn_tests {
         // In a comment, built by the script, or data: nowhere.
         assert_eq!(at("订单 in a comment"), Err(NotFound::Nowhere));
         assert_eq!(at("张三"), Err(NotFound::Nowhere));
-        assert_eq!(at("it's"), Err(NotFound::Nowhere));
         assert!(at("保存").is_ok());
+        // A string with an escaped quote is found as the page shows it, and written back escaped.
+        let (i, a, b, spot) = at("it's").unwrap();
+        assert_eq!(put_text(&files[i].1, a, b, spot, "it's 'ok'", false).unwrap(), files[i].1.replace("'it\\'s'", "'it\\'s \\'ok\\''"));
         // Values of the code: compared, a key, an address, a file, a selector, a type. Words without spaces are words.
         assert_eq!(at("已归档"), Err(NotFound::Code));
         assert_eq!(at("待办"), Err(NotFound::Code));
         assert!(at("完成").is_ok());
-        for code in ["/api/orders", "https://x.test", "./a.js", "logo.png", "#app", ".row", "li[data-x]", "application/json", "user_name", "mailto:a@b.test"] {
+        for code in ["/api/orders", "https://x.test", "./a.js", "logo.png", ".row", "li[data-x]", "application/json", "mailto:a@b.test"] {
             assert_eq!(at(code), Err(NotFound::Code), "{code}");
         }
         for words in ["已付款", "Wi-Fi", "24/7", "Save", "iPhone"] {
             assert!(!plainly_code(words), "{words}");
         }
+    }
+
+    /// Words that look a little like code are words; addresses, hosts, a method, a language tag and a query are
+    /// code. A string is read as the page gets it (`\'`, `\"`, `\uXXXX`), and one the script looks for or up, or
+    /// hands to the page as a name, is code.
+    #[test]
+    fn words_are_told_from_the_values_of_the_code() {
+        for words in ["/mo", "Tel: 010-1234", "Data: 2024 Q3", "Node.js", "Booking.com", "#trending", ".NET", "[beta]", "snake_case", "See https://x.com for more", "localhost"] {
+            assert!(!plainly_code(words), "{words}");
+        }
+        for code in ["POST", "zh-CN", "use strict", "SELECT id FROM posts WHERE public = 1", "api.shop.com:8443", "localhost:3000", "localhost/api", "192.168.1.5", "shop.example", "api.internal", "www.shop.online"] {
+            assert!(plainly_code(code), "{code}");
+        }
+        let js = r#"a.textContent = 'Don\'t have an account?';
+b.textContent = "\u5df2\u53d1\u8d27";
+c.textContent = "Say \"hi\"";
+d.textContent = '\u{1F600} 好';
+if (counts["待付"]) x();
+if (map.get("已退")) x();
+if (s.startsWith("已签")) x();
+if (s.endsWith("已收")) x();
+t = s.replace("已关", "");
+if ("已存" in table) x();
+el.addEventListener("单击", f);
+el.classList.toggle("已选");
+localStorage.getItem("主题");
+el.style.display = "隐藏";
+errors.add("请填写姓名");
+const i = list.lastIndexOf("末项");
+"#;
+        let files = vec![("app.js".to_string(), js.to_string())];
+        let at = |text: &str| find_text(&files, text);
+        for words in ["Don't have an account?", "已发货", "Say \"hi\"", "😀 好", "请填写姓名"] {
+            let (_, a, b, spot) = at(words).unwrap_or_else(|e| panic!("{words}: {e:?}"));
+            let new = put_text(js, a, b, spot, "改了 \"它\" 'x'", false).unwrap();
+            let q = if let Spot::Quoted(q) = spot { q as char } else { panic!() };
+            assert!(new.contains(&format!("{q}改了 {}它{} {}x{}{q}", if q == '"' { "\\\"" } else { "\"" }, if q == '"' { "\\\"" } else { "\"" }, if q == '\'' { "\\'" } else { "'" }, if q == '\'' { "\\'" } else { "'" })), "{words}: {new}");
+        }
+        for code in ["待付", "已退", "已签", "已收", "已关", "已存", "单击", "已选", "主题", "隐藏", "末项"] {
+            assert_eq!(at(code), Err(NotFound::Code), "{code}");
+        }
+    }
+
+    /// A picture or document of tags a template includes (`icon.svg`) is read as markup: its text, not its attributes.
+    #[test]
+    fn an_included_picture_is_read_as_markup() {
+        let files = vec![
+            ("index.html".to_string(), "<html><body>{% include \"icon.svg\" %}</body></html>".to_string()),
+            ("icon.svg".to_string(), "<svg aria-label=\"购物车\" fill=\"none\"><text>已付</text></svg>".to_string()),
+        ];
+        let pf = page_files(files, "index.html");
+        assert_eq!(find_text(&pf, "购物车"), Err(NotFound::Nowhere));
+        assert_eq!(find_text(&pf, "none"), Err(NotFound::Nowhere));
+        let (i, a, b, spot) = find_text(&pf, "已付").unwrap();
+        assert_eq!((pf[i].0.as_str(), spot), ("icon.svg", Spot::Markup));
+        assert_eq!(put_text(&pf[i].1, a, b, spot, "12\" x' <y>", true).unwrap(), "<svg aria-label=\"购物车\" fill=\"none\"><text>12\" x' &lt;y&gt;</text></svg>");
+    }
+
+    /// The scripts a page loads as builds write them: after a comment, a worker, a file beside the script, and a
+    /// `<base href>` in the page's layout.
+    #[test]
+    fn a_page_s_files_are_followed_as_builds_write_them() {
+        let file = |p: &str, s: &str| (p.to_string(), s.to_string());
+        let files = vec![
+            file("index.html", "<!doctype html><html><head><script type=\"module\" src=\"/assets/app.js\"></script></head></html>"),
+            file("assets/app.js", "new Worker('/w.js'); new SharedWorker(\"./shared.js\"); import(/* webpackChunkName: \"c\" */ './commented.js'); import(\n  // lazily\n  './lined.js'); const u = new URL('./url.js', import.meta.url); const p = './var.js'; import(p); new URLSearchParams('./no.js'); reimport('./no.js');"),
+            file("w.js", ""), file("assets/shared.js", ""), file("assets/commented.js", ""), file("assets/lined.js", ""), file("assets/url.js", ""), file("assets/var.js", ""), file("assets/no.js", ""), file("shared.js", ""),
+        ];
+        let mut got: Vec<String> = page_files(files, "index.html").into_iter().map(|(p, _)| p).collect();
+        got.sort();
+        assert_eq!(got, ["assets/app.js", "assets/commented.js", "assets/lined.js", "assets/shared.js", "assets/url.js", "index.html", "w.js"]);
+        // `<base href>` in the layout moves the page's relative addresses; one off the site takes them off it.
+        let files = |base: &str| vec![
+            file("layout.html", &format!("<!doctype html><html><head>{base}{{% block head %}}{{% endblock %}}</head></html>")),
+            file("index.html", "{% extends \"layout.html\" %}{% block head %}<script src=\"assets/app.js\"></script>{% endblock %}"),
+            file("assets/app.js", ""), file("static/assets/app.js", ""),
+        ];
+        let names = |base: &str| page_files(files(base), "index.html").into_iter().map(|(p, _)| p).filter(|p| p.ends_with(".js")).collect::<Vec<_>>();
+        assert_eq!(names(""), ["assets/app.js"]);
+        assert_eq!(names("<base href=\"/static/\">"), ["static/assets/app.js"]);
+        assert!(names("<base href=\"https://cdn.test/\">").is_empty());
     }
 }

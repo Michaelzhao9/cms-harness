@@ -335,6 +335,11 @@ pub fn preview_actor(ledger: &Connection, token: &str) -> Option<auth::Actor> {
     .ok()
 }
 
+/// Whether a preview token was made for the admin session `session` (its token's hash).
+pub fn preview_of(ledger: &Connection, token: &str, session: &str) -> bool {
+    ledger.query_row("SELECT 1 FROM preview_tokens WHERE token_hash = ?1 AND session = ?2", [sha256_hex(token), session.to_string()], |_| Ok(())).is_ok()
+}
+
 /// Stores one string preference on the admin account, kept across sessions.
 pub fn set_admin_pref(ledger: &Connection, admin_id: i64, key: &str, value: &str) -> Result<(), String> {
     set_pref_in(ledger, "admins", "id", crate::db::Value::Integer(admin_id), key, value)

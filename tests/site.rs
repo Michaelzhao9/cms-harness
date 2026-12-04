@@ -339,7 +339,7 @@ async fn the_admin_preview_serves_drafts_with_module_scripts_and_absolute_assets
                    format!("srcset=\"{base}/img/a.png 1x, {base}/img/b.png 2x\""), format!("url('{base}/img/a.png')"),
                    "href=\"https://example.com/x\"".into(), "href=\"//cdn.example/x\"".into(), "src=\"/uploads/u.png\"".into(),
                    "href=\"/api/v1/content/news\"".into(), "href=\"#top\"".into(), "href=\"rel.html\"".into(), "<pre>1 < 2</pre>".into(),
-                   "<link rel=\"stylesheet\" href=\"/_hc/preview.css\">".into(), format!("<script src=\"/_hc/preview.js\" data-hc-base=\"{base}\"")] {
+                   "<link rel=\"stylesheet\" href=\"/_hc/preview.css\">".into(), format!("<script src=\"/_hc/preview.js\" data-hc-once=\"\" data-hc-base=\"{base}\"")] {
         assert!(body.contains(&needle), "missing {needle}: {body}");
     }
     // The import map sends absolute module imports into the preview too, and the CSP allows exactly that map.
@@ -504,8 +504,9 @@ async fn a_changed_include_is_wrapped_in_a_region_and_a_changed_layout_marks_the
     whole.sort();
     let attr = format!("data-hc-page=\"{}\"", whole.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","));
     assert!(body.contains(&attr), "{attr}: {body}");
-    // The preview assets come right after <head>, before the page's own tags.
-    assert!(body.starts_with("<!doctype html><html><head><link rel=\"stylesheet\" href=\"/_hc/preview.css\"><script src=\"/_hc/preview.js\""), "{body}");
+    // The preview's script comes right after the doctype, before anything of the page; its stylesheet after it.
+    assert!(body.starts_with("<!doctype html><script src=\"/_hc/preview.js\" data-hc-once=\"\""), "{body}");
+    assert!(body.contains("></script><link rel=\"stylesheet\" href=\"/_hc/preview.css\">"), "{body}");
 }
 
 #[tokio::test]

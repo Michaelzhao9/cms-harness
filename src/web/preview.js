@@ -2,9 +2,12 @@
 //
 // The page is served under the admin's preview entry, /_hc/preview/<token>/… on the admin's own address, in a
 // sandbox without allow-same-origin, so its own origin is opaque ("null"). It never reaches the admin's DOM. The
-// page's own scripts share its window, so the admin takes nothing posted to its window: as the page loads, the admin
-// posts a port of a MessageChannel of its own here ({type:"hc:port"}, from window.parent and the admin's origin),
-// which this script takes before any page script can see it. Every message below goes through that port.
+// page's own scripts share its window, so nothing goes through it: this script, the first in the page, makes a
+// MessageChannel and sends one port up to the admin's origin with the value the server wrote into its tag for this
+// one load ({type:"hc:hello", once}), taken out of the tag before any page script runs. The admin asks the server
+// about the value, which is good once, and only then listens on that port, answering {type:"hc:welcome"} on it; until
+// then the hello is offered again on a new channel (the admin's script may start after this one). Every message below
+// goes through the channel answered.
 // The server keeps the page's own absolute paths under the preview (attributes, CSS, the import map); this script
 // does the same for fetch() and XMLHttpRequest, and reports paths without the prefix.
 //
@@ -19,7 +22,8 @@
 // admin -> preview: {type:"hc:tool", kind, flow} {type:"hc:choose", src} {type:"hc:place", src, x, y, w, h, sx, sy}
 //                   {type:"hc:scope", one} (a drawn element: every one of its kind, or this one alone)
 //                   {type:"hc:check", el, was, text} -> {type:"hc:checked", el, shows} (does a drawn element show its new words?)
-// preview -> admin: {type:"hc:bye"} (the page is left: the next page loaded gets a port of its own)
+//                   {type:"hc:end"} (the person pressed in the admin: an edit in progress ends)
+// preview -> admin: {type:"hc:bye"} (the page is left)
 // The canvas (selecting, editing text) only reports: the admin page checks and saves every edit. An element is
 // named by its key: `<file>#<n>` for one a template writes, `<file>#<n> <selector>` for one the page's script draws.
 
@@ -69,43 +73,56 @@
   // The template the page was drawn from (the server says so): the files its words are looked for in.
   const FILE = (script && script.dataset.hcFile) || "";
 
-  // The admin's own channel: a port it hands this script as the page loads, taken here first, before the page's
-  // scripts run and can listen (the first listener, which stops the message there). The functions it needs are kept
-  // from now, so a page script that changes them later changes nothing here. Until the port comes, what is said
-  // waits.
-  const apply = Reflect.apply, PARENT = window.parent;
+  // The admin's channel, made here before any script of the page runs, with the functions it needs, so a page script
+  // that changes them later changes nothing here. The value of this load is taken out of the tag first.
+  const ONCE = (script && script.getAttribute("data-hc-once")) || "";
+  if (script) script.removeAttribute("data-hc-once");
+  const apply = Reflect.apply;
   // What a gesture began is often finished later (a timer, the next frame): a page script that replaces these
   // later cannot take that up.
   const { setTimeout, clearTimeout, requestAnimationFrame } = window;
-  const getter = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get;
-  const dataOf = getter(MessageEvent.prototype, "data"), portsOf = getter(MessageEvent.prototype, "ports");
-  const fromOf = getter(MessageEvent.prototype, "source"), originOf = getter(MessageEvent.prototype, "origin");
-  const stopNow = Event.prototype.stopImmediatePropagation, portPost = MessagePort.prototype.postMessage;
-  const onPort = Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage").set;
-  let port = null;
+  const dataOf = Object.getOwnPropertyDescriptor(MessageEvent.prototype, "data").get;
+  const portPost = MessagePort.prototype.postMessage;
+  const portClose = MessagePort.prototype.close;
+  const onMessage = Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage").set;
+  const [port1, port2] = ["port1", "port2"].map((n) => Object.getOwnPropertyDescriptor(MessageChannel.prototype, n).get);
+  const Channel = MessageChannel;
+  const up = framed ? window.parent : null;
+  const upPost = up && up.postMessage;
   let fromAdmin = () => {};
+  // The admin's script may not be listening yet when this runs (it loads after the frame starts): the hello is
+  // offered again, each time on a channel of its own, until the admin answers on one (`hc:welcome`). That one is the
+  // channel; what was sent before it goes out on it then.
+  let port = null;
+  const offered = [];
   const waiting = [];
   // Every message is an object literal written here, its type last: no function a page script can replace builds it.
   const send = (msg) => {
-    if (!framed) return;
     if (port) apply(portPost, port, [msg]);
-    else waiting[waiting.length] = msg;
+    else if (offered.length) waiting[waiting.length] = msg;
   };
-  apply(EventTarget.prototype.addEventListener, window, ["message", (e) => {
-    if (!e.isTrusted || apply(fromOf, e, []) !== PARENT || apply(originOf, e, []) !== ORIGIN) return;
-    const m = apply(dataOf, e, []);
-    if (!m || m.type !== "hc:port") return;
-    apply(stopNow, e, []);
-    const ports = apply(portsOf, e, []);
-    // One port for the page as it loaded.
-    if (port || ports.length !== 1) return;
-    port = ports[0];
-    apply(onPort, port, [(ev) => { const d = apply(dataOf, ev, []); if (d && typeof d === "object") fromAdmin(d); }]);
-    for (let i = 0; i < waiting.length; i++) apply(portPost, port, [waiting[i]]);
-    waiting.length = 0;
-  }, true]);
-  // Leaving the page: the admin hands the next one a port of its own.
-  apply(EventTarget.prototype.addEventListener, window, ["pagehide", (e) => { if (e.isTrusted) send({ type: "hc:bye" }); }]);
+  const offer = () => {
+    if (port || offered.length >= 40) return;
+    const ch = new Channel();
+    const mine = apply(port1, ch, []);
+    apply(onMessage, mine, [(ev) => {
+      const d = apply(dataOf, ev, []);
+      if (!d || typeof d !== "object") return;
+      if (!port) {
+        port = mine;
+        for (let i = 0; i < offered.length; i++) if (offered[i] !== mine) apply(portClose, offered[i], []);
+        for (let i = 0; i < waiting.length; i++) apply(portPost, port, [waiting[i]]);
+        waiting.length = 0;
+      }
+      if (mine === port && d.type !== "hc:welcome") fromAdmin(d);
+    }]);
+    offered[offered.length] = mine;
+    apply(upPost, up, [{ once: ONCE, type: "hc:hello" }, ORIGIN, [apply(port2, ch, [])]]);
+    setTimeout(offer, offered.length < 20 ? 150 : 1000);
+  };
+  if (up && ONCE) offer();
+  // Leaving the page: the admin lets go of this port.
+  window.addEventListener("pagehide", (e) => { if (e.isTrusted) send({ type: "hc:bye" }); });
 
   // A project that routes itself reads its own address: it must see the one it will have when live, not the
   // preview's. The server made the page's relative addresses absolute, and requests are kept in the preview below.
@@ -654,13 +671,14 @@
     // piece (the only words the canvas can look for in the page's files).
     // `el` is which one it is, whichever of the two is meant.
     const drawn = subs ? { kinds: matches(subs.base + " " + subs.kind).length, one: selOne, write: textOnly(el), el: subs.base + " " + subs.one, bare: subs.bare } : null;
-    send({ type: "hc:select", src: selKey, tag: el.localName, text: (el.innerText || "").trim().slice(0, 200), rect: rectOfSel(), style, menu: menu || null, own,
+    send({ type: "hc:select", src: selKey, tag: el.localName, field: fieldOf(el), text: (el.innerText || "").trim().slice(0, 200), rect: rectOfSel(), style, menu: menu || null, own,
       path: pathOf(el), child: !!childOf(el), img, same: same.length, view: { w: innerWidth, h: innerHeight }, drawn });
     redraw();
     return el;
   }
-  function deselect(tell) {
-    if (editing) finishEdit(true);
+  // `drop`: the selection went because the page took its element away, not by the person: an edit in it is dropped.
+  function deselect(tell, drop) {
+    if (editing) finishEdit(!drop);
     clearTimeout(lost);
     lost = 0;
     if (!sel) return;
@@ -676,10 +694,10 @@
     const el = (selSubs && matches(selSubs.base + " " + selSubs.one)[0]) || matches(selKey)[selAt] || matches(selKey)[0];
     if (editing && !editing.isConnected) {
       // Words being written when the page drew them again go on being written in what it drew in their place, the
-      // caret where it was. With nothing in their place, what was written is saved as it stands.
+      // caret where it was. With nothing in their place the edit ends without the person: it is dropped.
       const text = editNode && el && textOnly(el) ? plainText(editing) : null;
       const at = caret;
-      finishEdit(text == null);
+      finishEdit(false);
       if (text != null) {
         startEdit(el);
         editNode.data = text;
@@ -694,7 +712,7 @@
       lost = setTimeout(() => {
         lost = 0;
         if (sel && !sel.isConnected) refind();
-        if (sel && !sel.isConnected) deselect(true);
+        if (sel && !sel.isConnected) deselect(true, true);
       }, 1000);
     }
   }
@@ -1149,6 +1167,7 @@
     if (editing) {
       if (e.key === "Escape") { e.preventDefault(); finishEdit(false); }
       else if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); finishEdit(true, true); }
+      else if (e.key === "Tab") { e.preventDefault(); finishEdit(true); }
       return;
     }
     if (picking || !sel || inControl(e.target)) return;
@@ -1185,9 +1204,8 @@
       nudged = setTimeout(() => { nudgeFrom = null; send({ type: "hc:move", src: key, x: nx, y: ny, from }); }, 400);
     }
   }, true);
-  // Chrome says focus left also when the page takes the element away: that edit goes on where the page draws it
-  // again (refind). Focus has left only when the element is still there.
-  document.addEventListener("focusout", (e) => { if (e.isTrusted && editing && e.target === editing) setTimeout(() => { if (editing === e.target && e.target.isConnected) finishEdit(true); }); }, true);
+  // An edit ends with the person's own key or pointer: Enter, Escape or Tab, a press elsewhere in the page, or one in
+  // the admin (`hc:end`). Never by focus leaving it, which a page's script can make happen (`blur()`) as well.
 
   // ---- pictures dragged or pasted in: the admin uploads each and places it where it landed ----
   // Dropped on a picture, it takes that picture's place.
@@ -1278,6 +1296,8 @@
       setProp(m.src, m.prop, m.value ? String(m.value) : "");
       redraw();
     } else if (m.type === "hc:deselect") deselect(false);
+    // The person pressed somewhere in the admin: an edit in progress ends as a press elsewhere ends it.
+    else if (m.type === "hc:end") { if (editing) finishEdit(true); }
     // Every drawn element of the selected one's kind, or that one alone: it is selected again under the other key.
     else if (m.type === "hc:scope") {
       if (sel && !sel.isConnected) refind();

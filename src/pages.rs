@@ -384,7 +384,7 @@ impl Visit<'_> {
     /// The common headers of a site response.
     fn finish(&self, mut resp: Response, inline: Option<&Inline>) -> Response {
         let h = resp.headers_mut();
-        let csp = site_csp(&script_origins(self.conn, self.mode == Mode::Preview), inline.unwrap_or(&Inline::default()), self.mode == Mode::Preview, &self.framers);
+        let csp = site_csp(&script_origins(self.conn, self.mode == Mode::Preview), inline.unwrap_or(&Inline::default()), &self.framers);
         if let Ok(v) = HeaderValue::from_str(&csp) {
             h.insert(header::CONTENT_SECURITY_POLICY, v);
         }
@@ -602,8 +602,9 @@ impl Visit<'_> {
             let changes = rendered.page_changes.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
             // Not deferred: it wraps fetch() before the page's own scripts run; the rest waits for the DOM.
             // The template it was drawn from, for the canvas (`canvas::page_files`): read before the page's scripts run.
+            // `data-hc-once` first: the value the admin's frame is told is written there (`web::site::with_once`).
             inject.push_str(&format!(
-                "<link rel=\"stylesheet\" href=\"/_hc/preview.css\"><script src=\"/_hc/preview.js\" data-hc-base=\"{}\" data-hc-page=\"{changes}\" data-hc-file=\"{}\"{}></script>",
+                "<script src=\"/_hc/preview.js\" data-hc-once=\"\" data-hc-base=\"{}\" data-hc-page=\"{changes}\" data-hc-file=\"{}\"{}></script><link rel=\"stylesheet\" href=\"/_hc/preview.css\">",
                 self.base,
                 crate::canvas::attr(template),
                 if live { " data-hc-live" } else { "" }
@@ -635,7 +636,9 @@ impl Visit<'_> {
                 inject.push_str(&format!("<link rel=\"alternate\" hreflang=\"x-default\" href=\"{}\">", d["url"].as_str().unwrap_or_default().replace('"', "%22")));
             }
         }
-        html.insert_str(site::head_insert_at(&html), &inject);
+        // The preview's script first of all: no script of the page runs before it (`site::preview_at`).
+        let at = if self.mode == Mode::Preview { site::preview_at(&html) } else { site::head_insert_at(&html) };
+        html.insert_str(at, &inject);
         // The trap (`shield::TRAP`): a link with nothing in it, which no person sees or reaches and robots are told
         // to keep away from. What follows it is a crawler that reads every link on a page. Not on a page of a front
         // end wrapped as it came, which goes out as it came.
@@ -658,7 +661,11 @@ impl Visit<'_> {
         let rest = self.site.borrow().as_ref().map_or_else(|| self.path.trim_start_matches('/').to_string(), |s| s.rest.clone());
         let any_query = account_address(&rest).is_none() && !rendered.deps.contains(site::QUERY);
         let cache = self.cache_key().filter(|_| keep && !rendered.deps.contains(site::CLOCK)).map(|k| (if any_query { self.bare_key() } else { k }, html.clone()));
-        let resp = self.finish((status, Html(html)).into_response(), Some(&inline));
+        let mut resp = self.finish((status, Html(html)).into_response(), Some(&inline));
+        // Said beside the page, where nothing of the site can say it: the preview's script went in first.
+        if self.mode == Mode::Preview {
+            resp.extensions_mut().insert(site::PreviewScript);
+        }
         let Some((key, body)) = cache else { return resp };
         // What decides this page: what it read, and every file that could have answered this address.
         let rel = self.path.strip_prefix('/').unwrap_or(self.path);
@@ -1006,17 +1013,15 @@ pub struct Inline {
 
 /// The site's policy: scripts from the site, the allowed origins and the inline scripts named by hash (the one
 /// import map; on a wrapped front end's page, what it writes into itself); inline styles allowed so templates can
-/// style themselves. A preview also runs sandboxed, so its scripts never share the admin's origin, even when the
-/// preview is opened in its own tab.
-pub fn site_csp(origins: &[String], inline: &Inline, preview: bool, framers: &str) -> String {
-    let sandbox = if preview { "sandbox allow-scripts allow-forms allow-popups; " } else { "" };
+/// style themselves. A preview's answers are all sandboxed besides, in one place (`web::site::preview`).
+pub fn site_csp(origins: &[String], inline: &Inline, framers: &str) -> String {
     let mut scripts = String::from("'self'");
     for o in origins.iter().chain(&inline.hashes) {
         scripts.push(' ');
         scripts.push_str(o);
     }
     let base = if inline.own_base { "'self'" } else { "'none'" };
-    format!("{sandbox}default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; script-src {scripts}; frame-ancestors {framers}; base-uri {base}; form-action 'self'")
+    format!("default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; script-src {scripts}; frame-ancestors {framers}; base-uri {base}; form-action 'self'")
 }
 
 /// A front end wrapped as it came (`site::as_is`), served under its 端's folder (`/<端>/`): the absolute addresses it

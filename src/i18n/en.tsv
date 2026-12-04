@@ -2223,3 +2223,9 @@ AI 助理	AI assistant
 文字太长了（最多 500 字）。	The words are too long (500 characters at most).
 这里只能写一行字。	Only one line of words goes here.
 写在脚本里的字不能有 < > & 这几个符号：请在对话里说。	Words written in a script cannot hold < > or &: say it in the chat.
+画板只能改网页模板（.html）里的元素：这个文件是脚本或服务器的，请在对话里说。	The canvas changes elements of page templates (.html) only: this file is a script or the server's. Say it in the chat.
+这不是后台预览里刚打开的页面。	This is not a page just opened in the admin's preview.
+这个元素已经在 {} 个页面上各有自己的样子了，不能再加：请先清掉一些，或者改成所有页面都一样。	This element already has looks of its own on {} pages: no more can be added. Clear some first, or make it the same on every page.
+手动调整已经有 {} 处了，不能再加：请先发布或清掉一些。	There are already {} hand edits: no more can be added. Publish or clear some first.
+手动调整写下来已经太大了，不能再加：请先发布或清掉一些。	The hand edits have grown too large: no more can be added. Publish or clear some first.
+这个元素在几个页面共用的模板里：脚本在每一页画的东西不一样，它的样子只能按这一页改。请刷新预览再改。	This element is in a template several pages share: its script draws something different on each page, so its looks change for this page only. Reload the preview and change it again.
