@@ -26,7 +26,7 @@ fn kinds() -> Vec<Kind> {
         out.push(Kind { name: "Postgres", url, reset: "DROP SCHEMA public CASCADE; CREATE SCHEMA public;" });
     }
     if let Ok(url) = std::env::var("HC_TEST_MYSQL_URL") {
-        out.push(Kind { name: "MySQL", url, reset: "DROP TABLE IF EXISTS t, _hc_migrations, _hc_history, _hc_commits" });
+        out.push(Kind { name: "MySQL", url, reset: "DROP TABLE IF EXISTS t, c, _hc_migrations, _hc_history, _hc_commits" });
     }
     if out.is_empty() {
         eprintln!("no server database named (HC_TEST_PG_URL, HC_TEST_MYSQL_URL): nothing run");
@@ -397,4 +397,35 @@ fn names_that_hold_a_refused_function_s_letters_are_read() {
     publish_all(&app);
     let read = ok(&app, &b, "app_data", json!({ "sql": "SELECT a.data_to_xml_done FROM asset_config a JOIN tickets_status t ON t.id = a.id" }));
     assert!(read.is_object() || read.is_array(), "{read}");
+}
+
+/// F2 (after E8). MySQL keeps a migration as it is made: one done and recorded is said so when what follows it (the
+/// count of what it changed) runs past the minute, not "not done, stopped"; the next publish goes on after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_done_and_recorded_is_said_done_when_its_count_runs_out_of_time() {
+    for kind in kinds().into_iter().filter(|k| k.name == "MySQL") {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        // Five seconds after it is made, for the other session to take the new table.
+        ok(&app, &builder(), "write_site_file", json!({ "path": "_server/migrations/002-c.sql", "content": "CREATE TABLE c(id INTEGER); DO SLEEP(5)", "note": "c" }));
+        let a = app.clone();
+        let publish = tokio::task::spawn_blocking(move || err(&a, &builder(), "publish", json!({ "note": "c" })));
+        // The other session holds `c` once it is there: the count after the migration waits for it.
+        let mut holder = owndb::connect(&kind.url, "site").unwrap();
+        let looking = Instant::now();
+        while holder.run("SELECT 1 AS one FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'c'", &[], Want::All).unwrap().0.as_array().is_none_or(|r| r.is_empty()) {
+            assert!(looking.elapsed() < Duration::from_secs(60), "{}: c never made", kind.name);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        holder.batch("LOCK TABLES c WRITE").unwrap();
+        let refused = tokio::time::timeout(MIGRATING + Duration::from_secs(30), publish).await;
+        holder.batch("UNLOCK TABLES").unwrap();
+        let refused = refused.unwrap_or_else(|_| panic!("{}: the publish still waited", kind.name)).unwrap();
+        println!("{}: {refused}", kind.name);
+        let (recorded, _) = owndb::connect(&kind.url, "site").unwrap().run("SELECT name FROM _hc_migrations WHERE name = '002-c.sql'", &[], Want::All).unwrap();
+        assert_eq!(recorded.as_array().map(Vec::len), Some(1), "{}: done and recorded", kind.name);
+        assert!(refused.contains("002-c.sql") && refused.contains("做完了，也记下了"), "{}: said as it is: {refused}", kind.name);
+        // Not made again: the next publish goes on after it.
+        publish_all(&app);
+    }
 }

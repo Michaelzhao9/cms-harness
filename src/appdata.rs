@@ -907,9 +907,17 @@ fn apply(app: &mut dyn Driver, pending: &[(String, String)], until: Option<std::
         }
         app.run("INSERT INTO _hc_migrations(name, sha, applied_at) VALUES (?, ?, ?)", &[json!(name), json!(mark(text)), json!(now("%Y-%m-%d %H:%M:%S"))], Want::Run)
             .map_err(|e| late(name).unwrap_or(e.said))?;
-        let after = shape(app)?;
+        let after = shape(app);
+        let cut = late(name);
+        // Where a change is kept as it is made (MySQL), this one is done and recorded, whatever comes after it: said
+        // so, and the next publish goes on from the one after it.
+        if !app.transactional_ddl() && (after.is_err() || cut.is_some()) {
+            let why = if cut.is_some() { "时限到了".to_string() } else { after.err().unwrap_or_default() };
+            return Err(format!("迁移 {name} 做完了，也记下了，但没有数完它改了什么（{why}）；后面的迁移没有做"));
+        }
+        let after = after?;
         // A count the end cut short reads as no rows: not said as rows lost.
-        if let Some(e) = late(name) {
+        if let Some(e) = cut {
             return Err(e);
         }
         let (did, lost) = told(text, &before, &after);
