@@ -197,7 +197,12 @@ pub(super) struct DeleteSiteFile {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UploadSiteBundle {
+    /// The zip, in base64; or, for one larger than a call carries, `upload` instead.
+    #[serde(default)]
     pub(super) zip_base64: String,
+    /// The id of a zip sent in parts to /api/v1/uploads (all its bytes there).
+    #[serde(default)]
+    pub(super) upload: String,
     pub(super) note: String,
     /// Also delete live files that are not in the bundle.
     #[serde(default)]
@@ -463,15 +468,25 @@ pub(super) enum Ready {
 pub(super) fn ready(app: &App, sys: &crate::System, actor: &Actor, name: &str, args: &Value) -> Result<Ready, String> {
     match name {
         "wrap_project" => take_project(app, sys, actor, &parse(name, args.clone())?).map(|(w, one)| Ready::Wrap(w, one)),
-        _ => read_bundle(sys, &parse(name, args.clone())?).map(Ready::Bundle),
+        _ => read_bundle(sys, actor, &parse(name, args.clone())?).map(Ready::Bundle),
     }
 }
 
-/// A bundle's files as their rows will hold them: where binaries go beside the database, each already there.
-fn read_bundle(sys: &crate::System, a: &UploadSiteBundle) -> Result<Vec<(String, crate::site::Stored)>, String> {
+/// A bundle's files as their rows will hold them: where binaries go beside the database, each already there. The
+/// zip is the call's base64, or one sent in parts before (`upload`), read from its file.
+fn read_bundle(sys: &crate::System, actor: &Actor, a: &UploadSiteBundle) -> Result<Vec<(String, crate::site::Stored)>, String> {
     use std::io::Write;
     check_note(&a.note)?;
-    let files = crate::site::read_bundle(&zip_bytes(&a.zip_base64)?)?;
+    let upload = a.upload.trim();
+    let files = match (a.zip_base64.is_empty(), upload.is_empty()) {
+        (false, true) => crate::site::read_bundle(std::io::Cursor::new(zip_bytes(&a.zip_base64)?))?,
+        (true, false) => {
+            let at = crate::blobs::finished(sys, &actor.name, upload)?;
+            let zip = std::fs::File::open(&at).map_err(|e| format!("读不了传上来的压缩包：{e}"))?;
+            crate::site::read_bundle(std::io::BufReader::new(zip))?
+        }
+        _ => return Err("给 zip_base64（zip 的 base64），或者 upload（分段传完的压缩包的 id），只给一个。".into()),
+    };
     if files.is_empty() {
         return Err("压缩包里没有文件。".into());
     }
@@ -497,9 +512,10 @@ fn read_bundle(sys: &crate::System, a: &UploadSiteBundle) -> Result<Vec<(String,
 
 pub(super) fn upload_site_bundle(sys: &crate::System, conn: &Connection, actor: &Actor, a: UploadSiteBundle, ready: Option<Ready>) -> Result<Value, String> {
     let note = check_note(&a.note)?;
+    let upload = a.upload.trim();
     let files = match ready {
         Some(Ready::Bundle(files)) => files,
-        _ => read_bundle(sys, &a)?,
+        _ => read_bundle(sys, actor, &a)?,
     };
     let paths: Vec<String> = files.iter().map(|(p, _)| p.clone()).collect();
     crate::ends::check_inside(&sys.name, conn, &paths)?;
@@ -531,6 +547,9 @@ pub(super) fn upload_site_bundle(sys: &crate::System, conn: &Connection, actor: 
         changes::save_draft(&tx, actor, &Target::Setting(crate::canvas::KEY.into()), &doc, note)?;
     }
     tx.commit().map_err(fail)?;
+    if !upload.is_empty() {
+        crate::blobs::forget(sys, upload);
+    }
     Ok(json!({ "files": files.len(), "written": written, "unchanged": files.len() - written, "deleted": deleted }))
 }
 

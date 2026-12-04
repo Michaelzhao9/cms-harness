@@ -1927,9 +1927,9 @@ pub(crate) fn is_junk(name: &str) -> bool {
 /// The files of a zip bundle, each checked like a single write; any problem rejects the bundle, all of them
 /// listed. Directory entries and macOS metadata are skipped; when the site sits in one top folder (it holds
 /// `index.html` and nothing lies outside it), that folder is stripped.
-pub fn read_bundle(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
+pub fn read_bundle<R: std::io::Read + std::io::Seek>(zip: R) -> Result<Vec<(String, String)>, String> {
     let bad_zip = |e: zip::result::ZipError| format!("压缩包读不出来：{e}。请上传 zip 格式的压缩包。");
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(bad_zip)?;
+    let mut zip = zip::ZipArchive::new(zip).map_err(bad_zip)?;
     // Headers first: names and declared sizes, nothing decompressed yet.
     let mut entries = vec![];
     let mut declared = 0u64;

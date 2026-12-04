@@ -908,7 +908,8 @@ async fn call_tool(State(app): State<Shared>, Path(name): Path<String>, headers:
     }
 }
 
-/// `POST /api/v1/site/bundle?note=…&replace=1`: a zip as the raw body, for bundles too large for a tool call.
+/// `POST /api/v1/site/bundle?note=…&replace=1`: a zip as the raw body, for bundles too large for a tool call; or
+/// `?upload=<id>`, a zip sent in parts before (`upload_start`).
 /// The same tool, the same rules and scope check as `upload_site_bundle`.
 async fn site_bundle(State(app): State<Shared>, Query(p): Params, headers: HeaderMap, body: axum::body::Body) -> Response {
     use base64::Engine;
@@ -924,7 +925,12 @@ async fn site_bundle(State(app): State<Shared>, Query(p): Params, headers: Heade
     let replace = matches!(param("replace").as_str(), "1" | "true");
     let hand = matches!(param("replace_hand_edits").as_str(), "1" | "true");
     let system = Some(param("system")).filter(|s| !s.is_empty());
-    let args = json!({ "system": system, "zip_base64": base64::engine::general_purpose::STANDARD.encode(&body), "note": param("note"), "replace": replace, "replace_hand_edits": hand });
+    // A zip sent in parts before (`upload_start`) is named by its id; else the body is the zip.
+    let (zip, upload) = match param("upload") {
+        id if !id.is_empty() => (String::new(), id),
+        _ => (base64::engine::general_purpose::STANDARD.encode(&body), String::new()),
+    };
+    let args = json!({ "system": system, "zip_base64": zip, "upload": upload, "note": param("note"), "replace": replace, "replace_hand_edits": hand });
     match run_tool(&app, actor, "upload_site_bundle".into(), args).await {
         Ok(result) => Json(json!({ "ok": true, "result": result })).into_response(),
         Err(e) => error_response(StatusCode::BAD_REQUEST, e),

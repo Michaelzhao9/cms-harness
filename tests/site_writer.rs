@@ -715,6 +715,31 @@ fn the_sweep_lets_its_reader_go_once_it_knows_what_is_named_and_puts_back_what_w
     assert_eq!((gone, at.exists(), free), (0, true, true));
 }
 
+/// A bundle too large for a call comes in in parts too, and its pages are templates as a bundle's are.
+#[tokio::test]
+async fn a_bundle_comes_in_in_parts_as_a_wrap_does() {
+    let app = open_app();
+    let auth = format!("Bearer {}", key(&app, &[cms_harness::auth::Scope::Write, cms_harness::auth::Scope::Structure]));
+    let zip = zip_of(&[("index.html", b"<h1>{{ 6 * 7 }}</h1>"), ("a.png", &picture(9000, 3))]);
+    let (s, _, b) = call(&app, Request::post("/api/v1/uploads").header(header::AUTHORIZATION, &auth), json!({ "size": zip.len(), "name": "b.zip" }).to_string().into_bytes()).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let id = said(&b)["id"].as_str().unwrap().to_string();
+    let (s, _, _) = call(&app, Request::put(format!("/api/v1/uploads/{id}?at=0")).header(header::AUTHORIZATION, &auth), zip.clone()).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, b) = call(&app, Request::post(format!("/api/v1/site/bundle?upload={id}&note=x")).header(header::AUTHORIZATION, &auth), vec![]).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(said(&b)["result"]["files"], 2);
+    assert!(row(&app, "a.png").unwrap().1.unwrap().starts_with("{\"blob\""));
+    let (cookie, _) = admin_session(&app, "builder").await;
+    let base = preview_base(&app, &cookie).await;
+    let (_, _, page) = call(&app, Request::get(format!("{base}/")).header(header::COOKIE, &cookie), vec![]).await;
+    assert!(String::from_utf8_lossy(&page).contains(">42</h1>"), "{}", String::from_utf8_lossy(&page));
+    // The upload is done with; one call names the zip one way.
+    assert_eq!(call(&app, Request::get(format!("/api/v1/uploads/{id}")).header(header::AUTHORIZATION, &auth), vec![]).await.0, StatusCode::NOT_FOUND);
+    let both = cms_harness::tools::call(&app, &builder(), "upload_site_bundle", json!({ "zip_base64": "UEsFBg==", "upload": id, "note": "x" }));
+    assert!(both.is_err_and(|e| e.contains("只给一个")));
+}
+
 /// A body that says whether anything read a byte of it.
 fn watched() -> (axum::body::Body, std::sync::Arc<std::sync::atomic::AtomicBool>) {
     let read = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
