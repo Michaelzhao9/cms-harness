@@ -1942,6 +1942,23 @@ async fn the_standalone_back_end_checks_what_a_function_writes_as_the_harness_do
             }
         }
     }
+    // A collection changed while the server runs (an option added) is checked as it is now, in the processes already
+    // started; and a function file edited to the same size, its time set back, is read again.
+    let c = cms_harness::db::Connection::open(dir.join("data/collections.db")).unwrap();
+    let def: String = c.query_row("SELECT definition FROM _collections WHERE name = 'things'", [], |r| r.get(0)).unwrap();
+    let mut def: Value = serde_json::from_str(&def).unwrap();
+    def["fields"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "s").unwrap()["options"] = json!(["a", "b", "c"]);
+    c.execute("UPDATE _collections SET definition = ?1 WHERE name = 'things'", [def.to_string()]).unwrap();
+    drop(c);
+    let added = exchange_raw(server.port, "POST", "/_fn/put", thing(json!({ "s": "c" })).to_string().as_bytes());
+    assert_eq!(added.0, 200, "an option added while the server runs: {}", String::from_utf8_lossy(&added.2));
+    let same = dir.join("back-end/_fn/same.js");
+    std::fs::write(&same, "export default () => 'one'").unwrap();
+    let at = std::fs::metadata(&same).unwrap().modified().unwrap();
+    assert_eq!(exchange(server.port, "GET", "/_fn/same", ""), (200, "\"one\"".into()));
+    std::fs::write(&same, "export default () => 'two'").unwrap();
+    std::fs::File::options().write(true).open(&same).unwrap().set_modified(at).unwrap();
+    assert_eq!(exchange(server.port, "GET", "/_fn/same", ""), (200, "\"two\"".into()), "a file edited to the same size and time");
     drop(server);
     let _ = std::fs::remove_dir_all(dir);
 }

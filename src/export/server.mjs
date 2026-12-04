@@ -34,7 +34,7 @@
 //   server and the runs after it go on. The limit is the process's: room for the run and for up to `KEEP_MB` that
 //   the process may hold between runs, so a run that finds it holding less gets up to that much more than in the
 //   harness, never less. A run with a larger body gets a process of its own. Byte buffers (`ArrayBuffer`) are kept
-//   outside that limit in Node: only the time limit stops them.
+//   outside that limit in Node: only the time limit stops them, and a loop can take some gigabytes a second.
 // - A run's process ends with the server: when the server alone is killed (`kill -9 <pid>`), a thread in each of
 //   them sees it within a tenth of a second and ends it, so a run busy in a loop does not go on holding the database.
 //   On Linux and macOS: on Windows a process keeps its parent's number after the parent ends, and the thread sees
@@ -74,8 +74,15 @@
 // - Not as the harness: a multipart body is not taken apart (`req.files` is always empty, `req.body` is its text);
 //   `req.ip` is the address that connected (a proxy's, behind one); a cookie's value keeps its quotes; a site with
 //   no `404.html` of its own has the harness's not-found page as one, which its own address (`/404.html`, `/404`)
-//   answers with 200, where the harness answered 404; `sql(…)` runs the first statement of its text and ignores
-//   what follows a `;`; a run has `setTimeout` and `clearTimeout` (ended with it), which the harness has not. On the
+//   answers with 200, where the harness answered 404; a run has `setTimeout` and `clearTimeout` (ended with it),
+//   which the harness has not; `import * as x` gives a frozen object, not a module namespace; a file's top has an
+//   `arguments` of its own; in TypeScript an import used only as a type needs `import type` (the harness elides it
+//   by itself), and what is more than types (`constructor(public x: number)`) is written out, so an error's line
+//   may be another; a real made text by SQLite (`'' || 1e300`) may have more digits (Node's SQLite is newer). Timing: the grace (`GRACE_MS`) is counted on the server's clock, so a run begun while the server was
+//   busy for over a second (taking a very large body apart) can be ended as one that never lets go; runs that come
+//   while a process is being replaced may go before ones that waited on it; what a process has read of its queue
+//   counts as what it holds. A large body waiting costs the server about seven times its size: a front server should
+//   hold how many large uploads come at once. On the
 //   site's port `/<端>/…` is sent to `http://<host>:<its port>/`: behind a proxy that opens one port, have the proxy
 //   send each 端's address to its port.
 
@@ -747,7 +754,8 @@ let unready = 0, down = null, saidDown = null;
 // ponytail: `RUN_OPTIONS` (space-separated) takes the place of the set, for the tests that try a Node without one.
 const WANTED = process.env.RUN_OPTIONS?.split(' ').filter(Boolean) ?? ['--experimental-vm-modules', '--expose-internals', '--disable-warning=ExperimentalWarning'];
 let options = [];
-const takes = (some) => spawnSync(process.execPath, [...some, '-e', '0'], { stdio: 'ignore' }).status === 0;
+// A probe that could not start at all (no processes left, say) says nothing of the options: taken as accepted.
+const takes = (some) => { const r = spawnSync(process.execPath, [...some, '-e', '0'], { stdio: 'ignore' }); return Boolean(r.error) || r.status === 0; };
 // How function files are loaded, said once, by the first run process ready: "it got slower after I updated Node"
 // has its answer in the log.
 let told = false;
@@ -924,10 +932,6 @@ async function serve() {
   } catch (e) {
     return process.send({ broken: String(e?.message ?? e) }, () => process.exit(1));
   }
-  defs = new Map();
-  try {
-    for (const r of prep('SELECT name, definition FROM content._collections').all()) defs.set(r.name, JSON.parse(r.definition));
-  } catch {}
   const internal = (name) => { try { return createRequire(import.meta.url)(`internal/deps/acorn/${name}`); } catch { return null; } };
   const acorn = internal('acorn/dist/acorn'), walk = internal('acorn-walk/dist/walk');
   parser = acorn && walk && { acorn, walk };
@@ -986,6 +990,11 @@ async function serve() {
     try {
       db.exec('BEGIN IMMEDIATE');
       began = true;
+      // The collections as they are now: another process (an admin's change, a migration) may have changed them.
+      defs = new Map();
+      try {
+        for (const r of prep('SELECT name, definition FROM content._collections').all()) defs.set(r.name, JSON.parse(r.definition));
+      } catch {}
       const handler = (await load(run, file)).default;
       if (typeof handler !== 'function') throw new Error(`${path.relative(ROOT, file)} 没有 export default 一个函数。`);
       run.api.go(handler, req, (text, data, why) => {
