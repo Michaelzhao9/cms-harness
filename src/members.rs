@@ -371,7 +371,8 @@ pub fn login_finish(conn: &Connection, _email: &str, attempt: Attempt, ok: bool)
 /// `login_finish` for a request, with what a browser is left to be known by next time (`auth::remember_device`,
 /// presented: what it was left before): the session's token and that token (None when the one it has is still
 /// good). One commit: the session, the token and the attempt's rows taken away; or the failure counted (a wrong
-/// password, an account turned off). Nothing is kept when the database fails.
+/// password, an account turned off). Nothing is kept when the database fails: the try stays counted from the first
+/// commit, as being checked for 30 seconds, then as a wrong password.
 pub fn signed_in(conn: &Connection, email: &str, attempt: Attempt, ok: bool, presented: Option<&str>) -> Result<(String, Option<String>), String> {
     let whole = conn.savepoint("hc_login").map_err(db)?;
     let member = attempt.who();
@@ -427,8 +428,11 @@ pub fn count_failed_login(conn: &Connection, account: &str, client: &str, surfac
 /// phone, a computer left logged in. How many sessions ended; None when `token` is no live session.
 pub fn logout_everywhere(conn: &Connection, token: &str) -> Result<Option<usize>, String> {
     let Some(m) = from_token(conn, token) else { return Ok(None) };
+    // One commit: the sessions and the browsers it knows.
+    let whole = conn.savepoint("hc_logout").map_err(db)?;
     let ended = conn.execute("DELETE FROM member_sessions WHERE member_id = ?1", [m.id]).map_err(db)?;
     auth::forget_devices(conn, &format!("member:{}", m.id)).map_err(db)?;
+    whole.release().map_err(db)?;
     Ok(Some(ended))
 }
 

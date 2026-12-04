@@ -235,3 +235,21 @@ fn the_chat_may_set_timers_but_they_stay_drafts_until_a_person_consents() {
     let publish = cms_harness::chat::chat_tools(&builder()).into_iter().find(|t| t.name == "publish").expect("the chat's publish");
     assert!(publish.description.contains("申请"), "{}", publish.description);
 }
+
+#[test]
+fn a_round_stopped_between_two_slices_is_written_down_unfinished() {
+    let app = app();
+    log(&app);
+    for i in 0..3 {
+        ok(&app, &builder(), "create_record", json!({"collection": "log", "data": {"line": format!("旧的 {i}")}, "note": "x"}));
+    }
+    file(&app, "_fn/_jobs/clean.js", "export default function (req) {\n  const left = db.query('log', { limit: 1 });\n  if (!left.total) return { again: false };\n  db.delete('log', left.items[0].id);\n  return { again: true };\n}");
+    timer(&app, json!({"name": "clean", "path": "/_fn/_jobs/clean", "every_minutes": 60, "note": "每小时清理"}));
+    publish_all(&app);
+    // What each slice wrote down, in its own commit: were the server stopped after it, that is what would stay.
+    app.conn().execute_batch("CREATE TABLE seen(more, slices); CREATE TRIGGER seen AFTER UPDATE OF ran_at ON timer_runs BEGIN INSERT INTO seen VALUES (NEW.more, NEW.slices); END").unwrap();
+    run_due(&app, T0);
+    assert_eq!(run_due(&app, T0 + 60 * MIN), 1);
+    let seen: Vec<(bool, i64)> = app.conn().prepare("SELECT more, slices FROM seen ORDER BY rowid").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+    assert_eq!(seen, [(true, 1), (true, 2), (true, 3), (false, 4)], "unfinished until the slice that says it is done");
+}

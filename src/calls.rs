@@ -220,7 +220,7 @@ fn on_reader(app: &System, call: &Call, who: &Who, at_once: bool) -> Option<Said
     match ran {
         Ran::Answered(resp, logged) => {
             // The log is written at the writer, once the reader is given back.
-            if let Some((call, out)) = logged.map(|b| *b).filter(|(_, out)| out.error.is_some() || !out.logs.is_empty()) {
+            if let Some((call, out)) = logged.map(|b| *b).filter(|(_, out)| out.unrecorded()) {
                 func::record(&app.conn(), &call, &out);
             }
             Some(resp)

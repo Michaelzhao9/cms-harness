@@ -231,18 +231,23 @@ fn run_env_then(site: &crate::System, call: &Call, missing: &str, then: func::Th
         let upgrade = |until| if reader.is_writer() { Some(None) } else { site.conn_until(until).map(Some) };
         out = func::run_then(&reader, site, name, source, call, Some(&site.on_reader(&upgrade, true)), then);
     }
-    func::record(&site.conn(), call, &out);
+    // The writer is taken again only for a line not written yet.
+    if out.unrecorded() {
+        func::record(&site.conn(), call, &out);
+    }
     out
 }
 
 /// `now`: the time it is run for, as written down in `ran_at`. Whether what the round came to is written already:
-/// a slice that ends well writes it in its own commit, as if it were the last (the next one writes over it).
+/// a slice that ends well writes it in its own commit (the next one writes over it). One that asks for more is
+/// written down as unfinished: a round stopped between two slices (the server stopped) is not taken for done, and
+/// goes on at the next look, as one the round ran out on.
 fn run_one(site: &crate::System, t: &Timer, due: i64, now: i64) -> (Option<String>, bool, i64, bool) {
     let (started, written) = (std::time::Instant::now(), std::cell::Cell::new(false));
     for slice in 1..=MAX_AGAIN {
         let call = Call { method: "TIMER".into(), path: t.path.clone(), timer: Some(stamp(&site.read(), &t.name, Some(due))), ..Default::default() };
         let came_to = |conn: &crate::db::Connection, out: &Outcome| {
-            let more = out.body["again"] == json!(true) && slice == MAX_AGAIN;
+            let more = out.body["again"] == json!(true);
             ran(conn, &t.name, now, None, more, started.elapsed().as_millis() as i64, slice as i64)?;
             written.set(true);
             Ok(())

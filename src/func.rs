@@ -642,6 +642,13 @@ pub struct Outcome {
     pub logged: bool,
 }
 
+impl Outcome {
+    /// It has a line for the function log that is not written yet (`record` writes it): it failed, or it logged.
+    pub fn unrecorded(&self) -> bool {
+        !self.logged && (self.error.is_some() || !self.logs.is_empty())
+    }
+}
+
 /// Why a run stopped at once, to be run again elsewhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Again {
@@ -1941,15 +1948,23 @@ fn run_as(conn: &Connection, sys: &crate::System, loaded: Result<Arc<Loaded>, St
         };
         // Its line in the function log, when it wrote one, in the same commit: one flush, not three. A run that
         // stayed on a reader has nothing to write it in: it is written after, at the writer (`record`).
+        // The line, and what a timer's run came to, each in a savepoint of its own: one that cannot be written does
+        // not undo a run that ended well. It is written after, as for a run on a reader (`record`, the timer's).
+        let aside = |name, write: &dyn Fn() -> crate::db::Result<()>| {
+            let kept = at.savepoint(name).and_then(|s| write().and_then(|()| s.release()));
+            if let Err(e) = &kept {
+                eprintln!("{} system {} function {} {}: {name} not written with the run, written after: {e}", crate::appdata::utc_now(), sys.name, call.method, call.path);
+            }
+            kept.is_ok()
+        };
         let log_here = !trial && again == Again::No && !out.logs.is_empty() && !at.read_only();
         if log_here {
             out.ms = started.elapsed().as_millis() as u64;
         }
-        let noted = noted.and_then(|()| if log_here { log_line(at, call, &out) } else { Ok(()) });
-        let noted = noted.and_then(|()| match then {
-            Some(then) if !trial && again == Again::No && !at.read_only() => then(at, &out),
-            _ => Ok(()),
-        });
+        let log_here = log_here && aside("hc_fn_line", &|| log_line(at, call, &out));
+        if let Some(then) = then.filter(|_| !trial && again == Again::No && !at.read_only()) {
+            aside("hc_then", &|| then(at, &out));
+        }
         let done = noted.and_then(|()| match moved.take() {
             // The reader wrote nothing: ending its view is all there is to do there.
             Some(there) => {
@@ -2059,7 +2074,7 @@ fn evaluate(name: &str, modules: Vec<(String, Prepared)>, export: &str) -> Resul
 
 /// Writes a run down when there is something to see: it failed, or the script logged.
 pub fn record(conn: &Connection, call: &Call, out: &Outcome) {
-    if out.logged || (out.error.is_none() && out.logs.is_empty()) {
+    if !out.unrecorded() {
         return;
     }
     // One commit: the line, and the oldest taken away past `LOG_ROWS`.

@@ -590,7 +590,14 @@ impl Connection {
         // itself takes no write lock.
         let outermost = self.inner.is_autocommit();
         match outermost {
-            true => self.execute_batch(&format!("{}; SAVEPOINT {name}", self.begin()))?,
+            true => {
+                let begun = self.execute_batch(&format!("{}; SAVEPOINT {name}", self.begin()));
+                // Begun, but the savepoint failed (out of memory): no transaction stays open with nothing to end it.
+                if begun.is_err() && !self.inner.is_autocommit() {
+                    let _ = self.execute_batch("ROLLBACK");
+                }
+                begun?
+            }
             false => self.execute_batch(&format!("SAVEPOINT {name}"))?,
         }
         Ok(Savepoint { conn: self, name, outermost, ended: false })
@@ -868,6 +875,14 @@ mod tests {
         // rows over as it reads them.)
         let rows: Vec<Result<i64>> = conn.prepare("SELECT abs(CASE n WHEN 3 THEN -9223372036854775807 - 1 ELSE n END) FROM t").unwrap().query_map([], |r| r.get(0)).unwrap().collect();
         assert!(matches!(rows.as_slice(), [Ok(2), Err(Error::Other(_))]), "{rows:?}");
+    }
+
+    #[test]
+    fn a_savepoint_that_fails_after_its_transaction_began_leaves_none_open() {
+        let conn = &Connection::open_in_memory().unwrap();
+        // `BEGIN` runs, then the savepoint fails (here its name; in use, memory).
+        assert!(conn.savepoint("not a name").is_err());
+        assert!(!conn.in_transaction());
     }
 
     #[test]

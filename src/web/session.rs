@@ -155,7 +155,8 @@ pub fn login_finish(ledger: &Connection, _email: &str, attempt: Attempt, ok: boo
 /// `login_finish` for a request, with what the browser is left to be known by next time (`auth::remember_device`;
 /// `presented`: what it was left before): the session's token and that token (None when the one it has is still
 /// good). One commit: the session, the token and the attempt's rows taken away; or the wrong password counted.
-/// Nothing is kept when the database fails.
+/// Nothing is kept when the database fails: the try stays counted from the first commit, as being checked for 30
+/// seconds, then as a wrong password.
 pub fn signed_in(ledger: &Connection, email: &str, attempt: Attempt, ok: bool, lang: &str, presented: Option<&str>) -> Result<(String, Option<String>), String> {
     let whole = ledger.savepoint("hc_login").map_err(|e| format!("读取数据库失败：{e}"))?;
     let who = attempt.who();
