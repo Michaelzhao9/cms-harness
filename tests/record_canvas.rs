@@ -252,7 +252,7 @@ async fn the_previews_tools_reach_a_records_body_and_its_layout_is_its_own() {
     sent(&app, &s, "/admin/canvas/style", &[("src", &body(2)), ("tag", "div"), ("tier", "desktop"), ("prop", "width"), ("value", "320px")]).await;
     sent(&app, &s, "/admin/canvas/style", &[("src", &body(1)), ("tag", "p"), ("prop", "color"), ("value", "#ff0000")]).await;
     let (_, _, info) = get_with(&app, &format!("/admin/canvas/info?src={}&page=%2Fnews%2Fmine", body(2).replace('#', "%23")), Some(&s.0)).await;
-    assert_eq!(serde_json::from_str::<Value>(&info).unwrap(), json!({ "pages": 1, "tiers": ["desktop"], "href": null, "alt": null, "image": null, "record": null }));
+    assert_eq!(serde_json::from_str::<Value>(&info).unwrap(), json!({ "pages": 1, "tiers": ["desktop"], "href": null, "alt": null, "image": null, "record": null, "imported": false }));
 
     // A copy looks like what it copies; what moves takes its look along; what goes takes it away.
     sent(&app, &s, "/admin/canvas/element", &[("src", &body(2)), ("tag", "div"), ("action", "duplicate")]).await;
@@ -337,6 +337,7 @@ async fn an_element_of_the_template_is_styled_for_one_record_alone() {
     // On a record's own page the bar is told so: an edit there is this record's unless said otherwise.
     let (_, _, info) = get_with(&app, "/admin/canvas/info?src=news%2F_item.html%235&page=%2Fnews%2Fa", Some(&s.0)).await;
     assert_eq!(serde_json::from_str::<Value>(&info).unwrap()["record"], a);
+    assert_eq!(serde_json::from_str::<Value>(&info).unwrap()["imported"], false, "a template's element is no page that came in as it was");
     // The title of this one record, moved and coloured on its own page.
     for (tier, prop, value) in [("mobile", "font-size", "28px"), ("all", "color", "#0044cc"), ("all", "font-size", "72px"), ("all", "letter-spacing", "0.02em")] {
         sent(&app, &s, "/admin/canvas/style", &[("src", "news/_item.html#5"), ("tag", "h1"), ("tier", tier), ("prop", prop), ("value", value), ("page", "/news/a")]).await;
@@ -512,4 +513,48 @@ async fn a_records_text_takes_headings_a_quote_a_list_and_a_divider_and_refuses_
         let (status, _, body) = post_form(&app, "/admin/canvas/add", Some(&s), &[("src", "news/_item.html#5"), ("field", &field), ("kind", kind), ("markup", "<b>x</b>")]).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}: {body}");
     }
+}
+
+/// A page's script may mark the element a person types in as another one (`data-hc-src`, `data-hc-field`) before
+/// the edit ends. The words are written only where what is shown now is what the person saw when they began
+/// (`was`, which the preview sends with every edit): the script can at most send them to a place that shows the same.
+#[tokio::test]
+async fn words_typed_go_only_where_what_the_person_saw_is_shown() {
+    let app = app();
+    news_site(&app, false);
+    let page = "<!doctype html><html><head><title>Shop</title></head><body><h1>Welcome &amp; hello</h1><p>Open daily</p></body></html>";
+    ok(&app, &builder(), "write_site_file", json!({ "path": "index.html", "content": page, "note": "n" }));
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    let (a, _) = written(&app, &s, "Spring sale", "Big & small").await;
+    let (b, _) = written(&app, &s, "Old news", "Other words").await;
+    let page_now = |app: &cms_harness::Shared| ok(app, &reader(), "get_site_file", json!({ "path": "index.html" }))["content"].as_str().unwrap().to_string();
+    let refused = |status: StatusCode, body: &str| assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // The title of one record shown, the element marked as another record's title or body.
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "news/_item.html#5"), ("tag", "h1"), ("field", &format!("{b}:title")), ("was", "Spring sale"), ("text", "Typed")]).await;
+    refused(status, &body);
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "news/_item.html#6"), ("tag", "div"), ("field", &format!("{b}:body")), ("was", "Big & small"), ("text", "Typed")]).await;
+    refused(status, &body);
+    assert_eq!((data(&app, b)["title"].as_str(), data(&app, b)["body"].as_str()), (Some("Old news"), Some("<p>Other words</p>")));
+    // A paragraph of one record's body, marked as the other's.
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", &format!("_hc/r/{b}/body.html#1")), ("tag", "p"), ("was", "Big & small"), ("text", "Typed")]).await;
+    refused(status, &body);
+    assert_eq!(data(&app, b)["body"], "<p>Other words</p>");
+    // Where it is what was seen, the words go in: a field, and a paragraph of the body, entities read as the browser does.
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "news/_item.html#5"), ("tag", "h1"), ("field", &format!("{a}:title")), ("was", " Spring  sale\n"), ("text", "Spring days")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", &format!("_hc/r/{a}/body.html#1")), ("tag", "p"), ("was", "Big & small"), ("text", "Bigger")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((data(&app, a)["title"].as_str(), data(&app, a)["body"].as_str()), (Some("Spring days"), Some("<p>Bigger</p>")));
+
+    // An element of a page: the heading seen, the paragraph marked as it. Neither its words nor its removal go in.
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#6"), ("tag", "p"), ("was", "Welcome & hello"), ("text", "Typed")]).await;
+    refused(status, &body);
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#6"), ("tag", "p"), ("was", "Welcome & hello"), ("text", "")]).await;
+    refused(status, &body);
+    assert_eq!(page_now(&app), page);
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#5"), ("tag", "h1"), ("was", "Welcome & hello"), ("text", "Typed")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(page_now(&app).contains("<h1>Typed</h1><p>Open daily</p>"), "{}", page_now(&app));
 }

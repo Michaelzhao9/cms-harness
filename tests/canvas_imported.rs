@@ -98,6 +98,9 @@ async fn a_page_that_came_in_as_it_was_is_marked_and_changed_by_hand_and_never_r
         assert!(preview.contains(mark), "{mark}: {preview}");
     }
     assert!(preview.contains("/_hc/preview.js") && preview.contains("/_hc/preview.css"), "{preview}");
+    // The bar is told a look here is for this page alone.
+    let (_, _, info) = get_with(&app, "/admin/canvas/info?src=index.html%236&page=%2F", Some(&s.0)).await;
+    assert_eq!(serde_json::from_str::<Value>(&info).unwrap()["imported"], true, "{info}");
 
     // Words with what a template would read as code: a page that came in writes them as text.
     let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "index.html#7"), ("tag", "p"), ("text", "60% off {% if sale %}")]).await;
@@ -147,6 +150,22 @@ async fn a_page_that_came_in_as_it_was_is_marked_and_changed_by_hand_and_never_r
     assert!(live.contains("<h1 data-hc-style=\"") && live.contains("<style data-hc-edits>") && live.contains("color:#123456"), "{live}");
     assert!(!live.contains("request.path") && !live.contains("data-hc-src") && !live.contains("font-size:20px"), "{live}");
     assert_eq!(get_text(&app, "/about.html").await, ABOUT, "a page nobody changed is as it came");
+}
+
+/// A `{{` written as text and a `}}` further on with no opener between: the tag reader takes what is between for a
+/// template block, so the elements there have no marks. The preview marks the stretch so it can say why they cannot
+/// be selected; live, nothing is added.
+#[tokio::test]
+async fn a_stretch_the_canvas_cannot_read_is_marked_for_the_preview_only() {
+    let app = app();
+    let page = "<!doctype html><html><head><title>Odd</title></head><body><p>Write {{ now</p><h2>Hidden</h2><p>and }} here</p><p>After</p></body></html>";
+    wrap(&app, "", &[("index.html", page.as_bytes())]);
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    let base = preview_base(&app, &s.0).await;
+    let (_, _, preview) = get_with(&app, &format!("{base}/"), Some(&s.0)).await;
+    assert!(preview.contains("<p data-hc-src=\"index.html#5\">Write <!--hc:hides-->{{ now</p><h2>Hidden</h2><p>and }}<!--/hc:hides--> here</p><p data-hc-src=\"index.html#6\">After</p>"), "{preview}");
+    assert_eq!(get_text(&app, "/").await, page);
 }
 
 /// A front end wrapped into a 端 names its own files from the root it was built for (`/app.js`): the words its
@@ -304,4 +323,69 @@ async fn a_static_export_is_changed_on_the_canvas_and_only_its_edits_go_live() {
     assert_eq!(live, want, "was: {title}");
     let stored = after.iter().find(|r| r.0 == page).unwrap();
     assert_eq!(stored.1.as_deref().map(|j| serde_json::from_str::<String>(j).unwrap()), Some(want));
+}
+
+/// Wrapping the same front end again over pages changed by hand: what was made on the canvas is in the files now
+/// (published looks too), and the project's copy has none of it. The wrap refuses until the person agreed to lose it
+/// (`replace_hand_edits`), as the AI's own writes do; a file nobody changed by hand is taken in as before.
+#[tokio::test]
+async fn wrapping_again_over_pages_changed_by_hand_asks_first() {
+    let app = app();
+    let page = "<!doctype html><html><head><title>Shop</title><link rel=\"stylesheet\" href=\"/app.css\"></head><body><header>Shop</header><main><h1>Old title</h1><p>Words</p></main></body></html>";
+    let css = b"h1{color:red}".to_vec();
+    let zip = zip_of(&[("index.html".into(), page.as_bytes().to_vec()), ("app.css".into(), css.clone())]);
+    wrap(&app, "shop", &[("index.html", page.as_bytes()), ("app.css", &css)]);
+    publish_all(&app);
+    let again = |hand: bool| cms_harness::tools::call(&app, &builder(), "wrap_project", json!({ "end": "shop", "zip_base64": zip, "note": "again", "replace": true, "replace_hand_edits": hand }));
+    // Nothing changed by hand: taken in, nothing to write.
+    assert_eq!(again(false).unwrap()["written"], 0);
+
+    let s = admin_session(&app, "builder").await;
+    let (status, _, body) = post_form(&app, "/admin/canvas/text", Some(&s), &[("src", "shop/index.html#8"), ("tag", "h1"), ("was", "Old title"), ("text", "New title")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = post_form(&app, "/admin/canvas/style", Some(&s), &[("src", "shop/index.html#9"), ("tag", "p"), ("prop", "color"), ("value", "#123456")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = post_form(&app, "/admin/pages/new", Some(&s), &[("title", "Contact"), ("address", "/contact"), ("p", "/shop/")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Not yet published, then published: both are refused, and the files stay as the person left them.
+    for published in [false, true] {
+        if published {
+            publish_all(&app);
+        }
+        let why = again(false).unwrap_err();
+        assert!(why.contains("shop/index.html") && why.contains("shop/contact.html") && !why.contains("app.css") && why.contains("replace_hand_edits"), "{why}");
+        assert!(draft(&app, "shop/index.html").contains("New title") && rows(&app).iter().any(|r| r.0 == "shop/contact.html" && !r.3));
+    }
+    let live = get_text(&app, "/shop/").await;
+    assert!(live.contains("New title") && live.contains("data-hc-style"), "{live}");
+    // The person agreed: the project's copy, and the page made by hand goes.
+    let out = again(true).unwrap();
+    assert_eq!((&out["written"], &out["deleted"]), (&json!(1), &json!(1)), "{out}");
+    publish_all(&app);
+    assert_eq!(get_text(&app, "/shop/").await, page.replace("\"/app.css\"", "\"/shop/app.css\""));
+    assert_eq!(again(false).unwrap()["written"], 0, "nothing made by hand is left");
+}
+
+/// A page added by hand inside a front end that came in as it was: its frame is the front end's home page, it lives
+/// in the front end's folder, it is one of its pages (served as it is, never read as a template), and it is checked
+/// as those are, so a home page with template-like text in its frame still lends it.
+#[tokio::test]
+async fn a_page_added_inside_a_front_end_that_came_in_is_one_of_its_pages() {
+    let app = app();
+    let home = "<!doctype html><html><head><title>Shop</title><link rel=\"stylesheet\" href=\"/app.css\"></head><body><header><nav><a href=\"/\">Home</a> {{ menu</nav></header><main><h1>Shop</h1><p>Price</p></main><footer>Foot</footer></body></html>";
+    wrap(&app, "shop", &[("index.html", home.as_bytes()), ("app.css", b"h1{color:red}")]);
+    publish_all(&app);
+    let s = admin_session(&app, "builder").await;
+    let (status, _, body) = post_form(&app, "/admin/pages/new", Some(&s), &[("title", "Contact {us}"), ("address", "/contact"), ("p", "/shop/")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let made = draft(&app, "shop/contact.html");
+    assert!(made.starts_with("<!doctype html><html><head><title>Contact &#123;us&#125;</title><link rel=\"stylesheet\" href=\"/app.css\"></head><body><header><nav><a href=\"/\">Home</a> {{ menu</nav></header><main>"), "{made}");
+    assert!(made.ends_with("</main><footer>Foot</footer></body></html>"), "{made}");
+    let base = preview_base(&app, &s.0).await;
+    let (status, _, preview) = get_with(&app, &format!("{base}/shop/contact"), Some(&s.0)).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert!(preview.contains("<h1 data-hc-src=\"shop/contact.html#") && preview.contains("{{ menu"), "{preview}");
+    publish_all(&app);
+    let live = get_text(&app, "/shop/contact").await;
+    assert!(live.contains("href=\"/shop/app.css\"") && live.contains("{{ menu") && live.contains("<h1>Contact &#123;us&#125;</h1>"), "{live}");
 }

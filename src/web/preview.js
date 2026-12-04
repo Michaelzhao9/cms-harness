@@ -495,6 +495,7 @@
   let editing = null; // the element whose text is being edited, and its text before
   let before = "";
   let press = null;
+  let pressHidden = false; // the last press was on an element the server could not read (inHidden): the admin says why
   let nudged = 0, nudgeFrom = null;
   let swallow = false; // the click that ends a long press selects, it does not navigate
   const INTERACTIVE = "a[href], area[href], button, input, select, textarea, label, summary, video, audio, [contenteditable], [onclick], [role=button]";
@@ -514,12 +515,29 @@
   const TAG = /^[a-z][a-z0-9-]*$/;
   const NOT_DRAWN = new Set(["script", "style", "template", "link", "meta", "br", "wbr", "noscript", "source", "track", "option", "optgroup"]);
   const anchorOf = (el) => el.parentElement && el.parentElement.closest("[data-hc-src], [data-hc-body]");
+  // Stretches of a page that came in as it was that the server could not read into elements (canvas::mark_hidden:
+  // a `{{` written as text and a `}}` further on): what is in them is written in the file, not drawn, and has no
+  // mark. Found once, again when the page took them away.
+  let hides = null;
+  const inHidden = (el) => {
+    if (!(el instanceof Element)) return false;
+    if (!hides || hides.some(([a, b]) => !a.isConnected || !b.isConnected)) {
+      hides = [];
+      const it = document.createNodeIterator(document.documentElement, NodeFilter.SHOW_COMMENT);
+      let open = null;
+      for (let c; (c = it.nextNode());) {
+        if (c.data === "hc:hides") open = c;
+        else if (c.data === "/hc:hides" && open) { hides.push([open, c]); open = null; }
+      }
+    }
+    return hides.some(([a, b]) => a.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING && !(a.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_CONTAINS) && el.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING && !el.contains(b));
+  };
   // What a press on `t` selects: the element itself when the page drew it, else the template element it is in.
   const pickOf = (t) => {
     if (!(t instanceof Element) || overlay.contains(t)) return null;
     for (let e = t.closest("svg") || t; e && e !== document.body; e = e.parentElement) {
       if (e.dataset && e.dataset.hcSrc) return e;
-      if (TAG.test(e.localName) && !NOT_DRAWN.has(e.localName) && anchorOf(e)) return e;
+      if (TAG.test(e.localName) && !NOT_DRAWN.has(e.localName) && anchorOf(e) && !inHidden(e)) return e;
     }
     return null;
   };
@@ -680,7 +698,8 @@
     // `el` is which one it is, whichever of the two is meant.
     const drawn = subs ? { kinds: matches(subs.base + " " + subs.kind).length, one: selOne, write: textOnly(el), el: subs.base + " " + subs.one, bare: subs.bare } : null;
     send({ type: "hc:select", src: selKey, tag: el.localName, field: fieldOf(el), text: (el.innerText || "").trim().slice(0, 200), rect: rectOfSel(), style, menu: menu || null, own,
-      path: pathOf(el), child: !!childOf(el), img, same: same.length, view: { w: innerWidth, h: innerHeight }, drawn });
+      path: pathOf(el), child: !!childOf(el), img, same: same.length, view: { w: innerWidth, h: innerHeight }, drawn, hidden: pressHidden });
+    pressHidden = false;
     redraw();
     return el;
   }
@@ -726,7 +745,7 @@
   }
   // The text as written, line breaks as "\n": not innerText, which applies text-transform (an uppercase style
   // would be saved as capitals).
-  const plainText = (el) => Array.from(el.childNodes).map((n) => (n.nodeName === "BR" ? "\n" : n.nodeType === 3 ? n.data : n.textContent)).join("");
+  const plainText = (el) => Array.from(el.childNodes).map((n) => (n.nodeName === "BR" ? "\n" : n.nodeType === 3 ? n.data : n.nodeType === 1 ? n.textContent : "")).join("");
   const setPlain = (el, text) => {
     el.textContent = "";
     text.split("\n").forEach((line, i) => {
@@ -951,6 +970,7 @@
       return;
     }
     if (picking || tool || e.button !== 0 || editing && editing.contains(e.target)) return;
+    pressHidden = inHidden(e.target);
     // An open modal dialog makes everything outside it inert, the handles too: the press goes to the dialog. A
     // handle is then found where it shows.
     const near = (h) => { const r = h.getBoundingClientRect(); return !h.hidden && Math.abs(e.clientX - (r.left + r.right) / 2) <= 6 && Math.abs(e.clientY - (r.top + r.bottom) / 2) <= 6; };
@@ -1142,6 +1162,7 @@
     if (swallow) { swallow = false; e.preventDefault(); e.stopPropagation(); return; }
     if (editing && editing.contains(e.target)) return;
     const el = pickOf(e.target);
+    if (!el && pressHidden) { pressHidden = false; send({ type: "hc:hidden" }); }
     if (!el) return deselect(true);
     // A quick click on a link, a button or a field does what it does, and the selection lets go, so typing
     // there never reaches the canvas.

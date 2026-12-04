@@ -170,11 +170,12 @@ pub(crate) fn new_page_file(sys: &str, conn: &Connection, title: &str, address: 
         }
     }
     // A frame that does not hold together without its middle: a plain page.
+    // In a front end that came in as it was, the page is one of its pages: checked as those are, never as a template.
     let mut content = crate::canvas::page_like(sample.as_deref(), title, hint);
-    if crate::site::check_file(&file, &content).is_err() {
+    if crate::site::check_written(conn, &file, &content).is_err() {
         content = crate::canvas::page_like(None, title, hint);
     }
-    crate::site::check_file(&file, &content)?;
+    crate::site::check_written(conn, &file, &content)?;
     let url = crate::canvas::address_of(&file);
     Ok((file, url, content))
 }
@@ -387,6 +388,37 @@ pub(super) fn follow_hand_edits(conn: &Connection, files: &[(String, String)], r
     Ok((doc != canvas).then_some(doc))
 }
 
+/// The files a wrap would change (`files`, as it brings them) or delete (`gone`) whose present content was last
+/// written on the canvas (`canvas::BY_HAND`: by hand, taken back or done again, a page made there, or its looks
+/// written in at publish): the draft's note, else the note of the copy that went live last.
+fn made_by_hand(conn: &Connection, files: &[(String, String)], gone: &[String]) -> Result<Vec<String>, String> {
+    let fail = |e: crate::db::Error| format!("读取站点文件失败：{e}");
+    let mut out = vec![];
+    let brought = files.iter().map(|(p, c)| (p.as_str(), Some(c.as_str())));
+    for (path, new) in brought.chain(gone.iter().map(|p| (p.as_str(), None))) {
+        let row: Option<(Option<String>, bool, Option<String>)> = conn
+            .query_row("SELECT coalesce(draft, published), draft IS NOT NULL OR draft_deleted = 1, draft_note FROM site_files WHERE path = ?1 AND draft_deleted = 0", [path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()
+            .map_err(fail)?;
+        let Some((now, drafted, draft_note)) = row else { continue };
+        let now: Option<String> = now.and_then(|j| serde_json::from_str(&j).ok());
+        if new.is_some() && now.as_deref() == new {
+            continue;
+        }
+        let last = match drafted {
+            true => draft_note,
+            false => conn
+                .query_row("SELECT note FROM versions WHERE target = ?1 ORDER BY id DESC LIMIT 1", [Target::File(path.to_string()).to_string()], |r| r.get(0))
+                .optional()
+                .map_err(fail)?,
+        };
+        if last.is_some_and(|n: String| crate::canvas::BY_HAND.contains(&n.as_str())) {
+            out.push(path.to_string());
+        }
+    }
+    Ok(out)
+}
+
 pub(super) fn delete_site_file(conn: &Connection, actor: &Actor, a: DeleteSiteFile) -> Result<Value, String> {
     let note = check_note(&a.note)?;
     crate::site::check_path(&a.path)?;
@@ -455,23 +487,33 @@ pub(super) fn wrap_project(app: &App, sys: &crate::System, conn: &Connection, ac
     let paths: Vec<String> = wrapped.files.iter().map(|(p, _)| p.clone()).collect();
     let canvas = follow_hand_edits(conn, &wrapped.files, a.replace_hand_edits)?;
     let fail = |e: crate::db::Error| format!("写入站点文件失败：{e}");
-    let tx = conn.unchecked_transaction().map_err(fail)?;
-    let ends = crate::ends::load(&tx, true);
-    if !end.is_empty() && (a.title.is_some() || !ends.iter().any(|e| e.name == end)) {
-        crate::ends::set(&tx, actor, end, crate::ends::Change { title: a.title, ..Default::default() }, note)?;
-    }
-    let mut deleted = 0;
+    let ends = crate::ends::load(conn, true);
+    // What this surface holds that the project no longer has; what was written here to serve it (functions) stays.
+    let mut gone: Vec<String> = vec![];
     if a.replace {
-        // What this surface holds that the project no longer has; what was written here to serve it (functions) stays.
-        let now: Vec<String> = tx
+        let now: Vec<String> = conn
             .prepare("SELECT path FROM site_files WHERE draft_deleted = 0 AND (published IS NOT NULL OR draft IS NOT NULL)")
             .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
             .map_err(fail)?;
         let mine = |p: &str| if end.is_empty() { crate::ends::of(&ends, p).is_none() } else { p.strip_prefix(end).is_some_and(|rest| rest.starts_with('/')) };
-        for path in now.into_iter().filter(|p| mine(p) && !paths.contains(p) && !crate::func::is_fn_path(p) && p != crate::recognize::LENS) {
-            changes::mark_deleted_in(&tx, actor, &Target::File(path), note)?;
-            deleted += 1;
-        }
+        gone = now.into_iter().filter(|p| mine(p) && !paths.contains(p) && !crate::func::is_fn_path(p) && p != crate::recognize::LENS).collect();
+    }
+    // What a person made on the canvas, published or not, is in the files themselves: the project's copy has none of it.
+    let lost = made_by_hand(conn, &wrapped.files, &gone)?;
+    if !lost.is_empty() && !a.replace_hand_edits {
+        return Err(format!(
+            "没有包进来：这些文件在画板上手动改过（字、样子、图片、新建的网页……），包进来会换成项目里的样子或者被删掉，这些手动修改就丢了：{}。先告诉用户这些手动修改会丢掉，用户同意后带上 replace_hand_edits: true 再包；或者先把这些修改写进项目里（用 read_site_file 看它们现在的样子）再包。",
+            lost.join("、")
+        ));
+    }
+    let tx = conn.unchecked_transaction().map_err(fail)?;
+    if !end.is_empty() && (a.title.is_some() || !ends.iter().any(|e| e.name == end)) {
+        crate::ends::set(&tx, actor, end, crate::ends::Change { title: a.title, ..Default::default() }, note)?;
+    }
+    let mut deleted = 0;
+    for path in gone {
+        changes::mark_deleted_in(&tx, actor, &Target::File(path), note)?;
+        deleted += 1;
     }
     let mut written = 0;
     for (path, content) in &wrapped.files {

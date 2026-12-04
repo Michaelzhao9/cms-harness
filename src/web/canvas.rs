@@ -19,10 +19,10 @@ use axum::{Extension, Form};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-const NOTE: &str = "在画板上手动调整";
-const UNDO_NOTE: &str = "撤销改动";
-const REDO_NOTE: &str = "重做撤销的改动";
-const PAGE_NOTE: &str = "手动新建网页";
+const NOTE: &str = canvas::HAND_NOTE;
+const UNDO_NOTE: &str = canvas::UNDO_NOTE;
+const REDO_NOTE: &str = canvas::REDO_NOTE;
+const PAGE_NOTE: &str = canvas::PAGE_NOTE;
 const RECORD_NOTE: &str = "在预览里新建";
 const TYPED_NOTE: &str = "在页面上直接写";
 
@@ -66,9 +66,10 @@ pub struct TextForm {
     #[serde(default)]
     tag: String,
     /// The text as it was shown before the edit: when the page did not write it itself, it came from a record
-    /// (`from_record`), and this is how that record is found.
+    /// (`from_record`), and this is how that record is found. Sent with every edit from the preview, and the words
+    /// are written only where they are shown now (`seen`); the admin's own fields send none.
     #[serde(default)]
-    was: String,
+    was: Option<String>,
     /// The text's pieces, as JSON, when it holds bold, links and the like (`canvas::set_pieces`).
     #[serde(default)]
     pieces: String,
@@ -84,6 +85,9 @@ pub struct TextForm {
     #[serde(default)]
     page: String,
 }
+
+/// An edit whose element no longer shows what the person saw when they began typing in it.
+const NOT_SEEN: &str = "这里显示的字和文件里现在的不一样（页面的脚本动过它，或刚有别的修改）：没有写进去。请刷新预览再试。";
 
 fn bad(msg: impl Into<String>) -> Out {
     Out::Fail(StatusCode::BAD_REQUEST, msg.into())
@@ -545,6 +549,9 @@ pub async fn text(app: Office, Extension(user): Extension<AdminUser>, Form(f): F
         }
         let conn = app.sys.conn();
         let (path, source, tag) = element(&conn, &f.src, &f.tag)?;
+        // The words go only into an element that shows now what the person saw when they began: a page's script
+        // may have marked another element as the one being typed in.
+        let seen = f.was.as_deref().is_none_or(|was| canvas::shows_in(&source, &tag, was));
         // Writing a record's text is an editor's work; changing a page is a builder's.
         let body = canvas::record_of(&path).is_some();
         // In a template `{`, `}` and `%` may be its code; in a record's rich text or a page wrapped as it came they are
@@ -556,6 +563,9 @@ pub async fn text(app: Office, Extension(user): Extension<AdminUser>, Form(f): F
         if f.text.trim().is_empty() && (body || (paragraph && f.pieces.is_empty())) {
             if !body {
                 may_edit(&user)?;
+            }
+            if !seen {
+                return Err(bad(NOT_SEEN));
             }
             let (new, from, by) = canvas::restructure(&source, tag.n, false).map_err(bad)?;
             let entry = stage(&app, &conn, &user, &path, &new, &what("remove", &path, &source, &tag))?;
@@ -569,15 +579,19 @@ pub async fn text(app: Office, Extension(user): Extension<AdminUser>, Form(f): F
         };
         // A text the page shows from data: changed where it is kept, the record, as a draft.
         let (mut new, from, by) = match written {
-            Err(why) if !body && !f.was.trim().is_empty() => {
+            Err(why) if !body && f.was.as_deref().is_some_and(|was| !was.trim().is_empty()) => {
                 drop(conn);
-                return from_record(&app, &user, &f.was, &f.text).map_err(|_| bad(why));
+                return from_record(&app, &user, f.was.as_deref().unwrap_or_default(), &f.text).map_err(|_| bad(why));
             }
             other => {
                 if !body {
                     may_edit(&user)?;
                 }
-                other.map_err(bad)?
+                let written = other.map_err(bad)?;
+                if !seen {
+                    return Err(bad(NOT_SEEN));
+                }
+                written
             }
         };
         // Ended with Enter in a record's rich text, or in a paragraph, heading or item a page writes: the next
@@ -687,7 +701,7 @@ fn drawn_text(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> 
     }
     let conn = app.sys.conn();
     let (path, _, tag, sub) = anchor(&conn, &f.src, &f.tag)?;
-    let was = f.was.split_whitespace().collect::<Vec<_>>().join(" ");
+    let was = f.was.as_deref().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
     if was == f.text.split_whitespace().collect::<Vec<_>>().join(" ") {
         return done(&conn, json!({}));
     }
@@ -822,6 +836,18 @@ fn field_of(conn: &Connection, of: &str) -> Result<(Written, FieldDef), Out> {
 /// Typed where a rich text goes, each line is a paragraph; ended with Enter, the next paragraph begins after them.
 fn typed_field(app: &Office, user: &AdminUser, f: &TextForm) -> Result<Out, Out> {
     let (rec, field) = field_of(&app.sys.conn(), &f.field)?;
+    // Only into a field that holds what the element showed when the person began: a page's script may have named
+    // another record's field, and a value shown cut short or changed would lose what was not shown.
+    if let Some(was) = f.was.as_deref() {
+        let now = rec.doc[field.name.as_str()].as_str().unwrap_or_default();
+        let same = match field.kind {
+            FieldType::Richtext => canvas::shows(now, was),
+            _ => canvas::same_words(now, was),
+        };
+        if !same {
+            return Err(bad("这里显示的字和这条内容里现在存的不一样（也许显示时截短或改了写法，或页面的脚本动过它）：没有写进去。请刷新预览，或到这条内容里改。"));
+        }
+    }
     match field.kind {
         FieldType::Text => write_field(app, user, &rec, &field, json!(f.text.trim()), &f.text),
         FieldType::Richtext => {
@@ -1252,6 +1278,8 @@ pub async fn info(app: Office, axum::extract::Query(q): axum::extract::Query<Inf
             "alt": own_tag.and_then(|t| canvas::alt_of(&source, t)),
             "image": own_tag.and_then(|t| canvas::image_of(&source, t)),
             "record": own.filter(|_| body.is_none()),
+            // A page that came in as it was is its own file: a look on it is for that page alone.
+            "imported": wrapped(&conn, &path).is_some(),
         })))
     })
     .await

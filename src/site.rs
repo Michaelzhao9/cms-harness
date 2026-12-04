@@ -1378,6 +1378,8 @@ pub fn render(conn: &Connection, uploads: &std::path::Path, mode: Mode, page: &s
             false => (None, vec![]),
         };
         let html = crate::canvas::annotate(page, &src, &doc, preview, mark.as_ref().map(|(n, live)| (*n, live)));
+        // What the tag reader cannot see into is marked for the preview to say so (no template is ever this page).
+        let html = if preview { crate::canvas::mark_hidden(&html) } else { html };
         return Ok(Rendered { html, page_changes, deps: [format!("f:{page}")].into() });
     }
     let member = Some(ctx["member"].clone()).filter(Value::is_object);

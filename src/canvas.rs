@@ -93,6 +93,49 @@ fn skip_block(s: &str) -> Option<usize> {
     }
 }
 
+/// A page wrapped as it came, for the preview, with each stretch the tag reader takes for a template block though
+/// elements are written in it (a `{{` written as text, and a `}}` further on with no opener between) between
+/// `<!--hc:hides-->` and `<!--/hc:hides-->`: what is in it has no marks, and the preview says why it cannot be
+/// selected instead of taking it for something the page's script drew. A stretch ending inside a tag ends after it.
+pub fn mark_hidden(src: &str) -> String {
+    let b = src.as_bytes();
+    let starts_tag = |s: &str, at: usize| s.as_bytes()[at] == b'<' && s.as_bytes().get(at + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'/');
+    let mut out = String::new();
+    let (mut from, mut i) = (0, 0);
+    while i < src.len() {
+        let rest = &src[i..];
+        if let Some(len) = skip_block(rest) {
+            let block = &rest[..len];
+            let lts: Vec<usize> = (0..len).filter(|&k| starts_tag(block, k)).collect();
+            if block.starts_with('{') && !lts.is_empty() {
+                // Its end inside a tag, when a tag begins in it after its last `>`.
+                let last = *lts.last().unwrap_or(&0);
+                let end = match block[last..].contains('>') {
+                    true => i + len,
+                    false => (i + last + tag_end(&src[i + last..])).max(i + len),
+                };
+                out.push_str(&src[from..i]);
+                out.push_str("<!--hc:hides-->");
+                out.push_str(&src[i..end]);
+                out.push_str("<!--/hc:hides-->");
+                (from, i) = (end, end);
+                continue;
+            }
+            i += len;
+        } else if b[i] == b'<' && b.get(i + 1).is_some_and(u8::is_ascii_alphabetic) {
+            let name = rest[1..1 + tag_name_len(rest)].to_ascii_lowercase();
+            i += tag_end(rest);
+            if RAW.contains(&name.as_str()) {
+                i += raw_len(&src[i..], &name);
+            }
+        } else {
+            i += rest.chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    out.push_str(&src[from..]);
+    out
+}
+
 /// Length of the tag name after `<`: up to whitespace, `/` or `>`. A name built by the template (`<h{{ n }}>`)
 /// runs on through the block.
 fn tag_name_len(s: &str) -> usize {
@@ -939,6 +982,88 @@ pub fn set_pieces_of(src: &str, n: usize, pieces: &[String], template: bool) -> 
     }
     out.push_str(&src[last..]);
     Ok(out)
+}
+
+/// The notes a file's draft is written with by hand on the canvas, and by publishing when it writes the looks made
+/// there into the file (`changes::bake_canvas`). A wrap that would change or remove a file last written so asks
+/// first (`tools::files::made_by_hand`).
+pub const HAND_NOTE: &str = "在画板上手动调整";
+pub const UNDO_NOTE: &str = "撤销改动";
+pub const REDO_NOTE: &str = "重做撤销的改动";
+pub const PAGE_NOTE: &str = "手动新建网页";
+pub const BAKED_NOTE: &str = "把手动调整写进网页文件";
+pub const BY_HAND: [&str; 5] = [HAND_NOTE, UNDO_NOTE, REDO_NOTE, PAGE_NOTE, BAKED_NOTE];
+
+/// Whether `shown`, the words an element showed when a person began typing in it, are the words the element at
+/// `tag` of `src` holds now: an edit is written only into an element that shows what the person saw.
+pub fn shows_in(src: &str, tag: &Tag, shown: &str) -> bool {
+    let inner = element_range(src, tag).and_then(|(_, end)| src[..end].rfind("</").filter(|c| *c >= tag.open_end)).map_or("", |close| &src[tag.open_end..close]);
+    shows(inner, shown)
+}
+
+/// Whether the markup `html` shows the words `shown`, as the browser reads it: its tags taken out (a `<br>` a line
+/// break), its entities read, its spaces as laid out. An entity this does not know (`&copy;`) is any one character.
+pub fn shows(html: &str, shown: &str) -> bool {
+    let mut words: Vec<Option<char>> = vec![];
+    let mut i = 0;
+    while i < html.len() {
+        let rest = &html[i..];
+        if rest.starts_with("<!--") {
+            i += rest.find("-->").map_or(rest.len(), |e| e + 3);
+            continue;
+        }
+        if rest.starts_with('<') && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/') {
+            if rest[1..1 + tag_name_len(rest)].eq_ignore_ascii_case("br") {
+                words.push(Some('\n'));
+            }
+            i += tag_end(rest);
+            continue;
+        }
+        let entity = rest.strip_prefix('&').and_then(|t| t.bytes().take(12).position(|b| b == b';').map(|e| &t[..e]));
+        if let Some(name) = entity.filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'#')) {
+            words.push(match name {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some('\u{a0}'),
+                n => n.strip_prefix("#x").or_else(|| n.strip_prefix("#X")).map(|h| u32::from_str_radix(h, 16).ok()).or_else(|| n.strip_prefix('#').map(|d| d.parse().ok())).map(|c| c.and_then(char::from_u32)).unwrap_or(None),
+            });
+            i += name.len() + 2;
+            continue;
+        }
+        let c = rest.chars().next().unwrap_or_default();
+        words.push(Some(c));
+        i += c.len_utf8();
+    }
+    let shown: Vec<Option<char>> = shown.chars().map(Some).collect();
+    let (a, b) = (laid_out(&words), laid_out(&shown));
+    a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.is_none() || x == y)
+}
+
+/// Words with their runs of space as one space and none at the ends, as a browser lays text out.
+fn laid_out(words: &[Option<char>]) -> Vec<Option<char>> {
+    let mut out = vec![];
+    for w in words {
+        match w {
+            Some(c) if c.is_whitespace() => {
+                if out.last().is_some_and(|l: &Option<char>| *l != Some(' ')) {
+                    out.push(Some(' '));
+                }
+            }
+            w => out.push(*w),
+        }
+    }
+    if out.last() == Some(&Some(' ')) {
+        out.pop();
+    }
+    out
+}
+
+/// Whether two texts are the same words, spaced as a browser lays them out.
+pub fn same_words(a: &str, b: &str) -> bool {
+    a.split_whitespace().eq(b.split_whitespace())
 }
 
 /// Text in the file as the browser reads it: its few entities turned back into characters.
@@ -2614,6 +2739,32 @@ mod tests {
     use super::*;
 
     const PAGE: &str = "<!doctype html><html><head><title>t</title><style>a<b{}</style></head><body>\n<h1 class=\"{{ c }}\">春季 新品</h1>{% if x %}<p>{{ \"<i>\" }}</p>{% endif %}<script>let a = '<div>';</script><a href=\"/\">去</a></body></html>";
+
+    #[test]
+    fn a_stretch_read_as_a_template_block_is_marked_in_a_page_that_came_in() {
+        // A stray `{{` and a `}}` further on, in text and inside a later tag; a block with no tag in it is not marked.
+        let src = "<p>Write {{ now</p><h2>Hidden</h2><p>and }} here</p><b>{{ x }}</b>";
+        assert_eq!(mark_hidden(src), "<p>Write <!--hc:hides-->{{ now</p><h2>Hidden</h2><p>and }}<!--/hc:hides--> here</p><b>{{ x }}</b>");
+        let src = "<p>{% a</p><i>x</i><a title=\"%}\" href=\"/\">y</a>";
+        assert_eq!(mark_hidden(src), "<p><!--hc:hides-->{% a</p><i>x</i><a title=\"%}\" href=\"/\"><!--/hc:hides-->y</a>");
+        let names = |s: &str| tags(s).into_iter().map(|t| t.name).collect::<Vec<_>>();
+        assert_eq!((names(&mark_hidden(src)), names(src)), (vec!["p".to_string()], vec!["p".to_string()]), "the reader reads it as before");
+        let plain = "<p>{{ x }}</p><script>let a = '{{';</script><p>}}</p>";
+        assert_eq!(mark_hidden(plain), plain);
+    }
+
+    #[test]
+    fn an_element_shows_the_words_a_browser_shows() {
+        assert!(shows("  A &amp; B<br>c&nbsp;d <b>bold</b>&#20013;&#x4e2d; ", "A & B\nc\u{a0}d bold中中"));
+        assert!(shows("&copy; 2024 <!-- note --><span class=\"x > y\">Shop</span>", "© 2024 Shop"));
+        assert!(shows("", "") && shows("<p></p>", " "));
+        assert!(!shows("Old words", "New words") && !shows("Old", "Old words") && !shows("&copy;", ""));
+        assert!(!shows("A <b>B</b>", "AB") && shows("A<b>B</b>", "AB"));
+        let src = "<div><h1>Fresh &amp; new</h1><p>Other</p></div>";
+        let all = tags(src);
+        assert!(shows_in(src, &all[1], "Fresh & new") && !shows_in(src, &all[2], "Fresh & new"));
+        assert!(same_words(" a\n b ", "a b") && !same_words("a", "a b"));
+    }
 
     #[test]
     fn tags_skip_template_and_raw_text() {

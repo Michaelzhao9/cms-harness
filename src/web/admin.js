@@ -1371,6 +1371,9 @@ let goOn = null; // the paragraph to go on writing in once the preview has loade
 // (`taken`). The page answers from its own DOM; a literal both shown and looked for by the code passes.
 let checking = null;
 let taken = null;
+// An element a page that came in as it was writes between a `{{` (or `{%`, `{#`) and a later end of one, which
+// the canvas reads as template code (canvas::mark_hidden).
+const HIDDEN_WHY = tr('这里在文件里夹在一个“{{”和后面的“}}”（或“{%”“%}”、“{#”“#}”）中间：画板把这一段当成模板代码，读不出里面的元素，不能单独选中。请在对话里说要怎么改。', 'In the file this sits between a “{{” and a later “}}” (or “{%” “%}”, “{#” “#}”): the canvas reads that stretch as template code and cannot see the elements in it, so they cannot be selected on their own. Say in the chat what to change.');
 const whyTaken = (c) => (c.gone
   ? tr('改完以后页面上这里的东西不见了：这段字也是程序用的值，改了它，画这里的程序就不对了，已经撤回了。请在对话里说要怎么改。', 'After the edit this part of the page was gone: the words are also a value the code uses, and changing them broke what draws it, so the edit was taken back. Say in the chat what to change.')
   : tr('改完以后页面上这里还是原来的字：这段字也是程序用的值或者数据，改到的是别的东西，已经撤回了。请在对话里说要怎么改。', 'The page still shows the old words here: they are also a value the code uses, or data, so the edit changed something else and was taken back. Say in the chat what to change.'));
@@ -1378,6 +1381,7 @@ if (frame) {
   onFrame((m) => {
     if (m.type === 'hc:select' && typeof m.src === 'string') typedIn = { src: m.src, tag: String(m.tag || ''), el: String(m.drawn?.el || ''), field: typeof m.field === 'string' ? m.field : '' };
     if (m.type === 'hc:deselect') typedIn = null;
+    if (m.type === 'hc:hidden') toast(tr('不能单独选中', 'Cannot be selected on its own'), HIDDEN_WHY, true);
     // Another page loaded first: nothing to look at for this edit, which stays as any edit does.
     if (m.type === 'hc:ready' && checking && checking.page !== shown?.path) checking = null;
     if (m.type === 'hc:ready' && checking) post({ type: 'hc:check', el: checking.el, was: checking.was, text: checking.text });
@@ -1750,6 +1754,15 @@ function fillBar() {
   scope.title = own
     ? tr('这个元素来自这类内容共用的模板。现在改的只是这一条的页面；点一下改成每一条都改。', 'This element is in the template every record of this kind shares. Edits now change this one record’s page only; click to change every one.')
     : tr('这个元素在共用的模板里，改了会影响所有用它的页面。点一下改成只改这一页。', 'This element is in a shared template: edits change every page using it. Click to edit this page only.');
+  // A page that came in as it was is its own file: its look changes on it alone, and the other pages of its kind
+  // keep theirs. Said where the choice of pages would be, so nobody looks for the others to change.
+  scope.disabled = !!csel.imported;
+  if (csel.imported) {
+    scope.hidden = false;
+    scope.textContent = tr('只改这一页', 'This page only');
+    scope.setAttribute('aria-pressed', 'true');
+    scope.title = tr('这一页是原样包进来的，它是它自己的文件：这里改的样子只在这一页（自己画页面的前端，是它画出来的每个地址），同类的别的页面不跟着变。', 'This page came in as it was and is a file of its own: looks changed here show on this page alone (for a front end that draws its own pages, on every address it draws), and the other pages of its kind keep theirs.');
+  }
   // What the page's script draws, it draws again as it wrote it: only how it looks is changed here.
   const drawn = csel.drawn;
   $('[data-c-imagemenu]', cbar).hidden = csel.tag !== 'img' || !!drawn;
@@ -1827,6 +1840,8 @@ if (cbar && frame) {
       fillBar();
       cbar.hidden = false;
       placeBar();
+      // Pressed on something written in the file that the canvas could not read: what it took instead, and why.
+      if (m.hidden === true) canvasWhy(HIDDEN_WHY, '');
       // A drag that comes with the same press waits for this when it is of a drawn element (`canvasStep`).
       csel.info = canvasInfo();
       // A right click asks what can be done with it.
