@@ -76,7 +76,7 @@ fn kinds() -> Vec<Kind> {
         out.push(Kind {
             name: "MySQL",
             url: Some(url),
-            reset: "DROP TABLE IF EXISTS products, pairs, loose, ghost, big, digits, odd, _hc_migrations, _hc_history, _hc_commits",
+            reset: "DROP TABLE IF EXISTS products, pairs, loose, ghost, big, digits, odd, kept, _hc_migrations, _hc_history, _hc_commits",
             tables: r"CREATE TABLE products(id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100) NOT NULL, kind VARCHAR(20), price DECIMAL(10,2), on_sale BOOLEAN NOT NULL DEFAULT 0,
                         at DATETIME, info JSON, pic BLOB, doubled DECIMAL(12,2) AS (price * 2) STORED, KEY products_price(price)) DEFAULT CHARSET=utf8mb4;
                       CREATE TABLE pairs(a INT NOT NULL, b VARCHAR(20) NOT NULL, note TEXT, PRIMARY KEY(a, b)) DEFAULT CHARSET=utf8mb4;
@@ -340,7 +340,7 @@ async fn odd_columns_are_listed_and_a_save_leaves_what_its_inputs_cannot_hold() 
             // Each kind's odd time is one its input cannot hold.
             assert_eq!(until.0, "text", "{k} {id}: {until:?}");
             let seen = page.split("name=\"seen\" value=\"").nth(1).map(|v| v[..v.find('"').unwrap()].to_string()).unwrap();
-            let fields = [("v.name", format!("改{id}")), ("v.until", until.1.clone()), ("v.amount", amount.1.clone()), ("seen", seen)];
+            let fields = [("v.name", format!("改{id}")), ("v.until", until.1.clone()), ("v.amount", amount.1.clone()), ("seen", seen), ("changed", r#"["v.name"]"#.into())];
             let fields: Vec<(&str, &str)> = fields.iter().map(|(a, b)| (*a, b.as_str())).collect();
             let (status, _, body) = post_form(&app, &format!("/admin/d/odd/{id}"), Some(&s), &fields).await;
             assert_eq!(status.as_u16(), 303, "{k} {id}: {body}");
@@ -352,12 +352,129 @@ async fn odd_columns_are_listed_and_a_save_leaves_what_its_inputs_cannot_hold() 
             let many = "123456789012345678901234567890.1234567891";
             let (_, _, page) = get_with(&app, "/admin/d/odd/2", Some(&s.0)).await;
             let seen = page.split("name=\"seen\" value=\"").nth(1).map(|v| v[..v.find('"').unwrap()].to_string()).unwrap();
-            let (status, _, body) = post_form(&app, "/admin/d/odd/2", Some(&s), &[("v.amount", many), ("seen", &seen)]).await;
+            let (status, _, body) = post_form(&app, "/admin/d/odd/2", Some(&s), &[("v.amount", many), ("seen", &seen), ("changed", r#"["v.amount"]"#)]).await;
             assert_eq!(status.as_u16(), 303, "{k}: {body}");
             let after = rows(&app, json!({ "table": "odd", "action": "get", "key": 2 }));
             assert_eq!(after["amount"].as_str(), Some(many), "{k}: {after}");
         }
     }
+}
+
+/// A row's `seen` mark, as its page carries it.
+fn seen_of(page: &str) -> String {
+    page.split("name=\"seen\" value=\"").nth(1).map(|v| v[..v.find('"').unwrap()].to_string()).unwrap()
+}
+
+/// Table `kept`: one row holding what a form's inputs do not send back as they were shown, and its form.
+fn kept(app: &cms_harness::Shared, k: &str) {
+    let b = builder();
+    let table = match k {
+        "Postgres" => "CREATE TABLE kept(id INTEGER PRIMARY KEY, name TEXT, note TEXT, kind TEXT, owner INTEGER, flag BOOLEAN, at TIMESTAMP, body TEXT);
+            INSERT INTO kept VALUES (1, '甲', E'line one\\nline two', '木鱼', 999, NULL, '2026-03-01 10:20:00', E'a\\nb');",
+        "MySQL" => "CREATE TABLE kept(id INT PRIMARY KEY, name VARCHAR(20), note VARCHAR(100), kind VARCHAR(20), owner INT, flag BOOLEAN, at DATETIME, body TEXT) DEFAULT CHARSET=utf8mb4;
+            INSERT INTO kept VALUES (1, '甲', 'line one\\nline two', '木鱼', 999, NULL, '2026-03-01 10:20:00', 'a\\nb');",
+        _ => "CREATE TABLE kept(id INTEGER PRIMARY KEY, name TEXT, note TEXT, kind TEXT, owner INTEGER, flag BOOLEAN, at TIMESTAMP, body TEXT);
+            INSERT INTO kept VALUES (1, '甲', 'line one' || char(10) || 'line two', '木鱼', 999, NULL, '2026-03-01 10:20:00', 'a' || char(10) || 'b');",
+    };
+    ok(app, &b, "write_site_file", json!({ "path": "_server/migrations/002-kept.sql", "content": table, "note": "t" }));
+    let forms = FORMS.trim_end().trim_end_matches(']').to_string()
+        + r#", {"table": "kept", "title": "留", "title_column": "name", "fields": [{"column": "name", "kind": "text"}, {"column": "note", "kind": "text"},
+            {"column": "kind", "kind": "choice", "options": ["鼓", "镲"]}, {"column": "owner", "kind": "link", "to": "products"}, {"column": "flag", "kind": "yes_no"},
+            {"column": "at", "kind": "datetime"}, {"column": "body", "kind": "long_text"}]}]"#;
+    ok(app, &b, "write_site_file", json!({ "path": "_server/forms.json", "content": forms, "note": "t" }));
+    publish_all(app);
+}
+
+/// A save from a row's page writes the fields the person changed, as the page names them, and nothing else: not what
+/// a browser sends back for a field left alone, which is not always what was shown (a select with no option for
+/// the value sends it empty, a one-line input drops line breaks, an unticked box says 0 for nothing set, a time's
+/// input drops `:00` seconds, a textarea sends CR LF). A form that does not name them is refused.
+#[tokio::test]
+async fn a_save_writes_only_the_fields_the_person_changed() {
+    for kind in kinds() {
+        let _one = ONE.lock().await;
+        let app = on(&kind);
+        let k = kind.name;
+        kept(&app, k);
+        let s = admin_session(&app, "builder").await;
+        let before = rows(&app, json!({ "table": "kept", "action": "get", "key": 1 }));
+        assert_eq!(before["note"], "line one\nline two", "{k}: {before}");
+        let (_, _, page) = get_with(&app, "/admin/d/kept/1", Some(&s.0)).await;
+        // A value with a line break is shown where it can be kept, whatever the field's kind.
+        assert!(page.contains("<textarea class=\"in\" id=\"f-note\""), "{k}: {page}");
+        // What Chrome sends for that page with only the name changed.
+        let sent = |changed: Option<&'static str>, name: &'static str, kind: &'static str| {
+            let mut f = vec![("seen", seen_of(&page)), ("v.name", name.to_string()), ("v.note", "line oneline two".into()), ("v.kind", kind.into()), ("v.owner", String::new()),
+                ("v.flag", "0".into()), ("v.at", "2026-03-01T10:20".into()), ("v.body", "a\r\nb".into())];
+            f.extend(changed.map(|c| ("changed", c.to_string())));
+            f
+        };
+        let post = |fields: Vec<(&'static str, String)>| {
+            let (app, s) = (app.clone(), s.clone());
+            async move {
+                let fields: Vec<(&str, &str)> = fields.iter().map(|(a, b)| (*a, b.as_str())).collect();
+                post_form(&app, "/admin/d/kept/1", Some(&s), &fields).await
+            }
+        };
+        // Without the page's list of what changed, nothing is written.
+        let (status, _, body) = post(sent(None, "乙", "")).await;
+        assert!(status.as_u16() == 400 && body.contains("分不出改了哪几项"), "{k}: {status} {body}");
+        assert_eq!(rows(&app, json!({ "table": "kept", "action": "get", "key": 1 })), before, "{k}");
+        // A refused save shows again what was changed, named as changed, and the rest as the row has it.
+        let (status, _, body) = post(sent(Some(r#"["v.name", "v.kind"]"#), "丙", "不在")).await;
+        assert!(status.as_u16() == 400 && body.contains("只能选给出的几项"), "{k}: {status} {body}");
+        assert!(body.contains("name=\"changed\" value=\"[&quot;v.name&quot;,&quot;v.kind&quot;]\" data-changed") && body.contains("value=\"丙\""), "{k}: {body}");
+        assert!(body.contains(">\nline one\nline two</textarea>"), "{k}: {body}");
+        assert_eq!(rows(&app, json!({ "table": "kept", "action": "get", "key": 1 })), before, "{k}");
+
+        let (status, _, body) = post(sent(Some(r#"["v.name"]"#), "乙", "")).await;
+        assert_eq!(status.as_u16(), 303, "{k}: {body}");
+        let after = rows(&app, json!({ "table": "kept", "action": "get", "key": 1 }));
+        let mut expected = before.clone();
+        expected["name"] = json!("乙");
+        assert_eq!(after, expected, "{k}");
+        let history = rows(&app, json!({ "table": "kept", "action": "history", "key": 1 }));
+        let e = &history[0];
+        let touched: Vec<&String> = e["after"].as_object().unwrap().keys().filter(|c| e["before"][c.as_str()] != e["after"][c.as_str()]).collect();
+        assert_eq!(touched, ["name"], "{k}: {history}");
+    }
+}
+
+/// The same in a browser: a person types into one field of a row's page and saves with its button; the page's own
+/// script names that field, and the row's other columns stay as they were. Needs `node` 22 and Chrome.
+#[tokio::test]
+async fn a_row_saved_in_a_browser_keeps_every_field_the_person_left_alone() {
+    const TEST: &str = "a_row_saved_in_a_browser_keeps_every_field_the_person_left_alone";
+    let (version, numbers) = node();
+    if numbers.first().copied().unwrap_or(0) < 22 {
+        return tell(&format!("SKIPPED: {TEST}: no `node` 22 or later on this machine, so no browser was driven."));
+    }
+    let _one = ONE.lock().await;
+    let app = on(&kinds().remove(0));
+    kept(&app, "SQLite");
+    let before = rows(&app, json!({ "table": "kept", "action": "get", "key": 1 }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served = cms_harness::api::router(app.clone());
+    tokio::spawn(async move { axum::serve(listener, served).await.unwrap() });
+    let (cookie, _) = admin_session(&app, "builder").await;
+    // The page at the address the test app knows itself by (`common`), each request sent to this listener.
+    let out = tokio::process::Command::new("node")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/row-save.mjs"))
+        .args(["http://127.0.0.1:4200/admin/d/kept/1", &format!("http://127.0.0.1:{port}"), &cookie, "f-name", "乙"])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.code() == Some(2) {
+        return tell(&format!("SKIPPED: {TEST}: {said} on this machine, so no browser was driven."));
+    }
+    tell(&format!("RAN with node {version} and headless Chrome: {TEST}"));
+    assert!(said.starts_with("/admin/d/kept/1?saved=1") && said.contains("已保存"), "{said} {}", String::from_utf8_lossy(&out.stderr));
+    let mut expected = before.clone();
+    expected["name"] = json!("乙");
+    assert_eq!(rows(&app, json!({ "table": "kept", "action": "get", "key": 1 })), expected);
 }
 
 #[tokio::test]

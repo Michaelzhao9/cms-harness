@@ -75,12 +75,12 @@ async fn a_table_is_listed_added_to_changed_deleted_and_undone_through_the_pages
     let (_, _, page) = get_with(&app, "/admin/d/products/1", Some(&s.0)).await;
     assert!(!page.contains("机密值") && !page.contains("v.secret"), "{page}");
     let mark = seen(&page);
-    let (status, headers, body) = post_form(&app, "/admin/d/products/1", Some(&s), &[("seen", &mark), ("v.price", "700")]).await;
+    let (status, headers, body) = post_form(&app, "/admin/d/products/1", Some(&s), &[("seen", &mark), ("changed", r#"["v.price"]"#), ("v.price", "700")]).await;
     assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
     assert_eq!(location(&headers), "/admin/d/products/1?saved=1");
     assert_eq!(price(&app, 1).as_f64(), Some(700.0));
     // A form opened before that change is not saved over it.
-    let (status, _, _) = post_form(&app, "/admin/d/products/1", Some(&s), &[("seen", &mark), ("v.price", "1")]).await;
+    let (status, _, _) = post_form(&app, "/admin/d/products/1", Some(&s), &[("seen", &mark), ("changed", r#"["v.price"]"#), ("v.price", "1")]).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(price(&app, 1).as_f64(), Some(700.0));
 
@@ -114,7 +114,7 @@ async fn a_table_is_listed_added_to_changed_deleted_and_undone_through_the_pages
     // An editor changes rows, but not how the back office shows them.
     let e = admin_session(&app, "editor").await;
     let (_, _, page) = get_with(&app, "/admin/d/products/1", Some(&e.0)).await;
-    let (status, _, body) = post_form(&app, "/admin/d/products/1", Some(&e), &[("seen", &seen(&page)), ("v.name", "编辑改的")]).await;
+    let (status, _, body) = post_form(&app, "/admin/d/products/1", Some(&e), &[("seen", &seen(&page)), ("changed", r#"["v.name"]"#), ("v.name", "编辑改的")]).await;
     assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
     assert_eq!(ok(&app, &builder(), "app_rows", json!({ "table": "products", "action": "get", "key": 1 }))["name"], "编辑改的");
     assert!(err(&app, &editor(), "write_site_file", json!({ "path": "_server/forms.json", "content": "[]", "note": "t" })).contains("权限"));
@@ -269,13 +269,13 @@ async fn a_form_says_which_columns_the_list_shows_and_which_fields_are_read_only
     // A read-only field is shown and cannot be typed into, whatever a form sends for it.
     let (_, _, row) = get_with(&app, "/admin/d/products/1", Some(&s.0)).await;
     assert!(row.contains("由系统写的") && !row.contains("name=\"v.secret\""), "shown, with no input");
-    let (status, _, body) = post_form(&app, "/admin/d/products/1", Some(&s), &[("seen", &seen(&row)), ("v.name", "卡洪鼓"), ("v.price", "700"), ("v.secret", "手改的")]).await;
+    let (status, _, body) = post_form(&app, "/admin/d/products/1", Some(&s), &[("seen", &seen(&row)), ("changed", r#"["v.name", "v.price", "v.secret"]"#), ("v.name", "卡洪鼓"), ("v.price", "700"), ("v.secret", "手改的")]).await;
     assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
     let now = ok(&app, &b, "app_rows", json!({ "table": "products", "action": "get", "key": 1 }));
     assert_eq!((now["price"].as_f64(), now["secret"].as_str()), (Some(700.0), Some("由系统写的")), "{now}");
     // A required field left empty is said, and nothing is saved.
     let (_, _, row) = get_with(&app, "/admin/d/products/1", Some(&s.0)).await;
-    let (status, _, body) = post_form(&app, "/admin/d/products/1", Some(&s), &[("seen", &seen(&row)), ("v.name", ""), ("v.price", "1")]).await;
+    let (status, _, body) = post_form(&app, "/admin/d/products/1", Some(&s), &[("seen", &seen(&row)), ("changed", r#"["v.name", "v.price"]"#), ("v.name", ""), ("v.price", "1")]).await;
     assert!(status == StatusCode::BAD_REQUEST && body.contains("要填"), "{status} {body}");
     assert_eq!(price(&app, 1), json!(700.0));
 

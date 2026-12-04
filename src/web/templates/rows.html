@@ -65,7 +65,7 @@
 {%- elif can_change -%}
 <form class="fields" data-dirty method="post" action="{{ form.action|safe }}" enctype="multipart/form-data">
 <input type="hidden" name="csrf" value="{{ csrf }}">
-{% if form.key is not none %}<input type="hidden" name="seen" value="{{ form.seen }}">{% endif %}
+{% if form.key is not none %}<input type="hidden" name="seen" value="{{ form.seen }}"><input type="hidden" name="changed" value="{{ form.changed }}" data-changed>{% endif %}
 {% for f in form.fields -%}
 <div class="fd">
 {%- if f.readonly %}
@@ -74,7 +74,7 @@
 <label class="check"><input type="hidden" name="{{ f.name }}" value="0"><input type="checkbox" id="f-{{ f.column }}" name="{{ f.name }}" value="1"{% if f.checked %} checked{% endif %}>{{ f.label }}</label>
 {%- else %}
 <label class="lb" for="f-{{ f.column }}">{{ f.label }}{% if f.required %}<span class="must" title="{{ '必填'|t }}"> *</span>{% endif %}</label>
-{%- if f.kind == "long_text" %}
+{%- if f.kind == "long_text" or f.lines %}
 <textarea class="in" id="f-{{ f.column }}" name="{{ f.name }}" rows="5">
 {{ f.value }}</textarea>
 {#- A value its own input cannot hold (`holds`) is shown in the text field at the end, as it is. -#}

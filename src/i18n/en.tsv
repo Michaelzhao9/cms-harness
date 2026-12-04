@@ -2072,6 +2072,7 @@ AI 助理	AI assistant
 “{}”要填金额，比如 12.50。	"{}" takes an amount, such as 12.50.
 “{}”只能选给出的几项。	"{}" takes one of the choices given.
 这一行在你打开之后被改过：请刷新页面看到最新的内容后再改。你填的内容还在下面。	This row was changed after you opened it: reload the page to see it as it is now, then change it. What you typed is still below.
+没有保存：这一页的脚本没有运行，分不出改了哪几项。刷新页面再改一次。	Not saved: this page's script did not run, so which fields were changed cannot be told. Reload the page and change them again.
 这一行在那次改动之后又被改过：不能直接撤销，先看看它现在的样子。	This row was changed again after that: it cannot simply be undone. Look at it as it is now first.
 这次改动已经撤销过了。	This change was already undone.
 去掉了样式	Removed a style

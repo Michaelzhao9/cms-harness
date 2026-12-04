@@ -83,7 +83,8 @@ fn from_input(f: &Field, raw: &str) -> Result<Value, String> {
         "datetime" => json!(raw.replacen('T', " ", 1)),
         "link" => raw.parse::<i64>().map_or_else(|_| json!(raw), Value::from),
         "choice" if !f.options.iter().any(|o| o == raw) => return Err(format!("“{}”只能选给出的几项。", f.label)),
-        _ => json!(raw),
+        // A browser sends a textarea's line breaks as CR LF.
+        _ => json!(raw.replace("\r\n", "\n")),
     })
 }
 
@@ -290,6 +291,8 @@ fn list_ctx(app: &Office, user: &AdminUser, form: &mut Form, params: &Params, cu
 /// What was typed into a form that was refused, to show again.
 struct Typed {
     raw: HashMap<String, Vec<String>>,
+    /// The fields of a row's form the person had changed (`values_of`); None: all, a new row's.
+    changed: Option<Vec<String>>,
     error: String,
     status: StatusCode,
     seen: Option<String>,
@@ -301,6 +304,8 @@ fn fields(form: &Form, row: &Value, typed: Option<&Typed>, links: &Links) -> Vec
         .iter()
         .map(|f| {
             let name = format!("v.{}", f.column);
+            // What was typed, for a field the person changed; the row's own value for the others.
+            let typed = typed.filter(|t| t.changed.as_ref().is_none_or(|c| c.contains(&name)));
             let value = typed.and_then(|t| t.raw.get(&name)).and_then(|v| v.last().cloned()).unwrap_or_else(|| to_input(f, &row[&f.column]));
             let options: Vec<Value> = match f.kind.as_str() {
                 "choice" => f.options.iter().map(|o| json!({ "value": o, "label": o })).collect(),
@@ -310,7 +315,9 @@ fn fields(form: &Form, row: &Value, typed: Option<&Typed>, links: &Links) -> Vec
             // What a field nobody changes by hand reads as, a link by the name of what it points at.
             let named: HashMap<String, String> = links.get(&f.column).into_iter().flatten().cloned().collect();
             json!({ "name": name, "column": f.column, "label": f.label, "kind": f.kind, "value": value, "checked": value == "1", "options": options, "thumb": thumb(f, &row[&f.column]),
-                "readonly": f.readonly, "required": f.required, "shown": show(f, &row[&f.column], &named), "holds": holds(&f.kind, &value) })
+                "readonly": f.readonly, "required": f.required, "shown": show(f, &row[&f.column], &named), "holds": holds(&f.kind, &value),
+                // A one-line input drops line breaks from what it is given.
+                "lines": value.contains(['\n', '\r']) })
         })
         .collect()
 }
@@ -374,6 +381,7 @@ fn page(app: &Office, user: &AdminUser, table: &str, params: &Params, key: Optio
                 "key": key, "title": row.as_ref().map_or_else(|| format!("#{key}"), |r| title_of(&form, r, &json!(key))), "gone": row.is_none(),
                 "fields": fields(&form, &shown, typed.as_ref(), &links), "action": at, "delete": format!("{at}/delete"),
                 "seen": typed.as_ref().and_then(|t| t.seen.clone()).unwrap_or_else(|| seen(&shown)),
+                "changed": typed.as_ref().and_then(|t| t.changed.as_ref()).map(|c| json!(c).to_string()).unwrap_or_default(),
                 "error": typed.as_ref().map(|t| &t.error), "saved": typed.is_none() && param(params, "saved") == "1", "undone": typed.is_none() && param(params, "undone") == "1",
                 "history": history_of(&form, &history, &base, &links, may),
             });
@@ -386,26 +394,31 @@ fn page(app: &Office, user: &AdminUser, table: &str, params: &Params, key: Optio
     Ok(Out::Page(status, "rows.html", shell(app, user, &format!("d:{}", form.table), ctx)))
 }
 
-/// The columns a posted form gives values for: every field it carries (a file sent for a picture or file field is
-/// stored and its address taken); only those that changed from `current` when there is one.
-fn values_of(app: &Office, user: &AdminUser, form: &Form, posted: &Posted, current: Option<&Value>) -> Result<Map<String, Value>, String> {
+/// The fields of a row's form the person changed, as its page names them (admin.js, `changed`). A form without the
+/// list is refused: what a browser sends for a field left alone is not always what was shown, so it cannot be told.
+fn changed_of(posted: &Posted) -> Result<Vec<String>, String> {
+    serde_json::from_str(posted.one("changed")).map_err(|_| NO_SCRIPT.to_string())
+}
+
+const NO_SCRIPT: &str = "没有保存：这一页的脚本没有运行，分不出改了哪几项。刷新页面再改一次。";
+
+/// The columns a posted form gives values for: every field it carries for a new row, only those the person changed
+/// (`changed`) of a row there is (a file sent for a picture or file field is stored and its address taken).
+fn values_of(app: &Office, user: &AdminUser, form: &Form, posted: &Posted, current: Option<(&Value, &[String])>) -> Result<Map<String, Value>, String> {
     let mut out = Map::new();
     // What the system fills in itself is not a person's to type, whatever a form sent.
     for f in form.fields.iter().filter(|f| !f.readonly) {
-        let Some(raw) = posted.fields.get(&format!("v.{}", f.column)).and_then(|v| v.last()) else { continue };
-        // Sent back as it was shown: left as it is, whatever it reads as.
-        if let Some(row) = current {
-            let was = to_input(f, &row[&f.column]);
-            if !was.is_empty() && raw.trim() == was.trim() {
-                continue;
-            }
+        let name = format!("v.{}", f.column);
+        if current.is_some_and(|(_, changed)| !changed.contains(&name)) {
+            continue;
         }
+        let Some(raw) = posted.fields.get(&name).and_then(|v| v.last()) else { continue };
         let new = from_input(f, raw)?;
         if f.required && new.is_null() && !posted.files.iter().any(|(input, ..)| input.strip_prefix("upload.") == Some(f.column.as_str())) {
             return Err(format!("“{}”要填。", f.label));
         }
         match current {
-            Some(row) if from_input(f, &to_input(f, &row[&f.column])).ok().as_ref() == Some(&new) => {}
+            Some((row, _)) if from_input(f, &to_input(f, &row[&f.column])).ok().as_ref() == Some(&new) => {}
             None if new.is_null() => {}
             _ => drop(out.insert(f.column.clone(), new)),
         }
@@ -423,7 +436,10 @@ fn values_of(app: &Office, user: &AdminUser, form: &Form, posted: &Posted, curre
 fn save_blocking(app: &Office, user: &AdminUser, table: &str, key: Option<&str>, posted: Posted) -> Result<Out, Out> {
     let form = form_of(app, table)?;
     let base = format!("/admin/d/{}", form.table);
-    let retry = |status: StatusCode, error: String| page(app, user, table, &vec![], key, Some(Typed { raw: posted.fields.clone(), error, status, seen: Some(posted.one("seen").to_string()) }));
+    let changed = key.map(|_| changed_of(&posted).unwrap_or_default());
+    let retry = |status: StatusCode, error: String| {
+        page(app, user, table, &vec![], key, Some(Typed { raw: posted.fields.clone(), changed: changed.clone(), error, status, seen: Some(posted.one("seen").to_string()) }))
+    };
     let Some(key) = key else {
         let values = match values_of(app, user, &form, &posted, None) {
             Ok(v) => v,
@@ -438,7 +454,11 @@ fn save_blocking(app: &Office, user: &AdminUser, table: &str, key: Option<&str>,
     if posted.one("seen") != seen(&current) {
         return retry(StatusCode::CONFLICT, STALE.into());
     }
-    let values = match values_of(app, user, &form, &posted, Some(&current)) {
+    let changed = match changed_of(&posted) {
+        Ok(c) => c,
+        Err(e) => return retry(StatusCode::BAD_REQUEST, e),
+    };
+    let values = match values_of(app, user, &form, &posted, Some((&current, &changed))) {
         Ok(v) => v,
         Err(e) => return retry(StatusCode::BAD_REQUEST, e),
     };
@@ -461,7 +481,7 @@ fn act(app: &Office, user: &AdminUser, table: &str, key: &str, args: Value) -> R
         Ok(r) if r["row"].is_null() => Ok(Out::Go(base)),
         Ok(r) => Ok(Out::Go(format!("{base}/{}?undone=1", enc(&key_text(&r["key"]))))),
         Err(e) if e == crate::reach::NOT_THEIRS => Err(missing()),
-        Err(error) => page(app, user, table, &vec![], Some(key), Some(Typed { raw: HashMap::new(), error, status: StatusCode::BAD_REQUEST, seen: None })),
+        Err(error) => page(app, user, table, &vec![], Some(key), Some(Typed { raw: HashMap::new(), changed: None, error, status: StatusCode::BAD_REQUEST, seen: None })),
     }
 }
 

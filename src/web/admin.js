@@ -3338,6 +3338,14 @@ function snapshot(f) {
 for (const f of $$('form[data-dirty]')) {
   const start = snapshot(f);
   const count = $('[data-dirty-count]', f);
+  // A row's form tells the server which fields the person changed, and only those are written: what a browser
+  // sends back for one left alone is not always what was shown (a select with no such option, a line break in a
+  // one-line input, a time's seconds). The fields a refused save had changed come back named and stay changed.
+  const told = $('input[data-changed]', f);
+  if (told) {
+    for (const name of told.value ? JSON.parse(told.value) : []) start.set(name, '\u0001');
+    f.addEventListener('formdata', (e) => e.formData.set('changed', JSON.stringify([...snapshot(f)].filter(([k, v]) => start.get(k) !== v).map(([k]) => k))));
+  }
   const check = () => {
     const now = snapshot(f);
     const n = [...now].filter(([k, v]) => k !== 'note' && start.get(k) !== v).length;
