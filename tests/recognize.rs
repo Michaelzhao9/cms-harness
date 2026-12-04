@@ -871,7 +871,7 @@ async fn a_replaced_picture_waits_to_be_published_old_beside_new_and_is_discarde
         let (app, s) = (app.clone(), s.clone());
         async move { post_form(&app, "/admin/publish/discard", Some(&s), &[("discard", target)]).await }
     };
-    let pending = || ok(&app, &builder(), "list_pending", json!({})).as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let pending = || ok(&app, &builder(), "list_pending", json!({}))["items"].as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     let all = pending();
     assert_eq!(all, ["file:img/w1.jpg", "file:img/w2.jpg", "file:img/w3-2.jpg", "file:item-3.html"]);
     let (status, _, told) = discard("file:img/w3-2.jpg").await;
@@ -958,7 +958,7 @@ async fn a_recognized_page_is_edited_in_a_form_and_written_back_exactly() {
     assert_eq!(draft_of(&app, "item-3.html"), want);
     assert!(want.contains("<p>Widget 3 is made by hand.</p>"));
     assert_eq!(rows(&app).into_iter().filter(|r| r.0 != "item-3.html").collect::<Vec<_>>(), others, "no other file is written");
-    let pending: Vec<String> = ok(&app, &builder(), "list_pending", json!({})).as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
+    let pending: Vec<String> = ok(&app, &builder(), "list_pending", json!({}))["items"].as_array().unwrap().iter().map(|p| p["target"].as_str().unwrap().to_string()).collect();
     assert_eq!(pending, ["file:item-3.html"], "a draft until published");
 
     // What the form showed is no longer there: refused, nothing written.
