@@ -1,4 +1,4 @@
-// A reference back end for a system taken out of CMS Harness. Needs Node 22.5 or later and nothing else (no npm):
+// A reference back end for a system taken out of CMS Harness. Needs Node 22.13 or later and nothing else (no npm):
 //
 //     node standalone/server.mjs [port]          (port: 8080, or $PORT)
 //
@@ -272,9 +272,11 @@ function find(method, address) {
   }
   return null;
 }
+// A route's function as the harness reads it: `"fn": "a.js"` is `a`.
+const bare = (name) => String(name).trim().replace(/\.js$/, '');
 function code(name) {
   for (const ext of ['.js', '.mjs', '.ts']) {
-    const file = path.join(BACK, '_fn', name + ext);
+    const file = path.join(BACK, '_fn', bare(name) + ext);
     if (fs.existsSync(file)) return file;
   }
   throw new Error(`back-end/_fn/ 里没有函数 ${name}。`);
@@ -358,7 +360,8 @@ async function answer(req, res, bytes) {
   for (const [name, value] of Object.entries(req.headers)) headers[name] = Array.isArray(value) ? value.join(', ') : value;
   const cookies = Object.fromEntries(String(req.headers.cookie || '').split(';').map((c) => c.trim().split('=')).filter(([n]) => n).map(([n, ...v]) => [n, v.join('=')]));
   const run = {
-    method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams), body, member: null, headers, cookies, files: [], raw: text,
+    // Called through a route, `req.path` is the function's own address, as the harness gave it (HOST-API.md).
+    method: req.method, path: found.route ? `/_server/_fn/${bare(found.route.fn)}` : url.pathname, query: Object.fromEntries(url.searchParams), body, member: null, headers, cookies, files: [], raw: text,
     ip: req.socket.remoteAddress, timer: false, assistant: false, params: found.params, wait: null, turn: null, bytes: () => new Uint8Array(bytes),
   };
   let out;

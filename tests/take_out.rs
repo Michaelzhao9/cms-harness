@@ -631,8 +631,11 @@ impl Drop for Standalone {
 
 #[tokio::test]
 async fn the_standalone_back_end_answers_what_the_harness_answered() {
-    if std::process::Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
-        eprintln!("SKIPPED the_standalone_back_end_answers_what_the_harness_answered: no `node` on this machine, so standalone/server.mjs was not tried.");
+    // `node:sqlite` without a flag: Node 22.13 or later.
+    let node = std::process::Command::new("node").arg("--version").output().ok().filter(|o| o.status.success());
+    let version: Vec<u32> = node.map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_start_matches('v').split('.').filter_map(|n| n.parse().ok()).collect()).unwrap_or_default();
+    if version.len() < 2 || (version[0], version[1]) < (22, 13) {
+        eprintln!("SKIPPED the_standalone_back_end_answers_what_the_harness_answered: no `node` 22.13 or later on this machine ({version:?}), so standalone/server.mjs was not tried.");
         return;
     }
     let app = app();
@@ -651,7 +654,7 @@ async fn the_standalone_back_end_answers_what_the_harness_answered() {
     };";
     ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/order.js", "content": order, "note": "t" }));
     ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/boom.js", "content": "export default () => { sql.run(\"INSERT INTO stock(name, n) VALUES ('坏', 0)\"); throw new Error('坏了'); }", "note": "t" }));
-    ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/stock.js", "content": "export default (req) => ({ name: req.params.name, stock: sql('SELECT name, n FROM stock WHERE name = ? ORDER BY id', [req.params.name]), orders: db.query('orders', { total: false, limit: 1 }) .items.map((o) => o.qty) })", "note": "t" }));
+    ok(&app, &b, "write_site_file", json!({ "path": "_server/_fn/stock.js", "content": "export default (req) => ({ name: req.params.name, path: req.path, stock: sql('SELECT name, n FROM stock WHERE name = ? ORDER BY id', [req.params.name]), orders: db.query('orders', { total: false, limit: 1 }) .items.map((o) => o.qty) })", "note": "t" }));
     let routes = r#"[{"method":"POST","path":"/api/order","fn":"order"},{"method":"POST","path":"/api/boom","fn":"boom"},{"method":"GET","path":"/api/stock/:name","fn":"stock"}]"#;
     ok(&app, &b, "write_site_file", json!({ "path": "_server/routes.json", "content": routes, "note": "t" }));
     ok(&app, &b, "write_site_file", json!({ "path": "_server/interface.md", "content": "# 接口\n- POST /api/order\n- POST /api/boom\n- GET /api/stock/:name\n", "note": "t" }));
@@ -683,6 +686,7 @@ async fn the_standalone_back_end_answers_what_the_harness_answered() {
     }
     assert_eq!(harness[0].1["orders"], json!([["鼓", 2, 0], ["鼓", 3, 0]]), "{:?}", harness[0]);
     assert_eq!(harness[3].1["stock"].as_array().unwrap().len(), 2, "what failed was undone in both: {:?}", harness[3]);
+    assert_eq!(harness[3].1["path"], "/_server/_fn/stock", "called through a route, req.path is the function's address");
     let (s, page) = exchange(server.1, "GET", "/", "");
     assert!(s == 200 && page.contains("店") && page.contains("/api/order"), "the page that calls it is served: {s} {page}");
     drop(server);
