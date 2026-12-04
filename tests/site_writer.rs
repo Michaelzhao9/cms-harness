@@ -731,3 +731,37 @@ async fn a_front_end_that_came_in_as_it_was_is_served_byte_for_byte_with_its_pic
         assert_eq!(resp.into_body().collect().await.unwrap().to_bytes().to_vec(), want, "{path}");
     }
 }
+
+#[test]
+fn a_data_folder_made_by_a_release_that_reads_references_writes_them_from_the_start() {
+    let folder = || {
+        let dir = std::env::temp_dir().join(format!("hc-writer-made-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    };
+    let floor = |dir: &Path| cms_harness::upgrade::State::load(dir).unwrap().and_then(|s| s.floor);
+    let reader = cms_harness::blobs::FIRST_READER;
+    // Made by the first release that reads them: nothing older ever ran it, so nothing older can read it wrong.
+    let new = folder();
+    drop(cms_harness::store::open_environment_as(&new, &new.join("harness.db"), reader).unwrap());
+    assert_eq!(floor(&new).as_deref(), Some(reader));
+    assert!(cms_harness::blobs::on_disk(&new));
+    // Opened again by the same release, or a later one: it stays as it was made.
+    drop(cms_harness::store::open_environment_as(&new, &new.join("harness.db"), "9.9.9").unwrap());
+    assert_eq!(floor(&new).as_deref(), Some(reader));
+    // Made by a release before the reader: rows, as today.
+    let older = folder();
+    drop(cms_harness::store::open_environment_as(&older, &older.join("harness.db"), "0.6.1").unwrap());
+    assert_eq!(floor(&older).as_deref(), Some("0.6.1"));
+    assert!(!cms_harness::blobs::on_disk(&older));
+    // A folder with its ledger and no word of what made it is from before this was recorded: old, whatever opens it.
+    let unknown = folder();
+    drop(cms_harness::store::open_environment_as(&unknown, &unknown.join("harness.db"), "0.6.1").unwrap());
+    std::fs::remove_dir_all(unknown.join("versions")).unwrap();
+    drop(cms_harness::store::open_environment_as(&unknown, &unknown.join("harness.db"), reader).unwrap());
+    assert_eq!(floor(&unknown), None);
+    assert!(!cms_harness::blobs::on_disk(&unknown));
+    for dir in [new, older, unknown] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

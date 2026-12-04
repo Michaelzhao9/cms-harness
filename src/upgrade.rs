@@ -395,6 +395,16 @@ pub fn raise_floor(data: &Path, version: &str) -> Result<(), String> {
     }
 }
 
+/// A data folder made just now by `version`: nothing older ever ran it, so its floor starts there, and rises
+/// with the `back_to` of the versions confirmed here (`confirm`). A folder an upgrade already keeps a state in
+/// is left as it is.
+pub fn made(data: &Path, version: &str) -> Result<(), String> {
+    match State::load(data)? {
+        Some(_) => Ok(()),
+        None => raise_floor(data, version),
+    }
+}
+
 /// The version being switched to has passed its checks: it is the current version from here on.
 pub fn confirm(data: &Path) -> Result<(), String> {
     let (me, key) = (me(), key());
