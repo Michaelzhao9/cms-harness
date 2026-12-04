@@ -216,6 +216,7 @@ pub fn nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &s
     let reached: Vec<bool> = reached.into_iter().zip(&used).map(|(r, u)| r || (unused_too && !u.contains(&true))).collect();
     let collections: Vec<Value> = collections.into_iter().zip(&reached).filter(|(_, r)| user.ends.is_none() || **r).map(|(c, _)| c).collect();
     let used: Vec<Vec<bool>> = used.into_iter().zip(&reached).filter(|(_, r)| user.ends.is_none() || **r).map(|(u, _)| u).collect();
+    let recognized = if tree { crate::recognize::recognized_ends(conn) } else { Default::default() };
     if tree {
         for (i, e) in ends.iter_mut().enumerate() {
             // What the surface uses is its content, or its configuration: what it is set up with (`config` on a
@@ -253,9 +254,14 @@ pub fn nav(sys: &crate::System, conn: &Connection, user: &AdminUser, current: &s
                     "pending": set_up.iter().any(|c| c["pending"] == true),
                 });
             }
+            // Another surface that came in as it was has its pictures here (the site's are at the foot, 网站图片).
+            let at_pictures = current == format!("pictures:{name}");
+            if !site && (recognized.contains(&name) || at_pictures) {
+                e["pictures"] = json!(format!("/admin/pictures{}", content::query_string(&[("end", &name)])));
+            }
             // Its content is the system's data, listed once under 数据 (below): an 端 is a door, and keeps here
             // only what it is set up with.
-            e["open"] = json!(user.prefs[&key] == "open" || (alone && user.prefs[&key] != "closed") || in_config);
+            e["open"] = json!(user.prefs[&key] == "open" || (alone && user.prefs[&key] != "closed") || in_config || at_pictures);
             e["fresh"] = json!(set_up.iter().map(|c| c["fresh"].as_i64().unwrap_or(0)).sum::<i64>());
             e["entries"] = json!([]);
         }

@@ -1047,3 +1047,23 @@ fn pages_are_moved_by_a_folder_or_a_pattern_in_one_line() {
     assert!(!members(&l, &news, "old/note-1.html") && !members(&l, &news, "old/note-2.html") && members(&l, &news, "old/note-3.html"));
     assert_eq!(pages("News"), Some(json!(7)), "{found:#}");
 }
+
+/// 网站图片 of a surface is offered where its people look: under the surface in the nav, and on its fit page, not
+/// only at an address with `?end=`.
+#[tokio::test]
+async fn a_surface_s_pictures_are_offered_under_the_surface() {
+    let app = app();
+    ok(&app, &builder(), "set_end", json!({ "name": "shop", "title": "商店", "note": "建" }));
+    let files: Vec<(String, Vec<u8>)> = (1..=4)
+        .map(|i| (format!("item-{i}.html"), format!("<!DOCTYPE html><html><head><title>Item {i}</title></head><body><h1>Item {i}</h1><img src=\"p{i}.jpg\"></body></html>").into_bytes()))
+        .chain((1..=4).map(|i| (format!("p{i}.jpg"), PNG.to_vec())))
+        .collect();
+    recognized(&app, "shop", ok(&app, &builder(), "wrap_project", json!({ "end": "shop", "zip_base64": zip_of(&files), "note": "包进来" })));
+    let s = admin_session(&app, "builder").await;
+    let link = "href=\"/admin/pictures?end=shop\"";
+    let home = get_with(&app, "/admin", Some(&s.0)).await.2;
+    assert!(home.contains(link), "{home}");
+    let pictures = get_with(&app, "/admin/pictures?end=shop", Some(&s.0)).await.2;
+    assert!(pictures.contains(&format!("{link} aria-current=\"page\"")) && pictures.contains("p3.jpg"), "{pictures}");
+    assert!(get_with(&app, "/admin/env/fit?end=shop", Some(&s.0)).await.2.contains(link), "on its fit page too");
+}

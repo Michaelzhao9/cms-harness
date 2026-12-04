@@ -2140,6 +2140,11 @@ fn spells(p: &[u8], t: &[u8]) -> bool {
     p[i..].iter().all(|&c| c == b'*')
 }
 
+/// The surfaces recognizing has run on (`recognize_runs`), the site itself as `""`.
+pub fn recognized_ends(conn: &Connection) -> HashSet<String> {
+    conn.prepare("SELECT surface FROM recognize_runs").and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().collect())).unwrap_or_default()
+}
+
 /// What a person corrected that no longer meets what was recognized: a family that is not there, a field its
 /// family does not have, a page put into a family that is not there, a list page said to list one that is not
 /// there. Each stays in the lens as written; this is what shows it.

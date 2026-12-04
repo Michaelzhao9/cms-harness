@@ -67,7 +67,7 @@
 <li><span class="grow"><span class="name">{{ f.name }}</span><span class="by">{% for x in f.fields %}{{ x.name if x.named else roles[x.role]|t }}{% if not loop.last %} · {% endif %}{% endfor %}</span></span><span class="kind">{{ f.pages }} {{ "个页面"|t }}</span></li>
 {% endfor -%}
 {% if seen.single_pages %}<li><span class="grow"><span class="name">{{ "单独的页面"|t }}</span></span><span class="kind">{{ seen.single_pages }} {{ "个页面"|t }}</span></li>{% endif %}
-{% if seen.pictures.files %}<li><span class="grow"><span class="name">{{ "图片"|t }}</span><span class="by">{{ "用到的"|t }} {{ seen.pictures.used }} · {{ "没用到的"|t }} {{ seen.pictures.unused }}</span></span><span class="kind">{{ seen.pictures.files }} {{ "张图"|t }}</span></li>{% endif %}
+{% if seen.pictures.files %}<li><span class="grow"><span class="name"><a href="/admin/pictures{% if end.name %}?end={{ end.name|urlencode }}{% endif %}">{{ "图片"|t }}</a></span><span class="by">{{ "用到的"|t }} {{ seen.pictures.used }} · {{ "没用到的"|t }} {{ seen.pictures.unused }}</span></span><span class="kind">{{ seen.pictures.files }} {{ "张图"|t }}</span></li>{% endif %}
 {% for f in seen.forms -%}
 <li><span class="grow"><span class="name"><span class="mono">{{ f.method }} {{ f.to }}</span>{% if f.elsewhere %} · {{ "送到别的网站"|t }}{% endif %}</span><span class="by mono">{% for x in f.fields %}{{ x.name }}{% if not loop.last %} · {% endif %}{% endfor %}</span></span><span class="kind">{{ "表单"|t }}</span></li>
 {% endfor -%}

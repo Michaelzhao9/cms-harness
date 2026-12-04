@@ -172,7 +172,8 @@ fn show(app: &Office, user: &AdminUser, params: &Params) -> Result<Out, Out> {
         "done": param(params, "done") == "1",
         "error": super::content::said_error(user, params),
     });
-    Ok(Out::Page(StatusCode::OK, "pictures.html", shell(app, user, "pictures", ctx)))
+    let current = if end.is_empty() { "pictures".to_string() } else { format!("pictures:{end}") };
+    Ok(Out::Page(StatusCode::OK, "pictures.html", shell(app, user, &current, ctx)))
 }
 
 /// The address of the screen a form was sent from, to go back to: one of its own, or a page's form of 网页内容
