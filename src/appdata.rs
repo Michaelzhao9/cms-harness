@@ -1853,6 +1853,24 @@ mod tests {
     }
 
     #[test]
+    fn the_read_a_copy_before_migrations_is_made_from_holds_up_no_write() {
+        let home = std::env::temp_dir().join(format!("hc-appdata-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let file = path(&home, "held");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let w = rusqlite::Connection::open(&file).unwrap();
+        w.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t(a); INSERT INTO t VALUES (1);").unwrap();
+        let to = home.join("before.db");
+        let held = Before::take(&home, "held", &file, to.clone()).unwrap().expect("held");
+        // Held for as long as the test likes, as while the copy is made: a write goes through without waiting.
+        w.execute_batch("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE; INSERT INTO t VALUES (2); COMMIT;").unwrap();
+        held.save();
+        let copy = rusqlite::Connection::open(&to).unwrap();
+        assert_eq!(copy.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
     fn the_copy_before_migrations_has_its_name_before_the_tables_change() {
         let home = std::env::temp_dir().join(format!("hc-appdata-part-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
